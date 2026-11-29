@@ -616,8 +616,7 @@ impl Kernel {
         req: abi::sysroot::CloudAttachSysrootReq,
     ) -> std::result::Result<abi::sysroot::CloudAttachSysrootResp, Error> {
         use abi::sysroot::{
-            CloudAttachSysrootResp, DEFAULT_SYSROOT_ID, SysrootBacking, cowfs_volume_id_for,
-            org_tenant_name, valid_slug,
+            CloudAttachSysrootResp, DEFAULT_SYSROOT_ID, SysrootBacking, valid_slug,
         };
         if !abi::auth_v2::valid_cluster_record_id(&req.sysroot_id)
             || !valid_slug(&req.org_slug)
@@ -736,12 +735,12 @@ impl Kernel {
                     ));
                 }
                 let vol_id = req.volume_id.clone().unwrap_or_else(|| {
-                    cowfs_volume_id_for(&req.org_slug, &req.namespace_slug, &req.slug)
+                    format!("sr-{}-{}-{}", req.org_slug, req.namespace_slug, req.slug)
                 });
                 let tenant = req
                     .tenant
                     .clone()
-                    .unwrap_or_else(|| org_tenant_name(&req.org_slug));
+                    .unwrap_or_else(|| format!("org-{}", req.org_slug));
                 let token = if let Some(pid) = caller_pid {
                     crate::mint_for_service(&self.state, pid, crate::ServiceMintKind::Volumes)
                         .await?

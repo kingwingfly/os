@@ -180,6 +180,7 @@ impl NativeServiceAuthClient {
             namespace_id: enroll.scope.namespace_id.clone(),
             sysroot_id: enroll.scope.sysroot_id.clone(),
             sysroot_ro: enroll.scope.sysroot_ro,
+            policy_epoch: enroll.scope.policy_epoch,
         };
         let req = AuthRequest::DeriveServiceCred(DeriveServiceCred {
             instance_id: enroll.instance_id.clone(),

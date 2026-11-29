@@ -9,6 +9,7 @@ mod cowfs;
 mod cowfsck;
 mod exportctl;
 mod findmnt;
+mod iamctl;
 mod imagectl;
 mod losetup;
 mod mkfs_cowfs;
@@ -122,6 +123,9 @@ fn main() {
     }
     if args[0] == "sysrootctl" {
         std::process::exit(sysrootctl::run(&args[1..]));
+    }
+    if args[0] == "iamctl" {
+        std::process::exit(iamctl::run(&args[1..]));
     }
     if args[0] == "tunctl" {
         std::process::exit(tunctl::run(&args[1..]));

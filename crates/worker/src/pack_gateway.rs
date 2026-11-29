@@ -21,12 +21,26 @@ fn io(_: worker::Error) -> Errno {
 fn header(req: &Request, key: &str) -> VResult<Option<String>> {
     req.headers().get(key).map_err(io)
 }
-fn internal(req: &Request, url: &str, body: Option<String>) -> VResult<Request> {
+fn internal(
+    req: &Request,
+    url: &str,
+    body: Option<String>,
+    volume_override: Option<&str>,
+) -> VResult<Request> {
     let headers = Headers::new();
-    for name in ["Cookie", "X-Process-Token", "X-OS-Instance", "X-OS-Tenant"] {
+    for name in [
+        "Cookie",
+        "X-Process-Token",
+        "X-OS-Instance",
+        "X-OS-Tenant",
+        "X-OS-Volume",
+    ] {
         if let Some(v) = header(req, name)? {
             headers.set(name, &v).map_err(io)?;
         }
+    }
+    if let Some(vol) = volume_override {
+        headers.set("X-OS-Volume", vol).map_err(io)?;
     }
     headers
         .set("Content-Type", "application/json")
@@ -38,10 +52,18 @@ fn internal(req: &Request, url: &str, body: Option<String>) -> VResult<Request> 
     Request::new_with_init(url, &init).map_err(io)
 }
 pub(crate) async fn verify(req: &Request, env: &Env) -> VResult<Grant> {
+    verify_with_volume(req, env, None).await
+}
+async fn verify_with_volume(
+    req: &Request,
+    env: &Env,
+    volume_override: Option<&str>,
+) -> VResult<Grant> {
     let sub = internal(
         req,
         "https://authority/internal/service-auth/verify-volume",
         None,
+        volume_override,
     )?;
     let mut resp = env
         .durable_object("AUTHORITY")
@@ -95,6 +117,7 @@ async fn storage(
         req,
         "https://storage/internal/volume",
         Some(serde_json::to_string(&cmd).map_err(|_| Errno::EINVAL)?),
+        Some(&v.0),
     )?;
     let mut r = env
         .durable_object("STORAGE")
@@ -200,7 +223,6 @@ pub async fn gateway(mut req: Request, env: &Env) -> Result<Response> {
     }
 }
 async fn route(req: &mut Request, env: &Env) -> VResult<Response> {
-    let grant = verify(req, env).await?;
     let path = req.path();
     if path == "/api/volumes/rpc" && req.method() == Method::Post {
         if header(req, "Content-Length")?
@@ -219,8 +241,10 @@ async fn route(req: &mut Request, env: &Env) -> VResult<Response> {
             buf.extend(chunk);
         }
         let rpc = w::Request::decode(&buf)?;
+        let grant = verify_with_volume(req, env, Some(&rpc.volume.0)).await?;
         return storage(req, env, &grant, &rpc.volume, Action::Rpc(rpc.call)).await;
     }
+    let grant = verify(req, env).await?;
     let id = PackId(
         path.strip_prefix("/api/volumes/packs/")
             .ok_or(Errno::ENOENT)?

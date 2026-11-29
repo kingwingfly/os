@@ -2875,6 +2875,7 @@ dependencies = [
  "hmac",
  "js-sys",
  "os-abi",
+ "os-cloud-iam",
  "os-cluster-state",
  "os-core",
  "os-cowtree",
@@ -2917,6 +2918,15 @@ dependencies = [
  "sha2 0.11.1",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+]
+
+[[package]]
+name = "os-cloud-iam"
+version = "0.1.0"
+dependencies = [
+ "os-abi",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3225,6 +3235,7 @@ version = "0.1.0"
 dependencies = [
  "futures",
  "os-abi",
+ "os-cloud-iam",
  "os-core",
  "os-posix",
  "os-userland",
