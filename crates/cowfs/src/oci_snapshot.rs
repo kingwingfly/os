@@ -15,12 +15,13 @@ use crate::oci_client::{OciClient, OciTransport, verify_ed25519_referrers};
 use abi::Errno;
 use abi::contract::{Durability, WriterModel};
 use abi::fs::Timespec;
-use abi::registry::{
+use abi::registry::{CowfsOciPullResp, CowfsOciPushResp};
+use os_oci::{
     COWFS_BLOCKDIR_LAYER_MEDIA_TYPE, COWFS_NODEPACK_LAYER_MEDIA_TYPE, COWFS_PACK_LAYER_MEDIA_TYPE,
     COWFS_SNAPSHOT_ARTIFACT_TYPE, COWFS_SNAPSHOT_CONFIG_MEDIA_TYPE,
-    COWFS_SNAPSHOT_SHARD_ARTIFACT_TYPE, CowfsOciPullResp, CowfsOciPushResp, CowfsSnapshotConfig,
-    OCI_IMAGE_INDEX_MEDIA_TYPE, OCI_IMAGE_MANIFEST_MEDIA_TYPE, OciDescriptor, OciImageIndex,
-    OciImageManifest, parse_sha256_digest,
+    COWFS_SNAPSHOT_SHARD_ARTIFACT_TYPE, CowfsSnapshotConfig, OCI_IMAGE_INDEX_MEDIA_TYPE,
+    OCI_IMAGE_MANIFEST_MEDIA_TYPE, OciDescriptor, OciImageIndex, OciImageManifest,
+    parse_sha256_digest,
 };
 use cowtree::pack::{
     PACK_FOOTER_BYTES, decode_pack_footer, decode_pack_trailer, decode_pack_trailer_bytes,

@@ -7,6 +7,8 @@ edition = "2024"
 crate-type = ["cdylib"]
 
 [dependencies]
+os-net-policy = { path = "../net-policy" }
+os-oci = { path = "../oci" }
 worker = "=0.9.0"
 serde.workspace = true
 serde_json.workspace = true

@@ -1,7 +1,7 @@
 //! Zero-dependency bounded HTTP/1.1 `ClusterStore` client talking to Worker `/api/cluster/rpc`.
 
 use abi::Errno;
-use abi::cluster_state::{
+use os_cluster_state::{
     CLUSTER_STATE_PROTOCOL, ClusterCall, ClusterError, ClusterReply, ClusterRpcRequest,
 };
 use os_cluster_state::{BoxFuture, ClusterGrant, ClusterStore, WatchBatch, WatchCursor};

@@ -2,7 +2,7 @@
 //! `TaskSubmitter` (including Map-Reduce fan-out/fan-in), and `KubeletEngine` fencing/reclaim/cleanup
 //! against `MemoryClusterStore`.
 use abi::auth_v2::RemoteScope;
-use abi::cluster_state::NodeMetaRecord;
+use os_cluster_state::NodeMetaRecord;
 use os_cluster_state::fencing::FencedPublishFailure;
 use os_cluster_state::memory::MemoryClusterStore;
 use os_cluster_state::{BoxFuture, ClusterGrant, ClusterStore};
@@ -41,9 +41,9 @@ impl ClusterStore for SharedMemStore {
     fn rpc<'a>(
         &'a self,
         grant: &'a ClusterGrant,
-        call: abi::cluster_state::ClusterCall,
+        call: os_cluster_state::ClusterCall,
         now_secs: u64,
-    ) -> BoxFuture<'a, Result<abi::cluster_state::ClusterReply, abi::cluster_state::ClusterError>>
+    ) -> BoxFuture<'a, Result<os_cluster_state::ClusterReply, os_cluster_state::ClusterError>>
     {
         self.0.rpc(grant, call, now_secs)
     }
@@ -54,7 +54,7 @@ impl ClusterStore for SharedMemStore {
         cursor: &'a mut os_cluster_state::WatchCursor,
         limit: u32,
         now_secs: u64,
-    ) -> BoxFuture<'a, Result<os_cluster_state::WatchBatch, abi::cluster_state::ClusterError>> {
+    ) -> BoxFuture<'a, Result<os_cluster_state::WatchBatch, os_cluster_state::ClusterError>> {
         self.0.poll_watch(grant, cursor, limit, now_secs)
     }
 }
@@ -86,7 +86,7 @@ impl SandboxRunner for MockRunner {
     fn run_attempt<'a>(
         &'a self,
         req: &'a SandboxRunRequest,
-    ) -> BoxFuture<'a, Result<SandboxRunOutcome, abi::cluster_state::ClusterError>> {
+    ) -> BoxFuture<'a, Result<SandboxRunOutcome, os_cluster_state::ClusterError>> {
         Box::pin(async move {
             Ok(SandboxRunOutcome {
                 exit_code: 0,
@@ -122,7 +122,7 @@ impl ArtifactStager for MockStager {
         &'a self,
         req: &'a SandboxRunRequest,
         outcome: &'a SandboxRunOutcome,
-    ) -> BoxFuture<'a, Result<Option<StagedArtifact>, abi::cluster_state::ClusterError>> {
+    ) -> BoxFuture<'a, Result<Option<StagedArtifact>, os_cluster_state::ClusterError>> {
         Box::pin(async move {
             let Some(_) = outcome.output_handle else {
                 return Ok(None);
@@ -138,7 +138,7 @@ impl ArtifactStager for MockStager {
                     req.workload_id, req.attempt_generation, req.node_generation
                 ),
                 manifest_digest: digest.clone(),
-                media_type: abi::registry::OCI_IMAGE_MANIFEST_MEDIA_TYPE.into(),
+                media_type: os_oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE.into(),
                 output_ref: format!("oci:{}@{digest}", req.spec.output_repo),
             }))
         })
@@ -148,7 +148,7 @@ impl ArtifactStager for MockStager {
         &'a self,
         _req: &'a SandboxRunRequest,
         staged: &'a StagedArtifact,
-    ) -> BoxFuture<'a, Result<String, abi::cluster_state::ClusterError>> {
+    ) -> BoxFuture<'a, Result<String, os_cluster_state::ClusterError>> {
         let out_ref = staged.output_ref.clone();
         Box::pin(async move {
             self.promoted.lock().unwrap().push(out_ref.clone());
@@ -457,7 +457,7 @@ fn kb01_live_post_execution_self_fence_aborts_before_staging() {
         fn run_attempt<'a>(
             &'a self,
             _req: &'a SandboxRunRequest,
-        ) -> BoxFuture<'a, Result<SandboxRunOutcome, abi::cluster_state::ClusterError>> {
+        ) -> BoxFuture<'a, Result<SandboxRunOutcome, os_cluster_state::ClusterError>> {
             Box::pin(async move {
                 self.mono.store(self.advance_to, Ordering::SeqCst);
                 Ok(SandboxRunOutcome {
@@ -488,7 +488,7 @@ fn kb01_live_post_execution_self_fence_aborts_before_staging() {
             &'a self,
             _req: &'a SandboxRunRequest,
             _outcome: &'a SandboxRunOutcome,
-        ) -> BoxFuture<'a, Result<Option<StagedArtifact>, abi::cluster_state::ClusterError>>
+        ) -> BoxFuture<'a, Result<Option<StagedArtifact>, os_cluster_state::ClusterError>>
         {
             self.stage_calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Ok(None) })
@@ -497,7 +497,7 @@ fn kb01_live_post_execution_self_fence_aborts_before_staging() {
             &'a self,
             _req: &'a SandboxRunRequest,
             staged: &'a StagedArtifact,
-        ) -> BoxFuture<'a, Result<String, abi::cluster_state::ClusterError>> {
+        ) -> BoxFuture<'a, Result<String, os_cluster_state::ClusterError>> {
             let r = staged.output_ref.clone();
             Box::pin(async move { Ok(r) })
         }

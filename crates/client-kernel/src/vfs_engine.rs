@@ -11909,7 +11909,7 @@ impl Kernel {
                     .get("reference")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| abi::Error::from(Errno::EINVAL))?;
-                let oci_ref = abi::registry::OciReference::parse(ref_str)
+                let oci_ref = os_oci::OciReference::parse(ref_str)
                     .ok_or_else(|| abi::Error::from(Errno::EINVAL))?;
                 let cred = vfs.process_cred(pid)?;
                 let transport = crate::oci_bridge::BrowserOciTransport::derive(

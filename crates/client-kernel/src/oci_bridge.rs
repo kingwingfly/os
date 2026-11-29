@@ -2,7 +2,7 @@
 //! read-only `oci:` `cowfs` snapshot mounter (`docs/architecture/contract.md` §2.15, §6; #81).
 
 use abi::Errno;
-use abi::registry::OciReference;
+use os_oci::OciReference;
 use cowfs::{CowFsConfig, OciClient, OciHttpReply, OciTransport, open_oci_snapshot_cowfs};
 use std::{cell::RefCell, rc::Rc};
 use vfs::{
@@ -39,7 +39,7 @@ impl BrowserOciTransport {
         write: bool,
     ) -> vfs::Result<Self> {
         use abi::auth_v2::{DeriveServiceCred, RemoteScope, Request, Response};
-        if !abi::registry::valid_repo_name(repo) {
+        if !os_oci::valid_repo_name(repo) {
             return Err(Errno::EINVAL);
         }
         let parent_token = match &cred.token {

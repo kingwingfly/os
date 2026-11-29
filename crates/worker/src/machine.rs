@@ -3,6 +3,8 @@
 //!
 //! Retired process, PID, signal, seat, init-owner, and login-session tables & routes have been
 //! removed cleanly (`docs/architecture/contract.md` §2.1, §2.3, §2.10, §2.12).
+#[allow(unused_imports)]
+use os_net_policy::{RemoteScopeExt, NetScopeExt};
 use crate::db::{Db, transact};
 use crate::{auth, procs};
 use abi::auth_v2::{

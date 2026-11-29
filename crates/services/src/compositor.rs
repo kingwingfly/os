@@ -1,6 +1,7 @@
 //! Seat policy is userspace. The socket listener supplies authenticated peers and
 //! bundles. Only trusted host input can establish activation or a paste gesture.
-use abi::{Errno, gui::*, socket::PeerCred};
+use abi::{Errno, socket::PeerCred};
+use os_gui_proto::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 type Result<T> = std::result::Result<T, Errno>;
@@ -1800,7 +1801,7 @@ impl CompositorCore {
                     return Err(Errno::EACCES);
                 }
                 match key {
-                    abi::gui::Shortcut::Next | abi::gui::Shortcut::Previous => {
+                    os_gui_proto::Shortcut::Next | os_gui_proto::Shortcut::Previous => {
                         let mut ids: Vec<_> = self
                             .surfaces
                             .keys()
@@ -1810,15 +1811,15 @@ impl CompositorCore {
                                     && self.surfaces[&s].spec.role == SurfaceRole::Window
                             })
                             .collect();
-                        if key == abi::gui::Shortcut::Previous {
+                        if key == os_gui_proto::Shortcut::Previous {
                             ids.reverse();
                         }
                         if let Some(i) = ids.iter().position(|s| *s == id) {
                             self.focus(Some(ids[(i + 1) % ids.len()]));
                         }
                     }
-                    abi::gui::Shortcut::Cancel => self.cancel(),
-                    abi::gui::Shortcut::Close => {
+                    os_gui_proto::Shortcut::Cancel => self.cancel(),
+                    os_gui_proto::Shortcut::Close => {
                         if self.surfaces[&id].spec.role == SurfaceRole::Window {
                             self.send(id, ClientEvent::CloseRequested { surface_id: id });
                         }
@@ -1826,28 +1827,28 @@ impl CompositorCore {
                     key => {
                         let cur = self.surfaces[&id].state;
                         let state = match key {
-                            abi::gui::Shortcut::Left => {
+                            os_gui_proto::Shortcut::Left => {
                                 if cur == WindowState::Left {
                                     WindowState::Normal
                                 } else {
                                     WindowState::Left
                                 }
                             }
-                            abi::gui::Shortcut::Right => {
+                            os_gui_proto::Shortcut::Right => {
                                 if cur == WindowState::Right {
                                     WindowState::Normal
                                 } else {
                                     WindowState::Right
                                 }
                             }
-                            abi::gui::Shortcut::Maximize => {
+                            os_gui_proto::Shortcut::Maximize => {
                                 if cur == WindowState::Maximized {
                                     WindowState::Normal
                                 } else {
                                     WindowState::Maximized
                                 }
                             }
-                            abi::gui::Shortcut::Restore => {
+                            os_gui_proto::Shortcut::Restore => {
                                 if cur == WindowState::Normal {
                                     WindowState::Minimized
                                 } else {

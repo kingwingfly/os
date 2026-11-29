@@ -6,12 +6,8 @@
 //! cancellation, and host-loss teardown is exhaustively unit-tested natively.
 
 use abi::Errno;
-use abi::net_ctl::{
-    DataFrame, HostNetReq, HostNetResp, NET_CONTROL_MAX_BYTES, NET_DATA_CHUNK_MAX,
-    NET_INITIAL_WINDOW_BYTES, NETD_VERSION, NetErrorKind, NetdReq, NetdResp, StreamClosed,
-    StreamMode, decode_control_payload, encode_control_frame, encode_unix_data_frame,
-    prevalidate_connect_target, try_decode_unix_data_frame,
-};
+use abi::net_ctl::{DataFrame, HostNetReq, HostNetResp, NET_CONTROL_MAX_BYTES, NET_DATA_CHUNK_MAX, NET_INITIAL_WINDOW_BYTES, NETD_VERSION, NetErrorKind, NetdReq, NetdResp, StreamClosed, StreamMode, decode_control_payload, encode_control_frame, encode_unix_data_frame, try_decode_unix_data_frame};
+use os_net_policy::egress::{prevalidate_connect_target};
 use abi::socket::{MSG_DONTWAIT, MSG_NOSIGNAL, MSG_PEEK, PeerCred, SHUT_WR};
 use std::collections::VecDeque;
 

@@ -8,7 +8,7 @@ use crate::authz::{
 };
 use crate::{BoxFuture, ClusterGrant, ClusterStore, WatchBatch, WatchCursor};
 use abi::Errno;
-use abi::cluster_state::{
+use crate::{
     CLUSTER_MAX_KEYS_PER_LEASE, CLUSTER_MAX_LEASES_PER_TENANT, CLUSTER_MAX_LIVE_BYTES_PER_TENANT,
     CLUSTER_MAX_LIVE_KEYS_PER_TENANT, CLUSTER_RANGE_DEFAULT_LIMIT, CLUSTER_RANGE_MAX_LIMIT,
     CLUSTER_STATE_PROTOCOL, CLUSTER_WATCH_CATCHUP_BATCH, ClusterCall, ClusterError, ClusterReply,

@@ -11,7 +11,7 @@ use abi::auth_v2::{
     MintBootstrapToken, NodeCredIssued, RemoteScope, RenewInstance, RenewResult,
     Request as AuthRequest, Response as AuthResponse, RevokeNode, RevokeTokens, ServiceCredIssued,
 };
-use abi::cluster_state::{
+use os_cluster_state::{
     CLUSTER_STATE_PROTOCOL, ClusterCall, ClusterError, ClusterReply, ClusterRpcRequest, RangeEnd,
     WatchClientFrame, WatchServerFrame,
 };

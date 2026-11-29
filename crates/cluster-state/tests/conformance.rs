@@ -1,7 +1,7 @@
 //! Portable conformance tests CS-01..CS-07 exercising `MemoryClusterStore`, `authz`, and `fencing`.
 use abi::Errno;
 use abi::auth_v2::RemoteScope;
-use abi::cluster_state::{
+use os_cluster_state::{
     AttemptRecord, CLUSTER_MAX_KEYS_PER_LEASE, CLUSTER_TXN_MAX_COMPARES, CLUSTER_TXN_MAX_OPS,
     CLUSTER_VALUE_MAX_BYTES, ClusterCall, ClusterReply, Compare, CompareOp, CompareTarget,
     NodeMetaRecord, NodeRecord, OutboxRecord, RangeEnd, ResultRecord, TxnOp, TxnOpReply,

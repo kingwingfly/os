@@ -376,8 +376,22 @@ impl RemoteScope {
         self.devices.iter().any(|d| d == driver)
     }
 
+    /// Monotonic attenuation without `NetScope` intersection (always collapses `net` to `None`,
+    /// failing closed). Callers supporting outbound network policies should use
+    /// `os_net_policy::RemoteScopeExt::attenuate` (which delegates to [`Self::attenuate_with_net`]).
+    pub fn attenuate_without_net(&self, requested: &RemoteScope) -> RemoteScope {
+        self.attenuate_with_net(requested, |_, _| None)
+    }
+
     /// Monotonic attenuation: a derived scope can never exceed its parent scope.
-    pub fn attenuate(&self, requested: &RemoteScope) -> RemoteScope {
+    pub fn attenuate_with_net(
+        &self,
+        requested: &RemoteScope,
+        attenuate_net: impl FnOnce(
+            &crate::net_ctl::NetScope,
+            &crate::net_ctl::NetScope,
+        ) -> Option<crate::net_ctl::NetScope>,
+    ) -> RemoteScope {
         let volume_ids = if self.volume_ids.is_empty() {
             requested.volume_ids.clone()
         } else if requested.volume_ids.is_empty() {
@@ -571,7 +585,7 @@ impl RemoteScope {
             containers: self.containers && requested.containers,
             relay: self.relay && requested.relay,
             net: match (&self.net, &requested.net) {
-                (Some(parent_net), Some(req_net)) => parent_net.attenuate(req_net),
+                (Some(parent_net), Some(req_net)) => attenuate_net(parent_net, req_net),
                 _ => None,
             },
             overlay: match (&self.overlay, &requested.overlay) {
@@ -914,7 +928,7 @@ mod tests {
             relay: false,
             ..Default::default()
         };
-        let child = parent.attenuate(&requested);
+        let child = parent.attenuate_without_net(&requested);
         assert!(child.cloud_fs);
         assert_eq!(child.devices, vec!["archive".to_string()]);
         assert!(!child.containers);
@@ -933,12 +947,12 @@ mod tests {
             volume_ids: vec!["b".into()],
             ..full.clone()
         };
-        assert_eq!(a.attenuate(&full), a);
-        assert_eq!(full.attenuate(&a), a);
+        assert_eq!(a.attenuate_without_net(&full), a);
+        assert_eq!(full.attenuate_without_net(&a), a);
         assert!(!a.allows_volume("a", true));
         assert!(a.allows_volume("a", false));
-        assert!(!a.attenuate(&b).volumes);
-        assert!(!a.attenuate(&b).attenuate(&full).volumes);
+        assert!(!a.attenuate_without_net(&b).volumes);
+        assert!(!a.attenuate_without_net(&b).attenuate_without_net(&full).volumes);
         assert!(
             !serde_json::from_str::<RemoteScope>(r#"{"cloud_fs":true}"#)
                 .unwrap()
@@ -967,10 +981,10 @@ mod tests {
         assert!(!team_ro.allows_registry("other/app", false));
 
         // Full -> team_ro narrows cleanly
-        let n1 = full.attenuate(&team_ro);
+        let n1 = full.attenuate_without_net(&team_ro);
         assert_eq!(n1, team_ro);
         // Attempting to widen back with full never grants push or other repos
-        let n2 = team_ro.attenuate(&full);
+        let n2 = team_ro.attenuate_without_net(&full);
         assert_eq!(n2, team_ro);
 
         // prefix/* ∩ exact -> exact
@@ -980,13 +994,13 @@ mod tests {
             registry_repos: vec!["team/app".into()],
             ..Default::default()
         };
-        let inter1 = team_ro.attenuate(&exact_app);
+        let inter1 = team_ro.attenuate_without_net(&exact_app);
         assert!(inter1.registry_pull);
         assert!(!inter1.registry_push);
         assert_eq!(inter1.registry_repos, vec!["team/app".to_string()]);
 
         // exact ∩ prefix/* -> exact
-        let inter2 = exact_app.attenuate(&team_ro);
+        let inter2 = exact_app.attenuate_without_net(&team_ro);
         assert!(inter2.registry_pull);
         assert!(!inter2.registry_push);
         assert_eq!(inter2.registry_repos, vec!["team/app".to_string()]);
@@ -1004,8 +1018,8 @@ mod tests {
             registry_repos: vec!["a/b/*".into()],
             ..Default::default()
         };
-        assert_eq!(a_glob.attenuate(&ab_glob).registry_repos, vec!["a/b/*"]);
-        assert_eq!(ab_glob.attenuate(&a_glob).registry_repos, vec!["a/b/*"]);
+        assert_eq!(a_glob.attenuate_without_net(&ab_glob).registry_repos, vec!["a/b/*"]);
+        assert_eq!(ab_glob.attenuate_without_net(&a_glob).registry_repos, vec!["a/b/*"]);
 
         // Disjoint repos collapse BOTH registry_pull and registry_push to false
         let other = RemoteScope {
@@ -1014,12 +1028,12 @@ mod tests {
             registry_repos: vec!["other/*".into()],
             ..Default::default()
         };
-        let disjoint = a_glob.attenuate(&other);
+        let disjoint = a_glob.attenuate_without_net(&other);
         assert!(!disjoint.registry_pull);
         assert!(!disjoint.registry_push);
         assert!(disjoint.registry_repos.is_empty());
         // Never revives on subsequent attenuation
-        let after_disjoint = disjoint.attenuate(&full);
+        let after_disjoint = disjoint.attenuate_without_net(&full);
         assert!(!after_disjoint.registry_pull);
         assert!(!after_disjoint.registry_push);
     }
@@ -1071,11 +1085,11 @@ mod tests {
             cluster_prefixes: vec!["workloads/*".into()],
             ..Default::default()
         };
-        let n1 = full.attenuate(&prefixed);
+        let n1 = full.attenuate_without_net(&prefixed);
         assert!(n1.cluster_read && n1.cluster_write && n1.cluster_watch && n1.cluster_lease);
         assert!(!n1.cluster_compact);
         assert_eq!(n1.cluster_prefixes, vec!["workloads/*"]);
-        assert_eq!(n1.attenuate(&full), n1);
+        assert_eq!(n1.attenuate_without_net(&full), n1);
 
         // Node binding narrows monotonically and drops cluster_compact.
         let node1 = RemoteScope {
@@ -1086,11 +1100,11 @@ mod tests {
             cluster_node_id: Some("node-1".into()),
             ..Default::default()
         };
-        let bound = full.attenuate(&node1);
+        let bound = full.attenuate_without_net(&node1);
         assert!(bound.cluster_read && bound.cluster_write && bound.cluster_lease);
         assert!(!bound.cluster_compact);
         assert_eq!(bound.cluster_node_id.as_deref(), Some("node-1"));
-        assert_eq!(bound.attenuate(&full), bound);
+        assert_eq!(bound.attenuate_without_net(&full), bound);
 
         // Conflicting node IDs collapse all cluster capabilities and clear node_id.
         let node2 = RemoteScope {
@@ -1100,11 +1114,11 @@ mod tests {
             cluster_node_id: Some("node-2".into()),
             ..Default::default()
         };
-        let conflict = bound.attenuate(&node2);
+        let conflict = bound.attenuate_without_net(&node2);
         assert!(!conflict.has_cluster());
         assert!(conflict.cluster_node_id.is_none());
         assert!(conflict.cluster_prefixes.is_empty());
-        assert!(!conflict.attenuate(&full).has_cluster());
+        assert!(!conflict.attenuate_without_net(&full).has_cluster());
 
         // Disjoint prefixes collapse all cluster capabilities and clear prefixes.
         let other_prefix = RemoteScope {
@@ -1113,10 +1127,10 @@ mod tests {
             cluster_prefixes: vec!["nodes/*".into()],
             ..Default::default()
         };
-        let disjoint = n1.attenuate(&other_prefix);
+        let disjoint = n1.attenuate_without_net(&other_prefix);
         assert!(!disjoint.has_cluster());
         assert!(disjoint.cluster_prefixes.is_empty());
-        assert!(!disjoint.attenuate(&full).has_cluster());
+        assert!(!disjoint.attenuate_without_net(&full).has_cluster());
 
         // Invalid requested node_id or prefix fails closed.
         let bad_node = RemoteScope {
@@ -1124,13 +1138,13 @@ mod tests {
             cluster_node_id: Some("../evil".into()),
             ..Default::default()
         };
-        assert!(!full.attenuate(&bad_node).has_cluster());
+        assert!(!full.attenuate_without_net(&bad_node).has_cluster());
         let bad_prefix = RemoteScope {
             cluster_read: true,
             cluster_prefixes: vec!["/t/u0/secret".into()],
             ..Default::default()
         };
-        assert!(!full.attenuate(&bad_prefix).has_cluster());
+        assert!(!full.attenuate_without_net(&bad_prefix).has_cluster());
 
         // Mixed [valid, invalid] or > CLUSTER_MAX_PREFIX_GRANTS prefixes fail closed (never revive).
         let mixed_parent = RemoteScope {
@@ -1139,8 +1153,8 @@ mod tests {
             cluster_prefixes: vec!["workloads/*".into(), "/t/u0/evil".into()],
             ..Default::default()
         };
-        assert!(!mixed_parent.attenuate(&full).has_cluster());
-        assert!(!full.attenuate(&mixed_parent).has_cluster());
+        assert!(!mixed_parent.attenuate_without_net(&full).has_cluster());
+        assert!(!full.attenuate_without_net(&mixed_parent).has_cluster());
 
         let oversized = RemoteScope {
             cluster_read: true,
@@ -1149,8 +1163,8 @@ mod tests {
                 .collect(),
             ..Default::default()
         };
-        assert!(!oversized.attenuate(&full).has_cluster());
-        assert!(!full.attenuate(&oversized).has_cluster());
+        assert!(!oversized.attenuate_without_net(&full).has_cluster());
+        assert!(!full.attenuate_without_net(&oversized).has_cluster());
 
         // Intersection whose result would exceed CLUSTER_MAX_PREFIX_GRANTS also fails closed.
         let mut p_many = vec!["a/*".to_string()];
@@ -1167,7 +1181,7 @@ mod tests {
             cluster_prefixes: r_many,
             ..Default::default()
         };
-        let overflow_inter = parent_many.attenuate(&req_many);
+        let overflow_inter = parent_many.attenuate_without_net(&req_many);
         assert!(!overflow_inter.has_cluster());
         assert!(overflow_inter.cluster_prefixes.is_empty());
 
@@ -1232,8 +1246,8 @@ mod tests {
         let full = RemoteScope::full();
         let mut ceil_no_overlay = ceil.clone();
         ceil_no_overlay.overlay = None;
-        assert_eq!(ceil.attenuate(&full), ceil_no_overlay);
-        assert_eq!(full.attenuate(&ceil), ceil_no_overlay);
+        assert_eq!(ceil.attenuate_without_net(&full), ceil_no_overlay);
+        assert_eq!(full.attenuate_without_net(&ceil), ceil_no_overlay);
 
         // Requesting another node's ID collapses all cluster capabilities.
         let spoof = RemoteScope {
@@ -1242,7 +1256,7 @@ mod tests {
             cluster_node_id: Some("node-beta".into()),
             ..Default::default()
         };
-        let denied = ceil.attenuate(&spoof);
+        let denied = ceil.attenuate_without_net(&spoof);
         assert!(!denied.has_cluster());
         assert!(denied.cluster_node_id.is_none());
 
@@ -1255,13 +1269,13 @@ mod tests {
             volumes_ro: true,
             ..Default::default()
         };
-        let attempt = ceil.attenuate(&attempt_req);
+        let attempt = ceil.attenuate_without_net(&attempt_req);
         assert!(!attempt.has_cluster());
         assert!(!attempt.cloud_fs);
         assert!(attempt.registry_pull && attempt.registry_push);
         assert_eq!(attempt.registry_repos, vec!["tasks/*"]);
         assert!(attempt.volumes && attempt.volumes_ro);
-        assert!(!attempt.attenuate(&full).has_cluster());
+        assert!(!attempt.attenuate_without_net(&full).has_cluster());
 
         // Invalid node_id produces an empty scope.
         assert!(RemoteScope::node_ceiling("../evil").is_empty());
@@ -1305,69 +1319,6 @@ mod tests {
     }
 
     #[test]
-    fn net_scope_is_default_deny_and_monotonically_attenuated() {
-        use crate::net_ctl::{EgressRule, HostMatch, NetQuota, NetScope, PortRange, TlsPolicy};
-
-        // Default, cloud_only, node_ceiling, AND full all keep `net: None` (default-deny!).
-        assert!(RemoteScope::default().net.is_none());
-        assert!(RemoteScope::cloud_only().net.is_none());
-        assert!(RemoteScope::node_ceiling("node-1").net.is_none());
-        assert!(RemoteScope::full().net.is_none());
-
-        let net_parent = NetScope {
-            rules: vec![EgressRule {
-                host: HostMatch::Suffix("example.com".into()),
-                ports: vec![PortRange {
-                    start: 80,
-                    end: 443,
-                }],
-                tls: TlsPolicy::Any,
-            }],
-            quota: NetQuota::default(),
-        };
-        let parent = RemoteScope {
-            net: Some(net_parent.clone()),
-            ..Default::default()
-        };
-        assert!(!parent.is_empty());
-        assert!(parent.has_net());
-
-        // Attenuating with RemoteScope::full() (which has net: None) collapses net to None!
-        assert!(parent.attenuate(&RemoteScope::full()).net.is_none());
-        assert!(RemoteScope::full().attenuate(&parent).net.is_none());
-
-        // Narrowing produces exact intersection.
-        let req = RemoteScope {
-            net: Some(NetScope {
-                rules: vec![EgressRule {
-                    host: HostMatch::Exact("api.example.com".into()),
-                    ports: vec![PortRange::single(443)],
-                    tls: TlsPolicy::TlsOnly,
-                }],
-                quota: NetQuota {
-                    max_concurrent_streams: 2,
-                    ..NetQuota::default()
-                },
-            }),
-            ..Default::default()
-        };
-        let child = parent.attenuate(&req);
-        let child_net = child.net.as_ref().unwrap();
-        assert_eq!(child_net.rules.len(), 1);
-        assert_eq!(
-            child_net.rules[0].host,
-            HostMatch::Exact("api.example.com".into())
-        );
-        assert_eq!(child_net.rules[0].ports, vec![PortRange::single(443)]);
-        assert_eq!(child_net.rules[0].tls, TlsPolicy::TlsOnly);
-        assert_eq!(child_net.quota.max_concurrent_streams, 2);
-
-        // Cannot widen back.
-        let re_widened = child.attenuate(&parent);
-        assert_eq!(re_widened.net, child.net);
-    }
-
-    #[test]
     fn tenant_sysroot_pinning_is_monotonic_and_fails_closed_on_mismatch() {
         let base = RemoteScope {
             cloud_fs: true,
@@ -1384,7 +1335,7 @@ mod tests {
             sysroot_ro: true,
             ..Default::default()
         };
-        let pinned = base.attenuate(&req);
+        let pinned = base.attenuate_without_net(&req);
         assert!(pinned.cloud_fs);
         assert!(pinned.volumes);
         assert_eq!(pinned.org_id.as_deref(), Some("org:acme"));
@@ -1393,12 +1344,12 @@ mod tests {
         assert!(pinned.sysroot_ro);
 
         // Cannot clear sysroot_ro or switch orgs.
-        let re_rw = pinned.attenuate(&RemoteScope::full());
+        let re_rw = pinned.attenuate_without_net(&RemoteScope::full());
         assert!(re_rw.sysroot_ro);
         assert_eq!(re_rw.org_id.as_deref(), Some("org:acme"));
         assert_eq!(re_rw.sysroot_id.as_deref(), Some("sr:acme:prod:web"));
 
-        let cross_org = pinned.attenuate(&RemoteScope {
+        let cross_org = pinned.attenuate_without_net(&RemoteScope {
             cloud_fs: true,
             volumes: true,
             org_id: Some("org:other".into()),

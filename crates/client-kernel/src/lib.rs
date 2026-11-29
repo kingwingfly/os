@@ -35,6 +35,8 @@ pub mod tun_bridge;
 pub mod unix_sock_bridge;
 mod vfs_engine;
 
+#[allow(unused_imports)]
+use os_net_policy::{RemoteScopeExt, NetScopeExt};
 use abi::auth_v2::{
     self, AttachInstance, DeriveServiceCred, DetachInstance, MintServiceCred, RemoteIoQuota,
     RemoteScope, RenewInstance, RevokeTokens,

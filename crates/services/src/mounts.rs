@@ -3,7 +3,7 @@
 //! Keeps mount snapshot formatting, host-consent state transitions, error policy, and
 //! control-socket parsing independent of WASI/OS I/O so they can be exhaustively unit tested.
 use abi::Errno;
-use abi::gui::{MountConsentAction, MountConsentOutcome};
+use os_gui_proto::{MountConsentAction, MountConsentOutcome};
 use abi::mount_ctl::{
     AttachmentInfo, BusyProcess, ExportSummary, FilesystemInfo, SourceInfo, SourceState,
 };
@@ -1087,13 +1087,13 @@ mod tests {
             &BTreeMap::new(),
         );
         let json = serde_json::to_string(&core.snapshot_msg()).unwrap();
-        assert!(json.len() > abi::gui::MAX_DOCUMENT_MESSAGE);
+        assert!(json.len() > os_gui_proto::MAX_DOCUMENT_MESSAGE);
         let chunks = chunk_document_message(7, &json);
         assert!(chunks.len() > 1);
         let mut asm = DocChunkAssembler::default();
         let mut reassembled = None;
         for c in chunks {
-            assert!(c.len() <= abi::gui::MAX_DOCUMENT_MESSAGE);
+            assert!(c.len() <= os_gui_proto::MAX_DOCUMENT_MESSAGE);
             if let Some(full) = asm.feed(&c) {
                 reassembled = Some(full);
             }

@@ -4,6 +4,8 @@
 //! `OsAuthority` stores ONLY explicit remote service credentials minted/derived/renewed/revoked
 //! through `ServiceAuth v2` (`Machine` DO -> `/internal/service-auth/{mint,derive,renew}` and
 //! `/internal/revoke`), plus server-hosted container job credentials (`JOBS`).
+#[allow(unused_imports)]
+use os_net_policy::{RemoteScopeExt, NetScopeExt};
 use crate::api::Reply;
 use crate::auth;
 use crate::db::{Db, int, text, transact};
@@ -840,7 +842,7 @@ pub async fn internal(
                         || os_core::permissions::is_guest_id(cred.uid)
                         || cred.check_instance(instance.as_deref()).is_err()
                         || scope.cluster_prefixes.len()
-                            > abi::cluster_state::CLUSTER_MAX_PREFIX_GRANTS
+                            > os_cluster_state::CLUSTER_MAX_PREFIX_GRANTS
                         || scope
                             .cluster_prefixes
                             .iter()
@@ -914,7 +916,7 @@ pub async fn internal(
                     400,
                 )));
             };
-            if asked.items.len() > abi::cluster_state::CLUSTER_WATCH_MAX_SOCKETS * 2 {
+            if asked.items.len() > os_cluster_state::CLUSTER_WATCH_MAX_SOCKETS * 2 {
                 return Ok(Some(Reply::error("Batch too large", 413)));
             }
             transact(state, move |db| {
@@ -936,7 +938,7 @@ pub async fn internal(
                                     || os_core::permissions::is_guest_id(cred.uid)
                                     || inst != item.instance_id
                                     || scope.cluster_prefixes.len()
-                                        > abi::cluster_state::CLUSTER_MAX_PREFIX_GRANTS
+                                        > os_cluster_state::CLUSTER_MAX_PREFIX_GRANTS
                                     || scope
                                         .cluster_prefixes
                                         .iter()
@@ -1461,7 +1463,7 @@ pub async fn internal(
                     );
                 }
                 if !abi::auth_v2::valid_cluster_record_id(&asked.node_id)
-                    || !abi::cluster_state::valid_cluster_name(&asked.cluster)
+                    || !os_cluster_state::valid_cluster_name(&asked.cluster)
                     || !(abi::auth_v2::BOOTSTRAP_TTL_MIN_SECS
                         ..=abi::auth_v2::BOOTSTRAP_TTL_MAX_SECS)
                         .contains(&asked.ttl_secs)

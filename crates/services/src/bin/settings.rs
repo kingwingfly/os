@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use abi::gui::{
+use os_gui_proto::{
     AccountPortalAction, ClientEvent, ClientReq, DesktopPortalAction, DocumentSource, PortalRequest,
     PortalResponse, Rect, SETTINGS_BUNDLE, SOCKET, Size, SurfaceId, SurfaceKind, SurfaceRole,
     SurfaceSpec, TransferItem, frame, sha256_hex, take_frame,

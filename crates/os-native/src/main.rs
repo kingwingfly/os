@@ -1,5 +1,7 @@
 //! CLI entrypoint for `os-native`: `run`, `attach`, `exec`, `token`, and `inspect`.
 
+#[allow(unused_imports)]
+use os_net_policy::{NetScopeExt};
 use os_native::attach_cli::{run_attach_cli, run_exec_cli, send_control_request};
 use os_native::cluster_http::{HttpClusterClient, NativeServiceAuthClient, NodeEnrollment};
 use os_native::kubelet::{
@@ -120,7 +122,7 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
         std::env::var_os("OS_NATIVE_BOOTSTRAP_TOKEN_FILE").map(PathBuf::from);
     let mut ready_file: Option<PathBuf> = None;
     let mut net_policy: Option<abi::net_ctl::NetScope> = None;
-    let mut loopback_allowlist = abi::net_ctl::LoopbackTestAllowlist::new();
+    let mut loopback_allowlist = os_net_policy::egress::LoopbackTestAllowlist::new();
     let mut overlay_url: Option<String> = None;
     let mut overlay_token: Option<String> = None;
     let mut overlay_token_file: Option<PathBuf> = None;
@@ -204,7 +206,7 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
             }
             "--net-allow-loopback-test" => {
                 let raw = next_arg(args, &mut i, "--net-allow-loopback-test")?;
-                loopback_allowlist = abi::net_ctl::LoopbackTestAllowlist::parse_csv(&raw)
+                loopback_allowlist = os_net_policy::egress::LoopbackTestAllowlist::parse_csv(&raw)
                     .map_err(|e| format!("invalid --net-allow-loopback-test: {e}"))?;
             }
             "--overlay-url" => {

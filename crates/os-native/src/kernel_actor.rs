@@ -23,7 +23,7 @@ use abi::contract::{
     Durability, InstanceIdentity, WriterModel, cowfs_ioctl, fs_magic, loop_ioctl, mount_flags,
     unshare_flags,
 };
-use abi::gui::gui_ioctl;
+use os_gui_proto::gui_ioctl;
 use abi::overlay::{TUN_RDEV, tun_ioctl};
 use abi::socket::{MSG_DONTWAIT, PeerCred, SOCK_STREAM};
 use abi::{Call, Creds, Errno, Error, FdRef, ProcState, Target};
@@ -593,7 +593,7 @@ impl KernelActor {
         let gui_caller = Rc::new(Cell::new(None));
         let headless_gui = Rc::new(HeadlessHostAdapter::default());
         let gui_reg = GuiDeviceRegistry::new(
-            Rc::clone(&headless_gui) as Rc<dyn abi::gui::GuiHostSink>,
+            Rc::clone(&headless_gui) as Rc<dyn os_gui_proto::GuiHostSink>,
             Rc::clone(&gui_caller),
         );
         let (overlay, tun_sink) = NativeOverlayRuntime::new(overlay_config, Arc::clone(&wake));
@@ -5028,10 +5028,10 @@ impl KernelActor {
                     arg.get("required").cloned().unwrap_or(json!([])),
                 )
                 .unwrap_or_default();
-                match abi::gui::negotiate(&versions, &caps) {
+                match os_gui_proto::negotiate(&versions, &caps) {
                     Ok(ver) => ret_ok(json!({
                         "version": ver,
-                        "capabilities": abi::gui::CAPABILITIES,
+                        "capabilities": os_gui_proto::CAPABILITIES,
                         "epoch": self.gui_reg.epoch(),
                     })),
                     Err(e) => ret_err(e),
@@ -5056,7 +5056,7 @@ impl KernelActor {
                 if dev != GuiDevice::Display {
                     return ret_err(Errno::ENOTTY);
                 }
-                let cmd: abi::gui::DisplayCmd = match serde_json::from_value(arg) {
+                let cmd: os_gui_proto::DisplayCmd = match serde_json::from_value(arg) {
                     Ok(c) => c,
                     Err(_) => return ret_err(Errno::EINVAL),
                 };
@@ -5082,7 +5082,7 @@ impl KernelActor {
                     Err(e) => return ret_err(e),
                 };
                 self.gui_reg.track_peer(peer_cred.pid);
-                ret_ok(abi::gui::PeerGrants::default())
+                ret_ok(os_gui_proto::PeerGrants::default())
             }
             _ => ret_err(Errno::EOPNOTSUPP),
         }

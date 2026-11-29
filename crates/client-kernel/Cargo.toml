@@ -7,6 +7,9 @@ edition = "2024"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+os-gui-proto = { path = "../gui-proto" }
+os-net-policy = { path = "../net-policy" }
+os-oci = { path = "../oci" }
 abi = { package = "os-abi", path = "../abi" }
 cowfs = { package = "os-cowfs", path = "../cowfs" }
 cowtree = { package = "os-cowtree", path = "../cowtree" }

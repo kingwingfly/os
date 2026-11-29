@@ -3,7 +3,7 @@
 use crate::ClusterGrant;
 use abi::Errno;
 use abi::auth_v2::{cluster_prefix_matches, valid_cluster_prefix_pattern, valid_cluster_record_id};
-use abi::cluster_state::{
+use crate::{
     CLUSTER_LEASE_MAX_TTL_SECS, CLUSTER_LEASE_MIN_TTL_SECS, CLUSTER_MAX_PREFIX_GRANTS,
     CLUSTER_TXN_MAX_COMPARES, CLUSTER_TXN_MAX_OPS, CLUSTER_TXN_MAX_WRITE_BYTES, ClusterError,
     Compare, CompareOp, CompareTarget, KeyValue, RangeEnd, TxnOp, decode_value_b64,

@@ -5,11 +5,10 @@ use crate::{
     vfs_engine::{json_to_js, map_errno},
 };
 use abi::{
-    Bytes, Errno,
-    gui::*,
-    gui_ioctl as ioc,
+    Bytes, Errno, gui_ioctl as ioc,
     socket::{PeerCred, SOCK_STREAM},
 };
+use os_gui_proto::*;
 use js_sys::{Function, Promise, Reflect};
 use serde_json::{Value, json};
 use std::{cell::RefCell, collections::HashMap, rc::Rc};

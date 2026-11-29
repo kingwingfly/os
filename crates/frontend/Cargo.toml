@@ -7,6 +7,7 @@ edition = "2024"
 crate-type = ["cdylib"]
 
 [dependencies]
+os-gui-proto = { path = "../gui-proto" }
 leptos = { version = "=0.8.23", features = ["csr"] }
 wasm-bindgen.workspace = true
 wasm-bindgen-futures = "=0.4.80"

@@ -9,8 +9,8 @@ pub mod guest;
 
 use abi::Errno;
 use abi::auth_v2::valid_cluster_record_id;
-use abi::cluster_state::{ClusterError, NodeMetaRecord, ResultRecord, WorkloadRecord};
-use abi::registry::valid_repo_name;
+use os_cluster_state::{ClusterError, NodeMetaRecord, ResultRecord, WorkloadRecord};
+use os_oci::valid_repo_name;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 

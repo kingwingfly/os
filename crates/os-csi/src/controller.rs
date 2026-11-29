@@ -10,7 +10,7 @@ use crate::fencing::{
 use crate::spec::*;
 use crate::{CSI_DRIVER_NAME, CSI_DRIVER_VERSION};
 use abi::Errno;
-use abi::cluster_state::{
+use os_cluster_state::{
     ClusterCall, ClusterReply, Compare, CompareOp, CompareTarget, RangeEnd, TxnOp,
 };
 use abi::fs::Timespec;

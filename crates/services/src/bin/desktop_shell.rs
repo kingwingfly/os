@@ -6,9 +6,9 @@
 //! triggers `RestartPolicy::OnFailure` recovery automatically.
 use abi::{
     Errno,
-    gui::*,
     socket::{MSG_DONTWAIT, MSG_NOSIGNAL},
 };
+use os_gui_proto::*;
 use os_posix::socket::{UnixDatagram, UnixStream};
 use os_services::desktop_shell::{
     DesktopShellCore, LAYOUT_REL_PATH, load_layout_file, save_layout_file_atomic,

@@ -16,13 +16,11 @@
 //!   `connect_timeout_ms`, `idle_timeout_ms`, `max_stream_lifetime_ms`, `HALF_CLOSE` <-> `SHUT_WR`,
 //!   and deterministic task abort on `CANCEL`, client exit, `netd` exit, or `KernelActor` drop.
 
+#[allow(unused_imports)]
+use os_net_policy::{RemoteScopeExt, NetScopeExt};
 use abi::Errno;
-use abi::net_ctl::{
-    DataFrame, HostNetReq, HostNetResp, LoopbackTestAllowlist, NET_CONTROL_MAX_BYTES,
-    NET_DATA_CHUNK_MAX, NET_HOST_SOCK, NET_INITIAL_WINDOW_BYTES, NETD_VERSION, NetErrorKind,
-    NetQuota, NetScope, ParsedHost, StreamClosed, TlsMode, decode_control_payload,
-    encode_control_frame, encode_unix_data_frame, try_decode_unix_data_frame,
-};
+use abi::net_ctl::{DataFrame, HostNetReq, HostNetResp, NET_CONTROL_MAX_BYTES, NET_DATA_CHUNK_MAX, NET_HOST_SOCK, NET_INITIAL_WINDOW_BYTES, NETD_VERSION, NetErrorKind, NetQuota, NetScope, StreamClosed, TlsMode, decode_control_payload, encode_control_frame, encode_unix_data_frame, try_decode_unix_data_frame};
+use os_net_policy::egress::{LoopbackTestAllowlist, ParsedHost};
 use abi::socket::PeerCred;
 use os_kernel::proc_table::LocalProcessTable;
 use std::cell::RefCell;

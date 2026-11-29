@@ -4,7 +4,7 @@
 //! Manages `Background`/`Panel`/`Launcher` chrome state, pinned and dynamic dock entries,
 //! launcher items, one-time conversion from legacy `localStorage['os-desktop']`, and atomic
 //! `~/.config/os/desktop-layout.json` storage keyed by `seat_id`.
-use abi::gui::*;
+use os_gui_proto::*;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,

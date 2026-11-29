@@ -8,13 +8,8 @@
 
 use abi::Errno;
 use abi::contract::InstanceIdentity;
-use abi::net_ctl::{
-    DataFrame, EgressRule, HostMatch, HostNetReq, HostNetResp, LoopbackTestAllowlist,
-    NET_DATA_CHUNK_MAX, NET_HOST_SOCK, NET_INITIAL_WINDOW_BYTES, NETD_SOCK, NETD_VERSION, NetQuota,
-    NetScope, NetdReq, NetdResp, PortRange, StreamMode, TlsMode, TlsPolicy, decode_control_payload,
-    encode_control_frame, encode_unix_data_frame, encode_wasix_addr_port,
-    try_decode_unix_data_frame,
-};
+use abi::net_ctl::{DataFrame, EgressRule, HostMatch, HostNetReq, HostNetResp, NET_DATA_CHUNK_MAX, NET_HOST_SOCK, NET_INITIAL_WINDOW_BYTES, NETD_SOCK, NETD_VERSION, NetQuota, NetScope, NetdReq, NetdResp, PortRange, StreamMode, TlsMode, TlsPolicy, decode_control_payload, encode_control_frame, encode_unix_data_frame, encode_wasix_addr_port, try_decode_unix_data_frame};
+use os_net_policy::egress::{LoopbackTestAllowlist};
 use abi::socket::{AF_UNIX, PeerCred, SHUT_WR, SOCK_STREAM};
 use os_core::permissions::Identity;
 use os_kernel::proc_table::{LocalCred, LocalProcessTable, ReexecSpec, SpawnSpec};

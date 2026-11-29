@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use abi::gui::{
+use os_gui_proto::{
     ClientEvent, ClientReq, DocumentSource, EDITOR_BUNDLE, MAX_EXPORT_INLINE, Rect, SOCKET, Size,
     SurfaceId, SurfaceKind, SurfaceRole, SurfaceSpec, TransferItem, frame, sha256_hex, take_frame,
 };

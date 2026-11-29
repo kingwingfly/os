@@ -25,6 +25,8 @@ name = "exportd"
 path = "src/bin/exportd.rs"
 
 [dependencies]
+os-gui-proto = { path = "../gui-proto" }
+os-net-policy = { path = "../net-policy" }
 abi = { package = "os-abi", path = "../abi" }
 ammonia = "4.2"
 csv = "1.4"

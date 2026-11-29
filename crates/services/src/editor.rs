@@ -4,7 +4,7 @@
 //! independent of WASI/browser transport so they are thoroughly unit-tested natively.
 
 use abi::Errno;
-use abi::gui::sha256_hex;
+use os_gui_proto::sha256_hex;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Write};
@@ -736,7 +736,7 @@ mod tests {
         let mut asm = DocChunkAssembler::with_limits(MAX_EDITOR_ASSEMBLED_BYTES, MAX_EDITOR_CHUNKS);
         let mut assembled = None;
         for f in &frames {
-            assert!(f.len() <= abi::gui::MAX_DOCUMENT_MESSAGE);
+            assert!(f.len() <= os_gui_proto::MAX_DOCUMENT_MESSAGE);
             assembled = asm.feed(f);
         }
         assert_eq!(assembled.as_deref(), Some(payload.as_str()));

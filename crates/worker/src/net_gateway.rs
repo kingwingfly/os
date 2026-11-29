@@ -10,15 +10,14 @@
 //!   re-verify resolved/connected `remoteAddress` against SSRF rules, and pump credit-windowed
 //!   `[0x01..0x05]` data-plane frames with live byte/rate/revocation enforcement.
 
+#[allow(unused_imports)]
+use os_net_policy::{NetScopeExt};
 use crate::auth;
 use crate::procs::NetTicketRow;
 use crate::resources::{self, IoRequest};
 use abi::Errno;
-use abi::net_ctl::{
-    DataFrame, LoopbackTestAllowlist, NET_DATA_CHUNK_MAX, NET_INITIAL_WINDOW_BYTES, NetErrorKind,
-    NetFailure, NetQuota, NetScope, ParsedHost, StreamClosed, TlsMode, decode_ws_data_frame,
-    encode_ws_data_frame, extract_ip_from_socket_addr_str,
-};
+use abi::net_ctl::{DataFrame, NET_DATA_CHUNK_MAX, NET_INITIAL_WINDOW_BYTES, NetErrorKind, NetFailure, NetQuota, NetScope, StreamClosed, TlsMode, decode_ws_data_frame, encode_ws_data_frame};
+use os_net_policy::egress::{LoopbackTestAllowlist, ParsedHost, extract_ip_from_socket_addr_str};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::StreamExt;
 use js_sys::{Object, Reflect, Uint8Array};

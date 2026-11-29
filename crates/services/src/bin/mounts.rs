@@ -24,7 +24,7 @@ use abi::export_ctl::{
     CONTROL_MAX, ExportRequest, ExportResponse, SYSTEM_EXPORT_SOCK, TransportKind, decode_control,
     encode_control, user_export_sock,
 };
-use abi::gui::{
+use os_gui_proto::{
     ClientEvent, ClientReq, DocumentSource, MOUNTS_BUNDLE, MountConsentAction, PortalRequest,
     PortalResponse, Rect, SOCKET, Size, SurfaceId, SurfaceKind, SurfaceRole, SurfaceSpec,
     TransferItem, frame, sha256_hex, take_frame,

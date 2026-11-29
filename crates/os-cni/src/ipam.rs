@@ -5,15 +5,12 @@ use crate::spec::{
     CniAttachmentDescriptor, CniError,
 };
 use abi::Errno;
-use abi::cluster_state::{
+use os_cluster_state::{
     ClusterCall, ClusterError, ClusterReply, Compare, CompareOp, CompareTarget, KeyValue, RangeEnd,
     TxnOp,
 };
-use abi::overlay::{
-    IpamLeaseRecord, Ipv4Cidr, OVERLAY_V4_SUPERNET, OverlayEndpointRecord, TenantOverlayConfig,
-    overlay_config_key, overlay_endpoint_key, overlay_ipam_v4_key, overlay_ipam_v4_prefix,
-    overlay_node_endpoint_key,
-};
+use abi::overlay::{Ipv4Cidr};
+use os_net_policy::overlay::{IpamLeaseRecord, OVERLAY_V4_SUPERNET, OverlayEndpointRecord, TenantOverlayConfig, overlay_config_key, overlay_endpoint_key, overlay_ipam_v4_key, overlay_ipam_v4_prefix, overlay_node_endpoint_key};
 use os_cluster_state::fencing::{decode_record, encode_record};
 use os_cluster_state::{ClusterGrant, ClusterStore};
 use std::collections::BTreeSet;
@@ -390,7 +387,7 @@ pub async fn allocate_ipam<C: ClusterStore>(
         let mut used = BTreeSet::new();
         for kv in &kvs {
             if let Some(seg) = kv.key.rsplit('/').next()
-                && let Some(ip) = abi::overlay::parse_ipv4_key_segment(seg)
+                && let Some(ip) = os_net_policy::overlay::parse_ipv4_key_segment(seg)
             {
                 used.insert(ip);
             }

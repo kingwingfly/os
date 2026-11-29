@@ -6,12 +6,9 @@ use crate::{
     db::{Db, int, text},
     storage_do::{Grant, VResult, manifest_key, number, string, strings, used_quota_bytes},
 };
-use abi::{
-    Errno,
-    registry::{REGISTRY_TAGS_MAX_N, REGISTRY_UPLOAD_TTL_SECS, valid_repo_name, valid_tag},
-    sha256::ResumableSha256,
-    volume::CowfsGcResp,
-};
+use abi::{Errno, volume::CowfsGcResp};
+use os_core::sha256::ResumableSha256;
+use os_oci::{REGISTRY_TAGS_MAX_N, REGISTRY_UPLOAD_TTL_SECS, valid_repo_name, valid_tag};
 use cowtree::digest_from_hex;
 use serde::{Deserialize, Serialize};
 

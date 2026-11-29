@@ -2,8 +2,9 @@
 //! Only the host supplies input and only the process holding the display can present.
 use crate::devfs::DeviceBackend;
 use crate::{Access, BoxFuture, Cred, OpenRef, Result, WriteAt, Written};
-pub use abi::gui::GuiHostSink;
-use abi::{Errno, gui::*};
+pub use os_gui_proto::GuiHostSink;
+use abi::Errno;
+use os_gui_proto::*;
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, VecDeque},

@@ -786,7 +786,7 @@ fn oci_07_reproducible_exporter_digests_and_lossless_round_trip() {
         // Build OCI config + manifest and independently verify compressed and uncompressed digests.
         let (oci_cfg, _cfg_bytes, cfg_desc) =
             build_oci_image_config(vec![exp1.diff_id.clone()], "amd64", "linux", None).unwrap();
-        let layer_desc = abi::registry::OciDescriptor {
+        let layer_desc = os_oci::OciDescriptor {
             media_type: exp1.media_type.clone(),
             digest: exp1.blob_digest.clone(),
             size: exp1.blob_size,

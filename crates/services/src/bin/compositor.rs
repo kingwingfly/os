@@ -1,14 +1,13 @@
 //! Reference seat server. Every connection has a bounded stream decoder and a
 //! kernel-authenticated peer. Slow or malformed clients cannot stall the seat.
 use abi::{
-    Call, Errno,
-    gui::*,
-    gui_ioctl as ioc,
+    Call, Errno, gui_ioctl as ioc,
     socket::{
         MSG_CMSG_CLOEXEC, MSG_CTRUNC, MSG_DONTWAIT, MSG_NOSIGNAL, PeerCred, SOCK_CLOEXEC,
         SOCK_NONBLOCK,
     },
 };
+use os_gui_proto::*;
 use os_posix::socket::{UnixDatagram, UnixListener, UnixStream};
 use os_services::{
     compositor::{CompositorCore, Output},

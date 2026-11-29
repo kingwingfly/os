@@ -1,8 +1,8 @@
 //! OV-03: CNI Spec v1.0.0 conformance tests for `os-cni` (library + compiled CLI binary).
 
 use abi::auth_v2::RemoteScope;
-use abi::cluster_state::{ClusterCall, ClusterReply, ClusterRpcRequest, RangeEnd};
-use abi::overlay::{overlay_endpoint_key, overlay_ipam_v4_key};
+use os_cluster_state::{ClusterCall, ClusterReply, ClusterRpcRequest, RangeEnd};
+use os_net_policy::overlay::{overlay_endpoint_key, overlay_ipam_v4_key};
 use os_cluster_state::memory::MemoryClusterStore;
 use os_cluster_state::{ClusterGrant, ClusterStore};
 use os_cni::OsCniPlugin;

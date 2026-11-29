@@ -3,7 +3,7 @@
 //! notices (`Contract v2` §2.13, §2.16).
 use abi::Errno;
 use abi::auth_v2::valid_cluster_record_id;
-use abi::cluster_state::{
+use crate::{
     AttemptRecord, ClusterCall, ClusterError, ClusterReply, Compare, CompareOp, CompareTarget,
     KeyValue, NodeMetaRecord, NodeRecord, OutboxRecord, RangeEnd, ResultRecord, TxnOp, TxnOpReply,
     WorkloadRecord, encode_value_b64, valid_tenant_name,

@@ -6,9 +6,51 @@ use crate::os_error;
 use crate::{OsCallError, value_call};
 use abi::Errno;
 use abi::overlay::{
-    TunGetIffResp, TunInfo, TunSetIffReq, TunSetIffResp, TunSetMtuReq, TunStats, build_ipv4_packet,
-    internet_checksum, tun_ioctl,
+    TunGetIffResp, TunInfo, TunSetIffReq, TunSetIffResp, TunSetMtuReq, TunStats, tun_ioctl,
 };
+
+/// Build a minimal valid IPv4 header + payload (useful for guests, tests, and ICMP/UDP builders).
+pub fn build_ipv4_packet(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    proto: u8,
+    ttl: u8,
+    payload: &[u8],
+) -> Vec<u8> {
+    let total_len = (20 + payload.len()) as u16;
+    let mut pkt = Vec::with_capacity(total_len as usize);
+    pkt.push(0x45); // ver=4, ihl=5 (20 bytes)
+    pkt.push(0x00); // dscp/ecn
+    pkt.extend_from_slice(&total_len.to_be_bytes());
+    pkt.extend_from_slice(&[0x00, 0x01]); // identification
+    pkt.extend_from_slice(&[0x40, 0x00]); // DF
+    pkt.push(ttl);
+    pkt.push(proto);
+    pkt.extend_from_slice(&[0x00, 0x00]); // checksum placeholder
+    pkt.extend_from_slice(&src.octets());
+    pkt.extend_from_slice(&dst.octets());
+    let csum = internet_checksum(&pkt[..20]);
+    pkt[10] = (csum >> 8) as u8;
+    pkt[11] = (csum & 0xff) as u8;
+    pkt.extend_from_slice(payload);
+    pkt
+}
+
+/// RFC 1071 16-bit one's complement checksum.
+pub fn internet_checksum(data: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let (chunks, rem) = data.as_chunks::<2>();
+    for chunk in chunks {
+        sum += u32::from(u16::from_be_bytes(*chunk));
+    }
+    if let Some(&last) = rem.first() {
+        sum += u32::from(u16::from_be_bytes([last, 0]));
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
 use serde_json::json;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};

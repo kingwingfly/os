@@ -1,6 +1,6 @@
 //! `ClusterState` CSI key schema and atomic fenced publish-lease transactions (`Phase 9.5 #85`).
 //!
-//! Key layout (strictly under `/t/<tenant>/csi/...`, passing `abi::cluster_state::valid_cluster_key`):
+//! Key layout (strictly under `/t/<tenant>/csi/...`, passing `os_cluster_state::valid_cluster_key`):
 //! - `/t/<tenant>/csi/volumes/<volume_id>` -> [`CsiVolumeRecord`]
 //! - `/t/<tenant>/csi/volume-names/<sha256_hex>` -> `volume_id` (idempotent `CreateVolume`)
 //! - `/t/<tenant>/csi/snapshots/<snapshot_id>` -> [`CsiSnapshotRecord`]
@@ -11,7 +11,7 @@
 
 use crate::spec::{CsiError, CsiResult, CsiStatusCode};
 use abi::Errno;
-use abi::cluster_state::{
+use os_cluster_state::{
     ClusterCall, ClusterError, ClusterReply, Compare, CompareOp, CompareTarget, KeyValue, RangeEnd,
     TxnOp, TxnOpReply, valid_key_segment, valid_tenant_name,
 };
