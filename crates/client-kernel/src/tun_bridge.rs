@@ -7,10 +7,7 @@
 use crate::vfs_engine::{json_to_js, map_errno};
 use crate::{Kernel, ServiceMintKind, mint_for_service};
 use abi::Errno;
-use abi::overlay::{
-    DropReason, IpCidr, Ipv4Cidr, OverlayAttachReply, TUN_DEFAULT_MTU, TUN_MAX_MTU, TUN_MIN_MTU,
-    TUN_RDEV, tun_ioctl,
-};
+use abi::overlay::{DropReason, IpCidr, Ipv4Cidr, OverlayAttachReply, TUN_DEFAULT_MTU, TUN_MAX_MTU, TUN_MIN_MTU, TUN_RDEV, tun_ioctl};
 use js_sys::{Function, Promise, Reflect, Uint8Array};
 use serde_json::{Value, json};
 use std::net::Ipv4Addr;
@@ -239,7 +236,7 @@ impl Kernel {
             let max_mtu = overlay_scope.max_mtu.clamp(eff_mtu, TUN_MAX_MTU);
 
             let ipv6 = reply.ipv6.as_deref().and_then(|s| s.parse().ok());
-            let cidr_v6 = ipv6.map(|_| abi::overlay::derive_tenant_v6_cidr(&reply.tenant));
+            let cidr_v6 = ipv6.map(|_| os_net_policy::overlay::derive_tenant_v6_cidr(&reply.tenant));
             let binding = TunBinding {
                 tenant: reply.tenant,
                 network: reply.network,

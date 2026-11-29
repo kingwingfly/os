@@ -6,7 +6,7 @@
 //! - `GET  /api/cluster/watch`        — Hibernatable WebSocket watch stream (`?ticket=` or ServiceAuth headers)
 use crate::resources::{self, IoRequest};
 use abi::Errno;
-use abi::cluster_state::{
+use os_cluster_state::{
     CLUSTER_RPC_BODY_MAX_BYTES, ClusterCall, ClusterError, ClusterRpcRequest, WatchTicketReply,
     WatchTicketRequest, default_cluster_name, valid_cluster_name,
 };

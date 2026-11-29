@@ -9,17 +9,13 @@ use crate::{
     storage_do::{Grant, manifest_key, pack_key, upload_chunk_key},
     streams,
 };
-use abi::{
-    Errno,
-    auth_v2::RemoteScope,
-    registry::{
-        OCI_IMAGE_INDEX_MEDIA_TYPE, OCI_IMAGE_MANIFEST_MEDIA_TYPE, OciAccessEntry, OciDescriptor,
-        OciErrorBody, OciErrorEntry, OciImageIndex, OciImageManifest, OciTagsList,
-        OciTokenResponse, REGISTRY_DEFAULT_MAX_BLOB_BYTES, REGISTRY_MANIFEST_MAX_BYTES,
-        REGISTRY_TAGS_DEFAULT_N, REGISTRY_TAGS_MAX_N, REGISTRY_TOKEN_TTL_SECS, parse_sha256_digest,
-        valid_repo_name, valid_tag,
-    },
-    sha256::ResumableSha256,
+use abi::{Errno, auth_v2::RemoteScope};
+use os_core::sha256::ResumableSha256;
+use os_oci::{
+    OCI_IMAGE_INDEX_MEDIA_TYPE, OCI_IMAGE_MANIFEST_MEDIA_TYPE, OciAccessEntry, OciDescriptor,
+    OciErrorBody, OciErrorEntry, OciImageIndex, OciImageManifest, OciTagsList, OciTokenResponse,
+    REGISTRY_DEFAULT_MAX_BLOB_BYTES, REGISTRY_MANIFEST_MAX_BYTES, REGISTRY_TAGS_DEFAULT_N,
+    REGISTRY_TAGS_MAX_N, REGISTRY_TOKEN_TTL_SECS, parse_sha256_digest, valid_repo_name, valid_tag,
 };
 use base64::{
     Engine,

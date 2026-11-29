@@ -3,7 +3,7 @@
 
 use abi::Errno;
 use abi::fs::{OpenOptions, Timespec, WriteAt};
-use abi::registry::OciReference;
+use os_oci::OciReference;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use cowfs::native_sqlite::{NativePackStore, NativeSqliteHeadStore};

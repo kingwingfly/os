@@ -8,13 +8,13 @@
 //! `effective_scope.net` and SSRF rules, and returns `{ token, instance_id, quota }` ONLY to
 //! the trusted host adapter (`netd-host.js`), never to `/usr/bin/netd` or guests.
 
+#[allow(unused_imports)]
+use os_net_policy::{NetScopeExt};
 use crate::vfs_engine::{map_errno, vfs_js_err};
 use crate::{Kernel, ServiceMintKind, mint_for_service};
 use abi::Errno;
-use abi::net_ctl::{
-    HostMatch, HostNetReq, LoopbackTestAllowlist, NET_HOST_SOCK, NetErrorKind, ParsedHost,
-    parse_target_host,
-};
+use abi::net_ctl::{HostMatch, HostNetReq, NET_HOST_SOCK, NetErrorKind};
+use os_net_policy::egress::{LoopbackTestAllowlist, ParsedHost, parse_target_host};
 use serde_json::json;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::rc::Rc;

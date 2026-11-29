@@ -16,10 +16,8 @@
 //!   and unprivileged container/sandbox without CNI attachment has no `/dev/net/tun` (`WASI_ENOENT`).
 
 use abi::Errno;
-use abi::overlay::{
-    DropReason, IpCidr, TUN_DEFAULT_MTU, TUN_QUEUE_MAX_BYTES, TunStats, build_ipv4_packet,
-    derive_tenant_v4_cidr, derive_tenant_v6_cidr, internet_checksum, tun_ioctl,
-};
+use abi::overlay::{DropReason, IpCidr, TUN_DEFAULT_MTU, TUN_QUEUE_MAX_BYTES, TunStats, tun_ioctl};
+use os_net_policy::overlay::{build_ipv4_packet, derive_tenant_v4_cidr, derive_tenant_v6_cidr, internet_checksum};
 use os_native::kernel_rpc::WakeBus;
 use os_native::oci_runtime::{OciBundleRunSpec, OciContainerHandle};
 use os_native::overlay::{

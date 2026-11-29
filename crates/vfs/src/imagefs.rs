@@ -42,7 +42,7 @@ fn is_lower_hex_sha256(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-use abi::gui::sha256_hex;
+use os_gui_proto::sha256_hex;
 
 fn validate_chunk_manifest(
     blob_id: &str,
@@ -792,13 +792,13 @@ impl<B: BlobStore> ImageFs<B> {
                 "/usr/bin/settings",
                 "/usr/bin/editor",
                 "/usr/bin/preview",
-                abi::gui::SAMPLE_BUNDLE,
-                abi::gui::TERMINAL_BUNDLE,
-                abi::gui::FILES_BUNDLE,
-                abi::gui::MOUNTS_BUNDLE,
-                abi::gui::SETTINGS_BUNDLE,
-                abi::gui::EDITOR_BUNDLE,
-                abi::gui::PREVIEW_BUNDLE,
+                os_gui_proto::SAMPLE_BUNDLE,
+                os_gui_proto::TERMINAL_BUNDLE,
+                os_gui_proto::FILES_BUNDLE,
+                os_gui_proto::MOUNTS_BUNDLE,
+                os_gui_proto::SETTINGS_BUNDLE,
+                os_gui_proto::EDITOR_BUNDLE,
+                os_gui_proto::PREVIEW_BUNDLE,
                 "/usr/share/desktop/associations.json",
                 "/usr/share/os/config.json",
             ] {

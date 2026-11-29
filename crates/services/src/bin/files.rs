@@ -21,7 +21,7 @@ use std::os::fd::FromRawFd;
 use std::os::wasi::io::FromRawFd;
 
 use abi::contract::fs_magic;
-use abi::gui::{
+use os_gui_proto::{
     ClientEvent, ClientReq, DocumentSource, FILES_BUNDLE, Rect, SOCKET, Size, SurfaceId,
     SurfaceKind, SurfaceRole, SurfaceSpec, TransferItem, frame, sha256_hex, take_frame,
 };

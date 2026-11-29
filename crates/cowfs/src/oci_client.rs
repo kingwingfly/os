@@ -6,7 +6,7 @@
 //! `xtask` host tooling, `os-native`, and headless Rust conformance tests.
 
 use abi::Errno;
-use abi::registry::{
+use os_oci::{
     OCI_EMPTY_CONFIG_MEDIA_TYPE, OCI_EMPTY_JSON_BYTES, OCI_EMPTY_JSON_DIGEST,
     OCI_IMAGE_INDEX_MEDIA_TYPE, OCI_IMAGE_MANIFEST_MEDIA_TYPE, OS_SIGNATURE_ARTIFACT_TYPE,
     OciDescriptor, OciImageIndex, OciImageManifest, OciTagsList, OciTokenResponse,

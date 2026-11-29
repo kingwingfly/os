@@ -7,10 +7,14 @@
 pub mod authz;
 pub mod fencing;
 pub mod memory;
+pub mod records;
 pub mod schema;
+pub mod wire;
+
+pub use records::*;
+pub use wire::*;
 
 use abi::auth_v2::RemoteScope;
-use abi::cluster_state::{ClusterCall, ClusterError, ClusterReply, RangeEnd, WatchEvent};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::pin::Pin;

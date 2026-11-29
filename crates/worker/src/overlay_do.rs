@@ -15,13 +15,9 @@ use crate::overlay_gateway::{
 };
 use crate::resources::{self, IoRequest};
 use abi::Errno;
-use abi::cluster_state::ClusterCall;
-use abi::overlay::{
-    DropReason, IpCidr, Ipv4Cidr, OVERLAY_MAX_SOCKETS_PER_DO, OVERLAY_SIGNAL_MAX_BYTES,
-    OVERLAY_TICKET_TTL_SECS, OVERLAY_VERSION, OverlayClientFrame, OverlayEndpointPolicy,
-    OverlayFirewall, OverlayServerFrame, OverlayStats, PeerInfo, decode_overlay_l3_frame,
-    derive_tenant_v6_cidr,
-};
+use os_cluster_state::ClusterCall;
+use abi::overlay::{DropReason, IpCidr, Ipv4Cidr, OVERLAY_MAX_SOCKETS_PER_DO, OVERLAY_SIGNAL_MAX_BYTES, OVERLAY_TICKET_TTL_SECS, OVERLAY_VERSION, OverlayClientFrame, OverlayServerFrame, OverlayStats, PeerInfo, decode_overlay_l3_frame};
+use os_net_policy::overlay::{OverlayEndpointPolicy, OverlayFirewall, derive_tenant_v6_cidr};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::cell::Cell;
@@ -1390,7 +1386,7 @@ impl OverlayRelay {
             Ok(m) => m,
             Err(reason) => {
                 self.bump_drop_stat(reason);
-                let (src_s, dst_s) = abi::overlay::parse_l3_packet(pkt, row.mtu)
+                let (src_s, dst_s) = os_net_policy::overlay::parse_l3_packet(pkt, row.mtu)
                     .map(|m| (Some(m.src.to_string()), Some(m.dst.to_string())))
                     .unwrap_or((None, None));
                 self.send_drop_notice_rate_limited(ws, row, reason, src_s, dst_s);

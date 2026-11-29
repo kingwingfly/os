@@ -2881,6 +2881,8 @@ dependencies = [
  "os-cowtree",
  "os-image",
  "os-kernel",
+ "os-net-policy",
+ "os-oci",
  "os-vfs",
  "regex",
  "serde",
@@ -2910,8 +2912,11 @@ dependencies = [
  "os-core",
  "os-cowfs",
  "os-cowtree",
+ "os-gui-proto",
  "os-image",
  "os-kernel",
+ "os-net-policy",
+ "os-oci",
  "os-vfs",
  "serde",
  "serde_json",
@@ -2934,6 +2939,7 @@ dependencies = [
 name = "os-cluster-state"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "os-abi",
  "serde",
  "serde_json",
@@ -2946,6 +2952,7 @@ dependencies = [
  "libc",
  "os-abi",
  "os-cluster-state",
+ "os-net-policy",
  "serde",
  "serde_json",
  "tokio",
@@ -2967,6 +2974,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "os-abi",
+ "os-sha256",
  "regex",
  "serde",
  "unicode-width",
@@ -2984,6 +2992,7 @@ dependencies = [
  "os-core",
  "os-cowtree",
  "os-image",
+ "os-oci",
  "os-vfs",
  "serde",
  "serde_json",
@@ -3022,6 +3031,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "os-gui-proto"
+version = "0.1.0"
+dependencies = [
+ "os-abi",
+ "os-sha256",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "os-image"
 version = "0.1.0"
 dependencies = [
@@ -3053,6 +3072,7 @@ dependencies = [
  "hmac",
  "os-abi",
  "os-core",
+ "os-net-policy",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -3085,9 +3105,12 @@ dependencies = [
  "os-core",
  "os-cowfs",
  "os-cowtree",
+ "os-gui-proto",
  "os-image",
  "os-kernel",
  "os-nbd",
+ "os-net-policy",
+ "os-oci",
  "os-task-sdk",
  "os-vfs",
  "serde",
@@ -3107,6 +3130,26 @@ dependencies = [
  "os-cowtree",
  "os-vfs",
  "tokio",
+]
+
+[[package]]
+name = "os-net-policy"
+version = "0.1.0"
+dependencies = [
+ "os-abi",
+ "os-sha256",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "os-oci"
+version = "0.1.0"
+dependencies = [
+ "os-abi",
+ "os-sha256",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3182,6 +3225,8 @@ dependencies = [
  "csv",
  "os-abi",
  "os-core",
+ "os-gui-proto",
+ "os-net-policy",
  "os-posix",
  "os-preview",
  "pulldown-cmark",
@@ -3191,11 +3236,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "os-sha256"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+]
+
+[[package]]
 name = "os-task-sdk"
 version = "0.1.0"
 dependencies = [
  "os-abi",
  "os-cluster-state",
+ "os-oci",
  "serde",
  "serde_json",
 ]
@@ -3209,6 +3262,7 @@ dependencies = [
  "leptos",
  "os-abi",
  "os-core",
+ "os-gui-proto",
  "serde",
  "serde-wasm-bindgen",
  "serde_json",
@@ -3250,6 +3304,8 @@ version = "0.1.0"
 dependencies = [
  "os-abi",
  "os-core",
+ "os-gui-proto",
+ "os-net-policy",
  "serde",
  "serde_json",
 ]
@@ -5297,6 +5353,7 @@ dependencies = [
  "os-cowfs",
  "os-cowtree",
  "os-image",
+ "os-oci",
  "os-services",
  "os-vfs",
  "serde",

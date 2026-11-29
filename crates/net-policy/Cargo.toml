@@ -1,0 +1,12 @@
+[package]
+name = "os-net-policy"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+abi = { package = "os-abi", path = "../abi" }
+os-sha256 = { path = "../sha256" }
+serde.workspace = true
+serde_json.workspace = true

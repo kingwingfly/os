@@ -2673,7 +2673,7 @@ async fn boot_oci_actor(
         let gui_caller = Rc::new(Cell::new(None));
         let headless_gui = Rc::new(HeadlessHostAdapter::default());
         let gui_reg = GuiDeviceRegistry::new(
-            Rc::clone(&headless_gui) as Rc<dyn abi::gui::GuiHostSink>,
+            Rc::clone(&headless_gui) as Rc<dyn os_gui_proto::GuiHostSink>,
             Rc::clone(&gui_caller),
         );
         let has_cni = spec.cni_attachment.is_some();

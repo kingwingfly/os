@@ -1,11 +1,10 @@
 //! CNI Spec v1.0.0 types, environment parsing, configuration hygiene, and atomic attachment state.
 
+#[allow(unused_imports)]
+use os_net_policy::{NetScopeExt};
 use abi::auth_v2::valid_cluster_record_id;
 use abi::cluster_state::{valid_cluster_name, valid_tenant_name};
-use abi::overlay::{
-    OVERLAY_DEFAULT_LEASE_TTL_SECS, TUN_DEFAULT_MTU, TUN_MAX_MTU, TUN_MIN_MTU,
-    valid_overlay_network_name, valid_tun_ifname,
-};
+use abi::overlay::{OVERLAY_DEFAULT_LEASE_TTL_SECS, TUN_DEFAULT_MTU, TUN_MAX_MTU, TUN_MIN_MTU, valid_overlay_network_name, valid_tun_ifname};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::CString;

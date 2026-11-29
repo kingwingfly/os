@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 abi = { package = "os-abi", path = "../abi" }
+os-sha256 = { path = "../sha256" }
 serde.workspace = true
 unicode-width = "0.2"
 # grep and fd patterns; Unicode-aware case folding, since paths are often not ASCII.

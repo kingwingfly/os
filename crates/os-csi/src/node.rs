@@ -15,7 +15,7 @@ use crate::fuse_cowfs::{
 use crate::spec::*;
 use crate::{CSI_DRIVER_NAME, CSI_DRIVER_VERSION};
 use abi::Errno;
-use abi::cluster_state::ClusterCall;
+use os_cluster_state::ClusterCall;
 use abi::fs::{FileType, OpenOptions, Timespec, WriteAt};
 use cowtree::{VolumeId, WriterMode};
 use os_cluster_state::{ClusterGrant, ClusterStore};

@@ -5,9 +5,9 @@
 //! dismissed or `SIGTERM`.
 use abi::{
     Errno,
-    gui::*,
     socket::{MSG_DONTWAIT, MSG_NOSIGNAL},
 };
+use os_gui_proto::*;
 use os_posix::socket::{UnixDatagram, UnixStream};
 use os_services::greeter::{GreeterAction, GreeterConfig};
 use std::{

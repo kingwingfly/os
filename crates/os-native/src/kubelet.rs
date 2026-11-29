@@ -9,7 +9,7 @@ use crate::sandbox::{
     SandboxRemoteAuth, SandboxRunSpec, delete_kubelet_volume, run_sandbox_attempt_blocking,
 };
 use abi::Errno;
-use abi::cluster_state::{ClusterError, WatchServerFrame};
+use os_cluster_state::{ClusterError, WatchServerFrame};
 use abi::kubelet_ctl::{
     KUBELET_CTL_VERSION, KUBELET_HOST_SOCK, KubeletHostReply, KubeletHostRequest, KubeletStatus,
     decode_payload, encode_frame,
@@ -565,12 +565,12 @@ pub async fn run_native_kubelet_loop(
                         match cc
                             .rpc(
                                 &gr,
-                                abi::cluster_state::ClusterCall::LeaseKeepAlive { lease_id: lid },
+                                os_cluster_state::ClusterCall::LeaseKeepAlive { lease_id: lid },
                                 now_unix_secs(),
                             )
                             .await
                         {
-                            Ok(abi::cluster_state::ClusterReply::LeaseKeptAlive { ttl_secs, .. }) => {
+                            Ok(os_cluster_state::ClusterReply::LeaseKeptAlive { ttl_secs, .. }) => {
                                 let new_dl = os_task_sdk::agent::compute_self_fence_deadline_ms(
                                     send_m, ttl_secs,
                                 );

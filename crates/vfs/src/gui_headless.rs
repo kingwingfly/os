@@ -1,6 +1,6 @@
 //! Presentation state for a host with no graphical system. The WASI compositor
 //! and the headless tests consume the same wire commands and return seat events.
-use abi::gui::*;
+use os_gui_proto::*;
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,

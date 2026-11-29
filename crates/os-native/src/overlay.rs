@@ -9,13 +9,8 @@ use crate::dev_backend::new_uuid_v4;
 use crate::http_client::{HttpClient, WsClientConn, WsClientMessage};
 use crate::kernel_rpc::WakeBus;
 use abi::Errno;
-use abi::overlay::{
-    DropReason, IpCidr, Ipv4Cidr, Ipv6Cidr, OVERLAY_V4_SUPERNET, OVERLAY_VERSION,
-    OverlayAttachReply, OverlayAttachRequest, OverlayClientFrame, OverlayDetachRequest,
-    OverlayEndpointPolicy, OverlayFirewall, OverlayRenewRequest, OverlayServerFrame,
-    TUN_DEFAULT_MTU, TUN_MAX_MTU, TUN_MIN_MTU, decode_overlay_l3_frame, derive_tenant_v4_cidr,
-    derive_tenant_v6_cidr, encode_overlay_l3_frame, parse_l3_packet, valid_overlay_network_name,
-};
+use abi::overlay::{DropReason, IpCidr, Ipv4Cidr, Ipv6Cidr, OVERLAY_VERSION, OverlayAttachReply, OverlayAttachRequest, OverlayClientFrame, OverlayDetachRequest, OverlayRenewRequest, OverlayServerFrame, TUN_DEFAULT_MTU, TUN_MAX_MTU, TUN_MIN_MTU, decode_overlay_l3_frame, encode_overlay_l3_frame, valid_overlay_network_name};
+use os_net_policy::overlay::{OVERLAY_V4_SUPERNET, OverlayEndpointPolicy, OverlayFirewall, derive_tenant_v4_cidr, derive_tenant_v6_cidr, parse_l3_packet};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};

@@ -1560,6 +1560,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "os-abi",
+ "os-sha256",
  "regex",
  "serde",
  "unicode-width",
@@ -1655,6 +1656,13 @@ version = "0.1.0"
 dependencies = [
  "os-abi",
  "serde_json",
+]
+
+[[package]]
+name = "os-sha256"
+version = "0.1.0"
+dependencies = [
+ "base64",
 ]
 
 [[package]]

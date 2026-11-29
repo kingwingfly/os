@@ -13,7 +13,7 @@ use crate::vfs_engine::{json_to_js, map_errno, wasi_errno_num};
 use abi::Errno;
 use abi::contract::{InstanceIdentity, mount_flags};
 use abi::fs::Timespec;
-use abi::registry::{
+use os_oci::{
     COWFS_SNAPSHOT_ARTIFACT_TYPE, COWFS_SNAPSHOT_CONFIG_MEDIA_TYPE, OciImageConfig,
     OciImageManifest, OciReference, parse_sha256_digest,
 };

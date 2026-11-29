@@ -3,7 +3,7 @@
 //! supervised `compositor` and `desktop-shell` WASI processes over `/run/gui/seat0.sock`.
 //! All desktop applications (`terminal`, `files`, `mounts`, `editor`, `preview`) run as ordinary
 //! unprivileged GUI client processes (`#64` `L6c`).
-use abi::gui::{DockEntry, LauncherEntry, ShellAction, ShellStateView};
+use os_gui_proto::{DockEntry, LauncherEntry, ShellAction, ShellStateView};
 use leptos::prelude::*;
 use wasm_bindgen::{JsCast, closure::Closure, prelude::*};
 use wasm_bindgen_futures::{JsFuture, spawn_local};

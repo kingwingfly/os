@@ -1,7 +1,7 @@
 //! Portable state machine, wire protocol types, and `~/.config/os/settings.json` persistence
 //! for `/usr/bin/settings` (GNOME/COSMIC-aligned Settings app over the unified GUI Portal IPC).
 use abi::auth_v2::RemoteScope;
-use abi::gui::{
+use os_gui_proto::{
     AccountPortalOutcome, CloudAccountSummary, DesktopPortalOutcome, LocalIdentitySummary,
 };
 use serde::{Deserialize, Serialize};

@@ -3,7 +3,7 @@
 //! publication, and guaranteed cleanup on `ESTALE`/`ECANCELED`/`EEXIST` (`Phase 9.1b #84`).
 use crate::{TaskSpec, matches_node};
 use abi::Errno;
-use abi::cluster_state::{
+use os_cluster_state::{
     AttemptRecord, CLUSTER_LEASE_MAX_TTL_SECS, CLUSTER_LEASE_MIN_TTL_SECS, ClusterCall,
     ClusterError, ClusterReply, NodeMetaRecord, NodeRecord, OutboxRecord, RangeEnd, ResultRecord,
     TxnOp, WorkloadRecord,
@@ -422,15 +422,15 @@ impl<S: ClusterStore> KubeletEngine<S> {
         };
         let call = ClusterCall::Txn {
             compare: vec![
-                abi::cluster_state::Compare {
+                os_cluster_state::Compare {
                     key: node_k.clone(),
-                    op: abi::cluster_state::CompareOp::Equal,
-                    target: abi::cluster_state::CompareTarget::ModRevision(lease.node_mod_revision),
+                    op: os_cluster_state::CompareOp::Equal,
+                    target: os_cluster_state::CompareTarget::ModRevision(lease.node_mod_revision),
                 },
-                abi::cluster_state::Compare {
+                os_cluster_state::Compare {
                     key: node_k.clone(),
-                    op: abi::cluster_state::CompareOp::Equal,
-                    target: abi::cluster_state::CompareTarget::Lease(lease.lease_id),
+                    op: os_cluster_state::CompareOp::Equal,
+                    target: os_cluster_state::CompareTarget::Lease(lease.lease_id),
                 },
             ],
             success: vec![TxnOp::Put {

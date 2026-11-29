@@ -13,9 +13,9 @@ use abi::Errno;
 use abi::contract::{Durability, WriterModel, cowfs_ioctl};
 use abi::registry::{
     CowfsOciExportReq, CowfsOciExportResp, CowfsOciImportReq, CowfsOciImportResp, CowfsOciPullReq,
-    CowfsOciPullResp, CowfsOciPushReq, CowfsOciPushResp, OciReference,
-    REGISTRY_DEFAULT_MAX_BLOB_BYTES,
+    CowfsOciPullResp, CowfsOciPushReq, CowfsOciPushResp,
 };
+use os_oci::{OciReference, REGISTRY_DEFAULT_MAX_BLOB_BYTES};
 use abi::volume::{
     BlkInfoResp, BlkLeaseResp, CowfsForkReq, CowfsForkResp, CowfsFsckReq, CowfsFsckResp,
     CowfsGcReq, CowfsGcResp, CowfsInfoResp, CowfsMkfsReq, CowfsReceiveReq, CowfsReceiveResp,

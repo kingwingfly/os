@@ -13,6 +13,8 @@ pub mod shell;
 pub mod text;
 pub mod xattr;
 
+pub use os_sha256 as sha256;
+
 use serde::{Deserialize, Serialize};
 
 /// The most bytes one request may upload, as Cloudflare's request bodies allow ...

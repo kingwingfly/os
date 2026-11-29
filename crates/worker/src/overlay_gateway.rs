@@ -13,22 +13,19 @@
 //!   cookie separation) OR cookie-less `X-Process-Token` + `X-OS-Instance` + `?endpoint_id=` ->
 //!   Hibernatable WebSocket inside `OverlayRelay` DO (`overlay:{cluster}:{tenant}:{network}`).
 
+#[allow(unused_imports)]
+use os_net_policy::{NetScopeExt};
 use crate::auth;
 use crate::cluster_gateway::ClusterDoRpc;
 use crate::resources::{self, IoRequest};
 use abi::Errno;
 use abi::auth_v2::{RemoteScope, valid_cluster_record_id};
-use abi::cluster_state::{
+use os_cluster_state::{
     ClusterCall, ClusterReply, Compare, CompareOp, CompareTarget, RangeEnd, TxnOp,
     default_cluster_name, encode_value_b64, valid_cluster_name,
 };
-use abi::overlay::{
-    IpamLeaseRecord, OVERLAY_DEFAULT_LEASE_TTL_SECS, OVERLAY_VERSION, OverlayAttachReply,
-    OverlayAttachRequest, OverlayDetachRequest, OverlayEndpointRecord, OverlayRenewReply,
-    OverlayRenewRequest, OverlayScope, TUN_MAX_MTU, TUN_MIN_MTU, TenantOverlayConfig,
-    overlay_config_key, overlay_endpoint_key, overlay_ipam_v4_key, overlay_ipam_v4_prefix,
-    overlay_ipam_v6_key, overlay_node_endpoint_key, valid_overlay_network_name, valid_tun_ifname,
-};
+use abi::overlay::{OVERLAY_DEFAULT_LEASE_TTL_SECS, OVERLAY_VERSION, OverlayAttachReply, OverlayAttachRequest, OverlayDetachRequest, OverlayRenewReply, OverlayRenewRequest, OverlayScope, TUN_MAX_MTU, TUN_MIN_MTU, valid_overlay_network_name, valid_tun_ifname};
+use os_net_policy::overlay::{IpamLeaseRecord, OverlayEndpointRecord, TenantOverlayConfig, overlay_config_key, overlay_endpoint_key, overlay_ipam_v4_key, overlay_ipam_v4_prefix, overlay_ipam_v6_key, overlay_node_endpoint_key};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use os_cluster_state::ClusterGrant;
 use serde::{Deserialize, Serialize};
@@ -457,7 +454,7 @@ fn decode_overlay_ticket(raw: &str) -> std::result::Result<DecodedTicket, Overla
     let ns = decode_str(parts[3])?;
     let secret = parts[4].to_string();
     if !valid_cluster_name(&cluster)
-        || !abi::cluster_state::valid_tenant_name(&tenant)
+        || !os_cluster_state::valid_tenant_name(&tenant)
         || !valid_overlay_network_name(&network)
         || (!ns.starts_with("session.") && !ns.starts_with("node."))
         || secret.len() != 64
@@ -765,7 +762,7 @@ async fn handle_attach(
         if let ClusterReply::Range { kvs, .. } = range_reply {
             for kv in kvs {
                 if let Some(seg) = kv.key.rsplit('/').next()
-                    && let Some(ip) = abi::overlay::parse_ipv4_key_segment(seg)
+                    && let Some(ip) = os_net_policy::overlay::parse_ipv4_key_segment(seg)
                 {
                     used.insert(ip);
                 }

@@ -6,6 +6,7 @@ license = "MIT"
 publish = false
 
 [dependencies]
+os-oci = { path = "../oci" }
 abi = { package = "os-abi", path = "../abi" }
 os-cluster-state = { path = "../cluster-state" }
 serde.workspace = true

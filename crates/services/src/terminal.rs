@@ -262,7 +262,7 @@ impl CopyAssembler {
         if self.parts[idx].is_some() {
             return None;
         }
-        if self.received_bytes.saturating_add(data.len()) > abi::gui::MAX_CLIPBOARD {
+        if self.received_bytes.saturating_add(data.len()) > os_gui_proto::MAX_CLIPBOARD {
             self.parts.clear();
             self.total = 0;
             self.received_bytes = 0;
@@ -635,7 +635,7 @@ mod tests {
         let mut reassembled = String::new();
         for (idx, frame) in chunks.iter().enumerate() {
             assert!(
-                frame.len() <= abi::gui::MAX_DOCUMENT_MESSAGE,
+                frame.len() <= os_gui_proto::MAX_DOCUMENT_MESSAGE,
                 "chunk {idx} exceeded 4096 bytes: {}",
                 frame.len()
             );
@@ -664,7 +664,7 @@ mod tests {
             Some("hello world")
         );
         // Oversized payload resets without returning.
-        let huge = "x".repeat(abi::gui::MAX_CLIPBOARD + 1);
+        let huge = "x".repeat(os_gui_proto::MAX_CLIPBOARD + 1);
         assert_eq!(asm.push(2, 0, 1, huge), None);
     }
 }

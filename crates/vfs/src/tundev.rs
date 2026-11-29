@@ -13,12 +13,8 @@
 use crate::devfs::{DefaultDeviceBackend, DeviceBackend};
 use crate::{Access, BoxFuture, Cred, OpenRef, Result, WriteAt, Written};
 use abi::Errno;
-use abi::overlay::{
-    DropReason, IpCidr, Ipv4Cidr, Ipv6Cidr, OverlayEndpointPolicy, OverlayFirewall,
-    TUN_MAX_INTERFACES, TUN_MAX_MTU, TUN_MIN_MTU, TUN_QUEUE_MAX_BYTES, TUN_RDEV, TunGetIffResp,
-    TunInfo, TunSetIffResp, TunSetMtuReq, TunState, TunStats, parse_tun_set_iff_payload, tun_ioctl,
-    valid_overlay_network_name, valid_tun_ifname,
-};
+use abi::overlay::{DropReason, IpCidr, Ipv4Cidr, Ipv6Cidr, TUN_MAX_INTERFACES, TUN_MAX_MTU, TUN_MIN_MTU, TUN_QUEUE_MAX_BYTES, TUN_RDEV, TunGetIffResp, TunInfo, TunSetIffResp, TunSetMtuReq, TunState, TunStats, parse_tun_set_iff_payload, tun_ioctl, valid_overlay_network_name, valid_tun_ifname};
+use os_net_policy::overlay::{OverlayEndpointPolicy, OverlayFirewall};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -935,7 +931,7 @@ mod tests {
     };
     use abi::contract::mount_flags;
     use abi::overlay::TUN_DEFAULT_MTU;
-    use abi::overlay::{build_ipv4_packet, derive_tenant_v4_cidr};
+    use os_net_policy::overlay::{build_ipv4_packet, derive_tenant_v4_cidr};
 
     #[derive(Default)]
     struct TestSink {

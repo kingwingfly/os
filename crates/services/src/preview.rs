@@ -12,7 +12,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use abi::gui::{ArchiveMember, PdfPageSize};
+use os_gui_proto::{ArchiveMember, PdfPageSize};
 use ammonia::{UrlRelative, UrlRelativeEvaluate};
 use os_preview::language::{self, Group, Language};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};

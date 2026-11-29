@@ -20,7 +20,7 @@ use std::os::fd::AsRawFd;
 #[cfg(target_os = "wasi")]
 use std::os::wasi::io::AsRawFd;
 
-use abi::gui::{
+use os_gui_proto::{
     AssetStreamMode, ClientEvent, ClientReq, DocumentSource, MAX_EXPORT_FD, MAX_STREAM_ASSET_BLOB,
     MAX_STREAM_ASSET_RANGE, MediaControlOp, MediaEventPayload, PREVIEW_BUNDLE, PreviewJobKind,
     PreviewJobOutput, Rect, SOCKET, SessionEventOp, Size, SurfaceId, SurfaceKind, SurfaceRole,

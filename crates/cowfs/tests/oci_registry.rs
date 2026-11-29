@@ -7,10 +7,12 @@ use abi::Errno;
 use abi::contract::{Durability, WriterModel, cowfs_ioctl};
 use abi::fs::{OpenOptions, Timespec, WriteAt};
 use abi::registry::{
-    COWFS_PACK_LAYER_MEDIA_TYPE, CowfsOciExportReq, CowfsOciExportResp, CowfsOciImportReq,
-    CowfsOciImportResp, CowfsOciPullReq, CowfsOciPullResp, CowfsOciPushReq, CowfsOciPushResp,
-    OCI_IMAGE_INDEX_MEDIA_TYPE, OciDescriptor, OciImageIndex, OciImageManifest, OciTokenResponse,
-    parse_sha256_digest,
+    CowfsOciExportReq, CowfsOciExportResp, CowfsOciImportReq, CowfsOciImportResp, CowfsOciPullReq,
+    CowfsOciPullResp, CowfsOciPushReq, CowfsOciPushResp,
+};
+use os_oci::{
+    COWFS_PACK_LAYER_MEDIA_TYPE, OCI_IMAGE_INDEX_MEDIA_TYPE, OciDescriptor, OciImageIndex,
+    OciImageManifest, OciTokenResponse, parse_sha256_digest,
 };
 use cowtree::memory::{MemoryHeadStore, MemoryPackStore};
 use cowtree::{PackId, WriterMode};

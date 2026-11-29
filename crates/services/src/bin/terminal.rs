@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use std::os::wasi::io::{AsRawFd, FromRawFd};
 
 use abi::Errno;
-use abi::gui::{
+use os_gui_proto::{
     ClientEvent, ClientReq, DocumentSource, Rect, SOCKET, Size, SurfaceId, SurfaceKind,
     SurfaceRole, SurfaceSpec, TERMINAL_BUNDLE, TransferItem, frame, sha256_hex, take_frame,
 };

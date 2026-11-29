@@ -1,0 +1,14 @@
+[package]
+name = "os-oci"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+abi = { package = "os-abi", path = "../abi" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+os-sha256 = { path = "../sha256" }

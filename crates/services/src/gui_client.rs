@@ -1,6 +1,7 @@
 //! Two ordinary AF_UNIX clients. The renderer and the toolkit can be replaced
 //! independently of the compositor. The pixel renderer lives in this process.
-use abi::{Errno, gui::*};
+use abi::Errno;
+use os_gui_proto::*;
 use os_posix::socket::UnixStream;
 #[cfg(not(target_os = "wasi"))]
 use std::os::fd::{AsRawFd, FromRawFd};

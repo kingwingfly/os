@@ -1,12 +1,12 @@
 //! Shared GUI Document surface message chunking and bounded reassembly.
 //!
 //! GUI v1 caps each `ClientReq::DocumentReply` and `InputEvent::DocumentMessage`
-//! payload at `abi::gui::MAX_DOCUMENT_MESSAGE` (4096 UTF-8 bytes). Any Document
+//! payload at `os_gui_proto::MAX_DOCUMENT_MESSAGE` (4096 UTF-8 bytes). Any Document
 //! application (such as `/usr/bin/terminal` or `/usr/bin/files`) can reuse these
 //! helpers to split larger JSON payloads at UTF-8 character boundaries while
 //! accounting for JSON string escaping overhead.
 
-use abi::gui::MAX_DOCUMENT_MESSAGE;
+use os_gui_proto::MAX_DOCUMENT_MESSAGE;
 use serde::Deserialize;
 
 /// Maximum wire size reserved for any single `DocumentReply` JSON payload.

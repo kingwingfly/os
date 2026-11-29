@@ -26,7 +26,7 @@ use crate::pty::PtyTable;
 use crate::signals::SignalControl;
 use abi::Errno;
 use abi::contract::{InstanceIdentity, mount_flags};
-use abi::registry::{
+use os_oci::{
     COWFS_SNAPSHOT_ARTIFACT_TYPE, COWFS_SNAPSHOT_CONFIG_MEDIA_TYPE, OciImageConfig,
     OciImageManifest, OciReference, parse_sha256_digest,
 };
@@ -974,7 +974,7 @@ async fn boot_sandbox_actor(
         let gui_caller = Rc::new(Cell::new(None));
         let headless_gui = Rc::new(HeadlessHostAdapter::default());
         let gui_reg = GuiDeviceRegistry::new(
-            Rc::clone(&headless_gui) as Rc<dyn abi::gui::GuiHostSink>,
+            Rc::clone(&headless_gui) as Rc<dyn os_gui_proto::GuiHostSink>,
             Rc::clone(&gui_caller),
         );
         let has_cni = spec.cni_attachment.is_some();

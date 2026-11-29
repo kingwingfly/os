@@ -26,7 +26,6 @@ pub mod overlay;
 pub mod registry;
 pub mod remote_fs;
 pub mod remote_volume;
-pub mod sha256;
 pub mod socket;
 pub mod sysroot;
 pub mod system;

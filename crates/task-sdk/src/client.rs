@@ -2,7 +2,7 @@
 //! layered directly over [`os_cluster_state::ClusterStore`].
 use crate::{MapReduceResult, MapReduceSpec, TaskResultView, TaskSpec};
 use abi::Errno;
-use abi::cluster_state::{
+use os_cluster_state::{
     ClusterCall, ClusterError, ClusterReply, NodeMetaRecord, NodeRecord, OutboxRecord, RangeEnd,
     ResultRecord, WorkloadRecord,
 };
@@ -96,7 +96,7 @@ impl<S: ClusterStore> TaskSubmitter<S> {
                 ..
             } => {
                 let wl_missing = match responses.first() {
-                    Some(abi::cluster_state::TxnOpReply::Range { kvs, .. }) => kvs.is_empty(),
+                    Some(os_cluster_state::TxnOpReply::Range { kvs, .. }) => kvs.is_empty(),
                     _ => false,
                 };
                 if wl_missing {

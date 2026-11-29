@@ -15,10 +15,11 @@ use crate::fs::{CowFs, CowFsConfig, CowFsOpenMode};
 use crate::oci_client::{OciClient, OciTransport};
 use abi::Errno;
 use abi::fs::{FileType, Handle, OpenOptions, SetAttr, Timespec, WriteAt, check_component};
-use abi::registry::{
-    CowfsOciPushResp, OCI_IMAGE_CONFIG_MEDIA_TYPE, OCI_IMAGE_MANIFEST_MEDIA_TYPE,
-    OCI_LAYER_TAR_GZIP_MEDIA_TYPE, OCI_LAYER_TAR_MEDIA_TYPE, OciDescriptor, OciImageConfig,
-    OciImageManifest, OciRootFs, OciRuntimeConfig, parse_sha256_digest,
+use abi::registry::CowfsOciPushResp;
+use os_oci::{
+    OCI_IMAGE_CONFIG_MEDIA_TYPE, OCI_IMAGE_MANIFEST_MEDIA_TYPE, OCI_LAYER_TAR_GZIP_MEDIA_TYPE,
+    OCI_LAYER_TAR_MEDIA_TYPE, OciDescriptor, OciImageConfig, OciImageManifest, OciRootFs,
+    OciRuntimeConfig, parse_sha256_digest,
 };
 use cowtree::{HeadStore, PackStore, VolumeId, WriterMode, digest_to_hex};
 use flate2::read::MultiGzDecoder;

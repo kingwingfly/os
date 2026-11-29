@@ -1,5 +1,6 @@
 //! Pure-Rust FIPS 180-4 SHA-256 implementation with serializable 105-byte resumable state
-//! (used by OCI Distribution v1.1 chunked uploads across Worker invocations and GUI bundle checks).
+//! (used by OCI Distribution v1.1 chunked uploads across Worker invocations, overlay CIDR
+//! derivation, and GUI bundle verification).
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;

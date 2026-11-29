@@ -11,6 +11,8 @@
 //! - Dropping local privilege via `set_cred` clears any ambient `RemoteCredRef` unless an explicit
 //!   lower-identity remote credential is passed, returning any token whose last live local holder
 //!   just dropped it so the host revokes it immediately over `ServiceAuth v2`.
+#[allow(unused_imports)]
+use os_net_policy::{RemoteScopeExt, NetScopeExt};
 use crate::local_cgroups::{
     CgroupSetEffect, CgroupTable, align_memory, normalize_cgroup_path, runtime_enforces_memory,
 };

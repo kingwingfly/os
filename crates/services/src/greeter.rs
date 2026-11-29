@@ -1,5 +1,6 @@
 //! Root-owned modal greeter and lock screen policy (`#61` `L5b`, Contract v2 §2.9).
-use abi::{Errno, gui::*};
+use abi::Errno;
+use os_gui_proto::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GreeterAction {
