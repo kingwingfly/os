@@ -17,6 +17,55 @@
   let pendingSelectSrSlug = null;
   let showCreateForm = false;
 
+  // Phase B3 Cloud IAM Admin state
+  let cloudApiReqSeq = 0;
+  const pendingCloudApi = new Map();
+  let iamOrgSlug = null;
+  let iamActiveTab = 'members';
+  let iamLoadedOrg = null;
+  let iamLoading = false;
+  let iamData = {
+    epoch: 1,
+    members: [],
+    roles: [],
+    bindings: [],
+    denies: [],
+    tagKeys: [],
+    tagValues: [],
+    serviceAccounts: [],
+    secPolicy: { disable_sa_key_creation: false, sso_only: false },
+    oidcProviders: [],
+    auditEvents: [],
+  };
+
+  function showToast(kind, text) {
+    const isErr = kind === 'error';
+    const toast = root.querySelector(isErr ? '[data-error-toast]' : '[data-notice-toast]');
+    const elText = root.querySelector(isErr ? '[data-error]' : '[data-notice]');
+    if (!toast || !elText) return;
+    elText.textContent = String(text || '');
+    toast.hidden = !text;
+    if (!isErr && text) {
+      if (noticeTimer) clearTimeout(noticeTimer);
+      noticeTimer = setTimeout(() => { toast.hidden = true; }, 4200);
+    }
+  }
+
+  function cloudApiCall(method, path, body = undefined) {
+    return new Promise((resolve, reject) => {
+      const req_id = ++cloudApiReqSeq;
+      const timer = setTimeout(() => {
+        pendingCloudApi.delete(req_id);
+        reject(new Error('Cloud API request timed out'));
+      }, 15000);
+      pendingCloudApi.set(req_id, {
+        resolve: resp => { clearTimeout(timer); resolve(resp); },
+        reject: err => { clearTimeout(timer); reject(err); },
+      });
+      send({ t: 'cloud_api', req_id, method, path, body: body === undefined ? null : body });
+    });
+  }
+
   function send(msg) {
     const raw = JSON.stringify(msg);
     if (new TextEncoder().encode(raw).length <= 3900) {
@@ -242,6 +291,259 @@
     if (fsBtn) {
       fsBtn.textContent = state.fullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen';
       fsBtn.disabled = busy;
+    }
+
+    renderIamSection(cloud, signedIn);
+  }
+
+  function renderIamSection(cloud, signedIn) {
+    const outCard = root.querySelector('[data-iam-signed-out]');
+    const adminWrap = root.querySelector('[data-iam-admin-wrap]');
+    if (!outCard || !adminWrap) return;
+    const ctx = signedIn ? cloud.context : null;
+    const orgs = ctx && Array.isArray(ctx.orgs) ? ctx.orgs : [];
+    if (!signedIn || !orgs.length) {
+      outCard.hidden = false;
+      adminWrap.hidden = true;
+      iamLoadedOrg = null;
+      return;
+    }
+    outCard.hidden = true;
+    adminWrap.hidden = false;
+    const org = orgs.find(o => o.slug === iamOrgSlug) || orgs.find(o => o.slug === selectedOrgSlug) || orgs[0];
+    iamOrgSlug = org.slug;
+    const orgSel = root.querySelector('[data-iam-org]');
+    if (orgSel) {
+      orgSel.replaceChildren();
+      for (const o of orgs) {
+        const opt = document.createElement('option');
+        opt.value = o.slug;
+        opt.textContent = o.display_name && o.display_name !== o.slug ? `${o.display_name} (${o.slug})` : o.slug;
+        opt.selected = o.slug === iamOrgSlug;
+        orgSel.append(opt);
+      }
+    }
+    const expRes = root.querySelector('[data-iam-exp-res]');
+    if (expRes && !expRes.value) expRes.value = `org:${iamOrgSlug}`;
+    const bindRes = root.querySelector('[data-iam-bind-res]');
+    if (bindRes && !bindRes.value) bindRes.value = `org:${iamOrgSlug}`;
+
+    for (const pill of root.querySelectorAll('[data-iam-tab]')) {
+      pill.classList.toggle('active', pill.dataset.iamTab === iamActiveTab);
+    }
+    for (const panel of root.querySelectorAll('[data-iam-panel]')) {
+      panel.hidden = panel.dataset.iamPanel !== iamActiveTab;
+    }
+
+    if (state?.section === 'iam' && iamLoadedOrg !== iamOrgSlug && !iamLoading) {
+      loadIamOrgData(iamOrgSlug);
+    }
+    renderIamData();
+  }
+
+  async function loadIamOrgData(orgSlug) {
+    if (!orgSlug) return;
+    iamLoading = true;
+    try {
+      const [mR, rR, bR, dR, tR, saR, spR, oidcR, audR] = await Promise.all([
+        cloudApiCall('GET', `/api/cloud/orgs/${orgSlug}/members`),
+        cloudApiCall('GET', `/api/cloud/orgs/${orgSlug}/iam/roles`),
+        cloudApiCall('GET', `/api/cloud/orgs/${orgSlug}/iam/bindings`),
+        cloudApiCall('GET', `/api/cloud/orgs/${orgSlug}/iam/deny`),
+        cloudApiCall('GET', `/api/cloud/orgs/${orgSlug}/tags/keys`),
+        cloudApiCall('GET', `/api/cloud/orgs/${orgSlug}/service-accounts`),
+        cloudApiCall('GET', `/api/cloud/orgs/${orgSlug}/security-policy`),
+        cloudApiCall('GET', `/api/cloud/orgs/${orgSlug}/oidc/providers`),
+        cloudApiCall('GET', `/api/cloud/orgs/${orgSlug}/audit?limit=40`),
+      ]);
+      iamLoadedOrg = orgSlug;
+      iamData = {
+        epoch: bR.body?.policy_epoch || rR.body?.policy_epoch || 1,
+        members: Array.isArray(mR.body?.members) ? mR.body.members : [],
+        roles: Array.isArray(rR.body?.roles) ? rR.body.roles : [],
+        bindings: Array.isArray(bR.body?.bindings) ? bR.body.bindings : [],
+        denies: Array.isArray(dR.body?.policies) ? dR.body.policies : [],
+        tagKeys: Array.isArray(tR.body?.keys) ? tR.body.keys : [],
+        tagValues: Array.isArray(tR.body?.values) ? tR.body.values : [],
+        serviceAccounts: Array.isArray(saR.body?.service_accounts) ? saR.body.service_accounts : [],
+        secPolicy: spR.body?.security_policy || { disable_sa_key_creation: false, sso_only: false },
+        oidcProviders: Array.isArray(oidcR.body?.providers) ? oidcR.body.providers : [],
+        auditEvents: Array.isArray(audR.body?.events) ? audR.body.events : [],
+      };
+      renderIamData();
+    } catch (err) {
+      showToast('error', err?.message || 'Failed loading Cloud IAM data');
+    } finally {
+      iamLoading = false;
+    }
+  }
+
+  function renderIamData() {
+    const epochBadge = root.querySelector('[data-iam-epoch-badge]');
+    if (epochBadge) epochBadge.textContent = `Epoch ${iamData.epoch || 1}`;
+
+    const memList = root.querySelector('[data-iam-members-list]');
+    if (memList) {
+      memList.replaceChildren();
+      if (!iamData.members.length) {
+        memList.append(el('div', 'iam-empty', 'No organization members.'));
+      } else {
+        for (const m of iamData.members) {
+          const row = el('div', 'iam-row');
+          const main = el('div', 'iam-row-main');
+          main.append(el('strong', null, m.username));
+          main.append(el('span', 'iam-row-sub', `uid=${m.uid}`));
+          const acts = el('div', 'iam-row-actions');
+          acts.append(el('span', 'badge', m.role));
+          row.append(main, acts);
+          memList.append(row);
+        }
+      }
+    }
+
+    const roleSel = root.querySelector('[data-iam-bind-role]');
+    if (roleSel && iamData.roles.length) {
+      const prev = roleSel.value;
+      roleSel.replaceChildren();
+      for (const r of iamData.roles) {
+        const opt = document.createElement('option');
+        opt.value = r.id;
+        opt.textContent = r.id;
+        if (r.id === prev) opt.selected = true;
+        roleSel.append(opt);
+      }
+    }
+
+    const bindList = root.querySelector('[data-iam-bindings-list]');
+    if (bindList) {
+      bindList.replaceChildren();
+      if (!iamData.bindings.length) {
+        bindList.append(el('div', 'iam-empty', 'No IAM bindings.'));
+      } else {
+        for (const b of iamData.bindings) {
+          const row = el('div', 'iam-row');
+          const main = el('div', 'iam-row-main');
+          main.append(el('strong', null, `${b.principal} → ${b.role}`));
+          const condTxt = b.condition?.expression ? ` · if ${b.condition.expression}` : '';
+          main.append(el('span', 'iam-row-sub', `${b.resource_id}${b.synthetic ? ' (membership)' : ''}${condTxt}`));
+          const acts = el('div', 'iam-row-actions');
+          if (!b.synthetic) {
+            const del = el('button', 'btn-secondary', 'Remove');
+            del.type = 'button';
+            del.dataset.iamUnbindId = b.id;
+            acts.append(del);
+          }
+          row.append(main, acts);
+          bindList.append(row);
+        }
+      }
+    }
+
+    const denyList = root.querySelector('[data-iam-deny-list]');
+    if (denyList) {
+      denyList.replaceChildren();
+      if (!iamData.denies.length) {
+        denyList.append(el('div', 'iam-empty', 'No Explicit Deny policies.'));
+      } else {
+        for (const p of iamData.denies) {
+          const row = el('div', 'iam-row');
+          const main = el('div', 'iam-row-main');
+          main.append(el('strong', null, p.display_name || p.id));
+          main.append(el('span', 'iam-row-sub', `${p.resource_id} · ${(p.rules || []).length} rule(s)`));
+          const acts = el('div', 'iam-row-actions');
+          const del = el('button', 'btn-secondary', 'Delete');
+          del.type = 'button';
+          del.dataset.iamDenyDel = p.id;
+          acts.append(del);
+          row.append(main, acts);
+          denyList.append(row);
+        }
+      }
+    }
+
+    const tagsList = root.querySelector('[data-iam-tags-list]');
+    if (tagsList) {
+      tagsList.replaceChildren();
+      if (!iamData.tagKeys.length) {
+        tagsList.append(el('div', 'iam-empty', 'No governed tag keys defined yet.'));
+      } else {
+        for (const k of iamData.tagKeys) {
+          const vals = iamData.tagValues
+            .filter(v => v.key_short_name === k.short_name)
+            .map(v => v.short_name);
+          const row = el('div', 'iam-row');
+          const main = el('div', 'iam-row-main');
+          main.append(el('strong', null, k.short_name));
+          main.append(el('span', 'iam-row-sub', vals.length ? `Values: ${vals.join(', ')}` : 'No values yet'));
+          row.append(main);
+          tagsList.append(row);
+        }
+      }
+    }
+
+    const saList = root.querySelector('[data-iam-sa-list]');
+    if (saList) {
+      saList.replaceChildren();
+      if (!iamData.serviceAccounts.length) {
+        saList.append(el('div', 'iam-empty', 'No service accounts in this organization.'));
+      } else {
+        for (const sa of iamData.serviceAccounts) {
+          const row = el('div', 'iam-row');
+          const main = el('div', 'iam-row-main');
+          main.append(el('strong', null, `${sa.slug} (${sa.disabled ? 'disabled' : 'active'})`));
+          main.append(el('span', 'iam-row-sub', `${sa.email} · posix_uid=${sa.posix_uid}`));
+          const acts = el('div', 'iam-row-actions');
+          const tokBtn = el('button', 'btn-secondary', 'Mint Token');
+          tokBtn.type = 'button';
+          tokBtn.dataset.iamSaToken = sa.slug;
+          const togBtn = el('button', 'btn-secondary', sa.disabled ? 'Enable' : 'Disable');
+          togBtn.type = 'button';
+          togBtn.dataset.iamSaToggle = sa.slug;
+          togBtn.dataset.iamSaDisabled = String(Boolean(sa.disabled));
+          acts.append(tokBtn, togBtn);
+          row.append(main, acts);
+          saList.append(row);
+        }
+      }
+    }
+
+    const noKeysBtn = root.querySelector('[data-iam-sec-nokeys]');
+    if (noKeysBtn) noKeysBtn.setAttribute('aria-checked', String(Boolean(iamData.secPolicy?.disable_sa_key_creation)));
+    const ssoBtn = root.querySelector('[data-iam-sec-sso]');
+    if (ssoBtn) ssoBtn.setAttribute('aria-checked', String(Boolean(iamData.secPolicy?.sso_only)));
+
+    const oidcList = root.querySelector('[data-iam-oidc-list]');
+    if (oidcList) {
+      oidcList.replaceChildren();
+      if (!iamData.oidcProviders.length) {
+        oidcList.append(el('div', 'iam-empty', 'No organization OIDC providers configured.'));
+      } else {
+        for (const p of iamData.oidcProviders) {
+          const row = el('div', 'iam-row');
+          const main = el('div', 'iam-row-main');
+          main.append(el('strong', null, `${p.display_name || p.slug} (${p.slug})`));
+          main.append(el('span', 'iam-row-sub', `${p.issuer}${p.verified_domain ? ` · domain=${p.verified_domain}` : ''}`));
+          row.append(main, el('span', 'badge', p.enabled ? 'enabled' : 'disabled'));
+          oidcList.append(row);
+        }
+      }
+    }
+
+    const auditList = root.querySelector('[data-iam-audit-list]');
+    if (auditList) {
+      auditList.replaceChildren();
+      if (!iamData.auditEvents.length) {
+        auditList.append(el('div', 'iam-empty', 'No audit events recorded yet.'));
+      } else {
+        for (const ev of iamData.auditEvents) {
+          const row = el('div', 'iam-row');
+          const main = el('div', 'iam-row-main');
+          main.append(el('strong', null, `#${ev.seq} ${ev.action}`));
+          main.append(el('span', 'iam-row-sub', `${ev.actor_principal} → ${ev.resource_id}${ev.detail ? ` · ${ev.detail}` : ''}`));
+          row.append(main, el('span', 'badge', ev.decision));
+          auditList.append(row);
+        }
+      }
     }
   }
 
@@ -583,6 +885,185 @@
     } else if (e.target.matches('#cloud-sr-new-backing')) {
       const wrap = root.querySelector('[data-sr-image-wrap]');
       if (wrap) wrap.hidden = e.target.value !== 'oci';
+    } else if (e.target.matches('[data-iam-org]')) {
+      iamOrgSlug = e.target.value;
+      iamLoadedOrg = null;
+      const expRes = root.querySelector('[data-iam-exp-res]');
+      if (expRes) expRes.value = `org:${iamOrgSlug}`;
+      const bindRes = root.querySelector('[data-iam-bind-res]');
+      if (bindRes) bindRes.value = `org:${iamOrgSlug}`;
+      loadIamOrgData(iamOrgSlug);
+    }
+  });
+
+  root.addEventListener('click', async e => {
+    const tabBtn = e.target.closest('[data-iam-tab]');
+    if (tabBtn) {
+      iamActiveTab = tabBtn.dataset.iamTab;
+      renderIamSection(state?.cloud || {}, Boolean(state?.cloud?.signed_in));
+      return;
+    }
+    if (e.target.closest('[data-iam-go-accounts]')) {
+      send({ t: 'select_section', section: 'accounts' });
+      return;
+    }
+    if (e.target.closest('[data-iam-refresh]')) {
+      if (iamOrgSlug) loadIamOrgData(iamOrgSlug);
+      return;
+    }
+    if (e.target.closest('[data-iam-member-add]')) {
+      const u = root.querySelector('[data-iam-member-user]')?.value?.trim();
+      const role = root.querySelector('[data-iam-member-role]')?.value || 'member';
+      if (!u || !iamOrgSlug) return;
+      const resp = await cloudApiCall('POST', `/api/cloud/orgs/${iamOrgSlug}/members`, { username: u, role });
+      if (resp.status >= 200 && resp.status < 300) {
+        showToast('notice', `Updated member ${u} (${role})`);
+        loadIamOrgData(iamOrgSlug);
+      } else {
+        showToast('error', resp.body?.error || `HTTP ${resp.status}`);
+      }
+      return;
+    }
+    if (e.target.closest('[data-iam-exp-run]')) {
+      const resource_id = root.querySelector('[data-iam-exp-res]')?.value?.trim();
+      const permission = root.querySelector('[data-iam-exp-perm]')?.value?.trim();
+      const principal = root.querySelector('[data-iam-exp-principal]')?.value?.trim() || null;
+      if (!resource_id || !permission || !iamOrgSlug) return;
+      const resp = await cloudApiCall('POST', `/api/cloud/orgs/${iamOrgSlug}/iam/test`, {
+        resource_id, permission, principal,
+      });
+      const box = root.querySelector('[data-iam-explain-result]');
+      if (resp.status === 200 && box) {
+        const r = resp.body;
+        box.hidden = false;
+        box.className = `iam-explain-box ${r.allowed ? 'allow' : 'deny'}`;
+        box.textContent = `${r.allowed ? 'ALLOW' : 'DENY'} (${r.effect}) — ${r.reason}`;
+      } else {
+        showToast('error', resp.body?.error || `HTTP ${resp.status}`);
+      }
+      return;
+    }
+    if (e.target.closest('[data-iam-bind-add]')) {
+      const resource_id = root.querySelector('[data-iam-bind-res]')?.value?.trim();
+      const principal = root.querySelector('[data-iam-bind-principal]')?.value?.trim();
+      const role = root.querySelector('[data-iam-bind-role]')?.value;
+      const condExpr = root.querySelector('[data-iam-bind-cond]')?.value?.trim();
+      if (!resource_id || !principal || !role || !iamOrgSlug) return;
+      const condition = condExpr ? { expression: condExpr } : null;
+      const resp = await cloudApiCall('POST', `/api/cloud/orgs/${iamOrgSlug}/iam/bindings`, {
+        resource_id, principal, role, condition,
+      });
+      if (resp.status >= 200 && resp.status < 300) {
+        showToast('notice', `Bound ${principal} → ${role}`);
+        loadIamOrgData(iamOrgSlug);
+      } else {
+        showToast('error', resp.body?.error || `HTTP ${resp.status}`);
+      }
+      return;
+    }
+    const unbindBtn = e.target.closest('[data-iam-unbind-id]');
+    if (unbindBtn && iamOrgSlug) {
+      const resp = await cloudApiCall('DELETE', `/api/cloud/orgs/${iamOrgSlug}/iam/bindings/${unbindBtn.dataset.iamUnbindId}`);
+      if (resp.status >= 200 && resp.status < 300) {
+        showToast('notice', 'Removed IAM binding');
+        loadIamOrgData(iamOrgSlug);
+      } else {
+        showToast('error', resp.body?.error || `HTTP ${resp.status}`);
+      }
+      return;
+    }
+    const denyDel = e.target.closest('[data-iam-deny-del]');
+    if (denyDel && iamOrgSlug) {
+      const resp = await cloudApiCall('DELETE', `/api/cloud/orgs/${iamOrgSlug}/iam/deny/${denyDel.dataset.iamDenyDel}`);
+      if (resp.status >= 200 && resp.status < 300) {
+        showToast('notice', 'Deleted Deny policy');
+        loadIamOrgData(iamOrgSlug);
+      } else {
+        showToast('error', resp.body?.error || `HTTP ${resp.status}`);
+      }
+      return;
+    }
+    if (e.target.closest('[data-iam-tag-create]')) {
+      const k = root.querySelector('[data-iam-tag-key]')?.value?.trim();
+      const v = root.querySelector('[data-iam-tag-val]')?.value?.trim();
+      if (!k || !iamOrgSlug) return;
+      const kr = await cloudApiCall('POST', `/api/cloud/orgs/${iamOrgSlug}/tags/keys`, { short_name: k });
+      if (kr.status >= 400 && kr.status !== 409) {
+        showToast('error', kr.body?.error || `HTTP ${kr.status}`);
+        return;
+      }
+      if (v) {
+        const vr = await cloudApiCall('POST', `/api/cloud/orgs/${iamOrgSlug}/tags/keys/${k}/values`, { short_name: v });
+        if (vr.status >= 400 && vr.status !== 409) {
+          showToast('error', vr.body?.error || `HTTP ${vr.status}`);
+          return;
+        }
+      }
+      showToast('notice', v ? `Created tag ${k}=${v}` : `Created tag key ${k}`);
+      loadIamOrgData(iamOrgSlug);
+      return;
+    }
+    if (e.target.closest('[data-iam-sa-create]')) {
+      const slug = root.querySelector('[data-iam-sa-slug]')?.value?.trim();
+      const display_name = root.querySelector('[data-iam-sa-name]')?.value?.trim() || '';
+      if (!slug || !iamOrgSlug) return;
+      const resp = await cloudApiCall('POST', `/api/cloud/orgs/${iamOrgSlug}/service-accounts`, { slug, display_name });
+      if (resp.status >= 200 && resp.status < 300) {
+        showToast('notice', `Created Service Account ${slug}`);
+        loadIamOrgData(iamOrgSlug);
+      } else {
+        showToast('error', resp.body?.error || `HTTP ${resp.status}`);
+      }
+      return;
+    }
+    const saTok = e.target.closest('[data-iam-sa-token]');
+    if (saTok && iamOrgSlug) {
+      const slug = saTok.dataset.iamSaToken;
+      const resp = await cloudApiCall('POST', `/api/cloud/orgs/${iamOrgSlug}/service-accounts/${slug}/token`, {});
+      const box = root.querySelector('[data-iam-sa-token-box]');
+      if (resp.status === 200 && box) {
+        box.hidden = false;
+        box.textContent = `Minted actAs token for ${resp.body.principal} (expires in ${resp.body.expires_in}s, instance=${resp.body.instance_id}): ${resp.body.access_token}`;
+        showToast('notice', `Minted short-lived token for ${slug}`);
+        loadIamOrgData(iamOrgSlug);
+      } else {
+        showToast('error', resp.body?.error || `HTTP ${resp.status}`);
+      }
+      return;
+    }
+    const saTog = e.target.closest('[data-iam-sa-toggle]');
+    if (saTog && iamOrgSlug) {
+      const slug = saTog.dataset.iamSaToggle;
+      const nextDisabled = saTog.dataset.iamSaDisabled !== 'true';
+      const resp = await cloudApiCall('PATCH', `/api/cloud/orgs/${iamOrgSlug}/service-accounts/${slug}`, { disabled: nextDisabled });
+      if (resp.status >= 200 && resp.status < 300) {
+        showToast('notice', `${nextDisabled ? 'Disabled' : 'Enabled'} ${slug}`);
+        loadIamOrgData(iamOrgSlug);
+      } else {
+        showToast('error', resp.body?.error || `HTTP ${resp.status}`);
+      }
+      return;
+    }
+    if (e.target.closest('[data-iam-sec-nokeys]') && iamOrgSlug) {
+      const next = !Boolean(iamData.secPolicy?.disable_sa_key_creation);
+      const resp = await cloudApiCall('PUT', `/api/cloud/orgs/${iamOrgSlug}/security-policy`, { disable_sa_key_creation: next });
+      if (resp.status >= 200 && resp.status < 300) {
+        showToast('notice', `Static SA keys ${next ? 'disabled' : 'enabled'}`);
+        loadIamOrgData(iamOrgSlug);
+      } else {
+        showToast('error', resp.body?.error || `HTTP ${resp.status}`);
+      }
+      return;
+    }
+    if (e.target.closest('[data-iam-sec-sso]') && iamOrgSlug) {
+      const next = !Boolean(iamData.secPolicy?.sso_only);
+      const resp = await cloudApiCall('PUT', `/api/cloud/orgs/${iamOrgSlug}/security-policy`, { sso_only: next });
+      if (resp.status >= 200 && resp.status < 300) {
+        showToast('notice', `SSO-only policy ${next ? 'enabled' : 'disabled'}`);
+        loadIamOrgData(iamOrgSlug);
+      } else {
+        showToast('error', resp.body?.error || `HTTP ${resp.status}`);
+      }
     }
   });
 
@@ -611,6 +1092,12 @@
     if (msg.t === 'snapshot') {
       state = msg;
       render();
+    } else if (msg.t === 'cloud_api_reply') {
+      const pending = pendingCloudApi.get(msg.req_id);
+      if (pending) {
+        pendingCloudApi.delete(msg.req_id);
+        pending.resolve({ status: msg.status, body: msg.body });
+      }
     } else if (msg.t === 'paste' && typeof msg.text === 'string' && msg.text) {
       const el = document.activeElement;
       if ((el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) && !el.disabled && !el.readOnly) {

@@ -130,6 +130,7 @@ pub fn save_settings_file_atomic(path: &Path, settings: &DesktopSettingsFile) ->
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsSection {
     Accounts,
+    Iam,
     System,
     Appearance,
 }
@@ -137,6 +138,7 @@ pub enum SettingsSection {
 impl SettingsSection {
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "iam" | "governance" | "cloud-iam" => Self::Iam,
             "system" | "users" | "local" => Self::System,
             "appearance" | "dock" | "display" => Self::Appearance,
             _ => Self::Accounts,
@@ -146,6 +148,7 @@ impl SettingsSection {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Accounts => "accounts",
+            Self::Iam => "iam",
             Self::System => "system",
             Self::Appearance => "appearance",
         }
@@ -210,6 +213,13 @@ pub enum SettingsUiMsg {
     CopyText {
         text: String,
     },
+    CloudApi {
+        req_id: u32,
+        method: String,
+        path: String,
+        #[serde(default)]
+        body: Option<serde_json::Value>,
+    },
 }
 
 /// Control request accepted on `/run/user/<uid>/settings.sock`.
@@ -259,6 +269,11 @@ pub enum SettingsHostMsg {
     },
     Paste {
         text: String,
+    },
+    CloudApiReply {
+        req_id: u32,
+        status: u16,
+        body: serde_json::Value,
     },
 }
 

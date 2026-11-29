@@ -15,6 +15,7 @@ mod fds;
 mod files;
 mod guests;
 mod iam;
+mod identity;
 mod jobs;
 mod machine;
 mod net_gateway;
@@ -193,20 +194,25 @@ pub async fn main(req: Request, env: Env, ctx: Context) -> Result<Response> {
         return node_auth::gateway(req, &env).await;
     }
     // Cookie-less `X-Process-Token` requests on `/api/volumes/*`, `/api/cloud/*`, `/api/fs`,
-    // and `/api/fs/data` (e.g. headless `os-native` worker nodes or `sysrootctl`) bypass
-    // guest-cookie injection while still enforcing same-origin CSRF whenever `Origin` is present.
+    // and `/api/fs/data`, plus public token-exchange endpoints `/api/cloud/auth/*` and
+    // `/api/cloud/oidc/*`, bypass guest-cookie injection while still enforcing same-origin CSRF
+    // whenever `Origin` is present.
+    let no_cookies = auth::cookie_token(&req, auth::COOKIE).is_none()
+        && auth::cookie_token(&req, auth::GUEST_COOKIE).is_none();
     let cookieless_token = req
         .headers()
         .get("X-Process-Token")?
         .is_some_and(|t| !t.is_empty())
-        && auth::cookie_token(&req, auth::COOKIE).is_none()
-        && auth::cookie_token(&req, auth::GUEST_COOKIE).is_none();
-    if cookieless_token
+        && no_cookies;
+    let cookieless_cloud_exchange = no_cookies
+        && (path.starts_with("/api/cloud/auth/") || path.starts_with("/api/cloud/oidc/"));
+    if (cookieless_token
         && (path.starts_with("/api/volumes/")
             || path == "/api/cloud"
             || path.starts_with("/api/cloud/")
             || path == "/api/fs"
-            || path == "/api/fs/data")
+            || path == "/api/fs/data"))
+        || cookieless_cloud_exchange
     {
         if let Some(origin) = req.headers().get("Origin")?
             && origin != req.url()?.origin().ascii_serialization()

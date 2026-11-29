@@ -36,6 +36,13 @@ Usage:
   iamctl oslogin group <ORG> [--json]
   iamctl posix get <ORG> <NS> <SYSROOT> [--json]
   iamctl posix set <ORG> <NS> <SYSROOT> [--root-squash <true|false>] [--fs-group <GID>] [--json]
+  iamctl sa list|create|disable|enable|delete <ORG> [<SLUG>] [--name <DISPLAY>] [--desc <DESC>] [--json]
+  iamctl sa key list|create|revoke <ORG> <SA> [<KID>] [--ttl <SECS>] [--json]
+  iamctl sa token <ORG> <SA> [--ttl <SECS>] [--instance <ID>] [--json]
+  iamctl sa wi list|bind|unbind <ORG> <SA> [...] [--json]
+  iamctl oidc list|create|delete <ORG> [...] [--json]
+  iamctl secpolicy get|set <ORG> [--disable-sa-keys <true|false>] [--sso-only <true|false>] [--json]
+  iamctl audit <ORG> [--limit <N>] [--action <ACTION>] [--json]
 ";
 
 fn batch_call(call: Call) -> Result<Value, abi::Error> {
@@ -155,6 +162,10 @@ fn dispatch(args: &[String], as_json: bool) -> Result<(), String> {
         "explain" | "test" => cmd_explain(&args[1..], as_json),
         "oslogin" => cmd_oslogin(&args[1..], as_json),
         "posix" => cmd_posix(&args[1..], as_json),
+        "sa" => cmd_sa(&args[1..], as_json),
+        "oidc" => cmd_oidc(&args[1..], as_json),
+        "secpolicy" => cmd_secpolicy(&args[1..], as_json),
+        "audit" => cmd_audit(&args[1..], as_json),
         other => Err(format!("unknown subcommand '{other}'\n{USAGE}")),
     }
 }
@@ -971,4 +982,473 @@ fn cmd_posix(args: &[String], as_json: bool) -> Result<(), String> {
         }
         _ => Err("usage: iamctl posix <get|set> ...".into()),
     }
+}
+
+fn parse_bool_flag(raw: &str, name: &str) -> Result<bool, String> {
+    match raw {
+        "true" | "1" | "on" | "yes" => Ok(true),
+        "false" | "0" | "off" | "no" => Ok(false),
+        _ => Err(format!("expected true or false for {name}")),
+    }
+}
+
+fn cmd_sa(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("list") => {
+            let org = args.get(1).ok_or("usage: iamctl sa list <ORG>")?;
+            let body = check_status(cloud_api(
+                "GET",
+                &format!("/api/cloud/orgs/{org}/service-accounts"),
+                None,
+            )?)?;
+            if as_json {
+                return print_json(&body);
+            }
+            println!("{:<20} {:<10} {:<10} {}", "SLUG", "POSIX_UID", "STATE", "EMAIL");
+            for s in body["service_accounts"].as_array().into_iter().flatten() {
+                let st = if s["disabled"].as_bool().unwrap_or(false) {
+                    "disabled"
+                } else {
+                    "active"
+                };
+                println!(
+                    "{:<20} {:<10} {:<10} {}",
+                    s["slug"].as_str().unwrap_or(""),
+                    s["posix_uid"].as_u64().unwrap_or(0),
+                    st,
+                    s["email"].as_str().unwrap_or(""),
+                );
+            }
+            Ok(())
+        }
+        Some("create") => {
+            let org = args.get(1).ok_or("usage: iamctl sa create <ORG> <SLUG>")?;
+            let slug = args.get(2).ok_or("usage: iamctl sa create <ORG> <SLUG>")?;
+            let mut display_name = String::new();
+            let mut desc = String::new();
+            let mut i = 3usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--name" => {
+                        display_name = args.get(i + 1).ok_or("--name requires a value")?.clone();
+                        i += 2;
+                    }
+                    "--desc" => {
+                        desc = args.get(i + 1).ok_or("--desc requires a value")?.clone();
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown option '{other}'")),
+                }
+            }
+            let body = check_status(cloud_api(
+                "POST",
+                &format!("/api/cloud/orgs/{org}/service-accounts"),
+                Some(json!({
+                    "slug": slug,
+                    "display_name": display_name,
+                    "description": desc,
+                })),
+            )?)?;
+            if as_json {
+                return print_json(&body);
+            }
+            println!(
+                "Created service account {} (posix_uid={})",
+                body["service_account"]["email"].as_str().unwrap_or(slug),
+                body["service_account"]["posix_uid"].as_u64().unwrap_or(0),
+            );
+            Ok(())
+        }
+        Some(act @ ("disable" | "enable")) => {
+            let org = args.get(1).ok_or("usage: iamctl sa disable|enable <ORG> <SLUG>")?;
+            let slug = args.get(2).ok_or("usage: iamctl sa disable|enable <ORG> <SLUG>")?;
+            let disabled = act == "disable";
+            let body = check_status(cloud_api(
+                "PATCH",
+                &format!("/api/cloud/orgs/{org}/service-accounts/{slug}"),
+                Some(json!({ "disabled": disabled })),
+            )?)?;
+            if as_json {
+                return print_json(&body);
+            }
+            println!(
+                "{} service account {}",
+                if disabled { "Disabled" } else { "Enabled" },
+                body["service_account"]["id"].as_str().unwrap_or(slug),
+            );
+            Ok(())
+        }
+        Some("delete") => {
+            let org = args.get(1).ok_or("usage: iamctl sa delete <ORG> <SLUG>")?;
+            let slug = args.get(2).ok_or("usage: iamctl sa delete <ORG> <SLUG>")?;
+            let body = check_status(cloud_api(
+                "DELETE",
+                &format!("/api/cloud/orgs/{org}/service-accounts/{slug}"),
+                None,
+            )?)?;
+            if as_json {
+                return print_json(&body);
+            }
+            println!("Deleted service account {}", body["deleted"].as_str().unwrap_or(slug));
+            Ok(())
+        }
+        Some("token") => {
+            let org = args.get(1).ok_or("usage: iamctl sa token <ORG> <SA> [--ttl <SECS>]")?;
+            let sa = args.get(2).ok_or("usage: iamctl sa token <ORG> <SA>")?;
+            let mut ttl: Option<u64> = None;
+            let mut inst: Option<String> = None;
+            let mut i = 3usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--ttl" => {
+                        ttl = Some(
+                            args.get(i + 1)
+                                .ok_or("--ttl requires seconds")?
+                                .parse::<u64>()
+                                .map_err(|_| "invalid numeric --ttl")?,
+                        );
+                        i += 2;
+                    }
+                    "--instance" => {
+                        inst = Some(args.get(i + 1).ok_or("--instance requires an ID")?.clone());
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown option '{other}'")),
+                }
+            }
+            let body = check_status(cloud_api(
+                "POST",
+                &format!("/api/cloud/orgs/{org}/service-accounts/{sa}/token"),
+                Some(json!({ "ttl_secs": ttl, "instance_id": inst })),
+            )?)?;
+            if as_json {
+                return print_json(&body);
+            }
+            println!("Principal:   {}", body["principal"].as_str().unwrap_or(""));
+            println!("Instance ID: {}", body["instance_id"].as_str().unwrap_or(""));
+            println!("Expires In:  {}s", body["expires_in"].as_u64().unwrap_or(0));
+            println!("Token:       {}", body["access_token"].as_str().unwrap_or(""));
+            Ok(())
+        }
+        Some("key") => match args.get(1).map(String::as_str) {
+            Some("list") => {
+                let org = args.get(2).ok_or("usage: iamctl sa key list <ORG> <SA>")?;
+                let sa = args.get(3).ok_or("usage: iamctl sa key list <ORG> <SA>")?;
+                let body = check_status(cloud_api(
+                    "GET",
+                    &format!("/api/cloud/orgs/{org}/service-accounts/{sa}/keys"),
+                    None,
+                )?)?;
+                if as_json {
+                    return print_json(&body);
+                }
+                println!("{:<22} {:<8} {}", "KID", "ALG", "STATUS");
+                for k in body["keys"].as_array().into_iter().flatten() {
+                    let st = if k["revoked"].as_bool().unwrap_or(false) {
+                        "revoked"
+                    } else {
+                        "active"
+                    };
+                    println!(
+                        "{:<22} {:<8} {}",
+                        k["kid"].as_str().unwrap_or(""),
+                        k["algorithm"].as_str().unwrap_or(""),
+                        st,
+                    );
+                }
+                Ok(())
+            }
+            Some("create") => {
+                let org = args.get(2).ok_or("usage: iamctl sa key create <ORG> <SA> [--ttl <SECS>]")?;
+                let sa = args.get(3).ok_or("usage: iamctl sa key create <ORG> <SA>")?;
+                let mut ttl: Option<u64> = None;
+                if args.get(4).map(String::as_str) == Some("--ttl") {
+                    ttl = Some(
+                        args.get(5)
+                            .ok_or("--ttl requires seconds")?
+                            .parse::<u64>()
+                            .map_err(|_| "invalid numeric --ttl")?,
+                    );
+                }
+                let body = check_status(cloud_api(
+                    "POST",
+                    &format!("/api/cloud/orgs/{org}/service-accounts/{sa}/keys"),
+                    Some(json!({ "ttl_secs": ttl })),
+                )?)?;
+                print_json(&body)
+            }
+            Some("revoke") => {
+                let org = args.get(2).ok_or("usage: iamctl sa key revoke <ORG> <SA> <KID>")?;
+                let sa = args.get(3).ok_or("usage: iamctl sa key revoke <ORG> <SA> <KID>")?;
+                let kid = args.get(4).ok_or("usage: iamctl sa key revoke <ORG> <SA> <KID>")?;
+                let body = check_status(cloud_api(
+                    "DELETE",
+                    &format!("/api/cloud/orgs/{org}/service-accounts/{sa}/keys/{kid}"),
+                    None,
+                )?)?;
+                if as_json {
+                    return print_json(&body);
+                }
+                println!("Revoked SA key {}", body["revoked_kid"].as_str().unwrap_or(kid));
+                Ok(())
+            }
+            _ => Err("usage: iamctl sa key <list|create|revoke> ...".into()),
+        },
+        Some("wi") => match args.get(1).map(String::as_str) {
+            Some("list") => {
+                let org = args.get(2).ok_or("usage: iamctl sa wi list <ORG> <SA>")?;
+                let sa = args.get(3).ok_or("usage: iamctl sa wi list <ORG> <SA>")?;
+                let body = check_status(cloud_api(
+                    "GET",
+                    &format!("/api/cloud/orgs/{org}/service-accounts/{sa}/workload-identities"),
+                    None,
+                )?)?;
+                if as_json {
+                    return print_json(&body);
+                }
+                println!("{:<20} {:<14} {:<30} {}", "ID", "KIND", "ISSUER", "SUBJECT");
+                for w in body["workload_identities"].as_array().into_iter().flatten() {
+                    println!(
+                        "{:<20} {:<14} {:<30} {}",
+                        w["id"].as_str().unwrap_or(""),
+                        w["provider_kind"].as_str().unwrap_or(""),
+                        w["issuer"].as_str().unwrap_or(""),
+                        w["subject_pattern"].as_str().unwrap_or(""),
+                    );
+                }
+                Ok(())
+            }
+            Some("bind") => {
+                let org = args.get(2).ok_or("usage: iamctl sa wi bind <ORG> <SA> --kind <k8s|cf_container|oidc> --issuer <URL> --subject <PAT> [--aud <AUD>] [--jwks-url <URL>]")?;
+                let sa = args.get(3).ok_or("missing SA slug")?;
+                let mut kind = String::new();
+                let mut issuer = String::new();
+                let mut subject = String::new();
+                let mut audience = String::new();
+                let mut jwks_url: Option<String> = None;
+                let mut i = 4usize;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--kind" => {
+                            kind = args.get(i + 1).ok_or("--kind requires a value")?.clone();
+                            i += 2;
+                        }
+                        "--issuer" => {
+                            issuer = args.get(i + 1).ok_or("--issuer requires a value")?.clone();
+                            i += 2;
+                        }
+                        "--subject" => {
+                            subject = args.get(i + 1).ok_or("--subject requires a value")?.clone();
+                            i += 2;
+                        }
+                        "--aud" => {
+                            audience = args.get(i + 1).ok_or("--aud requires a value")?.clone();
+                            i += 2;
+                        }
+                        "--jwks-url" => {
+                            jwks_url = Some(args.get(i + 1).ok_or("--jwks-url requires a value")?.clone());
+                            i += 2;
+                        }
+                        other => return Err(format!("unknown option '{other}'")),
+                    }
+                }
+                let body = check_status(cloud_api(
+                    "POST",
+                    &format!("/api/cloud/orgs/{org}/service-accounts/{sa}/workload-identities"),
+                    Some(json!({
+                        "provider_kind": kind,
+                        "issuer": issuer,
+                        "subject_pattern": subject,
+                        "audience": audience,
+                        "jwks_url": jwks_url,
+                    })),
+                )?)?;
+                if as_json {
+                    return print_json(&body);
+                }
+                println!(
+                    "Created workload identity binding {}",
+                    body["workload_identity"]["id"].as_str().unwrap_or("")
+                );
+                Ok(())
+            }
+            Some("unbind") => {
+                let org = args.get(2).ok_or("usage: iamctl sa wi unbind <ORG> <SA> <ID>")?;
+                let sa = args.get(3).ok_or("usage: iamctl sa wi unbind <ORG> <SA> <ID>")?;
+                let id = args.get(4).ok_or("usage: iamctl sa wi unbind <ORG> <SA> <ID>")?;
+                let body = check_status(cloud_api(
+                    "DELETE",
+                    &format!("/api/cloud/orgs/{org}/service-accounts/{sa}/workload-identities/{id}"),
+                    None,
+                )?)?;
+                if as_json {
+                    return print_json(&body);
+                }
+                println!("Deleted workload identity binding {}", body["deleted"].as_str().unwrap_or(id));
+                Ok(())
+            }
+            _ => Err("usage: iamctl sa wi <list|bind|unbind> ...".into()),
+        },
+        _ => Err("usage: iamctl sa <list|create|disable|enable|delete|key|token|wi> ...".into()),
+    }
+}
+
+fn cmd_oidc(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("list") => {
+            let org = args.get(1).ok_or("usage: iamctl oidc list <ORG>")?;
+            let body = check_status(cloud_api(
+                "GET",
+                &format!("/api/cloud/orgs/{org}/oidc/providers"),
+                None,
+            )?)?;
+            if as_json {
+                return print_json(&body);
+            }
+            println!("{:<18} {:<30} {:<20} {}", "SLUG", "ISSUER", "DOMAIN", "SYNC_GROUPS");
+            for p in body["providers"].as_array().into_iter().flatten() {
+                println!(
+                    "{:<18} {:<30} {:<20} {}",
+                    p["slug"].as_str().unwrap_or(""),
+                    p["issuer"].as_str().unwrap_or(""),
+                    p["verified_domain"].as_str().unwrap_or("-"),
+                    p["sync_groups"].as_bool().unwrap_or(false),
+                );
+            }
+            Ok(())
+        }
+        Some("delete") => {
+            let org = args.get(1).ok_or("usage: iamctl oidc delete <ORG> <SLUG>")?;
+            let slug = args.get(2).ok_or("usage: iamctl oidc delete <ORG> <SLUG>")?;
+            let body = check_status(cloud_api(
+                "DELETE",
+                &format!("/api/cloud/orgs/{org}/oidc/providers/{slug}"),
+                None,
+            )?)?;
+            if as_json {
+                return print_json(&body);
+            }
+            println!("Deleted OIDC provider {}", body["deleted"].as_str().unwrap_or(slug));
+            Ok(())
+        }
+        _ => Err("usage: iamctl oidc <list|delete> <ORG> ...".into()),
+    }
+}
+
+fn cmd_secpolicy(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("get") => {
+            let org = args.get(1).ok_or("usage: iamctl secpolicy get <ORG>")?;
+            let body = check_status(cloud_api(
+                "GET",
+                &format!("/api/cloud/orgs/{org}/security-policy"),
+                None,
+            )?)?;
+            if as_json {
+                return print_json(&body);
+            }
+            let sp = &body["security_policy"];
+            println!(
+                "org={} disable_sa_key_creation={} sso_only={}",
+                sp["org_id"].as_str().unwrap_or(""),
+                sp["disable_sa_key_creation"].as_bool().unwrap_or(false),
+                sp["sso_only"].as_bool().unwrap_or(false),
+            );
+            Ok(())
+        }
+        Some("set") => {
+            let org = args.get(1).ok_or("usage: iamctl secpolicy set <ORG> [--disable-sa-keys <bool>] [--sso-only <bool>]")?;
+            let mut disable_sa_keys: Option<bool> = None;
+            let mut sso_only: Option<bool> = None;
+            let mut i = 2usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--disable-sa-keys" => {
+                        let raw = args.get(i + 1).ok_or("--disable-sa-keys requires true|false")?;
+                        disable_sa_keys = Some(parse_bool_flag(raw, "--disable-sa-keys")?);
+                        i += 2;
+                    }
+                    "--sso-only" => {
+                        let raw = args.get(i + 1).ok_or("--sso-only requires true|false")?;
+                        sso_only = Some(parse_bool_flag(raw, "--sso-only")?);
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown option '{other}'")),
+                }
+            }
+            let body = check_status(cloud_api(
+                "PUT",
+                &format!("/api/cloud/orgs/{org}/security-policy"),
+                Some(json!({
+                    "disable_sa_key_creation": disable_sa_keys,
+                    "sso_only": sso_only,
+                })),
+            )?)?;
+            if as_json {
+                return print_json(&body);
+            }
+            let sp = &body["security_policy"];
+            println!(
+                "Updated security policy: disable_sa_key_creation={} sso_only={}",
+                sp["disable_sa_key_creation"].as_bool().unwrap_or(false),
+                sp["sso_only"].as_bool().unwrap_or(false),
+            );
+            Ok(())
+        }
+        _ => Err("usage: iamctl secpolicy <get|set> <ORG> ...".into()),
+    }
+}
+
+fn cmd_audit(args: &[String], as_json: bool) -> Result<(), String> {
+    let org = args.first().ok_or("usage: iamctl audit <ORG> [--limit <N>] [--action <ACTION>]")?;
+    let mut limit: Option<usize> = None;
+    let mut action: Option<String> = None;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--limit" => {
+                limit = Some(
+                    args.get(i + 1)
+                        .ok_or("--limit requires a number")?
+                        .parse::<usize>()
+                        .map_err(|_| "invalid --limit")?,
+                );
+                i += 2;
+            }
+            "--action" => {
+                action = Some(args.get(i + 1).ok_or("--action requires a value")?.clone());
+                i += 2;
+            }
+            other => return Err(format!("unknown option '{other}'")),
+        }
+    }
+    let mut q = Vec::new();
+    if let Some(l) = limit {
+        q.push(format!("limit={l}"));
+    }
+    if let Some(ref a) = action {
+        q.push(format!("action={}", url_encode_param(a)));
+    }
+    let path = if q.is_empty() {
+        format!("/api/cloud/orgs/{org}/audit")
+    } else {
+        format!("/api/cloud/orgs/{org}/audit?{}", q.join("&"))
+    };
+    let body = check_status(cloud_api("GET", &path, None)?)?;
+    if as_json {
+        return print_json(&body);
+    }
+    println!("{:<6} {:<24} {:<26} {:<24} {:<7} {}", "SEQ", "ACTOR", "ACTION", "RESOURCE", "RESULT", "DETAIL");
+    for ev in body["events"].as_array().into_iter().flatten() {
+        println!(
+            "{:<6} {:<24} {:<26} {:<24} {:<7} {}",
+            ev["seq"].as_u64().unwrap_or(0),
+            ev["actor_principal"].as_str().unwrap_or(""),
+            ev["action"].as_str().unwrap_or(""),
+            ev["resource_id"].as_str().unwrap_or(""),
+            ev["decision"].as_str().unwrap_or(""),
+            ev["detail"].as_str().unwrap_or(""),
+        );
+    }
+    Ok(())
 }

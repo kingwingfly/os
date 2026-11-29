@@ -4,4 +4,5 @@
 //! (`crates/worker`) and Cloud CLIs (`crates/utilities`), keeping `crates/abi` strictly limited
 //! to OS syscall / device-ioctl / wire-boundary contracts.
 pub mod iam;
+pub mod identity;
 pub mod tenancy;

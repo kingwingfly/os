@@ -440,7 +440,7 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
     if (!desktopActive) await waitDesktopReady();
     if (!supported || !desktopActive || !port) return null;
     if (!initialTerminalMapped || !initialFilesMapped) preferredBootFocusApp = 'settings';
-    const normalized = ['accounts', 'system', 'appearance'].includes(section) ? section : 'accounts';
+    const normalized = ['accounts', 'iam', 'system', 'appearance'].includes(section) ? section : 'accounts';
     let res = null;
     if (!nativeAppToSurface.has('settings')) {
       if (pendingAppLaunches.has('settings')) {

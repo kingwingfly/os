@@ -8,6 +8,13 @@
         </svg>
         <span>Accounts &amp; Cloud</span>
       </button>
+      <button type="button" role="tab" id="settings-tab-iam" aria-controls="settings-pane-iam" data-section="iam" aria-selected="false" tabindex="-1">
+        <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 3l7 3v5c0 4.5-3 8.2-7 10-4-1.8-7-5.5-7-10V6l7-3Z"/>
+          <path d="M9.5 12.2l1.8 1.8 3.6-3.8"/>
+        </svg>
+        <span>Cloud IAM</span>
+      </button>
       <button type="button" role="tab" id="settings-tab-system" aria-controls="settings-pane-system" data-section="system" aria-selected="false" tabindex="-1">
         <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <circle cx="12" cy="8.5" r="3.6"/>
@@ -195,6 +202,174 @@
           <button type="button" class="btn-secondary" data-action="open-mounts">Manage Mounts &amp; Storage…</button>
         </div>
       </article>
+    </section>
+
+    <section role="tabpanel" id="settings-pane-iam" aria-labelledby="settings-tab-iam" data-view="iam" hidden>
+      <div class="pane-head">
+        <div>
+          <h1>Cloud IAM &amp; Governance</h1>
+        </div>
+        <button type="button" class="btn-secondary" data-iam-refresh>Refresh</button>
+      </div>
+
+      <article class="card" data-iam-signed-out>
+        <header class="card-head">
+          <div>
+            <h2>Sign in to Cloud Required</h2>
+            <p class="card-sub">Connect to a Cloud account under <strong>Accounts &amp; Cloud</strong> to manage organizations, IAM roles, Governed Tags, Service Accounts, SSO, and Audit Logs.</p>
+          </div>
+        </header>
+        <div class="card-actions">
+          <button type="button" class="btn-primary" data-iam-go-accounts>Open Accounts &amp; Cloud</button>
+        </div>
+      </article>
+
+      <div data-iam-admin-wrap hidden>
+        <article class="card iam-toolbar-card">
+          <div class="iam-org-bar">
+            <label class="field-stack" for="iam-org-select">
+              <span>Organization</span>
+              <select id="iam-org-select" data-iam-org></select>
+            </label>
+            <div class="iam-pill-tabs" role="tablist" aria-label="IAM panels">
+              <button type="button" class="iam-pill active" data-iam-tab="members">Members &amp; Roles</button>
+              <button type="button" class="iam-pill" data-iam-tab="policies">Policies &amp; Tags</button>
+              <button type="button" class="iam-pill" data-iam-tab="sa">Service Accounts &amp; SSO</button>
+              <button type="button" class="iam-pill" data-iam-tab="audit">Audit Log</button>
+            </div>
+            <span class="badge" data-iam-epoch-badge>Epoch 1</span>
+          </div>
+        </article>
+
+        <div data-iam-panel="members">
+          <article class="card">
+            <header class="card-head">
+              <div>
+                <h2>Organization Members</h2>
+                <p class="card-sub">Manage organization membership and baseline IAM roles.</p>
+              </div>
+            </header>
+            <div class="iam-inline-form">
+              <input type="text" placeholder="Username" data-iam-member-user autocomplete="off">
+              <select data-iam-member-role>
+                <option value="viewer">viewer</option>
+                <option value="member" selected>member</option>
+                <option value="admin">admin</option>
+                <option value="owner">owner</option>
+              </select>
+              <button type="button" class="btn-primary" data-iam-member-add>Add / Update</button>
+            </div>
+            <div class="iam-list" data-iam-members-list></div>
+          </article>
+        </div>
+
+        <div data-iam-panel="policies" hidden>
+          <article class="card">
+            <header class="card-head">
+              <div>
+                <h2>IAM Explain / Simulator</h2>
+                <p class="card-sub">Test effective Allow &amp; Explicit Deny rules and inherited Governed Tags.</p>
+              </div>
+            </header>
+            <div class="iam-inline-form">
+              <input type="text" placeholder="Resource ID (e.g. org:default)" data-iam-exp-res autocomplete="off">
+              <input type="text" placeholder="Permission (e.g. sysroot.roots.mount_rw)" data-iam-exp-perm value="sysroot.roots.mount_rw" autocomplete="off">
+              <input type="text" placeholder="Principal (optional)" data-iam-exp-principal autocomplete="off">
+              <button type="button" class="btn-primary" data-iam-exp-run>Explain</button>
+            </div>
+            <div class="iam-explain-box" data-iam-explain-result hidden></div>
+          </article>
+
+          <article class="card">
+            <header class="card-head">
+              <div>
+                <h2>IAM Allow Bindings &amp; Explicit Deny Policies</h2>
+                <p class="card-sub">Explicit Deny policies always override Allow across Org &rarr; Namespace &rarr; Sysroot.</p>
+              </div>
+            </header>
+            <div class="iam-inline-form">
+              <input type="text" placeholder="Resource ID" data-iam-bind-res autocomplete="off">
+              <input type="text" placeholder="Principal (user:alice / serviceAccount:...)" data-iam-bind-principal autocomplete="off">
+              <select data-iam-bind-role></select>
+              <input type="text" placeholder="CEL Condition (optional)" data-iam-bind-cond autocomplete="off">
+              <button type="button" class="btn-primary" data-iam-bind-add>Bind</button>
+            </div>
+            <div class="iam-list" data-iam-bindings-list></div>
+            <h3 class="iam-subhead">Explicit Deny Policies</h3>
+            <div class="iam-list" data-iam-deny-list></div>
+          </article>
+
+          <article class="card">
+            <header class="card-head">
+              <div>
+                <h2>Governed Tags</h2>
+                <p class="card-sub">Org-defined keys and values inherited down Org &rarr; Namespace &rarr; Sysroot.</p>
+              </div>
+            </header>
+            <div class="iam-inline-form">
+              <input type="text" placeholder="Key (e.g. env)" data-iam-tag-key autocomplete="off">
+              <input type="text" placeholder="Value (e.g. prod)" data-iam-tag-val autocomplete="off">
+              <button type="button" class="btn-secondary" data-iam-tag-create>Create Key/Value</button>
+            </div>
+            <div class="iam-list" data-iam-tags-list></div>
+          </article>
+        </div>
+
+        <div data-iam-panel="sa" hidden>
+          <article class="card">
+            <header class="card-head">
+              <div>
+                <h2>Service Accounts</h2>
+                <p class="card-sub">Disjoint 200,000+ POSIX identities with Ed25519 JWT exchange, actAs impersonation, and Workload Identity.</p>
+              </div>
+            </header>
+            <div class="iam-inline-form">
+              <input type="text" placeholder="SA slug (e.g. ci-bot)" data-iam-sa-slug autocomplete="off">
+              <input type="text" placeholder="Display name (optional)" data-iam-sa-name autocomplete="off">
+              <button type="button" class="btn-primary" data-iam-sa-create>+ New Service Account</button>
+            </div>
+            <div class="iam-list" data-iam-sa-list></div>
+            <div class="iam-token-box" data-iam-sa-token-box hidden></div>
+          </article>
+
+          <article class="card">
+            <header class="card-head">
+              <div>
+                <h2>Organization Security Policy &amp; OIDC IdPs</h2>
+                <p class="card-sub">Control static SA key creation, SSO-only enforcement, and org OIDC providers.</p>
+              </div>
+            </header>
+            <div class="pref-list">
+              <div class="pref-row">
+                <div><strong>Disable static Service Account key creation</strong></div>
+                <button type="button" class="switch" role="switch" aria-checked="false" data-iam-sec-nokeys aria-label="Disable static SA keys">
+                  <span class="switch-thumb"></span>
+                </button>
+              </div>
+              <div class="pref-row">
+                <div><strong>Enforce SSO-Only organization access</strong></div>
+                <button type="button" class="switch" role="switch" aria-checked="false" data-iam-sec-sso aria-label="Enforce SSO only">
+                  <span class="switch-thumb"></span>
+                </button>
+              </div>
+            </div>
+            <h3 class="iam-subhead">Configured OIDC Identity Providers</h3>
+            <div class="iam-list" data-iam-oidc-list></div>
+          </article>
+        </div>
+
+        <div data-iam-panel="audit" hidden>
+          <article class="card">
+            <header class="card-head">
+              <div>
+                <h2>Immutable IAM Audit Log</h2>
+                <p class="card-sub">Append-only security record of IAM, Tag, Service Account, OIDC, and membership mutations.</p>
+              </div>
+            </header>
+            <div class="iam-list" data-iam-audit-list></div>
+          </article>
+        </div>
+      </div>
     </section>
 
     <section role="tabpanel" id="settings-pane-system" aria-labelledby="settings-tab-system" data-view="system" hidden>

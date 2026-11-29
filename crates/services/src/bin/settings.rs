@@ -571,6 +571,19 @@ impl SettingsApp {
                     },
                 )?;
             }
+            SettingsUiMsg::CloudApi {
+                req_id,
+                method,
+                path,
+                body,
+            } => {
+                let (status, resp_body) = invoke_cloud_ctl(&method, &path, body);
+                self.send_doc_msg(&SettingsHostMsg::CloudApiReply {
+                    req_id,
+                    status,
+                    body: resp_body,
+                })?;
+            }
         }
         Ok(())
     }
@@ -770,6 +783,64 @@ impl SettingsApp {
         });
         cleanup_control_socket(self.ctrl_path.as_deref(), self.ctrl_ino);
         Ok(())
+    }
+}
+
+fn invoke_cloud_ctl(method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+    use abi::sysroot::{CLOUD_CTL_DEVICE, CLOUD_CTL_IOCTL, CloudApiIoctlReq, CloudApiIoctlResp};
+    let open_reply = match os_posix::batch(&[abi::Call::Open {
+        path: CLOUD_CTL_DEVICE.into(),
+        flags: abi::O_RDWR,
+        mode: 0,
+        size: None,
+        sha256: None,
+        version: None,
+    }]) {
+        Ok(r) => r,
+        Err(e) => return (500, json!({ "error": format!("cloud-ctl open failed: {e}") })),
+    };
+    let opened = match open_reply
+        .results
+        .into_iter()
+        .next()
+        .ok_or_else(|| abi::Error::from(Errno::EIO))
+        .and_then(|r| r.into_result())
+    {
+        Ok(v) => v,
+        Err(e) => return (500, json!({ "error": format!("cloud-ctl open failed: {e}") })),
+    };
+    let Some(fd) = opened["fd"].as_u64() else {
+        return (500, json!({ "error": "cloud-ctl returned no fd" }));
+    };
+    let fd = fd as u32;
+    let req = CloudApiIoctlReq {
+        method: method.to_owned(),
+        path: path.to_owned(),
+        body,
+    };
+    let ioctl_res = serde_json::to_value(req)
+        .map_err(|e| e.to_string())
+        .and_then(|arg| {
+            os_posix::batch(&[abi::Call::Ioctl {
+                fd: fd.into(),
+                request: CLOUD_CTL_IOCTL,
+                arg,
+            }])
+            .map_err(|e| e.to_string())
+        })
+        .and_then(|rep| {
+            rep.results
+                .into_iter()
+                .next()
+                .ok_or_else(|| "empty ioctl reply".to_owned())?
+                .into_result()
+                .map_err(|e| e.to_string())
+        })
+        .and_then(|raw| serde_json::from_value::<CloudApiIoctlResp>(raw).map_err(|e| e.to_string()));
+    let _ = os_posix::batch(&[abi::Call::Close { fd: fd.into() }]);
+    match ioctl_res {
+        Ok(resp) => (resp.status, resp.body),
+        Err(msg) => (502, json!({ "error": msg })),
     }
 }
 
