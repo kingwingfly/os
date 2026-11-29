@@ -489,6 +489,10 @@ pub struct CloudAccountSummary {
     pub cloud_mount_active: bool,
     #[serde(default)]
     pub attached_devices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<crate::sysroot::CloudContextResponse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_pref: Option<crate::sysroot::CloudBootPref>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -504,6 +508,34 @@ pub enum AccountPortalAction {
     OpenMounts {
         #[serde(default)]
         tab: Option<String>,
+    },
+    CreateSysroot {
+        org_slug: String,
+        namespace_slug: String,
+        slug: String,
+        backing: crate::sysroot::SysrootBacking,
+        #[serde(default)]
+        image_ref: Option<String>,
+    },
+    AttachSysroot {
+        org_slug: String,
+        namespace_slug: String,
+        slug: String,
+        sysroot_id: String,
+        backing: crate::sysroot::SysrootBacking,
+        #[serde(default)]
+        tenant: Option<String>,
+        #[serde(default)]
+        volume_id: Option<String>,
+        #[serde(default)]
+        read_only: bool,
+    },
+    SetCloudBootPref {
+        #[serde(default)]
+        pref: Option<crate::sysroot::CloudBootPref>,
+    },
+    SetBreakGlass {
+        disabled: bool,
     },
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1788,6 +1820,8 @@ mod tests {
                         scope: Default::default(),
                         cloud_mount_active: false,
                         attached_devices: vec![],
+                        context: None,
+                        boot_pref: None,
                     },
                     notice: None,
                 },

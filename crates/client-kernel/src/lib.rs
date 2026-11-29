@@ -299,6 +299,7 @@ pub(crate) fn lazy_mint_uid_permitted(
 #[derive(Clone, Copy)]
 pub(crate) enum ServiceMintKind {
     CloudFs,
+    CloudControl,
     Volumes,
     Registry { write: bool },
     NetEgress,
@@ -356,6 +357,7 @@ pub(crate) async fn mint_for_service(
     if let Some(rem) = existing {
         let ok = match kind {
             ServiceMintKind::CloudFs => rem.cloud_access,
+            ServiceMintKind::CloudControl => true,
             ServiceMintKind::Volumes => rem.scope.volumes,
             ServiceMintKind::Registry { write } => {
                 if write {
@@ -399,6 +401,7 @@ pub(crate) async fn mint_for_service(
     };
     let scope_ok = match kind {
         ServiceMintKind::CloudFs => effective_scope.cloud_fs,
+        ServiceMintKind::CloudControl => !effective_scope.is_empty(),
         ServiceMintKind::Volumes => effective_scope.volumes,
         ServiceMintKind::Registry { write } => {
             if write {

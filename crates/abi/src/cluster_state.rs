@@ -52,12 +52,19 @@ pub fn valid_cluster_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-/// Validate canonical tenant identifier (`u<u32>` with no leading zeroes except `u0`).
+/// Validate canonical tenant identifier (`u<u32>` with no leading zeroes except `u0`,
+/// or `org-<slug>` for multi-sysroot Organizations).
 pub fn valid_tenant_name(tenant: &str) -> bool {
-    tenant
-        .strip_prefix('u')
-        .and_then(|id| id.parse::<u32>().ok())
-        .is_some_and(|id| tenant == format!("u{id}"))
+    if let Some(id_str) = tenant.strip_prefix('u') {
+        return id_str
+            .parse::<u32>()
+            .ok()
+            .is_some_and(|id| tenant == format!("u{id}"));
+    }
+    if let Some(slug) = tenant.strip_prefix("org-") {
+        return crate::sysroot::valid_slug(slug);
+    }
+    false
 }
 
 /// Validate one path segment of a cluster key (`[A-Za-z0-9._:@-]`, non-empty, never `.` or `..`).
@@ -845,6 +852,11 @@ mod tests {
     fn key_and_tenant_grammar_is_strict() {
         assert!(valid_tenant_name("u0"));
         assert!(valid_tenant_name("u1000"));
+        assert!(valid_tenant_name("org-default"));
+        assert!(valid_tenant_name("org-acme-1"));
+        assert!(!valid_tenant_name("org-"));
+        assert!(!valid_tenant_name("org-Bad"));
+        assert!(!valid_tenant_name("org--bad"));
         assert!(!valid_tenant_name("u00"));
         assert!(!valid_tenant_name("u"));
         assert!(!valid_tenant_name("root"));

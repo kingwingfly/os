@@ -36,6 +36,7 @@ mod store;
 mod streams;
 mod sys;
 mod system;
+mod tenancy;
 mod usr;
 pub use compiler::ModuleCompiler;
 use files::error_response;
@@ -44,8 +45,136 @@ pub use runner::JobRunner;
 pub use store::OsAuthority;
 use worker::*;
 
+/// Strip any client-supplied `X-OS-Internal-*` headers at the Worker edge so secondary
+/// Durable Objects can trust Worker-injected caller authorization headers.
+fn strip_internal_headers(req: Request) -> Result<Request> {
+    let has_internal = req
+        .headers()
+        .entries()
+        .any(|(name, _)| name.to_ascii_lowercase().starts_with("x-os-internal-"));
+    if !has_internal {
+        return Ok(req);
+    }
+    let headers = Headers::new();
+    for (name, value) in req.headers().entries() {
+        if !name.to_ascii_lowercase().starts_with("x-os-internal-") {
+            headers.append(&name, &value)?;
+        }
+    }
+    let init = web_sys::RequestInit::new();
+    init.set_headers(&headers.0.into());
+    let cleaned = web_sys::Request::new_with_request_and_init(req.inner(), &init)
+        .map_err(|e| Error::RustError(format!("{e:?}")))?;
+    Ok(cleaned.into())
+}
+
+/// Ask the primary `AUTHORITY("filesystem")` DO to authorize a request targeting a non-default
+/// `cloudfs` sysroot DO (`X-OS-Sysroot`). Returns `(AuthorizedSysroot, raw_json)` on success,
+/// or an error HTTP `Response` to return immediately to the caller.
+pub(crate) async fn authorize_sysroot_edge(
+    env: &Env,
+    req: &Request,
+    sysroot_id: &str,
+    credential: Option<&str>,
+) -> Result<std::result::Result<(tenancy::AuthorizedSysroot, String), Response>> {
+    let headers = Headers::new();
+    if let Some(cookie) = req.headers().get("Cookie")? {
+        headers.set("Cookie", &cookie)?;
+    }
+    if let Some(instance) = req.headers().get("X-OS-Instance")? {
+        headers.set("X-OS-Instance", &instance)?;
+    }
+    headers.set("Content-Type", "application/json")?;
+    let body = serde_json::json!({
+        "sysroot_id": sysroot_id,
+        "credential": credential,
+    })
+    .to_string();
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post)
+        .with_headers(headers)
+        .with_body(Some(wasm_bindgen::JsValue::from_str(&body)));
+    let sub = Request::new_with_init("https://authority/internal/cloud/authorize-sysroot", &init)?;
+    let mut resp = env
+        .durable_object("AUTHORITY")?
+        .id_from_name("filesystem")?
+        .get_stub()?
+        .fetch_with_request(sub)
+        .await?;
+    if resp.status_code() != 200 {
+        return Ok(Err(resp));
+    }
+    let raw = resp.text().await?;
+    let auth: tenancy::AuthorizedSysroot = serde_json::from_str(&raw)
+        .map_err(|e| Error::RustError(format!("invalid authorize-sysroot response: {e}")))?;
+    Ok(Ok((auth, raw)))
+}
+
+/// Route `POST /api/fs` to an isolated secondary `cloudfs` sysroot Durable Object after
+/// validating org membership and scope pinning on the primary `AUTHORITY("filesystem")` DO.
+async fn route_secondary_fs(mut req: Request, env: &Env, sysroot_id: &str) -> Result<Response> {
+    if req
+        .headers()
+        .get("Content-Length")?
+        .and_then(|v| v.parse::<u64>().ok())
+        .is_none_or(|len| len > abi::BATCH_BYTES)
+    {
+        return api::errno_reply(&abi::Errno::E2BIG.into()).response();
+    }
+    let body_text = req.text().await?;
+    let Ok(body_val) = serde_json::from_str::<serde_json::Value>(&body_text) else {
+        return api::errno_reply(&abi::Errno::EINVAL.into()).response();
+    };
+    let cred = body_val
+        .get("credential")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty());
+    let (auth, raw_auth) = match authorize_sysroot_edge(env, &req, sysroot_id, cred).await? {
+        Ok(ok) => ok,
+        Err(resp) => return Ok(resp),
+    };
+    let headers = Headers::new();
+    headers.set("Content-Type", "application/json")?;
+    headers.set("Content-Length", &body_text.len().to_string())?;
+    if let Some(cookie) = req.headers().get("Cookie")? {
+        headers.set("Cookie", &cookie)?;
+    }
+    if let Some(instance) = req.headers().get("X-OS-Instance")? {
+        headers.set("X-OS-Instance", &instance)?;
+    }
+    headers.set(tenancy::HDR_INTERNAL_SYSROOT, &auth.sysroot_id)?;
+    headers.set(tenancy::HDR_INTERNAL_CALLER, &raw_auth)?;
+    headers.set(
+        tenancy::HDR_INTERNAL_RO,
+        if auth.read_only { "1" } else { "0" },
+    )?;
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post)
+        .with_headers(headers)
+        .with_body(Some(wasm_bindgen::JsValue::from_str(&body_text)));
+    let fwd = Request::new_with_init("https://authority/api/fs", &init)?;
+    env.durable_object("AUTHORITY")?
+        .id_from_name(&auth.do_name)?
+        .get_stub()?
+        .fetch_with_request(fwd)
+        .await
+}
+
+fn with_security_headers(mut resp: Response) -> Result<Response> {
+    let headers = Headers::new();
+    for (name, value) in resp.headers().entries() {
+        headers.append(&name, &value)?;
+    }
+    headers.set("Cache-Control", "private, no-store")?;
+    headers.set("Vary", "Cookie")?;
+    headers.set("X-Content-Type-Options", "nosniff")?;
+    resp = resp.with_headers(headers);
+    Ok(resp)
+}
+
 #[event(fetch)]
 pub async fn main(req: Request, env: Env, ctx: Context) -> Result<Response> {
+    let req = strip_internal_headers(req)?;
     let path = req.url()?.path().to_string();
     if path == "/v2" || path.starts_with("/v2/") {
         return registry::gateway(req, &env).await;
@@ -62,31 +191,54 @@ pub async fn main(req: Request, env: Env, ctx: Context) -> Result<Response> {
     if path == "/api/service-auth" {
         return node_auth::gateway(req, &env).await;
     }
-    // Cookie-less `X-Process-Token` requests on `/api/volumes/*` (e.g. headless `os-native`
-    // kubelet worker nodes) bypass guest-cookie injection while still enforcing same-origin
-    // CSRF whenever a browser `Origin` header is present.
-    if path.starts_with("/api/volumes/")
-        && req
-            .headers()
-            .get("X-Process-Token")?
-            .is_some_and(|t| !t.is_empty())
+    // Cookie-less `X-Process-Token` requests on `/api/volumes/*`, `/api/cloud/*`, `/api/fs`,
+    // and `/api/fs/data` (e.g. headless `os-native` worker nodes or `sysrootctl`) bypass
+    // guest-cookie injection while still enforcing same-origin CSRF whenever `Origin` is present.
+    let cookieless_token = req
+        .headers()
+        .get("X-Process-Token")?
+        .is_some_and(|t| !t.is_empty())
         && auth::cookie_token(&req, auth::COOKIE).is_none()
-        && auth::cookie_token(&req, auth::GUEST_COOKIE).is_none()
+        && auth::cookie_token(&req, auth::GUEST_COOKIE).is_none();
+    if cookieless_token
+        && (path.starts_with("/api/volumes/")
+            || path == "/api/cloud"
+            || path.starts_with("/api/cloud/")
+            || path == "/api/fs"
+            || path == "/api/fs/data")
     {
         if let Some(origin) = req.headers().get("Origin")?
             && origin != req.url()?.origin().ascii_serialization()
         {
             return error_response("Write requests must originate from this site", 403);
         }
-        let resp = pack_gateway::gateway(req, &env).await?;
-        let headers = Headers::new();
-        for (name, value) in resp.headers().entries() {
-            headers.append(&name, &value)?;
-        }
-        headers.set("Cache-Control", "private, no-store")?;
-        headers.set("Vary", "Cookie")?;
-        headers.set("X-Content-Type-Options", "nosniff")?;
-        return Ok(resp.with_headers(headers));
+        let resp = match (req.method(), path.as_str()) {
+            (_, p) if p.starts_with("/api/volumes/") => pack_gateway::gateway(req, &env).await?,
+            (Method::Post, "/api/fs/data") => cloud_data::gateway(req, &env).await?,
+            (Method::Post, "/api/fs") => {
+                if let Some(sr_id) = req
+                    .headers()
+                    .get("X-OS-Sysroot")?
+                    .filter(|s| !s.is_empty() && s != abi::sysroot::DEFAULT_SYSROOT_ID)
+                {
+                    route_secondary_fs(req, &env, &sr_id).await?
+                } else {
+                    env.durable_object("AUTHORITY")?
+                        .id_from_name("filesystem")?
+                        .get_stub()?
+                        .fetch_with_request(req)
+                        .await?
+                }
+            }
+            _ => {
+                env.durable_object("AUTHORITY")?
+                    .id_from_name("filesystem")?
+                    .get_stub()?
+                    .fetch_with_request(req)
+                    .await?
+            }
+        };
+        return with_security_headers(resp);
     }
     if !path.starts_with("/api/") {
         return system::route(req, &env).await;
@@ -124,6 +276,21 @@ pub async fn main(req: Request, env: Env, ctx: Context) -> Result<Response> {
             }
             (Method::Get | Method::Head, "/api/file") => files::read(req, &env).await,
             (Method::Post, "/api/fs/data") => cloud_data::gateway(req, &env).await,
+            (Method::Post, "/api/fs") => {
+                if let Some(sr_id) = req
+                    .headers()
+                    .get("X-OS-Sysroot")?
+                    .filter(|s| !s.is_empty() && s != abi::sysroot::DEFAULT_SYSROOT_ID)
+                {
+                    route_secondary_fs(req, &env, &sr_id).await
+                } else {
+                    env.durable_object("AUTHORITY")?
+                        .id_from_name("filesystem")?
+                        .get_stub()?
+                        .fetch_with_request(req)
+                        .await
+                }
+            }
             (Method::Put, "/api/pwrite") => files::pwrite(req, &env).await,
             // Retired `X-Registry` server process registry routing fails closed (Contract §2.12).
             (Method::Post, "/api/sys") if req.headers().get("X-Registry")?.is_some() => {

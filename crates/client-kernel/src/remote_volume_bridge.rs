@@ -50,6 +50,7 @@ extern "C" {
 pub(crate) struct BrowserVolumeTransport {
     token: String,
     instance: String,
+    tenant: Option<String>,
     state: Rc<RefCell<crate::State>>,
 }
 impl BrowserVolumeTransport {
@@ -61,6 +62,7 @@ impl BrowserVolumeTransport {
         cred: &Cred,
         volume: &str,
         ro: bool,
+        tenant: Option<String>,
     ) -> vfs::Result<Self> {
         use abi::auth_v2::{DeriveServiceCred, RemoteScope, Request, Response};
         let parent_token = match &cred.token {
@@ -124,6 +126,7 @@ impl BrowserVolumeTransport {
         Ok(Self {
             token: issued.token,
             instance: instance_id,
+            tenant,
             state,
         })
     }
@@ -176,6 +179,10 @@ impl RemoteVolumeTransport for BrowserVolumeTransport {
                 ])
             {
                 js_sys::Reflect::set(&fields, &k.into(), &v.into()).map_err(|_| Errno::EINVAL)?;
+            }
+            if let Some(tenant) = self.tenant.as_deref() {
+                js_sys::Reflect::set(&fields, &"X-OS-Tenant".into(), &tenant.into())
+                    .map_err(|_| Errno::EINVAL)?;
             }
             let r = fetch_volume(method, path, &fields, &js_sys::Uint8Array::from(body))
                 .await
@@ -327,6 +334,17 @@ pub(crate) async fn format_remote_cowfs(
     pid: u32,
     cred: &Cred,
     id: &str,
+    req: abi::volume::CowfsMkfsReq,
+) -> vfs::Result<abi::volume::CowfsInfoResp> {
+    format_remote_cowfs_in_tenant(state, Some(pid), cred, id, None, req).await
+}
+
+pub(crate) async fn format_remote_cowfs_in_tenant(
+    state: Rc<RefCell<crate::State>>,
+    pid: Option<u32>,
+    cred: &Cred,
+    id: &str,
+    tenant: Option<String>,
     mut req: abi::volume::CowfsMkfsReq,
 ) -> vfs::Result<abi::volume::CowfsInfoResp> {
     use abi::contract::{Durability, WriterModel};
@@ -334,7 +352,7 @@ pub(crate) async fn format_remote_cowfs(
     if !abi::auth_v2::valid_id(id) {
         return Err(Errno::EINVAL);
     }
-    let transport = BrowserVolumeTransport::derive(state, Some(pid), cred, id, false).await?;
+    let transport = BrowserVolumeTransport::derive(state, pid, cred, id, false, tenant).await?;
     let volume = VolumeId(id.to_owned());
     let store = Rc::new(Store::new(volume.clone(), transport));
     let device = cowfs::CowFsVolumeDevice::unmounted(
@@ -373,8 +391,15 @@ pub(crate) async fn mount_remote_cowfs(
         return Err(Errno::EINVAL);
     }
     let (state, pid, cred) = caller;
-    let transport =
-        BrowserVolumeTransport::derive(state, pid, &cred, volume, ro || snapshot.is_some()).await?;
+    let transport = BrowserVolumeTransport::derive(
+        state,
+        pid,
+        &cred,
+        volume,
+        ro || snapshot.is_some(),
+        opts.tenant.clone(),
+    )
+    .await?;
     let volume = VolumeId(volume.into());
     let store = Rc::new(Store::new(volume.clone(), transport));
     let mode = if let Some(head) = pinned {

@@ -550,8 +550,47 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
       root_fstype: String(boot?.root_fstype ?? 'cowfs'),
     };
     const rawScope = cloudRaw?.scope ?? {};
+    const signedIn = Boolean(cloudRaw?.signed_in);
+    let context = null;
+    if (signedIn) {
+      try {
+        const res = await fetch('/api/cloud/context');
+        if (res.ok) {
+          const parsed = await res.json();
+          if (parsed && typeof parsed === 'object' && parsed.signed_in) {
+            context = parsed;
+          }
+        }
+      } catch { /* offline or unavailable */ }
+    }
+    let bootPref = null;
+    try {
+      const rawPref = localStorage.getItem('os-cloud-boot');
+      if (rawPref) {
+        const p = JSON.parse(rawPref);
+        if (
+          p && typeof p === 'object'
+          && typeof p.org_slug === 'string'
+          && typeof p.namespace_slug === 'string'
+          && typeof p.sysroot_slug === 'string'
+          && typeof p.sysroot_id === 'string'
+          && (p.backing === 'cowfs' || p.backing === 'cloudfs' || p.backing === 'oci')
+        ) {
+          bootPref = {
+            org_slug: p.org_slug,
+            namespace_slug: p.namespace_slug,
+            sysroot_slug: p.sysroot_slug,
+            sysroot_id: p.sysroot_id,
+            backing: p.backing,
+            mode: typeof p.mode === 'string' ? p.mode : 'attach',
+            read_only: Boolean(p.read_only),
+            pin_default: Boolean(p.pin_default),
+          };
+        }
+      }
+    } catch { /* ignore storage errors */ }
     const cloud = {
-      signed_in: Boolean(cloudRaw?.signed_in),
+      signed_in: signedIn,
       cloud_user: typeof cloudRaw?.cloud_user === 'string' && cloudRaw.cloud_user ? cloudRaw.cloud_user : null,
       scope: {
         cloud_fs: Boolean(rawScope.cloud_fs),
@@ -573,9 +612,15 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
         ...(typeof rawScope.cluster_node_id === 'string' ? { cluster_node_id: rawScope.cluster_node_id } : {}),
         ...(rawScope.net ? { net: rawScope.net } : {}),
         ...(rawScope.overlay ? { overlay: rawScope.overlay } : {}),
+        ...(typeof rawScope.org_id === 'string' ? { org_id: rawScope.org_id } : {}),
+        ...(typeof rawScope.namespace_id === 'string' ? { namespace_id: rawScope.namespace_id } : {}),
+        ...(typeof rawScope.sysroot_id === 'string' ? { sysroot_id: rawScope.sysroot_id } : {}),
+        ...(rawScope.sysroot_ro ? { sysroot_ro: true } : {}),
       },
       cloud_mount_active: Boolean(cloudRaw?.cloud_mounted),
       attached_devices: Array.isArray(cloudRaw?.attached_devices) ? cloudRaw.attached_devices.map(String) : [],
+      ...(context ? { context } : {}),
+      ...(bootPref ? { boot_pref: bootPref } : {}),
     };
     return { local, cloud };
   }
@@ -825,6 +870,127 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
       if (action.action === 'open_mounts') {
         void openMounts(action.tab || 'mounted');
         await sendOutcome({ status: 'action_done', notice: null });
+        return;
+      }
+      if (action.action === 'create_sysroot') {
+        try {
+          const payload = {
+            slug: action.slug,
+            backing: action.backing,
+            ...(action.image_ref ? { image_ref: action.image_ref } : {}),
+          };
+          const res = await fetch(
+            `/api/cloud/orgs/${encodeURIComponent(action.org_slug)}/namespaces/${encodeURIComponent(action.namespace_slug)}/sysroots`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload),
+            },
+          );
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            await sendOutcome({
+              status: 'error',
+              errno: res.status === 403 ? 'EACCES' : res.status === 409 ? 'EEXIST' : 'EINVAL',
+              detail: String(data?.error || `HTTP ${res.status}`),
+            });
+            return;
+          }
+          const { local, cloud } = await gatherAccountPortalState();
+          await sendOutcome({
+            status: 'state',
+            local,
+            cloud,
+            notice: `Created ${action.backing} sysroot "${action.org_slug}/${action.namespace_slug}/${action.slug}".`,
+          });
+        } catch (err) {
+          await sendOutcome({ status: 'error', errno: normalizeErrno(err?.errno), detail: String(err?.message ?? err) });
+        }
+        return;
+      }
+      if (action.action === 'attach_sysroot') {
+        try {
+          const resp = await kernelCall('attach_cloud_sysroot', {
+            sysroot_id: action.sysroot_id,
+            org_slug: action.org_slug,
+            namespace_slug: action.namespace_slug,
+            slug: action.slug,
+            backing: action.backing,
+            tenant: action.tenant ?? null,
+            volume_id: action.volume_id ?? null,
+            read_only: Boolean(action.read_only),
+            mountpoint: null,
+          });
+          if (sessionStale()) {
+            await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
+            return;
+          }
+          const { local, cloud } = await gatherAccountPortalState();
+          onChanged?.();
+          await sendOutcome({
+            status: 'state',
+            local,
+            cloud,
+            notice: `Attached ${action.org_slug}/${action.namespace_slug}/${action.slug} at ${resp.mountpoint}${resp.read_only ? ' (ro)' : ''}.`,
+          });
+        } catch (err) {
+          await sendOutcome({
+            status: 'error',
+            errno: normalizeErrno(err?.errno),
+            detail: String(err?.message ?? err?.detail ?? err),
+          });
+        }
+        return;
+      }
+      if (action.action === 'set_cloud_boot_pref') {
+        try {
+          if (action.pref) {
+            localStorage.setItem('os-cloud-boot', JSON.stringify(action.pref));
+          } else {
+            localStorage.removeItem('os-cloud-boot');
+          }
+          const { local, cloud } = await gatherAccountPortalState();
+          await sendOutcome({
+            status: 'state',
+            local,
+            cloud,
+            notice: action.pref?.pin_default
+              ? `Pinned "${action.pref.org_slug}/${action.pref.namespace_slug}/${action.pref.sysroot_slug}" as default Cloud Boot target.`
+              : 'Cleared pinned Cloud Boot target (local-first default restored).',
+          });
+        } catch (err) {
+          await sendOutcome({ status: 'error', errno: 'EIO', detail: String(err?.message ?? err) });
+        }
+        return;
+      }
+      if (action.action === 'set_break_glass') {
+        try {
+          const res = await fetch('/api/cloud/admin/break-glass', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ disabled: Boolean(action.disabled) }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            await sendOutcome({
+              status: 'error',
+              errno: res.status === 403 ? 'EACCES' : res.status === 409 ? 'EBUSY' : 'EINVAL',
+              detail: String(data?.error || `HTTP ${res.status}`),
+            });
+            return;
+          }
+          const { local, cloud } = await gatherAccountPortalState();
+          await sendOutcome({
+            status: 'state',
+            local,
+            cloud,
+            notice: action.disabled
+              ? 'Break-glass root cloud sign-in disabled.'
+              : 'Break-glass root cloud sign-in re-enabled.',
+          });
+        } catch (err) {
+          await sendOutcome({ status: 'error', errno: normalizeErrno(err?.errno), detail: String(err?.message ?? err) });
+        }
         return;
       }
       await sendOutcome({ status: 'error', errno: 'EOPNOTSUPP', detail: 'Unsupported account portal action.' });

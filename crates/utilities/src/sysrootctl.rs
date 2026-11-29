@@ -1,0 +1,688 @@
+//! `sysrootctl` — Multi-Sysroot Cloud & Organization/Namespace CLI (`#116` Track B Phase B1).
+//!
+//! Communicates with the kernel-mediated `/dev/cloud-ctl` device (`CLOUD_CTL_IOCTL` and
+//! `CLOUD_ATTACH_IOCTL`), inheriting the calling process's real `ServiceAuth v2` credential.
+use abi::sysroot::{
+    CLOUD_ATTACH_IOCTL, CLOUD_CTL_DEVICE, CLOUD_CTL_IOCTL, CloudApiIoctlReq, CloudApiIoctlResp,
+    CloudAttachSysrootReq, CloudAttachSysrootResp, OrgRole, SysrootBacking, SysrootRecord,
+};
+use abi::{Call, Errno};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+const USAGE: &str = "\
+Usage:
+  sysrootctl context [--json]
+  sysrootctl org list [--json]
+  sysrootctl org create <SLUG> [--name <DISPLAY>] [--json]
+  sysrootctl member list <ORG> [--json]
+  sysrootctl member set <ORG> <USER> <owner|admin|member|viewer> [--json]
+  sysrootctl member remove <ORG> <USER> [--json]
+  sysrootctl group list <ORG> [--json]
+  sysrootctl group create <ORG> <SLUG> [--name <DISPLAY>] [--json]
+  sysrootctl group add-member <ORG> <GROUP> <USER> [--json]
+  sysrootctl group remove-member <ORG> <GROUP> <USER> [--json]
+  sysrootctl ns list <ORG> [--json]
+  sysrootctl ns create <ORG> <SLUG> [--name <DISPLAY>] [--json]
+  sysrootctl list [<ORG> <NS>] [--json]
+  sysrootctl create <ORG> <NS> <SLUG> --backing <cowfs|cloudfs|oci> [--image <REF>] [--label K=V]... [--name <DISPLAY>] [--json]
+  sysrootctl fork <ORG> <NS> <SLUG> <TARGET_SLUG> [--target-ns <NS>] [--name <DISPLAY>] [--json]
+  sysrootctl delete <ORG> <NS> <SLUG> [--json]
+  sysrootctl attach <ORG> <NS> <SLUG> [--ro] [--mountpoint <PATH>] [--json]
+  sysrootctl break-glass <disable|enable> [--json]
+";
+
+fn batch_call(call: Call) -> Result<Value, abi::Error> {
+    let reply = os_posix::batch(&[call])
+        .map_err(|e| abi::Error::because(Errno::EIO, e.to_string()))?;
+    reply
+        .results
+        .into_iter()
+        .next()
+        .ok_or_else(|| abi::Error::from(Errno::EIO))?
+        .into_result()
+}
+
+fn with_cloud_ctl<T>(f: impl FnOnce(u32) -> Result<T, String>) -> Result<T, String> {
+    let opened = batch_call(Call::Open {
+        path: CLOUD_CTL_DEVICE.into(),
+        flags: abi::O_RDWR,
+        mode: 0,
+        size: None,
+        sha256: None,
+        version: None,
+    })
+    .map_err(|e| format!("cannot open {CLOUD_CTL_DEVICE}: {e}"))?;
+    let fd = opened["fd"]
+        .as_u64()
+        .ok_or_else(|| "cloud-ctl returned no file descriptor".to_owned())? as u32;
+    let res = f(fd);
+    let _ = batch_call(Call::Close { fd: fd.into() });
+    res
+}
+
+fn cloud_api(method: &str, path: &str, body: Option<Value>) -> Result<CloudApiIoctlResp, String> {
+    with_cloud_ctl(|fd| {
+        let req = CloudApiIoctlReq {
+            method: method.to_owned(),
+            path: path.to_owned(),
+            body,
+        };
+        let raw = batch_call(Call::Ioctl {
+            fd: fd.into(),
+            request: CLOUD_CTL_IOCTL,
+            arg: serde_json::to_value(req).map_err(|e| e.to_string())?,
+        })
+        .map_err(|e| e.to_string())?;
+        serde_json::from_value::<CloudApiIoctlResp>(raw).map_err(|e| e.to_string())
+    })
+}
+
+fn cloud_attach(req: CloudAttachSysrootReq) -> Result<CloudAttachSysrootResp, String> {
+    with_cloud_ctl(|fd| {
+        let raw = batch_call(Call::Ioctl {
+            fd: fd.into(),
+            request: CLOUD_ATTACH_IOCTL,
+            arg: serde_json::to_value(req).map_err(|e| e.to_string())?,
+        })
+        .map_err(|e| e.to_string())?;
+        serde_json::from_value::<CloudAttachSysrootResp>(raw).map_err(|e| e.to_string())
+    })
+}
+
+fn check_status(resp: CloudApiIoctlResp) -> Result<Value, String> {
+    if (200..300).contains(&resp.status) {
+        return Ok(resp.body);
+    }
+    let msg = resp
+        .body
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or("cloud request failed");
+    Err(format!("HTTP {}: {msg}", resp.status))
+}
+
+fn strip_json_flag(args: &[String]) -> (bool, Vec<String>) {
+    let mut as_json = false;
+    let mut rest = Vec::with_capacity(args.len());
+    for a in args {
+        if a == "--json" {
+            as_json = true;
+        } else {
+            rest.push(a.clone());
+        }
+    }
+    (as_json, rest)
+}
+
+pub fn run(args: &[String]) -> i32 {
+    let (as_json, args) = strip_json_flag(args);
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        print!("{USAGE}");
+        return 0;
+    }
+    let res = match args[0].as_str() {
+        "context" => cmd_context(as_json),
+        "org" => cmd_org(&args[1..], as_json),
+        "member" => cmd_member(&args[1..], as_json),
+        "group" => cmd_group(&args[1..], as_json),
+        "ns" | "namespace" => cmd_ns(&args[1..], as_json),
+        "list" => cmd_list(&args[1..], as_json),
+        "create" => cmd_create(&args[1..], as_json),
+        "fork" => cmd_fork(&args[1..], as_json),
+        "delete" => cmd_delete(&args[1..], as_json),
+        "attach" => cmd_attach(&args[1..], as_json),
+        "break-glass" => cmd_break_glass(&args[1..], as_json),
+        other => {
+            eprintln!("sysrootctl: unknown subcommand '{other}'\n{USAGE}");
+            return 2;
+        }
+    };
+    match res {
+        Ok(()) => 0,
+        Err(msg) => {
+            eprintln!("sysrootctl: {msg}");
+            1
+        }
+    }
+}
+
+fn print_json(v: &Value) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())
+    );
+}
+
+fn cmd_context(as_json: bool) -> Result<(), String> {
+    let body = check_status(cloud_api("GET", "/api/cloud/context", None)?)?;
+    if as_json {
+        print_json(&body);
+        return Ok(());
+    }
+    let signed = body["signed_in"].as_bool().unwrap_or(false);
+    if !signed {
+        println!("Cloud: signed out");
+        return Ok(());
+    }
+    println!(
+        "Cloud user: {} (uid={})  break_glass_disabled={}",
+        body["username"].as_str().unwrap_or("?"),
+        body["uid"].as_u64().unwrap_or(0),
+        body["break_glass_disabled"].as_bool().unwrap_or(false)
+    );
+    if let Some(orgs) = body["orgs"].as_array() {
+        println!("Organizations ({}):", orgs.len());
+        for o in orgs {
+            println!(
+                "  {} ({})",
+                o["slug"].as_str().unwrap_or("?"),
+                o["display_name"].as_str().unwrap_or("")
+            );
+        }
+    }
+    if let Some(srs) = body["sysroots"].as_array() {
+        println!("Sysroots ({}):", srs.len());
+        for s in srs {
+            println!(
+                "  {}/{}/{}  backing={}  id={}",
+                s["org_slug"].as_str().unwrap_or("?"),
+                s["namespace_slug"].as_str().unwrap_or("?"),
+                s["slug"].as_str().unwrap_or("?"),
+                s["backing"].as_str().unwrap_or("?"),
+                s["id"].as_str().unwrap_or("?"),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_org(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("list") => {
+            let body = check_status(cloud_api("GET", "/api/cloud/orgs", None)?)?;
+            if as_json {
+                print_json(&body);
+            } else if let Some(orgs) = body["orgs"].as_array() {
+                for o in orgs {
+                    println!(
+                        "{}\t{}\t{}",
+                        o["slug"].as_str().unwrap_or(""),
+                        o["id"].as_str().unwrap_or(""),
+                        o["display_name"].as_str().unwrap_or("")
+                    );
+                }
+            }
+            Ok(())
+        }
+        Some("create") => {
+            let slug = args.get(1).ok_or("usage: sysrootctl org create <SLUG> [--name <DISPLAY>]")?;
+            let mut display_name = String::new();
+            let mut i = 2;
+            while i < args.len() {
+                if args[i] == "--name" {
+                    i += 1;
+                    display_name = args.get(i).ok_or("missing value for --name")?.clone();
+                } else {
+                    return Err(format!("unexpected argument '{}'", args[i]));
+                }
+                i += 1;
+            }
+            let body = check_status(cloud_api(
+                "POST",
+                "/api/cloud/orgs",
+                Some(json!({ "slug": slug, "display_name": display_name })),
+            )?)?;
+            if as_json {
+                print_json(&body);
+            } else {
+                println!(
+                    "created org {} ({})",
+                    body["org"]["slug"].as_str().unwrap_or(slug),
+                    body["org"]["id"].as_str().unwrap_or("")
+                );
+            }
+            Ok(())
+        }
+        _ => Err("usage: sysrootctl org <list|create> ...".into()),
+    }
+}
+
+fn cmd_member(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("list") => {
+            let org = args.get(1).ok_or("usage: sysrootctl member list <ORG>")?;
+            let body = check_status(cloud_api(
+                "GET",
+                &format!("/api/cloud/orgs/{org}/members"),
+                None,
+            )?)?;
+            if as_json {
+                print_json(&body);
+            } else if let Some(members) = body["members"].as_array() {
+                for m in members {
+                    println!(
+                        "{}\tuid={}\trole={}",
+                        m["username"].as_str().unwrap_or(""),
+                        m["uid"].as_u64().unwrap_or(0),
+                        m["role"].as_str().unwrap_or("")
+                    );
+                }
+            }
+            Ok(())
+        }
+        Some("set") => {
+            let (Some(org), Some(user), Some(role_raw)) = (args.get(1), args.get(2), args.get(3))
+            else {
+                return Err("usage: sysrootctl member set <ORG> <USER> <owner|admin|member|viewer>".into());
+            };
+            let role = OrgRole::parse(role_raw)
+                .ok_or_else(|| format!("invalid role '{role_raw}' (expected owner|admin|member|viewer)"))?;
+            let body = check_status(cloud_api(
+                "POST",
+                &format!("/api/cloud/orgs/{org}/members"),
+                Some(json!({ "username": user, "role": role })),
+            )?)?;
+            if as_json {
+                print_json(&body);
+            } else {
+                println!("member {user} in org:{org} set to {}", role.as_str());
+            }
+            Ok(())
+        }
+        Some("remove") => {
+            let (Some(org), Some(user)) = (args.get(1), args.get(2)) else {
+                return Err("usage: sysrootctl member remove <ORG> <USER>".into());
+            };
+            let body = check_status(cloud_api(
+                "DELETE",
+                &format!("/api/cloud/orgs/{org}/members/{user}"),
+                None,
+            )?)?;
+            if as_json {
+                print_json(&body);
+            } else {
+                println!("removed {user} from org:{org}");
+            }
+            Ok(())
+        }
+        _ => Err("usage: sysrootctl member <list|set|remove> ...".into()),
+    }
+}
+
+fn cmd_group(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("list") => {
+            let org = args.get(1).ok_or("usage: sysrootctl group list <ORG>")?;
+            let body = check_status(cloud_api(
+                "GET",
+                &format!("/api/cloud/orgs/{org}/groups"),
+                None,
+            )?)?;
+            if as_json {
+                print_json(&body);
+            } else if let Some(groups) = body["groups"].as_array() {
+                for g in groups {
+                    println!(
+                        "{}\t{}\tmembers={}",
+                        g["slug"].as_str().unwrap_or(""),
+                        g["id"].as_str().unwrap_or(""),
+                        g["member_uids"].as_array().map_or(0, Vec::len)
+                    );
+                }
+            }
+            Ok(())
+        }
+        Some("create") => {
+            let (Some(org), Some(slug)) = (args.get(1), args.get(2)) else {
+                return Err("usage: sysrootctl group create <ORG> <SLUG> [--name <DISPLAY>]".into());
+            };
+            let mut display_name = String::new();
+            let mut i = 3;
+            while i < args.len() {
+                if args[i] == "--name" {
+                    i += 1;
+                    display_name = args.get(i).ok_or("missing value for --name")?.clone();
+                } else {
+                    return Err(format!("unexpected argument '{}'", args[i]));
+                }
+                i += 1;
+            }
+            let body = check_status(cloud_api(
+                "POST",
+                &format!("/api/cloud/orgs/{org}/groups"),
+                Some(json!({ "slug": slug, "display_name": display_name })),
+            )?)?;
+            if as_json {
+                print_json(&body);
+            } else {
+                println!("created group {slug} in org:{org}");
+            }
+            Ok(())
+        }
+        Some("add-member") => {
+            let (Some(org), Some(group), Some(user)) = (args.get(1), args.get(2), args.get(3))
+            else {
+                return Err("usage: sysrootctl group add-member <ORG> <GROUP> <USER>".into());
+            };
+            let body = check_status(cloud_api(
+                "POST",
+                &format!("/api/cloud/orgs/{org}/groups/{group}/members"),
+                Some(json!({ "username": user })),
+            )?)?;
+            if as_json {
+                print_json(&body);
+            } else {
+                println!("added {user} to group {org}/{group}");
+            }
+            Ok(())
+        }
+        Some("remove-member") => {
+            let (Some(org), Some(group), Some(user)) = (args.get(1), args.get(2), args.get(3))
+            else {
+                return Err("usage: sysrootctl group remove-member <ORG> <GROUP> <USER>".into());
+            };
+            let body = check_status(cloud_api(
+                "DELETE",
+                &format!("/api/cloud/orgs/{org}/groups/{group}/members/{user}"),
+                None,
+            )?)?;
+            if as_json {
+                print_json(&body);
+            } else {
+                println!("removed {user} from group {org}/{group}");
+            }
+            Ok(())
+        }
+        _ => Err("usage: sysrootctl group <list|create|add-member|remove-member> ...".into()),
+    }
+}
+
+fn cmd_ns(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("list") => {
+            let org = args.get(1).ok_or("usage: sysrootctl ns list <ORG>")?;
+            let body = check_status(cloud_api(
+                "GET",
+                &format!("/api/cloud/orgs/{org}/namespaces"),
+                None,
+            )?)?;
+            if as_json {
+                print_json(&body);
+            } else if let Some(nss) = body["namespaces"].as_array() {
+                for n in nss {
+                    println!(
+                        "{}\t{}\t{}",
+                        n["slug"].as_str().unwrap_or(""),
+                        n["id"].as_str().unwrap_or(""),
+                        n["display_name"].as_str().unwrap_or("")
+                    );
+                }
+            }
+            Ok(())
+        }
+        Some("create") => {
+            let (Some(org), Some(slug)) = (args.get(1), args.get(2)) else {
+                return Err("usage: sysrootctl ns create <ORG> <SLUG> [--name <DISPLAY>]".into());
+            };
+            let mut display_name = String::new();
+            let mut i = 3;
+            while i < args.len() {
+                if args[i] == "--name" {
+                    i += 1;
+                    display_name = args.get(i).ok_or("missing value for --name")?.clone();
+                } else {
+                    return Err(format!("unexpected argument '{}'", args[i]));
+                }
+                i += 1;
+            }
+            let body = check_status(cloud_api(
+                "POST",
+                &format!("/api/cloud/orgs/{org}/namespaces"),
+                Some(json!({ "slug": slug, "display_name": display_name })),
+            )?)?;
+            if as_json {
+                print_json(&body);
+            } else {
+                println!("created namespace {org}/{slug}");
+            }
+            Ok(())
+        }
+        _ => Err("usage: sysrootctl ns <list|create> ...".into()),
+    }
+}
+
+fn cmd_list(args: &[String], as_json: bool) -> Result<(), String> {
+    let body = if args.is_empty() {
+        let ctx = check_status(cloud_api("GET", "/api/cloud/context", None)?)?;
+        json!({ "sysroots": ctx["sysroots"] })
+    } else if args.len() == 2 {
+        check_status(cloud_api(
+            "GET",
+            &format!("/api/cloud/orgs/{}/namespaces/{}/sysroots", args[0], args[1]),
+            None,
+        )?)?
+    } else {
+        return Err("usage: sysrootctl list [<ORG> <NS>] [--json]".into());
+    };
+    if as_json {
+        print_json(&body);
+    } else if let Some(srs) = body["sysroots"].as_array() {
+        for s in srs {
+            println!(
+                "{}/{}/{}\t{}\t{}",
+                s["org_slug"].as_str().unwrap_or(""),
+                s["namespace_slug"].as_str().unwrap_or(""),
+                s["slug"].as_str().unwrap_or(""),
+                s["backing"].as_str().unwrap_or(""),
+                s["id"].as_str().unwrap_or("")
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_create(args: &[String], as_json: bool) -> Result<(), String> {
+    let (Some(org), Some(ns), Some(slug)) = (args.first(), args.get(1), args.get(2)) else {
+        return Err("usage: sysrootctl create <ORG> <NS> <SLUG> --backing <cowfs|cloudfs|oci> [--image <REF>] [--label K=V]...".into());
+    };
+    let mut backing: Option<SysrootBacking> = None;
+    let mut image_ref: Option<String> = None;
+    let mut display_name = String::new();
+    let mut labels = BTreeMap::new();
+    let mut i = 3;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--backing" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --backing")?;
+                backing = Some(
+                    SysrootBacking::parse(raw)
+                        .ok_or_else(|| format!("invalid backing '{raw}' (expected cowfs|cloudfs|oci)"))?,
+                );
+            }
+            "--image" => {
+                i += 1;
+                image_ref = Some(args.get(i).ok_or("missing value for --image")?.clone());
+            }
+            "--name" => {
+                i += 1;
+                display_name = args.get(i).ok_or("missing value for --name")?.clone();
+            }
+            "--label" => {
+                i += 1;
+                let pair = args.get(i).ok_or("missing value for --label")?;
+                let (k, v) = pair
+                    .split_once('=')
+                    .ok_or("label must be formatted as KEY=VALUE")?;
+                labels.insert(k.to_owned(), v.to_owned());
+            }
+            other => return Err(format!("unknown flag '{other}'")),
+        }
+        i += 1;
+    }
+    let backing = backing.ok_or("missing required --backing <cowfs|cloudfs|oci>")?;
+    let mut payload = json!({
+        "slug": slug,
+        "display_name": display_name,
+        "backing": backing,
+        "labels": labels,
+    });
+    if let Some(img) = image_ref {
+        payload["image_ref"] = json!(img);
+    }
+    let body = check_status(cloud_api(
+        "POST",
+        &format!("/api/cloud/orgs/{org}/namespaces/{ns}/sysroots"),
+        Some(payload),
+    )?)?;
+    if as_json {
+        print_json(&body);
+    } else {
+        println!(
+            "created sysroot {org}/{ns}/{slug} ({}) id={}",
+            backing.as_str(),
+            body["sysroot"]["id"].as_str().unwrap_or("")
+        );
+    }
+    Ok(())
+}
+
+fn cmd_fork(args: &[String], as_json: bool) -> Result<(), String> {
+    let (Some(org), Some(ns), Some(slug), Some(target_slug)) =
+        (args.first(), args.get(1), args.get(2), args.get(3))
+    else {
+        return Err("usage: sysrootctl fork <ORG> <NS> <SLUG> <TARGET_SLUG> [--target-ns <NS>]".into());
+    };
+    let mut target_ns: Option<String> = None;
+    let mut display_name = String::new();
+    let mut i = 4;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--target-ns" => {
+                i += 1;
+                target_ns = Some(args.get(i).ok_or("missing value for --target-ns")?.clone());
+            }
+            "--name" => {
+                i += 1;
+                display_name = args.get(i).ok_or("missing value for --name")?.clone();
+            }
+            other => return Err(format!("unknown flag '{other}'")),
+        }
+        i += 1;
+    }
+    let mut payload = json!({
+        "target_slug": target_slug,
+        "display_name": display_name,
+    });
+    if let Some(tns) = target_ns {
+        payload["target_namespace"] = json!(tns);
+    }
+    let body = check_status(cloud_api(
+        "POST",
+        &format!("/api/cloud/orgs/{org}/namespaces/{ns}/sysroots/{slug}/fork"),
+        Some(payload),
+    )?)?;
+    if as_json {
+        print_json(&body);
+    } else {
+        println!(
+            "forked {org}/{ns}/{slug} -> {}",
+            body["sysroot"]["id"].as_str().unwrap_or(target_slug)
+        );
+    }
+    Ok(())
+}
+
+fn cmd_delete(args: &[String], as_json: bool) -> Result<(), String> {
+    let (Some(org), Some(ns), Some(slug)) = (args.first(), args.get(1), args.get(2)) else {
+        return Err("usage: sysrootctl delete <ORG> <NS> <SLUG>".into());
+    };
+    let body = check_status(cloud_api(
+        "DELETE",
+        &format!("/api/cloud/orgs/{org}/namespaces/{ns}/sysroots/{slug}"),
+        None,
+    )?)?;
+    if as_json {
+        print_json(&body);
+    } else {
+        println!("deleted {}", body["deleted"].as_str().unwrap_or(slug));
+    }
+    Ok(())
+}
+
+fn cmd_attach(args: &[String], as_json: bool) -> Result<(), String> {
+    let (Some(org), Some(ns), Some(slug)) = (args.first(), args.get(1), args.get(2)) else {
+        return Err("usage: sysrootctl attach <ORG> <NS> <SLUG> [--ro] [--mountpoint <PATH>]".into());
+    };
+    let mut read_only = false;
+    let mut mountpoint: Option<String> = None;
+    let mut i = 3;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--ro" => read_only = true,
+            "--mountpoint" => {
+                i += 1;
+                mountpoint = Some(args.get(i).ok_or("missing value for --mountpoint")?.clone());
+            }
+            other => return Err(format!("unknown flag '{other}'")),
+        }
+        i += 1;
+    }
+    let list = check_status(cloud_api(
+        "GET",
+        &format!("/api/cloud/orgs/{org}/namespaces/{ns}/sysroots"),
+        None,
+    )?)?;
+    let records: Vec<SysrootRecord> =
+        serde_json::from_value(list["sysroots"].clone()).map_err(|e| e.to_string())?;
+    let sr = records
+        .into_iter()
+        .find(|s| s.slug == *slug)
+        .ok_or_else(|| format!("sysroot '{org}/{ns}/{slug}' not found"))?;
+    let resp = cloud_attach(CloudAttachSysrootReq {
+        sysroot_id: sr.id,
+        org_slug: sr.org_slug,
+        namespace_slug: sr.namespace_slug,
+        slug: sr.slug,
+        backing: sr.backing,
+        tenant: sr.tenant,
+        volume_id: sr.volume_id,
+        read_only,
+        mountpoint,
+    })?;
+    if as_json {
+        print_json(&serde_json::to_value(&resp).map_err(|e| e.to_string())?);
+    } else {
+        println!(
+            "attached {} at {} ({}{})",
+            resp.sysroot_id,
+            resp.mountpoint,
+            resp.backing.as_str(),
+            if resp.read_only { ", ro" } else { "" }
+        );
+    }
+    Ok(())
+}
+
+fn cmd_break_glass(args: &[String], as_json: bool) -> Result<(), String> {
+    let disabled = match args.first().map(String::as_str) {
+        Some("disable") => true,
+        Some("enable") => false,
+        _ => return Err("usage: sysrootctl break-glass <disable|enable>".into()),
+    };
+    let body = check_status(cloud_api(
+        "POST",
+        "/api/cloud/admin/break-glass",
+        Some(json!({ "disabled": disabled })),
+    )?)?;
+    if as_json {
+        print_json(&body);
+    } else {
+        println!(
+            "break-glass root cloud sign-in: {}",
+            if disabled { "disabled" } else { "enabled" }
+        );
+    }
+    Ok(())
+}

@@ -222,6 +222,7 @@ pub fn create(sql: &SqlStorage) -> Result<()> {
     crate::provider_policy::create(sql)?;
     crate::cloudfs::schema(sql)?;
     crate::system::schema(sql)?;
+    crate::tenancy::schema(sql)?;
     // Tables made just now are this version's, said at once: initialization may fail (a
     // missing ADMIN_PASSWORD), and the next start must not take them for an older version's.
     if !tables.iter().any(|t| t.name == "users") {

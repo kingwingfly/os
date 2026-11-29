@@ -89,6 +89,18 @@ pub struct RemoteScope {
     /// Explicit tenant L3 overlay / `/dev/net/tun` capability (`#87` Phase 10b; default-deny when `None`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay: Option<crate::overlay::OverlayScope>,
+    /// Optional Organization boundary pinning (`#116` Track B1, e.g. `"org:acme"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
+    /// Optional Namespace boundary pinning (`#116` Track B1, e.g. `"ns:acme:prod"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace_id: Option<String>,
+    /// Optional Cloud Sysroot pinning (`#116` Track B1, e.g. `"sr:acme:prod:app"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sysroot_id: Option<String>,
+    /// Force read-only access on pinned cloud sysroots (`#116` Track B1).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sysroot_ro: bool,
 }
 
 /// Validate a single cluster key segment or record identifier (e.g. `node_id`, `workload_id`).
@@ -287,6 +299,10 @@ impl RemoteScope {
             cluster_node_id: Some(node_id.to_string()),
             net: None,
             overlay: Some(crate::overlay::OverlayScope::node_ceiling()),
+            org_id: None,
+            namespace_id: None,
+            sysroot_id: None,
+            sysroot_ro: false,
         }
     }
 
@@ -494,6 +510,24 @@ impl RemoteScope {
             (Some(p), Some(r)) if p == r && valid_cluster_record_id(p) => (Some(p.clone()), true),
             (Some(_), Some(_)) => (None, false),
         };
+        let narrow_opt_id = |parent: &Option<String>, req: &Option<String>| -> (Option<String>, bool) {
+            match (parent, req) {
+                (None, None) => (None, true),
+                (None, Some(r)) if valid_cluster_record_id(r) => (Some(r.clone()), true),
+                (Some(p), None) if valid_cluster_record_id(p) => (Some(p.clone()), true),
+                (Some(p), Some(r)) if p == r && valid_cluster_record_id(p) => {
+                    (Some(p.clone()), true)
+                }
+                _ => (None, false),
+            }
+        };
+        let (org_id, org_ok) = narrow_opt_id(&self.org_id, &requested.org_id);
+        let (namespace_id, ns_ok) = narrow_opt_id(&self.namespace_id, &requested.namespace_id);
+        let (sysroot_id, sr_ok) = narrow_opt_id(&self.sysroot_id, &requested.sysroot_id);
+        let tenant_ok = org_ok && ns_ok && sr_ok;
+        if !tenant_ok {
+            return RemoteScope::default();
+        }
         let cluster_ok = prefix_ok && node_ok;
         let (cluster_prefixes, cluster_node_id) = if cluster_ok {
             (raw_cluster_prefixes, raw_node_id)
@@ -539,6 +573,10 @@ impl RemoteScope {
                 (Some(parent_ov), Some(req_ov)) => parent_ov.attenuate(req_ov),
                 _ => None,
             },
+            org_id,
+            namespace_id,
+            sysroot_id,
+            sysroot_ro: self.sysroot_ro || requested.sysroot_ro,
         }
     }
 }
@@ -1321,5 +1359,46 @@ mod tests {
         // Cannot widen back.
         let re_widened = child.attenuate(&parent);
         assert_eq!(re_widened.net, child.net);
+    }
+
+    #[test]
+    fn tenant_sysroot_pinning_is_monotonic_and_fails_closed_on_mismatch() {
+        let base = RemoteScope {
+            cloud_fs: true,
+            volumes: true,
+            org_id: Some("org:acme".into()),
+            namespace_id: Some("ns:acme:prod".into()),
+            ..Default::default()
+        };
+        // Narrowing from org+ns to a specific sysroot + RO succeeds.
+        let req = RemoteScope {
+            cloud_fs: true,
+            volumes: true,
+            sysroot_id: Some("sr:acme:prod:web".into()),
+            sysroot_ro: true,
+            ..Default::default()
+        };
+        let pinned = base.attenuate(&req);
+        assert!(pinned.cloud_fs);
+        assert!(pinned.volumes);
+        assert_eq!(pinned.org_id.as_deref(), Some("org:acme"));
+        assert_eq!(pinned.namespace_id.as_deref(), Some("ns:acme:prod"));
+        assert_eq!(pinned.sysroot_id.as_deref(), Some("sr:acme:prod:web"));
+        assert!(pinned.sysroot_ro);
+
+        // Cannot clear sysroot_ro or switch orgs.
+        let re_rw = pinned.attenuate(&RemoteScope::full());
+        assert!(re_rw.sysroot_ro);
+        assert_eq!(re_rw.org_id.as_deref(), Some("org:acme"));
+        assert_eq!(re_rw.sysroot_id.as_deref(), Some("sr:acme:prod:web"));
+
+        let cross_org = pinned.attenuate(&RemoteScope {
+            cloud_fs: true,
+            volumes: true,
+            org_id: Some("org:other".into()),
+            ..Default::default()
+        });
+        assert!(cross_org.is_empty());
+        assert!(cross_org.org_id.is_none());
     }
 }

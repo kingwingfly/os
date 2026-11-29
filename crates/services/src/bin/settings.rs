@@ -484,6 +484,56 @@ impl SettingsApp {
                     action: AccountPortalAction::OpenMounts { tab },
                 })?;
             }
+            SettingsUiMsg::CreateSysroot {
+                org_slug,
+                namespace_slug,
+                slug,
+                backing,
+                image_ref,
+            } => {
+                self.send_mutating_portal(PortalRequest::Account {
+                    action: AccountPortalAction::CreateSysroot {
+                        org_slug,
+                        namespace_slug,
+                        slug,
+                        backing,
+                        image_ref,
+                    },
+                })?;
+            }
+            SettingsUiMsg::AttachSysroot {
+                org_slug,
+                namespace_slug,
+                slug,
+                sysroot_id,
+                backing,
+                tenant,
+                volume_id,
+                read_only,
+            } => {
+                self.send_mutating_portal(PortalRequest::Account {
+                    action: AccountPortalAction::AttachSysroot {
+                        org_slug,
+                        namespace_slug,
+                        slug,
+                        sysroot_id,
+                        backing,
+                        tenant,
+                        volume_id,
+                        read_only,
+                    },
+                })?;
+            }
+            SettingsUiMsg::SetCloudBootPref { pref } => {
+                self.send_mutating_portal(PortalRequest::Account {
+                    action: AccountPortalAction::SetCloudBootPref { pref },
+                })?;
+            }
+            SettingsUiMsg::SetBreakGlass { disabled } => {
+                self.send_mutating_portal(PortalRequest::Account {
+                    action: AccountPortalAction::SetBreakGlass { disabled },
+                })?;
+            }
             SettingsUiMsg::SetPreferences {
                 theme,
                 dock_autohide,

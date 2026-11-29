@@ -228,6 +228,9 @@ export function cloudSignOutKernel() {
 export function revokeCloudTokensOnly() {
   return kernelCall('revoke_cloud_tokens_only');
 }
+export function attachCloudSysroot(req) {
+  return kernelCall('attach_cloud_sysroot', req);
+}
 export function overlayDebugState() {
   return kernelCall('overlay_debug_state');
 }

@@ -176,6 +176,10 @@ impl NativeServiceAuthClient {
             cluster_node_id: None,
             net: None,
             overlay: None,
+            org_id: enroll.scope.org_id.clone(),
+            namespace_id: enroll.scope.namespace_id.clone(),
+            sysroot_id: enroll.scope.sysroot_id.clone(),
+            sysroot_ro: enroll.scope.sysroot_ro,
         };
         let req = AuthRequest::DeriveServiceCred(DeriveServiceCred {
             instance_id: enroll.instance_id.clone(),

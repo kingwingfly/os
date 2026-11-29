@@ -111,6 +111,78 @@
         </div>
       </article>
 
+      <article class="card" data-sysroots-card hidden>
+        <header class="card-head">
+          <div>
+            <h2>Cloud Sysroots</h2>
+            <p class="card-sub">Switch organizations, attach isolated sysroots, or pin an optional Cloud Boot target.</p>
+          </div>
+          <span class="badge" data-sr-role-badge>member</span>
+        </header>
+
+        <div class="sysroot-picker-grid">
+          <label class="field-stack" for="cloud-sr-org">
+            <span>Organization</span>
+            <select id="cloud-sr-org" data-sr-org></select>
+          </label>
+          <label class="field-stack" for="cloud-sr-ns">
+            <span>Namespace</span>
+            <select id="cloud-sr-ns" data-sr-ns></select>
+          </label>
+          <label class="field-stack" for="cloud-sr-select">
+            <span>Sysroot</span>
+            <select id="cloud-sr-select" data-sr-select></select>
+          </label>
+        </div>
+
+        <div class="chip-row sysroot-meta-chips" data-sr-meta-chips></div>
+
+        <div class="sysroot-action-bar">
+          <label class="check-row"><input type="checkbox" id="cloud-sr-ro" data-sr-ro><span>Read-only</span></label>
+          <div class="sysroot-action-btns">
+            <button type="button" class="btn-primary" data-sr-attach>Attach Sysroot</button>
+            <button type="button" class="btn-secondary" data-sr-pin-boot>Pin as Cloud Boot</button>
+            <button type="button" class="btn-secondary" data-sr-unpin-boot hidden>Unpin Cloud Boot</button>
+            <button type="button" class="btn-secondary" data-sr-toggle-create>+ New Sysroot</button>
+          </div>
+        </div>
+
+        <div class="sysroot-boot-banner" data-sr-boot-banner hidden></div>
+
+        <form class="sysroot-create-form" data-sr-create-form hidden>
+          <div class="field-grid">
+            <label for="cloud-sr-new-slug">
+              <span>New sysroot slug</span>
+              <input id="cloud-sr-new-slug" name="sr_slug" placeholder="team-workspace" maxlength="32" autocomplete="off">
+            </label>
+            <label for="cloud-sr-new-backing">
+              <span>Backing engine</span>
+              <select id="cloud-sr-new-backing" name="sr_backing">
+                <option value="cloudfs">cloudfs (RWX multi-writer)</option>
+                <option value="cowfs">cowfs (RWO volume, O(1) fork)</option>
+                <option value="oci">oci (image-backed cowfs)</option>
+              </select>
+            </label>
+          </div>
+          <label class="field-stack" for="cloud-sr-new-image" data-sr-image-wrap hidden>
+            <span>OCI image reference</span>
+            <input id="cloud-sr-new-image" name="sr_image_ref" placeholder="oci:acme/base:latest" maxlength="256" autocomplete="off">
+          </label>
+          <div class="card-actions">
+            <button type="button" class="btn-primary" data-sr-create-btn>Create Sysroot</button>
+            <button type="button" class="btn-secondary" data-sr-cancel-create>Cancel</button>
+          </div>
+        </form>
+
+        <div class="sysroot-admin-row" data-break-glass-row hidden>
+          <div>
+            <strong>Break-glass root cloud sign-in</strong>
+            <div class="card-sub" data-break-glass-status>Enabled (bootstrap account active)</div>
+          </div>
+          <button type="button" class="btn-secondary" data-break-glass-toggle>Disable break-glass</button>
+        </div>
+      </article>
+
       <article class="card">
         <header class="card-head">
           <div>

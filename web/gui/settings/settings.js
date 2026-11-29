@@ -11,6 +11,11 @@
   let noticeTimer = null;
   let lastNoticeText = '';
   let lastErrorText = '';
+  let selectedOrgSlug = null;
+  let selectedNsSlug = null;
+  let selectedSrSlug = null;
+  let pendingSelectSrSlug = null;
+  let showCreateForm = false;
 
   function send(msg) {
     const raw = JSON.stringify(msg);
@@ -182,6 +187,8 @@
       }
     }
 
+    renderSysrootsCard(cloud, signedIn, busy);
+
     const forkBadge = root.querySelector('[data-fork-badge]');
     if (forkBadge) {
       forkBadge.hidden = !local.forked_from;
@@ -238,6 +245,155 @@
     }
   }
 
+  function getSelectedSysrootRecord(ctx) {
+    if (!ctx) return null;
+    const orgs = Array.isArray(ctx.orgs) ? ctx.orgs : [];
+    const org = orgs.find(o => o.slug === selectedOrgSlug) || orgs[0] || null;
+    if (!org) return null;
+    selectedOrgSlug = org.slug;
+    const nss = (Array.isArray(ctx.namespaces) ? ctx.namespaces : []).filter(n => n.org_id === org.id);
+    const ns = nss.find(n => n.slug === selectedNsSlug) || nss[0] || null;
+    if (!ns) return null;
+    selectedNsSlug = ns.slug;
+    const srs = (Array.isArray(ctx.sysroots) ? ctx.sysroots : []).filter(s => s.namespace_id === ns.id);
+    if (pendingSelectSrSlug && srs.some(s => s.slug === pendingSelectSrSlug)) {
+      selectedSrSlug = pendingSelectSrSlug;
+      pendingSelectSrSlug = null;
+    }
+    const sr = srs.find(s => s.slug === selectedSrSlug) || srs[0] || null;
+    selectedSrSlug = sr ? sr.slug : null;
+    return { org, ns, sr, orgs, nss, srs };
+  }
+
+  function renderSysrootsCard(cloud, signedIn, busy) {
+    const card = root.querySelector('[data-sysroots-card]');
+    if (!card) return;
+    const ctx = signedIn ? cloud.context : null;
+    card.hidden = !ctx;
+    if (!ctx) return;
+
+    const sel = getSelectedSysrootRecord(ctx);
+    const orgSel = root.querySelector('[data-sr-org]');
+    const nsSel = root.querySelector('[data-sr-ns]');
+    const srSel = root.querySelector('[data-sr-select]');
+
+    if (orgSel && sel) {
+      orgSel.replaceChildren();
+      for (const o of sel.orgs) {
+        const opt = document.createElement('option');
+        opt.value = o.slug;
+        opt.textContent = o.display_name && o.display_name !== o.slug ? `${o.display_name} (${o.slug})` : o.slug;
+        opt.selected = o.slug === sel.org.slug;
+        orgSel.append(opt);
+      }
+      orgSel.disabled = busy;
+    }
+    if (nsSel && sel) {
+      nsSel.replaceChildren();
+      for (const n of sel.nss) {
+        const opt = document.createElement('option');
+        opt.value = n.slug;
+        opt.textContent = n.slug;
+        opt.selected = n.slug === sel.ns.slug;
+        nsSel.append(opt);
+      }
+      nsSel.disabled = busy;
+    }
+    if (srSel && sel) {
+      srSel.replaceChildren();
+      if (!sel.srs.length) {
+        const opt = document.createElement('option');
+        opt.value = '';
+        opt.textContent = 'No sysroots in namespace';
+        srSel.append(opt);
+        srSel.disabled = true;
+      } else {
+        for (const s of sel.srs) {
+          const opt = document.createElement('option');
+          opt.value = s.slug;
+          opt.textContent = `${s.slug} [${s.backing}]`;
+          opt.selected = sel.sr && s.slug === sel.sr.slug;
+          srSel.append(opt);
+        }
+        srSel.disabled = busy;
+      }
+    }
+
+    const membership = sel && Array.isArray(ctx.memberships)
+      ? ctx.memberships.find(m => m.org_id === sel.org.id)
+      : null;
+    const roleBadge = root.querySelector('[data-sr-role-badge]');
+    if (roleBadge) {
+      roleBadge.textContent = membership ? `Role: ${membership.role}` : 'member';
+    }
+
+    const metaChips = root.querySelector('[data-sr-meta-chips]');
+    if (metaChips) {
+      metaChips.replaceChildren();
+      if (sel?.sr) {
+        const sr = sel.sr;
+        metaChips.append(el('span', 'chip', `engine: ${sr.backing}`));
+        metaChips.append(el('span', 'chip', sr.id));
+        const mp = sr.id === ctx.default_sysroot_id
+          ? '/mnt/cloud'
+          : `/mnt/sysroots/${sr.org_slug}/${sr.namespace_slug}/${sr.slug}`;
+        metaChips.append(el('span', 'chip', `mount: ${mp}`));
+        if (sr.image_ref) metaChips.append(el('span', 'chip', `image: ${sr.image_ref}`));
+        if (sr.labels && typeof sr.labels === 'object') {
+          for (const [k, v] of Object.entries(sr.labels)) {
+            metaChips.append(el('span', 'chip', `${k}=${v}`));
+          }
+        }
+      } else {
+        metaChips.append(el('span', 'chip', 'Create a sysroot in this namespace to attach it.'));
+      }
+    }
+
+    const bootPref = cloud.boot_pref || null;
+    const pinnedActive = Boolean(bootPref && bootPref.pin_default);
+    const bootBanner = root.querySelector('[data-sr-boot-banner]');
+    if (bootBanner) {
+      bootBanner.hidden = !pinnedActive;
+      if (pinnedActive) {
+        bootBanner.textContent = `Pinned Cloud Boot default: ${bootPref.org_slug}/${bootPref.namespace_slug}/${bootPref.sysroot_slug} (${bootPref.backing}${bootPref.read_only ? ', ro' : ''})`;
+      }
+    }
+
+    const attachBtn = root.querySelector('[data-sr-attach]');
+    const pinBtn = root.querySelector('[data-sr-pin-boot]');
+    const unpinBtn = root.querySelector('[data-sr-unpin-boot]');
+    const toggleCreateBtn = root.querySelector('[data-sr-toggle-create]');
+    if (attachBtn) attachBtn.disabled = busy || !sel?.sr;
+    if (pinBtn) pinBtn.disabled = busy || !sel?.sr;
+    if (unpinBtn) {
+      unpinBtn.hidden = !pinnedActive;
+      unpinBtn.disabled = busy;
+    }
+    const canWrite = !membership || membership.role !== 'viewer';
+    if (toggleCreateBtn) {
+      toggleCreateBtn.disabled = busy || !canWrite;
+    }
+
+    const createForm = root.querySelector('[data-sr-create-form]');
+    if (createForm) createForm.hidden = !showCreateForm;
+
+    const bgRow = root.querySelector('[data-break-glass-row]');
+    if (bgRow) {
+      bgRow.hidden = !ctx.can_manage_break_glass;
+      const bgStatus = root.querySelector('[data-break-glass-status]');
+      const bgBtn = root.querySelector('[data-break-glass-toggle]');
+      if (bgStatus) {
+        bgStatus.textContent = ctx.break_glass_disabled
+          ? 'Disabled — root cloud sign-in is locked out'
+          : 'Enabled — bootstrap root cloud sign-in allowed';
+      }
+      if (bgBtn) {
+        bgBtn.disabled = busy;
+        bgBtn.textContent = ctx.break_glass_disabled ? 'Re-enable break-glass' : 'Disable break-glass';
+      }
+    }
+  }
+
   function triggerSignIn() {
     if (!signinForm) return;
     const userInput = signinForm.querySelector('#cloud-auth-user');
@@ -286,7 +442,88 @@
       return;
     }
     if (e.target.closest('[data-signout-btn]')) {
+      showCreateForm = false;
       send({ t: 'cloud_sign_out' });
+      return;
+    }
+    if (e.target.closest('[data-sr-toggle-create]')) {
+      showCreateForm = !showCreateForm;
+      render();
+      return;
+    }
+    if (e.target.closest('[data-sr-cancel-create]')) {
+      showCreateForm = false;
+      render();
+      return;
+    }
+    if (e.target.closest('[data-sr-create-btn]') && state?.cloud?.context) {
+      const sel = getSelectedSysrootRecord(state.cloud.context);
+      const slugInput = root.querySelector('#cloud-sr-new-slug');
+      const backingSel = root.querySelector('#cloud-sr-new-backing');
+      const imgInput = root.querySelector('#cloud-sr-new-image');
+      const slug = (slugInput?.value || '').trim();
+      const backing = backingSel?.value || 'cloudfs';
+      const image_ref = backing === 'oci' ? (imgInput?.value || '').trim() : null;
+      if (!sel || !slug) return;
+      pendingSelectSrSlug = slug;
+      showCreateForm = false;
+      if (slugInput) slugInput.value = '';
+      if (imgInput) imgInput.value = '';
+      send({
+        t: 'create_sysroot',
+        org_slug: sel.org.slug,
+        namespace_slug: sel.ns.slug,
+        slug,
+        backing,
+        ...(image_ref ? { image_ref } : {}),
+      });
+      return;
+    }
+    if (e.target.closest('[data-sr-attach]') && state?.cloud?.context) {
+      const sel = getSelectedSysrootRecord(state.cloud.context);
+      if (!sel?.sr) return;
+      const ro = Boolean(root.querySelector('[data-sr-ro]')?.checked);
+      send({
+        t: 'attach_sysroot',
+        org_slug: sel.sr.org_slug,
+        namespace_slug: sel.sr.namespace_slug,
+        slug: sel.sr.slug,
+        sysroot_id: sel.sr.id,
+        backing: sel.sr.backing,
+        tenant: sel.sr.tenant ?? null,
+        volume_id: sel.sr.volume_id ?? null,
+        read_only: ro,
+      });
+      return;
+    }
+    if (e.target.closest('[data-sr-pin-boot]') && state?.cloud?.context) {
+      const sel = getSelectedSysrootRecord(state.cloud.context);
+      if (!sel?.sr) return;
+      const ro = Boolean(root.querySelector('[data-sr-ro]')?.checked);
+      send({
+        t: 'set_cloud_boot_pref',
+        pref: {
+          org_slug: sel.sr.org_slug,
+          namespace_slug: sel.sr.namespace_slug,
+          sysroot_slug: sel.sr.slug,
+          sysroot_id: sel.sr.id,
+          backing: sel.sr.backing,
+          mode: 'attach',
+          read_only: ro,
+          pin_default: true,
+        },
+      });
+      return;
+    }
+    if (e.target.closest('[data-sr-unpin-boot]')) {
+      send({ t: 'set_cloud_boot_pref', pref: null });
+      return;
+    }
+    if (e.target.closest('[data-break-glass-toggle]') && state?.cloud?.context) {
+      send({
+        t: 'set_break_glass',
+        disabled: !state.cloud.context.break_glass_disabled,
+      });
       return;
     }
     const themeBtn = e.target.closest('[data-theme-choice]');
@@ -329,6 +566,25 @@
       triggerSignIn();
     });
   }
+
+  root.addEventListener('change', e => {
+    if (e.target.matches('[data-sr-org]')) {
+      selectedOrgSlug = e.target.value;
+      selectedNsSlug = null;
+      selectedSrSlug = null;
+      render();
+    } else if (e.target.matches('[data-sr-ns]')) {
+      selectedNsSlug = e.target.value;
+      selectedSrSlug = null;
+      render();
+    } else if (e.target.matches('[data-sr-select]')) {
+      selectedSrSlug = e.target.value;
+      render();
+    } else if (e.target.matches('#cloud-sr-new-backing')) {
+      const wrap = root.querySelector('[data-sr-image-wrap]');
+      if (wrap) wrap.hidden = e.target.value !== 'oci';
+    }
+  });
 
   function applyMsg(msg) {
     if (!msg || typeof msg !== 'object') return;
