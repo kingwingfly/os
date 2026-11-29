@@ -1314,6 +1314,17 @@ impl PreviewApp {
         if st.is_dir() {
             return self.show_error(path, "This is a directory; use cd");
         }
+        let ftype = st.mode & abi::S_IFMT;
+        if ftype != abi::S_IFREG {
+            let kind_name = match ftype {
+                abi::S_IFCHR => "character device",
+                0o060_000 => "block device",
+                0o010_000 => "named pipe",
+                abi::S_IFSOCK => "socket",
+                _ => "special file",
+            };
+            return self.show_error(path, &format!("Cannot preview a {kind_name}."));
+        }
         let size = st.size;
 
         let (assoc, _) = load_effective_associations(Some(&self.home));

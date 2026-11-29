@@ -245,6 +245,35 @@ impl<D: DeviceBackend> DevTmpFs<D> {
             .expect("sync memfs mknod")
     }
 
+    /// Ensure `/dev/loop{idx}` exists; returns `Ok(true)` if newly created, `Ok(false)` if already present.
+    pub fn ensure_loop_node(&self, idx: usize) -> Result<bool> {
+        if idx >= crate::loopdev::LOOP_COUNT {
+            return Err(Errno::ENODEV);
+        }
+        let name = format!("loop{idx}");
+        let root_cred = Cred::root();
+        let root = self.inner.root();
+        if now_or_never(self.inner.lookup(&root_cred, &root, &name))
+            .expect("sync memfs lookup")
+            .is_ok()
+        {
+            return Ok(false);
+        }
+        self.register_loop(&name)?;
+        Ok(true)
+    }
+
+    /// Remove `/dev/loop{idx}` from `devtmpfs`; returns `Err(Errno::ENOENT)` if absent.
+    pub fn remove_loop_node(&self, idx: usize) -> Result<()> {
+        if idx >= crate::loopdev::LOOP_COUNT {
+            return Err(Errno::ENODEV);
+        }
+        let name = format!("loop{idx}");
+        let root_cred = Cred::root();
+        let root = self.inner.root();
+        now_or_never(self.inner.unlink(&root_cred, &root, &name)).expect("sync memfs unlink")
+    }
+
     /// Register `/dev/net` (`0755`, root) and `/dev/net/tun` (`0600`, root, rdev `"net:tun"`,
     /// contract §2.16, #87) strictly locally with zero network calls.
     pub fn register_tun_device(&self) -> Result<()> {
@@ -275,12 +304,10 @@ impl<D: DeviceBackend> DevTmpFs<D> {
         Ok(())
     }
 
-    /// Register `/dev/loop-control` and `/dev/loop0`..`/dev/loop7` (`0660`).
+    /// Register `/dev/loop-control` (`0660`). `/dev/loopN` nodes are created dynamically on demand
+    /// via `LOOP_CTL_GET_FREE` / `LOOP_CTL_ADD` (matching Linux `CONFIG_BLK_DEV_LOOP_MIN_COUNT=0`).
     pub fn register_loop_devices(&self) -> Result<()> {
         let _ = self.register_loop_control();
-        for idx in 0..crate::loopdev::LOOP_COUNT {
-            let _ = self.register_loop(&format!("loop{idx}"));
-        }
         Ok(())
     }
 

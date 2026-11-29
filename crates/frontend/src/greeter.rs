@@ -11,7 +11,7 @@ extern "C" {
     #[wasm_bindgen(js_namespace = osGreeter)]
     fn identity() -> js_sys::Promise;
     #[wasm_bindgen(js_namespace = osGreeter)]
-    fn enter(mode: &str, target: &str, username: &str, password: &str) -> js_sys::Promise;
+    fn enter(mode: &str, target: &str, username: &str, password: &str, scope_json: &str) -> js_sys::Promise;
     #[wasm_bindgen(js_namespace = osGreeter)]
     fn lifecycle(operation: &str) -> js_sys::Promise;
 }
@@ -23,20 +23,31 @@ struct Identity {
     root: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+struct LocalAccountOption {
+    username: String,
+    uid: u32,
+    #[allow(dead_code)]
+    home: String,
+    has_password: bool,
+}
+
 #[derive(Deserialize)]
 struct LockStatus {
     username: String,
     #[allow(dead_code)]
     uid: u32,
     has_password: bool,
+    #[serde(default)]
+    accounts: Vec<LocalAccountOption>,
 }
 
-fn focus_lock_password_input() {
+fn focus_element_by_id(id: &'static str) {
     if let Some(win) = web_sys::window() {
         let cb = wasm_bindgen::closure::Closure::once(move || {
             if let Some(el) = web_sys::window()
                 .and_then(|w| w.document())
-                .and_then(|d| d.get_element_by_id("lock-password"))
+                .and_then(|d| d.get_element_by_id(id))
                 .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
             {
                 let _ = el.focus();
@@ -53,6 +64,7 @@ fn focus_lock_password_input() {
 #[component]
 pub fn Greeter(
     #[prop(optional)] in_session: bool,
+    #[prop(optional)] initial_switch_mode: Option<RwSignal<bool>>,
     #[prop(optional)] on_dismiss: Option<Callback<()>>,
     #[prop(optional)] clock_time: Option<RwSignal<String>>,
     #[prop(optional)] clock_date: Option<RwSignal<String>>,
@@ -63,23 +75,41 @@ pub fn Greeter(
             .map(|sig| sig.get_untracked())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "user".into());
-        let username = RwSignal::new(initial_user);
+        let username = RwSignal::new(initial_user.clone());
         let has_password = RwSignal::new(false);
+        let accounts = RwSignal::new(Vec::<LocalAccountOption>::new());
+        let switch_mode = RwSignal::new(
+            initial_switch_mode
+                .map(|s| s.get_untracked())
+                .unwrap_or(false),
+        );
+        let selected_account = RwSignal::new(initial_user);
         let ready = RwSignal::new(false);
         let password = RwSignal::new(String::new());
         let busy = RwSignal::new(false);
         let error = RwSignal::new(String::new());
+
+        if let Some(ext_mode) = initial_switch_mode {
+            Effect::new(move |_| {
+                let want_switch = ext_mode.get();
+                switch_mode.set(want_switch);
+                error.set(String::new());
+                password.set(String::new());
+            });
+        }
 
         spawn_local(async move {
             if let Ok(val) = JsFuture::from(crate::desktop::bridge_greeter_status()).await
                 && let Ok(status) = serde_wasm_bindgen::from_value::<LockStatus>(val)
             {
                 if !status.username.is_empty() {
-                    username.set(status.username);
+                    username.set(status.username.clone());
+                    selected_account.set(status.username);
                 }
                 has_password.set(status.has_password);
-                if status.has_password {
-                    focus_lock_password_input();
+                accounts.set(status.accounts);
+                if !switch_mode.get_untracked() && status.has_password {
+                    focus_element_by_id("lock-password");
                 }
             }
             ready.set(true);
@@ -115,12 +145,56 @@ pub fn Greeter(
                             }
                         }
                         if has_password.get_untracked() {
-                            focus_lock_password_input();
+                            focus_element_by_id("lock-password");
                         }
                     }
                 }
                 busy.set(false);
             });
+        };
+
+        let switch_to_selected = move || {
+            if busy.get_untracked() {
+                return;
+            }
+            let target = selected_account.get_untracked();
+            if target == username.get_untracked() {
+                unlock();
+                return;
+            }
+            busy.set(true);
+            error.set(String::new());
+            let secret = password.get_untracked();
+            password.set(String::new());
+            spawn_local(async move {
+                match JsFuture::from(crate::desktop::bridge_switch_local_user(&target, &secret)).await {
+                    Ok(_) => {
+                        if let Some(cb) = on_dismiss {
+                            cb.run(());
+                        }
+                    }
+                    Err(err) => {
+                        let msg = crate::js_message(err.clone());
+                        let errno = js_sys::Reflect::get(&err, &JsValue::from_str("errno"))
+                            .ok()
+                            .and_then(|v| v.as_string());
+                        if !msg.is_empty() && msg != "Operation failed" && msg != "Permission denied" {
+                            error.set(msg);
+                        } else if errno.as_deref() == Some("EACCES") {
+                            error.set("Incorrect password. Please try again.".into());
+                        } else {
+                            error.set(msg);
+                        }
+                        focus_element_by_id("switch-password");
+                    }
+                }
+                busy.set(false);
+            });
+        };
+
+        let selected_option = move || {
+            let sel = selected_account.get();
+            accounts.with(|list| list.iter().find(|a| a.username == sel).cloned())
         };
 
         let avatar_initial = move || {
@@ -149,56 +223,223 @@ pub fn Greeter(
                     data-role="greeter"
                     aria-labelledby="greeter-title"
                 >
-                    <div class="greeter-lock-avatar" aria-hidden="true">{avatar_initial}</div>
-                    <h1 id="greeter-title" class="greeter-lock-user">{move || username.get()}</h1>
-                    <p class="greeter-lock-subtitle">
-                        <svg class="greeter-lock-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                            <rect x="3.5" y="7" width="9" height="6.5" rx="1.8"/>
-                            <path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/>
-                        </svg>
-                        <span>"Session Locked"</span>
-                    </p>
                     <Show
-                        when=move || has_password.get()
+                        when=move || switch_mode.get()
                         fallback=move || view! {
-                            <button
-                                type="button"
-                                class="primary greeter-unlock-btn"
-                                disabled=move || busy.get() || !ready.get()
-                                on:click=move |_| unlock()
+                            <div class="greeter-lock-avatar" aria-hidden="true">{avatar_initial}</div>
+                            <h1 id="greeter-title" class="greeter-lock-user">{move || username.get()}</h1>
+                            <p class="greeter-lock-subtitle">
+                                <svg class="greeter-lock-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <rect x="3.5" y="7" width="9" height="6.5" rx="1.8"/>
+                                    <path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/>
+                                </svg>
+                                <span>"Session Locked"</span>
+                            </p>
+                            <Show
+                                when=move || has_password.get()
+                                fallback=move || view! {
+                                    <button
+                                        type="button"
+                                        class="primary greeter-unlock-btn"
+                                        disabled=move || busy.get() || !ready.get()
+                                        on:click=move |_| unlock()
+                                    >
+                                        {move || if busy.get() { "Unlocking…" } else { "Unlock" }}
+                                    </button>
+                                    <Show when=move || ready.get()>
+                                        <p class="greeter-lock-hint">
+                                            {move || format!("No local password set. Run sudo passwd {} in Terminal to require one.", username.get())}
+                                        </p>
+                                    </Show>
+                                }
                             >
-                                {move || if busy.get() { "Unlocking…" } else { "Unlock" }}
-                            </button>
-                            <Show when=move || ready.get()>
-                                <p class="greeter-lock-hint">"No local password set. Run sudo passwd user in Terminal to require one."</p>
+                                <form class="greeter-lock-form" on:submit=move |event| {
+                                    event.prevent_default();
+                                    unlock();
+                                }>
+                                    <label class="sr-only" for="lock-password">"Password"</label>
+                                    <input
+                                        id="lock-password"
+                                        name="password"
+                                        type="password"
+                                        autocomplete="current-password"
+                                        placeholder="Enter password"
+                                        required
+                                        disabled=move || busy.get()
+                                        prop:value=move || password.get()
+                                        on:input=move |event| password.set(event_target_value(&event))
+                                    />
+                                    <button type="submit" class="primary greeter-unlock-btn" disabled=move || busy.get()>
+                                        {move || if busy.get() { "Unlocking…" } else { "Unlock" }}
+                                    </button>
+                                </form>
                             </Show>
+                            <p class="greeter-error" role="alert">{move || error.get()}</p>
+                            <div class="greeter-lock-footer">
+                                <Show when=move || accounts.with(|list| list.len() > 1)>
+                                    <button
+                                        type="button"
+                                        class="greeter-footer-btn"
+                                        on:click=move |_| {
+                                            error.set(String::new());
+                                            password.set(String::new());
+                                            switch_mode.set(true);
+                                        }
+                                    >
+                                        "Switch local account"
+                                    </button>
+                                </Show>
+                                <a href="/login.html">"Cloud & session picker…"</a>
+                            </div>
                         }
                     >
-                        <form class="greeter-lock-form" on:submit=move |event| {
-                            event.prevent_default();
-                            unlock();
-                        }>
-                            <label class="sr-only" for="lock-password">"Password"</label>
-                            <input
-                                id="lock-password"
-                                name="password"
-                                type="password"
-                                autocomplete="current-password"
-                                placeholder="Enter password"
-                                required
-                                disabled=move || busy.get()
-                                prop:value=move || password.get()
-                                on:input=move |event| password.set(event_target_value(&event))
-                            />
-                            <button type="submit" class="primary greeter-unlock-btn" disabled=move || busy.get()>
-                                {move || if busy.get() { "Unlocking…" } else { "Unlock" }}
+                        <h1 id="greeter-title" class="greeter-lock-user">"Switch Local Account"</h1>
+                        <div class="greeter-account-list" role="radiogroup" aria-label="Local accounts">
+                            {move || {
+                                let cur_name = username.get();
+                                let sel_name = selected_account.get();
+                                accounts.get().into_iter().map(move |acc| {
+                                    let acc_name = acc.username.clone();
+                                    let acc_name_click = acc.username.clone();
+                                    let is_current = acc.username == cur_name;
+                                    let is_selected = acc.username == sel_name;
+                                    let acc_has_pw = acc.has_password;
+                                    let initial = acc
+                                        .username
+                                        .chars()
+                                        .next()
+                                        .map(|c| c.to_ascii_uppercase().to_string())
+                                        .unwrap_or_else(|| "U".into());
+                                    let meta = if is_current {
+                                        format!("uid {} · current", acc.uid)
+                                    } else if acc.has_password {
+                                        format!("uid {}", acc.uid)
+                                    } else {
+                                        format!("uid {} · no password", acc.uid)
+                                    };
+                                    view! {
+                                        <button
+                                            type="button"
+                                            role="radio"
+                                            class="greeter-account-item"
+                                            class:selected=is_selected
+                                            aria-checked=is_selected.to_string()
+                                            on:click=move |_| {
+                                                error.set(String::new());
+                                                password.set(String::new());
+                                                selected_account.set(acc_name_click.clone());
+                                                if acc_has_pw {
+                                                    if is_current {
+                                                        focus_element_by_id("lock-password");
+                                                    } else {
+                                                        focus_element_by_id("switch-password");
+                                                    }
+                                                }
+                                            }
+                                        >
+                                            <span class="greeter-account-avatar" aria-hidden="true">{initial}</span>
+                                            <span class="greeter-account-meta">
+                                                <strong>{acc_name}</strong>
+                                                <small>{meta}</small>
+                                            </span>
+                                        </button>
+                                    }
+                                }).collect_view()
+                            }}
+                        </div>
+                        {move || {
+                            let cur = username.get();
+                            let sel = selected_account.get();
+                            let opt = selected_option();
+                            let is_current = sel == cur;
+                            let needs_pw = opt.as_ref().map(|a| a.has_password).unwrap_or(has_password.get());
+                            if is_current {
+                                if needs_pw {
+                                    view! {
+                                        <form class="greeter-lock-form" on:submit=move |event| {
+                                            event.prevent_default();
+                                            unlock();
+                                        }>
+                                            <label class="sr-only" for="lock-password">"Password"</label>
+                                            <input
+                                                id="lock-password"
+                                                name="password"
+                                                type="password"
+                                                autocomplete="current-password"
+                                                placeholder=format!("Password for {sel}")
+                                                required
+                                                disabled=move || busy.get()
+                                                prop:value=move || password.get()
+                                                on:input=move |event| password.set(event_target_value(&event))
+                                            />
+                                            <button type="submit" class="primary greeter-unlock-btn" disabled=move || busy.get()>
+                                                {move || if busy.get() { "Unlocking…" } else { "Unlock" }}
+                                            </button>
+                                        </form>
+                                    }.into_any()
+                                } else {
+                                    let label = format!("Return to {sel}");
+                                    view! {
+                                        <button
+                                            type="button"
+                                            class="primary greeter-unlock-btn"
+                                            disabled=move || busy.get() || !ready.get()
+                                            on:click=move |_| unlock()
+                                        >
+                                            {label}
+                                        </button>
+                                    }.into_any()
+                                }
+                            } else if needs_pw {
+                                let placeholder = format!("Password for {sel}");
+                                let btn_label = format!("Sign in as {sel}");
+                                view! {
+                                    <form class="greeter-lock-form" on:submit=move |event| {
+                                        event.prevent_default();
+                                        switch_to_selected();
+                                    }>
+                                        <label class="sr-only" for="switch-password">"Account password"</label>
+                                        <input
+                                            id="switch-password"
+                                            name="password"
+                                            type="password"
+                                            autocomplete="current-password"
+                                            placeholder=placeholder
+                                            required
+                                            disabled=move || busy.get()
+                                            prop:value=move || password.get()
+                                            on:input=move |event| password.set(event_target_value(&event))
+                                        />
+                                        <button type="submit" class="primary greeter-unlock-btn" disabled=move || busy.get()>
+                                            {move || if busy.get() { "Switching…".into() } else { btn_label.clone() }}
+                                        </button>
+                                    </form>
+                                }.into_any()
+                            } else {
+                                view! {
+                                    <p class="greeter-lock-hint">
+                                        {format!("No local password set for '{sel}'. Run sudo passwd {sel} in Terminal first to sign in to the desktop as {sel}.")}
+                                    </p>
+                                }.into_any()
+                            }
+                        }}
+                        <p class="greeter-error" role="alert">{move || error.get()}</p>
+                        <div class="greeter-lock-footer">
+                            <button
+                                type="button"
+                                class="greeter-footer-btn"
+                                on:click=move |_| {
+                                    error.set(String::new());
+                                    password.set(String::new());
+                                    selected_account.set(username.get_untracked());
+                                    switch_mode.set(false);
+                                }
+                            >
+                                "Back to Lock Screen"
                             </button>
-                        </form>
+                            <a href="/login.html">"Cloud & session picker…"</a>
+                        </div>
                     </Show>
-                    <p class="greeter-error" role="alert">{move || error.get()}</p>
-                    <div class="greeter-lock-footer">
-                        <a href="/login.html">"Switch session…"</a>
-                    </div>
                 </section>
             </div>
         }.into_any();
@@ -274,6 +515,95 @@ pub fn Greeter(
             }
         });
     };
+    let scope_cloud_fs = RwSignal::new(true);
+    let scope_dev_archive = RwSignal::new(true);
+    let scope_dev_media = RwSignal::new(true);
+    let scope_dev_present = RwSignal::new(true);
+    let scope_dev_snd = RwSignal::new(true);
+    let scope_containers = RwSignal::new(true);
+    let scope_relay = RwSignal::new(false);
+    let scope_volumes = RwSignal::new(false);
+    let scope_volume_ids = RwSignal::new(String::new());
+    let scope_volumes_ro = RwSignal::new(false);
+
+    let build_scope_json = move || {
+        let mut devices = Vec::new();
+        if scope_dev_archive.get_untracked() {
+            devices.push("archive");
+        }
+        if scope_dev_media.get_untracked() {
+            devices.push("media");
+        }
+        if scope_dev_present.get_untracked() {
+            devices.push("present");
+        }
+        if scope_dev_snd.get_untracked() {
+            devices.push("snd");
+        }
+        let volumes = scope_volumes.get_untracked();
+        let volume_ids: Vec<String> = if volumes {
+            scope_volume_ids
+                .get_untracked()
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        serde_json::json!({
+            "cloud_fs": scope_cloud_fs.get_untracked(),
+            "devices": devices,
+            "containers": scope_containers.get_untracked(),
+            "relay": scope_relay.get_untracked(),
+            "volumes": volumes,
+            "volume_ids": volume_ids,
+            "volumes_ro": volumes && scope_volumes_ro.get_untracked(),
+        })
+        .to_string()
+    };
+
+    let scope_summary = move || {
+        let mut parts: Vec<String> = Vec::new();
+        if scope_cloud_fs.get() {
+            parts.push("/mnt/cloud".into());
+        }
+        let dev_count = [
+            scope_dev_archive.get(),
+            scope_dev_media.get(),
+            scope_dev_present.get(),
+            scope_dev_snd.get(),
+        ]
+        .into_iter()
+        .filter(|&v| v)
+        .count();
+        if dev_count > 0 {
+            parts.push(format!(
+                "{dev_count} device{}",
+                if dev_count == 1 { "" } else { "s" }
+            ));
+        }
+        if scope_containers.get() {
+            parts.push("containers".into());
+        }
+        if scope_relay.get() {
+            parts.push("relay".into());
+        }
+        if scope_volumes.get() {
+            parts.push(if scope_volumes_ro.get() {
+                "volumes (ro)".into()
+            } else {
+                "volumes".into()
+            });
+        }
+        if parts.is_empty() {
+            "Requested scopes (none)".into()
+        } else {
+            format!("Requested scopes ({})", parts.join(", "))
+        }
+    };
+
     let submit = move |mode: &'static str| {
         if busy.get_untracked() {
             return;
@@ -282,11 +612,13 @@ pub fn Greeter(
         error.set(String::new());
         let secret = password.get_untracked();
         password.set(String::new());
+        let scope_json = build_scope_json();
         let promise = enter(
             mode,
             &selected.get_untracked(),
             &username.get_untracked(),
             &secret,
+            &scope_json,
         );
         spawn_local(async move {
             if let Err(value) = JsFuture::from(promise).await {
@@ -299,33 +631,92 @@ pub fn Greeter(
         <main class="greeter">
             <section class="greeter-card" role="dialog" aria-modal="true" data-role="greeter" aria-labelledby="greeter-title">
                 <h1 id="greeter-title">"OS"</h1>
-                <p>"Choose your account and session."</p>
                 <fieldset disabled=move || busy.get()>
                     <legend>"Session"</legend>
                     <label><input type="radio" name="session-target" value="desktop" prop:checked=move || selected.get() == "desktop" on:change=move |_| selected.set("desktop".into())/>"Desktop"</label>
                     <label><input type="radio" name="session-target" value="shell" prop:checked=move || selected.get() == "shell" on:change=move |_| selected.set("shell".into())/>"Shell"</label>
                 </fieldset>
                 <Show when=move || known.get()>
-                    <p class="greeter-account">{move || if signed_in.get() { format!("Signed in as {}", current.get()) } else { "Guest session".into() }}</p>
+                    <p class="greeter-account">{move || if signed_in.get() { format!("Cloud account: {} (local OS stays on local user)", current.get()) } else { "Local mode (Cloud signed out)".into() }}</p>
                     <button type="button" disabled=move || busy.get() on:click=move |_| submit("current")>
-                        {move || if signed_in.get() { format!("Continue as {}", current.get()) } else { "Continue as guest".into() }}
+                        {move || if signed_in.get() { format!("Continue with Cloud ({})", current.get()) } else { "Continue offline (local)".into() }}
                     </button>
                     <Show when=move || signed_in.get()>
-                        <button type="button" disabled=move || busy.get() on:click=move |_| submit("guest")>"Sign out and continue as guest"</button>
+                        <button type="button" disabled=move || busy.get() on:click=move |_| submit("guest")>"Sign out of Cloud & continue offline"</button>
                     </Show>
                 </Show>
                 <Show when=move || !known.get() && !busy.get()>
                     <button type="button" on:click=move |_| refresh()>"Retry connection"</button>
                 </Show>
                 <form on:submit=move |event| { event.prevent_default(); submit("login"); }>
-                    <h2>"Sign in"</h2>
-                    <label for="login-user">"Username"</label>
+                    <h2>"Cloud sign-in (optional)"</h2>
+                    <label for="login-user">"Cloud username"</label>
                     <input id="login-user" name="username" autocomplete="username" required maxlength="64" disabled=move || busy.get()
                         prop:value=move || username.get() on:input=move |event| username.set(event_target_value(&event))/>
-                    <label for="login-password">"Password"</label>
+                    <label for="login-password">"Cloud password"</label>
                     <input id="login-password" name="password" type="password" autocomplete="current-password" required disabled=move || busy.get()
                         prop:value=move || password.get() on:input=move |event| password.set(event_target_value(&event))/>
-                    <button type="submit" class="primary" disabled=move || busy.get()>"Sign in and start"</button>
+                    <details class="greeter-scopes">
+                        <summary>{scope_summary}</summary>
+                        <fieldset class="greeter-scope-box" disabled=move || busy.get()>
+                            <div class="greeter-scope-grid">
+                                <label class="greeter-check-row">
+                                    <input type="checkbox" name="cloud_fs" prop:checked=move || scope_cloud_fs.get()
+                                        on:change=move |e| scope_cloud_fs.set(event_target_checked(&e))/>
+                                    <span>"Cloud filesystem ("<code>"/mnt/cloud"</code>")"</span>
+                                </label>
+                                <label class="greeter-check-row">
+                                    <input type="checkbox" name="dev_archive" prop:checked=move || scope_dev_archive.get()
+                                        on:change=move |e| scope_dev_archive.set(event_target_checked(&e))/>
+                                    <span>"Device: "<code>"/dev/archive"</code></span>
+                                </label>
+                                <label class="greeter-check-row">
+                                    <input type="checkbox" name="dev_media" prop:checked=move || scope_dev_media.get()
+                                        on:change=move |e| scope_dev_media.set(event_target_checked(&e))/>
+                                    <span>"Device: "<code>"/dev/media"</code></span>
+                                </label>
+                                <label class="greeter-check-row">
+                                    <input type="checkbox" name="dev_present" prop:checked=move || scope_dev_present.get()
+                                        on:change=move |e| scope_dev_present.set(event_target_checked(&e))/>
+                                    <span>"Device: "<code>"/dev/present"</code></span>
+                                </label>
+                                <label class="greeter-check-row">
+                                    <input type="checkbox" name="dev_snd" prop:checked=move || scope_dev_snd.get()
+                                        on:change=move |e| scope_dev_snd.set(event_target_checked(&e))/>
+                                    <span>"Device: "<code>"/dev/snd"</code></span>
+                                </label>
+                                <label class="greeter-check-row">
+                                    <input type="checkbox" name="containers" prop:checked=move || scope_containers.get()
+                                        on:change=move |e| scope_containers.set(event_target_checked(&e))/>
+                                    <span>"Remote containers"</span>
+                                </label>
+                                <label class="greeter-check-row">
+                                    <input type="checkbox" name="relay" prop:checked=move || scope_relay.get()
+                                        on:change=move |e| scope_relay.set(event_target_checked(&e))/>
+                                    <span>"Shared-mount relay"</span>
+                                </label>
+                                <label class="greeter-check-row">
+                                    <input type="checkbox" name="volumes" prop:checked=move || scope_volumes.get()
+                                        on:change=move |e| scope_volumes.set(event_target_checked(&e))/>
+                                    <span>"Volumes"</span>
+                                </label>
+                            </div>
+                            <Show when=move || scope_volumes.get()>
+                                <div class="greeter-volume-extra">
+                                    <label for="greeter-volume-ids">"Volume IDs (optional, comma or space separated)"</label>
+                                    <input id="greeter-volume-ids" type="text" name="volume_ids" autocomplete="off"
+                                        prop:value=move || scope_volume_ids.get()
+                                        on:input=move |e| scope_volume_ids.set(event_target_value(&e))/>
+                                    <label class="greeter-check-row">
+                                        <input type="checkbox" name="volumes_ro" prop:checked=move || scope_volumes_ro.get()
+                                            on:change=move |e| scope_volumes_ro.set(event_target_checked(&e))/>
+                                        <span>"Read-only volumes"</span>
+                                    </label>
+                                </div>
+                            </Show>
+                        </fieldset>
+                    </details>
+                    <button type="submit" class="primary" disabled=move || busy.get()>"Sign in to Cloud & start"</button>
                 </form>
                 <p class="greeter-error" role="alert">{move || error.get()}</p>
                 <p role="status">{move || notice.get()}</p>

@@ -154,17 +154,79 @@ button:disabled {
   white-space: nowrap;
 }
 
-.file-notice {
-  margin: 8px 14px 0;
-  font-size: 13px;
-  line-height: 1.5;
-  color: var(--warm);
-  overflow-wrap: anywhere;
-  flex-shrink: 0;
+.toast-stack {
+  position: fixed;
+  top: 52px;
+  right: 12px;
+  z-index: 9999;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(340px, calc(100vw - 24px));
+  pointer-events: none;
 }
 
-.file-notice:empty {
-  display: none;
+.toast {
+  pointer-events: auto;
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 10px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--line-strong);
+  border-left: 3.5px solid var(--warm);
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.18);
+  animation: toast-in 150ms ease-out;
+}
+
+.toast-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  margin-top: 6px;
+  flex-shrink: 0;
+  background: var(--warm);
+}
+
+.file-notice {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.toast-close {
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  border-radius: 6px;
+}
+
+.toast-close:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
 }
 
 .file-progress {

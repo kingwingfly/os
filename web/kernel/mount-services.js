@@ -82,6 +82,11 @@ async function connectShare(op, s) {
     return { description: JSON.stringify({ ...description, password, transport: 'ipc' }) };
   }
   if (selected === 'ipc' && !supplied) throw fail('ENOENT');
+  if (!supplied) {
+    try { relayCredential(s); } catch {
+      throw fail('ENOTCONN', 'Not found in this tab. Sign in to Cloud with Shared-mount relay enabled to connect across tabs.');
+    }
+  }
   const broker = supplied ?? (await globalThis.openWindowMountTransport?.('connector').catch(() => null)) ?? mountConnector().port;
   const client = await connectExportTransport(broker, { id, ...rule,
     password, transport: selected }, () => relayCredential(s));

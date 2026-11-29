@@ -13,8 +13,6 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 extern "C" {
     #[wasm_bindgen(js_namespace = os)]
     fn config() -> JsValue;
-    #[wasm_bindgen(js_namespace = os, js_name = localMounts)]
-    fn local_mounts() -> js_sys::Promise;
     #[wasm_bindgen(js_namespace = os, js_name = closeConsole)]
     fn close_console(id: &str);
     #[wasm_bindgen(js_namespace = os, js_name = bootStatus)]
@@ -530,12 +528,18 @@ fn App() -> impl IntoView {
     );
     prefs_listener.forget();
 
-    // Global Lock Screen trigger (Ctrl+Alt+L on host chrome OR forwarded from focused app iframe).
+    // Global Lock Screen & Switch Account triggers (Ctrl+Alt+L or forwarded from app iframes).
     let trigger_lock = move || {
         sys_menu_open.set(false);
         cc_open.set(false);
         nc_open.set(false);
         desktop.lock_screen();
+    };
+    let trigger_switch_account = move || {
+        sys_menu_open.set(false);
+        cc_open.set(false);
+        nc_open.set(false);
+        desktop.open_account_switcher();
     };
     let lock_event_cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
         trigger_lock();
@@ -545,6 +549,15 @@ fn App() -> impl IntoView {
         lock_event_cb.as_ref().unchecked_ref(),
     );
     lock_event_cb.forget();
+
+    let switch_event_cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+        trigger_switch_account();
+    });
+    let _ = window.add_event_listener_with_callback(
+        "os:switch-account",
+        switch_event_cb.as_ref().unchecked_ref(),
+    );
+    switch_event_cb.forget();
 
     let lock_key_cb =
         Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(move |e: web_sys::KeyboardEvent| {
@@ -602,7 +615,6 @@ fn App() -> impl IntoView {
             .launching_apps
             .with(|apps| apps.iter().any(|a| a == "settings"))
     };
-    let desktop_busy = move || desktop.loading_label.with(|l| l.is_some());
     let active_app_name = move || {
         if let Some(app) = desktop.focused.get() {
             match app {
@@ -626,7 +638,6 @@ fn App() -> impl IntoView {
             class="desktop"
             class:is-fullscreen=move || is_fullscreen.get()
             class:dock-autohide-active=dock_auto_active
-            class:desktop-busy=desktop_busy
         >
             <header class="topbar">
                 <div class="topbar-left">
@@ -653,7 +664,6 @@ fn App() -> impl IntoView {
                             class="wordmark wordmark-btn"
                             class:active=move || sys_menu_open.get()
                             aria-label="System Menu"
-                            title="System Menu"
                             aria-haspopup="menu"
                             aria-expanded=move || sys_menu_open.get().to_string()
                             on:click=move |_| {
@@ -698,37 +708,6 @@ fn App() -> impl IntoView {
                                 >
                                     <span>"System Settings…"</span>
                                 </button>
-                                <button
-                                    type="button"
-                                    role="menuitem"
-                                    class="sys-menu-item"
-                                    on:click=move |_| {
-                                        sys_menu_open.set(false);
-                                        let _ = local_mounts();
-                                    }
-                                >
-                                    <span>"Mounts & Volumes…"</span>
-                                </button>
-                                <button
-                                    type="button"
-                                    role="menuitem"
-                                    class="sys-menu-item"
-                                    on:click=move |_| {
-                                        sys_menu_open.set(false);
-                                        desktop.toggle_launcher();
-                                    }
-                                >
-                                    <span>"Applications"</span>
-                                </button>
-                                <a
-                                    role="menuitem"
-                                    class="sys-menu-item"
-                                    href="/shell.html"
-                                    on:click=move |_| sys_menu_open.set(false)
-                                >
-                                    <span>"Terminal Shell"</span>
-                                    <span class="sys-menu-shortcut">"/shell"</span>
-                                </a>
                                 <div class="sys-menu-sep" role="separator"></div>
                                 <button
                                     type="button"
@@ -743,13 +722,9 @@ fn App() -> impl IntoView {
                                     type="button"
                                     role="menuitem"
                                     class="sys-menu-item"
-                                    on:click=move |_| {
-                                        sys_menu_open.set(false);
-                                        let home = local_identity.with_untracked(|i| i.home.clone());
-                                        desktop::open_terminal_tab(&["/usr/bin/su".into()], &home);
-                                    }
+                                    on:click=move |_| trigger_switch_account()
                                 >
-                                    <span>"Switch User…"</span>
+                                    <span>"Switch Local Account…"</span>
                                 </button>
                                 <a
                                     role="menuitem"
@@ -757,7 +732,7 @@ fn App() -> impl IntoView {
                                     href="/login.html"
                                     on:click=move |_| sys_menu_open.set(false)
                                 >
-                                    <span>"Switch Session…"</span>
+                                    <span>"Cloud & Session Picker…"</span>
                                 </a>
                                 <div class="sys-menu-sep" role="separator"></div>
                                 <button
@@ -777,14 +752,6 @@ fn App() -> impl IntoView {
                     </div>
                     <span class="topbar-sep" aria-hidden="true"></span>
                     <span class="topbar-active-app">{active_app_name}</span>
-                    <Show when=move || desktop.loading_label.with(|l| l.is_some())>
-                        <span class="topbar-loading-pill" role="status" aria-live="polite">
-                            <span class="loading-spinner" aria-hidden="true"></span>
-                            <span class="topbar-loading-text">
-                                {move || desktop.loading_label.get().unwrap_or_default()}
-                            </span>
-                        </span>
-                    </Show>
                 </div>
 
                 <div class="topbar-center">
@@ -811,7 +778,6 @@ fn App() -> impl IntoView {
                             class="topbar-btn topbar-clock-btn"
                             class:active=move || nc_open.get()
                             aria-label="Notification Center"
-                            title="Notification Center"
                             aria-haspopup="dialog"
                             aria-expanded=move || nc_open.get().to_string()
                             on:click=move |_| {
@@ -890,34 +856,12 @@ fn App() -> impl IntoView {
                         <button
                             type="button"
                             class="topbar-cloud-badge"
-                            title="Cloud connected — open Settings"
                             on:click=move |_| desktop::open_settings("accounts")
                         >
                             <span class="topbar-cloud-dot" aria-hidden="true"></span>
                             <span>{move || cloud_auth.get().cloud_user.unwrap_or_else(|| "Cloud".into())}</span>
                         </button>
                     </Show>
-
-                    <button
-                        type="button"
-                        class="topbar-btn"
-                        aria-label=move || if is_fullscreen.get() { "Exit fullscreen" } else { "Enter fullscreen" }
-                        title=move || if is_fullscreen.get() { "Exit fullscreen" } else { "Enter fullscreen" }
-                        aria-pressed=move || is_fullscreen.get().to_string()
-                        on:click=move |_| toggle_desktop_fullscreen()
-                    >
-                        <svg class="topbar-svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-                            {move || if is_fullscreen.get() {
-                                view! {
-                                    <path d="M8 3v5H3M12 3v5h5M8 17v-5H3M12 17v-5h5"/>
-                                }.into_any()
-                            } else {
-                                view! {
-                                    <path d="M3 8V3h5M17 8V3h-5M3 12v5h5M17 12v5h-5"/>
-                                }.into_any()
-                            }}
-                        </svg>
-                    </button>
 
                     <div
                         class="topbar-menu-wrap"
@@ -942,7 +886,6 @@ fn App() -> impl IntoView {
                             class="topbar-btn topbar-qs-btn"
                             class:active=move || cc_open.get()
                             aria-label="Control Center"
-                            title="Quick Settings & Control Center"
                             aria-haspopup="dialog"
                             aria-expanded=move || cc_open.get().to_string()
                             on:click=move |_| {
@@ -1086,30 +1029,9 @@ fn App() -> impl IntoView {
                                         <button
                                             type="button"
                                             class="cc-action-btn"
-                                            on:click=move |_| {
-                                                cc_open.set(false);
-                                                let _ = local_mounts();
-                                            }
-                                        >
-                                            "Mounts"
-                                        </button>
-                                        <button
-                                            type="button"
-                                            class="cc-action-btn"
                                             on:click=move |_| trigger_lock()
                                         >
                                             "Lock Screen"
-                                        </button>
-                                        <button
-                                            type="button"
-                                            class="cc-action-btn"
-                                            on:click=move |_| {
-                                                cc_open.set(false);
-                                                let home = local_identity.with_untracked(|i| i.home.clone());
-                                                desktop::open_terminal_tab(&["/usr/bin/su".into()], &home);
-                                            }
-                                        >
-                                            "Switch user"
                                         </button>
                                     </div>
                                 </div>
@@ -1185,7 +1107,7 @@ fn App() -> impl IntoView {
                         .is_some_and(|(group, target)| group.contains(Some(&target)));
                     if !inside { desktop.close_launcher(); }
                 }>
-                <button type="button" class="dock-item dock-launcher" aria-label="Applications" title="Applications"
+                <button type="button" class="dock-item dock-launcher" aria-label="Applications"
                     aria-expanded=move || desktop.shell_state.with(|s| s.launcher_open).to_string()
                     on:click=move |_| desktop.toggle_launcher()>
                     <span class="dock-tile dock-tile-launcher" aria-hidden="true">
@@ -1208,13 +1130,18 @@ fn App() -> impl IntoView {
                         {move || {
                             desktop.shell_state.with(|s| s.launcher_items.clone()).into_iter().map(|item| {
                                 let id = item.app_id.clone();
+                                let label = item.label.clone();
                                 let icon_view = dock_svg(&id);
                                 view! {
-                                    <button type="button" role="menuitem" on:click=move |_| desktop.launch(&id)>
+                                    <button
+                                        type="button"
+                                        role="menuitem"
+                                        aria-label=label
+                                        on:click=move |_| desktop.launch(&id)
+                                    >
                                         {icon_view}
                                         <div class="launcher-text">
                                             <strong>{item.label}</strong>
-                                            <small>{item.description}</small>
                                         </div>
                                     </button>
                                 }
@@ -1231,7 +1158,6 @@ fn App() -> impl IntoView {
                       let app_id = entry.app_id.clone();
                       let label = entry.label.clone();
                       let aria_label = label.clone();
-                      let title = label.clone();
                       let icon_view = dock_svg(&app_id);
                       let open = entry.open;
                       let focused = entry.focused;
@@ -1253,7 +1179,7 @@ fn App() -> impl IntoView {
                       };
                       view! {
                           <button type="button" class="dock-item" class:dock-open=open class:dock-focused=focused class:dock-launching=is_launching
-                              aria-label=aria_label title=title aria-pressed=focused.to_string()
+                              aria-label=aria_label aria-pressed=focused.to_string()
                               aria-busy=is_busy
                               on:click=move |_| {
                                   if is_known {
@@ -1280,7 +1206,6 @@ fn App() -> impl IntoView {
                   class:dock-focused=settings_focused
                   class:dock-launching=settings_launching
                   aria-label="Settings"
-                  title=settings_pill_label
                   aria-pressed=move || settings_focused().to_string()
                   aria-busy=move || settings_launching().to_string()
                   on:click=move |_| {
@@ -1312,6 +1237,7 @@ fn App() -> impl IntoView {
                 <div class="greeter-modal-overlay">
                     <greeter::Greeter
                         in_session=true
+                        initial_switch_mode=desktop.greeter_switch_mode
                         clock_time=clock_time
                         clock_date=clock_long
                         fallback_user=Signal::derive(move || local_identity.with(|i| i.username.clone()))

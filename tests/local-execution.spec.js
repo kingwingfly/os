@@ -23,7 +23,7 @@ async function storage(page, { cloud = false } = {}) {
   await page.evaluate(() => { void window.os.localMounts(); });
   await waitForMountsReady(page);
   const dialog = mountsFrame(page);
-  await dialog.getByRole('tab', { name: 'Add mount', exact: true }).click();
+  await dialog.getByRole('tab', { name: 'Add / Connect', exact: true }).click();
   await dialog.locator('[name=kind]').selectOption('storage');
   await dialog.locator('[data-add-form] [name=writable]').check();
   if (cloud) await dialog.locator('[name=cloud]').check();

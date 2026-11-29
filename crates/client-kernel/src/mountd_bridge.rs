@@ -1272,6 +1272,7 @@ impl Kernel {
                     )
                     .await
                     .map_err(map_errno)?;
+                    self.remove_shared_user_mount(&target, None).await;
                 }
                 table.attached.borrow_mut().remove(&mount_id);
                 Value::Null

@@ -217,9 +217,18 @@ export class SourceRegistry {
   attach(operation, loginEpoch, kernel) {
     return this.#serial(loginEpoch, async session => {
       const prepared = await this.#prepare(operation, session);
+      const optList = typeof operation.options === 'string'
+        ? operation.options.split(',').map(s => s.trim()).filter(Boolean)
+        : [];
+      const allowOther = optList.includes('allow_other');
       try {
         this.#check(session);
-        const reply = await kernel.mount_user(session.id, JSON.stringify({ ...prepared.spec, flags: operation.flags, target: operation.target }), prepared.hostObj);
+        const reply = await kernel.mount_user(session.id, JSON.stringify({
+          ...prepared.spec,
+          flags: operation.flags,
+          target: operation.target,
+          ...(allowOther ? { allowOther: true } : {}),
+        }), prepared.hostObj);
         this.#check(session);
         return reply;
       } catch (e) { prepared.cleanup?.(); throw e; }
@@ -331,7 +340,12 @@ export async function serveMountBackend({ kernel, table, registry, pid, sockId, 
       try {
         if (!isMountService(daemon.pid)) throw fail('EACCES', 'Mount service exited.');
         reply = { Ok: await kernel.mount_backend_call(pid, sockId, accepted, decoder.decode(buffer.subarray(0, length)), table, adapter) };
-      } catch (e) { reply = { Err: e.errno ?? 'EIO' }; }
+      } catch (e) {
+        const errno = e?.errno ?? 'EIO';
+        const message = typeof e?.message === 'string' && e.message && e.message !== errno ? e.message : '';
+        const hint = typeof e?.hint === 'string' ? e.hint : '';
+        reply = { Err: message || hint ? { errno, ...(message ? { message } : {}), ...(hint ? { hint } : {}) } : errno };
+      }
       let bytes = encoder.encode(JSON.stringify(reply) + '\n');
       if (bytes.length > 65536) bytes = encoder.encode('{"Err":"E2BIG"}\n');
       let sent = 0;

@@ -36,7 +36,7 @@ pub fn parse_args(args: &[String]) -> Result<PasswdAction, (String, i32)> {
             "-l" | "--lock" => lock = true,
             "-u" | "--unlock" => unlock = true,
             "-S" | "--status" => status = true,
-            "--force" => force = true,
+            "--force" | "--short-password" => force = true,
             other if other.starts_with('-') => {
                 return Err((format!("passwd: unsupported option '{other}'"), 2));
             }

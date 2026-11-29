@@ -215,6 +215,7 @@ fn boot_test_vfs(
     dev_fs.register_vblk("vd0", 0o660).unwrap();
     dev_fs.register_vblk("vd1", 0o660).unwrap();
     dev_fs.register_loop_devices().unwrap();
+    loop_reg.attach_devfs(Rc::clone(&dev_fs) as Rc<dyn vfs::loopdev::LoopNodeManager>);
 
     let sys_ns = vfs.system_namespace();
     run(vfs.mount_on_namespace(

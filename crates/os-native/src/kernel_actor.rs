@@ -627,8 +627,8 @@ impl KernelActor {
         let gui_reg = Rc::clone(&dev_fs.backend().inner().registry);
         let tun_reg = Rc::clone(&dev_fs.backend().registry);
 
-        // Seed `/dev/loop-control`, `/dev/loop0..7`, `/dev/display`, `/dev/input`, and placeholder
-        // `/dev/vd0` (attached to the native head/pack store so `cowfsck` works before root mount!).
+        // Seed `/dev/loop-control` (loop0..7 created on demand), `/dev/display`, `/dev/input`, and
+        // placeholder `/dev/vd0` (attached to the native head/pack store so `cowfsck` works before root mount!).
         {
             let mut root_cred = Cred::root();
             root_cred.umask = 0;
@@ -636,13 +636,7 @@ impl KernelActor {
             let _ = dev_fs
                 .mknod(&root_cred, &dev_root, "loop-control", 0o660, "loop:control")
                 .await;
-            for i in 0..8 {
-                let name = format!("loop{i}");
-                let rdev = format!("loop:loop{i}");
-                let _ = dev_fs
-                    .mknod(&root_cred, &dev_root, &name, 0o660, &rdev)
-                    .await;
-            }
+            loop_reg.attach_devfs(Rc::clone(&dev_fs) as Rc<dyn vfs::loopdev::LoopNodeManager>);
             let _ = dev_fs
                 .mknod(&root_cred, &dev_root, "display", 0o600, "gui:display")
                 .await;
@@ -4907,7 +4901,9 @@ impl KernelActor {
         // Check `LOOP_*`.
         if matches!(
             request,
-            loop_ioctl::LOOP_CTL_GET_FREE
+            loop_ioctl::LOOP_CTL_ADD
+                | loop_ioctl::LOOP_CTL_REMOVE
+                | loop_ioctl::LOOP_CTL_GET_FREE
                 | loop_ioctl::LOOP_SET_FD
                 | loop_ioctl::LOOP_CLR_FD
                 | loop_ioctl::LOOP_GET_STATUS64

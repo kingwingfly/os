@@ -34,7 +34,7 @@ async function ctl(page, ...args) {
 async function open(page, pane = 'mounted') {
   await page.evaluate(pane => window.os.localMounts(pane), pane);
   await waitForMountsReady(page);
-  if (pane === 'add') await app(page).getByRole('tab', { name: 'Add mount' }).click();
+  if (pane === 'add') await app(page).getByRole('tab', { name: 'Add / Connect' }).click();
 }
 async function storage(page) {
   await open(page, 'add');
@@ -63,7 +63,7 @@ test('M-02 mounts made by UI and CLI are visible in each other and mountinfo', a
   expect(a.source_id).toMatch(/^src:/);
   await ok(page, ['mount', '-t', 'opfs', 'opfs:root', '/mnt/local/cli']);
   await app(page).locator('[data-action=refresh]').click();
-  await expect(app(page).locator('[data-mounts]')).toContainText('/mnt/local/cli');
+  await expect(app(page).locator('[data-user-mounts]')).toContainText('/mnt/local/cli');
   await ok(page, ['umount', '/mnt/local/cli']);
 });
 
@@ -71,7 +71,12 @@ test('M-03 sources, driver filesystems, namespace attachments, and exports have 
   await boot(page); await storage(page);
   const all = await ctl(page, 'all');
   expect(Object.keys(all).sort()).toEqual(['attachments','exports','filesystems','sources','status']);
-  for (const title of ['Sources','Filesystems','Attachments','Exports']) await expect(app(page).getByRole('heading', { name: title, exact: true })).toBeVisible();
+  await app(page).locator('[data-subview="system"]').click();
+  for (const title of ['Attachments', 'Filesystems']) await expect(app(page).getByRole('heading', { name: title, exact: true })).toBeVisible();
+  await app(page).locator('[data-subview="saved"]').click();
+  await expect(app(page).getByRole('heading', { name: 'Saved sources', exact: true })).toBeVisible();
+  await app(page).getByRole('tab', { name: 'Sharing', exact: true }).click();
+  await expect(app(page).getByRole('heading', { name: 'Published by you', exact: true })).toBeVisible();
   const a = all.attachments.find(a => a.target === target), s = all.sources.find(s => s.id === a.source_id);
   expect(Object.keys(s).sort()).toEqual(['execute','id','kind','label','location','owner_uid','saved','state','writable']);
   expect(all.filesystems.find(f => f.fs_id === a.fs_id).fstype).toBe('opfs');
@@ -111,7 +116,7 @@ test('M-06 busy cwd appears in CLI and UI, ordinary unmount refuses and lazy unm
     const r = await exec(page,['umount',target]);
     expect(r.status).not.toBe(0); expect(r.err).toMatch(/target is busy \(pid \d+ .*cwd.*umount -l/);
     await app(page).locator('[data-action=refresh]').click();
-    await expect(app(page).locator('[data-mounts]')).toContainText(/pid \d+ .*cwd/);
+    await expect(app(page).locator('[data-user-mounts]')).toContainText(/pid \d+ .*cwd/);
     await ok(page,['umount','-l',target]);
     expect((await ctl(page,'attachments')).attachments.some(a => a.target === target)).toBe(false);
   } finally { await sleeping; }
@@ -163,7 +168,7 @@ test('M-08 CLI requires a grant and saved host-folder consent can be renewed aft
         }, { once: true });
       });
       for (const type of ['dragEnter', 'dragOver', 'drop']) {
-        await cdp.send('Input.dispatchDragEvent', { type, x: 500, y: 300, data: { items: [], files: [directory], dragOperationsMask: 1 } });
+        await cdp.send('Input.dispatchDragEvent', { type, x: 20, y: 20, data: { items: [], files: [directory], dragOperationsMask: 1 } });
       }
       await page.evaluate(async () => {
         const handle = await window.savedMountSelection;
@@ -209,6 +214,7 @@ test('M-08 CLI requires a grant and saved host-folder consent can be renewed aft
       };
     });
     await app(page).locator('[data-action=refresh]').click();
+    await app(page).locator('[data-subview="saved"]').click();
     await app(page).getByRole('button', { name: 'Renew & Mount' }).click();
     await expect(app(page).locator('[data-selected]')).toHaveText(target);
     expect(await page.evaluate(() => window.renewalHadActivation)).toBe(true);
@@ -272,6 +278,66 @@ test('M-10 local mount lifecycle works offline without a cloud credential or out
   expect(cloud.status).not.toBe(0);
   expect(cloud.err).toMatch(/ENOTCONN|not connected/i);
   expect(outbound).toEqual([]);
+});
+
+test('M-11 root-gated allow_other via /etc/fuse.conf shares mount across local accounts under POSIX chmod', async ({ page }) => {
+  test.setTimeout(90_000);
+  await boot(page);
+  const pubTarget = '/mnt/local/pub';
+
+  // 1. Without /etc/fuse.conf user_allow_other, both CLI and UI refuse/disable allow_other with clear hint.
+  const denied = await exec(page, ['mount', '-t', 'opfs', '-o', 'allow_other', 'opfs:root', pubTarget]);
+  expect(denied.status).not.toBe(0);
+  expect(denied.err).toMatch(/user_allow_other|fuse\.conf/i);
+
+  await open(page, 'add');
+  await expect(app(page).locator('[data-add-form] input[name="allow_other"]')).toBeDisabled();
+
+  // 2. Root enables user_allow_other in /etc/fuse.conf (root-owned, non-world-writable).
+  await ok(page, ['sh', '-c', 'printf "user_allow_other\\n" > /etc/fuse.conf && chmod 644 /etc/fuse.conf'], { sudo: true });
+
+  // Refresh Mounts UI and verify checkbox unlocks and mounts with allow_other pill!
+  await app(page).getByRole('tab', { name: 'Mounts', exact: true }).click();
+  await app(page).locator('[data-action="refresh"]').click();
+  await open(page, 'add');
+  await app(page).locator('[name=kind]').selectOption('storage');
+  await app(page).locator('[data-add-form]').getByLabel('Mount name', { exact: true }).fill('pub');
+  await app(page).getByLabel('User write', { exact: true }).check();
+  const allowBox = app(page).locator('[data-add-form] input[name="allow_other"]');
+  await expect(allowBox).toBeEnabled();
+  await allowBox.check();
+  await app(page).getByRole('button', { name: 'Mount storage', exact: true }).click();
+  await expect(app(page).locator('[data-selected]')).toHaveText(pubTarget);
+  await expect(app(page).locator('[data-user-mounts]')).toContainText('allow_other');
+
+  // Create a file inside /mnt/local/pub; initially /mnt/local/pub is 0700 (owner-only).
+  await ok(page, ['sh', '-c', 'printf "shared-local" > /mnt/local/pub/hello.txt && chmod 644 /mnt/local/pub/hello.txt']);
+
+  // Create a second local account `louis`.
+  const otherUser = 'louis' + Date.now().toString(36).slice(-4);
+  const otherPass = 'allow-other-pass-1';
+  await ok(page, ['useradd', '-m', otherUser], { sudo: true });
+  await pageCall(page, { passwd: { username: otherUser, password: otherPass, force: true } }, { sudo: true });
+
+  // Under 0700, `louis` is denied by POSIX permissions.
+  await ok(page, ['chmod', '0700', pubTarget]);
+  const blocked = await exec(page, ['sh', '-c', `printf '%s\\n' '${otherPass}' | su ${otherUser} -c 'cat /mnt/local/pub/hello.txt'`]);
+  expect(blocked.status).not.toBe(0);
+
+  // Under 0755, `louis` can read /mnt/local/pub/hello.txt via BOTH `su` and Switch Local Account!
+  await ok(page, ['chmod', '0755', pubTarget]);
+  const viaSu = await exec(page, ['sh', '-c', `printf '%s\\n' '${otherPass}' | su ${otherUser} -c 'cat /mnt/local/pub/hello.txt'`]);
+  expect(viaSu.status, viaSu.err).toBe(0);
+  expect(viaSu.out.trim()).toBe('shared-local');
+
+  await switchLocalUser(page, otherUser, { password: otherPass, sudo: false });
+  const viaSwitch = await ok(page, ['cat', '/mnt/local/pub/hello.txt']);
+  expect(viaSwitch.trim()).toBe('shared-local');
+
+  // Non-owner `louis` CANNOT unmount `user`'s allow_other mount, and gets a clear diagnostic!
+  const umountDenied = await exec(page, ['umount', pubTarget]);
+  expect(umountDenied.status).not.toBe(0);
+  expect(umountDenied.err).toMatch(/Only the mount owner or root|EPERM|permitted/i);
 });
 
 // Exercise grant lifetimes independently of native picker dialogs (whose permission

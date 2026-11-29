@@ -14,26 +14,54 @@ const USER_LOCK: u64 = MS_NOSUID | MS_NODEV;
 pub trait MountBackend {
     /// `target_pid` is a namespace selector. The kernel checks the live target again when
     /// applying an operation. The accepted peer socket remains the authority.
-    fn call(&mut self, request: MountBackendRequest) -> Result<Value, Errno>;
+    fn call(&mut self, request: MountBackendRequest) -> Result<Value, abi::Error>;
 }
 
 #[derive(Debug)]
 struct Failure(Errno, MountErrorKind, String);
 type Result<T, E = Failure> = std::result::Result<T, E>;
 
+fn kind_for_errno(errno: Errno, detail: Option<&str>) -> MountErrorKind {
+    if errno == Errno::EPERM
+        && detail.is_some_and(|d| d.contains("user_allow_other") || d.contains("allow_other"))
+    {
+        return MountErrorKind::AllowOtherNotPermitted {
+            hint: "Add 'user_allow_other' to a root-owned /etc/fuse.conf (mode 0644).".into(),
+        };
+    }
+    if errno == Errno::ENOTCONN
+        && detail.is_some_and(|d| d.contains("Shared-mount relay"))
+    {
+        return MountErrorKind::RelayRequired {
+            hint: "Sign in to Cloud with Shared-mount relay enabled to connect across tabs.".into(),
+        };
+    }
+    match errno {
+        Errno::EACCES | Errno::EPERM | Errno::EROFS => MountErrorKind::Denied,
+        Errno::ENOTCONN => MountErrorKind::Offline,
+        Errno::ESTALE => MountErrorKind::Revoked,
+        Errno::ENOENT | Errno::ESRCH => MountErrorKind::NotFound,
+        Errno::ENODEV | Errno::ENOSYS | Errno::EOPNOTSUPP => MountErrorKind::Unsupported,
+        Errno::EBUSY => MountErrorKind::Busy { processes: vec![] },
+        Errno::ECANCELED => MountErrorKind::Cancelled,
+        _ => MountErrorKind::InvalidArgument,
+    }
+}
+
 impl From<Errno> for Failure {
     fn from(errno: Errno) -> Self {
-        let kind = match errno {
-            Errno::EACCES | Errno::EPERM | Errno::EROFS => MountErrorKind::Denied,
-            Errno::ENOTCONN => MountErrorKind::Offline,
-            Errno::ESTALE => MountErrorKind::Revoked,
-            Errno::ENOENT | Errno::ESRCH => MountErrorKind::NotFound,
-            Errno::ENODEV | Errno::ENOSYS | Errno::EOPNOTSUPP => MountErrorKind::Unsupported,
-            Errno::EBUSY => MountErrorKind::Busy { processes: vec![] },
-            Errno::ECANCELED => MountErrorKind::Cancelled,
-            _ => MountErrorKind::InvalidArgument,
-        };
-        Self(errno, kind, errno.text().into())
+        Self(errno, kind_for_errno(errno, None), errno.text().into())
+    }
+}
+
+impl From<abi::Error> for Failure {
+    fn from(err: abi::Error) -> Self {
+        let kind = kind_for_errno(err.errno, err.detail.as_deref());
+        let msg = err
+            .detail
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| err.errno.text().into());
+        Self(err.errno, kind, msg)
     }
 }
 
@@ -77,7 +105,7 @@ fn attachments(
 ) -> Result<Vec<AttachmentInfo>> {
     let mut rows: Vec<AttachmentInfo> =
         query(backend, pid, MountBackendOp::Attachments { include_busy })?;
-    rows.retain(|a| visible(uid, a.owner_uid));
+    rows.retain(|a| visible(uid, a.owner_uid) || a.options.iter().any(|o| o == "allow_other"));
     for row in &mut rows {
         row.busy_pids
             .retain(|p| include_busy && (uid == 0 || p.uid == uid));
@@ -333,10 +361,18 @@ fn dispatch(
             }
             let a = attachment(b, acting, target_pid, &target, false)?;
             if a.owner_uid != Some(acting) && acting != 0 {
-                return Err(Errno::EPERM.into());
+                return Err(Failure(
+                    Errno::EPERM,
+                    MountErrorKind::Denied,
+                    "Only the mount owner or root can unmount this filesystem.".into(),
+                ));
             }
-            if uid != acting && a.owner_uid.is_some() {
-                return Err(Errno::EACCES.into());
+            if uid != acting && a.owner_uid.is_some() && !a.options.iter().any(|o| o == "allow_other") {
+                return Err(Failure(
+                    Errno::EACCES,
+                    MountErrorKind::Denied,
+                    "Mount is private to its owning user (no allow_other).".into(),
+                ));
             }
             let op = MountBackendOp::Detach {
                 target: target.clone(),
@@ -365,15 +401,26 @@ fn dispatch(
             let a = attachment(b, uid, None, &target, false)?;
             if uid != 0 {
                 let locked = flags_from_attachment(&a) & !(MS_RDONLY | MS_NOEXEC);
-                if a.owner_uid != Some(uid)
-                    || flags & USER_LOCK != USER_LOCK
+                if a.owner_uid != Some(uid) {
+                    return Err(Failure(
+                        Errno::EPERM,
+                        MountErrorKind::Denied,
+                        "Only the mount owner or root can remount this filesystem.".into(),
+                    ));
+                }
+                if flags & USER_LOCK != USER_LOCK
                     || flags & !(MS_RDONLY | MS_NOEXEC | MS_REMOUNT) != locked
                     || options.as_ref().is_some_and(|s| !s.is_empty())
                 {
-                    return Err(Errno::EPERM.into());
+                    return Err(Failure(
+                        Errno::EPERM,
+                        MountErrorKind::Denied,
+                        "User mounts cannot relax nosuid/nodev or change mount options via remount."
+                            .into(),
+                    ));
                 }
             }
-            apply(
+            match apply(
                 b,
                 None,
                 MountBackendOp::Remount {
@@ -382,7 +429,23 @@ fn dispatch(
                     flags,
                     options,
                 },
-            )
+            ) {
+                Err(Failure(Errno::EACCES, kind, msg))
+                    if msg.is_empty() && (flags & MS_RDONLY) == 0 =>
+                {
+                    Err(Failure(
+                        Errno::EACCES,
+                        kind,
+                        "Cannot remount read-write: source grant is read-only.".into(),
+                    ))
+                }
+                Err(Failure(Errno::EPERM, kind, msg)) if msg.is_empty() => Err(Failure(
+                    Errno::EPERM,
+                    kind,
+                    "Cannot remount: requested flags exceed source ceiling.".into(),
+                )),
+                other => other,
+            }
         }
         MountRequest::ActivatePrivate {
             additional_sources,
@@ -470,19 +533,21 @@ mod tests {
         users: BTreeMap<u32, u32>,
     }
     impl MountBackend for MemoryBackend {
-        fn call(&mut self, req: MountBackendRequest) -> Result<Value, Errno> {
+        fn call(&mut self, req: MountBackendRequest) -> Result<Value, abi::Error> {
             match req.op {
                 MountBackendOp::Sources {} => Ok(json!(self.sources)),
                 MountBackendOp::Attachments { .. } => Ok(json!(self.mounts)),
                 MountBackendOp::Filesystems {} => Ok(json!([])),
-                MountBackendOp::Exports {} => self.export_error.map_or_else(|| Ok(json!([])), Err),
+                MountBackendOp::Exports {} => self
+                    .export_error
+                    .map_or_else(|| Ok(json!([])), |e| Err(e.into())),
                 MountBackendOp::Peer {} => self
                     .users
                     .get(&req.target_pid.unwrap())
                     .map(|u| json!(u))
-                    .ok_or(Errno::ESRCH),
+                    .ok_or_else(|| Errno::ESRCH.into()),
                 MountBackendOp::Attach { ref fstype, .. } if fstype == "cloud" => {
-                    Err(Errno::ENOTCONN)
+                    Err(Errno::ENOTCONN.into())
                 }
                 MountBackendOp::Detach {
                     ref target, lazy, ..
@@ -493,7 +558,7 @@ mod tests {
                         .any(|a| a.target == *target && !a.busy_pids.is_empty())
                         && !lazy
                     {
-                        return Err(Errno::EBUSY);
+                        return Err(Errno::EBUSY.into());
                     }
                     self.mounts.retain(|a| a.target != *target);
                     self.last = Some(req.op);

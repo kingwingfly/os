@@ -116,6 +116,30 @@ impl LosetupBackend for OsLosetupBackend {
         };
         let dev_fd = match open_fd(dev_path, abi::O_RDONLY) {
             Ok(fd) => fd,
+            Err(e)
+                if os_posix::errno_of(&e) == Some(Errno::ENOENT)
+                    && let Some(idx) = dev_path
+                        .strip_prefix("/dev/loop")
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .filter(|&n| (n as usize) < LOOP_COUNT) =>
+            {
+                // Dynamically materialize `/dev/loopN` via `LOOP_CTL_ADD` on demand (like util-linux).
+                if let Ok(ctl_fd) = open_fd("/dev/loop-control", abi::O_RDONLY) {
+                    let _ = call_one(abi::Call::Ioctl {
+                        fd: ctl_fd.into(),
+                        request: loop_ioctl::LOOP_CTL_ADD,
+                        arg: serde_json::json!(idx),
+                    });
+                    close_fd(ctl_fd);
+                }
+                match open_fd(dev_path, abi::O_RDONLY) {
+                    Ok(fd) => fd,
+                    Err(open_err) => {
+                        close_fd(file_fd);
+                        return Err(open_err);
+                    }
+                }
+            }
             Err(e) => {
                 close_fd(file_fd);
                 return Err(e);

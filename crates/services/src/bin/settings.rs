@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use abi::gui::{
     AccountPortalAction, ClientEvent, ClientReq, DesktopPortalAction, DocumentSource, PortalRequest,
     PortalResponse, Rect, SETTINGS_BUNDLE, SOCKET, Size, SurfaceId, SurfaceKind, SurfaceRole,
-    SurfaceSpec, frame, sha256_hex, take_frame,
+    SurfaceSpec, TransferItem, frame, sha256_hex, take_frame,
 };
 use abi::socket::{MSG_DONTWAIT, MSG_NOSIGNAL};
 use abi::{Call, Errno, Stat};
@@ -325,6 +325,7 @@ enum PendingSeatReq {
     AccountProbe,
     DesktopProbe,
     MutatingPortal,
+    ClipboardRead,
     Other,
 }
 
@@ -508,6 +509,18 @@ impl SettingsApp {
                     action: DesktopPortalAction::SetFullscreen { active },
                 })?;
             }
+            SettingsUiMsg::CopyText { text } => {
+                self.queue_seat(
+                    PendingSeatReq::Other,
+                    &ClientReq::ClipboardWrite {
+                        surface_id: self.surface_id,
+                        item: TransferItem {
+                            mime: "text/plain".into(),
+                            data: text.into_bytes().into(),
+                        },
+                    },
+                )?;
+            }
         }
         Ok(())
     }
@@ -652,6 +665,19 @@ impl SettingsApp {
                             self.core.busy = false;
                         }
                     },
+                    ClientEvent::PasteRequested { surface_id } if surface_id == self.surface_id => {
+                        self.queue_seat(
+                            PendingSeatReq::ClipboardRead,
+                            &ClientReq::ClipboardRead { surface_id },
+                        )?;
+                    }
+                    ClientEvent::Clipboard { item } => {
+                        if self.pending_reqs.front() == Some(&PendingSeatReq::ClipboardRead) {
+                            let _ = self.pending_reqs.pop_front();
+                        }
+                        let text = String::from_utf8_lossy(&item.data).into_owned();
+                        self.send_doc_msg(&SettingsHostMsg::Paste { text })?;
+                    }
                     ClientEvent::Ok => {
                         let _ = self.pending_reqs.pop_front();
                     }
@@ -773,7 +799,7 @@ fn run() -> Result<(), Errno> {
     let mut seat = SeatConn::connect()?;
     seat.send_blocking(&ClientReq::Hello {
         versions: vec![1],
-        required: vec!["document".into(), "portal".into()],
+        required: vec!["document".into(), "portal".into(), "clipboard".into()],
     })?;
     match seat.recv_blocking()? {
         ClientEvent::Hello { .. } => {}

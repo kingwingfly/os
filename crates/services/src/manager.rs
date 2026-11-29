@@ -201,6 +201,17 @@ impl ServiceManager {
         self.shutdown_complete
     }
 
+    /// True while any unit is actively transitioning (`Starting` or `Stopping`) or queued for
+    /// explicit stop, allowing PID 1 / per-user managers to poll tightly during boot/teardown and
+    /// relax when idle.
+    pub fn has_transitioning_units(&self) -> bool {
+        !self.explicit_stopping.is_empty()
+            || self
+                .units
+                .values()
+                .any(|rt| matches!(rt.state, UnitState::Starting | UnitState::Stopping))
+    }
+
     pub fn shutdown_mode(&self) -> ShutdownMode {
         self.shutdown_mode
     }

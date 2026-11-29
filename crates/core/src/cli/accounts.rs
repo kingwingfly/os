@@ -193,11 +193,11 @@ impl Manual for Passwd {
 #[derive(Parser, Debug)]
 #[command(
     name = "useradd",
-    override_usage = "useradd [-m|-M] [-d HOME] [-g GROUP] [-G G1,G2] [--short-password] NAME"
+    override_usage = "useradd [-m|-M] [-d HOME] [-g GROUP] [-G G1,G2] [--force] NAME"
 )]
 pub struct Useradd {
     /// allow a password shorter than 12 characters (never an empty one)
-    #[arg(long = "short-password")]
+    #[arg(long = "force", alias = "short-password")]
     pub short_password: bool,
     /// make the home
     #[arg(short = 'm', long = "create-home", overrides_with = "no_create_home")]

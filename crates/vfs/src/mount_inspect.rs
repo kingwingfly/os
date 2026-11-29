@@ -30,7 +30,8 @@ impl Vfs {
             let mut reasons = BTreeMap::<_, Vec<String>>::new();
             let mut record = |pin: &crate::MountPin, reason: &str| {
                 if pin.ns_id() == ns_id
-                    && pin.owner_uid().is_none_or(|uid| uid == caller.identity.id)
+                    && (pin.allow_other()
+                        || pin.owner_uid().is_none_or(|uid| uid == caller.identity.id))
                 {
                     let why = reasons.entry(pin.id()).or_default();
                     if !why.iter().any(|r| r == reason) {
@@ -120,6 +121,14 @@ impl Vfs {
                 .cowfs_volume_device()
                 .and_then(|device| device.remote_source())
                 .unwrap_or_else(|| entry.source.clone());
+            let mut options: Vec<String> = flags
+                .format_mount_opts()
+                .split(',')
+                .map(str::to_owned)
+                .collect();
+            if slot.allow_other() {
+                options.push("allow_other".into());
+            }
             result.push(AttachmentInfo {
                 mount_id: id.0,
                 ns_id: ns_id.0,
@@ -129,11 +138,7 @@ impl Vfs {
                 target: unescape_mountinfo(target),
                 fstype: slot.backing.fstype.as_str().into(),
                 source_label: source,
-                options: flags
-                    .format_mount_opts()
-                    .split(',')
-                    .map(str::to_owned)
-                    .collect(),
+                options,
                 read_only: flags.rdonly,
                 nosuid: flags.nosuid,
                 nodev: flags.nodev,

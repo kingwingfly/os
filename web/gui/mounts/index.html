@@ -1,60 +1,109 @@
 <div id="mount-manager">
   <nav class="mount-nav" role="tablist" aria-label="Mount manager">
-    <button type="button" role="tab" id="mount-tab-mounted" aria-controls="mount-pane-mounted" data-pane="mounted" aria-selected="true" tabindex="0">Mounted</button>
-    <button type="button" role="tab" id="mount-tab-add" aria-controls="mount-pane-add" data-pane="add" aria-selected="false" tabindex="-1">Add mount</button>
-    <button type="button" role="tab" id="mount-tab-connect" aria-controls="mount-pane-connect" data-pane="connect" aria-selected="false" tabindex="-1">Connect</button>
-    <button type="button" role="tab" id="mount-tab-publish" aria-controls="mount-pane-publish" data-pane="publish" aria-selected="false" tabindex="-1">Publish</button>
+    <button type="button" role="tab" id="mount-tab-mounted" aria-controls="mount-pane-mounted" data-pane="mounted" aria-selected="true" tabindex="0">
+      <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="3" y="5" width="18" height="6" rx="2"/>
+        <rect x="3" y="13" width="18" height="6" rx="2"/>
+        <circle cx="7" cy="8" r="0.8" fill="currentColor"/>
+        <circle cx="7" cy="16" r="0.8" fill="currentColor"/>
+      </svg>
+      <span>Mounts</span>
+    </button>
+    <button type="button" role="tab" id="mount-tab-add" aria-controls="mount-pane-add" data-pane="add" aria-selected="false" tabindex="-1">
+      <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M12 5v14M5 12h14"/>
+      </svg>
+      <span>Add / Connect</span>
+    </button>
+    <button type="button" role="tab" id="mount-tab-publish" aria-controls="mount-pane-publish" data-pane="publish" aria-selected="false" tabindex="-1">
+      <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="18" cy="5" r="2.5"/>
+        <circle cx="6" cy="12" r="2.5"/>
+        <circle cx="18" cy="19" r="2.5"/>
+        <path d="M8.3 10.9 15.7 6.1M8.3 13.1l7.4 4.8"/>
+      </svg>
+      <span>Sharing</span>
+    </button>
   </nav>
+
   <div class="mount-content">
-    <p class="mount-notice" role="status"></p>
+    <span class="sr-only" data-selected></span>
+
     <section role="tabpanel" id="mount-pane-mounted" aria-labelledby="mount-tab-mounted" data-view="mounted">
       <div class="mount-pane-heading">
-        <div><h2>Attachments</h2></div>
-        <button type="button" data-action="refresh">Refresh</button>
-      </div>
-      <div class="mount-table-scroll">
-        <table class="mount-table">
-          <thead>
-            <tr>
-              <th>Mount point</th>
-              <th>Source</th>
-              <th>Mount options</th>
-              <th>Permissions</th>
-              <th>Busy processes</th>
-            </tr>
-          </thead>
-          <tbody data-mounts></tbody>
-        </table>
-      </div>
-      <div class="mount-empty" data-empty>
-        <span aria-hidden="true">▱</span>
-        <p>No filesystems mounted.</p>
-        <button type="button" data-action="add">Add mount</button>
-      </div>
-      <section class="mount-details" data-details hidden aria-label="Selected mount">
-        <div>
-          <h3 data-selected></h3>
-          <p data-description></p>
+        <div class="subview-bar" role="group" aria-label="Mount views" data-subview-bar>
+          <button type="button" class="subview-pill active" data-subview="user" aria-pressed="true">Your mounts <span class="count-badge" data-count-user>0</span></button>
+          <button type="button" class="subview-pill" data-subview="system" aria-pressed="false">System <span class="count-badge" data-count-system>0</span></button>
+          <button type="button" class="subview-pill" data-subview="saved" aria-pressed="false">Saved <span class="count-badge" data-count-saved>0</span></button>
         </div>
-        <div class="mount-actions" data-mount-actions></div>
-      </section>
-      <section><h2>Sources</h2><ul data-sources></ul></section>
-      <section><h2>Filesystems</h2><ul data-filesystems></ul></section>
-      <section><h2>Exports</h2><ul data-exports></ul></section>
+        <div class="mount-heading-actions">
+          <button type="button" class="primary" data-action="add-top">Add mount</button>
+          <button type="button" data-action="refresh">Refresh</button>
+        </div>
+      </div>
+
+      <div data-subpane="user">
+        <div class="mount-cards" data-user-mounts></div>
+        <div class="mount-empty" data-empty>
+          <svg class="empty-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 7V5h6l2 2h10v12H3Z"/>
+          </svg>
+          <p>No user mounts yet.</p>
+          <button type="button" class="primary" data-action="add">Add mount</button>
+        </div>
+      </div>
+
+      <div data-subpane="system" hidden>
+        <section class="system-section">
+          <h3>Attachments</h3>
+          <div class="mount-table-scroll">
+            <table class="mount-table">
+              <thead>
+                <tr>
+                  <th>Mount point</th>
+                  <th>Source</th>
+                  <th>Options</th>
+                  <th>Mode</th>
+                  <th>Busy processes</th>
+                </tr>
+              </thead>
+              <tbody data-mounts></tbody>
+            </table>
+          </div>
+        </section>
+        <section class="system-section">
+          <h3>Filesystems</h3>
+          <ul class="fs-list" data-filesystems></ul>
+        </section>
+      </div>
+
+      <div data-subpane="saved" hidden>
+        <section class="system-section">
+          <h3>Saved sources</h3>
+          <ul class="source-list" data-sources></ul>
+          <p class="muted-empty" data-sources-empty hidden>No saved folder permissions.</p>
+        </section>
+      </div>
     </section>
+
     <section role="tabpanel" id="mount-pane-add" aria-labelledby="mount-tab-add" data-view="add" hidden>
       <div class="mount-pane-heading">
-        <div>
-          <h2>Mount local storage</h2>
-          <p>Choose an existing filesystem and where to mount it.</p>
-        </div>
+        <div><h2>Add or connect storage</h2></div>
       </div>
+
+      <div class="mode-picker" role="group" aria-label="Storage source type" data-add-modes>
+        <button type="button" class="mode-pill active" data-add-mode="host" aria-pressed="true">Host folder</button>
+        <button type="button" class="mode-pill" data-add-mode="storage" aria-pressed="false">Browser storage</button>
+        <button type="button" class="mode-pill" data-add-mode="share" aria-pressed="false">Shared folder</button>
+      </div>
+
       <form class="mount-form" data-add-form>
         <div class="mount-fields">
           <label>Source
             <select name="kind">
               <option value="host">Host folder</option>
               <option value="storage">Browser storage</option>
+              <option value="share">Shared folder</option>
             </select>
           </label>
           <label>Mount name
@@ -62,8 +111,8 @@
             <small id="local-mount-path" data-mount-path>/mnt/local/project</small>
           </label>
         </div>
+
         <div class="mount-source" data-source="host">
-          <p>Use a folder on this computer. Read and write its files in place.</p>
           <div data-helper hidden>
             <p data-browser-limitation></p>
             <p>Use <strong>Chrome or Edge on macOS, Windows or Linux</strong> to mount folders directly.</p>
@@ -71,48 +120,83 @@
             <pre class="mount-helper-command"><code data-helper-command></code></pre>
             <div class="mount-fields">
               <label>Helper URL<input name="url" type="url" placeholder="http://127.0.0.1:port/" required disabled></label>
-              <label>Token<input name="token" type="password" required autocomplete="off" disabled></label>
+              <label>Token<input type="password" name="token" required autocomplete="off" disabled></label>
             </div>
           </div>
+          <p class="source-note" data-direct-note>Pick a folder from your computer. Access stays local to this session unless saved.</p>
         </div>
+
         <div class="mount-source" data-source="storage" hidden>
-          <p>This browser profile’s OS workspace. Mounting it again opens the same files at another path; it does not create a new disk. Unmounting keeps the files.</p>
+          <p>Shared profile storage (remounting opens the same files; unmounting keeps them).</p>
         </div>
+
         <div class="mount-grants">
           <div>
-            <h3>Mount access</h3>
-            <table class="mount-mode" aria-label="Mount permissions">
-              <thead><tr><th>Class</th><th>r</th><th>w</th><th>x</th></tr></thead>
-              <tbody>
-                <tr>
-                  <th scope="row">u</th>
-                  <td><input type="checkbox" checked disabled aria-label="User read"></td>
-                  <td><input type="checkbox" name="writable" aria-label="User write"></td>
-                  <td><input type="checkbox" name="execute" checked aria-label="User execute"></td>
-                </tr>
-                <tr><th scope="row">g</th><td colspan="3" title="Initially no access; change with chmod or setfacl">—</td></tr>
-                <tr><th scope="row">o</th><td colspan="3" title="Initially no access; change with chmod or setfacl">—</td></tr>
-              </tbody>
-            </table>
-            <p>Host file modes are unchanged. Private by default. Use chmod or setfacl to define OS account access.</p>
+            <fieldset class="mount-export-mode" aria-label="Mount permissions">
+              <legend>Mount access</legend>
+              <label><input type="checkbox" checked disabled aria-label="User read">r</label>
+              <label><input type="checkbox" name="writable" aria-label="User write">w</label>
+              <label><input type="checkbox" name="execute" checked aria-label="User execute">x</label>
+            </fieldset>
+            <p class="mount-hint">Use <code>chmod</code> or <code>setfacl</code> to grant other OS accounts access.</p>
           </div>
-          <label class="mount-check">
-            <input name="cloud" type="checkbox">Cloud access
-            <small>Let programs use your cloud files and services.</small>
-          </label>
+          <div class="mount-toggles">
+            <label class="mount-check">
+              <input name="cloud" type="checkbox"><span>Cloud access</span>
+            </label>
+            <label class="mount-check" data-save>
+              <input type="checkbox" name="save"><span>Save folder permission for this account</span>
+            </label>
+            <label class="mount-check" data-allow-other-wrap>
+              <input type="checkbox" name="allow_other" disabled>
+              <span>Allow other local users</span>
+              <small data-allow-other-hint>Requires <code>user_allow_other</code> in <code>/etc/fuse.conf</code></small>
+            </label>
+          </div>
         </div>
-        <label class="mount-check" data-save><input type="checkbox" name="save">Save folder permission for this account</label>
+
         <div class="mount-actions">
           <button type="button" class="primary" data-connect disabled>Choose folder…</button>
         </div>
       </form>
+
+      <form class="mount-form" data-shared-form hidden>
+        <div class="mount-fields">
+          <label class="mount-field-wide">Export address
+            <input name="address" placeholder="osfs:…" required autocomplete="off" spellcheck="false">
+          </label>
+          <label>Mount name
+            <input name="name" aria-label="Mount name" aria-describedby="shared-mount-path" value="shared" pattern="[a-zA-Z0-9_.\-]+" maxlength="80" required>
+            <small id="shared-mount-path" data-shared-path>/mnt/shared/shared</small>
+          </label>
+          <label>Password (if needed)
+            <input type="password" name="password" maxlength="256" autocomplete="off">
+          </label>
+        </div>
+        <div class="mount-grants">
+          <fieldset class="mount-export-mode">
+            <legend>Requested access</legend>
+            <label><input type="checkbox" checked disabled>r</label>
+            <label><input type="checkbox" name="writable">w</label>
+            <label><input type="checkbox" name="execute">x</label>
+          </fieldset>
+          <div class="mount-toggles">
+            <label class="mount-check" data-shared-allow-other-wrap>
+              <input type="checkbox" name="allow_other" disabled>
+              <span>Allow other local users</span>
+              <small data-shared-allow-other-hint>Requires <code>user_allow_other</code> in <code>/etc/fuse.conf</code></small>
+            </label>
+          </div>
+        </div>
+        <div class="mount-actions">
+          <button type="button" class="primary" data-connect-share>Mount</button>
+        </div>
+      </form>
     </section>
+
     <section role="tabpanel" id="mount-pane-publish" aria-labelledby="mount-tab-publish" data-view="publish" hidden>
       <div class="mount-pane-heading">
-        <div>
-          <h2>Publish a directory</h2>
-          <p>Offer a folder to other OS accounts. Keep this tab online.</p>
-        </div>
+        <div><h2>Sharing</h2></div>
         <button type="button" data-action="sharing-refresh">Refresh</button>
       </div>
       <section class="mount-sharing-section">
@@ -134,38 +218,25 @@
           </label>
           <label>Export password (optional)<input type="password" name="password" maxlength="256" autocomplete="new-password"></label>
         </div>
-        <p class="mount-hint">Use <code>chmod</code> or <code>setfacl</code> to allow other accounts. An optional password grants your access inside this directory, within the source mount’s limits. Receivers choose whether to mount.</p>
+        <p class="mount-hint">Use <code>chmod</code> or <code>setfacl</code> to allow other accounts.</p>
         <div class="mount-actions">
           <button type="button" class="primary" data-share disabled>Publish</button>
         </div>
       </form>
     </section>
-    <section role="tabpanel" id="mount-pane-connect" aria-labelledby="mount-tab-connect" data-view="connect" hidden>
-      <div class="mount-pane-heading">
-        <div>
-          <h2>Connect to a shared folder</h2>
-          <p>Paste an address from its owner. Mount only the access you need.</p>
-        </div>
+  </div>
+
+  <div class="toast-stack" aria-live="polite">
+    <div class="toast mount-notice" role="status" data-toast hidden>
+      <span class="toast-dot" aria-hidden="true"></span>
+      <div class="toast-body">
+        <div class="toast-title" data-toast-title></div>
+        <div class="toast-detail" data-toast-detail hidden></div>
+        <div class="toast-actions" data-toast-actions hidden></div>
       </div>
-      <form class="mount-form" data-shared-form>
-        <div class="mount-fields">
-          <label class="mount-field-wide">Export address<input name="address" placeholder="osfs:…" required autocomplete="off" spellcheck="false"></label>
-          <label>Mount name
-            <input name="name" aria-label="Mount name" aria-describedby="shared-mount-path" value="shared" pattern="[a-zA-Z0-9_.\-]+" maxlength="80" required>
-            <small id="shared-mount-path" data-shared-path>/mnt/shared/shared</small>
-          </label>
-          <label>Password (if needed)<input type="password" name="password" maxlength="256" autocomplete="off"></label>
-        </div>
-        <fieldset class="mount-export-mode">
-          <legend>Requested access</legend>
-          <label><input type="checkbox" checked disabled>r</label>
-          <label><input type="checkbox" name="writable">w</label>
-          <label><input type="checkbox" name="execute">x</label>
-        </fieldset>
-        <div class="mount-actions">
-          <button type="button" class="primary" data-connect-share>Mount</button>
-        </div>
-      </form>
-    </section>
+      <button type="button" class="toast-close" data-toast-close aria-label="Dismiss">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+      </button>
+    </div>
   </div>
 </div>

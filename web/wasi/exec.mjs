@@ -1264,6 +1264,7 @@ export async function exec(stages, options = {}) {
         return {};
       }
       image.resolvedArgv = resolved.argv;
+      image.invokedCommand = resolved.argv?.[0] ?? targetFile;
       image.resolvedAsset = resolved.asset;
       image.resolvedExecPath = resolved.execPath;
       image.localExec = resolved.asset ? null : resolved.local;
@@ -1374,6 +1375,7 @@ export async function exec(stages, options = {}) {
           cwd: state.cwd ?? '/',
         });
         image.resolvedArgv = resolved.argv;
+        image.invokedCommand = resolved.argv?.[0] ?? state.argv?.[0];
         image.resolvedAsset = resolved.asset;
         image.resolvedExecPath = resolved.execPath;
         image.localExec = resolved.asset ? null : resolved.local;
@@ -1693,6 +1695,7 @@ export async function exec(stages, options = {}) {
       image = await images[index];
       if (workspace && image.login_scope !== workspace.identity.id) throw { errno: 'EACCES', message: 'login changed during local workspace launch' };
       if (stopped) return await canceled(image);
+      image.invokedCommand = argv?.[0] ?? image.path;
       const { module, memory, memoryBytes, startSection } = await loadImage(image).catch(error => { throw refused(argv[0], error); })
         .finally(async () => {
           if (tickets.delete(image.execTicket)) await releaseTicket(image.execTicket);

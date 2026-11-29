@@ -44,17 +44,17 @@ function resolveRegisteredGameUrl(entry) {
 }
 desktopBridge.setGameResolver(resolveRegisteredGameUrl);
 
-export const ready = verifyRelease()
-  .catch(() => {})
-  .then(() => fetch('/os-config.json').then(r => (r.ok ? r.json() : DEFAULT_CONFIG)).catch(() => DEFAULT_CONFIG))
-  .then(loaded => {
-    configuration = loaded && loaded.branding ? loaded : DEFAULT_CONFIG;
-    document.title = configuration.branding.name + configuration.branding.subtitle;
-    const desc = document.querySelector('meta[name="description"]');
-    if (desc) desc.content = configuration.branding.description;
-    // Ratchet online publisher trust asynchronously AFTER boot (Stage 0 stays 0-network).
-    void refreshOnlineTrustRoot().catch(() => {});
-  });
+export const ready = Promise.all([
+  verifyRelease().catch(() => {}),
+  fetch('/os-config.json').then(r => (r.ok ? r.json() : DEFAULT_CONFIG)).catch(() => DEFAULT_CONFIG),
+]).then(([, loaded]) => {
+  configuration = loaded && loaded.branding ? loaded : DEFAULT_CONFIG;
+  document.title = configuration.branding.name + configuration.branding.subtitle;
+  const desc = document.querySelector('meta[name="description"]');
+  if (desc) desc.content = configuration.branding.description;
+  // Ratchet online publisher trust asynchronously AFTER boot (Stage 0 stays 0-network).
+  void refreshOnlineTrustRoot().catch(() => {});
+});
 
 const $ = id => document.getElementById(id);
 
@@ -145,6 +145,43 @@ async function cloudSignOut() {
   return combined;
 }
 
+async function attachPendingCloudFromGreeter() {
+  let raw = null;
+  try {
+    raw = sessionStorage.getItem('os-cloud-pending-attach');
+    if (raw) sessionStorage.removeItem('os-cloud-pending-attach');
+  } catch {
+    return;
+  }
+  if (!raw) return;
+  let pending;
+  try { pending = JSON.parse(raw); } catch { return; }
+  if (!pending || typeof pending.cloudUid !== 'number' || !Number.isInteger(pending.cloudUid) || pending.cloudUid < 0) {
+    return;
+  }
+  const defaultScope = {
+    cloud_fs: true,
+    devices: ['archive', 'media', 'present', 'snd'],
+    containers: true,
+    relay: false,
+    volumes: false,
+    volume_ids: [],
+    volumes_ro: false,
+  };
+  const status = await cloudSignInKernel({
+    cloudUser: String(pending.cloudUser || 'root'),
+    cloudUid: pending.cloudUid,
+    cloudGid: typeof pending.cloudGid === 'number' && Number.isInteger(pending.cloudGid) ? pending.cloudGid : pending.cloudUid,
+    cloudGroups: Array.isArray(pending.cloudGroups) ? pending.cloudGroups : [],
+    scope: pending.scope && typeof pending.scope === 'object' ? pending.scope : defaultScope,
+  });
+  pendingCloudLogout = false;
+  cloudSignedIn = !!status?.signed_in;
+  desktopBridge.mediaBroker.setCloudSignedIn(cloudSignedIn);
+  window.dispatchEvent(new CustomEvent('os:cloud-changed', { detail: status }));
+  changed();
+}
+
 export function started() {
   window.dispatchEvent(new Event('os:desktop-ready'));
   installSelectMenus();
@@ -158,6 +195,7 @@ export function started() {
   void loginSession().catch(() => {});
   void machineInit().catch(() => {});
   void seatStatus().catch(() => {});
+  void attachPendingCloudFromGreeter().catch(() => {});
 }
 
 const windows = 'BroadcastChannel' in window ? new BroadcastChannel('os-session') : null;

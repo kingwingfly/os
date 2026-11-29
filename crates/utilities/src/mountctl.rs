@@ -62,16 +62,28 @@ fn process_list(processes: &[BusyProcess]) -> String {
 }
 
 pub fn diagnostic(errno: Errno, kind: &MountErrorKind, message: &str) -> String {
-    if let MountErrorKind::Busy { processes } = kind {
-        let pids = process_list(processes);
-        let prefix = if pids.is_empty() {
-            String::new()
-        } else {
-            format!("{pids}; ")
-        };
-        return format!("target is busy ({prefix}use 'umount -l' for lazy detach)");
+    match kind {
+        MountErrorKind::Busy { processes } => {
+            let pids = process_list(processes);
+            let prefix = if pids.is_empty() {
+                String::new()
+            } else {
+                format!("{pids}; ")
+            };
+            format!("target is busy ({prefix}use 'umount -l' for lazy detach)")
+        }
+        MountErrorKind::AllowOtherNotPermitted { hint }
+        | MountErrorKind::RelayRequired { hint }
+            if !hint.is_empty() && !message.contains(hint.as_str()) =>
+        {
+            if message.is_empty() {
+                format!("{hint} ({errno:?})")
+            } else {
+                format!("{message} — {hint} ({errno:?})")
+            }
+        }
+        _ => format!("{message} ({errno:?})"),
     }
-    format!("{message} ({errno:?})")
 }
 
 pub fn mutate(uid: u32, req: &MountRequest) -> io::Result<()> {

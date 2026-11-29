@@ -1598,6 +1598,8 @@ struct MountUserSpec {
     #[serde(default)]
     cloud: bool,
     #[serde(default)]
+    allow_other: bool,
+    #[serde(default)]
     source: Option<String>,
     #[serde(default)]
     sources: Vec<String>,
@@ -1650,6 +1652,17 @@ impl PageOpenFd {
         }
         Ok(n)
     }
+}
+
+#[derive(Clone)]
+pub(crate) struct SharedUserMount {
+    pub(crate) target: String,
+    pub(crate) backing: Rc<MountBacking>,
+    pub(crate) subroot: Option<(vfs::Handle, String)>,
+    pub(crate) source_str: String,
+    pub(crate) mflags: MountFlags,
+    pub(crate) locked: u64,
+    pub(crate) owner_uid: u32,
 }
 
 pub(crate) struct AttachedUserMount {
@@ -2103,6 +2116,7 @@ pub(crate) struct VfsRuntime {
     /// local verified OPFS bytes instead of HTTP build-asset URLs).
     pub(crate) trusted_service_digests: HashMap<String, String>,
     pub(crate) sessions: HashMap<String, SessionVfs>,
+    pub(crate) shared_user_mounts: BTreeMap<String, SharedUserMount>,
     pub(crate) guest_page: Option<SessionVfs>,
     pub(crate) active_session_id: Option<String>,
     pub(crate) proc_meta: HashMap<u32, ProcessVfsMeta>,
@@ -2709,6 +2723,7 @@ async fn construct_vfs(
     ));
     dev_fs.register_gui_devices()?;
     dev_fs.register_loop_devices()?;
+    loop_reg.attach_devfs(Rc::clone(&dev_fs) as Rc<dyn vfs::loopdev::LoopNodeManager>);
     dev_fs.register_tun_device()?;
     register_cowfs_mounter(
         &factory,
@@ -2959,6 +2974,7 @@ impl VfsRuntime {
             usr_blob_paths,
             trusted_service_digests: HashMap::new(),
             sessions: HashMap::new(),
+            shared_user_mounts: BTreeMap::new(),
             guest_page: None,
             active_session_id: None,
             proc_meta,
@@ -4232,6 +4248,19 @@ impl Kernel {
         let mut root_cred = Cred::root();
         root_cred.umask = 0;
 
+        let inherited_shared: Vec<String> = self
+            .vfs_rt
+            .borrow()
+            .shared_user_mounts
+            .keys()
+            .cloned()
+            .collect();
+        for shared_target in &inherited_shared {
+            let _ = vfs
+                .unmount_on_namespace(&sess_ns, &root_cred, shared_target)
+                .await;
+        }
+
         for (tmp_id, target, mode) in [
             (tmp_ids[0], "/mnt/local", 0o700u16),
             (tmp_ids[1], "/mnt/shared", 0o755u16),
@@ -4269,6 +4298,7 @@ impl Kernel {
         }
 
         let _ = self.ensure_cloud_fs_mounted_on(&sess_ns).await;
+        self.ensure_shared_allow_other_mounts_on(&sess_ns).await;
 
         let ns_id = sess_ns.borrow().id().0;
         let baseline_mounts = sess_ns.borrow().mounts().keys().copied().collect();
@@ -4377,6 +4407,134 @@ impl Kernel {
         drain_releases(&vfs);
         emit_mounts_changed(&session_id, 0);
         Ok(())
+    }
+
+    /// Check Linux FUSE-style `/etc/fuse.conf` for an uncommented `user_allow_other` directive.
+    /// Security invariant: `/etc/fuse.conf` MUST be a regular file owned by `uid 0` and NOT
+    /// group- or world-writable (`mode & 0o022 == 0`).
+    pub(crate) async fn fuse_user_allow_other_enabled(vfs: &Vfs) -> bool {
+        let Ok(st) = vfs
+            .statat(INIT, StartAnchor::Root, "/etc/fuse.conf", false)
+            .await
+        else {
+            return false;
+        };
+        if (st.mode & abi::S_IFMT) != abi::S_IFREG || st.uid != 0 || (st.mode & 0o022) != 0 {
+            return false;
+        }
+        let Ok((file, _)) = vfs
+            .open_file(INIT, StartAnchor::Root, "/etc/fuse.conf", abi::O_RDONLY, 0)
+            .await
+        else {
+            return false;
+        };
+        let mut buf = vec![0u8; 4096];
+        let n = file.read_at(&mut buf, 0).await.unwrap_or(0);
+        let _ = file.close().await;
+        let Ok(text) = std::str::from_utf8(&buf[..n]) else {
+            return false;
+        };
+        text.lines().any(|line| {
+            let trimmed = line.split('#').next().unwrap_or("").trim();
+            trimmed == "user_allow_other"
+        })
+    }
+
+    async fn attach_shared_mount_on_ns(
+        &self,
+        vfs: &Vfs,
+        ns: &Rc<RefCell<vfs::MountNamespace>>,
+        entry: &SharedUserMount,
+    ) {
+        let spid = self.vfs_rt.borrow_mut().alloc_scoped_pid();
+        let mut root_cred = Cred::root();
+        root_cred.umask = 0;
+        if vfs
+            .spawn_process(spid, INIT, root_cred.clone(), Some(Rc::clone(ns)), None, None)
+            .is_err()
+        {
+            return;
+        }
+        if entry.target.starts_with("/mnt/local/") {
+            let attr = vfs::SetAttr {
+                mode: Some(0o755),
+                ..Default::default()
+            };
+            let _ = vfs
+                .setattrat(spid, StartAnchor::Root, "/mnt/local", &attr, false)
+                .await;
+        }
+        let _ = vfs
+            .mkdirat(spid, StartAnchor::Root, &entry.target, 0o755)
+            .await;
+        let owner_attr = vfs::SetAttr {
+            uid: Some(entry.owner_uid),
+            mode: Some(0o755),
+            ..Default::default()
+        };
+        let _ = vfs
+            .setattrat(spid, StartAnchor::Root, &entry.target, &owner_attr, false)
+            .await;
+        if let Ok(mid) = vfs
+            .mount_on_namespace(
+                ns,
+                &root_cred,
+                Rc::clone(&entry.backing),
+                entry.subroot.clone(),
+                &entry.source_str,
+                &entry.target,
+                entry.mflags,
+                entry.locked,
+                Some(entry.owner_uid),
+            )
+            .await
+            && let Some(me) = ns.borrow().entry(mid)
+        {
+            me.slot.set_allow_other(true);
+        }
+        let _ = vfs.exit_process(spid).await;
+    }
+
+    pub(crate) async fn ensure_shared_allow_other_mounts_on(
+        &self,
+        ns: &Rc<RefCell<vfs::MountNamespace>>,
+    ) {
+        let (vfs, entries) = {
+            let rt = self.vfs_rt.borrow();
+            (
+                rt.vfs.clone(),
+                rt.shared_user_mounts.values().cloned().collect::<Vec<_>>(),
+            )
+        };
+        for entry in entries {
+            self.attach_shared_mount_on_ns(&vfs, ns, &entry).await;
+        }
+    }
+
+    pub(crate) async fn remove_shared_user_mount(
+        &self,
+        target: &str,
+        skip_ns: Option<&Rc<RefCell<vfs::MountNamespace>>>,
+    ) {
+        let (vfs, namespaces) = {
+            let mut rt = self.vfs_rt.borrow_mut();
+            if rt.shared_user_mounts.remove(target).is_none() {
+                return;
+            }
+            let vfs = rt.vfs.clone();
+            let mut nss = vec![vfs.system_namespace()];
+            for sess in rt.sessions.values() {
+                nss.push(Rc::clone(&sess.mnt_ns));
+            }
+            (vfs, nss)
+        };
+        let root_cred = Cred::root();
+        for ns in namespaces {
+            if skip_ns.is_some_and(|s| Rc::ptr_eq(s, &ns)) {
+                continue;
+            }
+            let _ = vfs.unmount_on_namespace(&ns, &root_cred, target).await;
+        }
     }
 
     /// Attach a user mount (`opfs`, `hostfs`, `snapshot`, `helperfs`, `sharefs`, or `image`)
@@ -4686,6 +4844,31 @@ impl Kernel {
         }
 
         let fs_id = backing.fs.id().clone();
+        if spec.allow_other && uid != 0 && !Self::fuse_user_allow_other_enabled(&vfs).await {
+            if created_dir.is_some() {
+                let _ = vfs
+                    .unlinkat(scoped_pid, StartAnchor::Root, &target_path, true)
+                    .await;
+            }
+            let _ = vfs.exit_process(scoped_pid).await;
+            return Err(vfs_js_err(
+                Errno::EPERM,
+                "allow_other requires 'user_allow_other' in /etc/fuse.conf (root-owned, mode <= 0644)",
+            ));
+        }
+        let shared_mount_entry = if spec.allow_other {
+            Some(SharedUserMount {
+                target: target_path.clone(),
+                backing: Rc::clone(&backing),
+                subroot: subroot.clone(),
+                source_str: source_str.clone(),
+                mflags,
+                locked,
+                owner_uid: uid,
+            })
+        } else {
+            None
+        };
         let mount_id = match vfs
             .mount_on_namespace(
                 &sess_ns,
@@ -4701,6 +4884,20 @@ impl Kernel {
             .await
         {
             Ok(id) => {
+                if spec.allow_other {
+                    if let Some(me) = sess_ns.borrow().entry(id) {
+                        me.slot.set_allow_other(true);
+                    }
+                    if target_path.starts_with("/mnt/local/") {
+                        let attr = vfs::SetAttr {
+                            mode: Some(0o755),
+                            ..Default::default()
+                        };
+                        let _ = vfs
+                            .setattrat(scoped_pid, StartAnchor::Root, "/mnt/local", &attr, false)
+                            .await;
+                    }
+                }
                 let _ = vfs.exit_process(scoped_pid).await;
                 id
             }
@@ -4743,6 +4940,10 @@ impl Kernel {
                     provider,
                 },
             );
+            if let Some(shared) = shared_mount_entry.as_ref() {
+                rt.shared_user_mounts
+                    .insert(target_path.clone(), shared.clone());
+            }
             (
                 gen_num,
                 json!({
@@ -4755,11 +4956,27 @@ impl Kernel {
                     "readOnly": read_only,
                     "execute": execute,
                     "cloud": spec.cloud,
+                    "allowOther": spec.allow_other,
                     "dev": fs_id.dev(),
                     "fsId": fs_id.0,
                 }),
             )
         };
+        if let Some(shared) = shared_mount_entry {
+            let other_nss: Vec<Rc<RefCell<vfs::MountNamespace>>> = {
+                let rt = self.vfs_rt.borrow();
+                let mut list = vec![vfs.system_namespace()];
+                for (sid, s) in &rt.sessions {
+                    if sid != &session_id {
+                        list.push(Rc::clone(&s.mnt_ns));
+                    }
+                }
+                list
+            };
+            for ns in other_nss {
+                self.attach_shared_mount_on_ns(&vfs, &ns, &shared).await;
+            }
+        }
         emit_mounts_changed(&session_id, generation);
         json_to_js(&summary)
     }
@@ -5089,6 +5306,7 @@ impl Kernel {
             }
             let _ = vfs.exit_process(spid2).await;
         }
+        self.remove_shared_user_mount(&target, Some(&sess_ns)).await;
         drain_releases(&vfs);
         emit_mounts_changed(&session_id, generation);
         Ok(())
@@ -6626,6 +6844,15 @@ impl Kernel {
             if !allowed {
                 return Err(map_errno(Errno::ENOTCONN));
             }
+            if target == "/mnt/cloud"
+                && ns
+                    .borrow()
+                    .mounts()
+                    .values()
+                    .any(|m| m.slot.backing.fstype == vfs::FsType::Cloud && m.root_in_fs == "/")
+            {
+                return Ok(());
+            }
             let cloud_mount = Rc::clone(&self.vfs_rt.borrow().cloud_mount);
             let backing = Rc::new(MountBacking::new(
                 cloud_mount as Rc<dyn Filesystem>,
@@ -6657,6 +6884,7 @@ impl Kernel {
             self.notify_ns_changed(ns_id);
             return Ok(());
         }
+        let remount_target = (raw_flags & mount_flags::MS_REMOUNT != 0).then(|| target.clone());
         self.with_proc_scope(pid, async move {
             vfs.mount(
                 pid,
@@ -6670,6 +6898,33 @@ impl Kernel {
         })
         .await
         .map_err(map_errno)?;
+        if let Some(ref target) = remount_target {
+            let mut rt = self.vfs_rt.borrow_mut();
+            if let Some(shared) = rt.shared_user_mounts.get_mut(target) {
+                let updated = MountFlags::from_accepted(raw_flags);
+                shared.mflags.rdonly = updated.rdonly;
+                shared.mflags.noexec = updated.noexec;
+                let new_flags = shared.mflags;
+                let backing = Rc::clone(&shared.backing);
+                let vfs_ref = rt.vfs.clone();
+                let mut nss = vec![vfs_ref.system_namespace()];
+                for sess in rt.sessions.values() {
+                    nss.push(Rc::clone(&sess.mnt_ns));
+                }
+                drop(rt);
+                for other_ns in nss {
+                    if Rc::ptr_eq(&other_ns, &ns) {
+                        continue;
+                    }
+                    let ns_ref = other_ns.borrow();
+                    for entry in ns_ref.mounts().values() {
+                        if entry.slot.allow_other() && Rc::ptr_eq(&entry.slot.backing, &backing) {
+                            entry.slot.set_flags(new_flags);
+                        }
+                    }
+                }
+            }
+        }
         self.notify_ns_changed(ns_id);
         Ok(())
     }
@@ -11439,6 +11694,8 @@ impl Kernel {
             loop_ioctl::LOOP_SET_FD
                 | loop_ioctl::LOOP_CLR_FD
                 | loop_ioctl::LOOP_GET_STATUS64
+                | loop_ioctl::LOOP_CTL_ADD
+                | loop_ioctl::LOOP_CTL_REMOVE
                 | loop_ioctl::LOOP_CTL_GET_FREE
         ) {
             let loop_reg = Rc::clone(&self.vfs_rt.borrow().loop_reg);

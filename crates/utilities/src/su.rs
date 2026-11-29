@@ -187,6 +187,15 @@ pub fn run_with(
     };
 
     if let Err(err) = backend.login(&target.name, &password, force) {
+        if !force && target.name == "root" && err.errno == Errno::EACCES {
+            return (
+                None,
+                Some(format!(
+                    "su: {err} (root has no password by default; use 'sudo -i' or run 'sudo passwd root')"
+                )),
+                1,
+            );
+        }
         return (None, Some(format!("su: {err}")), 1);
     }
 

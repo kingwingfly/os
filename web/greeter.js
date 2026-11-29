@@ -13,6 +13,46 @@ let lastWho;
 let session, boot;
 let controlsInspected = false;
 
+const DEFAULT_CLOUD_SCOPE = {
+  cloud_fs: true,
+  devices: ['archive', 'media', 'present', 'snd'],
+  containers: true,
+  relay: false,
+  volumes: false,
+  volume_ids: [],
+  volumes_ro: false,
+};
+
+function parseScope(scopeJson) {
+  if (typeof scopeJson === 'string' && scopeJson.trim()) {
+    try {
+      const parsed = JSON.parse(scopeJson);
+      if (parsed && typeof parsed === 'object') return parsed;
+    } catch { /* fall back to default scope */ }
+  }
+  return DEFAULT_CLOUD_SCOPE;
+}
+
+let pendingScope = DEFAULT_CLOUD_SCOPE;
+
+function setPendingCloudAttach(payload, scope = pendingScope) {
+  try {
+    if (!payload) {
+      sessionStorage.removeItem('os-cloud-pending-attach');
+      return;
+    }
+    const uid = payload.uid;
+    if (typeof uid !== 'number' || !Number.isInteger(uid) || uid < 0) return;
+    sessionStorage.setItem('os-cloud-pending-attach', JSON.stringify({
+      cloudUser: payload.username ?? payload.user ?? 'root',
+      cloudUid: uid,
+      cloudGid: typeof payload.gid === 'number' && Number.isInteger(payload.gid) ? payload.gid : uid,
+      cloudGroups: Array.isArray(payload.groups) ? payload.groups : [],
+      scope: scope && typeof scope === 'object' ? scope : DEFAULT_CLOUD_SCOPE,
+    }));
+  } catch { /* ignore storage restrictions */ }
+}
+
 async function greeterCall(op, args) {
   if (op && typeof op === 'object') {
     if ('login_session' in op) return kernelCall('login_session_action', { action: op.login_session.action });
@@ -26,9 +66,16 @@ async function greeterCall(op, args) {
     });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(body.error || `Sign-in failed (${res.status})`);
+    setPendingCloudAttach({
+      username: body.username ?? body.user ?? args?.username ?? 'root',
+      uid: body.uid,
+      gid: body.gid,
+      groups: body.groups,
+    });
     return body;
   }
   if (op === 'logout') {
+    setPendingCloudAttach(null);
     const res = await fetch('/api/cloud-auth/logout', { method: 'POST' });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(body.error || `Sign-out failed (${res.status})`);
@@ -113,9 +160,17 @@ window.osGreeter = {
     }
     windows?.postMessage('changed');
   },
-  enter: (mode, target, username, password) => enterSession({ mode, target, username, password, expected }, {
-    call: greeterCall, changed: () => windows?.postMessage('changed'), navigate: path => location.replace(path),
-  }),
+  enter: (mode, target, username, password, scopeJson) => {
+    pendingScope = parseScope(scopeJson);
+    if (mode === 'current') {
+      setPendingCloudAttach(lastWho?.signed_in ? lastWho : null, pendingScope);
+    } else if (mode === 'guest') {
+      setPendingCloudAttach(null);
+    }
+    return enterSession({ mode, target, username, password, expected }, {
+      call: greeterCall, changed: () => windows?.postMessage('changed'), navigate: path => location.replace(path),
+    });
+  },
 };
 verifyRelease().then(() => init()).catch(() => {
   document.getElementById('app').textContent = 'Sign-in could not load. Refresh to try again.';

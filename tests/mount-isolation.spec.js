@@ -136,10 +136,11 @@ test('CLI sudo mount -t tmpfs syncs across findmnt, mount, df, Files UI, and Mou
     await location.press('Enter');
     await expect(filesWin.locator('.filename-text')).toHaveText(['visible.txt']);
 
-    // 5. Mounts UI
+    // 5. Mounts UI (System sub-view shows kernel/root tmpfs attachments)
     const mountsWin = mountsFrame(page);
     await page.evaluate(() => window.os.localMounts());
     await waitForMountsReady(page);
+    await mountsWin.locator('[data-subview="system"]').click();
     await expect(mountsWin.locator('[data-mounts]')).toContainText(scratch);
 
     // Navigate Files away before unmounting so nothing holds scratch open, then unmount via CLI

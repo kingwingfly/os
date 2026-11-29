@@ -16,7 +16,8 @@ import { LOCAL_FORMAT } from './transform.js';
 import { transformLocal } from './local-transform.js';
 
 // How many modules stay compiled at once; the oldest goes past that (LRU).
-const CACHE_MAX = 8;
+// Sized so system daemons + desktop apps + coreutils + utilities + shells never evict each other.
+const CACHE_MAX = 32;
 // The import namespaces a process may ask for (web/wasi/process.js, the WASIX runtime): WASI
 // preview 1 and the kernel's own os.sys; WASIX's (what a process here has no words for,
 // threads and sockets, answers ENOSYS). env's memory, which WASIX modules import.
@@ -33,6 +34,12 @@ const localCompiled = new Map();
 export const stats = { compiled: 0 };
 globalThis.loaderStats = stats;
 
+let loaderActivityListener = null;
+let loaderActivitySeq = 0;
+export function setLoaderActivityListener(fn) {
+  loaderActivityListener = typeof fn === 'function' ? fn : null;
+}
+
 // The module the exec result `image` loads, compiling it once per content: an asset path for
 // /usr, or an uploaded file read by its exec token with the process's token.
 export function load(image) {
@@ -44,7 +51,31 @@ export function load(image) {
     compiled.set(key, known);
     return known;
   }
-  const promise = compile(image);
+  const notify = loaderActivityListener ?? globalThis.onWasmBinaryLoading;
+  const notifyId = (!image.prewarm && typeof notify === 'function') ? `load:${++loaderActivitySeq}` : null;
+  if (notifyId) {
+    try {
+      notify({
+        id: notifyId,
+        active: true,
+        asset: image.asset || image.path || '',
+        command: image.invokedCommand || '',
+      });
+    } catch {}
+  }
+  const promise = compile(image).finally(() => {
+    const endNotify = loaderActivityListener ?? globalThis.onWasmBinaryLoading;
+    if (notifyId && typeof endNotify === 'function') {
+      try {
+        endNotify({
+          id: notifyId,
+          active: false,
+          asset: image.asset || image.path || '',
+          command: image.invokedCommand || '',
+        });
+      } catch {}
+    }
+  });
   // A failed compile leaves nothing behind, and takes only its own entry with it: a later load
   // of the same content may already have replaced this promise.
   promise.catch(() => {
@@ -53,6 +84,17 @@ export function load(image) {
   compiled.set(key, promise);
   while (compiled.size > CACHE_MAX) compiled.delete(compiled.keys().next().value);
   return promise;
+}
+
+// Pre-fetch & pre-compile a list of `/usr/bin/*.wasm` assets concurrently in the background.
+// Shares the exact `compiled` promise map with `load()`, so real execs immediately join or hit cache.
+export function prewarmAssets(assetPaths) {
+  if (!Array.isArray(assetPaths)) return;
+  for (const asset of assetPaths) {
+    if (typeof asset === 'string' && asset) {
+      void load({ asset, pid: 0, prewarm: true }).catch(() => {});
+    }
+  }
 }
 
 // This prepares an image, not a process or an execution credential. The execution host
@@ -143,10 +185,13 @@ async function tryLoadPretransformedAsset(assetPath) {
     const response = await fetch(`${assetPath}.rv1`);
     if (!response.ok) return null;
     const transformed = new Uint8Array(await response.arrayBuffer());
-    const actual = await sha256Hex(transformed);
+    const [actual, module, header] = await Promise.all([
+      sha256Hex(transformed),
+      WebAssembly.compile(transformed),
+      heading(transformed),
+    ]);
     if (actual.toLowerCase() !== expected.toLowerCase()) return null;
-    const module = await WebAssembly.compile(transformed);
-    const { memory, memories } = await heading(transformed);
+    const { memory, memories } = header;
     const imported = WebAssembly.Module.imports(module).some(
       entry => entry.kind === 'memory' && entry.module === MEMORY.module && entry.name === MEMORY.name,
     );

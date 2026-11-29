@@ -56,6 +56,7 @@ pub enum FilesUiMsg {
     CancelUpload {},
     DismissProgress {},
     OpenMounts {},
+    CopyText { text: String },
 }
 
 /// Wire message sent by `/usr/bin/files` to the sealed Files Document iframe
@@ -72,6 +73,9 @@ pub enum FilesHostMsg {
         keep_scroll: bool,
     },
     Notice {
+        text: String,
+    },
+    Paste {
         text: String,
     },
     Progress {

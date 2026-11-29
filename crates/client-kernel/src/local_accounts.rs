@@ -1117,32 +1117,70 @@ async fn resolve_local_user_account_vfs(vfs: &Vfs, user_spec: &str) -> Result<Lo
     })
 }
 
+/// Summary of a login-eligible local POSIX account in `/etc/passwd` + `/etc/shadow`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct LocalLoginAccount {
+    pub(crate) username: String,
+    pub(crate) uid: u32,
+    pub(crate) home: String,
+    pub(crate) has_password: bool,
+}
+
+fn is_login_eligible(entry: &PasswdEntry) -> bool {
+    !entry.shell.is_empty()
+        && !entry.shell.ends_with("/nologin")
+        && !entry.shell.ends_with("/false")
+        && entry.home != "/nonexistent"
+}
+
 /// Inspect the local lock-screen state for `(uid, fallback_user)` against `/etc/passwd` + `/etc/shadow`.
-/// Returns `(username, uid, has_password)` where `has_password` is `true` iff the user has an
-/// active (unlocked, non-empty) password hash in `/etc/shadow`.
+/// Returns `(username, uid, has_password, accounts)` where `has_password` is `true` iff the user has
+/// an active (unlocked, non-empty) password hash in `/etc/shadow`, and `accounts` lists all
+/// login-eligible local accounts (active account first, then ascending UID).
 pub(crate) async fn local_lock_status_vfs(
     vfs: &Vfs,
     uid: u32,
     fallback_user: &str,
-) -> Result<(String, u32, bool), Errno> {
+) -> Result<(String, u32, bool, Vec<LocalLoginAccount>), Errno> {
     let snap = VfsSnapshotAccountFs::load(vfs, &[])
         .await
         .map_err(|e| e.errno)?;
-    let username = snap
+    let passwd_rows = snap
         .read_file(PASSWD_PATH)
         .ok()
         .and_then(|bytes| String::from_utf8(bytes).ok())
         .and_then(|text| parse_passwd(&text).ok())
-        .and_then(|rows| rows.into_iter().find(|r| r.uid == uid).map(|r| r.name))
-        .unwrap_or_else(|| fallback_user.to_owned());
-    let has_password = snap
+        .unwrap_or_default();
+    let shadow_rows = snap
         .read_file(SHADOW_PATH)
         .ok()
         .and_then(|bytes| String::from_utf8(bytes).ok())
         .and_then(|text| parse_shadow(&text).ok())
-        .and_then(|rows| rows.into_iter().find(|s| s.name == username))
-        .is_some_and(|shadow| !shadow.locked && !shadow.password_hash.is_empty());
-    Ok((username, uid, has_password))
+        .unwrap_or_default();
+    let has_pw_for = |name: &str| {
+        shadow_rows
+            .iter()
+            .find(|s| s.name == name)
+            .is_some_and(|shadow| !shadow.locked && !shadow.password_hash.is_empty())
+    };
+    let username = passwd_rows
+        .iter()
+        .find(|r| r.uid == uid)
+        .map(|r| r.name.clone())
+        .unwrap_or_else(|| fallback_user.to_owned());
+    let has_password = has_pw_for(&username);
+    let mut accounts: Vec<LocalLoginAccount> = passwd_rows
+        .iter()
+        .filter(|r| is_login_eligible(r))
+        .map(|r| LocalLoginAccount {
+            username: r.name.clone(),
+            uid: r.uid,
+            home: r.home.clone(),
+            has_password: has_pw_for(&r.name),
+        })
+        .collect();
+    accounts.sort_by_key(|a| (a.uid != uid, a.uid));
+    Ok((username, uid, has_password, accounts))
 }
 
 /// Verify an in-session lock-screen unlock attempt for `(uid, fallback_user)`.
@@ -1180,6 +1218,92 @@ pub(crate) async fn local_unlock_verify_vfs(
         .authenticate(&snap, &username, password)
         .map(|_| ())
         .map_err(|e| e.errno)
+}
+
+/// Authenticate and switch the desktop session's active local OS account (`st.account`) against
+/// local `/etc/passwd`, `/etc/group`, and `/etc/shadow` with zero network RPCs.
+async fn local_switch_desktop_user_on<H: LocalAccountHost>(
+    host: &H,
+    vfs: &Vfs,
+    username: &str,
+    password: &str,
+) -> Result<LocalAccount, Error> {
+    let _guard = host.account_lock().acquire().await;
+    let snap = VfsSnapshotAccountFs::load(vfs, &[]).await?;
+    let raw_pw = snap.read_file(PASSWD_PATH)?;
+    let raw_gr = snap.read_file(GROUP_PATH)?;
+    let raw_sh = snap.read_file(SHADOW_PATH)?;
+    let passwd = parse_passwd(std::str::from_utf8(&raw_pw).map_err(|_| Error::from(Errno::EINVAL))?)?;
+    let groups = parse_group(std::str::from_utf8(&raw_gr).map_err(|_| Error::from(Errno::EINVAL))?)?;
+    let shadows =
+        parse_shadow(std::str::from_utf8(&raw_sh).map_err(|_| Error::from(Errno::EINVAL))?)?;
+
+    let target_rec = passwd
+        .iter()
+        .find(|u| u.name == username)
+        .ok_or_else(|| Error::because(Errno::ENOENT, format!("No such local account '{username}'.")))?;
+    if !is_login_eligible(target_rec) {
+        return Err(Error::because(
+            Errno::EACCES,
+            format!("Account '{username}' does not allow interactive login."),
+        ));
+    }
+
+    let cur_uid = host.state().borrow().account.uid;
+    let shadow = shadows.iter().find(|s| s.name == username);
+    let has_password = shadow.is_some_and(|s| !s.locked && !s.password_hash.is_empty());
+
+    if target_rec.uid == cur_uid {
+        if has_password {
+            LocalAccountStore::new()
+                .authenticate(&snap, username, password)
+                .map_err(|_| Error::because(Errno::EACCES, "Incorrect password. Please try again."))?;
+        }
+    } else {
+        if !has_password {
+            return Err(Error::because(
+                Errno::EACCES,
+                format!(
+                    "Account '{username}' has no local password set. Run 'sudo passwd {username}' in Terminal first."
+                ),
+            ));
+        }
+        LocalAccountStore::new()
+            .authenticate(&snap, username, password)
+            .map_err(|_| Error::because(Errno::EACCES, "Incorrect password. Please try again."))?;
+    }
+
+    let (_, gid_vec, _) = identity_for_passwd(target_rec, &groups);
+    let target_group = groups
+        .iter()
+        .find(|g| g.gid == target_rec.gid)
+        .map(|g| g.name.clone())
+        .unwrap_or_else(|| target_rec.gid.to_string());
+    let acc = LocalAccount {
+        uid: target_rec.uid,
+        gid: target_rec.gid,
+        groups: gid_vec,
+        user: target_rec.name.clone(),
+        group: target_group,
+        home: target_rec.home.clone(),
+        shell: target_rec.shell.clone(),
+        signed_in: true,
+    };
+    if target_rec.uid != cur_uid {
+        host.apply_account_update_host(acc.clone());
+    }
+    Ok(acc)
+}
+
+impl Kernel {
+    pub(crate) async fn local_switch_desktop_user(
+        &self,
+        vfs: &Vfs,
+        username: &str,
+        password: &str,
+    ) -> Result<LocalAccount, Error> {
+        local_switch_desktop_user_on(self, vfs, username, password).await
+    }
 }
 
 async fn check_local_sudo_for_sid_on<H: LocalAccountHost>(
@@ -4049,10 +4173,12 @@ mod tests {
 
             // 1. Default `/etc/shadow` has `user:!:` (locked / no password configured):
             //    lock status reports `has_password == false`, and empty password unlocks.
-            let (user, uid, has_pw) = local_lock_status_vfs(&vfs, 1000, "user").await.unwrap();
+            let (user, uid, has_pw, accounts) = local_lock_status_vfs(&vfs, 1000, "user").await.unwrap();
             assert_eq!(user, "user");
             assert_eq!(uid, 1000);
             assert!(!has_pw);
+            assert_eq!(accounts.first().map(|a| a.username.as_str()), Some("user"));
+            assert!(accounts.iter().any(|a| a.username == "root" && !a.has_password));
             local_unlock_verify_vfs(&vfs, 1000, "user", "").await.unwrap();
 
             // 2. Set a real PBKDF2 password for `user` via `Call::Passwd` (as root / sudo).
@@ -4074,10 +4200,11 @@ mod tests {
 
             // 3. Lock status now reports `has_password == true`; empty or wrong password MUST fail
             //    with `EACCES`, while the correct password unlocks cleanly!
-            let (user2, uid2, has_pw2) = local_lock_status_vfs(&vfs, 1000, "user").await.unwrap();
+            let (user2, uid2, has_pw2, accounts2) = local_lock_status_vfs(&vfs, 1000, "user").await.unwrap();
             assert_eq!(user2, "user");
             assert_eq!(uid2, 1000);
             assert!(has_pw2);
+            assert!(accounts2.iter().any(|a| a.username == "user" && a.has_password));
             assert_eq!(
                 local_unlock_verify_vfs(&vfs, 1000, "user", "")
                     .await
@@ -4093,6 +4220,48 @@ mod tests {
             local_unlock_verify_vfs(&vfs, 1000, "user", "correct-horse-battery")
                 .await
                 .unwrap();
+
+            // 4. Desktop account switching (`local_switch_desktop_user_on`):
+            //    - Rejects switching to locked `root` with an actionable hint.
+            let root_err = local_switch_desktop_user_on(&kernel, &vfs, "root", "")
+                .await
+                .unwrap_err();
+            assert_eq!(root_err.errno, Errno::EACCES);
+            assert!(root_err.to_string().contains("sudo passwd root"));
+
+            //    - Create `alice` with a password; verify wrong password fails and valid password switches host account!
+            let root_pid = spawn_proc(&kernel, Identity::root(), 1);
+            kernel
+                .eval_local_account_call(
+                    &vfs,
+                    root_pid,
+                    None,
+                    false,
+                    Call::Useradd {
+                        name: "alice".into(),
+                        create_home: true,
+                        home: None,
+                        group: None,
+                        groups: None,
+                        password: Some("alice-desktop-secret-99".into()),
+                        short_password: false,
+                    },
+                )
+                .await
+                .unwrap();
+            let (_, _, _, accounts3) = local_lock_status_vfs(&vfs, 1000, "user").await.unwrap();
+            assert!(accounts3.iter().any(|a| a.username == "alice" && a.has_password));
+
+            let bad_pw = local_switch_desktop_user_on(&kernel, &vfs, "alice", "wrong")
+                .await
+                .unwrap_err();
+            assert_eq!(bad_pw.errno, Errno::EACCES);
+
+            let switched = local_switch_desktop_user_on(&kernel, &vfs, "alice", "alice-desktop-secret-99")
+                .await
+                .unwrap();
+            assert_eq!(switched.user, "alice");
+            assert_eq!(kernel.state.borrow().account.user, "alice");
         });
     }
 }

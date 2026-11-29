@@ -8,6 +8,9 @@
   let seq = 0;
   const chunks = new Map();
   let state = null;
+  let noticeTimer = null;
+  let lastNoticeText = '';
+  let lastErrorText = '';
 
   function send(msg) {
     const raw = JSON.stringify(msg);
@@ -83,22 +86,42 @@
       pane.hidden = pane.dataset.view !== section;
     }
 
+    const errToast = root.querySelector('[data-error-toast]');
     const errEl = root.querySelector('[data-error]');
-    if (state.error) {
-      errEl.textContent = state.error;
-      errEl.hidden = false;
+    const nextErr = state.error ? String(state.error) : '';
+    if (nextErr) {
+      if (nextErr !== lastErrorText) {
+        lastErrorText = nextErr;
+        errEl.textContent = nextErr;
+        if (errToast) errToast.hidden = false;
+      }
     } else {
+      lastErrorText = '';
       errEl.textContent = '';
-      errEl.hidden = true;
+      if (errToast) errToast.hidden = true;
     }
 
+    const noticeToast = root.querySelector('[data-notice-toast]');
     const noticeEl = root.querySelector('[data-notice]');
-    if (state.notice) {
-      noticeEl.textContent = state.notice;
-      noticeEl.hidden = false;
+    const nextNotice = state.notice ? String(state.notice) : '';
+    if (nextNotice) {
+      if (nextNotice !== lastNoticeText) {
+        lastNoticeText = nextNotice;
+        noticeEl.textContent = nextNotice;
+        if (noticeToast) noticeToast.hidden = false;
+        if (noticeTimer) clearTimeout(noticeTimer);
+        noticeTimer = setTimeout(() => {
+          if (noticeToast) noticeToast.hidden = true;
+        }, 4200);
+      }
     } else {
+      lastNoticeText = '';
       noticeEl.textContent = '';
-      noticeEl.hidden = true;
+      if (noticeToast) noticeToast.hidden = true;
+      if (noticeTimer) {
+        clearTimeout(noticeTimer);
+        noticeTimer = null;
+      }
     }
 
     const local = state.local || {};
@@ -232,6 +255,19 @@
   }
 
   root.addEventListener('click', e => {
+    const closeBtn = e.target.closest('[data-toast-close]');
+    if (closeBtn) {
+      const which = closeBtn.dataset.toastClose;
+      if (which === 'error') {
+        const el = root.querySelector('[data-error-toast]');
+        if (el) el.hidden = true;
+      } else if (which === 'notice') {
+        const el = root.querySelector('[data-notice-toast]');
+        if (el) el.hidden = true;
+        if (noticeTimer) { clearTimeout(noticeTimer); noticeTimer = null; }
+      }
+      return;
+    }
     const tab = e.target.closest('.settings-nav [role="tab"]');
     if (tab && tab.dataset.section) {
       send({ t: 'select_section', section: tab.dataset.section });
@@ -319,8 +355,43 @@
     if (msg.t === 'snapshot') {
       state = msg;
       render();
+    } else if (msg.t === 'paste' && typeof msg.text === 'string' && msg.text) {
+      const el = document.activeElement;
+      if ((el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) && !el.disabled && !el.readOnly) {
+        const clean = el instanceof HTMLInputElement ? msg.text.replace(/[\r\n]+/g, '') : msg.text;
+        const start = el.selectionStart ?? el.value.length;
+        const end = el.selectionEnd ?? el.value.length;
+        const insert = el.maxLength > 0
+          ? clean.slice(0, Math.max(0, el.maxLength - (el.value.length - (end - start))))
+          : clean;
+        el.setRangeText(insert, start, end, 'end');
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      }
     }
   }
+
+  document.addEventListener('keydown', e => {
+    if (e.isComposing || e.keyCode === 229 || e.altKey || !(e.metaKey || e.ctrlKey)) return;
+    const k = e.key.toLowerCase();
+    if (k !== 'c' && k !== 'x') return;
+    const el = document.activeElement;
+    let text = '';
+    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+      if (el.type === 'password') return;
+      const start = el.selectionStart ?? 0;
+      const end = el.selectionEnd ?? 0;
+      if (end > start) {
+        text = el.value.slice(start, end);
+        if (k === 'x' && !el.disabled && !el.readOnly) {
+          el.setRangeText('', start, end, 'start');
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+      }
+    } else if (k === 'c') {
+      text = window.getSelection()?.toString() || '';
+    }
+    if (text) send({ t: 'copy_text', text });
+  });
 
   if (window.gui) {
     window.gui.onmessage = text => {

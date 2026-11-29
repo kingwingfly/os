@@ -22,8 +22,8 @@ extern "C" {
     fn bridge_start_greeter() -> js_sys::Promise;
     #[wasm_bindgen(js_namespace = osDesktop, js_name = stopGreeter)]
     pub fn bridge_stop_greeter(password: &str) -> js_sys::Promise;
-    #[wasm_bindgen(js_namespace = osDesktop, js_name = openTerminalTab)]
-    fn bridge_open_terminal_tab(argv: &JsValue, cwd: &str) -> js_sys::Promise;
+    #[wasm_bindgen(js_namespace = osDesktop, js_name = switchLocalUser)]
+    pub fn bridge_switch_local_user(username: &str, password: &str) -> js_sys::Promise;
     #[wasm_bindgen(js_namespace = osDesktop, js_name = openSettings)]
     fn bridge_open_settings(section: &str) -> js_sys::Promise;
 }
@@ -96,6 +96,7 @@ pub struct Desktop {
     pub focused: RwSignal<Option<&'static str>>,
     pub graphical_ended: RwSignal<bool>,
     pub greeter_modal: RwSignal<bool>,
+    pub greeter_switch_mode: RwSignal<bool>,
     pub restarting: RwSignal<bool>,
     pub loading_label: RwSignal<Option<String>>,
     pub launching_apps: RwSignal<Vec<String>>,
@@ -121,11 +122,6 @@ fn static_app_id(id: &str) -> Option<&'static str> {
     }
 }
 
-pub fn open_terminal_tab(argv: &[String], cwd: &str) {
-    let js_argv = serde_wasm_bindgen::to_value(argv).unwrap_or(JsValue::NULL);
-    let _ = bridge_open_terminal_tab(&js_argv, cwd);
-}
-
 pub fn open_settings(section: &str) {
     let _ = bridge_open_settings(section);
 }
@@ -137,6 +133,7 @@ impl Desktop {
             focused: RwSignal::new(Some("terminal")),
             graphical_ended: RwSignal::new(false),
             greeter_modal: RwSignal::new(false),
+            greeter_switch_mode: RwSignal::new(false),
             restarting: RwSignal::new(false),
             loading_label: RwSignal::new(None),
             launching_apps: RwSignal::new(Vec::new()),
@@ -190,6 +187,17 @@ impl Desktop {
     }
 
     pub fn lock_screen(self) {
+        self.greeter_switch_mode.set(false);
+        if self.greeter_modal.get_untracked() {
+            return;
+        }
+        spawn_local(async move {
+            let _ = JsFuture::from(bridge_start_greeter()).await;
+        });
+    }
+
+    pub fn open_account_switcher(self) {
+        self.greeter_switch_mode.set(true);
         if self.greeter_modal.get_untracked() {
             return;
         }
@@ -199,6 +207,7 @@ impl Desktop {
     }
 
     pub fn dismiss_greeter(self) {
+        self.greeter_switch_mode.set(false);
         self.greeter_modal.set(false);
     }
 }
@@ -236,6 +245,9 @@ pub fn run(desktop: Desktop) {
     on_graphical_ended.forget();
 
     let on_greeter_modal = Closure::<dyn FnMut(bool)>::new(move |active: bool| {
+        if !active {
+            desktop.greeter_switch_mode.set(false);
+        }
         desktop.greeter_modal.set(active);
     });
     let _ = js_sys::Reflect::set(

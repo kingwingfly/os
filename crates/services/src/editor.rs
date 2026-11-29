@@ -57,6 +57,9 @@ pub enum EditorUiMsg {
     RestoreDraft {},
     DiscardDraft {},
     ReloadFromDisk {},
+    CopyText {
+        text: String,
+    },
 }
 
 /// Messages sent from `/usr/bin/editor` to the sealed Editor Document iframe.
@@ -102,6 +105,9 @@ pub enum EditorHostMsg {
         conflict: Option<ConflictKind>,
     },
     Focus {},
+    Paste {
+        text: String,
+    },
 }
 
 /// Persisted recovery draft record (Contract v2 §2.12 versioned JSON).

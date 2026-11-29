@@ -10,22 +10,30 @@ use abi::mount_ctl::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Normalized tab name inside the Mounts GUI.
+/// Normalized tab name inside the Mounts GUI (3-tab design: Mounts, Add / Connect, Sharing).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MountsTab {
     Mounted,
     Add,
-    Connect,
     Publish,
 }
 
 impl MountsTab {
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "add" => Self::Add,
-            "connect" => Self::Connect,
+            "add" | "connect" => Self::Add,
             "publish" | "sharing" => Self::Publish,
             _ => Self::Mounted,
+        }
+    }
+
+    /// Parse optional `add_mode` hint when opening `Add / Connect` (`"connect"` selects `"share"`).
+    pub fn add_mode_hint(raw: &str) -> Option<&'static str> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "connect" | "share" => Some("share"),
+            "storage" | "opfs" => Some("storage"),
+            "host" => Some("host"),
+            _ => None,
         }
     }
 
@@ -33,7 +41,6 @@ impl MountsTab {
         match self {
             Self::Mounted => "mounted",
             Self::Add => "add",
-            Self::Connect => "connect",
             Self::Publish => "publish",
         }
     }
@@ -54,6 +61,10 @@ pub enum MountsUiMsg {
     OpenInFiles {
         target: String,
     },
+    Remount {
+        target: String,
+        writable: bool,
+    },
     Unmount {
         target: String,
         #[serde(default)]
@@ -72,6 +83,8 @@ pub enum MountsUiMsg {
         name: String,
         writable: bool,
         execute: bool,
+        #[serde(default)]
+        allow_other: bool,
     },
     RenewAndMount {
         source_id: String,
@@ -79,6 +92,8 @@ pub enum MountsUiMsg {
         name: String,
         writable: bool,
         execute: bool,
+        #[serde(default)]
+        allow_other: bool,
     },
     PickHostFolder {
         name: String,
@@ -86,12 +101,16 @@ pub enum MountsUiMsg {
         execute: bool,
         cloud: bool,
         save: bool,
+        #[serde(default)]
+        allow_other: bool,
     },
     MountOpfs {
         name: String,
         writable: bool,
         execute: bool,
         cloud: bool,
+        #[serde(default)]
+        allow_other: bool,
     },
     MountHelper {
         name: String,
@@ -100,6 +119,8 @@ pub enum MountsUiMsg {
         writable: bool,
         execute: bool,
         cloud: bool,
+        #[serde(default)]
+        allow_other: bool,
     },
     ConnectShare {
         name: String,
@@ -107,6 +128,8 @@ pub enum MountsUiMsg {
         password: String,
         writable: bool,
         execute: bool,
+        #[serde(default)]
+        allow_other: bool,
     },
     PublishExport {
         source: String,
@@ -122,6 +145,9 @@ pub enum MountsUiMsg {
     },
     CopyAddress {
         address: String,
+    },
+    CopyText {
+        text: String,
     },
 }
 
@@ -164,6 +190,10 @@ pub struct AttachmentRow {
     pub user_mount: bool,
     pub can_unmount: bool,
     pub is_private_ext: bool,
+    pub read_only: bool,
+    pub noexec: bool,
+    pub allow_other: bool,
+    pub can_remount_rw: bool,
     pub mode_str: String,
     pub busy_summary: String,
     pub can_activate_package: bool,
@@ -202,21 +232,36 @@ pub struct ExportRow {
     pub password_protected: bool,
     pub expires_at: u64,
     pub active_clients: u32,
+    #[serde(default)]
+    pub transports: Vec<String>,
 }
 
 /// Full Mounts UI snapshot payload (boxed inside `MountsHostMsg::Snapshot` to keep the enum small).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MountsSnapshot {
     pub tab: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub add_mode: String,
     pub uid: u32,
     pub selected: Option<String>,
     pub helper_mode: bool,
     pub helper_reason: String,
     pub origin: String,
     pub relay_ready: bool,
+    pub user_allow_other: bool,
     pub submitting: bool,
     pub ready_for_consent: bool,
     pub notice: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub notice_kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub notice_detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice_target: Option<String>,
+    #[serde(default)]
+    pub notice_seq: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clear_fields: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -233,8 +278,18 @@ pub struct MountsSnapshot {
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum MountsHostMsg {
     Snapshot(Box<MountsSnapshot>),
-    Notice { text: String, submitting: bool },
+    Notice {
+        text: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        kind: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        detail: String,
+        #[serde(default)]
+        seq: u64,
+        submitting: bool,
+    },
     Focus {},
+    Paste { text: String },
 }
 
 /// Pending mount attachment waiting for a host `MountConsent` outcome.
@@ -244,6 +299,7 @@ pub struct PendingConsentAttach {
     pub name: String,
     pub writable: bool,
     pub execute: bool,
+    pub allow_other: bool,
     pub clear_field: Option<&'static str>,
 }
 
@@ -256,6 +312,7 @@ pub enum ConsentFollowUp {
         fstype: String,
         target: String,
         flags: u64,
+        allow_other: bool,
     },
 }
 
@@ -385,14 +442,21 @@ fn source_state_str(state: &SourceState) -> &'static str {
 pub struct MountsCore {
     pub uid: u32,
     pub tab: MountsTab,
+    pub add_mode: String,
     pub selected: Option<String>,
     pub helper_mode: bool,
     pub helper_reason: String,
     pub origin: String,
     pub relay_ready: bool,
+    pub user_allow_other: bool,
     pub capabilities_loaded: bool,
     pub submitting: bool,
     pub notice: String,
+    pub notice_kind: String,
+    pub notice_detail: String,
+    pub notice_action: Option<String>,
+    pub notice_target: Option<String>,
+    pub notice_seq: u64,
     pub pending_attach: Option<PendingConsentAttach>,
     pub pending_clear_fields: Vec<String>,
     pub pending_reset_forms: bool,
@@ -407,6 +471,7 @@ impl MountsCore {
         Self {
             uid,
             tab: initial_tab,
+            add_mode: String::new(),
             selected: None,
             helper_mode: false,
             helper_reason:
@@ -414,9 +479,15 @@ impl MountsCore {
                     .into(),
             origin: String::new(),
             relay_ready: false,
+            user_allow_other: uid == 0,
             capabilities_loaded: false,
             submitting: false,
             notice: String::new(),
+            notice_kind: String::new(),
+            notice_detail: String::new(),
+            notice_action: None,
+            notice_target: None,
+            notice_seq: 0,
             pending_attach: None,
             pending_clear_fields: Vec::new(),
             pending_reset_forms: false,
@@ -427,9 +498,51 @@ impl MountsCore {
         }
     }
 
+    pub fn set_notice(
+        &mut self,
+        kind: &str,
+        text: impl Into<String>,
+        detail: impl Into<String>,
+    ) {
+        self.notice = text.into();
+        self.notice_kind = kind.to_owned();
+        self.notice_detail = detail.into();
+        self.notice_action = None;
+        self.notice_target = None;
+        if !self.notice.is_empty() {
+            self.notice_seq = self.notice_seq.wrapping_add(1);
+        }
+    }
+
+    pub fn set_busy_notice(&mut self, target: impl Into<String>, detail: impl Into<String>) {
+        let target = target.into();
+        self.notice = format!("Cannot unmount {target}: target is busy");
+        self.notice_kind = "warn".into();
+        self.notice_detail = detail.into();
+        self.notice_action = Some("lazy_unmount".into());
+        self.notice_target = Some(target);
+        self.notice_seq = self.notice_seq.wrapping_add(1);
+    }
+
+    pub fn clear_notice(&mut self) {
+        self.notice.clear();
+        self.notice_kind.clear();
+        self.notice_detail.clear();
+        self.notice_action = None;
+        self.notice_target = None;
+    }
+
     pub fn set_tab(&mut self, tab: MountsTab) {
         self.tab = tab;
-        self.notice.clear();
+        self.clear_notice();
+    }
+
+    pub fn select_tab_raw(&mut self, raw: &str) {
+        self.tab = MountsTab::parse(raw);
+        if let Some(mode) = MountsTab::add_mode_hint(raw) {
+            self.add_mode = mode.to_owned();
+        }
+        self.clear_notice();
     }
 
     pub fn select_mount(&mut self, target: Option<String>) {
@@ -440,7 +553,7 @@ impl MountsCore {
     pub fn reset_for_session_change(&mut self) {
         self.selected = None;
         self.pending_reset_forms = true;
-        self.notice = "Session changed. Refresh to view its mounts.".into();
+        self.set_notice("warn", "Session changed. Refresh to view its mounts.", "");
     }
 
     /// Update the live snapshot from `mountd`'s `ListAll` reply + VFS stat/manifest probes.
@@ -456,6 +569,10 @@ impl MountsCore {
         let attached_source_ids: Vec<&str> = attachments
             .iter()
             .filter_map(|a| a.source_id.as_deref())
+            .collect();
+        let source_writable: BTreeMap<String, bool> = sources
+            .iter()
+            .map(|s| (s.id.clone(), s.writable))
             .collect();
 
         self.sources = sources
@@ -498,6 +615,7 @@ impl MountsCore {
                 password_protected: e.password_protected,
                 expires_at: e.expires_at,
                 active_clients: e.active_clients,
+                transports: e.transports,
             })
             .collect();
 
@@ -506,6 +624,17 @@ impl MountsCore {
             .map(|a| {
                 let is_private_ext = a.target.starts_with("/opt/private/");
                 let can_unmount = a.owner_uid == Some(self.uid) || self.uid == 0;
+                let allow_other = a.options.iter().any(|o| o == "allow_other");
+                let grant_writable = a
+                    .source_id
+                    .as_ref()
+                    .and_then(|id| source_writable.get(id).copied())
+                    .unwrap_or(!a.read_only);
+                let can_remount_rw = can_unmount
+                    && a.user_mount
+                    && !is_private_ext
+                    && a.health == "connected"
+                    && (grant_writable || !a.read_only);
                 let mode_str = modes
                     .get(&a.target)
                     .map(|m| format_mode(*m))
@@ -531,6 +660,10 @@ impl MountsCore {
                     user_mount: a.user_mount,
                     can_unmount,
                     is_private_ext,
+                    read_only: a.read_only,
+                    noexec: a.noexec,
+                    allow_other,
+                    can_remount_rw,
                     mode_str,
                     busy_summary,
                     can_activate_package,
@@ -562,7 +695,7 @@ impl MountsCore {
         // Validate mount target before prompting the host.
         mount_target_path(&attach.fstype, &attach.name).map_err(str::to_owned)?;
         self.submitting = true;
-        self.notice.clear();
+        self.clear_notice();
         self.pending_attach = Some(attach);
         Ok(action)
     }
@@ -614,10 +747,11 @@ impl MountsCore {
                         fstype: pending.fstype,
                         target,
                         flags: mount_flags_for(pending.writable, pending.execute),
+                        allow_other: pending.allow_other,
                     },
                     Err(msg) => {
                         self.submitting = false;
-                        self.notice = msg.to_owned();
+                        self.set_notice("error", msg, "");
                         ConsentFollowUp::None
                     }
                 }
@@ -626,7 +760,7 @@ impl MountsCore {
                 let was_mutating = self.pending_attach.take().is_some();
                 self.submitting = false;
                 if was_mutating {
-                    self.notice = "Cancelled.".into();
+                    self.set_notice("info", "Cancelled.", "");
                 }
                 ConsentFollowUp::None
             }
@@ -642,21 +776,23 @@ impl MountsCore {
                 } else {
                     detail.clone()
                 };
-                self.notice = if detail.is_empty() {
+                let msg = if detail.is_empty() {
                     self.helper_reason.clone()
                 } else {
                     detail
                 };
+                self.set_notice("warn", msg, "");
                 ConsentFollowUp::None
             }
             MountConsentOutcome::Error { errno, detail } => {
                 self.pending_attach = None;
                 self.submitting = false;
-                self.notice = if detail.is_empty() {
+                let msg = if detail.is_empty() {
                     errno.text().to_owned()
                 } else {
                     detail
                 };
+                self.set_notice("error", msg, "");
                 ConsentFollowUp::None
             }
         }
@@ -666,17 +802,25 @@ impl MountsCore {
     pub fn snapshot_msg(&mut self) -> MountsHostMsg {
         let clear_fields = std::mem::take(&mut self.pending_clear_fields);
         let reset_forms = std::mem::take(&mut self.pending_reset_forms);
+        let add_mode = std::mem::take(&mut self.add_mode);
         MountsHostMsg::Snapshot(Box::new(MountsSnapshot {
             tab: self.tab.as_str().to_owned(),
+            add_mode,
             uid: self.uid,
             selected: self.selected.clone(),
             helper_mode: self.helper_mode,
             helper_reason: self.helper_reason.clone(),
             origin: self.origin.clone(),
             relay_ready: self.relay_ready,
+            user_allow_other: self.user_allow_other,
             submitting: self.submitting,
             ready_for_consent: self.capabilities_loaded,
             notice: self.notice.clone(),
+            notice_kind: self.notice_kind.clone(),
+            notice_detail: self.notice_detail.clone(),
+            notice_action: self.notice_action.clone(),
+            notice_target: self.notice_target.clone(),
+            notice_seq: self.notice_seq,
             clear_fields,
             reset_forms,
             attachments: self.attachments.clone(),
@@ -803,6 +947,7 @@ mod tests {
         assert_eq!(core.attachments[1].busy_summary, "pid 42 osh [cwd, fd]");
         assert!(core.attachments[1].can_activate_package);
         assert!(core.attachments[1].can_unmount);
+        assert!(core.attachments[1].can_remount_rw);
         assert!(!core.attachments[0].can_unmount);
         assert!(!core.sources[0].can_mount); // already attached
         assert!(core.sources[1].can_renew);
@@ -838,6 +983,7 @@ mod tests {
                     name: "project".into(),
                     writable: true,
                     execute: true,
+                    allow_other: false,
                     clear_field: None,
                 },
             )
@@ -891,6 +1037,7 @@ mod tests {
                     name: "work".into(),
                     writable: true,
                     execute: false,
+                    allow_other: true,
                     clear_field: Some("token"),
                 },
             )
@@ -907,6 +1054,7 @@ mod tests {
                 fstype: "helperfs".into(),
                 target: "/mnt/local/work".into(),
                 flags: abi::mount_flags::MS_NOEXEC,
+                allow_other: true,
             }
         );
         let snap = core.snapshot_msg();
@@ -989,5 +1137,7 @@ mod tests {
         );
         assert!(export_source_path("/mnt/local/project", "../etc").is_err());
         assert_eq!(MountsTab::parse("sharing"), MountsTab::Publish);
+        assert_eq!(MountsTab::parse("connect"), MountsTab::Add);
+        assert_eq!(MountsTab::add_mode_hint("connect"), Some("share"));
     }
 }

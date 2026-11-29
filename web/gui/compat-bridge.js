@@ -815,9 +815,8 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
       }
       if (action.action === 'switch_local_user') {
         try {
-          const { local } = await gatherAccountPortalState();
-          void api.openTerminalTab(['/usr/bin/su'], local.home);
-          await sendOutcome({ status: 'action_done', notice: 'Opened local user switch prompt in Terminal.' });
+          window.dispatchEvent(new CustomEvent('os:switch-account'));
+          await sendOutcome({ status: 'action_done', notice: null });
         } catch (err) {
           await sendOutcome({ status: 'error', errno: normalizeErrno(err?.errno), detail: String(err?.message ?? err) });
         }
@@ -1258,7 +1257,13 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
       const dz = $('dropzone');
       if (dz) dz.hidden = true;
       if (isTerminalDropTarget(e.target)) return;
-      const files = [...(e.dataTransfer?.files || [])];
+      const items = [...(e.dataTransfer?.items || [])];
+      const files = items.length
+        ? items
+            .filter(item => item.kind === 'file' && !item.webkitGetAsEntry?.()?.isDirectory)
+            .map(item => item.getAsFile())
+            .filter(Boolean)
+        : [...(e.dataTransfer?.files || [])];
       if (!files.length || !desktopActive || !port) return;
       const filesSurfaceId = nativeAppToSurface.get('files');
       if (filesSurfaceId == null) return;
@@ -1301,6 +1306,10 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
       refreshSettings();
       void loadUserSettingsFromDisk();
     });
+    window.addEventListener('os:cloud-changed', () => {
+      refreshMounts(false);
+      refreshSettings();
+    });
   }
 
   async function bootDesktopSession(restart) {
@@ -1341,21 +1350,25 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
       await layoutReady;
       if (epoch !== sessionEpoch || !desktopActive) return res;
 
-      // Spawn ordinary `/usr/bin/files` and `/usr/bin/terminal` GUI processes.
+      // Spawn ordinary `/usr/bin/files` and `/usr/bin/terminal` GUI processes concurrently.
       // Default initial boot focus to `terminal` (or `preview` if `?speaker=` popup).
       const speakerDeck = new URLSearchParams(location.search).get('speaker');
       preferredBootFocusApp ??= speakerDeck ? 'preview' : 'terminal';
       let savedFilesDir = null;
       try { savedFilesDir = sessionStorage.getItem(FILES_SAVED_KEY); } catch {}
       bootPendingApps.delete('files');
+      bootPendingApps.delete('terminal');
+      const initialLaunches = [];
       if (!nativeAppToSurface.has('files')) {
-        await launchFiles(savedFilesDir ? ['--dir', savedFilesDir] : []);
+        initialLaunches.push(launchFiles(savedFilesDir ? ['--dir', savedFilesDir] : []));
+      }
+      if (!nativeAppToSurface.has('terminal')) {
+        initialLaunches.push(launchTerminal());
+      }
+      if (initialLaunches.length) {
+        await Promise.all(initialLaunches);
       }
       if (epoch !== sessionEpoch || !desktopActive) return res;
-      bootPendingApps.delete('terminal');
-      if (!nativeAppToSurface.has('terminal')) {
-        await launchTerminal();
-      }
       if (speakerDeck) {
         document.title = 'Speaker view · ' + speakerDeck.split('/').pop();
         void openSpeaker(speakerDeck).catch(err => console.warn('speaker popup launch failed:', err));
@@ -1444,17 +1457,25 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
         kernelLoadingItems = Array.isArray(info?.items) ? info.items : [];
         emitLoadingState();
       });
+      port.on('cli-loading', info => {
+        const label = info?.active && typeof info?.label === 'string' ? info.label : '';
+        window.dispatchEvent(new CustomEvent('os:cli-loading', { detail: label }));
+      });
       port.on('gui-session-rebind', info => {
         if (!supported || !desktopActive) return;
         const uidChanged = Boolean(info?.uidChanged);
         const hadFiles = info?.hadFiles !== false;
+        const hadTerminal = Boolean(info?.hadTerminal);
         void (async () => {
           if (uidChanged) {
             try { sessionStorage.removeItem(FILES_SAVED_KEY); } catch {}
-            // `login_refresh` has already terminated the prior UID's `files` process, though
-            // compositor `unmap` may still be in flight; relaunch Files for the new UID iff
-            // Files was open before the switch (`unmap` only removes matching surface IDs).
-            if (hadFiles) await launchFiles([], null, { force: true });
+            window.dispatchEvent(new Event('os:login-changed'));
+            // `login_refresh` has already terminated the prior UID's `files` (and `terminal`
+            // on explicit desktop account switch); relaunch them under the new UID concurrently.
+            const launches = [];
+            if (hadFiles) launches.push(launchFiles([], null, { force: true }));
+            if (hadTerminal) launches.push(launchTerminal([], null, { force: true }));
+            if (launches.length) await Promise.all(launches);
           }
         })();
       });
@@ -1504,7 +1525,7 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
       return bootPromise;
     },
     async greeterStatus() {
-      if (!port) return { username: 'user', uid: 1000, has_password: false };
+      if (!port) return { username: 'user', uid: 1000, has_password: false, accounts: [] };
       return port.request('gui_greeter_status');
     },
     async startGreeter() {
@@ -1514,6 +1535,13 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
     async stopGreeter(password = '') {
       if (!port) return;
       return port.request('gui_greeter_stop', {
+        password: typeof password === 'string' ? password : '',
+      });
+    },
+    async switchLocalUser(username, password = '') {
+      if (!port) return;
+      return port.request('gui_greeter_switch_user', {
+        username: String(username ?? ''),
         password: typeof password === 'string' ? password : '',
       });
     },

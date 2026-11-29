@@ -712,6 +712,10 @@ pub struct MountSlot {
     locked_flags: Cell<u64>,
     /// `None` for system mounts; `Some(uid)` for user mounts (owner-only ceiling, contract §2.7).
     pub owner_uid: Option<u32>,
+    /// Linux FUSE-style `allow_other`: when `true` (root-gated via `/etc/fuse.conf`
+    /// `user_allow_other` or root mount), other local users in the same instance may access this
+    /// user mount subject to POSIX `chmod` / ACLs.
+    allow_other: Cell<bool>,
     pub detached: Cell<bool>,
     active_pins: Cell<usize>,
     writable_opens: Cell<usize>,
@@ -750,6 +754,7 @@ impl MountSlot {
             flags: Cell::new(flags),
             locked_flags: Cell::new(locked_flags),
             owner_uid,
+            allow_other: Cell::new(false),
             detached: Cell::new(false),
             active_pins: Cell::new(0),
             writable_opens: Cell::new(0),
@@ -834,8 +839,17 @@ impl MountSlot {
         self.writable_opens.set(self.writable_opens.get() - 1);
     }
 
+    pub fn allow_other(&self) -> bool {
+        self.allow_other.get()
+    }
+
+    pub fn set_allow_other(&self, allow: bool) {
+        self.allow_other.set(allow);
+    }
+
     pub fn check_owner(&self, cred: &Cred) -> Result<()> {
         if let Some(owner) = self.owner_uid
+            && !self.allow_other.get()
             && cred.identity.id != owner
         {
             return Err(Errno::EACCES);
@@ -993,6 +1007,10 @@ impl MountPin {
 
     pub fn owner_uid(&self) -> Option<u32> {
         self.0.owner_uid
+    }
+
+    pub fn allow_other(&self) -> bool {
+        self.0.allow_other()
     }
 
     pub fn is_detached(&self) -> bool {
