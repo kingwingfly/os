@@ -76,8 +76,13 @@ test('2. clickable top-left wordmark opens macOS-style System Menu and locks/unl
   const menu = page.getByRole('menu', { name: 'System Menu' });
   await expect(menu).toBeVisible();
   await expect(menu.getByRole('menuitem', { name: 'About This OS' })).toBeVisible();
+  await expect(menu.getByRole('menuitem', { name: 'System Settings…' })).toBeVisible();
   await expect(menu.getByRole('menuitem', { name: /Lock Screen/ })).toBeVisible();
+  await expect(menu.getByRole('menuitem', { name: 'Switch Local Account…' })).toBeVisible();
+  await expect(menu.getByRole('menuitem', { name: 'Cloud & Session Picker…' })).toBeVisible();
   await expect(menu.getByRole('menuitem', { name: 'Restart Graphical Session' })).toBeVisible();
+  // Simplified menu must NOT include app launchers.
+  await expect(menu.getByRole('menuitem', { name: /Mounts|Applications|Terminal Shell/ })).toHaveCount(0);
 
   // "About This OS" opens Settings.
   await menu.getByRole('menuitem', { name: 'About This OS' }).click();
@@ -177,4 +182,124 @@ test('3. lock screen verifies /etc/shadow password after passwd is set and rejec
   await pwInput.fill(secret);
   await pwInput.press('Enter');
   await expect(overlay).toBeHidden({ timeout: 15_000 });
+});
+
+test('4. Switch Local Account logs the desktop into another /etc/passwd user without opening su in Terminal', async ({ page }) => {
+  await page.goto('/');
+  await waitDesktopReady(page);
+
+  const secret = 'alice-pw';
+  // Both `useradd --force` and `passwd --short-password` (and vice versa) accept short passwords.
+  const addRes = await execCmd(page, ['/usr/bin/useradd', '-m', '--force', 'alice'], { sudo: true });
+  expect(addRes.status, addRes.stderr).toBe(0);
+  const pwRes = await execCmd(
+    page,
+    ['/usr/bin/passwd', '--short-password', 'alice'],
+    { sudo: true, stdin: `${secret}\n${secret}\n` },
+  );
+  expect(pwRes.status, pwRes.stderr).toBe(0);
+
+  // `ls /dev/fd`, `ls -l /dev/fd`, `ls -l /dev/fd/`, and `ls -la /proc/self/fd` succeed cleanly
+  // (no undefined identity.uid crash and no missing Stat fields for non-kfd descriptors).
+  const fdRes = await execCmd(page, [
+    '/usr/bin/sh',
+    '-c',
+    '(ls /dev/fd && ls -l /dev/fd && ls -l /dev/fd/ && ls -la /proc/self/fd) 2>&1',
+  ]);
+  expect(fdRes.status, fdRes.stdout).toBe(0);
+  expect(fdRes.stdout).not.toContain('Cannot read properties');
+  expect(fdRes.stdout).not.toContain('unknown io error');
+  expect(fdRes.stdout).toContain('/dev/fd -> /proc/self/fd');
+
+  // Open Switch Local Account directly from the top-left wordmark menu.
+  await page.locator('.topbar .wordmark-btn').click();
+  await page.getByRole('menu', { name: 'System Menu' }).getByRole('menuitem', { name: 'Switch Local Account…' }).click();
+
+  const overlay = page.locator('.greeter-modal-overlay');
+  await expect(overlay).toBeVisible({ timeout: 15_000 });
+  await expect(overlay.getByRole('heading', { name: 'Switch Local Account' })).toBeVisible();
+
+  const aliceRadio = overlay.getByRole('radio', { name: /alice/i });
+  await expect(aliceRadio).toBeVisible({ timeout: 10_000 });
+  await aliceRadio.click();
+
+  const pwInput = overlay.locator('#switch-password');
+  await expect(pwInput).toBeVisible();
+  await pwInput.fill(secret);
+  await overlay.getByRole('button', { name: 'Sign in as alice' }).click();
+
+  await expect(overlay).toBeHidden({ timeout: 15_000 });
+  await expect.poll(async () => (await page.evaluate(() => window.os.bootStatus()))?.account?.user, { timeout: 15_000 }).toBe('alice');
+
+  // File Explorer MUST relaunch with populated directory contents (never stuck blank!).
+  const files = page.locator('.surface[data-app-id="files"] iframe').contentFrame();
+  await expect(files.locator('.location')).toHaveValue('/', { timeout: 15_000 });
+  await expect(files.locator('.file').first()).toBeVisible({ timeout: 15_000 });
+
+  // Clicking `/dev/pts/ptmx` in File Explorer shows a clean notice instead of hanging Preview.
+  await files.locator('.location').fill('/dev/pts');
+  await files.locator('.location').press('Enter');
+  await expect(files.locator('.file').filter({ hasText: 'ptmx' }).first()).toBeVisible({ timeout: 10_000 });
+  await files.locator('.file').filter({ hasText: 'ptmx' }).first().click();
+  await expect(files.locator('.file-notice')).toContainText(/character device/i, { timeout: 10_000 });
+  await expect(page.locator('.surface[data-app-id="preview"]')).toHaveCount(0);
+
+  // Verify Control Center reflects the switched desktop local account.
+  await page.getByRole('button', { name: 'Control Center' }).click();
+  await expect(page.getByRole('dialog', { name: 'Control Center' })).toContainText('alice (uid');
+});
+
+test('5. standalone /shell.html cursor stays vertically aligned after 22 submitted lines', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto('/shell.html');
+  const input = page.getByLabel('Shell input', { exact: true });
+  const screen = page.locator('.terminal-screen');
+  await expect(input).toBeEnabled({ timeout: 30_000 });
+  await expect(screen).toContainText(/[#$]\s*$/, { timeout: 30_000 });
+
+  for (let i = 1; i <= 22; i++) {
+    await input.fill(`echo line-${i}`);
+    await input.press('Enter');
+    await expect(screen).toContainText(`line-${i}`, { timeout: 15_000 });
+  }
+  await expect(screen).toContainText(/[#$]\s*$/, { timeout: 15_000 });
+
+  const metrics = await page.evaluate(() => {
+    const pre = document.querySelector('.terminal-screen');
+    const cursor = document.querySelector('.terminal-cursor');
+    const form = document.querySelector('.console-surface .command-line');
+    if (!pre || !cursor || !form) return null;
+    const preRect = pre.getBoundingClientRect();
+    const curRect = cursor.getBoundingClientRect();
+    const formRect = form.getBoundingClientRect();
+    const lineH = parseFloat(getComputedStyle(pre).lineHeight);
+    // Find the last non-empty text node inside `.terminal-screen` to measure the real bottom prompt row.
+    const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
+    let lastNode = null;
+    while (walker.nextNode()) {
+      if (walker.currentNode.nodeValue && walker.currentNode.nodeValue.trim().length > 0) {
+        lastNode = walker.currentNode;
+      }
+    }
+    const range = document.createRange();
+    range.setStart(lastNode, lastNode.nodeValue.length - 1);
+    range.setEnd(lastNode, lastNode.nodeValue.length);
+    const lastCharRect = range.getBoundingClientRect();
+    return {
+      lineH,
+      preTop: preRect.top,
+      curTop: curRect.top,
+      curHeight: curRect.height,
+      formTop: formRect.top,
+      lastCharTop: lastCharRect.top,
+      lastCharBottom: lastCharRect.bottom,
+      curMid: (curRect.top + curRect.bottom) / 2,
+      lastCharMid: (lastCharRect.top + lastCharRect.bottom) / 2,
+    };
+  });
+
+  expect(metrics).not.toBeNull();
+  expect(Math.abs(metrics.curMid - metrics.lastCharMid)).toBeLessThanOrEqual(3);
+  expect(Math.abs(metrics.formTop - metrics.curTop)).toBeLessThanOrEqual(2);
+  expect(Math.abs(metrics.curHeight - metrics.lineH)).toBeLessThanOrEqual(1);
 });

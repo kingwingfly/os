@@ -22,23 +22,23 @@ async function signIn(request) {
 
 test.beforeEach(async ({ context }) => { await context.setExtraHTTPHeaders({ 'CF-Connecting-IP': 'targets-' + randomUUID() }); });
 
-test('greeter offers fixed session choices and guest desktop without booting an execution host', async ({ page }, testInfo) => {
+test('greeter offers fixed session choices and offline local desktop without booting an execution host', async ({ page }, testInfo) => {
   const hosts = []; page.on('request', request => { if (/client-kernel|executor-host|usr\/bin/.test(request.url())) hosts.push(request.url()); });
   await page.goto('/login.html?target=https://example.invalid');
   await expect(page.getByLabel('Desktop', { exact: true })).toBeChecked();
-  await expect(page.getByRole('button', { name: 'Continue as guest', exact: true })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Continue offline (local)', exact: true })).toBeEnabled();
   expect(hosts).toEqual([]);
   await page.screenshot({ path: testInfo.outputPath('greeter.png') });
-  await page.getByRole('button', { name: 'Continue as guest', exact: true }).click();
+  await page.getByRole('button', { name: 'Continue offline (local)', exact: true }).click();
   await expect(page).toHaveURL(/\/(?:index\.html)?$/); await expect(terminalSurface(page)).toBeVisible({ timeout: 25_000 });
   await expect(page.getByRole('link', { name: 'Start session', exact: true })).toHaveCount(0);
 });
 
 test('sign-in selects a real local shell with Cloud root authenticated and no credentials in the URL', async ({ page }, testInfo) => {
   await page.goto('/login.html?target=shell'); await expect(page.getByLabel('Shell', { exact: true })).toBeChecked();
-  await page.getByLabel('Username', { exact: true }).fill('root');
-  await page.getByLabel('Password', { exact: true }).fill(password);
-  await page.getByRole('button', { name: 'Sign in and start', exact: true }).click();
+  await page.getByLabel('Cloud username', { exact: true }).fill('root');
+  await page.getByLabel('Cloud password', { exact: true }).fill(password);
+  await page.getByRole('button', { name: 'Sign in to Cloud & start', exact: true }).click();
   await expect(page).toHaveURL(/\/shell(?:\.html)?$/); await expect(input(page)).toBeEnabled({ timeout: 30_000 });
   expect((await call(page.request, 'getcreds')).uid).toBe(0);
   await command(page, 'id -u; pwd', /\n1000\n\/home\/user\n/);
@@ -47,38 +47,80 @@ test('sign-in selects a real local shell with Cloud root authenticated and no cr
   await expect(status(page)).toContainText('Shell exited', { timeout: 15_000 });
 });
 
-test('failed sign-in stays on the greeter, clears the password and can retry', async ({ page }) => {
-  await page.goto('/login.html'); await page.getByLabel('Username', { exact: true }).fill('root');
-  await page.getByLabel('Password', { exact: true }).fill('incorrect-' + randomUUID());
-  await page.getByRole('button', { name: 'Sign in and start', exact: true }).click();
-  await expect(page.getByRole('alert')).not.toBeEmpty(); await expect(page.getByLabel('Password', { exact: true })).toHaveValue('');
+test('failed sign-in stays on the greeter, clears the password and can retry with custom Requested scopes activating devattach services', async ({ page }) => {
+  await page.goto('/login.html'); await page.getByLabel('Cloud username', { exact: true }).fill('root');
+  await page.getByLabel('Cloud password', { exact: true }).fill('incorrect-' + randomUUID());
+  await page.getByRole('button', { name: 'Sign in to Cloud & start', exact: true }).click();
+  await expect(page.getByRole('alert')).not.toBeEmpty(); await expect(page.getByLabel('Cloud password', { exact: true })).toHaveValue('');
   await expect(page).toHaveURL(/\/login(?:\.html)?$/); expect((await call(page.request, 'getcreds')).signed_in).toBe(false);
-  await page.getByLabel('Password', { exact: true }).fill(password);
-  await page.getByRole('button', { name: 'Sign in and start', exact: true }).click();
+
+  // Customize Requested scopes on /login.html: disable /dev/snd while keeping /mnt/cloud + archive/media/present.
+  await page.locator('.greeter-scopes > summary').click();
+  const sndCheck = page.locator('.greeter-scopes input[name="dev_snd"]');
+  await expect(sndCheck).toBeChecked();
+  await sndCheck.uncheck();
+
+  await page.getByLabel('Cloud password', { exact: true }).fill(password);
+  await page.getByRole('button', { name: 'Sign in to Cloud & start', exact: true }).click();
   await expect(terminalSurface(page)).toBeVisible({ timeout: 25_000 }); expect((await call(page.request, 'getcreds')).uid).toBe(0);
+  await expect.poll(async () => (await page.evaluate(() => window.os.cloudStatus()))?.signed_in, { timeout: 20_000 }).toBe(true);
+
+  const cloudSt = await page.evaluate(() => window.os.cloudStatus());
+  expect(cloudSt.scope.cloud_fs).toBe(true);
+  expect(cloudSt.scope.devices).toEqual(expect.arrayContaining(['archive', 'media', 'present']));
+  expect(cloudSt.scope.devices).not.toContain('snd');
+
+  // PID 1 MUST activate cloud.mount and devattach@* ONLY for granted devices (and keep unchecked devattach@snd inactive!).
+  await expect.poll(async () => {
+    const res = await page.evaluate(async () => {
+      const m = await window.os.exec([['/usr/bin/service', '--json', 'status', 'cloud.mount']]);
+      const a = await window.os.exec([['/usr/bin/service', '--json', 'status', 'devattach@archive.service']]);
+      const s = await window.os.exec([['/usr/bin/service', '--json', 'status', 'devattach@snd.service']]);
+      return {
+        cloudMount: JSON.parse(m.stdout).unit?.state,
+        archive: JSON.parse(a.stdout).unit?.state,
+        snd: JSON.parse(s.stdout).unit?.state,
+      };
+    });
+    return res;
+  }, { timeout: 20_000 }).toEqual({ cloudMount: 'active', archive: 'active', snd: 'inactive' });
+
+  // Signing out stops cloud.mount and devattach@archive cleanly.
+  await page.evaluate(() => window.os.cloudSignOut());
+  await expect.poll(async () => {
+    const res = await page.evaluate(async () => {
+      const m = await window.os.exec([['/usr/bin/service', '--json', 'status', 'cloud.mount']]);
+      const a = await window.os.exec([['/usr/bin/service', '--json', 'status', 'devattach@archive.service']]);
+      return {
+        cloudMount: JSON.parse(m.stdout).unit?.state,
+        archive: JSON.parse(a.stdout).unit?.state,
+      };
+    });
+    return res;
+  }, { timeout: 15_000 }).toEqual({ cloudMount: 'inactive', archive: 'inactive' });
 });
 
 test('continuing an authenticated account does not reauthenticate it', async ({ page }) => {
   await call(page.request, 'getcreds'); await signIn(page.request);
   const logins = []; page.on('request', request => { if (request.postData()?.includes('"login":')) logins.push(request.url()); });
-  await page.goto('/login.html'); await page.getByRole('button', { name: 'Continue as root', exact: true }).click();
+  await page.goto('/login.html'); await page.getByRole('button', { name: 'Continue with Cloud (root)', exact: true }).click();
   await expect(terminalSurface(page)).toBeVisible({ timeout: 25_000 }); expect(logins).toEqual([]);
 });
 
 test('a stale Continue choice cannot silently enter an account selected in another window', async ({ page }) => {
-  await page.goto('/login.html'); await expect(page.getByRole('button', { name: 'Continue as guest', exact: true })).toBeEnabled();
+  await page.goto('/login.html'); await expect(page.getByRole('button', { name: 'Continue offline (local)', exact: true })).toBeEnabled();
   await signIn(page.request);
-  await page.getByRole('button', { name: 'Continue as guest', exact: true }).click();
+  await page.getByRole('button', { name: 'Continue offline (local)', exact: true }).click();
   await expect(page.getByRole('alert')).toContainText('account changed'); await expect(page).toHaveURL(/\/login(?:\.html)?$/);
   await page.getByRole('button', { name: 'Refresh account', exact: true }).click();
-  await expect(page.getByRole('button', { name: 'Continue as root', exact: true })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Continue with Cloud (root)', exact: true })).toBeEnabled();
 });
 
 test('greeter logout signs out Cloud while existing and new local shells keep local user credentials', async ({ page, context }) => {
   await call(page.request, 'getcreds'); await signIn(page.request); await ready(page);
   await command(page, 'id -u', /\n1000\n/);
   const other = await context.newPage(); await other.goto('/login.html?target=shell');
-  await other.getByRole('button', { name: 'Sign out and continue as guest', exact: true }).click();
+  await other.getByRole('button', { name: 'Sign out of Cloud & continue offline', exact: true }).click();
   await expect(input(other)).toBeEnabled({ timeout: 30_000 });
   const guest = await call(other.request, 'getcreds'); expect(guest.signed_in).toBe(false);
   await command(other, 'id -u', /\n1000\n/);
@@ -157,9 +199,9 @@ test('the selected shell boots PID 1 and user-session once; the greeter does not
     if (/client-kernel|usr\/bin\/init/.test(req.url())) requests.push(req.url());
   });
   await page.goto('/login.html?target=shell');
-  await expect(page.getByRole('button', { name: 'Continue as guest', exact: true })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Continue offline (local)', exact: true })).toBeEnabled();
   expect(requests).toEqual([]);
-  await page.getByRole('button', { name: 'Continue as guest', exact: true }).click();
+  await page.getByRole('button', { name: 'Continue offline (local)', exact: true }).click();
   await expect(input(page)).toBeEnabled({ timeout: 30_000 });
   await kernel.ready();
   try {
@@ -190,13 +232,13 @@ test('the selected shell boots PID 1 and user-session once; the greeter does not
 
 test('short mobile viewports can scroll the greeter and run the selected shell', async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 375, height: 380 }); await page.goto('/login.html?target=shell');
-  await page.getByLabel('Password', { exact: true }).click();
+  await page.getByLabel('Cloud password', { exact: true }).click();
   expect(await page.locator('.greeter').evaluate(element => element.scrollTop)).toBeGreaterThan(0);
-  const box = await page.getByLabel('Password', { exact: true }).boundingBox();
+  const box = await page.getByLabel('Cloud password', { exact: true }).boundingBox();
   expect(box.y).toBeGreaterThanOrEqual(0); expect(box.y + box.height).toBeLessThanOrEqual(380);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(375);
   await page.screenshot({ path: testInfo.outputPath('greeter-mobile.png') });
-  await page.getByRole('button', { name: 'Continue as guest', exact: true }).click();
+  await page.getByRole('button', { name: 'Continue offline (local)', exact: true }).click();
   await expect(input(page)).toBeEnabled({ timeout: 30_000 }); await command(page, 'echo mobile-ok', /\nmobile-ok\n/); await end(page).click();
 });
 

@@ -428,15 +428,50 @@ fn cleanup_control_socket(path: Option<&str>, expected_ino: Option<u64>) {
     let _ = std::fs::remove_file(path);
 }
 
-fn mountd_rpc(uid: u32, req: &MountRequest) -> Result<MountResponse, String> {
-    let frame = encode_frame(req).map_err(|e| e.to_string())?;
+struct MountRpcErr {
+    message: String,
+    detail: String,
+    kind: MountErrorKind,
+}
+
+impl MountRpcErr {
+    fn plain(msg: impl Into<String>) -> Self {
+        Self {
+            message: msg.into(),
+            detail: String::new(),
+            kind: MountErrorKind::Denied,
+        }
+    }
+}
+
+fn probe_user_allow_other(uid: u32) -> bool {
+    if uid == 0 {
+        return true;
+    }
+    let Ok(st) = lstat_path("/etc/fuse.conf") else {
+        return false;
+    };
+    if (st.mode & abi::S_IFMT) != abi::S_IFREG || st.uid != 0 || (st.mode & 0o022) != 0 {
+        return false;
+    }
+    let Ok(text) = std::fs::read_to_string("/etc/fuse.conf") else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        trimmed == "user_allow_other"
+    })
+}
+
+fn mountd_rpc(uid: u32, req: &MountRequest) -> Result<MountResponse, MountRpcErr> {
+    let frame = encode_frame(req).map_err(|e| MountRpcErr::plain(e.to_string()))?;
     let start = Instant::now();
     let user_socket = user_mount_sock(uid);
     let (stream, server_uid) = loop {
         match UnixStream::connect(&user_socket) {
             Ok(s) => break (s, uid),
             Err(Errno::ENOENT | Errno::ECONNREFUSED) => (),
-            Err(e) => return Err(e.text().to_owned()),
+            Err(e) => return Err(MountRpcErr::plain(e.text())),
         }
         match UnixStream::connect(SYSTEM_MOUNT_SOCK) {
             Ok(s) => break (s, 0),
@@ -445,28 +480,46 @@ fn mountd_rpc(uid: u32, req: &MountRequest) -> Result<MountResponse, String> {
             {
                 std::thread::sleep(Duration::from_millis(25));
             }
-            Err(e) => return Err(e.text().to_owned()),
+            Err(e) => return Err(MountRpcErr::plain(e.text())),
         }
     };
-    let peer = stream.peer_cred().map_err(|e| e.text().to_owned())?;
+    let peer = stream
+        .peer_cred()
+        .map_err(|e| MountRpcErr::plain(e.text()))?;
     if peer.uid != server_uid {
-        return Err(Errno::EACCES.text().to_owned());
+        return Err(MountRpcErr::plain(Errno::EACCES.text()));
     }
-    write_frame(&frame, |s| stream.send(s, MSG_NOSIGNAL)).map_err(|e| e.to_string())?;
+    write_frame(&frame, |s| stream.send(s, MSG_NOSIGNAL))
+        .map_err(|e| MountRpcErr::plain(e.to_string()))?;
     let _ = stream.shutdown(SHUT_WR);
-    let raw = read_frame(|buf| stream.recv(buf, 0)).map_err(|e| e.to_string())?;
-    let reply: MountResponse = decode_frame(&raw).map_err(|e| e.to_string())?;
+    let raw = read_frame(|buf| stream.recv(buf, 0))
+        .map_err(|e| MountRpcErr::plain(e.to_string()))?;
+    let reply: MountResponse =
+        decode_frame(&raw).map_err(|e| MountRpcErr::plain(e.to_string()))?;
     if let MountResponse::Error { error, message, .. } = reply {
-        let details = match error {
-            MountErrorKind::Busy { processes } => format_busy_processes(&processes),
+        let detail = match &error {
+            MountErrorKind::Busy { processes } => format_busy_processes(processes),
+            MountErrorKind::AllowOtherNotPermitted { hint }
+            | MountErrorKind::RelayRequired { hint }
+            | MountErrorKind::HostGrantRequired { hint }
+            | MountErrorKind::NeedsRenewal { hint, .. } => hint.clone(),
             _ => String::new(),
         };
-        let joined = [message, details]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" · ");
-        return Err(joined);
+        let summary = if message.is_empty() {
+            "Mount operation failed.".into()
+        } else {
+            message
+        };
+        let detail = if detail == summary {
+            String::new()
+        } else {
+            detail
+        };
+        return Err(MountRpcErr {
+            message: summary,
+            detail,
+            kind: error,
+        });
     }
     Ok(reply)
 }
@@ -661,6 +714,8 @@ enum PendingSeatReq {
     Other,
     Consent,
     Clipboard,
+    ClipboardRead,
+    ClipboardSilent,
 }
 
 struct MountsApp {
@@ -731,6 +786,7 @@ impl MountsApp {
     }
 
     fn refresh_data(&mut self) {
+        self.core.user_allow_other = probe_user_allow_other(self.uid);
         match mountd_rpc(self.uid, &MountRequest::ListAll { include_busy: true }) {
             Ok(MountResponse::All {
                 sources,
@@ -749,10 +805,11 @@ impl MountsApp {
                 );
             }
             Ok(_) => {
-                self.core.notice = "Unexpected mountd reply.".into();
+                self.core
+                    .set_notice("error", "Unexpected mountd reply.", "");
             }
             Err(err) => {
-                self.core.notice = err;
+                self.core.set_notice("error", err.message, err.detail);
             }
         }
     }
@@ -763,6 +820,7 @@ impl MountsApp {
         fstype: String,
         target: String,
         flags: u64,
+        allow_other: bool,
     ) -> Result<(), Errno> {
         let req = MountRequest::Attach {
             source_id: Some(source_id.clone()),
@@ -770,20 +828,20 @@ impl MountsApp {
             target: target.clone(),
             fstype,
             flags,
-            options: None,
+            options: allow_other.then(|| "allow_other".into()),
             target_pid: None,
         };
         match mountd_rpc(self.uid, &req) {
             Ok(_) => {
                 self.core.submitting = false;
-                self.core.notice.clear();
-                self.core.selected = Some(target);
+                self.core.selected = Some(target.clone());
                 self.core.tab = MountsTab::Mounted;
                 self.refresh_data();
+                self.core.set_notice("success", format!("Mounted {target}"), "");
             }
             Err(err) => {
                 self.core.submitting = false;
-                self.core.notice = err;
+                self.core.set_notice("error", err.message, err.detail);
             }
         }
         self.push_snapshot()
@@ -796,18 +854,22 @@ impl MountsApp {
     ) -> Result<(), Errno> {
         if self.consent_in_flight {
             if self.core.pending_attach.is_some() || self.queued_consent.is_some() {
-                self.core.notice = "Another mount request is already in progress.".into();
+                self.core.set_notice(
+                    "warn",
+                    "Another mount request is already in progress.",
+                    "",
+                );
                 return self.push_snapshot();
             }
             // Only a non-mutating Capabilities probe is in flight; validate and queue this
             // user-initiated consent so it dispatches immediately when Capabilities finishes.
             if let Err(msg) = mount_target_path(&attach.fstype, &attach.name) {
                 self.core.submitting = false;
-                self.core.notice = msg.to_owned();
+                self.core.set_notice("error", msg, "");
                 return self.push_snapshot();
             }
             self.core.submitting = true;
-            self.core.notice.clear();
+            self.core.clear_notice();
             self.queued_consent = Some((action, attach));
             return self.push_snapshot();
         }
@@ -825,7 +887,7 @@ impl MountsApp {
             }
             Err(msg) => {
                 self.core.submitting = false;
-                self.core.notice = msg;
+                self.core.set_notice("error", msg, "");
                 self.push_snapshot()
             }
         }
@@ -840,17 +902,15 @@ impl MountsApp {
                 self.request_capabilities()?;
             }
             MountsUiMsg::Refresh {} => {
-                self.core.notice.clear();
+                self.core.clear_notice();
                 self.refresh_data();
                 self.push_snapshot()?;
                 self.request_capabilities()?;
             }
             MountsUiMsg::SelectTab { tab } => {
-                let next = MountsTab::parse(&tab);
-                self.core.set_tab(next);
-                if next != MountsTab::Connect {
-                    self.refresh_data();
-                }
+                self.core.select_tab_raw(&tab);
+                let next = self.core.tab;
+                self.refresh_data();
                 self.push_snapshot()?;
                 if (!self.core.capabilities_loaded
                     && matches!(next, MountsTab::Add | MountsTab::Publish))
@@ -864,30 +924,93 @@ impl MountsApp {
                 self.push_snapshot()?;
             }
             MountsUiMsg::OpenInFiles { target } => {
-                self.core.notice.clear();
+                self.core.clear_notice();
                 if let Err(err) = open_dir_in_files(self.uid, &target) {
-                    self.core.notice = err;
+                    self.core.set_notice("error", err, "");
                     self.push_snapshot()?;
                 }
             }
+            MountsUiMsg::Remount { target, writable } => {
+                self.core.clear_notice();
+                let current_flags = self
+                    .core
+                    .attachments
+                    .iter()
+                    .find(|a| a.target == target)
+                    .map(|a| {
+                        a.options
+                            .iter()
+                            .map(|opt| match opt.as_str() {
+                                "nosuid" => abi::mount_flags::MS_NOSUID,
+                                "nodev" => abi::mount_flags::MS_NODEV,
+                                "noexec" => abi::mount_flags::MS_NOEXEC,
+                                "sync" => abi::mount_flags::MS_SYNCHRONOUS,
+                                "dirsync" => abi::mount_flags::MS_DIRSYNC,
+                                "nosymfollow" => abi::mount_flags::MS_NOSYMFOLLOW,
+                                "noatime" => abi::mount_flags::MS_NOATIME,
+                                "relatime" => abi::mount_flags::MS_RELATIME,
+                                "strictatime" => abi::mount_flags::MS_STRICTATIME,
+                                "nodiratime" => abi::mount_flags::MS_NODIRATIME,
+                                "lazytime" => abi::mount_flags::MS_LAZYTIME,
+                                _ => 0,
+                            })
+                            .fold(0u64, |acc, bit| acc | bit)
+                    })
+                    .unwrap_or(abi::mount_flags::MS_NOSUID | abi::mount_flags::MS_NODEV);
+                let flags = abi::mount_flags::MS_REMOUNT
+                    | current_flags
+                    | abi::mount_flags::MS_NOSUID
+                    | abi::mount_flags::MS_NODEV
+                    | if writable {
+                        0
+                    } else {
+                        abi::mount_flags::MS_RDONLY
+                    };
+                let req = MountRequest::Remount {
+                    target: target.clone(),
+                    flags,
+                    options: None,
+                };
+                match mountd_rpc(self.uid, &req) {
+                    Ok(_) => {
+                        self.refresh_data();
+                        let mode_word = if writable { "read-write" } else { "read-only" };
+                        self.core
+                            .set_notice("success", format!("Remounted {target} {mode_word}"), "");
+                    }
+                    Err(err) => self.core.set_notice("error", err.message, err.detail),
+                }
+                self.push_snapshot()?;
+            }
             MountsUiMsg::Unmount { target, lazy } => {
-                self.core.notice.clear();
+                self.core.clear_notice();
                 let req = MountRequest::Detach {
-                    target,
+                    target: target.clone(),
                     lazy,
                     force: false,
                     target_pid: None,
                 };
                 match mountd_rpc(self.uid, &req) {
-                    Ok(_) => self.refresh_data(),
-                    Err(err) => self.core.notice = err,
+                    Ok(_) => {
+                        self.refresh_data();
+                        let verb = if lazy { "Detached" } else { "Unmounted" };
+                        self.core.set_notice("success", format!("{verb} {target}"), "");
+                    }
+                    Err(err) => match err.kind {
+                        MountErrorKind::Busy { .. } => {
+                            self.core.set_busy_notice(target, err.detail);
+                        }
+                        _ => {
+                            self.core.set_notice("error", err.message, err.detail);
+                        }
+                    },
                 }
                 self.push_snapshot()?;
             }
             MountsUiMsg::ActivatePackage { source_id, name } => {
-                self.core.notice.clear();
+                self.core.clear_notice();
                 if !valid_mount_name(&name) {
-                    self.core.notice = "Invalid extension name.".into();
+                    self.core.set_notice("error", "Invalid extension name.", "");
                     return self.push_snapshot();
                 }
                 let req = MountRequest::ActivatePrivate {
@@ -898,19 +1021,26 @@ impl MountsApp {
                 };
                 match mountd_rpc(self.uid, &req) {
                     Ok(_) => {
-                        self.core.selected = Some(format!("/opt/private/{name}"));
+                        let target = format!("/opt/private/{name}");
+                        self.core.selected = Some(target.clone());
                         self.refresh_data();
+                        self.core
+                            .set_notice("success", format!("Activated {target}"), "");
                     }
-                    Err(err) => self.core.notice = err,
+                    Err(err) => self.core.set_notice("error", err.message, err.detail),
                 }
                 self.push_snapshot()?;
             }
             MountsUiMsg::ForgetSource { source_id } => {
-                self.core.notice.clear();
+                self.core.clear_notice();
                 let req = MountRequest::ForgetSource { source_id };
                 match mountd_rpc(self.uid, &req) {
-                    Ok(_) => self.refresh_data(),
-                    Err(err) => self.core.notice = err,
+                    Ok(_) => {
+                        self.refresh_data();
+                        self.core
+                            .set_notice("info", "Forgot saved folder grant.", "");
+                    }
+                    Err(err) => self.core.set_notice("error", err.message, err.detail),
                 }
                 self.push_snapshot()?;
             }
@@ -920,15 +1050,16 @@ impl MountsApp {
                 name,
                 writable,
                 execute,
+                allow_other,
             } => {
-                self.core.notice.clear();
+                self.core.clear_notice();
                 match mount_target_path(&kind, &name) {
                     Ok(target) => {
                         let flags = mount_flags_for(writable, execute);
-                        self.attach_source(source_id, kind, target, flags)?;
+                        self.attach_source(source_id, kind, target, flags, allow_other)?;
                     }
                     Err(msg) => {
-                        self.core.notice = msg.to_owned();
+                        self.core.set_notice("error", msg, "");
                         self.push_snapshot()?;
                     }
                 }
@@ -939,6 +1070,7 @@ impl MountsApp {
                 name,
                 writable,
                 execute,
+                allow_other,
             } => {
                 self.start_mutating_consent(
                     MountConsentAction::RenewHostFolder {
@@ -950,6 +1082,7 @@ impl MountsApp {
                         name,
                         writable,
                         execute,
+                        allow_other,
                         clear_field: None,
                     },
                 )?;
@@ -960,6 +1093,7 @@ impl MountsApp {
                 execute,
                 cloud,
                 save,
+                allow_other,
             } => {
                 self.start_mutating_consent(
                     MountConsentAction::PickHostFolder {
@@ -973,6 +1107,7 @@ impl MountsApp {
                         name,
                         writable,
                         execute,
+                        allow_other,
                         clear_field: None,
                     },
                 )?;
@@ -982,6 +1117,7 @@ impl MountsApp {
                 writable,
                 execute,
                 cloud,
+                allow_other,
             } => {
                 self.start_mutating_consent(
                     MountConsentAction::RegisterOpfs {
@@ -994,6 +1130,7 @@ impl MountsApp {
                         name,
                         writable,
                         execute,
+                        allow_other,
                         clear_field: None,
                     },
                 )?;
@@ -1005,6 +1142,7 @@ impl MountsApp {
                 writable,
                 execute,
                 cloud,
+                allow_other,
             } => {
                 self.start_mutating_consent(
                     MountConsentAction::RegisterHelper {
@@ -1019,6 +1157,7 @@ impl MountsApp {
                         name,
                         writable,
                         execute,
+                        allow_other,
                         clear_field: Some("token"),
                     },
                 )?;
@@ -1029,6 +1168,7 @@ impl MountsApp {
                 password,
                 writable,
                 execute,
+                allow_other,
             } => {
                 self.start_mutating_consent(
                     MountConsentAction::RegisterShare {
@@ -1042,6 +1182,7 @@ impl MountsApp {
                         name,
                         writable,
                         execute,
+                        allow_other,
                         clear_field: Some("password"),
                     },
                 )?;
@@ -1053,11 +1194,11 @@ impl MountsApp {
                 seconds,
                 password,
             } => {
-                self.core.notice.clear();
+                self.core.clear_notice();
                 let source_path = match export_source_path(&source, &subpath) {
                     Ok(p) => p,
                     Err(msg) => {
-                        self.core.notice = msg.to_owned();
+                        self.core.set_notice("error", msg, "");
                         return self.push_snapshot();
                     }
                 };
@@ -1077,7 +1218,7 @@ impl MountsApp {
                     vec![TransportKind::Ipc]
                 };
                 let req = ExportRequest::Publish {
-                    name: final_name,
+                    name: final_name.clone(),
                     source_path,
                     writable: true,
                     execute: true,
@@ -1091,16 +1232,21 @@ impl MountsApp {
                             .pending_clear_fields
                             .push("export_password".to_owned());
                         self.refresh_data();
+                        self.core
+                            .set_notice("success", format!("Published {final_name}"), "");
                     }
-                    Err(err) => self.core.notice = err,
+                    Err(err) => self.core.set_notice("error", err, ""),
                 }
                 self.push_snapshot()?;
             }
             MountsUiMsg::RevokeExport { id } => {
-                self.core.notice.clear();
+                self.core.clear_notice();
                 match exportd_rpc(self.uid, &ExportRequest::Revoke { id }) {
-                    Ok(_) => self.refresh_data(),
-                    Err(err) => self.core.notice = err,
+                    Ok(_) => {
+                        self.refresh_data();
+                        self.core.set_notice("info", "Stopped publishing export.", "");
+                    }
+                    Err(err) => self.core.set_notice("error", err, ""),
                 }
                 self.push_snapshot()?;
             }
@@ -1112,6 +1258,18 @@ impl MountsApp {
                         item: TransferItem {
                             mime: "text/plain".into(),
                             data: address.into_bytes().into(),
+                        },
+                    },
+                )?;
+            }
+            MountsUiMsg::CopyText { text } => {
+                self.queue_seat(
+                    PendingSeatReq::ClipboardSilent,
+                    &ClientReq::ClipboardWrite {
+                        surface_id: self.surface_id,
+                        item: TransferItem {
+                            mime: "text/plain".into(),
+                            data: text.into_bytes().into(),
                         },
                     },
                 )?;
@@ -1163,7 +1321,7 @@ impl MountsApp {
             let reply = match serde_json::from_slice::<MountsControlReq>(line) {
                 Ok(MountsControlReq::Focus { tab }) => {
                     if let Some(t) = tab {
-                        self.core.set_tab(MountsTab::parse(&t));
+                        self.core.select_tab_raw(&t);
                     }
                     self.refresh_data();
                     let _ = self.push_snapshot();
@@ -1247,8 +1405,9 @@ impl MountsApp {
                                 fstype,
                                 target,
                                 flags,
+                                allow_other,
                             } => {
-                                self.attach_source(source_id, fstype, target, flags)?;
+                                self.attach_source(source_id, fstype, target, flags, allow_other)?;
                             }
                         }
                         if let Some((action, attach)) = self.queued_consent.take() {
@@ -1257,11 +1416,27 @@ impl MountsApp {
                             self.request_capabilities()?;
                         }
                     }
+                    ClientEvent::PasteRequested { surface_id } if surface_id == self.surface_id => {
+                        self.queue_seat(
+                            PendingSeatReq::ClipboardRead,
+                            &ClientReq::ClipboardRead { surface_id },
+                        )?;
+                    }
+                    ClientEvent::Clipboard { item } => {
+                        if self.pending_reqs.front() == Some(&PendingSeatReq::ClipboardRead) {
+                            let _ = self.pending_reqs.pop_front();
+                        }
+                        let text = String::from_utf8_lossy(&item.data).into_owned();
+                        self.send_doc_msg(&MountsHostMsg::Paste { text })?;
+                    }
                     ClientEvent::Ok => {
                         if self.pending_reqs.pop_front() == Some(PendingSeatReq::Clipboard) {
-                            self.core.notice = "Address copied.".into();
+                            self.core.set_notice("success", "Address copied.", "");
                             self.send_doc_msg(&MountsHostMsg::Notice {
                                 text: self.core.notice.clone(),
+                                kind: self.core.notice_kind.clone(),
+                                detail: self.core.notice_detail.clone(),
+                                seq: self.core.notice_seq,
                                 submitting: self.core.submitting,
                             })?;
                         }
@@ -1272,7 +1447,7 @@ impl MountsApp {
                             let was_mutating = self.core.pending_attach.take().is_some();
                             self.core.submitting = false;
                             if was_mutating {
-                                self.core.notice = errno.text().to_owned();
+                                self.core.set_notice("error", errno.text(), "");
                             }
                             self.push_snapshot()?;
                             if let Some((action, attach)) = self.queued_consent.take() {
@@ -1282,9 +1457,12 @@ impl MountsApp {
                             }
                         }
                         Some(PendingSeatReq::Clipboard) => {
-                            self.core.notice = errno.text().to_owned();
+                            self.core.set_notice("error", errno.text(), "");
                             self.send_doc_msg(&MountsHostMsg::Notice {
                                 text: self.core.notice.clone(),
+                                kind: self.core.notice_kind.clone(),
+                                detail: self.core.notice_detail.clone(),
+                                seq: self.core.notice_seq,
                                 submitting: self.core.submitting,
                             })?;
                         }
@@ -1404,16 +1582,16 @@ fn run() -> Result<(), Errno> {
     };
 
     let (ctrl_listener, ctrl_path, ctrl_ino) = bind_control_socket(uid);
-    let initial_tab = cli_tab
-        .as_deref()
-        .map(MountsTab::parse)
-        .unwrap_or(MountsTab::Mounted);
+    let mut core = MountsCore::new(uid, MountsTab::Mounted);
+    if let Some(t) = cli_tab.as_deref() {
+        core.select_tab_raw(t);
+    }
 
     let app = MountsApp {
         seat,
         surface_id,
         uid,
-        core: MountsCore::new(uid, initial_tab),
+        core,
         doc_ready: false,
         chunk_seq: 0,
         doc_asm: DocChunkAssembler::default(),

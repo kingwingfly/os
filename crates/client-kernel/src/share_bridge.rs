@@ -62,7 +62,16 @@ impl Kernel {
             )
             .await
         }
-        .map_err(map_errno)?;
+        .map_err(|errno| {
+            if errno == Errno::EACCES {
+                crate::vfs_engine::vfs_js_err(
+                    Errno::EACCES,
+                    "Access denied by export owner. Check chmod/setfacl permissions or the export password.",
+                )
+            } else {
+                map_errno(errno)
+            }
+        })?;
         self.exports.record_share(&spec.id, &backing);
         let mode = match spec.transport {
             TransportKind::Ipc => "ipc",

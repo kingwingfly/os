@@ -469,11 +469,12 @@ test('C-01..C-09: mkfs.cowfs, cowfs subvol/snapshot/send/receive, losetup, /dev/
     };
   });
 
-  // Verify `/dev` nodes exist locally (`vd0`, `vd1`, `loop-control`, `loop0`).
+  // Verify `/dev` nodes exist locally (`vd0`, `vd1`, `loop-control`); `/dev/loop0` is NOT pre-created
+  // at boot and appears dynamically on demand when `losetup -f` runs (`CONFIG_BLK_DEV_LOOP_MIN_COUNT=0`).
   expect(results.devEntries).toContain('vd0');
   expect(results.devEntries).toContain('vd1');
   expect(results.devEntries).toContain('loop-control');
-  expect(results.devEntries).toContain('loop0');
+  expect(results.devEntries).not.toContain('loop0');
 
   expect(results.symlinkFormat.output).toMatch(/ENOTBLK|Block device required/i);
   expect(results.heldExclusive.code).not.toBe(0);

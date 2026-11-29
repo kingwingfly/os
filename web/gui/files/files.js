@@ -40,10 +40,19 @@
   const uploadBtn = document.querySelector('.files-upload');
   const mountsBtn = document.querySelector('.files-mounts');
   const noticeEl = document.querySelector('.file-notice');
+  const toastEl = document.querySelector('[data-toast]');
+  const toastCloseBtn = document.querySelector('[data-toast-close]');
   const progressBox = document.querySelector('.file-progress');
   const progressPre = progressBox.querySelector('pre');
   const progressActionBtn = progressBox.querySelector('.progress-action');
   const filesEl = document.querySelector('.files');
+
+  function setNotice(text) {
+    const clean = typeof text === 'string' ? text.trim() : '';
+    noticeEl.textContent = clean;
+    if (toastEl) toastEl.hidden = clean.length === 0;
+  }
+  toastCloseBtn?.addEventListener('click', () => setNotice(''));
 
   let currentCwd = '/';
   let editing = false;
@@ -113,7 +122,7 @@
     }
 
     if (typeof msg.notice === 'string') {
-      noticeEl.textContent = msg.notice;
+      setNotice(msg.notice);
     }
 
     const frag = document.createDocumentFragment();
@@ -227,7 +236,7 @@
         renderState(msg);
         break;
       case 'notice':
-        noticeEl.textContent = typeof msg.text === 'string' ? msg.text : '';
+        setNotice(typeof msg.text === 'string' ? msg.text : '');
         if (!editing) {
           locationInput.value = currentCwd;
         }
@@ -236,6 +245,18 @@
         updateProgress(msg.text, msg.uploading);
         break;
       case 'focus':
+        break;
+      case 'paste':
+        if (typeof msg.text === 'string' && msg.text) {
+          const el = document.activeElement;
+          if ((el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) && !el.disabled && !el.readOnly) {
+            const clean = el instanceof HTMLInputElement ? msg.text.replace(/[\r\n]+/g, '') : msg.text;
+            const start = el.selectionStart ?? el.value.length;
+            const end = el.selectionEnd ?? el.value.length;
+            el.setRangeText(clean, start, end, 'end');
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+          }
+        }
         break;
       default:
         break;
@@ -281,11 +302,34 @@
   });
 
   document.addEventListener('keydown', e => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'F5' && !e.ctrlKey && !e.metaKey && !e.altKey) {
       e.preventDefault();
       editing = false;
       locationInput.value = currentCwd;
       send({ t: 'refresh' });
+      return;
+    }
+    if (!e.altKey && (e.metaKey || e.ctrlKey)) {
+      const k = e.key.toLowerCase();
+      if (k === 'c' || k === 'x') {
+        const el = document.activeElement;
+        let text = '';
+        if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+          const start = el.selectionStart ?? 0;
+          const end = el.selectionEnd ?? 0;
+          if (end > start) {
+            text = el.value.slice(start, end);
+            if (k === 'x' && !el.disabled && !el.readOnly) {
+              el.setRangeText('', start, end, 'start');
+              el.dispatchEvent(new Event('input', { bubbles: true }));
+            }
+          }
+        } else if (k === 'c') {
+          text = window.getSelection()?.toString() || '';
+        }
+        if (text) send({ t: 'copy_text', text });
+      }
     }
   });
 
@@ -293,9 +337,31 @@
     new ResizeObserver(() => measureNames()).observe(filesEl);
   }
 
+  let receivedState = false;
+  let readyRetries = 0;
+  let readyRetryTimer = null;
+
   window.gui.onmessage = raw => {
+    if (raw === 'EACCES') {
+      if (!receivedState && readyRetries < 30 && readyRetryTimer === null) {
+        readyRetries++;
+        readyRetryTimer = setTimeout(() => {
+          readyRetryTimer = null;
+          if (!receivedState) send({ t: 'ready' });
+        }, 150);
+      }
+      return;
+    }
     try {
-      dispatch(JSON.parse(raw));
+      const msg = JSON.parse(raw);
+      if (msg?.t === 'state' || msg?.t === 'chunk') {
+        receivedState = true;
+        if (readyRetryTimer !== null) {
+          clearTimeout(readyRetryTimer);
+          readyRetryTimer = null;
+        }
+      }
+      dispatch(msg);
     } catch {
       // Ignore invalid host message.
     }

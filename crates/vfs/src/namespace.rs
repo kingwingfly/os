@@ -476,6 +476,7 @@ impl MountNamespace {
                 entry.slot.locked_flags(),
                 entry.slot.owner_uid,
             );
+            slot.set_allow_other(entry.slot.allow_other());
             old_to_new.insert(old_id, slot);
         }
 
@@ -593,6 +594,7 @@ struct MountSnapshot {
     fs_id: FsId,
     ceiling_rdonly: bool,
     owner_uid: Option<u32>,
+    allow_other: bool,
 }
 
 struct NamespaceSnapshot {
@@ -665,6 +667,7 @@ fn snapshot_namespace(
                     fs_id: entry.slot.backing.fs.id().clone(),
                     ceiling_rdonly: entry.slot.backing.ceiling_rdonly,
                     owner_uid: entry.slot.owner_uid,
+                    allow_other: entry.slot.allow_other(),
                 },
             );
         }
@@ -793,7 +796,7 @@ pub async fn format_mountinfo(
         let Some(snap) = ns_snap.snaps.get(id) else {
             continue;
         };
-        if snap.owner_uid.is_some_and(|u| u != cred.identity.id) {
+        if snap.owner_uid.is_some_and(|u| u != cred.identity.id) && !snap.allow_other {
             continue;
         }
         let Some((mp_path, eff_root)) = resolve_mount_view(
@@ -830,6 +833,9 @@ pub async fn format_mountinfo(
         if let Some(uid) = snap.owner_uid {
             super_opts.push_str(&format!(",user_id={uid}"));
         }
+        if snap.allow_other {
+            super_opts.push_str(",allow_other");
+        }
         out.push_str(&format!(
             "{} {} 0:{} {} {} {} - {} {} {}\n",
             snap.id.0, parent_id, minor, root_str, mp_str, mount_opts, fstype, source, super_opts
@@ -853,7 +859,7 @@ pub async fn format_mounts(
         let Some(snap) = ns_snap.snaps.get(id) else {
             continue;
         };
-        if snap.owner_uid.is_some_and(|u| u != cred.identity.id) {
+        if snap.owner_uid.is_some_and(|u| u != cred.identity.id) && !snap.allow_other {
             continue;
         }
         let Some((mp_path, _)) = resolve_mount_view(

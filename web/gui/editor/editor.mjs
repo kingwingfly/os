@@ -355,6 +355,22 @@ function handleMessage(msg) {
   }
   if (msg.t === 'focus') {
     if (state.view && document.hasFocus()) state.view.focus();
+    return;
+  }
+  if (msg.t === 'paste' && typeof msg.text === 'string' && msg.text) {
+    const el = document.activeElement;
+    if ((el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) && !el.disabled && !el.readOnly) {
+      const clean = el instanceof HTMLInputElement ? msg.text.replace(/[\r\n]+/g, '') : msg.text;
+      const start = el.selectionStart ?? el.value.length;
+      const end = el.selectionEnd ?? el.value.length;
+      el.setRangeText(clean, start, end, 'end');
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      return;
+    }
+    if (state.view && !state.readOnly) {
+      state.view.dispatch(state.view.state.replaceSelection(msg.text));
+      state.view.focus();
+    }
   }
 }
 
@@ -377,6 +393,24 @@ window.addEventListener('keydown', e => {
     if (state.view?.contentDOM.contains(e.target)) return;
     e.preventDefault();
     requestClose(false);
+  } else if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'c' || e.key === 'C' || e.key === 'x' || e.key === 'X')) {
+    const isCut = e.key === 'x' || e.key === 'X';
+    if (state.view && state.view.contentDOM.contains(e.target)) {
+      const sel = state.view.state.selection;
+      const chunks = sel.ranges
+        .filter(r => !r.empty)
+        .map(r => state.view.state.sliceDoc(r.from, r.to));
+      if (chunks.length) {
+        const text = chunks.join('\n');
+        send({ t: 'copy_text', text });
+        if (isCut && !state.readOnly) {
+          state.view.dispatch(state.view.state.replaceSelection(''));
+        }
+      }
+    } else if (!isCut) {
+      const text = window.getSelection()?.toString() || '';
+      if (text) send({ t: 'copy_text', text });
+    }
   } else if ((e.ctrlKey || e.metaKey) && (e.key === 's' || e.key === 'S')) {
     if (state.view?.contentDOM.contains(e.target)) return;
     e.preventDefault();

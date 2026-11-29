@@ -15,7 +15,7 @@ pub fn view(screen: RwSignal<Screen>, live: RwSignal<bool>) -> impl IntoView {
             <span class="terminal-cursor" aria-hidden="true" hidden=move || !live.get() || !screen.with(|s| s.cursor)
                 style=move || screen.with(|screen| {
                     let (row, col) = screen.cursor_position();
-                    format!("left:{col}ch;top:{}em", row as f64 * 1.7)
+                    format!("left:{col}ch;top:calc({row} * var(--term-row-h, 24px))")
                 })></span>
         </pre>
     }

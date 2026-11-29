@@ -33,6 +33,7 @@ for (const [entry, path] of Object.entries(config.games || {})) {
 const run = (command, args) => execFileSync(command, args, { stdio: 'inherit' });
 const target = JSON.parse(execFileSync('cargo', ['metadata', '--format-version', '1', '--no-deps'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] })).target_directory;
 const copy = async (from, to) => writeFile(to, await readFile(from));
+const fileVersion = async relPath => createHash('sha256').update(await readFile(join(out, relPath))).digest('hex').slice(0, 16);
 async function copyTree(from, to) {
   await mkdir(to, { recursive: true });
   for (const item of await readdir(from, { withFileTypes: true })) {
@@ -44,6 +45,20 @@ async function copyTree(from, to) {
 await mkdir(join(out, 'pkg'), { recursive: true });
 run('cargo', ['build', '--locked', '-p', 'os-ui', '--target', 'wasm32-unknown-unknown', '--release']);
 run('wasm-bindgen', ['--target', 'web', '--out-dir', join(out, 'pkg'), '--out-name', 'frontend', join(target, 'wasm32-unknown-unknown/release/os_ui.wasm')]);
+// Pin frontend.js -> frontend_bg.wasm by content hash so a browser or proxy cache can never
+// pair a freshly fetched JS glue file with a stale cached Wasm binary (WebAssembly.LinkError).
+const frontendWasmV = await fileVersion('pkg/frontend_bg.wasm');
+const frontendJsPath = join(out, 'pkg/frontend.js');
+const frontendJsSrc = await readFile(frontendJsPath, 'utf8');
+const patchedFrontendJs = frontendJsSrc.replace(
+  "new URL('frontend_bg.wasm', import.meta.url)",
+  `new URL('frontend_bg.wasm?v=${frontendWasmV}', import.meta.url)`,
+);
+if (patchedFrontendJs === frontendJsSrc) {
+  throw new Error('Expected frontend.js to reference frontend_bg.wasm via import.meta.url');
+}
+await writeFile(frontendJsPath, patchedFrontendJs);
+const frontendJsV = await fileVersion('pkg/frontend.js');
 // The preview workers, started by the page when a preview first needs one: PDF pages, archive
 // listings, Mermaid diagrams, and code highlighted in four groups of languages, as
 // crates/preview/src/lib.rs names their loaders. Each feature set builds on its own, so a worker
@@ -73,6 +88,13 @@ await build({ absWorkingDir: root, entryPoints: { 'local-compiler': 'web/kernel/
 await build({ absWorkingDir: root, entryPoints: { 'console-window': 'web/console-window.js' }, external: ['./pkg/*'], bundle: true, format: 'esm', outdir: out, minify: true });
 await build({ absWorkingDir: root, entryPoints: { 'gui-session': 'web/gui/session.js' }, bundle: true, format: 'esm', outdir: out, minify: true });
 for (const name of ['greeter', 'shell-session']) await build({ absWorkingDir: root, entryPoints: { [name]: 'web/' + name + '.js' }, external: ['./pkg/*'], bundle: true, format: 'esm', outdir: out, minify: true });
+for (const name of ['console-window.js', 'greeter.js', 'shell-session.js']) {
+  const bundlePath = join(out, name);
+  const src = await readFile(bundlePath, 'utf8');
+  const pinned = src.replace(/(['"])\.\/pkg\/frontend\.js\1/g, `$1./pkg/frontend.js?v=${frontendJsV}$1`);
+  if (pinned === src) throw new Error(`Expected ${name} to reference ./pkg/frontend.js`);
+  await writeFile(bundlePath, pinned);
+}
 await build({ absWorkingDir: root, entryPoints: { 'login-session': 'web/kernel/login.js' }, bundle: true, format: 'esm', outdir: out, minify: true });
 await build({ absWorkingDir: root, entryPoints: { 'image-pager': 'web/kernel/image-pager.js' }, bundle: true, format: 'esm', outdir: out, minify: true });
 await build({ absWorkingDir: root, entryPoints: { 'offline-installer': 'web/kernel/offline-installer.js' }, bundle: true, format: 'esm', outdir: out, minify: true });
@@ -184,6 +206,8 @@ await build({
 // imported by web/kernel/client.js, with the page's protocol module bundled into the bridge.
 run('cargo', ['build', '--locked', '-p', 'os-client-kernel', '--target', 'wasm32-unknown-unknown', '--release']);
 run('wasm-bindgen', ['--target', 'no-modules', '--no-typescript', '--out-dir', out, '--out-name', 'client_kernel', join(target, 'wasm32-unknown-unknown/release/os_client_kernel.wasm')]);
+const clientKernelJsV = await fileVersion('client_kernel.js');
+const clientKernelWasmV = await fileVersion('client_kernel_bg.wasm');
 await build({
   absWorkingDir: root,
   entryPoints: { 'client-kernel': 'web/kernel/client.js' },
@@ -191,9 +215,29 @@ await build({
   format: 'iife',
   outdir: out,
   minify: true,
-  define: { __OS_BUILD_ASSET_SIZES__: JSON.stringify(sizes) },
+  define: {
+    __OS_BUILD_ASSET_SIZES__: JSON.stringify(sizes),
+    __OS_CLIENT_KERNEL_JS_V__: JSON.stringify(clientKernelJsV),
+    __OS_CLIENT_KERNEL_WASM_V__: JSON.stringify(clientKernelWasmV),
+  },
 });
-for (const name of ['index.html', 'console.html', 'login.html', 'shell.html', 'gui-session.html', 'style.css', '_headers']) await copy('web/' + name, join(out, name));
+for (const name of ['style.css', '_headers']) await copy('web/' + name, join(out, name));
+const assetVersions = {
+  './style.css': await fileVersion('style.css'),
+  './bridge.js': await fileVersion('bridge.js'),
+  './pkg/frontend.js': frontendJsV,
+  './shell-session.js': await fileVersion('shell-session.js'),
+  './greeter.js': await fileVersion('greeter.js'),
+  './console-window.js': await fileVersion('console-window.js'),
+  './gui-session.js': await fileVersion('gui-session.js'),
+};
+for (const name of ['index.html', 'console.html', 'login.html', 'shell.html', 'gui-session.html']) {
+  let html = await readFile('web/' + name, 'utf8');
+  for (const [ref, version] of Object.entries(assetVersions)) {
+    html = html.replaceAll(`"${ref}"`, `"${ref}?v=${version}"`).replaceAll(`'${ref}'`, `'${ref}?v=${version}'`);
+  }
+  await writeFile(join(out, name), html);
+}
 await writeFile(join(out, 'offline-boot.html'), `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>OS Offline Boot (Release v2)</title><link rel="icon" href="data:,"></head>
 <body><pre id="status">Booting offline Release v2…</pre>

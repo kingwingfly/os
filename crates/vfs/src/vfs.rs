@@ -378,6 +378,7 @@ struct SubmountSpec {
     flags: MountFlags,
     locked_flags: u64,
     owner_uid: Option<u32>,
+    allow_other: bool,
 }
 
 impl Vfs {
@@ -1475,6 +1476,7 @@ impl Vfs {
                     if cur_slot
                         .owner_uid
                         .is_some_and(|owner| owner != cred.identity.id)
+                        && !cur_slot.allow_other()
                     {
                         continue;
                     }
@@ -1516,11 +1518,13 @@ impl Vfs {
                     flags: child.slot.flags(),
                     locked_flags: child.slot.locked_flags(),
                     owner_uid: child.slot.owner_uid,
+                    allow_other: child.slot.allow_other(),
                 });
-                if child
-                    .slot
-                    .owner_uid
-                    .is_none_or(|owner| owner == cred.identity.id)
+                if child.slot.allow_other()
+                    || child
+                        .slot
+                        .owner_uid
+                        .is_none_or(|owner| owner == cred.identity.id)
                 {
                     queue.push_back(SubmountQueueItem {
                         cur_id: child.id,
@@ -1604,7 +1608,7 @@ impl Vfs {
                     return Err(Errno::EINVAL);
                 }
                 if let Some(owner) = pin.owner_uid() {
-                    if cred.identity.id != owner {
+                    if cred.identity.id != owner && !(pin.allow_other() && cred.identity.id == 0) {
                         return Err(Errno::EACCES);
                     }
                     if owner != 0
@@ -1759,6 +1763,7 @@ impl Vfs {
                     src_pin.locked_flags(),
                     src_pin.owner_uid(),
                 );
+                bind_slot.set_allow_other(src_pin.allow_other());
                 let bind_anchor_pin = bind_slot.pin();
                 let bind_anchor_handle = src_entry.handle.clone();
                 let bind_anchor_open = root_open.clone();
@@ -1829,6 +1834,7 @@ impl Vfs {
                             sub.locked_flags,
                             sub.owner_uid,
                         );
+                        sub_slot.set_allow_other(sub.allow_other);
                         let _ = self
                             .commit_mount_entry(
                                 &ns,

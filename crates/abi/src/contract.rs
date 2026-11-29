@@ -552,7 +552,12 @@ pub mod loop_ioctl {
     pub const LOOP_CLR_FD: u32 = 0x4C01;
     /// Query `/dev/loopN` binding status (`LoopStatus64` JSON; `ENXIO` if unbound).
     pub const LOOP_GET_STATUS64: u32 = 0x4C05;
-    /// Query `/dev/loop-control` for the lowest unbound loop device index `0..8` (root only).
+    /// Create `/dev/loopN` dynamically via `/dev/loop-control` (arg: JSON u32 index; root only).
+    pub const LOOP_CTL_ADD: u32 = 0x4C80;
+    /// Remove an unbound `/dev/loopN` node via `/dev/loop-control` (arg: JSON u32 index; root only).
+    pub const LOOP_CTL_REMOVE: u32 = 0x4C81;
+    /// Query `/dev/loop-control` for the lowest unbound loop device index `0..8`, creating
+    /// `/dev/loopN` on demand (root only).
     pub const LOOP_CTL_GET_FREE: u32 = 0x4C82;
 }
 

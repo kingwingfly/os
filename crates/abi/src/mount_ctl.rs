@@ -225,10 +225,56 @@ pub enum MountErrorKind {
         source_id: String,
         hint: String,
     },
+    AllowOtherNotPermitted {
+        hint: String,
+    },
+    RelayRequired {
+        hint: String,
+    },
     #[serde(deserialize_with = "empty_variant")]
     NotFound,
     #[serde(deserialize_with = "empty_variant")]
     InvalidArgument,
+}
+
+/// Structured error returned by the host mount backend over `MOUNT_HOST_SOCK`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountBackendError {
+    pub errno: Errno,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub message: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hint: String,
+}
+
+/// Wire wrapper accepting both legacy bare `Errno` and structured [`MountBackendError`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum MountBackendErrorWire {
+    Bare(Errno),
+    Structured(MountBackendError),
+}
+
+impl MountBackendErrorWire {
+    pub fn into_error(self) -> Error {
+        match self {
+            Self::Bare(e) => e.into(),
+            Self::Structured(err) => {
+                let mut parts = Vec::new();
+                if !err.message.is_empty() {
+                    parts.push(err.message);
+                }
+                if !err.hint.is_empty() {
+                    parts.push(err.hint);
+                }
+                if parts.is_empty() {
+                    err.errno.into()
+                } else {
+                    Error::because(err.errno, parts.join(" "))
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

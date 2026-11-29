@@ -7,7 +7,8 @@ export { wakeGuiSeat, transferGuiCanvas, disposeGuiCanvas, guiWorkerMetrics, mou
 import { Consoles } from './console.js';
 import { SeatDevices } from './seat.js';
 import { ConsoleGrants, ConsolePeer, consoleInput } from './attachment.js';
-import { stats } from './loader.js';
+import { stats, prewarmAssets, setLoaderActivityListener } from './loader.js';
+export { prewarmAssets, setLoaderActivityListener };
 import { validateExpectedSession, checkExpectedSession } from './launch-context.js';
 import { sharingAllowed } from './sharing-policy.js';
 import { currentWorkspace, mountRequest, endWorkspace as closeWorkspace } from './workspaces.js';

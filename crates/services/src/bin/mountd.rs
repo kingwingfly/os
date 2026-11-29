@@ -14,12 +14,12 @@ struct KernelBackend<'a> {
 }
 
 impl MountBackend for KernelBackend<'_> {
-    fn call(&mut self, request: MountBackendRequest) -> Result<Value, Errno> {
+    fn call(&mut self, request: MountBackendRequest) -> Result<Value, Error> {
         let control = UnixStream::connect(MOUNT_HOST_SOCK)?;
         if control.peer_cred()?.uid != 0 {
-            return Err(Errno::EACCES);
+            return Err(Errno::EACCES.into());
         }
-        let frame = encode_frame(&request).map_err(|e| e.errno)?;
+        let frame = encode_frame(&request)?;
         let mut rights = Some(self.client.as_raw_fd());
         write_frame(&frame, |bytes| {
             let n = control.send_with_fds(bytes, rights.as_slice(), MSG_NOSIGNAL)?;
@@ -27,10 +27,10 @@ impl MountBackend for KernelBackend<'_> {
                 rights = None;
             }
             Ok(n)
-        })
-        .map_err(|e| e.errno)?;
-        let reply = read_frame(|buf| control.recv(buf, 0)).map_err(|e| e.errno)?;
-        decode_frame::<Result<Value, Errno>>(&reply).map_err(|e| e.errno)?
+        })?;
+        let reply = read_frame(|buf| control.recv(buf, 0))?;
+        decode_frame::<Result<Value, MountBackendErrorWire>>(&reply)?
+            .map_err(MountBackendErrorWire::into_error)
     }
 }
 

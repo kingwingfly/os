@@ -1,5 +1,6 @@
 (() => {
   const tabListEl = document.getElementById('tab-list');
+  const termLoadingEl = document.getElementById('term-loading');
   const newTabBtn = document.getElementById('new-tab');
   const restartBtn = document.getElementById('restart-tab');
   const viewportEl = document.getElementById('viewport');
@@ -341,7 +342,8 @@
       currentTotalRows = total;
     }
 
-    if (stickToBottom) {
+    const hasSelection = Boolean(window.getSelection()?.toString());
+    if (stickToBottom && !hasSelection) {
       viewportEl.scrollTop = viewportEl.scrollHeight;
     }
   }
@@ -377,7 +379,7 @@
       return;
     }
     if (msg.t === 'focus') {
-      focusInput();
+      if (!(window.getSelection()?.toString())) focusInput();
       return;
     }
     if (msg.t === 'tabs') {
@@ -399,8 +401,25 @@
     }
   };
 
+  window.addEventListener('os-cli-loading', (e) => {
+    if (!termLoadingEl) return;
+    const label = typeof e?.detail === 'string' ? e.detail.trim() : '';
+    termLoadingEl.textContent = label;
+    termLoadingEl.hidden = !label;
+  });
+
   function encodeKeyEvent(e) {
-    if (e.metaKey) return null;
+    // macOS Cmd+C copies active text selection through the compositor clipboard.
+    if (e.metaKey) {
+      if (!e.ctrlKey && !e.altKey && (e.key === 'c' || e.key === 'C')) {
+        const sel = window.getSelection()?.toString() || '';
+        if (sel) {
+          e.preventDefault();
+          sendCopy(sel);
+        }
+      }
+      return null;
+    }
     // Terminal tab shortcuts: Alt+T (new tab), Alt+W (close tab), Alt+1..9 (select tab).
     if (e.altKey && !e.ctrlKey) {
       const k = e.key.toLowerCase();
@@ -424,13 +443,14 @@
       }
     }
 
-    // Copy selected text on Ctrl+Shift+C; plain Ctrl+C always sends SIGINT (\x03).
+    // Copy selected text on Ctrl+Shift+C without clearing the DOM selection;
+    // plain Ctrl+C always sends SIGINT (\x03).
     if (e.ctrlKey && (e.key === 'c' || e.key === 'C')) {
       e.preventDefault();
       if (e.shiftKey) {
         const sel = window.getSelection()?.toString() || '';
         if (sel) sendCopy(sel);
-        return '';
+        return null;
       }
       return '\x03';
     }
@@ -542,7 +562,9 @@
     });
   }
 
-  window.addEventListener('focus', () => focusInput());
+  window.addEventListener('focus', () => {
+    if (!(window.getSelection()?.toString())) focusInput();
+  });
 
   let resizeTimer = null;
   if (typeof ResizeObserver === 'function') {

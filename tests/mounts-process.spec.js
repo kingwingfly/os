@@ -68,7 +68,7 @@ test('closing Mounts terminates /usr/bin/mounts cleanly while keeping mounts att
   await waitForMountsReady(page);
 
   const app = mountsFrame(page);
-  await app.getByRole('tab', { name: 'Add mount', exact: true }).click();
+  await app.getByRole('tab', { name: 'Add / Connect', exact: true }).click();
   await app.locator('[name=kind]').selectOption('storage');
   await app.getByLabel('User write', { exact: true }).check();
   await app.getByRole('button', { name: 'Mount storage', exact: true }).click();
@@ -106,12 +106,12 @@ test('running mounts --tab <pane> in Terminal and localMounts(<pane>) reuse the 
   const pid = beforePids[0];
 
   await runTerminal(page, 'mounts --tab add');
-  await expect(mountsFrame(page).getByRole('tab', { name: 'Add mount', exact: true })).toHaveAttribute('aria-selected', 'true', { timeout: 15_000 });
+  await expect(mountsFrame(page).getByRole('tab', { name: 'Add / Connect', exact: true })).toHaveAttribute('aria-selected', 'true', { timeout: 15_000 });
   await expect(mountsSurface(page)).toHaveCount(1);
   expect(await findProcessPids(page, 'mounts')).toEqual([pid]);
 
   await page.evaluate(() => window.os.localMounts('publish'));
-  await expect(mountsFrame(page).getByRole('tab', { name: 'Publish', exact: true })).toHaveAttribute('aria-selected', 'true', { timeout: 15_000 });
+  await expect(mountsFrame(page).getByRole('tab', { name: 'Sharing', exact: true })).toHaveAttribute('aria-selected', 'true', { timeout: 15_000 });
   await expect(mountsSurface(page)).toHaveCount(1);
   expect(await findProcessPids(page, 'mounts')).toEqual([pid]);
 });
@@ -132,7 +132,7 @@ test('Publish and Connect across two tabs work end-to-end purely through /usr/bi
     await page.evaluate(() => window.os.localMounts('add'));
     await waitForMountsReady(page);
     const pubApp = mountsFrame(page);
-    await pubApp.getByRole('tab', { name: 'Add mount', exact: true }).click();
+    await pubApp.getByRole('tab', { name: 'Add / Connect', exact: true }).click();
     await pubApp.locator('[name=kind]').selectOption('storage');
     await pubApp.getByLabel('User write', { exact: true }).check();
     await pubApp.getByRole('button', { name: 'Mount storage', exact: true }).click();
@@ -145,19 +145,19 @@ test('Publish and Connect across two tabs work end-to-end purely through /usr/bi
     const acl = await execCmd(page, ['/usr/bin/setfacl', '-m', `u:${uid}:rx`, '/mnt/local/project']);
     expect(acl.status, acl.stderr).toBe(0);
 
-    // Publish directly from /usr/bin/mounts Publish tab (SCM_RIGHTS dirfd -> exportd + Window WebRTC listener).
-    await pubApp.getByRole('tab', { name: 'Publish', exact: true }).click();
+    // Publish directly from /usr/bin/mounts Sharing tab (SCM_RIGHTS dirfd -> exportd + Window WebRTC listener).
+    await pubApp.getByRole('tab', { name: 'Sharing', exact: true }).click();
     await pubApp.getByRole('button', { name: 'Publish', exact: true }).click();
     await expect(pubApp.getByRole('button', { name: 'Stop publishing', exact: true })).toBeVisible({ timeout: 15_000 });
     const address = await pubApp.locator('[data-shares] input').inputValue();
     expect(address).toMatch(/^osfs:/);
 
-    // Connect from the second tab's /usr/bin/mounts Connect tab (Window WebRTC connector -> sharefs).
+    // Connect from the second tab's /usr/bin/mounts Add / Connect -> Shared folder (Window WebRTC connector -> sharefs).
     await other.evaluate(() => window.os.localMounts('connect'));
     await waitForMountsReady(other);
     const recvApp = mountsFrame(other);
-    await recvApp.getByRole('tab', { name: 'Connect', exact: true }).click();
     const form = recvApp.locator('[data-shared-form]');
+    await expect(form).toBeVisible();
     await form.getByLabel('Mount name', { exact: true }).fill('frompub');
     await form.getByLabel('Export address', { exact: true }).fill(address);
     await form.getByRole('button', { name: 'Mount', exact: true }).click();

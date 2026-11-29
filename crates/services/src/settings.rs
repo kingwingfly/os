@@ -179,6 +179,9 @@ pub enum SettingsUiMsg {
     SetFullscreen {
         active: bool,
     },
+    CopyText {
+        text: String,
+    },
 }
 
 /// Control request accepted on `/run/user/<uid>/settings.sock`.
@@ -225,6 +228,9 @@ pub enum SettingsHostMsg {
         error: Option<String>,
         notice: Option<String>,
         ready: bool,
+    },
+    Paste {
+        text: String,
     },
 }
 

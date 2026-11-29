@@ -16,7 +16,9 @@ import { runPreviewJob, cancelPreviewJobsForSurface, resetAllPreviewWorkers, set
 // A process belongs exclusively to its port's host identity (never the public tab label). Only
 // that port forks it, replaces its image, ends it, waits for its children, or signals as it;
 // another tab runs its own isolated Worker instance and cannot observe or address its processes.
-importScripts(asset('/client_kernel.js'));
+const CLIENT_KERNEL_JS_V = typeof __OS_CLIENT_KERNEL_JS_V__ === 'string' && __OS_CLIENT_KERNEL_JS_V__ ? `?v=${__OS_CLIENT_KERNEL_JS_V__}` : '';
+const CLIENT_KERNEL_WASM_V = typeof __OS_CLIENT_KERNEL_WASM_V__ === 'string' && __OS_CLIENT_KERNEL_WASM_V__ ? `?v=${__OS_CLIENT_KERNEL_WASM_V__}` : '';
+importScripts(asset('/client_kernel.js') + CLIENT_KERNEL_JS_V);
 
 const VERSION = 2;
 const ports = new Set();
@@ -514,17 +516,48 @@ async function waitForPid1BootHealthyAndMark(runId) {
   }
 }
 
-async function driveCloudOnlineTarget(action) {
-  if (!globalThis.crossOriginIsolated || localInitState !== 'running' || !kernel) return;
+const CLOUD_DEVICE_UNITS = ['archive', 'media', 'present', 'snd'];
+
+async function driveCloudOnlineTarget(action, scope = null) {
+  if (!globalThis.crossOriginIsolated || !kernel) return;
+  // Wait briefly if PID 1 is still starting (e.g. /login.html -> / Cloud handoff right after boot).
+  const deadline = Date.now() + 6000;
+  while (localInitState === 'starting' && Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, 25));
+  }
+  if (localInitState !== 'running' || !kernel) return;
   try {
-    const { exec } = await import(asset('/executor-host.js'));
-    await Promise.race([
-      exec([['/usr/bin/service', action, 'cloud-online.target']], {
-        stdin: '',
-        sudo: true,
-      }).catch(() => {}),
-      new Promise(r => setTimeout(r, 3000)),
-    ]);
+    const executor = guiExecutor ?? await import(asset('/executor-host.js'));
+    const sendCtl = (op, unit) => kernel.cloud_service_control_rpc(
+      JSON.stringify({ op, unit }),
+      executor.mountSocketOp,
+    ).catch(() => null);
+
+    if (action === 'stop') {
+      await sendCtl('stop', 'cloud-online.target');
+      await Promise.all([
+        sendCtl('stop', 'cloud.mount'),
+        ...CLOUD_DEVICE_UNITS.map(dev => sendCtl('stop', `devattach@${dev}.service`)),
+      ]);
+      return;
+    }
+
+    const wantsCloudFs = scope ? Boolean(scope.cloud_fs) : true;
+    const devSet = new Set(
+      Array.isArray(scope?.devices)
+        ? scope.devices.filter(d => CLOUD_DEVICE_UNITS.includes(d))
+        : (scope ? [] : CLOUD_DEVICE_UNITS),
+    );
+    const isFullCloudOnline = wantsCloudFs && CLOUD_DEVICE_UNITS.every(d => devSet.has(d));
+    if (isFullCloudOnline) {
+      await sendCtl('start', 'cloud-online.target');
+      return;
+    }
+    const ops = [sendCtl(wantsCloudFs ? 'start' : 'stop', 'cloud.mount')];
+    for (const dev of CLOUD_DEVICE_UNITS) {
+      ops.push(sendCtl(devSet.has(dev) ? 'start' : 'stop', `devattach@${dev}.service`));
+    }
+    await Promise.all(ops);
   } catch { /* fallback to direct kernel mount/detach already applied */ }
 }
 
@@ -715,7 +748,7 @@ async function launchLocalInit() {
 }
 
 function boot() {
-  starting ??= wasm_bindgen(asset('/client_kernel_bg.wasm')).then(async () => {
+  starting ??= wasm_bindgen(asset('/client_kernel_bg.wasm') + CLIENT_KERNEL_WASM_V).then(async () => {
     self.wasm_bindgen = wasm_bindgen;
     kernel = new wasm_bindgen.Kernel('', kernelId);
     const bootOpts = { ...(buildAssetSizesOption() ?? {}) };
@@ -1111,7 +1144,7 @@ async function waitUnitActive(isSystem, sid, unit, timeoutMs = 12000) {
       throw { errno: 'EIO', detail: resp.unit.last_error || `${unit} failed` };
     }
     if (Date.now() >= deadline) throw { errno: 'ETIMEDOUT', detail: `timed out waiting for ${unit}` };
-    await new Promise(r => setTimeout(r, 40));
+    await new Promise(r => setTimeout(r, 12));
   }
 }
 async function ensureSessionDesktopActions(expectedSession = null) {
@@ -1156,35 +1189,49 @@ async function startOrRestartDesktop(restart) {
   if (desktopStarting && !restart) return desktopStarting;
   const task = (async () => {
     guiExecutor ??= await import(asset('/executor-host.js'));
+    // Pre-fetch & compile core desktop binaries concurrently while PID 1 finishes multi-user boot
+    // so compositor, desktop-shell, files, terminal, and osh start with zero serial waterfall.
+    if (!restart && typeof guiExecutor.prewarmAssets === 'function') {
+      guiExecutor.prewarmAssets([
+        '/usr/bin/compositor.wasm',
+        '/usr/bin/desktop-shell.wasm',
+        '/usr/bin/files.wasm',
+        '/usr/bin/terminal.wasm',
+        '/usr/bin/osh.wasm',
+      ]);
+    }
     const deadline = Date.now() + 15000;
     while ((!login?.current()?.session?.id || localInitState === 'starting') && Date.now() < deadline) {
-      await new Promise(r => setTimeout(r, 30));
+      await new Promise(r => setTimeout(r, 10));
     }
     const workspace = await guiExecutor.currentWorkspace();
     const sid = workspace?.id || login?.current()?.session?.id;
     if (!sid) throw { errno: 'EACCES', detail: 'login session unavailable' };
+    let compositor;
+    let shell;
     if (restart) {
       desktopActive = false;
       closeDesktopActionsServer();
       await kernel.gui_service_control_rpc(
         true, sid, JSON.stringify({ op: 'restart', unit: 'compositor.service' }), guiExecutor.mountSocketOp,
       );
-    } else {
-      await kernel.gui_service_control_rpc(
-        true, sid, JSON.stringify({ op: 'start', unit: 'graphical.target' }), guiExecutor.mountSocketOp,
-      );
-    }
-    const compositor = await waitUnitActive(true, sid, 'compositor.service');
-    if (restart) {
+      compositor = await waitUnitActive(true, sid, 'compositor.service');
       await kernel.gui_service_control_rpc(
         false, sid, JSON.stringify({ op: 'restart', unit: 'desktop-shell.service' }), guiExecutor.mountSocketOp,
       );
+      shell = await waitUnitActive(false, sid, 'desktop-shell.service');
     } else {
-      await kernel.gui_service_control_rpc(
-        false, sid, JSON.stringify({ op: 'start', unit: 'graphical.target' }), guiExecutor.mountSocketOp,
-      );
+      // Start system `graphical.target` (compositor) and user `graphical.target` (desktop-shell)
+      // concurrently — desktop-shell cleanly waits for `/run/gui/seat0.sock` while both initialize.
+      [compositor, shell] = await Promise.all([
+        kernel.gui_service_control_rpc(
+          true, sid, JSON.stringify({ op: 'start', unit: 'graphical.target' }), guiExecutor.mountSocketOp,
+        ).then(() => waitUnitActive(true, sid, 'compositor.service')),
+        kernel.gui_service_control_rpc(
+          false, sid, JSON.stringify({ op: 'start', unit: 'graphical.target' }), guiExecutor.mountSocketOp,
+        ).then(() => waitUnitActive(false, sid, 'desktop-shell.service')),
+      ]);
     }
-    const shell = await waitUnitActive(false, sid, 'desktop-shell.service');
     desktopActive = true;
     await ensureSessionDesktopActions().catch(err => {
       console.warn('desktop-actions.sock setup failed:', err);
@@ -1472,6 +1519,59 @@ setPreviewActivityListener(({ id, appId, active, label }) => {
   else clearGuiLoadingActivity(id);
 });
 
+const SILENT_WASM_BINARIES = new Set([
+  'init', 'early-init', 'mountd', 'exportd', 'netd', 'kubelet', 'devattach',
+  'compositor', 'desktop-shell', 'greeter',
+  'terminal', 'files', 'mounts', 'settings', 'editor', 'preview',
+  'gui-sample-doc', 'gui-sample-pixel',
+]);
+const cliLoadingActivities = new Map(); // id -> label
+function broadcastCliLoading() {
+  const labels = [...cliLoadingActivities.values()];
+  const label = labels.length ? labels[labels.length - 1] : '';
+  broadcast({ v: VERSION, type: 'event', event: 'cli-loading', value: { active: labels.length > 0, label } });
+}
+self.onWasmBinaryLoading = ({ id, active, asset: assetPath, command }) => {
+  if (!id) return;
+  if (!active) {
+    if (cliLoadingActivities.delete(id)) broadcastCliLoading();
+    return;
+  }
+  const rawBin = String(assetPath || '').split('/').pop().replace(/\.wasm(\.rv1)?$/i, '');
+  if (!rawBin || SILENT_WASM_BINARIES.has(rawBin)) return;
+  const cmdName = String(command || '').split('/').pop().trim();
+  const label = (cmdName && cmdName !== rawBin)
+    ? `Loading ${cmdName} (${rawBin})…`
+    : `Loading ${rawBin}…`;
+  cliLoadingActivities.set(id, label);
+  broadcastCliLoading();
+};
+
+const guiModalSurfaces = new Set();
+let guiModalClearWaiters = [];
+function notifyModalCleared() {
+  if (guiModalSurfaces.size > 0 || !guiModalClearWaiters.length) return;
+  const waiters = guiModalClearWaiters;
+  guiModalClearWaiters = [];
+  for (const fn of waiters) fn();
+}
+function waitForModalClear(timeoutMs = 2500) {
+  if (guiModalSurfaces.size === 0) return Promise.resolve();
+  return new Promise(resolve => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      guiModalClearWaiters = guiModalClearWaiters.filter(fn => fn !== finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    guiModalClearWaiters.push(finish);
+  });
+}
+let pendingDeferredSessionRebind = null;
+
 function reportGui(e) { if (!['ESTALE','ENODEV'].includes(e.errno)) console.error('GUI seat', e); }
 self.onGuiDisplayCmd = raw => {
   const cmd = JSON.parse(raw);
@@ -1479,6 +1579,8 @@ self.onGuiDisplayCmd = raw => {
     seatEpoch++;
     inputQueue = Promise.resolve();
     desktopActive = false;
+    guiModalSurfaces.clear();
+    notifyModalCleared();
     closeDesktopActionsServer();
     resetAllPreviewWorkers();
     clearAllGuiLoading();
@@ -1494,6 +1596,7 @@ self.onGuiDisplayCmd = raw => {
   }
   if (cmd.op === 'seat_reset' || cmd.op === 'unmap') {
     if (cmd.op === 'unmap') {
+      if (guiModalSurfaces.delete(cmd.surface_id)) notifyModalCleared();
       cancelPreviewJobsForSurface(cmd.surface_id);
       releaseRangeAssetsFor(cmd.surface_id);
       authorizedVoiceStreams.delete(cmd.surface_id);
@@ -1509,12 +1612,17 @@ self.onGuiDisplayCmd = raw => {
     for (const portal of guiPortals.values()) if (cmd.op === 'seat_reset' || portal.surface === cmd.surface_id) retirePortal(portal, false);
     if (cmd.op === 'seat_reset' || guiActivation?.surface === cmd.surface_id) guiActivation = null;
   }
-  if (cmd.op === 'map' && cmd.owner_pid != null) {
-    clearGuiLoadingForPid(cmd.owner_pid);
-    const waiters = guiMapWaiters.get(cmd.owner_pid);
-    if (waiters) {
-      guiMapWaiters.delete(cmd.owner_pid);
-      for (const fn of waiters) fn(cmd.surface_id);
+  if (cmd.op === 'map') {
+    if (cmd.role === 'greeter' || cmd.role === 'lock') {
+      guiModalSurfaces.add(cmd.surface_id);
+    }
+    if (cmd.owner_pid != null) {
+      clearGuiLoadingForPid(cmd.owner_pid);
+      const waiters = guiMapWaiters.get(cmd.owner_pid);
+      if (waiters) {
+        guiMapWaiters.delete(cmd.owner_pid);
+        for (const fn of waiters) fn(cmd.surface_id);
+      }
     }
   }
   if (['unmap','seat_reset','recreate_pixel_canvas'].includes(cmd.op)) {
@@ -2329,19 +2437,30 @@ async function guiRequest(type, args) {
             writable: Boolean(action.writable),
           };
         } else if (action.action === 'register_share') {
-          const res = await guiExecutor.request('source_register_share', {
-            loginEpoch: local.loginEpoch,
-            address: action.address,
-            password: action.password,
-            writable: Boolean(action.writable),
-            execute: Boolean(action.execute),
-          }, () => {}, () => {});
-          outcome = {
-            status: 'granted',
-            source_id: res.source_id,
-            label: 'Shared directory',
-            writable: Boolean(action.writable),
-          };
+          const shareId = typeof action.address === 'string' && action.address.startsWith('osfs:')
+            ? action.address.slice(5)
+            : '';
+          if (shareId && !kernel.local_export_available(shareId) && local.relayUid == null) {
+            outcome = {
+              status: 'error',
+              errno: 'ENOTCONN',
+              detail: 'Not found in this tab. Sign in to Cloud with Shared-mount relay enabled to connect across tabs.',
+            };
+          } else {
+            const res = await guiExecutor.request('source_register_share', {
+              loginEpoch: local.loginEpoch,
+              address: action.address,
+              password: action.password,
+              writable: Boolean(action.writable),
+              execute: Boolean(action.execute),
+            }, () => {}, () => {});
+            outcome = {
+              status: 'granted',
+              source_id: res.source_id,
+              label: 'Shared directory',
+              writable: Boolean(action.writable),
+            };
+          }
         } else {
           outcome = { status: 'error', errno: 'EOPNOTSUPP', detail: 'Unsupported mount consent action.' };
         }
@@ -2394,6 +2513,34 @@ async function guiRequest(type, args) {
   }
   if (type === 'gui_greeter_status') {
     return kernel.gui_local_lock_status();
+  }
+  if (type === 'gui_greeter_switch_user') {
+    const workspace = await guiExecutor.currentWorkspace();
+    const sid = workspace?.id || login?.current()?.session?.id;
+    if (!sid) throw { errno: 'EACCES' };
+    const username = typeof args?.username === 'string' ? args.username.trim() : '';
+    const password = typeof args?.password === 'string' ? args.password : '';
+    if (!username) throw { errno: 'EINVAL', message: 'Select a local account.' };
+    const switched = await kernel.gui_local_switch_user(username, password);
+    // Tear down the prior UID's apps while `greeter.service` still masks the screen,
+    // then stop `greeter.service` and wait for its modal surface to unmap BEFORE
+    // relaunching the new UID's Files/Terminal so the compositor never rejects their
+    // initial `{"t":"ready"}` DocumentMessage with EACCES.
+    await self.kernelRequest('login_refresh', { fromServer: false, relaunchTerminal: true, deferSessionRebind: true });
+    const nextSid = login?.current()?.session?.id || sid;
+    await kernel.gui_service_control_rpc(
+      true,
+      nextSid,
+      JSON.stringify({ op: 'stop', unit: 'greeter.service' }),
+      guiExecutor.mountSocketOp,
+    );
+    await waitForModalClear(2500);
+    const rebind = pendingDeferredSessionRebind;
+    pendingDeferredSessionRebind = null;
+    if (typeof rebind === 'function') {
+      await rebind().catch(() => {});
+    }
+    return switched;
   }
   if (type === 'gui_greeter_start' || type === 'gui_greeter_stop') {
     const workspace = await guiExecutor.currentWorkspace();
@@ -2812,9 +2959,9 @@ async function dispatch(message, host, tab, internal = false) {
         JSON.stringify(args.cloudGroups ?? []),
         args.scope != null ? (typeof args.scope === 'string' ? args.scope : JSON.stringify(args.scope)) : undefined,
       ));
-      // Codex Finding #27: drive `cloud-online.target` activation through PID 1 when running.
+      // Codex Finding #27: drive `cloud-online.target` / scoped `cloud.mount` + `devattach@*` through PID 1.
       if (res?.signed_in) {
-        await driveCloudOnlineTarget('start');
+        await driveCloudOnlineTarget('start', res.scope ?? null);
       }
       return res;
     }
@@ -2949,12 +3096,17 @@ async function dispatch(message, host, tab, internal = false) {
         }
       }
       let hadFiles = false;
+      let hadTerminal = false;
       if (uidChanged) {
+        const killPrograms = args?.relaunchTerminal
+          ? ['files', 'mounts', 'settings', 'editor', 'preview', 'terminal']
+          : ['files', 'mounts', 'settings', 'editor', 'preview'];
         const priorEntries = [];
         const stopping = [];
         for (const entry of guiJobs.values()) {
-          if (entry.session === prevSession && ['files', 'mounts', 'settings', 'editor', 'preview'].includes(entry.program)) {
+          if (entry.session === prevSession && killPrograms.includes(entry.program)) {
             if (entry.program === 'files') hadFiles = true;
+            if (entry.program === 'terminal') hadTerminal = true;
             priorEntries.push(entry);
             try { entry.job.signal(15); } catch {}
             if (entry.done) stopping.push(entry.done);
@@ -2987,10 +3139,12 @@ async function dispatch(message, host, tab, internal = false) {
           if (!desktopActive || seatEpoch !== rebindEpoch || !rebindSession || guiSession() !== rebindSession) return;
           await ensureSessionDesktopActions(rebindSession);
           if (desktopActive && seatEpoch === rebindEpoch && guiSession() === rebindSession) {
-            broadcast({ v: VERSION, type: 'event', event: 'gui-session-rebind', value: { uidChanged, hadFiles } });
+            broadcast({ v: VERSION, type: 'event', event: 'gui-session-rebind', value: { uidChanged, hadFiles, hadTerminal } });
           }
         };
-        if (args?.skipSessionRebind) {
+        if (args?.deferSessionRebind) {
+          pendingDeferredSessionRebind = doRebind;
+        } else if (args?.skipSessionRebind) {
           void doRebind().catch(() => {});
         } else {
           await doRebind().catch(() => {});

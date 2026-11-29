@@ -23,7 +23,7 @@ use std::os::wasi::io::FromRawFd;
 use abi::contract::fs_magic;
 use abi::gui::{
     ClientEvent, ClientReq, DocumentSource, FILES_BUNDLE, Rect, SOCKET, Size, SurfaceId,
-    SurfaceKind, SurfaceRole, SurfaceSpec, frame, sha256_hex, take_frame,
+    SurfaceKind, SurfaceRole, SurfaceSpec, TransferItem, frame, sha256_hex, take_frame,
 };
 use abi::socket::{MSG_CMSG_CLOEXEC, MSG_DONTWAIT, MSG_NOSIGNAL, SOCK_CLOEXEC, SOCK_NONBLOCK};
 use abi::{Call, Dirent, Errno, IN_MODIFY, R_OK, Stat, X_OK};
@@ -864,9 +864,11 @@ impl FilesApp {
             return self.navigate_to(entry.path);
         }
         let mut is_runnable = view.runnable;
-        if entry.link.is_some() {
+        let special_media_dev =
+            entry.path.starts_with("/dev/present/") || entry.path.starts_with("/dev/snd/");
+        if !special_media_dev {
             match os_posix::stat(Path::new(&entry.path), true) {
-                Err(err) => {
+                Err(err) if entry.link.is_some() => {
                     let text = os_posix::errno_of(&err)
                         .map(|e| e.text().to_owned())
                         .unwrap_or_else(|| err.to_string());
@@ -874,9 +876,23 @@ impl FilesApp {
                     return self.send_doc_msg(&msg);
                 }
                 Ok(st) if st.is_dir() => return self.navigate_to(entry.path),
-                Ok(st) => {
+                Ok(st) if (st.mode & abi::S_IFMT) != abi::S_IFREG => {
+                    let kind_name = match st.mode & abi::S_IFMT {
+                        abi::S_IFCHR => "character device",
+                        0o060_000 => "block device",
+                        0o010_000 => "named pipe",
+                        abi::S_IFSOCK => "socket",
+                        _ => "special file",
+                    };
+                    let msg = self
+                        .core
+                        .set_notice(format!("Cannot open {}: {kind_name}", entry.name));
+                    return self.send_doc_msg(&msg);
+                }
+                Ok(st) if entry.link.is_some() => {
                     is_runnable |= (st.mode & 0o111) != 0;
                 }
+                _ => {}
             }
         }
         if is_runnable {
@@ -1241,6 +1257,15 @@ impl FilesApp {
                     self.send_doc_msg(&notice)?;
                 }
             }
+            FilesUiMsg::CopyText { text } => {
+                self.seat.queue(&ClientReq::ClipboardWrite {
+                    surface_id: self.surface_id,
+                    item: TransferItem {
+                        mime: "text/plain".into(),
+                        data: text.into_bytes().into(),
+                    },
+                })?;
+            }
         }
         Ok(())
     }
@@ -1361,6 +1386,13 @@ impl FilesApp {
                     }
                     ClientEvent::DocumentMessage { text, .. } => {
                         self.handle_doc_message(&text)?;
+                    }
+                    ClientEvent::PasteRequested { surface_id } if surface_id == self.surface_id => {
+                        self.seat.queue(&ClientReq::ClipboardRead { surface_id })?;
+                    }
+                    ClientEvent::Clipboard { item } => {
+                        let text = String::from_utf8_lossy(&item.data).into_owned();
+                        self.send_doc_msg(&FilesHostMsg::Paste { text })?;
                     }
                     ClientEvent::Picked {
                         name,
@@ -1528,7 +1560,7 @@ fn run() -> Result<(), Errno> {
     let mut seat = SeatConn::connect()?;
     seat.send_blocking(&ClientReq::Hello {
         versions: vec![1],
-        required: vec!["document".into(), "picker".into()],
+        required: vec!["document".into(), "picker".into(), "clipboard".into()],
     })?;
     match seat.recv_blocking()? {
         ClientEvent::Hello { version: 1 } => {}

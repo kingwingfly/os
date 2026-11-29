@@ -153,6 +153,35 @@ html, body {
   color: var(--fg);
 }
 
+.term-loading-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: rgba(0, 122, 255, 0.12);
+  color: var(--accent);
+  font: 11.5px/1.35 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+  font-weight: 550;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.term-loading-pill[hidden] {
+  display: none;
+}
+.term-loading-pill::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: term-pulse 900ms ease-in-out infinite;
+}
+@keyframes term-pulse {
+  0%, 100% { opacity: 0.35; transform: scale(0.85); }
+  50% { opacity: 1; transform: scale(1.1); }
+}
+
 .term-new-tab,
 .term-restart-tab {
   border: 1px solid var(--border);
@@ -196,12 +225,24 @@ html, body {
   line-height: 1.46;
   white-space: normal;
   min-height: 100%;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.term-screen ::selection {
+  background: rgba(0, 122, 255, 0.28);
+  color: inherit;
+}
+:root[data-theme="dark"] .term-screen ::selection {
+  background: rgba(92, 176, 255, 0.36);
 }
 
 .term-row {
   min-height: 1.46em;
   position: relative;
   white-space: normal;
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 .term-row-line {

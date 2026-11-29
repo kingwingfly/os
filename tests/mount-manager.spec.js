@@ -12,7 +12,14 @@ async function ready(page) { await page.goto('/'); await waitForFilesReady(page)
 async function open(page, pane = 'mounted') {
   await page.evaluate(() => window.os.localMounts());
   await waitForMountsReady(page);
-  if (pane !== 'mounted') await app(page).getByRole('tab', { name: { add: 'Add mount', publish: 'Publish', connect: 'Connect' }[pane], exact: true }).click();
+  if (pane === 'add') {
+    await app(page).getByRole('tab', { name: 'Add / Connect', exact: true }).click();
+  } else if (pane === 'connect') {
+    await app(page).getByRole('tab', { name: 'Add / Connect', exact: true }).click();
+    await app(page).locator('[data-add-mode="share"]').click();
+  } else if (pane === 'publish') {
+    await app(page).getByRole('tab', { name: 'Sharing', exact: true }).click();
+  }
 }
 async function storage(page) {
   await open(page, 'add'); await app(page).locator('[name=kind]').selectOption('storage');
@@ -55,7 +62,7 @@ test('the browser picker retains a live directory handle and writes back to it',
     await app(page).getByRole('button', { name: 'Choose folder…', exact: true }).click();
     await expect(app(page).locator('[data-selected]')).toHaveText('/mnt/local/project');
     expect(await page.evaluate(() => ({ options: pickerOptions, activated: pickerActivated }))).toEqual({ options: { mode: 'read', id: 'os-host-folder' }, activated: true });
-    await expect(app(page).locator('.mount-table')).toContainText('Host folder · browser');
+    await expect(app(page).locator('[data-user-mounts]')).toContainText('Host folder · browser');
     const read = () => page.evaluate(async () => (await fetch('/api/file?path=/mnt/local/project/note')).text());
     expect(await read()).toBe('first');
     await writeFile(join(directory, 'note'), 'external edit');
@@ -66,7 +73,7 @@ test('the browser picker retains a live directory handle and writes back to it',
 
     // 3. Writable browser storage retains a live OPFS handle and writes OS bytes directly into it.
     await storage(page);
-    await expect(app(page).locator('.mount-table')).toContainText('Browser storage');
+    await expect(app(page).locator('[data-user-mounts]')).toContainText('Browser storage');
     const results = await page.evaluate(async () => (await (await fetch('/api/sys', { method: 'POST', body: JSON.stringify({ calls: [
       { open: { path: '/mnt/local/project/note', flags: 0o1101 } },
       { pwrite: { fd: { ref: 0 }, data: btoa('from OS') } }, { close: { fd: { ref: 0 } } },
@@ -81,7 +88,7 @@ test('an unsupported picker offers the one helper flow', async ({ page }) => {
   await page.evaluate(() => { window.showDirectoryPicker = async () => { throw new DOMException('Unsupported', 'NotSupportedError'); }; });
   await open(page, 'add'); await app(page).getByRole('button', { name: 'Choose folder…', exact: true }).click();
   await expect(app(page).getByLabel('Helper URL', { exact: true })).toBeVisible();
-  await expect(app(page).locator('[name=kind] option')).toHaveText(['Host folder', 'Browser storage']);
+  await expect(app(page).locator('[name=kind] option')).toHaveText(['Host folder', 'Browser storage', 'Shared folder']);
   await expect(app(page).locator('[data-connect]')).toHaveText('Connect folder');
 });
 
@@ -103,7 +110,7 @@ test('browsers without a picker mount the original folder through the helper', a
     await app(page).getByLabel('User write', { exact: true }).check(); await app(page).getByLabel('User execute', { exact: true }).uncheck();
     await app(page).getByRole('button', { name: 'Connect folder', exact: true }).click();
     await expect(app(page).locator('[data-selected]')).toHaveText('/mnt/local/project');
-    await expect(app(page).locator('.mount-table')).toContainText('Host folder · helper');
+    await expect(app(page).locator('[data-user-mounts]')).toContainText('Host folder · helper');
     await writeFile(join(directory, 'note'), 'created after mount');
     expect(await page.evaluate(async () => (await fetch('/api/file?path=/mnt/local/project/note')).text())).toBe('created after mount');
     expect(await page.evaluate(async () => (await (await fetch('/api/sys', { method: 'POST', body: JSON.stringify({ calls: [
@@ -121,15 +128,15 @@ test('browsers without a picker mount the original folder through the helper', a
 test('Mounts is a desktop window with separate panes, scoped rwx grants and normal close controls', async ({ page }) => {
   await ready(page); await filesFrame(page).locator('.files-mounts').click();
   await waitForMountsReady(page); await expect(page.locator('dialog.local-mounts')).toHaveCount(0);
-  await app(page).getByRole('tab', { name: 'Add mount', exact: true }).click();
+  await app(page).getByRole('tab', { name: 'Add / Connect', exact: true }).click();
   await expect(app(page).locator('[name=kind]')).toHaveValue('host');
-  await expect(app(page).locator('[name=kind] option')).toHaveText(['Host folder', 'Browser storage']);
+  await expect(app(page).locator('[name=kind] option')).toHaveText(['Host folder', 'Browser storage', 'Shared folder']);
   const direct = await page.evaluate(() => typeof window.showDirectoryPicker === 'function');
   await expect(app(page).locator('[data-helper]')).toBeVisible({ visible: !direct });
   await expect(app(page).getByLabel('User write', { exact: true })).toBeEnabled();
   await expect(app(page).locator('[data-connect]')).toHaveText(direct ? 'Choose folder…' : 'Connect folder');
   await storage(page);
-  await expect(app(page).locator('.mount-table')).toContainText('rwx------');
+  await expect(app(page).locator('[data-user-mounts]')).toContainText('rwx------');
   await expect(app(page).getByRole('button', { name: 'Activate package', exact: true })).toHaveCount(0);
   await mountsSurface(page).getByRole('button', { name: 'Close', exact: true }).click();
   await expect(mountsSurface(page)).toHaveCount(0);
@@ -148,7 +155,7 @@ test('Mounts keeps its fields inside the frame and separates mounted filesystems
   const margins = await app(page).locator('.mount-content').evaluate(element => { const r = element.getBoundingClientRect(), child = element.querySelector('[data-view=add]').getBoundingClientRect(); return { left: child.left - r.left, right: r.right - child.right }; });
   expect(margins.left).toBeGreaterThanOrEqual(18); expect(margins.right).toBeGreaterThanOrEqual(18);
   await page.setViewportSize({ width: 390, height: 844 });
-  for (const name of ['Add mount', 'Mounted', 'Connect', 'Publish']) {
+  for (const name of ['Add / Connect', 'Mounts', 'Sharing']) {
     await app(page).getByRole('tab', { name, exact: true }).click();
     expect(await app(page).locator('#mount-manager').evaluate(element => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
   }
@@ -189,6 +196,7 @@ test('Publish and Connect are separate panes and mounting is explicit', async ({
     await expect(app(page).getByText('Enroll device', { exact: true })).toHaveCount(0);
     await app(page).getByRole('button', { name: 'Publish', exact: true }).click();
     await expect(app(page).getByRole('button', { name: 'Stop publishing', exact: true })).toBeVisible();
+    await expect(app(page).locator('[data-shares]')).toContainText('cross-tab');
     const address = await app(page).locator('[data-shares] input').inputValue();
     await expect(app(page).getByRole('button', { name: 'Copy address', exact: true })).toBeVisible();
     expect(await other.evaluate(() => window.os.localMountList())).toEqual([]);
@@ -221,7 +229,7 @@ test('Mounted displays current VFS permission bits after chmod', async ({ page }
   const result = await page.evaluate(async () => (await (await fetch('/api/sys', { method: 'POST', body: JSON.stringify({ calls: [{ chmod: { path: '/mnt/local/project', mode: 0o750 } }] }) })).json()).results);
   expect(result[0].err).toBeUndefined();
   await app(page).locator('[data-action=refresh]').click();
-  await expect(app(page).locator('.mount-table')).toContainText('rwxr-x---');
+  await expect(app(page).locator('[data-user-mounts]')).toContainText('rwxr-x---');
 });
 
 test('browser storage mounts alias existing files and unmount does not erase them', async ({ page }) => {
@@ -248,4 +256,63 @@ test('browser storage mounts alias existing files and unmount does not erase the
     await window.os.mountLocal({ name: 'alias', storage: true, writable: false, execute: false, cloud: false });
   });
   expect(await read()).toBe('same filesystem');
+});
+
+test('browser storage shares default read-only grant, supports inline RO/RW remount, zero-shift toasts, and Connect paste', async ({ page }) => {
+  await ready(page);
+  await open(page, 'add');
+  await app(page).locator('[name=kind]').selectOption('storage');
+  // Browser storage uses the same read-only default as Host folder; check w to allow writes/rm.
+  await expect(app(page).getByLabel('User write', { exact: true })).not.toBeChecked();
+  await app(page).getByLabel('User write', { exact: true }).check();
+  await app(page).getByRole('button', { name: 'Mount storage', exact: true }).click();
+  await expect(app(page).locator('[data-selected]')).toHaveText('/mnt/local/project');
+  await expect(app(page).locator('[data-user-mounts]')).toContainText('RW');
+  await expect(app(page).locator('[data-user-mounts]')).toContainText('rwx------');
+
+  // Inline RO <-> RW remount toggle on the mount card.
+  await app(page).getByRole('button', { name: 'Remount RO', exact: true }).click();
+  await expect(app(page).locator('[data-user-mounts] .pill-ro')).toHaveText('RO');
+  const roWrite = await page.evaluate(() =>
+    window.os.exec([['sh', '-c', 'printf "nope" > /mnt/local/project/ro.txt']], { cwd: '/', stdin: '' }),
+  );
+  expect(roWrite.status).not.toBe(0);
+  await app(page).getByRole('button', { name: 'Remount RW', exact: true }).click();
+  await expect(app(page).locator('[data-user-mounts] .pill-rw')).toHaveText('RW');
+
+  // Create and delete hello.txt inside the mounted browser storage via shell commands.
+  const writeRes = await page.evaluate(() =>
+    window.os.exec([['sh', '-c', 'printf "hello" > /mnt/local/project/hello.txt && rm /mnt/local/project/hello.txt']], { cwd: '/', stdin: '' }),
+  );
+  expect(writeRes.status, writeRes.stderr).toBe(0);
+
+  // Publish the mount, copy its osfs: address via Copy address, and verify top-right toast causes ZERO layout shift!
+  await app(page).getByRole('tab', { name: 'Sharing', exact: true }).click();
+  await app(page).getByRole('button', { name: 'Publish', exact: true }).click();
+  await expect(app(page).getByRole('button', { name: 'Copy address', exact: true })).toBeVisible({ timeout: 10_000 });
+  await expect(app(page).locator('[data-shares]')).toContainText('this tab only');
+  const expectedAddr = await app(page).locator('[data-shares] input').inputValue();
+  expect(expectedAddr).toMatch(/^osfs:/);
+  const headingBefore = await app(page).locator('[data-view="publish"] .mount-pane-heading').boundingBox();
+  await app(page).getByRole('button', { name: 'Copy address', exact: true }).click();
+  await expect(app(page).locator('.mount-notice')).toContainText('Address copied.');
+  const headingAfter = await app(page).locator('[data-view="publish"] .mount-pane-heading').boundingBox();
+  expect(headingAfter.y).toBe(headingBefore.y);
+
+  // Switch to Add / Connect -> Shared folder and paste via Cmd/Ctrl+V.
+  await app(page).getByRole('tab', { name: 'Add / Connect', exact: true }).click();
+  await app(page).locator('[data-add-mode="share"]').click();
+  const addrInput = app(page).locator('[data-shared-form] input[name="address"]');
+  await addrInput.click();
+  await expect(addrInput).toBeFocused();
+  await page.keyboard.press(process.platform === 'darwin' ? 'Meta+v' : 'Control+v');
+  await expect(addrInput).toHaveValue(expectedAddr, { timeout: 10_000 });
+
+  // Connecting to a non-local export without Cloud Relay reports a clear relay message in the floating toast without shifting layout.
+  const addHeadingBefore = await app(page).locator('[data-view="add"] .mount-pane-heading').boundingBox();
+  await addrInput.fill('osfs:00000000-0000-0000-0000-000000000000');
+  await app(page).locator('[data-shared-form]').getByRole('button', { name: 'Mount', exact: true }).click();
+  await expect(app(page).locator('.mount-notice')).toContainText(/Shared-mount relay/i, { timeout: 10_000 });
+  const addHeadingAfter = await app(page).locator('[data-view="add"] .mount-pane-heading').boundingBox();
+  expect(addHeadingAfter.y).toBe(addHeadingBefore.y);
 });

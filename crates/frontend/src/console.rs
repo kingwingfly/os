@@ -30,6 +30,9 @@ enum Event {
     Mode {
         echo: bool,
     },
+    Loading {
+        text: String,
+    },
     Status {
         text: String,
         live: bool,
@@ -54,6 +57,7 @@ pub fn ConsoleWindow(#[prop(default = false)] local: bool) -> impl IntoView {
     let restartable = RwSignal::new(true);
     let echo = RwSignal::new(true);
     let status = RwSignal::new(String::new());
+    let loading = RwSignal::new(String::new());
     let input = NodeRef::<leptos::html::Input>::new();
     let transcript = NodeRef::<leptos::html::Div>::new();
     let following = RwSignal::new(true);
@@ -66,6 +70,7 @@ pub fn ConsoleWindow(#[prop(default = false)] local: bool) -> impl IntoView {
                 screen.set(Screen::default());
                 following.set(true);
                 echo.set(true);
+                loading.set(String::new());
             }
             Event::Output { text } => {
                 let mut reply = String::new();
@@ -76,6 +81,7 @@ pub fn ConsoleWindow(#[prop(default = false)] local: bool) -> impl IntoView {
             }
             Event::Size { columns, rows } => screen.update(|screen| screen.resize(columns, rows)),
             Event::Mode { echo: value } => echo.set(value),
+            Event::Loading { text } => loading.set(text),
             Event::Status {
                 text,
                 live: value,
@@ -140,9 +146,10 @@ pub fn ConsoleWindow(#[prop(default = false)] local: bool) -> impl IntoView {
     view! {
         <main class="console-window">
             <header><strong>{if local { "Shell" } else { "Attached terminal" }}</strong>
+                <span class="console-loading" role="status" aria-live="polite" hidden=move || loading.get().is_empty()>{move || loading.get()}</span>
                 <Show when=move || local>
                     <a href="/" target="_blank" rel="noopener">"Desktop"</a>
-                    <a href="/login.html?target=shell" target="_blank" rel="noopener">"Sign in"</a>
+                    <a href="/login.html?target=shell" target="_blank" rel="noopener">"Cloud sign-in"</a>
                     <button type="button" on:click=move |_| restart() hidden=move || !restartable.get() || live.get()>"Start shell"</button>
                     <button type="button" on:click=move |_| send("resume", "") hidden=move || !stopped.get()>"Resume"</button>
                 </Show>
@@ -161,7 +168,7 @@ pub fn ConsoleWindow(#[prop(default = false)] local: bool) -> impl IntoView {
                     <div class="console-surface">
                         {crate::terminal::view(screen, live)}
                         <form class="command-line" on:submit=move |event| { event.prevent_default(); if enabled.get_untracked() { send("write", "\r"); } }
-                            style=move || screen.with(|screen| { let (row, col) = screen.cursor_position(); format!("left:{col}ch;top:{}em", row as f64 * 1.7) })>
+                            style=move || screen.with(|screen| { let (row, col) = screen.cursor_position(); format!("left:{col}ch;top:calc({row} * var(--term-row-h, 24px))") })>
                             <input class="command-input" aria-label=if local { "Shell input" } else { "Attached terminal input" } autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="go"
                                 type=move || if echo.get() { "text" } else { "password" } disabled=move || !enabled.get() node_ref=input
                                 on:input=move |event| {

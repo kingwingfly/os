@@ -2,6 +2,7 @@
   'use strict';
 
   const MAX_ASSEMBLED_BYTES = 256 * 1024;
+  const SVG_NS = 'http://www.w3.org/2000/svg';
   const root = document.getElementById('mount-manager');
   if (!root) return;
 
@@ -260,53 +261,254 @@
   const addForm = query('[data-add-form]');
   const exportForm = query('[data-export-form]');
   const sharedForm = query('[data-shared-form]');
-  const noticeEl = query('.mount-notice');
+  const toastEl = query('[data-toast]');
+  const toastTitleEl = query('[data-toast-title]');
+  const toastDetailEl = query('[data-toast-detail]');
+  const toastActionsEl = query('[data-toast-actions]');
+  const toastCloseBtn = query('[data-toast-close]');
   const connectBtn = query('[data-connect]');
   const shareBtn = query('[data-share]');
   const connectShareBtn = query('[data-connect-share]');
 
   let state = {
     tab: 'mounted',
+    add_mode: '',
     uid: 1000,
     selected: null,
     helper_mode: false,
     helper_reason: 'This browser does not expose the directory picker API that OS uses for direct host-folder mounts.',
     origin: '',
     relay_ready: false,
+    user_allow_other: false,
     submitting: false,
     ready_for_consent: false,
     notice: '',
+    notice_kind: '',
+    notice_detail: '',
+    notice_action: null,
+    notice_target: null,
+    notice_seq: 0,
     attachments: [],
     sources: [],
     filesystems: [],
     exports: [],
   };
+
+  let activeSubview = 'user'; // 'user' | 'system' | 'saved'
+  let addMode = 'host'; // 'host' | 'storage' | 'share'
   let extensionNameDraft = 'tools';
   let lastExportSourcesKey = '';
+  let lastNoticeSeq = 0;
+  let toastTimer = null;
+  let outSeq = 0;
 
   const chunks = new Map();
   let chunkBytes = 0;
 
   function send(msg) {
-    window.gui?.send(JSON.stringify(msg));
+    const raw = JSON.stringify(msg);
+    if (new TextEncoder().encode(raw).length <= 3900) {
+      window.gui?.send(raw);
+      return;
+    }
+    const id = ++outSeq;
+    const partSize = 3200;
+    const parts = [];
+    for (let i = 0; i < raw.length; i += partSize) parts.push(raw.slice(i, i + partSize));
+    parts.forEach((d, i) => {
+      window.gui?.send(JSON.stringify({ t: 'chunk', id, i, n: parts.length, d }));
+    });
   }
 
-  function makeButton(label, onClick, title) {
+  function makeIcon(kind) {
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '1.8');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    const path = document.createElementNS(SVG_NS, 'path');
+    if (kind === 'sharefs' || kind === 'shared') {
+      path.setAttribute('d', 'M18 5a2.5 2.5 0 1 0 0 .01M6 12a2.5 2.5 0 1 0 0 .01M18 19a2.5 2.5 0 1 0 0 .01M8.3 10.9l7.4-4.8M8.3 13.1l7.4 4.8');
+    } else if (kind === 'cloud') {
+      path.setAttribute('d', 'M6.5 18.5h10.8a4.2 4.2 0 0 0 .8-8.3A5.8 5.8 0 0 0 6.9 8.4a3.8 3.8 0 0 0-.4 10.1Z');
+    } else if (kind === 'opfs' || kind === 'browser-storage') {
+      path.setAttribute('d', 'M4 7c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3Zm0 5c0 1.7 3.6 3 8 3s8-1.3 8-3M4 7v10c0 1.7 3.6 3 8 3s8-1.3 8-3V7');
+    } else {
+      path.setAttribute('d', 'M3 7V5h6l2 2h10v12H3Z');
+    }
+    svg.appendChild(path);
+    return svg;
+  }
+
+  function hideToast() {
+    if (toastTimer) {
+      clearTimeout(toastTimer);
+      toastTimer = null;
+    }
+    toastEl.hidden = true;
+    toastTitleEl.textContent = '';
+    toastDetailEl.textContent = '';
+    toastDetailEl.hidden = true;
+    toastActionsEl.replaceChildren();
+    toastActionsEl.hidden = true;
+  }
+
+  function showToast({ text, kind = 'info', detail = '', action = null, target = null, seq = 0 }) {
+    const cleanText = typeof text === 'string' ? text.trim() : '';
+    if (!cleanText) {
+      hideToast();
+      return;
+    }
+    if (seq && seq === lastNoticeSeq && !toastEl.hidden && toastTitleEl.textContent === cleanText) {
+      return;
+    }
+    if (seq) lastNoticeSeq = seq;
+
+    if (toastTimer) {
+      clearTimeout(toastTimer);
+      toastTimer = null;
+    }
+
+    const resolvedKind = kind || 'info';
+    toastEl.dataset.kind = resolvedKind;
+    toastTitleEl.textContent = cleanText;
+
+    const cleanDetail = typeof detail === 'string' ? detail.trim() : '';
+    if (cleanDetail) {
+      toastDetailEl.textContent = cleanDetail;
+      toastDetailEl.hidden = false;
+    } else {
+      toastDetailEl.textContent = '';
+      toastDetailEl.hidden = true;
+    }
+
+    toastActionsEl.replaceChildren();
+    if (action === 'lazy_unmount' && target) {
+      const btn = makeButton('Lazy unmount', () => {
+        hideToast();
+        send({ t: 'unmount', target, lazy: true });
+      });
+      toastActionsEl.append(btn);
+      toastActionsEl.hidden = false;
+    } else {
+      toastActionsEl.hidden = true;
+    }
+
+    toastEl.hidden = false;
+
+    if (resolvedKind === 'info' || resolvedKind === 'success') {
+      toastTimer = setTimeout(() => {
+        hideToast();
+      }, 4200);
+    }
+  }
+
+  toastCloseBtn.addEventListener('click', hideToast);
+
+  function insertPastedText(text) {
+    if (typeof text !== 'string' || !text) return;
+    const el = document.activeElement;
+    if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement)) return;
+    if (el.disabled || el.readOnly) return;
+    const clean = el instanceof HTMLInputElement ? text.replace(/[\r\n]+/g, '') : text;
+    const start = el.selectionStart ?? el.value.length;
+    const end = el.selectionEnd ?? el.value.length;
+    let insert = clean;
+    if (el.maxLength > 0) {
+      const room = Math.max(0, el.maxLength - (el.value.length - (end - start)));
+      insert = clean.slice(0, room);
+    }
+    el.setRangeText(insert, start, end, 'end');
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+
+  function copyOrCutSelection(cut) {
+    const el = document.activeElement;
+    let text = '';
+    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+      if (el.type === 'password') return;
+      const start = el.selectionStart ?? 0;
+      const end = el.selectionEnd ?? 0;
+      if (end > start) {
+        text = el.value.slice(start, end);
+        if (cut && !el.disabled && !el.readOnly) {
+          el.setRangeText('', start, end, 'start');
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+      }
+    } else if (!cut) {
+      text = window.getSelection()?.toString() || '';
+    }
+    if (text) send({ t: 'copy_text', text });
+  }
+
+  function makeButton(label, onClick, className, title) {
     const el = document.createElement('button');
     el.type = 'button';
     el.textContent = label;
+    if (className) el.className = className;
     if (title) el.title = title;
     el.addEventListener('click', onClick);
     return el;
   }
 
+  function makePill(label, className, title) {
+    const el = document.createElement('span');
+    el.className = className ? `pill ${className}` : 'pill';
+    el.textContent = label;
+    if (title) el.title = title;
+    return el;
+  }
+
+  function setAddMode(nextMode) {
+    const mode = ['host', 'storage', 'share'].includes(nextMode) ? nextMode : 'host';
+    addMode = mode;
+    if (addForm.elements.kind.value !== mode) {
+      addForm.elements.kind.value = mode;
+    }
+    for (const pill of root.querySelectorAll('[data-add-mode]')) {
+      const active = pill.dataset.addMode === mode;
+      pill.classList.toggle('active', active);
+      pill.setAttribute('aria-pressed', String(active));
+    }
+    addForm.hidden = mode === 'share';
+    sharedForm.hidden = mode !== 'share';
+    syncAddSourceUi();
+  }
+
+  function syncAllowOtherInputs() {
+    const allowed = Boolean(state.user_allow_other);
+    const localInput = addForm.elements.allow_other;
+    const sharedInput = sharedForm.elements.allow_other;
+    if (localInput) {
+      localInput.disabled = !allowed;
+      if (!allowed) localInput.checked = false;
+    }
+    if (sharedInput) {
+      sharedInput.disabled = !allowed;
+      if (!allowed) sharedInput.checked = false;
+    }
+    const hintText = allowed
+      ? 'Visible to other local accounts (governed by chmod/setfacl)'
+      : 'Requires user_allow_other in /etc/fuse.conf';
+    const localHint = query('[data-allow-other-hint]');
+    const sharedHint = query('[data-shared-allow-other-hint]');
+    if (localHint) localHint.textContent = hintText;
+    if (sharedHint) sharedHint.textContent = hintText;
+  }
+
   function syncAddSourceUi() {
-    const kind = addForm.elements.kind.value;
+    const kind = addMode === 'share' ? 'share' : addForm.elements.kind.value;
     const helper = Boolean(state.helper_mode);
     for (const item of root.querySelectorAll('[data-source]')) {
       item.hidden = item.dataset.source !== kind;
     }
     query('[data-helper]').hidden = !helper;
+    const directNote = query('[data-direct-note]');
+    if (directNote) directNote.hidden = helper;
     query('[data-save]').hidden = helper || kind !== 'host';
     query('[data-browser-limitation]').textContent = state.helper_reason || '';
     for (const field of ['url', 'token']) {
@@ -314,9 +516,11 @@
     }
     connectBtn.textContent = kind === 'storage' ? 'Mount storage' : helper ? 'Connect folder' : 'Choose folder…';
     connectBtn.disabled = !state.ready_for_consent || Boolean(state.submitting);
+    connectShareBtn.disabled = Boolean(state.submitting);
     const origin = state.origin || 'http://127.0.0.1:8787';
     const flags = `${addForm.elements.writable.checked ? ' --write' : ''}${addForm.elements.execute.checked ? ' --execute' : ''}`;
     query('[data-helper-command]').textContent = `os-local-helper --root /path/to/folder --origin ${origin}${flags}`;
+    syncAllowOtherInputs();
   }
 
   function renderTabs() {
@@ -331,12 +535,155 @@
     }
   }
 
+  function renderSubviews() {
+    for (const pill of root.querySelectorAll('[data-subview]')) {
+      const active = pill.dataset.subview === activeSubview;
+      pill.classList.toggle('active', active);
+      pill.setAttribute('aria-pressed', String(active));
+    }
+    for (const pane of root.querySelectorAll('[data-subpane]')) {
+      pane.hidden = pane.dataset.subpane !== activeSubview;
+    }
+  }
+
+  function basename(path) {
+    const trimmed = String(path || '').replace(/\/+$/, '');
+    if (!trimmed) return '/';
+    const idx = trimmed.lastIndexOf('/');
+    return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
+  }
+
   function renderMounted() {
     const attachments = Array.isArray(state.attachments) ? state.attachments : [];
+    const sources = Array.isArray(state.sources) ? state.sources : [];
+    const userMounts = attachments.filter(m => m.user_mount || m.target === '/mnt/cloud' || m.target.startsWith('/mnt/cloud/'));
+
+    query('[data-count-user]').textContent = String(userMounts.length);
+    query('[data-count-system]').textContent = String(attachments.length);
+    query('[data-count-saved]').textContent = String(sources.length);
+    query('[data-selected]').textContent = state.selected || '';
+
+    // 1. Your mounts (clean card list)
+    const cardsHost = query('[data-user-mounts]');
+    const existingExt = cardsHost.querySelector('input[aria-label="Extension name"]');
+    if (existingExt) extensionNameDraft = existingExt.value;
+    cardsHost.replaceChildren();
+    query('[data-empty]').hidden = userMounts.length > 0;
+    cardsHost.hidden = userMounts.length === 0;
+
+    for (const m of userMounts) {
+      const card = document.createElement('article');
+      card.className = 'mount-card';
+      card.dataset.path = m.target;
+      card.classList.toggle('selected', m.target === state.selected);
+
+      const top = document.createElement('div');
+      top.className = 'mount-card-top';
+
+      const idWrap = document.createElement('div');
+      idWrap.className = 'mount-card-id';
+      const ico = document.createElement('div');
+      ico.className = 'mount-card-ico';
+      ico.append(makeIcon(m.fstype));
+
+      const titles = document.createElement('div');
+      titles.className = 'mount-card-titles';
+      const titleEl = document.createElement('div');
+      titleEl.className = 'mount-card-name';
+      titleEl.textContent = basename(m.target);
+      const pathBtn = makeButton(m.target, () => send({ t: 'select_mount', target: m.target }), 'mount-card-path');
+      titles.append(titleEl, pathBtn);
+      idWrap.append(ico, titles);
+
+      const pills = document.createElement('div');
+      pills.className = 'mount-pills';
+      pills.append(makePill(m.read_only ? 'RO' : 'RW', m.read_only ? 'pill-ro' : 'pill-rw'));
+      if (m.allow_other) pills.append(makePill('allow_other', 'pill-accent'));
+      if (m.noexec) pills.append(makePill('noexec'));
+      if (m.health && m.health !== 'connected') {
+        pills.append(makePill(m.health, m.health === 'revoked' ? 'pill-danger' : 'pill-warn'));
+      }
+      if (m.uncertain_writes) {
+        pills.append(makePill('uncertain writes', 'pill-warn'));
+      }
+      top.append(idWrap, pills);
+
+      const meta = document.createElement('div');
+      meta.className = 'mount-card-meta';
+      const kindSpan = document.createElement('span');
+      kindSpan.textContent = m.kind_label || m.fstype;
+      meta.append(kindSpan);
+      if (m.mode_str && m.mode_str !== '—') {
+        meta.append(makePill(m.mode_str, 'pill-mono', 'POSIX directory mode'));
+      }
+      if (m.busy_summary) {
+        meta.append(makePill(`busy: ${m.busy_summary}`, 'pill-warn', m.busy_summary));
+      }
+
+      const actions = document.createElement('div');
+      actions.className = 'mount-card-actions';
+      actions.append(makeButton('Open in Files', () => send({ t: 'open_in_files', target: m.target })));
+
+      if (m.can_remount_rw) {
+        const nextWritable = Boolean(m.read_only);
+        actions.append(makeButton(
+          nextWritable ? 'Remount RW' : 'Remount RO',
+          () => send({ t: 'remount', target: m.target, writable: nextWritable }),
+          '',
+          nextWritable ? 'Switch mount to read-write' : 'Switch mount to read-only',
+        ));
+      }
+
+      if (m.publishable) {
+        actions.append(makeButton('Publish', () => {
+          state.tab = 'publish';
+          renderTabs();
+          send({ t: 'select_tab', tab: 'publish' });
+          if ([...exportForm.elements.source.options].some(o => o.value === m.target)) {
+            exportForm.elements.source.value = m.target;
+          }
+        }));
+      }
+
+      if (m.can_unmount) {
+        actions.append(makeButton(
+          m.is_private_ext ? 'Deactivate' : 'Unmount',
+          () => send({ t: 'unmount', target: m.target, lazy: false }),
+          'danger-btn',
+        ));
+        if (m.busy_summary) {
+          actions.append(makeButton(
+            'Lazy unmount',
+            () => send({ t: 'unmount', target: m.target, lazy: true }),
+          ));
+        }
+      }
+
+      card.append(top, meta, actions);
+
+      if (m.can_activate_package && m.source_id) {
+        const pkgRow = document.createElement('div');
+        pkgRow.className = 'mount-pkg-row';
+        const label = document.createElement('label');
+        label.textContent = 'Extension name';
+        const input = document.createElement('input');
+        input.value = extensionNameDraft || 'tools';
+        input.maxLength = 80;
+        input.setAttribute('aria-label', 'Extension name');
+        input.addEventListener('input', () => { extensionNameDraft = input.value; });
+        label.append(input);
+        pkgRow.append(label, makeButton('Activate package', () => {
+          send({ t: 'activate_package', source_id: m.source_id, name: input.value });
+        }));
+        card.append(pkgRow);
+      }
+
+      cardsHost.append(card);
+    }
+
+    // 2. System view (full findmnt-style attachments table + Filesystems)
     const tbody = query('[data-mounts]');
     tbody.replaceChildren();
-    query('[data-empty]').hidden = attachments.some(m => m.user_mount);
-    query('.mount-table-scroll').hidden = attachments.length === 0;
     for (const m of attachments) {
       const row = tbody.insertRow();
       row.dataset.path = m.target;
@@ -350,93 +697,87 @@
       if (m.busy_summary) busyCell.title = m.busy_summary;
     }
 
-    const current = attachments.find(m => m.target === state.selected);
-    const details = query('[data-details]');
-    details.hidden = !current;
-    const actions = query('[data-mount-actions]');
-    const existingExt = actions.querySelector('input[aria-label="Extension name"]');
-    if (existingExt) extensionNameDraft = existingExt.value;
-    actions.replaceChildren();
-    query('[data-selected]').textContent = current ? current.target : '';
-    if (current) {
-      query('[data-description]').textContent = [
-        current.source_label,
-        current.health,
-        ...(current.options || []),
-        current.uncertain_writes ? 'Some writes may not have completed' : '',
-      ].filter(Boolean).join(' · ');
-      actions.append(makeButton('Open in Files', () => send({ t: 'open_in_files', target: current.target })));
-      if (current.can_unmount) {
-        actions.append(makeButton(
-          current.is_private_ext ? 'Deactivate' : 'Unmount',
-          () => send({ t: 'unmount', target: current.target, lazy: false }),
-        ));
-        actions.append(makeButton(
-          'Lazy unmount',
-          () => send({ t: 'unmount', target: current.target, lazy: true }),
-        ));
-      }
-      if (current.can_activate_package && current.source_id) {
-        const label = document.createElement('label');
-        label.textContent = 'Extension name';
-        const input = document.createElement('input');
-        input.value = extensionNameDraft || 'tools';
-        input.maxLength = 80;
-        input.setAttribute('aria-label', 'Extension name');
-        input.addEventListener('input', () => { extensionNameDraft = input.value; });
-        label.append(input);
-        actions.append(label, makeButton('Activate package', () => {
-          send({ t: 'activate_package', source_id: current.source_id, name: input.value });
-        }));
-      }
-    }
-
     const fsList = query('[data-filesystems]');
     fsList.replaceChildren();
     for (const f of (state.filesystems || [])) {
       const li = document.createElement('li');
-      li.textContent = `${f.label} · ${f.fstype} · ${f.bfree} of ${f.blocks} blocks free`;
+      li.className = 'fs-item';
+      const meta = document.createElement('div');
+      meta.className = 'fs-meta';
+      const strong = document.createElement('strong');
+      strong.textContent = f.label || f.fstype;
+      const sub = document.createElement('small');
+      sub.textContent = `${f.fstype} · ${f.bfree} of ${f.blocks} blocks free`;
+      meta.append(strong, sub);
+
+      const barWrap = document.createElement('div');
+      barWrap.className = 'fs-bar-wrap';
+      const pct = f.blocks > 0 ? Math.min(100, Math.max(0, Math.round(((f.blocks - f.bfree) / f.blocks) * 100))) : 0;
+      const bar = document.createElement('div');
+      bar.className = 'fs-bar';
+      const fill = document.createElement('span');
+      fill.style.width = `${pct}%`;
+      bar.append(fill);
+      const pctLabel = document.createElement('small');
+      pctLabel.textContent = `${pct}% used`;
+      barWrap.append(bar, pctLabel);
+
+      li.append(meta, barWrap);
       fsList.append(li);
     }
 
-    const expList = query('[data-exports]');
-    expList.replaceChildren();
-    for (const e of (state.exports || [])) {
-      const li = document.createElement('li');
-      li.textContent = `${e.name} · ${e.address} · ${e.active_clients} clients`;
-      expList.append(li);
-    }
-
+    // 3. Saved sources view
     const srcList = query('[data-sources]');
     srcList.replaceChildren();
-    for (const s of (state.sources || [])) {
+    query('[data-sources-empty]').hidden = sources.length > 0;
+    for (const s of sources) {
       const li = document.createElement('li');
-      li.textContent = `${s.label} · ${s.id} · ${s.state}`;
-      if (s.can_manage) {
-        li.append(makeButton('Forget', () => send({ t: 'forget_source', source_id: s.id })));
-      }
+      li.className = 'source-item';
+
+      const meta = document.createElement('div');
+      meta.className = 'source-meta';
+      const head = document.createElement('div');
+      head.className = 'mount-share-head';
+      const strong = document.createElement('strong');
+      strong.textContent = s.label || s.kind;
+      const stateClass = s.state === 'granted' ? 'pill-rw' : s.state === 'needs_renewal' ? 'pill-warn' : 'pill-ro';
+      head.append(strong, makePill(s.state.replace(/_/g, ' '), stateClass));
+      const sub = document.createElement('small');
+      sub.textContent = `${s.kind} · ${s.id}`;
+      meta.append(head, sub);
+
+      const actions = document.createElement('div');
+      actions.className = 'mount-actions';
       if (s.can_mount) {
-        li.append(makeButton('Mount', () => send({
+        actions.append(makeButton('Mount', () => send({
           t: 'mount_existing_source',
           source_id: s.id,
           kind: s.kind,
           name: addForm.elements.name.value,
           writable: Boolean(s.writable),
           execute: Boolean(s.execute),
-        })));
+          allow_other: Boolean(addForm.elements.allow_other?.checked),
+        }), 'primary'));
       }
       if (s.can_renew) {
-        li.append(makeButton('Renew & Mount', () => send({
+        actions.append(makeButton('Renew & Mount', () => send({
           t: 'renew_and_mount',
           source_id: s.id,
           kind: s.kind,
           name: addForm.elements.name.value,
           writable: Boolean(s.writable),
           execute: Boolean(s.execute),
-        })));
+          allow_other: Boolean(addForm.elements.allow_other?.checked),
+        }), 'primary'));
       }
+      if (s.can_manage) {
+        actions.append(makeButton('Forget', () => send({ t: 'forget_source', source_id: s.id })));
+      }
+      li.append(meta, actions);
       srcList.append(li);
     }
+
+    renderSubviews();
   }
 
   function renderPublish() {
@@ -462,11 +803,20 @@
     for (const grant of exports) {
       const row = document.createElement('li');
       const info = document.createElement('div');
+      const head = document.createElement('div');
+      head.className = 'mount-share-head';
       const name = document.createElement('strong');
-      const detail = document.createElement('small');
-      const address = document.createElement('input');
       name.textContent = grant.name;
+      const transports = Array.isArray(grant.transports) ? grant.transports : [];
+      const crossTab = transports.includes('relay') || transports.includes('p2p');
+      const scopeLabel = crossTab ? 'cross-tab' : 'this tab only';
+      head.append(name, makePill(scopeLabel, crossTab ? 'pill-rw' : 'pill-warn'));
+      if (grant.active_clients > 0) {
+        head.append(makePill(`${grant.active_clients} active`));
+      }
+      const detail = document.createElement('small');
       detail.textContent = `OS permissions${grant.password_protected ? ' or password' : ''} · until ${new Date(grant.expires_at).toLocaleTimeString()}`;
+      const address = document.createElement('input');
       address.value = grant.address;
       address.readOnly = true;
       address.setAttribute('aria-label', 'Export address');
@@ -477,7 +827,7 @@
         makeButton('Copy address', () => send({ t: 'copy_address', address: address.value })),
         makeButton('Stop publishing', () => send({ t: 'revoke_export', id: grant.id })),
       );
-      info.append(name, detail, address);
+      info.append(head, detail, address);
       row.append(info, actions);
       shares.append(row);
     }
@@ -494,19 +844,32 @@
       sharedForm.reset();
       query('[data-mount-path]').textContent = '/mnt/local/project';
       query('[data-shared-path]').textContent = '/mnt/shared/shared';
-      addForm.elements.kind.dispatchEvent(new Event('change'));
+      setAddMode('host');
+    }
+    if (msg.add_mode && ['host', 'storage', 'share'].includes(msg.add_mode)) {
+      setAddMode(msg.add_mode);
     }
     if (Array.isArray(msg.clear_fields)) {
       if (msg.clear_fields.includes('token')) addForm.elements.token.value = '';
       if (msg.clear_fields.includes('password')) sharedForm.elements.password.value = '';
       if (msg.clear_fields.includes('export_password')) exportForm.elements.password.value = '';
     }
-    noticeEl.textContent = typeof msg.notice === 'string' ? msg.notice : '';
+    if (typeof msg.notice === 'string' && msg.notice.trim()) {
+      showToast({
+        text: msg.notice,
+        kind: msg.notice_kind || 'info',
+        detail: msg.notice_detail || '',
+        action: msg.notice_action || null,
+        target: msg.notice_target || null,
+        seq: msg.notice_seq || 0,
+      });
+    } else {
+      hideToast();
+    }
     renderTabs();
     renderMounted();
     renderPublish();
     syncAddSourceUi();
-    connectShareBtn.disabled = Boolean(state.submitting);
   }
 
   function dispatch(msg) {
@@ -541,14 +904,20 @@
     if (msg.t === 'snapshot') {
       applySnapshot(msg);
     } else if (msg.t === 'notice') {
-      noticeEl.textContent = typeof msg.text === 'string' ? msg.text : '';
+      showToast({
+        text: typeof msg.text === 'string' ? msg.text : '',
+        kind: msg.kind || 'info',
+        detail: msg.detail || '',
+        seq: msg.seq || 0,
+      });
       state.submitting = Boolean(msg.submitting);
       syncAddSourceUi();
-      connectShareBtn.disabled = Boolean(state.submitting);
+    } else if (msg.t === 'paste') {
+      insertPastedText(msg.text);
     }
   }
 
-  // Tab bar interaction + ARIA roving tabindex keyboard navigation.
+  // Primary 3-tab bar + ARIA roving tabindex keyboard navigation.
   const tabs = [...root.querySelectorAll('[data-pane]')];
   for (const tab of tabs) {
     tab.addEventListener('click', () => {
@@ -575,17 +944,44 @@
     });
   }
 
-  query('[data-action="add"]').addEventListener('click', () => {
+  // Sub-view pills (Your mounts | System | Saved)
+  for (const pill of root.querySelectorAll('[data-subview]')) {
+    pill.addEventListener('click', () => {
+      activeSubview = pill.dataset.subview;
+      renderSubviews();
+    });
+  }
+
+  // Add / Connect mode pills
+  for (const pill of root.querySelectorAll('[data-add-mode]')) {
+    pill.addEventListener('click', () => {
+      setAddMode(pill.dataset.addMode);
+    });
+  }
+
+  function openAddTab() {
     state.tab = 'add';
     renderTabs();
     send({ t: 'select_tab', tab: 'add' });
-  });
+  }
+  query('[data-action="add"]').addEventListener('click', openAddTab);
+  query('[data-action="add-top"]').addEventListener('click', openAddTab);
   query('[data-action="refresh"]').addEventListener('click', () => send({ t: 'refresh' }));
   query('[data-action="sharing-refresh"]').addEventListener('click', () => send({ t: 'refresh' }));
 
-  addForm.elements.kind.addEventListener('change', syncAddSourceUi);
+  addForm.elements.kind.addEventListener('change', () => {
+    setAddMode(addForm.elements.kind.value);
+  });
   addForm.elements.writable.addEventListener('change', syncAddSourceUi);
   addForm.elements.execute.addEventListener('change', syncAddSourceUi);
+
+  document.addEventListener('keydown', e => {
+    if (e.isComposing || e.keyCode === 229 || e.altKey || !(e.metaKey || e.ctrlKey)) return;
+    const k = e.key.toLowerCase();
+    if (k === 'c' || k === 'x') {
+      copyOrCutSelection(k === 'x');
+    }
+  });
   addForm.elements.name.addEventListener('input', () => {
     query('[data-mount-path]').textContent = '/mnt/local/' + addForm.elements.name.value;
   });
@@ -598,9 +994,10 @@
     const writable = addForm.elements.writable.checked;
     const execute = addForm.elements.execute.checked;
     const cloud = addForm.elements.cloud.checked;
-    noticeEl.textContent = '';
+    const allow_other = Boolean(addForm.elements.allow_other?.checked);
+    hideToast();
     if (kind === 'storage') {
-      send({ t: 'mount_opfs', name, writable, execute, cloud });
+      send({ t: 'mount_opfs', name, writable, execute, cloud, allow_other });
     } else if (state.helper_mode) {
       send({
         t: 'mount_helper',
@@ -610,6 +1007,7 @@
         writable,
         execute,
         cloud,
+        allow_other,
       });
     } else {
       send({
@@ -619,6 +1017,7 @@
         execute,
         cloud,
         save: addForm.elements.save.checked,
+        allow_other,
       });
     }
   }
@@ -633,7 +1032,7 @@
   function submitExport(event) {
     event?.preventDefault?.();
     if (!exportForm.reportValidity() || !exportForm.elements.source.value) return;
-    noticeEl.textContent = '';
+    hideToast();
     send({
       t: 'publish_export',
       source: exportForm.elements.source.value,
@@ -657,7 +1056,7 @@
   function submitShared(event) {
     event?.preventDefault?.();
     if (!sharedForm.reportValidity() || state.submitting) return;
-    noticeEl.textContent = '';
+    hideToast();
     send({
       t: 'connect_share',
       name: sharedForm.elements.name.value,
@@ -665,6 +1064,7 @@
       password: sharedForm.elements.password.value,
       writable: sharedForm.elements.writable.checked,
       execute: sharedForm.elements.execute.checked,
+      allow_other: Boolean(sharedForm.elements.allow_other?.checked),
     });
   }
   connectShareBtn.addEventListener('click', submitShared);
@@ -686,6 +1086,6 @@
     try { dispatch(JSON.parse(raw)); } catch {}
   };
 
-  syncAddSourceUi();
+  setAddMode('host');
   send({ t: 'ready' });
 })();

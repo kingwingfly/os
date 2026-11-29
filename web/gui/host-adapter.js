@@ -348,13 +348,7 @@ export class HostPresentationAdapter {
     });
     if (cmd.document) {
       const loader = make('div', 'surface-loading');
-      loader.setAttribute('role', 'status');
-      loader.setAttribute('aria-live', 'polite');
-      const spin = make('span', 'loading-spinner');
-      spin.setAttribute('aria-hidden', 'true');
-      const lbl = make('span', 'surface-loading-label');
-      lbl.textContent = 'Loading…';
-      loader.append(spin, lbl);
+      loader.setAttribute('aria-hidden', 'true');
       content.append(loader);
       try {
         s.frame = await documentFrame(cmd.document, s.titleText || 'Document', {

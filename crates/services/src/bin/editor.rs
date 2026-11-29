@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use abi::gui::{
     ClientEvent, ClientReq, DocumentSource, EDITOR_BUNDLE, MAX_EXPORT_INLINE, Rect, SOCKET, Size,
-    SurfaceId, SurfaceKind, SurfaceRole, SurfaceSpec, frame, sha256_hex, take_frame,
+    SurfaceId, SurfaceKind, SurfaceRole, SurfaceSpec, TransferItem, frame, sha256_hex, take_frame,
 };
 use abi::socket::{MSG_CMSG_CLOEXEC, MSG_DONTWAIT, MSG_NOSIGNAL};
 use abi::{Call, Errno, FdRef, Stat};
@@ -243,6 +243,17 @@ fn load_file_with_revision(path: &str) -> Result<LoadedFile, String> {
                 serde_json::from_value(stat_val).map_err(|_| "invalid stat".to_owned())?;
             if st.is_dir() {
                 return Err("This is a directory".into());
+            }
+            let ftype = st.mode & abi::S_IFMT;
+            if ftype != abi::S_IFREG {
+                let kind_name = match ftype {
+                    abi::S_IFCHR => "character device",
+                    0o060_000 => "block device",
+                    0o010_000 => "named pipe",
+                    abi::S_IFSOCK => "socket",
+                    _ => "special file",
+                };
+                return Err(format!("Cannot edit a {kind_name}"));
             }
             if st.size > MAX_EDIT_BYTES as u64 {
                 return Err("File exceeds 2 MB; download it to edit locally".into());
@@ -533,6 +544,8 @@ impl SeatConn {
 enum PendingReq {
     DocumentReply,
     ExportFile,
+    ClipboardRead,
+    ClipboardWrite,
 }
 
 struct EditorApp {
@@ -759,6 +772,16 @@ impl EditorApp {
             EditorUiMsg::ReloadFromDisk {} => {
                 self.handle_reload_from_disk()?;
             }
+            EditorUiMsg::CopyText { text } => {
+                self.seat.queue(&ClientReq::ClipboardWrite {
+                    surface_id: self.surface_id,
+                    item: TransferItem {
+                        mime: "text/plain".into(),
+                        data: text.into_bytes().into(),
+                    },
+                })?;
+                self.pending_reqs.push_back(PendingReq::ClipboardWrite);
+            }
         }
         Ok(())
     }
@@ -782,6 +805,17 @@ impl EditorApp {
                     }
                     ClientEvent::DocumentMessage { text, .. } => {
                         self.handle_doc_message(&text)?;
+                    }
+                    ClientEvent::PasteRequested { surface_id } if surface_id == self.surface_id => {
+                        self.seat.queue(&ClientReq::ClipboardRead { surface_id })?;
+                        self.pending_reqs.push_back(PendingReq::ClipboardRead);
+                    }
+                    ClientEvent::Clipboard { item } => {
+                        if self.pending_reqs.front() == Some(&PendingReq::ClipboardRead) {
+                            let _ = self.pending_reqs.pop_front();
+                        }
+                        let text = String::from_utf8_lossy(&item.data).into_owned();
+                        self.send_doc_msg(&EditorHostMsg::Paste { text })?;
                     }
                     ClientEvent::Error { errno } => {
                         if self.pending_reqs.pop_front() == Some(PendingReq::ExportFile) {
@@ -886,7 +920,7 @@ fn run() -> Result<(), Errno> {
     let mut seat = SeatConn::connect()?;
     seat.send_blocking(&ClientReq::Hello {
         versions: vec![1],
-        required: vec!["document".into(), "export".into()],
+        required: vec!["document".into(), "export".into(), "clipboard".into()],
     })?;
     match seat.recv_blocking()? {
         ClientEvent::Hello { version: 1 } => {}

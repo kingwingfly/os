@@ -220,6 +220,42 @@ function resolveProcFd(anchor, rawPath, info = false) {
   const guestFd = Number(match[2]);
   return { guestFd, found: fds.get(guestFd) ?? null, procPath: norm };
 }
+function currentIdentity() {
+  if (!identity && channel) {
+    try {
+      const answer = host('getcreds', {});
+      if (answer && !answer.errno) identity = answer;
+    } catch { /* fall back to default uid/gid */ }
+  }
+  const uid = identity?.uid ?? 0;
+  const gid = identity?.gid ?? 0;
+  return {
+    uid,
+    gid,
+    user: identity?.user || (uid === 0 ? 'root' : String(uid)),
+    group: identity?.group || (gid === 0 ? 'root' : String(gid)),
+    groups: identity?.groups ?? [],
+  };
+}
+function syntheticStat(fields = {}) {
+  const cred = currentIdentity();
+  const now = Math.floor(Date.now() / 1000);
+  return {
+    dev: 0,
+    ino: 0,
+    mode: 0o100644,
+    nlink: 1,
+    uid: cred.uid,
+    gid: cred.gid,
+    user: cred.user,
+    group: cred.group,
+    size: 0,
+    mtime: now,
+    ctime: now,
+    atime: now,
+    ...fields,
+  };
+}
 function procInfo(anchor, path) {
   const entry = resolveProcFd(anchor, path, true);
   if (!entry) return null;
@@ -229,7 +265,7 @@ function procInfo(anchor, path) {
   const access = found.writable ? (found.read || found.readable ? O_RDWR : O_WRONLY) : O_RDONLY;
   const flags = access | (found.append ? O_APPEND : 0) | (cloexec.has(guestFd) ? O_CLOEXEC : 0);
   const data = encoder.encode(`pos:\t${found.pos ?? 0}\nflags:\t0${flags.toString(8)}\n`);
-  return { data, stat: { ino: guestFd + 1, mode: 0o100400, nlink: 1, uid: identity.uid, gid: identity.gid, size: data.length } };
+  return { data, stat: syntheticStat({ ino: guestFd + 1, mode: 0o100400, nlink: 1, size: data.length }) };
 }
 
 function openProcInfo(info, flags) {
@@ -246,10 +282,22 @@ function procFdDirectory(path) {
   const match = /^\/(?:proc\/(self|[0-9]+)\/(fd|fdinfo)|dev\/(fd))\/?$/.exec(path);
   if (!match || (match[1] && match[1] !== 'self' && Number(match[1]) !== process.pid) || !hasProcFsMount(path)) return null;
   const info = match[2] === 'fdinfo';
-  return Array.from(fds.keys()).sort((a, b) => a - b).map(fd => ({
-    name: String(fd), ino: fd + 1, type: info ? REGULAR_FILE : SYMBOLIC_LINK,
-    stat: { ino: fd + 1, mode: info ? 0o100400 : 0o120700, nlink: 1, uid: identity.uid, gid: identity.gid },
-  }));
+  return Array.from(fds.keys()).sort((a, b) => a - b).map(fd => {
+    let link;
+    if (!info) {
+      try { link = linkTextFor(fds.get(fd)); } catch { link = ''; }
+    }
+    return {
+      name: String(fd), ino: fd + 1, type: info ? REGULAR_FILE : SYMBOLIC_LINK,
+      stat: syntheticStat({
+        ino: fd + 1,
+        mode: info ? 0o100400 : 0o120700,
+        nlink: 1,
+        size: link ? link.length : 0,
+        ...(link != null ? { link } : {}),
+      }),
+    };
+  });
 }
 
 function linkTextFor(found) {
@@ -563,11 +611,11 @@ function statOf(found) {
   if (found.procInfo) return found.stat;
   if (found.kind === 'kfd') return vfsCall('fstat', { kfd: found.kfd });
   if (found.preopen) return vfsCall('statat', { dirfd: OS_FD_ROOT, path: '/', follow: true });
-  if (found.kind === 'unix-sock') return { ino: found.sockId, filetype: filetype(found), mode: 0o140777 };
-  if (found.kind === 'inet-sock') return { ino: 0, filetype: SOCKET_STREAM, mode: 0o140777 };
-  if (found.kind === 'pty') return { ino: found.number, filetype: CHARACTER_DEVICE, mode: 0o020600 };
-  if (STDIO.has(found.kind)) return { filetype: filetype(found), mode: found.tty ? 0o020620 : 0o010600 };
-  return found.stat ?? { filetype: REGULAR_FILE, mode: 0o100644, size: found.size ?? 0 };
+  if (found.kind === 'unix-sock') return syntheticStat({ ino: found.sockId, filetype: filetype(found), mode: 0o140777 });
+  if (found.kind === 'inet-sock') return syntheticStat({ ino: 0, filetype: SOCKET_STREAM, mode: 0o140777 });
+  if (found.kind === 'pty') return syntheticStat({ ino: found.number, filetype: CHARACTER_DEVICE, mode: 0o020600 });
+  if (STDIO.has(found.kind)) return syntheticStat({ filetype: filetype(found), mode: found.tty ? 0o020620 : 0o010600 });
+  return found.stat ?? syntheticStat({ filetype: REGULAR_FILE, mode: 0o100644, size: found.size ?? 0 });
 }
 function* fstat(found) { return statOf(found); }
 
@@ -3324,7 +3372,8 @@ function osBatch(calls) {
         else if (found.kind === 'kfd') {
           arg.path = `/proc/self/fd/${found.kfd}`;
         } else if (call.lstat || call.fstat_at) {
-          results.push({ ok: { dev: 0, ino: guestFd, mode: 0o120700, nlink: 1, uid: identity.uid, gid: identity.gid, size: linkTextFor(found).length } });
+          const link = linkTextFor(found);
+          results.push({ ok: syntheticStat({ dev: 0, ino: guestFd, mode: 0o120700, nlink: 1, size: link.length, link }) });
           continue;
         } else if (call.pread) {
           if (found.preopen) throw new Errno(ERRNO.EISDIR);

@@ -29,14 +29,27 @@
   </aside>
 
   <main class="settings-main">
-    <p class="banner banner-error" data-error role="alert" hidden></p>
-    <p class="banner banner-notice" data-notice role="status" hidden></p>
+    <div class="toast-stack" aria-live="polite">
+      <div class="toast toast-error" data-error-toast hidden>
+        <span class="toast-dot" aria-hidden="true"></span>
+        <span class="toast-text" data-error role="alert"></span>
+        <button type="button" class="toast-close" data-toast-close="error" aria-label="Dismiss">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+        </button>
+      </div>
+      <div class="toast toast-notice" data-notice-toast hidden>
+        <span class="toast-dot" aria-hidden="true"></span>
+        <span class="toast-text" data-notice role="status"></span>
+        <button type="button" class="toast-close" data-toast-close="notice" aria-label="Dismiss">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+        </button>
+      </div>
+    </div>
 
     <section role="tabpanel" id="settings-pane-accounts" aria-labelledby="settings-tab-accounts" data-view="accounts">
       <div class="pane-head">
         <div>
           <h1>Accounts &amp; Cloud</h1>
-          <p class="pane-sub">Optional remote ServiceAuth v2 credentials. Local OS accounts stay strictly separate.</p>
         </div>
         <button type="button" class="btn-secondary" data-action="refresh">Refresh</button>
       </div>
@@ -45,7 +58,6 @@
         <header class="card-head">
           <div>
             <h2>Cloud / Cluster Credentials</h2>
-            <p class="card-sub">Activates optional <code>/mnt/cloud</code> and scoped remote device attachments.</p>
           </div>
           <span class="badge" data-cloud-badge>Offline / Signed out</span>
         </header>
@@ -96,7 +108,6 @@
             </div>
             <button type="button" class="btn-danger cloud-btn-signout" data-signout-btn>Sign out of Cloud</button>
           </div>
-          <p class="muted-note">Signing out unmounts <code>/mnt/cloud</code> and revokes ServiceAuth v2 tokens without stopping local processes.</p>
         </div>
       </article>
 
@@ -104,13 +115,11 @@
         <header class="card-head">
           <div>
             <h2>Local OS Identity</h2>
-            <p class="card-sub">Stored in <code>/etc/passwd</code> on this instance's local root volume.</p>
           </div>
           <span class="badge badge-accent" data-fork-badge hidden>O(1) Fork</span>
         </header>
         <dl class="meta-grid" data-local-summary></dl>
         <div class="card-actions">
-          <button type="button" class="btn-secondary" data-action="switch-user">Switch local user</button>
           <button type="button" class="btn-secondary" data-action="open-mounts">Manage Mounts &amp; Storage…</button>
         </div>
       </article>
@@ -120,7 +129,6 @@
       <div class="pane-head">
         <div>
           <h1>Local User &amp; System</h1>
-          <p class="pane-sub">Local POSIX account, privilege policy, and root volume provenance.</p>
         </div>
         <button type="button" class="btn-secondary" data-action="refresh">Refresh</button>
       </div>
@@ -129,13 +137,11 @@
         <header class="card-head">
           <div>
             <h2>Session Identity</h2>
-            <p class="card-sub">Cloud sign-in never mutates your local UID, GID, or <code>/etc/passwd</code>.</p>
           </div>
         </header>
         <dl class="meta-grid" data-system-details></dl>
         <div class="card-actions">
-          <button type="button" class="btn-secondary" data-action="switch-user">Switch local user (<code>su</code>)</button>
-          <button type="button" class="btn-secondary" data-action="open-mounts">Open Mounts…</button>
+          <button type="button" class="btn-secondary" data-action="switch-user">Switch Local Account…</button>
         </div>
       </article>
     </section>
@@ -144,7 +150,6 @@
       <div class="pane-head">
         <div>
           <h1>Appearance &amp; Dock</h1>
-          <p class="pane-sub">Live-synced with Quick Settings and persisted per user in <code data-settings-path>~/.config/os/settings.json</code>.</p>
         </div>
       </div>
 
@@ -152,7 +157,6 @@
         <header class="card-head">
           <div>
             <h2>Style</h2>
-            <p class="card-sub">Switch all system chrome and sealed applications between Liquid Glass Light and Dark.</p>
           </div>
         </header>
         <div class="theme-grid" role="group" aria-label="Style">
@@ -179,14 +183,12 @@
         <header class="card-head">
           <div>
             <h2>Dock &amp; Display</h2>
-            <p class="card-sub">Control auto-hide behavior and full-screen presentation.</p>
           </div>
         </header>
         <div class="pref-list">
           <div class="pref-row">
             <div>
               <strong>Always auto-hide Dock</strong>
-              <p class="pref-desc">Hide the bottom dock even when windows are not maximized; reveal when cursor approaches the bottom edge.</p>
             </div>
             <button type="button" class="switch" role="switch" aria-checked="false" data-pref-autohide aria-label="Always auto-hide Dock">
               <span class="switch-thumb"></span>
@@ -195,7 +197,6 @@
           <div class="pref-row">
             <div>
               <strong>Fullscreen Desktop</strong>
-              <p class="pref-desc">Expand the OS workspace to fill your monitor with the thin top bar and auto-hiding dock.</p>
             </div>
             <button type="button" class="btn-secondary" data-pref-fullscreen>Enter Fullscreen</button>
           </div>

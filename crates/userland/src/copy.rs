@@ -619,6 +619,7 @@ impl Copier {
         // What has no content to share (the kernel makes it as it is read: /etc/passwd, /proc,
         // a device's state) is read, and written, as cp --reflink=auto does.
         let mut read = Vec::new();
+        let mut recreate = Vec::new();
         for &index in &cloned {
             let item = &level[index];
             let (_, _, created) = fds[index].expect("opened");
@@ -628,6 +629,12 @@ impl Copier {
             match (clone, closed) {
                 (Ok(_), Ok(_)) => copied[index] = true,
                 (Err(error), Ok(_)) if matches!(error.errno, Errno::EOPNOTSUPP | Errno::EXDEV) => {
+                    read.push(index);
+                }
+                (Err(error), Err(_)) if matches!(error.errno, Errno::EOPNOTSUPP | Errno::EXDEV) => {
+                    // Closing a 0-byte fd opened with `expected_size > 0` rolls back the
+                    // freshly created destination; recreate it before falling back to byte copy.
+                    recreate.push(index);
                     read.push(index);
                 }
                 (Err(error), _) => {
@@ -651,6 +658,25 @@ impl Copier {
                     self.status = 1;
                 }
             }
+        }
+        if !recreate.is_empty() {
+            let mut make_empty = Vec::with_capacity(recreate.len() * 2);
+            for &index in &recreate {
+                let item = &level[index];
+                let open_idx = make_empty.len();
+                make_empty.push(Call::Open {
+                    path: item.to.clone(),
+                    flags: O_WRONLY | O_CREAT | O_TRUNC,
+                    mode: item.stat.perm() & 0o777,
+                    size: None,
+                    sha256: None,
+                    version: None,
+                });
+                make_empty.push(Call::Close {
+                    fd: abi::FdRef::Ref { call: open_idx },
+                });
+            }
+            calls::<Value>(sys, make_empty).await;
         }
         for index in read {
             let item = &level[index];

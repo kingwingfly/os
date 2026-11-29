@@ -11,6 +11,7 @@ import {
   previewSurface,
   runTerminal,
   settingsSurface,
+  terminalFrame,
   terminalSurface,
   waitForDesktopReady,
   waitForSettingsReady,
@@ -97,12 +98,12 @@ test('overlapping window B absorbs the first content click to focus only, then h
   }
 });
 
-test('lazy app launch and Tree-sitter syntax engine show clear loading indicators until ready', async ({ page }) => {
+test('lazy app launch bounces Dock icon without spinners, and CLI + Tree-sitter lazy loads show inline indicators', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto('/');
   await waitForDesktopReady(page);
 
-  // 1. Slow the lazy Settings WASM binary so we can verify immediate Dock + top bar feedback.
+  // 1. Slow the lazy Settings WASM binary: Dock icon bounces (macOS style) with ZERO rotating topbar spinner.
   let releaseSettings = null;
   const settingsHold = new Promise(done => { releaseSettings = done; });
   const settingsIntercepted = new Promise(resolve => {
@@ -118,9 +119,8 @@ test('lazy app launch and Tree-sitter syntax engine show clear loading indicator
 
   await expect(settingsDockBtn).toHaveClass(/dock-launching/);
   await expect(settingsDockBtn).toHaveAttribute('aria-busy', 'true');
-  await expect(page.locator('.topbar-loading-pill')).toBeVisible();
-  await expect(page.locator('.topbar-loading-pill')).toContainText('Opening Settings…');
-  await expect(page.locator('main.desktop')).toHaveClass(/desktop-busy/);
+  await expect(page.locator('.topbar-loading-pill')).toHaveCount(0);
+  await expect(page.locator('main.desktop')).not.toHaveClass(/desktop-busy/);
 
   await settingsIntercepted;
   releaseSettings?.();
@@ -128,11 +128,37 @@ test('lazy app launch and Tree-sitter syntax engine show clear loading indicator
   await waitForSettingsReady(page);
   await expect(settingsDockBtn).not.toHaveClass(/dock-launching/);
   await expect(settingsDockBtn).toHaveAttribute('aria-busy', 'false');
-  await expect(page.locator('.topbar-loading-pill')).toHaveCount(0);
   await settingsSurface(page).getByRole('button', { name: 'Close', exact: true }).click();
   await expect(settingsSurface(page)).toHaveCount(0);
 
-  // 2. Slow the lazy Systems Tree-sitter WASM worker and verify both Preview + top bar indicators.
+  // 2. Slow the lazy 8 MB coreutils WASM binary: Terminal tab bar shows inline CLI loading pill (no PTY pollution).
+  let releaseCoreutils = null;
+  const coreutilsHold = new Promise(done => { releaseCoreutils = done; });
+  const coreutilsIntercepted = new Promise(resolve => {
+    void page.route('**/usr/bin/coreutils.wasm.rv1', async route => {
+      resolve();
+      await coreutilsHold;
+      await route.continue();
+    }, { times: 1 });
+  });
+
+  const unamePromise = page.evaluate(() => window.os.exec([['uname']]));
+  try {
+    await coreutilsIntercepted;
+    const termLoading = terminalFrame(page).locator('#term-loading');
+    await expect(termLoading).toBeVisible({ timeout: 10_000 });
+    await expect(termLoading).toContainText(/Loading.*coreutils/i);
+
+    releaseCoreutils?.();
+    const unameRes = await unamePromise;
+    expect(unameRes.status).toBe(0);
+    expect(unameRes.stdout.trim()).toBeTruthy();
+    await expect(termLoading).toBeHidden({ timeout: 10_000 });
+  } finally {
+    releaseCoreutils?.();
+  }
+
+  // 3. Slow the lazy Systems Tree-sitter WASM worker and verify Preview inline badge (with zero topbar spinner).
   const rsPath = `/home/user/lazy-ts-${Date.now()}.rs`;
   await pagePut(page, rsPath, 'fn main() {\n    let answer = 42;\n    println!("{answer}");\n}\n');
 
@@ -151,19 +177,15 @@ test('lazy app launch and Tree-sitter syntax engine show clear loading indicator
     await expect(previewSurface(page)).toBeVisible({ timeout: 20_000 });
     await tsIntercepted;
 
-    // Preview inline badge + top bar pill both indicate lazy syntax engine loading.
     const viewerActivity = previewFrame(page).locator('#viewer-activity');
     await expect(viewerActivity).toBeVisible();
     await expect(viewerActivity).toContainText('Highlighting rust…');
-    await expect(page.locator('.topbar-loading-pill')).toBeVisible();
-    await expect(page.locator('.topbar-loading-pill')).toContainText('Loading Systems syntax engine…');
+    await expect(page.locator('.topbar-loading-pill')).toHaveCount(0);
 
     releaseTreeSitter?.();
 
-    // Once loaded, syntax spans appear and both loading indicators disappear cleanly.
     await expect(previewFrame(page).locator('.text-preview .hl-keyword').first()).toBeVisible({ timeout: 25_000 });
     await expect(viewerActivity).toBeHidden();
-    await expect(page.locator('.topbar-loading-pill')).toHaveCount(0);
     await closePreview(page);
   } finally {
     releaseTreeSitter?.();
@@ -221,4 +243,37 @@ test('rapid tap-then-drag and mid-drag lostpointercapture on titlebar still move
     const cur = await box(term);
     return Math.abs(cur.x - (beforeLost.x - 120)) <= 4 && Math.abs(cur.y - (beforeLost.y + 45)) <= 4;
   }, { timeout: 5_000 }).toBe(true);
+});
+
+test('terminal emulator supports multi-line drag text selection across rows', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto('/');
+  await waitForDesktopReady(page);
+
+  await runTerminal(page, "printf 'SEL-ALPHA-111\\nSEL-BETA-222\\nSEL-GAMMA-333\\n'");
+  const frame = terminalFrame(page);
+  const row1 = frame.locator('.term-row', { hasText: 'SEL-ALPHA-111' }).last();
+  const row3 = frame.locator('.term-row', { hasText: 'SEL-GAMMA-333' }).last();
+  await expect(row1).toBeVisible({ timeout: 10_000 });
+  await expect(row3).toBeVisible({ timeout: 10_000 });
+
+  const b1 = await box(row1);
+  const b3 = await box(row3);
+
+  // Real mouse drag from start of row 1 down across row 2 to end of row 3.
+  await page.mouse.move(b1.x + 4, b1.y + b1.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(b3.x + Math.min(b3.width - 4, 180), b3.y + b3.height / 2, { steps: 10 });
+  await page.mouse.up();
+
+  const selected = await frame.locator('#screen').evaluate(() => window.getSelection()?.toString() || '');
+  expect(selected).toContain('SEL-ALPHA-111');
+  expect(selected).toContain('SEL-BETA-222');
+  expect(selected).toContain('SEL-GAMMA-333');
+
+  // Pressing Ctrl+Shift+C copies via compositor clipboard WITHOUT clearing the DOM selection.
+  await page.keyboard.press('Control+Shift+C');
+  await page.waitForTimeout(150);
+  const selectedAfterCopy = await frame.locator('#screen').evaluate(() => window.getSelection()?.toString() || '');
+  expect(selectedAfterCopy).toBe(selected);
 });

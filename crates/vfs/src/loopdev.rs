@@ -143,10 +143,29 @@ impl Drop for LoopMountGuard {
     }
 }
 
+/// Dynamic `/dev/loopN` device-node hook backed by `DevTmpFs`.
+pub trait LoopNodeManager {
+    /// Ensure `/dev/loop{idx}` exists; returns `Ok(true)` if newly created, `Ok(false)` if already present.
+    fn ensure_loop_node(&self, idx: usize) -> Result<bool>;
+    /// Remove `/dev/loop{idx}`; returns `Err(Errno::ENOENT)` if absent.
+    fn remove_loop_node(&self, idx: usize) -> Result<()>;
+}
+
+impl<B: DeviceBackend> LoopNodeManager for crate::devfs::DevTmpFs<B> {
+    fn ensure_loop_node(&self, idx: usize) -> Result<bool> {
+        crate::devfs::DevTmpFs::ensure_loop_node(self, idx)
+    }
+
+    fn remove_loop_node(&self, idx: usize) -> Result<()> {
+        crate::devfs::DevTmpFs::remove_loop_node(self, idx)
+    }
+}
+
 /// Registry managing `/dev/loop0`..`/dev/loop7` bindings and mount-reference counts.
 #[derive(Clone)]
 pub struct LoopRegistry {
     slots: Rc<RefCell<Vec<LoopSlot>>>,
+    nodes: Rc<RefCell<Option<Rc<dyn LoopNodeManager>>>>,
 }
 
 impl Default for LoopRegistry {
@@ -160,21 +179,78 @@ impl LoopRegistry {
         let slots = (0..LOOP_COUNT).map(LoopSlot::new).collect();
         Self {
             slots: Rc::new(RefCell::new(slots)),
+            nodes: Rc::new(RefCell::new(None)),
         }
     }
 
-    /// Return the lowest unbound slot index `0..LOOP_COUNT` (`LOOP_CTL_GET_FREE`, root only).
+    /// Attach a `DevTmpFs` node manager so `LOOP_CTL_GET_FREE`, `LOOP_CTL_ADD`, `LOOP_CTL_REMOVE`,
+    /// and `LOOP_SET_FD` dynamically manage `/dev/loopN` nodes.
+    pub fn attach_devfs(&self, mgr: Rc<dyn LoopNodeManager>) {
+        *self.nodes.borrow_mut() = Some(mgr);
+    }
+
+    fn ensure_node(&self, idx: usize) -> Result<bool> {
+        if let Some(mgr) = self.nodes.borrow().as_ref() {
+            mgr.ensure_loop_node(idx)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Return the lowest unbound slot index `0..LOOP_COUNT` (`LOOP_CTL_GET_FREE`, root only),
+    /// dynamically creating `/dev/loopN` in `devtmpfs` on demand.
     pub fn get_free(&self, cred: &Cred) -> Result<u32> {
         if cred.identity.id != 0 {
             return Err(Errno::EPERM);
         }
-        let slots = self.slots.borrow();
-        for slot in slots.iter() {
-            if slot.backing.is_none() {
-                return Ok(slot.index as u32);
+        let free_idx = {
+            let slots = self.slots.borrow();
+            slots
+                .iter()
+                .find(|slot| slot.backing.is_none())
+                .map(|slot| slot.index)
+        };
+        let Some(idx) = free_idx else {
+            return Err(Errno::ENODEV);
+        };
+        let _ = self.ensure_node(idx)?;
+        Ok(idx as u32)
+    }
+
+    /// Dynamically create `/dev/loop{index}` (`LOOP_CTL_ADD`, root only).
+    /// Returns `EEXIST` if the node already exists in `devtmpfs`.
+    pub fn ctl_add(&self, cred: &Cred, index: usize) -> Result<u32> {
+        if cred.identity.id != 0 {
+            return Err(Errno::EPERM);
+        }
+        if index >= LOOP_COUNT {
+            return Err(Errno::EINVAL);
+        }
+        if !self.ensure_node(index)? {
+            return Err(Errno::EEXIST);
+        }
+        Ok(index as u32)
+    }
+
+    /// Dynamically remove an unbound `/dev/loop{index}` node (`LOOP_CTL_REMOVE`, root only).
+    pub fn ctl_remove(&self, cred: &Cred, index: usize) -> Result<()> {
+        if cred.identity.id != 0 {
+            return Err(Errno::EPERM);
+        }
+        if index >= LOOP_COUNT {
+            return Err(Errno::ENODEV);
+        }
+        {
+            let slots = self.slots.borrow();
+            let slot = slots.get(index).ok_or(Errno::ENODEV)?;
+            if slot.backing.is_some() || slot.mount_count > 0 {
+                return Err(Errno::EBUSY);
             }
         }
-        Err(Errno::ENODEV)
+        if let Some(mgr) = self.nodes.borrow().as_ref() {
+            mgr.remove_loop_node(index)?;
+        }
+        Ok(())
     }
 
     /// Bind an open regular readable file descriptor `backing_fd` from `pid` onto `/dev/loop{index}`
@@ -229,24 +305,28 @@ impl LoopRegistry {
             .await
             .unwrap_or_else(|_| format!("ino:{backing_ino}"));
 
-        let mut slots = self.slots.borrow_mut();
-        let slot = slots.get_mut(index).ok_or(Errno::ENODEV)?;
-        if slot.backing.is_some() {
-            return Err(Errno::EBUSY);
-        }
-        slot.backing = Some(LoopBinding {
-            file,
-            read_only,
-            backing_dev,
-            backing_ino,
-            backing_size,
-            offset: 0,
-            sizelimit: backing_size,
-            archive_format,
-            root_digest,
-            file_name,
-        });
-        slot.status().ok_or(Errno::EIO)
+        let status = {
+            let mut slots = self.slots.borrow_mut();
+            let slot = slots.get_mut(index).ok_or(Errno::ENODEV)?;
+            if slot.backing.is_some() {
+                return Err(Errno::EBUSY);
+            }
+            slot.backing = Some(LoopBinding {
+                file,
+                read_only,
+                backing_dev,
+                backing_ino,
+                backing_size,
+                offset: 0,
+                sizelimit: backing_size,
+                archive_format,
+                root_digest,
+                file_name,
+            });
+            slot.status().ok_or(Errno::EIO)?
+        };
+        let _ = self.ensure_node(index);
+        Ok(status)
     }
 
     /// Detach `/dev/loop{index}` (`LOOP_CLR_FD`, root only; refuses `EBUSY` while mounted).
@@ -381,6 +461,22 @@ impl LoopRegistry {
                 }
                 let free = self.get_free(&cred)?;
                 serde_json::to_vec(&free).map_err(|_| Errno::EIO)
+            }
+            loop_ioctl::LOOP_CTL_ADD => {
+                if !is_loop_control_rdev(rdev) {
+                    return Err(Errno::ENOTTY);
+                }
+                let index: usize = serde_json::from_slice(payload).map_err(|_| Errno::EINVAL)?;
+                let added = self.ctl_add(&cred, index)?;
+                serde_json::to_vec(&added).map_err(|_| Errno::EIO)
+            }
+            loop_ioctl::LOOP_CTL_REMOVE => {
+                if !is_loop_control_rdev(rdev) {
+                    return Err(Errno::ENOTTY);
+                }
+                let index: usize = serde_json::from_slice(payload).map_err(|_| Errno::EINVAL)?;
+                self.ctl_remove(&cred, index)?;
+                Ok(b"null".to_vec())
             }
             loop_ioctl::LOOP_SET_FD => {
                 let idx = parse_loop_rdev(rdev).ok_or(Errno::ENOTTY)?;
@@ -637,6 +733,7 @@ mod tests {
             LoopDeviceBackend::new(loops.clone(), DefaultDeviceBackend),
         ));
         dev_fs.register_loop_devices().unwrap();
+        loops.attach_devfs(Rc::clone(&dev_fs) as Rc<dyn LoopNodeManager>);
         run(vfs.mkdirat(1, StartAnchor::Root, "/dev", 0o755)).unwrap();
         run(vfs.mount_on_namespace(
             &vfs.system_namespace(),
@@ -650,6 +747,13 @@ mod tests {
             None,
         ))
         .unwrap();
+
+        // Dynamic loop devices: `/dev/loop-control` exists at boot; `/dev/loop0` is NOT pre-created.
+        assert!(run(vfs.statat(1, StartAnchor::Root, "/dev/loop-control", false)).is_ok());
+        assert_eq!(
+            run(vfs.statat(1, StartAnchor::Root, "/dev/loop0", false)),
+            Err(Errno::ENOENT)
+        );
 
         // Spawn unprivileged uid 1000 process.
         let user = Cred::new(os_core::permissions::Identity {
@@ -673,9 +777,21 @@ mod tests {
         run(vfs.close(1, img_fd)).unwrap();
         run(vfs.mkdirat(1, StartAnchor::Root, "/adir", 0o755)).unwrap();
 
-        // Non-root LOOP_CTL_GET_FREE -> EPERM.
+        // Non-root LOOP_CTL_GET_FREE -> EPERM; root creates /dev/loop0 on demand.
         assert_eq!(loops.get_free(&user), Err(Errno::EPERM));
         assert_eq!(loops.get_free(&Cred::root()), Ok(0));
+        assert!(run(vfs.statat(1, StartAnchor::Root, "/dev/loop0", false)).is_ok());
+
+        // Dynamic LOOP_CTL_ADD / LOOP_CTL_REMOVE lifecycle.
+        assert_eq!(loops.ctl_add(&user, 2), Err(Errno::EPERM));
+        assert_eq!(loops.ctl_add(&Cred::root(), 2), Ok(2));
+        assert_eq!(loops.ctl_add(&Cred::root(), 2), Err(Errno::EEXIST));
+        assert!(run(vfs.statat(1, StartAnchor::Root, "/dev/loop2", false)).is_ok());
+        assert_eq!(loops.ctl_remove(&Cred::root(), 2), Ok(()));
+        assert_eq!(
+            run(vfs.statat(1, StartAnchor::Root, "/dev/loop2", false)),
+            Err(Errno::ENOENT)
+        );
 
         // Directory fd -> EINVAL.
         let dir_fd = run(vfs.openat(

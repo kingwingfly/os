@@ -69,11 +69,11 @@ test('an unattached process from an earlier login cannot be moved into the curre
 
 test('the greeter exposes restart only to root and completes the real Machine restart control', async ({ page }) => {
   await page.goto('/login');
-  await expect(page.getByRole('button', { name: 'Continue as guest', exact: true })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Continue offline (local)', exact: true })).toBeEnabled();
   await expect(page.getByRole('button', { name: 'Restart Machine', exact: true })).toHaveCount(0);
   await signIn(page.request);
   await page.reload();
-  await expect(page.getByRole('button', { name: 'Continue as root', exact: true })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Continue with Cloud (root)', exact: true })).toBeEnabled();
   await page.getByText('Session controls', { exact: true }).click();
   const before = await page.evaluate(() => window.osGreeter.state().boot);
   expect(before?.boot).toBeTruthy();
@@ -84,7 +84,7 @@ test('the greeter exposes restart only to root and completes the real Machine re
     return window.osGreeter.state().boot;
   });
   expect(after?.boot).not.toBe(before.boot);
-  await expect(page.getByRole('button', { name: 'Continue as root', exact: true })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Continue with Cloud (root)', exact: true })).toBeEnabled();
 });
 
 test('a shutdown handler can fork and exec cleanup while retaining its original login scope', async ({ page }) => {
@@ -121,5 +121,5 @@ test('an account switch during greeter loading cannot pair one account label wit
   await expect(page.getByRole('button', { name: 'Restart Machine', exact: true })).toHaveCount(0);
   await context.unroute('**/api/sys');
   await page.getByRole('button', { name: 'Retry connection', exact: true }).click();
-  await expect(page.getByRole('button', { name: 'Continue as guest', exact: true })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Continue offline (local)', exact: true })).toBeEnabled();
 });

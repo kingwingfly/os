@@ -94,6 +94,34 @@ pub(crate) fn validate_gui_control_request(
     Ok(json!({ "op": op, "unit": unit }))
 }
 
+pub(crate) fn validate_cloud_control_request(req_json: &str) -> Result<Value, Errno> {
+    if req_json.len() > 4096 {
+        return Err(Errno::E2BIG);
+    }
+    let val: Value = serde_json::from_str(req_json).map_err(|_| Errno::EINVAL)?;
+    let op = val.get("op").and_then(Value::as_str).ok_or(Errno::EINVAL)?;
+    let unit = val
+        .get("unit")
+        .and_then(Value::as_str)
+        .ok_or(Errno::EINVAL)?;
+    if !matches!(op, "start" | "stop" | "status") {
+        return Err(Errno::EPERM);
+    }
+    let allowed = matches!(
+        unit,
+        "cloud-online.target"
+            | "cloud.mount"
+            | "devattach@archive.service"
+            | "devattach@media.service"
+            | "devattach@present.service"
+            | "devattach@snd.service"
+    );
+    if !allowed {
+        return Err(Errno::EPERM);
+    }
+    Ok(json!({ "op": op, "unit": unit }))
+}
+
 async fn host_call(func: &Function, arg: Value) -> Result<Value, JsValue> {
     let val = func.call1(&JsValue::UNDEFINED, &json_to_js(&arg)?)?;
     let resolved = if val.is_instance_of::<Promise>() {
@@ -696,109 +724,20 @@ impl Kernel {
         socket_op: Function,
     ) -> Result<JsValue, JsValue> {
         let req_val = validate_gui_control_request(is_system, &req_json).map_err(map_errno)?;
-        let (caller_pid, socket_path, expected_uid) = if is_system {
-            (crate::INIT, "/run/init/control.sock".to_owned(), 0u32)
-        } else {
-            let helper = self.gui_session_helper(&session_id)?;
-            let uid = self.state.borrow().login_session.uid;
-            (helper, format!("/run/user/{uid}/manager.sock"), uid)
-        };
-        let mut frame_bytes = serde_json::to_vec(&req_val).map_err(|_| map_errno(Errno::EINVAL))?;
-        frame_bytes.push(b'\n');
+        self.send_init_control_rpc(is_system, Some(&session_id), req_val, socket_op)
+            .await
+    }
 
-        let call = |args: Value| host_call(&socket_op, json!({"pid": caller_pid, "args": args}));
-        let created = call(json!({"op":"create", "sockType": SOCK_STREAM})).await?;
-        let sock_id = created["sockId"]
-            .as_u64()
-            .ok_or_else(|| map_errno(Errno::EIO))?;
-
-        let result = async {
-            let deadline = crate::now_ms() + 10_000;
-            let connection = loop {
-                if crate::now_ms() >= deadline {
-                    return Err(map_errno(Errno::ETIMEDOUT));
-                }
-                match call(json!({"op":"connect", "sockId": sock_id, "path": socket_path})).await {
-                    Ok(c) => break c,
-                    Err(e)
-                        if matches!(
-                            Reflect::get(&e, &"errno".into())
-                                .ok()
-                                .and_then(|s| s.as_string())
-                                .as_deref(),
-                            Some("ENOENT" | "ECONNREFUSED")
-                        ) =>
-                    {
-                        socket_wait().await?;
-                    }
-                    Err(e) => return Err(e),
-                }
-            };
-            let server: PeerCred = serde_json::from_value(connection["peerCred"].clone())
-                .map_err(|_| map_errno(Errno::EACCES))?;
-            let valid_server = if is_system {
-                server.pid == crate::INIT && server.uid == 0
-            } else {
-                self.is_service_image(server.pid, "init") && server.uid == expected_uid
-            };
-            if !valid_server {
-                return Err(map_errno(Errno::EACCES));
-            }
-            let mut sent = 0usize;
-            while sent < frame_bytes.len() {
-                if crate::now_ms() >= deadline {
-                    return Err(map_errno(Errno::ETIMEDOUT));
-                }
-                let chunk = &frame_bytes[sent..frame_bytes.len().min(sent + 4096)];
-                match call(json!({"op":"sendmsg", "sockId": sock_id, "fds": [], "data": Bytes(chunk.to_vec())})).await {
-                    Err(e)
-                        if Reflect::get(&e, &"errno".into())
-                            .ok()
-                            .and_then(|s| s.as_string())
-                            .as_deref()
-                            == Some("EAGAIN") =>
-                    {
-                        socket_wait().await?;
-                    }
-                    Ok(r) => {
-                        let n = r["sent"]
-                            .as_u64()
-                            .filter(|&n| n > 0 && n <= chunk.len() as u64)
-                            .ok_or_else(|| map_errno(Errno::EPIPE))?;
-                        sent += n as usize;
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            let mut response = Vec::new();
-            loop {
-                if crate::now_ms() >= deadline {
-                    return Err(map_errno(Errno::ETIMEDOUT));
-                }
-                let r = call(json!({"op":"recvmsg", "sockId": sock_id, "sabStream": true, "bufLen": 4096, "maxFds": 0})).await?;
-                if r["wouldBlock"] == true {
-                    socket_wait().await?;
-                    continue;
-                }
-                let bytes: Bytes = serde_json::from_value(r["data"].clone())
-                    .map_err(|_| map_errno(Errno::EIO))?;
-                if bytes.is_empty() {
-                    return Err(map_errno(Errno::ECONNRESET));
-                }
-                if response.len() + bytes.len() > MAX_CONTROL_REPLY_BYTES {
-                    return Err(map_errno(Errno::E2BIG));
-                }
-                response.extend_from_slice(&bytes);
-                if response.ends_with(b"\n") {
-                    let parsed: Value = serde_json::from_slice(&response)
-                        .map_err(|_| map_errno(Errno::EIO))?;
-                    return json_to_js(&parsed);
-                }
-            }
-        }
-        .await;
-        let _ = call(json!({"op":"close", "sockId": sock_id})).await;
-        result
+    /// Whitelisted Cloud-online unit control RPC against PID 1 (`/run/init/control.sock`) for
+    /// `cloud-online.target`, `cloud.mount`, and `devattach@{archive,media,present,snd}.service`.
+    pub async fn cloud_service_control_rpc(
+        &self,
+        req_json: String,
+        socket_op: Function,
+    ) -> Result<JsValue, JsValue> {
+        let req_val = validate_cloud_control_request(&req_json).map_err(map_errno)?;
+        self.send_init_control_rpc(true, None, req_val, socket_op)
+            .await
     }
 
     /// Capability-verify whether `owner_pid` (bound to `surface_id`) is authorized to perform a
@@ -983,15 +922,15 @@ impl Kernel {
         }
     }
 
-    /// Return `{ username, uid, has_password }` for the active local user so the in-session
-    /// lock screen knows whether `/etc/shadow` requires a password to unlock.
+    /// Return `{ username, uid, has_password, accounts }` for the active local user and all
+    /// login-eligible local POSIX accounts so the in-session lock screen can unlock or switch users.
     pub async fn gui_local_lock_status(&self) -> Result<JsValue, JsValue> {
         let (vfs, uid, fallback_user) = {
             let st = self.state.borrow();
             let vfs = self.vfs_rt.borrow().vfs.clone();
             (vfs, st.account.uid, st.account.user.clone())
         };
-        let (username, uid, has_password) =
+        let (username, uid, has_password, accounts) =
             crate::local_accounts::local_lock_status_vfs(&vfs, uid, &fallback_user)
                 .await
                 .map_err(map_errno)?;
@@ -999,7 +938,34 @@ impl Kernel {
             "username": username,
             "uid": uid,
             "has_password": has_password,
+            "accounts": accounts,
         }))
+    }
+
+    /// Authenticate against local `/etc/shadow` and switch the active desktop local user.
+    pub async fn gui_local_switch_user(
+        &self,
+        username: String,
+        password: String,
+    ) -> Result<JsValue, JsValue> {
+        let vfs = self.vfs_rt.borrow().vfs.clone();
+        match self.local_switch_desktop_user(&vfs, &username, &password).await {
+            Ok(acc) => json_to_js(&json!({
+                "username": acc.user,
+                "uid": acc.uid,
+                "gid": acc.gid,
+                "home": acc.home,
+            })),
+            Err(err) => {
+                let obj = js_sys::Object::new();
+                let _ = Reflect::set(&obj, &"errno".into(), &JsValue::from_str(err.errno.text()));
+                let msg = err
+                    .detail
+                    .unwrap_or_else(|| err.errno.text().to_owned());
+                let _ = Reflect::set(&obj, &"message".into(), &JsValue::from_str(&msg));
+                Err(obj.into())
+            }
+        }
     }
 
     /// Verify the active local user's password against `/etc/shadow` before unlocking the seat
@@ -1123,6 +1089,121 @@ impl Kernel {
     }
 }
 
+impl Kernel {
+    async fn send_init_control_rpc(
+        &self,
+        is_system: bool,
+        session_id: Option<&str>,
+        req_val: Value,
+        socket_op: Function,
+    ) -> Result<JsValue, JsValue> {
+        let (caller_pid, socket_path, expected_uid) = if is_system {
+            (crate::INIT, "/run/init/control.sock".to_owned(), 0u32)
+        } else {
+            let sid = session_id.ok_or_else(|| map_errno(Errno::EACCES))?;
+            let helper = self.gui_session_helper(sid)?;
+            let uid = self.state.borrow().login_session.uid;
+            (helper, format!("/run/user/{uid}/manager.sock"), uid)
+        };
+        let mut frame_bytes = serde_json::to_vec(&req_val).map_err(|_| map_errno(Errno::EINVAL))?;
+        frame_bytes.push(b'\n');
+
+        let call = |args: Value| host_call(&socket_op, json!({"pid": caller_pid, "args": args}));
+        let created = call(json!({"op":"create", "sockType": SOCK_STREAM})).await?;
+        let sock_id = created["sockId"]
+            .as_u64()
+            .ok_or_else(|| map_errno(Errno::EIO))?;
+
+        let result = async {
+            let deadline = crate::now_ms() + 10_000;
+            let connection = loop {
+                if crate::now_ms() >= deadline {
+                    return Err(map_errno(Errno::ETIMEDOUT));
+                }
+                match call(json!({"op":"connect", "sockId": sock_id, "path": socket_path})).await {
+                    Ok(c) => break c,
+                    Err(e)
+                        if matches!(
+                            Reflect::get(&e, &"errno".into())
+                                .ok()
+                                .and_then(|s| s.as_string())
+                                .as_deref(),
+                            Some("ENOENT" | "ECONNREFUSED")
+                        ) =>
+                    {
+                        socket_wait().await?;
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            let server: PeerCred = serde_json::from_value(connection["peerCred"].clone())
+                .map_err(|_| map_errno(Errno::EACCES))?;
+            let valid_server = if is_system {
+                server.pid == crate::INIT && server.uid == 0
+            } else {
+                self.is_service_image(server.pid, "init") && server.uid == expected_uid
+            };
+            if !valid_server {
+                return Err(map_errno(Errno::EACCES));
+            }
+            let mut sent = 0usize;
+            while sent < frame_bytes.len() {
+                if crate::now_ms() >= deadline {
+                    return Err(map_errno(Errno::ETIMEDOUT));
+                }
+                let chunk = &frame_bytes[sent..frame_bytes.len().min(sent + 4096)];
+                match call(json!({"op":"sendmsg", "sockId": sock_id, "fds": [], "data": Bytes(chunk.to_vec())})).await {
+                    Err(e)
+                        if Reflect::get(&e, &"errno".into())
+                            .ok()
+                            .and_then(|s| s.as_string())
+                            .as_deref()
+                            == Some("EAGAIN") =>
+                    {
+                        socket_wait().await?;
+                    }
+                    Ok(r) => {
+                        let n = r["sent"]
+                            .as_u64()
+                            .filter(|&n| n > 0 && n <= chunk.len() as u64)
+                            .ok_or_else(|| map_errno(Errno::EPIPE))?;
+                        sent += n as usize;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            let mut response = Vec::new();
+            loop {
+                if crate::now_ms() >= deadline {
+                    return Err(map_errno(Errno::ETIMEDOUT));
+                }
+                let r = call(json!({"op":"recvmsg", "sockId": sock_id, "sabStream": true, "bufLen": 4096, "maxFds": 0})).await?;
+                if r["wouldBlock"] == true {
+                    socket_wait().await?;
+                    continue;
+                }
+                let bytes: Bytes = serde_json::from_value(r["data"].clone())
+                    .map_err(|_| map_errno(Errno::EIO))?;
+                if bytes.is_empty() {
+                    return Err(map_errno(Errno::ECONNRESET));
+                }
+                if response.len() + bytes.len() > MAX_CONTROL_REPLY_BYTES {
+                    return Err(map_errno(Errno::E2BIG));
+                }
+                response.extend_from_slice(&bytes);
+                if response.ends_with(b"\n") {
+                    let parsed: Value = serde_json::from_slice(&response)
+                        .map_err(|_| map_errno(Errno::EIO))?;
+                    return json_to_js(&parsed);
+                }
+            }
+        }
+        .await;
+        let _ = call(json!({"op":"close", "sockId": sock_id})).await;
+        result
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1239,6 +1320,22 @@ mod tests {
         );
         assert_eq!(
             validate_gui_control_request(false, r#"{"op":"start","unit":"compositor.service"}"#),
+            Err(Errno::EPERM)
+        );
+    }
+
+    #[test]
+    fn cloud_service_control_rpc_whitelists_only_cloud_units() {
+        assert!(validate_cloud_control_request(r#"{"op":"start","unit":"cloud-online.target"}"#).is_ok());
+        assert!(validate_cloud_control_request(r#"{"op":"stop","unit":"cloud.mount"}"#).is_ok());
+        assert!(validate_cloud_control_request(r#"{"op":"start","unit":"devattach@archive.service"}"#).is_ok());
+        assert!(validate_cloud_control_request(r#"{"op":"status","unit":"devattach@snd.service"}"#).is_ok());
+        assert_eq!(
+            validate_cloud_control_request(r#"{"op":"start","unit":"kubelet.service"}"#),
+            Err(Errno::EPERM)
+        );
+        assert_eq!(
+            validate_cloud_control_request(r#"{"op":"poweroff","unit":"cloud-online.target"}"#),
             Err(Errno::EPERM)
         );
     }

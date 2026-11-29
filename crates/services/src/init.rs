@@ -1130,7 +1130,12 @@ mod runtime {
                 return Ok(());
             }
 
-            std::thread::sleep(Duration::from_millis(25));
+            let sleep_ms = if manager.has_transitioning_units() {
+                8
+            } else {
+                25
+            };
+            std::thread::sleep(Duration::from_millis(sleep_ms));
         }
     }
 

@@ -277,10 +277,15 @@ impl File {
             .or(self.backing_provider.as_ref())
     }
     fn effective_owner_uid(&self) -> Option<u32> {
-        self.mount
-            .as_ref()
-            .and_then(|p| p.owner_uid())
-            .or(self.backing_owner_uid)
+        if let Some(pin) = &self.mount {
+            if pin.allow_other() {
+                None
+            } else {
+                pin.owner_uid()
+            }
+        } else {
+            self.backing_owner_uid
+        }
     }
     pub fn mount_ns(&self) -> Option<&MountNsFile> {
         match &self.payload {

@@ -22,8 +22,6 @@ function bootstrap(nonce, shortcut) {
   const getterButtons = getter(MouseEvent.prototype, 'buttons');
   const clientX = getter(MouseEvent.prototype, 'clientX'), clientY = getter(MouseEvent.prototype, 'clientY');
   const pointerId = getter(PointerEvent.prototype, 'pointerId'), button = getter(MouseEvent.prototype, 'button');
-  const capture = Function.prototype.call.bind(Element.prototype.setPointerCapture);
-  const targetOf = getter(Event.prototype, 'target');
   const timestamp = getter(Event.prototype, 'timeStamp'), timeOrigin = performance.timeOrigin;
   const typesOf = getter(DataTransfer.prototype, 'types');
   const includes = Function.prototype.call.bind(Array.prototype.includes);
@@ -77,6 +75,10 @@ function bootstrap(nonce, shortcut) {
         dispatchEvent(new CustomEvent('os-theme', { detail: next }));
         return;
       }
+      if (payload && typeof payload === 'object' && payload.type === 'cli-loading') {
+        dispatchEvent(new CustomEvent('os-cli-loading', { detail: typeof payload.label === 'string' ? payload.label : '' }));
+        return;
+      }
       acknowledged = payload;
       while (head && head.serial <= acknowledged) {
         post(appPort, { type: 'message', text: head.text });
@@ -91,9 +93,11 @@ function bootstrap(nonce, shortcut) {
     addEventListener('focusin', e => { if (e.isTrusted) control({ op: 'focus_request' }); }, true);
     addEventListener('pointerdown', e => {
       if (!e.isTrusted || button(e) !== 0) return;
-      const id = pointerId(e);
-      try { capture(targetOf(e), id); } catch { /* pointer is already released */ }
-      control({ op: 'pointer_down', pointer_id: id, button: 0, pressedAt: timeOrigin + timestamp(e) });
+      // Do NOT call setPointerCapture on e.target here: capturing on a single line/span
+      // traps Chromium drag hit-testing inside that element and breaks multi-line text selection.
+      // Window-level listeners (inside this frame and on the parent host adapter) track pointer
+      // move/up cleanly across elements and frame boundaries.
+      control({ op: 'pointer_down', pointer_id: pointerId(e), button: 0, pressedAt: timeOrigin + timestamp(e) });
     }, true);
     addEventListener('pointermove', e => {
       if (e.isTrusted && getterButtons(e)) control({ op: 'pointer_move', pointer_id: pointerId(e), x: clientX(e), y: clientY(e) });
@@ -107,7 +111,9 @@ function bootstrap(nonce, shortcut) {
         if (type === 'paste' && e.isTrusted) {
           pasteChord = false;
           const transfer = clipboard(e);
-          const text = transfer && includes(typesOf(transfer), 'text/plain') ? getData(transfer, 'text/plain') : null;
+          const raw = transfer && includes(typesOf(transfer), 'text/plain') ? getData(transfer, 'text/plain') : '';
+          // Preserve compositor clipboard if OS clipboard text/plain is empty (e.g. clipboard write blocked).
+          const text = raw ? raw : null;
           if (text === null || (text.length <= 1048576 && byteLength(encode(text)) <= 1048576)) control({ op: 'paste', text });
         }
       }, true);
@@ -178,11 +184,17 @@ export async function documentFrame(verified, title, transport, signal) {
     const next = event?.detail === 'dark' ? 'dark' : currentTheme();
     try { control.port1.postMessage({ type: 'theme', theme: next }); } catch {}
   }
+  function onCliLoading(event) {
+    if (revoked || !control) return;
+    const label = typeof event?.detail === 'string' ? event.detail : '';
+    try { control.port1.postMessage({ type: 'cli-loading', label }); } catch {}
+  }
   function revoke() {
     if (revoked) return;
     revoked = true;
     window.removeEventListener('message', ready);
     window.removeEventListener('os:theme', onTheme);
+    window.removeEventListener('os:cli-loading', onCliLoading);
     control?.port1.close(); control?.port2.close(); app?.port2.close();
     if (app) transport.revoke();
   }
@@ -204,6 +216,7 @@ export async function documentFrame(verified, title, transport, signal) {
       };
       frame.contentWindow.postMessage({ type: 'gui-frame-port', bootNonce: nonce }, '*', [app.port2, control.port2]);
       window.addEventListener('os:theme', onTheme, { signal });
+      window.addEventListener('os:cli-loading', onCliLoading, { signal });
     } catch (e) { revoke(); transport.error(e); }
   }
   function ready(event) {
