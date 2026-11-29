@@ -14,6 +14,7 @@ mod executor;
 mod fds;
 mod files;
 mod guests;
+mod iam;
 mod jobs;
 mod machine;
 mod net_gateway;

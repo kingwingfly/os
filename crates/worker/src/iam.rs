@@ -1,0 +1,2441 @@
+//! GCP-Style IAM Engine, Governed Tags, Safe Conditions, Explicit Deny,
+//! Hybrid Epoch Revocation, and OS Login POSIX NSS (`#116` Track B Phase B2).
+//!
+//! Stored in the primary `OsAuthority` (`"filesystem"`) Durable Object SQLite alongside
+//! `tenancy` tables, preserving `SCHEMA_VERSION = "10"` via idempotent `CREATE TABLE IF NOT EXISTS`.
+use crate::{
+    api::{self, Reply},
+    auth,
+    creds::{self, Credential},
+    db::{Db, int, text},
+    tenancy::{
+        ApiCaller, clean_display_name, get_namespace, get_org_by_slug, get_sysroot_by_id,
+        get_sysroot_by_slug, list_org_groups, list_org_members, member_role, resolve_api_caller,
+    },
+};
+use abi::{auth_v2::RemoteScope, sysroot::valid_slug};
+use os_cloud_iam::iam::{
+    BindTagReq, CreateCustomRoleReq, CreateIamBindingReq, CreateIamDenyPolicyReq,
+    CreateTagKeyReq, CreateTagValueReq, CustomRoleRecord, IamBindingRecord, IamCondition,
+    IamDenyPolicyRecord, IamDenyRule, IamEvalInput, IamExplainResult, MAX_DENY_PERMISSIONS,
+    MAX_DENY_PRINCIPALS, MAX_DENY_RULES_PER_POLICY, MAX_DESCRIPTION_LEN, MAX_ROLE_PERMISSIONS,
+    MAX_TITLE_LEN, NssGroupEntry, NssPasswdEntry, OSLOGIN_GROUP_GID_BASE, OsLoginNssResp,
+    OsLoginProfileRecord, ROLE_OWNER, RoleDescriptor, SysrootPosixConfig, TagBindingRecord,
+    TagKeyRecord, TagValueRecord, TestIamReq, UnbindTagReq, UpdateCustomRoleReq,
+    UpdateOsLoginReq, UpdateSysrootPosixReq, canonicalize_principal, custom_role_id_for,
+    default_oslogin_posix_uid, evaluate_iam, org_role_to_iam_role, parse_condition,
+    predefined_role_permissions, predefined_roles, resolve_effective_tags, tag_key_id_for,
+    tag_value_id_for, valid_deny_permission_pattern, valid_permission,
+    valid_resource_id_for_org, valid_role_id_for_org, valid_tag_short_name, valid_username_seg,
+};
+use os_core::permissions::{Store, is_guest_id};
+use serde::Deserialize;
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+use worker::*;
+
+/// Create Phase B2 IAM, Governed Tag, Policy Epoch, and OS Login tables idempotently
+/// (preserving `SCHEMA_VERSION = "10"`).
+pub fn schema(sql: &SqlStorage) -> Result<()> {
+    for stmt in [
+        "CREATE TABLE IF NOT EXISTS org_policy_epochs(org_id TEXT PRIMARY KEY, epoch INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS tag_keys(id TEXT PRIMARY KEY, org_id TEXT NOT NULL, short_name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', created_by INTEGER NOT NULL, created_at INTEGER NOT NULL, UNIQUE(org_id, short_name))",
+        "CREATE INDEX IF NOT EXISTS tag_keys_org ON tag_keys(org_id)",
+        "CREATE TABLE IF NOT EXISTS tag_values(id TEXT PRIMARY KEY, org_id TEXT NOT NULL, key_id TEXT NOT NULL, short_name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', created_by INTEGER NOT NULL, created_at INTEGER NOT NULL, UNIQUE(key_id, short_name))",
+        "CREATE INDEX IF NOT EXISTS tag_values_key ON tag_values(key_id)",
+        "CREATE TABLE IF NOT EXISTS tag_bindings(resource_id TEXT NOT NULL, org_id TEXT NOT NULL, key_id TEXT NOT NULL, value_id TEXT NOT NULL, bound_by INTEGER NOT NULL, bound_at INTEGER NOT NULL, PRIMARY KEY(resource_id, key_id))",
+        "CREATE INDEX IF NOT EXISTS tag_bindings_org ON tag_bindings(org_id)",
+        "CREATE TABLE IF NOT EXISTS iam_custom_roles(id TEXT PRIMARY KEY, org_id TEXT NOT NULL, slug TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', permissions_json TEXT NOT NULL, created_by INTEGER NOT NULL, created_at INTEGER NOT NULL, UNIQUE(org_id, slug))",
+        "CREATE INDEX IF NOT EXISTS iam_custom_roles_org ON iam_custom_roles(org_id)",
+        "CREATE TABLE IF NOT EXISTS iam_bindings(id TEXT PRIMARY KEY, org_id TEXT NOT NULL, resource_id TEXT NOT NULL, role TEXT NOT NULL, principal TEXT NOT NULL, condition_json TEXT, created_by INTEGER NOT NULL, created_at INTEGER NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS iam_bindings_org ON iam_bindings(org_id, resource_id)",
+        "CREATE TABLE IF NOT EXISTS iam_deny_policies(id TEXT PRIMARY KEY, org_id TEXT NOT NULL, resource_id TEXT NOT NULL, display_name TEXT NOT NULL, rules_json TEXT NOT NULL, created_by INTEGER NOT NULL, created_at INTEGER NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS iam_deny_policies_org ON iam_deny_policies(org_id, resource_id)",
+        "CREATE TABLE IF NOT EXISTS os_login_profiles(uid INTEGER PRIMARY KEY, posix_uid INTEGER NOT NULL UNIQUE, posix_gid INTEGER NOT NULL, posix_username TEXT NOT NULL UNIQUE, home_dir TEXT NOT NULL, shell TEXT NOT NULL, updated_at INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS sysroot_posix_config(sysroot_id TEXT PRIMARY KEY, root_squash INTEGER NOT NULL DEFAULT 1, fs_group INTEGER)",
+    ] {
+        sql.exec(stmt, None)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Policy Epochs & Hybrid Active Revocation
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct EpochRow {
+    epoch: u64,
+}
+
+pub fn org_policy_epoch(db: &Db, org_id: &str) -> u64 {
+    db.rows::<EpochRow>(
+        "SELECT epoch FROM org_policy_epochs WHERE org_id = ?",
+        vec![text(org_id)],
+    )
+    .pop()
+    .map(|r| r.epoch)
+    .unwrap_or(1)
+}
+
+pub fn bump_policy_epoch(db: &mut Db, org_id: &str) -> u64 {
+    let next = org_policy_epoch(db, org_id).saturating_add(1);
+    let now = auth::now();
+    db.run(
+        "INSERT INTO org_policy_epochs(org_id, epoch, updated_at) VALUES(?, ?, ?) \
+         ON CONFLICT(org_id) DO UPDATE SET epoch = excluded.epoch, updated_at = excluded.updated_at",
+        vec![text(org_id), int(next), int(now)],
+    );
+    next
+}
+
+/// Fail-closed check for credentials carrying a compiled `policy_epoch` pinned to an org.
+pub fn check_scope_policy_epoch(db: &Db, scope: &RemoteScope) -> bool {
+    let (Some(org_id), Some(tok_epoch)) = (scope.org_id.as_deref(), scope.policy_epoch) else {
+        return true;
+    };
+    tok_epoch >= org_policy_epoch(db, org_id)
+}
+
+/// Actively revoke any live `ServiceAuth v2` credentials pinned to `org_id` whose compiled
+/// `policy_epoch` is strictly older than `min_epoch` (optionally filtered to a single `uid`).
+pub fn revoke_stale_org_credentials(
+    db: &mut Db,
+    org_id: &str,
+    min_epoch: u64,
+    only_uid: Option<u32>,
+) -> usize {
+    let rows = if let Some(u) = only_uid {
+        db.rows::<Credential>(
+            &format!(
+                "SELECT {} FROM credentials WHERE uid = ?",
+                creds::columns()
+            ),
+            vec![int(u)],
+        )
+    } else {
+        db.rows::<Credential>(
+            &format!("SELECT {} FROM credentials", creds::columns()),
+            vec![],
+        )
+    };
+    let mut revoked = 0usize;
+    for cred in rows {
+        let Some(scope) = cred.scope() else {
+            continue;
+        };
+        if scope.org_id.as_deref() != Some(org_id) {
+            continue;
+        }
+        if scope.policy_epoch.unwrap_or(0) < min_epoch {
+            db.revoke(&cred.ns, &cred.token);
+            revoked += 1;
+        }
+    }
+    revoked
+}
+
+// ---------------------------------------------------------------------------
+// Database Readers
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct CustomRoleRow {
+    id: String,
+    org_id: String,
+    slug: String,
+    title: String,
+    description: String,
+    permissions_json: String,
+    created_by: u32,
+    created_at: u64,
+}
+
+impl From<CustomRoleRow> for CustomRoleRecord {
+    fn from(r: CustomRoleRow) -> Self {
+        let permissions: Vec<String> =
+            serde_json::from_str(&r.permissions_json).unwrap_or_default();
+        Self {
+            id: r.id,
+            org_id: r.org_id,
+            slug: r.slug,
+            title: r.title,
+            description: r.description,
+            permissions,
+            created_by: r.created_by,
+            created_at: r.created_at,
+        }
+    }
+}
+
+pub fn list_custom_roles(db: &Db, org_id: &str) -> Vec<CustomRoleRecord> {
+    db.rows::<CustomRoleRow>(
+        "SELECT id, org_id, slug, title, description, permissions_json, created_by, created_at \
+         FROM iam_custom_roles WHERE org_id = ? ORDER BY slug",
+        vec![text(org_id)],
+    )
+    .into_iter()
+    .map(Into::into)
+    .collect()
+}
+
+pub fn get_custom_role_by_slug(db: &Db, org_id: &str, slug: &str) -> Option<CustomRoleRecord> {
+    db.rows::<CustomRoleRow>(
+        "SELECT id, org_id, slug, title, description, permissions_json, created_by, created_at \
+         FROM iam_custom_roles WHERE org_id = ? AND slug = ?",
+        vec![text(org_id), text(slug)],
+    )
+    .pop()
+    .map(Into::into)
+}
+
+#[derive(Deserialize)]
+struct TagKeyRow {
+    id: String,
+    org_id: String,
+    short_name: String,
+    description: String,
+    created_by: u32,
+    created_at: u64,
+}
+
+#[derive(Deserialize)]
+struct TagValueRow {
+    id: String,
+    org_id: String,
+    key_id: String,
+    key_short_name: String,
+    short_name: String,
+    description: String,
+    created_by: u32,
+    created_at: u64,
+}
+
+#[derive(Deserialize)]
+struct TagBindingRow {
+    resource_id: String,
+    org_id: String,
+    key_id: String,
+    key_short_name: String,
+    value_id: String,
+    value_short_name: String,
+    bound_by: u32,
+    bound_at: u64,
+}
+
+pub fn list_tag_keys(db: &Db, org_id: &str) -> Vec<TagKeyRecord> {
+    db.rows::<TagKeyRow>(
+        "SELECT id, org_id, short_name, description, created_by, created_at \
+         FROM tag_keys WHERE org_id = ? ORDER BY short_name",
+        vec![text(org_id)],
+    )
+    .into_iter()
+    .map(|r| TagKeyRecord {
+        id: r.id,
+        org_id: r.org_id,
+        short_name: r.short_name,
+        description: r.description,
+        created_by: r.created_by,
+        created_at: r.created_at,
+    })
+    .collect()
+}
+
+pub fn list_tag_values(db: &Db, org_id: &str) -> Vec<TagValueRecord> {
+    db.rows::<TagValueRow>(
+        "SELECT v.id, v.org_id, v.key_id, k.short_name AS key_short_name, \
+         v.short_name, v.description, v.created_by, v.created_at \
+         FROM tag_values v JOIN tag_keys k ON k.id = v.key_id \
+         WHERE v.org_id = ? ORDER BY k.short_name, v.short_name",
+        vec![text(org_id)],
+    )
+    .into_iter()
+    .map(|r| TagValueRecord {
+        id: r.id,
+        org_id: r.org_id,
+        key_id: r.key_id,
+        key_short_name: r.key_short_name,
+        short_name: r.short_name,
+        description: r.description,
+        created_by: r.created_by,
+        created_at: r.created_at,
+    })
+    .collect()
+}
+
+pub fn list_org_tag_bindings(db: &Db, org_id: &str) -> Vec<TagBindingRecord> {
+    db.rows::<TagBindingRow>(
+        "SELECT b.resource_id, b.org_id, b.key_id, k.short_name AS key_short_name, \
+         b.value_id, v.short_name AS value_short_name, b.bound_by, b.bound_at \
+         FROM tag_bindings b \
+         JOIN tag_keys k ON k.id = b.key_id \
+         JOIN tag_values v ON v.id = b.value_id \
+         WHERE b.org_id = ? ORDER BY b.resource_id, k.short_name",
+        vec![text(org_id)],
+    )
+    .into_iter()
+    .map(|r| TagBindingRecord {
+        resource_id: r.resource_id,
+        org_id: r.org_id,
+        key_id: r.key_id,
+        key_short_name: r.key_short_name,
+        value_id: r.value_id,
+        value_short_name: r.value_short_name,
+        bound_by: r.bound_by,
+        bound_at: r.bound_at,
+    })
+    .collect()
+}
+
+#[derive(Deserialize)]
+struct BindingRow {
+    id: String,
+    org_id: String,
+    resource_id: String,
+    role: String,
+    principal: String,
+    condition_json: Option<String>,
+    created_by: u32,
+    created_at: u64,
+}
+
+impl From<BindingRow> for IamBindingRecord {
+    fn from(r: BindingRow) -> Self {
+        let condition = r
+            .condition_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<IamCondition>(s).ok());
+        Self {
+            id: r.id,
+            org_id: r.org_id,
+            resource_id: r.resource_id,
+            role: r.role,
+            principal: r.principal,
+            condition,
+            synthetic: false,
+            created_by: r.created_by,
+            created_at: r.created_at,
+        }
+    }
+}
+
+pub fn list_explicit_bindings(db: &Db, org_id: &str) -> Vec<IamBindingRecord> {
+    db.rows::<BindingRow>(
+        "SELECT id, org_id, resource_id, role, principal, condition_json, created_by, created_at \
+         FROM iam_bindings WHERE org_id = ? ORDER BY created_at, id",
+        vec![text(org_id)],
+    )
+    .into_iter()
+    .map(Into::into)
+    .collect()
+}
+
+pub fn synthetic_member_bindings(db: &Db, org_id: &str) -> Vec<IamBindingRecord> {
+    list_org_members(db, org_id)
+        .into_iter()
+        .map(|m| IamBindingRecord {
+            id: format!("member:{org_id}:{}", m.uid),
+            org_id: org_id.to_owned(),
+            resource_id: org_id.to_owned(),
+            role: org_role_to_iam_role(m.role).to_owned(),
+            principal: format!("user:{}", m.username),
+            condition: None,
+            synthetic: true,
+            created_by: 0,
+            created_at: m.joined_at,
+        })
+        .collect()
+}
+
+pub fn all_org_bindings(db: &Db, org_id: &str) -> Vec<IamBindingRecord> {
+    let mut out = synthetic_member_bindings(db, org_id);
+    out.extend(list_explicit_bindings(db, org_id));
+    out
+}
+
+#[derive(Deserialize)]
+struct DenyPolicyRow {
+    id: String,
+    org_id: String,
+    resource_id: String,
+    display_name: String,
+    rules_json: String,
+    created_by: u32,
+    created_at: u64,
+}
+
+impl From<DenyPolicyRow> for IamDenyPolicyRecord {
+    fn from(r: DenyPolicyRow) -> Self {
+        let rules: Vec<IamDenyRule> = serde_json::from_str(&r.rules_json).unwrap_or_default();
+        Self {
+            id: r.id,
+            org_id: r.org_id,
+            resource_id: r.resource_id,
+            display_name: r.display_name,
+            rules,
+            created_by: r.created_by,
+            created_at: r.created_at,
+        }
+    }
+}
+
+pub fn list_deny_policies(db: &Db, org_id: &str) -> Vec<IamDenyPolicyRecord> {
+    db.rows::<DenyPolicyRow>(
+        "SELECT id, org_id, resource_id, display_name, rules_json, created_by, created_at \
+         FROM iam_deny_policies WHERE org_id = ? ORDER BY created_at, id",
+        vec![text(org_id)],
+    )
+    .into_iter()
+    .map(Into::into)
+    .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Principal Resolution & Live Permission Evaluation
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct GroupSlugRow {
+    slug: String,
+}
+
+#[derive(Deserialize)]
+struct GroupRowIdRow {
+    rowid: u64,
+}
+
+#[derive(Deserialize)]
+struct GroupWithRowId {
+    rowid: u64,
+    id: String,
+    slug: String,
+}
+
+pub fn caller_org_group_slugs(db: &Db, org_id: &str, uid: u32) -> Vec<String> {
+    db.rows::<GroupSlugRow>(
+        "SELECT g.slug FROM org_groups g \
+         JOIN org_group_members gm ON gm.group_id = g.id \
+         WHERE g.org_id = ? AND gm.uid = ? ORDER BY g.slug",
+        vec![text(org_id), int(uid)],
+    )
+    .into_iter()
+    .map(|r| r.slug)
+    .collect()
+}
+
+pub fn caller_org_group_gids(db: &Db, org_id: &str, uid: u32) -> Vec<u32> {
+    db.rows::<GroupRowIdRow>(
+        "SELECT g.rowid AS rowid FROM org_groups g \
+         JOIN org_group_members gm ON gm.group_id = g.id \
+         WHERE g.org_id = ? AND gm.uid = ? ORDER BY g.rowid",
+        vec![text(org_id), int(uid)],
+    )
+    .into_iter()
+    .map(|r| OSLOGIN_GROUP_GID_BASE.saturating_add(r.rowid as u32))
+    .collect()
+}
+
+pub fn caller_principals_in_org(
+    db: &Db,
+    org_id: &str,
+    org_slug: &str,
+    uid: u32,
+) -> BTreeSet<String> {
+    let mut set = BTreeSet::new();
+    if is_guest_id(uid) {
+        return set;
+    }
+    let uname = db.username(uid);
+    set.insert(format!("user:{uname}"));
+    for gslug in caller_org_group_slugs(db, org_id, uid) {
+        set.insert(format!("group:{org_slug}:{gslug}"));
+    }
+    if member_role(db, org_id, uid).is_some() {
+        set.insert("allOrgMembers".into());
+    }
+    set.insert("allUsers".into());
+    set
+}
+
+/// True when `uid` is either in `org_members` for `org_id` OR holds any explicit IAM binding in `org_id`.
+pub fn user_has_any_org_access(db: &Db, org_id: &str, org_slug: &str, uid: u32) -> bool {
+    if is_guest_id(uid) {
+        return false;
+    }
+    if member_role(db, org_id, uid).is_some() {
+        return true;
+    }
+    let principals = caller_principals_in_org(db, org_id, org_slug, uid);
+    list_explicit_bindings(db, org_id)
+        .iter()
+        .any(|b| principals.contains(&b.principal))
+}
+
+/// Evaluate live IAM authorization for `uid` on `resource_id` inside `org_id`.
+#[allow(clippy::too_many_arguments)]
+pub fn check_permission(
+    db: &Db,
+    org_id: &str,
+    org_slug: &str,
+    resource_id: &str,
+    resource_kind: Option<&str>,
+    backing: Option<&str>,
+    uid: u32,
+    permission: &str,
+) -> IamExplainResult {
+    let principals = caller_principals_in_org(db, org_id, org_slug, uid);
+    check_permission_for_principals(
+        db,
+        org_id,
+        resource_id,
+        resource_kind,
+        backing,
+        &principals,
+        permission,
+    )
+}
+
+pub fn check_permission_for_principals(
+    db: &Db,
+    org_id: &str,
+    resource_id: &str,
+    resource_kind: Option<&str>,
+    backing: Option<&str>,
+    principals: &BTreeSet<String>,
+    permission: &str,
+) -> IamExplainResult {
+    let bindings = all_org_bindings(db, org_id);
+    let deny_policies = list_deny_policies(db, org_id);
+    let custom_roles = list_custom_roles(db, org_id);
+    let tag_bindings = list_org_tag_bindings(db, org_id);
+    let policy_epoch = org_policy_epoch(db, org_id);
+    evaluate_iam(&IamEvalInput {
+        resource_id,
+        resource_kind,
+        backing,
+        permission,
+        policy_epoch,
+        now_sec: auth::now(),
+        principals,
+        bindings: &bindings,
+        deny_policies: &deny_policies,
+        custom_roles: &custom_roles,
+        tag_bindings: &tag_bindings,
+    })
+}
+
+/// True when the org still has at least one unlocked non-root `Owner` or `Admin` (via `org_members`
+/// or explicit IAM binding).
+pub fn org_has_role_grant_for_permission(
+    db: &Db,
+    org_id: &str,
+    role_id: &str,
+    permission: &str,
+) -> bool {
+    if let Some(perms) = predefined_role_permissions(role_id) {
+        return perms.iter().any(|p| p == permission);
+    }
+    list_custom_roles(db, org_id)
+        .into_iter()
+        .find(|r| r.id == role_id)
+        .is_some_and(|r| r.permissions.iter().any(|p| p == permission))
+}
+
+// ---------------------------------------------------------------------------
+// OS Login POSIX Profiles & Sysroot POSIX Config
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct OsLoginRow {
+    uid: u32,
+    posix_uid: u32,
+    posix_gid: u32,
+    posix_username: String,
+    home_dir: String,
+    shell: String,
+    updated_at: u64,
+}
+
+pub fn get_or_default_oslogin_profile(db: &Db, uid: u32) -> Option<OsLoginProfileRecord> {
+    if is_guest_id(uid) {
+        return None;
+    }
+    let (uname, _user) = db.user_by_id(uid)?;
+    if let Some(row) = db
+        .rows::<OsLoginRow>(
+            "SELECT uid, posix_uid, posix_gid, posix_username, home_dir, shell, updated_at \
+             FROM os_login_profiles WHERE uid = ?",
+            vec![int(uid)],
+        )
+        .pop()
+    {
+        return Some(OsLoginProfileRecord {
+            uid: row.uid,
+            username: uname,
+            posix_uid: row.posix_uid,
+            posix_gid: row.posix_gid,
+            posix_username: row.posix_username,
+            home_dir: row.home_dir,
+            shell: row.shell,
+            updated_at: row.updated_at,
+        });
+    }
+    let puid = default_oslogin_posix_uid(uid);
+    Some(OsLoginProfileRecord {
+        uid,
+        username: uname.clone(),
+        posix_uid: puid,
+        posix_gid: puid,
+        posix_username: uname.clone(),
+        home_dir: format!("/home/{uname}"),
+        shell: "/bin/osh".into(),
+        updated_at: 0,
+    })
+}
+
+pub fn ensure_oslogin_profile(db: &mut Db, uid: u32) -> Option<OsLoginProfileRecord> {
+    let prof = get_or_default_oslogin_profile(db, uid)?;
+    if prof.updated_at == 0 {
+        let now = auth::now();
+        db.run(
+            "INSERT OR IGNORE INTO os_login_profiles(uid, posix_uid, posix_gid, posix_username, home_dir, shell, updated_at) \
+             VALUES(?, ?, ?, ?, ?, ?, ?)",
+            vec![
+                int(prof.uid),
+                int(prof.posix_uid),
+                int(prof.posix_gid),
+                text(&prof.posix_username),
+                text(&prof.home_dir),
+                text(&prof.shell),
+                int(now),
+            ],
+        );
+        return get_or_default_oslogin_profile(db, uid);
+    }
+    Some(prof)
+}
+
+#[derive(Deserialize)]
+struct SysrootPosixRow {
+    root_squash: u8,
+    fs_group: Option<u32>,
+}
+
+pub fn get_sysroot_posix_config(db: &Db, sysroot_id: &str) -> SysrootPosixConfig {
+    let row = db
+        .rows::<SysrootPosixRow>(
+            "SELECT root_squash, fs_group FROM sysroot_posix_config WHERE sysroot_id = ?",
+            vec![text(sysroot_id)],
+        )
+        .pop();
+    match row {
+        Some(r) => SysrootPosixConfig {
+            sysroot_id: sysroot_id.to_owned(),
+            root_squash: r.root_squash != 0,
+            fs_group: r.fs_group,
+        },
+        None => SysrootPosixConfig {
+            sysroot_id: sysroot_id.to_owned(),
+            root_squash: true,
+            fs_group: None,
+        },
+    }
+}
+
+pub fn build_org_nss(db: &Db, org_id: &str) -> OsLoginNssResp {
+    let members = list_org_members(db, org_id);
+    let mut member_uids: BTreeSet<u32> = members.iter().map(|m| m.uid).collect();
+    // Also include users granted access via explicit IAM bindings.
+    for b in list_explicit_bindings(db, org_id) {
+        if let Some(uname) = b.principal.strip_prefix("user:")
+            && let Some(u) = db.user(uname)
+            && !is_guest_id(u.id)
+        {
+            member_uids.insert(u.id);
+        }
+    }
+    let mut uid_to_posix_name: BTreeMap<u32, String> = BTreeMap::new();
+    let mut passwd = Vec::new();
+    let mut group = Vec::new();
+    for uid in member_uids {
+        if let Some(prof) = get_or_default_oslogin_profile(db, uid) {
+            uid_to_posix_name.insert(uid, prof.posix_username.clone());
+            passwd.push(NssPasswdEntry {
+                name: prof.posix_username.clone(),
+                uid: prof.posix_uid,
+                gid: prof.posix_gid,
+                gecos: format!("OS Login user {}", prof.username),
+                home: prof.home_dir,
+                shell: prof.shell,
+            });
+            group.push(NssGroupEntry {
+                name: prof.posix_username.clone(),
+                gid: prof.posix_gid,
+                members: vec![prof.posix_username],
+            });
+        }
+    }
+
+    let raw_groups = db.rows::<GroupWithRowId>(
+        "SELECT rowid AS rowid, id, slug FROM org_groups WHERE org_id = ? ORDER BY slug",
+        vec![text(org_id)],
+    );
+    let full_groups = list_org_groups(db, org_id);
+    let by_id: BTreeMap<String, Vec<u32>> = full_groups
+        .into_iter()
+        .map(|g| (g.id, g.member_uids))
+        .collect();
+    for g in raw_groups {
+        let gid = OSLOGIN_GROUP_GID_BASE.saturating_add(g.rowid as u32);
+        let members = by_id
+            .get(&g.id)
+            .map(|uids| {
+                uids.iter()
+                    .filter_map(|u| {
+                        uid_to_posix_name
+                            .get(u)
+                            .cloned()
+                            .or_else(|| get_or_default_oslogin_profile(db, *u).map(|p| p.posix_username))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        group.push(NssGroupEntry {
+            name: g.slug,
+            gid,
+            members,
+        });
+    }
+
+    OsLoginNssResp {
+        org_id: org_id.to_owned(),
+        policy_epoch: org_policy_epoch(db, org_id),
+        passwd,
+        group,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Validation Helpers
+// ---------------------------------------------------------------------------
+
+fn resource_exists_in_org(db: &Db, org_id: &str, org_slug: &str, resource_id: &str) -> bool {
+    if !valid_resource_id_for_org(org_slug, resource_id) {
+        return false;
+    }
+    if resource_id == org_id {
+        return true;
+    }
+    if let Some(rest) = resource_id.strip_prefix("ns:") {
+        let mut p = rest.split(':');
+        if let (Some(_o), Some(ns_slug), None) = (p.next(), p.next(), p.next()) {
+            return get_namespace(db, org_id, ns_slug).is_some();
+        }
+        return false;
+    }
+    if resource_id.starts_with("sr:") {
+        return get_sysroot_by_id(db, resource_id).is_some_and(|sr| sr.org_id == org_id);
+    }
+    false
+}
+
+fn clean_text(raw: &str, max_len: usize, field: &str) -> std::result::Result<String, Reply> {
+    let s = raw.trim();
+    if s.len() > max_len || s.chars().any(|c| c.is_control()) {
+        return Err(Reply::error(
+            &format!("{field} must be at most {max_len} printable characters"),
+            400,
+        ));
+    }
+    Ok(s.to_owned())
+}
+
+fn validate_condition(cond: &Option<IamCondition>) -> std::result::Result<Option<IamCondition>, Reply> {
+    let Some(c) = cond else {
+        return Ok(None);
+    };
+    let title = clean_text(&c.title, MAX_TITLE_LEN, "Condition title")?;
+    let description = clean_text(&c.description, MAX_DESCRIPTION_LEN, "Condition description")?;
+    let expression = c.expression.trim().to_owned();
+    if let Err(err) = parse_condition(&expression) {
+        return Err(Reply::error(&format!("Invalid IAM condition: {err}"), 400));
+    }
+    Ok(Some(IamCondition {
+        title,
+        description,
+        expression,
+    }))
+}
+
+fn validate_permissions_list(perms: &[String]) -> std::result::Result<Vec<String>, Reply> {
+    if perms.is_empty() || perms.len() > MAX_ROLE_PERMISSIONS {
+        return Err(Reply::error(
+            "Role must specify between 1 and 64 permissions",
+            400,
+        ));
+    }
+    let mut dedup = BTreeSet::new();
+    for p in perms {
+        if !valid_permission(p) {
+            return Err(Reply::error(&format!("Unknown IAM permission '{p}'"), 400));
+        }
+        dedup.insert(p.clone());
+    }
+    Ok(dedup.into_iter().collect())
+}
+
+fn valid_posix_path(raw: &str) -> bool {
+    let s = raw.trim();
+    !s.is_empty()
+        && s.len() <= 128
+        && s.starts_with('/')
+        && !s.contains("..")
+        && !s.chars().any(|c| c.is_control() || c == ':')
+}
+
+fn require_caller(
+    db: &Db,
+    proc_token: Option<&str>,
+    instance_id: Option<&str>,
+    key: Option<&str>,
+    guest: Option<&str>,
+) -> std::result::Result<ApiCaller, Reply> {
+    match resolve_api_caller(db, proc_token, instance_id, key, guest) {
+        Ok(Some(c)) => Ok(c),
+        Ok(None) => Err(Reply::error("Sign in to Cloud first", 401)),
+        Err(r) => Err(r),
+    }
+}
+
+fn require_iam(
+    db: &Db,
+    org_id: &str,
+    org_slug: &str,
+    resource_id: &str,
+    caller: &ApiCaller,
+    permission: &str,
+    write: bool,
+) -> std::result::Result<IamExplainResult, Reply> {
+    if !caller.allows_org(org_id) {
+        return Err(Reply::error("Credential scope cannot access this organization", 403));
+    }
+    if let Some(scope) = caller.scope.as_ref()
+        && !check_scope_policy_epoch(db, scope)
+    {
+        return Err(Reply::error(
+            "Service credential policy epoch is stale; re-mint credential",
+            401,
+        ));
+    }
+    if write && caller.forced_ro() {
+        return Err(Reply::error("Read-only credential cannot modify IAM state", 403));
+    }
+    let eval = check_permission(
+        db,
+        org_id,
+        org_slug,
+        resource_id,
+        None,
+        None,
+        caller.uid,
+        permission,
+    );
+    if !eval.allowed {
+        return Err(Reply::error(
+            &format!("IAM denied '{permission}' on {resource_id}: {}", eval.reason),
+            403,
+        ));
+    }
+    Ok(eval)
+}
+
+fn query_param(url: &Url, name: &str) -> Option<String> {
+    url.query_pairs()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.into_owned())
+        .filter(|v| !v.is_empty())
+}
+
+// ---------------------------------------------------------------------------
+// `/api/cloud/orgs/:org/{iam,tags,oslogin,...}` Control Plane Router
+// ---------------------------------------------------------------------------
+
+/// Handle Phase B2 IAM, Governed Tags, OS Login, and Sysroot POSIX config routes under
+/// `/api/cloud/orgs/:org/...`. Returns `Ok(None)` if the route belongs to `tenancy.rs`.
+pub async fn handle_org_route(
+    req: &mut Request,
+    state: &State,
+    org_slug: &str,
+    segs: &[&str],
+    proc_token: Option<String>,
+    instance_id: Option<String>,
+    key: Option<String>,
+    guest: Option<String>,
+) -> Result<Option<Reply>> {
+    let method = req.method();
+    let url = req.url()?;
+    let org_slug_owned = org_slug.to_owned();
+
+    let reply = match (method, segs) {
+        // -------------------------------------------------------------------
+        // Roles: GET/POST /iam/roles, PUT/DELETE /iam/roles/:slug
+        // -------------------------------------------------------------------
+        (Method::Get, ["iam", "roles"]) => api::run(state, move |db| {
+            let caller = match require_caller(
+                db,
+                proc_token.as_deref(),
+                instance_id.as_deref(),
+                key.as_deref(),
+                guest.as_deref(),
+            ) {
+                Ok(c) => c,
+                Err(r) => return r,
+            };
+            let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
+                return Reply::error("Organization not found", 404);
+            };
+            if let Err(r) = require_iam(db, &org.id, &org.slug, &org.id, &caller, "iam.roles.list", false)
+                && require_iam(db, &org.id, &org.slug, &org.id, &caller, "org.get", false).is_err()
+            {
+                return r;
+            }
+            let custom = list_custom_roles(db, &org.id);
+            let mut roles: Vec<RoleDescriptor> = predefined_roles();
+            for c in &custom {
+                roles.push(RoleDescriptor {
+                    id: c.id.clone(),
+                    title: c.title.clone(),
+                    description: c.description.clone(),
+                    predefined: false,
+                    permissions: c.permissions.clone(),
+                });
+            }
+            Reply::ok(json!({
+                "roles": roles,
+                "custom_roles": custom,
+                "policy_epoch": org_policy_epoch(db, &org.id),
+            }))
+        }),
+
+        (Method::Post, ["iam", "roles"]) => {
+            let Ok(body) = req.json::<CreateCustomRoleReq>().await else {
+                return Ok(Some(Reply::error("Invalid custom role request", 400)));
+            };
+            if !valid_slug(&body.slug) {
+                return Ok(Some(Reply::error("Invalid custom role slug", 400)));
+            }
+            let title = match clean_display_name(&body.title, &body.slug) {
+                Ok(v) => v,
+                Err(r) => return Ok(Some(r)),
+            };
+            let description = match clean_text(&body.description, MAX_DESCRIPTION_LEN, "Description") {
+                Ok(v) => v,
+                Err(r) => return Ok(Some(r)),
+            };
+            let permissions = match validate_permissions_list(&body.permissions) {
+                Ok(v) => v,
+                Err(r) => return Ok(Some(r)),
+            };
+            api::run(state, move |db| {
+                let caller = match require_caller(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                ) {
+                    Ok(c) => c,
+                    Err(r) => return r,
+                };
+                let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
+                    return Reply::error("Organization not found", 404);
+                };
+                if let Err(r) = require_iam(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &org.id,
+                    &caller,
+                    "iam.roles.manage",
+                    true,
+                ) {
+                    return r;
+                }
+                if permissions.iter().any(|p| p == "org.owners.manage")
+                    && let Err(r) = require_iam(
+                        db,
+                        &org.id,
+                        &org.slug,
+                        &org.id,
+                        &caller,
+                        "org.owners.manage",
+                        true,
+                    )
+                {
+                    return r;
+                }
+                if get_custom_role_by_slug(db, &org.id, &body.slug).is_some() {
+                    return Reply::error("Custom role already exists", 409);
+                }
+                let now = auth::now();
+                let role_id = custom_role_id_for(&org.slug, &body.slug);
+                let perms_json = serde_json::to_string(&permissions).unwrap_or_else(|_| "[]".into());
+                db.run(
+                    "INSERT INTO iam_custom_roles(id, org_id, slug, title, description, permissions_json, created_by, created_at) \
+                     VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                    vec![
+                        text(&role_id),
+                        text(&org.id),
+                        text(&body.slug),
+                        text(&title),
+                        text(&description),
+                        text(&perms_json),
+                        int(caller.uid),
+                        int(now),
+                    ],
+                );
+                let epoch = bump_policy_epoch(db, &org.id);
+                let record = CustomRoleRecord {
+                    id: role_id,
+                    org_id: org.id,
+                    slug: body.slug,
+                    title,
+                    description,
+                    permissions,
+                    created_by: caller.uid,
+                    created_at: now,
+                };
+                let mut reply = Reply::ok(json!({ "role": record, "policy_epoch": epoch }));
+                reply.status = 201;
+                reply
+            })
+        }
+
+        (Method::Put, ["iam", "roles", role_slug]) => {
+            let role_slug = (*role_slug).to_owned();
+            if !valid_slug(&role_slug) {
+                return Ok(Some(Reply::error("Invalid custom role slug", 400)));
+            }
+            let Ok(body) = req.json::<UpdateCustomRoleReq>().await else {
+                return Ok(Some(Reply::error("Invalid update custom role request", 400)));
+            };
+            let permissions = match validate_permissions_list(&body.permissions) {
+                Ok(v) => v,
+                Err(r) => return Ok(Some(r)),
+            };
+            let title_opt = match body.title {
+                Some(ref t) => match clean_display_name(t, &role_slug) {
+                    Ok(v) => Some(v),
+                    Err(r) => return Ok(Some(r)),
+                },
+                None => None,
+            };
+            let desc_opt = match body.description {
+                Some(ref d) => match clean_text(d, MAX_DESCRIPTION_LEN, "Description") {
+                    Ok(v) => Some(v),
+                    Err(r) => return Ok(Some(r)),
+                },
+                None => None,
+            };
+            api::run(state, move |db| {
+                let caller = match require_caller(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                ) {
+                    Ok(c) => c,
+                    Err(r) => return r,
+                };
+                let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
+                    return Reply::error("Organization not found", 404);
+                };
+                if let Err(r) = require_iam(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &org.id,
+                    &caller,
+                    "iam.roles.manage",
+                    true,
+                ) {
+                    return r;
+                }
+                if permissions.iter().any(|p| p == "org.owners.manage")
+                    && let Err(r) = require_iam(
+                        db,
+                        &org.id,
+                        &org.slug,
+                        &org.id,
+                        &caller,
+                        "org.owners.manage",
+                        true,
+                    )
+                {
+                    return r;
+                }
+                let Some(mut existing) = get_custom_role_by_slug(db, &org.id, &role_slug) else {
+                    return Reply::error("Custom role not found", 404);
+                };
+                if let Some(t) = title_opt {
+                    existing.title = t;
+                }
+                if let Some(d) = desc_opt {
+                    existing.description = d;
+                }
+                existing.permissions = permissions;
+                let perms_json =
+                    serde_json::to_string(&existing.permissions).unwrap_or_else(|_| "[]".into());
+                db.run(
+                    "UPDATE iam_custom_roles SET title = ?, description = ?, permissions_json = ? WHERE id = ?",
+                    vec![
+                        text(&existing.title),
+                        text(&existing.description),
+                        text(&perms_json),
+                        text(&existing.id),
+                    ],
+                );
+                let epoch = bump_policy_epoch(db, &org.id);
+                let revoked = revoke_stale_org_credentials(db, &org.id, epoch, None);
+                Reply::ok(json!({
+                    "role": existing,
+                    "policy_epoch": epoch,
+                    "revoked_credentials": revoked,
+                }))
+            })
+        }
+
+        (Method::Delete, ["iam", "roles", role_slug]) => {
+            let role_slug = (*role_slug).to_owned();
+            api::run(state, move |db| {
+                let caller = match require_caller(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                ) {
+                    Ok(c) => c,
+                    Err(r) => return r,
+                };
+                let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
+                    return Reply::error("Organization not found", 404);
+                };
+                if let Err(r) = require_iam(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &org.id,
+                    &caller,
+                    "iam.roles.manage",
+                    true,
+                ) {
+                    return r;
+                }
+                let Some(existing) = get_custom_role_by_slug(db, &org.id, &role_slug) else {
+                    return Reply::error("Custom role not found", 404);
+                };
+                db.run(
+                    "DELETE FROM iam_bindings WHERE org_id = ? AND role = ?",
+                    vec![text(&org.id), text(&existing.id)],
+                );
+                db.run(
+                    "DELETE FROM iam_custom_roles WHERE id = ?",
+                    vec![text(&existing.id)],
+                );
+                let epoch = bump_policy_epoch(db, &org.id);
+                let revoked = revoke_stale_org_credentials(db, &org.id, epoch, None);
+                Reply::ok(json!({
+                    "deleted": existing.id,
+                    "policy_epoch": epoch,
+                    "revoked_credentials": revoked,
+                }))
+            })
+        }
+
+        // -------------------------------------------------------------------
+        // Governed Tags: keys, values, and bindings
+        // -------------------------------------------------------------------
+        (Method::Get, ["tags", "keys"]) => api::run(state, move |db| {
+            let caller = match require_caller(
+                db,
+                proc_token.as_deref(),
+                instance_id.as_deref(),
+                key.as_deref(),
+                guest.as_deref(),
+            ) {
+                Ok(c) => c,
+                Err(r) => return r,
+            };
+            let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
+                return Reply::error("Organization not found", 404);
+            };
+            if let Err(r) = require_iam(db, &org.id, &org.slug, &org.id, &caller, "iam.tags.list", false)
+                && require_iam(db, &org.id, &org.slug, &org.id, &caller, "org.get", false).is_err()
+            {
+                return r;
+            }
+            Reply::ok(json!({
+                "keys": list_tag_keys(db, &org.id),
+                "values": list_tag_values(db, &org.id),
+                "policy_epoch": org_policy_epoch(db, &org.id),
+            }))
+        }),
+
+        (Method::Post, ["tags", "keys"]) => {
+            let Ok(body) = req.json::<CreateTagKeyReq>().await else {
+                return Ok(Some(Reply::error("Invalid tag key request", 400)));
+            };
+            if !valid_tag_short_name(&body.short_name) {
+                return Ok(Some(Reply::error("Invalid tag key short_name", 400)));
+            }
+            let description = match clean_text(&body.description, MAX_DESCRIPTION_LEN, "Description") {
+                Ok(v) => v,
+                Err(r) => return Ok(Some(r)),
+            };
+            api::run(state, move |db| {
+                let caller = match require_caller(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                ) {
+                    Ok(c) => c,
+                    Err(r) => return r,
+                };
+                let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
+                    return Reply::error("Organization not found", 404);
+                };
+                if let Err(r) = require_iam(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &org.id,
+                    &caller,
+                    "iam.tags.manage",
+                    true,
+                ) {
+                    return r;
+                }
+                let id = tag_key_id_for(&org.slug, &body.short_name);
+                if list_tag_keys(db, &org.id).iter().any(|k| k.id == id) {
+                    return Reply::error("Governed tag key already exists", 409);
+                }
+                let now = auth::now();
+                db.run(
+                    "INSERT INTO tag_keys(id, org_id, short_name, description, created_by, created_at) \
+                     VALUES(?, ?, ?, ?, ?, ?)",
+                    vec![
+                        text(&id),
+                        text(&org.id),
+                        text(&body.short_name),
+                        text(&description),
+                        int(caller.uid),
+                        int(now),
+                    ],
+                );
+                let rec = TagKeyRecord {
+                    id,
+                    org_id: org.id,
+                    short_name: body.short_name,
+                    description,
+                    created_by: caller.uid,
+                    created_at: now,
+                };
+                let mut reply = Reply::ok(json!({ "key": rec }));
+                reply.status = 201;
+                reply
+            })
+        }
+
+        (Method::Delete, ["tags", "keys", key_name]) => {
+            let key_name = (*key_name).to_owned();
+            api::run(state, move |db| {
+                let caller = match require_caller(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                ) {
+                    Ok(c) => c,
+                    Err(r) => return r,
+                };
+                let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
+                    return Reply::error("Organization not found", 404);
+                };
+                if let Err(r) = require_iam(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &org.id,
+                    &caller,
+                    "iam.tags.manage",
+                    true,
+                ) {
+                    return r;
+                }
+                let key_id = tag_key_id_for(&org.slug, &key_name);
+                if !list_tag_keys(db, &org.id).iter().any(|k| k.id == key_id) {
+                    return Reply::error("Governed tag key not found", 404);
+                }
+                db.run("DELETE FROM tag_bindings WHERE key_id = ?", vec![text(&key_id)]);
+                db.run("DELETE FROM tag_values WHERE key_id = ?", vec![text(&key_id)]);
+                db.run("DELETE FROM tag_keys WHERE id = ?", vec![text(&key_id)]);
+                let epoch = bump_policy_epoch(db, &org.id);
+                let revoked = revoke_stale_org_credentials(db, &org.id, epoch, None);
+                Reply::ok(json!({
+                    "deleted": key_id,
+                    "policy_epoch": epoch,
+                    "revoked_credentials": revoked,
+                }))
+            })
+        }
+
+        (Method::Post, ["tags", "keys", key_name, "values"]) => {
+            let key_name = (*key_name).to_owned();
+            let Ok(body) = req.json::<CreateTagValueReq>().await else {
+                return Ok(Some(Reply::error("Invalid tag value request", 400)));
+            };
+            if !valid_tag_short_name(&body.short_name) {
+                return Ok(Some(Reply::error("Invalid tag value short_name", 400)));
+            }
+            let description = match clean_text(&body.description, MAX_DESCRIPTION_LEN, "Description") {
+                Ok(v) => v,
+                Err(r) => return Ok(Some(r)),
+            };
+            api::run(state, move |db| {
+                let caller = match require_caller(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                ) {
+                    Ok(c) => c,
+                    Err(r) => return r,
+                };
+                let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
+                    return Reply::error("Organization not found", 404);
+                };
+                if let Err(r) = require_iam(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &org.id,
+                    &caller,
+                    "iam.tags.manage",
+                    true,
+                ) {
+                    return r;
+                }
+                let key_id = tag_key_id_for(&org.slug, &key_name);
+                if !list_tag_keys(db, &org.id).iter().any(|k| k.id == key_id) {
+                    return Reply::error("Governed tag key not found", 404);
+                }
+                let val_id = tag_value_id_for(&org.slug, &key_name, &body.short_name);
+                if list_tag_values(db, &org.id).iter().any(|v| v.id == val_id) {
+                    return Reply::error("Governed tag value already exists", 409);
+                }
+                let now = auth::now();
+                db.run(
+                    "INSERT INTO tag_values(id, org_id, key_id, short_name, description, created_by, created_at) \
+                     VALUES(?, ?, ?, ?, ?, ?, ?)",
+                    vec![
+                        text(&val_id),
+                        text(&org.id),
+                        text(&key_id),
+                        text(&body.short_name),
+                        text(&description),
+                        int(caller.uid),
+                        int(now),
+                    ],
+                );
+                let rec = TagValueRecord {
+                    id: val_id,
+                    org_id: org.id,
+                    key_id,
+                    key_short_name: key_name,
+                    short_name: body.short_name,
+                    description,
+                    created_by: caller.uid,
+                    created_at: now,
+                };
+                let mut reply = Reply::ok(json!({ "value": rec }));
+                reply.status = 201;
+                reply
+            })
+        }
+
+        (Method::Delete, ["tags", "keys", key_name, "values", val_name]) => {
+            let key_name = (*key_name).to_owned();
+            let val_name = (*val_name).to_owned();
+            api::run(state, move |db| {
+                let caller = match require_caller(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                ) {
+                    Ok(c) => c,
+                    Err(r) => return r,
+                };
+                let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
+                    return Reply::error("Organization not found", 404);
+                };
+                if let Err(r) = require_iam(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &org.id,
+                    &caller,
+                    "iam.tags.manage",
+                    true,
+                ) {
+                    return r;
+                }
+                let val_id = tag_value_id_for(&org.slug, &key_name, &val_name);
+                if !list_tag_values(db, &org.id).iter().any(|v| v.id == val_id) {
+                    return Reply::error("Governed tag value not found", 404);
+                }
+                db.run("DELETE FROM tag_bindings WHERE value_id = ?", vec![text(&val_id)]);
+                db.run("DELETE FROM tag_values WHERE id = ?", vec![text(&val_id)]);
+                let epoch = bump_policy_epoch(db, &org.id);
+                let revoked = revoke_stale_org_credentials(db, &org.id, epoch, None);
+                Reply::ok(json!({
+                    "deleted": val_id,
+                    "policy_epoch": epoch,
+                    "revoked_credentials": revoked,
+                }))
+            })
+        }
+
+        (Method::Get, ["tags", "bindings"]) => {
+            let filter_resource = query_param(&url, "resource");
+            api::run(state, move |db| {
+                let caller = match require_caller(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                ) {
+                    Ok(c) => c,
+                    Err(r) => return r,
+                };
+                let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
+                    return Reply::error("Organization not found", 404);
+                };
+                if let Err(r) = require_iam(db, &org.id, &org.slug, &org.id, &caller, "iam.tags.list", false)
+                    && require_iam(db, &org.id, &org.slug, &org.id, &caller, "org.get", false).is_err()
+                {
+                    return r;
+                }
+                let all_bindings = list_org_tag_bindings(db, &org.id);
+                if let Some(res) = filter_resource {
+                    if !valid_resource_id_for_org(&org.slug, &res) {
+                        return Reply::error("Invalid resource_id for organization", 400);
+                    }
+                    let effective = resolve_effective_tags(&res, &all_bindings);
+                    let direct: Vec<_> = all_bindings
+                        .into_iter()
+                        .filter(|b| b.resource_id == res)
+                        .collect();
+                    return Reply::ok(json!({
+                        "resource_id": res,
+                        "bindings": direct,
+                        "effective": effective,
+                        "policy_epoch": org_policy_epoch(db, &org.id),
+                    }));
+                }
+                Reply::ok(json!({
+                    "bindings": all_bindings,
+                    "policy_epoch": org_policy_epoch(db, &org.id),
+                }))
+            })
+        }
+
+        (Method::Post, ["tags", "bindings"]) => {
+            let Ok(body) = req.json::<BindTagReq>().await else {
+                return Ok(Some(Reply::error("Invalid tag binding request", 400)));
+            };
+            api::run(state, move |db| {
+                let caller = match require_caller(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                ) {
+                    Ok(c) => c,
+                    Err(r) => return r,
+                };
+                let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
+                    return Reply::error("Organization not found", 404);
+                };
+                if !resource_exists_in_org(db, &org.id, &org.slug, &body.resource_id) {
+                    return Reply::error("Target resource not found in organization", 404);
+                }
+                if let Err(r) = require_iam(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &body.resource_id,
+                    &caller,
+                    "iam.tags.bind",
+                    true,
+                ) {
+                    return r;
+                }
+                let key_id = tag_key_id_for(&org.slug, &body.key);
+                let val_id = tag_value_id_for(&org.slug, &body.key, &body.value);
+                if !list_tag_values(db, &org.id)
+                    .iter()
+                    .any(|v| v.id == val_id && v.key_id == key_id)
+                {
+                    return Reply::error("Governed tag key/value not found", 404);
+                }
+                let now = auth::now();
+                db.run(
+                    "INSERT INTO tag_bindings(resource_id, org_id, key_id, value_id, bound_by, bound_at) \
+                     VALUES(?, ?, ?, ?, ?, ?) \
+                     ON CONFLICT(resource_id, key_id) DO UPDATE SET value_id = excluded.value_id, bound_by = excluded.bound_by, bound_at = excluded.bound_at",
+                    vec![
+                        text(&body.resource_id),
+                        text(&org.id),
+                        text(&key_id),
+                        text(&val_id),
+                        int(caller.uid),
+                        int(now),
+                    ],
+                );
+                let epoch = bump_policy_epoch(db, &org.id);
+                let revoked = revoke_stale_org_credentials(db, &org.id, epoch, None);
+                let binding = TagBindingRecord {
+                    resource_id: body.resource_id,
+                    org_id: org.id,
+                    key_id,
+                    key_short_name: body.key,
+                    value_id: val_id,
+                    value_short_name: body.value,
+                    bound_by: caller.uid,
+                    bound_at: now,
+                };
+                Reply::ok(json!({
+                    "binding": binding,
+                    "policy_epoch": epoch,
+                    "revoked_credentials": revoked,
+                }))
+            })
+        }
+
+        (Method::Delete, ["tags", "bindings"]) => {
+            let q_res = query_param(&url, "resource");
+            let q_key = query_param(&url, "key");
+            let (resource_id, key_name) = match (q_res, q_key) {
+                (Some(r), Some(k)) => (r, k),
+                _ => match req.json::<UnbindTagReq>().await {
+                    Ok(b) => (b.resource_id, b.key),
+                    Err(_) => {
+                        return Ok(Some(Reply::error(
+                            "Provide resource and key via query string or JSON body",
+                            400,
+                        )));
+                    }
+                },
+            };
+            api::run(state, move |db| {
+                let caller = match require_caller(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                ) {
+                    Ok(c) => c,
+                    Err(r) => return r,
+                };
+                let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
+                    return Reply::error("Organization not found", 404);
+                };
+                if !valid_resource_id_for_org(&org.slug, &resource_id) {
+                    return Reply::error("Invalid resource_id", 400);
+                }
+                if let Err(r) = require_iam(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &resource_id,
+                    &caller,
+                    "iam.tags.bind",
+                    true,
+                ) {
+                    return r;
+                }
+                let key_id = tag_key_id_for(&org.slug, &key_name);
+                db.run(
+                    "DELETE FROM tag_bindings WHERE resource_id = ? AND key_id = ?",
+                    vec![text(&resource_id), text(&key_id)],
+                );
+                let epoch = bump_policy_epoch(db, &org.id);
+                let revoked = revoke_stale_org_credentials(db, &org.id, epoch, None);
+                Reply::ok(json!({
+                    "unbound": { "resource_id": resource_id, "key": key_name },
+                    "policy_epoch": epoch,
+                    "revoked_credentials": revoked,
+                }))
+            })
+        }
+
+        // -------------------------------------------------------------------
+        // IAM Allow Bindings: GET/POST /iam/bindings, DELETE /iam/bindings/:id
+        // -------------------------------------------------------------------
+        (Method::Get, ["iam", "bindings"]) => {
+            let filter_resource = query_param(&url, "resource");
+            let include_synthetic = query_param(&url, "include_synthetic")
+                .map(|v| v != "0" && v != "false")
+                .unwrap_or(true);
+            api::run(state, move |db| {
+                let caller = match require_caller(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                ) {
+                    Ok(c) => c,
+                    Err(r) => return r,
+                };
+                let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
+                    return Reply::error("Organization not found", 404);
+                };
+                let target_res = filter_resource.as_deref().unwrap_or(&org.id);
+                if !valid_resource_id_for_org(&org.slug, target_res) {
+                    return Reply::error("Invalid resource_id", 400);
+                }
+                if let Err(r) = require_iam(db, &org.id, &org.slug, target_res, &caller, "iam.policies.get", false)
+                    && require_iam(db, &org.id, &org.slug, &org.id, &caller, "org.get", false).is_err()
+                {
+                    return r;
+                }
+                let mut bindings = if include_synthetic {
+                    all_org_bindings(db, &org.id)
+                } else {
+                    list_explicit_bindings(db, &org.id)
+                };
+                if let Some(ref res) = filter_resource {
+                    let ancestors: BTreeSet<String> = os_cloud_iam::iam::resource_ancestors(res)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .collect();
+                    bindings.retain(|b| ancestors.contains(&b.resource_id));
+                }
+                Reply::ok(json!({
+                    "bindings": bindings,
+                    "policy_epoch": org_policy_epoch(db, &org.id),
+                }))
+            })
+        }
+
+        (Method::Post, ["iam", "bindings"]) => {
+            let Ok(body) = req.json::<CreateIamBindingReq>().await else {
+                return Ok(Some(Reply::error("Invalid IAM binding request", 400)));
+            };
+            let condition = match validate_condition(&body.condition) {
+                Ok(c) => c,
+                Err(r) => return Ok(Some(r)),
+            };
+            api::run(state, move |db| {
+                let caller = match require_caller(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                ) {
+                    Ok(c) => c,
+                    Err(r) => return r,
+                };
+                let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
+                    return Reply::error("Organization not found", 404);
+                };
+                if !resource_exists_in_org(db, &org.id, &org.slug, &body.resource_id) {
+                    return Reply::error("Target resource not found in organization", 404);
+                }
+                if let Err(r) = require_iam(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &body.resource_id,
+                    &caller,
+                    "iam.policies.set",
+                    true,
+                ) {
+                    return r;
+                }
+                if !valid_role_id_for_org(&org.slug, &body.role) {
+                    return Reply::error("Unknown or invalid IAM role for this organization", 400);
+                }
+                if predefined_role_permissions(&body.role).is_none()
+                    && !list_custom_roles(db, &org.id)
+                        .iter()
+                        .any(|r| r.id == body.role)
+                {
+                    return Reply::error("Custom IAM role not found", 404);
+                }
+                // Prevent non-Owners from granting roles/owner or org.owners.manage!
+                if (body.role == ROLE_OWNER
+                    || org_has_role_grant_for_permission(db, &org.id, &body.role, "org.owners.manage"))
+                    && let Err(r) = require_iam(
+                        db,
+                        &org.id,
+                        &org.slug,
+                        &org.id,
+                        &caller,
+                        "org.owners.manage",
+                        true,
+                    )
+                {
+                    return r;
+                }
+                let Some(principal) = canonicalize_principal(&org.slug, &body.principal) else {
+                    return Reply::error("Invalid IAM principal", 400);
+                };
+                // Verify referenced user or group exists so typos fail fast.
+                if let Some(uname) = principal.strip_prefix("user:")
+                    && db.user(uname).is_none()
+                {
+                    return Reply::error("Referenced cloud user not found", 404);
+                }
+                if let Some(rest) = principal.strip_prefix("group:")
+                    && let Some((_o, gslug)) = rest.split_once(':')
+                    && !list_org_groups(db, &org.id).iter().any(|g| g.slug == gslug)
+                {
+                    return Reply::error("Referenced organization group not found", 404);
+                }
+
+                let now = auth::now();
+                let tok = auth::random_token();
+                let id = format!("bind-{}", &tok[..16]);
+                let cond_json = condition
+                    .as_ref()
+                    .and_then(|c| serde_json::to_string(c).ok());
+                db.run(
+                    "INSERT INTO iam_bindings(id, org_id, resource_id, role, principal, condition_json, created_by, created_at) \
+                     VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                    vec![
+                        text(&id),
+                        text(&org.id),
+                        text(&body.resource_id),
+                        text(&body.role),
+                        text(&principal),
+                        cond_json.as_deref().into(),
+                        int(caller.uid),
+                        int(now),
+                    ],
+                );
+                let epoch = bump_policy_epoch(db, &org.id);
+                let rec = IamBindingRecord {
+                    id,
+                    org_id: org.id,
+                    resource_id: body.resource_id,
+                    role: body.role,
+                    principal,
+                    condition,
+                    synthetic: false,
+                    created_by: caller.uid,
+                    created_at: now,
+                };
+                let mut reply = Reply::ok(json!({ "binding": rec, "policy_epoch": epoch }));
+                reply.status = 201;
+                reply
+            })
+        }
+
+        (Method::Delete, ["iam", "bindings", binding_id]) => {
+            let binding_id = (*binding_id).to_owned();
+            api::run(state, move |db| {
+                let caller = match require_caller(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                ) {
+                    Ok(c) => c,
+                    Err(r) => return r,
+                };
+                let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
+                    return Reply::error("Organization not found", 404);
+                };
+                let Some(existing) = list_explicit_bindings(db, &org.id)
+                    .into_iter()
+                    .find(|b| b.id == binding_id)
+                else {
+                    return Reply::error("IAM binding not found", 404);
+                };
+                if let Err(r) = require_iam(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &existing.resource_id,
+                    &caller,
+                    "iam.policies.set",
+                    true,
+                ) {
+                    return r;
+                }
+                if (existing.role == ROLE_OWNER
+                    || org_has_role_grant_for_permission(
+                        db,
+                        &org.id,
+                        &existing.role,
+                        "org.owners.manage",
+                    ))
+                    && let Err(r) = require_iam(
+                        db,
+                        &org.id,
+                        &org.slug,
+                        &org.id,
+                        &caller,
+                        "org.owners.manage",
+                        true,
+                    )
+                {
+                    return r;
+                }
+                db.run(
+                    "DELETE FROM iam_bindings WHERE id = ? AND org_id = ?",
+                    vec![text(&binding_id), text(&org.id)],
+                );
+                let epoch = bump_policy_epoch(db, &org.id);
+                let revoked = revoke_stale_org_credentials(db, &org.id, epoch, None);
+                Reply::ok(json!({
+                    "deleted": binding_id,
+                    "policy_epoch": epoch,
+                    "revoked_credentials": revoked,
+                }))
+            })
+        }
+
+        // -------------------------------------------------------------------
+        // IAM Explicit Deny Policies: GET/POST /iam/deny, DELETE /iam/deny/:id
+        // -------------------------------------------------------------------
+        (Method::Get, ["iam", "deny"]) => {
+            let filter_resource = query_param(&url, "resource");
+            api::run(state, move |db| {
+                let caller = match require_caller(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                ) {
+                    Ok(c) => c,
+                    Err(r) => return r,
+                };
+                let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
+                    return Reply::error("Organization not found", 404);
+                };
+                let target_res = filter_resource.as_deref().unwrap_or(&org.id);
+                if !valid_resource_id_for_org(&org.slug, target_res) {
+                    return Reply::error("Invalid resource_id", 400);
+                }
+                if let Err(r) = require_iam(db, &org.id, &org.slug, target_res, &caller, "iam.deny.get", false)
+                    && require_iam(db, &org.id, &org.slug, &org.id, &caller, "org.get", false).is_err()
+                {
+                    return r;
+                }
+                let mut policies = list_deny_policies(db, &org.id);
+                if let Some(ref res) = filter_resource {
+                    let ancestors: BTreeSet<String> = os_cloud_iam::iam::resource_ancestors(res)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .collect();
+                    policies.retain(|p| ancestors.contains(&p.resource_id));
+                }
+                Reply::ok(json!({
+                    "policies": policies,
+                    "policy_epoch": org_policy_epoch(db, &org.id),
+                }))
+            })
+        }
+
+        (Method::Post, ["iam", "deny"]) => {
+            let Ok(body) = req.json::<CreateIamDenyPolicyReq>().await else {
+                return Ok(Some(Reply::error("Invalid IAM deny policy request", 400)));
+            };
+            if body.rules.is_empty() || body.rules.len() > MAX_DENY_RULES_PER_POLICY {
+                return Ok(Some(Reply::error(
+                    "Deny policy must contain between 1 and 16 rules",
+                    400,
+                )));
+            }
+            let display_name = match clean_display_name(&body.display_name, "deny-policy") {
+                Ok(v) => v,
+                Err(r) => return Ok(Some(r)),
+            };
+            api::run(state, move |db| {
+                let caller = match require_caller(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                ) {
+                    Ok(c) => c,
+                    Err(r) => return r,
+                };
+                let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
+                    return Reply::error("Organization not found", 404);
+                };
+                if !resource_exists_in_org(db, &org.id, &org.slug, &body.resource_id) {
+                    return Reply::error("Target resource not found in organization", 404);
+                }
+                if let Err(r) = require_iam(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &body.resource_id,
+                    &caller,
+                    "iam.deny.set",
+                    true,
+                ) {
+                    return r;
+                }
+                let mut clean_rules = Vec::with_capacity(body.rules.len());
+                for rule in &body.rules {
+                    if rule.denied_principals.is_empty()
+                        || rule.denied_principals.len() > MAX_DENY_PRINCIPALS
+                        || rule.exception_principals.len() > MAX_DENY_PRINCIPALS
+                    {
+                        return Reply::error("Invalid denied/exception principals count", 400);
+                    }
+                    if rule.denied_permissions.is_empty()
+                        || rule.denied_permissions.len() > MAX_DENY_PERMISSIONS
+                    {
+                        return Reply::error("Invalid denied_permissions count", 400);
+                    }
+                    let mut dp = Vec::with_capacity(rule.denied_principals.len());
+                    for raw in &rule.denied_principals {
+                        let Some(canon) = canonicalize_principal(&org.slug, raw) else {
+                            return Reply::error(&format!("Invalid denied principal '{raw}'"), 400);
+                        };
+                        dp.push(canon);
+                    }
+                    let mut ep = Vec::with_capacity(rule.exception_principals.len());
+                    for raw in &rule.exception_principals {
+                        let Some(canon) = canonicalize_principal(&org.slug, raw) else {
+                            return Reply::error(&format!("Invalid exception principal '{raw}'"), 400);
+                        };
+                        ep.push(canon);
+                    }
+                    let mut perms = Vec::with_capacity(rule.denied_permissions.len());
+                    for p in &rule.denied_permissions {
+                        if !valid_deny_permission_pattern(p) {
+                            return Reply::error(
+                                &format!("Invalid denied permission pattern '{p}'"),
+                                400,
+                            );
+                        }
+                        perms.push(p.clone());
+                    }
+                    let cond = match validate_condition(&rule.condition) {
+                        Ok(c) => c,
+                        Err(r) => return r,
+                    };
+                    clean_rules.push(IamDenyRule {
+                        denied_principals: dp,
+                        exception_principals: ep,
+                        denied_permissions: perms,
+                        condition: cond,
+                    });
+                }
+
+                let now = auth::now();
+                let tok = auth::random_token();
+                let id = format!("deny-{}", &tok[..16]);
+                let rules_json = serde_json::to_string(&clean_rules).unwrap_or_else(|_| "[]".into());
+                db.run(
+                    "INSERT INTO iam_deny_policies(id, org_id, resource_id, display_name, rules_json, created_by, created_at) \
+                     VALUES(?, ?, ?, ?, ?, ?, ?)",
+                    vec![
+                        text(&id),
+                        text(&org.id),
+                        text(&body.resource_id),
+                        text(&display_name),
+                        text(&rules_json),
+                        int(caller.uid),
+                        int(now),
+                    ],
+                );
+                let epoch = bump_policy_epoch(db, &org.id);
+                // Hybrid immediate revocation: invalidate stale org-pinned ServiceAuth v2 tokens!
+                let revoked = revoke_stale_org_credentials(db, &org.id, epoch, None);
+                let rec = IamDenyPolicyRecord {
+                    id,
+                    org_id: org.id,
+                    resource_id: body.resource_id,
+                    display_name,
+                    rules: clean_rules,
+                    created_by: caller.uid,
+                    created_at: now,
+                };
+                let mut reply = Reply::ok(json!({
+                    "policy": rec,
+                    "policy_epoch": epoch,
+                    "revoked_credentials": revoked,
+                }));
+                reply.status = 201;
+                reply
+            })
+        }
+
+        (Method::Delete, ["iam", "deny", policy_id]) => {
+            let policy_id = (*policy_id).to_owned();
+            api::run(state, move |db| {
+                let caller = match require_caller(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                ) {
+                    Ok(c) => c,
+                    Err(r) => return r,
+                };
+                let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
+                    return Reply::error("Organization not found", 404);
+                };
+                let Some(existing) = list_deny_policies(db, &org.id)
+                    .into_iter()
+                    .find(|p| p.id == policy_id)
+                else {
+                    return Reply::error("IAM deny policy not found", 404);
+                };
+                if let Err(r) = require_iam(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &existing.resource_id,
+                    &caller,
+                    "iam.deny.set",
+                    true,
+                ) {
+                    return r;
+                }
+                db.run(
+                    "DELETE FROM iam_deny_policies WHERE id = ? AND org_id = ?",
+                    vec![text(&policy_id), text(&org.id)],
+                );
+                let epoch = bump_policy_epoch(db, &org.id);
+                Reply::ok(json!({
+                    "deleted": policy_id,
+                    "policy_epoch": epoch,
+                }))
+            })
+        }
+
+        // -------------------------------------------------------------------
+        // IAM Explain / Test: POST /iam/test
+        // -------------------------------------------------------------------
+        (Method::Post, ["iam", "test"]) => {
+            let Ok(body) = req.json::<TestIamReq>().await else {
+                return Ok(Some(Reply::error("Invalid IAM test request", 400)));
+            };
+            if !valid_permission(&body.permission) {
+                return Ok(Some(Reply::error("Unknown IAM permission", 400)));
+            }
+            api::run(state, move |db| {
+                let caller = match require_caller(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                ) {
+                    Ok(c) => c,
+                    Err(r) => return r,
+                };
+                let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
+                    return Reply::error("Organization not found", 404);
+                };
+                if !caller.allows_org(&org.id) {
+                    return Reply::error("Permission denied", 403);
+                }
+                if !valid_resource_id_for_org(&org.slug, &body.resource_id) {
+                    return Reply::error("Invalid resource_id for organization", 400);
+                }
+                if !user_has_any_org_access(db, &org.id, &org.slug, caller.uid) {
+                    return Reply::error("Not a member of this organization", 403);
+                }
+                let target_principals = if let Some(ref raw_p) = body.principal {
+                    // Simulating another principal requires iam.policies.test or iam.policies.get!
+                    let self_p = format!("user:{}", caller.username);
+                    let canon = canonicalize_principal(&org.slug, raw_p).or_else(|| {
+                        valid_username_seg(raw_p).then(|| format!("user:{raw_p}"))
+                    });
+                    let Some(canon) = canon else {
+                        return Reply::error("Invalid principal to test", 400);
+                    };
+                    if canon != self_p {
+                        if let Err(r) = require_iam(
+                            db,
+                            &org.id,
+                            &org.slug,
+                            &body.resource_id,
+                            &caller,
+                            "iam.policies.test",
+                            false,
+                        ) {
+                            return r;
+                        }
+                    }
+                    if let Some(uname) = canon.strip_prefix("user:") {
+                        if let Some(u) = db.user(uname) {
+                            caller_principals_in_org(db, &org.id, &org.slug, u.id)
+                        } else {
+                            BTreeSet::from([canon, "allUsers".into()])
+                        }
+                    } else {
+                        BTreeSet::from([canon, "allUsers".into()])
+                    }
+                } else {
+                    caller_principals_in_org(db, &org.id, &org.slug, caller.uid)
+                };
+
+                let derived_backing = body.backing.clone().or_else(|| {
+                    get_sysroot_by_id(db, &body.resource_id)
+                        .map(|sr| sr.backing.as_str().to_owned())
+                });
+                let result = check_permission_for_principals(
+                    db,
+                    &org.id,
+                    &body.resource_id,
+                    body.resource_kind.as_deref(),
+                    derived_backing.as_deref(),
+                    &target_principals,
+                    &body.permission,
+                );
+                Reply::ok(json!(result))
+            })
+        }
+
+        // -------------------------------------------------------------------
+        // OS Login POSIX Profiles & Dynamic NSS (`passwd` + `group`)
+        // -------------------------------------------------------------------
+        (Method::Get, ["oslogin", "profile"]) => {
+            let target_user = query_param(&url, "username");
+            api::run(state, move |db| {
+                let caller = match require_caller(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                ) {
+                    Ok(c) => c,
+                    Err(r) => return r,
+                };
+                let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
+                    return Reply::error("Organization not found", 404);
+                };
+                if !caller.allows_org(&org.id)
+                    || !user_has_any_org_access(db, &org.id, &org.slug, caller.uid)
+                {
+                    return Reply::error("Not a member of this organization", 403);
+                }
+                let uid = if let Some(ref uname) = target_user {
+                    if uname != &caller.username
+                        && let Err(r) = require_iam(
+                            db,
+                            &org.id,
+                            &org.slug,
+                            &org.id,
+                            &caller,
+                            "iam.oslogin.get",
+                            false,
+                        )
+                    {
+                        return r;
+                    }
+                    let Some(u) = db.user(uname) else {
+                        return Reply::error("Cloud account not found", 404);
+                    };
+                    u.id
+                } else {
+                    caller.uid
+                };
+                let Some(profile) = get_or_default_oslogin_profile(db, uid) else {
+                    return Reply::error("OS Login profile unavailable", 404);
+                };
+                let has_posix_root = check_permission(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &org.id,
+                    None,
+                    None,
+                    uid,
+                    "sysroot.roots.posix_root",
+                )
+                .allowed;
+                let group_gids = caller_org_group_gids(db, &org.id, uid);
+                Reply::ok(json!({
+                    "profile": profile,
+                    "org_group_gids": group_gids,
+                    "has_posix_root": has_posix_root,
+                }))
+            })
+        }
+
+        (Method::Put, ["oslogin", "profile"]) => {
+            let target_user = query_param(&url, "username");
+            let Ok(body) = req.json::<UpdateOsLoginReq>().await else {
+                return Ok(Some(Reply::error("Invalid OS Login update request", 400)));
+            };
+            if let Some(ref u) = body.posix_username
+                && !valid_username_seg(u)
+            {
+                return Ok(Some(Reply::error("Invalid posix_username", 400)));
+            }
+            if let Some(ref h) = body.home_dir
+                && !valid_posix_path(h)
+            {
+                return Ok(Some(Reply::error("Invalid home_dir path", 400)));
+            }
+            if let Some(ref sh) = body.shell
+                && !valid_posix_path(sh)
+            {
+                return Ok(Some(Reply::error("Invalid shell path", 400)));
+            }
+            api::run(state, move |db| {
+                let caller = match require_caller(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                ) {
+                    Ok(c) => c,
+                    Err(r) => return r,
+                };
+                let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
+                    return Reply::error("Organization not found", 404);
+                };
+                if !caller.allows_org(&org.id) || caller.forced_ro() {
+                    return Reply::error("Permission denied", 403);
+                }
+                let target_uid = if let Some(ref uname) = target_user {
+                    if uname != &caller.username
+                        && let Err(r) = require_iam(
+                            db,
+                            &org.id,
+                            &org.slug,
+                            &org.id,
+                            &caller,
+                            "iam.oslogin.manage",
+                            true,
+                        )
+                    {
+                        return r;
+                    }
+                    let Some(u) = db.user(uname) else {
+                        return Reply::error("Cloud account not found", 404);
+                    };
+                    u.id
+                } else {
+                    if !user_has_any_org_access(db, &org.id, &org.slug, caller.uid) {
+                        return Reply::error("Not a member of this organization", 403);
+                    }
+                    caller.uid
+                };
+                let Some(mut prof) = ensure_oslogin_profile(db, target_uid) else {
+                    return Reply::error("OS Login profile unavailable", 404);
+                };
+                if let Some(new_name) = body.posix_username {
+                    #[derive(Deserialize)]
+                    struct OwnerUid {
+                        #[serde(rename = "uid")]
+                        _uid: u32,
+                    }
+                    let clash = db
+                        .rows::<OwnerUid>(
+                            "SELECT uid FROM os_login_profiles WHERE posix_username = ? AND uid != ?",
+                            vec![text(&new_name), int(target_uid)],
+                        )
+                        .pop();
+                    if clash.is_some() {
+                        return Reply::error("POSIX username already taken", 409);
+                    }
+                    prof.posix_username = new_name;
+                }
+                if let Some(new_home) = body.home_dir {
+                    prof.home_dir = new_home;
+                }
+                if let Some(new_shell) = body.shell {
+                    prof.shell = new_shell;
+                }
+                let now = auth::now();
+                prof.updated_at = now;
+                db.run(
+                    "UPDATE os_login_profiles SET posix_username = ?, home_dir = ?, shell = ?, updated_at = ? WHERE uid = ?",
+                    vec![
+                        text(&prof.posix_username),
+                        text(&prof.home_dir),
+                        text(&prof.shell),
+                        int(now),
+                        int(target_uid),
+                    ],
+                );
+                Reply::ok(json!({ "profile": prof }))
+            })
+        }
+
+        (Method::Get, ["oslogin", "nss"]) => api::run(state, move |db| {
+            let caller = match require_caller(
+                db,
+                proc_token.as_deref(),
+                instance_id.as_deref(),
+                key.as_deref(),
+                guest.as_deref(),
+            ) {
+                Ok(c) => c,
+                Err(r) => return r,
+            };
+            let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
+                return Reply::error("Organization not found", 404);
+            };
+            if let Err(r) = require_iam(db, &org.id, &org.slug, &org.id, &caller, "iam.oslogin.get", false)
+                && require_iam(db, &org.id, &org.slug, &org.id, &caller, "org.get", false).is_err()
+            {
+                return r;
+            }
+            Reply::ok(json!(build_org_nss(db, &org.id)))
+        }),
+
+        // -------------------------------------------------------------------
+        // Sysroot POSIX Config (`root_squash` & optional `fsGroup`)
+        // -------------------------------------------------------------------
+        (Method::Get, ["namespaces", ns_slug, "sysroots", sr_slug, "posix"]) => {
+            let ns_slug = (*ns_slug).to_owned();
+            let sr_slug = (*sr_slug).to_owned();
+            api::run(state, move |db| {
+                let caller = match require_caller(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                ) {
+                    Ok(c) => c,
+                    Err(r) => return r,
+                };
+                let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
+                    return Reply::error("Organization not found", 404);
+                };
+                let Some(ns) = get_namespace(db, &org.id, &ns_slug) else {
+                    return Reply::error("Namespace not found", 404);
+                };
+                let Some(sr) = get_sysroot_by_slug(db, &ns.id, &sr_slug) else {
+                    return Reply::error("Sysroot not found", 404);
+                };
+                if let Err(r) = require_iam(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &sr.id,
+                    &caller,
+                    "sysroot.roots.list",
+                    false,
+                ) {
+                    return r;
+                }
+                Reply::ok(json!({ "posix": get_sysroot_posix_config(db, &sr.id) }))
+            })
+        }
+
+        (Method::Put, ["namespaces", ns_slug, "sysroots", sr_slug, "posix"]) => {
+            let ns_slug = (*ns_slug).to_owned();
+            let sr_slug = (*sr_slug).to_owned();
+            let Ok(body) = req.json::<UpdateSysrootPosixReq>().await else {
+                return Ok(Some(Reply::error("Invalid sysroot POSIX config request", 400)));
+            };
+            if let Some(fg) = body.fs_group
+                && fg != 0
+                && fg < 1000
+            {
+                return Ok(Some(Reply::error(
+                    "fs_group must be >= 1000 (or 0 to clear)",
+                    400,
+                )));
+            }
+            api::run(state, move |db| {
+                let caller = match require_caller(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                ) {
+                    Ok(c) => c,
+                    Err(r) => return r,
+                };
+                let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
+                    return Reply::error("Organization not found", 404);
+                };
+                let Some(ns) = get_namespace(db, &org.id, &ns_slug) else {
+                    return Reply::error("Namespace not found", 404);
+                };
+                let Some(sr) = get_sysroot_by_slug(db, &ns.id, &sr_slug) else {
+                    return Reply::error("Sysroot not found", 404);
+                };
+                if let Err(r) = require_iam(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &sr.id,
+                    &caller,
+                    "sysroot.roots.posix_root",
+                    true,
+                ) && require_iam(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &sr.id,
+                    &caller,
+                    "iam.oslogin.manage",
+                    true,
+                )
+                .is_err()
+                {
+                    return r;
+                }
+                let mut cfg = get_sysroot_posix_config(db, &sr.id);
+                if let Some(rs) = body.root_squash {
+                    cfg.root_squash = rs;
+                }
+                if let Some(fg) = body.fs_group {
+                    cfg.fs_group = if fg == 0 { None } else { Some(fg) };
+                }
+                db.run(
+                    "INSERT INTO sysroot_posix_config(sysroot_id, root_squash, fs_group) VALUES(?, ?, ?) \
+                     ON CONFLICT(sysroot_id) DO UPDATE SET root_squash = excluded.root_squash, fs_group = excluded.fs_group",
+                    vec![
+                        text(&sr.id),
+                        int(u8::from(cfg.root_squash)),
+                        cfg.fs_group.map(int).unwrap_or(SqlStorageValue::Null),
+                    ],
+                );
+                let epoch = bump_policy_epoch(db, &org.id);
+                Reply::ok(json!({ "posix": cfg, "policy_epoch": epoch }))
+            })
+        }
+
+        _ => return Ok(None),
+    }?;
+    Ok(Some(reply))
+}

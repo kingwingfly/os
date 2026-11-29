@@ -101,6 +101,10 @@ pub struct RemoteScope {
     /// Force read-only access on pinned cloud sysroots (`#116` Track B1).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sysroot_ro: bool,
+    /// Compiled org IAM policy epoch when this credential was minted (`#116` Track B2).
+    /// Checked during hybrid epoch revocation whenever org IAM / Deny policies mutate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_epoch: Option<u64>,
 }
 
 /// Validate a single cluster key segment or record identifier (e.g. `node_id`, `workload_id`).
@@ -303,6 +307,7 @@ impl RemoteScope {
             namespace_id: None,
             sysroot_id: None,
             sysroot_ro: false,
+            policy_epoch: None,
         }
     }
 
@@ -577,6 +582,7 @@ impl RemoteScope {
             namespace_id,
             sysroot_id,
             sysroot_ro: self.sysroot_ro || requested.sysroot_ro,
+            policy_epoch: self.policy_epoch.or(requested.policy_epoch),
         }
     }
 }

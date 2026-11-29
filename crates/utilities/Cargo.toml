@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 abi = { package = "os-abi", path = "../abi" }
+os-cloud-iam = { path = "../cloud-iam" }
 os-posix = { path = "../posix" }
 os-core = { path = "../core" }
 os-userland = { path = "../userland" }

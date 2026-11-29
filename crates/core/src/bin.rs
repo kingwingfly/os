@@ -175,6 +175,7 @@ pub const UTILITIES: &[&str] = &[
     "exportctl",
     "netctl",
     "sysrootctl",
+    "iamctl",
     "tunctl",
     "mount",
     "umount",

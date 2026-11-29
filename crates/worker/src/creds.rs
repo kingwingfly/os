@@ -537,6 +537,7 @@ pub async fn internal(
                         &scope,
                         asked_tenant.as_deref(),
                         allow_other,
+                        crate::tenancy::TenantService::Registry,
                     )?;
                     if tg.force_ro {
                         scope.registry_push = false;
@@ -599,6 +600,7 @@ pub async fn internal(
                     &scope,
                     asked_tenant.as_deref(),
                     true,
+                    crate::tenancy::TenantService::Registry,
                 ) else {
                     return (Reply::error("denied", 403), false);
                 };
@@ -665,6 +667,7 @@ pub async fn internal(
                             &scope,
                             Some(&asked.tenant),
                             allow_other,
+                            crate::tenancy::TenantService::Registry,
                         ) else {
                             return (Reply::error("denied", 403), false);
                         };
@@ -710,6 +713,7 @@ pub async fn internal(
                             &scope,
                             Some(&asked.tenant),
                             true,
+                            crate::tenancy::TenantService::Registry,
                         ) else {
                             return (Reply::error("denied", 403), false);
                         };
@@ -736,6 +740,10 @@ pub async fn internal(
             let token = req.headers().get("X-Process-Token")?.unwrap_or_default();
             let instance = req.headers().get("X-OS-Instance")?;
             let asked_tenant = req.headers().get("X-OS-Tenant")?;
+            let asked_volume = req
+                .headers()
+                .get("X-OS-Volume")?
+                .filter(|s| !s.is_empty());
             let has_cookie = key.is_some() || guest.is_some();
             let cookie_ns = Db::namespace(key.as_deref(), guest.as_deref());
             crate::api::run(state, move |db| {
@@ -758,6 +766,9 @@ pub async fn internal(
                             &scope,
                             asked_tenant.as_deref(),
                             allow_other,
+                            crate::tenancy::TenantService::Volume {
+                                volume_id: asked_volume.as_deref(),
+                            },
                         )?;
                         if tg.force_ro {
                             scope.volumes_ro = true;
@@ -817,6 +828,7 @@ pub async fn internal(
                         &scope,
                         asked_tenant.as_deref(),
                         allow_other,
+                        crate::tenancy::TenantService::Cluster,
                     )?;
                     if tg.force_ro {
                         scope.cluster_write = false;
@@ -909,6 +921,7 @@ pub async fn internal(
                                     &scope,
                                     Some(&item.tenant),
                                     allow_other,
+                                    crate::tenancy::TenantService::Cluster,
                                 )?;
                                 Some(())
                             })
@@ -1138,6 +1151,11 @@ pub async fn internal(
                     return (crate::api::errno_reply(&e), false);
                 }
                 let effective_cloud = asked.cloud_access && asked.scope.cloud_fs;
+                if let Some(ref oid) = asked.scope.org_id
+                    && asked.scope.policy_epoch.is_none()
+                {
+                    asked.scope.policy_epoch = Some(crate::iam::org_policy_epoch(db, oid));
+                }
                 let expires = now.saturating_add(abi::PROCESS_TOKEN_TTL);
                 let lineage = format!(
                     "inst:{}:{}",
@@ -1248,6 +1266,16 @@ pub async fn internal(
                     );
                 }
                 let parent_scope = parent.scope().unwrap_or_else(RemoteScope::full);
+                if !crate::iam::check_scope_policy_epoch(db, &parent_scope) {
+                    db.revoke(&asked.ns, &asked.parent_hash);
+                    return (
+                        crate::api::errno_reply(&Error::because(
+                            Errno::EACCES,
+                            "parent service credential policy epoch is stale",
+                        )),
+                        true,
+                    );
+                }
                 let new_scope = parent_scope.attenuate(&asked.scope);
                 let new_cloud =
                     (parent.cloud_access != 0) && asked.cloud_access && new_scope.cloud_fs;
@@ -1325,6 +1353,13 @@ pub async fn internal(
                 let mut revoked = Vec::new();
                 for hash in &asked.hashes {
                     if let Some(cred) = db.credential_of(hash, &asked.ns) {
+                        if let Some(sc) = cred.scope()
+                            && !crate::iam::check_scope_policy_epoch(db, &sc)
+                        {
+                            db.revoke(&asked.ns, hash);
+                            revoked.push(hash.clone());
+                            continue;
+                        }
                         let max_exp = cred.max_expires().unwrap_or(u64::MAX);
                         if now >= max_exp {
                             db.revoke(&asked.ns, hash);
