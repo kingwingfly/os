@@ -939,7 +939,7 @@ impl Kernel {
         let req: abi::sysroot::CloudApiIoctlReq =
             serde_json::from_value(arg).map_err(|_| Error::from(Errno::EINVAL))?;
         let method = req.method.to_ascii_uppercase();
-        if !matches!(method.as_str(), "GET" | "POST" | "DELETE" | "PUT") {
+        if !matches!(method.as_str(), "GET" | "POST" | "DELETE" | "PUT" | "PATCH") {
             return Err(Error::because(Errno::EINVAL, "invalid HTTP method"));
         }
         if !(req.path == "/api/cloud" || req.path.starts_with("/api/cloud/"))

@@ -73,6 +73,10 @@ struct PlacementMeta {
     #[serde(default)]
     enrollment_id: Option<String>,
     #[serde(default)]
+    sa_id: Option<String>,
+    #[serde(default)]
+    sa_principal: Option<String>,
+    #[serde(default)]
     scope: Option<RemoteScope>,
 }
 
@@ -83,6 +87,21 @@ impl Credential {
 
     pub fn is_node(&self) -> bool {
         self.ns.starts_with("node.") && self.placement_meta().kind.as_deref() == Some("node")
+    }
+
+    pub fn is_service_account(&self) -> bool {
+        self.ns.starts_with("sa.")
+            && self.placement_meta().kind.as_deref() == Some("service_account")
+            && self.placement_meta().sa_id.is_some()
+            && self.placement_meta().sa_principal.is_some()
+    }
+
+    pub fn sa_id(&self) -> Option<String> {
+        self.placement_meta().sa_id
+    }
+
+    pub fn sa_principal(&self) -> Option<String> {
+        self.placement_meta().sa_principal
     }
 
     pub fn is_bootstrap(&self) -> bool {
@@ -375,7 +394,12 @@ impl Db {
             if cred.max_expires().is_some_and(|cap| auth::now() >= cap) {
                 return None;
             }
-            if !os_core::permissions::is_guest_id(cred.uid) {
+            if cred.is_service_account() {
+                let sa_id = cred.sa_id()?;
+                if !crate::identity::is_service_account_active(self, &sa_id) {
+                    return None;
+                }
+            } else if !os_core::permissions::is_guest_id(cred.uid) {
                 let (_, user) = self.user_by_id(cred.uid)?;
                 if user.locked {
                     return None;
@@ -452,12 +476,14 @@ fn cred_ns_alive(db: &Db, ns: &str, now: u64) -> bool {
         .is_empty()
     } else if let Some(enroll_id) = ns.strip_prefix("node.") {
         abi::auth_v2::valid_id(enroll_id)
+    } else if let Some(sa_org) = ns.strip_prefix("sa.") {
+        abi::sysroot::valid_slug(sa_org)
     } else {
         false
     }
 }
 
-/// Resolve a live `session.*` or `node.*` service credential from `X-Process-Token`
+/// Resolve a live `session.*`, `node.*`, or `sa.*` service credential from `X-Process-Token`
 /// (with optional cookie namespace binding). Never accepts `bootstrap`, `guest.*`,
 /// `anonymous`, or `jobs` credentials.
 pub(crate) fn resolve_service_cred(
@@ -495,6 +521,9 @@ pub(crate) fn resolve_service_cred(
     if cred.ns.starts_with("node.") && !cred.is_node() {
         return None;
     }
+    if cred.ns.starts_with("sa.") && !cred.is_service_account() {
+        return None;
+    }
     Some(cred)
 }
 
@@ -530,10 +559,12 @@ pub async fn internal(
                     let allow_other = scope.registry_pull
                         && scope.registry_push
                         && scope.registry_repos.is_empty();
+                    let sa_p = cred.sa_principal();
                     let tg = crate::tenancy::authorize_tenant(
                         db,
                         cred.uid,
                         cred.is_node(),
+                        sa_p.as_deref(),
                         &scope,
                         asked_tenant.as_deref(),
                         allow_other,
@@ -597,6 +628,7 @@ pub async fn internal(
                     db,
                     u.id,
                     false,
+                    None,
                     &scope,
                     asked_tenant.as_deref(),
                     true,
@@ -660,10 +692,12 @@ pub async fn internal(
                         let allow_other = scope.registry_pull
                             && scope.registry_push
                             && scope.registry_repos.is_empty();
+                        let sa_p = cred.sa_principal();
                         let Some(tg) = crate::tenancy::authorize_tenant(
                             db,
                             cred.uid,
                             cred.is_node(),
+                            sa_p.as_deref(),
                             &scope,
                             Some(&asked.tenant),
                             allow_other,
@@ -710,6 +744,7 @@ pub async fn internal(
                             db,
                             u.id,
                             false,
+                            None,
                             &scope,
                             Some(&asked.tenant),
                             true,
@@ -759,10 +794,12 @@ pub async fn internal(
                             return None;
                         }
                         let allow_other = !scope.volumes_ro && scope.volume_ids.is_empty();
+                        let sa_p = cred.sa_principal();
                         let tg = crate::tenancy::authorize_tenant(
                             db,
                             cred.uid,
                             cred.is_node(),
+                            sa_p.as_deref(),
                             &scope,
                             asked_tenant.as_deref(),
                             allow_other,
@@ -821,10 +858,12 @@ pub async fn internal(
                         && scope.cluster_lease
                         && scope.cluster_prefixes.is_empty()
                         && scope.cluster_node_id.is_none();
+                    let sa_p = cred.sa_principal();
                     let tg = crate::tenancy::authorize_tenant(
                         db,
                         cred.uid,
                         cred.is_node(),
+                        sa_p.as_deref(),
                         &scope,
                         asked_tenant.as_deref(),
                         allow_other,
@@ -914,10 +953,12 @@ pub async fn internal(
                                     && scope.cluster_lease
                                     && scope.cluster_prefixes.is_empty()
                                     && scope.cluster_node_id.is_none();
+                                let sa_p = cred.sa_principal();
                                 crate::tenancy::authorize_tenant(
                                     db,
                                     cred.uid,
                                     cred.is_node(),
+                                    sa_p.as_deref(),
                                     &scope,
                                     Some(&item.tenant),
                                     allow_other,

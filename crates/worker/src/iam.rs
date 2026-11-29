@@ -495,6 +495,43 @@ pub fn check_permission(
     )
 }
 
+/// Evaluate live IAM authorization for either a human user (`uid`) or a Service Account (`sa_principal`).
+#[allow(clippy::too_many_arguments)]
+pub fn check_permission_actor(
+    db: &Db,
+    org_id: &str,
+    org_slug: &str,
+    resource_id: &str,
+    resource_kind: Option<&str>,
+    backing: Option<&str>,
+    uid: u32,
+    sa_principal: Option<&str>,
+    permission: &str,
+) -> IamExplainResult {
+    if let Some(sa_p) = sa_principal {
+        let principals = BTreeSet::from([sa_p.to_owned(), "allUsers".to_owned()]);
+        return check_permission_for_principals(
+            db,
+            org_id,
+            resource_id,
+            resource_kind,
+            backing,
+            &principals,
+            permission,
+        );
+    }
+    check_permission(
+        db,
+        org_id,
+        org_slug,
+        resource_id,
+        resource_kind,
+        backing,
+        uid,
+        permission,
+    )
+}
+
 pub fn check_permission_for_principals(
     db: &Db,
     org_id: &str,
@@ -707,6 +744,26 @@ pub fn build_org_nss(db: &Db, org_id: &str) -> OsLoginNssResp {
         });
     }
 
+    // Include active organization Service Accounts (200_000+ disjoint POSIX UIDs).
+    for sa in crate::identity::list_service_accounts(db, org_id) {
+        if !sa.disabled {
+            let sa_user = format!("sa-{}", sa.slug);
+            passwd.push(NssPasswdEntry {
+                name: sa_user.clone(),
+                uid: sa.posix_uid,
+                gid: sa.posix_uid,
+                gecos: format!("Service Account {}", sa.email),
+                home: "/nonexistent".into(),
+                shell: "/usr/sbin/nologin".into(),
+            });
+            group.push(NssGroupEntry {
+                name: sa_user.clone(),
+                gid: sa.posix_uid,
+                members: vec![sa_user],
+            });
+        }
+    }
+
     OsLoginNssResp {
         org_id: org_id.to_owned(),
         policy_epoch: org_policy_epoch(db, org_id),
@@ -830,7 +887,8 @@ fn require_iam(
     if write && caller.forced_ro() {
         return Err(Reply::error("Read-only credential cannot modify IAM state", 403));
     }
-    let eval = check_permission(
+    crate::identity::check_org_sso_policy(db, org_id, org_slug, caller, caller.session_key.as_deref())?;
+    let eval = check_permission_actor(
         db,
         org_id,
         org_slug,
@@ -838,6 +896,7 @@ fn require_iam(
         None,
         None,
         caller.uid,
+        caller.sa_principal.as_deref(),
         permission,
     );
     if !eval.allowed {
@@ -1716,6 +1775,12 @@ pub async fn handle_org_route(
                 {
                     return Reply::error("Referenced organization group not found", 404);
                 }
+                if let Some(rest) = principal.strip_prefix("serviceAccount:")
+                    && let Some((_o, sa_slug)) = rest.split_once(':')
+                    && crate::identity::get_service_account(db, &org.id, sa_slug).is_none()
+                {
+                    return Reply::error("Referenced service account not found", 404);
+                }
 
                 let now = auth::now();
                 let tok = auth::random_token();
@@ -1738,6 +1803,20 @@ pub async fn handle_org_route(
                     ],
                 );
                 let epoch = bump_policy_epoch(db, &org.id);
+                let actor = caller
+                    .sa_principal
+                    .clone()
+                    .unwrap_or_else(|| format!("user:{}", caller.username));
+                crate::identity::record_audit(
+                    db,
+                    &org.id,
+                    caller.uid,
+                    &actor,
+                    "iam.binding.create",
+                    &body.resource_id,
+                    "allow",
+                    &format!("principal={principal} role={}", body.role),
+                );
                 let rec = IamBindingRecord {
                     id,
                     org_id: org.id,
@@ -1813,6 +1892,20 @@ pub async fn handle_org_route(
                 );
                 let epoch = bump_policy_epoch(db, &org.id);
                 let revoked = revoke_stale_org_credentials(db, &org.id, epoch, None);
+                let actor = caller
+                    .sa_principal
+                    .clone()
+                    .unwrap_or_else(|| format!("user:{}", caller.username));
+                crate::identity::record_audit(
+                    db,
+                    &org.id,
+                    caller.uid,
+                    &actor,
+                    "iam.binding.delete",
+                    &existing.resource_id,
+                    "allow",
+                    &format!("id={binding_id} principal={} role={}", existing.principal, existing.role),
+                );
                 Reply::ok(json!({
                     "deleted": binding_id,
                     "policy_epoch": epoch,
@@ -1975,6 +2068,20 @@ pub async fn handle_org_route(
                 let epoch = bump_policy_epoch(db, &org.id);
                 // Hybrid immediate revocation: invalidate stale org-pinned ServiceAuth v2 tokens!
                 let revoked = revoke_stale_org_credentials(db, &org.id, epoch, None);
+                let actor = caller
+                    .sa_principal
+                    .clone()
+                    .unwrap_or_else(|| format!("user:{}", caller.username));
+                crate::identity::record_audit(
+                    db,
+                    &org.id,
+                    caller.uid,
+                    &actor,
+                    "iam.deny.create",
+                    &body.resource_id,
+                    "allow",
+                    &format!("id={id} name={display_name} revoked={revoked}"),
+                );
                 let rec = IamDenyPolicyRecord {
                     id,
                     org_id: org.id,
@@ -2032,6 +2139,20 @@ pub async fn handle_org_route(
                     vec![text(&policy_id), text(&org.id)],
                 );
                 let epoch = bump_policy_epoch(db, &org.id);
+                let actor = caller
+                    .sa_principal
+                    .clone()
+                    .unwrap_or_else(|| format!("user:{}", caller.username));
+                crate::identity::record_audit(
+                    db,
+                    &org.id,
+                    caller.uid,
+                    &actor,
+                    "iam.deny.delete",
+                    &existing.resource_id,
+                    "allow",
+                    &format!("id={policy_id}"),
+                );
                 Reply::ok(json!({
                     "deleted": policy_id,
                     "policy_epoch": epoch,
@@ -2069,12 +2190,17 @@ pub async fn handle_org_route(
                 if !valid_resource_id_for_org(&org.slug, &body.resource_id) {
                     return Reply::error("Invalid resource_id for organization", 400);
                 }
-                if !user_has_any_org_access(db, &org.id, &org.slug, caller.uid) {
+                if caller.sa_principal.is_none()
+                    && !user_has_any_org_access(db, &org.id, &org.slug, caller.uid)
+                {
                     return Reply::error("Not a member of this organization", 403);
                 }
                 let target_principals = if let Some(ref raw_p) = body.principal {
                     // Simulating another principal requires iam.policies.test or iam.policies.get!
-                    let self_p = format!("user:{}", caller.username);
+                    let self_p = caller
+                        .sa_principal
+                        .clone()
+                        .unwrap_or_else(|| format!("user:{}", caller.username));
                     let canon = canonicalize_principal(&org.slug, raw_p).or_else(|| {
                         valid_username_seg(raw_p).then(|| format!("user:{raw_p}"))
                     });
@@ -2103,6 +2229,8 @@ pub async fn handle_org_route(
                     } else {
                         BTreeSet::from([canon, "allUsers".into()])
                     }
+                } else if let Some(ref sa_p) = caller.sa_principal {
+                    BTreeSet::from([sa_p.clone(), "allUsers".into()])
                 } else {
                     caller_principals_in_org(db, &org.id, &org.slug, caller.uid)
                 };

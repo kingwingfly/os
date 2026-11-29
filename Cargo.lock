@@ -2924,6 +2924,7 @@ dependencies = [
 name = "os-cloud-iam"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "os-abi",
  "serde",
  "serde_json",

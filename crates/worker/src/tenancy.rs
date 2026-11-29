@@ -230,6 +230,7 @@ pub fn authorize_tenant(
     db: &Db,
     cred_uid: u32,
     is_node: bool,
+    sa_principal: Option<&str>,
     scope: &RemoteScope,
     asked_tenant: Option<&str>,
     allow_unrestricted_other_user: bool,
@@ -260,7 +261,7 @@ pub fn authorize_tenant(
     };
 
     let own = format!("u{cred_uid}");
-    if tenant == own {
+    if sa_principal.is_none() && tenant == own {
         return Some(TenantGrant {
             tenant,
             force_ro: scope.sysroot_ro,
@@ -277,8 +278,6 @@ pub fn authorize_tenant(
         }
         match service {
             TenantService::Volume { volume_id } => {
-                // If volume_id (or pinned sysroot_id) resolves to a registered sysroot in this org,
-                // evaluate per-sysroot IAM so Namespace bindings, Governed Tags, and Deny rules apply!
                 let matched_sr = volume_id
                     .and_then(|vid| get_sysroot_by_volume(db, &org_id, vid))
                     .or_else(|| {
@@ -298,7 +297,7 @@ pub fn authorize_tenant(
                         return None;
                     }
                     let backing = Some(sr.backing.as_str());
-                    let ro = crate::iam::check_permission(
+                    let ro = crate::iam::check_permission_actor(
                         db,
                         &org_id,
                         slug,
@@ -306,9 +305,10 @@ pub fn authorize_tenant(
                         Some("sysroot"),
                         backing,
                         cred_uid,
+                        sa_principal,
                         "sysroot.roots.mount_ro",
                     );
-                    let rw = crate::iam::check_permission(
+                    let rw = crate::iam::check_permission_actor(
                         db,
                         &org_id,
                         slug,
@@ -316,9 +316,10 @@ pub fn authorize_tenant(
                         Some("sysroot"),
                         backing,
                         cred_uid,
+                        sa_principal,
                         "sysroot.roots.mount_rw",
                     );
-                    let vol_rw = crate::iam::check_permission(
+                    let vol_rw = crate::iam::check_permission_actor(
                         db,
                         &org_id,
                         slug,
@@ -326,9 +327,10 @@ pub fn authorize_tenant(
                         Some("sysroot"),
                         backing,
                         cred_uid,
+                        sa_principal,
                         "volume.write",
                     );
-                    let adm = crate::iam::check_permission(
+                    let adm = crate::iam::check_permission_actor(
                         db,
                         &org_id,
                         slug,
@@ -336,6 +338,7 @@ pub fn authorize_tenant(
                         Some("sysroot"),
                         backing,
                         cred_uid,
+                        sa_principal,
                         "volume.admin",
                     );
                     if !ro.allowed && !rw.allowed {
@@ -349,7 +352,7 @@ pub fn authorize_tenant(
                     });
                 }
                 let res_id = scope.namespace_id.as_deref().unwrap_or(&org_id);
-                let ro = crate::iam::check_permission(
+                let ro = crate::iam::check_permission_actor(
                     db,
                     &org_id,
                     slug,
@@ -357,9 +360,10 @@ pub fn authorize_tenant(
                     Some("volume"),
                     None,
                     cred_uid,
+                    sa_principal,
                     "volume.read",
                 );
-                let rw = crate::iam::check_permission(
+                let rw = crate::iam::check_permission_actor(
                     db,
                     &org_id,
                     slug,
@@ -367,9 +371,10 @@ pub fn authorize_tenant(
                     Some("volume"),
                     None,
                     cred_uid,
+                    sa_principal,
                     "volume.write",
                 );
-                let adm = crate::iam::check_permission(
+                let adm = crate::iam::check_permission_actor(
                     db,
                     &org_id,
                     slug,
@@ -377,6 +382,7 @@ pub fn authorize_tenant(
                     Some("volume"),
                     None,
                     cred_uid,
+                    sa_principal,
                     "volume.admin",
                 );
                 if !ro.allowed && !rw.allowed {
@@ -390,7 +396,7 @@ pub fn authorize_tenant(
             }
             TenantService::Cluster => {
                 let res_id = scope.namespace_id.as_deref().unwrap_or(&org_id);
-                let rd = crate::iam::check_permission(
+                let rd = crate::iam::check_permission_actor(
                     db,
                     &org_id,
                     slug,
@@ -398,9 +404,10 @@ pub fn authorize_tenant(
                     Some("cluster"),
                     None,
                     cred_uid,
+                    sa_principal,
                     "cluster.read",
                 );
-                let wt = crate::iam::check_permission(
+                let wt = crate::iam::check_permission_actor(
                     db,
                     &org_id,
                     slug,
@@ -408,9 +415,10 @@ pub fn authorize_tenant(
                     Some("cluster"),
                     None,
                     cred_uid,
+                    sa_principal,
                     "cluster.write",
                 );
-                let adm = crate::iam::check_permission(
+                let adm = crate::iam::check_permission_actor(
                     db,
                     &org_id,
                     slug,
@@ -418,6 +426,7 @@ pub fn authorize_tenant(
                     Some("cluster"),
                     None,
                     cred_uid,
+                    sa_principal,
                     "cluster.admin",
                 );
                 if !rd.allowed && !wt.allowed {
@@ -431,7 +440,7 @@ pub fn authorize_tenant(
             }
             TenantService::Registry => {
                 let res_id = scope.namespace_id.as_deref().unwrap_or(&org_id);
-                let pull = crate::iam::check_permission(
+                let pull = crate::iam::check_permission_actor(
                     db,
                     &org_id,
                     slug,
@@ -439,9 +448,10 @@ pub fn authorize_tenant(
                     Some("registry"),
                     None,
                     cred_uid,
+                    sa_principal,
                     "registry.pull",
                 );
-                let push = crate::iam::check_permission(
+                let push = crate::iam::check_permission_actor(
                     db,
                     &org_id,
                     slug,
@@ -449,9 +459,10 @@ pub fn authorize_tenant(
                     Some("registry"),
                     None,
                     cred_uid,
+                    sa_principal,
                     "registry.push",
                 );
-                let adm = crate::iam::check_permission(
+                let adm = crate::iam::check_permission_actor(
                     db,
                     &org_id,
                     slug,
@@ -459,6 +470,7 @@ pub fn authorize_tenant(
                     Some("registry"),
                     None,
                     cred_uid,
+                    sa_principal,
                     "registry.admin",
                 );
                 if !pull.allowed && !push.allowed {
@@ -472,7 +484,8 @@ pub fn authorize_tenant(
             }
         }
     }
-    if allow_unrestricted_other_user
+    if sa_principal.is_none()
+        && allow_unrestricted_other_user
         && !is_node
         && cred_uid == 0
         && abi::cluster_state::valid_tenant_name(&tenant)
@@ -840,6 +853,8 @@ pub(crate) fn list_org_groups(db: &Db, org_id: &str) -> Vec<OrgGroupRecord> {
 pub(crate) struct ApiCaller {
     pub(crate) uid: u32,
     pub(crate) username: String,
+    pub(crate) sa_principal: Option<String>,
+    pub(crate) session_key: Option<String>,
     pub(crate) scope: Option<RemoteScope>,
     pub(crate) cred: Option<Credential>,
 }
@@ -891,10 +906,15 @@ pub(crate) fn resolve_api_caller(
                 401,
             ));
         }
-        let username = db.username(cred.uid);
+        let sa_principal = cred.sa_principal();
+        let username = sa_principal
+            .clone()
+            .unwrap_or_else(|| db.username(cred.uid));
         return Ok(Some(ApiCaller {
             uid: cred.uid,
             username,
+            sa_principal,
+            session_key: key.map(str::to_owned),
             scope,
             cred: Some(cred),
         }));
@@ -906,6 +926,8 @@ pub(crate) fn resolve_api_caller(
             return Ok(Some(ApiCaller {
                 uid: who.id,
                 username,
+                sa_principal: None,
+                session_key: key.map(str::to_owned),
                 scope: None,
                 cred: None,
             }));
@@ -998,7 +1020,8 @@ pub async fn internal_authorize_sysroot(req: &mut Request, state: &State) -> Res
                 return api::errno_reply(&Errno::EACCES.into());
             }
             let backing = Some(sr.backing.as_str());
-            let can_ro = crate::iam::check_permission(
+            let sa_p = cred.sa_principal();
+            let can_ro = crate::iam::check_permission_actor(
                 db,
                 &sr.org_id,
                 &sr.org_slug,
@@ -1006,10 +1029,11 @@ pub async fn internal_authorize_sysroot(req: &mut Request, state: &State) -> Res
                 Some("sysroot"),
                 backing,
                 cred.uid,
+                sa_p.as_deref(),
                 "sysroot.roots.mount_ro",
             )
             .allowed;
-            let can_rw = crate::iam::check_permission(
+            let can_rw = crate::iam::check_permission_actor(
                 db,
                 &sr.org_id,
                 &sr.org_slug,
@@ -1017,6 +1041,7 @@ pub async fn internal_authorize_sysroot(req: &mut Request, state: &State) -> Res
                 Some("sysroot"),
                 backing,
                 cred.uid,
+                sa_p.as_deref(),
                 "sysroot.roots.mount_rw",
             )
             .allowed;
@@ -1024,25 +1049,30 @@ pub async fn internal_authorize_sysroot(req: &mut Request, state: &State) -> Res
                 return api::errno_reply(&Errno::EACCES.into());
             }
             let read_only = !can_rw || scope.sysroot_ro;
-            let has_posix_root = crate::iam::check_permission(
-                db,
-                &sr.org_id,
-                &sr.org_slug,
-                &sr.id,
-                Some("sysroot"),
-                backing,
-                cred.uid,
-                "sysroot.roots.posix_root",
-            )
-            .allowed;
+            let has_posix_root = sa_p.is_none()
+                && crate::iam::check_permission(
+                    db,
+                    &sr.org_id,
+                    &sr.org_slug,
+                    &sr.id,
+                    Some("sysroot"),
+                    backing,
+                    cred.uid,
+                    "sysroot.roots.posix_root",
+                )
+                .allowed;
             let posix_cfg = crate::iam::get_sysroot_posix_config(db, &sr.id);
-            let prof = crate::iam::get_or_default_oslogin_profile(db, cred.uid);
-            let puid = prof
-                .as_ref()
-                .map(|p| p.posix_uid)
-                .unwrap_or_else(|| os_cloud_iam::iam::default_oslogin_posix_uid(cred.uid));
-            let pgid = prof.as_ref().map(|p| p.posix_gid).unwrap_or(puid);
-            let org_gids = crate::iam::caller_org_group_gids(db, &sr.org_id, cred.uid);
+            let (puid, pgid, org_gids) = if sa_p.is_some() {
+                (cred.uid, cred.gid, Vec::new())
+            } else {
+                let prof = crate::iam::get_or_default_oslogin_profile(db, cred.uid);
+                let pu = prof
+                    .as_ref()
+                    .map(|p| p.posix_uid)
+                    .unwrap_or_else(|| os_cloud_iam::iam::default_oslogin_posix_uid(cred.uid));
+                let pg = prof.as_ref().map(|p| p.posix_gid).unwrap_or(pu);
+                (pu, pg, crate::iam::caller_org_group_gids(db, &sr.org_id, cred.uid))
+            };
             let resolved = resolve_posix_identity(
                 cred.uid,
                 puid,
@@ -1172,6 +1202,22 @@ pub async fn handle(
 
     let rest = path.strip_prefix("/api/cloud").unwrap_or("");
     let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+
+    // Phase B3 top-level token exchange & Two-Layer OIDC routes (`/api/cloud/auth/*`, `/api/cloud/oidc/*`).
+    if let Some(reply) = crate::identity::handle_top_route(
+        req,
+        env,
+        state,
+        &segs,
+        proc_token.clone(),
+        instance_id.clone(),
+        key.clone(),
+        guest.clone(),
+    )
+    .await?
+    {
+        return Ok(reply);
+    }
 
     // GET /api/cloud/context (returns signed_in: false cleanly when signed out)
     if method == Method::Get && segs.as_slice() == ["context"] {
@@ -1389,6 +1435,22 @@ pub async fn handle(
         return Ok(reply);
     }
 
+    // Phase B3 Service Accounts, Workload Identity, Org Security Policies, Org OIDC IdPs, and Audit Log.
+    if let Some(reply) = crate::identity::handle_org_route(
+        req,
+        state,
+        &org_slug,
+        &segs[2..],
+        proc_token.clone(),
+        instance_id.clone(),
+        key.clone(),
+        guest.clone(),
+    )
+    .await?
+    {
+        return Ok(reply);
+    }
+
     match (method.clone(), &segs[2..]) {
         // GET /api/cloud/orgs/:org/members
         (Method::Get, ["members"]) => api::run(state, move |db| {
@@ -1502,6 +1564,20 @@ pub async fn handle(
                 );
                 let epoch = crate::iam::bump_policy_epoch(db, &org.id);
                 let _ = crate::iam::revoke_stale_org_credentials(db, &org.id, epoch, Some(target.id));
+                let actor = caller
+                    .sa_principal
+                    .clone()
+                    .unwrap_or_else(|| format!("user:{}", caller.username));
+                crate::identity::record_audit(
+                    db,
+                    &org.id,
+                    caller.uid,
+                    &actor,
+                    "org.member.set",
+                    &org.id,
+                    "allow",
+                    &format!("target={} role={}", body.username, body.role.as_str()),
+                );
                 Reply::ok(json!({
                     "member": OrgMemberRecord {
                         org_id: org.id,
@@ -1584,6 +1660,20 @@ pub async fn handle(
                 );
                 let epoch = crate::iam::bump_policy_epoch(db, &org.id);
                 let _ = crate::iam::revoke_stale_org_credentials(db, &org.id, epoch, Some(target.id));
+                let actor = caller
+                    .sa_principal
+                    .clone()
+                    .unwrap_or_else(|| format!("user:{}", caller.username));
+                crate::identity::record_audit(
+                    db,
+                    &org.id,
+                    caller.uid,
+                    &actor,
+                    "org.member.remove",
+                    &org.id,
+                    "allow",
+                    &format!("target={target_name}"),
+                );
                 Reply::ok(json!({ "removed": target_name, "policy_epoch": epoch }))
             })
         }
@@ -1814,6 +1904,20 @@ pub async fn handle(
                 );
                 let epoch = crate::iam::bump_policy_epoch(db, &org.id);
                 let _ = crate::iam::revoke_stale_org_credentials(db, &org.id, epoch, Some(target.id));
+                let actor = caller
+                    .sa_principal
+                    .clone()
+                    .unwrap_or_else(|| format!("user:{}", caller.username));
+                crate::identity::record_audit(
+                    db,
+                    &org.id,
+                    caller.uid,
+                    &actor,
+                    "org.group.remove_member",
+                    &group_id,
+                    "allow",
+                    &format!("target={target_name}"),
+                );
                 Reply::ok(json!({ "removed": target_name, "policy_epoch": epoch }))
             })
         }
@@ -1834,8 +1938,18 @@ pub async fn handle(
             let Some(org) = get_org_by_slug(db, &org_slug) else {
                 return Reply::error("Organization not found", 404);
             };
+            if let Err(r) = crate::identity::check_org_sso_policy(
+                db,
+                &org.id,
+                &org.slug,
+                &caller,
+                caller.session_key.as_deref(),
+            ) {
+                return r;
+            }
             if !caller.allows_org(&org.id)
-                || !crate::iam::user_has_any_org_access(db, &org.id, &org.slug, caller.uid)
+                || (caller.sa_principal.is_none()
+                    && !crate::iam::user_has_any_org_access(db, &org.id, &org.slug, caller.uid))
             {
                 return Reply::error("Not a member of this organization", 403);
             }
@@ -1843,7 +1957,7 @@ pub async fn handle(
                 .into_iter()
                 .filter(|n| caller.pinned_ns().is_none_or(|p| p == n.id))
                 .filter(|n| {
-                    crate::iam::check_permission(
+                    crate::iam::check_permission_actor(
                         db,
                         &org.id,
                         &org.slug,
@@ -1851,6 +1965,7 @@ pub async fn handle(
                         Some("namespace"),
                         None,
                         caller.uid,
+                        caller.sa_principal.as_deref(),
                         "namespace.list",
                     )
                     .allowed
@@ -1957,8 +2072,18 @@ pub async fn handle(
                 let Some(org) = get_org_by_slug(db, &org_slug) else {
                     return Reply::error("Organization not found", 404);
                 };
+                if let Err(r) = crate::identity::check_org_sso_policy(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &caller,
+                    caller.session_key.as_deref(),
+                ) {
+                    return r;
+                }
                 if !caller.allows_org(&org.id)
-                    || !crate::iam::user_has_any_org_access(db, &org.id, &org.slug, caller.uid)
+                    || (caller.sa_principal.is_none()
+                        && !crate::iam::user_has_any_org_access(db, &org.id, &org.slug, caller.uid))
                 {
                     return Reply::error("Not a member of this organization", 403);
                 }
@@ -1972,7 +2097,7 @@ pub async fn handle(
                     .into_iter()
                     .filter(|s| caller.pinned_sr().is_none_or(|p| p == s.id))
                     .filter(|s| {
-                        crate::iam::check_permission(
+                        crate::iam::check_permission_actor(
                             db,
                             &org.id,
                             &org.slug,
@@ -1980,6 +2105,7 @@ pub async fn handle(
                             Some("sysroot"),
                             Some(s.backing.as_str()),
                             caller.uid,
+                            caller.sa_principal.as_deref(),
                             "sysroot.roots.list",
                         )
                         .allowed
@@ -2052,8 +2178,17 @@ pub async fn handle(
                 if caller.pinned_ns().is_some_and(|p| p != ns.id) {
                     return Reply::error("Permission denied", 403);
                 }
+                if let Err(r) = crate::identity::check_org_sso_policy(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &caller,
+                    caller.session_key.as_deref(),
+                ) {
+                    return r;
+                }
                 let sr_id = sysroot_id_for(&org.slug, &ns.slug, &body.slug);
-                let create_eval = crate::iam::check_permission(
+                let create_eval = crate::iam::check_permission_actor(
                     db,
                     &org.id,
                     &org.slug,
@@ -2061,6 +2196,7 @@ pub async fn handle(
                     Some("sysroot"),
                     Some(body.backing.as_str()),
                     caller.uid,
+                    caller.sa_principal.as_deref(),
                     "sysroot.roots.create",
                 );
                 if !create_eval.allowed {

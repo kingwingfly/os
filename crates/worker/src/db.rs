@@ -224,6 +224,7 @@ pub fn create(sql: &SqlStorage) -> Result<()> {
     crate::system::schema(sql)?;
     crate::tenancy::schema(sql)?;
     crate::iam::schema(sql)?;
+    crate::identity::schema(sql)?;
     // Tables made just now are this version's, said at once: initialization may fail (a
     // missing ADMIN_PASSWORD), and the next start must not take them for an older version's.
     if !tables.iter().any(|t| t.name == "users") {
