@@ -168,6 +168,14 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
     ) {
         return crate::cloudfs::handle(req, state).await;
     }
+    if req.path() == "/internal/cloud/authorize-sysroot" {
+        return crate::tenancy::internal_authorize_sysroot(req, state).await;
+    }
+    if req.path() == "/api/cloud" || req.path().starts_with("/api/cloud/") {
+        let key = auth::token_key(req);
+        let guest = auth::guest_key(req);
+        return crate::tenancy::handle(req, env, state, key, guest).await;
+    }
     let url = req.url()?;
     let endpoint = url.path().to_string();
     let method = req.method();
@@ -831,6 +839,12 @@ pub async fn login(
         {
             return Reply::error("Account changed during sign-in; please try again", 409);
         }
+        if user.id == 0 && !login.sudo && crate::tenancy::break_glass_disabled(db) {
+            return Reply::error(
+                "Break-glass root cloud sign-in is disabled; sign in with an organization account",
+                403,
+            );
+        }
         let (body, token) =
             auth::renew_or_issue(db, existing_token.as_deref(), key.as_deref(), user.id);
         Reply::ok(body).cookie(auth::cookie(https, &token, auth::TTL))
@@ -959,6 +973,7 @@ pub async fn register(
         if create_home {
             db.set_node(&home, &Node::directory(uid, gid, 0o700));
         }
+        crate::tenancy::add_default_org_member(db, uid);
         let (mut body, token) = auth::issue(db, key.as_deref(), uid);
         body["home"] = json!(home);
         body["created_home"] = json!(create_home);

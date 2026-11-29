@@ -2497,6 +2497,53 @@ fn validate_portal_request(request: &PortalRequest) -> Result<()> {
                 }
                 Ok(())
             }
+            AccountPortalAction::CreateSysroot {
+                org_slug,
+                namespace_slug,
+                slug,
+                image_ref,
+                ..
+            } => {
+                validate_portal_str(org_slug, 64, false)?;
+                validate_portal_str(namespace_slug, 64, false)?;
+                validate_portal_str(slug, 64, false)?;
+                if let Some(img) = image_ref {
+                    validate_portal_str(img, 256, true)?;
+                }
+                Ok(())
+            }
+            AccountPortalAction::AttachSysroot {
+                org_slug,
+                namespace_slug,
+                slug,
+                sysroot_id,
+                tenant,
+                volume_id,
+                ..
+            } => {
+                validate_portal_str(org_slug, 64, false)?;
+                validate_portal_str(namespace_slug, 64, false)?;
+                validate_portal_str(slug, 64, false)?;
+                validate_portal_str(sysroot_id, 128, false)?;
+                if let Some(t) = tenant {
+                    validate_portal_str(t, 64, true)?;
+                }
+                if let Some(v) = volume_id {
+                    validate_portal_str(v, 128, true)?;
+                }
+                Ok(())
+            }
+            AccountPortalAction::SetCloudBootPref { pref } => {
+                if let Some(p) = pref {
+                    validate_portal_str(&p.org_slug, 64, false)?;
+                    validate_portal_str(&p.namespace_slug, 64, false)?;
+                    validate_portal_str(&p.sysroot_slug, 64, false)?;
+                    validate_portal_str(&p.sysroot_id, 128, false)?;
+                    validate_portal_str(&p.mode, 32, false)?;
+                }
+                Ok(())
+            }
+            AccountPortalAction::SetBreakGlass { .. } => Ok(()),
         },
         PortalRequest::Desktop { action } => match action {
             DesktopPortalAction::GetPreferences {} | DesktopPortalAction::SetFullscreen { .. } => {

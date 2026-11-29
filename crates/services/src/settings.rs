@@ -172,6 +172,34 @@ pub enum SettingsUiMsg {
         #[serde(default)]
         tab: Option<String>,
     },
+    CreateSysroot {
+        org_slug: String,
+        namespace_slug: String,
+        slug: String,
+        backing: abi::sysroot::SysrootBacking,
+        #[serde(default)]
+        image_ref: Option<String>,
+    },
+    AttachSysroot {
+        org_slug: String,
+        namespace_slug: String,
+        slug: String,
+        sysroot_id: String,
+        backing: abi::sysroot::SysrootBacking,
+        #[serde(default)]
+        tenant: Option<String>,
+        #[serde(default)]
+        volume_id: Option<String>,
+        #[serde(default)]
+        read_only: bool,
+    },
+    SetCloudBootPref {
+        #[serde(default)]
+        pref: Option<abi::sysroot::CloudBootPref>,
+    },
+    SetBreakGlass {
+        disabled: bool,
+    },
     SetPreferences {
         theme: String,
         dock_autohide: bool,
@@ -433,6 +461,8 @@ mod tests {
                 },
                 cloud_mount_active: true,
                 attached_devices: vec!["archive".into()],
+                context: None,
+                boot_pref: None,
             },
             notice: Some("Cloud credentials active.".into()),
         });

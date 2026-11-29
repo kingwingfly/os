@@ -351,6 +351,14 @@ self.cloudFsPost = async (path, headers, body) => {
   const response = await fetch(path, { method: 'POST', headers, body });
   return { status: response.status, body: new Uint8Array(await response.arrayBuffer()) };
 };
+self.cloudApiFetch = async (method, path, headers, body) => {
+  const init = { method, headers };
+  if (body != null && method !== 'GET' && method !== 'HEAD') {
+    init.body = body;
+  }
+  const response = await fetch(path, init);
+  return { status: response.status, text: await response.text() };
+};
 self.cloudFsSleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 self.cloudFsTicket = () => self.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 
@@ -2972,6 +2980,10 @@ async function dispatch(message, host, tab, internal = false) {
       return JSON.parse(await kernel.cloud_sign_out());
     }
     case 'revoke_cloud_tokens_only': return JSON.parse(await kernel.revoke_cloud_tokens_only());
+    case 'attach_cloud_sysroot': {
+      const payload = typeof args === 'string' ? args : JSON.stringify(args ?? {});
+      return JSON.parse(await kernel.attach_cloud_sysroot(payload));
+    }
     case 'machine_init_status': return currentInitStatus();
     case 'machine_init_leave': {
       localInitAbort = true;

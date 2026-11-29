@@ -87,6 +87,7 @@ impl<F: Future> Future for Acted<F> {
 pub(crate) struct BrowserHost {
     pub(crate) state: Rc<RefCell<State>>,
     pub(crate) current: Rc<RefCell<Actor>>,
+    pub(crate) sysroot_id: Option<String>,
 }
 
 impl Host for BrowserHost {
@@ -113,6 +114,10 @@ impl Host for BrowserHost {
                     js_sys::Reflect::set(&fields, &"X-OS-Instance".into(), &inst_id.into())
                         .map_err(|_| Errno::EIO)?;
                 }
+            }
+            if let Some(sr_id) = self.sysroot_id.as_deref() {
+                js_sys::Reflect::set(&fields, &"X-OS-Sysroot".into(), &sr_id.into())
+                    .map_err(|_| Errno::EIO)?;
             }
             let body = js_sys::Uint8Array::from(body.as_slice());
             let answer = post
@@ -204,10 +209,20 @@ pub(crate) struct ConnectorInner {
     latest_uid: Cell<Option<u32>>,
     busy: Cell<bool>,
     waiters: RefCell<Vec<Waker>>,
+    sysroot_id: Option<String>,
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct Connector(Rc<ConnectorInner>);
+
+impl Connector {
+    pub(crate) fn for_sysroot(sysroot_id: String) -> Self {
+        Self(Rc::new(ConnectorInner {
+            sysroot_id: Some(sysroot_id),
+            ..ConnectorInner::default()
+        }))
+    }
+}
 
 struct Connecting<'a>(&'a ConnectorInner);
 impl Drop for Connecting<'_> {
@@ -281,6 +296,7 @@ impl Connector {
         let host = BrowserHost {
             state: state.clone(),
             current: current.clone(),
+            sysroot_id: self.0.sysroot_id.clone(),
         };
         let fs = Rc::new(CloudFs::connect(HttpTransport(host), token.to_string()).await?);
         let cloud = Rc::new(Cloud {
@@ -509,6 +525,34 @@ impl CloudMountDriver {
             paths: RefCell::new(paths),
             on_lazy_mint: RefCell::new(None),
         }
+    }
+
+    pub(crate) fn spawn_sysroot_driver(&self, sysroot_id: String) -> Rc<Self> {
+        let mut paths = HashMap::new();
+        paths.insert(
+            NodeId {
+                ino: 1,
+                generation: 1,
+            },
+            "/".to_string(),
+        );
+        Rc::new(Self {
+            fs_id: FsId(format!("cloud:{sysroot_id}")),
+            state: Rc::clone(&self.state),
+            current: Rc::clone(&self.current),
+            connector: Connector::for_sysroot(sysroot_id),
+            active_pid: Rc::clone(&self.active_pid),
+            page_sudo: Rc::clone(&self.page_sudo),
+            denied_pids: RefCell::new(self.denied_pids.borrow().clone()),
+            opens: RefCell::new(HashMap::new()),
+            next_open_id: Cell::new(1),
+            paths: RefCell::new(paths),
+            on_lazy_mint: RefCell::new(self.on_lazy_mint.borrow().clone()),
+        })
+    }
+
+    pub(crate) fn connector(&self) -> &Connector {
+        &self.connector
     }
 
     pub(crate) fn set_on_lazy_mint(&self, hook: Rc<dyn Fn(u32)>) {

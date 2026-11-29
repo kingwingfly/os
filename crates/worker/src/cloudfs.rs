@@ -79,6 +79,19 @@ pub(super) struct Caller {
     key: String,
 }
 
+pub(crate) fn parse_external_auth(
+    req: &Request,
+) -> worker::Result<Option<crate::tenancy::AuthorizedSysroot>> {
+    match req.headers().get(crate::tenancy::HDR_INTERNAL_CALLER)? {
+        Some(raw) if !raw.is_empty() => {
+            serde_json::from_str::<crate::tenancy::AuthorizedSysroot>(&raw)
+                .map(Some)
+                .map_err(|_| worker::Error::RustError("invalid internal caller header".into()))
+        }
+        _ => Ok(None),
+    }
+}
+
 pub async fn handle(req: &mut Request, state: &State) -> worker::Result<Reply> {
     if req.path() == "/api/fs"
         && req
@@ -114,6 +127,7 @@ pub async fn handle(req: &mut Request, state: &State) -> worker::Result<Reply> {
         .headers()
         .get("X-OS-Instance")?
         .filter(|s| !s.is_empty());
+    let ext_auth = parse_external_auth(req)?;
     // Expiry cleanup has its own committed transaction, including when the ensuing call fails.
     crate::db::transact(state, |db| {
         db.sweep_cloud();
@@ -121,7 +135,14 @@ pub async fn handle(req: &mut Request, state: &State) -> worker::Result<Reply> {
     })?;
     api::run(state, move |db| {
         let mut detail = None;
-        let result = dispatch(db, &request, &ns, instance_id.as_deref(), &mut detail);
+        let result = dispatch(
+            db,
+            &request,
+            &ns,
+            instance_id.as_deref(),
+            ext_auth.as_ref(),
+            &mut detail,
+        );
         let conversion = matches!(
             (&request.call, &result),
             (
@@ -311,6 +332,7 @@ pub(super) fn caller(
     session: &wire::Session,
     token: &str,
     instance_id: Option<&str>,
+    ext_auth: Option<&crate::tenancy::AuthorizedSysroot>,
 ) -> Result<Caller> {
     let row = db
         .rows::<SessionRow>(
@@ -325,14 +347,23 @@ pub(super) fn caller(
     if row.expires <= auth::now() {
         return Err(Errno::ENOTCONN);
     }
-    let credential = db.credential(token, &row.ns).ok_or(Errno::EACCES)?;
+    let credential = if let Some(ext) = ext_auth {
+        let cred = ext.credential.clone().ok_or(Errno::EACCES)?;
+        if cred.ns != row.ns || cred.token != auth::token_hash(token) {
+            return Err(Errno::EACCES);
+        }
+        cred
+    } else {
+        db.credential(token, &row.ns).ok_or(Errno::EACCES)?
+    };
     credential
         .check_instance(instance_id)
         .map_err(|e| e.errno)?;
     authorize(&credential)?;
-    // The caller's system generation decides which paths its image owns (read-only), as it
-    // does on the path API.
-    crate::system::select(db, credential.generation.as_deref()).map_err(|e| e.errno)?;
+    // Secondary sysroot DOs serve pure POSIX trees without the Worker's built-in /usr overlay.
+    if ext_auth.is_none() && db.meta("sysroot_id").is_none() {
+        crate::system::select(db, credential.generation.as_deref()).map_err(|e| e.errno)?;
+    }
     let (fs, key) = identity(db);
     Ok(Caller {
         session: row,
@@ -503,6 +534,9 @@ fn join(dir: &str, name: &str) -> String {
 /// placeholders are not writable content, and names made under an image path would block
 /// later activations (`system::validate_mount`).
 fn read_only(db: &Db, path: &str) -> bool {
+    if db.meta("sysroot_id").is_some() {
+        return false;
+    }
     crate::system::owns(db, path)
         || os_image::below(path, "/usr")
         || os_image::below(path, "/sys")
@@ -513,6 +547,9 @@ fn read_only(db: &Db, path: &str) -> bool {
         )
 }
 fn read_only_descendant(db: &Db, path: &str) -> bool {
+    if db.meta("sysroot_id").is_some() {
+        return false;
+    }
     let prefix = format!("{}/", path.trim_end_matches('/'));
     crate::system::owns_descendant(db, path)
         || [
@@ -565,7 +602,7 @@ fn metadata(db: &Db, node: &Node) -> Metadata {
     } else {
         node.links
     };
-    let size = if node.is_file() {
+    let size = if node.is_file() && db.meta("sysroot_id").is_none() {
         db.names(node.ino)
             .iter()
             .find_map(|path| crate::sys::generated(db, path))
@@ -639,11 +676,33 @@ fn make(
     db.set_node(&path, &node(&parent));
     db.persisted_node(&path).ok_or(Errno::EIO)
 }
+fn call_mutates(call: &Call) -> Result<bool> {
+    use Call::*;
+    Ok(match call {
+        Create { .. }
+        | Mkdir { .. }
+        | Mknod { .. }
+        | Symlink { .. }
+        | Link { .. }
+        | Unlink { .. }
+        | Rmdir { .. }
+        | Rename { .. }
+        | Setxattr { .. }
+        | Removexattr { .. }
+        | SetLen { .. }
+        | wire::Call::Clone { .. } => true,
+        Setattr { attr, .. } => *attr != SetAttr::default(),
+        Open { options, .. } => options.access()?.writes() || options.is_truncate(),
+        _ => false,
+    })
+}
+
 fn dispatch(
     db: &mut Db,
     request: &wire::Request,
     ns: &str,
     instance_id: Option<&str>,
+    ext_auth: Option<&crate::tenancy::AuthorizedSysroot>,
     detail: &mut Option<String>,
 ) -> Result<Value> {
     if request.version != wire::VERSION {
@@ -653,9 +712,16 @@ fn dispatch(
         if request.session.is_some() {
             return Err(Errno::EINVAL);
         }
-        let credential = db
-            .credential(&request.credential, ns)
-            .ok_or(Errno::EACCES)?;
+        let credential = if let Some(ext) = ext_auth {
+            let cred = ext.credential.clone().ok_or(Errno::EACCES)?;
+            if cred.token != auth::token_hash(&request.credential) {
+                return Err(Errno::EACCES);
+            }
+            cred
+        } else {
+            db.credential(&request.credential, ns)
+                .ok_or(Errno::EACCES)?
+        };
         credential
             .check_instance(instance_id)
             .map_err(|e| e.errno)?;
@@ -675,7 +741,7 @@ fn dispatch(
             ],
         );
         db.set_expiry("vfs_session", &session.id, expires);
-        let c = caller(db, &session, &request.credential, instance_id)?;
+        let c = caller(db, &session, &request.credential, instance_id, ext_auth)?;
         let root = db.persisted_node("/").ok_or(Errno::EIO)?;
         return Ok(json!(wire::Connected {
             version: wire::VERSION,
@@ -690,7 +756,11 @@ fn dispatch(
         request.session.as_ref().ok_or(Errno::EACCES)?,
         &request.credential,
         instance_id,
+        ext_auth,
     )?;
+    if ext_auth.is_some_and(|e| e.read_only) && call_mutates(&request.call)? {
+        return Err(Errno::EROFS);
+    }
     let who = c.credential.identity();
     use Call::*;
     let ticket = match &request.call {
@@ -1407,6 +1477,16 @@ fn rename(
 
 impl Db {
     fn cloud_caller_granted(&self, open: u64, credential: &str) -> bool {
+        if self.meta("sysroot_id").is_some() {
+            // Secondary sysroot DOs rely on Worker-verified credentials from primary AUTHORITY;
+            // the local `credentials` table is empty on secondary DOs.
+            return !self
+                .rows::<Value>(
+                    "SELECT 1 FROM vfs_open_grants WHERE open = ? AND credential = ? LIMIT 1",
+                    vec![int(open), text(credential)],
+                )
+                .is_empty();
+        }
         !self
             .rows::<Value>(
                 "SELECT 1 FROM vfs_open_grants g JOIN credentials c ON c.token = g.credential WHERE g.open = ? AND g.credential = ? AND c.expires > ? AND c.cloud_access != 0 LIMIT 1",
@@ -1415,6 +1495,14 @@ impl Db {
             .is_empty()
     }
     fn cloud_granted(&self, open: u64, ns: &str) -> bool {
+        if self.meta("sysroot_id").is_some() {
+            return !self
+                .rows::<Value>(
+                    "SELECT 1 FROM vfs_open_grants WHERE open = ? LIMIT 1",
+                    vec![int(open)],
+                )
+                .is_empty();
+        }
         !self.rows::<Value>(
             "SELECT 1 FROM vfs_open_grants g JOIN credentials c ON c.token = g.credential WHERE g.open = ? AND c.ns = ? AND c.expires > ? AND c.cloud_access != 0 LIMIT 1",
             vec![int(open), text(ns), int(auth::now())],
@@ -1525,10 +1613,12 @@ impl Db {
         for row in rows {
             self.end_cloud_session(&row.id);
         }
-        self.run("DELETE FROM vfs_open_grants WHERE credential NOT IN (SELECT token FROM credentials WHERE expires > ? AND cloud_access != 0)", vec![int(auth::now())]);
-        let rows = self.rows::<OpenRow>("SELECT o.* FROM vfs_opens o WHERE o.revoked = 0 AND NOT EXISTS (SELECT 1 FROM vfs_open_grants g WHERE g.open = o.id)", vec![]);
-        for row in rows {
-            self.release_cloud_open(row.id, true);
+        if self.meta("sysroot_id").is_none() {
+            self.run("DELETE FROM vfs_open_grants WHERE credential NOT IN (SELECT token FROM credentials WHERE expires > ? AND cloud_access != 0)", vec![int(auth::now())]);
+            let rows = self.rows::<OpenRow>("SELECT o.* FROM vfs_opens o WHERE o.revoked = 0 AND NOT EXISTS (SELECT 1 FROM vfs_open_grants g WHERE g.open = o.id)", vec![]);
+            for row in rows {
+                self.release_cloud_open(row.id, true);
+            }
         }
     }
 }

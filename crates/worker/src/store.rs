@@ -28,7 +28,11 @@ impl DurableObject for OsAuthority {
         }
     }
     async fn fetch(&self, mut req: Request) -> Result<Response> {
-        self.ready().await?;
+        let secondary_sysroot = req
+            .headers()
+            .get(crate::tenancy::HDR_INTERNAL_SYSROOT)?
+            .filter(|s| !s.is_empty());
+        self.ready(secondary_sysroot.as_deref()).await?;
         if req.path() == "/api/events" {
             return self.listen(&req);
         }
@@ -45,7 +49,7 @@ impl DurableObject for OsAuthority {
         // Pings are answered without waking this object; what else a page says is about the
         // decks it shows.
         if let WebSocketIncomingMessage::String(text) = message {
-            self.ready().await?;
+            self.ready(None).await?;
             self.heard(&ws, &text);
             self.schedule().await?;
         }
@@ -61,7 +65,7 @@ impl DurableObject for OsAuthority {
                 .filter(|other| other.as_ref() != ws.as_ref())
                 .any(|other| Line::of(other).sid.as_deref() == Some(sid.as_str()));
             if !others {
-                self.ready().await?;
+                self.ready(None).await?;
                 let _ = transact(&self.state, move |db| {
                     for ask in db.asks_of(&sid) {
                         dev::present::withdraw(db, &ask.device, &sid);
@@ -78,7 +82,7 @@ impl DurableObject for OsAuthority {
         Ok(())
     }
     async fn alarm(&self) -> Result<Response> {
-        self.ready().await?;
+        self.ready(None).await?;
         let now = auth::now();
         transact(&self.state, move |db| {
             for (kind, id) in db.due(now) {
@@ -587,12 +591,39 @@ impl OsAuthority {
         }
         Ok(())
     }
-    async fn ready(&self) -> Result<()> {
+    async fn ready(&self, secondary_sysroot: Option<&str>) -> Result<()> {
         if self.ready.get() {
             return Ok(());
         }
         crate::system::configure(&self.env)?;
         db::create(&self.state.storage().sql())?;
+        let is_secondary = secondary_sysroot.is_some()
+            || transact(&self.state, |db| (db.meta("sysroot_id").is_some(), false))?;
+        if is_secondary {
+            if let Some(sr_id) = secondary_sysroot {
+                let sr_id = sr_id.to_owned();
+                transact(&self.state, move |db| {
+                    if db.persisted_node("/").is_none() {
+                        let writer_gid = crate::tenancy::ORG_WRITER_GID;
+                        for (path, group, mode) in [
+                            ("/", writer_gid, 0o775),
+                            ("/home", writer_gid, 0o775),
+                            ("/workspace", writer_gid, 0o775),
+                            ("/tmp", 0, 0o1777),
+                            ("/etc", 0, 0o755),
+                            ("/var", 0, 0o755),
+                        ] {
+                            db.set_node(path, &Node::directory(0, group, mode));
+                        }
+                        db.set_meta("schema", db::SCHEMA_VERSION);
+                        db.set_meta("sysroot_id", &sr_id);
+                    }
+                    ((), true)
+                })?;
+            }
+            self.ready.set(true);
+            return Ok(());
+        }
         if transact(&self.state, |db| (db.is_empty(), false))? {
             self.initialize().await?;
         }
@@ -600,6 +631,7 @@ impl OsAuthority {
         transact(&self.state, |db| {
             dev::ensure(db);
             crate::sys::ensure(db);
+            crate::tenancy::ensure_bootstrap(db);
             ((), true)
         })?;
         // /usr is the build's: its binaries' sizes, as its manifest says.

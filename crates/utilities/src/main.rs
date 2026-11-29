@@ -17,6 +17,7 @@ mod mountctl;
 mod netctl;
 mod providerctl;
 mod switch_root;
+mod sysrootctl;
 mod tunctl;
 mod xargs;
 
@@ -118,6 +119,9 @@ fn main() {
     }
     if args[0] == "netctl" {
         std::process::exit(netctl::run(&args[1..]));
+    }
+    if args[0] == "sysrootctl" {
+        std::process::exit(sysrootctl::run(&args[1..]));
     }
     if args[0] == "tunctl" {
         std::process::exit(tunctl::run(&args[1..]));

@@ -110,6 +110,7 @@ pub struct CowfsMountOptions {
     pub refresh: bool,
     pub remote: bool,
     pub takeover: bool,
+    pub tenant: Option<String>,
 }
 
 impl CowfsMountOptions {
@@ -135,10 +136,21 @@ impl CowfsMountOptions {
                     let Some((key, val)) = other.split_once('=') else {
                         return Err(Errno::EINVAL);
                     };
-                    if key != "subvol" || val.is_empty() || val.contains(['/', '\0']) {
-                        return Err(Errno::EINVAL);
+                    match key {
+                        "subvol" => {
+                            if val.is_empty() || val.contains(['/', '\0']) {
+                                return Err(Errno::EINVAL);
+                            }
+                            opts.subvol = val.to_string();
+                        }
+                        "tenant" => {
+                            if !abi::cluster_state::valid_tenant_name(val) {
+                                return Err(Errno::EINVAL);
+                            }
+                            opts.tenant = Some(val.to_string());
+                        }
+                        _ => return Err(Errno::EINVAL),
                     }
-                    opts.subvol = val.to_string();
                 }
             }
         }

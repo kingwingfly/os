@@ -2086,6 +2086,7 @@ fn release_secondary_cowfs_mount(
 pub(crate) struct VfsRuntime {
     pub(crate) vfs: Vfs,
     pub(crate) cloud_mount: Rc<CloudMountDriver>,
+    pub(crate) extra_cloud_mounts: HashMap<String, Rc<CloudMountDriver>>,
     pub(crate) root_cowfs: Option<
         Rc<cowfs::CowFs<crate::cowfs_bridge::JsCowfsStore, crate::cowfs_bridge::JsCowfsStore>>,
     >,
@@ -2949,6 +2950,7 @@ impl VfsRuntime {
         Self {
             vfs,
             cloud_mount,
+            extra_cloud_mounts: HashMap::new(),
             root_cowfs: None,
             root_dirty_guard: None,
             mounted_root: None,
@@ -3917,7 +3919,7 @@ impl Kernel {
 
     /// Notify active sessions whose `MountNamespace` matches `target_ns_id` that mounts changed,
     /// pruning any user mounts that were detached (e.g. by CLI `umount`).
-    fn notify_ns_changed(&self, target_ns_id: vfs::NamespaceId) {
+    pub(crate) fn notify_ns_changed(&self, target_ns_id: vfs::NamespaceId) {
         let mut notifications = Vec::new();
         {
             let mut rt = self.vfs_rt.borrow_mut();
@@ -6844,7 +6846,27 @@ impl Kernel {
             if !allowed {
                 return Err(map_errno(Errno::ENOTCONN));
             }
-            if target == "/mnt/cloud"
+            let mut requested_sysroot: Option<String> = None;
+            if let Some(opts_raw) = data.as_deref() {
+                for item in opts_raw.split(',').filter(|s| !s.is_empty()) {
+                    if let Some((k, v)) = item.split_once('=') {
+                        if k == "sysroot" {
+                            if !abi::auth_v2::valid_cluster_record_id(v) {
+                                return Err(map_errno(Errno::EINVAL));
+                            }
+                            if v != abi::sysroot::DEFAULT_SYSROOT_ID {
+                                requested_sysroot = Some(v.to_owned());
+                            }
+                        } else {
+                            return Err(map_errno(Errno::EINVAL));
+                        }
+                    } else if !matches!(item, "ro" | "rw" | "nosuid" | "nodev" | "noexec") {
+                        return Err(map_errno(Errno::EINVAL));
+                    }
+                }
+            }
+            if requested_sysroot.is_none()
+                && target == "/mnt/cloud"
                 && ns
                     .borrow()
                     .mounts()
@@ -6853,7 +6875,16 @@ impl Kernel {
             {
                 return Ok(());
             }
-            let cloud_mount = Rc::clone(&self.vfs_rt.borrow().cloud_mount);
+            let cloud_mount = if let Some(sr_id) = requested_sysroot.as_deref() {
+                let mut rt = self.vfs_rt.borrow_mut();
+                let base = Rc::clone(&rt.cloud_mount);
+                rt.extra_cloud_mounts
+                    .entry(sr_id.to_owned())
+                    .or_insert_with(|| base.spawn_sysroot_driver(sr_id.to_owned()))
+                    .clone()
+            } else {
+                Rc::clone(&self.vfs_rt.borrow().cloud_mount)
+            };
             let backing = Rc::new(MountBacking::new(
                 cloud_mount as Rc<dyn Filesystem>,
                 vfs::FsType::Cloud,
@@ -6865,6 +6896,13 @@ impl Kernel {
                 noexec: raw_flags & mount_flags::MS_NOEXEC != 0,
                 ..MountFlags::default()
             };
+            let source_label = if !src.is_empty() {
+                src.clone()
+            } else if let Some(sr_id) = requested_sysroot {
+                format!("cloud:{sr_id}")
+            } else {
+                "cloud".to_owned()
+            };
             self.with_page_scope(
                 false,
                 vfs.mount_on_namespace(
@@ -6872,7 +6910,7 @@ impl Kernel {
                     &proc_cred,
                     backing,
                     None,
-                    if src.is_empty() { "cloud" } else { &src },
+                    &source_label,
                     &target,
                     mflags,
                     raw_flags,
@@ -11615,6 +11653,12 @@ impl Kernel {
                 | abi::overlay::tun_ioctl::TUN_IOC_SET_MTU
         ) {
             return self.tun_ioctl(vfs, pid, raw_fd, request, arg).await;
+        }
+        if matches!(
+            request,
+            abi::sysroot::CLOUD_CTL_IOCTL | abi::sysroot::CLOUD_ATTACH_IOCTL
+        ) {
+            return self.cloud_ctl_ioctl(vfs, pid, raw_fd, request, arg).await;
         }
         if request == abi::export_ctl::EXPORT_DIR_IOCTL {
             let unit = crate::export_bridge::ServiceGrant {

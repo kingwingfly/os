@@ -28,6 +28,7 @@ pub mod remote_fs;
 pub mod remote_volume;
 pub mod sha256;
 pub mod socket;
+pub mod sysroot;
 pub mod system;
 pub mod volume;
 

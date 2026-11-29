@@ -28,7 +28,7 @@ pub const MAX_NODE_CREDENTIAL_LIFETIME: u64 = 30 * 24 * 3600;
 pub const BOOTSTRAP_NS: &str = "bootstrap";
 
 /// A remote service credential (or remote container job credential).
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, Deserialize)]
 pub struct Credential {
     /// The SHA-256 hash of the token carried in requests.
     pub token: String,
@@ -436,13 +436,6 @@ impl Db {
     }
 }
 
-fn valid_tenant_name(tenant: &str) -> bool {
-    tenant
-        .strip_prefix('u')
-        .and_then(|id| id.parse::<u32>().ok())
-        .is_some_and(|id| tenant == format!("u{id}"))
-}
-
 /// Shared liveness check for `session.*` and `node.*` credential namespaces.
 /// Explicitly rejects `bootstrap`, `guest.*`, `anonymous`, `jobs`, and malformed namespaces.
 fn cred_ns_alive(db: &Db, ns: &str, now: u64) -> bool {
@@ -467,7 +460,7 @@ fn cred_ns_alive(db: &Db, ns: &str, now: u64) -> bool {
 /// Resolve a live `session.*` or `node.*` service credential from `X-Process-Token`
 /// (with optional cookie namespace binding). Never accepts `bootstrap`, `guest.*`,
 /// `anonymous`, or `jobs` credentials.
-fn resolve_service_cred(
+pub(crate) fn resolve_service_cred(
     db: &Db,
     token: &str,
     has_cookie: bool,
@@ -525,7 +518,7 @@ pub async fn internal(
             crate::api::run(state, move |db| {
                 let resolved_cred = resolve_service_cred(db, &token, has_cookie, &cookie_ns);
                 let grant = resolved_cred.and_then(|cred| {
-                    let scope = cred.scope()?;
+                    let mut scope = cred.scope()?;
                     if (!scope.registry_pull && !scope.registry_push)
                         || cred.job().is_some()
                         || cred.instance_id().is_none()
@@ -534,25 +527,30 @@ pub async fn internal(
                     {
                         return None;
                     }
-                    let own = format!("u{}", cred.uid);
-                    let tenant = asked_tenant.unwrap_or_else(|| own.clone());
-                    if tenant != own
-                        && (cred.is_node()
-                            || cred.uid != 0
-                            || !scope.registry_pull
-                            || !scope.registry_push
-                            || !scope.registry_repos.is_empty()
-                            || !valid_tenant_name(&tenant))
-                    {
-                        return None;
+                    let allow_other = scope.registry_pull
+                        && scope.registry_push
+                        && scope.registry_repos.is_empty();
+                    let tg = crate::tenancy::authorize_tenant(
+                        db,
+                        cred.uid,
+                        cred.is_node(),
+                        &scope,
+                        asked_tenant.as_deref(),
+                        allow_other,
+                    )?;
+                    if tg.force_ro {
+                        scope.registry_push = false;
+                        if !scope.registry_pull {
+                            return None;
+                        }
                     }
                     Some(json!({
-                        "tenant": tenant,
+                        "tenant": tg.tenant,
                         "ns": cred.ns,
                         "uid": cred.uid,
                         "cred_hash": cred.token,
                         "scope": scope,
-                        "admin": !cred.is_node() && cred.uid == 0,
+                        "admin": tg.admin,
                     }))
                 });
                 match grant {
@@ -589,22 +587,30 @@ pub async fn internal(
                 if !verified || u.locked || os_core::permissions::is_guest_id(u.id) {
                     return (Reply::error("unauthorized", 401), false);
                 }
-                let own = format!("u{}", u.id);
-                let tenant = asked_tenant.unwrap_or_else(|| own.clone());
-                if tenant != own && (u.id != 0 || !valid_tenant_name(&tenant)) {
-                    return (Reply::error("denied", 403), false);
-                }
-                let scope = RemoteScope {
+                let mut scope = RemoteScope {
                     registry_pull: true,
                     registry_push: true,
                     ..Default::default()
                 };
+                let Some(tg) = crate::tenancy::authorize_tenant(
+                    db,
+                    u.id,
+                    false,
+                    &scope,
+                    asked_tenant.as_deref(),
+                    true,
+                ) else {
+                    return (Reply::error("denied", 403), false);
+                };
+                if tg.force_ro {
+                    scope.registry_push = false;
+                }
                 (
                     Reply::ok(json!({
-                        "tenant": tenant,
+                        "tenant": tg.tenant,
                         "uid": u.id,
                         "scope": scope,
-                        "admin": u.id == 0,
+                        "admin": tg.admin,
                     })),
                     false,
                 )
@@ -646,19 +652,24 @@ pub async fn internal(
                         {
                             return (Reply::error("unauthorized", 401), false);
                         }
-                        let Some(scope) = cred.scope() else {
+                        let Some(mut scope) = cred.scope() else {
                             return (Reply::error("unauthorized", 401), false);
                         };
-                        let own = format!("u{}", cred.uid);
-                        if asked.tenant != own
-                            && (cred.is_node()
-                                || cred.uid != 0
-                                || !scope.registry_pull
-                                || !scope.registry_push
-                                || !scope.registry_repos.is_empty()
-                                || !valid_tenant_name(&asked.tenant))
-                        {
+                        let allow_other = scope.registry_pull
+                            && scope.registry_push
+                            && scope.registry_repos.is_empty();
+                        let Some(tg) = crate::tenancy::authorize_tenant(
+                            db,
+                            cred.uid,
+                            cred.is_node(),
+                            &scope,
+                            Some(&asked.tenant),
+                            allow_other,
+                        ) else {
                             return (Reply::error("denied", 403), false);
+                        };
+                        if tg.force_ro {
+                            scope.registry_push = false;
                         }
                         let allowed = match asked.repo.as_deref() {
                             Some(repo) => scope.allows_registry(repo, asked.push),
@@ -672,13 +683,12 @@ pub async fn internal(
                         {
                             return (Reply::error("denied", 403), false);
                         }
-                        let is_admin = !cred.is_node() && cred.uid == 0;
                         Reply::ok(json!(crate::storage_do::Grant {
-                            tenant: asked.tenant,
+                            tenant: tg.tenant,
                             ns: cred.ns,
                             owner: cred.token,
                             scope,
-                            admin: is_admin,
+                            admin: tg.admin,
                         }))
                     }
                     (None, None) => {
@@ -688,21 +698,33 @@ pub async fn internal(
                         if u.locked || os_core::permissions::is_guest_id(u.id) {
                             return (Reply::error("unauthorized", 401), false);
                         }
-                        let own = format!("u{}", u.id);
-                        if asked.tenant != own && (u.id != 0 || !valid_tenant_name(&asked.tenant)) {
-                            return (Reply::error("denied", 403), false);
-                        }
-                        let scope = RemoteScope {
+                        let mut scope = RemoteScope {
                             registry_pull: true,
                             registry_push: true,
                             ..Default::default()
                         };
+                        let Some(tg) = crate::tenancy::authorize_tenant(
+                            db,
+                            u.id,
+                            false,
+                            &scope,
+                            Some(&asked.tenant),
+                            true,
+                        ) else {
+                            return (Reply::error("denied", 403), false);
+                        };
+                        if tg.force_ro {
+                            scope.registry_push = false;
+                        }
+                        if asked.push && !scope.registry_push {
+                            return (Reply::error("denied", 403), false);
+                        }
                         Reply::ok(json!(crate::storage_do::Grant {
-                            tenant: asked.tenant,
+                            tenant: tg.tenant,
                             ns: String::new(),
                             owner: format!("basic:u{}", u.id),
                             scope,
-                            admin: u.id == 0,
+                            admin: tg.admin,
                         }))
                     }
                     _ => Reply::error("unauthorized", 401),
@@ -719,7 +741,7 @@ pub async fn internal(
             crate::api::run(state, move |db| {
                 let grant =
                     resolve_service_cred(db, &token, has_cookie, &cookie_ns).and_then(|cred| {
-                        let scope = cred.scope()?;
+                        let mut scope = cred.scope()?;
                         if !scope.volumes
                             || cred.job().is_some()
                             || cred.instance_id().is_none()
@@ -728,24 +750,24 @@ pub async fn internal(
                         {
                             return None;
                         }
-                        let own = format!("u{}", cred.uid);
-                        let tenant = asked_tenant.unwrap_or_else(|| own.clone());
-                        if tenant != own
-                            && (cred.is_node()
-                                || cred.uid != 0
-                                || scope.volumes_ro
-                                || !scope.volume_ids.is_empty()
-                                || !valid_tenant_name(&tenant))
-                        {
-                            return None;
+                        let allow_other = !scope.volumes_ro && scope.volume_ids.is_empty();
+                        let tg = crate::tenancy::authorize_tenant(
+                            db,
+                            cred.uid,
+                            cred.is_node(),
+                            &scope,
+                            asked_tenant.as_deref(),
+                            allow_other,
+                        )?;
+                        if tg.force_ro {
+                            scope.volumes_ro = true;
                         }
-                        let is_admin = !cred.is_node() && cred.uid == 0;
                         Some(crate::storage_do::Grant {
-                            tenant,
+                            tenant: tg.tenant,
                             ns: cred.ns,
                             owner: cred.token,
                             scope,
-                            admin: is_admin,
+                            admin: tg.admin,
                         })
                     });
                 match grant {
@@ -763,7 +785,7 @@ pub async fn internal(
             crate::api::run(state, move |db| {
                 let resolved_cred = resolve_service_cred(db, &token, has_cookie, &cookie_ns);
                 let grant = resolved_cred.and_then(|cred| {
-                    let scope = cred.scope()?;
+                    let mut scope = cred.scope()?;
                     let inst = cred.instance_id()?;
                     if !scope.has_cluster()
                         || cred.job().is_some()
@@ -782,26 +804,33 @@ pub async fn internal(
                     {
                         return None;
                     }
-                    let own = format!("u{}", cred.uid);
-                    let tenant = asked_tenant.unwrap_or_else(|| own.clone());
-                    if tenant != own
-                        && (cred.is_node()
-                            || cred.uid != 0
-                            || !scope.cluster_read
-                            || !scope.cluster_write
-                            || !scope.cluster_watch
-                            || !scope.cluster_lease
-                            || !scope.cluster_prefixes.is_empty()
-                            || scope.cluster_node_id.is_some()
-                            || !valid_tenant_name(&tenant))
-                    {
-                        return None;
+                    let allow_other = scope.cluster_read
+                        && scope.cluster_write
+                        && scope.cluster_watch
+                        && scope.cluster_lease
+                        && scope.cluster_prefixes.is_empty()
+                        && scope.cluster_node_id.is_none();
+                    let tg = crate::tenancy::authorize_tenant(
+                        db,
+                        cred.uid,
+                        cred.is_node(),
+                        &scope,
+                        asked_tenant.as_deref(),
+                        allow_other,
+                    )?;
+                    if tg.force_ro {
+                        scope.cluster_write = false;
+                        scope.cluster_lease = false;
+                        scope.cluster_compact = false;
+                        if !scope.has_cluster() {
+                            return None;
+                        }
                     }
                     Some(json!({
                         "grant": {
-                            "tenant": tenant,
+                            "tenant": tg.tenant,
                             "owner": cred.token,
-                            "admin": !cred.is_node() && cred.uid == 0,
+                            "admin": tg.admin,
                             "scope": scope,
                         },
                         "ns": cred.ns,
@@ -867,19 +896,20 @@ pub async fn internal(
                                 {
                                     return None;
                                 }
-                                let own = format!("u{}", cred.uid);
-                                if item.tenant != own
-                                    && (cred.uid != 0
-                                        || !scope.cluster_read
-                                        || !scope.cluster_write
-                                        || !scope.cluster_watch
-                                        || !scope.cluster_lease
-                                        || !scope.cluster_prefixes.is_empty()
-                                        || scope.cluster_node_id.is_some()
-                                        || !valid_tenant_name(&item.tenant))
-                                {
-                                    return None;
-                                }
+                                let allow_other = scope.cluster_read
+                                    && scope.cluster_write
+                                    && scope.cluster_watch
+                                    && scope.cluster_lease
+                                    && scope.cluster_prefixes.is_empty()
+                                    && scope.cluster_node_id.is_none();
+                                crate::tenancy::authorize_tenant(
+                                    db,
+                                    cred.uid,
+                                    cred.is_node(),
+                                    &scope,
+                                    Some(&item.tenant),
+                                    allow_other,
+                                )?;
                                 Some(())
                             })
                             .is_some();

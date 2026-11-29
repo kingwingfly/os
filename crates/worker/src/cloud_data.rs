@@ -239,11 +239,22 @@ fn regular(node: &Node, open: &OpenRef, write: bool) -> FsResult<()> {
     }
     Ok(())
 }
-fn prepare(db: &mut Db, request: &DataRequest, instance_id: Option<&str>) -> FsResult<Value> {
+fn prepare(
+    db: &mut Db,
+    request: &DataRequest,
+    instance_id: Option<&str>,
+    ext_auth: Option<&crate::tenancy::AuthorizedSysroot>,
+) -> FsResult<Value> {
     if request.version != wire::VERSION {
         return Err(Errno::EPROTONOSUPPORT);
     }
-    let c = cloudfs::caller(db, &request.session, &request.credential, instance_id)?;
+    let c = cloudfs::caller(
+        db,
+        &request.session,
+        &request.credential,
+        instance_id,
+        ext_auth,
+    )?;
     let node = c.opened(db, &request.open)?;
     match request.operation {
         DataOperation::Read { offset, length } => {
@@ -254,10 +265,11 @@ fn prepare(db: &mut Db, request: &DataRequest, instance_id: Option<&str>) -> FsR
             if length > wire::DATA_MAX {
                 return Err(Errno::E2BIG);
             }
-            if let Some(generated) = db
-                .names(node.ino)
-                .iter()
-                .find_map(|path| crate::sys::generated(db, path))
+            if db.meta("sysroot_id").is_none()
+                && let Some(generated) = db
+                    .names(node.ino)
+                    .iter()
+                    .find_map(|path| crate::sys::generated(db, path))
             {
                 let bytes = generated.into_bytes();
                 let start = bytes
@@ -289,6 +301,9 @@ fn prepare(db: &mut Db, request: &DataRequest, instance_id: Option<&str>) -> FsR
             )
         }
         DataOperation::Write { at, length } => {
+            if ext_auth.is_some_and(|e| e.read_only) {
+                return Err(Errno::EROFS);
+            }
             regular(&node, &request.open, true)?;
             cloudfs::unchanged_names(db, node.ino)?;
             if length > wire::DATA_MAX {
@@ -323,11 +338,21 @@ fn commit(
     request: &DataRequest,
     id: &str,
     instance_id: Option<&str>,
+    ext_auth: Option<&crate::tenancy::AuthorizedSysroot>,
 ) -> FsResult<Value> {
     if request.version != wire::VERSION {
         return Err(Errno::EPROTONOSUPPORT);
     }
-    let c = cloudfs::caller(db, &request.session, &request.credential, instance_id)?;
+    if ext_auth.is_some_and(|e| e.read_only) {
+        return Err(Errno::EROFS);
+    }
+    let c = cloudfs::caller(
+        db,
+        &request.session,
+        &request.credential,
+        instance_id,
+        ext_auth,
+    )?;
     let mut node = c.opened(db, &request.open)?;
     regular(&node, &request.open, true)?;
     cloudfs::unchanged_names(db, node.ino)?;
@@ -421,18 +446,22 @@ pub async fn authority(req: &mut Request, state: &State) -> Result<Reply> {
         .headers()
         .get("X-OS-Instance")?
         .filter(|s| !s.is_empty());
+    let ext_auth = cloudfs::parse_external_auth(req)?;
     crate::db::transact(state, |db| {
         db.sweep_cloud();
         ((), true)
     })?;
     api::run(state, move |db| {
         cloudfs::reply(match path.as_str() {
-            "/internal/fs/data" => prepare(db, &asked.request, instance_id.as_deref()),
+            "/internal/fs/data" => {
+                prepare(db, &asked.request, instance_id.as_deref(), ext_auth.as_ref())
+            }
             "/internal/fs/commit" => commit(
                 db,
                 &asked.request,
                 asked.id.as_deref().unwrap_or(""),
                 instance_id.as_deref(),
+                ext_auth.as_ref(),
             ),
             "/internal/fs/abandon" => {
                 let id = asked.id.as_deref().unwrap_or("");
@@ -456,8 +485,26 @@ pub async fn authority(req: &mut Request, state: &State) -> Result<Reply> {
         })
     })
 }
+#[derive(Clone)]
+struct SysrootTarget {
+    do_name: String,
+    sysroot_id: Option<String>,
+    caller_json: Option<String>,
+    read_only: bool,
+}
+impl SysrootTarget {
+    fn default_fs() -> Self {
+        Self {
+            do_name: "filesystem".into(),
+            sysroot_id: None,
+            caller_json: None,
+            read_only: false,
+        }
+    }
+}
 async fn ask(
     env: &Env,
+    target: &SysrootTarget,
     path: &str,
     request: &DataRequest,
     id: Option<&str>,
@@ -467,6 +514,16 @@ async fn ask(
     if let Some(instance) = instance_id {
         headers.set("X-OS-Instance", instance)?;
     }
+    if let Some(sr_id) = target.sysroot_id.as_deref() {
+        headers.set(crate::tenancy::HDR_INTERNAL_SYSROOT, sr_id)?;
+    }
+    if let Some(caller_json) = target.caller_json.as_deref() {
+        headers.set(crate::tenancy::HDR_INTERNAL_CALLER, caller_json)?;
+        headers.set(
+            crate::tenancy::HDR_INTERNAL_RO,
+            if target.read_only { "1" } else { "0" },
+        )?;
+    }
     let mut init = RequestInit::new();
     init.with_method(Method::Post)
         .with_headers(headers)
@@ -474,7 +531,7 @@ async fn ask(
             &json!({"request":request,"id":id}).to_string(),
         )));
     env.durable_object("AUTHORITY")?
-        .id_from_name("filesystem")?
+        .id_from_name(&target.do_name)?
         .get_stub()?
         .fetch_with_request(Request::new_with_init(
             &format!("https://authority{path}"),
@@ -499,8 +556,26 @@ pub async fn gateway(req: Request, env: &Env) -> Result<Response> {
     let Ok(request) = serde_json::from_value::<DataRequest>(body) else {
         return api::errno_reply(&Errno::EINVAL.into()).response();
     };
+    let sysroot_hdr = req
+        .headers()
+        .get("X-OS-Sysroot")?
+        .filter(|s| !s.is_empty() && s != abi::sysroot::DEFAULT_SYSROOT_ID);
+    let target = if let Some(sr_id) = sysroot_hdr {
+        match crate::authorize_sysroot_edge(env, &req, &sr_id, Some(&request.credential)).await? {
+            Ok((auth, raw_json)) => SysrootTarget {
+                do_name: auth.do_name,
+                sysroot_id: Some(auth.sysroot_id),
+                caller_json: Some(raw_json),
+                read_only: auth.read_only,
+            },
+            Err(resp) => return Ok(resp),
+        }
+    } else {
+        SysrootTarget::default_fs()
+    };
     let mut response = ask(
         env,
+        &target,
         "/internal/fs/data",
         &request,
         None,
@@ -520,7 +595,15 @@ pub async fn gateway(req: Request, env: &Env) -> Result<Response> {
                     DataOperation::Read { .. } => "/internal/fs/read-done",
                     DataOperation::Write { .. } => "/internal/fs/abandon",
                 };
-                let _ = ask(env, cleanup, &request, Some(id), instance_id.as_deref()).await;
+                let _ = ask(
+                    env,
+                    &target,
+                    cleanup,
+                    &request,
+                    Some(id),
+                    instance_id.as_deref(),
+                )
+                .await;
             }
             return crate::resources::refused(error);
         }
@@ -538,17 +621,20 @@ pub async fn gateway(req: Request, env: &Env) -> Result<Response> {
             // A read pins the immutable manifest for its bounded lease. The stream owns no
             // authority transaction; alarm cleanup also covers cancelled responses.
             let env = env.clone();
+            let target_done = target.clone();
             let request = request.clone();
             let id = id.to_string();
             let instance_done = instance_id.clone();
             let finished = Closure::<dyn FnMut() -> js_sys::Promise>::new(move || {
                 let env = env.clone();
+                let target_done = target_done.clone();
                 let request = request.clone();
                 let id = id.clone();
                 let instance_done = instance_done.clone();
                 future_to_promise(async move {
                     let _ = ask(
                         &env,
+                        &target_done,
                         "/internal/fs/read-done",
                         &request,
                         Some(&id),
@@ -588,6 +674,7 @@ pub async fn gateway(req: Request, env: &Env) -> Result<Response> {
             if result.is_err() {
                 let _ = ask(
                     env,
+                    &target,
                     "/internal/fs/abandon",
                     &request,
                     Some(id),
@@ -598,6 +685,7 @@ pub async fn gateway(req: Request, env: &Env) -> Result<Response> {
             }
             let result = ask(
                 env,
+                &target,
                 "/internal/fs/commit",
                 &request,
                 Some(id),
@@ -607,6 +695,7 @@ pub async fn gateway(req: Request, env: &Env) -> Result<Response> {
             if result.as_ref().is_err() || result.as_ref().is_ok_and(|r| r.status_code() != 200) {
                 let _ = ask(
                     env,
+                    &target,
                     "/internal/fs/abandon",
                     &request,
                     Some(id),

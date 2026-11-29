@@ -607,6 +607,401 @@ impl Kernel {
             }
         }
     }
+
+    /// Attach a named cloud sysroot (`cloudfs`, `cowfs`, or `oci`) at `/mnt/sysroots/<org>/<ns>/<slug>`
+    /// (or `/mnt/cloud` for the default sysroot, or a validated explicit `/mnt/...` target).
+    pub(crate) async fn attach_cloud_sysroot_internal(
+        &self,
+        caller_pid: Option<u32>,
+        req: abi::sysroot::CloudAttachSysrootReq,
+    ) -> std::result::Result<abi::sysroot::CloudAttachSysrootResp, Error> {
+        use abi::sysroot::{
+            CloudAttachSysrootResp, DEFAULT_SYSROOT_ID, SysrootBacking, cowfs_volume_id_for,
+            org_tenant_name, valid_slug,
+        };
+        if !abi::auth_v2::valid_cluster_record_id(&req.sysroot_id)
+            || !valid_slug(&req.org_slug)
+            || !valid_slug(&req.namespace_slug)
+            || !valid_slug(&req.slug)
+        {
+            return Err(Error::because(Errno::EINVAL, "invalid sysroot coordinates"));
+        }
+        let cs = self
+            .state
+            .borrow()
+            .cloud_session
+            .clone()
+            .filter(|cs| !cs.revoked)
+            .ok_or_else(|| Error::because(Errno::ENOTCONN, "sign in to Cloud first"))?;
+
+        // Default sysroot maps cleanly to `/mnt/cloud` unless an explicit target is given.
+        if req.sysroot_id == DEFAULT_SYSROOT_ID && req.mountpoint.is_none() {
+            if !cs.scope.cloud_fs {
+                return Err(Error::because(
+                    Errno::EACCES,
+                    "cloud session scope does not include cloud_fs",
+                ));
+            }
+            self.mount_cloud_fs_internal().await?;
+            return Ok(CloudAttachSysrootResp {
+                sysroot_id: req.sysroot_id,
+                mountpoint: "/mnt/cloud".into(),
+                backing: SysrootBacking::Cloudfs,
+                read_only: req.read_only || cs.scope.sysroot_ro,
+            });
+        }
+
+        let target = if let Some(mp) = req.mountpoint.as_deref() {
+            let trimmed = mp.trim();
+            if !trimmed.starts_with("/mnt/")
+                || trimmed.len() > 240
+                || trimmed.ends_with('/')
+                || trimmed.contains("..")
+                || trimmed.contains("//")
+                || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err(Error::because(
+                    Errno::EINVAL,
+                    "mountpoint must be a normalized path under /mnt/",
+                ));
+            }
+            trimmed.to_owned()
+        } else {
+            format!(
+                "/mnt/sysroots/{}/{}/{}",
+                req.org_slug, req.namespace_slug, req.slug
+            )
+        };
+
+        let vfs = self.vfs_rt.borrow().vfs.clone();
+        // Ensure parent directory chain exists on the local root filesystem.
+        let mut prefix = String::new();
+        for seg in target.split('/').filter(|s| !s.is_empty()) {
+            prefix.push('/');
+            prefix.push_str(seg);
+            let _ = ensure_dir_vfs(&vfs, &prefix, 0o755).await;
+        }
+
+        let effective_ro = req.read_only || cs.scope.sysroot_ro;
+        let (backing, fstype, source_label, mounted_ro) = match req.backing {
+            SysrootBacking::Cloudfs => {
+                if !cs.scope.cloud_fs {
+                    return Err(Error::because(
+                        Errno::EACCES,
+                        "cloud session scope does not include cloud_fs",
+                    ));
+                }
+                let driver = if req.sysroot_id == DEFAULT_SYSROOT_ID {
+                    Rc::clone(&self.vfs_rt.borrow().cloud_mount)
+                } else {
+                    let mut rt = self.vfs_rt.borrow_mut();
+                    let base = Rc::clone(&rt.cloud_mount);
+                    rt.extra_cloud_mounts
+                        .entry(req.sysroot_id.clone())
+                        .or_insert_with(|| base.spawn_sysroot_driver(req.sysroot_id.clone()))
+                        .clone()
+                };
+                // Verify authorization against the remote sysroot DO before mounting!
+                let probe_res = self
+                    .with_page_scope(false, driver.statfs(&Cred::root()))
+                    .await;
+                if let Err(errno) = probe_res {
+                    if req.sysroot_id != DEFAULT_SYSROOT_ID {
+                        self.vfs_rt
+                            .borrow_mut()
+                            .extra_cloud_mounts
+                            .remove(&req.sysroot_id);
+                    }
+                    return Err(Error::because(
+                        errno,
+                        format!("cannot attach cloud sysroot '{}'", req.sysroot_id),
+                    ));
+                }
+                let backing = Rc::new(MountBacking::new(
+                    driver as Rc<dyn Filesystem>,
+                    FsType::Cloud,
+                ));
+                (
+                    backing,
+                    FsType::Cloud,
+                    format!("cloud:{}", req.sysroot_id),
+                    effective_ro,
+                )
+            }
+            SysrootBacking::Cowfs | SysrootBacking::Oci => {
+                if !cs.scope.volumes {
+                    return Err(Error::because(
+                        Errno::EACCES,
+                        "cloud session scope does not include Volumes (enable Volumes when signing into Cloud)",
+                    ));
+                }
+                let vol_id = req.volume_id.clone().unwrap_or_else(|| {
+                    cowfs_volume_id_for(&req.org_slug, &req.namespace_slug, &req.slug)
+                });
+                let tenant = req
+                    .tenant
+                    .clone()
+                    .unwrap_or_else(|| org_tenant_name(&req.org_slug));
+                let token = if let Some(pid) = caller_pid {
+                    crate::mint_for_service(&self.state, pid, crate::ServiceMintKind::Volumes)
+                        .await?
+                        .token
+                } else {
+                    cs.page_token.clone()
+                };
+                if token.is_empty() {
+                    return Err(Error::because(Errno::EACCES, "missing remote volume token"));
+                }
+                let mut cred = Cred::root();
+                cred.token = Some(token);
+                let opts = vfs::vblk::CowfsMountOptions {
+                    subvol: "@".into(),
+                    ro: effective_ro || cs.scope.volumes_ro,
+                    excl: false,
+                    refresh: false,
+                    remote: true,
+                    takeover: false,
+                    tenant: Some(tenant.clone()),
+                };
+                let (vblk, devfs, cowfs_ctx) = {
+                    let rt = self.vfs_rt.borrow();
+                    (
+                        Rc::clone(&rt.vblk),
+                        Rc::clone(&rt.dev_fs),
+                        Rc::clone(&rt.cowfs_ctx),
+                    )
+                };
+                let remote_src = format!("remote:volume:{vol_id}");
+                let mount_ro = opts.ro;
+                let opened = match crate::remote_volume_bridge::mount_remote_cowfs(
+                    (&remote_src, None),
+                    &opts,
+                    mount_ro,
+                    (self.state.clone(), caller_pid, cred.clone()),
+                    Rc::clone(&vblk),
+                    Rc::clone(&devfs),
+                    Rc::clone(&cowfs_ctx),
+                )
+                .await
+                {
+                    Ok(m) => m,
+                    Err(Errno::ENOENT) if !mount_ro => {
+                        crate::remote_volume_bridge::format_remote_cowfs_in_tenant(
+                            self.state.clone(),
+                            caller_pid,
+                            &cred,
+                            &vol_id,
+                            Some(tenant.clone()),
+                            abi::volume::CowfsMkfsReq::default(),
+                        )
+                        .await?;
+                        let mounted = crate::remote_volume_bridge::mount_remote_cowfs(
+                            (&remote_src, None),
+                            &opts,
+                            mount_ro,
+                            (self.state.clone(), caller_pid, cred),
+                            vblk,
+                            devfs,
+                            cowfs_ctx,
+                        )
+                        .await?;
+                        let (local_uid, local_gid) = {
+                            let st = self.state.borrow();
+                            (st.account.uid, st.account.gid)
+                        };
+                        let _ = mounted
+                            .backing
+                            .fs
+                            .setattr(
+                                &Cred::root(),
+                                &mounted.root,
+                                &SetAttr {
+                                    uid: Some(local_uid),
+                                    gid: Some(local_gid),
+                                    mode: Some(0o755),
+                                    ..SetAttr::default()
+                                },
+                            )
+                            .await;
+                        mounted
+                    }
+                    Err(e) => return Err(Error::from(e)),
+                };
+                let actual_ro = mount_ro || opened.backing.ceiling_rdonly;
+                (
+                    opened.backing,
+                    FsType::Cowfs,
+                    format!("remote:volume:{vol_id}"),
+                    actual_ro,
+                )
+            }
+        };
+
+        let _ = fstype;
+        let mflags = MountFlags {
+            rdonly: mounted_ro,
+            nosuid: true,
+            nodev: true,
+            ..MountFlags::default()
+        };
+        let raw_flags = mount_flags::MS_NOSUID
+            | mount_flags::MS_NODEV
+            | if mounted_ro {
+                mount_flags::MS_RDONLY
+            } else {
+                0
+            };
+        let mut root_cred = Cred::root();
+        root_cred.umask = 0;
+
+        let nss: Vec<Rc<RefCell<vfs::MountNamespace>>> = {
+            let rt = self.vfs_rt.borrow();
+            let mut list = vec![rt.vfs.system_namespace()];
+            for sess in rt.sessions.values() {
+                list.push(Rc::clone(&sess.mnt_ns));
+            }
+            if let Some(guest) = &rt.guest_page {
+                list.push(Rc::clone(&guest.mnt_ns));
+            }
+            list
+        };
+        let mut mounted_any = false;
+        let mut last_err = None;
+        for ns in nss {
+            let already = ns
+                .borrow()
+                .mounts()
+                .values()
+                .any(|m| m.source == source_label);
+            if already {
+                mounted_any = true;
+                continue;
+            }
+            let ns_id = ns.borrow().id();
+            match self
+                .with_page_scope(
+                    false,
+                    vfs.mount_on_namespace(
+                        &ns,
+                        &root_cred,
+                        Rc::clone(&backing),
+                        None,
+                        &source_label,
+                        &target,
+                        mflags,
+                        raw_flags,
+                        None,
+                    ),
+                )
+                .await
+            {
+                Ok(_) => {
+                    mounted_any = true;
+                    self.notify_ns_changed(ns_id);
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+        if !mounted_any {
+            return Err(Error::from(last_err.unwrap_or(Errno::EIO)));
+        }
+        Ok(CloudAttachSysrootResp {
+            sysroot_id: req.sysroot_id,
+            mountpoint: target,
+            backing: req.backing,
+            read_only: mounted_ro,
+        })
+    }
+
+    /// Kernel `/dev/cloud-ctl` ioctl handler for `sysrootctl` (and future `iamctl`).
+    pub(crate) async fn cloud_ctl_ioctl(
+        &self,
+        vfs: &Vfs,
+        pid: u32,
+        raw_fd: u32,
+        request: u32,
+        arg: Value,
+    ) -> std::result::Result<Value, Error> {
+        let meta = vfs.fstat(pid, raw_fd).await?;
+        if (meta.mode & abi::S_IFMT) != abi::S_IFCHR || meta.rdev.as_deref() != Some("cloud-ctl") {
+            return Err(Error::from(Errno::ENOTTY));
+        }
+        if request == abi::sysroot::CLOUD_ATTACH_IOCTL {
+            let req: abi::sysroot::CloudAttachSysrootReq =
+                serde_json::from_value(arg).map_err(|_| Error::from(Errno::EINVAL))?;
+            let resp = self.attach_cloud_sysroot_internal(Some(pid), req).await?;
+            return serde_json::to_value(resp).map_err(|_| Error::from(Errno::EIO));
+        }
+        if request != abi::sysroot::CLOUD_CTL_IOCTL {
+            return Err(Error::from(Errno::ENOTTY));
+        }
+        let req: abi::sysroot::CloudApiIoctlReq =
+            serde_json::from_value(arg).map_err(|_| Error::from(Errno::EINVAL))?;
+        let method = req.method.to_ascii_uppercase();
+        if !matches!(method.as_str(), "GET" | "POST" | "DELETE" | "PUT") {
+            return Err(Error::because(Errno::EINVAL, "invalid HTTP method"));
+        }
+        if !(req.path == "/api/cloud" || req.path.starts_with("/api/cloud/"))
+            || req.path.len() > 512
+            || req.path.contains("..")
+            || req.path.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(Error::because(
+                Errno::EINVAL,
+                "cloud-ctl path must stay under /api/cloud/",
+            ));
+        }
+        let rem = crate::mint_for_service(&self.state, pid, crate::ServiceMintKind::CloudControl)
+            .await?;
+        let inst_id = self.state.borrow().instance_id.clone();
+        let (global, fetch_fn) = crate::cloudfs::installed("cloudApiFetch")
+            .map_err(|_| Error::because(Errno::ENOSYS, "cloudApiFetch host bridge unavailable"))?;
+        let headers = js_sys::Object::new();
+        js_sys::Reflect::set(&headers, &"X-Process-Token".into(), &rem.token.into())
+            .map_err(|_| Error::from(Errno::EIO))?;
+        if !inst_id.is_empty() {
+            js_sys::Reflect::set(&headers, &"X-OS-Instance".into(), &inst_id.into())
+                .map_err(|_| Error::from(Errno::EIO))?;
+        }
+        let body_js = match req.body {
+            Some(v) => {
+                js_sys::Reflect::set(
+                    &headers,
+                    &"Content-Type".into(),
+                    &"application/json".into(),
+                )
+                .map_err(|_| Error::from(Errno::EIO))?;
+                JsValue::from_str(&v.to_string())
+            }
+            None => JsValue::NULL,
+        };
+        let args_arr = js_sys::Array::of4(
+            &JsValue::from_str(&method),
+            &JsValue::from_str(&req.path),
+            &headers.into(),
+            &body_js,
+        );
+        let promise = fetch_fn
+            .apply(&global, &args_arr)
+            .map_err(|_| Error::from(Errno::EIO))?;
+        let reply = crate::cloudfs::promised(promise)
+            .await
+            .map_err(|_| Error::from(Errno::EIO))?;
+        let status = js_sys::Reflect::get(&reply, &"status".into())
+            .ok()
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| Error::from(Errno::EIO))? as u16;
+        let text = js_sys::Reflect::get(&reply, &"text".into())
+            .ok()
+            .and_then(|v| v.as_string())
+            .unwrap_or_default();
+        let body = serde_json::from_str::<Value>(&text)
+            .unwrap_or_else(|_| json!({ "raw": text }));
+        serde_json::to_value(abi::sysroot::CloudApiIoctlResp { status, body })
+            .map_err(|_| Error::from(Errno::EIO))
+    }
 }
 
 #[wasm_bindgen]
@@ -2245,6 +2640,10 @@ impl Kernel {
             self.exports.close_relay();
             if old_uid != issued.uid {
                 self.hangup_all_tuns(Errno::EACCES);
+                for driver in self.vfs_rt.borrow_mut().extra_cloud_mounts.drain().map(|(_, d)| d) {
+                    driver.connector().clear();
+                    driver.clear_cached_state();
+                }
                 self.cloud.clear();
                 self.vfs_rt.borrow().cloud_mount.clear_cached_state();
             }
@@ -2351,6 +2750,10 @@ impl Kernel {
             }
         }
 
+        for driver in self.vfs_rt.borrow_mut().extra_cloud_mounts.drain().map(|(_, d)| d) {
+            driver.connector().clear();
+            driver.clear_cached_state();
+        }
         self.cloud.clear();
         self.vfs_rt.borrow().cloud_mount.clear_cached_state();
 
@@ -2422,6 +2825,19 @@ impl Kernel {
         Ok(self.cloud_status_json().to_string())
     }
 
+    /// Explicitly attach a multi-sysroot Cloud target (`cloudfs`, `cowfs`, or `oci`) into the
+    /// live mount namespaces (at `/mnt/sysroots/<org>/<ns>/<slug>` or `/mnt/cloud` for default).
+    pub async fn attach_cloud_sysroot(&self, args_json: String) -> Result<String, JsValue> {
+        let req: abi::sysroot::CloudAttachSysrootReq = serde_json::from_str(&args_json)
+            .map_err(|e| fail(Error::because(Errno::EINVAL, e.to_string())))?;
+        let resp = self
+            .attach_cloud_sysroot_internal(None, req)
+            .await
+            .map_err(fail)?;
+        serde_json::to_string(&resp)
+            .map_err(|e| fail(Error::because(Errno::EIO, e.to_string())))
+    }
+
     /// Revoke active `ServiceAuth v2` remote tokens on the server while keeping `/mnt/cloud`
     /// mounted and all local processes alive (verifies non-fatal remote revocation -> `EACCES`).
     pub async fn revoke_cloud_tokens_only(&self) -> Result<String, JsValue> {
@@ -2468,6 +2884,10 @@ impl Kernel {
                 tokens,
             }))
             .await;
+        }
+        for driver in self.vfs_rt.borrow_mut().extra_cloud_mounts.drain().map(|(_, d)| d) {
+            driver.connector().clear();
+            driver.clear_cached_state();
         }
         self.cloud.clear();
         self.vfs_rt.borrow().cloud_mount.clear_cached_state();
