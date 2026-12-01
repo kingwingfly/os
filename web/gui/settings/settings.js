@@ -17,21 +17,27 @@
   let pendingSelectSrSlug = null;
   let showCreateForm = false;
 
-  // Phase B3 Cloud IAM Admin state
+  // Phase B3 / #124 GCP-Style Cloud IAM Admin state
   let cloudApiReqSeq = 0;
   const pendingCloudApi = new Map();
   let iamOrgSlug = null;
+  let iamNsSlug = '';
+  let iamSrSlug = '';
+  let iamBindFilter = 'scope';
+  let iamAuditQuery = '';
   let iamActiveTab = 'members';
   let iamLoadedOrg = null;
   let iamLoading = false;
   let iamData = {
     epoch: 1,
     members: [],
+    groups: [],
     roles: [],
     bindings: [],
     denies: [],
     tagKeys: [],
     tagValues: [],
+    tagBindings: [],
     serviceAccounts: [],
     secPolicy: { disable_sa_key_creation: false, sso_only: false },
     oidcProviders: [],
@@ -295,6 +301,242 @@
     renderIamSection(cloud, signedIn);
   }
 
+  function currentIamResourceId() {
+    if (!iamOrgSlug) return '';
+    if (iamNsSlug && iamSrSlug) return `sr:${iamOrgSlug}:${iamNsSlug}:${iamSrSlug}`;
+    if (iamNsSlug) return `ns:${iamOrgSlug}:${iamNsSlug}`;
+    return `org:${iamOrgSlug}`;
+  }
+
+  function resourceAncestors(resId) {
+    if (!resId) return [];
+    if (resId.startsWith('sr:')) {
+      const parts = resId.slice(3).split(':');
+      if (parts.length === 3) {
+        return [`org:${parts[0]}`, `ns:${parts[0]}:${parts[1]}`, resId];
+      }
+    } else if (resId.startsWith('ns:')) {
+      const parts = resId.slice(3).split(':');
+      if (parts.length === 2) {
+        return [`org:${parts[0]}`, resId];
+      }
+    }
+    return [resId];
+  }
+
+  function syncIamScopeInputs(resId, force) {
+    if (!resId) return;
+    for (const sel of ['[data-iam-exp-res]', '[data-iam-bind-res]', '[data-iam-deny-res]']) {
+      const inp = root.querySelector(sel);
+      if (inp && (force || !inp.value)) inp.value = resId;
+    }
+  }
+
+  function describePrincipal(principal) {
+    const p = String(principal || '');
+    if (p === 'allUsers') return { kindLabel: 'Public', cls: 'iam-ptype-public', shortName: 'allUsers' };
+    if (p.startsWith('serviceAccount:')) {
+      return { kindLabel: 'SA', cls: 'iam-ptype-sa', shortName: p.slice('serviceAccount:'.length) };
+    }
+    if (p.startsWith('group:')) {
+      return { kindLabel: 'Group', cls: 'iam-ptype-group', shortName: p.slice('group:'.length) };
+    }
+    if (p.startsWith('user:')) {
+      return { kindLabel: 'User', cls: 'iam-ptype-user', shortName: p.slice('user:'.length) };
+    }
+    return { kindLabel: 'Principal', cls: '', shortName: p };
+  }
+
+  function normalizePrincipalInput(ptype, raw) {
+    const trimmed = String(raw || '').trim();
+    if (ptype === 'allUsers') return 'allUsers';
+    if (!trimmed) return '';
+    if (
+      trimmed === 'allUsers' ||
+      trimmed.startsWith('user:') ||
+      trimmed.startsWith('group:') ||
+      trimmed.startsWith('serviceAccount:')
+    ) {
+      return trimmed;
+    }
+    if (ptype === 'user') return `user:${trimmed}`;
+    if (ptype === 'group') {
+      return trimmed.includes(':') ? `group:${trimmed}` : `group:${iamOrgSlug}:${trimmed}`;
+    }
+    if (ptype === 'serviceAccount') {
+      const m = trimmed.match(/^([a-z0-9-]+)@([a-z0-9-]+)\./i);
+      if (m) return `serviceAccount:${m[2]}:${m[1]}`;
+      return trimmed.includes(':')
+        ? `serviceAccount:${trimmed}`
+        : `serviceAccount:${iamOrgSlug}:${trimmed}`;
+    }
+    return trimmed;
+  }
+
+  function updateRolePreview() {
+    const roleSel = root.querySelector('[data-iam-bind-role]');
+    const preview = root.querySelector('[data-iam-bind-role-desc]');
+    if (!roleSel || !preview) return;
+    const role = iamData.roles.find(r => r.id === roleSel.value);
+    if (!role) {
+      preview.textContent = '';
+      return;
+    }
+    const permCount = Array.isArray(role.permissions) ? role.permissions.length : 0;
+    const desc = role.description ? `${role.description} ` : '';
+    preview.textContent = `${desc}(${permCount} permission${permCount === 1 ? '' : 's'})`;
+  }
+
+  function updateTagAttachValues() {
+    const keySel = root.querySelector('[data-iam-tag-bind-key]');
+    const valSel = root.querySelector('[data-iam-tag-bind-val]');
+    const btn = root.querySelector('[data-iam-tag-bind-add]');
+    if (!keySel || !valSel) return;
+    const chosenKey = keySel.value;
+    const vals = iamData.tagValues.filter(v => v.key_short_name === chosenKey);
+    const prevVal = valSel.value;
+    valSel.replaceChildren();
+    if (!vals.length) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = chosenKey ? 'No values defined for key' : 'Create a tag key/value below first';
+      valSel.append(opt);
+      valSel.disabled = true;
+      if (btn) btn.disabled = true;
+      return;
+    }
+    for (const v of vals) {
+      const opt = document.createElement('option');
+      opt.value = v.short_name;
+      opt.textContent = v.short_name;
+      if (v.short_name === prevVal) opt.selected = true;
+      valSel.append(opt);
+    }
+    valSel.disabled = false;
+    if (btn) btn.disabled = false;
+  }
+
+  function populateIamDatalists(ctx, org) {
+    const resList = root.querySelector('#iam-resources-datalist');
+    if (resList && org) {
+      resList.replaceChildren();
+      const addOpt = val => {
+        const o = document.createElement('option');
+        o.value = val;
+        resList.append(o);
+      };
+      addOpt(`org:${org.slug}`);
+      const nss = (Array.isArray(ctx?.namespaces) ? ctx.namespaces : []).filter(n => n.org_id === org.id);
+      for (const n of nss) {
+        addOpt(`ns:${org.slug}:${n.slug}`);
+        const srs = (Array.isArray(ctx?.sysroots) ? ctx.sysroots : []).filter(s => s.namespace_id === n.id);
+        for (const s of srs) addOpt(`sr:${org.slug}:${n.slug}:${s.slug}`);
+      }
+    }
+
+    const prinList = root.querySelector('#iam-principals-datalist');
+    if (prinList) {
+      prinList.replaceChildren();
+      const seen = new Set();
+      const addP = val => {
+        if (!val || seen.has(val)) return;
+        seen.add(val);
+        const o = document.createElement('option');
+        o.value = val;
+        prinList.append(o);
+      };
+      for (const m of iamData.members) addP(`user:${m.username}`);
+      for (const g of iamData.groups) addP(`group:${iamOrgSlug}:${g.slug}`);
+      for (const sa of iamData.serviceAccounts) {
+        addP(`serviceAccount:${iamOrgSlug}:${sa.slug}`);
+      }
+      addP('allUsers');
+    }
+
+    const permSet = new Set();
+    for (const r of iamData.roles) {
+      for (const p of (r.permissions || [])) permSet.add(p);
+    }
+    const perms = [...permSet].sort();
+    const permList = root.querySelector('#iam-permissions-datalist');
+    if (permList) {
+      permList.replaceChildren();
+      for (const p of perms) {
+        const o = document.createElement('option');
+        o.value = p;
+        permList.append(o);
+      }
+    }
+    const denyPermList = root.querySelector('#iam-deny-perms-datalist');
+    if (denyPermList) {
+      denyPermList.replaceChildren();
+      for (const w of ['*', 'sysroot.roots.*', 'iam.*', 'volume.*', 'registry.*', 'cluster.*', ...perms]) {
+        const o = document.createElement('option');
+        o.value = w;
+        denyPermList.append(o);
+      }
+    }
+  }
+
+  function renderExplainResult(box, r) {
+    box.hidden = false;
+    box.className = `iam-explain-box ${r.allowed ? 'allow' : 'deny'}`;
+    box.replaceChildren();
+
+    const head = el('div', 'iam-verdict-head');
+    head.append(
+      el('span', r.allowed ? 'iam-verdict-allow' : 'iam-verdict-deny', r.allowed ? 'ALLOW' : 'DENY'),
+      el('span', r.allowed ? 'badge badge-online' : 'badge badge-danger', String(r.effect || (r.allowed ? 'ALLOW' : 'DENY'))),
+      el('code', null, `${r.permission} on ${r.resource_id}`),
+    );
+    box.append(head);
+
+    if (r.reason) {
+      box.append(el('div', 'iam-row-sub', r.reason));
+    }
+
+    if (Array.isArray(r.matched_deny) && r.matched_deny.length) {
+      const sec = el('div', 'iam-verdict-section');
+      sec.append(el('div', 'iam-verdict-label', `Matched Explicit Deny (${r.matched_deny.length})`));
+      for (const d of r.matched_deny) {
+        const cond = d.condition ? ` · if ${d.condition}` : '';
+        sec.append(el('div', 'iam-row-sub', `${d.policy_name || d.policy_id} @ ${d.resource_id} (${d.denied_permission || r.permission})${cond}`));
+      }
+      box.append(sec);
+    }
+
+    if (Array.isArray(r.matched_allow) && r.matched_allow.length) {
+      const sec = el('div', 'iam-verdict-section');
+      sec.append(el('div', 'iam-verdict-label', `Matched Allow Bindings (${r.matched_allow.length})`));
+      for (const a of r.matched_allow) {
+        const cond = a.condition ? ` · if ${a.condition}` : '';
+        sec.append(el('div', 'iam-row-sub', `${a.principal} → ${a.role} @ ${a.resource_id}${cond}`));
+      }
+      box.append(sec);
+    }
+
+    if (Array.isArray(r.principals) && r.principals.length) {
+      const sec = el('div', 'iam-verdict-section');
+      sec.append(el('div', 'iam-verdict-label', 'Evaluated Principals'));
+      const chips = el('div', 'chip-row');
+      for (const p of r.principals) chips.append(el('span', 'chip', p));
+      sec.append(chips);
+      box.append(sec);
+    }
+
+    const tagEntries = r.effective_tags && typeof r.effective_tags === 'object'
+      ? Object.entries(r.effective_tags)
+      : [];
+    if (tagEntries.length) {
+      const sec = el('div', 'iam-verdict-section');
+      sec.append(el('div', 'iam-verdict-label', 'Effective Governed Tags'));
+      const chips = el('div', 'chip-row');
+      for (const [k, v] of tagEntries) chips.append(el('span', 'chip', `${k}=${v}`));
+      sec.append(chips);
+      box.append(sec);
+    }
+  }
+
   function renderIamSection(cloud, signedIn) {
     const outCard = root.querySelector('[data-iam-signed-out]');
     const adminWrap = root.querySelector('[data-iam-admin-wrap]');
@@ -309,8 +551,25 @@
     }
     outCard.hidden = true;
     adminWrap.hidden = false;
+
     const org = orgs.find(o => o.slug === iamOrgSlug) || orgs.find(o => o.slug === selectedOrgSlug) || orgs[0];
+    const orgChanged = iamOrgSlug !== org.slug;
     iamOrgSlug = org.slug;
+    if (orgChanged) {
+      iamNsSlug = '';
+      iamSrSlug = '';
+    }
+
+    const nss = (Array.isArray(ctx.namespaces) ? ctx.namespaces : []).filter(n => n.org_id === org.id);
+    const activeNs = iamNsSlug ? nss.find(n => n.slug === iamNsSlug) || null : null;
+    iamNsSlug = activeNs ? activeNs.slug : '';
+
+    const srs = activeNs
+      ? (Array.isArray(ctx.sysroots) ? ctx.sysroots : []).filter(s => s.namespace_id === activeNs.id)
+      : [];
+    const activeSr = iamSrSlug ? srs.find(s => s.slug === iamSrSlug) || null : null;
+    iamSrSlug = activeSr ? activeSr.slug : '';
+
     const orgSel = root.querySelector('[data-iam-org]');
     if (orgSel) {
       orgSel.replaceChildren();
@@ -322,16 +581,70 @@
         orgSel.append(opt);
       }
     }
-    const expRes = root.querySelector('[data-iam-exp-res]');
-    if (expRes && !expRes.value) expRes.value = `org:${iamOrgSlug}`;
-    const bindRes = root.querySelector('[data-iam-bind-res]');
-    if (bindRes && !bindRes.value) bindRes.value = `org:${iamOrgSlug}`;
+
+    const nsSel = root.querySelector('[data-iam-ns]');
+    if (nsSel) {
+      nsSel.replaceChildren();
+      const allOpt = document.createElement('option');
+      allOpt.value = '';
+      allOpt.textContent = 'All (Organization scope)';
+      allOpt.selected = !iamNsSlug;
+      nsSel.append(allOpt);
+      for (const n of nss) {
+        const opt = document.createElement('option');
+        opt.value = n.slug;
+        opt.textContent = n.slug;
+        opt.selected = n.slug === iamNsSlug;
+        nsSel.append(opt);
+      }
+    }
+
+    const srSel = root.querySelector('[data-iam-sr]');
+    if (srSel) {
+      srSel.replaceChildren();
+      const allOpt = document.createElement('option');
+      allOpt.value = '';
+      allOpt.textContent = activeNs ? 'All (Namespace scope)' : 'Select a Namespace first';
+      allOpt.selected = !iamSrSlug;
+      srSel.append(allOpt);
+      for (const s of srs) {
+        const opt = document.createElement('option');
+        opt.value = s.slug;
+        opt.textContent = `${s.slug} [${s.backing}]`;
+        opt.selected = s.slug === iamSrSlug;
+        srSel.append(opt);
+      }
+      srSel.disabled = !activeNs || !srs.length;
+    }
+
+    const scopeId = currentIamResourceId();
+    const crumb = root.querySelector('[data-iam-breadcrumb]');
+    if (crumb) {
+      crumb.replaceChildren();
+      crumb.append(el('span', 'iam-crumb-seg', `Org: ${org.slug}`));
+      if (activeNs) {
+        crumb.append(el('span', 'iam-crumb-sep', '›'), el('span', 'iam-crumb-seg', `Namespace: ${activeNs.slug}`));
+      }
+      if (activeSr) {
+        crumb.append(el('span', 'iam-crumb-sep', '›'), el('span', 'iam-crumb-seg', `Sysroot: ${activeSr.slug}`));
+      }
+    }
+    const scopeCode = root.querySelector('[data-iam-scope-id]');
+    if (scopeCode) scopeCode.textContent = scopeId;
+    const tagScopeLbl = root.querySelector('[data-iam-tag-scope-label]');
+    if (tagScopeLbl) tagScopeLbl.textContent = scopeId;
+
+    syncIamScopeInputs(scopeId, orgChanged);
+    populateIamDatalists(ctx, org);
 
     for (const pill of root.querySelectorAll('[data-iam-tab]')) {
       pill.classList.toggle('active', pill.dataset.iamTab === iamActiveTab);
     }
     for (const panel of root.querySelectorAll('[data-iam-panel]')) {
       panel.hidden = panel.dataset.iamPanel !== iamActiveTab;
+    }
+    for (const fbtn of root.querySelectorAll('[data-iam-bind-filter]')) {
+      fbtn.classList.toggle('active', fbtn.dataset.iamBindFilter === iamBindFilter);
     }
 
     if (state?.section === 'iam' && iamLoadedOrg !== iamOrgSlug && !iamLoading) {
@@ -344,12 +657,14 @@
     if (!orgSlug) return;
     iamLoading = true;
     try {
-      const [mR, rR, bR, dR, tR, saR, spR, oidcR, audR] = await Promise.all([
+      const [mR, gR, rR, bR, dR, tR, tbR, saR, spR, oidcR, audR] = await Promise.all([
         cloudApiCall('GET', `/api/cloud/orgs/${orgSlug}/members`),
+        cloudApiCall('GET', `/api/cloud/orgs/${orgSlug}/groups`),
         cloudApiCall('GET', `/api/cloud/orgs/${orgSlug}/iam/roles`),
         cloudApiCall('GET', `/api/cloud/orgs/${orgSlug}/iam/bindings`),
         cloudApiCall('GET', `/api/cloud/orgs/${orgSlug}/iam/deny`),
         cloudApiCall('GET', `/api/cloud/orgs/${orgSlug}/tags/keys`),
+        cloudApiCall('GET', `/api/cloud/orgs/${orgSlug}/tags/bindings`),
         cloudApiCall('GET', `/api/cloud/orgs/${orgSlug}/service-accounts`),
         cloudApiCall('GET', `/api/cloud/orgs/${orgSlug}/security-policy`),
         cloudApiCall('GET', `/api/cloud/orgs/${orgSlug}/oidc/providers`),
@@ -359,16 +674,21 @@
       iamData = {
         epoch: bR.body?.policy_epoch || rR.body?.policy_epoch || 1,
         members: Array.isArray(mR.body?.members) ? mR.body.members : [],
+        groups: Array.isArray(gR.body?.groups) ? gR.body.groups : [],
         roles: Array.isArray(rR.body?.roles) ? rR.body.roles : [],
         bindings: Array.isArray(bR.body?.bindings) ? bR.body.bindings : [],
         denies: Array.isArray(dR.body?.policies) ? dR.body.policies : [],
         tagKeys: Array.isArray(tR.body?.keys) ? tR.body.keys : [],
         tagValues: Array.isArray(tR.body?.values) ? tR.body.values : [],
+        tagBindings: Array.isArray(tbR.body?.bindings) ? tbR.body.bindings : [],
         serviceAccounts: Array.isArray(saR.body?.service_accounts) ? saR.body.service_accounts : [],
         secPolicy: spR.body?.security_policy || { disable_sa_key_creation: false, sso_only: false },
         oidcProviders: Array.isArray(oidcR.body?.providers) ? oidcR.body.providers : [],
         auditEvents: Array.isArray(audR.body?.events) ? audR.body.events : [],
       };
+      const ctx = state?.cloud?.context;
+      const org = Array.isArray(ctx?.orgs) ? ctx.orgs.find(o => o.slug === orgSlug) : null;
+      populateIamDatalists(ctx, org);
       renderIamData();
     } catch (err) {
       showToast('error', err?.message || 'Failed loading Cloud IAM data');
@@ -378,8 +698,21 @@
   }
 
   function renderIamData() {
+    const scopeId = currentIamResourceId();
+    const ancestors = new Set(resourceAncestors(scopeId));
+    const roleMap = new Map(iamData.roles.map(r => [r.id, r]));
+
     const epochBadge = root.querySelector('[data-iam-epoch-badge]');
     if (epochBadge) epochBadge.textContent = `Epoch ${iamData.epoch || 1}`;
+
+    const setStat = (sel, val) => {
+      const node = root.querySelector(sel);
+      if (node) node.textContent = String(val);
+    };
+    setStat('[data-iam-stat-members]', iamData.members.length);
+    setStat('[data-iam-stat-bindings]', iamData.bindings.length);
+    setStat('[data-iam-stat-denies]', iamData.denies.length);
+    setStat('[data-iam-stat-sas]', iamData.serviceAccounts.length);
 
     const memList = root.querySelector('[data-iam-members-list]');
     if (memList) {
@@ -387,15 +720,57 @@
       if (!iamData.members.length) {
         memList.append(el('div', 'iam-empty', 'No organization members.'));
       } else {
+        const roleLabels = {
+          owner: 'Owner · Full Control',
+          admin: 'Admin · Org Admin',
+          member: 'Member · Sysroot Writer',
+          viewer: 'Viewer · Read-Only',
+        };
         for (const m of iamData.members) {
           const row = el('div', 'iam-row');
           const main = el('div', 'iam-row-main');
-          main.append(el('strong', null, m.username));
-          main.append(el('span', 'iam-row-sub', `uid=${m.uid}`));
+          const title = el('div', 'iam-row-title');
+          title.append(
+            el('span', 'iam-avatar', (m.username || '?')[0].toUpperCase()),
+            el('strong', null, m.username),
+          );
+          main.append(title);
+          main.append(el('span', 'iam-row-sub', `Cloud POSIX uid=${m.uid} · Baseline: ${roleLabels[m.role] || m.role}`));
           const acts = el('div', 'iam-row-actions');
-          acts.append(el('span', 'badge', m.role));
+          const badgeCls = m.role === 'owner' || m.role === 'admin' ? 'badge badge-accent' : 'badge';
+          acts.append(el('span', badgeCls, m.role));
           row.append(main, acts);
           memList.append(row);
+        }
+      }
+    }
+
+    const rolesCount = root.querySelector('[data-iam-roles-count]');
+    if (rolesCount) rolesCount.textContent = `${iamData.roles.length} role${iamData.roles.length === 1 ? '' : 's'}`;
+    const roleCat = root.querySelector('[data-iam-roles-catalog]');
+    if (roleCat) {
+      roleCat.replaceChildren();
+      if (!iamData.roles.length) {
+        roleCat.append(el('div', 'iam-empty', 'No roles loaded yet.'));
+      } else {
+        for (const r of iamData.roles) {
+          const row = el('div', 'iam-row');
+          const main = el('div', 'iam-row-main');
+          const title = el('div', 'iam-row-title');
+          title.append(
+            el('strong', null, r.title || r.id),
+            el('code', null, r.id),
+            el('span', 'badge', r.predefined ? 'Predefined' : 'Custom'),
+          );
+          main.append(title);
+          if (r.description) main.append(el('span', 'iam-row-sub', r.description));
+          const perms = Array.isArray(r.permissions) ? r.permissions : [];
+          const chips = el('div', 'chip-row iam-perm-chips');
+          for (const p of perms.slice(0, 8)) chips.append(el('span', 'chip', p));
+          if (perms.length > 8) chips.append(el('span', 'chip', `+${perms.length - 8} more`));
+          main.append(chips);
+          row.append(main);
+          roleCat.append(row);
         }
       }
     }
@@ -407,27 +782,57 @@
       for (const r of iamData.roles) {
         const opt = document.createElement('option');
         opt.value = r.id;
-        opt.textContent = r.id;
+        const n = Array.isArray(r.permissions) ? r.permissions.length : 0;
+        opt.textContent = r.title ? `${r.title} — ${r.id} (${n} perms)` : `${r.id} (${n} perms)`;
         if (r.id === prev) opt.selected = true;
         roleSel.append(opt);
       }
+      updateRolePreview();
     }
 
     const bindList = root.querySelector('[data-iam-bindings-list]');
     if (bindList) {
       bindList.replaceChildren();
-      if (!iamData.bindings.length) {
-        bindList.append(el('div', 'iam-empty', 'No IAM bindings.'));
+      const visibleBindings = iamBindFilter === 'scope' && scopeId
+        ? iamData.bindings.filter(b => ancestors.has(b.resource_id))
+        : iamData.bindings;
+      if (!visibleBindings.length) {
+        bindList.append(el('div', 'iam-empty', iamBindFilter === 'scope'
+          ? `No IAM bindings apply to ${scopeId}.`
+          : 'No IAM bindings in this organization.'));
       } else {
-        for (const b of iamData.bindings) {
+        for (const b of visibleBindings) {
           const row = el('div', 'iam-row');
           const main = el('div', 'iam-row-main');
-          main.append(el('strong', null, `${b.principal} → ${b.role}`));
-          const condTxt = b.condition?.expression ? ` · if ${b.condition.expression}` : '';
-          main.append(el('span', 'iam-row-sub', `${b.resource_id}${b.synthetic ? ' (membership)' : ''}${condTxt}`));
+          const info = describePrincipal(b.principal);
+          const roleDesc = roleMap.get(b.role);
+          const title = el('div', 'iam-row-title');
+          title.append(
+            el('span', `iam-ptype ${info.cls}`, info.kindLabel),
+            el('strong', null, info.shortName),
+            el('span', 'iam-row-sub', '→'),
+            el('strong', null, roleDesc?.title || b.role),
+            el('code', null, b.role),
+          );
+          main.append(title);
+
+          const meta = el('div', 'chip-row');
+          meta.append(el('span', 'chip', `scope: ${b.resource_id}`));
+          if (b.synthetic) {
+            meta.append(el('span', 'chip', 'Org membership'));
+          } else if (b.resource_id !== scopeId && ancestors.has(b.resource_id)) {
+            meta.append(el('span', 'chip', 'Inherited'));
+          } else if (b.resource_id === scopeId) {
+            meta.append(el('span', 'chip', 'Direct'));
+          }
+          if (b.condition?.expression) {
+            meta.append(el('span', 'chip', `if: ${b.condition.expression}`));
+          }
+          main.append(meta);
+
           const acts = el('div', 'iam-row-actions');
           if (!b.synthetic) {
-            const del = el('button', 'btn-secondary', 'Remove');
+            const del = el('button', 'btn-secondary', 'Revoke');
             del.type = 'button';
             del.dataset.iamUnbindId = b.id;
             acts.append(del);
@@ -442,13 +847,28 @@
     if (denyList) {
       denyList.replaceChildren();
       if (!iamData.denies.length) {
-        denyList.append(el('div', 'iam-empty', 'No Explicit Deny policies.'));
+        denyList.append(el('div', 'iam-empty', 'No Explicit Deny guardrails configured.'));
       } else {
         for (const p of iamData.denies) {
           const row = el('div', 'iam-row');
           const main = el('div', 'iam-row-main');
-          main.append(el('strong', null, p.display_name || p.id));
-          main.append(el('span', 'iam-row-sub', `${p.resource_id} · ${(p.rules || []).length} rule(s)`));
+          const title = el('div', 'iam-row-title');
+          title.append(
+            el('span', 'badge badge-danger', 'DENY'),
+            el('strong', null, p.display_name || p.id),
+            el('code', null, p.resource_id),
+          );
+          main.append(title);
+          const rules = Array.isArray(p.rules) ? p.rules : [];
+          for (const rule of rules) {
+            const dp = (rule.denied_principals || []).join(', ');
+            const perms = (rule.denied_permissions || []).join(', ');
+            const exc = (rule.exception_principals || []).length
+              ? ` · except ${rule.exception_principals.join(', ')}`
+              : '';
+            const cond = rule.condition?.expression ? ` · if ${rule.condition.expression}` : '';
+            main.append(el('span', 'iam-row-sub', `Blocks [${perms}] for [${dp}]${exc}${cond}`));
+          }
           const acts = el('div', 'iam-row-actions');
           const del = el('button', 'btn-secondary', 'Delete');
           del.type = 'button';
@@ -456,6 +876,69 @@
           acts.append(del);
           row.append(main, acts);
           denyList.append(row);
+        }
+      }
+    }
+
+    const tagBindKeySel = root.querySelector('[data-iam-tag-bind-key]');
+    if (tagBindKeySel) {
+      const prevKey = tagBindKeySel.value;
+      tagBindKeySel.replaceChildren();
+      if (!iamData.tagKeys.length) {
+        const opt = document.createElement('option');
+        opt.value = '';
+        opt.textContent = 'No tag keys yet';
+        tagBindKeySel.append(opt);
+        tagBindKeySel.disabled = true;
+      } else {
+        for (const k of iamData.tagKeys) {
+          const opt = document.createElement('option');
+          opt.value = k.short_name;
+          opt.textContent = k.short_name;
+          if (k.short_name === prevKey) opt.selected = true;
+          tagBindKeySel.append(opt);
+        }
+        tagBindKeySel.disabled = false;
+      }
+      updateTagAttachValues();
+    }
+
+    const tagAttachedList = root.querySelector('[data-iam-tag-attached-list]');
+    if (tagAttachedList) {
+      tagAttachedList.replaceChildren();
+      const effectiveByKey = new Map();
+      const order = resourceAncestors(scopeId);
+      for (const anc of order) {
+        for (const tb of iamData.tagBindings) {
+          if (tb.resource_id === anc) {
+            effectiveByKey.set(tb.key_short_name, tb);
+          }
+        }
+      }
+      const attached = [...effectiveByKey.values()];
+      if (!attached.length) {
+        tagAttachedList.append(el('div', 'iam-empty', `No governed tags attached to or inherited by ${scopeId}.`));
+      } else {
+        for (const tb of attached) {
+          const row = el('div', 'iam-row');
+          const main = el('div', 'iam-row-main');
+          const isDirect = tb.resource_id === scopeId;
+          const title = el('div', 'iam-row-title');
+          title.append(
+            el('code', null, `${tb.key_short_name}=${tb.value_short_name}`),
+            el('span', isDirect ? 'badge badge-accent' : 'badge', isDirect ? 'Direct' : `Inherited from ${tb.resource_id}`),
+          );
+          main.append(title);
+          const acts = el('div', 'iam-row-actions');
+          if (isDirect) {
+            const det = el('button', 'btn-secondary', 'Detach');
+            det.type = 'button';
+            det.dataset.iamTagUnbindKey = tb.key_short_name;
+            det.dataset.iamTagUnbindRes = tb.resource_id;
+            acts.append(det);
+          }
+          row.append(main, acts);
+          tagAttachedList.append(row);
         }
       }
     }
@@ -473,7 +956,13 @@
           const row = el('div', 'iam-row');
           const main = el('div', 'iam-row-main');
           main.append(el('strong', null, k.short_name));
-          main.append(el('span', 'iam-row-sub', vals.length ? `Values: ${vals.join(', ')}` : 'No values yet'));
+          if (vals.length) {
+            const chips = el('div', 'chip-row');
+            for (const v of vals) chips.append(el('span', 'chip', `${k.short_name}=${v}`));
+            main.append(chips);
+          } else {
+            main.append(el('span', 'iam-row-sub', 'No allowed values yet'));
+          }
           row.append(main);
           tagsList.append(row);
         }
@@ -489,7 +978,13 @@
         for (const sa of iamData.serviceAccounts) {
           const row = el('div', 'iam-row');
           const main = el('div', 'iam-row-main');
-          main.append(el('strong', null, `${sa.slug} (${sa.disabled ? 'disabled' : 'active'})`));
+          const title = el('div', 'iam-row-title');
+          title.append(
+            el('span', 'iam-ptype iam-ptype-sa', 'SA'),
+            el('strong', null, `${sa.slug} (${sa.disabled ? 'disabled' : 'active'})`),
+            el('span', sa.disabled ? 'badge badge-danger' : 'badge badge-online', sa.disabled ? 'Disabled' : 'Active'),
+          );
+          main.append(title);
           main.append(el('span', 'iam-row-sub', `${sa.email} · posix_uid=${sa.posix_uid}`));
           const acts = el('div', 'iam-row-actions');
           const tokBtn = el('button', 'btn-secondary', 'Mint Token');
@@ -522,7 +1017,7 @@
           const main = el('div', 'iam-row-main');
           main.append(el('strong', null, `${p.display_name || p.slug} (${p.slug})`));
           main.append(el('span', 'iam-row-sub', `${p.issuer}${p.verified_domain ? ` · domain=${p.verified_domain}` : ''}`));
-          row.append(main, el('span', 'badge', p.enabled ? 'enabled' : 'disabled'));
+          row.append(main, el('span', p.enabled ? 'badge badge-online' : 'badge', p.enabled ? 'enabled' : 'disabled'));
           oidcList.append(row);
         }
       }
@@ -531,15 +1026,29 @@
     const auditList = root.querySelector('[data-iam-audit-list]');
     if (auditList) {
       auditList.replaceChildren();
-      if (!iamData.auditEvents.length) {
-        auditList.append(el('div', 'iam-empty', 'No audit events recorded yet.'));
+      const q = iamAuditQuery.trim().toLowerCase();
+      const events = q
+        ? iamData.auditEvents.filter(ev =>
+            `${ev.action || ''} ${ev.actor_principal || ''} ${ev.resource_id || ''} ${ev.detail || ''} ${ev.decision || ''}`
+              .toLowerCase()
+              .includes(q))
+        : iamData.auditEvents;
+      if (!events.length) {
+        auditList.append(el('div', 'iam-empty', q ? 'No audit events match this filter.' : 'No audit events recorded yet.'));
       } else {
-        for (const ev of iamData.auditEvents) {
+        for (const ev of events) {
           const row = el('div', 'iam-row');
           const main = el('div', 'iam-row-main');
-          main.append(el('strong', null, `#${ev.seq} ${ev.action}`));
+          const title = el('div', 'iam-row-title');
+          title.append(
+            el('span', 'badge', `#${ev.seq}`),
+            el('strong', null, ev.action),
+          );
+          main.append(title);
           main.append(el('span', 'iam-row-sub', `${ev.actor_principal} → ${ev.resource_id}${ev.detail ? ` · ${ev.detail}` : ''}`));
-          row.append(main, el('span', 'badge', ev.decision));
+          const dec = String(ev.decision || '').toLowerCase();
+          const decCls = dec === 'allow' ? 'badge badge-online' : (dec === 'deny' ? 'badge badge-danger' : 'badge');
+          row.append(main, el('span', decCls, ev.decision));
           auditList.append(row);
         }
       }
@@ -886,12 +1395,43 @@
       if (wrap) wrap.hidden = e.target.value !== 'oci';
     } else if (e.target.matches('[data-iam-org]')) {
       iamOrgSlug = e.target.value;
+      iamNsSlug = '';
+      iamSrSlug = '';
       iamLoadedOrg = null;
-      const expRes = root.querySelector('[data-iam-exp-res]');
-      if (expRes) expRes.value = `org:${iamOrgSlug}`;
-      const bindRes = root.querySelector('[data-iam-bind-res]');
-      if (bindRes) bindRes.value = `org:${iamOrgSlug}`;
+      syncIamScopeInputs(currentIamResourceId(), true);
+      renderIamSection(state?.cloud || {}, Boolean(state?.cloud?.signed_in));
       loadIamOrgData(iamOrgSlug);
+    } else if (e.target.matches('[data-iam-ns]')) {
+      iamNsSlug = e.target.value;
+      iamSrSlug = '';
+      syncIamScopeInputs(currentIamResourceId(), true);
+      renderIamSection(state?.cloud || {}, Boolean(state?.cloud?.signed_in));
+    } else if (e.target.matches('[data-iam-sr]')) {
+      iamSrSlug = e.target.value;
+      syncIamScopeInputs(currentIamResourceId(), true);
+      renderIamSection(state?.cloud || {}, Boolean(state?.cloud?.signed_in));
+    } else if (e.target.matches('[data-iam-bind-role]')) {
+      updateRolePreview();
+    } else if (e.target.matches('[data-iam-bind-ptype]')) {
+      const inp = root.querySelector('[data-iam-bind-principal]');
+      if (inp) {
+        if (e.target.value === 'allUsers') {
+          inp.value = 'allUsers';
+          inp.disabled = true;
+        } else {
+          if (inp.value === 'allUsers') inp.value = '';
+          inp.disabled = false;
+        }
+      }
+    } else if (e.target.matches('[data-iam-tag-bind-key]')) {
+      updateTagAttachValues();
+    }
+  });
+
+  root.addEventListener('input', e => {
+    if (e.target.matches('[data-iam-audit-filter]')) {
+      iamAuditQuery = e.target.value;
+      renderIamData();
     }
   });
 
@@ -900,7 +1440,7 @@
     if (!(e.target instanceof HTMLInputElement)) return;
     const inline = e.target.closest('.iam-inline-form, .sysroot-create-form');
     if (!inline) return;
-    const btn = inline.querySelector('button.btn-primary, button.btn-secondary');
+    const btn = inline.querySelector('button.btn-primary, button.btn-danger, button.btn-secondary');
     if (btn && !btn.disabled) {
       e.preventDefault();
       btn.click();
@@ -912,6 +1452,32 @@
     if (tabBtn) {
       iamActiveTab = tabBtn.dataset.iamTab;
       renderIamSection(state?.cloud || {}, Boolean(state?.cloud?.signed_in));
+      return;
+    }
+    const filterBtn = e.target.closest('[data-iam-bind-filter]');
+    if (filterBtn) {
+      iamBindFilter = filterBtn.dataset.iamBindFilter || 'scope';
+      renderIamSection(state?.cloud || {}, Boolean(state?.cloud?.signed_in));
+      return;
+    }
+    if (e.target.closest('[data-iam-copy-scope]')) {
+      const id = currentIamResourceId();
+      if (id) {
+        send({ t: 'copy_text', text: id });
+        showToast('notice', `Copied ${id}`);
+      }
+      return;
+    }
+    const expPreset = e.target.closest('[data-iam-exp-preset]');
+    if (expPreset) {
+      const permInp = root.querySelector('[data-iam-exp-perm]');
+      if (permInp) permInp.value = expPreset.dataset.iamExpPreset || '';
+      return;
+    }
+    const condPreset = e.target.closest('[data-iam-cond-preset]');
+    if (condPreset) {
+      const condInp = root.querySelector('[data-iam-bind-cond]');
+      if (condInp) condInp.value = condPreset.dataset.iamCondPreset || '';
       return;
     }
     if (e.target.closest('[data-iam-go-accounts]')) {
@@ -936,7 +1502,7 @@
       return;
     }
     if (e.target.closest('[data-iam-exp-run]')) {
-      const resource_id = root.querySelector('[data-iam-exp-res]')?.value?.trim();
+      const resource_id = root.querySelector('[data-iam-exp-res]')?.value?.trim() || currentIamResourceId();
       const permission = root.querySelector('[data-iam-exp-perm]')?.value?.trim();
       const principal = root.querySelector('[data-iam-exp-principal]')?.value?.trim() || null;
       if (!resource_id || !permission || !iamOrgSlug) return;
@@ -945,18 +1511,17 @@
       });
       const box = root.querySelector('[data-iam-explain-result]');
       if (resp.status === 200 && box) {
-        const r = resp.body;
-        box.hidden = false;
-        box.className = `iam-explain-box ${r.allowed ? 'allow' : 'deny'}`;
-        box.textContent = `${r.allowed ? 'ALLOW' : 'DENY'} (${r.effect}) — ${r.reason}`;
+        renderExplainResult(box, resp.body);
       } else {
         showToast('error', resp.body?.error || `HTTP ${resp.status}`);
       }
       return;
     }
     if (e.target.closest('[data-iam-bind-add]')) {
-      const resource_id = root.querySelector('[data-iam-bind-res]')?.value?.trim();
-      const principal = root.querySelector('[data-iam-bind-principal]')?.value?.trim();
+      const resource_id = root.querySelector('[data-iam-bind-res]')?.value?.trim() || currentIamResourceId();
+      const ptype = root.querySelector('[data-iam-bind-ptype]')?.value || 'user';
+      const rawPrincipal = root.querySelector('[data-iam-bind-principal]')?.value?.trim();
+      const principal = normalizePrincipalInput(ptype, rawPrincipal);
       const role = root.querySelector('[data-iam-bind-role]')?.value;
       const condExpr = root.querySelector('[data-iam-bind-cond]')?.value?.trim();
       if (!resource_id || !principal || !role || !iamOrgSlug) return;
@@ -965,7 +1530,7 @@
         resource_id, principal, role, condition,
       });
       if (resp.status >= 200 && resp.status < 300) {
-        showToast('notice', `Bound ${principal} → ${role}`);
+        showToast('notice', `Granted ${role} to ${principal} on ${resource_id}`);
         loadIamOrgData(iamOrgSlug);
       } else {
         showToast('error', resp.body?.error || `HTTP ${resp.status}`);
@@ -976,7 +1541,35 @@
     if (unbindBtn && iamOrgSlug) {
       const resp = await cloudApiCall('DELETE', `/api/cloud/orgs/${iamOrgSlug}/iam/bindings/${unbindBtn.dataset.iamUnbindId}`);
       if (resp.status >= 200 && resp.status < 300) {
-        showToast('notice', 'Removed IAM binding');
+        showToast('notice', 'Revoked IAM binding');
+        loadIamOrgData(iamOrgSlug);
+      } else {
+        showToast('error', resp.body?.error || `HTTP ${resp.status}`);
+      }
+      return;
+    }
+    if (e.target.closest('[data-iam-deny-add]')) {
+      const display_name = root.querySelector('[data-iam-deny-name]')?.value?.trim() || 'deny-guardrail';
+      const resource_id = root.querySelector('[data-iam-deny-res]')?.value?.trim() || currentIamResourceId();
+      const rawDenied = root.querySelector('[data-iam-deny-principal]')?.value?.trim();
+      const rawPerm = root.querySelector('[data-iam-deny-perm]')?.value?.trim();
+      const rawExcept = root.querySelector('[data-iam-deny-except]')?.value?.trim();
+      if (!resource_id || !rawDenied || !rawPerm || !iamOrgSlug) return;
+      const splitList = s => s.split(/[,\s]+/).map(x => x.trim()).filter(Boolean);
+      const resp = await cloudApiCall('POST', `/api/cloud/orgs/${iamOrgSlug}/iam/deny`, {
+        resource_id,
+        display_name,
+        rules: [{
+          denied_principals: splitList(rawDenied),
+          exception_principals: rawExcept ? splitList(rawExcept) : [],
+          denied_permissions: splitList(rawPerm),
+          condition: null,
+        }],
+      });
+      if (resp.status >= 200 && resp.status < 300) {
+        showToast('notice', `Created Explicit Deny policy "${display_name}"`);
+        const nameInp = root.querySelector('[data-iam-deny-name]');
+        if (nameInp) nameInp.value = '';
         loadIamOrgData(iamOrgSlug);
       } else {
         showToast('error', resp.body?.error || `HTTP ${resp.status}`);
@@ -988,6 +1581,38 @@
       const resp = await cloudApiCall('DELETE', `/api/cloud/orgs/${iamOrgSlug}/iam/deny/${denyDel.dataset.iamDenyDel}`);
       if (resp.status >= 200 && resp.status < 300) {
         showToast('notice', 'Deleted Deny policy');
+        loadIamOrgData(iamOrgSlug);
+      } else {
+        showToast('error', resp.body?.error || `HTTP ${resp.status}`);
+      }
+      return;
+    }
+    if (e.target.closest('[data-iam-tag-bind-add]')) {
+      const resource_id = currentIamResourceId();
+      const key = root.querySelector('[data-iam-tag-bind-key]')?.value?.trim();
+      const value = root.querySelector('[data-iam-tag-bind-val]')?.value?.trim();
+      if (!resource_id || !key || !value || !iamOrgSlug) return;
+      const resp = await cloudApiCall('POST', `/api/cloud/orgs/${iamOrgSlug}/tags/bindings`, {
+        resource_id, key, value,
+      });
+      if (resp.status >= 200 && resp.status < 300) {
+        showToast('notice', `Attached ${key}=${value} to ${resource_id}`);
+        loadIamOrgData(iamOrgSlug);
+      } else {
+        showToast('error', resp.body?.error || `HTTP ${resp.status}`);
+      }
+      return;
+    }
+    const tagUnbind = e.target.closest('[data-iam-tag-unbind-key]');
+    if (tagUnbind && iamOrgSlug) {
+      const key = tagUnbind.dataset.iamTagUnbindKey;
+      const resource = tagUnbind.dataset.iamTagUnbindRes || currentIamResourceId();
+      const resp = await cloudApiCall(
+        'DELETE',
+        `/api/cloud/orgs/${iamOrgSlug}/tags/bindings?resource=${encodeURIComponent(resource)}&key=${encodeURIComponent(key)}`,
+      );
+      if (resp.status >= 200 && resp.status < 300) {
+        showToast('notice', `Detached tag ${key} from ${resource}`);
         loadIamOrgData(iamOrgSlug);
       } else {
         showToast('error', resp.body?.error || `HTTP ${resp.status}`);

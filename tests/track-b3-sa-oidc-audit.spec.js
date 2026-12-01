@@ -451,8 +451,82 @@ test('B3-03: iamctl Phase B3 CLI and Settings Cloud IAM Admin UI (Members, Expla
   await frame.locator(`[data-iam-sa-toggle="${guiSaSlug}"]`).click();
   await expect(frame.locator('[data-iam-sa-list]')).toContainText(`${guiSaSlug} (disabled)`, { timeout: 10_000 });
 
-  // Verify live immutable Audit Log renders in `Audit Log` tab!
+  // Verify live immutable Audit Log renders in `Audit Log` tab and supports live filtering!
   await frame.locator('[data-iam-tab="audit"]').click();
   await expect(frame.locator('[data-iam-audit-list]')).toContainText('sa.token.impersonate_actAs', { timeout: 10_000 });
   await expect(frame.locator('[data-iam-audit-list]')).toContainText('sa.disable', { timeout: 10_000 });
+  await frame.locator('[data-iam-audit-filter]').fill('sa.disable');
+  await expect(frame.locator('[data-iam-audit-list]')).toContainText('sa.disable');
+  await expect(frame.locator('[data-iam-audit-list]')).not.toContainText('sa.token.impersonate_actAs');
+  await frame.locator('[data-iam-audit-filter]').fill('');
+
+  // Verify GCP-style Resource Scope Picker, Role Catalog, Guided Grant Access, Tag Attachment, and Explicit Deny UI (#124).
+  await frame.locator('[data-iam-tab="members"]').click();
+  await expect(frame.locator('[data-iam-kpi-grid]')).toContainText('Org Members');
+  await frame.locator('.iam-catalog-summary').click();
+  await expect(frame.locator('[data-iam-roles-catalog]')).toContainText('roles/sysroot.writer');
+
+  // Switch Resource Scope Picker from Organization -> Namespace -> Sysroot and verify live sync.
+  const nsOptions = await frame.locator('[data-iam-ns] option').evaluateAll(opts => opts.map(o => o.value).filter(Boolean));
+  expect(nsOptions.length).toBeGreaterThan(0);
+  const pickedNs = nsOptions[0];
+  await frame.locator('[data-iam-ns]').selectOption(pickedNs);
+  await expect(frame.locator('[data-iam-scope-id]')).toHaveText(`ns:default:${pickedNs}`);
+  await expect(frame.locator('[data-iam-exp-res]')).toHaveValue(`ns:default:${pickedNs}`);
+  await expect(frame.locator('[data-iam-bind-res]')).toHaveValue(`ns:default:${pickedNs}`);
+  await expect(frame.locator('[data-iam-deny-res]')).toHaveValue(`ns:default:${pickedNs}`);
+
+  await frame.locator('[data-iam-tab="policies"]').click();
+
+  // Guided Grant Access: select Service Account principal type + SA slug + role -> bind & revoke.
+  await frame.locator('[data-iam-bind-ptype]').selectOption('serviceAccount');
+  await frame.locator('[data-iam-bind-principal]').fill(cliSaSlug);
+  await frame.locator('[data-iam-bind-role]').selectOption('roles/sysroot.reader');
+  await expect(frame.locator('[data-iam-bind-role-desc]')).not.toBeEmpty();
+  await frame.locator('[data-iam-bind-add]').click();
+  await expect(frame.locator('[data-iam-bindings-list]')).toContainText(`default:${cliSaSlug}`, { timeout: 10_000 });
+  const revokeBtn = frame.locator('[data-iam-bindings-list] .iam-row', { hasText: `default:${cliSaSlug}` }).locator('[data-iam-unbind-id]');
+  await revokeBtn.click();
+  await expect(frame.locator('[data-iam-bindings-list]')).not.toContainText(`default:${cliSaSlug}`, { timeout: 10_000 });
+
+  // Governed Tags: create key/value, attach to current namespace scope, verify in Policy Troubleshooter, then detach.
+  const tagKey = `env${suffix.slice(0, 4)}`;
+  const tagVal = 'staging';
+  await frame.locator('[data-iam-tag-key]').fill(tagKey);
+  await frame.locator('[data-iam-tag-val]').fill(tagVal);
+  await frame.locator('[data-iam-tag-create]').click();
+  await expect(frame.locator('[data-iam-tags-list]')).toContainText(`${tagKey}=${tagVal}`, { timeout: 10_000 });
+  await frame.locator('[data-iam-tag-bind-key]').selectOption(tagKey);
+  await frame.locator('[data-iam-tag-bind-val]').selectOption(tagVal);
+  await frame.locator('[data-iam-tag-bind-add]').click();
+  await expect(frame.locator('[data-iam-tag-attached-list]')).toContainText(`${tagKey}=${tagVal}`, { timeout: 10_000 });
+
+  await frame.locator('[data-iam-exp-perm]').fill('sysroot.roots.mount_rw');
+  await frame.locator('[data-iam-exp-run]').click();
+  await expect(frame.locator('[data-iam-explain-result]')).toContainText('ALLOW', { timeout: 10_000 });
+  await expect(frame.locator('[data-iam-explain-result]')).toContainText(`${tagKey}=${tagVal}`);
+
+  const detachBtn = frame.locator('[data-iam-tag-attached-list] .iam-row', { hasText: `${tagKey}=${tagVal}` }).locator('[data-iam-tag-unbind-key]');
+  await detachBtn.click();
+  await expect(frame.locator('[data-iam-tag-attached-list]')).not.toContainText(`${tagKey}=${tagVal}`, { timeout: 10_000 });
+
+  // Explicit Deny Guardrail: create deny rule for sysroot.roots.delete on namespace -> verify DENY in Troubleshooter -> delete -> verify ALLOW restored!
+  const denyName = `guard-${suffix}`;
+  await frame.locator('[data-iam-deny-name]').fill(denyName);
+  await frame.locator('[data-iam-deny-principal]').fill('allUsers');
+  await frame.locator('[data-iam-deny-perm]').fill('sysroot.roots.delete');
+  await frame.locator('[data-iam-deny-add]').click();
+  await expect(frame.locator('[data-iam-deny-list]')).toContainText(denyName, { timeout: 10_000 });
+
+  await frame.locator('[data-iam-exp-preset="sysroot.roots.delete"]').click();
+  await frame.locator('[data-iam-exp-run]').click();
+  await expect(frame.locator('[data-iam-explain-result]')).toContainText('DENY', { timeout: 10_000 });
+  await expect(frame.locator('[data-iam-explain-result]')).toContainText(denyName);
+
+  const delDenyBtn = frame.locator('[data-iam-deny-list] .iam-row', { hasText: denyName }).locator('[data-iam-deny-del]');
+  await delDenyBtn.click();
+  await expect(frame.locator('[data-iam-deny-list]')).not.toContainText(denyName, { timeout: 10_000 });
+
+  await frame.locator('[data-iam-exp-run]').click();
+  await expect(frame.locator('[data-iam-explain-result]')).toContainText('ALLOW', { timeout: 10_000 });
 });

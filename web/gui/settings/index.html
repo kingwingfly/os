@@ -207,6 +207,7 @@
       <div class="pane-head">
         <div>
           <h1>Cloud IAM &amp; Governance</h1>
+          <p class="pane-sub">Manage who has what access across Organizations, Namespaces, and Sysroots.</p>
         </div>
         <button type="button" class="btn-secondary" data-iam-refresh>Refresh</button>
       </div>
@@ -224,41 +225,95 @@
       </article>
 
       <div data-iam-admin-wrap hidden>
+        <datalist id="iam-resources-datalist"></datalist>
+        <datalist id="iam-principals-datalist"></datalist>
+        <datalist id="iam-permissions-datalist"></datalist>
+        <datalist id="iam-deny-perms-datalist"></datalist>
+
         <article class="card iam-toolbar-card">
-          <div class="iam-org-bar">
+          <div class="iam-scope-picker">
             <label class="field-stack" for="iam-org-select">
               <span>Organization</span>
               <select id="iam-org-select" data-iam-org></select>
             </label>
-            <div class="iam-pill-tabs" role="tablist" aria-label="IAM panels">
-              <button type="button" class="iam-pill active" data-iam-tab="members">Members &amp; Roles</button>
-              <button type="button" class="iam-pill" data-iam-tab="policies">Policies &amp; Tags</button>
-              <button type="button" class="iam-pill" data-iam-tab="sa">Service Accounts &amp; SSO</button>
-              <button type="button" class="iam-pill" data-iam-tab="audit">Audit Log</button>
+            <label class="field-stack" for="iam-ns-select">
+              <span>Namespace</span>
+              <select id="iam-ns-select" data-iam-ns></select>
+            </label>
+            <label class="field-stack" for="iam-sr-select">
+              <span>Sysroot</span>
+              <select id="iam-sr-select" data-iam-sr></select>
+            </label>
+          </div>
+
+          <div class="iam-scope-strip">
+            <div class="iam-breadcrumb" data-iam-breadcrumb></div>
+            <div class="iam-scope-meta">
+              <code class="iam-scope-code" data-iam-scope-id>org:default</code>
+              <button type="button" class="iam-mini-btn" data-iam-copy-scope title="Copy canonical resource ID">Copy ID</button>
+              <span class="badge" data-iam-epoch-badge>Epoch 1</span>
             </div>
-            <span class="badge" data-iam-epoch-badge>Epoch 1</span>
+          </div>
+
+          <p class="iam-scope-hint">Permissions, Explicit Deny guardrails, and Governed Tags cascade downward from <strong>Organization &rarr; Namespace &rarr; Sysroot</strong>.</p>
+
+          <div class="iam-pill-tabs" role="tablist" aria-label="IAM panels">
+            <button type="button" class="iam-pill active" data-iam-tab="members">IAM &amp; Members</button>
+            <button type="button" class="iam-pill" data-iam-tab="policies">Policies, Deny &amp; Tags</button>
+            <button type="button" class="iam-pill" data-iam-tab="sa">Service Accounts &amp; SSO</button>
+            <button type="button" class="iam-pill" data-iam-tab="audit">Audit Log</button>
           </div>
         </article>
 
         <div data-iam-panel="members">
+          <div class="iam-kpi-grid" data-iam-kpi-grid>
+            <div class="iam-kpi-card">
+              <span class="iam-kpi-label">Org Members</span>
+              <strong class="iam-kpi-val" data-iam-stat-members>0</strong>
+            </div>
+            <div class="iam-kpi-card">
+              <span class="iam-kpi-label">Allow Bindings</span>
+              <strong class="iam-kpi-val" data-iam-stat-bindings>0</strong>
+            </div>
+            <div class="iam-kpi-card">
+              <span class="iam-kpi-label">Deny Guardrails</span>
+              <strong class="iam-kpi-val" data-iam-stat-denies>0</strong>
+            </div>
+            <div class="iam-kpi-card">
+              <span class="iam-kpi-label">Service Accounts</span>
+              <strong class="iam-kpi-val" data-iam-stat-sas>0</strong>
+            </div>
+          </div>
+
           <article class="card">
             <header class="card-head">
               <div>
                 <h2>Organization Members</h2>
-                <p class="card-sub">Manage organization membership and baseline IAM roles.</p>
+                <p class="card-sub">Baseline organization membership grants a default role across all namespaces and sysroots. Use <strong>Policies, Deny &amp; Tags</strong> for scoped or conditional access.</p>
               </div>
             </header>
             <div class="iam-inline-form">
-              <input type="text" placeholder="Username" data-iam-member-user autocomplete="off">
+              <input type="text" placeholder="Cloud username (e.g. alice)" data-iam-member-user autocomplete="off">
               <select data-iam-member-role>
-                <option value="viewer">viewer</option>
-                <option value="member" selected>member</option>
-                <option value="admin">admin</option>
-                <option value="owner">owner</option>
+                <option value="viewer">Viewer — read-only sysroot access</option>
+                <option value="member" selected>Member — sysroot writer</option>
+                <option value="admin">Admin — organization administrator</option>
+                <option value="owner">Owner — full organization control</option>
               </select>
-              <button type="button" class="btn-primary" data-iam-member-add>Add / Update</button>
+              <button type="button" class="btn-primary" data-iam-member-add>Add / Update Member</button>
             </div>
             <div class="iam-list" data-iam-members-list></div>
+          </article>
+
+          <article class="card">
+            <details class="iam-catalog-details">
+              <summary class="iam-catalog-summary">
+                <span>Role Catalog &amp; Permissions Reference</span>
+                <span class="badge" data-iam-roles-count>0 roles</span>
+              </summary>
+              <p class="card-sub iam-catalog-note">Predefined and custom roles available to bind in this organization.</p>
+              <div class="iam-list iam-role-catalog" data-iam-roles-catalog></div>
+            </details>
           </article>
         </div>
 
@@ -266,15 +321,31 @@
           <article class="card">
             <header class="card-head">
               <div>
-                <h2>IAM Explain / Simulator</h2>
-                <p class="card-sub">Test effective Allow &amp; Explicit Deny rules and inherited Governed Tags.</p>
+                <h2>Policy Troubleshooter (IAM Explain)</h2>
+                <p class="card-sub">Check whether a user, group, or service account is allowed to perform a specific permission on the selected resource, including inherited rules and Governed Tags.</p>
               </div>
             </header>
-            <div class="iam-inline-form">
-              <input type="text" placeholder="Resource ID (e.g. org:default)" data-iam-exp-res autocomplete="off">
-              <input type="text" placeholder="Permission (e.g. sysroot.roots.mount_rw)" data-iam-exp-perm value="sysroot.roots.mount_rw" autocomplete="off">
-              <input type="text" placeholder="Principal (optional)" data-iam-exp-principal autocomplete="off">
-              <button type="button" class="btn-primary" data-iam-exp-run>Explain</button>
+            <div class="iam-form-grid iam-form-grid-3">
+              <label class="field-stack">
+                <span>Target Resource</span>
+                <input type="text" placeholder="org:default" list="iam-resources-datalist" data-iam-exp-res autocomplete="off">
+              </label>
+              <label class="field-stack">
+                <span>Permission to check</span>
+                <input type="text" placeholder="sysroot.roots.mount_rw" list="iam-permissions-datalist" data-iam-exp-perm value="sysroot.roots.mount_rw" autocomplete="off">
+              </label>
+              <label class="field-stack">
+                <span>Principal (blank = you)</span>
+                <input type="text" placeholder="user:alice or serviceAccount:…" list="iam-principals-datalist" data-iam-exp-principal autocomplete="off">
+              </label>
+            </div>
+            <div class="iam-quick-row">
+              <span class="iam-quick-label">Quick checks:</span>
+              <button type="button" class="iam-chip-btn" data-iam-exp-preset="sysroot.roots.mount_rw">mount_rw</button>
+              <button type="button" class="iam-chip-btn" data-iam-exp-preset="sysroot.roots.delete">sysroot.delete</button>
+              <button type="button" class="iam-chip-btn" data-iam-exp-preset="iam.policies.set">iam.policies.set</button>
+              <button type="button" class="iam-chip-btn" data-iam-exp-preset="volume.write">volume.write</button>
+              <button type="button" class="btn-primary iam-quick-submit" data-iam-exp-run>Explain Access</button>
             </div>
             <div class="iam-explain-box" data-iam-explain-result hidden></div>
           </article>
@@ -282,19 +353,98 @@
           <article class="card">
             <header class="card-head">
               <div>
-                <h2>IAM Allow Bindings &amp; Explicit Deny Policies</h2>
-                <p class="card-sub">Explicit Deny policies always override Allow across Org &rarr; Namespace &rarr; Sysroot.</p>
+                <h2>Allow Bindings (Grant Access)</h2>
+                <p class="card-sub">Assign predefined or custom roles to users, groups, or service accounts at the selected Organization, Namespace, or Sysroot scope.</p>
+              </div>
+              <div class="iam-filter-toggle" role="group" aria-label="Binding scope filter">
+                <button type="button" class="iam-mini-btn active" data-iam-bind-filter="scope">Current scope</button>
+                <button type="button" class="iam-mini-btn" data-iam-bind-filter="all">All in org</button>
               </div>
             </header>
-            <div class="iam-inline-form">
-              <input type="text" placeholder="Resource ID" data-iam-bind-res autocomplete="off">
-              <input type="text" placeholder="Principal (user:alice / serviceAccount:...)" data-iam-bind-principal autocomplete="off">
-              <select data-iam-bind-role></select>
-              <input type="text" placeholder="CEL Condition (optional)" data-iam-bind-cond autocomplete="off">
-              <button type="button" class="btn-primary" data-iam-bind-add>Bind</button>
+
+            <div class="iam-grant-panel iam-inline-form">
+              <div class="iam-form-grid iam-form-grid-2">
+                <label class="field-stack">
+                  <span>Principal type</span>
+                  <select data-iam-bind-ptype>
+                    <option value="user" selected>User</option>
+                    <option value="serviceAccount">Service Account</option>
+                    <option value="group">Group</option>
+                    <option value="allUsers">All Users</option>
+                    <option value="raw">Custom / Raw</option>
+                  </select>
+                </label>
+                <label class="field-stack">
+                  <span>Principal</span>
+                  <input type="text" placeholder="Username or full principal" list="iam-principals-datalist" data-iam-bind-principal autocomplete="off">
+                </label>
+              </div>
+              <div class="iam-form-grid iam-form-grid-2">
+                <label class="field-stack">
+                  <span>Role</span>
+                  <select data-iam-bind-role></select>
+                </label>
+                <label class="field-stack">
+                  <span>Target Scope (Resource ID)</span>
+                  <input type="text" placeholder="org:default" list="iam-resources-datalist" data-iam-bind-res autocomplete="off">
+                </label>
+              </div>
+              <p class="iam-role-preview" data-iam-bind-role-desc></p>
+              <div class="iam-form-grid iam-form-grid-cond">
+                <label class="field-stack">
+                  <span>Condition — optional CEL expression</span>
+                  <input type="text" placeholder='e.g. resource.matchTag("env", "prod")' data-iam-bind-cond autocomplete="off">
+                </label>
+                <button type="button" class="btn-primary iam-align-end" data-iam-bind-add>+ Grant Access</button>
+              </div>
+              <div class="iam-quick-row">
+                <span class="iam-quick-label">Condition presets:</span>
+                <button type="button" class="iam-chip-btn" data-iam-cond-preset='resource.matchTag("env", "prod")'>tag env=prod</button>
+                <button type="button" class="iam-chip-btn" data-iam-cond-preset='resource.backing == "cowfs"'>cowfs only</button>
+                <button type="button" class="iam-chip-btn" data-iam-cond-preset="">Clear</button>
+              </div>
             </div>
+
             <div class="iam-list" data-iam-bindings-list></div>
-            <h3 class="iam-subhead">Explicit Deny Policies</h3>
+          </article>
+
+          <article class="card">
+            <header class="card-head">
+              <div>
+                <h2>Explicit Deny Guardrails</h2>
+                <p class="card-sub">Explicit Deny rules always override every Allow binding — including Organization Owners — on the target resource and all its descendants.</p>
+              </div>
+            </header>
+            <div class="iam-deny-banner">Use Explicit Deny for hard safety rails (for example, blocking <code>sysroot.roots.delete</code> on production namespaces).</div>
+            <div class="iam-grant-panel iam-inline-form">
+              <div class="iam-form-grid iam-form-grid-2">
+                <label class="field-stack">
+                  <span>Policy name</span>
+                  <input type="text" placeholder="e.g. protect-prod-delete" data-iam-deny-name autocomplete="off">
+                </label>
+                <label class="field-stack">
+                  <span>Target Scope (Resource ID)</span>
+                  <input type="text" placeholder="org:default" list="iam-resources-datalist" data-iam-deny-res autocomplete="off">
+                </label>
+              </div>
+              <div class="iam-form-grid iam-form-grid-2">
+                <label class="field-stack">
+                  <span>Denied principal</span>
+                  <input type="text" placeholder="allUsers or user:alice" list="iam-principals-datalist" data-iam-deny-principal value="allUsers" autocomplete="off">
+                </label>
+                <label class="field-stack">
+                  <span>Denied permission / wildcard</span>
+                  <input type="text" placeholder="sysroot.roots.delete or sysroot.*" list="iam-deny-perms-datalist" data-iam-deny-perm value="sysroot.roots.delete" autocomplete="off">
+                </label>
+              </div>
+              <div class="iam-form-grid iam-form-grid-cond">
+                <label class="field-stack">
+                  <span>Exempt principal (optional)</span>
+                  <input type="text" placeholder="e.g. user:root" list="iam-principals-datalist" data-iam-deny-except autocomplete="off">
+                </label>
+                <button type="button" class="btn-danger iam-align-end" data-iam-deny-add>+ Add Deny Guardrail</button>
+              </div>
+            </div>
             <div class="iam-list" data-iam-deny-list></div>
           </article>
 
@@ -302,13 +452,23 @@
             <header class="card-head">
               <div>
                 <h2>Governed Tags</h2>
-                <p class="card-sub">Org-defined keys and values inherited down Org &rarr; Namespace &rarr; Sysroot.</p>
+                <p class="card-sub">Attach controlled <code>key=value</code> labels to an Organization, Namespace, or Sysroot. Descendants inherit tags automatically for conditional IAM policies.</p>
               </div>
             </header>
+
+            <h3 class="iam-subhead">Attached Tags on <code data-iam-tag-scope-label>org:default</code></h3>
+            <div class="iam-inline-form">
+              <select data-iam-tag-bind-key aria-label="Tag key to attach"></select>
+              <select data-iam-tag-bind-val aria-label="Tag value to attach"></select>
+              <button type="button" class="btn-primary" data-iam-tag-bind-add>Attach Tag to Scope</button>
+            </div>
+            <div class="iam-list" data-iam-tag-attached-list></div>
+
+            <h3 class="iam-subhead">Organization Tag Taxonomy (Define Keys &amp; Allowed Values)</h3>
             <div class="iam-inline-form">
               <input type="text" placeholder="Key (e.g. env)" data-iam-tag-key autocomplete="off">
               <input type="text" placeholder="Value (e.g. prod)" data-iam-tag-val autocomplete="off">
-              <button type="button" class="btn-secondary" data-iam-tag-create>Create Key/Value</button>
+              <button type="button" class="btn-secondary" data-iam-tag-create>+ Create Key / Value</button>
             </div>
             <div class="iam-list" data-iam-tags-list></div>
           </article>
@@ -319,7 +479,7 @@
             <header class="card-head">
               <div>
                 <h2>Service Accounts</h2>
-                <p class="card-sub">Disjoint 200,000+ POSIX identities with Ed25519 JWT exchange, actAs impersonation, and Workload Identity.</p>
+                <p class="card-sub">Non-human workload identities (POSIX UID <code>200,000+</code>) with short-lived Ed25519 tokens, <code>actAs</code> impersonation, and Workload Identity.</p>
               </div>
             </header>
             <div class="iam-inline-form">
@@ -335,18 +495,24 @@
             <header class="card-head">
               <div>
                 <h2>Organization Security Policy &amp; OIDC IdPs</h2>
-                <p class="card-sub">Control static SA key creation, SSO-only enforcement, and org OIDC providers.</p>
+                <p class="card-sub">Harden authentication across the organization by disabling static keys or requiring federated SSO.</p>
               </div>
             </header>
             <div class="pref-list">
               <div class="pref-row">
-                <div><strong>Disable static Service Account key creation</strong></div>
+                <div>
+                  <strong>Disable static Service Account key creation</strong>
+                  <p class="pref-desc">Blocks long-lived static private keys and enforces short-lived <code>actAs</code> or Workload Identity tokens.</p>
+                </div>
                 <button type="button" class="switch" role="switch" aria-checked="false" data-iam-sec-nokeys aria-label="Disable static SA keys">
                   <span class="switch-thumb"></span>
                 </button>
               </div>
               <div class="pref-row">
-                <div><strong>Enforce SSO-Only organization access</strong></div>
+                <div>
+                  <strong>Enforce SSO-Only organization access</strong>
+                  <p class="pref-desc">Requires members to authenticate via a configured OIDC Identity Provider instead of passwords.</p>
+                </div>
                 <button type="button" class="switch" role="switch" aria-checked="false" data-iam-sec-sso aria-label="Enforce SSO only">
                   <span class="switch-thumb"></span>
                 </button>
@@ -362,9 +528,12 @@
             <header class="card-head">
               <div>
                 <h2>Immutable IAM Audit Log</h2>
-                <p class="card-sub">Append-only security record of IAM, Tag, Service Account, OIDC, and membership mutations.</p>
+                <p class="card-sub">Append-only security record of IAM role bindings, Explicit Deny rules, Governed Tags, Service Accounts, and membership mutations.</p>
               </div>
             </header>
+            <div class="iam-inline-form">
+              <input type="text" placeholder="Filter by action, principal, or resource…" data-iam-audit-filter autocomplete="off">
+            </div>
             <div class="iam-list" data-iam-audit-list></div>
           </article>
         </div>

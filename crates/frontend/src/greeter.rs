@@ -622,35 +622,171 @@ pub fn Greeter(
             busy.set(false);
         });
     };
+    let theme = RwSignal::new({
+        let cur = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.document_element())
+            .and_then(|el| el.get_attribute("data-theme"));
+        if cur.as_deref() == Some("dark") {
+            "dark".to_string()
+        } else {
+            "light".to_string()
+        }
+    });
+    let toggle_theme = move |_| {
+        let next = if theme.get_untracked() == "dark" {
+            "light"
+        } else {
+            "dark"
+        };
+        theme.set(next.into());
+        if let Some(win) = web_sys::window() {
+            if let Some(doc) = win.document() {
+                if let Some(el) = doc.document_element() {
+                    let _ = el.set_attribute("data-theme", next);
+                }
+            }
+            if let Ok(Some(storage)) = win.local_storage() {
+                let _ = storage.set_item("os-theme", next);
+            }
+        }
+    };
     view! {
         <main class="greeter">
-            <section class="greeter-card" role="dialog" aria-modal="true" data-role="greeter" aria-labelledby="greeter-title">
-                <h1 id="greeter-title">"OS"</h1>
-                <fieldset disabled=move || busy.get()>
-                    <legend>"Session"</legend>
-                    <label><input type="radio" name="session-target" value="desktop" prop:checked=move || selected.get() == "desktop" on:change=move |_| selected.set("desktop".into())/>"Desktop"</label>
-                    <label><input type="radio" name="session-target" value="shell" prop:checked=move || selected.get() == "shell" on:change=move |_| selected.set("shell".into())/>"Shell"</label>
-                </fieldset>
-                <Show when=move || known.get()>
-                    <p class="greeter-account">{move || if signed_in.get() { format!("Cloud account: {} (local OS stays on local user)", current.get()) } else { "Local mode (Cloud signed out)".into() }}</p>
-                    <button type="button" disabled=move || busy.get() on:click=move |_| submit("current")>
-                        {move || if signed_in.get() { format!("Continue with Cloud ({})", current.get()) } else { "Continue offline (local)".into() }}
+            <section class="greeter-card greeter-login-card" role="dialog" aria-modal="true" data-role="greeter" aria-labelledby="greeter-title">
+                <header class="greeter-header">
+                    <div class="greeter-brand">
+                        <div class="greeter-emblem" aria-hidden="true">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                                <rect x="3" y="4" width="18" height="13" rx="3"/>
+                                <path d="M8 20h8M12 17v3"/>
+                                <path d="M7.5 10.5l2.2 2-2.2 2M12 12.5h4"/>
+                            </svg>
+                        </div>
+                        <div class="greeter-brand-text">
+                            <h1 id="greeter-title">"OS"</h1>
+                            <p class="greeter-subtitle">"Local browser workspace with optional Cloud sync"</p>
+                        </div>
+                    </div>
+                    <button
+                        type="button"
+                        class="greeter-theme-btn"
+                        aria-label="Toggle color theme"
+                        title="Switch Light / Dark theme"
+                        on:click=toggle_theme
+                    >
+                        {move || if theme.get() == "dark" { "Light" } else { "Dark" }}
                     </button>
-                    <Show when=move || signed_in.get()>
-                        <button type="button" disabled=move || busy.get() on:click=move |_| submit("guest")>"Sign out of Cloud & continue offline"</button>
-                    </Show>
+                </header>
+
+                <fieldset class="greeter-target-fieldset" disabled=move || busy.get()>
+                    <legend>"Session"</legend>
+                    <div class="greeter-segmented">
+                        <label class="greeter-seg-opt">
+                            <input
+                                type="radio"
+                                name="session-target"
+                                value="desktop"
+                                prop:checked=move || selected.get() == "desktop"
+                                on:change=move |_| selected.set("desktop".into())
+                            />
+                            <svg class="greeter-seg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <rect x="3" y="4" width="18" height="12" rx="2.5"/>
+                                <path d="M8 20h8M12 16v4"/>
+                            </svg>
+                            <span>"Desktop"</span>
+                        </label>
+                        <label class="greeter-seg-opt">
+                            <input
+                                type="radio"
+                                name="session-target"
+                                value="shell"
+                                prop:checked=move || selected.get() == "shell"
+                                on:change=move |_| selected.set("shell".into())
+                            />
+                            <svg class="greeter-seg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <rect x="3" y="4" width="18" height="16" rx="2.5"/>
+                                <path d="M7.5 9.5l3 2.5-3 2.5M12.5 14.5h4"/>
+                            </svg>
+                            <span>"Shell"</span>
+                        </label>
+                    </div>
+                </fieldset>
+
+                <Show when=move || known.get()>
+                    <div class="greeter-quick-panel">
+                        <div class="greeter-account-status">
+                            <span class=move || if signed_in.get() { "greeter-dot online" } else { "greeter-dot" } aria-hidden="true"></span>
+                            <p class="greeter-account">
+                                {move || if signed_in.get() {
+                                    format!("Cloud account: {} (local OS stays on local user)", current.get())
+                                } else {
+                                    "Local mode (Cloud signed out)".into()
+                                }}
+                            </p>
+                        </div>
+                        <button
+                            type="button"
+                            class=move || if signed_in.get() { "primary greeter-btn-full" } else { "greeter-btn-secondary greeter-btn-full" }
+                            disabled=move || busy.get()
+                            on:click=move |_| submit("current")
+                        >
+                            {move || if signed_in.get() { format!("Continue with Cloud ({})", current.get()) } else { "Continue offline (local)".into() }}
+                        </button>
+                        <Show when=move || signed_in.get()>
+                            <button
+                                type="button"
+                                class="greeter-btn-ghost greeter-btn-full"
+                                disabled=move || busy.get()
+                                on:click=move |_| submit("guest")
+                            >
+                                "Sign out of Cloud & continue offline"
+                            </button>
+                        </Show>
+                    </div>
                 </Show>
+
                 <Show when=move || !known.get() && !busy.get()>
-                    <button type="button" on:click=move |_| refresh()>"Retry connection"</button>
+                    <button type="button" class="greeter-btn-secondary greeter-btn-full" on:click=move |_| refresh()>"Retry connection"</button>
                 </Show>
-                <form on:submit=move |event| { event.prevent_default(); submit("login"); }>
-                    <h2>"Cloud sign-in (optional)"</h2>
-                    <label for="login-user">"Cloud username"</label>
-                    <input id="login-user" name="username" autocomplete="username" required maxlength="64" disabled=move || busy.get()
-                        prop:value=move || username.get() on:input=move |event| username.set(event_target_value(&event))/>
-                    <label for="login-password">"Cloud password"</label>
-                    <input id="login-password" name="password" type="password" autocomplete="current-password" required disabled=move || busy.get()
-                        prop:value=move || password.get() on:input=move |event| password.set(event_target_value(&event))/>
+
+                <div class="greeter-divider" aria-hidden="true">
+                    <span>{move || if signed_in.get() { "Switch Cloud account" } else { "Optional Cloud sign-in" }}</span>
+                </div>
+
+                <form class="greeter-cloud-form" on:submit=move |event| { event.prevent_default(); submit("login"); }>
+                    <div class="greeter-form-head">
+                        <h2>"Cloud sign-in (optional)"</h2>
+                        <p class="greeter-form-hint">"Connect to attach /mnt/cloud, Cloud sysroots, IAM, and remote devices."</p>
+                    </div>
+                    <div class="greeter-field">
+                        <label for="login-user">"Cloud username"</label>
+                        <input
+                            id="login-user"
+                            name="username"
+                            placeholder="e.g. root"
+                            autocomplete="username"
+                            required
+                            maxlength="64"
+                            disabled=move || busy.get()
+                            prop:value=move || username.get()
+                            on:input=move |event| username.set(event_target_value(&event))
+                        />
+                    </div>
+                    <div class="greeter-field">
+                        <label for="login-password">"Cloud password"</label>
+                        <input
+                            id="login-password"
+                            name="password"
+                            type="password"
+                            placeholder="Enter Cloud password"
+                            autocomplete="current-password"
+                            required
+                            disabled=move || busy.get()
+                            prop:value=move || password.get()
+                            on:input=move |event| password.set(event_target_value(&event))
+                        />
+                    </div>
                     <details class="greeter-scopes">
                         <summary>{scope_summary}</summary>
                         <fieldset class="greeter-scope-box" disabled=move || busy.get()>
@@ -706,19 +842,37 @@ pub fn Greeter(
                             </Show>
                         </fieldset>
                     </details>
-                    <button type="submit" class="primary" disabled=move || busy.get()>"Sign in to Cloud & start"</button>
+                    <button
+                        type="submit"
+                        class=move || if signed_in.get() { "greeter-btn-secondary greeter-btn-full" } else { "primary greeter-btn-full" }
+                        disabled=move || busy.get()
+                    >
+                        "Sign in to Cloud & start"
+                    </button>
                 </form>
+
                 <p class="greeter-error" role="alert">{move || error.get()}</p>
-                <p role="status">{move || notice.get()}</p>
-                <Show when=move || can_end.get() || root.get()>
-                    <details><summary>"Session controls"</summary>
-                        <p>"End session stops its commands in every window. Restart Machine stops all browser workloads in this Machine. Files are preserved."</p>
-                        <Show when=move || can_end.get()><button type="button" disabled=move || busy.get() on:click=move |_| stop("end")>"End session"</button></Show>
-                        <Show when=move || root.get()><button type="button" disabled=move || busy.get() on:click=move |_| stop("reboot")>"Restart Machine"</button></Show>
-                    </details>
-                </Show>
+                <p class="greeter-status" role="status">{move || notice.get()}</p>
+
                 <Show when=move || known.get() && !error.get().is_empty()>
-                    <button type="button" disabled=move || busy.get() on:click=move |_| refresh()>"Refresh account"</button>
+                    <button type="button" class="greeter-btn-secondary greeter-btn-full" disabled=move || busy.get() on:click=move |_| refresh()>"Refresh account"</button>
+                </Show>
+
+                <Show when=move || can_end.get() || root.get()>
+                    <details class="greeter-controls">
+                        <summary>"Session controls"</summary>
+                        <div class="greeter-controls-body">
+                            <p>"End session stops its commands in every window. Restart Machine stops all browser workloads in this Machine. Files are preserved."</p>
+                            <div class="greeter-controls-actions">
+                                <Show when=move || can_end.get()>
+                                    <button type="button" class="greeter-btn-secondary" disabled=move || busy.get() on:click=move |_| stop("end")>"End session"</button>
+                                </Show>
+                                <Show when=move || root.get()>
+                                    <button type="button" class="greeter-btn-danger" disabled=move || busy.get() on:click=move |_| stop("reboot")>"Restart Machine"</button>
+                                </Show>
+                            </div>
+                        </div>
+                    </details>
                 </Show>
             </section>
         </main>
