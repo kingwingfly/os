@@ -865,7 +865,7 @@ impl FilesApp {
         }
         let mut is_runnable = view.runnable;
         let special_media_dev =
-            entry.path.starts_with("/dev/present/") || entry.path.starts_with("/dev/snd/");
+            entry.path.starts_with("/dev/snd/");
         if !special_media_dev {
             match os_posix::stat(Path::new(&entry.path), true) {
                 Err(err) if entry.link.is_some() => {

@@ -136,7 +136,7 @@ test -f /run/os/boot-healthy
 test -f /run/os/root
 cat /proc/self/mountinfo
 echo '---DEVS---'
-for d in /dev/archive /dev/media /dev/present /dev/snd; do
+for d in /dev/archive /dev/media /dev/snd; do
   if [ -e \"$d\" ]; then
     echo \"UNEXPECTED_DEV:$d\"
     exit 1

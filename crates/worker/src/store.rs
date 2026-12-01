@@ -1,6 +1,5 @@
 use crate::db::{self, transact};
 use crate::{api, auth, dev};
-use os_core::devices::PRESENT;
 use os_core::permissions::{EXEC, GUEST, GUEST_HOME, Node, READ, Store, User, is_guest_id};
 use std::cell::Cell;
 use std::collections::BTreeSet;
@@ -9,6 +8,66 @@ use worker::*;
 /// The R2 object that marks the bucket as managed by an authority, so that a lost authority is
 /// noticed instead of silently starting over with an empty filesystem.
 const MARKER: &str = "system/os-authority-v2";
+
+/// Standard Linux `users` group GID granted to every authenticated (non-guest) Cloud account.
+pub(crate) const USERS_GID: u32 = 100;
+
+/// Age after which orphaned `/srv/present/<room>` directories (whose channel is gone) are reaped.
+const SRV_PRESENT_STALE_SECS: u64 = 24 * 60 * 60;
+
+fn ensure_srv_and_groups(db: &mut db::Db) {
+    if db.group("users").is_none() {
+        db.set_group("users", USERS_GID);
+    }
+    if db.node("/srv").is_none() {
+        db.set_node("/srv", &Node::directory(0, 0, 0o755));
+    }
+    if db.node("/srv/present").is_none() {
+        db.set_node("/srv/present", &Node::directory(0, 0, 0o1777));
+    }
+}
+
+fn prune_stale_srv_present(db: &mut db::Db, now: u64) {
+    use kernel::Fs;
+    let Some(root) = db.node("/srv/present") else {
+        return;
+    };
+    if !root.directory {
+        return;
+    }
+    for (dir_path, node) in db.children("/srv/present") {
+        let Some(room) = dir_path.strip_prefix("/srv/present/") else {
+            continue;
+        };
+        if room.is_empty() || room.contains('/') {
+            continue;
+        }
+        let mtime = db.times(node.ino).mtime.0;
+        if now.saturating_sub(mtime) < SRV_PRESENT_STALE_SECS {
+            continue;
+        }
+        // Keep active rooms untouched; only reap orphaned staged trees whose channel is gone.
+        #[derive(serde::Deserialize)]
+        struct Row {
+            name: String,
+        }
+        let active = !db
+            .rows::<Row>(
+                "SELECT name FROM ws_channels WHERE name = ?",
+                vec![db::text(room)],
+            )
+            .is_empty();
+        if active {
+            continue;
+        }
+        if node.directory {
+            for (child_path, _) in db.children(&dir_path) {
+                db.delete_node(&child_path);
+            }
+        }
+        db.delete_node(&dir_path);
+    }
+}
 
 /// The one authority over accounts, sessions and the filesystem tree. Every decision is a
 /// synchronous SQLite transaction, so requests never wait on each other's network I/O; file
@@ -36,6 +95,9 @@ impl DurableObject for OsAuthority {
         if req.path() == "/api/events" {
             return self.listen(&req);
         }
+        if req.path() == "/api/ws" || req.path().starts_with("/api/ws/") {
+            return crate::ws_channels::handle(&mut req, &self.state).await;
+        }
         let reply = api::handle(&mut req, &self.env, &self.state).await?;
         self.schedule().await?;
         self.broadcast();
@@ -46,34 +108,21 @@ impl DurableObject for OsAuthority {
         ws: WebSocket,
         message: WebSocketIncomingMessage,
     ) -> Result<()> {
-        // Pings are answered without waking this object; what else a page says is about the
-        // decks it shows.
         if let WebSocketIncomingMessage::String(text) = message {
             self.ready(None).await?;
-            self.heard(&ws, &text);
+            if crate::ws_channels::is_channel_socket(&ws) {
+                crate::ws_channels::on_message(&self.state, &ws, &text);
+            } else {
+                self.heard(&ws, &text);
+            }
             self.schedule().await?;
         }
         Ok(())
     }
     async fn websocket_close(&self, ws: WebSocket, _: usize, _: String, _: bool) -> Result<()> {
-        // A session whose last page goes asks to speak no more (dev/present.rs).
-        if let Some(sid) = Line::of(&ws).sid {
-            let others = self
-                .state
-                .get_websockets()
-                .iter()
-                .filter(|other| other.as_ref() != ws.as_ref())
-                .any(|other| Line::of(other).sid.as_deref() == Some(sid.as_str()));
-            if !others {
-                self.ready(None).await?;
-                let _ = transact(&self.state, move |db| {
-                    for ask in db.asks_of(&sid) {
-                        dev::present::withdraw(db, &ask.device, &sid);
-                    }
-                    ((), true)
-                });
-                self.broadcast();
-            }
+        if crate::ws_channels::is_channel_socket(&ws) {
+            self.ready(None).await?;
+            crate::ws_channels::on_close(&self.state, &ws);
         }
         let _ = ws.close(Some(1000), Some("closed"));
         Ok(())
@@ -142,6 +191,7 @@ impl DurableObject for OsAuthority {
                     _ => db.clear_expiry(&kind, &id),
                 }
             }
+            prune_stale_srv_present(db, now);
             ((), true)
         })?;
         let bucket = self.env.bucket("FILES")?;
@@ -242,38 +292,31 @@ impl OsAuthority {
         {
             return;
         }
-        let sockets = self.state.get_websockets();
+        let sockets: Vec<WebSocket> = self
+            .state
+            .get_websockets()
+            .into_iter()
+            .filter(|ws| !crate::ws_channels::is_channel_socket(ws))
+            .collect();
         if sockets.is_empty() {
             return;
         }
         self.tell(&sockets, told);
         let lines: Vec<Line> = sockets.iter().map(Line::of).collect();
-        let asked: Vec<(Option<String>, Option<String>, Vec<String>)> = lines
+        let asked: Vec<(Option<String>, Option<String>)> = lines
             .iter()
-            .map(|line| (line.session.clone(), line.sid.clone(), line.follows.clone()))
+            .map(|line| (line.session.clone(), line.sid.clone()))
             .collect();
         let visible = transact(&self.state, move |db| {
-            // What each sound started is, if it is still there: whose, and, a voice, of which
-            // presentation.
-            let sounds: Vec<(db::Device, Option<serde_json::Value>)> = started
+            let visible: Vec<(bool, Vec<serde_json::Value>)> = asked
                 .iter()
-                .filter_map(|name| db.device(name))
-                .map(|device| {
-                    let voice = dev::present::voice(&device);
-                    (device, voice)
-                })
-                .collect();
-            let visible: Vec<(bool, Vec<serde_json::Value>, Vec<serde_json::Value>)> = asked
-                .iter()
-                .map(|(key, sid, follows)| {
+                .map(|(key, sid)| {
                     let who = if key.is_some() {
                         auth::identity_of(db, key.as_deref(), None)
                     } else {
                         auth::identity_of(db, None, sid.as_deref())
                     };
                     let gone = ended && key.is_some() && is_guest_id(who.id);
-                    // What changed in the directories its session watches, those its account
-                    // may still list; a watch of one it may not, or that went, is told so.
                     let watches = sid
                         .as_deref()
                         .map(|sid| db.watches_of(sid))
@@ -290,36 +333,7 @@ impl OsAuthority {
                             serde_json::json!({ "wd": wd, "mask": mask })
                         })
                         .collect();
-                    let presentations: Vec<db::Device> = follows
-                        .iter()
-                        .filter(|name| os_core::parent(name) == PRESENT)
-                        .filter_map(|name| db.device(name))
-                        .collect();
-                    let heard = sounds
-                        .iter()
-                        .filter(|(sound, _)| !follows.contains(&sound.name))
-                        .filter_map(|(sound, voice)| {
-                            let presentation = presentations.iter().find(|presentation| {
-                                presentation.owner == sound.owner
-                                    && voice.as_ref().is_none_or(|voice| {
-                                        voice["presentation"] == presentation.name.as_str()
-                                    })
-                            });
-                            let mine = voice.is_some() && who.id == sound.owner;
-                            if presentation.is_none() && !mine {
-                                return None;
-                            }
-                            dev::followed(db, &who, &sound.name).ok()?;
-                            Some(match voice {
-                                Some(voice) => serde_json::json!({ "sound": voice }),
-                                None => serde_json::json!({ "sound": {
-                                    "device": sound.name, "presentation": presentation?.name,
-                                    "version": dev::version(sound),
-                                } }),
-                            })
-                        })
-                        .collect();
-                    (gone, dirs, heard)
+                    (gone, dirs)
                 })
                 .collect();
             (visible, false)
@@ -327,18 +341,13 @@ impl OsAuthority {
         let Ok(visible) = visible else {
             return;
         };
-        for ((ws, mut line), (gone, dirs, heard)) in sockets.iter().zip(lines).zip(visible) {
+        for ((ws, mut line), (gone, dirs)) in sockets.iter().zip(lines).zip(visible) {
             if gone {
                 line.session = None;
                 line.uid = None;
                 line.keep(ws);
                 let _ = ws.send_with_str(serde_json::json!({ "session": "ended" }).to_string());
             }
-            // Ended: no longer followed. Replaced by one that shows something else: still
-            // followed, by name, so that a page attending it again hears of the next replacement
-            // too; what it relays is checked against each follower as it goes. Its account's
-            // pages hear of its end too, followed or not: the bar of one presenting it, or the
-            // page sending it.
             let told: Vec<&db::Removed> = removed
                 .iter()
                 .filter(|device| {
@@ -361,9 +370,6 @@ impl OsAuthority {
                 said[if device.replaced { "replaced" } else { "ended" }] = true.into();
                 let _ = ws.send_with_str(serde_json::json!({ "device": said }).to_string());
             }
-            for sound in heard {
-                let _ = ws.send_with_str(sound.to_string());
-            }
             if !dirs.is_empty() {
                 let _ = ws.send_with_str(serde_json::json!({ "inotify": dirs }).to_string());
             }
@@ -376,24 +382,9 @@ impl OsAuthority {
             return;
         }
         let lines: Vec<Line> = sockets.iter().map(Line::of).collect();
-        let keys: Vec<Option<String>> = lines.iter().map(|line| line.session.clone()).collect();
-        let uids = transact(&self.state, move |db| {
-            let uids: Vec<Option<u32>> = keys
-                .iter()
-                .map(|key| {
-                    key.as_ref()
-                        .map(|key| auth::identity(db, Some(key)).id)
-                        .filter(|id| *id != GUEST)
-                })
-                .collect();
-            (uids, false)
-        })
-        .unwrap_or_default();
         for (whom, message) in told {
-            for ((ws, line), uid) in sockets.iter().zip(&lines).zip(&uids) {
+            for (ws, line) in sockets.iter().zip(&lines) {
                 let theirs = match &whom {
-                    db::Told::Account(owner) => line.uid == Some(*owner) && *uid == Some(*owner),
-                    db::Told::Session(sid) => line.sid.as_deref() == Some(sid.as_str()),
                     db::Told::Namespace(ns) => line.ns.as_deref() == Some(ns.as_str()),
                 };
                 if theirs {
@@ -402,31 +393,13 @@ impl OsAuthority {
             }
         }
     }
-    /// What a page says on its line, about the deck or the presented PDF it shows:
-    ///
-    /// - `{"present": {"path", "at": [column, row]}}`: it shows that place (a PDF's page and 0).
-    ///   Kept as where its account last showed that file, it goes to the account's pages signed
-    ///   in elsewhere, in other browsers (this browser's other windows hear it from the page),
-    ///   and to whoever follows a presentation of that file by the account (devices.rs), guests
-    ///   included. Guests, who are anyone signed out, say nothing to anyone.
-    /// - `{"where": path}`: where its account last showed that file, which it opens at.
-    /// - `{"follow": [name...]}`: it follows these devices, a presentation /dev/present/NAME and
-    ///   sounds /dev/snd/NAME, and no others; it is told what each shows (`followed`) and where
-    ///   a presentation is, and hears when one ends or is replaced.
-    ///
-    /// Asking to speak, and answering, are a presentation's driver's (dev/present.rs).
+    /// What a page says on its OS events line: currently only `{"follow": ["/dev/snd/NAME", ...]}`
+    /// to track live audio device lifecycle. Application-level rooms/presentations use `/api/ws/channels`.
     fn heard(&self, from: &WebSocket, text: &str) {
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "lowercase")]
         enum Said {
-            Present(Place),
-            Where(String),
             Follow(Vec<String>),
-        }
-        #[derive(serde::Deserialize, serde::Serialize)]
-        struct Place {
-            path: String,
-            at: [u32; 2],
         }
         let reply = |ws: &WebSocket, message: serde_json::Value| {
             let _ = ws.send_with_str(message.to_string());
@@ -434,155 +407,43 @@ impl OsAuthority {
         if text.len() > 8192 {
             return;
         }
-        let Ok(said) = serde_json::from_str::<Said>(text) else {
+        let Ok(Said::Follow(names)) = serde_json::from_str::<Said>(text) else {
             return;
         };
         let mut line = Line::of(from);
-        match said {
-            Said::Present(place) => {
-                let Some(key) = line.session else {
-                    return;
-                };
-                if os_core::resolve("/", &place.path).ok().as_ref() != Some(&place.path) {
-                    return;
-                }
-                let sockets = self.state.get_websockets();
-                let lines: Vec<Line> = sockets.iter().map(Line::of).collect();
-                let path = place.path.clone();
-                let at = (place.at[0], place.at[1]);
-                let told = transact(&self.state, move |db| {
-                    let who = auth::identity(db, Some(&key));
-                    // Only a file the account may read is kept as shown, or said to anyone.
-                    let readable = db
-                        .physical(&who, &path, true)
-                        .and_then(|real| db.access(&who, &real, READ));
-                    if who.id == GUEST || readable.is_err() {
-                        return (Vec::new(), false);
-                    }
-                    db.set_place(who.id, &path, at);
-                    // The presentations of the file it may write (turn): its account's, and
-                    // another's that lets it, which its turn turns too.
-                    let writable: Vec<db::Device> = db
-                        .presentations_of(&path)
-                        .into_iter()
-                        .filter(|device| {
-                            db.node(&device.name)
-                                .is_some_and(|node| dev::present::turns(&who, device, &node))
-                        })
-                        .collect();
-                    let mut presented = Vec::new();
-                    for device in writable {
-                        if device.owner != who.id {
-                            db.set_place(device.owner, &path, at);
-                        }
-                        presented.push(device.name);
-                    }
-                    for device in &presented {
-                        db.set_expiry("device", device, auth::now() + dev::PRESENT_TTL);
-                    }
-                    // Whether each account may follow each device, asked once per turn: an
-                    // audience of guests is one account.
-                    let mut may = std::collections::BTreeMap::<(u32, &str), bool>::new();
-                    let told = lines
-                        .iter()
-                        .map(|line| {
-                            // Another session of the presenter's account, as the line was opened
-                            // with (whose session is checked to be so still), or a follower: no
-                            // other line is looked up.
-                            let elsewhere = line.uid == Some(who.id)
-                                && line.session.as_deref().is_some_and(|other| other != key);
-                            let watching: Vec<&String> = line
-                                .follows
-                                .iter()
-                                .filter(|device| presented.contains(device))
-                                .collect();
-                            if !elsewhere && watching.is_empty() {
-                                return false;
-                            }
-                            let reader = auth::identity(db, line.session.as_deref());
-                            (elsewhere && reader.id == who.id)
-                                || watching.into_iter().any(|device| {
-                                    *may.entry((reader.id, device.as_str())).or_insert_with(|| {
-                                        dev::followed(db, &reader, device).is_ok()
-                                    })
-                                })
-                        })
-                        .collect();
-                    (told, true)
-                });
-                let message = serde_json::json!({ "present": place });
-                for (ws, told) in sockets.iter().zip(told.unwrap_or_default()) {
-                    if told {
-                        reply(ws, message.clone());
-                    }
-                }
-            }
-            Said::Where(path) => {
-                let Some(key) = line.session else {
-                    return;
-                };
-                let asked = path.clone();
-                let place = transact(&self.state, move |db| {
-                    let who = auth::identity(db, Some(&key));
-                    let place = (who.id != GUEST)
-                        .then(|| db.place(who.id, &asked))
-                        .flatten();
-                    (place, false)
-                });
-                if let Ok(Some((column, row))) = place {
+        let key = line.session.clone();
+        let asked: Vec<String> = names.into_iter().take(FOLLOWS_MAX).collect();
+        let followed = transact(&self.state, move |db| {
+            let who = auth::identity(db, key.as_deref());
+            let followed: Vec<_> = asked
+                .into_iter()
+                .map(|name| {
+                    let version = dev::followed(db, &who, &name).map(|device| dev::version(&device));
+                    (name, version)
+                })
+                .collect();
+            (followed, false)
+        });
+        let Ok(followed) = followed else {
+            return;
+        };
+        line.follows.clear();
+        for (name, device) in followed {
+            match device {
+                Ok(version) => {
                     reply(
                         from,
-                        serde_json::json!({ "present": { "path": path, "at": [column, row] } }),
+                        serde_json::json!({ "followed": { "name": name, "version": version } }),
                     );
+                    line.follows.push(name);
                 }
-            }
-            Said::Follow(names) => {
-                let key = line.session.clone();
-                let asked: Vec<String> = names.into_iter().take(FOLLOWS_MAX).collect();
-                let followed = transact(&self.state, move |db| {
-                    let who = auth::identity(db, key.as_deref());
-                    let followed: Vec<_> = asked
-                        .into_iter()
-                        .map(|name| {
-                            let device = dev::followed(db, &who, &name).map(|device| {
-                                let version = dev::version(&device);
-                                (db.place(device.owner, &device.path), device.path, version)
-                            });
-                            (name, device)
-                        })
-                        .collect();
-                    (followed, false)
-                });
-                let Ok(followed) = followed else {
-                    return;
-                };
-                line.follows.clear();
-                for (name, device) in followed {
-                    match device {
-                        Ok((place, path, version)) => {
-                            // What it is now, which a page whose line was down when it was
-                            // replaced did not hear of.
-                            reply(
-                                from,
-                                serde_json::json!({ "followed": { "name": name, "version": version } }),
-                            );
-                            line.follows.push(name);
-                            if let Some((column, row)) = place {
-                                reply(
-                                    from,
-                                    serde_json::json!({ "present": { "path": path, "at": [column, row] } }),
-                                );
-                            }
-                        }
-                        Err(error) => reply(
-                            from,
-                            serde_json::json!({ "device": { "name": name, "error": error } }),
-                        ),
-                    }
-                }
-                line.keep(from);
+                Err(error) => reply(
+                    from,
+                    serde_json::json!({ "device": { "name": name, "error": error } }),
+                ),
             }
         }
+        line.keep(from);
     }
     /// Run the alarm soon if a transaction left garbage or a deadline; it reschedules itself.
     async fn schedule(&self) -> Result<()> {
@@ -627,9 +488,10 @@ impl OsAuthority {
         if transact(&self.state, |db| (db.is_empty(), false))? {
             self.initialize().await?;
         }
-        // /dev is there from the start, for storage made before it was too.
+        // /dev and /srv/present are there from the start, for storage made before they were too.
         transact(&self.state, |db| {
             dev::ensure(db);
+            ensure_srv_and_groups(db);
             crate::sys::ensure(db);
             crate::tenancy::ensure_bootstrap(db);
             ((), true)

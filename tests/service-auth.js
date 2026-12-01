@@ -6,7 +6,7 @@ export const DEFAULT_ORIGIN = process.env.OS_TEST_URL || 'http://127.0.0.1:8787'
 
 export const FULL_SCOPE = Object.freeze({
   cloud_fs: true,
-  devices: ['archive', 'media', 'present', 'snd'],
+  devices: ['archive', 'media', 'snd'],
   containers: true,
   relay: true,
 });

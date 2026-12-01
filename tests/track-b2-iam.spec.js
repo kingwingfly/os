@@ -262,7 +262,7 @@ test('B2-02: iamctl CLI, OS Login 100_000+ POSIX UIDs/NSS, root_squash (65534), 
     await waitForDesktopReady(page);
     await cloudSignIn(page, aliceName, alicePass, {
       cloud_fs: true,
-      devices: ['archive', 'media', 'present', 'snd'],
+      devices: ['archive', 'media', 'snd'],
       containers: true,
       relay: false,
       volumes: true,
@@ -324,7 +324,7 @@ test('B2-02: iamctl CLI, OS Login 100_000+ POSIX UIDs/NSS, root_squash (65534), 
     await cloudSignOut(page);
     await cloudSignIn(page, 'root', rootPassword, {
       cloud_fs: true,
-      devices: ['archive', 'media', 'present', 'snd'],
+      devices: ['archive', 'media', 'snd'],
       containers: true,
       relay: false,
       volumes: true,
@@ -410,7 +410,7 @@ test('B2-03: per-sysroot cowfs IAM Deny enforces read-only on StorageVolume imme
     await waitForDesktopReady(page);
     await cloudSignIn(page, bobName, pass, {
       cloud_fs: true,
-      devices: ['archive', 'media', 'present', 'snd'],
+      devices: ['archive', 'media', 'snd'],
       containers: true,
       relay: false,
       volumes: true,

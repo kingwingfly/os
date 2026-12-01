@@ -466,9 +466,6 @@
   function setAddMode(nextMode) {
     const mode = ['host', 'storage', 'share'].includes(nextMode) ? nextMode : 'host';
     addMode = mode;
-    if (addForm.elements.kind.value !== mode) {
-      addForm.elements.kind.value = mode;
-    }
     for (const pill of root.querySelectorAll('[data-add-mode]')) {
       const active = pill.dataset.addMode === mode;
       pill.classList.toggle('active', active);
@@ -501,7 +498,7 @@
   }
 
   function syncAddSourceUi() {
-    const kind = addMode === 'share' ? 'share' : addForm.elements.kind.value;
+    const kind = addMode;
     const helper = Boolean(state.helper_mode);
     for (const item of root.querySelectorAll('[data-source]')) {
       item.hidden = item.dataset.source !== kind;
@@ -544,6 +541,11 @@
     for (const pane of root.querySelectorAll('[data-subpane]')) {
       pane.hidden = pane.dataset.subpane !== activeSubview;
     }
+    const addTopBtn = query('[data-action="add-top"]');
+    if (addTopBtn) {
+      const emptyVisible = activeSubview === 'user' && !query('[data-empty]')?.hidden;
+      addTopBtn.hidden = emptyVisible;
+    }
   }
 
   function basename(path) {
@@ -570,6 +572,10 @@
     cardsHost.replaceChildren();
     query('[data-empty]').hidden = userMounts.length > 0;
     cardsHost.hidden = userMounts.length === 0;
+    const addTopBtn = query('[data-action="add-top"]');
+    if (addTopBtn) {
+      addTopBtn.hidden = activeSubview === 'user' && userMounts.length === 0;
+    }
 
     for (const m of userMounts) {
       const card = document.createElement('article');
@@ -969,9 +975,6 @@
   query('[data-action="refresh"]').addEventListener('click', () => send({ t: 'refresh' }));
   query('[data-action="sharing-refresh"]').addEventListener('click', () => send({ t: 'refresh' }));
 
-  addForm.elements.kind.addEventListener('change', () => {
-    setAddMode(addForm.elements.kind.value);
-  });
   addForm.elements.writable.addEventListener('change', syncAddSourceUi);
   addForm.elements.execute.addEventListener('change', syncAddSourceUi);
 
@@ -989,7 +992,7 @@
   function submitAdd(event) {
     event?.preventDefault?.();
     if (!addForm.reportValidity() || state.submitting) return;
-    const kind = addForm.elements.kind.value;
+    const kind = addMode;
     const name = addForm.elements.name.value;
     const writable = addForm.elements.writable.checked;
     const execute = addForm.elements.execute.checked;

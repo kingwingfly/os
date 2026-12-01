@@ -16,6 +16,7 @@ pub mod mountd;
 pub mod mounts;
 pub mod netd;
 pub mod osh;
+pub mod present;
 pub mod preview;
 pub mod settings;
 pub mod terminal;

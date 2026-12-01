@@ -920,7 +920,7 @@ fn b02_first_boot_seeds_root_template_and_persists_across_cold_reboot() {
 
     // Zero remote devices seeded in `/dev`.
     let dev_entries = vfs::now_or_never(boot1.readdir("/dev")).unwrap().unwrap();
-    for remote in ["archive", "media", "present", "snd"] {
+    for remote in ["archive", "media", "snd"] {
         assert!(
             !dev_entries.iter().any(|e| e == remote),
             "/dev must not seed remote device {remote}"

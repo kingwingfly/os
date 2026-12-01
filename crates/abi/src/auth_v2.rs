@@ -242,12 +242,7 @@ impl RemoteScope {
     pub fn full() -> Self {
         Self {
             cloud_fs: true,
-            devices: vec![
-                "archive".into(),
-                "media".into(),
-                "present".into(),
-                "snd".into(),
-            ],
+            devices: vec!["archive".into(), "media".into(), "snd".into()],
             containers: true,
             relay: true,
             volumes: true,
@@ -916,7 +911,7 @@ mod tests {
     fn scope_attenuation_is_strictly_monotonic() {
         let parent = RemoteScope {
             cloud_fs: true,
-            devices: vec!["archive".into(), "present".into()],
+            devices: vec!["archive".into(), "media".into()],
             containers: false,
             relay: true,
             ..Default::default()

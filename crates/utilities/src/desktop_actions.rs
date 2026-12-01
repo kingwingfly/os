@@ -12,11 +12,13 @@ use std::time::Duration;
 
 use abi::Errno;
 use abi::socket::{MSG_DONTWAIT, MSG_NOSIGNAL};
+use abi::ws_ctl::valid_channel_name;
 use os_core::cli::{self, files, terminal};
 use os_posix::process::{getuid, ioctl};
 use os_posix::socket::UnixStream;
+use os_posix::ws::ws_http;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const IOCTL_TCGETS: u32 = 0x5401;
 const MAX_LINE_BYTES: usize = 256 * 1024;
@@ -69,9 +71,13 @@ pub enum DesktopActionRequest {
         command: Option<String>,
     },
     Present {
+        mode: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         path: Option<String>,
-        name: Option<String>,
-        stop: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        access: Option<String>,
     },
     Stream {
         path: Option<String>,
@@ -329,8 +335,7 @@ pub fn run(name: &str, args: &[String]) -> i32 {
                 }
             };
             let path = resolve_abs_path(&parsed.file, &cwd, &home);
-            let is_remote_device =
-                path.starts_with("/dev/present/") || path.starts_with("/dev/snd/");
+            let is_remote_device = path.starts_with("/dev/snd/");
             if !is_remote_device {
                 match std::fs::metadata(Path::new(&path)) {
                     Ok(meta) if meta.is_dir() => {
@@ -423,36 +428,232 @@ pub fn run(name: &str, args: &[String]) -> i32 {
                     return 2;
                 }
             };
-            let stop = match parsed.stop.as_deref() {
-                Some(s) => match validate_device_name(s, "/dev/present") {
-                    Ok(clean) => Some(clean),
-                    Err(err) => {
-                        eprintln!("present: {err}");
-                        return 2;
+            // Headless `present --stop ROOM` or `present stop ROOM`
+            let stop_room = parsed.stop.as_deref().or_else(|| {
+                if parsed.args.first().map(String::as_str) == Some("stop") {
+                    parsed.args.get(1).map(String::as_str)
+                } else {
+                    None
+                }
+            });
+            if let Some(room) = stop_room {
+                if !valid_channel_name(room) {
+                    eprintln!("present: invalid room name: {room}");
+                    return 2;
+                }
+                return match ws_http("DELETE", &format!("/api/ws/channels/{room}"), None) {
+                    Ok((200, _)) => {
+                        let dir = format!("/mnt/cloud/srv/present/{room}");
+                        let _ = std::fs::remove_file(format!("{dir}/deck.pdf"));
+                        let _ = std::fs::remove_file(format!("{dir}/deck.slides.md"));
+                        let _ = std::fs::remove_dir(&dir);
+                        println!("Stopped presentation room '{room}'");
+                        0
+                    }
+                    Ok((_, body)) => {
+                        let msg = body
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("failed to stop room");
+                        eprintln!("present: {msg}");
+                        1
+                    }
+                    Err(e) => {
+                        eprintln!("present: {e}");
+                        1
+                    }
+                };
+            }
+            let first = parsed.args.first().map(String::as_str);
+            match first {
+                None => {
+                    match execute_desktop_action(
+                        &DesktopActionRequest::Present {
+                            mode: "lobby".into(),
+                            path: None,
+                            room: None,
+                            access: None,
+                        },
+                        false,
+                    ) {
+                        Ok(status) => status,
+                        Err(err) => {
+                            eprintln!("present: {err}");
+                            1
+                        }
+                    }
+                }
+                Some("list") => match ws_http("GET", "/api/ws/channels?kind=present", None) {
+                    Ok((200, body)) => {
+                        let channels = body
+                            .get("channels")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        if channels.is_empty() {
+                            println!("No active presentation rooms.");
+                        } else {
+                            for ch in channels {
+                                let name = ch.get("name").and_then(Value::as_str).unwrap_or("");
+                                let owner = ch.get("owner").and_then(Value::as_str).unwrap_or("");
+                                let access =
+                                    ch.get("access").and_then(Value::as_str).unwrap_or("public");
+                                let peers = ch.get("peers").and_then(Value::as_u64).unwrap_or(0);
+                                let title = ch
+                                    .get("meta")
+                                    .and_then(|m| m.get("title"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                println!("{name}\t{owner}\t{access}\t{peers} online\t{title}");
+                            }
+                        }
+                        0
+                    }
+                    Ok((_, body)) => {
+                        let msg = body
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("failed to list rooms");
+                        eprintln!("present: {msg}");
+                        1
+                    }
+                    Err(e) => {
+                        eprintln!("present: {e}");
+                        1
                     }
                 },
-                None => None,
-            };
-            let name = match parsed.name.as_deref() {
-                Some(n) => match validate_device_name(n, "/dev/present") {
-                    Ok(clean) => Some(clean),
-                    Err(err) => {
-                        eprintln!("present: {err}");
+                Some("join") => {
+                    let Some(room) = parsed.args.get(1) else {
+                        eprintln!("Usage: present join ROOM");
+                        return 2;
+                    };
+                    if !valid_channel_name(room) {
+                        eprintln!("present: invalid room name: {room}");
                         return 2;
                     }
-                },
-                None => None,
-            };
-            let path = parsed
-                .file
-                .as_deref()
-                .map(|f| resolve_abs_path(f, &cwd, &home));
-            match execute_desktop_action(&DesktopActionRequest::Present { path, name, stop }, false)
-            {
-                Ok(status) => status,
-                Err(err) => {
-                    eprintln!("present: {err}");
-                    1
+                    match execute_desktop_action(
+                        &DesktopActionRequest::Present {
+                            mode: "join".into(),
+                            path: None,
+                            room: Some(room.clone()),
+                            access: None,
+                        },
+                        false,
+                    ) {
+                        Ok(status) => status,
+                        Err(err) => {
+                            eprintln!("present: {err}");
+                            1
+                        }
+                    }
+                }
+                Some("access") => {
+                    let (Some(room), Some(level)) = (parsed.args.get(1), parsed.args.get(2)) else {
+                        eprintln!("Usage: present access ROOM <public|authenticated|private>");
+                        return 2;
+                    };
+                    if !valid_channel_name(room) {
+                        eprintln!("present: invalid room name: {room}");
+                        return 2;
+                    }
+                    if !matches!(level.as_str(), "public" | "authenticated" | "private") {
+                        eprintln!("present: invalid access '{level}' (use public, authenticated, or private)");
+                        return 2;
+                    }
+                    match ws_http(
+                        "PATCH",
+                        &format!("/api/ws/channels/{room}"),
+                        Some(json!({ "access": level })),
+                    ) {
+                        Ok((200, _)) => {
+                            println!("Room '{room}' access set to {level}");
+                            0
+                        }
+                        Ok((_, body)) => {
+                            let msg = body
+                                .get("error")
+                                .and_then(Value::as_str)
+                                .unwrap_or("failed to update room access");
+                            eprintln!("present: {msg}");
+                            1
+                        }
+                        Err(e) => {
+                            eprintln!("present: {e}");
+                            1
+                        }
+                    }
+                }
+                Some("cohost") => {
+                    let (Some(room), Some(action), Some(user)) =
+                        (parsed.args.get(1), parsed.args.get(2), parsed.args.get(3))
+                    else {
+                        eprintln!("Usage: present cohost ROOM <add|rm> USER");
+                        return 2;
+                    };
+                    if !valid_channel_name(room) {
+                        eprintln!("present: invalid room name: {room}");
+                        return 2;
+                    }
+                    let body = match action.as_str() {
+                        "add" => json!({ "add_writer": user }),
+                        "rm" | "remove" => json!({ "remove_writer": user }),
+                        _ => {
+                            eprintln!("Usage: present cohost ROOM <add|rm> USER");
+                            return 2;
+                        }
+                    };
+                    match ws_http("PATCH", &format!("/api/ws/channels/{room}"), Some(body)) {
+                        Ok((200, _)) => {
+                            if action == "add" {
+                                println!("Added co-host '{user}' to room '{room}'");
+                            } else {
+                                println!("Removed co-host '{user}' from room '{room}'");
+                            }
+                            0
+                        }
+                        Ok((_, body)) => {
+                            let msg = body
+                                .get("error")
+                                .and_then(Value::as_str)
+                                .unwrap_or("failed to update co-hosts");
+                            eprintln!("present: {msg}");
+                            1
+                        }
+                        Err(e) => {
+                            eprintln!("present: {e}");
+                            1
+                        }
+                    }
+                }
+                Some(file) => {
+                    if let Some(ref room) = parsed.name
+                        && !valid_channel_name(room)
+                    {
+                        eprintln!("present: invalid room name: {room}");
+                        return 2;
+                    }
+                    if let Some(ref acc) = parsed.access
+                        && !matches!(acc.as_str(), "public" | "authenticated" | "private")
+                    {
+                        eprintln!("present: invalid access '{acc}' (use public, authenticated, or private)");
+                        return 2;
+                    }
+                    let abs = resolve_abs_path(file, &cwd, &home);
+                    match execute_desktop_action(
+                        &DesktopActionRequest::Present {
+                            mode: "host".into(),
+                            path: Some(abs),
+                            room: parsed.name,
+                            access: parsed.access,
+                        },
+                        false,
+                    ) {
+                        Ok(status) => status,
+                        Err(err) => {
+                            eprintln!("present: {err}");
+                            1
+                        }
+                    }
                 }
             }
         }
@@ -565,16 +766,13 @@ mod tests {
 
     #[test]
     fn device_name_validation_rejects_traversal() {
+        assert_eq!(validate_device_name("mic", "/dev/snd").unwrap(), "mic");
         assert_eq!(
-            validate_device_name("demo", "/dev/present").unwrap(),
-            "demo"
+            validate_device_name("/dev/snd/mic", "/dev/snd").unwrap(),
+            "mic"
         );
-        assert_eq!(
-            validate_device_name("/dev/present/demo", "/dev/present").unwrap(),
-            "demo"
-        );
-        assert!(validate_device_name("../../home/user/a", "/dev/present").is_err());
-        assert!(validate_device_name("..", "/dev/present").is_err());
+        assert!(validate_device_name("../../home/user/a", "/dev/snd").is_err());
+        assert!(validate_device_name("..", "/dev/snd").is_err());
         assert!(validate_device_name("a/b", "/dev/snd").is_err());
         assert!(validate_device_name("", "/dev/snd").is_err());
     }

@@ -11,7 +11,7 @@ Each file and directory has an owner, a group and a mode: owner, group and other
 
 OS accounts are 100% local to this instance's `os-cowfs` root volume (`/etc/passwd`, `/etc/group`, `/etc/shadow`). By default a fresh instance signs in locally as `user` (uid 1000, in group `wheel`) with zero network requests. Local `root` (uid 0) owns only this instance and never synthesizes remote administrator privileges.
 
-Optional remote services (`/mnt/cloud`, remote devices `/dev/{archive,media,present,snd}`, and relay shares) require explicit **Cloud Sign-In** from the top bar, which mints scoped `ServiceAuth v2` credentials without changing your local OS account.
+Optional remote services (`/mnt/cloud`, remote devices `/dev/{archive,media,snd}`, and relay shares) require explicit **Cloud Sign-In** from the top bar, which mints scoped `ServiceAuth v2` credentials without changing your local OS account.
 
 ## Shell and Pipes
 

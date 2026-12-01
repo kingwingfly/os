@@ -863,7 +863,7 @@ function mockRemoteAuthAndDevices(t, uid) {
             groups: [uid],
             umask: m.umask ?? 0o022,
             cloud_access: m.cloud_access !== false,
-            scope: m.scope ?? { cloud_fs: true, devices: ['archive', 'media', 'present', 'snd'], containers: true, relay: true },
+            scope: m.scope ?? { cloud_fs: true, devices: ['archive', 'media', 'snd'], containers: true, relay: true },
             expires: Math.floor(Date.now() / 1000) + 3600,
             instance_id: m.instance_id,
             lineage: 'lin-1',

@@ -27,6 +27,7 @@ pub mod mountd_bridge;
 mod mounts;
 pub mod netd_bridge;
 mod oci_bridge;
+mod public_srv;
 mod release_v2;
 mod remote_volume_bridge;
 pub mod sandbox;
@@ -34,6 +35,7 @@ mod share_bridge;
 pub mod tun_bridge;
 pub mod unix_sock_bridge;
 mod vfs_engine;
+pub mod ws_bridge;
 
 #[allow(unused_imports)]
 use os_net_policy::{RemoteScopeExt, NetScopeExt};
@@ -928,6 +930,7 @@ fn verified_service(
         "/usr/bin/mounts" => "mounts",
         "/usr/bin/settings" => "settings",
         "/usr/bin/preview" => "preview",
+        "/usr/bin/present-app" => "present-app",
         _ => return None,
     };
     let verified = match &exec.local {
@@ -954,7 +957,8 @@ fn system_usr_asset(path: &str) -> Option<String> {
         | "/usr/bin/mounts"
         | "/usr/bin/settings"
         | "/usr/bin/editor"
-        | "/usr/bin/preview" => Some(format!("{path}.wasm")),
+        | "/usr/bin/preview"
+        | "/usr/bin/present-app" => Some(format!("{path}.wasm")),
         "/usr/bin/init" => Some("/usr/bin/init.wasm".into()),
         "/usr/bin/supervise" => Some("/usr/bin/supervise.wasm".into()),
         "/usr/bin/dash" | "/usr/bin/sh" | "/bin/sh" => Some("/usr/bin/dash.wasm".into()),
@@ -1910,6 +1914,7 @@ impl Kernel {
             meta.verified_mounts_image = false;
             meta.verified_settings_image = false;
             meta.verified_preview_image = false;
+            meta.verified_present_image = false;
         }
         self.exports.release_process(pid).await;
         let new_token = updated_proc.cred.remote.as_ref().map(|r| r.token.clone());
@@ -1973,6 +1978,7 @@ impl Kernel {
                 meta.verified_mounts_image = image == Some("mounts");
                 meta.verified_settings_image = image == Some("settings");
                 meta.verified_preview_image = image == Some("preview");
+                meta.verified_present_image = image == Some("present-app");
                 meta.unit_image = meta.pending_unit.take().and_then(|export_grant| {
                     image.filter(|&name| name != "exportd" || export_grant)
                 });
@@ -2945,7 +2951,7 @@ impl Kernel {
         dev_fs
             .attach_remote(driver, mode, &scope_label)
             .map_err(|e| fail(Error::from(e)))?;
-        if matches!(driver, "present" | "snd") {
+        if driver == "snd" {
             self.mount_remote_cloud_dev(driver).await;
         }
         self.state
@@ -3975,6 +3981,7 @@ impl Kernel {
                             meta.verified_mounts_image = image == Some("mounts");
                             meta.verified_settings_image = image == Some("settings");
                             meta.verified_preview_image = image == Some("preview");
+                            meta.verified_present_image = image == Some("present-app");
                         }
                     }
                 }

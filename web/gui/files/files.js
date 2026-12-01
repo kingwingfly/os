@@ -35,6 +35,8 @@
     return svg;
   }
 
+  const upBtn = document.querySelector('.files-up');
+  const homeBtn = document.querySelector('.files-home');
   const locationInput = document.querySelector('.location');
   const refreshBtn = document.querySelector('.files-refresh');
   const uploadBtn = document.querySelector('.files-upload');
@@ -116,6 +118,7 @@
     }
 
     currentCwd = nextCwd;
+    if (upBtn) upBtn.disabled = nextCwd === '/';
     if (!editing || msg.keep_scroll || nextCwd !== prevCwd) {
       editing = false;
       locationInput.value = nextCwd;
@@ -285,6 +288,15 @@
     locationInput.value = currentCwd;
   });
 
+  upBtn?.addEventListener('click', () => {
+    if (currentCwd === '/') return;
+    editing = false;
+    send({ t: 'up' });
+  });
+  homeBtn?.addEventListener('click', () => {
+    editing = false;
+    send({ t: 'nav', path: '~' });
+  });
   refreshBtn.addEventListener('click', () => {
     editing = false;
     locationInput.value = currentCwd;

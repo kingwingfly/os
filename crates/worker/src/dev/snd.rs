@@ -38,21 +38,8 @@ pub fn closed(db: &mut Db, sid: &str, fd: u32, device: &str) {
     }
 }
 
-/// A sound hung up keeps nothing beyond its row; a voice hung up takes its speaker's leave to
-/// speak back (present::silenced).
-pub fn hangup(db: &mut Db, name: &str) {
-    let Some(device) = db.device(name) else {
-        return;
-    };
-    let media: Value = device
-        .media
-        .as_deref()
-        .and_then(|media| serde_json::from_str(media).ok())
-        .unwrap_or_default();
-    if let Some(presentation) = media["for"].as_str() {
-        super::present::silenced(db, presentation, &media);
-    }
-}
+/// A sound hung up keeps nothing beyond its row.
+pub fn hangup(_db: &mut Db, _name: &str) {}
 
 /// Whether `request` may send the sound: a descriptor that writes it, which no other sends.
 pub fn may_publish(request: &Request) -> Result<()> {

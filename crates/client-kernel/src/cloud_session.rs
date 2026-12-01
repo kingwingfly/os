@@ -44,7 +44,7 @@ use vfs::{
 };
 use wasm_bindgen::prelude::*;
 
-async fn ensure_dir_vfs(vfs: &Vfs, path: &str, mode: u16) -> vfs::Result<()> {
+pub(crate) async fn ensure_dir_vfs(vfs: &Vfs, path: &str, mode: u16) -> vfs::Result<()> {
     let mut cur = String::new();
     let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     for (i, part) in parts.iter().enumerate() {
@@ -172,7 +172,13 @@ async fn populate_ephemeral_memfs(fs: &MemFs, root_template: Option<&Image>) -> 
 }
 
 async fn teardown_sysroot_mounts(vfs: &Vfs) {
-    for target in ["/sysroot/tmp", "/sysroot/usr", "/sysroot/home", "/sysroot"] {
+    for target in [
+        "/sysroot/mnt/public",
+        "/sysroot/tmp",
+        "/sysroot/usr",
+        "/sysroot/home",
+        "/sysroot",
+    ] {
         let _ = vfs.umount2(INIT, target, umount_flags::MNT_DETACH).await;
     }
 }
@@ -470,7 +476,11 @@ impl Kernel {
                 .borrow()
                 .mounts()
                 .values()
-                .any(|m| m.slot.backing.fstype == FsType::Cloud && m.root_in_fs == "/")
+                .any(|m| {
+                    m.slot.backing.fstype == FsType::Cloud
+                        && m.root_in_fs == "/"
+                        && m.slot.backing.fs.id().0 != "cloud:public-srv"
+                })
         };
         if has_cloud(ns) {
             return Ok(());
@@ -599,7 +609,10 @@ impl Kernel {
                 .mounts()
                 .iter()
                 .filter_map(|(&id, m)| {
-                    (m.slot.backing.fstype == FsType::Cloud && m.root_in_fs == "/").then_some(id)
+                    (m.slot.backing.fstype == FsType::Cloud
+                        && m.root_in_fs == "/"
+                        && m.slot.backing.fs.id().0 != "cloud:public-srv")
+                        .then_some(id)
                 })
                 .collect();
             for id in ids {
@@ -2079,6 +2092,7 @@ impl Kernel {
                     ("/usr/bin/settings", "/usr/bin/settings.wasm"),
                     ("/usr/bin/editor", "/usr/bin/editor.wasm"),
                     ("/usr/bin/preview", "/usr/bin/preview.wasm"),
+                    ("/usr/bin/present-app", "/usr/bin/present-app.wasm"),
                     ("/usr/bin/supervise", "/usr/bin/supervise.wasm"),
                     ("/usr/bin/dash", "/usr/bin/dash.wasm"),
                     ("/usr/bin/coreutils", "/usr/bin/coreutils.wasm"),
@@ -2198,6 +2212,30 @@ impl Kernel {
                     },
                     format!("Failed to mount /sysroot/tmp ({e:?})."),
                 ));
+            }
+
+            // Lazy, strictly read-only `/sysroot/mnt/public` view of server `/srv` (0 RPCs at boot).
+            if ensure_dir_vfs(&vfs, "/sysroot/mnt/public", 0o755).await.is_ok() {
+                let pub_fs = Rc::new(crate::public_srv::PublicSrvFs::new());
+                let pub_backing = Rc::new(MountBacking::new(pub_fs, FsType::ShareFs));
+                let _ = vfs
+                    .mount_on_namespace(
+                        &sys_ns,
+                        &root_cred,
+                        pub_backing,
+                        None,
+                        "cloud-public",
+                        "/sysroot/mnt/public",
+                        MountFlags {
+                            rdonly: true,
+                            nosuid: true,
+                            nodev: true,
+                            ..MountFlags::default()
+                        },
+                        mount_flags::MS_RDONLY | mount_flags::MS_NOSUID | mount_flags::MS_NODEV,
+                        None,
+                    )
+                    .await;
             }
 
             // Contract §5 `switch_root` with strict error checking & pre-pivot rollback (Codex #8):
@@ -2972,7 +3010,14 @@ impl Kernel {
         // Replace Stage 1 `/usr` with verified `Kind::Initramfs` `/usr` (`ro,nodev`), remove
         // desktop-only tmpfs carriers from Stage 1 `/` so `switch_root` reclaims Stage 1 `tmpfs`
         // completely, and populate Stage 1 `/` entries (`/init`, `/bin`, `/sbin`, `/lib`, `/lib64`).
-        for stage1_drop in ["/usr", "/tmp", "/mnt/local", "/mnt/shared", "/opt/private"] {
+        for stage1_drop in [
+            "/usr",
+            "/tmp",
+            "/mnt/local",
+            "/mnt/public",
+            "/mnt/shared",
+            "/opt/private",
+        ] {
             let _ = vfs
                 .umount2(INIT, stage1_drop, umount_flags::MNT_DETACH)
                 .await;

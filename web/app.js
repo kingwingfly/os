@@ -116,7 +116,7 @@ async function cloudSignIn(username, password, scope) {
     cloudUid: payload.uid,
     cloudGid: typeof payload.gid === 'number' && Number.isInteger(payload.gid) ? payload.gid : payload.uid,
     cloudGroups: Array.isArray(payload.groups) ? payload.groups : [],
-    scope: scope ?? { cloud_fs: true, devices: ['archive', 'media', 'present', 'snd'], containers: true, relay: false },
+    scope: scope ?? { cloud_fs: true, devices: ['archive', 'media', 'snd'], containers: true, relay: false },
   });
   pendingCloudLogout = false;
   cloudSignedIn = !!status?.signed_in;
@@ -161,7 +161,7 @@ async function attachPendingCloudFromGreeter() {
   }
   const defaultScope = {
     cloud_fs: true,
-    devices: ['archive', 'media', 'present', 'snd'],
+    devices: ['archive', 'media', 'snd'],
     containers: true,
     relay: false,
     volumes: false,
@@ -294,7 +294,7 @@ async function attemptPinnedCloudBoot() {
         cloudGroups: [],
         scope: {
           cloud_fs: true,
-          devices: ['archive', 'media', 'present', 'snd'],
+          devices: ['archive', 'media', 'snd'],
           containers: true,
           relay: false,
           volumes: wantVolumes,

@@ -760,8 +760,8 @@ fn allowed_proc_path(path: &str) -> bool {
 
 fn allowed_dev_path_pure(path: &str, persisted_is_device: Option<bool>) -> bool {
     canonical_subpath(path, "/dev")
-        && !matches!(path, "/dev" | "/dev/pts" | "/dev/present" | "/dev/snd")
-        && matches!(os_core::parent(path), "/dev" | "/dev/present" | "/dev/snd")
+        && !matches!(path, "/dev" | "/dev/pts" | "/dev/snd")
+        && matches!(os_core::parent(path), "/dev" | "/dev/snd")
         && persisted_is_device.unwrap_or(true)
 }
 
@@ -822,11 +822,7 @@ fn authorize_process_v1_with(
             path,
             rdev: Some(_),
             ..
-        } if canonical_subpath(path, "/dev")
-            && matches!(os_core::parent(path), "/dev/present" | "/dev/snd") =>
-        {
-            Ok(())
-        }
+        } if canonical_subpath(path, "/dev") && os_core::parent(path) == "/dev/snd" => Ok(()),
         Call::Stat { path } | Call::Lstat { path }
             if allowed_dev_path_pure(path, is_device(path)) =>
         {
@@ -1218,7 +1214,6 @@ pub fn ensure(db: &mut Db) {
         ("/proc", 0o555),
         ("/dev", 0o755),
         ("/dev/pts", 0o755),
-        ("/dev/present", 0o755),
         ("/dev/snd", 0o755),
         ("/etc", 0o755),
         ("/boot", 0o755),
@@ -1286,10 +1281,8 @@ struct Asked {
 
 /// What a networked request was decided to be, before Realtime is asked.
 enum Plan {
-    /// Send the sound a descriptor writes, or a listener's voice: the voice's name.
-    Publish {
-        voice: Option<String>,
-    },
+    /// Send the sound a descriptor writes.
+    Publish,
     /// Hear a sound: its speaker's session and track, and what it is.
     Listen {
         speaker: String,
@@ -1348,24 +1341,21 @@ async fn networked(
         transact(state, move |db| {
             let plan = (|| {
                 let acting = asker.of(db)?;
-                let process = &acting.process;
+                let _process = &acting.process;
                 let sid = acting.sid.clone().ok_or(Errno::EBADF)?;
                 crate::fds::yours(db, &sid, fd, acting.owner().as_deref())?;
                 let request = dev::request(db, &sid, fd)?.ok_or(Errno::ENOTTY)?;
                 let rdev = request.node.rdev.clone().unwrap_or_default();
                 if let Some(cred) = &acting.credential
-                    && matches!(rdev.as_str(), "present" | "snd")
+                    && rdev == "snd"
                 {
                     cred.check_device(&rdev)?;
                 }
                 Ok(match (op, rdev.as_str()) {
                     (abi::SND_PUBLISH, "snd") => {
                         dev::snd::may_publish(&request)?;
-                        Plan::Publish { voice: None }
+                        Plan::Publish
                     }
-                    (abi::PRESENT_SPEAK, "present") => Plan::Publish {
-                        voice: Some(dev::present::voice_name(db, &process.cred, &request)?),
-                    },
                     (abi::SND_LISTEN, "snd") => {
                         if request.flags & abi::O_ACCMODE == abi::O_WRONLY {
                             return Err(Errno::EBADF.into());
@@ -1404,32 +1394,17 @@ async fn networked(
     }?;
     let unreached = |why: String| Error::because(Errno::EIO, why);
     match decided {
-        Plan::Publish { voice } => {
+        Plan::Publish => {
             let mid = arg["mid"].as_str().unwrap_or_default().to_string();
-            let ask = arg["ask"]
-                .as_str()
-                .filter(|ask| ask.len() <= 32 && ask.bytes().all(|b| b.is_ascii_alphanumeric()))
-                .map(str::to_string);
             let (session, answer) = realtime::publish(env, &sdp(&arg)?, &mid)
                 .await
                 .map_err(unreached)?;
             let made = transact(state, move |db| {
                 let made = (|| {
                     let acting = asker.of(db)?;
-                    let process = &acting.process;
                     let sid = acting.sid.clone().ok_or(Errno::EBADF)?;
                     let request = dev::request(db, &sid, fd)?.ok_or(Errno::ENOTTY)?;
-                    match &voice {
-                        Some(voice) => dev::present::spoken(
-                            db,
-                            &process.cred,
-                            &request,
-                            voice,
-                            &session,
-                            ask.as_deref(),
-                        ),
-                        None => dev::snd::published(db, &request, &session),
-                    }
+                    dev::snd::published(db, &request, &session)
                 })();
                 let commit = made.is_ok();
                 (made, commit)
@@ -1563,16 +1538,14 @@ mod tests {
     fn authorize_process_v1_permits_dev_stat_and_lstat_while_blocking_escapes() {
         let cred = proc_credential();
         let is_dev = |path: &str| match path {
-            "/dev/present/deck" | "/dev/snd/mic" | "/dev/archive" | "/dev/media"
-            | "/dev/system" => Some(true),
+            "/dev/snd/mic" | "/dev/archive" | "/dev/media" | "/dev/system" => Some(true),
             "/dev/not_a_device" => Some(false),
             _ => None,
         };
 
         for path in [
-            "/dev/present/deck",
-            "/dev/present/missing",
             "/dev/snd/mic",
+            "/dev/snd/missing",
             "/dev/archive",
             "/dev/media",
             "/dev/system",
@@ -1606,11 +1579,12 @@ mod tests {
         for denied in [
             "/dev",
             "/dev/present",
+            "/dev/present/deck",
             "/dev/snd",
             "/dev/pts",
             "/dev/pts/0",
             "/dev/../etc/passwd",
-            "/dev/present/../pts/0",
+            "/dev/snd/../pts/0",
             "/dev/not_a_device",
             "/etc/passwd",
             "/proc/self/fd/0",

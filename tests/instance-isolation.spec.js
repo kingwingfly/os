@@ -218,14 +218,14 @@ test('Gate 3a: boot /dev omits remote devices until explicit credentialed attach
   const proc = await kv(page, 'exec', { path: '/usr/bin/true', argv: ['true'], cwd: '/', env: [] });
   try {
     // At boot (before Cloud Sign-In), local /dev has null/zero/full/random/urandom/ptmx, NOT remote devices archive/media/present/snd.
-    for (const dev of ['archive', 'media', 'present', 'snd']) {
+    for (const dev of ['archive', 'media', 'snd']) {
       expect((await kc(page, 'proc_statat', { pid: proc.pid, dirfd: OS_FD_ROOT, path: `/dev/${dev}`, follow: true })).err?.errno).toBe('ENOENT');
     }
     expect((await kc(page, 'proc_statat', { pid: proc.pid, dirfd: OS_FD_ROOT, path: '/dev/null', follow: true })).ok).toBeTruthy();
 
     // Sign into Cloud with cloud_fs only (no auto-attached devices yet) so we test explicit credentialed attachment!
     await kv(page, 'cloud_sign_in', { ...CLOUD_ROOT, scope: { cloud_fs: true, devices: [], containers: false, relay: false } });
-    for (const dev of ['archive', 'media', 'present', 'snd']) {
+    for (const dev of ['archive', 'media', 'snd']) {
       expect((await kc(page, 'proc_statat', { pid: proc.pid, dirfd: OS_FD_ROOT, path: `/dev/${dev}`, follow: true })).err?.errno).toBe('ENOENT');
     }
 

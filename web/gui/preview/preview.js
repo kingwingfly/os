@@ -37,8 +37,6 @@
   const activityTextEl = activityEl?.querySelector('.viewer-activity-text') || null;
   const downloadBtn = document.getElementById('download');
   const searchBtn = document.getElementById('viewer-search');
-  const fullscreenBtn = document.getElementById('fullscreen');
-  const closeBtn = document.getElementById('close-viewer');
   const contentEl = document.getElementById('viewer-content');
   const fsErrorEl = document.getElementById('fullscreen-error');
 
@@ -351,16 +349,13 @@
     if (isFullscreen && e.target instanceof Element && e.target.closest(BARS_SEL)) showChrome();
   });
 
-  backBtn.onclick = () => sendMsg({ t: 'back' });
-  downloadBtn.onclick = () => sendMsg({ t: 'download' });
-  fullscreenBtn.onclick = () => {
+  function toggleFullscreen() {
     fsErrorEl.hidden = true;
     sendMsg({ t: 'toggle_fullscreen', active: !isFullscreen });
-  };
-  closeBtn.onclick = () => {
-    saveCurrentScrollAndMediaPlace();
-    sendMsg({ t: 'close' });
-  };
+  }
+
+  backBtn.onclick = () => sendMsg({ t: 'back' });
+  downloadBtn.onclick = () => sendMsg({ t: 'download' });
 
   // --- Active View State ---
   let currentShow = null;
@@ -912,133 +907,15 @@
 
       const signedOut = !bar.user;
       root.classList.toggle('signed-out', signedOut);
-      const presentedDev = bar.presented?.[0] || null;
-      const sending = bar.sound || null;
-      const asks = bar.asks || [];
-      const voices = bar.voices || [];
-      if (sending && menu === 'live') menu = null;
-      if (!asks.length && !voices.length && menu === 'people') menu = null;
 
       const presBtn = document.createElement('button');
       presBtn.type = 'button';
-      presBtn.className = 'preview-button' + (presentedDev ? ' on' : '');
+      presBtn.className = 'preview-button';
       presBtn.setAttribute('aria-label', 'Present to others');
-      presBtn.setAttribute('aria-pressed', String(Boolean(presentedDev)));
-      presBtn.title = presentedDev
-        ? `Presented as ${presentedDev}: others follow it with open ${presentedDev} · click to stop`
-        : 'Present to others: they follow it with open /dev/present/NAME';
+      presBtn.title = 'Open in the Present app to share slides and live audio';
       presBtn.append(makeSvgIcon(ICON_PATHS.present));
       presBtn.onclick = () => sendMsg({ t: 'toggle_presenting', path });
       root.append(presBtn);
-
-      if (sending) {
-        const stopBtn = document.createElement('button');
-        stopBtn.type = 'button';
-        stopBtn.className = 'live-on';
-        stopBtn.setAttribute('aria-label', 'Stop the live sound');
-        let tip = sending.device && sending.recording
-          ? `Live as ${sending.device}, recording into ${sending.recording} · click to stop`
-          : sending.device ? `Live as ${sending.device} · click to stop`
-          : sending.recording ? `Recording into ${sending.recording} · click to stop`
-          : 'Starting the microphone · click to stop';
-        if (sending.progress) tip += `\n${sending.progress}`;
-        stopBtn.title = tip;
-        stopBtn.textContent = `● ${clockText(sending.since)}`;
-        stopBtn.onclick = () => sendMsg({ t: 'go_live', path, keep: false });
-        root.append(stopBtn);
-        tickTimer = setInterval(() => {
-          stopBtn.textContent = `● ${clockText(sending.since)}`;
-        }, 1000);
-      } else {
-        const goBtn = document.createElement('button');
-        goBtn.type = 'button';
-        goBtn.className = 'preview-button';
-        goBtn.setAttribute('aria-label', 'Go live');
-        goBtn.setAttribute('aria-haspopup', 'menu');
-        goBtn.setAttribute('aria-expanded', String(menu === 'live'));
-        goBtn.title = 'Go live: send your microphone to those following';
-        goBtn.append(makeSvgIcon(ICON_PATHS.mic));
-        goBtn.onclick = () => { menu = menu === 'live' ? null : 'live'; render(); };
-        root.append(goBtn);
-      }
-
-      if (menu === 'live' && !sending) {
-        const pop = document.createElement('span');
-        pop.className = 'live-menu';
-        pop.setAttribute('role', 'menu');
-        pop.setAttribute('aria-label', 'Go live');
-        const liveOnly = document.createElement('button');
-        liveOnly.type = 'button';
-        liveOnly.setAttribute('role', 'menuitem');
-        liveOnly.title = 'Live only: nothing is kept';
-        liveOnly.textContent = 'Live';
-        liveOnly.onclick = () => { menu = null; render(); sendMsg({ t: 'go_live', path, keep: false }); };
-        const liveRec = document.createElement('button');
-        liveRec.type = 'button';
-        liveRec.setAttribute('role', 'menuitem');
-        liveRec.title = 'Live, and recorded beside this file as NAME-DATE-TIME.weba';
-        liveRec.textContent = 'Live + record';
-        liveRec.onclick = () => { menu = null; render(); sendMsg({ t: 'go_live', path, keep: true }); };
-        pop.append(liveOnly, liveRec);
-        root.append(pop);
-      }
-
-      if (asks.length || voices.length) {
-        const handsBtn = document.createElement('button');
-        handsBtn.type = 'button';
-        handsBtn.className = 'preview-button live-hands' + (asks.length ? ' asked' : '');
-        handsBtn.setAttribute('aria-label', `Listeners: ${asks.length} asking to speak, ${voices.length} speaking`);
-        handsBtn.setAttribute('aria-haspopup', 'menu');
-        handsBtn.setAttribute('aria-expanded', String(menu === 'people'));
-        handsBtn.append(makeSvgIcon(ICON_PATHS.hand));
-        if (asks.length) {
-          const count = document.createElement('span');
-          count.className = 'live-count';
-          count.textContent = String(asks.length);
-          handsBtn.append(count);
-        }
-        handsBtn.onclick = () => { menu = menu === 'people' ? null : 'people'; render(); };
-        root.append(handsBtn);
-      }
-
-      if (menu === 'people') {
-        const pop = document.createElement('span');
-        pop.className = 'live-menu live-people';
-        pop.setAttribute('role', 'menu');
-        pop.setAttribute('aria-label', 'Listeners');
-        for (const ask of asks) {
-          const row = document.createElement('span');
-          row.className = 'live-person';
-          const lbl = document.createElement('span');
-          lbl.textContent = `${ask.name} asks to speak`;
-          const allowBtn = document.createElement('button');
-          allowBtn.type = 'button';
-          allowBtn.setAttribute('role', 'menuitem');
-          allowBtn.textContent = 'Allow';
-          allowBtn.onclick = () => sendMsg({ t: 'answer_ask', id: ask.id, allow: true });
-          const dismissBtn = document.createElement('button');
-          dismissBtn.type = 'button';
-          dismissBtn.setAttribute('role', 'menuitem');
-          dismissBtn.textContent = 'Dismiss';
-          dismissBtn.onclick = () => sendMsg({ t: 'answer_ask', id: ask.id, allow: false });
-          row.append(lbl, allowBtn, dismissBtn);
-          pop.append(row);
-        }
-        for (const voice of voices) {
-          const row = document.createElement('span');
-          row.className = 'live-person speaking';
-          const lbl = document.createElement('span');
-          lbl.textContent = `${voice.speaker} speaking`;
-          const endBtn = document.createElement('button');
-          endBtn.type = 'button';
-          endBtn.setAttribute('role', 'menuitem');
-          endBtn.textContent = 'End';
-          endBtn.onclick = () => sendMsg({ t: 'end_voice', device: voice.device });
-          row.append(lbl, endBtn);
-          pop.append(row);
-        }
-        root.append(pop);
-      }
 
       if (bar.note) {
         const note = document.createElement('span');
@@ -1580,7 +1457,7 @@
         case 's': case 'S':
           if (!msg.speaker_mode) sendMsg({ t: 'open_speaker', path: msg.path });
           break;
-        case 'f': case 'F': fullscreenBtn.click(); break;
+        case 'f': case 'F': toggleFullscreen(); break;
         case ' ': stepSlide(e.shiftKey ? -1 : 1); break;
         case 'PageDown': case 'n': case 'N': stepSlide(1); break;
         case 'PageUp': case 'p': case 'P': stepSlide(-1); break;
@@ -2015,7 +1892,7 @@
         case ' ': setCurrentPage(current + (e.shiftKey ? -1 : 1), true); break;
         case 'Home': setCurrentPage(0, true); break;
         case 'End': setCurrentPage(pages.length - 1, true); break;
-        case 'f': case 'F': fullscreenBtn.click(); break;
+        case 'f': case 'F': toggleFullscreen(); break;
         default: return;
       }
       e.preventDefault();
@@ -2493,8 +2370,6 @@
       case 'fullscreen': {
         isFullscreen = Boolean(msg.active);
         surfaceEl.classList.toggle('is-fullscreen', isFullscreen);
-        fullscreenBtn.setAttribute('aria-label', isFullscreen ? 'Exit fullscreen' : 'Fullscreen');
-        fullscreenBtn.setAttribute('aria-pressed', String(isFullscreen));
         if (msg.error) {
           fsErrorEl.textContent = `Fullscreen failed: ${msg.error}`;
           fsErrorEl.hidden = false;
@@ -2535,10 +2410,19 @@
     }
   }
 
-  // Global Escape inside preview: inner overlays consume Escape first; otherwise close preview
-  // (when not fullscreen; browser exits fullscreen first).
+  // Global Escape / F inside preview: inner overlays consume Escape first; F toggles fullscreen
+  // across any preview view (the OS window compositor titlebar owns Close/Minimize/Maximize).
   window.addEventListener('keydown', e => {
-    if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing) return;
+    if (e.defaultPrevented || e.isComposing) return;
+    if ((e.key === 'f' || e.key === 'F') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const active = document.activeElement;
+      if (!active || (!['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName) && !active.hasAttribute('contenteditable'))) {
+        e.preventDefault();
+        toggleFullscreen();
+      }
+      return;
+    }
+    if (e.key !== 'Escape') return;
     if (activeController?.onEscape?.()) {
       e.preventDefault();
       return;

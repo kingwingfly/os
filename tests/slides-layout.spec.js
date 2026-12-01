@@ -29,7 +29,8 @@ test('image-only slides fit the preview and fullscreen without shrinking into Ma
     };
     for (const size of [{ width: 1920, height: 1080 }, { width: 1280, height: 800 }, { width: 390, height: 844 }]) {
       await page.setViewportSize(size); await fitted();
-      await pf.getByRole('button', { name: 'Fullscreen', exact: true }).click();
+      await pf.locator('#viewer-content').click({ position: { x: 12, y: 12 } });
+      await page.keyboard.press('f');
       await expect.poll(() => page.evaluate(() => document.fullscreenElement?.dataset?.appId)).toBe('preview');
       await fitted();
       if (size.width === 1920) expect((await image.boundingBox()).height).toBeGreaterThan(1000);

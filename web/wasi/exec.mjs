@@ -26,8 +26,9 @@ import { requireExecutionSupport } from '../kernel/capabilities.js';
 // A signed generation serves its worker from the installed release. The legacy
 // image has no offline asset server, so retain the script for this executor's lifetime.
 let legacyProcessScript;
+const WASI_PROCESS_V = typeof __OS_WASI_PROCESS_V__ === 'string' && __OS_WASI_PROCESS_V__ ? `?v=${__OS_WASI_PROCESS_V__}` : '';
 function processScript() {
-  const path = asset('/wasi-process.js');
+  const path = asset('/wasi-process.js') + WASI_PROCESS_V;
   if (releaseId !== 'legacy') return path;
   return legacyProcessScript ??= fetch(path, { mode: 'same-origin' }).then(async response => {
     if (!response.ok) throw new Error(`Loading ${path} failed (${response.status})`);
@@ -528,6 +529,9 @@ async function sockRequest(process, args) {
     case 'listen':
       return k.sock_listen(process.pid, args.sockId, args.backlog);
     case 'connect': {
+      if (args.path === '/run/ws.sock' && typeof self !== 'undefined' && typeof self.ensureWsHost === 'function') {
+        await self.ensureWsHost();
+      }
       const res = await k.sock_connect(process.pid, args.sockId, args.path);
       if (sockArena) {
         if (res.txSlot) {

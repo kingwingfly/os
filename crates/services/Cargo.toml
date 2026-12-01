@@ -93,3 +93,7 @@ path = "src/bin/editor.rs"
 [[bin]]
 name = "preview"
 path = "src/bin/preview.rs"
+
+[[bin]]
+name = "present-app"
+path = "src/bin/present.rs"

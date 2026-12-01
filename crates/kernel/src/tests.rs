@@ -337,11 +337,11 @@ fn rename_replaces_as_linux_does_and_never_moves_a_directory_into_itself() {
 fn a_device_is_neither_renamed_nor_linked() {
     let mut fs = fs();
     dir(&mut fs, "/dev", 0, 0o755);
-    fs.set_node("/dev/x", &Node::device(0, 0, 0o644, "present"));
+    fs.set_node("/dev/x", &Node::device(0, 0, 0o644, "snd"));
     let stat = stat(&fs, &Identity::root(), "/dev/x", true).unwrap();
     assert_eq!(
         (stat.kind(), stat.rdev.as_deref()),
-        (abi::S_IFCHR, Some("present"))
+        (abi::S_IFCHR, Some("snd"))
     );
     assert_eq!(
         errno(rename(&mut fs, &Identity::root(), "/dev/x", "/y", false)),

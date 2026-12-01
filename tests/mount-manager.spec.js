@@ -22,7 +22,7 @@ async function open(page, pane = 'mounted') {
   }
 }
 async function storage(page) {
-  await open(page, 'add'); await app(page).locator('[name=kind]').selectOption('storage');
+  await open(page, 'add'); await app(page).locator('[data-add-mode="storage"]').click();
   await app(page).getByLabel('User write', { exact: true }).check();
   await app(page).getByRole('button', { name: 'Mount storage', exact: true }).click();
   await expect(app(page).locator('[data-selected]')).toHaveText('/mnt/local/project');
@@ -88,7 +88,8 @@ test('an unsupported picker offers the one helper flow', async ({ page }) => {
   await page.evaluate(() => { window.showDirectoryPicker = async () => { throw new DOMException('Unsupported', 'NotSupportedError'); }; });
   await open(page, 'add'); await app(page).getByRole('button', { name: 'Choose folder…', exact: true }).click();
   await expect(app(page).getByLabel('Helper URL', { exact: true })).toBeVisible();
-  await expect(app(page).locator('[name=kind] option')).toHaveText(['Host folder', 'Browser storage', 'Shared folder']);
+  await expect(app(page).locator('[data-add-mode]')).toHaveText(['Host folder', 'Browser storage', 'Shared folder']);
+  await expect(app(page).locator('[name=kind]')).toHaveCount(0);
   await expect(app(page).locator('[data-connect]')).toHaveText('Connect folder');
 });
 
@@ -129,8 +130,9 @@ test('Mounts is a desktop window with separate panes, scoped rwx grants and norm
   await ready(page); await filesFrame(page).locator('.files-mounts').click();
   await waitForMountsReady(page); await expect(page.locator('dialog.local-mounts')).toHaveCount(0);
   await app(page).getByRole('tab', { name: 'Add / Connect', exact: true }).click();
-  await expect(app(page).locator('[name=kind]')).toHaveValue('host');
-  await expect(app(page).locator('[name=kind] option')).toHaveText(['Host folder', 'Browser storage', 'Shared folder']);
+  await expect(app(page).locator('[data-add-mode="host"]')).toHaveAttribute('aria-pressed', 'true');
+  await expect(app(page).locator('[data-add-mode]')).toHaveText(['Host folder', 'Browser storage', 'Shared folder']);
+  await expect(app(page).locator('[name=kind]')).toHaveCount(0);
   const direct = await page.evaluate(() => typeof window.showDirectoryPicker === 'function');
   await expect(app(page).locator('[data-helper]')).toBeVisible({ visible: !direct });
   await expect(app(page).getByLabel('User write', { exact: true })).toBeEnabled();
@@ -220,7 +222,7 @@ test('Files gives its path room and keeps compact action buttons together', asyn
     const path = frame.getByLabel('Location', { exact: true }), refresh = frame.getByRole('button', { name: 'Refresh', exact: true }), upload = frame.getByRole('button', { name: 'Upload', exact: true }), mounts = frame.getByRole('button', { name: 'Mounts', exact: true });
     await expect(upload).toHaveAttribute('title', 'Upload'); await expect(mounts).toHaveAttribute('title', 'Mount and manage filesystems');
     const [p, r, u, m] = await Promise.all([path.boundingBox(), refresh.boundingBox(), upload.boundingBox(), mounts.boundingBox()]);
-    expect(p.width).toBeGreaterThan(width - 151); expect(r.y).toBe(u.y); expect(u.y).toBe(m.y); expect(r.width).toBeLessThanOrEqual(34); expect(u.width).toBeLessThanOrEqual(34); expect(m.x + m.width).toBeLessThanOrEqual((await win.boundingBox()).x + width);
+    expect(p.width).toBeGreaterThan(width - 220); expect(r.y).toBe(u.y); expect(u.y).toBe(m.y); expect(r.width).toBeLessThanOrEqual(34); expect(u.width).toBeLessThanOrEqual(34); expect(m.x + m.width).toBeLessThanOrEqual((await win.boundingBox()).x + width);
   }
 });
 
@@ -261,7 +263,7 @@ test('browser storage mounts alias existing files and unmount does not erase the
 test('browser storage shares default read-only grant, supports inline RO/RW remount, zero-shift toasts, and Connect paste', async ({ page }) => {
   await ready(page);
   await open(page, 'add');
-  await app(page).locator('[name=kind]').selectOption('storage');
+  await app(page).locator('[data-add-mode="storage"]').click();
   // Browser storage uses the same read-only default as Host folder; check w to allow writes/rm.
   await expect(app(page).getByLabel('User write', { exact: true })).not.toBeChecked();
   await app(page).getByLabel('User write', { exact: true }).check();

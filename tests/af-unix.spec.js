@@ -12,7 +12,7 @@ const password = process.env.OS_TEST_ADMIN_PASSWORD
 
 const ROOT_ACCOUNT = { uid: 0, gid: 0, groups: [0], user: 'root', group: 'root', home: '/root', shell: '/usr/bin/dash', signed_in: true };
 const GUEST_ACCOUNT = { uid: 65534, gid: 65534, groups: [65534], user: 'guest', group: 'guest', home: '/tmp', shell: '/usr/bin/dash', signed_in: false };
-const CLOUD_ROOT = { cloudUser: 'root', cloudUid: 0, cloudGid: 0, cloudGroups: [0], scope: { cloud_fs: true, devices: ['archive', 'media', 'present', 'snd'], containers: false, relay: false } };
+const CLOUD_ROOT = { cloudUser: 'root', cloudUid: 0, cloudGid: 0, cloudGroups: [0], scope: { cloud_fs: true, devices: ['archive', 'media', 'snd'], containers: false, relay: false } };
 
 const AF_UNIX = 1;
 const SOCK_STREAM = 1, SOCK_DGRAM = 2, SOCK_SEQPACKET = 5;

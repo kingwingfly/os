@@ -69,7 +69,7 @@ test('closing Mounts terminates /usr/bin/mounts cleanly while keeping mounts att
 
   const app = mountsFrame(page);
   await app.getByRole('tab', { name: 'Add / Connect', exact: true }).click();
-  await app.locator('[name=kind]').selectOption('storage');
+  await app.locator('[data-add-mode="storage"]').click();
   await app.getByLabel('User write', { exact: true }).check();
   await app.getByRole('button', { name: 'Mount storage', exact: true }).click();
   await expect(app.locator('[data-selected]')).toHaveText('/mnt/local/project');
@@ -133,7 +133,7 @@ test('Publish and Connect across two tabs work end-to-end purely through /usr/bi
     await waitForMountsReady(page);
     const pubApp = mountsFrame(page);
     await pubApp.getByRole('tab', { name: 'Add / Connect', exact: true }).click();
-    await pubApp.locator('[name=kind]').selectOption('storage');
+    await pubApp.locator('[data-add-mode="storage"]').click();
     await pubApp.getByLabel('User write', { exact: true }).check();
     await pubApp.getByRole('button', { name: 'Mount storage', exact: true }).click();
     await expect(pubApp.locator('[data-selected]')).toHaveText('/mnt/local/project');

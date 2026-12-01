@@ -127,7 +127,7 @@ fn creation_sends_the_current_umask_separately_from_the_requested_mode() {
         cred.umask = mask;
         host.pending.set(true);
         assert!(now_or_never(fs.mkdir(&cred, &root(), "dir", 0o777)).is_none());
-        assert!(now_or_never(fs.mknod(&cred, &root(), "device", 0o666, "present")).is_none());
+        assert!(now_or_never(fs.mknod(&cred, &root(), "device", 0o666, "snd")).is_none());
         assert!(now_or_never(fs.create(&cred, &root(), "file", 0o666, &options)).is_none());
         {
             let calls = host.calls.borrow();

@@ -1461,7 +1461,7 @@ impl PlacesFile {
     }
 }
 
-/// Control RPC over `/run/user/<uid>/preview.sock` (single-instance reuse for `open`/`man`/`present`).
+/// Control RPC over `/run/user/<uid>/preview.sock` (single-instance reuse for `open`/`man`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PreviewControlReq {
@@ -1471,14 +1471,6 @@ pub enum PreviewControlReq {
     Manual {
         #[serde(default)]
         command: Option<String>,
-    },
-    Present {
-        path: String,
-        #[serde(default)]
-        name: Option<String>,
-    },
-    StopPresent {
-        name: String,
     },
     Focus {},
 }
@@ -1537,7 +1529,7 @@ pub struct LiveAsking {
     pub error: Option<String>,
 }
 
-/// Audience badge info when following another user's `/dev/present/*` device.
+/// Audience badge info for Preview.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudienceInfo {
     pub device: String,

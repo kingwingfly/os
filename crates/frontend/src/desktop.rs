@@ -118,6 +118,7 @@ fn static_app_id(id: &str) -> Option<&'static str> {
         "settings" => Some("settings"),
         "editor" => Some("editor"),
         "preview" => Some("preview"),
+        "present" => Some("present"),
         _ => None,
     }
 }

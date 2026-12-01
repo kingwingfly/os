@@ -591,7 +591,7 @@ test('F3-01: set_proc_cred and mint_remote_cred block privilege escalation and p
   }
 });
 
-test('F3-08/F3-10: immediate /api/file revocation bypasses TOKEN_FRESH cache, /dev/present/../../proc is denied, and DevTmpFs gates remote opens per caller', async ({ page, context }) => {
+test('F3-08/F3-10: immediate /api/file revocation bypasses TOKEN_FRESH cache, /dev/snd/../../proc is denied, and DevTmpFs gates remote opens per caller', async ({ page, context }) => {
   await page.goto('/login');
   await connect(page);
   await login(context.request);
@@ -602,9 +602,9 @@ test('F3-08/F3-10: immediate /api/file revocation bypasses TOKEN_FRESH cache, /d
   expect((await put(context.request, '/api/file?path=' + encodeURIComponent(filePath), { data: 'SECRET_TOKEN_DATA' })).ok()).toBe(true);
 
   const remoteProc = value(await kernel(page, 'exec', { ...sleep, remote: true }));
-  const presentOnly = value(await kernel(page, 'exec', {
+  const sndOnly = value(await kernel(page, 'exec', {
     ...sleep,
-    remote: { cloud_fs: false, devices: ['present'], containers: false, relay: false },
+    remote: { cloud_fs: false, devices: ['snd'], containers: false, relay: false },
   }));
   const noCloud = value(await kernel(page, 'exec', { ...sleep, remote: false }));
   const OS_FD_ROOT = 0x7ffffffd;
@@ -633,12 +633,12 @@ test('F3-08/F3-10: immediate /api/file revocation bypasses TOKEN_FRESH cache, /d
     expect(revokedRes.status()).not.toBe(200);
     expect([401, 403]).toContain(revokedRes.status());
 
-    // 2. Cloud-denied token with present device scope cannot escape into /proc via /dev/present/../../proc.
-    const traversalRes = await context.request.get(origin + '/api/file?path=' + encodeURIComponent('/dev/present/../../proc/uptime'), {
+    // 2. Cloud-denied token with snd device scope cannot escape into /proc via /dev/snd/../../proc.
+    const traversalRes = await context.request.get(origin + '/api/file?path=' + encodeURIComponent('/dev/snd/../../proc/uptime'), {
       headers: {
         Origin: origin,
-        'X-Process-Token': presentOnly.token,
-        'X-Process-Pid': String(presentOnly.pid),
+        'X-Process-Token': sndOnly.token,
+        'X-Process-Pid': String(sndOnly.pid),
         'X-OS-Instance': instanceId,
       },
     });
@@ -650,10 +650,10 @@ test('F3-08/F3-10: immediate /api/file revocation bypasses TOKEN_FRESH cache, /d
     value(await kernel(page, 'attach_remote_device', { driver: 'archive' }));
     expect((await kernel(page, 'proc_statat', { pid: noCloud.pid, dirfd: OS_FD_ROOT, path: '/dev/archive', follow: true })).ok).toBeTruthy();
     expect((await kernel(page, 'proc_openat', { pid: noCloud.pid, dirfd: OS_FD_ROOT, path: '/dev/archive', oflags: 0, mode: 0, cloexec: false })).err?.errno).toBe('EACCES');
-    expect((await kernel(page, 'proc_openat', { pid: presentOnly.pid, dirfd: OS_FD_ROOT, path: '/dev/archive', oflags: 0, mode: 0, cloexec: false })).err?.errno).toBe('EACCES');
+    expect((await kernel(page, 'proc_openat', { pid: sndOnly.pid, dirfd: OS_FD_ROOT, path: '/dev/archive', oflags: 0, mode: 0, cloexec: false })).err?.errno).toBe('EACCES');
   } finally {
     await kernel(page, 'detach_remote_device', { driver: 'archive' }).catch(() => {});
-    for (const p of [remoteProc, presentOnly, noCloud]) {
+    for (const p of [remoteProc, sndOnly, noCloud]) {
       await kernel(page, 'exit', { pid: p.pid, status: 0 }).catch(() => {});
       await kernel(page, 'wait', { pid: p.pid }).catch(() => {});
     }

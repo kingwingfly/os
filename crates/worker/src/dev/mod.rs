@@ -1,35 +1,27 @@
-//! /dev, after Linux (owner's design, 2026-10-29): a device is a character device, a node of
+//! /dev, after Linux: a device is a character device, a node of
 //! its own (`Node::rdev` names its driver), owned by the account that made it (mknod), with
 //! the mode a file gets (less the umask) and the ACL its maker gives it (setfacl). Who may read
-//! it (follow a presentation, hear a sound) or write it (turn the slides, speak) is its mode's
-//! and ACL's to say, as for any file; its owner or root changes them (chmod, setfacl) and
-//! removes it (rm), which hangs it up. What a device does is its driver's, as Linux's
-//! `file_operations` are: /dev/present's (`present`), slides others follow and speak in;
-//! /dev/snd's (`snd`), a live sound others hear (Cloudflare Realtime, `realtime`).
-//!
-//! Each browser is a session (auth::sid); signed out, all are guest, and told apart by their
-//! sessions. As Linux passes an open file to another process, a presenter lets a guest speak
-//! by passing a descriptor that writes the presentation to the guest's session (present.rs);
-//! an account, by an ACL entry.
+//! it (hear a sound) or write it (speak) is its mode's and ACL's to say, as for any file;
+//! its owner or root changes them (chmod, setfacl) and removes it (rm), which hangs it up.
+//! What a device does is its driver's, as Linux's `file_operations` are:
+//! /dev/snd's (`snd`), a live sound others hear (Cloudflare Realtime, `realtime`), and
+//! /dev/archive, /dev/media, /dev/system, and stateless byte devices.
 pub mod accelerator;
 pub mod bytes;
-pub mod present;
 pub mod realtime;
 pub mod snd;
 
 use crate::auth;
-use crate::db::{Db, Device, Told};
+use crate::db::{Db, Device};
 use abi::{Errno, Error, Opened};
 use kernel::Process;
 use os_core::devices::device_path;
-pub use os_core::devices::{PRESENT, SOUND};
+pub use os_core::devices::SOUND;
 use os_core::{parent, permissions::*};
 use serde_json::{Value, json};
 
 type Result<T> = std::result::Result<T, Error>;
 
-/// How long a presentation lasts after its last turn, in seconds, unless stopped before.
-pub const PRESENT_TTL: u64 = 12 * 60 * 60;
 /// How long a live sound lasts unkept by the descriptor that sends it (sound.mjs keeps it
 /// every half minute), or unsent once made.
 pub const SOUND_IDLE: u64 = 2 * 60;
@@ -39,7 +31,6 @@ pub const SOUNDS_MAX: usize = 3;
 /// The driver of the devices of the directory `directory`.
 pub fn driver(directory: &str) -> Option<&'static str> {
     match directory {
-        PRESENT => Some("present"),
         SOUND => Some("snd"),
         _ => None,
     }
@@ -48,7 +39,7 @@ pub fn driver(directory: &str) -> Option<&'static str> {
 /// Make /dev and its directories, root's, where they are not: they are there from the start
 /// (store.rs), and made again if removed.
 pub fn ensure(db: &mut Db) {
-    for directory in ["/dev", "/dev/pts", PRESENT, SOUND] {
+    for directory in ["/dev", "/dev/pts", SOUND] {
         if db.persisted_node(directory).is_none() {
             db.set_node(directory, &Node::directory(0, 0, 0o755));
         }
@@ -110,11 +101,7 @@ pub fn mknod(db: &mut Db, process: &Process, path: &str, mode: u16, rdev: &str) 
     if is_guest_id(who.id) {
         return Err(Error::because(
             Errno::EPERM,
-            if rdev == "present" {
-                "Permission denied: sign in to present; guest is everyone signed out, who could all turn your slides"
-            } else {
-                "Permission denied: sign in to send live sound; guest is everyone signed out"
-            },
+            "Permission denied: sign in to send live sound; guest is everyone signed out",
         ));
     }
     match (db.device(path), db.node(path)) {
@@ -163,12 +150,7 @@ pub fn mknod(db: &mut Db, process: &Process, path: &str, mode: u16, rdev: &str) 
         },
         auth::now(),
     );
-    let lasts = if rdev == "snd" {
-        SOUND_IDLE
-    } else {
-        PRESENT_TTL
-    };
-    db.set_expiry("device", path, auth::now() + lasts);
+    db.set_expiry("device", path, auth::now() + SOUND_IDLE);
     Ok(())
 }
 
@@ -195,7 +177,6 @@ pub fn closed(db: &mut Db, sid: &str, fd: u32, device: &str) {
             accelerator::closed(db, sid, fd)
         }
         Some(rdev) if rdev == "snd" => snd::closed(db, sid, fd, device),
-        Some(rdev) if rdev == "present" => present::closed(db, sid, fd, device),
         Some(_) => {}
         None => {}
     }
@@ -272,8 +253,7 @@ pub fn hangup(db: &mut Db, name: &str, told: bool) {
     let rdev = db.node(name).and_then(|node| node.rdev);
     match rdev.as_deref() {
         Some("snd") => snd::hangup(db, name),
-        Some(_) => present::hangup(db, name),
-        None => {}
+        Some(_) | None => {}
     }
     if told {
         db.delete_device(name);
@@ -319,13 +299,13 @@ pub fn version(device: &Device) -> String {
 
 /// What reading the device at `path` tells `who` of session `sid`, who may read it: its
 /// driver's state, as the page takes it, and cat shows it.
-pub fn read(db: &Db, who: &Identity, sid: Option<&str>, path: &str) -> Option<Value> {
+pub fn read(db: &Db, _who: &Identity, _sid: Option<&str>, path: &str) -> Option<Value> {
     let device = db.device(path)?;
     let node = db.node(path)?;
     Some(match node.rdev.as_deref()? {
         "archive" | "media" => json!({"version": abi::accelerator::VERSION, "device": path}),
         "snd" => snd::read(db, &device),
-        _ => present::read(db, who, sid, &device, &node),
+        _ => return None,
     })
 }
 
@@ -333,21 +313,6 @@ pub fn read(db: &Db, who: &Identity, sid: Option<&str>, path: &str) -> Option<Va
 pub fn bytes(db: &Db, path: &str) -> Option<bytes::ByteDevice> {
     db.device(path)?;
     bytes::ByteDevice::named(db.node(path)?.rdev.as_deref()?)
-}
-
-/// The name a session goes by to a presenter: its account's, `guest` for one signed out.
-pub fn name_of(db: &Db, who: &Identity) -> String {
-    db.username(who.id)
-}
-
-/// Have the pages of the account `uid` hear `message`.
-pub fn tell_account(db: &mut Db, uid: u32, message: Value) {
-    db.tell(Told::Account(uid), message);
-}
-
-/// Have the pages of the session `sid` hear `message`.
-pub fn tell_session(db: &mut Db, sid: &str, message: Value) {
-    db.tell(Told::Session(sid.to_string()), message);
 }
 
 /// A request a driver does not take.
@@ -409,27 +374,18 @@ pub fn ioctl(
     arg: Value,
 ) -> Result<Value> {
     if let (Some(cred), Some(rdev)) = (&request.credential, request.node.rdev.as_deref())
-        && matches!(rdev, "archive" | "media" | "present" | "snd")
+        && matches!(rdev, "archive" | "media" | "snd")
     {
         cred.check_device(rdev)?;
     }
     match request.node.rdev.as_deref() {
         Some("archive" | "media") => accelerator::ioctl(db, process, request, op, arg),
         Some("system") => crate::system::control(db, process, request, op, arg),
-        Some("present") => present::ioctl(db, process, request, op, arg),
         _ => Err(not_for(op)),
     }
 }
 
 /// Whether `op` is a request that asks Realtime, outside a transaction (sys.rs).
 pub fn networked(op: u32) -> bool {
-    matches!(
-        op,
-        abi::PRESENT_SPEAK | abi::SND_PUBLISH | abi::SND_LISTEN | abi::SND_ANSWER
-    )
-}
-
-/// What a device says when there is nothing more to it.
-pub fn ok() -> Value {
-    json!({})
+    matches!(op, abi::SND_PUBLISH | abi::SND_LISTEN | abi::SND_ANSWER)
 }

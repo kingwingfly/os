@@ -1458,22 +1458,10 @@ impl CompositorCore {
                             |s: &str| !s.is_empty() && s.len() <= 128 && !s.contains('\0');
                         let valid_sdp =
                             |s: &str| !s.is_empty() && s.len() <= 131_072 && !s.contains('\0');
-                        let valid_dev = |d: &str, prefix: &str| {
-                            d.strip_prefix(prefix).is_some_and(|seg| {
-                                !seg.is_empty()
-                                    && seg.len() <= 128
-                                    && seg != "."
-                                    && seg != ".."
-                                    && !seg.contains(['/', '\\', '\0'])
-                            })
-                        };
                         let ok_args = match &control {
                             MediaControlOp::OpenSpeaker { path }
                             | MediaControlOp::BroadcastPresent { path, .. }
                             | MediaControlOp::GoLive { path, .. } => valid_path(path),
-                            MediaControlOp::FetchPresentState { device } => {
-                                valid_dev(device, "/dev/present/")
-                            }
                             MediaControlOp::ListenSdp {
                                 stream_id,
                                 label,

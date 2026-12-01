@@ -234,7 +234,7 @@ test('B1-02: sysrootctl CLI creates & attaches isolated multi-DO cloudfs and org
 
   await cloudSignIn(page, 'root', rootPassword, {
     cloud_fs: true,
-    devices: ['archive', 'media', 'present', 'snd'],
+    devices: ['archive', 'media', 'snd'],
     containers: true,
     relay: false,
     volumes: true,

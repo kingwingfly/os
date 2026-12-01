@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 /// Default remote device instances activated under `cloud-online.target` when signed into Cloud.
-pub const CLOUD_DEVICE_INSTANCES: &[&str] = &["archive", "media", "present", "snd"];
+pub const CLOUD_DEVICE_INSTANCES: &[&str] = &["archive", "media", "snd"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GraphError {

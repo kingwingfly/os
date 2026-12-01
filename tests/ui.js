@@ -23,17 +23,25 @@ export const editorStatus = page => editorFrame(page).locator('#editor-status');
 export const editorDirty = page => editorFrame(page).locator('#editor-dirty');
 export const editorDiscard = page => editorFrame(page).locator('#editor-discard');
 export const editorSave = page => editorFrame(page).locator('#editor-save');
-export const editorClose = page => editorFrame(page).getByRole('button', { name: 'Close editor' });
+export const editorClose = page => editorSurface(page).locator('> .titlebar button[aria-label="Close"]');
 
 // Native Preview GUI surface (`/usr/bin/preview` Document iframe, #64 L6c-2).
 export const previewSurface = page => page.locator('.surface[data-app-id="preview"]');
 export const previewFrame = page => previewSurface(page).frameLocator('iframe');
 export const previewTitle = page => previewFrame(page).locator('#viewer-title');
 export const previewContent = page => previewFrame(page).locator('#viewer-content');
-export const previewClose = page => previewFrame(page).getByRole('button', { name: 'Close preview' });
+export const previewClose = page => previewSurface(page).locator('> .titlebar button[aria-label="Close"]');
+
+// Native Present GUI surface (`/usr/bin/present-app` Document iframe, #122).
+export const presentSurface = page => page.locator('.surface[data-app-id="present"]');
+export const presentFrame = page => presentSurface(page).frameLocator('iframe');
 
 export async function closePreview(page) {
-  await previewClose(page).click();
+  if (await previewClose(page).isVisible().catch(() => false)) {
+    await previewClose(page).click();
+  } else {
+    await page.keyboard.press('Alt+F4');
+  }
   await expect(previewSurface(page)).toBeHidden();
 }
 

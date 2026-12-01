@@ -518,7 +518,6 @@ pub fn Greeter(
     let scope_cloud_fs = RwSignal::new(true);
     let scope_dev_archive = RwSignal::new(true);
     let scope_dev_media = RwSignal::new(true);
-    let scope_dev_present = RwSignal::new(true);
     let scope_dev_snd = RwSignal::new(true);
     let scope_containers = RwSignal::new(true);
     let scope_relay = RwSignal::new(false);
@@ -533,9 +532,6 @@ pub fn Greeter(
         }
         if scope_dev_media.get_untracked() {
             devices.push("media");
-        }
-        if scope_dev_present.get_untracked() {
-            devices.push("present");
         }
         if scope_dev_snd.get_untracked() {
             devices.push("snd");
@@ -572,7 +568,6 @@ pub fn Greeter(
         let dev_count = [
             scope_dev_archive.get(),
             scope_dev_media.get(),
-            scope_dev_present.get(),
             scope_dev_snd.get(),
         ]
         .into_iter()
@@ -674,11 +669,6 @@ pub fn Greeter(
                                     <input type="checkbox" name="dev_media" prop:checked=move || scope_dev_media.get()
                                         on:change=move |e| scope_dev_media.set(event_target_checked(&e))/>
                                     <span>"Device: "<code>"/dev/media"</code></span>
-                                </label>
-                                <label class="greeter-check-row">
-                                    <input type="checkbox" name="dev_present" prop:checked=move || scope_dev_present.get()
-                                        on:change=move |e| scope_dev_present.set(event_target_checked(&e))/>
-                                    <span>"Device: "<code>"/dev/present"</code></span>
                                 </label>
                                 <label class="greeter-check-row">
                                     <input type="checkbox" name="dev_snd" prop:checked=move || scope_dev_snd.get()

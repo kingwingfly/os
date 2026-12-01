@@ -127,7 +127,13 @@ pub fn identity(c: &impl Store, key: Option<&str>) -> Identity {
     live_session(c, key)
         .and_then(|s| c.user_by_id(s.user))
         .filter(|(_, u)| !u.locked)
-        .map(|(_, u)| Identity::of(&u))
+        .map(|(_, u)| {
+            let mut id = Identity::of(&u);
+            if !is_guest_id(id.id) {
+                id.groups.insert(crate::store::USERS_GID);
+            }
+            id
+        })
         .unwrap_or_else(Identity::guest)
 }
 /// Who the request is: its signed-in account, or, signed out, the browser's own guest account

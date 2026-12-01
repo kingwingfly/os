@@ -240,7 +240,7 @@ test('S-04, S-07 & S-08: Cloud Sign-In mounts /mnt/cloud + remote devices withou
     expect(mounts).toContain(' /mnt/cloud cloud ');
     const devAfter = (await execSh(page, 'ls /dev')).stdout.split(/\s+/);
     expect(devAfter).toContain('archive');
-    expect(devAfter).toContain('present');
+    expect(devAfter).not.toContain('present');
     expect(devAfter).toContain('snd');
 
     // S-07: Local `sudo` elevates local uid to 0 ONLY — remote `/mnt/cloud` MUST NOT gain remote root access!
