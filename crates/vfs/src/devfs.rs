@@ -111,7 +111,7 @@ impl DeviceBackend for DefaultDeviceBackend {
 
 /// Remote character device drivers that require explicit credentialed attachment
 /// (`docs/architecture/contract.md` §2.7). None of these are seeded at standalone boot.
-pub const REMOTE_DEVICE_DRIVERS: [&str; 4] = ["archive", "media", "present", "snd"];
+pub const REMOTE_DEVICE_DRIVERS: [&str; 3] = ["archive", "media", "snd"];
 
 /// Optional per-caller authorization hook invoked when opening an attached remote device node.
 pub type RemoteDeviceOpenHook = Rc<dyn Fn(&Cred, &str) -> Result<()>>;
@@ -337,7 +337,7 @@ impl<D: DeviceBackend> DevTmpFs<D> {
                     .expect("sync memfs mknod")?;
                 }
             }
-            "present" | "snd" => {
+            "snd" => {
                 if now_or_never(self.inner.lookup(&root_cred, &root, driver))
                     .expect("sync memfs lookup")
                     .is_err()
@@ -354,7 +354,7 @@ impl<D: DeviceBackend> DevTmpFs<D> {
         Ok(())
     }
 
-    /// Seed or update a named remote device node inside an attached `/dev/present` or `/dev/snd`
+    /// Seed or update a named remote device node inside an attached `/dev/snd`
     /// directory. Refuses with `ENOTCONN` if the driver has not been explicitly attached.
     pub fn attach_remote_node(
         &self,
@@ -364,7 +364,7 @@ impl<D: DeviceBackend> DevTmpFs<D> {
         gid: u32,
         mode: u16,
     ) -> Result<()> {
-        if !matches!(driver, "present" | "snd") {
+        if driver != "snd" {
             return Err(Errno::ENODEV);
         }
         if !self.is_remote_attached(driver) {
@@ -421,7 +421,7 @@ impl<D: DeviceBackend> DevTmpFs<D> {
                     Err(e) => Err(e),
                 }
             }
-            "present" | "snd" => {
+            "snd" => {
                 if let Ok(dir) = now_or_never(self.inner.lookup(&root_cred, &root, driver))
                     .expect("sync memfs lookup")
                 {
@@ -1633,35 +1633,39 @@ mod tests {
             Err(Errno::ENODEV)
         );
         assert_eq!(
-            dev.attach_remote_node("present", "deck", 1000, 1000, 0o644),
+            dev.attach_remote_node("snd", "voice", 1000, 1000, 0o644),
             Err(Errno::ENOTCONN)
+        );
+        assert_eq!(
+            dev.attach_remote("present", 0o755, "scope:ann"),
+            Err(Errno::ENODEV)
         );
 
         // Explicit credentialed attach creates device nodes and detach removes them cleanly.
         dev.attach_remote("archive", 0o666, "scope:ann").unwrap();
-        dev.attach_remote("present", 0o755, "scope:ann").unwrap();
-        dev.attach_remote_node("present", "deck", 1000, 1000, 0o644)
+        dev.attach_remote("snd", 0o755, "scope:ann").unwrap();
+        dev.attach_remote_node("snd", "voice", 1000, 1000, 0o644)
             .unwrap();
         assert!(dev.is_remote_attached("archive"));
-        assert!(dev.is_remote_attached("present"));
+        assert!(dev.is_remote_attached("snd"));
         assert!(
             now_or_never(dev.lookup(&root_cred, &root, "archive"))
                 .unwrap()
                 .is_ok()
         );
-        let present_dir = now_or_never(dev.lookup(&root_cred, &root, "present"))
+        let snd_dir = now_or_never(dev.lookup(&root_cred, &root, "snd"))
             .unwrap()
             .unwrap();
         assert!(
-            now_or_never(dev.lookup(&root_cred, &present_dir.handle, "deck"))
+            now_or_never(dev.lookup(&root_cred, &snd_dir.handle, "voice"))
                 .unwrap()
                 .is_ok()
         );
 
         dev.detach_remote("archive").unwrap();
-        dev.detach_remote("present").unwrap();
+        dev.detach_remote("snd").unwrap();
         assert!(!dev.is_remote_attached("archive"));
-        assert!(!dev.is_remote_attached("present"));
+        assert!(!dev.is_remote_attached("snd"));
         assert_eq!(
             now_or_never(dev.lookup(&root_cred, &root, "archive"))
                 .unwrap()
@@ -1669,7 +1673,7 @@ mod tests {
             Errno::ENOENT
         );
         assert_eq!(
-            now_or_never(dev.lookup(&root_cred, &root, "present"))
+            now_or_never(dev.lookup(&root_cred, &root, "snd"))
                 .unwrap()
                 .unwrap_err(),
             Errno::ENOENT

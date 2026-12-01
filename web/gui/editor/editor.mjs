@@ -29,7 +29,6 @@ const bodyEl = $('editor-body');
 const saveBtn = $('editor-save');
 const discardBtn = $('editor-discard');
 const downloadBtn = $('editor-download');
-const closeBtn = $('editor-close');
 const draftBanner = $('editor-draft-banner');
 const restoreDraftBtn = $('editor-restore-draft');
 const discardDraftBtn = $('editor-discard-draft');
@@ -374,7 +373,6 @@ function handleMessage(msg) {
   }
 }
 
-closeBtn.addEventListener('click', () => requestClose(false));
 discardBtn.addEventListener('click', () => requestClose(true));
 saveBtn.addEventListener('click', () => requestSave());
 downloadBtn.addEventListener('click', () => {

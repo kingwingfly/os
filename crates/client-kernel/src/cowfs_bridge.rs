@@ -1782,11 +1782,13 @@ pub async fn seed_root_template_fs<
         }
     }
 
-    // Ensure `/mnt/cloud` optional mountpoint directory exists alongside `/mnt/{local,shared}`.
-    if let Some(mnt_h) = handles.get("/mnt").cloned()
-        && fs.lookup(&root_cred, &mnt_h, "cloud").await.is_err()
-    {
-        let _ = fs.mkdir(&root_cred, &mnt_h, "cloud", 0o755).await;
+    // Ensure `/mnt/cloud` and `/mnt/public` mountpoint directories exist alongside `/mnt/{local,shared}`.
+    if let Some(mnt_h) = handles.get("/mnt").cloned() {
+        for sub in ["cloud", "public"] {
+            if fs.lookup(&root_cred, &mnt_h, sub).await.is_err() {
+                let _ = fs.mkdir(&root_cred, &mnt_h, sub, 0o755).await;
+            }
+        }
     }
 
     // Ensure merged-`/usr` compatibility symlinks exist on the local root so `/bin/sh` etc. work

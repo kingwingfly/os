@@ -1,5 +1,9 @@
 <section class="file-panel" aria-label="File manager">
   <div class="directory-bar">
+    <div class="directory-nav" role="group" aria-label="Directory navigation">
+      <button type="button" class="files-up" title="Parent folder" aria-label="Parent folder" disabled><span aria-hidden="true">↑</span></button>
+      <button type="button" class="files-home" title="Home folder" aria-label="Home folder"><span aria-hidden="true">~</span></button>
+    </div>
     <input class="location" aria-label="Location" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off" enterkeyhint="go">
     <div class="directory-actions" role="group" aria-label="Filesystem actions">
       <button type="button" class="files-refresh" title="Refresh (F5)" aria-label="Refresh" aria-keyshortcuts="F5"><span aria-hidden="true">↻</span></button>

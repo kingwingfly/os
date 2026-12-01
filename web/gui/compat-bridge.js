@@ -81,6 +81,7 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
     settings: 'Opening Settings…',
     editor: 'Opening Editor…',
     preview: 'Opening Preview…',
+    present: 'Opening Present…',
     manual: 'Opening Manual…',
   };
   let initialTerminalMapped = false;
@@ -420,15 +421,45 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
     return openPreviewRequest({ op: 'open', path }, { speaker: true });
   }
 
-  async function presentFile(path, name = null) {
-    return openPreviewRequest({ op: 'present', path, name: name ?? null });
-  }
-
-  async function stopPresenting(name) {
+  async function openPresentRequest(req = { op: 'lobby' }) {
     if (!desktopActive) await waitDesktopReady();
     if (!supported || !desktopActive || !port) return null;
-    const pid = await port.request('gui_start', { program: 'preview', argv: ['--stop-present', String(name)] });
-    return { pid, device: `/dev/present/${name}` };
+    if (!initialTerminalMapped || !initialFilesMapped) preferredBootFocusApp = 'present';
+    const invoke = () => port.request('gui_present_open', { req });
+    const res = !nativeAppToSurface.has('present')
+      ? await startTrackedAppLaunch('present', invoke)
+      : await invoke();
+    const nativeId = nativeAppToSurface.get('present') ?? await waitForNativeSurface('present', 5000);
+    if (nativeId != null) {
+      void sendHostInput({ op: 'shell_input', action: { action: 'focus', surface_id: nativeId } });
+      focusNativeSurface(nativeId);
+    }
+    return res;
+  }
+
+  async function openPresent() {
+    return openPresentRequest({ op: 'lobby' });
+  }
+
+  async function presentFile(path, room = null, access = null) {
+    return openPresentRequest({ op: 'host', path, room: room ?? null, access: access ?? null });
+  }
+
+  async function joinPresentation(room) {
+    return openPresentRequest({ op: 'join', room: String(room ?? '') });
+  }
+
+  async function stopPresenting(room) {
+    const safe = encodeURIComponent(String(room ?? '').trim());
+    const response = await fetch(`/api/ws/channels/${safe}`, { method: 'DELETE', credentials: 'same-origin' });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(body?.error || `Failed to stop presentation (${response.status})`);
+    return body;
+  }
+
+  async function closePresent() {
+    if (!port) return;
+    await port.request('gui_close_app', { program: 'present-app' }).catch(() => {});
   }
 
   async function closePreview() {
@@ -1235,6 +1266,7 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
     else if (appId === 'files') await launchFiles();
     else if (appId === 'mounts') await openMounts('mounted');
     else if (appId === 'settings') await openSettings('accounts');
+    else if (appId === 'present') await openPresent();
     else if (appId === 'manual') await openManual(null);
   }
 
@@ -1281,6 +1313,8 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
         void openMounts('mounted');
       } else if (id === 'settings') {
         void openSettings('accounts');
+      } else if (id === 'present') {
+        void openPresent();
       } else if (id === 'terminal' || id === 'files') {
         void showApp(id);
       }
@@ -1751,8 +1785,11 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
     openPreview(path) { return openPreview(path); },
     openManual(command = null) { return openManual(command); },
     openSpeaker(path) { return openSpeaker(path); },
-    presentFile(path, name = null) { return presentFile(path, name); },
-    stopPresenting(name) { return stopPresenting(name); },
+    openPresent() { return openPresent(); },
+    presentFile(path, room = null, access = null) { return presentFile(path, room, access); },
+    joinPresentation(room) { return joinPresentation(room); },
+    stopPresenting(room) { return stopPresenting(room); },
+    closePresent() { return closePresent(); },
     closePreview() { return closePreview(); },
     setGameResolver(fn) { gameUrlResolver = typeof fn === 'function' ? fn : () => null; },
     mediaBroker,

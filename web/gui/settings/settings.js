@@ -109,7 +109,6 @@
     const devices = [];
     if (fd.has('dev_archive')) devices.push('archive');
     if (fd.has('dev_media')) devices.push('media');
-    if (fd.has('dev_present')) devices.push('present');
     if (fd.has('dev_snd')) devices.push('snd');
     const volumes = fd.has('volumes');
     const rawIds = String(fd.get('volume_ids') || '');
@@ -893,6 +892,18 @@
       const bindRes = root.querySelector('[data-iam-bind-res]');
       if (bindRes) bindRes.value = `org:${iamOrgSlug}`;
       loadIamOrgData(iamOrgSlug);
+    }
+  });
+
+  root.addEventListener('keydown', e => {
+    if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
+    if (!(e.target instanceof HTMLInputElement)) return;
+    const inline = e.target.closest('.iam-inline-form, .sysroot-create-form');
+    if (!inline) return;
+    const btn = inline.querySelector('button.btn-primary, button.btn-secondary');
+    if (btn && !btn.disabled) {
+      e.preventDefault();
+      btn.click();
     }
   });
 

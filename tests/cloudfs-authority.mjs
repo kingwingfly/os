@@ -451,7 +451,6 @@ test('L2 root seeding + EROFS, v2 statfs + non-root mknod, v2 FICLONE, and X-Pro
     [['sys'], 0o555],
     [['proc'], 0o555],
     [['dev', 'pts'], 0o755],
-    [['dev', 'present'], 0o755],
     [['dev', 'snd'], 0o755],
     [['mnt', 'local'], 0o755],
     [['mnt', 'shared'], 0o755],
@@ -477,7 +476,7 @@ test('L2 root seeding + EROFS, v2 statfs + non-root mknod, v2 FICLONE, and X-Pro
   assert.equal((await rpc(session, { unlink: { dir: etcEntry.handle, name: 'passwd' } })).errno, 'EROFS');
   assert.equal((await rpc(session, { unlink: { dir: etcEntry.handle, name: 'group' } })).errno, 'EROFS');
 
-  // (b) v2 Statfs free blocks > 0, and non-root signed-in Mknod on /dev/present and /dev/snd.
+  // (b) v2 Statfs free blocks > 0, and non-root signed-in Mknod on /dev/snd.
   const statfs = await rpc(session, 'statfs');
   const expectedFree = Number((1n << 50n) / 4096n);
   assert.equal(statfs.block_size, 4096);
@@ -488,7 +487,7 @@ test('L2 root seeding + EROFS, v2 statfs + non-root mknod, v2 FICLONE, and X-Pro
   assert.equal(statfs.name_max, 255);
 
   const tmp = await rpc(session, { lookup: { dir: root, name: 'tmp' } });
-  for (const driver of ['present', 'snd']) {
+  for (const driver of ['snd']) {
     const devDir = (await rpc(session, { walk: { dir: root, names: ['dev', driver] } })).entries.at(-1).handle;
     assert.equal(
       (await rpcAs(guestToken, session, { mknod: { dir: devDir, name: 'guest-dev', mode: 0o644, umask: 0o022, rdev: driver } })).errno,

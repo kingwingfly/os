@@ -30,6 +30,7 @@ pub mod socket;
 pub mod sysroot;
 pub mod system;
 pub mod volume;
+pub mod ws_ctl;
 
 pub use contract::{
     cowfs_ioctl, fs_magic, loop_ioctl, mount_flags, statfs_flags, umount_flags, unshare_flags,
@@ -603,13 +604,6 @@ pub const IN_IGNORED: u32 = 0x8000;
 /// The most watches a session has, as fs.inotify.max_user_watches bounds a user's.
 pub const WATCHES_MAX: usize = 128;
 
-/// The requests of /dev/present's driver: show a file (`{path}`), on a descriptor that writes
-/// it; ask to speak (`{withdraw}` to withdraw), on one that reads it; answer an ask (`{id,
-/// allow}`), as its owner; speak (`{sdp, mid}`), on one that writes it, which an answer gave.
-pub const PRESENT_SHOW: u32 = 0x5001;
-pub const PRESENT_ASK: u32 = 0x5002;
-pub const PRESENT_ANSWER: u32 = 0x5003;
-pub const PRESENT_SPEAK: u32 = 0x5004;
 /// The requests of /dev/snd's: send the sound (`{sdp, mid}`), on a descriptor that writes it;
 /// hear it, on one that reads it; answer what Realtime offered (`{session, sdp}`).
 pub const SND_PUBLISH: u32 = 0x5101;
@@ -1017,8 +1011,8 @@ pub enum Call {
         mode: u16,
     },
     /// A regular file, empty, as mknod(2) makes one with `S_IFREG` (what touch makes); or,
-    /// with `rdev`, a character device of that driver, in its directory (/dev/present,
-    /// /dev/snd), as its driver lets: signed in, a name free or the caller's own.
+    /// with `rdev`, a character device of that driver, in its directory (/dev/snd), as its
+    /// driver lets: signed in, a name free or the caller's own.
     Mknod {
         path: String,
         mode: u16,

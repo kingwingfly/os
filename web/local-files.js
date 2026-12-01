@@ -39,8 +39,8 @@ function isRemoteServerDevPath(raw, includeDir = false) {
     else parts.push(seg);
   }
   const norm = '/' + parts.join('/');
-  if (includeDir && (norm === '/dev/present' || norm === '/dev/snd')) return true;
-  return norm.startsWith('/dev/present/') || norm.startsWith('/dev/snd/');
+  if (includeDir && norm === '/dev/snd') return true;
+  return norm.startsWith('/dev/snd/');
 }
 
 const REMOTE_DEV_PATH_OPS = new Set([

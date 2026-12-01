@@ -87,11 +87,11 @@ test('unavailable browser storage explains the supported alternatives without cr
   await waitForMountsReady(page);
   const win = mountsFrame(page);
   await win.getByRole('tab', { name: 'Add / Connect', exact: true }).click();
-  await win.locator('[name=kind]').selectOption('storage');
+  await win.locator('[data-add-mode="storage"]').click();
   await win.getByRole('button', { name: 'Mount storage', exact: true }).click();
   await expect(win.locator('.mount-notice')).toContainText('Browser storage is unavailable in this session');
   expect(await page.evaluate(() => window.os.localMountList())).toEqual([]);
-  await win.locator('[name=kind]').selectOption('host');
+  await win.locator('[data-add-mode="host"]').click();
   const direct = await page.evaluate(() => typeof showDirectoryPicker === 'function');
   await expect(win.locator('[data-connect]')).toHaveText(direct ? 'Choose folder…' : 'Connect folder');
 });

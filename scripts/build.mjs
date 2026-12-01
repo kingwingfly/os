@@ -76,32 +76,23 @@ for (const [feature, profile, bins] of [
     await writeFile(join(out, bin + '_loader.js'), `importScripts('./${bin}.js');wasm_bindgen('./${bin}_bg.wasm').catch(e=>postMessage([0,false,String(e&&e.message||e)]));\n`);
   }
 }
-await build({ absWorkingDir: root, entryPoints: { bridge: 'web/app.js' },
-  splitting: true,
-  chunkNames: 'chunks/[name]-[hash]', bundle: true, format: 'esm', outdir: out, minify: true });
 // The WASI engine's process, a Worker of its own (web/wasi/process.js), and /usr/bin's binary:
 // uutils' coreutils, built for wasm32-wasip1 (rustup target add wasm32-wasip1).
 await build({ absWorkingDir: root, entryPoints: { 'wasi-process': 'web/wasi/process.js' }, bundle: true, format: 'iife', outdir: out, minify: true });
+const wasiProcessV = await fileVersion('wasi-process.js');
 // Local-only images must never use the container compiler. Binaryen is embedded in this
 // separate Worker and loaded only for a local launch, not by the page or cloud loader.
 await build({ absWorkingDir: root, entryPoints: { 'local-compiler': 'web/kernel/local-compiler.js' }, external: ['node:*'], bundle: true, format: 'esm', outdir: out, minify: true });
-await build({ absWorkingDir: root, entryPoints: { 'console-window': 'web/console-window.js' }, external: ['./pkg/*'], bundle: true, format: 'esm', outdir: out, minify: true });
-await build({ absWorkingDir: root, entryPoints: { 'gui-session': 'web/gui/session.js' }, bundle: true, format: 'esm', outdir: out, minify: true });
-for (const name of ['greeter', 'shell-session']) await build({ absWorkingDir: root, entryPoints: { [name]: 'web/' + name + '.js' }, external: ['./pkg/*'], bundle: true, format: 'esm', outdir: out, minify: true });
-for (const name of ['console-window.js', 'greeter.js', 'shell-session.js']) {
-  const bundlePath = join(out, name);
-  const src = await readFile(bundlePath, 'utf8');
-  const pinned = src.replace(/(['"])\.\/pkg\/frontend\.js\1/g, `$1./pkg/frontend.js?v=${frontendJsV}$1`);
-  if (pinned === src) throw new Error(`Expected ${name} to reference ./pkg/frontend.js`);
-  await writeFile(bundlePath, pinned);
-}
 await build({ absWorkingDir: root, entryPoints: { 'login-session': 'web/kernel/login.js' }, bundle: true, format: 'esm', outdir: out, minify: true });
+const loginSessionV = await fileVersion('login-session.js');
 await build({ absWorkingDir: root, entryPoints: { 'image-pager': 'web/kernel/image-pager.js' }, bundle: true, format: 'esm', outdir: out, minify: true });
 await build({ absWorkingDir: root, entryPoints: { 'offline-installer': 'web/kernel/offline-installer.js' }, bundle: true, format: 'esm', outdir: out, minify: true });
 await build({ absWorkingDir: root, entryPoints: { 'offline-sw': 'web/kernel/offline-installer.js' }, bundle: true, format: 'iife', outdir: out, minify: true });
 await build({ absWorkingDir: root, entryPoints: { 'sandbox-worker': 'web/kernel/sandbox-worker.js' }, external: ['node:*'], bundle: true, format: 'esm', outdir: out, minify: true });
 await build({ absWorkingDir: root, entryPoints: { 'kubelet-agent': 'web/kernel/kubelet-agent.js' }, external: ['node:*'], bundle: true, format: 'esm', outdir: out, minify: true });
 await build({ absWorkingDir: root, entryPoints: { 'netd-host': 'web/kernel/netd-host.js' }, external: ['node:*'], bundle: true, format: 'esm', outdir: out, minify: true });
+await build({ absWorkingDir: root, entryPoints: { 'ws-host': 'web/kernel/ws-host.js' }, external: ['node:*'], bundle: true, format: 'esm', outdir: out, minify: true });
+const wsHostV = await fileVersion('ws-host.js');
 await build({ absWorkingDir: root, entryPoints: { 'overlay-transport': 'web/kernel/overlay-transport.js' }, external: ['node:*'], bundle: true, format: 'esm', outdir: out, minify: true });
 // Remove obsolete pre-overhaul compiler and server-lease init artifacts.
 for (const name of ['wasi-asyncify.js', 'binaryen.js', 'init-owner.js']) await rm(join(out, name), { force: true });
@@ -113,7 +104,7 @@ await copy(join(target, 'coreutils/wasm32-wasip1/release/coreutils.wasm'), join(
 run('cargo', ['build', '--locked', '--release', '--target', 'wasm32-wasip1', '-p', 'os-utilities']);
 await copy(join(target, 'wasm32-wasip1/release/utilities.wasm'), join(out, 'usr/bin/utilities.wasm'));
 run('cargo', ['build', '--locked', '--release', '--target', 'wasm32-wasip1', '-p', 'os-services']);
-for (const name of ['supervise', 'init', 'early_init', 'mountd', 'exportd', 'kubelet', 'netd', 'compositor', 'desktop-shell', 'greeter', 'gui-sample-doc', 'gui-sample-pixel', 'osh', 'terminal', 'files', 'mounts', 'settings', 'editor', 'preview']) {
+for (const name of ['supervise', 'init', 'early_init', 'mountd', 'exportd', 'kubelet', 'netd', 'compositor', 'desktop-shell', 'greeter', 'gui-sample-doc', 'gui-sample-pixel', 'osh', 'terminal', 'files', 'mounts', 'settings', 'editor', 'preview', 'present-app']) {
   await copy(join(target, `wasm32-wasip1/release/${name}.wasm`), join(out, `usr/bin/${name}.wasm`));
 }
 run(process.execPath, ['scripts/build-shell.mjs', '--out-dir', out]);
@@ -121,7 +112,7 @@ run(process.execPath, ['scripts/build-shell.mjs', '--out-dir', out]);
 // browser contexts compile system tools directly without running Binaryen in-browser. Raw `.wasm`
 // binaries remain untouched for `/api/file`, inspection, and Release v2 packaging.
 const transformedDigests = {};
-const systemAssets = ['coreutils', 'utilities', 'dash', 'supervise', 'init', 'mountd', 'exportd', 'kubelet', 'netd', 'compositor', 'desktop-shell', 'greeter', 'gui-sample-doc', 'gui-sample-pixel', 'osh', 'terminal', 'files', 'mounts', 'settings', 'editor', 'preview'].map(name => `/usr/bin/${name}.wasm`);
+const systemAssets = ['coreutils', 'utilities', 'dash', 'supervise', 'init', 'mountd', 'exportd', 'kubelet', 'netd', 'compositor', 'desktop-shell', 'greeter', 'gui-sample-doc', 'gui-sample-pixel', 'osh', 'terminal', 'files', 'mounts', 'settings', 'editor', 'preview', 'present-app'].map(name => `/usr/bin/${name}.wasm`);
 for (const asset of systemAssets) {
   const raw = new Uint8Array(await readFile(join(out, asset)));
   const rv1 = await transformImage(binaryen, raw, 'resources-v1');
@@ -181,6 +172,13 @@ await writeFile(join(out, previewAsset), JSON.stringify({
   css: await readFile('web/gui/preview/preview.css', 'utf8'),
   js: await readFile('web/gui/preview/preview.js', 'utf8'),
 }));
+const presentAsset = '/usr/share/gui/present/present.json';
+await mkdir(dirname(join(out, presentAsset)), { recursive: true });
+await writeFile(join(out, presentAsset), JSON.stringify({
+  html: await readFile('web/gui/present/index.html', 'utf8'),
+  css: await readFile('web/gui/present/present.css', 'utf8'),
+  js: await readFile('web/gui/present/present.js', 'utf8'),
+}));
 const osConfigAsset = '/usr/share/os/config.json';
 await mkdir(dirname(join(out, osConfigAsset)), { recursive: true });
 await writeFile(join(out, osConfigAsset), JSON.stringify({ version: 1, games }));
@@ -191,7 +189,7 @@ const transformed = { format: LOCAL_FORMAT, digests: transformedDigests };
 // What the kernel's /usr says of its binaries (crates/worker/src/usr.rs), which it cannot ask the
 // assets: their sizes, plus pre-transformed sidecar integrity metadata.
 const sizes = {};
-for (const asset of [...systemAssets, docAsset, terminalAsset, filesAsset, mountsAsset, settingsAsset, editorAsset, previewAsset, osConfigAsset, associationsAsset, '/pkg/frontend_bg.wasm']) sizes[asset] = (await stat(join(out, asset))).size;
+for (const asset of [...systemAssets, docAsset, terminalAsset, filesAsset, mountsAsset, settingsAsset, editorAsset, previewAsset, presentAsset, osConfigAsset, associationsAsset, '/pkg/frontend_bg.wasm']) sizes[asset] = (await stat(join(out, asset))).size;
 await writeFile(join(out, 'usr/manifest.json'), JSON.stringify({ ...sizes, transformed }));
 await build({
   absWorkingDir: root,
@@ -200,8 +198,12 @@ await build({
   format: 'esm',
   outdir: out,
   minify: true,
-  define: { __OS_BUILD_TRANSFORMED__: JSON.stringify(transformed) },
+  define: {
+    __OS_BUILD_TRANSFORMED__: JSON.stringify(transformed),
+    __OS_WASI_PROCESS_V__: JSON.stringify(wasiProcessV),
+  },
 });
+const executorHostV = await fileVersion('executor-host.js');
 // The client kernel (crates/client-kernel), a classic dedicated Worker: no-modules wasm-bindgen,
 // imported by web/kernel/client.js, with the page's protocol module bundled into the bridge.
 run('cargo', ['build', '--locked', '-p', 'os-client-kernel', '--target', 'wasm32-unknown-unknown', '--release']);
@@ -219,8 +221,26 @@ await build({
     __OS_BUILD_ASSET_SIZES__: JSON.stringify(sizes),
     __OS_CLIENT_KERNEL_JS_V__: JSON.stringify(clientKernelJsV),
     __OS_CLIENT_KERNEL_WASM_V__: JSON.stringify(clientKernelWasmV),
+    __OS_EXECUTOR_HOST_V__: JSON.stringify(executorHostV),
+    __OS_WS_HOST_V__: JSON.stringify(wsHostV),
+    __OS_LOGIN_SESSION_V__: JSON.stringify(loginSessionV),
   },
 });
+const clientKernelWorkerV = await fileVersion('client-kernel.js');
+const pageWorkerDefine = { __OS_CLIENT_KERNEL_WORKER_V__: JSON.stringify(clientKernelWorkerV) };
+await build({ absWorkingDir: root, entryPoints: { bridge: 'web/app.js' },
+  splitting: true,
+  chunkNames: 'chunks/[name]-[hash]', bundle: true, format: 'esm', outdir: out, minify: true, define: pageWorkerDefine });
+await build({ absWorkingDir: root, entryPoints: { 'console-window': 'web/console-window.js' }, external: ['./pkg/*'], bundle: true, format: 'esm', outdir: out, minify: true, define: pageWorkerDefine });
+await build({ absWorkingDir: root, entryPoints: { 'gui-session': 'web/gui/session.js' }, bundle: true, format: 'esm', outdir: out, minify: true, define: pageWorkerDefine });
+for (const name of ['greeter', 'shell-session']) await build({ absWorkingDir: root, entryPoints: { [name]: 'web/' + name + '.js' }, external: ['./pkg/*'], bundle: true, format: 'esm', outdir: out, minify: true, define: pageWorkerDefine });
+for (const name of ['console-window.js', 'greeter.js', 'shell-session.js']) {
+  const bundlePath = join(out, name);
+  const src = await readFile(bundlePath, 'utf8');
+  const pinned = src.replace(/(['"])\.\/pkg\/frontend\.js\1/g, `$1./pkg/frontend.js?v=${frontendJsV}$1`);
+  if (pinned === src) throw new Error(`Expected ${name} to reference ./pkg/frontend.js`);
+  await writeFile(bundlePath, pinned);
+}
 for (const name of ['style.css', '_headers']) await copy('web/' + name, join(out, name));
 const assetVersions = {
   './style.css': await fileVersion('style.css'),

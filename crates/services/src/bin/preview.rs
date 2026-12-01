@@ -27,7 +27,7 @@ use os_gui_proto::{
     SurfaceSpec, frame, sha256_hex, take_frame,
 };
 use abi::socket::{MSG_CMSG_CLOEXEC, MSG_DONTWAIT, MSG_NOSIGNAL, SOCK_CLOEXEC, SOCK_NONBLOCK};
-use abi::{Call, Dirent, Errno, FdRef, Stat};
+use abi::{Call, Errno, FdRef, Stat};
 use os_posix::process::getuid;
 use os_posix::socket::{UnixListener, UnixStream};
 use os_preview::language;
@@ -38,18 +38,15 @@ use os_services::preview::{
     self, ARCHIVE_MAX, AudienceInfo, GAME_MANIFEST_MAX, Kind, LiveAsk, LiveAsking, LiveBarState,
     LiveSending, LiveVoice, MAX_PREVIEW_ASSEMBLED_BYTES, MAX_PREVIEW_CHUNKS, PDF_MAX,
     PLACES_REL_PATH, PlacesFile, PlacesLoadOutcome, PreviewControlReply, PreviewControlReq,
-    PreviewHostMsg, PreviewUiMsg, PreviewViewPayload, SystemOsConfig, TEXT_MAX,
-    default_present_name, group_name, load_places_file, load_system_os_config,
-    media_mime_from_name, sanitize_highlight_html, sanitize_svg, save_places_file_atomic,
-    to_cloud_path, validate_game_manifest,
+    PreviewHostMsg, PreviewUiMsg, PreviewViewPayload, SystemOsConfig, TEXT_MAX, group_name,
+    load_places_file, load_system_os_config, media_mime_from_name, sanitize_highlight_html,
+    sanitize_svg, save_places_file_atomic, to_cloud_path, validate_game_manifest,
 };
 use serde_json::{Value, json};
 
 const MAX_CONTROL_LINE_BYTES: usize = 16_384;
 const MAX_CONTROL_PEERS_PER_TICK: usize = 8;
 const MAX_OUTBOX_BYTES: usize = 6 << 20;
-const ACL_XATTR: &str = "system.posix_acl_access";
-const PRESENT_PREFIX: &str = "/dev/present";
 const RETRY_DELAYS_MS: [u64; 5] = [1_000, 2_000, 5_000, 10_000, 20_000];
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -202,231 +199,35 @@ fn is_cloud_signed_in_and_user(uid: u32) -> Option<(String, u32)> {
     Some((user.to_owned(), cloud_uid as u32))
 }
 
-/// Read a `/dev/present/*` device via POSIX `open(O_RDONLY)` + `pread` + `close`.
-fn read_present_device(device: &str) -> Result<Value, String> {
-    let opened_val = sys_call(Call::Open {
-        path: device.to_owned(),
-        flags: abi::O_RDONLY,
-        mode: 0,
-        size: None,
-        sha256: None,
-        version: None,
-    })
-    .map_err(|e| err_message(&e))?;
-    let fd = opened_val
-        .get("fd")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| "invalid open reply".to_owned())? as u32;
-    let mut bytes = Vec::new();
-    let mut offset = 0u64;
-    loop {
-        match sys_call(Call::Pread {
-            fd: Some(FdRef::Fd(fd)),
-            path: None,
-            offset,
-            count: 65_536,
-        }) {
-            Ok(v) => {
-                let data_val = v.get("data").cloned().unwrap_or(v);
-                let chunk: abi::Bytes = serde_json::from_value(data_val).unwrap_or_default();
-                if chunk.0.is_empty() {
-                    break;
-                }
-                offset = offset.saturating_add(chunk.0.len() as u64);
-                bytes.extend_from_slice(&chunk.0);
-                if bytes.len() > 256 * 1024 {
-                    break;
-                }
-            }
-            Err(e) => {
-                let _ = sys_call(Call::Close { fd: FdRef::Fd(fd) });
-                return Err(err_message(&e));
-            }
-        }
+fn handoff_to_present_app(uid: u32, path: &str) -> Result<(), String> {
+    let sock_path = format!("/run/user/{uid}/desktop-actions.sock");
+    let stream = UnixStream::connect(&sock_path)
+        .map_err(|e| format!("failed to contact desktop actions: {e:?}"))?;
+    let peer = stream
+        .peer_cred()
+        .map_err(|e| format!("desktop action peer check failed: {e:?}"))?;
+    if peer.uid != uid {
+        return Err("desktop action peer UID mismatch".into());
     }
-    let _ = sys_call(Call::Close { fd: FdRef::Fd(fd) });
-    let parsed: Value =
-        serde_json::from_slice(&bytes).map_err(|e| format!("invalid device response: {e}"))?;
-    Ok(parsed
-        .get("device")
-        .filter(|v| v.is_object())
-        .cloned()
-        .unwrap_or(parsed))
-}
-
-fn dev_ioctl_once(device: &str, flags: u32, request: u32, arg: Value) -> Result<Value, String> {
-    let opened_val = sys_call(Call::Open {
-        path: device.to_owned(),
-        flags,
-        mode: 0,
-        size: None,
-        sha256: None,
-        version: None,
-    })
-    .map_err(|e| err_message(&e))?;
-    let fd = opened_val
-        .get("fd")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| "invalid open reply".to_owned())? as u32;
-    let res = sys_call(Call::Ioctl {
-        fd: FdRef::Fd(fd),
-        request,
-        arg,
-    })
-    .map_err(|e| err_message(&e));
-    let _ = sys_call(Call::Close { fd: FdRef::Fd(fd) });
-    res
-}
-
-fn valid_device_segment(seg: &str) -> bool {
-    !seg.is_empty()
-        && seg.len() <= 128
-        && seg != "."
-        && seg != ".."
-        && !seg.contains('/')
-        && !seg.contains('\\')
-        && !seg.contains('\0')
-}
-
-fn validate_device_path(device: &str, prefix: &str) -> Result<String, String> {
-    let Some(seg) = device
-        .strip_prefix(prefix)
-        .and_then(|s| s.strip_prefix('/'))
-    else {
-        return Err(format!("invalid device path: {device}"));
-    };
-    if !valid_device_segment(seg) {
-        return Err(format!("invalid device name: {seg}"));
+    let req = json!({
+        "op": "present",
+        "mode": "host",
+        "path": path,
+    });
+    let line = format!("{req}\n");
+    send_all(&stream, line.as_bytes()).map_err(|e| format!("failed to launch Present: {e:?}"))?;
+    let reply = read_json_line(&stream, 15_000)?;
+    if reply.get("status").and_then(Value::as_i64).unwrap_or(1) == 0 {
+        Ok(())
+    } else {
+        let msg = reply
+            .get("stderr")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("failed to launch Present");
+        Err(msg.to_owned())
     }
-    Ok(format!("{prefix}/{seg}"))
-}
-
-fn dev_present_file(path: &str, name: Option<&str>) -> Result<Value, String> {
-    let dev_name = name
-        .map(str::to_owned)
-        .unwrap_or_else(|| default_present_name(path));
-    if !valid_device_segment(&dev_name) {
-        return Err(format!("invalid presentation name: {dev_name}"));
-    }
-    let device = format!("{PRESENT_PREFIX}/{dev_name}");
-    let st = stat_path(path).map_err(|e| err_message(&e))?;
-    let acl = sys_call(Call::Getxattr {
-        path: path.to_owned(),
-        name: ACL_XATTR.to_owned(),
-        nofollow: false,
-    })
-    .ok();
-    sys_call(Call::Mknod {
-        path: device.clone(),
-        mode: (st.mode & 0o666) as u16,
-        rdev: Some("present".to_owned()),
-    })
-    .map_err(|e| err_message(&e))?;
-    if let Some(acl_val) = acl
-        && let Ok(bytes) = serde_json::from_value::<abi::Bytes>(acl_val)
-    {
-        let _ = sys_call(Call::Setxattr {
-            path: device.clone(),
-            name: ACL_XATTR.to_owned(),
-            value: bytes,
-            flags: 0,
-            nofollow: false,
-        });
-    }
-    let mut info = dev_ioctl_once(
-        &device,
-        abi::O_WRONLY,
-        abi::PRESENT_SHOW,
-        json!({ "path": to_cloud_path(path) }),
-    )?;
-    if let Some(obj) = info.as_object_mut() {
-        obj.insert("device".into(), Value::String(device));
-    }
-    Ok(info)
-}
-
-fn dev_stop(device: &str) -> Result<(), String> {
-    let validated = validate_device_path(device, PRESENT_PREFIX)
-        .or_else(|_| validate_device_path(device, "/dev/snd"))?;
-    sys_call(Call::Unlink { path: validated })
-        .map(|_| ())
-        .map_err(|e| err_message(&e))
-}
-
-type PresentedBarInfo = (
-    Option<String>,
-    Vec<(String, String)>,
-    Vec<LiveAsk>,
-    Vec<LiveVoice>,
-);
-
-fn dev_list_presented_for_path(uid: u32, path: &str) -> PresentedBarInfo {
-    let Some((user, cloud_uid)) = is_cloud_signed_in_and_user(uid) else {
-        return (None, Vec::new(), Vec::new(), Vec::new());
-    };
-    let target = to_cloud_path(path);
-    let Ok(val) = sys_call(Call::Getdents {
-        path: PRESENT_PREFIX.to_owned(),
-        cookie: 0,
-        count: None,
-    }) else {
-        return (Some(user), Vec::new(), Vec::new(), Vec::new());
-    };
-    let Ok(entries) = serde_json::from_value::<Vec<Dirent>>(val) else {
-        return (Some(user), Vec::new(), Vec::new(), Vec::new());
-    };
-    let mut presented = Vec::new();
-    let mut asks = Vec::new();
-    let mut voices = Vec::new();
-    for entry in entries {
-        if entry.stat.as_ref().is_some_and(|st| st.uid == cloud_uid) {
-            let dev = format!("{PRESENT_PREFIX}/{}", entry.name);
-            if let Ok(d) = read_present_device(&dev)
-                && d.get("path").and_then(Value::as_str) == Some(target.as_str())
-            {
-                let ver = d
-                    .get("version")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                presented.push((dev.clone(), ver));
-                if let Some(arr) = d.get("asks").and_then(Value::as_array) {
-                    for a in arr {
-                        if let (Some(id), Some(name)) = (
-                            a.get("id").and_then(Value::as_str),
-                            a.get("name").and_then(Value::as_str),
-                        ) {
-                            asks.push(LiveAsk {
-                                id: id.to_owned(),
-                                name: name.to_owned(),
-                                presentation: dev.clone(),
-                            });
-                        }
-                    }
-                }
-                if let Some(arr) = d.get("voices").and_then(Value::as_array) {
-                    for v in arr {
-                        if let (Some(vdev), Some(speaker)) = (
-                            v.get("device").and_then(Value::as_str),
-                            v.get("speaker").and_then(Value::as_str),
-                        ) {
-                            voices.push(LiveVoice {
-                                device: vdev.to_owned(),
-                                speaker: speaker.to_owned(),
-                                presentation: dev.clone(),
-                                ask: v
-                                    .get("ask")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .to_owned(),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    }
-    (Some(user), presented, asks, voices)
 }
 
 fn send_all(stream: &UnixStream, bytes: &[u8]) -> Result<(), Errno> {
@@ -726,7 +527,6 @@ impl SeatConn {
 #[derive(Clone, Debug)]
 struct FollowingState {
     device: String,
-    version: String,
     path: String,
     owner: String,
     controller: bool,
@@ -751,6 +551,7 @@ struct ListeningStream {
     pending_listen_fd: Option<(u32, String)>,
 }
 
+#[allow(dead_code)]
 struct SpeakingState {
     presentation: String,
     ask_id: String,
@@ -949,20 +750,7 @@ impl PreviewApp {
     fn unfollow(&mut self) {
         self.attend_seq = self.attend_seq.wrapping_add(1);
         self.pending_attend_reqs.clear();
-        if let Some(pres) = self.asking_presentation.take() {
-            if self
-                .bar
-                .asking
-                .as_ref()
-                .is_some_and(|a| a.state == "asking")
-            {
-                let _ = dev_ioctl_once(
-                    &pres,
-                    abi::O_RDONLY,
-                    abi::PRESENT_ASK,
-                    json!({ "withdraw": true }),
-                );
-            }
+        if self.asking_presentation.take().is_some() {
             self.stop_speaking();
         }
         self.asking_id = None;
@@ -1003,17 +791,12 @@ impl PreviewApp {
     }
 
     fn refresh_bar_for_path(&mut self, path: &str) {
-        let (user, presented, asks, voices) = dev_list_presented_for_path(self.uid, path);
         self.bar.path = Some(path.to_owned());
-        self.bar.user = user;
+        self.bar.user = is_cloud_signed_in_and_user(self.uid).map(|(u, _)| u);
         self.bar_presented_versions.clear();
         self.bar.presented.clear();
-        for (dev, ver) in presented {
-            self.bar_presented_versions.insert(dev.clone(), ver);
-            self.bar.presented.push(dev);
-        }
-        self.bar.asks = asks;
-        self.bar.voices = voices;
+        self.bar.asks.clear();
+        self.bar.voices.clear();
         let _ = self.push_bar();
     }
 
@@ -1100,121 +883,6 @@ impl PreviewApp {
         }
     }
 
-    fn attend_presentation(&mut self, device: &str) -> Result<(), String> {
-        self.attend_seq = self.attend_seq.wrapping_add(1);
-        self.pending_attend_reqs.clear();
-        let info = read_present_device(device)?;
-        self.apply_attended_info(device, &info)
-    }
-
-    fn request_reattend_async(&mut self, device: &str) {
-        self.attend_seq = self.attend_seq.wrapping_add(1);
-        let seq = self.attend_seq;
-        let req_id = self.alloc_media_req();
-        self.pending_attend_reqs
-            .insert(req_id, (device.to_owned(), seq));
-        let _ = self.seat.queue(&ClientReq::MediaControl {
-            surface_id: self.surface_id,
-            request_id: req_id,
-            control: MediaControlOp::FetchPresentState {
-                device: device.to_owned(),
-            },
-        });
-    }
-
-    fn apply_attended_info(&mut self, device: &str, info: &Value) -> Result<(), String> {
-        let info = info.get("device").filter(|v| v.is_object()).unwrap_or(info);
-        let dev_name = info
-            .get("device")
-            .and_then(Value::as_str)
-            .unwrap_or(device)
-            .to_owned();
-        let version = info
-            .get("version")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let path = info
-            .get("path")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "presentation missing path".to_owned())?
-            .to_owned();
-        let owner = info
-            .get("owner")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let controller = info
-            .get("controller")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let kind_str = info.get("kind").and_then(Value::as_str).unwrap_or("");
-        let place = info
-            .get("place")
-            .and_then(Value::as_array)
-            .and_then(|arr| Some([arr.first()?.as_u64()? as u32, arr.get(1)?.as_u64()? as u32]));
-        if self.following.as_ref().map(|f| f.device.as_str()) != Some(dev_name.as_str()) {
-            self.declined_presentation = None;
-        }
-        self.following = Some(FollowingState {
-            device: dev_name.clone(),
-            version,
-            path: path.clone(),
-            owner,
-            controller,
-            ended: false,
-        });
-        self.sync_followed_devices();
-
-        if let Some(sound) = info.get("sound").and_then(Value::as_str)
-            && !self.listening.contains_key(sound)
-            && self.declined_presentation.as_deref() != Some(dev_name.as_str())
-        {
-            self.start_listening_sound(sound, sound, false, 0);
-        }
-        if let Some(voices) = info.get("voices").and_then(Value::as_array) {
-            for v in voices {
-                if let (Some(vdev), Some(speaker)) = (
-                    v.get("device").and_then(Value::as_str),
-                    v.get("speaker").and_then(Value::as_str),
-                ) {
-                    let ask = v.get("ask").and_then(Value::as_str);
-                    if ask != self.asking_id.as_deref() && !self.listening.contains_key(vdev) {
-                        self.start_listening_sound(vdev, &format!("{speaker} speaking"), true, 0);
-                    }
-                }
-            }
-        }
-
-        let cloud_mounted = is_cloud_signed_in_and_user(self.uid).is_some();
-        let view_path = if cloud_mounted && !path.starts_with("/mnt/cloud/") {
-            format!("/mnt/cloud{path}")
-        } else {
-            path.clone()
-        };
-        if let Some(at) = place {
-            self.heard.insert(view_path.clone(), at);
-            self.heard.insert(path.clone(), at);
-            let patch = if kind_str == "pdf" {
-                json!({ "present": true, "page": at[0] })
-            } else {
-                json!({ "slides": true, "slide": at })
-            };
-            self.places.merge(&view_path, patch);
-            self.persist_places();
-        } else {
-            let patch = if kind_str == "pdf" {
-                json!({ "present": true })
-            } else {
-                json!({ "slides": true })
-            };
-            self.places.merge(&view_path, patch);
-            self.persist_places();
-        }
-        self.open_path(&view_path, false, true)
-            .map_err(|e| e.text().to_owned())
-    }
-
     fn open_manual(&mut self, command: Option<&str>) -> Result<(), String> {
         let text = match command {
             Some(cmd) => match os_core::cli::page(cmd) {
@@ -1267,12 +935,6 @@ impl PreviewApp {
     }
 
     fn open_path(&mut self, path: &str, followed: bool, attending: bool) -> Result<(), Errno> {
-        if path.starts_with("/dev/present/") {
-            if let Err(err) = self.attend_presentation(path) {
-                self.show_error(path, &err)?;
-            }
-            return Ok(());
-        }
         if path.starts_with("/dev/snd/") {
             self.start_listening_sound(path, path, false, 0);
             return Ok(());
@@ -1999,140 +1661,17 @@ impl PreviewApp {
                 })?;
             }
             PreviewUiMsg::TogglePresenting { .. } => {
-                if !self.bar.presented.is_empty() {
-                    let devices = std::mem::take(&mut self.bar.presented);
-                    for dev in devices {
-                        if let Err(err) = dev_stop(&dev) {
-                            self.set_bar_note(err);
-                            return Ok(());
-                        }
-                    }
-                    self.bar_presented_versions.clear();
-                    self.push_bar()?;
-                } else {
-                    let Some(path) = self.current_path.clone() else {
-                        return Ok(());
-                    };
-                    match dev_present_file(&path, None) {
-                        Ok(made) => {
-                            let dev = made
-                                .get("device")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_owned();
-                            let ver = made
-                                .get("version")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_owned();
-                            if !dev.is_empty() {
-                                self.bar_presented_versions.insert(dev.clone(), ver);
-                                self.bar.presented = vec![dev];
-                            }
-                            self.push_bar()?;
-                        }
-                        Err(err) => self.set_bar_note(err),
-                    }
-                }
-            }
-            PreviewUiMsg::GoLive { keep, .. } => {
                 let Some(path) = self.current_path.clone() else {
                     return Ok(());
                 };
-                let req_id = self.alloc_media_req();
-                self.seat.queue(&ClientReq::MediaControl {
-                    surface_id: self.surface_id,
-                    request_id: req_id,
-                    control: MediaControlOp::GoLive { path, keep },
-                })?;
-            }
-            PreviewUiMsg::AskToSpeak {} => {
-                let Some(pres) = self.following.as_ref().map(|f| f.device.clone()) else {
-                    return Ok(());
-                };
-                match self.bar.asking.as_ref().map(|a| a.state.as_str()) {
-                    Some("asking") => {
-                        let _ = dev_ioctl_once(
-                            &pres,
-                            abi::O_RDONLY,
-                            abi::PRESENT_ASK,
-                            json!({ "withdraw": true }),
-                        );
-                        self.bar.asking = None;
-                        self.asking_presentation = None;
-                        self.asking_id = None;
-                        self.push_bar()?;
-                    }
-                    Some("connecting" | "speaking") => {
-                        self.stop_speaking();
-                    }
-                    _ => {
-                        self.asking_presentation = Some(pres.clone());
-                        self.bar.asking = Some(LiveAsking {
-                            state: "asking".into(),
-                            error: None,
-                        });
-                        self.push_bar()?;
-                        match dev_ioctl_once(&pres, abi::O_RDONLY, abi::PRESENT_ASK, Value::Null) {
-                            Ok(val) => {
-                                if let Some(id) = val.get("id").and_then(Value::as_str) {
-                                    self.asking_id = Some(id.to_owned());
-                                }
-                                if let Some(err) = val.get("error").and_then(Value::as_str) {
-                                    self.bar.asking = Some(LiveAsking {
-                                        state: "error".into(),
-                                        error: Some(err.to_owned()),
-                                    });
-                                    self.push_bar()?;
-                                }
-                            }
-                            Err(err) => {
-                                self.bar.asking = Some(LiveAsking {
-                                    state: "error".into(),
-                                    error: Some(err),
-                                });
-                                self.push_bar()?;
-                            }
-                        }
-                    }
+                if let Err(err) = handoff_to_present_app(self.uid, &path) {
+                    self.set_bar_note(err);
                 }
             }
-            PreviewUiMsg::AnswerAsk { id, allow } => {
-                let found = self
-                    .bar
-                    .asks
-                    .iter()
-                    .find(|a| a.id == id)
-                    .map(|a| a.presentation.clone());
-                if let Some(pres) = found {
-                    if allow {
-                        self.allowed_asks.insert(id.clone());
-                    }
-                    if let Err(err) = dev_ioctl_once(
-                        &pres,
-                        abi::O_WRONLY,
-                        abi::PRESENT_ANSWER,
-                        json!({ "id": id, "allow": allow }),
-                    ) {
-                        self.set_bar_note(err);
-                    }
-                    self.bar.asks.retain(|a| a.id != id);
-                    self.push_bar()?;
-                }
-            }
-            PreviewUiMsg::EndVoice { device } => {
-                if !self.bar.voices.iter().any(|v| v.device == device) {
-                    return Ok(());
-                }
-                match validate_device_path(&device, "/dev/snd") {
-                    Ok(valid) => {
-                        if let Err(err) = dev_stop(&valid) {
-                            self.set_bar_note(err);
-                        }
-                    }
-                    Err(err) => self.set_bar_note(err),
-                }
-            }
+            PreviewUiMsg::GoLive { .. }
+            | PreviewUiMsg::AskToSpeak {}
+            | PreviewUiMsg::AnswerAsk { .. }
+            | PreviewUiMsg::EndVoice { .. } => {}
         }
         Ok(())
     }
@@ -2300,39 +1839,6 @@ impl PreviewApp {
             MediaEventPayload::PresentBroadcast { path, column, row } => {
                 self.apply_present_update(&path, column, row, false)?;
             }
-            MediaEventPayload::PresentState {
-                request_id,
-                device,
-                body_json,
-                error,
-            } => {
-                let Some((expected_dev, seq)) = self.pending_attend_reqs.remove(&request_id) else {
-                    return Ok(());
-                };
-                if seq != self.attend_seq
-                    || self.following.as_ref().map(|f| f.device.as_str())
-                        != Some(expected_dev.as_str())
-                {
-                    return Ok(());
-                }
-                let ok = match (body_json, error) {
-                    (Some(raw), None) => serde_json::from_str::<Value>(&raw)
-                        .map_err(|e| e.to_string())
-                        .and_then(|val| self.apply_attended_info(&device, &val)),
-                    (_, Some(err)) => Err(err),
-                    (None, None) => Err("empty presentation state".into()),
-                };
-                if ok.is_err() {
-                    if let Some(f) = self.following.as_mut() {
-                        f.ended = true;
-                    }
-                    let aud = self
-                        .current_path
-                        .as_deref()
-                        .and_then(|p| self.audience_info(p));
-                    self.send_doc_msg(&PreviewHostMsg::AudienceUpdate { audience: aud })?;
-                }
-            }
             MediaEventPayload::SdpAnswer {
                 request_id,
                 stream_id,
@@ -2353,79 +1859,9 @@ impl PreviewApp {
                     }
                 }
             }
-            MediaEventPayload::MicOffer {
-                request_id,
-                stream_id,
-                sdp,
-                mid,
-            } => {
+            MediaEventPayload::MicOffer { request_id, .. } => {
                 self.pending_media_reqs.remove(&request_id);
-                let Some(sp) = self.speaking.as_mut().filter(|s| s.stream_id == stream_id) else {
-                    return Ok(());
-                };
-                let write_fd = match sp.granted_fd {
-                    Some(fd) => fd,
-                    None => match sys_call(Call::Open {
-                        path: sp.presentation.clone(),
-                        flags: abi::O_WRONLY,
-                        mode: 0,
-                        size: None,
-                        sha256: None,
-                        version: None,
-                    }) {
-                        Ok(v) => match v.get("fd").and_then(Value::as_u64) {
-                            Some(fd) => fd as u32,
-                            None => {
-                                self.stop_speaking();
-                                return Ok(());
-                            }
-                        },
-                        Err(e) => {
-                            let msg = err_message(&e);
-                            self.stop_speaking();
-                            self.bar.asking = Some(LiveAsking {
-                                state: "error".into(),
-                                error: Some(msg),
-                            });
-                            self.push_bar()?;
-                            return Ok(());
-                        }
-                    },
-                };
-                sp.write_fd = Some(write_fd);
-                let offer = json!({ "sdp": sdp, "mid": mid, "ask": sp.ask_id });
-                match sys_call(Call::Ioctl {
-                    fd: FdRef::Fd(write_fd),
-                    request: abi::PRESENT_SPEAK,
-                    arg: offer,
-                }) {
-                    Ok(ans) => {
-                        let answer_sdp = ans
-                            .get("sdp")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned();
-                        sp.device = ans.get("device").and_then(Value::as_str).map(str::to_owned);
-                        let req_id = self.alloc_media_req();
-                        self.seat.queue(&ClientReq::MediaControl {
-                            surface_id: self.surface_id,
-                            request_id: req_id,
-                            control: MediaControlOp::CaptureMicAnswer {
-                                stream_id,
-                                answer_sdp,
-                            },
-                        })?;
-                    }
-                    Err(e) => {
-                        let msg = err_message(&e);
-                        self.stop_speaking();
-                        self.bar.asking = Some(LiveAsking {
-                            state: "error".into(),
-                            error: Some(msg),
-                        });
-                        self.push_bar()?;
-                    }
-                }
+                self.stop_speaking();
             }
             MediaEventPayload::MicConnected { stream_id, .. } => {
                 if self
@@ -2694,13 +2130,6 @@ impl PreviewApp {
                 followed.get("name").and_then(Value::as_str),
                 followed.get("version").and_then(Value::as_str),
             ) {
-                let reattend = self
-                    .following
-                    .as_ref()
-                    .is_some_and(|f| f.device == name && f.version != version);
-                if reattend {
-                    self.request_reattend_async(name);
-                }
                 let rehear = self
                     .listening
                     .get(name)
@@ -2720,9 +2149,6 @@ impl PreviewApp {
         if let Some(device) = msg.get("device") {
             let name = device.get("name").and_then(Value::as_str).unwrap_or("");
             if device.get("replaced").and_then(Value::as_bool) == Some(true) {
-                if self.following.as_ref().is_some_and(|f| f.device == name) {
-                    self.request_reattend_async(name);
-                }
                 if self.listening.contains_key(name) {
                     let (label, is_voice) = self
                         .listening
@@ -2796,35 +2222,18 @@ impl PreviewApp {
                 None => &raw[..],
             };
             let reply = match serde_json::from_slice::<PreviewControlReq>(line) {
-                Ok(PreviewControlReq::Open { path }) => {
-                    if path.starts_with("/dev/present/") {
-                        match self.attend_presentation(&path) {
-                            Ok(()) => PreviewControlReply {
-                                ok: true,
-                                stdout: None,
-                                error: None,
-                            },
-                            Err(err) => PreviewControlReply {
-                                ok: false,
-                                stdout: None,
-                                error: Some(err),
-                            },
-                        }
-                    } else {
-                        match self.open_path(&path, false, false) {
-                            Ok(()) => PreviewControlReply {
-                                ok: true,
-                                stdout: None,
-                                error: None,
-                            },
-                            Err(e) => PreviewControlReply {
-                                ok: false,
-                                stdout: None,
-                                error: Some(e.text().to_owned()),
-                            },
-                        }
-                    }
-                }
+                Ok(PreviewControlReq::Open { path }) => match self.open_path(&path, false, false) {
+                    Ok(()) => PreviewControlReply {
+                        ok: true,
+                        stdout: None,
+                        error: None,
+                    },
+                    Err(e) => PreviewControlReply {
+                        ok: false,
+                        stdout: None,
+                        error: Some(e.text().to_owned()),
+                    },
+                },
                 Ok(PreviewControlReq::Manual { command }) => {
                     match self.open_manual(command.as_deref()) {
                         Ok(()) => PreviewControlReply {
@@ -2837,54 +2246,6 @@ impl PreviewApp {
                             stdout: None,
                             error: Some(err),
                         },
-                    }
-                }
-                Ok(PreviewControlReq::Present { path, name }) => {
-                    match dev_present_file(&path, name.as_deref()) {
-                        Ok(started) => {
-                            let dev = started
-                                .get("device")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_owned();
-                            let short = dev.rsplit('/').next().unwrap_or("");
-                            let _ = self.open_path(&path, false, false);
-                            PreviewControlReply {
-                                ok: true,
-                                stdout: Some(format!(
-                                    "Presenting {path} as {dev}: whoever may read it follows it with open {dev}; present --stop {short} ends it\n"
-                                )),
-                                error: None,
-                            }
-                        }
-                        Err(err) => PreviewControlReply {
-                            ok: false,
-                            stdout: None,
-                            error: Some(err),
-                        },
-                    }
-                }
-                Ok(PreviewControlReq::StopPresent { name }) => {
-                    if !valid_device_segment(&name) {
-                        PreviewControlReply {
-                            ok: false,
-                            stdout: None,
-                            error: Some(format!("invalid presentation name: {name}")),
-                        }
-                    } else {
-                        let dev = format!("{PRESENT_PREFIX}/{name}");
-                        match dev_stop(&dev) {
-                            Ok(()) => PreviewControlReply {
-                                ok: true,
-                                stdout: Some(format!("Stopped {dev}\n")),
-                                error: None,
-                            },
-                            Err(err) => PreviewControlReply {
-                                ok: false,
-                                stdout: None,
-                                error: Some(err),
-                            },
-                        }
                     }
                 }
                 Ok(PreviewControlReq::Focus {}) => {
@@ -3018,18 +2379,13 @@ fn run() -> Result<(), Errno> {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
-        println!(
-            "Usage: preview [--speaker] [--manual [CMD]] [--present [--name NAME]] [--stop-present NAME] [--] [PATH]"
-        );
+        println!("Usage: preview [--speaker] [--manual [CMD]] [--] [PATH]");
         return Ok(());
     }
 
     let mut speaker_mode = false;
     let mut manual_mode = false;
     let mut manual_cmd: Option<String> = None;
-    let mut present_mode = false;
-    let mut present_name: Option<String> = None;
-    let mut stop_present: Option<String> = None;
     let mut target_path: Option<String> = None;
 
     let mut i = 0;
@@ -3060,21 +2416,6 @@ fn run() -> Result<(), Errno> {
                     }
                     continue;
                 }
-                "--present" => {
-                    present_mode = true;
-                    i += 1;
-                    continue;
-                }
-                "--name" => {
-                    present_name = args.get(i + 1).cloned();
-                    i += 2;
-                    continue;
-                }
-                "--stop-present" => {
-                    stop_present = args.get(i + 1).cloned();
-                    i += 2;
-                    continue;
-                }
                 _ => {}
             }
         }
@@ -3082,35 +2423,6 @@ fn run() -> Result<(), Errno> {
             target_path = Some(a.to_owned());
         }
         i += 1;
-    }
-
-    if let Some(name) = stop_present {
-        if !valid_device_segment(&name) {
-            eprintln!("invalid presentation name: {name}");
-            std::process::exit(1);
-        }
-        let dev = format!("{PRESENT_PREFIX}/{name}");
-        match dev_stop(&dev) {
-            Ok(()) => {
-                println!("Stopped {dev}");
-                return Ok(());
-            }
-            Err(err) => {
-                eprintln!("{err}");
-                std::process::exit(1);
-            }
-        }
-    }
-
-    // Pre-validate `/dev/present/*` permission BEFORE mapping any window or forwarding,
-    // so denied access exits 1 with stderr and never pops up an empty Preview window.
-    if let Some(ref p) = target_path
-        && p.starts_with("/dev/present/")
-        && !present_mode
-        && let Err(err) = read_present_device(p)
-    {
-        eprintln!("{err}");
-        std::process::exit(1);
     }
 
     // Pre-validate `man <cmd>` before mapping a window.
@@ -3124,34 +2436,6 @@ fn run() -> Result<(), Errno> {
             eprintln!("No manual entry for {cmd}. Enter man for the index.");
         }
         std::process::exit(1);
-    }
-
-    // Pre-validate `--present` permission / device creation BEFORE mapping a window.
-    let mut initial_present_stdout: Option<String> = None;
-    let mut initial_present_info: Option<Value> = None;
-    if present_mode {
-        let Some(ref path) = target_path else {
-            eprintln!("Usage: present [-n NAME] FILE");
-            std::process::exit(2);
-        };
-        match dev_present_file(path, present_name.as_deref()) {
-            Ok(started) => {
-                let dev = started
-                    .get("device")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let short = dev.rsplit('/').next().unwrap_or("");
-                initial_present_stdout = Some(format!(
-                    "Presenting {path} as {dev}: whoever may read it follows it with open {dev}; present --stop {short} ends it\n"
-                ));
-                initial_present_info = Some(started);
-            }
-            Err(err) => {
-                eprintln!("{err}");
-                std::process::exit(1);
-            }
-        }
     }
 
     let uid = getuid();
@@ -3178,7 +2462,7 @@ fn run() -> Result<(), Errno> {
         if let Some(ref req) = forward_req
             && let Some(reply) = try_forward_to_existing(uid, req)?
         {
-            if let Some(out) = initial_present_stdout.or(reply.stdout) {
+            if let Some(out) = reply.stdout {
                 print!("{out}");
             }
             if !reply.ok {
@@ -3191,44 +2475,13 @@ fn run() -> Result<(), Errno> {
         }
     }
 
-    if let Some(out) = initial_present_stdout {
-        print!("{out}");
-        let _ = io::Write::flush(&mut io::stdout());
-    }
-
     let places_path = PathBuf::from(&home).join(PLACES_REL_PATH);
     let places_outcome = load_places_file(&places_path);
     let places_read_only = matches!(places_outcome, PlacesLoadOutcome::RefusedNewer(_));
-    let mut places = match places_outcome {
+    let places = match places_outcome {
         PlacesLoadOutcome::Loaded(p) => p,
         _ => PlacesFile::default(),
     };
-    if let (Some(path), Some(started)) = (&target_path, &initial_present_info) {
-        let kind = load_effective_associations(Some(&home))
-            .0
-            .resolve(path)
-            .kind;
-        let place = started.get("place").cloned();
-        let patch = if kind == "pdf" {
-            if let Some(p0) = place
-                .as_ref()
-                .and_then(|v| v.get(0))
-                .and_then(Value::as_u64)
-            {
-                json!({ "present": true, "page": p0 })
-            } else {
-                json!({ "present": true })
-            }
-        } else if let Some(arr) = place.filter(|v| v.is_array()) {
-            json!({ "slides": true, "slide": arr })
-        } else {
-            json!({ "slides": true })
-        };
-        places.merge(path, patch);
-        if !places_read_only {
-            let _ = save_places_file_atomic(&places_path, &places);
-        }
-    }
 
     let bundle_bytes = std::fs::read(PREVIEW_BUNDLE).map_err(|e| {
         eprintln!("preview: failed to read {PREVIEW_BUNDLE}: {e}");

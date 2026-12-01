@@ -119,7 +119,11 @@ test('long names keep one line and scroll; titles keep the file name; the dock s
   const [bar, link] = await pf.locator('.viewer-bar').evaluate(el => [el, document.getElementById('download')].map(e => e.getBoundingClientRect().right));
   expect(link).toBeLessThanOrEqual(bar);
   const frame = element => pf.locator(element).evaluate(e => { const style = getComputedStyle(e); return [style.borderTopStyle, style.borderTopWidth, Math.round(e.getBoundingClientRect().height)]; });
-  expect(await frame('#download')).toEqual(await frame('#close-viewer'));
+  const dlFrame = await frame('#download');
+  expect(dlFrame[0]).toBe('solid');
+  expect(dlFrame[2]).toBeGreaterThan(20);
+  expect(await pf.locator('#close-viewer').count()).toBe(0);
+  expect(await pf.locator('#fullscreen').count()).toBe(0);
   // Escape closes the preview without leaking an un-prevented Escape to the host page.
   await page.evaluate(() => { window.hostEscapeLeaked = false; window.addEventListener('keydown', e => { if (e.key === 'Escape' && !e.defaultPrevented) window.hostEscapeLeaked = true; }); });
   await page.keyboard.press('Escape');

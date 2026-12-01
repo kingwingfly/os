@@ -1,0 +1,1073 @@
+//! Generic authenticated & guest-capable WebSocket / Socket Channel Hub (`#122`).
+//!
+//! Provides application-agnostic pub/sub channels over standard WebSockets (`/api/ws/channels/:name`)
+//! and REST channel management (`/api/ws/channels`):
+//! - Retained opaque JSON `state` (late joiners receive latest state immediately on connect)
+//! - Ephemeral opaque `publish` broadcast messages
+//! - Peer presence (`peer_joined` / `peer_left`)
+//! - Direct owner <-> peer opaque messaging (`to_owner` / `to_peer`)
+//! - Channel visibility (`public` | `authenticated` | `private`) and per-user / per-peer write grants
+//!
+//! Zero application semantics (no slides, decks, or presentation concepts) live here; apps such as
+//! `/usr/bin/present` layer their own protocol on top of these channels over `/run/ws.sock`.
+
+use crate::api::Reply;
+use crate::auth;
+use crate::db::{Db, int, text, transact};
+use abi::ws_ctl::valid_channel_name;
+use os_core::permissions::{GUEST, Store, is_guest_id};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use worker::*;
+
+const MAX_WS_PAYLOAD_BYTES: usize = 64 * 1024;
+const MAX_CHANNEL_NAME_JSON_BYTES: usize = 64 * 1024;
+const CHANNEL_TAG_PREFIX: &str = "ch:";
+
+/// Idempotent schema creation inside `OsAuthority` SQLite (no `SCHEMA_VERSION` bump required).
+pub fn schema(sql: &SqlStorage) -> Result<()> {
+    sql.exec(
+        "CREATE TABLE IF NOT EXISTS ws_channels (
+            name TEXT PRIMARY KEY,
+            owner_uid INTEGER NOT NULL,
+            owner_name TEXT NOT NULL,
+            access TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            meta_json TEXT NOT NULL,
+            state_json TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        )",
+        None,
+    )?;
+    sql.exec(
+        "CREATE TABLE IF NOT EXISTS ws_channel_writers (
+            channel TEXT NOT NULL,
+            uid INTEGER NOT NULL,
+            username TEXT NOT NULL,
+            PRIMARY KEY (channel, uid)
+        )",
+        None,
+    )?;
+    Ok(())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WsChannelPeer {
+    /// Marker discriminating channel WebSockets from legacy `/api/events` `Line` attachments.
+    pub ws_channel: bool,
+    pub channel: String,
+    pub peer_id: String,
+    pub uid: u32,
+    pub name: String,
+    pub is_owner: bool,
+    pub writable: bool,
+    pub guest: bool,
+}
+
+impl WsChannelPeer {
+    pub fn of(ws: &WebSocket) -> Option<Self> {
+        ws.deserialize_attachment::<WsChannelPeer>()
+            .ok()
+            .flatten()
+            .filter(|p| p.ws_channel)
+    }
+
+    fn save(&self, ws: &WebSocket) {
+        let _ = ws.serialize_attachment(self);
+    }
+}
+
+pub fn is_channel_socket(ws: &WebSocket) -> bool {
+    WsChannelPeer::of(ws).is_some()
+}
+
+#[derive(Deserialize)]
+struct ChannelRow {
+    name: String,
+    owner_uid: u32,
+    owner_name: String,
+    access: String,
+    kind: String,
+    meta_json: String,
+    state_json: String,
+    created_at: u64,
+    updated_at: u64,
+}
+
+#[derive(Deserialize)]
+struct WriterRow {
+    uid: u32,
+    username: String,
+}
+
+struct ReqCreds {
+    key: Option<String>,
+    proc_token: Option<String>,
+}
+
+impl ReqCreds {
+    fn from_request(req: &Request) -> Self {
+        let key = auth::token_key(req);
+        let proc_token = req
+            .headers()
+            .get("X-Process-Token")
+            .ok()
+            .flatten()
+            .filter(|s| !s.is_empty());
+        Self { key, proc_token }
+    }
+}
+
+struct Caller {
+    uid: u32,
+    name: String,
+    guest: bool,
+}
+
+fn resolve_caller(db: &Db, creds: &ReqCreds) -> Caller {
+    if let Some(tok) = creds.proc_token.as_deref() {
+        let cookie_ns = creds
+            .key
+            .as_deref()
+            .map(|k| format!("session.{k}"))
+            .unwrap_or_default();
+        if let Some(cred) =
+            crate::creds::resolve_service_cred(db, tok, creds.key.is_some(), &cookie_ns)
+        {
+            let name = cred
+                .sa_principal()
+                .unwrap_or_else(|| db.username(cred.uid));
+            return Caller {
+                uid: cred.uid,
+                name,
+                guest: false,
+            };
+        }
+    }
+    let who = auth::identity(db, creds.key.as_deref());
+    let guest = is_guest_id(who.id);
+    let name = if guest {
+        "guest".to_owned()
+    } else {
+        db.username(who.id)
+    };
+    Caller {
+        uid: who.id,
+        name,
+        guest,
+    }
+}
+
+fn valid_access(s: &str) -> bool {
+    matches!(s, "public" | "authenticated" | "private")
+}
+
+fn valid_kind(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+fn get_channel(db: &Db, name: &str) -> Option<ChannelRow> {
+    db.rows::<ChannelRow>(
+        "SELECT name, owner_uid, owner_name, access, kind, meta_json, state_json, created_at, updated_at \
+         FROM ws_channels WHERE name = ?",
+        vec![text(name)],
+    )
+    .pop()
+}
+
+fn list_writers(db: &Db, channel: &str) -> Vec<WriterRow> {
+    db.rows::<WriterRow>(
+        "SELECT uid, username FROM ws_channel_writers WHERE channel = ? ORDER BY username",
+        vec![text(channel)],
+    )
+}
+
+fn is_db_writer(db: &Db, channel: &str, uid: u32) -> bool {
+    if is_guest_id(uid) {
+        return false;
+    }
+    !db.rows::<WriterRow>(
+        "SELECT uid, username FROM ws_channel_writers WHERE channel = ? AND uid = ?",
+        vec![text(channel), int(uid)],
+    )
+    .is_empty()
+}
+
+fn can_read(db: &Db, ch: &ChannelRow, caller: &Caller) -> bool {
+    if caller.uid == ch.owner_uid || caller.uid == 0 {
+        return true;
+    }
+    if is_db_writer(db, &ch.name, caller.uid) {
+        return true;
+    }
+    match ch.access.as_str() {
+        "public" => true,
+        "authenticated" => !caller.guest,
+        _ => false,
+    }
+}
+
+fn can_write(db: &Db, ch: &ChannelRow, caller: &Caller) -> bool {
+    if caller.uid == ch.owner_uid {
+        return true;
+    }
+    is_db_writer(db, &ch.name, caller.uid)
+}
+
+fn channel_json(db: &Db, ch: &ChannelRow, caller: &Caller, peer_count: usize) -> Value {
+    let meta: Value = serde_json::from_str(&ch.meta_json).unwrap_or_else(|_| json!({}));
+    let state: Value = serde_json::from_str(&ch.state_json).unwrap_or_else(|_| json!({}));
+    let writers: Vec<Value> = list_writers(db, &ch.name)
+        .into_iter()
+        .map(|w| json!({ "uid": w.uid, "username": w.username }))
+        .collect();
+    json!({
+        "name": ch.name,
+        "owner": ch.owner_name,
+        "owner_uid": ch.owner_uid,
+        "access": ch.access,
+        "kind": ch.kind,
+        "meta": meta,
+        "state": state,
+        "writers": writers,
+        "is_owner": caller.uid == ch.owner_uid,
+        "writable": can_write(db, ch, caller),
+        "peers": peer_count,
+        "created_at": ch.created_at,
+        "updated_at": ch.updated_at,
+    })
+}
+
+fn channel_tag(name: &str) -> String {
+    format!("{CHANNEL_TAG_PREFIX}{name}")
+}
+
+fn channel_sockets(state: &State, name: &str) -> Vec<WebSocket> {
+    state.get_websockets_with_tag(&channel_tag(name))
+}
+
+fn send_json(ws: &WebSocket, msg: &Value) {
+    let _ = ws.send_with_str(msg.to_string());
+}
+
+fn broadcast_channel(state: &State, name: &str, msg: &Value, except: Option<&WebSocket>) {
+    let encoded = msg.to_string();
+    for ws in channel_sockets(state, name) {
+        if except.is_some_and(|ex| ex.as_ref() == ws.as_ref()) {
+            continue;
+        }
+        let _ = ws.send_with_str(&encoded);
+    }
+}
+
+fn close_all_channel_sockets(state: &State, name: &str, reason_event: &str) {
+    let msg = json!({ "event": reason_event, "channel": name }).to_string();
+    for ws in channel_sockets(state, name) {
+        let _ = ws.send_with_str(&msg);
+        let _ = ws.close(Some(1000), Some(reason_event));
+    }
+}
+
+fn enforce_access_on_connected(state: &State, ch: &ChannelRow, writer_uids: &[u32]) {
+    for ws in channel_sockets(state, &ch.name) {
+        let Some(peer) = WsChannelPeer::of(&ws) else {
+            continue;
+        };
+        let allowed = peer.is_owner
+            || peer.writable
+            || (!peer.guest && writer_uids.contains(&peer.uid))
+            || match ch.access.as_str() {
+                "public" => true,
+                "authenticated" => !peer.guest,
+                _ => false,
+            };
+        if !allowed {
+            send_json(&ws, &json!({ "event": "revoked", "channel": ch.name }));
+            let _ = ws.close(Some(1000), Some("revoked"));
+        }
+    }
+}
+
+/// Handle HTTP REST and WebSocket upgrade requests under `/api/ws/...`.
+pub async fn handle(req: &mut Request, state: &State) -> Result<Response> {
+    let url = req.url()?;
+    let path = url.path().to_string();
+    let method = req.method();
+    let creds = ReqCreds::from_request(req);
+    let is_upgrade = req
+        .headers()
+        .get("Upgrade")?
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+
+    // WebSocket upgrade: `GET /api/ws/channels/:name`
+    if is_upgrade {
+        let Some(name) = path.strip_prefix("/api/ws/channels/") else {
+            return Reply::error("Invalid WebSocket channel path", 404).response();
+        };
+        if !valid_channel_name(name) {
+            return Reply::error("Invalid channel name", 400).response();
+        }
+        let name_owned = name.to_string();
+        let check = transact(state, move |db| {
+            let caller = resolve_caller(db, &creds);
+            let Some(ch) = get_channel(db, &name_owned) else {
+                return (Err(Reply::error("Channel not found", 404)), false);
+            };
+            if !can_read(db, &ch, &caller) {
+                return (Err(Reply::error("Permission denied", 403)), false);
+            }
+            let writers: Vec<Value> = list_writers(db, &ch.name)
+                .into_iter()
+                .map(|w| json!({ "uid": w.uid, "username": w.username }))
+                .collect();
+            let is_owner = caller.uid == ch.owner_uid;
+            let writable = can_write(db, &ch, &caller);
+            let meta: Value = serde_json::from_str(&ch.meta_json).unwrap_or_else(|_| json!({}));
+            let state_v: Value = serde_json::from_str(&ch.state_json).unwrap_or_else(|_| json!({}));
+            let peer = WsChannelPeer {
+                ws_channel: true,
+                channel: ch.name.clone(),
+                peer_id: auth::random_token()[..16].to_string(),
+                uid: caller.uid,
+                name: caller.name,
+                is_owner,
+                writable,
+                guest: caller.guest,
+            };
+            let welcome = json!({
+                "event": "welcome",
+                "channel": ch.name,
+                "owner": ch.owner_name,
+                "owner_uid": ch.owner_uid,
+                "peer_id": peer.peer_id,
+                "name": peer.name,
+                "uid": peer.uid,
+                "is_owner": is_owner,
+                "writable": writable,
+                "access": ch.access,
+                "kind": ch.kind,
+                "meta": meta,
+                "state": state_v,
+                "writers": writers,
+            });
+            (Ok((peer, welcome)), false)
+        })?;
+        let (peer, mut welcome) = match check {
+            Ok(v) => v,
+            Err(r) => return r.response(),
+        };
+
+        let existing = channel_sockets(state, name);
+        let mut peers_list: Vec<Value> = Vec::new();
+        for other in &existing {
+            if let Some(op) = WsChannelPeer::of(other) {
+                peers_list.push(json!({
+                    "peer_id": op.peer_id,
+                    "name": op.name,
+                    "uid": op.uid,
+                    "is_owner": op.is_owner,
+                    "writable": op.writable,
+                }));
+            }
+        }
+        peers_list.push(json!({
+            "peer_id": peer.peer_id,
+            "name": peer.name,
+            "uid": peer.uid,
+            "is_owner": peer.is_owner,
+            "writable": peer.writable,
+        }));
+        welcome["peers"] = Value::Array(peers_list);
+
+        let pair = WebSocketPair::new()?;
+        let tag = channel_tag(name);
+        state.accept_websocket_with_tags(&pair.server, &["ws-channel", &tag]);
+        peer.save(&pair.server);
+        send_json(&pair.server, &welcome);
+        broadcast_channel(
+            state,
+            name,
+            &json!({
+                "event": "peer_joined",
+                "channel": name,
+                "peer_id": peer.peer_id,
+                "name": peer.name,
+                "uid": peer.uid,
+                "is_owner": peer.is_owner,
+                "writable": peer.writable,
+            }),
+            Some(&pair.server),
+        );
+        return Response::from_websocket(pair.client);
+    }
+
+    // REST: `GET /api/ws/channels`
+    if method == Method::Get && path == "/api/ws/channels" {
+        let kind_filter = url
+            .query_pairs()
+            .find(|(k, _)| k == "kind")
+            .map(|(_, v)| v.into_owned());
+        let (rows, is_guest, caller_name) = transact(state, move |db| {
+            let caller = resolve_caller(db, &creds);
+            let rows = match kind_filter.as_deref() {
+                Some(k) if valid_kind(k) => db.rows::<ChannelRow>(
+                    "SELECT name, owner_uid, owner_name, access, kind, meta_json, state_json, created_at, updated_at \
+                     FROM ws_channels WHERE kind = ? ORDER BY updated_at DESC",
+                    vec![text(k)],
+                ),
+                _ => db.rows::<ChannelRow>(
+                    "SELECT name, owner_uid, owner_name, access, kind, meta_json, state_json, created_at, updated_at \
+                     FROM ws_channels ORDER BY updated_at DESC",
+                    vec![],
+                ),
+            };
+            let visible: Vec<(String, Value)> = rows
+                .into_iter()
+                .filter(|ch| can_read(db, ch, &caller))
+                .map(|ch| {
+                    let cname = ch.name.clone();
+                    let val = channel_json(db, &ch, &caller, 0);
+                    (cname, val)
+                })
+                .collect();
+            ((visible, caller.guest, caller.name), false)
+        })?;
+        let list: Vec<Value> = rows
+            .into_iter()
+            .map(|(cname, mut val)| {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("peers".into(), json!(channel_sockets(state, &cname).len()));
+                }
+                val
+            })
+            .collect();
+        return Reply::ok(json!({
+            "authenticated": !is_guest,
+            "user": if is_guest { Value::Null } else { json!(caller_name) },
+            "channels": list,
+        }))
+        .response();
+    }
+
+    // REST: `POST /api/ws/channels`
+    if method == Method::Post && path == "/api/ws/channels" {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct CreateReq {
+            name: String,
+            #[serde(default)]
+            access: Option<String>,
+            #[serde(default)]
+            kind: Option<String>,
+            #[serde(default)]
+            meta: Option<Value>,
+            #[serde(default)]
+            state: Option<Value>,
+        }
+        let Ok(body) = req.json::<CreateReq>().await else {
+            return Reply::error("Invalid create channel request", 400).response();
+        };
+        if !valid_channel_name(&body.name) {
+            return Reply::error("Invalid channel name (use [a-z0-9][a-z0-9._-]{0,63})", 400)
+                .response();
+        }
+        let access = body.access.unwrap_or_else(|| "public".into());
+        if !valid_access(&access) {
+            return Reply::error("Invalid access (use public, authenticated, or private)", 400)
+                .response();
+        }
+        let kind = body.kind.unwrap_or_else(|| "generic".into());
+        if !valid_kind(&kind) {
+            return Reply::error("Invalid channel kind", 400).response();
+        }
+        let meta_json = body.meta.unwrap_or_else(|| json!({})).to_string();
+        let state_json = body.state.unwrap_or_else(|| json!({})).to_string();
+        if meta_json.len() > MAX_CHANNEL_NAME_JSON_BYTES
+            || state_json.len() > MAX_CHANNEL_NAME_JSON_BYTES
+        {
+            return Reply::error("Channel payload exceeds 64 KiB limit", 413).response();
+        }
+        let name_for_broadcast = body.name.clone();
+        let ch_name = body.name;
+        let result = transact(state, move |db| {
+            let caller = resolve_caller(db, &creds);
+            if caller.guest {
+                return (
+                    Err(Reply::error(
+                        "Sign in to open a channel; guests may only join public channels",
+                        403,
+                    )),
+                    false,
+                );
+            }
+            if let Some(existing) = get_channel(db, &ch_name)
+                && existing.owner_uid != caller.uid
+                && caller.uid != 0
+            {
+                let msg = format!("Channel '{ch_name}' is already owned by another account");
+                return (Err(Reply::error(&msg, 409)), false);
+            }
+            let now = auth::now();
+            let replaced = get_channel(db, &ch_name).is_some();
+            db.run(
+                "INSERT INTO ws_channels(name, owner_uid, owner_name, access, kind, meta_json, state_json, created_at, updated_at) \
+                 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT(name) DO UPDATE SET \
+                   owner_uid = excluded.owner_uid, owner_name = excluded.owner_name, \
+                   access = excluded.access, kind = excluded.kind, \
+                   meta_json = excluded.meta_json, state_json = excluded.state_json, \
+                   updated_at = excluded.updated_at",
+                vec![
+                    text(&ch_name),
+                    int(caller.uid),
+                    text(&caller.name),
+                    text(&access),
+                    text(&kind),
+                    text(&meta_json),
+                    text(&state_json),
+                    int(now),
+                    int(now),
+                ],
+            );
+            let ch = get_channel(db, &ch_name).unwrap();
+            let resp = channel_json(db, &ch, &caller, 0);
+            (Ok((resp, replaced, ch)), true)
+        })?;
+        return match result {
+            Ok((mut resp, replaced, ch)) => {
+                if let Some(obj) = resp.as_object_mut() {
+                    obj.insert("peers".into(), json!(channel_sockets(state, &name_for_broadcast).len()));
+                }
+                if replaced {
+                    let meta: Value = serde_json::from_str(&ch.meta_json).unwrap_or_default();
+                    let st: Value = serde_json::from_str(&ch.state_json).unwrap_or_default();
+                    broadcast_channel(
+                        state,
+                        &name_for_broadcast,
+                        &json!({
+                            "event": "state",
+                            "channel": name_for_broadcast,
+                            "meta": meta,
+                            "state": st,
+                        }),
+                        None,
+                    );
+                }
+                let mut r = Reply::ok(json!({ "channel": resp }));
+                r.status = if replaced { 200 } else { 201 };
+                r.response()
+            }
+            Err(r) => r.response(),
+        };
+    }
+
+    // Channel-specific REST: `/api/ws/channels/:name`
+    let Some(name) = path.strip_prefix("/api/ws/channels/") else {
+        return Reply::error("Not found", 404).response();
+    };
+    if !valid_channel_name(name) {
+        return Reply::error("Invalid channel name", 400).response();
+    }
+    let name_owned = name.to_string();
+
+    match method {
+        Method::Get => {
+            let name_q = name_owned.clone();
+            let res = transact(state, move |db| {
+                let caller = resolve_caller(db, &creds);
+                let Some(ch) = get_channel(db, &name_q) else {
+                    return (Err(Reply::error("Channel not found", 404)), false);
+                };
+                if !can_read(db, &ch, &caller) {
+                    return (Err(Reply::error("Permission denied", 403)), false);
+                }
+                (Ok(channel_json(db, &ch, &caller, 0)), false)
+            })?;
+            match res {
+                Ok(mut val) => {
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("peers".into(), json!(channel_sockets(state, &name_owned).len()));
+                    }
+                    Reply::ok(json!({ "channel": val })).response()
+                }
+                Err(r) => r.response(),
+            }
+        }
+        Method::Patch => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct PatchReq {
+                #[serde(default)]
+                access: Option<String>,
+                #[serde(default)]
+                meta: Option<Value>,
+                #[serde(default)]
+                state: Option<Value>,
+                #[serde(default)]
+                add_writer: Option<String>,
+                #[serde(default)]
+                remove_writer: Option<String>,
+            }
+            let Ok(body) = req.json::<PatchReq>().await else {
+                return Reply::error("Invalid channel update request", 400).response();
+            };
+            if let Some(ref a) = body.access
+                && !valid_access(a)
+            {
+                return Reply::error("Invalid access value", 400).response();
+            }
+            let has_state = body.state.is_some();
+            let has_access = body.access.is_some();
+            let name_q = name_owned.clone();
+            let updated = transact(state, move |db| {
+                let caller = resolve_caller(db, &creds);
+                let Some(mut ch) = get_channel(db, &name_q) else {
+                    return (Err(Reply::error("Channel not found", 404)), false);
+                };
+                let is_owner = caller.uid == ch.owner_uid;
+                let needs_owner = body.access.is_some()
+                    || body.add_writer.is_some()
+                    || body.remove_writer.is_some();
+                if needs_owner && !is_owner {
+                    return (
+                        Err(Reply::error(
+                            "Only the channel owner may change access or writers",
+                            403,
+                        )),
+                        false,
+                    );
+                }
+                if !needs_owner && !can_write(db, &ch, &caller) {
+                    return (Err(Reply::error("Write permission denied", 403)), false);
+                }
+                if let Some(ref a) = body.access {
+                    ch.access = a.clone();
+                }
+                if let Some(ref m) = body.meta {
+                    let s = m.to_string();
+                    if s.len() > MAX_CHANNEL_NAME_JSON_BYTES {
+                        return (Err(Reply::error("Meta exceeds 64 KiB", 413)), false);
+                    }
+                    ch.meta_json = s;
+                }
+                if let Some(ref st) = body.state {
+                    let s = st.to_string();
+                    if s.len() > MAX_CHANNEL_NAME_JSON_BYTES {
+                        return (Err(Reply::error("State exceeds 64 KiB", 413)), false);
+                    }
+                    ch.state_json = s;
+                }
+                let mut writer_event: Option<(u32, bool)> = None;
+                if let Some(ref uname) = body.add_writer {
+                    let Some(u) = db.user(uname) else {
+                        let msg = format!("Unknown user '{uname}'");
+                        return (Err(Reply::error(&msg, 404)), false);
+                    };
+                    if u.id == GUEST || is_guest_id(u.id) {
+                        return (
+                            Err(Reply::error(
+                                "Cannot add guest as persistent writer",
+                                400,
+                            )),
+                            false,
+                        );
+                    }
+                    db.run(
+                        "INSERT INTO ws_channel_writers(channel, uid, username) VALUES(?, ?, ?) \
+                         ON CONFLICT(channel, uid) DO UPDATE SET username = excluded.username",
+                        vec![text(&ch.name), int(u.id), text(uname)],
+                    );
+                    writer_event = Some((u.id, true));
+                }
+                if let Some(ref uname) = body.remove_writer
+                    && let Some(u) = db.user(uname)
+                {
+                    db.run(
+                        "DELETE FROM ws_channel_writers WHERE channel = ? AND uid = ?",
+                        vec![text(&ch.name), int(u.id)],
+                    );
+                    writer_event = Some((u.id, false));
+                }
+                let now = auth::now();
+                db.run(
+                    "UPDATE ws_channels SET access = ?, meta_json = ?, state_json = ?, updated_at = ? WHERE name = ?",
+                    vec![
+                        text(&ch.access),
+                        text(&ch.meta_json),
+                        text(&ch.state_json),
+                        int(now),
+                        text(&ch.name),
+                    ],
+                );
+                let writer_uids: Vec<u32> = list_writers(db, &ch.name)
+                    .into_iter()
+                    .map(|w| w.uid)
+                    .collect();
+                let resp = channel_json(db, &ch, &caller, 0);
+                (Ok((resp, ch, writer_event, writer_uids)), true)
+            })?;
+            match updated {
+                Ok((mut resp, ch, writer_event, writer_uids)) => {
+                    if has_access {
+                        enforce_access_on_connected(state, &ch, &writer_uids);
+                    }
+                    if let Some((target_uid, writable)) = writer_event {
+                        for ws in channel_sockets(state, &name_owned) {
+                            if let Some(mut peer) = WsChannelPeer::of(&ws)
+                                && peer.uid == target_uid
+                                && !peer.is_owner
+                            {
+                                peer.writable = writable;
+                                peer.save(&ws);
+                                send_json(
+                                    &ws,
+                                    &json!({ "event": "access", "channel": name_owned, "writable": writable }),
+                                );
+                            }
+                        }
+                    }
+                    if has_state {
+                        let st: Value = serde_json::from_str(&ch.state_json).unwrap_or_default();
+                        broadcast_channel(
+                            state,
+                            &name_owned,
+                            &json!({ "event": "state", "channel": name_owned, "state": st }),
+                            None,
+                        );
+                    }
+                    if has_access {
+                        broadcast_channel(
+                            state,
+                            &name_owned,
+                            &json!({ "event": "channel_updated", "channel": name_owned, "access": ch.access }),
+                            None,
+                        );
+                    }
+                    if let Some(obj) = resp.as_object_mut() {
+                        obj.insert("peers".into(), json!(channel_sockets(state, &name_owned).len()));
+                    }
+                    Reply::ok(json!({ "channel": resp })).response()
+                }
+                Err(r) => r.response(),
+            }
+        }
+        Method::Delete => {
+            let name_q = name_owned.clone();
+            let deleted = transact(state, move |db| {
+                let caller = resolve_caller(db, &creds);
+                let Some(ch) = get_channel(db, &name_q) else {
+                    return (Err(Reply::error("Channel not found", 404)), false);
+                };
+                if ch.owner_uid != caller.uid && caller.uid != 0 {
+                    return (Err(Reply::error("Permission denied", 403)), false);
+                }
+                db.run("DELETE FROM ws_channel_writers WHERE channel = ?", vec![text(&name_q)]);
+                db.run("DELETE FROM ws_channels WHERE name = ?", vec![text(&name_q)]);
+                (Ok(()), true)
+            })?;
+            match deleted {
+                Ok(()) => {
+                    close_all_channel_sockets(state, &name_owned, "closed");
+                    Reply::ok(json!({ "closed": name_owned })).response()
+                }
+                Err(r) => r.response(),
+            }
+        }
+        _ => Reply::error("Method not allowed", 405).response(),
+    }
+}
+
+/// Handle an incoming WebSocket text message on a channel socket.
+pub fn on_message(state: &State, ws: &WebSocket, raw: &str) {
+    if raw == "ping" {
+        let _ = ws.send_with_str("pong");
+        return;
+    }
+    if raw.len() > MAX_WS_PAYLOAD_BYTES {
+        send_json(ws, &json!({ "event": "error", "error": "message exceeds 64 KiB" }));
+        return;
+    }
+    let Some(peer) = WsChannelPeer::of(ws) else {
+        return;
+    };
+    let Ok(msg) = serde_json::from_str::<Value>(raw) else {
+        send_json(ws, &json!({ "event": "error", "error": "invalid json" }));
+        return;
+    };
+    let op = msg.get("op").and_then(Value::as_str).unwrap_or("");
+    let channel = peer.channel.clone();
+
+    match op {
+        "state" => {
+            let Some(new_state) = msg.get("state").cloned() else {
+                send_json(ws, &json!({ "event": "error", "error": "missing state" }));
+                return;
+            };
+            let state_json = new_state.to_string();
+            let ch_q = channel.clone();
+            let peer_writable = peer.writable;
+            let peer_is_owner = peer.is_owner;
+            let peer_uid = peer.uid;
+            let allowed = transact(state, move |db| {
+                let Some(_ch) = get_channel(db, &ch_q) else {
+                    return (Err("channel closed"), false);
+                };
+                let ok = peer_writable || peer_is_owner || is_db_writer(db, &ch_q, peer_uid);
+                if !ok {
+                    return (Err("write permission denied"), false);
+                }
+                db.run(
+                    "UPDATE ws_channels SET state_json = ?, updated_at = ? WHERE name = ?",
+                    vec![text(&state_json), int(auth::now()), text(&ch_q)],
+                );
+                (Ok(()), true)
+            });
+            match allowed {
+                Ok(Ok(())) => {
+                    broadcast_channel(
+                        state,
+                        &channel,
+                        &json!({
+                            "event": "state",
+                            "channel": channel,
+                            "from_peer": peer.peer_id,
+                            "from_name": peer.name,
+                            "state": new_state,
+                        }),
+                        Some(ws),
+                    );
+                }
+                Ok(Err(why)) => send_json(ws, &json!({ "event": "error", "error": why })),
+                Err(_) => {}
+            }
+        }
+        "publish" => {
+            let Some(payload) = msg.get("payload").cloned() else {
+                send_json(ws, &json!({ "event": "error", "error": "missing payload" }));
+                return;
+            };
+            let ch_q = channel.clone();
+            let peer_writable = peer.writable;
+            let peer_is_owner = peer.is_owner;
+            let peer_uid = peer.uid;
+            let ok = transact(state, move |db| {
+                let exists = get_channel(db, &ch_q).is_some();
+                let can = exists
+                    && (peer_writable || peer_is_owner || is_db_writer(db, &ch_q, peer_uid));
+                (can, false)
+            })
+            .unwrap_or(false);
+            if !ok {
+                send_json(ws, &json!({ "event": "error", "error": "write permission denied" }));
+                return;
+            }
+            broadcast_channel(
+                state,
+                &channel,
+                &json!({
+                    "event": "message",
+                    "channel": channel,
+                    "from_peer": peer.peer_id,
+                    "from_name": peer.name,
+                    "payload": payload,
+                }),
+                Some(ws),
+            );
+        }
+        "to_owner" => {
+            let Some(payload) = msg.get("payload").cloned() else {
+                return;
+            };
+            let out = json!({
+                "event": "from_peer",
+                "channel": channel,
+                "peer_id": peer.peer_id,
+                "name": peer.name,
+                "uid": peer.uid,
+                "payload": payload,
+            });
+            for sock in channel_sockets(state, &channel) {
+                if let Some(p) = WsChannelPeer::of(&sock)
+                    && p.is_owner
+                {
+                    send_json(&sock, &out);
+                }
+            }
+        }
+        "to_peer" => {
+            if !peer.is_owner {
+                send_json(ws, &json!({ "event": "error", "error": "owner only" }));
+                return;
+            }
+            let Some(target) = msg.get("peer_id").and_then(Value::as_str) else {
+                return;
+            };
+            let Some(payload) = msg.get("payload").cloned() else {
+                return;
+            };
+            let out = json!({
+                "event": "from_owner",
+                "channel": channel,
+                "payload": payload,
+            });
+            for sock in channel_sockets(state, &channel) {
+                if let Some(p) = WsChannelPeer::of(&sock)
+                    && p.peer_id == target
+                {
+                    send_json(&sock, &out);
+                }
+            }
+        }
+        "set_access" => {
+            if !peer.is_owner {
+                send_json(ws, &json!({ "event": "error", "error": "owner only" }));
+                return;
+            }
+            let Some(access) = msg.get("access").and_then(Value::as_str) else {
+                return;
+            };
+            if !valid_access(access) {
+                send_json(ws, &json!({ "event": "error", "error": "invalid access" }));
+                return;
+            }
+            let acc = access.to_string();
+            let ch_q = channel.clone();
+            if let Ok(Some((ch, writer_uids))) = transact(state, move |db| {
+                if let Some(mut ch) = get_channel(db, &ch_q) {
+                    ch.access = acc.clone();
+                    db.run(
+                        "UPDATE ws_channels SET access = ?, updated_at = ? WHERE name = ?",
+                        vec![text(&ch.access), int(auth::now()), text(&ch_q)],
+                    );
+                    let writer_uids: Vec<u32> = list_writers(db, &ch_q)
+                        .into_iter()
+                        .map(|w| w.uid)
+                        .collect();
+                    (Some((ch, writer_uids)), true)
+                } else {
+                    (None, false)
+                }
+            }) {
+                enforce_access_on_connected(state, &ch, &writer_uids);
+            }
+            broadcast_channel(
+                state,
+                &channel,
+                &json!({ "event": "channel_updated", "channel": channel, "access": access }),
+                None,
+            );
+        }
+        "grant_writer" | "revoke_writer" => {
+            if !peer.is_owner {
+                send_json(ws, &json!({ "event": "error", "error": "owner only" }));
+                return;
+            }
+            let grant = op == "grant_writer";
+            if let Some(target_peer_id) = msg.get("peer_id").and_then(Value::as_str) {
+                for sock in channel_sockets(state, &channel) {
+                    if let Some(mut p) = WsChannelPeer::of(&sock)
+                        && p.peer_id == target_peer_id
+                        && !p.is_owner
+                    {
+                        p.writable = grant;
+                        p.save(&sock);
+                        send_json(
+                            &sock,
+                            &json!({ "event": "access", "channel": channel, "writable": grant }),
+                        );
+                    }
+                }
+            } else if let Some(username) = msg.get("username").and_then(Value::as_str) {
+                let uname = username.to_string();
+                let ch_q = channel.clone();
+                let res = transact(state, move |db| {
+                    let Some(u) = db.user(&uname) else {
+                        return (Err(format!("Unknown user '{uname}'")), false);
+                    };
+                    if grant {
+                        if u.id == GUEST || is_guest_id(u.id) {
+                            return (Err("Cannot grant persistent writer to guest".into()), false);
+                        }
+                        db.run(
+                            "INSERT INTO ws_channel_writers(channel, uid, username) VALUES(?, ?, ?) \
+                             ON CONFLICT(channel, uid) DO UPDATE SET username = excluded.username",
+                            vec![text(&ch_q), int(u.id), text(&uname)],
+                        );
+                    } else {
+                        db.run(
+                            "DELETE FROM ws_channel_writers WHERE channel = ? AND uid = ?",
+                            vec![text(&ch_q), int(u.id)],
+                        );
+                    }
+                    let writers: Vec<Value> = list_writers(db, &ch_q)
+                        .into_iter()
+                        .map(|w| json!({ "uid": w.uid, "username": w.username }))
+                        .collect();
+                    (Ok((u.id, writers)), true)
+                });
+                match res {
+                    Ok(Ok((target_uid, writers))) => {
+                        for sock in channel_sockets(state, &channel) {
+                            if let Some(mut p) = WsChannelPeer::of(&sock) {
+                                if p.uid == target_uid && !p.is_owner {
+                                    p.writable = grant;
+                                    p.save(&sock);
+                                    send_json(
+                                        &sock,
+                                        &json!({ "event": "access", "channel": channel, "writable": grant }),
+                                    );
+                                }
+                                if p.is_owner {
+                                    send_json(
+                                        &sock,
+                                        &json!({ "event": "writers_updated", "channel": channel, "writers": writers }),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Ok(Err(why)) => send_json(ws, &json!({ "event": "error", "error": why })),
+                    Err(_) => {}
+                }
+            }
+        }
+        "close" => {
+            if !peer.is_owner && peer.uid != 0 {
+                send_json(ws, &json!({ "event": "error", "error": "owner only" }));
+                return;
+            }
+            let ch_q = channel.clone();
+            let _ = transact(state, move |db| {
+                db.run("DELETE FROM ws_channel_writers WHERE channel = ?", vec![text(&ch_q)]);
+                db.run("DELETE FROM ws_channels WHERE name = ?", vec![text(&ch_q)]);
+                ((), true)
+            });
+            close_all_channel_sockets(state, &channel, "closed");
+        }
+        _ => {
+            send_json(ws, &json!({ "event": "error", "error": format!("unknown op '{op}'") }));
+        }
+    }
+}
+
+/// Handle channel WebSocket disconnect: notify remaining peers.
+pub fn on_close(state: &State, ws: &WebSocket) {
+    let Some(peer) = WsChannelPeer::of(ws) else {
+        return;
+    };
+    broadcast_channel(
+        state,
+        &peer.channel,
+        &json!({
+            "event": "peer_left",
+            "channel": peer.channel,
+            "peer_id": peer.peer_id,
+            "name": peer.name,
+        }),
+        Some(ws),
+    );
+}

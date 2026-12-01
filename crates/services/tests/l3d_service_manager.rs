@@ -561,7 +561,7 @@ fn ordered_reverse_shutdown_unmounts_cloud_escalates_sigkill_and_closes_root() {
             _ => None,
         })
         .collect();
-    assert_eq!(dev_pids.len(), 4);
+    assert_eq!(dev_pids.len(), 3);
     assert!(
         !actions
             .iter()
@@ -569,7 +569,7 @@ fn ordered_reverse_shutdown_unmounts_cloud_escalates_sigkill_and_closes_root() {
         "cloud.mount must wait for devattach@* to stop first"
     );
 
-    // All 4 devattach services exit cleanly.
+    // All 3 devattach services exit cleanly.
     for pid in dev_pids {
         let _ = mgr.on_exited(pid, 0, 1050);
     }

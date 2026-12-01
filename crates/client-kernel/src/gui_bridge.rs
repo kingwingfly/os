@@ -514,51 +514,8 @@ impl Kernel {
         if raw.len() > 6 * MAX_CLIPBOARD + 1024 {
             return Err(map_errno(Errno::E2BIG));
         }
-        let mut input: InputEvent =
+        let input: InputEvent =
             serde_json::from_str(raw).map_err(|_| map_errno(Errno::EINVAL))?;
-        match &mut input {
-            InputEvent::MediaEvent {
-                surface_id: Some(sid),
-                payload:
-                    MediaEventPayload::PresentState {
-                        body_json: Some(body),
-                        ..
-                    },
-            } => {
-                if let Ok(b) = self.gui_registry().binding(*sid)
-                    && self.is_verified_preview_with_cloud(b.pid)
-                {
-                    self.update_guest_attending_scope_from_json(b.pid, body.as_bytes());
-                }
-            }
-            InputEvent::SessionEvent {
-                surface_id: Some(sid),
-                event_json,
-            } => {
-                if let Ok(b) = self.gui_registry().binding(*sid)
-                    && self.is_verified_preview_with_cloud(b.pid)
-                    && let Ok(mut parsed) = serde_json::from_str::<Value>(event_json)
-                    && let Some(granted) = parsed.get_mut("granted").and_then(Value::as_object_mut)
-                    && let Some(sfd) = granted.get("fd").and_then(Value::as_u64)
-                    && let Ok(sfd_u32) = u32::try_from(sfd)
-                {
-                    let pres = granted
-                        .get("presentation")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    if let Some(gfd) = self.adopt_guest_granted_fd(b.pid, pres, sfd_u32) {
-                        granted.insert("fd".into(), json!(gfd));
-                    } else {
-                        granted.remove("fd");
-                    }
-                    if let Ok(rewritten) = serde_json::to_string(&parsed) {
-                        *event_json = rewritten;
-                    }
-                }
-            }
-            _ => {}
-        }
         self.gui_registry()
             .enqueue(SeatEvent::Input(input))
             .map_err(map_errno)
@@ -632,6 +589,7 @@ impl Kernel {
             "isMounts": owner.verified_mounts_image,
             "isSettings": owner.verified_settings_image,
             "isPreview": owner.verified_preview_image,
+            "isPresent": owner.verified_present_image,
             "session": owner.login_session,
             "loginGeneration": owner.login_generation,
         })
@@ -910,14 +868,6 @@ impl Kernel {
             pins.clear();
         } else {
             pins.retain(|_, p| p.surface_id != surface_id);
-        }
-    }
-
-    /// Clear any signed-out guest attending scope/cache held for `pid` (e.g. when unfollowing or unmapping).
-    pub fn gui_clear_guest_attending(&self, pid: u32) {
-        if let Some(meta) = self.vfs_rt.borrow_mut().proc_meta.get_mut(&pid) {
-            meta.guest_attending_scope = None;
-            meta.guest_attending_cache = None;
         }
     }
 

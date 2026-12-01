@@ -40,6 +40,7 @@ mod sys;
 mod system;
 mod tenancy;
 mod usr;
+mod ws_channels;
 pub use compiler::ModuleCompiler;
 use files::error_response;
 pub use machine::Machine;
@@ -210,6 +211,8 @@ pub async fn main(req: Request, env: Env, ctx: Context) -> Result<Response> {
         && (path.starts_with("/api/volumes/")
             || path == "/api/cloud"
             || path.starts_with("/api/cloud/")
+            || path == "/api/ws"
+            || path.starts_with("/api/ws/")
             || path == "/api/fs"
             || path == "/api/fs/data"))
         || cookieless_cloud_exchange
@@ -238,11 +241,20 @@ pub async fn main(req: Request, env: Env, ctx: Context) -> Result<Response> {
                 }
             }
             _ => {
-                env.durable_object("AUTHORITY")?
+                let is_upgrade = req
+                    .headers()
+                    .get("Upgrade")?
+                    .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+                let resp = env
+                    .durable_object("AUTHORITY")?
                     .id_from_name("filesystem")?
                     .get_stub()?
                     .fetch_with_request(req)
-                    .await?
+                    .await?;
+                if is_upgrade {
+                    return Ok(resp);
+                }
+                resp
             }
         };
         return with_security_headers(resp);
@@ -252,18 +264,41 @@ pub async fn main(req: Request, env: Env, ctx: Context) -> Result<Response> {
     }
     // The page's line for changes: a WebSocket, which carries the session cookie, so only this
     // site may open one; its reply goes back as the authority made it.
-    if path == "/api/events" {
-        if req.headers().get("Origin")?.as_deref()
-            != Some(req.url()?.origin().ascii_serialization().as_str())
+    if path == "/api/events" || path == "/api/ws" || path.starts_with("/api/ws/") {
+        let is_upgrade = req
+            .headers()
+            .get("Upgrade")?
+            .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+        let needs_origin = is_upgrade || !matches!(req.method(), Method::Get | Method::Head);
+        if needs_origin
+            && req.headers().get("Origin")?.as_deref()
+                != Some(req.url()?.origin().ascii_serialization().as_str())
         {
-            return error_response("Change events must originate from this site", 403);
+            return error_response("WebSocket/channel requests must originate from this site", 403);
         }
-        return env
+        if is_upgrade || path == "/api/events" {
+            return env
+                .durable_object("AUTHORITY")?
+                .id_from_name("filesystem")?
+                .get_stub()?
+                .fetch_with_request(req)
+                .await;
+        }
+        let (req, guest) = with_guest_cookie(req)?;
+        let https = req.url()?.scheme() == "https";
+        let resp = env
             .durable_object("AUTHORITY")?
             .id_from_name("filesystem")?
             .get_stub()?
             .fetch_with_request(req)
-            .await;
+            .await?;
+        let mut response = with_security_headers(resp)?;
+        if let Some(guest) = guest {
+            let headers = response.headers().clone();
+            headers.append("Set-Cookie", &auth::guest_cookie(https, &guest))?;
+            response = response.with_headers(headers);
+        }
+        return Ok(response);
     }
     // A browser signed out is a session of its own, by a cookie it is given at once, so that
     // what it opens is its own (fds.rs).

@@ -152,7 +152,7 @@ test('G-08 a lost GPU context receives a fresh software canvas and stale loss is
 
 test('packaged service modules expose only their own GUI entry points', async () => {
   const guests = (await readdir(new URL('../dist/usr/bin/', import.meta.url))).filter(name => name.endsWith('.wasm')).map(name => name.slice(0, -5));
-  for (const required of ['init','supervise','mountd','exportd','compositor','desktop-shell','greeter','terminal','files','mounts','settings','editor','preview','osh','gui-sample-doc','gui-sample-pixel']) assert.ok(guests.includes(required), required);
+  for (const required of ['init','supervise','mountd','exportd','compositor','desktop-shell','greeter','terminal','files','mounts','settings','editor','preview','present-app','osh','gui-sample-doc','gui-sample-pixel']) assert.ok(guests.includes(required), required);
   for (const name of guests) {
     const module = await WebAssembly.compile(await readFile(new URL('../dist/usr/bin/' + name + '.wasm', import.meta.url)));
     const imports = WebAssembly.Module.imports(module).filter(i => i.name.startsWith('gui_') || i.module.startsWith('gui')).map(i => i.module + '.' + i.name).sort();
@@ -202,6 +202,13 @@ test('packaged service modules expose only their own GUI entry points', async ()
   assert.equal(typeof previewBundle.js, 'string');
   const previewHtml = await documentSource({ bundle: previewBundle, script_sha256: sha(previewBundle.js), style_sha256: sha(previewBundle.css) }, '46'.repeat(16));
   assert.ok(previewHtml.includes('viewer-surface'));
+  const presentBundleRaw = await readFile(new URL('../dist/usr/share/gui/present/present.json', import.meta.url));
+  const presentBundle = JSON.parse(presentBundleRaw.toString('utf8'));
+  assert.equal(typeof presentBundle.html, 'string');
+  assert.equal(typeof presentBundle.css, 'string');
+  assert.equal(typeof presentBundle.js, 'string');
+  const presentHtml = await documentSource({ bundle: presentBundle, script_sha256: sha(presentBundle.js), style_sha256: sha(presentBundle.css) }, '48'.repeat(16));
+  assert.ok(presentHtml.includes('present-app'));
 });
 
 test('G-01..05, G-09..10 packaged WASI processes bind the seat, exchange private events and recover', { timeout: 60000 }, async t => {

@@ -103,46 +103,47 @@ impl Manual for Open {
     const SEE: &'static [&'static str] = &["vim", "cat"];
 }
 
-/// present slides or a PDF for others to follow
+/// host, join, or manage live slide presentations over WebSocket channels
 ///
-/// Shows FILE, slides (*.slides.md, or Markdown) or a PDF presented a page at a time, and makes
-/// /dev/present/NAME, a character device, yours, with FILE's mode and ACL. Whoever may read it
-/// follows the presentation with `open /dev/present/NAME`, guests too: each sees the slide shown
-/// here as it turns, until they turn elsewhere themselves, which pauses following until they
-/// follow again. Whoever may write it turns it too: your own windows and devices, as remotes,
-/// and a co-host you let (setfacl -m u:NAME:rw /dev/present/NAME). chmod and setfacl on it say
-/// who may do what; cat tells what it shows. Presenting again under the same name takes over
-/// your presentation of it. Its followers hear your live sound (stream) with it, and may ask to
-/// speak: once you allow them, everyone following hears them too.
+/// Opens the standalone Present application (`/usr/bin/present-app`) or manages active
+/// presentation rooms directly over `/run/ws.sock` -> `/api/ws/channels`:
 ///
-/// It lasts until present --stop NAME, rm /dev/present/NAME, or 12 hours after its last turn.
-/// The bar of the slides or PDF shown has buttons for it too: Present, Go live, and, following,
-/// Ask to speak. Guests cannot present: guest is everyone signed out, who could all turn the
-/// slides.
+/// - `present` opens the Present lobby showing active rooms you can join.
+/// - `present FILE [-n ROOM] [--access LEVEL]` starts hosting Markdown slides (`*.slides.md` or
+///   `*.md`) in a WebSocket room named ROOM (defaults to FILE's basename).
+/// - `present join ROOM` opens the Present app and follows ROOM live (guests may join `public` rooms).
+/// - `present list` lists active presentation rooms visible to your session.
+/// - `present stop ROOM` (or `present --stop ROOM`) ends a presentation room you own.
+/// - `present access ROOM <public|authenticated|private>` changes who can join ROOM.
+/// - `present cohost ROOM <add|rm> USER` adds or removes a persistent co-presenter.
 #[derive(Parser, Debug)]
 #[command(name = "present")]
 pub struct Present {
-    /// the presentation's name, /dev/present/NAME; by default, FILE's name without its extension
-    #[arg(short = 'n', long = "name", value_name = "NAME")]
+    /// room name (default: FILE's basename without extension)
+    #[arg(short = 'n', long = "name", value_name = "ROOM")]
     pub name: Option<String>,
-    /// end the presentation NAME
-    #[arg(short = 's', long = "stop", value_name = "NAME", conflicts_with_all = ["name", "file"])]
+    /// room visibility: public, authenticated, or private
+    #[arg(short = 'a', long = "access", value_name = "LEVEL")]
+    pub access: Option<String>,
+    /// stop the presentation room ROOM
+    #[arg(short = 's', long = "stop", value_name = "ROOM")]
     pub stop: Option<String>,
-    #[arg(value_hint = ValueHint::AnyPath, value_name = "FILE", required_unless_present = "stop")]
-    pub file: Option<String>,
+    /// FILE to present, or subcommand: join ROOM | list | stop ROOM | access ROOM LEVEL | cohost ROOM add|rm USER
+    #[arg(value_hint = ValueHint::AnyPath, value_name = "ARGS")]
+    pub args: Vec<String>,
 }
 impl Manual for Present {
     const SECTION: Section = Section::Files;
     const NEEDS: &'static str =
-        "r on FILE and an account of your own. Following it needs r on FILE.";
+        "Cloud Sign-In to host or manage rooms. Anyone (including guests) may join public rooms.";
     const EXAMPLES: &'static [(&'static str, &'static str)] = &[
-        ("present talk.slides.md", "shows it, as /dev/present/talk"),
-        (
-            "open /dev/present/talk",
-            "follows it, from anywhere FILE may be read",
-        ),
-        ("present --stop talk", "ends it"),
-        ("rm /dev/present/talk", "ends it too"),
+        ("present talk.slides.md", "hosts it in room 'talk'"),
+        ("present -n demo --access public talk.slides.md", "hosts in room 'demo'"),
+        ("present join demo", "follows room 'demo' in the Present app"),
+        ("present list", "lists active presentation rooms"),
+        ("present access demo private", "restricts room 'demo' to owner and co-hosts"),
+        ("present cohost demo add bob", "grants bob presenter controls in 'demo'"),
+        ("present stop demo", "ends room 'demo'"),
     ];
     const SEE: &'static [&'static str] = &["open", "stream"];
 }

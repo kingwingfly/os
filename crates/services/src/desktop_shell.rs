@@ -223,6 +223,7 @@ pub fn app_label<'a>(app_id: &str, fallback: &'a str) -> &'a str {
         "files" => "Files",
         "terminal" => "Terminal",
         "preview" | "viewer" => "Preview",
+        "present" => "Present",
         "editor" => "Editor",
         "mounts" => "Mounts",
         "settings" => "Settings",
@@ -251,6 +252,11 @@ pub fn default_launcher_items() -> Vec<LauncherEntry> {
             app_id: "settings".into(),
             label: "Settings".into(),
             description: "Accounts, cloud credentials, and appearance".into(),
+        },
+        LauncherEntry {
+            app_id: "present".into(),
+            label: "Present".into(),
+            description: "Host and follow live slide presentations".into(),
         },
         LauncherEntry {
             app_id: "manual".into(),

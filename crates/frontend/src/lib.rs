@@ -217,6 +217,7 @@ fn dock_svg(id: &str) -> impl IntoView + use<> {
         "mounts" => "dock-tile dock-tile-mounts",
         "settings" => "dock-tile dock-tile-settings",
         "preview" => "dock-tile dock-tile-preview",
+        "present" => "dock-tile dock-tile-present",
         "editor" => "dock-tile dock-tile-editor",
         "manual" => "dock-tile dock-tile-manual",
         "upload" => "dock-tile dock-tile-upload",
@@ -258,6 +259,14 @@ fn dock_svg(id: &str) -> impl IntoView + use<> {
             <svg class="dock-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M2 12s3.8-6.5 10-6.5S22 12 22 12s-3.8 6.5-10 6.5S2 12 2 12Z"/>
                 <circle cx="12" cy="12" r="2.8"/>
+            </svg>
+        }.into_any(),
+        "present" => view! {
+            <svg class="dock-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="4" width="18" height="12" rx="2"/>
+                <line x1="12" y1="16" x2="12" y2="20"/>
+                <line x1="8" y1="20" x2="16" y2="20"/>
+                <polygon points="10 8 15 10 10 12 10 8" fill="currentColor" stroke="none"/>
             </svg>
         }.into_any(),
         "manual" => view! {
@@ -624,6 +633,7 @@ fn App() -> impl IntoView {
                 "settings" => "Settings".to_owned(),
                 "editor" => "Editor".to_owned(),
                 "preview" => "Preview".to_owned(),
+                "present" => "Present".to_owned(),
                 _ => app.to_owned(),
             }
         } else {
@@ -1163,7 +1173,7 @@ fn App() -> impl IntoView {
                       let focused = entry.focused;
                       let sid = entry.surface_id;
                       let is_known = entry.pinned
-                          || matches!(app_id.as_str(), "files" | "terminal" | "mounts" | "settings" | "preview" | "editor");
+                          || matches!(app_id.as_str(), "files" | "terminal" | "mounts" | "settings" | "preview" | "present" | "editor");
                       let app_id_launch = app_id.clone();
                       let app_id_busy = app_id.clone();
                       let is_launching = move || {

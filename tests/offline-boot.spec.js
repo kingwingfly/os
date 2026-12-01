@@ -355,7 +355,7 @@ test('B-01..03 & B-08: installed Release v2 boots /console.html offline (0 reque
   expect(inspect1.mounts).toContain(' /usr image ro,nodev');
   expect(inspect1.mounts).toContain(' /tmp tmpfs ');
   expect(inspect1.mountinfo).not.toContain('initramfs-usr');
-  for (const remote of ['archive', 'media', 'present', 'snd']) {
+  for (const remote of ['archive', 'media', 'snd']) {
     expect(inspect1.devEntries).not.toContain(remote);
   }
   expect(inspect1.devEntries).toContain('vd0');

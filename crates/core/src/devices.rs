@@ -1,16 +1,12 @@
-//! The names of /dev's devices (owner's request, 2026-10-28): presentations others follow,
-//! /dev/present/NAME, and live sound others hear, /dev/snd/NAME, which the worker's `devices`
-//! keeps.
+//! Device directory constants and name validation for remote sound devices (`/dev/snd/NAME`).
 
-/// Where presentations are ...
-pub const PRESENT: &str = "/dev/present";
-/// ... and live sound.
+/// Where live sound devices live.
 pub const SOUND: &str = "/dev/snd";
 
 /// The longest a device's name may be, in bytes.
 const NAME_MAX: usize = 255;
 
-/// The device of `directory` a name given to `present` or `stream` names: NAME, or the whole
+/// The device of `directory` a name given to `stream` names: NAME, or the whole
 /// path, `directory`/NAME.
 pub fn device_path(directory: &str, name: &str) -> Result<String, String> {
     let name = name.strip_prefix(&format!("{directory}/")).unwrap_or(name);
@@ -26,8 +22,7 @@ pub fn device_path(directory: &str, name: &str) -> Result<String, String> {
     Ok(format!("{directory}/{name}"))
 }
 
-/// The name a device of the file at `path` takes unless given one: the file's, without its
-/// extension (`.slides.md` whole).
+/// The default stem derived from a file path (dropping `.slides.md` whole or the last extension).
 pub fn default_name(path: &str) -> String {
     let file = path.rsplit('/').next().unwrap_or(path);
     let stem = match file.len().checked_sub(".slides.md".len()) {
@@ -51,24 +46,13 @@ mod tests {
         assert_eq!(default_name("/talks/talk.weba"), "talk");
         assert_eq!(default_name("/talks/notes"), "notes");
         assert_eq!(default_name("/talks/.slides.md"), ".slides.md");
-        assert_eq!(device_path(PRESENT, "talk").unwrap(), "/dev/present/talk");
-        let whole = device_path(PRESENT, "/dev/present/talk").unwrap();
-        assert_eq!(whole, "/dev/present/talk");
+        assert_eq!(device_path(SOUND, "talk").unwrap(), "/dev/snd/talk");
         assert_eq!(
             device_path(SOUND, "/dev/snd/talk").unwrap(),
             "/dev/snd/talk"
         );
-        for wrong in [
-            "",
-            ".",
-            "..",
-            "a/b",
-            "a\\b",
-            "a\nb",
-            "/dev/present/",
-            "/dev/snd/talk",
-        ] {
-            assert!(device_path(PRESENT, wrong).is_err(), "{wrong:?}");
+        for wrong in ["", ".", "..", "a/b", "a\\b", "a\nb", "/dev/snd/", "/dev/null"] {
+            assert!(device_path(SOUND, wrong).is_err(), "{wrong:?}");
         }
     }
 }

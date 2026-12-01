@@ -54,9 +54,11 @@ function emitProtocolMismatch(detail) {
 }
 
 // The page's port to its dedicated client-kernel Worker.
+const CLIENT_KERNEL_WORKER_V = typeof __OS_CLIENT_KERNEL_WORKER_V__ === 'string' && __OS_CLIENT_KERNEL_WORKER_V__
+  ? `?v=${__OS_CLIENT_KERNEL_WORKER_V__}` : '';
 export function kernelPort() {
   if (connection) return connection;
-  const worker = new Worker(asset('/client-kernel.js'));
+  const worker = new Worker(asset('/client-kernel.js') + CLIENT_KERNEL_WORKER_V);
   const port = worker;
   const pending = new Map();
   const listeners = new Map();

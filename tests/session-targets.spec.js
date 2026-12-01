@@ -67,7 +67,7 @@ test('failed sign-in stays on the greeter, clears the password and can retry wit
 
   const cloudSt = await page.evaluate(() => window.os.cloudStatus());
   expect(cloudSt.scope.cloud_fs).toBe(true);
-  expect(cloudSt.scope.devices).toEqual(expect.arrayContaining(['archive', 'media', 'present']));
+  expect(cloudSt.scope.devices).toEqual(expect.arrayContaining(['archive', 'media']));
   expect(cloudSt.scope.devices).not.toContain('snd');
 
   // PID 1 MUST activate cloud.mount and devattach@* ONLY for granted devices (and keep unchecked devattach@snd inactive!).

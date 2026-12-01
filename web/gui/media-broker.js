@@ -717,58 +717,6 @@ export function createHostMediaBroker({
     const action = op?.action;
     if (!op || typeof action !== 'string') return;
     try {
-      if (action === 'fetch_present_state') {
-        const device = String(op.device ?? '');
-        const seg = device.startsWith('/dev/present/') ? device.slice('/dev/present/'.length) : '';
-        if (!seg || seg === '.' || seg === '..' || /[/\\\0]/.test(seg)) {
-          sendMediaEvent(surfaceId, {
-            event: 'present_state',
-            request_id: requestId,
-            device,
-            body_json: null,
-            error: 'Invalid presentation device',
-          });
-          return;
-        }
-        // Async non-blocking fetch in page context so concurrent replacements and Close never stall.
-        void (async () => {
-          try {
-            const response = await fetch('/api/file?path=' + encodeURIComponent(device));
-            const text = await response.text();
-            if (!response.ok) {
-              let msg = `Request failed (${response.status})`;
-              try {
-                const parsed = JSON.parse(text);
-                if (typeof parsed?.error === 'string' && parsed.error) msg = parsed.error;
-              } catch {}
-              sendMediaEvent(surfaceId, {
-                event: 'present_state',
-                request_id: requestId,
-                device,
-                body_json: null,
-                error: msg,
-              });
-              return;
-            }
-            sendMediaEvent(surfaceId, {
-              event: 'present_state',
-              request_id: requestId,
-              device,
-              body_json: text,
-              error: null,
-            });
-          } catch (err) {
-            sendMediaEvent(surfaceId, {
-              event: 'present_state',
-              request_id: requestId,
-              device,
-              body_json: null,
-              error: String(err?.message ?? err),
-            });
-          }
-        })();
-        return;
-      }
       if (action === 'open_speaker') {
         const deckPath = String(op.path ?? '');
         const url = `/?speaker=${encodeURIComponent(deckPath)}`;

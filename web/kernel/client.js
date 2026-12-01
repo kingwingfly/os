@@ -1,5 +1,5 @@
 import { enqueueSeat } from '../gui/seat-queue.js';
-import { asset } from '../release.js';
+import { asset as releaseAsset } from '../release.js';
 import { imageBlobRead } from './image-pager.js';
 import { createBootProfileStore } from './boot-profile.js';
 import { createCowfsStore } from './cowfs-store.js';
@@ -16,9 +16,15 @@ import { runPreviewJob, cancelPreviewJobsForSurface, resetAllPreviewWorkers, set
 // A process belongs exclusively to its port's host identity (never the public tab label). Only
 // that port forks it, replaces its image, ends it, waits for its children, or signals as it;
 // another tab runs its own isolated Worker instance and cannot observe or address its processes.
+const VERSIONED_ASSETS = {
+  '/executor-host.js': typeof __OS_EXECUTOR_HOST_V__ === 'string' && __OS_EXECUTOR_HOST_V__ ? `?v=${__OS_EXECUTOR_HOST_V__}` : '',
+  '/ws-host.js': typeof __OS_WS_HOST_V__ === 'string' && __OS_WS_HOST_V__ ? `?v=${__OS_WS_HOST_V__}` : '',
+  '/login-session.js': typeof __OS_LOGIN_SESSION_V__ === 'string' && __OS_LOGIN_SESSION_V__ ? `?v=${__OS_LOGIN_SESSION_V__}` : '',
+};
+const asset = path => releaseAsset(path) + (VERSIONED_ASSETS[path] ?? '');
 const CLIENT_KERNEL_JS_V = typeof __OS_CLIENT_KERNEL_JS_V__ === 'string' && __OS_CLIENT_KERNEL_JS_V__ ? `?v=${__OS_CLIENT_KERNEL_JS_V__}` : '';
 const CLIENT_KERNEL_WASM_V = typeof __OS_CLIENT_KERNEL_WASM_V__ === 'string' && __OS_CLIENT_KERNEL_WASM_V__ ? `?v=${__OS_CLIENT_KERNEL_WASM_V__}` : '';
-importScripts(asset('/client_kernel.js') + CLIENT_KERNEL_JS_V);
+importScripts(releaseAsset('/client_kernel.js') + CLIENT_KERNEL_JS_V);
 
 const VERSION = 2;
 const ports = new Set();
@@ -45,6 +51,7 @@ let bootHealthMarked = false;
 let bootOptsCached = null;
 let kubeletHostLoaded = false;
 let netdHostLoaded = false;
+let wsHostLoaded = false;
 
 async function ensureKubeletHostIfNeeded() {
   kubeletHostLoaded = true;
@@ -82,6 +89,26 @@ async function resetNetdHostIfLoaded() {
   const { resetNetdHost } = await import(asset('/netd-host.js'));
   await resetNetdHost();
 }
+
+async function ensureWsHostIfNeeded() {
+  wsHostLoaded = true;
+  const [{ ensureWsHost }, executor] = await Promise.all([
+    import(asset('/ws-host.js')),
+    import(asset('/executor-host.js')),
+  ]);
+  await ensureWsHost({
+    kernel,
+    socketOp: args => executor.mountSocketOp({ pid: 1, args }),
+  });
+}
+
+async function resetWsHostIfLoaded() {
+  if (!wsHostLoaded) return;
+  const { resetWsHost } = await import(asset('/ws-host.js'));
+  await resetWsHost();
+}
+
+self.ensureWsHost = ensureWsHostIfNeeded;
 
 // Lazy overlay transport bridge (`Phase 10b #87`): ZERO imports or network calls at boot.
 // `/overlay-transport.js` is imported strictly on first `ioctl(/dev/net/tun, TUNSETIFF, ...)`.
@@ -213,53 +240,6 @@ self.pageFileRead = async (path, offset, len) => {
   return { status: response.status, body, etag };
 };
 
-const GUEST_FILE_FETCH_MAX = 100 * 1024 * 1024;
-self.guestFileFetch = async path => {
-  const response = await fetch('/api/file?path=' + encodeURIComponent(path));
-  const cl = Number(response.headers.get('Content-Length'));
-  if (Number.isFinite(cl) && cl > GUEST_FILE_FETCH_MAX) {
-    try { await response.body?.cancel(); } catch {}
-    return { status: 413, body: new Uint8Array(0), error: 'File exceeds guest preview size limit' };
-  }
-  let raw;
-  if (response.body && typeof response.body.getReader === 'function') {
-    const reader = response.body.getReader();
-    const chunks = [];
-    let total = 0;
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        total += value.byteLength;
-        if (total > GUEST_FILE_FETCH_MAX) {
-          await reader.cancel();
-          return { status: 413, body: new Uint8Array(0), error: 'File exceeds guest preview size limit' };
-        }
-        chunks.push(value);
-      }
-    } finally {
-      reader.releaseLock();
-    }
-    raw = new Uint8Array(total);
-    let off = 0;
-    for (const c of chunks) { raw.set(c, off); off += c.byteLength; }
-  } else {
-    raw = new Uint8Array(await response.arrayBuffer());
-    if (raw.byteLength > GUEST_FILE_FETCH_MAX) {
-      return { status: 413, body: new Uint8Array(0), error: 'File exceeds guest preview size limit' };
-    }
-  }
-  if (response.status !== 200) {
-    let error = '';
-    try {
-      const parsed = JSON.parse(new TextDecoder().decode(raw));
-      if (typeof parsed?.error === 'string') error = parsed.error;
-    } catch {}
-    return { status: response.status, body: new Uint8Array(0), error };
-  }
-  return { status: 200, body: raw, error: '' };
-};
-
 self.imageBlobRead = imageBlobRead;
 
 self.onKernelMountsChanged = value => {
@@ -349,6 +329,12 @@ self.ociRegistryFetch = async (method, url, headers, bytes) => {
 
 self.cloudFsPost = async (path, headers, body) => {
   const response = await fetch(path, { method: 'POST', headers, body });
+  return { status: response.status, body: new Uint8Array(await response.arrayBuffer()) };
+};
+self.publicSrvFetch = async (url, method, range) => {
+  const headers = {};
+  if (range) headers.Range = range;
+  const response = await fetch(url, { method: method || 'GET', credentials: 'same-origin', headers });
   return { status: response.status, body: new Uint8Array(await response.arrayBuffer()) };
 };
 self.cloudApiFetch = async (method, path, headers, body) => {
@@ -452,6 +438,7 @@ function buildAssetSizesOption() {
       '/usr/bin/settings.wasm',
       '/usr/bin/editor.wasm',
       '/usr/bin/preview.wasm',
+      '/usr/bin/present-app.wasm',
       '/usr/share/gui/samples/doc-view.json',
       '/usr/share/gui/terminal/terminal.json',
       '/usr/share/gui/files/files.json',
@@ -459,6 +446,7 @@ function buildAssetSizesOption() {
       '/usr/share/gui/settings/settings.json',
       '/usr/share/gui/editor/editor.json',
       '/usr/share/gui/preview/preview.json',
+      '/usr/share/gui/present/present.json',
       '/usr/share/os/config.json',
       '/usr/share/desktop/associations.json',
     ].includes(path)));
@@ -524,7 +512,7 @@ async function waitForPid1BootHealthyAndMark(runId) {
   }
 }
 
-const CLOUD_DEVICE_UNITS = ['archive', 'media', 'present', 'snd'];
+const CLOUD_DEVICE_UNITS = ['archive', 'media', 'snd'];
 
 async function driveCloudOnlineTarget(action, scope = null) {
   if (!globalThis.crossOriginIsolated || !kernel) return;
@@ -692,6 +680,7 @@ async function launchLocalInit() {
             // Remount root fresh and reset boot generation before relaunching PID 1.
             await resetKubeletHostIfLoaded();
             await resetNetdHostIfLoaded();
+            await resetWsHostIfLoaded();
             await (await import(asset('/executor-host.js'))).resetMountHost();
             await kernel.boot_vfs(bootOptsCached ? JSON.stringify(bootOptsCached) : undefined);
             const prof = bootProfileStore ? await bootProfileStore.load().catch(() => null) : null;
@@ -1101,10 +1090,11 @@ async function ensureDesktopActionsServer(pid, uid, session, gen, epoch) {
             desktopActionClients.set(actionId, entry);
             if (msg?.op === 'vim') {
               void handleWorkerDesktopVim(entry, msg);
+            } else if (msg?.op === 'present') {
+              void handleWorkerDesktopPresent(entry, msg);
             } else if (
               (msg?.op === 'open' && !(typeof msg.path === 'string' && msg.path.startsWith('/dev/snd/')))
               || msg?.op === 'man'
-              || msg?.op === 'present'
             ) {
               void handleWorkerDesktopPreview(entry, msg);
             } else {
@@ -1491,6 +1481,7 @@ const GUI_APP_LOADING_LABELS = {
   settings: 'Opening Settings…',
   editor: 'Opening Editor…',
   preview: 'Opening Preview…',
+  'present-app': 'Opening Present…',
 };
 const guiLoadingActivities = new Map(); // id -> { id, appId, label, pid }
 let guiLoadingSeq = 0;
@@ -1530,7 +1521,7 @@ setPreviewActivityListener(({ id, appId, active, label }) => {
 const SILENT_WASM_BINARIES = new Set([
   'init', 'early-init', 'mountd', 'exportd', 'netd', 'kubelet', 'devattach',
   'compositor', 'desktop-shell', 'greeter',
-  'terminal', 'files', 'mounts', 'settings', 'editor', 'preview',
+  'terminal', 'files', 'mounts', 'settings', 'editor', 'preview', 'present-app',
   'gui-sample-doc', 'gui-sample-pixel',
 ]);
 const cliLoadingActivities = new Map(); // id -> label
@@ -1595,9 +1586,6 @@ self.onGuiDisplayCmd = raw => {
     releaseRangeAssetsFor(0);
     authorizedVoiceStreams.clear();
     if (kernel) {
-      for (const pid of previewSurfacePids.values()) {
-        try { kernel.gui_clear_guest_attending(pid); } catch {}
-      }
       try { kernel.gui_release_surface_pins(0n); } catch {}
     }
     previewSurfacePids.clear();
@@ -1608,11 +1596,7 @@ self.onGuiDisplayCmd = raw => {
       cancelPreviewJobsForSurface(cmd.surface_id);
       releaseRangeAssetsFor(cmd.surface_id);
       authorizedVoiceStreams.delete(cmd.surface_id);
-      const prevPid = previewSurfacePids.get(cmd.surface_id);
       previewSurfacePids.delete(cmd.surface_id);
-      if (prevPid != null && kernel) {
-        try { kernel.gui_clear_guest_attending(prevPid); } catch {}
-      }
       if (kernel) { try { kernel.gui_release_surface_pins(BigInt(cmd.surface_id)); } catch {} }
     }
     for (const id of guiPorts.keys()) if (cmd.op === 'seat_reset' || id === cmd.surface_id) revokePort(id);
@@ -1775,15 +1759,26 @@ self.onGuiDisplayCmd = raw => {
   if (cmd.op === 'media_control') {
     const op = cmd.control;
     const action = op?.action;
+    const isPreviewAction = action === 'open_speaker' || action === 'broadcast_present';
+    const isPresentAction = [
+      'go_live',
+      'listen_sdp',
+      'stop_listen',
+      'capture_mic_offer',
+      'capture_mic_answer',
+      'stop_capture',
+    ].includes(action);
     const needsGesture = action === 'open_speaker' || action === 'go_live';
     const gestureOk = !needsGesture || (guiActivation?.surface === cmd.surface_id && guiActivation.session === guiSession());
     if (needsGesture) guiActivation = null;
     let binding;
     try { binding = bindingFor(cmd.surface_id); } catch { return; }
     const live = login?.current()?.session;
+    const appAuthorized = (isPreviewAction && binding.isPreview === true)
+      || (isPresentAction && binding.isPresent === true);
     if (
       !live ||
-      binding.isPreview !== true ||
+      !appAuthorized ||
       binding.pid !== cmd.owner_pid ||
       binding.session !== live.id ||
       binding.loginGeneration !== live.generation ||
@@ -1792,13 +1787,7 @@ self.onGuiDisplayCmd = raw => {
     ) {
       return;
     }
-    if ((action === 'go_live' || action === 'fetch_present_state') && !binding.cloudAccess) {
-      return;
-    }
-    if (
-      action === 'fetch_present_state' &&
-      (typeof op?.device !== 'string' || !op.device.startsWith('/dev/present/') || !sanitizePreviewDeviceName(op.device, '/dev/present'))
-    ) {
+    if (action === 'go_live' && !binding.cloudAccess) {
       return;
     }
     if (action === 'capture_mic_offer') {
@@ -1837,16 +1826,6 @@ self.onGuiDisplayCmd = raw => {
       return;
     }
     previewSurfacePids.set(cmd.surface_id, binding.pid);
-    if (action === 'unsubscribe') {
-      try { kernel.gui_clear_guest_attending(binding.pid); } catch {}
-    } else if (action === 'send' && typeof op?.payload_json === 'string') {
-      try {
-        const parsed = JSON.parse(op.payload_json);
-        if (Array.isArray(parsed?.follow) && parsed.follow.length === 0) {
-          try { kernel.gui_clear_guest_attending(binding.pid); } catch {}
-        }
-      } catch {}
-    }
   }
   broadcast({ v: VERSION, type: 'event', event: 'gui-display', value: cmd });
 };
@@ -1925,6 +1904,132 @@ async function launchPreviewAndAwaitStart(argv, { waitForExit = false, waitForSt
   return { status: 0, stdout: job.getStdout(), stderr: '', pid, surfaceId: first.surfaceId };
 }
 
+async function tryPresentControlRpc(reqObj) {
+  guiExecutor ??= await import(asset('/executor-host.js'));
+  const workspace = await guiExecutor.currentWorkspace();
+  const sid = workspace?.id || login?.current()?.session?.id;
+  const uid = workspace?.identity?.uid ?? login?.current()?.session?.uid;
+  if (!sid || typeof uid !== 'number') throw { errno: 'EACCES' };
+  const pid = kernel.gui_session_helper(sid);
+  const sockOp = a => guiExecutor.mountSocketOp({ pid, args: a });
+  const created = await sockOp({ op: 'create', sockType: 1 });
+  const sockId = created.sockId;
+  try {
+    const conn = await sockOp({ op: 'connect', sockId, path: `/run/user/${uid}/present.sock` });
+    const peerCred = conn?.peerCred ?? await sockOp({ op: 'peercred', sockId });
+    if (peerCred?.uid !== uid) throw { errno: 'EACCES', detail: 'present control socket peer UID mismatch' };
+    const reqLine = textEncoder.encode(JSON.stringify(reqObj) + '\n');
+    await sendSocketBytes(pid, sockId, reqLine);
+    const deadline = Date.now() + 10_000;
+    let buf = '';
+    let bufBytes = 0;
+    while (Date.now() < deadline && !buf.includes('\n')) {
+      const r = await sockOp({ op: 'recvmsg', sockId, sabStream: true, bufLen: 1024, maxFds: 0 });
+      if (r?.wouldBlock) { await new Promise(res => setTimeout(res, 15)); continue; }
+      const chunk = typeof r?.data === 'string'
+        ? base64ToBytes(r.data)
+        : r?.data instanceof Uint8Array ? r.data : new Uint8Array(r?.data ?? []);
+      if (!chunk.length) break;
+      bufBytes += chunk.length;
+      if (bufBytes > 65_536) throw { errno: 'E2BIG', detail: 'present control reply too large' };
+      buf += textDecoder.decode(chunk, { stream: true });
+    }
+    const nl = buf.indexOf('\n');
+    if (nl < 0) throw { errno: 'EIO', detail: 'present control socket closed without reply' };
+    return JSON.parse(buf.slice(0, nl));
+  } finally {
+    await sockOp({ op: 'close', sockId }).catch(() => {});
+  }
+}
+
+async function launchPresentAndAwaitStart(argv, { waitForStdoutLine = false } = {}) {
+  const pid = await guiRequest('gui_start', { program: 'present-app', argv });
+  const job = guiJobs.get(pid);
+  if (!job) return { status: 0, stdout: '', stderr: '' };
+  const mapped = new Promise(resolve => {
+    let set = guiMapWaiters.get(pid);
+    if (!set) { set = new Set(); guiMapWaiters.set(pid, set); }
+    set.add(surfaceId => resolve({ mapped: true, surfaceId }));
+  });
+  const exited = job.result.then(res => ({ exited: true, res }));
+  const first = await Promise.race([mapped, exited]);
+  if (first.exited) {
+    const waiters = guiMapWaiters.get(pid);
+    if (waiters) guiMapWaiters.delete(pid);
+    return { status: first.res?.status ?? 1, stdout: first.res?.stdout ?? '', stderr: first.res?.stderr ?? '' };
+  }
+  if (waitForStdoutLine && !job.getStdout().includes('\n')) {
+    const second = await Promise.race([
+      new Promise(resolve => { job.onStdoutLine = () => resolve({ stdout: true }); }),
+      exited,
+      new Promise(resolve => setTimeout(() => resolve({ timeout: true }), 8000)),
+    ]);
+    if (second?.exited) {
+      return { status: second.res?.status ?? 1, stdout: second.res?.stdout ?? '', stderr: second.res?.stderr ?? '' };
+    }
+  }
+  return { status: 0, stdout: job.getStdout(), stderr: '', pid, surfaceId: first.surfaceId };
+}
+
+async function handleWorkerDesktopPresent(entry, req) {
+  const sendReply = async reply => {
+    await guiRequest('gui_desktop_action_reply', { id: entry.id, reply }).catch(() => {});
+  };
+  try {
+    const mode = typeof req.mode === 'string' ? req.mode : (req.room && !req.path ? 'join' : req.path ? 'host' : 'lobby');
+    let ctrlReq;
+    let argv;
+    let waitForStdoutLine = false;
+    if (mode === 'join') {
+      const room = String(req.room ?? '').trim();
+      if (!room) {
+        await sendReply({ done: true, status: 2, stderr: 'present: room name required\n' });
+        return;
+      }
+      ctrlReq = { op: 'join', room };
+      argv = ['--join', room];
+      waitForStdoutLine = true;
+    } else if (mode === 'host') {
+      const path = req.path;
+      if (typeof path !== 'string' || !path.startsWith('/') || path.includes('\0')) {
+        await sendReply({ done: true, status: 2, stderr: 'present: invalid path\n' });
+        return;
+      }
+      const room = typeof req.room === 'string' && req.room.trim() ? req.room.trim() : null;
+      const access = typeof req.access === 'string' && req.access.trim() ? req.access.trim() : null;
+      ctrlReq = { op: 'host', path, ...(room ? { room } : {}), ...(access ? { access } : {}) };
+      argv = ['--host', path];
+      if (room) argv.push('--room', room);
+      if (access) argv.push('--access', access);
+      waitForStdoutLine = true;
+    } else {
+      ctrlReq = { op: 'lobby' };
+      argv = [];
+    }
+
+    try {
+      const rep = await tryPresentControlRpc(ctrlReq);
+      if (rep?.ok) {
+        await sendReply({ done: true, status: 0, ...(rep.stdout ? { stdout: rep.stdout + (rep.stdout.endsWith('\n') ? '' : '\n') } : {}) });
+      } else {
+        await sendReply({ done: true, status: 1, stderr: `${rep?.error || 'present failed'}\n` });
+      }
+      return;
+    } catch (err) {
+      if (!['ENOENT', 'ECONNREFUSED'].includes(err?.errno)) throw err;
+    }
+    const res = await launchPresentAndAwaitStart(argv, { waitForStdoutLine });
+    await sendReply({
+      done: true,
+      status: res.status,
+      ...(res.stdout ? { stdout: res.stdout } : {}),
+      ...(res.stderr ? { stderr: res.stderr } : {}),
+    });
+  } catch (err) {
+    await sendReply({ done: true, status: 1, stderr: `${err?.detail || err?.message || err?.errno || err}\n` });
+  }
+}
+
 async function handleWorkerDesktopPreview(entry, req) {
   const sendReply = async reply => {
     await guiRequest('gui_desktop_action_reply', { id: entry.id, reply }).catch(() => {});
@@ -1981,57 +2086,6 @@ async function handleWorkerDesktopPreview(entry, req) {
         ...(res.stderr ? { stderr: res.stderr } : {}),
       });
       return;
-    }
-    if (req.op === 'present') {
-      if (req.stop != null) {
-        const safeStop = sanitizePreviewDeviceName(req.stop, '/dev/present');
-        if (!safeStop) {
-          await sendReply({ done: true, status: 2, stderr: `present: invalid presentation name: ${String(req.stop)}\n` });
-          return;
-        }
-        const res = await launchPreviewAndAwaitStart(['--stop-present', safeStop], { waitForExit: true });
-        await sendReply({
-          done: true,
-          status: res.status,
-          ...(res.stdout ? { stdout: res.stdout } : {}),
-          ...(res.stderr ? { stderr: res.stderr } : {}),
-        });
-        return;
-      }
-      const path = req.path;
-      if (typeof path !== 'string' || !path.startsWith('/') || path.includes('\0')) {
-        await sendReply({ done: true, status: 2, stderr: 'present: invalid path\n' });
-        return;
-      }
-      let safeName = null;
-      if (req.name != null) {
-        safeName = sanitizePreviewDeviceName(req.name, '/dev/present');
-        if (!safeName) {
-          await sendReply({ done: true, status: 2, stderr: `present: invalid presentation name: ${String(req.name)}\n` });
-          return;
-        }
-      }
-      try {
-        const rep = await tryPreviewControlRpc({ op: 'present', path, name: safeName });
-        if (rep?.ok) {
-          await sendReply({ done: true, status: 0, ...(rep.stdout ? { stdout: rep.stdout } : {}) });
-        } else {
-          await sendReply({ done: true, status: 1, stderr: `${rep?.error || 'present failed'}\n` });
-        }
-        return;
-      } catch (err) {
-        if (!['ENOENT', 'ECONNREFUSED'].includes(err?.errno)) throw err;
-      }
-      const argv = ['--present'];
-      if (safeName) argv.push('--name', safeName);
-      argv.push('--', path);
-      const res = await launchPreviewAndAwaitStart(argv, { waitForStdoutLine: true });
-      await sendReply({
-        done: true,
-        status: res.status,
-        ...(res.stdout ? { stdout: res.stdout } : {}),
-        ...(res.stderr ? { stderr: res.stderr } : {}),
-      });
     }
   } catch (err) {
     await sendReply({ done: true, status: 1, stderr: `${err?.detail || err?.message || err?.errno || err}\n` });
@@ -2568,7 +2622,7 @@ async function guiRequest(type, args) {
   if (type === 'gui_start') {
     // Only this immutable system image can receive the host's explicit seat grant.
     const name = args.program;
-    if (!['compositor', 'gui-sample-doc', 'gui-sample-pixel', 'terminal', 'files', 'mounts', 'settings', 'editor', 'preview'].includes(name)) throw { errno: 'EINVAL' };
+    if (!['compositor', 'gui-sample-doc', 'gui-sample-pixel', 'terminal', 'files', 'mounts', 'settings', 'editor', 'preview', 'present-app'].includes(name)) throw { errno: 'EINVAL' };
     const compositor = name === 'compositor';
     const workspace = await guiExecutor.currentWorkspace();
     // The host can designate a verified modal client for this login's compositor.
@@ -2660,7 +2714,7 @@ async function guiRequest(type, args) {
   }
   if (type === 'gui_close_app') {
     const prog = String(args.program ?? '');
-    if (!['preview', 'editor'].includes(prog)) throw { errno: 'EINVAL' };
+    if (!['preview', 'editor', 'present-app'].includes(prog)) throw { errno: 'EINVAL' };
     const curSession = guiSession();
     const stopping = [];
     for (const entry of guiJobs.values()) {
@@ -2673,6 +2727,32 @@ async function guiRequest(type, args) {
       await Promise.race([Promise.allSettled(stopping), new Promise(r => setTimeout(r, 1500))]);
     }
     return { ok: true };
+  }
+  if (type === 'gui_present_open') {
+    const reqObj = args.req && typeof args.req === 'object' ? args.req : { op: 'lobby' };
+    try {
+      const rep = await tryPresentControlRpc(reqObj);
+      if (!rep?.ok) throw { errno: 'EIO', detail: rep?.error || 'present request failed' };
+      return { ok: true, reused: true, room: rep.room ?? null, stdout: rep.stdout ?? null };
+    } catch (err) {
+      if (!['ENOENT', 'ECONNREFUSED'].includes(err?.errno)) throw err;
+    }
+    let argv = [];
+    let waitForStdoutLine = false;
+    if (reqObj.op === 'host' && typeof reqObj.path === 'string') {
+      argv = ['--host', reqObj.path];
+      if (reqObj.room) argv.push('--room', String(reqObj.room));
+      if (reqObj.access) argv.push('--access', String(reqObj.access));
+      waitForStdoutLine = true;
+    } else if (reqObj.op === 'join' && typeof reqObj.room === 'string') {
+      argv = ['--join', reqObj.room];
+      waitForStdoutLine = true;
+    }
+    const res = await launchPresentAndAwaitStart(argv, { waitForStdoutLine });
+    if (res.status !== 0) {
+      throw { errno: 'EACCES', detail: (res.stderr || 'present failed').trim() };
+    }
+    return { ok: true, reused: false, pid: res.pid ?? null, stdout: res.stdout || null };
   }
   if (type === 'gui_preview_open') {
     const reqObj = args.req;
@@ -2691,14 +2771,12 @@ async function guiRequest(type, args) {
     let argv;
     if (reqObj.op === 'manual') {
       argv = reqObj.command ? ['--manual', String(reqObj.command)] : ['--manual'];
-    } else if (reqObj.op === 'present') {
-      argv = ['--present', ...(reqObj.name ? ['--name', String(reqObj.name)] : []), '--', String(reqObj.path ?? '')];
     } else if (reqObj.op === 'open') {
       argv = ['--', String(reqObj.path ?? '')];
     } else {
       throw { errno: 'EINVAL' };
     }
-    const res = await launchPreviewAndAwaitStart(argv, { waitForStdoutLine: reqObj.op === 'present' });
+    const res = await launchPreviewAndAwaitStart(argv);
     if (res.status !== 0) {
       throw { errno: 'EACCES', detail: (res.stderr || 'preview failed').trim() };
     }
@@ -3111,8 +3189,8 @@ async function dispatch(message, host, tab, internal = false) {
       let hadTerminal = false;
       if (uidChanged) {
         const killPrograms = args?.relaunchTerminal
-          ? ['files', 'mounts', 'settings', 'editor', 'preview', 'terminal']
-          : ['files', 'mounts', 'settings', 'editor', 'preview'];
+          ? ['files', 'mounts', 'settings', 'editor', 'preview', 'present-app', 'terminal']
+          : ['files', 'mounts', 'settings', 'editor', 'preview', 'present-app'];
         const priorEntries = [];
         const stopping = [];
         for (const entry of guiJobs.values()) {
@@ -3223,7 +3301,7 @@ async function dispatch(message, host, tab, internal = false) {
     case 'cgroup_stat': return JSON.parse(await kernel.cgroup_stat(args.path));
     case 'cgroup_list': return JSON.parse(await kernel.cgroup_list(args.path ?? '/'));
     case 'cloud_renew': await kernel.cloud_renew(); return null;
-    case 'boot_vfs': await resetKubeletHostIfLoaded(); await resetNetdHostIfLoaded(); await (await import(asset('/executor-host.js'))).resetMountHost(); await kernel.boot_vfs(args.opts != null ? (typeof args.opts === 'string' ? args.opts : JSON.stringify(args.opts)) : undefined); return null;
+    case 'boot_vfs': await resetKubeletHostIfLoaded(); await resetNetdHostIfLoaded(); await resetWsHostIfLoaded(); await (await import(asset('/executor-host.js'))).resetMountHost(); await kernel.boot_vfs(args.opts != null ? (typeof args.opts === 'string' ? args.opts : JSON.stringify(args.opts)) : undefined); return null;
     case 'session_begin': return await kernel.session_begin(args.sessionId, args.uid, args.gid ?? args.uid, new Uint32Array(args.groups ?? []));
     case 'set_active_session': kernel.set_active_session(args.sessionId ?? undefined); return null;
     case 'session_end': await kernel.session_end(args.sessionId); return null;

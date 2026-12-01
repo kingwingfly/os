@@ -362,6 +362,7 @@ fn installed(assets: &Path, out: &Path, name: &str) -> Result<Image> {
         "/usr/share/gui/mounts",
         "/usr/share/gui/editor",
         "/usr/share/gui/preview",
+        "/usr/share/gui/present",
         "/usr/src",
     ]
     .into_iter()
@@ -388,6 +389,7 @@ fn installed(assets: &Path, out: &Path, name: &str) -> Result<Image> {
         "mounts",
         "editor",
         "preview",
+        "present-app",
     ] {
         entries.push(Entry {
             path: format!("/usr/bin/{bin}"),
@@ -407,6 +409,7 @@ fn installed(assets: &Path, out: &Path, name: &str) -> Result<Image> {
         "/usr/share/gui/mounts/mounts.json",
         "/usr/share/gui/editor/editor.json",
         "/usr/share/gui/preview/preview.json",
+        "/usr/share/gui/present/present.json",
         "/usr/share/os/config.json",
         "/usr/share/desktop/associations.json",
     ] {

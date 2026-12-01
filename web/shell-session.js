@@ -27,7 +27,7 @@ async function boot() {
       cloudGroups: Array.isArray(pending.cloudGroups) ? pending.cloudGroups : [],
       scope: pending.scope && typeof pending.scope === 'object' ? pending.scope : {
         cloud_fs: true,
-        devices: ['archive', 'media', 'present', 'snd'],
+        devices: ['archive', 'media', 'snd'],
         containers: true,
         relay: false,
       },

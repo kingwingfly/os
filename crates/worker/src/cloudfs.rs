@@ -451,7 +451,7 @@ impl Caller {
         created: bool,
     ) -> Result<OpenRef> {
         if let Some(rdev) = node.rdev.as_deref()
-            && matches!(rdev, "archive" | "media" | "present" | "snd")
+            && matches!(rdev, "archive" | "media" | "snd")
         {
             self.credential.check_device(rdev).map_err(|e| e.errno)?;
         }
@@ -1008,7 +1008,7 @@ fn dispatch(
             if rdev.is_empty() || rdev.len() > 255 {
                 return Err(Errno::EINVAL);
             }
-            if !matches!(rdev, "present" | "snd") {
+            if rdev != "snd" {
                 return Err(Errno::EOPNOTSUPP);
             }
             c.credential.check_device(rdev).map_err(|e| e.errno)?;
@@ -1109,12 +1109,7 @@ fn dispatch(
             if node.is_device() {
                 return Err(Errno::EPERM);
             }
-            if directory
-                && matches!(
-                    path.as_str(),
-                    "/dev" | "/dev/pts" | "/dev/present" | "/dev/snd"
-                )
-            {
+            if directory && matches!(path.as_str(), "/dev" | "/dev/pts" | "/dev/snd") {
                 return Err(Errno::EBUSY);
             }
             if directory && db.persisted_descendant(&path) {
@@ -1443,10 +1438,8 @@ fn rename(
         return Err(Errno::ENOTEMPTY);
     }
     if source.directory
-        && (matches!(
-            old.as_str(),
-            "/dev" | "/dev/pts" | "/dev/present" | "/dev/snd"
-        ) || !db
+        && (matches!(old.as_str(), "/dev" | "/dev/pts" | "/dev/snd")
+            || !db
             .rows::<Value>(
                 "SELECT 1 FROM nodes n JOIN inodes i ON i.id = n.ino WHERE (n.path = ? OR instr(n.path, ?) = 1) AND i.rdev IS NOT NULL LIMIT 1",
                 vec![text(&old), text(&format!("{old}/"))],

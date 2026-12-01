@@ -12,14 +12,15 @@ async function open(page, path) {
   if (FIXTURES[path]) {
     await pagePut(page, '/' + path, FIXTURES[path], { mode: 0o644, sudo: true });
   }
-  await runTerminal(page, 'open ' + path);
+  await runTerminal(page, 'open /' + path);
   await expect(previewSurface(page)).toBeVisible();
 }
 async function enter(page) {
   const pf = previewFrame(page);
-  await pf.getByRole('button', { name: 'Fullscreen', exact: true }).click();
+  await pf.locator('#viewer-content').click({ position: { x: 12, y: 12 } });
+  await page.keyboard.press('f');
   await expect.poll(() => page.evaluate(() => document.fullscreenElement?.dataset?.appId)).toBe('preview');
-  await expect(pf.getByRole('button', { name: 'Exit fullscreen', exact: true })).toBeVisible();
+  await expect(pf.locator('#viewer-surface')).toHaveClass(/is-fullscreen/);
   await expect(pf.locator('#fullscreen-error')).toBeHidden();
   await expect.poll(() => previewSurface(page).evaluate(el => {
     const box = el.getBoundingClientRect();
@@ -31,14 +32,16 @@ test('preview enters fullscreen, toggles out, and closes cleanly while fullscree
   await open(page, 'welcome.md');
   const pf = previewFrame(page);
   await expect(pf.locator('.markdown h1')).toBeVisible();
+  await expect(pf.locator('#fullscreen')).toHaveCount(0);
+  await expect(pf.locator('#close-viewer')).toHaveCount(0);
   await enter(page);
-  await pf.getByRole('button', { name: 'Exit fullscreen', exact: true }).click();
+  await page.keyboard.press('f');
   await expect.poll(() => page.evaluate(() => document.fullscreenElement === null)).toBe(true);
   await expect(previewSurface(page)).toBeVisible();
   await enter(page);
-  // A browser-initiated exit (such as Escape) must update the toolbar too.
+  // A browser-initiated exit (such as Escape) must update the fullscreen surface class too.
   await page.evaluate(() => document.exitFullscreen());
-  await expect(pf.getByRole('button', { name: 'Fullscreen', exact: true })).toBeVisible();
+  await expect(pf.locator('#viewer-surface')).not.toHaveClass(/is-fullscreen/);
   await enter(page);
   await closePreview(page);
   await expect.poll(() => page.evaluate(() => document.fullscreenElement === null)).toBe(true);
@@ -88,7 +91,8 @@ test('a rejected request explains the failure within the modal', async ({ page }
     document.querySelector('.surface[data-app-id="preview"]').requestFullscreen = () =>
       Promise.reject(new DOMException('denied by test policy', 'NotAllowedError'));
   });
-  await pf.getByRole('button', { name: 'Fullscreen', exact: true }).click();
+  await pf.locator('#viewer-content').click({ position: { x: 12, y: 12 } });
+  await page.keyboard.press('f');
   await expect(pf.locator('#fullscreen-error')).toBeVisible();
   await expect(pf.locator('#fullscreen-error')).toContainText('denied by test policy');
   await expect(pf.locator('#fullscreen-error')).not.toContainText('This browser does not support');

@@ -569,11 +569,10 @@ test('device unlink tears down descriptors and pending asks before another accou
   try {
     await call(account,'getcreds');expect((await api(account,'register',{data:{username:name,password}})).ok()).toBe(true);
     user=await connection(account,await admit(account));
-    for(const driver of ['present','snd']) {
+    for(const driver of ['snd']) {
       const path='/dev/'+driver+'/'+name;paths.push(path);
       await call(request,{mknod:{path,mode:0o644,rdev:driver}});
       const writer=await call(request,{open:{path,flags:2}});const reader=await call(account,{open:{path,flags:0}});
-      if(driver==='present')await call(account,{ioctl:{fd:reader.fd,request:0x5002,arg:{}}});
       const dir=(await c.call('walk',{dir:c.root,names:['dev',driver]})).entries.at(-1).handle;
       const ownDir=(await user.call('walk',{dir:user.root,names:['dev',driver]})).entries.at(-1).handle;
       await user.call('unlink',{dir:ownDir,name},'EPERM');
@@ -587,11 +586,10 @@ test('device unlink tears down descriptors and pending asks before another accou
         expect((await sys(client,[{ioctl:{fd:opened.fd,request:0x5002,arg:{}}}]))[0].err.errno).toBe('EBADF');
         expect((await sys(client,[{close:{fd:opened.fd}}]))[0].err.errno).toBe('EBADF');
       }
-      // A stale device row would deny reuse by a different owner; stale asks would reappear.
+      // A stale device row would deny reuse by a different owner.
       await call(account,{mknod:{path,mode:0o644,rdev:driver}});
       const replacement=await call(account,{open:{path,flags:2}});
-      const state=await call(account,{pread:{fd:replacement.fd,offset:0,count:4096}});
-      if(driver==='present')expect(JSON.parse(Buffer.from(state.data,'base64').toString()).asks).toEqual([]);
+      await call(account,{pread:{fd:replacement.fd,offset:0,count:4096}});
       await user.call('unlink',{dir:ownDir,name});
       expect((await sys(account,[{ioctl:{fd:replacement.fd,request:0x5002,arg:{}}}]))[0].err.errno).toBe('EBADF');
       expect((await sys(account,[{close:{fd:replacement.fd}}]))[0].err.errno).toBe('EBADF');
@@ -686,7 +684,7 @@ for(const operation of ['write','truncate'])test(`${operation} privilege bits fo
 test('driver-backed device creation initializes usable state and rejects unsupported drivers',async({request})=>{
   const {c,dir}=await setup(request);const name='created-'+randomUUID().slice(0,12);const paths=[];
   try {
-    for(const driver of ['present','snd']) {
+    for(const driver of ['snd']) {
       const parent=(await c.call('walk',{dir:c.root,names:['dev',driver]})).entries.at(-1).handle;
       const path='/dev/'+driver+'/'+name;paths.push(path);
       const entry=await c.call('mknod',{dir:parent,name,mode:0o666,rdev:driver});
@@ -696,16 +694,16 @@ test('driver-backed device creation initializes usable state and rejects unsuppo
       expect((await c.call('lookup',{dir:parent,name})).handle.node).toEqual(entry.handle.node);
       const state=JSON.parse(Buffer.from((await call(request,{pread:{fd:opened.fd,offset:0,count:4096}})).data,'base64').toString());
       expect(state).toMatchObject({device:path,owner:'root'});
-      if(driver==='present')expect(state.asks).toEqual([]);else expect(state.live).toBe(false);
+      expect(state.live).toBe(false);
       await c.call('unlink',{dir:parent,name});
       expect((await sys(request,[{ioctl:{fd:opened.fd,request:0x5002,arg:{}}}]))[0].err.errno).toBe('EBADF');
     }
-    for(const [rdev,errno] of [['unknown-driver','EOPNOTSUPP'],['present','EPERM'],['snd','EPERM'],['','EINVAL']]) {
+    for(const [rdev,errno] of [['unknown-driver','EOPNOTSUPP'],['present','EOPNOTSUPP'],['snd','EPERM'],['','EINVAL']]) {
       await c.call('mknod',{dir,name:'unsupported',mode:0o600,rdev},errno);
       await c.call('lookup',{dir,name:'unsupported'},'ENOENT');
     }
     await api(request,'logout');const guest=await admit(request);
-    await rpc(request,guest.token,c.session,{mknod:{dir,name:'guest-device',mode:0o600,umask:0o022,rdev:'present'}},'EPERM');
+    await rpc(request,guest.token,c.session,{mknod:{dir,name:'guest-device',mode:0o600,umask:0o022,rdev:'snd'}},'EPERM');
     await c.call('lookup',{dir,name:'guest-device'},'ENOENT');
   } finally {
     // Also repairs the inode-only result when running this probe against the old code.
@@ -720,7 +718,7 @@ test('device hardlinks are denied for both root and the device owner without cre
     await call(account,'getcreds');expect((await api(account,'register',{data:{username:name,password,create_home:true}})).ok()).toBe(true);
     user=await connection(account,await admit(account));const identity=await call(account,'getcreds');
     const home=(await user.call('walk',{dir:user.root,names:identity.home.split('/').filter(Boolean)})).entries.at(-1).handle;
-    for(const driver of ['present','snd']) {
+    for(const driver of ['snd']) {
       const path='/dev/'+driver+'/'+name;paths.push(path);await call(account,{mknod:{path,mode:0o644,rdev:driver}});
       expect((await sys(request,[{link:{from:path,to:base+'/legacy-'+driver,follow:false}}]))[0].err.errno).toBe('EPERM');
       for(const [client,dest] of [[c,dir],[user,home]]) {
@@ -760,14 +758,14 @@ test('truncate on creation preserves privilege bits while reopening an existing 
   }
 });
 test('creation uses the current per-call umask and requires it even when it is zero',async({request})=>{
-  const {c,dir}=await setup(request);const devices=(await c.call('walk',{dir:c.root,names:['dev','present']})).entries.at(-1).handle;
+  const {c,dir}=await setup(request);const devices=(await c.call('walk',{dir:c.root,names:['dev','snd']})).entries.at(-1).handle;
   let privateFile,publicFile;
   try {
     for(const mask of [0o022,0o077,0o002,0]) {
       c.umask=mask;
       const [file]=await c.create(dir,'file-'+mask,0o666);
       const directory=await c.call('mkdir',{dir,name:'dir-'+mask,mode:0o777});
-      const name='mask-'+randomUUID();const device=await c.call('mknod',{dir:devices,name,mode:0o666,rdev:'present'});
+      const name='mask-'+randomUUID();const device=await c.call('mknod',{dir:devices,name,mode:0o666,rdev:'snd'});
       expect(file.metadata.mode).toBe(0o666&~mask);expect(directory.metadata.mode).toBe(0o777&~mask);expect(device.metadata.mode).toBe(0o666&~mask);
       expect((await c.call('metadata',{handle:file.handle})).mode).toBe(file.metadata.mode);
       await c.call('unlink',{dir:devices,name});
@@ -776,7 +774,7 @@ test('creation uses the current per-call umask and requires it even when it is z
     for(const [operation,args] of [
       ['create',{dir,name:'omitted',ticket:randomUUID(),mode:0o666,options:options('read-write',{create_new:true})}],
       ['mkdir',{dir,name:'omitted',mode:0o777}],
-      ['mknod',{dir:devices,name:'omitted-'+randomUUID(),mode:0o666,rdev:'present'}],
+      ['mknod',{dir:devices,name:'omitted-'+randomUUID(),mode:0o666,rdev:'snd'}],
     ]) {
       await rpc(request,c.token,c.session,{[operation]:args},'EINVAL');
       await c.call('lookup',{dir:args.dir,name:args.name},'ENOENT');
@@ -874,10 +872,10 @@ test('fixed kernel devices and device directories refuse unlink, rmdir and renam
       expect((await c.call('lookup',{dir:dev,name:fixed})).metadata.file_type).toBe('char-device');
     }
     await c.call('rename',{from_dir:c.root,from:'dev',to_dir:dir,to:'moved-dev',flags:''},'EPERM');
-    await c.call('rename',{from_dir:dev,from:'present',to_dir:dir,to:'moved-present',flags:''},'EPERM');
+    await c.call('rename',{from_dir:dev,from:'snd',to_dir:dir,to:'moved-snd',flags:''},'EPERM');
     await c.call('rmdir',{dir:c.root,name:'dev'},'EBUSY');
-    const present=(await c.call('lookup',{dir:dev,name:'present'})).handle;
-    if((await c.call('read_dir',{dir:present})).length===0)await c.call('rmdir',{dir:dev,name:'present'},'EBUSY');
+    const snd=(await c.call('lookup',{dir:dev,name:'snd'})).handle;
+    if((await c.call('read_dir',{dir:snd})).length===0)await c.call('rmdir',{dir:dev,name:'snd'},'EBUSY');
     await api(request,'logout');const guest=await admit(request);
     const guestConn=await connection(request,guest);
     const guestDev=(await guestConn.call('lookup',{dir:guestConn.root,name:'dev'})).handle;

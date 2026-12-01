@@ -164,16 +164,12 @@ impl Credential {
         self.cloud()
     }
 
-    /// Map a remote device path to its driver name (`archive`, `media`, `present`, `snd`).
+    /// Map a remote device path to its driver name (`archive`, `media`, `snd`).
     pub fn remote_device_driver(path: &str) -> Option<&'static str> {
         if path == abi::accelerator::ARCHIVE {
             Some("archive")
         } else if path == abi::accelerator::MEDIA {
             Some("media")
-        } else if path == crate::dev::PRESENT
-            || path.starts_with(&format!("{}/", crate::dev::PRESENT))
-        {
-            Some("present")
         } else if path == crate::dev::SOUND || path.starts_with(&format!("{}/", crate::dev::SOUND))
         {
             Some("snd")
@@ -232,11 +228,15 @@ impl Credential {
     }
 
     pub fn identity(&self) -> Identity {
+        let mut groups: BTreeSet<u32> = serde_json::from_str(&self.groups)
+            .unwrap_or_else(|_| BTreeSet::from([self.gid]));
+        if !os_core::permissions::is_guest_id(self.uid) {
+            groups.insert(crate::store::USERS_GID);
+        }
         Identity {
             id: self.uid,
             group: self.gid,
-            groups: serde_json::from_str(&self.groups)
-                .unwrap_or_else(|_| BTreeSet::from([self.gid])),
+            groups,
         }
     }
 
@@ -1924,7 +1924,7 @@ mod tests {
         assert!(full.check_containers().is_ok());
         assert!(full.check_relay().is_ok());
         assert!(full.check_device("archive").is_ok());
-        assert!(full.check_device("present").is_ok());
+        assert!(full.check_device("snd").is_ok());
 
         let containers_only = cred_with_scope(
             RemoteScope {

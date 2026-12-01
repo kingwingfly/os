@@ -1061,11 +1061,20 @@ fn run() -> Result<(), Errno> {
         .or(pw_home)
         .unwrap_or_else(|| "/".into());
     let default_cwd = initial_cwd.unwrap_or_else(|| {
-        os_posix::getcwd()
+        let cwd = os_posix::getcwd()
             .ok()
             .and_then(|p| p.to_str().map(str::to_owned))
-            .filter(|p| !p.is_empty())
-            .unwrap_or_else(|| home.clone())
+            .filter(|p| !p.is_empty());
+        match cwd {
+            Some(c) if c != "/" || home == "/" => c,
+            _ => {
+                if std::fs::metadata(&home).is_ok_and(|m| m.is_dir()) {
+                    home.clone()
+                } else {
+                    "/".into()
+                }
+            }
+        }
     });
 
     // Read the sealed Document bundle and compute its SHA-256 digest.

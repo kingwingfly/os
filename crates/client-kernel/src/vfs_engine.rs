@@ -1774,6 +1774,7 @@ pub(crate) struct ProcessVfsMeta {
     pub(crate) verified_mounts_image: bool,
     pub(crate) verified_settings_image: bool,
     pub(crate) verified_preview_image: bool,
+    pub(crate) verified_present_image: bool,
     pub(crate) login_session: Option<String>,
     pub(crate) login_generation: Option<u64>,
     pub(crate) gui_reads: HashMap<u32, crate::gui_bridge::PendingBundleRead>,
@@ -1783,13 +1784,9 @@ pub(crate) struct ProcessVfsMeta {
     pub(crate) cred: Cred,
     pub(crate) server_fds: HashMap<u32, ServerFdEntry>,
     pub(crate) next_server_fd: u32,
-    /// Guest (cloud-signed-out) remote device descriptors (`/dev/present/*`, `/dev/snd/*`).
+    /// Guest (cloud-signed-out) remote device descriptors (`/dev/snd/*`).
     pub(crate) guest_dev_fds: HashMap<u32, GuestDeviceFd>,
     pub(crate) next_guest_dev_fd: u32,
-    /// Guest read-only attended cloud presentation scope `(file_path, optional_parent_dir)`.
-    pub(crate) guest_attending_scope: Option<(String, Option<String>)>,
-    /// Single-entry cache avoiding double `/api/file` fetch across `stat` + immediate `open`.
-    pub(crate) guest_attending_cache: Option<(String, Vec<u8>)>,
     /// Single-fd `CloudFs` open refs received via `SCM_RIGHTS` (`kfd -> (origin_pid, origin_token)`).
     pub(crate) attenuated_kfds: HashMap<u32, (u32, Option<String>)>,
     /// Local WASI descriptors opened with conditional `version` / `size` tracking (`#64` L6c-1).
@@ -1850,6 +1847,7 @@ impl ProcessVfsMeta {
             verified_mounts_image: false,
             verified_settings_image: false,
             verified_preview_image: false,
+            verified_present_image: false,
             login_session: session_id.clone(),
             login_generation: None,
             gui_pick_fd: None,
@@ -1861,8 +1859,6 @@ impl ProcessVfsMeta {
             next_server_fd: SERVER_DEV_FD_BASE,
             guest_dev_fds: HashMap::new(),
             next_guest_dev_fd: GUEST_DEV_FD_BASE,
-            guest_attending_scope: None,
-            guest_attending_cache: None,
             attenuated_kfds: HashMap::new(),
             versioned_kfds: HashMap::new(),
             allowed_devices: None,
@@ -2621,6 +2617,7 @@ async fn construct_vfs(
             ("/usr/bin/settings", "/usr/bin/settings.wasm"),
             ("/usr/bin/editor", "/usr/bin/editor.wasm"),
             ("/usr/bin/preview", "/usr/bin/preview.wasm"),
+            ("/usr/bin/present-app", "/usr/bin/present-app.wasm"),
             ("/usr/bin/supervise", "/usr/bin/supervise.wasm"),
             ("/usr/bin/dash", "/usr/bin/dash.wasm"),
             ("/usr/bin/coreutils", "/usr/bin/coreutils.wasm"),
@@ -2852,6 +2849,30 @@ async fn construct_vfs(
                 ..MountFlags::default()
             },
             mount_flags::MS_NOSUID | mount_flags::MS_NODEV,
+            None,
+        )
+        .await?;
+    }
+
+    // 4b. Lazy, strictly read-only `/mnt/public` view of server `/srv` (0 network RPCs at boot).
+    {
+        let _ = crate::cloud_session::ensure_dir_vfs(&vfs, "/mnt/public", 0o755).await;
+        let pub_fs = Rc::new(crate::public_srv::PublicSrvFs::new());
+        let pub_backing = Rc::new(MountBacking::new(pub_fs, vfs::FsType::ShareFs));
+        vfs.mount_on_namespace(
+            &sys_ns,
+            &root_cred,
+            pub_backing,
+            None,
+            "cloud-public",
+            "/mnt/public",
+            MountFlags {
+                rdonly: true,
+                nosuid: true,
+                nodev: true,
+                ..MountFlags::default()
+            },
+            mount_flags::MS_RDONLY | mount_flags::MS_NOSUID | mount_flags::MS_NODEV,
             None,
         )
         .await?;
@@ -3295,10 +3316,10 @@ impl Kernel {
         Some(self.vfs_rt.borrow().vfs.clone())
     }
 
-    /// Bind-mount optional `CloudMountDriver`'s `/dev/{driver}` (`present` or `snd`) onto
+    /// Bind-mount optional `CloudMountDriver`'s `/dev/{driver}` (`snd`) onto
     /// `/dev/{driver}` in `system_mnt_ns` and every active session namespace ONLY after Cloud Sign-In.
     pub(crate) async fn mount_remote_cloud_dev(&self, driver: &str) {
-        if !matches!(driver, "present" | "snd") {
+        if driver != "snd" {
             return;
         }
         let target = format!("/dev/{driver}");
@@ -3374,7 +3395,7 @@ impl Kernel {
     /// Unmount any cloud bind-mount for `/dev/{driver}` from `system_mnt_ns` and all active
     /// session namespaces before detaching the `DevTmpFs` node.
     pub(crate) fn unmount_remote_cloud_dev(&self, driver: &str) {
-        if !matches!(driver, "present" | "snd") {
+        if driver != "snd" {
             return;
         }
         let target = format!("/dev/{driver}");
@@ -3412,14 +3433,10 @@ impl Kernel {
         let guest_sfds: Vec<u32> = {
             let mut rt = self.vfs_rt.borrow_mut();
             if let Some(meta) = rt.proc_meta.get_mut(&pid) {
-                let fds: Vec<u32> = meta
-                    .guest_dev_fds
+                meta.guest_dev_fds
                     .drain()
                     .filter_map(|(_, g)| g.server_fd)
-                    .collect();
-                meta.guest_attending_scope = None;
-                meta.guest_attending_cache = None;
-                fds
+                    .collect()
             } else {
                 Vec::new()
             }
@@ -3429,167 +3446,6 @@ impl Kernel {
                 .guest_page_sys_call(Call::Close { fd: FdRef::Fd(sfd) })
                 .await;
         }
-    }
-
-    pub(crate) fn is_verified_preview_with_cloud(&self, pid: u32) -> bool {
-        let proc_ok = self
-            .state
-            .borrow()
-            .table
-            .proc(pid)
-            .is_some_and(|p| p.state != abi::ProcState::Zombie && p.cred.cloud_access);
-        if !proc_ok {
-            return false;
-        }
-        let rt = self.vfs_rt.borrow();
-        !rt.cloud_mount.is_pid_cloud_denied(pid)
-            && rt
-                .proc_meta
-                .get(&pid)
-                .is_some_and(|m| m.verified_preview_image && m.cloud_access)
-    }
-
-    pub(crate) fn adopt_guest_granted_fd(&self, pid: u32, path: String, sfd: u32) -> Option<u32> {
-        let mut rt = self.vfs_rt.borrow_mut();
-        let signed_in = rt.cloud_mount.is_cloud_signed_in();
-        let meta = rt.proc_meta.get_mut(&pid)?;
-        if signed_in {
-            meta.alloc_server_fd(Rc::new(sfd), true).ok()
-        } else {
-            meta.alloc_guest_dev_fd(GuestDeviceFd {
-                path,
-                cached_read: None,
-                server_fd: Some(sfd),
-            })
-            .ok()
-        }
-    }
-
-    pub(crate) fn update_guest_attending_scope_from_json(&self, pid: u32, raw: &[u8]) {
-        if !self.is_verified_preview_with_cloud(pid) {
-            return;
-        }
-        let mut rt = self.vfs_rt.borrow_mut();
-        if rt.cloud_mount.is_cloud_signed_in() {
-            return;
-        }
-        let Ok(val) = serde_json::from_slice::<Value>(raw) else {
-            return;
-        };
-        let info = val.get("device").filter(|v| v.is_object()).unwrap_or(&val);
-        let Some(file_path) = info.get("path").and_then(Value::as_str) else {
-            return;
-        };
-        let norm = normalize_abs_guest_path(file_path);
-        if norm.is_empty() || norm == "/" {
-            return;
-        }
-        let parent_dir = norm
-            .rfind('/')
-            .filter(|&idx| idx > 0)
-            .map(|idx| format!("{}/", &norm[..idx]));
-        let Some(meta) = rt.proc_meta.get_mut(&pid) else {
-            return;
-        };
-        meta.guest_attending_scope = Some((norm, parent_dir));
-        meta.guest_attending_cache = None;
-    }
-
-    fn is_guest_attending_path(&self, pid: u32, raw_path: &str) -> Option<String> {
-        if !self.is_verified_preview_with_cloud(pid) {
-            return None;
-        }
-        let rt = self.vfs_rt.borrow();
-        if rt.cloud_mount.is_cloud_signed_in() {
-            return None;
-        }
-        if !raw_path.starts_with('/') {
-            return None;
-        }
-        let norm = normalize_abs_guest_path(raw_path);
-        if norm.is_empty() {
-            return None;
-        }
-        let (file, dir) = rt.proc_meta.get(&pid)?.guest_attending_scope.as_ref()?;
-        if norm == *file
-            || dir.as_deref().is_some_and(|d| {
-                norm.strip_prefix(d)
-                    .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
-            })
-        {
-            Some(norm)
-        } else {
-            None
-        }
-    }
-
-    fn is_guest_attending_path_at(
-        &self,
-        vfs: &Vfs,
-        pid: u32,
-        anchor: &StartAnchor,
-        raw_path: &str,
-    ) -> Option<String> {
-        if raw_path.starts_with('/') {
-            return self.is_guest_attending_path(pid, raw_path);
-        }
-        let at_root = match anchor {
-            StartAnchor::Root => true,
-            StartAnchor::AtFdCwd => vfs.process_fs_context(pid).ok().is_some_and(|ctx| {
-                let c = ctx.borrow();
-                c.cwd.same_anchor(&c.root)
-            }),
-            StartAnchor::DirFd(kfd) => {
-                let ctx = vfs.process_fs_context(pid).ok()?;
-                let fds = vfs.process_fds(pid).ok()?;
-                let file = fds.borrow().get(*kfd).ok()?;
-                let c = ctx.borrow();
-                file.mount_pin()
-                    .is_some_and(|p| c.root.same_location(p, file.handle().node))
-            }
-            StartAnchor::Anchor(pa) => vfs
-                .process_fs_context(pid)
-                .ok()
-                .is_some_and(|ctx| pa.same_anchor(&ctx.borrow().root)),
-        };
-        if at_root {
-            let abs = format!("/{raw_path}");
-            self.is_guest_attending_path(pid, &abs)
-        } else {
-            None
-        }
-    }
-
-    async fn fetch_guest_remote_file(
-        &self,
-        path: &str,
-    ) -> std::result::Result<Vec<u8>, abi::Error> {
-        let (global, func) = installed("guestFileFetch").map_err(abi::Error::from)?;
-        let answer = func
-            .call1(&global, &JsValue::from_str(path))
-            .map_err(|_| abi::Error::from(Errno::EIO))?;
-        let reply = promised(answer).await.map_err(abi::Error::from)?;
-        let status = js_sys::Reflect::get(&reply, &"status".into())
-            .ok()
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0) as u16;
-        if status != 200 {
-            let err_msg = js_sys::Reflect::get(&reply, &"error".into())
-                .ok()
-                .and_then(|v| v.as_string())
-                .unwrap_or_default();
-            let errno = match status {
-                401 | 403 => Errno::EACCES,
-                404 => Errno::ENOENT,
-                400 => Errno::EINVAL,
-                413 => Errno::EFBIG,
-                _ => Errno::EIO,
-            };
-            return Err(abi::Error::because(errno, err_msg));
-        }
-        let raw = js_sys::Reflect::get(&reply, &"body".into())
-            .map_err(|_| abi::Error::from(Errno::EIO))?;
-        Ok(js_sys::Uint8Array::new(&raw).to_vec())
     }
 
     async fn guest_page_sys_call(&self, call: Call) -> std::result::Result<Value, abi::Error> {
@@ -3608,68 +3464,6 @@ impl Kernel {
         res.pop()
             .ok_or_else(|| abi::Error::from(Errno::EIO))?
             .into_result()
-    }
-
-    async fn open_guest_mem_file(
-        &self,
-        vfs: &Vfs,
-        pid: u32,
-        bytes: Vec<u8>,
-        cloexec: bool,
-    ) -> std::result::Result<(u32, abi::Stat, vfs::Metadata), abi::Error> {
-        let fs = Rc::new(MemFs::new(
-            FsId("guest:attend".to_string()),
-            1,
-            0,
-            0,
-            0o555,
-            Box::new(js_now_timespec),
-        ));
-        let root_cred = Cred::root();
-        let create_opts = *vfs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true);
-        let (entry, write_open) = fs
-            .create(&root_cred, &fs.root(), "content", 0o444, &create_opts)
-            .await
-            .map_err(abi::Error::from)?;
-        let write_ref = FileRef::new(
-            fs.clone(),
-            write_open,
-            entry.handle.clone(),
-            root_cred.clone(),
-            &create_opts,
-            vfs.releases(),
-        );
-        if !bytes.is_empty() {
-            write_ref.write(&bytes).await.map_err(abi::Error::from)?;
-        }
-        let _ = write_ref.close().await;
-        let read_opts = *vfs::OpenOptions::new().read(true);
-        let read_open = fs
-            .open(&root_cred, &entry.handle, &read_opts)
-            .await
-            .map_err(abi::Error::from)?;
-        let meta = fs
-            .open_metadata(&read_open)
-            .await
-            .map_err(abi::Error::from)?;
-        let file_ref = FileRef::new(
-            fs.clone(),
-            read_open,
-            entry.handle.clone(),
-            root_cred,
-            &read_opts,
-            vfs.releases(),
-        );
-        let st = vfs::stat::stat(fs.id(), entry.handle.node, &meta);
-        let fds = vfs.process_fds(pid).map_err(abi::Error::from)?;
-        let kfd = fds
-            .borrow_mut()
-            .insert(file_ref, cloexec)
-            .map_err(abi::Error::from)?;
-        Ok((kfd, st, meta))
     }
 
     async fn close_server_descriptors(&self, pid: u32, on_exec: bool) -> vfs::Result<()> {
@@ -5453,7 +5247,7 @@ impl Kernel {
                 "ownerUid": owner_uid,
                 "baseline": baseline_mounts.contains(&MountId(mid))
                     || (um.is_none()
-                        && matches!(target.as_str(), "/dev/present" | "/dev/snd" | "/mnt/cloud")),
+                        && matches!(target.as_str(), "/dev/snd" | "/mnt/cloud")),
                 "userMount": um.is_some() || owner_uid.is_some(),
                 "kind": um.map(|u| u.kind.as_str()).unwrap_or(fstype),
                 "name": um.map(|u| u.name.as_str()).unwrap_or(""),
@@ -6506,6 +6300,7 @@ impl Kernel {
                 verified_mounts_image: false,
                 verified_settings_image: false,
                 verified_preview_image: false,
+                verified_present_image: false,
                 login_session: m.login_session.clone(),
                 login_generation: m.login_generation,
                 gui_pick_fd: None,
@@ -6522,8 +6317,6 @@ impl Kernel {
                 next_server_fd: m.next_server_fd,
                 guest_dev_fds: HashMap::new(),
                 next_guest_dev_fd: GUEST_DEV_FD_BASE,
-                guest_attending_scope: None,
-                guest_attending_cache: None,
                 attenuated_kfds: m.attenuated_kfds.clone(),
                 versioned_kfds: HashMap::new(),
                 allowed_devices: m.allowed_devices.clone(),
@@ -6571,8 +6364,6 @@ impl Kernel {
                     .drain()
                     .filter_map(|(_, g)| g.server_fd)
                     .collect();
-                meta.guest_attending_scope = None;
-                meta.guest_attending_cache = None;
                 if meta
                     .gui_pick_fd
                     .is_some_and(|(fd, _, _)| table.get(fd).is_err())
@@ -6605,8 +6396,6 @@ impl Kernel {
             let mut rt = self.vfs_rt.borrow_mut();
             if let Some(meta) = rt.proc_meta.get_mut(&pid) {
                 meta.cloud_access = false;
-                meta.guest_attending_scope = None;
-                meta.guest_attending_cache = None;
             }
             let um = rt
                 .vfs
@@ -6652,10 +6441,7 @@ impl Kernel {
                     meta.verified_mounts_image = false;
                     meta.verified_settings_image = false;
                     meta.verified_preview_image = false;
-                }
-                if !cloud_access || !meta.verified_preview_image {
-                    meta.guest_attending_scope = None;
-                    meta.guest_attending_cache = None;
+                    meta.verified_present_image = false;
                 }
                 meta.cloud_access = cloud_access;
             }
@@ -7148,44 +6934,6 @@ impl Kernel {
             .await
         {
             Ok(out) => out,
-            Err(Errno::ENOENT)
-                if (oflags & abi::O_ACCMODE) == abi::O_RDONLY
-                    && (oflags & abi::O_CREAT) == 0
-                    && let Some(norm) =
-                        self.is_guest_attending_path_at(&vfs, pid, &anchor, &path) =>
-            {
-                let cached = {
-                    let mut rt = self.vfs_rt.borrow_mut();
-                    rt.proc_meta.get_mut(&pid).and_then(|m| {
-                        if m.guest_attending_cache
-                            .as_ref()
-                            .is_some_and(|(p, _)| *p == norm)
-                        {
-                            m.guest_attending_cache.take().map(|(_, b)| b)
-                        } else {
-                            None
-                        }
-                    })
-                };
-                let bytes = match cached {
-                    Some(b) => b,
-                    None => self
-                        .fetch_guest_remote_file(&norm)
-                        .await
-                        .map_err(|e| vfs_js_err(e.errno, e.detail.unwrap_or_default()))?,
-                };
-                let (kfd, st, meta) = self
-                    .open_guest_mem_file(&vfs, pid, bytes, cloexec)
-                    .await
-                    .map_err(|e| vfs_js_err(e.errno, e.detail.unwrap_or_default()))?;
-                OpenOutcome::Kfd {
-                    kfd,
-                    stat: st,
-                    entry_meta: meta,
-                    is_ns: false,
-                    pin_fstype: Some(vfs::FsType::TmpFs),
-                }
-            }
             Err(e) => return Err(map_errno(e)),
         };
 
@@ -7282,33 +7030,6 @@ impl Kernel {
             .await
         {
             Ok(s) => s,
-            Err(Errno::ENOENT)
-                if let Some(norm) = self.is_guest_attending_path_at(&vfs, pid, &anchor, &path) =>
-            {
-                let cached_len = self
-                    .vfs_rt
-                    .borrow()
-                    .proc_meta
-                    .get(&pid)
-                    .and_then(|m| m.guest_attending_cache.as_ref())
-                    .filter(|(p, _)| *p == norm)
-                    .map(|(_, b)| b.len() as u64);
-                let size = match cached_len {
-                    Some(sz) => sz,
-                    None => {
-                        let bytes = self
-                            .fetch_guest_remote_file(&norm)
-                            .await
-                            .map_err(|e| vfs_js_err(e.errno, e.detail.unwrap_or_default()))?;
-                        let sz = bytes.len() as u64;
-                        if let Some(m) = self.vfs_rt.borrow_mut().proc_meta.get_mut(&pid) {
-                            m.guest_attending_cache = Some((norm, bytes));
-                        }
-                        sz
-                    }
-                };
-                return json_to_js(&json!(synthetic_guest_stat(size)));
-            }
             Err(e) => return Err(map_errno(e)),
         };
         let vfs_for_names = self.vfs_rt.borrow().vfs.clone();
@@ -8727,13 +8448,13 @@ fn canonical_server_dev_path(
     handle: &Handle,
     rdev: &str,
 ) -> Option<String> {
-    if rdev.starts_with("present:") || rdev.starts_with("snd:") {
+    if rdev.starts_with("snd:") {
         Some(
             cloud_mount
                 .canonical_cloud_path(handle.node)
                 .unwrap_or_else(|| format!("/dev/{}", rdev.replacen(':', "/", 1))),
         )
-    } else if rdev == "present" || rdev == "snd" {
+    } else if rdev == "snd" {
         Some(
             cloud_mount
                 .canonical_cloud_path(handle.node)
@@ -8746,58 +8467,12 @@ fn canonical_server_dev_path(
     }
 }
 
-fn normalize_abs_guest_path(raw: &str) -> String {
-    if raw.contains('\0') {
-        return String::new();
-    }
-    let mut parts: Vec<&str> = Vec::new();
-    for seg in raw.split('/') {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        if seg == ".." {
-            parts.pop();
-        } else {
-            parts.push(seg);
-        }
-    }
-    if parts.is_empty() {
-        "/".to_string()
-    } else {
-        format!("/{}", parts.join("/"))
-    }
-}
-
 fn is_guest_remote_dev_path(raw: &str, prefix: &str) -> bool {
     if !raw.starts_with(prefix) {
         return false;
     }
     let rest = &raw[prefix.len()..];
     !rest.is_empty() && !rest.contains('/') && !rest.contains('\0') && rest != "." && rest != ".."
-}
-
-fn synthetic_guest_stat(size: u64) -> abi::Stat {
-    abi::Stat {
-        dev: 0,
-        ino: 0,
-        mode: abi::S_IFREG | 0o444,
-        nlink: 1,
-        uid: 0,
-        gid: 0,
-        size,
-        atime: 0,
-        atime_nsec: 0,
-        mtime: 0,
-        mtime_nsec: 0,
-        ctime: 0,
-        ctime_nsec: 0,
-        user: "root".into(),
-        group: "root".into(),
-        link: None,
-        rdev: None,
-        acl: false,
-        writing: None,
-    }
 }
 
 fn strip_proc_self_fd(path: &str) -> Option<&str> {
@@ -9066,35 +8741,6 @@ impl Kernel {
                                     self.fill_stat_names(vfs, pid, &mut s).await;
                                     Ok(json!(s))
                                 }
-                                Err(Errno::ENOENT)
-                                    if page_sid.is_none()
-                                        && let Some(norm) =
-                                            self.is_guest_attending_path(pid, &path) =>
-                                {
-                                    let cached_len = self
-                                        .vfs_rt
-                                        .borrow()
-                                        .proc_meta
-                                        .get(&pid)
-                                        .and_then(|m| m.guest_attending_cache.as_ref())
-                                        .filter(|(p, _)| *p == norm)
-                                        .map(|(_, b)| b.len() as u64);
-                                    match cached_len {
-                                        Some(sz) => Ok(json!(synthetic_guest_stat(sz))),
-                                        None => match self.fetch_guest_remote_file(&norm).await {
-                                            Ok(bytes) => {
-                                                let sz = bytes.len() as u64;
-                                                if let Some(m) =
-                                                    self.vfs_rt.borrow_mut().proc_meta.get_mut(&pid)
-                                                {
-                                                    m.guest_attending_cache = Some((norm, bytes));
-                                                }
-                                                Ok(json!(synthetic_guest_stat(sz)))
-                                            }
-                                            Err(e) => Err(e),
-                                        },
-                                    }
-                                }
                                 Err(e) => Err(e.into()),
                             }
                         }
@@ -9200,9 +8846,6 @@ impl Kernel {
                     }
                     Call::Mknod { path, mode, rdev } => {
                         let server_dev_rdev = match rdev.as_deref() {
-                            Some("present") if is_guest_remote_dev_path(&path, "/dev/present/") => {
-                                Some(("present", "/dev/present"))
-                            }
                             Some("snd") if is_guest_remote_dev_path(&path, "/dev/snd/") => {
                                 Some(("snd", "/dev/snd"))
                             }
@@ -10606,16 +10249,13 @@ impl Kernel {
         };
         let cloexec = flags & vfs::vfs::O_CLOEXEC != 0;
 
-        // Signed-out Guest read-only access to `/dev/present/<name>` and `/dev/snd/<name>`
-        // (and read-only attended cloud files) without mounting CloudFs.
+        // Signed-out Guest read-only access to `/dev/snd/<name>` without mounting CloudFs.
         if page_sid.is_none()
             && !cloud_mount.is_cloud_signed_in()
             && (flags & abi::O_ACCMODE) == abi::O_RDONLY
             && (flags & abi::O_CREAT) == 0
         {
-            let guest_driver = if is_guest_remote_dev_path(path, "/dev/present/") {
-                Some("present")
-            } else if is_guest_remote_dev_path(path, "/dev/snd/") {
+            let guest_driver = if is_guest_remote_dev_path(path, "/dev/snd/") {
                 Some("snd")
             } else {
                 None
@@ -10655,27 +10295,6 @@ impl Kernel {
                         && !allow.contains(driver)
                     {
                         return Err(Errno::EPERM.into());
-                    }
-                    if driver == "present" {
-                        let bytes = self.fetch_guest_remote_file(path).await?;
-                        self.update_guest_attending_scope_from_json(pid, &bytes);
-                        let size_val = bytes.len() as u64;
-                        let gfd = {
-                            let mut rt = self.vfs_rt.borrow_mut();
-                            let meta = rt
-                                .proc_meta
-                                .entry(pid)
-                                .or_insert_with(|| ProcessVfsMeta::new(None, true));
-                            meta.alloc_guest_dev_fd(GuestDeviceFd {
-                                path: path.to_owned(),
-                                cached_read: Some(bytes),
-                                server_fd: None,
-                            })?
-                        };
-                        return Ok((
-                            gfd,
-                            json!({ "fd": gfd, "size": size_val, "created": false }),
-                        ));
                     }
                     if driver == "snd" {
                         let mut val = self
@@ -11937,7 +11556,7 @@ impl Kernel {
             return Ok(val);
         }
 
-        // 1b. Guest (cloud-signed-out) remote device ioctl (`/dev/present/*`, `/dev/snd/*`, or `granted.fd` `PRESENT_SPEAK`).
+        // 1b. Guest (cloud-signed-out) remote device ioctl (`/dev/snd/*`).
         if (GUEST_DEV_FD_BASE..CLIENT_PAGE_FD_BASE).contains(&raw_fd) {
             let entry = self
                 .vfs_rt
@@ -11995,14 +11614,13 @@ impl Kernel {
         let ioctl_res = async {
             // High #1 (`U-10`): ioctls that resolve external paths or authorize privileged
             // control mutations under the server request token (`accelerator::SUBMIT`,
-            // `accelerator::CONFIGURE`, `abi::PRESENT_SHOW`, and non-`"status"`
+            // `accelerator::CONFIGURE`, and non-`"status"`
             // `abi::system::CONTROL`) must NEVER delegate a sender's identity to a
             // cloud-denied or lower-privileged receiver. Fail closed with `EACCES` unless
             // the receiver is active, has `cloud_access`, the owner's token is live and
             // unrevoked, and `(uid, gid, groups)` match identically.
             let requires_identity_match = request == accelerator::SUBMIT
                 || request == accelerator::CONFIGURE
-                || request == abi::PRESENT_SHOW
                 || (request == abi::system::CONTROL
                     && arg.get("op").and_then(|v| v.as_str()) != Some("status"));
             if requires_identity_match

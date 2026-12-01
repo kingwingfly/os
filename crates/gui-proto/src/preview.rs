@@ -115,9 +115,6 @@ pub enum MediaControlOp {
         path: String,
         keep: bool,
     },
-    FetchPresentState {
-        device: String,
-    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,14 +128,6 @@ pub enum MediaEventPayload {
         path: String,
         column: u32,
         row: u32,
-    },
-    PresentState {
-        request_id: u64,
-        device: String,
-        #[serde(default)]
-        body_json: Option<String>,
-        #[serde(default)]
-        error: Option<String>,
     },
     SdpAnswer {
         request_id: u64,

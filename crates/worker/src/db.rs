@@ -137,12 +137,10 @@ thread_local! {
     static TOLD: RefCell<Vec<(Told, serde_json::Value)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Whose pages hear something: an account's signed in as it, a session's (auth::sid), or a
-/// browser's process namespace's (`Db::namespace`), whose tabs host its processes.
+/// Whose pages hear something: a browser's process namespace's (`Db::namespace`), whose tabs
+/// host its processes.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Told {
-    Account(u32),
-    Session(String),
     Namespace(String),
 }
 
@@ -225,6 +223,7 @@ pub fn create(sql: &SqlStorage) -> Result<()> {
     crate::tenancy::schema(sql)?;
     crate::iam::schema(sql)?;
     crate::identity::schema(sql)?;
+    crate::ws_channels::schema(sql)?;
     // Tables made just now are this version's, said at once: initialization may fail (a
     // missing ADMIN_PASSWORD), and the next start must not take them for an older version's.
     if !tables.iter().any(|t| t.name == "users") {
@@ -485,16 +484,6 @@ pub struct Device {
     pub owner: u32,
     pub path: String,
     pub media: Option<String>,
-}
-/// A listener asking to speak in the presentation `device` (dev/present.rs): its session, the
-/// id its presenter answers, and as whom.
-#[derive(Clone, Debug, Deserialize)]
-pub struct Ask {
-    pub device: String,
-    pub sid: String,
-    pub id: String,
-    pub uid: u32,
-    pub name: String,
 }
 #[derive(Clone, Debug, Deserialize)]
 pub struct Chunk {
@@ -1456,27 +1445,6 @@ impl Db {
             self.run("DELETE FROM garbage WHERE key = ?", vec![text(key)]);
         }
     }
-    /// Where `uid` last showed the deck or presented PDF at `path`: its column and row (a PDF's
-    /// page and 0).
-    pub fn place(&self, uid: u32, path: &str) -> Option<(u32, u32)> {
-        #[derive(Deserialize)]
-        struct Place {
-            col: u32,
-            row: u32,
-        }
-        self.rows::<Place>(
-            "SELECT col, row FROM places WHERE uid = ? AND path = ?",
-            vec![int(uid), text(path)],
-        )
-        .pop()
-        .map(|place| (place.col, place.row))
-    }
-    pub fn set_place(&mut self, uid: u32, path: &str, (col, row): (u32, u32)) {
-        self.run(
-            "INSERT OR REPLACE INTO places(uid, path, col, row) VALUES(?, ?, ?, ?)",
-            vec![int(uid), text(path), int(col), int(row)],
-        );
-    }
     pub fn device(&self, name: &str) -> Option<Device> {
         self.rows::<Device>(
             "SELECT name, owner, path, media FROM devices WHERE name = ?",
@@ -1506,21 +1474,7 @@ impl Db {
             vec![int(owner)],
         )
     }
-    /// The voices of listeners let speak in the presentation `presentation`, the first first.
-    pub fn voices_for(&self, presentation: &str) -> Vec<Device> {
-        self.rows::<Device>(
-            "SELECT name, owner, path, media FROM devices WHERE json_extract(media, '$.for') = ? ORDER BY started, name",
-            vec![text(presentation)],
-        )
-    }
-    /// The presentations of the file at `path`, whoever's.
-    pub fn presentations_of(&self, path: &str) -> Vec<Device> {
-        self.rows::<Device>(
-            "SELECT name, owner, path, media FROM devices WHERE path = ? AND name LIKE '/dev/present/%'",
-            vec![text(path)],
-        )
-    }
-    /// The devices in the directory `directory` (/dev/present, /dev/snd).
+    /// The devices in the directory `directory` (/dev/snd).
     pub fn devices_in(&self, directory: &str) -> Vec<Device> {
         self.rows::<Device>(
             "SELECT name, owner, path, media FROM devices WHERE name LIKE ? ORDER BY name",
@@ -1566,46 +1520,9 @@ impl Db {
         };
         REMOVING.with(|removing| removing.borrow_mut().push(removed));
     }
-    /// Note that the live sound `name` started, which the pages following a presentation of its
-    /// account hear once this commits.
+    /// Note that the live sound `name` started.
     pub fn started_sound(&mut self, name: &str) {
         STARTING.with(|starting| starting.borrow_mut().push(name.to_string()));
-    }
-    /// The asks to speak in the presentation `device`, in the order asked.
-    pub fn asks(&self, device: &str) -> Vec<Ask> {
-        self.rows(
-            "SELECT device, sid, id, uid, name FROM asks WHERE device = ? ORDER BY rowid",
-            vec![text(device)],
-        )
-    }
-    /// The asks of the session `sid`.
-    pub fn asks_of(&self, sid: &str) -> Vec<Ask> {
-        self.rows(
-            "SELECT device, sid, id, uid, name FROM asks WHERE sid = ?",
-            vec![text(sid)],
-        )
-    }
-    pub fn set_ask(&mut self, ask: &Ask) {
-        self.run(
-            "INSERT OR REPLACE INTO asks(device, sid, id, uid, name) VALUES(?, ?, ?, ?, ?)",
-            vec![
-                text(&ask.device),
-                text(&ask.sid),
-                text(&ask.id),
-                int(ask.uid),
-                text(&ask.name),
-            ],
-        );
-    }
-    pub fn delete_ask(&mut self, device: &str, sid: &str) {
-        self.run(
-            "DELETE FROM asks WHERE device = ? AND sid = ?",
-            vec![text(device), text(sid)],
-        );
-    }
-    /// Forget the asks of the presentation `device`, which ended.
-    pub fn delete_asks_of(&mut self, device: &str) {
-        self.run("DELETE FROM asks WHERE device = ?", vec![text(device)]);
     }
     /// A new descriptor of the session `sid` that opens the device `device` at `path`: the
     /// lowest number free from 3.

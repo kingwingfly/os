@@ -913,6 +913,7 @@ button.primary:hover:not(:disabled) {
 .dock-tile-settings { background: linear-gradient(145deg, #64748b, #475569 58%, #334155); }
 .dock-tile-editor   { background: linear-gradient(145deg, #60a5fa, #3b82f6 60%, #2563eb); }
 .dock-tile-preview  { background: linear-gradient(145deg, #fb923c, #f97316 52%, #f43f5e); }
+.dock-tile-present  { background: linear-gradient(145deg, #38bdf8, #0284c7 52%, #6366f1); }
 .dock-tile-manual   { background: linear-gradient(145deg, #34d399, #10b981 60%, #059669); }
 .dock-tile-upload   { background: linear-gradient(145deg, #c084fc, #a855f7 60%, #7c3aed); }
 .dock-tile-cloud    { background: linear-gradient(145deg, #38bdf8, #0ea5e9 52%, #2563eb); }

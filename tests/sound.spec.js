@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { test, expect, request as playwrightRequest } from './test.js';
 import { api, call, cloudAuth, entry, names, program, put, rmrf, sys } from './sys.js';
 import {
@@ -10,7 +11,15 @@ import {
 } from './ui.js';
 
 const origin = process.env.OS_TEST_URL || 'http://127.0.0.1:8787';
-const rootPassword = process.env.OS_TEST_ADMIN_PASSWORD || process.env.OS_PASSWORD || '';
+const rootPassword =
+  process.env.OS_TEST_ADMIN_PASSWORD ||
+  process.env.OS_PASSWORD ||
+  (() => {
+    try { return readFileSync('.dev.vars', 'utf8').match(/^ADMIN_PASSWORD=(.+)$/m)?.[1] || ''; } catch { return ''; }
+  })() ||
+  (() => {
+    try { return readFileSync('.local-password', 'utf8').trim(); } catch { return ''; }
+  })();
 const realtime = Boolean(process.env.REALTIME_APP_ID && process.env.REALTIME_APP_TOKEN);
 const file = path => '/api/file?path=' + encodeURIComponent(path);
 const cloudPath = path => '/mnt/cloud' + path;
@@ -156,14 +165,6 @@ test('live sound: /dev/snd/NAME is heard by whoever may read it, and with the pr
     const player = guest.page.getByRole('region', { name: 'Live sound' });
     await expect(player).toBeVisible(); await expect(player).toHaveAttribute('data-state', /live|paused/, { timeout: 20_000 });
     await expect.poll(() => guest.page.evaluate(() => document.getElementById('listening-audio').srcObject?.getAudioTracks()[0]?.readyState), { timeout: 20_000 }).toBe('live');
-    // A presentation of the same name brings its sound with it.
-    await player.getByRole('button', { name: 'Stop listening' }).click();
-    await expect(player).toBeHidden();
-    await runTerminal(remote, `present -n lecture ${cloudPath(deck)}`);
-    await expect(remote.locator('.slides-current .slide:visible h1')).toHaveText('One');
-    await runTerminal(guest.page, 'open /dev/present/lecture');
-    await expect(guest.page.locator('.slides-current .slide:visible h1')).toHaveText('One');
-    await expect(guest.page.getByRole('region', { name: 'Live sound' })).toBeVisible();
     // Stopped, the sound ends for its listeners.
     await terminalInput(speaker.page).press('Control+c');
     await expect(screen(speaker.page)).toContainText(new RegExp(`✓ (?:${cloudPath(recording)}|${recording})`), { timeout: 30_000 });
@@ -171,7 +172,6 @@ test('live sound: /dev/snd/NAME is heard by whoever may read it, and with the pr
     await expect(guest.page.getByRole('region', { name: 'Live sound' })).toBeHidden({ timeout: 10_000 });
   } finally {
     await rmrf(root, recording); await rmrf(root, deck);
-    await sys(root, [{ unlink: { path: '/dev/present/lecture' } }]);
     await speaker.context.close(); await guest.context.close();
   }
 });

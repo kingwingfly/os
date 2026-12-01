@@ -1,0 +1,163 @@
+<div id="present-app" class="present-app" data-view="lobby">
+  <div class="present-toast present-toast-error" data-error-toast hidden role="alert">
+    <span data-error></span>
+    <button type="button" class="toast-close" data-dismiss-error aria-label="Dismiss">&times;</button>
+  </div>
+  <div class="present-toast present-toast-notice" data-notice-toast hidden role="status">
+    <span data-notice></span>
+  </div>
+
+  <section class="present-lobby" data-lobby>
+    <header class="lobby-header">
+      <div class="lobby-brand">
+        <h1>Present</h1>
+        <p class="lobby-sub">Live Markdown &amp; PDF slide rooms over WebSocket channels</p>
+      </div>
+      <div class="lobby-actions">
+        <span class="auth-badge" data-auth-badge>Guest</span>
+        <button type="button" class="btn" data-refresh-lobby>Refresh</button>
+      </div>
+    </header>
+
+    <div class="lobby-grid">
+      <section class="card">
+        <div class="card-head">
+          <h2>Live Rooms</h2>
+          <span class="pill" data-room-count>0</span>
+        </div>
+        <form class="inline-form" data-join-form>
+          <input type="text" name="room" placeholder="Join by room name…" autocomplete="off">
+          <button type="button" class="btn btn-primary" data-join-btn>Join</button>
+        </form>
+        <ul class="room-list" data-room-list></ul>
+        <p class="empty-hint" data-rooms-empty hidden>No live presentation rooms right now.</p>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>Start Presenting</h2>
+          <span class="pill pill-muted">Markdown &amp; PDF</span>
+        </div>
+        <div class="auth-hint" data-auth-hint hidden role="status">
+          Sign in to Cloud (top bar or Settings &rarr; Cloud) to host a room. Guests can still join public rooms.
+        </div>
+        <div class="deck-picker" data-deck-picker hidden>
+          <div class="deck-picker-label">Quick-pick a deck</div>
+          <div class="deck-chips" data-deck-chips></div>
+        </div>
+        <form class="stack-form" data-host-form>
+          <label class="field">
+            <span>Deck File Path</span>
+            <input type="text" name="path" placeholder="~/DINO.pdf or ~/talk.slides.md" autocomplete="off">
+          </label>
+          <div class="field-row">
+            <label class="field">
+              <span>Room Name <small>(optional)</small></span>
+              <input type="text" name="room" placeholder="e.g. demo" autocomplete="off">
+            </label>
+            <label class="field">
+              <span>Room Access</span>
+              <select name="access">
+                <option value="public" selected>Public (anyone &amp; guests)</option>
+                <option value="authenticated">Authenticated (signed-in)</option>
+                <option value="private">Private (host &amp; co-hosts)</option>
+              </select>
+            </label>
+          </div>
+          <div class="form-footer">
+            <button type="button" class="btn btn-primary" data-host-btn>Start Presentation</button>
+          </div>
+        </form>
+      </section>
+    </div>
+  </section>
+
+  <section class="present-stage" data-stage hidden>
+    <header class="stage-bar">
+      <div class="stage-bar-left">
+        <button type="button" class="btn btn-sm btn-ghost" data-leave-room>&larr; Lobby</button>
+        <span class="room-badge" data-room-badge></span>
+        <span class="role-badge" data-role-badge></span>
+      </div>
+      <div class="stage-bar-center">
+        <div class="stepper-pill">
+          <button type="button" class="stepper-btn" data-prev-slide aria-label="Previous slide" hidden>&lsaquo;</button>
+          <span class="slide-counter" data-slide-counter>1 / 1</span>
+          <button type="button" class="stepper-btn" data-next-slide aria-label="Next slide" hidden>&rsaquo;</button>
+          <button type="button" class="stepper-btn" data-up-slide aria-label="Slide up" hidden>&uarr;</button>
+          <button type="button" class="stepper-btn" data-down-slide aria-label="Slide down" hidden>&darr;</button>
+        </div>
+        <button type="button" class="btn btn-sm btn-sync" data-follow-host hidden>Back to host</button>
+      </div>
+      <div class="stage-bar-right">
+        <div class="live-audio-wrap" data-live-audio-wrap hidden>
+          <button type="button" class="btn btn-sm" data-go-live-btn aria-haspopup="menu" aria-expanded="false">Go live</button>
+          <div class="live-menu" data-live-menu role="menu" hidden>
+            <button type="button" role="menuitem" data-live-only>Go live</button>
+            <button type="button" role="menuitem" data-live-record>Live + record</button>
+          </div>
+          <button type="button" class="btn btn-sm btn-live-active" data-stop-live aria-label="Stop the live sound" hidden>● 00:00</button>
+          <span class="live-note" data-live-note hidden role="status"></span>
+        </div>
+        <button type="button" class="btn btn-sm" data-listen-btn hidden>Listen live</button>
+        <div class="audience-controls" data-audience-controls hidden>
+          <button type="button" class="btn btn-sm btn-primary" data-ask-speak aria-pressed="false">Ask to speak</button>
+        </div>
+        <button type="button" class="btn btn-sm" data-toggle-notes hidden>Notes</button>
+        <div class="owner-controls" data-owner-controls hidden>
+          <button type="button" class="btn btn-sm" data-toggle-people>
+            People (<span data-peer-count>1</span>)<span class="req-dot" data-req-badge hidden></span>
+          </button>
+          <button type="button" class="btn btn-sm btn-danger" data-stop-room>Stop</button>
+        </div>
+      </div>
+    </header>
+
+    <div class="ended-banner" data-ended-banner hidden role="status">
+      <span data-ended-text>The presentation ended.</span>
+      <button type="button" class="btn btn-sm" data-ended-back>Back to Lobby</button>
+    </div>
+
+    <div class="stage-body">
+      <main class="slide-viewport" tabindex="0" data-slide-viewport>
+        <article class="slide-canvas" data-slide-canvas></article>
+        <div class="pdf-stage" data-pdf-stage hidden>
+          <canvas class="pdf-canvas" data-pdf-canvas hidden></canvas>
+          <div class="pdf-loading" data-pdf-loading hidden role="status">Rendering PDF page&hellip;</div>
+        </div>
+      </main>
+
+      <aside class="people-drawer" data-people-drawer hidden aria-label="Room Settings and People">
+        <div class="drawer-section">
+          <h3>Room Access</h3>
+          <select class="select-full" data-access-select aria-label="Room access">
+            <option value="public">Public (anyone &amp; guests)</option>
+            <option value="authenticated">Authenticated (signed-in)</option>
+            <option value="private">Private (host &amp; co-hosts)</option>
+          </select>
+        </div>
+        <div class="drawer-section drawer-section-requests" data-requests-section hidden>
+          <h3>Requests to Speak</h3>
+          <ul class="people-list" data-requests-list></ul>
+        </div>
+        <div class="drawer-section">
+          <h3>Co-hosts</h3>
+          <form class="inline-form" data-cohost-form>
+            <input type="text" name="username" placeholder="Username…" autocomplete="off">
+            <button type="button" class="btn btn-sm btn-primary" data-cohost-btn>Add</button>
+          </form>
+          <ul class="chip-list" data-cohost-list></ul>
+        </div>
+        <div class="drawer-section">
+          <h3>Connected Peers</h3>
+          <ul class="people-list" data-peers-list></ul>
+        </div>
+      </aside>
+    </div>
+
+    <section class="notes-drawer" data-notes-drawer hidden aria-label="Speaker Notes">
+      <div class="notes-head">Speaker Notes</div>
+      <div class="notes-body" data-notes-body></div>
+    </section>
+  </section>
+</div>

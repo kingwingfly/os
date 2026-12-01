@@ -38,7 +38,7 @@ async function open(page, pane = 'mounted') {
 }
 async function storage(page) {
   await open(page, 'add');
-  await app(page).locator('[name=kind]').selectOption('storage');
+  await app(page).locator('[data-add-mode="storage"]').click();
   await app(page).getByRole('button', { name: 'Mount storage' }).click();
   await expect(app(page).locator('[data-selected]')).toHaveText(target);
 }
@@ -300,7 +300,7 @@ test('M-11 root-gated allow_other via /etc/fuse.conf shares mount across local a
   await app(page).getByRole('tab', { name: 'Mounts', exact: true }).click();
   await app(page).locator('[data-action="refresh"]').click();
   await open(page, 'add');
-  await app(page).locator('[name=kind]').selectOption('storage');
+  await app(page).locator('[data-add-mode="storage"]').click();
   await app(page).locator('[data-add-form]').getByLabel('Mount name', { exact: true }).fill('pub');
   await app(page).getByLabel('User write', { exact: true }).check();
   const allowBox = app(page).locator('[data-add-form] input[name="allow_other"]');

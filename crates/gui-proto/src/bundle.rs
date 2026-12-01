@@ -11,6 +11,7 @@ pub const MOUNTS_BUNDLE: &str = "/usr/share/gui/mounts/mounts.json";
 pub const SETTINGS_BUNDLE: &str = "/usr/share/gui/settings/settings.json";
 pub const EDITOR_BUNDLE: &str = "/usr/share/gui/editor/editor.json";
 pub const PREVIEW_BUNDLE: &str = "/usr/share/gui/preview/preview.json";
+pub const PRESENT_BUNDLE: &str = "/usr/share/gui/present/present.json";
 pub const MAX_BUNDLE: usize = 2 << 20;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

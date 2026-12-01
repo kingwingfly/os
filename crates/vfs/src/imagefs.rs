@@ -770,6 +770,7 @@ impl<B: BlobStore> ImageFs<B> {
                 "/usr/share/gui/settings",
                 "/usr/share/gui/editor",
                 "/usr/share/gui/preview",
+                "/usr/share/gui/present",
             ] {
                 entries.push(ImageEntry {
                     path: path.into(),
@@ -792,6 +793,7 @@ impl<B: BlobStore> ImageFs<B> {
                 "/usr/bin/settings",
                 "/usr/bin/editor",
                 "/usr/bin/preview",
+                "/usr/bin/present-app",
                 os_gui_proto::SAMPLE_BUNDLE,
                 os_gui_proto::TERMINAL_BUNDLE,
                 os_gui_proto::FILES_BUNDLE,
@@ -799,6 +801,7 @@ impl<B: BlobStore> ImageFs<B> {
                 os_gui_proto::SETTINGS_BUNDLE,
                 os_gui_proto::EDITOR_BUNDLE,
                 os_gui_proto::PREVIEW_BUNDLE,
+                os_gui_proto::PRESENT_BUNDLE,
                 "/usr/share/desktop/associations.json",
                 "/usr/share/os/config.json",
             ] {

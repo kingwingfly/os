@@ -202,6 +202,102 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
         }
         // System calls (sys.rs): what user space, the page, asks of the kernel.
         (Method::Post, "/api/sys") => crate::sys::handle(req, env, state, key).await,
+        // Read-only metadata view of `/srv` (stat / readdir) for `/mnt/public`, governed by
+        // standard CloudFS POSIX modes and ACLs for both signed-in users and guests.
+        (Method::Get, "/api/srv") => {
+            let op = param("op");
+            let req_path = if path.is_empty() {
+                "/srv".to_owned()
+            } else {
+                path.clone()
+            };
+            let valid_srv = (req_path == "/srv" || req_path.starts_with("/srv/"))
+                && !req_path.contains("..")
+                && !req_path.contains('\\')
+                && !req_path.chars().any(|c| c.is_control());
+            if !valid_srv {
+                return Ok(errno_reply(&abi::Errno::EINVAL.into()));
+            }
+            let guest = auth::guest_key(req);
+            let proc_token = req.headers().get("X-Process-Token")?;
+            let instance_id = req.headers().get("X-OS-Instance")?;
+            run(state, move |db| {
+                use kernel::Fs;
+                let row = match process_caller(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                    release.as_deref(),
+                    None,
+                ) {
+                    Ok(row) => row,
+                    Err(error) => return errno_reply(&error).keep(),
+                };
+                if row.as_ref().and_then(|c| c.job()).is_some() {
+                    return errno_reply(&abi::Errno::EPERM.into());
+                }
+                let who = row.as_ref().map_or_else(
+                    || auth::identity_of(db, key.as_deref(), guest.as_deref()),
+                    |row| row.identity(),
+                );
+                let real = real!(db, &who, &req_path, true);
+                if real != "/srv" && !real.starts_with("/srv/") {
+                    return errno_reply(&abi::Errno::EACCES.into());
+                }
+                match op.as_str() {
+                    "" | "stat" => {
+                        let node = acl!(db.access(&who, &real, 0), &who);
+                        if node.is_device() || node.link.is_some() {
+                            return errno_reply(&abi::Errno::EACCES.into());
+                        }
+                        let times = db.times(node.ino);
+                        Reply::ok(json!({
+                            "ino": node.ino,
+                            "file_type": if node.directory { "dir" } else { "file" },
+                            "mode": node.mode,
+                            "uid": node.owner,
+                            "gid": node.group,
+                            "size": node.size,
+                            "mtime_sec": times.mtime.0,
+                            "mtime_nsec": times.mtime.1,
+                        }))
+                    }
+                    "readdir" => {
+                        let node = acl!(db.access(&who, &real, READ | EXEC), &who);
+                        if !node.directory {
+                            return errno_reply(&abi::Errno::ENOTDIR.into());
+                        }
+                        let prefix = if real == "/" {
+                            "/".to_owned()
+                        } else {
+                            format!("{real}/")
+                        };
+                        let entries: Vec<Value> = db
+                            .children(&real)
+                            .into_iter()
+                            .filter_map(|(child_path, child)| {
+                                if child.is_device() || child.link.is_some() {
+                                    return None;
+                                }
+                                let name = child_path.strip_prefix(&prefix)?;
+                                if name.is_empty() || name.contains('/') {
+                                    return None;
+                                }
+                                Some(json!({
+                                    "name": name,
+                                    "ino": child.ino,
+                                    "file_type": if child.directory { "dir" } else { "file" },
+                                }))
+                            })
+                            .collect();
+                        Reply::ok(json!({ "entries": entries }))
+                    }
+                    _ => errno_reply(&abi::Errno::EINVAL.into()),
+                }
+            })
+        }
         // Explicit Cloud / Cluster Sign-In endpoints (`#57` L3d, Contract v2 §2.1 & §2.12).
         // Local OS accounts live exclusively in browser `os-cowfs` `/etc/*`; these endpoints
         // authenticate only the optional remote cloud session paired with `ServiceAuth v2`.

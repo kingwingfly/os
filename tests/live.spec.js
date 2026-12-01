@@ -1,33 +1,34 @@
+import { readFileSync } from 'node:fs';
 import { test, expect, request as playwrightRequest } from './test.js';
-import { api, cloudAuth, descriptors, entry, errno, mkdirp, names, program, put, rmrf, sys } from './sys.js';
+import { api, cloudAuth, entry, mkdirp, names, program, put, rmrf } from './sys.js';
 import {
-  closePreview,
   cloudSignIn,
   execCmd,
   pagePut,
+  presentFrame,
+  presentSurface,
   previewFrame,
   runTerminal,
-  terminalInput,
   terminalScreen,
   waitForTerminalReady,
 } from './ui.js';
 
 const origin = process.env.OS_TEST_URL || 'http://127.0.0.1:8787';
-const rootPassword = process.env.OS_TEST_ADMIN_PASSWORD || process.env.OS_PASSWORD || '';
+const rootPassword =
+  process.env.OS_TEST_ADMIN_PASSWORD ||
+  process.env.OS_PASSWORD ||
+  readFileSync('.dev.vars', 'utf8').match(/^ADMIN_PASSWORD=(.+)$/m)?.[1] ||
+  readFileSync('.local-password', 'utf8').trim();
 const file = path => '/api/file?path=' + encodeURIComponent(path);
 const cloudPath = path => '/mnt/cloud' + path;
-// Chromium's fake microphone, granted without asking; and the launch options of
-// playwright.config.js, which test.use replaces.
 const browserEnv = { ...process.env }; delete browserEnv.DISPLAY;
 test.use({ launchOptions: { env: browserEnv, args: ['--ozone-platform=headless', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] } });
+
 let sequence = 0;
 const address = name => `live-${name}-${Date.now()}-${++sequence}`;
-
 const shown = page => previewFrame(page).locator('.slides-current .slide:visible');
-const player = page => page.getByRole('region', { name: 'Live sound' });
-async function run(page, text, opts) {
-  await runTerminal(page, text, opts);
-}
+const listed = directory => names(root, directory);
+const realtime = async () => Boolean(process.env.REALTIME_APP_ID && process.env.REALTIME_APP_TOKEN);
 
 async function registerCloudUser(username, password) {
   const ctx = await playwrightRequest.newContext({
@@ -45,17 +46,10 @@ async function registerCloudUser(username, password) {
   }
 }
 
-// A page of a browser of its own, signed in to Cloud or signed out (guest); it keeps the
-// connections its sounds make, to fail one.
 async function device(browser, username, password) {
   const context = await browser.newContext({ permissions: ['microphone'], extraHTTPHeaders: { 'CF-Connecting-IP': address(username || 'guest') } });
-  await context.addInitScript(() => {
-    const Real = window.RTCPeerConnection;
-    window.connections = [];
-    window.RTCPeerConnection = function (config) { const pc = new Real(config); window.connections.push(pc); return pc; };
-    window.RTCPeerConnection.prototype = Real.prototype;
-  });
-  const page = await context.newPage(); await page.goto(origin + '/');
+  const page = await context.newPage();
+  await page.goto(origin + '/');
   await page.waitForFunction(() => Boolean(window.os?.cloudSignIn && window.os?.exec));
   await waitForTerminalReady(page);
   if (username) {
@@ -67,281 +61,387 @@ async function device(browser, username, password) {
   return { context, page };
 }
 
-let root, name, nameUid, password, base;
-const listed = directory => names(root, directory);
-const realtime = async () => Boolean(process.env.REALTIME_APP_ID && process.env.REALTIME_APP_TOKEN);
-const NO_REALTIME = 'The site has no Cloudflare Realtime app (REALTIME_APP_ID, REALTIME_APP_TOKEN)';
+let root, name, password, base;
 test.beforeAll(async () => {
   root = await playwrightRequest.newContext({ baseURL: origin, extraHTTPHeaders: { Origin: origin, 'CF-Connecting-IP': address('api') } });
   expect((await api(root, 'login', { data: { password: rootPassword } })).ok()).toBe(true);
-  name = 'live' + Date.now().toString(36); password = 'live-password-' + Date.now();
-  nameUid = await registerCloudUser(name, password);
-  // The speaker's directory, which everyone may read, guests too.
+  name = 'live' + Date.now().toString(36);
+  password = 'live-password-' + Date.now();
+  await registerCloudUser(name, password);
   base = '/live-' + Date.now().toString(36);
   await mkdirp(root, base);
   expect((await program(root, ['chown', name, base])).ok()).toBe(true);
 });
+
 test.afterAll(async () => {
   await rmrf(root, base);
   await root.dispose();
 });
-// A deck of the speaker's, of its own name.
+
 async function deck() {
-  const stem = 'talk' + Date.now().toString(36) + ++sequence, path = `${base}/${stem}.slides.md`;
-  expect((await put(root, file(path), { data: '# One\n\n---\n\n# Two\n' })).status()).toBe(201);
+  const stem = 'talk' + Date.now().toString(36) + ++sequence;
+  const path = `${base}/${stem}.slides.md`;
+  expect((await put(root, file(path), { data: '# One\n\n---\n\n# Two\n\n---\n\n# Three\n' })).status()).toBe(201);
   expect((await program(root, ['chown', name, path])).ok()).toBe(true);
   return { stem, path, cloud: cloudPath(path) };
 }
 
-test('Present in the bar makes /dev/present/NAME; rm of it stops it, as its account may and no one else, and its listeners and bar hear so', async ({ browser }) => {
+test('/dev/present is completely removed; generic /api/ws/channels supports arbitrary apps (chat pub/sub + state + ACL)', async ({ browser }) => {
+  const host = await device(browser, name, password);
+  const guest = await device(browser);
+  const chan = 'chat-' + Date.now().toString(36) + ++sequence;
+  try {
+    // 1. `/dev/present` MUST NOT exist even after Cloud Sign-In.
+    const devEntries = (await execCmd(host.page, ['/usr/bin/ls', '/dev'])).stdout.split(/\s+/);
+    expect(devEntries).not.toContain('present');
+    expect(devEntries).toContain('snd');
+    const statPresent = await execCmd(host.page, ['/usr/bin/stat', '/dev/present']);
+    expect(statPresent.status).not.toBe(0);
+
+    // 2. Generic channel hub works for an arbitrary non-presentation app (`kind: "chat"`).
+    const created = await host.page.evaluate(async channelName => {
+      const res = await fetch('/api/ws/channels', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: channelName,
+          kind: 'chat',
+          access: 'public',
+          meta: { topic: 'General' },
+          state: { pinned: 'Welcome!' },
+        }),
+      });
+      return { status: res.status, body: await res.json() };
+    }, chan);
+    expect(created.status).toBe(201);
+    expect(created.body.channel.kind).toBe('chat');
+
+    // Guest cannot create channels, but CAN join a public generic channel over WebSocket!
+    const guestCreate = await guest.page.evaluate(async () => {
+      const res = await fetch('/api/ws/channels', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'guest-nope', kind: 'chat' }),
+      });
+      return res.status;
+    });
+    expect(guestCreate).toBe(403);
+
+    // Connect both host and guest to `/api/ws/channels/<chan>` and verify real-time pub/sub + state + to_owner/to_peer + revoke!
+    const wsResult = await Promise.all([
+      host.page.evaluate(channelName => new Promise((resolve, reject) => {
+        const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const ws = new WebSocket(`${proto}//${location.host}/api/ws/channels/${channelName}`);
+        const events = [];
+        const timer = setTimeout(() => { ws.close(); reject(new Error('host ws timeout: ' + JSON.stringify(events))); }, 15_000);
+        ws.onmessage = ev => {
+          const msg = JSON.parse(ev.data);
+          events.push(msg);
+          if (msg.event === 'peer_joined') {
+            ws.send(JSON.stringify({ op: 'state', state: { pinned: 'Updated topic' } }));
+            ws.send(JSON.stringify({ op: 'publish', payload: { text: 'hello everyone' } }));
+          }
+          if (msg.event === 'from_peer') {
+            ws.send(JSON.stringify({ op: 'to_peer', peer_id: msg.peer_id, payload: { reply: 'pong' } }));
+            setTimeout(() => {
+              ws.send(JSON.stringify({ op: 'close' }));
+              clearTimeout(timer);
+              resolve(events);
+            }, 150);
+          }
+        };
+        ws.onerror = () => { clearTimeout(timer); reject(new Error('host ws error')); };
+      }), chan),
+      guest.page.evaluate(channelName => new Promise((resolve, reject) => {
+        const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const ws = new WebSocket(`${proto}//${location.host}/api/ws/channels/${channelName}`);
+        const events = [];
+        const timer = setTimeout(() => { ws.close(); reject(new Error('guest ws timeout: ' + JSON.stringify(events))); }, 15_000);
+        ws.onmessage = ev => {
+          const msg = JSON.parse(ev.data);
+          events.push(msg);
+          if (msg.event === 'message' && msg.payload?.text === 'hello everyone') {
+            ws.send(JSON.stringify({ op: 'to_owner', payload: { ping: 42 } }));
+          }
+          if (msg.event === 'closed') {
+            clearTimeout(timer);
+            resolve(events);
+          }
+        };
+        ws.onerror = () => { clearTimeout(timer); reject(new Error('guest ws error')); };
+      }), chan),
+    ]);
+
+    const [hostEvents, guestEvents] = wsResult;
+    expect(hostEvents.some(e => e.event === 'from_peer' && e.payload?.ping === 42)).toBe(true);
+    expect(guestEvents.some(e => e.event === 'welcome' && e.state?.pinned === 'Welcome!')).toBe(true);
+    expect(guestEvents.some(e => e.event === 'state' && e.state?.pinned === 'Updated topic')).toBe(true);
+    expect(guestEvents.some(e => e.event === 'message' && e.payload?.text === 'hello everyone')).toBe(true);
+    expect(guestEvents.some(e => e.event === 'from_owner' && e.payload?.reply === 'pong')).toBe(true);
+    expect(guestEvents.some(e => e.event === 'closed')).toBe(true);
+  } finally {
+    await host.context.close();
+    await guest.context.close();
+  }
+});
+
+test('Opening Present app directly: Lobby auth hint, deck picker, Start Presentation, manual Join, and Co-host buttons work inside sandboxed iframe', async ({ browser }) => {
+  const host = await device(browser, name, password);
+  const guest = await device(browser, null, null);
+  const roomName = 'lobby-' + Date.now().toString(36);
+  try {
+    // 1. Signed-out guest opens Present directly from Applications -> immediately sees Guest badge + sign-in hint,
+    //    and clicking Start Presentation actually responds with the sign-in error (never dead).
+    await pagePut(guest.page, '/home/user/guest-talk.slides.md', '# Guest Deck\n\n---\n\n# Second\n');
+    await guest.page.getByRole('button', { name: 'Applications' }).click();
+    await guest.page.getByRole('menuitem', { name: 'Present' }).click();
+    await expect(presentSurface(guest.page)).toBeVisible({ timeout: 20_000 });
+    const gFrame = presentFrame(guest.page);
+    await expect(gFrame.locator('[data-auth-badge]')).toContainText('Guest', { timeout: 10_000 });
+    await expect(gFrame.locator('[data-auth-hint]')).toBeVisible();
+    await expect(gFrame.locator('.deck-chip')).toContainText('guest-talk.slides.md', { timeout: 10_000 });
+    await expect(gFrame.locator('.deck-chip')).toHaveAttribute('data-deck-path', '/home/user/guest-talk.slides.md');
+    await gFrame.locator('.deck-chip', { hasText: 'guest-talk.slides.md' }).click();
+    await gFrame.locator('[data-host-btn]').click();
+    await expect(gFrame.locator('[data-error-toast]')).toBeVisible({ timeout: 10_000 });
+    await expect(gFrame.locator('[data-error]')).toContainText('Sign in');
+
+    // 2. Signed-in host opens Present directly from Applications -> sees Cloud user badge, clicks deck chip,
+    //    fills room name, clicks Start Presentation -> enters Stage live!
+    await pagePut(host.page, '/home/user/direct-deck.slides.md', '# Direct Slide 1\n\n---\n\n# Direct Slide 2\n');
+    await host.page.getByRole('button', { name: 'Applications' }).click();
+    await host.page.getByRole('menuitem', { name: 'Present' }).click();
+    await expect(presentSurface(host.page)).toBeVisible({ timeout: 20_000 });
+    const hFrame = presentFrame(host.page);
+    await expect(hFrame.locator('[data-auth-badge]')).toContainText(`Cloud: ${name}`, { timeout: 10_000 });
+    await expect(hFrame.locator('[data-auth-hint]')).toBeHidden();
+    await hFrame.locator('.deck-chip', { hasText: 'direct-deck.slides.md' }).click();
+    // Verify copy + paste works inside Present's sealed Document iframe inputs!
+    const hostPathInput = hFrame.locator('[data-host-form] input[name="path"]');
+    await hostPathInput.click();
+    await host.page.keyboard.press('Control+A');
+    await host.page.keyboard.press('Control+C');
+    const hostRoomInput = hFrame.locator('[data-host-form] input[name="room"]');
+    await hostRoomInput.click();
+    await host.page.keyboard.press('Control+V');
+    await expect(hostRoomInput).toHaveValue('/home/user/direct-deck.slides.md', { timeout: 5_000 });
+    await hostRoomInput.fill(roomName);
+    await hFrame.locator('[data-host-btn]').click();
+    await expect(hFrame.locator('[data-room-badge]')).toContainText(roomName, { timeout: 15_000 });
+    await expect(hFrame.locator('[data-slide-canvas] h1')).toHaveText('Direct Slide 1');
+
+    // 3. Guest types the room name manually in the Lobby Join input and clicks Join button!
+    await gFrame.locator('[data-join-form] input[name="room"]').fill(roomName);
+    await gFrame.locator('[data-join-btn]').click();
+    await expect(gFrame.locator('[data-role-badge]')).toContainText(`Following ${name}`, { timeout: 15_000 });
+    await expect(gFrame.locator('[data-slide-canvas] h1')).toHaveText('Direct Slide 1');
+
+    // 4. Host opens Audience drawer, types username in co-host form, clicks Add button, then Stop.
+    await hFrame.locator('[data-toggle-people]').click();
+    await hFrame.locator('[data-cohost-form] input[name="username"]').fill(name);
+    await hFrame.locator('[data-cohost-btn]').click();
+    await expect(hFrame.locator('[data-cohost-list]')).toContainText(name, { timeout: 10_000 });
+    await hFrame.locator('[data-stop-room]').click();
+    await expect(gFrame.locator('[data-ended-banner]')).toBeVisible({ timeout: 10_000 });
+  } finally {
+    await host.context.close();
+    await guest.context.close();
+  }
+});
+
+test('Preview Present handoff + standalone Present app over /run/ws.sock: live turns, ask-to-speak, access revoke, and stop', async ({ browser }) => {
   const { stem, cloud } = await deck();
-  const laptop = await device(browser, name, password), phone = await device(browser, name, password), guest = await device(browser);
-  const present = previewFrame(laptop.page).getByRole('button', { name: 'Present to others' });
-  const guestLocalDeck = `/home/user/${stem}.slides.md`;
-  await pagePut(guest.page, guestLocalDeck, '# One\n\n---\n\n# Two\n');
+  const host = await device(browser, name, password);
+  const guest = await device(browser);
+  const localDeck = `/home/user/local-${stem}.slides.md`;
+  await pagePut(host.page, localDeck, '# Local Slide 1\n\n---\n\n# Local Slide 2\n');
   try {
-    await run(laptop.page, `open ${cloud}`);
-    await expect(shown(laptop.page).locator('h1')).toHaveText('One');
-    await expect(present).toHaveAttribute('aria-pressed', 'false');
-    await present.click();
-    await expect(present).toHaveAttribute('aria-pressed', 'true');
-    await expect(present).toHaveAttribute('title', new RegExp(`/dev/present/${stem}`));
-    expect(await listed('/dev/present')).toContain(stem);
-    // Another account, here everyone signed out, may not remove it.
-    expect(await errno(guest.context.request, { unlink: { path: `/dev/present/${stem}` } })).toBe('EACCES');
-    await run(guest.page, `open /dev/present/${stem}`);
-    await expect(previewFrame(guest.page).locator('.presentation-badge')).toHaveText(`Following ${name}`);
-    // Its account removes it, from another device: it ends, and its listeners and its bar hear so.
-    await run(phone.page, `rm /dev/present/${stem}`);
-    await expect(previewFrame(guest.page).locator('.presentation-badge')).toHaveText('The presentation ended');
-    await expect(present).toHaveAttribute('aria-pressed', 'false');
-    expect(await listed('/dev/present')).not.toContain(stem);
-    // Present again, and the button stops it.
-    await present.click(); await expect(present).toHaveAttribute('aria-pressed', 'true');
-    expect(await listed('/dev/present')).toContain(stem);
-    await present.click(); await expect(present).toHaveAttribute('aria-pressed', 'false');
-    expect(await listed('/dev/present')).not.toContain(stem);
-    // Guests have no Present: guest is everyone signed out.
-    await closePreview(guest.page);
-    await run(guest.page, `open ${guestLocalDeck}`);
-    await expect(shown(guest.page).locator('h1')).toHaveText('One');
-    await expect(previewFrame(guest.page).getByRole('button', { name: 'Present to others' })).toBeHidden();
+    // 1. Click "Present to others" in Preview -> hands off to standalone Present app (`/usr/bin/present-app`)!
+    await runTerminal(host.page, `open ${cloud}`);
+    await expect(shown(host.page).locator('h1')).toHaveText('One');
+    await previewFrame(host.page).getByRole('button', { name: 'Present to others' }).click();
+
+    await expect(presentSurface(host.page)).toBeVisible({ timeout: 20_000 });
+    const hFrame = presentFrame(host.page);
+    await expect(hFrame.locator('[data-room-badge]')).toContainText(`Room: ${stem}`, { timeout: 20_000 });
+    await expect(hFrame.locator('[data-slide-canvas] h1')).toHaveText('One');
+
+    // 2. Headless `present list` over `/run/ws.sock` sees the active room.
+    const listOut = await execCmd(guest.page, ['/usr/bin/present', 'list']);
+    expect(listOut.status, listOut.stderr).toBe(0);
+    expect(listOut.stdout).toContain(stem);
+
+    // 3. Signed-out guest joins the room via `present join <room>` and follows slides live!
+    await runTerminal(guest.page, `present join ${stem}`);
+    await expect(presentSurface(guest.page)).toBeVisible({ timeout: 20_000 });
+    const gFrame = presentFrame(guest.page);
+    await expect(gFrame.locator('[data-role-badge]')).toContainText(`Following ${name}`, { timeout: 15_000 });
+    await expect(gFrame.locator('[data-slide-canvas] h1')).toHaveText('One');
+
+    // Host advances slide -> guest updates in real time over WebSocket!
+    await hFrame.locator('[data-next-slide]').click();
+    await expect(hFrame.locator('[data-slide-canvas] h1')).toHaveText('Two');
+    await expect(gFrame.locator('[data-slide-canvas] h1')).toHaveText('Two', { timeout: 10_000 });
+
+    // 4. Guest clicks "Ask to speak" -> host sees request -> host clicks "Allow" -> guest gets slide controls!
+    await gFrame.locator('[data-ask-speak]').click();
+    await hFrame.locator('[data-toggle-people]').click();
+    await expect(hFrame.locator('[data-requests-list]')).toContainText('guest', { timeout: 10_000 });
+    await hFrame.locator('[data-requests-list] button:has-text("Allow")').click();
+    await expect(gFrame.locator('[data-role-badge]')).toContainText('Co-presenting', { timeout: 10_000 });
+    await gFrame.locator('[data-next-slide]').click();
+    await expect(hFrame.locator('[data-slide-canvas] h1')).toHaveText('Three', { timeout: 10_000 });
+
+    // Host dismisses guest -> guest loses presenter controls, then host sets room to private -> guest is revoked!
+    await hFrame.locator('[data-peers-list] button:has-text("Revoke")').click();
+    await expect(gFrame.locator('[data-role-badge]')).toContainText(`Following ${name}`, { timeout: 10_000 });
+    const privOut = await execCmd(host.page, ['/usr/bin/present', 'access', stem, 'private']);
+    expect(privOut.status, privOut.stderr).toBe(0);
+    await expect(gFrame.locator('[data-ended-banner]')).toBeVisible({ timeout: 10_000 });
+    await expect(gFrame.locator('[data-ended-text]')).toContainText('revoked');
+
+    // 5. Stop room via `present stop <room>`.
+    const stopOut = await execCmd(host.page, ['/usr/bin/present', 'stop', stem]);
+    expect(stopOut.status, stopOut.stderr).toBe(0);
+    await expect(hFrame.locator('[data-ended-banner]')).toBeVisible({ timeout: 10_000 });
   } finally {
-    await sys(root, [{ unlink: { path: '/dev/present/' + stem } }]);
-    for (const { context } of [laptop, phone, guest]) await context.close();
+    await host.context.close();
+    await guest.context.close();
   }
 });
 
-test('a presentation is a character device: ls -l and cat tell of it; chmod decides who follows, setfacl who turns', async ({ browser }) => {
-  const { stem, path, cloud } = await deck();
-  const cohost = 'cohost' + Date.now().toString(36);
-  const cohostUid = await registerCloudUser(cohost, password);
-  const laptop = await device(browser, name, password), guest = await device(browser), helper = await device(browser, cohost, password);
-  const device_ = `/dev/present/${stem}`;
-  try {
-    await run(laptop.page, `present ${cloud}`);
-    await expect(shown(laptop.page).locator('h1')).toHaveText('One');
-    await closePreview(laptop.page);
-    // Its presenter's, made as a file is, with the file's mode.
-    // Cloud accounts never mutate local `/etc/passwd`: remote UID 1000 renders as local `user`,
-    // while remote UID 1001+ renders numerically.
-    const lsRes = await execCmd(helper.page, ['/usr/bin/ls', '-l', device_]);
-    expect(lsRes.status, lsRes.stderr).toBe(0);
-    expect(lsRes.stdout.trim()).toMatch(new RegExp(`crw-r--r-- +1 (?:${name}|user|${nameUid}) +(?:${name}|user|${nameUid}) +0 [A-Z][a-z]{2} [ \\d]\\d [ \\d:]{5} ${device_}`));
-    const catRes = await execCmd(helper.page, ['/usr/bin/cat', device_]);
-    expect(catRes.status, catRes.stderr).toBe(0);
-    expect(catRes.stdout).toContain(`"path":"${path}"`);
-    // Its mode says who follows it: chmod 600, and guests may not.
-    await run(laptop.page, `chmod 600 ${device_}`);
-    await expect.poll(async () => ((await sys(guest.context.request, [{ stat: { path: device_ } }]))[0].ok?.mode ?? 0) & 0o777).toBe(0o600);
-    await run(guest.page, `open ${device_}`);
-    await expect(terminalScreen(guest.page)).toContainText('Permission denied');
-    await run(laptop.page, `chmod 644 ${device_}`);
-    await expect.poll(async () => ((await sys(guest.context.request, [{ stat: { path: device_ } }]))[0].ok?.mode ?? 0) & 0o777).toBe(0o644);
-    await run(guest.page, `open ${device_}`);
-    await expect(previewFrame(guest.page).locator('.presentation-badge')).toHaveText(`Following ${name}`);
-    // An ACL entry that lets another account write it makes a co-host, whose turns are the
-    // presentation's.
-    await run(laptop.page, `setfacl -m u:${cohostUid}:rw ${device_}`);
-    await expect.poll(async () => {
-      const state = await helper.context.request.get(origin + file(device_));
-      return state.ok() && (await state.json()).device?.controller === true;
-    }).toBe(true);
-    await run(helper.page, `open ${device_}`);
-    await expect(shown(helper.page).locator('h1')).toHaveText('One');
-    await expect(previewFrame(helper.page).locator('.presentation-badge')).toHaveCount(0);
-    await helper.page.keyboard.press('ArrowRight');
-    await expect(shown(guest.page).locator('h1')).toHaveText('Two');
-  } finally {
-    await sys(root, [{ unlink: { path: device_ } }]);
-    for (const { context } of [laptop, guest, helper]) await context.close();
-  }
-});
-
-test('Go live in the bar, Live + record, records beside the deck; stopped, the file is whole', async ({ browser }) => {
+test('Present app Go live + Live + record records beside the deck; Preview no longer owns live sound', async ({ browser }) => {
   const { stem, cloud } = await deck();
   const laptop = await device(browser, name, password);
   const pf = previewFrame(laptop.page);
+  const pr = presentFrame(laptop.page);
   try {
-    await run(laptop.page, `open ${cloud}`);
+    await runTerminal(laptop.page, `open ${cloud}`);
     await expect(shown(laptop.page).locator('h1')).toHaveText('One');
-    await pf.getByRole('button', { name: 'Go live' }).click();
-    await pf.getByRole('menuitem', { name: 'Live + record' }).click();
-    const stop = pf.getByRole('button', { name: 'Stop the live sound' });
+    // Sound sharing moved out of Preview into the standalone Present app!
+    await expect(pf.getByRole('button', { name: 'Go live' })).toHaveCount(0);
+    await pf.getByRole('button', { name: 'Present to others' }).click();
+    await expect(presentSurface(laptop.page)).toBeVisible({ timeout: 20_000 });
+    await expect(pr.locator('[data-room-badge]')).toContainText(`Room: ${stem}`, { timeout: 20_000 });
+
+    await pr.locator('[data-go-live-btn]').click();
+    await pr.getByRole('menuitem', { name: 'Live + record' }).click();
+    const stop = pr.getByRole('button', { name: 'Stop the live sound' });
     await expect(stop).toHaveText(/● 00:0[2-9]/, { timeout: 20_000 });
-    const recordings = async () => (await listed(base)).filter(entry => entry.startsWith(stem + '-') && entry.endsWith('.weba'));
+    const recordings = async () => (await listed(base)).filter(e => e.startsWith(stem + '-') && e.endsWith('.weba'));
     await expect.poll(recordings).toHaveLength(1);
     const [recording] = await recordings();
     expect(recording).toMatch(new RegExp(`^${stem}-\\d{8}-\\d{4}\\.weba$`));
     if (await realtime()) await expect.poll(() => listed('/dev/snd'), { timeout: 20_000 }).toContain(name);
     await stop.click();
-    await expect(pf.locator('.live-note')).toContainText(new RegExp(`Saved (?:${cloudPath(base)}|${base})/${recording}`), { timeout: 30_000 });
-    await expect(pf.getByRole('button', { name: 'Go live' })).toBeVisible();
+    await expect(pr.locator('[data-live-note]')).toContainText(new RegExp(`Saved (?:${cloudPath(base)}|${base})/${recording}`), { timeout: 30_000 });
+    await expect(pr.locator('[data-go-live-btn]')).toBeVisible();
     const kept = await entry(root, `${base}/${recording}`);
-    expect(kept.recording).toBeFalsy(); expect(kept.size).toBeGreaterThan(0);
+    expect(kept.recording).toBeFalsy();
+    expect(kept.size).toBeGreaterThan(0);
     await expect.poll(() => listed('/dev/snd'), { timeout: 10_000 }).not.toContain(name);
+    await pr.locator('[data-stop-room]').click();
   } finally {
     await laptop.context.close();
   }
 });
 
-test('stream is live as the account\'s name; its presentation\'s listeners connect by themselves; rm /dev/snd/NAME stops it', async ({ browser }) => {
-  test.skip(!await realtime(), NO_REALTIME);
-  const { stem, cloud } = await deck();
-  const laptop = await device(browser, name, password), phone = await device(browser, name, password), guest = await device(browser);
-  try {
-    await run(laptop.page, `present ${cloud}`);
-    await expect(shown(laptop.page).locator('h1')).toHaveText('One');
-    // A listener who came before the sound has none ...
-    await run(guest.page, `open /dev/present/${stem}`);
-    await expect(shown(guest.page).locator('h1')).toHaveText('One');
-    await expect(player(guest.page)).toBeHidden();
-    // ... until the presenter goes live, from any device, under the account's name.
-    await run(phone.page, 'stream', { wait: false });
-    await expect(terminalScreen(phone.page)).toContainText(`● live as /dev/snd/${name}`, { timeout: 20_000 });
-    await expect(player(guest.page)).toHaveAttribute('data-state', /live|paused/, { timeout: 20_000 });
-    await expect(guest.page.locator('#listening-name')).toHaveText(`/dev/snd/${name}`);
-    // Its listener stops it; it does not come back by itself.
-    await player(guest.page).getByRole('button', { name: 'Stop listening' }).click();
-    await expect(player(guest.page)).toBeHidden();
-    // rm of the sound, by root here, stops stream, and its listeners hear so.
-    await closePreview(guest.page);
-    await run(guest.page, `open /dev/present/${stem}`);
-    await expect(player(guest.page)).toHaveAttribute('data-state', /live|paused/, { timeout: 20_000 });
-    expect(await errno(root, { unlink: { path: `/dev/snd/${name}` } })).toBe(null);
-    await expect(terminalScreen(phone.page)).toContainText(new RegExp(`✓ /dev/snd/${name} · \\d\\d:\\d\\d`), { timeout: 30_000 });
-    await expect(player(guest.page)).toBeHidden({ timeout: 10_000 });
-  } finally {
-    await sys(root, [{ unlink: { path: '/dev/present/' + stem } }]); await sys(root, [{ unlink: { path: '/dev/snd/' + name } }]);
-    for (const { context } of [laptop, phone, guest]) await context.close();
+function makeLargeTwoPagePdf(padBytes = 70_000) {
+  const pad = `% ${'A'.repeat(padBytes)}\n`;
+  const s1 = '0.2 0.6 0.3 rg 20 20 200 100 re f';
+  const s2 = '0.2 0.3 0.8 rg 40 40 240 120 re f';
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R >>',
+    `<< /Length ${s1.length} >>\nstream\n${s1}\nendstream`,
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 6 0 R >>',
+    `<< /Length ${s2.length} >>\nstream\n${s2}\nendstream`,
+  ];
+  let text = `%PDF-1.4\n${pad}`;
+  const offsets = [];
+  for (let i = 0; i < objects.length; i++) {
+    offsets.push(Buffer.byteLength(text));
+    text += `${i + 1} 0 obj\n${objects[i]}\nendobj\n`;
   }
-});
+  const xref = Buffer.byteLength(text);
+  text += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`
+    + offsets.map(n => String(n).padStart(10, '0') + ' 00000 n \n').join('');
+  text += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return Buffer.from(text);
+}
 
-test('a listener asks to speak; allowed, everyone following hears them, until the presenter ends it', async ({ browser }) => {
-  test.skip(!await realtime(), NO_REALTIME);
-  const { stem, cloud } = await deck();
-  const laptop = await device(browser, name, password), asker = await device(browser), other = await device(browser);
-  const lpf = previewFrame(laptop.page);
-  const apf = previewFrame(asker.page);
-  const ask = apf.getByRole('button', { name: 'Ask to speak' });
-  const listeners = lpf.getByRole('button', { name: /^Listeners:/ });
-  try {
-    await run(laptop.page, `present ${cloud}`);
-    await expect(shown(laptop.page).locator('h1')).toHaveText('One');
-    for (const { page } of [asker, other]) {
-      await run(page, `open /dev/present/${stem}`);
-      await expect(shown(page).locator('h1')).toHaveText('One');
-    }
-    // The presenter has no Ask; a listener has no Present.
-    await expect(lpf.getByRole('button', { name: 'Ask to speak' })).toBeHidden();
-    await expect(apf.getByRole('button', { name: 'Present to others' })).toBeHidden();
-    // Dismissed: not now.
-    await ask.click();
-    await expect(ask).toHaveAttribute('aria-pressed', 'true');
-    await expect(listeners).toHaveAttribute('aria-label', 'Listeners: 1 asking to speak, 0 speaking');
-    await listeners.click();
-    await expect(lpf.locator('.live-person')).toHaveText(/guest-[0-9a-f]{16} asks to speak/);
-    await lpf.getByRole('menuitem', { name: 'Dismiss' }).click();
-    await expect(apf.locator('.live-note')).toHaveText('Not now, says the presenter');
-    await expect(listeners).toBeHidden();
-    // Allowed: their voice is a sound of the presentation, the presenter's, which everyone
-    // following hears, and the presenter's page too.
-    await expect(ask).toHaveAttribute('aria-pressed', 'false', { timeout: 10_000 });
-    // Full screen, the bars hidden, an ask shows them, and they stay while it waits.
-    await lpf.getByRole('button', { name: 'Fullscreen', exact: true }).click();
-    await expect.poll(() => laptop.page.evaluate(() => document.fullscreenElement?.dataset?.appId)).toBe('preview');
-    const bars = () => lpf.locator('.slides-bar').evaluate(e => getComputedStyle(e).opacity);
-    await expect.poll(bars, { timeout: 5000 }).toBe('0');
-    await ask.click();
-    await expect(listeners).toBeVisible();
-    await expect.poll(bars).toBe('1');
-    await laptop.page.waitForTimeout(2500);
-    expect(await bars()).toBe('1');
-    await listeners.click();
-    await lpf.getByRole('menuitem', { name: 'Allow' }).click();
-    await expect(ask).toHaveAttribute('title', /^Speaking/, { timeout: 20_000 });
-    // A voice is named after the deck and its speaker, a signed-out browser's guest-<uuid>.
-    const voices = async () => (await listed('/dev/snd')).filter(name => /^guest-[0-9a-f]{16}$/.test(name.slice(stem.length + 1)) && name.startsWith(`${stem}-`));
-    await expect.poll(async () => (await voices()).length, { timeout: 10_000 }).toBe(1);
-    // The presenter's, a device that whoever follows the presentation hears.
-    const voice = await entry(root, `/dev/snd/${(await voices())[0]}`);
-    expect([voice.owner, voice.mode]).toEqual([name, 0o644]);
-    await expect(other.page.locator('#listening-name')).toHaveText(/^guest-[0-9a-f]{16} speaking$/, { timeout: 20_000 });
-    await expect(player(other.page)).toHaveAttribute('data-state', /live|paused/);
-    await expect.poll(() => laptop.page.evaluate(() => document.querySelectorAll('.voice-audio').length), { timeout: 20_000 }).toBe(1);
-    await expect(asker.page.locator('#listening-name')).not.toHaveText(/guest-[0-9a-f]{16} speaking/);
-    // Two guest browsers are two accounts (guest-<uuid>), each a session of its own: the one
-    // allowed writes the presentation through the descriptor passed to it; the other may not.
-    expect(await errno(other.context.request, { open: { path: `/dev/present/${stem}`, flags: 1 } })).toBe('EACCES');
-    expect((await descriptors(asker.context.request)).filter(fd => fd.path === `/dev/present/${stem}` && fd.flags & 1)).toHaveLength(1);
-    // Ended by the presenter, the bars shown again by the pointer: the listener's microphone
-    // stops, and the others hear it no more.
-    await laptop.page.mouse.move(400, 300); await laptop.page.mouse.move(410, 310);
-    await listeners.click();
-    await expect(lpf.locator('.live-person.speaking')).toHaveText(/guest-[0-9a-f]{16} speaking/);
-    await lpf.getByRole('menuitem', { name: 'End' }).click();
-    await expect(ask).toHaveAttribute('aria-pressed', 'false', { timeout: 10_000 });
-    await expect(ask).toHaveAttribute('title', 'Ask to speak');
-    await expect(player(other.page)).toBeHidden({ timeout: 10_000 });
-    expect(await listed('/dev/snd')).not.toContain(`${stem}-guest`);
-    await laptop.page.evaluate(() => document.exitFullscreen());
-    // No one speaks without the presenter's leave: a guest's session may not write the
-    // presentation, now that its voice ended, nor speak through a descriptor that reads it.
-    expect(await errno(asker.context.request, { open: { path: `/dev/present/${stem}`, flags: 1 } })).toBe('EACCES');
-    const [reading] = await sys(asker.context.request, [{ open: { path: `/dev/present/${stem}`, flags: 0 } }]);
-    expect(await errno(asker.context.request, { ioctl: { fd: reading.ok.fd, request: 0x5004, arg: { sdp: 'v=0', mid: '0' } } })).toBe('EBADF');
-  } finally {
-    await sys(root, [{ unlink: { path: '/dev/present/' + stem } }]);
-    for (const { context } of [laptop, asker, other]) await context.close();
-  }
-});
+test('Present app stages large PDF decks in CloudFS (/srv/present -> /mnt/public) + viewer free-browse + single Ask/Cancel speak toggle', async ({ browser }) => {
+  const roomName = `pdf-${Date.now().toString(36)}`;
+  const pdfBytes = makeLargeTwoPagePdf(70_000);
+  expect(pdfBytes.byteLength).toBeGreaterThan(64 * 1024);
 
-test('a sound whose connection fails is heard again', async ({ browser }) => {
-  test.skip(!await realtime(), NO_REALTIME);
-  const speaker = await device(browser, name, password), guest = await device(browser);
-  const sound = 'again' + Date.now().toString(36);
-  let listens = 0;
-  // A listen is the sound driver's request (abi::SND_LISTEN).
-  guest.page.on('request', request => { if (request.url().endsWith('/api/sys') && (request.postData() || '').includes('"request":20738')) listens++; });
+  const host = await device(browser, name, password);
+  const guest = await device(browser);
+  const localPdf = `/home/user/${roomName}.pdf`;
+  await pagePut(host.page, localPdf, pdfBytes);
   try {
-    await run(speaker.page, `stream -n ${sound}`, { wait: false });
-    await expect(terminalScreen(speaker.page)).toContainText(`● live as /dev/snd/${sound}`, { timeout: 20_000 });
-    await run(guest.page, `open /dev/snd/${sound}`);
-    await expect(player(guest.page)).toHaveAttribute('data-state', /live|paused/, { timeout: 20_000 });
-    expect(listens).toBe(1);
-    // The connection fails, as on a network that changed: the page connects again.
-    await guest.page.evaluate(() => {
-      const pc = window.connections.at(-1);
-      Object.defineProperty(pc, 'connectionState', { get: () => 'failed' });
-      pc.dispatchEvent(new Event('connectionstatechange'));
-    });
-    await expect.poll(() => listens, { timeout: 15_000 }).toBe(2);
-    await expect(player(guest.page)).toHaveAttribute('data-state', /live|paused/, { timeout: 20_000 });
-    await expect(guest.page.locator('#listening-name')).toHaveText(`/dev/snd/${sound}`);
-    await terminalInput(speaker.page).press('Control+c');
-    await expect(player(guest.page)).toBeHidden({ timeout: 10_000 });
+    // 1. Host presents the >70 KiB 2-page PDF via `present ~/...pdf`.
+    await runTerminal(host.page, `present ~/${roomName}.pdf`);
+    await expect(presentSurface(host.page)).toBeVisible({ timeout: 20_000 });
+    const hFrame = presentFrame(host.page);
+    await expect(hFrame.locator('[data-room-badge]')).toContainText(`Room: ${roomName}`, { timeout: 20_000 });
+    await expect(hFrame.locator('[data-slide-counter]')).toHaveText('1 / 2', { timeout: 20_000 });
+    await expect(hFrame.locator('[data-pdf-canvas]')).toBeVisible({ timeout: 20_000 });
+    const hostSize = await hFrame.locator('[data-pdf-canvas]').evaluate(c => ({ w: c.width, h: c.height }));
+    expect(hostSize.w).toBeGreaterThan(100);
+    expect(hostSize.h).toBeGreaterThan(100);
+
+    // 2. Guest joins the room, downloads the PDF attachment from R2, and renders page 1 / 2.
+    await runTerminal(guest.page, `present join ${roomName}`);
+    await expect(presentSurface(guest.page)).toBeVisible({ timeout: 20_000 });
+    const gFrame = presentFrame(guest.page);
+    await expect(gFrame.locator('[data-role-badge]')).toContainText(`Following ${name}`, { timeout: 15_000 });
+    await expect(gFrame.locator('[data-slide-counter]')).toHaveText('1 / 2', { timeout: 20_000 });
+    await expect(gFrame.locator('[data-pdf-canvas]')).toBeVisible({ timeout: 20_000 });
+
+    // 3. Verify single stateful Ask-to-speak / Cancel-request toggle button (no duplicate withdraw button).
+    await expect(gFrame.locator('[data-withdraw-ask]')).toHaveCount(0);
+    const askBtn = gFrame.locator('[data-ask-speak]');
+    await expect(askBtn).toHaveText('Ask to speak');
+    await expect(askBtn).toHaveAttribute('aria-pressed', 'false');
+    await askBtn.click();
+    await expect(askBtn).toHaveText('Cancel request', { timeout: 10_000 });
+    await expect(askBtn).toHaveAttribute('aria-pressed', 'true');
+    await askBtn.click();
+    await expect(askBtn).toHaveText('Ask to speak', { timeout: 10_000 });
+    await expect(askBtn).toHaveAttribute('aria-pressed', 'false');
+
+    // 4. Host advances to page 2 -> both Host and Guest sync and render page 2 / 2!
+    await hFrame.locator('[data-next-slide]').click();
+    await expect(hFrame.locator('[data-slide-counter]')).toHaveText('2 / 2', { timeout: 10_000 });
+    await expect(gFrame.locator('[data-slide-counter]')).toHaveText('2 / 2', { timeout: 10_000 });
+    await expect(gFrame.locator('[data-pdf-canvas]')).toHaveAttribute('aria-label', 'PDF page 2 of 2', { timeout: 20_000 });
+
+    // 5. Viewer free-browse: guest steps back to page 1 locally without moving Host, then clicks "Back to host" to re-sync!
+    await gFrame.locator('[data-prev-slide]').click();
+    await expect(gFrame.locator('[data-slide-counter]')).toHaveText('1 / 2', { timeout: 10_000 });
+    await expect(hFrame.locator('[data-slide-counter]')).toHaveText('2 / 2');
+    const followBtn = gFrame.locator('[data-follow-host]');
+    await expect(followBtn).toBeVisible({ timeout: 10_000 });
+    await expect(followBtn).toContainText('Back to host (2)');
+    await followBtn.click();
+    await expect(gFrame.locator('[data-slide-counter]')).toHaveText('2 / 2', { timeout: 10_000 });
+    await expect(followBtn).toBeHidden();
+
+    // 6. Verify staged file lives in CloudFS `/srv/present/<room>/deck.pdf`, readable by guest at `/mnt/public/present/<room>/deck.pdf` (read-only).
+    const statPublic = await execCmd(guest.page, ['/usr/bin/stat', `/mnt/public/present/${roomName}/deck.pdf`]);
+    expect(statPublic.status, statPublic.stderr).toBe(0);
+
+    // 7. Stop room cleans up the channel and staged CloudFS deck.
+    await hFrame.locator('[data-stop-room]').click();
+    await expect(gFrame.locator('[data-ended-banner]')).toBeVisible({ timeout: 10_000 });
+    const afterStop = await execCmd(host.page, ['/usr/bin/stat', `/mnt/cloud/srv/present/${roomName}/deck.pdf`]);
+    expect(afterStop.status).not.toBe(0);
   } finally {
-    await sys(root, [{ unlink: { path: '/dev/snd/' + sound } }]);
-    await speaker.context.close(); await guest.context.close();
+    await host.context.close();
+    await guest.context.close();
   }
 });

@@ -97,7 +97,6 @@ pub fn build_requested_scope(
     cloud_fs: bool,
     dev_archive: bool,
     dev_media: bool,
-    dev_present: bool,
     dev_snd: bool,
     containers: bool,
     relay: bool,
@@ -109,9 +108,6 @@ pub fn build_requested_scope(
     }
     if dev_media {
         devices.push("media".into());
-    }
-    if dev_present {
-        devices.push("present".into());
     }
     if dev_snd {
         devices.push("snd".into());
@@ -155,7 +151,6 @@ pub fn CloudSignInPanel(
     let scope_cloud_fs = RwSignal::new(true);
     let scope_archive = RwSignal::new(true);
     let scope_media = RwSignal::new(true);
-    let scope_present = RwSignal::new(true);
     let scope_snd = RwSignal::new(true);
     let scope_containers = RwSignal::new(true);
     let volumes = RwSignal::new(false);
@@ -187,7 +182,6 @@ pub fn CloudSignInPanel(
             scope_cloud_fs.get_untracked(),
             scope_archive.get_untracked(),
             scope_media.get_untracked(),
-            scope_present.get_untracked(),
             scope_snd.get_untracked(),
             scope_containers.get_untracked(),
             scope_relay.get_untracked(),
@@ -434,14 +428,6 @@ pub fn CloudSignInPanel(
                                             <label>
                                                 <input
                                                     type="checkbox"
-                                                    prop:checked=move || scope_present.get()
-                                                    on:change=move |e| scope_present.set(event_target_checked(&e))
-                                                />
-                                                "Device: /dev/present"
-                                            </label>
-                                            <label>
-                                                <input
-                                                    type="checkbox"
                                                     prop:checked=move || scope_snd.get()
                                                     on:change=move |e| scope_snd.set(event_target_checked(&e))
                                                 />
@@ -577,7 +563,6 @@ mod tests {
             true,
             false,
             true,
-            false,
             true,
             false,
             (true, "data, work  backup", true),
@@ -585,12 +570,11 @@ mod tests {
         assert!(scope.volumes && scope.volumes_ro);
         assert_eq!(scope.volume_ids, ["data", "work", "backup"]);
         assert!(scope.cloud_fs);
-        assert_eq!(scope.devices, vec!["archive", "present"]);
+        assert_eq!(scope.devices, vec!["archive", "snd"]);
         assert!(scope.containers);
         assert!(!scope.relay);
 
         let empty = build_requested_scope(
-            false,
             false,
             false,
             false,

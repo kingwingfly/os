@@ -15,7 +15,7 @@ let controlsInspected = false;
 
 const DEFAULT_CLOUD_SCOPE = {
   cloud_fs: true,
-  devices: ['archive', 'media', 'present', 'snd'],
+  devices: ['archive', 'media', 'snd'],
   containers: true,
   relay: false,
   volumes: false,
