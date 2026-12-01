@@ -28,6 +28,10 @@ test('greeter offers fixed session choices and offline local desktop without boo
   await expect(page.getByLabel('Desktop', { exact: true })).toBeChecked();
   await expect(page.getByRole('button', { name: 'Continue offline (local)', exact: true })).toBeEnabled();
   expect(hosts).toEqual([]);
+  await page.getByRole('button', { name: 'Toggle color theme', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => document.documentElement.dataset.theme)).toBe('dark');
+  await page.getByRole('button', { name: 'Toggle color theme', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => document.documentElement.dataset.theme)).toBe('light');
   await page.screenshot({ path: testInfo.outputPath('greeter.png') });
   await page.getByRole('button', { name: 'Continue offline (local)', exact: true }).click();
   await expect(page).toHaveURL(/\/(?:index\.html)?$/); await expect(terminalSurface(page)).toBeVisible({ timeout: 25_000 });
