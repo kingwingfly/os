@@ -11,11 +11,11 @@
 
 use crate::spec::{CsiError, CsiResult, CsiStatusCode};
 use abi::Errno;
+use os_cluster_state::fencing::{decode_record, encode_record};
 use os_cluster_state::{
     ClusterCall, ClusterError, ClusterReply, Compare, CompareOp, CompareTarget, KeyValue, RangeEnd,
     TxnOp, TxnOpReply, valid_key_segment, valid_tenant_name,
 };
-use os_cluster_state::fencing::{decode_record, encode_record};
 use os_cluster_state::{ClusterGrant, ClusterStore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -44,9 +44,22 @@ impl CsiVolumeKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumeState {
+    Provisioning,
+    #[default]
+    Ready,
+    Deleting,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CsiVolumeRecord {
+    #[serde(default)]
+    pub state: VolumeState,
+    #[serde(default)]
+    pub spec_hash: Option<String>,
     pub volume_id: String,
     pub name: String,
     pub name_hash: String,
@@ -63,6 +76,8 @@ pub struct CsiVolumeRecord {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CsiSnapshotRecord {
+    #[serde(default)]
+    pub block_size: Option<u32>,
     pub snapshot_id: String,
     pub name: String,
     pub name_hash: String,
@@ -202,13 +217,23 @@ pub async fn get_exact_kv<C: ClusterStore>(
     key: String,
     now_secs: u64,
 ) -> CsiResult<Option<KeyValue>> {
+    get_exact_kv_at(store, grant, key, 0, now_secs).await
+}
+
+pub(crate) async fn get_exact_kv_at<C: ClusterStore>(
+    store: &C,
+    grant: &ClusterGrant,
+    key: String,
+    revision: u64,
+    now_secs: u64,
+) -> CsiResult<Option<KeyValue>> {
     let reply = store
         .rpc(
             grant,
             ClusterCall::Range {
                 key,
                 range_end: RangeEnd::Exact,
-                revision: 0,
+                revision,
                 limit: Some(1),
                 keys_only: false,
                 count_only: false,
@@ -230,25 +255,10 @@ pub async fn list_prefix_kvs<C: ClusterStore>(
     limit: Option<u32>,
     now_secs: u64,
 ) -> CsiResult<Vec<KeyValue>> {
-    let reply = store
-        .rpc(
-            grant,
-            ClusterCall::Range {
-                key: prefix,
-                range_end: RangeEnd::Prefix,
-                revision: 0,
-                limit,
-                keys_only: false,
-                count_only: false,
-            },
-            now_secs,
-        )
+    crate::range::scan_prefix(store, grant, &prefix, limit.unwrap_or(256), now_secs)
         .await
-        .map_err(map_cluster_err)?;
-    match reply {
-        ClusterReply::Range { kvs, .. } => Ok(kvs),
-        _ => Err(CsiError::internal("unexpected ClusterState reply")),
-    }
+        .map(|(_, rows)| rows)
+        .map_err(map_cluster_err)
 }
 
 /// Atomically acquire a fenced publish lease for `(volume_id, node_id)` in `ClusterState`.
@@ -276,13 +286,15 @@ pub async fn acquire_volume_publish_lease<C: ClusterStore>(
     let ro_k = csi_ro_attachment_key(tenant, volume_id, node_id)?;
 
     // Ensure the volume exists.
-    if get_exact_kv(store, grant, vol_k.clone(), now_secs)
+    let vol = get_exact_kv(store, grant, vol_k.clone(), now_secs)
         .await?
-        .is_none()
+        .ok_or_else(|| CsiError::not_found("volume does not exist"))?;
+    if decode_record::<CsiVolumeRecord>(&vol)
+        .map_err(map_cluster_err)?
+        .state
+        != VolumeState::Ready
     {
-        return Err(CsiError::not_found(format!(
-            "volume {volume_id} does not exist"
-        )));
+        return Err(CsiError::failed_precondition("volume is not ready"));
     }
 
     // Retry bounded CAS loop on concurrent fence counter updates.
@@ -442,8 +454,8 @@ pub async fn acquire_volume_publish_lease<C: ClusterStore>(
         let mut compares = vec![
             Compare {
                 key: vol_k.clone(),
-                op: CompareOp::Greater,
-                target: CompareTarget::Version(0),
+                op: CompareOp::Equal,
+                target: CompareTarget::ModRevision(vol.mod_revision),
             },
             fence_cmp,
         ];

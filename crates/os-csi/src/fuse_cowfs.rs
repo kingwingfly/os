@@ -232,7 +232,7 @@ fn open_options_from_posix_flags(flags: u32) -> OpenOptions {
     if writable && ((flags as i32) & libc::O_APPEND != 0) {
         opts.append(true);
     }
-    if (flags as i32) & libc::O_TRUNC != 0 {
+    if writable && (flags as i32) & libc::O_TRUNC != 0 {
         opts.truncate(true);
     }
     if (flags as i32) & libc::O_CREAT != 0 {
@@ -352,13 +352,12 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> FuseCowFsSession<H, P> {
         }
         // Preserve active `CowFs` on transient errors so the FUSE session is never wedged.
         r2?;
-        if let Some(fs) = self.fs.take() {
-            for (_, open_ref) in self.open_files.drain() {
-                let _ = fs.release(&open_ref).await;
-            }
-            self.open_dirs.clear();
-            let _ = fs.close_clean().await;
+        for (_, open_ref) in self.open_files.drain() {
+            fs.release(&open_ref).await?;
         }
+        self.open_dirs.clear();
+        fs.close_clean().await?;
+        self.fs.take();
         Ok(())
     }
 
@@ -374,11 +373,33 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> FuseCowFsSession<H, P> {
         self.fs = Some(fs);
     }
 
+    async fn release_handoff<F, Fut>(&mut self, reopen: F) -> Result<(), Errno>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Rc<CowFs<H, P>>, Errno>>,
+    {
+        if self.is_fenced() {
+            return Err(Errno::ESTALE);
+        }
+        if self.fs.is_none() {
+            match reopen().await {
+                Ok(fs) => self.handoff_release_reopen(fs),
+                Err(e) => {
+                    if e == Errno::ESTALE {
+                        self.trip_fence();
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Flush and cleanly close the underlying `CowFs`, propagating `ESTALE` if fenced.
     pub async fn close_clean(&mut self) -> Result<(), Errno> {
         if let Some(fs) = self.fs.take() {
             for (_, open_ref) in self.open_files.drain() {
-                let _ = fs.release(&open_ref).await;
+                fs.release(&open_ref).await?;
             }
             self.open_dirs.clear();
             if !self.readonly && !self.fence_flag.load(Ordering::SeqCst) {
@@ -392,7 +413,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> FuseCowFsSession<H, P> {
                 c?;
                 Ok(())
             } else {
-                let _ = fs.close_clean().await;
+                fs.close_clean().await?;
                 if self.fence_flag.load(Ordering::SeqCst) {
                     Err(Errno::ESTALE)
                 } else {
@@ -731,7 +752,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> FuseCowFsSession<H, P> {
                     Err(e) => return Some(encode_out_frame(unique, self.map_err(e), &[])),
                 };
                 let mut opts = open_options_from_posix_flags(flags);
-                opts.write(true).create(true);
+                opts.create(true);
                 match fs.create(&cred, &dir_h, name, mode, &opts).await {
                     Ok((ent, open_ref)) => {
                         let generation = ent.handle.node.generation;
@@ -834,9 +855,12 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> FuseCowFsSession<H, P> {
             }
             FUSE_RELEASE => {
                 if let Some(fh) = read_u64_le(body, 0)
-                    && let Some(open_ref) = self.open_files.remove(&fh)
+                    && let Some(open_ref) = self.open_files.get(&fh)
                 {
-                    let _ = fs.release(&open_ref).await;
+                    if let Err(e) = fs.release(open_ref).await {
+                        return Some(encode_out_frame(unique, self.map_err(e), &[]));
+                    }
+                    self.open_files.remove(&fh);
                 }
                 Some(encode_out_frame(unique, 0, &[]))
             }
@@ -921,6 +945,27 @@ pub enum FuseControlCmd {
     },
 }
 
+async fn write_fuse_reply(fd: &AsyncFd<OwnedFd>, reply: &[u8]) -> io::Result<()> {
+    loop {
+        let mut ready = fd.writable().await?;
+        let count =
+            unsafe { libc::write(fd.get_ref().as_raw_fd(), reply.as_ptr().cast(), reply.len()) };
+        if count == reply.len() as isize {
+            return Ok(());
+        }
+        if count >= 0 {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "short FUSE reply"));
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EAGAIN) => ready.clear_ready(),
+            Some(libc::ENOENT) => return Ok(()), // interrupted kernel request
+            _ => return Err(err),
+        }
+    }
+}
+
 /// Serve a raw `/dev/fuse` fd asynchronously alongside a control channel (`ACQUIRE`/`RELEASE`/
 /// `Shutdown`) using non-blocking `AsyncFd`, enabling single-writer handoff under `StageMode::Fuse`.
 pub async fn serve_fuse_fd_with_control<H, P, F, Fut>(
@@ -938,8 +983,8 @@ where
 {
     let raw = fd.as_raw_fd();
     let fl = unsafe { libc::fcntl(raw, libc::F_GETFL) };
-    if fl >= 0 {
-        let _ = unsafe { libc::fcntl(raw, libc::F_SETFL, fl | libc::O_NONBLOCK) };
+    if fl < 0 || unsafe { libc::fcntl(raw, libc::F_SETFL, fl | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
     }
     // SAFETY: `fd` is an exclusively owned valid `/dev/fuse` `OwnedFd` whose lifetime is owned
     // by `AsyncFd` until dropped after deregistration.
@@ -954,14 +999,8 @@ where
                         let _ = reply.send(session.handoff_acquire().await);
                     }
                     Some(FuseControlCmd::HandoffRelease { reply }) => {
-                        if session.fs.is_none() && !session.is_fenced() {
-                            match reopen().await {
-                                Ok(fs) => session.handoff_release_reopen(fs),
-                                Err(Errno::ESTALE) => session.trip_fence(),
-                                Err(_) => {}
-                            }
-                        }
-                        let _ = reply.send(Ok(()));
+                        let res = session.release_handoff(&reopen).await;
+                        let _ = reply.send(res);
                     }
                     Some(FuseControlCmd::Shutdown { reply }) => {
                         let res = session.close_clean().await;
@@ -990,61 +1029,25 @@ where
                     break;
                 }
                 if let Some(reply) = session.handle_request(&buf[..n as usize]).await {
-                    let wn = unsafe { libc::write(raw, reply.as_ptr().cast(), reply.len()) };
-                    if wn < 0 {
-                        let err = io::Error::last_os_error();
-                        if err.raw_os_error() == Some(libc::ENOENT) {
-                            continue;
-                        }
-                        if err.raw_os_error() == Some(libc::ENODEV) {
-                            break;
-                        }
-                    }
+                    write_fuse_reply(&async_fd,&reply).await?;
                 }
             }
         }
     }
-    let _ = session.close_clean().await;
-    Ok(())
+    session
+        .close_clean()
+        .await
+        .map_err(|e| io::Error::other(format!("close FUSE session: {e:?}")))
 }
 
 /// Serve a raw `/dev/fuse` (or `SOCK_SEQPACKET` test `socketpair`) fd until EOF or `stop` is set.
 pub async fn serve_fuse_fd<H: HeadStore + 'static, P: PackStore + 'static>(
     fd: OwnedFd,
-    mut session: FuseCowFsSession<H, P>,
+    session: FuseCowFsSession<H, P>,
     stop: Arc<AtomicBool>,
 ) -> io::Result<()> {
-    let raw = fd.as_raw_fd();
-    let mut buf = vec![0u8; FUSE_MAX_FRAME_BYTES];
-    while !stop.load(Ordering::SeqCst) {
-        let n = unsafe { libc::read(raw, buf.as_mut_ptr().cast(), buf.len()) };
-        if n < 0 {
-            let err = io::Error::last_os_error();
-            match err.raw_os_error() {
-                Some(libc::EINTR | libc::EAGAIN) => continue,
-                Some(libc::ENODEV) => break, // unmounted
-                _ => return Err(err),
-            }
-        }
-        if n == 0 {
-            break;
-        }
-        if let Some(reply) = session.handle_request(&buf[..n as usize]).await {
-            let wn = unsafe { libc::write(raw, reply.as_ptr().cast(), reply.len()) };
-            if wn < 0 {
-                let err = io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::ENOENT) {
-                    // Interrupted request on kernel side; ignore per FUSE ABI.
-                    continue;
-                }
-                if err.raw_os_error() == Some(libc::ENODEV) {
-                    break;
-                }
-                return Err(err);
-            }
-        }
-    }
-    Ok(())
+    let (_tx, rx) = mpsc::unbounded_channel();
+    serve_fuse_fd_with_control(fd, session, stop, rx, || async { Err(Errno::EOPNOTSUPP) }).await
 }
 
 /// Mount `mountpoint` using `fusermount3` and receive the `/dev/fuse` fd via `SCM_RIGHTS`.
@@ -1195,6 +1198,73 @@ mod tests {
         let err = read_u32_le(rep, 4).unwrap() as i32;
         let uniq = read_u64_le(rep, 8).unwrap();
         (uniq, err, &rep[16..])
+    }
+
+    #[tokio::test]
+    async fn create_readonly_and_retry_failed_handoff_release() {
+        let hs = Rc::new(MemoryHeadStore::new());
+        let ps = Rc::new(MemoryPackStore::new());
+        let id = VolumeId("create-ro".into());
+        let now = Timespec { sec: 123, nsec: 0 };
+        CowFs::format_volume(&*hs, &*ps, id.clone(), 0, 0, 0o755, now)
+            .await
+            .unwrap();
+        let open = || {
+            CowFs::open(
+                hs.clone(),
+                ps.clone(),
+                id.clone(),
+                CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                CowFsConfig::local_native(Rc::new(move || now)),
+            )
+        };
+        let mut session = FuseCowFsSession::new(
+            Rc::new(open().await.unwrap()),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let mut body = vec![0; 16];
+        body[0..4].copy_from_slice(&(libc::O_RDONLY as u32).to_le_bytes());
+        body[4..8].copy_from_slice(&0o644u32.to_le_bytes());
+        body.extend_from_slice(b"readonly\0");
+        let rep = session
+            .handle_request(&make_req(FUSE_CREATE, 1, FUSE_ROOT_ID, &body))
+            .await
+            .unwrap();
+        assert_eq!(parse_reply(&rep).1, 0);
+        assert_eq!(
+            session.open_files.values().next().unwrap().access,
+            abi::fs::Access::Read
+        );
+        session.handoff_acquire().await.unwrap();
+        assert_eq!(
+            session
+                .release_handoff(|| async { Err(Errno::EBUSY) })
+                .await,
+            Err(Errno::EBUSY)
+        );
+        assert!(session.fs.is_none());
+        session
+            .release_handoff(|| async { open().await.map(Rc::new) })
+            .await
+            .unwrap();
+        assert!(session.fs.is_some());
+        session.close_clean().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn terminal_reply_channel_error_reaches_caller() {
+        let mut fds = [-1; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) },
+            0
+        );
+        let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write = unsafe { AsyncFd::register(OwnedFd::from_raw_fd(fds[1])) }.unwrap();
+        drop(read);
+        assert_eq!(
+            write_fuse_reply(&write, b"reply").await.unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
     }
 
     #[test]

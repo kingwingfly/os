@@ -15,19 +15,19 @@ use crate::fuse_cowfs::{
 use crate::spec::*;
 use crate::{CSI_DRIVER_NAME, CSI_DRIVER_VERSION};
 use abi::Errno;
-use os_cluster_state::ClusterCall;
-use abi::fs::{FileType, OpenOptions, Timespec, WriteAt};
+use abi::fs::{OpenOptions, Timespec, WriteAt};
 use cowtree::{VolumeId, WriterMode};
+use os_cluster_state::ClusterCall;
 use os_cluster_state::{ClusterGrant, ClusterStore};
 use os_cowfs::native_sqlite::{NativePackStore, NativeSqliteHeadStore};
 use os_cowfs::{CowFs, CowFsConfig, CowFsOpenMode, RawBlockOpenMode};
 use os_nbd::{NbdExportConfig, NbdServerHandle, bind_unix_socket_0600, ensure_private_runtime_dir};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::{CStr, CString};
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::CString;
 use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -57,9 +57,10 @@ fn atomic_write_0600(final_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             .mode(0o600)
             .open(&tmp_path)?;
         f.write_all(bytes)?;
-        f.flush()?;
+        f.sync_all()?;
         drop(f);
         std::fs::rename(&tmp_path, final_path)?;
+        std::fs::File::open(parent)?.sync_all()?;
         Ok(())
     })();
     if write_res.is_err() {
@@ -168,10 +169,117 @@ pub fn load_published_descriptor(
     node_state_dir: &Path,
     target_path: &Path,
 ) -> Option<PublishedVolumeDescriptor> {
-    let key = sha256_hex(&target_path.to_string_lossy());
-    let path = node_state_dir.join("published").join(format!("{key}.json"));
-    let bytes = std::fs::read(path).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    read_published_descriptor(node_state_dir, target_path)
+        .ok()
+        .flatten()
+}
+
+fn read_state<T: serde::de::DeserializeOwned>(path: &Path) -> std::io::Result<Option<T>> {
+    use std::io::Read;
+    let f = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    if !f.metadata()?.is_file() {
+        return Err(std::io::Error::other("invalid CSI state file type"));
+    }
+    let mut bytes = Vec::new();
+    f.take(65537).read_to_end(&mut bytes)?;
+    if bytes.len() > 65536 {
+        return Err(std::io::Error::other("CSI descriptor exceeds size limit"));
+    }
+    Ok(Some(serde_json::from_slice(&bytes)?))
+}
+
+fn descriptor_path(root: &Path, target: &Path) -> PathBuf {
+    root.join("published")
+        .join(format!("{}.json", sha256_hex(&target.to_string_lossy())))
+}
+
+pub fn read_published_descriptor(
+    root: &Path,
+    target: &Path,
+) -> CsiResult<Option<PublishedVolumeDescriptor>> {
+    let path = descriptor_path(root, target);
+    validate_node_path(&path.to_string_lossy(), Some(root))?;
+    let desc: Option<PublishedVolumeDescriptor> =
+        read_state(&path).map_err(|e| CsiError::internal(format!("read publication: {e}")))?;
+    if desc.as_ref().is_some_and(|d| d.target_path != target) {
+        return Err(CsiError::failed_precondition(
+            "persisted target path mismatch",
+        ));
+    }
+    Ok(desc)
+}
+
+pub fn publication_fence(
+    root: &Path,
+    desc: &PublishedVolumeDescriptor,
+) -> CsiResult<FenceStateFile> {
+    let path = root
+        .join("fences")
+        .join(format!("{}.json", &sha256_hex(&desc.volume_id)[..16]));
+    if desc.fence_file.as_deref() != Some(&path) {
+        return Err(CsiError::failed_precondition("invalid fence path"));
+    }
+    validate_node_path(&path.to_string_lossy(), Some(root))?;
+    let fence: FenceStateFile = read_state(&path)
+        .map_err(|e| CsiError::internal(e.to_string()))?
+        .ok_or_else(|| CsiError::failed_precondition("missing publication fence"))?;
+    if fence.volume_id != desc.volume_id
+        || fence.node_id != desc.node_id
+        || fence.lease_id != desc.lease_id
+        || fence.fence_epoch != desc.fence_epoch
+        || desc.lease_id == 0
+    {
+        return Err(CsiError::failed_precondition(
+            "publication generation mismatch",
+        ));
+    }
+    Ok(fence)
+}
+
+/// A local stage owns this persistent lock until its storage actor has stopped. The
+/// kernel releases it on process death, including when the last JSON fence still says live.
+pub fn verify_live_publication(root: &Path, desc: &PublishedVolumeDescriptor) -> CsiResult<()> {
+    let fence = publication_fence(root, desc)?;
+    if fence.fenced {
+        return Err(CsiError::failed_precondition("ESTALE: fenced publication"));
+    }
+    let hash = sha256_hex(&desc.volume_id);
+    let expected_lock = root.join("locks").join(format!("{}.lock", &hash[..16]));
+    if desc.lock_file.as_ref() != Some(&expected_lock) {
+        return Err(CsiError::failed_precondition("unexpected publication lock"));
+    }
+    let owner = open_lock(&expected_lock.with_extension("stage"), false)?;
+    match owner.try_lock_shared() {
+        Err(std::fs::TryLockError::WouldBlock) => Ok(()),
+        Err(e) => Err(CsiError::internal(e.to_string())),
+        Ok(()) => Err(CsiError::failed_precondition("node stage owner has exited")),
+    }
+}
+
+fn open_lock(path: &Path, create: bool) -> CsiResult<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .and_then(|f| {
+            if f.metadata()?.is_file() {
+                Ok(f)
+            } else {
+                Err(std::io::Error::other("invalid lock file type"))
+            }
+        })
+        .map_err(|e| CsiError::failed_precondition(format!("open publication lock: {e}")))
 }
 
 /// Configuration for [`OsCsiNode`].
@@ -291,14 +399,6 @@ enum CowFsActorCmd {
         rel_path: String,
         reply: oneshot::Sender<Result<Vec<u8>, Errno>>,
     },
-    ProjectToDir {
-        dir: PathBuf,
-        reply: oneshot::Sender<Result<(), Errno>>,
-    },
-    SyncFromDir {
-        dir: PathBuf,
-        reply: oneshot::Sender<Result<(), Errno>>,
-    },
     Flush {
         reply: oneshot::Sender<Result<(), Errno>>,
     },
@@ -318,7 +418,6 @@ enum CowFsActorCmd {
 
 struct CowFsActorHandle {
     tx: mpsc::UnboundedSender<CowFsActorCmd>,
-    handoff_socket: Option<PathBuf>,
     _fence_flag: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -498,43 +597,13 @@ impl CowFsActorHandle {
                                 };
                                 let _ = reply.send(res);
                             }
-                            CowFsActorCmd::ProjectToDir { dir, reply } => {
-                                let res = if let Some(ref fs) = fs_opt {
-                                    project_cowfs_to_host_dir(fs, &dir).await
-                                } else {
-                                    Ok(())
-                                };
-                                let _ = reply.send(res);
-                            }
-                            CowFsActorCmd::SyncFromDir { dir, reply } => {
-                                let res = if readonly {
-                                    Err(Errno::EROFS)
-                                } else if actor_fence.load(Ordering::SeqCst) {
-                                    Err(Errno::ESTALE)
-                                } else if handed_off {
-                                    // Container exclusively owns CowFs writes during handoff.
-                                    Ok(())
-                                } else if let Some(ref fs) = fs_opt {
-                                    let res = match sync_host_dir_into_cowfs(fs, &dir).await {
-                                        Ok(()) => fs.commit_tx_group().await.map(|_| ()),
-                                        Err(e) => Err(e),
-                                    };
-                                    if res == Err(Errno::ESTALE) {
-                                        trip_fence();
-                                    }
-                                    res
-                                } else {
-                                    Err(Errno::EBUSY)
-                                };
-                                let _ = reply.send(res);
-                            }
                             CowFsActorCmd::Flush { reply } => {
                                 let res = if readonly {
                                     Ok(())
                                 } else if actor_fence.load(Ordering::SeqCst) {
                                     Err(Errno::ESTALE)
                                 } else if handed_off {
-                                    Ok(())
+                                    Err(Errno::EBUSY)
                                 } else if let Some(ref fs) = fs_opt {
                                     let cr = fs.commit_tx_group().await.map(|_| ());
                                     if cr == Err(Errno::ESTALE) {
@@ -585,11 +654,10 @@ impl CowFsActorHandle {
                                         // is never wedged! (P2-3)
                                         Err(e)
                                     } else {
-                                        if let Some(fs_owned) = fs_opt.take() {
-                                            let _ = fs_owned.close_clean().await;
+                                        match fs.close_clean().await {
+                                            Ok(()) => { fs_opt.take(); handed_off = true; Ok(()) }
+                                            Err(e) => Err(e),
                                         }
-                                        handed_off = true;
-                                        Ok(())
                                     }
                                 } else {
                                     Err(Errno::EBUSY)
@@ -597,17 +665,12 @@ impl CowFsActorHandle {
                                 let _ = reply.send(res);
                             }
                             CowFsActorCmd::HandoffRelease { reply } => {
-                                if handed_off {
-                                    handed_off = false;
-                                    if !actor_fence.load(Ordering::SeqCst) {
-                                        match open_cowfs(WriterMode::Exclusive).await {
-                                            Ok(fs) => fs_opt = Some(fs),
-                                            Err(Errno::ESTALE) => trip_fence(),
-                                            Err(_) => {}
-                                        }
-                                    }
-                                }
-                                let _ = reply.send(Ok(()));
+                                let res = if actor_fence.load(Ordering::SeqCst) { Err(Errno::ESTALE) }
+                                    else if handed_off { open_cowfs(WriterMode::Exclusive).await.map(|fs| {
+                                        fs_opt = Some(fs); handed_off = false;
+                                    }) } else { Ok(()) };
+                                if res == Err(Errno::ESTALE) { trip_fence(); }
+                                let _ = reply.send(res);
                             }
                             CowFsActorCmd::CloseClean { reply } => {
                                 let _ = ho_stop_tx.send(true);
@@ -619,14 +682,14 @@ impl CowFsActorHandle {
                                             trip_fence();
                                             Err(Errno::ESTALE)
                                         } else {
-                                            c
+                                            r.and(c)
                                         }
                                     } else {
-                                        let _ = fs.close_clean().await;
+                                        let close = fs.close_clean().await;
                                         if actor_fence.load(Ordering::SeqCst) {
                                             Err(Errno::ESTALE)
                                         } else {
-                                            Ok(())
+                                            close
                                         }
                                     }
                                 } else {
@@ -636,9 +699,6 @@ impl CowFsActorHandle {
                                 break;
                             }
                         }
-                    }
-                    if let Some(ref p) = ho_sock_for_actor {
-                        let _ = std::fs::remove_file(p);
                     }
                 });
             })
@@ -653,7 +713,6 @@ impl CowFsActorHandle {
 
         Ok(Self {
             tx,
-            handoff_socket,
             _fence_flag: fence_flag,
             thread: Some(thread),
         })
@@ -680,22 +739,6 @@ impl CowFsActorHandle {
         rx.await.map_err(|_| Errno::EIO)?
     }
 
-    async fn project_to_dir(&self, dir: PathBuf) -> Result<(), Errno> {
-        let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(CowFsActorCmd::ProjectToDir { dir, reply })
-            .map_err(|_| Errno::EIO)?;
-        rx.await.map_err(|_| Errno::EIO)?
-    }
-
-    async fn sync_from_dir(&self, dir: PathBuf) -> Result<(), Errno> {
-        let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(CowFsActorCmd::SyncFromDir { dir, reply })
-            .map_err(|_| Errno::EIO)?;
-        rx.await.map_err(|_| Errno::EIO)?
-    }
-
     async fn flush(&self) -> Result<(), Errno> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -715,27 +758,24 @@ impl CowFsActorHandle {
     async fn close_clean(&mut self) -> Result<(), Errno> {
         let (reply, rx) = oneshot::channel();
         let res = if self.tx.send(CowFsActorCmd::CloseClean { reply }).is_ok() {
-            rx.await.unwrap_or(Ok(()))
+            rx.await.unwrap_or(Err(Errno::EIO))
         } else {
-            Ok(())
+            Err(Errno::EIO)
         };
         if let Some(th) = self.thread.take() {
-            let _ = th.join();
-        }
-        if let Some(ref p) = self.handoff_socket {
-            let _ = std::fs::remove_file(p);
+            th.join().map_err(|_| Errno::EIO)?;
         }
         res
     }
 
     fn shutdown(&mut self) {
+        if self.thread.is_none() {
+            return;
+        }
         let (reply, _rx) = oneshot::channel();
         let _ = self.tx.send(CowFsActorCmd::CloseClean { reply });
         if let Some(th) = self.thread.take() {
             let _ = th.join();
-        }
-        if let Some(ref p) = self.handoff_socket {
-            let _ = std::fs::remove_file(p);
         }
     }
 }
@@ -818,308 +858,8 @@ async fn read_cowfs_rel_file(
         out.extend_from_slice(&buf[..n]);
         off += n as u64;
     }
-    let _ = fs.release(&open).await;
+    fs.release(&open).await?;
     Ok(out)
-}
-
-async fn project_cowfs_to_host_dir(
-    fs: &CowFs<NativeSqliteHeadStore, NativePackStore>,
-    host_dir: &Path,
-) -> Result<(), Errno> {
-    std::fs::create_dir_all(host_dir).map_err(|_| Errno::EIO)?;
-    let root_cred = Cred::root();
-    let mut stack = vec![(fs.root(), host_dir.to_path_buf())];
-    while let Some((dir_h, host_p)) = stack.pop() {
-        let entries = fs.read_dir(&root_cred, &dir_h).await?;
-        for ent in entries {
-            if ent.name == "." || ent.name == ".." {
-                continue;
-            }
-            let child = fs.lookup(&root_cred, &dir_h, &ent.name).await?;
-            let dst = host_p.join(&ent.name);
-            match child.metadata.file_type {
-                FileType::Dir => {
-                    std::fs::create_dir_all(&dst).map_err(|_| Errno::EIO)?;
-                    stack.push((child.handle, dst));
-                }
-                FileType::File => {
-                    let mut opts = OpenOptions::new();
-                    opts.read(true);
-                    let open = fs.open(&root_cred, &child.handle, &opts).await?;
-                    let mut data = Vec::new();
-                    let mut off = 0u64;
-                    let mut buf = vec![0u8; 64 * 1024];
-                    loop {
-                        let n = fs.read_at(&open, &mut buf, off).await?;
-                        if n == 0 {
-                            break;
-                        }
-                        data.extend_from_slice(&buf[..n]);
-                        off += n as u64;
-                    }
-                    let _ = fs.release(&open).await;
-                    std::fs::write(&dst, &data).map_err(|_| Errno::EIO)?;
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(())
-}
-
-const MAX_HOST_SYNC_FILES: usize = 10_000;
-const MAX_HOST_SYNC_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_HOST_SYNC_DEPTH: usize = 64;
-
-struct HostOwnedFd(libc::c_int);
-impl Drop for HostOwnedFd {
-    fn drop(&mut self) {
-        if self.0 >= 0 {
-            unsafe {
-                libc::close(self.0);
-            }
-        }
-    }
-}
-
-fn list_dir_cnames(dir_fd: libc::c_int) -> Result<Vec<CString>, Errno> {
-    let dup = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
-    if dup < 0 {
-        return Err(Errno::EIO);
-    }
-    let dirp = unsafe { libc::fdopendir(dup) };
-    if dirp.is_null() {
-        unsafe {
-            libc::close(dup);
-        }
-        return Err(Errno::EIO);
-    }
-    let mut out = Vec::new();
-    loop {
-        let ent = unsafe { libc::readdir(dirp) };
-        if ent.is_null() {
-            break;
-        }
-        let cstr = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
-        let b = cstr.to_bytes();
-        if b == b"." || b == b".." {
-            continue;
-        }
-        out.push(cstr.to_owned());
-    }
-    unsafe {
-        libc::closedir(dirp);
-    }
-    Ok(out)
-}
-
-fn read_bounded_fd(fd: libc::c_int, total_bytes: &mut u64) -> Result<Vec<u8>, Errno> {
-    let mut out = Vec::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-        if n < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(Errno::EIO);
-        }
-        if n == 0 {
-            break;
-        }
-        let got = n as usize;
-        *total_bytes = total_bytes.checked_add(got as u64).ok_or(Errno::EFBIG)?;
-        if *total_bytes > MAX_HOST_SYNC_BYTES {
-            return Err(Errno::EFBIG);
-        }
-        out.extend_from_slice(&buf[..got]);
-    }
-    Ok(out)
-}
-
-async fn sync_host_fd_into_cowfs(
-    fs: &CowFs<NativeSqliteHeadStore, NativePackStore>,
-    dir_fd: libc::c_int,
-    dst_dir: &vfs::Handle,
-    depth: usize,
-    files_seen: &mut usize,
-    bytes_seen: &mut u64,
-) -> Result<(), Errno> {
-    if depth > MAX_HOST_SYNC_DEPTH {
-        return Err(Errno::ELOOP);
-    }
-    let mut root_cred = Cred::root();
-    root_cred.umask = 0;
-
-    let mut host_names = HashSet::new();
-    for cname in list_dir_cnames(dir_fd)? {
-        let Ok(name) = cname.to_str() else {
-            continue;
-        };
-        if name.is_empty() || name.contains(['/', '\0']) {
-            continue;
-        }
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstatat(dir_fd, cname.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0
-        {
-            return Err(Errno::EIO);
-        }
-        let ftype = st.st_mode & libc::S_IFMT;
-        match ftype {
-            libc::S_IFDIR => {
-                *files_seen += 1;
-                if *files_seen > MAX_HOST_SYNC_FILES {
-                    return Err(Errno::ENOSPC);
-                }
-                let child_fd = unsafe {
-                    libc::openat(
-                        dir_fd,
-                        cname.as_ptr(),
-                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                    )
-                };
-                if child_fd < 0 {
-                    return Err(Errno::EPERM);
-                }
-                let child_fd = HostOwnedFd(child_fd);
-                host_names.insert(name.to_string());
-                let sub = match fs.lookup(&root_cred, dst_dir, name).await {
-                    Ok(e) if e.metadata.file_type == FileType::Dir => e.handle,
-                    Ok(_) => {
-                        fs.unlink(&root_cred, dst_dir, name).await?;
-                        fs.mkdir(&root_cred, dst_dir, name, 0o755).await?.handle
-                    }
-                    Err(Errno::ENOENT) => fs.mkdir(&root_cred, dst_dir, name, 0o755).await?.handle,
-                    Err(e) => return Err(e),
-                };
-                Box::pin(sync_host_fd_into_cowfs(
-                    fs,
-                    child_fd.0,
-                    &sub,
-                    depth + 1,
-                    files_seen,
-                    bytes_seen,
-                ))
-                .await?;
-            }
-            libc::S_IFREG => {
-                *files_seen += 1;
-                if *files_seen > MAX_HOST_SYNC_FILES {
-                    return Err(Errno::ENOSPC);
-                }
-                let f_fd = unsafe {
-                    libc::openat(
-                        dir_fd,
-                        cname.as_ptr(),
-                        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                    )
-                };
-                if f_fd < 0 {
-                    return Err(Errno::EPERM);
-                }
-                let f_fd = HostOwnedFd(f_fd);
-                let mut fst: libc::stat = unsafe { std::mem::zeroed() };
-                if unsafe { libc::fstat(f_fd.0, &mut fst) } != 0
-                    || (fst.st_mode & libc::S_IFMT) != libc::S_IFREG
-                {
-                    return Err(Errno::EPERM);
-                }
-                let data = read_bounded_fd(f_fd.0, bytes_seen)?;
-                host_names.insert(name.to_string());
-                let mut opts = OpenOptions::new();
-                opts.write(true).create(true).truncate(true);
-                let open = match fs.lookup(&root_cred, dst_dir, name).await {
-                    Ok(ent) => {
-                        let o = fs.open(&root_cred, &ent.handle, &opts).await?;
-                        fs.set_len(&o, 0).await?;
-                        o
-                    }
-                    Err(Errno::ENOENT) => {
-                        fs.create(&root_cred, dst_dir, name, 0o644, &opts).await?.1
-                    }
-                    Err(e) => return Err(e),
-                };
-                let mut off = 0u64;
-                while (off as usize) < data.len() {
-                    let w = fs
-                        .write_at(&open, &data[off as usize..], WriteAt::Offset(off))
-                        .await?;
-                    if w.len == 0 {
-                        let _ = fs.release(&open).await;
-                        return Err(Errno::EIO);
-                    }
-                    off += w.len as u64;
-                }
-                fs.release(&open).await?;
-            }
-            // Skip symlinks and refuse special host files.
-            libc::S_IFLNK => continue,
-            _ => return Err(Errno::EPERM),
-        }
-    }
-
-    // Reconcile deletions: remove entries present in CowFs that no longer exist in `host_dir`.
-    let existing = fs.read_dir(&root_cred, dst_dir).await?;
-    for ent in existing {
-        if ent.name == "." || ent.name == ".." || host_names.contains(&ent.name) {
-            continue;
-        }
-        if ent.file_type == FileType::Dir {
-            if let Ok(child) = fs.lookup(&root_cred, dst_dir, &ent.name).await {
-                Box::pin(remove_cowfs_subtree(fs, &child.handle)).await?;
-            }
-            let _ = fs.rmdir(&root_cred, dst_dir, &ent.name).await;
-        } else {
-            let _ = fs.unlink(&root_cred, dst_dir, &ent.name).await;
-        }
-    }
-    Ok(())
-}
-
-async fn remove_cowfs_subtree(
-    fs: &CowFs<NativeSqliteHeadStore, NativePackStore>,
-    dir_h: &vfs::Handle,
-) -> Result<(), Errno> {
-    let root_cred = Cred::root();
-    let entries = fs.read_dir(&root_cred, dir_h).await?;
-    for ent in entries {
-        if ent.name == "." || ent.name == ".." {
-            continue;
-        }
-        if ent.file_type == FileType::Dir {
-            if let Ok(child) = fs.lookup(&root_cred, dir_h, &ent.name).await {
-                Box::pin(remove_cowfs_subtree(fs, &child.handle)).await?;
-            }
-            let _ = fs.rmdir(&root_cred, dir_h, &ent.name).await;
-        } else {
-            let _ = fs.unlink(&root_cred, dir_h, &ent.name).await;
-        }
-    }
-    Ok(())
-}
-
-async fn sync_host_dir_into_cowfs(
-    fs: &CowFs<NativeSqliteHeadStore, NativePackStore>,
-    host_dir: &Path,
-) -> Result<(), Errno> {
-    if !host_dir.exists() {
-        return Ok(());
-    }
-    let cpath = CString::new(host_dir.as_os_str().as_bytes()).map_err(|_| Errno::EINVAL)?;
-    let root_fd = unsafe {
-        libc::open(
-            cpath.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if root_fd < 0 {
-        return Err(Errno::EPERM);
-    }
-    let root_fd = HostOwnedFd(root_fd);
-    let mut files_seen = 0usize;
-    let mut bytes_seen = 0u64;
-    let root_h = fs.root();
-    sync_host_fd_into_cowfs(fs, root_fd.0, &root_h, 0, &mut files_seen, &mut bytes_seen).await
 }
 
 // ---------------------------------------------------------------------------
@@ -1128,7 +868,6 @@ async fn sync_host_dir_into_cowfs(
 
 struct FuseDaemonHandle {
     mountpoint: PathBuf,
-    handoff_socket: Option<PathBuf>,
     ctrl_tx: mpsc::UnboundedSender<FuseControlCmd>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -1272,31 +1011,35 @@ impl FuseDaemonHandle {
                     let _ = ready_tx.send(Ok(()));
                     let ff = fence_file.clone();
                     let fsb = fence_state_base.clone();
-                    let session = FuseCowFsSession::new(fs, fence_flag).with_on_fenced(Arc::new(
+                    let session = FuseCowFsSession::new(fs, fence_flag.clone()).with_on_fenced(Arc::new(
                         move || {
                             let mut st = fsb.clone();
                             st.fenced = true;
                             let _ = write_fence_state_file(&ff, &st);
                         },
                     ));
-                    let _ = serve_fuse_fd_with_control(
+                    let served = serve_fuse_fd_with_control(
                         fd,
                         session,
-                        stop_clone,
+                        stop_clone.clone(),
                         ctrl_rx,
                         || open_cowfs(WriterMode::Exclusive),
                     )
                     .await;
-                    let _ = ho_stop_tx.send(true);
-                    if let Some(ref p) = ho_sock_for_thread {
-                        let _ = std::fs::remove_file(p);
+                    if let Err(e) = served {
+                        fence_flag.store(true, Ordering::SeqCst);
+                        let mut st = fence_state_base;
+                        st.fenced = true;
+                        if let Err(fence_error) = write_fence_state_file(&fence_file, &st) {
+                            eprintln!("CSI FUSE channel failed ({e}), persisting fence failed: {fence_error}");
+                        }
                     }
+                    let _ = ho_stop_tx.send(true);
                 });
             })?;
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Self {
                 mountpoint,
-                handoff_socket,
                 ctrl_tx,
                 stop,
                 thread: Some(thread),
@@ -1323,31 +1066,28 @@ impl FuseDaemonHandle {
             .send(FuseControlCmd::Shutdown { reply })
             .is_ok()
         {
-            rx.await.unwrap_or(Ok(()))
+            rx.await.unwrap_or(Err(Errno::EIO))
         } else {
-            Ok(())
+            Err(Errno::EIO)
         };
         self.stop.store(true, Ordering::SeqCst);
-        let _ = unmount_via_fusermount3(&self.mountpoint);
+        let unmount = unmount_via_fusermount3(&self.mountpoint).map_err(|_| Errno::EIO);
         if let Some(th) = self.thread.take() {
-            let _ = th.join();
+            th.join().map_err(|_| Errno::EIO)?;
         }
-        if let Some(ref p) = self.handoff_socket {
-            let _ = std::fs::remove_file(p);
-        }
-        res
+        res.and(unmount)
     }
 
     fn shutdown(&mut self) {
+        if self.thread.is_none() {
+            return;
+        }
         let (reply, _rx) = oneshot::channel();
         let _ = self.ctrl_tx.send(FuseControlCmd::Shutdown { reply });
         self.stop.store(true, Ordering::SeqCst);
         let _ = unmount_via_fusermount3(&self.mountpoint);
         if let Some(th) = self.thread.take() {
             let _ = th.join();
-        }
-        if let Some(ref p) = self.handoff_socket {
-            let _ = std::fs::remove_file(p);
         }
     }
 }
@@ -1388,6 +1128,7 @@ struct StagedVolume {
     keepalive_stop: watch::Sender<bool>,
     keepalive_task: Option<tokio::task::JoinHandle<()>>,
     backend: StagedBackend,
+    _stage_owner: std::fs::File,
 }
 
 impl StagedVolume {
@@ -1406,6 +1147,14 @@ impl StagedVolume {
         }
     }
 
+    async fn close_storage(&mut self) -> Result<(), Errno> {
+        match &mut self.backend {
+            StagedBackend::HostSubvol { actor, .. } => actor.lock().await.close_clean().await,
+            StagedBackend::NbdBlock(nbd) => nbd.shutdown().await,
+            StagedBackend::Fuse(fuse) => fuse.shutdown_checked().await,
+        }
+    }
+
     fn stop_all(&mut self) {
         let _ = self.keepalive_stop.send(true);
         if let Some(t) = self.keepalive_task.take() {
@@ -1416,12 +1165,61 @@ impl StagedVolume {
             StagedBackend::HostSubvol { .. } => {}
             StagedBackend::NbdBlock(nbd) => nbd.shutdown_blocking(),
         }
-        if let Some(ref p) = self.handoff_socket
-            && std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_socket())
-        {
-            let _ = std::fs::remove_file(p);
-        }
     }
+}
+
+fn storage_error(e: Errno) -> CsiError {
+    if e == Errno::ESTALE || e == Errno::EBUSY {
+        CsiError::failed_precondition(format!("{e:?}"))
+    } else {
+        CsiError::internal(format!("storage operation failed: {e:?}"))
+    }
+}
+
+fn sync_mount(path: &Path) -> CsiResult<()> {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::File::open(path).map_err(|e| CsiError::internal(e.to_string()))?;
+    if unsafe { libc::syncfs(file.as_raw_fd()) } != 0 {
+        return Err(CsiError::internal(format!(
+            "sync publication: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(())
+}
+
+fn is_mountpoint(path: &Path) -> CsiResult<bool> {
+    use std::os::fd::AsRawFd;
+    let mount_id = |f: &std::fs::File| -> std::io::Result<u64> {
+        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", f.as_raw_fd()))?;
+        info.lines()
+            .find_map(|line| line.strip_prefix("mnt_id:")?.trim().parse().ok())
+            .ok_or_else(|| std::io::Error::other("mount ID unavailable"))
+    };
+    let path_file = |p: &Path| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+            .open(p)
+    };
+    let target = match path_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        res => res.map_err(|e| CsiError::internal(e.to_string()))?,
+    };
+    let parent = path
+        .parent()
+        .ok_or_else(|| CsiError::invalid_argument("root mount is not a publication"))?;
+    let distinct = || Ok::<_, std::io::Error>(mount_id(&target)? != mount_id(&path_file(parent)?)?);
+    distinct().map_err(|e| CsiError::internal(e.to_string()))
+}
+
+fn same_inode(target: &Path, stage: &Path) -> CsiResult<bool> {
+    let dst = match std::fs::metadata(target) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        other => other.map_err(|e| CsiError::internal(e.to_string()))?,
+    };
+    let src = std::fs::metadata(stage).map_err(|e| CsiError::failed_precondition(e.to_string()))?;
+    Ok((dst.dev(), dst.ino()) == (src.dev(), src.ino()))
 }
 
 /// CSI v1.9 Node plugin generic over `ClusterStore`.
@@ -1429,7 +1227,7 @@ pub struct OsCsiNode<C: ClusterStore + Send + Sync + 'static> {
     store: Arc<C>,
     cfg: CsiNodeConfig,
     staged: Mutex<HashMap<String, StagedVolume>>,
-    published: Mutex<HashMap<PathBuf, PublishedVolumeDescriptor>>,
+    operations: tokio::sync::Mutex<()>,
 }
 
 impl<C: ClusterStore + Send + Sync + 'static> OsCsiNode<C> {
@@ -1443,7 +1241,7 @@ impl<C: ClusterStore + Send + Sync + 'static> OsCsiNode<C> {
             store,
             cfg,
             staged: Mutex::new(HashMap::new()),
-            published: Mutex::new(HashMap::new()),
+            operations: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -1506,20 +1304,9 @@ impl<C: ClusterStore + Send + Sync + 'static> OsCsiNode<C> {
         a.read_file(rel_path.to_string()).await
     }
 
-    /// Sync host directory changes at `staging_target_path` through the live fenced `CowFs` actor.
-    pub async fn sync_staged_host_dir(&self, volume_id: &str) -> Result<(), Errno> {
-        let (actor, dir) = {
-            let guard = self.staged.lock().unwrap();
-            let staged = guard.get(volume_id).ok_or(Errno::ENOENT)?;
-            match &staged.backend {
-                StagedBackend::HostSubvol { actor, .. } => {
-                    (Arc::clone(actor), staged.staging_target_path.clone())
-                }
-                _ => return Err(Errno::EINVAL),
-            }
-        };
-        let a = actor.lock().await;
-        a.sync_from_dir(dir).await
+    /// Host-directory copies cannot represent the live backing filesystem.
+    pub async fn sync_staged_host_dir(&self, _volume_id: &str) -> Result<(), Errno> {
+        Err(Errno::EOPNOTSUPP)
     }
 
     /// Re-verify a staged volume's fencing lease against `ClusterState`; trips local sticky fence
@@ -1643,6 +1430,43 @@ impl<C: ClusterStore + Send + Sync + 'static> OsCsiNode<C> {
         (stop_tx, task)
     }
 
+    fn check_publications(
+        &self,
+        volume: &str,
+        allowed_generation: Option<(u64, u64)>,
+    ) -> CsiResult<()> {
+        let entries = std::fs::read_dir(self.cfg.state_dir.join("published"))
+            .map_err(|e| CsiError::internal(e.to_string()))?;
+        for entry in entries {
+            let path = entry.map_err(|e| CsiError::internal(e.to_string()))?.path();
+            if path.extension().is_some_and(|ext| ext == "json")
+                && read_state::<PublishedVolumeDescriptor>(&path)
+                    .map_err(|e| CsiError::internal(e.to_string()))?
+                    .is_some_and(|d| {
+                        d.volume_id == volume
+                            && Some((d.fence_epoch, d.lease_id)) != allowed_generation
+                    })
+            {
+                return Err(CsiError::failed_precondition(
+                    "volume still has published targets",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn lock_target(&self, target: &Path) -> CsiResult<std::fs::File> {
+        let path = descriptor_path(&self.cfg.state_dir, target).with_extension("lock");
+        let file = open_lock(&path, true)?;
+        file.try_lock().map_err(|e| {
+            CsiError::new(
+                CsiStatusCode::Aborted,
+                format!("target operation in progress: {e}"),
+            )
+        })?;
+        Ok(file)
+    }
+
     fn persist_published_descriptor(&self, desc: &PublishedVolumeDescriptor) -> CsiResult<()> {
         let dir = self.cfg.state_dir.join("published");
         std::fs::create_dir_all(&dir)
@@ -1656,14 +1480,107 @@ impl<C: ClusterStore + Send + Sync + 'static> OsCsiNode<C> {
         Ok(())
     }
 
-    fn remove_published_descriptor(&self, target_path: &Path) {
-        let key = sha256_hex(&target_path.to_string_lossy());
-        let path = self
-            .cfg
-            .state_dir
-            .join("published")
-            .join(format!("{key}.json"));
-        let _ = std::fs::remove_file(path);
+    async fn publication(
+        &self,
+        req: &NodePublishVolumeRequest,
+    ) -> CsiResult<(PublishedVolumeDescriptor, bool)> {
+        if req.volume_id.is_empty() || req.target_path.is_empty() {
+            return Err(CsiError::invalid_argument(
+                "volume_id and target_path are required",
+            ));
+        }
+        let target_path =
+            validate_node_path(&req.target_path, self.cfg.allowed_mount_root.as_deref())?;
+        if !req.staging_target_path.is_empty() {
+            let _ = validate_node_path(
+                &req.staging_target_path,
+                self.cfg.allowed_mount_root.as_deref(),
+            )?;
+        }
+
+        // Authoritatively verify live ClusterState fence before publishing (P2-2).
+        self.check_and_enforce_fence(&req.volume_id)
+            .await
+            .map_err(|e| match e {
+                Errno::ENOENT => CsiError::failed_precondition(format!(
+                    "volume {} is not staged on node {}",
+                    req.volume_id, self.cfg.node_id
+                )),
+                _ => CsiError::failed_precondition("ESTALE: staged volume is fenced"),
+            })?;
+
+        let (desc, staged_readonly) = {
+            let guard = self.staged.lock().unwrap();
+            let sv = guard.get(&req.volume_id).ok_or_else(|| {
+                CsiError::failed_precondition(format!(
+                    "volume {} is not staged on node {}",
+                    req.volume_id, self.cfg.node_id
+                ))
+            })?;
+            if sv.fence_flag.load(Ordering::SeqCst) {
+                return Err(CsiError::failed_precondition(
+                    "ESTALE: staged volume is fenced",
+                ));
+            }
+            if sv.readonly
+                && !req.readonly
+                && req
+                    .volume_capability
+                    .as_ref()
+                    .is_some_and(|c| !c.access_mode.is_read_only())
+            {
+                return Err(CsiError::failed_precondition(
+                    "writable publication requested from a read-only stage",
+                ));
+            }
+            if (!req.staging_target_path.is_empty()
+                && Path::new(&req.staging_target_path) != sv.staging_target_path)
+                || req
+                    .volume_capability
+                    .as_ref()
+                    .is_none_or(|cap| cap.is_block() != (sv.volume_kind == CsiVolumeKind::Block))
+                || req
+                    .publish_context
+                    .get("os.csi/fence_epoch")
+                    .is_some_and(|v| v.parse().ok() != Some(sv.fence_epoch))
+                || req
+                    .publish_context
+                    .get("os.csi/lease_id")
+                    .is_some_and(|v| v.parse().ok() != Some(sv.lease_id))
+            {
+                return Err(CsiError::failed_precondition(
+                    "request does not match staged publication",
+                ));
+            }
+            (
+                PublishedVolumeDescriptor {
+                    volume_id: sv.volume_id.clone(),
+                    volume_kind: sv.volume_kind,
+                    store_dir: sv.store_dir.clone(),
+                    staging_target_path: sv.staging_target_path.clone(),
+                    target_path: target_path.clone(),
+                    readonly: sv.readonly
+                        || req.readonly
+                        || req
+                            .volume_capability
+                            .as_ref()
+                            .is_some_and(|c| c.access_mode.is_read_only()),
+                    fence_epoch: sv.fence_epoch,
+                    lease_id: sv.lease_id,
+                    node_id: self.cfg.node_id.clone(),
+                    block_size: sv.block_size,
+                    capacity_bytes: sv.capacity_bytes,
+                    stage_backend: sv.stage_backend_name(),
+                    nbd_socket: sv.nbd_socket(),
+                    fence_file: Some(sv.fence_file.clone()),
+                    handoff_socket: sv.handoff_socket.clone(),
+                    lock_file: Some(sv.lock_file.clone()),
+                },
+                sv.readonly,
+            )
+        };
+
+        Ok((desc, staged_readonly))
     }
 }
 
@@ -1715,6 +1632,7 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
         req: NodeStageVolumeRequest,
     ) -> BoxFuture<'a, CsiResult<NodeStageVolumeResponse>> {
         Box::pin(async move {
+            let _op = self.operations.lock().await;
             if req.volume_id.is_empty() || req.staging_target_path.is_empty() {
                 return Err(CsiError::invalid_argument(
                     "volume_id and staging_target_path are required",
@@ -1791,15 +1709,6 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(64 * 1024 * 1024);
 
-            // Idempotent re-stage check if already staged with identical lease.
-            if let Some(existing) = self.staged.lock().unwrap().get(&req.volume_id)
-                && existing.staging_target_path == staging_path
-                && existing.lease_id == lease_id
-                && existing.fence_epoch == fence_epoch
-            {
-                return Ok(NodeStageVolumeResponse {});
-            }
-
             let now = (self.cfg.clock)();
             verify_volume_fence(
                 &*self.store,
@@ -1814,10 +1723,28 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
             )
             .await?;
 
-            // P1-6: Stop & drop any previously staged instance BEFORE writing the new fence_file
-            // or binding new sockets/FUSE so `old.stop_all()` never unlinks/unmounts the new stage!
-            if let Some(mut old) = self.staged.lock().unwrap().remove(&req.volume_id) {
+            if let Some(existing) = self.staged.lock().unwrap().get(&req.volume_id)
+                && existing.lease_id == lease_id
+                && existing.fence_epoch == fence_epoch
+            {
+                if existing.staging_target_path != staging_path
+                    || existing.readonly != readonly
+                    || existing.volume_kind != volume_kind
+                    || existing.store_dir != store_dir
+                    || existing.fence_flag.load(Ordering::SeqCst)
+                {
+                    return Err(CsiError::failed_precondition(
+                        "stage path, capability or fence changed",
+                    ));
+                }
+                return Ok(NodeStageVolumeResponse {});
+            }
+            self.check_publications(&req.volume_id, Some((fence_epoch, lease_id)))?;
+            let prior = self.staged.lock().unwrap().remove(&req.volume_id);
+            if let Some(mut old) = prior {
+                let close = old.close_storage().await;
                 old.stop_all();
+                close.map_err(storage_error)?;
             }
 
             std::fs::create_dir_all(&staging_path)
@@ -1835,6 +1762,12 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                 .state_dir
                 .join("locks")
                 .join(format!("{short_hash}.lock"));
+            std::fs::create_dir_all(lock_file.parent().unwrap())
+                .map_err(|e| CsiError::internal(e.to_string()))?;
+            let stage_owner = open_lock(&lock_file.with_extension("stage"), true)?;
+            stage_owner.try_lock().map_err(|e| {
+                CsiError::failed_precondition(format!("another process owns stage: {e}"))
+            })?;
             let fence_state_init = FenceStateFile {
                 volume_id: req.volume_id.clone(),
                 fence_epoch,
@@ -1946,7 +1879,7 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                         ) {
                             Ok(fuse_h) => StagedBackend::Fuse(fuse_h),
                             Err(e) if self.cfg.stage_mode == StageMode::Fuse => {
-                                return Err(CsiError::internal(format!(
+                                return Err(CsiError::failed_precondition(format!(
                                     "FUSE3 stage mount failed: {e}"
                                 )));
                             }
@@ -1963,7 +1896,7 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                                     handoff_socket.clone(),
                                     Arc::clone(&self.cfg.clock),
                                 )?;
-                                let _ = actor.project_to_dir(staging_path.clone()).await;
+
                                 StagedBackend::HostSubvol {
                                     actor: Arc::new(tokio::sync::Mutex::new(actor)),
                                     backend_label: label,
@@ -1983,7 +1916,7 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                             handoff_socket.clone(),
                             Arc::clone(&self.cfg.clock),
                         )?;
-                        let _ = actor.project_to_dir(staging_path.clone()).await;
+
                         StagedBackend::HostSubvol {
                             actor: Arc::new(tokio::sync::Mutex::new(actor)),
                             backend_label: label,
@@ -2019,11 +1952,9 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                 keepalive_stop,
                 keepalive_task: Some(keepalive_task),
                 backend,
+                _stage_owner: stage_owner,
             };
-            let prev = self.staged.lock().unwrap().insert(req.volume_id, sv);
-            if let Some(mut old) = prev {
-                old.stop_all();
-            }
+            self.staged.lock().unwrap().insert(req.volume_id, sv);
             Ok(NodeStageVolumeResponse {})
         })
     }
@@ -2033,6 +1964,7 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
         req: NodeUnstageVolumeRequest,
     ) -> BoxFuture<'a, CsiResult<NodeUnstageVolumeResponse>> {
         Box::pin(async move {
+            let _op = self.operations.lock().await;
             if req.volume_id.is_empty() || req.staging_target_path.is_empty() {
                 return Err(CsiError::invalid_argument(
                     "volume_id and staging_target_path are required",
@@ -2055,51 +1987,30 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                 }
             }
 
+            self.check_publications(&req.volume_id, None)?;
             let removed = self.staged.lock().unwrap().remove(&req.volume_id);
             if let Some(mut sv) = removed {
-                let mut stale_err = sv.fence_flag.load(Ordering::SeqCst);
-                // P1-1: Flush and cleanly shut down each backend BEFORE flipping `sv.fence_flag`
-                // so final non-FUA buffered writes commit cleanly AND genuine `ESTALE` propagates!
-                match &mut sv.backend {
-                    StagedBackend::HostSubvol { actor, .. } => {
-                        let mut a = actor.lock().await;
-                        if !sv.readonly && !stale_err {
-                            if a.sync_from_dir(sv.staging_target_path.clone()).await
-                                == Err(Errno::ESTALE)
-                            {
-                                stale_err = true;
-                            }
-                            if a.flush().await == Err(Errno::ESTALE) {
-                                stale_err = true;
-                            }
+                if !sv.readonly && !sv.fence_flag.load(Ordering::SeqCst) {
+                    let flush = match &sv.backend {
+                        StagedBackend::HostSubvol { actor, .. } => {
+                            actor.lock().await.flush().await.map_err(storage_error)
                         }
-                        if a.close_clean().await == Err(Errno::ESTALE) {
-                            stale_err = true;
+                        StagedBackend::NbdBlock(nbd) => {
+                            nbd.actor().flush().await.map_err(storage_error)
                         }
-                    }
-                    StagedBackend::NbdBlock(nbd) => {
-                        if nbd.is_fenced() {
-                            stale_err = true;
-                            let _ = nbd.shutdown().await;
-                        } else if !sv.readonly && !stale_err {
-                            if nbd.shutdown().await == Err(Errno::ESTALE) {
-                                stale_err = true;
-                            }
-                        } else {
-                            let _ = nbd.shutdown().await;
-                        }
-                    }
-                    StagedBackend::Fuse(fuse) => {
-                        if fuse.shutdown_checked().await == Err(Errno::ESTALE) {
-                            stale_err = true;
-                        }
-                        if sv.fence_flag.load(Ordering::SeqCst) {
-                            stale_err = true;
-                        }
+                        StagedBackend::Fuse(_) => sync_mount(&sv.staging_target_path),
+                    };
+                    if let Err(e) = flush
+                        && !sv.fence_flag.load(Ordering::SeqCst)
+                    {
+                        self.staged.lock().unwrap().insert(req.volume_id, sv);
+                        return Err(e);
                     }
                 }
+                let close = sv.close_storage().await;
+                let stale_err = sv.fence_flag.load(Ordering::SeqCst) || close == Err(Errno::ESTALE);
                 sv.fence_flag.store(true, Ordering::SeqCst);
-                let _ = write_fence_state_file(
+                write_fence_state_file(
                     &sv.fence_file,
                     &FenceStateFile {
                         volume_id: sv.volume_id.clone(),
@@ -2108,9 +2019,9 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                         node_id: self.cfg.node_id.clone(),
                         fenced: true,
                     },
-                );
-                let _ = std::fs::remove_file(&sv.fence_file);
+                )?;
                 sv.stop_all();
+                close.map_err(storage_error)?;
                 if stale_err {
                     return Err(CsiError::failed_precondition(
                         "ESTALE: volume was fenced before unstage completed",
@@ -2126,162 +2037,120 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
         req: NodePublishVolumeRequest,
     ) -> BoxFuture<'a, CsiResult<NodePublishVolumeResponse>> {
         Box::pin(async move {
-            if req.volume_id.is_empty() || req.target_path.is_empty() {
-                return Err(CsiError::invalid_argument(
-                    "volume_id and target_path are required",
+            let _op = self.operations.lock().await;
+            let (desc, staged_readonly) = self.publication(&req).await?;
+            let target_path = desc.target_path.clone();
+            let _target_lock = self.lock_target(&target_path)?;
+            if desc.volume_kind == CsiVolumeKind::Block {
+                return Err(CsiError::failed_precondition(
+                    "kernel block attachment is unavailable",
                 ));
             }
-            let target_path =
-                validate_node_path(&req.target_path, self.cfg.allowed_mount_root.as_deref())?;
-            if !req.staging_target_path.is_empty() {
-                let _ = validate_node_path(
-                    &req.staging_target_path,
-                    self.cfg.allowed_mount_root.as_deref(),
-                )?;
+            if desc.stage_backend != "fuse3" {
+                return Err(CsiError::failed_precondition(
+                    "CSI publication requires a live backing mount",
+                ));
             }
-
-            // Authoritatively verify live ClusterState fence before publishing (P2-2).
-            self.check_and_enforce_fence(&req.volume_id)
-                .await
-                .map_err(|e| match e {
-                    Errno::ENOENT => CsiError::failed_precondition(format!(
-                        "volume {} is not staged on node {}",
-                        req.volume_id, self.cfg.node_id
-                    )),
-                    _ => CsiError::failed_precondition("ESTALE: staged volume is fenced"),
-                })?;
-
-            let (desc, staged_readonly) = {
-                let guard = self.staged.lock().unwrap();
-                let sv = guard.get(&req.volume_id).ok_or_else(|| {
-                    CsiError::failed_precondition(format!(
-                        "volume {} is not staged on node {}",
-                        req.volume_id, self.cfg.node_id
-                    ))
-                })?;
-                if sv.fence_flag.load(Ordering::SeqCst) {
+            let source = CString::new(desc.staging_target_path.as_os_str().as_bytes()).unwrap();
+            let mut fs_info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+            if unsafe { libc::statfs(source.as_ptr(), fs_info.as_mut_ptr()) } != 0
+                || unsafe { fs_info.assume_init() }.f_type as i64 != libc::FUSE_SUPER_MAGIC as i64
+            {
+                return Err(CsiError::failed_precondition(
+                    "live staging FUSE mount unavailable",
+                ));
+            }
+            if target_path == desc.staging_target_path {
+                return Err(CsiError::invalid_argument("target equals staging path"));
+            }
+            if let Some(existing) = read_published_descriptor(&self.cfg.state_dir, &target_path)? {
+                if existing != desc {
                     return Err(CsiError::failed_precondition(
-                        "ESTALE: staged volume is fenced",
+                        "target has another publication",
                     ));
                 }
-                (
-                    PublishedVolumeDescriptor {
-                        volume_id: sv.volume_id.clone(),
-                        volume_kind: sv.volume_kind,
-                        store_dir: sv.store_dir.clone(),
-                        staging_target_path: sv.staging_target_path.clone(),
-                        target_path: target_path.clone(),
-                        readonly: sv.readonly || req.readonly,
-                        fence_epoch: sv.fence_epoch,
-                        lease_id: sv.lease_id,
-                        node_id: self.cfg.node_id.clone(),
-                        block_size: sv.block_size,
-                        capacity_bytes: sv.capacity_bytes,
-                        stage_backend: sv.stage_backend_name(),
-                        nbd_socket: sv.nbd_socket(),
-                        fence_file: Some(sv.fence_file.clone()),
-                        handoff_socket: sv.handoff_socket.clone(),
-                        lock_file: Some(sv.lock_file.clone()),
-                    },
-                    sv.readonly,
-                )
-            };
-
-            match desc.volume_kind {
-                CsiVolumeKind::Cowfs => {
-                    std::fs::create_dir_all(&target_path)
-                        .map_err(|e| CsiError::internal(format!("create target dir: {e}")))?;
-                    if desc.stage_backend == "fuse3" && desc.staging_target_path != target_path {
-                        let c_src =
-                            CString::new(desc.staging_target_path.as_os_str().as_bytes())
-                                .map_err(|_| CsiError::invalid_argument("NUL in staging path"))?;
-                        let c_dst = CString::new(target_path.as_os_str().as_bytes())
-                            .map_err(|_| CsiError::invalid_argument("NUL in target path"))?;
-                        let rc = unsafe {
-                            libc::mount(
-                                c_src.as_ptr(),
-                                c_dst.as_ptr(),
-                                std::ptr::null(),
-                                libc::MS_BIND,
-                                std::ptr::null(),
-                            )
-                        };
-                        if rc != 0 {
-                            let err = std::io::Error::last_os_error();
-                            return Err(CsiError::internal(format!(
-                                "bind-mount FUSE staging {} -> {} failed: {err}",
-                                desc.staging_target_path.display(),
-                                target_path.display()
-                            )));
-                        }
-                        if desc.readonly && !staged_readonly {
-                            let remount_rc = unsafe {
-                                libc::mount(
-                                    c_src.as_ptr(),
-                                    c_dst.as_ptr(),
-                                    std::ptr::null(),
-                                    libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY,
-                                    std::ptr::null(),
-                                )
-                            };
-                            if remount_rc != 0 {
-                                let err = std::io::Error::last_os_error();
-                                let _ = unsafe { libc::umount2(c_dst.as_ptr(), 0) };
-                                return Err(CsiError::internal(format!(
-                                    "RO remount FUSE bind {} failed: {err}",
-                                    target_path.display()
-                                )));
-                            }
-                        }
-                    } else {
-                        // Project staged directory contents into target_path when using HostSubvol.
-                        let actor_opt = {
-                            let guard = self.staged.lock().unwrap();
-                            guard.get(&req.volume_id).and_then(|sv| match &sv.backend {
-                                StagedBackend::HostSubvol { actor, .. } => Some(Arc::clone(actor)),
-                                _ => None,
-                            })
-                        };
-                        if let Some(actor) = actor_opt {
-                            let a = actor.lock().await;
-                            let _ = a.project_to_dir(target_path.clone()).await;
-                        }
-                    }
-                }
-                CsiVolumeKind::Block => {
-                    if let Some(parent) = target_path.parent() {
-                        std::fs::create_dir_all(parent).map_err(|e| {
-                            CsiError::internal(format!("create target parent: {e}"))
-                        })?;
-                    }
-                    // Write a 0600 binding descriptor file at target_path only if it is not a directory.
-                    if !target_path.is_dir() {
-                        let meta_bytes = serde_json::to_vec_pretty(&desc).map_err(|e| {
-                            CsiError::internal(format!("encode block binding: {e}"))
-                        })?;
-                        std::fs::write(&target_path, &meta_bytes).map_err(|e| {
-                            CsiError::internal(format!("write target binding: {e}"))
-                        })?;
-                        let _ = std::fs::set_permissions(
-                            &target_path,
-                            std::fs::Permissions::from_mode(0o600),
-                        );
-                    }
+                if same_inode(&target_path, &desc.staging_target_path)? {
+                    return Ok(NodePublishVolumeResponse {});
                 }
             }
-
-            // Always persist descriptor strictly inside $NODE_STATE/published/.
-            self.persist_published_descriptor(&desc)?;
-            self.published.lock().unwrap().insert(target_path, desc);
+            std::fs::create_dir_all(&target_path).map_err(|e| CsiError::internal(e.to_string()))?;
+            let dst = CString::new(target_path.as_os_str().as_bytes()).unwrap();
+            if is_mountpoint(&target_path)? {
+                return Err(CsiError::failed_precondition("target already has a mount"));
+            }
+            if unsafe {
+                libc::mount(
+                    source.as_ptr(),
+                    dst.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_BIND,
+                    std::ptr::null(),
+                )
+            } != 0
+            {
+                return Err(CsiError::failed_precondition(format!(
+                    "bind live filesystem: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+            let publish = || {
+                if desc.readonly
+                    && !staged_readonly
+                    && unsafe {
+                        libc::mount(
+                            std::ptr::null(),
+                            dst.as_ptr(),
+                            std::ptr::null(),
+                            libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY,
+                            std::ptr::null(),
+                        )
+                    } != 0
+                {
+                    return Err(CsiError::failed_precondition(format!(
+                        "set read-only mount: {}",
+                        std::io::Error::last_os_error()
+                    )));
+                }
+                self.persist_published_descriptor(&desc)
+            };
+            if let Err(e) = publish() {
+                if unsafe { libc::umount(dst.as_ptr()) } != 0 {
+                    return Err(CsiError::internal(format!(
+                        "{e}, rollback unmount: {}",
+                        std::io::Error::last_os_error()
+                    )));
+                }
+                return Err(e);
+            }
             Ok(NodePublishVolumeResponse {})
         })
     }
 
+    fn publish_for_shim<'a>(
+        &'a self,
+        req: NodePublishVolumeRequest,
+    ) -> BoxFuture<'a, CsiResult<()>> {
+        Box::pin(async move {
+            let _op = self.operations.lock().await;
+            let (mut desc, _) = self.publication(&req).await?;
+            let _target_lock = self.lock_target(&desc.target_path)?;
+            desc.stage_backend = "shim".into();
+            if let Some(old) = read_published_descriptor(&self.cfg.state_dir, &desc.target_path)?
+                && old != desc
+            {
+                return Err(CsiError::failed_precondition(
+                    "target has another publication",
+                ));
+            }
+            self.persist_published_descriptor(&desc)
+        })
+    }
     fn node_unpublish_volume<'a>(
         &'a self,
         req: NodeUnpublishVolumeRequest,
     ) -> BoxFuture<'a, CsiResult<NodeUnpublishVolumeResponse>> {
         Box::pin(async move {
+            let _op = self.operations.lock().await;
             if req.volume_id.is_empty() || req.target_path.is_empty() {
                 return Err(CsiError::invalid_argument(
                     "volume_id and target_path are required",
@@ -2289,37 +2158,89 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
             }
             let target_path =
                 validate_node_path(&req.target_path, self.cfg.allowed_mount_root.as_deref())?;
-            let removed = self.published.lock().unwrap().remove(&target_path);
-            if let Some(desc) = removed {
-                if desc.volume_kind == CsiVolumeKind::Cowfs {
-                    if desc.stage_backend == "fuse3" && desc.staging_target_path != target_path {
-                        if let Ok(c_dst) = CString::new(target_path.as_os_str().as_bytes()) {
-                            let _ = unsafe { libc::umount2(c_dst.as_ptr(), 0) };
-                        }
-                    } else if !desc.readonly {
-                        let actor_opt = {
-                            let guard = self.staged.lock().unwrap();
-                            guard.get(&req.volume_id).and_then(|sv| {
-                                if sv.fence_flag.load(Ordering::SeqCst) {
-                                    None
-                                } else if let StagedBackend::HostSubvol { actor, .. } = &sv.backend
-                                {
-                                    Some(Arc::clone(actor))
-                                } else {
-                                    None
+            let _target_lock = self.lock_target(&target_path)?;
+            let Some(desc) = read_published_descriptor(&self.cfg.state_dir, &target_path)? else {
+                return Ok(NodeUnpublishVolumeResponse {});
+            };
+            if desc.volume_id != req.volume_id || desc.node_id != self.cfg.node_id {
+                return Err(CsiError::failed_precondition(
+                    "target belongs to another publication",
+                ));
+            }
+            let fence = publication_fence(&self.cfg.state_dir, &desc)?;
+            let actors = {
+                let staged = self.staged.lock().unwrap();
+                if let Some(sv) = staged.get(&desc.volume_id) {
+                    if sv.fence_epoch != desc.fence_epoch
+                        || sv.lease_id != desc.lease_id
+                        || sv.staging_target_path != desc.staging_target_path
+                    {
+                        return Err(CsiError::failed_precondition("staged generation mismatch"));
+                    }
+                    Some(match &sv.backend {
+                        StagedBackend::HostSubvol { actor, .. } => (Some(actor.clone()), None),
+                        StagedBackend::NbdBlock(nbd) => (None, Some(nbd.actor().clone())),
+                        StagedBackend::Fuse(_) => (None, None),
+                    })
+                } else {
+                    None
+                }
+            };
+            match desc.stage_backend.as_str() {
+                "shim" => {
+                    if !desc.readonly {
+                        let lock = desc
+                            .lock_file
+                            .as_ref()
+                            .ok_or_else(|| CsiError::failed_precondition("missing guest lock"))?;
+                        let guest = open_lock(lock, true)?;
+                        guest.try_lock().map_err(|e| {
+                            CsiError::failed_precondition(format!(
+                                "guest still owns publication: {e}"
+                            ))
+                        })?;
+                        if !fence.fenced {
+                            match actors {
+                                Some((Some(actor), _)) => {
+                                    actor.lock().await.flush().await.map_err(storage_error)?
                                 }
-                            })
-                        };
-                        if let Some(actor) = actor_opt {
-                            let a = actor.lock().await;
-                            let _ = a.sync_from_dir(target_path.clone()).await;
+                                Some((_, Some(actor))) => {
+                                    actor.flush().await.map_err(storage_error)?
+                                }
+                                Some((None, None)) => sync_mount(&desc.staging_target_path)?,
+                                None => {
+                                    return Err(CsiError::failed_precondition(
+                                        "restage the publication generation before writeback",
+                                    ));
+                                }
+                            }
                         }
                     }
-                } else if desc.volume_kind == CsiVolumeKind::Block && target_path.is_file() {
-                    let _ = std::fs::remove_file(&target_path);
+                }
+                "fuse3" if desc.staging_target_path != target_path => {
+                    if same_inode(&target_path, &desc.staging_target_path)? {
+                        if !desc.readonly {
+                            sync_mount(&target_path)?;
+                        }
+                        let dst = CString::new(target_path.as_os_str().as_bytes()).unwrap();
+                        if unsafe { libc::umount(dst.as_ptr()) } != 0 {
+                            return Err(CsiError::internal(format!(
+                                "unmount publication: {}",
+                                std::io::Error::last_os_error()
+                            )));
+                        }
+                    } else if is_mountpoint(&target_path)? {
+                        return Err(CsiError::failed_precondition("target is a different mount"));
+                    }
+                }
+                _ => {
+                    return Err(CsiError::failed_precondition(
+                        "legacy projection requires manual recovery",
+                    ));
                 }
             }
-            self.remove_published_descriptor(&target_path);
+            std::fs::remove_file(descriptor_path(&self.cfg.state_dir, &target_path))
+                .map_err(|e| CsiError::internal(e.to_string()))?;
             Ok(NodeUnpublishVolumeResponse {})
         })
     }

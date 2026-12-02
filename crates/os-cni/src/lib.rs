@@ -6,16 +6,17 @@
 pub mod http;
 pub mod ipam;
 pub mod netns;
+mod range;
 pub mod spec;
 
 use crate::ipam::{
-    ClockFn, IpamAllocRequest, allocate_ipam, check_ipam, release_ipam, system_clock_secs,
+    ClockFn, IpamAllocRequest, allocate_ipam, check_ipam, revoke, system_clock_secs, teardown_lease,
 };
 use crate::netns::{LinuxTunNetnsDriver, NetnsDriver, UserspaceNetnsDriver};
 use crate::spec::{
     CNI_ERR_INTERNAL, CNI_SPEC_VERSION, CniAttachmentDescriptor, CniCommand, CniDns, CniEnv,
     CniError, CniInterface, CniIpConfig, CniNetConfig, CniResult, CniRoute, CniVersionResult,
-    DriverMode, load_cni_attachment, remove_cni_attachment,
+    DriverMode, attachment_lock, load_attachment, remove_attachment,
 };
 use os_cluster_state::{ClusterGrant, ClusterStore};
 use std::sync::Arc;
@@ -69,10 +70,34 @@ impl<C: ClusterStore> OsCniPlugin<C> {
         let driver = Self::driver_for(cfg.driver);
         let now = self.now_secs();
 
+        let _lock = attachment_lock(&cfg.state_dir, &env.container_id).await?;
+        let local = load_attachment(
+            &cfg.state_dir,
+            &cfg.tenant,
+            &cfg.name,
+            &env.container_id,
+            &env.ifname,
+        )?;
+        if let Some(ref d) = local
+            && (d.node_id != cfg.node_id
+                || d.cluster != cfg.cluster
+                || (!env.netns.is_empty() && d.netns != env.netns)
+                || d.driver != driver.driver_name())
+        {
+            return Err(CniError::new(
+                CNI_ERR_INTERNAL,
+                "attachment configuration changed",
+                &env.container_id,
+            ));
+        }
+
         match cmd {
             CniCommand::Version => unreachable!(),
             CniCommand::Add => {
                 let static_ip = cfg.requested_static_ip(env)?;
+                if let Some(existing) = &local {
+                    check_ipam(self.store.as_ref(), &self.grant, existing, now).await?;
+                }
                 let alloc = allocate_ipam(
                     self.store.as_ref(),
                     &self.grant,
@@ -113,18 +138,23 @@ impl<C: ClusterStore> OsCniPlugin<C> {
                     created_at: alloc.allocated_at,
                 };
 
-                if let Err(setup_err) = driver.setup_interface(&cfg.state_dir, &desc) {
-                    // Roll back IPAM lease cleanly on interface setup failure.
-                    let _ = release_ipam(
-                        self.store.as_ref(),
-                        &self.grant,
-                        &cfg.tenant,
-                        &cfg.node_id,
-                        &env.container_id,
-                        Some(&desc),
-                        now,
-                    )
-                    .await;
+                if let Some(ref existing) = local {
+                    if existing.fence_epoch != desc.fence_epoch
+                        || existing.lease_id != desc.lease_id
+                    {
+                        return Err(CniError::new(
+                            CNI_ERR_INTERNAL,
+                            "existing attachment has a different generation",
+                            &desc.container_id,
+                        ));
+                    }
+                    driver.check_interface(&cfg.state_dir, existing)?;
+                } else if let Err(setup_err) = driver.setup_interface(&cfg.state_dir, &desc) {
+                    // A setup that could not roll back retains its generation for DEL.
+                    if setup_err.code != crate::spec::CNI_ERR_TRY_AGAIN_LATER {
+                        revoke(self.store.as_ref(), &self.grant, desc.lease_id, now).await?;
+                        remove_attachment(&cfg.state_dir, &desc)?;
+                    }
                     return Err(setup_err);
                 }
 
@@ -152,7 +182,7 @@ impl<C: ClusterStore> OsCniPlugin<C> {
                 Ok(Some(out))
             }
             CniCommand::Check => {
-                let Some(desc) = load_cni_attachment(&cfg.state_dir, &env.container_id)? else {
+                let Some(desc) = local else {
                     return Err(CniError::new(
                         CNI_ERR_INTERNAL,
                         "CNI attachment not found",
@@ -178,27 +208,33 @@ impl<C: ClusterStore> OsCniPlugin<C> {
                 Ok(None)
             }
             CniCommand::Del => {
-                // Missing local attachment is NEVER an error (survives wiped $stateDir / host loss).
-                let local_hint = load_cni_attachment(&cfg.state_dir, &env.container_id)
-                    .ok()
-                    .flatten();
-                let _ = driver.delete_interface(
-                    &cfg.state_dir,
-                    &env.container_id,
-                    &env.netns,
-                    &env.ifname,
-                );
-                release_ipam(
+                let lease = teardown_lease(
                     self.store.as_ref(),
                     &self.grant,
-                    &cfg.tenant,
-                    &cfg.node_id,
-                    &env.container_id,
-                    local_hint.as_ref(),
+                    &cfg,
+                    env,
+                    local.as_ref(),
                     now,
                 )
                 .await?;
-                let _ = remove_cni_attachment(&cfg.state_dir, &env.container_id);
+                if local.is_some() || lease.is_some() {
+                    let netns = local
+                        .as_ref()
+                        .map(|d| d.netns.as_str())
+                        .unwrap_or(&env.netns);
+                    driver.delete_interface(
+                        &cfg.state_dir,
+                        &env.container_id,
+                        netns,
+                        &env.ifname,
+                    )?;
+                }
+                if let Some(id) = lease {
+                    revoke(self.store.as_ref(), &self.grant, id, now).await?;
+                }
+                if let Some(desc) = &local {
+                    remove_attachment(&cfg.state_dir, desc)?;
+                }
                 Ok(None)
             }
         }

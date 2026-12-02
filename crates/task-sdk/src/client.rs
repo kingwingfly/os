@@ -2,15 +2,15 @@
 //! layered directly over [`os_cluster_state::ClusterStore`].
 use crate::{MapReduceResult, MapReduceSpec, TaskResultView, TaskSpec};
 use abi::Errno;
-use os_cluster_state::{
-    ClusterCall, ClusterError, ClusterReply, NodeMetaRecord, NodeRecord, OutboxRecord, RangeEnd,
-    ResultRecord, WorkloadRecord,
-};
 use os_cluster_state::fencing::{
     build_admit_workload_txn, build_cancel_workload_txn, decode_record, node_meta_key, result_key,
     workload_canceled_key, workload_key,
 };
 use os_cluster_state::{BoxFuture, ClusterGrant, ClusterStore};
+use os_cluster_state::{
+    ClusterCall, ClusterError, ClusterReply, NodeMetaRecord, NodeRecord, OutboxRecord, RangeEnd,
+    ResultRecord, WorkloadRecord,
+};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -242,24 +242,14 @@ impl<S: ClusterStore> TaskSubmitter<S> {
         &self,
     ) -> Result<Vec<(NodeRecord, Option<NodeMetaRecord>)>, ClusterError> {
         let now = self.now_secs();
-        let reply = self
-            .store
-            .rpc(
-                &self.grant,
-                ClusterCall::Range {
-                    key: format!("/t/{}/nodes/", self.grant.tenant),
-                    range_end: RangeEnd::Prefix,
-                    revision: 0,
-                    limit: Some(256),
-                    keys_only: false,
-                    count_only: false,
-                },
-                now,
-            )
-            .await?;
-        let ClusterReply::Range { kvs, .. } = reply else {
-            return Err(ClusterError::new(Errno::EIO));
-        };
+        let (revision, kvs) = crate::range::scan_prefix(
+            &self.store,
+            &self.grant,
+            &format!("/t/{}/nodes/", self.grant.tenant),
+            256,
+            now,
+        )
+        .await?;
         let mut out = Vec::with_capacity(kvs.len());
         for kv in kvs {
             let Ok(node) = decode_record::<NodeRecord>(&kv) else {
@@ -273,19 +263,19 @@ impl<S: ClusterStore> TaskSubmitter<S> {
                     ClusterCall::Range {
                         key: meta_k,
                         range_end: RangeEnd::Exact,
-                        revision: 0,
+                        revision,
                         limit: Some(1),
                         keys_only: false,
                         count_only: false,
                     },
                     now,
                 )
-                .await
+                .await?
             {
-                Ok(ClusterReply::Range { kvs: mkvs, .. }) => {
-                    mkvs.first().and_then(|mkv| decode_record(mkv).ok())
+                ClusterReply::Range { kvs: mkvs, .. } => {
+                    mkvs.first().map(decode_record).transpose()?
                 }
-                _ => None,
+                _ => return Err(ClusterError::new(Errno::EIO)),
             };
             out.push((node, meta));
         }

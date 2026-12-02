@@ -43,8 +43,7 @@ impl ClusterStore for SharedMemStore {
         grant: &'a ClusterGrant,
         call: os_cluster_state::ClusterCall,
         now_secs: u64,
-    ) -> BoxFuture<'a, Result<os_cluster_state::ClusterReply, os_cluster_state::ClusterError>>
-    {
+    ) -> BoxFuture<'a, Result<os_cluster_state::ClusterReply, os_cluster_state::ClusterError>> {
         self.0.rpc(grant, call, now_secs)
     }
 
@@ -113,6 +112,7 @@ impl SandboxRunner for MockRunner {
 
 #[derive(Default)]
 struct MockStager {
+    fail_promotion: std::sync::atomic::AtomicBool,
     promoted: Mutex<Vec<String>>,
     cleaned_staged: Mutex<Vec<String>>,
 }
@@ -151,6 +151,12 @@ impl ArtifactStager for MockStager {
     ) -> BoxFuture<'a, Result<String, os_cluster_state::ClusterError>> {
         let out_ref = staged.output_ref.clone();
         Box::pin(async move {
+            if self
+                .fail_promotion
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(os_cluster_state::ClusterError::new(abi::Errno::EIO));
+            }
             self.promoted.lock().unwrap().push(out_ref.clone());
             Ok(out_ref)
         })
@@ -488,8 +494,7 @@ fn kb01_live_post_execution_self_fence_aborts_before_staging() {
             &'a self,
             _req: &'a SandboxRunRequest,
             _outcome: &'a SandboxRunOutcome,
-        ) -> BoxFuture<'a, Result<Option<StagedArtifact>, os_cluster_state::ClusterError>>
-        {
+        ) -> BoxFuture<'a, Result<Option<StagedArtifact>, os_cluster_state::ClusterError>> {
             self.stage_calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Ok(None) })
         }
@@ -542,4 +547,244 @@ fn kb01_live_post_execution_self_fence_aborts_before_staging() {
         *runner.cleaned.lock().unwrap(),
         vec![("wl-fence-live".to_string(), 1)]
     );
+}
+
+#[derive(Clone)]
+struct LostPublishReply {
+    inner: SharedMemStore,
+    commit: bool,
+}
+
+impl ClusterStore for LostPublishReply {
+    fn rpc<'a>(
+        &'a self,
+        grant: &'a ClusterGrant,
+        call: os_cluster_state::ClusterCall,
+        now: u64,
+    ) -> BoxFuture<'a, Result<os_cluster_state::ClusterReply, os_cluster_state::ClusterError>> {
+        use os_cluster_state::{ClusterCall, ClusterError, TxnOp};
+        Box::pin(async move {
+            let publish = matches!(&call, ClusterCall::Txn { success, .. } if success.iter().any(
+                |op| matches!(op, TxnOp::Put { key, .. } if key.starts_with("/t/u0/results/"))));
+            if publish {
+                if self.commit {
+                    self.inner.rpc(grant, call, now).await?;
+                }
+                return Err(ClusterError::new(abi::Errno::EIO));
+            }
+            self.inner.rpc(grant, call, now).await
+        })
+    }
+    fn poll_watch<'a>(
+        &'a self,
+        grant: &'a ClusterGrant,
+        cursor: &'a mut os_cluster_state::WatchCursor,
+        limit: u32,
+        now: u64,
+    ) -> BoxFuture<'a, Result<os_cluster_state::WatchBatch, os_cluster_state::ClusterError>> {
+        self.inner.poll_watch(grant, cursor, limit, now)
+    }
+}
+
+fn exercise_lost_reply(commit: bool, fail_promotion: bool, referenced: bool) {
+    use os_cluster_state::{ClusterCall, ClusterReply, RangeEnd};
+    let inner = SharedMemStore(Arc::new(MemoryClusterStore::new("test")));
+    let store = LostPublishReply {
+        inner: inner.clone(),
+        commit,
+    };
+    let config = KubeletConfig {
+        node_id: "node-a".into(),
+        instance_id: "i".into(),
+        host_kind: "os-native".into(),
+        labels: BTreeMap::new(),
+        capabilities: vec![],
+        lease_ttl_secs: 60,
+    };
+    let spec: TaskSpec = serde_json::from_value(serde_json::json!({
+        "workload_id":"ambiguous", "image_ref":"oci:tasks/work@sha256:00",
+        "entrypoint":"/usr/bin/work.wasm", "output_repo":"tasks/out"
+    }))
+    .unwrap();
+    let submitter = TaskSubmitter::new(inner.clone(), admin_grant(), Arc::new(|| 100));
+    let runner = MockRunner::default();
+    let stager = MockStager::default();
+    stager
+        .fail_promotion
+        .store(fail_promotion, std::sync::atomic::Ordering::SeqCst);
+    let mut engine =
+        KubeletEngine::new(store.clone(), node_grant("node-a"), config.clone()).unwrap();
+    block_on(engine.register(100, 1000)).unwrap();
+    block_on(submitter.submit_task(&spec)).unwrap();
+    if referenced {
+        let prior = os_cluster_state::ResultRecord {
+            workload_id: "prior".into(),
+            attempt_generation: 1,
+            node_id: "node-a".into(),
+            node_generation: 1,
+            exit_code: 0,
+            output_ref: Some(format!("oci:tasks/out@sha256:{:064x}", 257)),
+            summary: None,
+            published_at: 100,
+        };
+        let value = os_cluster_state::fencing::encode_record(&prior).unwrap();
+        block_on(inner.rpc(
+            &admin_grant(),
+            ClusterCall::Txn {
+                compare: vec![],
+                success: vec![os_cluster_state::TxnOp::Put {
+                    key: "/t/u0/results/prior".into(),
+                    value_b64: value,
+                    lease_id: 0,
+                    prev_kv: false,
+                }],
+                failure: vec![],
+            },
+            100,
+        ))
+        .unwrap();
+    }
+    let result = block_on(engine.poll_and_execute_one(&runner, &stager, 101, 2000));
+    let count = |prefix: &str| match block_on(inner.rpc(
+        &admin_grant(),
+        ClusterCall::Range {
+            key: prefix.into(),
+            range_end: RangeEnd::Prefix,
+            keys_only: true,
+            count_only: false,
+            revision: 0,
+            limit: None,
+        },
+        101,
+    ))
+    .unwrap()
+    {
+        ClusterReply::Range { kvs, .. } => kvs.len(),
+        _ => panic!(),
+    };
+    assert_eq!(runner.cleaned.lock().unwrap().len(), 1);
+    assert_eq!(result.is_ok(), commit && !fail_promotion);
+    assert_eq!(
+        count("/t/u0/results/"),
+        usize::from(commit) + usize::from(referenced)
+    );
+    assert_eq!(
+        stager.cleaned_staged.lock().unwrap().len(),
+        usize::from(!commit && !referenced)
+    );
+    assert_eq!(
+        count("/t/u0/outbox/promotions/"),
+        usize::from(commit && fail_promotion)
+    );
+    drop(engine);
+    if fail_promotion {
+        let mut restarted = KubeletEngine::new(store, node_grant("node-a"), config).unwrap();
+        block_on(restarted.register(102, 3000)).unwrap();
+        assert!(
+            block_on(restarted.poll_and_execute_one(&runner, &stager, 103, 4000))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(count("/t/u0/outbox/promotions/"), 0);
+    }
+    assert_eq!(stager.promoted.lock().unwrap().len(), usize::from(commit));
+}
+
+#[test]
+fn ambiguous_publish_committed_preserves_artifact() {
+    exercise_lost_reply(true, false, false);
+}
+
+#[test]
+fn ambiguous_publish_uncommitted_cleans_only_after_reconciliation() {
+    exercise_lost_reply(false, false, false);
+}
+
+#[test]
+fn durable_pending_promotion_retries_after_restart() {
+    exercise_lost_reply(true, true, false);
+}
+
+#[test]
+fn workload_and_node_scans_reach_past_first_page() {
+    use os_cluster_state::fencing::{encode_record, node_key, workload_key};
+    use os_cluster_state::{ClusterCall, NodeRecord, TxnOp};
+    let store = SharedMemStore(Arc::new(MemoryClusterStore::new("default")));
+    let submitter = TaskSubmitter::new(store.clone(), admin_grant(), Arc::new(|| 100));
+    let mut engine = KubeletEngine::new(
+        store.clone(),
+        node_grant("z"),
+        KubeletConfig {
+            node_id: "z".into(),
+            instance_id: "i".into(),
+            host_kind: "os-native".into(),
+            labels: BTreeMap::new(),
+            capabilities: vec![],
+            lease_ttl_secs: 60,
+        },
+    )
+    .unwrap();
+    block_on(engine.register(99, 0)).unwrap();
+    let mut spec: TaskSpec =
+        serde_json::from_value(serde_json::json!({"workload_id":"a","entrypoint":"/z.wasm",
+        "image_ref":"oci:tasks/work@sha256:00","output_repo":"tasks/out", "required_node":"other"}))
+        .unwrap();
+    for i in 0..257 {
+        let id = format!("a-{i:03}");
+        spec.workload_id = id.clone();
+        let node = NodeRecord {
+            node_id: id.clone(),
+            node_generation: 1,
+            instance_id: "i".into(),
+            lease_id: 1,
+            status: "ready".into(),
+            heartbeat_at: 100,
+        };
+        let rows = [
+            (node_key("u0", &id).unwrap(), encode_record(&node).unwrap()),
+            (
+                workload_key("u0", &id).unwrap(),
+                encode_record(&spec.to_workload_record(100).unwrap()).unwrap(),
+            ),
+        ];
+        block_on(
+            store.rpc(
+                &admin_grant(),
+                ClusterCall::Txn {
+                    compare: vec![],
+                    failure: vec![],
+                    success: rows
+                        .into_iter()
+                        .map(|(key, value_b64)| TxnOp::Put {
+                            key,
+                            value_b64,
+                            lease_id: 0,
+                            prev_kv: false,
+                        })
+                        .collect(),
+                },
+                100,
+            ),
+        )
+        .unwrap();
+    }
+    spec.workload_id = "z-eligible".into();
+    spec.required_node = None;
+    block_on(submitter.submit_task(&spec)).unwrap();
+    let nodes = block_on(submitter.list_nodes()).unwrap();
+    assert_eq!(nodes.len(), 258);
+    assert_eq!(nodes.last().unwrap().0.node_id, "z");
+    assert_eq!(
+        block_on(engine.try_claim_next(101, 1000))
+            .unwrap()
+            .unwrap()
+            .spec
+            .workload_id,
+        "z-eligible"
+    );
+}
+
+#[test]
+fn uncommitted_shared_artifact_is_retained() {
+    exercise_lost_reply(false, false, true);
 }

@@ -1,9 +1,8 @@
 //! OV-03: CNI Spec v1.0.0 conformance tests for `os-cni` (library + compiled CLI binary).
 
 use abi::auth_v2::RemoteScope;
-use os_cluster_state::{ClusterCall, ClusterReply, ClusterRpcRequest, RangeEnd};
-use os_net_policy::overlay::{overlay_endpoint_key, overlay_ipam_v4_key};
 use os_cluster_state::memory::MemoryClusterStore;
+use os_cluster_state::{ClusterCall, ClusterReply, ClusterRpcRequest, RangeEnd};
 use os_cluster_state::{ClusterGrant, ClusterStore};
 use os_cni::OsCniPlugin;
 use os_cni::spec::{
@@ -11,6 +10,7 @@ use os_cni::spec::{
     CNI_ERR_TRY_AGAIN_LATER, CNI_SPEC_VERSION, CniEnv, CniError, CniResult, CniVersionResult,
     load_cni_attachment,
 };
+use os_net_policy::overlay::{overlay_endpoint_key, overlay_ipam_v4_key};
 use std::io::Write;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
@@ -59,20 +59,10 @@ fn cni_env(cmd: &str, cid: &str, ifname: &str, netns: &str) -> CniEnv {
 }
 
 #[tokio::test]
-async fn ov03_version_validation_and_hygiene() {
+async fn ov03_config_validation_and_hygiene() {
     let dir = unique_temp_dir("hygiene");
     let store = Arc::new(MemoryClusterStore::new("default"));
     let plugin = OsCniPlugin::new(store, node_grant("u1000", "node-a"));
-
-    // VERSION
-    let ver_json = plugin
-        .execute(&cni_env("VERSION", "", "", ""), b"")
-        .await
-        .expect("VERSION succeeds")
-        .expect("VERSION prints JSON");
-    let ver: CniVersionResult = serde_json::from_str(&ver_json).unwrap();
-    assert_eq!(ver.cni_version, CNI_SPEC_VERSION);
-    assert_eq!(ver.supported_versions, vec!["1.0.0".to_string()]);
 
     // Incompatible cniVersion -> code 1
     let bad_ver = br#"{"cniVersion":"0.4.0","name":"default","type":"os-cni"}"#;
@@ -221,14 +211,14 @@ async fn ov03_ipam_add_check_del_exhaustion_and_host_loss_cas() {
     // 3. Normal DEL + idempotent double-DEL on pod-5.
     assert!(
         plugin
-            .execute(&cni_env("DEL", "pod-5", "eth0", "/run/netns/pod5"), &cfg)
+            .execute(&cni_env("DEL", "pod-5", "eth0", "/run/netns/pod-5"), &cfg)
             .await
             .is_ok()
     );
     assert!(load_cni_attachment(&dir, "pod-5").unwrap().is_none());
     assert!(
         plugin
-            .execute(&cni_env("DEL", "pod-5", "eth0", "/run/netns/pod5"), &cfg)
+            .execute(&cni_env("DEL", "pod-5", "eth0", "/run/netns/pod-5"), &cfg)
             .await
             .is_ok()
     );
@@ -445,7 +435,8 @@ async fn ov03_cli_binary_over_http_cluster_rpc() {
     let ver_out = run_cli("VERSION", "", "", "", b"");
     assert!(ver_out.status.success());
     let ver: CniVersionResult = serde_json::from_slice(&ver_out.stdout).unwrap();
-    assert_eq!(ver.cni_version, "1.0.0");
+    assert_eq!(ver.cni_version, CNI_SPEC_VERSION);
+    assert_eq!(ver.supported_versions, [CNI_SPEC_VERSION]);
 
     // ADD -> CHECK -> DEL -> DEL via CLI binary
     let cfg = format!(
@@ -529,4 +520,270 @@ async fn ov03_cli_binary_over_http_cluster_rpc() {
 
     srv.abort();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn interfaces_and_networks_have_independent_attachments() {
+    use os_cni::spec::load_attachment;
+    let dir = unique_temp_dir("tuples");
+    let store = Arc::new(MemoryClusterStore::new("default"));
+    let plugin = OsCniPlugin::new(store, node_grant("u1000", "node-a"));
+    let config = |network: &str| {
+        let mut v: serde_json::Value = serde_json::from_slice(&base_config_json(&dir, "")).unwrap();
+        v["name"] = network.into();
+        serde_json::to_vec(&v).unwrap()
+    };
+    let mut leases = std::collections::HashSet::new();
+    for (net, iface) in [("default", "eth0"), ("default", "eth1"), ("other", "eth1")] {
+        let env = cni_env("ADD", "pod", iface, "/run/netns/p");
+        let first = plugin.execute(&env, &config(net)).await.unwrap();
+        assert_eq!(first, plugin.execute(&env, &config(net)).await.unwrap());
+        let desc = load_attachment(&dir, "u1000", net, "pod", iface)
+            .unwrap()
+            .unwrap();
+        assert!(leases.insert(desc.lease_id));
+    }
+    let del = cni_env("DEL", "pod", "eth1", "");
+    plugin.execute(&del, &config("default")).await.unwrap();
+    plugin.execute(&del, &config("default")).await.unwrap();
+    for (net, iface) in [("default", "eth0"), ("other", "eth1")] {
+        plugin
+            .execute(
+                &cni_env("CHECK", "pod", iface, "/run/netns/p"),
+                &config(net),
+            )
+            .await
+            .unwrap();
+    }
+    plugin
+        .execute(&cni_env("DEL", "pod", "eth0", ""), &config("default"))
+        .await
+        .unwrap();
+    assert_eq!(
+        load_cni_attachment(&dir, "pod").unwrap().unwrap().network,
+        "other"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_teardown_error_retains_lease_and_absent_namespace_allows_retry() {
+    use os_cni::spec::{load_attachment, save_cni_attachment};
+    let dir = unique_temp_dir("del-retry");
+    let netns = dir.join("namespace");
+    std::fs::write(&netns, b"not a network namespace").unwrap();
+    let store = Arc::new(MemoryClusterStore::new("default"));
+    let plugin = OsCniPlugin::new(store.clone(), node_grant("u1000", "node-a"));
+    let cfg = base_config_json(&dir, "");
+    let env = cni_env("ADD", "pod", "eth0", netns.to_str().unwrap());
+    plugin.execute(&env, &cfg).await.unwrap();
+    let mut d = load_attachment(&dir, "u1000", "default", "pod", "eth0")
+        .unwrap()
+        .unwrap();
+    d.driver = "linux-tun".into();
+    save_cni_attachment(&dir, &d).unwrap();
+    let linux = String::from_utf8(cfg)
+        .unwrap()
+        .replace("userspace", "linux");
+    let del = cni_env("DEL", "pod", "eth0", "");
+    assert!(plugin.execute(&del, linux.as_bytes()).await.is_err());
+    let grant = node_grant("u1000", "node-a");
+    assert!(
+        store
+            .rpc(
+                &grant,
+                ClusterCall::LeaseTimeToLive {
+                    lease_id: d.lease_id,
+                    keys: false
+                },
+                0
+            )
+            .await
+            .is_ok()
+    );
+    std::fs::remove_file(&netns).unwrap();
+    plugin.execute(&del, linux.as_bytes()).await.unwrap();
+    assert!(
+        load_attachment(&dir, "u1000", "default", "pod", "eth0")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .rpc(
+                &grant,
+                ClusterCall::LeaseTimeToLive {
+                    lease_id: d.lease_id,
+                    keys: false
+                },
+                0
+            )
+            .await
+            .is_err()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn ipam_detects_addresses_beyond_first_range_page() {
+    use os_cluster_state::TxnOp;
+    let dir = unique_temp_dir("ipam-pages");
+    let grant = node_grant("u1000", "node-a");
+    let store = Arc::new(MemoryClusterStore::new("default"));
+    let plugin = OsCniPlugin::new(store.clone(), grant.clone());
+    for n in 2..302 {
+        let ip = Ipv4Addr::from(u32::from(Ipv4Addr::new(10, 65, 0, 0)) + n);
+        store
+            .rpc(
+                &grant,
+                ClusterCall::Txn {
+                    compare: vec![],
+                    failure: vec![],
+                    success: vec![TxnOp::Put {
+                        key: overlay_ipam_v4_key("u1000", ip),
+                        value_b64: String::new(),
+                        lease_id: 0,
+                        prev_kv: false,
+                    }],
+                },
+                1,
+            )
+            .await
+            .unwrap();
+    }
+    let cfg = base_config_json(&dir, r#""cidr":"10.65.0.0/22""#);
+    let res = plugin
+        .execute(&cni_env("ADD", "pod", "eth0", "/ns/p"), &cfg)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<CniResult>(&res).unwrap().ips[0].address,
+        "10.65.1.46/22"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn auto_setup_failure_never_becomes_a_userspace_attachment() {
+    let dir = unique_temp_dir("auto");
+    let grant = node_grant("u1000", "node-a");
+    let store = Arc::new(MemoryClusterStore::new("default"));
+    let plugin = OsCniPlugin::new(store.clone(), grant.clone());
+    let cfg = String::from_utf8(base_config_json(&dir, ""))
+        .unwrap()
+        .replace("userspace", "auto");
+    assert!(
+        plugin
+            .execute(
+                &cni_env("ADD", "pod", "eth0", dir.join("absent").to_str().unwrap()),
+                cfg.as_bytes()
+            )
+            .await
+            .is_err()
+    );
+    assert!(load_cni_attachment(&dir, "pod").unwrap().is_none());
+    let reply = store
+        .rpc(
+            &grant,
+            ClusterCall::Range {
+                key: overlay_endpoint_key("u1000", "pod"),
+                range_end: RangeEnd::Exact,
+                revision: 0,
+                keys_only: true,
+                count_only: false,
+                limit: None,
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(reply,ClusterReply::Range{kvs,..} if kvs.is_empty()));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn legacy_container_key_is_moved_with_its_lease_and_stale_del_cannot_release_it() {
+    use os_cluster_state::TxnOp;
+    use os_cni::spec::{load_attachment, save_cni_attachment};
+    let dir = unique_temp_dir("legacy");
+    let grant = node_grant("u1000", "node-a");
+    let store = Arc::new(MemoryClusterStore::new("default"));
+    let plugin = OsCniPlugin::new(store.clone(), grant.clone());
+    let cfg = base_config_json(&dir, "");
+    let env = cni_env("ADD", "pod", "eth1", "/ns/p");
+    plugin.execute(&env, &cfg).await.unwrap();
+    let mut desc = load_attachment(&dir, "u1000", "default", "pod", "eth1")
+        .unwrap()
+        .unwrap();
+    for prefix in ["endpoints", "node-endpoints/node-a"] {
+        let old = format!("/t/u1000/overlay/{prefix}/pod");
+        let new = format!("{old}/eth1");
+        let ClusterReply::Range { kvs, .. } = store
+            .rpc(
+                &grant,
+                ClusterCall::Range {
+                    key: new.clone(),
+                    range_end: RangeEnd::Exact,
+                    keys_only: false,
+                    count_only: false,
+                    revision: 0,
+                    limit: None,
+                },
+                0,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        store
+            .rpc(
+                &grant,
+                ClusterCall::Txn {
+                    compare: vec![],
+                    failure: vec![],
+                    success: vec![
+                        TxnOp::Put {
+                            key: old,
+                            value_b64: kvs[0].value_b64.clone(),
+                            lease_id: desc.lease_id,
+                            prev_kv: false,
+                        },
+                        TxnOp::DeleteRange {
+                            key: new,
+                            range_end: RangeEnd::Exact,
+                            prev_kv: false,
+                        },
+                    ],
+                },
+                0,
+            )
+            .await
+            .unwrap();
+    }
+    plugin.execute(&env, &cfg).await.unwrap();
+    let epoch = desc.fence_epoch;
+    desc.fence_epoch += 1;
+    save_cni_attachment(&dir, &desc).unwrap();
+    let del = cni_env("DEL", "pod", "eth1", "");
+    assert!(plugin.execute(&del, &cfg).await.is_err());
+    assert!(
+        store
+            .rpc(
+                &grant,
+                ClusterCall::LeaseTimeToLive {
+                    lease_id: desc.lease_id,
+                    keys: false
+                },
+                0
+            )
+            .await
+            .is_ok()
+    );
+    desc.fence_epoch = epoch;
+    save_cni_attachment(&dir, &desc).unwrap();
+    plugin.execute(&del, &cfg).await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
 }

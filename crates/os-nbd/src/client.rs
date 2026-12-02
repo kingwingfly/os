@@ -72,7 +72,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NbdClient<S> {
                 "server does not advertise NBD_FLAG_FIXED_NEWSTYLE".into(),
             ));
         }
-        let cflags = NBD_FLAG_C_FIXED_NEWSTYLE | NBD_FLAG_C_NO_ZEROES;
+        let cflags = NBD_FLAG_C_FIXED_NEWSTYLE
+            | if hflags & crate::NBD_FLAG_NO_ZEROES != 0 {
+                NBD_FLAG_C_NO_ZEROES
+            } else {
+                0
+            };
         stream.write_all(&cflags.to_be_bytes()).await?;
         stream.flush().await?;
         Ok(Self {
@@ -82,6 +87,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NbdClient<S> {
         })
     }
 
+    async fn option_reply(
+        &mut self,
+        expected: u32,
+    ) -> Result<crate::proto::OptionReply, NbdClientError> {
+        let reply = read_option_reply(&mut self.stream).await?;
+        if reply.option != expected {
+            return Err(NbdClientError::Protocol("mismatched reply option".into()));
+        }
+        Ok(reply)
+    }
+
+    fn check_length(len: u32) -> Result<(), NbdClientError> {
+        if len > crate::MAX_NBD_IO_BYTES {
+            return Err(NbdClientError::Protocol("I/O exceeds size limit".into()));
+        }
+        Ok(())
+    }
+
     pub async fn list_exports(&mut self) -> Result<Vec<String>, NbdClientError> {
         if self.in_transmission {
             return Err(NbdClientError::Protocol("already in transmission".into()));
@@ -89,7 +112,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NbdClient<S> {
         write_client_option(&mut self.stream, NBD_OPT_LIST, &[]).await?;
         let mut names = Vec::new();
         for _ in 0..crate::proto::MAX_HANDSHAKE_OPTIONS {
-            let rep = read_option_reply(&mut self.stream).await?;
+            let rep = self.option_reply(NBD_OPT_LIST).await?;
             match rep.reply_type {
                 NBD_REP_SERVER => {
                     if rep.data.len() < 4 {
@@ -146,7 +169,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NbdClient<S> {
         };
         let mut saw_export = false;
         for _ in 0..crate::proto::MAX_HANDSHAKE_OPTIONS {
-            let rep = read_option_reply(&mut self.stream).await?;
+            let rep = self.option_reply(opt).await?;
             match rep.reply_type {
                 NBD_REP_INFO => {
                     if rep.data.len() < 2 {
@@ -212,7 +235,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NbdClient<S> {
 
     pub async fn abort(mut self) -> Result<(), NbdClientError> {
         write_client_option(&mut self.stream, NBD_OPT_ABORT, &[]).await?;
-        let rep = read_option_reply(&mut self.stream).await?;
+        let rep = self.option_reply(NBD_OPT_ABORT).await?;
         if rep.reply_type != NBD_REP_ACK {
             return Err(NbdClientError::OptionError(rep.reply_type));
         }
@@ -226,6 +249,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NbdClient<S> {
     }
 
     pub async fn read(&mut self, offset: u64, len: u32) -> Result<Vec<u8>, NbdClientError> {
+        Self::check_length(len)?;
         let handle = self.alloc_handle();
         write_request(
             &mut self.stream,
@@ -261,6 +285,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NbdClient<S> {
     ) -> Result<(), NbdClientError> {
         let len = u32::try_from(data.len())
             .map_err(|_| NbdClientError::Protocol("write length overflow".into()))?;
+        Self::check_length(len)?;
         let handle = self.alloc_handle();
         write_request(
             &mut self.stream,
@@ -312,6 +337,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NbdClient<S> {
     }
 
     pub async fn trim(&mut self, offset: u64, len: u32, fua: bool) -> Result<(), NbdClientError> {
+        Self::check_length(len)?;
         let handle = self.alloc_handle();
         write_request(
             &mut self.stream,
@@ -341,6 +367,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NbdClient<S> {
         len: u32,
         fua: bool,
     ) -> Result<(), NbdClientError> {
+        Self::check_length(len)?;
         let handle = self.alloc_handle();
         write_request(
             &mut self.stream,
@@ -407,5 +434,37 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NbdClient<S> {
             return Err(NbdClientError::Protocol("mismatched reply handle".into()));
         }
         Ok(rep.error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn uses_advertised_flags_and_checks_option_and_length() {
+        let (mut server, client) = tokio::io::duplex(4096);
+        let peer = async {
+            crate::proto::write_newstyle_greeting(&mut server, NBD_FLAG_FIXED_NEWSTYLE)
+                .await
+                .unwrap();
+            assert_eq!(server.read_u32().await.unwrap(), NBD_FLAG_C_FIXED_NEWSTYLE);
+            assert_eq!(
+                crate::proto::read_client_option(&mut server).await.unwrap(),
+                (NBD_OPT_LIST, 0)
+            );
+            crate::proto::write_option_reply(&mut server, NBD_OPT_ABORT, NBD_REP_ACK, &[])
+                .await
+                .unwrap();
+        };
+        let caller = async {
+            let mut c = NbdClient::from_stream(client).await.unwrap();
+            assert!(c.read(0, u32::MAX).await.is_err());
+            assert!(matches!(
+                c.list_exports().await,
+                Err(NbdClientError::Protocol(_))
+            ));
+        };
+        tokio::join!(peer, caller);
     }
 }

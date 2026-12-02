@@ -631,6 +631,18 @@ pub trait CsiNode: Send + Sync {
         req: NodePublishVolumeRequest,
     ) -> BoxFuture<'a, CsiResult<NodePublishVolumeResponse>>;
 
+    /// Private node-socket extension for native guests that attach the backing volume.
+    fn publish_for_shim<'a>(
+        &'a self,
+        _req: NodePublishVolumeRequest,
+    ) -> BoxFuture<'a, CsiResult<()>> {
+        Box::pin(async {
+            Err(CsiError::unimplemented(
+                "native guest publication unavailable",
+            ))
+        })
+    }
+
     fn node_unpublish_volume<'a>(
         &'a self,
         req: NodeUnpublishVolumeRequest,

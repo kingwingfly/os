@@ -1,7 +1,7 @@
 //! CSI v1.9 Identity + Controller plugin (`OsCsiController<C: ClusterStore>`).
 
 use crate::fencing::{
-    CsiSnapshotRecord, CsiVolumeKind, CsiVolumeRecord, VolumeAttachmentRecord,
+    CsiSnapshotRecord, CsiVolumeKind, CsiVolumeRecord, VolumeAttachmentRecord, VolumeState,
     acquire_volume_publish_lease, csi_attachment_key, csi_fence_key, csi_ro_attachments_prefix,
     csi_snapshot_key, csi_snapshot_name_key, csi_snapshots_prefix, csi_volume_key,
     csi_volume_name_key, csi_volumes_prefix, get_exact_kv, list_prefix_kvs, map_cluster_err,
@@ -10,18 +10,17 @@ use crate::fencing::{
 use crate::spec::*;
 use crate::{CSI_DRIVER_NAME, CSI_DRIVER_VERSION};
 use abi::Errno;
-use os_cluster_state::{
-    ClusterCall, ClusterReply, Compare, CompareOp, CompareTarget, RangeEnd, TxnOp,
-};
 use abi::fs::Timespec;
 use cowtree::{ForkRequest, HeadStore, VolumeId};
 use os_cluster_state::fencing::{decode_record, encode_record};
+use os_cluster_state::{
+    ClusterCall, ClusterReply, Compare, CompareOp, CompareTarget, RangeEnd, TxnOp,
+};
 use os_cluster_state::{ClusterGrant, ClusterStore};
 use os_cowfs::native_sqlite::{NativePackStore, NativeSqliteHeadStore};
 use os_cowfs::{CowFs, RawBlockVolume};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -87,6 +86,162 @@ impl<C: ClusterStore + Send + Sync + 'static> OsCsiController<C> {
         Timespec {
             sec: self.now_secs(),
             nsec: 0,
+        }
+    }
+
+    async fn catalog_txn(&self, compare: Vec<Compare>, success: Vec<TxnOp>) -> CsiResult<u64> {
+        match self
+            .store
+            .rpc(
+                &self.cfg.grant,
+                ClusterCall::Txn {
+                    compare,
+                    success,
+                    failure: vec![],
+                },
+                self.now_secs(),
+            )
+            .await
+            .map_err(map_cluster_err)?
+        {
+            ClusterReply::Txn {
+                succeeded: true,
+                revision,
+                ..
+            } => Ok(revision),
+            ClusterReply::Txn {
+                succeeded: false, ..
+            } => Err(CsiError::new(
+                CsiStatusCode::Aborted,
+                "catalog changed concurrently",
+            )),
+            _ => Err(CsiError::internal("unexpected catalog transaction reply")),
+        }
+    }
+
+    async fn backing_lock(&self, volume: &str) -> CsiResult<std::fs::File> {
+        let dir = self.cfg.store_dir.join("csi-locks");
+        let name = sha256_hex(volume);
+        tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(&dir)?;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(dir.join(name))?;
+            file.lock()?;
+            Ok::<_, std::io::Error>(file)
+        })
+        .await
+        .map_err(|e| CsiError::internal(e.to_string()))?
+        .map_err(|e| CsiError::internal(format!("lock backing volume: {e}")))
+    }
+
+    async fn catalog_page<T: serde::de::DeserializeOwned>(
+        &self,
+        prefix: String,
+        filter: &str,
+        token: &str,
+        max: i32,
+        include: impl Fn(&T) -> bool,
+    ) -> CsiResult<(Vec<T>, String, u64)> {
+        if max < 0 {
+            return Err(CsiError::invalid_argument("negative max_entries"));
+        }
+        let invalid = || CsiError::new(CsiStatusCode::Aborted, "invalid starting_token");
+        let (mut revision, mut last) = if token.is_empty() {
+            (0, None)
+        } else {
+            if token.len() > 4096 {
+                return Err(invalid());
+            }
+            let bytes = os_cluster_state::decode_value_b64(token).map_err(|_| invalid())?;
+            let (rev, key, query): (u64, String, String) =
+                serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+            if rev == 0
+                || !key.starts_with(&prefix)
+                || !os_cluster_state::valid_cluster_key(&key)
+                || query != filter
+            {
+                return Err(invalid());
+            }
+            let reply = self
+                .store
+                .rpc(
+                    &self.cfg.grant,
+                    ClusterCall::Range {
+                        key: key.clone(),
+                        range_end: RangeEnd::Exact,
+                        revision: rev,
+                        limit: Some(1),
+                        keys_only: false,
+                        count_only: false,
+                    },
+                    self.now_secs(),
+                )
+                .await
+                .map_err(|_| invalid())?;
+            let ClusterReply::Range {
+                kvs,
+                revision: head,
+                ..
+            } = reply
+            else {
+                return Err(invalid());
+            };
+            let [row] = kvs.as_slice() else {
+                return Err(invalid());
+            };
+            if rev > head
+                || key[prefix.len()..].contains('/')
+                || !include(&decode_record::<T>(row).map_err(|_| invalid())?)
+            {
+                return Err(invalid());
+            }
+            (rev, Some(key))
+        };
+        let mut rows = Vec::new();
+        let mut emitted = String::new();
+        let page_size = if max > 0 {
+            (max as u32).saturating_add(1).min(256)
+        } else {
+            256
+        };
+        loop {
+            let (pinned, page, more) = crate::range::scan_page(
+                &*self.store,
+                &self.cfg.grant,
+                &prefix,
+                last.as_deref(),
+                revision,
+                page_size,
+                self.now_secs(),
+            )
+            .await
+            .map_err(map_cluster_err)?;
+            revision = pinned;
+            for kv in page {
+                let record = decode_record::<T>(&kv).map_err(map_cluster_err)?;
+                last = Some(kv.key.clone());
+                if !include(&record) {
+                    continue;
+                }
+                if max > 0 && rows.len() == max as usize {
+                    let bytes =
+                        serde_json::to_vec(&(revision, emitted, filter)).map_err(|_| invalid())?;
+                    return Ok((
+                        rows,
+                        os_cluster_state::encode_value_b64(&bytes).map_err(map_cluster_err)?,
+                        revision,
+                    ));
+                }
+                emitted = kv.key;
+                rows.push(record);
+            }
+            if !more {
+                return Ok((rows, String::new(), revision));
+            }
         }
     }
 
@@ -176,6 +331,51 @@ impl<C: ClusterStore + Send + Sync + 'static> OsCsiController<C> {
         }
         Ok(detected_kind.unwrap_or(CsiVolumeKind::Cowfs))
     }
+}
+
+fn normalized_spec(req: &CreateVolumeRequest) -> String {
+    let mut capabilities: Vec<_> = req
+        .volume_capabilities
+        .iter()
+        .map(|cap| {
+            let mut flags = match &cap.access_type {
+                AccessType::Mount { mount_flags, .. } => mount_flags.clone(),
+                AccessType::Block => Vec::new(),
+            };
+            flags.sort();
+            flags.dedup();
+            (cap.access_mode.as_u32(), flags)
+        })
+        .collect();
+    capabilities.sort();
+    capabilities.dedup();
+    let mut parameters = req.parameters.clone();
+    parameters.remove("volume_kind");
+    parameters.remove("block_size");
+    sha256_hex(&serde_json::to_string(&(capabilities, parameters)).expect("string map"))
+}
+
+fn absent(key: &str) -> Compare {
+    Compare {
+        key: key.into(),
+        op: CompareOp::Equal,
+        target: CompareTarget::Version(0),
+    }
+}
+fn at_revision(key: &str, rev: u64) -> Compare {
+    Compare {
+        key: key.into(),
+        op: CompareOp::Equal,
+        target: CompareTarget::ModRevision(rev),
+    }
+}
+fn put(key: &str, record: &impl serde::Serialize) -> CsiResult<TxnOp> {
+    Ok(TxnOp::Put {
+        key: key.into(),
+        value_b64: encode_record(record).map_err(map_cluster_err)?,
+        lease_id: 0,
+        prev_kv: false,
+    })
 }
 
 async fn run_local_storage<T, F>(store_dir: PathBuf, f: F) -> CsiResult<T>
@@ -316,242 +516,234 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
                 .transpose()?
                 .unwrap_or(DEFAULT_VOLUME_CAPACITY_BYTES);
 
-            let bs64 = u64::from(block_size);
-            let capacity_bytes = req_bytes.max(bs64).div_ceil(bs64).saturating_mul(bs64);
-
+            let required = req
+                .capacity_range
+                .as_ref()
+                .map_or(0, |r| r.required_bytes as u64);
+            let limit = req
+                .capacity_range
+                .as_ref()
+                .map_or(0, |r| r.limit_bytes as u64);
+            let fits = |size: u64| {
+                size >= required && size <= i64::MAX as u64 && (limit == 0 || size <= limit)
+            };
             let now = self.now_secs();
             let now_ts = self.now_timespec();
+            let tenant = &self.cfg.tenant;
             let name_hash = sha256_hex(&req.name);
-            let name_key = csi_volume_name_key(&self.cfg.tenant, &name_hash)?;
-
-            // Idempotency check by volume name.
-            if let Some(existing_name_kv) =
-                get_exact_kv(&*self.store, &self.cfg.grant, name_key.clone(), now).await?
-            {
-                let existing_id: String =
-                    decode_record(&existing_name_kv).map_err(map_cluster_err)?;
-                let vol_key = csi_volume_key(&self.cfg.tenant, &existing_id)?;
-                if let Some(vol_kv) =
-                    get_exact_kv(&*self.store, &self.cfg.grant, vol_key, now).await?
+            let name_key = csi_volume_name_key(tenant, &name_hash)?;
+            let spec_hash = normalized_spec(&req);
+            let existing_id = get_exact_kv(&*self.store, &self.cfg.grant, name_key.clone(), now)
+                .await?
+                .map(|kv| decode_record::<String>(&kv))
+                .transpose()
+                .map_err(map_cluster_err)?;
+            let volume_id = existing_id.clone().unwrap_or_else(|| {
+                format!(
+                    "vol-{}",
+                    &sha256_hex(&format!("{tenant}/{}", req.name))[..32]
+                )
+            });
+            let vol_key = csi_volume_key(tenant, &volume_id)?;
+            let (mut rec, reservation) = if existing_id.is_some() {
+                let kv = get_exact_kv(&*self.store, &self.cfg.grant, vol_key.clone(), now)
+                    .await?
+                    .ok_or_else(|| {
+                        CsiError::new(CsiStatusCode::Aborted, "volume name changed concurrently")
+                    })?;
+                let rec: CsiVolumeRecord = decode_record(&kv).map_err(map_cluster_err)?;
+                if rec.name != req.name
+                    || rec.kind != kind
+                    || !fits(rec.capacity_bytes)
+                    || rec.spec_hash.as_ref().is_some_and(|h| h != &spec_hash)
+                    || ((req.volume_content_source.is_none()
+                        || req.parameters.contains_key("block_size"))
+                        && rec.block_size != block_size)
+                    || self.record_to_volume(&rec).content_source != req.volume_content_source
                 {
-                    let existing: CsiVolumeRecord =
-                        decode_record(&vol_kv).map_err(map_cluster_err)?;
-                    if existing.kind != kind || existing.capacity_bytes < req_bytes {
-                        return Err(CsiError::already_exists(
-                            "volume name already exists with incompatible parameters",
+                    return Err(CsiError::already_exists(
+                        "volume name has an incompatible specification",
+                    ));
+                }
+                match rec.state {
+                    VolumeState::Ready => {
+                        return Ok(CreateVolumeResponse {
+                            volume: self.record_to_volume(&rec),
+                        });
+                    }
+                    VolumeState::Deleting => {
+                        return Err(CsiError::new(
+                            CsiStatusCode::Aborted,
+                            "volume is being deleted",
                         ));
                     }
-                    return Ok(CreateVolumeResponse {
-                        volume: self.record_to_volume(&existing),
-                    });
+                    VolumeState::Provisioning => (rec, kv.mod_revision),
                 }
-            }
-
-            let volume_id = format!("vol-{}", &name_hash[..24]);
-            let mut source_snapshot_id = None;
-            let mut source_volume_id = None;
-            let mut effective_capacity = capacity_bytes;
-            let mut effective_block_size = block_size;
-
-            // Provision on local native storage (empty format OR O(1) snapshot/volume fork).
-            match &req.volume_content_source {
-                Some(VolumeContentSource::Snapshot { snapshot_id }) => {
-                    let snap_key = csi_snapshot_key(&self.cfg.tenant, snapshot_id)?;
-                    let snap_kv = get_exact_kv(&*self.store, &self.cfg.grant, snap_key, now)
-                        .await?
-                        .ok_or_else(|| {
-                            CsiError::not_found(format!("snapshot {snapshot_id} not found"))
-                        })?;
-                    let snap_rec: CsiSnapshotRecord =
-                        decode_record(&snap_kv).map_err(map_cluster_err)?;
-                    if snap_rec.volume_kind != kind {
+            } else {
+                let bs = u64::from(block_size);
+                let mut size = if required == 0 && limit > 0 {
+                    (req_bytes / bs * bs).max(bs)
+                } else {
+                    req_bytes.max(bs).div_ceil(bs) * bs
+                };
+                let mut effective_bs = block_size;
+                let mut source_snapshot_id = None;
+                let mut source_volume_id = None;
+                if let Some(source) = &req.volume_content_source {
+                    let (src_kind, src_size, src_bs) = match source {
+                        VolumeContentSource::Snapshot { snapshot_id } => {
+                            let kv = get_exact_kv(
+                                &*self.store,
+                                &self.cfg.grant,
+                                csi_snapshot_key(tenant, snapshot_id)?,
+                                now,
+                            )
+                            .await?
+                            .ok_or_else(|| CsiError::not_found("source snapshot missing"))?;
+                            let src: CsiSnapshotRecord =
+                                decode_record(&kv).map_err(map_cluster_err)?;
+                            source_snapshot_id = Some(snapshot_id.clone());
+                            (
+                                src.volume_kind,
+                                src.size_bytes,
+                                src.block_size.unwrap_or(block_size),
+                            )
+                        }
+                        VolumeContentSource::Volume { volume_id } => {
+                            let kv = get_exact_kv(
+                                &*self.store,
+                                &self.cfg.grant,
+                                csi_volume_key(tenant, volume_id)?,
+                                now,
+                            )
+                            .await?
+                            .ok_or_else(|| CsiError::not_found("source volume missing"))?;
+                            let src: CsiVolumeRecord =
+                                decode_record(&kv).map_err(map_cluster_err)?;
+                            if src.state != VolumeState::Ready {
+                                return Err(CsiError::failed_precondition(
+                                    "source volume is not ready",
+                                ));
+                            }
+                            source_volume_id = Some(volume_id.clone());
+                            (src.kind, src.capacity_bytes, src.block_size)
+                        }
+                    };
+                    if src_kind != kind
+                        || (req.parameters.contains_key("block_size") && src_bs != block_size)
+                    {
                         return Err(CsiError::invalid_argument(
-                            "snapshot volume_kind does not match requested volume capability",
+                            "content source has incompatible volume type or block size",
                         ));
                     }
-                    source_snapshot_id = Some(snapshot_id.clone());
-                    effective_capacity = effective_capacity.max(snap_rec.size_bytes);
-                    let src_vol = VolumeId(snap_rec.source_volume_id.clone());
-                    let src_snap = snap_rec.cowfs_snapshot_name.clone();
-                    let new_vol = VolumeId(volume_id.clone());
-                    let is_block = kind == CsiVolumeKind::Block;
-                    let raw_meta = run_local_storage(self.cfg.store_dir.clone(), move |hs, ps| {
-                        block_on_local(async move {
-                            let _gc = hs.acquire_gc_lock(false).await?;
-                            let snap = hs.get_snapshot(&src_vol, &src_snap).await?;
-                            let fork_req = ForkRequest {
-                                source_volume: src_vol,
-                                source_snapshot: Some(src_snap),
-                                source_root: snap.root,
-                                new_volume: new_vol.clone(),
-                                ephemeral_if_unmodified: false,
-                                created_at: now_ts,
-                            };
-                            hs.fork_volume(&fork_req).await?;
-                            if is_block {
-                                let clk: os_cowfs::CowFsClock = Rc::new(move || now_ts);
-                                let rv = RawBlockVolume::open(
-                                    Rc::new(hs),
-                                    Rc::new(ps),
-                                    new_vol,
-                                    os_cowfs::RawBlockOpenMode::ReadOnly,
-                                    os_cowfs::RawBlockConfig::local_native(clk),
-                                )
-                                .await?;
-                                let info = rv.info();
-                                let _ = rv.close_clean().await;
-                                Ok(Some((info.size_bytes, info.block_size)))
-                            } else {
-                                Ok(None)
-                            }
-                        })
-                    })
-                    .await?;
-                    if let Some((sz, bs)) = raw_meta {
-                        effective_capacity = sz;
-                        effective_block_size = bs;
-                    }
+                    size = if kind == CsiVolumeKind::Block {
+                        src_size
+                    } else {
+                        size.max(src_size)
+                    };
+                    effective_bs = src_bs;
                 }
-                Some(VolumeContentSource::Volume { volume_id: src_vid }) => {
-                    let src_key = csi_volume_key(&self.cfg.tenant, src_vid)?;
-                    let src_kv = get_exact_kv(&*self.store, &self.cfg.grant, src_key, now)
-                        .await?
-                        .ok_or_else(|| {
-                            CsiError::not_found(format!("source volume {src_vid} not found"))
-                        })?;
-                    let src_rec: CsiVolumeRecord =
-                        decode_record(&src_kv).map_err(map_cluster_err)?;
-                    if src_rec.kind != kind {
-                        return Err(CsiError::invalid_argument(
-                            "source volume kind does not match requested capability",
-                        ));
-                    }
-                    source_volume_id = Some(src_vid.clone());
-                    effective_capacity = effective_capacity.max(src_rec.capacity_bytes);
-                    effective_block_size = src_rec.block_size;
-                    let src_vol = VolumeId(src_vid.clone());
-                    let new_vol = VolumeId(volume_id.clone());
-                    let is_block = kind == CsiVolumeKind::Block;
-                    let raw_meta = run_local_storage(self.cfg.store_dir.clone(), move |hs, ps| {
-                        block_on_local(async move {
-                            let _gc = hs.acquire_gc_lock(false).await?;
-                            let head = hs.read_head(&src_vol).await?;
-                            let fork_req = ForkRequest {
-                                source_volume: src_vol,
-                                source_snapshot: None,
-                                source_root: head.root,
-                                new_volume: new_vol.clone(),
-                                ephemeral_if_unmodified: false,
-                                created_at: now_ts,
-                            };
-                            hs.fork_volume(&fork_req).await?;
-                            if is_block {
-                                let clk: os_cowfs::CowFsClock = Rc::new(move || now_ts);
-                                let rv = RawBlockVolume::open(
-                                    Rc::new(hs),
-                                    Rc::new(ps),
-                                    new_vol,
-                                    os_cowfs::RawBlockOpenMode::ReadOnly,
-                                    os_cowfs::RawBlockConfig::local_native(clk),
-                                )
-                                .await?;
-                                let info = rv.info();
-                                let _ = rv.close_clean().await;
-                                Ok(Some((info.size_bytes, info.block_size)))
-                            } else {
-                                Ok(None)
-                            }
-                        })
-                    })
-                    .await?;
-                    if let Some((sz, bs)) = raw_meta {
-                        effective_capacity = sz;
-                        effective_block_size = bs;
-                    }
+                if !fits(size) {
+                    return Err(CsiError::new(
+                        CsiStatusCode::OutOfRange,
+                        "provisioned capacity outside requested range",
+                    ));
                 }
-                None => {
-                    let new_vol = VolumeId(volume_id.clone());
-                    let cap = effective_capacity;
-                    let bs = effective_block_size;
-                    run_local_storage(self.cfg.store_dir.clone(), move |hs, ps| {
-                        block_on_local(async move {
-                            match kind {
-                                CsiVolumeKind::Cowfs => {
-                                    CowFs::format_volume(&hs, &ps, new_vol, 0, 0, 0o755, now_ts)
-                                        .await?;
-                                }
-                                CsiVolumeKind::Block => {
-                                    RawBlockVolume::format(&hs, &ps, new_vol, cap, bs, 0, now_ts)
-                                        .await?;
-                                }
-                            }
-                            Ok(())
-                        })
-                    })
+                let rec = CsiVolumeRecord {
+                    volume_id: volume_id.clone(),
+                    name: req.name.clone(),
+                    name_hash,
+                    kind,
+                    capacity_bytes: size,
+                    block_size: effective_bs,
+                    source_snapshot_id,
+                    source_volume_id,
+                    created_at: now,
+                    state: VolumeState::Provisioning,
+                    spec_hash: Some(spec_hash),
+                };
+                let revision = self
+                    .catalog_txn(
+                        vec![absent(&name_key), absent(&vol_key)],
+                        vec![put(&name_key, &volume_id)?, put(&vol_key, &rec)?],
+                    )
                     .await?;
-                }
-            }
-
-            let rec = CsiVolumeRecord {
-                volume_id: volume_id.clone(),
-                name: req.name.clone(),
-                name_hash: name_hash.clone(),
-                kind,
-                capacity_bytes: effective_capacity,
-                block_size: effective_block_size,
-                source_snapshot_id,
-                source_volume_id,
-                created_at: now,
+                (rec, revision)
             };
-            let vol_key = csi_volume_key(&self.cfg.tenant, &volume_id)?;
-            let txn = self
-                .store
-                .rpc(
+
+            let _lock = self.backing_lock(&volume_id).await?;
+            let kv = get_exact_kv(&*self.store, &self.cfg.grant, vol_key.clone(), now)
+                .await?
+                .ok_or_else(|| CsiError::new(CsiStatusCode::Aborted, "reservation removed"))?;
+            if kv.mod_revision != reservation {
+                return Err(CsiError::new(CsiStatusCode::Aborted, "reservation changed"));
+            }
+            let source = if let Some(sid) = &rec.source_snapshot_id {
+                let kv = get_exact_kv(
+                    &*self.store,
                     &self.cfg.grant,
-                    ClusterCall::Txn {
-                        compare: vec![
-                            Compare {
-                                key: name_key.clone(),
-                                op: CompareOp::Equal,
-                                target: CompareTarget::Version(0),
-                            },
-                            Compare {
-                                key: vol_key.clone(),
-                                op: CompareOp::Equal,
-                                target: CompareTarget::Version(0),
-                            },
-                        ],
-                        success: vec![
-                            TxnOp::Put {
-                                key: vol_key,
-                                value_b64: encode_record(&rec).map_err(map_cluster_err)?,
-                                lease_id: 0,
-                                prev_kv: false,
-                            },
-                            TxnOp::Put {
-                                key: name_key,
-                                value_b64: encode_record(&volume_id).map_err(map_cluster_err)?,
-                                lease_id: 0,
-                                prev_kv: false,
-                            },
-                        ],
-                        failure: vec![],
-                    },
+                    csi_snapshot_key(tenant, sid)?,
                     now,
                 )
-                .await
-                .map_err(map_cluster_err)?;
-
-            match txn {
-                ClusterReply::Txn {
-                    succeeded: true, ..
-                } => Ok(CreateVolumeResponse {
-                    volume: self.record_to_volume(&rec),
-                }),
-                _ => Err(CsiError::already_exists(
-                    "concurrent CreateVolume collision",
-                )),
-            }
+                .await?
+                .ok_or_else(|| CsiError::not_found("source snapshot missing"))?;
+                let snap: CsiSnapshotRecord = decode_record(&kv).map_err(map_cluster_err)?;
+                Some((
+                    VolumeId(snap.source_volume_id),
+                    Some(snap.cowfs_snapshot_name),
+                ))
+            } else {
+                rec.source_volume_id.clone().map(|v| (VolumeId(v), None))
+            };
+            let vid = VolumeId(volume_id);
+            let cap = rec.capacity_bytes;
+            let bs = rec.block_size;
+            run_local_storage(self.cfg.store_dir.clone(), move |hs, ps| {
+                block_on_local(async move {
+                    // A retry may find the head created before a lost catalog response.
+                    match hs.read_head(&vid).await {
+                        Ok(_) => return Ok(()),
+                        Err(Errno::ENOENT) => {}
+                        Err(e) => return Err(e),
+                    }
+                    if let Some((src, snapshot)) = source {
+                        let _gc = hs.acquire_gc_lock(false).await?;
+                        let root = match &snapshot {
+                            Some(name) => hs.get_snapshot(&src, name).await?.root,
+                            None => hs.read_head(&src).await?.root,
+                        };
+                        hs.fork_volume(&ForkRequest {
+                            source_volume: src,
+                            source_snapshot: snapshot,
+                            source_root: root,
+                            new_volume: vid,
+                            ephemeral_if_unmodified: false,
+                            created_at: now_ts,
+                        })
+                        .await?;
+                    } else {
+                        match kind {
+                            CsiVolumeKind::Cowfs => {
+                                CowFs::format_volume(&hs, &ps, vid, 0, 0, 0o755, now_ts).await?;
+                            }
+                            CsiVolumeKind::Block => {
+                                RawBlockVolume::format(&hs, &ps, vid, cap, bs, 0, now_ts).await?;
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+            })
+            .await?;
+            rec.state = VolumeState::Ready;
+            self.catalog_txn(
+                vec![at_revision(&vol_key, reservation)],
+                vec![put(&vol_key, &rec)?],
+            )
+            .await?;
+            Ok(CreateVolumeResponse {
+                volume: self.record_to_volume(&rec),
+            })
         })
     }
 
@@ -613,51 +805,34 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
             }
 
             let name_key = csi_volume_name_key(&self.cfg.tenant, &rec.name_hash)?;
-            // Never delete `fence_key` so `fence_epoch` stays strictly monotonic across recreations.
-            let txn = self
-                .store
-                .rpc(
-                    &self.cfg.grant,
-                    ClusterCall::Txn {
-                        compare: vec![
-                            Compare {
-                                key: rw_key,
-                                op: CompareOp::Equal,
-                                target: CompareTarget::Version(0),
-                            },
-                            fence_cmp,
-                        ],
-                        success: vec![
-                            TxnOp::DeleteRange {
-                                key: vol_key,
-                                range_end: RangeEnd::Exact,
-                                prev_kv: false,
-                            },
-                            TxnOp::DeleteRange {
-                                key: name_key,
-                                range_end: RangeEnd::Exact,
-                                prev_kv: false,
-                            },
-                        ],
-                        failure: vec![],
-                    },
-                    now,
+            let mut rec = rec;
+            let deleting_rev = if rec.state == VolumeState::Deleting {
+                vol_kv.mod_revision
+            } else {
+                rec.state = VolumeState::Deleting;
+                self.catalog_txn(
+                    vec![
+                        at_revision(&vol_key, vol_kv.mod_revision),
+                        absent(&rw_key),
+                        fence_cmp,
+                    ],
+                    vec![put(&vol_key, &rec)?],
                 )
-                .await
-                .map_err(map_cluster_err)?;
-            match txn {
-                ClusterReply::Txn {
-                    succeeded: true, ..
-                } => {}
-                _ => {
-                    return Err(CsiError::failed_precondition(
-                        "volume became published concurrently",
-                    ));
-                }
+                .await?
+            };
+            let _lock = self.backing_lock(&req.volume_id).await?;
+            let current = get_exact_kv(&*self.store, &self.cfg.grant, vol_key.clone(), now).await?;
+            if current.is_none() {
+                return Ok(DeleteVolumeResponse {});
             }
-
-            let vid = VolumeId(req.volume_id.clone());
-            let _ = run_local_storage(self.cfg.store_dir.clone(), move |hs, _ps| {
+            if current.is_none_or(|kv| kv.mod_revision != deleting_rev) {
+                return Err(CsiError::new(
+                    CsiStatusCode::Aborted,
+                    "deletion generation changed",
+                ));
+            }
+            let vid = VolumeId(req.volume_id);
+            run_local_storage(self.cfg.store_dir.clone(), move |hs, _| {
                 block_on_local(async move {
                     match hs.delete_volume(&vid).await {
                         Ok(()) | Err(Errno::ENOENT) => Ok(()),
@@ -665,8 +840,19 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
                     }
                 })
             })
-            .await;
-
+            .await?;
+            self.catalog_txn(
+                vec![at_revision(&vol_key, deleting_rev)],
+                [vol_key, name_key]
+                    .into_iter()
+                    .map(|key| TxnOp::DeleteRange {
+                        key,
+                        range_end: RangeEnd::Exact,
+                        prev_kv: false,
+                    })
+                    .collect(),
+            )
+            .await?;
             Ok(DeleteVolumeResponse {})
         })
     }
@@ -802,33 +988,23 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
         Box::pin(async move {
             let now = self.now_secs();
             let prefix = csi_volumes_prefix(&self.cfg.tenant)?;
-            let kvs =
-                list_prefix_kvs(&*self.store, &self.cfg.grant, prefix, Some(512), now).await?;
-            let start_idx: usize = if req.starting_token.is_empty() {
-                0
-            } else {
-                req.starting_token
-                    .parse::<usize>()
-                    .map_err(|_| CsiError::new(CsiStatusCode::Aborted, "invalid starting_token"))?
-            };
-            let max_entries = if req.max_entries > 0 {
-                req.max_entries as usize
-            } else {
-                kvs.len()
-            };
+            let (records, next_token, revision) = self
+                .catalog_page(
+                    prefix,
+                    "",
+                    &req.starting_token,
+                    req.max_entries,
+                    |r: &CsiVolumeRecord| r.state == VolumeState::Ready,
+                )
+                .await?;
             let mut entries = Vec::new();
-            let mut next_token = String::new();
-            for (idx, kv) in kvs.iter().enumerate().skip(start_idx) {
-                if entries.len() >= max_entries {
-                    next_token = idx.to_string();
-                    break;
-                }
-                let rec: CsiVolumeRecord = decode_record(kv).map_err(map_cluster_err)?;
+            for rec in records {
                 let mut published_node_ids = Vec::new();
-                if let Some(att_kv) = get_exact_kv(
+                if let Some(att_kv) = crate::fencing::get_exact_kv_at(
                     &*self.store,
                     &self.cfg.grant,
                     csi_attachment_key(&self.cfg.tenant, &rec.volume_id)?,
+                    revision,
                     now,
                 )
                 .await?
@@ -837,14 +1013,16 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
                         decode_record(&att_kv).map_err(map_cluster_err)?;
                     published_node_ids.push(att.node_id);
                 }
-                let ro_kvs = list_prefix_kvs(
+                let (_, ro_kvs) = crate::range::scan_prefix_at(
                     &*self.store,
                     &self.cfg.grant,
-                    csi_ro_attachments_prefix(&self.cfg.tenant, &rec.volume_id)?,
-                    Some(64),
+                    &csi_ro_attachments_prefix(&self.cfg.tenant, &rec.volume_id)?,
+                    64,
+                    revision,
                     now,
                 )
-                .await?;
+                .await
+                .map_err(map_cluster_err)?;
                 for ro_kv in ro_kvs {
                     if let Ok(att) = decode_record::<VolumeAttachmentRecord>(&ro_kv)
                         && !published_node_ids.contains(&att.node_id)
@@ -926,6 +1104,9 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
                 })?;
             let vol_rec: CsiVolumeRecord = decode_record(&vol_kv).map_err(map_cluster_err)?;
 
+            if vol_rec.state != VolumeState::Ready {
+                return Err(CsiError::failed_precondition("source volume is not ready"));
+            }
             let snapshot_id = format!("snap-{}", &name_hash[..24]);
             let cowfs_snap_name = snapshot_id.clone();
             let src_vol_id = VolumeId(req.source_volume_id.clone());
@@ -943,6 +1124,7 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
             .await?;
 
             let rec = CsiSnapshotRecord {
+                block_size: Some(vol_rec.block_size),
                 snapshot_id: snapshot_id.clone(),
                 name: req.name.clone(),
                 name_hash,
@@ -1066,54 +1248,23 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
         req: ListSnapshotsRequest,
     ) -> BoxFuture<'a, CsiResult<ListSnapshotsResponse>> {
         Box::pin(async move {
-            let now = self.now_secs();
-            if !req.snapshot_id.is_empty() {
-                let skey = csi_snapshot_key(&self.cfg.tenant, &req.snapshot_id)?;
-                if let Some(kv) = get_exact_kv(&*self.store, &self.cfg.grant, skey, now).await? {
-                    let rec: CsiSnapshotRecord = decode_record(&kv).map_err(map_cluster_err)?;
-                    if req.source_volume_id.is_empty()
-                        || rec.source_volume_id == req.source_volume_id
-                    {
-                        return Ok(ListSnapshotsResponse {
-                            entries: vec![Self::record_to_snapshot(&rec)],
-                            next_token: String::new(),
-                        });
-                    }
-                }
-                return Ok(ListSnapshotsResponse::default());
-            }
-
             let prefix = csi_snapshots_prefix(&self.cfg.tenant)?;
-            let kvs =
-                list_prefix_kvs(&*self.store, &self.cfg.grant, prefix, Some(512), now).await?;
-            let mut filtered = Vec::new();
-            for kv in kvs {
-                let rec: CsiSnapshotRecord = decode_record(&kv).map_err(map_cluster_err)?;
-                if req.source_volume_id.is_empty() || rec.source_volume_id == req.source_volume_id {
-                    filtered.push(Self::record_to_snapshot(&rec));
-                }
-            }
-            let start_idx: usize = if req.starting_token.is_empty() {
-                0
-            } else {
-                req.starting_token
-                    .parse::<usize>()
-                    .map_err(|_| CsiError::new(CsiStatusCode::Aborted, "invalid starting_token"))?
-            };
-            let max_entries = if req.max_entries > 0 {
-                req.max_entries as usize
-            } else {
-                filtered.len()
-            };
-            let mut entries = Vec::new();
-            let mut next_token = String::new();
-            for (idx, snap) in filtered.into_iter().enumerate().skip(start_idx) {
-                if entries.len() >= max_entries {
-                    next_token = idx.to_string();
-                    break;
-                }
-                entries.push(snap);
-            }
+            let filter = serde_json::to_string(&(&req.snapshot_id, &req.source_volume_id))
+                .expect("string pair");
+            let (records, next_token, _) = self
+                .catalog_page(
+                    prefix,
+                    &filter,
+                    &req.starting_token,
+                    req.max_entries,
+                    |r: &CsiSnapshotRecord| {
+                        (req.snapshot_id.is_empty() || r.snapshot_id == req.snapshot_id)
+                            && (req.source_volume_id.is_empty()
+                                || r.source_volume_id == req.source_volume_id)
+                    },
+                )
+                .await?;
+            let entries = records.iter().map(Self::record_to_snapshot).collect();
             Ok(ListSnapshotsResponse {
                 entries,
                 next_token,

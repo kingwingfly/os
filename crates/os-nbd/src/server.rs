@@ -10,7 +10,7 @@ use crate::proto::{
     NBD_OPT_GO, NBD_OPT_INFO, NBD_OPT_LIST, NBD_REP_ACK, NBD_REP_ERR_INVALID, NBD_REP_ERR_UNKNOWN,
     NBD_REP_ERR_UNSUP, NBD_REP_INFO, NBD_REP_SERVER, encode_info_block_size, encode_info_export,
     encode_info_name, errno_to_nbd_error, read_client_option, read_request,
-    write_newstyle_greeting, write_option_reply, write_simple_reply,
+    write_newstyle_greeting, write_option_reply,
 };
 use abi::Errno;
 use abi::fs::Timespec;
@@ -20,7 +20,7 @@ use os_cowfs::raw_lba::{RawBlockConfig, RawBlockOpenMode, RawBlockVolume};
 use std::ffi::CString;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -133,50 +133,160 @@ pub fn ensure_private_runtime_dir(prefix: &str) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-pub fn bind_unix_socket_0600(path: &Path) -> io::Result<UnixListener> {
+fn socket_identity(path: &Path) -> io::Result<Option<(u64, u64)>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_socket() => Ok(Some((m.dev(), m.ino()))),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "expected socket",
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+pub struct SocketOwner {
+    path: PathBuf,
+    _lock: std::fs::File,
+    identity: Option<(u64, u64)>,
+}
+
+impl SocketOwner {
+    pub fn acquire(path: &Path) -> io::Result<Self> {
+        validate_safe_unix_socket_path(path)?;
+        let mut lock_path = path.as_os_str().to_owned();
+        lock_path.push(".lock");
+        // Leave the sidecar in place so every generation locks the same inode.
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(lock_path)?;
+        if !lock.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid socket lock file",
+            ));
+        }
+        lock.try_lock().map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => {
+                io::Error::new(io::ErrorKind::AddrInUse, "socket already owned")
+            }
+            std::fs::TryLockError::Error(e) => e,
+        })?;
+        Ok(Self {
+            path: path.into(),
+            _lock: lock,
+            identity: socket_identity(path)?,
+        })
+    }
+
+    pub fn remove_if_owned(&mut self) -> io::Result<()> {
+        if self.identity.is_some() {
+            match socket_identity(&self.path)? {
+                None => {}
+                current if current == self.identity => std::fs::remove_file(&self.path)?,
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        "socket inode changed",
+                    ));
+                }
+            }
+            self.identity = None;
+        }
+        Ok(())
+    }
+}
+
+pub struct OwnedUnixListener {
+    listener: UnixListener,
+    owner: SocketOwner,
+}
+
+impl std::ops::Deref for OwnedUnixListener {
+    type Target = UnixListener;
+    fn deref(&self) -> &UnixListener {
+        &self.listener
+    }
+}
+
+impl Drop for OwnedUnixListener {
+    fn drop(&mut self) {
+        let _ = self.owner.remove_if_owned();
+    }
+}
+
+pub fn bind_unix_socket_0600(path: &Path) -> io::Result<OwnedUnixListener> {
     static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
-    validate_safe_unix_socket_path(path)?;
-    let parent = path.parent().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "NBD socket path has no parent")
-    })?;
+    let mut owner = SocketOwner::acquire(path)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
     let stage_dir = parent.join(format!(".n{}-{seq}", std::process::id()));
     let stage_sock = stage_dir.join("s");
-    if stage_sock.as_os_str().len() < 104 {
-        let cstage = CString::new(stage_dir.as_os_str().as_bytes())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in stage dir"))?;
-        let rc = unsafe { libc::mkdir(cstage.as_ptr(), 0o700) };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let bind_res = (|| -> io::Result<UnixListener> {
+    let listener = if stage_sock.as_os_str().len() < 104 {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(&stage_dir)?;
+        let bind = (|| -> io::Result<UnixListener> {
             let listener = UnixListener::bind(&stage_sock)?;
             std::fs::set_permissions(&stage_sock, std::fs::Permissions::from_mode(0o600))?;
-            // Re-verify target wasn't swapped with a non-socket/symlink before atomic rename.
-            validate_safe_unix_socket_path(path)?;
-            std::fs::rename(&stage_sock, path)?;
+            let identity = socket_identity(&stage_sock)?;
+            owner.remove_if_owned()?;
+            std::fs::hard_link(&stage_sock, path)?;
+            owner.identity = identity;
             Ok(listener)
         })();
-        let _ = std::fs::remove_file(&stage_sock);
-        let _ = std::fs::remove_dir(&stage_dir);
-        return bind_res;
-    }
+        let _ = std::fs::remove_file(stage_sock);
+        let _ = std::fs::remove_dir(stage_dir);
+        bind?
+    } else {
+        let m = std::fs::symlink_metadata(parent)?;
+        if m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "long socket path requires private parent",
+            ));
+        }
+        owner.remove_if_owned()?;
+        let listener = UnixListener::bind(path)?;
+        owner.identity = socket_identity(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        listener
+    };
+    Ok(OwnedUnixListener { listener, owner })
+}
 
-    // Path too close to SUN_LEN for a nested stage dir: require private 0o700 parent owned by self.
-    let pmeta = std::fs::symlink_metadata(parent)?;
-    let uid = unsafe { libc::geteuid() };
-    if pmeta.uid() != uid || (pmeta.permissions().mode() & 0o077) != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "refusing to bind long socket path in non-private parent directory",
-        ));
-    }
-    if std::fs::symlink_metadata(path).is_ok() {
-        std::fs::remove_file(path)?;
-    }
-    let listener = UnixListener::bind(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(listener)
+const MAX_CONNECTIONS: usize = 16;
+const MAX_QUEUED_BYTES: usize = 2 * MAX_NBD_IO_BYTES as usize;
+const QUEUE_DEPTH: usize = 8;
+const IO_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn io_deadline<T>(
+    duration: Duration,
+    io: impl std::future::Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    tokio::time::timeout(duration, io)
+        .await
+        .map_err(io::Error::from)?
+}
+
+async fn write_simple_reply<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    error: u32,
+    handle: u64,
+    data: Option<&[u8]>,
+) -> io::Result<()> {
+    io_deadline(
+        IO_TIMEOUT,
+        crate::proto::write_simple_reply(stream, error, handle, data),
+    )
+    .await
 }
 
 enum ActorCmd {
@@ -188,6 +298,7 @@ enum ActorCmd {
     Write {
         offset: u64,
         data: Vec<u8>,
+        _budget: tokio::sync::OwnedSemaphorePermit,
         fua: bool,
         reply: oneshot::Sender<Result<(), Errno>>,
     },
@@ -215,7 +326,8 @@ enum ActorCmd {
 /// Thread-safe handle communicating with the `LocalSet` [`RawBlockVolume`] actor.
 #[derive(Clone)]
 pub struct NbdVolumeActorHandle {
-    tx: mpsc::UnboundedSender<ActorCmd>,
+    tx: mpsc::Sender<ActorCmd>,
+    write_budget: Arc<tokio::sync::Semaphore>,
     size_bytes: u64,
     block_size: u32,
     read_only: bool,
@@ -241,26 +353,41 @@ impl NbdVolumeActorHandle {
 
     pub fn mark_fenced(&self) {
         self.fenced.store(true, Ordering::SeqCst);
-        let _ = self.tx.send(ActorCmd::MarkFenced);
+        let _ = self.tx.try_send(ActorCmd::MarkFenced);
     }
 
     pub async fn read(&self, offset: u64, len: usize) -> Result<Vec<u8>, Errno> {
+        if len > MAX_NBD_IO_BYTES as usize {
+            return Err(Errno::E2BIG);
+        }
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(ActorCmd::Read { offset, len, reply })
+            .await
             .map_err(|_| Errno::EIO)?;
         rx.await.map_err(|_| Errno::EIO)?
     }
 
     pub async fn write(&self, offset: u64, data: Vec<u8>, fua: bool) -> Result<(), Errno> {
+        if data.len() > MAX_NBD_IO_BYTES as usize {
+            return Err(Errno::E2BIG);
+        }
+        let budget = self
+            .write_budget
+            .clone()
+            .acquire_many_owned(data.len() as u32)
+            .await
+            .map_err(|_| Errno::EIO)?;
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(ActorCmd::Write {
                 offset,
                 data,
+                _budget: budget,
                 fua,
                 reply,
             })
+            .await
             .map_err(|_| Errno::EIO)?;
         rx.await.map_err(|_| Errno::EIO)?
     }
@@ -269,6 +396,7 @@ impl NbdVolumeActorHandle {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(ActorCmd::Flush { reply })
+            .await
             .map_err(|_| Errno::EIO)?;
         rx.await.map_err(|_| Errno::EIO)?
     }
@@ -282,6 +410,7 @@ impl NbdVolumeActorHandle {
                 fua,
                 reply,
             })
+            .await
             .map_err(|_| Errno::EIO)?;
         rx.await.map_err(|_| Errno::EIO)?
     }
@@ -295,16 +424,17 @@ impl NbdVolumeActorHandle {
                 fua,
                 reply,
             })
+            .await
             .map_err(|_| Errno::EIO)?;
         rx.await.map_err(|_| Errno::EIO)?
     }
 
     pub async fn shutdown(&self) -> Result<(), Errno> {
         let (reply, rx) = oneshot::channel();
-        if self.tx.send(ActorCmd::Shutdown { reply }).is_err() {
-            return Ok(());
+        if self.tx.send(ActorCmd::Shutdown { reply }).await.is_err() {
+            return Err(Errno::EIO);
         }
-        rx.await.unwrap_or(Ok(()))
+        rx.await.unwrap_or(Err(Errno::EIO))
     }
 }
 
@@ -331,7 +461,7 @@ pub fn spawn_raw_volume_actor_on_local_with_fence<
     let info = vol.info();
     let fenced = Arc::new(AtomicBool::new(info.fenced));
     let fenced_actor = Arc::clone(&fenced);
-    let (tx, mut rx) = mpsc::unbounded_channel::<ActorCmd>();
+    let (tx, mut rx) = mpsc::channel::<ActorCmd>(QUEUE_DEPTH);
 
     tokio::task::spawn_local(async move {
         let trip_fence = || {
@@ -344,6 +474,9 @@ pub fn spawn_raw_volume_actor_on_local_with_fence<
             }
         };
         while let Some(cmd) = rx.recv().await {
+            if fenced_actor.load(Ordering::SeqCst) {
+                vol.mark_fenced();
+            }
             match cmd {
                 ActorCmd::Read { offset, len, reply } => {
                     let mut buf = vec![0u8; len];
@@ -356,6 +489,7 @@ pub fn spawn_raw_volume_actor_on_local_with_fence<
                 ActorCmd::Write {
                     offset,
                     data,
+                    _budget,
                     fua,
                     reply,
                 } => {
@@ -415,7 +549,7 @@ pub fn spawn_raw_volume_actor_on_local_with_fence<
                         trip_fence();
                     }
                     let _ = reply.send(res);
-                    break;
+                    return;
                 }
             }
         }
@@ -427,6 +561,7 @@ pub fn spawn_raw_volume_actor_on_local_with_fence<
 
     NbdVolumeActorHandle {
         tx,
+        write_budget: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BYTES)),
         size_bytes: info.size_bytes,
         block_size: info.block_size,
         read_only: info.read_only,
@@ -441,6 +576,7 @@ pub struct NbdServerHandle {
     actor: NbdVolumeActorHandle,
     thread: Option<std::thread::JoinHandle<()>>,
     stopped: AtomicBool,
+    closed: Option<oneshot::Receiver<Result<(), Errno>>>,
 }
 
 impl NbdServerHandle {
@@ -496,6 +632,7 @@ impl NbdServerHandle {
         let (ready_tx, ready_rx) =
             std::sync::mpsc::channel::<io::Result<(watch::Sender<bool>, NbdVolumeActorHandle)>>();
         let sock_for_thread = socket_path.clone();
+        let (closed_tx, closed) = oneshot::channel();
 
         let thread = std::thread::Builder::new()
             .name(format!("os-nbd-{}", config.export_name))
@@ -513,11 +650,12 @@ impl NbdServerHandle {
                 let local = tokio::task::LocalSet::new();
                 local.block_on(&rt, async move {
                     let setup: io::Result<(
-                        UnixListener,
+                        OwnedUnixListener,
                         watch::Sender<bool>,
                         watch::Receiver<bool>,
                         NbdVolumeActorHandle,
                     )> = async {
+                        let listener = bind_unix_socket_0600(&sock_for_thread)?;
                         let hs =
                             Rc::new(NativeSqliteHeadStore::open(&store_dir).map_err(|e| {
                                 io::Error::other(format!("open head store: {e:?}"))
@@ -554,7 +692,6 @@ impl NbdServerHandle {
                                 .await
                                 .map_err(|e| io::Error::other(format!("open raw volume: {e:?}")))?,
                         );
-                        let listener = bind_unix_socket_0600(&sock_for_thread)?;
                         let actor = spawn_raw_volume_actor_on_local_with_fence(
                             vol,
                             external_fence_flag,
@@ -574,7 +711,7 @@ impl NbdServerHandle {
                     };
                     let _ = ready_tx.send(Ok((shutdown_tx, actor.clone())));
                     run_accept_loop(listener, actor.clone(), config, shutdown_rx).await;
-                    let _ = actor.shutdown().await;
+                    let _ = closed_tx.send(actor.shutdown().await);
                 });
             })?;
 
@@ -588,6 +725,7 @@ impl NbdServerHandle {
             actor,
             thread: Some(thread),
             stopped: AtomicBool::new(false),
+            closed: Some(closed),
         })
     }
 
@@ -596,11 +734,15 @@ impl NbdServerHandle {
             return Ok(());
         }
         let _ = self.shutdown_tx.send(true);
-        let res = self.actor.shutdown().await;
+        let res = self
+            .closed
+            .take()
+            .ok_or(Errno::EIO)?
+            .await
+            .map_err(|_| Errno::EIO)?;
         if let Some(th) = self.thread.take() {
-            let _ = th.join();
+            th.join().map_err(|_| Errno::EIO)?;
         }
-        let _ = std::fs::remove_file(&self.socket_path);
         res
     }
 
@@ -612,7 +754,6 @@ impl NbdServerHandle {
         if let Some(th) = self.thread.take() {
             let _ = th.join();
         }
-        let _ = std::fs::remove_file(&self.socket_path);
     }
 }
 
@@ -632,8 +773,10 @@ pub fn serve_unix_on_local_set<H: HeadStore + 'static, P: PackStore + 'static>(
     let actor = spawn_raw_volume_actor_on_local(vol);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let actor_loop = actor.clone();
+    let (closed_tx, closed) = oneshot::channel();
     tokio::task::spawn_local(async move {
-        run_accept_loop(listener, actor_loop, config, shutdown_rx).await;
+        run_accept_loop(listener, actor_loop.clone(), config, shutdown_rx).await;
+        let _ = closed_tx.send(actor_loop.shutdown().await);
     });
     Ok(NbdServerHandle {
         socket_path,
@@ -641,15 +784,17 @@ pub fn serve_unix_on_local_set<H: HeadStore + 'static, P: PackStore + 'static>(
         actor,
         thread: None,
         stopped: AtomicBool::new(false),
+        closed: Some(closed),
     })
 }
 
 async fn run_accept_loop(
-    listener: UnixListener,
+    listener: OwnedUnixListener,
     actor: NbdVolumeActorHandle,
     config: NbdExportConfig,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let connections = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     loop {
         tokio::select! {
             changed = shutdown_rx.changed() => {
@@ -660,10 +805,12 @@ async fn run_accept_loop(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _addr)) => {
+                        let Ok(permit) = connections.clone().try_acquire_owned() else { continue };
                         let conn_actor = actor.clone();
                         let conn_cfg = config.clone();
                         let conn_shutdown = shutdown_rx.clone();
                         tokio::task::spawn_local(async move {
+                            let _permit = permit;
                             let _ = handle_connection(stream, conn_actor, conn_cfg, conn_shutdown).await;
                         });
                     }
@@ -763,7 +910,11 @@ async fn run_handshake<S: AsyncRead + AsyncWrite + Unpin>(
                 let name_info = encode_info_name(&config.export_name);
                 write_option_reply(stream, opt, NBD_REP_INFO, &name_info).await?;
                 let bs = actor.block_size();
-                let blk_info = encode_info_block_size(bs, bs.max(4096), config.max_io_bytes);
+                let blk_info = encode_info_block_size(
+                    bs,
+                    bs.max(4096),
+                    config.max_io_bytes.min(MAX_NBD_IO_BYTES),
+                );
                 write_option_reply(stream, opt, NBD_REP_INFO, &blk_info).await?;
                 write_option_reply(stream, opt, NBD_REP_ACK, &[]).await?;
                 if opt == NBD_OPT_GO {
@@ -816,7 +967,7 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
     }
 
     let size_bytes = actor.size_bytes();
-    let max_io = config.max_io_bytes;
+    let max_io = config.max_io_bytes.min(MAX_NBD_IO_BYTES);
 
     loop {
         let req = tokio::select! {
@@ -826,7 +977,7 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 }
                 continue;
             }
-            r = read_request(&mut stream) => {
+            r = io_deadline(IO_TIMEOUT, read_request(&mut stream)) => {
                 match r? {
                     Some(req) => req,
                     None => break,
@@ -835,6 +986,10 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
         };
 
         let fua = (req.flags & NBD_CMD_FLAG_FUA) != 0;
+        if matches!(req.cmd, NBD_CMD_TRIM | NBD_CMD_WRITE_ZEROES) && req.length > max_io {
+            write_simple_reply(&mut stream, NBD_EOVERFLOW, req.handle, None).await?;
+            continue;
+        }
         match req.cmd {
             NBD_CMD_DISC => break,
             NBD_CMD_READ => {
@@ -873,7 +1028,7 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 }
                 let mut payload = vec![0u8; req.length as usize];
                 if !payload.is_empty() {
-                    stream.read_exact(&mut payload).await?;
+                    io_deadline(IO_TIMEOUT, stream.read_exact(&mut payload)).await?;
                 }
                 if actor.is_read_only() {
                     write_simple_reply(&mut stream, NBD_EPERM, req.handle, None).await?;
@@ -972,4 +1127,156 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod socket_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn oversized_requests_do_not_enter_actor_queue_and_stalled_io_times_out() {
+        let (tx, mut commands) = mpsc::channel(QUEUE_DEPTH);
+        let actor = NbdVolumeActorHandle {
+            tx,
+            write_budget: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BYTES)),
+            size_bytes: u64::MAX,
+            block_size: 512,
+            read_only: false,
+            fenced: Arc::new(AtomicBool::new(false)),
+        };
+        assert_eq!(actor.read(0, usize::MAX).await.unwrap_err(), Errno::E2BIG);
+        let (client, server) = tokio::io::duplex(4096);
+        let (_shutdown, rx) = watch::channel(false);
+        let mut config = NbdExportConfig::new("v");
+        config.max_io_bytes = u32::MAX;
+        let serve = handle_connection(server, actor, config, rx);
+        let check = async {
+            let mut c = crate::NbdClient::from_stream(client).await.unwrap();
+            c.go("v").await.unwrap();
+            assert_eq!(
+                c.send_raw_header_and_read_reply(NBD_CMD_READ, 0, 0, u32::MAX)
+                    .await
+                    .unwrap(),
+                NBD_EOVERFLOW
+            );
+            assert_eq!(
+                c.send_raw_header_and_read_reply(NBD_CMD_WRITE, 0, 0, u32::MAX)
+                    .await
+                    .unwrap(),
+                NBD_EOVERFLOW
+            );
+        };
+        let (serve, ()) = tokio::join!(serve, check);
+        serve.unwrap();
+        assert!(commands.try_recv().is_err());
+        let (mut a, _b) = tokio::io::duplex(1);
+        assert_eq!(
+            io_deadline(Duration::from_millis(1), a.read_u8())
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(
+            io_deadline(Duration::from_millis(1), a.write_all(b"xx"))
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
+    #[test]
+    fn live_lock_prevents_takeover_before_bind() {
+        let dir = ensure_private_runtime_dir("nbd-lock-only").unwrap();
+        let path = dir.join(format!("{}.sock", std::process::id()));
+        let owner = SocketOwner::acquire(&path).unwrap();
+        assert!(matches!(SocketOwner::acquire(&path),Err(e) if e.kind()==io::ErrorKind::AddrInUse));
+        drop(owner);
+        SocketOwner::acquire(&path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn replaced_stale_socket_inode_is_never_unlinked() {
+        let dir = ensure_private_runtime_dir("nbd-stale-inodes")
+            .unwrap()
+            .join(std::process::id().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("old");
+        let replacement = dir.join("new");
+        for name in [&path, &replacement] {
+            let bytes = CString::new(name.as_os_str().as_bytes()).unwrap();
+            // A filesystem socket inode without a listener represents an abandoned bind.
+            assert_eq!(
+                unsafe { libc::mknod(bytes.as_ptr(), libc::S_IFSOCK | 0o600, 0) },
+                0
+            );
+        }
+        let mut owner = SocketOwner::acquire(&path).unwrap();
+        let newer = socket_identity(&replacement).unwrap();
+        std::fs::rename(replacement, &path).unwrap();
+        assert_eq!(
+            owner.remove_if_owned().unwrap_err().kind(),
+            io::ErrorKind::AddrInUse
+        );
+        assert_eq!(socket_identity(&path).unwrap(), newer);
+        drop(owner);
+        SocketOwner::acquire(&path)
+            .unwrap()
+            .remove_if_owned()
+            .unwrap();
+        assert!(!path.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_writes_hold_their_byte_budget_until_consumed() {
+        let (tx, mut queue) = mpsc::channel(QUEUE_DEPTH);
+        let actor = NbdVolumeActorHandle {
+            tx,
+            write_budget: Arc::new(tokio::sync::Semaphore::new(4)),
+            size_bytes: 8192,
+            block_size: 512,
+            read_only: false,
+            fenced: Arc::new(AtomicBool::new(false)),
+        };
+        let consume = async {
+            for _ in 0..2 {
+                let ActorCmd::Write { _budget, reply, .. } = queue.recv().await.unwrap() else {
+                    panic!("expected a write")
+                };
+                assert_eq!(actor.write_budget.available_permits(), 0);
+                assert!(queue.try_recv().is_err());
+                drop(_budget);
+                reply.send(Ok(())).unwrap();
+            }
+        };
+        let (first, second, ()) = tokio::join!(
+            actor.write(0, vec![0; 4], false),
+            actor.write(4, vec![1; 4], false),
+            consume
+        );
+        first.unwrap();
+        second.unwrap();
+        assert_eq!(actor.write_budget.available_permits(), 4);
+    }
+
+    #[tokio::test]
+    async fn live_owner_and_replacement_inode_survive() {
+        let dir = ensure_private_runtime_dir("nbd-test-lock").unwrap();
+        let path = dir.join(format!("{}.sock", std::process::id()));
+        let listener = bind_unix_socket_0600(&path).unwrap();
+        assert!(
+            matches!(bind_unix_socket_0600(&path), Err(e) if e.kind() == io::ErrorKind::AddrInUse)
+        );
+        std::fs::remove_file(&path).unwrap();
+        let replacement = UnixListener::bind(&path).unwrap();
+        drop(listener);
+        assert!(path.exists());
+        drop(replacement);
+        let stale = bind_unix_socket_0600(&path).unwrap();
+        drop(stale);
+        assert!(!path.exists());
+    }
 }

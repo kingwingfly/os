@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 
 use os_core::archive::Format;
 use os_jobs::faststart::{Outcome, faststart};
-use os_jobs::{Input, VERSION, build, chunk_hashes, list};
-use serde::Deserialize;
+use os_jobs::{Input, MIN_CHUNK_SIZE, VERSION, build, chunk_hashes, list};
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
@@ -37,6 +37,25 @@ fn json_reply(status: u16, value: Value) -> Reply {
 }
 fn error(status: u16, message: impl std::fmt::Display) -> Reply {
     json_reply(status, json!({"error": message.to_string()}))
+}
+
+const MAX_UPLOAD: u64 = os_core::archive::EXPANDED_MAX;
+const MAX_JSON: usize = 4 * 1024 * 1024;
+
+fn json_body<T: DeserializeOwned>(request: &mut Request) -> Result<T, Reply> {
+    let mut bytes = Vec::new();
+    if request.body_length().is_some_and(|len| len > MAX_JSON) {
+        return Err(error(413, "JSON body exceeds limit"));
+    }
+    request
+        .as_reader()
+        .take(MAX_JSON as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| error(400, e))?;
+    if bytes.len() > MAX_JSON {
+        return Err(error(413, "JSON body exceeds limit"));
+    }
+    serde_json::from_slice(&bytes).map_err(|e| error(400, e))
 }
 
 struct Jobs {
@@ -58,6 +77,44 @@ impl Jobs {
             self.job = Some(job.to_string());
         }
         Ok(())
+    }
+    fn ready_size(&self) -> Option<u64> {
+        let size = fs::read_to_string(self.path("output.ready"))
+            .ok()?
+            .parse()
+            .ok()?;
+        fs::metadata(self.path("output"))
+            .ok()
+            .filter(|m| m.is_file() && m.len() == size)
+            .map(|_| size)
+    }
+
+    fn begin_output(&self, chunk_size: u64) -> Result<PathBuf, String> {
+        if chunk_size < MIN_CHUNK_SIZE {
+            return Err("chunk_size must be at least 4096".into());
+        }
+        match fs::remove_file(self.path("output.ready")) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.to_string()),
+            _ => {}
+        }
+        Ok(self.path("output.partial"))
+    }
+
+    fn finish_output(&self, partial: &Path, chunk_size: u64) -> Result<(u64, Vec<String>), String> {
+        let chunks = chunk_hashes(partial, chunk_size)?;
+        let commit = || -> io::Result<u64> {
+            let file = File::open(partial)?;
+            file.sync_all()?;
+            let size = file.metadata()?.len();
+            fs::rename(partial, self.path("output"))?;
+            let marker = self.path("output.ready.partial");
+            fs::write(&marker, size.to_string())?;
+            File::open(&marker)?.sync_all()?;
+            fs::rename(marker, self.path("output.ready"))?;
+            File::open(self.dir())?.sync_all()?;
+            Ok(size)
+        };
+        Ok((commit().map_err(|e| e.to_string())?, chunks))
     }
     fn handle(&mut self, request: &mut Request) -> Reply {
         let url = request.url().to_string();
@@ -83,7 +140,7 @@ impl Jobs {
                 json!({
                     "job": self.job, "version": VERSION, "archive": self.path("archive").exists(),
                     "listed": self.path("unpacked").exists(), "inputs": inputs,
-                    "output": fs::metadata(self.path("output")).ok().map(|m| m.len()),
+                    "output": self.ready_size(),
                 }),
             );
         }
@@ -98,7 +155,7 @@ impl Jobs {
         match (method, path) {
             (Method::Put, "/archive") => {
                 let _ = fs::remove_dir_all(self.path("unpacked"));
-                receive(request, &self.path("archive"))
+                receive(request, &self.path("archive"), MAX_UPLOAD)
             }
             (Method::Post, "/list") => {
                 let unpack = param("unpack").is_some_and(|v| v == "1");
@@ -129,7 +186,7 @@ impl Jobs {
                 None => error(400, "name the member with ?index="),
             },
             (Method::Put, "/input") => match number("index") {
-                Some(index) => receive(request, &self.path(&format!("in/{index}"))),
+                Some(index) => receive(request, &self.path(&format!("in/{index}")), MAX_UPLOAD),
                 None => error(400, "name the input with ?index="),
             },
             (Method::Post, "/build") => {
@@ -140,28 +197,25 @@ impl Jobs {
                     chunk_size: u64,
                     inputs: Vec<Input>,
                 }
-                let mut body = String::new();
-                if let Err(e) = request.as_reader().read_to_string(&mut body) {
-                    return error(400, e);
-                }
-                let build_request: Build = match serde_json::from_str(&body) {
+                let build_request: Build = match json_body(request) {
                     Ok(b) => b,
-                    Err(e) => return error(400, e),
+                    Err(reply) => return reply,
                 };
-                let output = self.path("output");
+                let partial = match self.begin_output(build_request.chunk_size) {
+                    Ok(p) => p,
+                    Err(e) => return error(422, e),
+                };
                 let built = build(
                     build_request.format,
                     build_request.mtime,
                     &build_request.inputs,
                     &self.path("in"),
-                    &output,
+                    &partial,
                 )
-                .and_then(|size| {
-                    Ok((
-                        size,
-                        chunk_hashes(&output, build_request.chunk_size.max(1))?,
-                    ))
-                });
+                .and_then(|_| self.finish_output(&partial, build_request.chunk_size));
+                if built.is_err() {
+                    let _ = fs::remove_file(partial);
+                }
                 match built {
                     Ok((size, chunks)) => json_reply(
                         200,
@@ -175,29 +229,24 @@ impl Jobs {
                 struct Faststart {
                     chunk_size: u64,
                 }
-                let mut body = String::new();
-                if let Err(e) = request.as_reader().read_to_string(&mut body) {
-                    return error(400, e);
-                }
-                let wanted: Faststart = match serde_json::from_str(&body) {
+                let wanted: Faststart = match json_body(request) {
                     Ok(w) => w,
-                    Err(e) => return error(400, e),
+                    Err(reply) => return reply,
                 };
-                // Made aside, and named the output only once whole, as status says it is.
-                let output = self.path("output");
-                let making = self.path("output.partial");
-                let _ = fs::remove_file(&output);
+                let making = match self.begin_output(wanted.chunk_size) {
+                    Ok(p) => p,
+                    Err(e) => return error(422, e),
+                };
                 match faststart(&self.path("in/0"), &making) {
                     Ok(Outcome::Already) => {
                         json_reply(200, json!({"already": true, "version": VERSION}))
                     }
                     Ok(Outcome::Moved(moov)) => {
-                        let made = fs::rename(&making, &output).map_err(|e| e.to_string());
-                        match made.and_then(|()| chunk_hashes(&output, wanted.chunk_size.max(1))) {
-                            Ok(chunks) => json_reply(
+                        match self.finish_output(&making, wanted.chunk_size) {
+                            Ok((size, chunks)) => json_reply(
                                 200,
                                 json!({
-                                    "size": fs::metadata(&output).map(|m| m.len()).unwrap_or(0),
+                                    "size": size,
                                     "chunks": chunks, "moov": moov, "version": VERSION,
                                 }),
                             ),
@@ -210,7 +259,7 @@ impl Jobs {
                     }
                 }
             }
-            (Method::Get, "/output") => send(
+            (Method::Get, "/output") if self.ready_size().is_some() => send(
                 &self.path("output"),
                 number("offset").unwrap_or(0),
                 number("length"),
@@ -227,13 +276,17 @@ impl Jobs {
 
 /// Write the request's body to `path`, which appears only once all of it has arrived: a body
 /// cut short reads as ended, and status would take what it left for the whole file.
-fn receive(request: &mut Request, path: &Path) -> Reply {
+fn receive(request: &mut Request, path: &Path, max_bytes: u64) -> Reply {
     let expected = request.body_length().map(|n| n as u64);
+    if expected.is_some_and(|n| n > max_bytes) {
+        return error(413, "upload exceeds limit");
+    }
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let partial = path.with_file_name(format!(".{name}.partial"));
-    let written =
-        File::create(&partial).and_then(|mut file| io::copy(request.as_reader(), &mut file));
+    let written = File::create(&partial)
+        .and_then(|mut file| io::copy(&mut request.as_reader().take(max_bytes + 1), &mut file));
     let reply = match written {
+        Ok(size) if size > max_bytes => error(413, "upload exceeds limit"),
         Ok(size) if expected.is_some_and(|expected| expected != size) => error(
             400,
             format!("received {size} of {} bytes", expected.unwrap_or_default()),
@@ -280,5 +333,46 @@ fn main() {
     for mut request in server.incoming_requests() {
         let reply = jobs.handle(&mut request);
         let _ = request.respond(reply);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capped_upload_and_json_bodies_never_commit_partial_content() {
+        use tiny_http::TestRequest;
+        let mut json: Request = TestRequest::new()
+            .with_header(Header::from_bytes("Content-Length", (MAX_JSON + 1).to_string()).unwrap())
+            .into();
+        assert!(matches!(json_body::<Value>(&mut json),Err(reply) if reply.status_code().0==413));
+        let mut body: Request = TestRequest::new().with_body("12345").into();
+        let root = std::env::temp_dir().join(format!("jobs-upload-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let dest = root.join("slot");
+        fs::write(&dest, b"complete").unwrap();
+        assert_eq!(receive(&mut body, &dest, 4).status_code().0, 413);
+        assert_eq!(fs::read(&dest).unwrap(), b"complete");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_completed_build_is_ready() {
+        let root = std::env::temp_dir().join(format!("jobs-ready-{}", std::process::id()));
+        let mut jobs = Jobs {
+            root: root.clone(),
+            job: None,
+        };
+        jobs.select("one").unwrap();
+        let partial = jobs.begin_output(MIN_CHUNK_SIZE).unwrap();
+        fs::write(&partial, b"partial").unwrap();
+        assert_eq!(jobs.ready_size(), None);
+        jobs.finish_output(&partial, MIN_CHUNK_SIZE).unwrap();
+        assert_eq!(jobs.ready_size(), Some(7));
+        jobs.begin_output(MIN_CHUNK_SIZE).unwrap();
+        fs::write(&partial, b"interrupted").unwrap();
+        assert_eq!(jobs.ready_size(), None);
+        fs::remove_dir_all(root).unwrap();
     }
 }

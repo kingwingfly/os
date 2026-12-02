@@ -229,21 +229,23 @@ fn csi_grpc_unix_fs_and_block_lifecycle_snapshots_ro_and_fencing() {
         })
         .await
         .unwrap();
-        c1.node_publish_volume(&NodePublishVolumeRequest {
-            volume_id: v_fs.volume_id.clone(),
-            publish_context: pub1.publish_context.clone(),
-            staging_target_path: stage1.to_string_lossy().into_owned(),
-            target_path: target1.to_string_lossy().into_owned(),
-            volume_capability: Some(fs_cap.clone()),
-            readonly: false,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+        let failure = c1
+            .node_publish_volume(&NodePublishVolumeRequest {
+                volume_id: v_fs.volume_id.clone(),
+                publish_context: pub1.publish_context.clone(),
+                staging_target_path: stage1.to_string_lossy().into_owned(),
+                target_path: target1.to_string_lossy().into_owned(),
+                volume_capability: Some(fs_cap.clone()),
+                readonly: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(failure.code, CsiStatusCode::FailedPrecondition);
+        assert!(!target1.exists());
 
         // Published descriptor stored strictly in $NODE_STATE/published/ (NOT inside target dir!).
-        assert!(load_published_descriptor(&node1_state, &target1).is_some());
-        assert_eq!(std::fs::read_dir(&target1).unwrap().count(), 0);
+        assert!(load_published_descriptor(&node1_state, &target1).is_none());
 
         // Write file through live fenced CowFs actor + commit.
         node1
@@ -391,17 +393,20 @@ fn csi_grpc_unix_fs_and_block_lifecycle_snapshots_ro_and_fencing() {
         })
         .await
         .unwrap();
-        c1.node_publish_volume(&NodePublishVolumeRequest {
-            volume_id: v_blk.volume_id.clone(),
-            publish_context: pub_b1.publish_context.clone(),
-            staging_target_path: stage_b1.to_string_lossy().into_owned(),
-            target_path: target_b1.to_string_lossy().into_owned(),
-            volume_capability: Some(blk_cap.clone()),
-            readonly: false,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+        let failure = c1
+            .node_publish_volume(&NodePublishVolumeRequest {
+                volume_id: v_blk.volume_id.clone(),
+                publish_context: pub_b1.publish_context.clone(),
+                staging_target_path: stage_b1.to_string_lossy().into_owned(),
+                target_path: target_b1.to_string_lossy().into_owned(),
+                volume_capability: Some(blk_cap.clone()),
+                readonly: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(failure.code, CsiStatusCode::FailedPrecondition);
+        assert!(!target_b1.exists());
 
         let nbd1_sock = node1.nbd_socket_for_volume(&v_blk.volume_id).unwrap();
         let mut nbd1 = NbdClient::connect_unix(&nbd1_sock).await.unwrap();
@@ -677,4 +682,419 @@ fn csi_grpc_unix_fs_and_block_lifecycle_snapshots_ro_and_fencing() {
     });
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn catalog_reservation_survives_backing_failure_and_tenant_names_are_isolated() {
+    let dir = unique_test_dir("catalog");
+    let root = dir.join("store");
+    std::fs::write(&root, b"blocks backing creation").unwrap();
+    let cluster = Arc::new(MemoryClusterStore::new("default"));
+    let make = |tenant: &str| {
+        OsCsiController::new(
+            cluster.clone(),
+            CsiControllerConfig::new(tenant, csi_grant(tenant), root.clone()),
+        )
+    };
+    let ctrl = make("u0");
+    let request = CreateVolumeRequest {
+        name: "disk".into(),
+        volume_capabilities: vec![VolumeCapability::block(AccessMode::SingleNodeWriter)],
+        capacity_range: Some(CapacityRange {
+            required_bytes: 0,
+            limit_bytes: 8193,
+        }),
+        ..Default::default()
+    };
+    assert!(ctrl.create_volume(request.clone()).await.is_err());
+    let incompatible = CreateVolumeRequest {
+        volume_capabilities: vec![VolumeCapability::mount(
+            "cowfs",
+            AccessMode::SingleNodeWriter,
+        )],
+        ..request.clone()
+    };
+    assert_eq!(
+        ctrl.create_volume(incompatible).await.unwrap_err().code,
+        CsiStatusCode::AlreadyExists
+    );
+    std::fs::remove_file(&root).unwrap();
+    let vol = ctrl.create_volume(request.clone()).await.unwrap().volume;
+    assert_eq!(vol.capacity_bytes, 8192);
+    let other = make("u1")
+        .create_volume(request.clone())
+        .await
+        .unwrap()
+        .volume;
+    assert_ne!(other.volume_id, vol.volume_id);
+    let small = CreateVolumeRequest {
+        capacity_range: Some(CapacityRange {
+            required_bytes: 1,
+            limit_bytes: 4096,
+        }),
+        ..request.clone()
+    };
+    assert_eq!(
+        ctrl.create_volume(small).await.unwrap_err().code,
+        CsiStatusCode::AlreadyExists
+    );
+    let clone = CreateVolumeRequest {
+        volume_content_source: Some(VolumeContentSource::Volume {
+            volume_id: "other".into(),
+        }),
+        ..request.clone()
+    };
+    assert_eq!(
+        ctrl.create_volume(clone).await.unwrap_err().code,
+        CsiStatusCode::AlreadyExists
+    );
+    std::fs::rename(&root, dir.join("saved")).unwrap();
+    std::fs::write(&root, b"blocks backing cleanup").unwrap();
+    let del = DeleteVolumeRequest {
+        volume_id: vol.volume_id.clone(),
+        ..Default::default()
+    };
+    assert!(ctrl.delete_volume(del.clone()).await.is_err());
+    assert_eq!(
+        ctrl.create_volume(request.clone()).await.unwrap_err().code,
+        CsiStatusCode::Aborted
+    );
+    std::fs::remove_file(&root).unwrap();
+    std::fs::rename(dir.join("saved"), &root).unwrap();
+    ctrl.delete_volume(del.clone()).await.unwrap();
+    ctrl.delete_volume(del).await.unwrap();
+    assert!(
+        ctrl.list_volumes(Default::default())
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    assert_eq!(
+        make("u1")
+            .list_volumes(Default::default())
+            .await
+            .unwrap()
+            .entries
+            .len(),
+        1
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn catalog_lists_pin_revision_and_validate_continuations_past_512() {
+    use os_cluster_state::fencing::encode_record;
+    use os_cluster_state::{ClusterCall, ClusterStore, TxnOp};
+    use os_csi::fencing::*;
+    let dir = unique_test_dir("pages");
+    let store = Arc::new(MemoryClusterStore::new("default"));
+    let grant = csi_grant("u0");
+    let ctrl = OsCsiController::new(
+        store.clone(),
+        CsiControllerConfig::new("u0", grant.clone(), dir.clone()),
+    );
+    for i in 0..514 {
+        let id = format!("v-{i:04}");
+        let v = CsiVolumeRecord {
+            volume_id: id.clone(),
+            name: id.clone(),
+            name_hash: id.clone(),
+            kind: CsiVolumeKind::Cowfs,
+            capacity_bytes: 4096,
+            block_size: 4096,
+            source_snapshot_id: None,
+            source_volume_id: None,
+            created_at: 1,
+            state: VolumeState::Ready,
+            spec_hash: None,
+        };
+        let s = CsiSnapshotRecord {
+            snapshot_id: id.clone(),
+            name: id.clone(),
+            name_hash: id.clone(),
+            source_volume_id: "s".into(),
+            cowfs_snapshot_name: id.clone(),
+            volume_kind: CsiVolumeKind::Cowfs,
+            size_bytes: 4096,
+            created_at: 1,
+            block_size: None,
+        };
+        for (key, value_b64) in [
+            (
+                csi_volume_key("u0", &id).unwrap(),
+                encode_record(&v).unwrap(),
+            ),
+            (
+                csi_snapshot_key("u0", &id).unwrap(),
+                encode_record(&s).unwrap(),
+            ),
+        ] {
+            store
+                .rpc(
+                    &grant,
+                    ClusterCall::Txn {
+                        compare: vec![],
+                        success: vec![TxnOp::Put {
+                            key,
+                            value_b64,
+                            lease_id: 0,
+                            prev_kv: false,
+                        }],
+                        failure: vec![],
+                    },
+                    1,
+                )
+                .await
+                .unwrap();
+        }
+    }
+    let page = ctrl
+        .list_volumes(ListVolumesRequest {
+            max_entries: 512,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.entries.len(), 512);
+    let snaps = ctrl
+        .list_snapshots(ListSnapshotsRequest {
+            max_entries: 512,
+            source_volume_id: "s".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(snaps.entries.len(), 512);
+    for key in [
+        csi_volume_key("u0", "v-0512").unwrap(),
+        csi_snapshot_key("u0", "v-0512").unwrap(),
+    ] {
+        store
+            .rpc(
+                &grant,
+                ClusterCall::Txn {
+                    compare: vec![],
+                    success: vec![TxnOp::DeleteRange {
+                        key,
+                        range_end: os_cluster_state::RangeEnd::Exact,
+                        prev_kv: false,
+                    }],
+                    failure: vec![],
+                },
+                2,
+            )
+            .await
+            .unwrap();
+    }
+    let tail = ctrl
+        .list_volumes(ListVolumesRequest {
+            starting_token: page.next_token,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(tail.entries.len(), 2);
+    assert_eq!(tail.entries[0].volume.volume_id, "v-0512");
+    assert!(tail.next_token.is_empty());
+    assert!(
+        ctrl.list_snapshots(ListSnapshotsRequest {
+            starting_token: snaps.next_token.clone(),
+            ..Default::default()
+        })
+        .await
+        .is_err()
+    );
+    let tail = ctrl
+        .list_snapshots(ListSnapshotsRequest {
+            starting_token: snaps.next_token,
+            source_volume_id: "s".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(tail.entries.len(), 2);
+    assert!(
+        ctrl.list_volumes(ListVolumesRequest {
+            starting_token: "123".into(),
+            ..Default::default()
+        })
+        .await
+        .is_err()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn unpublish_validates_persisted_actor_before_touching_target_and_retains_failed_writeback() {
+    use os_csi::fencing::{CsiVolumeKind, sha256_hex};
+    use os_csi::node::{
+        FenceStateFile, PublishedVolumeDescriptor, verify_live_publication, write_fence_state_file,
+    };
+    let root = unique_test_dir("unpublish");
+    let target = root.join("target");
+    std::fs::write(&target, b"untouched").unwrap();
+    let state = root.join("node");
+    let node = OsCsiNode::new(
+        Arc::new(MemoryClusterStore::new("default")),
+        CsiNodeConfig::new(
+            "node",
+            "u0",
+            csi_grant("u0"),
+            state.clone(),
+            root.join("store"),
+        ),
+    );
+    let hash = sha256_hex("vol");
+    let fence_path = state.join("fences").join(format!("{}.json", &hash[..16]));
+    let lock_path = state.join("locks").join(format!("{}.lock", &hash[..16]));
+    std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+    let guest = std::fs::File::create(&lock_path).unwrap();
+    guest.lock().unwrap();
+    let owner = std::fs::File::create(lock_path.with_extension("stage")).unwrap();
+    owner.lock().unwrap();
+    let d = PublishedVolumeDescriptor {
+        volume_id: "vol".into(),
+        volume_kind: CsiVolumeKind::Cowfs,
+        store_dir: root.join("store"),
+        staging_target_path: root.join("stage"),
+        target_path: target.clone(),
+        readonly: false,
+        fence_epoch: 2,
+        lease_id: 3,
+        node_id: "node".into(),
+        block_size: 4096,
+        capacity_bytes: 8192,
+        stage_backend: "shim".into(),
+        nbd_socket: None,
+        fence_file: Some(fence_path.clone()),
+        handoff_socket: None,
+        lock_file: Some(lock_path),
+    };
+    let desc_path = state
+        .join("published")
+        .join(format!("{}.json", sha256_hex(target.to_str().unwrap())));
+    std::fs::write(&desc_path, serde_json::to_vec(&d).unwrap()).unwrap();
+    let mut fence = FenceStateFile {
+        volume_id: "vol".into(),
+        fence_epoch: 2,
+        lease_id: 3,
+        node_id: "node".into(),
+        fenced: false,
+    };
+    write_fence_state_file(&fence_path, &fence).unwrap();
+    let del = |v: &str| NodeUnpublishVolumeRequest {
+        volume_id: v.into(),
+        target_path: target.display().to_string(),
+    };
+    assert!(node.node_unpublish_volume(del("other")).await.is_err());
+    assert!(node.node_unpublish_volume(del("vol")).await.is_err());
+    assert!(desc_path.exists());
+    verify_live_publication(&state, &d).unwrap();
+    drop(owner);
+    assert!(verify_live_publication(&state, &d).is_err());
+    drop(guest);
+    assert!(node.node_unpublish_volume(del("vol")).await.is_err()); // actor absent after restart
+    fence.fence_epoch += 1;
+    write_fence_state_file(&fence_path, &fence).unwrap();
+    assert!(node.node_unpublish_volume(del("vol")).await.is_err());
+    assert!(desc_path.exists());
+    fence.fence_epoch = d.fence_epoch;
+    fence.fenced = true;
+    write_fence_state_file(&fence_path, &fence).unwrap();
+    node.node_unpublish_volume(del("vol")).await.unwrap();
+    node.node_unpublish_volume(del("vol")).await.unwrap();
+    assert!(!desc_path.exists());
+    assert_eq!(std::fs::read(target).unwrap(), b"untouched");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn private_shim_rpc_publishes_fenced_backing_without_a_host_projection() {
+    use os_csi::node::verify_live_publication;
+    let root = unique_test_dir("shim-rpc");
+    let store = root.join("store");
+    let state = root.join("state");
+    let grant = csi_grant("u0");
+    let cluster = Arc::new(MemoryClusterStore::new("default"));
+    let ctrl = Arc::new(OsCsiController::new(
+        cluster.clone(),
+        CsiControllerConfig::new("u0", grant.clone(), store.clone()),
+    ));
+    let mut cfg = CsiNodeConfig::new("node", "u0", grant, state.clone(), store);
+    cfg.stage_mode = StageMode::HostSubvol;
+    let node = Arc::new(OsCsiNode::new(cluster, cfg));
+    let router = CsiServiceRouter::new(ctrl.clone(), Some(ctrl.clone()), Some(node.clone()));
+    let cap = VolumeCapability::mount("cowfs", AccessMode::MultiNodeReaderOnly);
+    let vol = ctrl
+        .create_volume(CreateVolumeRequest {
+            name: "data".into(),
+            volume_capabilities: vec![cap.clone()],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .volume;
+    let ctx = ctrl
+        .controller_publish_volume(ControllerPublishVolumeRequest {
+            volume_id: vol.volume_id.clone(),
+            node_id: "node".into(),
+            readonly: true,
+            volume_capability: Some(cap.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .publish_context;
+    let stage = root.join("stage");
+    node.node_stage_volume(NodeStageVolumeRequest {
+        volume_id: vol.volume_id.clone(),
+        publish_context: ctx.clone(),
+        staging_target_path: stage.display().to_string(),
+        volume_capability: Some(cap.clone()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let target = root.join("guest-path");
+    let req = NodePublishVolumeRequest {
+        volume_id: vol.volume_id.clone(),
+        publish_context: ctx,
+        staging_target_path: stage.display().to_string(),
+        target_path: target.display().to_string(),
+        volume_capability: Some(cap),
+        readonly: true,
+        ..Default::default()
+    };
+    let wire = os_csi::proto::encode_node_publish_req(&req);
+    assert_eq!(
+        router
+            .dispatch("/csi.v1.Node/NodePublishVolume", &wire)
+            .await
+            .unwrap_err()
+            .code,
+        CsiStatusCode::FailedPrecondition
+    );
+    router
+        .dispatch("/os.csi.NativeNode/PublishForShim", &wire)
+        .await
+        .unwrap();
+    assert!(!target.exists());
+    let desc = load_published_descriptor(&state, &target).unwrap();
+    assert!(desc.readonly);
+    verify_live_publication(&state, &desc).unwrap();
+    node.node_unpublish_volume(NodeUnpublishVolumeRequest {
+        volume_id: vol.volume_id.clone(),
+        target_path: req.target_path,
+    })
+    .await
+    .unwrap();
+    node.node_unstage_volume(NodeUnstageVolumeRequest {
+        volume_id: vol.volume_id,
+        staging_target_path: req.staging_target_path,
+    })
+    .await
+    .unwrap();
+    assert!(verify_live_publication(&state, &desc).is_err());
+    std::fs::remove_dir_all(root).unwrap();
 }

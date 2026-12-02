@@ -186,8 +186,15 @@ pub struct OciDescriptor {
 pub struct OciPlatform {
     pub architecture: String,
     pub os: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "os.version",
+        alias = "osVersion",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub os_version: Option<String>,
+    #[serde(rename = "os.features", default, skip_serializing_if = "Vec::is_empty")]
+    pub os_features: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<String>,
 }
@@ -333,6 +340,18 @@ pub struct CowfsSnapshotConfig {
 mod tests {
     use super::*;
     use os_sha256::sha256_hex;
+
+    #[test]
+    fn platform_wire_fields_round_trip() {
+        let fixture = serde_json::json!({"architecture":"amd64","os":"windows",
+            "os.version":"10.0.20348.1","os.features":["win32k"]});
+        let platform: OciPlatform = serde_json::from_value(fixture.clone()).unwrap();
+        assert_eq!(platform.os_features, ["win32k"]);
+        assert_eq!(serde_json::to_value(platform).unwrap(), fixture);
+        let minimal = serde_json::json!({"architecture":"arm64", "os":"linux"});
+        let platform: OciPlatform = serde_json::from_value(minimal.clone()).unwrap();
+        assert_eq!(serde_json::to_value(platform).unwrap(), minimal);
+    }
 
     #[test]
     fn empty_json_digest_matches_sha256() {

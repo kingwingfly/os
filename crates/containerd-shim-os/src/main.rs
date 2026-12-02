@@ -9,7 +9,6 @@ use containerd_shim_os::ttrpc::{
 use containerd_shim_os::{RUNTIME_NAME, SHIM_VERSION};
 use sha2::{Digest, Sha256};
 use std::io::Write;
-use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -178,6 +177,7 @@ fn run_start(args: &CliArgs) -> Result<(), String> {
     }
     validate_safe_socket_path(&sock_path)
         .map_err(|e| format!("invalid socket path {}: {e}", sock_path.display()))?;
+    drop(os_csi::grpc_unix::SocketOwner::acquire(&sock_path).map_err(|e| e.to_string())?);
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let mut cmd = Command::new(exe);
     cmd.arg("-serve")
@@ -206,8 +206,31 @@ fn run_start(args: &CliArgs) -> Result<(), String> {
         if let Ok(Some(status)) = child.try_wait() {
             return Err(format!("shim daemon exited prematurely with {status}"));
         }
-        if std::os::unix::net::UnixStream::connect(&sock_path).is_ok() {
-            break;
+        if let Ok(stream) = std::os::unix::net::UnixStream::connect(&sock_path) {
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+                let mut peer = std::mem::MaybeUninit::<libc::ucred>::uninit();
+                let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+                if unsafe {
+                    libc::getsockopt(
+                        stream.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_PEERCRED,
+                        peer.as_mut_ptr().cast(),
+                        &mut len,
+                    )
+                } == 0
+                    && unsafe { peer.assume_init() }.pid as u32 == child.id()
+                {
+                    break;
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                drop(stream);
+                break;
+            }
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
@@ -233,11 +256,9 @@ fn run_delete(args: &CliArgs) -> Result<(), String> {
     };
     validate_safe_socket_path(&sock_path)
         .map_err(|e| format!("refusing unsafe socket path {}: {e}", sock_path.display()))?;
-    if let Ok(meta) = std::fs::symlink_metadata(&sock_path)
-        && meta.file_type().is_socket()
-    {
-        let _ = std::fs::remove_file(&sock_path);
-    }
+    let mut owner =
+        os_csi::grpc_unix::SocketOwner::acquire(&sock_path).map_err(|e| e.to_string())?;
+    owner.remove_if_owned().map_err(|e| e.to_string())?;
     let work_root = derive_work_root(
         &args.namespace,
         &args.id,
@@ -248,7 +269,7 @@ fn run_delete(args: &CliArgs) -> Result<(), String> {
         && !meta.file_type().is_symlink()
         && meta.file_type().is_dir()
     {
-        let _ = std::fs::remove_dir_all(&work_root);
+        std::fs::remove_dir_all(&work_root).map_err(|e| format!("remove work directory: {e}"))?;
     }
 
     let now_ns = SystemTime::now()
@@ -294,11 +315,6 @@ fn run_serve(args: &CliArgs) -> Result<(), String> {
     let local = tokio::task::LocalSet::new();
     let res = local.block_on(&rt, async move {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let sig_tx = shutdown_tx.clone();
-        tokio::task::spawn_local(async move {
-            let _ = tokio::signal::ctrl_c().await;
-            let _ = sig_tx.send(true);
-        });
         let svc = Arc::new(OsShimService::new(
             ShimConfig {
                 namespace: args.namespace.clone(),
@@ -308,9 +324,15 @@ fn run_serve(args: &CliArgs) -> Result<(), String> {
             },
             shutdown_tx,
         ));
-        let serve_res = serve_ttrpc_unix(sock_path, svc, shutdown_rx).await;
-        let _ = std::fs::remove_dir_all(&work_root);
-        serve_res
+        let signals = svc.clone();
+        tokio::task::spawn_local(async move {
+            if tokio::signal::ctrl_c().await.is_ok()
+                && let Err(e) = signals.shutdown().await
+            {
+                eprintln!("shim shutdown failed: {e}");
+            }
+        });
+        serve_ttrpc_unix(sock_path, svc, shutdown_rx).await
     });
     res.map_err(|e| format!("ttrpc server: {e}"))
 }

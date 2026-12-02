@@ -7,13 +7,14 @@
 
 use crate::proto::*;
 use crate::spec::*;
-use os_nbd::server::{bind_unix_socket_0600, validate_safe_unix_socket_path};
+use os_nbd::server::validate_safe_unix_socket_path;
+pub use os_nbd::server::{OwnedUnixListener, SocketOwner, bind_unix_socket_0600};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::UnixStream;
 use tokio::sync::watch;
 
 const H2_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -1002,6 +1003,15 @@ impl CsiServiceRouter {
                 let _ = node.node_publish_volume(req).await?;
                 Ok(Vec::new())
             }
+            "/os.csi.NativeNode/PublishForShim" => {
+                let node = self
+                    .node
+                    .as_ref()
+                    .ok_or_else(|| CsiError::unimplemented("Node service not enabled"))?;
+                node.publish_for_shim(decode_node_publish_req(body)?)
+                    .await?;
+                Ok(Vec::new())
+            }
             "/csi.v1.Node/NodeUnpublishVolume" => {
                 let node = self
                     .node
@@ -1075,7 +1085,6 @@ impl CsiGrpcServerHandle {
         if let Some(t) = self.task.take() {
             let _ = t.await;
         }
-        let _ = std::fs::remove_file(&self.socket_path);
     }
 }
 
@@ -1085,12 +1094,11 @@ impl Drop for CsiGrpcServerHandle {
         if let Some(t) = self.task.take() {
             t.abort();
         }
-        let _ = std::fs::remove_file(&self.socket_path);
     }
 }
 
 async fn run_grpc_accept_loop(
-    listener: UnixListener,
+    listener: OwnedUnixListener,
     router: CsiServiceRouter,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -1677,6 +1685,16 @@ impl CsiGrpcClient {
                 &encode_node_publish_req(req),
             )
             .await?;
+        Ok(())
+    }
+
+    /// Request a fenced private descriptor for a shim-managed guest on this node.
+    pub async fn publish_for_shim(&mut self, req: &NodePublishVolumeRequest) -> CsiResult<()> {
+        self.unary(
+            "/os.csi.NativeNode/PublishForShim",
+            &encode_node_publish_req(req),
+        )
+        .await?;
         Ok(())
     }
 

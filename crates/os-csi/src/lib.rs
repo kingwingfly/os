@@ -1,7 +1,7 @@
 //! Linux CSI v1.9 Controller & Node plugins (`os-csi`, Phase 9.5 #85):
 //! - Spec-compliant `csi.v1.{Identity,Controller,Node}` Protobuf v3 wire codecs + gRPC-h2c over `AF_UNIX`
 //! - `ClusterState`-backed atomic fenced leases (`SINGLE_NODE_WRITER`, concurrent RO, refusing `MULTI_NODE_MULTI_WRITER`)
-//! - Pure-Rust Linux `/dev/fuse` ABI v7.31 daemon + host-subvol projection for `cowfs` volumes
+//! - Linux `/dev/fuse` ABI v7.31 daemon and fenced backing volume attachment for native guests
 //! - Per-volume `os-nbd` `0600` Unix socket export for raw block volumes (`ROOT_FEATURE_RAW_BLOCK`).
 
 pub mod controller;
@@ -10,6 +10,7 @@ pub mod fuse_cowfs;
 pub mod grpc_unix;
 pub mod node;
 pub mod proto;
+mod range;
 pub mod spec;
 
 pub const CSI_DRIVER_NAME: &str = "cowfs.csi.os.dev";

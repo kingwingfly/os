@@ -6,6 +6,7 @@
 pub mod agent;
 pub mod client;
 pub mod guest;
+mod range;
 
 use abi::Errno;
 use abi::auth_v2::valid_cluster_record_id;

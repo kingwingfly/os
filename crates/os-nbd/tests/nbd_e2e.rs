@@ -3,9 +3,9 @@ use cowtree::{VolumeId, WriterMode};
 use os_cowfs::native_sqlite::{NativePackStore, NativeSqliteHeadStore};
 use os_cowfs::raw_lba::{RawBlockConfig, RawBlockOpenMode, RawBlockVolume};
 use os_nbd::{
-    MAX_NBD_IO_BYTES, NBD_CMD_WRITE, NBD_EIO, NBD_EOVERFLOW, NBD_EPERM, NBD_FLAG_READ_ONLY,
-    NBD_OPT_LIST, NBD_REP_ERR_INVALID, NbdClient, NbdClientError, NbdExportConfig, NbdServerHandle,
-    serve_unix_on_local_set,
+    MAX_NBD_IO_BYTES, NBD_CMD_READ, NBD_CMD_WRITE, NBD_EIO, NBD_EOVERFLOW, NBD_EPERM,
+    NBD_FLAG_READ_ONLY, NBD_OPT_LIST, NBD_REP_ERR_INVALID, NbdClient, NbdClientError,
+    NbdExportConfig, NbdServerHandle, serve_unix_on_local_set,
 };
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -123,11 +123,19 @@ fn nbd_full_ops_ro_rejection_oversize_and_competing_writer_fencing() {
         assert_eq!(&zcheck[4..20], &[0u8; 16]);
         assert_eq!(&zcheck[20..24], &[0x5a; 4]);
 
-        // Oversize READ (> 4 MiB) rejected with NBD_EOVERFLOW cleanly without dropping connection.
+        // Oversize READ (> 4 MiB) rejected client-side before allocation, and raw oversize READ
+        // header rejected server-side with NBD_EOVERFLOW cleanly without dropping connection.
         assert!(matches!(
             c.read(0, MAX_NBD_IO_BYTES + 4096).await,
-            Err(NbdClientError::ServerError(NBD_EOVERFLOW))
+            Err(NbdClientError::Protocol(_))
         ));
+        assert_eq!(
+            c.send_raw_header_and_read_reply(NBD_CMD_READ, 0, 0, MAX_NBD_IO_BYTES + 4096)
+                .await
+                .unwrap(),
+            NBD_EOVERFLOW
+        );
+        assert_eq!(c.read(4096, 24).await.unwrap(), zcheck);
 
         // Oversize WRITE header rejected with NBD_EOVERFLOW.
         let mut c_big = NbdClient::connect_unix(&sock_rw).await.unwrap();

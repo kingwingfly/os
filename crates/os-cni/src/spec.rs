@@ -1,10 +1,13 @@
 //! CNI Spec v1.0.0 types, environment parsing, configuration hygiene, and atomic attachment state.
 
-#[allow(unused_imports)]
-use os_net_policy::{NetScopeExt};
 use abi::auth_v2::valid_cluster_record_id;
 use abi::cluster_state::{valid_cluster_name, valid_tenant_name};
-use abi::overlay::{OVERLAY_DEFAULT_LEASE_TTL_SECS, TUN_DEFAULT_MTU, TUN_MAX_MTU, TUN_MIN_MTU, valid_overlay_network_name, valid_tun_ifname};
+use abi::overlay::{
+    OVERLAY_DEFAULT_LEASE_TTL_SECS, TUN_DEFAULT_MTU, TUN_MAX_MTU, TUN_MIN_MTU,
+    valid_overlay_network_name, valid_tun_ifname,
+};
+#[allow(unused_imports)]
+use os_net_policy::NetScopeExt;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::CString;
@@ -651,11 +654,163 @@ pub fn attachment_path(state_dir: &Path, container_id: &str) -> Result<PathBuf, 
         .join(format!("{container_id}.json")))
 }
 
-/// Atomically persist `$stateDir/attachments/<container_id>.json` with mode `0600`.
+fn scoped_dir(
+    state_dir: &Path,
+    tenant: &str,
+    network: &str,
+    ifname: &str,
+) -> Result<PathBuf, CniError> {
+    if !valid_tenant_name(tenant)
+        || !valid_overlay_network_name(network)
+        || !valid_tun_ifname(ifname)
+    {
+        return Err(CniError::new(
+            CNI_ERR_INVALID_CONFIG,
+            "invalid attachment identity",
+            "",
+        ));
+    }
+    Ok(state_dir
+        .join("networks")
+        .join(tenant)
+        .join(network)
+        .join(ifname))
+}
+
+pub fn load_attachment(
+    state_dir: &Path,
+    tenant: &str,
+    network: &str,
+    container: &str,
+    ifname: &str,
+) -> Result<Option<CniAttachmentDescriptor>, CniError> {
+    let scoped = scoped_dir(state_dir, tenant, network, ifname)?;
+    let matches = |d: &CniAttachmentDescriptor| {
+        d.tenant == tenant && d.network == network && d.ifname == ifname
+    };
+    if let Some(desc) = load_cni_attachment(&scoped, container)? {
+        if !matches(&desc) {
+            return Err(CniError::new(
+                CNI_ERR_INVALID_CONFIG,
+                "attachment identity mismatch",
+                "",
+            ));
+        }
+        return Ok(Some(desc));
+    }
+    Ok(load_cni_attachment(state_dir, container)?.filter(matches))
+}
+
 pub fn save_cni_attachment(
     state_dir: &Path,
     desc: &CniAttachmentDescriptor,
 ) -> Result<PathBuf, CniError> {
+    let dir = scoped_dir(state_dir, &desc.tenant, &desc.network, &desc.ifname)?;
+    let path = save_at(&dir, desc)?;
+    // The single-interface native reader consumes this primary attachment index.
+    if load_cni_attachment(state_dir, &desc.container_id)?.is_none_or(|old| {
+        old.tenant == desc.tenant && old.network == desc.network && old.ifname == desc.ifname
+    }) {
+        save_at(state_dir, desc)?;
+    }
+    Ok(path)
+}
+
+pub fn remove_attachment(state_dir: &Path, desc: &CniAttachmentDescriptor) -> Result<(), CniError> {
+    let dir = scoped_dir(state_dir, &desc.tenant, &desc.network, &desc.ifname)?;
+    remove_cni_attachment(&dir, &desc.container_id)?;
+    if load_cni_attachment(state_dir, &desc.container_id)?.as_ref() == Some(desc) {
+        // Keep a primary descriptor for single-interface consumers when other attachments remain.
+        let mut dirs = vec![state_dir.join("networks")];
+        for _ in 0..3 {
+            let mut children = Vec::new();
+            for dir in dirs {
+                let entries = match std::fs::read_dir(&dir) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    result => result.map_err(attachment_io)?,
+                };
+                for entry in entries {
+                    let entry = entry.map_err(attachment_io)?;
+                    if entry.file_type().map_err(attachment_io)?.is_dir() {
+                        children.push(entry.path());
+                    }
+                }
+            }
+            dirs = children;
+        }
+        dirs.sort();
+        for dir in dirs {
+            if let Some(next) = load_cni_attachment(&dir, &desc.container_id)? {
+                if scoped_dir(state_dir, &next.tenant, &next.network, &next.ifname)? != dir {
+                    return Err(CniError::new(
+                        CNI_ERR_INVALID_CONFIG,
+                        "attachment identity mismatch",
+                        dir.display().to_string(),
+                    ));
+                }
+                save_at(state_dir, &next)?;
+                return Ok(());
+            }
+        }
+        remove_cni_attachment(state_dir, &desc.container_id)?;
+    }
+    Ok(())
+}
+
+fn attachment_io(e: std::io::Error) -> CniError {
+    CniError::new(
+        CNI_ERR_IO_FAILURE,
+        "attachment directory access failed",
+        e.to_string(),
+    )
+}
+
+pub(crate) async fn attachment_lock(
+    state_dir: &Path,
+    container: &str,
+) -> Result<std::fs::File, CniError> {
+    let path = state_dir.join("locks").join(container);
+    validate_no_symlinks_on_existing_path(&path, "attachment lock")?;
+    let err =
+        |e: std::io::Error| CniError::new(CNI_ERR_IO_FAILURE, "lock attachment", e.to_string());
+    std::fs::create_dir_all(path.parent().unwrap()).map_err(err)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(err)?;
+    if !file.metadata().map_err(err)?.is_file() {
+        return Err(CniError::new(
+            CNI_ERR_INVALID_CONFIG,
+            "invalid attachment lock file",
+            container,
+        ));
+    }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(CniError::new(
+                        CNI_ERR_TRY_AGAIN_LATER,
+                        "attachment busy",
+                        "lock acquisition timed out",
+                    ));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(err(e)),
+        }
+    }
+}
+
+/// Atomically persist `$stateDir/attachments/<container_id>.json` with mode `0600`.
+fn save_at(state_dir: &Path, desc: &CniAttachmentDescriptor) -> Result<PathBuf, CniError> {
     validate_no_symlinks_on_existing_path(state_dir, "stateDir")?;
     let attach_dir = state_dir.join("attachments");
     std::fs::create_dir_all(&attach_dir).map_err(|e| {
@@ -727,7 +882,7 @@ pub fn load_cni_attachment(
     container_id: &str,
 ) -> Result<Option<CniAttachmentDescriptor>, CniError> {
     let path = attachment_path(state_dir, container_id)?;
-    validate_no_symlinks_on_existing_path(state_dir, "stateDir")?;
+    validate_no_symlinks_on_existing_path(&path, "attachment")?;
     match std::fs::symlink_metadata(&path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {

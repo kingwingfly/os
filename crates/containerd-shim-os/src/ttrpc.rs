@@ -16,12 +16,12 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::UnixStream;
 use tokio::net::unix::OwnedWriteHalf;
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, oneshot, watch};
 
 pub const TTRPC_HEADER_LEN: usize = 10;
@@ -501,66 +501,7 @@ pub fn ensure_private_shim_runtime_dir() -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-static BIND_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
-
-/// Bind a Unix domain socket with race-free `0600` permissions:
-/// creates a private `0700` staging directory, binds inside it, `chmod 0600`, re-validates the
-/// target, atomically `rename()`s into place, and removes the staging directory. When the staged
-/// path would exceed `SUN_LEN`, verifies the parent directory itself is `0700` owned by `geteuid()`.
-pub fn bind_ttrpc_unix_0600(path: &Path) -> io::Result<UnixListener> {
-    validate_safe_socket_path(path)?;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let uid = unsafe { libc::geteuid() };
-    let seq = BIND_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let stage_dir = parent.join(format!(".ttrpc-{}-{seq}", std::process::id()));
-    let stage_sock = stage_dir.join("s");
-
-    if stage_sock.as_os_str().as_bytes().len() < 104 {
-        let cdir = CString::new(stage_dir.as_os_str().as_bytes())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in staging dir"))?;
-        if unsafe { libc::mkdir(cdir.as_ptr(), 0o700) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let bind_res = (|| -> io::Result<UnixListener> {
-            let listener = UnixListener::bind(&stage_sock)?;
-            std::fs::set_permissions(&stage_sock, std::fs::Permissions::from_mode(0o600))?;
-            validate_safe_socket_path(path)?;
-            if std::fs::symlink_metadata(path).is_ok() {
-                std::fs::remove_file(path)?;
-            }
-            std::fs::rename(&stage_sock, path)?;
-            Ok(listener)
-        })();
-        let _ = std::fs::remove_file(&stage_sock);
-        let _ = std::fs::remove_dir(&stage_dir);
-        return bind_res;
-    }
-
-    // Path too close to `SUN_LEN` for a staging subdir: require parent dir to already be private `0700`.
-    let pmeta = std::fs::symlink_metadata(parent)?;
-    if pmeta.file_type().is_symlink()
-        || !pmeta.file_type().is_dir()
-        || pmeta.uid() != uid
-        || (pmeta.mode() & 0o077) != 0
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "refusing direct socket bind in non-private directory {}",
-                parent.display()
-            ),
-        ));
-    }
-    if std::fs::symlink_metadata(path).is_ok() {
-        std::fs::remove_file(path)?;
-    }
-    let listener = UnixListener::bind(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(listener)
-}
+pub use os_csi::grpc_unix::bind_unix_socket_0600 as bind_ttrpc_unix_0600;
 
 /// Async TTRPC service dispatcher trait.
 pub trait TtrpcHandler: Send + Sync + 'static {
@@ -570,15 +511,33 @@ pub trait TtrpcHandler: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, RpcStatus>> + 'a>>;
 }
 
-/// RAII cleanup guard removing the bound Unix socket file on exit.
-struct SocketUnlinkGuard(PathBuf);
-impl Drop for SocketUnlinkGuard {
-    fn drop(&mut self) {
-        if let Ok(meta) = std::fs::symlink_metadata(&self.0)
-            && meta.file_type().is_socket()
-        {
-            let _ = std::fs::remove_file(&self.0);
+async fn dispatch<H: TtrpcHandler>(
+    handler: Arc<H>,
+    req: TtrpcRequest,
+) -> Result<Vec<u8>, RpcStatus> {
+    match req.timeout_nano {
+        0 => handler.handle(req).await,
+        nanos if nanos > 0 => {
+            let duration = Duration::from_nanos(nanos as u64);
+            let deadline =
+                |_| RpcStatus::err(RpcCode::DeadlineExceeded, "request deadline expired");
+            if matches!(
+                req.method.as_str(),
+                "Create" | "Start" | "Kill" | "Exec" | "Delete" | "Shutdown"
+            ) {
+                // A blocking runtime mutation can outlive its RPC. Keep its lifecycle guard until completion.
+                let task = tokio::task::spawn_local(async move { handler.handle(req).await });
+                tokio::time::timeout(duration, task)
+                    .await
+                    .map_err(deadline)?
+                    .map_err(|e| RpcStatus::err(RpcCode::Internal, e.to_string()))?
+            } else {
+                tokio::time::timeout(duration, handler.handle(req))
+                    .await
+                    .map_err(deadline)?
+            }
         }
+        _ => Err(RpcStatus::err(RpcCode::InvalidArgument, "negative timeout")),
     }
 }
 
@@ -600,7 +559,6 @@ pub async fn serve_ttrpc_unix<H: TtrpcHandler>(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> io::Result<()> {
     let listener = bind_ttrpc_unix_0600(&socket_path)?;
-    let _unlink_guard = SocketUnlinkGuard(socket_path);
     let in_flight = Arc::new(AtomicUsize::new(0));
 
     loop {
@@ -680,7 +638,7 @@ pub async fn serve_ttrpc_unix<H: TtrpcHandler>(
                             let _permit = permit;
                             let _guard = req_guard;
                             let resp = match decode_ttrpc_request(&body) {
-                                Ok(req) => match h_req.handle(req).await {
+                                Ok(req) => match dispatch(h_req, req).await {
                                     Ok(payload) => TtrpcResponse {
                                         status: RpcStatus::ok(),
                                         payload,
@@ -887,5 +845,38 @@ impl MultiplexedTtrpcClient {
 impl Drop for MultiplexedTtrpcClient {
     fn drop(&mut self) {
         self.reader_task.abort();
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+    struct Pending;
+    impl TtrpcHandler for Pending {
+        fn handle<'a>(
+            &'a self,
+            _: TtrpcRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, RpcStatus>> + 'a>> {
+            Box::pin(std::future::pending())
+        }
+    }
+    #[tokio::test]
+    async fn decoded_timeout_expires_wait_and_mutating_requests() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for method in ["Wait", "Delete"] {
+                    let wire = encode_ttrpc_request(&TtrpcRequest {
+                        method: method.into(),
+                        timeout_nano: 1_000_000,
+                        ..Default::default()
+                    });
+                    let req = decode_ttrpc_request(&wire).unwrap();
+                    assert_eq!(
+                        dispatch(Arc::new(Pending), req).await.unwrap_err().code,
+                        RpcCode::DeadlineExceeded as i32
+                    );
+                }
+            })
+            .await
     }
 }

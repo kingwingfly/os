@@ -4,27 +4,23 @@
 use crate::SHIM_VERSION;
 use crate::oci_spec::{OciProcess, OciSpec, validate_no_parent_traversal};
 use crate::task_proto::{
-    CloseIORequest, ConnectRequest, ConnectResponse, CreateTaskRequest, CreateTaskResponse,
-    DeleteRequest, DeleteResponse, ExecProcessRequest, KillRequest, PidsRequest, PidsResponse,
-    ProcessInfo, ResizePtyRequest, ShutdownRequest, StartRequest, StartResponse, StateRequest,
-    StateResponse, TASK_V2_SERVICE, TASK_V3_SERVICE, TaskStatus, Timestamp, WaitRequest,
-    WaitResponse,
+    ConnectRequest, ConnectResponse, CreateTaskRequest, CreateTaskResponse, DeleteRequest,
+    DeleteResponse, ExecProcessRequest, KillRequest, PidsRequest, PidsResponse, ProcessInfo,
+    ShutdownRequest, StartRequest, StartResponse, StateRequest, StateResponse, TASK_V2_SERVICE,
+    TASK_V3_SERVICE, TaskStatus, Timestamp, WaitRequest, WaitResponse,
 };
 use crate::ttrpc::{RpcCode, RpcStatus, TtrpcHandler, TtrpcRequest};
 use abi::Errno;
 use os_csi::fencing::CsiVolumeKind;
-use os_csi::node::{PublishedVolumeDescriptor, load_published_descriptor};
+use os_csi::node::{PublishedVolumeDescriptor, read_published_descriptor, verify_live_publication};
 use os_native::oci_runtime::{
     OciBundleRunSpec, OciContainerHandle, OciContainerState, OciCsiFenceCheck, OciExecHandle,
     OciExecSpec, OciVolumeMount, validate_stdio_path,
 };
 use os_native::overlay::{NativeCniAttachment, NativeOverlaySwitch};
 use std::collections::{HashMap, HashSet};
-use std::ffi::CString;
 use std::future::Future;
-use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::io::FromRawFd;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -59,6 +55,7 @@ struct ManagedContainer {
     terminal: bool,
     work_store_dir: PathBuf,
     handle: Arc<OciContainerHandle>,
+    lifecycle: tokio::sync::Mutex<bool>,
     execs: Mutex<HashMap<String, ManagedExec>>,
     creating_execs: Mutex<HashSet<String>>,
 }
@@ -84,7 +81,10 @@ pub struct OsShimService {
 }
 
 impl OsShimService {
-    pub fn new(cfg: ShimConfig, shutdown_tx: watch::Sender<bool>) -> Self {
+    pub fn new(mut cfg: ShimConfig, shutdown_tx: watch::Sender<bool>) -> Self {
+        cfg.csi_node_state_dir = cfg
+            .csi_node_state_dir
+            .or_else(|| std::env::var_os("OS_CSI_NODE_STATE").map(PathBuf::from));
         Self {
             cfg,
             containers: Mutex::new(HashMap::new()),
@@ -140,27 +140,32 @@ impl OsShimService {
     }
 
     fn resolve_volumes(&self, spec: &OciSpec) -> Result<Vec<OciVolumeMount>, RpcStatus> {
-        // Trusted shim configuration (`-csi-state` or `OS_CSI_NODE_STATE`) strictly takes
-        // precedence over untrusted OCI annotations (`os.csi/node-state`).
-        let trusted_csi_state = self
-            .cfg
-            .csi_node_state_dir
-            .clone()
-            .or_else(|| std::env::var_os("OS_CSI_NODE_STATE").map(PathBuf::from));
-        let csi_state = if let Some(ref trusted) = trusted_csi_state {
-            validate_host_path_no_symlinks(trusted, "csi_node_state_dir", true)?;
-            Some(trusted.clone())
-        } else if let Some(ann) = spec.csi_node_state_dir() {
-            validate_host_path_no_symlinks(&ann, "os.csi/node-state", true)?;
-            Some(ann)
-        } else {
-            None
-        };
+        let csi_state = self.cfg.csi_node_state_dir.as_deref();
+        if let Some(root) = csi_state {
+            if !root.is_absolute() || !root.is_dir() {
+                return Err(RpcStatus::err(
+                    RpcCode::FailedPrecondition,
+                    "invalid trusted CSI state directory",
+                ));
+            }
+            validate_host_path_no_symlinks(root, "CSI state root", true)?;
+        } else if spec.annotations.contains_key("os.csi/node-state") {
+            return Err(RpcStatus::err(
+                RpcCode::PermissionDenied,
+                "CSI mounts require an operator-configured state root",
+            ));
+        }
 
         let mut mounts = Vec::new();
         let mut used_vdevs: HashSet<String> = HashSet::new();
 
         for m in &spec.mounts {
+            if m.options.iter().any(|o| o.starts_with("os-csi-")) {
+                return Err(RpcStatus::err(
+                    RpcCode::PermissionDenied,
+                    "direct CSI mount options are forbidden",
+                ));
+            }
             let dest = m.destination.trim();
             // Skip standard virtual mounts that os-native provides natively in its isolated kernel.
             if matches!(
@@ -183,21 +188,21 @@ impl OsShimService {
 
             let opt_ro = m.options.iter().any(|o| o == "ro" || o == "readonly");
 
-            // 1. Resolve CSI published descriptor strictly from trusted `$CSI_STATE/published/`.
-            //    Direct block binding files are ONLY allowed when no trusted CSI state root is
-            //    configured and still undergo strict `O_NOFOLLOW` + symlink validation.
-            let desc = if !m.source.is_empty() {
-                let src_path = Path::new(&m.source);
-                if let Some(st) = csi_state.as_deref() {
-                    load_published_descriptor(st, src_path)
-                } else {
-                    try_load_block_binding_file(src_path)
-                }
-            } else {
-                None
+            let desc = match (csi_state, m.source.is_empty()) {
+                (Some(root), false) => read_published_descriptor(root, Path::new(&m.source))
+                    .map_err(|e| RpcStatus::err(RpcCode::FailedPrecondition, e.to_string()))?,
+                _ => None,
             };
-
             if let Some(desc) = desc {
+                let root = csi_state.unwrap();
+                verify_live_publication(root, &desc)
+                    .map_err(|e| RpcStatus::err(RpcCode::FailedPrecondition, e.to_string()))?;
+                if desc.readonly && m.options.iter().any(|o| o == "rw") {
+                    return Err(RpcStatus::err(
+                        RpcCode::PermissionDenied,
+                        "CSI publication is read-only",
+                    ));
+                }
                 validate_published_descriptor(&desc)?;
                 let readonly = desc.readonly || opt_ro;
                 let csi_fence = desc.fence_file.map(|fence_file| OciCsiFenceCheck {
@@ -220,81 +225,27 @@ impl OsShimService {
                     }
                     CsiVolumeKind::Block => {
                         let dev_name = derive_vdev_name(dest, &mut used_vdevs)?;
-                        if let Some(nbd_socket) = desc.nbd_socket {
-                            mounts.push(OciVolumeMount::NbdBlockDevice {
-                                nbd_socket,
-                                export_name: desc.volume_id,
-                                dev_name,
-                                readonly,
-                                lock_file: desc.lock_file,
-                                csi_fence,
-                            });
-                        } else {
-                            mounts.push(OciVolumeMount::RawBlockDevice {
-                                store_dir: desc.store_dir,
-                                volume_id: desc.volume_id,
-                                dev_name,
-                                readonly,
-                                fence_flag: None,
-                                lock_file: desc.lock_file,
-                                csi_fence,
-                            });
-                        }
+                        let nbd_socket = desc.nbd_socket.ok_or_else(|| {
+                            RpcStatus::err(RpcCode::FailedPrecondition, "missing active NBD export")
+                        })?;
+                        mounts.push(OciVolumeMount::NbdBlockDevice {
+                            nbd_socket,
+                            export_name: desc.volume_id,
+                            dev_name,
+                            readonly,
+                            lock_file: desc.lock_file,
+                            csi_fence,
+                        });
                     }
                 }
                 continue;
             }
 
-            // 2. Explicit `os-csi-*` mount options are strictly rejected when a trusted CSI node
-            //    state root is configured (preventing untrusted OCI specs from opening arbitrary
-            //    host SQLite stores).
-            let opt_store = m
-                .options
-                .iter()
-                .find_map(|o| o.strip_prefix("os-csi-store="));
-            let opt_vol = m.options.iter().find_map(|o| o.strip_prefix("os-csi-vol="));
-            let opt_kind = m
-                .options
-                .iter()
-                .find_map(|o| o.strip_prefix("os-csi-kind="))
-                .unwrap_or("cowfs");
-            if let (Some(store), Some(vol)) = (opt_store, opt_vol) {
-                if trusted_csi_state.is_some() {
-                    return Err(RpcStatus::err(
-                        RpcCode::PermissionDenied,
-                        "os-csi-store mount option is forbidden when trusted CSI node state is configured",
-                    ));
-                }
-                let store_path = PathBuf::from(store);
-                validate_host_path_no_symlinks(&store_path, "os-csi-store", true)?;
-                if opt_kind == "block" {
-                    let dev_name = derive_vdev_name(dest, &mut used_vdevs)?;
-                    mounts.push(OciVolumeMount::RawBlockDevice {
-                        store_dir: store_path,
-                        volume_id: vol.to_string(),
-                        dev_name,
-                        readonly: opt_ro,
-                        fence_flag: None,
-                        lock_file: None,
-                        csi_fence: None,
-                    });
-                } else {
-                    mounts.push(OciVolumeMount::CowFsVolume {
-                        store_dir: store_path,
-                        volume_id: vol.to_string(),
-                        container_path: dest.to_string(),
-                        readonly: opt_ro,
-                        fence_flag: None,
-                        lock_file: None,
-                        handoff_socket: None,
-                        csi_fence: None,
-                    });
-                }
-                continue;
-            }
-
-            // 3. Read-only host directory bind mount (e.g. ConfigMap/Secret projection).
-            if !m.source.is_empty() && opt_ro {
+            // Read-only host directory bind mount (e.g. ConfigMap/Secret projection).
+            if !m.source.is_empty()
+                && opt_ro
+                && matches!(m.mount_type.as_str(), "" | "bind" | "none")
+            {
                 let src = PathBuf::from(&m.source);
                 validate_host_path_no_symlinks(&src, "mount.source", true)?;
                 if src.is_dir() {
@@ -302,8 +253,13 @@ impl OsShimService {
                         host_path: src,
                         container_path: dest.to_string(),
                     });
+                    continue;
                 }
             }
+            return Err(RpcStatus::err(
+                RpcCode::FailedPrecondition,
+                "mount requires a trusted CSI publication or read-only host directory",
+            ));
         }
 
         Ok(mounts)
@@ -436,6 +392,7 @@ impl OsShimService {
             terminal: req.terminal,
             work_store_dir,
             handle: Arc::new(handle),
+            lifecycle: tokio::sync::Mutex::new(false),
             execs: Mutex::new(HashMap::new()),
             creating_execs: Mutex::new(HashSet::new()),
         });
@@ -448,6 +405,13 @@ impl OsShimService {
         let req = StartRequest::decode(payload)
             .map_err(|e| RpcStatus::err(RpcCode::InvalidArgument, e))?;
         let ctr = self.get_container(&req.id)?;
+        let deleting = ctr.lifecycle.lock().await;
+        if *deleting {
+            return Err(RpcStatus::err(
+                RpcCode::FailedPrecondition,
+                "container is deleting",
+            ));
+        }
         let pid = if req.exec_id.is_empty() {
             let h = Arc::clone(&ctr.handle);
             tokio::task::spawn_blocking(move || h.start())
@@ -531,6 +495,13 @@ impl OsShimService {
         let req = KillRequest::decode(payload)
             .map_err(|e| RpcStatus::err(RpcCode::InvalidArgument, e))?;
         let ctr = self.get_container(&req.id)?;
+        let deleting = ctr.lifecycle.lock().await;
+        if *deleting {
+            return Err(RpcStatus::err(
+                RpcCode::FailedPrecondition,
+                "container is deleting",
+            ));
+        }
         let sig = u8::try_from(req.signal)
             .map_err(|_| RpcStatus::err(RpcCode::InvalidArgument, "signal out of range"))?;
         if req.exec_id.is_empty() {
@@ -600,6 +571,13 @@ impl OsShimService {
         let stderr_path = validate_opt_stdio(&req.stderr, false, "Exec stderr")?;
 
         let ctr = self.get_container(&req.id)?;
+        let deleting = ctr.lifecycle.lock().await;
+        if *deleting {
+            return Err(RpcStatus::err(
+                RpcCode::FailedPrecondition,
+                "container is deleting",
+            ));
+        }
         {
             let exs = ctr.execs.lock().unwrap();
             let mut creating_exs = ctr.creating_execs.lock().unwrap();
@@ -667,57 +645,56 @@ impl OsShimService {
     async fn handle_delete(&self, payload: &[u8]) -> Result<Vec<u8>, RpcStatus> {
         let req = DeleteRequest::decode(payload)
             .map_err(|e| RpcStatus::err(RpcCode::InvalidArgument, e))?;
-        if !req.exec_id.is_empty() {
-            let ctr = self.get_container(&req.id)?;
+        let ctr = self.get_container(&req.id)?;
+        let mut deleting = ctr.lifecycle.lock().await;
+        if !Arc::ptr_eq(&self.get_container(&req.id)?, &ctr) {
+            return Err(RpcStatus::err(
+                RpcCode::NotFound,
+                "container generation changed",
+            ));
+        }
+        let exec_ids: Vec<String> = if req.exec_id.is_empty() {
+            *deleting = true;
+            ctr.execs.lock().unwrap().keys().cloned().collect()
+        } else {
+            vec![req.exec_id.clone()]
+        };
+        for id in exec_ids {
             let ex = ctr
                 .execs
                 .lock()
                 .unwrap()
-                .remove(&req.exec_id)
-                .ok_or_else(|| {
-                    RpcStatus::err(RpcCode::NotFound, format!("exec {} not found", req.exec_id))
-                })?;
-            let pid = ex.handle.state().pid;
-            let status = tokio::task::spawn_blocking(move || ex.handle.delete())
+                .get(&id)
+                .map(|e| e.handle.clone())
+                .ok_or_else(|| RpcStatus::err(RpcCode::NotFound, "exec not found"))?;
+            let pid = ex.state().pid;
+            let status = tokio::task::spawn_blocking(move || ex.delete())
                 .await
-                .map_err(|e| RpcStatus::err(RpcCode::Internal, format!("exec delete join: {e}")))?
-                .map_err(|errno| Self::errno_to_status(errno, "ExecDelete"))?;
-            return Ok(DeleteResponse {
-                pid,
-                exit_status: status.exit_code as u32,
-                exited_at: Some(Timestamp::from_unix_nanos(status.exited_at_ns)),
+                .map_err(|e| RpcStatus::err(RpcCode::Internal, e.to_string()))?
+                .map_err(|e| Self::errno_to_status(e, "ExecDelete"))?;
+            ctr.execs.lock().unwrap().remove(&id);
+            if !req.exec_id.is_empty() {
+                return Ok(DeleteResponse {
+                    pid,
+                    exit_status: status.exit_code as u32,
+                    exited_at: Some(Timestamp::from_unix_nanos(status.exited_at_ns)),
+                }
+                .encode());
             }
-            .encode());
         }
-
-        let ctr = self
-            .containers
-            .lock()
-            .unwrap()
-            .remove(&req.id)
-            .ok_or_else(|| {
-                RpcStatus::err(RpcCode::NotFound, format!("container {} not found", req.id))
-            })?;
-        // Drain and clean up any leftover exec processes before tearing down the container.
-        let leftover_execs: Vec<Arc<OciExecHandle>> = ctr
-            .execs
-            .lock()
-            .unwrap()
-            .drain()
-            .map(|(_, e)| e.handle)
-            .collect();
-        for ex_h in leftover_execs {
-            let _ = tokio::task::spawn_blocking(move || ex_h.delete()).await;
-        }
-
         let pid = ctr.handle.state().pid;
-        let h = Arc::clone(&ctr.handle);
-        let del_res = tokio::task::spawn_blocking(move || h.delete())
+        let h = ctr.handle.clone();
+        let status = tokio::task::spawn_blocking(move || h.delete())
             .await
-            .map_err(|e| RpcStatus::err(RpcCode::Internal, format!("delete join: {e}")))?;
-        let _ = std::fs::remove_dir_all(&ctr.work_store_dir);
-
-        let status = del_res.map_err(|errno| Self::errno_to_status(errno, "Delete"))?;
+            .map_err(|e| RpcStatus::err(RpcCode::Internal, e.to_string()))?
+            .map_err(|e| Self::errno_to_status(e, "Delete"))?;
+        match std::fs::remove_dir_all(&ctr.work_store_dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(RpcStatus::err(RpcCode::Internal, e.to_string()));
+            }
+            _ => {}
+        }
+        self.containers.lock().unwrap().remove(&req.id);
         Ok(DeleteResponse {
             pid,
             exit_status: status.exit_code as u32,
@@ -761,31 +738,24 @@ impl OsShimService {
     async fn handle_shutdown(&self, payload: &[u8]) -> Result<Vec<u8>, RpcStatus> {
         let _req = ShutdownRequest::decode(payload)
             .map_err(|e| RpcStatus::err(RpcCode::InvalidArgument, e))?;
-        // Clean up any remaining containers & execs gracefully before terminating the shim loop.
-        let leftover: Vec<Arc<ManagedContainer>> = self
-            .containers
-            .lock()
-            .unwrap()
-            .drain()
-            .map(|(_, c)| c)
-            .collect();
-        for ctr in leftover {
-            let leftover_execs: Vec<Arc<OciExecHandle>> = ctr
-                .execs
-                .lock()
-                .unwrap()
-                .drain()
-                .map(|(_, e)| e.handle)
-                .collect();
-            for ex_h in leftover_execs {
-                let _ = tokio::task::spawn_blocking(move || ex_h.delete()).await;
-            }
-            let h = Arc::clone(&ctr.handle);
-            let _ = tokio::task::spawn_blocking(move || h.delete()).await;
-            let _ = std::fs::remove_dir_all(&ctr.work_store_dir);
+        self.shutdown().await?;
+        Ok(Vec::new())
+    }
+
+    pub async fn shutdown(&self) -> Result<(), RpcStatus> {
+        let ids: Vec<_> = self.containers.lock().unwrap().keys().cloned().collect();
+        for id in ids {
+            self.handle_delete(
+                &DeleteRequest {
+                    id,
+                    exec_id: String::new(),
+                }
+                .encode(),
+            )
+            .await?;
         }
         let _ = self.shutdown_tx.send(true);
-        Ok(Vec::new())
+        Ok(())
     }
 }
 
@@ -812,16 +782,6 @@ impl TtrpcHandler for OsShimService {
                 "Pids" => self.handle_pids(&req.payload).await,
                 "Connect" => self.handle_connect(&req.payload).await,
                 "Shutdown" => self.handle_shutdown(&req.payload).await,
-                "CloseIO" => {
-                    let _ = CloseIORequest::decode(&req.payload)
-                        .map_err(|e| RpcStatus::err(RpcCode::InvalidArgument, e))?;
-                    Ok(Vec::new())
-                }
-                "ResizePty" => {
-                    let _ = ResizePtyRequest::decode(&req.payload)
-                        .map_err(|e| RpcStatus::err(RpcCode::InvalidArgument, e))?;
-                    Ok(Vec::new())
-                }
                 other => Err(RpcStatus::err(
                     RpcCode::Unimplemented,
                     format!("unsupported Task method: {other}"),
@@ -895,6 +855,27 @@ fn validate_host_path_no_symlinks(
 }
 
 fn validate_published_descriptor(desc: &PublishedVolumeDescriptor) -> Result<(), RpcStatus> {
+    use std::os::unix::fs::FileTypeExt;
+    if !matches!(desc.stage_backend.as_str(), "shim" | "fuse3") {
+        return Err(RpcStatus::err(
+            RpcCode::FailedPrecondition,
+            "unsupported publication backend",
+        ));
+    }
+    if desc.volume_kind == CsiVolumeKind::Cowfs && !desc.readonly && desc.handoff_socket.is_none() {
+        return Err(RpcStatus::err(
+            RpcCode::FailedPrecondition,
+            "missing writer handoff socket",
+        ));
+    }
+    for path in desc.handoff_socket.iter().chain(desc.nbd_socket.iter()) {
+        if !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
+            return Err(RpcStatus::err(
+                RpcCode::FailedPrecondition,
+                "storage socket unavailable",
+            ));
+        }
+    }
     validate_host_path_no_symlinks(&desc.store_dir, "csi.store_dir", true)?;
     if let Some(ref sock) = desc.nbd_socket {
         validate_host_path_no_symlinks(sock, "csi.nbd_socket", true)?;
@@ -924,35 +905,6 @@ fn sanitize_id(id: &str) -> String {
         .collect()
 }
 
-fn try_load_block_binding_file(path: &Path) -> Option<PublishedVolumeDescriptor> {
-    validate_host_path_no_symlinks(path, "block_binding", true).ok()?;
-    let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
-    let fd = unsafe {
-        libc::open(
-            cpath.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return None;
-    }
-    let file = unsafe { std::fs::File::from_raw_fd(fd) };
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(fd, &mut st) } != 0
-        || (st.st_mode & libc::S_IFMT) != libc::S_IFREG
-        || st.st_size < 0
-        || (st.st_size as u64) > 64 * 1024
-    {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(64 * 1024 + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() > 64 * 1024 {
-        return None;
-    }
-    serde_json::from_slice(&bytes).ok()
-}
-
 fn derive_vdev_name(dest: &str, used: &mut HashSet<String>) -> Result<String, RpcStatus> {
     if let Some(rest) = dest.strip_prefix("/dev/")
         && rest.starts_with("vd")
@@ -977,4 +929,106 @@ fn derive_vdev_name(dest: &str, used: &mut HashSet<String>) -> Result<String, Rp
         RpcCode::InvalidArgument,
         "too many raw block devices attached to container",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn service(root: &Path, state: Option<PathBuf>) -> OsShimService {
+        OsShimService::new(
+            ShimConfig {
+                namespace: "test".into(),
+                work_root: root.into(),
+                csi_node_state_dir: state,
+                cni_state_dir: None,
+            },
+            watch::channel(false).0,
+        )
+    }
+
+    #[test]
+    fn rejects_bundle_state_and_direct_csi_options() {
+        let root = std::env::temp_dir();
+        let spec: OciSpec = serde_json::from_value(serde_json::json!({
+            "annotations":{"os.csi/node-state":"/untrusted"},
+            "mounts":[{"destination":"/data","source":"/untrusted/target","options":["rw"]}]
+        }))
+        .unwrap();
+        assert!(service(&root, None).resolve_volumes(&spec).is_err());
+        let shim = service(&root, Some(root.clone()));
+        for opt in ["os-csi-store=/untrusted", "os-csi-vol=vol0"] {
+            let mut direct = spec.clone();
+            direct.mounts[0].source = root.display().to_string();
+            direct.mounts[0].options = vec!["ro".into(), opt.into()];
+            assert!(
+                matches!(shim.resolve_volumes(&direct),Err(e) if e.code==RpcCode::PermissionDenied as i32)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unsupported_io_methods_return_unimplemented() {
+        let shim = service(&std::env::temp_dir(), None);
+        for method in ["CloseIO", "ResizePty"] {
+            let req = TtrpcRequest {
+                service: TASK_V2_SERVICE.into(),
+                method: method.into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                shim.handle(req).await.unwrap_err().code,
+                RpcCode::Unimplemented as i32
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_retains_deleting_entry_through_failed_cleanup_and_retry() {
+        let root = std::env::temp_dir().join(format!("shim-delete-{}", std::process::id()));
+        let bundle = root.join("bundle");
+        std::fs::create_dir_all(bundle.join("rootfs")).unwrap();
+        std::fs::write(bundle.join("config.json"),br#"{"ociVersion":"1.0.2","annotations":{"io.kubernetes.cri.container-type":"sandbox"}}"#).unwrap();
+        let shim = service(&root, None);
+        let id = "retry";
+        shim.handle_create(
+            &CreateTaskRequest {
+                id: id.into(),
+                bundle: bundle.display().to_string(),
+                ..Default::default()
+            }
+            .encode(),
+        )
+        .await
+        .unwrap();
+        let ctr = shim.get_container(id).unwrap();
+        let path = ctr.work_store_dir.clone();
+        let saved = root.join("saved");
+        std::fs::rename(&path, &saved).unwrap();
+        std::fs::write(&path, b"cleanup obstruction").unwrap();
+        let del = DeleteRequest {
+            id: id.into(),
+            exec_id: String::new(),
+        }
+        .encode();
+        assert_eq!(
+            shim.handle_delete(&del).await.unwrap_err().code,
+            RpcCode::Internal as i32
+        );
+        assert!(Arc::ptr_eq(&ctr, &shim.get_container(id).unwrap()));
+        let start = StartRequest {
+            id: id.into(),
+            exec_id: String::new(),
+        }
+        .encode();
+        assert_eq!(
+            shim.handle_start(&start).await.unwrap_err().code,
+            RpcCode::FailedPrecondition as i32
+        );
+        std::fs::remove_file(&path).unwrap();
+        std::fs::rename(saved, &path).unwrap();
+        shim.handle_delete(&del).await.unwrap();
+        assert!(!path.exists());
+        assert!(shim.get_container(id).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
