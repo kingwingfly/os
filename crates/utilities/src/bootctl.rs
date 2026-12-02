@@ -1,0 +1,662 @@
+//! `/usr/bin/bootctl` — systemd-boot / Boot Loader Specification (BLS) manager for `/boot` (`#125`).
+//!
+//! Operates directly on `/boot/loader/loader.conf`, `/boot/loader/oneshot`,
+//! `/boot/loader/entries/*.conf`, `/boot/vmlinuz-*`, `/run/os/boot-entry.json`, and
+//! `/proc/cmdline`.
+
+use abi::boot::{
+    ACTIVE_BOOT_ENTRY_PATH, ActiveBootEntry, BOOT_DEFAULT_ENTRY_ID, BOOT_DEFAULT_INITRD_PATH,
+    BOOT_DEFAULT_KERNEL_PATH, BOOT_DIR, BOOT_ENTRIES_DIR, BOOT_LOADER_CONF, BOOT_LOADER_DIR,
+    BOOT_ONESHOT_PATH, BlsEntry, LoaderConfig, LoaderTimeout, PROC_CMDLINE_PATH,
+    default_initramfs_descriptor, default_kernel_descriptor, default_loader_conf_text,
+    default_local_bls_entry, format_bls_entry, format_loader_conf, parse_bls_entry,
+    parse_kernel_descriptor, parse_loader_conf, resolve_boot_entry, sort_bls_entries,
+    valid_bls_entry_id,
+};
+use serde_json::json;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const USAGE: &str = "\
+Usage:
+  bootctl [status] [--json] [--esp-path PATH]
+  bootctl list [--json] [--esp-path PATH]
+  bootctl set-default ENTRY [--esp-path PATH]
+  bootctl set-oneshot [ENTRY] [--esp-path PATH]
+  bootctl set-timeout SECONDS|menu-force|menu-hidden [--esp-path PATH]
+  bootctl add ID --title TITLE --linux PATH [--initrd PATH] [--version VER] [--options OPTS] [--sort-key KEY] [--esp-path PATH]
+  bootctl remove ID [--force] [--esp-path PATH]
+  bootctl install|update [--esp-path PATH]
+";
+
+fn current_uid() -> Result<u32, String> {
+    crate::mountctl::current_uid().map_err(|e| e.to_string())
+}
+
+fn require_root(uid: Option<u32>, action: &str) -> Result<(), String> {
+    let uid = match uid {
+        Some(u) => u,
+        None => current_uid()?,
+    };
+    if uid != 0 {
+        return Err(format!("bootctl: {action}: Permission denied (run with sudo)"));
+    }
+    Ok(())
+}
+
+fn read_entries(esp: &Path) -> Vec<BlsEntry> {
+    let dir = esp.join("loader/entries");
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in rd.flatten() {
+        let name = item.file_name().to_string_lossy().into_owned();
+        if !valid_bls_entry_id(&name) {
+            continue;
+        }
+        if let Ok(text) = fs::read_to_string(item.path())
+            && let Ok(entry) = parse_bls_entry(&name, &text)
+        {
+            out.push(entry);
+        }
+    }
+    sort_bls_entries(&mut out);
+    out
+}
+
+fn read_loader(esp: &Path) -> LoaderConfig {
+    let path = esp.join("loader/loader.conf");
+    fs::read_to_string(&path)
+        .map(|s| parse_loader_conf(&s))
+        .unwrap_or_default()
+}
+
+fn read_oneshot(esp: &Path) -> Option<String> {
+    let path = esp.join("loader/oneshot");
+    fs::read_to_string(&path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn write_text_file(path: &Path, text: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("bootctl: mkdir {}: {e}", parent.display()))?;
+    }
+    fs::write(path, text).map_err(|e| format!("bootctl: write {}: {e}", path.display()))
+}
+
+fn kernel_artifact_path(esp: &Path, linux: &str) -> PathBuf {
+    let rel = linux
+        .trim()
+        .strip_prefix("/boot/")
+        .or_else(|| linux.trim().strip_prefix('/'))
+        .unwrap_or(linux.trim());
+    esp.join(rel)
+}
+
+fn timeout_display(t: &LoaderTimeout) -> String {
+    match t {
+        LoaderTimeout::Seconds(s) => format!("{s}s"),
+        LoaderTimeout::MenuForce => "menu-force".into(),
+        LoaderTimeout::MenuHidden => "menu-hidden".into(),
+    }
+}
+
+pub(crate) fn run_with_context(
+    args: &[String],
+    default_esp: &Path,
+    override_uid: Option<u32>,
+) -> (String, Vec<String>, i32) {
+    let mut json_mode = false;
+    let mut esp = default_esp.to_path_buf();
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return (USAGE.to_string(), Vec::new(), 0),
+            "--json" | "-J" => {
+                json_mode = true;
+                i += 1;
+            }
+            "--esp-path" => {
+                let Some(val) = args.get(i + 1) else {
+                    return (String::new(), vec!["bootctl: --esp-path requires a path".into()], 2);
+                };
+                esp = PathBuf::from(val);
+                i += 2;
+            }
+            other if other.starts_with("--esp-path=") => {
+                esp = PathBuf::from(&other["--esp-path=".len()..]);
+                i += 1;
+            }
+            _ => {
+                positional.push(args[i].clone());
+                i += 1;
+            }
+        }
+    }
+
+    let cmd = positional.first().map(String::as_str).unwrap_or("status");
+    let rest = if positional.len() > 1 {
+        &positional[1..]
+    } else {
+        &[]
+    };
+
+    match cmd {
+        "status" => {
+            let loader = read_loader(&esp);
+            let oneshot = read_oneshot(&esp);
+            let entries = read_entries(&esp);
+            let resolved_default = resolve_boot_entry(&entries, &loader, None);
+            let active: Option<ActiveBootEntry> = fs::read_to_string(ACTIVE_BOOT_ENTRY_PATH)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok());
+            let cmdline = fs::read_to_string(PROC_CMDLINE_PATH)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+
+            if json_mode {
+                let payload = json!({
+                    "firmware": "OS Stage 0 WASM Bootloader",
+                    "boot_loader": "systemd-boot (BLS Type #1)",
+                    "esp_path": esp.to_string_lossy(),
+                    "loader": loader,
+                    "oneshot": oneshot,
+                    "default_entry": resolved_default.map(|e| &e.id),
+                    "active": active,
+                    "cmdline": cmdline,
+                    "entries_count": entries.len(),
+                });
+                return (
+                    format!("{}\n", serde_json::to_string_pretty(&payload).unwrap()),
+                    Vec::new(),
+                    0,
+                );
+            }
+
+            let mut out = String::new();
+            out.push_str("System:\n");
+            out.push_str("      Firmware: OS Stage 0 WASM Bootloader (ABI v1)\n");
+            out.push_str(&format!("      ESP Path: {}\n", esp.display()));
+            if !cmdline.is_empty() {
+                out.push_str(&format!(" Kernel Cmdline: {cmdline}\n"));
+            }
+            out.push_str("\nCurrent Boot Loader:\n");
+            out.push_str("       Product: systemd-boot (OS BLS Type #1)\n");
+            out.push_str(&format!(
+                "       Default: {}\n",
+                loader.default.as_deref().unwrap_or("(auto)")
+            ));
+            if let Some(ref one) = oneshot {
+                out.push_str(&format!("       OneShot: {one}\n"));
+            }
+            out.push_str(&format!("       Timeout: {}\n", timeout_display(&loader.timeout)));
+            out.push_str(&format!(
+                "        Editor: {}\n",
+                if loader.editor { "yes" } else { "no" }
+            ));
+            out.push_str(&format!("       Entries: {}\n", entries.len()));
+            if let Some(act) = active {
+                out.push_str("\nBooted Entry:\n");
+                out.push_str(&format!("            ID: {}\n", act.entry_id));
+                out.push_str(&format!("         Title: {}\n", act.title));
+                out.push_str(&format!("       Version: {}\n", act.version));
+                out.push_str(&format!("         Linux: {}\n", act.linux));
+                if let Some(k) = act.kernel {
+                    out.push_str(&format!(
+                        "        Kernel: {} ({}, wasm={})\n",
+                        k.name, k.architecture, k.wasm_path
+                    ));
+                }
+                if act.oneshot_used {
+                    out.push_str("       OneShot: yes (consumed)\n");
+                }
+                if act.fallback_used {
+                    out.push_str("      Fallback: yes (fell back to local root)\n");
+                }
+            }
+            (out, Vec::new(), 0)
+        }
+
+        "list" => {
+            let loader = read_loader(&esp);
+            let oneshot = read_oneshot(&esp);
+            let entries = read_entries(&esp);
+            let default_id = resolve_boot_entry(&entries, &loader, None).map(|e| e.id.clone());
+            let active_id = fs::read_to_string(ACTIVE_BOOT_ENTRY_PATH)
+                .ok()
+                .and_then(|s| serde_json::from_str::<ActiveBootEntry>(&s).ok())
+                .map(|a| a.entry_id);
+
+            if json_mode {
+                let items: Vec<_> = entries
+                    .iter()
+                    .map(|e| {
+                        let kpath = kernel_artifact_path(&esp, &e.linux);
+                        let kernel_valid = fs::read(&kpath)
+                            .ok()
+                            .and_then(|b| parse_kernel_descriptor(&b).ok())
+                            .is_some();
+                        json!({
+                            "id": e.id,
+                            "title": e.title,
+                            "version": e.version,
+                            "sort_key": e.sort_key,
+                            "linux": e.linux,
+                            "initrd": e.initrd,
+                            "options": e.cmdline(),
+                            "is_default": default_id.as_deref() == Some(e.id.as_str()),
+                            "is_oneshot": oneshot.as_deref() == Some(e.id.as_str()),
+                            "is_selected": active_id.as_deref() == Some(e.id.as_str()),
+                            "kernel_valid": kernel_valid,
+                        })
+                    })
+                    .collect();
+                return (
+                    format!(
+                        "{}\n",
+                        serde_json::to_string_pretty(&json!({ "entries": items })).unwrap()
+                    ),
+                    Vec::new(),
+                    0,
+                );
+            }
+
+            if entries.is_empty() {
+                return ("No boot loader entries found.\n".into(), Vec::new(), 0);
+            }
+            let mut out = String::from("Boot Loader Entries:\n");
+            for e in &entries {
+                let mut tags = Vec::new();
+                if default_id.as_deref() == Some(e.id.as_str()) {
+                    tags.push("default");
+                }
+                if oneshot.as_deref() == Some(e.id.as_str()) {
+                    tags.push("oneshot");
+                }
+                if active_id.as_deref() == Some(e.id.as_str()) {
+                    tags.push("selected");
+                }
+                let tag_suffix = if tags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", tags.join(", "))
+                };
+                out.push_str(&format!("        title: {}{}\n", e.title, tag_suffix));
+                out.push_str(&format!("           id: {}\n", e.id));
+                if let Some(ref v) = e.version {
+                    out.push_str(&format!("      version: {v}\n"));
+                }
+                out.push_str(&format!("        linux: {}\n", e.linux));
+                for initrd in &e.initrd {
+                    out.push_str(&format!("       initrd: {initrd}\n"));
+                }
+                let cmd = e.cmdline();
+                if !cmd.is_empty() {
+                    out.push_str(&format!("      options: {cmd}\n"));
+                }
+                out.push('\n');
+            }
+            (out, Vec::new(), 0)
+        }
+
+        "set-default" => {
+            if let Err(e) = require_root(override_uid, "set-default") {
+                return (String::new(), vec![e], 1);
+            }
+            let Some(target) = rest.first().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+                return (
+                    String::new(),
+                    vec!["bootctl: set-default requires ENTRY id".into()],
+                    2,
+                );
+            };
+            let entries = read_entries(&esp);
+            if !entries.iter().any(|e| e.id == target || abi::boot::bls_glob_match(target, &e.id)) {
+                return (
+                    String::new(),
+                    vec![format!("bootctl: entry '{target}' not found in {}/loader/entries", esp.display())],
+                    1,
+                );
+            }
+            let mut loader = read_loader(&esp);
+            loader.default = Some(target.to_string());
+            if let Err(e) = write_text_file(&esp.join("loader/loader.conf"), &format_loader_conf(&loader)) {
+                return (String::new(), vec![e], 1);
+            }
+            (format!("Default boot entry set to {target}\n"), Vec::new(), 0)
+        }
+
+        "set-oneshot" => {
+            if let Err(e) = require_root(override_uid, "set-oneshot") {
+                return (String::new(), vec![e], 1);
+            }
+            let oneshot_file = esp.join("loader/oneshot");
+            let target = rest.first().map(|s| s.trim()).unwrap_or("");
+            if target.is_empty() {
+                let _ = fs::remove_file(&oneshot_file);
+                return ("Cleared one-shot boot entry\n".into(), Vec::new(), 0);
+            }
+            let entries = read_entries(&esp);
+            if !entries.iter().any(|e| e.id == target || abi::boot::bls_glob_match(target, &e.id)) {
+                return (
+                    String::new(),
+                    vec![format!("bootctl: entry '{target}' not found in {}/loader/entries", esp.display())],
+                    1,
+                );
+            }
+            if let Err(e) = write_text_file(&oneshot_file, &format!("{target}\n")) {
+                return (String::new(), vec![e], 1);
+            }
+            (format!("One-shot boot entry set to {target}\n"), Vec::new(), 0)
+        }
+
+        "set-timeout" => {
+            if let Err(e) = require_root(override_uid, "set-timeout") {
+                return (String::new(), vec![e], 1);
+            }
+            let Some(raw) = rest.first().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+                return (
+                    String::new(),
+                    vec!["bootctl: set-timeout requires SECONDS, menu-force, or menu-hidden".into()],
+                    2,
+                );
+            };
+            let timeout = match raw {
+                "menu-force" => LoaderTimeout::MenuForce,
+                "menu-hidden" => LoaderTimeout::MenuHidden,
+                n => match n.parse::<u32>() {
+                    Ok(secs) => LoaderTimeout::Seconds(secs),
+                    Err(_) => {
+                        return (
+                            String::new(),
+                            vec![format!("bootctl: invalid timeout '{raw}'")],
+                            2,
+                        );
+                    }
+                },
+            };
+            let mut loader = read_loader(&esp);
+            loader.timeout = timeout;
+            if let Err(e) = write_text_file(&esp.join("loader/loader.conf"), &format_loader_conf(&loader)) {
+                return (String::new(), vec![e], 1);
+            }
+            (format!("Boot menu timeout set to {raw}\n"), Vec::new(), 0)
+        }
+
+        "add" => {
+            if let Err(e) = require_root(override_uid, "add") {
+                return (String::new(), vec![e], 1);
+            }
+            let Some(raw_id) = rest.first() else {
+                return (
+                    String::new(),
+                    vec!["bootctl: add requires entry ID".into()],
+                    2,
+                );
+            };
+            let id = if raw_id.ends_with(".conf") {
+                raw_id.clone()
+            } else {
+                format!("{raw_id}.conf")
+            };
+            if !valid_bls_entry_id(&id) {
+                return (
+                    String::new(),
+                    vec![format!("bootctl: invalid entry id '{id}'")],
+                    2,
+                );
+            }
+            let mut title: Option<String> = None;
+            let mut linux: Option<String> = None;
+            let mut version: Option<String> = None;
+            let mut sort_key: Option<String> = None;
+            let mut initrd: Vec<String> = Vec::new();
+            let mut options: Vec<String> = Vec::new();
+            let mut j = 1;
+            while j < rest.len() {
+                match rest[j].as_str() {
+                    "--title" => {
+                        title = rest.get(j + 1).cloned();
+                        j += 2;
+                    }
+                    "--linux" => {
+                        linux = rest.get(j + 1).cloned();
+                        j += 2;
+                    }
+                    "--version" => {
+                        version = rest.get(j + 1).cloned();
+                        j += 2;
+                    }
+                    "--sort-key" => {
+                        sort_key = rest.get(j + 1).cloned();
+                        j += 2;
+                    }
+                    "--initrd" => {
+                        if let Some(v) = rest.get(j + 1) {
+                            initrd.push(v.clone());
+                        }
+                        j += 2;
+                    }
+                    "--options" => {
+                        if let Some(v) = rest.get(j + 1) {
+                            options.push(v.clone());
+                        }
+                        j += 2;
+                    }
+                    bad => {
+                        return (
+                            String::new(),
+                            vec![format!("bootctl: unknown option '{bad}'")],
+                            2,
+                        );
+                    }
+                }
+            }
+            let Some(linux) = linux else {
+                return (
+                    String::new(),
+                    vec!["bootctl: add requires --linux PATH".into()],
+                    2,
+                );
+            };
+            let entry = BlsEntry {
+                id: id.clone(),
+                title: title.unwrap_or_else(|| id.trim_end_matches(".conf").to_string()),
+                version,
+                machine_id: None,
+                sort_key,
+                linux,
+                initrd,
+                options,
+                architecture: Some("wasm32".into()),
+            };
+            let dst = esp.join("loader/entries").join(&id);
+            if let Err(e) = write_text_file(&dst, &format_bls_entry(&entry)) {
+                return (String::new(), vec![e], 1);
+            }
+            (format!("Installed BLS entry {}\n", dst.display()), Vec::new(), 0)
+        }
+
+        "remove" => {
+            if let Err(e) = require_root(override_uid, "remove") {
+                return (String::new(), vec![e], 1);
+            }
+            let force = rest.iter().any(|a| a == "--force" || a == "-f");
+            let Some(raw_id) = rest.iter().find(|a| !a.starts_with('-')) else {
+                return (String::new(), vec!["bootctl: remove requires entry ID".into()], 2);
+            };
+            let id = if raw_id.ends_with(".conf") {
+                raw_id.clone()
+            } else {
+                format!("{raw_id}.conf")
+            };
+            if !valid_bls_entry_id(&id) {
+                return (String::new(), vec![format!("bootctl: invalid entry id '{id}'")], 2);
+            }
+            let entries = read_entries(&esp);
+            if entries.len() <= 1 && !force {
+                return (
+                    String::new(),
+                    vec!["bootctl: refusing to remove the sole remaining boot entry (pass --force to override)".into()],
+                    1,
+                );
+            }
+            let target = esp.join("loader/entries").join(&id);
+            if let Err(e) = fs::remove_file(&target) {
+                return (
+                    String::new(),
+                    vec![format!("bootctl: remove {}: {e}", target.display())],
+                    1,
+                );
+            }
+            (format!("Removed BLS entry {id}\n"), Vec::new(), 0)
+        }
+
+        "install" | "update" => {
+            if let Err(e) = require_root(override_uid, cmd) {
+                return (String::new(), vec![e], 1);
+            }
+            let version = "2.0.0-os";
+            let loader_path = esp.join("loader/loader.conf");
+            if !loader_path.exists() {
+                if let Err(e) = write_text_file(&loader_path, &default_loader_conf_text()) {
+                    return (String::new(), vec![e], 1);
+                }
+            }
+            let entry_path = esp.join("loader/entries").join(BOOT_DEFAULT_ENTRY_ID);
+            if !entry_path.exists() {
+                let root_uuid = fs::read_to_string("/run/os/root")
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                    .and_then(|v| v["volume_uuid"].as_str().map(str::to_string));
+                let entry = default_local_bls_entry(root_uuid.as_deref(), version);
+                if let Err(e) = write_text_file(&entry_path, &format_bls_entry(&entry)) {
+                    return (String::new(), vec![e], 1);
+                }
+            }
+            let k_rel = BOOT_DEFAULT_KERNEL_PATH.trim_start_matches("/boot/");
+            let i_rel = BOOT_DEFAULT_INITRD_PATH.trim_start_matches("/boot/");
+            let kernel_path = esp.join(k_rel);
+            let initrd_path = esp.join(i_rel);
+            let k_json = serde_json::to_string_pretty(&default_kernel_descriptor(version))
+                .unwrap_or_default()
+                + "\n";
+            let i_json = serde_json::to_string_pretty(&default_initramfs_descriptor(version))
+                .unwrap_or_default()
+                + "\n";
+            if let Err(e) = write_text_file(&kernel_path, &k_json) {
+                return (String::new(), vec![e], 1);
+            }
+            if let Err(e) = write_text_file(&initrd_path, &i_json) {
+                return (String::new(), vec![e], 1);
+            }
+            let _ = BOOT_LOADER_DIR;
+            let _ = BOOT_LOADER_CONF;
+            let _ = BOOT_ENTRIES_DIR;
+            let _ = BOOT_ONESHOT_PATH;
+            (
+                format!("Boot loader installed/updated in {}\n", esp.display()),
+                Vec::new(),
+                0,
+            )
+        }
+
+        other => (
+            String::new(),
+            vec![format!("bootctl: unknown command '{other}'; bootctl -h shows usage")],
+            2,
+        ),
+    }
+}
+
+pub fn run(args: &[String]) -> i32 {
+    let (out, errs, code) = run_with_context(args, Path::new(BOOT_DIR), None);
+    if !out.is_empty() {
+        print!("{out}");
+    }
+    for e in errs {
+        eprintln!("{e}");
+    }
+    code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn bootctl_install_add_list_set_default_oneshot_and_remove() {
+        let dir = std::env::temp_dir().join(format!("os-bootctl-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Non-root cannot mutate /boot.
+        let (_, errs, code) = run_with_context(&s(&["install"]), &dir, Some(1000));
+        assert_eq!(code, 1);
+        assert!(errs[0].contains("Permission denied"));
+
+        // Root installs default BLS tree.
+        let (_, errs, code) = run_with_context(&s(&["install"]), &dir, Some(0));
+        assert_eq!(code, 0, "errs={errs:?}");
+        assert!(dir.join("loader/loader.conf").exists());
+        assert!(dir.join("loader/entries/os-local.conf").exists());
+        assert!(dir.join("vmlinuz-os-wasm").exists());
+
+        // Add custom multi-kernel entry.
+        let (_, errs, code) = run_with_context(
+            &s(&[
+                "add",
+                "os-alt",
+                "--title",
+                "OS Alt Kernel",
+                "--linux",
+                "/vmlinuz-os-wasm",
+                "--version",
+                "2.5.0",
+                "--options",
+                "root=cowfs:UUID=test rw quiet",
+            ]),
+            &dir,
+            Some(0),
+        );
+        assert_eq!(code, 0, "errs={errs:?}");
+
+        // Set default & oneshot.
+        let (_, errs, code) = run_with_context(&s(&["set-default", "os-alt.conf"]), &dir, Some(0));
+        assert_eq!(code, 0, "errs={errs:?}");
+        let (_, errs, code) =
+            run_with_context(&s(&["set-oneshot", "os-local.conf"]), &dir, Some(0));
+        assert_eq!(code, 0, "errs={errs:?}");
+        let (_, errs, code) = run_with_context(&s(&["set-timeout", "5"]), &dir, Some(0));
+        assert_eq!(code, 0, "errs={errs:?}");
+
+        let (out, errs, code) = run_with_context(&s(&["list", "--json"]), &dir, Some(1000));
+        assert_eq!(code, 0, "errs={errs:?}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let entries = v["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        let alt = entries.iter().find(|e| e["id"] == "os-alt.conf").unwrap();
+        assert_eq!(alt["is_default"], true);
+        assert_eq!(alt["kernel_valid"], true);
+        let loc = entries.iter().find(|e| e["id"] == "os-local.conf").unwrap();
+        assert_eq!(loc["is_oneshot"], true);
+
+        // Remove entry cleanly.
+        let (_, errs, code) = run_with_context(&s(&["remove", "os-alt"]), &dir, Some(0));
+        assert_eq!(code, 0, "errs={errs:?}");
+        // Refuses to remove sole remaining entry without --force.
+        let (_, _, code) = run_with_context(&s(&["remove", "os-local"]), &dir, Some(0));
+        assert_eq!(code, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

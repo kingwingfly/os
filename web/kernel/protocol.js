@@ -103,11 +103,37 @@ export function kernelPort() {
       for (const listener of listeners.get('*') ?? []) listener(data);
     }
   };
+  let pendingBootOverride = null;
+  if (typeof globalThis.location !== 'undefined') {
+    try {
+      const qs = new URLSearchParams(globalThis.location.search);
+      const qEntry = qs.get('boot_entry')?.trim() || null;
+      const qCmdline = qs.get('cmdline')?.trim() || null;
+      let stored = null;
+      try {
+        const raw = globalThis.sessionStorage?.getItem('os-boot-override');
+        if (raw) {
+          globalThis.sessionStorage.removeItem('os-boot-override');
+          stored = JSON.parse(raw);
+        }
+      } catch { /* ignore storage errors */ }
+      const bootEntry = qEntry || (typeof stored?.bootEntry === 'string' && stored.bootEntry.trim() ? stored.bootEntry.trim() : null);
+      const cmdlineOverride = qCmdline || (typeof stored?.cmdlineOverride === 'string' && stored.cmdlineOverride.trim() ? stored.cmdlineOverride.trim() : null);
+      if (bootEntry || cmdlineOverride) {
+        pendingBootOverride = {
+          ...(bootEntry ? { bootEntry } : {}),
+          ...(cmdlineOverride ? { cmdlineOverride } : {}),
+        };
+      }
+    } catch { /* ignore */ }
+  }
   // Each request says which tab asks, once the tab holds its lock.
   const request = (type, args = {}, transfer = []) => holding.then(() => new Promise((resolve, reject) => {
     const id = ++next;
     pending.set(id, { resolve, reject });
-    try { port.postMessage({ v: VERSION, id, type, args, tab }, transfer); }
+    const bootOverride = pendingBootOverride;
+    pendingBootOverride = null;
+    try { port.postMessage({ v: VERSION, id, type, args, tab, ...(bootOverride ? { bootOverride } : {}) }, transfer); }
     catch (error) { pending.delete(id); reject(error); }
   }));
   const hello = (versions = [VERSION], boundary = 'host-adapter') => holding.then(() => new Promise((resolve, reject) => {

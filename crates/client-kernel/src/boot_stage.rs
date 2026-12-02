@@ -1690,6 +1690,16 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
         };
         let info_bytes = serde_json::to_vec_pretty(&info).map_err(|_| Errno::EIO)?;
         write_file_on_vfs(&self.vfs, MOUNTED_ROOT_INFO_PATH, &info_bytes, 0o444).await?;
+        let _ = crate::linux_boot::prepare_linux_boot_at_prefix(
+            &self.vfs,
+            "/sysroot",
+            None,
+            self.boot_profile.generation.as_deref(),
+            true,
+            None,
+            None,
+        )
+        .await;
         self.cowfs = None;
         self.home_cowfs = None;
         self.mounted_root = Some(info);
@@ -1918,6 +1928,16 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
         };
         let info_bytes = serde_json::to_vec_pretty(&info).map_err(|_| Errno::EIO)?;
         write_file_on_vfs(&self.vfs, MOUNTED_ROOT_INFO_PATH, &info_bytes, 0o444).await?;
+        let _ = crate::linux_boot::prepare_linux_boot_at_prefix(
+            &self.vfs,
+            "/sysroot",
+            Some(volume_uuid),
+            self.boot_profile.generation.as_deref(),
+            false,
+            None,
+            None,
+        )
+        .await;
         self.cowfs = Some(snap_fs);
         self.home_cowfs = home_cowfs;
         self.mounted_root = Some(info);
@@ -2036,6 +2056,16 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
         }
 
         self.mount_stage2_usr_and_tmp(now).await?;
+        let _ = crate::linux_boot::prepare_linux_boot_at_prefix(
+            &self.vfs,
+            "/sysroot",
+            Some(info.volume_uuid.as_str()),
+            self.boot_profile.generation.as_deref(),
+            !info.ephemeral_if_unmodified,
+            None,
+            None,
+        )
+        .await;
         self.cowfs = Some(opened.fs);
         self.dirty_flush_guard = Some(dirty_guard);
         self.home_cowfs = home_cowfs;
@@ -2934,6 +2964,11 @@ impl OfflineBootRuntime {
 
     pub fn status(&self) -> Result<JsValue, JsValue> {
         crate::cowfs_bridge::to_js_json(&self.inner.status())
+    }
+
+    pub async fn boot_menu_inspect(&self) -> Result<JsValue, JsValue> {
+        let snap = crate::linux_boot::inspect_boot_menu(self.inner.vfs()).await;
+        crate::cowfs_bridge::to_js_json(&snap)
     }
 
     pub async fn read_file(&self, path: String, sudo: Option<bool>) -> Result<Vec<u8>, JsValue> {

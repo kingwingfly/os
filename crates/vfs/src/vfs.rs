@@ -207,6 +207,7 @@ pub struct ResolvedExec {
 pub type ProcSnapshotHook = Rc<dyn Fn(u32) -> Option<ProcMetaSnapshot>>;
 pub type ProcListHook = Rc<dyn Fn() -> Vec<u32>>;
 pub type UptimeHook = Rc<dyn Fn() -> u64>;
+pub type CmdlineHook = Rc<dyn Fn() -> String>;
 
 pub struct ProcessCtx {
     pub pid: u32,
@@ -231,6 +232,7 @@ struct VfsInner {
     proc_snapshot: RefCell<Option<ProcSnapshotHook>>,
     proc_list: RefCell<Option<ProcListHook>>,
     uptime_clock: RefCell<Option<UptimeHook>>,
+    cmdline: RefCell<Option<CmdlineHook>>,
 }
 
 impl VfsInner {
@@ -328,6 +330,13 @@ impl ProcBridge for VfsInner {
             .borrow()
             .as_ref()
             .map_or(0, |clock| clock())
+    }
+
+    fn cmdline(&self) -> String {
+        self.cmdline
+            .borrow()
+            .as_ref()
+            .map_or_else(String::new, |hook| hook())
     }
 }
 
@@ -465,6 +474,7 @@ impl Vfs {
                 proc_snapshot: RefCell::new(None),
                 proc_list: RefCell::new(None),
                 uptime_clock: RefCell::new(None),
+                cmdline: RefCell::new(None),
             }),
         })
     }
@@ -501,6 +511,17 @@ impl Vfs {
     /// Install an instance uptime clock (seconds since boot) for local `/proc/uptime` rendering.
     pub fn set_uptime_hook(&self, hook: UptimeHook) {
         *self.inner.uptime_clock.borrow_mut() = Some(hook);
+    }
+
+    /// Install a dynamic kernel command-line hook for `/proc/cmdline` rendering.
+    pub fn set_cmdline_hook(&self, hook: CmdlineHook) {
+        *self.inner.cmdline.borrow_mut() = Some(hook);
+    }
+
+    /// Set a static kernel command line rendered at `/proc/cmdline`.
+    pub fn set_cmdline(&self, cmdline: impl Into<String>) {
+        let line = cmdline.into();
+        self.set_cmdline_hook(Rc::new(move || line.clone()));
     }
 
     /// Attach or update a static `ProcMetaSnapshot` on a specific process context.

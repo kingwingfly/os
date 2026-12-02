@@ -22,6 +22,7 @@ pub mod gui_bridge;
 mod helper;
 mod hostfs;
 pub mod kubelet_bridge;
+pub mod linux_boot;
 mod local_accounts;
 pub mod mountd_bridge;
 mod mounts;

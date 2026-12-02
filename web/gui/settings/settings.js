@@ -277,6 +277,8 @@
       ]);
     }
 
+    renderBootSection(state.boot || {}, busy);
+
     const pathEl = root.querySelector('[data-settings-path]');
     if (pathEl && state.settings_path) pathEl.textContent = state.settings_path;
 
@@ -299,6 +301,114 @@
     }
 
     renderIamSection(cloud, signedIn);
+  }
+
+  function renderBootSection(boot, busy) {
+    const cmdEl = root.querySelector('[data-boot-cmdline]');
+    if (cmdEl) cmdEl.textContent = boot.cmdline || '(not set)';
+
+    const timeoutBadge = root.querySelector('[data-boot-timeout-badge]');
+    const rawTimeout = boot.loader_timeout || '0';
+    if (timeoutBadge) {
+      timeoutBadge.textContent = /^\d+$/.test(rawTimeout)
+        ? `timeout: ${rawTimeout}s`
+        : `timeout: ${rawTimeout}`;
+    }
+    const timeoutSel = root.querySelector('[data-boot-timeout-select]');
+    if (timeoutSel && [...timeoutSel.options].some(o => o.value === rawTimeout)) {
+      timeoutSel.value = rawTimeout;
+      timeoutSel.disabled = busy;
+    }
+
+    const entriesList = root.querySelector('[data-boot-entries-list]');
+    if (entriesList) {
+      entriesList.replaceChildren();
+      const entries = Array.isArray(boot.entries) ? boot.entries : [];
+      if (!entries.length) {
+        entriesList.append(el('div', 'iam-empty', 'No BLS entries found in /boot/loader/entries/. Run sudo bootctl install.'));
+      } else {
+        const activeId = boot.active_entry?.entry_id || null;
+        for (const entry of entries) {
+          const row = el('div', 'iam-row');
+          const main = el('div', 'iam-row-main');
+          const title = el('div', 'iam-row-title');
+          title.append(el('strong', null, entry.title || entry.id), el('code', null, entry.id));
+          if (entry.id === boot.loader_default) title.append(el('span', 'badge badge-accent', 'Default'));
+          if (entry.id === boot.oneshot) title.append(el('span', 'badge badge-online', 'One-Shot'));
+          if (entry.id === activeId) title.append(el('span', 'badge badge-online', 'Booted'));
+          main.append(title);
+          const optsStr = Array.isArray(entry.options) ? entry.options.join(' ') : '';
+          main.append(el('span', 'iam-row-sub', `linux=${entry.linux}${entry.version ? ` · ver=${entry.version}` : ''}${optsStr ? ` · ${optsStr}` : ''}`));
+          const acts = el('div', 'iam-row-actions');
+          if (entry.id !== boot.loader_default) {
+            const defBtn = el('button', 'btn-secondary', 'Set Default');
+            defBtn.type = 'button';
+            defBtn.disabled = busy;
+            defBtn.dataset.bootSetDefault = entry.id;
+            acts.append(defBtn);
+          }
+          const oneBtn = el('button', 'btn-secondary', entry.id === boot.oneshot ? 'Clear One-Shot' : 'Boot Once');
+          oneBtn.type = 'button';
+          oneBtn.disabled = busy;
+          oneBtn.dataset.bootSetOneshot = entry.id === boot.oneshot ? '' : entry.id;
+          acts.append(oneBtn);
+          row.append(main, acts);
+          entriesList.append(row);
+        }
+      }
+    }
+
+    const fstabList = root.querySelector('[data-boot-fstab-list]');
+    if (fstabList) {
+      fstabList.replaceChildren();
+      const rows = Array.isArray(boot.fstab) ? boot.fstab : [];
+      if (!rows.length) {
+        fstabList.append(el('div', 'iam-empty', 'No entries in /etc/fstab.'));
+      } else {
+        for (const f of rows) {
+          const row = el('div', 'iam-row');
+          const main = el('div', 'iam-row-main');
+          const title = el('div', 'iam-row-title');
+          title.append(el('strong', null, f.file), el('span', 'badge', f.vfstype), el('code', null, f.spec));
+          main.append(title);
+          main.append(el('span', 'iam-row-sub', `options=${f.options} · dump=${f.freq} pass=${f.passno}`));
+          row.append(main);
+          fstabList.append(row);
+        }
+      }
+    }
+
+    const cryptList = root.querySelector('[data-boot-crypt-list]');
+    if (cryptList) {
+      cryptList.replaceChildren();
+      const active = Array.isArray(boot.crypt_active) ? boot.crypt_active : [];
+      const configured = Array.isArray(boot.crypttab) ? boot.crypttab : [];
+      if (!active.length && !configured.length) {
+        cryptList.append(el('div', 'iam-empty', 'No encrypted volumes configured in /etc/crypttab. Use sudo cryptsetup luksFormat to create an OSLUKS1 volume.'));
+      } else {
+        for (const m of active) {
+          const row = el('div', 'iam-row');
+          const main = el('div', 'iam-row-main');
+          const title = el('div', 'iam-row-title');
+          title.append(el('strong', null, m.mapper_path), el('span', 'badge badge-online', 'Unlocked'), el('code', null, m.cipher));
+          main.append(title);
+          main.append(el('span', 'iam-row-sub', `backing=${m.backing_device} · uuid=${m.uuid}`));
+          row.append(main);
+          cryptList.append(row);
+        }
+        for (const c of configured) {
+          if (active.some(a => a.name === c.name)) continue;
+          const row = el('div', 'iam-row');
+          const main = el('div', 'iam-row-main');
+          const title = el('div', 'iam-row-title');
+          title.append(el('strong', null, `/dev/mapper/${c.name}`), el('span', 'badge', 'Locked / Inactive'), el('code', null, c.device));
+          main.append(title);
+          main.append(el('span', 'iam-row-sub', `keyfile=${c.key_file || 'none'} · options=${(c.options || []).join(',') || 'luks'}`));
+          row.append(main);
+          cryptList.append(row);
+        }
+      }
+    }
   }
 
   function currentIamResourceId() {
@@ -1355,6 +1465,21 @@
     }
     if (e.target.closest('[data-pref-fullscreen]') && state) {
       send({ t: 'set_fullscreen', active: !state.fullscreen });
+      return;
+    }
+    const bootDefBtn = e.target.closest('[data-boot-set-default]');
+    if (bootDefBtn) {
+      send({ t: 'set_boot_default', entry_id: bootDefBtn.dataset.bootSetDefault || '' });
+      return;
+    }
+    const bootOneBtn = e.target.closest('[data-boot-set-oneshot]');
+    if (bootOneBtn) {
+      send({ t: 'set_boot_oneshot', entry_id: bootOneBtn.dataset.bootSetOneshot || '' });
+      return;
+    }
+    if (e.target.closest('[data-boot-timeout-apply]')) {
+      const val = root.querySelector('[data-boot-timeout-select]')?.value || '0';
+      send({ t: 'set_boot_timeout', timeout: val });
     }
   });
 

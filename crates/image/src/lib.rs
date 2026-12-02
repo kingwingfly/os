@@ -360,7 +360,8 @@ impl Image {
             }
             Kind::RootTemplate => {
                 !below(path, "/etc/os-trust")
-                    && (below(path, "/etc")
+                    && (below(path, "/boot")
+                        || below(path, "/etc")
                         || below(path, "/var")
                         || below(path, "/root")
                         || below(path, "/home")
@@ -373,7 +374,9 @@ impl Image {
                                     | "/mnt"
                                     | "/mnt/cloud"
                                     | "/mnt/local"
+                                    | "/mnt/public"
                                     | "/mnt/shared"
+                                    | "/mnt/sysroots"
                                     | "/opt"
                                     | "/opt/private"
                                     | "/proc"

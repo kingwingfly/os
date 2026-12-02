@@ -272,15 +272,20 @@ fn root_template(out: &Path, name: &str) -> Result<Image> {
     let mut entries = vec![
         directory("/"),
         directory("/boot"),
+        directory("/boot/loader"),
+        directory("/boot/loader/entries"),
         directory("/dev"),
         directory("/dev/pts"),
         directory("/etc"),
+        directory_mode("/etc/cryptsetup-keys.d", 0, 0, 0o700),
         directory("/home"),
         directory_mode("/home/user", 1000, 1000, 0o750),
         directory("/mnt"),
         directory("/mnt/cloud"),
         directory("/mnt/local"),
+        directory("/mnt/public"),
         directory("/mnt/shared"),
+        directory("/mnt/sysroots"),
         directory("/opt"),
         directory("/opt/private"),
         directory_mode("/proc", 0, 0, 0o555),
@@ -296,7 +301,35 @@ fn root_template(out: &Path, name: &str) -> Result<Image> {
         directory("/var/log"),
         directory_mode("/var/tmp", 0, 0, 0o1777),
     ];
+    let loader_conf = abi::boot::default_loader_conf_text();
+    let local_bls = abi::boot::format_bls_entry(&abi::boot::default_local_bls_entry(None, "2.0.0-os"));
+    let kernel_desc = serde_json::to_string_pretty(&abi::boot::default_kernel_descriptor("2.0.0-os"))
+        .unwrap_or_default()
+        + "\n";
+    let initrd_desc = serde_json::to_string_pretty(&abi::boot::default_initramfs_descriptor("2.0.0-os"))
+        .unwrap_or_default()
+        + "\n";
+    let fstab_text = abi::boot::default_fstab(None);
+    let crypttab_text = abi::boot::default_crypttab();
     let defaults: &[(&str, u16, &[u8])] = &[
+        (abi::boot::BOOT_LOADER_CONF, 0o644, loader_conf.as_bytes()),
+        (
+            "/boot/loader/entries/os-local.conf",
+            0o644,
+            local_bls.as_bytes(),
+        ),
+        (
+            abi::boot::BOOT_DEFAULT_KERNEL_PATH,
+            0o644,
+            kernel_desc.as_bytes(),
+        ),
+        (
+            abi::boot::BOOT_DEFAULT_INITRD_PATH,
+            0o644,
+            initrd_desc.as_bytes(),
+        ),
+        (abi::boot::FSTAB_PATH, 0o644, fstab_text.as_bytes()),
+        (abi::boot::CRYPTTAB_PATH, 0o600, crypttab_text.as_bytes()),
         (
             "/etc/passwd",
             0o644,

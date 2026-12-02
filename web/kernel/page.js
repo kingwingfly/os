@@ -210,6 +210,9 @@ export function machineInit() {
 export function bootStatus() {
   return kernelCall('boot_status');
 }
+export function bootMenuInspect() {
+  return kernelCall('boot_menu_inspect');
+}
 export function closeCleanRoot() {
   return kernelCall('close_clean_root');
 }

@@ -4,9 +4,11 @@ use os_core::{bin, cli, text};
 use os_userland::{Io, Sys};
 use std::io::{self, BufRead, Write};
 mod accelerator;
+mod bootctl;
 mod chroot;
 mod cowfs;
 mod cowfsck;
+mod cryptsetup;
 mod exportctl;
 mod findmnt;
 mod iamctl;
@@ -129,6 +131,12 @@ fn main() {
     }
     if args[0] == "tunctl" {
         std::process::exit(tunctl::run(&args[1..]));
+    }
+    if args[0] == "bootctl" {
+        std::process::exit(bootctl::run(&args[1..]));
+    }
+    if args[0] == "cryptsetup" {
+        std::process::exit(cryptsetup::run(&args[1..]));
     }
     if args[0] == "chroot" {
         std::process::exit(chroot::run(&args[1..]));

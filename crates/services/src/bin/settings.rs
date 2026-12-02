@@ -23,7 +23,8 @@ use os_posix::socket::{UnixListener, UnixStream};
 use os_services::gui_doc::{DocChunkAssembler, chunk_document_message};
 use os_services::settings::{
     SETTINGS_REL_PATH, SettingsControlReply, SettingsControlReq, SettingsCore, SettingsHostMsg,
-    SettingsSection, SettingsUiMsg, load_settings_file, normalize_theme, save_settings_file_atomic,
+    SettingsSection, SettingsUiMsg, load_settings_file, normalize_theme, read_system_boot_summary,
+    save_settings_file_atomic,
 };
 use serde_json::{Value, json};
 
@@ -350,6 +351,28 @@ struct SettingsApp {
     closing: bool,
 }
 
+fn run_bootctl_cmd(uid: u32, sub_args: &[String]) -> Result<(), String> {
+    let mut argv = Vec::with_capacity(sub_args.len() + 2);
+    if uid != 0 {
+        argv.push("/usr/bin/sudo".to_string());
+    }
+    argv.push("/usr/bin/bootctl".to_string());
+    argv.extend_from_slice(sub_args);
+    let child = os_posix::process::spawn(&argv, os_posix::process::Stdin::Null)
+        .map_err(|e| format!("failed to launch bootctl: {e}"))?;
+    let status = child
+        .wait()
+        .map_err(|e| format!("bootctl wait failed: {e}"))?;
+    if status.code() == Some(0) {
+        Ok(())
+    } else {
+        Err(format!(
+            "bootctl exited with status {}",
+            status.code().unwrap_or(1)
+        ))
+    }
+}
+
 impl SettingsApp {
     fn queue_seat(&mut self, kind: PendingSeatReq, req: &ClientReq) -> Result<(), Errno> {
         self.seat.queue(req)?;
@@ -376,6 +399,7 @@ impl SettingsApp {
     }
 
     fn push_snapshot(&mut self) -> Result<(), Errno> {
+        self.core.boot = read_system_boot_summary();
         let msg = self.core.snapshot_msg();
         self.send_doc_msg(&msg)
     }
@@ -525,6 +549,48 @@ impl SettingsApp {
                 })?;
             }
             SettingsUiMsg::SetCloudBootPref { pref } => {
+                // Mirror Cloud Boot pin directly into real `/boot/loader/entries/*.conf` &
+                // `/boot/loader/loader.conf` via `bootctl` (#125)!
+                if let Some(ref p) = pref
+                    && p.pin_default
+                {
+                    let bls = abi::boot::cloud_sysroot_bls_entry(
+                        &p.org_slug,
+                        &p.namespace_slug,
+                        &p.sysroot_slug,
+                        p.backing.as_str(),
+                        p.read_only,
+                        "2.0.0-os",
+                    );
+                    let _ = run_bootctl_cmd(
+                        self.uid,
+                        &[
+                            "add".into(),
+                            bls.id.clone(),
+                            "--title".into(),
+                            bls.title.clone(),
+                            "--linux".into(),
+                            bls.linux.clone(),
+                            "--initrd".into(),
+                            "/initramfs-os.img".into(),
+                            "--version".into(),
+                            "2.0.0-os".into(),
+                            "--sort-key".into(),
+                            "os-cloud".into(),
+                            "--options".into(),
+                            bls.cmdline(),
+                        ],
+                    );
+                    let _ = run_bootctl_cmd(self.uid, &["set-default".into(), bls.id]);
+                } else {
+                    let _ = run_bootctl_cmd(
+                        self.uid,
+                        &[
+                            "set-default".into(),
+                            abi::boot::BOOT_DEFAULT_ENTRY_ID.into(),
+                        ],
+                    );
+                }
                 self.send_mutating_portal(PortalRequest::Account {
                     action: AccountPortalAction::SetCloudBootPref { pref },
                 })?;
@@ -583,6 +649,54 @@ impl SettingsApp {
                     status,
                     body: resp_body,
                 })?;
+            }
+            SettingsUiMsg::SetBootDefault { entry_id } => {
+                match run_bootctl_cmd(self.uid, &["set-default".into(), entry_id.clone()]) {
+                    Ok(()) => {
+                        self.core.error = None;
+                        self.core.notice = Some(format!("Default boot entry set to {entry_id}"));
+                    }
+                    Err(e) => {
+                        self.core.notice = None;
+                        self.core.error = Some(e);
+                    }
+                }
+                self.push_snapshot()?;
+            }
+            SettingsUiMsg::SetBootOneshot { entry_id } => {
+                let args = if entry_id.trim().is_empty() {
+                    vec!["set-oneshot".into()]
+                } else {
+                    vec!["set-oneshot".into(), entry_id.clone()]
+                };
+                match run_bootctl_cmd(self.uid, &args) {
+                    Ok(()) => {
+                        self.core.error = None;
+                        self.core.notice = Some(if entry_id.trim().is_empty() {
+                            "Cleared one-shot boot entry".into()
+                        } else {
+                            format!("Scheduled one-shot boot into {entry_id}")
+                        });
+                    }
+                    Err(e) => {
+                        self.core.notice = None;
+                        self.core.error = Some(e);
+                    }
+                }
+                self.push_snapshot()?;
+            }
+            SettingsUiMsg::SetBootTimeout { timeout } => {
+                match run_bootctl_cmd(self.uid, &["set-timeout".into(), timeout.clone()]) {
+                    Ok(()) => {
+                        self.core.error = None;
+                        self.core.notice = Some(format!("Boot menu timeout set to {timeout}"));
+                    }
+                    Err(e) => {
+                        self.core.notice = None;
+                        self.core.error = Some(e);
+                    }
+                }
+                self.push_snapshot()?;
             }
         }
         Ok(())
