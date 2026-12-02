@@ -472,11 +472,12 @@ function isGenerationRevoked(gen, trustRoot) {
   if (!gen || !trustRoot) return true;
   const revoked = new Set(Array.isArray(trustRoot.revoked) ? trustRoot.revoked : []);
   const keys = trustRoot.keys ?? {};
-  const signers = [];
-  if (typeof gen.signer === 'string') signers.push(gen.signer);
-  if (Array.isArray(gen.imageSigners)) signers.push(...gen.imageSigners);
-  if (signers.length === 0) return false;
-  return signers.some(k => revoked.has(k) || !keys[k]);
+  // Missing or malformed signer metadata is NEVER trusted; force recovery.
+  if (typeof gen.signer !== 'string' || !HEX64.test(gen.signer)) return true;
+  if (!Array.isArray(gen.imageSigners) || gen.imageSigners.length === 0) return true;
+  const signers = [gen.signer, ...gen.imageSigners];
+  if (!signers.every(k => typeof k === 'string' && HEX64.test(k))) return true;
+  return signers.some(k => revoked.has(k) || !Object.hasOwn(keys, k));
 }
 
 function extractReleaseSeq(release) {
@@ -1198,27 +1199,39 @@ async function readCacheHitBytes(hit) {
 
 // --- Web Lock boot-attempt guard (prevents concurrent-tab premature auto-rollback) ---
 
-async function isBootAttemptLocked(releaseId, locksApi = globalThis.navigator?.locks) {
-  if (!releaseId || !locksApi || typeof locksApi.request !== 'function') return false;
+// Returns 'locked' | 'unlocked' | 'unavailable'.
+// Missing or failing Web Locks MUST be treated as indeterminate ('unavailable') so
+// automatic crash rollback is suppressed rather than racing a live booting tab.
+async function probeBootAttemptLock(releaseId, locksApi = globalThis.navigator?.locks) {
+  if (!releaseId || !locksApi || typeof locksApi.request !== 'function') return 'unavailable';
   try {
-    return await locksApi.request(
+    const locked = await locksApi.request(
       `${BOOT_LOCK_PREFIX}${releaseId}`,
       { mode: 'exclusive', ifAvailable: true },
       lock => !lock,
     );
+    return locked ? 'locked' : 'unlocked';
   } catch {
-    return false;
+    return 'unavailable';
   }
 }
 
 async function acquireBootAttemptLock(releaseId, locksApi = globalThis.navigator?.locks) {
-  if (!releaseId || !locksApi || typeof locksApi.request !== 'function') {
-    return async () => {};
+  if (!releaseId) return async () => {};
+  if (!locksApi || typeof locksApi.request !== 'function') {
+    throw Object.assign(
+      new Error('Web Locks API is unavailable for boot attempt coordination.'),
+      { errno: 'EOPNOTSUPP' },
+    );
   }
   let releaseLock;
   const held = new Promise(resolve => { releaseLock = resolve; });
   let acquiredResolve;
-  const acquired = new Promise(resolve => { acquiredResolve = resolve; });
+  let acquiredReject;
+  const acquired = new Promise((resolve, reject) => {
+    acquiredResolve = resolve;
+    acquiredReject = reject;
+  });
   const reqPromise = locksApi.request(
     `${BOOT_LOCK_PREFIX}${releaseId}`,
     { mode: 'shared' },
@@ -1227,7 +1240,9 @@ async function acquireBootAttemptLock(releaseId, locksApi = globalThis.navigator
       return held;
     },
   );
-  reqPromise.catch(() => { acquiredResolve(); });
+  reqPromise.catch(err => {
+    acquiredReject(err ?? new Error('Failed to acquire boot attempt Web Lock.'));
+  });
   await acquired;
   return async () => {
     if (!releaseLock) return;
@@ -1385,6 +1400,24 @@ async function verifyExistingCommittedBlob(opfs, blobPath, expectedSha, expected
 
 function encodeAssetPath(path) {
   return path.split('/').map(part => encodeURIComponent(part)).join('/');
+}
+
+function decodeAssetPath(encoded) {
+  if (typeof encoded !== 'string' || !encoded.startsWith('/')) return null;
+  if (encoded === '/') return null;
+  const parts = [];
+  for (const raw of encoded.slice(1).split('/')) {
+    let part;
+    try {
+      part = decodeURIComponent(raw);
+    } catch {
+      return null;
+    }
+    if (!part || part === '.' || part === '..' || part.includes('/') || part.includes('\0')) return null;
+    parts.push(part);
+  }
+  const path = '/' + parts.join('/');
+  return validPath(path) ? path : null;
 }
 
 async function verifyInstalledManifests(opfs, releaseId, trust, cryptoApi) {
@@ -1641,8 +1674,9 @@ export function createOfflineInstaller(options = {}) {
           await opfs.writeFile(blobPath, staged);
         }
       }
-      const metaBytes = new TextEncoder().encode(JSON.stringify(meta));
-      await writeFileIfChanged(`os-releases/blob-meta/${sha}.json`, metaBytes);
+      // Blobs are content-addressed and immutable; chunk layouts are read strictly from
+      // each generation's cryptographically verified image manifest so an interrupted install
+      // with a different chunk_size can never break reads for the healthy active generation.
     }
   }
 
@@ -1823,8 +1857,6 @@ export function createOfflineInstaller(options = {}) {
             }
             const encoded = encodeAssetPath(path);
             await cacheStore.put(cacheName, `/boot/releases/${releaseId}/assets${encoded}`, bytes, mime, etag);
-            await cacheStore.put(cacheName, encoded, bytes, mime, etag);
-            if (path === '/index.html') await cacheStore.put(cacheName, '/', bytes, mime, etag);
           }
 
           // Atomically swap IndexedDB `{ durability: "strict" }` generation pointer & anchored trustRoot.
@@ -1928,22 +1960,21 @@ export function createOfflineInstaller(options = {}) {
       }
     }
 
-    // Verify Cache Storage loader assets against signed `Boot` image digests.
+    // Verify ALL Cache Storage Boot assets (entry pages, workers, imported chunks, Wasm)
+    // against the cryptographically verified `Boot` image manifest.
     if (verifyCache && cacheStore && typeof cacheStore.match === 'function') {
       const cacheName = `${CACHE_PREFIX}${releaseId}`;
-      for (const field of ['entry', 'client_kernel_js', 'client_kernel_wasm']) {
-        const assetPath = release.loader[field];
-        const expectedSha = bootMap.get(assetPath).node.sha256;
+      for (const [assetPath, entry] of bootMap.entries()) {
+        if (entry.node?.type !== 'file') continue;
+        const expectedSha = entry.node.sha256;
         const pinnedUrl = `/boot/releases/${releaseId}/assets${encodeAssetPath(assetPath)}`;
-        for (const candidateUrl of [pinnedUrl, encodeAssetPath(assetPath)]) {
-          const hit = await cacheStore.match(cacheName, candidateUrl);
-          const cachedBytes = await readCacheHitBytes(hit);
-          if (!cachedBytes) {
-            throw new Error(`Cached loader asset missing: ${candidateUrl}`);
-          }
-          if (await sha256Hex(cachedBytes, cryptoApi) !== expectedSha) {
-            throw new Error(`Cached loader asset digest mismatch: ${candidateUrl}`);
-          }
+        const hit = await cacheStore.match(cacheName, pinnedUrl);
+        const cachedBytes = await readCacheHitBytes(hit);
+        if (!cachedBytes) {
+          throw new Error(`Cached loader asset missing: ${pinnedUrl}`);
+        }
+        if (cachedBytes.byteLength !== entry.node.size || await sha256Hex(cachedBytes, cryptoApi) !== expectedSha) {
+          throw new Error(`Cached loader asset digest mismatch: ${pinnedUrl}`);
         }
       }
     }
@@ -2005,8 +2036,8 @@ export function createOfflineInstaller(options = {}) {
       // Release any prior uncompleted attempt lock held by THIS same installer instance
       // before probing whether any OTHER tab/context is currently running Stage 1 boot.
       await releaseBootLock(pre.active);
-      const bootInProgress = await isBootAttemptLocked(pre.active, locksApi);
-      if (!bootInProgress) {
+      const lockState = await probeBootAttemptLock(pre.active, locksApi);
+      if (lockState === 'unlocked') {
         // Verify rollback target against profile-wide monotonic trust BEFORE switching active!
         const expectedRev = pre.revision ?? 0;
         const failedId = pre.active;
@@ -2221,18 +2252,14 @@ export function createOfflineInstaller(options = {}) {
     }
     if (cacheStore && typeof cacheStore.match === 'function') {
       const cacheName = `${CACHE_PREFIX}${boot.releaseId}`;
-      for (const candidate of [
-        `/boot/releases/${boot.releaseId}/assets${encodeAssetPath(assetPath)}`,
-        encodeAssetPath(assetPath),
-      ]) {
-        const hit = await cacheStore.match(cacheName, candidate);
-        const bytes = await readCacheHitBytes(hit);
-        if (bytes) {
-          if (await sha256Hex(bytes, cryptoApi) !== expectedSha) {
-            throw new Error(`Cached boot asset SHA-256 mismatch for ${assetPath}`);
-          }
-          return bytes;
+      const pinnedUrl = `/boot/releases/${boot.releaseId}/assets${encodeAssetPath(assetPath)}`;
+      const hit = await cacheStore.match(cacheName, pinnedUrl);
+      const bytes = await readCacheHitBytes(hit);
+      if (bytes) {
+        if (bytes.byteLength !== entry.node.size || await sha256Hex(bytes, cryptoApi) !== expectedSha) {
+          throw new Error(`Cached boot asset SHA-256 mismatch for ${assetPath}`);
         }
+        return bytes;
       }
     }
     throw new Error(`Local boot asset unavailable offline: ${assetPath}`);
@@ -2302,32 +2329,121 @@ function hasTrustRoot(root) {
     && (root.revoked === undefined || Array.isArray(root.revoked));
 }
 
-async function authenticatedChunkIndex(state, opfs, cryptoApi) {
+const TOP_LEVEL_ENTRY_PAGES = {
+  '/': 'index.html',
+  '/index.html': 'index.html',
+  '/login': 'login.html',
+  '/login.html': 'login.html',
+  '/shell': 'shell.html',
+  '/shell.html': 'shell.html',
+  '/console': 'console.html',
+  '/console.html': 'console.html',
+};
+
+function recoveryHtmlResponse(reason) {
+  const safeReason = String(reason ?? 'Release verification failed.')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;');
+  const headers = isolatedHeaders('text/html; charset=utf-8');
+  headers.set('Cache-Control', 'no-store');
+  return new Response(
+    `<!doctype html><title>OS recovery</title><h1>The selected release cannot boot</h1><p>${safeReason}</p><a href="/?recovery=1">Open recovery</a>`,
+    { status: 503, headers },
+  );
+}
+
+async function authenticatedGenerationIndex(state, opfs, cryptoApi) {
   const { trust } = await reconcileTrustRoot(state.trustRoot, null, { allowBootstrap: false, cryptoApi });
-  const index = new Map();
-  for (const [id, gen] of Object.entries(state.generations ?? {})) {
+  const generations = new Map();
+  const allBlobLayouts = new Map();
+  const allImages = new Map();
+  const encoder = new TextEncoder();
+
+  // Process active generation first so default blob layout ordering prefers active.
+  const entries = Object.entries(state.generations ?? {});
+  entries.sort(([a], [b]) => (a === state.active ? -1 : b === state.active ? 1 : a.localeCompare(b)));
+
+  for (const [id, gen] of entries) {
     if (!HEX64.test(id) || isGenerationRevoked(gen, state.trustRoot)) continue;
     let manifests;
     try {
       manifests = await verifyInstalledManifests(opfs, id, trust, cryptoApi);
     } catch {
-      // A damaged or untrusted generation cannot vouch for any blob.
+      // A damaged or untrusted generation cannot vouch for any boot asset or blob.
       continue;
     }
+
+    const bootAssets = new Map();
+    for (const [assetPath, entry] of manifests.bootMap.entries()) {
+      if (entry.node?.type !== 'file') continue;
+      bootAssets.set(assetPath, {
+        sha256: entry.node.sha256,
+        size: entry.node.size,
+        mime: mimeTypeFor(assetPath),
+        etag: `"${entry.node.sha256}"`,
+      });
+    }
+
+    const blobLayouts = new Map();
     for (const image of manifests.parsedImages) {
       for (const { node } of image.entries) {
         if (node.type !== 'file') continue;
         const { sha256, size, chunk_size, chunks } = node;
-        // Publishers can sign more than one chunk layout for identical file bytes.
-        const layouts = index.get(sha256) ?? [];
-        if (!layouts.some(meta => sameChunkMetadata(meta, node))) {
-          layouts.push({ size, chunk_size, chunks });
-          index.set(sha256, layouts);
+        const layout = { size, chunk_size, chunks };
+        const genList = blobLayouts.get(sha256) ?? [];
+        if (!genList.some(meta => sameChunkMetadata(meta, node))) {
+          genList.push(layout);
+          blobLayouts.set(sha256, genList);
+        }
+        const globalList = allBlobLayouts.get(sha256) ?? [];
+        if (!globalList.some(meta => sameChunkMetadata(meta, node))) {
+          globalList.push(layout);
+          allBlobLayouts.set(sha256, globalList);
         }
       }
     }
+
+    const imageHashes = [
+      manifests.release.boot,
+      manifests.release.initramfs,
+      manifests.release.root_template,
+      manifests.release.base,
+      ...manifests.release.sysext,
+      ...manifests.release.confext,
+    ];
+    for (let i = 0; i < imageHashes.length; i++) {
+      const hash = imageHashes[i];
+      if (!allImages.has(hash)) {
+        allImages.set(hash, {
+          jsonBytes: encoder.encode(manifests.imagesRaw[i]),
+          sigBytes: encoder.encode(manifests.sigsRaw[i]),
+          ownerReleaseId: id,
+        });
+      }
+    }
+
+    generations.set(id, {
+      release: manifests.release,
+      manifestBytes: encoder.encode(manifests.manifestText),
+      sigBytes: encoder.encode(manifests.signatureText),
+      bootAssets,
+      blobLayouts,
+    });
   }
-  return index;
+
+  return { generations, allBlobLayouts, allImages };
+}
+
+function requestReleaseContext(request) {
+  const headerId = request.headers?.get?.('X-OS-Release');
+  if (typeof headerId === 'string' && HEX64.test(headerId)) return headerId;
+  const referrer = request.referrer ?? request.headers?.get?.('Referer') ?? '';
+  if (typeof referrer === 'string') {
+    const match = /\/boot\/releases\/([a-f0-9]{64})(?:\/|$)/.exec(referrer);
+    if (match) return match[1];
+  }
+  return null;
 }
 
 export function createOfflineSwHandler({
@@ -2340,22 +2456,25 @@ export function createOfflineSwHandler({
   origin = globalThis.location?.origin ?? 'http://localhost',
 } = {}) {
   let indexKey;
-  let chunkIndex;
-  function verifiedChunks(state) {
-    const key = JSON.stringify([state.revision ?? 0, state.active, Object.keys(state.generations ?? {}).sort(),
+  let genIndex;
+  function verifiedIndex(state) {
+    const genMeta = Object.entries(state.generations ?? {})
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([id, g]) => [id, g?.signer ?? null, Array.isArray(g?.imageSigners) ? g.imageSigners : null]);
+    const key = JSON.stringify([state.revision ?? 0, state.active, state.previous, genMeta,
       state.trustRoot.keys, state.trustRoot.revoked]);
     if (key !== indexKey) {
       indexKey = key;
-      const pending = authenticatedChunkIndex(state, opfs, cryptoApi).catch(err => {
-        if (chunkIndex === pending) {
+      const pending = authenticatedGenerationIndex(state, opfs, cryptoApi).catch(err => {
+        if (genIndex === pending) {
           indexKey = undefined;
-          chunkIndex = undefined;
+          genIndex = undefined;
         }
         throw err;
       });
-      chunkIndex = pending;
+      genIndex = pending;
     }
-    return chunkIndex;
+    return genIndex;
   }
 
   async function serveOpfsBlob(request, sha, state) {
@@ -2363,16 +2482,17 @@ export function createOfflineSwHandler({
     const totalSize = await getOpfsBlobSize(opfs, blobPath);
     if (totalSize === null || totalSize === undefined) return null;
 
+    // Resolve chunk layout strictly from cryptographically verified generation manifests
+    // (never from an unkeyed mutable global sidecar that an interrupted install could overwrite).
     let chunkMeta;
     try {
-      const layouts = (await verifiedChunks(state)).get(sha);
-      const metaBytes = await opfs.readFile(`os-releases/blob-meta/${sha}.json`);
-      if (metaBytes != null) {
-        const sidecar = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(metaBytes));
-        chunkMeta = layouts?.find(meta => sameChunkMetadata(sidecar, meta));
-      } else {
-        chunkMeta = layouts?.[0];
-      }
+      const idx = await verifiedIndex(state);
+      const reqRelId = requestReleaseContext(request);
+      const preferredGen = (reqRelId && idx.generations.get(reqRelId))
+        || (state.active && idx.generations.get(state.active))
+        || null;
+      chunkMeta = preferredGen?.blobLayouts.get(sha)?.[0]
+        ?? idx.allBlobLayouts.get(sha)?.[0];
     } catch {
       return new Response('corrupted local blob', { status: 409 });
     }
@@ -2476,6 +2596,134 @@ export function createOfflineSwHandler({
     return new Response(stream, { status: 200, headers });
   }
 
+  async function serveAuthenticatedPinnedRelease(request, url, targetId, state) {
+    const isNav = request.mode === 'navigate';
+    const failClosed = reason => (isNav
+      ? recoveryHtmlResponse(reason)
+      : new Response(reason, { status: 409, headers: isolatedHeaders('text/plain; charset=utf-8') }));
+
+    const targetGen = state.generations?.[targetId];
+    if (!targetGen) return null;
+    if (isGenerationRevoked(targetGen, state.trustRoot)) {
+      return failClosed('Release publisher key is revoked or missing.');
+    }
+
+    let verifiedGen;
+    try {
+      verifiedGen = (await verifiedIndex(state)).generations.get(targetId);
+    } catch {
+      return failClosed('Local release verification failed.');
+    }
+    if (!verifiedGen) {
+      return failClosed('Installed release failed cryptographic verification.');
+    }
+
+    const prefix = `/boot/releases/${targetId}`;
+    const rest = url.pathname.slice(prefix.length);
+    const cache = cachesApi ? await cachesApi.open(`${CACHE_PREFIX}${targetId}`) : null;
+
+    if (rest === '/manifest.json') {
+      let bytes = null;
+      if (cache) {
+        const hit = await cache.match(url.pathname);
+        if (hit) {
+          bytes = await readCacheHitBytes(hit);
+          if (!bytes || await sha256Hex(bytes, cryptoApi) !== targetId) {
+            return failClosed('Cached release manifest digest mismatch.');
+          }
+        }
+      }
+      if (!bytes) bytes = verifiedGen.manifestBytes;
+      const headers = isolatedHeaders('application/json; charset=utf-8', `"${targetId}"`);
+      return new Response(request.method === 'HEAD' ? null : bytes, { status: 200, headers });
+    }
+
+    if (rest === '/signature.json') {
+      let bytes = null;
+      if (cache) {
+        const hit = await cache.match(url.pathname);
+        if (hit) {
+          bytes = await readCacheHitBytes(hit);
+          if (!bytes || !bytesEqual(bytes, verifiedGen.sigBytes)) {
+            return failClosed('Cached release signature mismatch.');
+          }
+        }
+      }
+      if (!bytes) bytes = verifiedGen.sigBytes;
+      const headers = isolatedHeaders('application/json; charset=utf-8');
+      return new Response(request.method === 'HEAD' ? null : bytes, { status: 200, headers });
+    }
+
+    if (rest.startsWith('/assets/')) {
+      const encodedSuffix = rest.slice('/assets'.length);
+      const decodedPath = decodeAssetPath(encodedSuffix);
+      if (!decodedPath) {
+        return new Response('Invalid asset path.', { status: 400, headers: isolatedHeaders('text/plain; charset=utf-8') });
+      }
+      const expected = verifiedGen.bootAssets.get(decodedPath);
+      if (!expected) {
+        return new Response('Asset not found in signed Boot image.', { status: 404, headers: isolatedHeaders('text/plain; charset=utf-8') });
+      }
+
+      let bytes = null;
+      if (cache) {
+        const hit = await cache.match(url.pathname);
+        if (hit) {
+          bytes = await readCacheHitBytes(hit);
+          if (!bytes || bytes.byteLength !== expected.size || await sha256Hex(bytes, cryptoApi) !== expected.sha256) {
+            return failClosed(`Cached boot asset digest mismatch: ${decodedPath}`);
+          }
+        }
+      }
+      if (!bytes) {
+        const opfsBytes = await opfs.readFile(`os-releases/blobs/${expected.sha256}`);
+        if (!opfsBytes || opfsBytes.byteLength !== expected.size || await sha256Hex(opfsBytes, cryptoApi) !== expected.sha256) {
+          return failClosed(`Local boot asset unavailable or corrupted: ${decodedPath}`);
+        }
+        bytes = opfsBytes;
+      }
+
+      const headers = isolatedHeaders(expected.mime, expected.etag);
+      if (request.headers?.get?.('If-None-Match') === expected.etag) {
+        return new Response(null, { status: 304, headers });
+      }
+      return new Response(request.method === 'HEAD' ? null : bytes, { status: 200, headers });
+    }
+
+    return new Response('Not found in release.', { status: 404, headers: isolatedHeaders('text/plain; charset=utf-8') });
+  }
+
+  async function serveAuthenticatedImageManifest(request, url, state) {
+    const match = /^\/boot\/images\/([a-f0-9]{64})\.(json|sig)$/.exec(url.pathname);
+    if (!match) return null;
+    const [, imgHash, ext] = match;
+    let imgRec;
+    try {
+      imgRec = (await verifiedIndex(state)).allImages.get(imgHash);
+    } catch {
+      return new Response('Image verification failed.', { status: 409 });
+    }
+    if (!imgRec) return null;
+
+    const cache = cachesApi ? await cachesApi.open(`${CACHE_PREFIX}${imgRec.ownerReleaseId}`) : null;
+    let bytes = null;
+    if (cache) {
+      const hit = await cache.match(url.pathname);
+      if (hit) {
+        bytes = await readCacheHitBytes(hit);
+        const valid = ext === 'json'
+          ? (bytes && await sha256Hex(bytes, cryptoApi) === imgHash)
+          : (bytes && bytesEqual(bytes, imgRec.sigBytes));
+        if (!valid) {
+          return new Response('Cached image manifest mismatch.', { status: 409 });
+        }
+      }
+    }
+    if (!bytes) bytes = ext === 'json' ? imgRec.jsonBytes : imgRec.sigBytes;
+    const headers = isolatedHeaders('application/json; charset=utf-8', ext === 'json' ? `"${imgHash}"` : undefined);
+    return new Response(request.method === 'HEAD' ? null : bytes, { status: 200, headers });
+  }
+
   async function handleBootEntries(request) {
     // ALWAYS network-first for `/boot/entries` so online revocations propagate immediately!
     try {
@@ -2552,7 +2800,18 @@ export function createOfflineSwHandler({
     if (request.method !== 'GET' && request.method !== 'HEAD') return null;
     const url = new URL(request.url, origin);
     if (url.origin !== origin) return null;
-    if (!url.pathname.startsWith('/boot/') && url.searchParams.get('recovery') === '1') return fetchFn(request);
+    // Explicit recovery bypasses the installed release so a revoked or broken active
+    // generation can never obstruct its own recovery route.
+    if (!url.pathname.startsWith('/boot/') && url.searchParams.get('recovery') === '1') {
+      try {
+        return await fetchFn(request);
+      } catch {
+        if (request.mode === 'navigate') {
+          return recoveryHtmlResponse('Connect to the origin authority to load the recovery image.');
+        }
+        throw new Error('Recovery route unavailable offline.');
+      }
+    }
     if (url.pathname.startsWith('/api/')) return null;
 
     if (url.pathname === '/boot/entries') {
@@ -2564,18 +2823,21 @@ export function createOfflineSwHandler({
       state = await stateStore.read();
     } catch (err) {
       if (err?.errno === 'EPROTONOSUPPORT') {
-        return new Response(err.message, { status: request.mode === 'navigate' ? 503 : 409 });
+        return request.mode === 'navigate'
+          ? recoveryHtmlResponse(err.message)
+          : new Response(err.message, { status: 409 });
       }
       return fetchFn(request);
     }
     if (!state?.active && !Object.keys(state?.generations ?? {}).length) return fetchFn(request);
     if (!hasTrustRoot(state.trustRoot)) {
+      if (request.mode === 'navigate') return recoveryHtmlResponse('No trusted release publisher is installed.');
       const message = url.pathname.startsWith('/boot/blobs/') ? 'corrupted local blob' : 'No trusted release publisher is installed.';
-      return new Response(message, { status: request.mode === 'navigate' ? 503 : 409 });
+      return new Response(message, { status: 409 });
     }
 
-    // Auto-rollback on navigation ONLY if prior attempt crashed AND no tab holds `os-boot-attempt:<active>`
-    // AND the rollback target is not revoked in the profile-wide monotonic trust root.
+    // Auto-rollback on navigation ONLY if prior attempt crashed AND Web Locks affirmatively
+    // confirms no tab holds `os-boot-attempt:<active>` AND the rollback target is not revoked.
     if (
       request.mode === 'navigate'
       && !state.activeBootVerified
@@ -2584,8 +2846,8 @@ export function createOfflineSwHandler({
       && state.generations?.[state.previous]
       && !isGenerationRevoked(state.generations[state.previous], state.trustRoot)
     ) {
-      const bootInProgress = await isBootAttemptLocked(state.active, locksApi);
-      if (!bootInProgress) {
+      const lockState = await probeBootAttemptLock(state.active, locksApi);
+      if (lockState === 'unlocked') {
         state = await stateStore.updateStrict(cur => {
           if (
             (cur.revision ?? 0) === (state.revision ?? 0) && cur.active === state.active && cur.previous === state.previous
@@ -2618,44 +2880,54 @@ export function createOfflineSwHandler({
       return fetchFn(request);
     }
 
-    // Check explicitly pinned release cache first if URL addresses a release.
-    const releaseMatch = /^\/boot\/releases\/([a-f0-9]{64})(?:\/|$)/.exec(url.pathname);
-    if (releaseMatch) {
-      const targetId = releaseMatch[1];
-      const targetGen = state.generations?.[targetId];
-      if (targetGen) {
-        if (isGenerationRevoked(targetGen, state.trustRoot)) {
-          return new Response('Release publisher key is revoked.', { status: request.mode === 'navigate' ? 503 : 409 });
-        }
-        const cache = await cachesApi.open(`${CACHE_PREFIX}${targetId}`);
-        const hit = await cache.match(url.pathname, { ignoreSearch: true });
-        if (hit) return hit;
-      }
+    // Authenticated image manifests (`/boot/images/<hash>.{json,sig}`).
+    if (url.pathname.startsWith('/boot/images/')) {
+      const imgRes = await serveAuthenticatedImageManifest(request, url, state);
+      if (imgRes) return imgRes;
       return fetchFn(request);
     }
 
-    // Refuse cached assets if the active generation's signing key has been revoked!
-    if (!state.active) return fetchFn(request);
-    const activeGen = state.generations?.[state.active];
-    if (isGenerationRevoked(activeGen, state.trustRoot)) {
-      if (request.mode === 'navigate') {
-        return new Response(
-          '<!doctype html><title>OS recovery</title><h1>The selected release cannot boot</h1><p>Its publisher key was revoked.</p>',
-          { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } },
-        );
+    // Authenticated pinned release resources (`/boot/releases/<id>/...`).
+    const releaseMatch = /^\/boot\/releases\/([a-f0-9]{64})(?:\/|$)/.exec(url.pathname);
+    if (releaseMatch) {
+      const pinnedRes = await serveAuthenticatedPinnedRelease(request, url, releaseMatch[1], state);
+      if (pinnedRes) return pinnedRes;
+      return fetchFn(request);
+    }
+
+    // Top-level entry navigations select the active generation ONCE and 307-redirect to its
+    // immutable `/boot/releases/<id>/assets/<page>` URL (matching the production Worker so
+    // `releaseId`, `verifyRelease()`, and every module/worker URL stay pinned to one release).
+    if (request.mode === 'navigate' && Object.hasOwn(TOP_LEVEL_ENTRY_PAGES, url.pathname)) {
+      if (!state.active) return fetchFn(request);
+      const activeGen = state.generations?.[state.active];
+      if (isGenerationRevoked(activeGen, state.trustRoot)) {
+        return recoveryHtmlResponse('Its publisher key was revoked or signer metadata is missing.');
       }
-      return new Response('Release publisher key is revoked.', { status: 409 });
+      let verifiedActive;
+      try {
+        verifiedActive = (await verifiedIndex(state)).generations.get(state.active);
+      } catch {
+        return recoveryHtmlResponse('Local release verification failed.');
+      }
+      const page = TOP_LEVEL_ENTRY_PAGES[url.pathname];
+      if (!verifiedActive || !verifiedActive.bootAssets.has('/' + page)) {
+        return recoveryHtmlResponse('Installed release failed Boot manifest verification.');
+      }
+      const target = new URL(url.href);
+      target.pathname = `/boot/releases/${state.active}/assets/${page}`;
+      const headers = new Headers({
+        Location: target.href,
+        'Cache-Control': 'no-store',
+        'Cross-Origin-Opener-Policy': 'same-origin',
+        'Cross-Origin-Embedder-Policy': 'require-corp',
+        'Cross-Origin-Resource-Policy': 'same-origin',
+      });
+      return new Response(null, { status: 307, headers });
     }
 
-    // Serve active offline generation from Cache Storage with ZERO network calls.
-    const activeCache = await cachesApi.open(`${CACHE_PREFIX}${state.active}`);
-    const hit = await activeCache.match(url.pathname, { ignoreSearch: true });
-    if (hit) return hit;
-    if (request.mode === 'navigate' && url.pathname === '/') {
-      const indexHit = await activeCache.match('/index.html', { ignoreSearch: true });
-      if (indexHit) return indexHit;
-    }
-
+    // Never serve unpinned paths out of an installed release cache; fall through to the origin
+    // so recovery subresources (`/?recovery=1` -> `/app.js`) and non-release URLs stay isolated.
     return fetchFn(request);
   };
 }

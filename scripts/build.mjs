@@ -54,10 +54,62 @@ const previews = [
   ['code', 'release', ['preview_code_web', 'preview_code_systems', 'preview_code_apps', 'preview_code_scripts']],
 ];
 
+async function collectRelFiles(base, current = base, outList = []) {
+  for (const item of await readdir(current, { withFileTypes: true })) {
+    const full = join(current, item.name);
+    const rel = relative(base, full).split(sep).join('/');
+    if (current === base && (item.name === 'boot' || item.name === 'build-provenance.json')) continue;
+    if (item.isSymbolicLink()) throw new Error(`Refusing to modify symlink in output directory: ${rel}`);
+    if (item.isDirectory()) await collectRelFiles(base, full, outList);
+    else if (item.isFile()) outList.push(rel);
+    else throw new Error(`Refusing to modify special file in output directory: ${rel}`);
+  }
+  return outList;
+}
+async function pruneEmptyDirs(base, current = base) {
+  for (const item of await readdir(current, { withFileTypes: true })) {
+    if (current === base && item.name === 'boot') continue;
+    if (!item.isDirectory() || item.isSymbolicLink()) continue;
+    const full = join(current, item.name);
+    await pruneEmptyDirs(base, full);
+    const left = await readdir(full);
+    if (left.length === 0) await rm(full, { recursive: true, force: true });
+  }
+}
+async function cleanOwnedOutput(dir, keepSet = new Set()) {
+  const entries = await readdir(dir, { withFileTypes: true });
+  const nonBoot = entries.filter(e => e.name !== 'boot');
+  if (nonBoot.length === 0) return;
+  const provPath = join(dir, 'build-provenance.json');
+  let record;
+  try {
+    const info = await stat(provPath);
+    if (!info.isFile()) throw new Error('not a regular file');
+    record = JSON.parse(await readFile(provPath, 'utf8'));
+  } catch {
+    throw new Error(`Refusing to overwrite non-empty output directory without valid build-provenance.json: ${dir}`);
+  }
+  if (!record || record.format !== 'os.build' || record.version !== 1 || !record.files || typeof record.files !== 'object' || Array.isArray(record.files)) {
+    throw new Error(`Refusing to overwrite non-empty output directory with invalid build-provenance.json: ${dir}`);
+  }
+  const existing = await collectRelFiles(dir);
+  for (const rel of existing) {
+    if (!Object.hasOwn(record.files, rel)) {
+      throw new Error(`Refusing to delete unowned file in output directory: ${rel}`);
+    }
+  }
+  await rm(provPath, { force: true });
+  for (const rel of existing) {
+    if (keepSet.has(rel)) continue;
+    await rm(join(dir, rel), { force: true });
+  }
+  await pruneEmptyDirs(dir);
+}
+
 if (webOnly) {
   const required = [
     'pkg/frontend.js', 'pkg/frontend_bg.wasm', 'client_kernel.js', 'client_kernel_bg.wasm',
-    'usr/bin/early_init.wasm', ...systemAssets.flatMap(asset => [asset, asset + '.rv1']),
+    'usr/bin/early_init.wasm', ...systemAssets.flatMap(asset => [asset.slice(1), asset.slice(1) + '.rv1']),
     ...previews.flatMap(([, , bins]) => bins.flatMap(bin => [bin + '.js', bin + '_bg.wasm'])),
   ];
   for (const asset of required) {
@@ -76,7 +128,12 @@ if (webOnly) {
       throw new Error('Build output would overwrite content inputs');
     }
   }
-  for (const dir of ['chunks', 'content']) await rm(join(out, dir), { recursive: true, force: true });
+  const hasProv = await stat(join(out, 'build-provenance.json')).then(s => s.isFile()).catch(() => false);
+  if (hasProv) {
+    await cleanOwnedOutput(out, new Set(required));
+  } else {
+    for (const dir of ['chunks', 'content']) await rm(join(out, dir), { recursive: true, force: true });
+  }
 } else {
   await mkdir(out, { recursive: true });
   const destination = await realpath(out);
@@ -91,10 +148,7 @@ if (webOnly) {
       throw new Error('Build output would overwrite version-controlled sources');
     }
   }
-  for (const name of await readdir(out)) {
-    // xtask records retained releases under boot/ separately from this asset build.
-    if (name !== 'boot') await rm(join(out, name), { recursive: true, force: true });
-  }
+  await cleanOwnedOutput(out);
   const target = JSON.parse(execFileSync('cargo', ['metadata', '--format-version', '1', '--no-deps'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] })).target_directory;
   await mkdir(join(out, 'pkg'), { recursive: true });
   run('cargo', ['build', '--locked', '-p', 'os-ui', '--target', 'wasm32-unknown-unknown', '--release']);
@@ -305,81 +359,6 @@ for (const name of ['index.html', 'console.html', 'login.html', 'shell.html', 'g
   }
   await writeFile(join(out, name), html);
 }
-await writeFile(join(out, 'offline-boot.html'), `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>OS Offline Boot (Release v2)</title><link rel="icon" href="data:,"></head>
-<body><pre id="status">Booting offline Release v2…</pre>
-<script src="./client_kernel.js"></script>
-<script type="module">
-import { createOfflineInstaller, registerOfflineServiceWorker } from './offline-installer.js';
-import { createImagePager } from './image-pager.js';
-const installer = createOfflineInstaller();
-const pager = createImagePager();
-globalThis.imageBlobRead = pager.imageBlobRead;
-globalThis.osOffline = { installer, pager, registerOfflineServiceWorker };
-const params = new URLSearchParams(location.search);
-function hexOf(buf) {
-  const bytes = new Uint8Array(buf);
-  let out = '';
-  for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, '0');
-  return out;
-}
-async function bootStage1() {
-  const statusEl = document.getElementById('status');
-  const state = await installer.getState();
-  if (!state.active) {
-    statusEl.textContent = 'No offline Release v2 installed.';
-    globalThis.__osOfflineBoot = { status: 'not-installed', state };
-    return;
-  }
-  const boot = await installer.beginOfflineBoot({ verifyAllBlobs: true });
-  const wasmUrl = '/boot/releases/' + boot.releaseId + '/assets' + boot.release.loader.client_kernel_wasm;
-  const wasmRes = await fetch(wasmUrl, { cache: 'no-store' });
-  if (!wasmRes.ok) {
-    await installer.abortOfflineBoot(boot.releaseId).catch(() => {});
-    throw new Error('Failed to load client kernel Wasm (HTTP ' + wasmRes.status + ')');
-  }
-  const wasmBytes = new Uint8Array(await wasmRes.arrayBuffer());
-  const actualWasmSha = hexOf(await crypto.subtle.digest('SHA-256', wasmBytes));
-  if (actualWasmSha !== boot.release.loader.client_kernel_sha256) {
-    await installer.abortOfflineBoot(boot.releaseId).catch(() => {});
-    throw new Error('Client kernel Wasm SHA-256 mismatch before instantiation.');
-  }
-  await wasm_bindgen({ module_or_path: wasmBytes });
-  const bundleSummary = wasm_bindgen.verify_release_v2_bundle(
-    boot.manifestText,
-    boot.signatureText,
-    boot.trustText,
-    boot.imagesRaw,
-    boot.sigsRaw,
-  );
-  if (params.get('simulate_crash') === '1') {
-    await installer.abortOfflineBoot(boot.releaseId);
-    const err = new Error('Simulated crash before markBootHealthy');
-    globalThis.__osOfflineBoot = { status: 'crashed', releaseId: boot.releaseId, rolledBack: boot.rolledBack, error: err.message };
-    statusEl.textContent = 'Boot crashed before markBootHealthy: ' + boot.releaseId;
-    return;
-  }
-  const stage1 = await wasm_bindgen.boot_stage1_initramfs(boot.imagesRaw[1]);
-  const healthyState = await installer.markBootHealthy(boot.releaseId);
-  globalThis.__osOfflineBoot = {
-    status: 'ready',
-    releaseId: boot.releaseId,
-    rolledBack: boot.rolledBack,
-    rolledBackFrom: boot.rolledBackFrom,
-    bundleSummary,
-    stage1,
-    pagerStats: pager.stats(),
-    state: healthyState,
-  };
-  statusEl.textContent = 'Stage 1 offline boot healthy: ' + boot.releaseId;
-}
-bootStage1().catch(err => {
-  globalThis.__osOfflineBoot = { status: 'error', error: String(err?.message ?? err) };
-  document.getElementById('status').textContent = 'Offline boot failed: ' + String(err?.message ?? err);
-  console.error(err);
-});
-</script></body></html>
-`);
 if (assets) await copyTree(assets, join(out, 'content'));
 await writeFile(join(out, 'os-config.json'), JSON.stringify({ branding, games }));
 console.log('OS built: ' + out);

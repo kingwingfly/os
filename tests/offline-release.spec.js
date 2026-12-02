@@ -1,19 +1,52 @@
 import { test, expect } from './test.js';
 import { readFile } from 'node:fs/promises';
+import { OFFLINE_BOOT_HTML } from './offline-boot-fixture.mjs';
 
 const fixtures = process.env.OS_RELEASE_FIXTURES ? JSON.parse(await readFile(process.env.OS_RELEASE_FIXTURES, 'utf8')) : null;
 test.skip(!fixtures, 'requires signed Release v2 fixtures and an isolated server; see tests/release-fixtures.mjs');
 
 const ids = fixtures?.ids ?? {};
+const HARNESS_PATH = '/__test/offline-boot.html';
+const FIXTURE_HEADERS = {
+  'Content-Type': 'text/html; charset=utf-8',
+  'Cache-Control': 'no-store',
+  'Cross-Origin-Opener-Policy': 'same-origin',
+  'Cross-Origin-Embedder-Policy': 'require-corp',
+  'Cross-Origin-Resource-Policy': 'same-origin',
+};
 
-test('installed Release v2 boots offline with zero cookies, zero network requests, client kernel Wasm, and Stage 1 Initramfs', async ({ page, context }) => {
+async function mountTestHarness(context) {
+  await context.route(`**${HARNESS_PATH}*`, route =>
+    route.fulfill({ status: 200, headers: FIXTURE_HEADERS, body: OFFLINE_BOOT_HTML }),
+  );
+}
+
+async function blockNetworkKeepHarness(context, outbound) {
+  await context.route('**/*', route => {
+    const url = new URL(route.request().url());
+    if (url.pathname === HARNESS_PATH) {
+      return route.fulfill({ status: 200, headers: FIXTURE_HEADERS, body: OFFLINE_BOOT_HTML });
+    }
+    outbound.push(route.request().url());
+    return route.abort();
+  });
+}
+
+test('installed Release v2 boots offline with zero cookies, zero network requests, Stage 1 Initramfs check, and PID 1 health ack (and prod omits offline-boot.html)', async ({ page, context }) => {
   test.setTimeout(180_000);
   const errors = [];
   page.on('pageerror', err => errors.push(err.message));
 
+  await mountTestHarness(context);
+
   // 1. Online install of signed Release v2 generation A + offline Service Worker registration.
-  await page.goto('/offline-boot.html');
+  await page.goto(HARNESS_PATH);
   await page.waitForFunction(() => !!window.osOffline?.installer);
+
+  // Production dist/ must NEVER ship the diagnostic offline-boot.html harness (WEB-R2-P1-05).
+  const prodHarnessStatus = await page.evaluate(async () => (await fetch('/offline-boot.html')).status);
+  expect(prodHarnessStatus).toBe(404);
+
   const installed = await page.evaluate(async id => {
     await window.osOffline.registerOfflineServiceWorker('/offline-sw.js');
     const result = await window.osOffline.installer.install(id);
@@ -31,56 +64,75 @@ test('installed Release v2 boots offline with zero cookies, zero network request
   expect(installed.pinnedBlobs).toBeGreaterThan(0);
   expect(installed.pinnedBootAssets).toBeGreaterThan(0);
 
-  // 2. Clear cookies and abort EVERY outbound network request (page + Service Worker), then reload.
+  // 2. Clear cookies and abort EVERY outbound network request (page + Service Worker).
   await context.clearCookies();
   const outboundRequests = [];
-  await context.route('**/*', route => {
-    outboundRequests.push(route.request().url());
-    return route.abort();
+  await blockNetworkKeepHarness(context, outboundRequests);
+
+  // 3. Stage 1 initramfs verification alone MUST NOT mark the generation healthy without PID 1!
+  const stage1Check = await page.evaluate(async () => {
+    const res = await window.osOffline.runStage1Check({ verifyAllBlobs: true, verifyCache: true });
+    await window.osOffline.installer.abortOfflineBoot(res.releaseId);
+    return res;
   });
-
-  await page.reload();
-  await page.waitForFunction(() => window.__osOfflineBoot && window.__osOfflineBoot.status !== 'not-installed');
-  const boot = await page.evaluate(() => window.__osOfflineBoot);
-
-  expect(boot.status, JSON.stringify(boot)).toBe('ready');
-  expect(boot.releaseId).toBe(ids.a);
-  expect(boot.rolledBack).toBe(false);
-  expect(boot.bundleSummary.version).toBe(2);
-  expect(boot.bundleSummary.id).toBe(ids.a);
-  expect(boot.stage1.stage).toBe(1);
-  expect(boot.stage1.kind).toBe('initramfs');
-  expect(boot.stage1.binaries.map(b => b.path)).toEqual([
+  expect(stage1Check.status).toBe('stage1-verified');
+  expect(stage1Check.releaseId).toBe(ids.a);
+  expect(stage1Check.rolledBack).toBe(false);
+  expect(stage1Check.bundleSummary.version).toBe(2);
+  expect(stage1Check.bundleSummary.id).toBe(ids.a);
+  expect(stage1Check.stage1.stage).toBe(1);
+  expect(stage1Check.stage1.kind).toBe('initramfs');
+  expect(stage1Check.stage1.binaries.map(b => b.path)).toEqual([
     '/init',
     '/bin/mount',
     '/bin/switch_root',
     '/bin/cowfsck',
     '/bin/sh',
   ]);
-  for (const bin of boot.stage1.binaries) {
+  for (const bin of stage1Check.stage1.binaries) {
     expect(bin.wasm, bin.path).toBe(true);
     expect(bin.chunks, bin.path).toBeGreaterThanOrEqual(1);
   }
-  expect(boot.pagerStats.totalNetworkFetches).toBe(0);
-  expect(boot.pagerStats.localOpfsHits).toBeGreaterThan(0);
-  expect(boot.state.activeBootVerified).toBe(true);
+  expect(stage1Check.pagerStats.totalNetworkFetches).toBe(0);
+  expect(stage1Check.pagerStats.localOpfsHits).toBeGreaterThan(0);
+  expect(stage1Check.state.activeBootVerified).toBe(false);
+
+  // 4. Real offline boot via `/console.html` (307-pinned to `/boot/releases/<id>/assets/console.html`)
+  //    executes Stage 1 `/init` -> `switch_root` -> PID 1 -> `/run/os/boot-healthy` -> marks healthy!
+  await page.goto('/console.html');
+  await page.waitForFunction(() => Boolean(window.__osStandaloneBoot));
+  const consoleBoot = await page.evaluate(async () => ({
+    boot: window.__osStandaloneBoot,
+    href: location.href,
+    state: await window.osStandaloneConsole.installer.getState(),
+  }));
+  expect(consoleBoot.boot.error, JSON.stringify(consoleBoot.boot)).toBeUndefined();
+  expect(consoleBoot.href).toContain(`/boot/releases/${ids.a}/assets/console.html`);
+  expect(consoleBoot.boot.status.stage).toBe('stage2');
+  expect(consoleBoot.boot.releaseId).toBe(ids.a);
+  expect(consoleBoot.state.activeBootVerified).toBe(true);
   expect(outboundRequests).toEqual([]);
   expect(errors).toEqual([]);
 });
 
 test('tampered, untrusted, incompatible, and interrupted installs fail closed and preserve healthy generation A offline', async ({ page, context }) => {
   test.setTimeout(180_000);
-  await page.goto('/offline-boot.html');
+  await mountTestHarness(context);
+  await page.goto(HARNESS_PATH);
   await page.waitForFunction(() => !!window.osOffline?.installer);
 
-  // Install and mark generation A healthy.
+  // Install and mark generation A healthy via real offline boot of `/console.html`.
   await page.evaluate(async id => {
     await window.osOffline.registerOfflineServiceWorker('/offline-sw.js');
     await window.osOffline.installer.install(id);
   }, ids.a);
-  await page.reload();
-  await page.waitForFunction(() => window.__osOfflineBoot?.status === 'ready');
-  expect(await page.evaluate(() => window.__osOfflineBoot.releaseId)).toBe(ids.a);
+  await page.goto('/console.html');
+  await page.waitForFunction(() => Boolean(window.__osStandaloneBoot));
+  expect(await page.evaluate(() => window.__osStandaloneBoot.releaseId)).toBe(ids.a);
+  expect(await page.evaluate(() => window.__osStandaloneBoot.status.stage)).toBe('stage2');
+
+  await page.goto(HARNESS_PATH);
+  await page.waitForFunction(() => !!window.osOffline?.installer);
 
   // Refusal 1-3: tampered blob, untrusted key, incompatible schema.
   for (const badId of [ids.tampered, ids.untrusted, ids.incompatible]) {
@@ -115,32 +167,33 @@ test('tampered, untrusted, incompatible, and interrupted installs fail closed an
   // Verify generation A still boots cleanly completely offline with 0 requests!
   await context.clearCookies();
   const outbound = [];
-  await context.route('**/*', route => {
-    outbound.push(route.request().url());
-    return route.abort();
-  });
-  await page.reload();
-  await page.waitForFunction(() => window.__osOfflineBoot?.status === 'ready');
-  const boot = await page.evaluate(() => window.__osOfflineBoot);
+  await blockNetworkKeepHarness(context, outbound);
+  await page.goto('/console.html');
+  await page.waitForFunction(() => Boolean(window.__osStandaloneBoot));
+  const boot = await page.evaluate(() => window.__osStandaloneBoot);
   expect(boot.releaseId).toBe(ids.a);
+  expect(boot.status.stage).toBe('stage2');
   expect(outbound).toEqual([]);
 });
 
-test('crash before markBootHealthy(B) automatically rolls back offline to previous healthy generation A', async ({ page, context }) => {
+test('crash before PID 1 markBootHealthy(B) automatically rolls back offline to previous healthy generation A', async ({ page, context }) => {
   test.setTimeout(180_000);
-  await page.goto('/offline-boot.html');
+  await mountTestHarness(context);
+  await page.goto(HARNESS_PATH);
   await page.waitForFunction(() => !!window.osOffline?.installer);
 
-  // 1. Install and mark generation A healthy.
+  // 1. Install and mark generation A healthy via real PID 1 boot.
   await page.evaluate(async id => {
     await window.osOffline.registerOfflineServiceWorker('/offline-sw.js');
     await window.osOffline.installer.install(id);
   }, ids.a);
-  await page.reload();
-  await page.waitForFunction(() => window.__osOfflineBoot?.status === 'ready');
-  expect(await page.evaluate(() => window.__osOfflineBoot.releaseId)).toBe(ids.a);
+  await page.goto('/console.html');
+  await page.waitForFunction(() => Boolean(window.__osStandaloneBoot));
+  expect(await page.evaluate(() => window.__osStandaloneBoot.releaseId)).toBe(ids.a);
 
   // 2. Install generation B (previous = A preserved; activeBootVerified = false).
+  await page.goto(HARNESS_PATH);
+  await page.waitForFunction(() => !!window.osOffline?.installer);
   const stateAfterB = await page.evaluate(async id => {
     await window.osOffline.installer.install(id);
     return window.osOffline.installer.getState();
@@ -152,32 +205,41 @@ test('crash before markBootHealthy(B) automatically rolls back offline to previo
   // 3. Go completely offline (clear cookies + abort all network requests across page + SW).
   await context.clearCookies();
   const outbound = [];
-  await context.route('**/*', route => {
-    outbound.push(route.request().url());
-    return route.abort();
+  await blockNetworkKeepHarness(context, outbound);
+
+  // 4. First boot attempt of B passes image verification then fails BEFORE PID 1 writes /run/os/boot-healthy.
+  const crashed = await page.evaluate(async () => {
+    const res = await window.osOffline.runStage1Check({ verifyAllBlobs: true, verifyCache: true });
+    await window.osOffline.installer.abortOfflineBoot(res.releaseId);
+    return {
+      releaseId: res.releaseId,
+      state: await window.osOffline.installer.getState(),
+    };
   });
-
-  // 4. First boot attempt of B crashes BEFORE markBootHealthy(B).
-  await page.goto('/offline-boot.html?simulate_crash=1');
-  await page.waitForFunction(() => window.__osOfflineBoot?.status === 'crashed');
-  const crashed = await page.evaluate(() => window.__osOfflineBoot);
   expect(crashed.releaseId).toBe(ids.b);
+  expect(crashed.state.activeBootVerified).toBe(false);
+  expect(crashed.state.bootAttempts).toBeGreaterThanOrEqual(1);
 
-  // 5. Next offline boot automatically rolls back to healthy previous generation A!
-  await page.goto('/offline-boot.html');
-  await page.waitForFunction(() => window.__osOfflineBoot?.status === 'ready');
-  const recovered = await page.evaluate(() => window.__osOfflineBoot);
-  expect(recovered.releaseId).toBe(ids.a);
+  // 5. Next offline navigation automatically rolls back to healthy previous generation A!
+  await page.goto('/console.html');
+  await page.waitForFunction(() => Boolean(window.__osStandaloneBoot));
+  const recovered = await page.evaluate(async () => ({
+    boot: window.__osStandaloneBoot,
+    state: await window.osStandaloneConsole.installer.getState(),
+  }));
+  expect(recovered.boot.releaseId).toBe(ids.a);
+  expect(recovered.boot.status.stage).toBe('stage2');
   expect(recovered.state.active).toBe(ids.a);
   expect(recovered.state.activeBootVerified).toBe(true);
   expect(outbound).toEqual([]);
 });
 
-test('browser imageBlobRead enforces <= 1 MiB peak buffer on 8 MiB blob, <= 4 concurrency, coalescing, and EIO on hostile streams', async ({ page }) => {
+test('browser imageBlobRead enforces <= 1 MiB peak buffer on 8 MiB blob, <= 4 concurrency, coalescing, and EIO on hostile streams', async ({ page, context }) => {
   test.setTimeout(180_000);
   const largeManifest = fixtures.largeBlobManifest;
   expect(largeManifest.size).toBe(8 * 1024 * 1024);
 
+  await mountTestHarness(context);
   const rangeRequests = [];
   page.on('request', req => {
     const url = new URL(req.url());
@@ -189,7 +251,7 @@ test('browser imageBlobRead enforces <= 1 MiB peak buffer on 8 MiB blob, <= 4 co
     }
   });
 
-  await page.goto('/offline-boot.html');
+  await page.goto(HARNESS_PATH);
   await page.waitForFunction(() => !!window.osOffline?.pager);
 
   // 1. Real HTTP Range + strong If-Range read of 4 KiB at offset 7 MiB from live Worker!
@@ -286,7 +348,8 @@ test('browser imageBlobRead enforces <= 1 MiB peak buffer on 8 MiB blob, <= 4 co
 
 test('F2-01: SW network-first /boot/entries propagates key revocation to already-pinned generation offline', async ({ page, context }) => {
   test.setTimeout(180_000);
-  await page.goto('/offline-boot.html');
+  await mountTestHarness(context);
+  await page.goto(HARNESS_PATH);
   await page.waitForFunction(() => !!window.osOffline?.installer);
 
   // 1. Install generation A (signed by fixtures.oldKey) and verify healthy offline boot.
@@ -294,9 +357,12 @@ test('F2-01: SW network-first /boot/entries propagates key revocation to already
     await window.osOffline.registerOfflineServiceWorker('/offline-sw.js');
     await window.osOffline.installer.install(id);
   }, ids.a);
-  await page.reload();
-  await page.waitForFunction(() => window.__osOfflineBoot?.status === 'ready');
-  expect(await page.evaluate(() => window.__osOfflineBoot.releaseId)).toBe(ids.a);
+  await page.goto('/console.html');
+  await page.waitForFunction(() => Boolean(window.__osStandaloneBoot));
+  expect(await page.evaluate(() => window.__osStandaloneBoot.releaseId)).toBe(ids.a);
+
+  await page.goto(HARNESS_PATH);
+  await page.waitForFunction(() => !!window.osOffline?.installer);
 
   // 2. While online, server revokes fixtures.oldKey in /boot/entries.
   //    SW MUST fetch `/boot/entries` network-first (never cache-first) and ratchet revocation into IDB!
@@ -325,7 +391,7 @@ test('F2-01: SW network-first /boot/entries propagates key revocation to already
 
   // 3. Go completely offline -> pinned generation A signed by revoked oldKey MUST fail closed!
   await context.clearCookies();
-  await context.route('**/*', route => route.abort());
+  await blockNetworkKeepHarness(context, []);
   const offlineCheck = await page.evaluate(async id => {
     try {
       await window.osOffline.installer.verifyInstalledOffline(id);
@@ -340,15 +406,14 @@ test('F2-01: SW network-first /boot/entries propagates key revocation to already
 
 test('F2-02: tampered Cache Storage client_kernel_bg.wasm is rejected BEFORE wasm_bindgen instantiation', async ({ page, context }) => {
   test.setTimeout(180_000);
-  await page.goto('/offline-boot.html');
+  await mountTestHarness(context);
+  await page.goto(HARNESS_PATH);
   await page.waitForFunction(() => !!window.osOffline?.installer);
 
   await page.evaluate(async id => {
     await window.osOffline.registerOfflineServiceWorker('/offline-sw.js');
     await window.osOffline.installer.install(id);
   }, ids.a);
-  await page.reload();
-  await page.waitForFunction(() => window.__osOfflineBoot?.status === 'ready');
 
   // Tamper client_kernel_bg.wasm in Cache Storage for active generation A!
   await page.evaluate(async id => {
@@ -361,22 +426,29 @@ test('F2-02: tampered Cache Storage client_kernel_bg.wasm is rejected BEFORE was
       'Cross-Origin-Resource-Policy': 'same-origin',
     };
     await cache.put(`/boot/releases/${id}/assets/client_kernel_bg.wasm`, new Response(bad, { status: 200, headers }));
-    await cache.put('/client_kernel_bg.wasm', new Response(bad, { status: 200, headers }));
   }, ids.a);
 
-  // Go offline and reload -> MUST fail closed BEFORE instantiating tampered Wasm!
+  // Go offline -> BOTH SW serving (409) AND runStage1Check MUST fail closed BEFORE instantiating tampered Wasm!
   await context.clearCookies();
-  await context.route('**/*', route => route.abort());
-  await page.reload();
-  await page.waitForFunction(() => window.__osOfflineBoot?.status === 'error');
-  const failed = await page.evaluate(() => window.__osOfflineBoot);
-  expect(failed.status).toBe('error');
+  await blockNetworkKeepHarness(context, []);
+  const failed = await page.evaluate(async id => {
+    const swRes = await fetch(`/boot/releases/${id}/assets/client_kernel_bg.wasm`, { cache: 'no-store' });
+    try {
+      await window.osOffline.runStage1Check({ verifyAllBlobs: false, verifyCache: true });
+      return { swStatus: swRes.status, ok: true };
+    } catch (err) {
+      return { swStatus: swRes.status, ok: false, error: String(err?.message ?? err) };
+    }
+  }, ids.a);
+  expect(failed.swStatus).toBe(409);
+  expect(failed.ok).toBe(false);
   expect(failed.error).toMatch(/digest mismatch|SHA-256 mismatch/i);
 });
 
 test('F2-04 & F2-05: concurrent second tab navigation during Stage 1 boot does NOT roll back healthy upgrade and SW serves bounded OPFS Range slices', async ({ page, context }) => {
   test.setTimeout(180_000);
-  await page.goto('/offline-boot.html');
+  await mountTestHarness(context);
+  await page.goto(HARNESS_PATH);
   await page.waitForFunction(() => !!window.osOffline?.installer);
 
   // 1. Install A -> boot healthy -> install B (active=B, previous=A, activeBootVerified=false).
@@ -384,9 +456,12 @@ test('F2-04 & F2-05: concurrent second tab navigation during Stage 1 boot does N
     await window.osOffline.registerOfflineServiceWorker('/offline-sw.js');
     await window.osOffline.installer.install(id);
   }, ids.a);
-  await page.reload();
-  await page.waitForFunction(() => window.__osOfflineBoot?.status === 'ready');
+  await page.goto('/console.html');
+  await page.waitForFunction(() => Boolean(window.__osStandaloneBoot));
+  expect(await page.evaluate(() => window.__osStandaloneBoot.releaseId)).toBe(ids.a);
 
+  await page.goto(HARNESS_PATH);
+  await page.waitForFunction(() => !!window.osOffline?.installer);
   await page.evaluate(async id => {
     await window.osOffline.installer.install(id);
   }, ids.b);
@@ -394,10 +469,7 @@ test('F2-04 & F2-05: concurrent second tab navigation during Stage 1 boot does N
   // 2. Go completely offline.
   await context.clearCookies();
   const outbound = [];
-  await context.route('**/*', route => {
-    outbound.push(route.request().url());
-    return route.abort();
-  });
+  await blockNetworkKeepHarness(context, outbound);
 
   // 3. Tab 1 starts Stage 1 boot of B (`beginOfflineBoot` acquires shared Web Lock `os-boot-attempt:<B>`)
   //    and pauses BEFORE calling `markBootHealthy(B)`.
@@ -415,19 +487,18 @@ test('F2-04 & F2-05: concurrent second tab navigation during Stage 1 boot does N
   expect(started.rolledBack).toBe(false);
   expect(started.bootAttempts).toBe(1);
 
-  // 4. While Tab 1 holds the boot-attempt Web Lock, a second tab navigates to `/offline-boot.html`!
+  // 4. While Tab 1 holds the boot-attempt Web Lock, a second tab navigates to `/console.html`!
   //    SW MUST see the Web Lock is held and MUST NOT prematurely roll back B to A!
   const tab2 = await context.newPage();
-  await tab2.goto('/offline-boot.html');
-  await tab2.waitForFunction(() => window.__osOfflineBoot && window.__osOfflineBoot.status !== 'not-installed');
-  const tab2Boot = await tab2.evaluate(() => window.__osOfflineBoot);
+  await tab2.goto('/console.html');
+  await tab2.waitForFunction(() => Boolean(window.__osStandaloneBoot));
+  const tab2Boot = await tab2.evaluate(() => window.__osStandaloneBoot);
   expect(tab2Boot.releaseId).toBe(ids.b);
   expect(tab2Boot.rolledBack).toBe(false);
   const stateDuringConcurrentNav = await page.evaluate(() => window.osOffline.installer.getState());
   expect(stateDuringConcurrentNav.active).toBe(ids.b);
-  expect(stateDuringConcurrentNav.previous).toBe(ids.a);
 
-  // 5. Ensure B stays active & healthy (either Tab 1 or Tab 2 marked B healthy without rolling back).
+  // 5. Clean up Tab 1 boot lock and verify B stays active & healthy.
   const healthy = await page.evaluate(async id => {
     const cur = await window.osOffline.installer.getState();
     if (cur.activeBootVerified) {

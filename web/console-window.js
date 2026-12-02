@@ -430,18 +430,22 @@ if (IS_WORKER) {
             const nextArgs = { ...lastBootArgs, bootOptsJson };
             result = await bootStandaloneOnKernel(lastBootArgs.bootProfile, nextArgs);
           } else {
+            if (bootOpts.cmdlineOverride) {
+              throw Object.assign(
+                new Error('Kernel cmdline override requires cross-origin isolation.'),
+                { errno: 'EOPNOTSUPP' },
+              );
+            }
             if (runtime && bootOpts.bootEntry) {
-              try {
-                await runtime.write_file(
-                  '/boot/loader/oneshot',
-                  new TextEncoder().encode(`${bootOpts.bootEntry}\n`),
-                  0o644,
-                  true,
-                );
-              } catch { /* best-effort */ }
+              await runtime.write_file(
+                '/boot/loader/oneshot',
+                new TextEncoder().encode(`${bootOpts.bootEntry}\n`),
+                0o644,
+                true,
+              );
             }
             if (runtime) {
-              try { await runtime.close_clean_with_prune(); } catch {}
+              await runtime.close_clean_with_prune();
             }
             runtime = await wasmBindgenCached.OfflineBootRuntime.boot(
               store,
@@ -850,7 +854,7 @@ async function runStandaloneOfflineBoot(params) {
     }
 
     const actions = el('div', { className: 'standalone-actions' });
-    if (stage === 'stage2' && !closed) {
+    if (!closed && (stage === 'stage2' || bootMenuData)) {
       actions.append(el('button', {
         className: 'standalone-btn',
         type: 'button',
@@ -863,6 +867,8 @@ async function runStandaloneOfflineBoot(params) {
           render();
         },
       }, bootMenuVisible ? 'Hide Boot Menu' : 'Boot Menu'));
+    }
+    if (stage === 'stage2' && !closed) {
       actions.append(el('button', {
         className: 'standalone-btn',
         type: 'button',
@@ -883,7 +889,7 @@ async function runStandaloneOfflineBoot(params) {
       }
     }
 
-    if (stage === 'stage2' && !closed && bootMenuVisible) {
+    if (!closed && bootMenuVisible && bootMenuData) {
       const entries = bootMenuData?.entries ?? [];
       const selected = entries[bootMenuSelectedIdx] ?? null;
       const menuBox = el('div', {
@@ -1162,8 +1168,8 @@ async function runStandaloneOfflineBoot(params) {
       await installer.markBootHealthy(boot.releaseId).catch(() => {});
     }
 
+    await refreshBootMenu();
     if (currentStatus.stage === 'stage2') {
-      await refreshBootMenu();
       transcriptLines.push(
         `[stage2] Ready on os-cowfs volume ${currentStatus.mounted_root.volume_uuid} (PID 1 = ${currentStatus.pid1.path}, started=${currentStatus.pid1.started})`,
       );

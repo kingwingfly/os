@@ -7,6 +7,7 @@
 // CLI lifecycle end-to-end with ZERO external network requests.
 
 import { test, expect } from './test.js';
+import { serveOfflineBootFixture } from './offline-boot-fixture.mjs';
 import http from 'node:http';
 import { execFileSync } from 'node:child_process';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
@@ -64,6 +65,7 @@ function startStaticBootServer(distDir, bootDir, defaultId, trustObj) {
           'Cross-Origin-Embedder-Policy': 'require-corp',
           'Cross-Origin-Resource-Policy': 'same-origin',
         };
+        if (serveOfflineBootFixture(url, res, baseHeaders)) return;
         if (url.pathname === '/boot/entries') {
           const body = JSON.stringify({
             format: 'os.boot',

@@ -75,7 +75,7 @@ export class HostPresentationAdapter {
       }
     });
     window.addEventListener('message', e => {
-      if (e.origin !== location.origin || e.data !== 'close-game') return;
+      if (e.origin !== 'null' || e.data !== 'close-game') return;
       for (const s of this.surfaces.values()) {
         if (s.gameFrame?.contentWindow === e.source) {
           this.input({ op: 'chrome_action', surface_id: s.id, state: null });
@@ -177,7 +177,7 @@ export class HostPresentationAdapter {
   }
   release(e, canceled) {
     const p = this.press;
-    if (!p || p.pointer !== e.pointerId) return;
+    if (!p || p.pointer !== e.pointerId) return false;
     this.press = null;
     if (!canceled && this.tracking === e.pointerId) this.dropTarget(e, true);
     return this.input({ op: 'pointer_up', surface_id: p.s.id, pointer_id: e.pointerId, button: 0, canceled, ...this.local(p.s, e) });
@@ -187,23 +187,26 @@ export class HostPresentationAdapter {
     if (data.op === 'shortcut' && data.key === 'cancel' && this.drag) return this.end({ pointerId: this.drag.pointer }, true);
     if (data.op === 'shortcut' && data.key === 'lock') {
       window.dispatchEvent(new CustomEvent('os:lock-screen'));
-      return;
+      return true;
     }
     // Ignore stale async iframe pointer/focus messages while a host window drag is active so
     // an in-flight MessageChannel event cannot steal focus and cancel the drag lease.
-    if (this.drag && data.op !== 'pointer_up') return;
+    if (this.drag && data.op !== 'pointer_up') return false;
     if (data.op === 'pointer_down') {
-      if (this.press && this.press.pointer !== data.pointer_id) return;
+      if (this.press && this.press.pointer !== data.pointer_id) return false;
       this.press = { s, pointer: data.pointer_id };
       return this.input({ op: 'pointer_down', pointer_id: data.pointer_id, button: data.button, surface_id, hit_region: 'content', x: 0, y: 0, timestamp_ms: Date.now() });
     }
     if (data.op === 'pointer_move' || data.op === 'pointer_up') {
-      if (data.op === 'pointer_up' && data.lost && this.tracking === data.pointer_id) return;
+      if (data.op === 'pointer_up' && data.lost && this.tracking === data.pointer_id) return false;
       const box = s.frame.getBoundingClientRect();
       const e = { pointerId: data.pointer_id, clientX: box.left + data.x, clientY: box.top + data.y };
-      return data.op === 'pointer_up' ? this.release(e, data.canceled) : this.dropTarget(e, false);
+      if (data.op === 'pointer_up') return this.release(e, data.canceled);
+      if (this.tracking !== data.pointer_id && (!this.press || this.press.pointer !== data.pointer_id)) return false;
+      return this.dropTarget(e, false);
     }
     if (['key','paste','shortcut','focus_request'].includes(data.op)) return this.input({ ...data, surface_id });
+    return false;
   }
   input(event) { return this.transport.input(event); }
   focus(s) {
@@ -430,7 +433,7 @@ export class HostPresentationAdapter {
     if (!s?.gameFrame) return;
     const frame = s.gameFrame;
     s.gameFrame = null;
-    try { void frame.contentWindow?.signal?.dispose?.(); } catch {}
+    try { frame.contentWindow?.postMessage({ type: 'os-game-dispose' }, '*'); } catch {}
     frame.remove();
   }
   syncFilledState() {
@@ -599,6 +602,9 @@ export class HostPresentationAdapter {
         if (!url) return;
         const gf = document.createElement('iframe');
         gf.className = 'game-embed-frame';
+        gf.setAttribute('sandbox', 'allow-scripts');
+        gf.setAttribute('referrerpolicy', 'no-referrer');
+        gf.credentialless = true;
         gf.src = url;
         gf.title = cmd.title || cmd.entry;
         gf.allow = 'autoplay; fullscreen';

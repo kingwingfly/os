@@ -155,7 +155,7 @@ async function ratchetProfileTrust(incomingTrust, incomingMinSeq) {
         if (err?.name !== 'TypeError' && err?.name !== 'NotSupportedError') throw err;
         throw Object.assign(new Error('IndexedDB strict durability transactions are unsupported'), { errno: 'EOPNOTSUPP' });
       }
-      if (tx.durability !== undefined && tx.durability !== 'strict') {
+      if (tx.durability !== 'strict') {
         try { tx.abort(); } catch {}
         throw Object.assign(new Error('IndexedDB strict durability transactions are unsupported'), { errno: 'EOPNOTSUPP' });
       }
@@ -353,6 +353,52 @@ export function verifyRelease(options = {}) {
       || !HEX64.test(release.base ?? '')
     ) {
       throw new Error('Incompatible release metadata.');
+    }
+    let explicitSeq = null;
+    if (release.release_seq !== undefined) {
+      if (!Number.isSafeInteger(release.release_seq) || release.release_seq < 0) {
+        throw new Error('Invalid release_seq in release manifest.');
+      }
+      explicitSeq = release.release_seq;
+    }
+    if (release.provenance?.release_seq !== undefined) {
+      if (typeof release.provenance.release_seq !== 'string' || !/^\d+$/.test(release.provenance.release_seq)) {
+        throw new Error('Invalid provenance.release_seq in release manifest.');
+      }
+      const parsed = Number(release.provenance.release_seq);
+      if (!Number.isSafeInteger(parsed) || parsed < 0) {
+        throw new Error('Out-of-range provenance.release_seq in release manifest.');
+      }
+      if (explicitSeq !== null && explicitSeq !== parsed) {
+        throw new Error('Conflicting release_seq and provenance.release_seq.');
+      }
+      explicitSeq = parsed;
+    }
+    const entriesFloor = entries?.min_release_seq !== undefined ? entries.min_release_seq : 0;
+    if (!Number.isSafeInteger(entriesFloor) || entriesFloor < 0) {
+      throw new Error('Invalid min_release_seq in boot entries.');
+    }
+    const profileFloor = Number.isSafeInteger(profileRoot?.minReleaseSeq) && profileRoot.minReleaseSeq >= 0
+      ? profileRoot.minReleaseSeq
+      : 0;
+    const seqFloor = Math.max(profileFloor, entriesFloor);
+    const requireExplicitSeq = Boolean(profileRoot?.requireExplicitSeq) || seqFloor > 0;
+    // Authorized rollback to an already-installed, previously verified local generation stays explicit;
+    // online boot and unverified generations MUST satisfy the monotonic release_seq floor.
+    const isVerifiedLocalGeneration = Boolean(
+      local
+      && state
+      && (state.active === releaseId || state.previous === releaseId)
+      && state.generations?.[releaseId]?.verified === true,
+    );
+    if (!isVerifiedLocalGeneration) {
+      if (explicitSeq !== null) {
+        if (explicitSeq < seqFloor) {
+          throw new Error(`Release downgrade refused (seq ${explicitSeq} < minReleaseSeq ${seqFloor}).`);
+        }
+      } else if (requireExplicitSeq) {
+        throw new Error('Release downgrade refused: missing release_seq after sequenced release.');
+      }
     }
   })();
 }

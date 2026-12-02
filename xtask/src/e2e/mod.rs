@@ -10,7 +10,7 @@ use std::time::Instant;
 
 const DEFAULT_URL: &str = "http://127.0.0.1:8787";
 const USAGE: &str = "cargo xtask e2e [--url URL | --dist DIR] [--filter PAT] [--jobs N] [--headless-shell] [--screenshot-dir DIR]
-Runs desktop-boot, stage0-menu, browser-conformance, and local-isolation. PAT matches a substring of the suite name.
+Runs desktop-boot, stage0-menu, browser-conformance, local-isolation, system-menu-lock, and desktop-shell. PAT matches a substring of the suite name.
 The URL defaults to OS_TEST_URL or http://127.0.0.1:8787. Use --dist DIR to serve a built dist/ directory
 with the built-in COOP/COEP HTTP server. The default job count is 1.";
 
@@ -90,7 +90,16 @@ impl Options {
 fn run_suite(browser: &Browser, suite: &suites::Suite, options: &Options) -> cdp::Result<()> {
     let context = browser.new_context()?;
     let page = context.new_page()?;
-    (suite.run)(&page, &options.url).map_err(|err| {
+    let outcome = (suite.run)(&page, &options.url).and_then(|()| {
+        let setup_errors = page.setup_errors();
+        if !setup_errors.is_empty() {
+            return Err(CdpError::Message(format!(
+                "CDP target setup errors: {setup_errors:?}"
+            )));
+        }
+        Ok(())
+    });
+    outcome.map_err(|err| {
         let mut report = err.to_string();
         let diagnostics = page.diagnostics();
         if !report.ends_with(&diagnostics) {

@@ -47,7 +47,7 @@ async function probe() {
     result.errors.push(`wasmCompile: ${error}`);
   }
   try {
-    const nested = new Worker('/probe.js?nested=1');
+    const nested = new Worker(new URL('probe.js?nested=1', self.location.href));
     result.nestedWorker = true;
     result.nestedModule = await new Promise(resolve => {
       const timer = setTimeout(() => resolve(false), 2000);

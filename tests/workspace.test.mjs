@@ -121,12 +121,12 @@ function createMemoryIdb() {
                 },
               };
             },
-            transaction(storeNames, _mode = 'readonly') {
+            transaction(storeNames, _mode = 'readonly', opts = {}) {
               const names = Array.isArray(storeNames) ? storeNames : [storeNames];
               for (const n of names) {
                 if (!entry.stores.has(n)) throw new DOMException(`Missing store ${n}`, 'NotFoundError');
               }
-              const tx = { oncomplete: null, onerror: null, onabort: null, error: null };
+              const tx = { durability: opts?.durability ?? 'default', oncomplete: null, onerror: null, onabort: null, error: null };
               let pending = 0;
               let finished = false;
               const maybeComplete = () => {

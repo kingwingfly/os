@@ -13,13 +13,47 @@ const decoder = new TextDecoder();
 
 const WASI_ESUCCESS = 0;
 const WASI_EBADF = 8;
+const WASI_EFAULT = 21;
 const WASI_EINVAL = 28;
 const WASI_EIO = 29;
 const WASI_ENOMEM = 48;
 const WASI_ENOSYS = 52;
+const WASI_ENOTSUP = 58;
 const WASI_ERANGE = 68;
+const WASI_ENOTCAPABLE = 76;
+
+const RIGHT_FD_DATASYNC = 1n << 0n;
+const RIGHT_FD_READ = 1n << 1n;
+const RIGHT_FD_SEEK = 1n << 2n;
+const RIGHT_FD_FDSTAT_SET_FLAGS = 1n << 3n;
+const RIGHT_FD_SYNC = 1n << 4n;
+const RIGHT_FD_TELL = 1n << 5n;
+const RIGHT_FD_WRITE = 1n << 6n;
+const RIGHT_FD_ADVISE = 1n << 7n;
+const RIGHT_FD_ALLOCATE = 1n << 8n;
+const RIGHT_PATH_CREATE_DIRECTORY = 1n << 9n;
+const RIGHT_PATH_CREATE_FILE = 1n << 10n;
+const RIGHT_PATH_LINK_SOURCE = 1n << 11n;
+const RIGHT_PATH_LINK_TARGET = 1n << 12n;
+const RIGHT_PATH_OPEN = 1n << 13n;
+const RIGHT_FD_READDIR = 1n << 14n;
+const RIGHT_PATH_READLINK = 1n << 15n;
+const RIGHT_PATH_RENAME_SOURCE = 1n << 16n;
+const RIGHT_PATH_RENAME_TARGET = 1n << 17n;
+const RIGHT_PATH_FILESTAT_GET = 1n << 18n;
+const RIGHT_PATH_FILESTAT_SET_SIZE = 1n << 19n;
+const RIGHT_PATH_FILESTAT_SET_TIMES = 1n << 20n;
+const RIGHT_FD_FILESTAT_GET = 1n << 21n;
+const RIGHT_FD_FILESTAT_SET_SIZE = 1n << 22n;
+const RIGHT_FD_FILESTAT_SET_TIMES = 1n << 23n;
+const RIGHT_PATH_SYMLINK = 1n << 24n;
+const RIGHT_PATH_REMOVE_DIRECTORY = 1n << 25n;
+const RIGHT_PATH_UNLINK_FILE = 1n << 26n;
+const RIGHT_POLL_FD_READWRITE = 1n << 27n;
 
 const ALL_RIGHTS = (1n << 29n) - 1n;
+const MAX_IOVS = 1024;
+const MAX_POLL_SUBS = 1024;
 const sleepFutex = new Int32Array(new SharedArrayBuffer(4));
 
 class WasmReader {
@@ -203,9 +237,44 @@ async function runSandbox(msg, post) {
   const encodedEnv = env.map(s => encoder.encode(String(s) + '\0'));
   let memory = null;
 
+  // Bounded per-syscall SAB transfer budget to prevent guest-triggered JS OOM.
+  const MAX_SAB_TRANSFER = Math.max(1, Math.min(256 * 1024, data.byteLength - 4096));
+
   const memU8 = () => new Uint8Array(memory.buffer);
   const memDV = () => new DataView(memory.buffer);
-  const readStr = (ptr, len) => decoder.decode(memU8().subarray(ptr, ptr + len));
+  const validSpan = (ptr, len, totalLen) => {
+    const p = ptr >>> 0;
+    const l = len >>> 0;
+    return p <= totalLen && l <= totalLen - p;
+  };
+  const readStrChecked = (ptr, len) => {
+    const u8 = memU8();
+    const p = ptr >>> 0;
+    const l = len >>> 0;
+    if (!validSpan(p, l, u8.byteLength)) return null;
+    return decoder.decode(u8.subarray(p, p + l));
+  };
+
+  // Track and enforce WASI Preview 1 descriptor rights + inherited rights per FD (WEB-R2-P1-14).
+  const fdRights = new Map([
+    [0, { base: RIGHT_FD_READ | RIGHT_FD_FILESTAT_GET | RIGHT_POLL_FD_READWRITE, inheriting: 0n }],
+    [1, { base: RIGHT_FD_WRITE | RIGHT_FD_FILESTAT_GET | RIGHT_POLL_FD_READWRITE, inheriting: 0n }],
+    [2, { base: RIGHT_FD_WRITE | RIGHT_FD_FILESTAT_GET | RIGHT_POLL_FD_READWRITE, inheriting: 0n }],
+    [3, { base: ALL_RIGHTS, inheriting: ALL_RIGHTS }],
+  ]);
+
+  function checkFdRight(fd, requiredMask) {
+    const entry = fdRights.get(fd);
+    if (!entry) return WASI_EBADF;
+    if ((entry.base & requiredMask) !== requiredMask) return WASI_ENOTCAPABLE;
+    return WASI_ESUCCESS;
+  }
+
+  function clockNowNs(clockId) {
+    if (clockId === 0) return BigInt(Date.now()) * 1_000_000n;
+    const ms = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    return BigInt(Math.floor(ms * 1_000_000));
+  }
 
   function checkMemoryBound() {
     if (memory && memory.buffer.byteLength > effectiveMemoryMax) {
@@ -294,159 +363,245 @@ async function runSandbox(msg, post) {
       return WASI_ESUCCESS;
     },
     fd_fdstat_get(fd, statPtr) {
+      const rights = fdRights.get(fd);
+      if (!rights) return WASI_EBADF;
+      const u8 = memU8();
+      if (!validSpan(statPtr, 24, u8.byteLength)) return WASI_EFAULT;
       const res = callHost({ op: 'fd_fdstat_get', fd });
       if (res.errno !== 0) return res.errno;
       const dv = memDV();
       dv.setUint8(statPtr + 0, Number(res.json.filetype ?? 4));
       dv.setUint16(statPtr + 2, Number(res.json.fdflags ?? 0), true);
-      dv.setBigUint64(statPtr + 8, ALL_RIGHTS, true);
-      dv.setBigUint64(statPtr + 16, ALL_RIGHTS, true);
+      dv.setBigUint64(statPtr + 8, rights.base, true);
+      dv.setBigUint64(statPtr + 16, rights.inheriting, true);
       return WASI_ESUCCESS;
     },
     fd_fdstat_set_flags(fd, flags) {
+      const err = checkFdRight(fd, RIGHT_FD_FDSTAT_SET_FLAGS);
+      if (err !== WASI_ESUCCESS) return err;
       return callHost({ op: 'fd_fdstat_set_flags', fd, flags }).errno;
     },
-    fd_fdstat_set_rights() { return WASI_ESUCCESS; },
-    fd_advise() { return WASI_ESUCCESS; },
-    fd_allocate() { return WASI_ESUCCESS; },
+    fd_fdstat_set_rights(fd, fsRightsBase, fsRightsInheriting) {
+      const entry = fdRights.get(fd);
+      if (!entry) return WASI_EBADF;
+      const nextBase = BigInt.asUintN(64, BigInt(fsRightsBase));
+      const nextInh = BigInt.asUintN(64, BigInt(fsRightsInheriting));
+      // Rights may only be attenuated, never widened.
+      if ((nextBase & ~entry.base) !== 0n || (nextInh & ~entry.inheriting) !== 0n) {
+        return WASI_ENOTCAPABLE;
+      }
+      entry.base = nextBase;
+      entry.inheriting = nextInh;
+      return WASI_ESUCCESS;
+    },
+    fd_advise(fd) {
+      return checkFdRight(fd, RIGHT_FD_ADVISE);
+    },
+    fd_allocate(fd) {
+      return checkFdRight(fd, RIGHT_FD_ALLOCATE);
+    },
     fd_filestat_get(fd, bufPtr) {
+      const err = checkFdRight(fd, RIGHT_FD_FILESTAT_GET);
+      if (err !== WASI_ESUCCESS) return err;
+      if (!validSpan(bufPtr, 64, memU8().byteLength)) return WASI_EFAULT;
       const res = callHost({ op: 'fd_filestat_get', fd });
       if (res.errno !== 0) return res.errno;
       writeFilestat(memDV(), bufPtr, res.json);
       return WASI_ESUCCESS;
     },
     fd_filestat_set_size(fd, size) {
+      const err = checkFdRight(fd, RIGHT_FD_FILESTAT_SET_SIZE);
+      if (err !== WASI_ESUCCESS) return err;
       return callHost({ op: 'fd_filestat_set_size', fd, size: Number(size) }).errno;
     },
-    fd_filestat_set_times() { return WASI_ESUCCESS; },
-    fd_sync(fd) { return callHost({ op: 'fd_sync', fd }).errno; },
-    fd_datasync(fd) { return callHost({ op: 'fd_datasync', fd }).errno; },
-    fd_close(fd) { return callHost({ op: 'fd_close', fd }).errno; },
+    fd_filestat_set_times(fd) {
+      return checkFdRight(fd, RIGHT_FD_FILESTAT_SET_TIMES);
+    },
+    fd_sync(fd) {
+      const err = checkFdRight(fd, RIGHT_FD_SYNC);
+      if (err !== WASI_ESUCCESS) return err;
+      return callHost({ op: 'fd_sync', fd }).errno;
+    },
+    fd_datasync(fd) {
+      const err = checkFdRight(fd, RIGHT_FD_DATASYNC);
+      if (err !== WASI_ESUCCESS) return err;
+      return callHost({ op: 'fd_datasync', fd }).errno;
+    },
+    fd_close(fd) {
+      if (!fdRights.has(fd)) return WASI_EBADF;
+      const errno = callHost({ op: 'fd_close', fd }).errno;
+      if (errno === WASI_ESUCCESS) fdRights.delete(fd);
+      return errno;
+    },
     fd_read(fd, iovsPtr, iovsLen, nreadPtr) {
       checkMemoryBound();
+      const rightErr = checkFdRight(fd, RIGHT_FD_READ);
+      if (rightErr !== WASI_ESUCCESS) return rightErr;
+      const u8 = memU8();
       const dv = memDV();
+      const count = iovsLen >>> 0;
+      if (count > MAX_IOVS || !validSpan(iovsPtr, count * 8, u8.byteLength) || !validSpan(nreadPtr, 4, u8.byteLength)) {
+        return WASI_EFAULT;
+      }
       let totalWant = 0;
       const iovs = [];
-      for (let i = 0; i < iovsLen; i++) {
-        const base = dv.getUint32(iovsPtr + i * 8, true);
-        const len = dv.getUint32(iovsPtr + i * 8 + 4, true);
+      for (let i = 0; i < count; i++) {
+        const base = dv.getUint32((iovsPtr >>> 0) + i * 8, true);
+        const len = dv.getUint32((iovsPtr >>> 0) + i * 8 + 4, true);
+        if (!validSpan(base, len, u8.byteLength)) return WASI_EFAULT;
         iovs.push([base, len]);
-        totalWant += len;
+        totalWant = Math.min(MAX_SAB_TRANSFER, totalWant + len);
       }
       if (totalWant === 0) {
-        dv.setUint32(nreadPtr, 0, true);
+        dv.setUint32(nreadPtr >>> 0, 0, true);
         return WASI_ESUCCESS;
       }
-      const res = callHost({ op: 'fd_read', fd, len: Math.min(totalWant, 1024 * 1024) });
+      const res = callHost({ op: 'fd_read', fd, len: totalWant });
       if (res.errno !== 0) return res.errno;
-      const u8 = memU8();
+      const u8After = memU8();
       let srcOff = 0;
       for (const [base, len] of iovs) {
         if (srcOff >= res.bytes.byteLength) break;
         const take = Math.min(len, res.bytes.byteLength - srcOff);
-        u8.set(res.bytes.subarray(srcOff, srcOff + take), base);
+        u8After.set(res.bytes.subarray(srcOff, srcOff + take), base);
         srcOff += take;
       }
-      memDV().setUint32(nreadPtr, srcOff, true);
+      memDV().setUint32(nreadPtr >>> 0, srcOff, true);
       return WASI_ESUCCESS;
     },
     fd_pread(fd, iovsPtr, iovsLen, offset, nreadPtr) {
       checkMemoryBound();
+      const rightErr = checkFdRight(fd, RIGHT_FD_READ | RIGHT_FD_SEEK);
+      if (rightErr !== WASI_ESUCCESS) return rightErr;
+      const u8 = memU8();
       const dv = memDV();
+      const count = iovsLen >>> 0;
+      if (count > MAX_IOVS || !validSpan(iovsPtr, count * 8, u8.byteLength) || !validSpan(nreadPtr, 4, u8.byteLength)) {
+        return WASI_EFAULT;
+      }
       let totalWant = 0;
       const iovs = [];
-      for (let i = 0; i < iovsLen; i++) {
-        const base = dv.getUint32(iovsPtr + i * 8, true);
-        const len = dv.getUint32(iovsPtr + i * 8 + 4, true);
+      for (let i = 0; i < count; i++) {
+        const base = dv.getUint32((iovsPtr >>> 0) + i * 8, true);
+        const len = dv.getUint32((iovsPtr >>> 0) + i * 8 + 4, true);
+        if (!validSpan(base, len, u8.byteLength)) return WASI_EFAULT;
         iovs.push([base, len]);
-        totalWant += len;
+        totalWant = Math.min(MAX_SAB_TRANSFER, totalWant + len);
       }
       if (totalWant === 0) {
-        dv.setUint32(nreadPtr, 0, true);
+        dv.setUint32(nreadPtr >>> 0, 0, true);
         return WASI_ESUCCESS;
       }
-      const res = callHost({ op: 'fd_pread', fd, len: Math.min(totalWant, 1024 * 1024), offset: Number(offset) });
+      const res = callHost({ op: 'fd_pread', fd, len: totalWant, offset: Number(offset) });
       if (res.errno !== 0) return res.errno;
-      const u8 = memU8();
+      const u8After = memU8();
       let srcOff = 0;
       for (const [base, len] of iovs) {
         if (srcOff >= res.bytes.byteLength) break;
         const take = Math.min(len, res.bytes.byteLength - srcOff);
-        u8.set(res.bytes.subarray(srcOff, srcOff + take), base);
+        u8After.set(res.bytes.subarray(srcOff, srcOff + take), base);
         srcOff += take;
       }
-      memDV().setUint32(nreadPtr, srcOff, true);
+      memDV().setUint32(nreadPtr >>> 0, srcOff, true);
       return WASI_ESUCCESS;
     },
     fd_write(fd, iovsPtr, iovsLen, nwrittenPtr) {
       checkMemoryBound();
+      const rightErr = checkFdRight(fd, RIGHT_FD_WRITE);
+      if (rightErr !== WASI_ESUCCESS) return rightErr;
       const dv = memDV();
       const u8 = memU8();
-      let total = 0;
+      const count = iovsLen >>> 0;
+      if (count > MAX_IOVS || !validSpan(iovsPtr, count * 8, u8.byteLength) || !validSpan(nwrittenPtr, 4, u8.byteLength)) {
+        return WASI_EFAULT;
+      }
+      let boundedTotal = 0;
       const chunks = [];
-      for (let i = 0; i < iovsLen; i++) {
-        const base = dv.getUint32(iovsPtr + i * 8, true);
-        const len = dv.getUint32(iovsPtr + i * 8 + 4, true);
-        if (len > 0) {
-          chunks.push(u8.subarray(base, base + len));
-          total += len;
+      for (let i = 0; i < count; i++) {
+        const base = dv.getUint32((iovsPtr >>> 0) + i * 8, true);
+        const len = dv.getUint32((iovsPtr >>> 0) + i * 8 + 4, true);
+        if (!validSpan(base, len, u8.byteLength)) return WASI_EFAULT;
+        if (len > 0 && boundedTotal < MAX_SAB_TRANSFER) {
+          const take = Math.min(len, MAX_SAB_TRANSFER - boundedTotal);
+          chunks.push(u8.subarray(base, base + take));
+          boundedTotal += take;
         }
       }
-      if (total === 0) {
-        dv.setUint32(nwrittenPtr, 0, true);
+      if (boundedTotal === 0) {
+        dv.setUint32(nwrittenPtr >>> 0, 0, true);
         return WASI_ESUCCESS;
       }
-      const merged = new Uint8Array(total);
+      const merged = new Uint8Array(boundedTotal);
       let off = 0;
       for (const c of chunks) { merged.set(c, off); off += c.byteLength; }
       const res = callHost({ op: 'fd_write', fd }, merged);
       if (res.errno !== 0) return res.errno;
-      memDV().setUint32(nwrittenPtr, Number(res.json.written ?? total), true);
+      memDV().setUint32(nwrittenPtr >>> 0, Number(res.json.written ?? boundedTotal), true);
       return WASI_ESUCCESS;
     },
     fd_pwrite(fd, iovsPtr, iovsLen, offset, nwrittenPtr) {
       checkMemoryBound();
+      const rightErr = checkFdRight(fd, RIGHT_FD_WRITE | RIGHT_FD_SEEK);
+      if (rightErr !== WASI_ESUCCESS) return rightErr;
       const dv = memDV();
       const u8 = memU8();
-      let total = 0;
+      const count = iovsLen >>> 0;
+      if (count > MAX_IOVS || !validSpan(iovsPtr, count * 8, u8.byteLength) || !validSpan(nwrittenPtr, 4, u8.byteLength)) {
+        return WASI_EFAULT;
+      }
+      let boundedTotal = 0;
       const chunks = [];
-      for (let i = 0; i < iovsLen; i++) {
-        const base = dv.getUint32(iovsPtr + i * 8, true);
-        const len = dv.getUint32(iovsPtr + i * 8 + 4, true);
-        if (len > 0) {
-          chunks.push(u8.subarray(base, base + len));
-          total += len;
+      for (let i = 0; i < count; i++) {
+        const base = dv.getUint32((iovsPtr >>> 0) + i * 8, true);
+        const len = dv.getUint32((iovsPtr >>> 0) + i * 8 + 4, true);
+        if (!validSpan(base, len, u8.byteLength)) return WASI_EFAULT;
+        if (len > 0 && boundedTotal < MAX_SAB_TRANSFER) {
+          const take = Math.min(len, MAX_SAB_TRANSFER - boundedTotal);
+          chunks.push(u8.subarray(base, base + take));
+          boundedTotal += take;
         }
       }
-      if (total === 0) {
-        dv.setUint32(nwrittenPtr, 0, true);
+      if (boundedTotal === 0) {
+        dv.setUint32(nwrittenPtr >>> 0, 0, true);
         return WASI_ESUCCESS;
       }
-      const merged = new Uint8Array(total);
+      const merged = new Uint8Array(boundedTotal);
       let off = 0;
       for (const c of chunks) { merged.set(c, off); off += c.byteLength; }
       const res = callHost({ op: 'fd_pwrite', fd, offset: Number(offset) }, merged);
       if (res.errno !== 0) return res.errno;
-      memDV().setUint32(nwrittenPtr, Number(res.json.written ?? total), true);
+      memDV().setUint32(nwrittenPtr >>> 0, Number(res.json.written ?? boundedTotal), true);
       return WASI_ESUCCESS;
     },
     fd_seek(fd, offset, whence, newOffsetPtr) {
+      const err = checkFdRight(fd, RIGHT_FD_SEEK);
+      if (err !== WASI_ESUCCESS) return err;
+      if (!validSpan(newOffsetPtr, 8, memU8().byteLength)) return WASI_EFAULT;
       const res = callHost({ op: 'fd_seek', fd, offset: Number(offset), whence });
       if (res.errno !== 0) return res.errno;
-      memDV().setBigUint64(newOffsetPtr, BigInt(res.json.pos ?? 0), true);
+      memDV().setBigUint64(newOffsetPtr >>> 0, BigInt(res.json.pos ?? 0), true);
       return WASI_ESUCCESS;
     },
     fd_tell(fd, offsetPtr) {
+      const err = checkFdRight(fd, RIGHT_FD_TELL);
+      if (err !== WASI_ESUCCESS) return err;
+      if (!validSpan(offsetPtr, 8, memU8().byteLength)) return WASI_EFAULT;
       const res = callHost({ op: 'fd_tell', fd });
       if (res.errno !== 0) return res.errno;
-      memDV().setBigUint64(offsetPtr, BigInt(res.json.pos ?? 0), true);
+      memDV().setBigUint64(offsetPtr >>> 0, BigInt(res.json.pos ?? 0), true);
       return WASI_ESUCCESS;
     },
     fd_readdir(fd, bufPtr, bufLen, cookie, bufUsedPtr) {
+      const err = checkFdRight(fd, RIGHT_FD_READDIR);
+      if (err !== WASI_ESUCCESS) return err;
+      const u8 = memU8();
+      if (!validSpan(bufPtr, bufLen, u8.byteLength) || !validSpan(bufUsedPtr, 4, u8.byteLength)) {
+        return WASI_EFAULT;
+      }
       const res = callHost({ op: 'fd_readdir', fd });
       if (res.errno !== 0) return res.errno;
       const entries = Array.isArray(res.json.entries) ? res.json.entries : [];
-      const u8 = memU8();
+      const u8After = memU8();
       const dv = memDV();
       const start = Number(cookie);
       let pos = 0;
@@ -460,111 +615,247 @@ async function runSandbox(msg, post) {
         rdv.setUint32(16, nameBytes.byteLength, true);
         rdv.setUint8(20, Number(e.filetype ?? 4));
         rec.set(nameBytes, 24);
-        const avail = bufLen - pos;
+        const avail = (bufLen >>> 0) - pos;
         if (avail <= 0) break;
         const copyLen = Math.min(avail, rec.byteLength);
-        u8.set(rec.subarray(0, copyLen), bufPtr + pos);
+        u8After.set(rec.subarray(0, copyLen), (bufPtr >>> 0) + pos);
         pos += copyLen;
         if (copyLen < rec.byteLength) break;
       }
-      dv.setUint32(bufUsedPtr, pos, true);
+      dv.setUint32(bufUsedPtr >>> 0, pos, true);
       return WASI_ESUCCESS;
     },
-    path_open(dirFd, _dirFlags, pathPtr, pathLen, oflags, rightsBase, _rightsInh, fdflags, openedFdPtr) {
+    path_open(dirFd, _dirFlags, pathPtr, pathLen, oflags, rightsBase, rightsInh, fdflags, openedFdPtr) {
       checkMemoryBound();
-      const path = readStr(pathPtr, pathLen);
+      const parent = fdRights.get(dirFd);
+      if (!parent) return WASI_EBADF;
+      let needed = RIGHT_PATH_OPEN;
+      if ((oflags & 1) !== 0) needed |= RIGHT_PATH_CREATE_FILE;
+      if ((oflags & 8) !== 0) needed |= RIGHT_PATH_FILESTAT_SET_SIZE;
+      if ((parent.base & needed) !== needed) return WASI_ENOTCAPABLE;
+      if (!validSpan(openedFdPtr, 4, memU8().byteLength)) return WASI_EFAULT;
+      const path = readStrChecked(pathPtr, pathLen);
+      if (path === null) return WASI_EFAULT;
+
+      const reqBase = BigInt.asUintN(64, BigInt(rightsBase)) & ALL_RIGHTS;
+      const reqInh = BigInt.asUintN(64, BigInt(rightsInh)) & ALL_RIGHTS;
+      // Enforce inherited rights ceiling from parent directory descriptor.
+      if ((reqBase & ~parent.inheriting) !== 0n || (reqInh & ~parent.inheriting) !== 0n) {
+        return WASI_ENOTCAPABLE;
+      }
+      const effBase = reqBase & parent.inheriting;
+      const effInh = reqInh & parent.inheriting;
       const res = callHost({
         op: 'path_open',
         dir_fd: dirFd,
         path,
         oflags,
         fdflags,
-        rights_base: Number(BigInt.asUintN(32, BigInt(rightsBase))),
+        rights_base: Number(BigInt.asUintN(32, effBase)),
       });
       if (res.errno !== 0) return res.errno;
-      memDV().setUint32(openedFdPtr, Number(res.json.fd), true);
+      const newFd = Number(res.json.fd);
+      fdRights.set(newFd, { base: effBase, inheriting: effInh });
+      memDV().setUint32(openedFdPtr >>> 0, newFd, true);
       return WASI_ESUCCESS;
     },
     path_filestat_get(dirFd, flags, pathPtr, pathLen, bufPtr) {
-      const path = readStr(pathPtr, pathLen);
+      const err = checkFdRight(dirFd, RIGHT_PATH_FILESTAT_GET);
+      if (err !== WASI_ESUCCESS) return err;
+      if (!validSpan(bufPtr, 64, memU8().byteLength)) return WASI_EFAULT;
+      const path = readStrChecked(pathPtr, pathLen);
+      if (path === null) return WASI_EFAULT;
       const res = callHost({ op: 'path_filestat_get', dir_fd: dirFd, path, follow: (flags & 1) !== 0 });
       if (res.errno !== 0) return res.errno;
-      writeFilestat(memDV(), bufPtr, res.json);
+      writeFilestat(memDV(), bufPtr >>> 0, res.json);
       return WASI_ESUCCESS;
     },
-    path_filestat_set_times() { return WASI_ESUCCESS; },
+    path_filestat_set_times(dirFd, _flags, pathPtr, pathLen) {
+      const err = checkFdRight(dirFd, RIGHT_PATH_FILESTAT_SET_TIMES);
+      if (err !== WASI_ESUCCESS) return err;
+      return readStrChecked(pathPtr, pathLen) === null ? WASI_EFAULT : WASI_ESUCCESS;
+    },
     path_create_directory(dirFd, pathPtr, pathLen) {
-      return callHost({ op: 'path_create_directory', dir_fd: dirFd, path: readStr(pathPtr, pathLen) }).errno;
+      const err = checkFdRight(dirFd, RIGHT_PATH_CREATE_DIRECTORY);
+      if (err !== WASI_ESUCCESS) return err;
+      const path = readStrChecked(pathPtr, pathLen);
+      if (path === null) return WASI_EFAULT;
+      return callHost({ op: 'path_create_directory', dir_fd: dirFd, path }).errno;
     },
     path_unlink_file(dirFd, pathPtr, pathLen) {
-      return callHost({ op: 'path_unlink_file', dir_fd: dirFd, path: readStr(pathPtr, pathLen) }).errno;
+      const err = checkFdRight(dirFd, RIGHT_PATH_UNLINK_FILE);
+      if (err !== WASI_ESUCCESS) return err;
+      const path = readStrChecked(pathPtr, pathLen);
+      if (path === null) return WASI_EFAULT;
+      return callHost({ op: 'path_unlink_file', dir_fd: dirFd, path }).errno;
     },
     path_remove_directory(dirFd, pathPtr, pathLen) {
-      return callHost({ op: 'path_remove_directory', dir_fd: dirFd, path: readStr(pathPtr, pathLen) }).errno;
+      const err = checkFdRight(dirFd, RIGHT_PATH_REMOVE_DIRECTORY);
+      if (err !== WASI_ESUCCESS) return err;
+      const path = readStrChecked(pathPtr, pathLen);
+      if (path === null) return WASI_EFAULT;
+      return callHost({ op: 'path_remove_directory', dir_fd: dirFd, path }).errno;
     },
     path_rename(oldFd, oldPathPtr, oldPathLen, newFd, newPathPtr, newPathLen) {
+      const errOld = checkFdRight(oldFd, RIGHT_PATH_RENAME_SOURCE);
+      if (errOld !== WASI_ESUCCESS) return errOld;
+      const errNew = checkFdRight(newFd, RIGHT_PATH_RENAME_TARGET);
+      if (errNew !== WASI_ESUCCESS) return errNew;
+      const oldPath = readStrChecked(oldPathPtr, oldPathLen);
+      const newPath = readStrChecked(newPathPtr, newPathLen);
+      if (oldPath === null || newPath === null) return WASI_EFAULT;
       return callHost({
         op: 'path_rename',
         old_fd: oldFd,
-        old_path: readStr(oldPathPtr, oldPathLen),
+        old_path: oldPath,
         new_fd: newFd,
-        new_path: readStr(newPathPtr, newPathLen),
+        new_path: newPath,
       }).errno;
     },
     path_readlink(dirFd, pathPtr, pathLen, bufPtr, bufLen, bufUsedPtr) {
-      const res = callHost({ op: 'path_readlink', dir_fd: dirFd, path: readStr(pathPtr, pathLen) });
+      const err = checkFdRight(dirFd, RIGHT_PATH_READLINK);
+      if (err !== WASI_ESUCCESS) return err;
+      const u8 = memU8();
+      if (!validSpan(bufPtr, bufLen, u8.byteLength) || !validSpan(bufUsedPtr, 4, u8.byteLength)) {
+        return WASI_EFAULT;
+      }
+      const path = readStrChecked(pathPtr, pathLen);
+      if (path === null) return WASI_EFAULT;
+      const res = callHost({ op: 'path_readlink', dir_fd: dirFd, path });
       if (res.errno !== 0) return res.errno;
       const targetBytes = encoder.encode(String(res.json.target ?? ''));
-      const take = Math.min(bufLen, targetBytes.byteLength);
-      memU8().set(targetBytes.subarray(0, take), bufPtr);
-      memDV().setUint32(bufUsedPtr, take, true);
+      const take = Math.min(bufLen >>> 0, targetBytes.byteLength);
+      memU8().set(targetBytes.subarray(0, take), bufPtr >>> 0);
+      memDV().setUint32(bufUsedPtr >>> 0, take, true);
       return WASI_ESUCCESS;
     },
     path_link() { return WASI_ENOSYS; },
     path_symlink() { return WASI_ENOSYS; },
     poll_oneoff(inPtr, outPtr, nsubscriptions, neventsPtr) {
+      checkMemoryBound();
+      const u8 = memU8();
       const dv = memDV();
-      if (nsubscriptions === 0) {
-        dv.setUint32(neventsPtr, 0, true);
+      const count = nsubscriptions >>> 0;
+      if (!validSpan(neventsPtr, 4, u8.byteLength)) return WASI_EFAULT;
+      if (count === 0) {
+        dv.setUint32(neventsPtr >>> 0, 0, true);
         return WASI_EINVAL;
       }
-      let minWaitMs = Infinity;
-      const events = [];
-      for (let i = 0; i < nsubscriptions; i++) {
-        const sub = inPtr + i * 48;
+      if (count > MAX_POLL_SUBS
+        || !validSpan(inPtr, count * 48, u8.byteLength)
+        || !validSpan(outPtr, count * 32, u8.byteLength)) {
+        return WASI_EFAULT;
+      }
+
+      const clockSubs = [];
+      const readyEvents = [];
+
+      for (let i = 0; i < count; i++) {
+        const sub = (inPtr >>> 0) + i * 48;
         const userdata = dv.getBigUint64(sub, true);
         const tag = dv.getUint8(sub + 8);
         if (tag === 0) { // EVENTTYPE_CLOCK
           const clockId = dv.getUint32(sub + 16, true);
+          if (clockId !== 0 && clockId !== 1) {
+            readyEvents.push({ userdata, error: WASI_EINVAL, type: 0, nbytes: 0n, flags: 0 });
+            continue;
+          }
           const timeoutNs = dv.getBigUint64(sub + 24, true);
           const subFlags = dv.getUint16(sub + 40, true);
-          let waitNs = timeoutNs;
-          if ((subFlags & 1) !== 0) {
-            const nowNs = clockId === 0
-              ? BigInt(Date.now()) * 1_000_000n
-              : BigInt(Math.floor((typeof performance !== 'undefined' ? performance.now() : Date.now()) * 1_000_000));
-            waitNs = timeoutNs > nowNs ? timeoutNs - nowNs : 0n;
+          const nowNs = clockNowNs(clockId);
+          const deadlineNs = (subFlags & 1) !== 0 ? timeoutNs : nowNs + timeoutNs;
+          clockSubs.push({ userdata, clockId, deadlineNs });
+        } else if (tag === 1 || tag === 2) { // EVENTTYPE_FD_READ | EVENTTYPE_FD_WRITE
+          const fd = dv.getUint32(sub + 16, true);
+          const needed = RIGHT_POLL_FD_READWRITE | (tag === 1 ? RIGHT_FD_READ : RIGHT_FD_WRITE);
+          const rightErr = checkFdRight(fd, needed);
+          if (rightErr !== WASI_ESUCCESS) {
+            readyEvents.push({ userdata, error: rightErr, type: tag, nbytes: 0n, flags: 0 });
+            continue;
           }
-          const waitMs = Number(waitNs / 1_000_000n);
-          if (waitMs < minWaitMs) minWaitMs = waitMs;
-          events.push({ userdata, type: 0 });
+          if (fd === 0 && tag === 1) {
+            // Sandbox stdin is closed/EOF immediately.
+            readyEvents.push({ userdata, error: WASI_ESUCCESS, type: 1, nbytes: 0n, flags: 1 });
+            continue;
+          }
+          if ((fd === 1 || fd === 2) && tag === 2) {
+            readyEvents.push({ userdata, error: WASI_ESUCCESS, type: 2, nbytes: BigInt(MAX_SAB_TRANSFER), flags: 0 });
+            continue;
+          }
+          const statRes = callHost({ op: 'fd_filestat_get', fd });
+          if (statRes.errno !== 0) {
+            readyEvents.push({ userdata, error: statRes.errno, type: tag, nbytes: 0n, flags: 0 });
+            continue;
+          }
+          const ft = Number(statRes.json.filetype ?? 0);
+          if (ft === 4) { // REGULAR_FILE
+            const tellRes = callHost({ op: 'fd_tell', fd });
+            if (tellRes.errno !== 0) {
+              readyEvents.push({ userdata, error: tellRes.errno, type: tag, nbytes: 0n, flags: 0 });
+              continue;
+            }
+            const size = BigInt(statRes.json.size ?? 0);
+            const pos = BigInt(tellRes.json.pos ?? 0);
+            const avail = tag === 1 ? (size > pos ? size - pos : 0n) : BigInt(MAX_SAB_TRANSFER);
+            readyEvents.push({
+              userdata,
+              error: WASI_ESUCCESS,
+              type: tag,
+              nbytes: avail,
+              flags: tag === 1 && avail === 0n ? 1 : 0,
+            });
+          } else {
+            // Unsupported non-regular descriptor polling: fail explicitly instead of spinning ready.
+            readyEvents.push({ userdata, error: WASI_ENOTSUP, type: tag, nbytes: 0n, flags: 0 });
+          }
         } else {
-          minWaitMs = 0;
-          events.push({ userdata, type: tag });
+          return WASI_ENOTSUP;
         }
       }
-      if (Number.isFinite(minWaitMs) && minWaitMs > 0) {
-        Atomics.wait(sleepFutex, 0, 0, Math.min(minWaitMs, 60_000));
+
+      // If no fd/error events are ready yet, wait until at least one clock deadline ACTUALLY expires.
+      if (readyEvents.length === 0 && clockSubs.length > 0) {
+        while (true) {
+          checkMemoryBound();
+          let minRemainNs = null;
+          let anyReady = false;
+          for (const c of clockSubs) {
+            const nowNs = clockNowNs(c.clockId);
+            if (nowNs >= c.deadlineNs) {
+              anyReady = true;
+              break;
+            }
+            const rem = c.deadlineNs - nowNs;
+            if (minRemainNs === null || rem < minRemainNs) minRemainNs = rem;
+          }
+          if (anyReady) break;
+          // Sleep in bounded slices (rechecking exact deadline after every wakeup; never cap total sleep!).
+          const sleepMs = Math.max(1, Math.min(500, Math.ceil(Number(minRemainNs) / 1_000_000)));
+          Atomics.wait(sleepFutex, 0, 0, sleepMs);
+        }
       }
+
+      // Collect ONLY clock subscriptions whose deadlines have actually elapsed.
+      for (const c of clockSubs) {
+        if (clockNowNs(c.clockId) >= c.deadlineNs) {
+          readyEvents.push({ userdata: c.userdata, error: WASI_ESUCCESS, type: 0, nbytes: 0n, flags: 0 });
+        }
+      }
+
+      const outDv = memDV();
       let outCount = 0;
-      for (const ev of events) {
-        const ep = outPtr + outCount * 32;
-        dv.setBigUint64(ep + 0, ev.userdata, true);
-        dv.setUint16(ep + 8, 0, true);
-        dv.setUint8(ep + 10, ev.type);
+      for (const ev of readyEvents) {
+        const ep = (outPtr >>> 0) + outCount * 32;
+        outDv.setBigUint64(ep + 0, ev.userdata, true);
+        outDv.setUint16(ep + 8, ev.error, true);
+        outDv.setUint8(ep + 10, ev.type);
+        outDv.setUint8(ep + 11, 0);
+        outDv.setUint32(ep + 12, 0, true);
+        outDv.setBigUint64(ep + 16, ev.nbytes ?? 0n, true);
+        outDv.setUint16(ep + 24, ev.flags ?? 0, true);
         outCount++;
       }
-      dv.setUint32(neventsPtr, outCount, true);
+      outDv.setUint32(neventsPtr >>> 0, outCount, true);
       return WASI_ESUCCESS;
     },
     proc_exit(code) {

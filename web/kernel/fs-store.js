@@ -127,7 +127,7 @@ export function openStrictWriteTransaction(db, stores) {
     }
     throw refusal(err);
   }
-  if (tx.durability !== undefined && tx.durability !== 'strict') {
+  if (tx.durability !== 'strict') {
     try { tx.abort(); } catch {}
     throw error('EOPNOTSUPP', 'IndexedDB strict durability transactions are unsupported');
   }

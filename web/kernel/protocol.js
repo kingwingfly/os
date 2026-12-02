@@ -140,8 +140,8 @@ export function kernelPort() {
       const bootEntryOverride = stored?.bootEntryOverride && typeof stored.bootEntryOverride === 'object' ? stored.bootEntryOverride : null;
       const cloudVolumeId = typeof stored?.cloudVolumeId === 'string' && stored.cloudVolumeId ? stored.cloudVolumeId : null;
       const cloudTenant = typeof stored?.cloudTenant === 'string' && stored.cloudTenant ? stored.cloudTenant : null;
-      const path = globalThis.location.pathname || '/';
-      const supportsStage0Menu = path === '/' || path === '/index.html';
+      const path = entryPath(globalThis.location.pathname || '/');
+      const supportsStage0Menu = path === '' || path === '/' || path === '/index.html';
       const forceBootMenu = Boolean(qBootMenu || sessionOpenMenu || (supportsStage0Menu && earlyBootMenuHotkey));
       if (bootEntry || bootEntryOverride || cmdlineOverride || forceBootMenu || supportsStage0Menu) {
         pendingBootOverride = {

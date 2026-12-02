@@ -579,3 +579,92 @@ fn boot_packaging_fails_closed_when_early_init_wasm_is_absent() {
     );
     assert!(!root.join("bundle/release.json").exists());
 }
+
+#[test]
+fn boot_packaging_emits_release_seq_and_rejects_unrecorded_stale_files() {
+    let temp = Directory::new();
+    let root = &temp.0;
+    assets(root);
+
+    // WEB-R2-P2-06: `--release-seq` is written into release manifest before hashing & signing.
+    let id_seq = run(
+        root,
+        &[
+            "boot",
+            "--assets",
+            "dist",
+            "--out",
+            "bundle-seq",
+            "--release-seq",
+            "42",
+        ],
+        true,
+    );
+    let release_bytes = fs::read(root.join("bundle-seq/release.json")).unwrap();
+    let release = os_image::ReleaseV2::parse(&release_bytes).unwrap();
+    assert_eq!(release.release_seq, Some(42));
+    assert_eq!(os_image::digest(&release_bytes), id_seq.trim());
+
+    fs::write(root.join("test-seed"), [23; 32]).unwrap();
+    run(
+        root,
+        &["sign", "--bundle", "bundle-seq", "--key-file", "test-seed"],
+        true,
+    );
+    run(
+        root,
+        &[
+            "verify",
+            "--bundle",
+            "bundle-seq",
+            "--trust",
+            "bundle-seq/publisher.json",
+        ],
+        true,
+    );
+
+    // Invalid `--release-seq` is rejected cleanly.
+    run(
+        root,
+        &[
+            "boot",
+            "--assets",
+            "dist",
+            "--out",
+            "bundle-bad-seq",
+            "--release-seq",
+            "not-a-number",
+        ],
+        false,
+    );
+
+    // WEB-R2-P1-12: extra unrecorded stale file in dist/ must refuse packaging.
+    fs::write(root.join("dist/stale-retired.js"), b"// retired").unwrap();
+    run(
+        root,
+        &["boot", "--assets", "dist", "--out", "bundle-stale"],
+        false,
+    );
+    assert!(!root.join("bundle-stale/release.json").exists());
+}
+
+#[test]
+fn build_refuses_non_empty_unowned_out_dir_and_preserves_caller_files() {
+    let temp = Directory::new();
+    let root = &temp.0;
+    let user_dir = root.join("caller-data");
+    fs::create_dir_all(&user_dir).unwrap();
+    let keep = user_dir.join("keep.txt");
+    fs::write(&keep, b"precious caller data").unwrap();
+
+    run(
+        root,
+        &["build", "--out-dir", user_dir.to_str().unwrap()],
+        false,
+    );
+    assert_eq!(
+        fs::read(&keep).unwrap(),
+        b"precious caller data",
+        "unowned custom --out-dir must never be wiped"
+    );
+}

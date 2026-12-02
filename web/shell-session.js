@@ -21,17 +21,26 @@ async function boot() {
     let pending;
     try { pending = JSON.parse(raw); } catch { return; }
     if (!pending || typeof pending.cloudUid !== 'number' || !Number.isInteger(pending.cloudUid) || pending.cloudUid < 0) return;
+    if (!pending.scope || typeof pending.scope !== 'object' || Array.isArray(pending.scope)
+      || Object.getPrototypeOf(pending.scope) !== Object.prototype) {
+      console.warn('Ignoring greeter Cloud handoff with missing or invalid scope.');
+      return;
+    }
+    if (pending.scope.volumes === true && (!Array.isArray(pending.scope.volume_ids) || pending.scope.volume_ids.length === 0)) {
+      console.warn('Ignoring greeter Cloud handoff with wildcard volume scope.');
+      return;
+    }
+    if ((pending.scope.registry_pull === true || pending.scope.registry_push === true)
+      && (!Array.isArray(pending.scope.registry_repos) || pending.scope.registry_repos.length === 0)) {
+      console.warn('Ignoring greeter Cloud handoff with wildcard registry scope.');
+      return;
+    }
     await cloudSignInKernel({
       cloudUser: String(pending.cloudUser || 'root'),
       cloudUid: pending.cloudUid,
       cloudGid: typeof pending.cloudGid === 'number' && Number.isInteger(pending.cloudGid) ? pending.cloudGid : pending.cloudUid,
       cloudGroups: Array.isArray(pending.cloudGroups) ? pending.cloudGroups : [],
-      scope: pending.scope && typeof pending.scope === 'object' ? pending.scope : {
-        cloud_fs: true,
-        devices: ['archive', 'media', 'snd'],
-        containers: true,
-        relay: false,
-      },
+      scope: pending.scope,
     });
   };
   let listener;

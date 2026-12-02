@@ -155,17 +155,113 @@ function validEntrypoint(ep) {
   return !ep.split('/').includes('..');
 }
 
-function parseBoundedInt(raw, fallback, min, max) {
+const SDK_MAX_EXTRA_INPUTS = 64;
+const SDK_MIN_MEMORY_MAX_BYTES = 1024 * 1024;
+const SDK_MAX_MEMORY_MAX_BYTES = 4 * 1024 * 1024 * 1024;
+const SDK_MAX_PIDS_MAX = 1024;
+const BROWSER_SANDBOX_MAX_MEMORY_BYTES = 512 * 1024 * 1024;
+const BROWSER_SANDBOX_MAX_PIDS = 256;
+const BROWSER_SANDBOX_MAX_EXTRA_INPUTS = 16;
+const CLUSTER_KEY_MAX_BYTES = 256;
+const CLUSTER_RANGE_PAGE_LIMIT = 256;
+
+function parseExactInt(raw, fallback, min, max) {
   if (raw === undefined || raw === null || raw === '') return fallback;
   if (typeof raw !== 'string' && typeof raw !== 'number') return null;
   const s = String(raw).trim();
   if (!/^\d+$/.test(s)) return null;
   const n = Number(s);
-  if (!Number.isSafeInteger(n)) return null;
-  return Math.min(max, Math.max(min, n));
+  if (!Number.isSafeInteger(n) || n < min || n > max) return null;
+  return n;
 }
 
-function parseTaskSpec(wl) {
+export function extractOciRepoFromRef(rawRef) {
+  if (typeof rawRef !== 'string') return null;
+  const trimmed = rawRef.trim();
+  const ref = trimmed.startsWith('oci:') ? trimmed.slice(4).trim() : trimmed;
+  const match = /^([^:@]+)(?:@sha256:[0-9a-f]{64}|:[A-Za-z0-9_][A-Za-z0-9._-]{0,127})$/.exec(ref);
+  if (!match) return null;
+  const repo = match[1];
+  return validRepoName(repo) ? repo : null;
+}
+
+export function extractCowfsVolumeFromRef(rawRef) {
+  if (typeof rawRef !== 'string') return null;
+  const trimmed = rawRef.trim();
+  if (!trimmed.startsWith('cowfs:')) return null;
+  const body = trimmed.slice(6).trim();
+  const vol = body.split(/[@:#]/)[0];
+  return vol && /^[A-Za-z0-9._-]+$/.test(vol) && vol.length <= 128 ? vol : null;
+}
+
+export function buildTaskStorageScope(spec) {
+  const repos = new Set();
+  const volumeIds = new Set();
+  const imgRepo = extractOciRepoFromRef(spec.image_ref);
+  if (!imgRepo) {
+    throw Object.assign(new Error(`Invalid task image_ref repository: ${spec.image_ref}`), { errno: 'EINVAL' });
+  }
+  repos.add(imgRepo);
+  if (!validRepoName(spec.output_repo)) {
+    throw Object.assign(new Error(`Invalid task output_repo: ${spec.output_repo}`), { errno: 'EINVAL' });
+  }
+  repos.add(spec.output_repo);
+
+  const inputRefs = [];
+  if (spec.input_snapshot_ref) inputRefs.push(spec.input_snapshot_ref);
+  for (const ref of Object.values(spec.extra_inputs ?? {})) {
+    inputRefs.push(ref);
+  }
+  for (const ref of inputRefs) {
+    if (typeof ref !== 'string' || !ref.trim()) continue;
+    const trimmed = ref.trim();
+    if (trimmed.startsWith('cowfs:')) {
+      const vol = extractCowfsVolumeFromRef(trimmed);
+      if (!vol) throw Object.assign(new Error(`Invalid cowfs input ref: ${trimmed}`), { errno: 'EINVAL' });
+      volumeIds.add(vol);
+    } else {
+      const repo = extractOciRepoFromRef(trimmed);
+      if (!repo) throw Object.assign(new Error(`Invalid OCI input ref: ${trimmed}`), { errno: 'EINVAL' });
+      repos.add(repo);
+    }
+  }
+
+  const volumeList = [...volumeIds].sort();
+  const repoList = [...repos].sort();
+  return {
+    cloud_fs: false,
+    devices: [],
+    containers: false,
+    relay: false,
+    volumes: volumeList.length > 0,
+    volume_ids: volumeList,
+    volumes_ro: true,
+    registry_pull: true,
+    registry_push: true,
+    registry_repos: repoList,
+    cluster_read: false,
+    cluster_write: false,
+    cluster_watch: false,
+    cluster_lease: false,
+    cluster_compact: false,
+    cluster_prefixes: [],
+    cluster_node_id: null,
+  };
+}
+
+function prefixRangeEnd(prefix) {
+  const bytes = encoder.encode(prefix);
+  for (let i = bytes.length - 1; i >= 0; i--) {
+    if (bytes[i] < 0x7f) {
+      const next = bytes.slice(0, i + 1);
+      next[i] += 1;
+      return decoder.decode(next);
+    }
+  }
+  return null;
+}
+
+export function parseTaskSpec(wl) {
   const labels = wl.labels || {};
   if (labels['os.task/sdk_version'] !== '1') return null;
   const entrypoint = labels['os.task/entrypoint'];
@@ -187,13 +283,18 @@ function parseTaskSpec(wl) {
   const extra_inputs = parseJson('os.task/extra_inputs_json', {});
   if (!extra_inputs || typeof extra_inputs !== 'object' || Array.isArray(extra_inputs)) return null;
   const extraEntries = Object.entries(extra_inputs);
-  if (extraEntries.length > 16) return null;
+  if (extraEntries.length > SDK_MAX_EXTRA_INPUTS) return null;
   for (const [name, ref] of extraEntries) {
     if (!validInputMountName(name) || typeof ref !== 'string' || !ref.length || ref.length > 512) return null;
   }
-  const timeout_secs = parseBoundedInt(labels['os.task/timeout_secs'], 300, 1, 86_400);
-  const memory_max_bytes = parseBoundedInt(labels['os.task/memory_max_bytes'], 128 * 1024 * 1024, 1024 * 1024, 512 * 1024 * 1024);
-  const pids_max = parseBoundedInt(labels['os.task/pids_max'], 16, 1, 256);
+  const timeout_secs = parseExactInt(labels['os.task/timeout_secs'], 300, 1, 86_400);
+  const memory_max_bytes = parseExactInt(
+    labels['os.task/memory_max_bytes'],
+    128 * 1024 * 1024,
+    SDK_MIN_MEMORY_MAX_BYTES,
+    SDK_MAX_MEMORY_MAX_BYTES,
+  );
+  const pids_max = parseExactInt(labels['os.task/pids_max'], 16, 1, SDK_MAX_PIDS_MAX);
   if (timeout_secs === null || memory_max_bytes === null || pids_max === null) return null;
   return {
     workload_id: wl.workload_id,
@@ -277,6 +378,12 @@ export class KubeletAgent {
     this.activeAttempt = null;
     this.completedAttempts = 0;
     this.lastError = null;
+    this.nodeLimits = {
+      maxMemoryBytes: opts.maxMemoryBytes ?? BROWSER_SANDBOX_MAX_MEMORY_BYTES,
+      maxPids: opts.maxPids ?? BROWSER_SANDBOX_MAX_PIDS,
+      maxExtraInputs: opts.maxExtraInputs ?? BROWSER_SANDBOX_MAX_EXTRA_INPUTS,
+    };
+    this.unschedulableReasons = new Map();
 
     this._stopRequested = false;
     this._wakeResolve = null;
@@ -313,6 +420,8 @@ export class KubeletAgent {
       active_attempts: this.activeAttempt ? 1 : 0,
       completed_attempts: this.completedAttempts,
       last_error: this.lastError,
+      node_limits: { ...this.nodeLimits },
+      unschedulable: Object.fromEntries(this.unschedulableReasons),
     };
   }
 
@@ -651,39 +760,99 @@ export class KubeletAgent {
     }
   }
 
-  async _deriveStorageToken(workloadId) {
+  async _deriveStorageToken(spec) {
     const en = this.enrollment;
+    const scope = buildTaskStorageScope(spec);
     const reply = await this._serviceAuthPost({
       derive_service_cred: {
         instance_id: en.instance_id,
         host_proof: en.host_proof,
         parent_token: en.token,
-        scope: {
-          cloud_fs: false,
-          devices: [],
-          containers: false,
-          relay: false,
-          volumes: true,
-          volume_ids: [],
-          volumes_ro: true,
-          registry_pull: true,
-          registry_push: true,
-          registry_repos: [],
-          cluster_read: false,
-          cluster_write: false,
-          cluster_watch: false,
-          cluster_lease: false,
-          cluster_compact: false,
-          cluster_prefixes: [],
-          cluster_node_id: null,
-        },
+        scope,
         cloud_access: false,
-        cgroup: `/services/kubelet/attempts/${workloadId}`,
+        cgroup: `/services/kubelet/attempts/${spec.workload_id}`,
         revoke_parent: false,
       },
     }, en.enrollment_id);
     if (!reply?.cred?.token) throw Object.assign(new Error('derive_service_cred failed'), { errno: 'EACCES' });
     return reply.cred.token;
+  }
+
+  async _scanPrefixAll(prefix, pageSize = CLUSTER_RANGE_PAGE_LIMIT) {
+    const endKey = prefixRangeEnd(prefix);
+    if (!endKey) throw Object.assign(new Error(`Invalid cluster prefix: ${prefix}`), { errno: 'EINVAL' });
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const rows = [];
+      let revision = 0;
+      let after = null;
+      let compacted = false;
+      while (true) {
+        const repeat = after !== null && after.length === CLUSTER_KEY_MAX_BYTES;
+        const startKey = after === null ? prefix : (repeat ? after : `${after}-`);
+        const limit = repeat ? Math.min(pageSize, 511) + 1 : Math.min(pageSize, 512);
+        let reply;
+        try {
+          reply = await this._clusterRpc({
+            op: 'range',
+            key: startKey,
+            range_end: { key: endKey },
+            revision,
+            limit,
+          });
+        } catch (err) {
+          if (err?.errno === 'EAGAIN' || /compacted/i.test(String(err?.message ?? ''))) {
+            compacted = true;
+            break;
+          }
+          throw err;
+        }
+        const page = Array.isArray(reply?.kvs) ? [...reply.kvs] : [];
+        if (repeat && page.length > 0 && page[0].key === after) {
+          page.shift();
+        }
+        if (revision === 0 && Number.isSafeInteger(reply?.revision) && reply.revision > 0) {
+          revision = reply.revision;
+        }
+        if (reply?.more && page.length === 0) {
+          throw Object.assign(new Error('Invalid empty cluster range page with more=true'), { errno: 'EIO' });
+        }
+        for (const kv of page) {
+          if (!kv.key.startsWith(prefix) || (after !== null && kv.key <= after)) {
+            throw Object.assign(new Error('Non-monotonic cluster range page'), { errno: 'EIO' });
+          }
+          rows.push(kv);
+          after = kv.key;
+        }
+        if (!reply?.more) return rows;
+      }
+      if (!compacted) return rows;
+    }
+    throw Object.assign(new Error('Cluster prefix scan compacted repeatedly'), { errno: 'EAGAIN' });
+  }
+
+  _checkSchedulable(spec) {
+    const en = this.enrollment;
+    if (spec.required_host && spec.required_host !== this.hostKind) {
+      return `host_kind mismatch (requires ${spec.required_host}, node is ${this.hostKind})`;
+    }
+    if (spec.required_node && spec.required_node !== en.node_id) {
+      return `node_id mismatch (requires ${spec.required_node}, node is ${en.node_id})`;
+    }
+    const missingCaps = spec.required_caps.filter(c => !this.capabilities.includes(c));
+    if (missingCaps.length > 0) {
+      return `missing capabilities: ${missingCaps.join(', ')}`;
+    }
+    if (spec.memory_max_bytes > this.nodeLimits.maxMemoryBytes) {
+      return `memory_max_bytes ${spec.memory_max_bytes} exceeds node limit ${this.nodeLimits.maxMemoryBytes}`;
+    }
+    if (spec.pids_max > this.nodeLimits.maxPids) {
+      return `pids_max ${spec.pids_max} exceeds node limit ${this.nodeLimits.maxPids}`;
+    }
+    const extraCount = Object.keys(spec.extra_inputs ?? {}).length;
+    if (extraCount > this.nodeLimits.maxExtraInputs) {
+      return `extra_inputs count ${extraCount} exceeds node limit ${this.nodeLimits.maxExtraInputs}`;
+    }
+    return null;
   }
 
   async _revokeTokens(tokens) {
@@ -702,13 +871,7 @@ export class KubeletAgent {
     if (this.draining || this.isSelfFenced() || this._stopRequested) return false;
     const en = this.enrollment;
     const wlPrefix = `/t/${en.tenant}/workloads/`;
-    const list = await this._clusterRpc({
-      op: 'range',
-      key: wlPrefix,
-      range_end: 'prefix',
-      limit: 256,
-    });
-    const kvs = list.kvs || [];
+    const kvs = await this._scanPrefixAll(wlPrefix);
     const canceledSet = new Set();
     const workloads = [];
     for (const kv of kvs) {
@@ -720,18 +883,26 @@ export class KubeletAgent {
       }
     }
 
+    const seenActive = new Set();
     for (const wlKv of workloads) {
       if (this.draining || this.isSelfFenced() || this._stopRequested) return false;
       let wl;
       try { wl = decodeRecord(wlKv); } catch { continue; }
       if (canceledSet.has(wl.workload_id)) continue;
       if (wl.desired_state !== 'pending' && wl.desired_state !== 'running') continue;
+      seenActive.add(wl.workload_id);
 
       const spec = parseTaskSpec(wl);
-      if (!spec) continue;
-      if (spec.required_host && spec.required_host !== this.hostKind) continue;
-      if (spec.required_node && spec.required_node !== en.node_id) continue;
-      if (spec.required_caps.some(c => !this.capabilities.includes(c))) continue;
+      if (!spec) {
+        this.unschedulableReasons.set(wl.workload_id, 'invalid task specification labels');
+        continue;
+      }
+      const unschedReason = this._checkSchedulable(spec);
+      if (unschedReason) {
+        this.unschedulableReasons.set(wl.workload_id, unschedReason);
+        continue;
+      }
+      this.unschedulableReasons.delete(wl.workload_id);
 
       // Attempt claim (pending) or dead-node reclaim (running).
       let claimed = null;
@@ -744,6 +915,9 @@ export class KubeletAgent {
 
       await this._executeClaimed(spec, claimed);
       return true;
+    }
+    for (const wid of [...this.unschedulableReasons.keys()]) {
+      if (!seenActive.has(wid)) this.unschedulableReasons.delete(wid);
     }
     return false;
   }
@@ -864,7 +1038,7 @@ export class KubeletAgent {
       throw Object.assign(new Error('SandboxKernel wasm binding unavailable'), { errno: 'ENOSYS' });
     }
 
-    const storageToken = await this._deriveStorageToken(wid);
+    const storageToken = await this._deriveStorageToken(spec);
     const active = {
       workloadId: wid,
       attemptGeneration: attemptGen,
@@ -876,6 +1050,7 @@ export class KubeletAgent {
 
     let sb = null;
     let staged = null;
+    let publishedCommitted = false;
     try {
       const bootCfg = {
         workload_id: wid,
@@ -1040,17 +1215,41 @@ export class KubeletAgent {
         return;
       }
 
-      const published = await this._publishResult(
-        spec,
-        claimed,
-        exitCode,
-        staged ? staged.output_ref : null,
-        summary,
-      );
-      if (published.succeeded) {
+      let published;
+      try {
+        published = await this._publishResult(
+          spec,
+          claimed,
+          exitCode,
+          staged ? staged.output_ref : null,
+          summary,
+        );
+      } catch (pubErr) {
+        // Reconcile ambiguous cluster transaction outcome BEFORE allowing `finally` to clean staged bytes.
         if (staged) {
-          await this._promoteStaged(storageToken, wid, staged);
-          staged = null;
+          const confirmed = await this._reconcilePublishedOutput(wid, attemptGen, staged.output_ref).catch(() => null);
+          if (confirmed !== false) {
+            // Either confirmed published OR still ambiguous: protect committed digest from deletion.
+            publishedCommitted = true;
+            if (confirmed === true) {
+              const toPromote = staged;
+              staged = null;
+              await this._promoteStaged(storageToken, wid, toPromote).catch(err => {
+                this.lastError = `output tag promotion failed after reconciled publish: ${err?.message ?? err}`;
+              });
+              this.completedAttempts++;
+            }
+          }
+        }
+        throw pubErr;
+      }
+      if (published.succeeded) {
+        // Protect committed output manifest digest BEFORE tag promotion so `finally` can NEVER delete it!
+        publishedCommitted = true;
+        const toPromote = staged;
+        staged = null;
+        if (toPromote) {
+          await this._promoteStaged(storageToken, wid, toPromote);
         }
         this.completedAttempts++;
       } else {
@@ -1063,7 +1262,7 @@ export class KubeletAgent {
         }
       }
     } finally {
-      if (staged) {
+      if (staged && !publishedCommitted) {
         await this._cleanupStaged(storageToken, staged).catch(() => {});
       }
       if (sb) {
@@ -1073,6 +1272,16 @@ export class KubeletAgent {
       if (this.activeAttempt === active) this.activeAttempt = null;
       await this._revokeTokens([storageToken]);
     }
+  }
+
+  async _reconcilePublishedOutput(wid, attemptGen, outputRef) {
+    const en = this.enrollment;
+    const resK = `/t/${en.tenant}/results/${wid}`;
+    const reply = await this._clusterRpc(exactRange(resK));
+    const kv = reply?.kvs?.[0];
+    if (!kv) return false;
+    const rec = decodeRecord(kv);
+    return rec?.attempt_generation === attemptGen && (!outputRef || rec?.output_ref === outputRef);
   }
 
   async _publishResult(spec, claimed, exitCode, outputRef, summary) {
@@ -1131,27 +1340,45 @@ export class KubeletAgent {
 
   async _promoteStaged(token, wid, staged) {
     const repo = staged.repo;
-    const getResp = await this._ociRequest(
-      token,
-      'GET',
-      `/v2/${repo}/manifests/${staged.manifest_digest}`,
-      { Accept: staged.media_type },
-    );
-    if (!getResp.ok) return;
-    const raw = new Uint8Array(await getResp.arrayBuffer());
-    const ct = getResp.headers.get('content-type') || staged.media_type;
-    await this._ociRequest(
-      token,
-      'PUT',
-      `/v2/${repo}/manifests/result-${wid}`,
-      { 'Content-Type': ct },
-      raw,
-    );
-    await this._ociRequest(
-      token,
-      'DELETE',
-      `/v2/${repo}/manifests/${staged.staging_tag}`,
-    ).catch(() => {});
+    let lastErr = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const getResp = await this._ociRequest(
+          token,
+          'GET',
+          `/v2/${repo}/manifests/${staged.manifest_digest}`,
+          { Accept: staged.media_type },
+        );
+        if (!getResp.ok) {
+          throw new Error(`OCI manifest GET failed (${getResp.status}) during tag promotion`);
+        }
+        const raw = new Uint8Array(await getResp.arrayBuffer());
+        const ct = getResp.headers.get('content-type') || staged.media_type;
+        const putResp = await this._ociRequest(
+          token,
+          'PUT',
+          `/v2/${repo}/manifests/result-${wid}`,
+          { 'Content-Type': ct },
+          raw,
+        );
+        if (!putResp.ok) {
+          throw new Error(`OCI result tag PUT failed (${putResp.status}) for result-${wid}`);
+        }
+        // Only remove the temporary staging tag AFTER the promoted result tag succeeded.
+        await this._ociRequest(
+          token,
+          'DELETE',
+          `/v2/${repo}/manifests/${staged.staging_tag}`,
+        ).catch(() => {});
+        return;
+      } catch (err) {
+        lastErr = err;
+        if (attempt < 2) {
+          await new Promise(r => setTimeout(r, 100 * (attempt + 1)));
+        }
+      }
+    }
+    throw lastErr;
   }
 
   async _cleanupStaged(token, staged) {

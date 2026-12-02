@@ -53,7 +53,10 @@ export function bootCloudScope({ backing, readOnly }, volumeId, imageRef) {
     throw new Error('The selected CowFS sysroot has no resolved volume ID.');
   }
   const registryPull = backing === 'oci';
-  const repo = registryPull && imageRepository(imageRef);
+  const repo = registryPull ? imageRepository(imageRef) : null;
+  if (registryPull && !repo) {
+    throw new Error('The selected OCI sysroot has no valid image repository.');
+  }
   return {
     cloud_fs: backing === 'cloudfs',
     volumes,
@@ -63,7 +66,7 @@ export function bootCloudScope({ backing, readOnly }, volumeId, imageRef) {
     containers: false,
     relay: false,
     registry_pull: registryPull,
-    ...(registryPull ? { registry_repos: repo ? [repo] : [] } : {}),
+    ...(registryPull ? { registry_repos: [repo] } : {}),
     sysroot_ro: registryPull || readOnly,
   };
 }

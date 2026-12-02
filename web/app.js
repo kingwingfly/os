@@ -55,8 +55,6 @@ export const ready = Promise.all([
   document.title = configuration.branding.name + configuration.branding.subtitle;
   const desc = document.querySelector('meta[name="description"]');
   if (desc) desc.content = configuration.branding.description;
-  // Ratchet online publisher trust asynchronously AFTER boot (Stage 0 stays 0-network).
-  void refreshOnlineTrustRoot().catch(() => {});
 });
 
 const $ = id => document.getElementById(id);
@@ -101,7 +99,21 @@ window.addEventListener('online', () => {
   if (pendingCloudLogout) void flushPendingCloudSignOut();
 });
 
+function validateExplicitCloudScope(scope) {
+  if (!scope || typeof scope !== 'object' || Array.isArray(scope) || Object.getPrototypeOf(scope) !== Object.prototype) {
+    throw new TypeError('Explicit Cloud scope object is required.');
+  }
+  if (scope.volumes === true && (!Array.isArray(scope.volume_ids) || scope.volume_ids.length === 0)) {
+    throw new TypeError('Cloud volume access requires explicit volume_ids.');
+  }
+  if ((scope.registry_pull === true || scope.registry_push === true) && (!Array.isArray(scope.registry_repos) || scope.registry_repos.length === 0)) {
+    throw new TypeError('Cloud registry access requires explicit registry_repos.');
+  }
+  return scope;
+}
+
 async function cloudSignIn(username, password, scope) {
+  const checkedScope = validateExplicitCloudScope(scope);
   if (pendingCloudLogout) {
     await flushPendingCloudSignOut().catch(() => {});
   }
@@ -119,7 +131,7 @@ async function cloudSignIn(username, password, scope) {
     cloudUid: payload.uid,
     cloudGid: typeof payload.gid === 'number' && Number.isInteger(payload.gid) ? payload.gid : payload.uid,
     cloudGroups: Array.isArray(payload.groups) ? payload.groups : [],
-    scope: scope ?? { cloud_fs: true, devices: ['archive', 'media', 'snd'], containers: true, relay: false },
+    scope: checkedScope,
   });
   pendingCloudLogout = false;
   cloudSignedIn = !!status?.signed_in;
@@ -162,21 +174,19 @@ async function attachPendingCloudFromGreeter() {
   if (!pending || typeof pending.cloudUid !== 'number' || !Number.isInteger(pending.cloudUid) || pending.cloudUid < 0) {
     return;
   }
-  const defaultScope = {
-    cloud_fs: true,
-    devices: ['archive', 'media', 'snd'],
-    containers: true,
-    relay: false,
-    volumes: false,
-    volume_ids: [],
-    volumes_ro: false,
-  };
+  let checkedScope;
+  try {
+    checkedScope = validateExplicitCloudScope(pending.scope);
+  } catch (err) {
+    console.warn('Ignoring greeter Cloud handoff with missing or invalid scope:', err);
+    return;
+  }
   const status = await cloudSignInKernel({
     cloudUser: String(pending.cloudUser || 'root'),
     cloudUid: pending.cloudUid,
     cloudGid: typeof pending.cloudGid === 'number' && Number.isInteger(pending.cloudGid) ? pending.cloudGid : pending.cloudUid,
     cloudGroups: Array.isArray(pending.cloudGroups) ? pending.cloudGroups : [],
-    scope: pending.scope && typeof pending.scope === 'object' ? pending.scope : defaultScope,
+    scope: checkedScope,
   });
   pendingCloudLogout = false;
   cloudSignedIn = !!status?.signed_in;
@@ -319,6 +329,16 @@ function sanitizeDeviceName(raw, prefix) {
 
 function installDesktopActionBridge() {
   const port = kernelPort();
+  let trustRefreshed = false;
+  port.on('boot-healthy', () => {
+    if (trustRefreshed) return;
+    trustRefreshed = true;
+    // Ratchet online publisher trust strictly AFTER acknowledged Stage 2 PID 1 health
+    // (Stage 0 and Stage 1 remain 0-network when locally installed).
+    void refreshOnlineTrustRoot().catch(err => {
+      console.warn('Post-boot online trust root refresh failed:', err);
+    });
+  });
   const reply = (id, payload) => port.request('gui_desktop_action_reply', { id, reply: payload }).catch(() => {});
   port.on('desktop-action-cancel', ({ id }) => {
     const cancel = activeDesktopCancels.get(id);
@@ -434,6 +454,7 @@ window.os = {
   bootStatus,
   bootMenuInspect,
   closeCleanRoot,
+  refreshTrustRoot: () => refreshOnlineTrustRoot(),
   cloudSignIn,
   cloudSignOut,
   cloudStatus,

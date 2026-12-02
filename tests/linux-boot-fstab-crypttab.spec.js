@@ -1,4 +1,5 @@
 import { test, expect } from './test.js';
+import { serveOfflineBootFixture } from './offline-boot-fixture.mjs';
 import { execCmd, pageCall, pagePut, settingsFrame, waitForDesktopReady, waitForSettingsReady } from './ui.js';
 import http from 'node:http';
 import { execFileSync } from 'node:child_process';
@@ -39,6 +40,7 @@ function startStaticBootServer(distDir, bootDir, defaultId, trustObj) {
           'Cross-Origin-Embedder-Policy': 'require-corp',
           'Cross-Origin-Resource-Policy': 'same-origin',
         };
+        if (serveOfflineBootFixture(url, res, baseHeaders)) return;
         if (url.pathname === '/boot/entries') {
           const body = JSON.stringify({
             format: 'os.boot',
@@ -706,18 +708,24 @@ test.describe('Linux-native /boot (BLS + bootctl), /etc/fstab, /etc/crypttab, an
     expect((await execCmd(page, ['cryptsetup', 'close', 'passvault'], { sudo: true })).status).toBe(0);
 
     // 1-byte tampered LUKS2 keyslot area (offset 32768) fails volume-key digest verification without creating /dev/mapper/<name>.
-    const part1 = await pageCall(
-      page,
-      { pread: { path: '/var/lib/pass-vault.img', offset: 0, count: 1048576 } },
-      { sudo: true },
-    );
-    const part2 = await pageCall(
-      page,
-      { pread: { path: '/var/lib/pass-vault.img', offset: 1048576, count: 1048576 } },
-      { sudo: true },
-    );
-    const tampered = Buffer.concat([Buffer.from(part1.data, 'base64'), Buffer.from(part2.data, 'base64')]);
-    expect(tampered.length).toBe(2 * 1024 * 1024);
+    // `pread` caps each response at `INLINE_MAX` (256 KiB), so read in bounded chunks advancing by actual bytes read.
+    const expectedVaultLen = 2 * 1024 * 1024;
+    const chunks = [];
+    let readOff = 0;
+    while (readOff < expectedVaultLen) {
+      const want = Math.min(256 * 1024, expectedVaultLen - readOff);
+      const part = await pageCall(
+        page,
+        { pread: { path: '/var/lib/pass-vault.img', offset: readOff, count: want } },
+        { sudo: true },
+      );
+      const buf = Buffer.from(part.data, 'base64');
+      if (buf.length === 0) break;
+      chunks.push(buf);
+      readOff += buf.length;
+    }
+    const tampered = Buffer.concat(chunks);
+    expect(tampered.length).toBe(expectedVaultLen);
     tampered[32768] ^= 0xff;
     await pagePut(page, '/var/lib/pass-vault-tampered.img', tampered, { mode: 0o600, sudo: true });
 

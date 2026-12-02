@@ -157,10 +157,20 @@ export async function execSh(page, script, opts = {}) {
 // Explicit Cloud / Cluster Sign-In & Sign-Out helpers (#57 L3d).
 // Local OS accounts are 100% local on `os-cowfs` (auto-login `user` uid 1000 in `wheel`);
 // tests requiring `/mnt/cloud` or remote devices (`/dev/{archive,media,snd}`) call this explicitly.
+const DEFAULT_TEST_CLOUD_SCOPE = {
+  cloud_fs: true,
+  devices: ['archive', 'media', 'snd'],
+  containers: true,
+  relay: false,
+  volumes: false,
+  volume_ids: [],
+  volumes_ro: false,
+};
+
 export async function cloudSignIn(page, username, password, scope) {
   return page.evaluate(
     ([u, p, s]) => window.os.cloudSignIn(u, p, s),
-    [username, password, scope ?? null],
+    [username, password, scope ?? DEFAULT_TEST_CLOUD_SCOPE],
   );
 }
 

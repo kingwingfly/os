@@ -79,12 +79,13 @@ function bootstrap(nonce, shortcut) {
         dispatchEvent(new CustomEvent('os-cli-loading', { detail: typeof payload.label === 'string' ? payload.label : '' }));
         return;
       }
-      const result = payload?.type === 'control-result';
-      const ack = result ? payload.serial : payload;
+      if (!payload || typeof payload !== 'object' || payload.type !== 'control-result') return;
+      const ack = payload.serial;
       if (!Number.isSafeInteger(ack) || ack <= acknowledged || ack > serial) return;
       acknowledged = Math.max(acknowledged, ack);
+      const accepted = payload.accepted === true;
       while (head && head.serial <= ack) {
-        if (!result || payload.accepted === true) post(appPort, { type: 'message', text: head.text });
+        if (accepted && head.serial === ack) post(appPort, { type: 'message', text: head.text });
         head = head.next; pending--;
       }
       if (!head) tail = null;
@@ -213,16 +214,17 @@ export async function documentFrame(verified, title, transport, signal) {
           : ['pointer_move', 'pointer_up'].includes(data?.op) || document.activeElement === frame;
         const accepted = canDeliver();
         delivery = delivery.then(async () => {
+          let delivered = false;
           if (!revoked && accepted && canDeliver()) {
             try {
-              await transport.control(data);
+              delivered = (await transport.control(data)) !== false;
             } catch (err) {
               if (!revoked) control.port1.postMessage({ type: 'control-result', serial, accepted: false });
               transport.error?.(err);
               return;
             }
           }
-          if (!revoked) control.port1.postMessage(serial);
+          if (!revoked) control.port1.postMessage({ type: 'control-result', serial, accepted: delivered });
         }).catch(transport.error);
       };
       frame.contentWindow.postMessage({ type: 'gui-frame-port', bootNonce: nonce }, '*', [app.port2, control.port2]);

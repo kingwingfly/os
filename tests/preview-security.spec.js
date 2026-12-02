@@ -160,3 +160,78 @@ test('L6c-2 offline: local Markdown, code, and PDF previews work with zero /api 
     await pageRmrf(page, base).catch(() => {});
   }
 });
+
+test('WEB-R2-P1-08 security: valid registered .game embed runs in opaque sandbox isolated from desktop origin and storage', async ({ context, page }) => {
+  const base = '/home/user/preview-game-sec-' + Date.now().toString(36);
+  const probeGameHtml = `<!doctype html><meta charset="utf-8"><script>
+    const report = { type: 'game-isolation-report', origin: window.origin, parentBlocked: false, cookieBlocked: false, storageBlocked: false };
+    try { void window.parent.document.title; } catch { report.parentBlocked = true; }
+    try { void document.cookie; } catch { report.cookieBlocked = true; }
+    try { void window.localStorage.getItem('probe'); } catch { report.storageBlocked = true; }
+    window.parent.postMessage(report, '*');
+  </script><body>probe game</body>`;
+  await context.route('**/os-config.json', async route => {
+    const res = await route.fetch();
+    const json = await res.json();
+    json.games = { ...(json.games || {}), probe: '/content/probe-game.html' };
+    await route.fulfill({ response: res, body: JSON.stringify(json), contentType: 'application/json' });
+  });
+  await context.route('**/usr/share/os/config.json', async route => {
+    const body = JSON.stringify({ version: 1, games: { probe: '/content/probe-game.html' } });
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      headers: { 'Cross-Origin-Resource-Policy': 'same-origin' },
+      body,
+    });
+  });
+  await context.route('**/content/probe-game.html', async route => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'text/html; charset=utf-8',
+      headers: { 'Cross-Origin-Resource-Policy': 'same-origin' },
+      body: probeGameHtml,
+    });
+  });
+  await page.goto('/');
+  await waitForTerminalReady(page);
+  await pageMkdirp(page, base, 0o755);
+  try {
+    await page.evaluate(() => {
+      window.__gameIsolationReport = null;
+      window.addEventListener('message', e => {
+        if (e.data?.type === 'game-isolation-report') {
+          window.__gameIsolationReport = { ...e.data, eventOrigin: e.origin };
+        }
+      });
+    });
+    await pagePut(page, base + '/probe.game', JSON.stringify({ engine: 'bevy', entry: 'probe' }));
+    await runTerminal(page, `open ${base}/probe.game`);
+    const gameFrame = previewSurface(page).locator('iframe.game-embed-frame');
+    await expect(gameFrame).toBeVisible();
+    const attrs = await gameFrame.evaluate(el => ({
+      sandbox: el.getAttribute('sandbox'),
+      referrerPolicy: el.getAttribute('referrerpolicy'),
+      src: el.getAttribute('src'),
+    }));
+    expect(attrs).toEqual({
+      sandbox: 'allow-scripts',
+      referrerPolicy: 'no-referrer',
+      src: '/content/probe-game.html',
+    });
+    await expect.poll(() => page.evaluate(() => window.__gameIsolationReport)).toEqual({
+      type: 'game-isolation-report',
+      origin: 'null',
+      eventOrigin: 'null',
+      parentBlocked: true,
+      cookieBlocked: true,
+      storageBlocked: true,
+    });
+    await closePreview(page);
+  } finally {
+    await context.unroute('**/os-config.json').catch(() => {});
+    await context.unroute('**/usr/share/os/config.json').catch(() => {});
+    await context.unroute('**/content/probe-game.html').catch(() => {});
+    await pageRmrf(page, base).catch(() => {});
+  }
+});

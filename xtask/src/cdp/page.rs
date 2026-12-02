@@ -60,11 +60,12 @@ impl Drop for Target<'_> {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 enum TargetKind {
     #[default]
     Frame,
     Worker,
+    ServiceWorker,
 }
 
 fn enable_domains(transport: &Transport, session: &str, kind: TargetKind) -> Result<()> {
@@ -76,19 +77,21 @@ fn enable_domains(transport: &Transport, session: &str, kind: TargetKind) -> Res
             "Network.enable",
             "Log.enable",
         ],
-        TargetKind::Worker => &["Runtime.enable", "Network.enable"],
+        TargetKind::Worker | TargetKind::ServiceWorker => &["Runtime.enable", "Network.enable"],
     };
     for method in domains {
         transport.send(Some(session), method, json!({}), COMMAND_TIMEOUT)?;
     }
-    transport.send(
-        Some(session),
-        "Target.setAutoAttach",
-        json!({
-            "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true
-        }),
-        COMMAND_TIMEOUT,
-    )?;
+    if kind != TargetKind::ServiceWorker {
+        transport.send(
+            Some(session),
+            "Target.setAutoAttach",
+            json!({
+                "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true
+            }),
+            COMMAND_TIMEOUT,
+        )?;
+    }
     Ok(())
 }
 
@@ -203,14 +206,21 @@ impl<T> History<T> {
     }
 }
 
+struct AttachedChild {
+    session_id: String,
+    kind: Option<TargetKind>,
+    waiting_for_debugger: bool,
+}
+
 struct PageState {
     sessions: HashMap<String, Session>,
     console: History<ConsoleEntry>,
     exceptions: History<PageException>,
     failures: History<NetworkFailure>,
     requests: History<String>,
+    setup_errors: History<String>,
     paused: mpsc::Sender<PausedRequest>,
-    attached: mpsc::Sender<(String, TargetKind)>,
+    attached: mpsc::Sender<AttachedChild>,
 }
 
 impl PageState {
@@ -237,15 +247,19 @@ impl PageState {
         let p = &event.params;
         match event.method.as_str() {
             "Target.attachedToTarget" => {
-                let kind = match p["targetInfo"]["type"].as_str() {
-                    Some("iframe") => TargetKind::Frame,
-                    Some("worker") => TargetKind::Worker,
-                    _ => return,
+                let Some(child) = p["sessionId"].as_str() else {
+                    return;
                 };
-                if let (Some(child), Some(target)) = (
-                    p["sessionId"].as_str(),
-                    p["targetInfo"]["targetId"].as_str(),
-                ) {
+                let waiting_for_debugger = p["waitingForDebugger"] == true;
+                let kind = match p["targetInfo"]["type"].as_str() {
+                    Some("iframe") => Some(TargetKind::Frame),
+                    Some("worker" | "dedicated_worker" | "shared_worker") => {
+                        Some(TargetKind::Worker)
+                    }
+                    Some("service_worker") => Some(TargetKind::ServiceWorker),
+                    _ => None,
+                };
+                if let (Some(kind), Some(target)) = (kind, p["targetInfo"]["targetId"].as_str()) {
                     self.sessions.insert(
                         child.to_owned(),
                         Session {
@@ -255,7 +269,17 @@ impl PageState {
                             ..Session::default()
                         },
                     );
-                    let _ = self.attached.send((child.to_owned(), kind));
+                    let _ = self.attached.send(AttachedChild {
+                        session_id: child.to_owned(),
+                        kind: Some(kind),
+                        waiting_for_debugger,
+                    });
+                } else if waiting_for_debugger {
+                    let _ = self.attached.send(AttachedChild {
+                        session_id: child.to_owned(),
+                        kind: None,
+                        waiting_for_debugger: true,
+                    });
                 }
             }
             "Target.detachedFromTarget" => {
@@ -404,6 +428,7 @@ impl<'a> Page<'a> {
             exceptions: History::new(),
             failures: History::new(),
             requests: History::new(),
+            setup_errors: History::new(),
             paused: paused_tx,
             attached,
         }));
@@ -417,8 +442,8 @@ impl<'a> Page<'a> {
             state.lock().unwrap().record(event);
             true
         });
-        // Enabling an OOPIF produces responses on the same reader, so perform its
-        // round trips off the reader thread. setAutoAttach recurses into nested OOPIFs.
+        // Enabling an OOPIF/worker/service worker produces responses on the same reader, so perform
+        // its round trips off the reader thread while the child is paused at start, then resume.
         let child_transport = Arc::clone(transport);
         let observer = Arc::downgrade(&state);
         let network = Arc::new(Mutex::new(BTreeMap::<&'static str, Value>::new()));
@@ -444,17 +469,41 @@ impl<'a> Page<'a> {
                     }
                     Ok(())
                 };
-                for (child, kind) in children {
-                    if let Err(err) = configure(&child, kind)
+                for item in children {
+                    let setup_res = if let Some(kind) = item.kind {
+                        configure(&item.session_id, kind)
+                    } else {
+                        Ok(())
+                    };
+                    if item.waiting_for_debugger {
+                        let resume_res = child_transport.send(
+                            Some(&item.session_id),
+                            "Runtime.runIfWaitingForDebugger",
+                            json!({}),
+                            COMMAND_TIMEOUT,
+                        );
+                        if setup_res.is_ok()
+                            && let Err(err) = resume_res
+                            && let Some(state) = observer.upgrade()
+                        {
+                            let mut state = state.lock().unwrap();
+                            if state.sessions.contains_key(&item.session_id) {
+                                state.setup_errors.push(format!(
+                                    "resuming child target {}: {err}",
+                                    item.session_id
+                                ));
+                            }
+                        }
+                    }
+                    if let Err(err) = setup_res
                         && let Some(state) = observer.upgrade()
                     {
                         let mut state = state.lock().unwrap();
-                        if state.sessions.contains_key(&child) {
-                            state.console.push(ConsoleEntry {
-                                session_id: child,
-                                level: "error".into(),
-                                text: format!("attaching child target: {err}"),
-                            });
+                        if state.sessions.contains_key(&item.session_id) {
+                            state.setup_errors.push(format!(
+                                "attaching child target {}: {err}",
+                                item.session_id
+                            ));
                         }
                     }
                 }
@@ -742,15 +791,64 @@ impl Page<'_> {
         Ok(())
     }
 
+    pub fn reload(&self) -> Result<()> {
+        self.command("Page.reload", json!({}))?;
+        Ok(())
+    }
+
+    pub fn fill_input(&self, selector: &str, text: &str) -> Result<()> {
+        self.evaluate(&format!(
+            "(() => {{ const e = document.querySelector({}); if (!e) throw new Error('missing input ' + {}); e.focus(); e.select?.(); }})()",
+            json!(selector),
+            json!(selector)
+        ))?;
+        if text.is_empty() {
+            self.press_key("Backspace", "Backspace", 8)
+        } else {
+            self.insert_text(text)
+        }
+    }
+
+    pub fn drag(&self, from_x: f64, from_y: f64, to_x: f64, to_y: f64, steps: u32) -> Result<()> {
+        let steps = steps.max(1);
+        self.command(
+            "Input.dispatchMouseEvent",
+            json!({"type":"mouseMoved","x":from_x,"y":from_y}),
+        )?;
+        self.command(
+            "Input.dispatchMouseEvent",
+            json!({"type":"mousePressed","x":from_x,"y":from_y,"button":"left","buttons":1,"clickCount":1}),
+        )?;
+        for step in 1..=steps {
+            let t = f64::from(step) / f64::from(steps);
+            let x = from_x + (to_x - from_x) * t;
+            let y = from_y + (to_y - from_y) * t;
+            self.command(
+                "Input.dispatchMouseEvent",
+                json!({"type":"mouseMoved","x":x,"y":y,"button":"left","buttons":1}),
+            )?;
+            thread::sleep(Duration::from_millis(10));
+        }
+        self.command(
+            "Input.dispatchMouseEvent",
+            json!({"type":"mouseReleased","x":to_x,"y":to_y,"button":"left","buttons":0,"clickCount":1}),
+        )?;
+        Ok(())
+    }
+
     pub fn insert_text(&self, text: &str) -> Result<()> {
         self.command("Input.insertText", json!({"text":text}))?;
         Ok(())
     }
 
     pub fn press_key(&self, key: &str, code: &str, vk: u32) -> Result<()> {
+        self.press_key_chord(key, code, vk, 0)
+    }
+
+    pub fn press_key_chord(&self, key: &str, code: &str, vk: u32, modifiers: u32) -> Result<()> {
         for kind in ["keyDown", "keyUp"] {
             self.command("Input.dispatchKeyEvent", json!({
-                "type":kind,"key":key,"code":code,"windowsVirtualKeyCode":vk,"nativeVirtualKeyCode":vk
+                "type":kind,"key":key,"code":code,"windowsVirtualKeyCode":vk,"nativeVirtualKeyCode":vk,"modifiers":modifiers
             }))?;
         }
         Ok(())
@@ -762,6 +860,10 @@ impl Page<'_> {
 
     pub fn exceptions(&self) -> Vec<PageException> {
         self.state.lock().unwrap().exceptions.snapshot()
+    }
+
+    pub fn setup_errors(&self) -> Vec<String> {
+        self.state.lock().unwrap().setup_errors.snapshot()
     }
 
     pub fn clear_exceptions(&self) {
@@ -787,13 +889,15 @@ impl Page<'_> {
     pub fn diagnostics(&self) -> String {
         let state = self.state.lock().unwrap();
         let mut lines = vec![format!(
-            "Browser console ({}), exceptions ({}), network failures ({}), requests ({})\nDropped: {} console, {} exceptions, {} failures, {} requests",
+            "Browser console ({}), exceptions ({}), setup errors ({}), network failures ({}), requests ({})\nDropped: {} console, {} exceptions, {} setup errors, {} failures, {} requests",
             state.console.entries.len(),
             state.exceptions.entries.len(),
+            state.setup_errors.entries.len(),
             state.failures.entries.len(),
             state.requests.entries.len(),
             state.console.dropped,
             state.exceptions.dropped,
+            state.setup_errors.dropped,
             state.failures.dropped,
             state.requests.dropped,
         )];
@@ -810,6 +914,13 @@ impl Page<'_> {
                 .entries
                 .iter()
                 .map(|e| format!("  exception [{}] {}", e.session_id, e.text)),
+        );
+        lines.extend(
+            state
+                .setup_errors
+                .entries
+                .iter()
+                .map(|e| format!("  setup_error {e}")),
         );
         lines.extend(state.failures.entries.iter().map(|e| {
             format!(
@@ -1058,6 +1169,107 @@ mod tests {
             assert!(err.contains("frame log") && err.contains("frame error"));
             page.clear_exceptions();
             assert!(page.exceptions().is_empty());
+        });
+    }
+
+    #[test]
+    fn paused_service_worker_attaches_domains_before_resume_and_propagates_setup_errors() {
+        let (transport, mut commands, mut replies) = pipes();
+        let transport = Arc::new(transport);
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                let mut sw_steps: Vec<String> = Vec::new();
+                loop {
+                    let command = read_command(&mut commands);
+                    let method = command["method"].as_str().unwrap().to_owned();
+                    let p = &command["params"];
+                    let session = command["sessionId"].as_str().map(str::to_owned);
+                    let mut result = json!({});
+                    let mut error: Option<Value> = None;
+                    match (session.as_deref(), method.as_str()) {
+                        (None, "Target.attachToTarget") => result = json!({"sessionId": "page"}),
+                        (Some("page"), "Target.setAutoAttach") => {
+                            assert_eq!(p["waitForDebuggerOnStart"], true);
+                        }
+                        (Some("page"), "Page.navigate") => {
+                            event(
+                                &mut replies,
+                                "page",
+                                "Target.attachedToTarget",
+                                json!({
+                                    "sessionId": "sw1",
+                                    "waitingForDebugger": true,
+                                    "targetInfo": {"type": "service_worker", "targetId": "sw-target-1"}
+                                }),
+                            );
+                            event(
+                                &mut replies,
+                                "page",
+                                "Target.attachedToTarget",
+                                json!({
+                                    "sessionId": "sw-bad",
+                                    "waitingForDebugger": true,
+                                    "targetInfo": {"type": "service_worker", "targetId": "sw-target-bad"}
+                                }),
+                            );
+                        }
+                        (Some("sw1"), _) => {
+                            sw_steps.push(method.clone());
+                            if method == "Runtime.runIfWaitingForDebugger" {
+                                assert_eq!(
+                                    sw_steps,
+                                    vec![
+                                        "Runtime.enable",
+                                        "Network.enable",
+                                        "Fetch.enable",
+                                        "Runtime.runIfWaitingForDebugger",
+                                    ],
+                                    "domains and network settings must complete before resuming paused service worker"
+                                );
+                                event(
+                                    &mut replies,
+                                    "sw1",
+                                    "Network.requestWillBeSent",
+                                    json!({"request": {"url": "https://example.test/sw-init"}}),
+                                );
+                            }
+                        }
+                        (Some("sw-bad"), "Network.enable") => {
+                            error = Some(json!({"code": -32000, "message": "network attach denied"}));
+                        }
+                        (None, "Target.closeTarget") => {}
+                        _ => {}
+                    }
+                    if let Some(err) = error {
+                        respond(&mut replies, json!({"id": command["id"], "error": err}));
+                    } else {
+                        respond(&mut replies, json!({"id": command["id"], "result": result}));
+                    }
+                    if method == "Target.closeTarget" {
+                        break;
+                    }
+                }
+            });
+            let page = Page::attach(&transport, "target".into()).unwrap();
+            page.enable_fetch(&[]).unwrap();
+            page.navigate("https://example.test/").unwrap();
+            page.poll(
+                Duration::from_secs(3),
+                Duration::from_millis(20),
+                "sw request and setup error",
+                |_| {
+                    let has_req = page
+                        .requested_urls()
+                        .iter()
+                        .any(|u| u == "https://example.test/sw-init");
+                    let has_err = page
+                        .setup_errors()
+                        .iter()
+                        .any(|e| e.contains("network attach denied"));
+                    Ok((has_req && has_err).then_some(()))
+                },
+            )
+            .unwrap();
         });
     }
 }

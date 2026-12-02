@@ -500,25 +500,30 @@ async function abortUnhealthyOfflineBoot() {
 }
 
 async function waitForPid1BootHealthyAndMark(runId) {
-  if (!bootedOfflineReleaseId || bootedOfflinePinned || bootHealthMarked || !kernel) return;
+  if (!kernel) return;
   const targetReleaseId = bootedOfflineReleaseId;
+  const shouldMarkOffline = Boolean(targetReleaseId && !bootedOfflinePinned && !bootHealthMarked);
   const deadline = Date.now() + 20_000;
   while (Date.now() < deadline) {
     if (runId !== localInitRunId || localInitAbort || !localInitRunning || !kernel) return;
     try {
       await kernel.proc_statat(1, 0x7ffffffd, '/run/os/boot-healthy', true);
       if (runId !== localInitRunId || localInitAbort || !localInitRunning) return;
-      if (bootedOfflineReleaseId !== targetReleaseId || bootHealthMarked) return;
-      // Codex Finding #10: bind health acknowledgement strictly to the boot attempt's own
-      // release ID, and ONLY after PID 1 writes `/run/os/boot-healthy` (multi-user + user-session active).
-      await offlineInstaller.markBootHealthy(targetReleaseId);
+      if (shouldMarkOffline && bootedOfflineReleaseId === targetReleaseId && !bootHealthMarked) {
+        // Codex Finding #10: bind health acknowledgement strictly to the boot attempt's own
+        // release ID, and ONLY after PID 1 writes `/run/os/boot-healthy` (multi-user + user-session active).
+        await offlineInstaller.markBootHealthy(targetReleaseId);
+      }
       bootHealthMarked = true;
+      broadcast({ v: VERSION, type: 'event', event: 'boot-healthy', value: { releaseId: targetReleaseId ?? releaseId } });
       return;
     } catch {
       await new Promise(r => setTimeout(r, 40));
     }
   }
-  if (runId === localInitRunId && bootedOfflineReleaseId === targetReleaseId) await abortUnhealthyOfflineBoot();
+  if (shouldMarkOffline && runId === localInitRunId && bootedOfflineReleaseId === targetReleaseId) {
+    await abortUnhealthyOfflineBoot();
+  }
 }
 
 const CLOUD_DEVICE_UNITS = ['archive', 'media', 'snd'];
@@ -623,10 +628,14 @@ async function launchLocalInit() {
       localInitOwner = owner;
       broadcastInitStatus();
       if (!globalThis.crossOriginIsolated) {
-        // Codex Finding #10: when cross-origin isolation prevents PID 1 from executing,
-        // never mark an offline Release v2 generation healthy!
+        // Without cross-origin isolation, PID 1 cannot execute. Release ownership, abort any
+        // unverified offline boot attempt, and NEVER report `localInitState = 'running'`.
+        localInitRunning = false;
+        await releaseLocalInitOwner();
         await abortUnhealthyOfflineBoot();
-        localInitState = 'running';
+        localInitState = 'unavailable';
+        localInitError = 'Cross-origin isolation is required to execute PID 1 /usr/bin/init.';
+        currentBootStage = 'stage1';
         broadcastInitStatus();
         return;
       }
@@ -675,6 +684,11 @@ async function launchLocalInit() {
           localInitError = `clean root close failed: ${closeErr?.message ?? String(closeErr)}`;
           localInitState = 'failed';
           broadcastInitStatus();
+          if (pendingPowerAction) {
+            const p = pendingPowerAction;
+            pendingPowerAction = null;
+            p.reject({ errno: failure(closeErr).errno, detail: localInitError });
+          }
           return;
         }
         if (closed?.shutdown?.clean === false) {
@@ -715,19 +729,33 @@ async function launchLocalInit() {
           }
           try {
             const inspected = JSON.parse(await kernel.machine_init_action(JSON.stringify({ op: 'inspect' }), kernelId));
-            // Remount root fresh and reset boot generation before relaunching PID 1.
+            // Remount root fresh through the same profile loading and Stage 1 transitions as cold boot.
             await resetKubeletHostIfLoaded();
             await resetNetdHostIfLoaded();
             await resetWsHostIfLoaded();
             await (await import(asset('/executor-host.js'))).resetMountHost();
             await kernel.boot_vfs(bootOptsCached ? JSON.stringify(bootOptsCached) : undefined);
-            const prof = bootProfileStore ? await bootProfileStore.load().catch(() => null) : null;
+            if (bootOptsCached?.initramfs) {
+              await wasm_bindgen.boot_stage1_initramfs(bootOptsCached.initramfs);
+            }
+            const prof = bootProfileStore ? await bootProfileStore.load() : null;
+            let rbBootRes = { stage: 'stage2' };
             if (cowfsStore) {
-              await kernel.boot_cowfs_root(
+              rbBootRes = JSON.parse(await kernel.boot_cowfs_root(
                 cowfsStore,
                 prof ? JSON.stringify(prof) : undefined,
                 bootOptsCached ? JSON.stringify(bootOptsCached) : undefined,
-              );
+              ));
+            }
+            lastBootRes = rbBootRes;
+            currentBootStage = rbBootRes?.stage ?? 'stage1_recovery';
+            if (currentBootStage !== 'stage2') {
+              await abortUnhealthyOfflineBoot();
+              localInitState = currentBootStage === 'stage1_recovery' ? 'recovery' : 'stopped';
+              localInitError = rbBootRes?.recovery?.message ?? rbBootRes?.stage1_failure?.message ?? 'Reboot did not reach Stage 2.';
+              broadcastInitStatus();
+              broadcast({ v: VERSION, type: 'event', event: 'stage0-booted', value: rbBootRes });
+              return;
             }
             const rebooted = JSON.parse(await kernel.machine_init_action(
               JSON.stringify({ op: 'reboot', boot: inspected.boot }),
@@ -741,6 +769,8 @@ async function launchLocalInit() {
             localInitError = '';
             void launchLocalInit();
           } catch (rbErr) {
+            await abortUnhealthyOfflineBoot();
+            currentBootStage = 'stage1_recovery';
             localInitError = `reboot after clean close failed: ${rbErr?.message ?? String(rbErr)}`;
             localInitState = 'failed';
             broadcastInitStatus();
@@ -883,8 +913,18 @@ async function prepareCloudForCmdline(cmdline, choice) {
     return { failure: { kind: 'volume_missing', message: err.message } };
   }
   const alreadyScoped = scope => current?.signed_in === true && matchesBootScope(current.scope, scope);
-  let scope = bootCloudScope(target, volume.cloudVolumeId, choice?.cloudImageRef);
-  if (alreadyScoped(scope)) return volume;
+  let scope = null;
+  if (target.backing !== 'oci' || choice?.cloudImageRef) {
+    try {
+      scope = bootCloudScope(target, volume.cloudVolumeId, choice?.cloudImageRef);
+    } catch (err) {
+      if (choice?.cloudImageRef) {
+        return { failure: { kind: 'not_bootable', message: err.message } };
+      }
+      scope = null;
+    }
+    if (scope && alreadyScoped(scope)) return volume;
+  }
 
   let ctx;
   try {
@@ -904,10 +944,16 @@ async function prepareCloudForCmdline(cmdline, choice) {
     } catch (err) {
       return { failure: { kind: 'volume_missing', message: err.message } };
     }
-    scope = bootCloudScope(target, volume.cloudVolumeId, sr.image_ref);
+  } else if (target.backing === 'oci' && !choice?.cloudImageRef) {
+    return { failure: { kind: 'not_bootable', message: 'The selected OCI sysroot was not found in Cloud context.' } };
   }
-  if (scope.registry_pull && !scope.registry_repos.length) {
-    return { failure: { kind: 'not_bootable', message: 'The selected OCI sysroot has no valid image repository.' } };
+  try {
+    scope = bootCloudScope(target, volume.cloudVolumeId, sr?.image_ref ?? choice?.cloudImageRef);
+  } catch (err) {
+    return { failure: { kind: 'not_bootable', message: err.message } };
+  }
+  if (!validStage0Scope(scope)) {
+    return { failure: { kind: 'not_bootable', message: 'Could not construct a valid Stage 0 Cloud boot scope.' } };
   }
   if (!alreadyScoped(scope)) {
     try {
@@ -932,18 +978,89 @@ function boot(bootOverride = null) {
   lastBootRes = null;
   stage0CachedProfile = null;
   starting = Promise.resolve().then(async () => {
-    await wasm_bindgen(asset('/client_kernel_bg.wasm') + CLIENT_KERNEL_WASM_V);
-    self.wasm_bindgen = wasm_bindgen;
-    kernel = new wasm_bindgen.Kernel('', kernelId);
     const bootOpts = { ...(buildAssetSizesOption() ?? {}) };
     const testStores = bootOverride?.testStores ?? self.__osTestStores;
     const hasTestStores = Boolean(testStores?.bootProfileStore && testStores?.cowfsStore);
     const hasIdb = typeof indexedDB !== 'undefined';
     bootProfileStore = hasTestStores ? testStores.bootProfileStore : createBootProfileStore();
     cowfsStore = hasTestStores ? testStores.cowfsStore : createCowfsStore();
+
+    // Resolve and cryptographically authenticate any installed Release v2 BEFORE
+    // instantiating `client_kernel_bg.wasm` (WEB-R2-P1-01).
+    let profile = null;
+    let profileLoadErr = null;
+    let verifiedWasmBytes = null;
+    let resolvedOffline = null;
+    bootedOfflineReleaseId = null;
+    bootedOfflinePinned = false;
+    bootHealthMarked = false;
+    if (hasIdb || hasTestStores) {
+      try {
+        profile = await bootProfileStore.load();
+        stage0CachedProfile = profile;
+      } catch (err) {
+        if (failure(err).errno === 'EPROTONOSUPPORT') throw err;
+        profileLoadErr = err;
+      }
+      if (hasIdb) {
+        const { createOfflineInstaller } = await import(asset('/offline-installer.js'));
+        offlineInstaller ??= createOfflineInstaller();
+        const st = await offlineInstaller.getState();
+        if (st && (st.active || st.previous || st.generations?.[profile?.generation ?? releaseId])) {
+          const resolved = await offlineInstaller.resolveInstalledForBoot({
+            generation: profile?.generation ?? (releaseId !== 'legacy' ? releaseId : null),
+            trackActiveBoot: !profile?.generation,
+            verifyAllBlobs: false,
+            verifyCache: true,
+          });
+          bootedOfflineReleaseId = resolved.releaseId;
+          if (releaseId !== 'legacy' && resolved.releaseId !== releaseId) {
+            throw new Error(`Verified /usr generation ${resolved.releaseId} differs from kernel release ${releaseId}.`);
+          }
+          bootedOfflinePinned = Boolean(resolved.pinnedGeneration);
+          resolvedOffline = resolved;
+          verifiedWasmBytes = await offlineInstaller.readVerifiedBootAsset(
+            resolved,
+            resolved.release.loader.client_kernel_wasm,
+          );
+          const actualSha = [...new Uint8Array(await crypto.subtle.digest('SHA-256', verifiedWasmBytes))]
+            .map(b => b.toString(16).padStart(2, '0')).join('');
+          if (actualSha !== resolved.release.loader.client_kernel_sha256) {
+            throw new Error('Client kernel Wasm SHA-256 mismatch before instantiation.');
+          }
+          if (resolved.images?.initramfs) {
+            bootOpts.initramfs = JSON.stringify(resolved.images.initramfs);
+          }
+          if (resolved.images?.root_template) {
+            bootOpts.rootTemplate = JSON.stringify(resolved.images.root_template);
+          }
+          if (resolved.images?.base) {
+            bootOpts.baseImage = JSON.stringify(resolved.images.base);
+            bootOpts.extensionImages = [
+              ...(resolved.images.sysext ?? []),
+              ...(resolved.images.confext ?? []),
+            ].map(img => JSON.stringify(img));
+          }
+        }
+      }
+    }
+
+    if (verifiedWasmBytes) {
+      await wasm_bindgen({ module_or_path: verifiedWasmBytes });
+    } else {
+      await wasm_bindgen(asset('/client_kernel_bg.wasm') + CLIENT_KERNEL_WASM_V);
+    }
+    self.wasm_bindgen = wasm_bindgen;
+    kernel = new wasm_bindgen.Kernel('', kernelId);
     stage0ReadyResolve();
     let bootRes = null;
     try {
+      if (profileLoadErr) throw profileLoadErr;
+      if (resolvedOffline && bootOpts.initramfs) {
+        // Verify packaged Stage 1 initramfs (`/init`, `/bin/mount`, `/bin/switch_root`, `/bin/cowfsck`, `/bin/sh`)
+        // before pivoting into Stage 2 (WEB-R2-P1-04).
+        await wasm_bindgen.boot_stage1_initramfs(bootOpts.initramfs);
+      }
       if (!hasIdb && !hasTestStores) {
         if (testStores?.allowEphemeralTestMode !== true) {
           throw Object.assign(new Error('IndexedDB is unavailable. Refusing ephemeral boot fallback.'), { errno: 'ENOTSUP' });
@@ -953,46 +1070,6 @@ function boot(bootOverride = null) {
         bootOptsCached = Object.keys(bootOpts).length > 0 ? bootOpts : null;
         if (bootOptsCached) await kernel.boot_vfs(JSON.stringify(bootOptsCached));
       } else {
-        // Codex Finding #11: NEVER swallow profile I/O errors as empty profiles; serialize
-        // initial provisioning so concurrent first boots elect one default root UUID.
-        const profile = await bootProfileStore.load();
-        stage0CachedProfile = profile;
-
-        // Codex Finding #7: when a verified local Release v2 is installed in this profile,
-        // feed its exact `root_template` and `base + sysext + confext` composition into boot
-        // and bind health acknowledgement strictly to that resolved `releaseId` (Codex #10).
-        bootedOfflineReleaseId = null;
-        bootedOfflinePinned = false;
-        bootHealthMarked = false;
-        if (hasIdb) {
-          const { createOfflineInstaller } = await import(asset('/offline-installer.js'));
-          offlineInstaller ??= createOfflineInstaller();
-          const st = await offlineInstaller.getState();
-          if (st && (st.active || st.previous || st.generations?.[profile?.generation ?? releaseId])) {
-            const resolved = await offlineInstaller.resolveInstalledForBoot({
-              generation: profile?.generation ?? (releaseId !== 'legacy' ? releaseId : null),
-              trackActiveBoot: !profile?.generation,
-              verifyAllBlobs: false,
-              verifyCache: false,
-            });
-            bootedOfflineReleaseId = resolved.releaseId;
-            if (releaseId !== 'legacy' && resolved.releaseId !== releaseId) {
-              throw new Error(`Verified /usr generation ${resolved.releaseId} differs from kernel release ${releaseId}.`);
-            }
-            bootedOfflinePinned = Boolean(resolved.pinnedGeneration);
-            if (resolved.images?.root_template) {
-              bootOpts.rootTemplate = JSON.stringify(resolved.images.root_template);
-            }
-            if (resolved.images?.base) {
-              bootOpts.baseImage = JSON.stringify(resolved.images.base);
-              bootOpts.extensionImages = [
-                ...(resolved.images.sysext ?? []),
-                ...(resolved.images.confext ?? []),
-              ].map(img => JSON.stringify(img));
-            }
-          }
-        }
-
         bootOptsCached = Object.keys(bootOpts).length > 0 ? { ...bootOpts } : null;
 
         // Stage 0: inspect the independent local `/boot` ESP (`os-esp-boot-v1`) BEFORE touching
@@ -3371,7 +3448,13 @@ async function dispatch(message, host, tab, internal = false) {
     }
     case 'boot_status': {
       const status = JSON.parse(kernel.boot_status());
-      return currentBootStage === 'stage1_recovery' ? { ...status, ...lastBootRes } : status;
+      const base = currentBootStage === 'stage1_recovery' ? { ...status, ...lastBootRes } : status;
+      return {
+        ...base,
+        ...(currentBootStage !== 'stage2' ? { stage: currentBootStage } : {}),
+        init_state: localInitState,
+        boot_healthy: bootHealthMarked,
+      };
     }
     case 'boot_menu_inspect': return JSON.parse(await kernel.boot_menu_inspect());
     case 'boot_cowfs_root': {
@@ -3412,11 +3495,14 @@ async function dispatch(message, host, tab, internal = false) {
       }
       // Fallback when PID 1 is not running (e.g., Stage 0 / recovery): flush & close root directly.
       const closed = JSON.parse(await kernel.close_clean_root());
+      if (closed?.clean === false || closed?.shutdown?.clean === false) {
+        throw { errno: 'EIO', detail: 'Root volume did not close cleanly.' };
+      }
       if (action === 'poweroff') {
         desktopActive = false;
         broadcast({ v: VERSION, type: 'event', event: 'system-poweroff', value: { clean: true } });
       }
-      return { ok: true, action, bootMenu, clean: closed?.clean !== false, closed };
+      return { ok: true, action, bootMenu, clean: true, closed };
     }
     case 'flush_root': return JSON.parse(await kernel.flush_root());
     case 'flush_pending_cloud_revocations': return JSON.parse(await kernel.flush_pending_cloud_revocations());
@@ -3605,6 +3691,14 @@ async function dispatch(message, host, tab, internal = false) {
               new Promise(r => setTimeout(r, 300)),
             ]);
           }
+        }
+      }
+      if (uidChanged && nextUid && nextState?.id) {
+        try {
+          const executor = guiExecutor ?? await import(asset('/executor-host.js'));
+          await kernel.ensure_user_session_rpc(nextState.id, executor.mountSocketOp);
+        } catch (err) {
+          console.warn('ensure_user_session_rpc failed on login_refresh:', err);
         }
       }
       if (hadDesktop && desktopActive && desktopStarting == null) {

@@ -24,6 +24,14 @@ pub(super) const ALL: &[Suite] = &[
         name: "local-isolation",
         run: local_isolation,
     },
+    Suite {
+        name: "system-menu-lock",
+        run: system_menu_lock,
+    },
+    Suite {
+        name: "desktop-shell",
+        run: desktop_shell,
+    },
 ];
 
 const READY: Duration = Duration::from_secs(60);
@@ -86,6 +94,12 @@ fn desktop_boot(page: &Page<'_>, url: &str) -> Result<()> {
 }
 
 fn no_exceptions(page: &Page<'_>) -> Result<()> {
+    let setup_errors = page.setup_errors();
+    if !setup_errors.is_empty() {
+        return Err(CdpError::Message(format!(
+            "CDP target setup errors: {setup_errors:?}"
+        )));
+    }
     let exceptions = page.exceptions();
     if !exceptions.is_empty() {
         return Err(CdpError::Message(format!(
@@ -481,4 +495,430 @@ fn local_isolation(page: &Page<'_>, url: &str) -> Result<()> {
         no_exceptions(page)
     })();
     result.and(cleanup)
+}
+
+fn command_with_opts(page: &Page<'_>, argv: &[&str], sudo: bool, stdin: &str) -> Result<Value> {
+    page.evaluate_async(&format!(
+        r#"(async () => {{
+        let stdout = '', stderr = '';
+        const result = await window.os.exec([{}], {{ stdin: {}, sudo: {}, onOutput(fd, text) {{
+            if (fd === 1) stdout += text;
+            if (fd === 2) stderr += text;
+        }} }});
+        return {{status: result.status, stdout: result.stdout || stdout, stderr}};
+    }})()"#,
+        json!(argv),
+        json!(stdin),
+        sudo
+    ))
+}
+
+fn service_unit_json(page: &Page<'_>, user: bool, unit: &str) -> Result<Value> {
+    let argv: Vec<&str> = if user {
+        vec!["/usr/bin/service", "--user", "--json", "status", unit]
+    } else {
+        vec!["/usr/bin/service", "--json", "status", unit]
+    };
+    let out = command(page, &argv)?;
+    if out["status"] != 0 {
+        return Err(CdpError::Message(format!(
+            "service status {unit} failed: {out}"
+        )));
+    }
+    let stdout = out["stdout"]
+        .as_str()
+        .ok_or_else(|| CdpError::Message(format!("service status {unit} missing stdout")))?;
+    let parsed: Value = serde_json::from_str(stdout)
+        .map_err(|e| CdpError::Message(format!("invalid service json for {unit}: {e}")))?;
+    Ok(parsed["unit"].clone())
+}
+
+fn wait_unit_state(page: &Page<'_>, user: bool, unit: &str, expected: &str) -> Result<Value> {
+    let argv: Vec<&str> = if user {
+        vec!["/usr/bin/service", "--user", "--json", "status", unit]
+    } else {
+        vec!["/usr/bin/service", "--json", "status", unit]
+    };
+    let check = format!(
+        r#"(async () => {{
+            const r = await window.os.exec([{}], {{ stdin: '' }});
+            if (r.status !== 0) return false;
+            try {{ return JSON.parse(r.stdout).unit?.state === {}; }} catch {{ return false; }}
+        }})()"#,
+        json!(argv),
+        json!(expected)
+    );
+    page.wait_for(READY, POLL, &check)?;
+    service_unit_json(page, user, unit)
+}
+
+fn wait_desktop_ready(page: &Page<'_>) -> Result<(u64, u64)> {
+    ready_terminal(page)?;
+    page.opaque_frame(FILES, READY)?.wait_for(
+        READY,
+        POLL,
+        "document.querySelector('input.location')?.value.startsWith('/') === true",
+    )?;
+    let comp = wait_unit_state(page, false, "compositor.service", "active")?;
+    let shell = wait_unit_state(page, true, "desktop-shell.service", "active")?;
+    let comp_pid = comp["pid"]
+        .as_u64()
+        .ok_or_else(|| CdpError::Message(format!("compositor.service has no pid: {comp}")))?;
+    let shell_pid = shell["pid"]
+        .as_u64()
+        .ok_or_else(|| CdpError::Message(format!("desktop-shell.service has no pid: {shell}")))?;
+    Ok((comp_pid, shell_pid))
+}
+
+fn click_menu_item(page: &Page<'_>, label_substr: &str) -> Result<()> {
+    let point = page.evaluate(&format!(
+        r#"(() => {{
+            const menu = document.querySelector('[role="menu"][aria-label="System Menu"]');
+            if (!menu) throw new Error('System Menu is not open');
+            const item = [...menu.querySelectorAll('[role="menuitem"]')].find(el =>
+                (el.innerText || el.textContent || '').includes({})
+            );
+            if (!item) throw new Error('missing System Menu item matching ' + {});
+            const r = item.getBoundingClientRect();
+            if (!r.width || !r.height) throw new Error('empty bounds for menu item ' + {});
+            return {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }};
+        }})()"#,
+        json!(label_substr),
+        json!(label_substr),
+        json!(label_substr)
+    ))?;
+    let (Some(x), Some(y)) = (point["x"].as_f64(), point["y"].as_f64()) else {
+        return Err(CdpError::Message(format!(
+            "invalid System Menu item point for {label_substr}: {point}"
+        )));
+    };
+    page.drag(x, y, x, y, 1)
+}
+
+fn click_overlay_button(page: &Page<'_>, label: &str) -> Result<()> {
+    let point = page.evaluate(&format!(
+        r#"(() => {{
+            const overlay = document.querySelector('.greeter-modal-overlay');
+            if (!overlay) throw new Error('missing .greeter-modal-overlay');
+            const btn = [...overlay.querySelectorAll('button')].find(el =>
+                !el.disabled && (el.innerText || el.textContent || '').trim() === {}
+            );
+            if (!btn) throw new Error('missing enabled overlay button ' + {});
+            const r = btn.getBoundingClientRect();
+            if (!r.width || !r.height) throw new Error('empty bounds for overlay button ' + {});
+            return {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }};
+        }})()"#,
+        json!(label),
+        json!(label),
+        json!(label)
+    ))?;
+    let (Some(x), Some(y)) = (point["x"].as_f64(), point["y"].as_f64()) else {
+        return Err(CdpError::Message(format!(
+            "invalid overlay button point for {label}: {point}"
+        )));
+    };
+    page.drag(x, y, x, y, 1)
+}
+
+fn surface_rect(page: &Page<'_>, app_id: &str) -> Result<(f64, f64, f64, f64)> {
+    let v = page.evaluate(&format!(
+        r#"(() => {{
+            const el = document.querySelector('.surface[data-app-id=' + {} + ']');
+            if (!el) return null;
+            const r = el.getBoundingClientRect();
+            return {{ x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) }};
+        }})()"#,
+        json!(app_id)
+    ))?;
+    let (Some(x), Some(y), Some(w), Some(h)) = (
+        v["x"].as_f64(),
+        v["y"].as_f64(),
+        v["width"].as_f64(),
+        v["height"].as_f64(),
+    ) else {
+        return Err(CdpError::Message(format!(
+            "missing rect for surface {app_id}: {v}"
+        )));
+    };
+    Ok((x, y, w, h))
+}
+
+fn system_menu_lock(page: &Page<'_>, url: &str) -> Result<()> {
+    page.navigate(&format!("{url}/"))?;
+    let (before_comp_pid, _shell_pid) = wait_desktop_ready(page)?;
+
+    // 1. Open macOS-style System / Power Menu via the top-left wordmark button.
+    visible(page, ".topbar .wordmark-btn")?;
+    page.click_selector(".topbar .wordmark-btn")?;
+    visible(page, r#"[role="menu"][aria-label="System Menu"]"#)?;
+    let menu_check = page.evaluate(
+        r#"(() => {
+            const menu = document.querySelector('[role="menu"][aria-label="System Menu"]');
+            const labels = [...menu.querySelectorAll('[role="menuitem"]')].map(e => (e.innerText || e.textContent || '').trim());
+            const required = ['About This OS', 'System Settings…', 'Lock Screen', 'Switch Local Account…', 'Cloud & Session Picker…', 'Reboot…', 'Reboot to Boot Menu', 'Power Off'];
+            const forbidden = ['Restart Graphical Session', 'Applications', 'Terminal Shell'];
+            return {
+                missing: required.filter(req => !labels.some(l => l.includes(req))),
+                unexpected: forbidden.filter(bad => labels.some(l => l.includes(bad))),
+            };
+        })()"#,
+    )?;
+    if menu_check != json!({"missing": [], "unexpected": []}) {
+        return Err(CdpError::Message(format!(
+            "System Menu items mismatch: {menu_check}"
+        )));
+    }
+
+    // 2. Lock Screen from System Menu and verify greeter.service active + topbar/dock inert.
+    click_menu_item(page, "Lock Screen")?;
+    visible(page, ".greeter-modal-overlay")?;
+    visible(page, r#".greeter-modal-overlay [data-role="greeter"]"#)?;
+    visible(page, ".greeter-modal-overlay .greeter-lock-time")?;
+    wait_unit_state(page, false, "greeter.service", "active")?;
+    let inert_locked = page.evaluate(
+        r#"({ topbar: Boolean(document.querySelector('.topbar')?.inert), dock: Boolean(document.querySelector('.dock')?.inert) })"#,
+    )?;
+    if inert_locked != json!({"topbar": true, "dock": true}) {
+        return Err(CdpError::Message(format!(
+            "expected topbar and dock inert while locked, got {inert_locked}"
+        )));
+    }
+
+    // 3. Passwordless fresh local account (`user`) unlocks cleanly via the Unlock button.
+    page.wait_for(
+        READY,
+        POLL,
+        r#"[...document.querySelectorAll('.greeter-modal-overlay button')].some(b => !b.disabled && (b.innerText || b.textContent || '').trim() === 'Unlock')"#,
+    )?;
+    click_overlay_button(page, "Unlock")?;
+    page.wait_for(
+        READY,
+        POLL,
+        "document.querySelector('.greeter-modal-overlay') === null",
+    )?;
+    wait_unit_state(page, false, "greeter.service", "inactive")?;
+    let inert_unlocked = page.evaluate(
+        r#"({ topbar: Boolean(document.querySelector('.topbar')?.inert), dock: Boolean(document.querySelector('.dock')?.inert) })"#,
+    )?;
+    if inert_unlocked != json!({"topbar": false, "dock": false}) {
+        return Err(CdpError::Message(format!(
+            "expected topbar and dock restored after unlock, got {inert_unlocked}"
+        )));
+    }
+    visible(page, r#".surface[data-app-id="terminal"]"#)?;
+
+    // 4. Verify /etc/shadow password enforcement on lock screen (wrong rejected, right unlocks).
+    let secret = "os-lock-passphrase-42";
+    let pw = command_with_opts(
+        page,
+        &["/usr/bin/passwd", "user"],
+        true,
+        &format!("{secret}\n{secret}\n"),
+    )?;
+    if pw["status"] != 0 {
+        return Err(CdpError::Message(format!("passwd user failed: {pw}")));
+    }
+    page.click_selector(".topbar .wordmark-btn")?;
+    visible(page, r#"[role="menu"][aria-label="System Menu"]"#)?;
+    click_menu_item(page, "Lock Screen")?;
+    visible(page, ".greeter-modal-overlay #lock-password")?;
+    page.fill_input(".greeter-modal-overlay #lock-password", "wrong-password-123")?;
+    click_overlay_button(page, "Unlock")?;
+    page.wait_for(
+        READY,
+        POLL,
+        r#"/Incorrect password/i.test(document.querySelector('.greeter-modal-overlay [role="alert"]')?.textContent || '')"#,
+    )?;
+    let still_locked = service_unit_json(page, false, "greeter.service")?;
+    if still_locked["state"] != "active" {
+        return Err(CdpError::Message(format!(
+            "greeter.service should remain active after wrong password: {still_locked}"
+        )));
+    }
+    page.fill_input(".greeter-modal-overlay #lock-password", secret)?;
+    click_overlay_button(page, "Unlock")?;
+    page.wait_for(
+        READY,
+        POLL,
+        "document.querySelector('.greeter-modal-overlay') === null",
+    )?;
+    wait_unit_state(page, false, "greeter.service", "inactive")?;
+
+    // 5. Restart graphical session live without hang; verify new compositor PID + interactive UI.
+    page.evaluate("void window.osDesktop.restartGraphical()")?;
+    page.wait_for(
+        READY,
+        POLL,
+        &format!(
+            r#"(async () => {{
+                const r = await window.os.exec([['/usr/bin/service', '--json', 'status', 'compositor.service']], {{ stdin: '' }});
+                if (r.status !== 0) return false;
+                try {{
+                    const u = JSON.parse(r.stdout).unit;
+                    return u?.state === 'active' && u.pid !== {before_comp_pid};
+                }} catch {{ return false; }}
+            }})()"#
+        ),
+    )?;
+    let (after_comp_pid, _after_shell_pid) = wait_desktop_ready(page)?;
+    if after_comp_pid == before_comp_pid {
+        return Err(CdpError::Message(format!(
+            "compositor PID did not advance on restartGraphical: {after_comp_pid}"
+        )));
+    }
+    let ended_banner = page.evaluate("document.querySelectorAll('.graphical-ended-banner').length")?;
+    if ended_banner != 0 {
+        return Err(CdpError::Message(format!(
+            "unexpected .graphical-ended-banner after restartGraphical: {ended_banner}"
+        )));
+    }
+    page.click_selector(".topbar .wordmark-btn")?;
+    visible(page, r#"[role="menu"][aria-label="System Menu"]"#)?;
+    click_menu_item(page, "System Settings")?;
+    visible(page, r#".surface[data-app-id="settings"]"#)?;
+    no_exceptions(page)
+}
+
+fn desktop_shell(page: &Page<'_>, url: &str) -> Result<()> {
+    page.navigate(&format!("{url}/"))?;
+    wait_desktop_ready(page)?;
+
+    // 1. Launch Settings as a sandboxed opaque Document GUI app alongside Terminal & Files.
+    page.click_selector(".topbar .wordmark-btn")?;
+    visible(page, r#"[role="menu"][aria-label="System Menu"]"#)?;
+    click_menu_item(page, "System Settings")?;
+    visible(page, r#".surface[data-app-id="settings"]"#)?;
+    let settings_frame = page.opaque_frame(r#".surface[data-app-id="settings"] iframe"#, READY)?;
+    let settings_origin = settings_frame.evaluate("window.origin")?;
+    if settings_origin != "null" {
+        return Err(CdpError::Message(format!(
+            "expected opaque origin 'null' for Settings iframe, got {settings_origin}"
+        )));
+    }
+
+    // 2. Focus switching across Terminal, Files, and Settings (titlebar clicks + Dock activation).
+    page.wait_for(
+        READY,
+        POLL,
+        r#"document.querySelector('.surface[data-app-id="settings"]')?.dataset.focused === 'true'"#,
+    )?;
+    // Close Settings after verifying it maps, focuses, and runs in an opaque sandbox, then test
+    // focus switching between side-by-side Terminal and Files, plus re-opening via Dock/Menu.
+    page.click_selector(
+        r#".surface[data-app-id="settings"] > .titlebar button[aria-label="Close"]"#,
+    )?;
+    page.wait_for(
+        READY,
+        POLL,
+        r#"document.querySelector('.surface[data-app-id="settings"]') === null"#,
+    )?;
+    page.click_selector(r#".surface[data-app-id="files"] > .titlebar .title"#)?;
+    page.wait_for(
+        READY,
+        POLL,
+        r#"document.querySelector('.surface[data-app-id="files"]')?.dataset.focused === 'true'"#,
+    )?;
+    page.click_selector(r#".surface[data-app-id="terminal"] > .titlebar .title"#)?;
+    page.wait_for(
+        READY,
+        POLL,
+        r#"document.querySelector('.surface[data-app-id="terminal"]')?.dataset.focused === 'true' && document.querySelector('.surface[data-app-id="files"]')?.dataset.focused === 'false'"#,
+    )?;
+
+    // 4. Move Terminal by dragging its titlebar and verify updated coordinates.
+    let resize_count = page.evaluate(
+        r#"document.querySelectorAll('.surface[data-app-id="terminal"] .resize').length"#,
+    )?;
+    if resize_count != 8 {
+        return Err(CdpError::Message(format!(
+            "expected 8 resize handles on Terminal, got {resize_count}"
+        )));
+    }
+    let (start_x, start_y, start_w, start_h) = surface_rect(page, "terminal")?;
+    let title_pt = page.evaluate(
+        r#"(() => {
+            const el = document.querySelector('.surface[data-app-id="terminal"] > .titlebar .title');
+            const r = el.getBoundingClientRect();
+            return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+        })()"#,
+    )?;
+    let (tx, ty) = (
+        title_pt["x"].as_f64().unwrap(),
+        title_pt["y"].as_f64().unwrap(),
+    );
+    let move_dx = if start_x > 220.0 { -80.0 } else { 80.0 };
+    let move_dy = if start_y > 180.0 { -50.0 } else { 50.0 };
+    page.drag(tx, ty, tx + move_dx, ty + move_dy, 8)?;
+    page.wait_for(
+        READY,
+        POLL,
+        &format!(
+            r#"(() => {{
+                const r = document.querySelector('.surface[data-app-id="terminal"]')?.getBoundingClientRect();
+                return Boolean(r && Math.abs(r.left - {start_x}) >= 30 && Math.abs(r.top - {start_y}) >= 20);
+            }})()"#
+        ),
+    )?;
+    let (moved_x, moved_y, moved_w, moved_h) = surface_rect(page, "terminal")?;
+
+    // 5. Resize Terminal via its SE corner handle and verify updated dimensions.
+    let handle_pt = page.evaluate(
+        r#"(() => {
+            const el = document.querySelector('.surface[data-app-id="terminal"] .resize[data-edge="se"]');
+            const r = el.getBoundingClientRect();
+            return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+        })()"#,
+    )?;
+    let (hx, hy) = (
+        handle_pt["x"].as_f64().unwrap(),
+        handle_pt["y"].as_f64().unwrap(),
+    );
+    let resize_dx = if moved_x + moved_w < 1260.0 { 70.0 } else { -70.0 };
+    let resize_dy = if moved_y + moved_h < 820.0 { 55.0 } else { -55.0 };
+    page.drag(hx, hy, hx + resize_dx, hy + resize_dy, 8)?;
+    page.wait_for(
+        READY,
+        POLL,
+        &format!(
+            r#"(() => {{
+                const r = document.querySelector('.surface[data-app-id="terminal"]')?.getBoundingClientRect();
+                return Boolean(r && Math.abs(r.width - {moved_w}) >= 25 && Math.abs(r.height - {moved_h}) >= 20);
+            }})()"#
+        ),
+    )?;
+    let (final_x, final_y, final_w, final_h) = surface_rect(page, "terminal")?;
+    let _ = (start_w, start_h);
+
+    // 6. Wait for desktop-shell to persist `~/.config/os/desktop-layout.json`, cleanly reload,
+    //    and verify Terminal restores its persisted window geometry across reload!
+    page.wait_for(
+        READY,
+        POLL,
+        &format!(
+            r#"(async () => {{
+                const r = await window.os.exec([['cat', '/home/user/.config/os/desktop-layout.json']], {{ stdin: '' }});
+                if (r.status !== 0) return false;
+                try {{
+                    const layout = JSON.parse(r.stdout);
+                    const displays = Object.values(layout.displays || {{}});
+                    return displays.some(d => d?.terminal && Math.abs(d.terminal.rect.width - {final_w}) <= 12 && Math.abs(d.terminal.rect.height - {final_h}) <= 12);
+                }} catch {{ return false; }}
+            }})()"#
+        ),
+    )?;
+
+    page.evaluate_async("window.os.closeCleanRoot()")?;
+    page.navigate(&format!("{url}/"))?;
+    wait_desktop_ready(page)?;
+    let (restored_x, restored_y, restored_w, restored_h) = surface_rect(page, "terminal")?;
+    if (restored_x - final_x).abs() > 16.0
+        || (restored_y - final_y).abs() > 16.0
+        || (restored_w - final_w).abs() > 16.0
+        || (restored_h - final_h).abs() > 16.0
+    {
+        return Err(CdpError::Message(format!(
+            "Terminal layout did not persist across reload: before=({final_x},{final_y},{final_w}x{final_h}) after=({restored_x},{restored_y},{restored_w}x{restored_h})"
+        )));
+    }
+    no_exceptions(page)
 }

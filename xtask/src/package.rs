@@ -6,7 +6,7 @@ use os_image::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
@@ -496,6 +496,80 @@ fn installed(assets: &Path, out: &Path, name: &str) -> Result<Image> {
     entries.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(image(Kind::Base, name, "1", entries))
 }
+fn hash_source_tree(root: &Path, path: &Path, hash: &mut Sha256) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.is_symlink() {
+        return Err("source provenance cannot follow symlinks".into());
+    }
+    if metadata.is_dir() {
+        let mut paths = fs::read_dir(path)?
+            .map(|v| v.map(|e| e.path()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        paths.sort();
+        for child in paths {
+            if child
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with('.'))
+            {
+                continue;
+            }
+            if matches!(
+                child.file_name().and_then(|n| n.to_str()),
+                Some("target" | "build" | "node_modules" | ".tmp")
+            ) {
+                continue;
+            }
+            hash_source_tree(root, &child, hash)?;
+        }
+    } else {
+        hash.update(
+            path.strip_prefix(root)?
+                .to_str()
+                .ok_or("non-UTF8 source")?
+                .as_bytes(),
+        );
+        hash.update([0]);
+        hash.update(metadata.len().to_le_bytes());
+        let mut file = fs::File::open(path)?;
+        let mut buffer = [0; 65536];
+        loop {
+            let count = file.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            hash.update(&buffer[..count]);
+        }
+    }
+    Ok(())
+}
+
+/// Deterministic SHA-256 over all Rust/native/transform inputs that produce prebuilt WASM,
+/// wasm-bindgen glue, and `.rv1` sidecars reused by `--web-only` builds.
+pub fn rust_source_digest() -> Result<String> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .ok_or("workspace root missing")?;
+    let mut source = Sha256::new();
+    for path in [
+        "Cargo.toml",
+        "Cargo.lock",
+        "crates/coreutils/Cargo.lock",
+        ".cargo/config.toml",
+        "package.json",
+        "package-lock.json",
+        "packages/dash/lock.json",
+        "crates",
+        "xtask",
+        "packages",
+        "scripts/build-shell.mjs",
+        "web/kernel/transform.js",
+    ] {
+        hash_source_tree(root, &root.join(path), &mut source)?;
+    }
+    Ok(hex(&source.finalize()))
+}
+
 pub fn provenance() -> Result<BTreeMap<String, String>> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -523,53 +597,6 @@ pub fn provenance() -> Result<BTreeMap<String, String>> {
     // Include uncommitted/untracked implementation bytes, not only git HEAD. Explicit
     // source roots exclude private state, build artifacts and sibling worktrees.
     let mut source = Sha256::new();
-    fn hash_tree(root: &Path, path: &Path, hash: &mut Sha256) -> Result<()> {
-        let metadata = fs::symlink_metadata(path)?;
-        if metadata.is_symlink() {
-            return Err("source provenance cannot follow symlinks".into());
-        }
-        if metadata.is_dir() {
-            let mut paths = fs::read_dir(path)?
-                .map(|v| v.map(|e| e.path()))
-                .collect::<std::io::Result<Vec<_>>>()?;
-            paths.sort();
-            for child in paths {
-                if child
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with('.'))
-                {
-                    continue;
-                }
-                if matches!(
-                    child.file_name().and_then(|n| n.to_str()),
-                    Some("target" | "build" | "node_modules" | ".tmp")
-                ) {
-                    continue;
-                }
-                hash_tree(root, &child, hash)?;
-            }
-        } else {
-            hash.update(
-                path.strip_prefix(root)?
-                    .to_str()
-                    .ok_or("non-UTF8 source")?
-                    .as_bytes(),
-            );
-            hash.update([0]);
-            hash.update(metadata.len().to_le_bytes());
-            let mut file = fs::File::open(path)?;
-            let mut buffer = [0; 65536];
-            loop {
-                let count = file.read(&mut buffer)?;
-                if count == 0 {
-                    break;
-                }
-                hash.update(&buffer[..count]);
-            }
-        }
-        Ok(())
-    }
     for path in [
         "Cargo.toml",
         "package.json",
@@ -582,9 +609,10 @@ pub fn provenance() -> Result<BTreeMap<String, String>> {
         "packages",
         "containers",
     ] {
-        hash_tree(root, &root.join(path), &mut source)?;
+        hash_source_tree(root, &root.join(path), &mut source)?;
     }
     p.insert("source.sha256".into(), hex(&source.finalize()));
+    p.insert("rust.source.sha256".into(), rust_source_digest()?);
     Ok(p)
 }
 fn import(package: &Path, out: &Path, kind: Kind) -> Result<(String, Image)> {
@@ -606,18 +634,90 @@ fn import(package: &Path, out: &Path, kind: Kind) -> Result<(String, Image)> {
     immutable(&out.join(format!("images/{id}.json")), &bytes)?;
     Ok((id, image))
 }
+fn build_boot_entries_from_inventory(
+    assets: &Path,
+    out: &Path,
+    files: &BTreeMap<String, String>,
+) -> Result<Vec<Entry>> {
+    let mut dirs = BTreeSet::new();
+    dirs.insert("/".to_string());
+    let mut file_entries = Vec::new();
+    for (rel_path, expected_sha) in files {
+        if rel_path.is_empty()
+            || rel_path.starts_with('/')
+            || rel_path.contains('\\')
+            || rel_path
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return Err(format!("invalid recorded build path: {rel_path}").into());
+        }
+        let top = rel_path.split('/').next().unwrap_or("");
+        if matches!(
+            top,
+            "boot" | "_headers" | "_redirects" | ".assetsignore" | "build-provenance.json"
+        ) {
+            continue;
+        }
+        let mut prefix = String::new();
+        let parts: Vec<&str> = rel_path.split('/').collect();
+        for seg in &parts[..parts.len() - 1] {
+            prefix.push('/');
+            prefix.push_str(seg);
+            dirs.insert(prefix.clone());
+        }
+        let full = assets.join(rel_path);
+        let meta = fs::symlink_metadata(&full)?;
+        if !meta.file_type().is_file() {
+            return Err(format!("recorded boot asset is not a regular file: {rel_path}").into());
+        }
+        let bytes = read_regular(&full)?;
+        if digest(&bytes) != *expected_sha {
+            return Err(format!(
+                "recorded boot asset digest changed during packaging: {rel_path}"
+            )
+            .into());
+        }
+        #[cfg(unix)]
+        let mode: u16 = {
+            use std::os::unix::fs::PermissionsExt;
+            if (meta.permissions().mode() & 0o111) != 0 {
+                0o755
+            } else {
+                0o644
+            }
+        };
+        #[cfg(not(unix))]
+        let mode: u16 = 0o644;
+        file_entries.push(Entry {
+            path: format!("/{rel_path}"),
+            uid: 0,
+            gid: 0,
+            mode,
+            node: blob(out, &bytes)?,
+        });
+    }
+    let mut entries: Vec<Entry> = dirs.into_iter().map(|d| directory(&d)).collect();
+    entries.extend(file_entries);
+    if entries.len() > os_image::ENTRIES_MAX {
+        return Err("too many image entries".into());
+    }
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(entries)
+}
+
 pub fn boot(
     assets: &Path,
     out: &Path,
     name: &str,
     sysext: &[PathBuf],
     confext: &[PathBuf],
+    release_seq: Option<u64>,
 ) -> Result<String> {
     no_overlap(assets, out)?;
-    let mut entries = vec![directory("/")];
-    walk(assets, assets, out, &mut entries, true)?;
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
-    let p = crate::build::verify(assets)?;
+    let verified = crate::build::verify_build(assets)?;
+    let entries = build_boot_entries_from_inventory(assets, out, &verified.files)?;
+    let p = verified.inputs;
     let mut boot = image(Kind::Boot, name, "1", entries);
     boot.provenance = p.clone();
     let client_kernel_sha256 = boot
@@ -666,7 +766,7 @@ pub fn boot(
             min: SCHEMA,
             max: SCHEMA,
         },
-        release_seq: None,
+        release_seq,
         provenance: p,
     };
     let mut extensions = Vec::new();

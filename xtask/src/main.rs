@@ -25,7 +25,7 @@ cargo xtask e2e [--url URL | --dist DIR] [--filter PAT] [--jobs N] [--headless-s
 cargo xtask container --bundle BUNDLE --out STAGE_DIR [--bin BIN] [--tag TAG] [--build]\n\
 cargo xtask oci <push-snapshot|pull-snapshot|import-tar|export-tar|push-tar|sign|verify|mirror> ...\n\
 cargo xtask image --root TREE --kind initramfs|root-template|base|sysext|confext|workload --out PACKAGE [--name NAME] [--revision REV]\n\
-cargo xtask boot --assets DIST --out BUNDLE [--name NAME] [--sysext PACKAGE] [--confext PACKAGE]\n\
+cargo xtask boot --assets DIST --out BUNDLE [--name NAME] [--release-seq N] [--sysext PACKAGE] [--confext PACKAGE]\n\
 cargo xtask verify --bundle BUNDLE --trust PUBLIC_TRUST_JSON\n\
 cargo xtask verify --bundle BUNDLE --unsigned-development\n\
 cargo xtask sign --bundle BUNDLE --key-file PRIVATE_SEED_FILE\n\
@@ -82,7 +82,14 @@ fn run() -> Result<()> {
     }
     let allowed: &[&str] = match command.as_str() {
         "image" => &["--root", "--kind", "--out", "--name", "--revision"],
-        "boot" => &["--assets", "--out", "--name", "--sysext", "--confext"],
+        "boot" => &[
+            "--assets",
+            "--out",
+            "--name",
+            "--release-seq",
+            "--sysext",
+            "--confext",
+        ],
         "verify" => &["--bundle", "--trust", "--unsigned-development"],
         "sign" => &["--bundle", "--key-file"],
         _ => return Err(format!("unknown command {command}\n{HELP}").into()),
@@ -126,12 +133,24 @@ fn run() -> Result<()> {
                     .map(PathBuf::from)
                     .collect::<Vec<_>>()
             };
+            let release_seq = get("--release-seq")
+                .map(|raw| -> Result<u64> {
+                    let seq: u64 = raw
+                        .parse()
+                        .map_err(|_| format!("invalid --release-seq value: {raw}"))?;
+                    if seq > 9_007_199_254_740_991 {
+                        return Err(format!("--release-seq out of JS safe integer range: {seq}").into());
+                    }
+                    Ok(seq)
+                })
+                .transpose()?;
             let id = package::boot(
                 Path::new(required("--assets")?),
                 Path::new(required("--out")?),
                 get("--name").unwrap_or("local"),
                 &paths("--sysext"),
                 &paths("--confext"),
+                release_seq,
             )?;
             println!("{id}");
         }

@@ -1778,18 +1778,18 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
       return bootPromise;
     },
     async rebootSystem(openBootMenu = false) {
+      if (!port) {
+        throw new Error('Kernel connection is unavailable for ordered reboot.');
+      }
+      const res = await port.request('system_power_action', {
+        action: 'reboot',
+        bootMenu: Boolean(openBootMenu),
+      });
+      if (!res?.ok || res?.clean === false) {
+        throw new Error(res?.detail || 'Ordered reboot did not complete cleanly.');
+      }
       if (openBootMenu) {
         try { sessionStorage.setItem('os-open-boot-menu', '1'); } catch {}
-      }
-      try {
-        if (port) {
-          await port.request('system_power_action', {
-            action: 'reboot',
-            bootMenu: Boolean(openBootMenu),
-          });
-        }
-      } catch (err) {
-        console.warn('ordered reboot fallback to clean reload:', err);
       }
       window.location.reload();
     },
