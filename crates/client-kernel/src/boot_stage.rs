@@ -1876,7 +1876,11 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             .await;
     }
 
-    async fn mount_stage2_usr_and_tmp(&self, now: Timespec) -> vfs::Result<()> {
+    async fn mount_stage2_usr_and_tmp(
+        &self,
+        now: Timespec,
+        allow_mkdir: bool,
+    ) -> vfs::Result<()> {
         let sys_ns = self.vfs.system_namespace();
         let mut root_cred = Cred::root();
         root_cred.umask = 0;
@@ -1888,7 +1892,14 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             ("/sysroot/usr", 0o755),
             ("/sysroot/tmp", 0o1777),
         ] {
-            ensure_dir_on_vfs(&self.vfs, sub, mode).await?;
+            if allow_mkdir {
+                ensure_dir_on_vfs(&self.vfs, sub, mode).await?;
+            } else {
+                let st = self.vfs.statat(1, StartAnchor::Root, sub, false).await?;
+                if st.kind() != S_IFDIR {
+                    return Err(Errno::ENOTDIR);
+                }
+            }
         }
 
         let stage2_usr_entries =
@@ -1997,7 +2008,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
                 None,
             )
             .await?;
-        self.mount_stage2_usr_and_tmp(now).await?;
+        self.mount_stage2_usr_and_tmp(now, true).await?;
         if let Err(detail) = resolve_default_account_at_prefix(
             &self.vfs,
             "/sysroot",
@@ -2235,7 +2246,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             }
         }
 
-        self.mount_stage2_usr_and_tmp(now).await?;
+        self.mount_stage2_usr_and_tmp(now, false).await?;
         if let Err(detail) = resolve_default_account_at_prefix(
             &self.vfs,
             "/sysroot",
@@ -2378,32 +2389,44 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             .await?;
 
         // Discover & mount RW `@home` subvolume if present on the mounted volume (Codex #32).
+        // On unmodified `ForkOnBusy` forks, validate `/sysroot/home` without mutating the fork.
         let mut home_cowfs: Option<Rc<dyn Filesystem>> = None;
         if opened.fs.has_subvol("@home") {
-            ensure_dir_on_vfs(&self.vfs, "/sysroot/home", 0o755).await?;
-            let home_view = opened.fs.open_subvol_view("@home")?;
-            let home_backing = Rc::new(
-                MountBacking::new(Rc::clone(&home_view), FsType::Cowfs).with_volume_device(
-                    Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(&opened.fs))),
-                ),
-            );
-            self.vfs
-                .mount_on_namespace(
-                    &sys_ns,
-                    &root_cred,
-                    home_backing,
-                    None,
-                    &format!("cowfs:{}:@home", info.volume_uuid),
-                    "/sysroot/home",
-                    MountFlags::default(),
-                    0,
-                    None,
-                )
-                .await?;
-            home_cowfs = Some(home_view);
+            let can_mount_home = if info.ephemeral_if_unmodified {
+                self.vfs
+                    .statat(1, StartAnchor::Root, "/sysroot/home", false)
+                    .await
+                    .is_ok_and(|st| st.kind() == S_IFDIR)
+            } else {
+                ensure_dir_on_vfs(&self.vfs, "/sysroot/home", 0o755).await?;
+                true
+            };
+            if can_mount_home {
+                let home_view = opened.fs.open_subvol_view("@home")?;
+                let home_backing = Rc::new(
+                    MountBacking::new(Rc::clone(&home_view), FsType::Cowfs).with_volume_device(
+                        Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(&opened.fs))),
+                    ),
+                );
+                self.vfs
+                    .mount_on_namespace(
+                        &sys_ns,
+                        &root_cred,
+                        home_backing,
+                        None,
+                        &format!("cowfs:{}:@home", info.volume_uuid),
+                        "/sysroot/home",
+                        MountFlags::default(),
+                        0,
+                        None,
+                    )
+                    .await?;
+                home_cowfs = Some(home_view);
+            }
         }
 
-        self.mount_stage2_usr_and_tmp(now).await?;
+        self.mount_stage2_usr_and_tmp(now, !info.ephemeral_if_unmodified)
+            .await?;
         crate::linux_boot::prepare_linux_boot_at_prefix(
             &self.vfs,
             &self.dm_reg,

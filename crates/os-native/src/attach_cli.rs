@@ -288,25 +288,33 @@ pub async fn send_control_request(
     req: ControlRequest,
 ) -> Result<ControlReply, String> {
     let sock_path = state_dir.join("host-ctl.sock");
-    if sock_path.exists()
-        && let Ok(stream) = UnixStream::connect(&sock_path).await
-    {
-        let (r, mut w) = tokio::io::split(stream);
-        let mut line = serde_json::to_string(&req).map_err(|e| e.to_string())?;
-        line.push('\n');
-        w.write_all(line.as_bytes())
-            .await
-            .map_err(|e| format!("write host-ctl.sock: {e}"))?;
-        w.flush().await.map_err(|e| e.to_string())?;
-        let mut reader = BufReader::new(r);
-        let Some(resp) = read_bounded_line(&mut reader, 1024 * 1024)
-            .await
-            .map_err(|e| format!("read host-ctl.sock: {e}"))?
-        else {
-            return Err("host-ctl.sock closed without reply".into());
-        };
-        return serde_json::from_str::<ControlReply>(resp.trim())
-            .map_err(|e| format!("parse control reply: {e}"));
+    match UnixStream::connect(&sock_path).await {
+        Ok(stream) => {
+            let (r, mut w) = tokio::io::split(stream);
+            let mut line = serde_json::to_string(&req).map_err(|e| e.to_string())?;
+            line.push('\n');
+            w.write_all(line.as_bytes())
+                .await
+                .map_err(|e| format!("write host-ctl.sock: {e}"))?;
+            w.flush().await.map_err(|e| e.to_string())?;
+            let mut reader = BufReader::new(r);
+            let Some(resp) = read_bounded_line(&mut reader, 1024 * 1024)
+                .await
+                .map_err(|e| format!("read host-ctl.sock: {e}"))?
+            else {
+                return Err("host-ctl.sock closed without reply".into());
+            };
+            return serde_json::from_str::<ControlReply>(resp.trim())
+                .map_err(|e| format!("parse control reply: {e}"));
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) => {}
+        Err(e) => {
+            return Err(format!("connect {}: {e}", sock_path.display()));
+        }
     }
 
     // Offline fallback for token operations when daemon is not running.

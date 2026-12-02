@@ -1982,6 +1982,12 @@ impl KernelActor {
         if self.closed {
             return Ok(true);
         }
+        // Drain active dm-crypt mappings in reverse order before closing backing CowFs volumes.
+        let dm_reg = Arc::clone(self.dev_fs.backend().dm_reg());
+        let root_cred = Cred::root();
+        for dev in dm_reg.list_devices().into_iter().rev() {
+            let _ = dm_reg.remove_mapping(&root_cred, &dev.name).await;
+        }
         close_mounts(&self.cowfs_mounts, async |fs| fs.close_clean().await)
             .await
             .map_err(|e| format!("cowfs close_clean: {e:?}"))?;
@@ -3081,9 +3087,40 @@ impl KernelActor {
                 let res = self.prepare_exec(pid, &file, argv, env, search).await;
                 let _ = reply.send(res);
             }
-            KernelCmd::PrepareSpawn { req, reply } => {
-                let res = self.prepare_spawn(*req).await;
-                let _ = reply.send(res);
+            KernelCmd::PrepareSpawn {
+                req,
+                deadline,
+                cancel,
+                reply,
+            } => {
+                let is_aborted = |reply: &tokio::sync::oneshot::Sender<Result<crate::kernel_rpc::PreparedSpawn, Errno>>| {
+                    reply.is_closed()
+                        || cancel
+                            .as_ref()
+                            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+                        || deadline.is_some_and(|d| std::time::Instant::now() >= d)
+                };
+                if is_aborted(&reply) {
+                    let _ = reply.send(Err(Errno::ETIMEDOUT));
+                } else {
+                    let host_owned = req.host_owned;
+                    match self.prepare_spawn(*req).await {
+                        Ok(prepared) => {
+                            let child_pid = prepared.0;
+                            if is_aborted(&reply) {
+                                drop(prepared);
+                                self.dispose_cancelled_spawn(child_pid, host_owned).await;
+                                let _ = reply.send(Err(Errno::ETIMEDOUT));
+                            } else if let Err(Ok(returned)) = reply.send(Ok(prepared)) {
+                                drop(returned);
+                                self.dispose_cancelled_spawn(child_pid, host_owned).await;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = reply.send(Err(e));
+                        }
+                    }
+                }
             }
             KernelCmd::ProcessExited {
                 pid,
@@ -3772,6 +3809,16 @@ impl KernelActor {
         }
         self.wake.notify();
         Ok((child_pid, ctrl, child_fds, loaded))
+    }
+
+    async fn dispose_cancelled_spawn(&mut self, pid: u32, host_owned: bool) {
+        self.handle_process_exit(pid, 137, Some(abi::SIGKILL)).await;
+        if host_owned {
+            let _ = self
+                .proc_table
+                .borrow_mut()
+                .reap_init_child(HOST_LABEL, &Identity::root(), pid);
+        }
     }
 
     async fn handle_process_exit(&mut self, pid: u32, code: i32, signal: Option<u8>) {

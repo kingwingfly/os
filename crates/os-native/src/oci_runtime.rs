@@ -2253,6 +2253,8 @@ impl OciContainerHandle {
                 host_owned: true,
                 host_uid: spec.uid,
             }),
+            deadline: None,
+            cancel: None,
             reply,
         });
 

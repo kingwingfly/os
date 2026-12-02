@@ -110,6 +110,7 @@ pub struct SandboxRemoteAuth {
     pub base_url: String,
     pub storage_token: String,
     pub instance_id: String,
+    pub attempt_deadline: Option<Instant>,
 }
 
 /// Complete specification for running a single sandboxed task attempt on `os-native`.
@@ -180,6 +181,7 @@ async fn ensure_image_cached(
     pack_store: &Rc<NativePackStore>,
     image_ref: &str,
     remote_auth: Option<&SandboxRemoteAuth>,
+    cancel_flag: &Arc<AtomicBool>,
     clock: Rc<dyn Fn() -> Timespec>,
 ) -> Result<(VolumeId, String), Errno> {
     match parse_sandbox_ref(image_ref)? {
@@ -191,11 +193,12 @@ async fn ensure_image_cached(
         SandboxRef::RemoteSnapshot { .. } => Err(Errno::EINVAL),
         SandboxRef::Oci { repo, reference } => {
             let auth = remote_auth.ok_or(Errno::EACCES)?;
-            let transport = Rc::new(NativeOciTransport::new(
-                &auth.base_url,
-                &auth.storage_token,
-                &auth.instance_id,
-            ));
+            let mut transport =
+                NativeOciTransport::new(&auth.base_url, &auth.storage_token, &auth.instance_id);
+            if let Some(deadline) = auth.attempt_deadline {
+                transport = transport.with_attempt_guard(Arc::clone(cancel_flag), deadline);
+            }
+            let transport = Rc::new(transport);
             let client = OciClient::new(&auth.base_url, transport);
             let (digest, _mt, raw_manifest) = client.get_manifest(&repo, &reference).await?;
             let hex = parse_sha256_digest(&digest).ok_or(Errno::EIO)?;
@@ -280,16 +283,18 @@ async fn open_input_backing(
     head_store: &Rc<NativeSqliteHeadStore>,
     pack_store: &Rc<NativePackStore>,
     remote_auth: Option<&SandboxRemoteAuth>,
+    cancel_flag: &Arc<AtomicBool>,
     clock: Rc<dyn Fn() -> Timespec>,
 ) -> Result<Rc<MountBacking>, Errno> {
     match parse_sandbox_ref(raw_ref)? {
         SandboxRef::Oci { repo, reference } => {
             let auth = remote_auth.ok_or(Errno::EACCES)?;
-            let transport = Rc::new(NativeOciTransport::new(
-                &auth.base_url,
-                &auth.storage_token,
-                &auth.instance_id,
-            ));
+            let mut transport =
+                NativeOciTransport::new(&auth.base_url, &auth.storage_token, &auth.instance_id);
+            if let Some(deadline) = auth.attempt_deadline {
+                transport = transport.with_attempt_guard(Arc::clone(cancel_flag), deadline);
+            }
+            let transport = Rc::new(transport);
             let client = OciClient::new(&auth.base_url, transport);
             let fs = Rc::new(
                 open_oci_snapshot_cowfs(
@@ -307,8 +312,11 @@ async fn open_input_backing(
         }
         SandboxRef::RemoteSnapshot { volume, snapshot } => {
             let auth = remote_auth.ok_or(Errno::EACCES)?;
-            let transport =
+            let mut transport =
                 NativeVolumeTransport::new(&auth.base_url, &auth.storage_token, &auth.instance_id);
+            if let Some(deadline) = auth.attempt_deadline {
+                transport = transport.with_attempt_guard(Arc::clone(cancel_flag), deadline);
+            }
             let vid = VolumeId(volume);
             let store = Rc::new(RemoteVolumeStore::new(vid.clone(), transport));
             let fs = Rc::new(
@@ -706,6 +714,7 @@ async fn boot_sandbox_actor(
         &pack_store,
         &spec.image_ref,
         spec.remote_auth.as_ref(),
+        &spec.cancel_flag,
         Rc::clone(&clock),
     )
     .await?;
@@ -1107,6 +1116,7 @@ async fn boot_sandbox_actor(
                     &head_store,
                     &pack_store,
                     spec.remote_auth.as_ref(),
+                    &spec.cancel_flag,
                     Rc::clone(&clock),
                 )
                 .await?
@@ -1193,6 +1203,7 @@ async fn boot_sandbox_actor(
                     &head_store,
                     &pack_store,
                     spec.remote_auth.as_ref(),
+                    &spec.cancel_flag,
                     Rc::clone(&clock),
                 )
                 .await?;
@@ -1215,6 +1226,7 @@ async fn boot_sandbox_actor(
                     &head_store,
                     &pack_store,
                     spec.remote_auth.as_ref(),
+                    &spec.cancel_flag,
                     Rc::clone(&clock),
                 )
                 .await?;

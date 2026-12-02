@@ -4362,3 +4362,193 @@ fn crash_after_unflushed_lookup_advances_generation_to_reject_stale_handle() {
     .unwrap();
     assert_eq!(kept_meta.mode, kept_entry.metadata.mode);
 }
+
+#[test]
+fn setid_bits_are_durably_cleared_before_write_truncate_or_open_trunc_mutates_content() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new("setid-before-mutate");
+    let root = tmp.path().join("root");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&root).unwrap();
+
+    let owner = cred(1000, 1000, vec![1000], 0o022);
+    let mut engine = open_engine(&root, &state, true, true);
+    let att = attach(&mut engine, "c-setid", &owner, true, true);
+
+    let (entry, open_ref): (Entry, OpenRef) = call(
+        &mut engine,
+        &att.session,
+        &owner,
+        Call::Create {
+            ticket: ticket(),
+            dir: att.root.clone(),
+            name: "suid-bin".into(),
+            mode: 0o755,
+            options: opts_create_w_excl(),
+        },
+    )
+    .unwrap();
+    let _: abi::fs::Written = call(
+        &mut engine,
+        &att.session,
+        &owner,
+        Call::WriteAt {
+            open: open_ref.clone(),
+            data: abi::Bytes(b"ORIGINAL-CONTENT".to_vec()),
+            at: WriteAt::Offset(0),
+        },
+    )
+    .unwrap();
+    let meta_suid: Metadata = call(
+        &mut engine,
+        &att.session,
+        &owner,
+        Call::Setattr {
+            handle: entry.handle.clone(),
+            attr: SetAttr {
+                mode: Some(0o4755),
+                ..Default::default()
+            },
+        },
+    )
+    .unwrap();
+    assert_eq!(meta_suid.mode & 0o7777, 0o4755);
+
+    // Make the metadata store `folders/` directory read-only so `store.flush()` fails (non-root host test).
+    let state_parent = state.join("folders");
+    assert!(state_parent.is_dir());
+    // Skip the permission-denied fault-injection half ONLY if running as real host root (uid 0).
+    let is_host_root = unsafe { libc::geteuid() } == 0;
+    if !is_host_root {
+        fs::set_permissions(&state_parent, fs::Permissions::from_mode(0o500)).unwrap();
+
+        // WriteAt MUST fail without altering host content!
+        assert!(
+            call::<abi::fs::Written>(
+                &mut engine,
+                &att.session,
+                &owner,
+                Call::WriteAt {
+                    open: open_ref.clone(),
+                    data: abi::Bytes(b"TAMPERED".to_vec()),
+                    at: WriteAt::Offset(0),
+                },
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(root.join("suid-bin")).unwrap(), b"ORIGINAL-CONTENT");
+
+        // SetLen (ftruncate) MUST fail without truncating host content!
+        assert!(
+            call_unit(
+                &mut engine,
+                &att.session,
+                &owner,
+                Call::SetLen {
+                    open: open_ref.clone(),
+                    size: 0,
+                },
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(root.join("suid-bin")).unwrap(), b"ORIGINAL-CONTENT");
+
+        // SetAttr(size) MUST fail without truncating host content!
+        assert!(
+            call::<Metadata>(
+                &mut engine,
+                &att.session,
+                &owner,
+                Call::Setattr {
+                    handle: entry.handle.clone(),
+                    attr: SetAttr {
+                        size: Some(0),
+                        ..Default::default()
+                    },
+                },
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(root.join("suid-bin")).unwrap(), b"ORIGINAL-CONTENT");
+
+        // Open(O_TRUNC) MUST fail without truncating host content!
+        assert!(
+            call::<OpenRef>(
+                &mut engine,
+                &att.session,
+                &owner,
+                Call::Open {
+                    ticket: ticket(),
+                    handle: entry.handle.clone(),
+                    options: *OpenOptions::new().write(true).truncate(true),
+                },
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(root.join("suid-bin")).unwrap(), b"ORIGINAL-CONTENT");
+
+        // Create(O_TRUNC on existing file) MUST fail without truncating host content!
+        assert!(
+            call::<(Entry, OpenRef)>(
+                &mut engine,
+                &att.session,
+                &owner,
+                Call::Create {
+                    ticket: ticket(),
+                    dir: att.root.clone(),
+                    name: "suid-bin".into(),
+                    mode: 0o644,
+                    options: *OpenOptions::new().write(true).create(true).truncate(true),
+                },
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(root.join("suid-bin")).unwrap(), b"ORIGINAL-CONTENT");
+
+        // Virtual setuid bit MUST remain rolled back in memory (matching persisted metadata).
+        let still_suid: Metadata = call(
+            &mut engine,
+            &att.session,
+            &owner,
+            Call::Metadata {
+                handle: entry.handle.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(still_suid.mode & 0o7777, 0o4755);
+
+        fs::set_permissions(&state_parent, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    // Once metadata flush succeeds, WriteAt durably clears SUID and updates host content.
+    let _: abi::fs::Written = call(
+        &mut engine,
+        &att.session,
+        &owner,
+        Call::WriteAt {
+            open: open_ref.clone(),
+            data: abi::Bytes(b"MODIFIED".to_vec()),
+            at: WriteAt::Offset(0),
+        },
+    )
+    .unwrap();
+    let cleared: Metadata = call(
+        &mut engine,
+        &att.session,
+        &owner,
+        Call::Metadata {
+            handle: entry.handle.clone(),
+        },
+    )
+    .unwrap();
+    assert_eq!(cleared.mode & 0o7777, 0o0755);
+    assert!(fs::read(root.join("suid-bin")).unwrap().starts_with(b"MODIFIED"));
+    call_unit(
+        &mut engine,
+        &att.session,
+        &owner,
+        Call::Release { open: open_ref },
+    )
+    .unwrap();
+}

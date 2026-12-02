@@ -1208,6 +1208,7 @@ impl HelperEngine {
                 return Err(Errno::ESTALE);
             }
             sys::clear_nonblock(wfd.as_fd())?;
+            self.clear_privs_durably_before_mutation(res.ino, identity)?;
             sys::ftruncate_fd(wfd.as_fd(), size)?;
             inode::remove_privs(identity, &mut meta);
         }
@@ -1379,24 +1380,24 @@ impl HelperEngine {
                     }
                     inode::may_open(identity, &existing_meta, mask)?;
                     self.verify_dir_confined(&dir_res)?;
-                    let fd = match self.open_existing_host_file(
+                    let (fd, trunc_wfd) = match self.open_existing_host_file(
                         &existing_rel,
                         access,
                         options.is_truncate(),
                         &existing_stx,
                         &existing_key,
                     ) {
-                        Ok(fd) => fd,
+                        Ok(pair) => pair,
                         Err(Errno::ENOENT) if !options.is_create_new() && attempt < 7 => continue,
                         Err(e) => return Err(e),
                     };
                     if options.is_truncate() {
-                        if let Some(rec) = self.store.get_mut(existing_ino) {
-                            inode::remove_privs(identity, &mut rec.node);
-                            rec.meta_ctime = Some(sys::now_timespec());
-                        }
-                        self.store.flush()?;
+                        // Durably clear virtual set-ID bits BEFORE truncating host content (`BOOT-R2-P1-19`).
+                        self.clear_privs_durably_before_mutation(existing_ino, identity)?;
+                        let target_fd = trunc_wfd.as_ref().unwrap_or(&fd);
+                        sys::ftruncate_fd(target_fd.as_fd(), 0)?;
                     }
+                    drop(trunc_wfd);
                     let live_stx = sys::statx_fd(fd.as_fd())?;
                     let entry = self.entry_for(existing_ino, &live_stx);
                     let open = self.register_open(
@@ -1986,7 +1987,7 @@ impl HelperEngine {
         } else if res.stat.kind == HostKind::Dir {
             sys::upgrade_dir_fd(res.fd.as_fd())?
         } else {
-            let fd = if !res.relpath.is_empty() {
+            let (fd, trunc_wfd) = if !res.relpath.is_empty() {
                 self.open_existing_host_file(
                     &res.relpath,
                     access,
@@ -2013,25 +2014,23 @@ impl HelperEngine {
                     return Err(Errno::ESTALE);
                 }
                 sys::clear_nonblock(fd.as_fd())?;
-                if options.is_truncate() {
-                    if access.writes() {
-                        sys::ftruncate_fd(fd.as_fd(), 0)?;
-                    } else {
-                        let wfd =
-                            sys::open_proc_fd(res.fd.as_fd(), libc::O_WRONLY | libc::O_NONBLOCK)?;
-                        sys::clear_nonblock(wfd.as_fd())?;
-                        sys::ftruncate_fd(wfd.as_fd(), 0)?;
-                    }
-                }
-                fd
+                let trunc_wfd = if options.is_truncate() && !access.writes() {
+                    let wfd =
+                        sys::open_proc_fd(res.fd.as_fd(), libc::O_WRONLY | libc::O_NONBLOCK)?;
+                    sys::clear_nonblock(wfd.as_fd())?;
+                    Some(wfd)
+                } else {
+                    None
+                };
+                (fd, trunc_wfd)
             };
             if options.is_truncate() {
-                if let Some(rec) = self.store.get_mut(res.ino) {
-                    inode::remove_privs(identity, &mut rec.node);
-                    rec.meta_ctime = Some(sys::now_timespec());
-                }
-                self.store.flush()?;
+                // Durably clear virtual set-ID bits BEFORE truncating host content (`BOOT-R2-P1-19`).
+                self.clear_privs_durably_before_mutation(res.ino, identity)?;
+                let target_fd = trunc_wfd.as_ref().unwrap_or(&fd);
+                sys::ftruncate_fd(target_fd.as_fd(), 0)?;
             }
+            drop(trunc_wfd);
             fd
         };
 
@@ -2060,10 +2059,10 @@ impl HelperEngine {
         &self,
         rel: &str,
         access: Access,
-        truncate: bool,
+        prepare_truncate: bool,
         expected: &HostStat,
         expected_key: &HostInodeKey,
-    ) -> Result<OwnedFd, Errno> {
+    ) -> Result<(OwnedFd, Option<OwnedFd>), Errno> {
         sys::verify_fd_inside_root(self.root_fd.as_fd(), self.root_fd.as_fd())?;
         let flags = open_access_flags(access)? | libc::O_NOFOLLOW | libc::O_NONBLOCK;
         let fd = match sys::open_beneath(self.root_fd.as_fd(), rel, flags, 0) {
@@ -2102,34 +2101,32 @@ impl HelperEngine {
             return Err(Errno::ESTALE);
         }
         sys::clear_nonblock(fd.as_fd())?;
-        if truncate {
-            if access.writes() {
-                sys::ftruncate_fd(fd.as_fd(), 0)?;
-            } else {
-                let wfd = sys::open_beneath(
-                    self.root_fd.as_fd(),
-                    rel,
-                    libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-                    0,
-                )?;
-                let wstx = sys::statx_fd(wfd.as_fd())?;
-                if wstx.kind != HostKind::File {
-                    return Err(Errno::ESTALE);
-                }
-                let wgen = sys::capture_gen_from_fd(wfd.as_fd(), &wstx)?;
-                if wstx.ino != expected.ino
-                    || wstx.dev != expected.dev
-                    || wstx.mnt_id != expected.mnt_id
-                    || wstx.subvol != expected.subvol
-                    || wgen != expected_key.host_gen
-                {
-                    return Err(Errno::ESTALE);
-                }
-                sys::clear_nonblock(wfd.as_fd())?;
-                sys::ftruncate_fd(wfd.as_fd(), 0)?;
+        let trunc_wfd = if prepare_truncate && !access.writes() {
+            let wfd = sys::open_beneath(
+                self.root_fd.as_fd(),
+                rel,
+                libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+                0,
+            )?;
+            let wstx = sys::statx_fd(wfd.as_fd())?;
+            if wstx.kind != HostKind::File {
+                return Err(Errno::ESTALE);
             }
-        }
-        Ok(fd)
+            let wgen = sys::capture_gen_from_fd(wfd.as_fd(), &wstx)?;
+            if wstx.ino != expected.ino
+                || wstx.dev != expected.dev
+                || wstx.mnt_id != expected.mnt_id
+                || wstx.subvol != expected.subvol
+                || wgen != expected_key.host_gen
+            {
+                return Err(Errno::ESTALE);
+            }
+            sys::clear_nonblock(wfd.as_fd())?;
+            Some(wfd)
+        } else {
+            None
+        };
+        Ok((fd, trunc_wfd))
     }
 
     fn record_open_ticket(&mut self, session_id: &str, ticket: &str, state: OpenTicketState) {
@@ -2245,6 +2242,36 @@ impl HelperEngine {
         Ok(buf)
     }
 
+    /// Durably clear applicable virtual set-ID privilege bits BEFORE permitting host content
+    /// mutation so a crash or metadata-flush failure can NEVER persist modified content paired
+    /// with stale set-ID bits (`BOOT-R2-P1-19`).
+    fn clear_privs_durably_before_mutation(
+        &mut self,
+        ino: u64,
+        identity: &Identity,
+    ) -> Result<(), Errno> {
+        let Some(prev) = self.store.get(ino).map(|r| (r.node.clone(), r.meta_ctime)) else {
+            return Ok(());
+        };
+        let mut next = prev.0.clone();
+        inode::remove_privs(identity, &mut next);
+        if next.mode == prev.0.mode {
+            return Ok(());
+        }
+        if let Some(rec) = self.store.get_mut(ino) {
+            rec.node = next;
+            rec.meta_ctime = Some(sys::now_timespec());
+        }
+        if let Err(e) = self.store.flush() {
+            if let Some(rec) = self.store.get_mut(ino) {
+                rec.node = prev.0;
+                rec.meta_ctime = prev.1;
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
     fn do_write_at(
         &mut self,
         session_id: &str,
@@ -2257,7 +2284,7 @@ impl HelperEngine {
         if !grant.write {
             return Err(Errno::EROFS);
         }
-        let (ino, access, kind, raw_ok) = {
+        let ino = {
             let handle = self.check_open(session_id, open)?;
             if !handle.access.writes() {
                 return Err(Errno::EBADF);
@@ -2270,9 +2297,11 @@ impl HelperEngine {
             if data.len() as u64 > DATA_MAX {
                 return Err(Errno::EINVAL);
             }
-            (handle.node_id.ino, handle.access, handle.kind, true)
+            handle.node_id.ino
         };
-        let _ = (access, kind, raw_ok);
+
+        // Durably clear virtual set-ID bits BEFORE writing host content (`BOOT-R2-P1-19`).
+        self.clear_privs_durably_before_mutation(ino, identity)?;
 
         let (offset, written) = {
             let fd = self.sessions[session_id].opens[&open.id].fd.as_fd();
@@ -2285,14 +2314,6 @@ impl HelperEngine {
             }
         };
 
-        if let Some(rec) = self.store.get_mut(ino) {
-            let prev_mode = rec.node.mode;
-            inode::remove_privs(identity, &mut rec.node);
-            if rec.node.mode != prev_mode {
-                rec.meta_ctime = Some(sys::now_timespec());
-                self.store.flush()?;
-            }
-        }
         Ok(Written {
             offset,
             len: written,
@@ -2321,17 +2342,14 @@ impl HelperEngine {
             if size > FILE_MAX {
                 return Err(Errno::EFBIG);
             }
-            sys::ftruncate_fd(handle.fd.as_fd(), size)?;
             handle.node_id.ino
         };
-        if let Some(rec) = self.store.get_mut(ino) {
-            let prev_mode = rec.node.mode;
-            inode::remove_privs(identity, &mut rec.node);
-            if rec.node.mode != prev_mode {
-                rec.meta_ctime = Some(sys::now_timespec());
-                self.store.flush()?;
-            }
-        }
+
+        // Durably clear virtual set-ID bits BEFORE truncating host content (`BOOT-R2-P1-19`).
+        self.clear_privs_durably_before_mutation(ino, identity)?;
+
+        let fd = self.sessions[session_id].opens[&open.id].fd.as_fd();
+        sys::ftruncate_fd(fd, size)?;
         Ok(())
     }
 

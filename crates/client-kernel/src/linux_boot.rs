@@ -493,6 +493,63 @@ fn validate_kernel(raw: &[u8]) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
 }
 
 /// Publish the resolved [`ActiveBootEntry`] to `/run/os/boot-entry.json`, update `/proc/cmdline`,
+/// and auto-unlock any non-`noauto` keyfile-backed `/etc/crypttab` entries on `prefix`, returning
+/// both the active boot entry and the ordered list of mapper names created during this attempt
+/// (so callers such as `Stage1BootAttempt` can unwind them in reverse order on pre-commit failure).
+#[allow(clippy::too_many_arguments)]
+pub async fn publish_active_boot_entry_tracked(
+    vfs: &Vfs,
+    dm_reg: &DmCryptRegistry,
+    prefix: &str,
+    entry: &BlsEntry,
+    cmdline: &str,
+    oneshot_used: bool,
+    fallback_version: &str,
+    kernel: abi::boot::WasmKernelDescriptor,
+) -> Result<(ActiveBootEntry, Vec<String>), Error> {
+    let (warnings, unlocked_mappers) = unlock_crypttab_at_prefix(vfs, dm_reg, prefix).await?;
+    let publish_res: Result<ActiveBootEntry, Error> = async {
+        if !warnings.is_empty() {
+            ensure_dir(vfs, "/run/crypttab", 0o755).await?;
+            write_file(
+                vfs,
+                "/run/crypttab/warnings",
+                warnings.join("\n").as_bytes(),
+                0o644,
+            )
+            .await?;
+        }
+        let active = ActiveBootEntry {
+            entry_id: entry.id.clone(),
+            title: entry.title.clone(),
+            version: entry
+                .version
+                .clone()
+                .unwrap_or_else(|| fallback_version.to_string()),
+            linux: entry.kernel_path(),
+            initrd: entry.initrd.clone(),
+            cmdline: cmdline.to_string(),
+            oneshot_used,
+            fallback_used: false,
+            kernel: Some(kernel),
+        };
+        ensure_dir(vfs, "/run/os", 0o755).await?;
+        let bytes = serde_json::to_vec_pretty(&active).map_err(|_| Errno::EIO)?;
+        write_file(vfs, ACTIVE_BOOT_ENTRY_PATH, &bytes, 0o444).await?;
+        vfs.set_cmdline(cmdline.to_string());
+        Ok(active)
+    }
+    .await;
+    match publish_res {
+        Ok(active) => Ok((active, unlocked_mappers)),
+        Err(err) => {
+            unwind_dm_mappers(dm_reg, &unlocked_mappers).await;
+            Err(err)
+        }
+    }
+}
+
+/// Publish the resolved [`ActiveBootEntry`] to `/run/os/boot-entry.json`, update `/proc/cmdline`,
 /// and auto-unlock any non-`noauto` keyfile-backed `/etc/crypttab` entries on `prefix`.
 #[allow(clippy::too_many_arguments)]
 pub async fn publish_active_boot_entry(
@@ -505,36 +562,18 @@ pub async fn publish_active_boot_entry(
     fallback_version: &str,
     kernel: abi::boot::WasmKernelDescriptor,
 ) -> Result<ActiveBootEntry, Error> {
-    let warnings = unlock_crypttab_at_prefix(vfs, dm_reg, prefix).await?;
-    if !warnings.is_empty() {
-        ensure_dir(vfs, "/run/crypttab", 0o755).await?;
-        write_file(
-            vfs,
-            "/run/crypttab/warnings",
-            warnings.join("\n").as_bytes(),
-            0o644,
-        )
-        .await?;
-    }
-    let active = ActiveBootEntry {
-        entry_id: entry.id.clone(),
-        title: entry.title.clone(),
-        version: entry
-            .version
-            .clone()
-            .unwrap_or_else(|| fallback_version.to_string()),
-        linux: entry.kernel_path(),
-        initrd: entry.initrd.clone(),
-        cmdline: cmdline.to_string(),
+    publish_active_boot_entry_tracked(
+        vfs,
+        dm_reg,
+        prefix,
+        entry,
+        cmdline,
         oneshot_used,
-        fallback_used: false,
-        kernel: Some(kernel),
-    };
-    ensure_dir(vfs, "/run/os", 0o755).await?;
-    let bytes = serde_json::to_vec_pretty(&active).map_err(|_| Errno::EIO)?;
-    write_file(vfs, ACTIVE_BOOT_ENTRY_PATH, &bytes, 0o444).await?;
-    vfs.set_cmdline(cmdline.to_string());
-    Ok(active)
+        fallback_version,
+        kernel,
+    )
+    .await
+    .map(|(active, _)| active)
 }
 
 // ============================================================================
@@ -718,10 +757,33 @@ pub async fn open_or_create_esp<H: HeadStore + 'static, P: PackStore + 'static>(
         other => other,
     };
     let fs = Rc::new(match result {
-        Err(Errno::EBUSY) if !newly_created => open(CowFsOpenMode::ReadOnly).await?,
+        Err(Errno::EBUSY) => {
+            let ro_fs = open(CowFsOpenMode::ReadOnly).await?;
+            // Never expose a formatted-but-unseeded epoch-0 ESP to a concurrent reader while
+            // the exclusive writer has not yet atomically published the initial boot entries.
+            let head = ro_fs.current_head();
+            if head.epoch == 0 && !head.modified {
+                let _ = ro_fs.abort_close().await;
+                return Err(Errno::EBUSY);
+            }
+            newly_created = false;
+            ro_fs
+        }
         other => other?,
     });
-    if newly_created {
+    // Any newly formatted ESP starts at `epoch == 0 && !modified`. If an earlier creator raced or
+    // failed before `commit_tx_group()`, the next exclusive writer safely resumes seeding and
+    // publishes all initial files in a single atomic CowTree commit (`epoch: 0 -> 1`).
+    // Any already-initialized or deliberately edited ESP has `epoch >= 1` and is never overwritten.
+    let needs_seed = {
+        let head = fs.current_head();
+        head.epoch == 0 && !head.modified
+    };
+    if needs_seed {
+        if fs.is_read_only() {
+            let _ = fs.abort_close().await;
+            return Err(Errno::EBUSY);
+        }
         let seed = async {
             for (name, descriptor) in [
                 ("vmlinuz-os-wasm", default_kernel_descriptor(version)),
@@ -756,9 +818,10 @@ pub async fn open_or_create_esp<H: HeadStore + 'static, P: PackStore + 'static>(
         }
         .await;
         if let Err(e) = seed {
-            fs.abort_close().await?;
+            let _ = fs.abort_close().await;
             return Err(e);
         }
+        newly_created = true;
     }
     Ok(OpenedEsp {
         read_only: fs.is_read_only(),
@@ -832,14 +895,19 @@ pub(crate) async fn consume_esp_oneshot<H: HeadStore + 'static, P: PackStore + '
     esp: &CowFs<H, P>,
     state: &EspBootState,
 ) -> vfs::Result<()> {
-    if state.oneshot_used && !esp.is_read_only() {
-        esp_unlink_file(esp, &["loader"], "oneshot").await?;
-        if let Err(e) = esp.commit_tx_group().await {
-            // The caller owns this Stage 1 ESP handle. Do not retry a failed
-            // consumption implicitly when boot cleanup releases it.
-            esp.abort_close().await?;
-            return Err(e);
-        }
+    if !state.oneshot_used {
+        return Ok(());
+    }
+    if esp.is_read_only() {
+        // Never report a one-shot boot entry as consumed without an exclusive durable delete.
+        return Err(Errno::EROFS);
+    }
+    esp_unlink_file(esp, &["loader"], "oneshot").await?;
+    if let Err(e) = esp.commit_tx_group().await {
+        // The caller owns this Stage 1 ESP handle. Do not retry a failed
+        // consumption implicitly when boot cleanup releases it.
+        let _ = esp.abort_close().await;
+        return Err(e);
     }
     Ok(())
 }
@@ -1303,17 +1371,26 @@ async fn stream_open_luks2(
     Err(Errno::EACCES)
 }
 
+async fn unwind_dm_mappers(dm_reg: &DmCryptRegistry, names: &[String]) {
+    let root_cred = Cred::root();
+    for name in names.iter().rev() {
+        let _ = dm_reg.remove_mapping(&root_cred, name).await;
+    }
+}
+
 async fn unlock_crypttab_at_prefix(
     vfs: &Vfs,
     dm_reg: &DmCryptRegistry,
     prefix: &str,
-) -> Result<Vec<String>, Error> {
+) -> Result<(Vec<String>, Vec<String>), Error> {
     let text = read_optional_text(vfs, &join_prefix(prefix, CRYPTTAB_PATH))
         .await?
         .unwrap_or_default();
     let mut active_map = BTreeMap::new();
+    let mut unlocked_names: Vec<String> = Vec::new();
     let mut warnings = Vec::new();
-    for entry in parse_boot_table(&text, CRYPTTAB_PATH, parse_crypttab, &mut warnings)? {
+    let entries = parse_boot_table(&text, CRYPTTAB_PATH, parse_crypttab, &mut warnings)?;
+    for entry in entries {
         let opts = entry.parsed_options();
         if opts.noauto {
             continue;
@@ -1372,23 +1449,35 @@ async fn unlock_crypttab_at_prefix(
         .await;
         match result {
             Ok(status) => {
+                unlocked_names.push(entry.name.clone());
                 active_map.insert(entry.name, status);
             }
             Err(e) if opts.nofail => warnings.push(boot_error(&entry.name, e).to_string()),
-            Err(e) => return Err(boot_error(&entry.name, e)),
+            Err(e) => {
+                unwind_dm_mappers(dm_reg, &unlocked_names).await;
+                return Err(boot_error(&entry.name, e));
+            }
         }
     }
     if !active_map.is_empty() {
-        ensure_dir(vfs, "/run/crypttab", 0o755).await?;
-        write_file(
-            vfs,
-            CRYPTTAB_STATUS_PATH,
-            &serde_json::to_vec_pretty(&active_map).map_err(|_| Errno::EIO)?,
-            0o644,
-        )
-        .await?;
+        let write_res: Result<(), Error> = async {
+            ensure_dir(vfs, "/run/crypttab", 0o755).await?;
+            write_file(
+                vfs,
+                CRYPTTAB_STATUS_PATH,
+                &serde_json::to_vec_pretty(&active_map).map_err(|_| Errno::EIO)?,
+                0o644,
+            )
+            .await?;
+            Ok(())
+        }
+        .await;
+        if let Err(e) = write_res {
+            unwind_dm_mappers(dm_reg, &unlocked_names).await;
+            return Err(e);
+        }
     }
-    Ok(warnings)
+    Ok((warnings, unlocked_names))
 }
 
 /// Mount non-`noauto`, non-`_netdev` entries from `/etc/fstab` onto `system_namespace()` right
@@ -2161,16 +2250,25 @@ mod tests {
                 open_or_create_esp(head.clone(), pack.clone(), None, "test", config()).await;
             assert_eq!(result.err(), Some(Errno::ENOSPC));
 
-            // Reopening cannot reseed the now-established volume or leak the writer lease.
+            // Interrupted initial seed leaves epoch 0 unmodified; the next exclusive opener MUST
+            // safely resume initial seeding (never stranding a persistent empty ESP!) without
+            // leaking the writer lease (`BOOT-R2-P1-09`).
             let opened = open_or_create_esp(head.clone(), pack.clone(), None, "test", config())
                 .await
                 .unwrap();
-            assert!(!opened.read_only && !opened.newly_created);
-            assert_eq!(
-                esp_read_file(&opened.fs, &["loader", "loader.conf"]).await,
-                Err(Errno::ENOENT)
+            assert!(!opened.read_only && opened.newly_created);
+            assert!(
+                esp_read_file(&opened.fs, &["loader", "loader.conf"])
+                    .await
+                    .is_ok()
+            );
+            assert!(
+                esp_read_file(&opened.fs, &["loader", "entries", BOOT_DEFAULT_ENTRY_ID])
+                    .await
+                    .is_ok()
             );
 
+            // Once initialized (`epoch >= 1`), deliberate edits are preserved across failures.
             esp_write_file(
                 &opened.fs,
                 &["loader"],
@@ -2197,7 +2295,7 @@ mod tests {
                 write_esp_default(&opened.fs, "changed.conf").await,
                 Err(Errno::ENOSPC)
             );
-            let reader = open_or_create_esp(head, pack, None, "test", config())
+            let reader = open_or_create_esp(head.clone(), pack.clone(), None, "test", config())
                 .await
                 .unwrap();
             assert!(reader.read_only);
@@ -2209,6 +2307,86 @@ mod tests {
             );
             reader.fs.close_clean().await.unwrap();
             opened.fs.abort_close().await.unwrap();
+
+            // Read-only ESP MUST refuse to report one-shot consumption (`BOOT-R2-P1-09`).
+            let writer = open_or_create_esp(head.clone(), pack.clone(), None, "test", config())
+                .await
+                .unwrap();
+            esp_write_file(
+                &writer.fs,
+                &["loader"],
+                "oneshot",
+                BOOT_DEFAULT_ENTRY_ID.as_bytes(),
+            )
+            .await
+            .unwrap();
+            writer.fs.commit_tx_group().await.unwrap();
+            let ro_reader = open_or_create_esp(head.clone(), pack.clone(), None, "test", config())
+                .await
+                .unwrap();
+            assert!(ro_reader.read_only);
+            let ro_state = read_esp_boot_state(&ro_reader.fs, None, false)
+                .await
+                .unwrap();
+            assert!(ro_state.oneshot_used);
+            assert_eq!(
+                consume_esp_oneshot(&ro_reader.fs, &ro_state).await,
+                Err(Errno::EROFS)
+            );
+            // One-shot file remains intact for the exclusive writer to consume once.
+            assert!(
+                esp_read_file(&ro_reader.fs, &["loader", "oneshot"])
+                    .await
+                    .is_ok()
+            );
+            ro_reader.fs.close_clean().await.unwrap();
+            let rw_state = read_esp_boot_state(&writer.fs, None, false).await.unwrap();
+            assert!(rw_state.oneshot_used);
+            consume_esp_oneshot(&writer.fs, &rw_state).await.unwrap();
+            assert_eq!(
+                esp_read_file(&writer.fs, &["loader", "oneshot"]).await,
+                Err(Errno::ENOENT)
+            );
+            writer.fs.close_clean().await.unwrap();
+
+            // Concurrent read-only open while an unseeded epoch-0 ESP is held by an exclusive
+            // writer MUST fail with EBUSY instead of returning an empty ESP.
+            let fresh_head = Rc::new(cowtree::memory::MemoryHeadStore::new());
+            let fresh_pack = Rc::new(cowtree::memory::MemoryPackStore::new());
+            CowFs::format_volume_with_label(
+                &*fresh_head,
+                &*fresh_pack,
+                VolumeId(ESP_VOLUME_ID.to_string()),
+                0,
+                0,
+                0o755,
+                Timespec { sec: 1, nsec: 0 },
+                Some("OS_ESP"),
+            )
+            .await
+            .unwrap();
+            let holder = CowFs::open(
+                fresh_head.clone(),
+                fresh_pack.clone(),
+                VolumeId(ESP_VOLUME_ID.to_string()),
+                CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                config(),
+            )
+            .await
+            .unwrap();
+            let race_res =
+                open_or_create_esp(fresh_head.clone(), fresh_pack.clone(), None, "test", config())
+                    .await;
+            assert_eq!(race_res.err(), Some(Errno::EBUSY));
+            holder.abort_close().await.unwrap();
+            // Once holder releases without committing, the next opener safely completes seeding.
+            let resumed =
+                open_or_create_esp(fresh_head, fresh_pack, None, "test", config())
+                    .await
+                    .unwrap();
+            assert!(!resumed.read_only && resumed.newly_created);
+            assert!(read_esp_boot_state(&resumed.fs, None, false).await.is_ok());
+            resumed.fs.close_clean().await.unwrap();
         });
     }
 
@@ -2376,8 +2554,10 @@ skip_missing /var/crypt/does-not-exist.img /etc/cryptsetup-keys.d/rw.key luks,no
                 .await
                 .unwrap();
 
-            let warnings = unlock_crypttab_at_prefix(&vfs, &dm_reg, "").await.unwrap();
+            let (warnings, unlocked_names) =
+                unlock_crypttab_at_prefix(&vfs, &dm_reg, "").await.unwrap();
             assert_eq!(warnings.len(), 3);
+            assert_eq!(unlocked_names, vec!["rwdata".to_string(), "rodata".to_string()]);
             write_file(
                 &vfs,
                 CRYPTTAB_PATH,
@@ -2640,5 +2820,69 @@ tmpfs /mnt/lazy_new tmpfs rw,nosuid 0 0
         assert_eq!(af_len2, 32 * 4001);
         assert_eq!(read_len2 % 512, 0);
         assert!(read_len2 >= af_len2 && read_len2 - af_len2 < 512);
+    }
+
+    #[test]
+    fn crypttab_subsequent_failure_unwinds_partially_unlocked_mappers_for_stage0_retry() {
+        block_on(async {
+            let (vfs, dm_reg) = boot_test_vfs().await;
+            ensure_dir(&vfs, CRYPT_KEYS_DIR, 0o700).await.unwrap();
+            ensure_dir(&vfs, "/var", 0o755).await.unwrap();
+            ensure_dir(&vfs, "/var/crypt", 0o700).await.unwrap();
+
+            let key1 = b"first-entry-key";
+            write_file(&vfs, "/etc/cryptsetup-keys.d/first.key", key1, 0o400)
+                .await
+                .unwrap();
+            let img1 = make_luks2_with_payload(
+                key1,
+                "12121212-3434-5656-7878-909090909090",
+                "first",
+                b"first-payload",
+            );
+            write_file(&vfs, "/var/crypt/first.img", &img1, 0o600)
+                .await
+                .unwrap();
+
+            // First entry succeeds, second required entry fails -> first MUST be unwound!
+            let failing_crypttab = "\
+firstvol /var/crypt/first.img /etc/cryptsetup-keys.d/first.key luks
+secondvol /var/crypt/missing.img /etc/cryptsetup-keys.d/first.key luks
+";
+            write_file(&vfs, CRYPTTAB_PATH, failing_crypttab.as_bytes(), 0o600)
+                .await
+                .unwrap();
+            let err = unlock_crypttab_at_prefix(&vfs, &dm_reg, "")
+                .await
+                .unwrap_err();
+            assert_eq!(err.errno, Errno::ENOENT);
+            assert!(dm_reg.list_devices().is_empty());
+            assert_eq!(
+                vfs.statat(INIT_PID, StartAnchor::Root, "/dev/mapper/firstvol", false)
+                    .await
+                    .unwrap_err(),
+                Errno::ENOENT
+            );
+
+            // Retrying from Stage 0 with a fixed crypttab MUST NOT hit EEXIST on `firstvol`!
+            write_file(
+                &vfs,
+                CRYPTTAB_PATH,
+                b"firstvol /var/crypt/first.img /etc/cryptsetup-keys.d/first.key luks\n",
+                0o600,
+            )
+            .await
+            .unwrap();
+            let (warnings, unlocked) = unlock_crypttab_at_prefix(&vfs, &dm_reg, "")
+                .await
+                .expect("retry after unwind must succeed without EEXIST");
+            assert!(warnings.is_empty());
+            assert_eq!(unlocked, vec!["firstvol".to_string()]);
+            assert_eq!(dm_reg.list_devices().len(), 1);
+            assert_eq!(
+                read_prefix(&vfs, "/dev/mapper/firstvol", b"first-payload".len()).await,
+                b"first-payload"
+            );
+        });
     }
 }

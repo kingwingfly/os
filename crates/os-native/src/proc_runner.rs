@@ -1254,8 +1254,76 @@ pub fn spawn_and_launch(
     let sig_snap = req.signals.clone();
     let (pid, ctrl, fds, image) = kernel.call_sync(|reply| KernelCmd::PrepareSpawn {
         req: Box::new(req),
+        deadline: None,
+        cancel: None,
         reply,
     })?;
+    spawn_process_thread(
+        pid,
+        ctrl,
+        fds,
+        image,
+        umask,
+        sig_snap,
+        kernel.clone(),
+        Arc::clone(runtime),
+    );
+    Ok(pid)
+}
+
+/// Deadline- and cancellation-bounded spawn helper so callers like `exec_command_blocking` never
+/// hang indefinitely behind a stalled Kernel Actor waiting for `PrepareSpawn`.
+pub fn spawn_and_launch_with_deadline(
+    kernel: &KernelClient,
+    runtime: &Arc<WasmRuntime>,
+    req: SpawnProcessReq,
+    deadline: Instant,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<u32, Errno> {
+    let umask = req.umask;
+    let sig_snap = req.signals.clone();
+    let host_owned = req.host_owned;
+    let prepared = match kernel.try_call_sync_deadline(deadline, |reply| KernelCmd::PrepareSpawn {
+        req: Box::new(req),
+        deadline: Some(deadline),
+        cancel: cancel.clone(),
+        reply,
+    }) {
+        Ok(res) => res?,
+        Err(Errno::ETIMEDOUT) => {
+            if let Some(ref flag) = cancel {
+                flag.store(true, Ordering::Release);
+            }
+            return Err(Errno::ETIMEDOUT);
+        }
+        Err(e) => return Err(e),
+    };
+    let (pid, ctrl, fds, image) = prepared;
+    let expired = Instant::now() >= deadline
+        || cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Acquire));
+    if expired {
+        drop((ctrl, fds, image));
+        let (reply, _) = tokio::sync::oneshot::channel();
+        kernel.send_fire_and_forget(KernelCmd::ProcessExited {
+            pid,
+            code: 137,
+            signal: Some(abi::SIGKILL),
+            reply,
+        });
+        if host_owned {
+            let (reply, _) = tokio::sync::oneshot::channel();
+            kernel.send_fire_and_forget(KernelCmd::Waitpid {
+                pid: 0,
+                target: pid as i32,
+                options: 1,
+                host_reap: true,
+                reply,
+            });
+        }
+        return Err(Errno::ETIMEDOUT);
+    }
     spawn_process_thread(
         pid,
         ctrl,

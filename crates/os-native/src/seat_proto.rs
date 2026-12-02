@@ -166,6 +166,8 @@ impl TokenRecord {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct TokenFile {
     version: u32,
+    #[serde(default)]
+    revision: u64,
     tokens: Vec<TokenRecord>,
 }
 
@@ -197,16 +199,22 @@ fn sha256_bytes(input: &[u8]) -> [u8; 32] {
     out
 }
 
-/// Thread-safe, `0600` file-backed seat token store at `$STATE/seat-tokens.json`.
+/// Thread- and process-safe, `0600` file-backed seat token store at `$STATE/seat-tokens.json`.
+/// All read-modify-write and read operations coordinate via a stable interprocess `flock`
+/// lockfile (`$STATE/seat-tokens.json.lock`, never unlinked) so concurrent daemon and offline CLI
+/// instances can never lose writes or revert a token revocation.
 pub struct TokenStore {
     path: PathBuf,
+    lock_path: PathBuf,
     lock: Mutex<()>,
 }
 
 impl TokenStore {
     pub fn new(state_dir: impl AsRef<Path>) -> Self {
+        let dir = state_dir.as_ref();
         Self {
-            path: state_dir.as_ref().join("seat-tokens.json"),
+            path: dir.join("seat-tokens.json"),
+            lock_path: dir.join("seat-tokens.json.lock"),
             lock: Mutex::new(()),
         }
     }
@@ -215,12 +223,63 @@ impl TokenStore {
         &self.path
     }
 
+    fn acquire_file_lock(&self, exclusive: bool) -> Result<Option<fs::File>, String> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        if let Some(parent) = self.lock_path.parent() {
+            if exclusive {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+            } else if !parent.exists() {
+                return Ok(None);
+            }
+        }
+        let lock_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&self.lock_path)
+            .map_err(|e| format!("open token lock {}: {e}", self.lock_path.display()))?;
+        let meta = lock_file
+            .metadata()
+            .map_err(|e| format!("stat token lock {}: {e}", self.lock_path.display()))?;
+        let euid = unsafe { libc::geteuid() };
+        if !meta.file_type().is_file() || meta.uid() != euid {
+            return Err(format!(
+                "refusing to use token lock {}: expected an owned regular file",
+                self.lock_path.display()
+            ));
+        }
+        let fd = lock_file.as_raw_fd();
+        let _ = unsafe { libc::fchmod(fd, 0o600) };
+        let op = if exclusive {
+            libc::LOCK_EX
+        } else {
+            libc::LOCK_SH
+        };
+        loop {
+            let rc = unsafe { libc::flock(fd, op) };
+            if rc == 0 {
+                return Ok(Some(lock_file));
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("flock {}: {err}", self.lock_path.display()));
+        }
+    }
+
     fn load_unlocked(&self) -> Result<TokenFile, String> {
         let raw = match fs::read(&self.path) {
             Ok(raw) => raw,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(TokenFile {
                     version: 1,
+                    revision: 0,
                     tokens: Vec::new(),
                 });
             }
@@ -231,11 +290,28 @@ impl TokenStore {
         Ok(parsed)
     }
 
-    fn save_unlocked(&self, file: &TokenFile) -> Result<(), String> {
+    fn save_unlocked(&self, file: &mut TokenFile) -> Result<(), String> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
         }
+        // Monotonic revocation invariant: under the exclusive interprocess lock, never allow a
+        // previously persisted revocation to be reverted or the file revision to go backwards.
+        let on_disk = self.load_unlocked()?;
+        for existing in &on_disk.tokens {
+            if existing.revoked {
+                if let Some(tok) = file.tokens.iter_mut().find(|t| t.id == existing.id) {
+                    tok.revoked = true;
+                    if tok.revoked_at.is_none() {
+                        tok.revoked_at = existing.revoked_at;
+                    }
+                } else {
+                    file.tokens.push(existing.clone());
+                }
+            }
+        }
+        file.version = 1;
+        file.revision = file.revision.max(on_disk.revision).saturating_add(1);
         let bytes =
             serde_json::to_vec_pretty(file).map_err(|e| format!("serialize tokens: {e}"))?;
         crate::dev_backend::atomic_replace(&self.path, &bytes)
@@ -251,7 +327,8 @@ impl TokenStore {
         can_exec: bool,
         ttl_secs: Option<u64>,
     ) -> Result<(TokenRecord, String), String> {
-        let _g = self.lock.lock().unwrap();
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _flock = self.acquire_file_lock(true)?;
         let mut file = self.load_unlocked()?;
         let now = now_secs();
         let id = format!(
@@ -277,13 +354,14 @@ impl TokenStore {
         };
         file.version = 1;
         file.tokens.push(record.clone());
-        self.save_unlocked(&file)?;
+        self.save_unlocked(&mut file)?;
         Ok((record, secret))
     }
 
     /// List all persisted tokens (metadata only; hashes stay private unless inspected).
     pub fn list_tokens(&self) -> Result<Vec<TokenRecord>, String> {
-        let _g = self.lock.lock().unwrap();
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _flock = self.acquire_file_lock(false)?;
         Ok(self.load_unlocked()?.tokens)
     }
 
@@ -293,7 +371,8 @@ impl TokenStore {
         if id_or_prefix.is_empty() {
             return Err("token id/prefix must not be empty".into());
         }
-        let _g = self.lock.lock().unwrap();
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _flock = self.acquire_file_lock(true)?;
         let mut file = self.load_unlocked()?;
         let now = now_secs();
         let mut matched = Vec::new();
@@ -309,7 +388,7 @@ impl TokenStore {
         if matched.is_empty() {
             return Err(format!("no token matching '{id_or_prefix}'"));
         }
-        self.save_unlocked(&file)?;
+        self.save_unlocked(&mut file)?;
         Ok(matched)
     }
 
@@ -318,7 +397,8 @@ impl TokenStore {
         if !presented.starts_with(TOKEN_PREFIX) || presented.len() < TOKEN_PREFIX.len() + 32 {
             return Err(Errno::EACCES);
         }
-        let _g = self.lock.lock().unwrap();
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _flock = self.acquire_file_lock(false).map_err(|_| Errno::EACCES)?;
         let file = self.load_unlocked().map_err(|_| Errno::EACCES)?;
         let presented_digest = sha256_bytes(presented.as_bytes());
         let now = now_secs();
@@ -440,6 +520,77 @@ mod tests {
         let revoked = store.revoke_token(&rec.id).unwrap();
         assert_eq!(revoked, vec![rec.id]);
         assert_eq!(store.authenticate(&secret).unwrap_err(), Errno::EACCES);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_token_store_instances_never_revert_revocation() {
+        let dir = std::env::temp_dir().join(format!("os-native-tok-race-{}", random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Pre-create tokens to be revoked concurrently with independent TokenStore writers
+        // (mirroring live daemon + offline CLI instances).
+        let seed_store = TokenStore::new(&dir);
+        let mut to_revoke = Vec::new();
+        for i in 0..8 {
+            let (rec, secret) = seed_store
+                .create_token(1000, format!("victim-{i}"), vec![0], true, None)
+                .unwrap();
+            to_revoke.push((rec.id, secret));
+        }
+
+        let created_ids = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            // Writer threads simulating independent TokenStore instances creating tokens.
+            for t in 0..4 {
+                let dir = dir.clone();
+                let created_ids = &created_ids;
+                s.spawn(move || {
+                    for j in 0..10 {
+                        let store = TokenStore::new(&dir);
+                        let (rec, _) = store
+                            .create_token(1000, format!("t{t}-{j}"), vec![0], true, None)
+                            .unwrap();
+                        created_ids.lock().unwrap().push(rec.id);
+                    }
+                });
+            }
+            // Revoker threads simulating independent TokenStore instances revoking tokens.
+            for (id, _) in &to_revoke {
+                let dir = dir.clone();
+                let id = id.clone();
+                s.spawn(move || {
+                    let store = TokenStore::new(&dir);
+                    let revoked = store.revoke_token(&id).unwrap();
+                    assert_eq!(revoked, vec![id]);
+                });
+            }
+        });
+
+        let verify_store = TokenStore::new(&dir);
+        let all = verify_store.list_tokens().unwrap();
+        let created = created_ids.into_inner().unwrap();
+        assert_eq!(all.len(), to_revoke.len() + created.len());
+
+        // Every created token must still exist, and every revoked token must stay revoked!
+        for id in &created {
+            assert!(
+                all.iter().any(|t| &t.id == id && !t.revoked),
+                "created token {id} lost during concurrent updates"
+            );
+        }
+        for (id, secret) in &to_revoke {
+            let rec = all
+                .iter()
+                .find(|t| &t.id == id)
+                .expect("revoked token record must remain persisted");
+            assert!(rec.revoked, "revocation for {id} was reverted!");
+            assert_eq!(
+                verify_store.authenticate(secret).unwrap_err(),
+                Errno::EACCES
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

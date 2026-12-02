@@ -44,6 +44,58 @@ use vfs::{
 };
 use wasm_bindgen::prelude::*;
 
+pub(crate) fn parse_cmdline_root_read_only(cmdline: &str) -> bool {
+    let mut read_only = false;
+    for tok in cmdline.split_whitespace() {
+        match tok {
+            "ro" => read_only = true,
+            "rw" => read_only = false,
+            _ => {}
+        }
+    }
+    if let Some(rootflags) = abi::boot::cmdline_param(cmdline, "rootflags") {
+        for opt in rootflags.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            match opt {
+                "ro" => read_only = true,
+                "rw" => read_only = false,
+                _ => {}
+            }
+        }
+    }
+    read_only
+}
+
+pub(crate) fn validate_boot_cloud_scope(
+    boot_stage: BootStage,
+    scope: &RemoteScope,
+) -> Result<(), Error> {
+    if boot_stage == BootStage::Stage2 {
+        return Ok(());
+    }
+    if scope.volumes
+        && (scope.volume_ids.is_empty()
+            || !scope.volume_ids.iter().all(|id| abi::auth_v2::valid_id(id)))
+    {
+        return Err(Error::because(
+            Errno::EINVAL,
+            "Stage 0/1 remote volume boot scope requires explicit valid volume_ids (wildcards forbidden)",
+        ));
+    }
+    if (scope.registry_pull || scope.registry_push)
+        && (scope.registry_repos.is_empty()
+            || !scope
+                .registry_repos
+                .iter()
+                .all(|repo| os_oci::valid_repo_name(repo) && !repo.contains('*')))
+    {
+        return Err(Error::because(
+            Errno::EINVAL,
+            "Stage 0/1 OCI boot scope requires explicit non-wildcard registry_repos",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn ensure_dir_vfs(vfs: &Vfs, path: &str, mode: u16) -> vfs::Result<()> {
     let mut cur = String::new();
     let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
@@ -168,12 +220,42 @@ async fn populate_ephemeral_memfs(fs: &MemFs, root_template: Option<&Image>) -> 
             }
         }
     }
+    // Ensure core Stage 2 mountpoint directories exist on volatile tmpfs BEFORE any `ro` mount.
+    let root_h = fs.root();
+    for (name, mode) in [
+        ("boot", 0o755u16),
+        ("dev", 0o755u16),
+        ("proc", 0o555u16),
+        ("run", 0o755u16),
+        ("sys", 0o555u16),
+        ("tmp", 0o1777u16),
+        ("usr", 0o755u16),
+    ] {
+        match fs.lookup(&root_cred, &root_h, name).await {
+            Ok(_) => {}
+            Err(Errno::ENOENT) => {
+                let created = fs.mkdir(&root_cred, &root_h, name, mode).await?;
+                let _ = fs
+                    .setattr(
+                        &root_cred,
+                        &created.handle,
+                        &SetAttr {
+                            mode: Some(mode),
+                            ..SetAttr::default()
+                        },
+                    )
+                    .await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
     Ok(())
 }
 
 #[derive(Default)]
 struct Stage1BootAttempt {
     sysroot: Option<vfs::MountId>,
+    crypt_mappers: Vec<String>,
     root: Option<Rc<CowFs<JsCowfsStore, JsCowfsStore>>>,
     root_dirty: Option<DirtyFlushGuard>,
     esp: Option<crate::linux_boot::OpenedEsp<JsCowfsStore, JsCowfsStore>>,
@@ -188,6 +270,17 @@ impl Stage1BootAttempt {
             // disconnected remote root can no longer resolve individual mountpoints.
             let ns = kernel.vfs_rt.borrow().vfs.system_namespace();
             result = ns.borrow_mut().detach_subtree(id).map(drop);
+        }
+        if !self.crypt_mappers.is_empty() {
+            let dm_reg = kernel.vfs_rt.borrow().dm_reg.clone();
+            let root_cred = Cred::root();
+            for name in self.crypt_mappers.into_iter().rev() {
+                if let Err(e) = dm_reg.remove_mapping(&root_cred, &name).await
+                    && e != Errno::ENOENT
+                {
+                    result = result.and(Err(e));
+                }
+            }
         }
         if let Some(fs) = self.root {
             let (ctx, devices) = {
@@ -555,6 +648,19 @@ impl Kernel {
                 "OCI boot requires registry_pull",
             ));
         }
+        if pid.is_none()
+            && (cs.scope.registry_repos.is_empty()
+                || !cs
+                    .scope
+                    .registry_repos
+                    .iter()
+                    .all(|repo| os_oci::valid_repo_name(repo) && !repo.contains('*')))
+        {
+            return Err(Error::because(
+                Errno::EACCES,
+                "Stage 1 OCI boot requires explicit non-wildcard registry_repos scope",
+            ));
+        }
         if !read_only {
             return Err(Error::because(
                 Errno::EROFS,
@@ -582,6 +688,15 @@ impl Kernel {
                     format!("{id} requires a digest-pinned image_ref"),
                 )
             })?;
+        if pid.is_none() && !cs.scope.allows_registry(&image.repo, false) {
+            return Err(Error::because(
+                Errno::EACCES,
+                format!(
+                    "Stage 1 OCI session scope does not authorize repository '{}'",
+                    image.repo
+                ),
+            ));
+        }
         if self.state.borrow().cloud_session_gen != generation {
             return Err(Errno::ESTALE.into());
         }
@@ -2174,9 +2289,23 @@ impl Kernel {
                         ));
                     }
                 };
+                let mount_ro = *read_only || cs.scope.sysroot_ro || cs.scope.volumes_ro;
+                if cs.scope.volume_ids.is_empty() || !cs.scope.allows_volume(&vol_id, !mount_ro) {
+                    return Ok(fail_to_stage0(
+                        abi::boot::Stage1FailureKind::CloudAccessDenied,
+                        format!(
+                            "Cloud session scope must explicitly authorize remote volume '{vol_id}' without wildcards."
+                        ),
+                        Some(format!(
+                            "volume_ids={:?}, mount_ro={mount_ro}",
+                            cs.scope.volume_ids
+                        )),
+                        Some(root_spec_str),
+                        chosen_bls_entry.id.clone(),
+                    ));
+                }
                 let mut cred = Cred::root();
                 cred.token = Some(cs.page_token.clone());
-                let mount_ro = *read_only || cs.scope.sysroot_ro || cs.scope.volumes_ro;
                 let mount_opts = vfs::vblk::CowfsMountOptions {
                     subvol: subvol.clone(),
                     ro: mount_ro,
@@ -2268,6 +2397,7 @@ impl Kernel {
                 }
                 mounted_root_fs = Some(eph_fs as Rc<dyn Filesystem>);
                 mounted_root_fstype = FsType::TmpFs;
+                mounted_root_rdonly = parse_cmdline_root_read_only(&effective_cmdline);
                 mounted_root_source = "tmpfs:ephemeral".into();
                 info_opt = Some(MountedRootInfo {
                     fstype: "tmpfs".into(),
@@ -2322,6 +2452,7 @@ impl Kernel {
                     }
                     mounted_root_fs = Some(eph_fs as Rc<dyn Filesystem>);
                     mounted_root_fstype = FsType::TmpFs;
+                    mounted_root_rdonly = parse_cmdline_root_read_only(&effective_cmdline);
                     mounted_root_source = "tmpfs:ephemeral".into();
                     info_opt = Some(MountedRootInfo {
                         fstype: "tmpfs".into(),
@@ -3013,6 +3144,11 @@ impl Kernel {
                 },
             );
 
+            // Never mutate read-only roots OR unmodified `ForkOnBusy` forks during Stage 1 scaffolding:
+            // creating a missing mountpoint directory on a `ForkOnBusy` fork marks it modified and
+            // defeats clean-shutdown pruning (`BOOT-R2-P1-08`).
+            let preserve_unmodified = mounted_root_rdonly || info.ephemeral_if_unmodified;
+
             // Mount RO `@home` subvolume on snapshot roots or RW `@home` subvolume on RW roots (Codex #32).
             if let Some(home_fs) = opened_ro_home_cowfs.take()
                 && vfs
@@ -3058,7 +3194,17 @@ impl Kernel {
                 && cowfs.has_subvol("@home")
             {
                 let mount_home_res: vfs::Result<()> = async {
-                    ensure_dir_vfs(&vfs, "/sysroot/home", 0o755).await?;
+                    let can_mount_home = if preserve_unmodified {
+                        vfs.statat(INIT, StartAnchor::Root, "/sysroot/home", false)
+                            .await
+                            .is_ok_and(|st| st.kind() == S_IFDIR)
+                    } else {
+                        ensure_dir_vfs(&vfs, "/sysroot/home", 0o755).await?;
+                        true
+                    };
+                    if !can_mount_home {
+                        return Ok(());
+                    }
                     let home_view = cowfs.open_subvol_view("@home")?;
                     let home_backing = Rc::new(
                         MountBacking::new(home_view, FsType::Cowfs).with_volume_device(Rc::new(
@@ -3203,7 +3349,7 @@ impl Kernel {
             }
             let preflight_dirs: Result<(), Errno> = self
                 .with_page_scope(false, async {
-                    if !mounted_root_rdonly {
+                    if !preserve_unmodified {
                         for (path, mode) in [
                             ("/sysroot/usr", 0o755u16),
                             ("/sysroot/tmp", 0o1777u16),
@@ -3235,6 +3381,13 @@ impl Kernel {
                                 return Err(Errno::ENOTDIR);
                             }
                         }
+                        for (sub, _, _) in &active_moves {
+                            let dst = format!("/sysroot{sub}");
+                            let st = vfs.statat(INIT, StartAnchor::Root, &dst, false).await?;
+                            if st.kind() != S_IFDIR {
+                                return Err(Errno::ENOTDIR);
+                            }
+                        }
                     }
                     Ok(())
                 })
@@ -3261,7 +3414,7 @@ impl Kernel {
                 }
                 if let Err(e) = self
                     .with_page_scope(false, async {
-                        if !mounted_root_rdonly {
+                        if !preserve_unmodified {
                             ensure_dir_vfs(&vfs, "/sysroot/boot", 0o755).await?;
                         } else if vfs
                             .statat(INIT, StartAnchor::Root, "/sysroot/boot", false)
@@ -3534,10 +3687,17 @@ impl Kernel {
             }
 
             // Lazy, strictly read-only `/sysroot/mnt/public` view of server `/srv` (0 RPCs at boot).
-            if ensure_dir_vfs(&vfs, "/sysroot/mnt/public", 0o755)
-                .await
-                .is_ok()
-            {
+            // Never create `/sysroot/mnt/public` on RO roots or unmodified `ForkOnBusy` forks.
+            let has_mnt_public = if preserve_unmodified {
+                vfs.statat(INIT, StartAnchor::Root, "/sysroot/mnt/public", false)
+                    .await
+                    .is_ok_and(|st| st.kind() == S_IFDIR)
+            } else {
+                ensure_dir_vfs(&vfs, "/sysroot/mnt/public", 0o755)
+                    .await
+                    .is_ok()
+            };
+            if has_mnt_public {
                 let pub_fs = Rc::new(crate::public_srv::PublicSrvFs::new());
                 let pub_backing = Rc::new(MountBacking::new(pub_fs, FsType::ShareFs));
                 let _ = vfs
@@ -3602,7 +3762,7 @@ impl Kernel {
                 let published = self
                     .with_page_scope(
                         false,
-                        crate::linux_boot::publish_active_boot_entry(
+                        crate::linux_boot::publish_active_boot_entry_tracked(
                             &vfs,
                             &dm_reg,
                             "/sysroot",
@@ -3615,7 +3775,10 @@ impl Kernel {
                     )
                     .await;
                 active_boot_entry_opt = Some(match published {
-                    Ok(active) => active,
+                    Ok((active, unlocked_mappers)) => {
+                        attempt.crypt_mappers = unlocked_mappers;
+                        active
+                    }
                     Err(e) => {
                         return Ok(fail_to_stage0(
                             abi::boot::Stage1FailureKind::MountFailed,
@@ -3753,6 +3916,7 @@ impl Kernel {
         }
         {
             let mut rt = self.vfs_rt.borrow_mut();
+            attempt.crypt_mappers.clear();
             rt.root_cowfs = attempt.root.take();
             rt.root_dirty_guard = attempt.root_dirty.take();
             rt.esp_mount_read_only =
@@ -3893,7 +4057,17 @@ impl Kernel {
             rt.esp_cowfs = None;
         }
         let ctx = Rc::clone(&self.vfs_rt.borrow().cowfs_ctx);
+        let dm_reg = self.vfs_rt.borrow().dm_reg.clone();
         let outcome = crate::remote_volume_bridge::close_for_shutdown(&ctx, async |finish| {
+            if finish {
+                let root_cred = Cred::root();
+                for dev in dm_reg.list_devices().into_iter().rev() {
+                    match dm_reg.remove_mapping(&root_cred, &dev.name).await {
+                        Ok(()) | Err(Errno::ENOENT | Errno::EBUSY) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
             let Some(fs) = cowfs else {
                 return Ok(Some(crate::cowfs_bridge::CloseCleanPruneOutcome {
                     volume_uuid: String::new(),
@@ -4046,11 +4220,19 @@ impl Kernel {
         if !cloud_groups.contains(&cloud_gid) {
             cloud_groups.push(cloud_gid);
         }
+        let boot_stage = self.vfs_rt.borrow().boot_stage;
         let scope: RemoteScope = match scope_json.as_deref() {
             Some(s) if !s.is_empty() && s != "null" => serde_json::from_str(s)
                 .map_err(|e| fail(Error::because(Errno::EINVAL, e.to_string())))?,
+            _ if boot_stage != BootStage::Stage2 => {
+                return Err(fail(Error::because(
+                    Errno::EINVAL,
+                    "Stage 0/1 cloud sign-in requires an explicit non-wildcard boot scope",
+                )));
+            }
             _ => RemoteScope::full(),
         };
+        validate_boot_cloud_scope(boot_stage, &scope).map_err(fail)?;
 
         self.state.borrow_mut().remote_attached = false;
         let (instance_id, host_proof) = ensure_remote_attached_state(&self.state)
@@ -4087,6 +4269,13 @@ impl Kernel {
             Err(Errno::ESTALE.into())
         } else if issued.uid != cloud_uid {
             Err(Error::because(Errno::EACCES, "cloud subject mismatch"))
+        } else if kernel::proc_table::intersect_remote_scope(&scope, &issued.scope) != issued.scope
+            || validate_boot_cloud_scope(boot_stage, &issued.scope).is_err()
+        {
+            Err(Error::because(
+                Errno::EACCES,
+                "issued cloud session scope exceeds requested or boot-allowed bounds",
+            ))
         } else {
             Ok(())
         };
@@ -4616,6 +4805,10 @@ impl Kernel {
                 }
                 root_fs = eph as Rc<dyn Filesystem>;
                 root_fstype = FsType::TmpFs;
+                root_rdonly = boot_opts
+                    .as_ref()
+                    .and_then(|o| o.cmdline_override.as_deref())
+                    .is_some_and(parse_cmdline_root_read_only);
                 root_source = "tmpfs:ephemeral".into();
                 info = MountedRootInfo {
                     fstype: "tmpfs".into(),
@@ -5122,6 +5315,7 @@ impl Kernel {
         .await
         .map_err(|e| fail(Error::from(e)))?;
 
+        let preserve_unmodified = root_rdonly || info.ephemeral_if_unmodified;
         if let Some(home_fs) = opened_ro_home.take()
             && vfs
                 .statat(INIT, StartAnchor::Root, "/sysroot/home", false)
@@ -5155,29 +5349,39 @@ impl Kernel {
             && let Some(ref cowfs) = opened_cowfs
             && cowfs.has_subvol("@home")
         {
-            ensure_dir_vfs(&vfs, "/sysroot/home", 0o755)
+            let can_mount_home = if preserve_unmodified {
+                vfs.statat(INIT, StartAnchor::Root, "/sysroot/home", false)
+                    .await
+                    .is_ok_and(|st| st.kind() == S_IFDIR)
+            } else {
+                ensure_dir_vfs(&vfs, "/sysroot/home", 0o755)
+                    .await
+                    .map_err(|e| fail(Error::from(e)))?;
+                true
+            };
+            if can_mount_home {
+                let home_view = cowfs
+                    .open_subvol_view("@home")
+                    .map_err(|e| fail(Error::from(e)))?;
+                let home_backing = Rc::new(
+                    MountBacking::new(home_view, FsType::Cowfs).with_volume_device(Rc::new(
+                        CowFsVolumeDevice::from_mounted(Rc::clone(cowfs)),
+                    )),
+                );
+                vfs.mount_on_namespace(
+                    &sys_ns,
+                    &root_cred,
+                    home_backing,
+                    None,
+                    &format!("{root_source}:@home"),
+                    "/sysroot/home",
+                    MountFlags::default(),
+                    0,
+                    None,
+                )
                 .await
                 .map_err(|e| fail(Error::from(e)))?;
-            let home_view = cowfs
-                .open_subvol_view("@home")
-                .map_err(|e| fail(Error::from(e)))?;
-            let home_backing = Rc::new(
-                MountBacking::new(home_view, FsType::Cowfs)
-                    .with_volume_device(Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(cowfs)))),
-            );
-            vfs.mount_on_namespace(
-                &sys_ns,
-                &root_cred,
-                home_backing,
-                None,
-                &format!("{root_source}:@home"),
-                "/sysroot/home",
-                MountFlags::default(),
-                0,
-                None,
-            )
-            .await
-            .map_err(|e| fail(Error::from(e)))?;
+            }
         }
 
         for (sub, mode) in [
@@ -5187,7 +5391,20 @@ impl Kernel {
             ("/sysroot/usr", 0o755),
             ("/sysroot/tmp", 0o1777),
         ] {
-            if let Err(e) = ensure_dir_vfs(&vfs, sub, mode).await {
+            let check_res = if preserve_unmodified {
+                vfs.statat(INIT, StartAnchor::Root, sub, false)
+                    .await
+                    .and_then(|st| {
+                        if st.kind() == S_IFDIR {
+                            Ok(())
+                        } else {
+                            Err(Errno::ENOTDIR)
+                        }
+                    })
+            } else {
+                ensure_dir_vfs(&vfs, sub, mode).await
+            };
+            if let Err(e) = check_res {
                 teardown_sysroot_mounts(&vfs).await;
                 if let Some(fs) = opened_cowfs.take() {
                     let _ = fs.close_clean().await;
@@ -6252,5 +6469,57 @@ mod stage1_validation_tests {
                     .is_err()
             );
         });
+    }
+
+    #[test]
+    fn ephemeral_cmdline_preserves_ro_and_boot_scope_rejects_wildcards() {
+        assert!(parse_cmdline_root_read_only("root=tmpfs:ephemeral ro"));
+        assert!(parse_cmdline_root_read_only(
+            "root=ephemeral rw rootflags=subvol=@,ro"
+        ));
+        assert!(!parse_cmdline_root_read_only(
+            "root=tmpfs:ephemeral ro rootflags=rw"
+        ));
+        assert!(!parse_cmdline_root_read_only("root=tmpfs:ephemeral"));
+
+        // Stage 0/1 MUST reject wildcard OCI and remote-volume scopes.
+        let wildcard_oci = RemoteScope {
+            registry_pull: true,
+            registry_repos: Vec::new(),
+            ..Default::default()
+        };
+        assert!(validate_boot_cloud_scope(BootStage::Stage0Menu, &wildcard_oci).is_err());
+        assert!(validate_boot_cloud_scope(BootStage::Stage1, &wildcard_oci).is_err());
+
+        let glob_oci = RemoteScope {
+            registry_pull: true,
+            registry_repos: vec!["acme/*".into()],
+            ..Default::default()
+        };
+        assert!(validate_boot_cloud_scope(BootStage::Stage0Menu, &glob_oci).is_err());
+
+        let exact_oci = RemoteScope {
+            registry_pull: true,
+            registry_repos: vec!["acme/prod/app".into()],
+            ..Default::default()
+        };
+        assert!(validate_boot_cloud_scope(BootStage::Stage0Menu, &exact_oci).is_ok());
+
+        let wildcard_vol = RemoteScope {
+            volumes: true,
+            volume_ids: Vec::new(),
+            ..Default::default()
+        };
+        assert!(validate_boot_cloud_scope(BootStage::Stage0Menu, &wildcard_vol).is_err());
+
+        let exact_vol = RemoteScope {
+            volumes: true,
+            volume_ids: vec!["sr_acme_prod_web".into()],
+            ..Default::default()
+        };
+        assert!(validate_boot_cloud_scope(BootStage::Stage0Menu, &exact_vol).is_ok());
+
+        // Interactive Stage 2 cloud sign-in may still request full/wildcard session scopes.
+        assert!(validate_boot_cloud_scope(BootStage::Stage2, &RemoteScope::full()).is_ok());
     }
 }

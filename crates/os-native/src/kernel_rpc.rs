@@ -9,8 +9,9 @@ use abi::{Call, Creds, Errno, Error, Stat, StatFs, Time};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 
 /// Global monotonic notification counter + Condvar used to wake threads blocked in
@@ -695,6 +696,8 @@ pub enum KernelCmd {
     },
     PrepareSpawn {
         req: Box<SpawnProcessReq>,
+        deadline: Option<Instant>,
+        cancel: Option<Arc<AtomicBool>>,
         reply: oneshot::Sender<Result<PreparedSpawn, Errno>>,
     },
     ProcessExited {
@@ -775,6 +778,40 @@ impl KernelClient {
         let (tx, rx) = oneshot::channel();
         self.tx.send(make(tx)).ok()?;
         rx.blocking_recv().ok()
+    }
+
+    /// Deadline-bounded blocking RPC helper that returns `Err(Errno::ETIMEDOUT)` if `deadline`
+    /// expires before the Kernel Actor replies, or `Err(Errno::EIO)` if the actor channel closed.
+    pub fn try_call_sync_deadline<R>(
+        &self,
+        deadline: Instant,
+        make: impl FnOnce(oneshot::Sender<R>) -> KernelCmd,
+    ) -> Result<R, Errno> {
+        if Instant::now() >= deadline {
+            return Err(Errno::ETIMEDOUT);
+        }
+        let (tx, mut rx) = oneshot::channel();
+        self.tx.send(make(tx)).map_err(|_| Errno::EIO)?;
+        let mut spins = 0u32;
+        loop {
+            match rx.try_recv() {
+                Ok(val) => return Ok(val),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => return Err(Errno::EIO),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(Errno::ETIMEDOUT);
+                    }
+                    if spins < 8 {
+                        spins += 1;
+                        std::thread::yield_now();
+                    } else {
+                        let remain = deadline.saturating_duration_since(now);
+                        std::thread::sleep(remain.min(Duration::from_millis(1)));
+                    }
+                }
+            }
+        }
     }
 
     /// Async RPC helper for Tokio tasks (seat server, CLI, tests).

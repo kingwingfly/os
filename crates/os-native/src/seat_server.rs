@@ -131,6 +131,23 @@ impl LiveSessions {
     }
 }
 
+/// Exclusive advisory lock + exact `(dev, ino)` ownership guard for a bound Unix socket.
+/// Dropping this guard unlinks `path` ONLY while still holding the lock and ONLY if `path`
+/// still refers to the exact `(dev, ino)` socket created by this instance, then releases the lock.
+#[derive(Debug)]
+struct BoundUnixSocket {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+    _lock_file: std::fs::File,
+}
+
+impl Drop for BoundUnixSocket {
+    fn drop(&mut self) {
+        let _ = remove_bound_socket(&self.path, self.dev, self.ino);
+    }
+}
+
 /// Shared state for all remote seat listeners and `$STATE/host-ctl.sock`.
 pub struct SeatServerHandle {
     pub host: Arc<NativeOsHost>,
@@ -138,6 +155,8 @@ pub struct SeatServerHandle {
     pub ctl_sock_path: PathBuf,
     pub unix_seat_path: Option<PathBuf>,
     pub tcp_addr: Option<SocketAddr>,
+    ctl_socket: Mutex<Option<BoundUnixSocket>>,
+    unix_seat_socket: Mutex<Option<BoundUnixSocket>>,
     sessions: Arc<Mutex<LiveSessions>>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -157,11 +176,14 @@ impl SeatServerHandle {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let ctl_sock_path = cfg.state_dir.join("host-ctl.sock");
-        let ctl_listener = bind_unix_0600(&ctl_sock_path)?;
+        let (ctl_listener, ctl_guard) = bind_unix_0600(&ctl_sock_path)?;
 
-        let unix_listener = match &cfg.unix_seat_path {
-            Some(p) => Some((p.clone(), bind_unix_0600(p)?)),
-            None => None,
+        let (unix_listener, unix_guard) = match &cfg.unix_seat_path {
+            Some(p) => {
+                let (listener, guard) = bind_unix_0600(p)?;
+                (Some((p.clone(), listener)), Some(guard))
+            }
+            None => (None, None),
         };
 
         let (tcp_addr, tcp_listener) = match cfg.tcp_listen {
@@ -183,6 +205,8 @@ impl SeatServerHandle {
             ctl_sock_path,
             unix_seat_path: cfg.unix_seat_path,
             tcp_addr,
+            ctl_socket: Mutex::new(Some(ctl_guard)),
+            unix_seat_socket: Mutex::new(unix_guard),
             sessions,
             shutdown_tx,
         });
@@ -270,13 +294,19 @@ impl SeatServerHandle {
         Ok((ids, disconnected))
     }
 
-    /// Stop all listeners and remove Unix socket files.
+    /// Stop all listeners and remove only the Unix socket inodes bound by this instance.
     pub fn stop(&self) {
         let _ = self.shutdown_tx.send(true);
-        let _ = remove_owned_socket(&self.ctl_sock_path);
-        if let Some(ref p) = self.unix_seat_path {
-            let _ = remove_owned_socket(p);
-        }
+        let _ = self
+            .ctl_socket
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let _ = self
+            .unix_seat_socket
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
     }
 }
 
@@ -286,12 +316,89 @@ impl Drop for SeatServerHandle {
     }
 }
 
-fn remove_owned_socket(path: &Path) -> Result<(), String> {
+fn lock_path_for(sock_path: &Path) -> PathBuf {
+    let mut os = sock_path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+fn acquire_socket_lock(sock_path: &Path) -> Result<std::fs::File, String> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let lock_path = lock_path_for(sock_path);
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&lock_path)
+        .map_err(|e| format!("open socket lock {}: {e}", lock_path.display()))?;
+    let meta = lock_file
+        .metadata()
+        .map_err(|e| format!("stat socket lock {}: {e}", lock_path.display()))?;
+    let euid = unsafe { libc::geteuid() };
+    if !meta.file_type().is_file() || meta.uid() != euid {
+        return Err(format!(
+            "refusing to use socket lock {}: expected an owned regular file",
+            lock_path.display()
+        ));
+    }
+    let fd = lock_file.as_raw_fd();
+    let _ = unsafe { libc::fchmod(fd, 0o600) };
+    loop {
+        let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(lock_file);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            return Err(format!(
+                "unix socket {} is already owned by a live seat server instance",
+                sock_path.display()
+            ));
+        }
+        return Err(format!("flock {}: {err}", lock_path.display()));
+    }
+}
+
+fn remove_stale_owned_socket(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_socket() && meta.uid() == unsafe { libc::geteuid() } => {
-            std::fs::remove_file(path)
-                .map_err(|e| format!("remove socket {}: {e}", path.display()))?;
+            match std::os::unix::net::UnixStream::connect(path) {
+                Ok(_) => {
+                    return Err(format!(
+                        "refusing to replace live unix socket {}",
+                        path.display()
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    return Err(format!(
+                        "refusing to replace live unix socket {}",
+                        path.display()
+                    ));
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                    ) =>
+                {
+                    match std::fs::remove_file(path) {
+                        Ok(()) => {}
+                        Err(rm) if rm.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(rm) => {
+                            return Err(format!("remove stale socket {}: {rm}", path.display()));
+                        }
+                    }
+                }
+                Err(e) => return Err(format!("probe socket {}: {e}", path.display())),
+            }
         }
         Ok(_) => {
             return Err(format!(
@@ -305,13 +412,67 @@ fn remove_owned_socket(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn bind_unix_0600(path: &Path) -> Result<UnixListener, String> {
-    remove_owned_socket(path)?;
+fn remove_bound_socket(path: &Path, expected_dev: u64, expected_ino: u64) -> Result<(), String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    match std::fs::symlink_metadata(path) {
+        Ok(meta)
+            if meta.file_type().is_socket()
+                && meta.uid() == unsafe { libc::geteuid() }
+                && meta.dev() == expected_dev
+                && meta.ino() == expected_ino =>
+        {
+            match std::fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(format!("remove socket {}: {e}", path.display())),
+            }
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("inspect socket {}: {e}", path.display())),
+    }
+}
+
+fn bind_unix_0600(path: &Path) -> Result<(UnixListener, BoundUnixSocket), String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    // Fail fast before creating a companion lockfile if `path` is not an owned Unix socket.
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_socket() && meta.uid() == unsafe { libc::geteuid() } => {}
+        Ok(_) => {
+            return Err(format!(
+                "refusing to replace {}: expected an owned Unix socket",
+                path.display()
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("inspect socket {}: {e}", path.display())),
+    }
+
+    let lock_file = acquire_socket_lock(path)?;
+    remove_stale_owned_socket(path)?;
     let listener =
         UnixListener::bind(path).map_err(|e| format!("bind unix {}: {e}", path.display()))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| format!("chmod 0600 {}: {e}", path.display()))?;
-    Ok(listener)
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_socket() => meta,
+        Ok(_) => {
+            return Err(format!("bound path {} is not a Unix socket", path.display()));
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(path);
+            return Err(format!("stat bound socket {}: {e}", path.display()));
+        }
+    };
+    let guard = BoundUnixSocket {
+        path: path.to_path_buf(),
+        dev: meta.dev(),
+        ino: meta.ino(),
+        _lock_file: lock_file,
+    };
+    if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+        drop(guard);
+        return Err(format!("chmod 0600 {}: {e}", path.display()));
+    }
+    Ok((listener, guard))
 }
 
 async fn handle_ctl_conn(handle: Arc<SeatServerHandle>, stream: tokio::net::UnixStream) {
@@ -1465,5 +1626,62 @@ async fn unix_listener_refuses_existing_regular_file_and_symlink() {
     }
     assert!(link.is_symlink());
     assert_eq!(std::fs::read(file).unwrap(), b"keep");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_unix_listener_preserves_live_socket_and_checks_bound_inode() {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = std::env::temp_dir().join(crate::dev_backend::new_uuid_v4());
+    std::fs::create_dir(&dir).unwrap();
+    let sock = dir.join("host-ctl.sock");
+
+    // First instance acquires lock and binds socket.
+    let (listener1, guard1) = bind_unix_0600(&sock).expect("first bind succeeds");
+    let meta1 = std::fs::symlink_metadata(&sock).unwrap();
+
+    // Second concurrent instance on the same path fails WITHOUT unlinking the live socket.
+    let err = bind_unix_0600(&sock).unwrap_err();
+    assert!(
+        err.contains("already owned"),
+        "expected lock conflict error, got: {err}"
+    );
+    let meta_after = std::fs::symlink_metadata(&sock).unwrap();
+    assert_eq!((meta1.dev(), meta1.ino()), (meta_after.dev(), meta_after.ino()));
+    // Live listener still accepts connections!
+    let client = tokio::net::UnixStream::connect(&sock).await.unwrap();
+    let (_server_stream, _) = listener1.accept().await.unwrap();
+    drop(client);
+
+    // If the path was externally replaced with a different socket inode, dropping guard1 must NOT
+    // unlink the replacement socket!
+    std::fs::remove_file(&sock).unwrap();
+    let _replacement = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let meta_rep = std::fs::symlink_metadata(&sock).unwrap();
+    assert_ne!(meta_rep.ino(), meta1.ino());
+    drop(guard1);
+    drop(listener1);
+    assert!(
+        sock.exists(),
+        "dropping old guard must not unlink a socket with a different (dev, ino)"
+    );
+    assert_eq!(std::fs::symlink_metadata(&sock).unwrap().ino(), meta_rep.ino());
+
+    // Even without our lockfile, bind_unix_0600 refuses to displace a live externally bound listener.
+    let live_err = bind_unix_0600(&sock).unwrap_err();
+    assert!(
+        live_err.contains("live unix socket"),
+        "expected live listener rejection, got: {live_err}"
+    );
+    assert!(sock.exists());
+
+    // Once the live listener is closed (leaving a stale socket file), a fresh bind reclaims it cleanly.
+    drop(_replacement);
+    let (_listener2, guard2) = bind_unix_0600(&sock).expect("stale socket reclaimed cleanly");
+    assert!(sock.exists());
+    drop(guard2);
+    assert!(!sock.exists(), "dropping active guard removes its own bound socket");
+
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -9,7 +9,9 @@ use crate::kernel_rpc::{
 use crate::netd::NativeNetdConfig;
 use crate::overlay::NativeOverlayConfig;
 use crate::pipes::PipeHandle;
-use crate::proc_runner::{WasmRuntime, spawn_and_launch, spawn_process_thread};
+use crate::proc_runner::{
+    WasmRuntime, spawn_and_launch, spawn_and_launch_with_deadline, spawn_process_thread,
+};
 use crate::pty::{PtyInstance, PtyMasterHandle, PtySlaveHandle, PtyTable};
 use crate::release::VerifiedReleaseBundle;
 use abi::Errno;
@@ -244,7 +246,25 @@ impl NativeOsHost {
         if !cfg.recovery {
             let deadline = Instant::now() + cfg.boot_timeout;
             loop {
-                let info = host.inspect_blocking();
+                let info = match host
+                    .kernel
+                    .try_call_sync_deadline(deadline, |reply| KernelCmd::Inspect { reply })
+                {
+                    Ok(info) => info,
+                    Err(Errno::ETIMEDOUT) => {
+                        let _ = host.shutdown_blocking();
+                        return Err(
+                            "timed out waiting for kernel actor while waiting for /run/os/boot-healthy"
+                                .to_string(),
+                        );
+                    }
+                    Err(e) => {
+                        let _ = host.shutdown_blocking();
+                        return Err(format!(
+                            "kernel actor exited before /run/os/boot-healthy ({e:?})"
+                        ));
+                    }
+                };
                 if info.boot_healthy {
                     break;
                 }
@@ -263,7 +283,11 @@ impl NativeOsHost {
                     ));
                 }
                 let seq = host.kernel.wake.current();
-                host.kernel.wake.wait_since(seq, Duration::from_millis(50));
+                host.kernel.wake.wait_since(
+                    seq,
+                    Duration::from_millis(50)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
             }
         }
 
@@ -536,7 +560,7 @@ impl NativeOsHost {
             },
         );
 
-        let pid = spawn_and_launch(
+        let pid = spawn_and_launch_with_deadline(
             &self.kernel,
             &self.runtime,
             SpawnProcessReq {
@@ -558,6 +582,8 @@ impl NativeOsHost {
                 host_owned: true,
                 host_uid: Some(uid),
             },
+            deadline,
+            Some(Arc::clone(&cancel)),
         )?;
 
         let stdin_owned = stdin_bytes.to_owned();
@@ -618,24 +644,17 @@ impl NativeOsHost {
                 stop();
                 return Err(Errno::ETIMEDOUT);
             }
-            let (reply, mut rx) = tokio::sync::oneshot::channel();
-            self.kernel.send_fire_and_forget(KernelCmd::Waitpid {
-                pid: 0,
-                target: pid as i32,
-                options: 1,
-                host_reap: true,
-                reply,
-            });
-            let response = loop {
-                use tokio::sync::oneshot::error::TryRecvError;
-                match rx.try_recv() {
-                    Ok(response) => break response,
-                    Err(TryRecvError::Closed) => break Err(Errno::EIO),
-                    Err(TryRecvError::Empty) if Instant::now() >= deadline => {
-                        break Err(Errno::ETIMEDOUT);
-                    }
-                    Err(TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(1)),
+            let response = match self.kernel.try_call_sync_deadline(deadline, |reply| {
+                KernelCmd::Waitpid {
+                    pid: 0,
+                    target: pid as i32,
+                    options: 1,
+                    host_reap: true,
+                    reply,
                 }
+            }) {
+                Ok(res) => res,
+                Err(e) => Err(e),
             };
             match response {
                 Ok(res) if !res.nothing => break res,
@@ -705,29 +724,7 @@ impl NativeOsHost {
     }
 
     fn close_storage(&self) -> Result<bool, String> {
-        // Ask PID 1 (`init`) to run clean shutdown sequence if still running.
-        let _ = self.kernel.try_call_sync(|reply| KernelCmd::Kill {
-            pid: 1,
-            target: "1".to_string(),
-            signal: 15, // SIGTERM
-            reply,
-        });
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline {
-            let info = self
-                .kernel
-                .try_call_sync(|reply| KernelCmd::Inspect { reply })
-                .ok_or("kernel actor exited before shutdown")?;
-            if !info.pids.contains(&1) {
-                break;
-            }
-            let seq = self.kernel.wake.current();
-            self.kernel.wake.wait_since(seq, Duration::from_millis(50));
-        }
-        // Flush and cleanly close all CowFs stores and terminate the Kernel Actor.
-        self.kernel
-            .try_call_sync(|reply| KernelCmd::Shutdown { reply })
-            .ok_or("kernel actor exited before storage closed")?
+        close_storage_with_timeouts(&self.kernel, Duration::from_secs(3), Duration::from_secs(10))
     }
 
     /// Async clean shutdown wrapper.
@@ -739,11 +736,73 @@ impl NativeOsHost {
     }
 }
 
+fn close_storage_with_timeouts(
+    kernel: &KernelClient,
+    grace_timeout: Duration,
+    close_timeout: Duration,
+) -> Result<bool, String> {
+    let grace_deadline = Instant::now() + grace_timeout;
+    // Ask PID 1 (`init`) to run clean shutdown sequence if still running, bounded by grace_deadline.
+    match kernel.try_call_sync_deadline(grace_deadline, |reply| KernelCmd::Kill {
+        pid: 1,
+        target: "1".to_string(),
+        signal: 15, // SIGTERM
+        reply,
+    }) {
+        Ok(_) => {
+            while Instant::now() < grace_deadline {
+                match kernel.try_call_sync_deadline(grace_deadline, |reply| KernelCmd::Inspect {
+                    reply,
+                }) {
+                    Ok(info) => {
+                        if !info.pids.contains(&1) {
+                            break;
+                        }
+                    }
+                    Err(Errno::ETIMEDOUT) => break,
+                    Err(_) => return Err("kernel actor exited before storage closed".into()),
+                }
+                let seq = kernel.wake.current();
+                kernel.wake.wait_since(
+                    seq,
+                    Duration::from_millis(50)
+                        .min(grace_deadline.saturating_duration_since(Instant::now())),
+                );
+            }
+        }
+        Err(Errno::ETIMEDOUT) => {
+            // Grace window elapsed while actor was stalled; still attempt bounded storage close.
+        }
+        Err(_) => return Err("kernel actor exited before storage closed".into()),
+    }
+
+    // Flush and cleanly close all CowFs stores and terminate the Kernel Actor within close_timeout,
+    // preserving distinct storage-close timeout vs actor-exit vs CowFs-error outcomes.
+    let close_deadline = Instant::now() + close_timeout;
+    match kernel.try_call_sync_deadline(close_deadline, |reply| KernelCmd::Shutdown { reply }) {
+        Ok(res) => res,
+        Err(Errno::ETIMEDOUT) => Err("timed out waiting for kernel actor to close storage".into()),
+        Err(_) => Err("kernel actor exited before storage closed".into()),
+    }
+}
+
 impl Drop for NativeOsHost {
     fn drop(&mut self) {
-        let _ = self.shutdown_blocking();
+        let closed = self.shutdown_blocking();
         if let Some(handle) = self.actor_thread.take() {
-            let _ = handle.join();
+            if closed.is_ok() {
+                let _ = handle.join();
+            } else {
+                // Storage close failed or timed out (e.g. stalled actor); bound Drop wait so
+                // teardown never deadlocks indefinitely.
+                let join_deadline = Instant::now() + Duration::from_millis(200);
+                while !handle.is_finished() && Instant::now() < join_deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if handle.is_finished() {
+                    let _ = handle.join();
+                }
+            }
         }
     }
 }
@@ -875,6 +934,142 @@ mod tests {
             assert_eq!(result.recv().unwrap(), Err("disk failure".into()));
             assert_eq!(first.join().unwrap(), Err("disk failure".into()));
         });
+    }
+
+    #[test]
+    fn exec_spawn_deadline_bounds_stalled_actor_and_marks_cancellation() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let kernel = KernelClient {
+            tx,
+            wake: WakeBus::new(),
+            ptys: PtyTable::new(Arc::new(|_, _| {}), Arc::new(|_, _, _| {})),
+        };
+        let runtime = WasmRuntime::shared().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let started = Instant::now();
+        let res = spawn_and_launch_with_deadline(
+            &kernel,
+            &runtime,
+            SpawnProcessReq {
+                parent_pid: 1,
+                argv: vec!["/bin/true".to_string()],
+                env: Vec::new(),
+                cwd: "/".to_string(),
+                pgroup: None,
+                cgroup: None,
+                service_grant: None,
+                umask: 0o022,
+                fds: BTreeMap::new(),
+                dup_kfds: Vec::new(),
+                close_kfds: Vec::new(),
+                clear_cloexec_kfds: Vec::new(),
+                signals: None,
+                ctty: None,
+                setsid: true,
+                host_owned: true,
+                host_uid: Some(0),
+            },
+            started + Duration::from_millis(40),
+            Some(Arc::clone(&cancel)),
+        );
+        assert_eq!(res, Err(Errno::ETIMEDOUT));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "PrepareSpawn wait must be bounded by deadline"
+        );
+        assert!(
+            cancel.load(Ordering::Acquire),
+            "timed-out PrepareSpawn must mark cancellation flag for actor admission"
+        );
+        match rx.try_recv().unwrap() {
+            KernelCmd::PrepareSpawn {
+                deadline,
+                cancel: cmd_cancel,
+                reply,
+                ..
+            } => {
+                assert!(deadline.is_some());
+                assert!(cmd_cancel.unwrap().load(Ordering::Acquire));
+                assert!(reply.is_closed());
+            }
+            _ => panic!("expected PrepareSpawn command"),
+        }
+    }
+
+    #[test]
+    fn close_storage_bounds_stalled_actor_and_preserves_distinct_outcomes() {
+        // 1. Live but stalled actor -> distinct storage-close timeout outcome shared across callers.
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let stalled_kernel = KernelClient {
+            tx,
+            wake: WakeBus::new(),
+            ptys: PtyTable::new(Arc::new(|_, _| {}), Arc::new(|_, _, _| {})),
+        };
+        let started = Instant::now();
+        let err = close_storage_with_timeouts(
+            &stalled_kernel,
+            Duration::from_millis(30),
+            Duration::from_millis(40),
+        )
+        .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "shutdown must not hang on stalled actor"
+        );
+        assert_eq!(err, "timed out waiting for kernel actor to close storage");
+
+        // 2. Grace loop Inspect stalls, then actor returns an explicit CowFs close error on Shutdown.
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let kernel2 = KernelClient {
+            tx: tx2,
+            wake: WakeBus::new(),
+            ptys: PtyTable::new(Arc::new(|_, _| {}), Arc::new(|_, _, _| {})),
+        };
+        let worker = std::thread::spawn(move || {
+            let mut held_inspect = Vec::new();
+            while let Some(cmd) = rx2.blocking_recv() {
+                match cmd {
+                    KernelCmd::Kill { reply, .. } => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    KernelCmd::Inspect { reply } => {
+                        // Hold Inspect reply so the grace loop hits its deadline.
+                        held_inspect.push(reply);
+                    }
+                    KernelCmd::Shutdown { reply } => {
+                        let _ = reply.send(Err("cowfs close_clean: EIO".into()));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let started2 = Instant::now();
+        let err2 = close_storage_with_timeouts(
+            &kernel2,
+            Duration::from_millis(40),
+            Duration::from_millis(500),
+        )
+        .unwrap_err();
+        worker.join().unwrap();
+        assert!(started2.elapsed() < Duration::from_secs(1));
+        assert_eq!(err2, "cowfs close_clean: EIO");
+
+        // 3. Actor exits (channel closed) -> distinct actor-exited error.
+        let (tx3, rx3) = mpsc::unbounded_channel();
+        drop(rx3);
+        let closed_kernel = KernelClient {
+            tx: tx3,
+            wake: WakeBus::new(),
+            ptys: PtyTable::new(Arc::new(|_, _| {}), Arc::new(|_, _, _| {})),
+        };
+        let err3 = close_storage_with_timeouts(
+            &closed_kernel,
+            Duration::from_millis(40),
+            Duration::from_millis(40),
+        )
+        .unwrap_err();
+        assert_eq!(err3, "kernel actor exited before storage closed");
     }
 }
 

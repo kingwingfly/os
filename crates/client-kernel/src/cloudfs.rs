@@ -497,14 +497,14 @@ pub(crate) struct CloudMountDriver {
     connector: Connector,
     pub(crate) active_pid: Rc<Cell<Option<u32>>>,
     pub(crate) page_sudo: Rc<Cell<bool>>,
-    denied_pids: RefCell<HashSet<u32>>,
+    denied_pids: Rc<RefCell<HashSet<u32>>>,
     opens: RefCell<HashMap<u64, CloudOpenRecord>>,
     next_open_id: Cell<u64>,
     paths: RefCell<HashMap<NodeId, String>>,
     on_lazy_mint: LazyMintSlot,
 }
 
-type LazyMintSlot = RefCell<Option<Rc<dyn Fn(u32)>>>;
+type LazyMintSlot = Rc<RefCell<Option<Rc<dyn Fn(u32)>>>>;
 
 impl CloudMountDriver {
     pub(crate) fn new(
@@ -529,11 +529,11 @@ impl CloudMountDriver {
             connector,
             active_pid,
             page_sudo,
-            denied_pids: RefCell::new(HashSet::new()),
+            denied_pids: Rc::new(RefCell::new(HashSet::new())),
             opens: RefCell::new(HashMap::new()),
             next_open_id: Cell::new(1),
             paths: RefCell::new(paths),
-            on_lazy_mint: RefCell::new(None),
+            on_lazy_mint: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -553,11 +553,11 @@ impl CloudMountDriver {
             connector: Connector::for_sysroot(sysroot_id),
             active_pid: Rc::clone(&self.active_pid),
             page_sudo: Rc::clone(&self.page_sudo),
-            denied_pids: RefCell::new(self.denied_pids.borrow().clone()),
+            denied_pids: Rc::clone(&self.denied_pids),
             opens: RefCell::new(HashMap::new()),
             next_open_id: Cell::new(1),
             paths: RefCell::new(paths),
-            on_lazy_mint: RefCell::new(self.on_lazy_mint.borrow().clone()),
+            on_lazy_mint: Rc::clone(&self.on_lazy_mint),
         })
     }
 
@@ -1794,5 +1794,22 @@ mod tests {
             driver.recheck_proc_cloud_access(pid, binding, &proc_token),
             Err(Errno::EACCES)
         );
+    }
+
+    #[test]
+    fn spawned_sysroot_driver_shares_live_cloud_access_state() {
+        let (_state, driver) = make_test_state_and_driver("inst-cloud-sysroot");
+        // Simulate PID 1 starting cloud-denied before Stage 1 spawns a custom CloudFS sysroot driver.
+        driver.set_cloud_access(1, false);
+        let child = driver.spawn_sysroot_driver("sr:default:default:custom".into());
+        assert!(child.is_pid_cloud_denied(1));
+
+        // Enabling cloud access on PID 1 after Stage 1 MUST unblock the spawned sysroot driver too.
+        driver.set_cloud_access(1, true);
+        assert!(!child.is_pid_cloud_denied(1));
+
+        // Revoking cloud access on another PID after spawn MUST also deny it on spawned drivers.
+        driver.set_cloud_access(42, false);
+        assert!(child.is_pid_cloud_denied(42));
     }
 }

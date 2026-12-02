@@ -224,32 +224,87 @@ pub fn build_native_dev_backend_with_vblk_and_dm(
     }
 }
 
-/// Durably publish a private state file, including its parent directory entry.
+/// Durably publish a private state file, anchoring temp creation, rename, error cleanup, and
+/// parent directory `fsync` to the same pinned parent directory descriptor.
 pub(crate) fn atomic_replace(path: &std::path::Path, bytes: &[u8]) -> Result<(), Errno> {
-    use std::fs::{self, File, OpenOptions};
-    use std::io::Write;
+    use std::fs::OpenOptions;
     use std::os::unix::fs::OpenOptionsExt;
+
+    let target_name = path.file_name().ok_or(Errno::EINVAL)?;
+    if target_name == "." || target_name == ".." {
+        return Err(Errno::EINVAL);
+    }
     let parent = path.parent().ok_or(Errno::EINVAL)?;
     let parent = if parent.as_os_str().is_empty() {
         std::path::Path::new(".")
     } else {
         parent
     };
-    let dir = File::open(parent).map_err(|e| crate::errno::io_err_to_abi(&e))?;
-    let temp = parent.join(format!(".tmp-{}", try_random_hex(16)?));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&temp)
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(parent)
         .map_err(|e| crate::errno::io_err_to_abi(&e))?;
-    let result = file
-        .write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .and_then(|()| fs::rename(&temp, path));
-    if let Err(err) = result {
-        let _ = fs::remove_file(&temp);
+    atomic_replace_in_dir(&dir, target_name, bytes)
+}
+
+fn atomic_replace_in_dir(
+    dir: &std::fs::File,
+    target_name: &std::ffi::OsStr,
+    bytes: &[u8],
+) -> Result<(), Errno> {
+    use std::ffi::CString;
+    use std::fs::File;
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    if target_name.is_empty()
+        || target_name == "."
+        || target_name == ".."
+        || target_name.as_bytes().contains(&b'/')
+    {
+        return Err(Errno::EINVAL);
+    }
+    let target_c = CString::new(target_name.as_bytes()).map_err(|_| Errno::EINVAL)?;
+    let tmp_c =
+        CString::new(format!(".tmp-{}", try_random_hex(16)?)).map_err(|_| Errno::EINVAL)?;
+    let dir_fd = dir.as_raw_fd();
+
+    let tmp_fd = unsafe {
+        libc::openat(
+            dir_fd,
+            tmp_c.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::mode_t,
+        )
+    };
+    if tmp_fd < 0 {
+        return Err(crate::errno::io_err_to_abi(&std::io::Error::last_os_error()));
+    }
+    let mut file = unsafe { File::from_raw_fd(tmp_fd) };
+
+    let write_res = (|| -> std::io::Result<()> {
+        if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        unsafe {
+            libc::unlinkat(dir_fd, tmp_c.as_ptr(), 0);
+        }
+        return Err(crate::errno::io_err_to_abi(&err));
+    }
+
+    if unsafe { libc::renameat(dir_fd, tmp_c.as_ptr(), dir_fd, target_c.as_ptr()) } < 0 {
+        let err = std::io::Error::last_os_error();
+        unsafe {
+            libc::unlinkat(dir_fd, tmp_c.as_ptr(), 0);
+        }
         return Err(crate::errno::io_err_to_abi(&err));
     }
     dir.sync_all().map_err(|e| crate::errno::io_err_to_abi(&e))
@@ -298,5 +353,43 @@ mod tests {
         );
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn atomic_replace_stays_anchored_to_pinned_dirfd_across_parent_rename() {
+        use std::ffi::OsStr;
+        use std::fs::OpenOptions;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let root = std::env::temp_dir().join(new_uuid_v4());
+        let orig = root.join("orig");
+        let moved = root.join("moved");
+        std::fs::create_dir_all(&orig).unwrap();
+
+        let dir_fd = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(&orig)
+            .unwrap();
+
+        // Simulate a concurrent parent directory rename + decoy directory at the old path.
+        std::fs::rename(&orig, &moved).unwrap();
+        std::fs::create_dir(&orig).unwrap();
+        std::fs::write(orig.join("state"), b"decoy").unwrap();
+
+        atomic_replace_in_dir(&dir_fd, OsStr::new("state"), b"pinned-durable").unwrap();
+
+        assert_eq!(std::fs::read(moved.join("state")).unwrap(), b"pinned-durable");
+        assert_eq!(
+            std::fs::metadata(moved.join("state"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read_dir(&moved).unwrap().count(), 1);
+        assert_eq!(std::fs::read(orig.join("state")).unwrap(), b"decoy");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

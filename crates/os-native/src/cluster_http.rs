@@ -22,8 +22,43 @@ use os_cluster_state::{
 use os_cowfs::{OciHttpReply, OciTransport, RemoteHttpReply, RemoteVolumeTransport};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
+
+/// Derived per-attempt storage credential preserving both the authority's issued expiry and
+/// the tighter client-enforced monotonic deadline.
+#[derive(Clone, Debug)]
+pub struct DerivedAttemptCred {
+    pub cred: ServiceCredIssued,
+    pub server_expires: u64,
+    pub monotonic_deadline: Instant,
+}
+
+/// Returns `true` ONLY when `host` identifies a strictly local loopback interface
+/// (`localhost`, `127.0.0.0/8`, `::1`, or IPv4-mapped loopback `::ffff:127.x.x.x`).
+///
+/// `os-native` does not bundle a TLS stack; reusable bootstrap tokens, host proofs, and
+/// `X-Process-Token` credentials MUST NEVER be transmitted over cleartext HTTP/WS to a
+/// non-loopback host (`BOOT-R2-P1-15`). Remote control planes must terminate TLS at a local
+/// loopback proxy.
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match trimmed.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        Err(_) => false,
+    }
+}
 
 /// Persisted node enrollment state stored at `$STATE/kubelet/enrollment.json` (`0600`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -53,6 +88,12 @@ pub(crate) fn canonical_origin(url: &str) -> Result<String, String> {
         return Err("invalid HTTP enrollment endpoint; re-enroll to change origin".into());
     }
     let parsed = ParsedHttpUrl::parse(url)?;
+    if !is_loopback_host(&parsed.host) {
+        return Err(format!(
+            "refusing cleartext HTTP credentials to non-loopback host '{}': use a local loopback TLS proxy (127.0.0.1 / [::1] / localhost)",
+            parsed.host
+        ));
+    }
     let host = if parsed.host_header.starts_with('[') {
         format!(
             "[{}]",
@@ -142,6 +183,8 @@ impl NativeServiceAuthClient {
         req: &AuthRequest,
         extra_headers: &[(String, String)],
     ) -> Result<AuthResponse, String> {
+        // Reject non-loopback cleartext HTTP before sending bootstrap/process credentials.
+        let _ = canonical_origin(&self.base_url)?;
         let url = format!("{}/api/service-auth", self.base_url);
         let body = serde_json::to_vec(req).map_err(|e| e.to_string())?;
         let mut hdrs = vec![("Content-Type".into(), "application/json".into())];
@@ -200,16 +243,18 @@ impl NativeServiceAuthClient {
         &self,
         enroll: &NodeEnrollment,
         workload_id: &str,
+        attempt_generation: u64,
         spec: &os_task_sdk::TaskSpec,
         output: bool,
         ttl_secs: u64,
-    ) -> Result<ServiceCredIssued, String> {
+    ) -> Result<DerivedAttemptCred, String> {
         enroll.validate_endpoint(&self.base_url)?;
         let scope = attempt_scope(&enroll.scope, workload_id, spec, output)?;
         if ttl_secs == 0 {
             return Err("attempt TTL must be positive".into());
         }
         let started = credential_time();
+        let started_mono = Instant::now();
         let req = AuthRequest::DeriveServiceCred(DeriveServiceCred {
             instance_id: enroll.instance_id.clone(),
             host_proof: enroll.host_proof.clone(),
@@ -217,7 +262,9 @@ impl NativeServiceAuthClient {
             scope: scope.clone(),
             cloud_access: false,
             umask: None,
-            cgroup: Some(format!("/services/kubelet/{workload_id}")),
+            cgroup: Some(format!(
+                "/services/kubelet/{workload_id}/attempt-{attempt_generation}"
+            )),
             revoke_parent: false,
             rbps: None,
             wbps: None,
@@ -228,17 +275,28 @@ impl NativeServiceAuthClient {
                 if issued.token.is_empty() || issued.token == enroll.token {
                     return Err("invalid derived credential".into());
                 }
-                let expires = attempt_expiry(started, credential_time(), ttl_secs, issued.expires);
+                let server_expires = issued.expires;
+                let now = credential_time();
+                let expires = attempt_expiry(started, now, ttl_secs, server_expires);
                 if issued.instance_id != enroll.instance_id
                     || issued.cloud_access
                     || expires.is_none()
                     || issued.scope != enroll.scope.attenuate_without_net(&scope)
                 {
-                    self.revoke_tokens(enroll, vec![issued.token]).await?;
+                    let _ = self.revoke_tokens(enroll, vec![issued.token]).await;
                     return Err("invalid scope or expiry on derived storage credential".into());
                 }
-                issued.expires = expires.ok_or("attempt expired during derivation")?;
-                Ok(issued)
+                let effective_expires = expires.ok_or("attempt expired during derivation")?;
+                let remaining_secs = effective_expires.saturating_sub(now);
+                let mono_cap = started_mono + Duration::from_secs(ttl_secs.min(3600));
+                let monotonic_deadline =
+                    (Instant::now() + Duration::from_secs(remaining_secs)).min(mono_cap);
+                issued.expires = effective_expires;
+                Ok(DerivedAttemptCred {
+                    cred: issued,
+                    server_expires,
+                    monotonic_deadline,
+                })
             }
             other => Err(format!("unexpected derive-service-cred reply: {other:?}")),
         }
@@ -398,6 +456,7 @@ impl HttpClusterClient {
         &self,
         prefixes: &[(u64, String, u64)],
     ) -> Result<WsClientConn, String> {
+        let _ = canonical_origin(&self.base_url)?;
         let ws_base = self
             .base_url
             .strip_prefix("http://")
@@ -449,6 +508,8 @@ impl ClusterStore for HttpClusterClient {
         _now_secs: u64,
     ) -> ClusterBoxFuture<'a, Result<ClusterReply, ClusterError>> {
         Box::pin(async move {
+            let _ = canonical_origin(&self.base_url)
+                .map_err(|e| ClusterError::because(Errno::EACCES, e))?;
             let url = format!("{}/api/cluster/rpc", self.base_url);
             let req = ClusterRpcRequest {
                 version: CLUSTER_STATE_PROTOCOL,
@@ -516,6 +577,7 @@ pub struct NativeOciTransport {
     pub base_url: String,
     token: String,
     instance_id: String,
+    attempt_guard: Option<(Arc<AtomicBool>, Instant)>,
 }
 
 impl NativeOciTransport {
@@ -529,7 +591,35 @@ impl NativeOciTransport {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             token: token.into(),
             instance_id: instance_id.into(),
+            attempt_guard: None,
         }
+    }
+
+    pub fn with_attempt_guard(
+        mut self,
+        cancel_flag: Arc<AtomicBool>,
+        monotonic_deadline: Instant,
+    ) -> Self {
+        self.attempt_guard = Some((cancel_flag, monotonic_deadline));
+        self
+    }
+
+    fn effective_http(&self) -> Result<HttpClient, Errno> {
+        let Some((ref cancel, deadline)) = self.attempt_guard else {
+            return Ok(self.http.clone());
+        };
+        if cancel.load(Ordering::Acquire) {
+            return Err(Errno::ECANCELED);
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(Errno::EACCES);
+        };
+        if remaining.is_zero() {
+            return Err(Errno::EACCES);
+        }
+        let mut http = self.http.clone();
+        http.timeout = http.timeout.min(remaining);
+        Ok(http)
     }
 }
 
@@ -546,13 +636,13 @@ impl OciTransport for NativeOciTransport {
         let hdrs = headers.to_vec();
         let body_v = body.to_vec();
         Box::pin(async move {
+            let http = self.effective_http()?;
             if canonical_origin(&full_url).map_err(|_| Errno::EACCES)?
                 != canonical_origin(&self.base_url).map_err(|_| Errno::EACCES)?
             {
                 return Err(Errno::EACCES);
             }
-            let resp = self
-                .http
+            let resp = http
                 .request(&method_s, &full_url, &hdrs, &body_v)
                 .await
                 .map_err(|_| Errno::EIO)?;
@@ -581,6 +671,7 @@ pub struct NativeVolumeTransport {
     token: String,
     instance_id: String,
     started: Instant,
+    attempt_guard: Option<(Arc<AtomicBool>, Instant)>,
 }
 
 impl NativeVolumeTransport {
@@ -595,7 +686,35 @@ impl NativeVolumeTransport {
             token: token.into(),
             instance_id: instance_id.into(),
             started: Instant::now(),
+            attempt_guard: None,
         }
+    }
+
+    pub fn with_attempt_guard(
+        mut self,
+        cancel_flag: Arc<AtomicBool>,
+        monotonic_deadline: Instant,
+    ) -> Self {
+        self.attempt_guard = Some((cancel_flag, monotonic_deadline));
+        self
+    }
+
+    fn effective_http(&self) -> Result<HttpClient, Errno> {
+        let Some((ref cancel, deadline)) = self.attempt_guard else {
+            return Ok(self.http.clone());
+        };
+        if cancel.load(Ordering::Acquire) {
+            return Err(Errno::ECANCELED);
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(Errno::EACCES);
+        };
+        if remaining.is_zero() {
+            return Err(Errno::EACCES);
+        }
+        let mut http = self.http.clone();
+        http.timeout = http.timeout.min(remaining);
+        Ok(http)
     }
 }
 
@@ -618,13 +737,13 @@ impl RemoteVolumeTransport for NativeVolumeTransport {
         hdrs.push(("X-OS-Instance".into(), self.instance_id.clone()));
         let body_v = body.to_vec();
         Box::pin(async move {
+            let http = self.effective_http()?;
             if canonical_origin(&full_url).map_err(|_| Errno::EACCES)?
                 != canonical_origin(&self.base_url).map_err(|_| Errno::EACCES)?
             {
                 return Err(Errno::EACCES);
             }
-            let resp = self
-                .http
+            let resp = http
                 .request(&method_s, &full_url, &hdrs, &body_v)
                 .await
                 .map_err(|_| Errno::EIO)?;
@@ -760,7 +879,7 @@ mod tests {
         std::fs::write(
             &path,
             serde_json::to_vec(&serde_json::json!({
-                "base_url":"http://Example.ORG:80", "cluster":"c", "node_id":"n", "tenant":"t",
+                "base_url":"http://LocalHost:80", "cluster":"c", "node_id":"n", "tenant":"t",
                 "enrollment_id":"e", "ns":"ns", "instance_id":"i", "host_proof":"p",
                 "token":"secret", "scope":{}, "lease_seconds":30, "expires":100
             }))
@@ -773,7 +892,7 @@ mod tests {
         std::fs::write(
             &path,
             serde_json::to_vec(&serde_json::json!({
-                "base_url":"http://Example.ORG:80", "enrolled_origin":"", "cluster":"c",
+                "base_url":"http://LocalHost:80", "enrolled_origin":"", "cluster":"c",
                 "node_id":"n", "tenant":"t", "enrollment_id":"e", "ns":"ns", "instance_id":"i",
                 "host_proof":"p", "token":"secret", "scope":{}, "lease_seconds":30, "expires":100
             }))
@@ -782,11 +901,37 @@ mod tests {
         .unwrap();
         assert!(NodeEnrollment::load(&path).is_err());
 
-        // Explicit canonical `enrolled_origin` loads and enforces strict origin binding.
+        // Non-loopback cleartext HTTP enrollments MUST be rejected (`BOOT-R2-P1-15`)!
+        for remote in [
+            ("http://Example.ORG:80", "http://example.org:80"),
+            ("http://10.0.0.1:8787", "http://10.0.0.1:8787"),
+            ("http://0.0.0.0:8787", "http://0.0.0.0:8787"),
+            ("http://[2001:db8::1]:80", "http://[2001:db8::1]:80"),
+        ] {
+            std::fs::write(
+                &path,
+                serde_json::to_vec(&serde_json::json!({
+                    "base_url": remote.0, "enrolled_origin": remote.1,
+                    "cluster":"c", "node_id":"n", "tenant":"t", "enrollment_id":"e",
+                    "ns":"ns", "instance_id":"i", "host_proof":"p", "token":"secret",
+                    "scope":{}, "lease_seconds":30, "expires":100
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            assert!(
+                NodeEnrollment::load(&path).is_err(),
+                "must reject non-loopback cleartext HTTP {}",
+                remote.0
+            );
+            assert!(canonical_origin(remote.0).is_err());
+        }
+
+        // Explicit canonical loopback `enrolled_origin` loads and enforces strict origin binding.
         std::fs::write(
             &path,
             serde_json::to_vec(&serde_json::json!({
-                "base_url":"http://Example.ORG:80", "enrolled_origin":"http://example.org:80",
+                "base_url":"http://LocalHost:80", "enrolled_origin":"http://localhost:80",
                 "cluster":"c", "node_id":"n", "tenant":"t", "enrollment_id":"e", "ns":"ns",
                 "instance_id":"i", "host_proof":"p", "token":"secret", "scope":{},
                 "lease_seconds":30, "expires":100
@@ -795,24 +940,56 @@ mod tests {
         )
         .unwrap();
         let mut en = NodeEnrollment::load(&path).unwrap();
-        en.set_endpoint("http://example.org/path").unwrap();
+        en.set_endpoint("http://localhost/path").unwrap();
         for url in [
-            "http://other.org",
-            "http://example.org:81",
-            "https://example.org",
-            "http://example.org@other.org",
-            "ws://example.org",
+            "http://127.0.0.1:80",
+            "http://localhost:81",
+            "https://localhost",
+            "http://localhost@127.0.0.1",
+            "ws://localhost",
+            "http://example.org:80",
         ] {
             assert!(en.set_endpoint(url).is_err());
         }
         en.save_0600(&path).unwrap();
         let mut tampered = NodeEnrollment::load(&path).unwrap();
-        tampered.base_url = "http://different".into();
+        tampered.base_url = "http://127.0.0.1:9999".into();
         assert!(HttpClusterClient::from_enrollment(&tampered).is_err());
+        assert_eq!(
+            canonical_origin("http://127.0.0.1:8787").unwrap(),
+            "http://127.0.0.1:8787"
+        );
         assert!(
             canonical_origin("http://[::1]").unwrap()
                 == canonical_origin("http://[0:0:0:0:0:0:0:1]:80").unwrap()
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn non_loopback_cleartext_auth_and_expired_attempt_transports_fail_closed() {
+        let remote_auth = NativeServiceAuthClient::new("http://example.com:8787");
+        let err = remote_auth
+            .exchange_bootstrap("osbt_secret", "inst-1", "proof-1")
+            .await
+            .unwrap_err();
+        assert!(err.contains("non-loopback"), "unexpected error: {err}");
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let expired = Instant::now() - Duration::from_secs(1);
+        let oci = NativeOciTransport::new("http://127.0.0.1:8787", "tok", "inst")
+            .with_attempt_guard(Arc::clone(&cancel), expired);
+        assert_eq!(
+            oci.request("GET", "/v2/", &[], &[]).await.unwrap_err(),
+            Errno::EACCES
+        );
+
+        let vol = NativeVolumeTransport::new("http://127.0.0.1:8787", "tok", "inst")
+            .with_attempt_guard(Arc::clone(&cancel), Instant::now() + Duration::from_secs(60));
+        cancel.store(true, Ordering::Release);
+        assert!(matches!(
+            vol.fetch("GET", "/api/volumes/v1", &[], &[]).await,
+            Err(Errno::ECANCELED)
+        ));
     }
 }

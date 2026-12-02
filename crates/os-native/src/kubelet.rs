@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Notify, watch};
@@ -101,7 +101,187 @@ struct AttemptCredentials {
     input: String,
     output: String,
     expires_at: u64,
+    server_expires_at: u64,
+    monotonic_deadline: Instant,
     expiry_task: Option<tokio::task::AbortHandle>,
+}
+
+/// Retrying revocation queue so transient network blips never leave expired/canceled attempt
+/// bearer tokens unrevoked until server expiry (`BOOT-R2-P1-16`).
+#[derive(Default)]
+struct PendingRevocations {
+    tokens: Mutex<HashMap<String, u64>>,
+    notify: Notify,
+}
+
+impl PendingRevocations {
+    fn enqueue(&self, items: impl IntoIterator<Item = (String, u64)>) {
+        let now = crate::cluster_http::credential_time();
+        let mut guard = self.tokens.lock().unwrap();
+        let mut added = false;
+        for (tok, server_exp) in items {
+            if !tok.is_empty() && server_exp > now {
+                guard
+                    .entry(tok)
+                    .and_modify(|e| *e = (*e).max(server_exp))
+                    .or_insert(server_exp);
+                added = true;
+            }
+        }
+        drop(guard);
+        if added {
+            self.notify.notify_one();
+        }
+    }
+
+    fn take_batch(&self) -> Vec<(String, u64)> {
+        let now = crate::cluster_http::credential_time();
+        let mut guard = self.tokens.lock().unwrap();
+        guard.retain(|_, exp| *exp > now);
+        guard.drain().collect()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.tokens.lock().unwrap().len()
+    }
+}
+
+/// Generation-tagged monotonic lease state shared between the independent self-fencing watchdog
+/// (ZERO network I/O) and the network keepalive / auth-renewal tasks (`BOOT-R2-P1-17`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LeaseEpochState {
+    lease_generation: u64,
+    lease_id: u64,
+    fence_deadline_ms: u64,
+    fenced: bool,
+}
+
+struct LeaseWatchdogState {
+    inner: Mutex<LeaseEpochState>,
+    changed: Notify,
+}
+
+impl LeaseWatchdogState {
+    fn new(lease_id: u64, fence_deadline_ms: u64) -> Self {
+        Self {
+            inner: Mutex::new(LeaseEpochState {
+                lease_generation: 1,
+                lease_id,
+                fence_deadline_ms,
+                fenced: false,
+            }),
+            changed: Notify::new(),
+        }
+    }
+
+    fn snapshot(&self) -> LeaseEpochState {
+        *self.inner.lock().unwrap()
+    }
+
+    fn install_lease(&self, lease_id: u64, fence_deadline_ms: u64) -> u64 {
+        let mut guard = self.inner.lock().unwrap();
+        guard.lease_generation = guard.lease_generation.saturating_add(1);
+        guard.lease_id = lease_id;
+        guard.fence_deadline_ms = fence_deadline_ms;
+        guard.fenced = false;
+        let lease_gen = guard.lease_generation;
+        drop(guard);
+        self.changed.notify_waiters();
+        lease_gen
+    }
+
+    /// Advance the monotonic self-fence deadline ONLY if the response belongs to the currently
+    /// active, unfenced `(lease_generation, lease_id)`. Stale keepalive replies from an older or
+    /// already-fenced lease generation can NEVER un-fence the node or push back the deadline.
+    fn advance_deadline_for_generation(
+        &self,
+        expected_gen: u64,
+        expected_lease_id: u64,
+        new_deadline_ms: u64,
+    ) -> bool {
+        if new_deadline_ms == 0 {
+            return false;
+        }
+        let mut guard = self.inner.lock().unwrap();
+        if guard.fenced
+            || guard.lease_generation != expected_gen
+            || guard.lease_id != expected_lease_id
+        {
+            return false;
+        }
+        if new_deadline_ms > guard.fence_deadline_ms {
+            guard.fence_deadline_ms = new_deadline_ms;
+            drop(guard);
+            self.changed.notify_waiters();
+        }
+        true
+    }
+
+    /// Trigger self-fencing, bumping `lease_generation` so any in-flight renewal for the fenced
+    /// lease is guaranteed to be rejected.
+    fn trigger_fence(&self, expected_gen: Option<u64>) -> bool {
+        let mut guard = self.inner.lock().unwrap();
+        if let Some(exp) = expected_gen
+            && guard.lease_generation != exp
+        {
+            return false;
+        }
+        if guard.fenced {
+            return false;
+        }
+        guard.fenced = true;
+        guard.fence_deadline_ms = 0;
+        guard.lease_generation = guard.lease_generation.saturating_add(1);
+        drop(guard);
+        self.changed.notify_waiters();
+        true
+    }
+}
+
+fn cancel_all_active_attempts(active: &ActiveAttempts) {
+    for a in active.lock().unwrap().values() {
+        a.cancel_flag.store(true, Ordering::SeqCst);
+    }
+}
+
+fn spawn_monotonic_fence_watchdog(
+    lease_state: Arc<LeaseWatchdogState>,
+    active: ActiveAttempts,
+    fenced_flag: Arc<AtomicBool>,
+    wake_main: Arc<Notify>,
+    mono_origin: Instant,
+    mut stop: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            if *stop.borrow() {
+                break;
+            }
+            let snap = lease_state.snapshot();
+            if snap.fenced || snap.fence_deadline_ms == 0 {
+                tokio::select! {
+                    _ = stop.changed() => break,
+                    _ = lease_state.changed.notified() => continue,
+                }
+            }
+            let now_m = mono_origin.elapsed().as_millis() as u64;
+            if now_m >= snap.fence_deadline_ms {
+                if lease_state.trigger_fence(Some(snap.lease_generation)) {
+                    fenced_flag.store(true, Ordering::SeqCst);
+                    cancel_all_active_attempts(&active);
+                    wake_main.notify_one();
+                }
+                continue;
+            }
+            let wait_ms = snap.fence_deadline_ms.saturating_sub(now_m).min(100);
+            tokio::select! {
+                _ = stop.changed() => break,
+                _ = lease_state.changed.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(wait_ms.max(1))) => {}
+            }
+        }
+    })
 }
 
 /// Options for running `NativeKubeletRuntime`.
@@ -148,6 +328,7 @@ struct NativeSandboxRunner {
     auth_client: NativeServiceAuthClient,
     store_dir: PathBuf,
     active: ActiveAttempts,
+    revocations: Arc<PendingRevocations>,
 }
 
 impl SandboxRunner for NativeSandboxRunner {
@@ -177,6 +358,7 @@ impl SandboxRunner for NativeSandboxRunner {
                 self.auth_client.derive_attempt_storage_cred(
                     &self.enroll,
                     &req.workload_id,
+                    req.attempt_generation,
                     &req.spec,
                     output,
                     ttl,
@@ -187,9 +369,15 @@ impl SandboxRunner for NativeSandboxRunner {
                 match derive(true).await {
                     Ok(output) => Ok((read, output)),
                     Err(err) => {
-                        self.auth_client
-                            .revoke_tokens(&self.enroll, vec![read.token])
-                            .await?;
+                        if self
+                            .auth_client
+                            .revoke_tokens(&self.enroll, vec![read.cred.token.clone()])
+                            .await
+                            .is_err()
+                        {
+                            self.revocations
+                                .enqueue([(read.cred.token, read.server_expires)]);
+                        }
                         Err(err)
                     }
                 }
@@ -205,33 +393,40 @@ impl SandboxRunner for NativeSandboxRunner {
                 }
                 ClusterError::because(Errno::EACCES, err)
             })?;
-            let expires_at = output.expires.min(read.expires);
+            let expires_at = output.cred.expires.min(read.cred.expires);
+            let server_expires_at = output.server_expires.max(read.server_expires);
+            let monotonic_deadline = output.monotonic_deadline.min(read.monotonic_deadline);
             let installed = {
                 let mut active = self.active.lock().unwrap();
                 if let Some(attempt) = active.get_mut(&key).filter(|a| {
                     Arc::ptr_eq(&a.cancel_flag, &cancel_flag)
                         && !a.cancel_flag.load(Ordering::Acquire)
+                        && Instant::now() < monotonic_deadline
                         && expires_at > crate::cluster_http::credential_time()
                 }) {
-                    // ServiceAuth v2 has no requested TTL on DeriveServiceCred. Enforce the
-                    // shorter attempt deadline on lookup and revoke both bearer tokens at expiry.
-                    let client = self.auth_client.clone();
-                    let enroll = self.enroll.clone();
-                    let tokens = vec![read.token.clone(), output.token.clone()];
+                    // Enforce the shorter monotonic attempt deadline locally AND enqueue both
+                    // bearer tokens into the retrying server revocation loop at expiry.
+                    let revocations = Arc::clone(&self.revocations);
+                    let tokens = [
+                        (read.cred.token.clone(), read.server_expires),
+                        (output.cred.token.clone(), output.server_expires),
+                    ];
                     let flag = cancel_flag.clone();
-                    let remaining = Duration::from_secs(
-                        expires_at.saturating_sub(crate::cluster_http::credential_time()),
-                    );
                     let expiry_task = tokio::spawn(async move {
-                        tokio::time::sleep(remaining).await;
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(
+                            monotonic_deadline,
+                        ))
+                        .await;
                         flag.store(true, Ordering::Release);
-                        let _ = client.revoke_tokens(&enroll, tokens).await;
+                        revocations.enqueue(tokens);
                     })
                     .abort_handle();
                     attempt.credentials = Some(AttemptCredentials {
-                        input: read.token.clone(),
-                        output: output.token.clone(),
+                        input: read.cred.token.clone(),
+                        output: output.cred.token.clone(),
                         expires_at,
+                        server_expires_at,
+                        monotonic_deadline,
                         expiry_task: Some(expiry_task),
                     });
                     true
@@ -240,10 +435,20 @@ impl SandboxRunner for NativeSandboxRunner {
                 }
             };
             if !installed {
-                let _ = self
+                if self
                     .auth_client
-                    .revoke_tokens(&self.enroll, vec![read.token, output.token])
-                    .await;
+                    .revoke_tokens(
+                        &self.enroll,
+                        vec![read.cred.token.clone(), output.cred.token.clone()],
+                    )
+                    .await
+                    .is_err()
+                {
+                    self.revocations.enqueue([
+                        (read.cred.token, read.server_expires),
+                        (output.cred.token, output.server_expires),
+                    ]);
+                }
                 return Err(ClusterError::because(
                     Errno::ECANCELED,
                     "attempt expired or canceled during credential derivation",
@@ -264,8 +469,9 @@ impl SandboxRunner for NativeSandboxRunner {
                 extra_inputs: req.spec.extra_inputs.clone(),
                 remote_auth: Some(SandboxRemoteAuth {
                     base_url: self.enroll.base_url.clone(),
-                    storage_token: read.token,
+                    storage_token: read.cred.token,
                     instance_id: self.enroll.instance_id.clone(),
+                    attempt_deadline: Some(monotonic_deadline),
                 }),
                 memory_max_bytes: req.spec.memory_max_bytes,
                 pids_max: req.spec.pids_max,
@@ -381,15 +587,21 @@ impl SandboxRunner for NativeSandboxRunner {
                     })
                     .await;
                 }
-                if let Some(creds) = att.credentials
-                    && self
+                if let Some(creds) = att.credentials {
+                    if let Some(task) = creds.expiry_task {
+                        task.abort();
+                    }
+                    if self
                         .auth_client
-                        .revoke_tokens(&self.enroll, vec![creds.input, creds.output])
+                        .revoke_tokens(&self.enroll, vec![creds.input.clone(), creds.output.clone()])
                         .await
-                        .is_ok()
-                    && let Some(task) = creds.expiry_task
-                {
-                    task.abort();
+                        .is_err()
+                    {
+                        self.revocations.enqueue([
+                            (creds.input, creds.server_expires_at),
+                            (creds.output, creds.server_expires_at),
+                        ]);
+                    }
                 }
             }
         })
@@ -403,22 +615,42 @@ struct NativeArtifactStager {
 }
 
 impl NativeArtifactStager {
-    fn current_storage_token(
+    fn current_storage_guard(
         &self,
         workload_id: &str,
         generation: u64,
-    ) -> Result<String, ClusterError> {
+    ) -> Result<(String, Arc<AtomicBool>, Instant), ClusterError> {
+        let now = crate::cluster_http::credential_time();
+        let now_mono = Instant::now();
         self.active
             .lock()
             .unwrap()
             .get(&(workload_id.to_owned(), generation))
             .filter(|a| !a.cancel_flag.load(Ordering::Acquire))
-            .and_then(|a| a.credentials.as_ref())
-            .filter(|cred| cred.expires_at > crate::cluster_http::credential_time())
-            .map(|cred| cred.output.clone())
+            .and_then(|a| {
+                a.credentials.as_ref().and_then(|cred| {
+                    (cred.expires_at > now && now_mono < cred.monotonic_deadline).then(|| {
+                        (
+                            cred.output.clone(),
+                            Arc::clone(&a.cancel_flag),
+                            cred.monotonic_deadline,
+                        )
+                    })
+                })
+            })
             .ok_or_else(|| {
                 ClusterError::because(Errno::EACCES, "missing or expired attempt credential")
             })
+    }
+
+    #[cfg(test)]
+    fn current_storage_token(
+        &self,
+        workload_id: &str,
+        generation: u64,
+    ) -> Result<String, ClusterError> {
+        self.current_storage_guard(workload_id, generation)
+            .map(|(tok, _, _)| tok)
     }
 }
 
@@ -441,7 +673,8 @@ impl ArtifactStager for NativeArtifactStager {
                 req.workload_id, req.attempt_generation, req.node_generation
             );
             let base_url = self.enroll.base_url.clone();
-            let token = self.current_storage_token(&req.workload_id, req.attempt_generation)?;
+            let (token, cancel_flag, deadline) =
+                self.current_storage_guard(&req.workload_id, req.attempt_generation)?;
             let instance_id = self.enroll.instance_id.clone();
             let store_dir = self.store_dir.clone();
             let vol_id = VolumeId(out_vol_id.clone());
@@ -457,8 +690,10 @@ impl ArtifactStager for NativeArtifactStager {
                 local.block_on(&rt, async move {
                     let hs = Rc::new(NativeSqliteHeadStore::open(&store_dir)?);
                     let ps = Rc::new(NativePackStore::open(&store_dir)?);
-                    let transport =
-                        Rc::new(NativeOciTransport::new(&base_url, &token, &instance_id));
+                    let transport = Rc::new(
+                        NativeOciTransport::new(&base_url, &token, &instance_id)
+                            .with_attempt_guard(cancel_flag, deadline),
+                    );
                     let client = OciClient::new(&base_url, transport);
                     let mut opts = OciPushOptions::default();
                     opts.extra_annotations
@@ -488,7 +723,8 @@ impl ArtifactStager for NativeArtifactStager {
     ) -> ClusterBoxFuture<'a, Result<String, ClusterError>> {
         Box::pin(async move {
             let base_url = self.enroll.base_url.clone();
-            let token = self.current_storage_token(&req.workload_id, req.attempt_generation)?;
+            let (token, cancel_flag, deadline) =
+                self.current_storage_guard(&req.workload_id, req.attempt_generation)?;
             let instance_id = self.enroll.instance_id.clone();
             let repo = staged.repo.clone();
             let digest = staged.manifest_digest.clone();
@@ -502,8 +738,10 @@ impl ArtifactStager for NativeArtifactStager {
                     .map_err(|_| Errno::EIO)?;
                 let local = tokio::task::LocalSet::new();
                 local.block_on(&rt, async move {
-                    let transport =
-                        Rc::new(NativeOciTransport::new(&base_url, &token, &instance_id));
+                    let transport = Rc::new(
+                        NativeOciTransport::new(&base_url, &token, &instance_id)
+                            .with_attempt_guard(cancel_flag, deadline),
+                    );
                     let client = OciClient::new(&base_url, transport);
                     let (_d, mt, raw) = client.get_manifest(&repo, &digest).await?;
                     let _ = client.put_manifest(&repo, &result_tag, &mt, &raw).await?;
@@ -525,7 +763,8 @@ impl ArtifactStager for NativeArtifactStager {
     ) -> ClusterBoxFuture<'a, ()> {
         Box::pin(async move {
             let base_url = self.enroll.base_url.clone();
-            let Ok(token) = self.current_storage_token(&req.workload_id, req.attempt_generation)
+            let Ok((token, cancel_flag, deadline)) =
+                self.current_storage_guard(&req.workload_id, req.attempt_generation)
             else {
                 return;
             };
@@ -543,8 +782,10 @@ impl ArtifactStager for NativeArtifactStager {
                 };
                 let local = tokio::task::LocalSet::new();
                 local.block_on(&rt, async move {
-                    let transport =
-                        Rc::new(NativeOciTransport::new(&base_url, &token, &instance_id));
+                    let transport = Rc::new(
+                        NativeOciTransport::new(&base_url, &token, &instance_id)
+                            .with_attempt_guard(cancel_flag, deadline),
+                    );
                     let client = OciClient::new(&base_url, transport);
                     let _ = client.delete_manifest(&repo, &staging_tag).await;
                     let _ = client.delete_manifest(&repo, &digest).await;
@@ -622,23 +863,34 @@ pub async fn run_native_kubelet_loop(
     );
 
     let active: ActiveAttempts = Arc::default();
+    let revocations = Arc::new(PendingRevocations::default());
     let work_notify = Arc::new(Notify::new());
     let fenced_flag = Arc::new(AtomicBool::new(false));
     let auth_revoked_flag = Arc::new(AtomicBool::new(false));
-    let shared_lease_id = Arc::new(AtomicU64::new(lease_state.lease_id));
-    let shared_fence_deadline = Arc::new(AtomicU64::new(lease_state.self_fence_deadline_ms));
+    let lease_watchdog = Arc::new(LeaseWatchdogState::new(
+        lease_state.lease_id,
+        lease_state.self_fence_deadline_ms,
+    ));
 
-    // Task 1: ClusterState LeaseKeepAlive + self-fencing watchdog + ServiceAuth RenewInstance.
+    // Task 1a: Independent monotonic self-fencing watchdog (ZERO network I/O!).
+    // Never waits behind stalled 20s cluster HTTP or 30s auth-renewal calls (`BOOT-R2-P1-17`).
+    let watchdog_task = spawn_monotonic_fence_watchdog(
+        Arc::clone(&lease_watchdog),
+        Arc::clone(&active),
+        Arc::clone(&fenced_flag),
+        Arc::clone(&work_notify),
+        boot_mono,
+        stop_rx.clone(),
+    );
+
+    // Task 1b: Independent ClusterState LeaseKeepAlive loop (strictly generation-checked!).
     let keepalive_task = {
         let cc = cluster_client.clone();
-        let ac = auth_client.clone();
-        let en = enroll.clone();
         let gr = grant.clone();
         let act = Arc::clone(&active);
         let fenced = Arc::clone(&fenced_flag);
         let auth_revoked = Arc::clone(&auth_revoked_flag);
-        let lid_atom = Arc::clone(&shared_lease_id);
-        let deadline_atom = Arc::clone(&shared_fence_deadline);
+        let lw = Arc::clone(&lease_watchdog);
         let ttl = lease_state.ttl_secs;
         let mut stop = stop_rx.clone();
         let mono_origin = boot_mono;
@@ -648,80 +900,98 @@ pub async fn run_native_kubelet_loop(
             let ka_period = Duration::from_secs((ttl / 3).max(1));
             let mut ka_tick = tokio::time::interval(ka_period);
             ka_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut auth_tick = tokio::time::interval(Duration::from_secs(30));
-            auth_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut fence_check = tokio::time::interval(Duration::from_millis(250));
-            fence_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
             loop {
                 tokio::select! {
                     _ = stop.changed() => break,
-                    _ = fence_check.tick() => {
-                        let now_m = mono_origin.elapsed().as_millis() as u64;
-                        let dl = deadline_atom.load(Ordering::SeqCst);
-                        if dl > 0 && now_m >= dl {
-                            fenced.store(true, Ordering::SeqCst);
-                            for a in act.lock().unwrap().values() {
-                                a.cancel_flag.store(true, Ordering::SeqCst);
-                            }
-                            wake_main.notify_one();
-                        }
-                    }
                     _ = ka_tick.tick() => {
-                        let lid = lid_atom.load(Ordering::SeqCst);
-                        if lid == 0 {
+                        let snap = lw.snapshot();
+                        if snap.fenced || snap.lease_id == 0 || snap.fence_deadline_ms == 0 {
                             continue;
                         }
                         let send_m = mono_origin.elapsed().as_millis() as u64;
-                        let dl = deadline_atom.load(Ordering::SeqCst);
-                        if dl > 0 && send_m >= dl {
-                            fenced.store(true, Ordering::SeqCst);
-                            for a in act.lock().unwrap().values() {
-                                a.cancel_flag.store(true, Ordering::SeqCst);
+                        if send_m >= snap.fence_deadline_ms {
+                            if lw.trigger_fence(Some(snap.lease_generation)) {
+                                fenced.store(true, Ordering::SeqCst);
+                                cancel_all_active_attempts(&act);
+                                wake_main.notify_one();
                             }
-                            wake_main.notify_one();
                             continue;
                         }
+                        let budget = Duration::from_millis(
+                            snap.fence_deadline_ms.saturating_sub(send_m).max(1),
+                        );
                         use os_cluster_state::ClusterStore;
-                        match cc
-                            .rpc(
-                                &gr,
-                                os_cluster_state::ClusterCall::LeaseKeepAlive { lease_id: lid },
-                                now_unix_secs(),
-                            )
-                            .await
-                        {
-                            Ok(os_cluster_state::ClusterReply::LeaseKeptAlive { ttl_secs, .. }) => {
+                        let rpc_fut = cc.rpc(
+                            &gr,
+                            os_cluster_state::ClusterCall::LeaseKeepAlive {
+                                lease_id: snap.lease_id,
+                            },
+                            now_unix_secs(),
+                        );
+                        match tokio::time::timeout(budget, rpc_fut).await {
+                            Ok(Ok(os_cluster_state::ClusterReply::LeaseKeptAlive {
+                                ttl_secs,
+                                ..
+                            })) => {
                                 let new_dl = os_task_sdk::agent::compute_self_fence_deadline_ms(
                                     send_m, ttl_secs,
                                 );
-                                deadline_atom.store(new_dl, Ordering::SeqCst);
+                                // Only advances deadline if this exact `(generation, lease_id)`
+                                // is still active and unfenced.
+                                lw.advance_deadline_for_generation(
+                                    snap.lease_generation,
+                                    snap.lease_id,
+                                    new_dl,
+                                );
                             }
-                            Err(e) if matches!(e.errno, Errno::ENOENT | Errno::EACCES | Errno::ESTALE) => {
-                                fenced.store(true, Ordering::SeqCst);
-                                deadline_atom.store(0, Ordering::SeqCst);
+                            Ok(Err(e))
+                                if matches!(e.errno, Errno::ENOENT | Errno::EACCES | Errno::ESTALE) =>
+                            {
                                 if e.errno == Errno::EACCES {
                                     auth_revoked.store(true, Ordering::SeqCst);
                                 }
-                                for a in act.lock().unwrap().values() {
-                                    a.cancel_flag.store(true, Ordering::SeqCst);
+                                if lw.trigger_fence(Some(snap.lease_generation)) {
+                                    fenced.store(true, Ordering::SeqCst);
+                                    cancel_all_active_attempts(&act);
+                                    wake_main.notify_one();
                                 }
-                                wake_main.notify_one();
                             }
                             _ => {}
                         }
                     }
+                }
+            }
+        })
+    };
+
+    // Task 1c: Independent ServiceAuth RenewInstance task (never blocks keepalive or watchdog!).
+    let auth_renew_task = {
+        let ac = auth_client.clone();
+        let en = enroll.clone();
+        let act = Arc::clone(&active);
+        let fenced = Arc::clone(&fenced_flag);
+        let auth_revoked = Arc::clone(&auth_revoked_flag);
+        let lw = Arc::clone(&lease_watchdog);
+        let mut stop = stop_rx.clone();
+        let wake_main = Arc::clone(&work_notify);
+
+        tokio::spawn(async move {
+            let mut auth_tick = tokio::time::interval(Duration::from_secs(30));
+            auth_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+            loop {
+                tokio::select! {
+                    _ = stop.changed() => break,
                     _ = auth_tick.tick() => {
                         match ac.renew_node_instance(&en).await {
                             Ok(res) => {
                                 if res.revoked.iter().any(|t| t == &en.token) {
                                     eprintln!("os-native kubelet: node token revoked on renew");
                                     auth_revoked.store(true, Ordering::SeqCst);
+                                    lw.trigger_fence(None);
                                     fenced.store(true, Ordering::SeqCst);
-                                    deadline_atom.store(0, Ordering::SeqCst);
-                                    for a in act.lock().unwrap().values() {
-                                        a.cancel_flag.store(true, Ordering::SeqCst);
-                                    }
+                                    cancel_all_active_attempts(&act);
                                     wake_main.notify_one();
                                     break;
                                 }
@@ -730,16 +1000,50 @@ pub async fn run_native_kubelet_loop(
                                 eprintln!("os-native kubelet: renew_node_instance failed: {err}");
                                 if err.contains("403") || err.contains("404") || err.contains("EACCES") {
                                     auth_revoked.store(true, Ordering::SeqCst);
+                                    lw.trigger_fence(None);
                                     fenced.store(true, Ordering::SeqCst);
-                                    deadline_atom.store(0, Ordering::SeqCst);
-                                    for a in act.lock().unwrap().values() {
-                                        a.cancel_flag.store(true, Ordering::SeqCst);
-                                    }
+                                    cancel_all_active_attempts(&act);
                                     wake_main.notify_one();
                                     break;
                                 }
                             }
                         }
+                    }
+                }
+            }
+        })
+    };
+
+    // Task 1d: Retrying per-attempt bearer-token revocation task (`BOOT-R2-P1-16`).
+    let revocation_task = {
+        let ac = auth_client.clone();
+        let en = enroll.clone();
+        let queue = Arc::clone(&revocations);
+        let mut stop = stop_rx.clone();
+
+        tokio::spawn(async move {
+            let mut backoff_secs = 1u64;
+            loop {
+                let batch = queue.take_batch();
+                if batch.is_empty() {
+                    backoff_secs = 1;
+                    tokio::select! {
+                        _ = stop.changed() => break,
+                        _ = queue.notify.notified() => continue,
+                    }
+                }
+                let raw_tokens: Vec<String> = batch.iter().map(|(t, _)| t.clone()).collect();
+                match ac.revoke_tokens(&en, raw_tokens).await {
+                    Ok(_) => {
+                        backoff_secs = 1;
+                    }
+                    Err(_) => {
+                        queue.enqueue(batch);
+                        tokio::select! {
+                            _ = stop.changed() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                        }
+                        backoff_secs = (backoff_secs * 2).min(15);
                     }
                 }
             }
@@ -825,6 +1129,7 @@ pub async fn run_native_kubelet_loop(
         auth_client: auth_client.clone(),
         store_dir: store_dir.clone(),
         active: Arc::clone(&active),
+        revocations: Arc::clone(&revocations),
     };
     let stager = NativeArtifactStager {
         enroll: enroll.clone(),
@@ -852,19 +1157,27 @@ pub async fn run_native_kubelet_loop(
         }
 
         // Sync latest keepalive deadline into engine's lease view.
-        engine.update_self_fence_deadline_ms(shared_fence_deadline.load(Ordering::SeqCst));
+        let lease_snap = lease_watchdog.snapshot();
+        engine.update_self_fence_deadline_ms(if lease_snap.fenced {
+            0
+        } else {
+            lease_snap.fence_deadline_ms
+        });
 
         // If self-fenced (e.g. after SIGSTOP/SIGCONT or network blip), re-register cleanly with
         // a strictly higher monotonic `node_generation`!
-        if fenced_flag.load(Ordering::SeqCst) || engine.is_self_fenced(mono_ms()) {
+        if fenced_flag.load(Ordering::SeqCst) || lease_snap.fenced || engine.is_self_fenced(mono_ms())
+        {
             if auth_revoked_flag.load(Ordering::SeqCst) {
                 break;
             }
             match engine.register(now_unix_secs(), mono_ms()).await {
                 Ok(new_lease) => {
+                    lease_watchdog.install_lease(
+                        new_lease.lease_id,
+                        new_lease.self_fence_deadline_ms,
+                    );
                     fenced_flag.store(false, Ordering::SeqCst);
-                    shared_lease_id.store(new_lease.lease_id, Ordering::SeqCst);
-                    shared_fence_deadline.store(new_lease.self_fence_deadline_ms, Ordering::SeqCst);
                     eprintln!(
                         "os-native kubelet: re-registered node={} gen={} lease_id={}",
                         enroll.node_id, new_lease.node_generation, new_lease.lease_id
@@ -885,10 +1198,14 @@ pub async fn run_native_kubelet_loop(
 
         match engine
             .poll_and_execute_one_live(&runner, &stager, now_unix_secs, mono_ms, || {
-                if fenced_flag.load(Ordering::SeqCst) || auth_revoked_flag.load(Ordering::SeqCst) {
+                let snap = lease_watchdog.snapshot();
+                if fenced_flag.load(Ordering::SeqCst)
+                    || auth_revoked_flag.load(Ordering::SeqCst)
+                    || snap.fenced
+                {
                     Some(0)
                 } else {
-                    Some(shared_fence_deadline.load(Ordering::SeqCst))
+                    Some(snap.fence_deadline_ms)
                 }
             })
             .await
@@ -914,6 +1231,7 @@ pub async fn run_native_kubelet_loop(
                     "os-native kubelet: rejected wid={workload_id} attempt={attempt_generation} reason={failure:?}"
                 );
                 if failure == FencedPublishFailure::NodeFenced {
+                    lease_watchdog.trigger_fence(None);
                     fenced_flag.store(true, Ordering::SeqCst);
                 }
                 continue;
@@ -927,6 +1245,7 @@ pub async fn run_native_kubelet_loop(
                     "os-native kubelet: aborted wid={workload_id} attempt={attempt_generation} errno={errno:?}"
                 );
                 if errno == Errno::ESTALE {
+                    lease_watchdog.trigger_fence(None);
                     fenced_flag.store(true, Ordering::SeqCst);
                 }
                 continue;
@@ -938,6 +1257,7 @@ pub async fn run_native_kubelet_loop(
                     break;
                 }
                 if e.errno == Errno::ESTALE {
+                    lease_watchdog.trigger_fence(None);
                     fenced_flag.store(true, Ordering::SeqCst);
                     continue;
                 }
@@ -951,11 +1271,20 @@ pub async fn run_native_kubelet_loop(
         }
     }
 
-    // Clean drain + deregister + detach!
-    for a in active.lock().unwrap().values() {
-        a.cancel_flag.store(true, Ordering::SeqCst);
-    }
+    // Clean drain + deregister + revoke pending attempt tokens + detach!
+    cancel_all_active_attempts(&active);
+    watchdog_task.abort();
     keepalive_task.abort();
+    auth_renew_task.abort();
+    revocation_task.abort();
+    let final_revokes: Vec<String> = revocations
+        .take_batch()
+        .into_iter()
+        .map(|(tok, _)| tok)
+        .collect();
+    if !final_revokes.is_empty() {
+        let _ = auth_client.revoke_tokens(&enroll, final_revokes).await;
+    }
     watch_task.abort();
     let _ = engine.drain(now_unix_secs()).await;
     let _ = engine.deregister(now_unix_secs()).await;
@@ -1460,8 +1789,8 @@ impl Drop for KubeletHostServer {
 #[tokio::test]
 async fn attempt_credentials_expiry_and_cleanup_are_keyed_by_workload_and_generation() {
     let enroll = NodeEnrollment {
-        base_url: "http://host".into(),
-        enrolled_origin: "http://host:80".into(),
+        base_url: "http://127.0.0.1:8787".into(),
+        enrolled_origin: "http://127.0.0.1:8787".into(),
         cluster: "c".into(),
         node_id: "n".into(),
         tenant: "t".into(),
@@ -1475,11 +1804,13 @@ async fn attempt_credentials_expiry_and_cleanup_are_keyed_by_workload_and_genera
         expires: u64::MAX,
     };
     let active = ActiveAttempts::default();
+    let revocations = Arc::new(PendingRevocations::default());
     let runner = NativeSandboxRunner {
         active: active.clone(),
         store_dir: PathBuf::new(),
-        auth_client: NativeServiceAuthClient::new("http://different-origin"),
+        auth_client: NativeServiceAuthClient::new("http://127.0.0.1:9999"),
         enroll: enroll.clone(),
+        revocations: Arc::clone(&revocations),
     };
     let stager = NativeArtifactStager {
         active: active.clone(),
@@ -1491,12 +1822,15 @@ async fn attempt_credentials_expiry_and_cleanup_are_keyed_by_workload_and_genera
             .current_storage_token(id, generation)
             .map_err(|e| e.errno)
     };
+    let future = Instant::now() + Duration::from_secs(60);
+    let past = Instant::now() - Duration::from_secs(1);
     assert_eq!(token("a", 1), Err(Errno::EACCES));
-    for (id, generation, value, expiry) in [
-        ("a", 1, "first", u64::MAX),
-        ("a", 2, "second", u64::MAX),
-        ("b", 1, "other", u64::MAX),
-        ("b", 2, "expired", 0),
+    for (id, generation, value, expiry, mono_dl) in [
+        ("a", 1, "first", u64::MAX, future),
+        ("a", 2, "second", u64::MAX, future),
+        ("b", 1, "other", u64::MAX, future),
+        ("b", 2, "expired-wall", 0, future),
+        ("b", 3, "expired-mono", u64::MAX, past),
     ] {
         active.lock().unwrap().insert(
             (id.into(), generation),
@@ -1505,6 +1839,8 @@ async fn attempt_credentials_expiry_and_cleanup_are_keyed_by_workload_and_genera
                     input: "read".into(),
                     output: value.into(),
                     expires_at: expiry,
+                    server_expires_at: u64::MAX,
+                    monotonic_deadline: mono_dl,
                     expiry_task: None,
                 }),
                 ..Default::default()
@@ -1519,10 +1855,65 @@ async fn attempt_credentials_expiry_and_cleanup_are_keyed_by_workload_and_genera
     runner.cleanup_attempt("pending", 1).await;
     assert_eq!(token("a", 1).unwrap(), "first");
     assert_eq!(token("b", 2), Err(Errno::EACCES));
+    assert_eq!(token("b", 3), Err(Errno::EACCES));
     runner.cleanup_attempt("a", 1).await;
     assert_eq!(token("a", 1), Err(Errno::EACCES));
+    // Failed revocation during cleanup MUST enqueue tokens for background retry!
+    assert_eq!(revocations.len(), 2);
     assert_eq!(token("a", 2).unwrap(), "second");
     assert_eq!(token("b", 1).unwrap(), "other");
     runner.cleanup_attempt("a", 1).await;
-    assert_eq!(active.lock().unwrap().len(), 3);
+    assert_eq!(active.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn monotonic_fence_watchdog_cancels_active_attempts_independently_and_rejects_stale_renewals()
+{
+    let origin = Instant::now();
+    let lease_state = Arc::new(LeaseWatchdogState::new(100, 80));
+    let active: ActiveAttempts = Arc::default();
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    active.lock().unwrap().insert(
+        ("wl-1".into(), 1),
+        ActiveAttempt {
+            cancel_flag: Arc::clone(&cancel_flag),
+            ..Default::default()
+        },
+    );
+    let fenced_flag = Arc::new(AtomicBool::new(false));
+    let wake_main = Arc::new(Notify::new());
+    let (stop_tx, stop_rx) = watch::channel(false);
+
+    let initial_gen = lease_state.snapshot().lease_generation;
+    let handle = spawn_monotonic_fence_watchdog(
+        Arc::clone(&lease_state),
+        Arc::clone(&active),
+        Arc::clone(&fenced_flag),
+        Arc::clone(&wake_main),
+        origin,
+        stop_rx,
+    );
+
+    // Watchdog MUST fire within ~200ms without any network I/O completing.
+    tokio::time::timeout(Duration::from_secs(1), wake_main.notified())
+        .await
+        .expect("watchdog must self-fence promptly");
+    assert!(fenced_flag.load(Ordering::SeqCst));
+    assert!(cancel_flag.load(Ordering::SeqCst));
+    assert!(lease_state.snapshot().fenced);
+
+    // A slow in-flight keepalive response for the fenced generation MUST NOT advance or un-fence!
+    assert!(!lease_state.advance_deadline_for_generation(initial_gen, 100, 999_999));
+    assert!(lease_state.snapshot().fenced);
+    assert_eq!(lease_state.snapshot().fence_deadline_ms, 0);
+
+    // Installing a new lease generation allows renewals ONLY for the new `(generation, lease_id)`.
+    let gen2 = lease_state.install_lease(200, 50_000);
+    assert!(!lease_state.advance_deadline_for_generation(initial_gen, 100, 90_000));
+    assert!(!lease_state.advance_deadline_for_generation(gen2, 100, 90_000));
+    assert!(lease_state.advance_deadline_for_generation(gen2, 200, 90_000));
+    assert_eq!(lease_state.snapshot().fence_deadline_ms, 90_000);
+
+    let _ = stop_tx.send(true);
+    let _ = handle.await;
 }
