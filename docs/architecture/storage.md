@@ -12,7 +12,7 @@ All filesystems implement the portable Rust `vfs::Filesystem` trait (`crates/vfs
   - **Durability & safety**: newer incompatible `format_version` fails closed with `EPROTONOSUPPORT` into Stage 1 Recovery (never wipes data).
 
 ## 2. Immutable System Image (`ImageFs` & Release v2)
-- **Crates**: `crates/image`, `crates/vfs/src/imagefs.rs`, `xtask/src/package.rs`, `web/kernel/offline-installer.js`.
+- **Crates**: `crates/image`, `crates/vfs/src/fs/imagefs.rs`, `xtask/src/package.rs`, `web/kernel/offline-installer.js`.
 - **Kinds**: `Initramfs` (Stage 1 `/init` & `/usr`), `RootTemplate` (initial `/etc/*`, `/boot/*`, `/home/user`, `/mnt/*` seeded on first boot), `Base` (read-only `/usr`), `Sysext`, and `Confext`.
 - Signed with Ed25519 + per-chunk SHA-256 verification; cached in browser Cache Storage / OPFS for zero-network offline boot. New generations are only promoted healthy once PID 1 writes `/run/os/boot-healthy`.
 
@@ -22,14 +22,14 @@ All filesystems implement the portable Rust `vfs::Filesystem` trait (`crates/vfs
 - **`/dev/mapper/*`**: Volatile RAM `DevTmpFs` nodes holding decrypted `OSLUKS1` mappings unlocked by Stage 1 `/etc/crypttab` or `cryptsetup open` (plaintext never persists to `cowfs`).
 
 ## 4. Browser-Backed Local Mounts (`HostFs`)
-- **Crates / Files**: `crates/vfs/src/hostfs.rs`, `crates/client-kernel/src/{hostfs,mounts}.rs`, `web/kernel/fs-store.js`.
+- **Crates / Files**: `crates/vfs/src/fs/hostfs.rs`, `crates/client-kernel/src/{hostfs,mounts}.rs`, `web/kernel/fs-store.js`.
 - **Two backends**:
   - **OPFS (`opfs:<uuid>`)**: Top-level OPFS workspaces (default `os-workspace`, excluding `os-orphans`). Full POSIX modes, hard links, symlinks, POSIX ACLs, `user.*` xattrs, atomic `rename`/`RENAME_NOREPLACE` under `os-fs-ns:<uuid>` Web Lock, open-unlink orphan preservation (`/os-orphans/<uuid>/<ino>`), `SyncAccessHandle.flush()` + strict IndexedDB durability, and profile-wide `flock`/`fcntl` advisory locks with `EDEADLK` deadlock detection.
   - **Browser Directory Handle (`hostfs:<uuid>`)**: `FileSystemDirectoryHandle` mounts without writing any sidecar files into the user's folder. Tracks `(path, HostFingerprint { size, mtime_ns })` in `os-fs-dir:<uuid>` IndexedDB (`STORE_FORMAT_VERSION = 3`); external host changes return `ESTALE` and reset stale metadata/ACLs to private defaults. Hard links and symlinks return `EPERM`; browser `readOnly`/`execute` permissions act as hard ceilings.
 - Newer `STORE_FORMAT_VERSION` fails closed with `EPROTONOSUPPORT`; older versions reset metadata cache without touching user files.
 
 ## 5. Native Linux Folder Helper (`HelperFs` & `os-local-helper`)
-- **Crates**: `crates/vfs/src/helperfs.rs`, `crates/local-helper`.
+- **Crates**: `crates/vfs/src/fs/helperfs.rs`, `crates/local-helper`.
 - Mounts a host Linux directory over loopback `127.0.0.1` (`Boundary::LocalHelper` v1, exact `Origin` check, 256-bit constant-time Bearer token, 60s leases).
 - **Zero sidecar files**: stores metadata (`STATE_FORMAT_VERSION = 3`, `flock`-locked) under `$XDG_STATE_HOME/os-local-helper`, refusing overlap with `--root`.
 - **Linux confinement & real locks**: uses `openat2(2)` (`RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS`), keys host inodes by `(subfs_relpath, subvol, subfs_fsuuid, host_ino, host_gen, host_kind)`, retains live `OwnedFd` for open-unlink survival and real `fsync`/`fdatasync`, and executes real host `flock(2)` and `F_OFD_SETLK`/`F_OFD_GETLK` locks with `EDEADLK` detection.

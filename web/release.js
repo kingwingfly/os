@@ -73,6 +73,13 @@ function openOfflineDb() {
   });
 }
 
+function validateOfflineState(cur) {
+  if (cur !== undefined && (cur?.format !== 'os.offline.state' || cur.version !== 2)) {
+    throw Object.assign(new Error('Unsupported offline release state format or version.'), { errno: 'EPROTONOSUPPORT' });
+  }
+  return cur;
+}
+
 async function readOfflineState() {
   const db = await openOfflineDb();
   if (!db) return null;
@@ -80,10 +87,18 @@ async function readOfflineState() {
     return await new Promise((resolve, reject) => {
       const tx = db.transaction(OFFLINE_STORE, 'readonly');
       const req = tx.objectStore(OFFLINE_STORE).get(OFFLINE_STATE_KEY);
-      req.onsuccess = () => resolve(req.result ?? null);
+      req.onsuccess = () => {
+        try {
+          resolve(validateOfflineState(req.result) ?? null);
+        } catch (err) {
+          reject(err);
+          try { tx.abort(); } catch {}
+        }
+      };
       req.onerror = () => reject(req.error);
     });
-  } catch {
+  } catch (err) {
+    if (err?.errno === 'EPROTONOSUPPORT') throw err;
     return null;
   } finally {
     db.close();
@@ -127,15 +142,20 @@ async function ratchetProfileTrust(incomingTrust, incomingMinSeq) {
       let tx;
       try {
         tx = db.transaction(OFFLINE_STORE, 'readwrite', { durability: 'strict' });
-      } catch {
-        tx = db.transaction(OFFLINE_STORE, 'readwrite');
+      } catch (err) {
+        if (err?.name !== 'TypeError' && err?.name !== 'NotSupportedError') throw err;
+        throw Object.assign(new Error('IndexedDB strict durability transactions are unsupported'), { errno: 'EOPNOTSUPP' });
+      }
+      if (tx.durability !== undefined && tx.durability !== 'strict') {
+        try { tx.abort(); } catch {}
+        throw Object.assign(new Error('IndexedDB strict durability transactions are unsupported'), { errno: 'EOPNOTSUPP' });
       }
       const store = tx.objectStore(OFFLINE_STORE);
       let updatedRoot = null;
       const getReq = store.get(OFFLINE_STATE_KEY);
       getReq.onsuccess = () => {
         try {
-          const cur = getReq.result;
+          const cur = validateOfflineState(getReq.result);
           if (!cur?.trustRoot) {
             updatedRoot = null;
             return;
@@ -159,11 +179,12 @@ async function ratchetProfileTrust(incomingTrust, incomingMinSeq) {
           updatedRoot = root;
           if (changed) {
             cur.trustRoot = root;
+            cur.revision = (cur.revision || 0) + 1;
             store.put(cur, OFFLINE_STATE_KEY);
           }
         } catch (err) {
-          try { tx.abort(); } catch {}
           reject(err);
+          try { tx.abort(); } catch {}
         }
       };
       getReq.onerror = () => reject(getReq.error);
@@ -171,8 +192,6 @@ async function ratchetProfileTrust(incomingTrust, incomingMinSeq) {
       tx.onerror = () => reject(tx.error ?? new Error('Failed to ratchet profile trust.'));
       tx.onabort = () => reject(tx.error ?? new Error('Profile trust update aborted.'));
     });
-  } catch {
-    return null;
   } finally {
     db.close();
   }
@@ -232,6 +251,7 @@ export async function refreshOnlineTrustRoot() {
     }
     return await ratchetProfileTrust(liveEntries.trust, liveEntries.min_release_seq);
   } catch (err) {
+    if (err?.errno === 'EPROTONOSUPPORT' || err?.errno === 'EOPNOTSUPP') throw err;
     if (err?.message === 'Release publisher is not trusted.' || err?.message === 'The authority is incompatible with this release.' || err?.message === 'Publisher key identifier mismatch.') {
       throw err;
     }

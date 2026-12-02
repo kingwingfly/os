@@ -12,17 +12,13 @@ Machine-checked behavioral parity between OS and Linux across filesystem, mount,
 
 ## Running Conformance Checks
 
-```bash
-# Verify recorded matrix, expected differences, and ABI invariants (fast, offline)
-cargo xtask conformance --check --recorded
+- `cargo xtask conformance --check --recorded` checks the recorded `baseline.json`, `expected-differences.toml`, `follow-up-issues.json`, and `matrix.md` offline. It skips live probes and the ABI compile gate.
+- `cargo xtask conformance --check` reruns the Linux and OS probes and checks that they reproduce the recorded baseline byte for byte.
+- `cargo xtask conformance --report` renders `matrix.md` from the recorded baseline. Refresh the observations first with `cargo xtask conformance --target linux` and `cargo xtask conformance --target os`. The GUI rows `G-01` through `G-10` are a coverage index rendered by `scripts/conformance/report.mjs`.
+- `node scripts/conformance/check-abi.mjs` runs the separate compile gate that checks exhaustive handling of `abi::Call` against `crates/conformance/src/abi_audit.rs`.
 
-# Re-run live Linux + OS probes and regenerate matrix.md
-cargo xtask conformance --report
+Run the harness unit tests with `node --test tests/conformance*.test.mjs`.
 
-# Run conformance Node unit tests
-node --test tests/conformance*.test.mjs
-```
+### Contract Guards
 
-### ABI & Contract Guards
-- `node scripts/conformance/check-abi.mjs` verifies that `abi::Call` remains frozen at **74 variants** and boundary versions match [../architecture/contract.md#6-versioned-boundaries](../architecture/contract.md#6-versioned-boundaries).
 - `tests/l6d-retirement.test.mjs` guards against reintroducing retired legacy bundles (`web/kernel/{init,login-boot}.js`) or deleted `/dev/present` drivers.

@@ -22,7 +22,7 @@ function resolveCargoTargetDir() {
     accessSync(dir, fsConstants.W_OK);
     return dir;
   } catch {
-    return join(tmpdir(), 'os-client-kernel-target');
+    return '/home/ai/target';
   }
 }
 

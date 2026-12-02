@@ -716,23 +716,27 @@ function checkWritable(ptr, len) {
   return p;
 }
 
+function validatePeerCred(cred) {
+  if (!cred || ![cred.pid, cred.uid, cred.gid].every(id => Number.isInteger(id) && id >= 0 && id <= 0xffffffff)) {
+    throw new Errno(ERRNO.EIO);
+  }
+  return cred;
+}
+
 function writePeerCred(ptr, cred) {
   if (!ptr) return;
+  validatePeerCred(cred);
   const p = checkWritable(ptr, 12);
   const v = view();
-  v.setUint32(p, cred?.pid ?? 0, true);
-  v.setUint32(p + 4, cred?.uid ?? 0, true);
-  v.setUint32(p + 8, cred?.gid ?? 0, true);
+  v.setUint32(p, cred.pid, true);
+  v.setUint32(p + 4, cred.uid, true);
+  v.setUint32(p + 8, cred.gid, true);
 }
 
 function cachedPeerCred(found) {
-  if (found.peerCred) return found.peerCred;
-  try {
-    found.peerCred = sockCall('peercred', { sockId: found.sockId });
-    return found.peerCred;
-  } catch {
-    return { pid: 0, uid: 0, gid: 0 };
-  }
+  const cred = found.peerCred ?? sockCall('peercred', { sockId: found.sockId });
+  found.peerCred = validatePeerCred(cred);
+  return found.peerCred;
 }
 
 function encodeSendFd(guestFd) {
@@ -989,15 +993,17 @@ function sockRecvStream(found, bufLen, maxFds, flags) {
           };
         }
       } else if (ring.queued > 0) {
+        const peerCred = cachedPeerCred(found);
         const data = ring.read(bufLen, undefined, { nonblock: true, peek, maxOffset: ancOff, stopAtAncillary: true });
         if (data && (data.length > 0 || bufLen === 0)) {
-          return { data, reportedLen: data.length, fds: [], peerCred: cachedPeerCred(found), outFlags: 0 };
+          return { data, reportedLen: data.length, fds: [], peerCred, outFlags: 0 };
         }
       }
     } else if (ring.queued > 0) {
+      const peerCred = cachedPeerCred(found);
       const data = ring.read(bufLen, undefined, { nonblock: true, peek, stopAtAncillary: true });
       if (data && (data.length > 0 || bufLen === 0)) {
-        return { data, reportedLen: data.length, fds: [], peerCred: cachedPeerCred(found), outFlags: 0 };
+        return { data, reportedLen: data.length, fds: [], peerCred, outFlags: 0 };
       }
       if (ring.hasAncillary) continue;
     }
@@ -3903,6 +3909,14 @@ const osApi = {
       const availFds = Math.max(0, FD_MAX - fds.size);
       const effectiveMaxFds = Math.min(cap, availFds);
       const res = sockRecvMsg(found, bLen, effectiveMaxFds, rawFlags);
+      if (outPeerPtr !== 0) {
+        try {
+          validatePeerCred(res.peerCred);
+        } catch (err) {
+          for (const spec of res.fds) disposeUninstalledFd(spec);
+          throw err;
+        }
+      }
       const installed = [];
       let resFlags = res.outFlags ?? 0;
       for (const spec of res.fds) {
@@ -3929,7 +3943,7 @@ const osApi = {
     try {
       const found = sockDescriptor(fd);
       const cred = sockCall('peercred', { sockId: found.sockId });
-      found.peerCred = cred;
+      found.peerCred = validatePeerCred(cred);
       writePeerCred(outCred, cred);
       return 0;
     } catch (err) { if (!(err instanceof Errno)) throw err; return err.errno; }

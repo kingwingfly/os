@@ -22,6 +22,125 @@ const WASI_ERANGE = 68;
 const ALL_RIGHTS = (1n << 29n) - 1n;
 const sleepFutex = new Int32Array(new SharedArrayBuffer(4));
 
+class WasmReader {
+  constructor(bytes) {
+    this.bytes = bytes;
+    this.pos = 0;
+  }
+
+  byte() {
+    if (this.pos >= this.bytes.length) throw new WebAssembly.CompileError('Truncated Wasm section');
+    return this.bytes[this.pos++];
+  }
+
+  uint(bits) {
+    let value = 0n;
+    for (let shift = 0; shift < bits; shift += 7) {
+      const byte = this.byte();
+      value |= BigInt(byte & 127) << BigInt(shift);
+      if (byte < 128 && value < (1n << BigInt(bits))) return value;
+    }
+    throw new WebAssembly.CompileError('Invalid Wasm LEB128 integer');
+  }
+
+  field() {
+    const length = Number(this.uint(32));
+    const start = this.pos;
+    this.pos += length;
+    if (this.pos > this.bytes.length) throw new WebAssembly.CompileError('Truncated Wasm field');
+    return this.bytes.subarray(start, this.pos);
+  }
+
+  valueType() {
+    const type = this.byte();
+    if (type === 0x63 || type === 0x64) {
+      // A typed reference carries a signed 33-bit heap type.
+      for (let i = 0; i < 5; i++) if (this.byte() < 128) return;
+      throw new WebAssembly.CompileError('Invalid Wasm heap type');
+    }
+  }
+}
+
+function pushUint(out, value) {
+  do {
+    const low = Number(value & 127n);
+    value >>= 7n;
+    out.push(value ? low | 128 : low);
+  } while (value);
+}
+
+function clampSandboxMemories(bytes, memoryMaxBytes) {
+  const maxPages = BigInt(Math.floor(memoryMaxBytes / 65536));
+  let totalInitial = 0n;
+  let memoryCount = 0;
+  const oom = () => Object.assign(new Error(`Sandbox memory exceeds memory.max (${memoryMaxBytes} bytes)`), { errno: 'ENOMEM' });
+  if (maxPages < 1n) throw oom();
+
+  function limits(section, memory, out) {
+    const flags = section.byte();
+    if (flags & ~7) throw new WebAssembly.CompileError('Unsupported Wasm limits flags');
+    const bits = flags & 4 ? 64 : 32;
+    const initial = section.uint(bits);
+    const declaredMax = flags & 1 ? section.uint(bits) : null;
+    if (!memory) return;
+    if (++memoryCount > 1) throw new WebAssembly.CompileError('Multiple memories are unsupported in sandbox');
+    totalInitial += initial;
+    if (totalInitial > maxPages) throw oom();
+    if ((declaredMax !== null && declaredMax < initial) || ((flags & 2) && declaredMax === null)) {
+      throw new WebAssembly.CompileError('Invalid Wasm memory limits');
+    }
+    if (out) {
+      const ceiling = bits === 32 && maxPages > 65536n ? 65536n : maxPages;
+      out.push(flags | 1);
+      pushUint(out, initial);
+      pushUint(out, declaredMax !== null && declaredMax < ceiling ? declaredMax : ceiling);
+    }
+  }
+
+  const source = new WasmReader(bytes);
+  source.pos = 8;
+  const parts = [bytes.subarray(0, 8)];
+  while (source.pos < bytes.length) {
+    const start = source.pos;
+    const id = source.byte();
+    const section = new WasmReader(source.field());
+    if (id === 2) {
+      const count = Number(section.uint(32));
+      for (let i = 0; i < count; i++) {
+        section.field(); // module name
+        section.field(); // import name
+        switch (section.byte()) {
+          case 0: section.uint(32); break; // function type index
+          case 1: section.valueType(); limits(section, false); break; // table
+          case 2: limits(section, true); break; // memory
+          case 3: section.valueType(); section.byte(); break; // global type and mutability
+          case 4: section.byte(); section.uint(32); break; // tag attribute and type index
+          default: throw new WebAssembly.CompileError('Unsupported Wasm import kind');
+        }
+      }
+    } else if (id === 5) {
+      const count = section.uint(32);
+      const payload = [];
+      pushUint(payload, count);
+      for (let i = 0; i < Number(count); i++) limits(section, true, payload);
+      const header = [id];
+      pushUint(header, BigInt(payload.length));
+      parts.push(header, payload);
+    }
+    if ((id === 2 || id === 5) && section.pos !== section.bytes.length) {
+      throw new WebAssembly.CompileError('Unexpected trailing Wasm section data');
+    }
+    if (id !== 5) parts.push(bytes.subarray(start, source.pos));
+  }
+  const patched = new Uint8Array(parts.reduce((length, part) => length + part.length, 0));
+  let offset = 0;
+  for (const part of parts) {
+    patched.set(part, offset);
+    offset += part.length;
+  }
+  return patched;
+}
+
 function writeFilestat(dv, ptr, st) {
   dv.setBigUint64(ptr + 0, BigInt(st.dev ?? 1), true);
   dv.setBigUint64(ptr + 8, BigInt(st.ino ?? 1), true);
@@ -34,7 +153,7 @@ function writeFilestat(dv, ptr, st) {
 }
 
 async function runSandbox(msg, post) {
-  const { wasmBytes, argv = [], env = [], memoryMaxBytes = 0, sab } = msg;
+  const { wasmBytes, argv = [], env = [], memoryMaxBytes: effectiveMemoryMax = 128 * 1024 * 1024, sab } = msg;
   const bytes = wasmBytes instanceof Uint8Array ? wasmBytes : new Uint8Array(wasmBytes);
   // Defense in depth: reject ELF or non-Wasm even before compilation.
   if (bytes.byteLength < 8 ||
@@ -48,6 +167,7 @@ async function runSandbox(msg, post) {
   const data = new Uint8Array(sab, 64);
 
   function callHost(reqObj, binBytes = null) {
+    checkMemoryBound();
     const reqJson = encoder.encode(JSON.stringify(reqObj));
     const binLen = binBytes ? binBytes.byteLength : 0;
     if (reqJson.byteLength + binLen > data.byteLength) {
@@ -87,12 +207,9 @@ async function runSandbox(msg, post) {
   const memDV = () => new DataView(memory.buffer);
   const readStr = (ptr, len) => decoder.decode(memU8().subarray(ptr, ptr + len));
 
-  const effectiveMemoryMax = Number.isFinite(memoryMaxBytes) && memoryMaxBytes > 0
-    ? memoryMaxBytes
-    : 128 * 1024 * 1024;
   function checkMemoryBound() {
     if (memory && memory.buffer.byteLength > effectiveMemoryMax) {
-      throw { __wasiOom: true, message: `sandbox memory ${memory.buffer.byteLength} exceeds memory.max ${effectiveMemoryMax}` };
+      throw Object.assign(new Error(`sandbox memory ${memory.buffer.byteLength} exceeds memory.max ${effectiveMemoryMax}`), { errno: 'ENOMEM' });
     }
   }
 
@@ -451,6 +568,7 @@ async function runSandbox(msg, post) {
       return WASI_ESUCCESS;
     },
     proc_exit(code) {
+      checkMemoryBound();
       throw { __wasiExit: true, code: code >>> 0 };
     },
     proc_raise() { return WASI_ENOSYS; },
@@ -462,7 +580,10 @@ async function runSandbox(msg, post) {
   };
 
   try {
-    const mod = await WebAssembly.compile(bytes);
+    if (!Number.isSafeInteger(effectiveMemoryMax) || effectiveMemoryMax <= 0) {
+      throw Object.assign(new Error('Invalid sandbox memory.max'), { errno: 'ENOMEM' });
+    }
+    const mod = await WebAssembly.compile(clampSandboxMemories(bytes, effectiveMemoryMax));
     const instance = await WebAssembly.instantiate(mod, {
       wasi_snapshot_preview1: wasi,
       wasix_32v1: { proc_id: () => 1 },
@@ -483,8 +604,10 @@ async function runSandbox(msg, post) {
   } catch (err) {
     if (err && err.__wasiExit) {
       post({ type: 'exit', code: err.code });
-    } else if (err && err.__wasiOom) {
+    } else if (err?.errno === 'ENOMEM' || /out of memory|allocat(?:ion failed|e memory)|insufficient memory/i.test(err?.message)) {
       post({ type: 'error', errno: 'ENOMEM', code: 137, message: err.message });
+    } else if (err instanceof WebAssembly.CompileError) {
+      post({ type: 'error', errno: 'ENOEXEC', code: 126, message: err.message });
     } else {
       post({ type: 'error', errno: 'EIO', code: 1, message: String(err?.message ?? err) });
     }

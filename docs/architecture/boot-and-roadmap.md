@@ -6,7 +6,7 @@ OS boots 100% locally and offline by default without requiring cloud credentials
 
 ### Stage 0 — Browser Host / Bootloader
 - **Dedicated kernel Worker** (`web/kernel/protocol.js`, `web/kernel/client.js`, `web/stage0-menu.js`, `web/console-window.js`): each tab owns a dedicated `client-kernel.js` Web Worker running `client_kernel_bg.wasm`.
-- **Independent local `/boot` ESP (`os-esp-boot-v1`)**: Stage 0 opens the dedicated local `os-cowfs` ESP volume (`ESP_VOLUME_ID = "os-esp-boot-v1"`, migrated non-destructively once from legacy `/boot` inside local `@`) **before** touching any root volume, and Stage 1 mounts it at `/boot` regardless of which `/` sysroot boots so `bootctl` always manages one unified boot menu.
+- **Independent local `/boot` ESP (`os-esp-boot-v1`)**: Stage 0 opens the dedicated local `os-cowfs` ESP volume (`ESP_VOLUME_ID = "os-esp-boot-v1"`) **before** touching any root volume, and Stage 1 mounts it at `/boot` regardless of which `/` sysroot boots so `bootctl` always manages one unified boot menu.
 - **BootProfile & Release v2**: loads `BootProfile` from IndexedDB (`os-boot-profile-v1`: root volume UUID, `ForkOnBusy`/`Exclusive` writer mode, release generation, `default_user`, `recovery`). When an offline Release v2 is installed, `web/kernel/offline-installer.js` verifies Ed25519 signatures and SHA-256 digests offline.
 - **Interactive `systemd-boot` Stage 0 Boot Menu on `/` and `/console.html`**:
   - Opens directly on `/` when `/boot/loader/loader.conf` has `timeout > 0` or `timeout menu-force`, Space/Esc is held during load, **Reboot to Boot Menu** (`reboot --boot-menu`), `?boot_menu=1`, or Stage 1 fails.
@@ -61,7 +61,7 @@ Implemented in `crates/client-kernel/src/{cloud_session,boot_stage,linux_boot}.r
 ### Planned Next Milestones
 1. **`pacman` & `pacstrap` (Arch-Style Package & Sysroot Bootstrapping)**
    - Signed package repositories, `/etc/pacman.conf`, `/var/lib/pacman/local`, and `/usr/bin/pacman` (`-S`, `-R`, `-Syu`, `-Q`, conflict & file-ownership checks).
-   - `/usr/bin/pacstrap` + `/usr/bin/genfstab` to bootstrap fresh sysroots (local `os-cowfs` subvolumes or Cloud sysroots) with alternative userland packages or third-party WASM kernel implementations dropped directly into `/boot/vmlinuz-*` and registered via `bootctl`.
+   - `/usr/bin/pacstrap` to bootstrap fresh sysroots (local `os-cowfs` subvolumes or Cloud sysroots) with alternative userland packages or third-party WASM kernel implementations dropped directly into `/boot/vmlinuz-*` and registered via `bootctl`.
 2. **Interactive Stage 0 Encrypted Root Unlock**
    - Stage 0/1 passphrase prompt for `OSLUKS1`-encrypted root volumes (`rd.luks.name=...`) in addition to keyfile-backed `/etc/crypttab` data volumes.
 3. **True Multi-Kernel Stage 0 Dispatch**

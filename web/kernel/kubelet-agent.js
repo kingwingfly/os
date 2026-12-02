@@ -408,7 +408,16 @@ export class KubeletAgent {
     if (!realm) return first;
     const service = www.match(/service="([^"]+)"/)?.[1];
     const scope = www.match(/scope="([^"]+)"/)?.[1];
-    const tokUrl = new URL(realm, this.baseUrl);
+    let tokUrl;
+    try {
+      const base = new URL(this.baseUrl);
+      tokUrl = new URL(realm, base);
+      if (tokUrl.origin !== base.origin || tokUrl.username !== '' || tokUrl.password !== '' || tokUrl.pathname !== '/v2/token') {
+        return first;
+      }
+    } catch {
+      return first;
+    }
     if (service) tokUrl.searchParams.set('service', service);
     if (scope) tokUrl.searchParams.set('scope', scope);
     const tokResp = await this.fetchImpl(tokUrl.href, {
@@ -908,6 +917,21 @@ export class KubeletAgent {
 
       if (active.abortedReason || this.isSelfFenced()) return;
 
+      const wasmBytes = sb.executable_bytes();
+      const memoryMaxBytes = Number(sb.memory_max_bytes());
+      if (!Number.isSafeInteger(memoryMaxBytes) || memoryMaxBytes <= 0) {
+        await this._publishResult(spec, claimed, 137, null, 'ENOMEM: invalid sandbox memory.max');
+        this.completedAttempts++;
+        return;
+      }
+      if (!wasmBytes?.byteLength) {
+        await this._publishResult(spec, claimed, 126, null, 'ENOEXEC: empty sandbox executable');
+        this.completedAttempts++;
+        return;
+      }
+      const argv = JSON.parse(sb.argv_json());
+      const env = JSON.parse(sb.env_json());
+
       // Spawn isolated zero-token WASI worker & serve SAB syscalls via `sb.wasi_call`.
       const sab = new SharedArrayBuffer(SAB_BYTES);
       const ctrl = new Int32Array(sab, 0, 16);
@@ -986,10 +1010,6 @@ export class KubeletAgent {
           worker.onerror = ev => finish({ aborted: false, code: 1, error: String(ev?.message || 'worker error') });
         }
 
-        const wasmBytes = sb.executable_bytes();
-        const argv = JSON.parse(sb.argv_json());
-        const env = JSON.parse(sb.env_json());
-        const memoryMaxBytes = Number(sb.memory_max_bytes());
         worker.postMessage({ type: 'boot', wasmBytes, argv, env, memoryMaxBytes, sab });
       });
 

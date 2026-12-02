@@ -14,6 +14,8 @@
 //   network-first (ratcheting revocations into IDB on every online visit) and serves OPFS
 //   `/boot/blobs/*` Range requests via bounded `file.slice(...)` + covering-chunk verification.
 
+import { openStrictWriteTransaction } from './fs-store.js';
+
 export const OFFLINE_DB_NAME = 'os-offline-releases-v2';
 export const OFFLINE_DB_VERSION = 1;
 export const OFFLINE_STORE = 'state';
@@ -851,6 +853,7 @@ function emptyOfflineState() {
   return {
     format: 'os.offline.state',
     version: 2,
+    revision: 0,
     active: null,
     previous: null,
     activeBootVerified: false,
@@ -858,6 +861,19 @@ function emptyOfflineState() {
     trustRoot: null,
     generations: {},
   };
+}
+
+function offlineStateRecord(raw) {
+  if (raw === undefined) return emptyOfflineState();
+  if (raw?.format !== 'os.offline.state' || raw.version !== 2) {
+    throw Object.assign(new Error('Unsupported offline release state format or version.'), { errno: 'EPROTONOSUPPORT' });
+  }
+  return raw;
+}
+
+function advanceRevision(state) {
+  state.revision = (state.revision || 0) + 1;
+  return state;
 }
 
 function createBrowserStateStore(idbFactory = globalThis.indexedDB) {
@@ -868,7 +884,14 @@ function createBrowserStateStore(idbFactory = globalThis.indexedDB) {
         return await new Promise((resolve, reject) => {
           const tx = db.transaction(OFFLINE_STORE, 'readonly');
           const req = tx.objectStore(OFFLINE_STORE).get(OFFLINE_STATE_KEY);
-          req.onsuccess = () => resolve(req.result ?? emptyOfflineState());
+          req.onsuccess = () => {
+            try {
+              resolve(offlineStateRecord(req.result));
+            } catch (err) {
+              reject(err);
+              try { tx.abort(); } catch {}
+            }
+          };
           req.onerror = () => reject(req.error);
         });
       } finally {
@@ -879,23 +902,18 @@ function createBrowserStateStore(idbFactory = globalThis.indexedDB) {
       const db = await openBrowserDb(idbFactory);
       try {
         return await new Promise((resolve, reject) => {
-          let tx;
-          try {
-            tx = db.transaction(OFFLINE_STORE, 'readwrite', { durability: 'strict' });
-          } catch {
-            tx = db.transaction(OFFLINE_STORE, 'readwrite');
-          }
+          const tx = openStrictWriteTransaction(db, OFFLINE_STORE);
           const store = tx.objectStore(OFFLINE_STORE);
           let nextState;
           const getReq = store.get(OFFLINE_STATE_KEY);
           getReq.onsuccess = () => {
             try {
-              const current = getReq.result ?? emptyOfflineState();
+              const current = offlineStateRecord(getReq.result);
               nextState = mutator(structuredClone(current));
               store.put(nextState, OFFLINE_STATE_KEY);
             } catch (err) {
-              try { tx.abort(); } catch {}
               reject(err);
+              try { tx.abort(); } catch {}
             }
           };
           getReq.onerror = () => reject(getReq.error);
@@ -1369,6 +1387,86 @@ function encodeAssetPath(path) {
   return path.split('/').map(part => encodeURIComponent(part)).join('/');
 }
 
+async function verifyInstalledManifests(opfs, releaseId, trust, cryptoApi) {
+  const dir = `os-releases/releases/${releaseId}`;
+  const manifestBytes = await opfs.readFile(`${dir}/manifest.json`);
+  const sigBytes = await opfs.readFile(`${dir}/signature.json`);
+  if (!manifestBytes || !sigBytes) {
+    throw new Error(`Release ${releaseId} is not fully pinned in OPFS.`);
+  }
+  if (await sha256Hex(manifestBytes, cryptoApi) !== releaseId) {
+    throw new Error('Pinned release manifest digest mismatch.');
+  }
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const signatureText = decoder.decode(sigBytes);
+  const manifestText = decoder.decode(manifestBytes);
+  const sigObj = JSON.parse(signatureText);
+  await verifyEd25519Detached(SIGNING_DOMAIN_RELEASE_V2, manifestBytes, sigObj, trust, cryptoApi);
+  const release = JSON.parse(manifestText);
+  const imageHashes = validateReleaseV2Manifest(release);
+
+  const expectedKinds = [
+    'boot',
+    'initramfs',
+    'roottemplate',
+    'base',
+    ...release.sysext.map(() => 'sysext'),
+    ...release.confext.map(() => 'confext'),
+  ];
+  const imagesRaw = [];
+  const sigsRaw = [];
+  const parsedImages = [];
+  const imageMaps = [];
+
+  for (let i = 0; i < imageHashes.length; i++) {
+    const hash = imageHashes[i];
+    const imgBytes = await opfs.readFile(`${dir}/images/${hash}.json`);
+    const imgSigBytes = await opfs.readFile(`${dir}/images/${hash}.sig`);
+    if (!imgBytes || !imgSigBytes) throw new Error(`Pinned image ${hash} missing in OPFS.`);
+    if (await sha256Hex(imgBytes, cryptoApi) !== hash) throw new Error(`Pinned image ${hash} digest mismatch.`);
+    const sigText = decoder.decode(imgSigBytes);
+    const imgSigObj = JSON.parse(sigText);
+    await verifyEd25519Detached(SIGNING_DOMAIN_IMAGE_V2, imgBytes, imgSigObj, trust, cryptoApi);
+    const imageText = decoder.decode(imgBytes);
+    const parsed = JSON.parse(imageText);
+    const byPath = validateImageV2Manifest(parsed, expectedKinds[i]);
+    imagesRaw.push(imageText);
+    sigsRaw.push(sigText);
+    parsedImages.push(parsed);
+    imageMaps.push(byPath);
+  }
+
+  // Enforce loader bindings and Base+Sysext+Confext composition offline as well.
+  validateBootLoaderBinding(release, imageMaps[0]);
+  validateSystemComposition(parsedImages[3], parsedImages.slice(4));
+
+  return { release, manifestText, signatureText, imagesRaw, sigsRaw, parsedImages, bootMap: imageMaps[0] };
+}
+
+function sameChunkMetadata(a, b) {
+  return a?.size === b.size && a.chunk_size === b.chunk_size && Array.isArray(a.chunks)
+    && a.chunks.length === b.chunks.length && a.chunks.every((hash, i) => hash === b.chunks[i]);
+}
+
+function referencesGeneration(state, id) {
+  return state.active === id || state.previous === id || Boolean(state.generations?.[id]);
+}
+
+// Queue commits from all installer instances in this context, including when Web Locks are unavailable.
+const releaseCommits = new Map();
+async function withReleaseCommit(id, locks, commit) {
+  const previous = releaseCommits.get(id) ?? Promise.resolve();
+  const pending = previous.catch(() => {}).then(() => locks?.request
+    ? locks.request(`os-release-commit:${id}`, { mode: 'exclusive' }, commit)
+    : commit());
+  releaseCommits.set(id, pending);
+  try {
+    return await pending;
+  } finally {
+    if (releaseCommits.get(id) === pending) releaseCommits.delete(id);
+  }
+}
+
 /**
  * Creates an atomic Release v2 offline installer.
  * Accepts optional injected `{ fetch, opfs, stateStore, cacheStore, crypto, locks, pinnedTrust }`
@@ -1413,10 +1511,8 @@ export function createOfflineInstaller(options = {}) {
   /**
    * Streams a verified blob directly to OPFS staging using at most ONE chunk (`<= 1 MiB`)
    * of working memory plus an incremental SHA-256 hasher.
-   * When `captureForCache` is true (boot assets only), also returns the verified bytes
-   * for immediate insertion into Cache Storage so the caller can drop them immediately.
    */
-  async function streamFetchAndVerifyToOpfs(url, node, destPath, { captureForCache = false, writeToOpfs = true } = {}) {
+  async function streamFetchAndVerifyToOpfs(url, node, destPath) {
     const expectedSize = node.size;
     const cs = node.chunk_size;
     const expectedChunks = node.chunks;
@@ -1435,11 +1531,8 @@ export function createOfflineInstaller(options = {}) {
       }
     }
 
-    const useStreamWriter = writeToOpfs && typeof opfs.openWriter === 'function';
-    const writer = useStreamWriter ? await opfs.openWriter(destPath) : null;
-    const fallbackBuf = (!useStreamWriter && writeToOpfs) || captureForCache
-      ? new Uint8Array(expectedSize)
-      : null;
+    const writer = await opfs.openWriter?.(destPath);
+    const fallbackBuf = writer ? null : new Uint8Array(expectedSize);
 
     const wholeHash = new IncrementalSha256();
     const chunkBuf = new Uint8Array(Math.min(cs, Math.max(1, expectedSize)));
@@ -1520,10 +1613,9 @@ export function createOfflineInstaller(options = {}) {
 
       if (writer) {
         await writer.commit();
-      } else if (writeToOpfs) {
+      } else {
         await opfs.writeFile(destPath, fallbackBuf);
       }
-      return captureForCache ? fallbackBuf : null;
     } catch (err) {
       if (writer) await writer.abort().catch(() => {});
       throw err;
@@ -1536,16 +1628,34 @@ export function createOfflineInstaller(options = {}) {
     await opfs.writeFile(relPath, bytes);
   }
 
+  async function promoteBlobs(stagingDir, stagedBlobs) {
+    for (const [sha, meta] of stagedBlobs.entries()) {
+      const blobPath = `os-releases/blobs/${sha}`;
+      const validExisting = await verifyExistingCommittedBlob(opfs, blobPath, sha, meta.size, cryptoApi);
+      if (!validExisting) {
+        if (typeof opfs.moveFile === 'function') {
+          await opfs.moveFile(`${stagingDir}/blobs/${sha}`, blobPath);
+        } else {
+          const staged = await opfs.readFile(`${stagingDir}/blobs/${sha}`);
+          if (!staged) throw new Error(`Staged blob missing during promotion: ${sha}`);
+          await opfs.writeFile(blobPath, staged);
+        }
+      }
+      const metaBytes = new TextEncoder().encode(JSON.stringify(meta));
+      await writeFileIfChanged(`os-releases/blob-meta/${sha}.json`, metaBytes);
+    }
+  }
+
   async function install(releaseId, installOpts = {}) {
     if (typeof releaseId !== 'string' || !HEX64.test(releaseId)) {
       throw new Error('Invalid Release v2 digest identifier.');
     }
 
-    const stagingDir = `os-releases/staging/${releaseId}`;
+    const attemptId = toHex(cryptoApi.getRandomValues(new Uint8Array(8)));
+    const stagingDir = `os-releases/staging/${releaseId}-${attemptId}`;
     const committedDir = `os-releases/releases/${releaseId}`;
     const cacheName = `${CACHE_PREFIX}${releaseId}`;
     const existingState = await stateStore.read();
-    const keepCacheOnFailure = existingState.active === releaseId || existingState.previous === releaseId;
 
     // Request durable browser storage persistence per Contract §2.15.
     try {
@@ -1598,7 +1708,7 @@ export function createOfflineInstaller(options = {}) {
           base.minReleaseSeq = Math.max(base.minReleaseSeq, reconciled.trustRoot.minReleaseSeq);
           base.requireExplicitSeq = base.requireExplicitSeq || reconciled.trustRoot.requireExplicitSeq;
           cur.trustRoot = base;
-          return cur;
+          return advanceRevision(cur);
         });
       }
 
@@ -1617,9 +1727,8 @@ export function createOfflineInstaller(options = {}) {
       const explicitSeq = extractReleaseSeq(release);
 
       // Enforce monotonic anti-downgrade policy before fetching or staging any image blobs.
-      const nextTrustRoot = checkAndAdvanceAntiDowngrade(reconciled.trustRoot, releaseId, explicitSeq, {
-        allowDowngrade: Boolean(installOpts.allowDowngrade),
-      });
+      const sequencePolicy = { allowDowngrade: Boolean(installOpts.allowDowngrade) };
+      checkAndAdvanceAntiDowngrade(reconciled.trustRoot, releaseId, explicitSeq, sequencePolicy);
 
       // 3. Fetch & verify every image manifest (`Boot`, `Initramfs`, `RootTemplate`, `Base`, `Sysext`, `Confext`).
       const expectedKinds = [
@@ -1654,60 +1763,23 @@ export function createOfflineInstaller(options = {}) {
       // 4. Stream-fetch & verify ALL blobs directly to OPFS staging (`<= 1 MiB` working buffer).
       // `stagedBlobs` retains ONLY metadata (`{ size, chunk_size, chunks }`), NEVER full blob bytes!
       const stagedBlobs = new Map();
-      let pinnedBootAssets = 0;
-
-      for (const rec of imageRecords) {
-        for (const entry of rec.parsed.entries) {
-          if (entry.node.type !== 'file') continue;
-          const node = entry.node;
-          const alreadyStaged = stagedBlobs.get(node.sha256);
-
-          if (rec.parsed.kind === 'boot') {
-            const assetUrl = `/boot/releases/${releaseId}/assets${encodeAssetPath(entry.path)}`;
-            const assetBytes = await streamFetchAndVerifyToOpfs(
-              assetUrl,
-              node,
-              `${stagingDir}/blobs/${node.sha256}`,
-              { captureForCache: true, writeToOpfs: !alreadyStaged },
-            );
-            // Populate Cache Storage immediately and release `assetBytes` right away.
-            const mime = mimeTypeFor(entry.path);
-            const etag = `"${node.sha256}"`;
-            const pinnedUrl = `/boot/releases/${releaseId}/assets${encodeAssetPath(entry.path)}`;
-            await cacheStore.put(cacheName, pinnedUrl, assetBytes, mime, etag);
-            await cacheStore.put(cacheName, encodeAssetPath(entry.path), assetBytes, mime, etag);
-            if (entry.path === '/index.html') {
-              await cacheStore.put(cacheName, '/', assetBytes, mime, etag);
-            }
-            pinnedBootAssets++;
-            if (!alreadyStaged) {
-              stagedBlobs.set(node.sha256, {
-                size: node.size,
-                chunk_size: node.chunk_size,
-                chunks: node.chunks,
-              });
-            }
-          } else if (!alreadyStaged) {
-            await streamFetchAndVerifyToOpfs(
-              `/boot/blobs/${node.sha256}`,
-              node,
-              `${stagingDir}/blobs/${node.sha256}`,
-              { captureForCache: false, writeToOpfs: true },
-            );
-            stagedBlobs.set(node.sha256, {
-              size: node.size,
-              chunk_size: node.chunk_size,
-              chunks: node.chunks,
-            });
-          } else {
-            // Re-verify chunk list if another image references the same blob with a different chunk_size/chunks.
-            const sameManifest = alreadyStaged.size === node.size
-              && alreadyStaged.chunk_size === node.chunk_size
-              && alreadyStaged.chunks.length === node.chunks.length
-              && alreadyStaged.chunks.every((c, i) => c === node.chunks[i]);
-            if (!sameManifest) {
-              await verifyOpfsBlobStreaming(opfs, `${stagingDir}/blobs/${node.sha256}`, node, cryptoApi);
-            }
+      const bootAssets = [];
+      for (const { parsed } of imageRecords) {
+        for (const { path, node } of parsed.entries) {
+          if (node.type !== 'file') continue;
+          const sha = node.sha256;
+          const stagedPath = `${stagingDir}/blobs/${sha}`;
+          const prior = stagedBlobs.get(sha);
+          if (parsed.kind === 'boot') {
+            await streamFetchAndVerifyToOpfs(`/boot/releases/${releaseId}/assets${encodeAssetPath(path)}`, node, stagedPath);
+            bootAssets.push({ path, sha256: sha, mime: mimeTypeFor(path), etag: `"${sha}"` });
+          } else if (!prior) {
+            await streamFetchAndVerifyToOpfs(`/boot/blobs/${sha}`, node, stagedPath);
+          } else if (!sameChunkMetadata(prior, node)) {
+            await verifyOpfsBlobStreaming(opfs, stagedPath, node, cryptoApi);
+          }
+          if (!prior) {
+            stagedBlobs.set(sha, { size: node.size, chunk_size: node.chunk_size, chunks: node.chunks });
           }
         }
       }
@@ -1722,104 +1794,108 @@ export function createOfflineInstaller(options = {}) {
         await opfs.writeFile(`${stagingDir}/images/${rec.hash}.sig`, rec.sigBytes);
       }
 
-      // 5. Populate Cache Storage (`os-release-v2:<releaseId>`) metadata entries.
-      await cacheStore.put(cacheName, `/boot/releases/${releaseId}/manifest.json`, manifestBytes, 'application/json; charset=utf-8', `"${releaseId}"`);
-      await cacheStore.put(cacheName, `/boot/releases/${releaseId}/signature.json`, sigBytes, 'application/json; charset=utf-8');
-      for (const rec of imageRecords) {
-        await cacheStore.put(cacheName, `/boot/images/${rec.hash}.json`, rec.bytes, 'application/json; charset=utf-8', `"${rec.hash}"`);
-        await cacheStore.put(cacheName, `/boot/images/${rec.hash}.sig`, rec.sigBytes, 'application/json; charset=utf-8');
-      }
-
-      // 6. Promote staged files into committed OPFS store atomically without truncating live pinned files.
-      for (const [sha, meta] of stagedBlobs.entries()) {
-        const blobPath = `os-releases/blobs/${sha}`;
-        const validExisting = await verifyExistingCommittedBlob(opfs, blobPath, sha, meta.size, cryptoApi);
-        if (!validExisting) {
-          if (typeof opfs.moveFile === 'function') {
-            await opfs.moveFile(`${stagingDir}/blobs/${sha}`, blobPath);
-          } else {
-            const staged = await opfs.readFile(`${stagingDir}/blobs/${sha}`);
-            if (!staged) throw new Error(`Staged blob missing during promotion: ${sha}`);
-            await opfs.writeFile(blobPath, staged);
+      return await withReleaseCommit(releaseId, locksApi, async () => {
+        const alreadyInstalled = referencesGeneration(await stateStore.read(), releaseId);
+        let touchedCommittedDir = false;
+        let touchedCache = false;
+        try {
+          await promoteBlobs(stagingDir, stagedBlobs);
+          touchedCommittedDir = true;
+          await writeFileIfChanged(`${committedDir}/manifest.json`, manifestBytes);
+          await writeFileIfChanged(`${committedDir}/signature.json`, sigBytes);
+          await writeFileIfChanged(`${committedDir}/trust.json`, trustBytes);
+          for (const rec of imageRecords) {
+            await writeFileIfChanged(`${committedDir}/images/${rec.hash}.json`, rec.bytes);
+            await writeFileIfChanged(`${committedDir}/images/${rec.hash}.sig`, rec.sigBytes);
           }
-        }
-        const metaBytes = new TextEncoder().encode(JSON.stringify(meta));
-        await writeFileIfChanged(`os-releases/blob-meta/${sha}.json`, metaBytes);
-      }
-      await writeFileIfChanged(`${committedDir}/manifest.json`, manifestBytes);
-      await writeFileIfChanged(`${committedDir}/signature.json`, sigBytes);
-      await writeFileIfChanged(`${committedDir}/trust.json`, trustBytes);
-      for (const rec of imageRecords) {
-        await writeFileIfChanged(`${committedDir}/images/${rec.hash}.json`, rec.bytes);
-        await writeFileIfChanged(`${committedDir}/images/${rec.hash}.sig`, rec.sigBytes);
-      }
-      await opfs.removeDir(stagingDir);
 
-      // 7. Atomically swap IndexedDB `{ durability: "strict" }` generation pointer & anchored trustRoot.
-      // Preserves known-good `previous` generation intact across back-to-back unverified installs
-      // until `markBootHealthy(releaseId)` is called!
-      const activate = installOpts.activate !== false;
-      const nextState = await stateStore.updateStrict(state => {
-        const mergedRoot = state.trustRoot ? cloneTrustRoot(state.trustRoot) : cloneTrustRoot(nextTrustRoot);
-        const rev = new Set([...mergedRoot.revoked, ...nextTrustRoot.revoked]);
-        for (const [k, v] of Object.entries(nextTrustRoot.keys)) {
-          if (!(k in mergedRoot.keys)) mergedRoot.keys[k] = v;
-        }
-        mergedRoot.revoked = [...rev].sort();
-        mergedRoot.minReleaseSeq = Math.max(mergedRoot.minReleaseSeq, nextTrustRoot.minReleaseSeq);
-        mergedRoot.requireExplicitSeq = mergedRoot.requireExplicitSeq || nextTrustRoot.requireExplicitSeq;
-        mergedRoot.maxInstalledSeq = Math.max(mergedRoot.maxInstalledSeq, nextTrustRoot.maxInstalledSeq);
-        mergedRoot.releaseSeqs = { ...mergedRoot.releaseSeqs, ...nextTrustRoot.releaseSeqs };
-        state.trustRoot = mergedRoot;
+          touchedCache = true;
+          await cacheStore.put(cacheName, `/boot/releases/${releaseId}/manifest.json`, manifestBytes, 'application/json; charset=utf-8', `"${releaseId}"`);
+          await cacheStore.put(cacheName, `/boot/releases/${releaseId}/signature.json`, sigBytes, 'application/json; charset=utf-8');
+          for (const rec of imageRecords) {
+            await cacheStore.put(cacheName, `/boot/images/${rec.hash}.json`, rec.bytes, 'application/json; charset=utf-8', `"${rec.hash}"`);
+            await cacheStore.put(cacheName, `/boot/images/${rec.hash}.sig`, rec.sigBytes, 'application/json; charset=utf-8');
+          }
+          for (const { path, sha256, mime, etag } of bootAssets) {
+            const bytes = await opfs.readFile(`os-releases/blobs/${sha256}`);
+            if (!bytes || await sha256Hex(bytes, cryptoApi) !== sha256) {
+              throw new Error(`Boot asset digest mismatch during promotion: ${path}`);
+            }
+            const encoded = encodeAssetPath(path);
+            await cacheStore.put(cacheName, `/boot/releases/${releaseId}/assets${encoded}`, bytes, mime, etag);
+            await cacheStore.put(cacheName, encoded, bytes, mime, etag);
+            if (path === '/index.html') await cacheStore.put(cacheName, '/', bytes, mime, etag);
+          }
 
-        state.generations[releaseId] = {
-          id: releaseId,
-          name: release.name,
-          installedAt: Date.now(),
-          healthy: Boolean(state.generations?.[releaseId]?.healthy && state.active === releaseId && state.activeBootVerified),
-          signer: releaseSigner,
-          imageSigners: [...imageSignerSet],
-          releaseSeq: explicitSeq,
-          trust: publicTrustOf(mergedRoot),
-          loader: release.loader,
-          images: {
-            boot: release.boot,
-            initramfs: release.initramfs,
-            root_template: release.root_template,
-            base: release.base,
-            sysext: release.sysext,
-            confext: release.confext,
-          },
-          blobs: [...stagedBlobs.keys()],
-        };
-        if (activate) {
-          if (state.active && state.active !== releaseId && (state.activeBootVerified || !state.previous)) {
-            state.previous = state.active;
+          // Atomically swap IndexedDB `{ durability: "strict" }` generation pointer & anchored trustRoot.
+          // Preserves known-good `previous` generation intact across back-to-back unverified installs
+          // until `markBootHealthy(releaseId)` is called!
+          const activate = installOpts.activate !== false;
+          const nextState = await stateStore.updateStrict(state => {
+            // Other releases can commit while this one is staging. Check the signers and
+            // advance the sequence against the current trust root in the pointer transaction.
+            const root = cloneTrustRoot(state.trustRoot ?? reconciled.trustRoot);
+            root.revoked = [...new Set([...root.revoked, ...reconciled.trustRoot.revoked])].sort();
+            root.minReleaseSeq = Math.max(root.minReleaseSeq, reconciled.trustRoot.minReleaseSeq);
+            root.requireExplicitSeq ||= reconciled.trustRoot.requireExplicitSeq;
+            const signers = { signer: releaseSigner, imageSigners: [...imageSignerSet] };
+            if (isGenerationRevoked(signers, root)) {
+              throw new Error('Release or image publisher is no longer trusted.');
+            }
+            state.trustRoot = checkAndAdvanceAntiDowngrade(root, releaseId, explicitSeq, sequencePolicy);
+
+            state.generations[releaseId] = {
+              id: releaseId,
+              name: release.name,
+              installedAt: Date.now(),
+              healthy: Boolean(state.generations?.[releaseId]?.healthy && state.active === releaseId && state.activeBootVerified),
+              ...signers,
+              releaseSeq: explicitSeq,
+              trust: publicTrustOf(state.trustRoot),
+              loader: release.loader,
+              images: {
+                boot: release.boot,
+                initramfs: release.initramfs,
+                root_template: release.root_template,
+                base: release.base,
+                sysext: release.sysext,
+                confext: release.confext,
+              },
+              blobs: [...stagedBlobs.keys()],
+            };
+            if (activate) {
+              if (state.active && state.active !== releaseId && (state.activeBootVerified || !state.previous)) {
+                state.previous = state.active;
+              }
+              if (state.previous === releaseId) {
+                state.previous = null;
+              }
+              state.active = releaseId;
+              state.activeBootVerified = false;
+              state.bootAttempts = 0;
+            }
+            return advanceRevision(state);
+          });
+
+          return {
+            releaseId,
+            release,
+            state: nextState,
+            pinnedBlobs: stagedBlobs.size,
+            pinnedBootAssets: bootAssets.length,
+          };
+        } catch (error) {
+          // Keep the lock through the live state check and cleanup.
+          const live = await stateStore.read();
+          if (!alreadyInstalled && !referencesGeneration(live, releaseId)) {
+            if (touchedCommittedDir) await opfs.removeDir(committedDir).catch(() => {});
+            if (touchedCache) await cacheStore.deleteCache(cacheName).catch(() => {});
           }
-          if (state.previous === releaseId) {
-            state.previous = null;
-          }
-          state.active = releaseId;
-          state.activeBootVerified = false;
-          state.bootAttempts = 0;
+          throw error;
         }
-        return state;
       });
-
-      return {
-        releaseId,
-        release,
-        state: nextState,
-        pinnedBlobs: stagedBlobs.size,
-        pinnedBootAssets,
-      };
-    } catch (error) {
+    } finally {
       await opfs.removeDir(stagingDir).catch(() => {});
-      if (!keepCacheOnFailure) {
-        await opfs.removeDir(committedDir).catch(() => {});
-        await cacheStore.deleteCache(cacheName).catch(() => {});
-      }
-      throw error;
     }
   }
 
@@ -1837,52 +1913,11 @@ export function createOfflineInstaller(options = {}) {
       allowBootstrap: false,
       cryptoApi,
     });
-    const trustText = JSON.stringify(trust);
-
-    const dir = `os-releases/releases/${releaseId}`;
-    const manifestBytes = await opfs.readFile(`${dir}/manifest.json`);
-    const sigBytes = await opfs.readFile(`${dir}/signature.json`);
-    if (!manifestBytes || !sigBytes) {
-      throw new Error(`Release ${releaseId} is not fully pinned in OPFS.`);
-    }
-    if (await sha256Hex(manifestBytes, cryptoApi) !== releaseId) {
-      throw new Error('Pinned release manifest digest mismatch.');
-    }
-    const sigObj = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(sigBytes));
-    await verifyEd25519Detached(SIGNING_DOMAIN_RELEASE_V2, manifestBytes, sigObj, trust, cryptoApi);
-    const release = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(manifestBytes));
-    const imageHashes = validateReleaseV2Manifest(release);
-
-    const expectedKinds = [
-      'boot',
-      'initramfs',
-      'roottemplate',
-      'base',
-      ...release.sysext.map(() => 'sysext'),
-      ...release.confext.map(() => 'confext'),
-    ];
-    const imagesRaw = [];
-    const sigsRaw = [];
-    const parsedImages = [];
-    const imageMaps = [];
-    const checkedBlobs = new Set();
-
-    for (let i = 0; i < imageHashes.length; i++) {
-      const hash = imageHashes[i];
-      const imgBytes = await opfs.readFile(`${dir}/images/${hash}.json`);
-      const imgSigBytes = await opfs.readFile(`${dir}/images/${hash}.sig`);
-      if (!imgBytes || !imgSigBytes) throw new Error(`Pinned image ${hash} missing in OPFS.`);
-      if (await sha256Hex(imgBytes, cryptoApi) !== hash) throw new Error(`Pinned image ${hash} digest mismatch.`);
-      const imgSigObj = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(imgSigBytes));
-      await verifyEd25519Detached(SIGNING_DOMAIN_IMAGE_V2, imgBytes, imgSigObj, trust, cryptoApi);
-      const parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(imgBytes));
-      const byPath = validateImageV2Manifest(parsed, expectedKinds[i]);
-      imagesRaw.push(new TextDecoder('utf-8', { fatal: true }).decode(imgBytes));
-      sigsRaw.push(new TextDecoder('utf-8', { fatal: true }).decode(imgSigBytes));
-      parsedImages.push(parsed);
-      imageMaps.push(byPath);
-
-      if (verifyAllBlobs) {
+    const { release, manifestText, signatureText, imagesRaw, sigsRaw, parsedImages, bootMap } =
+      await verifyInstalledManifests(opfs, releaseId, trust, cryptoApi);
+    if (verifyAllBlobs) {
+      const checkedBlobs = new Set();
+      for (const parsed of parsedImages) {
         for (const entry of parsed.entries) {
           if (entry.node.type !== 'file') continue;
           const cacheKey = `${entry.node.sha256}:${entry.node.chunk_size}:${entry.node.chunks.length}`;
@@ -1893,14 +1928,9 @@ export function createOfflineInstaller(options = {}) {
       }
     }
 
-    // Enforce loader bindings and Base+Sysext+Confext composition offline as well.
-    validateBootLoaderBinding(release, imageMaps[0]);
-    validateSystemComposition(parsedImages[3], parsedImages.slice(4));
-
     // Verify Cache Storage loader assets against signed `Boot` image digests.
     if (verifyCache && cacheStore && typeof cacheStore.match === 'function') {
       const cacheName = `${CACHE_PREFIX}${releaseId}`;
-      const bootMap = imageMaps[0];
       for (const field of ['entry', 'client_kernel_js', 'client_kernel_wasm']) {
         const assetPath = release.loader[field];
         const expectedSha = bootMap.get(assetPath).node.sha256;
@@ -1922,9 +1952,9 @@ export function createOfflineInstaller(options = {}) {
       releaseId,
       release,
       trust,
-      manifestText: new TextDecoder('utf-8', { fatal: true }).decode(manifestBytes),
-      signatureText: new TextDecoder('utf-8', { fatal: true }).decode(sigBytes),
-      trustText,
+      manifestText,
+      signatureText,
+      trustText: JSON.stringify(trust),
       imagesRaw,
       sigsRaw,
       images: {
@@ -1936,6 +1966,19 @@ export function createOfflineInstaller(options = {}) {
         confext: parsedImages.slice(4 + release.sysext.length),
       },
     };
+  }
+
+  function matchesRollbackState(cur, expectedRev, failedId, prevId) {
+    return (cur.revision ?? 0) === expectedRev && cur.active === failedId
+      && cur.previous === prevId && Boolean(cur.generations?.[prevId]);
+  }
+
+  function applyRollback(cur, prevId) {
+    cur.active = prevId;
+    cur.previous = null;
+    cur.activeBootVerified = Boolean(cur.generations[prevId].healthy);
+    cur.bootAttempts = 0;
+    return advanceRevision(cur);
   }
 
   /**
@@ -1951,8 +1994,6 @@ export function createOfflineInstaller(options = {}) {
       throw new Error('No offline Release v2 generation is installed.');
     }
 
-    let rolledBack = false;
-    let rolledBackFrom = null;
     let state = pre;
 
     if (
@@ -1967,18 +2008,17 @@ export function createOfflineInstaller(options = {}) {
       const bootInProgress = await isBootAttemptLocked(pre.active, locksApi);
       if (!bootInProgress) {
         // Verify rollback target against profile-wide monotonic trust BEFORE switching active!
-        const prevVerified = await verifyInstalledOffline(pre.previous, { verifyAllBlobs, verifyCache });
+        const expectedRev = pre.revision ?? 0;
         const failedId = pre.active;
         const prevId = pre.previous;
+        const prevVerified = await verifyInstalledOffline(prevId, { verifyAllBlobs, verifyCache });
+        let didRollback = false;
         state = await stateStore.updateStrict(cur => {
-          if (cur.active === failedId && cur.previous === prevId) {
-            cur.active = prevId;
-            cur.previous = null;
-            cur.activeBootVerified = Boolean(cur.generations?.[prevId]?.healthy);
-            cur.bootAttempts = 0;
-          }
-          return cur;
+          if (!matchesRollbackState(cur, expectedRev, failedId, prevId) || cur.activeBootVerified || cur.bootAttempts < 1) return cur;
+          didRollback = true;
+          return applyRollback(cur, prevId);
         });
+        if (!didRollback) return beginOfflineBoot({ verifyAllBlobs, verifyCache });
         return {
           ...prevVerified,
           rolledBack: true,
@@ -1994,29 +2034,37 @@ export function createOfflineInstaller(options = {}) {
       activeBootLockReleases.set(activeId, release);
     }
 
-    state = await stateStore.updateStrict(cur => {
-      if (cur.active === activeId && !cur.activeBootVerified) {
+    try {
+      state = await stateStore.updateStrict(cur => {
+        if (cur.active !== activeId || cur.activeBootVerified) return cur;
         cur.bootAttempts = (cur.bootAttempts || 0) + 1;
-      }
-      return cur;
-    });
+        return advanceRevision(cur);
+      });
+    } catch (err) {
+      await releaseBootLock(activeId);
+      throw err;
+    }
+    if (state.active !== activeId) {
+      await releaseBootLock(activeId);
+      return beginOfflineBoot({ verifyAllBlobs, verifyCache });
+    }
 
     try {
-      const verified = await verifyInstalledOffline(state.active, { verifyAllBlobs, verifyCache });
-      return { ...verified, rolledBack, rolledBackFrom, state };
+      const verified = await verifyInstalledOffline(activeId, { verifyAllBlobs, verifyCache });
+      return { ...verified, rolledBack: false, rolledBackFrom: null, state };
     } catch (primaryError) {
       await releaseBootLock(activeId);
       if (state.previous && state.generations?.[state.previous]) {
         const prevId = state.previous;
         const failedId = state.active;
+        const expectedRev = state.revision ?? 0;
         // Fails closed if `previous` was signed by a now-revoked key!
         const fallbackVerified = await verifyInstalledOffline(prevId, { verifyAllBlobs, verifyCache });
         const rolledState = await stateStore.updateStrict(cur => {
-          cur.active = prevId;
-          cur.previous = null;
-          cur.activeBootVerified = Boolean(cur.generations?.[prevId]?.healthy);
-          cur.bootAttempts = 0;
-          return cur;
+          if (!matchesRollbackState(cur, expectedRev, failedId, prevId)) {
+            throw new Error('Offline release state changed concurrently during rollback; retry.');
+          }
+          return applyRollback(cur, prevId);
         });
         return {
           ...fallbackVerified,
@@ -2045,7 +2093,7 @@ export function createOfflineInstaller(options = {}) {
         if (cur.generations[releaseId]) {
           cur.generations[releaseId].healthy = true;
         }
-        return cur;
+        return advanceRevision(cur);
       });
     } finally {
       await releaseBootLock(releaseId);
@@ -2057,21 +2105,18 @@ export function createOfflineInstaller(options = {}) {
     if (!pre.previous || !pre.generations?.[pre.previous]) {
       throw new Error('No previous healthy generation available for rollback.');
     }
+    const expectedRev = pre.revision ?? 0;
+    const expectedActive = pre.active;
     const prevId = pre.previous;
-    // Verify rollback target against profile-wide monotonic trust BEFORE switching active.
     await verifyInstalledOffline(prevId, { verifyAllBlobs: false, verifyCache: false });
-    await releaseBootLock();
-    return stateStore.updateStrict(cur => {
-      if (!cur.previous || !cur.generations?.[cur.previous]) {
-        throw new Error('No previous healthy generation available for rollback.');
+    const state = await stateStore.updateStrict(cur => {
+      if (!matchesRollbackState(cur, expectedRev, expectedActive, prevId)) {
+        throw new Error('Offline release state changed concurrently during rollback; retry.');
       }
-      const targetId = cur.previous;
-      cur.active = targetId;
-      cur.previous = null;
-      cur.activeBootVerified = Boolean(cur.generations[targetId]?.healthy);
-      cur.bootAttempts = 0;
-      return cur;
+      return applyRollback(cur, prevId);
     });
+    await releaseBootLock(expectedActive);
+    return state;
   }
 
   async function getState() {
@@ -2087,12 +2132,16 @@ export function createOfflineInstaller(options = {}) {
    * bad signature, or revoked signing key), fall back through the same trusted-generation
    * fallback decision (`previous` / `active`) and report which generation actually booted.
    */
-  async function resolveInstalledForBoot({ generation = null, verifyAllBlobs = true, verifyCache = true } = {}) {
+  async function resolveInstalledForBoot({ generation = null, trackActiveBoot = false, verifyAllBlobs = true, verifyCache = true } = {}) {
     if (generation) {
       if (typeof generation !== 'string' || !HEX64.test(generation)) {
         throw new Error(`Invalid BootProfile pinned generation: ${generation}`);
       }
       const state = await stateStore.read();
+      if (trackActiveBoot && state.active === generation) {
+        const booted = await beginOfflineBoot({ verifyAllBlobs, verifyCache });
+        return { ...booted, pinnedGeneration: false };
+      }
       const tryPinned = async () => {
         if (!state.generations?.[generation]) {
           throw new Error(`Pinned Release v2 generation ${generation} is not installed locally.`);
@@ -2123,13 +2172,10 @@ export function createOfflineInstaller(options = {}) {
             let nextState = state;
             if (state.active === generation && state.previous === candidateId) {
               nextState = await stateStore.updateStrict(cur => {
-                if (cur.active === generation && cur.previous === candidateId) {
-                  cur.active = candidateId;
-                  cur.previous = null;
-                  cur.activeBootVerified = Boolean(cur.generations?.[candidateId]?.healthy);
-                  cur.bootAttempts = 0;
+                if (!matchesRollbackState(cur, state.revision ?? 0, generation, candidateId)) {
+                  throw new Error('Offline release state changed concurrently during rollback; retry.');
                 }
-                return cur;
+                return applyRollback(cur, candidateId);
               });
             }
             return {
@@ -2250,6 +2296,40 @@ async function getOpfsBlobSize(opfs, relPath) {
   return full ? full.byteLength : null;
 }
 
+function hasTrustRoot(root) {
+  return root && typeof root === 'object' && root.keys && typeof root.keys === 'object'
+    && !Array.isArray(root.keys) && Object.keys(root.keys).length > 0
+    && (root.revoked === undefined || Array.isArray(root.revoked));
+}
+
+async function authenticatedChunkIndex(state, opfs, cryptoApi) {
+  const { trust } = await reconcileTrustRoot(state.trustRoot, null, { allowBootstrap: false, cryptoApi });
+  const index = new Map();
+  for (const [id, gen] of Object.entries(state.generations ?? {})) {
+    if (!HEX64.test(id) || isGenerationRevoked(gen, state.trustRoot)) continue;
+    let manifests;
+    try {
+      manifests = await verifyInstalledManifests(opfs, id, trust, cryptoApi);
+    } catch {
+      // A damaged or untrusted generation cannot vouch for any blob.
+      continue;
+    }
+    for (const image of manifests.parsedImages) {
+      for (const { node } of image.entries) {
+        if (node.type !== 'file') continue;
+        const { sha256, size, chunk_size, chunks } = node;
+        // Publishers can sign more than one chunk layout for identical file bytes.
+        const layouts = index.get(sha256) ?? [];
+        if (!layouts.some(meta => sameChunkMetadata(meta, node))) {
+          layouts.push({ size, chunk_size, chunks });
+          index.set(sha256, layouts);
+        }
+      }
+    }
+  }
+  return index;
+}
+
 export function createOfflineSwHandler({
   stateStore,
   opfs,
@@ -2259,35 +2339,50 @@ export function createOfflineSwHandler({
   cryptoApi = globalThis.crypto,
   origin = globalThis.location?.origin ?? 'http://localhost',
 } = {}) {
-  async function serveOpfsBlob(request, sha) {
+  let indexKey;
+  let chunkIndex;
+  function verifiedChunks(state) {
+    const key = JSON.stringify([state.revision ?? 0, state.active, Object.keys(state.generations ?? {}).sort(),
+      state.trustRoot.keys, state.trustRoot.revoked]);
+    if (key !== indexKey) {
+      indexKey = key;
+      const pending = authenticatedChunkIndex(state, opfs, cryptoApi).catch(err => {
+        if (chunkIndex === pending) {
+          indexKey = undefined;
+          chunkIndex = undefined;
+        }
+        throw err;
+      });
+      chunkIndex = pending;
+    }
+    return chunkIndex;
+  }
+
+  async function serveOpfsBlob(request, sha, state) {
     const blobPath = `os-releases/blobs/${sha}`;
     const totalSize = await getOpfsBlobSize(opfs, blobPath);
     if (totalSize === null || totalSize === undefined) return null;
+
+    let chunkMeta;
+    try {
+      const layouts = (await verifiedChunks(state)).get(sha);
+      const metaBytes = await opfs.readFile(`os-releases/blob-meta/${sha}.json`);
+      if (metaBytes != null) {
+        const sidecar = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(metaBytes));
+        chunkMeta = layouts?.find(meta => sameChunkMetadata(sidecar, meta));
+      } else {
+        chunkMeta = layouts?.[0];
+      }
+    } catch {
+      return new Response('corrupted local blob', { status: 409 });
+    }
+    if (!chunkMeta || chunkMeta.size !== totalSize) return new Response('corrupted local blob', { status: 409 });
 
     const etag = `"${sha}"`;
     const headers = isolatedHeaders('application/octet-stream', etag);
     headers.set('Accept-Ranges', 'bytes');
     if (request.headers.get('If-None-Match') === etag) {
       return new Response(null, { status: 304, headers });
-    }
-
-    // Load optional per-blob chunk manifest (`<= 1 MiB` covering-chunk verification for Range).
-    let chunkMeta = null;
-    try {
-      const metaBytes = await opfs.readFile(`os-releases/blob-meta/${sha}.json`);
-      if (metaBytes) {
-        const parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(metaBytes));
-        if (
-          parsed
-          && parsed.size === totalSize
-          && isPowerOfTwo(parsed.chunk_size)
-          && Array.isArray(parsed.chunks)
-        ) {
-          chunkMeta = parsed;
-        }
-      }
-    } catch {
-      chunkMeta = null;
     }
 
     const range = request.headers.get('Range');
@@ -2309,36 +2404,27 @@ export function createOfflineSwHandler({
         return new Response(null, { status: 206, headers });
       }
 
-      if (chunkMeta) {
-        const cs = chunkMeta.chunk_size;
-        const firstChunk = Math.floor(start / cs);
-        const lastChunk = Math.floor(end / cs);
-        const out = new Uint8Array(sliceLen);
-        let dst = 0;
-        for (let idx = firstChunk; idx <= lastChunk; idx++) {
-          const cStart = idx * cs;
-          const cEndExclusive = Math.min(totalSize, cStart + cs);
-          const chunkBytes = await readOpfsBlobSlice(opfs, blobPath, cStart, cEndExclusive);
-          if (!chunkBytes || chunkBytes.byteLength !== cEndExclusive - cStart) {
-            return new Response('corrupted local blob', { status: 409 });
-          }
-          if (await sha256Hex(chunkBytes, cryptoApi) !== chunkMeta.chunks[idx]) {
-            return new Response('corrupted local blob', { status: 409 });
-          }
-          const copyStart = Math.max(0, start - cStart);
-          const copyEnd = Math.min(chunkBytes.byteLength, end + 1 - cStart);
-          out.set(chunkBytes.subarray(copyStart, copyEnd), dst);
-          dst += copyEnd - copyStart;
+      const cs = chunkMeta.chunk_size;
+      const firstChunk = Math.floor(start / cs);
+      const lastChunk = Math.floor(end / cs);
+      const out = new Uint8Array(sliceLen);
+      let dst = 0;
+      for (let idx = firstChunk; idx <= lastChunk; idx++) {
+        const cStart = idx * cs;
+        const cEndExclusive = Math.min(totalSize, cStart + cs);
+        const chunkBytes = await readOpfsBlobSlice(opfs, blobPath, cStart, cEndExclusive);
+        if (!chunkBytes || chunkBytes.byteLength !== cEndExclusive - cStart) {
+          return new Response('corrupted local blob', { status: 409 });
         }
-        return new Response(out, { status: 206, headers });
+        if (await sha256Hex(chunkBytes, cryptoApi) !== chunkMeta.chunks[idx]) {
+          return new Response('corrupted local blob', { status: 409 });
+        }
+        const copyStart = Math.max(0, start - cStart);
+        const copyEnd = Math.min(chunkBytes.byteLength, end + 1 - cStart);
+        out.set(chunkBytes.subarray(copyStart, copyEnd), dst);
+        dst += copyEnd - copyStart;
       }
-
-      // No chunk metadata stored: return bounded slice directly without reading whole file into RAM.
-      const slice = await readOpfsBlobSlice(opfs, blobPath, start, end + 1);
-      if (!slice || slice.byteLength !== sliceLen) {
-        return new Response('corrupted local blob', { status: 409 });
-      }
-      return new Response(slice, { status: 206, headers });
+      return new Response(out, { status: 206, headers });
     }
 
     headers.set('Content-Length', String(totalSize));
@@ -2357,7 +2443,7 @@ export function createOfflineSwHandler({
       return new Response(bytes, { status: 200, headers });
     }
     // Stream large 200 responses chunk-by-chunk (bounded <= 1 MiB RAM).
-    const step = chunkMeta ? chunkMeta.chunk_size : CHUNK_SIZE_MAX;
+    const step = chunkMeta.chunk_size;
     let offset = 0;
     let chunkIdx = 0;
     const wholeHash = new IncrementalSha256();
@@ -2377,7 +2463,7 @@ export function createOfflineSwHandler({
           controller.error(new Error('corrupted local blob'));
           return;
         }
-        if (chunkMeta && await sha256Hex(piece, cryptoApi) !== chunkMeta.chunks[chunkIdx]) {
+        if (await sha256Hex(piece, cryptoApi) !== chunkMeta.chunks[chunkIdx]) {
           controller.error(new Error('corrupted local blob chunk'));
           return;
         }
@@ -2406,7 +2492,7 @@ export function createOfflineSwHandler({
         return new Response(rawBytes, { status: netRes.status, headers: netRes.headers });
       }
       if (entries?.format === 'os.boot' && entries.version === RELEASE_VERSION && entries.trust) {
-        const curState = await stateStore.read().catch(() => null);
+        const curState = await stateStore.read();
         if (curState?.trustRoot) {
           const reconciled = await reconcileTrustRoot(curState.trustRoot, entries.trust, {
             rotation: entries.trust_rotation ?? null,
@@ -2426,8 +2512,8 @@ export function createOfflineSwHandler({
               merged.minReleaseSeq = Math.max(merged.minReleaseSeq, reconciled.trustRoot.minReleaseSeq);
               merged.requireExplicitSeq = merged.requireExplicitSeq || reconciled.trustRoot.requireExplicitSeq;
               cur.trustRoot = merged;
-              return cur;
-            }).catch(() => {});
+              return advanceRevision(cur);
+            });
           }
           const outEntries = { ...entries, trust: reconciled.trust };
           const headers = new Headers(netRes.headers);
@@ -2439,10 +2525,13 @@ export function createOfflineSwHandler({
       const headers = new Headers(netRes.headers);
       headers.set('Cache-Control', 'no-store');
       return new Response(rawBytes, { status: 200, headers });
-    } catch {
+    } catch (err) {
+      if (err?.errno === 'EPROTONOSUPPORT' || err?.errno === 'EOPNOTSUPP') {
+        return new Response(err.message, { status: 503 });
+      }
       // Offline fallback: synthesize `/boot/entries` strictly from profile-wide monotonic `trustRoot`.
       const state = await stateStore.read().catch(() => null);
-      if (state?.active && state.trustRoot) {
+      if (state?.active && hasTrustRoot(state.trustRoot)) {
         const offlineEntries = {
           format: 'os.boot',
           version: RELEASE_VERSION,
@@ -2472,11 +2561,16 @@ export function createOfflineSwHandler({
     let state;
     try {
       state = await stateStore.read();
-    } catch {
+    } catch (err) {
+      if (err?.errno === 'EPROTONOSUPPORT') {
+        return new Response(err.message, { status: request.mode === 'navigate' ? 503 : 409 });
+      }
       return fetchFn(request);
     }
-    if (!state?.active) {
-      return fetchFn(request);
+    if (!state?.active && !Object.keys(state?.generations ?? {}).length) return fetchFn(request);
+    if (!hasTrustRoot(state.trustRoot)) {
+      const message = url.pathname.startsWith('/boot/blobs/') ? 'corrupted local blob' : 'No trusted release publisher is installed.';
+      return new Response(message, { status: request.mode === 'navigate' ? 503 : 409 });
     }
 
     // Auto-rollback on navigation ONLY if prior attempt crashed AND no tab holds `os-boot-attempt:<active>`
@@ -2493,7 +2587,8 @@ export function createOfflineSwHandler({
       if (!bootInProgress) {
         state = await stateStore.updateStrict(cur => {
           if (
-            !cur.activeBootVerified
+            (cur.revision ?? 0) === (state.revision ?? 0) && cur.active === state.active && cur.previous === state.previous
+            && !cur.activeBootVerified
             && cur.bootAttempts >= 1
             && cur.previous
             && cur.generations?.[cur.previous]
@@ -2505,6 +2600,7 @@ export function createOfflineSwHandler({
             cur.previous = null;
             cur.activeBootVerified = Boolean(cur.generations[prevId]?.healthy);
             cur.bootAttempts = 0;
+            return advanceRevision(cur);
           }
           return cur;
         });
@@ -2515,7 +2611,7 @@ export function createOfflineSwHandler({
     if (url.pathname.startsWith('/boot/blobs/')) {
       const sha = url.pathname.slice('/boot/blobs/'.length);
       if (HEX64.test(sha)) {
-        const local = await serveOpfsBlob(request, sha);
+        const local = await serveOpfsBlob(request, sha, state);
         if (local) return local;
       }
       return fetchFn(request);
@@ -2527,8 +2623,8 @@ export function createOfflineSwHandler({
       const targetId = releaseMatch[1];
       const targetGen = state.generations?.[targetId];
       if (targetGen) {
-        if (state.trustRoot && isGenerationRevoked(targetGen, state.trustRoot)) {
-          return new Response('Release publisher key is revoked.', { status: 409 });
+        if (isGenerationRevoked(targetGen, state.trustRoot)) {
+          return new Response('Release publisher key is revoked.', { status: request.mode === 'navigate' ? 503 : 409 });
         }
         const cache = await cachesApi.open(`${CACHE_PREFIX}${targetId}`);
         const hit = await cache.match(url.pathname, { ignoreSearch: true });
@@ -2538,8 +2634,9 @@ export function createOfflineSwHandler({
     }
 
     // Refuse cached assets if the active generation's signing key has been revoked!
+    if (!state.active) return fetchFn(request);
     const activeGen = state.generations?.[state.active];
-    if (state.trustRoot && activeGen && isGenerationRevoked(activeGen, state.trustRoot)) {
+    if (isGenerationRevoked(activeGen, state.trustRoot)) {
       if (request.mode === 'navigate') {
         return new Response(
           '<!doctype html><title>OS recovery</title><h1>The selected release cannot boot</h1><p>Its publisher key was revoked.</p>',

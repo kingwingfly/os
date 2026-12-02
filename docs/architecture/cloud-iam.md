@@ -15,7 +15,7 @@ org:<org_slug>
 - Each sysroot (`sr:<org>:<ns>:<sr>`) is backed by an isolated Cloudflare Durable Object instance and scoped R2 prefix, preventing cross-tenant or cross-sysroot data leaks.
 - **Mounting & booting**:
   - Mount additional cloud sysroots under `/mnt/sysroots/<slug>` (or via `sysrootctl` / Settings → **Accounts & Cloud**).
-  - Pinning a Cloud boot preference in Settings writes/selects a standard BLS entry (`/boot/loader/entries/os-cloud-<org>-<ns>-<sr>.conf` with `fallback=os-local.conf`), falling back cleanly to local `os-cowfs` when offline.
+  - Pinning a Cloud boot preference in Settings writes/selects a standard BLS entry (`/boot/loader/entries/os-cloud-<org>-<ns>-<sr>.conf`). An offline Cloud boot pauses in the Stage 0 Boot Menu for inline sign-in or manual selection of a local entry. Switching to local `os-cowfs` requires that selection.
 
 ---
 

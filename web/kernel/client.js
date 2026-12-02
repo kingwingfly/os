@@ -1,5 +1,5 @@
 import { enqueueSeat } from '../gui/seat-queue.js';
-import { asset as releaseAsset } from '../release.js';
+import { asset as releaseAsset, releaseId } from '../release.js';
 import { imageBlobRead } from './image-pager.js';
 import { createBootProfileStore } from './boot-profile.js';
 import { createCowfsStore } from './cowfs-store.js';
@@ -45,6 +45,7 @@ let localInitJob = null;
 let localInitAbort = false;
 let localInitRunId = 0;
 let localInitPromise = null;
+let offlineInstaller;
 let bootedOfflineReleaseId = null;
 let bootedOfflinePinned = false;
 let bootHealthMarked = false;
@@ -489,6 +490,14 @@ async function releaseLocalInitOwner() {
   } catch { /* already released or rebooted */ }
 }
 
+async function abortUnhealthyOfflineBoot() {
+  if (bootedOfflineReleaseId && !bootHealthMarked) {
+    const releaseIdToAbort = bootedOfflineReleaseId;
+    bootedOfflineReleaseId = null;
+    await offlineInstaller?.abortOfflineBoot(releaseIdToAbort).catch(() => {});
+  }
+}
+
 async function waitForPid1BootHealthyAndMark(runId) {
   if (!bootedOfflineReleaseId || bootedOfflinePinned || bootHealthMarked || !kernel) return;
   const targetReleaseId = bootedOfflineReleaseId;
@@ -499,17 +508,16 @@ async function waitForPid1BootHealthyAndMark(runId) {
       await kernel.proc_statat(1, 0x7ffffffd, '/run/os/boot-healthy', true);
       if (runId !== localInitRunId || localInitAbort || !localInitRunning) return;
       if (bootedOfflineReleaseId !== targetReleaseId || bootHealthMarked) return;
-      const { createOfflineInstaller } = await import(asset('/offline-installer.js'));
-      const installer = createOfflineInstaller();
       // Codex Finding #10: bind health acknowledgement strictly to the boot attempt's own
       // release ID, and ONLY after PID 1 writes `/run/os/boot-healthy` (multi-user + user-session active).
-      await installer.markBootHealthy(targetReleaseId);
+      await offlineInstaller.markBootHealthy(targetReleaseId);
       bootHealthMarked = true;
       return;
     } catch {
       await new Promise(r => setTimeout(r, 40));
     }
   }
+  if (runId === localInitRunId && bootedOfflineReleaseId === targetReleaseId) await abortUnhealthyOfflineBoot();
 }
 
 const CLOUD_DEVICE_UNITS = ['archive', 'media', 'snd'];
@@ -558,7 +566,7 @@ async function driveCloudOnlineTarget(action, scope = null) {
 }
 
 async function launchLocalInit() {
-  if (!kernel || localInitRunning || localInitAbort) return;
+  if (currentBootStage !== 'stage2' || !kernel || localInitRunning || localInitAbort) return;
   const runId = ++localInitRunId;
   const previous = localInitPromise;
   localInitRunning = true;
@@ -616,6 +624,7 @@ async function launchLocalInit() {
       if (!globalThis.crossOriginIsolated) {
         // Codex Finding #10: when cross-origin isolation prevents PID 1 from executing,
         // never mark an offline Release v2 generation healthy!
+        await abortUnhealthyOfflineBoot();
         localInitState = 'running';
         broadcastInitStatus();
         return;
@@ -765,6 +774,9 @@ async function launchLocalInit() {
         }, 250);
       }
     } finally {
+      if (runId === localInitRunId && !localInitRunning && (localInitState !== 'failed' || localInitFailures > 3)) {
+        await abortUnhealthyOfflineBoot();
+      }
       if (localInitPromise === runPromise) localInitPromise = null;
     }
   })();
@@ -772,8 +784,19 @@ async function launchLocalInit() {
   return runPromise;
 }
 
-let stage0ReadyResolve = null;
-const stage0Ready = new Promise(r => { stage0ReadyResolve = r; });
+let stage0ReadyResolve, stage0ReadyReject;
+function newStage0Ready() {
+  const ready = new Promise((resolve, reject) => {
+    stage0ReadyResolve = resolve;
+    stage0ReadyReject = reject;
+  });
+  ready.catch(() => {});
+  return ready;
+}
+let stage0Ready = newStage0Ready();
+let currentBootStage = 'stage0';
+let lastBootRes = null;
+let stage0BootInFlight = false;
 let stage0SelectionWait = null;
 let stage0PausedState = null;
 let stage0CachedProfile = null;
@@ -784,6 +807,15 @@ const STAGE0_RPCS = new Set([
   'stage0_esp_save_entry',
   'stage0_cloud_sign_in',
 ]);
+
+function waitForStage0Choice(state) {
+  currentBootStage = 'stage0_menu';
+  stage0BootInFlight = false;
+  stage0PausedState = state;
+  const choice = new Promise((resolve, reject) => { stage0SelectionWait = { resolve, reject }; });
+  broadcast({ v: VERSION, type: 'event', event: 'stage0-menu', value: state });
+  return choice;
+}
 
 function extractEntryCmdline(espInfo, choice, bootOverride) {
   const overrideCmd = choice?.cmdlineOverride ?? bootOverride?.cmdlineOverride ?? null;
@@ -855,27 +887,36 @@ async function prepareCloudForCmdline(cmdline, choice) {
 }
 
 function boot(bootOverride = null) {
-  starting ??= wasm_bindgen(asset('/client_kernel_bg.wasm') + CLIENT_KERNEL_WASM_V).then(async () => {
+  if (starting) return starting;
+  let pendingChoice = null;
+  currentBootStage = 'stage0';
+  lastBootRes = null;
+  stage0CachedProfile = null;
+  starting = Promise.resolve().then(async () => {
+    await wasm_bindgen(asset('/client_kernel_bg.wasm') + CLIENT_KERNEL_WASM_V);
     self.wasm_bindgen = wasm_bindgen;
     kernel = new wasm_bindgen.Kernel('', kernelId);
     const bootOpts = { ...(buildAssetSizesOption() ?? {}) };
-    bootProfileStore = createBootProfileStore();
-    cowfsStore = createCowfsStore();
-    stage0ReadyResolve?.();
-    let bootRes = null;
+    const testStores = bootOverride?.testStores ?? self.__osTestStores;
+    const hasTestStores = Boolean(testStores?.bootProfileStore && testStores?.cowfsStore);
     const hasIdb = typeof indexedDB !== 'undefined';
-
-    if (!hasIdb) {
-      // Headless Node / non-browser harness without IndexedDB: keep Stage 1 tmpfs + `/usr`.
-      bootOptsCached = Object.keys(bootOpts).length > 0 ? bootOpts : null;
-      if (bootOptsCached) {
-        await kernel.boot_vfs(JSON.stringify(bootOptsCached));
-      }
-    } else {
-      try {
+    bootProfileStore = hasTestStores ? testStores.bootProfileStore : createBootProfileStore();
+    cowfsStore = hasTestStores ? testStores.cowfsStore : createCowfsStore();
+    stage0ReadyResolve();
+    let bootRes = null;
+    try {
+      if (!hasIdb && !hasTestStores) {
+        if (testStores?.allowEphemeralTestMode !== true) {
+          throw Object.assign(new Error('IndexedDB is unavailable. Refusing ephemeral boot fallback.'), { errno: 'ENOTSUP' });
+        }
+        currentBootStage = 'stage1';
+        stage0BootInFlight = true;
+        bootOptsCached = Object.keys(bootOpts).length > 0 ? bootOpts : null;
+        if (bootOptsCached) await kernel.boot_vfs(JSON.stringify(bootOptsCached));
+      } else {
         // Codex Finding #11: NEVER swallow profile I/O errors as empty profiles; serialize
         // initial provisioning so concurrent first boots elect one default root UUID.
-        let profile = await bootProfileStore.load();
+        const profile = await bootProfileStore.load();
         stage0CachedProfile = profile;
 
         // Codex Finding #7: when a verified local Release v2 is installed in this profile,
@@ -884,17 +925,21 @@ function boot(bootOverride = null) {
         bootedOfflineReleaseId = null;
         bootedOfflinePinned = false;
         bootHealthMarked = false;
-        try {
+        if (hasIdb) {
           const { createOfflineInstaller } = await import(asset('/offline-installer.js'));
-          const installer = createOfflineInstaller();
-          const st = await installer.getState();
-          if (st && (st.active || st.previous || (profile?.generation && st.generations?.[profile.generation]))) {
-            const resolved = await installer.resolveInstalledForBoot({
-              generation: profile?.generation ?? null,
+          offlineInstaller ??= createOfflineInstaller();
+          const st = await offlineInstaller.getState();
+          if (st && (st.active || st.previous || st.generations?.[profile?.generation ?? releaseId])) {
+            const resolved = await offlineInstaller.resolveInstalledForBoot({
+              generation: profile?.generation ?? (releaseId !== 'legacy' ? releaseId : null),
+              trackActiveBoot: !profile?.generation,
               verifyAllBlobs: false,
               verifyCache: false,
             });
             bootedOfflineReleaseId = resolved.releaseId;
+            if (releaseId !== 'legacy' && resolved.releaseId !== releaseId) {
+              throw new Error(`Verified /usr generation ${resolved.releaseId} differs from kernel release ${releaseId}.`);
+            }
             bootedOfflinePinned = Boolean(resolved.pinnedGeneration);
             if (resolved.images?.root_template) {
               bootOpts.rootTemplate = JSON.stringify(resolved.images.root_template);
@@ -906,12 +951,6 @@ function boot(bootOverride = null) {
                 ...(resolved.images.confext ?? []),
               ].map(img => JSON.stringify(img));
             }
-          }
-        } catch (relErr) {
-          // Only enter recovery if an installed release existed and failed verification;
-          // no installed release simply boots standard dev assets.
-          if (relErr?.message && !relErr.message.includes('No offline Release v2')) {
-            throw relErr;
           }
         }
 
@@ -946,21 +985,20 @@ function boot(bootOverride = null) {
         const shouldPauseFirst = forceMenu
           || (Boolean(bootOverride?.supportsStage0Menu) && !hasExplicitOverride && Boolean(espInfo?.should_show_menu));
 
-        let pendingChoice = null;
         if (shouldPauseFirst && espInfo) {
-          stage0PausedState = {
+          pendingChoice = await waitForStage0Choice({
             paused: true,
             esp: espInfo,
             failure: null,
             timeout: espInfo.loader?.timeout ?? { seconds: 0 },
             forced: forceMenu,
-          };
-          broadcast({ v: VERSION, type: 'event', event: 'stage0-menu', value: stage0PausedState });
-          pendingChoice = await new Promise(resolve => { stage0SelectionWait = { resolve }; });
-          stage0SelectionWait = null;
+          });
         }
 
         for (;;) {
+          currentBootStage = 'stage1';
+          stage0BootInFlight = true;
+          stage0PausedState = null;
           const effectiveOverride = pendingChoice ?? bootOverride ?? {};
           const cmdline = extractEntryCmdline(espInfo, pendingChoice, bootOverride);
           const cloudMeta = await prepareCloudForCmdline(cmdline, effectiveOverride);
@@ -995,6 +1033,7 @@ function boot(bootOverride = null) {
             bootRes = await runBoot(profile, attemptOpts);
           }
 
+          lastBootRes = bootRes;
           if (bootRes?.stage === 'stage0_menu') {
             await kernel.boot_vfs(bootOptsCached ? JSON.stringify(bootOptsCached) : undefined);
             try {
@@ -1003,13 +1042,6 @@ function boot(bootOverride = null) {
                 profile ? JSON.stringify(profile) : undefined,
               ));
             } catch { /* retain prior espInfo */ }
-            stage0PausedState = {
-              paused: true,
-              esp: espInfo,
-              failure: bootRes.stage1_failure ?? null,
-              timeout: espInfo?.loader?.timeout ?? { seconds: 0 },
-              forced: true,
-            };
             if (pendingChoice?.onAttemptResult) {
               pendingChoice.onAttemptResult({
                 ok: false,
@@ -1018,33 +1050,44 @@ function boot(bootOverride = null) {
                 esp: espInfo,
               });
             }
-            broadcast({ v: VERSION, type: 'event', event: 'stage0-menu', value: stage0PausedState });
-            pendingChoice = await new Promise(resolve => { stage0SelectionWait = { resolve }; });
-            stage0SelectionWait = null;
+            pendingChoice = await waitForStage0Choice({
+              paused: true,
+              esp: espInfo,
+              failure: bootRes.stage1_failure ?? null,
+              timeout: espInfo?.loader?.timeout ?? { seconds: 0 },
+              forced: true,
+            });
             continue;
           }
 
-          stage0PausedState = null;
-          if (pendingChoice?.onAttemptResult) {
-            pendingChoice.onAttemptResult({ ok: true, stage: bootRes?.stage ?? 'stage2', boot: bootRes });
-          }
-          broadcast({ v: VERSION, type: 'event', event: 'stage0-booted', value: bootRes });
           break;
         }
-      } catch (err) {
-        const e = failure(err);
-        if (e?.errno === 'EPROTONOSUPPORT') throw err;
-        // Codex Findings #8 & #11: NEVER silently fall back to launching init on tmpfs when
-        // CowFS / profile / release boot fails in a browser with IndexedDB! Stay in recovery.
-        bootRes = {
-          stage: 'stage1_recovery',
-          recovery: {
-            reason: { kind: 'io_error', errno: e?.errno ?? 'EIO', detail: e?.detail ?? String(err) },
-            message: `Boot failed and entered Stage 1 recovery: ${e?.detail ?? err?.message ?? String(err)}`,
-            available_snapshots: [],
-          },
-        };
       }
+    } catch (err) {
+      const e = failure(err);
+      stage0SelectionWait?.reject(err);
+      stage0SelectionWait = null;
+      if (e.errno === 'EPROTONOSUPPORT') {
+        pendingChoice?.onAttemptResult({ ok: false, error: err });
+        pendingChoice = null;
+        throw err;
+      }
+      bootRes = {
+        stage: 'stage1_recovery',
+        recovery: {
+          reason: { kind: 'io_error', errno: e.errno, detail: e.detail },
+          message: `Boot failed and entered Stage 1 recovery: ${e.detail}`,
+          available_snapshots: [],
+        },
+      };
+    }
+    lastBootRes = bootRes;
+    if (bootRes?.stage === 'stage1_recovery') {
+      currentBootStage = bootRes.stage;
+      stage0BootInFlight = false;
+      pendingChoice?.onAttemptResult({ ok: false, stage: 'stage1_recovery', boot: bootRes, recovery: bootRes.recovery });
+      pendingChoice = null;
+      await abortUnhealthyOfflineBoot();
     }
     await restoreSeatPolicyForAccount();
     const value = JSON.parse(await kernel.init());
@@ -1073,17 +1116,34 @@ function boot(bootOverride = null) {
       },
     });
     await login.tick();
-    if (!bootRes || bootRes.stage !== 'stage1_recovery') {
+    currentBootStage = bootRes?.stage ?? 'stage2';
+    stage0BootInFlight = false;
+    pendingChoice?.onAttemptResult({ ok: currentBootStage === 'stage2', stage: currentBootStage, boot: bootRes });
+    pendingChoice = null;
+    if (currentBootStage === 'stage2') {
       void launchLocalInit();
     } else {
       localInitState = 'recovery';
+      localInitError = bootRes?.recovery?.message ?? '';
       broadcastInitStatus();
     }
+    if (bootRes) broadcast({ v: VERSION, type: 'event', event: 'stage0-booted', value: bootRes });
     broadcast({ v: VERSION, type: 'event', event: 'started', value });
     return value;
-  }).catch(error => {
-    kernel = undefined;
-    starting = undefined;
+  }).catch(async error => {
+    stage0ReadyReject(error);
+    stage0SelectionWait?.reject(error);
+    stage0SelectionWait = null;
+    stage0PausedState = null;
+    stage0BootInFlight = false;
+    pendingChoice?.onAttemptResult({ ok: false, error });
+    try {
+      await abortUnhealthyOfflineBoot();
+    } finally {
+      kernel = undefined;
+      starting = undefined;
+      stage0Ready = newStage0Ready();
+    }
     throw error;
   });
   return starting;
@@ -3248,7 +3308,10 @@ async function dispatch(message, host, tab, internal = false) {
       }
       return value;
     }
-    case 'boot_status': return JSON.parse(kernel.boot_status());
+    case 'boot_status': {
+      const status = JSON.parse(kernel.boot_status());
+      return currentBootStage === 'stage1_recovery' ? { ...status, ...lastBootRes } : status;
+    }
     case 'boot_menu_inspect': return JSON.parse(await kernel.boot_menu_inspect());
     case 'boot_cowfs_root': {
       const store = args.store ?? cowfsStore ?? createCowfsStore();
@@ -3257,7 +3320,10 @@ async function dispatch(message, host, tab, internal = false) {
         args.profile != null ? (typeof args.profile === 'string' ? args.profile : JSON.stringify(args.profile)) : undefined,
         args.opts != null ? (typeof args.opts === 'string' ? args.opts : JSON.stringify(args.opts)) : undefined,
       );
-      return JSON.parse(raw);
+      lastBootRes = JSON.parse(raw);
+      currentBootStage = lastBootRes.stage;
+      if (currentBootStage === 'stage1_recovery') await abortUnhealthyOfflineBoot();
+      return lastBootRes;
     }
     case 'close_clean_root': return JSON.parse(await kernel.close_clean_root());
     case 'system_power_action': {
@@ -3321,6 +3387,7 @@ async function dispatch(message, host, tab, internal = false) {
     }
     case 'machine_init_status': return currentInitStatus();
     case 'machine_init_leave': {
+      await abortUnhealthyOfflineBoot();
       localInitAbort = true;
       localInitRunId++;
       // Host loss terminates the PID 1 Worker abruptly (SIGKILL), NEVER triggering
@@ -3729,26 +3796,29 @@ async function handle(port, message) {
       const a = message.args ?? {};
       let value;
       if (message.type === 'stage0_status') {
-        if (stage0PausedState) {
+        const paused = stage0PausedState;
+        if (paused) {
           try {
             const freshEsp = JSON.parse(await kernel.stage0_inspect(
               cowfsStore,
               stage0CachedProfile ? JSON.stringify(stage0CachedProfile) : undefined,
             ));
-            stage0PausedState = { ...stage0PausedState, esp: freshEsp };
+            if (stage0PausedState === paused) stage0PausedState = { ...paused, esp: freshEsp };
           } catch {}
-          value = stage0PausedState;
-        } else {
-          value = { paused: false };
         }
+        value = stage0PausedState ?? { paused: false };
       } else if (message.type === 'stage0_boot') {
         if (!stage0SelectionWait) {
-          value = { ok: true, stage: 'stage2' };
+          if (stage0BootInFlight) {
+            throw Object.assign(new Error('Stage 0 boot attempt already in progress'), { errno: 'EBUSY' });
+          }
+          value = { ok: currentBootStage === 'stage2', stage: currentBootStage, ...(lastBootRes ? { boot: lastBootRes } : {}) };
         } else {
-          const resultPromise = new Promise(resolve => {
+          const resultPromise = new Promise((resolve, reject) => {
+            stage0BootInFlight = true;
             const waiter = stage0SelectionWait;
             stage0SelectionWait = null;
-            waiter.resolve({ ...a, onAttemptResult: resolve });
+            waiter.resolve({ ...a, onAttemptResult: result => result.error ? reject(result.error) : resolve(result) });
           });
           value = await resultPromise;
         }

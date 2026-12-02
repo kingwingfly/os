@@ -5,7 +5,7 @@ A local-first POSIX operating system that boots offline in a browser tab (WebAss
 ## Highlights
 
 - **Local-first, offline-by-default Linux boot** — 3-stage boot (`Stage 0` → `Stage 1` initramfs & `cowfsck` → `switch_root` → `Stage 2` PID 1 `/usr/bin/init`) onto browser-local persistent copy-on-write `os-cowfs` (`@` + `@home`) with O(1) `ForkOnBusy` multi-tab forks, signed Release v2 `ImageFs` `/usr`, standard Linux `/boot` (`systemd-boot` BLS Type #1 + `bootctl` + Stage 0 interactive boot menu), `/etc/fstab` (`mount -a`, `findmnt --fstab`), `/etc/crypttab` (`cryptsetup` `OSLUKS1` PBKDF2-HMAC-SHA256 + ChaCha20-Poly1305 AEAD → volatile `/dev/mapper/*`), and live `/proc/cmdline`.
-- **Real POSIX userspace & process isolation** — Dedicated client-kernel Worker owning the VFS, mount namespaces, PTYs (`/dev/ptmx` → `/dev/pts/N`), pipes, AF_UNIX sockets, and local cgroup v2 (`pids.max`, `memory.max`, `io.max`, `devices.*`). Each process runs in its own Web Worker (`1 process = 1 Worker`, preemptively scheduled by the host OS with `Atomics.wait`/JSPI blocking, `SIGSTOP`/`SIGCONT`, and `SIGKILL` preemption). Ships **139** applets (`77` coreutils + `62` utilities), `/bin/sh` (`dash`), and `/usr/bin/osh`.
+- **Real POSIX userspace & process isolation** — Dedicated client-kernel Worker owning the VFS, mount namespaces, PTYs (`/dev/ptmx` → `/dev/pts/N`), pipes, AF_UNIX sockets, and local cgroup v2 (`pids.max`, `memory.max`, `io.max`, `devices.*`). Each process runs in its own Web Worker (`1 process = 1 Worker`, preemptively scheduled by the host OS with `Atomics.wait`/JSPI blocking, `SIGSTOP`/`SIGCONT`, and `SIGKILL` preemption). Ships **143** applets (`77` coreutils + `66` utilities), `/bin/sh` (`dash`), and `/usr/bin/osh`.
 - **Wayland-style sandboxed GUI (`Boundary::Gui` v1)** — Supervised `/usr/bin/compositor` & `/usr/bin/desktop-shell` driving **7** native apps (**Terminal**, **Files**, **Mounts**, **Editor**, **Preview**, **Settings**, **Present**) in opaque-origin sandboxed iframes (`SurfaceKind::Document`) plus zero-copy `OffscreenCanvas` WebGPU/2D surfaces (`SurfaceKind::Pixel`), unified Portal IPC, and a Liquid Glass `/login.html` greeter.
 - **Explicit Cloud, IAM, & Live Present** — Fresh boots start locally as `user` (`uid=1000`, `wheel`) with zero cloud traffic. Explicit **Cloud Sign-In** (`ServiceAuth v2`) attaches scoped `/mnt/cloud` (multi-sysroot DOs), remote devices (`/dev/{archive,media,snd}`), pure WebSocket control channels (`/run/ws.sock` → `/api/ws/channels`), and CloudFS-staged presentations (`/srv/present` → read-only `/mnt/public`). Governed by GCP-style Cloud IAM (Organizations → Namespaces → Sysroots, Allow/Deny, CEL conditions, Governed Tags, Policy Troubleshooter, Service Accounts, Workload Identity, Two-Layer OIDC/SSO, Audit Log).
 - **Native host, OCI, CSI, & Networking** — `os-native` (`wasmtime`) kernel parity, OCI v1.1 registry, `ClusterState`, `kubelet` + `os-task-sdk`, CSI v1.9 (`os-csi` FUSE3 + `os-nbd`), `containerd-shim-os-v1`, SSRF-safe `netd` outbound gateway, and `/dev/net/tun` L3 overlay + `os-cni`.
@@ -16,13 +16,13 @@ Requires Rust (with `wasm32-unknown-unknown` and `wasm32-wasip1` targets), `wasm
 
 ```bash
 npm install
-npm run setup      # generate local .dev.vars & Wrangler bindings
-npm run build      # compile WASI/WASM binaries, dash, client-kernel, Release v2 -> dist/
+npm run setup      # create local .dev.vars and .local-password
+npm run build      # compile WASI/WASM binaries, dash, client-kernel, and web assets into dist/
 npm run dev        # run local Worker + assets at http://127.0.0.1:8787
 npm run seed       # optional: upload seed/ demo files into CloudFS
 ```
 
-Deploy to Cloudflare Workers with `npm run deploy`.
+Assemble a Release v2 bundle with `cargo xtask boot` and sign it with `cargo xtask sign`. Deploy to Cloudflare Workers with `npm run deploy`.
 
 ### Archives
 
@@ -44,11 +44,11 @@ The server-side `/dev/archive` worker device (backed by the optional `os-jobrunn
 
 ## Workspace Layout
 
-32 Rust workspace crates plus `web/` and `xtask/`:
+The Rust workspace has 31 crates including `xtask`. The coreutils build uses a separate workspace in `crates/coreutils`. Browser code lives in `web/`.
 
-- **Core & ABI**: `crates/abi` (syscalls, `boot` BLS/fstab/crypttab/OSLUKS1, `ws_ctl`, `mount_ctl`, `auth_v2`), `crates/sha256`, `crates/gui-proto`, `crates/net-policy`, `crates/oci`, `crates/core` (permissions, ACLs, CLI catalog of 139 applets), `crates/posix` (WASI/OS client library).
-- **Kernel & Storage**: `crates/kernel` (`LocalProcessTable`, local cgroup v2, accounts), `crates/vfs` (Linux-structured VFS core + `fs/{libfs,kernfs,procfs,sysfs,cgroupfs,devfs,memfs,mqueue,securityfs,debugfs,pipefs,sockfs,nsfs,anon_inodes,imagefs,hostfs,helperfs,cloud,sharefs}`, `drivers/{vblk,loopdev,tundev,guidev}`, `net/unix_sock`), `crates/cowtree` & `crates/cowfs` (Merkle B+tree CoW FS & raw LBA block volumes), `crates/image` (Release v2 manifests), `crates/client-kernel` (browser WASM kernel), `crates/os-native` (native Wasmtime kernel), `crates/wasix-runtime`.
-- **Userspace & Apps**: `crates/coreutils`, `crates/utilities` (`bootctl`, `cryptsetup`, `mount`, `findmnt`, `iamctl`, `sysrootctl`, `netctl`, `tunctl`, `service`, `present`, …), `crates/services` (`early_init`, `init`, `compositor`, `desktop_shell`, `terminal`/`osh`, `files`, `mounts`, `editor`, `preview`, `settings`, `present`, `mountd`, `exportd`, `netd`, `kubelet`), `crates/preview`, `crates/userland`, `crates/frontend` (`/login.html` greeter & console UI), `web/` (host adapters, sandboxed app bundles, WASI process runner).
+- **Core & ABI**: `crates/abi` (syscalls, `boot` BLS/fstab/crypttab/OSLUKS1, `ws_ctl`, `mount_ctl`, `auth_v2`), `crates/sha256`, `crates/gui-proto`, `crates/net-policy`, `crates/oci`, `crates/core` (permissions, ACLs, CLI catalog of 143 applets), `crates/posix` (WASI/OS client library).
+- **Kernel & Storage**: `crates/kernel` (`LocalProcessTable`, local cgroup v2, accounts), `crates/vfs` (Linux-structured VFS core + `fs/{libfs,kernfs,procfs,sysfs,cgroupfs,devfs,memfs,mqueue,securityfs,debugfs,pipefs,sockfs,nsfs,anon_inodes,imagefs,hostfs,helperfs,cloud,sharefs}`, `drivers/{vblk,loopdev,tundev,guidev}`, `net/unix_sock`), `crates/cowtree` & `crates/cowfs` (Merkle B+tree CoW FS & raw LBA block volumes), `crates/image` (Release v2 manifests), `crates/client-kernel` (browser WASM kernel), `crates/os-native` (native Wasmtime kernel).
+- **Userspace & Apps**: `crates/coreutils`, `crates/utilities` (`bootctl`, `cryptsetup`, `mount`, `findmnt`, `genfstab`, `iamctl`, `sysrootctl`, `netctl`, `tunctl`, `service`, `present`, …), `crates/services` (`early_init`, `init`, `compositor`, `desktop_shell`, `terminal`/`osh`, `files`, `mounts`, `editor`, `preview`, `settings`, `present`, `mountd`, `exportd`, `netd`, `kubelet`), `crates/preview`, `crates/userland`, `crates/frontend` (`/login.html` greeter & console UI), `web/` (host adapters, sandboxed app bundles, WASI process runner).
 - **Cloud, Cluster, & Host Tools**: `crates/cloud-iam`, `crates/worker` (Cloudflare Worker + Durable Objects + R2 + WS channels), `crates/cluster-state`, `crates/task-sdk`, `crates/os-nbd`, `crates/os-csi`, `crates/containerd-shim-os`, `crates/os-cni`, `crates/local-helper`, `crates/jobs`, `xtask`.
 
 ## Verification
@@ -56,8 +56,12 @@ The server-side `/dev/archive` worker device (backed by the optional `os-jobrunn
 ```bash
 npm test                                           # Node unit tests + full Rust workspace + os-preview --all-features
 npx playwright test --project=chromium             # Browser E2E suite (against http://127.0.0.1:8787)
-cargo xtask conformance --check --recorded         # Verify recorded Linux vs OS conformance matrix
 ```
+
+- `cargo xtask conformance --check --recorded` checks the recorded `baseline.json`, `expected-differences.toml`, `follow-up-issues.json`, and `matrix.md` offline. It skips live probes and the ABI compile gate.
+- `cargo xtask conformance --check` reruns the Linux and OS probes and checks that they reproduce the recorded baseline byte for byte.
+- `cargo xtask conformance --report` renders `matrix.md` from the recorded baseline. Refresh the observations first with `cargo xtask conformance --target linux` and `cargo xtask conformance --target os`. The GUI rows `G-01` through `G-10` are a coverage index rendered by `scripts/conformance/report.mjs`.
+- `node scripts/conformance/check-abi.mjs` runs the separate compile gate that checks exhaustive handling of `abi::Call` against `crates/conformance/src/abi_audit.rs`.
 
 ## Roadmap — Where We're Heading
 
@@ -69,7 +73,7 @@ cargo xtask conformance --check --recorded         # Verify recorded Linux vs OS
 - `os-native`, OCI v1.1 registry, `ClusterState`, `kubelet`, CSI v1.9 + `os-nbd` + `containerd-shim-os-v1`, `netd`, and L3 overlay + `os-cni`.
 
 ### Planned Next
-1. **Package Management (`pacman`) & `pacstrap` Multi-Kernel Boot** — Signed package repositories, Arch-style `pacman` (`-S`, `-R`, `-Syu`, local DB under `/var/lib/pacman`), `genfstab`, and `pacstrap` to bootstrap fresh sysroots and drop alternative WASM kernel implementations into `/boot/vmlinuz-*` selectable from `bootctl` and the Stage 0 boot menu.
+1. **Package Management (`pacman`) & `pacstrap` Multi-Kernel Boot** — Signed package repositories, Arch-style `pacman` (`-S`, `-R`, `-Syu`, local DB under `/var/lib/pacman`), and `pacstrap` to bootstrap fresh sysroots and drop alternative WASM kernel implementations into `/boot/vmlinuz-*` selectable from `bootctl` and the Stage 0 boot menu.
 2. **Encrypted Root & Stage 0 Passphrase Prompt** — Interactive Stage 0/1 passphrase unlock for encrypted `OSLUKS1` root volumes (`rd.luks.name=...`) alongside keyfile-backed `/etc/crypttab`.
 3. **Distributed Cluster Evolution (Phases 9.2 / 9.2-Q / 9.3 / 9.4)** — Multi-node placement & rescheduling (`9.2`), QUIC/WebTransport overlay dataplane (`9.2-Q`), service discovery & rolling deployments (`9.3`), and multi-region volume replication (`9.4`).
 4. **Native Desktop Windowing** — Native window backend (`winit`/`wgpu` or Wayland client) running the exact same `Boundary::Gui` v1 compositor & apps on `os-native` outside the browser.

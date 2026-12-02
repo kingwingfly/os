@@ -24,7 +24,7 @@ function resolveCargoTargetDir() {
     accessSync(dir, fsConstants.W_OK);
     return dir;
   } catch {
-    return join(tmpdir(), 'os-client-kernel-target');
+    return '/home/ai/target';
   }
 }
 
@@ -492,6 +492,30 @@ function createHarness(t) {
 // Tests
 // ============================================================================
 
+test('directory mount refuses unpersistable handles and failed identity or overlap checks', async t => {
+  installEnv();
+  const handle = createFakeFsTree('first').handle();
+  const testOptions = { allowNonCloneableHandlesForTest: true };
+  const store = await createDirectoryStore(handle, testOptions);
+  t.after(() => store.close());
+  await assert.rejects(createDirectoryStore(handle), { errno: 'EIO' });
+
+  const refused = async () => { throw new DOMException('Permission lost', 'NotAllowedError'); };
+  const other = createFakeFsTree('second').handle();
+  await assert.rejects(createDirectoryStore({ ...other, isSameEntry: refused }, testOptions), { errno: 'EACCES' });
+  await assert.rejects(createDirectoryStore({ ...other, resolve: refused }, testOptions), { errno: 'EACCES' });
+  handle.resolve = refused;
+  await assert.rejects(createDirectoryStore(other, testOptions), { errno: 'EACCES' });
+
+  const storage = navigator.storage;
+  const getDirectory = storage.getDirectory;
+  t.after(() => { storage.getDirectory = getDirectory; });
+  storage.getDirectory = async () => ({ resolve: refused });
+  await assert.rejects(createDirectoryStore(handle, testOptions), { errno: 'EACCES' });
+  storage.getDirectory = refused;
+  await assert.rejects(createDirectoryStore(handle, testOptions), { errno: 'EACCES' });
+});
+
 test('system_mnt_ns topology, /sys + /sys/fs/cgroup, /proc/self/mountinfo escaping, /proc/mounts, internal/unknown fstypes -> ENODEV, and propagation flags', async t => {
   const h = createHarness(t);
   const { k } = h;
@@ -571,7 +595,7 @@ test('session_begin derives isolated per-account namespaces and enforces user-mo
   const bobNs = await h.beginSession('sess-bob', 1002, 1002, [1002]);
   assert.notEqual(aliceNs.nsId, bobNs.nsId);
 
-  const opfsStore = await createOpfsStore(null, { writable: true, execute: true });
+  const opfsStore = await createOpfsStore(null, { writable: true, execute: true, allowNonCloneableHandlesForTest: true });
   const mounted = await k.mount_user(
     'sess-alice',
     JSON.stringify({ kind: 'opfs', name: 'work', writable: true, execute: true, cloud: false }),
@@ -751,7 +775,7 @@ test('all 4 unmount and provider ending states: EBUSY, MNT_DETACH with live open
     },
   });
   slowTree.putFile('note.txt', 'initial');
-  const dirStore = await createDirectoryStore(slowTree.handle(), { writable: true, execute: false });
+  const dirStore = await createDirectoryStore(slowTree.handle(), { writable: true, execute: false, allowNonCloneableHandlesForTest: true });
   await k.mount_user(
     'sess-alice',
     JSON.stringify({ kind: 'hostfs', name: 'lost-mnt', writable: true, execute: false, cloud: false }),
@@ -1148,7 +1172,7 @@ test('Contract 4 serviceGrant (system/isolated/session), streamed vfs_open_read,
   const { k } = h;
 
   await h.beginSession('sess-svc', 1000, 1000, [1000]);
-  const opfsStore = await createOpfsStore(null, { writable: true, execute: true });
+  const opfsStore = await createOpfsStore(null, { writable: true, execute: true, allowNonCloneableHandlesForTest: true });
   await k.mount_user('sess-svc', JSON.stringify({
     kind: 'opfs',
     name: 'proj',
@@ -1291,7 +1315,7 @@ test('Contract 1: eval_fchmod and kfd_futimens enforce caller Cred, O_PATH EBADF
   const sid = 'sess-contract1';
   await h.beginSession(sid, 1000, 1000, [1000]);
 
-  const opfsStore = await createOpfsStore(null, { writable: true, execute: false });
+  const opfsStore = await createOpfsStore(null, { writable: true, execute: false, allowNonCloneableHandlesForTest: true });
   await h.k.mount_user(
     sid,
     JSON.stringify({ kind: 'opfs', name: 'u1', writable: true, execute: false, cloud: false }),

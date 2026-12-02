@@ -117,12 +117,20 @@ export class Pipe {
 
   // ---- Reading ----
 
+  consumeEof() {
+    for (;;) {
+      const cur = Atomics.load(this.state, EOF);
+      if (cur <= 0) return false;
+      if (Atomics.compareExchange(this.state, EOF, cur, cur - 1) === cur) return true;
+    }
+  }
+
   // Read at most `count` bytes, waiting for some: none at the end, or where Ctrl+D ended a read.
   // `meanwhile`, if given, is called now and then as it waits (a stop to heed).
   read(count, meanwhile, line = false, nonblock = false) {
     for (;;) {
       const seen = Atomics.load(this.state, CHANGES), queued = this.queued;
-      if (queued > 0 && this.lock(READING)) {
+      if ((queued > 0 || this.ending) && this.lock(READING)) {
         try {
           const now = this.queued;
           if (now > 0) {
@@ -133,10 +141,10 @@ export class Pipe {
             }
             return this.take(length);
           }
+          if (this.consumeEof()) return new Uint8Array(0);
         } finally { this.unlock(READING); }
         continue;
       }
-      if (queued === 0 && this.ending) { Atomics.sub(this.state, EOF, 1); return new Uint8Array(0); }
       if (queued === 0 && this.writerGone) return new Uint8Array(0);
       if (nonblock) return null;
       if (Atomics.wait(this.state, CHANGES, seen, meanwhile ? 200 : Infinity) === 'timed-out') meanwhile?.();

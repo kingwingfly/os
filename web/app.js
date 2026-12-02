@@ -47,7 +47,7 @@ function resolveRegisteredGameUrl(entry) {
 desktopBridge.setGameResolver(resolveRegisteredGameUrl);
 
 export const ready = Promise.all([
-  verifyRelease().catch(() => {}),
+  verifyRelease(),
   fetch('/os-config.json').then(r => (r.ok ? r.json() : DEFAULT_CONFIG)).catch(() => DEFAULT_CONFIG),
 ]).then(([, loaded]) => {
   configuration = loaded && loaded.branding ? loaded : DEFAULT_CONFIG;

@@ -31,7 +31,7 @@ function resolveCargoTargetDir() {
     accessSync(dir, fsConstants.W_OK);
     return dir;
   } catch {
-    return join(tmpdir(), 'os-client-kernel-target');
+    return '/home/ai/target';
   }
 }
 
@@ -601,7 +601,7 @@ class TestSession {
   async mount(args) {
     await this._ready;
     this.check();
-    const prepared = await prepareUserMount(args, this.identity);
+    const prepared = await prepareUserMount(args, this.identity, { storeOptions: { allowNonCloneableHandlesForTest: true } });
     let summary;
     try {
       this.check();
@@ -618,7 +618,7 @@ class TestSession {
 
   async driver(path) {
     const mount = this.mounts.get(path);
-    const prepared = await prepareUserMount(mount.args, this.identity);
+    const prepared = await prepareUserMount(mount.args, this.identity, { storeOptions: { allowNonCloneableHandlesForTest: true } });
     // Standalone driver assertions use the identical browser store and ordinary grant.
     const { kind, writable, execute, name } = prepared.spec;
     const factory = { opfs: 'mount_opfs', snapshot: 'mount_snapshot', hostfs: 'mount_directory' }[kind];

@@ -35,13 +35,19 @@ Read [docs/architecture/contract.md](docs/architecture/contract.md) before modif
 ## Build & Verification
 
 ```bash
-npm run build                                        # Full WASM + web + Release v2 build -> dist/
+npm run build                                        # Compile WASI/WASM, dash, client-kernel, and web assets into dist/
 npm run build:web                                    # Fast web-only rebuild
 worker-build --release crates/worker                 # Rebuild Cloudflare Worker WASM
 npm test                                             # Node unit tests + cargo test --workspace + os-preview --all-features
 npx playwright test --project=chromium               # Browser E2E (against local Wrangler dev server)
-cargo xtask conformance --check --recorded           # Verify conformance matrix & ABI invariants
 ```
+
+Run `npm run setup` to create local `.dev.vars` and `.local-password`. Assemble a Release v2 bundle with `cargo xtask boot`, then sign it with `cargo xtask sign`.
+
+- `cargo xtask conformance --check --recorded` checks the recorded `baseline.json`, `expected-differences.toml`, `follow-up-issues.json`, and `matrix.md` offline. It skips live probes and the ABI compile gate.
+- `cargo xtask conformance --check` reruns the Linux and OS probes and checks that they reproduce the recorded baseline byte for byte.
+- `cargo xtask conformance --report` renders `matrix.md` from the recorded baseline. Refresh the observations first with `cargo xtask conformance --target linux` and `cargo xtask conformance --target os`. The GUI rows `G-01` through `G-10` are a coverage index rendered by `scripts/conformance/report.mjs`.
+- `node scripts/conformance/check-abi.mjs` runs the separate compile gate that checks exhaustive handling of `abi::Call` against `crates/conformance/src/abi_audit.rs`.
 
 - Always use `--project=chromium` for Playwright runs unless explicitly verifying Firefox/WebKit.
 - Keep commits clean, focused, and GPG-signed when committing to git; never commit `.dev.vars`, `.local-password`, `.wrangler/`, or scratch files.

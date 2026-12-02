@@ -143,8 +143,11 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
   }
 
   const sendHostInput = event => {
-    if (!port || !desktopActive) return Promise.resolve();
-    return port.request('gui_host_event', { event }).catch(() => {});
+    const p = port && desktopActive
+      ? port.request('gui_host_event', { event })
+      : Promise.reject(new Error('Desktop input is unavailable'));
+    p.catch(() => {});
+    return p;
   };
 
   function areaBounds() {
@@ -369,8 +372,8 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
     }
     const nativeId = nativeAppToSurface.get('mounts') ?? await waitForNativeSurface('mounts', 5000);
     if (nativeId != null) {
-      await sendHostInput({ op: 'shell_input', action: { action: 'focus', surface_id: nativeId } });
-      await sendHostInput({ op: 'focus_request', surface_id: nativeId });
+      await sendHostInput({ op: 'shell_input', action: { action: 'focus', surface_id: nativeId } }).catch(() => {});
+      await sendHostInput({ op: 'focus_request', surface_id: nativeId }).catch(() => {});
       focusNativeSurface(nativeId);
     }
     return res;
@@ -405,8 +408,8 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
     const res = await port.request('gui_preview_open', { req, speaker });
     const nativeId = nativeAppToSurface.get('preview') ?? await waitForNativeSurface('preview', 5000);
     if (nativeId != null) {
-      await sendHostInput({ op: 'shell_input', action: { action: 'focus', surface_id: nativeId } });
-      await sendHostInput({ op: 'focus_request', surface_id: nativeId });
+      await sendHostInput({ op: 'shell_input', action: { action: 'focus', surface_id: nativeId } }).catch(() => {});
+      await sendHostInput({ op: 'focus_request', surface_id: nativeId }).catch(() => {});
       focusNativeSurface(nativeId);
     }
     return res;
@@ -498,8 +501,8 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
     }
     const nativeId = nativeAppToSurface.get('settings') ?? await waitForNativeSurface('settings', 5000);
     if (nativeId != null) {
-      await sendHostInput({ op: 'shell_input', action: { action: 'focus', surface_id: nativeId } });
-      await sendHostInput({ op: 'focus_request', surface_id: nativeId });
+      await sendHostInput({ op: 'shell_input', action: { action: 'focus', surface_id: nativeId } }).catch(() => {});
+      await sendHostInput({ op: 'focus_request', surface_id: nativeId }).catch(() => {});
       focusNativeSurface(nativeId);
     }
     return res;
@@ -1132,8 +1135,8 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
         });
     const nativeId = nativeAppToSurface.get('files') ?? await waitForNativeSurface('files', 4000);
     if (nativeId != null) {
-      await sendHostInput({ op: 'shell_input', action: { action: 'focus', surface_id: nativeId } });
-      await sendHostInput({ op: 'focus_request', surface_id: nativeId });
+      await sendHostInput({ op: 'shell_input', action: { action: 'focus', surface_id: nativeId } }).catch(() => {});
+      await sendHostInput({ op: 'focus_request', surface_id: nativeId }).catch(() => {});
       focusNativeSurface(nativeId);
     }
     return res;
@@ -1168,7 +1171,7 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
       nativeId = await waitForNativeSurface('files', 5000);
     }
     if (nativeId == null) return;
-    await sendHostInput({ op: 'shell_input', action: { action: 'focus', surface_id: nativeId } });
+    await sendHostInput({ op: 'shell_input', action: { action: 'focus', surface_id: nativeId } }).catch(() => {});
     focusNativeSurface(nativeId);
     await sendHostInput({
       op: 'pointer_down',
@@ -1179,7 +1182,7 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
       pointer_id: 0,
       button: 0,
       timestamp_ms: Date.now(),
-    });
+    }).catch(() => {});
     await sendHostInput({
       op: 'pointer_up',
       surface_id: nativeId,
@@ -1188,7 +1191,7 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
       x: 0,
       y: 0,
       canceled: false,
-    });
+    }).catch(() => {});
     await port.request('gui_files_trigger_upload').catch(() => {});
   }
 
@@ -1308,8 +1311,8 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
     if (!initialTerminalMapped || !initialFilesMapped) preferredBootFocusApp = appId;
     const nativeId = nativeAppToSurface.get(appId);
     if (nativeId != null) {
-      await sendHostInput({ op: 'shell_input', action: { action: 'focus', surface_id: nativeId } });
-      await sendHostInput({ op: 'focus_request', surface_id: nativeId });
+      await sendHostInput({ op: 'shell_input', action: { action: 'focus', surface_id: nativeId } }).catch(() => {});
+      await sendHostInput({ op: 'focus_request', surface_id: nativeId }).catch(() => {});
       focusNativeSurface(nativeId);
       return;
     }
@@ -1603,7 +1606,7 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
         op: 'seat_layout_init',
         seat_id: SEAT_ID,
         legacy_json: legacyJson,
-      });
+      }).catch(() => {});
       await layoutReady;
       if (seq !== bootSeq || activeEpoch !== sessionEpoch || !desktopActive) return res;
 

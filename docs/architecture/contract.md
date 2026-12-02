@@ -20,7 +20,7 @@ Authoritative kernel, VFS, mount, IPC, GUI, boot, and boundary invariants for OS
   - [2.12 Data preservation](#212-data-preservation-decided-owner-2026-11-14-amended-in-l0c)
   - [2.13 Dispatch](#213-dispatch-decided)
   - [2.14 Phase 9+ dependencies](#214-when-phase-9-may-start-and-track-dependencies-decided-amended-in-l0c)
-  - [2.15 Storage substrate (`os-cowfs` v1) and two-stage offline boot](#215-storage-substrate-os-cowfs-v1-and-two-stage-offline-boot-decided)
+  - [2.15 Storage substrate (`os-cowfs` v1) and three-stage offline boot](#215-storage-substrate-os-cowfs-v1-and-three-stage-offline-boot-decided)
   - [2.16 Virtual hardware, Wasm/WASIX container runtime, and cluster boundaries](#216-virtual-hardware-portable-wasmwasix-container-runtime-and-cluster-boundaries-decided)
 - [3. Filesystem capability profiles](#3-filesystem-capability-profiles)
 - [4. Mounts and namespaces](#4-mounts-and-namespaces)
@@ -106,10 +106,10 @@ Syscalls execute through a unified `abi::Call` batch envelope (frozen at 74 vari
 
 Core local-first OS gates (`L0`–`L6d`) are complete. Phase 9 (`os-native`, `StorageVolume`, OCI registry, `ClusterState`, `kubelet`, CSI/NBD/`containerd-shim-os-v1`) and Phase 10 (`netd`, L3 overlay + `os-cni`) are implemented on top of these frozen boundaries; future phases (`pacman`/`pacstrap` multi-kernel boot, Phases 9.2–9.4, native windowing) extend only through versioned contracts.
 
-### 2.15 Storage substrate (`os-cowfs` v1) and two-stage offline boot (Decided)
+### 2.15 Storage substrate (`os-cowfs` v1) and three-stage offline boot (Decided)
 
 - **`os-cowfs` v1** (`crates/cowtree`, `crates/cowfs`): MIT-licensed pure-Rust Merkle B+tree CoW filesystem and raw LBA block volume format over pluggable `HeadStore`/`PackStore` traits (IndexedDB/OPFS in browser, local files in `os-native`, `StorageVolume` DO in cloud), bounded to a fixed `32 MiB` wasm32 arena with O(1) snapshots/forks, SHA-256 verification (`cowfsck`), and `send`/`recv`.
-- **Two-stage zero-network boot**: `Stage 0` (Release v2 verification + `BootProfile` + interactive `systemd-boot` menu) → `Stage 1` (`tmpfs` initramfs, `cowfsck`, `/sysroot` mount, `/boot` BLS resolution, `/proc/cmdline`, `/etc/crypttab` `OSLUKS1` unlock into `/dev/mapper/*`, `switch_root`, local `/etc/fstab` mount) → `Stage 2` (PID 1 `/usr/bin/init`, unit graph, `/run/os/boot-healthy`, optional `cloud-online.target` + `_netdev` fstab). See [boot-and-roadmap.md](boot-and-roadmap.md).
+- **Three-stage zero-network boot**: `Stage 0` (Release v2 verification + `BootProfile` + interactive `systemd-boot` menu) → `Stage 1` (`tmpfs` initramfs, `cowfsck`, `/sysroot` mount, `/boot` BLS resolution, `/proc/cmdline`, `/etc/crypttab` `OSLUKS1` unlock into `/dev/mapper/*`, `switch_root`, local `/etc/fstab` mount) → `Stage 2` (PID 1 `/usr/bin/init`, unit graph, `/run/os/boot-healthy`, optional `cloud-online.target` + `_netdev` fstab). See [boot-and-roadmap.md](boot-and-roadmap.md).
 
 ### 2.16 Virtual hardware, portable Wasm/WASIX container runtime, and cluster boundaries (Decided)
 
@@ -186,7 +186,7 @@ PID 1 (`early_init`) and Stage 1 only (`EPERM` for non-PID-1, `EINVAL` once `/` 
 | `KernelBoot` (BLS + `WasmKernelDescriptor`) | `1` | `crates/abi/src/boot.rs` |
 | `os-cowfs` volume format | `1` (`COWFS_FORMAT_VERSION = 1`) | `crates/cowtree` |
 | `Release` bundle manifest | `2` (`Kind::{Initramfs,RootTemplate,Base,Sysext,Confext}`) | `crates/image/src/lib.rs` |
-| `HostFs` / `HelperFs` local metadata store | `3` (`STORE_FORMAT_VERSION` / `STATE_FORMAT_VERSION = 3`) | `crates/vfs/src/hostfs.rs`, `crates/local-helper` |
+| `HostFs` / `HelperFs` local metadata store | `3` (`STORE_FORMAT_VERSION` / `STATE_FORMAT_VERSION = 3`) | `crates/vfs/src/fs/hostfs.rs`, `crates/local-helper` |
 | `Machine` DO schema | `4` (`MACHINE_SCHEMA_VERSION = 4`) | `crates/worker/src/machine.rs` |
 | `CloudFs` (`OsAuthority`) DO schema | `10` (`SCHEMA_VERSION = "10"`) | `crates/worker/src/db.rs` |
 | `abi::Call` syscall enum | `74` variants (frozen) | `crates/abi/src/lib.rs` |

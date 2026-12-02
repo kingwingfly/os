@@ -79,9 +79,12 @@ function bootstrap(nonce, shortcut) {
         dispatchEvent(new CustomEvent('os-cli-loading', { detail: typeof payload.label === 'string' ? payload.label : '' }));
         return;
       }
-      acknowledged = payload;
-      while (head && head.serial <= acknowledged) {
-        post(appPort, { type: 'message', text: head.text });
+      const result = payload?.type === 'control-result';
+      const ack = result ? payload.serial : payload;
+      if (!Number.isSafeInteger(ack) || ack <= acknowledged || ack > serial) return;
+      acknowledged = Math.max(acknowledged, ack);
+      while (head && head.serial <= ack) {
+        if (!result || payload.accepted === true) post(appPort, { type: 'message', text: head.text });
         head = head.next; pending--;
       }
       if (!head) tail = null;
@@ -210,7 +213,15 @@ export async function documentFrame(verified, title, transport, signal) {
           : ['pointer_move', 'pointer_up'].includes(data?.op) || document.activeElement === frame;
         const accepted = canDeliver();
         delivery = delivery.then(async () => {
-          if (!revoked && accepted && canDeliver()) await transport.control(data);
+          if (!revoked && accepted && canDeliver()) {
+            try {
+              await transport.control(data);
+            } catch (err) {
+              if (!revoked) control.port1.postMessage({ type: 'control-result', serial, accepted: false });
+              transport.error?.(err);
+              return;
+            }
+          }
           if (!revoked) control.port1.postMessage(serial);
         }).catch(transport.error);
       };
