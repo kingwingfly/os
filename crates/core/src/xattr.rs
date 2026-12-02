@@ -167,19 +167,13 @@ pub fn set_acl(
     Ok(())
 }
 
-/// Remove the ACL `space` of `node` (ENODATA without one): an access ACL's named entries and
-/// mask go, and the mode stays.
+/// Remove the ACL `space` of `node` (ENODATA without one): an access ACL's extended entries and
+/// mask go while preserving `node.mode` (matching Linux ext4 so removing a masked ACL never
+/// escalates owning-group mode bits).
 pub fn remove_acl(node: &mut Node, space: Space) -> Result<(), Errno> {
     match space {
         Space::Access => {
-            if node.acl.is_none() {
-                return Err(Errno::ENODATA);
-            }
-            let mut entries = node.entries();
-            entries.users.clear();
-            entries.groups.clear();
-            entries.mask = None;
-            node.set_entries(&entries);
+            node.acl.take().ok_or(Errno::ENODATA)?;
         }
         Space::Default => {
             node.default_acl.take().ok_or(Errno::ENODATA)?;
@@ -433,5 +427,45 @@ mod tests {
         ] {
             assert!(namespace(name).is_err(), "{name}");
         }
+    }
+
+    #[test]
+    fn removing_masked_access_acl_preserves_mode_and_never_escalates_group_bits() {
+        use std::collections::BTreeSet;
+
+        // Owning group has rw- (6) in the ACL, bounded to r-- (4) by mask::r--.
+        // Mode group bits reflect the mask (0o640), so group member cannot write.
+        let mut node = Node::file(1000, 2000, 0o660, "f".into(), 0);
+        let entries = Entries {
+            user: 6,
+            group: 6,
+            other: 0,
+            mask: Some(4),
+            users: BTreeMap::from([(1001, 6)]),
+            groups: BTreeMap::new(),
+        };
+        set_acl(&Identity::root(), &mut node, Space::Access, entries).unwrap();
+        assert_eq!(node.mode & 0o777, 0o640);
+        assert!(node.acl.is_some());
+
+        let group_member = Identity {
+            id: 1002,
+            group: 2000,
+            groups: BTreeSet::from([2000]),
+        };
+        assert!(group_member.allows(&node, READ));
+        assert!(!group_member.allows(&node, WRITE));
+
+        // Removing system.posix_acl_access clears extended ACL while preserving 0o640 mode.
+        remove_acl(&mut node, Space::Access).unwrap();
+        assert!(node.acl.is_none());
+        assert_eq!(node.mode & 0o777, 0o640);
+        assert!(group_member.allows(&node, READ));
+        assert!(
+            !group_member.allows(&node, WRITE),
+            "removing masked access ACL must not escalate owning-group write permission"
+        );
+        // Second removal returns ENODATA.
+        assert_eq!(remove_acl(&mut node, Space::Access), Err(Errno::ENODATA));
     }
 }

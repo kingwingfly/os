@@ -16,7 +16,7 @@ use os_gui_proto::{
     PortalResponse, Rect, SETTINGS_BUNDLE, SOCKET, Size, SurfaceId, SurfaceKind, SurfaceRole,
     SurfaceSpec, TransferItem, frame, sha256_hex, take_frame,
 };
-use abi::socket::{MSG_DONTWAIT, MSG_NOSIGNAL};
+use abi::socket::{MSG_DONTWAIT, MSG_NOSIGNAL, SOCK_CLOEXEC, SOCK_NONBLOCK};
 use abi::{Call, Errno, Stat};
 use os_posix::process::getuid;
 use os_posix::socket::{UnixListener, UnixStream};
@@ -329,6 +329,19 @@ enum PendingSeatReq {
     Other,
 }
 
+const MAX_CTRL_ACCEPTS_PER_TICK: usize = 4;
+const MAX_PENDING_CTRL_CLIENTS: usize = 8;
+const MAX_CTRL_LINE_BYTES: usize = 8 * 1024;
+const CTRL_CLIENT_TIMEOUT: Duration = Duration::from_millis(500);
+
+struct PendingControlClient {
+    stream: UnixStream,
+    rx: Vec<u8>,
+    tx: Option<Vec<u8>>,
+    tx_off: usize,
+    deadline: Instant,
+}
+
 struct SettingsApp {
     uid: u32,
     seat: SeatConn,
@@ -343,6 +356,7 @@ struct SettingsApp {
     pending_refresh: bool,
     pending_reqs: VecDeque<PendingSeatReq>,
     ctrl_listener: Option<UnixListener>,
+    ctrl_clients: Vec<PendingControlClient>,
     ctrl_path: Option<String>,
     ctrl_ino: Option<u64>,
     pending_events: VecDeque<ClientEvent>,
@@ -802,75 +816,169 @@ impl SettingsApp {
     }
 
     fn poll_control_socket(&mut self) -> Result<(), Errno> {
-        let mut accepted = Vec::new();
+        let now = Instant::now();
         if let Some(listener) = self.ctrl_listener.as_ref() {
-            loop {
-                match listener.accept() {
-                    Ok((stream, peer)) => accepted.push((stream, peer)),
+            for _ in 0..MAX_CTRL_ACCEPTS_PER_TICK {
+                if self.ctrl_clients.len() >= MAX_PENDING_CTRL_CLIENTS {
+                    break;
+                }
+                match listener.accept_flags(SOCK_NONBLOCK | SOCK_CLOEXEC) {
+                    Ok((stream, peer)) => {
+                        if peer.uid != self.uid {
+                            continue;
+                        }
+                        self.ctrl_clients.push(PendingControlClient {
+                            stream,
+                            rx: Vec::new(),
+                            tx: None,
+                            tx_off: 0,
+                            deadline: now + CTRL_CLIENT_TIMEOUT,
+                        });
+                    }
                     Err(Errno::EAGAIN | Errno::EINTR) => break,
                     Err(_) => break,
                 }
             }
         }
-        for (stream, peer) in accepted {
-            if peer.uid != self.uid {
+
+        let pending = std::mem::take(&mut self.ctrl_clients);
+        let mut keep = Vec::with_capacity(pending.len());
+        let mut buf = [0u8; 4096];
+        for mut client in pending {
+            if now >= client.deadline {
                 continue;
             }
-            let reply = match read_json_line(&stream, 500)
-                .and_then(|val| serde_json::from_value::<SettingsControlReq>(val).map_err(|_| Errno::EINVAL))
-            {
-                Ok(SettingsControlReq::Focus { section }) => {
-                    if let Some(sec) = section {
-                        self.core.section = SettingsSection::parse(&sec);
-                    }
-                    self.push_snapshot()?;
-                    self.request_account_status()?;
-                    SettingsControlReply {
-                        ok: true,
-                        section: Some(self.core.section.as_str().into()),
-                        error: None,
-                    }
-                }
-                Ok(SettingsControlReq::Refresh {}) => {
-                    self.request_account_status()?;
-                    SettingsControlReply {
-                        ok: true,
-                        section: Some(self.core.section.as_str().into()),
-                        error: None,
-                    }
-                }
-                Ok(SettingsControlReq::SyncPreferences {
-                    theme,
-                    dock_autohide,
-                    fullscreen,
-                }) => {
-                    self.core.theme = normalize_theme(&theme);
-                    self.core.dock_autohide = dock_autohide;
-                    self.core.fullscreen = fullscreen;
-                    self.core.prefs_loaded = true;
-                    self.push_snapshot()?;
-                    SettingsControlReply {
-                        ok: true,
-                        section: Some(self.core.section.as_str().into()),
-                        error: None,
+            if client.tx.is_none() {
+                let mut eof = false;
+                let mut broken = false;
+                loop {
+                    match client.stream.recv(&mut buf, MSG_DONTWAIT) {
+                        Ok(0) => {
+                            eof = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            if client.rx.len() + n > MAX_CTRL_LINE_BYTES {
+                                broken = true;
+                                break;
+                            }
+                            client.rx.extend_from_slice(&buf[..n]);
+                            if client.rx.contains(&b'\n') {
+                                break;
+                            }
+                        }
+                        Err(Errno::EAGAIN) => break,
+                        Err(Errno::EINTR) => continue,
+                        Err(_) => {
+                            broken = true;
+                            break;
+                        }
                     }
                 }
-                Ok(SettingsControlReq::Status {}) => SettingsControlReply {
-                    ok: true,
-                    section: Some(self.core.section.as_str().into()),
-                    error: None,
-                },
-                Err(e) => SettingsControlReply {
-                    ok: false,
-                    section: None,
-                    error: Some(e.text().into()),
-                },
-            };
-            if let Ok(mut out) = serde_json::to_vec(&reply) {
-                out.push(b'\n');
-                let _ = send_all(&stream, &out);
+                if broken {
+                    continue;
+                }
+                if client.rx.contains(&b'\n') || eof {
+                    if client.rx.is_empty() && eof {
+                        continue;
+                    }
+                    let line = match client.rx.iter().position(|&b| b == b'\n') {
+                        Some(pos) => &client.rx[..pos],
+                        None => &client.rx[..],
+                    };
+                    let parsed = serde_json::from_slice::<Value>(line)
+                        .map_err(|_| Errno::EINVAL)
+                        .and_then(|val| {
+                            serde_json::from_value::<SettingsControlReq>(val)
+                                .map_err(|_| Errno::EINVAL)
+                        });
+                    let reply = match parsed {
+                        Ok(SettingsControlReq::Focus { section }) => {
+                            if let Some(sec) = section {
+                                self.core.section = SettingsSection::parse(&sec);
+                            }
+                            self.push_snapshot()?;
+                            self.request_account_status()?;
+                            SettingsControlReply {
+                                ok: true,
+                                section: Some(self.core.section.as_str().into()),
+                                error: None,
+                            }
+                        }
+                        Ok(SettingsControlReq::Refresh {}) => {
+                            self.request_account_status()?;
+                            SettingsControlReply {
+                                ok: true,
+                                section: Some(self.core.section.as_str().into()),
+                                error: None,
+                            }
+                        }
+                        Ok(SettingsControlReq::SyncPreferences {
+                            theme,
+                            dock_autohide,
+                            fullscreen,
+                        }) => {
+                            self.core.theme = normalize_theme(&theme);
+                            self.core.dock_autohide = dock_autohide;
+                            self.core.fullscreen = fullscreen;
+                            self.core.prefs_loaded = true;
+                            self.push_snapshot()?;
+                            SettingsControlReply {
+                                ok: true,
+                                section: Some(self.core.section.as_str().into()),
+                                error: None,
+                            }
+                        }
+                        Ok(SettingsControlReq::Status {}) => SettingsControlReply {
+                            ok: true,
+                            section: Some(self.core.section.as_str().into()),
+                            error: None,
+                        },
+                        Err(e) => SettingsControlReply {
+                            ok: false,
+                            section: None,
+                            error: Some(e.text().into()),
+                        },
+                    };
+                    if let Ok(mut out) = serde_json::to_vec(&reply) {
+                        out.push(b'\n');
+                        client.tx = Some(out);
+                        client.tx_off = 0;
+                    } else {
+                        continue;
+                    }
+                }
             }
+
+            if let Some(ref tx) = client.tx {
+                let mut done = false;
+                while client.tx_off < tx.len() {
+                    match client
+                        .stream
+                        .send(&tx[client.tx_off..], MSG_DONTWAIT | MSG_NOSIGNAL)
+                    {
+                        Ok(0) => {
+                            done = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            client.tx_off += n;
+                        }
+                        Err(Errno::EAGAIN) => break,
+                        Err(Errno::EINTR) => continue,
+                        Err(_) => {
+                            done = true;
+                            break;
+                        }
+                    }
+                }
+                if done || client.tx_off >= tx.len() {
+                    continue;
+                }
+            }
+            keep.push(client);
         }
+        self.ctrl_clients = keep;
         Ok(())
     }
 
@@ -1448,6 +1556,7 @@ fn run() -> Result<(), Errno> {
         pending_refresh: false,
         pending_reqs: VecDeque::new(),
         ctrl_listener,
+        ctrl_clients: Vec::new(),
         ctrl_path,
         ctrl_ino,
         pending_events,

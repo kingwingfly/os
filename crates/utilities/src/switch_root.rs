@@ -686,32 +686,55 @@ pub(crate) fn switch_root_with(
 
     // Determine which Stage 1 system mounts (`/proc`, `/sys`, `/dev`, `/run`) are mounted and
     // verify their destination directories under `<newroot>` are real directories (without
-    // following symlinks) BEFORE moving anything!
+    // following symlinks) BEFORE moving anything! Distinguish absent optional entries (`ENOENT`)
+    // from genuine `stat` errors (`EIO`, `EACCES`, `ELOOP`, etc.) so we fail closed (`USER2-P2-07`).
     let mut to_move: Vec<(&str, String)> = Vec::new();
     let mut detach_optional: Vec<&str> = Vec::new();
     for mount_dir in ["/proc", "/sys", "/dev", "/run"] {
-        if let Ok(src_info) = backend.stat(mount_dir, false)
-            && src_info.is_dir()
-            && src_info.dev != root_info.dev
-        {
-            let dst = join_newroot(newroot, mount_dir);
-            match backend.stat(&dst, false) {
-                Ok(dst_info) => {
-                    if !dst_info.is_dir() {
-                        return Err(errno_io(
-                            Errno::ENOTDIR,
-                            "move target under newroot is not a directory",
-                        ));
+        match backend.stat(mount_dir, false) {
+            Ok(src_info) => {
+                if src_info.is_dir() && src_info.dev != root_info.dev {
+                    let dst = join_newroot(newroot, mount_dir);
+                    match backend.stat(&dst, false) {
+                        Ok(dst_info) => {
+                            if !dst_info.is_dir() {
+                                return Err(errno_io(
+                                    Errno::ENOTDIR,
+                                    "move target under newroot is not a directory",
+                                ));
+                            }
+                            to_move.push((mount_dir, dst));
+                        }
+                        Err(err)
+                            if mount_dir == "/sys"
+                                && (err.kind() == io::ErrorKind::NotFound
+                                    || os_posix::errno_of(&err) == Some(Errno::ENOENT)) =>
+                        {
+                            detach_optional.push(mount_dir);
+                        }
+                        Err(err) => return Err(err),
                     }
-                    to_move.push((mount_dir, dst));
                 }
-                Err(err) if mount_dir == "/sys" && err.kind() == io::ErrorKind::NotFound => {
-                    detach_optional.push(mount_dir);
-                }
-                Err(err) => return Err(err),
             }
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    || os_posix::errno_of(&err) == Some(Errno::ENOENT) => {}
+            Err(err) => return Err(err),
         }
     }
+
+    // Inspect `/usr` during preflight BEFORE staging, detaching, or moving any mount so stat
+    // failures fail closed instead of silently leaving Stage 1 `/usr` attached (`USER2-P2-07`).
+    let should_detach_usr = match backend.stat("/usr", false) {
+        Ok(usr_info) => usr_info.dev != root_info.dev,
+        Err(err)
+            if err.kind() == io::ErrorKind::NotFound
+                || os_posix::errno_of(&err) == Some(Errno::ENOENT) =>
+        {
+            false
+        }
+        Err(err) => return Err(err),
+    };
 
     // Retain a verified Stage 1 rescue executable across the pivot BEFORE detaching `/usr` or
     // reclaiming `oldroot_fd`, so a post-pivot `execve` failure can transfer PID 1 cleanly into
@@ -735,9 +758,7 @@ pub(crate) fn switch_root_with(
     let mut detached_usr = false;
     let mut moved = Vec::new();
     let pivot = (|| {
-        if let Ok(usr_info) = backend.stat("/usr", false)
-            && usr_info.dev != root_info.dev
-        {
+        if should_detach_usr {
             backend.umount2("/usr", umount_flags::MNT_DETACH)?;
             detached_usr = true;
         }
@@ -885,6 +906,7 @@ mod tests {
         dir_dev: BTreeMap<u32, u64>,
         sub_fds: BTreeMap<(u32, String), u32>,
         next_fd: u32,
+        fail_stat_paths: BTreeMap<String, Errno>,
         fail_move_src: Option<String>,
         fail_step: Option<&'static str>,
         fail_execve_paths: BTreeSet<String>,
@@ -1048,6 +1070,7 @@ mod tests {
                 dir_dev,
                 sub_fds,
                 next_fd: 100,
+                fail_stat_paths: BTreeMap::new(),
                 fail_move_src: None,
                 fail_step: None,
                 fail_execve_paths: BTreeSet::new(),
@@ -1068,6 +1091,9 @@ mod tests {
             Ok(self.root_magic)
         }
         fn stat(&self, path: &str, _follow: bool) -> io::Result<NodeInfo> {
+            if let Some(&errno) = self.fail_stat_paths.get(path) {
+                return Err(errno_io(errno, path));
+            }
             self.nodes
                 .get(path)
                 .cloned()
@@ -1433,5 +1459,24 @@ mod tests {
                 "execve:/run/os/.rescue:/run/os/.rescue -i".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn system_mount_and_usr_stat_errors_fail_closed_before_pivot() {
+        for path in ["/proc", "/sys", "/dev", "/run", "/usr"] {
+            let mut mock = MockSwitchRoot::healthy_stage1();
+            mock.fail_stat_paths.insert(path.into(), Errno::EIO);
+            let err = switch_root_with("/sysroot", "/usr/bin/init", &[], &mut mock).unwrap_err();
+            assert_eq!(
+                os_posix::errno_of(&err),
+                Some(Errno::EIO),
+                "expected EIO for {path}"
+            );
+            assert!(
+                mock.steps.is_empty(),
+                "must fail preflight before moving/detaching anything for {path}, got {:?}",
+                mock.steps
+            );
+        }
     }
 }

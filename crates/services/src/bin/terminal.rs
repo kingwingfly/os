@@ -568,6 +568,19 @@ fn poll_fds(read_fds: &[u32], write_fds: &[u32], timeout_ms: u64) {
     }
 }
 
+const MAX_CTRL_ACCEPTS_PER_TICK: usize = 4;
+const MAX_PENDING_CTRL_CLIENTS: usize = 8;
+const MAX_CTRL_LINE_BYTES: usize = 8 * 1024;
+const CTRL_CLIENT_TIMEOUT: Duration = Duration::from_millis(200);
+
+struct PendingControlClient {
+    stream: UnixStream,
+    rx: Vec<u8>,
+    tx: Option<Vec<u8>>,
+    tx_off: usize,
+    deadline: Instant,
+}
+
 struct TerminalApp {
     seat: SeatConn,
     surface_id: SurfaceId,
@@ -588,6 +601,7 @@ struct TerminalApp {
     tabs_dirty: bool,
     copy_assembler: CopyAssembler,
     ctrl_listener: Option<UnixListener>,
+    ctrl_clients: Vec<PendingControlClient>,
     ctrl_path: Option<String>,
     ctrl_ino: Option<u64>,
     closing: bool,
@@ -814,54 +828,135 @@ impl TerminalApp {
     }
 
     fn service_control_socket(&mut self) -> Result<(), Errno> {
-        loop {
-            let (client, cred) = {
-                let Some(listener) = self.ctrl_listener.as_ref() else {
-                    return Ok(());
-                };
+        let now = Instant::now();
+        if let Some(listener) = self.ctrl_listener.as_ref() {
+            for _ in 0..MAX_CTRL_ACCEPTS_PER_TICK {
+                if self.ctrl_clients.len() >= MAX_PENDING_CTRL_CLIENTS {
+                    break;
+                }
                 match listener.accept_flags(SOCK_NONBLOCK | SOCK_CLOEXEC) {
-                    Ok(c) => c,
+                    Ok((stream, cred)) => {
+                        if cred.uid != self.uid {
+                            continue;
+                        }
+                        self.ctrl_clients.push(PendingControlClient {
+                            stream,
+                            rx: Vec::new(),
+                            tx: None,
+                            tx_off: 0,
+                            deadline: now + CTRL_CLIENT_TIMEOUT,
+                        });
+                    }
                     Err(Errno::EAGAIN | Errno::EINTR) => break,
                     Err(_) => break,
                 }
-            };
-            if cred.uid != self.uid {
+            }
+        }
+
+        let pending = std::mem::take(&mut self.ctrl_clients);
+        let mut keep = Vec::with_capacity(pending.len());
+        let mut buf = [0u8; 4096];
+        for mut client in pending {
+            if now >= client.deadline {
                 continue;
             }
-            // Read one bounded control line (short wait up to 200ms).
-            let mut raw = Vec::new();
-            let mut buf = [0u8; 4096];
-            let deadline = Instant::now() + Duration::from_millis(200);
-            while Instant::now() < deadline && !raw.contains(&b'\n') && raw.len() < 8192 {
-                match client.recv(&mut buf, MSG_DONTWAIT) {
-                    Ok(0) => break,
-                    Ok(n) => raw.extend_from_slice(&buf[..n]),
-                    Err(Errno::EAGAIN | Errno::EINTR) => {
-                        std::thread::sleep(Duration::from_millis(5));
+            if client.tx.is_none() {
+                let mut eof = false;
+                let mut broken = false;
+                loop {
+                    match client.stream.recv(&mut buf, MSG_DONTWAIT) {
+                        Ok(0) => {
+                            eof = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            if client.rx.len() + n > MAX_CTRL_LINE_BYTES {
+                                broken = true;
+                                break;
+                            }
+                            client.rx.extend_from_slice(&buf[..n]);
+                            if client.rx.contains(&b'\n') {
+                                break;
+                            }
+                        }
+                        Err(Errno::EAGAIN) => break,
+                        Err(Errno::EINTR) => continue,
+                        Err(_) => {
+                            broken = true;
+                            break;
+                        }
                     }
-                    Err(_) => break,
+                }
+                if broken {
+                    continue;
+                }
+                if client.rx.contains(&b'\n') || eof {
+                    if client.rx.is_empty() && eof {
+                        continue;
+                    }
+                    let line = match client.rx.iter().position(|&b| b == b'\n') {
+                        Some(pos) => &client.rx[..pos],
+                        None => &client.rx[..],
+                    };
+                    let reply = match serde_json::from_slice::<ControlReq>(line) {
+                        Ok(ControlReq::OpenTab { argv, cwd }) => {
+                            match self.open_tab(argv, cwd, true) {
+                                Ok(tab) => {
+                                    if self.doc_ready {
+                                        let _ = self.send_doc(r#"{"t":"focus"}"#);
+                                    }
+                                    json!({ "ok": true, "tab": tab }).to_string() + "\n"
+                                }
+                                Err(e) => {
+                                    json!({ "ok": false, "error": e.to_string() }).to_string()
+                                        + "\n"
+                                }
+                            }
+                        }
+                        Ok(ControlReq::Focus) => {
+                            if self.doc_ready {
+                                let _ = self.send_doc(r#"{"t":"focus"}"#);
+                            }
+                            json!({ "ok": true }).to_string() + "\n"
+                        }
+                        Err(_) => {
+                            json!({ "ok": false, "error": "invalid request" }).to_string() + "\n"
+                        }
+                    };
+                    client.tx = Some(reply.into_bytes());
+                    client.tx_off = 0;
                 }
             }
-            let reply = match serde_json::from_slice::<ControlReq>(&raw) {
-                Ok(ControlReq::OpenTab { argv, cwd }) => match self.open_tab(argv, cwd, true) {
-                    Ok(tab) => {
-                        if self.doc_ready {
-                            let _ = self.send_doc(r#"{"t":"focus"}"#);
+
+            if let Some(ref tx) = client.tx {
+                let mut done = false;
+                while client.tx_off < tx.len() {
+                    match client
+                        .stream
+                        .send(&tx[client.tx_off..], MSG_DONTWAIT | MSG_NOSIGNAL)
+                    {
+                        Ok(0) => {
+                            done = true;
+                            break;
                         }
-                        json!({ "ok": true, "tab": tab }).to_string() + "\n"
+                        Ok(n) => {
+                            client.tx_off += n;
+                        }
+                        Err(Errno::EAGAIN) => break,
+                        Err(Errno::EINTR) => continue,
+                        Err(_) => {
+                            done = true;
+                            break;
+                        }
                     }
-                    Err(e) => json!({ "ok": false, "error": e.to_string() }).to_string() + "\n",
-                },
-                Ok(ControlReq::Focus) => {
-                    if self.doc_ready {
-                        let _ = self.send_doc(r#"{"t":"focus"}"#);
-                    }
-                    json!({ "ok": true }).to_string() + "\n"
                 }
-                Err(_) => json!({ "ok": false, "error": "invalid request" }).to_string() + "\n",
-            };
-            let _ = client.send(reply.as_bytes(), MSG_NOSIGNAL);
+                if done || client.tx_off >= tx.len() {
+                    continue;
+                }
+            }
+            keep.push(client);
         }
+        self.ctrl_clients = keep;
         Ok(())
     }
 
@@ -970,8 +1065,18 @@ impl TerminalApp {
 
             // 6. Wait event-driven via poll_oneoff over seat socket, PTY masters, and control socket.
             let mut read_fds = vec![self.seat.fd()];
-            if let Some(ref listener) = self.ctrl_listener {
+            if let Some(ref listener) = self.ctrl_listener
+                && self.ctrl_clients.len() < MAX_PENDING_CTRL_CLIENTS
+            {
                 read_fds.push(listener.as_raw_fd());
+            }
+            let mut write_fds = Vec::new();
+            for client in &self.ctrl_clients {
+                if client.tx.is_none() {
+                    read_fds.push(client.stream.as_raw_fd());
+                } else {
+                    write_fds.push(client.stream.as_raw_fd());
+                }
             }
             let congested = self.seat.out_queue.congested();
             if !any_hit_limit && !congested {
@@ -981,7 +1086,6 @@ impl TerminalApp {
                     }
                 }
             }
-            let mut write_fds = Vec::new();
             if congested {
                 write_fds.push(self.seat.fd());
             }
@@ -1002,7 +1106,7 @@ impl TerminalApp {
                 && !congested
             {
                 16u64.saturating_sub(elapsed.as_millis() as u64).max(1)
-            } else if any_hungup {
+            } else if any_hungup || !self.ctrl_clients.is_empty() {
                 10
             } else {
                 100
@@ -1239,6 +1343,7 @@ fn run() -> Result<(), Errno> {
         tabs_dirty: true,
         copy_assembler: CopyAssembler::default(),
         ctrl_listener,
+        ctrl_clients: Vec::new(),
         ctrl_path,
         ctrl_ino,
         closing: false,

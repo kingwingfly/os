@@ -879,6 +879,43 @@ pub fn batch(calls: &[abi::Call]) -> io::Result<abi::Results> {
     Ok(reply)
 }
 
+/// Owned byte buffer whose entire backing allocation (initialized bytes and spare capacity)
+/// is overwritten with zeros via volatile writes before release, ensuring serialized IPC
+/// requests carrying secrets (such as `DM_DEV_CREATE` volume keys or passwords) are never
+/// left behind in freed guest heap memory (`USER2-P2-01`).
+#[allow(dead_code)]
+struct ZeroizingBytes(Vec<u8>);
+
+#[allow(dead_code)]
+impl ZeroizingBytes {
+    fn from_vec(buf: Vec<u8>) -> Self {
+        Self(buf)
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+#[allow(dead_code)]
+fn zeroize_vec(buf: &mut Vec<u8>) {
+    for byte in buf.as_mut_slice() {
+        // SAFETY: `byte` points to an initialized, exclusively owned byte inside `buf`.
+        unsafe { core::ptr::write_volatile(byte, 0) };
+    }
+    for slot in buf.spare_capacity_mut() {
+        // SAFETY: `slot.as_mut_ptr()` points to valid writable storage within `buf`'s allocation.
+        unsafe { core::ptr::write_volatile(slot.as_mut_ptr(), 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+impl Drop for ZeroizingBytes {
+    fn drop(&mut self) {
+        zeroize_vec(&mut self.0);
+    }
+}
+
 #[cfg(target_os = "wasi")]
 fn request(calls: &[abi::Call]) -> io::Result<Vec<u8>> {
     #[link(wasm_import_module = "os")]
@@ -886,9 +923,11 @@ fn request(calls: &[abi::Call]) -> io::Result<Vec<u8>> {
         fn sys(calls: *const u8, len: usize) -> usize;
         fn reply(to: *mut u8);
     }
-    let calls = serde_json::to_vec(calls)?;
+    let calls = ZeroizingBytes::from_vec(serde_json::to_vec(calls)?);
+    let raw = calls.as_slice();
     // SAFETY: the host reads only this buffer and reports the size of its pending reply.
-    let len = unsafe { sys(calls.as_ptr(), calls.len()) };
+    let len = unsafe { sys(raw.as_ptr(), raw.len()) };
+    drop(calls);
     if len > 16 << 20 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1098,6 +1137,27 @@ mod tests {
             ]);
             assert_eq!(err, Err(wasi_libc::WASI_EINVAL), "usec={bad_usec}");
         }
+    }
+
+    #[test]
+    fn zeroize_vec_wipes_initialized_and_spare_bytes() {
+        let mut buf = Vec::with_capacity(64);
+        buf.extend_from_slice(b"{\"volume_key_b64\":\"SUPER_SECRET_KEY\"}");
+        assert!(buf.capacity() > buf.len());
+        let len = buf.len();
+        zeroize_vec(&mut buf);
+        assert!(buf[..len].iter().all(|&b| b == 0));
+        // Spare capacity was also wiped to zero.
+        let spare_len = buf.capacity() - len;
+        let spare_ptr = buf.spare_capacity_mut().as_ptr() as *const u8;
+        // SAFETY: `zeroize_vec` wrote 0 to every byte of `spare_capacity_mut()`.
+        let spare = unsafe { core::slice::from_raw_parts(spare_ptr, spare_len) };
+        assert!(spare.iter().all(|&b| b == 0));
+
+        // Drop wrapper compiles and wipes cleanly.
+        let guarded = ZeroizingBytes::from_vec(b"secret-payload".to_vec());
+        assert_eq!(guarded.as_slice(), b"secret-payload");
+        drop(guarded);
     }
 
     #[test]

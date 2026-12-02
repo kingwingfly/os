@@ -9,8 +9,8 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::Path;
 
 use os_gui_proto::{ArchiveMember, PdfPageSize};
 use ammonia::{UrlRelative, UrlRelativeEvaluate};
@@ -1338,27 +1338,26 @@ impl Default for PlacesFile {
 pub enum PlacesLoadOutcome {
     Loaded(PlacesFile),
     Missing,
-    ResetOlder(u32),
-    RefusedNewer(u32),
+    ResetOlder(u64),
+    RefusedNewer(u64),
 }
 
 pub fn load_places_file(path: &Path) -> PlacesLoadOutcome {
     let Ok(bytes) = fs::read(path) else {
         return PlacesLoadOutcome::Missing;
     };
+    let Some(ver) = crate::state_io::parse_json_schema_version(&bytes) else {
+        return PlacesLoadOutcome::Missing;
+    };
+    if ver > u64::from(PLACES_VERSION) {
+        return PlacesLoadOutcome::RefusedNewer(ver);
+    }
+    if ver < u64::from(PLACES_VERSION) {
+        return PlacesLoadOutcome::ResetOlder(ver);
+    }
     let Ok(raw) = serde_json::from_slice::<Value>(&bytes) else {
         return PlacesLoadOutcome::Missing;
     };
-    let Some(ver) = raw.get("version").and_then(Value::as_u64) else {
-        return PlacesLoadOutcome::Missing;
-    };
-    let ver = ver as u32;
-    if ver > PLACES_VERSION {
-        return PlacesLoadOutcome::RefusedNewer(ver);
-    }
-    if ver < PLACES_VERSION {
-        return PlacesLoadOutcome::ResetOlder(ver);
-    }
     match serde_json::from_value::<PlacesFile>(raw) {
         Ok(mut pf) => {
             if !matches!(
@@ -1376,41 +1375,14 @@ pub fn load_places_file(path: &Path) -> PlacesLoadOutcome {
 }
 
 pub fn save_places_file_atomic(path: &Path, pf: &PlacesFile) -> io::Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-        let _ = os_posix::chmod(parent, 0o700);
-    }
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = PathBuf::from(format!("{}.tmp.{stamp:x}.{seq}", path.display()));
     let bytes =
         serde_json::to_vec(pf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let res = (|| -> io::Result<()> {
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(all(unix, not(target_os = "wasi")))]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp)?;
-        let _ = os_posix::chmod(&tmp, 0o600);
-        f.write_all(&bytes)?;
-        let _ = f.sync_all();
-        drop(f);
-        fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    res
+    crate::state_io::atomic_write_versioned_json(
+        path,
+        &bytes,
+        u64::from(PLACES_VERSION),
+        "places.json",
+    )
 }
 
 impl PlacesFile {
@@ -1865,6 +1837,18 @@ mod tests {
 
         fs::write(&path, br#"{"version": 99}"#).unwrap();
         assert_eq!(load_places_file(&path), PlacesLoadOutcome::RefusedNewer(99));
+
+        // Versions above u32::MAX must NEVER wrap to 0 or 1 via `as u32`, and save must refuse overwrite!
+        let huge_v: u64 = u64::from(u32::MAX) + 1;
+        let huge_json = format!(r#"{{"version": {huge_v}}}"#);
+        fs::write(&path, huge_json.as_bytes()).unwrap();
+        assert_eq!(
+            load_places_file(&path),
+            PlacesLoadOutcome::RefusedNewer(huge_v)
+        );
+        let err = save_places_file_atomic(&path, &pf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read_to_string(&path).unwrap(), huge_json);
 
         fs::write(&path, br#"{"version": 0}"#).unwrap();
         assert_eq!(load_places_file(&path), PlacesLoadOutcome::ResetOlder(0));

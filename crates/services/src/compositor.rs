@@ -58,6 +58,7 @@ pub struct CompositorCore {
     negotiated: BTreeMap<u32, bool>,
     shell: Option<u32>,
     role_grants: BTreeMap<u32, BTreeSet<SurfaceRole>>,
+    builtin_app_grants: BTreeMap<u32, BTreeSet<String>>,
     host_kind_peers: BTreeSet<u32>,
     shell_subscribers: BTreeSet<u32>,
     seat_id: String,
@@ -101,6 +102,7 @@ impl CompositorCore {
             negotiated: BTreeMap::new(),
             shell: None,
             role_grants: BTreeMap::new(),
+            builtin_app_grants: BTreeMap::new(),
             host_kind_peers: BTreeSet::new(),
             shell_subscribers: BTreeSet::new(),
             seat_id: "seat0".into(),
@@ -172,6 +174,19 @@ impl CompositorCore {
         } else {
             self.host_kind_peers.remove(&peer.pid);
         }
+        Ok(())
+    }
+
+    /// Authorize an authenticated peer to claim one specific built-in window `app_id`
+    /// (`terminal`, `files`, `mounts`, `settings`, `editor`, `preview`, `present`).
+    pub fn grant_builtin_app(&mut self, peer: PeerCred, app_id: &str) -> Result<()> {
+        if builtin_window_bundle(app_id).is_none() {
+            return Err(Errno::EINVAL);
+        }
+        self.builtin_app_grants
+            .entry(peer.pid)
+            .or_default()
+            .insert(app_id.to_string());
         Ok(())
     }
     pub fn designate_shell(&mut self, peer: PeerCred) -> Result<()> {
@@ -806,10 +821,40 @@ impl CompositorCore {
                 if self.surfaces.len() >= MAX_SURFACES {
                     return Err(Errno::ENOSPC);
                 }
-                if let Some(ref app_id) = spec.app_id
-                    && !valid_identifier(app_id, MAX_APP_ID_LEN)
-                {
-                    return Err(Errno::EINVAL);
+                if let Some(ref app_id) = spec.app_id {
+                    if !valid_identifier(app_id, MAX_APP_ID_LEN) {
+                        return Err(Errno::EINVAL);
+                    }
+                    // Prevent untrusted peers from spoofing built-in or reserved shell/launcher app_ids
+                    // to hijack launcher focus, dock pins, or saved layout entries.
+                    if matches!(app_id.as_str(), "manual" | "upload") {
+                        return Err(Errno::EPERM);
+                    }
+                    let expected_host_role = match app_id.as_str() {
+                        "desktop-background" => Some(SurfaceRole::Background),
+                        "desktop-panel" => Some(SurfaceRole::Panel),
+                        "greeter" => Some(SurfaceRole::Greeter),
+                        "lock" => Some(SurfaceRole::Lock),
+                        "launcher" => Some(SurfaceRole::Launcher),
+                        _ => None,
+                    };
+                    if let Some(req_role) = expected_host_role {
+                        if spec.role != req_role {
+                            return Err(Errno::EPERM);
+                        }
+                    } else if let Some(expected_bundle) = builtin_window_bundle(app_id) {
+                        let granted = self
+                            .builtin_app_grants
+                            .get(&pid)
+                            .is_some_and(|allowed| allowed.contains(app_id.as_str()));
+                        let bundle_matches = matches!(
+                            &spec.kind,
+                            SurfaceKind::Document(src) if src.bundle_path == expected_bundle
+                        );
+                        if spec.role != SurfaceRole::Window || !granted || !bundle_matches {
+                            return Err(Errno::EPERM);
+                        }
+                    }
                 }
                 spec.title = title(&spec.title)?;
                 if spec.min_size.width == 0
@@ -2489,6 +2534,7 @@ impl CompositorCore {
         self.pending_hellos.remove(&pid);
         self.negotiated.remove(&pid);
         self.role_grants.remove(&pid);
+        self.builtin_app_grants.remove(&pid);
         self.host_kind_peers.remove(&pid);
         self.shell_subscribers.remove(&pid);
         if self.shell == Some(pid) {
@@ -2501,6 +2547,85 @@ impl CompositorCore {
         }
     }
 }
+/// Return the canonical immutable `/usr/share/gui/...` bundle path for a built-in window `app_id`.
+pub fn builtin_window_bundle(app_id: &str) -> Option<&'static str> {
+    match app_id {
+        "terminal" => Some(TERMINAL_BUNDLE),
+        "files" => Some(FILES_BUNDLE),
+        "mounts" => Some(MOUNTS_BUNDLE),
+        "settings" => Some(SETTINGS_BUNDLE),
+        "editor" => Some(EDITOR_BUNDLE),
+        "preview" => Some(PREVIEW_BUNDLE),
+        "present" => Some(PRESENT_BUNDLE),
+        _ => None,
+    }
+}
+
+/// Whether `app_id` is reserved for a built-in desktop app, host chrome surface, or launcher action.
+pub fn is_reserved_app_id(app_id: &str) -> bool {
+    builtin_window_bundle(app_id).is_some()
+        || matches!(
+            app_id,
+            "manual"
+                | "upload"
+                | "desktop-background"
+                | "desktop-panel"
+                | "greeter"
+                | "lock"
+                | "launcher"
+        )
+}
+
+/// Derive a built-in window `app_id` from `/proc/<pid>/status` (and optional `/proc/<pid>/cmdline`)
+/// verified against the socket peer's UID.
+pub fn builtin_app_id_for_proc(
+    status_text: &str,
+    cmdline_bytes: Option<&[u8]>,
+    expected_uid: u32,
+) -> Option<&'static str> {
+    let mut name: Option<&str> = None;
+    let mut uid_ok = false;
+    for line in status_text.lines() {
+        if let Some(rest) = line.strip_prefix("Name:") {
+            name = Some(rest.trim());
+        } else if let Some(rest) = line.strip_prefix("Uid:") {
+            let mut fields = rest.split_whitespace();
+            let real_uid = fields.next().and_then(|s| s.parse::<u32>().ok());
+            let eff_uid = fields.next().and_then(|s| s.parse::<u32>().ok()).or(real_uid);
+            uid_ok = eff_uid == Some(expected_uid);
+        }
+    }
+    if !uid_ok {
+        return None;
+    }
+    let comm = name?;
+    let app_id = match comm {
+        "terminal" => "terminal",
+        "files" => "files",
+        "mounts" => "mounts",
+        "settings" => "settings",
+        "editor" => "editor",
+        "preview" => "preview",
+        "present-app" => "present",
+        _ => return None,
+    };
+    if let Some(raw_cmd) = cmdline_bytes {
+        let argv0_bytes = raw_cmd.split(|&b| b == 0).next().unwrap_or(&[]);
+        if !argv0_bytes.is_empty() {
+            let Ok(argv0) = std::str::from_utf8(argv0_bytes) else {
+                return None;
+            };
+            if argv0.contains('/')
+                && argv0 != format!("/usr/bin/{comm}")
+                && argv0 != format!("/bin/{comm}")
+            {
+                return None;
+            }
+        }
+    }
+    Some(app_id)
+}
+
 fn valid_identifier(s: &str, max_len: usize) -> bool {
     !s.is_empty()
         && s.len() <= max_len
@@ -4110,19 +4235,27 @@ mod tests {
         );
     }
 
+    fn builtin_doc_spec(app_id: &str, title: &str) -> SurfaceSpec {
+        SurfaceSpec {
+            kind: SurfaceKind::Document(DocumentSource {
+                bundle_path: builtin_window_bundle(app_id)
+                    .expect("known builtin app_id")
+                    .into(),
+                expected_sha256: sha256_hex(RAW),
+            }),
+            title: title.into(),
+            app_id: Some(app_id.into()),
+            ..spec(true)
+        }
+    }
+
     #[test]
     fn l6a_terminal_document_surface_lifecycle() {
         let mut s = Suite::new();
         let term_pid = 42;
+        s.core.grant_builtin_app(peer(term_pid), "terminal").unwrap();
         s.hello(term_pid);
-        let id = s.create(
-            term_pid,
-            SurfaceSpec {
-                app_id: Some("terminal".into()),
-                title: "Terminal".into(),
-                ..spec(true)
-            },
-        );
+        let id = s.create(term_pid, builtin_doc_spec("terminal", "Terminal"));
         assert!(s.host.surfaces.borrow().contains_key(&id));
         assert!(s.host.commands.borrow().iter().any(|cmd| {
             matches!(
@@ -4173,24 +4306,12 @@ mod tests {
         let mut s = Suite::new();
         let files_pid = 43;
         let other_pid = 44;
+        s.core.grant_builtin_app(peer(files_pid), "files").unwrap();
+        s.core.grant_builtin_app(peer(other_pid), "terminal").unwrap();
         s.hello(files_pid);
         s.hello(other_pid);
-        let id = s.create(
-            files_pid,
-            SurfaceSpec {
-                app_id: Some("files".into()),
-                title: "Files — /".into(),
-                ..spec(true)
-            },
-        );
-        let other = s.create(
-            other_pid,
-            SurfaceSpec {
-                app_id: Some("terminal".into()),
-                title: "Terminal".into(),
-                ..spec(true)
-            },
-        );
+        let id = s.create(files_pid, builtin_doc_spec("files", "Files — /"));
+        let other = s.create(other_pid, builtin_doc_spec("terminal", "Terminal"));
         assert!(s.host.surfaces.borrow().contains_key(&id));
 
         // Multi-file pick keeps PendingPick armed until index + 1 >= total.
@@ -4311,25 +4432,15 @@ mod tests {
         let mounts_pid = 45;
         let settings_pid = 47;
         let other_pid = 46;
+        s.core.grant_builtin_app(peer(mounts_pid), "mounts").unwrap();
+        s.core
+            .grant_builtin_app(peer(settings_pid), "settings")
+            .unwrap();
         s.hello(mounts_pid);
         s.hello(settings_pid);
         s.hello(other_pid);
-        let id = s.create(
-            mounts_pid,
-            SurfaceSpec {
-                app_id: Some("mounts".into()),
-                title: "Mounts".into(),
-                ..spec(true)
-            },
-        );
-        let settings_id = s.create(
-            settings_pid,
-            SurfaceSpec {
-                app_id: Some("settings".into()),
-                title: "Settings".into(),
-                ..spec(true)
-            },
-        );
+        let id = s.create(mounts_pid, builtin_doc_spec("mounts", "Mounts"));
+        let settings_id = s.create(settings_pid, builtin_doc_spec("settings", "Settings"));
         let pixel = s.create(
             other_pid,
             SurfaceSpec {
@@ -4689,13 +4800,8 @@ mod tests {
             },
         );
         s.req(shell1, ClientReq::SubscribeShell).unwrap();
-        let win = s.create(
-            app,
-            SurfaceSpec {
-                app_id: Some("terminal".into()),
-                ..spec(false)
-            },
-        );
+        s.core.grant_builtin_app(peer(app), "terminal").unwrap();
+        let win = s.create(app, builtin_doc_spec("terminal", "Terminal"));
 
         // Killing desktop-shell removes ONLY panel_id; app window stays alive!
         s.core.client_gone(shell1);
@@ -4720,30 +4826,30 @@ mod tests {
     #[test]
     fn l5b_phone_compact_mode_tear_off_snap_back_and_shortcuts() {
         let mut s = Suite::new();
+        s.core.grant_builtin_app(peer(2), "files").unwrap();
+        s.core.grant_builtin_app(peer(3), "terminal").unwrap();
         let a = s.create(
             2,
             SurfaceSpec {
-                app_id: Some("files".into()),
                 rect: Rect {
                     x: 10,
                     y: 10,
                     width: 360,
                     height: 500,
                 },
-                ..spec(false)
+                ..builtin_doc_spec("files", "Files")
             },
         );
         let b = s.create(
             3,
             SurfaceSpec {
-                app_id: Some("terminal".into()),
                 rect: Rect {
                     x: 400,
                     y: 10,
                     width: 500,
                     height: 500,
                 },
-                ..spec(false)
+                ..builtin_doc_spec("terminal", "Terminal")
             },
         );
 
@@ -5232,5 +5338,167 @@ mod tests {
             });
         }
         assert_eq!(last_res, Err(Errno::EACCES));
+    }
+
+    #[test]
+    fn untrusted_peers_cannot_spoof_builtin_app_ids_or_reserved_ids() {
+        let mut s = Suite::new();
+        let attacker = 77;
+        let real_settings = 78;
+        s.hello(attacker);
+        s.hello(real_settings);
+
+        // 1. Ordinary peer cannot claim built-in app_id via Pixel OR Document (even with matching bundle path!).
+        for app_id in [
+            "terminal",
+            "files",
+            "mounts",
+            "settings",
+            "editor",
+            "preview",
+            "present",
+        ] {
+            assert_eq!(
+                s.req(
+                    attacker,
+                    ClientReq::CreateSurface {
+                        spec: SurfaceSpec {
+                            app_id: Some(app_id.into()),
+                            ..spec(false)
+                        },
+                    }
+                ),
+                Err(Errno::EPERM),
+                "pixel spoof of {app_id}"
+            );
+            assert_eq!(
+                s.req(
+                    attacker,
+                    ClientReq::CreateSurface {
+                        spec: builtin_doc_spec(app_id, "Fake"),
+                    }
+                ),
+                Err(Errno::EPERM),
+                "ungranted doc spoof of {app_id}"
+            );
+        }
+
+        // 2. Ordinary peer cannot claim reserved shell/launcher/modal app_ids as Window surfaces.
+        for reserved in [
+            "manual",
+            "upload",
+            "desktop-background",
+            "desktop-panel",
+            "greeter",
+            "lock",
+            "launcher",
+        ] {
+            assert_eq!(
+                s.req(
+                    attacker,
+                    ClientReq::CreateSurface {
+                        spec: SurfaceSpec {
+                            app_id: Some(reserved.into()),
+                            ..spec(false)
+                        },
+                    }
+                ),
+                Err(Errno::EPERM),
+                "reserved spoof of {reserved}"
+            );
+        }
+
+        // 3. Even a granted built-in peer cannot use Pixel, a mismatched bundle, or a different built-in app_id!
+        s.core
+            .grant_builtin_app(peer(real_settings), "settings")
+            .unwrap();
+        assert_eq!(
+            s.req(
+                real_settings,
+                ClientReq::CreateSurface {
+                    spec: SurfaceSpec {
+                        app_id: Some("settings".into()),
+                        ..spec(false)
+                    },
+                }
+            ),
+            Err(Errno::EPERM)
+        );
+        assert_eq!(
+            s.req(
+                real_settings,
+                ClientReq::CreateSurface {
+                    spec: SurfaceSpec {
+                        app_id: Some("settings".into()),
+                        ..spec(true)
+                    },
+                }
+            ),
+            Err(Errno::EPERM)
+        );
+        assert_eq!(
+            s.req(
+                real_settings,
+                ClientReq::CreateSurface {
+                    spec: builtin_doc_spec("terminal", "Terminal"),
+                }
+            ),
+            Err(Errno::EPERM)
+        );
+        // Matching grant + matching sealed bundle succeeds!
+        let settings_id = s.create(real_settings, builtin_doc_spec("settings", "Settings"));
+        assert!(s.host.surfaces.borrow().contains_key(&settings_id));
+
+        // 4. Ordinary peer can still create custom non-reserved app_ids.
+        let custom_id = s.create(
+            attacker,
+            SurfaceSpec {
+                app_id: Some("custom-demo".into()),
+                ..spec(false)
+            },
+        );
+        assert!(s.host.surfaces.borrow().contains_key(&custom_id));
+
+        // 5. `/proc/<pid>/{status,cmdline}` matcher checks comm, UID, and executable path prefix.
+        assert_eq!(
+            builtin_app_id_for_proc(
+                "Name:\tsettings\nUid:\t1000\t1000\t1000\t1000\n",
+                Some(b"/usr/bin/settings\0"),
+                1000
+            ),
+            Some("settings")
+        );
+        assert_eq!(
+            builtin_app_id_for_proc(
+                "Name:\tpresent-app\nUid:\t1000\t1000\t1000\t1000\n",
+                Some(b"present-app\0"),
+                1000
+            ),
+            Some("present")
+        );
+        assert_eq!(
+            builtin_app_id_for_proc(
+                "Name:\tsettings\nUid:\t1001\t1001\t1001\t1001\n",
+                Some(b"/usr/bin/settings\0"),
+                1000
+            ),
+            None
+        );
+        assert_eq!(
+            builtin_app_id_for_proc(
+                "Name:\tsettings\nUid:\t1000\t1000\t1000\t1000\n",
+                Some(b"/tmp/settings\0"),
+                1000
+            ),
+            None
+        );
+        assert_eq!(
+            builtin_app_id_for_proc(
+                "Name:\tgui-sample-pixel\nUid:\t1000\t1000\t1000\t1000\n",
+                Some(b"/usr/bin/gui-sample-pixel\0"),
+                1000
+            ),
+            None
+        );
     }
 }

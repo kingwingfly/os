@@ -11,12 +11,7 @@ use os_gui_proto::{
     AccountPortalOutcome, CloudAccountSummary, DesktopPortalOutcome, LocalIdentitySummary,
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeMap,
-    fs,
-    io::{self, Write},
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, fs, io, path::Path};
 
 /// Live Linux boot configuration read from `/boot`, `/proc/cmdline`, `/etc/fstab`, and `/etc/crypttab`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,7 +163,7 @@ pub enum SettingsLoadOutcome {
     Missing,
     Loaded(DesktopSettingsFile),
     Corrupt,
-    RefusedNewer(u32),
+    RefusedNewer(u64),
 }
 
 fn read_settings_file(path: &Path) -> io::Result<SettingsLoadOutcome> {
@@ -177,19 +172,15 @@ fn read_settings_file(path: &Path) -> io::Result<SettingsLoadOutcome> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(SettingsLoadOutcome::Missing),
         Err(e) => return Err(e),
     };
-    #[derive(Deserialize)]
-    struct Header {
-        version: u32,
-    }
-    let Ok(Header { version }) = serde_json::from_slice(&bytes) else {
+    let Some(version) = crate::state_io::parse_json_schema_version(&bytes) else {
         return Ok(SettingsLoadOutcome::Corrupt);
     };
-    if version > SETTINGS_VERSION {
+    if version > u64::from(SETTINGS_VERSION) {
         return Ok(SettingsLoadOutcome::RefusedNewer(version));
     }
     Ok(
         match serde_json::from_slice::<DesktopSettingsFile>(&bytes) {
-            Ok(mut prefs) if version == SETTINGS_VERSION => {
+            Ok(mut prefs) if version == u64::from(SETTINGS_VERSION) => {
                 prefs.theme = normalize_theme(&prefs.theme);
                 SettingsLoadOutcome::Loaded(prefs)
             }
@@ -202,41 +193,16 @@ pub fn load_settings_file(path: &Path) -> SettingsLoadOutcome {
     read_settings_file(path).unwrap_or(SettingsLoadOutcome::Corrupt)
 }
 
-fn newer_settings_error(version: u32) -> io::Error {
+fn newer_settings_error(version: u64) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
         format!("settings.json uses newer version {version} (supported {SETTINGS_VERSION})"),
     )
 }
 
-fn set_mode(path: &Path, mode: u16) {
-    #[cfg(target_os = "wasi")]
-    {
-        let _ = os_posix::chmod(path, u32::from(mode));
-    }
-    #[cfg(all(unix, not(target_os = "wasi")))]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(u32::from(mode)));
-    }
-    #[cfg(not(any(unix, target_os = "wasi")))]
-    {
-        let _ = (path, mode);
-    }
-}
-
-/// Atomically persist `settings` to `path` with `0700` config dirs and `0600` file permissions.
+/// Atomically persist `settings` to `path` with `0700` config dirs, `0600` file permissions,
+/// and lock-protected on-disk schema version recheck (Contract v2 §2.12).
 pub fn save_settings_file_atomic(path: &Path, settings: &DesktopSettingsFile) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing settings parent dir"))?;
-    fs::create_dir_all(parent)?;
-    set_mode(parent, 0o700);
-    if let Some(grandparent) = parent.parent()
-        && grandparent.file_name().and_then(|n| n.to_str()) == Some(".config")
-    {
-        set_mode(grandparent, 0o700);
-    }
     let normalized = DesktopSettingsFile {
         version: SETTINGS_VERSION,
         theme: normalize_theme(&settings.theme),
@@ -245,42 +211,12 @@ pub fn save_settings_file_atomic(path: &Path, settings: &DesktopSettingsFile) ->
     let mut bytes = serde_json::to_vec_pretty(&normalized)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     bytes.push(b'\n');
-
-    let tmp_seq = {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SEQ: AtomicU64 = AtomicU64::new(1);
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    };
-    let tmp_stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos() as u64);
-    let tmp_name = format!(".settings.json.tmp.{tmp_stamp:x}.{tmp_seq}");
-    let tmp_path: PathBuf = parent.join(tmp_name);
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)?;
-    set_mode(&tmp_path, 0o600);
-    let write_res = (|| -> io::Result<()> {
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        if let SettingsLoadOutcome::RefusedNewer(version) = read_settings_file(path)? {
-            return Err(newer_settings_error(version));
-        }
-        fs::rename(&tmp_path, path)?;
-        if let Ok(dir) = fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
-        if let Ok(committed) = fs::File::open(path) {
-            committed.sync_all()?;
-        }
-        Ok(())
-    })();
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    write_res
+    crate::state_io::atomic_write_versioned_json(
+        path,
+        &bytes,
+        u64::from(SETTINGS_VERSION),
+        "settings.json",
+    )
 }
 
 /// Active sidebar section inside the Settings GUI.
@@ -475,7 +411,7 @@ pub struct SettingsCore {
     pub account_loaded: bool,
     pub prefs_loaded: bool,
     pub has_disk_prefs: bool,
-    refused_version: Option<u32>,
+    refused_version: Option<u64>,
 }
 
 impl SettingsCore {

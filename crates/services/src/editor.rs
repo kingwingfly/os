@@ -7,7 +7,7 @@ use abi::Errno;
 use os_gui_proto::sha256_hex;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
 pub const MAX_EDIT_BYTES: usize = 2_000_000;
@@ -127,7 +127,7 @@ pub enum DraftLoadOutcome {
     Loaded(DraftRecord),
     Missing,
     Corrupt,
-    RefusedNewer(u32),
+    RefusedNewer(u64),
 }
 
 /// Detect the CodeMirror language identifier from a file path (matching `web/editor.mjs`).
@@ -248,17 +248,13 @@ pub fn draft_path_for(home: &str, canonical_path: &str) -> PathBuf {
 }
 
 pub fn parse_draft_record(bytes: &[u8]) -> DraftLoadOutcome {
-    #[derive(Deserialize)]
-    struct Header {
-        version: u32,
-    }
-    let Ok(Header { version }) = serde_json::from_slice(bytes) else {
+    let Some(version) = crate::state_io::parse_json_schema_version(bytes) else {
         return DraftLoadOutcome::Corrupt;
     };
-    if version > DRAFT_VERSION {
+    if version > u64::from(DRAFT_VERSION) {
         return DraftLoadOutcome::RefusedNewer(version);
     }
-    if version < DRAFT_VERSION || bytes.len() > MAX_DRAFT_FILE_BYTES {
+    if version < u64::from(DRAFT_VERSION) || bytes.len() > MAX_DRAFT_FILE_BYTES {
         return DraftLoadOutcome::Corrupt;
     }
     match serde_json::from_slice::<DraftRecord>(bytes) {
@@ -281,22 +277,6 @@ pub fn load_draft(home: &str, canonical_path: &str) -> DraftLoadOutcome {
     read_draft_file(&draft_path_for(home, canonical_path)).unwrap_or(DraftLoadOutcome::Corrupt)
 }
 
-fn set_mode(path: &Path, mode: u16) {
-    #[cfg(target_os = "wasi")]
-    {
-        let _ = os_posix::chmod(path, u32::from(mode));
-    }
-    #[cfg(all(unix, not(target_os = "wasi")))]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(u32::from(mode)));
-    }
-    #[cfg(not(any(unix, target_os = "wasi")))]
-    {
-        let _ = (path, mode);
-    }
-}
-
 fn ensure_private_dir_chain(home: &str) -> io::Result<PathBuf> {
     let dir = Path::new(home).join(DRAFTS_REL_DIR);
     fs::create_dir_all(&dir)?;
@@ -307,13 +287,13 @@ fn ensure_private_dir_chain(home: &str) -> io::Result<PathBuf> {
         ".local/state/os/editor",
         DRAFTS_REL_DIR,
     ] {
-        set_mode(&Path::new(home).join(rel), 0o700);
+        crate::state_io::set_mode(&Path::new(home).join(rel), 0o700);
     }
     Ok(dir)
 }
 
-/// Atomically persist a recovery draft (`0600` temp + `fsync` + `rename`) and enforce the
-/// `MAX_DRAFTS` LRU cap.
+/// Atomically persist a recovery draft (`0600` temp + `fsync` + lock-protected version recheck +
+/// `rename`) and enforce the `MAX_DRAFTS` LRU cap.
 pub fn save_draft_atomic(home: &str, record: &DraftRecord) -> io::Result<()> {
     if record.content.len() > MAX_EDIT_BYTES || record.content.contains('\0') {
         return Err(io::Error::new(
@@ -332,38 +312,12 @@ pub fn save_draft_atomic(home: &str, record: &DraftRecord) -> io::Result<()> {
         ));
     }
 
-    let tmp_seq = {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SEQ: AtomicU64 = AtomicU64::new(1);
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    };
-    let tmp_path = dir.join(format!(".draft.tmp.{:x}.{tmp_seq}", record.updated_at_ms));
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(all(unix, not(target_os = "wasi")))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(&tmp_path)?;
-    set_mode(&tmp_path, 0o600);
-    let res = (|| -> io::Result<()> {
-        f.write_all(&bytes)?;
-        f.sync_all()?;
-        drop(f);
-        if let DraftLoadOutcome::RefusedNewer(version) = read_draft_file(&target)? {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("draft uses newer version {version}"),
-            ));
-        }
-        fs::rename(&tmp_path, &target)?;
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-        return res;
-    }
+    crate::state_io::atomic_write_versioned_json(
+        &target,
+        &bytes,
+        u64::from(DRAFT_VERSION),
+        "draft",
+    )?;
     prune_old_drafts(&dir, MAX_DRAFTS, &target);
     Ok(())
 }

@@ -8,6 +8,7 @@
 use abi::Errno;
 use serde_json::Value;
 use std::io::{self, BufRead, Write};
+use zeroize::Zeroizing;
 
 pub mod desktop_actions;
 pub mod login;
@@ -105,9 +106,82 @@ pub(crate) fn prompt_password_with<T: TermiosBackend, R: BufRead, W: Write>(
     Ok(line)
 }
 
+/// Prompt for a secret on stderr and read a bounded line from stdin with terminal `ECHO` disabled
+/// when stdin (`fd 0`) is a TTY, restoring the original termios unconditionally via RAII.
+pub(crate) fn prompt_password_bounded_with<T: TermiosBackend, R: BufRead, W: Write>(
+    prompt: &str,
+    max_bytes: usize,
+    tty: &T,
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<Zeroizing<String>, String> {
+    let mut echo_disabled = false;
+    let _guard = match tty.tcgets(0) {
+        Ok(orig) => {
+            let lflag = orig
+                .get("lflag")
+                .and_then(Value::as_u64)
+                .filter(|&flags| u32::try_from(flags).is_ok())
+                .ok_or("invalid lflag in terminal mode")?;
+            if lflag & TERMIOS_ECHO_BIT != 0 {
+                let mut muted = orig.clone();
+                muted["lflag"] = Value::from(lflag & !TERMIOS_ECHO_BIT);
+                tty.tcsets(0, muted)
+                    .map_err(|err| format!("failed to disable terminal echo ({err})"))?;
+                echo_disabled = true;
+                Some(EchoRestoreGuard {
+                    tty,
+                    fd: 0,
+                    original: Some(orig),
+                })
+            } else {
+                None
+            }
+        }
+        Err(err) if os_posix::errno_of(&err) == Some(Errno::ENOTTY) => None,
+        Err(err) => return Err(format!("failed to query terminal mode ({err})")),
+    };
+
+    let _ = write!(writer, "{prompt}");
+    let _ = writer.flush();
+    // Read at most `max_bytes + 2` (allowing `\r\n`) so unbounded input cannot exhaust memory.
+    let mut raw = Zeroizing::new(Vec::new());
+    let limit = (max_bytes as u64).saturating_add(3);
+    let read_res = io::Read::take(reader, limit).read_until(b'\n', &mut raw);
+    if echo_disabled {
+        let _ = writeln!(writer);
+        let _ = writer.flush();
+    }
+    drop(_guard);
+
+    let n = read_res.map_err(|e| format!("failed to read password: {e}"))?;
+    if n == 0 {
+        return Err("aborted (EOF)".into());
+    }
+    while matches!(raw.last(), Some(b'\n' | b'\r')) {
+        raw.pop();
+    }
+    if raw.len() > max_bytes {
+        return Err(format!("passphrase exceeds maximum size ({max_bytes} bytes)"));
+    }
+    let text = String::from_utf8(std::mem::take(&mut *raw))
+        .map_err(|_| "passphrase must be valid UTF-8".to_string())?;
+    Ok(Zeroizing::new(text))
+}
+
 /// Prompt for a secret on stderr and read a line from stdin with terminal `ECHO` disabled
 /// when stdin (`fd 0`) is a TTY, restoring the original termios unconditionally via RAII.
-pub(crate) fn prompt_password(prompt: &str) -> Result<String, String> {
+pub fn prompt_password_bounded(prompt: &str, max_bytes: usize) -> Result<Zeroizing<String>, String> {
+    let tty = OsTermiosBackend;
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    let mut stderr = io::stderr();
+    prompt_password_bounded_with(prompt, max_bytes, &tty, &mut reader, &mut stderr)
+}
+
+/// Prompt for a secret on stderr and read a line from stdin with terminal `ECHO` disabled
+/// when stdin (`fd 0`) is a TTY, restoring the original termios unconditionally via RAII.
+pub fn prompt_password(prompt: &str) -> Result<String, String> {
     let tty = OsTermiosBackend;
     let stdin = io::stdin();
     let mut reader = stdin.lock();

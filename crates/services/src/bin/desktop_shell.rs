@@ -74,7 +74,11 @@ fn flush_layout(layout_path: &std::path::Path, core: &mut DesktopShellCore) {
         && let Err(err) = save_layout_file_atomic(layout_path, &layout)
     {
         eprintln!("desktop-shell: failed saving layout: {err}");
-        core.restore_pending_save();
+        if err.kind() == std::io::ErrorKind::InvalidData {
+            core.block_saves();
+        } else {
+            core.restore_pending_save();
+        }
     }
 }
 

@@ -80,8 +80,14 @@ impl Manual for Users {
 /// Authenticates against local `/etc/passwd` and `/etc/shadow` on this instance's root volume
 /// and enters the account's home directory. Remote services use explicit Cloud Sign-In.
 #[derive(Parser, Debug)]
-#[command(name = "login")]
+#[command(name = "login", override_usage = "login [-f] [-p] [USER]")]
 pub struct Login {
+    /// skip password prompt when already running as root
+    #[arg(short = 'f')]
+    pub force_no_auth: bool,
+    /// preserve safe terminal and locale settings
+    #[arg(short = 'p')]
+    pub preserve_env: bool,
     #[arg(value_name = "USER")]
     pub user: Option<String>,
 }
@@ -93,11 +99,23 @@ impl Manual for Login {
 /// switch local OS account
 ///
 /// Switches the local session to USER (default root) against local `/etc/passwd` and `/etc/shadow`.
-/// `-` also enters the target home. Local root switches to any enabled local account without a
-/// password. Running processes keep their captured credentials.
+/// `-`, `-l` or `--login` starts a login shell and enters the target home. Local root switches to
+/// any enabled local account without a password. Running processes keep their captured credentials.
 #[derive(Parser, Debug)]
-#[command(name = "su", override_usage = "su [-] [USER]")]
+#[command(
+    name = "su",
+    override_usage = "su [- | -l | --login] [-c COMMAND] [-s SHELL] [USER]"
+)]
 pub struct Su {
+    /// start a login shell and enter USER's home directory
+    #[arg(short = 'l', long = "login")]
+    pub login: bool,
+    /// pass a single command to the shell with -c
+    #[arg(short = 'c', long = "command", value_name = "COMMAND")]
+    pub command: Option<String>,
+    /// run SHELL instead of the user's /etc/passwd shell
+    #[arg(short = 's', long = "shell", value_name = "SHELL")]
+    pub shell: Option<String>,
     #[arg(value_name = "USER", num_args = 0..=2)]
     pub operands: Vec<String>,
 }
@@ -108,22 +126,36 @@ impl Manual for Su {
 
 /// run a command as local root
 ///
-/// Runs a command as local uid 0 on this instance. Members of local group `wheel` may use `sudo`;
-/// local root owns only this instance and never synthesizes remote cloud administrator privileges.
+/// Runs a command as local uid 0 (or `-u USER`) per `/etc/sudoers` on this instance. Members of
+/// local group `wheel` may use `sudo`; local root owns only this instance and never synthesizes
+/// remote cloud administrator privileges.
 ///
-/// `sudo -u USER` switches the local session to USER; `-k` clears cached authorization.
+/// `-k`/`-K` revokes cached authorization; `-v` refreshes it; `-n` fails instead of prompting;
+/// `-l` lists local sudo privileges.
 #[derive(Parser, Debug)]
 #[command(
     name = "sudo",
-    override_usage = "sudo COMMAND...\n       sudo -u USER\n       sudo -k"
+    override_usage = "sudo [-n] [-u USER] [--] COMMAND [ARG]...\n       sudo -k | -K | -v | -l"
 )]
 pub struct Sudo {
-    /// switch to USER
-    #[arg(short = 'u', value_name = "USER", conflicts_with_all = ["forget", "command"])]
+    /// target local user (default: root)
+    #[arg(short = 'u', long = "user", value_name = "USER", conflicts_with_all = ["forget", "remove_timestamp", "validate", "list"])]
     pub user: Option<String>,
-    /// forget the verification
-    #[arg(short = 'k', conflicts_with = "command")]
+    /// revoke the cached local sudo timestamp
+    #[arg(short = 'k', long = "reset-timestamp", conflicts_with_all = ["command", "validate", "list"])]
     pub forget: bool,
+    /// remove the cached local sudo timestamp
+    #[arg(short = 'K', long = "remove-timestamp", conflicts_with_all = ["command", "validate", "list"])]
+    pub remove_timestamp: bool,
+    /// validate/refresh the cached sudo timestamp
+    #[arg(short = 'v', long = "validate", conflicts_with_all = ["command", "list"])]
+    pub validate: bool,
+    /// non-interactive; fail if a password is required
+    #[arg(short = 'n', long = "non-interactive")]
+    pub non_interactive: bool,
+    /// display local sudo privileges for the current user
+    #[arg(short = 'l', long = "list", conflicts_with = "command")]
+    pub list: bool,
     #[arg(value_name = "COMMAND", trailing_var_arg = true)]
     pub command: Vec<String>,
 }
@@ -131,7 +163,9 @@ impl Manual for Sudo {
     const SECTION: Section = Section::Accounts;
     const EXAMPLES: &'static [(&'static str, &'static str)] = &[
         ("sudo chown alice:team /shared", "as root"),
+        ("sudo -u alice id", "as another local account"),
         ("sudo -k", "forget"),
+        ("sudo -l", "list privileges"),
     ];
     const SEE: &'static [&'static str] = &["su", "passwd"];
 }
@@ -162,12 +196,21 @@ impl Manual for Logout {
 ///
 /// Updates a local account password in `/etc/shadow` on this instance's root volume. Ordinary
 /// users supply their current password and change only their own; local root (`sudo passwd USER`)
-/// may reset another account's password.
+/// may reset, lock (`-l`), unlock (`-u`), or inspect (`-S`) accounts.
 #[derive(Parser, Debug)]
-#[command(name = "passwd")]
+#[command(name = "passwd", override_usage = "passwd [-l | -u | -S] [--force] [USER]")]
 pub struct Passwd {
+    /// lock the named account (root only)
+    #[arg(short = 'l', long = "lock", conflicts_with_all = ["unlock", "status"])]
+    pub lock: bool,
+    /// unlock the named account (root only)
+    #[arg(short = 'u', long = "unlock", conflicts_with_all = ["lock", "status"])]
+    pub unlock: bool,
+    /// report local account lock status
+    #[arg(short = 'S', long = "status", conflicts_with_all = ["lock", "unlock"])]
+    pub status: bool,
     /// allow a password shorter than 12 characters (never an empty one); at most 512 bytes
-    #[arg(long = "force")]
+    #[arg(long = "force", alias = "short-password")]
     pub force: bool,
     #[arg(value_name = "USER")]
     pub user: Option<String>,

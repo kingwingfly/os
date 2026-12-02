@@ -208,19 +208,16 @@ pub fn run_with(
         },
         SudoAction::List => match backend.getcreds() {
             Ok(creds) if creds.uid == 0 || creds.can_sudo => {
-                let mode = if creds.sudo_active {
-                    "(ALL:ALL) NOPASSWD: ALL"
-                } else {
-                    "(ALL:ALL) ALL"
-                };
-                (
-                    Some(format!(
-                        "User {} may run the following local commands:\n    {mode}",
-                        creds.user
-                    )),
-                    None,
-                    0,
-                )
+                // `creds.sudo_active` reflects either a cached sudo timestamp or a NOPASSWD rule
+                // in `/etc/sudoers`; never misreport an active cached timestamp as `NOPASSWD: ALL`.
+                let mut out = format!(
+                    "User {} may run the following local commands:\n    (ALL:ALL) ALL",
+                    creds.user
+                );
+                if creds.uid != 0 && creds.sudo_active {
+                    out.push_str("\n    (cached or passwordless sudo timestamp currently active)");
+                }
+                (Some(out), None, 0)
             }
             Ok(creds) => (
                 None,
@@ -514,5 +511,27 @@ mod tests {
         };
         assert_eq!(run_with(&s(&["-u", "alice", "id"]), &mut denied).2, 1);
         assert!(denied.steps.is_empty());
+    }
+
+    #[test]
+    fn sudo_list_never_misreports_cached_timestamp_as_nopasswd() {
+        let mut cached = MockSudo {
+            creds: Creds {
+                uid: 1000,
+                user: "user".into(),
+                can_sudo: true,
+                sudo_active: true,
+                ..Creds::default()
+            },
+            password: None,
+            steps: Vec::new(),
+            env: Vec::new(),
+        };
+        let (out, err, code) = run_with(&s(&["-l"]), &mut cached);
+        assert_eq!((err, code), (None, 0));
+        let text = out.unwrap();
+        assert!(text.contains("(ALL:ALL) ALL"));
+        assert!(!text.contains("NOPASSWD: ALL"));
+        assert!(text.contains("cached"));
     }
 }

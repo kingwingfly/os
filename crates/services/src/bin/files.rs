@@ -758,9 +758,12 @@ impl FilesApp {
         Ok(())
     }
 
-    fn persist_cwd(&self) {
-        if !self.core.config_read_only {
-            let _ = save_config_file_atomic(&self.config_path, &self.core.cwd);
+    fn persist_cwd(&mut self) {
+        if !self.core.config_read_only
+            && let Err(err) = save_config_file_atomic(&self.config_path, &self.core.cwd)
+            && err.kind() == std::io::ErrorKind::InvalidData
+        {
+            self.core.config_read_only = true;
         }
     }
 

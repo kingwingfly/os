@@ -619,9 +619,12 @@ impl PreviewApp {
         Ok(())
     }
 
-    fn persist_places(&self) {
-        if !self.places_read_only {
-            let _ = save_places_file_atomic(&self.places_path, &self.places);
+    fn persist_places(&mut self) {
+        if !self.places_read_only
+            && let Err(err) = save_places_file_atomic(&self.places_path, &self.places)
+            && err.kind() == std::io::ErrorKind::InvalidData
+        {
+            self.places_read_only = true;
         }
     }
 

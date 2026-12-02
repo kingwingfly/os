@@ -695,9 +695,14 @@ mod helpers {
         Ok(user_dir)
     }
 
-    /// Sanitize a unit name into a valid cgroup v2 path segment (`[a-zA-Z0-9._-]`, <= 64 chars).
+    /// Encode a unit name into a collision-free, valid cgroup v2 path segment
+    /// (`[a-zA-Z0-9._-]`, <= 64 chars) so distinct units (e.g. `foo@bar.service` vs
+    /// `foo_bar.service`, or long names sharing a prefix) NEVER share or overwrite each other's
+    /// cgroup limits (`USER2-P1-15`).
     pub fn sanitize_cgroup_unit_name(unit: &str) -> String {
-        let mut out: String = unit
+        let digest = os_gui_proto::sha256_hex(unit.as_bytes());
+        let suffix = &digest[..16];
+        let mut prefix: String = unit
             .chars()
             .map(|c| {
                 if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
@@ -706,12 +711,15 @@ mod helpers {
                     '_'
                 }
             })
-            .take(64)
+            .take(47)
             .collect();
-        if out.is_empty() || out == "." || out == ".." {
-            out = "unit".into();
+        while prefix.starts_with('.') {
+            prefix.remove(0);
         }
-        out
+        if prefix.is_empty() {
+            prefix = "unit".into();
+        }
+        format!("{prefix}-{suffix}")
     }
 
     /// Compute `(parent_cgroup, unit_cgroup)` for system PID 1 (`/services/<unit>`) or per-user
@@ -783,6 +791,9 @@ mod helpers {
             if let Err(err) = ops.set(&cg_path, key, &value) {
                 if created_fresh {
                     let _ = ops.remove(&cg_path);
+                } else {
+                    // Best-effort cleanup of empty stale cgroup on partial configuration failure.
+                    let _ = ops.remove(&cg_path);
                 }
                 return Err(format!("cgroup set {cg_path} {key}={value}: {err}"));
             }
@@ -790,18 +801,42 @@ mod helpers {
         Ok(cg_path)
     }
 
+    fn is_embedded_esp_fallback(
+        entry: &abi::boot::FstabEntry,
+        err: &io::Error,
+        boot_loader_exists: &mut impl FnMut() -> bool,
+    ) -> bool {
+        let norm_target = entry.file.trim_end_matches('/');
+        let is_esp_entry = norm_target == abi::boot::BOOT_DIR
+            && entry.vfstype == "cowfs"
+            && entry.spec == format!("UUID={}", abi::boot::ESP_VOLUME_ID);
+        if !is_esp_entry {
+            return false;
+        }
+        let missing_dev = err.kind() == io::ErrorKind::NotFound
+            || matches!(os_posix::errno_of(err), Some(Errno::ENOENT | Errno::ENODEV));
+        missing_dev && boot_loader_exists()
+    }
+
     /// Mount `/etc/fstab` entries in order during Stage 2 PID 1 startup (when `only_netdev = false`,
     /// skipping `_netdev` so offline boot never blocks) or upon `cloud-online` activation
     /// (`only_netdev = true`). Always skips `noauto`, `swap`/`ignore`, and targets already listed
     /// in `/proc/self/mountinfo`. Honors `nofail` (logs warning without failing).
-    pub fn apply_fstab_mounts<F>(
+    ///
+    /// When `boot_loader_exists` reports that `/boot/loader/loader.conf` is already populated on
+    /// the root filesystem (standalone console / CloudFS roots without a separate local ESP volume),
+    /// an `ENOENT`/`ENODEV` failure for `UUID=os-esp-boot-v1 /boot cowfs` is treated as already
+    /// satisfied while all other mandatory fstab errors remain strictly fail-closed.
+    pub fn apply_fstab_mounts_with_esp_check<F, E>(
         fstab_text: &str,
         mountinfo_text: &str,
         only_netdev: bool,
+        mut boot_loader_exists: E,
         mut mount_fn: F,
     ) -> Vec<String>
     where
         F: FnMut(&str, &str, Option<&str>, u64, Option<&str>) -> io::Result<()>,
+        E: FnMut() -> bool,
     {
         let mut mounted: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for line in mountinfo_text.lines() {
@@ -847,7 +882,9 @@ mod helpers {
                     mounted.insert(norm_target);
                 }
                 Err(err) => {
-                    if !opts.nofail {
+                    if is_embedded_esp_fallback(&entry, &err, &mut boot_loader_exists) {
+                        mounted.insert(norm_target);
+                    } else if !opts.nofail {
                         errors.push(format!("{}: {err}", entry.file));
                     }
                 }
@@ -856,16 +893,31 @@ mod helpers {
         errors
     }
 
+    #[cfg(test)]
+    pub fn apply_fstab_mounts<F>(
+        fstab_text: &str,
+        mountinfo_text: &str,
+        only_netdev: bool,
+        mount_fn: F,
+    ) -> Vec<String>
+    where
+        F: FnMut(&str, &str, Option<&str>, u64, Option<&str>) -> io::Result<()>,
+    {
+        apply_fstab_mounts_with_esp_check(fstab_text, mountinfo_text, only_netdev, || false, mount_fn)
+    }
+
     /// Read `/etc/fstab` distinguishing missing (`ENOENT`/`NotFound`) from unreadable files
     /// (`EACCES`/`EIO`/invalid UTF-8), then mount matching entries (`USER2-P1-05`).
-    pub fn load_and_apply_fstab<R, F>(
+    pub fn load_and_apply_fstab_with_esp_check<R, E, F>(
         read_fstab: R,
         mountinfo_text: &str,
         only_netdev: bool,
+        boot_loader_exists: E,
         mount_fn: F,
     ) -> Result<(), Vec<String>>
     where
         R: FnOnce() -> io::Result<String>,
+        E: FnMut() -> bool,
         F: FnMut(&str, &str, Option<&str>, u64, Option<&str>) -> io::Result<()>,
     {
         let fstab = match read_fstab() {
@@ -880,12 +932,38 @@ mod helpers {
                 return Err(vec![format!("read {}: {err}", abi::boot::FSTAB_PATH)]);
             }
         };
-        let errors = apply_fstab_mounts(&fstab, mountinfo_text, only_netdev, mount_fn);
+        let errors = apply_fstab_mounts_with_esp_check(
+            &fstab,
+            mountinfo_text,
+            only_netdev,
+            boot_loader_exists,
+            mount_fn,
+        );
         if errors.is_empty() {
             Ok(())
         } else {
             Err(errors)
         }
+    }
+
+    #[cfg(test)]
+    pub fn load_and_apply_fstab<R, F>(
+        read_fstab: R,
+        mountinfo_text: &str,
+        only_netdev: bool,
+        mount_fn: F,
+    ) -> Result<(), Vec<String>>
+    where
+        R: FnOnce() -> io::Result<String>,
+        F: FnMut(&str, &str, Option<&str>, u64, Option<&str>) -> io::Result<()>,
+    {
+        load_and_apply_fstab_with_esp_check(
+            read_fstab,
+            mountinfo_text,
+            only_netdev,
+            || false,
+            mount_fn,
+        )
     }
 }
 
@@ -895,9 +973,9 @@ mod runtime {
         ACCEPTS_PER_TICK, CgroupOps, ControlClient, DirStat, FailedUnits, RETAINED_RESCUE_PATH,
         SHUTDOWN_UNMOUNT_TARGETS, UserRuntimeDirOps, admit_control, apply_enabled_overrides_map,
         build_graph, build_system_graph, dispatch_control, ensure_user_mode_runtime_dir,
-        exportd_identity, format_shutdown_record, load_and_apply_fstab, load_units_from_dir,
-        lookup_passwd_uid_gid, prepare_user_runtime_dir, read_enabled_overrides,
-        setup_service_cgroup, unmount_shutdown_targets,
+        exportd_identity, format_shutdown_record, load_and_apply_fstab_with_esp_check,
+        load_units_from_dir, lookup_passwd_uid_gid, prepare_user_runtime_dir,
+        read_enabled_overrides, setup_service_cgroup, unmount_shutdown_targets,
     };
     use crate::notify::{Notification, notify_socket_ready};
     use abi::{Call, CgroupLifetime, Creds, Errno};
@@ -947,6 +1025,8 @@ mod runtime {
     struct LiveUnit {
         child: Child,
         ready_pipe: Option<Notification>,
+        stop_child: Option<Child>,
+        cgroup: Option<String>,
     }
 
     fn install_signals() -> Result<(), String> {
@@ -1253,6 +1333,9 @@ mod runtime {
                                 ready_pipe = Some(pipe);
                             }
                             Err(err) => {
+                                if let Some(ref cg) = cgroup_path {
+                                    let _ = OsRuntimeOps.remove(cg);
+                                }
                                 let _ = manager.on_spawn_failed(
                                     &unit,
                                     &format!("ready pipe: {err}"),
@@ -1322,12 +1405,115 @@ mod runtime {
                             }
                             let pid = child.id();
                             if manager.on_spawned(&unit, pid, now_ms).is_ok() {
-                                live.insert(unit, LiveUnit { child, ready_pipe });
+                                live.insert(
+                                    unit,
+                                    LiveUnit {
+                                        child,
+                                        ready_pipe,
+                                        stop_child: None,
+                                        cgroup: cgroup_path,
+                                    },
+                                );
                             }
                         }
                         Err(err) => {
+                            if let Some(ref cg) = cgroup_path {
+                                let _ = OsRuntimeOps.remove(cg);
+                            }
                             eprintln!("init: {unit}: spawn failed: {err}");
                             let _ = manager.on_spawn_failed(&unit, &err.to_string(), now_ms);
+                        }
+                    }
+                }
+                ManagerAction::ExecStop { unit, spec, pid } => {
+                    let Some(argv) = spec.exec_stop.clone() else {
+                        let follow = manager.on_exec_stop_finished(&unit, -1, now_ms);
+                        if execute_actions(
+                            follow,
+                            manager,
+                            failed,
+                            live,
+                            is_system,
+                            user_home,
+                            now_ms,
+                        ) {
+                            should_exit = true;
+                        }
+                        continue;
+                    };
+                    let mut env_map: BTreeMap<String, String> = BTreeMap::new();
+                    env_map.insert("PATH".into(), "/usr/bin:/bin:/sbin".into());
+                    if let Some(home) = user_home
+                        && !home.is_empty()
+                    {
+                        env_map.insert("HOME".into(), home.into());
+                    }
+                    for (k, v) in &spec.environment {
+                        env_map.insert(k.clone(), v.clone());
+                    }
+                    env_map.insert("MAINPID".into(), pid.to_string());
+                    let env: Vec<String> = env_map
+                        .into_iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect();
+                    let binds: Vec<ServiceBindMount<'_>> = spec
+                        .grant
+                        .bind_mounts
+                        .iter()
+                        .map(|b| ServiceBindMount {
+                            source: b.source.as_str(),
+                            target: b.target.as_str(),
+                            read_only: b.read_only,
+                        })
+                        .collect();
+                    let dev_refs: Vec<&str> =
+                        spec.grant.devices.iter().map(String::as_str).collect();
+                    let cloud_scope =
+                        (!spec.grant.cloud_scope.is_empty()).then_some(&spec.grant.cloud_scope);
+                    let needs_grant = spec.grant.export_impersonate
+                        || spec.grant.user.is_some()
+                        || spec.grant.group.is_some()
+                        || !binds.is_empty()
+                        || spec.grant.mount_namespace.as_str() != "system"
+                        || !dev_refs.is_empty()
+                        || cloud_scope.is_some();
+                    let service_grant = needs_grant.then(|| ServiceGrant {
+                        export_impersonate: spec.grant.export_impersonate,
+                        mount_namespace: spec.grant.mount_namespace.as_str(),
+                        bind_mounts: &binds,
+                        user: spec.grant.user.as_deref(),
+                        group: spec.grant.group.as_deref(),
+                        devices: &dev_refs,
+                        cloud_scope,
+                    });
+                    let cgroup = live.get(&unit).and_then(|u| u.cgroup.clone());
+                    let cwd = spec.cwd.as_deref().unwrap_or("/");
+                    let opts = SpawnOptions {
+                        cgroup: cgroup.as_deref(),
+                        dup2: &[],
+                        service_grant,
+                        ..SpawnOptions::default()
+                    };
+                    match spawn_configured(&argv, Stdin::Null, cwd, &env, Some(0), &opts) {
+                        Ok(stop_child) => {
+                            if let Some(entry) = live.get_mut(&unit) {
+                                entry.stop_child = Some(stop_child);
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("init: {unit}: exec_stop spawn failed: {err}");
+                            let follow = manager.on_exec_stop_finished(&unit, -1, now_ms);
+                            if execute_actions(
+                                follow,
+                                manager,
+                                failed,
+                                live,
+                                is_system,
+                                user_home,
+                                now_ms,
+                            ) {
+                                should_exit = true;
+                            }
                         }
                     }
                 }
@@ -1455,6 +1641,42 @@ mod runtime {
             } else if due_followup {
                 reap_followup_at = None;
             }
+            let handle_reaped = |reaped_pid: u32,
+                                 status: u32,
+                                 manager: &mut ServiceManager,
+                                 failed: &mut FailedUnits,
+                                 live: &mut BTreeMap<String, LiveUnit>|
+             -> bool {
+                let exit_code = if status & 0x7f == 0 {
+                    ((status >> 8) & 0xff) as i32
+                } else {
+                    128 + (status & 0x7f) as i32
+                };
+                let stop_owner = live.iter().find_map(|(name, u)| {
+                    u.stop_child
+                        .as_ref()
+                        .is_some_and(|c| c.id() == reaped_pid)
+                        .then(|| name.clone())
+                });
+                let actions = if let Some(unit_name) = stop_owner {
+                    if let Some(entry) = live.get_mut(&unit_name) {
+                        entry.stop_child = None;
+                    }
+                    manager.on_exec_stop_finished(&unit_name, exit_code, now_ms())
+                } else {
+                    let main_owner = live.iter().find_map(|(name, u)| {
+                        (u.child.id() == reaped_pid).then(|| name.clone())
+                    });
+                    if let Some(unit_name) = main_owner
+                        && let Some(removed) = live.remove(&unit_name)
+                        && let Some(ref cg) = removed.cgroup
+                    {
+                        let _ = OsRuntimeOps.remove(cg);
+                    }
+                    manager.on_exited(reaped_pid, exit_code, now_ms())
+                };
+                execute_actions(actions, manager, failed, live, is_system, user_home, now_ms())
+            };
             if got_sigchld || due_followup {
                 loop {
                     let mut status = 0u32;
@@ -1462,23 +1684,7 @@ mod runtime {
                     let pid = unsafe { waitpid2(-1, &mut status, 1) };
                     match pid {
                         1.. => {
-                            let reaped_pid = pid as u32;
-                            let exit_code = if status & 0x7f == 0 {
-                                ((status >> 8) & 0xff) as i32
-                            } else {
-                                128 + (status & 0x7f) as i32
-                            };
-                            live.retain(|_, u| u.child.id() != reaped_pid);
-                            let actions = manager.on_exited(reaped_pid, exit_code, now_ms());
-                            if execute_actions(
-                                actions,
-                                &mut manager,
-                                &mut failed,
-                                &mut live,
-                                is_system,
-                                user_home,
-                                now_ms(),
-                            ) {
+                            if handle_reaped(pid as u32, status, &mut manager, &mut failed, &mut live) {
                                 return Ok(());
                             }
                         }
@@ -1488,31 +1694,21 @@ mod runtime {
                     }
                 }
             } else if !live.is_empty() {
-                let managed_pids: Vec<u32> = live.values().map(|u| u.child.id()).collect();
+                let mut managed_pids: Vec<u32> = Vec::with_capacity(live.len());
+                for u in live.values() {
+                    managed_pids.push(u.child.id());
+                    if let Some(ref sc) = u.stop_child {
+                        managed_pids.push(sc.id());
+                    }
+                }
                 for target_pid in managed_pids {
                     let mut status = 0u32;
                     // SAFETY: status points to a live u32; specific managed PID + WNOHANG.
                     let pid = unsafe { waitpid2(target_pid as i32, &mut status, 1) };
-                    if pid > 0 {
-                        let reaped_pid = pid as u32;
-                        let exit_code = if status & 0x7f == 0 {
-                            ((status >> 8) & 0xff) as i32
-                        } else {
-                            128 + (status & 0x7f) as i32
-                        };
-                        live.retain(|_, u| u.child.id() != reaped_pid);
-                        let actions = manager.on_exited(reaped_pid, exit_code, now_ms());
-                        if execute_actions(
-                            actions,
-                            &mut manager,
-                            &mut failed,
-                            &mut live,
-                            is_system,
-                            user_home,
-                            now_ms(),
-                        ) {
-                            return Ok(());
-                        }
+                    if pid > 0
+                        && handle_reaped(pid as u32, status, &mut manager, &mut failed, &mut live)
+                    {
+                        return Ok(());
                     }
                 }
             }
@@ -1645,10 +1841,11 @@ mod runtime {
 
     fn mount_system_fstab(only_netdev: bool) -> Result<(), Vec<String>> {
         let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-        let res = load_and_apply_fstab(
+        let res = load_and_apply_fstab_with_esp_check(
             || fs::read_to_string(abi::boot::FSTAB_PATH),
             &mountinfo,
             only_netdev,
+            || Path::new(abi::boot::BOOT_LOADER_CONF).is_file(),
             |src, tgt, fstype, flags, data| {
                 let _ = fs::create_dir_all(tgt);
                 os_posix::mount(
@@ -2352,10 +2549,24 @@ mod tests {
 
     #[test]
     fn service_cgroup_setup_sanitizes_name_applies_limits_and_fails_closed_on_error() {
-        assert_eq!(
-            sanitize_cgroup_unit_name("user-session@1000.service"),
-            "user-session_1000.service"
+        let seg_at = sanitize_cgroup_unit_name("user-session@1000.service");
+        let seg_us = sanitize_cgroup_unit_name("user-session_1000.service");
+        assert!(seg_at.starts_with("user-session_1000.service-"));
+        assert!(seg_at.len() <= 64);
+        assert_ne!(
+            seg_at, seg_us,
+            "foo@bar and foo_bar units MUST map to distinct cgroups"
         );
+        let long_a = format!("{}-alpha.service", "a".repeat(70));
+        let long_b = format!("{}-beta.service", "a".repeat(70));
+        let seg_long_a = sanitize_cgroup_unit_name(&long_a);
+        let seg_long_b = sanitize_cgroup_unit_name(&long_b);
+        assert!(seg_long_a.len() <= 64 && seg_long_b.len() <= 64);
+        assert_ne!(
+            seg_long_a, seg_long_b,
+            "long unit names sharing a >64-char prefix MUST map to distinct cgroups"
+        );
+
         let limits = ResourceLimits {
             cpu_max: Some("max 100000".into()),
             memory_max: Some(64 * 1024 * 1024),
@@ -2367,17 +2578,18 @@ mod tests {
             calls: Vec::new(),
             fail_set_key: None,
         };
+        let expected_worker_cg = format!("/services/{}", sanitize_cgroup_unit_name("worker@1.service"));
         let cg = setup_service_cgroup(&mut ops, true, 0, "worker@1.service", &limits).unwrap();
-        assert_eq!(cg, "/services/worker_1.service");
+        assert_eq!(cg, expected_worker_cg);
         assert_eq!(
             ops.calls,
             vec![
-                "create:/services:proc=false",
-                "create:/services/worker_1.service:proc=false",
-                "set:/services/worker_1.service:cpu.max=max 100000",
-                "set:/services/worker_1.service:memory.max=67108864",
-                "set:/services/worker_1.service:pids.max=16",
-                "set:/services/worker_1.service:io.max=rbps=1048576 wbps=max",
+                "create:/services:proc=false".to_string(),
+                format!("create:{expected_worker_cg}:proc=false"),
+                format!("set:{expected_worker_cg}:cpu.max=max 100000"),
+                format!("set:{expected_worker_cg}:memory.max=67108864"),
+                format!("set:{expected_worker_cg}:pids.max=16"),
+                format!("set:{expected_worker_cg}:io.max=rbps=1048576 wbps=max"),
             ]
         );
 
@@ -2386,13 +2598,14 @@ mod tests {
             calls: Vec::new(),
             fail_set_key: Some("cpu.max".into()),
         };
+        let expected_strict_cg = format!("/services/{}", sanitize_cgroup_unit_name("strict.service"));
         let err =
             setup_service_cgroup(&mut fail_ops, true, 0, "strict.service", &limits).unwrap_err();
         assert!(err.contains("cpu.max"));
         assert!(
             fail_ops
                 .calls
-                .contains(&"remove:/services/strict.service".to_string())
+                .contains(&format!("remove:{expected_strict_cg}"))
         );
     }
 
@@ -2564,6 +2777,40 @@ tmpfs                 /mnt/strict-fail  tmpfs   rw                       0 0
                 |_, _, _, _, _| Err(std::io::Error::other("EIO")),
             )
             .is_ok()
+        );
+
+        // 6. Embedded ESP fallback: `UUID=os-esp-boot-v1 /boot cowfs` ENOENT is tolerated ONLY
+        // when `/boot/loader/loader.conf` already exists on `/`; EIO or missing loader.conf still fail closed!
+        let esp_fstab = "UUID=os-esp-boot-v1 /boot cowfs rw,relatime,subvol=@ 0 2\n";
+        assert!(
+            load_and_apply_fstab_with_esp_check(
+                || Ok(esp_fstab.into()),
+                "",
+                false,
+                || true,
+                |_, _, _, _, _| Err(std::io::Error::new(std::io::ErrorKind::NotFound, "ENOENT")),
+            )
+            .is_ok()
+        );
+        assert!(
+            load_and_apply_fstab_with_esp_check(
+                || Ok(esp_fstab.into()),
+                "",
+                false,
+                || false,
+                |_, _, _, _, _| Err(std::io::Error::new(std::io::ErrorKind::NotFound, "ENOENT")),
+            )
+            .is_err()
+        );
+        assert!(
+            load_and_apply_fstab_with_esp_check(
+                || Ok(esp_fstab.into()),
+                "",
+                false,
+                || true,
+                |_, _, _, _, _| Err(std::io::Error::other("EIO")),
+            )
+            .is_err()
         );
     }
 }

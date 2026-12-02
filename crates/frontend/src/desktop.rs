@@ -3,7 +3,7 @@
 //! supervised `compositor` and `desktop-shell` WASI processes over `/run/gui/seat0.sock`.
 //! All desktop applications (`terminal`, `files`, `mounts`, `editor`, `preview`) run as ordinary
 //! unprivileged GUI client processes (`#64` `L6c`).
-use os_gui_proto::{DockEntry, LauncherEntry, ShellAction, ShellStateView};
+use os_gui_proto::{ShellAction, ShellStateView};
 use leptos::prelude::*;
 use wasm_bindgen::{JsCast, closure::Closure, prelude::*};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
@@ -30,68 +30,6 @@ extern "C" {
     pub fn bridge_switch_local_user(username: &str, password: &str) -> js_sys::Promise;
     #[wasm_bindgen(js_namespace = osDesktop, js_name = openSettings)]
     fn bridge_open_settings(section: &str) -> js_sys::Promise;
-}
-
-fn initial_shell_state() -> ShellStateView {
-    ShellStateView {
-        dock: vec![
-            DockEntry {
-                app_id: "terminal".into(),
-                label: "Terminal".into(),
-                surface_id: None,
-                open: true,
-                minimized: false,
-                focused: true,
-                pinned: true,
-            },
-            DockEntry {
-                app_id: "files".into(),
-                label: "Files".into(),
-                surface_id: None,
-                open: true,
-                minimized: false,
-                focused: false,
-                pinned: true,
-            },
-        ],
-        launcher_open: false,
-        launcher_items: vec![
-            LauncherEntry {
-                app_id: "terminal".into(),
-                label: "Terminal".into(),
-                description: "Interactive shell".into(),
-            },
-            LauncherEntry {
-                app_id: "files".into(),
-                label: "Files".into(),
-                description: "Browse local and mounted files".into(),
-            },
-            LauncherEntry {
-                app_id: "mounts".into(),
-                label: "Mounts".into(),
-                description: "Manage local and remote mounts".into(),
-            },
-            LauncherEntry {
-                app_id: "settings".into(),
-                label: "Settings".into(),
-                description: "Accounts, cloud credentials, and appearance".into(),
-            },
-            LauncherEntry {
-                app_id: "manual".into(),
-                label: "Manual".into(),
-                description: "Read the system manual".into(),
-            },
-            LauncherEntry {
-                app_id: "upload".into(),
-                label: "Upload files".into(),
-                description: "Upload files from this device".into(),
-            },
-        ],
-        compact: false,
-        fullscreen: false,
-        focused_title: Some("Terminal".into()),
-        seat_id: "seat0".into(),
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -136,8 +74,8 @@ pub fn open_settings(section: &str) {
 impl Desktop {
     pub fn new() -> Self {
         let desktop = Self {
-            shell_state: RwSignal::new(initial_shell_state()),
-            focused: RwSignal::new(Some("terminal")),
+            shell_state: RwSignal::new(ShellStateView::default()),
+            focused: RwSignal::new(None),
             graphical_ended: RwSignal::new(false),
             greeter_modal: RwSignal::new(false),
             greeter_switch_mode: RwSignal::new(false),

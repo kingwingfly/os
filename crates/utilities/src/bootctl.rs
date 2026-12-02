@@ -14,8 +14,11 @@ use abi::boot::{
     valid_bls_entry_id,
 };
 use serde_json::json;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const USAGE: &str = "\
 Usage:
@@ -44,32 +47,92 @@ fn require_root(uid: Option<u32>, action: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn read_entries(esp: &Path) -> Vec<BlsEntry> {
+/// Exclusive RAII lockfile serializing ESP mutations (`USER2-P2-08`) across both native Unix
+/// and `wasm32-wasip1` targets using atomic `O_CREAT | O_EXCL` creation.
+struct EspLockGuard {
+    path: PathBuf,
+}
+
+impl EspLockGuard {
+    fn acquire(esp: &Path) -> Result<Self, String> {
+        let loader_dir = esp.join("loader");
+        fs::create_dir_all(&loader_dir)
+            .map_err(|e| format!("bootctl: mkdir {}: {e}", loader_dir.display()))?;
+        let lock_path = loader_dir.join(".bootctl.lock");
+        for attempt in 0..200 {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "locked");
+                    let _ = f.sync_all();
+                    return Ok(Self { path: lock_path });
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 199 => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    return Err(format!(
+                        "bootctl: ESP lock {} is busy; retry once the concurrent update finishes",
+                        lock_path.display()
+                    ));
+                }
+                Err(e) => {
+                    return Err(format!("bootctl: lock {}: {e}", lock_path.display()));
+                }
+            }
+        }
+        Err(format!("bootctl: ESP lock {} timed out", lock_path.display()))
+    }
+}
+
+impl Drop for EspLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn read_entries_strict(esp: &Path) -> Result<Vec<BlsEntry>, String> {
     let dir = esp.join("loader/entries");
-    let Ok(rd) = fs::read_dir(&dir) else {
-        return Vec::new();
+    let rd = match fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("bootctl: read_dir {}: {e}", dir.display())),
     };
     let mut out = Vec::new();
-    for item in rd.flatten() {
+    for item in rd {
+        let item = item.map_err(|e| format!("bootctl: read_dir {}: {e}", dir.display()))?;
         let name = item.file_name().to_string_lossy().into_owned();
         if !valid_bls_entry_id(&name) {
             continue;
         }
-        if let Ok(text) = fs::read_to_string(item.path())
-            && let Ok(entry) = parse_bls_entry(&name, &text)
-        {
+        let text = fs::read_to_string(item.path())
+            .map_err(|e| format!("bootctl: read {}: {e}", item.path().display()))?;
+        if let Ok(entry) = parse_bls_entry(&name, &text) {
             out.push(entry);
         }
     }
     sort_bls_entries(&mut out);
-    out
+    Ok(out)
+}
+
+fn read_entries(esp: &Path) -> Vec<BlsEntry> {
+    read_entries_strict(esp).unwrap_or_default()
+}
+
+fn read_loader_strict(esp: &Path) -> Result<LoaderConfig, String> {
+    let path = esp.join("loader/loader.conf");
+    match fs::read_to_string(&path) {
+        Ok(s) => Ok(parse_loader_conf(&s)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(LoaderConfig::default()),
+        Err(e) => Err(format!("bootctl: read {}: {e}", path.display())),
+    }
 }
 
 fn read_loader(esp: &Path) -> LoaderConfig {
-    let path = esp.join("loader/loader.conf");
-    fs::read_to_string(&path)
-        .map(|s| parse_loader_conf(&s))
-        .unwrap_or_default()
+    read_loader_strict(esp).unwrap_or_default()
 }
 
 fn read_oneshot(esp: &Path) -> Option<String> {
@@ -80,11 +143,42 @@ fn read_oneshot(esp: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Atomically publish `text` to `path` via sibling temp file (`O_CREAT | O_EXCL`), `sync_all`,
+/// and `rename` so readers never observe truncated ESP files (`USER2-P2-08`).
 fn write_text_file(path: &Path, text: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("bootctl: mkdir {}: {e}", parent.display()))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("bootctl: invalid target path {}", path.display()))?;
+    fs::create_dir_all(parent).map_err(|e| format!("bootctl: mkdir {}: {e}", parent.display()))?;
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let base = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("bootctl");
+    let tmp_path = parent.join(format!(".{base}.tmp.{stamp:x}.{seq}"));
+    let res = (|| -> io::Result<()> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp_path, path)?;
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("bootctl: write {}: {e}", path.display()));
     }
-    fs::write(path, text).map_err(|e| format!("bootctl: write {}: {e}", path.display()))
+    Ok(())
 }
 
 fn kernel_artifact_path(esp: &Path, linux: &str) -> PathBuf {
@@ -315,7 +409,14 @@ pub(crate) fn run_with_context(
                     2,
                 );
             };
-            let entries = read_entries(&esp);
+            let _lock = match EspLockGuard::acquire(&esp) {
+                Ok(g) => g,
+                Err(e) => return (String::new(), vec![e], 1),
+            };
+            let entries = match read_entries_strict(&esp) {
+                Ok(e) => e,
+                Err(e) => return (String::new(), vec![e], 1),
+            };
             if !entries.iter().any(|e| e.id == target || abi::boot::bls_glob_match(target, &e.id)) {
                 return (
                     String::new(),
@@ -323,7 +424,10 @@ pub(crate) fn run_with_context(
                     1,
                 );
             }
-            let mut loader = read_loader(&esp);
+            let mut loader = match read_loader_strict(&esp) {
+                Ok(l) => l,
+                Err(e) => return (String::new(), vec![e], 1),
+            };
             loader.default = Some(target.to_string());
             if let Err(e) = write_text_file(&esp.join("loader/loader.conf"), &format_loader_conf(&loader)) {
                 return (String::new(), vec![e], 1);
@@ -335,13 +439,34 @@ pub(crate) fn run_with_context(
             if let Err(e) = require_root(override_uid, "set-oneshot") {
                 return (String::new(), vec![e], 1);
             }
+            let _lock = match EspLockGuard::acquire(&esp) {
+                Ok(g) => g,
+                Err(e) => return (String::new(), vec![e], 1),
+            };
             let oneshot_file = esp.join("loader/oneshot");
             let target = rest.first().map(|s| s.trim()).unwrap_or("");
             if target.is_empty() {
-                let _ = fs::remove_file(&oneshot_file);
-                return ("Cleared one-shot boot entry\n".into(), Vec::new(), 0);
+                match fs::remove_file(&oneshot_file) {
+                    Ok(()) => return ("Cleared one-shot boot entry\n".into(), Vec::new(), 0),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        return ("Cleared one-shot boot entry\n".into(), Vec::new(), 0);
+                    }
+                    Err(e) => {
+                        return (
+                            String::new(),
+                            vec![format!(
+                                "bootctl: clear {}: {e}",
+                                oneshot_file.display()
+                            )],
+                            1,
+                        );
+                    }
+                }
             }
-            let entries = read_entries(&esp);
+            let entries = match read_entries_strict(&esp) {
+                Ok(e) => e,
+                Err(e) => return (String::new(), vec![e], 1),
+            };
             if !entries.iter().any(|e| e.id == target || abi::boot::bls_glob_match(target, &e.id)) {
                 return (
                     String::new(),
@@ -380,7 +505,14 @@ pub(crate) fn run_with_context(
                     }
                 },
             };
-            let mut loader = read_loader(&esp);
+            let _lock = match EspLockGuard::acquire(&esp) {
+                Ok(g) => g,
+                Err(e) => return (String::new(), vec![e], 1),
+            };
+            let mut loader = match read_loader_strict(&esp) {
+                Ok(l) => l,
+                Err(e) => return (String::new(), vec![e], 1),
+            };
             loader.timeout = timeout;
             if let Err(e) = write_text_file(&esp.join("loader/loader.conf"), &format_loader_conf(&loader)) {
                 return (String::new(), vec![e], 1);
@@ -475,6 +607,10 @@ pub(crate) fn run_with_context(
                 options,
                 architecture: Some("wasm32".into()),
             };
+            let _lock = match EspLockGuard::acquire(&esp) {
+                Ok(g) => g,
+                Err(e) => return (String::new(), vec![e], 1),
+            };
             let dst = esp.join("loader/entries").join(&id);
             if let Err(e) = write_text_file(&dst, &format_bls_entry(&entry)) {
                 return (String::new(), vec![e], 1);
@@ -498,7 +634,14 @@ pub(crate) fn run_with_context(
             if !valid_bls_entry_id(&id) {
                 return (String::new(), vec![format!("bootctl: invalid entry id '{id}'")], 2);
             }
-            let entries = read_entries(&esp);
+            let _lock = match EspLockGuard::acquire(&esp) {
+                Ok(g) => g,
+                Err(e) => return (String::new(), vec![e], 1),
+            };
+            let entries = match read_entries_strict(&esp) {
+                Ok(e) => e,
+                Err(e) => return (String::new(), vec![e], 1),
+            };
             if entries.len() <= 1 && !force {
                 return (
                     String::new(),
@@ -521,22 +664,46 @@ pub(crate) fn run_with_context(
             if let Err(e) = require_root(override_uid, cmd) {
                 return (String::new(), vec![e], 1);
             }
+            let _lock = match EspLockGuard::acquire(&esp) {
+                Ok(g) => g,
+                Err(e) => return (String::new(), vec![e], 1),
+            };
             let version = "2.0.0-os";
             let loader_path = esp.join("loader/loader.conf");
-            if !loader_path.exists() {
-                if let Err(e) = write_text_file(&loader_path, &default_loader_conf_text()) {
-                    return (String::new(), vec![e], 1);
+            match fs::metadata(&loader_path) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    if let Err(e) = write_text_file(&loader_path, &default_loader_conf_text()) {
+                        return (String::new(), vec![e], 1);
+                    }
+                }
+                Err(e) => {
+                    return (
+                        String::new(),
+                        vec![format!("bootctl: stat {}: {e}", loader_path.display())],
+                        1,
+                    );
                 }
             }
             let entry_path = esp.join("loader/entries").join(BOOT_DEFAULT_ENTRY_ID);
-            if !entry_path.exists() {
-                let root_uuid = fs::read_to_string("/run/os/root")
-                    .ok()
-                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                    .and_then(|v| v["volume_uuid"].as_str().map(str::to_string));
-                let entry = default_local_bls_entry(root_uuid.as_deref(), version);
-                if let Err(e) = write_text_file(&entry_path, &format_bls_entry(&entry)) {
-                    return (String::new(), vec![e], 1);
+            match fs::metadata(&entry_path) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    let root_uuid = fs::read_to_string("/run/os/root")
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                        .and_then(|v| v["volume_uuid"].as_str().map(str::to_string));
+                    let entry = default_local_bls_entry(root_uuid.as_deref(), version);
+                    if let Err(e) = write_text_file(&entry_path, &format_bls_entry(&entry)) {
+                        return (String::new(), vec![e], 1);
+                    }
+                }
+                Err(e) => {
+                    return (
+                        String::new(),
+                        vec![format!("bootctl: stat {}: {e}", entry_path.display())],
+                        1,
+                    );
                 }
             }
             let k_rel = BOOT_DEFAULT_KERNEL_PATH.trim_start_matches("/boot/");
@@ -785,6 +952,48 @@ mod tests {
         let (help, _, code) = run_with_context(&s(&["--help"]), &dir, Some(1000));
         assert_eq!(code, 0);
         assert!(help.contains("Usage:"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bootctl_transactional_updates_fail_closed_on_read_remove_and_lock_errors() {
+        let dir = std::env::temp_dir().join(format!("os-bootctl-tx-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (_, errs, code) = run_with_context(&s(&["install"]), &dir, Some(0));
+        assert_eq!(code, 0, "errs={errs:?}");
+        // Lockfile must be released after mutation.
+        assert!(!dir.join("loader/.bootctl.lock").exists());
+
+        // Clearing oneshot when already absent succeeds cleanly.
+        let (_, errs, code) = run_with_context(&s(&["set-oneshot", ""]), &dir, Some(0));
+        assert_eq!(code, 0, "errs={errs:?}");
+
+        // Clearing oneshot when removal genuinely fails (oneshot is a directory) MUST fail non-zero!
+        fs::create_dir(dir.join("loader/oneshot")).unwrap();
+        let (_, errs, code) = run_with_context(&s(&["set-oneshot", ""]), &dir, Some(0));
+        assert_eq!(code, 1);
+        assert!(errs[0].contains("clear"), "errs={errs:?}");
+        fs::remove_dir(dir.join("loader/oneshot")).unwrap();
+
+        // Reading loader.conf fails closed on non-ENOENT error (directory instead of file)
+        // instead of silently overwriting with defaults.
+        fs::remove_file(dir.join("loader/loader.conf")).unwrap();
+        fs::create_dir(dir.join("loader/loader.conf")).unwrap();
+        let (_, errs, code) = run_with_context(&s(&["set-timeout", "5"]), &dir, Some(0));
+        assert_eq!(code, 1);
+        assert!(errs[0].contains("read"), "errs={errs:?}");
+        assert!(dir.join("loader/loader.conf").is_dir());
+        fs::remove_dir(dir.join("loader/loader.conf")).unwrap();
+
+        // No leftover temp files in loader/ after atomic updates.
+        let (_, errs, code) = run_with_context(&s(&["set-timeout", "3"]), &dir, Some(0));
+        assert_eq!(code, 0, "errs={errs:?}");
+        for entry in fs::read_dir(dir.join("loader")).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(!name.contains(".tmp."), "leftover tmp file: {name}");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

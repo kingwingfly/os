@@ -37,10 +37,16 @@ use std::os::wasi::io::AsRawFd;
 use std::path::Path;
 use zeroize::{Zeroize, Zeroizing};
 
+/// Maximum keyfile size accepted by `cryptsetup` (`--key-file`, stdin `-`, and `unlock-all`),
+/// matching Linux `cryptsetup`'s default 8 MiB keyfile ceiling (`USER2-P1-11`).
+pub const MAX_KEYFILE_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum interactive passphrase size (matching Linux `cryptsetup` default 512 bytes).
+pub const MAX_PASSPHRASE_BYTES: usize = 512;
+
 const USAGE: &str = "\
 Usage:
-  cryptsetup luksFormat DEVICE [--key-file FILE | --passphrase PASS] [OPTIONS]
-  cryptsetup open|luksOpen DEVICE NAME [--key-file FILE | --passphrase PASS] [--readonly]
+  cryptsetup luksFormat DEVICE [--key-file FILE] [OPTIONS]
+  cryptsetup open|luksOpen DEVICE NAME [--key-file FILE] [--readonly]
   cryptsetup close|luksClose NAME
   cryptsetup luksDump DEVICE [--json]
   cryptsetup status NAME [--json]
@@ -48,8 +54,8 @@ Usage:
   cryptsetup unlock-all [--crypttab FILE]
 
 Options:
-  -d, --key-file FILE              Read passphrase/key material from FILE (or '-' for stdin)
-  -p, --passphrase PASS            Supply passphrase directly
+  -d, --key-file FILE              Read passphrase/key material from FILE (or '-' for stdin; max 8 MiB)
+  -p, --passphrase PASS            [DEPRECATED/INSECURE] Supply passphrase via argv
       --label LABEL                LUKS2 volume label (max 47 UTF-8 bytes)
       --subsystem NAME             LUKS2 subsystem label (max 47 UTF-8 bytes)
       --uuid UUID                  Explicit lowercase RFC 4122 UUID
@@ -71,6 +77,9 @@ Options:
 
 pub(crate) trait CryptBackend {
     fn uid(&self) -> io::Result<u32>;
+    fn prompt_passphrase(&mut self, prompt: &str) -> Result<Zeroizing<String>, String> {
+        os_utilities::prompt_password_bounded(prompt, MAX_PASSPHRASE_BYTES)
+    }
     fn dm_create(
         &mut self,
         backing_file: &fs::File,
@@ -329,26 +338,80 @@ fn parse_byte_size(raw: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("size '{raw}' overflows u64"))
 }
 
+fn read_stream_capped<R: Read>(
+    reader: R,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    let mut buf = Zeroizing::new(Vec::new());
+    let limit = (max_bytes as u64).saturating_add(1);
+    reader
+        .take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cryptsetup: cannot read {label}: {e}"))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "cryptsetup: {label} exceeds maximum keyfile size ({max_bytes} bytes)"
+        ));
+    }
+    Ok(buf)
+}
+
+fn read_keyfile_capped(path: &str, max_bytes: usize) -> Result<Zeroizing<Vec<u8>>, String> {
+    let file = fs::File::open(path)
+        .map_err(|e| format!("cryptsetup: cannot read key file {path}: {e}"))?;
+    if let Ok(meta) = file.metadata()
+        && meta.is_file()
+        && meta.len() > max_bytes as u64
+    {
+        return Err(format!(
+            "cryptsetup: key file {path} exceeds maximum keyfile size ({max_bytes} bytes)"
+        ));
+    }
+    read_stream_capped(file, max_bytes, &format!("key file {path}"))
+}
+
 fn read_secret(
+    backend: &mut dyn CryptBackend,
+    device: &str,
+    confirm: bool,
     key_file: Option<&str>,
     passphrase: Option<&str>,
+    warnings: &mut Vec<String>,
 ) -> Result<Zeroizing<Vec<u8>>, String> {
     if let Some(kf) = key_file {
         if kf == "-" {
-            let mut buf = Zeroizing::new(Vec::new());
-            io::stdin()
-                .read_to_end(&mut buf)
-                .map_err(|e| format!("cryptsetup: cannot read passphrase from stdin: {e}"))?;
-            return Ok(buf);
+            return read_stream_capped(io::stdin(), MAX_KEYFILE_BYTES, "passphrase from stdin");
         }
-        let data =
-            fs::read(kf).map_err(|e| format!("cryptsetup: cannot read key file {kf}: {e}"))?;
-        return Ok(Zeroizing::new(data));
+        return read_keyfile_capped(kf, MAX_KEYFILE_BYTES);
     }
     if let Some(pw) = passphrase {
+        if pw.len() > MAX_KEYFILE_BYTES {
+            return Err(format!(
+                "cryptsetup: passphrase exceeds maximum size ({MAX_KEYFILE_BYTES} bytes)"
+            ));
+        }
+        warnings.push(
+            "cryptsetup: warning: --passphrase exposes secrets in argv/history; use an interactive prompt or --key-file"
+                .into(),
+        );
         return Ok(Zeroizing::new(pw.as_bytes().to_vec()));
     }
-    Err("cryptsetup: provide --key-file FILE or --passphrase PASS".into())
+    let pw = backend
+        .prompt_passphrase(&format!("Enter passphrase for {device}: "))
+        .map_err(|e| format!("cryptsetup: {e}"))?;
+    if pw.is_empty() {
+        return Err("cryptsetup: passphrase must not be empty".into());
+    }
+    if confirm {
+        let verify = backend
+            .prompt_passphrase("Verify passphrase: ")
+            .map_err(|e| format!("cryptsetup: {e}"))?;
+        if *pw != *verify {
+            return Err("cryptsetup: passphrases do not match".into());
+        }
+    }
+    Ok(Zeroizing::new(pw.as_bytes().to_vec()))
 }
 
 fn require_root(backend: &dyn CryptBackend, action: &str) -> Result<(), String> {
@@ -541,7 +604,7 @@ fn format_status_text(st: &CryptMappingStatus) -> String {
 #[derive(Default)]
 struct ParsedArgs {
     key_file: Option<String>,
-    passphrase: Option<String>,
+    passphrase: Option<Zeroizing<String>>,
     label: Option<String>,
     subsystem: Option<String>,
     uuid: Option<String>,
@@ -606,7 +669,7 @@ fn parse_cli(args: &[String]) -> Result<ParsedArgs, String> {
                 out.key_file = Some(take_val(args, &mut i, inline, flag)?);
             }
             "--passphrase" | "-p" => {
-                out.passphrase = Some(take_val(args, &mut i, inline, flag)?);
+                out.passphrase = Some(Zeroizing::new(take_val(args, &mut i, inline, flag)?));
             }
             "--label" => {
                 out.label = Some(take_val(args, &mut i, inline, flag)?);
@@ -769,8 +832,15 @@ pub(crate) fn run_with_backend(
                     2,
                 );
             };
-            let secret = match read_secret(parsed.key_file.as_deref(), parsed.passphrase.as_deref())
-            {
+            let mut warnings = Vec::new();
+            let secret = match read_secret(
+                backend,
+                device,
+                !parsed.batch_mode,
+                parsed.key_file.as_deref(),
+                parsed.passphrase.as_deref().map(String::as_str),
+                &mut warnings,
+            ) {
                 Ok(s) => s,
                 Err(e) => return (String::new(), vec![e], 2),
             };
@@ -978,7 +1048,7 @@ pub(crate) fn run_with_backend(
                     unlocked.info.key_bits,
                     unlocked.info.sector_size
                 ),
-                Vec::new(),
+                warnings,
                 0,
             )
         }
@@ -994,8 +1064,15 @@ pub(crate) fn run_with_backend(
                     2,
                 );
             };
-            let secret = match read_secret(parsed.key_file.as_deref(), parsed.passphrase.as_deref())
-            {
+            let mut warnings = Vec::new();
+            let secret = match read_secret(
+                backend,
+                device,
+                false,
+                parsed.key_file.as_deref(),
+                parsed.passphrase.as_deref().map(String::as_str),
+                &mut warnings,
+            ) {
                 Ok(s) => s,
                 Err(e) => return (String::new(), vec![e], 2),
             };
@@ -1005,7 +1082,7 @@ pub(crate) fn run_with_backend(
                         "Unlocked {} -> {} (UUID={})\n",
                         st.backing_path, st.device_path, st.uuid
                     ),
-                    Vec::new(),
+                    warnings,
                     0,
                 ),
                 Err((e, code)) => (String::new(), vec![e], code),
@@ -1240,9 +1317,8 @@ pub(crate) fn run_with_backend(
                     }
                     continue;
                 };
-                match fs::read(kf)
-                    .map(Zeroizing::new)
-                    .map_err(|e| (format!("read keyfile {kf}: {e}"), 1))
+                match read_keyfile_capped(kf, MAX_KEYFILE_BYTES)
+                    .map_err(|e| (e, 1))
                     .and_then(|sec| {
                         open_single_device(
                             backend,
@@ -1300,6 +1376,8 @@ mod tests {
         next_minor: u32,
         busy: std::collections::BTreeSet<String>,
         active: BTreeMap<String, CryptMappingStatus>,
+        prompts: std::collections::VecDeque<Result<Zeroizing<String>, String>>,
+        seen_prompts: Vec<String>,
     }
 
     impl MockCryptBackend {
@@ -1309,13 +1387,27 @@ mod tests {
                 next_minor: 0,
                 busy: Default::default(),
                 active: BTreeMap::new(),
+                prompts: Default::default(),
+                seen_prompts: Vec::new(),
             }
+        }
+
+        fn push_prompt_ok(&mut self, passphrase: &str) {
+            self.prompts
+                .push_back(Ok(Zeroizing::new(passphrase.to_string())));
         }
     }
 
     impl CryptBackend for MockCryptBackend {
         fn uid(&self) -> io::Result<u32> {
             Ok(self.uid)
+        }
+
+        fn prompt_passphrase(&mut self, prompt: &str) -> Result<Zeroizing<String>, String> {
+            self.seen_prompts.push(prompt.to_string());
+            self.prompts.pop_front().unwrap_or_else(|| {
+                Err("interactive passphrase prompt requires a terminal (use --key-file)".into())
+            })
         }
 
         fn dm_create(
@@ -1830,6 +1922,179 @@ okvol {dev_str} {key_str} luks,readonly
             run_with_backend(&s(&["unlock-all", "--crypttab", &bad_ct_str]), &mut backend);
         assert_eq!(code, 1);
         assert!(errs[0].contains("line 1"), "errs={errs:?}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cryptsetup_interactive_prompt_and_keyfile_size_cap_fail_closed() {
+        let base = std::env::temp_dir().join(format!(
+            "os-cryptsetup-prompt-cap-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let container = base.join("prompted.img");
+        let dev_str = container.to_string_lossy().into_owned();
+        let mut backend = MockCryptBackend::new(0);
+
+        // 1. Without --key-file or --passphrase and with no TTY, luksFormat fails closed before creating disk.
+        let (_, errs, code) = run_with_backend(
+            &s(&[
+                "luksFormat",
+                &dev_str,
+                "--size",
+                "2M",
+                "--pbkdf",
+                "pbkdf2",
+                "--pbkdf-force-iterations",
+                "1000",
+            ]),
+            &mut backend,
+        );
+        assert_eq!(code, 2);
+        assert!(errs[0].contains("requires a terminal"), "errs={errs:?}");
+        assert!(!container.exists());
+
+        // 2. Empty passphrase rejected.
+        backend.push_prompt_ok("");
+        let (_, errs, code) = run_with_backend(
+            &s(&[
+                "luksFormat",
+                &dev_str,
+                "--size",
+                "2M",
+                "--pbkdf",
+                "pbkdf2",
+                "--pbkdf-force-iterations",
+                "1000",
+            ]),
+            &mut backend,
+        );
+        assert_eq!(code, 2);
+        assert!(errs[0].contains("must not be empty"), "errs={errs:?}");
+        assert!(!container.exists());
+
+        // 3. Mismatched interactive verification rejected before touching disk.
+        backend.push_prompt_ok("secret-one");
+        backend.push_prompt_ok("secret-two");
+        let (_, errs, code) = run_with_backend(
+            &s(&[
+                "luksFormat",
+                &dev_str,
+                "--size",
+                "2M",
+                "--pbkdf",
+                "pbkdf2",
+                "--pbkdf-force-iterations",
+                "1000",
+            ]),
+            &mut backend,
+        );
+        assert_eq!(code, 2);
+        assert!(errs[0].contains("do not match"), "errs={errs:?}");
+        assert!(!container.exists());
+
+        // 4. Matching interactive passphrases format cleanly, and `open` prompts once without verify.
+        backend.seen_prompts.clear();
+        backend.push_prompt_ok("interactive-vault-pass");
+        backend.push_prompt_ok("interactive-vault-pass");
+        let (_, errs, code) = run_with_backend(
+            &s(&[
+                "luksFormat",
+                &dev_str,
+                "--size",
+                "2M",
+                "--pbkdf",
+                "pbkdf2",
+                "--pbkdf-force-iterations",
+                "1000",
+            ]),
+            &mut backend,
+        );
+        assert_eq!(code, 0, "errs={errs:?}");
+        assert_eq!(backend.seen_prompts.len(), 2);
+
+        backend.seen_prompts.clear();
+        backend.push_prompt_ok("interactive-vault-pass");
+        let (out, errs, code) = run_with_backend(&s(&["open", &dev_str, "prompted"]), &mut backend);
+        assert_eq!(code, 0, "errs={errs:?}");
+        assert!(out.contains("/dev/mapper/prompted"));
+        assert_eq!(backend.seen_prompts.len(), 1);
+        let (_, _, code) = run_with_backend(&s(&["close", "prompted"]), &mut backend);
+        assert_eq!(code, 0);
+
+        // 5. `--passphrase` remains backward-compatible but emits a deprecation warning on stderr.
+        let (out, warnings, code) = run_with_backend(
+            &s(&[
+                "open",
+                &dev_str,
+                "prompted",
+                "--passphrase",
+                "interactive-vault-pass",
+            ]),
+            &mut backend,
+        );
+        assert_eq!(code, 0);
+        assert!(out.contains("/dev/mapper/prompted"));
+        assert!(
+            warnings.iter().any(|w| w.contains("--passphrase")),
+            "warnings={warnings:?}"
+        );
+        let (_, _, code) = run_with_backend(&s(&["close", "prompted"]), &mut backend);
+        assert_eq!(code, 0);
+
+        // 6. Keyfile reads are capped at MAX_KEYFILE_BYTES (8 MiB) on stream, luksFormat, open, unlock-all.
+        let exact = vec![b'k'; 64];
+        assert_eq!(
+            read_stream_capped(&exact[..], 64, "test stream")
+                .unwrap()
+                .len(),
+            64
+        );
+        let too_big = vec![b'k'; 65];
+        assert!(
+            read_stream_capped(&too_big[..], 64, "test stream")
+                .unwrap_err()
+                .contains("exceeds maximum keyfile size")
+        );
+
+        let huge_key = base.join("huge.key");
+        let f = fs::File::create(&huge_key).unwrap();
+        f.set_len((MAX_KEYFILE_BYTES + 1) as u64).unwrap();
+        drop(f);
+        let huge_str = huge_key.to_string_lossy().into_owned();
+
+        let (_, errs, code) = run_with_backend(
+            &s(&[
+                "luksFormat",
+                &base.join("never.img").to_string_lossy(),
+                "--size",
+                "2M",
+                "--key-file",
+                &huge_str,
+            ]),
+            &mut backend,
+        );
+        assert_eq!(code, 2);
+        assert!(errs[0].contains("exceeds maximum keyfile size"), "errs={errs:?}");
+
+        let (_, errs, code) = run_with_backend(
+            &s(&["open", &dev_str, "prompted", "--key-file", &huge_str]),
+            &mut backend,
+        );
+        assert_eq!(code, 2);
+        assert!(errs[0].contains("exceeds maximum keyfile size"), "errs={errs:?}");
+
+        let ct = base.join("crypttab.huge");
+        fs::write(&ct, format!("prompted {dev_str} {huge_str} luks\n")).unwrap();
+        let (_, errs, code) = run_with_backend(
+            &s(&["unlock-all", "--crypttab", &ct.to_string_lossy()]),
+            &mut backend,
+        );
+        assert_eq!(code, 1);
+        assert!(errs[0].contains("exceeds maximum keyfile size"), "errs={errs:?}");
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -6,12 +6,7 @@
 //! `~/.config/os/desktop-layout.json` storage keyed by `seat_id`.
 use os_gui_proto::*;
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeMap,
-    fs,
-    io::{self, Write},
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, fs, io, path::Path};
 
 pub const LAYOUT_VERSION: u32 = 1;
 pub const LAYOUT_REL_PATH: &str = ".config/os/desktop-layout.json";
@@ -39,28 +34,21 @@ impl Default for LayoutFile {
 pub enum LayoutLoadOutcome {
     Loaded(LayoutFile),
     Missing,
-    ResetOlder(u32),
-    RefusedNewer(u32),
+    ResetOlder(u64),
+    RefusedNewer(u64),
 }
 
 /// Inspect schema version before strict deserialization (Contract v2 §2.12):
 /// - `version > LAYOUT_VERSION`: refuse to silently misread AND refuse to overwrite.
 /// - `version < LAYOUT_VERSION` or unreadable/corrupt: reset cleanly to v1.
 pub fn parse_layout_file(bytes: &[u8]) -> LayoutLoadOutcome {
-    let Ok(raw) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+    let Some(version) = crate::state_io::parse_json_schema_version(bytes) else {
         return LayoutLoadOutcome::ResetOlder(0);
     };
-    let Some(version) = raw
-        .get("version")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok())
-    else {
-        return LayoutLoadOutcome::ResetOlder(0);
-    };
-    if version > LAYOUT_VERSION {
+    if version > u64::from(LAYOUT_VERSION) {
         return LayoutLoadOutcome::RefusedNewer(version);
     }
-    if version < LAYOUT_VERSION {
+    if version < u64::from(LAYOUT_VERSION) {
         return LayoutLoadOutcome::ResetOlder(version);
     }
     match serde_json::from_slice::<LayoutFile>(bytes) {
@@ -77,77 +65,18 @@ pub fn load_layout_file(path: &Path) -> LayoutLoadOutcome {
     }
 }
 
-fn set_mode(path: &Path, mode: u16) {
-    #[cfg(target_os = "wasi")]
-    {
-        let _ = os_posix::chmod(path, u32::from(mode));
-    }
-    #[cfg(all(unix, not(target_os = "wasi")))]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(u32::from(mode)));
-    }
-    #[cfg(not(any(unix, target_os = "wasi")))]
-    {
-        let _ = (path, mode);
-    }
-}
-
-/// Atomically persist `layout` to `path` with `0700` config dir and `0600` temp file + rename.
+/// Atomically persist `layout` to `path` with `0700` config dir, `0600` temp file + rename,
+/// and lock-protected on-disk schema version recheck (Contract v2 §2.12).
 pub fn save_layout_file_atomic(path: &Path, layout: &LayoutFile) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing layout parent dir"))?;
-    fs::create_dir_all(parent)?;
-    set_mode(parent, 0o700);
-    if let Some(grandparent) = parent.parent()
-        && grandparent.file_name().and_then(|n| n.to_str()) == Some(".config")
-    {
-        set_mode(grandparent, 0o700);
-    }
     let mut bytes = serde_json::to_vec_pretty(layout)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     bytes.push(b'\n');
-
-    let tmp_seq = {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SEQ: AtomicU64 = AtomicU64::new(1);
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    };
-    let tmp_stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos() as u64);
-    let tmp_name = format!(
-        ".{}.tmp.{tmp_stamp:x}.{tmp_seq}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("desktop-layout.json"),
-    );
-    let tmp_path: PathBuf = parent.join(tmp_name);
-    let write_res = (|| -> io::Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp_path)?;
-        set_mode(&tmp_path, 0o600);
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp_path, path)?;
-        // Commit the renamed directory entry durably before returning (POSIX + os-cowfs TreeCommit).
-        if let Ok(dir) = fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
-        if let Ok(committed) = fs::File::open(path) {
-            committed.sync_all()?;
-        }
-        Ok(())
-    })();
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    write_res
+    crate::state_io::atomic_write_versioned_json(
+        path,
+        &bytes,
+        u64::from(LAYOUT_VERSION),
+        "desktop-layout.json",
+    )
 }
 
 pub fn app_label<'a>(app_id: &str, fallback: &'a str) -> &'a str {
@@ -301,7 +230,7 @@ impl DesktopShellCore {
             if let Some(win) = self
                 .windows
                 .iter()
-                .find(|w| w.app_id.as_deref() == Some(app_id))
+                .find(|w| w.role == SurfaceRole::Window && w.app_id.as_deref() == Some(app_id))
             {
                 dock.push(DockEntry {
                     app_id: app_id.into(),
@@ -454,7 +383,10 @@ impl DesktopShellCore {
                         && let Some(win) = self
                             .windows
                             .iter()
-                            .find(|w| w.app_id.as_deref() == Some(app_id.as_str()))
+                            .find(|w| {
+                                w.role == SurfaceRole::Window
+                                    && w.app_id.as_deref() == Some(app_id.as_str())
+                            })
                     {
                         reqs.push(ClientReq::ShellCommand {
                             action: ShellAction::Focus {
@@ -475,7 +407,10 @@ impl DesktopShellCore {
                     if let Some(win) = self
                         .windows
                         .iter()
-                        .find(|w| w.app_id.as_deref() == Some(app_id.as_str()))
+                        .find(|w| {
+                            w.role == SurfaceRole::Window
+                                && w.app_id.as_deref() == Some(app_id.as_str())
+                        })
                     {
                         if win.state == WindowState::Minimized {
                             reqs.push(ClientReq::ShellCommand {
@@ -537,6 +472,12 @@ impl DesktopShellCore {
             self.layout_dirty = true;
         }
     }
+
+    /// Permanently block further layout saves after observing a newer on-disk schema version.
+    pub fn block_saves(&mut self) {
+        self.save_blocked = true;
+        self.layout_dirty = false;
+    }
 }
 
 #[cfg(test)]
@@ -590,6 +531,13 @@ mod tests {
         let v2 = br#"{"version":2,"future_field":true,"displays":{}}"#;
         let outcome = parse_layout_file(v2);
         assert_eq!(outcome, LayoutLoadOutcome::RefusedNewer(2));
+        // Versions above u32::MAX must NEVER wrap or be downgraded to ResetOlder(0).
+        let huge_v: u64 = u64::from(u32::MAX) + 1;
+        let v_huge = format!(r#"{{"version":{huge_v},"displays":{{}}}}"#);
+        assert_eq!(
+            parse_layout_file(v_huge.as_bytes()),
+            LayoutLoadOutcome::RefusedNewer(huge_v)
+        );
         let mut core = DesktopShellCore::new(outcome);
         assert!(core.save_blocked());
         core.handle_event(ClientEvent::SeatLayoutInit {
@@ -599,6 +547,17 @@ mod tests {
         core.restore_pending_save();
         assert!(core.layout().displays.is_empty());
         assert!(core.take_dirty_layout().is_none());
+
+        // Mid-session upgrade on disk: save_layout_file_atomic MUST recheck and refuse overwrite!
+        let dir = std::env::temp_dir().join(format!("os-layout-recheck-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join(LAYOUT_REL_PATH);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, v_huge.as_bytes()).unwrap();
+        let err = save_layout_file_atomic(&path, &LayoutFile::default()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read_to_string(&path).unwrap(), v_huge);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
