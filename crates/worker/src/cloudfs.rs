@@ -22,7 +22,7 @@ use os_core::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::Sha256;
-use worker::{Method, Request, SqlStorage, State};
+use worker::{Env, Method, Request, SqlStorage, State};
 type Result<T> = std::result::Result<T, Errno>;
 
 pub fn schema(sql: &SqlStorage) -> worker::Result<()> {
@@ -92,7 +92,7 @@ pub(crate) fn parse_external_auth(
     }
 }
 
-pub async fn handle(req: &mut Request, state: &State) -> worker::Result<Reply> {
+pub async fn handle(req: &mut Request, state: &State, env: &Env) -> worker::Result<Reply> {
     if req.path() == "/api/fs"
         && req
             .headers()
@@ -106,7 +106,7 @@ pub async fn handle(req: &mut Request, state: &State) -> worker::Result<Reply> {
         return Ok(api::errno_reply(&Errno::EINVAL.into()));
     }
     if req.path() != "/api/fs" {
-        return crate::cloud_data::authority(req, state).await;
+        return crate::cloud_data::authority(req, state, env).await;
     }
     // Request::json passes through JS Number; parse text to keep off_t exact.
     let body = req.text().await?;
@@ -354,14 +354,14 @@ pub(super) fn caller(
         }
         cred
     } else {
-        db.credential(token, &row.ns).ok_or(Errno::EACCES)?
+        return Err(Errno::EACCES);
     };
     credential
         .check_instance(instance_id)
         .map_err(|e| e.errno)?;
     authorize(&credential)?;
     // Secondary sysroot DOs serve pure POSIX trees without the Worker's built-in /usr overlay.
-    if ext_auth.is_none() && db.meta("sysroot_id").is_none() {
+    if db.meta("sysroot_id").is_none() {
         crate::system::select(db, credential.generation.as_deref()).map_err(|e| e.errno)?;
     }
     let (fs, key) = identity(db);
@@ -385,6 +385,7 @@ impl Caller {
         bytes: u64,
     ) -> Result<crate::resources::IoRequest> {
         Ok(crate::resources::IoRequest {
+            batch_id: None,
             ns: self.credential.ns.clone(),
             token: token.into(),
             pid,
@@ -700,7 +701,7 @@ fn call_mutates(call: &Call) -> Result<bool> {
 fn dispatch(
     db: &mut Db,
     request: &wire::Request,
-    ns: &str,
+    _ns: &str,
     instance_id: Option<&str>,
     ext_auth: Option<&crate::tenancy::AuthorizedSysroot>,
     detail: &mut Option<String>,
@@ -719,8 +720,7 @@ fn dispatch(
             }
             cred
         } else {
-            db.credential(&request.credential, ns)
-                .ok_or(Errno::EACCES)?
+            return Err(Errno::EACCES);
         };
         credential
             .check_instance(instance_id)
@@ -758,7 +758,7 @@ fn dispatch(
         instance_id,
         ext_auth,
     )?;
-    if ext_auth.is_some_and(|e| e.read_only) && call_mutates(&request.call)? {
+    if ext_auth.is_none_or(|e| e.read_only) && call_mutates(&request.call)? {
         return Err(Errno::EROFS);
     }
     let who = c.credential.identity();

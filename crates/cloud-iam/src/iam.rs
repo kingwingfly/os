@@ -781,6 +781,8 @@ pub struct MatchedAllow {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MatchedDeny {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition_error: Option<String>,
     pub policy_id: String,
     pub display_name: String,
     pub resource_id: String,
@@ -1293,6 +1295,53 @@ pub fn parse_condition(src: &str) -> Result<CondExpr, String> {
     Ok(expr)
 }
 
+#[derive(PartialEq, Eq)]
+enum CondType {
+    Bool,
+    Str,
+    Int,
+}
+
+fn condition_type(expr: &CondExpr) -> Result<CondType, String> {
+    use CondExpr::*;
+    use CondType::*;
+    match expr {
+        BoolLit(_) | MatchTag(_, _) | HasTag(_) => Ok(Bool),
+        IntLit(_) => Ok(Int),
+        Attr(root, field) if root == "request" && field == "epoch" => Ok(Int),
+        StrLit(_) | GetTag(_) | Attr(_, _) => Ok(Str),
+        StrMethod { target, .. } if condition_type(target)? == Str => Ok(Bool),
+        Not(e) if condition_type(e)? == Bool => Ok(Bool),
+        And(l, r) | Or(l, r) if condition_type(l)? == Bool && condition_type(r)? == Bool => {
+            Ok(Bool)
+        }
+        Cmp { op, lhs, rhs } => {
+            let ty = condition_type(lhs)?;
+            if ty == condition_type(rhs)? && (ty != Bool || matches!(op, CmpOp::Eq | CmpOp::Ne)) {
+                Ok(Bool)
+            } else {
+                Err("incompatible comparison operands".into())
+            }
+        }
+        _ => Err("invalid operand type for condition operator".into()),
+    }
+}
+
+pub fn checked_condition(src: &str) -> Result<CondExpr, String> {
+    let ast = parse_condition(src)?;
+    if condition_type(&ast)? != CondType::Bool {
+        return Err("condition must be boolean".into());
+    }
+    Ok(ast)
+}
+
+fn condition_result(src: &str, ctx: &ConditionContext) -> Result<bool, String> {
+    match eval_node(&checked_condition(src)?, ctx) {
+        Some(EvalVal::Bool(b)) => Ok(b),
+        _ => Err("condition could not be evaluated".into()),
+    }
+}
+
 fn eval_node(expr: &CondExpr, ctx: &ConditionContext) -> Option<EvalVal> {
     match expr {
         CondExpr::BoolLit(b) => Some(EvalVal::Bool(*b)),
@@ -1386,10 +1435,7 @@ fn eval_node(expr: &CondExpr, ctx: &ConditionContext) -> Option<EvalVal> {
 
 /// Evaluate a condition expression against `ctx`. Always fails closed (`false`) on parse/type error.
 pub fn eval_condition(src: &str, ctx: &ConditionContext) -> bool {
-    let Ok(ast) = parse_condition(src) else {
-        return false;
-    };
-    matches!(eval_node(&ast, ctx), Some(EvalVal::Bool(true)))
+    condition_result(src, ctx).unwrap_or(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -1471,12 +1517,17 @@ pub fn evaluate_iam(input: &IamEvalInput<'_>) -> IamExplainResult {
             else {
                 continue;
             };
-            if let Some(ref cond) = rule.condition
-                && !eval_condition(&cond.expression, &cond_ctx)
+            let condition_error = match rule
+                .condition
+                .as_ref()
+                .map(|c| condition_result(&c.expression, &cond_ctx))
             {
-                continue;
-            }
+                Some(Ok(false)) => continue,
+                Some(Err(reason)) => Some(reason),
+                _ => None,
+            };
             matched_deny.push(MatchedDeny {
+                condition_error,
                 policy_id: policy.id.clone(),
                 display_name: policy.display_name.clone(),
                 resource_id: policy.resource_id.clone(),
@@ -2162,7 +2213,7 @@ mod tests {
 
         // Short-circuit evaluation avoids evaluating type-mismatched rhs.
         assert!(!eval_condition("false && (1 == 'bad')", &ctx));
-        assert!(eval_condition("true || (1 == 'bad')", &ctx));
+        assert!(!eval_condition("true || (1 == 'bad')", &ctx));
 
         // Tags: hasTag, getTag (`resource.tag(...)`), absent tag defaults to "" while matchTag fails.
         assert!(eval_condition("resource.hasTag('env')", &ctx));
@@ -2343,7 +2394,27 @@ mod tests {
         let blocked = eval("sr:acme:prod:app", "sysroot.roots.posix_root", &ns_deny);
         assert_eq!(blocked.effect, IamEffect::Deny);
         assert_eq!(blocked.matched_deny[0].matched_principal, sa_principal);
-        assert_eq!(blocked.matched_deny[0].matched_permission, "sysroot.roots.*");
+        assert_eq!(
+            blocked.matched_deny[0].matched_permission,
+            "sysroot.roots.*"
+        );
+        // An unevaluable persisted Deny remains effective and explains the error.
+        let mut invalid = ns_deny.clone();
+        let expression = "true || (1 == 'bad')";
+        assert!(checked_condition(expression).is_err());
+        invalid[0].rules[0].condition = Some(IamCondition {
+            title: "invalid".into(),
+            description: String::new(),
+            expression: expression.into(),
+        });
+        let result = eval("sr:acme:prod:app", "sysroot.roots.posix_root", &invalid);
+        assert_eq!(result.effect, IamEffect::Deny);
+        assert!(
+            result.matched_deny[0]
+                .condition_error
+                .as_ref()
+                .is_some_and(|e| !e.is_empty())
+        );
         // Non-matching permission on same resource still allowed.
         assert!(eval("sr:acme:prod:app", "registry.pull", &ns_deny).allowed);
 

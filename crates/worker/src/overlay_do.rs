@@ -88,6 +88,10 @@ CREATE TABLE IF NOT EXISTS overlay_endpoints (
     last_drop_notice_ms INTEGER NOT NULL DEFAULT 0,
     connected_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS overlay_pending_io (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, conn_id TEXT NOT NULL, direction INTEGER NOT NULL,
+    ns TEXT NOT NULL, cred_hash TEXT NOT NULL, bytes INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS overlay_stats (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     rx_packets INTEGER NOT NULL DEFAULT 0,
@@ -195,6 +199,73 @@ struct EndpointRow {
     rate_window_bytes: u64,
     #[serde(deserialize_with = "db::exact_u64")]
     last_drop_notice_ms: u64,
+}
+
+#[derive(Deserialize)]
+struct PendingIo {
+    seq: u64,
+    conn_id: String,
+    direction: u8,
+    ns: String,
+    cred_hash: String,
+    bytes: u64,
+}
+
+fn drain_io(
+    db: &mut Db,
+    row: &EndpointRow,
+    write: bool,
+    added: u64,
+    now_ms: u64,
+    flush: bool,
+) -> Option<PendingIo> {
+    let (counter, clock, total, last) = if write {
+        (
+            "unbilled_tx",
+            "last_charge_ms",
+            row.unbilled_tx + added,
+            row.last_charge_ms,
+        )
+    } else {
+        (
+            "unbilled_rx",
+            "last_rx_charge_ms",
+            row.unbilled_rx + added,
+            row.last_rx_charge_ms,
+        )
+    };
+    if total == 0 {
+        return None;
+    }
+    if !flush
+        && total < CHARGE_BATCH_BYTES
+        && now_ms.saturating_sub(last) < CHARGE_BATCH_INTERVAL_MS
+    {
+        db.run(
+            &format!("UPDATE overlay_endpoints SET {counter}=? WHERE conn_id=?"),
+            vec![int(total), text(&row.conn_id)],
+        );
+        return None;
+    }
+    db.run(
+        &format!("UPDATE overlay_endpoints SET {counter}=0,{clock}=? WHERE conn_id=?"),
+        vec![int(now_ms), text(&row.conn_id)],
+    );
+    db.rows("INSERT INTO overlay_pending_io(conn_id,direction,ns,cred_hash,bytes) VALUES(?,?,?,?,?) RETURNING *",
+        vec![text(&row.conn_id), int(u8::from(write)), text(&row.ns), text(&row.cred_hash), int(total)]).pop()
+}
+
+fn remove_connection(db: &mut Db, endpoint: &str, conn_id: &str) -> Option<EndpointRow> {
+    let row = load_endpoint(db, endpoint).filter(|r| r.conn_id == conn_id)?;
+    let now = now_ms();
+    for write in [true, false] {
+        drain_io(db, &row, write, 0, now, true);
+    }
+    db.run(
+        "DELETE FROM overlay_endpoints WHERE endpoint_id=? AND conn_id=?",
+        vec![text(endpoint), text(conn_id)],
+    );
+    Some(row)
 }
 
 impl EndpointRow {
@@ -515,14 +586,7 @@ impl DurableObject for OverlayRelay {
                     let eid = row.endpoint_id.clone();
                     let cid = row.conn_id.clone();
                     let deleted = tx(&self.state, move |db| {
-                        let existed =
-                            load_endpoint(db, &eid).is_some_and(|cur| cur.conn_id == cid);
-                        if existed {
-                            db.run(
-                                "DELETE FROM overlay_endpoints WHERE endpoint_id = ?1 AND conn_id = ?2",
-                                vec![text(&eid), text(&cid)],
-                            );
-                        }
+                        let existed = remove_connection(db, &eid, &cid).is_some();
                         Ok(existed)
                     })
                     .unwrap_or(false);
@@ -530,6 +594,16 @@ impl DurableObject for OverlayRelay {
                         self.broadcast_peer_left(&row.endpoint_id, &row.ip, None);
                     }
                 }
+            }
+            let pending = tx(&self.state, |db| {
+                Ok(db.rows::<PendingIo>(
+                    "SELECT * FROM overlay_pending_io ORDER BY seq LIMIT 64",
+                    vec![],
+                ))
+            })
+            .unwrap_or_default();
+            for batch in pending {
+                let _ = self.settle_batch(batch).await;
             }
             let _ = self.reschedule_alarm().await;
         }
@@ -607,7 +681,14 @@ impl OverlayRelay {
                 (Some(a), None) | (None, Some(a)) => Some(a),
                 (None, None) => None,
             };
-            Ok(next)
+            let pending = !db
+                .rows::<PendingIo>("SELECT * FROM overlay_pending_io LIMIT 1", vec![])
+                .is_empty();
+            Ok(if pending {
+                Some(next.unwrap_or(u64::MAX).min(auth::now() + 1))
+            } else {
+                next
+            })
         })
         .ok()
         .flatten();
@@ -655,34 +736,62 @@ impl OverlayRelay {
         }
     }
 
-    async fn flush_unbilled_io(&self, row: &EndpointRow) {
-        if row.unbilled_tx > 0 {
-            let _ = resources::checked_io(
-                &self.env,
-                IoRequest {
-                    ns: row.ns.clone(),
-                    token: row.cred_hash.clone(),
-                    token_is_hash: true,
-                    pid: None,
-                    write: true,
-                    bytes: row.unbilled_tx,
-                },
-            )
-            .await;
+    async fn settle_batch(&self, batch: PendingIo) -> std::result::Result<(), abi::Error> {
+        let seq = batch.seq;
+        let result = resources::checked_io(
+            &self.env,
+            IoRequest {
+                batch_id: Some(format!("{}-{}-{seq}", batch.conn_id, batch.direction)),
+                ns: batch.ns,
+                token: batch.cred_hash,
+                token_is_hash: true,
+                pid: None,
+                write: batch.direction != 0,
+                bytes: batch.bytes,
+            },
+        )
+        .await;
+        if result.is_ok()
+            || result
+                .as_ref()
+                .is_err_and(|e| matches!(e.errno, Errno::EACCES | Errno::EPERM | Errno::ESTALE))
+        {
+            tx(&self.state, move |db| {
+                db.run("DELETE FROM overlay_pending_io WHERE seq=?", vec![int(seq)]);
+                Ok(())
+            })
+            .map_err(|_| Errno::EIO)?;
+        } else {
+            let _ = self.reschedule_alarm().await;
         }
-        if row.unbilled_rx > 0 {
-            let _ = resources::checked_io(
-                &self.env,
-                IoRequest {
-                    ns: row.ns.clone(),
-                    token: row.cred_hash.clone(),
-                    token_is_hash: true,
-                    pid: None,
-                    write: false,
-                    bytes: row.unbilled_rx,
-                },
-            )
-            .await;
+        result
+    }
+
+    async fn account_io(
+        &self,
+        row: &EndpointRow,
+        write: bool,
+        added: u64,
+        flush: bool,
+    ) -> std::result::Result<(), abi::Error> {
+        let eid = row.endpoint_id.clone();
+        let cid = row.conn_id.clone();
+        let batch = tx(&self.state, move |db| {
+            let row = load_endpoint(db, &eid)
+                .filter(|r| r.conn_id == cid)
+                .ok_or_else(|| OverlayErr::new(Errno::ESTALE, "connection expired"))?;
+            Ok(drain_io(db, &row, write, added, now_ms(), flush))
+        })
+        .map_err(|e| e.errno)?;
+        if let Some(batch) = batch {
+            self.settle_batch(batch).await?;
+        }
+        Ok(())
+    }
+
+    async fn flush_unbilled_io(&self, row: &EndpointRow) {
+        for write in [true, false] {
+            let _ = self.account_io(row, write, 0, true).await;
         }
     }
 
@@ -697,13 +806,7 @@ impl OverlayRelay {
         let eid = row.endpoint_id.clone();
         let cid = row.conn_id.clone();
         let (deleted, meta) = tx(&self.state, move |db| {
-            let existed = load_endpoint(db, &eid).is_some_and(|r| r.conn_id == cid);
-            if existed {
-                db.run(
-                    "DELETE FROM overlay_endpoints WHERE endpoint_id = ?1 AND conn_id = ?2",
-                    vec![text(&eid), text(&cid)],
-                );
-            }
+            let existed = remove_connection(db, &eid, &cid).is_some();
             let m = db
                 .rows::<MetaRow>(
                     "SELECT cluster, tenant, network FROM overlay_meta WHERE singleton = 1",
@@ -744,19 +847,12 @@ impl OverlayRelay {
         let ep_id = att.endpoint_id.clone();
         let cid = att.conn_id.clone();
         let row = tx(&self.state, move |db| {
-            let r = load_endpoint(db, &ep_id).filter(|cur| cur.conn_id == cid);
-            if r.is_some() {
-                db.run(
-                    "DELETE FROM overlay_endpoints WHERE endpoint_id = ?1 AND conn_id = ?2",
-                    vec![text(&ep_id), text(&cid)],
-                );
-            }
-            Ok(r)
+            Ok(remove_connection(db, &ep_id, &cid))
         })
         .ok()
         .flatten();
         if let Some(row) = row {
-            self.flush_unbilled_io(&row).await;
+            let _ = self.reschedule_alarm().await;
             self.broadcast_peer_left(&row.endpoint_id, &row.ip, Some(&row.endpoint_id));
         }
     }
@@ -875,14 +971,7 @@ impl OverlayRelay {
                     let eid = r.endpoint_id.clone();
                     let cid = r.conn_id.clone();
                     let deleted = tx(&self.state, move |db| {
-                        let existed =
-                            load_endpoint(db, &eid).is_some_and(|cur| cur.conn_id == cid);
-                        if existed {
-                            db.run(
-                                "DELETE FROM overlay_endpoints WHERE endpoint_id = ?1 AND conn_id = ?2",
-                                vec![text(&eid), text(&cid)],
-                            );
-                        }
+                        let existed = remove_connection(db, &eid, &cid).is_some();
                         Ok(existed)
                     })
                     .unwrap_or(false);
@@ -1007,10 +1096,7 @@ impl OverlayRelay {
         }
 
         let cur_ms = now_ms();
-        let conn_id = {
-            let raw = auth::random_token();
-            raw[..raw.len().min(16)].to_string()
-        };
+        let conn_id = auth::random_token();
         let peer_info = PeerInfo {
             endpoint_id: ticket.endpoint_id.clone(),
             ip: ticket.ip.clone(),
@@ -1034,6 +1120,11 @@ impl OverlayRelay {
         };
 
         let inserted = tx(&self.state, move |db| {
+            if let Some(old) = load_endpoint(db, &ticket.endpoint_id) {
+                for write in [true, false] {
+                    drain_io(db, &old, write, 0, cur_ms, true);
+                }
+            }
             db.run(
                 "INSERT OR REPLACE INTO overlay_endpoints(
                    endpoint_id, conn_id, tenant, network, ip, prefix_len, gateway, cidr, ipv6, mtu,
@@ -1078,10 +1169,7 @@ impl OverlayRelay {
             let eid = attachment.endpoint_id.clone();
             let cid = attachment.conn_id.clone();
             let _ = tx(&self.state, move |db| {
-                db.run(
-                    "DELETE FROM overlay_endpoints WHERE endpoint_id = ?1 AND conn_id = ?2",
-                    vec![text(&eid), text(&cid)],
-                );
+                remove_connection(db, &eid, &cid);
                 Ok(())
             });
             let _ = pair.server.close(Some(1011), Some("attachment error"));
@@ -1448,88 +1536,21 @@ impl OverlayRelay {
             }
         }
 
-        // Atomic SQL increment of `unbilled_tx` + batched `Machine` DO `io.max` charging (32 KiB / 250ms).
-        let eid_inc = row.endpoint_id.clone();
-        let cid_inc = row.conn_id.clone();
-        let current_unbilled_tx = tx(&self.state, move |db| {
-            db.run(
-                "UPDATE overlay_endpoints
-                 SET unbilled_tx = unbilled_tx + ?1
-                 WHERE endpoint_id = ?2 AND conn_id = ?3",
-                vec![int(pkt_len), text(&eid_inc), text(&cid_inc)],
-            );
-            Ok(load_endpoint(db, &eid_inc).map_or(pkt_len, |r| r.unbilled_tx))
-        })
-        .unwrap_or(pkt_len);
-
-        let due_charge = current_unbilled_tx >= CHARGE_BATCH_BYTES
-            || cur_ms.saturating_sub(row.last_charge_ms) >= CHARGE_BATCH_INTERVAL_MS;
-        if due_charge && current_unbilled_tx > 0 {
-            let batch_tx = current_unbilled_tx;
-            match resources::checked_io(
-                &self.env,
-                IoRequest {
-                    ns: row.ns.clone(),
-                    token: row.cred_hash.clone(),
-                    token_is_hash: true,
-                    pid: None,
-                    write: true,
-                    bytes: batch_tx,
+        if let Err(err) = self.account_io(row, true, pkt_len, false).await {
+            self.send_rate_limited_frame(
+                ws,
+                row,
+                cur_ms,
+                &OverlayServerFrame::Error {
+                    errno: err.errno,
+                    message: "overlay write charge failed".into(),
                 },
-            )
-            .await
-            {
-                Ok(()) => {
-                    let eid = row.endpoint_id.clone();
-                    let cid = row.conn_id.clone();
-                    let _ = tx(&self.state, move |db| {
-                        db.run(
-                            "UPDATE overlay_endpoints
-                             SET unbilled_tx = MAX(0, unbilled_tx - ?1), last_charge_ms = ?2
-                             WHERE endpoint_id = ?3 AND conn_id = ?4",
-                            vec![int(batch_tx), int(cur_ms), text(&eid), text(&cid)],
-                        );
-                        Ok(())
-                    });
-                }
-                Err(err) if matches!(err.errno, Errno::EACCES | Errno::EPERM | Errno::ESTALE) => {
-                    send_server_frame(
-                        ws,
-                        &OverlayServerFrame::Error {
-                            errno: Errno::EACCES,
-                            message: "overlay credential revoked".into(),
-                        },
-                    );
-                    self.disconnect_endpoint(ws, row, "credential revoked", true)
-                        .await;
-                    return;
-                }
-                Err(err) if matches!(err.errno, Errno::EAGAIN | Errno::EDQUOT) => {
-                    // Roll back only this dropped packet's contribution; preserve remaining unbilled batch.
-                    let eid = row.endpoint_id.clone();
-                    let cid = row.conn_id.clone();
-                    let _ = tx(&self.state, move |db| {
-                        db.run(
-                            "UPDATE overlay_endpoints
-                             SET unbilled_tx = MAX(0, unbilled_tx - ?1)
-                             WHERE endpoint_id = ?2 AND conn_id = ?3",
-                            vec![int(pkt_len), text(&eid), text(&cid)],
-                        );
-                        Ok(())
-                    });
-                    self.send_rate_limited_frame(
-                        ws,
-                        row,
-                        cur_ms,
-                        &OverlayServerFrame::Error {
-                            errno: err.errno,
-                            message: "overlay io.max write quota exceeded".into(),
-                        },
-                    );
-                    return;
-                }
-                Err(_) => {}
+            );
+            if matches!(err.errno, Errno::EACCES | Errno::EPERM | Errno::ESTALE) {
+                self.disconnect_endpoint(ws, row, "credential revoked", true)
+                    .await;
             }
+            return;
         }
 
         // Route strictly within `(tenant, network)` by authoritative SQLite row + `(endpoint_id, conn_id)`
@@ -1608,78 +1629,12 @@ impl OverlayRelay {
             return;
         }
 
-        // Atomic SQL increment of `unbilled_rx` + batched `Machine` DO `io.max` read charging.
-        let deid_inc = dst_row.endpoint_id.clone();
-        let dcid_inc = dst_row.conn_id.clone();
-        let current_unbilled_rx = tx(&self.state, move |db| {
-            db.run(
-                "UPDATE overlay_endpoints
-                 SET unbilled_rx = unbilled_rx + ?1
-                 WHERE endpoint_id = ?2 AND conn_id = ?3",
-                vec![int(pkt_len), text(&deid_inc), text(&dcid_inc)],
-            );
-            Ok(load_endpoint(db, &deid_inc).map_or(pkt_len, |r| r.unbilled_rx))
-        })
-        .unwrap_or(pkt_len);
-
-        let due_rx = current_unbilled_rx >= CHARGE_BATCH_BYTES
-            || cur_ms.saturating_sub(dst_row.last_rx_charge_ms) >= CHARGE_BATCH_INTERVAL_MS;
-        if due_rx && current_unbilled_rx > 0 {
-            let batch_rx = current_unbilled_rx;
-            match resources::checked_io(
-                &self.env,
-                IoRequest {
-                    ns: dst_row.ns.clone(),
-                    token: dst_row.cred_hash.clone(),
-                    token_is_hash: true,
-                    pid: None,
-                    write: false,
-                    bytes: batch_rx,
-                },
-            )
-            .await
-            {
-                Ok(()) => {
-                    let deid = dst_row.endpoint_id.clone();
-                    let dcid = dst_row.conn_id.clone();
-                    let _ = tx(&self.state, move |db| {
-                        db.run(
-                            "UPDATE overlay_endpoints
-                             SET unbilled_rx = MAX(0, unbilled_rx - ?1), last_rx_charge_ms = ?2
-                             WHERE endpoint_id = ?3 AND conn_id = ?4",
-                            vec![int(batch_rx), int(cur_ms), text(&deid), text(&dcid)],
-                        );
-                        Ok(())
-                    });
-                }
-                Err(err) if matches!(err.errno, Errno::EACCES | Errno::EPERM | Errno::ESTALE) => {
-                    send_server_frame(
-                        &dst_ws,
-                        &OverlayServerFrame::Error {
-                            errno: Errno::EACCES,
-                            message: "overlay credential revoked".into(),
-                        },
-                    );
-                    self.disconnect_endpoint(&dst_ws, &dst_row, "credential revoked", true)
-                        .await;
-                    return;
-                }
-                Err(err) if matches!(err.errno, Errno::EAGAIN | Errno::EDQUOT) => {
-                    let deid = dst_row.endpoint_id.clone();
-                    let dcid = dst_row.conn_id.clone();
-                    let _ = tx(&self.state, move |db| {
-                        db.run(
-                            "UPDATE overlay_endpoints
-                             SET unbilled_rx = MAX(0, unbilled_rx - ?1)
-                             WHERE endpoint_id = ?2 AND conn_id = ?3",
-                            vec![int(pkt_len), text(&deid), text(&dcid)],
-                        );
-                        Ok(())
-                    });
-                    return;
-                }
-                Err(_) => {}
+        if let Err(err) = self.account_io(&dst_row, false, pkt_len, false).await {
+            if matches!(err.errno, Errno::EACCES | Errno::EPERM | Errno::ESTALE) {
+                self.disconnect_endpoint(&dst_ws, &dst_row, "credential revoked", true)
+                    .await;
             }
+            return;
         }
 
         if dst_ws.send_with_bytes(raw).is_ok() {
@@ -1713,5 +1668,38 @@ impl OverlayRelay {
             db.run(&sql, vec![]);
             Ok(())
         });
+    }
+}
+
+#[cfg(all(test, unix))]
+mod billing_tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_accounting_drains_independent_durable_batches() {
+        let schema: Vec<_> = OVERLAY_SCHEMA_SQL
+            .split(';')
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        let mut db = Db::testing(&[&schema]);
+        db.run("INSERT INTO overlay_endpoints(endpoint_id,conn_id,tenant,network,ip,prefix_len,gateway,cidr,mtu,lease_id,lease_expires_at,host_kind,ns,cred_hash,instance_id,allowed_peer_cidrs_json,max_bytes_per_sec,connected_at)
+            VALUES('ep','conn','u7','net','10.0.0.2',24,'10.0.0.1','10.0.0.0/24',1500,1,500,'browser','session.s','hash','inst','[]',0,0)",vec![]);
+        let mut drain = |write, n, flush| {
+            let row = load_endpoint(&db, "ep").unwrap();
+            drain_io(&mut db, &row, write, n, 100, flush)
+        };
+        assert!(drain(true, 10, false).is_none());
+        let tx = drain(true, 20, true).unwrap();
+        let rx = drain(false, 12, true).unwrap();
+        let tx2 = drain(true, 40, true).unwrap();
+        assert!(drain(true, 0, true).is_none());
+        assert_eq!((tx.bytes, rx.bytes, tx2.bytes), (30, 12, 40));
+        assert_eq!((tx.direction, rx.direction), (1, 0));
+        assert!(tx.seq < rx.seq && rx.seq < tx2.seq);
+        assert_eq!(
+            db.rows::<PendingIo>("SELECT * FROM overlay_pending_io", vec![])
+                .len(),
+            3
+        );
     }
 }

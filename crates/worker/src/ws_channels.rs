@@ -93,6 +93,8 @@ pub fn schema(sql: &SqlStorage) -> Result<()> {
 pub struct WsChannelPeer {
     /// Marker discriminating channel WebSockets from legacy `/api/events` `Line` attachments.
     pub ws_channel: bool,
+    auth: ChannelAuth,
+    read_only: bool,
     pub channel: String,
     pub peer_id: String,
     pub uid: u32,
@@ -140,19 +142,46 @@ struct WriterRow {
 
 struct ReqCreds {
     key: Option<String>,
+    guest_key: Option<String>,
     proc_token: Option<String>,
+    instance: Option<String>,
 }
 
 impl ReqCreds {
-    fn from_request(req: &Request) -> Self {
-        let key = auth::token_key(req);
-        let proc_token = req
-            .headers()
-            .get("X-Process-Token")
-            .ok()
-            .flatten()
-            .filter(|s| !s.is_empty());
-        Self { key, proc_token }
+    fn from_request(req: &Request) -> Result<Self> {
+        Ok(Self {
+            key: auth::token_key(req),
+            guest_key: auth::guest_key(req),
+            proc_token: req.headers().get("X-Process-Token")?,
+            instance: req.headers().get("X-OS-Instance")?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum ChannelAuth {
+    Public,
+    Session(String),
+    Service {
+        ns: String,
+        hash: String,
+        instance: String,
+    },
+}
+impl ChannelAuth {
+    fn live(&self, db: &Db, uid: u32) -> bool {
+        match self {
+            Self::Public => is_guest_id(uid),
+            Self::Session(key) => {
+                auth::signed_in(db, Some(key)) && auth::identity(db, Some(key)).id == uid
+            }
+            Self::Service { ns, hash, instance } => {
+                crate::creds::cred_ns_alive(db, ns, auth::now())
+                    && db.credential_of(hash, ns).is_some_and(|c| {
+                        c.uid == uid && crate::creds::relay_allowed(db, &c, Some(instance))
+                    })
+            }
+        }
     }
 }
 
@@ -160,39 +189,65 @@ struct Caller {
     uid: u32,
     name: String,
     guest: bool,
+    read_only: bool,
+    auth: ChannelAuth,
 }
 
-fn resolve_caller(db: &Db, creds: &ReqCreds) -> Caller {
+fn resolve_caller(db: &Db, creds: &ReqCreds) -> Option<Caller> {
     if let Some(tok) = creds.proc_token.as_deref() {
-        let cookie_ns = creds
-            .key
-            .as_deref()
-            .map(|k| format!("session.{k}"))
-            .unwrap_or_default();
-        if let Some(cred) =
-            crate::creds::resolve_service_cred(db, tok, creds.key.is_some(), &cookie_ns)
-        {
-            let name = cred
-                .sa_principal()
-                .unwrap_or_else(|| db.username(cred.uid));
-            return Caller {
-                uid: cred.uid,
-                name,
-                guest: false,
-            };
-        }
+        let cred = crate::creds::verify_relay(
+            db,
+            tok,
+            creds.instance.as_deref(),
+            creds.key.as_deref(),
+            creds.guest_key.as_deref(),
+        )?;
+        return Some(Caller {
+            uid: cred.uid,
+            name: cred.sa_principal().unwrap_or_else(|| db.username(cred.uid)),
+            guest: false,
+            read_only: cred.scope()?.sysroot_ro,
+            auth: ChannelAuth::Service {
+                instance: cred.instance_id()?,
+                ns: cred.ns,
+                hash: cred.token,
+            },
+        });
     }
     let who = auth::identity(db, creds.key.as_deref());
     let guest = is_guest_id(who.id);
-    let name = if guest {
-        "guest".to_owned()
-    } else {
-        db.username(who.id)
-    };
-    Caller {
+    Some(Caller {
         uid: who.id,
-        name,
+        name: if guest {
+            "guest".into()
+        } else {
+            db.username(who.id)
+        },
         guest,
+        read_only: guest,
+        auth: if guest {
+            ChannelAuth::Public
+        } else {
+            ChannelAuth::Session(creds.key.clone()?)
+        },
+    })
+}
+
+fn check_peer(state: &State, ws: &WebSocket, peer: &WsChannelPeer) -> bool {
+    let auth = peer.auth.clone();
+    let uid = peer.uid;
+    let live = transact(state, move |db| (auth.live(db, uid), false)).unwrap_or(false);
+    if !live {
+        let _ = ws.close(Some(1008), Some("authorization expired"));
+    }
+    live
+}
+
+pub(crate) fn expire_peers(state: &State) {
+    for ws in state.get_websockets() {
+        if let Some(peer) = WsChannelPeer::of(&ws) {
+            check_peer(state, &ws, &peer);
+        }
     }
 }
 
@@ -285,9 +340,10 @@ fn can_read(db: &Db, ch: &ChannelRow, caller: &Caller) -> bool {
 }
 
 fn can_write(db: &Db, ch: &ChannelRow, caller: &Caller) -> bool {
-    can_write_with(ch.owner_uid, caller.uid, |uid| {
-        is_db_writer(db, &ch.name, uid)
-    })
+    !caller.read_only
+        && can_write_with(ch.owner_uid, caller.uid, |uid| {
+            is_db_writer(db, &ch.name, uid)
+        })
 }
 
 fn channel_json(db: &Db, ch: &ChannelRow, caller: &Caller, peer_count: usize) -> Value {
@@ -332,7 +388,9 @@ fn broadcast_channel(state: &State, name: &str, msg: &Value, except: Option<&Web
         if except.is_some_and(|ex| ex.as_ref() == ws.as_ref()) {
             continue;
         }
-        let _ = ws.send_with_str(&encoded);
+        if WsChannelPeer::of(&ws).is_some_and(|p| check_peer(state, &ws, &p)) {
+            let _ = ws.send_with_str(&encoded);
+        }
     }
 }
 
@@ -372,7 +430,7 @@ pub async fn handle(req: &mut Request, state: &State) -> Result<Response> {
     let url = req.url()?;
     let path = url.path().to_string();
     let method = req.method();
-    let creds = ReqCreds::from_request(req);
+    let creds = ReqCreds::from_request(req)?;
     let is_upgrade = req
         .headers()
         .get("Upgrade")?
@@ -388,7 +446,9 @@ pub async fn handle(req: &mut Request, state: &State) -> Result<Response> {
         }
         let name_owned = name.to_string();
         let check = transact(state, move |db| {
-            let caller = resolve_caller(db, &creds);
+            let Some(caller) = resolve_caller(db, &creds) else {
+                return (Err(Reply::error("Invalid service credential", 403)), false);
+            };
             let Some(ch) = get_channel(db, &name_owned) else {
                 return (Err(Reply::error("Channel not found", 404)), false);
             };
@@ -405,6 +465,8 @@ pub async fn handle(req: &mut Request, state: &State) -> Result<Response> {
             let state_v: Value = serde_json::from_str(&ch.state_json).unwrap_or_else(|_| json!({}));
             let peer = WsChannelPeer {
                 ws_channel: true,
+                read_only: caller.read_only,
+                auth: caller.auth,
                 channel: ch.name.clone(),
                 peer_id: auth::random_token()[..16].to_string(),
                 uid: caller.uid,
@@ -486,8 +548,10 @@ pub async fn handle(req: &mut Request, state: &State) -> Result<Response> {
             .query_pairs()
             .find(|(k, _)| k == "kind")
             .map(|(_, v)| v.into_owned());
-        let (rows, is_guest, caller_name) = transact(state, move |db| {
-            let caller = resolve_caller(db, &creds);
+        let result = transact(state, move |db| {
+            let Some(caller) = resolve_caller(db, &creds) else {
+                return (Err(Reply::error("Invalid service credential", 403)), false);
+            };
             let rows = match kind_filter.as_deref() {
                 Some(k) if valid_kind(k) => db.rows::<ChannelRow>(
                     "SELECT name, owner_uid, owner_name, access, kind, meta_json, state_json, created_at, updated_at \
@@ -509,8 +573,12 @@ pub async fn handle(req: &mut Request, state: &State) -> Result<Response> {
                     (cname, val)
                 })
                 .collect();
-            ((visible, caller.guest, caller.name), false)
+            (Ok((visible, caller.guest, caller.name)), false)
         })?;
+        let (rows, is_guest, caller_name) = match result {
+            Ok(rows) => rows,
+            Err(r) => return r.response(),
+        };
         let list: Vec<Value> = rows
             .into_iter()
             .map(|(cname, mut val)| {
@@ -554,8 +622,10 @@ pub async fn handle(req: &mut Request, state: &State) -> Result<Response> {
         let name_for_broadcast = body.name.clone();
         let ch_name = body.name;
         let result = transact(state, move |db| {
-            let caller = resolve_caller(db, &creds);
-            if caller.guest {
+            let Some(caller) = resolve_caller(db, &creds) else {
+                return (Err(Reply::error("Invalid service credential", 403)), false);
+            };
+            if caller.guest || caller.read_only {
                 return (
                     Err(Reply::error(
                         "Sign in to open a channel; guests may only join public channels",
@@ -638,7 +708,9 @@ pub async fn handle(req: &mut Request, state: &State) -> Result<Response> {
         Method::Get => {
             let name_q = name_owned.clone();
             let res = transact(state, move |db| {
-                let caller = resolve_caller(db, &creds);
+                let Some(caller) = resolve_caller(db, &creds) else {
+                    return (Err(Reply::error("Invalid service credential", 403)), false);
+                };
                 let Some(ch) = get_channel(db, &name_q) else {
                     return (Err(Reply::error("Channel not found", 404)), false);
                 };
@@ -670,7 +742,9 @@ pub async fn handle(req: &mut Request, state: &State) -> Result<Response> {
             let has_access = body.access.is_some();
             let name_q = name_owned.clone();
             let updated = transact(state, move |db| {
-                let caller = resolve_caller(db, &creds);
+                let Some(caller) = resolve_caller(db, &creds) else {
+                    return (Err(Reply::error("Invalid service credential", 403)), false);
+                };
                 let Some(mut ch) = get_channel(db, &name_q) else {
                     return (Err(Reply::error("Channel not found", 404)), false);
                 };
@@ -678,7 +752,7 @@ pub async fn handle(req: &mut Request, state: &State) -> Result<Response> {
                 let needs_owner = body.access.is_some()
                     || body.add_writer.is_some()
                     || body.remove_writer.is_some();
-                if needs_owner && !is_owner {
+                if caller.read_only || needs_owner && !is_owner {
                     return (
                         Err(Reply::error(
                             "Only the channel owner may change access or writers",
@@ -767,11 +841,15 @@ pub async fn handle(req: &mut Request, state: &State) -> Result<Response> {
                                 && peer.uid == target_uid
                                 && !peer.is_owner
                             {
-                                peer.writable = writable;
+                                if !writable {
+                                    let _ = ws.close(Some(1008), Some("writer removed"));
+                                    continue;
+                                }
+                                peer.writable = writable && !peer.read_only;
                                 peer.save(&ws);
                                 send_json(
                                     &ws,
-                                    &json!({ "event": "access", "channel": name_owned, "writable": writable }),
+                                    &json!({ "event": "access", "channel": name_owned, "writable": peer.writable }),
                                 );
                             }
                         }
@@ -804,11 +882,13 @@ pub async fn handle(req: &mut Request, state: &State) -> Result<Response> {
         Method::Delete => {
             let name_q = name_owned.clone();
             let deleted = transact(state, move |db| {
-                let caller = resolve_caller(db, &creds);
+                let Some(caller) = resolve_caller(db, &creds) else {
+                    return (Err(Reply::error("Invalid service credential", 403)), false);
+                };
                 let Some(ch) = get_channel(db, &name_q) else {
                     return (Err(Reply::error("Channel not found", 404)), false);
                 };
-                if ch.owner_uid != caller.uid && caller.uid != 0 {
+                if caller.read_only || ch.owner_uid != caller.uid && caller.uid != 0 {
                     return (Err(Reply::error("Permission denied", 403)), false);
                 }
                 db.run("DELETE FROM ws_channel_writers WHERE channel = ?", vec![text(&name_q)]);
@@ -845,6 +925,13 @@ pub fn on_message(state: &State, ws: &WebSocket, raw: &str) {
         return;
     };
     let op = msg.get("op").and_then(Value::as_str).unwrap_or("");
+    if !check_peer(state, ws, &peer) {
+        return;
+    }
+    if peer.read_only && !(is_guest_id(peer.uid) && op == "to_owner") {
+        send_json(ws, &json!({"event":"error","error":"read-only credential"}));
+        return;
+    }
     let channel = peer.channel.clone();
 
     match op {
@@ -1023,11 +1110,15 @@ pub fn on_message(state: &State, ws: &WebSocket, raw: &str) {
                         && p.peer_id == target_peer_id
                         && !p.is_owner
                     {
-                        p.writable = grant;
+                        if !grant {
+                            let _ = sock.close(Some(1008), Some("writer removed"));
+                            continue;
+                        }
+                        p.writable = grant && !p.read_only;
                         p.save(&sock);
                         send_json(
                             &sock,
-                            &json!({ "event": "access", "channel": channel, "writable": grant }),
+                            &json!({ "event": "access", "channel": channel, "writable": p.writable }),
                         );
                     }
                 }
@@ -1064,11 +1155,15 @@ pub fn on_message(state: &State, ws: &WebSocket, raw: &str) {
                         for sock in channel_sockets(state, &channel) {
                             if let Some(mut p) = WsChannelPeer::of(&sock) {
                                 if p.uid == target_uid && !p.is_owner {
-                                    p.writable = grant;
+                                    if !grant {
+                                        let _ = sock.close(Some(1008), Some("writer removed"));
+                                        continue;
+                                    }
+                                    p.writable = grant && !p.read_only;
                                     p.save(&sock);
                                     send_json(
                                         &sock,
-                                        &json!({ "event": "access", "channel": channel, "writable": grant }),
+                                        &json!({ "event": "access", "channel": channel, "writable": p.writable }),
                                     );
                                 }
                                 if p.is_owner {
@@ -1129,6 +1224,8 @@ mod tests {
     fn mk_peer(uid: u32, is_owner: bool, writable: bool, guest: bool) -> WsChannelPeer {
         WsChannelPeer {
             ws_channel: true,
+            read_only: false,
+            auth: ChannelAuth::Public,
             channel: "room-1".into(),
             peer_id: "peer-abc".into(),
             uid,
@@ -1327,5 +1424,48 @@ mod tests {
         assert_eq!(roundtrip.channel, "room-1");
         assert_eq!(roundtrip.uid, 1001);
         assert!(roundtrip.is_owner && roundtrip.writable && !roundtrip.guest);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod credential_tests {
+    use super::*;
+    use abi::auth_v2::RemoteScope;
+
+    #[test]
+    fn explicit_tokens_never_fall_back_and_connected_credentials_expire() {
+        let mut db = Db::test_authority();
+        crate::test_sql::user(&mut db, 7, "user");
+        let mut scope = RemoteScope {
+            relay: true,
+            sysroot_ro: true,
+            ..Default::default()
+        };
+        crate::test_sql::browser(&mut db, 7, &scope);
+        let req = |token: &str, instance: &str| ReqCreds {
+            key: Some("sid".into()),
+            guest_key: None,
+            proc_token: Some(token.into()),
+            instance: Some(instance.into()),
+        };
+        for bad in [
+            req("", "inst"),
+            req("unknown", "inst"),
+            req("secret", "wrong"),
+        ] {
+            assert!(resolve_caller(&db, &bad).is_none());
+        }
+        let caller = resolve_caller(&db, &req("secret", "inst")).unwrap();
+        assert!(caller.read_only && caller.auth.live(&db, 7));
+        db.run("UPDATE credentials SET expires=0", vec![]);
+        assert!(!caller.auth.live(&db, 7));
+        scope.relay = false;
+        crate::test_sql::browser(&mut db, 7, &scope);
+        assert!(resolve_caller(&db, &req("secret", "inst")).is_none());
+        scope.relay = true;
+        crate::test_sql::browser(&mut db, 7, &scope);
+        db.run("DELETE FROM sessions", vec![]);
+        assert!(!caller.auth.live(&db, 7));
+        assert!(resolve_caller(&db, &req("secret", "inst")).is_none());
     }
 }

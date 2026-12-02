@@ -145,6 +145,15 @@ pub fn parse_valid_hostname(raw: &str) -> Result<String, NetFailure> {
     Ok(lower)
 }
 
+/// Public HTTPS fetches have no local socket allowlist.
+pub fn public_fetch_host(host: &str, port: u16) -> bool {
+    match prevalidate_connect_target(host, port) {
+        Ok(ParsedHost::Ip(ip)) => !is_denied_ip(ip),
+        Ok(ParsedHost::Domain(domain)) => domain.contains('.'),
+        Err(_) => false,
+    }
+}
+
 /// Parse a target `host` string as either a canonical IP literal or a valid DNS hostname.
 /// Strictly rejects obfuscated IPs (`2130706433`, `0177.0.0.1`, `127.1`, `0x7f000001`),
 /// zone IDs (`%`), brackets, whitespace, control characters, and URL metacharacters.

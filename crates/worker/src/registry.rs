@@ -63,6 +63,7 @@ impl LiveBearer {
         let ns = self.claims.ns.as_ref().filter(|s| !s.is_empty())?;
         let hash = self.claims.cred_hash.as_ref().filter(|s| !s.is_empty())?;
         Some(IoRequest {
+            batch_id: None,
             ns: ns.clone(),
             token: hash.clone(),
             token_is_hash: true,
@@ -260,6 +261,7 @@ async fn verify_bearer_live(
         resources::checked_io(
             env,
             IoRequest {
+                batch_id: None,
                 ns: ns.clone(),
                 token: hash.clone(),
                 token_is_hash: true,
@@ -729,6 +731,7 @@ async fn handle_token(req: &Request, url: &Url, env: &Env) -> RResult<Response> 
         resources::checked_io(
             env,
             IoRequest {
+                batch_id: None,
                 ns,
                 token: raw_token,
                 token_is_hash: false,
@@ -1341,6 +1344,7 @@ async fn stream_body_to_parts(
     let mut created_keys: Vec<String> = Vec::new();
     let mut total_added = 0u64;
     let mut next_offset = start_offset;
+    let attempt = crate::auth::random_token();
     let mut next_part = start_part_idx;
     let mut buf: Vec<u8> = Vec::new();
 
@@ -1388,7 +1392,7 @@ async fn stream_body_to_parts(
             if buf.len() == UPLOAD_PART_MAX_BYTES {
                 let flushed = std::mem::take(&mut buf);
                 let len = flushed.len() as u64;
-                let r2_key = upload_chunk_key(&live.grant.tenant, upload_id, next_part);
+                let r2_key = upload_chunk_key(&live.grant.tenant, upload_id, &attempt, next_part);
                 if let Err(e) = bucket.put(&r2_key, flushed).execute().await {
                     return Err((io_err(e), created_keys));
                 }
@@ -1406,7 +1410,7 @@ async fn stream_body_to_parts(
     }
     if !buf.is_empty() {
         let len = buf.len() as u64;
-        let r2_key = upload_chunk_key(&live.grant.tenant, upload_id, next_part);
+        let r2_key = upload_chunk_key(&live.grant.tenant, upload_id, &attempt, next_part);
         if let Err(e) = bucket.put(&r2_key, buf).execute().await {
             return Err((io_err(e), created_keys));
         }
@@ -1489,6 +1493,7 @@ async fn handle_upload_patch(
         other => other,
     })?;
     let RegistryReply::Upload {
+        revision,
         received_bytes,
         part_count,
         sha_state_b64,
@@ -1575,6 +1580,7 @@ async fn handle_upload_patch(
             repo: repo.into(),
             upload_id: uuid.into(),
             expected_received: received_bytes,
+            expected_revision: revision,
             new_sha_state_b64: sha.to_base64(),
             chunks: parts,
         },
@@ -1583,7 +1589,7 @@ async fn handle_upload_patch(
     {
         Ok(r) => r,
         Err(e) => {
-            if !created_keys.is_empty() {
+            if matches!(e, RegErr::Errno(Errno::ERANGE)) && !created_keys.is_empty() {
                 let _ = bucket.delete_multiple(created_keys).await;
             }
             return Err(match e {
@@ -1639,6 +1645,7 @@ async fn handle_upload_finalize(
         other => other,
     })?;
     let RegistryReply::Upload {
+        revision,
         received_bytes,
         part_count,
         sha_state_b64,
@@ -1716,24 +1723,11 @@ async fn handle_upload_finalize(
             "received bytes did not match Content-Range",
         ));
     }
+    let sha_state = sha.to_base64();
     let actual_hex = sha.finalize_hex();
     if actual_hex != hex {
         if !extra_keys.is_empty() {
             let _ = bucket.delete_multiple(extra_keys).await;
-        }
-        if let Ok(RegistryReply::CleanedKeys(keys)) = storage_call(
-            req,
-            env,
-            &live.grant,
-            RegistryAction::AbortUpload {
-                repo: repo.into(),
-                upload_id: uuid.into(),
-            },
-        )
-        .await
-            && !keys.is_empty()
-        {
-            let _ = bucket.delete_multiple(keys).await;
         }
         return Err(oci_err(400, "DIGEST_INVALID", "blob digest mismatch"));
     }
@@ -1747,20 +1741,23 @@ async fn handle_upload_finalize(
             upload_id: uuid.into(),
             digest: hex.into(),
             expected_received: received_bytes,
+            expected_revision: revision,
             extra_chunks: extra_parts,
+            new_sha_state_b64: sha_state,
         },
     )
     .await
     {
         Ok(r) => r,
         Err(e) => {
-            if !extra_keys.is_empty() {
+            if matches!(e, RegErr::Errno(Errno::ERANGE)) && !extra_keys.is_empty() {
                 let _ = bucket.delete_multiple(extra_keys).await;
             }
             return Err(e);
         }
     };
     let RegistryReply::FinalizePlan {
+        revision,
         already_sealed,
         etag: existing_etag,
         total_size,
@@ -1799,6 +1796,7 @@ async fn handle_upload_finalize(
         env,
         &live.grant,
         RegistryAction::CompleteFinalizeUpload {
+            revision,
             repo: repo.into(),
             upload_id: uuid.into(),
             digest: hex.into(),
@@ -2249,6 +2247,19 @@ async fn handle_referrers(
     let Some(hex) = parse_sha256_digest(digest) else {
         return Err(oci_err(400, "DIGEST_INVALID", "invalid sha256 digest"));
     };
+    let n = url
+        .query_pairs()
+        .find(|(k, _)| k == "n")
+        .map(|(_, v)| v.parse::<usize>())
+        .transpose()
+        .map_err(|_| oci_err(400, "UNSUPPORTED", "invalid n"))?
+        .unwrap_or(REGISTRY_TAGS_DEFAULT_N)
+        .clamp(1, REGISTRY_TAGS_MAX_N);
+    let last = url
+        .query_pairs()
+        .find(|(k, _)| k == "last")
+        .map(|(_, v)| v.into_owned())
+        .unwrap_or_default();
     let artifact_type_filter = url
         .query_pairs()
         .find(|(k, _)| k == "artifactType")
@@ -2260,15 +2271,20 @@ async fn handle_referrers(
         env,
         &live.grant,
         RegistryAction::ListReferrers {
+            n,
+            last,
             repo: repo.into(),
             subject_digest: hex.into(),
             artifact_type: artifact_type_filter.clone(),
         },
     )
     .await?;
-    let RegistryReply::Referrers(rows) = reply else {
+    let RegistryReply::Referrers(mut rows) = reply else {
         return Err(oci_err(500, "UNKNOWN", "unexpected referrers reply"));
     };
+    let has_more = rows.len() > n;
+    rows.truncate(n);
+    let cursor = rows.last().map(|r| r.digest.clone());
     let manifests: Vec<OciDescriptor> = rows
         .into_iter()
         .map(|r| {
@@ -2296,6 +2312,29 @@ async fn handle_referrers(
     };
     let bytes = serde_json::to_vec(&index).map_err(|_| oci_err(500, "UNKNOWN", "encode"))?;
     let headers = Headers::new();
+    if has_more && let Some(last) = cursor {
+        let mut next = url.clone();
+        let mut pairs = next.query_pairs_mut();
+        pairs
+            .clear()
+            .append_pair("n", &n.to_string())
+            .append_pair("last", &last);
+        if let Some(filter) = artifact_type_filter.as_deref() {
+            pairs.append_pair("artifactType", filter);
+        }
+        drop(pairs);
+        headers
+            .set(
+                "Link",
+                &format!(
+                    "<{}?{}>; rel=\"next\"",
+                    next.path(),
+                    next.query().unwrap_or("")
+                ),
+            )
+            .map_err(io_err)?;
+    }
+
     headers
         .set("Content-Type", OCI_IMAGE_INDEX_MEDIA_TYPE)
         .map_err(io_err)?;

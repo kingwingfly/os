@@ -37,7 +37,9 @@ impl DurableObject for Machine {
     }
 
     async fn fetch(&self, mut req: Request) -> Result<Response> {
-        self.ensure_schema()?;
+        if let Err(e) = self.ensure_schema()? {
+            return auth_error_response(&e);
+        }
         let now = auth::now();
         transact(&self.state, move |db| {
             db.expire_machine_leases(now);
@@ -72,7 +74,9 @@ impl DurableObject for Machine {
     }
 
     async fn alarm(&self) -> Result<Response> {
-        self.ensure_schema()?;
+        if let Err(e) = self.ensure_schema()? {
+            return auth_error_response(&e);
+        }
         let now = auth::now();
         transact(&self.state, move |db| {
             db.expire_machine_leases(now);
@@ -84,12 +88,55 @@ impl DurableObject for Machine {
 }
 
 impl Machine {
-    fn ensure_schema(&self) -> Result<()> {
-        if !self.ready.get() {
-            procs::create(&self.state.storage().sql())?;
-            self.ready.set(true);
+    fn ensure_schema(&self) -> Result<std::result::Result<(), Error>> {
+        if self.ready.get() {
+            return Ok(Ok(()));
         }
-        Ok(())
+        let result = transact(&self.state, |db| {
+            let result = procs::create(db);
+            let commit = result.is_ok();
+            (result, commit)
+        })?;
+        self.ready.set(result.is_ok());
+        Ok(result)
+    }
+
+    async fn sync_sa_token(&self, ns: &str, hash: &str) -> std::result::Result<(), Error> {
+        if !ns.starts_with("sa.") {
+            return Ok(());
+        }
+        let verified = self
+            .call_authority(
+                "/internal/service-auth/sa-io",
+                None,
+                None,
+                json!({"ns": ns, "token_hash": hash}),
+            )
+            .await;
+        let token = match verified {
+            Ok(v) => serde_json::from_value::<procs::ServiceTokenRow>(v).map_err(|_| Errno::EIO)?,
+            Err(e) => {
+                if e.errno == Errno::EACCES {
+                    let ns = ns.to_owned();
+                    let hash = hash.to_owned();
+                    transact(&self.state, move |db| {
+                        db.drop_service_token_hash(&ns, &hash);
+                        ((), true)
+                    })
+                    .map_err(|_| Errno::EIO)?;
+                }
+                return Err(e);
+            }
+        };
+        if token.ns != ns || token.token_hash != hash || token.expires <= auth::now() {
+            return Err(Errno::EACCES.into());
+        }
+        transact(&self.state, move |db| {
+            db.run("INSERT INTO service_tokens(token_hash,ns,instance_id,uid,gid,lineage,cgroup,scope,cloud_access,expires) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(token_hash) DO NOTHING",
+                vec![crate::db::text(&token.token_hash), crate::db::text(&token.ns), crate::db::text(&token.instance_id), crate::db::int(token.uid), crate::db::int(token.gid),
+                     crate::db::text(&token.lineage), crate::db::text(&token.cgroup), crate::db::text(&token.scope), crate::db::int(token.cloud_access), crate::db::int(token.expires)]);
+            ((), true)
+        }).map_err(|_| Errno::EIO.into())
     }
 
     async fn handle_internal_io(&self, req: &mut Request) -> Result<Response> {
@@ -99,6 +146,16 @@ impl Machine {
                 return Response::from_json(&Return::Err(Error::new(Errno::EINVAL)));
             }
         };
+        if ask.ns.starts_with("sa.") {
+            let hash = if ask.token_is_hash {
+                ask.token.clone()
+            } else {
+                auth::token_hash(&ask.token)
+            };
+            if let Err(e) = self.sync_sa_token(&ask.ns, &hash).await {
+                return Response::from_json(&Return::Err(e));
+            }
+        }
         let now_secs = auth::now();
         let now_ms = js_sys::Date::now() as u64;
         let result = transact(&self.state, move |db| {
@@ -109,6 +166,7 @@ impl Machine {
                     ask.token_is_hash,
                     ask.write,
                     ask.bytes,
+                    ask.batch_id.as_deref(),
                     now_secs,
                     now_ms,
                 )
@@ -252,6 +310,9 @@ impl Machine {
         let Ok(ask) = req.json::<ReserveAsked>().await else {
             return Response::from_json(&Return::Err(Error::new(Errno::EINVAL)));
         };
+        if let Err(e) = self.sync_sa_token(&ask.ns, &ask.token_hash).await {
+            return Response::from_json(&Return::Err(e));
+        }
         let now = auth::now();
         let res = transact(&self.state, move |db| {
             let r = db.reserve_net_ticket(
@@ -286,6 +347,27 @@ impl Machine {
         let Ok(ask) = req.json::<ConsumeAsked>().await else {
             return Response::from_json(&Return::Err(Error::new(Errno::EINVAL)));
         };
+        if ask.ns.starts_with("sa.") {
+            let ns = ask.ns.clone();
+            let ticket = ask.ticket_hash.clone();
+            let hash = transact(&self.state, move |db| {
+                (
+                    db.rows::<Value>(
+                        "SELECT token_hash FROM net_tickets WHERE ns=? AND ticket_hash=?",
+                        vec![crate::db::text(&ns), crate::db::text(&ticket)],
+                    )
+                    .pop()
+                    .and_then(|v| v["token_hash"].as_str().map(str::to_owned)),
+                    false,
+                )
+            })?;
+            let Some(hash) = hash else {
+                return Response::from_json(&Return::Err(Errno::EACCES.into()));
+            };
+            if let Err(e) = self.sync_sa_token(&ask.ns, &hash).await {
+                return Response::from_json(&Return::Err(e));
+            }
+        }
         let now = auth::now();
         let res = transact(&self.state, move |db| {
             let r = db.consume_net_ticket(&ask.ns, &ask.ticket_hash, now);
@@ -310,6 +392,9 @@ impl Machine {
         let Ok(ask) = req.json::<ChargeAsked>().await else {
             return Response::from_json(&Return::Err(Error::new(Errno::EINVAL)));
         };
+        if let Err(e) = self.sync_sa_token(&ask.ns, &ask.token_hash).await {
+            return Response::from_json(&Return::Err(e));
+        }
         let now_secs = auth::now();
         let now_ms = js_sys::Date::now() as u64;
         let res = transact(&self.state, move |db| {
@@ -473,11 +558,13 @@ impl Machine {
                 let token_hash = auth::token_hash(&raw_token);
                 let cgroup = mint.cgroup.clone().unwrap_or_else(|| "/user".into());
                 let generation = mint.generation.clone().or_else(|| release.clone());
+                let mut requested = mint.scope;
+                requested.policy_epoch = None;
                 let authority_body = json!({
                     "ns": ns,
                     "instance_id": mint.instance_id,
                     "token_hash": token_hash,
-                    "scope": mint.scope,
+                    "scope": requested,
                     "cloud_access": mint.cloud_access,
                     "umask": mint.umask & 0o777,
                     "cgroup": cgroup,
@@ -502,8 +589,10 @@ impl Machine {
                     serde_json::from_value(minted["groups"].clone()).unwrap_or_else(|_| vec![gid]);
                 let umask = minted["umask"].as_u64().unwrap_or(0o022) as u16;
                 let cloud_access = minted["cloud_access"].as_bool().unwrap_or(false);
-                let scope: auth_v2::RemoteScope =
-                    serde_json::from_value(minted["scope"].clone()).unwrap_or_default();
+                let Ok(scope) = serde_json::from_value(minted["scope"].clone()) else {
+                    return auth_error_response(&Errno::EIO.into());
+                };
+                let scope: auth_v2::RemoteScope = scope;
                 let expires = minted["expires"]
                     .as_u64()
                     .unwrap_or_else(|| now.saturating_add(abi::PROCESS_TOKEN_TTL));
@@ -597,8 +686,10 @@ impl Machine {
                     Ok(r) => r,
                     Err(err) => return auth_error_response(&err),
                 };
-                let parent_scope: auth_v2::RemoteScope =
-                    serde_json::from_str(&parent_row.scope).unwrap_or_default();
+                let Ok(parent_scope) = serde_json::from_str(&parent_row.scope) else {
+                    return auth_error_response(&Errno::EIO.into());
+                };
+                let parent_scope: auth_v2::RemoteScope = parent_scope;
                 let requested_scope = parent_scope.attenuate(&derive.scope);
                 let requested_cloud = (parent_row.cloud_access != 0)
                     && derive.cloud_access
@@ -634,8 +725,10 @@ impl Machine {
                 let groups: Vec<u32> =
                     serde_json::from_value(derived["groups"].clone()).unwrap_or_else(|_| vec![gid]);
                 let umask = derived["umask"].as_u64().unwrap_or(0o022) as u16;
-                let auth_scope: auth_v2::RemoteScope =
-                    serde_json::from_value(derived["scope"].clone()).unwrap_or_default();
+                let Ok(auth_scope) = serde_json::from_value(derived["scope"].clone()) else {
+                    return auth_error_response(&Errno::EIO.into());
+                };
+                let auth_scope: auth_v2::RemoteScope = auth_scope;
                 let auth_cloud =
                     derived["cloud_access"].as_bool().unwrap_or(false) && auth_scope.cloud_fs;
                 let expires = derived["expires"]

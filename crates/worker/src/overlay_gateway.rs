@@ -180,7 +180,7 @@ async fn verify_overlay_cred(
     env: &Env,
 ) -> std::result::Result<VerifiedOverlayCred, OverlayErr> {
     let headers = Headers::new();
-    for name in ["Cookie", "X-Process-Token", "X-OS-Instance"] {
+    for name in ["Cookie", "X-Process-Token", "X-OS-Instance", "X-OS-Tenant"] {
         if let Some(v) = header(req, name)? {
             headers.set(name, &v).map_err(io_err)?;
         }
@@ -222,6 +222,7 @@ async fn verify_overlay_cred(
     resources::checked_io(
         env,
         IoRequest {
+            batch_id: None,
             ns: verified.ns.clone(),
             token: verified.cred_hash.clone(),
             token_is_hash: true,
@@ -298,6 +299,7 @@ pub(crate) async fn revalidate_overlay_sessions(
         let alive = resources::checked_io(
             env,
             IoRequest {
+                batch_id: None,
                 ns,
                 token: cred_hash,
                 token_is_hash: true,
@@ -340,6 +342,7 @@ pub(crate) async fn cluster_overlay_rpc(
     call: ClusterCall,
 ) -> std::result::Result<ClusterReply, OverlayErr> {
     let cmd = ClusterDoRpc {
+        enrolled_cluster: Some(cluster.to_owned()),
         grant: overlay_ipam_grant(tenant, owner),
         cluster: cluster.to_string(),
         call,
@@ -456,7 +459,7 @@ fn decode_overlay_ticket(raw: &str) -> std::result::Result<DecodedTicket, Overla
     if !valid_cluster_name(&cluster)
         || !os_cluster_state::valid_tenant_name(&tenant)
         || !valid_overlay_network_name(&network)
-        || (!ns.starts_with("session.") && !ns.starts_with("node."))
+        || (!crate::creds::valid_gateway_namespace(&ns))
         || secret.len() != 64
         || !secret.bytes().all(|b| b.is_ascii_hexdigit())
     {
@@ -1459,9 +1462,7 @@ async fn handle_connect(
                     "session overlay ticket requires matching os_session cookie",
                 ));
             }
-        } else if decoded.ns.starts_with("node.")
-            && (auth::token_key(req).is_some() || auth::guest_key(req).is_some())
-        {
+        } else if auth::token_key(req).is_some() || auth::guest_key(req).is_some() {
             return Err(OverlayErr::new(
                 Errno::EACCES,
                 "node overlay ticket cannot be used with browser cookies",
@@ -1475,7 +1476,7 @@ async fn handle_connect(
         )
     } else if header(req, "X-Process-Token")?.is_some_and(|t| !t.is_empty()) {
         let verified = verify_overlay_cred(req, env).await?;
-        if !verified.ns.starts_with("node.") {
+        if verified.ns.starts_with("session.") {
             return Err(OverlayErr::new(
                 Errno::EACCES,
                 "session overlay connect requires a single-use ticket",

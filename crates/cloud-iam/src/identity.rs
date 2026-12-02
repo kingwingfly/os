@@ -39,16 +39,21 @@ pub const fn sa_posix_uid_for(seq: u64) -> u32 {
     OSLOGIN_SA_UID_BASE.saturating_add(seq as u32)
 }
 
-/// Validate an OIDC / Workload Identity issuer URL (`https://...` or `http://127.0.0.1...` / `http://localhost...` for dev/tests).
+/// Validate an HTTPS endpoint for OIDC or workload identity.
 pub fn valid_issuer_url(raw: &str) -> bool {
     let s = raw.trim();
-    if s.is_empty() || s.len() > MAX_ISSUER_LEN || s.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if s.is_empty()
+        || s.len() > MAX_ISSUER_LEN
+        || s.contains(['#', '\\'])
+        || s.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
         return false;
     }
-    s.starts_with("https://")
-        || s.starts_with("http://127.0.0.1")
-        || s.starts_with("http://localhost")
-        || s.starts_with("urn:os:")
+    s.strip_prefix("https://")
+        .and_then(|rest| rest.split('/').next())
+        .is_some_and(|authority| {
+            !authority.is_empty() && !authority.contains(['@', '#', '?', '\\'])
+        })
 }
 
 /// Validate a Workload Identity provider kind (`"k8s"`, `"cf_container"`, or `"oidc"`).
@@ -495,21 +500,35 @@ pub fn validate_jwt_claims(
     if now_sec > exp.saturating_add(JWT_CLOCK_SKEW_SECS) {
         return Err("JWT has expired".into());
     }
-    if let Some(nbf) = claims.get("nbf").and_then(Value::as_u64)
+    let numeric = |k| {
+        claims
+            .get(k)
+            .map(|v| {
+                v.as_u64()
+                    .ok_or_else(|| format!("JWT '{k}' must be an unsigned integer"))
+            })
+            .transpose()
+    };
+    if let Some(nbf) = numeric("nbf")?
         && now_sec.saturating_add(JWT_CLOCK_SKEW_SECS) < nbf
     {
         return Err("JWT is not yet valid ('nbf')".into());
     }
-    let iat = claims.get("iat").and_then(Value::as_u64);
+    let iat = numeric("iat")?;
     if let Some(issued_at) = iat
         && issued_at > now_sec.saturating_add(JWT_CLOCK_SKEW_SECS)
     {
         return Err("JWT 'iat' is in the future".into());
     }
-    if let Some(req_aud) = expected_aud.filter(|a| !a.is_empty()) {
+    if let Some(req_aud) = expected_aud {
+        if req_aud.trim().is_empty() {
+            return Err("Empty configured audience".into());
+        }
         let aud_ok = match claims.get("aud") {
             Some(Value::String(s)) => s == req_aud,
-            Some(Value::Array(arr)) => arr.iter().any(|v| v.as_str() == Some(req_aud)),
+            Some(Value::Array(arr)) => {
+                arr.iter().all(Value::is_string) && arr.iter().any(|v| v.as_str() == Some(req_aud))
+            }
             _ => false,
         };
         if !aud_ok {
@@ -796,11 +815,17 @@ mod tests {
         // Issuer URLs: HTTPS, loopback dev/test HTTP, and urn:os: accepted; plain HTTP & control/space rejected.
         assert!(valid_issuer_url("https://idp.example.com/tenant"));
         assert!(valid_issuer_url("  https://accounts.google.com  "));
-        assert!(valid_issuer_url("http://127.0.0.1:8080/oidc"));
-        assert!(valid_issuer_url("http://localhost:8787"));
-        assert!(valid_issuer_url("urn:os:workload:cluster-1"));
-        assert!(valid_issuer_url(&format!("https://{}", "a".repeat(MAX_ISSUER_LEN - 8))));
-        assert!(!valid_issuer_url(&format!("https://{}", "a".repeat(MAX_ISSUER_LEN - 7))));
+        assert!(!valid_issuer_url("http://127.0.0.1:8080/oidc"));
+        assert!(!valid_issuer_url("http://localhost:8787"));
+        assert!(!valid_issuer_url("urn:os:workload:cluster-1"));
+        assert!(valid_issuer_url(&format!(
+            "https://{}",
+            "a".repeat(MAX_ISSUER_LEN - 8)
+        )));
+        assert!(!valid_issuer_url(&format!(
+            "https://{}",
+            "a".repeat(MAX_ISSUER_LEN - 7)
+        )));
 
         for bad in [
             "",

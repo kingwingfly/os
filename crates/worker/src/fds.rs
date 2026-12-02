@@ -194,21 +194,13 @@ pub fn yours(db: &Db, sid: &str, fd: u32, caller: Option<&str>) -> Result<()> {
     }
 }
 
-/// As whom the descriptor `found` acts, for `who`, its session's account now: as its opener,
-/// with the credentials it was opened with (root if under sudo), as a descriptor keeps the
-/// access it was opened with (change request 7, owner's, 2026-11-02).
-fn acting(found: &crate::db::Fd, who: &Identity) -> Identity {
-    if let Some(cred) = found
+/// A descriptor retains its opener's identity.
+fn acting(found: &crate::db::Fd) -> Result<Identity> {
+    found
         .cred
         .as_deref()
-        .and_then(|cred| serde_json::from_str::<Identity>(cred).ok())
-    {
-        cred
-    } else if found.root {
-        Identity::root()
-    } else {
-        who.clone()
-    }
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .ok_or(Errno::EBADF.into())
 }
 
 /// The descriptor `fd` of `sid`, and the file it still reads or writes. A process's own
@@ -511,7 +503,7 @@ fn discard(db: &mut Db, sid: &str, who: &Identity, fd: u32, caller: Option<&str>
 /// close(2). A writer's file is complete once every chunk is there; if one is missing, the
 /// descriptor goes all the same, with EIO, and the file waits for a writer to go on with it. A
 /// recording is complete with what arrived.
-fn close(db: &mut Db, sid: &str, who: &Identity, fd: u32, caller: Option<&str>) -> Result<Closed> {
+fn close(db: &mut Db, sid: &str, _who: &Identity, fd: u32, caller: Option<&str>) -> Result<Closed> {
     let found = db.fd(sid, fd).ok_or(Errno::EBADF)?;
     owned(&found, caller)?;
     if found.file.is_none() {
@@ -534,7 +526,7 @@ fn close(db: &mut Db, sid: &str, who: &Identity, fd: u32, caller: Option<&str>) 
     }
     // Resolve the close result while the descriptor still pins its immutable content.
     // Releasing an unlinked file's last descriptor may collect that content immediately.
-    let closed = closing(db, &acting(&found, who), &found);
+    let closed = closing(db, &acting(&found)?, &found);
     release(db, sid, fd);
     // A new file removed while it was written goes with its last descriptor, as an unlinked
     // file does on Linux.
@@ -646,7 +638,7 @@ pub fn renew(db: &mut Db, sid: &str, now: u64) {
 fn clone(
     db: &mut Db,
     sid: &str,
-    who: &Identity,
+    _who: &Identity,
     fd: u32,
     source: u64,
     caller: Option<&str>,
@@ -670,7 +662,7 @@ fn clone(
     if !writer.writes() || reader.flags & O_ACCMODE == abi::O_WRONLY {
         return Err(Errno::EBADF.into());
     }
-    let who = &acting(&writer, who);
+    let who = &acting(&writer)?;
     // A binary of /usr is the build's content, shared as any is.
     let (content, size) = match crate::system::asset(&content) {
         Some(_) => (content.clone(), crate::system::size(&content)),
@@ -862,7 +854,7 @@ fn window(bytes: Vec<u8>, offset: u64, count: u64) -> Vec<u8> {
 pub fn by_token(
     db: &mut Db,
     sid: Option<&str>,
-    who: &Identity,
+    _who: &Identity,
     token: &str,
     caller: Option<&crate::creds::Credential>,
 ) -> Result<(File, bool)> {
@@ -885,7 +877,7 @@ pub fn by_token(
         }
         // A page's descriptor is its pages' alone, as `owned` has it: not a process's.
         None if caller.is_some() => return Err(Errno::EBADF.into()),
-        None => (acting(&found, who), os_core::permissions::READ),
+        None => (acting(&found)?, os_core::permissions::READ),
     };
     let file = found
         .file
@@ -933,7 +925,7 @@ fn most(file: &File) -> u64 {
 pub fn pwrite(
     db: &mut Db,
     sid: &str,
-    who: &Identity,
+    _who: &Identity,
     fd: u32,
     index: u64,
     length: u64,
@@ -955,7 +947,7 @@ pub fn pwrite(
         .file
         .clone()
         .ok_or_else(|| Error::because(Errno::EBADF, ELSEWHERE))?;
-    let who = &acting(&found, who);
+    let who = &acting(&found)?;
     let file = unfinished(db, &file)?;
     if file.sequential() {
         if index != file.chunk_count() || !file.size.is_multiple_of(file.chunk_size) {
@@ -996,7 +988,7 @@ pub fn pwrite(
 pub fn written(
     db: &mut Db,
     sid: &str,
-    who: &Identity,
+    _who: &Identity,
     fd: u32,
     index: u64,
     key: &str,
@@ -1015,7 +1007,7 @@ pub fn written(
     if !chunk_of(key, &file, index) || !found.writes() {
         return refused(db, Errno::EINVAL.into());
     }
-    let who = &acting(&found, who);
+    let who = &acting(&found)?;
     let file = match unfinished(db, &file) {
         Ok(file) => file,
         Err(error) => return refused(db, error),

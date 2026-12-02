@@ -347,8 +347,11 @@ fn authorize_txn_branch(grant: &ClusterGrant, ops: &[TxnOp]) -> Result<(), Clust
                 key,
                 value_b64,
                 lease_id,
-                ..
+                prev_kv,
             } => {
+                if *prev_kv {
+                    authorize_range(grant, key, &RangeEnd::Exact)?;
+                }
                 if !grant.scope.cluster_write {
                     return Err(ClusterError::because(
                         Errno::EACCES,
@@ -380,7 +383,14 @@ fn authorize_txn_branch(grant: &ClusterGrant, ops: &[TxnOp]) -> Result<(), Clust
                     ));
                 }
             }
-            TxnOp::DeleteRange { key, range_end, .. } => {
+            TxnOp::DeleteRange {
+                key,
+                range_end,
+                prev_kv,
+            } => {
+                if *prev_kv {
+                    authorize_range(grant, key, range_end)?;
+                }
                 if !grant.scope.cluster_write {
                     return Err(ClusterError::because(
                         Errno::EACCES,

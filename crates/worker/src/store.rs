@@ -91,7 +91,7 @@ impl DurableObject for OsAuthority {
         let secondary_sysroot = req
             .headers()
             .get(crate::tenancy::HDR_INTERNAL_SYSROOT)?
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty() && s != abi::sysroot::DEFAULT_SYSROOT_ID);
         self.ready(secondary_sysroot.as_deref()).await?;
         if req.path() == "/api/events" {
             return self.listen(&req);
@@ -220,6 +220,7 @@ impl DurableObject for OsAuthority {
                 ((), true)
             })?;
         }
+        crate::ws_channels::expire_peers(&self.state);
         // Uploads it let expire leave their directories.
         self.broadcast();
         db::take_alarm();
@@ -479,6 +480,7 @@ impl OsAuthority {
                         }
                         db.set_meta("schema", db::SCHEMA_VERSION);
                         db.set_meta("sysroot_id", &sr_id);
+                        db.run("DELETE FROM meta WHERE k = 'bootstrap_pending'", vec![]);
                     }
                     ((), true)
                 })?;
@@ -486,7 +488,9 @@ impl OsAuthority {
             self.ready.set(true);
             return Ok(());
         }
-        if transact(&self.state, |db| (db.is_empty(), false))? {
+        if transact(&self.state, |db| {
+            (db.meta("bootstrap_pending").is_some(), false)
+        })? {
             self.initialize().await?;
         }
         // /dev and /srv/present are there from the start, for storage made before they were too.
@@ -494,7 +498,6 @@ impl OsAuthority {
             dev::ensure(db);
             ensure_srv_and_groups(db);
             crate::sys::ensure(db);
-            crate::tenancy::ensure_bootstrap(db);
             ((), true)
         })?;
         // /usr is the build's: its binaries' sizes, as its manifest says.
@@ -544,9 +547,10 @@ impl OsAuthority {
         let salt = auth::random_token();
         let hash = auth::hash(&password, &salt, &self.env).await?;
         transact(&self.state, move |db| {
-            if !db.is_empty() {
+            if db.meta("bootstrap_pending").is_none() || !db.is_empty() {
                 return ((), false);
             }
+            crate::tenancy::ensure_bootstrap(db);
             db.set_user(
                 "root",
                 &User {
@@ -559,6 +563,7 @@ impl OsAuthority {
                     hash,
                 },
             );
+            db.run("DELETE FROM meta WHERE k = 'bootstrap_pending'", vec![]);
             // Who is signed out is guest, a real account that cannot sign in, as nobody is on
             // Linux; the accounts guests make are in its group, with homes in /guest, which
             // is shared, sticky as /tmp is.
@@ -626,14 +631,6 @@ impl Line {
         ws.deserialize_attachment::<Line>()
             .ok()
             .flatten()
-            // A line opened before lines kept more than their session.
-            .or_else(|| {
-                let session = ws.deserialize_attachment::<Option<String>>().ok()??;
-                Some(Line {
-                    session,
-                    ..Line::default()
-                })
-            })
             .unwrap_or_default()
     }
     fn keep(&self, ws: &WebSocket) {

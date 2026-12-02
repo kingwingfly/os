@@ -63,7 +63,7 @@ struct TenantUsage {
 struct MemoryState {
     cluster: String,
     current_revision: u64,
-    compacted_floor: u64,
+    compacted_floors: BTreeMap<String, u64>,
     next_lease_id: u64,
     next_event_seq: u64,
     current: BTreeMap<String, LiveEntry>,
@@ -78,7 +78,7 @@ impl MemoryState {
         Self {
             cluster,
             current_revision: 0,
-            compacted_floor: 0,
+            compacted_floors: BTreeMap::new(),
             next_lease_id: 1,
             next_event_seq: 1,
             current: BTreeMap::new(),
@@ -87,6 +87,10 @@ impl MemoryState {
             events: Vec::new(),
             usage: BTreeMap::new(),
         }
+    }
+
+    fn floor(&self, tenant: &str) -> u64 {
+        self.compacted_floors.get(tenant).copied().unwrap_or(0)
     }
 
     fn append_event(&mut self, tenant: &str, event: WatchEvent) {
@@ -203,8 +207,8 @@ impl MemoryState {
                     "requested revision is in the future",
                 ));
             }
-            if revision < self.compacted_floor {
-                return Err(ClusterError::compacted(self.compacted_floor));
+            if revision < self.floor(tenant) {
+                return Err(ClusterError::compacted(self.floor(tenant)));
             }
             for (_k, history) in self
                 .revisions
@@ -366,7 +370,7 @@ impl MemoryState {
                     cluster: self.cluster.clone(),
                     tenant: grant.tenant.clone(),
                     revision: self.current_revision,
-                    compacted_floor: self.compacted_floor,
+                    compacted_floor: self.floor(&grant.tenant),
                 })
             }
             ClusterCall::Range {
@@ -388,7 +392,7 @@ impl MemoryState {
                 )?;
                 Ok(ClusterReply::Range {
                     revision: self.current_revision,
-                    compacted_floor: self.compacted_floor,
+                    compacted_floor: self.floor(&grant.tenant),
                     kvs,
                     more,
                     count,
@@ -544,7 +548,7 @@ impl MemoryState {
                 }
                 Ok(ClusterReply::Txn {
                     revision: self.current_revision,
-                    compacted_floor: self.compacted_floor,
+                    compacted_floor: self.floor(&grant.tenant),
                     succeeded,
                     responses,
                 })
@@ -685,12 +689,15 @@ impl MemoryState {
                         "compact revision must be in 1..=current_revision",
                     ));
                 }
-                if revision < self.compacted_floor {
-                    return Err(ClusterError::compacted(self.compacted_floor));
+                if revision < self.floor(&grant.tenant) {
+                    return Err(ClusterError::compacted(self.floor(&grant.tenant)));
                 }
-                if revision > self.compacted_floor {
-                    self.compacted_floor = revision;
+                if revision > self.floor(&grant.tenant) {
+                    self.compacted_floors.insert(grant.tenant.clone(), revision);
                     self.revisions.retain(|_, history| {
+                        if history.first().is_some_and(|e| e.tenant != grant.tenant) {
+                            return true;
+                        }
                         // Keep at most the single latest live entry <= revision, plus all entries > revision.
                         let latest_at_rev = history.iter().rposition(|e| e.revision <= revision);
                         let mut kept = Vec::new();
@@ -705,11 +712,12 @@ impl MemoryState {
                         *history = kept;
                         !history.is_empty()
                     });
-                    self.events.retain(|e| e.event.revision >= revision);
+                    self.events
+                        .retain(|e| e.tenant != grant.tenant || e.event.revision >= revision);
                 }
                 Ok(ClusterReply::Compacted {
                     revision: self.current_revision,
-                    compacted_floor: self.compacted_floor,
+                    compacted_floor: self.floor(&grant.tenant),
                 })
             }
         }
@@ -735,13 +743,13 @@ impl MemoryState {
             cursor.last_seq = 0;
             return Ok(WatchBatch {
                 revision: self.current_revision,
-                compacted_floor: self.compacted_floor,
+                compacted_floor: self.floor(&grant.tenant),
                 events: Vec::new(),
                 more: false,
             });
         }
-        if cursor.next_revision < self.compacted_floor {
-            return Err(ClusterError::compacted(self.compacted_floor));
+        if cursor.next_revision < self.floor(&grant.tenant) {
+            return Err(ClusterError::compacted(self.floor(&grant.tenant)));
         }
         let eff_limit = if limit == 0 {
             CLUSTER_WATCH_CATCHUP_BATCH
@@ -789,7 +797,7 @@ impl MemoryState {
 
         Ok(WatchBatch {
             revision: self.current_revision,
-            compacted_floor: self.compacted_floor,
+            compacted_floor: self.floor(&grant.tenant),
             events,
             more,
         })
@@ -824,8 +832,8 @@ impl MemoryClusterStore {
         self.inner.lock().unwrap().current_revision
     }
 
-    pub fn compacted_floor(&self) -> u64 {
-        self.inner.lock().unwrap().compacted_floor
+    pub fn compacted_floor(&self, tenant: &str) -> u64 {
+        self.inner.lock().unwrap().floor(tenant)
     }
 }
 
@@ -857,5 +865,108 @@ impl ClusterStore for MemoryClusterStore {
             .unwrap()
             .poll_watch(grant, cursor, limit, now_secs);
         Box::pin(async move { res })
+    }
+}
+
+#[cfg(test)]
+mod isolation_tests {
+    use super::*;
+    use crate::RangeEnd;
+    use abi::auth_v2::RemoteScope;
+
+    fn grant(tenant: &str) -> ClusterGrant {
+        ClusterGrant {
+            tenant: tenant.into(),
+            scope: RemoteScope::full(),
+            owner: "principal".into(),
+            admin: true,
+        }
+    }
+    fn put(key: &str, prev_kv: bool) -> TxnOp {
+        TxnOp::Put {
+            key: key.into(),
+            value_b64: "eA==".into(),
+            lease_id: 0,
+            prev_kv,
+        }
+    }
+    fn txn(success: Vec<TxnOp>, failure: Vec<TxnOp>) -> ClusterCall {
+        ClusterCall::Txn {
+            compare: vec![],
+            success,
+            failure,
+        }
+    }
+
+    #[test]
+    fn previous_values_require_read_before_either_branch_can_execute() {
+        let mut state = MemoryState::new("default".into());
+        let mut writer = grant("u7");
+        writer.scope.cluster_read = false;
+        let key = "/t/u7/kv/a";
+        state
+            .execute_rpc(&writer, txn(vec![put(key, false)], vec![]), 1)
+            .unwrap();
+        for op in [
+            put(key, true),
+            TxnOp::DeleteRange {
+                key: "/t/u7/kv/".into(),
+                range_end: RangeEnd::Prefix,
+                prev_kv: true,
+            },
+        ] {
+            for call in [
+                txn(vec![op.clone()], vec![]),
+                txn(vec![put(key, false)], vec![op.clone()]),
+            ] {
+                assert_eq!(
+                    state.execute_rpc(&writer, call, 1).unwrap_err().errno,
+                    Errno::EACCES
+                );
+                assert_eq!(state.current_revision, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn compact_preserves_other_tenants_historical_reads_and_watch_cursor() {
+        let mut state = MemoryState::new("default".into());
+        let a = grant("org-a");
+        let b = grant("org-b");
+        let key = "/t/org-b/kv/x";
+        for (g, k) in [(&b, key), (&b, key), (&a, "/t/org-a/kv/x")] {
+            state
+                .execute_rpc(g, txn(vec![put(k, false)], vec![]), 1)
+                .unwrap();
+        }
+        state
+            .execute_rpc(&a, ClusterCall::Compact { revision: 3 }, 1)
+            .unwrap();
+        assert_eq!((state.floor(&a.tenant), state.floor(&b.tenant)), (3, 0));
+        let read = ClusterCall::Range {
+            key: key.into(),
+            range_end: RangeEnd::Exact,
+            revision: 1,
+            limit: None,
+            keys_only: false,
+            count_only: false,
+        };
+        assert!(matches!(
+            state.execute_rpc(&b, read, 1).unwrap(),
+            ClusterReply::Range {
+                count: 1,
+                compacted_floor: 0,
+                ..
+            }
+        ));
+        let mut cursor = WatchCursor::new(key, RangeEnd::Exact, 1, false);
+        assert_eq!(
+            state
+                .poll_watch(&b, &mut cursor, 10, 1)
+                .unwrap()
+                .events
+                .len(),
+            2
+        );
     }
 }

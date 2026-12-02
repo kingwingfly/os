@@ -11,6 +11,8 @@ type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct IoRequest {
+    #[serde(default)]
+    pub batch_id: Option<String>,
     pub ns: String,
     pub token: String,
     #[serde(default)]
@@ -38,6 +40,7 @@ pub async fn io(
     checked_io(
         env,
         IoRequest {
+            batch_id: None,
             ns,
             token,
             token_is_hash: false,

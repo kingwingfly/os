@@ -166,7 +166,7 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
             | "/internal/fs/read-done"
             | "/internal/fs/abandon"
     ) {
-        return crate::cloudfs::handle(req, state).await;
+        return crate::cloudfs::handle(req, state, env).await;
     }
     if req.path() == "/internal/cloud/authorize-sysroot" {
         return crate::tenancy::internal_authorize_sysroot(req, state).await;
@@ -1069,7 +1069,6 @@ pub async fn register(
         if create_home {
             db.set_node(&home, &Node::directory(uid, gid, 0o700));
         }
-        crate::tenancy::add_default_org_member(db, uid);
         let (mut body, token) = auth::issue(db, key.as_deref(), uid);
         body["home"] = json!(home);
         body["created_home"] = json!(create_home);

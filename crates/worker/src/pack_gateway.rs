@@ -83,6 +83,7 @@ async fn verify_with_volume(
     resources::checked_io(
         env,
         IoRequest {
+            batch_id: None,
             ns: grant.ns.clone(),
             token: header(req, "X-Process-Token")?.ok_or(Errno::EACCES)?,
             token_is_hash: false,
@@ -206,6 +207,7 @@ async fn paced_stream(
     len: u64,
 ) -> VResult<impl futures_util::Stream<Item = Result<Vec<u8>>> + use<>> {
     let io = IoRequest {
+        batch_id: None,
         ns: g.ns.clone(),
         token: header(req, "X-Process-Token")?.ok_or(Errno::EACCES)?,
         token_is_hash: false,
@@ -241,7 +243,29 @@ async fn route(req: &mut Request, env: &Env) -> VResult<Response> {
             buf.extend(chunk);
         }
         let rpc = w::Request::decode(&buf)?;
-        let grant = verify_with_volume(req, env, Some(&rpc.volume.0)).await?;
+        let mut grant = verify_with_volume(req, env, Some(&rpc.volume.0)).await?;
+        let destination = match &rpc.call {
+            w::Operation::Fork { request } => Some(request.new_volume.0.clone()),
+            w::Operation::AttachRw {
+                mode: cowtree::WriterMode::ForkOnBusy,
+            } => Some(crate::auth::random_token()),
+            _ => None,
+        };
+        if let Some(dest) = destination {
+            match verify_with_volume(req, env, Some(&dest)).await {
+                Ok(other)
+                    if other.tenant == grant.tenant
+                        && other.owner == grant.owner
+                        && other.scope.allows_volume(&dest, true) =>
+                {
+                    grant.fork_destination = Some(dest)
+                }
+                Err(Errno::EACCES) | Ok(_) if matches!(rpc.call, w::Operation::AttachRw { .. }) => {
+                }
+                Err(e) => return Err(e),
+                Ok(_) => return Err(Errno::EACCES),
+            }
+        }
         return storage(req, env, &grant, &rpc.volume, Action::Rpc(rpc.call)).await;
     }
     let grant = verify(req, env).await?;

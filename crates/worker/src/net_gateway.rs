@@ -143,7 +143,7 @@ async fn verify_net_cred(
     env: &Env,
 ) -> std::result::Result<VerifiedNetCred, NetFailure> {
     let headers = Headers::new();
-    for name in ["Cookie", "X-Process-Token", "X-OS-Instance"] {
+    for name in ["Cookie", "X-Process-Token", "X-OS-Instance", "X-OS-Tenant"] {
         if let Some(v) = header(req, name)? {
             headers.set(name, &v).map_err(io_fail)?;
         }
@@ -181,6 +181,7 @@ async fn verify_net_cred(
     resources::checked_io(
         env,
         IoRequest {
+            batch_id: None,
             ns: verified.ns.clone(),
             token: verified.cred_hash.clone(),
             token_is_hash: true,
@@ -308,7 +309,7 @@ fn decode_ticket(raw: &str) -> std::result::Result<(String, String), NetFailure>
             "invalid stream ticket UTF-8",
         )
     })?;
-    if !ns.starts_with("session.") && !ns.starts_with("node.") {
+    if !crate::creds::valid_gateway_namespace(&ns) {
         return Err(NetFailure::new(
             Errno::EACCES,
             NetErrorKind::PolicyDenied,
@@ -487,7 +488,7 @@ async fn handle_connect(
                     "session stream ticket requires matching browser session cookie",
                 ));
             }
-        } else if ns.starts_with("node.") {
+        } else {
             // Non-browser `node.*` tickets must never be upgraded with browser cookies.
             if auth::token_key(req).is_some() || auth::guest_key(req).is_some() {
                 return Err(NetFailure::new(

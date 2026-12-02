@@ -1550,6 +1550,7 @@ mod tests {
             "umask": 0o022,
             "generation": null,
             "cloud_access": 1,
+            "placement": json!({"kind":"browser","instance_id":"test","cgroup":"/","scope": abi::auth_v2::RemoteScope::full()}).to_string(),
             "owner": "user:1001 42 tok-hash"
         }))
         .unwrap()

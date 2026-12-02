@@ -9,6 +9,15 @@ use crate::cluster_gateway::{
 };
 use crate::db::{self, Db, int, text};
 use abi::Errno;
+use abi::contract::{Boundary, Hello, negotiate};
+use futures_util::lock::Mutex;
+use os_cluster_state::ClusterGrant;
+use os_cluster_state::authz::{
+    ResolvedRange, authorize_compact, authorize_lease_access, authorize_lease_capability,
+    authorize_lease_grant, authorize_range, authorize_txn, authorize_watch, eval_compare,
+    resolve_range, validate_grant,
+};
+use os_cluster_state::schema::{CLUSTER_SCHEMA_VERSION, SCHEMA_V2};
 use os_cluster_state::{
     CLUSTER_MAX_KEYS_PER_LEASE, CLUSTER_MAX_LEASES_PER_TENANT, CLUSTER_MAX_LIVE_BYTES_PER_TENANT,
     CLUSTER_MAX_LIVE_KEYS_PER_TENANT, CLUSTER_RANGE_DEFAULT_LIMIT, CLUSTER_RANGE_MAX_LIMIT,
@@ -18,15 +27,6 @@ use os_cluster_state::{
     WatchEvent, WatchEventType, WatchServerFrame, WatchTicketReply, decode_value_b64,
     valid_cluster_name,
 };
-use abi::contract::{Boundary, Hello, negotiate};
-use futures_util::lock::Mutex;
-use os_cluster_state::ClusterGrant;
-use os_cluster_state::authz::{
-    ResolvedRange, authorize_compact, authorize_lease_access, authorize_lease_capability,
-    authorize_lease_grant, authorize_range, authorize_txn, authorize_watch, eval_compare,
-    resolve_range, validate_grant,
-};
-use os_cluster_state::schema::{CLUSTER_SCHEMA_VERSION, SCHEMA_V1};
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -307,28 +307,36 @@ fn tx<T: 'static>(state: &State, f: impl FnOnce(&mut Db) -> CResult<T> + 'static
     .map_err(|_| ClusterError::because(Errno::EIO, "storage transaction failed"))?
 }
 
-fn read_meta(db: &Db) -> CResult<SchemaMeta> {
+fn read_meta(db: &Db, tenant: Option<&str>) -> CResult<SchemaMeta> {
     db.rows::<SchemaMeta>(
         "SELECT cluster,
                 CAST(current_revision AS TEXT) AS current_revision,
-                CAST(compacted_floor AS TEXT) AS compacted_floor,
+                CAST(COALESCE((SELECT floor FROM compaction WHERE tenant=?),0) AS TEXT) AS compacted_floor,
                 CAST(next_lease_id AS TEXT) AS next_lease_id,
                 CAST(next_event_seq AS TEXT) AS next_event_seq
          FROM schema_meta WHERE singleton = 1",
-        vec![],
+        vec![tenant.into()],
     )
     .pop()
     .ok_or_else(|| ClusterError::because(Errno::EIO, "missing schema_meta"))
 }
 
+fn tenant_floor(db: &Db, tenant: &str) -> u64 {
+    number(
+        db,
+        "SELECT CAST(floor AS TEXT) AS n FROM compaction WHERE tenant = ?",
+        vec![text(tenant)],
+    )
+    .unwrap_or(0)
+}
+
 fn save_meta(db: &mut Db, meta: &SchemaMeta) {
     db.run(
         "UPDATE schema_meta
-         SET current_revision = ?1, compacted_floor = ?2, next_lease_id = ?3, next_event_seq = ?4
+         SET current_revision = ?1, next_lease_id = ?2, next_event_seq = ?3
          WHERE singleton = 1",
         vec![
             int(meta.current_revision),
-            int(meta.compacted_floor),
             int(meta.next_lease_id),
             int(meta.next_event_seq),
         ],
@@ -777,7 +785,7 @@ fn dispatch_rpc_tx(
     now_secs: u64,
 ) -> CResult<(ClusterReply, bool, bool)> {
     validate_grant(grant)?;
-    let mut meta = read_meta(db)?;
+    let mut meta = read_meta(db, Some(&grant.tenant))?;
     let expired_events = expire_due_leases_tx(db, &mut meta, now_secs);
 
     let (reply, mutated_or_compacted, touched_alarm) = match call {
@@ -1208,28 +1216,28 @@ fn dispatch_rpc_tx(
             let advanced = revision > meta.compacted_floor;
             if advanced {
                 meta.compacted_floor = revision;
-                save_meta(db, &meta);
+                db.run("INSERT INTO compaction(tenant, floor) VALUES(?, ?) ON CONFLICT(tenant) DO UPDATE SET floor = excluded.floor", vec![text(&grant.tenant), int(revision)]);
                 // Two-step order-independent MVCC prune:
                 // 1) Remove strictly older rows first (keeping MAX(revision <= rev) invariant).
                 db.run(
                     "DELETE FROM kv_revisions
-                     WHERE revision <= ?1
+                     WHERE tenant = ?2 AND revision <= ?1
                        AND revision < (
                          SELECT MAX(r2.revision)
                          FROM kv_revisions r2
                          WHERE r2.key = kv_revisions.key AND r2.revision <= ?1
                        )",
-                    vec![int(revision)],
+                    vec![int(revision), text(&grant.tenant)],
                 );
                 // 2) Now remove any remaining tombstones <= rev without resurrecting older rows.
                 db.run(
-                    "DELETE FROM kv_revisions WHERE revision <= ?1 AND tombstone != 0",
-                    vec![int(revision)],
+                    "DELETE FROM kv_revisions WHERE tenant = ?2 AND revision <= ?1 AND tombstone != 0",
+                    vec![int(revision), text(&grant.tenant)],
                 );
                 // 3) Remove watch_events strictly older than compacted_floor.
                 db.run(
-                    "DELETE FROM watch_events WHERE revision < ?1",
-                    vec![int(revision)],
+                    "DELETE FROM watch_events WHERE tenant = ?2 AND revision < ?1",
+                    vec![int(revision), text(&grant.tenant)],
                 );
             }
             (
@@ -1257,14 +1265,15 @@ fn pull_subscription_tx(
     sub: &WatchSubRow,
     limit: u32,
 ) -> Option<WatchServerFrame> {
-    if sub.next_revision < meta.compacted_floor {
+    let floor = tenant_floor(db, &sub.tenant);
+    if sub.next_revision < floor {
         db.run(
             "DELETE FROM watch_subscriptions WHERE conn_id = ?1 AND watch_id = ?2",
             vec![text(conn_id), int(sub.watch_id)],
         );
         return Some(WatchServerFrame::Compacted {
             watch_id: sub.watch_id,
-            floor: meta.compacted_floor,
+            floor: floor,
             revision: meta.current_revision,
         });
     }
@@ -1331,7 +1340,7 @@ fn pull_subscription_tx(
         Some(WatchServerFrame::Events {
             watch_id: sub.watch_id,
             revision: meta.current_revision,
-            compacted_floor: meta.compacted_floor,
+            compacted_floor: floor,
             events,
             more,
         })
@@ -1493,7 +1502,7 @@ impl DurableObject for ClusterState {
             .map(|a| a.conn_id)
             .collect();
         let _ = tx(&self.state, move |db| {
-            let mut meta = read_meta(db)?;
+            let mut meta = read_meta(db, None)?;
             expire_due_leases_tx(db, &mut meta, now);
             db.run(
                 "DELETE FROM watch_tickets WHERE expires_at <= ?1",
@@ -1544,8 +1553,8 @@ impl ClusterState {
     ) -> std::result::Result<(), (ClusterError, bool)> {
         if self.ready.get() {
             if let Some(expected) = expected_cluster {
-                let stored =
-                    tx(&self.state, |db| Ok(read_meta(db)?.cluster)).map_err(|e| (e, false))?;
+                let stored = tx(&self.state, |db| Ok(read_meta(db, None)?.cluster))
+                    .map_err(|e| (e, false))?;
                 if stored != expected {
                     return Err((ClusterError::new(Errno::EACCES), false));
                 }
@@ -1564,14 +1573,14 @@ impl ClusterState {
                 vec![],
             );
             if tables.is_empty() {
-                for stmt in SCHEMA_V1 {
+                for stmt in SCHEMA_V2 {
                     db.run(stmt, vec![]);
                 }
                 let cname = expected_owned.as_deref().unwrap_or("default");
                 db.run(
                     "INSERT INTO schema_meta(
-                       singleton, version, cluster, current_revision, compacted_floor, next_lease_id, next_event_seq
-                     ) VALUES(1, ?1, ?2, 0, 0, 1, 1)",
+                       singleton, version, cluster, current_revision, next_lease_id, next_event_seq
+                     ) VALUES(1, ?1, ?2, 0, 1, 1)",
                     vec![int(CLUSTER_SCHEMA_VERSION), text(cname)],
                 );
                 return (Ok(()), true);
@@ -1662,6 +1671,13 @@ impl ClusterState {
                 return cluster_gateway::error_response(&ClusterError::new(Errno::EINVAL), false);
             }
         };
+        if cmd
+            .enrolled_cluster
+            .as_ref()
+            .is_some_and(|c| c != &cmd.cluster)
+        {
+            return cluster_gateway::error_response(&ClusterError::new(Errno::EACCES), false);
+        }
         if let Err(err) = self.verify_do_identity(&cmd.cluster) {
             return cluster_gateway::error_response(&err, false);
         }
@@ -1713,7 +1729,11 @@ impl ClusterState {
                 return cluster_gateway::error_response(&ClusterError::new(Errno::EINVAL), false);
             }
         };
-        if let Err(err) = self.verify_do_identity(&cmd.cluster) {
+        if let Err(err) = cmd
+            .cred
+            .check_cluster(&cmd.cluster)
+            .and_then(|()| self.verify_do_identity(&cmd.cluster))
+        {
             return cluster_gateway::error_response(&err, false);
         }
         if let Err((err, schema_mismatch)) = self.ensure_ready(Some(&cmd.cluster)) {
@@ -2048,8 +2068,9 @@ impl ClusterState {
                 att.proto = version;
                 let _ = ws.serialize_attachment(&*att);
                 let cid = att.conn_id.clone();
+                let tenant = session.tenant.clone();
                 if let Ok((meta, expired)) = tx(&self.state, move |db| {
-                    let mut meta = read_meta(db)?;
+                    let mut meta = read_meta(db, Some(&tenant))?;
                     let expired = expire_due_leases_tx(db, &mut meta, now);
                     db.run(
                         "UPDATE watch_sessions SET last_seen = ?1 WHERE conn_id = ?2",
@@ -2079,7 +2100,7 @@ impl ClusterState {
                         "UPDATE watch_sessions SET last_seen = ?1 WHERE conn_id = ?2",
                         vec![int(now), text(&cid)],
                     );
-                    Ok(read_meta(db)?.current_revision)
+                    Ok(read_meta(db, None)?.current_revision)
                 }) {
                     send_frame(ws, &WatchServerFrame::Pong { seq, revision: rev });
                 }
@@ -2163,7 +2184,7 @@ impl ClusterState {
                         let cid = att.conn_id.clone();
                         let tenant = grant.tenant.clone();
                         let frames_res = tx(&self.state, move |db| {
-                            let mut meta = read_meta(db)?;
+                            let mut meta = read_meta(db, Some(&tenant))?;
                             let expired = expire_due_leases_tx(db, &mut meta, now);
                             db.run(
                                 "UPDATE watch_sessions SET last_seen = ?1 WHERE conn_id = ?2",
@@ -2287,7 +2308,7 @@ impl ClusterState {
                         }
                         let cid = att.conn_id.clone();
                         let res = tx(&self.state, move |db| {
-                            let mut meta = read_meta(db)?;
+                            let mut meta = read_meta(db, None)?;
                             let expired = expire_due_leases_tx(db, &mut meta, now);
                             db.run(
                                 "UPDATE watch_sessions SET last_seen = ?1 WHERE conn_id = ?2",
@@ -2312,6 +2333,7 @@ impl ClusterState {
                             let eff = limit
                                 .unwrap_or(CLUSTER_WATCH_CATCHUP_BATCH)
                                 .clamp(1, CLUSTER_WATCH_CATCHUP_BATCH);
+                            meta.compacted_floor = tenant_floor(db, &sub.tenant);
                             let frame = pull_subscription_tx(db, &meta, &cid, &sub, eff).unwrap_or(
                                 WatchServerFrame::Events {
                                     watch_id,
@@ -2455,7 +2477,7 @@ impl ClusterState {
                     vec![text(cid)],
                 );
             }
-            let meta = read_meta(db)?;
+            let meta = read_meta(db, None)?;
             let mut per_conn: BTreeMap<String, Vec<WatchServerFrame>> = BTreeMap::new();
             for cid in live_conns {
                 let subs = db.rows::<WatchSubRow>(
@@ -2490,5 +2512,79 @@ impl ClusterState {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod security_tests {
+    use super::*;
+    use os_cluster_state::RangeEnd;
+
+    #[test]
+    fn sqlite_transactions_protect_previous_values_and_tenant_history() {
+        let mut db = Db::testing(&[SCHEMA_V2]);
+        db.run(
+            "INSERT INTO schema_meta(singleton,version,cluster) VALUES(1,2,'default')",
+            vec![],
+        );
+        let grant = |tenant: &str| ClusterGrant {
+            tenant: tenant.into(),
+            owner: "owner".into(),
+            admin: true,
+            scope: abi::auth_v2::RemoteScope::full(),
+        };
+        let a = grant("org-a");
+        let b = grant("org-b");
+        let key = "/t/org-b/kv/x";
+        let put = |k: &str, prev_kv| ClusterCall::Txn {
+            compare: vec![],
+            failure: vec![],
+            success: vec![TxnOp::Put {
+                key: k.into(),
+                value_b64: "eA==".into(),
+                lease_id: 0,
+                prev_kv,
+            }],
+        };
+        for (g, k) in [(&b, key), (&b, key), (&a, "/t/org-a/kv/x")] {
+            dispatch_rpc_tx(&mut db, g, put(k, false), 1).unwrap();
+        }
+        let mut writer = b.clone();
+        writer.scope.cluster_read = false;
+        assert_eq!(
+            dispatch_rpc_tx(&mut db, &writer, put(key, true), 1)
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+        dispatch_rpc_tx(&mut db, &a, ClusterCall::Compact { revision: 3 }, 1).unwrap();
+        assert_eq!(
+            (tenant_floor(&db, &a.tenant), tenant_floor(&db, &b.tenant)),
+            (3, 0)
+        );
+        let read = ClusterCall::Range {
+            key: key.into(),
+            range_end: RangeEnd::Exact,
+            revision: 1,
+            limit: None,
+            keys_only: false,
+            count_only: false,
+        };
+        assert!(matches!(
+            dispatch_rpc_tx(&mut db, &b, read, 1).unwrap().0,
+            ClusterReply::Range {
+                count: 1,
+                compacted_floor: 0,
+                ..
+            }
+        ));
+        assert_eq!(
+            number(
+                &db,
+                "SELECT CAST(COUNT(*) AS TEXT) n FROM watch_events WHERE tenant='org-b'",
+                vec![]
+            ),
+            Some(2)
+        );
     }
 }

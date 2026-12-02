@@ -12,7 +12,8 @@ async function passwordHash(password, salt) {
   const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
   return hex(await crypto.subtle.deriveBits({ name: 'PBKDF2', salt: new TextEncoder().encode(salt), iterations: 100000, hash: 'SHA-256' }, key, 256));
 }
-const equal = (a, b) => { let diff = a.length ^ b.length; for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ (b.charCodeAt(i) || 0); return diff === 0; };
+const equal = (a, b) => typeof a === 'string' && typeof b === 'string' && a.length === 64 && b.length === 64 && /^[0-9a-f]{64}$/.test(a) && /^[0-9a-f]{64}$/.test(b)
+  && crypto.subtle.timingSafeEqual(new TextEncoder().encode(a), new TextEncoder().encode(b));
 async function body(request) {
   if (request.method !== 'POST') throw bad('EINVAL');
   const reader = request.body?.getReader(); let text = '', size = 0; const decoder = new TextDecoder();
@@ -36,11 +37,11 @@ export async function mountRoute(request, env) {
     if (!token || !instance || request.method !== 'POST') return json({ errno: 'EACCES' }, 403);
     const authority = env.AUTHORITY.get(env.AUTHORITY.idFromName('filesystem'));
     const auth = await authority.fetch(new Request('https://authority/internal/relay-identity', {
-      method: 'POST', headers: { 'X-Process-Token': token, 'X-OS-Instance': instance },
+      method: 'POST', headers: { 'X-Process-Token': token, 'X-OS-Instance': instance, Cookie: request.headers.get('Cookie') ?? '' },
     }));
     const identity = auth.ok && await auth.json();
-    if (!Number.isInteger(identity?.uid)) return json({ errno: 'EACCES' }, 403);
-    headers.set('X-OS-Mount-Identity', JSON.stringify({ id: identity.uid }));
+    if (!Number.isInteger(identity?.uid) || typeof identity.read_only !== 'boolean' || identity.read_only && !['list', 'connect'].includes(action)) return json({ errno: 'EACCES' }, 403);
+    headers.set('X-OS-Mount-Identity', JSON.stringify({ id: identity.uid, read_only: identity.read_only }));
     if (account) name = 'account:' + identity.uid;
   }
   headers.delete('X-Process-Token');
@@ -60,8 +61,13 @@ export class MountRelay {
       const grant = await this.state.storage.get('export'); return json({ active: grant?.version === 3 && !grant.closed && grant.expires > Date.now() });
     }
     if (url.pathname === '/internal/configure') {
-      if (await this.state.storage.get('export')) throw bad('EEXIST');
-      const grant = await request.json(); await this.state.storage.put('export', grant); await this.state.storage.setAlarm(grant.expires);
+      const asked = await request.json();
+      const stored = await this.state.storage.get('export');
+      if (stored && (stored.id !== asked.id || stored.op !== asked.op || stored.owner.id !== asked.owner.id)) throw bad('EEXIST');
+      const grant = stored ?? asked;
+      if (grant.closed || grant.expires <= Date.now()) throw bad('ESTALE');
+      if (!stored) await this.state.storage.put('export', grant);
+      await this.state.storage.setAlarm(grant.expires);
       const ticket = await this.ticket('listen', grant.owner.id); return json({ ticket });
     }
     const identity = JSON.parse(request.headers.get('X-OS-Mount-Identity') ?? 'null');
@@ -69,23 +75,50 @@ export class MountRelay {
     if (!['listen', 'channel'].includes(action) && !Number.isSafeInteger(identity?.id)) throw bad('EACCES');
     if (action === 'publish' || action === 'list') {
       const args = await body(request), exports = await this.state.storage.get('exports-v3') ?? {};
-      for (const [key, g] of Object.entries(exports)) {
-        if (g.expires <= Date.now() || !(await (await this.relay(key).fetch('https://mount/internal/status')).json()).active) delete exports[key];
+      // Persist the intent before contacting the export DO. A later list or publish
+      // completes an interrupted configure with exactly the same operation and owner.
+      const configure = async (key, entry) => {
+        const response = await this.relay(key).fetch(new Request('https://mount/internal/configure', {
+          method: 'POST', body: JSON.stringify({ ...entry.grant, verifier: entry.verifier, op: entry.op }),
+        }));
+        if (!response.ok) throw bad((await response.json()).errno ?? 'EIO');
+        const { ticket } = await response.json();
+        exports[key] = { grant: entry.grant, op: entry.op };
+        await this.state.storage.put('exports-v3', exports);
+        return ticket;
+      };
+      for (const [key, entry] of Object.entries(exports)) {
+        if (entry.pending && entry.grant.expires > Date.now()) {
+          try { await configure(key, entry); } catch { continue; }
+        }
+        try {
+          const status = await this.relay(key).fetch('https://mount/internal/status');
+          if (status.status === 200 && (await status.json()).active === false) delete exports[key];
+        } catch { /* Keep the entry for the next authoritative status check. */ }
       }
+      await this.state.storage.put('exports-v3', exports);
       if (action === 'list') {
-        await this.state.storage.put('exports-v3', exports); return json({ uid: identity.id, exports: Object.values(exports) });
+        return json({ uid: identity.id, exports: Object.values(exports).filter(e => !e.pending).map(e => e.grant) });
       }
-      if (Object.keys(exports).length >= 32) throw bad('ENOSPC');
       if (typeof args.name !== 'string' || !args.name || args.name.length > 80 || !Number.isInteger(args.seconds) || args.seconds < 1 || args.seconds > 3600 || typeof args.write !== 'boolean' || typeof args.execute !== 'boolean' || typeof args.password !== 'string' || args.password.length > 256) throw bad('EINVAL');
       if (args.id !== undefined && !id(args.id)) throw bad('EINVAL');
+      const key = args.id ?? args.op_id ?? crypto.randomUUID();
+      if (!id(key)) throw bad('EINVAL');
+      if (exports[key]) {
+        const entry = exports[key];
+        const ticket = await configure(key, entry);
+        return json({ ...entry.grant, ticket, uid: identity.id });
+      }
+      if (Object.keys(exports).length >= 32) throw bad('ENOSPC');
       const transports = args.transports ?? ['p2p', 'relay'];
       if (!Array.isArray(transports) || transports.some(t => !['ipc', 'p2p', 'relay'].includes(t))) throw bad('EINVAL');
-      const grant = { version: 3, transports, id: args.id ?? crypto.randomUUID(), owner: identity, name: args.name, write: args.write, execute: args.execute, expires: Date.now() + args.seconds * 1000, password: !!args.password };
+      const grant = { version: 3, transports, id: key, owner: identity, name: args.name, write: args.write, execute: args.execute, expires: Date.now() + args.seconds * 1000, password: !!args.password };
       const salt = secret(), verifier = args.password ? { salt, hash: await passwordHash(args.password, salt) } : null;
-      const configured = await this.relay(grant.id).fetch(new Request('https://mount/internal/configure', { method: 'POST', body: JSON.stringify({ ...grant, verifier }) }));
-      if (!configured.ok) throw bad('EIO');
-      exports[grant.id] = grant; await this.state.storage.put('exports-v3', exports);
-      return json({ ...grant, ...(await configured.json()), uid: identity.id });
+      const entry = { grant, verifier, pending: true, op: crypto.randomUUID() };
+      exports[key] = entry;
+      await this.state.storage.put('exports-v3', exports);
+      const ticket = await configure(key, entry);
+      return json({ ...grant, ticket, uid: identity.id });
     }
     const grant = await this.state.storage.get('export');
     if (grant?.version !== 3 || grant.id !== exportId) throw bad('ESTALE');
@@ -102,7 +135,8 @@ export class MountRelay {
       if (this.sessions.size >= 16) throw bad('EBUSY');
       if (typeof args.password !== 'string' || args.password.length > 256 || typeof args.write !== 'boolean' || typeof args.execute !== 'boolean') throw bad('EINVAL');
       let password = false;
-      if (args.password) {
+      if (identity.read_only && args.write) throw bad('EACCES');
+      if (grant.password === true || args.password) {
         const minute = Math.floor(Date.now() / 60000), attempts = await this.state.storage.get('attempts') ?? { minute, total: 0, users: {} };
         if (attempts.minute !== minute) { attempts.minute = minute; attempts.total = 0; attempts.users = {}; }
         if (++attempts.total > 32 || (attempts.users[identity.id] = (attempts.users[identity.id] ?? 0) + 1) > 5) { await this.state.storage.put('attempts', attempts); throw bad('EAGAIN', 'too many password attempts; try again in a minute'); }

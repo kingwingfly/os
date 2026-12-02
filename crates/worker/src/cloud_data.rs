@@ -207,7 +207,7 @@ impl Db {
             )
             .is_empty();
         if deleted {
-            self.discard(&format!("vfs/{id}"));
+            self.discard(&self.cloud_extent_key(id));
         }
         self.clear_expiry("vfs_upload", id);
     }
@@ -301,7 +301,7 @@ fn prepare(
             )
         }
         DataOperation::Write { at, length } => {
-            if ext_auth.is_some_and(|e| e.read_only) {
+            if ext_auth.is_none_or(|e| e.read_only) {
                 return Err(Errno::EROFS);
             }
             regular(&node, &request.open, true)?;
@@ -328,7 +328,7 @@ fn prepare(
             db.run("INSERT INTO vfs_uploads(id,session,open,credential,operation,expires) VALUES(?,?,?,?,?,?)",vec![text(&id),text(&request.session.id),int(request.open.id),text(&auth::token_hash(&request.credential)),text(&json!(request.operation).to_string()),int(expires)]);
             db.set_expiry("vfs_upload", &id, expires);
             Ok(
-                json!({"id":id,"key":format!("vfs/{id}"),"io":c.io(&request.credential,request.pid,true,length)?}),
+                json!({"id":id,"key":db.cloud_extent_key(&id),"io":c.io(&request.credential,request.pid,true,length)?}),
             )
         }
     }
@@ -338,12 +338,33 @@ fn commit(
     request: &DataRequest,
     id: &str,
     instance_id: Option<&str>,
+    key: Option<&str>,
+    guest: Option<&str>,
     ext_auth: Option<&crate::tenancy::AuthorizedSysroot>,
 ) -> FsResult<Value> {
     if request.version != wire::VERSION {
         return Err(Errno::EPROTONOSUPPORT);
     }
-    if ext_auth.is_some_and(|e| e.read_only) {
+    // The default sysroot shares the Authority database. Check its current policy in
+    // the same transaction that publishes the extent.
+    let current;
+    if ext_auth.is_none_or(|e| e.read_only) {
+        return Err(Errno::EROFS);
+    }
+    let ext_auth = if db.meta("sysroot_id").is_none() {
+        current = crate::tenancy::authorize_sysroot(
+            db,
+            abi::sysroot::DEFAULT_SYSROOT_ID,
+            Some(&request.credential),
+            instance_id,
+            key,
+            guest,
+        )?;
+        Some(&current)
+    } else {
+        ext_auth
+    };
+    if ext_auth.is_none_or(|e| e.read_only) {
         return Err(Errno::EROFS);
     }
     let c = cloudfs::caller(
@@ -415,7 +436,7 @@ fn commit(
     extents.push(Extent {
         start: offset,
         length: written,
-        key: format!("vfs/{id}"),
+        key: db.cloud_extent_key(id),
         offset: 0,
         source: None,
     });
@@ -429,7 +450,7 @@ fn commit(
     }))
 }
 
-pub async fn authority(req: &mut Request, state: &State) -> Result<Reply> {
+pub async fn authority(req: &mut Request, state: &State, env: &Env) -> Result<Reply> {
     // These paths are reachable only through the binding. The outer Worker never forwards
     // public /internal requests. A caller cannot assert that an R2 upload succeeded.
     #[derive(Deserialize)]
@@ -442,15 +463,39 @@ pub async fn authority(req: &mut Request, state: &State) -> Result<Reply> {
         return Ok(api::errno_reply(&Errno::EINVAL.into()));
     };
     let path = req.path();
+    let key = auth::token_key(req);
+    let guest = auth::guest_key(req);
     let instance_id = req
         .headers()
         .get("X-OS-Instance")?
         .filter(|s| !s.is_empty());
-    let ext_auth = cloudfs::parse_external_auth(req)?;
+    let mut ext_auth = cloudfs::parse_external_auth(req)?;
     crate::db::transact(state, |db| {
         db.sweep_cloud();
         ((), true)
     })?;
+    if path == "/internal/fs/commit" {
+        let Some(prior) = ext_auth.as_ref() else {
+            return Ok(api::errno_reply(&Errno::EACCES.into()));
+        };
+        if prior.sysroot_id != abi::sysroot::DEFAULT_SYSROOT_ID {
+            match crate::authorize_sysroot_edge(
+                env,
+                req,
+                &prior.sysroot_id,
+                Some(&asked.request.credential),
+            )
+            .await?
+            {
+                Ok((fresh, _))
+                    if fresh.sysroot_id == prior.sysroot_id && fresh.do_name == prior.do_name =>
+                {
+                    ext_auth = Some(fresh)
+                }
+                _ => return Ok(api::errno_reply(&Errno::EACCES.into())),
+            }
+        }
+    }
     api::run(state, move |db| {
         cloudfs::reply(match path.as_str() {
             "/internal/fs/data" => {
@@ -461,6 +506,8 @@ pub async fn authority(req: &mut Request, state: &State) -> Result<Reply> {
                 &asked.request,
                 asked.id.as_deref().unwrap_or(""),
                 instance_id.as_deref(),
+                key.as_deref(),
+                guest.as_deref(),
                 ext_auth.as_ref(),
             ),
             "/internal/fs/abandon" => {
@@ -468,7 +515,7 @@ pub async fn authority(req: &mut Request, state: &State) -> Result<Reply> {
                 if db
                     .rows::<Value>(
                         "SELECT file FROM vfs_extents WHERE key = ? LIMIT 1",
-                        vec![text(&format!("vfs/{id}"))],
+                        vec![text(&db.cloud_extent_key(id))],
                     )
                     .is_empty()
                 {
@@ -485,22 +532,36 @@ pub async fn authority(req: &mut Request, state: &State) -> Result<Reply> {
         })
     })
 }
+fn extent_key(sysroot: &str, upload: &str) -> String {
+    format!("vfs/{sysroot}/{upload}")
+}
+
+impl Db {
+    fn cloud_extent_key(&self, upload: &str) -> String {
+        extent_key(
+            self.meta("sysroot_id")
+                .as_deref()
+                .unwrap_or(abi::sysroot::DEFAULT_SYSROOT_ID),
+            upload,
+        )
+    }
+}
+
 #[derive(Clone)]
 struct SysrootTarget {
-    do_name: String,
-    sysroot_id: Option<String>,
-    caller_json: Option<String>,
-    read_only: bool,
+    auth: crate::tenancy::AuthorizedSysroot,
+    caller_json: String,
 }
-impl SysrootTarget {
-    fn default_fs() -> Self {
-        Self {
-            do_name: "filesystem".into(),
-            sysroot_id: None,
-            caller_json: None,
-            read_only: false,
-        }
-    }
+async fn authorize_target(
+    env: &Env,
+    req: &Request,
+    credential: &str,
+) -> Result<std::result::Result<SysrootTarget, Response>> {
+    Ok(
+        crate::authorize_sysroot_edge(env, req, &crate::requested_sysroot(req)?, Some(credential))
+            .await?
+            .map(|(auth, caller_json)| SysrootTarget { auth, caller_json }),
+    )
 }
 async fn ask(
     env: &Env,
@@ -509,21 +570,20 @@ async fn ask(
     request: &DataRequest,
     id: Option<&str>,
     instance_id: Option<&str>,
+    cookie: Option<&str>,
 ) -> Result<Response> {
     let headers = Headers::new();
     if let Some(instance) = instance_id {
         headers.set("X-OS-Instance", instance)?;
     }
-    if let Some(sr_id) = target.sysroot_id.as_deref() {
-        headers.set(crate::tenancy::HDR_INTERNAL_SYSROOT, sr_id)?;
+    if let Some(cookie) = cookie {
+        headers.set("Cookie", cookie)?;
     }
-    if let Some(caller_json) = target.caller_json.as_deref() {
-        headers.set(crate::tenancy::HDR_INTERNAL_CALLER, caller_json)?;
-        headers.set(
-            crate::tenancy::HDR_INTERNAL_RO,
-            if target.read_only { "1" } else { "0" },
-        )?;
-    }
+    headers.set(
+        crate::tenancy::HDR_INTERNAL_SYSROOT,
+        &target.auth.sysroot_id,
+    )?;
+    headers.set(crate::tenancy::HDR_INTERNAL_CALLER, &target.caller_json)?;
     let mut init = RequestInit::new();
     init.with_method(Method::Post)
         .with_headers(headers)
@@ -531,7 +591,7 @@ async fn ask(
             &json!({"request":request,"id":id}).to_string(),
         )));
     env.durable_object("AUTHORITY")?
-        .id_from_name(&target.do_name)?
+        .id_from_name(&target.auth.do_name)?
         .get_stub()?
         .fetch_with_request(Request::new_with_init(
             &format!("https://authority{path}"),
@@ -547,6 +607,7 @@ pub async fn gateway(req: Request, env: &Env) -> Result<Response> {
         .headers()
         .get("X-OS-Instance")?
         .filter(|s| !s.is_empty());
+    let cookie = req.headers().get("Cookie")?;
     let Ok(body) = serde_json::from_str::<Value>(&header) else {
         return api::errno_reply(&Errno::EINVAL.into()).response();
     };
@@ -556,22 +617,9 @@ pub async fn gateway(req: Request, env: &Env) -> Result<Response> {
     let Ok(request) = serde_json::from_value::<DataRequest>(body) else {
         return api::errno_reply(&Errno::EINVAL.into()).response();
     };
-    let sysroot_hdr = req
-        .headers()
-        .get("X-OS-Sysroot")?
-        .filter(|s| !s.is_empty() && s != abi::sysroot::DEFAULT_SYSROOT_ID);
-    let target = if let Some(sr_id) = sysroot_hdr {
-        match crate::authorize_sysroot_edge(env, &req, &sr_id, Some(&request.credential)).await? {
-            Ok((auth, raw_json)) => SysrootTarget {
-                do_name: auth.do_name,
-                sysroot_id: Some(auth.sysroot_id),
-                caller_json: Some(raw_json),
-                read_only: auth.read_only,
-            },
-            Err(resp) => return Ok(resp),
-        }
-    } else {
-        SysrootTarget::default_fs()
+    let target = match authorize_target(env, &req, &request.credential).await? {
+        Ok(t) => t,
+        Err(resp) => return Ok(resp),
     };
     let mut response = ask(
         env,
@@ -580,6 +628,7 @@ pub async fn gateway(req: Request, env: &Env) -> Result<Response> {
         &request,
         None,
         instance_id.as_deref(),
+        cookie.as_deref(),
     )
     .await?;
     if response.status_code() != 200 {
@@ -602,6 +651,7 @@ pub async fn gateway(req: Request, env: &Env) -> Result<Response> {
                     &request,
                     Some(id),
                     instance_id.as_deref(),
+                    cookie.as_deref(),
                 )
                 .await;
             }
@@ -625,12 +675,14 @@ pub async fn gateway(req: Request, env: &Env) -> Result<Response> {
             let request = request.clone();
             let id = id.to_string();
             let instance_done = instance_id.clone();
+            let cookie_done = cookie.clone();
             let finished = Closure::<dyn FnMut() -> js_sys::Promise>::new(move || {
                 let env = env.clone();
                 let target_done = target_done.clone();
                 let request = request.clone();
                 let id = id.clone();
                 let instance_done = instance_done.clone();
+                let cookie_done = cookie_done.clone();
                 future_to_promise(async move {
                     let _ = ask(
                         &env,
@@ -639,6 +691,7 @@ pub async fn gateway(req: Request, env: &Env) -> Result<Response> {
                         &request,
                         Some(&id),
                         instance_done.as_deref(),
+                        cookie_done.as_deref(),
                     )
                     .await;
                     Ok(JsValue::UNDEFINED)
@@ -665,7 +718,7 @@ pub async fn gateway(req: Request, env: &Env) -> Result<Response> {
             let result = crate::files::store(
                 env,
                 &req,
-                &format!("vfs/{id}"),
+                &extent_key(&target.auth.sysroot_id, id),
                 length,
                 "application/octet-stream",
                 None,
@@ -679,6 +732,7 @@ pub async fn gateway(req: Request, env: &Env) -> Result<Response> {
                     &request,
                     Some(id),
                     instance_id.as_deref(),
+                    cookie.as_deref(),
                 )
                 .await;
                 return api::errno_reply(&Errno::EIO.into()).response();
@@ -690,6 +744,7 @@ pub async fn gateway(req: Request, env: &Env) -> Result<Response> {
                 &request,
                 Some(id),
                 instance_id.as_deref(),
+                cookie.as_deref(),
             )
             .await;
             if result.as_ref().is_err() || result.as_ref().is_ok_and(|r| r.status_code() != 200) {
@@ -700,6 +755,7 @@ pub async fn gateway(req: Request, env: &Env) -> Result<Response> {
                     &request,
                     Some(id),
                     instance_id.as_deref(),
+                    cookie.as_deref(),
                 )
                 .await;
             }
@@ -796,4 +852,90 @@ extern "C" {
         body: &web_sys::ReadableStream,
         done: &js_sys::Function,
     ) -> web_sys::ReadableStream;
+}
+
+#[cfg(all(test, unix))]
+mod isolation_tests {
+    use super::*;
+    #[test]
+    fn revoked_writer_cannot_commit_an_already_staged_extent() {
+        use abi::sysroot::{DEFAULT_ORG_ID, DEFAULT_SYSROOT_ID};
+        let mut db = Db::test_authority();
+        crate::test_sql::user(&mut db, 0, "root");
+        let mut scope = abi::auth_v2::RemoteScope::full();
+        scope.org_id = Some(DEFAULT_ORG_ID.into());
+        crate::iam::stamp_epoch(&db, &mut scope).unwrap();
+        crate::test_sql::browser(&mut db, 0, &scope);
+        let grant = crate::tenancy::authorize_sysroot(
+            &db,
+            DEFAULT_SYSROOT_ID,
+            Some("secret"),
+            Some("inst"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!grant.read_only);
+        let request = DataRequest {
+            version: wire::VERSION,
+            credential: "secret".into(),
+            pid: Some(1),
+            session: wire::Session {
+                id: "session".into(),
+                secret: "key".into(),
+            },
+            open: OpenRef {
+                fs: FsId("cloud".into()),
+                id: 1,
+                node: NodeId {
+                    ino: 1,
+                    generation: 1,
+                },
+                access: Access::Write,
+            },
+            operation: DataOperation::Write {
+                at: WriteAt::End,
+                length: 1,
+            },
+        };
+        assert_eq!(
+            commit(
+                &mut db,
+                &request,
+                "upload",
+                Some("inst"),
+                Some("wrong-sid"),
+                None,
+                Some(&grant),
+            )
+            .unwrap_err(),
+            Errno::EACCES
+        );
+        crate::iam::bump_policy_epoch(&mut db, DEFAULT_ORG_ID);
+        assert_eq!(
+            commit(
+                &mut db,
+                &request,
+                "upload",
+                Some("inst"),
+                Some("sid"),
+                None,
+                Some(&grant),
+            )
+            .unwrap_err(),
+            Errno::EACCES
+        );
+    }
+    #[test]
+    fn data_and_garbage_collection_use_the_same_sysroot_specific_extent_keys() {
+        let mut db = Db::test_authority();
+        let default = db.cloud_extent_key("upload");
+        db.set_meta("sysroot_id", "sr:acme:ns:other");
+        assert_eq!(db.cloud_extent_key("upload"), "vfs/sr:acme:ns:other/upload");
+        assert_ne!(db.cloud_extent_key("upload"), default);
+        assert_eq!(
+            default,
+            extent_key(abi::sysroot::DEFAULT_SYSROOT_ID, "upload")
+        );
+    }
 }

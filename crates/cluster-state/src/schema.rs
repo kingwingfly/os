@@ -1,20 +1,20 @@
-//! SQLite Schema v1 DDL for the `ClusterState` Durable Object (`Contract v2` §2.12, §2.16).
+//! SQLite Schema v2 DDL for the `ClusterState` Durable Object (`Contract v2` §2.12, §2.16).
 //!
 //! Opening storage with an incompatible `schema_meta.version` fails closed with
 //! `EPROTONOSUPPORT` without silently migrating or wiping cluster state.
 
-pub const CLUSTER_SCHEMA_VERSION: u32 = 1;
+pub const CLUSTER_SCHEMA_VERSION: u32 = 2;
 
-pub const SCHEMA_V1: &[&str] = &[
+pub const SCHEMA_V2: &[&str] = &[
     "CREATE TABLE schema_meta(\
        singleton INTEGER PRIMARY KEY CHECK(singleton = 1),\
        version INTEGER NOT NULL,\
        cluster TEXT NOT NULL,\
        current_revision INTEGER NOT NULL DEFAULT 0,\
-       compacted_floor INTEGER NOT NULL DEFAULT 0,\
        next_lease_id INTEGER NOT NULL DEFAULT 1,\
        next_event_seq INTEGER NOT NULL DEFAULT 1\
      )",
+    "CREATE TABLE compaction(tenant TEXT PRIMARY KEY, floor INTEGER NOT NULL)",
     "CREATE TABLE kv_current(\
        key TEXT PRIMARY KEY,\
        tenant TEXT NOT NULL,\
