@@ -167,33 +167,70 @@ impl PipeChannel {
             return Ok(0);
         }
         let atomic = data.len() <= PIPE_BUF;
-        self.write_waiters
-            .wait(|| {
-                if self.readers.get() == 0 {
-                    return Poll::Ready(Err(Errno::EPIPE));
-                }
-                let mut q = self.buf.borrow_mut();
-                let free = self.capacity.get().saturating_sub(q.len());
-                if atomic {
-                    if free >= data.len() {
-                        q.extend(data.iter().copied());
+        if atomic || nonblock {
+            return self
+                .write_waiters
+                .wait(|| {
+                    if self.readers.get() == 0 {
+                        return Poll::Ready(Err(Errno::EPIPE));
+                    }
+                    let mut q = self.buf.borrow_mut();
+                    let free = self.capacity.get().saturating_sub(q.len());
+                    if atomic {
+                        if free >= data.len() {
+                            q.extend(data.iter().copied());
+                            drop(q);
+                            self.wake_readers();
+                            return Poll::Ready(Ok(data.len()));
+                        }
+                    } else if free > 0 {
+                        let n = free.min(data.len());
+                        q.extend(data[..n].iter().copied());
                         drop(q);
                         self.wake_readers();
-                        return Poll::Ready(Ok(data.len()));
+                        return Poll::Ready(Ok(n));
                     }
-                } else if free > 0 {
-                    let n = free.min(data.len());
-                    q.extend(data[..n].iter().copied());
-                    drop(q);
-                    self.wake_readers();
-                    return Poll::Ready(Ok(n));
-                }
-                if nonblock {
-                    return Poll::Ready(Err(Errno::EAGAIN));
-                }
-                Poll::Pending
-            })
-            .await
+                    if nonblock {
+                        return Poll::Ready(Err(Errno::EAGAIN));
+                    }
+                    Poll::Pending
+                })
+                .await;
+        }
+
+        // Blocking write larger than PIPE_BUF (Linux `pipe(7)`): loop across waits until the
+        // full slice is written, preserving EPIPE before any progress and a short byte count
+        // if all readers close after partial progress.
+        let mut written = 0usize;
+        while written < data.len() {
+            let step = self
+                .write_waiters
+                .wait(|| {
+                    if self.readers.get() == 0 {
+                        return if written > 0 {
+                            Poll::Ready(Ok(0))
+                        } else {
+                            Poll::Ready(Err(Errno::EPIPE))
+                        };
+                    }
+                    let mut q = self.buf.borrow_mut();
+                    let free = self.capacity.get().saturating_sub(q.len());
+                    if free > 0 {
+                        let n = free.min(data.len() - written);
+                        q.extend(data[written..written + n].iter().copied());
+                        drop(q);
+                        self.wake_readers();
+                        return Poll::Ready(Ok(n));
+                    }
+                    Poll::Pending
+                })
+                .await?;
+            if step == 0 {
+                break;
+            }
+            written += step;
+        }
+        Ok(written)
     }
 }
 
@@ -240,6 +277,53 @@ mod tests {
         assert_eq!(
             crate::now_or_never(partial_pipe.write(&big, true)),
             Some(Ok(PIPE_BUF))
+        );
+    }
+
+    #[test]
+    fn blocking_large_pipe_write_loops_until_complete_and_handles_reader_close() {
+        let pipe = PipeChannel::with_capacity(PIPE_BUF);
+        let payload: Vec<u8> = (0..(PIPE_BUF * 2 + 300)).map(|i| (i % 251) as u8).collect();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut write_fut = Box::pin(pipe.write(&payload, false));
+
+        // First poll fills the 4 KiB buffer and parks waiting for a reader.
+        assert!(write_fut.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(pipe.buffered_len(), PIPE_BUF);
+        assert_eq!(pipe.write_waiters.len(), 1);
+
+        // Drain first 4 KiB; writer transfers the second 4 KiB chunk and still parks for last 300 B.
+        let mut collected = Vec::new();
+        let mut tmp = vec![0u8; PIPE_BUF];
+        let n1 = crate::now_or_never(pipe.read(&mut tmp, true)).unwrap().unwrap();
+        collected.extend_from_slice(&tmp[..n1]);
+        assert!(write_fut.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(pipe.buffered_len(), PIPE_BUF);
+
+        // Drain second 4 KiB; writer transfers remaining 300 B and completes with full length!
+        let n2 = crate::now_or_never(pipe.read(&mut tmp, true)).unwrap().unwrap();
+        collected.extend_from_slice(&tmp[..n2]);
+        assert_eq!(
+            write_fut.as_mut().poll(&mut cx),
+            Poll::Ready(Ok(payload.len()))
+        );
+        drop(write_fut);
+        assert_eq!(pipe.write_waiters.len(), 0);
+        let n3 = crate::now_or_never(pipe.read(&mut tmp, true)).unwrap().unwrap();
+        collected.extend_from_slice(&tmp[..n3]);
+        assert_eq!(collected, payload);
+
+        // Reader closing mid-blocking-write yields short count of already-transferred bytes.
+        let pipe2 = PipeChannel::with_capacity(PIPE_BUF);
+        let mut w2 = Box::pin(pipe2.write(&payload, false));
+        assert!(w2.as_mut().poll(&mut cx).is_pending());
+        pipe2.close_end(PipeEnd::Read);
+        assert_eq!(w2.as_mut().poll(&mut cx), Poll::Ready(Ok(PIPE_BUF)));
+        drop(w2);
+        // Subsequent write with zero readers returns EPIPE.
+        assert_eq!(
+            crate::now_or_never(pipe2.write(&payload, false)),
+            Some(Err(Errno::EPIPE))
         );
     }
 }

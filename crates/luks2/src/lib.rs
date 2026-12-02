@@ -24,8 +24,9 @@ use crate::header::{
     validate_header_and_metadata, validate_header_support, validate_keyslot_support,
 };
 use crate::kdf::{
-    DEFAULT_DIGEST_ITERATIONS, DEFAULT_SALT_LEN, KdfLimits, KdfParams, SHA256_DIGEST_LEN,
-    compute_pbkdf2_digest, derive_key, verify_pbkdf2_digest,
+    DEFAULT_DIGEST_ITERATIONS, DEFAULT_SALT_LEN, KdfLimits, KdfParams, KdfUnlockBudget,
+    SHA256_DIGEST_LEN, compute_pbkdf2_digest, derive_key, validate_pbkdf2_hash,
+    verify_pbkdf2_digest,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -667,6 +668,7 @@ pub fn open_from_reader<R: Read + Seek>(
     }
     candidate_ids.sort();
 
+    let mut budget = KdfUnlockBudget::new(*limits);
     let mut limit_error: Option<Luks2Error> = None;
     let mut unsupported_error: Option<Luks2Error> = None;
 
@@ -683,6 +685,12 @@ pub fn open_from_reader<R: Read + Seek>(
                     "unsupported digest type '{}' on keyslot {slot_id}",
                     digest.digest_type
                 )));
+            }
+            continue;
+        }
+        if let Err(err) = validate_pbkdf2_hash(&digest.hash) {
+            if unsupported_error.is_none() {
+                unsupported_error = Some(err);
             }
             continue;
         }
@@ -712,24 +720,29 @@ pub fn open_from_reader<R: Read + Seek>(
             Luks2Error::InvalidHeader(format!("keyslot {slot_id} missing area.key_size"))
         })?;
 
-        let kdf_params = kdf.params();
-        if let Err(err) = limits.validate(&kdf_params) {
-            if limit_error.is_none() {
-                limit_error = Some(err);
-            }
-            continue;
-        }
-        if let Err(err) = limits.validate_pbkdf2_iterations(digest.iterations, "digest PBKDF2") {
-            if limit_error.is_none() {
-                limit_error = Some(err);
-            }
-            continue;
-        }
-
-        // Validate cheap metadata/geometry and base64 fields BEFORE running expensive KDF.
+        // Validate cheap metadata/geometry and base64 fields BEFORE charging KDF budget or
+        // running expensive Argon2/PBKDF2 derivations.
         let kdf_salt = kdf.decode_salt()?;
+        if kdf_salt.len() < 8 || kdf_salt.len() > 1024 {
+            return Err(Luks2Error::InvalidHeader(format!(
+                "keyslot {slot_id} KDF salt length {} out of allowed range 8..=1024",
+                kdf_salt.len()
+            )));
+        }
         let digest_salt = digest.decode_salt()?;
+        if digest_salt.is_empty() || digest_salt.len() > 1024 {
+            return Err(Luks2Error::InvalidHeader(format!(
+                "keyslot {slot_id} digest salt length {} out of allowed range 1..=1024",
+                digest_salt.len()
+            )));
+        }
         let expected_digest = digest.decode_digest()?;
+        if !(20..=64).contains(&expected_digest.len()) {
+            return Err(Luks2Error::InvalidHeader(format!(
+                "keyslot {slot_id} digest length {} out of allowed range 20..=64",
+                expected_digest.len()
+            )));
+        }
         let af_hash = AfHash::parse(&af.hash)?;
         let af_len = af_split_len(ks.key_size, af.stripes)?;
         let read_len = round_up_sector(af_len as u64, KEYSLOT_SECTOR_SIZE as u64)? as usize;
@@ -737,6 +750,28 @@ pub fn open_from_reader<R: Read + Seek>(
             return Err(Luks2Error::InvalidHeader(format!(
                 "keyslot {slot_id} area too small for AF payload"
             )));
+        }
+
+        let kdf_params = kdf.params();
+        if let Err(err) = budget.try_reserve(&kdf_params, digest.iterations) {
+            match err {
+                Luks2Error::Unsupported(msg) => {
+                    if unsupported_error.is_none() {
+                        unsupported_error = Some(Luks2Error::Unsupported(msg));
+                    }
+                    continue;
+                }
+                Luks2Error::KdfLimitExceeded(msg) => {
+                    if limit_error.is_none() {
+                        limit_error = Some(Luks2Error::KdfLimitExceeded(msg));
+                    }
+                    if budget.keyslots_exhausted() {
+                        break;
+                    }
+                    continue;
+                }
+                other => return Err(other),
+            }
         }
 
         let area_key = derive_key(passphrase, &kdf_salt, &kdf_params, area_key_size, limits)?;
@@ -1418,5 +1453,168 @@ mod tests {
             bad_label.validate(),
             Err(Luks2Error::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn open_enforces_aggregate_kdf_budget_across_multiple_keyslots() {
+        // Format container with slot 0 (Argon2id 2048 KiB, t=2 -> work=4096).
+        let mut backing = Cursor::new(vec![0u8; 4 * 1024 * 1024]);
+        let opts = FormatOptions {
+            kdf: KdfParams::Argon2id {
+                time: 2,
+                memory_kib: 2048,
+                cpus: 1,
+            },
+            digest_iterations: 100,
+            keyslots_size: Some(2 * 1024 * 1024),
+            data_offset: Some(2 * 1024 * 1024 + DEFAULT_HDR_SIZE * 2),
+            device_size: Some(4 * 1024 * 1024),
+            ..Default::default()
+        };
+        let formatted = format_to_writer(&mut backing, b"slot0-secret", &opts).unwrap();
+        let mut raw = backing.into_inner();
+        let mut meta = load_headers(&mut Cursor::new(&raw)).unwrap().active.metadata;
+
+        // Add slot 1 (Argon2id 2048 KiB, t=2) and slot 2 (PBKDF2 500 iters) unlocking the same VK.
+        let limits = KdfLimits::default();
+        let ks_area_sz = meta.keyslots["0"].area.size;
+        let slot1_off = meta.keyslots["0"].area.offset + ks_area_sz;
+        let slot2_off = slot1_off + ks_area_sz;
+
+        let write_slot = |raw: &mut [u8],
+                          off: u64,
+                          pass: &[u8],
+                          salt: &[u8; 32],
+                          kdf: &KdfParams| {
+            let area_key =
+                derive_key(pass, salt, kdf, formatted.volume_key.len(), &limits).unwrap();
+            let af_buf = af_split(
+                formatted.volume_key.as_bytes(),
+                DEFAULT_AF_STRIPES,
+                AfHash::Sha256,
+            )
+            .unwrap();
+            let enc_len =
+                round_up_sector(af_buf.len() as u64, KEYSLOT_SECTOR_SIZE as u64).unwrap() as usize;
+            let mut enc = vec![0u8; enc_len];
+            enc[..af_buf.len()].copy_from_slice(&af_buf);
+            let cipher = XtsCipher::new(CIPHER_AES_XTS_PLAIN64, &area_key).unwrap();
+            cipher
+                .encrypt_area(0, 0, KEYSLOT_SECTOR_SIZE, &mut enc)
+                .unwrap();
+            raw[off as usize..off as usize + enc_len].copy_from_slice(&enc);
+        };
+
+        let s1_kdf = KdfParams::Argon2id {
+            time: 2,
+            memory_kib: 2048,
+            cpus: 1,
+        };
+        let s1_salt = [0x21u8; 32];
+        write_slot(&mut raw, slot1_off, b"slot1-secret", &s1_salt, &s1_kdf);
+        meta.keyslots.insert(
+            "1".into(),
+            Keyslot {
+                slot_type: "luks2".into(),
+                key_size: formatted.volume_key.len(),
+                af: Some(default_luks1_af()),
+                area: KeyslotArea {
+                    area_type: "raw".into(),
+                    offset: slot1_off,
+                    size: ks_area_sz,
+                    encryption: Some(CIPHER_AES_XTS_PLAIN64.into()),
+                    key_size: Some(formatted.volume_key.len()),
+                },
+                kdf: Some(KeyslotKdf::from_params(&s1_kdf, &s1_salt)),
+                priority: None,
+            },
+        );
+
+        let s2_kdf = KdfParams::Pbkdf2 {
+            hash: "sha256".into(),
+            iterations: 500,
+        };
+        let s2_salt = [0x22u8; 32];
+        write_slot(&mut raw, slot2_off, b"slot2-secret", &s2_salt, &s2_kdf);
+        meta.keyslots.insert(
+            "2".into(),
+            Keyslot {
+                slot_type: "luks2".into(),
+                key_size: formatted.volume_key.len(),
+                af: Some(default_luks1_af()),
+                area: KeyslotArea {
+                    area_type: "raw".into(),
+                    offset: slot2_off,
+                    size: ks_area_sz,
+                    encryption: Some(CIPHER_AES_XTS_PLAIN64.into()),
+                    key_size: Some(formatted.volume_key.len()),
+                },
+                kdf: Some(KeyslotKdf::from_params(&s2_kdf, &s2_salt)),
+                priority: None,
+            },
+        );
+
+        meta.digests
+            .get_mut("0")
+            .unwrap()
+            .keyslots
+            .extend(["1".into(), "2".into()]);
+
+        let json = serde_json::to_string(&meta).unwrap();
+        let pri_bin = BinaryHeader::parse_raw(
+            raw[..header::LUKS2_BIN_HDR_LEN].try_into().unwrap(),
+            false,
+            0,
+        )
+        .unwrap();
+        let sec_bin = BinaryHeader::parse_raw(
+            raw[DEFAULT_HDR_SIZE as usize..DEFAULT_HDR_SIZE as usize + header::LUKS2_BIN_HDR_LEN]
+                .try_into()
+                .unwrap(),
+            true,
+            DEFAULT_HDR_SIZE,
+        )
+        .unwrap();
+        raw[..DEFAULT_HDR_SIZE as usize]
+            .copy_from_slice(&pri_bin.serialize_with_json(json.as_bytes()).unwrap());
+        raw[DEFAULT_HDR_SIZE as usize..DEFAULT_HDR_SIZE as usize * 2]
+            .copy_from_slice(&sec_bin.serialize_with_json(json.as_bytes()).unwrap());
+
+        // 1. Aggregate Argon2 memory cap (3000 KiB) admits slot 0 (2048 KiB) but blocks slot 1
+        //    (cumulative 4096 KiB > 3000 KiB), returning KdfLimitExceeded instead of running slot 1.
+        let mem_capped = KdfLimits {
+            max_total_argon2_memory_kib: 3000,
+            ..Default::default()
+        };
+        let err = open_from_reader(&mut Cursor::new(&raw), b"slot1-secret", &mem_capped)
+            .unwrap_err();
+        assert!(matches!(err, Luks2Error::KdfLimitExceeded(_)));
+        // Yet slot 2 (PBKDF2, zero Argon2 memory) still succeeds within the remaining budget!
+        let u2 = open_from_reader(&mut Cursor::new(&raw), b"slot2-secret", &mem_capped).unwrap();
+        assert_eq!(u2.keyslot_id, "2");
+
+        // 2. Aggregate keyslot attempt cap (1) stops after slot 0 and reports KdfLimitExceeded.
+        let count_capped = KdfLimits {
+            max_keyslots_tried: 1,
+            ..Default::default()
+        };
+        assert!(matches!(
+            open_from_reader(&mut Cursor::new(&raw), b"slot2-secret", &count_capped),
+            Err(Luks2Error::KdfLimitExceeded(_))
+        ));
+
+        // 3. Aggregate PBKDF2 cap (650 < slot0 digest 100 + slot1 digest 100 + slot2 500 + digest 100 = 800)
+        //    blocks slot 2 while still letting slot 1 succeed.
+        let pbkdf2_capped = KdfLimits {
+            max_total_pbkdf2_iterations: 650,
+            ..Default::default()
+        };
+        assert!(matches!(
+            open_from_reader(&mut Cursor::new(&raw), b"slot2-secret", &pbkdf2_capped),
+            Err(Luks2Error::KdfLimitExceeded(_))
+        ));
+        let u1 =
+            open_from_reader(&mut Cursor::new(&raw), b"slot1-secret", &pbkdf2_capped).unwrap();
+        assert_eq!(u1.keyslot_id, "1");
     }
 }

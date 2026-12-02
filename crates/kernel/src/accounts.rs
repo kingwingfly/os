@@ -237,6 +237,83 @@ pub struct GroupEntry {
     pub members: Vec<String>,
 }
 
+/// Parsed Linux `shadow(5)` day-based password aging and account expiration fields.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShadowAging {
+    /// Days since 1970-01-01 of last password change (`sp_lstchg`; `Some(0)` flags change-required).
+    pub last_change: Option<u64>,
+    /// Minimum days between password changes (`sp_min`).
+    pub min_days: Option<u64>,
+    /// Maximum days a password remains valid (`sp_max`).
+    pub max_days: Option<u64>,
+    /// Days before expiry to warn the user (`sp_warn`).
+    pub warn_days: Option<u64>,
+    /// Days after password expiry until the account is permanently disabled (`sp_inact`).
+    pub inactive_days: Option<u64>,
+    /// Days since 1970-01-01 when the account is disabled (`sp_expire`; `0` or `<= today` = expired).
+    pub expire_days: Option<u64>,
+}
+
+impl ShadowAging {
+    pub fn parse(extra_fields: &str) -> Self {
+        let mut parts = extra_fields.split(':');
+        let parse_opt = |s: Option<&str>| -> Option<u64> {
+            let trimmed = s?.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                trimmed.parse::<u64>().ok()
+            }
+        };
+        Self {
+            last_change: parse_opt(parts.next()),
+            min_days: parse_opt(parts.next()),
+            max_days: parse_opt(parts.next()),
+            warn_days: parse_opt(parts.next()),
+            inactive_days: parse_opt(parts.next()),
+            expire_days: parse_opt(parts.next()),
+        }
+    }
+
+    /// Returns `true` if the account has expired at `today_days` (days since 1970-01-01),
+    /// per Linux `shadow(5)`: `sp_expire == 0` or `today_days >= sp_expire`, or password
+    /// inactivity period `sp_lstchg + sp_max + sp_inact` has elapsed.
+    pub const fn is_account_expired(&self, today_days: u64) -> bool {
+        if let Some(exp) = self.expire_days
+            && (exp == 0 || today_days >= exp)
+        {
+            return true;
+        }
+        if let (Some(last), Some(max), Some(inact)) =
+            (self.last_change, self.max_days, self.inactive_days)
+            && last > 0
+            && max > 0
+            && today_days >= last.saturating_add(max).saturating_add(inact)
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Returns `true` if the password's maximum age (`sp_lstchg + sp_max`) has elapsed.
+    pub const fn is_password_expired(&self, today_days: u64) -> bool {
+        if let (Some(last), Some(max)) = (self.last_change, self.max_days)
+            && last > 0
+            && max > 0
+            && today_days > last.saturating_add(max)
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Returns `true` if `sp_lstchg == 0` (password change requested at next login, tracked
+    /// separately from hard account expiration).
+    pub const fn password_change_required(&self) -> bool {
+        matches!(self.last_change, Some(0))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShadowEntry {
     pub name: String,
@@ -245,6 +322,39 @@ pub struct ShadowEntry {
     /// Verbatim remaining colon-delimited aging/expiry fields (`fields[2..].join(":")`),
     /// preserved across rewrites (`passwd`, `usermod`, `useradd`, `userdel`).
     pub extra_fields: String,
+}
+
+impl ShadowEntry {
+    /// Parse the day-based Linux `shadow(5)` aging and expiration fields from `extra_fields`.
+    pub fn aging(&self) -> ShadowAging {
+        ShadowAging::parse(&self.extra_fields)
+    }
+}
+
+fn current_unix_secs() -> u64 {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        0
+    }
+}
+
+fn verify_shadow_account_active(shadow: &ShadowEntry, now_secs: u64) -> Result<()> {
+    let today_days = now_secs / 86_400;
+    let aging = shadow.aging();
+    if aging.is_account_expired(today_days) {
+        return Err(Error::because(Errno::EACCES, "account has expired"));
+    }
+    if aging.is_password_expired(today_days) {
+        return Err(Error::because(Errno::EACCES, "password has expired"));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -954,12 +1064,24 @@ impl LocalAccountStore {
     }
 
     /// Authenticate `username` with `password` against local `/etc/shadow` (constant-time
-    /// PBKDF2-HMAC-SHA256). Locked accounts (`"!"` / `"*"`) always fail with `EACCES`.
+    /// PBKDF2-HMAC-SHA256) at wall-clock time. Locked or expired accounts always fail with `EACCES`.
     pub fn authenticate(
         &self,
         fs: &dyn AccountFs,
         username: &str,
         password: &str,
+    ) -> Result<Identity> {
+        self.authenticate_at(fs, username, password, current_unix_secs())
+    }
+
+    /// Authenticate `username` with `password` against local `/etc/shadow` at trusted Unix
+    /// timestamp `now_secs`, enforcing lock status and Linux `shadow(5)` account/password expiry.
+    pub fn authenticate_at(
+        &self,
+        fs: &dyn AccountFs,
+        username: &str,
+        password: &str,
+        now_secs: u64,
     ) -> Result<Identity> {
         let users = self.list_users(fs)?;
         let Some(entry) = users.iter().find(|u| u.name == username) else {
@@ -972,13 +1094,15 @@ impl LocalAccountStore {
         if shadow.locked || !verify_password(password, &shadow.password_hash) {
             return Err(Error::because(Errno::EACCES, "authentication failed"));
         }
+        verify_shadow_account_active(shadow, now_secs)?;
         let groups = self.list_groups(fs)?;
         Ok(identity_for(entry, &groups))
     }
 
     /// Authenticate a local `sudo` elevation request for `(caller, sid)`.
     /// Honors `NOPASSWD` rules (including locked default `user` in `wheel`), verifies local
-    /// `/etc/shadow` password when required, and records a 5-minute `(uid, sid)` timestamp.
+    /// `/etc/shadow` password and account expiry when required, and records a 5-minute
+    /// `(uid, sid)` timestamp.
     pub fn sudo_authenticate(
         &mut self,
         fs: &dyn AccountFs,
@@ -1012,6 +1136,7 @@ impl LocalAccountStore {
                 if shadow.locked || !verify_password(pw, &shadow.password_hash) {
                     return Err(Error::because(Errno::EACCES, "authentication failed"));
                 }
+                verify_shadow_account_active(shadow, now)?;
                 self.sudo_timestamps.insert(
                     (caller.id, sid),
                     now.saturating_add(SUDO_TIMESTAMP_TTL_SECS),
@@ -2434,5 +2559,141 @@ nobody:*:18000:1:365:30:10:25000:\n";
         assert_eq!(after_del[0].extra_fields, "19001:0:99999:7:::");
         assert_eq!(after_del[1].extra_fields, "19123:5:90:14:7:20500:reserved1");
         assert_eq!(after_del[2].extra_fields, "18000:1:365:30:10:25000:");
+    }
+
+    #[test]
+    fn expired_shadow_account_and_password_denied_at_expiry_boundary() {
+        let mut fs = MemoryAccountFs::seeded();
+        let mut store = LocalAccountStore::new();
+        let root = Identity::root();
+
+        // Create account `bob` with a valid password and sudo requiring password.
+        store
+            .useradd(
+                &mut fs,
+                &root,
+                UseraddReq {
+                    name: "bob".into(),
+                    password: Some("bob-strong-passphrase".into()),
+                    ..Default::default()
+                },
+                [0x77; 16],
+            )
+            .unwrap();
+        fs.write_file(
+            SUDOERS_PATH,
+            b"root ALL=(ALL:ALL) ALL\nbob ALL=(ALL:ALL) ALL\n",
+            0o440,
+            0,
+            0,
+        )
+        .unwrap();
+
+        // Set `bob`'s shadow aging: last_change=19000, min=0, max=90, warn=7, inact=10, expire=20000.
+        let mut shadows =
+            parse_shadow(&String::from_utf8(fs.read_file(SHADOW_PATH).unwrap()).unwrap()).unwrap();
+        let bob_shadow = shadows.iter_mut().find(|s| s.name == "bob").unwrap();
+        bob_shadow.extra_fields = "19000:0:90:7:10:20000:".into();
+        assert!(!bob_shadow.aging().password_change_required());
+        fs.write_file(
+            SHADOW_PATH,
+            format_shadow(&shadows).unwrap().as_bytes(),
+            SHADOW_MODE,
+            0,
+            0,
+        )
+        .unwrap();
+
+        // Day 19090 (exactly last_change + max = 19090, before expire 20000): allowed!
+        let day_19090 = 19_090u64 * 86_400;
+        let bob_id = store
+            .authenticate_at(&fs, "bob", "bob-strong-passphrase", day_19090)
+            .unwrap();
+        store
+            .sudo_authenticate(&mut fs, &bob_id, 1, Some("bob-strong-passphrase"), day_19090)
+            .unwrap();
+        store.sudo_revoke(bob_id.id, 1);
+
+        // Day 19091 (past max password age 19000 + 90): password expired -> EACCES!
+        let day_19091 = 19_091u64 * 86_400;
+        assert_eq!(
+            store
+                .authenticate_at(&fs, "bob", "bob-strong-passphrase", day_19091)
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+        assert_eq!(
+            store
+                .sudo_authenticate(&mut fs, &bob_id, 1, Some("bob-strong-passphrase"), day_19091)
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+
+        // Now test pure account `expire=20000` (unlimited password max age):
+        let mut shadows =
+            parse_shadow(&String::from_utf8(fs.read_file(SHADOW_PATH).unwrap()).unwrap()).unwrap();
+        shadows
+            .iter_mut()
+            .find(|s| s.name == "bob")
+            .unwrap()
+            .extra_fields = "19000:0::7::20000:".into();
+        fs.write_file(
+            SHADOW_PATH,
+            format_shadow(&shadows).unwrap().as_bytes(),
+            SHADOW_MODE,
+            0,
+            0,
+        )
+        .unwrap();
+
+        // Day 19999 (last day before expire=20000): allowed!
+        let day_19999 = 19_999u64 * 86_400 + 86_399;
+        assert!(
+            store
+                .authenticate_at(&fs, "bob", "bob-strong-passphrase", day_19999)
+                .is_ok()
+        );
+        // Day 20000 (exact expiry boundary): denied for both login and sudo!
+        let day_20000 = 20_000u64 * 86_400;
+        assert_eq!(
+            store
+                .authenticate_at(&fs, "bob", "bob-strong-passphrase", day_20000)
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+        assert_eq!(
+            store
+                .sudo_authenticate(&mut fs, &bob_id, 2, Some("bob-strong-passphrase"), day_20000)
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+
+        // `expire = 0` is always expired even at timestamp 0.
+        let mut shadows =
+            parse_shadow(&String::from_utf8(fs.read_file(SHADOW_PATH).unwrap()).unwrap()).unwrap();
+        shadows
+            .iter_mut()
+            .find(|s| s.name == "bob")
+            .unwrap()
+            .extra_fields = "0:0:99999:7::0:".into();
+        fs.write_file(
+            SHADOW_PATH,
+            format_shadow(&shadows).unwrap().as_bytes(),
+            SHADOW_MODE,
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            store
+                .authenticate_at(&fs, "bob", "bob-strong-passphrase", 0)
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
     }
 }

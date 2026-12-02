@@ -86,27 +86,44 @@ impl Default for KdfParams {
     }
 }
 
-/// Resource bounds enforced before allocating KDF RAM or running KDF iterations.
+/// Resource bounds enforced before allocating KDF RAM or running KDF iterations,
+/// both per keyslot and cumulatively across all keyslots tried during a single unlock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KdfLimits {
-    /// Maximum Argon2 memory in KiB (`262_144` = 256 MiB on `wasm32`, `1_048_576` = 1 GiB on 64-bit).
+    /// Maximum Argon2 memory in KiB per keyslot (`262_144` = 256 MiB on `wasm32`, `1_048_576` = 1 GiB on 64-bit).
     pub max_memory_kib: u32,
-    /// Maximum Argon2 time cost (iterations).
+    /// Maximum Argon2 time cost (iterations) per keyslot.
     pub max_time: u32,
-    /// Maximum Argon2 parallelism (lanes/threads).
+    /// Maximum Argon2 parallelism (lanes/threads) per keyslot.
     pub max_cpus: u32,
     /// Minimum allowed PBKDF2 iterations.
     pub min_pbkdf2_iterations: u32,
-    /// Maximum allowed PBKDF2 iterations (applies to both keyslots and digests).
+    /// Maximum allowed PBKDF2 iterations per keyslot or digest.
     pub max_pbkdf2_iterations: u32,
+    /// Maximum number of active keyslots evaluated in a single unlock attempt.
+    pub max_keyslots_tried: usize,
+    /// Maximum cumulative Argon2 memory (`sum(memory_kib)`) across all keyslots in one unlock.
+    pub max_total_argon2_memory_kib: u64,
+    /// Maximum cumulative Argon2 work (`sum(memory_kib * time)`) across all keyslots in one unlock.
+    pub max_total_argon2_work_kib_iters: u64,
+    /// Maximum cumulative PBKDF2 iterations (keyslot + digest) across all keyslots in one unlock.
+    pub max_total_pbkdf2_iterations: u64,
 }
 
 impl Default for KdfLimits {
     fn default() -> Self {
         #[cfg(target_arch = "wasm32")]
-        let max_memory_kib = 262_144; // 256 MiB wasm32 OOM guard
+        let (max_memory_kib, max_total_argon2_memory_kib, max_total_argon2_work_kib_iters) = (
+            262_144u32,    // 256 MiB per-slot wasm32 OOM guard
+            524_288u64,    // 512 MiB cumulative across slots
+            4_194_304u64,  // 4 GiB-iterations cumulative across slots
+        );
         #[cfg(not(target_arch = "wasm32"))]
-        let max_memory_kib = 1_048_576; // 1 GiB native guard
+        let (max_memory_kib, max_total_argon2_memory_kib, max_total_argon2_work_kib_iters) = (
+            1_048_576u32,   // 1 GiB per-slot native guard
+            2_097_152u64,   // 2 GiB cumulative across slots
+            16_777_216u64,  // 16 GiB-iterations cumulative across slots
+        );
 
         Self {
             max_memory_kib,
@@ -114,7 +131,119 @@ impl Default for KdfLimits {
             max_cpus: 16,
             min_pbkdf2_iterations: 1,
             max_pbkdf2_iterations: 5_000_000,
+            max_keyslots_tried: 8,
+            max_total_argon2_memory_kib,
+            max_total_argon2_work_kib_iters,
+            max_total_pbkdf2_iterations: 10_000_000,
         }
+    }
+}
+
+/// Cumulative resource budget tracker across keyslot unlock attempts in a single `open_from_reader`.
+#[derive(Clone, Copy, Debug)]
+pub struct KdfUnlockBudget {
+    limits: KdfLimits,
+    keyslots_tried: usize,
+    total_argon2_memory_kib: u64,
+    total_argon2_work_kib_iters: u64,
+    total_pbkdf2_iterations: u64,
+}
+
+impl KdfUnlockBudget {
+    pub const fn new(limits: KdfLimits) -> Self {
+        Self {
+            limits,
+            keyslots_tried: 0,
+            total_argon2_memory_kib: 0,
+            total_argon2_work_kib_iters: 0,
+            total_pbkdf2_iterations: 0,
+        }
+    }
+
+    pub const fn keyslots_exhausted(&self) -> bool {
+        self.keyslots_tried >= self.limits.max_keyslots_tried
+    }
+
+    /// Validate per-slot and cumulative limits for one candidate keyslot + digest before running
+    /// expensive KDF work. Updates cumulative counters only when all bounds pass.
+    pub fn try_reserve(
+        &mut self,
+        params: &KdfParams,
+        digest_iterations: u32,
+    ) -> Result<(), Luks2Error> {
+        self.limits.validate(params)?;
+        self.limits
+            .validate_pbkdf2_iterations(digest_iterations, "digest PBKDF2")?;
+
+        let next_slots = self
+            .keyslots_tried
+            .checked_add(1)
+            .ok_or_else(|| Luks2Error::KdfLimitExceeded("keyslot attempt count overflow".into()))?;
+        if next_slots > self.limits.max_keyslots_tried {
+            return Err(Luks2Error::KdfLimitExceeded(format!(
+                "aggregate keyslot unlock budget exceeded (max {} keyslots tried)",
+                self.limits.max_keyslots_tried
+            )));
+        }
+
+        let mut next_argon2_mem = self.total_argon2_memory_kib;
+        let mut next_argon2_work = self.total_argon2_work_kib_iters;
+        let mut next_pbkdf2 = self
+            .total_pbkdf2_iterations
+            .checked_add(u64::from(digest_iterations))
+            .ok_or_else(|| Luks2Error::KdfLimitExceeded("aggregate PBKDF2 iteration overflow".into()))?;
+
+        match params {
+            KdfParams::Argon2id {
+                time, memory_kib, ..
+            }
+            | KdfParams::Argon2i {
+                time, memory_kib, ..
+            } => {
+                let mem = u64::from(*memory_kib);
+                let work = mem
+                    .checked_mul(u64::from(*time))
+                    .ok_or_else(|| Luks2Error::KdfLimitExceeded("Argon2 work overflow".into()))?;
+                next_argon2_mem = next_argon2_mem.checked_add(mem).ok_or_else(|| {
+                    Luks2Error::KdfLimitExceeded("aggregate Argon2 memory overflow".into())
+                })?;
+                next_argon2_work = next_argon2_work.checked_add(work).ok_or_else(|| {
+                    Luks2Error::KdfLimitExceeded("aggregate Argon2 work overflow".into())
+                })?;
+                if next_argon2_mem > self.limits.max_total_argon2_memory_kib {
+                    return Err(Luks2Error::KdfLimitExceeded(format!(
+                        "aggregate Argon2 memory {next_argon2_mem} KiB exceeds unlock budget {} KiB",
+                        self.limits.max_total_argon2_memory_kib
+                    )));
+                }
+                if next_argon2_work > self.limits.max_total_argon2_work_kib_iters {
+                    return Err(Luks2Error::KdfLimitExceeded(format!(
+                        "aggregate Argon2 work {next_argon2_work} KiB*iters exceeds unlock budget {}",
+                        self.limits.max_total_argon2_work_kib_iters
+                    )));
+                }
+            }
+            KdfParams::Pbkdf2 { iterations, .. } => {
+                next_pbkdf2 = next_pbkdf2
+                    .checked_add(u64::from(*iterations))
+                    .ok_or_else(|| {
+                        Luks2Error::KdfLimitExceeded("aggregate PBKDF2 iteration overflow".into())
+                    })?;
+            }
+        }
+
+        if next_pbkdf2 > self.limits.max_total_pbkdf2_iterations {
+            return Err(Luks2Error::KdfLimitExceeded(format!(
+                "aggregate PBKDF2 iterations {next_pbkdf2} exceeds unlock budget {}",
+                self.limits.max_total_pbkdf2_iterations
+            )));
+        }
+
+        self.keyslots_tried = next_slots;
+        self.total_argon2_memory_kib = next_argon2_mem;
+        self.total_argon2_work_kib_iters = next_argon2_work;
+        self.total_pbkdf2_iterations = next_pbkdf2;
+        Ok(())
     }
 }
 
@@ -177,7 +306,7 @@ impl KdfLimits {
     }
 }
 
-fn validate_pbkdf2_hash(hash: &str) -> Result<(), Luks2Error> {
+pub(crate) fn validate_pbkdf2_hash(hash: &str) -> Result<(), Luks2Error> {
     match hash {
         "sha256" | "sha512" => Ok(()),
         other => Err(Luks2Error::Unsupported(format!(
@@ -257,8 +386,17 @@ fn derive_argon2(
 ) -> Result<(), Luks2Error> {
     let params = Params::new(memory_kib, time, cpus, Some(out.len()))
         .map_err(|e| Luks2Error::InvalidHeader(format!("invalid Argon2 parameters: {e}")))?;
+    let block_count = params.block_count();
+    let mut raw_blocks: Vec<argon2::Block> = Vec::new();
+    raw_blocks.try_reserve_exact(block_count).map_err(|_| {
+        Luks2Error::KdfLimitExceeded(format!(
+            "failed to allocate {block_count} KiB Argon2 scratch memory"
+        ))
+    })?;
+    raw_blocks.resize(block_count, argon2::Block::new());
+    let mut blocks = Zeroizing::new(raw_blocks);
     let ctx = Argon2::new(algorithm, Version::V0x13, params);
-    ctx.hash_password_into(passphrase, salt, out)
+    ctx.hash_password_into_with_memory(passphrase, salt, out, &mut blocks)
         .map_err(|e| Luks2Error::Kdf(format!("Argon2 derivation failed: {e}")))
 }
 
@@ -339,6 +477,7 @@ mod tests {
             max_cpus: 4,
             min_pbkdf2_iterations: 1,
             max_pbkdf2_iterations: 10_000,
+            ..Default::default()
         };
         let salt = [0x42u8; 32];
 

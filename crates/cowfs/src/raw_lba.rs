@@ -789,17 +789,37 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> RawBlockVolume<H, P> {
 
     async fn stage_aligned_slice_locked(&self, aligned_offset: u64, data: &[u8]) -> Result<()> {
         debug_assert!(!data.is_empty());
+        let block_size = self.state.borrow().meta.block_size as usize;
+        let dirty_budget = self.arena.borrow().dirty_budget();
+        // Keep each staged extent bounded by both `EXTENT_MAX_BYTES` and the arena dirty budget
+        // (aligned to whole blocks, at least one block) so a single large write into a clean
+        // wasm32 arena can never overshoot `config.dirty_bytes` (`KERNEL2-P2-10`).
+        let budget_cap = if dirty_budget > 0 {
+            dirty_budget.saturating_sub(512).max(block_size)
+        } else {
+            EXTENT_MAX_BYTES as usize
+        };
+        let max_chunk =
+            (((EXTENT_MAX_BYTES as usize).min(budget_cap)) / block_size).max(1) * block_size;
         let mut cursor = 0usize;
-        let max_chunk = EXTENT_MAX_BYTES as usize;
         while cursor < data.len() {
             let take = (data.len() - cursor).min(max_chunk);
             let chunk = &data[cursor..cursor + take];
             let chunk_off = aligned_offset + cursor as u64;
             let chunk_end = chunk_off + take as u64;
+            let non_zero = chunk.iter().any(|&b| b != 0);
+            if non_zero {
+                let est_add = take.saturating_add(512);
+                if self.arena.borrow().needs_backpressure_flush(est_add) {
+                    self.touch_modified_meta()?;
+                    self.arena.borrow_mut().record_backpressure_flush();
+                    self.flush_locked().await?;
+                }
+            }
             self.punch_aligned_range_locked(chunk_off, chunk_end)
                 .await?;
             // Sparse elision: all-zero chunks remain unmapped holes (read back as zeroes).
-            if chunk.iter().any(|&b| b != 0) {
+            if non_zero {
                 let digest = sha256(chunk);
                 let val = ExtentDataValue::Extent {
                     len: u32::try_from(take).map_err(|_| Errno::EFBIG)?,
@@ -807,10 +827,14 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> RawBlockVolume<H, P> {
                     block_offset: 0,
                 }
                 .encode()?;
-                let mut st = self.state.borrow_mut();
-                st.stage_dirty_block(digest, Rc::new(chunk.to_vec()));
-                st.overlay.put(TreeKey::raw_lba_extent(chunk_off), val);
-                st.allocated_bytes = st.allocated_bytes.saturating_add(take as u64);
+                let dirty = {
+                    let mut st = self.state.borrow_mut();
+                    st.stage_dirty_block(digest, Rc::new(chunk.to_vec()));
+                    st.overlay.put(TreeKey::raw_lba_extent(chunk_off), val);
+                    st.allocated_bytes = st.allocated_bytes.saturating_add(take as u64);
+                    st.total_dirty_bytes()
+                };
+                self.arena.borrow_mut().set_dirty_bytes(dirty);
             }
             cursor += take;
         }
@@ -2000,5 +2024,63 @@ mod tests {
 
         // close_clean MUST propagate ESTALE when dirty & fenced (even though fenced is already true).
         assert_eq!(run(rw.close_clean()), Err(Errno::ESTALE));
+    }
+
+    #[test]
+    fn single_large_write_into_clean_wasm_arena_stays_within_dirty_budget() {
+        let hs = Rc::new(MemoryHeadStore::new());
+        let ps = Rc::new(MemoryPackStore::new());
+        let vid = VolumeId("raw-dirty-budget".into());
+        let clock: CowFsClock = Rc::new(|| Timespec { sec: 100, nsec: 0 });
+        run(RawBlockVolume::format(
+            &*hs,
+            &*ps,
+            vid.clone(),
+            16 * 1024 * 1024,
+            4096,
+            0,
+            (clock)(),
+        ))
+        .unwrap();
+
+        let arena_cfg = cowtree::ArenaConfig::fixed_32mib();
+        let vol = run(RawBlockVolume::open(
+            Rc::clone(&hs),
+            Rc::clone(&ps),
+            vid.clone(),
+            RawBlockOpenMode::ReadWrite(WriterMode::Exclusive),
+            RawBlockConfig::local_native(Rc::clone(&clock)).with_arena(arena_cfg),
+        ))
+        .unwrap();
+
+        // Single 10 MiB write of distinct non-zero blocks into an empty 8 MiB dirty slab.
+        let total = 10 * 1024 * 1024;
+        let mut big = vec![0u8; total];
+        for (i, chunk) in big.chunks_exact_mut(4096).enumerate() {
+            let tag = (i as u32).wrapping_add(1).to_le_bytes();
+            chunk[..4].copy_from_slice(&tag);
+            chunk[4092..4096].copy_from_slice(&tag);
+        }
+        assert_eq!(run(vol.write_at(0, &big)).unwrap(), total);
+        let stats = vol.arena.borrow().stats();
+        assert!(
+            stats.peak_dirty_bytes <= arena_cfg.dirty_bytes,
+            "peak_dirty_bytes {} exceeded dirty budget {}",
+            stats.peak_dirty_bytes,
+            arena_cfg.dirty_bytes
+        );
+        assert!(
+            stats.backpressure_flushes >= 1,
+            "expected at least one incremental backpressure flush, got {}",
+            stats.backpressure_flushes
+        );
+
+        let mut verify = vec![0u8; 4096];
+        for blk in [0usize, 1024, 2559] {
+            let off = (blk * 4096) as u64;
+            run(vol.read_at(off, &mut verify)).unwrap();
+            assert_eq!(&verify[..], &big[blk * 4096..(blk + 1) * 4096]);
+        }
+        run(vol.close_clean()).unwrap();
     }
 }

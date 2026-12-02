@@ -23,6 +23,8 @@ pub struct MountNamespace {
     /// enabling safe 1-RTT `Filesystem::walk` batching when names cannot cross a mountpoint.
     mp_names_by_parent: HashMap<MountId, HashMap<String, usize>>,
     generation: u64,
+    /// Set once Stage 1 `switch_root_move` transitions this namespace off its initial tmpfs root.
+    root_switched: bool,
 }
 
 impl MountNamespace {
@@ -38,7 +40,12 @@ impl MountNamespace {
             children: HashMap::new(),
             mp_names_by_parent: HashMap::new(),
             generation: 1,
+            root_switched: false,
         }
+    }
+
+    pub fn is_root_switched(&self) -> bool {
+        self.root_switched
     }
 
     pub fn id(&self) -> NamespaceId {
@@ -433,6 +440,7 @@ impl MountNamespace {
             self.unregister_attachment_indices(mount_id, &att);
         }
         self.root_mount = mount_id;
+        self.root_switched = true;
 
         // Every mount still in `self.mounts` that does NOT descend from the new `root_mount`
         // belonged to the superseded initial root and is detached in post-order.
@@ -575,6 +583,7 @@ impl MountNamespace {
             children: new_children,
             mp_names_by_parent: new_mp_names,
             generation: 1,
+            root_switched: self.root_switched,
         };
         (ns, old_to_new)
     }

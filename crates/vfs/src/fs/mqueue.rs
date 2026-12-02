@@ -9,6 +9,7 @@
 //! - Priority-ordered message delivery via [`MqueueFs::send`] and [`MqueueFs::receive`] with
 //!   POSIX `maxmsg`/`msgsize` bounds (`EAGAIN`, `EMSGSIZE`).
 
+use crate::file::WaitQueue;
 use crate::fs::libfs::{PSEUDO_GENERATION, PSEUDO_ROOT_INO};
 use crate::{
     BoxFuture, Conflict, Cred, DirEntry, Entry, FILE_MAX, FileType, Filesystem, FsId, Handle,
@@ -21,6 +22,7 @@ use abi::contract::FsCapabilities;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::Rc;
+use std::task::Poll;
 
 pub const DEFAULT_MAXMSG: usize = 10;
 pub const DEFAULT_MSGSIZE: usize = 8_192;
@@ -77,8 +79,24 @@ impl MqObject {
     }
 }
 
+struct MqNode {
+    inner: RefCell<MqObject>,
+    read_waiters: WaitQueue,
+    write_waiters: WaitQueue,
+}
+
+impl MqNode {
+    fn new(obj: MqObject) -> Rc<Self> {
+        Rc::new(Self {
+            inner: RefCell::new(obj),
+            read_waiters: WaitQueue::default(),
+            write_waiters: WaitQueue::default(),
+        })
+    }
+}
+
 struct OpenMq {
-    queue: Option<Rc<RefCell<MqObject>>>,
+    queue: Option<Rc<MqNode>>,
     snapshot: Vec<u8>,
 }
 
@@ -88,7 +106,7 @@ pub struct MqueueFs {
     mounted_at: Timespec,
     next_ino: Cell<u64>,
     next_open: Cell<u64>,
-    queues: RefCell<BTreeMap<String, Rc<RefCell<MqObject>>>>,
+    queues: RefCell<BTreeMap<String, Rc<MqNode>>>,
     ino_to_name: RefCell<HashMap<u64, String>>,
     opens: RefCell<HashMap<u64, OpenMq>>,
 }
@@ -133,46 +151,103 @@ impl MqueueFs {
         }
     }
 
-    /// Enqueue a message onto queue `name` with POSIX priority `prio` (`0..=MAX_MSG_PRIO`).
-    pub fn send(&self, name: &str, prio: u32, payload: Vec<u8>) -> Result<()> {
+    fn pinned_queue(&self, open: &OpenRef) -> Result<Rc<MqNode>> {
+        if open.fs != self.id {
+            return Err(Errno::EACCES);
+        }
+        let opens = self.opens.borrow();
+        let entry = opens.get(&open.id).ok_or(Errno::EBADF)?;
+        entry.queue.as_ref().cloned().ok_or(Errno::EISDIR)
+    }
+
+    /// Enqueue a message onto the queue pinned by `open` with POSIX priority `prio`
+    /// (`0..=MAX_MSG_PRIO`). Enforces write access (`EBADF`), continues addressing the pinned
+    /// queue after `unlink`, and blocks on [`WaitQueue`] when full and `nonblock == false`.
+    pub async fn send(
+        &self,
+        open: &OpenRef,
+        prio: u32,
+        payload: Vec<u8>,
+        nonblock: bool,
+    ) -> Result<()> {
+        if open.fs != self.id {
+            return Err(Errno::EACCES);
+        }
+        if !open.access.writes() {
+            return Err(Errno::EBADF);
+        }
         if prio > MAX_MSG_PRIO {
             return Err(Errno::EINVAL);
         }
-        let queues = self.queues.borrow();
-        let mut q = queues.get(name).ok_or(Errno::ENOENT)?.borrow_mut();
-        if payload.len() > q.msgsize {
+        let node = self.pinned_queue(open)?;
+        if payload.len() > node.inner.borrow().msgsize {
             return Err(Errno::EMSGSIZE);
         }
-        if q.curmsgs >= q.maxmsg {
-            return Err(Errno::EAGAIN);
-        }
-        q.qsize_bytes += payload.len();
-        q.curmsgs += 1;
-        q.messages.entry(prio).or_default().push_back(payload);
-        Ok(())
+        let mut pending = Some(payload);
+        node.write_waiters
+            .wait(|| {
+                if !self.opens.borrow().contains_key(&open.id) {
+                    return Poll::Ready(Err(Errno::EBADF));
+                }
+                let mut q = node.inner.borrow_mut();
+                if q.curmsgs < q.maxmsg {
+                    let msg = pending.take().expect("queued payload");
+                    q.qsize_bytes += msg.len();
+                    q.curmsgs += 1;
+                    q.messages.entry(prio).or_default().push_back(msg);
+                    drop(q);
+                    node.read_waiters.wake_all();
+                    return Poll::Ready(Ok(()));
+                }
+                if nonblock {
+                    return Poll::Ready(Err(Errno::EAGAIN));
+                }
+                Poll::Pending
+            })
+            .await
     }
 
-    /// Dequeue the highest-priority oldest message from queue `name`.
-    pub fn receive(&self, name: &str) -> Result<(u32, Vec<u8>)> {
-        let queues = self.queues.borrow();
-        let mut q = queues.get(name).ok_or(Errno::ENOENT)?.borrow_mut();
-        let Some((&prio, _)) = q.messages.iter().next_back() else {
-            return Err(Errno::EAGAIN);
-        };
-        let list = q.messages.get_mut(&prio).expect("queue bucket");
-        let msg = list.pop_front().expect("non-empty bucket");
-        if list.is_empty() {
-            q.messages.remove(&prio);
+    /// Dequeue the highest-priority oldest message from the queue pinned by `open`.
+    /// Enforces read access (`EBADF`), continues addressing the pinned queue after `unlink`,
+    /// and blocks on [`WaitQueue`] when empty and `nonblock == false`.
+    pub async fn receive(&self, open: &OpenRef, nonblock: bool) -> Result<(u32, Vec<u8>)> {
+        if open.fs != self.id {
+            return Err(Errno::EACCES);
         }
-        q.curmsgs = q.curmsgs.saturating_sub(1);
-        q.qsize_bytes = q.qsize_bytes.saturating_sub(msg.len());
-        Ok((prio, msg))
+        if !open.access.reads() {
+            return Err(Errno::EBADF);
+        }
+        let node = self.pinned_queue(open)?;
+        node.read_waiters
+            .wait(|| {
+                if !self.opens.borrow().contains_key(&open.id) {
+                    return Poll::Ready(Err(Errno::EBADF));
+                }
+                let mut q = node.inner.borrow_mut();
+                if let Some((&prio, _)) = q.messages.iter().next_back() {
+                    let list = q.messages.get_mut(&prio).expect("queue bucket");
+                    let msg = list.pop_front().expect("non-empty bucket");
+                    if list.is_empty() {
+                        q.messages.remove(&prio);
+                    }
+                    q.curmsgs = q.curmsgs.saturating_sub(1);
+                    q.qsize_bytes = q.qsize_bytes.saturating_sub(msg.len());
+                    drop(q);
+                    node.write_waiters.wake_all();
+                    return Poll::Ready(Ok((prio, msg)));
+                }
+                if nonblock {
+                    return Poll::Ready(Err(Errno::EAGAIN));
+                }
+                Poll::Pending
+            })
+            .await
     }
 
-    /// Inspect queue attributes (`mq_getattr(3)`).
-    pub fn getattr(&self, name: &str) -> Result<MqAttr> {
-        let queues = self.queues.borrow();
-        let q = queues.get(name).ok_or(Errno::ENOENT)?.borrow();
+    /// Inspect attributes of the queue pinned by `open` (`mq_getattr(3)`).
+    pub fn getattr(&self, open: &OpenRef) -> Result<MqAttr> {
+        let node = self.pinned_queue(open)?;
+        let q = node.inner.borrow();
         Ok(MqAttr {
             maxmsg: q.maxmsg,
             msgsize: q.msgsize,
@@ -181,17 +256,12 @@ impl MqueueFs {
         })
     }
 
-    fn new_open(
-        &self,
-        node: NodeId,
-        access: crate::Access,
-        queue: Option<Rc<RefCell<MqObject>>>,
-    ) -> OpenRef {
+    fn new_open(&self, node: NodeId, access: crate::Access, queue: Option<Rc<MqNode>>) -> OpenRef {
         let id = self.next_open.get();
         self.next_open.set(id + 1);
         let snapshot = queue
             .as_ref()
-            .map(|q| q.borrow().status_line())
+            .map(|q| q.inner.borrow().status_line())
             .unwrap_or_default();
         self.opens
             .borrow_mut()
@@ -235,7 +305,7 @@ impl Filesystem for MqueueFs {
                 return Err(Errno::ENOTDIR);
             }
             let queues = self.queues.borrow();
-            let q = queues.get(name).ok_or(Errno::ENOENT)?.borrow();
+            let q = queues.get(name).ok_or(Errno::ENOENT)?.inner.borrow();
             Ok(Entry {
                 handle: self.handle_for(q.ino),
                 metadata: q.metadata(),
@@ -269,7 +339,7 @@ impl Filesystem for MqueueFs {
                     stop: Some(Stop::Missing(0)),
                 });
             };
-            let q = q.borrow();
+            let q = q.inner.borrow();
             let entry = Entry {
                 handle: self.handle_for(q.ino),
                 metadata: q.metadata(),
@@ -331,7 +401,7 @@ impl Filesystem for MqueueFs {
             let queues = self.queues.borrow();
             queues
                 .get(&name)
-                .map(|q| q.borrow().metadata())
+                .map(|q| q.inner.borrow().metadata())
                 .ok_or(Errno::ESTALE)
         })
     }
@@ -364,7 +434,7 @@ impl Filesystem for MqueueFs {
                 .map(|(name, q)| DirEntry {
                     name: name.clone(),
                     node: NodeId {
-                        ino: q.borrow().ino,
+                        ino: q.inner.borrow().ino,
                         generation: PSEUDO_GENERATION,
                     },
                     file_type: FileType::File,
@@ -418,7 +488,7 @@ impl Filesystem for MqueueFs {
                 handle: self.handle_for(ino),
                 metadata: q.metadata(),
             };
-            let queue = Rc::new(RefCell::new(q));
+            let queue = MqNode::new(q);
             self.queues
                 .borrow_mut()
                 .insert(name.to_owned(), queue.clone());
@@ -476,7 +546,7 @@ impl Filesystem for MqueueFs {
                 return Err(Errno::ENOTDIR);
             }
             let mut queues = self.queues.borrow_mut();
-            let q = queues.get(name).ok_or(Errno::ENOENT)?.borrow();
+            let q = queues.get(name).ok_or(Errno::ENOENT)?.inner.borrow();
             // Sticky root directory `01777`: owner or root may unlink.
             if cred.identity.id != 0 && cred.identity.id != q.uid {
                 return Err(Errno::EPERM);
@@ -486,6 +556,7 @@ impl Filesystem for MqueueFs {
             queues
                 .remove(name)
                 .expect("named queue")
+                .inner
                 .borrow_mut()
                 .linked = false;
             self.ino_to_name.borrow_mut().remove(&ino);
@@ -589,7 +660,7 @@ impl Filesystem for MqueueFs {
                 .cloned()
                 .ok_or(Errno::ENOENT)?;
             {
-                let q = queue.borrow();
+                let q = queue.inner.borrow();
                 let node = os_core::permissions::Node::file(q.uid, q.gid, q.mode, String::new(), 0);
                 os_core::inode::may_open(&cred.identity, &node, access.mask())?;
             }
@@ -606,7 +677,7 @@ impl Filesystem for MqueueFs {
             let o = opens.get(&open.id).ok_or(Errno::EBADF)?;
             Ok(o.queue
                 .as_ref()
-                .map_or_else(|| self.root_meta(), |q| q.borrow().metadata()))
+                .map_or_else(|| self.root_meta(), |q| q.inner.borrow().metadata()))
         })
     }
 
@@ -630,7 +701,7 @@ impl Filesystem for MqueueFs {
             let o = opens.get_mut(&open.id).ok_or(Errno::EBADF)?;
             let q = o.queue.as_ref().ok_or(Errno::EISDIR)?;
             if offset == 0 {
-                o.snapshot = q.borrow().status_line();
+                o.snapshot = q.inner.borrow().status_line();
             }
             let bytes = &o.snapshot;
             if offset >= bytes.len() as u64 {
@@ -707,9 +778,110 @@ impl Filesystem for MqueueFs {
     fn release<'a>(&'a self, open: &'a OpenRef) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             if open.fs == self.id {
-                self.opens.borrow_mut().remove(&open.id);
+                let removed = self.opens.borrow_mut().remove(&open.id);
+                if let Some(OpenMq { queue: Some(q), .. }) = removed {
+                    q.read_waiters.wake_all();
+                    q.write_waiters.wake_all();
+                }
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::now_or_never;
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    #[test]
+    fn pinned_open_send_receive_enforces_access_survives_unlink_and_blocks_on_waitqueue() {
+        let mq = MqueueFs::new(FsId("mqueue".into()), Timespec { sec: 1, nsec: 0 });
+        let cred = Cred::root();
+        let mut rw = OpenOptions::new();
+        rw.read(true).write(true).create(true).create_new(true);
+        let (entry, open_old) = now_or_never(mq.create(&cred, &mq.root(), "q1", 0o600, &rw))
+            .unwrap()
+            .unwrap();
+
+        let mut ro = OpenOptions::new();
+        ro.read(true);
+        let open_ro = now_or_never(mq.open(&cred, &entry.handle, &ro))
+            .unwrap()
+            .unwrap();
+        let mut wo = OpenOptions::new();
+        wo.write(true);
+        let open_wo = now_or_never(mq.open(&cred, &entry.handle, &wo))
+            .unwrap()
+            .unwrap();
+
+        // Access mode checks enforce EBADF.
+        assert_eq!(
+            now_or_never(mq.send(&open_ro, 1, b"nope".to_vec(), true)),
+            Some(Err(Errno::EBADF))
+        );
+        assert_eq!(
+            now_or_never(mq.receive(&open_wo, true)),
+            Some(Err(Errno::EBADF))
+        );
+
+        // Blocking receive parks on WaitQueue and wakes when send delivers.
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut recv_fut = Box::pin(mq.receive(&open_ro, false));
+        assert!(recv_fut.as_mut().poll(&mut cx).is_pending());
+        now_or_never(mq.send(&open_wo, 5, b"hello".to_vec(), false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            recv_fut.as_mut().poll(&mut cx),
+            Poll::Ready(Ok((5, b"hello".to_vec())))
+        );
+        drop(recv_fut);
+
+        // Blocking send parks when queue is full (DEFAULT_MAXMSG) and wakes after receive.
+        for i in 0..DEFAULT_MAXMSG {
+            now_or_never(mq.send(&open_wo, 1, vec![i as u8], true))
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(
+            now_or_never(mq.send(&open_wo, 1, b"full".to_vec(), true)),
+            Some(Err(Errno::EAGAIN))
+        );
+        let mut send_fut = Box::pin(mq.send(&open_wo, 2, b"waited".to_vec(), false));
+        assert!(send_fut.as_mut().poll(&mut cx).is_pending());
+        let _ = now_or_never(mq.receive(&open_ro, true)).unwrap().unwrap();
+        assert_eq!(send_fut.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+        drop(send_fut);
+        // Drain remaining messages.
+        for _ in 0..DEFAULT_MAXMSG {
+            let _ = now_or_never(mq.receive(&open_ro, true)).unwrap().unwrap();
+        }
+
+        // Unlink "q1" and recreate a NEW queue named "q1": old OpenRef stays pinned to old queue!
+        now_or_never(mq.unlink(&cred, &mq.root(), "q1"))
+            .unwrap()
+            .unwrap();
+        let (_, open_new) = now_or_never(mq.create(&cred, &mq.root(), "q1", 0o600, &rw))
+            .unwrap()
+            .unwrap();
+        now_or_never(mq.send(&open_old, 3, b"old-queue".to_vec(), true))
+            .unwrap()
+            .unwrap();
+        now_or_never(mq.send(&open_new, 4, b"new-queue".to_vec(), true))
+            .unwrap()
+            .unwrap();
+        assert_eq!(mq.getattr(&open_old).unwrap().qsize_bytes, 9);
+        assert_eq!(mq.getattr(&open_new).unwrap().qsize_bytes, 9);
+        assert_eq!(
+            now_or_never(mq.receive(&open_old, true)).unwrap().unwrap(),
+            (3, b"old-queue".to_vec())
+        );
+        assert_eq!(
+            now_or_never(mq.receive(&open_new, true)).unwrap().unwrap(),
+            (4, b"new-queue".to_vec())
+        );
     }
 }

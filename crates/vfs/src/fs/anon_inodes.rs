@@ -142,12 +142,14 @@ impl AnonInodeOps for EventFd {
 }
 
 /// Linux `timerfd_create(2)` (`anon_inode:[timerfd]`).
-/// The injected clock is sampled on demand. A blocking timer read needs a
-/// host deadline notification to wake it when time advances.
+/// The injected clock is sampled on demand and wakes blocked readers when `notify_clock()` is
+/// invoked upon deadline expiry or when `settime()` arms/re-arms a due deadline.
 pub struct TimerFd {
     clock_id: u32,
     now_ns: Rc<dyn Fn() -> u64>,
+    on_deadline: Option<Rc<dyn Fn(Option<u64>)>>,
     state: RefCell<TimerFdState>,
+    readers: WaitQueue,
 }
 
 #[derive(Default)]
@@ -162,25 +164,74 @@ impl TimerFd {
         Rc::new(Self {
             clock_id,
             now_ns,
+            on_deadline: None,
             state: RefCell::new(TimerFdState::default()),
+            readers: WaitQueue::default(),
         })
+    }
+
+    /// Create a [`TimerFd`] with a host deadline callback invoked whenever the next absolute
+    /// expiry timestamp changes (`Some(deadline_ns)` when armed, `None` when disarmed).
+    pub fn with_deadline_hook(
+        clock_id: u32,
+        now_ns: Rc<dyn Fn() -> u64>,
+        on_deadline: Rc<dyn Fn(Option<u64>)>,
+    ) -> Rc<Self> {
+        Rc::new(Self {
+            clock_id,
+            now_ns,
+            on_deadline: Some(on_deadline),
+            state: RefCell::new(TimerFdState::default()),
+            readers: WaitQueue::default(),
+        })
+    }
+
+    /// Return the currently armed absolute expiry deadline in nanoseconds, if any.
+    pub fn next_expiry_ns(&self) -> Option<u64> {
+        self.state.borrow().next_expiry_ns
     }
 
     /// Arm (or disarm when `initial_ns == 0`) the timer relative to the current clock.
     pub fn settime(&self, initial_ns: u64, interval_ns: u64) {
-        let mut st = self.state.borrow_mut();
-        st.pending_ticks = 0;
-        st.interval_ns = interval_ns;
-        if initial_ns == 0 {
-            st.next_expiry_ns = None;
-        } else {
-            st.next_expiry_ns = Some((self.now_ns)().saturating_add(initial_ns));
+        let next_expiry = {
+            let mut st = self.state.borrow_mut();
+            st.pending_ticks = 0;
+            st.interval_ns = interval_ns;
+            if initial_ns == 0 {
+                st.next_expiry_ns = None;
+            } else {
+                st.next_expiry_ns = Some((self.now_ns)().saturating_add(initial_ns));
+            }
+            st.next_expiry_ns
+        };
+        self.notify_deadline(next_expiry);
+        self.notify_clock();
+    }
+
+    /// Notify the timer that the clock may have reached or passed its armed deadline,
+    /// advancing pending expirations, re-arming periodic intervals, and waking blocked readers.
+    pub fn notify_clock(&self) {
+        let (has_ticks, deadline_changed) = self.advance();
+        if let Some(next_deadline) = deadline_changed {
+            self.notify_deadline(next_deadline);
+        }
+        if has_ticks {
+            self.readers.wake_all();
+        }
+    }
+
+    fn notify_deadline(&self, deadline: Option<u64>) {
+        if let Some(hook) = &self.on_deadline {
+            hook(deadline);
         }
     }
 
     /// Return `(remaining_ns, interval_ns)` matching `timerfd_gettime(2)`.
     pub fn gettime(&self) -> (u64, u64) {
-        self.advance();
+        let (_, deadline_changed) = self.advance();
+        if let Some(next_deadline) = deadline_changed {
+            self.notify_deadline(next_deadline);
+        }
         let st = self.state.borrow();
         let now = (self.now_ns)();
         let rem = st
@@ -189,9 +240,11 @@ impl TimerFd {
         (rem, st.interval_ns)
     }
 
-    fn advance(&self) {
+    /// Advance pending expirations against `now_ns`. Returns `(has_pending_ticks, deadline_update)`.
+    fn advance(&self) -> (bool, Option<Option<u64>>) {
         let now = (self.now_ns)();
         let mut st = self.state.borrow_mut();
+        let mut deadline_changed = None;
         if let Some(exp) = st.next_expiry_ns
             && now >= exp
         {
@@ -204,7 +257,9 @@ impl TimerFd {
                 st.pending_ticks = st.pending_ticks.saturating_add(1);
                 st.next_expiry_ns = None;
             }
+            deadline_changed = Some(st.next_expiry_ns);
         }
+        (st.pending_ticks > 0, deadline_changed)
     }
 
     pub fn into_file(self: Rc<Self>) -> AnonInodeFile {
@@ -216,11 +271,20 @@ impl TimerFd {
 }
 
 impl AnonInodeOps for TimerFd {
+    fn read_async<'a>(&'a self, buf: &'a mut [u8], nonblock: bool) -> BoxFuture<'a, usize> {
+        Box::pin(wait_io(&self.readers, nonblock, move || {
+            self.read(buf, true)
+        }))
+    }
+
     fn read(&self, buf: &mut [u8], _nonblock: bool) -> Result<usize> {
         if buf.len() < 8 {
             return Err(Errno::EINVAL);
         }
-        self.advance();
+        let (_, deadline_changed) = self.advance();
+        if let Some(next_deadline) = deadline_changed {
+            self.notify_deadline(next_deadline);
+        }
         let mut st = self.state.borrow_mut();
         if st.pending_ticks == 0 {
             return Err(Errno::EAGAIN);
@@ -232,7 +296,10 @@ impl AnonInodeOps for TimerFd {
     }
 
     fn fdinfo(&self) -> Option<String> {
-        self.advance();
+        let (_, deadline_changed) = self.advance();
+        if let Some(next_deadline) = deadline_changed {
+            self.notify_deadline(next_deadline);
+        }
         let st = self.state.borrow();
         Some(format!(
             "clockid:\t{}\nticks:\t{}\nsettime flags:\t00\n",
@@ -459,5 +526,86 @@ mod tests {
             Poll::Ready(Ok(SIGNALFD_SIGINFO_SIZE))
         );
         assert_eq!(signal.readers.len(), 0);
+    }
+
+    #[test]
+    fn blocking_timerfd_waits_for_expiry_rearms_and_wakes_readers() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::Wake;
+
+        struct CountWake(AtomicUsize);
+        impl Wake for CountWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let clock = Rc::new(Cell::new(1_000u64));
+        let deadlines = Rc::new(RefCell::new(Vec::<Option<u64>>::new()));
+        let timer = TimerFd::with_deadline_hook(
+            1,
+            {
+                let c = Rc::clone(&clock);
+                Rc::new(move || c.get())
+            },
+            {
+                let d = Rc::clone(&deadlines);
+                Rc::new(move |exp| d.borrow_mut().push(exp))
+            },
+        );
+
+        let waker_ctr = Arc::new(CountWake(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&waker_ctr));
+        let mut cx = Context::from_waker(&waker);
+
+        // Non-blocking read returns EAGAIN immediately before expiry.
+        timer.settime(500, 200);
+        assert_eq!(timer.next_expiry_ns(), Some(1_500));
+        assert_eq!(*deadlines.borrow(), vec![Some(1_500)]);
+        let mut buf = [0u8; 8];
+        assert_eq!(
+            crate::now_or_never(timer.read_async(&mut buf, true)),
+            Some(Err(Errno::EAGAIN))
+        );
+
+        // Blocking read parks cleanly and does NOT wake before expiry.
+        let mut read_fut = timer.read_async(&mut buf, false);
+        assert!(read_fut.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(timer.readers.len(), 1);
+        clock.set(1_499);
+        timer.notify_clock();
+        assert_eq!(waker_ctr.0.load(Ordering::SeqCst), 0);
+        assert!(read_fut.as_mut().poll(&mut cx).is_pending());
+
+        // Advancing clock past 1500 + 200*2 (=1900) expires 3 ticks, rearms to 2100, and wakes reader.
+        clock.set(1_950);
+        timer.notify_clock();
+        assert_eq!(waker_ctr.0.load(Ordering::SeqCst), 1);
+        assert_eq!(timer.next_expiry_ns(), Some(2_100));
+        assert_eq!(*deadlines.borrow(), vec![Some(1_500), Some(2_100)]);
+        assert_eq!(read_fut.as_mut().poll(&mut cx), Poll::Ready(Ok(8)));
+        drop(read_fut);
+        assert_eq!(u64::from_le_bytes(buf), 3);
+        assert_eq!(timer.readers.len(), 0);
+
+        // Rearming with a shorter one-shot deadline notifies hook and wakes on expiry.
+        let mut read_fut2 = timer.read_async(&mut buf, false);
+        assert!(read_fut2.as_mut().poll(&mut cx).is_pending());
+        timer.settime(50, 0);
+        assert_eq!(timer.next_expiry_ns(), Some(2_000));
+        clock.set(2_000);
+        timer.notify_clock();
+        assert_eq!(read_fut2.as_mut().poll(&mut cx), Poll::Ready(Ok(8)));
+        drop(read_fut2);
+        assert_eq!(u64::from_le_bytes(buf), 1);
+        assert_eq!(timer.next_expiry_ns(), None);
+
+        // Cancellation cleanly removes the waiter.
+        let mut cancelled = timer.read_async(&mut buf, false);
+        assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(timer.readers.len(), 1);
+        drop(cancelled);
+        assert_eq!(timer.readers.len(), 0);
     }
 }

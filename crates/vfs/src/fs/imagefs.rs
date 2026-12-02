@@ -14,7 +14,6 @@ use os_core::inode;
 use os_core::permissions::{EXEC, Node, READ};
 use os_core::xattr::{self, Space};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
@@ -26,6 +25,9 @@ const GENERATION: u64 = 1;
 const BLOCK_SIZE: u64 = 4096;
 const CHUNK_SIZE_MIN: u32 = 64 * 1024;
 const CHUNK_SIZE_MAX: u32 = 1024 * 1024;
+const MANIFEST_MAX: usize = 4 * 1024 * 1024;
+const ENTRIES_MAX: usize = 16_384;
+const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 /// Per-file chunk verification manifest carried by Release v2 [`ImageFs`] nodes (Blueprint §2.4).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +75,9 @@ fn validate_chunk_manifest(
             if !is_lower_hex_sha256(sha) {
                 return Err(Errno::EINVAL);
             }
+            if size == 0 && (sha != EMPTY_SHA256 || !chunks.is_empty()) {
+                return Err(Errno::EINVAL);
+            }
             if chunks.len() == 1 && chunks[0] != sha {
                 return Err(Errno::EINVAL);
             }
@@ -97,7 +102,7 @@ pub trait BlobStore {
 
     /// Chunk-verified range read: fetches aligned covering chunks via [`BlobStore::read_at`],
     /// verifies every chunk's SHA-256 digest against `manifest.chunks` before exposing any byte,
-    /// and slices only the requested range into `buf`.
+    /// and slices only the requested range into `buf`. Fails closed (`EIO`) if `manifest` is absent.
     fn read_verified_at<'a>(
         &'a self,
         blob_id: &'a str,
@@ -106,7 +111,7 @@ pub trait BlobStore {
         buf: &'a mut [u8],
     ) -> BoxFuture<'a, usize> {
         let Some(manifest) = manifest else {
-            return self.read_at(blob_id, offset, buf);
+            return Box::pin(async { Err(Errno::EIO) });
         };
         Box::pin(async move {
             if buf.is_empty() || offset >= manifest.size {
@@ -320,6 +325,7 @@ struct RuntimeState {
 pub struct ImageFs<B> {
     fs_id: FsId,
     global_identity: bool,
+    allow_unverified_assets: bool,
     nodes: HashMap<u64, ImageNode>,
     path_index: BTreeMap<String, u64>,
     total_bytes: u64,
@@ -368,6 +374,88 @@ fn carve(locks: &mut Vec<Lock>, owner: u64, family: LockFamily, range: LockRange
     locks.extend(pieces);
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictCompositionJson {
+    entries: BTreeMap<String, StrictCompositionEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictCompositionEntry {
+    path: String,
+    uid: u32,
+    gid: u32,
+    mode: u16,
+    node: StrictCompositionNode,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+enum StrictCompositionNode {
+    Directory,
+    File {
+        sha256: String,
+        size: u64,
+        chunk_size: u32,
+        chunks: Vec<String>,
+    },
+    Symlink {
+        target: String,
+    },
+}
+
+fn validate_composition_symlinks(by_path: &BTreeMap<String, ImageEntry>) -> Result<()> {
+    for (entry_path, entry) in by_path {
+        if !matches!(entry.node, ImageNodeKind::Symlink { .. }) {
+            continue;
+        }
+        let mut stack: Vec<String> = Vec::new();
+        let mut pending: Vec<String> = entry_path[1..]
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        pending.reverse();
+        let mut hops = 0usize;
+        while let Some(part) = pending.pop() {
+            match part.as_str() {
+                "" | "." => continue,
+                ".." => {
+                    stack.pop();
+                    continue;
+                }
+                _ => stack.push(part),
+            }
+            let current = if stack.is_empty() {
+                "/".to_string()
+            } else {
+                format!("/{}", stack.join("/"))
+            };
+            let target_entry = by_path.get(&current).ok_or(Errno::EINVAL)?;
+            if let ImageNodeKind::Symlink { target } = &target_entry.node {
+                hops += 1;
+                if hops > 40 {
+                    return Err(Errno::ELOOP);
+                }
+                if target.starts_with('/') {
+                    stack.clear();
+                } else {
+                    stack.pop();
+                }
+                let mut rel: Vec<String> = target
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                rel.reverse();
+                pending.extend(rel);
+            }
+        }
+    }
+    Ok(())
+}
+
 impl<B: BlobStore> ImageFs<B> {
     pub fn new(
         fs_id: FsId,
@@ -375,6 +463,29 @@ impl<B: BlobStore> ImageFs<B> {
         mounted_at: Timespec,
         entries: impl IntoIterator<Item = ImageEntry>,
         blobs: B,
+    ) -> Result<Self> {
+        Self::build_tree(
+            fs_id,
+            global_identity,
+            mounted_at,
+            entries,
+            blobs,
+            true,
+            false,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_tree(
+        fs_id: FsId,
+        global_identity: bool,
+        mounted_at: Timespec,
+        entries: impl IntoIterator<Item = ImageEntry>,
+        blobs: B,
+        synthesize_ancestors: bool,
+        require_verified_files: bool,
+        allow_unverified_assets: bool,
     ) -> Result<Self> {
         let mut by_path: BTreeMap<String, ImageEntry> = BTreeMap::new();
         for entry in entries {
@@ -384,26 +495,40 @@ impl<B: BlobStore> ImageFs<B> {
             if let ImageNodeKind::Symlink { target } = &entry.node {
                 inode::check_link_target(target)?;
             }
-            if let ImageNodeKind::File { size, .. } = &entry.node
-                && *size > FILE_MAX
+            if let ImageNodeKind::File {
+                size, chunk_size, ..
+            } = &entry.node
             {
-                return Err(Errno::EFBIG);
+                if *size > FILE_MAX {
+                    return Err(Errno::EFBIG);
+                }
+                if require_verified_files && chunk_size.is_none() {
+                    return Err(Errno::EINVAL);
+                }
             }
             if by_path.insert(entry.path.clone(), entry).is_some() {
                 return Err(Errno::EINVAL);
             }
+            if by_path.len() > ENTRIES_MAX {
+                return Err(Errno::EINVAL);
+            }
         }
 
-        // Synthesize missing ancestor directories (0o755 root:root) so partial compositions work
-        // cleanly while rejecting non-directory ancestors.
-        by_path.entry("/".to_string()).or_insert(ImageEntry {
-            path: "/".to_string(),
-            uid: 0,
-            gid: 0,
-            mode: 0o755,
-            node: ImageNodeKind::Directory,
-        });
-        if !matches!(by_path["/"].node, ImageNodeKind::Directory) {
+        if synthesize_ancestors {
+            // Synthesize missing ancestor directories (0o755 root:root) for partial synthetic trees
+            // while rejecting non-directory ancestors.
+            by_path.entry("/".to_string()).or_insert(ImageEntry {
+                path: "/".to_string(),
+                uid: 0,
+                gid: 0,
+                mode: 0o755,
+                node: ImageNodeKind::Directory,
+            });
+        }
+        if !by_path
+            .get("/")
+            .is_some_and(|root| matches!(root.node, ImageNodeKind::Directory))
+        {
             return Err(Errno::EINVAL);
         }
 
@@ -418,7 +543,7 @@ impl<B: BlobStore> ImageFs<B> {
                             return Err(Errno::EINVAL);
                         }
                     }
-                    None => {
+                    None if synthesize_ancestors => {
                         by_path.insert(
                             par.to_string(),
                             ImageEntry {
@@ -430,9 +555,13 @@ impl<B: BlobStore> ImageFs<B> {
                             },
                         );
                     }
+                    None => return Err(Errno::EINVAL),
                 }
                 cur = par;
             }
+        }
+        if !synthesize_ancestors {
+            validate_composition_symlinks(&by_path)?;
         }
 
         let mut path_index: BTreeMap<String, u64> = BTreeMap::new();
@@ -466,7 +595,7 @@ impl<B: BlobStore> ImageFs<B> {
                     chunks,
                 } => {
                     let manifest = validate_chunk_manifest(blob_id, *size, *chunk_size, chunks)?;
-                    total_bytes = total_bytes.saturating_add(*size);
+                    total_bytes = total_bytes.checked_add(*size).ok_or(Errno::EFBIG)?;
                     (
                         Node::file(entry.uid, entry.gid, entry.mode, blob_id.clone(), *size),
                         *size,
@@ -515,6 +644,7 @@ impl<B: BlobStore> ImageFs<B> {
         Ok(Self {
             fs_id,
             global_identity,
+            allow_unverified_assets,
             nodes,
             path_index,
             total_bytes,
@@ -528,7 +658,8 @@ impl<B: BlobStore> ImageFs<B> {
         })
     }
 
-    /// Construct [`ImageFs`] from `os_image::Composition` JSON (`{"entries": {...}}`, `{...}`, or `[...]`).
+    /// Construct [`ImageFs`] from canonical `os_image::Composition` JSON (`{"entries": {...}}`)
+    /// enforcing strict schema, chunk manifests, explicit ancestors, and in-tree symlinks.
     pub fn from_composition_json(
         fs_id: FsId,
         global_identity: bool,
@@ -536,16 +667,57 @@ impl<B: BlobStore> ImageFs<B> {
         json_text: &str,
         blobs: B,
     ) -> Result<Self> {
-        let value: Value = serde_json::from_str(json_text).map_err(|_| Errno::EINVAL)?;
-        let entries_val = value.get("entries").unwrap_or(&value);
-        let entries: Vec<ImageEntry> = if entries_val.is_object() {
-            let map: BTreeMap<String, ImageEntry> =
-                serde_json::from_value(entries_val.clone()).map_err(|_| Errno::EINVAL)?;
-            map.into_values().collect()
-        } else {
-            serde_json::from_value(entries_val.clone()).map_err(|_| Errno::EINVAL)?
-        };
-        Self::new(fs_id, global_identity, mounted_at, entries, blobs)
+        if json_text.len() > MANIFEST_MAX {
+            return Err(Errno::EINVAL);
+        }
+        let parsed: StrictCompositionJson =
+            serde_json::from_str(json_text).map_err(|_| Errno::EINVAL)?;
+        if parsed.entries.len() > ENTRIES_MAX {
+            return Err(Errno::EINVAL);
+        }
+        let mut entries = Vec::with_capacity(parsed.entries.len());
+        for (map_key, entry) in parsed.entries {
+            if map_key != entry.path {
+                return Err(Errno::EINVAL);
+            }
+            let node = match entry.node {
+                StrictCompositionNode::Directory => ImageNodeKind::Directory,
+                StrictCompositionNode::File {
+                    sha256,
+                    size,
+                    chunk_size,
+                    chunks,
+                } => {
+                    if !is_lower_hex_sha256(&sha256) {
+                        return Err(Errno::EINVAL);
+                    }
+                    ImageNodeKind::File {
+                        blob_id: sha256,
+                        size,
+                        chunk_size: Some(chunk_size),
+                        chunks,
+                    }
+                }
+                StrictCompositionNode::Symlink { target } => ImageNodeKind::Symlink { target },
+            };
+            entries.push(ImageEntry {
+                path: entry.path,
+                uid: entry.uid,
+                gid: entry.gid,
+                mode: entry.mode,
+                node,
+            });
+        }
+        Self::build_tree(
+            fs_id,
+            global_identity,
+            mounted_at,
+            entries,
+            blobs,
+            false,
+            true,
+            false,
+        )
     }
 
     /// Construct [`ImageFs`] from unsigned local build assets matching the merged-`/usr` tree.
@@ -844,8 +1016,10 @@ impl<B: BlobStore> ImageFs<B> {
             }
         }
 
-        Self::new(fs_id, true, mounted_at, entries, blobs)
-            .expect("built-in system image tree is valid")
+        Self::build_tree(
+            fs_id, true, mounted_at, entries, blobs, true, false, true,
+        )
+        .expect("built-in system image tree is valid")
     }
 
     pub fn handle_at(&self, path: &str) -> Option<Handle> {
@@ -1525,14 +1699,18 @@ impl<B: BlobStore> Filesystem for ImageFs<B> {
             }
             let max_len =
                 usize::try_from(node.size - offset).map_or(buf.len(), |r| r.min(buf.len()));
-            self.blobs
-                .read_verified_at(
-                    blob_id,
-                    node.chunk_manifest.as_ref(),
-                    offset,
-                    &mut buf[..max_len],
-                )
-                .await
+            if node.chunk_manifest.is_none() && self.allow_unverified_assets {
+                self.blobs.read_at(blob_id, offset, &mut buf[..max_len]).await
+            } else {
+                self.blobs
+                    .read_verified_at(
+                        blob_id,
+                        node.chunk_manifest.as_ref(),
+                        offset,
+                        &mut buf[..max_len],
+                    )
+                    .await
+            }
         })
     }
 
@@ -1964,5 +2142,117 @@ mod tests {
             MemoryBlobStore::new(),
         );
         assert!(ok.is_ok());
+    }
+
+    #[test]
+    fn from_composition_json_validates_strictly_and_read_verified_at_fails_closed() {
+        let payload = b"verified-composition-file";
+        let sha = sha256_hex(payload);
+
+        // Rejects non-canonical bare array, bare map, unknown fields, mismatched key,
+        // missing chunk manifest, missing ancestor directory, and dangling symlink.
+        let invalid_cases = [
+            // Bare array (retired legacy form)
+            serde_json::json!([
+                { "path": "/", "uid": 0, "gid": 0, "mode": 0o755, "node": { "type": "directory" } }
+            ])
+            .to_string(),
+            // Bare map without "entries" wrapper
+            serde_json::json!({
+                "/": { "path": "/", "uid": 0, "gid": 0, "mode": 0o755, "node": { "type": "directory" } }
+            })
+            .to_string(),
+            // Unknown top-level field
+            serde_json::json!({
+                "entries": {
+                    "/": { "path": "/", "uid": 0, "gid": 0, "mode": 0o755, "node": { "type": "directory" } }
+                },
+                "extra": true
+            })
+            .to_string(),
+            // Map key != entry.path
+            serde_json::json!({
+                "entries": {
+                    "/": { "path": "/", "uid": 0, "gid": 0, "mode": 0o755, "node": { "type": "directory" } },
+                    "/a": { "path": "/b", "uid": 0, "gid": 0, "mode": 0o755, "node": { "type": "directory" } }
+                }
+            })
+            .to_string(),
+            // File missing chunk_size/chunks
+            serde_json::json!({
+                "entries": {
+                    "/": { "path": "/", "uid": 0, "gid": 0, "mode": 0o755, "node": { "type": "directory" } },
+                    "/f": { "path": "/f", "uid": 0, "gid": 0, "mode": 0o644, "node": { "type": "file", "sha256": sha, "size": payload.len() } }
+                }
+            })
+            .to_string(),
+            // Missing explicit ancestor directory "/sub"
+            serde_json::json!({
+                "entries": {
+                    "/": { "path": "/", "uid": 0, "gid": 0, "mode": 0o755, "node": { "type": "directory" } },
+                    "/sub/f": { "path": "/sub/f", "uid": 0, "gid": 0, "mode": 0o644, "node": { "type": "file", "sha256": sha, "size": payload.len(), "chunk_size": 65536, "chunks": [sha] } }
+                }
+            })
+            .to_string(),
+            // Dangling symlink outside composition
+            serde_json::json!({
+                "entries": {
+                    "/": { "path": "/", "uid": 0, "gid": 0, "mode": 0o755, "node": { "type": "directory" } },
+                    "/link": { "path": "/link", "uid": 0, "gid": 0, "mode": 0o777, "node": { "type": "symlink", "target": "/nonexistent" } }
+                }
+            })
+            .to_string(),
+        ];
+        for (i, bad_json) in invalid_cases.iter().enumerate() {
+            let res = ImageFs::from_composition_json(
+                FsId("image:strict".into()),
+                true,
+                Timespec::default(),
+                bad_json,
+                MemoryBlobStore::new(),
+            );
+            assert!(res.is_err(), "case {i} unexpectedly succeeded");
+        }
+
+        // Default BlobStore::read_verified_at MUST fail closed (EIO) when manifest is None.
+        let mut store = MemoryBlobStore::new();
+        store.insert("raw-blob", b"secret-unverified".to_vec());
+        let mut buf = [0u8; 16];
+        assert_eq!(
+            now_or_never(store.read_verified_at("raw-blob", None, 0, &mut buf)).unwrap(),
+            Err(Errno::EIO)
+        );
+
+        // Even an ImageFs::new entry constructed without a ChunkManifest fails closed on read_at.
+        let fs = ImageFs::new(
+            FsId("image:nomanifest".into()),
+            true,
+            Timespec::default(),
+            [ImageEntry {
+                path: "/unverified".into(),
+                uid: 0,
+                gid: 0,
+                mode: 0o644,
+                node: ImageNodeKind::File {
+                    blob_id: "raw-blob".into(),
+                    size: 17,
+                    chunk_size: None,
+                    chunks: Vec::new(),
+                },
+            }],
+            store,
+        )
+        .unwrap();
+        let cred = Cred::root();
+        let e = now_or_never(fs.lookup(&cred, &fs.root(), "unverified"))
+            .unwrap()
+            .unwrap();
+        let mut ro = OpenOptions::new();
+        ro.read(true);
+        let open = now_or_never(fs.open(&cred, &e.handle, &ro)).unwrap().unwrap();
+        assert_eq!(
+            now_or_never(fs.read_at(&open, &mut buf, 0)).unwrap(),
+            Err(Errno::EIO)
+        );
     }
 }

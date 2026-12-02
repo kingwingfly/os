@@ -116,8 +116,20 @@ impl Default for OciTarExportOptions {
     }
 }
 
+/// Streaming export metadata returned by [`export_cowfs_oci_tar_layer_to_writer`] without
+/// buffering the entire exported layer in memory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OciExportedLayerMeta {
+    pub media_type: String,
+    pub diff_id: String,
+    pub blob_digest: String,
+    pub blob_size: u64,
+    pub uncompressed_size: u64,
+    pub entries_exported: u64,
+}
+
 /// Result of [`export_cowfs_oci_tar_layer`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OciExportedLayer {
     pub bytes: Vec<u8>,
     pub media_type: String,
@@ -1201,6 +1213,7 @@ async fn write_tar_entries<H: HeadStore + 'static, P: PackStore + 'static, W: Wr
     let mut builder = tar::Builder::new(writer);
     let mut seen_inodes: HashMap<u64, String> = HashMap::new();
     let mut exported = 0u64;
+    let mut chunk = vec![0u8; 64 * 1024];
 
     for node in nodes {
         match node {
@@ -1255,28 +1268,6 @@ async fn write_tar_entries<H: HeadStore + 'static, P: PackStore + 'static, W: Wr
                 let mut read_opts = OpenOptions::new();
                 read_opts.read(true);
                 let open_ref = fs.open(cred, &handle, &read_opts).await?;
-                let mut file_bytes = Vec::with_capacity(size.min(1024 * 1024) as usize);
-                let mut offset = 0u64;
-                let mut chunk = vec![0u8; 64 * 1024];
-                let read_res: Result<()> = async {
-                    while offset < size {
-                        let want = (size - offset).min(chunk.len() as u64) as usize;
-                        let n = fs.read_at(&open_ref, &mut chunk[..want], offset).await?;
-                        if n == 0 {
-                            break;
-                        }
-                        file_bytes.extend_from_slice(&chunk[..n]);
-                        offset += n as u64;
-                    }
-                    Ok(())
-                }
-                .await;
-                let rel_res = fs.release(&open_ref).await;
-                read_res?;
-                rel_res?;
-                if file_bytes.len() as u64 != size {
-                    return Err(Errno::EIO);
-                }
                 let mut hdr = tar::Header::new_gnu();
                 hdr.set_entry_type(tar::EntryType::Regular);
                 hdr.set_size(size);
@@ -1284,10 +1275,66 @@ async fn write_tar_entries<H: HeadStore + 'static, P: PackStore + 'static, W: Wr
                 hdr.set_uid(u64::from(uid));
                 hdr.set_gid(u64::from(gid));
                 hdr.set_mtime(if opts.reproducible { 0 } else { mtime });
-                hdr.set_cksum();
-                builder
-                    .append_data(&mut hdr, &path, Cursor::new(&file_bytes))
-                    .map_err(|_| Errno::EIO)?;
+                let stream_res: Result<()> = async {
+                    if hdr.set_path(&path).is_err() {
+                        let path_bytes = path.as_bytes();
+                        let max_name = hdr.as_old().name.len();
+                        let truncated = match std::str::from_utf8(
+                            &path_bytes[..max_name.min(path_bytes.len())],
+                        ) {
+                            Ok(s) => s,
+                            Err(e) => std::str::from_utf8(&path_bytes[..e.valid_up_to()])
+                                .unwrap_or("long"),
+                        };
+                        let mut long_hdr = tar::Header::new_gnu();
+                        long_hdr.set_entry_type(tar::EntryType::GNULongName);
+                        long_hdr.set_size((path_bytes.len() as u64).saturating_add(1));
+                        long_hdr.set_mode(0o644);
+                        long_hdr.set_uid(0);
+                        long_hdr.set_gid(0);
+                        long_hdr.set_mtime(0);
+                        long_hdr.set_cksum();
+                        let mut long_data = Vec::with_capacity(path_bytes.len() + 1);
+                        long_data.extend_from_slice(path_bytes);
+                        long_data.push(0);
+                        builder
+                            .append_data(&mut long_hdr, "././@LongLink", Cursor::new(&long_data))
+                            .map_err(|_| Errno::EIO)?;
+                        hdr.set_path(truncated).map_err(|_| Errno::EINVAL)?;
+                    }
+                    hdr.set_cksum();
+                    builder
+                        .get_mut()
+                        .write_all(hdr.as_bytes())
+                        .map_err(|_| Errno::EIO)?;
+
+                    let mut offset = 0u64;
+                    while offset < size {
+                        let want = (size - offset).min(chunk.len() as u64) as usize;
+                        let n = fs.read_at(&open_ref, &mut chunk[..want], offset).await?;
+                        if n == 0 {
+                            return Err(Errno::EIO);
+                        }
+                        builder
+                            .get_mut()
+                            .write_all(&chunk[..n])
+                            .map_err(|_| Errno::EIO)?;
+                        offset += n as u64;
+                    }
+                    let rem = (size % 512) as usize;
+                    if rem != 0 {
+                        let pad = [0u8; 512];
+                        builder
+                            .get_mut()
+                            .write_all(&pad[..512 - rem])
+                            .map_err(|_| Errno::EIO)?;
+                    }
+                    Ok(())
+                }
+                .await;
+                let rel_res = fs.release(&open_ref).await;
+                stream_res?;
+                rel_res?;
                 seen_inodes.insert(ino, path);
                 exported += 1;
             }
@@ -1318,18 +1365,23 @@ async fn write_tar_entries<H: HeadStore + 'static, P: PackStore + 'static, W: Wr
     Ok((inner, exported))
 }
 
-/// Export a pinned [`CowFs`] tree as a reproducible OCI tar or tar+gzip layer, simultaneously
-/// computing the exact uncompressed `DiffID` and compressed blob SHA-256 digest.
-pub async fn export_cowfs_oci_tar_layer<H: HeadStore + 'static, P: PackStore + 'static>(
+/// Stream a pinned [`CowFs`] tree as a reproducible OCI tar or tar+gzip layer directly into
+/// `sink` in bounded 64 KiB file chunks without buffering whole files or the final archive in RAM.
+pub async fn export_cowfs_oci_tar_layer_to_writer<
+    H: HeadStore + 'static,
+    P: PackStore + 'static,
+    W: Write,
+>(
     fs: &CowFs<H, P>,
     opts: &OciTarExportOptions,
-) -> Result<OciExportedLayer> {
+    sink: W,
+) -> Result<(W, OciExportedLayerMeta)> {
     let cred = root_cred_zero_umask();
     let mut nodes = Vec::new();
     collect_canonical_tree(fs, &cred, fs.root(), String::new(), &mut nodes).await?;
 
     if opts.compress {
-        let compressed_writer = HashingWriter::new(Vec::<u8>::new());
+        let compressed_writer = HashingWriter::new(sink);
         let gz_writer = GzBuilder::new()
             .mtime(0)
             .operating_system(3)
@@ -1339,31 +1391,53 @@ pub async fn export_cowfs_oci_tar_layer<H: HeadStore + 'static, P: PackStore + '
             write_tar_entries(fs, &cred, nodes, opts, tar_hashing).await?;
         let (gz_writer, diff_id, uncompressed_size) = tar_hashing.finish();
         let compressed_writer = gz_writer.finish().map_err(|_| Errno::EIO)?;
-        let (bytes, blob_digest, blob_size) = compressed_writer.finish();
-        Ok(OciExportedLayer {
-            bytes,
-            media_type: OCI_LAYER_TAR_GZIP_MEDIA_TYPE.into(),
-            diff_id,
-            blob_digest,
-            blob_size,
-            uncompressed_size,
-            entries_exported,
-        })
+        let (sink, blob_digest, blob_size) = compressed_writer.finish();
+        Ok((
+            sink,
+            OciExportedLayerMeta {
+                media_type: OCI_LAYER_TAR_GZIP_MEDIA_TYPE.into(),
+                diff_id,
+                blob_digest,
+                blob_size,
+                uncompressed_size,
+                entries_exported,
+            },
+        ))
     } else {
-        let raw_writer = HashingWriter::new(Vec::<u8>::new());
+        let raw_writer = HashingWriter::new(sink);
         let (raw_writer, entries_exported) =
             write_tar_entries(fs, &cred, nodes, opts, raw_writer).await?;
-        let (bytes, digest, size) = raw_writer.finish();
-        Ok(OciExportedLayer {
-            bytes,
-            media_type: OCI_LAYER_TAR_MEDIA_TYPE.into(),
-            diff_id: digest.clone(),
-            blob_digest: digest,
-            blob_size: size,
-            uncompressed_size: size,
-            entries_exported,
-        })
+        let (sink, digest, size) = raw_writer.finish();
+        Ok((
+            sink,
+            OciExportedLayerMeta {
+                media_type: OCI_LAYER_TAR_MEDIA_TYPE.into(),
+                diff_id: digest.clone(),
+                blob_digest: digest,
+                blob_size: size,
+                uncompressed_size: size,
+                entries_exported,
+            },
+        ))
     }
+}
+
+/// Export a pinned [`CowFs`] tree as a reproducible OCI tar or tar+gzip layer, simultaneously
+/// computing the exact uncompressed `DiffID` and compressed blob SHA-256 digest.
+pub async fn export_cowfs_oci_tar_layer<H: HeadStore + 'static, P: PackStore + 'static>(
+    fs: &CowFs<H, P>,
+    opts: &OciTarExportOptions,
+) -> Result<OciExportedLayer> {
+    let (bytes, meta) = export_cowfs_oci_tar_layer_to_writer(fs, opts, Vec::<u8>::new()).await?;
+    Ok(OciExportedLayer {
+        bytes,
+        media_type: meta.media_type,
+        diff_id: meta.diff_id,
+        blob_digest: meta.blob_digest,
+        blob_size: meta.blob_size,
+        uncompressed_size: meta.uncompressed_size,
+        entries_exported: meta.entries_exported,
+    })
 }
 
 /// Build a canonical OCI Image Config (`application/vnd.oci.image.config.v1+json`) from layer

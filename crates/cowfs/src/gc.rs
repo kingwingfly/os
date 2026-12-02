@@ -99,11 +99,19 @@ pub async fn collect_garbage_with_grace<H: HeadStore, P: PackStore>(
         }
     }
 
+    // Release `keep_blocks` and `all_roots` immediately after mark traversal so sweep/pack
+    // listing does not overlap with the full live block digest set in wasm32 memory.
+    let live_blocks = keep_blocks.len();
+    drop(keep_blocks);
+    drop(all_roots);
+
     let mut swept_set: HashSet<PackId> = head_store
         .sweep_metadata(&keep_nodes, &keep_packs, now, grace_window_secs)
         .await?
         .into_iter()
         .collect();
+    let live_nodes = keep_nodes.len();
+    drop(keep_nodes);
 
     // Unlink any genuine unindexed crash-orphan packs in `PackStore` (packs written just before
     // a crash prior to `commit_head`). Confirm orphan status authoritatively against `HeadStore`'s
@@ -132,8 +140,8 @@ pub async fn collect_garbage_with_grace<H: HeadStore, P: PackStore>(
 
     Ok(GcReport {
         live_roots,
-        live_nodes: keep_nodes.len(),
-        live_blocks: keep_blocks.len(),
+        live_nodes,
+        live_blocks,
         live_packs: keep_packs.len(),
         swept_packs,
     })

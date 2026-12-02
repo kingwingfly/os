@@ -714,6 +714,11 @@ fn incompatible_store_versions_preserve_metadata_and_file_bytes() {
                 sim.mount_opfs(2, grant(&owner, false, true), 2).await,
                 Err(Errno::EPROTONOSUPPORT)
             ));
+            // Already-mounted HostFs::ensure_version must also fail closed on both older and newer versions.
+            assert_eq!(
+                fs.lookup(&owner, &fs.root(), "keep.txt").await.err(),
+                Some(Errno::EPROTONOSUPPORT)
+            );
             assert_eq!(sim.raw_version(), Some(version));
             assert_eq!(sim.raw_header(), before);
             assert_eq!(sim.raw_inode(ino).as_ref(), Some(&metadata));

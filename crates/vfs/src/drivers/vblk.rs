@@ -585,9 +585,33 @@ impl<D: DeviceBackend> DeviceBackend for VblkDeviceBackend<D> {
         want_writable: bool,
     ) -> Result<Option<Box<dyn std::any::Any>>> {
         if parse_vblk_rdev(rdev).is_some() {
-            return Ok(None);
+            let Some(reg) = &self.registry else {
+                return Err(Errno::EOPNOTSUPP);
+            };
+            let guard = reg.acquire_lease(rdev, want_writable)?;
+            return Ok(Some(Box::new(guard)));
         }
         self.inner.acquire_device_mount_guard(rdev, want_writable)
+    }
+}
+
+/// RAII generation-pinned lease guard held by stacking consumers (such as `dm-crypt` or mounts)
+/// on a `/dev/vdN` virtual block device so `VblkRegistry::detach` refuses with `EBUSY` until the
+/// consumer tears down.
+pub struct VblkLeaseGuard {
+    registry: Rc<VblkRegistry>,
+    slot: String,
+    instance_id: u64,
+}
+
+impl Drop for VblkLeaseGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slots) = self.registry.devices.try_borrow_mut()
+            && let Some(slot) = slots.get_mut(&self.slot)
+            && slot.instance_id == self.instance_id
+        {
+            slot.active_leases = slot.active_leases.saturating_sub(1);
+        }
     }
 }
 
@@ -595,6 +619,7 @@ impl<D: DeviceBackend> DeviceBackend for VblkDeviceBackend<D> {
 #[derive(Default)]
 struct Slot {
     instance_id: u64,
+    active_leases: usize,
     device: Option<Rc<dyn VolumeDevice>>,
 }
 #[derive(Default)]
@@ -645,13 +670,43 @@ impl VblkRegistry {
         self.attach_named(name, device)
     }
 
+    /// Acquire a generation-pinned lease on a registered `/dev/vdN` device for stacking consumers
+    /// (e.g., `dm-crypt`), refusing `VblkRegistry::detach` with `EBUSY` until the guard drops.
+    pub fn acquire_lease(
+        self: &Rc<Self>,
+        rdev: &str,
+        want_writable: bool,
+    ) -> Result<VblkLeaseGuard> {
+        let name = parse_vblk_rdev(rdev).ok_or(Errno::ENODEV)?;
+        let dev = self.device_for_rdev(rdev)?;
+        if want_writable && dev.is_read_only() {
+            return Err(Errno::EROFS);
+        }
+        let mut slots = self.devices.borrow_mut();
+        let slot = slots.get_mut(name).ok_or(Errno::ENODEV)?;
+        if slot.device.is_none() {
+            return Err(Errno::ENODEV);
+        }
+        let instance_id = slot.instance_id;
+        slot.active_leases = slot.active_leases.saturating_add(1);
+        Ok(VblkLeaseGuard {
+            registry: Rc::clone(self),
+            slot: name.to_owned(),
+            instance_id,
+        })
+    }
+
     pub fn detach(&self, name: &str) -> Result<()> {
-        self.devices
-            .borrow_mut()
-            .get_mut(name)
-            .and_then(|s| s.device.take())
-            .map(|_| ())
-            .ok_or(Errno::ENODEV)
+        let mut slots = self.devices.borrow_mut();
+        let slot = slots.get_mut(name).ok_or(Errno::ENODEV)?;
+        if slot.device.is_none() {
+            return Err(Errno::ENODEV);
+        }
+        if slot.active_leases > 0 {
+            return Err(Errno::EBUSY);
+        }
+        slot.device = None;
+        Ok(())
     }
     pub fn get(&self, name: &str) -> Option<Rc<dyn VolumeDevice>> {
         self.devices.borrow().get(name)?.device.clone()

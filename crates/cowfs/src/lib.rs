@@ -60,10 +60,10 @@ pub use oci_snapshot::{
     pull_cowfs_snapshot, push_cowfs_snapshot,
 };
 pub use oci_tar::{
-    OciExportedLayer, OciImportReport, OciTarExportOptions, OciTarImportOptions, OciTarLayerInput,
-    SetuidPolicy, SymlinkPolicy, build_oci_image_config, build_oci_image_manifest,
-    export_and_push_oci_image, export_cowfs_oci_tar_layer, import_oci_tar_layers,
-    import_oci_tar_layers_into_cowfs,
+    OciExportedLayer, OciExportedLayerMeta, OciImportReport, OciTarExportOptions,
+    OciTarImportOptions, OciTarLayerInput, SetuidPolicy, SymlinkPolicy, build_oci_image_config,
+    build_oci_image_manifest, export_and_push_oci_image, export_cowfs_oci_tar_layer,
+    export_cowfs_oci_tar_layer_to_writer, import_oci_tar_layers, import_oci_tar_layers_into_cowfs,
 };
 pub use raw_lba::{
     FenceValidator, RawBlockConfig, RawBlockFencingState, RawBlockInfo, RawBlockOpenMode,

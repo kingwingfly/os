@@ -131,17 +131,19 @@ impl LoopSlot {
     }
 }
 
-/// RAII mount-reference guard keeping `LoopSlot::mount_count > 0` while a `/dev/loopN` mount is
-/// active (so `LOOP_CLR_FD` strictly returns `Errno::EBUSY` until the mount and all its pins drop).
+/// RAII mount-reference guard keeping `LoopSlot::mount_count > 0` while a `/dev/loopN` mount or
+/// stacking device consumer is active (so `LOOP_CLR_FD` strictly returns `Errno::EBUSY` until it drops).
 pub struct LoopMountGuard {
     slots: Rc<RefCell<Vec<LoopSlot>>>,
     index: usize,
+    generation: u64,
 }
 
 impl Drop for LoopMountGuard {
     fn drop(&mut self) {
         if let Ok(mut slots) = self.slots.try_borrow_mut()
             && let Some(slot) = slots.get_mut(self.index)
+            && slot.generation == self.generation
         {
             slot.mount_count = slot.mount_count.saturating_sub(1);
         }
@@ -458,6 +460,7 @@ impl LoopRegistry {
             return Err(Errno::EROFS);
         }
         slot.mount_count = slot.mount_count.saturating_add(1);
+        let generation = slot.generation;
         let file = b.file.clone();
         let read_only = b.read_only;
         let archive_format = b.archive_format.clone();
@@ -469,6 +472,7 @@ impl LoopRegistry {
             LoopMountGuard {
                 slots: Rc::clone(&self.slots),
                 index,
+                generation,
             },
         ))
     }
@@ -825,8 +829,12 @@ impl<D: DeviceBackend> DeviceBackend for LoopDeviceBackend<D> {
         rdev: &str,
         want_writable: bool,
     ) -> Result<Option<Box<dyn std::any::Any>>> {
-        if is_loop_control_rdev(rdev) || parse_loop_rdev(rdev).is_some() {
-            return Ok(None);
+        if is_loop_control_rdev(rdev) {
+            return Err(Errno::EINVAL);
+        }
+        if let Some(idx) = parse_loop_rdev(rdev) {
+            let (_, _, _, guard) = self.registry.acquire_mount(idx, want_writable)?;
+            return Ok(Some(Box::new(guard)));
         }
         self.inner.acquire_device_mount_guard(rdev, want_writable)
     }

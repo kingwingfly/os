@@ -625,10 +625,17 @@ impl<O: KernfsOps> Filesystem for Kernfs<O> {
             if offset > FILE_MAX || buf.len() as u64 > FILE_MAX - offset {
                 return Err(Errno::EINVAL);
             }
-            let opens = self.opens.borrow();
-            let entry = opens.get(&open.id).ok_or(Errno::EBADF)?;
+            let mut opens = self.opens.borrow_mut();
+            let entry = opens.get_mut(&open.id).ok_or(Errno::EBADF)?;
             if entry.metadata.is_dir() {
                 return Err(Errno::EISDIR);
+            }
+            if offset == 0 {
+                // Re-sample dynamic kernfs attributes on rewind to offset 0 (Linux `kernfs_fop_read_iter`).
+                if let Some(KernfsNode::File { bytes, .. }) = self.ops.resolve(&entry.path) {
+                    entry.metadata.size = bytes.len() as u64;
+                    entry.bytes = bytes;
+                }
             }
             if offset >= entry.bytes.len() as u64 {
                 return Ok(0);
@@ -745,5 +752,78 @@ impl<O: KernfsOps> Filesystem for Kernfs<O> {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::now_or_never;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct DynamicAttrOps(Rc<RefCell<String>>);
+
+    impl KernfsOps for DynamicAttrOps {
+        fn capabilities(&self) -> FsCapabilities {
+            crate::profiles::SYSFS
+        }
+
+        fn resolve(&self, path: &str) -> Option<KernfsNode> {
+            match path {
+                "" => Some(KernfsNode::Dir {
+                    mode: 0o555,
+                    children: vec![("counter".into(), FileType::File)],
+                }),
+                "counter" => Some(KernfsNode::File {
+                    mode: 0o644,
+                    writable: true,
+                    bytes: self.0.borrow().as_bytes().to_vec(),
+                }),
+                _ => None,
+            }
+        }
+
+        fn write_attr(&self, _cred: &Cred, path: &str, data: &[u8]) -> Result<()> {
+            if path == "counter" {
+                *self.0.borrow_mut() =
+                    std::str::from_utf8(data).map_err(|_| Errno::EINVAL)?.to_string();
+                Ok(())
+            } else {
+                Err(Errno::ENOENT)
+            }
+        }
+    }
+
+    #[test]
+    fn kernfs_rewind_to_zero_refreshes_dynamic_attribute() {
+        let state = Rc::new(RefCell::new("1\n".to_string()));
+        let fs = Kernfs::new(
+            FsId("sysfs".into()),
+            Timespec::default(),
+            DynamicAttrOps(Rc::clone(&state)),
+        );
+        let cred = Cred::root();
+        let entry = now_or_never(fs.lookup(&cred, &fs.root(), "counter"))
+            .unwrap()
+            .unwrap();
+        let mut ro = OpenOptions::new();
+        ro.read(true);
+        let open = now_or_never(fs.open(&cred, &entry.handle, &ro))
+            .unwrap()
+            .unwrap();
+
+        let mut buf = [0u8; 16];
+        let n1 = now_or_never(fs.read_at(&open, &mut buf, 0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n1], b"1\n");
+
+        // Mutate underlying attribute while descriptor stays open; rewind (offset 0) refreshes!
+        *state.borrow_mut() = "42\n".to_string();
+        let n2 = now_or_never(fs.read_at(&open, &mut buf, 0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n2], b"42\n");
     }
 }

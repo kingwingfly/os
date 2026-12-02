@@ -44,21 +44,25 @@ struct TestEnv {
 }
 
 fn boot_env() -> TestEnv {
+    boot_env_with_root(FsType::Cloud, "cloud")
+}
+
+fn boot_env_with_root(root_fstype: FsType, root_source: &str) -> TestEnv {
     let clock: Rc<dyn Fn() -> (u64, u32)> = Rc::new(|| (1_700_000_000, 0));
     let factory = Rc::new(DefaultFilesystemFactory::new(Rc::clone(&clock)));
     let root_fs = Rc::new(MemFs::new(
-        FsId("cloud:root".into()),
+        FsId(format!("{root_source}:root")),
         1,
         0,
         0,
         0o755,
         Box::new(|| (1_700_000_000, 0)),
     ));
-    let root_backing = Rc::new(MountBacking::new(root_fs, FsType::Cloud));
+    let root_backing = Rc::new(MountBacking::new(root_fs, root_fstype));
     let vfs = run(Vfs::boot(
         "inst-l2-test",
         root_backing,
-        "cloud",
+        root_source,
         factory.clone(),
     ))
     .unwrap();
@@ -578,7 +582,7 @@ fn bind_mounts_file_bind_self_descendant_rbind_and_exdev() {
 
 #[test]
 fn ms_move_and_switch_root_sequence() {
-    let env = boot_env();
+    let env = boot_env_with_root(FsType::TmpFs, "initramfs");
     run(env.vfs.mkdirat(1, StartAnchor::Root, "/mnt/a", 0o755)).unwrap();
     run(env.vfs.mkdirat(1, StartAnchor::Root, "/mnt/b", 0o755)).unwrap();
     run(env
@@ -690,6 +694,47 @@ fn ms_move_and_switch_root_sequence() {
     ))
     .unwrap();
     run(env.vfs.close(1, old_root_fd)).unwrap();
+
+    // 5. Post-boot root-switch preconditions (`KERNEL2-P2-06`):
+    //    - A second `MS_MOVE` onto `/` by PID 1 after switching fails with `EINVAL`.
+    //    - Any non-PID-1 root caller (`uid == 0`) calling `MS_MOVE` onto `/` fails with `EPERM`.
+    run(env.vfs.mkdirat(1, StartAnchor::Root, "/again", 0o755)).unwrap();
+    run(env
+        .vfs
+        .mount(1, "again", "/again", Some("tmpfs"), 0, None))
+    .unwrap();
+    assert_eq!(
+        run(env
+            .vfs
+            .mount(1, "/again", "/", None, mount_flags::MS_MOVE, None)),
+        Err(Errno::EINVAL)
+    );
+    let env2 = boot_env_with_root(FsType::TmpFs, "initramfs");
+    run(env2.vfs.mkdirat(1, StartAnchor::Root, "/sysroot", 0o755)).unwrap();
+    run(env2
+        .vfs
+        .mount(1, "newroot", "/sysroot", Some("tmpfs"), 0, None))
+    .unwrap();
+    env2.vfs.fork_process(1, 2, 0).unwrap();
+    assert_eq!(
+        run(env2
+            .vfs
+            .mount(2, "/sysroot", "/", None, mount_flags::MS_MOVE, None)),
+        Err(Errno::EPERM)
+    );
+    // Non-tmpfs root rejects `MS_MOVE` onto `/` even for PID 1 (`EINVAL`).
+    let env3 = boot_env();
+    run(env3.vfs.mkdirat(1, StartAnchor::Root, "/sysroot", 0o755)).unwrap();
+    run(env3
+        .vfs
+        .mount(1, "newroot", "/sysroot", Some("tmpfs"), 0, None))
+    .unwrap();
+    assert_eq!(
+        run(env3
+            .vfs
+            .mount(1, "/sysroot", "/", None, mount_flags::MS_MOVE, None)),
+        Err(Errno::EINVAL)
+    );
 }
 
 // -----------------------------------------------------------------------------
@@ -2227,9 +2272,8 @@ fn unshare_setns_clone_sharing_mountinfo_escaping_and_all_drivers() {
 
     // Foreign-instance `MountNs` `FileRef` MUST be rejected with `EINVAL`!
     let foreign_ns = env.vfs.system_namespace();
-    let foreign_file = FileRef::new_mount_ns(
-        proc_fs.clone(),
-        None,
+    let foreign_file = FileRef::new_ns_on_nsfs(
+        Rc::clone(&env.vfs.kern_mounts().nsfs),
         "foreign-instance-id".into(),
         foreign_ns,
         os_vfs::Access::Read,
@@ -2427,12 +2471,25 @@ fn unshare_setns_clone_sharing_mountinfo_escaping_and_all_drivers() {
     );
 
     let mut ext_blobs = MemoryBlobStore::new();
-    let sha = "a".repeat(64);
-    ext_blobs.insert(&sha, b"ext-payload".to_vec());
+    let payload = b"ext-payload";
+    let sha = os_gui_proto::sha256_hex(payload);
+    ext_blobs.insert(&sha, payload.to_vec());
     let comp_json = serde_json::json!({
         "entries": {
             "/": { "path": "/", "uid": 1001, "gid": 1001, "mode": 0o755, "node": { "type": "directory" } },
-            "/tool.txt": { "path": "/tool.txt", "uid": 1001, "gid": 1001, "mode": 0o644, "node": { "type": "file", "sha256": sha, "size": 11 } }
+            "/tool.txt": {
+                "path": "/tool.txt",
+                "uid": 1001,
+                "gid": 1001,
+                "mode": 0o644,
+                "node": {
+                    "type": "file",
+                    "sha256": sha,
+                    "size": payload.len(),
+                    "chunk_size": 65536,
+                    "chunks": [sha]
+                }
+            }
         }
     })
     .to_string();
@@ -3691,11 +3748,17 @@ fn p2_and_p3_mountinfo_rbind_rename_slashes_setns_atime_chardev_and_misc() {
         "chroot into subdir must emit containing mount at / with /subjail root:\n{subjail_mi}"
     );
 
-    // 3. `M-P2-05` & `M-P3-01.3`: Chrooted `setns` -> `EINVAL` (no chroot escape!), and `setns`
-    //    checks `EBADF` / `O_PATH` (`EBADF`) before `nstype` (`EINVAL`)!
+    // 3. `M-P2-05` & `M-P3-01.3`: Chrooted `setns` -> `EINVAL` (no chroot escape!), `setns`
+    //    checks `EBADF` / `O_PATH` (`EBADF`) before `nstype` (`EINVAL`), and Linux `clone(2)`
+    //    rejects `CLONE_NEWNS | CLONE_FS` with `EINVAL` (while `CLONE_NEWNS` alone succeeds).
+    assert_eq!(
+        env.vfs
+            .fork_process(1, 131, unshare_flags::CLONE_NEWNS | unshare_flags::CLONE_FS),
+        Err(Errno::EINVAL)
+    );
     env.vfs
-        .fork_process(1, 131, unshare_flags::CLONE_NEWNS | unshare_flags::CLONE_FS)
-        .unwrap(); // `M-P3-02.1`: `CLONE_NEWNS | CLONE_FS` allowed!
+        .fork_process(1, 131, unshare_flags::CLONE_NEWNS)
+        .unwrap();
     let ns131_fd = run(env
         .vfs
         .openat(1, StartAnchor::Root, "/proc/131/ns/mnt", abi::O_RDONLY, 0))

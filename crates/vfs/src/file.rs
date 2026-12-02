@@ -651,58 +651,6 @@ impl FileRef {
         }
     }
 
-    /// A kernel namespace description opened from `/proc/<pid>/ns/mnt` for `setns(2)` (legacy
-    /// signature preserved for tests; prefer [`FileRef::new_ns_on_nsfs`]).
-    pub fn new_mount_ns(
-        proc_fs: Rc<dyn Filesystem>,
-        pin: Option<MountPin>,
-        instance_id: String,
-        ns: Rc<RefCell<MountNamespace>>,
-        access: Access,
-        cred: Cred,
-        releases: &ReleaseQueue,
-    ) -> Self {
-        let ino = ns.borrow().id().0;
-        let node = crate::NodeId { ino, generation: 1 };
-        let fs_id = proc_fs.id().clone();
-        let handle = Handle {
-            fs: fs_id.clone(),
-            node,
-            proof: String::new(),
-        };
-        let open = OpenRef {
-            fs: fs_id,
-            id: 0,
-            node,
-            access,
-        };
-        Self {
-            file: Rc::new(File {
-                fs: proc_fs,
-                open,
-                handle,
-                file_type: Some(FileType::File),
-                cred,
-                mount: pin,
-                backing_provider: None,
-                backing_owner_uid: None,
-                payload: FilePayload::MountNs {
-                    info: MountNsFile { instance_id, ns },
-                    pseudo: None,
-                    closed: Cell::new(false),
-                },
-                writable_tracked: Cell::new(false),
-                pos: Cell::new(0),
-                pos_lock: PosLock::default(),
-                append: Cell::new(false),
-                nonblock: Cell::new(false),
-                refs: Cell::new(1),
-                releases: releases.clone(),
-            }),
-            counted: true,
-        }
-    }
-
     /// A kernel namespace description backed by internal `nsfs` (`NSFS_MAGIC`, `mnt:[<id>]`).
     pub fn new_ns_on_nsfs(
         nsfs: Rc<PseudoFs>,

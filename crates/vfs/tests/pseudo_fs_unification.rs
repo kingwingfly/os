@@ -404,18 +404,32 @@ fn sysfs_proc_securityfs_debugfs_ramfs_and_mqueue_match_linux() {
         1,
         StartAnchor::Root,
         "/dev/mqueue/jobs",
-        abi::O_RDONLY | abi::O_CREAT | abi::O_EXCL,
+        abi::O_RDWR | abi::O_CREAT | abi::O_EXCL,
         0o600,
     ))
     .unwrap();
-    run(vfs.close(1, mq_fd)).unwrap();
-    mq_fs.send("jobs", 1, b"low".to_vec()).unwrap();
-    mq_fs.send("jobs", 10, b"high".to_vec()).unwrap();
+    let mq_open = vfs
+        .process_fds(1)
+        .unwrap()
+        .borrow()
+        .get(mq_fd)
+        .unwrap()
+        .open_ref()
+        .clone();
+    run(mq_fs.send(&mq_open, 1, b"low".to_vec(), true)).unwrap();
+    run(mq_fs.send(&mq_open, 10, b"high".to_vec(), true)).unwrap();
     let status = read_text(&vfs, 1, "/dev/mqueue/jobs").unwrap();
     assert!(status.starts_with("QSIZE:7"), "status: {status}");
-    assert_eq!(mq_fs.receive("jobs").unwrap(), (10, b"high".to_vec()));
-    assert_eq!(mq_fs.receive("jobs").unwrap(), (1, b"low".to_vec()));
-    assert_eq!(mq_fs.receive("jobs"), Err(Errno::EAGAIN));
+    assert_eq!(
+        run(mq_fs.receive(&mq_open, true)).unwrap(),
+        (10, b"high".to_vec())
+    );
+    assert_eq!(
+        run(mq_fs.receive(&mq_open, true)).unwrap(),
+        (1, b"low".to_vec())
+    );
+    assert_eq!(run(mq_fs.receive(&mq_open, true)), Err(Errno::EAGAIN));
+    run(vfs.close(1, mq_fd)).unwrap();
     run(vfs.unlinkat(1, StartAnchor::Root, "/dev/mqueue/jobs", false)).unwrap();
     assert_eq!(read_text(&vfs, 1, "/dev/mqueue/jobs"), Err(Errno::ENOENT));
 }
@@ -429,12 +443,20 @@ fn an_unlinked_queue_keeps_its_open_description_and_private_mode() {
             1,
             StartAnchor::Root,
             path,
-            abi::O_RDONLY | abi::O_EXCL | abi::O_CREAT,
+            abi::O_RDWR | abi::O_EXCL | abi::O_CREAT,
             0o600,
         ))
         .unwrap()
     };
     let old = create();
+    let old_open = vfs
+        .process_fds(1)
+        .unwrap()
+        .borrow()
+        .get(old)
+        .unwrap()
+        .open_ref()
+        .clone();
     let user = Cred::new(Identity {
         id: 1000,
         group: 1000,
@@ -447,10 +469,26 @@ fn an_unlinked_queue_keeps_its_open_description_and_private_mode() {
             Err(Errno::EACCES)
         );
     }
-    mq.send("private", 1, vec![0; 7]).unwrap();
+    run(mq.send(&old_open, 1, vec![0; 7], true)).unwrap();
     run(vfs.unlinkat(1, StartAnchor::Root, path, false)).unwrap();
     let new = create();
-    mq.send("private", 1, vec![0; 3]).unwrap();
+    let new_open = vfs
+        .process_fds(1)
+        .unwrap()
+        .borrow()
+        .get(new)
+        .unwrap()
+        .open_ref()
+        .clone();
+    run(mq.send(&new_open, 1, vec![0; 3], true)).unwrap();
+    // Sending on the unlinked `old_open` still delivers to the old unlinked queue, not `new`!
+    run(mq.send(&old_open, 2, vec![1; 2], true)).unwrap();
+    assert_eq!(mq.getattr(&old_open).unwrap().qsize_bytes, 9);
+    assert_eq!(mq.getattr(&new_open).unwrap().qsize_bytes, 3);
+    assert_eq!(
+        run(mq.receive(&old_open, true)).unwrap(),
+        (2, vec![1; 2])
+    );
     for (fd, bytes, links) in [(old, 7, 0), (new, 3, 1)] {
         let mut status = [0; 128];
         let n = run(vfs.pread(1, fd, &mut status, 0)).unwrap();

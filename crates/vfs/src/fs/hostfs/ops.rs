@@ -69,7 +69,7 @@ impl<T: HostTree, M: MetaStore, L: ProfileLocks> HostFs<T, M, L> {
 
     pub(super) async fn ensure_version(&self) -> Result<()> {
         if let Some(v) = self.meta.read_version().await?
-            && v > STORE_FORMAT_VERSION
+            && v != STORE_FORMAT_VERSION
         {
             return Err(Errno::EPROTONOSUPPORT);
         }

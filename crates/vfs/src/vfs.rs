@@ -872,6 +872,10 @@ impl Vfs {
     /// Fork `parent_pid` into `child_pid` honoring `CLONE_FS`, `CLONE_FILES`, and `CLONE_NEWNS`.
     pub fn fork_process(&self, parent_pid: u32, child_pid: u32, clone_flags: u32) -> Result<()> {
         let clean = unshare_flags::accepted_unshare(clone_flags)?;
+        if clean & unshare_flags::CLONE_NEWNS != 0 && clean & unshare_flags::CLONE_FS != 0 {
+            // Linux `clone(2)`: `CLONE_NEWNS` and `CLONE_FS` cannot be specified together.
+            return Err(Errno::EINVAL);
+        }
         let mut procs = self.inner.processes.borrow_mut();
         if procs.contains_key(&child_pid) {
             return Err(Errno::EEXIST);
@@ -881,10 +885,7 @@ impl Vfs {
             return Err(Errno::EPERM);
         }
 
-        // When `CLONE_NEWNS` is set, the child gets an unshared `FsContext` so remapping its
-        // `root`/`cwd` pins onto the new `MountNamespace` never mutates the parent's anchors.
-        let share_fs =
-            (clean & unshare_flags::CLONE_FS != 0) && (clean & unshare_flags::CLONE_NEWNS == 0);
+        let share_fs = clean & unshare_flags::CLONE_FS != 0;
         let share_files = clean & unshare_flags::CLONE_FILES != 0;
         let cred = parent.cred.clone();
         let fs_ctx = parent.fs_ctx.fork_clone(share_fs);
@@ -2216,6 +2217,22 @@ impl Vfs {
                 let is_ns_root_target =
                     dst_pin.id() == ns_root_id && dst_entry.handle.node == dst_pin.root_node();
                 if is_ns_root_target {
+                    // Contract §5: `MS_MOVE` onto `/` is strictly reserved for PID 1's one-time
+                    // Stage 1 `switch_root` transition off the initial tmpfs/ramfs root.
+                    if pid != 1 {
+                        return Err(Errno::EPERM);
+                    }
+                    let stage1_tmpfs_root = {
+                        let ns_ref = ns.borrow();
+                        !ns_ref.is_root_switched()
+                            && matches!(
+                                ns_ref.root_entry().slot.backing.fstype,
+                                FsType::TmpFs | FsType::RamFs
+                            )
+                    };
+                    if !stage1_tmpfs_root {
+                        return Err(Errno::EINVAL);
+                    }
                     let detached = ns.borrow_mut().switch_root_move(src_pin.id())?;
                     drop(detached);
                 } else {

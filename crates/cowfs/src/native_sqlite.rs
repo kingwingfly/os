@@ -2117,8 +2117,10 @@ pub struct NativePackStore {
     packs_dir: PathBuf,
     bytes_written: Cell<u64>,
     pack_writes: Cell<u64>,
+    sync_dir_calls: Cell<u64>,
     quota_bytes: Cell<Option<u64>>,
     fail_next_write: Cell<Option<Errno>>,
+    fail_next_sync_dir: Cell<Option<Errno>>,
 }
 
 impl NativePackStore {
@@ -2129,8 +2131,10 @@ impl NativePackStore {
             packs_dir,
             bytes_written: Cell::new(0),
             pack_writes: Cell::new(0),
+            sync_dir_calls: Cell::new(0),
             quota_bytes: Cell::new(None),
             fail_next_write: Cell::new(None),
+            fail_next_sync_dir: Cell::new(None),
         })
     }
 
@@ -2149,6 +2153,23 @@ impl NativePackStore {
 
     pub fn fail_next_write(&self, err: Errno) {
         self.fail_next_write.set(Some(err));
+    }
+
+    pub fn fail_next_sync_dir(&self, err: Errno) {
+        self.fail_next_sync_dir.set(Some(err));
+    }
+
+    pub fn sync_dir_calls(&self) -> u64 {
+        self.sync_dir_calls.get()
+    }
+
+    fn sync_packs_dir(&self) -> Result<()> {
+        if let Some(err) = self.fail_next_sync_dir.take() {
+            return Err(err);
+        }
+        sync_dir(&self.packs_dir)?;
+        self.sync_dir_calls.set(self.sync_dir_calls.get() + 1);
+        Ok(())
     }
 
     pub fn reset_counters(&self) {
@@ -2213,11 +2234,14 @@ impl PackStore for NativePackStore {
                 created_at: Timespec { sec: 0, nsec: 0 },
             };
             // Verify full length + SHA-256 before reusing an existing file on disk so a corrupt or
-            // truncated file is atomically replaced rather than indexed.
+            // truncated file is atomically replaced rather than indexed. Always complete the
+            // pack-directory durability barrier on reuse so a retry after a post-rename `sync_dir`
+            // failure cannot acknowledge an unsynced directory entry (`KERNEL2-P2-12`).
             if let Ok(existing) = fs::read(&final_path)
                 && existing.len() == bytes.len()
                 && digest_to_hex(&sha256(&existing)) == pack_id.0
             {
+                self.sync_packs_dir()?;
                 return Ok(meta);
             }
             if let Some(quota) = self.quota_bytes.get()
@@ -2241,7 +2265,7 @@ impl PackStore for NativePackStore {
                 f.sync_all().map_err(map_io_err)?;
                 drop(f);
                 fs::rename(&tmp_path, &final_path).map_err(map_io_err)?;
-                sync_dir(&self.packs_dir)?;
+                self.sync_packs_dir()?;
                 Ok(())
             })();
             if let Err(e) = write_res {
@@ -2441,5 +2465,40 @@ mod tests {
                 Err(Errno::EIO)
             );
         }
+    }
+
+    #[test]
+    fn write_pack_retry_completes_sync_dir_after_post_rename_sync_failure() {
+        let tmp = StateDir::new();
+        let ps = NativePackStore::open(&tmp.0).unwrap();
+        let mut builder = cowtree::PackBuilder::new();
+        builder
+            .push(cowtree::sha256(b"durable-retry-payload"), b"durable-retry-payload")
+            .unwrap();
+        let pack = builder.finish().unwrap().pop().unwrap();
+
+        // Fail the directory fsync AFTER atomic rename leaves the final pack file on disk.
+        ps.fail_next_sync_dir(Errno::EIO);
+        assert_eq!(
+            vfs::now_or_never(ps.write_pack(&pack.pack_id, &pack.bytes)).unwrap(),
+            Err(Errno::EIO)
+        );
+        assert!(ps.pack_path(&pack.pack_id).unwrap().exists());
+        assert_eq!(ps.sync_dir_calls(), 0);
+
+        // Retry hits the verified-existing-file path and MUST execute `sync_dir` before Ok!
+        ps.fail_next_sync_dir(Errno::EIO);
+        assert_eq!(
+            vfs::now_or_never(ps.write_pack(&pack.pack_id, &pack.bytes)).unwrap(),
+            Err(Errno::EIO)
+        );
+        assert_eq!(ps.sync_dir_calls(), 0);
+
+        // Once directory sync succeeds, retry returns Ok and increments sync_dir_calls.
+        let meta = vfs::now_or_never(ps.write_pack(&pack.pack_id, &pack.bytes))
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.pack_id, pack.pack_id);
+        assert_eq!(ps.sync_dir_calls(), 1);
     }
 }

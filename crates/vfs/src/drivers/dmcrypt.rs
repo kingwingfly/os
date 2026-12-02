@@ -9,7 +9,10 @@
 
 use crate::devfs::{DefaultDeviceBackend, DeviceBackend};
 use crate::file::WaitQueue;
-use crate::{Access, BoxFuture, Cred, Fd, FileRef, FileType, OpenRef, Result, Vfs, WriteAt, Written};
+use crate::{
+    Access, BoxFuture, Cred, Fd, FileRef, FileType, FsId, NodeId, OpenRef, Result, Vfs, WriteAt,
+    Written,
+};
 use abi::Errno;
 use abi::boot::{CryptMappingStatus, DEV_MAPPER_DIR, valid_mapper_name};
 use abi::contract::dm_ioctl::{
@@ -92,11 +95,20 @@ impl Drop for IoLockGuard<'_> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BackingIdentity {
+    fs: FsId,
+    node: NodeId,
+    rdev: Option<String>,
+}
+
 /// One active kernel `dm-crypt` device (`/dev/mapper/<name>` -> `/sys/block/dm-<minor>`).
 pub struct DmCryptDevice {
     name: String,
     dm_minor: u32,
     backing: FileRef,
+    backing_id: BackingIdentity,
+    backing_lease: Option<Box<dyn std::any::Any>>,
     data_offset: u64,
     data_size: u64,
     sector_size: u32,
@@ -583,6 +595,7 @@ impl DmCryptRegistry {
             return Err(Errno::EINVAL);
         }
         let meta = backing.metadata_as(cred).await?;
+        let mut backing_rdev = None;
         match meta.file_type {
             FileType::File => {}
             FileType::CharDevice
@@ -591,9 +604,15 @@ impl DmCryptRegistry {
                 if !params.read_only && (meta.mode & 0o222 == 0) {
                     return Err(Errno::EROFS);
                 }
+                backing_rdev = meta.rdev.clone();
             }
             _ => return Err(Errno::EINVAL),
         }
+        let backing_id = BackingIdentity {
+            fs: backing.handle().fs.clone(),
+            node: backing.handle().node,
+            rdev: backing_rdev.clone(),
+        };
 
         let backing_size = meta.size;
         let data_size = if params.data_size == 0 {
@@ -636,11 +655,37 @@ impl DmCryptRegistry {
         // Key material is now inside `cipher`; wipe temporary key buffer immediately.
         drop(key_bytes);
 
+        // Pin any stacked backing device (`/dev/loopN`, `/dev/vdN`, `/dev/mapper/*`) with an
+        // explicit generation lease so detach / `LOOP_CLR_FD` refuses `EBUSY` while active.
+        let backing_lease = if let Some(rdev) = backing_rdev.as_deref() {
+            backing
+                .fs()
+                .acquire_device_mount_guard(rdev, !params.read_only)?
+        } else {
+            None
+        };
+
+        let new_end = params
+            .data_offset
+            .checked_add(data_size)
+            .ok_or(Errno::EINVAL)?;
         let device_path = format!("{DEV_MAPPER_DIR}/{}", params.name);
         let status = {
             let mut state = self.state.lock().map_err(|_| Errno::EIO)?;
             if state.devices.contains_key(&params.name) {
                 return Err(Errno::EEXIST);
+            }
+            // Reject overlapping writable claims on the same backing identity so two RW mappers
+            // can never race partial-sector RMW on the same underlying sectors (`KERNEL2-P2-04`).
+            if !params.read_only {
+                for existing in state.devices.values() {
+                    if !existing.read_only && existing.backing_id == backing_id {
+                        let existing_end = existing.data_offset.saturating_add(existing.data_size);
+                        if existing.data_offset < new_end && params.data_offset < existing_end {
+                            return Err(Errno::EBUSY);
+                        }
+                    }
+                }
             }
             let dm_minor = allocate_minor(&state.devices);
             let status = CryptMappingStatus {
@@ -663,6 +708,8 @@ impl DmCryptRegistry {
                 name: params.name.clone(),
                 dm_minor,
                 backing,
+                backing_id,
+                backing_lease,
                 data_offset: params.data_offset,
                 data_size,
                 sector_size: params.sector_size,
@@ -745,8 +792,11 @@ impl DmCryptRegistry {
         drop(target);
         if let Some(removed) = removed {
             match Arc::try_unwrap(removed) {
-                Ok(dev) => {
-                    dev.backing.close().await?;
+                Ok(mut dev) => {
+                    let _lease = dev.backing_lease.take();
+                    let close_res = dev.backing.close().await;
+                    drop(_lease);
+                    close_res?;
                 }
                 Err(arc) => {
                     drop(arc);
@@ -2137,6 +2187,303 @@ mod tests {
                 "DevTmpFs leaked via strong reference cycle with DmCryptRegistry/LoopRegistry"
             );
             drop(vfs);
+        });
+    }
+
+    #[test]
+    fn rw_backing_exclusion_and_vblk_loop_stacking_leases() {
+        use crate::loopdev::{LoopDeviceBackend, LoopNodeManager, LoopRegistry};
+        use crate::vblk::{VblkDeviceBackend, VblkRegistry, VolumeDevice};
+        use abi::contract::loop_ioctl;
+        use abi::volume::{
+            BlkInfoResp, BlkLeaseResp, CowfsForkReq, CowfsForkResp, CowfsInfoResp,
+            CowfsSnapshotReq, CowfsSnapshotResp,
+        };
+
+        struct FakeRawVblk {
+            id: String,
+            size: u64,
+            ro: bool,
+        }
+        impl VolumeDevice for FakeRawVblk {
+            fn volume_id(&self) -> &str {
+                &self.id
+            }
+            fn is_read_only(&self) -> bool {
+                self.ro
+            }
+            fn is_raw_block(&self) -> bool {
+                true
+            }
+            fn size_bytes(&self) -> Option<u64> {
+                Some(self.size)
+            }
+            fn sync_raw(&self) -> BoxFuture<'_, ()> {
+                Box::pin(async { Ok(()) })
+            }
+            fn blk_info<'a>(&'a self, dev_name: &'a str) -> BoxFuture<'a, BlkInfoResp> {
+                let id = self.id.clone();
+                let size = self.size;
+                let ro = self.ro;
+                let dev = format!("/dev/{dev_name}");
+                Box::pin(async move {
+                    Ok(BlkInfoResp {
+                        device: dev,
+                        volume: id,
+                        size,
+                        sector: 4096,
+                        writer_model: abi::contract::WriterModel::Fenced,
+                        durability: abi::contract::Durability::FencedCommit,
+                        read_only: ro,
+                        formatted: true,
+                    })
+                })
+            }
+            fn blk_lease(&self) -> BoxFuture<'_, BlkLeaseResp> {
+                Box::pin(async { Err(Errno::ENOTTY) })
+            }
+            fn cowfs_info(&self) -> BoxFuture<'_, CowfsInfoResp> {
+                Box::pin(async { Err(Errno::ENOTTY) })
+            }
+            fn cowfs_snapshot<'a>(
+                &'a self,
+                _req: &'a CowfsSnapshotReq,
+            ) -> BoxFuture<'a, CowfsSnapshotResp> {
+                Box::pin(async { Err(Errno::ENOTTY) })
+            }
+            fn cowfs_fork<'a>(&'a self, _req: &'a CowfsForkReq) -> BoxFuture<'a, CowfsForkResp> {
+                Box::pin(async { Err(Errno::ENOTTY) })
+            }
+            fn mkfs(&self, _force: bool) -> BoxFuture<'_, CowfsInfoResp> {
+                Box::pin(async { Err(Errno::ENOTTY) })
+            }
+        }
+
+        run(async {
+            let root_fs = Rc::new(MemFs::new(
+                FsId("mem:root".into()),
+                1,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1_700_000_000, 0)),
+            ));
+            let factory = Rc::new(DefaultFilesystemFactory::new(Rc::new(|| (1_700_000_000, 0))));
+            let vfs = Vfs::boot(
+                "inst-lease-test",
+                Rc::new(MountBacking::new(root_fs, FsType::TmpFs)),
+                "tmpfs",
+                factory,
+            )
+            .await
+            .unwrap();
+            for dir in ["/dev", "/var"] {
+                vfs.mkdirat(1, StartAnchor::Root, dir, 0o755).await.unwrap();
+            }
+
+            let vblk_reg = Rc::new(VblkRegistry::new());
+            vblk_reg
+                .attach_named(
+                    "vd0",
+                    Rc::new(FakeRawVblk {
+                        id: "raw-vol-0".into(),
+                        size: 4 * 1024 * 1024,
+                        ro: false,
+                    }),
+                )
+                .unwrap();
+
+            let loop_reg = LoopRegistry::new();
+            let dm_reg = Arc::new(DmCryptRegistry::new());
+            let dev_fs = Rc::new(DevTmpFs::new(
+                FsId("devtmpfs".into()),
+                1,
+                Box::new(|| (1_700_000_000, 0)),
+                DmCryptDeviceBackend::new(
+                    Arc::clone(&dm_reg),
+                    LoopDeviceBackend::new(
+                        loop_reg.clone(),
+                        VblkDeviceBackend::with_registry(DefaultDeviceBackend, Rc::clone(&vblk_reg)),
+                    ),
+                ),
+            ));
+            vblk_reg.register_node(&dev_fs, "vd0", 0o600).unwrap();
+            dev_fs.register_loop_devices().unwrap();
+            loop_reg.attach_devfs(Rc::clone(&dev_fs) as Rc<dyn LoopNodeManager>);
+            dev_fs.register_dm_devices().unwrap();
+            dm_reg.attach_devfs(Rc::clone(&dev_fs) as Rc<dyn DmNodeManager>);
+
+            let sys_ns = vfs.system_namespace();
+            let mut root_cred = Cred::root();
+            root_cred.umask = 0;
+            vfs.mount_on_namespace(
+                &sys_ns,
+                &root_cred,
+                Rc::new(MountBacking::new(dev_fs, FsType::DevTmpFs)),
+                None,
+                "devtmpfs",
+                "/dev",
+                MountFlags::default(),
+                0,
+                None,
+            )
+            .await
+            .unwrap();
+
+            // 1. Overlapping RW mappings over the same regular backing file fail with EBUSY;
+            //    non-overlapping RW ranges and concurrent RO mappings succeed!
+            let raw_img = make_luks2_image(4 * 1024 * 1024, 512, 512, b"excl-pass");
+            write_all_vfs(&vfs, "/var/disk.img", &raw_img).await;
+            let key = Zeroizing::new(vec![0x5Au8; 64]);
+            let make_params = |name: &str, data_offset: u64, data_size: u64, read_only: bool| {
+                CreateParams {
+                    name: name.into(),
+                    backing_path: "/var/disk.img".into(),
+                    cipher: "aes-xts-plain64".into(),
+                    key_bits: 512,
+                    kdf: "pbkdf2".into(),
+                    sector_size: 512,
+                    data_offset,
+                    data_size,
+                    iv_tweak: 0,
+                    read_only,
+                    uuid: "11111111-2222-4333-8444-555555555555".into(),
+                    label: String::new(),
+                }
+            };
+            let open_disk = |flags: u32| {
+                let vfs = &vfs;
+                async move {
+                    let fd = vfs
+                        .openat(1, StartAnchor::Root, "/var/disk.img", flags, 0)
+                        .await
+                        .unwrap();
+                    let f = vfs.process_fds(1).unwrap().borrow().get(fd).unwrap();
+                    vfs.close(1, fd).await.unwrap();
+                    f
+                }
+            };
+
+            dm_reg
+                .create_mapping_inner(
+                    &root_cred,
+                    open_disk(abi::O_RDWR).await,
+                    make_params("rw_a", 1024 * 1024, 1024 * 1024, false),
+                    key.clone(),
+                )
+                .await
+                .unwrap();
+            // Overlapping RW claim -> EBUSY!
+            assert_eq!(
+                dm_reg
+                    .create_mapping_inner(
+                        &root_cred,
+                        open_disk(abi::O_RDWR).await,
+                        make_params("rw_overlap", 1024 * 1024 + 512, 1024 * 1024, false),
+                        key.clone(),
+                    )
+                    .await
+                    .unwrap_err(),
+                Errno::EBUSY
+            );
+            // Disjoint RW range succeeds!
+            dm_reg
+                .create_mapping_inner(
+                    &root_cred,
+                    open_disk(abi::O_RDWR).await,
+                    make_params("rw_b", 2 * 1024 * 1024, 1024 * 1024, false),
+                    key.clone(),
+                )
+                .await
+                .unwrap();
+            // Concurrent RO view on same range succeeds!
+            dm_reg
+                .create_mapping_inner(
+                    &root_cred,
+                    open_disk(abi::O_RDONLY).await,
+                    make_params("ro_a", 1024 * 1024, 1024 * 1024, true),
+                    key.clone(),
+                )
+                .await
+                .unwrap();
+            dm_reg.remove_mapping(&root_cred, "rw_a").await.unwrap();
+            dm_reg.remove_mapping(&root_cred, "rw_b").await.unwrap();
+            dm_reg.remove_mapping(&root_cred, "ro_a").await.unwrap();
+            // After removal, range is free again.
+            dm_reg
+                .create_mapping_inner(
+                    &root_cred,
+                    open_disk(abi::O_RDWR).await,
+                    make_params("rw_reopen", 1024 * 1024, 1024 * 1024, false),
+                    key.clone(),
+                )
+                .await
+                .unwrap();
+            dm_reg.remove_mapping(&root_cred, "rw_reopen").await.unwrap();
+
+            // 2. Stacking dm-crypt over `/dev/loop0` refuses `LOOP_CLR_FD` even through the SAME
+            //    open file description (`KERNEL2-P2-05`), and allows detach once removed.
+            let img_fd = vfs
+                .openat(1, StartAnchor::Root, "/var/disk.img", abi::O_RDWR, 0)
+                .await
+                .unwrap();
+            loop_reg.set_fd(&vfs, 1, 0, img_fd).await.unwrap();
+            vfs.close(1, img_fd).await.unwrap();
+            let loop_fd = vfs
+                .openat(1, StartAnchor::Root, "/dev/loop0", abi::O_RDWR, 0)
+                .await
+                .unwrap();
+            let loop_file = vfs.process_fds(1).unwrap().borrow().get(loop_fd).unwrap();
+            dm_reg
+                .create_mapping_inner(
+                    &root_cred,
+                    loop_file,
+                    CreateParams {
+                        backing_path: "/dev/loop0".into(),
+                        ..make_params("loop_crypt", 1024 * 1024, 1024 * 1024, false)
+                    },
+                    key.clone(),
+                )
+                .await
+                .unwrap();
+            // Same `loop_fd` calling `LOOP_CLR_FD` must fail EBUSY because dm-crypt holds a lease!
+            assert_eq!(
+                loop_reg
+                    .ioctl_fd(&vfs, 1, loop_fd, loop_ioctl::LOOP_CLR_FD, b"")
+                    .await
+                    .unwrap_err(),
+                Errno::EBUSY
+            );
+            dm_reg.remove_mapping(&root_cred, "loop_crypt").await.unwrap();
+            loop_reg
+                .ioctl_fd(&vfs, 1, loop_fd, loop_ioctl::LOOP_CLR_FD, b"")
+                .await
+                .unwrap();
+            vfs.close(1, loop_fd).await.unwrap();
+
+            // 3. Stacking dm-crypt over `/dev/vd0` refuses `vblk.detach("vd0")` with EBUSY until
+            //    the dm-crypt mapping is removed (`KERNEL2-P2-05`).
+            let vd_fd = vfs
+                .openat(1, StartAnchor::Root, "/dev/vd0", abi::O_RDWR, 0)
+                .await
+                .unwrap();
+            let vd_file = vfs.process_fds(1).unwrap().borrow().get(vd_fd).unwrap();
+            vfs.close(1, vd_fd).await.unwrap();
+            dm_reg
+                .create_mapping_inner(
+                    &root_cred,
+                    vd_file,
+                    CreateParams {
+                        backing_path: "/dev/vd0".into(),
+                        ..make_params("vd_crypt", 1024 * 1024, 1024 * 1024, false)
+                    },
+                    key,
+                )
+                .await
+                .unwrap();
+            assert_eq!(vblk_reg.detach("vd0"), Err(Errno::EBUSY));
+            dm_reg.remove_mapping(&root_cred, "vd_crypt").await.unwrap();
+            vblk_reg.detach("vd0").unwrap();
         });
     }
 }
