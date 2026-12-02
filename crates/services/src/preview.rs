@@ -1631,18 +1631,6 @@ pub enum PreviewUiMsg {
     TogglePresenting {
         path: String,
     },
-    GoLive {
-        path: String,
-        keep: bool,
-    },
-    AskToSpeak {},
-    AnswerAsk {
-        id: String,
-        allow: bool,
-    },
-    EndVoice {
-        device: String,
-    },
 }
 
 /// Messages sent from `/usr/bin/preview` to `web/gui/preview/preview.js`.

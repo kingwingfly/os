@@ -2813,7 +2813,7 @@ async fn construct_vfs(
                     Arc::clone(&dm_reg),
                     LoopDeviceBackend::new(
                         (*loop_reg).clone(),
-                        VblkDeviceBackend::new(JsDeviceBackend::default()),
+                        VblkDeviceBackend::with_registry(JsDeviceBackend, Rc::clone(&vblk)),
                     ),
                 ),
                 GuiDeviceRegistry::new(
@@ -11804,10 +11804,20 @@ impl Kernel {
                 | dm_ioctl::DM_DEV_STATUS
                 | dm_ioctl::DM_LIST_DEVICES
         ) {
+            struct DmArgGuard(Value);
+            impl Drop for DmArgGuard {
+                fn drop(&mut self) {
+                    if let Some(obj) = self.0.as_object_mut()
+                        && let Some(Value::String(s)) = obj.get_mut("volume_key_b64")
+                    {
+                        zeroize::Zeroize::zeroize(s);
+                    }
+                }
+            }
             let dm_reg = Arc::clone(&self.vfs_rt.borrow().dm_reg);
-            let mut arg = arg;
+            let mut arg_guard = DmArgGuard(arg);
             if request == dm_ioctl::DM_DEV_CREATE
-                && let Some(obj) = arg.as_object_mut()
+                && let Some(obj) = arg_guard.0.as_object_mut()
                 && let Some(bf) = obj.get("backing_fd").cloned()
             {
                 let backing_ref: FdRef =
@@ -11817,21 +11827,16 @@ impl Kernel {
                     json!(parse_fd_ref(backing_ref, fd_refs)?),
                 );
             }
-            let mut payload = if arg.is_null() {
+            let payload = zeroize::Zeroizing::new(if arg_guard.0.is_null() {
                 Vec::new()
             } else {
-                serde_json::to_vec(&arg).map_err(|_| abi::Error::from(Errno::EINVAL))?
-            };
-            if let Some(obj) = arg.as_object_mut()
-                && let Some(Value::String(s)) = obj.get_mut("volume_key_b64")
-            {
-                zeroize::Zeroize::zeroize(s);
-            }
-            let reply_res = dm_reg
+                serde_json::to_vec(&arg_guard.0).map_err(|_| abi::Error::from(Errno::EINVAL))?
+            });
+            drop(arg_guard);
+            let reply_bytes = dm_reg
                 .ioctl_fd(vfs, pid, raw_fd, request, &payload)
-                .await;
-            zeroize::Zeroize::zeroize(&mut payload);
-            let reply_bytes = reply_res?;
+                .await?;
+            drop(payload);
             let val: Value =
                 serde_json::from_slice(&reply_bytes).map_err(|_| abi::Error::from(Errno::EIO))?;
             return Ok(val);

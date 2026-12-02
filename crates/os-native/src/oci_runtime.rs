@@ -1506,7 +1506,6 @@ fn pump_host_stdin(path: PathBuf, stdin_w: PipeHandle, stop: Arc<AtomicBool>) {
 
     let mut buf = [0u8; 4096];
     if ftype == libc::S_IFIFO {
-        let mut saw_writer = false;
         while !stop.load(Ordering::SeqCst) && !stdin_w.buf.reader_gone() {
             let mut pfd = libc::pollfd {
                 fd: guard.0,
@@ -1515,6 +1514,10 @@ fn pump_host_stdin(path: PathBuf, stdin_w: PipeHandle, stop: Arc<AtomicBool>) {
             };
             let prc = unsafe { libc::poll(&mut pfd, 1, 20) };
             if prc < 0 {
+                let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if err == libc::EINTR {
+                    continue;
+                }
                 break;
             }
             if prc == 0 {
@@ -1523,7 +1526,6 @@ fn pump_host_stdin(path: PathBuf, stdin_w: PipeHandle, stop: Arc<AtomicBool>) {
             if (pfd.revents & libc::POLLIN) != 0 {
                 let n = unsafe { libc::read(guard.0, buf.as_mut_ptr().cast(), buf.len()) };
                 if n > 0 {
-                    saw_writer = true;
                     let mut off = 0usize;
                     let len = n as usize;
                     while off < len && !stop.load(Ordering::SeqCst) {
@@ -1538,18 +1540,21 @@ fn pump_host_stdin(path: PathBuf, stdin_w: PipeHandle, stop: Arc<AtomicBool>) {
                             Ok(w) => off += w,
                         }
                     }
+                    continue;
                 } else if n == 0 {
-                    if saw_writer || (pfd.revents & libc::POLLHUP) != 0 {
-                        break;
+                    break;
+                } else {
+                    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    if err == libc::EINTR || err == libc::EAGAIN {
+                        if (pfd.revents & libc::POLLHUP) != 0 {
+                            break;
+                        }
+                        continue;
                     }
-                    std::thread::sleep(Duration::from_millis(10));
+                    break;
                 }
-            } else if (pfd.revents & libc::POLLHUP) != 0 && !saw_writer {
-                // No writer has opened the FIFO yet: sleep to avoid 100% CPU busy-spin (P1-5).
-                std::thread::sleep(Duration::from_millis(10));
-            } else if ((pfd.revents & libc::POLLHUP) != 0 && saw_writer)
-                || (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0
-            {
+            }
+            if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
                 break;
             }
         }
@@ -3331,4 +3336,45 @@ fn reaper_launch_failure_cancels_reaps_and_wakes_waiter() {
     );
     assert_eq!(result.unwrap_err(), Errno::EAGAIN);
     waiter.join().unwrap();
+}
+
+#[test]
+fn empty_stdin_fifo_delivers_eof_promptly_without_hanging() {
+    let dir = std::env::temp_dir().join(crate::dev_backend::new_uuid_v4());
+    std::fs::create_dir_all(&dir).unwrap();
+    let fifo = dir.join("stdin.fifo");
+    let c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+
+    let (stdin_r, stdin_w) = PipeHandle::pair();
+    let stop = Arc::new(AtomicBool::new(false));
+    let fifo_for_pump = fifo.clone();
+    let stop_for_pump = Arc::clone(&stop);
+    let pump = std::thread::spawn(move || {
+        pump_host_stdin(fifo_for_pump, stdin_w, stop_for_pump);
+    });
+
+    // Wait briefly so pump_host_stdin has opened the FIFO reader end, then open & close
+    // the writer end with 0 bytes!
+    std::thread::sleep(Duration::from_millis(30));
+    {
+        let _writer = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+    }
+
+    // Guest reader MUST observe clean EOF (0 bytes) promptly!
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let reader_th = std::thread::spawn(move || {
+        let mut out = [0u8; 64];
+        let n = stdin_r.buf.read(&mut out, false, || Ok(())).unwrap();
+        let _ = done_tx.send(n);
+    });
+    let n = done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("empty OCI stdin FIFO hung instead of delivering EOF");
+    assert_eq!(n, 0);
+
+    stop.store(true, Ordering::SeqCst);
+    pump.join().unwrap();
+    reader_th.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }

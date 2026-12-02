@@ -1146,6 +1146,14 @@ impl Kernel {
                         "cloud session scope does not include cloud_fs",
                     ));
                 }
+                if let Some(pid) = caller_pid {
+                    let _ = crate::mint_for_service(
+                        &self.state,
+                        pid,
+                        crate::ServiceMintKind::CloudControl,
+                    )
+                    .await?;
+                }
                 let driver = if req.sysroot_id == DEFAULT_SYSROOT_ID {
                     Rc::clone(&self.vfs_rt.borrow().cloud_mount)
                 } else {
@@ -1202,13 +1210,14 @@ impl Kernel {
                         "cloud session scope does not include Volumes (enable Volumes when signing into Cloud)",
                     ));
                 }
-                let vol_id = req.volume_id.clone().unwrap_or_else(|| {
-                    format!("sr_{}_{}_{}", req.org_slug, req.namespace_slug, req.slug)
-                });
-                let tenant = req
-                    .tenant
-                    .clone()
-                    .unwrap_or_else(|| format!("org-{}", req.org_slug));
+                let (vol_id, tenant) = resolve_canonical_remote_cowfs_coords(
+                    &req.org_slug,
+                    &req.namespace_slug,
+                    &req.slug,
+                    req.volume_id.as_deref(),
+                    req.tenant.as_deref(),
+                )
+                .map_err(|msg| Error::because(Errno::EINVAL, msg))?;
                 let token = if let Some(pid) = caller_pid {
                     crate::mint_for_service(&self.state, pid, crate::ServiceMintKind::Volumes)
                         .await?
@@ -2145,14 +2154,26 @@ impl Kernel {
                         chosen_bls_entry.id.clone(),
                     ));
                 }
-                let vol_id = opts
-                    .as_ref()
-                    .and_then(|o| o.cloud_volume_id.clone())
-                    .unwrap_or_else(|| format!("sr_{org_slug}_{namespace_slug}_{slug}"));
-                let tenant = opts
-                    .as_ref()
-                    .and_then(|o| o.cloud_tenant.clone())
-                    .unwrap_or_else(|| format!("org-{org_slug}"));
+                let (vol_id, tenant) = match resolve_canonical_remote_cowfs_coords(
+                    org_slug,
+                    namespace_slug,
+                    slug,
+                    opts.as_ref().and_then(|o| o.cloud_volume_id.as_deref()),
+                    opts.as_ref().and_then(|o| o.cloud_tenant.as_deref()),
+                ) {
+                    Ok(pair) => pair,
+                    Err(detail) => {
+                        return Ok(fail_to_stage0(
+                            abi::boot::Stage1FailureKind::MountFailed,
+                            format!(
+                                "Conflicting caller metadata for remote volume sysroot {org_slug}/{namespace_slug}/{slug}."
+                            ),
+                            Some(detail),
+                            Some(root_spec_str),
+                            chosen_bls_entry.id.clone(),
+                        ));
+                    }
+                };
                 let mut cred = Cred::root();
                 cred.token = Some(cs.page_token.clone());
                 let mount_ro = *read_only || cs.scope.sysroot_ro || cs.scope.volumes_ro;
@@ -3078,13 +3099,11 @@ impl Kernel {
             //    with `os.usr=<spec>` on the kernel cmdline, OR explicit Snapshot/Ephemeral recovery.
             // 3. Plain data volumes fail cleanly (`Stage1FailureKind::NotBootable`) back to Stage 0
             //    Boot Menu WITHOUT creating any directories or mutating the volume!
-            let init_target_in_sysroot = format!("/sysroot{init_path}");
             let (has_native_init, sysroot_fstab_text, has_os_root_files) = self
                 .with_page_scope(false, async {
-                    let native = vfs
-                        .statat(INIT, StartAnchor::Root, &init_target_in_sysroot, true)
+                    let native = validate_stage2_init_in_sysroot(&vfs, &init_path)
                         .await
-                        .is_ok_and(|st| st.kind() == S_IFREG && (st.mode & 0o111) != 0);
+                        .is_ok();
                     let fstab_text =
                         crate::linux_boot::read_optional_text(&vfs, "/sysroot/etc/fstab").await;
                     let os_files = vfs
@@ -3110,22 +3129,44 @@ impl Kernel {
                     ));
                 }
             };
-            let fstab_usr_ddi = abi::boot::parse_usr_image_spec("", sysroot_fstab_text.as_deref());
-            let declared_usr_ddi =
-                abi::boot::parse_usr_image_spec(&effective_cmdline, sysroot_fstab_text.as_deref());
-            let allow_ddi_usr = !has_native_init
-                && (fstab_usr_ddi.is_some()
-                    || (declared_usr_ddi.is_some() && has_os_root_files)
-                    || matches!(info.fstype.as_str(), "cowfs-snapshot" | "tmpfs"));
+            let active_release_id = opts
+                .as_ref()
+                .and_then(|o| o.base_image.as_deref())
+                .and_then(|raw| Image::parse(raw.as_bytes()).ok())
+                .map(|img| img.revision);
+            let resolved_usr_ddi = match resolve_stage1_usr_ddi(
+                &effective_cmdline,
+                sysroot_fstab_text.as_deref(),
+                has_native_init,
+                has_os_root_files,
+                info.fstype.as_str(),
+                active_release_id.as_deref(),
+            ) {
+                Ok(spec) => spec,
+                Err(reason) => {
+                    return Ok(fail_to_stage0(
+                        abi::boot::Stage1FailureKind::NotBootable,
+                        format!(
+                            "Root filesystem '{}' cannot satisfy requested /usr image: {reason}",
+                            info.volume_uuid
+                        ),
+                        Some(reason),
+                        Some(mounted_root_source.clone()),
+                        chosen_bls_entry.id.clone(),
+                    ));
+                }
+            };
+            let allow_ddi_usr = resolved_usr_ddi.is_some();
             if !has_native_init && !allow_ddi_usr {
                 return Ok(fail_to_stage0(
                     abi::boot::Stage1FailureKind::NotBootable,
                     format!(
-                        "Root filesystem '{}' is not bootable: {init_path} not found and no bootstrapped OS /usr DDI declared (initialize it with os-strap or sysrootctl bootstrap first).",
+                        "Root filesystem '{}' is not bootable: {init_path} not found or invalid and no bootstrapped OS /usr DDI permitted (initialize it with os-strap or sysrootctl bootstrap first).",
                         info.volume_uuid
                     ),
                     Some(format!(
-                        "init={init_path}, fstab_usr={fstab_usr_ddi:?}, cmdline_usr={declared_usr_ddi:?}, os_files={has_os_root_files}"
+                        "init={init_path}, cmdline_usr={:?}, os_files={has_os_root_files}",
+                        abi::boot::cmdline_param(&effective_cmdline, "os.usr")
                     )),
                     Some(mounted_root_source.clone()),
                     chosen_bls_entry.id.clone(),
@@ -3258,7 +3299,10 @@ impl Kernel {
                 }
             }
 
-            let mut usr_fs_id = FsId("image:usr".to_string());
+            let mut usr_fs_id = match resolved_usr_ddi.as_deref() {
+                Some(spec) => FsId(format!("image:usr:{spec}")),
+                None => FsId("image:usr".to_string()),
+            };
             let mut usr_blob_paths = HashMap::new();
             let mut trusted_service_digests = HashMap::new();
 
@@ -3417,25 +3461,22 @@ impl Kernel {
                 usr_fs_id = FsId(format!("native-usr:{}", info.volume_uuid));
             }
 
-            // Preflight `/sysroot<init_path>` executable regular file BEFORE moving mounts!
-            // If missing (e.g. plain data volume without `/usr/bin/init` and without declared
-            // `/usr` DDI), fail cleanly back to Stage 0 Boot Menu with `NotBootable` (#128).
-            let init_ok = self
-                .with_page_scope(false, async {
-                    vfs.statat(INIT, StartAnchor::Root, &init_target_in_sysroot, true)
-                        .await
-                        .map(|st| st.kind() == S_IFREG && (st.mode & 0o111) != 0)
-                        .unwrap_or(false)
-                })
+            // Preflight `/sysroot<init_path>` executable header (`\0asm` or valid `#!` interpreter)
+            // BEFORE moving mounts or committing Stage 2!
+            // If missing or unexecutable, fail cleanly back to Stage 0 Boot Menu with `NotBootable` (#128).
+            let init_validation = self
+                .with_page_scope(false, validate_stage2_init_in_sysroot(&vfs, &init_path))
                 .await;
-            if !init_ok {
+            if let Err(reason) = init_validation {
                 return Ok(fail_to_stage0(
                     abi::boot::Stage1FailureKind::NotBootable,
                     format!(
-                        "Root filesystem '{}' is not bootable: {init_path} not found and no immutable /usr image declared in /etc/fstab or kernel cmdline (initialize it with os-strap first).",
+                        "Root filesystem '{}' is not bootable: invalid init {init_path} ({reason}).",
                         info.volume_uuid
                     ),
-                    Some(format!("init={init_path}, usr_ddi={declared_usr_ddi:?}")),
+                    Some(format!(
+                        "init={init_path}, usr_ddi={resolved_usr_ddi:?}, reason={reason}"
+                    )),
                     Some(mounted_root_source.clone()),
                     chosen_bls_entry.id.clone(),
                 ));
@@ -5841,5 +5882,375 @@ impl Kernel {
             .await
             .map_err(|e| fail(Error::from(e)))?;
         Ok(rolled_uuid)
+    }
+}
+
+/// Derive canonical remote CowFS `(volume_id, tenant)` solely from parsed `sr:<org>:<ns>:<slug>`
+/// coordinates and reject any conflicting caller-supplied hint (`BOOT-R2-P1-07`).
+pub(crate) fn resolve_canonical_remote_cowfs_coords(
+    org_slug: &str,
+    namespace_slug: &str,
+    slug: &str,
+    supplied_volume_id: Option<&str>,
+    supplied_tenant: Option<&str>,
+) -> std::result::Result<(String, String), String> {
+    let canonical_vol_id = format!("sr_{org_slug}_{namespace_slug}_{slug}");
+    let canonical_tenant = format!("org-{org_slug}");
+    if let Some(supplied) = supplied_volume_id
+        && !supplied.is_empty()
+        && supplied != canonical_vol_id
+    {
+        return Err(format!(
+            "caller volume_id '{supplied}' conflicts with canonical target '{canonical_vol_id}'"
+        ));
+    }
+    if let Some(supplied) = supplied_tenant
+        && !supplied.is_empty()
+        && supplied != canonical_tenant
+    {
+        return Err(format!(
+            "caller tenant '{supplied}' conflicts with canonical target '{canonical_tenant}'"
+        ));
+    }
+    Ok((canonical_vol_id, canonical_tenant))
+}
+
+/// Resolve Stage 1 `/usr` DDI policy once (`BOOT-R2-P1-06`).
+///
+/// Honors explicit `os.usr=none` unconditionally (never overridden by `/etc/fstab`), preserves
+/// `declared_usr_ddi`, and rejects unrecognized explicit `/usr` specs instead of silently
+/// mounting an unrelated image.
+pub(crate) fn resolve_stage1_usr_ddi(
+    cmdline: &str,
+    fstab_text: Option<&str>,
+    has_native_init: bool,
+    has_os_root_files: bool,
+    root_fstype: &str,
+    active_release_id: Option<&str>,
+) -> std::result::Result<Option<String>, String> {
+    let explicit_cmdline = abi::boot::cmdline_param(cmdline, "os.usr").map(|s| s.trim().to_string());
+    if explicit_cmdline.as_deref() == Some("none") {
+        return Ok(None);
+    }
+    if has_native_init {
+        return Ok(None);
+    }
+    let fstab_usr_ddi = abi::boot::parse_usr_image_spec("", fstab_text);
+    let declared_usr_ddi = abi::boot::parse_usr_image_spec(cmdline, fstab_text);
+    let Some(spec) = declared_usr_ddi else {
+        return if matches!(root_fstype, "cowfs-snapshot" | "tmpfs") {
+            Ok(Some(abi::boot::OS_USR_IMAGE_CURRENT.to_string()))
+        } else {
+            Ok(None)
+        };
+    };
+    let supported = spec == abi::boot::OS_USR_IMAGE_CURRENT
+        || spec == "release-v2"
+        || spec == "os-usr"
+        || active_release_id.is_some_and(|rev| {
+            !rev.is_empty() && (spec == rev || spec == format!("release:{rev}"))
+        });
+    if !supported {
+        return Err(format!("requested os.usr image '{spec}' is not installed"));
+    }
+    if fstab_usr_ddi.is_some()
+        || has_os_root_files
+        || matches!(root_fstype, "cowfs-snapshot" | "tmpfs")
+    {
+        Ok(Some(spec))
+    } else {
+        Ok(None)
+    }
+}
+
+async fn read_exec_header_in_sysroot(
+    vfs: &Vfs,
+    sysroot_rel_path: &str,
+) -> std::result::Result<Vec<u8>, String> {
+    if !sysroot_rel_path.starts_with('/')
+        || sysroot_rel_path.contains('\0')
+        || sysroot_rel_path
+            .split('/')
+            .any(|seg| seg == "..")
+    {
+        return Err(format!("invalid executable path '{sysroot_rel_path}'"));
+    }
+    let full = format!("/sysroot{sysroot_rel_path}");
+    let st = vfs
+        .statat(INIT, StartAnchor::Root, &full, true)
+        .await
+        .map_err(|e| format!("{sysroot_rel_path}: {e:?}"))?;
+    if st.kind() != S_IFREG {
+        return Err(format!("{sysroot_rel_path} is not a regular file"));
+    }
+    if (st.mode & 0o111) == 0 {
+        return Err(format!("{sysroot_rel_path} is not executable"));
+    }
+    let fd = vfs
+        .openat(INIT, StartAnchor::Root, &full, abi::O_RDONLY, 0)
+        .await
+        .map_err(|e| format!("open {sysroot_rel_path}: {e:?}"))?;
+    let mut buf = [0u8; 256];
+    let n = vfs.pread(INIT, fd, &mut buf, 0).await;
+    let _ = vfs.close(INIT, fd).await;
+    let n = n.map_err(|e| format!("read {sysroot_rel_path}: {e:?}"))?;
+    Ok(buf[..n].to_vec())
+}
+
+/// Validate that `/sysroot<init_path>` is an executable WASM module (`\0asm`) or a `#!` script
+/// whose target interpreter under `/sysroot` is an executable WASM module (`BOOT-R2-P1-06`).
+pub(crate) async fn validate_stage2_init_in_sysroot(
+    vfs: &Vfs,
+    init_path: &str,
+) -> std::result::Result<(), String> {
+    const WASM_MAGIC: [u8; 4] = [0x00, b'a', b's', b'm'];
+    let header = read_exec_header_in_sysroot(vfs, init_path).await?;
+    if header.len() >= 8 && header[..4] == WASM_MAGIC {
+        return Ok(());
+    }
+    if let Some(rest) = header.strip_prefix(b"#!") {
+        let line_end = rest
+            .iter()
+            .position(|&b| b == b'\n' || b == b'\r')
+            .unwrap_or(rest.len());
+        let line = std::str::from_utf8(&rest[..line_end])
+            .map_err(|_| format!("{init_path} has non-UTF8 #! shebang"))?
+            .trim();
+        let Some(interp) = line.split_whitespace().next() else {
+            return Err(format!("{init_path} has empty #! interpreter"));
+        };
+        if !interp.starts_with('/') || interp == init_path {
+            return Err(format!("{init_path} has invalid #! interpreter '{interp}'"));
+        }
+        let interp_header = read_exec_header_in_sysroot(vfs, interp).await?;
+        if interp_header.len() >= 8 && interp_header[..4] == WASM_MAGIC {
+            return Ok(());
+        }
+        return Err(format!(
+            "{init_path} interpreter '{interp}' is not a valid WASM binary"
+        ));
+    }
+    Err(format!(
+        "{init_path} is neither a WASM binary (\\0asm) nor a valid #! script"
+    ))
+}
+
+#[cfg(test)]
+mod stage1_validation_tests {
+    use super::*;
+    use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+        fn clone(_: *const ()) -> RawWaker {
+            RawWaker::new(std::ptr::null(), &VTABLE)
+        }
+        fn noop(_: *const ()) {}
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+        // SAFETY: no-op waker for synchronous in-memory test futures.
+        let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = std::pin::pin!(fut);
+        loop {
+            if let Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
+                return v;
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_remote_cowfs_coords_rejects_conflicting_caller_metadata() {
+        assert_eq!(
+            resolve_canonical_remote_cowfs_coords("acme", "prod", "app", None, None).unwrap(),
+            ("sr_acme_prod_app".to_string(), "org-acme".to_string())
+        );
+        assert_eq!(
+            resolve_canonical_remote_cowfs_coords(
+                "acme",
+                "prod",
+                "app",
+                Some("sr_acme_prod_app"),
+                Some("org-acme")
+            )
+            .unwrap(),
+            ("sr_acme_prod_app".to_string(), "org-acme".to_string())
+        );
+        assert!(
+            resolve_canonical_remote_cowfs_coords(
+                "acme",
+                "prod",
+                "app",
+                Some("sr_other_prod_evil"),
+                Some("org-acme")
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_canonical_remote_cowfs_coords(
+                "acme",
+                "prod",
+                "app",
+                Some("sr_acme_prod_app"),
+                Some("org-evil")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn resolve_stage1_usr_ddi_honors_os_usr_none_over_fstab_and_rejects_unknown_spec() {
+        let fstab = "os-usr /usr image ro,os.usr=current 0 0\n";
+        // Explicit `os.usr=none` MUST NOT be overridden by `/etc/fstab` or tmpfs/snapshot!
+        assert_eq!(
+            resolve_stage1_usr_ddi(
+                "root=cowfs:UUID=vol-1 rw os.usr=none init=/usr/bin/init",
+                Some(fstab),
+                false,
+                true,
+                "cowfs",
+                Some("rev-123"),
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_stage1_usr_ddi(
+                "root=tmpfs:ephemeral os.usr=none",
+                Some(fstab),
+                false,
+                true,
+                "tmpfs",
+                None,
+            )
+            .unwrap(),
+            None
+        );
+        // Valid fstab `/usr` spec is preserved when `os.usr=none` is not set.
+        assert_eq!(
+            resolve_stage1_usr_ddi(
+                "root=cowfs:UUID=vol-1 rw init=/usr/bin/init",
+                Some(fstab),
+                false,
+                true,
+                "cowfs",
+                None,
+            )
+            .unwrap()
+            .as_deref(),
+            Some("current")
+        );
+        // Unknown explicit `os.usr=` fails closed rather than silently mounting current release!
+        assert!(
+            resolve_stage1_usr_ddi(
+                "root=cowfs:UUID=vol-1 rw os.usr=release:wrong-rev",
+                Some(fstab),
+                false,
+                true,
+                "cowfs",
+                Some("rev-123"),
+            )
+            .is_err()
+        );
+        // Matching explicit `os.usr=release:<active>` succeeds and preserves spec.
+        assert_eq!(
+            resolve_stage1_usr_ddi(
+                "root=cowfs:UUID=vol-1 rw os.usr=release:rev-123",
+                None,
+                false,
+                true,
+                "cowfs",
+                Some("rev-123"),
+            )
+            .unwrap()
+            .as_deref(),
+            Some("release:rev-123")
+        );
+    }
+
+    #[test]
+    fn validate_stage2_init_checks_wasm_magic_and_shebang_interpreter() {
+        block_on(async {
+            let clock: Rc<dyn Fn() -> (u64, u32)> = Rc::new(|| (1_700_000_000, 0));
+            let mem = Rc::new(MemFs::new(
+                FsId("tmpfs:test".into()),
+                1,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1_700_000_000, 0)),
+            ));
+            let factory = Rc::new(vfs::DefaultFilesystemFactory::new(clock));
+            let vfs = Vfs::boot(
+                "test-stage2-init",
+                Rc::new(MountBacking::new(mem as Rc<dyn Filesystem>, FsType::TmpFs)),
+                "memfs",
+                factory,
+            )
+            .await
+            .unwrap();
+            for d in ["/sysroot", "/sysroot/usr", "/sysroot/usr/bin", "/sysroot/sbin"] {
+                vfs.mkdirat(INIT, StartAnchor::Root, d, 0o755).await.unwrap();
+            }
+            let write_bin = |path: &'static str, bytes: &'static [u8], mode: u16| {
+                let vfs = vfs.clone();
+                async move {
+                    let fd = vfs
+                        .openat(
+                            INIT,
+                            StartAnchor::Root,
+                            path,
+                            abi::O_CREAT | abi::O_TRUNC | abi::O_WRONLY,
+                            mode,
+                        )
+                        .await
+                        .unwrap();
+                    vfs.pwrite(INIT, fd, bytes, 0).await.unwrap();
+                    vfs.close(INIT, fd).await.unwrap();
+                }
+            };
+
+            // 1. Garbage executable text fails!
+            write_bin("/sysroot/sbin/garbage", b"not wasm or shebang", 0o755).await;
+            assert!(validate_stage2_init_in_sysroot(&vfs, "/sbin/garbage").await.is_err());
+
+            // 2. Non-executable valid WASM fails!
+            write_bin(
+                "/sysroot/sbin/noexec",
+                b"\0asm\x01\x00\x00\x00",
+                0o644,
+            )
+            .await;
+            assert!(validate_stage2_init_in_sysroot(&vfs, "/sbin/noexec").await.is_err());
+
+            // 3. Valid executable WASM passes!
+            write_bin(
+                "/sysroot/usr/bin/init",
+                b"\0asm\x01\x00\x00\x00",
+                0o755,
+            )
+            .await;
+            validate_stage2_init_in_sysroot(&vfs, "/usr/bin/init")
+                .await
+                .unwrap();
+
+            // 4. Valid `#!` script pointing to executable WASM interpreter passes!
+            write_bin(
+                "/sysroot/usr/bin/sh",
+                b"\0asm\x01\x00\x00\x00",
+                0o755,
+            )
+            .await;
+            write_bin("/sysroot/sbin/script-init", b"#!/usr/bin/sh -e\necho hi\n", 0o755).await;
+            validate_stage2_init_in_sysroot(&vfs, "/sbin/script-init")
+                .await
+                .unwrap();
+
+            // 5. `#!` script pointing to missing or non-WASM interpreter fails!
+            write_bin("/sysroot/sbin/bad-shebang", b"#!/sbin/garbage\n", 0o755).await;
+            assert!(
+                validate_stage2_init_in_sysroot(&vfs, "/sbin/bad-shebang")
+                    .await
+                    .is_err()
+            );
+        });
     }
 }

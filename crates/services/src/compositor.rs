@@ -76,6 +76,8 @@ pub struct CompositorCore {
     next: u64,
     limit: u64,
     activation: Option<(SurfaceId, u64)>,
+    tag_value_followup: Option<(SurfaceId, String, u64)>,
+    doc_chunks: BTreeMap<SurfaceId, (crate::gui_doc::DocChunkAssembler, Vec<String>)>,
     paste: Option<(SurfaceId, u64)>,
     pressed: Option<(SurfaceId, u32)>,
     clipboard: Option<TransferItem>,
@@ -122,6 +124,8 @@ impl CompositorCore {
             next: first,
             limit: first.saturating_add(IDS_PER_SEAT),
             activation: None,
+            tag_value_followup: None,
+            doc_chunks: BTreeMap::new(),
             paste: None,
             pressed: None,
             clipboard: None,
@@ -432,6 +436,7 @@ impl CompositorCore {
     fn clear_gestures(&mut self, cancel_streaming: bool) {
         self.cancel();
         self.activation = None;
+        self.tag_value_followup = None;
         self.paste = None;
         self.pressed = None;
         self.end_dnd();
@@ -531,6 +536,10 @@ impl CompositorCore {
             self.display(DisplayCmd::CancelPicker {
                 request_id: pick.request_id,
             });
+        }
+        self.doc_chunks.remove(&id);
+        if self.tag_value_followup.as_ref().is_some_and(|(s, _, _)| *s == id) {
+            self.tag_value_followup = None;
         }
         self.surfaces.remove(&id);
         self.z.retain(|&i| i != id);
@@ -1628,6 +1637,7 @@ impl CompositorCore {
                 }
                 self.focus(Some(id));
                 self.activation = Some((id, now));
+                self.tag_value_followup = None;
                 self.pressed = Some((id, pointer_id));
                 if hit_region == HitRegion::Content && self.pixel_input(id) {
                     self.send(
@@ -1764,6 +1774,7 @@ impl CompositorCore {
                     return Err(Errno::E2BIG);
                 }
                 self.activation = Some((surface_id, now));
+                self.tag_value_followup = None;
                 if paste {
                     self.paste = Some((surface_id, now));
                 }
@@ -2108,10 +2119,60 @@ impl CompositorCore {
                 if text.len() > MAX_DOCUMENT_MESSAGE {
                     return Err(Errno::E2BIG);
                 }
-                self.send(
-                    surface_id,
-                    ClientEvent::DocumentMessage { surface_id, text },
-                );
+                let is_chunk = is_doc_chunk_frame(&text);
+                let (full_payload, outbound_frames) = if is_chunk {
+                    let (asm, queued) = self.doc_chunks.entry(surface_id).or_default();
+                    if queued.len() >= 256 {
+                        self.doc_chunks.remove(&surface_id);
+                        return Err(Errno::E2BIG);
+                    }
+                    queued.push(text);
+                    let last = queued.last().expect("just pushed").as_str();
+                    match asm.feed(last) {
+                        Some(assembled) => {
+                            let frames = std::mem::take(queued);
+                            self.doc_chunks.remove(&surface_id);
+                            (assembled, frames)
+                        }
+                        None => return Ok(()),
+                    }
+                } else {
+                    self.doc_chunks.remove(&surface_id);
+                    let frames = vec![text.clone()];
+                    (text, frames)
+                };
+
+                if let DocMutationGate::RequiresActivation {
+                    grant_tag_value_path,
+                    match_tag_value_path,
+                } = classify_doc_message_mutation(&full_payload)
+                {
+                    let consumed_followup = match_tag_value_path.as_deref().is_some_and(|path| {
+                        self.tag_value_followup.as_ref().is_some_and(|(s, p, t)| {
+                            *s == surface_id && p == path && now.saturating_sub(*t) <= 5000
+                        })
+                    });
+                    if consumed_followup {
+                        self.tag_value_followup = None;
+                    } else {
+                        if !self.gesture(surface_id, now) {
+                            return Err(Errno::EACCES);
+                        }
+                        self.activation = None;
+                        self.tag_value_followup =
+                            grant_tag_value_path.map(|path| (surface_id, path, now));
+                    }
+                }
+
+                for frame_text in outbound_frames {
+                    self.send(
+                        surface_id,
+                        ClientEvent::DocumentMessage {
+                            surface_id,
+                            text: frame_text,
+                        },
+                    );
+                }
             }
             TitlebarDoubleClick { surface_id } => {
                 if !self.can_input(surface_id)
@@ -2445,6 +2506,93 @@ fn valid_identifier(s: &str, max_len: usize) -> bool {
         && s.len() <= max_len
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn is_doc_chunk_frame(text: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|v| v.get("t").and_then(|t| t.as_str()).map(|s| s == "chunk"))
+        .unwrap_or(false)
+}
+
+enum DocMutationGate {
+    /// Read-only message or Portal-backed message whose own `ClientReq::Portal` consumes activation.
+    Allow,
+    /// Privileged direct mutation requiring fresh single-use user activation (`USER2-P1-02`).
+    RequiresActivation {
+        grant_tag_value_path: Option<String>,
+        match_tag_value_path: Option<String>,
+    },
+}
+
+fn classify_doc_message_mutation(payload: &str) -> DocMutationGate {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(payload) else {
+        return DocMutationGate::Allow;
+    };
+    let Some(obj) = val.as_object() else {
+        return DocMutationGate::Allow;
+    };
+    let Some(tag) = obj.get("t").and_then(serde_json::Value::as_str) else {
+        return DocMutationGate::Allow;
+    };
+    match tag {
+        "set_cloud_boot_pref"
+        | "set_boot_default"
+        | "set_boot_oneshot"
+        | "set_boot_timeout"
+        | "create_sysroot"
+        | "bootstrap_sysroot"
+        | "attach_sysroot"
+        | "set_break_glass" => DocMutationGate::RequiresActivation {
+            grant_tag_value_path: None,
+            match_tag_value_path: None,
+        },
+        "cloud_api" => {
+            let method = obj
+                .get("method")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD") {
+                return DocMutationGate::Allow;
+            }
+            let path = obj
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let mut grant_tag_value_path = None;
+            let mut match_tag_value_path = None;
+            if method.eq_ignore_ascii_case("POST")
+                && let Some(rest) = path.strip_prefix("/api/cloud/orgs/")
+            {
+                if let Some(org) = rest.strip_suffix("/tags/keys")
+                    && !org.is_empty()
+                    && !org.contains('/')
+                    && let Some(short_name) = obj
+                        .get("body")
+                        .and_then(|b| b.get("short_name"))
+                        .and_then(serde_json::Value::as_str)
+                    && valid_identifier(short_name, 64)
+                {
+                    grant_tag_value_path = Some(format!("{path}/{short_name}/values"));
+                } else if let Some(inner) = rest.strip_suffix("/values") {
+                    let parts: Vec<&str> = inner.split('/').collect();
+                    if parts.len() == 4
+                        && parts[1] == "tags"
+                        && parts[2] == "keys"
+                        && !parts[0].is_empty()
+                        && valid_identifier(parts[3], 64)
+                    {
+                        match_tag_value_path = Some(path.to_string());
+                    }
+                }
+            }
+            DocMutationGate::RequiresActivation {
+                grant_tag_value_path,
+                match_tag_value_path,
+            }
+        }
+        _ => DocMutationGate::Allow,
+    }
 }
 fn validate_portal_str(val: &str, max: usize, allow_empty: bool) -> Result<()> {
     if val.len() > max {
@@ -4958,5 +5106,131 @@ mod tests {
         // Unmap tears down fullscreen cleanly.
         s.req(2, ClientReq::Destroy { surface_id: a }).unwrap();
         assert_eq!(s.host.fullscreen.get(), None);
+    }
+
+    #[test]
+    fn settings_mutating_document_messages_require_single_use_trusted_activation() {
+        let mut s = Suite::new();
+        let id = s.create(2, spec(true));
+
+        // 1. Read-only `cloud_api` GET works without user activation.
+        s.input(InputEvent::DocumentMessage {
+            surface_id: id,
+            text: r#"{"t":"cloud_api","req_id":1,"method":"GET","path":"/api/cloud/orgs/default/members","body":null}"#.into(),
+        })
+        .unwrap();
+
+        // 2. Unactivated mutating `cloud_api` POST/PATCH/PUT/DELETE and `set_boot_*`/`create_sysroot` MUST fail EACCES!
+        for unactivated in [
+            r#"{"t":"cloud_api","req_id":2,"method":"POST","path":"/api/cloud/orgs/default/service-accounts","body":{"slug":"a"}}"#,
+            r#"{"t":"cloud_api","req_id":3,"method":"PATCH","path":"/api/cloud/orgs/default/service-accounts/a","body":{"disabled":true}}"#,
+            r#"{"t":"cloud_api","req_id":4,"method":"PUT","path":"/api/cloud/orgs/default/security-policy","body":{"sso_only":true}}"#,
+            r#"{"t":"cloud_api","req_id":5,"method":"DELETE","path":"/api/cloud/orgs/default/iam/bindings/1","body":null}"#,
+            r#"{"t":"set_boot_default","entry_id":"os-local.conf"}"#,
+            r#"{"t":"set_boot_oneshot","entry_id":"os-alt.conf"}"#,
+            r#"{"t":"set_boot_timeout","timeout":"5"}"#,
+            r#"{"t":"set_cloud_boot_pref","pref":null}"#,
+            r#"{"t":"create_sysroot","org_slug":"default","namespace_slug":"default","slug":"x","backing":"cloudfs"}"#,
+            r#"{"t":"set_break_glass","disabled":true}"#,
+        ] {
+            assert_eq!(
+                s.input(InputEvent::DocumentMessage {
+                    surface_id: id,
+                    text: unactivated.into(),
+                }),
+                Err(Errno::EACCES),
+                "expected EACCES without activation for {unactivated}"
+            );
+        }
+
+        // 3. Trusted PointerDown establishes activation: ONE mutation succeeds, second is denied!
+        s.input(InputEvent::PointerDown {
+            surface_id: id,
+            hit_region: HitRegion::Content,
+            x: 20,
+            y: 20,
+            pointer_id: 1,
+            timestamp_ms: s.now,
+            button: 0,
+        })
+        .unwrap();
+        s.input(InputEvent::DocumentMessage {
+            surface_id: id,
+            text: r#"{"t":"set_boot_default","entry_id":"os-local.conf"}"#.into(),
+        })
+        .unwrap();
+        assert_eq!(
+            s.input(InputEvent::DocumentMessage {
+                surface_id: id,
+                text: r#"{"t":"set_boot_timeout","timeout":"5"}"#.into(),
+            }),
+            Err(Errno::EACCES)
+        );
+
+        // 4. Tag creation click (`POST .../tags/keys` -> `POST .../tags/keys/<k>/values`) succeeds
+        // once and does NOT permit a third mutation or mismatched key!
+        s.input(InputEvent::PointerUp {
+            surface_id: id,
+            x: 20,
+            y: 20,
+            pointer_id: 1,
+            button: 0,
+            canceled: false,
+        })
+        .unwrap();
+        s.input(InputEvent::PointerDown {
+            surface_id: id,
+            hit_region: HitRegion::Content,
+            x: 25,
+            y: 25,
+            pointer_id: 2,
+            timestamp_ms: s.now,
+            button: 0,
+        })
+        .unwrap();
+        s.input(InputEvent::DocumentMessage {
+            surface_id: id,
+            text: r#"{"t":"cloud_api","req_id":10,"method":"POST","path":"/api/cloud/orgs/default/tags/keys","body":{"short_name":"env"}}"#.into(),
+        })
+        .unwrap();
+        // Mismatched key path is rejected.
+        assert_eq!(
+            s.input(InputEvent::DocumentMessage {
+                surface_id: id,
+                text: r#"{"t":"cloud_api","req_id":11,"method":"POST","path":"/api/cloud/orgs/default/tags/keys/other/values","body":{"short_name":"prod"}}"#.into(),
+            }),
+            Err(Errno::EACCES)
+        );
+        // Exact matching key's value follow-up succeeds once and consumes the follow-up token.
+        s.input(InputEvent::DocumentMessage {
+            surface_id: id,
+            text: r#"{"t":"cloud_api","req_id":12,"method":"POST","path":"/api/cloud/orgs/default/tags/keys/env/values","body":{"short_name":"prod"}}"#.into(),
+        })
+        .unwrap();
+        assert_eq!(
+            s.input(InputEvent::DocumentMessage {
+                surface_id: id,
+                text: r#"{"t":"cloud_api","req_id":13,"method":"POST","path":"/api/cloud/orgs/default/tags/keys/env/values","body":{"short_name":"dev"}}"#.into(),
+            }),
+            Err(Errno::EACCES)
+        );
+
+        // 5. Chunked unactivated mutating DocumentMessage is also rejected without forwarding!
+        let chunks = crate::gui_doc::chunk_document_message(
+            99,
+            &format!(
+                r#"{{"t":"cloud_api","req_id":14,"method":"POST","path":"/api/cloud/orgs/default/members","body":{{"pad":"{}"}}}}"#,
+                "x".repeat(4500)
+            ),
+        );
+        assert!(chunks.len() >= 2);
+        let mut last_res = Ok(());
+        for chunk in chunks {
+            last_res = s.input(InputEvent::DocumentMessage {
+                surface_id: id,
+                text: chunk,
+            });
+        }
+        assert_eq!(last_res, Err(Errno::EACCES));
     }
 }

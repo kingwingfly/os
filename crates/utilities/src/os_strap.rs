@@ -39,6 +39,7 @@ Options:
   --esp-path <PATH>      ESP mountpoint for --boot-entry (default: /boot)
   --ro                   Mark root as read-only in /etc/fstab & BLS options
   --force                Overwrite existing /etc/fstab and /etc/os-release
+  --verify-bootable      Verify installed /etc/fstab /usr DDI or native /usr/bin/init before succeeding
   -h, --help             Show this help";
 
 const GENFSTAB_USAGE: &str = "\
@@ -67,6 +68,7 @@ pub struct StrapOptions {
     pub esp_path: PathBuf,
     pub read_only: bool,
     pub force: bool,
+    pub verify_bootable: bool,
 }
 
 impl Default for StrapOptions {
@@ -85,6 +87,7 @@ impl Default for StrapOptions {
             esp_path: PathBuf::from("/boot"),
             read_only: false,
             force: false,
+            verify_bootable: false,
         }
     }
 }
@@ -330,9 +333,15 @@ mod anchored {
         }
         pub(super) fn chown_home(&self) -> io::Result<()> {
             let result = fchown(&self.0, Some(1000), Some(1000));
-            // Native unit tests construct guest trees without CAP_CHOWN.
+            // Native unit tests construct guest trees without CAP_CHOWN (or inside a single-UID
+            // user namespace where uid 1000 is unmapped and Linux returns EINVAL).
             #[cfg(test)]
-            if result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
+            if result.as_ref().is_err_and(|e| {
+                matches!(
+                    e.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidInput
+                )
+            })
                 // SAFETY: geteuid takes no arguments and cannot fail.
                 && unsafe { geteuid() } != 0
             {
@@ -644,7 +653,7 @@ fn infer_fstype_and_fstab_spec(opts: &StrapOptions) -> (String, String, bool) {
 
 /// Core reusable `os-strap` routine (also called by `sysrootctl bootstrap`).
 pub fn bootstrap_sysroot(opts: &StrapOptions) -> Result<Vec<String>, String> {
-    bootstrap_layout(opts, opts.validate()?, false)
+    bootstrap_layout(opts, opts.validate()?, opts.verify_bootable)
         .map_err(|e| format!("bootstrap {}: {e}", opts.target_dir.display()))
 }
 
@@ -981,6 +990,7 @@ pub fn run_os_strap(args: &[String]) -> i32 {
             "--set-default" => opts.set_default = true,
             "--ro" => opts.read_only = true,
             "--force" => opts.force = true,
+            "--verify-bootable" => opts.verify_bootable = true,
             other if other.starts_with('-') => {
                 eprintln!("os-strap: unknown option '{other}'");
                 return 2;
@@ -1194,6 +1204,7 @@ mod tests {
             esp_path: esp.clone(),
             read_only: false,
             force: true,
+            verify_bootable: false,
         };
         let lines = bootstrap_sysroot(&opts).unwrap();
         assert!(lines.len() >= 3);
@@ -1416,5 +1427,56 @@ mod tests {
         assert_eq!(parsed[2].file, "/usr");
         assert_eq!(parsed[2].vfstype, "image");
         assert!(parsed[2].options.contains("os.usr=current"));
+    }
+
+    #[test]
+    fn run_os_strap_verify_bootable_enforces_fstab_usr_and_native_init() {
+        let base = std::env::temp_dir().join(format!(
+            "os-strap-verify-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let good = base.join("good");
+        fs::create_dir_all(&good).unwrap();
+
+        // 1. Fresh dir with `--verify-bootable` succeeds (writes /etc/fstab with os.usr=current).
+        assert_eq!(
+            run_os_strap(&[
+                good.to_string_lossy().into_owned(),
+                "--verify-bootable".into(),
+            ]),
+            0
+        );
+
+        // 2. Pre-existing `/etc/fstab` without `/usr` DDI fails `--verify-bootable` (without --force).
+        let stale = base.join("stale");
+        fs::create_dir_all(stale.join("etc")).unwrap();
+        fs::write(
+            stale.join("etc/fstab"),
+            "UUID=auto / cowfs rw,subvol=@ 0 1\n",
+        )
+        .unwrap();
+        assert_ne!(
+            run_os_strap(&[
+                stale.to_string_lossy().into_owned(),
+                "--verify-bootable".into(),
+            ]),
+            0
+        );
+
+        // 3. `--usr none --verify-bootable` without native `/usr/bin/init` fails!
+        let no_init = base.join("no-init");
+        fs::create_dir_all(&no_init).unwrap();
+        assert_ne!(
+            run_os_strap(&[
+                no_init.to_string_lossy().into_owned(),
+                "--usr".into(),
+                "none".into(),
+                "--verify-bootable".into(),
+            ]),
+            0
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -768,10 +768,15 @@ impl KernelActor {
                 Durability::TreeCommit,
                 Rc::clone(&clock),
             ));
-            let _ = vblk.attach_named("vd0", pre_dev);
-            let _ = dev_fs
-                .mknod(&root_cred, &dev_root, "vd0", 0o660, "vblk:vd0")
-                .await;
+            vblk.attach_named("vd0", pre_dev)
+                .map_err(|e| format!("attach initial /dev/vd0: {e:?}"))?;
+            let vd0_rdev = vblk
+                .registered_rdev("vd0")
+                .map_err(|e| format!("resolve initial /dev/vd0 rdev: {e:?}"))?;
+            dev_fs
+                .mknod(&root_cred, &dev_root, "vd0", 0o660, &vd0_rdev)
+                .await
+                .map_err(|e| format!("mknod initial /dev/vd0: {e:?}"))?;
         }
 
         let run_fs = Rc::new(MemFs::new(
@@ -1027,16 +1032,19 @@ impl KernelActor {
                         // Update `/dev/vd0` and `/run/os/root` for the live mounted root `CowFs`!
                         let vol_dev = Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(&fs)));
                         if source == "/dev/vd0" || root_cf_m.borrow().is_none() {
-                            let _ = vblk_m.replace_named(
+                            if let Err(e) = rebind_vblk_slot(
+                                &vblk_m,
+                                &dev_m,
                                 "vd0",
                                 Rc::clone(&vol_dev) as Rc<dyn vfs::vblk::VolumeDevice>,
-                            );
+                            )
+                            .await
+                            {
+                                let _ = fs.close_clean().await;
+                                return Err(e);
+                            }
                             let mut rcred = Cred::root();
                             rcred.umask = 0;
-                            let _ = dev_m.unlink(&rcred, &dev_m.root(), "vd0").await;
-                            let _ = dev_m
-                                .mknod(&rcred, &dev_m.root(), "vd0", 0o660, "vblk:vd0")
-                                .await;
                             // Write `/run/os/root` onto `/run` so `early_init` sees the provisioned
                             // `volume_uuid`, `forked_from`, and `base_epoch` immediately!
                             let head = fs.current_head();
@@ -5198,9 +5206,19 @@ impl KernelActor {
                 | dm_ioctl::DM_LIST_DEVICES
         ) || stat.rdev.as_deref().is_some_and(is_dm_control_rdev)
         {
-            let mut effective_arg = arg.clone();
+            struct DmArgGuard(Value);
+            impl Drop for DmArgGuard {
+                fn drop(&mut self) {
+                    if let Some(obj) = self.0.as_object_mut()
+                        && let Some(Value::String(s)) = obj.get_mut("volume_key_b64")
+                    {
+                        zeroize::Zeroize::zeroize(s);
+                    }
+                }
+            }
+            let mut arg_guard = DmArgGuard(arg);
             if request == dm_ioctl::DM_DEV_CREATE
-                && let Some(obj) = effective_arg.as_object_mut()
+                && let Some(obj) = arg_guard.0.as_object_mut()
                 && let Some(bf) = obj.get("backing_fd").cloned()
             {
                 let backing_ref = match serde_json::from_value::<FdRef>(bf) {
@@ -5213,21 +5231,20 @@ impl KernelActor {
                 };
                 obj.insert("backing_fd".to_string(), json!(backing_kfd));
             }
-            let mut payload = if effective_arg.is_null() {
+            let payload = zeroize::Zeroizing::new(if arg_guard.0.is_null() {
                 Vec::new()
             } else {
-                serde_json::to_vec(&effective_arg).unwrap_or_default()
-            };
-            if let Some(obj) = effective_arg.as_object_mut()
-                && let Some(Value::String(s)) = obj.get_mut("volume_key_b64")
-            {
-                zeroize::Zeroize::zeroize(s);
-            }
+                match serde_json::to_vec(&arg_guard.0) {
+                    Ok(v) => v,
+                    Err(_) => return ret_err(Errno::EINVAL),
+                }
+            });
+            drop(arg_guard);
             let dm_reg = Arc::clone(self.dev_fs.backend().dm_reg());
             let res = dm_reg
                 .ioctl_fd(&self.vfs, pid, kfd, request, &payload)
                 .await;
-            zeroize::Zeroize::zeroize(&mut payload);
+            drop(payload);
             return match res {
                 Ok(bytes) => {
                     let val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
@@ -5595,6 +5612,33 @@ fn _touch_imports() {
     );
 }
 
+async fn rebind_vblk_slot<B: vfs::devfs::DeviceBackend + 'static>(
+    vblk: &VblkRegistry,
+    dev_fs: &DevTmpFs<B>,
+    slot: &str,
+    device: Rc<dyn vfs::vblk::VolumeDevice>,
+) -> vfs::Result<String> {
+    match vblk.replace_named(slot, Rc::clone(&device)) {
+        Ok(()) => {}
+        Err(Errno::EBUSY) => {
+            vblk.detach(slot)?;
+            vblk.attach_named(slot, device)?;
+        }
+        Err(e) => return Err(e),
+    }
+    let rdev = vblk.registered_rdev(slot)?;
+    let mut rcred = Cred::root();
+    rcred.umask = 0;
+    match dev_fs.unlink(&rcred, &dev_fs.root(), slot).await {
+        Ok(()) | Err(Errno::ENOENT) => {}
+        Err(e) => return Err(e),
+    }
+    dev_fs
+        .mknod(&rcred, &dev_fs.root(), slot, 0o660, &rdev)
+        .await?;
+    Ok(rdev)
+}
+
 async fn close_mounts<T: Clone>(
     mounts: &RefCell<Vec<T>>,
     close: impl AsyncFn(T) -> Result<(), Errno>,
@@ -5661,4 +5705,97 @@ fn writer_mode_and_volume_merge_independently() {
         ),
         root(Some("new"), Exclusive)
     );
+}
+
+#[tokio::test]
+async fn vd0_rebinds_with_new_generation_on_provisioning_and_fork_on_busy() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let dir = std::env::temp_dir().join(crate::dev_backend::new_uuid_v4());
+            fs::create_dir_all(&dir).unwrap();
+            let hs = Rc::new(NativeSqliteHeadStore::open(&dir).unwrap());
+            let ps = Rc::new(NativePackStore::open(&dir).unwrap());
+            let clk: Rc<dyn Fn() -> Timespec> = Rc::new(|| Timespec { sec: 1_700_000_000, nsec: 0 });
+            let vblk = Rc::new(VblkRegistry::new());
+            let dev_fs = Rc::new(DevTmpFs::new(
+                FsId("devtmpfs".into()),
+                1,
+                Box::new(|| (1_700_000_000, 0)),
+                vfs::vblk::VblkDeviceBackend::with_registry(
+                    vfs::devfs::DefaultDeviceBackend,
+                    Rc::clone(&vblk),
+                ),
+            ));
+
+            // Initial pre-mount binding to `"unprovisioned"`.
+            let pre_dev = Rc::new(CowFsVolumeDevice::unmounted(
+                VolumeId("unprovisioned".into()),
+                Rc::clone(&hs),
+                Rc::clone(&ps),
+                WriterModel::Local,
+                Durability::TreeCommit,
+                Rc::clone(&clk),
+            ));
+            vblk.attach_named("vd0", pre_dev).unwrap();
+            let mut rcred = Cred::root();
+            rcred.umask = 0;
+            let rdev0 = vblk.registered_rdev("vd0").unwrap();
+            assert_eq!(rdev0, "vblk:vd0");
+            dev_fs
+                .mknod(&rcred, &dev_fs.root(), "vd0", 0o660, &rdev0)
+                .await
+                .unwrap();
+
+            // 1. First-boot provisioning changes UUID (`unprovisioned` -> `vol-provisioned`).
+            let prov_dev = Rc::new(CowFsVolumeDevice::unmounted(
+                VolumeId("vol-provisioned".into()),
+                Rc::clone(&hs),
+                Rc::clone(&ps),
+                WriterModel::Local,
+                Durability::TreeCommit,
+                Rc::clone(&clk),
+            ));
+            let rdev1 = rebind_vblk_slot(&vblk, &dev_fs, "vd0", prov_dev)
+                .await
+                .unwrap();
+            assert_eq!(rdev1, "vblk:vd0@2");
+            assert_eq!(vblk.get("vd0").unwrap().volume_id(), "vol-provisioned");
+            let ent1 = dev_fs.lookup(&rcred, &dev_fs.root(), "vd0").await.unwrap();
+            assert_eq!(ent1.metadata.rdev.as_deref(), Some("vblk:vd0@2"));
+
+            // 2. Same UUID upgrade (unmounted -> mounted) keeps generation.
+            let same_dev = Rc::new(CowFsVolumeDevice::unmounted(
+                VolumeId("vol-provisioned".into()),
+                Rc::clone(&hs),
+                Rc::clone(&ps),
+                WriterModel::Local,
+                Durability::TreeCommit,
+                Rc::clone(&clk),
+            ));
+            let rdev1b = rebind_vblk_slot(&vblk, &dev_fs, "vd0", same_dev)
+                .await
+                .unwrap();
+            assert_eq!(rdev1b, "vblk:vd0@2");
+
+            // 3. ForkOnBusy changes UUID (`vol-provisioned` -> `vol-fork-child`) -> bumps generation!
+            let fork_dev = Rc::new(CowFsVolumeDevice::unmounted(
+                VolumeId("vol-fork-child".into()),
+                Rc::clone(&hs),
+                Rc::clone(&ps),
+                WriterModel::Local,
+                Durability::TreeCommit,
+                Rc::clone(&clk),
+            ));
+            let rdev2 = rebind_vblk_slot(&vblk, &dev_fs, "vd0", fork_dev)
+                .await
+                .unwrap();
+            assert_eq!(rdev2, "vblk:vd0@3");
+            assert_eq!(vblk.get("vd0").unwrap().volume_id(), "vol-fork-child");
+            let ent2 = dev_fs.lookup(&rcred, &dev_fs.root(), "vd0").await.unwrap();
+            assert_eq!(ent2.metadata.rdev.as_deref(), Some("vblk:vd0@3"));
+
+            let _ = fs::remove_dir_all(&dir);
+        })
+        .await;
 }

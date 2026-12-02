@@ -1559,10 +1559,6 @@ impl PreviewApp {
                     self.set_bar_note(err);
                 }
             }
-            PreviewUiMsg::GoLive { .. }
-            | PreviewUiMsg::AskToSpeak {}
-            | PreviewUiMsg::AnswerAsk { .. }
-            | PreviewUiMsg::EndVoice { .. } => {}
         }
         Ok(())
     }

@@ -92,6 +92,17 @@ mod helpers {
             }
         }
 
+        pub fn record_mandatory_boot_failure(&mut self, name: &str, message: String) {
+            eprintln!("init: {name}: {message}");
+            let failure = self.0.entry(name.to_owned()).or_default();
+            failure.message = message;
+            failure.enabled = true;
+            failure.required = true;
+            if !failure.wanted_by.iter().any(|w| w == "multi-user.target") {
+                failure.wanted_by.push("multi-user.target".to_owned());
+            }
+        }
+
         fn get(&self, unit: &str, graph: &UnitGraph) -> Option<&FailedUnit> {
             self.0.get(unit).or_else(|| {
                 if graph.unit(unit).is_some() {
@@ -844,6 +855,38 @@ mod helpers {
         }
         errors
     }
+
+    /// Read `/etc/fstab` distinguishing missing (`ENOENT`/`NotFound`) from unreadable files
+    /// (`EACCES`/`EIO`/invalid UTF-8), then mount matching entries (`USER2-P1-05`).
+    pub fn load_and_apply_fstab<R, F>(
+        read_fstab: R,
+        mountinfo_text: &str,
+        only_netdev: bool,
+        mount_fn: F,
+    ) -> Result<(), Vec<String>>
+    where
+        R: FnOnce() -> io::Result<String>,
+        F: FnMut(&str, &str, Option<&str>, u64, Option<&str>) -> io::Result<()>,
+    {
+        let fstab = match read_fstab() {
+            Ok(text) => text,
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    || os_posix::errno_of(&err) == Some(Errno::ENOENT) =>
+            {
+                return Ok(());
+            }
+            Err(err) => {
+                return Err(vec![format!("read {}: {err}", abi::boot::FSTAB_PATH)]);
+            }
+        };
+        let errors = apply_fstab_mounts(&fstab, mountinfo_text, only_netdev, mount_fn);
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
 }
 
 #[cfg(target_os = "wasi")]
@@ -851,10 +894,10 @@ mod runtime {
     use crate::helpers::{
         ACCEPTS_PER_TICK, CgroupOps, ControlClient, DirStat, FailedUnits, RETAINED_RESCUE_PATH,
         SHUTDOWN_UNMOUNT_TARGETS, UserRuntimeDirOps, admit_control, apply_enabled_overrides_map,
-        apply_fstab_mounts, build_graph, build_system_graph, dispatch_control,
-        ensure_user_mode_runtime_dir, exportd_identity, format_shutdown_record,
-        load_units_from_dir, lookup_passwd_uid_gid, prepare_user_runtime_dir,
-        read_enabled_overrides, setup_service_cgroup, unmount_shutdown_targets,
+        build_graph, build_system_graph, dispatch_control, ensure_user_mode_runtime_dir,
+        exportd_identity, format_shutdown_record, load_and_apply_fstab, load_units_from_dir,
+        lookup_passwd_uid_gid, prepare_user_runtime_dir, read_enabled_overrides,
+        setup_service_cgroup, unmount_shutdown_targets,
     };
     use crate::notify::{Notification, notify_socket_ready};
     use abi::{Call, CgroupLifetime, Creds, Errno};
@@ -1117,7 +1160,7 @@ mod runtime {
     fn execute_actions(
         actions: Vec<ManagerAction>,
         manager: &mut ServiceManager,
-        failed: &FailedUnits,
+        failed: &mut FailedUnits,
         live: &mut BTreeMap<String, LiveUnit>,
         is_system: bool,
         user_home: Option<&str>,
@@ -1290,7 +1333,7 @@ mod runtime {
                 }
                 ManagerAction::MountFs { unit, spec } => {
                     let _ = fs::create_dir_all(&spec.target);
-                    let res = os_posix::mount(
+                    let mut res = os_posix::mount(
                         Some(std::path::Path::new(&spec.source)),
                         std::path::Path::new(&spec.target),
                         Some(&spec.fstype),
@@ -1298,11 +1341,23 @@ mod runtime {
                         spec.options.as_deref(),
                     )
                     .map_err(|e| e.to_string());
-                    let mount_ok = res.is_ok();
-                    let _ = manager.on_mount_result(&unit, res, now_ms);
-                    if mount_ok && unit == "cloud.mount" {
-                        mount_system_fstab(true);
+                    if res.is_ok() && unit == "cloud.mount" {
+                        if let Err(errs) = mount_system_fstab(true) {
+                            let summary = format!(
+                                "mandatory _netdev fstab mount failed: {}",
+                                errs.join("; ")
+                            );
+                            failed.record_mandatory_boot_failure(
+                                "netdev-fstab.mount",
+                                summary.clone(),
+                            );
+                            if is_system {
+                                let _ = fs::remove_file("/run/os/boot-healthy");
+                            }
+                            res = Err(summary);
+                        }
                     }
+                    let _ = manager.on_mount_result(&unit, res, now_ms);
                 }
                 ManagerAction::UmountFs { target, .. } => {
                     let _ = os_posix::umount2(
@@ -1347,7 +1402,7 @@ mod runtime {
 
     fn run_manager_loop(
         mut manager: ServiceManager,
-        failed: FailedUnits,
+        mut failed: FailedUnits,
         control_sock: UnixListener,
         notify_sock: UnixDatagram,
         is_system: bool,
@@ -1379,7 +1434,7 @@ mod runtime {
                 if execute_actions(
                     actions,
                     &mut manager,
-                    &failed,
+                    &mut failed,
                     &mut live,
                     is_system,
                     user_home,
@@ -1418,7 +1473,7 @@ mod runtime {
                             if execute_actions(
                                 actions,
                                 &mut manager,
-                                &failed,
+                                &mut failed,
                                 &mut live,
                                 is_system,
                                 user_home,
@@ -1450,7 +1505,7 @@ mod runtime {
                         if execute_actions(
                             actions,
                             &mut manager,
-                            &failed,
+                            &mut failed,
                             &mut live,
                             is_system,
                             user_home,
@@ -1510,7 +1565,7 @@ mod runtime {
             if execute_actions(
                 actions,
                 &mut manager,
-                &failed,
+                &mut failed,
                 &mut live,
                 is_system,
                 user_home,
@@ -1566,7 +1621,7 @@ mod runtime {
                     exiting = execute_actions(
                         actions,
                         &mut manager,
-                        &failed,
+                        &mut failed,
                         &mut live,
                         is_system,
                         user_home,
@@ -1588,24 +1643,29 @@ mod runtime {
         }
     }
 
-    fn mount_system_fstab(only_netdev: bool) {
-        let Ok(fstab) = fs::read_to_string(abi::boot::FSTAB_PATH) else {
-            return;
-        };
+    fn mount_system_fstab(only_netdev: bool) -> Result<(), Vec<String>> {
         let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-        let errors = apply_fstab_mounts(&fstab, &mountinfo, only_netdev, |src, tgt, fstype, flags, data| {
-            let _ = fs::create_dir_all(tgt);
-            os_posix::mount(
-                Some(std::path::Path::new(src)),
-                std::path::Path::new(tgt),
-                fstype,
-                flags,
-                data,
-            )
-        });
-        for err in errors {
-            eprintln!("init: fstab mount failed: {err}");
+        let res = load_and_apply_fstab(
+            || fs::read_to_string(abi::boot::FSTAB_PATH),
+            &mountinfo,
+            only_netdev,
+            |src, tgt, fstype, flags, data| {
+                let _ = fs::create_dir_all(tgt);
+                os_posix::mount(
+                    Some(std::path::Path::new(src)),
+                    std::path::Path::new(tgt),
+                    fstype,
+                    flags,
+                    data,
+                )
+            },
+        );
+        if let Err(ref errors) = res {
+            for err in errors {
+                eprintln!("init: fstab mount failed: {err}");
+            }
         }
+        res
     }
 
     pub fn run() -> Result<(), String> {
@@ -1690,7 +1750,9 @@ mod runtime {
         // Finding #9: Stage 2 PID 1 is alive; unlink retained Stage 1 rescue binary cleanly.
         let _ = fs::remove_file(RETAINED_RESCUE_PATH);
         // Mount local `/etc/fstab` filesystems (skipping `noauto` and `_netdev`, respecting `nofail`).
-        mount_system_fstab(false);
+        // Distinguish ENOENT from unreadable `/etc/fstab` and record mandatory failures to block
+        // `MarkBootHealthy` (`/run/os/boot-healthy`).
+        let local_fstab_res = mount_system_fstab(false);
         let _ = fs::remove_file(SYSTEM_NOTIFY_SOCKET);
         let _ = fs::remove_file(SYSTEM_CONTROL_SOCKET);
 
@@ -1707,7 +1769,13 @@ mod runtime {
         chmod_path(SYSTEM_CONTROL_SOCKET, 0o666);
 
         let default_uid = resolve_default_uid();
-        let (graph, failed) = load_system_graph(default_uid)?;
+        let (graph, mut failed) = load_system_graph(default_uid)?;
+        if let Err(errs) = local_fstab_res {
+            failed.record_mandatory_boot_failure(
+                "local-fstab.mount",
+                format!("mandatory local fstab mount failed: {}", errs.join("; ")),
+            );
+        }
         let mut manager = ServiceManager::new_system(graph).map_err(|e| e.to_string())?;
         failed.boot_target(&mut manager, "multi-user.target")?;
         run_manager_loop(manager, failed, control_sock, notify_sock, true, None)
@@ -2416,5 +2484,86 @@ tmpfs                 /mnt/strict-fail  tmpfs   rw                       0 0
             )]
         );
         assert!(net_errs.is_empty());
+    }
+
+    #[test]
+    fn load_and_apply_fstab_distinguishes_enoent_and_blocks_boot_health_on_mandatory_failures() {
+        let graph = os_services::graph::UnitGraph::build(default_system_units()).unwrap();
+        let manager = os_services::manager::ServiceManager::new_system(graph).unwrap();
+
+        // 1. Missing `/etc/fstab` (`NotFound`) is allowed and permits boot health.
+        let ok_missing = load_and_apply_fstab(
+            || Err(std::io::Error::new(std::io::ErrorKind::NotFound, "ENOENT")),
+            "",
+            false,
+            |_, _, _, _, _| Ok(()),
+        );
+        assert!(ok_missing.is_ok());
+        let failed_ok = FailedUnits::default();
+        assert!(failed_ok.permits_boot_health(&manager));
+
+        // 2. Unreadable `/etc/fstab` (`PermissionDenied` / `EIO`) fails and blocks boot health!
+        let err_unreadable = load_and_apply_fstab(
+            || {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "EACCES",
+                ))
+            },
+            "",
+            false,
+            |_, _, _, _, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(err_unreadable[0].contains("/etc/fstab"));
+        let mut failed_unreadable = FailedUnits::default();
+        failed_unreadable.record_mandatory_boot_failure(
+            "local-fstab.mount",
+            err_unreadable.join("; "),
+        );
+        assert!(!failed_unreadable.permits_boot_health(&manager));
+
+        // 3. Mandatory (non-nofail) local mount failure blocks boot health.
+        let mandatory_local = load_and_apply_fstab(
+            || Ok("tmpfs /mnt/required tmpfs rw 0 0\n".into()),
+            "",
+            false,
+            |_, _, _, _, _| Err(std::io::Error::other("EIO")),
+        )
+        .unwrap_err();
+        assert_eq!(mandatory_local.len(), 1);
+        let mut failed_local = FailedUnits::default();
+        failed_local.record_mandatory_boot_failure(
+            "local-fstab.mount",
+            mandatory_local.join("; "),
+        );
+        assert!(!failed_local.permits_boot_health(&manager));
+
+        // 4. Mandatory (non-nofail) `_netdev` mount failure returns Err and blocks boot health.
+        let mandatory_netdev = load_and_apply_fstab(
+            || Ok("cloudfs:org/ns/sr /mnt/required-net cloudfs rw,_netdev 0 0\n".into()),
+            "",
+            true,
+            |_, _, _, _, _| Err(std::io::Error::other("ENOTCONN")),
+        )
+        .unwrap_err();
+        assert_eq!(mandatory_netdev.len(), 1);
+        let mut failed_netdev = FailedUnits::default();
+        failed_netdev.record_mandatory_boot_failure(
+            "netdev-fstab.mount",
+            mandatory_netdev.join("; "),
+        );
+        assert!(!failed_netdev.permits_boot_health(&manager));
+
+        // 5. `nofail` entry failure still permits boot health.
+        assert!(
+            load_and_apply_fstab(
+                || Ok("tmpfs /mnt/opt tmpfs rw,nofail 0 0\n".into()),
+                "",
+                false,
+                |_, _, _, _, _| Err(std::io::Error::other("EIO")),
+            )
+            .is_ok()
+        );
     }
 }

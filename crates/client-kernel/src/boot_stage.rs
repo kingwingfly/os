@@ -1307,8 +1307,10 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             )
             .await?;
         }
-        let dev_backend =
-            DmCryptDeviceBackend::new(Arc::clone(&dm_reg), VblkDeviceBackend::new(JsDeviceBackend));
+        let dev_backend = DmCryptDeviceBackend::new(
+            Arc::clone(&dm_reg),
+            VblkDeviceBackend::with_registry(JsDeviceBackend, Rc::clone(&vblk)),
+        );
         let dev_fs = Rc::new(DevTmpFs::new(
             FsId("devtmpfs".to_string()),
             1,

@@ -514,16 +514,26 @@ impl SettingsApp {
                 image_ref,
                 bootable,
             } => {
-                self.send_mutating_portal(PortalRequest::Account {
-                    action: AccountPortalAction::CreateSysroot {
-                        org_slug,
-                        namespace_slug,
-                        slug,
-                        backing,
-                        image_ref,
-                        bootable,
-                    },
-                })?;
+                match create_sysroot_via_cloud_ctl(
+                    &org_slug,
+                    &namespace_slug,
+                    &slug,
+                    backing,
+                    image_ref.as_deref(),
+                    bootable,
+                ) {
+                    Ok(notice) => {
+                        self.core.error = None;
+                        self.core.notice = Some(notice);
+                        self.push_snapshot()?;
+                        self.request_account_status()?;
+                    }
+                    Err(err) => {
+                        self.core.notice = None;
+                        self.core.error = Some(err);
+                        self.push_snapshot()?;
+                    }
+                }
             }
             SettingsUiMsg::BootstrapSysroot {
                 org_slug,
@@ -534,17 +544,29 @@ impl SettingsApp {
                 tenant,
                 volume_id,
             } => {
-                self.send_mutating_portal(PortalRequest::Account {
-                    action: AccountPortalAction::BootstrapSysroot {
-                        org_slug,
-                        namespace_slug,
-                        slug,
-                        sysroot_id,
-                        backing,
-                        tenant,
-                        volume_id,
-                    },
-                })?;
+                match bootstrap_sysroot_via_cloud_ctl(
+                    &org_slug,
+                    &namespace_slug,
+                    &slug,
+                    &sysroot_id,
+                    backing,
+                    tenant,
+                    volume_id,
+                ) {
+                    Ok(mountpoint) => {
+                        self.core.error = None;
+                        self.core.notice = Some(format!(
+                            "Bootstrapped \"{org_slug}/{namespace_slug}/{slug}\" at {mountpoint} as a Bootable OS."
+                        ));
+                        self.push_snapshot()?;
+                        self.request_account_status()?;
+                    }
+                    Err(err) => {
+                        self.core.notice = None;
+                        self.core.error = Some(err);
+                        self.push_snapshot()?;
+                    }
+                }
             }
             SettingsUiMsg::AttachSysroot {
                 org_slug,
@@ -556,18 +578,32 @@ impl SettingsApp {
                 volume_id,
                 read_only,
             } => {
-                self.send_mutating_portal(PortalRequest::Account {
-                    action: AccountPortalAction::AttachSysroot {
-                        org_slug,
-                        namespace_slug,
-                        slug,
-                        sysroot_id,
-                        backing,
-                        tenant,
-                        volume_id,
-                        read_only,
-                    },
-                })?;
+                match attach_sysroot_via_cloud_ctl(
+                    &org_slug,
+                    &namespace_slug,
+                    &slug,
+                    &sysroot_id,
+                    backing,
+                    tenant,
+                    volume_id,
+                    read_only,
+                ) {
+                    Ok(resp) => {
+                        self.core.error = None;
+                        self.core.notice = Some(format!(
+                            "Attached {org_slug}/{namespace_slug}/{slug} at {}{}.",
+                            resp.mountpoint,
+                            if resp.read_only { " (ro)" } else { "" }
+                        ));
+                        self.push_snapshot()?;
+                        self.request_account_status()?;
+                    }
+                    Err(err) => {
+                        self.core.notice = None;
+                        self.core.error = Some(err);
+                        self.push_snapshot()?;
+                    }
+                }
             }
             SettingsUiMsg::SetCloudBootPref { pref } => {
                 // Write a real BLS Type #1 entry into the independent `/boot` ESP and set
@@ -629,9 +665,31 @@ impl SettingsApp {
                 return self.push_snapshot();
             }
             SettingsUiMsg::SetBreakGlass { disabled } => {
-                self.send_mutating_portal(PortalRequest::Account {
-                    action: AccountPortalAction::SetBreakGlass { disabled },
-                })?;
+                let (status, resp_body) = invoke_cloud_ctl(
+                    "POST",
+                    "/api/cloud/admin/break-glass",
+                    Some(json!({ "disabled": disabled })),
+                );
+                if (200..300).contains(&status) {
+                    self.core.error = None;
+                    self.core.notice = Some(if disabled {
+                        "Break-glass root cloud sign-in disabled.".into()
+                    } else {
+                        "Break-glass root cloud sign-in re-enabled.".into()
+                    });
+                    self.push_snapshot()?;
+                    self.request_account_status()?;
+                } else {
+                    self.core.notice = None;
+                    self.core.error = Some(
+                        resp_body
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("HTTP {status}")),
+                    );
+                    self.push_snapshot()?;
+                }
             }
             SettingsUiMsg::SetPreferences {
                 theme,
@@ -671,7 +729,20 @@ impl SettingsApp {
                 path,
                 body,
             } => {
-                let (status, resp_body) = invoke_cloud_ctl(&method, &path, body);
+                let method_upper = method.to_ascii_uppercase();
+                let (status, resp_body) = if !matches!(
+                    method_upper.as_str(),
+                    "GET" | "HEAD" | "POST" | "PATCH" | "PUT" | "DELETE"
+                ) || !(path == "/api/cloud" || path.starts_with("/api/cloud/"))
+                    || path.contains("..")
+                {
+                    (
+                        400,
+                        json!({ "error": "invalid Cloud API method or path" }),
+                    )
+                } else {
+                    invoke_cloud_ctl(&method_upper, &path, body)
+                };
                 self.send_doc_msg(&SettingsHostMsg::CloudApiReply {
                     req_id,
                     status,
@@ -984,6 +1055,257 @@ fn invoke_cloud_ctl(method: &str, path: &str, body: Option<Value>) -> (u16, Valu
         Ok(resp) => (resp.status, resp.body),
         Err(msg) => (502, json!({ "error": msg })),
     }
+}
+
+fn invoke_cloud_attach(
+    req: &abi::sysroot::CloudAttachSysrootReq,
+) -> Result<abi::sysroot::CloudAttachSysrootResp, String> {
+    use abi::sysroot::{CLOUD_ATTACH_IOCTL, CLOUD_CTL_DEVICE, CloudAttachSysrootResp};
+    let open_reply = os_posix::batch(&[abi::Call::Open {
+        path: CLOUD_CTL_DEVICE.into(),
+        flags: abi::O_RDWR,
+        mode: 0,
+        size: None,
+        sha256: None,
+        version: None,
+    }])
+    .map_err(|e| format!("cloud-ctl open failed: {e}"))?;
+    let opened = open_reply
+        .results
+        .into_iter()
+        .next()
+        .ok_or_else(|| abi::Error::from(Errno::EIO))
+        .and_then(|r| r.into_result())
+        .map_err(|e| format!("cloud-ctl open failed: {e}"))?;
+    let fd = opened["fd"]
+        .as_u64()
+        .ok_or_else(|| "cloud-ctl returned no fd".to_owned())? as u32;
+    let res = serde_json::to_value(req)
+        .map_err(|e| e.to_string())
+        .and_then(|arg| {
+            os_posix::batch(&[abi::Call::Ioctl {
+                fd: fd.into(),
+                request: CLOUD_ATTACH_IOCTL,
+                arg,
+            }])
+            .map_err(|e| e.to_string())
+        })
+        .and_then(|rep| {
+            rep.results
+                .into_iter()
+                .next()
+                .ok_or_else(|| "empty ioctl reply".to_owned())?
+                .into_result()
+                .map_err(|e| e.to_string())
+        })
+        .and_then(|raw| serde_json::from_value::<CloudAttachSysrootResp>(raw).map_err(|e| e.to_string()));
+    let _ = os_posix::batch(&[abi::Call::Close { fd: fd.into() }]);
+    res
+}
+
+fn validate_sysroot_coords(
+    org_slug: &str,
+    namespace_slug: &str,
+    slug: &str,
+) -> Result<(), String> {
+    if abi::sysroot::valid_slug(org_slug)
+        && abi::sysroot::valid_slug(namespace_slug)
+        && abi::sysroot::valid_slug(slug)
+    {
+        Ok(())
+    } else {
+        Err("Invalid org/namespace/sysroot slug.".into())
+    }
+}
+
+fn attach_sysroot_via_cloud_ctl(
+    org_slug: &str,
+    namespace_slug: &str,
+    slug: &str,
+    sysroot_id: &str,
+    backing: abi::sysroot::SysrootBacking,
+    tenant: Option<String>,
+    volume_id: Option<String>,
+    read_only: bool,
+) -> Result<abi::sysroot::CloudAttachSysrootResp, String> {
+    validate_sysroot_coords(org_slug, namespace_slug, slug)?;
+    invoke_cloud_attach(&abi::sysroot::CloudAttachSysrootReq {
+        sysroot_id: sysroot_id.to_owned(),
+        org_slug: org_slug.to_owned(),
+        namespace_slug: namespace_slug.to_owned(),
+        slug: slug.to_owned(),
+        backing,
+        tenant,
+        volume_id,
+        read_only,
+        mountpoint: None,
+    })
+}
+
+fn bootstrap_sysroot_via_cloud_ctl(
+    org_slug: &str,
+    namespace_slug: &str,
+    slug: &str,
+    sysroot_id: &str,
+    backing: abi::sysroot::SysrootBacking,
+    tenant: Option<String>,
+    volume_id: Option<String>,
+) -> Result<String, String> {
+    use abi::sysroot::{DEFAULT_SYSROOT_ID, LABEL_OS_BOOTABLE, LABEL_OS_USR, SysrootBacking};
+    validate_sysroot_coords(org_slug, namespace_slug, slug)?;
+    if matches!(backing, SysrootBacking::Oci) {
+        return Err("Cannot run os-strap on an immutable OCI sysroot.".into());
+    }
+    let attached = attach_sysroot_via_cloud_ctl(
+        org_slug,
+        namespace_slug,
+        slug,
+        sysroot_id,
+        backing,
+        tenant,
+        volume_id,
+        false,
+    )?;
+    let expected_mp = if sysroot_id == DEFAULT_SYSROOT_ID {
+        "/mnt/cloud".to_owned()
+    } else {
+        format!("/mnt/sysroots/{org_slug}/{namespace_slug}/{slug}")
+    };
+    if attached.mountpoint != expected_mp || attached.read_only {
+        return Err(format!("Expected a writable sysroot at {expected_mp}."));
+    }
+    let root_spec = format!(
+        "{}:sr:{org_slug}:{namespace_slug}:{slug}",
+        backing.as_str()
+    );
+    let argv = vec![
+        "/usr/bin/os-strap".to_owned(),
+        expected_mp.clone(),
+        "--root".to_owned(),
+        root_spec,
+        "--hostname".to_owned(),
+        slug.to_owned(),
+        "--verify-bootable".to_owned(),
+    ];
+    let child = os_posix::process::spawn(&argv, os_posix::process::Stdin::Null)
+        .map_err(|e| format!("failed to launch os-strap: {e}"))?;
+    let status = child
+        .wait()
+        .map_err(|e| format!("os-strap wait failed: {e}"))?;
+    if status.code() != Some(0) {
+        return Err(format!(
+            "os-strap --verify-bootable failed (status {})",
+            status.code().unwrap_or(1)
+        ));
+    }
+    let patch_path = format!("/api/cloud/orgs/{org_slug}/namespaces/{namespace_slug}/sysroots/{slug}");
+    let (http_status, patch_body) = invoke_cloud_ctl(
+        "PATCH",
+        &patch_path,
+        Some(json!({
+            "labels": {
+                LABEL_OS_BOOTABLE: "true",
+                LABEL_OS_USR: abi::boot::OS_USR_IMAGE_CURRENT,
+            }
+        })),
+    );
+    let confirmed = (200..300).contains(&http_status)
+        && patch_body
+            .get("sysroot")
+            .and_then(|s| s.get("labels"))
+            .and_then(|l| l.get(LABEL_OS_BOOTABLE))
+            .and_then(Value::as_str)
+            == Some("true");
+    if !confirmed {
+        let msg = patch_body
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("Bootable label was not confirmed (HTTP {http_status})."));
+        return Err(msg);
+    }
+    Ok(expected_mp)
+}
+
+fn create_sysroot_via_cloud_ctl(
+    org_slug: &str,
+    namespace_slug: &str,
+    slug: &str,
+    backing: abi::sysroot::SysrootBacking,
+    image_ref: Option<&str>,
+    bootable: bool,
+) -> Result<String, String> {
+    use abi::sysroot::LABEL_OS_BOOTABLE;
+    validate_sysroot_coords(org_slug, namespace_slug, slug)?;
+    let mut payload = json!({
+        "slug": slug,
+        "backing": backing,
+        "bootable": false,
+    });
+    if let Some(img) = image_ref
+        && !img.trim().is_empty()
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("image_ref".into(), Value::String(img.trim().to_owned()));
+    }
+    let post_path = format!("/api/cloud/orgs/{org_slug}/namespaces/{namespace_slug}/sysroots");
+    let (status, data) = invoke_cloud_ctl("POST", &post_path, Some(payload));
+    if !(200..300).contains(&status) {
+        let msg = data
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        return Err(msg);
+    }
+    let sr = data
+        .get("sysroot")
+        .ok_or_else(|| "Cloud returned a missing sysroot record.".to_owned())?;
+    let expected_id = format!("sr:{org_slug}:{namespace_slug}:{slug}");
+    if sr.get("id").and_then(Value::as_str) != Some(expected_id.as_str())
+        || sr.get("org_slug").and_then(Value::as_str) != Some(org_slug)
+        || sr.get("namespace_slug").and_then(Value::as_str) != Some(namespace_slug)
+        || sr.get("slug").and_then(Value::as_str) != Some(slug)
+        || sr.get("backing").and_then(Value::as_str) != Some(backing.as_str())
+    {
+        return Err("Cloud returned a different or invalid sysroot.".into());
+    }
+    let bootable_label = sr
+        .get("labels")
+        .and_then(|l| l.get(LABEL_OS_BOOTABLE))
+        .and_then(Value::as_str);
+    if !matches!(bootable_label, None | Some("false") | Some("0"))
+        || sr.get("bootable").and_then(Value::as_bool) == Some(true)
+    {
+        return Err("Cloud did not confirm creation of a non-bootable sysroot.".into());
+    }
+    let strapped_note = if bootable {
+        let tenant = sr
+            .get("tenant")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let volume_id = sr
+            .get("volume_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let mp = bootstrap_sysroot_via_cloud_ctl(
+            org_slug,
+            namespace_slug,
+            slug,
+            &expected_id,
+            backing,
+            tenant,
+            volume_id,
+        )?;
+        format!(" and bootstrapped OS layout at {mp}")
+    } else {
+        String::new()
+    };
+    Ok(format!(
+        "Created {}{} sysroot \"{org_slug}/{namespace_slug}/{slug}\"{strapped_note}.",
+        if bootable { "bootable OS " } else { "" },
+        backing.as_str(),
+    ))
 }
 
 fn resolve_user_home(uid: u32) -> String {

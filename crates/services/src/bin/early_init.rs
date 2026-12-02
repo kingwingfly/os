@@ -16,6 +16,12 @@
 //!    and original `start_time`.
 
 use abi::Errno;
+use abi::boot::{
+    ACTIVE_BOOT_ENTRY_PATH, ActiveBootEntry, BOOT_ENTRIES_DIR, BOOT_LOADER_CONF,
+    BOOT_ONESHOT_PATH, FSTAB_PATH, LoaderConfig, RootTarget, cmdline_has_flag, cmdline_param,
+    parse_bls_entry, parse_init_from_cmdline, parse_loader_conf, parse_root_target_from_cmdline,
+    parse_usr_image_spec, resolve_boot_entry, valid_bls_entry_id,
+};
 use abi::contract::mount_flags;
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -44,7 +50,6 @@ pub enum RootSpec {
     },
     Snapshot {
         volume_uuid: String,
-        #[serde(alias = "snapshot_name")]
         snapshot: String,
     },
     Ephemeral,
@@ -105,6 +110,9 @@ pub enum EarlyBootOutcome {
 pub trait EarlyInitBackend {
     fn getpid(&self) -> io::Result<u32>;
     fn read_file(&self, path: &str) -> io::Result<String>;
+    fn list_dir(&self, _path: &str) -> io::Result<Vec<String>> {
+        Err(io::Error::new(io::ErrorKind::NotFound, "not found"))
+    }
     fn write_file(&mut self, path: &str, content: &str, mode: u32) -> io::Result<()>;
     fn run_cowfsck(&mut self, target: &str) -> io::Result<i32>;
     fn mount(
@@ -149,6 +157,18 @@ impl EarlyInitBackend for OsEarlyInitBackend {
 
     fn read_file(&self, path: &str) -> io::Result<String> {
         std::fs::read_to_string(path)
+    }
+
+    fn list_dir(&self, path: &str) -> io::Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            if let Some(name) = entry.file_name().to_str() {
+                names.push(name.to_string());
+            }
+        }
+        names.sort();
+        Ok(names)
     }
 
     fn write_file(&mut self, path: &str, content: &str, mode: u32) -> io::Result<()> {
@@ -243,44 +263,132 @@ fn probe_mount_home_subvol(
     }
 }
 
+fn enter_recovery_outcome(
+    backend: &mut impl EarlyInitBackend,
+    reason: String,
+    errno: Option<Errno>,
+) -> io::Result<EarlyBootOutcome> {
+    backend.log(&format!("os: {reason}"));
+    backend.enter_recovery(&reason)?;
+    Ok(EarlyBootOutcome::Recovery { reason, errno })
+}
+
 fn verify_volume_with_cowfsck(
     backend: &mut impl EarlyInitBackend,
     uuid: &str,
-) -> Option<EarlyBootOutcome> {
+) -> io::Result<Option<EarlyBootOutcome>> {
     let target = format!("volume:{uuid}");
     match backend.run_cowfsck(&target) {
-        Ok(0) => None,
+        Ok(0) => Ok(None),
         Ok(4) => {
             let reason = format!(
                 "cowfsck detected corruption on volume {uuid}; refusing to mount (use cowfsck --rollback <snapshot> or recovery shell)"
             );
-            backend.log(&format!("os: {reason}"));
-            let _ = backend.enter_recovery(&reason);
-            Some(EarlyBootOutcome::Recovery {
+            Ok(Some(enter_recovery_outcome(
+                backend,
                 reason,
-                errno: Some(Errno::EIO),
-            })
+                Some(Errno::EIO),
+            )?))
         }
         Ok(code) => {
             let reason = format!(
                 "cowfsck failed on volume {uuid} (exit {code}, possible EPROTONOSUPPORT format mismatch); refusing to format or wipe user data"
             );
-            backend.log(&format!("os: {reason}"));
-            let _ = backend.enter_recovery(&reason);
-            Some(EarlyBootOutcome::Recovery {
+            Ok(Some(enter_recovery_outcome(
+                backend,
                 reason,
-                errno: Some(Errno::EPROTONOSUPPORT),
-            })
+                Some(Errno::EPROTONOSUPPORT),
+            )?))
         }
         Err(err) => {
             let errno = os_posix::errno_of(&err);
             let reason =
                 format!("cowfsck error on volume {uuid}: {err}; preserving user volume untouched");
-            backend.log(&format!("os: {reason}"));
-            let _ = backend.enter_recovery(&reason);
-            Some(EarlyBootOutcome::Recovery { reason, errno })
+            Ok(Some(enter_recovery_outcome(backend, reason, errno)?))
         }
     }
+}
+
+fn resolve_bls_cmdline(backend: &impl EarlyInitBackend) -> io::Result<Option<String>> {
+    match backend.read_file(ACTIVE_BOOT_ENTRY_PATH) {
+        Ok(raw) => {
+            let active: ActiveBootEntry = serde_json::from_str(&raw).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid {ACTIVE_BOOT_ENTRY_PATH}: {e}"),
+                )
+            })?;
+            if !active.cmdline.trim().is_empty() {
+                return Ok(Some(active.cmdline));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+
+    match backend.list_dir(BOOT_ENTRIES_DIR) {
+        Ok(names) => {
+            let mut entries = Vec::new();
+            for name in names {
+                if !valid_bls_entry_id(&name) {
+                    continue;
+                }
+                let full = format!("{BOOT_ENTRIES_DIR}/{name}");
+                let text = backend.read_file(&full)?;
+                if let Ok(entry) = parse_bls_entry(&name, &text) {
+                    entries.push(entry);
+                }
+            }
+            if !entries.is_empty() {
+                abi::boot::sort_bls_entries(&mut entries);
+                let loader = match backend.read_file(BOOT_LOADER_CONF) {
+                    Ok(raw) => parse_loader_conf(&raw),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => LoaderConfig::default(),
+                    Err(e) => return Err(e),
+                };
+                let oneshot = match backend.read_file(BOOT_ONESHOT_PATH) {
+                    Ok(raw) => {
+                        let s = raw.trim().to_string();
+                        (!s.is_empty()).then_some(s)
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                    Err(e) => return Err(e),
+                };
+                let selected =
+                    resolve_boot_entry(&entries, &loader, oneshot.as_deref()).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "no selectable BLS entry under /boot/loader/entries",
+                        )
+                    })?;
+                return Ok(Some(selected.cmdline()));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+
+    match backend.read_file("/proc/cmdline") {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty()
+                && (cmdline_param(trimmed, "root").is_some()
+                    || cmdline_param(trimmed, "os.usr").is_some()
+                    || cmdline_param(trimmed, "init").is_some())
+            {
+                return Ok(Some(trimmed.to_string()));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+
+    Ok(None)
+}
+
+fn rootflags_has_excl(cmdline: &str) -> bool {
+    cmdline_param(cmdline, "rootflags")
+        .is_some_and(|rf| rf.split(',').map(str::trim).any(|o| o == "excl"))
 }
 
 pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBootOutcome> {
@@ -308,182 +416,164 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
     };
 
     if profile.recovery {
-        let reason = "boot profile requested Stage 1 recovery shell".to_string();
-        backend.log(&format!("os: {reason}"));
-        let _ = backend.enter_recovery(&reason);
-        return Ok(EarlyBootOutcome::Recovery {
-            reason,
-            errno: None,
-        });
+        return enter_recovery_outcome(
+            backend,
+            "boot profile requested Stage 1 recovery shell".to_string(),
+            None,
+        );
     }
 
-    // Step 2: Resolve root spec, check format version & integrity via `cowfsck`, and mount `/sysroot`
-    // (plus `@home` at `/sysroot/home` when present on a CowFS root or snapshot).
-    let root_info = match &profile.root {
-        RootSpec::CowFs {
-            volume_uuid,
-            writer_mode,
-        } => {
-            // Existing volume: ALWAYS run pre-mount `cowfsck` before mounting rw!
-            if let Some(uuid) = volume_uuid
-                && let Some(recovery) = verify_volume_with_cowfsck(backend, uuid)
-            {
-                return Ok(recovery);
-            }
-
-            let source = match volume_uuid {
-                Some(uuid) => format!("volume:{uuid}"),
-                None => "/dev/vd0".to_string(),
-            };
-            let mode_opt = match writer_mode {
-                BootWriterMode::Exclusive => "subvol=@,excl",
-                BootWriterMode::ForkOnBusy => "subvol=@",
-            };
-            if let Err(err) =
-                backend.mount(Some(&source), "/sysroot", Some("cowfs"), 0, Some(mode_opt))
-            {
-                let errno = os_posix::errno_of(&err);
-                let reason = match errno {
-                    Some(Errno::EPROTONOSUPPORT) => {
-                        "incompatible os-cowfs format version (EPROTONOSUPPORT); volume preserved untouched (NEVER silently formatted)".to_string()
-                    }
-                    Some(Errno::EBUSY) => {
-                        "root volume locked exclusively by another tab (EBUSY); choose fork, another volume, force-takeover, or recovery shell".to_string()
-                    }
-                    _ => format!("failed to mount cowfs root at /sysroot: {err}"),
-                };
-                backend.log(&format!("os: {reason}"));
-                let _ = backend.enter_recovery(&reason);
-                return Ok(EarlyBootOutcome::Recovery { reason, errno });
-            }
-
-            // If kernel already populated `/run/os/root` (e.g. with ForkOnBusy fork metadata),
-            // preserve it and emit the non-blocking fork banner if booted on a fork.
-            let info = if let Ok(existing) = backend.read_file(MOUNTED_ROOT_PATH)
-                && let Ok(parsed) = serde_json::from_str::<MountedRootInfo>(&existing)
-            {
-                if let (Some(fork_uuid), Some(_parent)) = (&parsed.volume_uuid, &parsed.forked_from)
-                {
-                    let short: String = fork_uuid.chars().take(12).collect();
-                    backend.log(&format!(
-                        "os: root volume busy; booted O(1) fork {short} (pruned on clean shutdown if unmodified)"
-                    ));
-                }
-                parsed
-            } else {
-                MountedRootInfo {
-                    fstype: "cowfs".into(),
-                    volume_uuid: volume_uuid.clone(),
-                    forked_from: None,
-                    base_epoch: 0,
-                    ephemeral_if_unmodified: false,
-                    writer_mode: match writer_mode {
-                        BootWriterMode::ForkOnBusy => "fork_on_busy".into(),
-                        BootWriterMode::Exclusive => "exclusive".into(),
-                    },
-                    first_boot_seeded: volume_uuid.is_none(),
-                    mounted_at: 0,
-                }
-            };
-
-            let home_source = info
-                .volume_uuid
-                .as_deref()
-                .map(|u| format!("volume:{u}"))
-                .unwrap_or(source);
-            if let Err(err) = probe_mount_home_subvol(backend, &home_source, 0, "subvol=@home") {
-                let errno = os_posix::errno_of(&err);
-                let reason = format!("failed to mount @home subvolume at /sysroot/home: {err}");
-                backend.log(&format!("os: {reason}"));
-                let _ = backend.enter_recovery(&reason);
-                return Ok(EarlyBootOutcome::Recovery { reason, errno });
-            }
-            info
+    // Step 1b: Resolve selected BLS boot plan (`/run/os/boot-active.json`, `/boot/loader/*`,
+    // or `/proc/cmdline`) before falling back to `BootProfile` (`USER2-P1-04` / `BOOT-R2-P1-05`).
+    let bls_cmdline = match resolve_bls_cmdline(backend) {
+        Ok(plan) => plan,
+        Err(err) => {
+            let errno = os_posix::errno_of(&err);
+            return enter_recovery_outcome(
+                backend,
+                format!("failed to resolve Stage 1 BLS boot plan: {err}"),
+                errno,
+            );
         }
-        RootSpec::Snapshot {
-            volume_uuid,
-            snapshot,
-        } => {
-            if volume_uuid.is_empty()
-                || snapshot.is_empty()
-                || volume_uuid.contains('/')
-                || volume_uuid.contains('\0')
-                || snapshot.contains('/')
-                || snapshot.contains('\0')
-                || snapshot.contains('@')
-            {
-                let reason = "invalid snapshot root specification in boot profile".to_string();
-                backend.log(&format!("os: {reason}"));
-                let _ = backend.enter_recovery(&reason);
-                return Ok(EarlyBootOutcome::Recovery {
-                    reason,
-                    errno: Some(Errno::EINVAL),
-                });
-            }
-            if let Some(recovery) = verify_volume_with_cowfsck(backend, volume_uuid) {
-                return Ok(recovery);
-            }
-            let source = format!("snapshot:{volume_uuid}@{snapshot}");
-            if let Err(err) = backend.mount(
-                Some(&source),
-                "/sysroot",
-                Some("cowfs"),
-                mount_flags::MS_RDONLY,
-                Some("subvol=@,ro"),
-            ) {
-                let errno = os_posix::errno_of(&err);
-                let reason = format!("failed to mount snapshot root {source} at /sysroot: {err}");
-                backend.log(&format!("os: {reason}"));
-                let _ = backend.enter_recovery(&reason);
-                return Ok(EarlyBootOutcome::Recovery { reason, errno });
-            }
-            if let Err(err) =
-                probe_mount_home_subvol(backend, &source, mount_flags::MS_RDONLY, "subvol=@home,ro")
-            {
-                let errno = os_posix::errno_of(&err);
-                let reason = format!(
-                    "failed to mount snapshot @home subvolume {source} at /sysroot/home: {err}"
+    };
+
+    let mut stage2_init_path = STAGE2_INIT_PATH.to_string();
+    if let Some(ref cmdline) = bls_cmdline {
+        if let Some(raw_init) = cmdline_param(cmdline, "init")
+            && (!raw_init.starts_with('/')
+                || raw_init.contains('\0')
+                || raw_init.split('/').any(|s| s == ".."))
+        {
+            return enter_recovery_outcome(
+                backend,
+                format!("invalid init= parameter in BLS boot plan: {raw_init}"),
+                Some(Errno::EINVAL),
+            );
+        }
+        stage2_init_path = parse_init_from_cmdline(cmdline);
+    }
+
+    // Step 2: Mount `/sysroot` from the selected BLS boot plan (or legacy `BootProfile`).
+    let root_info = if let Some(ref cmdline) = bls_cmdline {
+        let target = match parse_root_target_from_cmdline(cmdline) {
+            Ok(t) => t,
+            Err(msg) => {
+                return enter_recovery_outcome(
+                    backend,
+                    format!("invalid BLS boot plan root=: {msg}"),
+                    Some(Errno::EINVAL),
                 );
-                backend.log(&format!("os: {reason}"));
-                let _ = backend.enter_recovery(&reason);
-                return Ok(EarlyBootOutcome::Recovery { reason, errno });
             }
-            if let Ok(existing) = backend.read_file(MOUNTED_ROOT_PATH)
-                && let Ok(parsed) = serde_json::from_str::<MountedRootInfo>(&existing)
-            {
-                parsed
-            } else {
-                MountedRootInfo {
-                    fstype: "cowfs".into(),
-                    volume_uuid: Some(volume_uuid.clone()),
-                    forked_from: Some(format!("{volume_uuid}@{snapshot}")),
-                    base_epoch: 0,
-                    ephemeral_if_unmodified: false,
-                    writer_mode: "snapshot_ro".into(),
-                    first_boot_seeded: false,
-                    mounted_at: 0,
+        };
+        let excl = rootflags_has_excl(cmdline);
+        match target {
+            RootTarget::CowfsLocal {
+                volume_uuid,
+                subvol,
+                read_only,
+            } => {
+                if let Some(ref uuid) = volume_uuid
+                    && let Some(recovery) = verify_volume_with_cowfsck(backend, uuid)?
+                {
+                    return Ok(recovery);
                 }
+                let source = match &volume_uuid {
+                    Some(uuid) => format!("volume:{uuid}"),
+                    None => "/dev/vd0".to_string(),
+                };
+                let mut opts = vec![format!("subvol={subvol}")];
+                if excl {
+                    opts.push("excl".to_string());
+                }
+                if read_only {
+                    opts.push("ro".to_string());
+                }
+                let data = opts.join(",");
+                let flags = if read_only { mount_flags::MS_RDONLY } else { 0 };
+                if let Err(err) =
+                    backend.mount(Some(&source), "/sysroot", Some("cowfs"), flags, Some(&data))
+                {
+                    let errno = os_posix::errno_of(&err);
+                    let reason = match errno {
+                        Some(Errno::EPROTONOSUPPORT) => {
+                            "incompatible os-cowfs format version (EPROTONOSUPPORT); volume preserved untouched (NEVER silently formatted)".to_string()
+                        }
+                        Some(Errno::EBUSY) => {
+                            "root volume locked exclusively by another tab (EBUSY); choose fork, another volume, force-takeover, or recovery shell".to_string()
+                        }
+                        _ => format!("failed to mount cowfs root at /sysroot: {err}"),
+                    };
+                    return enter_recovery_outcome(backend, reason, errno);
+                }
+                let info = if let Ok(existing) = backend.read_file(MOUNTED_ROOT_PATH)
+                    && let Ok(parsed) = serde_json::from_str::<MountedRootInfo>(&existing)
+                {
+                    if let (Some(fork_uuid), Some(_parent)) =
+                        (&parsed.volume_uuid, &parsed.forked_from)
+                    {
+                        let short: String = fork_uuid.chars().take(12).collect();
+                        backend.log(&format!(
+                            "os: root volume busy; booted O(1) fork {short} (pruned on clean shutdown if unmodified)"
+                        ));
+                    }
+                    parsed
+                } else {
+                    MountedRootInfo {
+                        fstype: "cowfs".into(),
+                        volume_uuid: volume_uuid.clone(),
+                        forked_from: None,
+                        base_epoch: 0,
+                        ephemeral_if_unmodified: false,
+                        writer_mode: if excl {
+                            "exclusive".into()
+                        } else {
+                            "fork_on_busy".into()
+                        },
+                        first_boot_seeded: volume_uuid.is_none(),
+                        mounted_at: 0,
+                    }
+                };
+                if subvol == "@" {
+                    let home_source = info
+                        .volume_uuid
+                        .as_deref()
+                        .map(|u| format!("volume:{u}"))
+                        .unwrap_or(source);
+                    let home_data = if read_only {
+                        "subvol=@home,ro"
+                    } else {
+                        "subvol=@home"
+                    };
+                    if let Err(err) =
+                        probe_mount_home_subvol(backend, &home_source, flags, home_data)
+                    {
+                        let errno = os_posix::errno_of(&err);
+                        return enter_recovery_outcome(
+                            backend,
+                            format!("failed to mount @home subvolume at /sysroot/home: {err}"),
+                            errno,
+                        );
+                    }
+                }
+                info
             }
-        }
-        RootSpec::Ephemeral => {
-            if let Err(err) = backend.mount(
-                Some("ephemeral"),
-                "/sysroot",
-                Some("tmpfs"),
-                0,
-                Some("mode=0755"),
-            ) {
-                let errno = os_posix::errno_of(&err);
-                let reason = format!("failed to mount ephemeral tmpfs root at /sysroot: {err}");
-                backend.log(&format!("os: {reason}"));
-                let _ = backend.enter_recovery(&reason);
-                return Ok(EarlyBootOutcome::Recovery { reason, errno });
-            }
-            if let Ok(existing) = backend.read_file(MOUNTED_ROOT_PATH)
-                && let Ok(parsed) = serde_json::from_str::<MountedRootInfo>(&existing)
-            {
-                parsed
-            } else {
+            RootTarget::Ephemeral => {
+                let read_only = cmdline_has_flag(cmdline, "ro");
+                let flags = if read_only { mount_flags::MS_RDONLY } else { 0 };
+                if let Err(err) = backend.mount(
+                    Some("ephemeral"),
+                    "/sysroot",
+                    Some("tmpfs"),
+                    flags,
+                    Some("mode=0755"),
+                ) {
+                    let errno = os_posix::errno_of(&err);
+                    return enter_recovery_outcome(
+                        backend,
+                        format!("failed to mount ephemeral tmpfs root at /sysroot: {err}"),
+                        errno,
+                    );
+                }
                 MountedRootInfo {
                     fstype: "tmpfs".into(),
                     volume_uuid: None,
@@ -495,45 +585,354 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
                     mounted_at: 0,
                 }
             }
-        }
-        RootSpec::CloudOptIn { subpath } => {
-            let src = subpath.as_deref().unwrap_or("cloud");
-            if let Err(err) = backend.mount(Some(src), "/sysroot", Some("cloud"), 0, None) {
-                let errno = os_posix::errno_of(&err);
-                let reason = format!("opt-in cloud root mount failed: {err}");
-                backend.log(&format!("os: {reason}"));
-                let _ = backend.enter_recovery(&reason);
-                return Ok(EarlyBootOutcome::Recovery { reason, errno });
+            RootTarget::CloudFs {
+                org_slug,
+                namespace_slug,
+                slug,
+                read_only,
+            } => {
+                let src = format!("sr:{org_slug}:{namespace_slug}:{slug}");
+                let flags = if read_only { mount_flags::MS_RDONLY } else { 0 };
+                if let Err(err) = backend.mount(Some(&src), "/sysroot", Some("cloud"), flags, None)
+                {
+                    let errno = os_posix::errno_of(&err);
+                    return enter_recovery_outcome(
+                        backend,
+                        format!("cloud root mount {src} failed: {err}"),
+                        errno,
+                    );
+                }
+                MountedRootInfo {
+                    fstype: "cloudfs".into(),
+                    volume_uuid: Some(src),
+                    forked_from: None,
+                    base_epoch: 0,
+                    ephemeral_if_unmodified: false,
+                    writer_mode: if read_only { "ro" } else { "multi-writer" }.into(),
+                    first_boot_seeded: false,
+                    mounted_at: 0,
+                }
             }
-            MountedRootInfo {
-                fstype: "cloud".into(),
-                volume_uuid: None,
-                forked_from: None,
-                base_epoch: 0,
-                ephemeral_if_unmodified: false,
-                writer_mode: "multi-writer".into(),
-                first_boot_seeded: false,
-                mounted_at: 0,
+            RootTarget::RemoteCowfs {
+                org_slug,
+                namespace_slug,
+                slug,
+                subvol,
+                read_only,
+            } => {
+                let vol_id = format!("sr_{org_slug}_{namespace_slug}_{slug}");
+                let src = format!("remote:volume:{vol_id}");
+                let mut opts = vec![
+                    format!("subvol={subvol}"),
+                    "remote".to_string(),
+                    format!("tenant=org-{org_slug}"),
+                ];
+                if read_only {
+                    opts.push("ro".to_string());
+                }
+                let data = opts.join(",");
+                let flags = if read_only { mount_flags::MS_RDONLY } else { 0 };
+                if let Err(err) =
+                    backend.mount(Some(&src), "/sysroot", Some("cowfs"), flags, Some(&data))
+                {
+                    let errno = os_posix::errno_of(&err);
+                    return enter_recovery_outcome(
+                        backend,
+                        format!("remote cowfs root mount {src} failed: {err}"),
+                        errno,
+                    );
+                }
+                MountedRootInfo {
+                    fstype: "remote-cowfs".into(),
+                    volume_uuid: Some(format!("sr:{org_slug}:{namespace_slug}:{slug}")),
+                    forked_from: None,
+                    base_epoch: 0,
+                    ephemeral_if_unmodified: false,
+                    writer_mode: if read_only { "ro" } else { "exclusive" }.into(),
+                    first_boot_seeded: false,
+                    mounted_at: 0,
+                }
+            }
+            RootTarget::Oci {
+                org_slug,
+                namespace_slug,
+                slug,
+                subvol,
+                ..
+            } => {
+                let src = format!("oci:sr:{org_slug}:{namespace_slug}:{slug}");
+                let data = format!("subvol={subvol},ro");
+                if let Err(err) = backend.mount(
+                    Some(&src),
+                    "/sysroot",
+                    Some("cowfs"),
+                    mount_flags::MS_RDONLY,
+                    Some(&data),
+                ) {
+                    let errno = os_posix::errno_of(&err);
+                    return enter_recovery_outcome(
+                        backend,
+                        format!("oci root mount {src} failed: {err}"),
+                        errno,
+                    );
+                }
+                MountedRootInfo {
+                    fstype: "oci-cowfs".into(),
+                    volume_uuid: Some(format!("sr:{org_slug}:{namespace_slug}:{slug}")),
+                    forked_from: None,
+                    base_epoch: 0,
+                    ephemeral_if_unmodified: false,
+                    writer_mode: "ro".into(),
+                    first_boot_seeded: false,
+                    mounted_at: 0,
+                }
+            }
+        }
+    } else {
+        match &profile.root {
+            RootSpec::CowFs {
+                volume_uuid,
+                writer_mode,
+            } => {
+                // Existing volume: ALWAYS run pre-mount `cowfsck` before mounting rw!
+                if let Some(uuid) = volume_uuid
+                    && let Some(recovery) = verify_volume_with_cowfsck(backend, uuid)?
+                {
+                    return Ok(recovery);
+                }
+
+                let source = match volume_uuid {
+                    Some(uuid) => format!("volume:{uuid}"),
+                    None => "/dev/vd0".to_string(),
+                };
+                let mode_opt = match writer_mode {
+                    BootWriterMode::Exclusive => "subvol=@,excl",
+                    BootWriterMode::ForkOnBusy => "subvol=@",
+                };
+                if let Err(err) =
+                    backend.mount(Some(&source), "/sysroot", Some("cowfs"), 0, Some(mode_opt))
+                {
+                    let errno = os_posix::errno_of(&err);
+                    let reason = match errno {
+                        Some(Errno::EPROTONOSUPPORT) => {
+                            "incompatible os-cowfs format version (EPROTONOSUPPORT); volume preserved untouched (NEVER silently formatted)".to_string()
+                        }
+                        Some(Errno::EBUSY) => {
+                            "root volume locked exclusively by another tab (EBUSY); choose fork, another volume, force-takeover, or recovery shell".to_string()
+                        }
+                        _ => format!("failed to mount cowfs root at /sysroot: {err}"),
+                    };
+                    return enter_recovery_outcome(backend, reason, errno);
+                }
+
+                let info = if let Ok(existing) = backend.read_file(MOUNTED_ROOT_PATH)
+                    && let Ok(parsed) = serde_json::from_str::<MountedRootInfo>(&existing)
+                {
+                    if let (Some(fork_uuid), Some(_parent)) =
+                        (&parsed.volume_uuid, &parsed.forked_from)
+                    {
+                        let short: String = fork_uuid.chars().take(12).collect();
+                        backend.log(&format!(
+                            "os: root volume busy; booted O(1) fork {short} (pruned on clean shutdown if unmodified)"
+                        ));
+                    }
+                    parsed
+                } else {
+                    MountedRootInfo {
+                        fstype: "cowfs".into(),
+                        volume_uuid: volume_uuid.clone(),
+                        forked_from: None,
+                        base_epoch: 0,
+                        ephemeral_if_unmodified: false,
+                        writer_mode: match writer_mode {
+                            BootWriterMode::ForkOnBusy => "fork_on_busy".into(),
+                            BootWriterMode::Exclusive => "exclusive".into(),
+                        },
+                        first_boot_seeded: volume_uuid.is_none(),
+                        mounted_at: 0,
+                    }
+                };
+
+                let home_source = info
+                    .volume_uuid
+                    .as_deref()
+                    .map(|u| format!("volume:{u}"))
+                    .unwrap_or(source);
+                if let Err(err) = probe_mount_home_subvol(backend, &home_source, 0, "subvol=@home")
+                {
+                    let errno = os_posix::errno_of(&err);
+                    return enter_recovery_outcome(
+                        backend,
+                        format!("failed to mount @home subvolume at /sysroot/home: {err}"),
+                        errno,
+                    );
+                }
+                info
+            }
+            RootSpec::Snapshot {
+                volume_uuid,
+                snapshot,
+            } => {
+                if volume_uuid.is_empty()
+                    || snapshot.is_empty()
+                    || volume_uuid.contains('/')
+                    || volume_uuid.contains('\0')
+                    || snapshot.contains('/')
+                    || snapshot.contains('\0')
+                    || snapshot.contains('@')
+                {
+                    return enter_recovery_outcome(
+                        backend,
+                        "invalid snapshot root specification in boot profile".to_string(),
+                        Some(Errno::EINVAL),
+                    );
+                }
+                if let Some(recovery) = verify_volume_with_cowfsck(backend, volume_uuid)? {
+                    return Ok(recovery);
+                }
+                let source = format!("snapshot:{volume_uuid}@{snapshot}");
+                if let Err(err) = backend.mount(
+                    Some(&source),
+                    "/sysroot",
+                    Some("cowfs"),
+                    mount_flags::MS_RDONLY,
+                    Some("subvol=@,ro"),
+                ) {
+                    let errno = os_posix::errno_of(&err);
+                    return enter_recovery_outcome(
+                        backend,
+                        format!("failed to mount snapshot root {source} at /sysroot: {err}"),
+                        errno,
+                    );
+                }
+                if let Err(err) = probe_mount_home_subvol(
+                    backend,
+                    &source,
+                    mount_flags::MS_RDONLY,
+                    "subvol=@home,ro",
+                ) {
+                    let errno = os_posix::errno_of(&err);
+                    return enter_recovery_outcome(
+                        backend,
+                        format!(
+                            "failed to mount snapshot @home subvolume {source} at /sysroot/home: {err}"
+                        ),
+                        errno,
+                    );
+                }
+                if let Ok(existing) = backend.read_file(MOUNTED_ROOT_PATH)
+                    && let Ok(parsed) = serde_json::from_str::<MountedRootInfo>(&existing)
+                {
+                    parsed
+                } else {
+                    MountedRootInfo {
+                        fstype: "cowfs".into(),
+                        volume_uuid: Some(volume_uuid.clone()),
+                        forked_from: Some(format!("{volume_uuid}@{snapshot}")),
+                        base_epoch: 0,
+                        ephemeral_if_unmodified: false,
+                        writer_mode: "snapshot_ro".into(),
+                        first_boot_seeded: false,
+                        mounted_at: 0,
+                    }
+                }
+            }
+            RootSpec::Ephemeral => {
+                if let Err(err) = backend.mount(
+                    Some("ephemeral"),
+                    "/sysroot",
+                    Some("tmpfs"),
+                    0,
+                    Some("mode=0755"),
+                ) {
+                    let errno = os_posix::errno_of(&err);
+                    return enter_recovery_outcome(
+                        backend,
+                        format!("failed to mount ephemeral tmpfs root at /sysroot: {err}"),
+                        errno,
+                    );
+                }
+                if let Ok(existing) = backend.read_file(MOUNTED_ROOT_PATH)
+                    && let Ok(parsed) = serde_json::from_str::<MountedRootInfo>(&existing)
+                {
+                    parsed
+                } else {
+                    MountedRootInfo {
+                        fstype: "tmpfs".into(),
+                        volume_uuid: None,
+                        forked_from: None,
+                        base_epoch: 0,
+                        ephemeral_if_unmodified: true,
+                        writer_mode: "ephemeral".into(),
+                        first_boot_seeded: true,
+                        mounted_at: 0,
+                    }
+                }
+            }
+            RootSpec::CloudOptIn { subpath } => {
+                let src = subpath.as_deref().unwrap_or("cloud");
+                if let Err(err) = backend.mount(Some(src), "/sysroot", Some("cloud"), 0, None) {
+                    let errno = os_posix::errno_of(&err);
+                    return enter_recovery_outcome(
+                        backend,
+                        format!("opt-in cloud root mount failed: {err}"),
+                        errno,
+                    );
+                }
+                MountedRootInfo {
+                    fstype: "cloud".into(),
+                    volume_uuid: None,
+                    forked_from: None,
+                    base_epoch: 0,
+                    ephemeral_if_unmodified: false,
+                    writer_mode: "multi-writer".into(),
+                    first_boot_seeded: false,
+                    mounted_at: 0,
+                }
             }
         }
     };
 
-    // Step 3: Record `/run/os/root` (`0444`) and mount Stage 2 `/sysroot/usr` + `/sysroot/tmp`.
+    // Step 3: Record `/run/os/root` (`0444`), honor BLS/fstab `/usr` DDI policy (never
+    // unconditionally overwriting `/sysroot/usr` when `os.usr=none`), and mount `/sysroot/tmp`.
     let root_json = serde_json::to_string_pretty(&root_info).map_err(io::Error::other)?;
     backend.write_file(MOUNTED_ROOT_PATH, &root_json, 0o444)?;
 
-    if let Err(err) = backend.mount(
-        Some("release-v2"),
-        "/sysroot/usr",
-        Some("image"),
-        mount_flags::MS_RDONLY | mount_flags::MS_NODEV,
-        None,
-    ) {
-        let errno = os_posix::errno_of(&err);
-        let reason = format!("failed to mount Stage 2 /sysroot/usr: {err}");
-        backend.log(&format!("os: {reason}"));
-        let _ = backend.enter_recovery(&reason);
-        return Ok(EarlyBootOutcome::Recovery { reason, errno });
+    let sysroot_fstab_path = format!("/sysroot{FSTAB_PATH}");
+    let sysroot_fstab = match backend.read_file(&sysroot_fstab_path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => {
+            let errno = os_posix::errno_of(&err);
+            return enter_recovery_outcome(
+                backend,
+                format!("failed to read {sysroot_fstab_path}: {err}"),
+                errno,
+            );
+        }
+    };
+    let usr_mount_spec: Option<String> = match bls_cmdline.as_deref() {
+        Some(cmdline) => parse_usr_image_spec(cmdline, sysroot_fstab.as_deref()),
+        None => match sysroot_fstab.as_deref() {
+            Some(fstab) => parse_usr_image_spec("", Some(fstab)),
+            None => Some("release-v2".to_string()),
+        },
+    };
+    if let Some(usr_spec) = usr_mount_spec {
+        if let Err(err) = backend.mount(
+            Some(&usr_spec),
+            "/sysroot/usr",
+            Some("image"),
+            mount_flags::MS_RDONLY | mount_flags::MS_NODEV,
+            None,
+        ) {
+            let errno = os_posix::errno_of(&err);
+            return enter_recovery_outcome(
+                backend,
+                format!("failed to mount Stage 2 /sysroot/usr ({usr_spec}): {err}"),
+                errno,
+            );
+        }
     }
     if let Err(err) = backend.mount(
         Some("tmpfs"),
@@ -543,23 +942,21 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
         Some("mode=1777"),
     ) {
         let errno = os_posix::errno_of(&err);
-        let reason = format!("failed to mount Stage 2 /sysroot/tmp: {err}");
-        backend.log(&format!("os: {reason}"));
-        let _ = backend.enter_recovery(&reason);
-        return Ok(EarlyBootOutcome::Recovery { reason, errno });
+        return enter_recovery_outcome(
+            backend,
+            format!("failed to mount Stage 2 /sysroot/tmp: {err}"),
+            errno,
+        );
     }
 
-    // Step 4: Transfer PID 1 to Stage 2 via `switch_root`.
-    if let Err(err) = backend.exec_switch_root("/sysroot", STAGE2_INIT_PATH) {
+    // Step 4: Transfer PID 1 to Stage 2 via `switch_root` using the selected `init=` target.
+    if let Err(err) = backend.exec_switch_root("/sysroot", &stage2_init_path) {
         let errno = os_posix::errno_of(&err);
-        let reason = format!("switch_root failed: {err}");
-        backend.log(&format!("os: {reason}"));
-        let _ = backend.enter_recovery(&reason);
-        return Ok(EarlyBootOutcome::Recovery { reason, errno });
+        return enter_recovery_outcome(backend, format!("switch_root failed: {err}"), errno);
     }
 
     Ok(EarlyBootOutcome::SwitchedToStage2 {
-        init: STAGE2_INIT_PATH.into(),
+        init: stage2_init_path,
     })
 }
 
@@ -583,6 +980,7 @@ mod tests {
         cowfsck_targets: Vec<String>,
         mount_fail_errno: Option<Errno>,
         home_subvol_errno: Option<Errno>,
+        fail_recovery_exec: bool,
         mounts: Vec<(String, String, u64, Option<String>)>,
         logs: Vec<String>,
         switched: Option<(String, String)>,
@@ -603,6 +1001,7 @@ mod tests {
                 cowfsck_targets: Vec::new(),
                 mount_fail_errno: None,
                 home_subvol_errno: Some(Errno::ENOENT),
+                fail_recovery_exec: false,
                 mounts: Vec::new(),
                 logs: Vec::new(),
                 switched: None,
@@ -620,6 +1019,22 @@ mod tests {
                 .get(path)
                 .cloned()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, path))
+        }
+        fn list_dir(&self, path: &str) -> io::Result<Vec<String>> {
+            let prefix = format!("{}/", path.trim_end_matches('/'));
+            let mut out = Vec::new();
+            for key in self.files.keys() {
+                if let Some(rest) = key.strip_prefix(&prefix)
+                    && !rest.contains('/')
+                {
+                    out.push(rest.to_string());
+                }
+            }
+            if out.is_empty() {
+                Err(io::Error::new(io::ErrorKind::NotFound, path))
+            } else {
+                Ok(out)
+            }
         }
         fn write_file(&mut self, path: &str, content: &str, _mode: u32) -> io::Result<()> {
             self.files.insert(path.to_string(), content.to_string());
@@ -668,6 +1083,9 @@ mod tests {
         }
         fn enter_recovery(&mut self, reason: &str) -> io::Result<()> {
             self.recovered = Some(reason.to_string());
+            if self.fail_recovery_exec {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "no /bin/sh"));
+            }
             Ok(())
         }
     }
@@ -872,7 +1290,7 @@ mod tests {
 
     #[test]
     fn early_init_supports_snapshot_and_ephemeral_root_specs() {
-        // 1. Snapshot root (deserializes both `snapshot` and `snapshot_name` JSON keys).
+        // 1. Snapshot root (rejects retired legacy `snapshot_name` key).
         let snap_json = r#"{
             "version": 1,
             "root": { "snapshot": { "volume_uuid": "vol-1", "snapshot": "snap-good" } },
@@ -881,17 +1299,19 @@ mod tests {
             "recovery": false
         }"#;
         let snap_profile: BootProfile = serde_json::from_str(snap_json).unwrap();
-        let snap_alias: BootProfile = serde_json::from_str(
-            r#"{
-                "version": 1,
-                "root": { "snapshot": { "volume_uuid": "vol-1", "snapshot_name": "snap-good" } },
-                "default_user": "user",
-                "generation": null,
-                "recovery": false
-            }"#,
-        )
-        .unwrap();
-        assert_eq!(snap_profile, snap_alias);
+        assert!(
+            serde_json::from_str::<BootProfile>(
+                r#"{
+                    "version": 1,
+                    "root": { "snapshot": { "volume_uuid": "vol-1", "snapshot_name": "snap-good" } },
+                    "default_user": "user",
+                    "generation": null,
+                    "recovery": false
+                }"#,
+            )
+            .is_err(),
+            "legacy snapshot_name alias must be rejected"
+        );
 
         let mut snap_mock = MockEarlyInit::new(&snap_profile);
         snap_mock.home_subvol_errno = None;
@@ -941,5 +1361,59 @@ mod tests {
             serde_json::from_str(eph_mock.files.get(MOUNTED_ROOT_PATH).unwrap()).unwrap();
         assert_eq!(root_info.fstype, "tmpfs");
         assert!(root_info.ephemeral_if_unmodified);
+    }
+
+    #[test]
+    fn early_init_executes_selected_bls_boot_plan_honoring_rootflags_os_usr_none_and_init() {
+        let mut mock = MockEarlyInit::new(&BootProfile::default());
+        mock.files.insert(
+            BOOT_LOADER_CONF.into(),
+            "default os-local.conf\ntimeout 3\n".into(),
+        );
+        mock.files.insert(BOOT_ONESHOT_PATH.into(), "os-custom.conf\n".into());
+        mock.files.insert(
+            format!("{BOOT_ENTRIES_DIR}/os-local.conf"),
+            "title Default\nlinux /vmlinuz-os-wasm\noptions root=cowfs:UUID=vol-default rw os.usr=current init=/usr/bin/init\n".into(),
+        );
+        mock.files.insert(
+            format!("{BOOT_ENTRIES_DIR}/os-custom.conf"),
+            "title Custom Native\nlinux /vmlinuz-os-wasm\noptions root=cowfs:UUID=vol-custom rw rootflags=subvol=@work,excl os.usr=none init=/sbin/custom-init\n".into(),
+        );
+        // Even if `/sysroot/etc/fstab` declares `/usr image`, explicit `os.usr=none` MUST win!
+        mock.files.insert(
+            format!("/sysroot{FSTAB_PATH}"),
+            "os-usr /usr image ro,os.usr=current 0 0\n".into(),
+        );
+
+        let outcome = run_early_init(&mut mock).unwrap();
+        assert_eq!(
+            outcome,
+            EarlyBootOutcome::SwitchedToStage2 {
+                init: "/sbin/custom-init".into()
+            }
+        );
+        assert_eq!(
+            mock.switched,
+            Some(("/sysroot".into(), "/sbin/custom-init".into()))
+        );
+        assert_eq!(mock.cowfsck_targets, vec!["volume:vol-custom"]);
+        assert_eq!(mock.mounts.len(), 2);
+        assert_eq!(mock.mounts[0].0, "cowfs:volume:vol-custom");
+        assert_eq!(mock.mounts[0].1, "/sysroot");
+        assert_eq!(mock.mounts[0].3.as_deref(), Some("subvol=@work,excl"));
+        // `/sysroot/usr` MUST NOT be mounted when `os.usr=none`!
+        assert!(!mock.mounts.iter().any(|m| m.1 == "/sysroot/usr"));
+        assert_eq!(mock.mounts[1].1, "/sysroot/tmp");
+    }
+
+    #[test]
+    fn early_init_propagates_failed_recovery_execve_as_err() {
+        let profile = BootProfile {
+            recovery: true,
+            ..BootProfile::default()
+        };
+        let mut mock = MockEarlyInit::new(&profile);
+        mock.fail_recovery_exec = true;
+        assert!(run_early_init(&mut mock).is_err());
     }
 }

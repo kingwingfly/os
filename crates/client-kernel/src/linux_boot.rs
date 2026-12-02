@@ -69,13 +69,17 @@ async fn ensure_dir(vfs: &Vfs, path: &str, mode: u16) -> vfs::Result<()> {
     }
 }
 
-async fn read_file_capped(vfs: &Vfs, path: &str, max_bytes: usize) -> vfs::Result<Vec<u8>> {
+async fn read_secret_file_capped(
+    vfs: &Vfs,
+    path: &str,
+    max_bytes: usize,
+) -> vfs::Result<Zeroizing<Vec<u8>>> {
     let fd = vfs
         .openat(INIT_PID, StartAnchor::Root, path, abi::O_RDONLY, 0)
         .await?;
-    let mut out = Vec::new();
+    let mut out = Zeroizing::new(Vec::new());
     let mut off = 0u64;
-    let mut buf = vec![0u8; 65_536];
+    let mut buf = Zeroizing::new(vec![0u8; 65_536]);
     loop {
         let n = match vfs.pread(INIT_PID, fd, &mut buf, off).await {
             Ok(n) => n,
@@ -96,6 +100,11 @@ async fn read_file_capped(vfs: &Vfs, path: &str, max_bytes: usize) -> vfs::Resul
     }
     let _ = vfs.close(INIT_PID, fd).await;
     Ok(out)
+}
+
+async fn read_file_capped(vfs: &Vfs, path: &str, max_bytes: usize) -> vfs::Result<Vec<u8>> {
+    let mut secret = read_secret_file_capped(vfs, path, max_bytes).await?;
+    Ok(std::mem::take(&mut *secret))
 }
 
 async fn write_file(vfs: &Vfs, path: &str, bytes: &[u8], mode: u16) -> vfs::Result<()> {
@@ -1026,6 +1035,10 @@ impl Seek for SparseLuksReader {
     }
 }
 
+const MAX_STREAMED_KEYSLOT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BOOT_UNLOCK_MEMORY_BYTES: usize = 96 * 1024 * 1024;
+const MAX_CUMULATIVE_BOOT_KDF_KIB: u64 = 256 * 1024;
+
 async fn read_file_range_exact(file: &FileRef, offset: u64, len: usize) -> vfs::Result<Vec<u8>> {
     let mut out = vec![0u8; len];
     let mut got = 0usize;
@@ -1037,6 +1050,40 @@ async fn read_file_range_exact(file: &FileRef, offset: u64, len: usize) -> vfs::
         got += n;
     }
     Ok(out)
+}
+
+async fn read_file_range_exact_zeroizing(
+    file: &FileRef,
+    offset: u64,
+    len: usize,
+) -> vfs::Result<Zeroizing<Vec<u8>>> {
+    let mut out = Zeroizing::new(vec![0u8; len]);
+    let mut got = 0usize;
+    while got < len {
+        let n = file.read_at(&mut out[got..], offset + got as u64).await?;
+        if n == 0 {
+            return Err(Errno::EIO);
+        }
+        got += n;
+    }
+    Ok(out)
+}
+
+fn streamed_keyslot_read_len(key_size: usize, af_stripes: u32, area_size: u64) -> vfs::Result<(usize, usize)> {
+    let af_len = os_luks2::af::af_split_len(key_size, af_stripes).map_err(|_| Errno::EINVAL)?;
+    let sector = os_luks2::cipher::KEYSLOT_SECTOR_SIZE as u64;
+    let read_len = (af_len as u64)
+        .checked_add(sector - 1)
+        .map(|v| (v / sector) * sector)
+        .ok_or(Errno::EINVAL)?;
+    if read_len > area_size {
+        return Err(Errno::EINVAL);
+    }
+    let read_len_usize = usize::try_from(read_len).map_err(|_| Errno::EFBIG)?;
+    if read_len_usize > MAX_STREAMED_KEYSLOT_BYTES {
+        return Err(Errno::EFBIG);
+    }
+    Ok((af_len, read_len_usize))
 }
 
 async fn stream_open_luks2(
@@ -1117,16 +1164,143 @@ async fn stream_open_luks2(
             os_luks2::inspect_from_reader(&mut reader).map_err(|_| Errno::EINVAL)?
         }
     };
-    for ks in &info.keyslots {
-        if !reader.has_coverage(ks.area_offset, ks.area_size) {
-            let area_len = usize::try_from(ks.area_size).map_err(|_| Errno::EINVAL)?;
-            let area = read_file_range_exact(file, ks.area_offset, area_len).await?;
-            reader.insert(ks.area_offset, area);
+
+    let header_bytes: usize = reader.regions.iter().map(|(_, b)| b.len()).sum();
+    drop(reader);
+
+    // Order candidate `luks2` keyslots by LUKS2 priority (`Prefer` -> `Normal`/default, skipping
+    // `Ignore`) and stream ONLY one candidate's padded AF payload at a time (`BOOT-R2-P2-02`).
+    let primary_segment_id = if info.metadata.segments.contains_key("0") {
+        "0".to_string()
+    } else {
+        info.metadata
+            .segments
+            .keys()
+            .next()
+            .cloned()
+            .ok_or(Errno::EINVAL)?
+    };
+    let mut candidate_ids: Vec<(u8, u64, String)> = Vec::new();
+    for (id, ks) in &info.metadata.keyslots {
+        if ks.slot_type != "luks2" {
+            continue;
+        }
+        let prio_rank = match ks.priority {
+            Some(os_luks2::header::KeyslotPriority::Prefer) => 0u8,
+            Some(os_luks2::header::KeyslotPriority::Normal) | None => 1u8,
+            Some(os_luks2::header::KeyslotPriority::Ignore) => continue,
+        };
+        let numeric_id = id.parse::<u64>().unwrap_or(u64::MAX);
+        candidate_ids.push((prio_rank, numeric_id, id.clone()));
+    }
+    candidate_ids.sort();
+
+    let limits = KdfLimits::default();
+    let mut cumulative_kdf_kib = 0u64;
+
+    for (_, _, slot_id) in candidate_ids {
+        let Some(ks) = info.metadata.keyslots.get(&slot_id) else {
+            continue;
+        };
+        let Some(digest) = info.metadata.digests.values().find(|d| {
+            d.digest_type == "pbkdf2"
+                && d.keyslots.iter().any(|k| k == &slot_id)
+                && d.segments.iter().any(|s| s == &primary_segment_id)
+        }) else {
+            continue;
+        };
+        let Some(kdf) = ks.kdf.as_ref() else {
+            return Err(Errno::EINVAL);
+        };
+        let Some(af) = ks.af.as_ref() else {
+            return Err(Errno::EINVAL);
+        };
+        let Some(area_enc) = ks.area.encryption.as_deref() else {
+            return Err(Errno::EINVAL);
+        };
+        let Some(area_key_size) = ks.area.key_size else {
+            return Err(Errno::EINVAL);
+        };
+
+        let kdf_params = kdf.params();
+        if limits.validate(&kdf_params).is_err()
+            || limits
+                .validate_pbkdf2_iterations(digest.iterations, "digest PBKDF2")
+                .is_err()
+        {
+            continue;
+        }
+        let (af_len, read_len) = streamed_keyslot_read_len(ks.key_size, af.stripes, ks.area.size)?;
+        let slot_kdf_kib = match &kdf_params {
+            os_luks2::kdf::KdfParams::Argon2id { memory_kib, .. }
+            | os_luks2::kdf::KdfParams::Argon2i { memory_kib, .. } => u64::from(*memory_kib),
+            os_luks2::kdf::KdfParams::Pbkdf2 { .. } => 0,
+        };
+        let slot_kdf_bytes = usize::try_from(slot_kdf_kib.saturating_mul(1024))
+            .map_err(|_| Errno::EFBIG)?;
+        if header_bytes
+            .saturating_add(read_len)
+            .saturating_add(slot_kdf_bytes)
+            > MAX_BOOT_UNLOCK_MEMORY_BYTES
+        {
+            return Err(Errno::EFBIG);
+        }
+        cumulative_kdf_kib = cumulative_kdf_kib.saturating_add(slot_kdf_kib);
+        if cumulative_kdf_kib > MAX_CUMULATIVE_BOOT_KDF_KIB {
+            return Err(Errno::EFBIG);
+        }
+
+        let kdf_salt = kdf.decode_salt().map_err(|_| Errno::EINVAL)?;
+        let area_key =
+            os_luks2::kdf::derive_key(passphrase, &kdf_salt, &kdf_params, area_key_size, &limits)
+                .map_err(|_| Errno::EACCES)?;
+
+        let mut area_buf = read_file_range_exact_zeroizing(file, ks.area.offset, read_len).await?;
+        let area_cipher =
+            os_luks2::cipher::XtsCipher::new(area_enc, &area_key).map_err(|_| Errno::EINVAL)?;
+        area_cipher
+            .decrypt_area(
+                0,
+                0,
+                os_luks2::cipher::KEYSLOT_SECTOR_SIZE,
+                &mut area_buf,
+            )
+            .map_err(|_| Errno::EIO)?;
+        drop(area_cipher);
+        drop(area_key);
+
+        let af_hash = os_luks2::af::AfHash::parse(&af.hash).map_err(|_| Errno::EINVAL)?;
+        let mut candidate_key =
+            os_luks2::af::af_merge(&area_buf[..af_len], ks.key_size, af.stripes, af_hash)
+                .map_err(|_| Errno::EINVAL)?;
+        // Drop and zeroize this slot's encrypted AF buffer before proceeding!
+        drop(area_buf);
+
+        let digest_salt = digest.decode_salt().map_err(|_| Errno::EINVAL)?;
+        let expected_digest = digest.decode_digest().map_err(|_| Errno::EINVAL)?;
+        let matched = os_luks2::kdf::verify_pbkdf2_digest(
+            &candidate_key,
+            &digest_salt,
+            &digest.hash,
+            digest.iterations,
+            &expected_digest,
+            &limits,
+        )
+        .map_err(|_| Errno::EACCES)?;
+        if matched {
+            let volume_key = os_luks2::VolumeKey::from_bytes(std::mem::take(&mut *candidate_key))
+                .map_err(|_| Errno::EINVAL)?;
+            let _ = os_luks2::cipher::XtsCipher::new(&info.cipher, volume_key.as_bytes())
+                .map_err(|_| Errno::EINVAL)?;
+            return Ok(os_luks2::UnlockedVolume {
+                info,
+                volume_key,
+                keyslot_id: slot_id,
+            });
         }
     }
 
-    os_luks2::open_from_reader(&mut reader, passphrase, &KdfLimits::default())
-        .map_err(|_| Errno::EACCES)
+    Err(Errno::EACCES)
 }
 
 async fn unlock_crypttab_at_prefix(
@@ -1146,9 +1320,8 @@ async fn unlock_crypttab_at_prefix(
         }
         let result = async {
             let key = entry.key_file.as_ref().ok_or(Errno::EACCES)?;
-            let key_bytes = Zeroizing::new(
-                read_file_capped(vfs, &join_prefix(prefix, key), 65_536).await?,
-            );
+            let key_bytes =
+                read_secret_file_capped(vfs, &join_prefix(prefix, key), 65_536).await?;
             let open_flags = if opts.readonly {
                 abi::O_RDONLY
             } else {
@@ -2441,5 +2614,31 @@ tmpfs /mnt/lazy_new tmpfs rw,nosuid 0 0
             assert_eq!(snap.crypt_active[0].type_name, "LUKS2");
             assert_eq!(snap.loader.default.as_deref(), Some(BOOT_DEFAULT_ENTRY_ID));
         });
+    }
+
+    #[test]
+    fn streamed_keyslot_read_len_bounds_to_af_payload_not_full_area_size() {
+        // 64-byte master key * 4000 AF stripes = 256_000 bytes (aligned to 512B),
+        // even when keyslot area_size is 128 MiB!
+        let (af_len, read_len) =
+            streamed_keyslot_read_len(64, 4000, 128 * 1024 * 1024).unwrap();
+        assert_eq!(af_len, 256_000);
+        assert_eq!(read_len, 256_000);
+        // Area smaller than AF payload is rejected cleanly.
+        assert_eq!(
+            streamed_keyslot_read_len(64, 4000, 4096).unwrap_err(),
+            Errno::EINVAL
+        );
+        // Excessive AF stripe count (> MAX_AF_STRIPES) is rejected cleanly.
+        assert_eq!(
+            streamed_keyslot_read_len(64, 500_000, 128 * 1024 * 1024).unwrap_err(),
+            Errno::EINVAL
+        );
+        // Non-512B-aligned AF payload rounds up to the next 512-byte sector boundary.
+        let (af_len2, read_len2) =
+            streamed_keyslot_read_len(32, 4001, 128 * 1024 * 1024).unwrap();
+        assert_eq!(af_len2, 32 * 4001);
+        assert_eq!(read_len2 % 512, 0);
+        assert!(read_len2 >= af_len2 && read_len2 - af_len2 < 512);
     }
 }

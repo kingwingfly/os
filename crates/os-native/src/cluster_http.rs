@@ -29,7 +29,6 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodeEnrollment {
     pub base_url: String,
-    #[serde(default)]
     pub(crate) enrolled_origin: String,
     pub cluster: String,
     pub node_id: String,
@@ -99,11 +98,13 @@ impl NodeEnrollment {
     pub fn load(path: &Path) -> Result<Self, String> {
         let raw =
             std::fs::read(path).map_err(|e| format!("read enrollment {}: {e}", path.display()))?;
-        let mut enroll: Self = serde_json::from_slice(&raw)
+        let enroll: Self = serde_json::from_slice(&raw)
             .map_err(|e| format!("parse enrollment {}: {e}", path.display()))?;
-        // Older enrollments already persisted the endpoint at which the token was issued.
-        if enroll.enrolled_origin.is_empty() {
-            enroll.enrolled_origin = canonical_origin(&enroll.base_url)?;
+        if enroll.enrolled_origin.trim().is_empty() {
+            return Err("enrollment missing required enrolled_origin; re-enroll node".into());
+        }
+        if canonical_origin(&enroll.enrolled_origin)? != enroll.enrolled_origin {
+            return Err("enrollment enrolled_origin is not canonical; re-enroll node".into());
         }
         enroll.validate_endpoint(&enroll.base_url)?;
         Ok(enroll)
@@ -750,16 +751,45 @@ mod tests {
     }
 
     #[test]
-    fn legacy_enrollment_binds_origin_before_overrides() {
+    fn enrollment_requires_explicit_canonical_origin_and_rejects_legacy_backfill() {
         let dir = std::env::temp_dir().join(crate::dev_backend::new_uuid_v4());
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("enrollment.json");
+
+        // Missing `enrolled_origin` (legacy format) MUST be rejected without backfilling!
         std::fs::write(
             &path,
             serde_json::to_vec(&serde_json::json!({
                 "base_url":"http://Example.ORG:80", "cluster":"c", "node_id":"n", "tenant":"t",
                 "enrollment_id":"e", "ns":"ns", "instance_id":"i", "host_proof":"p",
                 "token":"secret", "scope":{}, "lease_seconds":30, "expires":100
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(NodeEnrollment::load(&path).is_err());
+
+        // Empty `enrolled_origin` MUST also be rejected!
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "base_url":"http://Example.ORG:80", "enrolled_origin":"", "cluster":"c",
+                "node_id":"n", "tenant":"t", "enrollment_id":"e", "ns":"ns", "instance_id":"i",
+                "host_proof":"p", "token":"secret", "scope":{}, "lease_seconds":30, "expires":100
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(NodeEnrollment::load(&path).is_err());
+
+        // Explicit canonical `enrolled_origin` loads and enforces strict origin binding.
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "base_url":"http://Example.ORG:80", "enrolled_origin":"http://example.org:80",
+                "cluster":"c", "node_id":"n", "tenant":"t", "enrollment_id":"e", "ns":"ns",
+                "instance_id":"i", "host_proof":"p", "token":"secret", "scope":{},
+                "lease_seconds":30, "expires":100
             }))
             .unwrap(),
         )
