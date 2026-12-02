@@ -659,8 +659,13 @@ pub mod loop_ioctl {
     pub const LOOP_CTL_GET_FREE: u32 = 0x4C82;
 }
 
-/// Linux-numbered ioctl(2) constants and typed payloads for `/dev/mapper/control`
+/// Device-mapper ioctl(2) command codes and strict typed JSON payloads for `/dev/mapper/control`
 /// (`dm-crypt` / LUKS2 kernel device-mapper).
+///
+/// The command numbers mirror Linux `DM_*` ioctl type/number indices (`0xFD02`/`0xFD03`/`0xFD04`/
+/// `0xFD07`), while the request/response payloads are carried as strict typed JSON inside the
+/// frozen 74-variant `abi::Call::Ioctl` syscall (not raw binary Linux `struct dm_ioctl` buffers)
+/// with single-step mapping activation on [`DM_DEV_CREATE`].
 pub mod dm_ioctl {
     use crate::boot::CryptMappingStatus;
     use serde::{Deserialize, Serialize};
@@ -668,7 +673,7 @@ pub mod dm_ioctl {
 
     /// List all active device-mapper mappings (`DmListResponse`, any user).
     pub const DM_LIST_DEVICES: u32 = 0xFD02;
-    /// Create an active `dm-crypt` mapping `/dev/mapper/<name>` (root `euid == 0` only).
+    /// Create and activate a `dm-crypt` mapping `/dev/mapper/<name>` (root `euid == 0` only).
     pub const DM_DEV_CREATE: u32 = 0xFD03;
     /// Remove an active `dm-crypt` mapping (root `euid == 0` only; `EBUSY` if open/mounted).
     pub const DM_DEV_REMOVE: u32 = 0xFD04;
@@ -678,7 +683,10 @@ pub mod dm_ioctl {
     /// Request payload for [`DM_DEV_CREATE`].
     ///
     /// Custom [`fmt::Debug`] redacts `volume_key_b64` so key material is never printed.
+    /// `read_only` is required explicitly and unknown fields are rejected so typos cannot
+    /// silently widen a mapping to read-write mode.
     #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
     pub struct DmCreateRequest {
         pub name: String,
         pub backing_fd: u32,
@@ -691,7 +699,6 @@ pub mod dm_ioctl {
         pub data_size: u64,
         #[serde(default)]
         pub iv_tweak: u64,
-        #[serde(default)]
         pub read_only: bool,
         #[serde(default)]
         pub uuid: String,
@@ -723,12 +730,14 @@ pub mod dm_ioctl {
 
     /// Request payload for [`DM_DEV_REMOVE`].
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
     pub struct DmRemoveRequest {
         pub name: String,
     }
 
     /// Request payload for [`DM_DEV_STATUS`].
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
     pub struct DmStatusRequest {
         pub name: String,
     }
@@ -975,5 +984,36 @@ mod tests {
         assert_eq!(dm_ioctl::DM_DEV_CREATE, 0xFD03);
         assert_eq!(dm_ioctl::DM_DEV_REMOVE, 0xFD04);
         assert_eq!(dm_ioctl::DM_DEV_STATUS, 0xFD07);
+
+        // Round-trip valid JSON payload.
+        let mut val = serde_json::to_value(&req).unwrap();
+        assert_eq!(
+            serde_json::from_value::<dm_ioctl::DmCreateRequest>(val.clone()).unwrap(),
+            req
+        );
+
+        // Misspelled `read_only` (e.g. `readonly`) or omitting `read_only` MUST be rejected
+        // rather than silently defaulting to writable `false`.
+        val.as_object_mut().unwrap().remove("read_only");
+        assert!(serde_json::from_value::<dm_ioctl::DmCreateRequest>(val.clone()).is_err());
+        val.as_object_mut()
+            .unwrap()
+            .insert("readonly".into(), serde_json::json!(true));
+        assert!(serde_json::from_value::<dm_ioctl::DmCreateRequest>(val.clone()).is_err());
+
+        // Unknown fields on DmCreateRequest/DmRemoveRequest/DmStatusRequest MUST fail.
+        {
+            let obj = val.as_object_mut().unwrap();
+            obj.remove("readonly");
+            obj.insert("read_only".into(), serde_json::json!(true));
+            obj.insert("extra_field".into(), serde_json::json!(1));
+        }
+        assert!(serde_json::from_value::<dm_ioctl::DmCreateRequest>(val).is_err());
+        assert!(
+            serde_json::from_str::<dm_ioctl::DmRemoveRequest>(r#"{"name":"v","extra":1}"#).is_err()
+        );
+        assert!(
+            serde_json::from_str::<dm_ioctl::DmStatusRequest>(r#"{"name":"v","extra":1}"#).is_err()
+        );
     }
 }

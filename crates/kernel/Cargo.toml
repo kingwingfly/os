@@ -9,6 +9,7 @@ serde.workspace = true
 serde_json.workspace = true
 abi = { package = "os-abi", path = "../abi" }
 os-core = { path = "../core" }
-hmac = "0.13"
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac", "sha2"] }
 sha2 = "0.11"
+subtle = "2.6"
 base64 = "0.23"

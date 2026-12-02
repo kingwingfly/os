@@ -2304,6 +2304,7 @@ impl Vfs {
             };
 
             let resolved_source;
+            let mut device_mount_guard: Option<Box<dyn std::any::Any>> = None;
             let device_source = if kind == FsType::Cowfs
                 && !source.starts_with("volume:")
                 && !source.starts_with("snapshot:")
@@ -2337,6 +2338,12 @@ impl Vfs {
                     format!("/dev/{tag}")
                 } else if let Some(idx) = crate::loopdev::parse_loop_rdev(rdev) {
                     format!("/dev/loop{idx}")
+                } else if let Some(name) = crate::dmcrypt::parse_dm_rdev(rdev) {
+                    let cowfs_opts = crate::vblk::CowfsMountOptions::parse(data)?;
+                    let want_writable = !mnt_flags.rdonly && !cowfs_opts.ro;
+                    device_mount_guard =
+                        pin.fs().acquire_device_mount_guard(rdev, want_writable)?;
+                    format!("/dev/mapper/{name}")
                 } else {
                     return Err(Errno::ENOTBLK);
                 };
@@ -2349,6 +2356,9 @@ impl Vfs {
                 .factory
                 .mount_fs(&cred, kind, device_source, mnt_flags, data)
                 .await?;
+            if let Some(guard) = device_mount_guard {
+                mounted.backing.add_release_guard(guard);
+            }
             let root_open = self
                 .open_path_ref(&cred, &mounted.backing, owner_uid, &mounted.root)
                 .await?;

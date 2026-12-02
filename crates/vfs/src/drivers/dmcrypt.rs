@@ -18,12 +18,12 @@ use abi::contract::dm_ioctl::{
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use os_luks2::UnlockedVolume;
-use os_luks2::cipher::XtsCipher;
+use os_luks2::cipher::{XtsCipher, plain64_iv_sector, plain64_iv_step};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use zeroize::{Zeroize, Zeroizing};
@@ -106,6 +106,7 @@ pub struct DmCryptDevice {
     status: CryptMappingStatus,
     open_count: AtomicUsize,
     mount_count: AtomicUsize,
+    closing: AtomicBool,
     io_lock_held: Cell<bool>,
     io_lock_waiters: WaitQueue,
 }
@@ -242,12 +243,14 @@ impl DmCryptDevice {
             let byte_off = first_sector
                 .checked_mul(sector_sz_u64)
                 .ok_or(Errno::EIO)?;
+            let first_iv_sector =
+                plain64_iv_sector(byte_off, sector_sz).map_err(|_| Errno::EIO)?;
             let backing_off = self.data_offset.checked_add(byte_off).ok_or(Errno::EIO)?;
 
             let mut scratch = Zeroizing::new(vec![0u8; io_len]);
             self.read_backing_exact(backing_off, &mut scratch).await?;
             self.cipher
-                .decrypt_area(first_sector, self.iv_tweak, sector_sz, &mut scratch)
+                .decrypt_area(first_iv_sector, self.iv_tweak, sector_sz, &mut scratch)
                 .map_err(|_| Errno::EIO)?;
 
             dst[copied..copied + take].copy_from_slice(&scratch[in_sector..in_sector + take]);
@@ -296,6 +299,8 @@ impl DmCryptDevice {
             let byte_off = first_sector
                 .checked_mul(sector_sz_u64)
                 .ok_or(Errno::EIO)?;
+            let first_iv_sector =
+                plain64_iv_sector(byte_off, sector_sz).map_err(|_| Errno::EIO)?;
             let backing_off = self.data_offset.checked_add(byte_off).ok_or(Errno::EIO)?;
 
             let mut scratch = Zeroizing::new(vec![0u8; io_len]);
@@ -306,32 +311,37 @@ impl DmCryptDevice {
                 self.read_backing_exact(backing_off, &mut scratch[..sector_sz])
                     .await?;
                 self.cipher
-                    .decrypt_sector(first_sector, self.iv_tweak, &mut scratch[..sector_sz])
+                    .decrypt_sector(first_iv_sector, self.iv_tweak, &mut scratch[..sector_sz])
                     .map_err(|_| Errno::EIO)?;
             } else {
                 if head_unaligned {
                     self.read_backing_exact(backing_off, &mut scratch[..sector_sz])
                         .await?;
                     self.cipher
-                        .decrypt_sector(first_sector, self.iv_tweak, &mut scratch[..sector_sz])
+                        .decrypt_sector(first_iv_sector, self.iv_tweak, &mut scratch[..sector_sz])
                         .map_err(|_| Errno::EIO)?;
                 }
                 if tail_unaligned {
-                    let last_sector = first_sector + (sectors as u64 - 1);
-                    let last_off = backing_off
+                    let last_byte_off = byte_off
                         .checked_add(((sectors - 1) * sector_sz) as u64)
+                        .ok_or(Errno::EIO)?;
+                    let last_iv_sector =
+                        plain64_iv_sector(last_byte_off, sector_sz).map_err(|_| Errno::EIO)?;
+                    let last_off = self
+                        .data_offset
+                        .checked_add(last_byte_off)
                         .ok_or(Errno::EIO)?;
                     let tail_slice = &mut scratch[io_len - sector_sz..io_len];
                     self.read_backing_exact(last_off, tail_slice).await?;
                     self.cipher
-                        .decrypt_sector(last_sector, self.iv_tweak, tail_slice)
+                        .decrypt_sector(last_iv_sector, self.iv_tweak, tail_slice)
                         .map_err(|_| Errno::EIO)?;
                 }
             }
 
             scratch[in_sector..end_in_chunk].copy_from_slice(&src[written..written + take]);
             self.cipher
-                .encrypt_area(first_sector, self.iv_tweak, sector_sz, &mut scratch)
+                .encrypt_area(first_iv_sector, self.iv_tweak, sector_sz, &mut scratch)
                 .map_err(|_| Errno::EIO)?;
             self.write_backing_all(backing_off, &scratch).await?;
             written += take;
@@ -340,8 +350,10 @@ impl DmCryptDevice {
         Ok(written)
     }
 
-    /// Flush encrypted writes to the underlying backing file/device.
+    /// Flush encrypted writes to the underlying backing file/device after acquiring the I/O write
+    /// barrier so no concurrent sector RMW can race the flush.
     pub async fn sync_all(&self) -> Result<()> {
+        let _io_guard = self.lock_io().await;
         self.backing.sync_all().await
     }
 }
@@ -366,7 +378,7 @@ struct DmRegistryState {
 /// Kernel registry holding all active `dm-crypt` mappings and open descriptor pins.
 pub struct DmCryptRegistry {
     state: Mutex<DmRegistryState>,
-    nodes: Mutex<Option<Rc<dyn DmNodeManager>>>,
+    nodes: Mutex<Option<Weak<dyn DmNodeManager>>>,
 }
 
 impl fmt::Debug for DmCryptRegistry {
@@ -412,12 +424,20 @@ impl DmCryptRegistry {
         }
     }
 
-    /// Attach the `DevTmpFs` node manager so `DM_DEV_CREATE` and `DM_DEV_REMOVE` dynamically
-    /// create and remove `/dev/mapper/<name>` nodes.
+    /// Attach the `DevTmpFs` node manager (stored weakly to avoid a strong reference cycle with
+    /// `DmCryptDeviceBackend`) so `DM_DEV_CREATE` and `DM_DEV_REMOVE` dynamically create and
+    /// remove `/dev/mapper/<name>` nodes.
     pub fn attach_devfs(&self, mgr: Rc<dyn DmNodeManager>) {
         if let Ok(mut guard) = self.nodes.lock() {
-            *guard = Some(mgr);
+            *guard = Some(Rc::downgrade(&mgr));
         }
+    }
+
+    fn upgrade_nodes(&self) -> Option<Rc<dyn DmNodeManager>> {
+        self.nodes
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(Weak::upgrade))
     }
 
     /// Create an active mapping directly from an [`UnlockedVolume`] (used by Stage 1 boot
@@ -432,6 +452,29 @@ impl DmCryptRegistry {
         read_only: bool,
     ) -> Result<CryptMappingStatus> {
         let info = unlocked.info;
+        // Defense-in-depth fail-closed checks: refuse multi-segment, integrity-bearing,
+        // flagged, or mandatory-requirement LUKS2 metadata before exposing `/dev/mapper/*`.
+        if info
+            .metadata
+            .config
+            .requirements
+            .as_ref()
+            .and_then(|r| r.mandatory.as_ref())
+            .is_some_and(|m| !m.is_empty())
+        {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        if info.metadata.segments.len() != 1 {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        let seg = info.metadata.segments.values().next().ok_or(Errno::EINVAL)?;
+        if seg.segment_type != "crypt"
+            || seg.integrity.is_some()
+            || seg.flags.as_ref().is_some_and(|f| !f.is_empty())
+        {
+            return Err(Errno::EOPNOTSUPP);
+        }
+
         let key_bits = u16::try_from(info.key_bits).map_err(|_| Errno::EINVAL)?;
         let key_bytes = Zeroizing::new(unlocked.volume_key.as_bytes().to_vec());
         self.create_mapping_inner(
@@ -543,7 +586,12 @@ impl DmCryptRegistry {
         match meta.file_type {
             FileType::File => {}
             FileType::CharDevice
-                if meta.rdev.as_deref().is_some_and(is_valid_backing_rdev) => {}
+                if meta.rdev.as_deref().is_some_and(is_valid_backing_rdev) =>
+            {
+                if !params.read_only && (meta.mode & 0o222 == 0) {
+                    return Err(Errno::EROFS);
+                }
+            }
             _ => return Err(Errno::EINVAL),
         }
 
@@ -571,13 +619,13 @@ impl DmCryptRegistry {
             params.data_size
         };
 
+        let iv_step = plain64_iv_step(params.sector_size as usize).map_err(|_| Errno::EINVAL)?;
         let sector_count = data_size / sector_sz;
-        if sector_count == 0
-            || params
-                .iv_tweak
-                .checked_add(sector_count - 1)
-                .is_none()
-        {
+        let last_iv_delta = sector_count
+            .checked_sub(1)
+            .and_then(|last| last.checked_mul(iv_step))
+            .ok_or(Errno::EINVAL)?;
+        if params.iv_tweak.checked_add(last_iv_delta).is_none() {
             return Err(Errno::EINVAL);
         }
 
@@ -624,6 +672,7 @@ impl DmCryptRegistry {
                 status: status.clone(),
                 open_count: AtomicUsize::new(0),
                 mount_count: AtomicUsize::new(0),
+                closing: AtomicBool::new(false),
                 io_lock_held: Cell::new(false),
                 io_lock_waiters: WaitQueue::default(),
             });
@@ -631,8 +680,7 @@ impl DmCryptRegistry {
             status
         };
 
-        let node_mgr = self.nodes.lock().ok().and_then(|g| g.clone());
-        if let Some(mgr) = node_mgr
+        if let Some(mgr) = self.upgrade_nodes()
             && let Err(e) = mgr.ensure_dm_node(&params.name, params.read_only, data_size)
         {
             if let Ok(mut state) = self.state.lock() {
@@ -646,9 +694,12 @@ impl DmCryptRegistry {
 
     /// Remove an active `dm-crypt` mapping (root `euid == 0` only).
     ///
-    /// Fails with `EBUSY` if any open descriptor or active mount pins the mapping.
-    /// Otherwise removes `/dev/mapper/<name>`, syncs & closes the pinned backing [`FileRef`],
-    /// and drops the [`DmCryptDevice`] (zeroizing AES-XTS round keys).
+    /// Fails with `EBUSY` if any open descriptor, active mount, or concurrent removal pins the
+    /// mapping. Transitions the mapping to a closing state (blocking new opens/mounts and
+    /// preventing name reuse mid-flush), flushes the backing file via [`DmCryptDevice::sync_all`]
+    /// (reverting to retryable state and propagating any flush error), unlinks
+    /// `/dev/mapper/<name>`, removes the registry entry, and closes the pinned backing
+    /// [`FileRef`] (dropping the [`DmCryptDevice`] and zeroizing AES-XTS round keys).
     pub async fn remove_mapping(&self, cred: &Cred, name: &str) -> Result<()> {
         if cred.identity.id != 0 {
             return Err(Errno::EPERM);
@@ -657,29 +708,49 @@ impl DmCryptRegistry {
             return Err(Errno::EINVAL);
         }
 
-        let removed = {
-            let mut state = self.state.lock().map_err(|_| Errno::EIO)?;
+        let target = {
+            let state = self.state.lock().map_err(|_| Errno::EIO)?;
             let dev = state.devices.get(name).ok_or(Errno::ENOENT)?;
-            if dev.open_count() > 0 || dev.mount_count() > 0 {
+            if dev.closing.load(Ordering::SeqCst)
+                || dev.open_count() > 0
+                || dev.mount_count() > 0
+            {
                 return Err(Errno::EBUSY);
             }
-            state.devices.remove(name).ok_or(Errno::ENOENT)?
+            dev.closing.store(true, Ordering::SeqCst);
+            Arc::clone(dev)
         };
 
-        let node_mgr = self.nodes.lock().ok().and_then(|g| g.clone());
-        if let Some(mgr) = node_mgr {
-            let _ = mgr.remove_dm_node(name);
+        if !target.read_only
+            && let Err(e) = target.sync_all().await
+        {
+            target.closing.store(false, Ordering::SeqCst);
+            return Err(e);
         }
 
-        if !removed.read_only {
-            let _ = removed.sync_all().await;
-        }
-        match Arc::try_unwrap(removed) {
-            Ok(dev) => {
-                let _ = dev.backing.close().await;
+        if let Some(mgr) = self.upgrade_nodes() {
+            match mgr.remove_dm_node(name) {
+                Ok(()) | Err(Errno::ENOENT) => {}
+                Err(e) => {
+                    target.closing.store(false, Ordering::SeqCst);
+                    return Err(e);
+                }
             }
-            Err(arc) => {
-                drop(arc);
+        }
+
+        let removed = {
+            let mut state = self.state.lock().map_err(|_| Errno::EIO)?;
+            state.devices.remove(name)
+        };
+        drop(target);
+        if let Some(removed) = removed {
+            match Arc::try_unwrap(removed) {
+                Ok(dev) => {
+                    dev.backing.close().await?;
+                }
+                Err(arc) => {
+                    drop(arc);
+                }
             }
         }
         Ok(())
@@ -729,6 +800,9 @@ impl DmCryptRegistry {
         }
         let state = self.state.lock().map_err(|_| Errno::EIO)?;
         let dev = state.devices.get(name).cloned().ok_or(Errno::ENOENT)?;
+        if dev.closing.load(Ordering::SeqCst) {
+            return Err(Errno::EBUSY);
+        }
         if dev.read_only && want_writable {
             return Err(Errno::EROFS);
         }
@@ -739,6 +813,9 @@ impl DmCryptRegistry {
     fn open_mapper(&self, name: &str, open: &OpenRef) -> Result<()> {
         let mut state = self.state.lock().map_err(|_| Errno::EIO)?;
         let dev = state.devices.get(name).cloned().ok_or(Errno::ENXIO)?;
+        if dev.closing.load(Ordering::SeqCst) {
+            return Err(Errno::EBUSY);
+        }
         if dev.read_only && open.access.writes() {
             return Err(Errno::EROFS);
         }
@@ -1035,6 +1112,34 @@ impl<D: DeviceBackend> DeviceBackend for DmCryptDeviceBackend<D> {
         }
         self.inner.sync_device(rdev)
     }
+
+    fn device_stat(&self, rdev: &str) -> Option<(u64, bool)> {
+        if is_dm_control_rdev(rdev) {
+            return None;
+        }
+        if let Some(name) = parse_dm_rdev(rdev) {
+            return self
+                .registry
+                .get_device(name)
+                .map(|dev| (dev.data_size(), dev.read_only()));
+        }
+        self.inner.device_stat(rdev)
+    }
+
+    fn acquire_device_mount_guard(
+        &self,
+        rdev: &str,
+        want_writable: bool,
+    ) -> Result<Option<Box<dyn std::any::Any>>> {
+        if is_dm_control_rdev(rdev) {
+            return Ok(None);
+        }
+        if let Some(name) = parse_dm_rdev(rdev) {
+            let (_, guard) = self.registry.acquire_mount(name, want_writable)?;
+            return Ok(Some(Box::new(guard)));
+        }
+        self.inner.acquire_device_mount_guard(rdev, want_writable)
+    }
 }
 
 #[cfg(test)]
@@ -1044,8 +1149,8 @@ mod tests {
     use crate::memfs::MemFs;
     use crate::sysfs::{RegistrySysFsProvider, new_sysfs};
     use crate::{
-        DefaultFilesystemFactory, FsId, FsType, Identity, MountBacking, MountFlags, StartAnchor,
-        Timespec, now_or_never,
+        DefaultFilesystemFactory, Filesystem, FsId, FsType, Identity, MountBacking, MountFlags,
+        StartAnchor, Timespec, now_or_never,
     };
     use os_luks2::kdf::{KdfLimits, KdfParams};
     use os_luks2::{FormatOptions, format_to_writer, open_from_reader};
@@ -1581,6 +1686,457 @@ mod tests {
             vfs.close(2, user_ctl).await.unwrap();
             vfs.close(1, root_dir).await.unwrap();
             vfs.close(1, root_ctl).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn dmcrypt_4k_multi_sector_partial_rmw_and_nonzero_iv_tweak_use_512b_plain64_units() {
+        run(async {
+            let (vfs, dm_reg) = setup_vfs().await;
+            let raw_img = make_luks2_image(2 * 1024 * 1024, 4096, 512, b"4k-iv-pass");
+            let mut cur = Cursor::new(raw_img.clone());
+            let unlocked =
+                open_from_reader(&mut cur, b"4k-iv-pass", &KdfLimits::default()).unwrap();
+            let data_offset = unlocked.info.data_offset;
+            write_all_vfs(&vfs, "/var/v4k_iv.luks", &raw_img).await;
+
+            let ctl_fd = vfs
+                .openat(1, StartAnchor::Root, "/dev/mapper/control", abi::O_RDWR, 0)
+                .await
+                .unwrap();
+            let bfd = vfs
+                .openat(1, StartAnchor::Root, "/var/v4k_iv.luks", abi::O_RDWR, 0)
+                .await
+                .unwrap();
+
+            // Overflow check: 256 sectors of 4096 B -> last IV delta is 255 * 8 = 2040.
+            // iv_tweak = u64::MAX - 2039 overflows and MUST be rejected with EINVAL.
+            let overflow_req = DmCreateRequest {
+                name: "ovf".into(),
+                backing_fd: bfd,
+                backing_path: "/var/v4k_iv.luks".into(),
+                cipher: "aes-xts-plain64".into(),
+                key_bits: 512,
+                kdf: "pbkdf2".into(),
+                sector_size: 4096,
+                data_offset,
+                data_size: 1024 * 1024,
+                iv_tweak: u64::MAX - 2039,
+                read_only: false,
+                uuid: unlocked.info.uuid.clone(),
+                label: "ovf".into(),
+                volume_key_b64: BASE64.encode(unlocked.volume_key.as_bytes()),
+            };
+            assert_eq!(
+                dm_reg
+                    .ioctl_fd(
+                        &vfs,
+                        1,
+                        ctl_fd,
+                        dm_ioctl::DM_DEV_CREATE,
+                        &serde_json::to_vec(&overflow_req).unwrap(),
+                    )
+                    .await
+                    .unwrap_err(),
+                Errno::EINVAL
+            );
+
+            // Activate with nonzero iv_tweak = 11.
+            let iv_tweak = 11u64;
+            let create_req = DmCreateRequest {
+                name: "v4kiv".into(),
+                backing_fd: bfd,
+                backing_path: "/var/v4k_iv.luks".into(),
+                cipher: "aes-xts-plain64".into(),
+                key_bits: 512,
+                kdf: "pbkdf2".into(),
+                sector_size: 4096,
+                data_offset,
+                data_size: 1024 * 1024,
+                iv_tweak,
+                read_only: false,
+                uuid: unlocked.info.uuid.clone(),
+                label: "v4kiv".into(),
+                volume_key_b64: BASE64.encode(unlocked.volume_key.as_bytes()),
+            };
+            dm_reg
+                .ioctl_fd(
+                    &vfs,
+                    1,
+                    ctl_fd,
+                    dm_ioctl::DM_DEV_CREATE,
+                    &serde_json::to_vec(&create_req).unwrap(),
+                )
+                .await
+                .unwrap();
+            vfs.close(1, bfd).await.unwrap();
+
+            // Write 3 full 4 KiB sectors (offsets 0, 4096, 8192).
+            let mut expected_plain: Vec<u8> = (0..3 * 4096)
+                .map(|i| ((i * 41 + 9) & 0xff) as u8)
+                .collect();
+            let dm_fd = vfs
+                .openat(1, StartAnchor::Root, "/dev/mapper/v4kiv", abi::O_RDWR, 0)
+                .await
+                .unwrap();
+            assert_eq!(
+                vfs.pwrite(1, dm_fd, &expected_plain, 0).await.unwrap(),
+                expected_plain.len()
+            );
+
+            // Partial head + middle + tail RMW spanning across sectors 0, 1, 2:
+            // offset 3000..9000 touches tail of sector 0, all of sector 1, head of sector 2!
+            let patch: Vec<u8> = (0..6000).map(|i| ((i * 19 + 0xa5) & 0xff) as u8).collect();
+            assert_eq!(
+                vfs.pwrite(1, dm_fd, &patch, 3000).await.unwrap(),
+                patch.len()
+            );
+            expected_plain[3000..9000].copy_from_slice(&patch);
+
+            // Read back through dm-crypt across unaligned boundaries.
+            let mut read_back = vec![0u8; 3 * 4096];
+            assert_eq!(
+                vfs.pread(1, dm_fd, &mut read_back, 0).await.unwrap(),
+                read_back.len()
+            );
+            assert_eq!(read_back, expected_plain);
+
+            // Verify raw ciphertext on disk matches Linux dm-crypt plain64 512-byte IV units:
+            // sector 0 -> IV = iv_tweak + 0 (11)
+            // sector 1 -> IV = iv_tweak + 8 (19)
+            // sector 2 -> IV = iv_tweak + 16 (27)
+            let raw_ct = read_range_vfs(&vfs, "/var/v4k_iv.luks", data_offset, 3 * 4096).await;
+            let ref_cipher = unlocked.cipher().unwrap();
+            for (sec_idx, iv_unit) in [(0usize, 0u64), (1, 8), (2, 16)] {
+                let mut expected_sec = expected_plain[sec_idx * 4096..(sec_idx + 1) * 4096].to_vec();
+                ref_cipher
+                    .encrypt_sector(iv_unit, iv_tweak, &mut expected_sec)
+                    .unwrap();
+                assert_eq!(
+                    &raw_ct[sec_idx * 4096..(sec_idx + 1) * 4096],
+                    expected_sec.as_slice(),
+                    "backing ciphertext for 4 KiB sector {sec_idx} must use 512-byte plain64 IV {}",
+                    iv_tweak + iv_unit
+                );
+            }
+
+            vfs.close(1, dm_fd).await.unwrap();
+            vfs.close(1, ctl_fd).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn devtmpfs_live_capacity_ensure_dm_node_hardening_vfs_mount_guard_and_no_cycle() {
+        use crate::loopdev::{LoopDeviceBackend, LoopNodeManager, LoopRegistry};
+        use crate::vblk::{VblkDeviceBackend, VblkRegistry, VolumeDevice};
+        use abi::contract::{mount_flags, umount_flags};
+        use abi::volume::{
+            BlkInfoResp, BlkLeaseResp, CowfsForkReq, CowfsForkResp, CowfsInfoResp,
+            CowfsSnapshotReq, CowfsSnapshotResp,
+        };
+
+        struct FakeRawVblk {
+            id: String,
+            size: u64,
+            ro: bool,
+        }
+        impl VolumeDevice for FakeRawVblk {
+            fn volume_id(&self) -> &str {
+                &self.id
+            }
+            fn is_read_only(&self) -> bool {
+                self.ro
+            }
+            fn is_raw_block(&self) -> bool {
+                true
+            }
+            fn blk_info<'a>(&'a self, dev_name: &'a str) -> BoxFuture<'a, BlkInfoResp> {
+                let id = self.id.clone();
+                let size = self.size;
+                let ro = self.ro;
+                let dev = format!("/dev/{dev_name}");
+                Box::pin(async move {
+                    Ok(BlkInfoResp {
+                        device: dev,
+                        volume: id,
+                        size,
+                        sector: 4096,
+                        writer_model: abi::contract::WriterModel::Fenced,
+                        durability: abi::contract::Durability::FencedCommit,
+                        read_only: ro,
+                        formatted: true,
+                    })
+                })
+            }
+            fn blk_lease(&self) -> BoxFuture<'_, BlkLeaseResp> {
+                Box::pin(async { Err(Errno::ENOTTY) })
+            }
+            fn cowfs_info(&self) -> BoxFuture<'_, CowfsInfoResp> {
+                Box::pin(async { Err(Errno::ENOTTY) })
+            }
+            fn cowfs_snapshot<'a>(
+                &'a self,
+                _req: &'a CowfsSnapshotReq,
+            ) -> BoxFuture<'a, CowfsSnapshotResp> {
+                Box::pin(async { Err(Errno::ENOTTY) })
+            }
+            fn cowfs_fork<'a>(&'a self, _req: &'a CowfsForkReq) -> BoxFuture<'a, CowfsForkResp> {
+                Box::pin(async { Err(Errno::ENOTTY) })
+            }
+            fn mkfs(&self, _force: bool) -> BoxFuture<'_, CowfsInfoResp> {
+                Box::pin(async { Err(Errno::ENOTTY) })
+            }
+        }
+
+        run(async {
+            let clock: Rc<dyn Fn() -> (u64, u32)> = Rc::new(|| (1_700_000_000, 0));
+            let root_fs = Rc::new(MemFs::new(
+                FsId("memfs:dm-mnt-test".into()),
+                1,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1_700_000_000, 0)),
+            ));
+            let factory = Rc::new(DefaultFilesystemFactory::new(Rc::clone(&clock)));
+            // Register a stub FsType::Cowfs mounter that accepts `/dev/mapper/<name>` sources.
+            let mounted_sources: Rc<std::cell::RefCell<Vec<String>>> =
+                Rc::new(std::cell::RefCell::new(Vec::new()));
+            let ms_clone = Rc::clone(&mounted_sources);
+            factory.register_system_mounter(FsType::Cowfs, move |_cred, src, _flags, _data| {
+                ms_clone.borrow_mut().push(src.to_string());
+                let fs = Rc::new(MemFs::new(
+                    FsId(format!("cowfs-stub:{src}")),
+                    1,
+                    0,
+                    0,
+                    0o755,
+                    Box::new(|| (1_700_000_000, 0)),
+                ));
+                let root = fs.root();
+                Ok(crate::MountedFs {
+                    backing: Rc::new(MountBacking::new(fs, FsType::Cowfs)),
+                    root,
+                    root_in_fs: "/".into(),
+                })
+            });
+
+            let vfs = Vfs::boot(
+                "dm-mnt-test",
+                Rc::new(MountBacking::new(root_fs, FsType::TmpFs)),
+                "tmpfs",
+                factory,
+            )
+            .await
+            .unwrap();
+            for dir in ["/dev", "/var", "/mnt", "/mnt/crypt"] {
+                vfs.mkdirat(1, StartAnchor::Root, dir, 0o755).await.unwrap();
+            }
+
+            let vblk_reg = Rc::new(VblkRegistry::new());
+            vblk_reg
+                .attach_named(
+                    "vd0",
+                    Rc::new(FakeRawVblk {
+                        id: "raw-vol-0".into(),
+                        size: 8 * 1024 * 1024,
+                        ro: false,
+                    }),
+                )
+                .unwrap();
+            vblk_reg
+                .attach_named(
+                    "vd1",
+                    Rc::new(FakeRawVblk {
+                        id: "raw-vol-ro".into(),
+                        size: 4 * 1024 * 1024,
+                        ro: true,
+                    }),
+                )
+                .unwrap();
+
+            let loop_reg = LoopRegistry::new();
+            let dm_reg = Arc::new(DmCryptRegistry::new());
+            let dev_fs = Rc::new(DevTmpFs::new(
+                FsId("devtmpfs".into()),
+                1,
+                Box::new(|| (1_700_000_000, 0)),
+                DmCryptDeviceBackend::new(
+                    Arc::clone(&dm_reg),
+                    LoopDeviceBackend::new(
+                        loop_reg.clone(),
+                        VblkDeviceBackend::with_registry(DefaultDeviceBackend, Rc::clone(&vblk_reg)),
+                    ),
+                ),
+            ));
+            vblk_reg.register_node(&dev_fs, "vd0", 0o600).unwrap();
+            vblk_reg.register_node(&dev_fs, "vd1", 0o600).unwrap();
+            dev_fs.register_loop_devices().unwrap();
+            loop_reg.attach_devfs(Rc::clone(&dev_fs) as Rc<dyn LoopNodeManager>);
+            dev_fs.register_dm_devices().unwrap();
+            dm_reg.attach_devfs(Rc::clone(&dev_fs) as Rc<dyn DmNodeManager>);
+            let dev_weak = Rc::downgrade(&dev_fs);
+
+            let sys_ns = vfs.system_namespace();
+            let mut root_cred = Cred::root();
+            root_cred.umask = 0;
+            vfs.mount_on_namespace(
+                &sys_ns,
+                &root_cred,
+                Rc::new(MountBacking::new(dev_fs, FsType::DevTmpFs)),
+                None,
+                "devtmpfs",
+                "/dev",
+                MountFlags::default(),
+                0,
+                None,
+            )
+            .await
+            .unwrap();
+
+            // 1. Live capacity & RO patching on `/dev/vd0` (RW, 8 MiB) and `/dev/vd1` (RO, 4 MiB).
+            let vd0_st = vfs
+                .statat(1, StartAnchor::Root, "/dev/vd0", false)
+                .await
+                .unwrap();
+            assert_eq!(vd0_st.size, 8 * 1024 * 1024);
+            assert_ne!(vd0_st.mode & 0o200, 0);
+            let vd1_st = vfs
+                .statat(1, StartAnchor::Root, "/dev/vd1", false)
+                .await
+                .unwrap();
+            assert_eq!(vd1_st.size, 4 * 1024 * 1024);
+            assert_eq!(vd1_st.mode & 0o222, 0);
+
+            // 2. Live capacity & RO patching on `/dev/loop0`.
+            let raw_img = make_luks2_image(2 * 1024 * 1024, 512, 512, b"mnt-pass");
+            write_all_vfs(&vfs, "/var/loop.img", &raw_img).await;
+            let idx = loop_reg.get_free(&root_cred).unwrap() as usize;
+            assert_eq!(idx, 0);
+            let ro_fd = vfs
+                .openat(1, StartAnchor::Root, "/var/loop.img", abi::O_RDONLY, 0)
+                .await
+                .unwrap();
+            loop_reg.set_fd(&vfs, 1, 0, ro_fd).await.unwrap();
+            vfs.close(1, ro_fd).await.unwrap();
+            let loop_st = vfs
+                .statat(1, StartAnchor::Root, "/dev/loop0", false)
+                .await
+                .unwrap();
+            assert_eq!(loop_st.size, 2 * 1024 * 1024);
+            assert_eq!(loop_st.mode & 0o222, 0);
+
+            // 3. Harden `ensure_dm_node`: pre-existing bogus regular file at `/dev/mapper/vault`
+            //    MUST be replaced with the real char device with mode 0400 (RO)!
+            write_all_vfs(&vfs, "/dev/mapper/vault", b"bogus-regular-file").await;
+            let bogus_st = vfs
+                .statat(1, StartAnchor::Root, "/dev/mapper/vault", false)
+                .await
+                .unwrap();
+            assert_eq!(bogus_st.mode & 0o170000, 0o100000); // S_IFREG
+
+            let mut cur = Cursor::new(raw_img);
+            let unlocked =
+                open_from_reader(&mut cur, b"mnt-pass", &KdfLimits::default()).unwrap();
+            let loop_backing = vfs
+                .openat(1, StartAnchor::Root, "/dev/loop0", abi::O_RDONLY, 0)
+                .await
+                .unwrap();
+            let fds = vfs.process_fds(1).unwrap();
+            let backing_ref = fds.borrow().get(loop_backing).unwrap();
+            // RW activation over RO `/dev/loop0` fails EROFS!
+            assert_eq!(
+                dm_reg
+                    .create_mapping_from_unlocked(
+                        &root_cred,
+                        backing_ref.clone(),
+                        "vault".into(),
+                        "/dev/loop0".into(),
+                        UnlockedVolume {
+                            info: unlocked.info.clone(),
+                            volume_key: unlocked.volume_key.clone(),
+                            keyslot_id: unlocked.keyslot_id.clone(),
+                        },
+                        false,
+                    )
+                    .await
+                    .unwrap_err(),
+                Errno::EROFS
+            );
+            // RO activation over `/dev/loop0` succeeds and replaces bogus `/dev/mapper/vault`!
+            dm_reg
+                .create_mapping_from_unlocked(
+                    &root_cred,
+                    backing_ref,
+                    "vault".into(),
+                    "/dev/loop0".into(),
+                    unlocked,
+                    true,
+                )
+                .await
+                .unwrap();
+            vfs.close(1, loop_backing).await.unwrap();
+
+            let dm_st = vfs
+                .statat(1, StartAnchor::Root, "/dev/mapper/vault", false)
+                .await
+                .unwrap();
+            assert_eq!(dm_st.mode & 0o170000, 0o020000); // S_IFCHR
+            assert_eq!(dm_st.mode & 0o777, 0o400);
+            assert_eq!(dm_st.size, 1024 * 1024);
+
+            // 4. `Vfs::mount` on `/dev/mapper/vault`: RW mount of RO mapper fails EROFS;
+            //    RO mount succeeds, holds `DmMountGuard` (blocking DM_DEV_REMOVE with EBUSY even
+            //    after MNT_DETACH while a file pin exists), and releases once unmounted & closed!
+            assert_eq!(
+                vfs.mount(1, "/dev/mapper/vault", "/mnt/crypt", Some("cowfs"), 0, None)
+                    .await
+                    .unwrap_err(),
+                Errno::EROFS
+            );
+            vfs.mount(
+                1,
+                "/dev/mapper/vault",
+                "/mnt/crypt",
+                Some("cowfs"),
+                mount_flags::MS_RDONLY,
+                Some("ro"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(mounted_sources.borrow().as_slice(), &["/dev/mapper/vault"]);
+            assert_eq!(
+                dm_reg.remove_mapping(&root_cred, "vault").await.unwrap_err(),
+                Errno::EBUSY
+            );
+
+            // Pin the mount with an open directory fd, then lazily detach (`MNT_DETACH`).
+            let pin_fd = vfs
+                .openat(1, StartAnchor::Root, "/mnt/crypt", abi::O_RDONLY | abi::O_DIRECTORY, 0)
+                .await
+                .unwrap();
+            vfs.umount2(1, "/mnt/crypt", umount_flags::MNT_DETACH)
+                .await
+                .unwrap();
+            assert_eq!(
+                dm_reg.remove_mapping(&root_cred, "vault").await.unwrap_err(),
+                Errno::EBUSY
+            );
+            vfs.close(1, pin_fd).await.unwrap();
+            // Now mount backing dropped -> DmMountGuard released -> remove_mapping succeeds!
+            dm_reg.remove_mapping(&root_cred, "vault").await.unwrap();
+
+            // 5. Detaching loop0 and unmounting `/dev` releases `DevTmpFs` immediately even while
+            //    `dm_reg`, `loop_reg`, and `vfs` stay alive (proving zero Rc ref cycle!).
+            loop_reg.clr_fd(&root_cred, 0).await.unwrap();
+            drop(fds);
+            drop(sys_ns);
+            vfs.umount2(1, "/dev", 0).await.unwrap();
+            assert!(
+                dev_weak.upgrade().is_none(),
+                "DevTmpFs leaked via strong reference cycle with DmCryptRegistry/LoopRegistry"
+            );
+            drop(vfs);
         });
     }
 }

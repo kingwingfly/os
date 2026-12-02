@@ -482,6 +482,7 @@ pub struct MountBacking {
     sync_count: Cell<u64>,
     cowfs_device: Option<Rc<dyn crate::vblk::VolumeDevice>>,
     on_release: RefCell<Option<Box<dyn FnOnce()>>>,
+    release_guards: RefCell<Vec<Box<dyn std::any::Any>>>,
 }
 
 impl MountBacking {
@@ -497,6 +498,7 @@ impl MountBacking {
             sync_count: Cell::new(0),
             cowfs_device: None,
             on_release: RefCell::new(None),
+            release_guards: RefCell::new(Vec::new()),
         }
     }
 
@@ -528,6 +530,12 @@ impl MountBacking {
         self
     }
 
+    /// Attach an RAII guard (such as [`crate::dmcrypt::DmMountGuard`]) that stays alive until
+    /// every mount entry and pin referencing this [`MountBacking`] is dropped.
+    pub fn add_release_guard(&self, guard: Box<dyn std::any::Any>) {
+        self.release_guards.borrow_mut().push(guard);
+    }
+
     pub fn record_sync(&self) {
         self.sync_count.set(self.sync_count.get().saturating_add(1));
     }
@@ -542,6 +550,7 @@ impl Drop for MountBacking {
         if let Some(cb) = self.on_release.borrow_mut().take() {
             cb();
         }
+        self.release_guards.borrow_mut().clear();
     }
 }
 

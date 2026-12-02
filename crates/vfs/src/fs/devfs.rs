@@ -102,6 +102,22 @@ pub trait DeviceBackend {
     fn sync_device<'a>(&'a self, _rdev: &'a str) -> BoxFuture<'a, ()> {
         Box::pin(async { Err(Errno::EINVAL) })
     }
+
+    /// Optional live block-device capacity and read-only status `(size_bytes, read_only)`
+    /// patched onto `DevTmpFs` metadata for `/dev/mapper/*`, `/dev/loopN`, and `/dev/vdN`.
+    fn device_stat(&self, _rdev: &str) -> Option<(u64, bool)> {
+        None
+    }
+
+    /// Acquire a mount-reference guard for a device node backed by this backend (for example,
+    /// `DmMountGuard` for `/dev/mapper/<name>`).
+    fn acquire_device_mount_guard(
+        &self,
+        _rdev: &str,
+        _want_writable: bool,
+    ) -> Result<Option<Box<dyn std::any::Any>>> {
+        Ok(None)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -190,10 +206,15 @@ impl<D: DeviceBackend> DevTmpFs<D> {
     }
 
     fn patch_metadata(&self, mut meta: Metadata) -> Metadata {
-        if let Some(ref rdev) = meta.rdev
-            && let Some(&size) = self.dm_sizes.borrow().get(rdev)
-        {
-            meta.size = size;
+        if let Some(ref rdev) = meta.rdev {
+            if let Some((size, read_only)) = self.backend.device_stat(rdev) {
+                meta.size = size;
+                if read_only {
+                    meta.mode &= !0o222;
+                }
+            } else if let Some(&size) = self.dm_sizes.borrow().get(rdev) {
+                meta.size = size;
+            }
         }
         meta
     }
@@ -327,7 +348,12 @@ impl<D: DeviceBackend> DevTmpFs<D> {
         root_cred.umask = 0;
         let root = self.inner.root();
         match now_or_never(self.inner.lookup(&root_cred, &root, "mapper")).expect("sync memfs lookup") {
-            Ok(entry) => Ok(entry),
+            Ok(entry) => {
+                if entry.metadata.file_type != FileType::Dir {
+                    return Err(Errno::ENOTDIR);
+                }
+                Ok(entry)
+            }
             Err(Errno::ENOENT) => {
                 now_or_never(self.inner.mkdir(&root_cred, &root, "mapper", 0o755))
                     .expect("sync memfs mkdir")
@@ -360,8 +386,12 @@ impl<D: DeviceBackend> DevTmpFs<D> {
         Ok(())
     }
 
-    /// Ensure `/dev/mapper/<name>` exists (`0600` RW / `0400` RO, rdev `"dm:<name>"`).
-    /// Returns `Ok(true)` if newly created, `Ok(false)` if already present.
+    /// Ensure `/dev/mapper/<name>` exists as a root-owned character device with the exact `rdev`
+    /// (`"dm:<name>"`) and RO/RW mode (`0400` RO / `0600` RW).
+    ///
+    /// If a pre-existing node has the wrong file type or `rdev`, it is replaced. If it is already
+    /// the right device node, its ownership and RO/RW mode are enforced.
+    /// Returns `Ok(true)` if newly created/replaced, `Ok(false)` if updated in place.
     pub fn ensure_dm_node(&self, name: &str, read_only: bool, data_size: u64) -> Result<bool> {
         if !abi::boot::valid_mapper_name(name) {
             return Err(Errno::EINVAL);
@@ -370,14 +400,41 @@ impl<D: DeviceBackend> DevTmpFs<D> {
         root_cred.umask = 0;
         let mapper_dir = self.ensure_mapper_dir()?;
         let rdev = crate::dmcrypt::dm_rdev(name);
-        if now_or_never(self.inner.lookup(&root_cred, &mapper_dir.handle, name))
-            .expect("sync memfs lookup")
-            .is_ok()
-        {
-            self.dm_sizes.borrow_mut().insert(rdev, data_size);
-            return Ok(false);
-        }
         let mode = if read_only { 0o400 } else { 0o600 };
+
+        match now_or_never(self.inner.lookup(&root_cred, &mapper_dir.handle, name))
+            .expect("sync memfs lookup")
+        {
+            Ok(existing) => {
+                if existing.metadata.file_type == FileType::CharDevice
+                    && existing.metadata.rdev.as_deref() == Some(rdev.as_str())
+                {
+                    now_or_never(self.inner.setattr(
+                        &root_cred,
+                        &existing.handle,
+                        &SetAttr {
+                            uid: Some(0),
+                            gid: Some(0),
+                            mode: Some(mode),
+                            ..SetAttr::default()
+                        },
+                    ))
+                    .expect("sync memfs setattr")?;
+                    self.dm_sizes.borrow_mut().insert(rdev, data_size);
+                    return Ok(false);
+                }
+                if existing.metadata.file_type == FileType::Dir {
+                    now_or_never(self.inner.rmdir(&root_cred, &mapper_dir.handle, name))
+                        .expect("sync memfs rmdir")?;
+                } else {
+                    now_or_never(self.inner.unlink(&root_cred, &mapper_dir.handle, name))
+                        .expect("sync memfs unlink")?;
+                }
+            }
+            Err(Errno::ENOENT) => {}
+            Err(e) => return Err(e),
+        }
+
         now_or_never(
             self.inner
                 .mknod(&root_cred, &mapper_dir.handle, name, mode, &rdev),
@@ -897,6 +954,13 @@ impl<D: DeviceBackend> Filesystem for DevTmpFs<D> {
             .and_then(|m| m.rdev)
             .as_deref()
             == Some(abi::overlay::TUN_RDEV)
+    }
+    fn acquire_device_mount_guard(
+        &self,
+        rdev: &str,
+        want_writable: bool,
+    ) -> Result<Option<Box<dyn std::any::Any>>> {
+        self.backend.acquire_device_mount_guard(rdev, want_writable)
     }
 }
 

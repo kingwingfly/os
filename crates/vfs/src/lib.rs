@@ -301,6 +301,16 @@ pub trait Filesystem {
     fn is_nonseekable_open(&self, _open: &OpenRef) -> bool {
         false
     }
+    /// Acquire a mount-reference guard for a block/device-mapper node backed by this filesystem
+    /// (implemented by `DevTmpFs` for `/dev/mapper/<name>` so `DM_DEV_REMOVE` returns `EBUSY`
+    /// while mounted). Defaults to `Ok(None)`.
+    fn acquire_device_mount_guard(
+        &self,
+        _rdev: &str,
+        _want_writable: bool,
+    ) -> Result<Option<Box<dyn std::any::Any>>> {
+        Ok(None)
+    }
     /// pread: read into `buf` from `offset`, and say how much was read (0 at the end).
     /// Offsets above [`FILE_MAX`] and ranges that overflow it are invalid (EINVAL), even at
     /// EOF. An empty buffer still requires a valid offset.

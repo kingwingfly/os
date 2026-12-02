@@ -12,11 +12,12 @@
 use abi::{Creds, Errno, Error};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
-use hmac::{Hmac, KeyInit, Mac};
 use os_core::permissions::Identity;
+use pbkdf2::pbkdf2_hmac;
 use sha2::Sha256;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+use subtle::ConstantTimeEq;
 
 pub const PASSWD_PATH: &str = "/etc/passwd";
 pub const GROUP_PATH: &str = "/etc/group";
@@ -137,42 +138,16 @@ pub fn seed_default_etc(fs: &mut dyn AccountFs) -> Result<()> {
     Ok(())
 }
 
-/// Constant-time byte-slice equality comparison.
+/// Constant-time byte-slice equality comparison backed by `subtle`.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    std::hint::black_box(diff) == 0
+    a.ct_eq(b).into()
 }
 
-/// Pure-Rust RFC 2898 PBKDF2-HMAC-SHA256 key derivation (`out.len() > 0`, `iterations > 0`).
+/// Pure-Rust RFC 2898 PBKDF2-HMAC-SHA256 key derivation backed by `pbkdf2`
+/// (`out.len() > 0`, `iterations > 0`).
 pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32, out: &mut [u8]) {
     assert!(iterations > 0, "PBKDF2 iteration count must be >= 1");
-    let base_mac = Hmac::<Sha256>::new_from_slice(password)
-        .expect("HMAC-SHA256 accepts keys of arbitrary length");
-    for (chunk_idx, chunk) in out.chunks_mut(PBKDF2_DK_LEN).enumerate() {
-        let block_num = (chunk_idx as u32)
-            .checked_add(1)
-            .expect("PBKDF2 output length overflow");
-        let mut mac = base_mac.clone();
-        mac.update(salt);
-        mac.update(&block_num.to_be_bytes());
-        let mut u = mac.finalize().into_bytes();
-        let mut t = u;
-        for _ in 1..iterations {
-            let mut next = base_mac.clone();
-            next.update(&u);
-            u = next.finalize().into_bytes();
-            for (acc, byte) in t.iter_mut().zip(u.iter()) {
-                *acc ^= *byte;
-            }
-        }
-        chunk.copy_from_slice(&t[..chunk.len()]);
-    }
+    pbkdf2_hmac::<Sha256>(password, salt, iterations, out);
 }
 
 /// Hash a password using RFC 2898 PBKDF2-HMAC-SHA256 with `PBKDF2_ITERATIONS` (`100_000`) rounds:

@@ -1299,6 +1299,54 @@ pub fn valid_mapper_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+/// Strictly parse `/etc/crypttab`, returning an error with line number if any non-comment line
+/// has fewer than 2 columns or an invalid mapper name.
+pub fn parse_crypttab_strict(text: &str) -> Result<Vec<CrypttabEntry>, String> {
+    let mut out = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        if cols.len() < 2 {
+            return Err(format!(
+                "crypttab line {line_no}: expected at least 2 columns (<name> <device>)"
+            ));
+        }
+        let name = cols[0].to_string();
+        if !valid_mapper_name(&name) {
+            return Err(format!(
+                "crypttab line {line_no}: invalid mapper name '{name}'"
+            ));
+        }
+        let device = cols[1].to_string();
+        let key_file = cols
+            .get(2)
+            .copied()
+            .filter(|k| !k.is_empty() && *k != "none" && *k != "-")
+            .map(str::to_string);
+        let options = cols
+            .get(3)
+            .map(|o| {
+                o.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push(CrypttabEntry {
+            name,
+            device,
+            key_file,
+            options,
+        });
+    }
+    Ok(out)
+}
+
 pub fn parse_crypttab(text: &str) -> Vec<CrypttabEntry> {
     let mut out = Vec::new();
     for line in text.lines() {

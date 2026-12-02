@@ -433,13 +433,33 @@ pub struct Luks2Metadata {
     pub config: Luks2Config,
 }
 
-/// Keyslot priority (`"ignore"`, `"normal"`, `"prefer"`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// Keyslot priority per Linux LUKS2 On-Disk Format Specification (`0` = ignore, `1` = normal
+/// [default when absent], `2` = prefer).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyslotPriority {
-    Ignore,
-    Normal,
-    Prefer,
+    Ignore = 0,
+    Normal = 1,
+    Prefer = 2,
+}
+
+impl Serialize for KeyslotPriority {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_u8(*self as u8)
+    }
+}
+
+impl<'de> Deserialize<'de> for KeyslotPriority {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = u64::deserialize(d)?;
+        match raw {
+            0 => Ok(Self::Ignore),
+            1 => Ok(Self::Normal),
+            2 => Ok(Self::Prefer),
+            other => Err(serde::de::Error::custom(format!(
+                "invalid LUKS2 keyslot priority {other} (expected 0, 1, or 2)"
+            ))),
+        }
+    }
 }
 
 /// A LUKS2 keyslot entry (`keyslots["<id>"]`).
@@ -584,10 +604,16 @@ pub struct Segment {
     #[serde(with = "string_u64")]
     pub offset: u64,
     pub size: SegmentSize,
-    #[serde(with = "string_u64")]
+    #[serde(default, with = "string_u64")]
     pub iv_tweak: u64,
+    #[serde(default)]
     pub encryption: String,
+    #[serde(default)]
     pub sector_size: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flags: Option<Vec<String>>,
 }
 
 /// Volume key digest descriptor (`digests["<id>"]`).
@@ -674,8 +700,13 @@ pub fn aligned_keyslot_area_size(key_size: usize, stripes: u32) -> Result<u64, L
 }
 
 /// Validate a parsed binary header and JSON metadata together for structural, bounds, and
-/// non-overlap invariants.
-pub fn validate_header_and_metadata(
+/// non-overlap invariants WITHOUT enforcing activation feature support.
+///
+/// Keeping structural validation separate from [`validate_header_support`] ensures dual-header
+/// recovery reconciles primary and secondary `seqid`s FIRST so a valid newer header carrying
+/// unsupported mandatory requirements, `dm-integrity`, or multi-segment layouts is never silently
+/// downgraded to an older header copy.
+pub fn validate_header_structure(
     binary: &BinaryHeader,
     metadata: &Luks2Metadata,
 ) -> Result<(), Luks2Error> {
@@ -687,16 +718,6 @@ pub fn validate_header_and_metadata(
         return Err(Luks2Error::InvalidHeader(format!(
             "config.json_size ({}) != hdr_size - 4096 ({expected_json_size})",
             metadata.config.json_size
-        )));
-    }
-
-    if let Some(reqs) = &metadata.config.requirements
-        && let Some(mandatory) = &reqs.mandatory
-        && !mandatory.is_empty()
-    {
-        return Err(Luks2Error::Unsupported(format!(
-            "unsupported mandatory LUKS2 requirements: {}",
-            mandatory.join(", ")
         )));
     }
 
@@ -726,81 +747,67 @@ pub fn validate_header_and_metadata(
                 "invalid keyslot id '{slot_id}'"
             )));
         }
-        if ks.area.area_type != "raw" {
-            return Err(Luks2Error::Unsupported(format!(
-                "unsupported keyslot {slot_id} area type '{}'",
-                ks.area.area_type
-            )));
-        }
         let area_off = ks.area.offset;
         let area_size = ks.area.size;
-        if area_size == 0 || area_size > MAX_SINGLE_KEYSLOT_AREA_SIZE {
-            return Err(Luks2Error::InvalidHeader(format!(
-                "keyslot {slot_id} area size {area_size} out of allowed range 1..={MAX_SINGLE_KEYSLOT_AREA_SIZE}"
-            )));
+        if ks.area.area_type == "raw" {
+            if area_size == 0 || area_size > MAX_SINGLE_KEYSLOT_AREA_SIZE {
+                return Err(Luks2Error::InvalidHeader(format!(
+                    "keyslot {slot_id} area size {area_size} out of allowed range 1..={MAX_SINGLE_KEYSLOT_AREA_SIZE}"
+                )));
+            }
+            if area_off % (KEYSLOT_SECTOR_SIZE as u64) != 0
+                || area_size % (KEYSLOT_SECTOR_SIZE as u64) != 0
+            {
+                return Err(Luks2Error::InvalidHeader(format!(
+                    "keyslot {slot_id} area offset/size must be 512-byte aligned"
+                )));
+            }
         }
-        if area_off % (KEYSLOT_SECTOR_SIZE as u64) != 0
-            || area_size % (KEYSLOT_SECTOR_SIZE as u64) != 0
-        {
-            return Err(Luks2Error::InvalidHeader(format!(
-                "keyslot {slot_id} area offset/size must be 512-byte aligned"
-            )));
-        }
-        let area_end = area_off
-            .checked_add(area_size)
-            .ok_or_else(|| Luks2Error::Overlap(format!("keyslot {slot_id} area overflow")))?;
-        if area_off < keyslots_start || area_end > keyslots_end {
-            return Err(Luks2Error::Overlap(format!(
-                "keyslot {slot_id} area [{area_off}, {area_end}) outside keyslots region [{keyslots_start}, {keyslots_end})"
-            )));
+        if area_size > 0 {
+            let area_end = area_off
+                .checked_add(area_size)
+                .ok_or_else(|| Luks2Error::Overlap(format!("keyslot {slot_id} area overflow")))?;
+            if area_off < keyslots_start || area_end > keyslots_end {
+                return Err(Luks2Error::Overlap(format!(
+                    "keyslot {slot_id} area [{area_off}, {area_end}) outside keyslots region [{keyslots_start}, {keyslots_end})"
+                )));
+            }
+            intervals.push((area_off, area_end, format!("keyslot {slot_id}")));
         }
 
         if ks.slot_type == "luks2" {
-            if !matches!(ks.key_size, XTS_AES128_KEY_LEN | XTS_AES256_KEY_LEN) {
-                return Err(Luks2Error::Unsupported(format!(
-                    "keyslot {slot_id} unsupported key_size {} (expected 32 or 64)",
-                    ks.key_size
-                )));
-            }
             let af = ks.af.as_ref().ok_or_else(|| {
                 Luks2Error::InvalidHeader(format!("keyslot {slot_id} missing af object"))
             })?;
-            if af.af_type != "luks1" {
-                return Err(Luks2Error::Unsupported(format!(
-                    "keyslot {slot_id} unsupported AF type '{}'",
-                    af.af_type
-                )));
-            }
-            let _ = AfHash::parse(&af.hash)?;
             if af.stripes == 0 || af.stripes > MAX_AF_STRIPES {
                 return Err(Luks2Error::InvalidHeader(format!(
                     "keyslot {slot_id} af.stripes {} out of allowed range 1..={MAX_AF_STRIPES}",
                     af.stripes
                 )));
             }
-            let af_len = af_split_len(ks.key_size, af.stripes)? as u64;
-            let af_padded = round_up_sector(af_len, KEYSLOT_SECTOR_SIZE as u64)?;
-            if af_padded > area_size {
-                return Err(Luks2Error::InvalidHeader(format!(
-                    "keyslot {slot_id} area size {area_size} smaller than required AF payload {af_padded}"
-                )));
-            }
-
-            let area_enc = ks.area.encryption.as_deref().ok_or_else(|| {
-                Luks2Error::InvalidHeader(format!("keyslot {slot_id} missing area.encryption"))
-            })?;
-            if area_enc != CIPHER_AES_XTS_PLAIN64 {
-                return Err(Luks2Error::Unsupported(format!(
-                    "keyslot {slot_id} unsupported area encryption '{area_enc}'"
-                )));
-            }
-            let area_key_size = ks.area.key_size.ok_or_else(|| {
-                Luks2Error::InvalidHeader(format!("keyslot {slot_id} missing area.key_size"))
-            })?;
-            if !matches!(area_key_size, XTS_AES128_KEY_LEN | XTS_AES256_KEY_LEN) {
-                return Err(Luks2Error::Unsupported(format!(
-                    "keyslot {slot_id} unsupported area.key_size {area_key_size}"
-                )));
+            if ks.area.area_type == "raw" {
+                if ks.key_size == 0 {
+                    return Err(Luks2Error::InvalidHeader(format!(
+                        "keyslot {slot_id} key_size must be non-zero"
+                    )));
+                }
+                let af_len = af_split_len(ks.key_size, af.stripes)? as u64;
+                let af_padded = round_up_sector(af_len, KEYSLOT_SECTOR_SIZE as u64)?;
+                if af_padded > area_size {
+                    return Err(Luks2Error::InvalidHeader(format!(
+                        "keyslot {slot_id} area size {area_size} smaller than required AF payload {af_padded}"
+                    )));
+                }
+                if ks.area.encryption.is_none() {
+                    return Err(Luks2Error::InvalidHeader(format!(
+                        "keyslot {slot_id} missing area.encryption"
+                    )));
+                }
+                if ks.area.key_size.is_none() {
+                    return Err(Luks2Error::InvalidHeader(format!(
+                        "keyslot {slot_id} missing area.key_size"
+                    )));
+                }
             }
             if ks.kdf.is_none() {
                 return Err(Luks2Error::InvalidHeader(format!(
@@ -808,8 +815,6 @@ pub fn validate_header_and_metadata(
                 )));
             }
         }
-
-        intervals.push((area_off, area_end, format!("keyslot {slot_id}")));
     }
 
     if metadata.segments.is_empty() {
@@ -822,40 +827,33 @@ pub fn validate_header_and_metadata(
                 "invalid segment id '{seg_id}'"
             )));
         }
-        if seg.segment_type != "crypt" {
-            return Err(Luks2Error::Unsupported(format!(
-                "segment {seg_id} unsupported type '{}'",
-                seg.segment_type
-            )));
-        }
-        if !matches!(seg.sector_size, 512 | 4096) {
-            return Err(Luks2Error::Unsupported(format!(
-                "segment {seg_id} unsupported sector_size {} (expected 512 or 4096)",
-                seg.sector_size
-            )));
-        }
-        if seg.encryption != CIPHER_AES_XTS_PLAIN64 {
-            return Err(Luks2Error::Unsupported(format!(
-                "segment {seg_id} unsupported encryption '{}'",
-                seg.encryption
-            )));
-        }
         if seg.offset < keyslots_end {
             return Err(Luks2Error::Overlap(format!(
                 "segment {seg_id} offset {} overlaps metadata/keyslots end {keyslots_end}",
                 seg.offset
             )));
         }
-        if seg.offset % (seg.sector_size as u64) != 0 {
-            return Err(Luks2Error::InvalidHeader(format!(
-                "segment {seg_id} offset {} is not aligned to sector_size {}",
-                seg.offset, seg.sector_size
-            )));
+        if seg.segment_type == "crypt" {
+            if seg.sector_size == 0 {
+                return Err(Luks2Error::InvalidHeader(format!(
+                    "segment {seg_id} sector_size must be non-zero"
+                )));
+            }
+            if seg.offset % (seg.sector_size as u64) != 0 {
+                return Err(Luks2Error::InvalidHeader(format!(
+                    "segment {seg_id} offset {} is not aligned to sector_size {}",
+                    seg.offset, seg.sector_size
+                )));
+            }
         }
         let seg_end = match seg.size {
             SegmentSize::Dynamic => u64::MAX,
             SegmentSize::Fixed(len) => {
-                if len == 0 || len % (seg.sector_size as u64) != 0 {
+                if len == 0
+                    || (seg.segment_type == "crypt"
+                        && seg.sector_size > 0
+                        && len % (seg.sector_size as u64) != 0)
+                {
                     return Err(Luks2Error::InvalidHeader(format!(
                         "segment {seg_id} size {len} must be non-zero and sector-aligned"
                     )));
@@ -904,6 +902,160 @@ pub fn validate_header_and_metadata(
     }
 
     Ok(())
+}
+
+/// Validate that a single `"luks2"` keyslot uses algorithms supported by `os-luks2`.
+pub fn validate_keyslot_support(slot_id: &str, ks: &Keyslot) -> Result<(), Luks2Error> {
+    if ks.area.area_type != "raw" {
+        return Err(Luks2Error::Unsupported(format!(
+            "unsupported keyslot {slot_id} area type '{}'",
+            ks.area.area_type
+        )));
+    }
+    if !matches!(ks.key_size, XTS_AES128_KEY_LEN | XTS_AES256_KEY_LEN) {
+        return Err(Luks2Error::Unsupported(format!(
+            "keyslot {slot_id} unsupported key_size {} (expected 32 or 64)",
+            ks.key_size
+        )));
+    }
+    let af = ks.af.as_ref().ok_or_else(|| {
+        Luks2Error::InvalidHeader(format!("keyslot {slot_id} missing af object"))
+    })?;
+    if af.af_type != "luks1" {
+        return Err(Luks2Error::Unsupported(format!(
+            "keyslot {slot_id} unsupported AF type '{}'",
+            af.af_type
+        )));
+    }
+    let _ = AfHash::parse(&af.hash)?;
+    let area_enc = ks.area.encryption.as_deref().ok_or_else(|| {
+        Luks2Error::InvalidHeader(format!("keyslot {slot_id} missing area.encryption"))
+    })?;
+    if area_enc != CIPHER_AES_XTS_PLAIN64 {
+        return Err(Luks2Error::Unsupported(format!(
+            "keyslot {slot_id} unsupported area encryption '{area_enc}'"
+        )));
+    }
+    let area_key_size = ks.area.key_size.ok_or_else(|| {
+        Luks2Error::InvalidHeader(format!("keyslot {slot_id} missing area.key_size"))
+    })?;
+    if !matches!(area_key_size, XTS_AES128_KEY_LEN | XTS_AES256_KEY_LEN) {
+        return Err(Luks2Error::Unsupported(format!(
+            "keyslot {slot_id} unsupported area.key_size {area_key_size}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate activation feature support on the reconciled authoritative LUKS2 header.
+///
+/// Fails closed with [`Luks2Error::Unsupported`] on:
+/// - non-empty `config.requirements.mandatory`
+/// - multi-segment layouts (`segments.len() != 1`)
+/// - non-`"crypt"` segments, `dm-integrity` (`segment.integrity.is_some()`), or non-empty semantic
+///   `segment.flags`
+/// - unsupported segment cipher or sector size
+/// - containers where no `"luks2"` keyslot uses supported encryption/AF/area parameters
+pub fn validate_header_support(
+    _binary: &BinaryHeader,
+    metadata: &Luks2Metadata,
+) -> Result<(), Luks2Error> {
+    if let Some(reqs) = &metadata.config.requirements
+        && let Some(mandatory) = &reqs.mandatory
+        && !mandatory.is_empty()
+    {
+        return Err(Luks2Error::Unsupported(format!(
+            "unsupported mandatory LUKS2 requirements: {}",
+            mandatory.join(", ")
+        )));
+    }
+
+    if metadata.segments.len() != 1 {
+        return Err(Luks2Error::Unsupported(format!(
+            "multi-segment LUKS2 containers ({} segments) are not supported",
+            metadata.segments.len()
+        )));
+    }
+
+    let (seg_id, seg) = metadata
+        .segments
+        .iter()
+        .next()
+        .ok_or_else(|| Luks2Error::InvalidHeader("LUKS2 metadata has no segments".into()))?;
+    if seg.segment_type != "crypt" {
+        return Err(Luks2Error::Unsupported(format!(
+            "segment {seg_id} unsupported type '{}'",
+            seg.segment_type
+        )));
+    }
+    if seg.integrity.is_some() {
+        return Err(Luks2Error::Unsupported(format!(
+            "segment {seg_id} uses dm-integrity authenticated encryption which is not supported"
+        )));
+    }
+    if let Some(flags) = &seg.flags
+        && !flags.is_empty()
+    {
+        return Err(Luks2Error::Unsupported(format!(
+            "segment {seg_id} has unsupported semantic flags: {}",
+            flags.join(", ")
+        )));
+    }
+    if !matches!(seg.sector_size, 512 | 4096) {
+        return Err(Luks2Error::Unsupported(format!(
+            "segment {seg_id} unsupported sector_size {} (expected 512 or 4096)",
+            seg.sector_size
+        )));
+    }
+    if seg.encryption != CIPHER_AES_XTS_PLAIN64 {
+        return Err(Luks2Error::Unsupported(format!(
+            "segment {seg_id} unsupported encryption '{}'",
+            seg.encryption
+        )));
+    }
+
+    // Check keyslot support: if `luks2` keyslots exist, at least one must be supported (while
+    // individual unsupported keyslots are skipped during unlock). If there are only non-`luks2`
+    // keyslots, fail closed with `Unsupported`.
+    let mut saw_luks2 = false;
+    let mut supported_luks2 = 0usize;
+    let mut first_ks_unsupported: Option<Luks2Error> = None;
+    for (slot_id, ks) in &metadata.keyslots {
+        if ks.slot_type != "luks2" {
+            continue;
+        }
+        saw_luks2 = true;
+        match validate_keyslot_support(slot_id, ks) {
+            Ok(()) => supported_luks2 += 1,
+            Err(Luks2Error::Unsupported(msg)) => {
+                if first_ks_unsupported.is_none() {
+                    first_ks_unsupported = Some(Luks2Error::Unsupported(msg));
+                }
+            }
+            Err(other) => return Err(other),
+        }
+    }
+    if saw_luks2 && supported_luks2 == 0 {
+        if let Some(err) = first_ks_unsupported {
+            return Err(err);
+        }
+    } else if !saw_luks2 && !metadata.keyslots.is_empty() {
+        return Err(Luks2Error::Unsupported(
+            "LUKS2 container has no supported 'luks2' keyslots".into(),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Validate a parsed binary header and JSON metadata together for both structural invariants and
+/// activation feature support.
+pub fn validate_header_and_metadata(
+    binary: &BinaryHeader,
+    metadata: &Luks2Metadata,
+) -> Result<(), Luks2Error> {
+    validate_header_structure(binary, metadata)?;
+    validate_header_support(binary, metadata)
 }
 
 pub(crate) fn round_up_sector(len: u64, sector_size: u64) -> Result<u64, Luks2Error> {
@@ -977,7 +1129,7 @@ fn read_single_header<R: Read + Seek>(
     let metadata: Luks2Metadata = serde_json::from_str(&raw_json)
         .map_err(|e| Luks2Error::InvalidHeader(format!("invalid LUKS2 JSON metadata: {e}")))?;
 
-    validate_header_and_metadata(&binary, &metadata)?;
+    validate_header_structure(&binary, &metadata)?;
 
     Ok(ParsedHeaderCopy {
         binary,
@@ -986,13 +1138,17 @@ fn read_single_header<R: Read + Seek>(
     })
 }
 
-/// Read, verify, and reconcile primary (`LUKS\xba\xbe`) and secondary (`SKUL\xba\xbe`) LUKS2
-/// headers from a streaming reader.
-pub fn load_headers<R: Read + Seek>(reader: &mut R) -> Result<LoadedHeaders, Luks2Error> {
+/// Read, checksum-verify, and structurally reconcile primary (`LUKS\xba\xbe`) and secondary
+/// (`SKUL\xba\xbe`) LUKS2 headers by UUID and highest `seqid` BEFORE enforcing activation feature
+/// support.
+pub fn load_headers_structural<R: Read + Seek>(
+    reader: &mut R,
+) -> Result<LoadedHeaders, Luks2Error> {
     let primary_res = read_single_header(reader, 0, false);
 
     let secondary_res = match &primary_res {
         Ok(primary) => read_single_header(reader, primary.binary.hdr_size, true),
+        Err(Luks2Error::Io(_)) => return primary_res.map(|_| unreachable!()),
         Err(_) => probe_secondary_header(reader),
     };
 
@@ -1042,20 +1198,37 @@ pub fn load_headers<R: Read + Seek>(reader: &mut R) -> Result<LoadedHeaders, Luk
                 })
             }
         }
+        (Ok(_), Err(Luks2Error::Io(e))) => Err(Luks2Error::Io(e)),
+        (Ok(_), Err(Luks2Error::Unsupported(msg))) => Err(Luks2Error::Unsupported(msg)),
         (Ok(primary), Err(_)) => Ok(LoadedHeaders {
             active: primary,
             primary_valid: true,
             secondary_valid: false,
             recovered_from_secondary: false,
         }),
+        (Err(Luks2Error::Unsupported(msg)), Ok(_)) => Err(Luks2Error::Unsupported(msg)),
         (Err(_), Ok(secondary)) => Ok(LoadedHeaders {
             active: secondary,
             primary_valid: false,
             secondary_valid: true,
             recovered_from_secondary: true,
         }),
-        (Err(primary_err), Err(_)) => Err(primary_err),
+        (Err(primary_err), Err(secondary_err)) => match (primary_err, secondary_err) {
+            (Luks2Error::Io(e), _) | (_, Luks2Error::Io(e)) => Err(Luks2Error::Io(e)),
+            (Luks2Error::Unsupported(msg), _) | (_, Luks2Error::Unsupported(msg)) => {
+                Err(Luks2Error::Unsupported(msg))
+            }
+            (primary_err, _) => Err(primary_err),
+        },
     }
+}
+
+/// Read, verify, reconcile primary (`LUKS\xba\xbe`) and secondary (`SKUL\xba\xbe`) LUKS2 headers
+/// by highest `seqid`, and enforce activation feature support on the winning header.
+pub fn load_headers<R: Read + Seek>(reader: &mut R) -> Result<LoadedHeaders, Luks2Error> {
+    let loaded = load_headers_structural(reader)?;
+    validate_header_support(&loaded.active.binary, &loaded.active.metadata)?;
+    Ok(loaded)
 }
 
 /// Probe all spec-defined LUKS2 secondary header offsets when the primary header is corrupt.
@@ -1100,5 +1273,30 @@ mod tests {
     fn aligned_area_sizes_match_linux_cryptsetup() {
         assert_eq!(aligned_keyslot_area_size(64, 4000).unwrap(), 258_048);
         assert_eq!(aligned_keyslot_area_size(32, 4000).unwrap(), 131_072);
+    }
+
+    #[test]
+    fn keyslot_priority_serializes_as_luks2_spec_integers() {
+        assert_eq!(serde_json::to_string(&KeyslotPriority::Ignore).unwrap(), "0");
+        assert_eq!(serde_json::to_string(&KeyslotPriority::Normal).unwrap(), "1");
+        assert_eq!(serde_json::to_string(&KeyslotPriority::Prefer).unwrap(), "2");
+        assert_eq!(
+            serde_json::from_str::<KeyslotPriority>("0").unwrap(),
+            KeyslotPriority::Ignore
+        );
+        assert_eq!(
+            serde_json::from_str::<KeyslotPriority>("1").unwrap(),
+            KeyslotPriority::Normal
+        );
+        assert_eq!(
+            serde_json::from_str::<KeyslotPriority>("2").unwrap(),
+            KeyslotPriority::Prefer
+        );
+        // Reject strings and out-of-range integers per LUKS2 wire spec.
+        assert!(serde_json::from_str::<KeyslotPriority>("\"prefer\"").is_err());
+        assert!(serde_json::from_str::<KeyslotPriority>("\"normal\"").is_err());
+        assert!(serde_json::from_str::<KeyslotPriority>("\"ignore\"").is_err());
+        assert!(serde_json::from_str::<KeyslotPriority>("3").is_err());
+        assert!(serde_json::from_str::<KeyslotPriority>("-1").is_err());
     }
 }

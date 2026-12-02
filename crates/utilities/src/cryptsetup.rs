@@ -10,7 +10,7 @@
 
 use abi::Errno;
 use abi::boot::{
-    CRYPTTAB_PATH, CryptMappingStatus, DEV_MAPPER_CONTROL, DEV_MAPPER_DIR, parse_crypttab,
+    CRYPTTAB_PATH, CryptMappingStatus, DEV_MAPPER_CONTROL, DEV_MAPPER_DIR, parse_crypttab_strict,
     valid_mapper_name,
 };
 use abi::contract::dm_ioctl::{self, DmCreateRequest, DmRemoveRequest, DmStatusRequest};
@@ -22,12 +22,18 @@ use os_luks2::kdf::{
     KdfLimits, KdfParams,
 };
 use os_luks2::{
-    FormatOptions, Luks2Info, UnlockedVolume, format_to_writer, inspect_from_reader, is_luks2,
-    open_from_reader,
+    FormatOptions, Luks2Error, Luks2Info, UnlockedVolume, format_to_writer, inspect_from_reader,
+    is_luks2, open_from_reader,
 };
 use serde_json::json;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+#[cfg(target_os = "wasi")]
+use std::os::wasi::io::AsRawFd;
 use std::path::Path;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -67,6 +73,7 @@ pub(crate) trait CryptBackend {
     fn uid(&self) -> io::Result<u32>;
     fn dm_create(
         &mut self,
+        backing_file: &fs::File,
         backing_path: &str,
         name: &str,
         unlocked: &UnlockedVolume,
@@ -85,10 +92,21 @@ fn errno_io(errno: Errno, detail: &str) -> io::Error {
         Errno::EEXIST => io::ErrorKind::AlreadyExists,
         _ => io::ErrorKind::Other,
     };
-    io::Error::new(
-        kind,
-        os_posix::OsCallError(abi::Error::because(errno, detail)),
-    )
+    let msg = if detail.is_empty() {
+        errno.text()
+    } else {
+        detail
+    };
+    io::Error::new(kind, os_posix::OsCallError(abi::Error::because(errno, msg)))
+}
+
+fn abi_err_io(err: abi::Error) -> io::Error {
+    let detail = err
+        .detail
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| err.errno.text());
+    errno_io(err.errno, detail)
 }
 
 fn call_one(call: abi::Call) -> io::Result<serde_json::Value> {
@@ -97,14 +115,14 @@ fn call_one(call: abi::Call) -> io::Result<serde_json::Value> {
         .results
         .remove(0)
         .into_result()
-        .map_err(|e| errno_io(e.errno, e.detail.as_deref().unwrap_or("")))
+        .map_err(abi_err_io)
 }
 
-fn open_fd(path: &str, flags: u32) -> io::Result<u32> {
+fn open_fd(path: &str, flags: u32, mode: u16) -> io::Result<u32> {
     let val = call_one(abi::Call::Open {
         path: path.to_string(),
         flags,
-        mode: 0,
+        mode,
         size: None,
         sha256: None,
         version: None,
@@ -119,6 +137,14 @@ fn close_fd(fd: u32) {
     let _ = os_posix::batch(&[abi::Call::Close { fd: fd.into() }]);
 }
 
+struct AbiFdGuard(u32);
+
+impl Drop for AbiFdGuard {
+    fn drop(&mut self) {
+        close_fd(self.0);
+    }
+}
+
 struct OsCryptBackend;
 
 impl CryptBackend for OsCryptBackend {
@@ -131,33 +157,36 @@ impl CryptBackend for OsCryptBackend {
 
     fn dm_create(
         &mut self,
+        backing_file: &fs::File,
         backing_path: &str,
         name: &str,
         unlocked: &UnlockedVolume,
         data_size: u64,
         read_only: bool,
     ) -> io::Result<CryptMappingStatus> {
-        let backing_flags = if read_only {
-            abi::O_RDONLY
-        } else {
-            abi::O_RDWR
+        let key_bits = u16::try_from(unlocked.info.key_bits)
+            .map_err(|_| errno_io(Errno::EINVAL, "invalid key_bits"))?;
+
+        #[cfg(any(unix, target_os = "wasi"))]
+        let backing_fd = u32::try_from(backing_file.as_raw_fd())
+            .map_err(|_| errno_io(Errno::EBADF, "invalid backing file descriptor"))?;
+        #[cfg(not(any(unix, target_os = "wasi")))]
+        let backing_fd: u32 = {
+            let _ = backing_file;
+            return Err(errno_io(
+                Errno::ENOSYS,
+                "raw backing file descriptors are unsupported on this target",
+            ));
         };
-        let backing_fd = open_fd(backing_path, backing_flags)?;
-        let ctl_fd = match open_fd(DEV_MAPPER_CONTROL, abi::O_RDWR) {
-            Ok(fd) => fd,
-            Err(e) => {
-                close_fd(backing_fd);
-                return Err(e);
-            }
-        };
+
+        let ctl_fd = AbiFdGuard(open_fd(DEV_MAPPER_CONTROL, abi::O_RDWR, 0)?);
 
         let mut req = DmCreateRequest {
             name: name.to_string(),
             backing_fd,
             backing_path: backing_path.to_string(),
             cipher: unlocked.info.cipher.clone(),
-            key_bits: u16::try_from(unlocked.info.key_bits)
-                .map_err(|_| errno_io(Errno::EINVAL, "invalid key_bits"))?,
+            key_bits,
             kdf: unlocked.info.kdf.clone(),
             volume_key_b64: BASE64.encode(unlocked.volume_key.as_bytes()),
             sector_size: unlocked.info.sector_size,
@@ -170,17 +199,10 @@ impl CryptBackend for OsCryptBackend {
         };
         let arg_res = serde_json::to_value(&req);
         req.volume_key_b64.zeroize();
-        let arg = match arg_res {
-            Ok(v) => v,
-            Err(e) => {
-                close_fd(ctl_fd);
-                close_fd(backing_fd);
-                return Err(errno_io(Errno::EINVAL, &e.to_string()));
-            }
-        };
+        let arg = arg_res.map_err(|e| errno_io(Errno::EINVAL, &e.to_string()))?;
 
         let mut call = abi::Call::Ioctl {
-            fd: ctl_fd.into(),
+            fd: ctl_fd.0.into(),
             request: dm_ioctl::DM_DEV_CREATE,
             arg,
         };
@@ -189,7 +211,7 @@ impl CryptBackend for OsCryptBackend {
                 .results
                 .remove(0)
                 .into_result()
-                .map_err(|e| errno_io(e.errno, e.detail.as_deref().unwrap_or("")))
+                .map_err(abi_err_io)
         });
         if let abi::Call::Ioctl { ref mut arg, .. } = call
             && let Some(obj) = arg.as_object_mut()
@@ -197,40 +219,39 @@ impl CryptBackend for OsCryptBackend {
         {
             s.zeroize();
         }
-        close_fd(ctl_fd);
-        close_fd(backing_fd);
+        drop(ctl_fd);
 
         let val = res?;
         serde_json::from_value(val).map_err(|e| errno_io(Errno::EIO, &e.to_string()))
     }
 
     fn dm_remove(&mut self, name: &str) -> io::Result<()> {
-        let ctl_fd = open_fd(DEV_MAPPER_CONTROL, abi::O_RDWR)?;
+        let ctl_fd = AbiFdGuard(open_fd(DEV_MAPPER_CONTROL, abi::O_RDWR, 0)?);
         let req = DmRemoveRequest {
             name: name.to_string(),
         };
         let arg = serde_json::to_value(&req).map_err(|e| errno_io(Errno::EINVAL, &e.to_string()))?;
         let res = call_one(abi::Call::Ioctl {
-            fd: ctl_fd.into(),
+            fd: ctl_fd.0.into(),
             request: dm_ioctl::DM_DEV_REMOVE,
             arg,
         });
-        close_fd(ctl_fd);
+        drop(ctl_fd);
         res.map(|_| ())
     }
 
     fn dm_status(&self, name: &str) -> io::Result<Option<CryptMappingStatus>> {
-        let ctl_fd = open_fd(DEV_MAPPER_CONTROL, abi::O_RDONLY)?;
+        let ctl_fd = AbiFdGuard(open_fd(DEV_MAPPER_CONTROL, abi::O_RDONLY, 0)?);
         let req = DmStatusRequest {
             name: name.to_string(),
         };
         let arg = serde_json::to_value(&req).map_err(|e| errno_io(Errno::EINVAL, &e.to_string()))?;
         let res = call_one(abi::Call::Ioctl {
-            fd: ctl_fd.into(),
+            fd: ctl_fd.0.into(),
             request: dm_ioctl::DM_DEV_STATUS,
             arg,
         });
-        close_fd(ctl_fd);
+        drop(ctl_fd);
         match res {
             Ok(val) => {
                 let st =
@@ -243,13 +264,39 @@ impl CryptBackend for OsCryptBackend {
     }
 }
 
-fn chmod_best_effort(path: &Path, mode: u32) {
-    if os_posix::chmod(path, mode).is_err() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
-        }
+/// Atomically create a new backing image file (`O_CREAT | O_EXCL`) with mode `0600` at creation
+/// time so the file is never world-readable even briefly.
+fn create_new_private_image(path: &Path) -> io::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+    }
+    #[cfg(target_os = "wasi")]
+    {
+        // Restrict creation umask to `0177` around `O_CREAT | O_EXCL` so WASI `path_open`
+        // atomically creates the image with mode `0600` (`0666 & !0177`) and returns a real
+        // WASI `fs::File` descriptor in BOTH browser WASI and `os-native` WASI.
+        let prev = os_posix::umask(0o177);
+        let res = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path);
+        os_posix::umask(prev);
+        res
+    }
+    #[cfg(not(any(unix, target_os = "wasi")))]
+    {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)
     }
 }
 
@@ -356,7 +403,12 @@ fn open_single_device(
     if !valid_mapper_name(name) {
         return Err((format!("cryptsetup: invalid mapper name '{name}'"), 1));
     }
-    let mut file = fs::File::open(device)
+    // Open backing device ONCE with the final requested access mode (O_RDONLY vs O_RDWR) and
+    // verify the LUKS2 header + activate dm-crypt on that exact pinned descriptor (zero TOCTOU).
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(!readonly)
+        .open(device)
         .map_err(|e| (format!("cryptsetup: cannot open {device}: {e}"), 1))?;
     let backing_size = file
         .metadata()
@@ -365,10 +417,9 @@ fn open_single_device(
     let unlocked = open_from_reader(&mut file, secret, &KdfLimits::default())
         .map_err(|e| (format!("cryptsetup: {e}"), 1))?;
     let data_size = compute_data_size(&unlocked, backing_size).map_err(|e| (e, 1))?;
-    drop(file);
 
     backend
-        .dm_create(device, name, &unlocked, data_size, readonly)
+        .dm_create(&file, device, name, &unlocked, data_size, readonly)
         .map_err(|e| {
             let msg = match os_posix::errno_of(&e) {
                 Some(Errno::EEXIST) => format!("cryptsetup: device '{name}' already exists"),
@@ -392,6 +443,17 @@ fn format_luks_dump_text(info: &Luks2Info) -> String {
     } else {
         info.subsystem.as_str()
     };
+    let flags_str = match info.metadata.config.flags.as_deref() {
+        Some(flags) if !flags.is_empty() => flags.join(" "),
+        _ => "(no flags)".to_string(),
+    };
+    let (seg_id, seg_type) = info
+        .metadata
+        .segments
+        .iter()
+        .next()
+        .map(|(id, seg)| (id.as_str(), seg.segment_type.as_str()))
+        .unwrap_or(("0", "crypt"));
     let seg_len = match info.data_size {
         Some(n) => format!("{n} [bytes]"),
         None => "(whole device)".to_string(),
@@ -406,10 +468,10 @@ fn format_luks_dump_text(info: &Luks2Info) -> String {
     out.push_str(&format!("UUID:          \t{}\n", info.uuid));
     out.push_str(&format!("Label:         \t{label}\n"));
     out.push_str(&format!("Subsystem:     \t{subsystem}\n"));
-    out.push_str("Flags:         \t(no flags)\n");
+    out.push_str(&format!("Flags:         \t{flags_str}\n"));
     out.push('\n');
     out.push_str("Data segments:\n");
-    out.push_str("  0: crypt\n");
+    out.push_str(&format!("  {seg_id}: {seg_type}\n"));
     out.push_str(&format!("\toffset: {} [bytes]\n", info.data_offset));
     out.push_str(&format!("\tlength: {seg_len}\n"));
     out.push_str(&format!("\tcipher: {}\n", info.cipher));
@@ -694,7 +756,6 @@ pub(crate) fn run_with_backend(
     let Some(cmd) = parsed.pos.first().map(String::as_str) else {
         return (USAGE.to_string(), Vec::new(), 0);
     };
-    let _batch_mode = parsed.batch_mode;
 
     match cmd {
         "luksFormat" | "format" => {
@@ -717,60 +778,127 @@ pub(crate) fn run_with_backend(
                 Ok(k) => k,
                 Err(e) => return (String::new(), vec![e], 2),
             };
-            let dev_path = Path::new(device);
-            let existed = dev_path.exists();
-            if !existed && parsed.size.is_none() {
+
+            // Validate `--size > 0` and ALL `FormatOptions` BEFORE creating, opening, or resizing
+            // any file so rejected invocations NEVER truncate or destroy existing data!
+            if parsed.size == Some(0) {
                 return (
                     String::new(),
                     vec![format!(
-                        "cryptsetup: {device} does not exist (pass --size SIZE or pre-allocate a backing image)"
+                        "cryptsetup: --size for {device} must be greater than 0"
                     )],
                     1,
                 );
             }
-            if !existed
-                && let Some(parent) = dev_path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                if let Err(e) = fs::create_dir_all(parent) {
-                    return (
-                        String::new(),
-                        vec![format!("cryptsetup: mkdir {}: {e}", parent.display())],
-                        1,
-                    );
-                }
+            let mut opts = FormatOptions {
+                label: parsed.label.clone().unwrap_or_default(),
+                subsystem: parsed.subsystem.clone().unwrap_or_default(),
+                uuid: parsed.uuid.clone(),
+                cipher: parsed
+                    .cipher
+                    .clone()
+                    .unwrap_or_else(|| CIPHER_AES_XTS_PLAIN64.to_string()),
+                key_bits: parsed.key_size.unwrap_or(512),
+                sector_size: parsed.sector_size.unwrap_or(512),
+                kdf,
+                keyslots_size: parsed.keyslots_size,
+                device_size: parsed.size,
+                ..Default::default()
+            };
+            if let Err(e) = opts.validate() {
+                return (String::new(), vec![format!("cryptsetup: {e}")], 1);
             }
 
-            let mut file = match OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(parsed.size.is_some())
-                .open(dev_path)
-            {
-                Ok(f) => f,
-                Err(e) => {
-                    return (
-                        String::new(),
-                        vec![format!("cryptsetup: open {device}: {e}")],
-                        1,
-                    );
+            let dev_path = Path::new(device);
+            let (mut file, created_new) = match parsed.size {
+                Some(_) => {
+                    let create_res = match create_new_private_image(dev_path) {
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            if let Some(parent) = dev_path.parent()
+                                && !parent.as_os_str().is_empty()
+                            {
+                                if let Err(mk_err) = fs::create_dir_all(parent) {
+                                    return (
+                                        String::new(),
+                                        vec![format!(
+                                            "cryptsetup: mkdir {}: {mk_err}",
+                                            parent.display()
+                                        )],
+                                        1,
+                                    );
+                                }
+                            }
+                            create_new_private_image(dev_path)
+                        }
+                        other => other,
+                    };
+                    match create_res {
+                        Ok(f) => (f, true),
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                            if !parsed.batch_mode {
+                                return (
+                                    String::new(),
+                                    vec![format!(
+                                        "cryptsetup: refusing to overwrite existing file {device} without --batch-mode (-q)"
+                                    )],
+                                    1,
+                                );
+                            }
+                            match OpenOptions::new().read(true).write(true).open(dev_path) {
+                                Ok(f) => (f, false),
+                                Err(open_err) => {
+                                    return (
+                                        String::new(),
+                                        vec![format!("cryptsetup: open {device}: {open_err}")],
+                                        1,
+                                    );
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            return (
+                                String::new(),
+                                vec![format!("cryptsetup: create {device}: {e}")],
+                                1,
+                            );
+                        }
+                    }
+                }
+                None => {
+                    let opened = match OpenOptions::new().read(true).write(true).open(dev_path) {
+                        Ok(f) => f,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            return (
+                                String::new(),
+                                vec![format!(
+                                    "cryptsetup: {device} does not exist (pass --size SIZE or pre-allocate a backing image)"
+                                )],
+                                1,
+                            );
+                        }
+                        Err(e) => {
+                            return (
+                                String::new(),
+                                vec![format!("cryptsetup: open {device}: {e}")],
+                                1,
+                            );
+                        }
+                    };
+                    if !parsed.batch_mode {
+                        return (
+                            String::new(),
+                            vec![format!(
+                                "cryptsetup: refusing to overwrite existing file {device} without --batch-mode (-q)"
+                            )],
+                            1,
+                        );
+                    }
+                    (opened, false)
                 }
             };
 
             let target_size = match parsed.size {
-                Some(sz) => {
-                    if let Err(e) = file.set_len(sz) {
-                        if !existed {
-                            let _ = fs::remove_file(dev_path);
-                        }
-                        return (
-                            String::new(),
-                            vec![format!("cryptsetup: resize {device} to {sz} bytes: {e}")],
-                            1,
-                        );
-                    }
-                    sz
-                }
+                Some(sz) => sz,
                 None => match file.metadata() {
                     Ok(meta) => meta.len(),
                     Err(e) => {
@@ -784,6 +912,10 @@ pub(crate) fn run_with_backend(
             };
 
             if target_size == 0 {
+                drop(file);
+                if created_new {
+                    let _ = fs::remove_file(dev_path);
+                }
                 return (
                     String::new(),
                     vec![format!(
@@ -793,37 +925,51 @@ pub(crate) fn run_with_backend(
                 );
             }
 
-            let opts = FormatOptions {
-                label: parsed.label.clone().unwrap_or_default(),
-                subsystem: parsed.subsystem.clone().unwrap_or_default(),
-                uuid: parsed.uuid.clone(),
-                cipher: parsed
-                    .cipher
-                    .clone()
-                    .unwrap_or_else(|| CIPHER_AES_XTS_PLAIN64.to_string()),
-                key_bits: parsed.key_size.unwrap_or(512),
-                sector_size: parsed.sector_size.unwrap_or(512),
-                kdf,
-                keyslots_size: parsed.keyslots_size,
-                device_size: Some(target_size),
-                ..Default::default()
-            };
+            opts.device_size = Some(target_size);
+            if let Err(e) = opts.validate() {
+                drop(file);
+                if created_new {
+                    let _ = fs::remove_file(dev_path);
+                }
+                return (String::new(), vec![format!("cryptsetup: {e}")], 1);
+            }
+
+            if let Some(sz) = parsed.size
+                && let Err(e) = file.set_len(sz)
+            {
+                drop(file);
+                if created_new {
+                    let _ = fs::remove_file(dev_path);
+                }
+                return (
+                    String::new(),
+                    vec![format!("cryptsetup: resize {device} to {sz} bytes: {e}")],
+                    1,
+                );
+            }
 
             let unlocked = match format_to_writer(&mut file, &secret, &opts) {
                 Ok(u) => u,
                 Err(e) => {
                     drop(file);
-                    if !existed {
+                    if created_new {
                         let _ = fs::remove_file(dev_path);
                     }
                     return (String::new(), vec![format!("cryptsetup: {e}")], 1);
                 }
             };
-            let _ = file.sync_all();
-            drop(file);
-            if !existed {
-                chmod_best_effort(dev_path, 0o600);
+            if let Err(e) = file.sync_all() {
+                drop(file);
+                if created_new {
+                    let _ = fs::remove_file(dev_path);
+                }
+                return (
+                    String::new(),
+                    vec![format!("cryptsetup: sync {device}: {e}")],
+                    1,
+                );
             }
+            drop(file);
             (
                 format!(
                     "Formatted LUKS2 container {device} (UUID={}, cipher={}, key-size={}, sector-size={})\n",
@@ -1027,9 +1173,24 @@ pub(crate) fn run_with_backend(
             match fs::File::open(device) {
                 Ok(mut f) => match is_luks2(&mut f) {
                     Ok(true) => (String::new(), Vec::new(), 0),
-                    _ => (String::new(), Vec::new(), 1),
+                    Ok(false) => (String::new(), Vec::new(), 1),
+                    Err(Luks2Error::Unsupported(msg)) => (
+                        String::new(),
+                        vec![format!("cryptsetup: {device}: unsupported LUKS2 feature: {msg}")],
+                        1,
+                    ),
+                    Err(e) => (
+                        String::new(),
+                        vec![format!("cryptsetup: {device}: {e}")],
+                        1,
+                    ),
                 },
-                Err(_) => (String::new(), Vec::new(), 1),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (String::new(), Vec::new(), 1),
+                Err(e) => (
+                    String::new(),
+                    vec![format!("cryptsetup: cannot open {device}: {e}")],
+                    1,
+                ),
             }
         }
 
@@ -1051,10 +1212,20 @@ pub(crate) fn run_with_backend(
                     );
                 }
             };
+            let entries = match parse_crypttab_strict(&text) {
+                Ok(e) => e,
+                Err(e) => {
+                    return (
+                        String::new(),
+                        vec![format!("cryptsetup: {crypttab_path}: {e}")],
+                        1,
+                    );
+                }
+            };
             let mut out = String::new();
             let mut errs = Vec::new();
             let mut code = 0;
-            for entry in parse_crypttab(&text) {
+            for entry in entries {
                 let opts = entry.parsed_options();
                 if opts.noauto {
                     continue;
@@ -1078,7 +1249,7 @@ pub(crate) fn run_with_backend(
                             &entry.device,
                             &entry.name,
                             &sec,
-                            opts.readonly,
+                            opts.readonly || parsed.readonly,
                         )
                     }) {
                     Ok(st) => out.push_str(&format!("Unlocked {}\n", st.device_path)),
@@ -1149,12 +1320,15 @@ mod tests {
 
         fn dm_create(
             &mut self,
+            backing_file: &fs::File,
             backing_path: &str,
             name: &str,
             unlocked: &UnlockedVolume,
             data_size: u64,
             read_only: bool,
         ) -> io::Result<CryptMappingStatus> {
+            // Verify caller passed a live open backing descriptor (no drop/reopen TOCTOU).
+            let _ = backing_file.metadata()?;
             if self.uid != 0 {
                 return Err(errno_io(Errno::EPERM, "root required"));
             }
@@ -1498,6 +1672,164 @@ okvol {dev_str} {key_str} luks,readonly
         assert!(out.contains("okvol"));
         assert!(!backend.active.contains_key("skip_noauto"));
         assert!(backend.active["okvol"].read_only);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn luksformat_validates_before_touching_existing_file_enforces_batch_mode_and_nonempty_errnos() {
+        let base = std::env::temp_dir().join(format!(
+            "os-cryptsetup-luks2-hardening-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let existing = base.join("precious.img");
+        let original = b"DO_NOT_DESTROY_THIS_EXISTING_FILE_DATA".to_vec();
+        fs::write(&existing, &original).unwrap();
+        let existing_str = existing.to_string_lossy().into_owned();
+
+        let keyfile = base.join("k.key");
+        fs::write(&keyfile, b"hardening-key").unwrap();
+        let key_str = keyfile.to_string_lossy().into_owned();
+        let mut backend = MockCryptBackend::new(0);
+
+        // 1. `--size 0` must fail BEFORE truncating or touching existing file.
+        let (_, errs, code) = run_with_backend(
+            &s(&[
+                "luksFormat",
+                &existing_str,
+                "--size",
+                "0",
+                "--key-file",
+                &key_str,
+                "--batch-mode",
+            ]),
+            &mut backend,
+        );
+        assert_eq!(code, 1);
+        assert!(errs[0].contains("greater than 0"), "errs={errs:?}");
+        assert_eq!(fs::read(&existing).unwrap(), original);
+
+        // 2. Invalid cipher or too-small `--size` must fail BEFORE resizing existing file.
+        let (_, errs, code) = run_with_backend(
+            &s(&[
+                "luksFormat",
+                &existing_str,
+                "--size",
+                "2M",
+                "--cipher",
+                "aes-cbc-essiv:sha256",
+                "--key-file",
+                &key_str,
+                "--batch-mode",
+            ]),
+            &mut backend,
+        );
+        assert_eq!(code, 1);
+        assert!(!errs.is_empty());
+        assert_eq!(fs::read(&existing).unwrap(), original);
+
+        let (_, errs, code) = run_with_backend(
+            &s(&[
+                "luksFormat",
+                &existing_str,
+                "--size",
+                "64K",
+                "--key-file",
+                &key_str,
+                "--pbkdf",
+                "pbkdf2",
+                "--pbkdf-force-iterations",
+                "1000",
+                "--batch-mode",
+            ]),
+            &mut backend,
+        );
+        assert_eq!(code, 1);
+        assert!(!errs.is_empty());
+        assert_eq!(fs::read(&existing).unwrap(), original);
+
+        // 3. Overwriting an existing file without `--batch-mode`/`-q` is refused.
+        let (_, errs, code) = run_with_backend(
+            &s(&[
+                "luksFormat",
+                &existing_str,
+                "--size",
+                "2M",
+                "--key-file",
+                &key_str,
+                "--pbkdf",
+                "pbkdf2",
+                "--pbkdf-force-iterations",
+                "1000",
+            ]),
+            &mut backend,
+        );
+        assert_eq!(code, 1);
+        assert!(errs[0].contains("--batch-mode"), "errs={errs:?}");
+        assert_eq!(fs::read(&existing).unwrap(), original);
+
+        // 4. With `-q` (`--batch-mode`), formatting an existing file succeeds.
+        let (_, errs, code) = run_with_backend(
+            &s(&[
+                "luksFormat",
+                &existing_str,
+                "--size",
+                "2M",
+                "--key-file",
+                &key_str,
+                "--pbkdf",
+                "pbkdf2",
+                "--pbkdf-force-iterations",
+                "1000",
+                "-q",
+            ]),
+            &mut backend,
+        );
+        assert_eq!(code, 0, "errs={errs:?}");
+        assert_eq!(fs::metadata(&existing).unwrap().len(), 2 * 1024 * 1024);
+
+        // 5. Creating a brand-new image uses mode 0600 on Unix.
+        let fresh = base.join("fresh.img");
+        let fresh_str = fresh.to_string_lossy().into_owned();
+        let (_, errs, code) = run_with_backend(
+            &s(&[
+                "luksFormat",
+                &fresh_str,
+                "--size",
+                "2M",
+                "--key-file",
+                &key_str,
+                "--pbkdf",
+                "pbkdf2",
+                "--pbkdf-force-iterations",
+                "1000",
+            ]),
+            &mut backend,
+        );
+        assert_eq!(code, 0, "errs={errs:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        // 6. `abi_err_io` and `errno_io` NEVER produce empty error strings when detail is None/"".
+        let e1 = abi_err_io(abi::Error::new(Errno::EBADF));
+        assert_eq!(e1.to_string(), "Bad file descriptor");
+        let e2 = errno_io(Errno::EINVAL, "");
+        assert_eq!(e2.to_string(), "Invalid argument");
+
+        // 7. `unlock-all` rejects malformed crypttab lines instead of silently skipping them.
+        let bad_ct = base.join("crypttab.bad");
+        fs::write(&bad_ct, "malformed_single_col\n").unwrap();
+        let bad_ct_str = bad_ct.to_string_lossy().into_owned();
+        let (_, errs, code) =
+            run_with_backend(&s(&["unlock-all", "--crypttab", &bad_ct_str]), &mut backend);
+        assert_eq!(code, 1);
+        assert!(errs[0].contains("line 1"), "errs={errs:?}");
 
         let _ = fs::remove_dir_all(&base);
     }

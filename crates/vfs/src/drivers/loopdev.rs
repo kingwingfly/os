@@ -18,7 +18,7 @@ use abi::contract::loop_ioctl;
 use abi::volume::LoopStatus64;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 /// `rdev` string for `/dev/loop-control`.
 pub const LOOP_CONTROL_RDEV: &str = "loop:control";
@@ -170,7 +170,7 @@ impl<B: DeviceBackend> LoopNodeManager for crate::devfs::DevTmpFs<B> {
 #[derive(Clone)]
 pub struct LoopRegistry {
     slots: Rc<RefCell<Vec<LoopSlot>>>,
-    nodes: Rc<RefCell<Option<Rc<dyn LoopNodeManager>>>>,
+    nodes: Rc<RefCell<Option<Weak<dyn LoopNodeManager>>>>,
 }
 
 impl Default for LoopRegistry {
@@ -188,14 +188,19 @@ impl LoopRegistry {
         }
     }
 
-    /// Attach a `DevTmpFs` node manager so `LOOP_CTL_GET_FREE`, `LOOP_CTL_ADD`, `LOOP_CTL_REMOVE`,
-    /// and `LOOP_SET_FD` dynamically manage `/dev/loopN` nodes.
+    /// Attach a `DevTmpFs` node manager (stored weakly to avoid reference cycles) so
+    /// `LOOP_CTL_GET_FREE`, `LOOP_CTL_ADD`, `LOOP_CTL_REMOVE`, and `LOOP_SET_FD` dynamically
+    /// manage `/dev/loopN` nodes.
     pub fn attach_devfs(&self, mgr: Rc<dyn LoopNodeManager>) {
-        *self.nodes.borrow_mut() = Some(mgr);
+        *self.nodes.borrow_mut() = Some(Rc::downgrade(&mgr));
+    }
+
+    fn upgrade_nodes(&self) -> Option<Rc<dyn LoopNodeManager>> {
+        self.nodes.borrow().as_ref().and_then(Weak::upgrade)
     }
 
     fn ensure_node(&self, idx: usize) -> Result<bool> {
-        if let Some(mgr) = self.nodes.borrow().as_ref() {
+        if let Some(mgr) = self.upgrade_nodes() {
             mgr.ensure_loop_node(idx)
         } else {
             Ok(false)
@@ -261,7 +266,7 @@ impl LoopRegistry {
                 return Err(Errno::EBUSY);
             }
         }
-        if let Some(mgr) = self.nodes.borrow().as_ref() {
+        if let Some(mgr) = self.upgrade_nodes() {
             mgr.remove_loop_node(index)?;
         }
         Ok(())
@@ -800,6 +805,30 @@ impl<D: DeviceBackend> DeviceBackend for LoopDeviceBackend<D> {
             return Box::pin(async { Err(Errno::EINVAL) });
         }
         self.inner.sync_device(rdev)
+    }
+
+    fn device_stat(&self, rdev: &str) -> Option<(u64, bool)> {
+        if is_loop_control_rdev(rdev) {
+            return None;
+        }
+        if let Some(idx) = parse_loop_rdev(rdev) {
+            return match self.registry.get_status64(idx) {
+                Ok(st) => Some((st.sizelimit, st.read_only)),
+                Err(_) => Some((0, false)),
+            };
+        }
+        self.inner.device_stat(rdev)
+    }
+
+    fn acquire_device_mount_guard(
+        &self,
+        rdev: &str,
+        want_writable: bool,
+    ) -> Result<Option<Box<dyn std::any::Any>>> {
+        if is_loop_control_rdev(rdev) || parse_loop_rdev(rdev).is_some() {
+            return Ok(None);
+        }
+        self.inner.acquire_device_mount_guard(rdev, want_writable)
     }
 }
 

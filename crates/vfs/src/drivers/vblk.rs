@@ -95,6 +95,7 @@ pub fn is_non_block_tree_source(source: &str) -> bool {
         || s.starts_with("oci:")
         || s.starts_with("/dev/vd")
         || crate::loopdev::is_loop_device_path(s)
+        || crate::dmcrypt::parse_dm_device_path(s).is_some()
     {
         return false;
     }
@@ -247,6 +248,16 @@ pub trait VolumeDevice {
     }
     fn is_raw_block(&self) -> bool {
         false
+    }
+    /// Synchronous live block capacity in bytes when known. Defaults to probing `blk_info`
+    /// via `now_or_never` for raw block devices so `/dev/vdN` metadata reports live capacity.
+    fn size_bytes(&self) -> Option<u64> {
+        if !self.is_raw_block() {
+            return None;
+        }
+        crate::now_or_never(self.blk_info("vd"))
+            .and_then(|res| res.ok())
+            .map(|info| info.size)
     }
     fn read_raw<'a>(&'a self, _buf: &'a mut [u8], _offset: u64) -> BoxFuture<'a, usize> {
         Box::pin(async { Err(Errno::EOPNOTSUPP) })
@@ -557,6 +568,26 @@ impl<D: DeviceBackend> DeviceBackend for VblkDeviceBackend<D> {
             });
         }
         self.inner.sync_device(rdev)
+    }
+
+    fn device_stat(&self, rdev: &str) -> Option<(u64, bool)> {
+        if parse_vblk_rdev(rdev).is_some() {
+            let reg = self.registry.as_ref()?;
+            let dev = reg.device_for_rdev(rdev).ok()?;
+            return Some((dev.size_bytes().unwrap_or(0), dev.is_read_only()));
+        }
+        self.inner.device_stat(rdev)
+    }
+
+    fn acquire_device_mount_guard(
+        &self,
+        rdev: &str,
+        want_writable: bool,
+    ) -> Result<Option<Box<dyn std::any::Any>>> {
+        if parse_vblk_rdev(rdev).is_some() {
+            return Ok(None);
+        }
+        self.inner.acquire_device_mount_guard(rdev, want_writable)
     }
 }
 

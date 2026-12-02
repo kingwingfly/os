@@ -12,11 +12,39 @@ use xts_mode::{Xts128, get_tweak_default};
 /// Canonical LUKS2 / `dm-crypt` cipher specification string.
 pub const CIPHER_AES_XTS_PLAIN64: &str = "aes-xts-plain64";
 
-/// Standard 512-byte sector size (also used unconditionally for LUKS2 raw keyslot areas).
+/// Standard 512-byte sector size (also used unconditionally for LUKS2 raw keyslot areas and as
+/// Linux `dm-crypt` `plain64` IV sector unit).
 pub const KEYSLOT_SECTOR_SIZE: usize = 512;
+
+/// Linux `dm-crypt` `plain64` IV sector unit (`512` bytes, even for 4096-byte encryption sectors).
+pub const PLAIN64_IV_SECTOR_SIZE: usize = 512;
 
 /// Minimum XTS data unit size (one 128-bit AES block).
 pub const XTS_BLOCK_SIZE: usize = 16;
+
+/// Compute the `plain64` IV step (in 512-byte units) between consecutive encryption sectors of
+/// size `sector_size` (`1` for 512-byte sectors, `8` for 4096-byte sectors).
+pub fn plain64_iv_step(sector_size: usize) -> Result<u64, Luks2Error> {
+    if sector_size < PLAIN64_IV_SECTOR_SIZE || !sector_size.is_multiple_of(PLAIN64_IV_SECTOR_SIZE) {
+        return Err(Luks2Error::InvalidArgument(format!(
+            "invalid XTS sector size for plain64 IV: {sector_size} (must be a positive multiple of {PLAIN64_IV_SECTOR_SIZE})"
+        )));
+    }
+    Ok((sector_size / PLAIN64_IV_SECTOR_SIZE) as u64)
+}
+
+/// Compute the Linux `dm-crypt` `plain64` 512-byte IV sector number for `logical_byte_offset`
+/// within a segment whose encryption sector size is `sector_size`.
+pub fn plain64_iv_sector(logical_byte_offset: u64, sector_size: usize) -> Result<u64, Luks2Error> {
+    let _ = plain64_iv_step(sector_size)?;
+    let sector_sz_u64 = sector_size as u64;
+    if !logical_byte_offset.is_multiple_of(sector_sz_u64) {
+        return Err(Luks2Error::InvalidArgument(format!(
+            "logical byte offset {logical_byte_offset} is not aligned to sector size {sector_size}"
+        )));
+    }
+    Ok(logical_byte_offset / (PLAIN64_IV_SECTOR_SIZE as u64))
+}
 
 /// Supported key lengths (in bytes) for `aes-xts-plain64`.
 ///
@@ -154,58 +182,68 @@ impl XtsCipher {
         Ok(())
     }
 
-    /// Encrypt a contiguous multi-sector buffer in place.
+    /// Encrypt a contiguous multi-sector buffer in place using Linux `dm-crypt` `plain64` IVs.
     ///
-    /// `buf.len()` must be a multiple of `sector_size` (`>= 16`).
+    /// `first_iv_sector` is the starting 512-byte IV sector index (`logical_byte_offset / 512`).
+    /// Each consecutive encryption sector of size `sector_size` advances the `plain64` tweak by
+    /// `sector_size / 512` (`1` for 512-byte sectors, `8` for 4096-byte sectors).
+    /// `buf.len()` must be a multiple of `sector_size`, and `sector_size` must be a non-zero
+    /// multiple of `512`.
     pub fn encrypt_area(
         &self,
-        first_sector_idx: u64,
+        first_iv_sector: u64,
         iv_tweak: u64,
         sector_size: usize,
         buf: &mut [u8],
     ) -> Result<(), Luks2Error> {
-        validate_area_args(first_sector_idx, iv_tweak, sector_size, buf.len())?;
+        let iv_step = validate_area_args(first_iv_sector, iv_tweak, sector_size, buf.len())?;
         for (i, sector) in buf.chunks_exact_mut(sector_size).enumerate() {
-            let idx = first_sector_idx
-                .checked_add(i as u64)
-                .ok_or_else(|| Luks2Error::InvalidArgument("sector index overflow".into()))?;
-            self.encrypt_sector(idx, iv_tweak, sector)?;
+            let delta = (i as u64)
+                .checked_mul(iv_step)
+                .ok_or_else(|| Luks2Error::InvalidArgument("plain64 sector IV overflow".into()))?;
+            let iv_sector = first_iv_sector
+                .checked_add(delta)
+                .ok_or_else(|| Luks2Error::InvalidArgument("plain64 sector IV overflow".into()))?;
+            self.encrypt_sector(iv_sector, iv_tweak, sector)?;
         }
         Ok(())
     }
 
-    /// Decrypt a contiguous multi-sector buffer in place.
+    /// Decrypt a contiguous multi-sector buffer in place using Linux `dm-crypt` `plain64` IVs.
     ///
-    /// `buf.len()` must be a multiple of `sector_size` (`>= 16`).
+    /// `first_iv_sector` is the starting 512-byte IV sector index (`logical_byte_offset / 512`).
+    /// Each consecutive encryption sector of size `sector_size` advances the `plain64` tweak by
+    /// `sector_size / 512` (`1` for 512-byte sectors, `8` for 4096-byte sectors).
+    /// `buf.len()` must be a multiple of `sector_size`, and `sector_size` must be a non-zero
+    /// multiple of `512`.
     pub fn decrypt_area(
         &self,
-        first_sector_idx: u64,
+        first_iv_sector: u64,
         iv_tweak: u64,
         sector_size: usize,
         buf: &mut [u8],
     ) -> Result<(), Luks2Error> {
-        validate_area_args(first_sector_idx, iv_tweak, sector_size, buf.len())?;
+        let iv_step = validate_area_args(first_iv_sector, iv_tweak, sector_size, buf.len())?;
         for (i, sector) in buf.chunks_exact_mut(sector_size).enumerate() {
-            let idx = first_sector_idx
-                .checked_add(i as u64)
-                .ok_or_else(|| Luks2Error::InvalidArgument("sector index overflow".into()))?;
-            self.decrypt_sector(idx, iv_tweak, sector)?;
+            let delta = (i as u64)
+                .checked_mul(iv_step)
+                .ok_or_else(|| Luks2Error::InvalidArgument("plain64 sector IV overflow".into()))?;
+            let iv_sector = first_iv_sector
+                .checked_add(delta)
+                .ok_or_else(|| Luks2Error::InvalidArgument("plain64 sector IV overflow".into()))?;
+            self.decrypt_sector(iv_sector, iv_tweak, sector)?;
         }
         Ok(())
     }
 }
 
 fn validate_area_args(
-    first_sector_idx: u64,
+    first_iv_sector: u64,
     iv_tweak: u64,
     sector_size: usize,
     buf_len: usize,
-) -> Result<(), Luks2Error> {
-    if sector_size < XTS_BLOCK_SIZE {
-        return Err(Luks2Error::InvalidArgument(format!(
-            "invalid XTS sector size: {sector_size} (minimum {XTS_BLOCK_SIZE})"
-        )));
-    }
+) -> Result<u64, Luks2Error> {
+    let iv_step = plain64_iv_step(sector_size)?;
     if !buf_len.is_multiple_of(sector_size) {
         return Err(Luks2Error::InvalidArgument(format!(
             "area length {buf_len} is not a multiple of sector size {sector_size}"
@@ -213,13 +251,15 @@ fn validate_area_args(
     }
     let sectors = (buf_len / sector_size) as u64;
     if sectors > 0 {
-        let last_offset = sectors - 1;
-        first_sector_idx
-            .checked_add(last_offset)
+        let last_delta = (sectors - 1)
+            .checked_mul(iv_step)
+            .ok_or_else(|| Luks2Error::InvalidArgument("plain64 sector IV overflow".into()))?;
+        first_iv_sector
+            .checked_add(last_delta)
             .and_then(|s| s.checked_add(iv_tweak))
             .ok_or_else(|| Luks2Error::InvalidArgument("plain64 sector IV overflow".into()))?;
     }
-    Ok(())
+    Ok(iv_step)
 }
 
 #[cfg(test)]
@@ -392,5 +432,42 @@ mod tests {
         let mut sector = [0u8; 512];
         assert!(cipher.encrypt_sector(u64::MAX, 1, &mut sector).is_err());
         assert!(cipher.decrypt_sector(u64::MAX, 1, &mut sector).is_err());
+
+        // 4 KiB multi-sector area overflow check (step = 8, so u64::MAX - 7 + 8 overflows).
+        let mut two_4k = vec![0u8; 8192];
+        assert!(cipher.encrypt_area(u64::MAX - 7, 0, 4096, &mut two_4k).is_err());
+        assert!(cipher.decrypt_area(u64::MAX - 7, 0, 4096, &mut two_4k).is_err());
+        assert!(cipher.encrypt_area(u64::MAX - 8, 1, 4096, &mut two_4k).is_err());
+        // Exact boundary (last IV = u64::MAX) succeeds.
+        assert!(cipher.encrypt_area(u64::MAX - 8, 0, 4096, &mut two_4k).is_ok());
+    }
+
+    #[test]
+    fn area_4k_steps_plain64_iv_by_8_in_512b_units() {
+        let key: Vec<u8> = (0u8..64).map(|i| i.wrapping_mul(7).wrapping_add(3)).collect();
+        let cipher = XtsCipher::new(CIPHER_AES_XTS_PLAIN64, &key).unwrap();
+        let iv_tweak = 13u64;
+        let plain: Vec<u8> = (0..3 * 4096).map(|i| ((i * 31 + 17) & 0xff) as u8).collect();
+
+        let first_iv = plain64_iv_sector(4096, 4096).unwrap();
+        assert_eq!(first_iv, 8);
+
+        let mut area = plain.clone();
+        cipher.encrypt_area(first_iv, iv_tweak, 4096, &mut area).unwrap();
+
+        // Each 4 KiB sector at logical offsets 4096, 8192, 12288 must match encrypt_sector
+        // with 512-byte IV units 8, 16, 24 (+ iv_tweak = 21, 29, 37) — NOT 1, 2, 3!
+        for (i, expected_iv) in [8u64, 16, 24].into_iter().enumerate() {
+            let mut single = plain[i * 4096..(i + 1) * 4096].to_vec();
+            cipher.encrypt_sector(expected_iv, iv_tweak, &mut single).unwrap();
+            assert_eq!(&area[i * 4096..(i + 1) * 4096], &single[..]);
+
+            let mut wrong = plain[i * 4096..(i + 1) * 4096].to_vec();
+            cipher.encrypt_sector(1 + i as u64, iv_tweak, &mut wrong).unwrap();
+            assert_ne!(&area[i * 4096..(i + 1) * 4096], &wrong[..]);
+        }
+
+        cipher.decrypt_area(first_iv, iv_tweak, 4096, &mut area).unwrap();
+        assert_eq!(area, plain);
     }
 }

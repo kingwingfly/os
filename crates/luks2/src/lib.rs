@@ -21,7 +21,7 @@ use crate::header::{
     KeyslotKdf, KeyslotPriority, Luks2Config, Luks2Metadata, ParsedHeaderCopy,
     STANDARD_DATA_OFFSET, STANDARD_KEYSLOTS_SIZE, Segment, SegmentSize, aligned_keyslot_area_size,
     default_luks1_af, generate_uuid_v4, is_valid_uuid, load_headers, round_up_sector,
-    validate_header_and_metadata,
+    validate_header_and_metadata, validate_header_support, validate_keyslot_support,
 };
 use crate::kdf::{
     DEFAULT_DIGEST_ITERATIONS, DEFAULT_SALT_LEN, KdfLimits, KdfParams, SHA256_DIGEST_LEN,
@@ -291,13 +291,118 @@ impl Default for FormatOptions {
     }
 }
 
-/// Fast streaming probe returning `Ok(true)` if `reader` contains a valid Linux LUKS2 header
-/// (primary or recoverable secondary), `Ok(false)` if not LUKS2, or `Err(Luks2Error::Io)` on
-/// underlying I/O failures.
+impl FormatOptions {
+    /// Validate all formatting options and resolve `(keyslots_size, data_offset)` without
+    /// performing any I/O or allocating key material.
+    pub fn validate(&self) -> Result<(u64, u64), Luks2Error> {
+        if self.cipher != CIPHER_AES_XTS_PLAIN64 {
+            return Err(Luks2Error::Unsupported(format!(
+                "unsupported cipher '{}' (expected '{CIPHER_AES_XTS_PLAIN64}')",
+                self.cipher
+            )));
+        }
+        let key_size = match self.key_bits {
+            512 => XTS_AES256_KEY_LEN,
+            256 => XTS_AES128_KEY_LEN,
+            other => {
+                return Err(Luks2Error::InvalidArgument(format!(
+                    "unsupported key_bits {other} (expected 512 or 256)"
+                )));
+            }
+        };
+        if !matches!(self.sector_size, 512 | 4096) {
+            return Err(Luks2Error::InvalidArgument(format!(
+                "unsupported sector_size {} (expected 512 or 4096)",
+                self.sector_size
+            )));
+        }
+        if self.label.as_bytes().contains(&0) || self.label.len() >= 48 {
+            return Err(Luks2Error::InvalidArgument(
+                "LUKS2 label must be at most 47 UTF-8 bytes without NUL".into(),
+            ));
+        }
+        if self.subsystem.as_bytes().contains(&0) || self.subsystem.len() >= 48 {
+            return Err(Luks2Error::InvalidArgument(
+                "LUKS2 subsystem must be at most 47 UTF-8 bytes without NUL".into(),
+            ));
+        }
+
+        let limits = KdfLimits::default();
+        limits.validate(&self.kdf)?;
+        limits.validate_pbkdf2_iterations(self.digest_iterations, "digest PBKDF2")?;
+
+        if let Some(u) = &self.uuid
+            && !is_valid_uuid(u)
+        {
+            return Err(Luks2Error::InvalidArgument(format!(
+                "invalid RFC 4122 lowercase UUID '{u}'"
+            )));
+        }
+        if let Some(vk) = &self.volume_key
+            && vk.len() != key_size
+        {
+            return Err(Luks2Error::InvalidArgument(format!(
+                "provided volume_key length {} does not match key_bits {}",
+                vk.len(),
+                self.key_bits
+            )));
+        }
+
+        let keyslots_start = DEFAULT_HDR_SIZE * 2;
+        let ks0_area_size = aligned_keyslot_area_size(key_size, DEFAULT_AF_STRIPES)?;
+        let (keyslots_size, data_offset) = resolve_format_layout(
+            keyslots_start,
+            ks0_area_size,
+            self.sector_size as u64,
+            self.keyslots_size,
+            self.data_offset,
+            self.device_size,
+        )?;
+
+        if let Some(dev_sz) = self.device_size {
+            let min_dev = data_offset
+                .checked_add(self.sector_size as u64)
+                .ok_or_else(|| Luks2Error::InvalidArgument("data_offset overflow".into()))?;
+            if dev_sz < min_dev {
+                return Err(Luks2Error::InvalidArgument(format!(
+                    "device size {dev_sz} is too small for data_offset {data_offset} + sector_size {}",
+                    self.sector_size
+                )));
+            }
+        }
+
+        if let Some(sz) = self.data_size {
+            if sz == 0 || !sz.is_multiple_of(self.sector_size as u64) {
+                return Err(Luks2Error::InvalidArgument(format!(
+                    "data_size {sz} must be non-zero and a multiple of sector_size {}",
+                    self.sector_size
+                )));
+            }
+            let seg_end = data_offset
+                .checked_add(sz)
+                .ok_or_else(|| Luks2Error::InvalidArgument("data_offset + data_size overflow".into()))?;
+            if let Some(dev_sz) = self.device_size
+                && seg_end > dev_sz
+            {
+                return Err(Luks2Error::InvalidArgument(format!(
+                    "data_offset + data_size ({seg_end}) exceeds device_size ({dev_sz})"
+                )));
+            }
+        }
+
+        Ok((keyslots_size, data_offset))
+    }
+}
+
+/// Fast streaming probe returning `Ok(true)` if `reader` contains a valid, supported Linux LUKS2
+/// header (primary or recoverable secondary), `Ok(false)` if not LUKS2, `Err(Luks2Error::Unsupported)`
+/// if a recognizable LUKS/LUKS2 container uses unsupported version/requirements/features, or
+/// `Err(Luks2Error::Io)` on underlying I/O failures.
 pub fn is_luks2<R: Read + Seek>(reader: &mut R) -> Result<bool, Luks2Error> {
     match load_headers(reader) {
         Ok(_) => Ok(true),
         Err(Luks2Error::Io(e)) => Err(Luks2Error::Io(e)),
+        Err(Luks2Error::Unsupported(msg)) => Err(Luks2Error::Unsupported(msg)),
         Err(_) => Ok(false),
     }
 }
@@ -323,41 +428,15 @@ pub fn format_to_writer<W: Write + Seek>(
     passphrase: &[u8],
     opts: &FormatOptions,
 ) -> Result<UnlockedVolume, Luks2Error> {
-    if opts.cipher != CIPHER_AES_XTS_PLAIN64 {
-        return Err(Luks2Error::Unsupported(format!(
-            "unsupported cipher '{}' (expected '{CIPHER_AES_XTS_PLAIN64}')",
-            opts.cipher
-        )));
-    }
+    let (keyslots_size, data_offset) = opts.validate()?;
     let key_size = match opts.key_bits {
         512 => XTS_AES256_KEY_LEN,
         256 => XTS_AES128_KEY_LEN,
-        other => {
-            return Err(Luks2Error::InvalidArgument(format!(
-                "unsupported key_bits {other} (expected 512 or 256)"
-            )));
-        }
+        _ => unreachable!("validated by FormatOptions::validate"),
     };
-    if !matches!(opts.sector_size, 512 | 4096) {
-        return Err(Luks2Error::InvalidArgument(format!(
-            "unsupported sector_size {} (expected 512 or 4096)",
-            opts.sector_size
-        )));
-    }
-
     let limits = KdfLimits::default();
-    limits.validate(&opts.kdf)?;
-    limits.validate_pbkdf2_iterations(opts.digest_iterations, "digest PBKDF2")?;
-
     let uuid = match &opts.uuid {
-        Some(u) => {
-            if !is_valid_uuid(u) {
-                return Err(Luks2Error::InvalidArgument(format!(
-                    "invalid RFC 4122 lowercase UUID '{u}'"
-                )));
-            }
-            u.clone()
-        }
+        Some(u) => u.clone(),
         None => generate_uuid_v4()?,
     };
 
@@ -365,63 +444,14 @@ pub fn format_to_writer<W: Write + Seek>(
     let json_size = DEFAULT_JSON_SIZE;
     let keyslots_start = hdr_size * 2; // 32_768
     let ks0_area_size = aligned_keyslot_area_size(key_size, DEFAULT_AF_STRIPES)?;
-
-    let (keyslots_size, data_offset) = resolve_format_layout(
-        keyslots_start,
-        ks0_area_size,
-        opts.sector_size as u64,
-        opts.keyslots_size,
-        opts.data_offset,
-        opts.device_size,
-    )?;
-
-    if let Some(dev_sz) = opts.device_size {
-        let min_dev = data_offset
-            .checked_add(opts.sector_size as u64)
-            .ok_or_else(|| Luks2Error::InvalidArgument("data_offset overflow".into()))?;
-        if dev_sz < min_dev {
-            return Err(Luks2Error::InvalidArgument(format!(
-                "device size {dev_sz} is too small for data_offset {data_offset} + sector_size {}",
-                opts.sector_size
-            )));
-        }
-    }
-
     let seg_size = match opts.data_size {
-        Some(sz) => {
-            if sz == 0 || !sz.is_multiple_of(opts.sector_size as u64) {
-                return Err(Luks2Error::InvalidArgument(format!(
-                    "data_size {sz} must be non-zero and a multiple of sector_size {}",
-                    opts.sector_size
-                )));
-            }
-            let seg_end = data_offset
-                .checked_add(sz)
-                .ok_or_else(|| Luks2Error::InvalidArgument("data_offset + data_size overflow".into()))?;
-            if let Some(dev_sz) = opts.device_size
-                && seg_end > dev_sz
-            {
-                return Err(Luks2Error::InvalidArgument(format!(
-                    "data_offset + data_size ({seg_end}) exceeds device_size ({dev_sz})"
-                )));
-            }
-            SegmentSize::Fixed(sz)
-        }
+        Some(sz) => SegmentSize::Fixed(sz),
         None => SegmentSize::Dynamic,
     };
 
     // Volume key (master key).
     let volume_key = match &opts.volume_key {
-        Some(vk) => {
-            if vk.len() != key_size {
-                return Err(Luks2Error::InvalidArgument(format!(
-                    "provided volume_key length {} does not match key_bits {}",
-                    vk.len(),
-                    opts.key_bits
-                )));
-            }
-            vk.clone()
-        }
+        Some(vk) => vk.clone(),
         None => VolumeKey::generate(key_size)?,
     };
 
@@ -490,6 +520,8 @@ pub fn format_to_writer<W: Write + Seek>(
             iv_tweak: 0,
             encryption: opts.cipher.clone(),
             sector_size: opts.sector_size,
+            integrity: None,
+            flags: None,
         },
     );
 
@@ -597,14 +629,29 @@ pub fn open_from_reader<R: Read + Seek>(
 ) -> Result<UnlockedVolume, Luks2Error> {
     let loaded = load_headers(reader)?;
     let active = &loaded.active;
-    let info = build_info(
+    validate_header_support(&active.binary, &active.metadata)?;
+    let mut info = build_info(
         active,
         loaded.primary_valid,
         loaded.secondary_valid,
         loaded.recovered_from_secondary,
     )?;
 
-    // Order active `luks2` keyslots: `prefer` first, then `normal`/default, skipping `ignore`.
+    if active.metadata.segments.len() != 1 {
+        return Err(Luks2Error::Unsupported(format!(
+            "multi-segment LUKS2 containers ({} segments) are not supported",
+            active.metadata.segments.len()
+        )));
+    }
+    let primary_segment_id = active
+        .metadata
+        .segments
+        .keys()
+        .next()
+        .map(String::as_str)
+        .ok_or_else(|| Luks2Error::InvalidHeader("no crypt segment present".into()))?;
+
+    // Order active `luks2` keyslots: `prefer` (2) first, then `normal` (1)/absent, skipping `ignore` (0).
     let mut candidate_ids: Vec<(u8, u64, &str)> = Vec::new();
     for (id, ks) in &active.metadata.keyslots {
         if ks.slot_type != "luks2" {
@@ -621,26 +668,35 @@ pub fn open_from_reader<R: Read + Seek>(
     candidate_ids.sort();
 
     let mut limit_error: Option<Luks2Error> = None;
-
-    let primary_segment_id = if active.metadata.segments.contains_key("0") {
-        "0"
-    } else {
-        active
-            .metadata
-            .segments
-            .keys()
-            .next()
-            .map(String::as_str)
-            .ok_or_else(|| Luks2Error::InvalidHeader("no crypt segment present".into()))?
-    };
+    let mut unsupported_error: Option<Luks2Error> = None;
 
     for (_, _, slot_id) in candidate_ids {
         let ks = &active.metadata.keyslots[slot_id];
-        let Some(digest) = find_digest_for_keyslot_and_segment(&active.metadata, slot_id, primary_segment_id) else {
+        let Some(digest) =
+            find_digest_for_keyslot_and_segment(&active.metadata, slot_id, primary_segment_id)
+        else {
             continue;
         };
         if digest.digest_type != "pbkdf2" {
+            if unsupported_error.is_none() {
+                unsupported_error = Some(Luks2Error::Unsupported(format!(
+                    "unsupported digest type '{}' on keyslot {slot_id}",
+                    digest.digest_type
+                )));
+            }
             continue;
+        }
+
+        if let Err(err) = validate_keyslot_support(slot_id, ks) {
+            match err {
+                Luks2Error::Unsupported(msg) => {
+                    if unsupported_error.is_none() {
+                        unsupported_error = Some(Luks2Error::Unsupported(msg));
+                    }
+                    continue;
+                }
+                other => return Err(other),
+            }
         }
 
         let kdf = ks.kdf.as_ref().ok_or_else(|| {
@@ -670,10 +726,11 @@ pub fn open_from_reader<R: Read + Seek>(
             continue;
         }
 
+        // Validate cheap metadata/geometry and base64 fields BEFORE running expensive KDF.
         let kdf_salt = kdf.decode_salt()?;
-        let area_key = derive_key(passphrase, &kdf_salt, &kdf_params, area_key_size, limits)?;
-
-        // Read only this keyslot's encrypted AF payload (bounded by MAX_SINGLE_KEYSLOT_AREA_SIZE).
+        let digest_salt = digest.decode_salt()?;
+        let expected_digest = digest.decode_digest()?;
+        let af_hash = AfHash::parse(&af.hash)?;
         let af_len = af_split_len(ks.key_size, af.stripes)?;
         let read_len = round_up_sector(af_len as u64, KEYSLOT_SECTOR_SIZE as u64)? as usize;
         if read_len as u64 > ks.area.size {
@@ -682,6 +739,9 @@ pub fn open_from_reader<R: Read + Seek>(
             )));
         }
 
+        let area_key = derive_key(passphrase, &kdf_salt, &kdf_params, area_key_size, limits)?;
+
+        // Read only this keyslot's encrypted AF payload (bounded by MAX_SINGLE_KEYSLOT_AREA_SIZE).
         reader.seek(SeekFrom::Start(ks.area.offset))?;
         let mut area_buf = Zeroizing::new(vec![0u8; read_len]);
         reader.read_exact(&mut area_buf)?;
@@ -690,11 +750,8 @@ pub fn open_from_reader<R: Read + Seek>(
         let area_cipher = XtsCipher::new(area_enc, &area_key)?;
         area_cipher.decrypt_area(0, 0, KEYSLOT_SECTOR_SIZE, &mut area_buf)?;
 
-        let af_hash = AfHash::parse(&af.hash)?;
         let candidate_key = af_merge(&area_buf[..af_len], ks.key_size, af.stripes, af_hash)?;
 
-        let digest_salt = digest.decode_salt()?;
-        let expected_digest = digest.decode_digest()?;
         if verify_pbkdf2_digest(
             &candidate_key,
             &digest_salt,
@@ -706,6 +763,9 @@ pub fn open_from_reader<R: Read + Seek>(
             let volume_key = VolumeKey(candidate_key);
             // Ensure volume key matches segment cipher key length requirements.
             let _ = XtsCipher::new(&info.cipher, volume_key.as_bytes())?;
+            // Populate activation key_bits and kdf from the ACTUAL slot that unlocked the segment.
+            info.key_bits = (ks.key_size as u32).saturating_mul(8);
+            info.kdf = kdf_params.type_name().to_string();
             return Ok(UnlockedVolume {
                 info,
                 volume_key,
@@ -715,6 +775,9 @@ pub fn open_from_reader<R: Read + Seek>(
     }
 
     if let Some(err) = limit_error {
+        return Err(err);
+    }
+    if let Some(err) = unsupported_error {
         return Err(err);
     }
     Err(Luks2Error::WrongPassphrase)
@@ -1127,5 +1190,233 @@ mod tests {
 
         let mut random_like = Cursor::new(vec![0xaa_u8; 65_536]);
         assert!(!is_luks2(&mut random_like).unwrap());
+    }
+
+    #[test]
+    fn higher_seqid_unsupported_mandatory_req_never_downgrades() {
+        let mut backing = Cursor::new(vec![0u8; 2 * 1024 * 1024]);
+        let opts = fast_pbkdf2_opts(2 * 1024 * 1024);
+        let formatted = format_to_writer(&mut backing, b"seqpass", &opts).unwrap();
+        let base_raw = backing.into_inner();
+
+        let mut unsupported_meta = formatted.info.metadata.clone();
+        unsupported_meta.config.requirements = Some(header::Luks2Requirements {
+            mandatory: Some(vec!["online-reencrypt-v2".into()]),
+        });
+        let unsupported_json = serde_json::to_string(&unsupported_meta).unwrap();
+
+        // Case A: primary has higher seqid (2) with unsupported mandatory requirement,
+        // while secondary has older seqid (1) without mandatory requirements -> MUST NOT downgrade!
+        let mut raw_a = base_raw.clone();
+        let mut pri_bin = BinaryHeader::parse_raw(
+            raw_a[..LUKS2_BIN_HDR_LEN].try_into().unwrap(),
+            false,
+            0,
+        )
+        .unwrap();
+        pri_bin.seqid = 2;
+        let pri_bytes = pri_bin
+            .serialize_with_json(unsupported_json.as_bytes())
+            .unwrap();
+        raw_a[..DEFAULT_HDR_SIZE as usize].copy_from_slice(&pri_bytes);
+
+        let mut ca = Cursor::new(raw_a);
+        assert!(matches!(
+            open_from_reader(&mut ca, b"seqpass", &KdfLimits::default()),
+            Err(Luks2Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            inspect_from_reader(&mut ca),
+            Err(Luks2Error::Unsupported(_))
+        ));
+        assert!(matches!(is_luks2(&mut ca), Err(Luks2Error::Unsupported(_))));
+
+        // Case B: secondary has higher seqid (3) with unsupported mandatory requirement,
+        // while primary has older seqid (1) -> MUST NOT activate stale primary!
+        let mut raw_b = base_raw;
+        let mut sec_bin = BinaryHeader::parse_raw(
+            raw_b[DEFAULT_HDR_SIZE as usize..DEFAULT_HDR_SIZE as usize + LUKS2_BIN_HDR_LEN]
+                .try_into()
+                .unwrap(),
+            true,
+            DEFAULT_HDR_SIZE,
+        )
+        .unwrap();
+        sec_bin.seqid = 3;
+        let sec_bytes = sec_bin
+            .serialize_with_json(unsupported_json.as_bytes())
+            .unwrap();
+        raw_b[DEFAULT_HDR_SIZE as usize..DEFAULT_HDR_SIZE as usize * 2]
+            .copy_from_slice(&sec_bytes);
+
+        let mut cb = Cursor::new(raw_b);
+        assert!(matches!(
+            open_from_reader(&mut cb, b"seqpass", &KdfLimits::default()),
+            Err(Luks2Error::Unsupported(_))
+        ));
+        assert!(matches!(is_luks2(&mut cb), Err(Luks2Error::Unsupported(_))));
+    }
+
+    #[test]
+    fn rejects_dm_integrity_segment_flags_and_multi_segment_containers() {
+        let mut backing = Cursor::new(vec![0u8; 2 * 1024 * 1024]);
+        let opts = fast_pbkdf2_opts(2 * 1024 * 1024);
+        let formatted = format_to_writer(&mut backing, b"segpass", &opts).unwrap();
+        let base_raw = backing.into_inner();
+
+        let rebuild = |meta: &Luks2Metadata| -> Vec<u8> {
+            let mut raw = base_raw.clone();
+            let json = serde_json::to_string(meta).unwrap();
+            let pri_bin = BinaryHeader::parse_raw(
+                raw[..LUKS2_BIN_HDR_LEN].try_into().unwrap(),
+                false,
+                0,
+            )
+            .unwrap();
+            let sec_bin = BinaryHeader::parse_raw(
+                raw[DEFAULT_HDR_SIZE as usize..DEFAULT_HDR_SIZE as usize + LUKS2_BIN_HDR_LEN]
+                    .try_into()
+                    .unwrap(),
+                true,
+                DEFAULT_HDR_SIZE,
+            )
+            .unwrap();
+            let pb = pri_bin.serialize_with_json(json.as_bytes()).unwrap();
+            let sb = sec_bin.serialize_with_json(json.as_bytes()).unwrap();
+            raw[..DEFAULT_HDR_SIZE as usize].copy_from_slice(&pb);
+            raw[DEFAULT_HDR_SIZE as usize..DEFAULT_HDR_SIZE as usize * 2].copy_from_slice(&sb);
+            raw
+        };
+
+        // 1. dm-integrity segment -> Unsupported
+        let mut integrity_meta = formatted.info.metadata.clone();
+        integrity_meta.segments.get_mut("0").unwrap().integrity = Some(serde_json::json!({
+            "type": "hmac(sha256)",
+            "journal_encryption": "none",
+            "journal_integrity": "none",
+            "key_size": 32
+        }));
+        let mut c1 = Cursor::new(rebuild(&integrity_meta));
+        assert!(matches!(
+            open_from_reader(&mut c1, b"segpass", &KdfLimits::default()),
+            Err(Luks2Error::Unsupported(_))
+        ));
+        assert!(matches!(is_luks2(&mut c1), Err(Luks2Error::Unsupported(_))));
+
+        // 2. Semantic segment flags -> Unsupported
+        let mut flagged_meta = formatted.info.metadata.clone();
+        flagged_meta.segments.get_mut("0").unwrap().flags = Some(vec!["in-reencryption".into()]);
+        let mut c2 = Cursor::new(rebuild(&flagged_meta));
+        assert!(matches!(
+            open_from_reader(&mut c2, b"segpass", &KdfLimits::default()),
+            Err(Luks2Error::Unsupported(_))
+        ));
+
+        // 3. Multi-segment container -> Unsupported
+        let mut multi_meta = formatted.info.metadata.clone();
+        multi_meta.segments.get_mut("0").unwrap().size = SegmentSize::Fixed(512 * 1024);
+        multi_meta.segments.insert(
+            "1".into(),
+            Segment {
+                segment_type: "crypt".into(),
+                offset: COMPACT_DATA_OFFSET + 512 * 1024,
+                size: SegmentSize::Dynamic,
+                iv_tweak: 1024,
+                encryption: CIPHER_AES_XTS_PLAIN64.into(),
+                sector_size: 512,
+                integrity: None,
+                flags: None,
+            },
+        );
+        let mut c3 = Cursor::new(rebuild(&multi_meta));
+        assert!(matches!(
+            open_from_reader(&mut c3, b"segpass", &KdfLimits::default()),
+            Err(Luks2Error::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn unlocked_volume_uses_actual_keyslot_bits_and_kdf_and_respects_priority() {
+        let mut backing = Cursor::new(vec![0u8; 2 * 1024 * 1024]);
+        let opts = fast_pbkdf2_opts(2 * 1024 * 1024);
+        let formatted = format_to_writer(&mut backing, b"slot1-pass", &opts).unwrap();
+        let mut raw = backing.into_inner();
+
+        // Add an earlier unbound keyslot "0" (with different key_size = 32 / 256-bit and Ignore
+        // priority 0) and move the real bound slot to "1" (512-bit, Prefer priority 2).
+        let mut meta = formatted.info.metadata.clone();
+        let mut slot1 = meta.keyslots.remove("0").unwrap();
+        slot1.priority = Some(KeyslotPriority::Prefer);
+
+        let mut dummy_slot0 = slot1.clone();
+        dummy_slot0.key_size = 32; // 256-bit
+        dummy_slot0.area.offset = slot1.area.offset + slot1.area.size;
+        dummy_slot0.area.size = aligned_keyslot_area_size(32, DEFAULT_AF_STRIPES).unwrap();
+        dummy_slot0.area.key_size = Some(32);
+        dummy_slot0.kdf = Some(KeyslotKdf::from_params(
+            &KdfParams::Argon2id {
+                time: 4,
+                memory_kib: 8192,
+                cpus: 1,
+            },
+            &[0x33; 32],
+        ));
+        dummy_slot0.priority = Some(KeyslotPriority::Ignore);
+
+        meta.keyslots.insert("0".into(), dummy_slot0);
+        meta.keyslots.insert("1".into(), slot1);
+        meta.digests.get_mut("0").unwrap().keyslots = vec!["1".into()];
+
+        let json = serde_json::to_string(&meta).unwrap();
+        assert!(json.contains("\"priority\":0"));
+        assert!(json.contains("\"priority\":2"));
+
+        let pri_bin = BinaryHeader::parse_raw(raw[..LUKS2_BIN_HDR_LEN].try_into().unwrap(), false, 0)
+            .unwrap();
+        let sec_bin = BinaryHeader::parse_raw(
+            raw[DEFAULT_HDR_SIZE as usize..DEFAULT_HDR_SIZE as usize + LUKS2_BIN_HDR_LEN]
+                .try_into()
+                .unwrap(),
+            true,
+            DEFAULT_HDR_SIZE,
+        )
+        .unwrap();
+        raw[..DEFAULT_HDR_SIZE as usize]
+            .copy_from_slice(&pri_bin.serialize_with_json(json.as_bytes()).unwrap());
+        raw[DEFAULT_HDR_SIZE as usize..DEFAULT_HDR_SIZE as usize * 2]
+            .copy_from_slice(&sec_bin.serialize_with_json(json.as_bytes()).unwrap());
+
+        let mut cur = Cursor::new(raw);
+        let unlocked = open_from_reader(&mut cur, b"slot1-pass", &KdfLimits::default()).unwrap();
+        assert_eq!(unlocked.keyslot_id, "1");
+        assert_eq!(unlocked.info.key_bits, 512);
+        assert_eq!(unlocked.info.kdf, "pbkdf2");
+    }
+
+    #[test]
+    fn format_options_validate_rejects_bad_inputs_before_io() {
+        let bad_cipher = FormatOptions {
+            cipher: "aes-cbc-essiv:sha256".into(),
+            ..Default::default()
+        };
+        assert!(matches!(bad_cipher.validate(), Err(Luks2Error::Unsupported(_))));
+
+        let bad_size = FormatOptions {
+            device_size: Some(65_536),
+            ..Default::default()
+        };
+        assert!(matches!(
+            bad_size.validate(),
+            Err(Luks2Error::InvalidArgument(_))
+        ));
+
+        let bad_label = FormatOptions {
+            label: "x".repeat(48),
+            ..Default::default()
+        };
+        assert!(matches!(
+            bad_label.validate(),
+            Err(Luks2Error::InvalidArgument(_))
+        ));
     }
 }

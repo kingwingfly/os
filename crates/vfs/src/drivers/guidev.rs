@@ -452,6 +452,24 @@ impl<D: DeviceBackend> DeviceBackend for GuiDeviceBackend<D> {
         }
         self.inner.sync_device(rdev)
     }
+
+    fn device_stat(&self, rdev: &str) -> Option<(u64, bool)> {
+        if GuiDevice::parse(rdev).is_some() {
+            return None;
+        }
+        self.inner.device_stat(rdev)
+    }
+
+    fn acquire_device_mount_guard(
+        &self,
+        rdev: &str,
+        want_writable: bool,
+    ) -> Result<Option<Box<dyn std::any::Any>>> {
+        if GuiDevice::parse(rdev).is_some() {
+            return Ok(None);
+        }
+        self.inner.acquire_device_mount_guard(rdev, want_writable)
+    }
 }
 
 #[cfg(test)]
