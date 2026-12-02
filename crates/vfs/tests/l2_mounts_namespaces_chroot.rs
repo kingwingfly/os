@@ -6,10 +6,10 @@
 use abi::Errno;
 use abi::contract::{fs_magic, mount_flags, statfs_flags, umount_flags, unshare_flags};
 use os_vfs::devfs::{DefaultDeviceBackend, DevPtsFs, DevTmpFs};
+use os_vfs::fs::sharefs::{LoopbackShareTransport, ShareError, ShareFs};
 use os_vfs::imagefs::{BuildAssetSizes, ImageEntry, ImageFs, ImageNodeKind, MemoryBlobStore};
 use os_vfs::memfs::{MemFs, TmpfsOptions};
 use os_vfs::procfs::{ProcDynamicEntry, ProcFs, ProcProvider};
-use os_vfs::sharefs::{LoopbackShareTransport, ShareError, ShareFs};
 use os_vfs::{
     BoxFuture, Conflict, Cred, DefaultFilesystemFactory, DirEntry, Entry, FileRef, FileType,
     Filesystem, FsId, FsType, Handle, Identity, LockFamily, LockKind, LockRange, Metadata,
@@ -963,6 +963,8 @@ fn remount_flags_enforcement_sticky_links_and_maxsymlinks() {
 
 struct PendingFs {
     inner: Rc<MemFs>,
+    fail_open_ino: Cell<Option<u64>>,
+    walk_reply: RefCell<Option<Walked>>,
     block_reads: Cell<bool>,
     block_writes: Cell<bool>,
     block_opens: Cell<bool>,
@@ -984,6 +986,8 @@ impl PendingFs {
                 0o777,
                 Box::new(|| (1_700_000_000, 0)),
             )),
+            fail_open_ino: Cell::new(None),
+            walk_reply: RefCell::new(None),
             block_reads: Cell::new(false),
             block_writes: Cell::new(false),
             block_opens: Cell::new(false),
@@ -1000,6 +1004,120 @@ impl PendingFs {
         for w in wakers {
             w.wake();
         }
+    }
+}
+
+#[test]
+fn recursive_bind_discards_staging_on_child_failure_or_namespace_change() {
+    let env = boot_env();
+    let ns = env.vfs.system_namespace();
+    let fs = Rc::new(PendingFs::new("failed-child"));
+    run(env.vfs.mount_on_namespace(
+        &ns,
+        &Cred::root(),
+        Rc::new(MountBacking::new(fs.clone(), FsType::TmpFs)),
+        None,
+        "source",
+        "/opt",
+        MountFlags::default(),
+        0,
+        None,
+    ))
+    .unwrap();
+    let child = run(fs.mkdir(&Cred::root(), &fs.root(), "child", 0o755)).unwrap();
+    run(env
+        .vfs
+        .mount(1, "child", "/opt/child", Some("tmpfs"), 0, None))
+    .unwrap();
+    let count = ns.borrow().len();
+    let generation = ns.borrow().generation();
+    let opens = fs.active_opens.get();
+    fs.fail_open_ino.set(Some(child.handle.node.ino));
+    assert_eq!(
+        run(env.vfs.mount(
+            1,
+            "/opt",
+            "/mnt",
+            None,
+            mount_flags::MS_BIND | mount_flags::MS_REC,
+            None
+        )),
+        Err(Errno::EIO)
+    );
+    assert_eq!(
+        (ns.borrow().len(), ns.borrow().generation()),
+        (count, generation)
+    );
+    assert_eq!(fs.active_opens.get(), opens);
+    assert_eq!(
+        run(env.vfs.statat(1, StartAnchor::Root, "/mnt/child", true)).err(),
+        Some(Errno::ENOENT)
+    );
+
+    fs.fail_open_ino.set(None);
+    fs.block_opens.set(true);
+    let mut binding = std::pin::pin!(env.vfs.mount(
+        1,
+        "/opt",
+        "/mnt",
+        None,
+        mount_flags::MS_BIND | mount_flags::MS_REC,
+        None
+    ));
+    assert!(poll_once(&mut binding).is_pending());
+    run(env
+        .vfs
+        .mount(1, "replacement", "/mnt", Some("tmpfs"), 0, None))
+    .unwrap();
+    fs.block_opens.set(false);
+    fs.wake_all();
+    assert_eq!(poll_once(&mut binding), Poll::Ready(Err(Errno::EAGAIN)));
+    assert_eq!(ns.borrow().len(), count + 1);
+    assert_eq!(fs.active_opens.get(), opens);
+    assert_eq!(
+        run(env.vfs.statat(1, StartAnchor::Root, "/mnt/child", true)).err(),
+        Some(Errno::ENOENT)
+    );
+}
+
+#[test]
+fn malformed_provider_walk_results_fail_without_resolving_an_ancestor() {
+    use abi::fs::Stop;
+    let env = boot_env();
+    let fs = Rc::new(PendingFs::new("bad-walk"));
+    run(env.vfs.mount_on_namespace(
+        &env.vfs.system_namespace(),
+        &Cred::root(),
+        Rc::new(MountBacking::new(fs.clone(), FsType::TmpFs)),
+        None,
+        "bad-walk",
+        "/opt",
+        MountFlags::default(),
+        0,
+        None,
+    ))
+    .unwrap();
+    let dir = run(fs.mkdir(&Cred::root(), &fs.root(), "one", 0o755)).unwrap();
+    let mut foreign = dir.clone();
+    foreign.handle.fs = FsId("other".into());
+    let mut file = dir.clone();
+    file.metadata.file_type = FileType::File;
+    for (entries, stop) in [
+        (vec![dir.clone(); 3], None),
+        (vec![dir.clone()], None),
+        (vec![dir.clone(), foreign], None),
+        (vec![file, dir.clone()], None),
+        (vec![dir.clone()], Some(Stop::Missing(0))),
+        (vec![dir.clone()], Some(Stop::NotDirectory(0))),
+        (vec![dir.clone()], Some(Stop::Symlink(0))),
+        (vec![], Some(Stop::Symlink(usize::MAX))),
+    ] {
+        fs.walk_reply.replace(Some(Walked { entries, stop }));
+        assert_eq!(
+            run(env.vfs.statat(1, StartAnchor::Root, "/opt/one/two", true)).err(),
+            Some(Errno::EIO)
+        );
+        assert!(fs.walk_reply.borrow().is_none());
     }
 }
 
@@ -1044,6 +1162,9 @@ impl Filesystem for PendingFs {
         dir: &'a Handle,
         names: &'a [String],
     ) -> BoxFuture<'a, Walked> {
+        if let Some(reply) = self.walk_reply.borrow_mut().take() {
+            return Box::pin(async { Ok(reply) });
+        }
         self.inner.walk(cred, dir, names)
     }
     fn parent<'a>(
@@ -1187,6 +1308,9 @@ impl Filesystem for PendingFs {
                 wakers: &self.wakers,
             }
             .await;
+            if self.fail_open_ino.get() == Some(handle.node.ino) {
+                return Err(Errno::EIO);
+            }
             let open = self.inner.open(cred, handle, options).await?;
             self.active_opens.set(self.active_opens.get() + 1);
             Ok(open)

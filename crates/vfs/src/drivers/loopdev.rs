@@ -7,7 +7,7 @@
 //!   - `LOOP_SET_FD` (root only): pins a regular readable `FileRef` (surviving unlink), probes the
 //!     16-byte `OSCOWA1\0` header + 96-byte `OSCOWA1F` footer to classify `"cowpack-v1"` vs `"raw"`,
 //!     and forces `read_only = true` for `"cowpack-v1"` archives or read-only fds.
-//!   - `LOOP_CLR_FD` (root only): refuses `EBUSY` while `mount_count > 0`, otherwise drops the
+//!   - `LOOP_CLR_FD` (root only): refuses `EBUSY` while a mount or open description pins the binding, otherwise drops the
 //!     pinned `FileRef`.
 //!   - `LOOP_GET_STATUS64`: returns [`LoopStatus64`] JSON (`ENXIO` if unbound).
 
@@ -17,6 +17,7 @@ use abi::Errno;
 use abi::contract::loop_ioctl;
 use abi::volume::LoopStatus64;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 /// `rdev` string for `/dev/loop-control`.
@@ -96,6 +97,8 @@ pub struct LoopSlot {
     pub index: usize,
     pub backing: Option<LoopBinding>,
     pub mount_count: usize,
+    generation: u64,
+    opens: HashMap<crate::OpenRef, Option<u64>>,
 }
 
 impl LoopSlot {
@@ -104,6 +107,8 @@ impl LoopSlot {
             index,
             backing: None,
             mount_count: 0,
+            generation: 0,
+            opens: HashMap::new(),
         }
     }
 
@@ -252,7 +257,7 @@ impl LoopRegistry {
         {
             let slots = self.slots.borrow();
             let slot = slots.get(index).ok_or(Errno::ENODEV)?;
-            if slot.backing.is_some() || slot.mount_count > 0 {
+            if slot.backing.is_some() || slot.mount_count > 0 || !slot.opens.is_empty() {
                 return Err(Errno::EBUSY);
             }
         }
@@ -320,6 +325,7 @@ impl LoopRegistry {
             if slot.backing.is_some() {
                 return Err(Errno::EBUSY);
             }
+            slot.generation = slot.generation.checked_add(1).ok_or(Errno::ERANGE)?;
             slot.backing = Some(LoopBinding {
                 file,
                 read_only,
@@ -338,8 +344,18 @@ impl LoopRegistry {
         Ok(status)
     }
 
-    /// Detach `/dev/loop{index}` (`LOOP_CLR_FD`, root only; refuses `EBUSY` while mounted).
+    /// Detach `/dev/loop{index}` (`LOOP_CLR_FD`, root only; refuses `EBUSY` while mounted
+    /// or while any open file description pins the binding).
     pub async fn clr_fd(&self, cred: &Cred, index: usize) -> Result<()> {
+        self.clr_fd_inner(cred, index, None).await
+    }
+
+    async fn clr_fd_inner(
+        &self,
+        cred: &Cred,
+        index: usize,
+        caller_open: Option<&crate::OpenRef>,
+    ) -> Result<()> {
         if cred.identity.id != 0 {
             return Err(Errno::EPERM);
         }
@@ -349,8 +365,17 @@ impl LoopRegistry {
             if slot.backing.is_none() {
                 return Err(Errno::ENXIO);
             }
-            if slot.mount_count > 0 {
+            let pinned_by_other = slot
+                .opens
+                .iter()
+                .any(|(open, pin)| pin.is_some() && caller_open != Some(open));
+            if slot.mount_count > 0 || pinned_by_other {
                 return Err(Errno::EBUSY);
+            }
+            if let Some(caller) = caller_open
+                && let Some(pin) = slot.opens.get_mut(caller)
+            {
+                *pin = None;
             }
             slot.backing.take()
         };
@@ -378,14 +403,21 @@ impl LoopRegistry {
 
     /// Clone the pinned backing `FileRef` + metadata for read-only inspection (`cowfsck /dev/loopN`
     /// or `LoopDeviceBackend::read_device`).
-    fn io_binding(&self, index: usize) -> Result<(FileRef, bool, u64, u64)> {
+    fn io_binding(
+        &self,
+        index: usize,
+        open: Option<&crate::OpenRef>,
+    ) -> Result<(FileRef, bool, u64, u64)> {
         let slots = self.slots.borrow();
-        let binding = slots
-            .get(index)
-            .ok_or(Errno::ENODEV)?
-            .backing
-            .as_ref()
-            .ok_or(Errno::ENXIO)?;
+        let slot = slots.get(index).ok_or(Errno::ENODEV)?;
+        if let Some(open) = open {
+            match slot.opens.get(open) {
+                Some(Some(gen_id)) if *gen_id == slot.generation => {}
+                Some(None) => return Err(Errno::ENXIO),
+                _ => return Err(Errno::EBADF),
+            }
+        }
+        let binding = slot.backing.as_ref().ok_or(Errno::ENXIO)?;
         Ok((
             binding.file.clone(),
             binding.read_only,
@@ -494,11 +526,17 @@ impl LoopRegistry {
                 }
                 let backing_fd: Fd = serde_json::from_slice(payload).map_err(|_| Errno::EINVAL)?;
                 let status = self.set_fd(vfs, pid, idx, backing_fd).await?;
+                let mut slots = self.slots.borrow_mut();
+                if let Some(slot) = slots.get_mut(idx)
+                    && let Some(pin) = slot.opens.get_mut(file.open_ref())
+                {
+                    *pin = Some(slot.generation);
+                }
                 serde_json::to_vec(&status).map_err(|_| Errno::EIO)
             }
             loop_ioctl::LOOP_CLR_FD => {
                 let idx = parse_loop_rdev(rdev).ok_or(Errno::ENOTTY)?;
-                self.clr_fd(&cred, idx).await?;
+                self.clr_fd_inner(&cred, idx, Some(file.open_ref())).await?;
                 Ok(b"null".to_vec())
             }
             loop_ioctl::LOOP_GET_STATUS64 => {
@@ -572,6 +610,55 @@ impl<D> LoopDeviceBackend<D> {
         Self { registry, inner }
     }
 
+    fn read_binding<'a>(
+        binding: Result<(FileRef, bool, u64, u64)>,
+        buf: &'a mut [u8],
+        offset: u64,
+    ) -> BoxFuture<'a, usize> {
+        Box::pin(async move {
+            let (file, _, start, capacity) = binding?;
+            let n = buf
+                .len()
+                .min(usize::try_from(capacity.saturating_sub(offset)).unwrap_or(usize::MAX));
+            if n == 0 {
+                return Ok(0);
+            }
+            file.read_at(&mut buf[..n], start.checked_add(offset).ok_or(Errno::EIO)?)
+                .await
+        })
+    }
+
+    fn write_binding<'a>(
+        binding: Result<(FileRef, bool, u64, u64)>,
+        buf: &'a [u8],
+        at: WriteAt,
+    ) -> BoxFuture<'a, Written> {
+        Box::pin(async move {
+            let (file, read_only, start, capacity) = binding?;
+            if read_only {
+                return Err(Errno::EROFS);
+            }
+            let off = match at {
+                WriteAt::Offset(o) => o,
+                WriteAt::End => capacity,
+            };
+            let n = buf
+                .len()
+                .min(usize::try_from(capacity.saturating_sub(off)).unwrap_or(usize::MAX));
+            if n == 0 && !buf.is_empty() {
+                return Err(Errno::ENOSPC);
+            }
+            let len = file
+                .write_positioned(
+                    file.cred(),
+                    &buf[..n],
+                    WriteAt::Offset(start.checked_add(off).ok_or(Errno::EIO)?),
+                )
+                .await?;
+            Ok(Written { offset: off, len })
+        })
+    }
+
     pub fn registry(&self) -> &LoopRegistry {
         &self.registry
     }
@@ -579,13 +666,29 @@ impl<D> LoopDeviceBackend<D> {
 
 impl<D: DeviceBackend> DeviceBackend for LoopDeviceBackend<D> {
     fn open_device(&self, rdev: &str, cred: &Cred, open: &crate::OpenRef) -> Result<()> {
-        if is_loop_control_rdev(rdev) || parse_loop_rdev(rdev).is_some() {
+        if let Some(idx) = parse_loop_rdev(rdev) {
+            let mut slots = self.registry.slots.borrow_mut();
+            let slot = slots.get_mut(idx).ok_or(Errno::ENODEV)?;
+            let pin = slot.backing.as_ref().map(|_| slot.generation);
+            slot.opens.insert(open.clone(), pin);
+            return Ok(());
+        }
+        if is_loop_control_rdev(rdev) {
             return Ok(());
         }
         self.inner.open_device(rdev, cred, open)
     }
 
     fn release_device(&self, open: &crate::OpenRef) {
+        if self
+            .registry
+            .slots
+            .borrow_mut()
+            .iter_mut()
+            .any(|slot| slot.opens.remove(open).is_some())
+        {
+            return;
+        }
         self.inner.release_device(open);
     }
 
@@ -612,7 +715,10 @@ impl<D: DeviceBackend> DeviceBackend for LoopDeviceBackend<D> {
         buf: &'a mut [u8],
         offset: u64,
     ) -> BoxFuture<'a, usize> {
-        if is_loop_control_rdev(rdev) || parse_loop_rdev(rdev).is_some() {
+        if let Some(idx) = parse_loop_rdev(rdev) {
+            return Self::read_binding(self.registry.io_binding(idx, Some(open)), buf, offset);
+        }
+        if is_loop_control_rdev(rdev) {
             return self.read_device(rdev, buf, offset);
         }
         self.inner.read_open_device(rdev, open, buf, offset)
@@ -625,7 +731,10 @@ impl<D: DeviceBackend> DeviceBackend for LoopDeviceBackend<D> {
         buf: &'a [u8],
         at: WriteAt,
     ) -> BoxFuture<'a, Written> {
-        if is_loop_control_rdev(rdev) || parse_loop_rdev(rdev).is_some() {
+        if let Some(idx) = parse_loop_rdev(rdev) {
+            return Self::write_binding(self.registry.io_binding(idx, Some(open)), buf, at);
+        }
+        if is_loop_control_rdev(rdev) {
             return self.write_device(rdev, buf, at);
         }
         self.inner.write_open_device(rdev, open, buf, at)
@@ -641,17 +750,7 @@ impl<D: DeviceBackend> DeviceBackend for LoopDeviceBackend<D> {
             return Box::pin(async { Err(Errno::EINVAL) });
         }
         if let Some(idx) = parse_loop_rdev(rdev) {
-            return Box::pin(async move {
-                let (file, _, start, capacity) = self.registry.io_binding(idx)?;
-                let n = buf
-                    .len()
-                    .min(usize::try_from(capacity.saturating_sub(offset)).unwrap_or(usize::MAX));
-                if n == 0 {
-                    return Ok(0);
-                }
-                file.read_at(&mut buf[..n], start.checked_add(offset).ok_or(Errno::EIO)?)
-                    .await
-            });
+            return Self::read_binding(self.registry.io_binding(idx, None), buf, offset);
         }
         self.inner.read_device(rdev, buf, offset)
     }
@@ -666,36 +765,38 @@ impl<D: DeviceBackend> DeviceBackend for LoopDeviceBackend<D> {
             return Box::pin(async { Err(Errno::EINVAL) });
         }
         if let Some(idx) = parse_loop_rdev(rdev) {
-            return Box::pin(async move {
-                let (file, read_only, start, capacity) = self.registry.io_binding(idx)?;
-                if read_only {
-                    return Err(Errno::EROFS);
-                }
-                let off = match at {
-                    WriteAt::Offset(o) => o,
-                    WriteAt::End => capacity,
-                };
-                let n = buf
-                    .len()
-                    .min(usize::try_from(capacity.saturating_sub(off)).unwrap_or(usize::MAX));
-                if n == 0 && !buf.is_empty() {
-                    return Err(Errno::ENOSPC);
-                }
-                let len = file
-                    .write_positioned(
-                        file.cred(),
-                        &buf[..n],
-                        WriteAt::Offset(start.checked_add(off).ok_or(Errno::EIO)?),
-                    )
-                    .await?;
-                Ok(Written { offset: off, len })
-            });
+            return Self::write_binding(self.registry.io_binding(idx, None), buf, at);
         }
         self.inner.write_device(rdev, buf, at)
     }
 
+    fn sync_open_device<'a>(
+        &'a self,
+        rdev: &'a str,
+        open: &'a crate::OpenRef,
+    ) -> BoxFuture<'a, ()> {
+        if let Some(idx) = parse_loop_rdev(rdev) {
+            return Box::pin(async move {
+                self.registry
+                    .io_binding(idx, Some(open))?
+                    .0
+                    .sync_all()
+                    .await
+            });
+        }
+        if is_loop_control_rdev(rdev) {
+            return Box::pin(async { Err(Errno::EINVAL) });
+        }
+        self.inner.sync_open_device(rdev, open)
+    }
+
     fn sync_device<'a>(&'a self, rdev: &'a str) -> BoxFuture<'a, ()> {
-        if is_loop_control_rdev(rdev) || parse_loop_rdev(rdev).is_some() {
+        if let Some(idx) = parse_loop_rdev(rdev) {
+            return Box::pin(
+                async move { self.registry.io_binding(idx, None)?.0.sync_all().await },
+            );
+        }
+        if is_loop_control_rdev(rdev) {
             return Box::pin(async { Err(Errno::EINVAL) });
         }
         self.inner.sync_device(rdev)
@@ -821,7 +922,15 @@ mod tests {
 
         // Valid O_RDONLY regular file binds read-only; reads work via /dev/loop0, writes -> EROFS.
         let ro_fd = run(vfs.openat(1, StartAnchor::Root, "/img.bin", abi::O_RDONLY, 0)).unwrap();
+        let unbound = run(vfs.openat(1, StartAnchor::Root, "/dev/loop0", abi::O_RDWR, 0)).unwrap();
         let status = run(loops.set_fd(&vfs, 1, 0, ro_fd)).unwrap();
+        assert_eq!(
+            run(vfs.pread(1, unbound, &mut [0; 1], 0)),
+            Err(Errno::ENXIO)
+        );
+        assert_eq!(run(vfs.write(1, unbound, b"x")), Err(Errno::ENXIO));
+        assert_eq!(run(vfs.fsync(1, unbound)), Err(Errno::ENXIO));
+        run(vfs.close(1, unbound)).unwrap();
         assert!(status.bound);
         assert!(status.read_only);
         assert_eq!(status.archive_format, "raw");
@@ -834,12 +943,41 @@ mod tests {
         assert_eq!(run(vfs.pread(1, lfd, &mut buf, 0)).unwrap(), 16);
         assert_eq!(&buf, b"hello loop world");
         assert_eq!(run(vfs.write(1, lfd, b"nope")), Err(Errno::EROFS));
+        assert_eq!(run(loops.clr_fd(&Cred::root(), 0)), Err(Errno::EBUSY));
+        assert_eq!(loops.ctl_remove(&Cred::root(), 0), Err(Errno::EBUSY));
+        assert_eq!(run(vfs.fsync(1, lfd)), Ok(()));
         run(vfs.close(1, lfd)).unwrap();
 
         // Acquire mount -> LOOP_CLR_FD returns EBUSY until guard drops!
         let (_f, _ro, _fmt, guard) = loops.acquire_mount(0, false).unwrap();
         assert_eq!(run(loops.clr_fd(&Cred::root(), 0)), Err(Errno::EBUSY));
         drop(guard);
+
+        // `ioctl(LOOP_CLR_FD)` via the sole open fd succeeds (matching `losetup -d`), while a
+        // second open fd still blocks detach with `EBUSY`; once detached, the caller fd stays
+        // unpinned (`ENXIO`) even if `/dev/loop0` is later rebound.
+        let ctl_fd = run(vfs.openat(1, StartAnchor::Root, "/dev/loop0", abi::O_RDONLY, 0)).unwrap();
+        let peer_fd = run(vfs.openat(1, StartAnchor::Root, "/dev/loop0", abi::O_RDONLY, 0)).unwrap();
+        assert_eq!(
+            run(loops.ioctl_fd(&vfs, 1, ctl_fd, loop_ioctl::LOOP_CLR_FD, b"")),
+            Err(Errno::EBUSY)
+        );
+        run(vfs.close(1, peer_fd)).unwrap();
+        run(loops.ioctl_fd(&vfs, 1, ctl_fd, loop_ioctl::LOOP_CLR_FD, b"")).unwrap();
+        assert_eq!(loops.get_status64(0), Err(Errno::ENXIO));
+        let img2 = run(vfs.openat(
+            1,
+            StartAnchor::Root,
+            "/img2.bin",
+            abi::O_RDWR | abi::O_CREAT,
+            0o644,
+        ))
+        .unwrap();
+        run(vfs.write(1, img2, b"second-backing!!")).unwrap();
+        run(loops.set_fd(&vfs, 1, 0, img2)).unwrap();
+        assert_eq!(run(vfs.pread(1, ctl_fd, &mut [0; 4], 0)), Err(Errno::ENXIO));
+        run(vfs.close(1, ctl_fd)).unwrap();
+        run(vfs.close(1, img2)).unwrap();
         run(loops.clr_fd(&Cred::root(), 0)).unwrap();
         assert_eq!(loops.get_status64(0), Err(Errno::ENXIO));
     }

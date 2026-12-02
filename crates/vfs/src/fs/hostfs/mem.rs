@@ -966,10 +966,11 @@ impl MetaStore for SimMeta {
     fn reset_to_current(&self, header: StoreHeader, root: InodeRecord) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             let mut m = self.0.borrow_mut();
+            if m.version.is_some() || !m.inodes.is_empty() || m.header.is_some() {
+                return Err(Errno::EIO);
+            }
             m.version = Some(header.format_version);
             m.header = Some(header);
-            m.inodes.clear();
-            m.locks.clear();
             m.inodes.insert(root.ino, root);
             m.strict_commits += 1;
             Ok(())

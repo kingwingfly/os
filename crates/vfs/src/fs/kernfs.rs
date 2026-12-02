@@ -268,9 +268,10 @@ impl<O: KernfsOps> Filesystem for Kernfs<O> {
         })
     }
 
-    fn metadata<'a>(&'a self, _cred: &'a Cred, handle: &'a Handle) -> BoxFuture<'a, Metadata> {
+    fn metadata<'a>(&'a self, cred: &'a Cred, handle: &'a Handle) -> BoxFuture<'a, Metadata> {
         Box::pin(async move {
             let path = self.check_handle(handle)?;
+            self.ops.check_access(cred, &path)?;
             let node = self.ops.resolve(&path).ok_or(Errno::ENOENT)?;
             Ok(self.metadata_of(&node))
         })
@@ -278,12 +279,13 @@ impl<O: KernfsOps> Filesystem for Kernfs<O> {
 
     fn setattr<'a>(
         &'a self,
-        _cred: &'a Cred,
+        cred: &'a Cred,
         handle: &'a Handle,
         attr: &'a SetAttr,
     ) -> BoxFuture<'a, Metadata> {
         Box::pin(async move {
             let path = self.check_handle(handle)?;
+            self.ops.check_access(cred, &path)?;
             let node = self.ops.resolve(&path).ok_or(Errno::ENOENT)?;
             if *attr == SetAttr::default() {
                 return Ok(self.metadata_of(&node));

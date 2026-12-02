@@ -12,7 +12,7 @@ use abi::contract::FsCapabilities;
 use os_core::inode;
 use os_core::permissions::{EXEC, Node, READ};
 use os_core::xattr;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
@@ -27,19 +27,34 @@ pub trait DeviceBackend {
     }
 
     fn fill_random(&self, buf: &mut [u8]) -> Result<()> {
-        // Portable deterministic splitmix64 fallback for pure-Rust tests; browser/native hosts
-        // override with OS CSPRNG (`crypto.getRandomValues` / `getrandom`).
-        let mut state: u64 = 0x9e37_79b9_7f4a_7c15 ^ (buf.len() as u64);
-        for chunk in buf.chunks_mut(8) {
-            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            z ^= z >> 31;
-            let bytes = z.to_le_bytes();
-            chunk.copy_from_slice(&bytes[..chunk.len()]);
+        #[cfg(any(unix, target_os = "wasi"))]
+        if buf.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        #[cfg(all(unix, not(target_os = "wasi")))]
+        {
+            use std::io::Read;
+            std::fs::File::open("/dev/urandom")
+                .and_then(|mut file| file.read_exact(buf))
+                .map_err(|_| Errno::EIO)
+        }
+        #[cfg(target_os = "wasi")]
+        {
+            #[link(wasm_import_module = "wasi_snapshot_preview1")]
+            unsafe extern "C" {
+                fn random_get(buf: *mut u8, len: usize) -> u16;
+            }
+            // SAFETY: the buffer is writable for its entire length.
+            match unsafe { random_get(buf.as_mut_ptr(), buf.len()) } {
+                0 => Ok(()),
+                _ => Err(Errno::EIO),
+            }
+        }
+        #[cfg(not(any(unix, target_os = "wasi")))]
+        {
+            let _ = buf;
+            Err(Errno::EIO)
+        }
     }
 
     fn read_open_device<'a>(
@@ -80,6 +95,10 @@ pub trait DeviceBackend {
         Box::pin(async { Err(Errno::ENXIO) })
     }
 
+    fn sync_open_device<'a>(&'a self, rdev: &'a str, _open: &'a OpenRef) -> BoxFuture<'a, ()> {
+        self.sync_device(rdev)
+    }
+
     fn sync_device<'a>(&'a self, _rdev: &'a str) -> BoxFuture<'a, ()> {
         Box::pin(async { Err(Errno::EINVAL) })
     }
@@ -87,27 +106,7 @@ pub trait DeviceBackend {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DefaultDeviceBackend;
-impl DeviceBackend for DefaultDeviceBackend {
-    fn fill_random(&self, buf: &mut [u8]) -> Result<()> {
-        thread_local! {
-            static SEED: Cell<u64> = const { Cell::new(0x243f_6a88_85a3_08d3) };
-        }
-        SEED.with(|cell| {
-            let mut state = cell.get();
-            for chunk in buf.chunks_mut(8) {
-                state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-                let mut z = state;
-                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-                z ^= z >> 31;
-                let bytes = z.to_le_bytes();
-                chunk.copy_from_slice(&bytes[..chunk.len()]);
-            }
-            cell.set(state);
-        });
-        Ok(())
-    }
-}
+impl DeviceBackend for DefaultDeviceBackend {}
 
 /// Remote character device drivers that require explicit credentialed attachment
 /// (`docs/architecture/contract.md` §2.7). None of these are seeded at standalone boot.
@@ -132,7 +131,7 @@ impl<D: DeviceBackend> DevTmpFs<D> {
         let root = inner.root();
 
         // Seed ONLY instance-local devices at boot (Contract §2.7). Remote drivers
-        // (`archive`, `media`, `present`, `snd`) are attached explicitly with a verified
+        // (`archive`, `media`, `snd`) are attached explicitly with a verified
         // remote credential via `attach_remote`.
         for (name, mode, rdev) in [
             ("null", 0o666, "null"),
@@ -189,7 +188,7 @@ impl<D: DeviceBackend> DevTmpFs<D> {
     }
 
     /// Install a per-caller authorization check for opening attached remote device nodes
-    /// (`archive`, `media`, `present`, `snd`). `stat`/`lookup` remain permitted on attached nodes.
+    /// (`archive`, `media`, `snd`). `stat`/`lookup` remain permitted on attached nodes.
     pub fn set_remote_open_hook(&self, hook: RemoteDeviceOpenHook) {
         *self.remote_open_hook.borrow_mut() = Some(hook);
     }
@@ -312,7 +311,7 @@ impl<D: DeviceBackend> DevTmpFs<D> {
         Ok(())
     }
 
-    /// Explicitly attach a remote device driver (`archive`, `media`, `present`, or `snd`)
+    /// Explicitly attach a remote device driver (`archive`, `media`, or `snd`)
     /// after verifying a non-empty remote credential/scope handle.
     pub fn attach_remote(&self, driver: &str, mode: u16, credential_scope: &str) -> Result<()> {
         if !REMOTE_DEVICE_DRIVERS.contains(&driver) {
@@ -720,7 +719,7 @@ impl<D: DeviceBackend> Filesystem for DevTmpFs<D> {
                     return Err(Errno::EBADF);
                 }
                 let rdev = meta.rdev.unwrap_or_default();
-                return self.backend.sync_device(&rdev).await;
+                return self.backend.sync_open_device(&rdev, open).await;
             }
             self.inner.sync_all(open).await
         })
@@ -1590,6 +1589,50 @@ impl<D: DeviceBackend> Filesystem for DevPtsFs<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn urandom<D: DeviceBackend>(backend: D) -> Result<[u8; 16]> {
+        let dev = DevTmpFs::new(FsId("test".into()), 1, Box::new(|| (0, 0)), backend);
+        let cred = Cred::root();
+        let entry = now_or_never(dev.lookup(&cred, &dev.root(), "urandom")).unwrap()?;
+        let open =
+            now_or_never(dev.open(&cred, &entry.handle, OpenOptions::new().read(true))).unwrap()?;
+        let mut bytes = [0; 16];
+        assert_eq!(
+            now_or_never(dev.read_at(&open, &mut bytes, 0)).unwrap()?,
+            bytes.len()
+        );
+        Ok(bytes)
+    }
+
+    #[test]
+    fn urandom_propagates_entropy_failure() {
+        struct Fails;
+        impl DeviceBackend for Fails {
+            fn fill_random(&self, _: &mut [u8]) -> Result<()> {
+                Err(Errno::EIO)
+            }
+        }
+        assert_eq!(urandom(Fails), Err(Errno::EIO));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn urandom_uses_system_entropy() {
+        struct Inherited;
+        impl DeviceBackend for Inherited {}
+        assert_ne!(
+            urandom(Inherited).unwrap(),
+            [
+                56, 105, 235, 132, 20, 112, 81, 248, 109, 95, 190, 206, 126, 186, 210, 25
+            ]
+        );
+        assert_ne!(
+            urandom(DefaultDeviceBackend).unwrap(),
+            [
+                33, 162, 190, 74, 159, 246, 176, 44, 137, 137, 20, 35, 71, 3, 23, 148
+            ]
+        );
+    }
 
     #[test]
     fn boot_seeding_omits_remote_devices_and_attach_requires_credential() {

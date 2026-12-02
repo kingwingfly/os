@@ -1,8 +1,8 @@
 //! Framed osfs v2 client for a connected byte stream. Multiple VFS futures
 //! can poll the same connection. Only the request that lost an unacknowledged
 //! mutation reports an uncertain write.
+use super::sharefs::{ShareError, ShareFs, ShareFuture, ShareTransport};
 use crate::mount::ProviderState;
-use crate::sharefs::{ShareError, ShareFs, ShareFuture, ShareTransport};
 use crate::*;
 use abi::export_ctl::*;
 use abi::{Bytes, Errno};

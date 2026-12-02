@@ -247,18 +247,16 @@ pub struct MountBackendError {
     pub hint: String,
 }
 
-/// Wire wrapper accepting both legacy bare `Errno` and structured [`MountBackendError`].
+/// Wire wrapper for structured [`MountBackendError`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum MountBackendErrorWire {
-    Bare(Errno),
     Structured(MountBackendError),
 }
 
 impl MountBackendErrorWire {
     pub fn into_error(self) -> Error {
         match self {
-            Self::Bare(e) => e.into(),
             Self::Structured(err) => {
                 let mut parts = Vec::new();
                 if !err.message.is_empty() {
@@ -552,5 +550,19 @@ impl SourceKind {
             Self::Cloud => "cloud",
             Self::Image => "image",
         }
+    }
+}
+
+#[cfg(test)]
+mod error_wire_tests {
+    use super::*;
+
+    #[test]
+    fn backend_errors_require_a_structured_payload() {
+        let errno = serde_json::to_value(Errno::EIO).unwrap();
+        assert!(serde_json::from_value::<MountBackendErrorWire>(errno.clone()).is_err());
+        let error: MountBackendErrorWire =
+            serde_json::from_value(serde_json::json!({"errno": errno})).unwrap();
+        assert_eq!(error.into_error().errno, Errno::EIO);
     }
 }

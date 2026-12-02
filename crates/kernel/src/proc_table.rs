@@ -11,8 +11,6 @@
 //! - Dropping local privilege via `set_cred` clears any ambient `RemoteCredRef` unless an explicit
 //!   lower-identity remote credential is passed, returning any token whose last live local holder
 //!   just dropped it so the host revokes it immediately over `ServiceAuth v2`.
-#[allow(unused_imports)]
-use os_net_policy::{RemoteScopeExt, NetScopeExt};
 use crate::local_cgroups::{
     CgroupSetEffect, CgroupTable, align_memory, normalize_cgroup_path, runtime_enforces_memory,
 };
@@ -24,6 +22,7 @@ use abi::{
     SIGHUP, SIGKILL, SIGSTOP, SIGTSTP, Target, exit_status, signal_status,
 };
 use os_core::permissions::Identity;
+use os_net_policy::RemoteScopeExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -101,7 +100,7 @@ impl LocalCred {
 
 /// Monotonic intersection of two `RemoteScope` capability grants.
 pub fn intersect_remote_scope(a: &RemoteScope, b: &RemoteScope) -> RemoteScope {
-    b.attenuate(a)
+    a.attenuate(b)
 }
 
 /// Exclusive wait owner assigned to a process at spawn/fork time so host reaping and PID 1
@@ -516,8 +515,8 @@ impl LocalProcessTable {
             if p.cred.remote.as_ref().is_some_and(|r| r.token == token) {
                 p.cred.remote = None;
                 p.cred.cloud_access = false;
-                if p.cred.allowed_remote_scope.is_some() {
-                    p.cred.allowed_remote_scope = Some(RemoteScope::default());
+                if let Some(cap) = &mut p.cred.allowed_remote_scope {
+                    *cap = intersect_remote_scope(cap, &RemoteScope::default());
                 }
             }
         }
@@ -795,6 +794,11 @@ impl LocalProcessTable {
         let (updated, dropped_token) = {
             let proc = self.procs.get_mut(&pid).ok_or(Errno::ESRCH)?;
             let old_token = proc.cred.remote.as_ref().map(|r| r.token.clone());
+            if let (Some(cap), Some(remote)) = (&proc.cred.allowed_remote_scope, &spec.new_remote)
+                && !cap.contains(&remote.scope)
+            {
+                return Err(Errno::EPERM.into());
+            }
             proc.path = spec.path;
             proc.argv = spec.argv;
             proc.births_at_exec = self.last_birth;
@@ -1824,60 +1828,23 @@ impl LocalProcessTable {
                 return Err(Errno::ESRCH.into());
             }
             let effective = match &proc.cred.allowed_remote_scope {
-                Some(existing) => intersect_remote_scope(existing, &scope),
+                Some(existing) => {
+                    if !existing.contains(&scope) {
+                        return Err(Errno::EPERM.into());
+                    }
+                    let narrowed = intersect_remote_scope(existing, &scope);
+                    if !existing.contains(&narrowed) {
+                        return Err(Errno::EPERM.into());
+                    }
+                    narrowed
+                }
                 None => scope,
             };
             let old_token = proc.cred.remote.as_ref().map(|r| r.token.clone());
             proc.cred.cloud_access &= effective.cloud_fs;
-            let clear_remote = match &proc.cred.remote {
-                Some(rem) => {
-                    (rem.cloud_access && !effective.cloud_fs)
-                        || (rem.scope.cloud_fs && !effective.cloud_fs)
-                        || (rem.scope.containers && !effective.containers)
-                        || (rem.scope.relay && !effective.relay)
-                        || (rem.scope.volumes
-                            && (!effective.volumes
-                                || (!rem.scope.volumes_ro && effective.volumes_ro)
-                                || (!effective.volume_ids.is_empty()
-                                    && (rem.scope.volume_ids.is_empty()
-                                        || rem
-                                            .scope
-                                            .volume_ids
-                                            .iter()
-                                            .any(|id| !effective.volume_ids.contains(id))))))
-                        || rem
-                            .scope
-                            .devices
-                            .iter()
-                            .any(|d| !effective.allows_device(d))
-                        || (rem.scope.registry_pull && !effective.registry_pull)
-                        || (rem.scope.registry_push && !effective.registry_push)
-                        || ((rem.scope.registry_pull || rem.scope.registry_push)
-                            && !effective.registry_repos.is_empty()
-                            && (rem.scope.registry_repos.is_empty()
-                                || rem.scope.registry_repos.iter().any(|r| {
-                                    !effective
-                                        .registry_repos
-                                        .iter()
-                                        .any(|cap| abi::auth_v2::repo_pattern_covers(cap, r))
-                                })))
-                        || (rem.scope.has_net()
-                            && match (&rem.scope.net, &effective.net) {
-                                (Some(rnet), Some(enet)) => {
-                                    enet.attenuate(rnet).as_ref() != Some(rnet)
-                                }
-                                (Some(_), None) => true,
-                                (None, _) => false,
-                            })
-                        || (rem.scope.has_overlay()
-                            && match (&rem.scope.overlay, &effective.overlay) {
-                                (Some(rov), Some(eov)) => eov.attenuate(rov).as_ref() != Some(rov),
-                                (Some(_), None) => true,
-                                (None, _) => false,
-                            })
-                }
-                None => false,
-            };
+            let clear_remote = proc.cred.remote.as_ref().is_some_and(|rem| {
+                (rem.cloud_access && !effective.cloud_fs) || !effective.contains(&rem.scope)
+            });
             if clear_remote || effective.is_empty() {
                 proc.cred.remote = None;
             }
@@ -1955,8 +1922,12 @@ impl LocalProcessTable {
             // Monotonic cloud_access: explicit_remote can never re-enable cloud_access on a
             // process that already has `cloud_access == false`.
             if let Some(ref rem) = explicit_remote
-                && rem.cloud_access
-                && !prev_cloud_access
+                && ((rem.cloud_access && !prev_cloud_access)
+                    || proc
+                        .cred
+                        .allowed_remote_scope
+                        .as_ref()
+                        .is_some_and(|cap| !cap.contains(&rem.scope)))
             {
                 return Err(Errno::EPERM.into());
             }
@@ -1973,8 +1944,8 @@ impl LocalProcessTable {
                     // `set_remote_scope_cap` and `os-native` `login`/`sudo` are not poisoned).
                     proc.cred.remote = None;
                     proc.cred.cloud_access = false;
-                    if proc.cred.allowed_remote_scope.is_some() {
-                        proc.cred.allowed_remote_scope = Some(RemoteScope::default());
+                    if let Some(cap) = &mut proc.cred.allowed_remote_scope {
+                        *cap = intersect_remote_scope(cap, &RemoteScope::default());
                     }
                 }
                 None => {}
@@ -2019,8 +1990,12 @@ impl LocalProcessTable {
                 return Err(Errno::EPERM.into());
             }
             if let Some(ref rem) = explicit_remote
-                && rem.cloud_access
-                && !prev_cloud_access
+                && ((rem.cloud_access && !prev_cloud_access)
+                    || proc
+                        .cred
+                        .allowed_remote_scope
+                        .as_ref()
+                        .is_some_and(|cap| !cap.contains(&rem.scope)))
             {
                 return Err(Errno::EPERM.into());
             }
@@ -2052,8 +2027,8 @@ impl LocalProcessTable {
                 return Vec::new();
             };
             proc.cred.cloud_access = false;
-            if proc.cred.allowed_remote_scope.is_some() {
-                proc.cred.allowed_remote_scope = Some(RemoteScope::default());
+            if let Some(cap) = &mut proc.cred.allowed_remote_scope {
+                *cap = intersect_remote_scope(cap, &RemoteScope::default());
             }
             proc.cred.remote.take().map(|r| r.token)
         };
@@ -2211,9 +2186,12 @@ impl LocalProcessTable {
         if target_proc.state == ProcState::Zombie {
             return Err(Errno::ESRCH.into());
         }
-        let dest = self
-            .cgroups
-            .authorize_attach(cred, target_proc.cred.identity.id, path)?;
+        let dest = self.cgroups.authorize_migration(
+            cred,
+            target_proc.cred.identity.id,
+            &target_proc.cgroup,
+            path,
+        )?;
         if dest == target_proc.cgroup {
             return Ok(());
         }
@@ -2731,7 +2709,8 @@ mod tests {
         )
         .unwrap();
         let worker = t.fork("host-a", sup.pid, false, 102).unwrap();
-        t.cgroup_attach(&ann, worker.pid, "/user/sup-unit").unwrap();
+        t.cgroup_attach(&Identity::root(), worker.pid, "/user/sup-unit")
+            .unwrap();
 
         // Supervisor exits -> worker in process-lifetime cgroup is SIGKILLed automatically.
         let out = t.exit("host-a", sup.pid, 0, None, 103).unwrap();
@@ -3302,6 +3281,155 @@ mod tests {
     }
 
     #[test]
+    fn remote_credential_installation_obeys_all_scope_pins() {
+        let cap = RemoteScope {
+            cloud_fs: true,
+            cluster_read: true,
+            cluster_prefixes: vec!["nodes/*".into()],
+            cluster_node_id: Some("n1".into()),
+            org_id: Some("org:a".into()),
+            namespace_id: Some("ns:a".into()),
+            sysroot_id: Some("sr:a".into()),
+            sysroot_ro: true,
+            policy_epoch: Some(9),
+            ..Default::default()
+        };
+        for bad in [
+            RemoteScope {
+                cluster_write: true,
+                ..cap.clone()
+            },
+            RemoteScope {
+                cluster_lease: true,
+                ..cap.clone()
+            },
+            RemoteScope {
+                cluster_watch: true,
+                ..cap.clone()
+            },
+            RemoteScope {
+                cluster_compact: true,
+                ..cap.clone()
+            },
+            RemoteScope {
+                cluster_prefixes: vec![],
+                ..cap.clone()
+            },
+            RemoteScope {
+                cluster_node_id: None,
+                ..cap.clone()
+            },
+            RemoteScope {
+                org_id: Some("org:b".into()),
+                ..cap.clone()
+            },
+            RemoteScope {
+                namespace_id: None,
+                ..cap.clone()
+            },
+            RemoteScope {
+                sysroot_id: None,
+                ..cap.clone()
+            },
+            RemoteScope {
+                sysroot_ro: false,
+                ..cap.clone()
+            },
+            RemoteScope {
+                policy_epoch: Some(10),
+                ..cap.clone()
+            },
+            RemoteScope {
+                policy_epoch: None,
+                ..cap.clone()
+            },
+        ] {
+            let mut t = table_with_init();
+            let mut rem = remote("broad", 1000, true);
+            rem.scope = bad.clone();
+            let cred = LocalCred::with_remote(id(1000), 0o022, rem.clone());
+            let p = t
+                .spawn(SpawnSpec::new("/bin/app", cred, "host-a"), 100)
+                .unwrap();
+            assert_eq!(
+                t.set_remote_scope_cap("host-a", p.pid, cap.clone())
+                    .unwrap(),
+                ["broad"]
+            );
+            assert_eq!(
+                t.set_remote_scope_cap("host-a", p.pid, bad)
+                    .unwrap_err()
+                    .errno,
+                Errno::EPERM
+            );
+            assert_eq!(
+                t.set_cred("host-a", p.pid, id(1000), Some(rem.clone()))
+                    .unwrap_err()
+                    .errno,
+                Errno::EPERM
+            );
+            assert_eq!(
+                t.reexec(
+                    "host-a",
+                    p.pid,
+                    ReexecSpec {
+                        path: "/bin/other".into(),
+                        argv: vec![],
+                        env: vec![],
+                        cwd: None,
+                        runtime: None,
+                        cloud_access: true,
+                        new_remote: Some(rem),
+                    },
+                    101
+                )
+                .unwrap_err()
+                .errno,
+                Errno::EPERM
+            );
+            let proc = t.proc(p.pid).unwrap();
+            assert_eq!(proc.path, "/bin/app");
+            assert!(proc.cred.remote.is_none());
+        }
+    }
+
+    #[test]
+    fn migrations_require_write_authority_on_source_destination_and_common_ancestor() {
+        let mut t = table_with_init();
+        let owner = id(1000);
+        let root = Identity::root();
+        let p = t
+            .spawn(
+                SpawnSpec::new(
+                    "/bin/app",
+                    LocalCred::local_only(owner.clone(), 0o022),
+                    "host-a",
+                ),
+                100,
+            )
+            .unwrap();
+        for path in ["/user/a", "/user/b", "/user/a/one", "/user/a/two"] {
+            t.cgroup_create(&owner, Some(p.pid), path, None, None)
+                .unwrap();
+        }
+        t.cgroup_create(&root, None, "/user/restricted", None, None)
+            .unwrap();
+        t.cgroup_attach(&root, p.pid, "/user/restricted").unwrap();
+        for dest in ["/user", "/user/a"] {
+            assert_eq!(
+                t.cgroup_attach(&owner, p.pid, dest).unwrap_err().errno,
+                Errno::EACCES
+            );
+        }
+        t.cgroup_attach(&root, p.pid, "/user/a/one").unwrap();
+        assert_eq!(
+            t.cgroup_attach(&owner, p.pid, "/user/b").unwrap_err().errno,
+            Errno::EACCES
+        );
+        t.cgroup_attach(&owner, p.pid, "/user/a/two").unwrap();
+    }
+
+    #[test]
     fn restricting_a_volume_revokes_the_previously_issued_bearer() {
         for scope in [
             RemoteScope {
@@ -3357,9 +3485,12 @@ mod tests {
         assert!(after.cred.allowed_remote_scope.as_ref().unwrap().is_empty());
 
         // Attempting to widen back to full stays capped at empty!
-        let _ = t
-            .set_remote_scope_cap("host-a", p.pid, RemoteScope::full())
-            .unwrap();
+        assert_eq!(
+            t.set_remote_scope_cap("host-a", p.pid, RemoteScope::full())
+                .unwrap_err()
+                .errno,
+            Errno::EPERM
+        );
         assert!(
             t.proc(p.pid)
                 .unwrap()

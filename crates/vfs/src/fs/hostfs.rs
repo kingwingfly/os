@@ -253,8 +253,7 @@ pub trait MetaStore {
     /// schema changes still fail cleanly with `Errno::EPROTONOSUPPORT` instead of a parse error.
     fn read_version(&self) -> BoxFuture<'_, Option<u32>>;
     fn read_header(&self) -> BoxFuture<'_, Option<StoreHeader>>;
-    /// Clear metadata/lock records only (never user files) and write `header` + `root` with strict
-    /// durability.
+    /// Initialize a fresh profile with its first header and root, with strict durability.
     fn reset_to_current(&self, header: StoreHeader, root: InodeRecord) -> BoxFuture<'_, ()>;
     /// Mint a fresh profile-local UUID string when initializing an unversioned store.
     fn mint_uuid(&self) -> BoxFuture<'_, String>;
@@ -355,27 +354,12 @@ impl<T: HostTree, M: MetaStore, L: ProfileLocks> HostFs<T, M, L> {
         let uuid = {
             let _mint_guard = locks.acquire("os-fs-mint", LockKind::Exclusive).await?;
             match meta.read_version().await? {
-                Some(v) if v > STORE_FORMAT_VERSION => return Err(Errno::EPROTONOSUPPORT),
-                Some(v) if v < STORE_FORMAT_VERSION => {
-                    let uuid = match meta.read_header().await.ok().flatten() {
-                        Some(h) if !h.uuid.is_empty() => h.uuid,
-                        _ => meta.mint_uuid().await?,
-                    };
-                    let now = clock();
-                    let root = Self::default_root(&grant, now);
-                    let header = StoreHeader {
-                        format_version: STORE_FORMAT_VERSION,
-                        uuid: uuid.clone(),
-                        next_ino: ROOT_INO + 1,
-                        next_open_id: 1,
-                        pending_rename: None,
-                        pending_truncate: None,
-                    };
-                    meta.reset_to_current(header, root).await?;
-                    uuid
-                }
+                Some(v) if v != STORE_FORMAT_VERSION => return Err(Errno::EPROTONOSUPPORT),
                 Some(_) => {
                     let header = meta.read_header().await?.ok_or(Errno::EIO)?;
+                    if header.format_version != STORE_FORMAT_VERSION {
+                        return Err(Errno::EPROTONOSUPPORT);
+                    }
                     if meta.get_inode(ROOT_INO).await?.is_none() {
                         let now = clock();
                         let root = Self::default_root(&grant, now);
@@ -391,6 +375,16 @@ impl<T: HostTree, M: MetaStore, L: ProfileLocks> HostFs<T, M, L> {
                     header.uuid
                 }
                 None => {
+                    if let Some(header) = meta.read_header().await? {
+                        return Err(if header.format_version == STORE_FORMAT_VERSION {
+                            Errno::EIO
+                        } else {
+                            Errno::EPROTONOSUPPORT
+                        });
+                    }
+                    if meta.get_inode(ROOT_INO).await?.is_some() {
+                        return Err(Errno::EIO);
+                    }
                     let uuid = meta.mint_uuid().await?;
                     let now = clock();
                     let root = Self::default_root(&grant, now);

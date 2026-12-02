@@ -6,11 +6,13 @@
 //! - [`EpollFd`] (`fs/eventpoll.c` -> `anon_inode:[eventpoll]`)
 //! - [`PidFd`] (`kernel/fork.c` -> `anon_inode:[pidfd]`)
 
-use crate::{Fd, Result};
+use crate::file::WaitQueue;
+use crate::{BoxFuture, Fd, Result};
 use abi::Errno;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
+use std::task::Poll;
 
 /// Operations implemented by an `anon_inodefs` kernel object.
 pub trait AnonInodeOps {
@@ -20,11 +22,30 @@ pub trait AnonInodeOps {
     fn write(&self, _buf: &[u8], _nonblock: bool) -> Result<usize> {
         Err(Errno::EINVAL)
     }
+    fn read_async<'a>(&'a self, buf: &'a mut [u8], nonblock: bool) -> BoxFuture<'a, usize> {
+        Box::pin(async move { self.read(buf, nonblock) })
+    }
+    fn write_async<'a>(&'a self, buf: &'a [u8], nonblock: bool) -> BoxFuture<'a, usize> {
+        Box::pin(async move { self.write(buf, nonblock) })
+    }
     /// Extra lines appended to `/proc/<pid>/fdinfo/<fd>` (e.g. `eventfd-count:`, `Pid:`, `tfd:`).
     fn fdinfo(&self) -> Option<String> {
         None
     }
     fn on_close(&self) {}
+}
+
+async fn wait_io(
+    queue: &WaitQueue,
+    nonblock: bool,
+    mut attempt: impl FnMut() -> Result<usize>,
+) -> Result<usize> {
+    queue
+        .wait(|| match attempt() {
+            Err(Errno::EAGAIN) if !nonblock => Poll::Pending,
+            result => Poll::Ready(result),
+        })
+        .await
 }
 
 /// Anonymous kernel inode payload attached to an `anon_inodefs`-backed [`crate::File`].
@@ -39,6 +60,8 @@ pub struct AnonInodeFile {
 pub struct EventFd {
     counter: Cell<u64>,
     semaphore: bool,
+    readers: WaitQueue,
+    writers: WaitQueue,
 }
 
 impl EventFd {
@@ -48,6 +71,8 @@ impl EventFd {
         Rc::new(Self {
             counter: Cell::new(initval.min(Self::MAX_COUNTER)),
             semaphore,
+            readers: WaitQueue::default(),
+            writers: WaitQueue::default(),
         })
     }
 
@@ -64,6 +89,16 @@ impl EventFd {
 }
 
 impl AnonInodeOps for EventFd {
+    fn read_async<'a>(&'a self, buf: &'a mut [u8], nonblock: bool) -> BoxFuture<'a, usize> {
+        Box::pin(wait_io(&self.readers, nonblock, move || {
+            self.read(buf, true)
+        }))
+    }
+    fn write_async<'a>(&'a self, buf: &'a [u8], nonblock: bool) -> BoxFuture<'a, usize> {
+        Box::pin(wait_io(&self.writers, nonblock, move || {
+            self.write(buf, true)
+        }))
+    }
     fn read(&self, buf: &mut [u8], _nonblock: bool) -> Result<usize> {
         if buf.len() < 8 {
             return Err(Errno::EINVAL);
@@ -80,6 +115,7 @@ impl AnonInodeOps for EventFd {
             cur
         };
         buf[..8].copy_from_slice(&out.to_le_bytes());
+        self.writers.wake_all();
         Ok(8)
     }
 
@@ -96,6 +132,7 @@ impl AnonInodeOps for EventFd {
             return Err(Errno::EAGAIN);
         }
         self.counter.set(cur + add);
+        self.readers.wake_all();
         Ok(8)
     }
 
@@ -105,6 +142,8 @@ impl AnonInodeOps for EventFd {
 }
 
 /// Linux `timerfd_create(2)` (`anon_inode:[timerfd]`).
+/// The injected clock is sampled on demand. A blocking timer read needs a
+/// host deadline notification to wake it when time advances.
 pub struct TimerFd {
     clock_id: u32,
     now_ns: Rc<dyn Fn() -> u64>,
@@ -216,6 +255,7 @@ pub struct QueuedSignal {
 pub struct SignalFd {
     mask: Cell<u64>,
     queue: RefCell<VecDeque<QueuedSignal>>,
+    readers: WaitQueue,
 }
 
 impl SignalFd {
@@ -223,6 +263,7 @@ impl SignalFd {
         Rc::new(Self {
             mask: Cell::new(mask),
             queue: RefCell::new(VecDeque::new()),
+            readers: WaitQueue::default(),
         })
     }
 
@@ -244,6 +285,7 @@ impl SignalFd {
             return false;
         }
         self.queue.borrow_mut().push_back(sig);
+        self.readers.wake_all();
         true
     }
 
@@ -256,6 +298,11 @@ impl SignalFd {
 }
 
 impl AnonInodeOps for SignalFd {
+    fn read_async<'a>(&'a self, buf: &'a mut [u8], nonblock: bool) -> BoxFuture<'a, usize> {
+        Box::pin(wait_io(&self.readers, nonblock, move || {
+            self.read(buf, true)
+        }))
+    }
     fn read(&self, buf: &mut [u8], _nonblock: bool) -> Result<usize> {
         if buf.len() < SIGNALFD_SIGINFO_SIZE {
             return Err(Errno::EINVAL);
@@ -373,5 +420,44 @@ impl PidFd {
 impl AnonInodeOps for PidFd {
     fn fdinfo(&self) -> Option<String> {
         Some(format!("Pid:\t{}\n", self.pid))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::task::{Context, Waker};
+
+    #[test]
+    fn event_and_signal_reads_deregister_on_cancellation_and_delivery() {
+        let event = EventFd::new(0, false);
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut buf = [0; 8];
+        for _ in 0..2 {
+            let mut read = event.read_async(&mut buf, false);
+            assert!(read.as_mut().poll(&mut cx).is_pending());
+            assert!(read.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(event.readers.len(), 1);
+            drop(read);
+            assert_eq!(event.readers.len(), 0);
+        }
+        let mut read = event.read_async(&mut buf, false);
+        assert!(read.as_mut().poll(&mut cx).is_pending());
+        event.write(&1u64.to_le_bytes(), true).unwrap();
+        assert_eq!(read.as_mut().poll(&mut cx), Poll::Ready(Ok(8)));
+        let signal = SignalFd::new(1);
+        let mut info = [0; SIGNALFD_SIGINFO_SIZE];
+        let mut read = signal.read_async(&mut info, false);
+        assert!(read.as_mut().poll(&mut cx).is_pending());
+        assert!(signal.deliver(QueuedSignal {
+            signo: 1,
+            sender_pid: 7,
+            sender_uid: 1000
+        }));
+        assert_eq!(
+            read.as_mut().poll(&mut cx),
+            Poll::Ready(Ok(SIGNALFD_SIGINFO_SIZE))
+        );
+        assert_eq!(signal.readers.len(), 0);
     }
 }

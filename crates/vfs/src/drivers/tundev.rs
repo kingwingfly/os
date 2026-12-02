@@ -926,6 +926,18 @@ impl<D: DeviceBackend> DeviceBackend for TunDeviceBackend<D> {
         self.inner.write_device(rdev, buf, at)
     }
 
+    fn sync_open_device<'a>(
+        &'a self,
+        rdev: &'a str,
+        open: &'a crate::OpenRef,
+    ) -> BoxFuture<'a, ()> {
+        if rdev == TUN_RDEV {
+            self.sync_device(rdev)
+        } else {
+            self.inner.sync_open_device(rdev, open)
+        }
+    }
+
     fn sync_device<'a>(&'a self, rdev: &'a str) -> BoxFuture<'a, ()> {
         if rdev == TUN_RDEV {
             return Box::pin(async { Err(Errno::EINVAL) });

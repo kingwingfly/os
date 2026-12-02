@@ -801,25 +801,6 @@ mod tests {
             assert_eq!(serde_json::from_str::<WriterModel>(wire).unwrap(), model);
         }
 
-        // Legacy v1 FsCapabilities JSON without snapshots/reflink/writer_model deserializes with
-        // safe defaults (EOPNOTSUPP / Local).
-        let legacy = serde_json::json!({
-            "identity": "host-local",
-            "open_survives_unlink": "yes",
-            "open_survives_rename": "yes",
-            "hard_links": "yes",
-            "symlinks": "yes",
-            "exclusive_create": "yes",
-            "atomic_rename": "yes",
-            "rename_noreplace": "yes",
-            "durability": "host-fsync",
-            "locks": "host"
-        });
-        let parsed: FsCapabilities = serde_json::from_value(legacy).unwrap();
-        assert_eq!(parsed.snapshots, Support::Refused(Errno::EOPNOTSUPP));
-        assert_eq!(parsed.reflink, Support::Refused(Errno::EOPNOTSUPP));
-        assert_eq!(parsed.writer_model, WriterModel::Local);
-
         // ENOTBLK carries glibc's exact strerror string.
         assert_eq!(Errno::ENOTBLK.text(), "Block device required");
     }

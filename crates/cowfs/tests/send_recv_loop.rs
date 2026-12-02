@@ -1154,14 +1154,26 @@ fn c07_c08_c09_cowpack_loop_device_mount_lifecycle_and_corruption_detection() {
         Errno::EBUSY
     );
 
-    // Unmount -> detach succeeds -> subsequent `LOOP_GET_STATUS64` returns `ENXIO`!
+    // Unmount: a second open loop fd still blocks `LOOP_CLR_FD` (`EBUSY`), while detaching via
+    // the sole open `loop0_fd` (as `losetup -d` does) succeeds and unpins `loop0_fd` (`ENXIO`)!
     run(vfs.umount2(1, "/mnt/pkg", 0)).unwrap();
+    let other_loop_fd = run(vfs.openat(1, StartAnchor::Root, "/dev/loop0", abi::O_RDONLY, 0)).unwrap();
+    assert_eq!(
+        run(loop_reg.ioctl_fd(&vfs, 1, loop0_fd, loop_ioctl::LOOP_CLR_FD, b"")).unwrap_err(),
+        Errno::EBUSY
+    );
+    run(vfs.close(1, other_loop_fd)).unwrap();
     run(loop_reg.ioctl_fd(&vfs, 1, loop0_fd, loop_ioctl::LOOP_CLR_FD, b"")).unwrap();
     assert_eq!(
         run(loop_reg.ioctl_fd(&vfs, 1, loop0_fd, loop_ioctl::LOOP_GET_STATUS64, b"")).unwrap_err(),
         Errno::ENXIO
     );
+    assert_eq!(
+        run(vfs.pread(1, loop0_fd, &mut [0; 1], 0)).unwrap_err(),
+        Errno::ENXIO
+    );
     run(vfs.close(1, loop0_fd)).unwrap();
+    assert_eq!(loop_reg.get_status64(0).unwrap_err(), Errno::ENXIO);
 
     // C-09: Corruption detection on `.cowpack` (header, pack data block, index, footer)!
     let header_flip_off = 0usize;
@@ -1812,7 +1824,7 @@ fn stream_requires_order_provenance_reachability_and_safe_inode_metadata() {
     let Node::Leaf { entries } = Node::decode_verified(&leaf.0, &leaf.1).unwrap() else {
         panic!()
     };
-    for ino in [2, 999] {
+    for ino in [os_cowfs::ROOT_INO, 2, 999] {
         let mut entries = entries.clone();
         entries.push(LeafEntry {
             key: TreeKey::orphan_item(ino),
@@ -1831,6 +1843,79 @@ fn stream_requires_order_provenance_reachability_and_safe_inode_metadata() {
                 &node_stream(&StreamHeader::full("src", root.0), &[bad, root])
             ),
             Err(Errno::EIO)
+        );
+    }
+    for defect in [
+        "unknown kind",
+        "missing ref",
+        "extra ref",
+        "link count",
+        "overlap",
+        "directory extent",
+    ] {
+        let mut entries = entries.clone();
+        match defect {
+            "unknown kind" => entries.push(LeafEntry {
+                key: TreeKey::new(2, 0xfb, vec![]),
+                value: vec![],
+            }),
+            "missing ref" => entries.retain(|e| e.key.kind != cowtree::KIND_INODE_REF),
+            "extra ref" => entries.push(LeafEntry {
+                key: TreeKey::inode_ref(2, os_cowfs::ROOT_INO, "absent"),
+                value: vec![],
+            }),
+            "link count" => {
+                let e = entries
+                    .iter_mut()
+                    .find(|e| e.key == TreeKey::inode_item(2))
+                    .unwrap();
+                let mut item = os_cowfs::inode::InodeItem::decode(&e.value).unwrap();
+                item.nlink += 1;
+                e.value = item.encode();
+            }
+            "overlap" => {
+                let e = entries
+                    .iter_mut()
+                    .find(|e| e.key == TreeKey::inode_item(2))
+                    .unwrap();
+                let mut item = os_cowfs::inode::InodeItem::decode(&e.value).unwrap();
+                item.size = 3;
+                e.value = item.encode();
+                let e = entries
+                    .iter_mut()
+                    .find(|e| e.key == TreeKey::extent_data(2, 0))
+                    .unwrap();
+                e.value = os_cowfs::inode::ExtentDataValue::Inline(vec![1, 2])
+                    .encode()
+                    .unwrap();
+                entries.push(LeafEntry {
+                    key: TreeKey::extent_data(2, 1),
+                    value: os_cowfs::inode::ExtentDataValue::Inline(vec![3])
+                        .encode()
+                        .unwrap(),
+                });
+            }
+            _ => entries.push(LeafEntry {
+                key: TreeKey::extent_data(os_cowfs::ROOT_INO, 0),
+                value: os_cowfs::inode::ExtentDataValue::Inline(vec![1])
+                    .encode()
+                    .unwrap(),
+            }),
+        }
+        entries.sort_by(|a, b| a.key.cmp(&b.key));
+        let bad = Node::Leaf { entries }.encode().unwrap();
+        let mut obj = obj.clone();
+        obj.subvols.insert("@".into(), bad.0);
+        let root = obj.encode().unwrap();
+        assert_eq!(
+            restore(
+                &*f.hs,
+                &*f.ps,
+                "invalid",
+                &node_stream(&StreamHeader::full("src", root.0), &[bad, root])
+            ),
+            Err(Errno::EIO),
+            "{defect}"
         );
     }
     let mut obj = obj;

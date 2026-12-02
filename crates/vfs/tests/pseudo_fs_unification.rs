@@ -421,6 +421,92 @@ fn sysfs_proc_securityfs_debugfs_ramfs_and_mqueue_match_linux() {
 }
 
 #[test]
+fn an_unlinked_queue_keeps_its_open_description_and_private_mode() {
+    let (vfs, mq) = boot_unified_vfs();
+    let path = "/dev/mqueue/private";
+    let create = || {
+        run(vfs.openat(
+            1,
+            StartAnchor::Root,
+            path,
+            abi::O_RDONLY | abi::O_EXCL | abi::O_CREAT,
+            0o600,
+        ))
+        .unwrap()
+    };
+    let old = create();
+    let user = Cred::new(Identity {
+        id: 1000,
+        group: 1000,
+        groups: BTreeSet::from([1000]),
+    });
+    vfs.spawn_process(30, 1, user, None, None, None).unwrap();
+    for mode in [abi::O_RDONLY, abi::O_WRONLY, abi::O_RDWR] {
+        assert_eq!(
+            run(vfs.openat(30, StartAnchor::Root, path, mode, 0)),
+            Err(Errno::EACCES)
+        );
+    }
+    mq.send("private", 1, vec![0; 7]).unwrap();
+    run(vfs.unlinkat(1, StartAnchor::Root, path, false)).unwrap();
+    let new = create();
+    mq.send("private", 1, vec![0; 3]).unwrap();
+    for (fd, bytes, links) in [(old, 7, 0), (new, 3, 1)] {
+        let mut status = [0; 128];
+        let n = run(vfs.pread(1, fd, &mut status, 0)).unwrap();
+        assert!(
+            std::str::from_utf8(&status[..n])
+                .unwrap()
+                .starts_with(&format!("QSIZE:{bytes} "))
+        );
+        assert_eq!(run(vfs.fstat(1, fd)).unwrap().nlink, links);
+        run(vfs.close(1, fd)).unwrap();
+    }
+}
+
+#[test]
+fn debug_metadata_requires_root_and_removed_cgroup_handles_stay_stale() {
+    let ts = Timespec { sec: 1, nsec: 0 };
+    let root = Cred::root();
+    let guest = Cred::new(Identity {
+        id: 1000,
+        group: 1000,
+        groups: BTreeSet::from([1000]),
+    });
+    let debug = new_debugfs(FsId("debug".into()), ts, None);
+    let info = run(debug.lookup(&root, &debug.root(), "vfs_info"))
+        .unwrap()
+        .handle;
+    assert_eq!(run(debug.metadata(&guest, &info)), Err(Errno::EACCES));
+    assert_eq!(
+        run(debug.setattr(&guest, &info, &Default::default())),
+        Err(Errno::EACCES)
+    );
+    let cg = CgroupFs::new(FsId("cg".into()), ts, Rc::new(InMemoryCgroupBridge::new()));
+    let user = run(cg.lookup(&root, &cg.root(), "user")).unwrap().handle;
+    let old = run(cg.mkdir(&root, &user, "delegate", 0o755))
+        .unwrap()
+        .handle;
+    let ctl = run(cg.lookup(&root, &old, "pids.max")).unwrap().handle;
+    run(cg.rmdir(&root, &user, "delegate")).unwrap();
+    let new = run(cg.mkdir(&root, &user, "delegate", 0o755))
+        .unwrap()
+        .handle;
+    assert_ne!(old.node.ino, new.node.ino);
+    assert_ne!(
+        ctl.node.ino,
+        run(cg.lookup(&root, &new, "pids.max"))
+            .unwrap()
+            .handle
+            .node
+            .ino
+    );
+    for dangling in [old, ctl] {
+        assert_eq!(run(cg.metadata(&root, &dangling)), Err(Errno::ESTALE));
+    }
+}
+
+#[test]
 fn cgroup2_supports_mkdir_rmdir_controls_pid_attach_and_delegation() {
     let (vfs, _) = boot_unified_vfs();
 

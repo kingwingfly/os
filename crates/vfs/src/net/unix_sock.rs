@@ -35,6 +35,8 @@ pub type ArenaSlotId = u16;
 
 /// Number of 64 KiB slots in the instance-wide `SockArena` SAB (`128 * 64 KiB = 8 MiB`).
 pub const ARENA_SLOTS: usize = 128;
+/// Payload bytes in one 64 KiB shared slot after its 64-byte header.
+const RING_CAPACITY: usize = 65_536 - 64;
 
 /// Socket type supported on `AF_UNIX`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -412,9 +414,9 @@ enum SockState {
         rx_slot: Option<ArenaSlot>,
         /// Pure-Rust stream buffer (used in native unit tests; SAB mode leaves this empty).
         stream_buf: VecDeque<u8>,
-        /// Total stream bytes enqueued into this socket's recv queue (pure-Rust mode).
+        /// Monotonic end of the last observed send, including shared-ring spans.
         stream_enqueued: u64,
-        /// Total stream bytes read from this socket's recv queue (pure-Rust mode).
+        /// Monotonic lower bound on the receive cursor (plain SAB I/O can bypass Rust).
         stream_read: u64,
         /// Ancillary `SCM_RIGHTS` / `SO_PASSCRED` marks anchored to stream byte spans.
         ancillary: VecDeque<AncillaryMark>,
@@ -1568,12 +1570,14 @@ impl UnixSocketTable {
                 };
 
                 // Check peer readiness, `SO_PASSCRED`, & stream capacity.
-                let (peer_rx_slot, write_len, peer_passcred) = {
+                let (peer_rx_slot, write_len, peer_passcred, start_off, end_off) = {
                     let peer = self.sockets.get(&peer_id).ok_or(Errno::EPIPE)?;
                     match &peer.state {
                         SockState::Connected {
                             rx_slot,
                             stream_buf,
+                            stream_enqueued,
+                            stream_read,
                             ancillary,
                             shut_rd,
                             ..
@@ -1581,20 +1585,32 @@ impl UnixSocketTable {
                             if *shut_rd {
                                 return Err(Errno::EPIPE);
                             }
-                            let len = if let Some((s, e)) = sab_stream_span {
-                                (e.saturating_sub(s)) as usize
+                            let (len, start, end) = if let Some((s, e)) = sab_stream_span {
+                                if s < *stream_enqueued || s < *stream_read {
+                                    return Err(Errno::EINVAL);
+                                }
+                                let len = usize::try_from(e.checked_sub(s).ok_or(Errno::EINVAL)?)
+                                    .map_err(|_| Errno::ERANGE)?;
+                                if len > RING_CAPACITY {
+                                    return Err(Errno::EINVAL);
+                                }
+                                (len, s, e)
                             } else {
                                 let room = UNIX_MAX_QUEUED_BYTES.saturating_sub(stream_buf.len());
                                 if room == 0 && !data.is_empty() {
                                     return Err(Errno::EAGAIN);
                                 }
-                                data.len().min(room)
+                                let len = data.len().min(room);
+                                let end = stream_enqueued
+                                    .checked_add(len as u64)
+                                    .ok_or(Errno::ERANGE)?;
+                                (len, *stream_enqueued, end)
                             };
                             let wants_mark = len > 0 && (!fds.is_empty() || peer.passcred);
                             if wants_mark && ancillary.len() >= UNIX_MAX_QUEUED_MSGS {
                                 return Err(Errno::EAGAIN);
                             }
-                            (*rx_slot, len, peer.passcred)
+                            (*rx_slot, len, peer.passcred, start, end)
                         }
                         _ => return Err(Errno::EPIPE),
                     }
@@ -1631,14 +1647,10 @@ impl UnixSocketTable {
                         ancillary,
                         ..
                     } => {
-                        let (start_off, end_off) = if let Some((s, e)) = sab_stream_span {
-                            (s, e)
-                        } else {
-                            let start = *stream_enqueued;
+                        if sab_stream_span.is_none() {
                             stream_buf.extend(&data[..write_len]);
-                            *stream_enqueued = stream_enqueued.saturating_add(write_len as u64);
-                            (start, *stream_enqueued)
-                        };
+                        }
+                        *stream_enqueued = end_off;
                         if !fds.is_empty() || peer_passcred {
                             ancillary.push_back(AncillaryMark {
                                 start_offset: start_off,
@@ -1952,163 +1964,83 @@ impl UnixSocketTable {
                     ..
                 } => {
                     peer_cred = *pcred;
-                    if let Some(rx_tail) = sab_rx_tail {
-                        // Browser SockArena SAB mode: bytes live in the shared ring; we enforce
-                        // exact ancillary byte-offset boundaries and pop/peek marks at `rx_tail`.
-                        data = Vec::new();
-                        if *shut_rd || buf_len == 0 {
-                            max_stream_bytes = Some(0);
-                            match ancillary.front() {
-                                Some(m) if !*shut_rd => {
-                                    has_next_ancillary = true;
-                                    next_ancillary_offset = m.start_offset;
-                                }
-                                _ => {
-                                    has_next_ancillary = false;
-                                    next_ancillary_offset = 0;
-                                }
-                            }
-                        } else if let Some(front) = ancillary.front() {
-                            if rx_tail < front.start_offset {
-                                let until_mark = (front.start_offset - rx_tail) as usize;
-                                max_stream_bytes = Some(buf_len.min(until_mark));
-                                has_next_ancillary = true;
-                                next_ancillary_offset = front.start_offset;
-                            } else {
-                                // `rx_tail` has reached `front.start_offset`: deliver this mark
-                                // and clamp read length to NOT cross `front.end_offset` or the
-                                // following mark's `start_offset`!
-                                let end_bound = front.end_offset;
-                                let next_start = ancillary.get(1).map(|m| m.start_offset);
-                                let stop_at = match next_start {
-                                    Some(ns) => end_bound.min(ns),
-                                    None => end_bound,
-                                };
-                                let span = stop_at.saturating_sub(rx_tail) as usize;
-                                max_stream_bytes = Some(buf_len.min(span));
-                                if peek {
-                                    delivered_mark = Some((
-                                        front.fds.clone(),
-                                        front.sender_cred,
-                                        front.sender_uid,
-                                        true,
-                                    ));
-                                } else if let Some(m) = ancillary.pop_front() {
-                                    delivered_mark =
-                                        Some((m.fds, m.sender_cred, m.sender_uid, false));
-                                }
-                                match ancillary.front() {
-                                    Some(m) => {
-                                        has_next_ancillary = true;
-                                        next_ancillary_offset = m.start_offset;
-                                    }
-                                    None => {
-                                        has_next_ancillary = false;
-                                        next_ancillary_offset = 0;
-                                    }
-                                }
-                            }
-                        } else {
-                            max_stream_bytes = Some(buf_len);
-                            has_next_ancillary = false;
-                            next_ancillary_offset = 0;
-                        }
+                    let cursor = sab_rx_tail.unwrap_or(*stream_read);
+                    if cursor < *stream_read {
+                        return Err(Errno::EINVAL);
+                    }
+                    let available = if *shut_rd {
+                        0
+                    } else if sab_rx_tail.is_some() {
+                        // The ring owner holds the read lock and calls with queued bytes.
+                        buf_len
                     } else {
-                        // Pure-Rust mode: read directly from `stream_buf`.
-                        max_stream_bytes = None;
-                        if *shut_rd || (stream_buf.is_empty() && ancillary.is_empty()) {
-                            if *shut_rd || *peer_shut_wr || *peer_closed {
-                                return Ok(RecvOutcome {
-                                    data: Vec::new(),
-                                    orig_len: 0,
-                                    fds: Vec::new(),
-                                    dropped_fds: Vec::new(),
-                                    peer_cred,
-                                    sender_path: None,
-                                    out_flags: 0,
-                                    max_stream_bytes: None,
-                                    has_next_ancillary: false,
-                                    next_ancillary_offset: 0,
-                                    freed_slots: Vec::new(),
-                                    peer_wr_closed: Vec::new(),
-                                    peer_rd_closed: Vec::new(),
-                                });
-                            }
+                        if stream_buf.is_empty() && !*peer_shut_wr && !*peer_closed {
                             return Err(Errno::EAGAIN);
                         }
-                        if buf_len == 0 {
-                            let (has_next, next_off) = match ancillary.front() {
-                                Some(m) => (true, m.start_offset),
-                                None => (false, 0),
-                            };
-                            return Ok(RecvOutcome {
-                                data: Vec::new(),
-                                orig_len: 0,
-                                fds: Vec::new(),
-                                dropped_fds: Vec::new(),
-                                peer_cred,
-                                sender_path: None,
-                                out_flags: 0,
-                                max_stream_bytes: None,
-                                has_next_ancillary: has_next,
-                                next_ancillary_offset: next_off,
-                                freed_slots: Vec::new(),
-                                peer_wr_closed: Vec::new(),
-                                peer_rd_closed: Vec::new(),
-                            });
+                        buf_len.min(stream_buf.len())
+                    };
+                    let mut limit = available;
+                    if let Some(mark) = ancillary.front() {
+                        if cursor > mark.start_offset || mark.end_offset <= mark.start_offset {
+                            return Err(Errno::EINVAL);
                         }
-
-                        let limit = if let Some(front) = ancillary.front() {
-                            if *stream_read < front.start_offset {
-                                // Stop BEFORE the ancillary boundary!
-                                let until_mark = (front.start_offset - *stream_read) as usize;
-                                buf_len.min(until_mark).min(stream_buf.len())
-                            } else {
-                                let end_bound = front.end_offset;
-                                let next_start = ancillary.get(1).map(|m| m.start_offset);
-                                let stop_at = match next_start {
-                                    Some(ns) => end_bound.min(ns),
-                                    None => end_bound,
-                                };
-                                let span = stop_at.saturating_sub(*stream_read) as usize;
-                                if peek {
-                                    delivered_mark = Some((
-                                        front.fds.clone(),
-                                        front.sender_cred,
-                                        front.sender_uid,
-                                        true,
-                                    ));
-                                } else if let Some(m) = ancillary.pop_front() {
-                                    delivered_mark =
-                                        Some((m.fds, m.sender_cred, m.sender_uid, false));
-                                }
-                                if span == 0 && next_start.is_none() {
-                                    buf_len.min(stream_buf.len())
-                                } else {
-                                    buf_len.min(span).min(stream_buf.len())
-                                }
-                            }
+                        let bound = if cursor == mark.start_offset {
+                            mark.end_offset
                         } else {
-                            buf_len.min(stream_buf.len())
+                            mark.start_offset
                         };
-
+                        let span = usize::try_from(bound.checked_sub(cursor).ok_or(Errno::EINVAL)?)
+                            .map_err(|_| Errno::ERANGE)?;
+                        limit = limit.min(span);
+                    }
+                    let popped_mark = !peek
+                        && limit > 0
+                        && ancillary
+                            .front()
+                            .is_some_and(|mark| cursor == mark.start_offset);
+                    // In SAB mode the host ring may have fewer bytes queued than `buf_len`;
+                    // advance only by the minimum guaranteed consumption (1 byte when popping
+                    // a mark at `cursor == mark.start_offset`, 0 otherwise) so we never overshoot
+                    // the ring tail.
+                    let known_consumed = if peek {
+                        0
+                    } else if sab_rx_tail.is_some() {
+                        usize::from(popped_mark)
+                    } else {
+                        limit
+                    };
+                    let next = cursor
+                        .checked_add(known_consumed as u64)
+                        .ok_or(Errno::ERANGE)?;
+                    if limit > 0
+                        && let Some(mark) = ancillary.front()
+                        && cursor == mark.start_offset
+                    {
                         if peek {
-                            data = stream_buf.iter().take(limit).copied().collect();
-                        } else {
-                            data = stream_buf.drain(..limit).collect();
-                            *stream_read = stream_read.saturating_add(data.len() as u64);
-                        }
-                        match ancillary.front() {
-                            Some(m) => {
-                                has_next_ancillary = true;
-                                next_ancillary_offset = m.start_offset;
-                            }
-                            None => {
-                                has_next_ancillary = false;
-                                next_ancillary_offset = 0;
-                            }
+                            delivered_mark =
+                                Some((mark.fds.clone(), mark.sender_cred, mark.sender_uid, true));
+                        } else if let Some(mark) = ancillary.pop_front() {
+                            delivered_mark =
+                                Some((mark.fds, mark.sender_cred, mark.sender_uid, false));
                         }
                     }
+                    *stream_read = next;
+                    if sab_rx_tail.is_some() {
+                        data = Vec::new();
+                        max_stream_bytes = Some(limit);
+                    } else {
+                        data = if peek {
+                            stream_buf.iter().take(limit).copied().collect()
+                        } else {
+                            stream_buf.drain(..limit).collect()
+                        };
+                        max_stream_bytes = None;
+                    }
+                    has_next_ancillary = !*shut_rd && ancillary.front().is_some();
+                    next_ancillary_offset = ancillary
+                        .front()
+                        .filter(|_| !*shut_rd)
+                        .map_or(0, |m| m.start_offset);
                 }
                 _ => return Err(Errno::ENOTCONN),
             }
@@ -2654,5 +2586,143 @@ impl UnixSocketTable {
                 other => batch.dropped_fds.push(other),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::*;
+
+    #[test]
+    fn stream_rights_require_a_byte_at_the_mark_and_monotonic_ring_cursors() {
+        let cred = PeerCred {
+            pid: 1,
+            uid: 1000,
+            gid: 1000,
+        };
+        let mut sockets = UnixSocketTable::new();
+        let pair = sockets.socketpair(1, SockType::Stream, cred).unwrap();
+        let offset = u64::from(u32::MAX) + 42;
+        let right = || vec![InFlightFd::UnixSocket(pair.sock_a)];
+        assert_eq!(
+            sockets
+                .sendmsg(
+                    1,
+                    pair.sock_a,
+                    &[],
+                    right(),
+                    None,
+                    cred,
+                    Some((offset + 1, offset))
+                )
+                .err(),
+            Some(Errno::EINVAL)
+        );
+        let zero = sockets
+            .sendmsg(
+                1,
+                pair.sock_a,
+                &[],
+                right(),
+                None,
+                cred,
+                Some((offset, offset)),
+            )
+            .unwrap();
+        assert!(!zero.has_ancillary);
+        sockets
+            .sendmsg(
+                1,
+                pair.sock_a,
+                &[],
+                right(),
+                None,
+                cred,
+                Some((offset, offset + 2)),
+            )
+            .unwrap();
+        assert_eq!(
+            sockets
+                .sendmsg(
+                    1,
+                    pair.sock_a,
+                    &[],
+                    right(),
+                    None,
+                    cred,
+                    Some((offset, offset + 1))
+                )
+                .err(),
+            Some(Errno::EINVAL)
+        );
+        assert_eq!(
+            sockets
+                .recvmsg(1, pair.sock_b, 1, 1, 0, Some(offset + 1))
+                .err(),
+            Some(Errno::EINVAL)
+        );
+        let zero = sockets
+            .recvmsg(1, pair.sock_b, 0, 1, 0, Some(offset))
+            .unwrap();
+        assert!(zero.fds.is_empty());
+        assert!(zero.has_next_ancillary);
+        assert_eq!(
+            sockets
+                .recvmsg(1, pair.sock_b, 1, 1, 0, Some(offset - 1))
+                .err(),
+            Some(Errno::EINVAL)
+        );
+        let byte = sockets
+            .recvmsg(1, pair.sock_b, 1, 1, 0, Some(offset))
+            .unwrap();
+        assert_eq!(byte.max_stream_bytes, Some(1));
+        assert_eq!(byte.fds.len(), 1);
+        assert!(!byte.has_next_ancillary);
+        assert!(
+            sockets
+                .recvmsg(1, pair.sock_b, 1, 1, 0, Some(offset + 1))
+                .unwrap()
+                .fds
+                .is_empty()
+        );
+
+        // SAB pre-mark partial read: a large `buf_len` before an upcoming mark must not
+        // prematurely advance `stream_read` past what the ring actually drained.
+        sockets
+            .sendmsg(
+                1,
+                pair.sock_a,
+                &[],
+                right(),
+                None,
+                cred,
+                Some((offset + 10, offset + 12)),
+            )
+            .unwrap();
+        let pre = sockets
+            .recvmsg(1, pair.sock_b, 4096, 1, 0, Some(offset + 2))
+            .unwrap();
+        assert_eq!(pre.max_stream_bytes, Some(8));
+        assert!(pre.fds.is_empty());
+        assert!(pre.has_next_ancillary);
+        assert_eq!(pre.next_ancillary_offset, offset + 10);
+        // Host only drained 3 bytes (to offset + 5), not all 8: next recv must succeed!
+        let pre2 = sockets
+            .recvmsg(1, pair.sock_b, 4096, 1, 0, Some(offset + 5))
+            .unwrap();
+        assert_eq!(pre2.max_stream_bytes, Some(5));
+        assert!(pre2.fds.is_empty());
+        // Consuming at the mark pops the rights and advances monotonic floor by at least 1 byte.
+        let at_mark = sockets
+            .recvmsg(1, pair.sock_b, 4096, 1, 0, Some(offset + 10))
+            .unwrap();
+        assert_eq!(at_mark.max_stream_bytes, Some(2));
+        assert_eq!(at_mark.fds.len(), 1);
+        assert_eq!(
+            sockets
+                .recvmsg(1, pair.sock_b, 1, 1, 0, Some(offset + 10))
+                .err(),
+            Some(Errno::EINVAL)
+        );
     }
 }

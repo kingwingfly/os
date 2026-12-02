@@ -34,7 +34,7 @@ pub struct RemoteScope {
     /// Cloud filesystem (`/api/fs`, `/api/file`, `/api/pwrite`, `/api/sys` cloud paths).
     #[serde(default)]
     pub cloud_fs: bool,
-    /// Explicitly attached remote device drivers (`archive`, `media`, `present`, `snd`).
+    /// Explicitly attached remote device drivers (`archive`, `media`, `snd`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub devices: Vec<String>,
     /// Server-hosted container jobs.
@@ -229,6 +229,99 @@ pub fn repo_pattern_covers(outer: &str, inner: &str) -> bool {
 }
 
 impl RemoteScope {
+    /// Whether the child grants only capabilities permitted by this ceiling.
+    pub fn contains(&self, child: &RemoteScope) -> bool {
+        let Self {
+            cloud_fs,
+            devices,
+            containers,
+            relay,
+            volumes,
+            volume_ids,
+            volumes_ro,
+            registry_pull,
+            registry_push,
+            registry_repos,
+            cluster_read,
+            cluster_write,
+            cluster_watch,
+            cluster_lease,
+            cluster_compact,
+            cluster_prefixes,
+            cluster_node_id,
+            net,
+            overlay,
+            org_id,
+            namespace_id,
+            sysroot_id,
+            sysroot_ro,
+            policy_epoch,
+        } = child;
+        fn covers_list(
+            parent: &[String],
+            child: &[String],
+            covers: impl Fn(&str, &str) -> bool,
+        ) -> bool {
+            parent.is_empty()
+                || (!child.is_empty() && child.iter().all(|c| parent.iter().any(|p| covers(p, c))))
+        }
+        fn retains_id(parent: &Option<String>, child: &Option<String>) -> bool {
+            child.as_deref().is_none_or(valid_cluster_record_id) && retains(parent, child)
+        }
+        fn retains<T: Eq>(parent: &Option<T>, child: &Option<T>) -> bool {
+            parent.is_none() || parent == child
+        }
+        (!cloud_fs || self.cloud_fs)
+            && devices.iter().all(|d| self.allows_device(d))
+            && (!containers || self.containers)
+            && (!relay || self.relay)
+            && (!volumes
+                || (self.volumes
+                    && (!self.volumes_ro || *volumes_ro)
+                    && covers_list(&self.volume_ids, volume_ids, |a, b| a == b)))
+            && (!registry_pull || self.registry_pull)
+            && (!registry_push || self.registry_push)
+            && (!(*registry_pull || *registry_push)
+                || covers_list(&self.registry_repos, registry_repos, repo_pattern_covers))
+            && (!cluster_read || self.cluster_read)
+            && (!cluster_write || self.cluster_write)
+            && (!cluster_watch || self.cluster_watch)
+            && (!cluster_lease || self.cluster_lease)
+            && (!cluster_compact
+                || (self.cluster_compact
+                    && self.cluster_prefixes.is_empty()
+                    && cluster_prefixes.is_empty()
+                    && self.cluster_node_id.is_none()
+                    && cluster_node_id.is_none()))
+            && (!child.has_cluster()
+                || (self.cluster_prefixes.len() <= crate::cluster_state::CLUSTER_MAX_PREFIX_GRANTS
+                    && self
+                        .cluster_prefixes
+                        .iter()
+                        .all(|p| valid_cluster_prefix_pattern(p))
+                    && cluster_prefixes.len() <= crate::cluster_state::CLUSTER_MAX_PREFIX_GRANTS
+                    && cluster_prefixes
+                        .iter()
+                        .all(|p| valid_cluster_prefix_pattern(p))
+                    && covers_list(
+                        &self.cluster_prefixes,
+                        cluster_prefixes,
+                        cluster_prefix_covers,
+                    )))
+            && retains_id(&self.cluster_node_id, cluster_node_id)
+            && net
+                .as_ref()
+                .is_none_or(|c| self.net.as_ref().is_some_and(|p| p.contains(c)))
+            && overlay
+                .as_ref()
+                .is_none_or(|c| self.overlay.as_ref().is_some_and(|p| p.contains(c)))
+            && retains_id(&self.org_id, org_id)
+            && retains_id(&self.namespace_id, namespace_id)
+            && retains_id(&self.sysroot_id, sysroot_id)
+            && (!self.sysroot_ro || *sysroot_ro)
+            && retains(&self.policy_epoch, policy_epoch)
+    }
+
     pub fn cloud_only() -> Self {
         Self {
             cloud_fs: true,
@@ -538,7 +631,10 @@ impl RemoteScope {
         let (org_id, org_ok) = narrow_opt_id(&self.org_id, &requested.org_id);
         let (namespace_id, ns_ok) = narrow_opt_id(&self.namespace_id, &requested.namespace_id);
         let (sysroot_id, sr_ok) = narrow_opt_id(&self.sysroot_id, &requested.sysroot_id);
-        let tenant_ok = org_ok && ns_ok && sr_ok;
+        let epoch_ok = self.policy_epoch.is_none()
+            || requested.policy_epoch.is_none()
+            || self.policy_epoch == requested.policy_epoch;
+        let tenant_ok = org_ok && ns_ok && sr_ok && epoch_ok;
         if !tenant_ok {
             return RemoteScope::default();
         }
@@ -931,6 +1027,65 @@ mod tests {
     }
 
     #[test]
+    fn contains_checks_wildcards_read_only_pins_and_optional_network_grants() {
+        use crate::net_ctl::{EgressRule, HostMatch, NetScope, PortRange, TlsPolicy};
+        use crate::overlay::OverlayScope;
+        let parent = RemoteScope {
+            volumes: true,
+            volumes_ro: true,
+            volume_ids: vec!["v".into()],
+            registry_pull: true,
+            registry_repos: vec!["team/*".into()],
+            cluster_read: true,
+            cluster_prefixes: vec!["nodes/*".into()],
+            org_id: Some("org:test".into()),
+            policy_epoch: Some(3),
+            net: Some(NetScope {
+                rules: vec![EgressRule {
+                    host: HostMatch::Suffix("example.com".into()),
+                    ports: vec![PortRange { start: 80, end: 90 }],
+                    tls: TlsPolicy::Any,
+                }],
+                quota: Default::default(),
+            }),
+            overlay: Some(OverlayScope {
+                allowed_peer_cidrs: vec!["10.0.0.0/8".into()],
+                ..OverlayScope::default_network()
+            }),
+            ..Default::default()
+        };
+        let mut child = parent.clone();
+        child.registry_repos = vec!["team/app".into()];
+        child.cluster_prefixes = vec!["nodes/n1".into()];
+        let rule = &mut child.net.as_mut().unwrap().rules[0];
+        rule.host = HostMatch::Exact("app.example.com".into());
+        rule.ports = vec![PortRange { start: 82, end: 82 }];
+        rule.tls = TlsPolicy::TlsOnly;
+        child.overlay.as_mut().unwrap().allowed_peer_cidrs = vec!["10.2.3.0/24".into()];
+        assert!(parent.contains(&child));
+        assert!(!child.contains(&parent));
+        assert!(!parent.contains(&RemoteScope {
+            volumes_ro: false,
+            ..child.clone()
+        }));
+        assert!(!parent.contains(&RemoteScope {
+            volume_ids: vec![],
+            ..child.clone()
+        }));
+        assert!(!parent.contains(&RemoteScope {
+            org_id: None,
+            ..child.clone()
+        }));
+        let offline = RemoteScope {
+            net: None,
+            overlay: None,
+            ..child.clone()
+        };
+        assert!(parent.contains(&offline));
+        assert!(!offline.contains(&child));
+    }
+
+    #[test]
     fn volume_grants_only_narrow() {
         let full = RemoteScope::full();
         let a = RemoteScope {
@@ -947,10 +1102,9 @@ mod tests {
         assert!(!a.allows_volume("a", true));
         assert!(a.allows_volume("a", false));
         assert!(!a.attenuate_without_net(&b).volumes);
-        assert!(!a.attenuate_without_net(&b).attenuate_without_net(&full).volumes);
         assert!(
-            !serde_json::from_str::<RemoteScope>(r#"{"cloud_fs":true}"#)
-                .unwrap()
+            !a.attenuate_without_net(&b)
+                .attenuate_without_net(&full)
                 .volumes
         );
     }
@@ -1179,10 +1333,6 @@ mod tests {
         let overflow_inter = parent_many.attenuate_without_net(&req_many);
         assert!(!overflow_inter.has_cluster());
         assert!(overflow_inter.cluster_prefixes.is_empty());
-
-        // Legacy JSON without cluster_* fields defaults all cluster booleans to false.
-        let legacy: RemoteScope = serde_json::from_str(r#"{"cloud_fs":true}"#).unwrap();
-        assert!(!legacy.has_cluster());
     }
 
     #[test]

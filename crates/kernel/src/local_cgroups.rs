@@ -505,6 +505,30 @@ impl CgroupTable {
         Ok(path)
     }
 
+    pub fn authorize_migration(
+        &self,
+        cred: &Identity,
+        uid: u32,
+        source: &str,
+        destination: &str,
+    ) -> Result<String, Error> {
+        let dest = self.authorize_attach(cred, uid, destination)?;
+        let source_group = self.groups.get(source).ok_or(Errno::ENOENT)?;
+        let mut common = source_group.path.as_str();
+        while !in_subtree(&dest, common) {
+            common = match common.rsplit_once('/') {
+                Some(("", _)) | None => "/",
+                Some((parent, _)) => parent,
+            };
+        }
+        for path in [source, &dest, common] {
+            if !may_write(cred, self.groups.get(path).ok_or(Errno::ENOENT)?.owner) {
+                return Err(Errno::EACCES.into());
+            }
+        }
+        Ok(dest)
+    }
+
     pub fn any_ancestor_retired(&self, path: &str) -> bool {
         ancestors(path)
             .into_iter()

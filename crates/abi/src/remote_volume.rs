@@ -27,9 +27,42 @@ pub struct RemoteDeviceFormat {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct VolumeId(pub String);
 
-/// Content-addressed immutable pack identifier (64-char lowercase SHA-256 hex of pack bytes).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+/// Immutable pack identifier encoded as lowercase SHA-256 hex or a hyphenated UUID.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct PackId(pub String);
+
+impl PackId {
+    pub fn is_valid_str(s: &str) -> bool {
+        let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+        match s.len() {
+            64 => s.bytes().all(hex),
+            36 => s.bytes().enumerate().all(|(i, b)| match i {
+                8 | 13 | 18 | 23 => b == b'-',
+                _ => hex(b),
+            }),
+            _ => false,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), Errno> {
+        Self::is_valid_str(&self.0)
+            .then_some(())
+            .ok_or(Errno::EINVAL)
+    }
+
+    pub fn parse(s: impl Into<String>) -> Result<Self, Errno> {
+        let id = Self(s.into());
+        id.validate()?;
+        Ok(id)
+    }
+}
+
+impl<'de> Deserialize<'de> for PackId {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Self::parse(String::deserialize(d)?)
+            .map_err(|_| serde::de::Error::custom("invalid pack identifier"))
+    }
+}
 
 fn timestamp<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Timespec, D::Error> {
     let time = Timespec::deserialize(deserializer)?;
@@ -63,6 +96,15 @@ pub struct VolumeHead {
     pub modified: bool,
     #[serde(deserialize_with = "timestamp")]
     pub updated_at: Timespec,
+}
+
+impl VolumeHead {
+    /// A new writer can change the fence without changing the committed revision.
+    pub fn same_revision(&self, other: &Self) -> bool {
+        self.incarnation == other.incarnation
+            && self.epoch == other.epoch
+            && self.root == other.root
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -382,6 +424,34 @@ pub struct VolumeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pack_ids_have_one_safe_path_component() {
+        for good in [
+            "ad".repeat(32),
+            "00112233-4455-6677-8899-aabbccddeeff".into(),
+        ] {
+            let id = PackId::parse(good).unwrap();
+            assert_eq!(
+                serde_json::from_value::<PackId>(serde_json::to_value(&id).unwrap()).unwrap(),
+                id
+            );
+        }
+        for bad in [
+            "../escape",
+            "a/b",
+            "a\\b",
+            "\0",
+            " ",
+            "",
+            &"A".repeat(64),
+            "00112233-4455-6677-8899-AABBCCDDEEFF",
+            "00112233445566778899aabbccddeeff",
+        ] {
+            assert!(PackId::parse(bad).is_err());
+            assert!(serde_json::from_value::<PackId>(serde_json::json!(bad)).is_err());
+        }
+    }
+
     #[test]
     fn wire_timestamp_requires_normalized_nanoseconds() {
         for (nsec, valid) in [

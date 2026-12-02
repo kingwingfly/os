@@ -435,6 +435,18 @@ impl<D: DeviceBackend> DeviceBackend for GuiDeviceBackend<D> {
             })
         })
     }
+    fn sync_open_device<'a>(
+        &'a self,
+        rdev: &'a str,
+        open: &'a crate::OpenRef,
+    ) -> BoxFuture<'a, ()> {
+        if GuiDevice::parse(rdev).is_some() {
+            self.sync_device(rdev)
+        } else {
+            self.inner.sync_open_device(rdev, open)
+        }
+    }
+
     fn sync_device<'a>(&'a self, rdev: &'a str) -> BoxFuture<'a, ()> {
         if GuiDevice::parse(rdev).is_some() {
             return Box::pin(async { Err(Errno::EINVAL) });

@@ -665,7 +665,7 @@ fn directory_handle_stale_on_open_unlink_outside_edit_copy_dir_rename_and_link_r
 }
 
 #[test]
-fn store_format_versioning_resets_older_preserving_files_and_refuses_newer_untouched() {
+fn incompatible_store_versions_preserve_metadata_and_file_bytes() {
     block_on(async {
         let owner = user(1000, 1000, &[1000], 0o022);
         let sim = SimProfile::new();
@@ -698,41 +698,30 @@ fn store_format_versioning_resets_older_preserving_files_and_refuses_newer_untou
         )
         .await
         .unwrap();
-        let old_uuid = fs.uuid().to_string();
-        drop(fs);
-
-        // Downgrade store version to 0 (older): mounting resets metadata to private defaults (0600)
-        // once while preserving `keep.txt` bytes and UUID!
-        sim.set_raw_version(Some(0));
-        let upgraded = sim
-            .mount_opfs(2, grant(&owner, false, true), 2)
-            .await
-            .unwrap();
-        assert_eq!(sim.raw_version(), Some(STORE_FORMAT_VERSION));
-        assert_eq!(upgraded.uuid(), old_uuid);
-        let kept = upgraded
-            .lookup(&owner, &upgraded.root(), "keep.txt")
-            .await
-            .unwrap();
-        assert_eq!(kept.metadata.mode, 0o600);
-        assert_eq!(
-            sim.external_read("keep.txt").as_deref(),
-            Some(b"precious-user-bytes".as_slice())
-        );
-
-        // Bump store version to STORE_FORMAT_VERSION + 1 (from a newer tab):
-        // existing tab ops AND new mounts fail with EPROTONOSUPPORT without resetting the store!
-        sim.set_raw_version(Some(STORE_FORMAT_VERSION + 1));
-        assert_eq!(
-            upgraded.lookup(&owner, &upgraded.root(), "keep.txt").await,
-            Err(Errno::EPROTONOSUPPORT)
-        );
-        assert!(matches!(
-            sim.mount_opfs(3, grant(&owner, false, true), 3).await,
-            Err(Errno::EPROTONOSUPPORT)
-        ));
-        assert_eq!(sim.raw_version(), Some(STORE_FORMAT_VERSION + 1));
-        assert!(sim.raw_inode(kept.handle.node.ino).is_some());
+        let ino = entry.handle.node.ino;
+        let metadata = sim.raw_inode(ino).unwrap();
+        let mut header = sim.raw_header().unwrap();
+        header.pending_truncate = Some(PendingTruncate {
+            ino,
+            backing: metadata.backing.clone(),
+            target_mode: 0o600,
+        });
+        sim.set_raw_header(header);
+        for version in [0, STORE_FORMAT_VERSION + 1] {
+            sim.set_raw_version(Some(version));
+            let before = sim.raw_header();
+            assert!(matches!(
+                sim.mount_opfs(2, grant(&owner, false, true), 2).await,
+                Err(Errno::EPROTONOSUPPORT)
+            ));
+            assert_eq!(sim.raw_version(), Some(version));
+            assert_eq!(sim.raw_header(), before);
+            assert_eq!(sim.raw_inode(ino).as_ref(), Some(&metadata));
+            assert_eq!(
+                sim.external_read("keep.txt").as_deref(),
+                Some(b"precious-user-bytes".as_slice())
+            );
+        }
     });
 }
 

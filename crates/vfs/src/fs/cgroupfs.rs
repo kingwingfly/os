@@ -435,6 +435,20 @@ impl NodeTable {
         ino
     }
 
+    fn remove_cgroup(&mut self, path: &str) {
+        self.key_to_ino.retain(|key, ino| {
+            let owner = match key {
+                CgroupNodeKey::Dir(dir) => dir,
+                CgroupNodeKey::Control { cg_path, .. } => cg_path,
+            };
+            if owner == path {
+                self.ino_to_key.remove(ino);
+                return false;
+            }
+            true
+        });
+    }
+
     fn get(&self, ino: u64) -> Option<CgroupNodeKey> {
         self.ino_to_key.get(&ino).cloned()
     }
@@ -905,7 +919,9 @@ impl Filesystem for CgroupFs {
                 return Err(Errno::ENOTDIR);
             }
             let child_path = join_cgroup_path(&dir_path, name);
-            self.bridge.remove_cgroup(cred, &child_path)
+            self.bridge.remove_cgroup(cred, &child_path)?;
+            self.nodes.borrow_mut().remove_cgroup(&child_path);
+            Ok(())
         })
     }
 

@@ -23,9 +23,9 @@ use cowtree::archive::ArchiveReader;
 use cowtree::stream::STREAM_CHUNK_BYTES;
 use cowtree::{
     COWFS_FORMAT_VERSION, Digest, EXTENT_MAX_BYTES, HeadStore, KIND_DIR_INDEX, KIND_DIR_ITEM,
-    KIND_EXTENT_DATA, KIND_INODE_ITEM, KIND_ORPHAN_ITEM, KIND_RAW_BLOCK_META, Node, PackId,
-    PackStore, RAW_BLOCK_INO, ROOT_FEATURE_RAW_BLOCK, RawVolumeMeta, RootObject, TreeKey,
-    digest_to_hex, verify_block_digest,
+    KIND_EXTENT_DATA, KIND_INODE_ITEM, KIND_INODE_REF, KIND_ORPHAN_ITEM, KIND_RAW_BLOCK_META,
+    KIND_XATTR_ITEM, Node, PackId, PackStore, RAW_BLOCK_INO, ROOT_FEATURE_RAW_BLOCK, RawVolumeMeta,
+    RootObject, TreeKey, digest_to_hex, verify_block_digest,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -439,6 +439,10 @@ async fn verify_tree_structure<H: HeadStore>(
                 entries.last().map(|e| &e.key),
             ),
         };
+        // The allocator's exclusive upper bound cannot represent an inode after u64::MAX.
+        if last.is_some_and(|key| key.ino == u64::MAX) {
+            return Err(Errno::EIO);
+        }
         if lo.as_ref().is_some_and(|bound| Some(bound) != first)
             || hi
                 .as_ref()
@@ -647,6 +651,26 @@ async fn verify_subvol<H: HeadStore, P: PackStore>(
     if inode(ROOT_INO).await?.file_type != FileType::Dir {
         return Err(Errno::EIO);
     }
+    // Keys for each inode are contiguous, including across scan pages. Keep
+    // only that inode's counters while checking both directions of each link.
+    let mut current: Option<(u64, InodeItem)> = None;
+    let mut refs = 0u32;
+    let mut subdirs = 0u32;
+    let mut extent_end = 0u64;
+    let check_links = |ino: u64, item: &InodeItem, refs: u32, subdirs: u32| -> Result<()> {
+        let expected = if item.file_type == FileType::Dir && item.nlink != 0 {
+            if refs != u32::from(ino != ROOT_INO) {
+                return Err(Errno::EIO);
+            }
+            subdirs.checked_add(2).ok_or(Errno::EIO)?
+        } else {
+            refs
+        };
+        if item.nlink != expected {
+            return Err(Errno::EIO);
+        }
+        Ok(())
+    };
     let mut start = TreeKey::ino_start(0);
     let end = TreeKey::new(u64::MAX, u8::MAX, vec![]);
     loop {
@@ -655,12 +679,46 @@ async fn verify_subvol<H: HeadStore, P: PackStore>(
         start = last.clone();
         start.tail.push(0);
         for (key, value) in page {
+            if key.ino != 0 && current.as_ref().is_none_or(|(ino, _)| *ino != key.ino) {
+                if let Some((ino, prev)) = current.take() {
+                    check_links(ino, &prev, refs, subdirs)?;
+                }
+                if key.kind != KIND_INODE_ITEM {
+                    return Err(Errno::EIO);
+                }
+                let item = InodeItem::decode(&value)?;
+                if item.nlink == 0
+                    && tree
+                        .get(&root_digest, &TreeKey::orphan_item(key.ino))
+                        .await?
+                        .is_none()
+                {
+                    return Err(Errno::EIO);
+                }
+                current = Some((key.ino, item));
+                refs = 0;
+                subdirs = 0;
+                extent_end = 0;
+            }
+            if key.ino == 0 && key.kind != KIND_ORPHAN_ITEM {
+                return Err(Errno::EIO);
+            }
             match key.kind {
                 KIND_INODE_ITEM => {
-                    InodeItem::decode(&value)?;
                     if !key.tail.is_empty() || key.ino >= next_ino {
                         return Err(Errno::EIO);
                     }
+                }
+                KIND_INODE_REF => {
+                    let (parent, name) = key.tail_inode_ref().ok_or(Errno::EIO)?;
+                    let raw = tree
+                        .get(&root_digest, &TreeKey::dir_item(parent, name))
+                        .await?
+                        .ok_or(Errno::EIO)?;
+                    if !value.is_empty() || DirItemValue::decode(&raw)?.child_ino != key.ino {
+                        return Err(Errno::EIO);
+                    }
+                    refs = refs.checked_add(1).ok_or(Errno::EIO)?;
                 }
                 KIND_DIR_ITEM => {
                     let item = DirItemValue::decode(&value)?;
@@ -670,6 +728,25 @@ async fn verify_subvol<H: HeadStore, P: PackStore>(
                         .ok_or(Errno::EIO)?;
                     let idx = DirIndexValue::decode(&index)?;
                     let child = inode(item.child_ino).await?;
+                    let parent = &current.as_ref().ok_or(Errno::EIO)?.1;
+                    if parent.file_type != FileType::Dir
+                        || parent.nlink == 0
+                        || item.child_ino == ROOT_INO
+                        || item.child_ino == key.ino
+                        || vfs::check_component(&idx.name).is_err()
+                        || tree
+                            .get(
+                                &root_digest,
+                                &TreeKey::inode_ref(item.child_ino, key.ino, &idx.name),
+                            )
+                            .await?
+                            .is_none()
+                    {
+                        return Err(Errno::EIO);
+                    }
+                    if child.file_type == FileType::Dir {
+                        subdirs = subdirs.checked_add(1).ok_or(Errno::EIO)?;
+                    }
                     if idx.name.as_bytes() != key.tail
                         || idx.child_ino != item.child_ino
                         || idx.child_gen != item.child_gen
@@ -712,11 +789,22 @@ async fn verify_subvol<H: HeadStore, P: PackStore>(
                     report.orphan_inodes += 1;
                 }
                 KIND_EXTENT_DATA => {
+                    let owner = &current.as_ref().ok_or(Errno::EIO)?.1;
+                    let off = key.tail_u64().ok_or(Errno::EIO)?;
+                    let extent = ExtentDataValue::decode(&value)?;
+                    if owner.file_type != FileType::File
+                        || off < extent_end
+                        || extent.byte_len() == 0
+                    {
+                        return Err(Errno::EIO);
+                    }
+                    extent_end = off.checked_add(extent.byte_len()).ok_or(Errno::EIO)?;
+                    // Out-of-line extents cover allocated blocks, including padding past EOF.
                     if let ExtentDataValue::Extent {
                         len,
                         digest,
                         block_offset,
-                    } = ExtentDataValue::decode(&value)?
+                    } = extent
                     {
                         let backing_len = if let Some(&cached) = verified_blocks.get(&digest) {
                             cached
@@ -744,12 +832,16 @@ async fn verify_subvol<H: HeadStore, P: PackStore>(
                     }
                     report.extents_verified += 1;
                 }
-                _ => {}
+                KIND_XATTR_ITEM => {}
+                _ => return Err(Errno::EIO),
             }
             if report.errors.len() >= 32 {
                 return Ok(());
             }
         }
+    }
+    if let Some((ino, item)) = current {
+        check_links(ino, &item, refs, subdirs)?;
     }
     Ok(())
 }

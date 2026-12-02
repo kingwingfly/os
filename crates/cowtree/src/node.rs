@@ -198,7 +198,9 @@ impl Node {
             return Err(Errno::EPROTONOSUPPORT);
         }
         let level = bytes[6];
-        let _flags = bytes[7];
+        if bytes[7] != 0 {
+            return Err(Errno::EPROTONOSUPPORT);
+        }
         let count = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
         let mut cursor = NODE_HEADER_BYTES;
 
@@ -336,6 +338,9 @@ impl RootObject {
             return Err(Errno::EPROTONOSUPPORT);
         }
         let features = read_u64(bytes, &mut cursor)?;
+        if features & !(ROOT_FEATURE_ACCOUNTING | ROOT_FEATURE_RAW_BLOCK) != 0 {
+            return Err(Errno::EPROTONOSUPPORT);
+        }
         let uuid_len = read_u16(bytes, &mut cursor)? as usize;
         let uuid_slice = read_slice(bytes, &mut cursor, uuid_len)?;
         let volume_uuid = std::str::from_utf8(uuid_slice)
@@ -648,6 +653,12 @@ mod tests {
         };
         let (digest, mut bytes) = leaf.encode().unwrap();
         assert_eq!(Node::decode_verified(&digest, &bytes).unwrap(), leaf);
+        bytes[7] = 1;
+        assert_eq!(
+            Node::decode_verified(&sha256(&bytes), &bytes),
+            Err(Errno::EPROTONOSUPPORT)
+        );
+        bytes[7] = 0;
         bytes[10] ^= 0x01;
         assert_eq!(Node::decode_verified(&digest, &bytes), Err(Errno::EIO));
     }
@@ -678,6 +689,13 @@ mod tests {
         assert_eq!(
             RootObject::decode_verified(&acct_digest, &acct_bytes).unwrap(),
             acct
+        );
+
+        let mut unsupported = bytes.clone();
+        unsupported[12] |= 0x80;
+        assert_eq!(
+            RootObject::decode_verified(&sha256(&unsupported), &unsupported),
+            Err(Errno::EPROTONOSUPPORT)
         );
 
         let mut bad = root.clone();

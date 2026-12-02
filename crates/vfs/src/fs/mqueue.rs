@@ -20,6 +20,7 @@ use abi::Errno;
 use abi::contract::FsCapabilities;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::rc::Rc;
 
 pub const DEFAULT_MAXMSG: usize = 10;
 pub const DEFAULT_MSGSIZE: usize = 8_192;
@@ -33,8 +34,9 @@ pub struct MqAttr {
     pub qsize_bytes: usize,
 }
 
-struct MqQueue {
+struct MqObject {
     ino: u64,
+    linked: bool,
     mode: u16,
     uid: u32,
     gid: u32,
@@ -48,7 +50,7 @@ struct MqQueue {
     mtime: Timespec,
 }
 
-impl MqQueue {
+impl MqObject {
     fn status_line(&self) -> Vec<u8> {
         format!(
             "QSIZE:{:<10} NOTIFY:{:<5} SIGNO:{:<5} NOTIFY_PID:{:<6}\n",
@@ -62,7 +64,7 @@ impl MqQueue {
         Metadata {
             file_type: FileType::File,
             mode: self.mode & 0o7777,
-            nlink: 1,
+            nlink: u32::from(self.linked),
             uid: self.uid,
             gid: self.gid,
             size: len,
@@ -76,8 +78,7 @@ impl MqQueue {
 }
 
 struct OpenMq {
-    name: String,
-    is_dir: bool,
+    queue: Option<Rc<RefCell<MqObject>>>,
     snapshot: Vec<u8>,
 }
 
@@ -87,7 +88,7 @@ pub struct MqueueFs {
     mounted_at: Timespec,
     next_ino: Cell<u64>,
     next_open: Cell<u64>,
-    queues: RefCell<BTreeMap<String, MqQueue>>,
+    queues: RefCell<BTreeMap<String, Rc<RefCell<MqObject>>>>,
     ino_to_name: RefCell<HashMap<u64, String>>,
     opens: RefCell<HashMap<u64, OpenMq>>,
 }
@@ -137,8 +138,8 @@ impl MqueueFs {
         if prio > MAX_MSG_PRIO {
             return Err(Errno::EINVAL);
         }
-        let mut queues = self.queues.borrow_mut();
-        let q = queues.get_mut(name).ok_or(Errno::ENOENT)?;
+        let queues = self.queues.borrow();
+        let mut q = queues.get(name).ok_or(Errno::ENOENT)?.borrow_mut();
         if payload.len() > q.msgsize {
             return Err(Errno::EMSGSIZE);
         }
@@ -153,8 +154,8 @@ impl MqueueFs {
 
     /// Dequeue the highest-priority oldest message from queue `name`.
     pub fn receive(&self, name: &str) -> Result<(u32, Vec<u8>)> {
-        let mut queues = self.queues.borrow_mut();
-        let q = queues.get_mut(name).ok_or(Errno::ENOENT)?;
+        let queues = self.queues.borrow();
+        let mut q = queues.get(name).ok_or(Errno::ENOENT)?.borrow_mut();
         let Some((&prio, _)) = q.messages.iter().next_back() else {
             return Err(Errno::EAGAIN);
         };
@@ -171,13 +172,36 @@ impl MqueueFs {
     /// Inspect queue attributes (`mq_getattr(3)`).
     pub fn getattr(&self, name: &str) -> Result<MqAttr> {
         let queues = self.queues.borrow();
-        let q = queues.get(name).ok_or(Errno::ENOENT)?;
+        let q = queues.get(name).ok_or(Errno::ENOENT)?.borrow();
         Ok(MqAttr {
             maxmsg: q.maxmsg,
             msgsize: q.msgsize,
             curmsgs: q.curmsgs,
             qsize_bytes: q.qsize_bytes,
         })
+    }
+
+    fn new_open(
+        &self,
+        node: NodeId,
+        access: crate::Access,
+        queue: Option<Rc<RefCell<MqObject>>>,
+    ) -> OpenRef {
+        let id = self.next_open.get();
+        self.next_open.set(id + 1);
+        let snapshot = queue
+            .as_ref()
+            .map(|q| q.borrow().status_line())
+            .unwrap_or_default();
+        self.opens
+            .borrow_mut()
+            .insert(id, OpenMq { queue, snapshot });
+        OpenRef {
+            fs: self.id.clone(),
+            id,
+            node,
+            access,
+        }
     }
 
     fn alloc_ino(&self) -> u64 {
@@ -211,7 +235,7 @@ impl Filesystem for MqueueFs {
                 return Err(Errno::ENOTDIR);
             }
             let queues = self.queues.borrow();
-            let q = queues.get(name).ok_or(Errno::ENOENT)?;
+            let q = queues.get(name).ok_or(Errno::ENOENT)?.borrow();
             Ok(Entry {
                 handle: self.handle_for(q.ino),
                 metadata: q.metadata(),
@@ -245,6 +269,7 @@ impl Filesystem for MqueueFs {
                     stop: Some(Stop::Missing(0)),
                 });
             };
+            let q = q.borrow();
             let entry = Entry {
                 handle: self.handle_for(q.ino),
                 metadata: q.metadata(),
@@ -304,7 +329,10 @@ impl Filesystem for MqueueFs {
                 .cloned()
                 .ok_or(Errno::ESTALE)?;
             let queues = self.queues.borrow();
-            queues.get(&name).map(MqQueue::metadata).ok_or(Errno::ESTALE)
+            queues
+                .get(&name)
+                .map(|q| q.borrow().metadata())
+                .ok_or(Errno::ESTALE)
         })
     }
 
@@ -336,7 +364,7 @@ impl Filesystem for MqueueFs {
                 .map(|(name, q)| DirEntry {
                     name: name.clone(),
                     node: NodeId {
-                        ino: q.ino,
+                        ino: q.borrow().ino,
                         generation: PSEUDO_GENERATION,
                     },
                     file_type: FileType::File,
@@ -362,38 +390,40 @@ impl Filesystem for MqueueFs {
             if dir.fs != self.id || dir.node.ino != PSEUDO_ROOT_INO {
                 return Err(Errno::ENOTDIR);
             }
-            let exists = self.queues.borrow().contains_key(name);
-            if exists && options.is_create_new() {
-                return Err(Errno::EEXIST);
-            }
-            if !exists {
-                let ino = self.alloc_ino();
-                let effective_mode = (mode & 0o777) & !cred.umask;
-                let q = MqQueue {
-                    ino,
-                    mode: effective_mode,
-                    uid: cred.identity.id,
-                    gid: cred.identity.group,
-                    maxmsg: DEFAULT_MAXMSG,
-                    msgsize: DEFAULT_MSGSIZE,
-                    messages: BTreeMap::new(),
-                    curmsgs: 0,
-                    qsize_bytes: 0,
-                    ctime: self.mounted_at,
-                    mtime: self.mounted_at,
-                };
-                self.queues.borrow_mut().insert(name.to_string(), q);
-                self.ino_to_name.borrow_mut().insert(ino, name.to_string());
-            }
-            let entry = {
-                let queues = self.queues.borrow();
-                let q = queues.get(name).ok_or(Errno::ENOENT)?;
-                Entry {
-                    handle: self.handle_for(q.ino),
-                    metadata: q.metadata(),
+            if self.queues.borrow().contains_key(name) {
+                if options.is_create_new() {
+                    return Err(Errno::EEXIST);
                 }
+                let entry = self.lookup(cred, dir, name).await?;
+                let open = self.open(cred, &entry.handle, options).await?;
+                return Ok((entry, open));
+            }
+            let access = options.access()?;
+            let ino = self.alloc_ino();
+            let q = MqObject {
+                ino,
+                linked: true,
+                mode: (mode & 0o777) & !cred.umask,
+                uid: cred.identity.id,
+                gid: cred.identity.group,
+                maxmsg: DEFAULT_MAXMSG,
+                msgsize: DEFAULT_MSGSIZE,
+                messages: BTreeMap::new(),
+                curmsgs: 0,
+                qsize_bytes: 0,
+                ctime: self.mounted_at,
+                mtime: self.mounted_at,
             };
-            let open = self.open(cred, &entry.handle, options).await?;
+            let entry = Entry {
+                handle: self.handle_for(ino),
+                metadata: q.metadata(),
+            };
+            let queue = Rc::new(RefCell::new(q));
+            self.queues
+                .borrow_mut()
+                .insert(name.to_owned(), queue.clone());
+            self.ino_to_name.borrow_mut().insert(ino, name.to_owned());
+            let open = self.new_open(entry.handle.node, access, Some(queue));
             Ok((entry, open))
         })
     }
@@ -446,13 +476,18 @@ impl Filesystem for MqueueFs {
                 return Err(Errno::ENOTDIR);
             }
             let mut queues = self.queues.borrow_mut();
-            let q = queues.get(name).ok_or(Errno::ENOENT)?;
+            let q = queues.get(name).ok_or(Errno::ENOENT)?.borrow();
             // Sticky root directory `01777`: owner or root may unlink.
             if cred.identity.id != 0 && cred.identity.id != q.uid {
                 return Err(Errno::EPERM);
             }
             let ino = q.ino;
-            queues.remove(name);
+            drop(q);
+            queues
+                .remove(name)
+                .expect("named queue")
+                .borrow_mut()
+                .linked = false;
             self.ino_to_name.borrow_mut().remove(&ino);
             Ok(())
         })
@@ -526,7 +561,7 @@ impl Filesystem for MqueueFs {
 
     fn open<'a>(
         &'a self,
-        _cred: &'a Cred,
+        cred: &'a Cred,
         handle: &'a Handle,
         options: &'a OpenOptions,
     ) -> BoxFuture<'a, OpenRef> {
@@ -539,22 +574,7 @@ impl Filesystem for MqueueFs {
                 if access.writes() || options.is_truncate() {
                     return Err(Errno::EISDIR);
                 }
-                let id = self.next_open.get();
-                self.next_open.set(id + 1);
-                self.opens.borrow_mut().insert(
-                    id,
-                    OpenMq {
-                        name: String::new(),
-                        is_dir: true,
-                        snapshot: Vec::new(),
-                    },
-                );
-                return Ok(OpenRef {
-                    fs: self.id.clone(),
-                    id,
-                    node: handle.node,
-                    access,
-                });
+                return Ok(self.new_open(handle.node, access, None));
             }
             let name = self
                 .ino_to_name
@@ -562,27 +582,18 @@ impl Filesystem for MqueueFs {
                 .get(&handle.node.ino)
                 .cloned()
                 .ok_or(Errno::ENOENT)?;
-            let snapshot = {
-                let queues = self.queues.borrow();
-                let q = queues.get(&name).ok_or(Errno::ENOENT)?;
-                q.status_line()
-            };
-            let id = self.next_open.get();
-            self.next_open.set(id + 1);
-            self.opens.borrow_mut().insert(
-                id,
-                OpenMq {
-                    name,
-                    is_dir: false,
-                    snapshot,
-                },
-            );
-            Ok(OpenRef {
-                fs: self.id.clone(),
-                id,
-                node: handle.node,
-                access,
-            })
+            let queue = self
+                .queues
+                .borrow()
+                .get(&name)
+                .cloned()
+                .ok_or(Errno::ENOENT)?;
+            {
+                let q = queue.borrow();
+                let node = os_core::permissions::Node::file(q.uid, q.gid, q.mode, String::new(), 0);
+                os_core::inode::may_open(&cred.identity, &node, access.mask())?;
+            }
+            Ok(self.new_open(handle.node, access, Some(queue)))
         })
     }
 
@@ -591,19 +602,11 @@ impl Filesystem for MqueueFs {
             if open.fs != self.id {
                 return Err(Errno::EACCES);
             }
-            let (is_dir, name) = {
-                let opens = self.opens.borrow();
-                let o = opens.get(&open.id).ok_or(Errno::EBADF)?;
-                (o.is_dir, o.name.clone())
-            };
-            if is_dir {
-                return Ok(self.root_meta());
-            }
-            let queues = self.queues.borrow();
-            queues
-                .get(&name)
-                .map(MqQueue::metadata)
-                .ok_or(Errno::ENOENT)
+            let opens = self.opens.borrow();
+            let o = opens.get(&open.id).ok_or(Errno::EBADF)?;
+            Ok(o.queue
+                .as_ref()
+                .map_or_else(|| self.root_meta(), |q| q.borrow().metadata()))
         })
     }
 
@@ -623,28 +626,13 @@ impl Filesystem for MqueueFs {
             if offset > FILE_MAX || buf.len() as u64 > FILE_MAX - offset {
                 return Err(Errno::EINVAL);
             }
-            let (is_dir, name, cached) = {
-                let opens = self.opens.borrow();
-                let o = opens.get(&open.id).ok_or(Errno::EBADF)?;
-                (o.is_dir, o.name.clone(), o.snapshot.clone())
-            };
-            if is_dir {
-                return Err(Errno::EISDIR);
+            let mut opens = self.opens.borrow_mut();
+            let o = opens.get_mut(&open.id).ok_or(Errno::EBADF)?;
+            let q = o.queue.as_ref().ok_or(Errno::EISDIR)?;
+            if offset == 0 {
+                o.snapshot = q.borrow().status_line();
             }
-            let bytes = if offset == 0 {
-                let fresh = self
-                    .queues
-                    .borrow()
-                    .get(&name)
-                    .map(MqQueue::status_line)
-                    .unwrap_or(cached);
-                if let Some(o) = self.opens.borrow_mut().get_mut(&open.id) {
-                    o.snapshot = fresh.clone();
-                }
-                fresh
-            } else {
-                cached
-            };
+            let bytes = &o.snapshot;
             if offset >= bytes.len() as u64 {
                 return Ok(0);
             }

@@ -485,7 +485,11 @@ pub struct Vfs {
 
 #[derive(Clone)]
 struct SubmountSpec {
-    rel_segments: Vec<String>,
+    original_id: MountId,
+    parent_id: MountId,
+    mountpoint: Handle,
+    mp_parent_node: Option<NodeId>,
+    mp_name: Option<String>,
     backing: Rc<MountBacking>,
     root: Handle,
     root_open: FileRef,
@@ -1177,6 +1181,13 @@ impl Vfs {
         })
     }
 
+    async fn close_detached_entry(entry: MountEntry) {
+        if let Some(att) = entry.parent {
+            let _ = att.mountpoint_open.close().await;
+        }
+        let _ = entry.root_open.close().await;
+    }
+
     async fn commit_mount_entry(
         &self,
         ns: &Rc<RefCell<MountNamespace>>,
@@ -1186,16 +1197,8 @@ impl Vfs {
         match res {
             Ok(id) => Ok(id),
             Err(boxed) => {
-                let (
-                    err,
-                    MountEntry {
-                        parent, root_open, ..
-                    },
-                ) = *boxed;
-                if let Some(att) = parent {
-                    let _ = att.mountpoint_open.close().await;
-                }
-                let _ = root_open.close().await;
+                let (err, entry) = *boxed;
+                Self::close_detached_entry(entry).await;
                 Err(err)
             }
         }
@@ -1706,6 +1709,8 @@ impl Vfs {
         struct RawChild {
             id: MountId,
             mp_handle: Handle,
+            mp_parent_node: Option<NodeId>,
+            mp_name: Option<String>,
             slot: Rc<MountSlot>,
             root: Handle,
             root_open: FileRef,
@@ -1726,6 +1731,8 @@ impl Vfs {
                         map.entry(p_id).or_default().push(RawChild {
                             id: child_id,
                             mp_handle: att.mountpoint.clone(),
+                            mp_parent_node: att.mp_parent_node,
+                            mp_name: att.mp_name.clone(),
                             slot: Rc::clone(&ce.slot),
                             root: ce.root.clone(),
                             root_open: ce.root_open.clone(),
@@ -1742,7 +1749,6 @@ impl Vfs {
             cur_id: MountId,
             cur_slot: Rc<MountSlot>,
             boundary_node: NodeId,
-            base_rel: Vec<String>,
             is_initial_src: bool,
         }
 
@@ -1753,7 +1759,6 @@ impl Vfs {
             cur_id: src_pin.id(),
             cur_slot: Rc::clone(src_pin.slot()),
             boundary_node: src_entry.handle.node,
-            base_rel: Vec::new(),
             is_initial_src: true,
         });
 
@@ -1761,7 +1766,6 @@ impl Vfs {
             cur_id,
             cur_slot,
             boundary_node,
-            base_rel,
             is_initial_src,
         }) = queue.pop_front()
         {
@@ -1769,7 +1773,6 @@ impl Vfs {
                 continue;
             };
             for child in children {
-                let mut rel_tail: Vec<String> = Vec::new();
                 let mut inside = false;
                 if child.mp_handle.node == boundary_node {
                     // On `src_pin` itself, `walk(FOLLOW_LAST)` already stepped to the topmost mount
@@ -1778,13 +1781,7 @@ impl Vfs {
                         inside = true;
                     }
                 } else {
-                    if cur_slot
-                        .owner_uid
-                        .is_some_and(|owner| owner != cred.identity.id)
-                        && !cur_slot.allow_other()
-                    {
-                        continue;
-                    }
+                    cur_slot.check_owner(cred)?;
                     let mut probe = child.mp_handle.clone();
                     loop {
                         if probe.node == boundary_node {
@@ -1798,8 +1795,7 @@ impl Vfs {
                             .guard_op(cred, false, false, cur_slot.backing.fs.parent(cred, &probe))
                             .await?
                         {
-                            Some((p_entry, name)) => {
-                                rel_tail.push(name);
+                            Some((p_entry, _)) => {
                                 probe = p_entry.handle;
                             }
                             None => break,
@@ -1810,11 +1806,12 @@ impl Vfs {
                     continue;
                 }
                 child.slot.backing.provider.check_health()?;
-                rel_tail.reverse();
-                let mut full_rel = base_rel.clone();
-                full_rel.extend(rel_tail);
                 out.push(SubmountSpec {
-                    rel_segments: full_rel.clone(),
+                    original_id: child.id,
+                    parent_id: cur_id,
+                    mountpoint: child.mp_handle.clone(),
+                    mp_parent_node: child.mp_parent_node,
+                    mp_name: child.mp_name.clone(),
                     backing: Rc::clone(&child.slot.backing),
                     root: child.root.clone(),
                     root_open: child.root_open.clone(),
@@ -1835,7 +1832,6 @@ impl Vfs {
                         cur_id: child.id,
                         cur_slot: Rc::clone(&child.slot),
                         boundary_node: child.root.node,
-                        base_rel: full_rel,
                         is_initial_src: false,
                     });
                 }
@@ -1954,6 +1950,7 @@ impl Vfs {
 
             // 2. `MS_BIND` (`| MS_REC`)
             if clean & mount_flags::MS_BIND != 0 {
+                let generation = ns.borrow().generation();
                 if clean & mount_flags::MS_MOVE != 0 {
                     return Err(Errno::EINVAL);
                 }
@@ -2069,69 +2066,38 @@ impl Vfs {
                     src_pin.owner_uid(),
                 );
                 bind_slot.set_allow_other(src_pin.allow_other());
-                let bind_anchor_pin = bind_slot.pin();
-                let bind_anchor_handle = src_entry.handle.clone();
-                let bind_anchor_open = root_open.clone();
-
-                self.commit_mount_entry(
-                    &ns,
-                    MountEntry {
-                        slot: bind_slot,
-                        parent: Some(att),
-                        root: src_entry.handle.clone(),
-                        root_open,
-                        root_in_fs,
-                        source: src_source,
-                    },
-                )
-                .await?;
-
-                if !rec_submounts.is_empty() {
-                    let bind_anchor = PathAnchor {
-                        pin: bind_anchor_pin,
-                        handle: bind_anchor_handle,
-                        open: bind_anchor_open,
-                    };
+                let mut parents = HashMap::from([(src_pin.id(), bind_slot.pin())]);
+                let root_bind = MountEntry {
+                    slot: bind_slot,
+                    parent: Some(att),
+                    root: src_entry.handle.clone(),
+                    root_open,
+                    root_in_fs,
+                    source: src_source,
+                };
+                let mut staged = std::collections::VecDeque::from([root_bind]);
+                let publish = async {
+                    // Bind slots share the underlying filesystem. Its pinned mountpoint
+                    // handles identify even covered entries in a stack unambiguously.
                     for sub in rec_submounts {
-                        let rel_path = if sub.rel_segments.is_empty() {
-                            ".".to_string()
-                        } else {
-                            sub.rel_segments.join("/")
+                        let parent = parents.get(&sub.parent_id).ok_or(Errno::ESTALE)?;
+                        let mountpoint_open = self
+                            .open_path_ref(
+                                &cred,
+                                parent.backing(),
+                                parent.owner_uid(),
+                                &sub.mountpoint,
+                            )
+                            .await?;
+                        let child_att = MountAttachment {
+                            parent_pin: parent.clone(),
+                            mountpoint: sub.mountpoint,
+                            mountpoint_open,
+                            mp_parent_node: sub.mp_parent_node,
+                            mp_name: sub.mp_name,
                         };
-                        let sub_dst = walk(
-                            &cred,
-                            &ns,
-                            &ctx_snap,
-                            &fds,
-                            Some(bridge),
-                            &StartAnchor::Anchor(bind_anchor.clone()),
-                            &rel_path,
-                            WalkFlags::FOLLOW_LAST,
-                        )
-                        .await?;
-                        let WalkResult::Found {
-                            pin: sub_dst_pin,
-                            entry: sub_dst_entry,
-                            last_step: sub_last_step,
-                            ..
-                        } = sub_dst
-                        else {
-                            continue;
-                        };
-                        let sub_root_open = sub.root_open;
-                        let sub_att = match self
-                            .build_attachment(&cred, sub_dst_pin, &sub_dst_entry, sub_last_step)
-                            .await
-                        {
-                            Ok(a) => a,
-                            Err(e) => {
-                                drop(sub_root_open);
-                                return Err(e);
-                            }
-                        };
-                        let sub_id = self.inner.alloc_mount_id();
-                        let sub_slot = MountSlot::new(
-                            sub_id,
+                        let slot = MountSlot::new(
+                            self.inner.alloc_mount_id(),
                             ns_id,
                             sub.root.node,
                             sub.backing,
@@ -2139,21 +2105,43 @@ impl Vfs {
                             sub.locked_flags,
                             sub.owner_uid,
                         );
-                        sub_slot.set_allow_other(sub.allow_other);
-                        let _ = self
-                            .commit_mount_entry(
-                                &ns,
-                                MountEntry {
-                                    slot: sub_slot,
-                                    parent: Some(sub_att),
-                                    root: sub.root,
-                                    root_open: sub_root_open,
-                                    root_in_fs: sub.root_in_fs,
-                                    source: sub.source,
-                                },
-                            )
-                            .await;
+                        slot.set_allow_other(sub.allow_other);
+                        parents.insert(sub.original_id, slot.pin());
+                        staged.push_back(MountEntry {
+                            slot,
+                            parent: Some(child_att),
+                            root: sub.root,
+                            root_open: sub.root_open,
+                            root_in_fs: sub.root_in_fs,
+                            source: sub.source,
+                        });
                     }
+                    {
+                        let mut live = ns.borrow_mut();
+                        if live.generation() != generation {
+                            return Err(Errno::EAGAIN);
+                        }
+                        for entry in &staged {
+                            entry.slot.backing.provider.check_health()?;
+                        }
+                        let root = staged.pop_front().expect("the bind root was staged first");
+                        if let Err(failed) = live.try_attach(root) {
+                            let (err, entry) = *failed;
+                            staged.push_front(entry);
+                            return Err(err);
+                        }
+                        for child in staged.drain(..) {
+                            live.attach(child);
+                        }
+                    }
+                    Ok(())
+                }
+                .await;
+                if let Err(err) = publish {
+                    for entry in staged.into_iter().rev() {
+                        Self::close_detached_entry(entry).await;
+                    }
+                    return Err(err);
                 }
                 let _ = self
                     .inner

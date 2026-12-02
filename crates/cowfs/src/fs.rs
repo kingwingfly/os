@@ -993,6 +993,8 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             return Ok(0);
         }
         self.check_rw()?;
+        // Reap against a coherent head, including any preceding unlink or last close.
+        self.commit_tx_group_with_lock_mode(true).await?;
         let reaped = self.reap_orphans_on_mount().await?;
         if reaped > 0 {
             self.commit_tx_group_with_lock_mode(true).await?;
@@ -2024,6 +2026,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     /// `head_store`/`pack_store`, e.g. from a staging volume) into this live RW mounted `CowFs`.
     pub async fn adopt_verified_root(
         &self,
+        base: &VolumeHead,
         new_root: Digest,
         snapshot_name: Option<&str>,
     ) -> Result<VolumeHead> {
@@ -2055,10 +2058,10 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         self.check_rw()?;
         {
             let st = self.state.borrow();
-            if st.head != head_snap
-                || st.is_dirty()
-                || !self.can_replace_trees(&st, &root_obj, &new_gens)
-            {
+            if !base.same_revision(&st.head) || st.head != head_snap || st.is_dirty() {
+                return Err(Errno::ESTALE);
+            }
+            if !self.can_replace_trees(&st, &root_obj, &new_gens) {
                 return Err(Errno::EBUSY);
             }
         }
@@ -2474,7 +2477,16 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         for (sv_name, sv_root) in subvols {
             let mut overlay = TreeOverlay::new();
             let (reaped, freed_bytes) =
-                orphan::reap_all_orphans(&tree, &sv_root, &mut overlay).await?;
+                orphan::reap_all_orphans(&tree, &sv_root, &mut overlay, |ino| {
+                    self.state
+                        .borrow()
+                        .open_counts
+                        .get(&(sv_name.clone(), ino))
+                        .copied()
+                        .unwrap_or(0)
+                        != 0
+                })
+                .await?;
             if reaped > 0 {
                 let now = (self.clock)();
                 let transitioned = {
@@ -6630,6 +6642,66 @@ mod tests {
 
     fn block_on<F: Future>(fut: F) -> F::Output {
         vfs::now_or_never(fut).expect("memory cowfs future ready")
+    }
+
+    #[test]
+    fn orphan_reaping_rejects_root_and_linked_inodes_without_deleting_items() {
+        for (mark_root, clear_link_count) in [(true, false), (false, false), (false, true)] {
+            block_on(async {
+                let hs = Rc::new(MemoryHeadStore::new());
+                let ps = Rc::new(MemoryPackStore::new());
+                let volume = VolumeId("bogus-orphan".into());
+                let now = Timespec { sec: 1, nsec: 0 };
+                CowFs::format_volume(&*hs, &*ps, volume.clone(), 0, 0, 0o755, now)
+                    .await
+                    .unwrap();
+                let fs = CowFs::open(
+                    hs.clone(),
+                    ps.clone(),
+                    volume.clone(),
+                    CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                    CowFsConfig::local_browser(Rc::new(move || now)),
+                )
+                .await
+                .unwrap();
+                let cred = Cred::root();
+                let mut opts = OpenOptions::new();
+                opts.read(true).write(true).create(true);
+                let (entry, fd) = fs
+                    .create(&cred, &fs.root(), "linked", 0o644, &opts)
+                    .await
+                    .unwrap();
+                fs.write_at(&fd, b"keep", WriteAt::Offset(0)).await.unwrap();
+                fs.release(&fd).await.unwrap();
+                let ino = if mark_root {
+                    ROOT_INO
+                } else {
+                    entry.handle.node.ino
+                };
+                if clear_link_count {
+                    let mut item = fs.load_inode(DEFAULT_SUBVOL, ino).await.unwrap().unwrap();
+                    item.nlink = 0;
+                    fs.state
+                        .borrow_mut()
+                        .overlay_mut(DEFAULT_SUBVOL)
+                        .put(TreeKey::inode_item(ino), item.encode());
+                }
+                {
+                    let mut state = fs.state.borrow_mut();
+                    state.mark_dirty(now);
+                    orphan::stage_orphan(state.overlay_mut(DEFAULT_SUBVOL), ino);
+                }
+                let before = fs.commit_tx_group().await.unwrap();
+                assert_eq!(fs.reap_orphans().await, Err(Errno::EIO));
+                assert_eq!(hs.read_head(&volume).await.unwrap(), before);
+                assert!(fs.metadata(&cred, &fs.root()).await.unwrap().nlink > 0);
+                assert_eq!(
+                    fs.lookup(&cred, &fs.root(), "linked").await.unwrap().handle,
+                    entry.handle
+                );
+                assert!(!verify_volume(&*hs, &*ps, &volume).await.unwrap().ok);
+            });
+        }
     }
 
     #[test]

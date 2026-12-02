@@ -964,7 +964,9 @@ pub async fn import_oci_tar_layers_into_mounted<H: HeadStore + 'static, P: PackS
         config,
     )
     .await?;
-    let adopt_res = fs.adopt_verified_root(stage_root, snapshot_name).await;
+    let adopt_res = fs
+        .adopt_verified_root(&base_head, stage_root, snapshot_name)
+        .await;
     let _ = head_store.delete_volume(&stage_vol).await;
     let head = adopt_res?;
     report.volume = head.volume.0;
@@ -986,7 +988,11 @@ pub async fn import_oci_tar_layers<H: HeadStore + 'static, P: PackStore + 'stati
     snapshot_name: Option<&str>,
     config: CowFsConfig,
 ) -> Result<OciImportReport> {
-    let existing_head = head_store.read_head(&volume).await.ok();
+    let existing_head = match head_store.read_head(&volume).await {
+        Ok(head) => Some(head),
+        Err(Errno::ENOENT) => None,
+        Err(e) => return Err(e),
+    };
     let now = (config.clock)();
     let (stage_vol, stage_root, mut report) = stage_oci_tar_layers(
         &head_store,
@@ -1005,14 +1011,22 @@ pub async fn import_oci_tar_layers<H: HeadStore + 'static, P: PackStore + 'stati
             let lease = head_store
                 .acquire_writer(&volume, WriterMode::Exclusive)
                 .await?;
+            if !h.same_revision(&lease.head) {
+                head_store.release_writer(lease).await?;
+                return Err(Errno::ESTALE);
+            }
             let expected = Some((lease.incarnation, lease.fence, lease.epoch));
             lease_guard = Some(lease);
-            let _ = h;
             expected
         } else {
             None
         };
         let mut seed = Vec::with_capacity(64);
+        if let Some((inc, fence, epoch)) = expected_lease {
+            seed.extend_from_slice(&inc.to_be_bytes());
+            seed.extend_from_slice(&fence.to_be_bytes());
+            seed.extend_from_slice(&epoch.to_be_bytes());
+        }
         seed.extend_from_slice(&stage_root);
         seed.extend_from_slice(volume.0.as_bytes());
         seed.extend_from_slice(&now.sec.to_be_bytes());

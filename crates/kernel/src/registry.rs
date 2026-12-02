@@ -107,10 +107,10 @@ pub fn may_manage_process(cred: &Identity, owner: u32) -> bool {
     cred.id == 0 || owner == cred.id
 }
 
-/// Whether `cred` may move a process of the account `uid` into the cgroup `path`, owned by
-/// `owner`: its own processes, into a cgroup of its own or the delegated one; root any.
+/// Initial process placement. Migration additionally checks write access to both
+/// endpoints and their common ancestor in `CgroupTable::authorize_migration`.
 pub fn may_attach(cred: &Identity, uid: u32, path: &str, owner: u32) -> bool {
-    cred.id == 0 || (uid == cred.id && (owner == cred.id || path == DELEGATED))
+    may_manage_process(cred, uid) && (may_write(cred, owner) || path == DELEGATED)
 }
 
 /// The controllers `spec` enables, as `cgroup.subtree_control` takes them (`+cpu +memory`, or

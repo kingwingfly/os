@@ -534,6 +534,18 @@ impl<D: DeviceBackend> DeviceBackend for VblkDeviceBackend<D> {
         self.inner.write_device(rdev, buf, at)
     }
 
+    fn sync_open_device<'a>(
+        &'a self,
+        rdev: &'a str,
+        open: &'a crate::OpenRef,
+    ) -> BoxFuture<'a, ()> {
+        if parse_vblk_rdev(rdev).is_some() {
+            self.sync_device(rdev)
+        } else {
+            self.inner.sync_open_device(rdev, open)
+        }
+    }
+
     fn sync_device<'a>(&'a self, rdev: &'a str) -> BoxFuture<'a, ()> {
         if parse_vblk_rdev(rdev).is_some() {
             return Box::pin(async move {

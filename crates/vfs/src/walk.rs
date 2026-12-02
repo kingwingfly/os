@@ -172,6 +172,32 @@ fn synthetic_mount_root_meta() -> Metadata {
     }
 }
 
+fn validate_walked(reply: &crate::Walked, fs: &crate::FsId, count: usize) -> Result<()> {
+    let n = reply.entries.len();
+    if n > count
+        || reply.entries.iter().any(|e| &e.handle.fs != fs)
+        || reply
+            .entries
+            .iter()
+            .take(n.saturating_sub(1))
+            .any(|e| !e.metadata.is_dir())
+    {
+        return Err(Errno::EIO);
+    }
+    let last = reply.entries.last().map(|e| e.metadata.file_type);
+    let valid = match reply.stop {
+        None => n == count,
+        Some(Stop::Missing(i)) => i == n && i < count && last.is_none_or(|t| t == FileType::Dir),
+        Some(Stop::Symlink(i)) => i.checked_add(1) == Some(n) && last == Some(FileType::Symlink),
+        Some(Stop::NotDirectory(i)) => {
+            i.checked_add(1) == Some(n)
+                && n < count
+                && last.is_some_and(|t| !matches!(t, FileType::Dir | FileType::Symlink))
+        }
+    };
+    valid.then_some(()).ok_or(Errno::EIO)
+}
+
 /// Verify `cred` has `X_OK` (`EXEC`) search permission on directory `(pin, dir_handle)`.
 pub async fn ensure_searchable(
     cred: &Cred,
@@ -181,8 +207,10 @@ pub async fn ensure_searchable(
 ) -> Result<()> {
     if !*cached {
         let probe = ["_".to_string()];
-        pin.guard_op(cred, false, false, pin.fs().walk(cred, dir_handle, &probe))
+        let reply = pin
+            .guard_op(cred, false, false, pin.fs().walk(cred, dir_handle, &probe))
             .await?;
+        validate_walked(&reply, &dir_handle.fs, probe.len())?;
         *cached = true;
     }
     Ok(())
@@ -531,6 +559,7 @@ pub async fn walk(
                 cur_pin.fs().walk(cred, &cur_handle, &run),
             )
             .await?;
+        validate_walked(&walked, &cur_handle.fs, run.len())?;
         cur_searchable = true;
         let walked_len = walked.entries.len();
 

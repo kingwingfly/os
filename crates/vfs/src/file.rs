@@ -169,43 +169,72 @@ impl ReleaseQueue {
 #[derive(Default)]
 struct PosLock {
     held: Cell<bool>,
+    waiters: WaitQueue,
+}
+struct PosGuard<'a>(&'a PosLock);
+
+/// Single-threaded wait queue. Each suspended future owns exactly one registration.
+#[derive(Default)]
+pub(crate) struct WaitQueue {
     next_waiter: Cell<u64>,
     waiters: RefCell<BTreeMap<u64, Waker>>,
 }
-struct PosGuard<'a>(&'a PosLock);
-struct PosWait<'a> {
-    lock: &'a PosLock,
+
+struct Registration<'a> {
+    queue: &'a WaitQueue,
     id: u64,
 }
-impl Drop for PosWait<'_> {
+
+impl Drop for Registration<'_> {
     fn drop(&mut self) {
-        self.lock.waiters.borrow_mut().remove(&self.id);
+        self.queue.waiters.borrow_mut().remove(&self.id);
     }
 }
-impl PosLock {
-    async fn lock(&self) -> PosGuard<'_> {
+
+impl WaitQueue {
+    pub(crate) async fn wait<T>(&self, mut attempt: impl FnMut() -> Poll<T>) -> T {
         let id = self.next_waiter.get();
         self.next_waiter.set(id + 1);
-        let _wait = PosWait { lock: self, id };
-        poll_fn(|context| {
-            if self.held.replace(true) {
-                self.waiters
-                    .borrow_mut()
-                    .insert(id, context.waker().clone());
-                Poll::Pending
-            } else {
-                Poll::Ready(PosGuard(self))
+        let _registration = Registration { queue: self, id };
+        poll_fn(|cx| {
+            let result = attempt();
+            if result.is_pending() {
+                self.waiters.borrow_mut().insert(id, cx.waker().clone());
             }
+            result
         })
         .await
+    }
+
+    pub(crate) fn wake_all(&self) {
+        for waker in self.waiters.take().into_values() {
+            waker.wake();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.waiters.borrow().len()
+    }
+}
+
+impl PosLock {
+    async fn lock(&self) -> PosGuard<'_> {
+        self.waiters
+            .wait(|| {
+                if self.held.replace(true) {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(PosGuard(self))
+                }
+            })
+            .await
     }
 }
 impl Drop for PosGuard<'_> {
     fn drop(&mut self) {
         self.0.held.set(false);
-        for waker in self.0.waiters.take().into_values() {
-            waker.wake();
-        }
+        self.0.waiters.wake_all();
     }
 }
 
@@ -1222,7 +1251,7 @@ impl FileRef {
             FilePayload::AnonInode { anon, .. } => {
                 let _call = self.clone();
                 return match &anon.ops {
-                    Some(ops) => ops.read(buf, self.is_nonblock()),
+                    Some(ops) => ops.read_async(buf, self.is_nonblock()).await,
                     None => Err(Errno::EINVAL),
                 };
             }
@@ -1285,7 +1314,7 @@ impl FileRef {
                 }
                 let _call = self.clone();
                 return match &anon.ops {
-                    Some(ops) => ops.write(buf, self.is_nonblock()),
+                    Some(ops) => ops.write_async(buf, self.is_nonblock()).await,
                     None => Err(Errno::EINVAL),
                 };
             }

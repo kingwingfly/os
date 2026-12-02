@@ -45,9 +45,8 @@ pub mod net;
 // `vfs::fs::sysfs` / `vfs::drivers::vblk` / `vfs::net::unix_sock` or legacy `vfs::*`.
 pub use drivers::{gui_headless, guidev, loopdev, tundev, vblk};
 pub use fs::{
-    anon_inodes, cgroupfs, cloud, cloud_http, debugfs, devfs, helperfs, hostfs, imagefs, kernfs,
-    libfs, memfs, mqueue, nsfs, pipefs, procfs, pseudofs, securityfs, sharefs, sharefs_ipc, sockfs,
-    sysfs,
+    cgroupfs, cloud, cloud_http, debugfs, devfs, helperfs, hostfs, imagefs, memfs, mqueue, procfs,
+    securityfs, sharefs_ipc, sysfs,
 };
 pub use net::unix_sock;
 

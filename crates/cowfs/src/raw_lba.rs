@@ -182,6 +182,13 @@ impl RawBlockState {
     }
 }
 
+struct PendingRawCommit {
+    request: CommitRequest,
+    root: RootObject,
+    // An uncertain request may reference packs which are still unindexed.
+    _gc_guard: Box<dyn cowtree::GcLockGuard>,
+}
+
 /// Fenced raw LBA block volume over `os-cowtree` (`HeadStore` + `PackStore`).
 pub struct RawBlockVolume<H: HeadStore + 'static, P: PackStore + 'static> {
     volume_id: VolumeId,
@@ -198,6 +205,7 @@ pub struct RawBlockVolume<H: HeadStore + 'static, P: PackStore + 'static> {
     op_lock: AsyncMutex,
     commit_lock: AsyncMutex,
     commit_seq: Cell<u64>,
+    pending: RefCell<Option<Rc<PendingRawCommit>>>,
 }
 
 /// Initial formatted raw block volume head plus its root & metadata tree nodes.
@@ -410,6 +418,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> RawBlockVolume<H, P> {
             op_lock: AsyncMutex::default(),
             commit_lock: AsyncMutex::default(),
             commit_seq: Cell::new(0),
+            pending: RefCell::new(None),
         })
     }
 
@@ -825,6 +834,9 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> RawBlockVolume<H, P> {
     pub async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
         let _op = self.op_lock.lock().await;
         self.check_rw_and_fence()?;
+        if self.pending.borrow().is_some() {
+            self.flush_locked().await?;
+        }
         if data.is_empty() {
             return Ok(0);
         }
@@ -906,6 +918,9 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> RawBlockVolume<H, P> {
     pub async fn trim(&self, offset: u64, len: u64) -> Result<()> {
         let _op = self.op_lock.lock().await;
         self.check_rw_and_fence()?;
+        if self.pending.borrow().is_some() {
+            self.flush_locked().await?;
+        }
         if len == 0 {
             return Ok(());
         }
@@ -933,6 +948,9 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> RawBlockVolume<H, P> {
     pub async fn write_zeroes(&self, offset: u64, len: u64) -> Result<()> {
         let _op = self.op_lock.lock().await;
         self.check_rw_and_fence()?;
+        if self.pending.borrow().is_some() {
+            self.flush_locked().await?;
+        }
         if len == 0 {
             return Ok(());
         }
@@ -1011,7 +1029,11 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> RawBlockVolume<H, P> {
             return Ok(head_snap);
         }
 
-        let _gc_guard = self.head_store.acquire_gc_lock(false).await?;
+        let pending = self.pending.borrow().clone();
+        if let Some(pending) = pending {
+            return self.publish_pending(&pending, true).await;
+        }
+        let gc_guard = self.head_store.acquire_gc_lock(false).await?;
         let now = (self.clock)();
 
         // Snapshot dirty blocks and overlay ops without discarding them until commit succeeds.
@@ -1084,12 +1106,28 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> RawBlockVolume<H, P> {
             committed_at: now,
         };
         self.head_store.prepare_publication(&mut commit_req).await?;
-        let outcome = self.head_store.publish_commit(&commit_req, false).await;
+        let pending = Rc::new(PendingRawCommit {
+            request: commit_req,
+            root: next_root_obj,
+            _gc_guard: gc_guard,
+        });
+        *self.pending.borrow_mut() = Some(pending.clone());
+        self.publish_pending(&pending, false).await
+    }
+
+    async fn publish_pending(&self, pending: &PendingRawCommit, retry: bool) -> Result<VolumeHead> {
+        let outcome = self
+            .head_store
+            .publish_commit(&pending.request, retry)
+            .await;
+        if !matches!(outcome, CommitOutcome::Uncertain) {
+            self.pending.borrow_mut().take();
+        }
         match outcome {
             CommitOutcome::Committed(new_head) => {
                 let mut st = self.state.borrow_mut();
                 st.head = new_head.clone();
-                st.root_obj = next_root_obj;
+                st.root_obj = pending.root.clone();
                 if let Some(lease) = st.lease.as_mut() {
                     lease.epoch = new_head.epoch;
                     lease.head = new_head.clone();
@@ -1176,18 +1214,16 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> RawBlockVolume<H, P> {
         if self.state.borrow().closed {
             return Ok(());
         }
-        let flush_res = if !self.read_only && self.state.borrow().is_dirty() {
-            self.flush_locked().await.map(|_| ())
-        } else {
-            Ok(())
-        };
+        if !self.read_only && self.state.borrow().is_dirty() {
+            self.flush_locked().await?;
+        }
         let (lease, ro_pin) = {
             let mut st = self.state.borrow_mut();
             st.closed = true;
             (st.lease.take(), st.ro_pin.take())
         };
         Self::release_handles(&*self.head_store, lease, ro_pin).await;
-        flush_res
+        Ok(())
     }
 }
 
@@ -1460,6 +1496,63 @@ mod tests {
             sec: 1_700_000_000,
             nsec: 0,
         })
+    }
+
+    #[test]
+    fn uncertain_flush_replays_original_request_and_failed_close_keeps_lease() {
+        run(async {
+            let hs = Rc::new(MemoryHeadStore::new());
+            let ps = Rc::new(MemoryPackStore::new());
+            let volume = VolumeId("raw-retry".into());
+            let clock = test_clock();
+            let base = RawBlockVolume::format(&*hs, &*ps, volume.clone(), 65536, 4096, 0, clock())
+                .await
+                .unwrap();
+            let raw = RawBlockVolume::open(
+                hs.clone(),
+                ps,
+                volume.clone(),
+                RawBlockOpenMode::ReadWrite(WriterMode::Exclusive),
+                RawBlockConfig::local_native(clock),
+            )
+            .await
+            .unwrap();
+            raw.write_at(0, b"first").await.unwrap();
+            hs.fail_after_next_commit(Errno::EIO);
+            assert_eq!(raw.flush().await, Err(Errno::EIO));
+            let pending = raw.pending.borrow().clone().unwrap();
+            let seq = raw.commit_seq.get();
+            assert_eq!(pending.request.expected_epoch, base.epoch);
+            let recorded = hs.read_head(&volume).await.unwrap();
+            assert_eq!(recorded.root, pending.request.new_root);
+            drop(pending);
+            // The receipt for the original op_id is required: a fresh request would fail the epoch CAS.
+            assert_eq!(raw.flush().await.unwrap(), recorded);
+            assert!(raw.pending.borrow().is_none());
+            assert_eq!(raw.commit_seq.get(), seq);
+            raw.write_at(8, b"second").await.unwrap();
+            for _ in 0..2 {
+                hs.fail_next_commit(Errno::ENOSPC);
+                assert_eq!(raw.close_clean().await, Err(Errno::ENOSPC));
+                assert!(!raw.state.borrow().closed);
+                assert!(raw.state.borrow().is_dirty());
+                assert_eq!(
+                    hs.acquire_writer(&volume, WriterMode::Exclusive)
+                        .await
+                        .err(),
+                    Some(Errno::EBUSY)
+                );
+                let mut buf = [0; 6];
+                raw.read_at(8, &mut buf).await.unwrap();
+                assert_eq!(&buf, b"second");
+            }
+            raw.close_clean().await.unwrap();
+            assert!(
+                hs.acquire_writer(&volume, WriterMode::Exclusive)
+                    .await
+                    .is_ok()
+            );
+        });
     }
 
     #[test]

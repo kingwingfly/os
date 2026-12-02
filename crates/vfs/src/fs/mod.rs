@@ -48,19 +48,6 @@ pub mod sysfs;
 use crate::mount::FsType;
 use std::rc::Rc;
 
-/// Compatibility module re-exporting all kernel-internal pseudo-FS types under `vfs::pseudofs`.
-pub mod pseudofs {
-    pub use super::KernMounts;
-    pub use super::anon_inodes::{
-        AnonInodeFile, AnonInodeOps, EpollEntry, EpollFd, EventFd, PidFd, QueuedSignal,
-        SIGNALFD_SIGINFO_SIZE, SignalFd, TimerFd,
-    };
-    pub use super::libfs::PseudoFs;
-    pub use super::nsfs::{MountNsFile, NsKind};
-    pub use super::pipefs::{PIPE_BUF, PIPE_CAPACITY, PIPE_MAX_CAPACITY, PipeChannel, PipeFile};
-    pub use super::sockfs::{SocketFile, SocketTransport};
-}
-
 /// Kernel-internal (`kern_mount`) pseudo-filesystem superblocks owned by a [`crate::Vfs`] instance.
 #[derive(Clone)]
 pub struct KernMounts {

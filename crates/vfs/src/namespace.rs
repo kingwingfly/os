@@ -269,14 +269,16 @@ impl MountNamespace {
 
     /// Direct child mount IDs attached anywhere on `parent_mount` (in stack order per mountpoint).
     pub fn direct_children_of(&self, parent_mount: MountId) -> Vec<MountId> {
-        let mut out = Vec::new();
-        for ((p_id, _), stack) in &self.children {
-            if *p_id == parent_mount {
-                out.extend(stack.iter().copied());
-            }
-        }
-        out.sort_by_key(|id| id.0);
-        out
+        let mut stacks: Vec<_> = self
+            .children
+            .iter()
+            .filter(|((parent, _), _)| *parent == parent_mount)
+            .collect();
+        stacks.sort_by_key(|((_, node), _)| (node.ino, node.generation));
+        stacks
+            .into_iter()
+            .flat_map(|(_, stack)| stack.iter().copied())
+            .collect()
     }
 
     /// Collect `root_id` and all descendant submounts in post-order (children before parents).
