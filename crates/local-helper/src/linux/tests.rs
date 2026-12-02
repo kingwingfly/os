@@ -351,33 +351,38 @@ fn state_format_version_enforced_without_migration() {
         engine.state_file_path().to_path_buf()
     };
 
-    // Older format_version (1): resets metadata once without touching host files.
-    let mut raw: serde_json::Value =
+    let original: serde_json::Value =
         serde_json::from_slice(&fs::read(&state_file).unwrap()).unwrap();
-    let old_uuid = raw["folder_uuid"].as_str().unwrap().to_owned();
-    raw["format_version"] = serde_json::json!(STATE_FORMAT_VERSION - 1);
-    fs::write(&state_file, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
-
-    {
-        let engine = open_engine(&root, &state, true, true);
-        assert_ne!(engine.fs_id().0, format!("helperfs:{old_uuid}"));
+    let check = |bytes: &[u8], expected| {
+        fs::write(&state_file, bytes).unwrap();
+        let error =
+            HelperEngine::open(&root, &state, open_root_dir(&root).unwrap(), true, true).err();
+        assert_eq!(error, Some(expected));
+        assert_eq!(fs::read(&state_file).unwrap(), bytes);
         assert_eq!(
             fs::read(root.join("host-file.txt")).unwrap(),
             b"untouched host bytes"
         );
+    };
+    for version in [STATE_FORMAT_VERSION - 1, STATE_FORMAT_VERSION + 1] {
+        let mut data = original.clone();
+        data["format_version"] = version.into();
+        check(&serde_json::to_vec(&data).unwrap(), Errno::EPROTONOSUPPORT);
     }
-
-    // Newer format_version: refused with EPROTONOSUPPORT.
-    let mut newer: serde_json::Value =
-        serde_json::from_slice(&fs::read(&state_file).unwrap()).unwrap();
-    newer["format_version"] = serde_json::json!(STATE_FORMAT_VERSION + 1);
-    fs::write(&state_file, serde_json::to_vec_pretty(&newer).unwrap()).unwrap();
-
-    let root_fd = open_root_dir(&root).unwrap();
-    let err = HelperEngine::open(&root, &state, root_fd, true, true)
-        .err()
-        .unwrap();
-    assert_eq!(err, Errno::EPROTONOSUPPORT);
+    for (key, value) in [
+        ("handle_key", "broken".into()),
+        ("next_generation", 0.into()),
+        ("next_ino", 1.into()),
+        ("root_identity", serde_json::Value::Null),
+    ] {
+        let mut data = original.clone();
+        data[key] = value;
+        check(&serde_json::to_vec(&data).unwrap(), Errno::EIO);
+    }
+    let mut missing = original;
+    missing.as_object_mut().unwrap().remove("handle_key");
+    check(&serde_json::to_vec(&missing).unwrap(), Errno::EIO);
+    check(b"truncated {", Errno::EIO);
 }
 
 #[test]
@@ -531,6 +536,7 @@ fn subfs_relpath_distinguishes_subfilesystem_boundaries() {
 
     let (ino_a, ino_b) = {
         let mut store = StateStore::open(&root, &state, root_key.clone()).unwrap();
+        store.ensure_root_node(&root_key, 1000, 1000).unwrap();
         let a = store
             .insert_created(
                 "a",

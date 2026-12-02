@@ -1,7 +1,7 @@
 //! Native OS host boot orchestrator (Stage 0 -> Stage 1 `early_init` -> Stage 2 `init`),
 //! console PTY 0 shell management, non-interactive `exec`, and clean `SIGTERM` shutdown.
 
-use crate::dev_backend::new_uuid_v4;
+use crate::dev_backend::try_new_uuid_v4;
 use crate::kernel_actor::{KernelActor, NativeBootProfile, NativeRootSpec, NativeWriterMode};
 use crate::kernel_rpc::{
     GuestFdEntry, GuestFdKind, HostInspect, KernelClient, KernelCmd, SpawnProcessReq, WakeBus,
@@ -13,11 +13,10 @@ use crate::proc_runner::{WasmRuntime, spawn_and_launch, spawn_process_thread};
 use crate::pty::{PtyInstance, PtyMasterHandle, PtySlaveHandle, PtyTable};
 use crate::release::VerifiedReleaseBundle;
 use abi::Errno;
-use os_image::Trust;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
@@ -29,6 +28,8 @@ pub struct NativeBootConfig {
     pub trust_path: Option<PathBuf>,
     pub allow_unsigned_dev: bool,
     pub root: NativeRootSpec,
+    /// Explicit CLI writer mode, including an explicit request for the default.
+    pub writer_mode_override: Option<NativeWriterMode>,
     pub default_user: String,
     pub recovery: bool,
     pub boot_timeout: Duration,
@@ -48,6 +49,7 @@ impl NativeBootConfig {
                 volume_uuid: None,
                 writer_mode: NativeWriterMode::ForkOnBusy,
             },
+            writer_mode_override: None,
             default_user: "user".to_string(),
             recovery: false,
             boot_timeout: Duration::from_secs(30),
@@ -80,7 +82,7 @@ pub struct NativeOsHost {
     _console_master: PtyMasterHandle,
     seat_masters: std::sync::Mutex<Vec<PtyMasterHandle>>,
     actor_thread: Option<std::thread::JoinHandle<()>>,
-    shut_down: AtomicBool,
+    shutdown: Shutdown,
 }
 
 impl NativeOsHost {
@@ -91,26 +93,18 @@ impl NativeOsHost {
     /// 3. Stage 2: wait for `switch_root` -> `/usr/bin/init` -> `/run/os/boot-healthy`.
     /// 4. Optionally launch the console shell on PTY 0 (`/dev/pts/0`).
     pub fn boot(cfg: NativeBootConfig) -> Result<Self, String> {
-        let trust_override: Option<Trust> = if let Some(ref p) = cfg.trust_path {
-            let bytes =
-                std::fs::read(p).map_err(|e| format!("read trust bundle {}: {e}", p.display()))?;
-            let parsed: Trust = os_image::parse(&bytes)
-                .map_err(|e| format!("parse trust bundle {}: {e}", p.display()))?;
-            if parsed.keys.is_empty() {
-                return Err("trust bundle contains no keys".into());
-            }
-            Some(parsed)
-        } else {
-            None
-        };
-
+        let trust_override = cfg
+            .trust_path
+            .as_ref()
+            .map(|path| crate::release::load_external_trust(&cfg.bundle_dir, path))
+            .transpose()?;
         let release = VerifiedReleaseBundle::load(
             &cfg.bundle_dir,
             trust_override.as_ref(),
             cfg.allow_unsigned_dev,
         )?;
         let release_id = release.release_id.clone();
-        let instance_id = new_uuid_v4();
+        let instance_id = try_new_uuid_v4().map_err(|e| format!("instance entropy: {e:?}"))?;
 
         let runtime = WasmRuntime::shared()?;
         let wake = WakeBus::new();
@@ -129,6 +123,7 @@ impl NativeOsHost {
         );
         let console_master = ptys.allocate_owned(0, 0, false);
         let console_pty = Arc::clone(&console_master.pty);
+        console_pty.use_seat_output();
 
         let boot_profile = NativeBootProfile {
             version: 1,
@@ -167,6 +162,7 @@ impl NativeOsHost {
                         actor_state_dir,
                         release,
                         boot_profile,
+                        cfg.writer_mode_override,
                         actor_wake,
                         actor_ptys,
                         actor_netd,
@@ -241,7 +237,7 @@ impl NativeOsHost {
             _console_master: console_master,
             seat_masters: std::sync::Mutex::new(Vec::new()),
             actor_thread: Some(actor_thread),
-            shut_down: AtomicBool::new(false),
+            shutdown: Shutdown::default(),
         };
 
         // Wait for Stage 2 `/run/os/boot-healthy` (unless recovery mode was explicitly requested).
@@ -272,9 +268,13 @@ impl NativeOsHost {
         }
 
         if !cfg.recovery {
-            let (uid, gid) = host
-                .resolve_user_uid_gid(&cfg.default_user)
-                .unwrap_or((0, 0));
+            let (uid, gid) =
+                host.resolve_user_uid_gid(&cfg.default_user).map_err(|e| {
+                    match host.shutdown_blocking() {
+                        Ok(true) => e,
+                        result => format!("{e}; shutdown: {result:?}"),
+                    }
+                })?;
             host.console_pty.set_owner(uid, gid);
             host.kernel.call_sync(|reply| KernelCmd::RegisterPty {
                 number: host.console_pty.number,
@@ -298,12 +298,12 @@ impl NativeOsHost {
         Ok(host)
     }
 
-    fn resolve_user_uid_gid(&self, username: &str) -> Option<(u32, u32)> {
+    fn resolve_user_uid_gid(&self, username: &str) -> Result<(u32, u32), String> {
         if username == "root" {
-            return Some((0, 0));
+            return Ok((0, 0));
         }
         if let Ok(uid) = username.parse::<u32>() {
-            return Some((uid, uid));
+            return Ok((uid, uid));
         }
         // Look up `/etc/passwd` inside the booted OS.
         let open = self
@@ -317,35 +317,22 @@ impl NativeOsHost {
                 cloexec: true,
                 reply,
             })
-            .ok()?;
-        let data = self
-            .kernel
-            .call_sync(|reply| KernelCmd::ReadKfd {
-                pid: 1,
-                kfd: open.kfd,
-                offset: Some(0),
-                len: 64 * 1024,
-                reply,
-            })
-            .ok()?;
-        let _ = self.kernel.call_sync(|reply| KernelCmd::CloseKfd {
+            .map_err(|e| format!("open /etc/passwd: {e:?}"))?;
+        let data = self.kernel.call_sync(|reply| KernelCmd::ReadKfd {
+            pid: 1,
+            kfd: open.kfd,
+            offset: Some(0),
+            len: 64 * 1024,
+            reply,
+        });
+        let close = self.kernel.call_sync(|reply| KernelCmd::CloseKfd {
             pid: 1,
             kfd: open.kfd,
             reply,
         });
-        let text = std::str::from_utf8(&data).ok()?;
-        for line in text.lines() {
-            let mut parts = line.split(':');
-            if parts.next() == Some(username) {
-                let _pw = parts.next();
-                if let (Some(uid_str), Some(gid_str)) = (parts.next(), parts.next())
-                    && let (Ok(u), Ok(g)) = (uid_str.parse::<u32>(), gid_str.parse::<u32>())
-                {
-                    return Some((u, g));
-                }
-            }
-        }
-        None
+        let bytes = data.map_err(|e| format!("read /etc/passwd: {e:?}"))?;
+        close.map_err(|e| format!("close /etc/passwd: {e:?}"))?;
+        parse_user(&bytes, username)
     }
 
     /// Blocking inspection snapshot of the live OS instance.
@@ -460,6 +447,7 @@ impl NativeOsHost {
             };
             let num = master.number;
             let pty = Arc::clone(&master.pty);
+            pty.use_seat_output();
             host.kernel.call_sync(|reply| KernelCmd::RegisterPty {
                 number: num,
                 uid,
@@ -500,18 +488,13 @@ impl NativeOsHost {
         let (stdout_r, stdout_w) = PipeHandle::pair();
         let (stderr_r, stderr_w) = PipeHandle::pair();
 
-        // Feed stdin in a small helper thread if non-empty so >64KiB inputs never deadlock.
-        let stdin_owned = stdin_bytes.to_vec();
-        let stdin_writer = std::thread::spawn(move || {
-            let mut off = 0usize;
-            while off < stdin_owned.len() {
-                match stdin_w.buf.write(&stdin_owned[off..], false, || Ok(())) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => off += n,
-                }
-            }
-            drop(stdin_w);
-        });
+        let deadline = Instant::now().checked_add(timeout).ok_or(Errno::EINVAL)?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let pipes = [
+            Arc::clone(&stdin_w.buf),
+            Arc::clone(&stdout_r.buf),
+            Arc::clone(&stderr_r.buf),
+        ];
 
         let mut env = vec![
             "PATH=/usr/local/bin:/usr/bin:/bin:/sbin".to_string(),
@@ -571,78 +554,118 @@ impl NativeOsHost {
                 clear_cloexec_kfds: Vec::new(),
                 signals: None,
                 ctty: None,
-                setsid: false,
+                setsid: true,
                 host_owned: true,
                 host_uid: Some(uid),
             },
         )?;
 
-        let stdout_thread = std::thread::spawn(move || {
-            let mut out = Vec::new();
-            let mut buf = [0u8; 8192];
-            loop {
-                match stdout_r.buf.read(&mut buf, false, || Ok(())) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => out.extend_from_slice(&buf[..n]),
-                }
-            }
-            out
+        let stdin_owned = stdin_bytes.to_owned();
+        let stdin_cancel = Arc::clone(&cancel);
+        let stdin_writer = std::thread::spawn(move || {
+            let _ = stdin_w.buf.write(&stdin_owned, false, || {
+                check_exec_io(&stdin_cancel, deadline)
+            });
         });
-        let stderr_thread = std::thread::spawn(move || {
-            let mut out = Vec::new();
-            let mut buf = [0u8; 8192];
-            loop {
-                match stderr_r.buf.read(&mut buf, false, || Ok(())) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => out.extend_from_slice(&buf[..n]),
-                }
-            }
-            out
-        });
+        let capture = |pipe: PipeHandle| {
+            let cancel = Arc::clone(&cancel);
+            std::thread::spawn(move || capture_pipe(pipe, &cancel, deadline))
+        };
+        let stdout_thread = capture(stdout_r);
+        let stderr_thread = capture(stderr_r);
 
-        let deadline = Instant::now() + timeout;
-        let mut timed_out = false;
-        let wait_res = loop {
-            let seq = self.kernel.wake.current();
-            let res = self.kernel.call_sync(|reply| KernelCmd::Waitpid {
+        let io_finished = || {
+            stdin_writer.is_finished() && stdout_thread.is_finished() && stderr_thread.is_finished()
+        };
+        let cancel_process = || {
+            cancel.store(true, Ordering::Release);
+            for pipe in &pipes {
+                pipe.notify_all();
+            }
+            self.kernel.send_fire_and_forget(KernelCmd::KillPgrp {
+                pgrp: pid,
+                signal: 9,
+            });
+            let (reply, _) = tokio::sync::oneshot::channel();
+            self.kernel.send_fire_and_forget(KernelCmd::Kill {
+                pid: 1,
+                target: pid.to_string(),
+                signal: 9,
+                reply,
+            });
+            // The actor processes SIGKILL before this nonblocking host reap.
+            let (reply, _) = tokio::sync::oneshot::channel();
+            self.kernel.send_fire_and_forget(KernelCmd::Waitpid {
                 pid: 0,
                 target: pid as i32,
-                options: 1, // WNOHANG
+                options: 1,
                 host_reap: true,
                 reply,
-            })?;
-            if !res.nothing {
-                break res;
-            }
-            if Instant::now() >= deadline {
-                timed_out = true;
-                let _ = self.kernel.call_sync(|reply| KernelCmd::Kill {
-                    pid: 1,
-                    target: pid.to_string(),
-                    signal: 9,
-                    reply,
-                });
-                // Give killed thread a moment to exit and be reaped.
-                self.kernel.wake.wait_since(seq, Duration::from_millis(200));
-                let res2 = self.kernel.call_sync(|reply| KernelCmd::Waitpid {
-                    pid: 0,
-                    target: pid as i32,
-                    options: 1,
-                    host_reap: true,
-                    reply,
-                })?;
-                break res2;
-            }
-            self.kernel.wake.wait_since(seq, Duration::from_millis(25));
+            });
         };
-
-        let _ = stdin_writer.join();
-        let stdout = stdout_thread.join().unwrap_or_default();
-        let stderr = stderr_thread.join().unwrap_or_default();
-
-        if timed_out {
-            return Err(Errno::ETIMEDOUT);
+        let stop = || {
+            cancel_process();
+            // The pipe threads own the host ends. Give them a bounded interval to drop
+            // those ends even when the kernel actor or a guest descendant is unresponsive.
+            let drain_deadline = Instant::now() + Duration::from_millis(50);
+            while !io_finished() && Instant::now() < drain_deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let wait_res = loop {
+            let seq = self.kernel.wake.current();
+            if Instant::now() >= deadline {
+                stop();
+                return Err(Errno::ETIMEDOUT);
+            }
+            let (reply, mut rx) = tokio::sync::oneshot::channel();
+            self.kernel.send_fire_and_forget(KernelCmd::Waitpid {
+                pid: 0,
+                target: pid as i32,
+                options: 1,
+                host_reap: true,
+                reply,
+            });
+            let response = loop {
+                use tokio::sync::oneshot::error::TryRecvError;
+                match rx.try_recv() {
+                    Ok(response) => break response,
+                    Err(TryRecvError::Closed) => break Err(Errno::EIO),
+                    Err(TryRecvError::Empty) if Instant::now() >= deadline => {
+                        break Err(Errno::ETIMEDOUT);
+                    }
+                    Err(TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(1)),
+                }
+            };
+            match response {
+                Ok(res) if !res.nothing => break res,
+                Ok(_) => {}
+                Err(e) => {
+                    stop();
+                    return Err(e);
+                }
+            }
+            self.kernel.wake.wait_since(
+                seq,
+                Duration::from_millis(10).min(deadline.saturating_duration_since(Instant::now())),
+            );
+        };
+        // Descendants can keep either end of a pipe open after the leader exits.
+        while !io_finished() {
+            if Instant::now() >= deadline {
+                stop();
+                return Err(Errno::ETIMEDOUT);
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
+        stdin_writer.join().map_err(|_| Errno::EIO)?;
+        let output = stdout_thread.join().map_err(|_| Errno::EIO)?;
+        let error = stderr_thread.join().map_err(|_| Errno::EIO)?;
+        if output.is_err() || error.is_err() {
+            cancel_process();
+        }
+        let stdout = output?;
+        let stderr = error?;
 
         let (exit_code, signal) = if let Some(sig) = wait_res.signal {
             (128 + i32::from(sig), Some(sig))
@@ -678,11 +701,12 @@ impl NativeOsHost {
     /// Cleanly shut down the OS instance: send `SIGTERM` to PID 1, allow services to flush,
     /// and cleanly commit/close every mounted `CowFs` volume (`close_clean`).
     pub fn shutdown_blocking(&self) -> Result<bool, String> {
-        if self.shut_down.swap(true, Ordering::SeqCst) {
-            return Ok(true);
-        }
+        self.shutdown.run(|| self.close_storage())
+    }
+
+    fn close_storage(&self) -> Result<bool, String> {
         // Ask PID 1 (`init`) to run clean shutdown sequence if still running.
-        let _ = self.kernel.call_sync(|reply| KernelCmd::Kill {
+        let _ = self.kernel.try_call_sync(|reply| KernelCmd::Kill {
             pid: 1,
             target: "1".to_string(),
             signal: 15, // SIGTERM
@@ -690,7 +714,10 @@ impl NativeOsHost {
         });
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
-            let info = self.inspect_blocking();
+            let info = self
+                .kernel
+                .try_call_sync(|reply| KernelCmd::Inspect { reply })
+                .ok_or("kernel actor exited before shutdown")?;
             if !info.pids.contains(&1) {
                 break;
             }
@@ -698,7 +725,9 @@ impl NativeOsHost {
             self.kernel.wake.wait_since(seq, Duration::from_millis(50));
         }
         // Flush and cleanly close all CowFs stores and terminate the Kernel Actor.
-        self.kernel.call_sync(|reply| KernelCmd::Shutdown { reply })
+        self.kernel
+            .try_call_sync(|reply| KernelCmd::Shutdown { reply })
+            .ok_or("kernel actor exited before storage closed")?
     }
 
     /// Async clean shutdown wrapper.
@@ -716,5 +745,171 @@ impl Drop for NativeOsHost {
         if let Some(handle) = self.actor_thread.take() {
             let _ = handle.join();
         }
+    }
+}
+
+fn parse_user(data: &[u8], username: &str) -> Result<(u32, u32), String> {
+    let text = std::str::from_utf8(data).map_err(|e| format!("invalid /etc/passwd: {e}"))?;
+    for line in text.lines() {
+        let mut parts = line.split(':');
+        if parts.next() == Some(username) {
+            let _pw = parts.next();
+            if let (Some(uid_str), Some(gid_str)) = (parts.next(), parts.next())
+                && let (Ok(u), Ok(g)) = (uid_str.parse::<u32>(), gid_str.parse::<u32>())
+            {
+                return Ok((u, g));
+            }
+        }
+    }
+    Err(format!(
+        "cannot resolve console user {username:?} in /etc/passwd"
+    ))
+}
+
+#[derive(Default)]
+enum ShutdownState {
+    #[default]
+    Running,
+    Closing,
+    Closed(Result<bool, String>),
+}
+
+#[derive(Default)]
+struct Shutdown {
+    state: Mutex<ShutdownState>,
+    done: Condvar,
+}
+
+impl Shutdown {
+    fn run(&self, close: impl FnOnce() -> Result<bool, String>) -> Result<bool, String> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            match &*state {
+                ShutdownState::Closed(outcome) => return outcome.clone(),
+                ShutdownState::Closing => state = self.done.wait(state).unwrap(),
+                ShutdownState::Running => break,
+            }
+        }
+        *state = ShutdownState::Closing;
+        drop(state);
+        struct ClosingGuard<'a> {
+            shutdown: &'a Shutdown,
+            finished: bool,
+        }
+        impl Drop for ClosingGuard<'_> {
+            fn drop(&mut self) {
+                if !self.finished {
+                    *self
+                        .shutdown
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) =
+                        ShutdownState::Closed(Err("shutdown panicked".into()));
+                    self.shutdown.done.notify_all();
+                }
+            }
+        }
+        let mut guard = ClosingGuard {
+            shutdown: self,
+            finished: false,
+        };
+        let result = close();
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) =
+            ShutdownState::Closed(result.clone());
+        guard.finished = true;
+        self.done.notify_all();
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_console_user_fails_closed() {
+        let passwd = b"root:x:0:0:root:/root:/bin/sh\nuser:x:1000:1001::/:/bin/sh\n";
+        assert_eq!(parse_user(passwd, "user").unwrap(), (1000, 1001));
+        assert!(parse_user(passwd, "unknown").is_err());
+    }
+
+    #[test]
+    fn exec_capture_drains_excess_and_reports_file_too_large() {
+        let (read, write) = PipeHandle::pair();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let cancel = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let chunk = [42; 8192];
+                for _ in 0..(16 * 1024 * 1024 / chunk.len() + 1) {
+                    assert_eq!(write.buf.write(&chunk, false, || Ok(())), Ok(chunk.len()));
+                }
+            });
+            assert_eq!(capture_pipe(read, &cancel, deadline), Err(Errno::EFBIG));
+        });
+    }
+
+    #[test]
+    fn concurrent_shutdown_waits_and_returns_shared_error() {
+        let shutdown = Shutdown::default();
+        let (entered, closing) = std::sync::mpsc::channel();
+        let (release, hold) = std::sync::mpsc::channel();
+        let (finished, result) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let shared = &shutdown;
+            let first = s.spawn(move || {
+                shared.run(|| {
+                    entered.send(()).unwrap();
+                    hold.recv().unwrap();
+                    Err("disk failure".into())
+                })
+            });
+            closing.recv().unwrap();
+            s.spawn(|| {
+                finished
+                    .send(shutdown.run(|| panic!("duplicate shutdown")))
+                    .unwrap()
+            });
+            assert!(result.recv_timeout(Duration::from_millis(30)).is_err());
+            release.send(()).unwrap();
+            assert_eq!(result.recv().unwrap(), Err("disk failure".into()));
+            assert_eq!(first.join().unwrap(), Err("disk failure".into()));
+        });
+    }
+}
+
+fn check_exec_io(cancel: &AtomicBool, deadline: Instant) -> Result<(), Errno> {
+    if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
+        Err(Errno::ETIMEDOUT)
+    } else {
+        Ok(())
+    }
+}
+
+fn capture_pipe(
+    pipe: PipeHandle,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Result<Vec<u8>, Errno> {
+    const MAX_CAPTURE: usize = 16 * 1024 * 1024;
+    let mut output = Vec::new();
+    let mut buf = [0; 8192];
+    let mut overflow = false;
+    loop {
+        check_exec_io(cancel, deadline)?;
+        let n = pipe
+            .buf
+            .read(&mut buf, false, || check_exec_io(cancel, deadline))?;
+        if n == 0 {
+            break;
+        }
+        let take = n.min(MAX_CAPTURE - output.len());
+        output.extend_from_slice(&buf[..take]);
+        overflow |= take != n;
+    }
+    if overflow {
+        Err(Errno::EFBIG)
+    } else {
+        Ok(output)
     }
 }

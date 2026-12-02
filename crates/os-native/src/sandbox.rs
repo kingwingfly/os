@@ -12,7 +12,7 @@
 //! - Guaranteed cleanup of ephemeral root/output volumes and remote pins on exit or abort.
 
 use crate::cluster_http::{NativeOciTransport, NativeVolumeTransport};
-use crate::dev_backend::{build_native_dev_backend, new_uuid_v4, random_hex};
+use crate::dev_backend::{build_native_dev_backend, try_new_uuid_v4, try_random_hex};
 use crate::export_host::NativeExportBridge;
 use crate::kernel_actor::{KernelActor, NativeBootProfile, now_timespec};
 use crate::kernel_rpc::{GuestFdEntry, GuestFdKind, KernelClient, KernelCmd, WakeBus};
@@ -26,10 +26,6 @@ use crate::pty::PtyTable;
 use crate::signals::SignalControl;
 use abi::Errno;
 use abi::contract::{InstanceIdentity, mount_flags};
-use os_oci::{
-    COWFS_SNAPSHOT_ARTIFACT_TYPE, COWFS_SNAPSHOT_CONFIG_MEDIA_TYPE, OciImageConfig,
-    OciImageManifest, OciReference, parse_sha256_digest,
-};
 use cowtree::{ForkRequest, HeadStore, VolumeId, WriterMode};
 use os_core::permissions::Identity;
 use os_cowfs::native_sqlite::{NativePackStore, NativeSqliteHeadStore};
@@ -40,6 +36,10 @@ use os_cowfs::{
 };
 use os_kernel::accounts::LocalAccountStore;
 use os_kernel::proc_table::{LocalProcessTable, ReexecSpec};
+use os_oci::{
+    COWFS_SNAPSHOT_ARTIFACT_TYPE, COWFS_SNAPSHOT_CONFIG_MEDIA_TYPE, OciImageConfig,
+    OciImageManifest, OciReference, parse_sha256_digest,
+};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -404,7 +404,7 @@ pub fn run_sandbox_attempt_blocking(spec: SandboxRunSpec) -> Result<SandboxExecO
                             output_vol.0.clone(),
                         )));
                         // Run event loop until `Shutdown`.
-                        actor.run_sandbox_loop(cmd_rx).await;
+                        let shutdown_reply = actor.run_sandbox_loop(cmd_rx).await;
 
                         // Read optional summary directly from `output_fs` (PID 1 has already exited
                         // its VFS process slot) & commit output volume before closing cleanly.
@@ -433,7 +433,16 @@ pub fn run_sandbox_attempt_blocking(spec: SandboxRunSpec) -> Result<SandboxExecO
                         }
                         let commit_res = output_fs.commit_tx_group().await;
                         let hs = Rc::clone(&actor.head_store);
-                        let _ = actor.close_all_cowfs_clean_pub().await;
+                        let closed = actor.close_all_cowfs_clean_pub().await;
+                        if let Some(reply) = shutdown_reply {
+                            let _ = reply.send(
+                                commit_res
+                                    .as_ref()
+                                    .map_err(|e| format!("commit output: {e:?}"))
+                                    .and(closed.clone()),
+                            );
+                        }
+                        let commit_res = commit_res.and(closed.map_err(|_| Errno::EIO));
                         drop(output_fs);
                         drop(actor);
                         // Always delete ephemeral root fork volume!
@@ -645,10 +654,7 @@ pub fn run_sandbox_attempt_blocking(spec: SandboxRunSpec) -> Result<SandboxExecO
     let stdout = stdout_thread.join().unwrap_or_default();
     let stderr = stderr_thread.join().unwrap_or_default();
 
-    let (summary, committed_out_vol) = match done_rx.recv() {
-        Ok(Ok(pair)) => pair,
-        Ok(Err(_)) | Err(_) => (None, None),
-    };
+    let (summary, committed_out_vol) = done_rx.recv().map_err(|_| Errno::EIO)??;
 
     let keep_output = exit_code == 0 && !canceled && !timed_out;
     let output_volume = if keep_output {
@@ -704,7 +710,7 @@ async fn boot_sandbox_actor(
     )
     .await?;
 
-    let suffix = random_hex(4);
+    let suffix = try_random_hex(4)?;
     let root_fork_vol = VolumeId(format!(
         "sb-root-{}-{}-{suffix}",
         spec.workload_id, spec.attempt_generation
@@ -797,7 +803,7 @@ async fn boot_sandbox_actor(
         ),
         Errno,
     > = async {
-        let sandbox_instance_id = new_uuid_v4();
+        let sandbox_instance_id = try_new_uuid_v4()?;
 
         // 2. Isolated `LocalProcessTable` with `memory.max` & `pids.max` enforced on `/`.
         let proc_table = Rc::new(RefCell::new(LocalProcessTable::new(

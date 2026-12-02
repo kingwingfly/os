@@ -273,9 +273,9 @@ impl SeatServerHandle {
     /// Stop all listeners and remove Unix socket files.
     pub fn stop(&self) {
         let _ = self.shutdown_tx.send(true);
-        let _ = std::fs::remove_file(&self.ctl_sock_path);
+        let _ = remove_owned_socket(&self.ctl_sock_path);
         if let Some(ref p) = self.unix_seat_path {
-            let _ = std::fs::remove_file(p);
+            let _ = remove_owned_socket(p);
         }
     }
 }
@@ -286,10 +286,27 @@ impl Drop for SeatServerHandle {
     }
 }
 
-fn bind_unix_0600(path: &Path) -> Result<UnixListener, String> {
-    if path.exists() {
-        let _ = std::fs::remove_file(path);
+fn remove_owned_socket(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_socket() && meta.uid() == unsafe { libc::geteuid() } => {
+            std::fs::remove_file(path)
+                .map_err(|e| format!("remove socket {}: {e}", path.display()))?;
+        }
+        Ok(_) => {
+            return Err(format!(
+                "refusing to replace {}: expected an owned Unix socket",
+                path.display()
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("inspect socket {}: {e}", path.display())),
     }
+    Ok(())
+}
+
+fn bind_unix_0600(path: &Path) -> Result<UnixListener, String> {
+    remove_owned_socket(path)?;
     let listener =
         UnixListener::bind(path).map_err(|e| format!("bind unix {}: {e}", path.display()))?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
@@ -657,7 +674,7 @@ async fn serve_seat_client(
 
     // 3. Authenticated session loop (supports attach/input/resize/detach, exec, list_seats, inspect,
     //    immediate live revocation interrupt, and proactive idle token expiry!).
-    let mut attached: Option<(Arc<PtyInstance>, u64, mpsc::UnboundedReceiver<Vec<u8>>)> = None;
+    let mut attached: Option<(Arc<PtyInstance>, u64, mpsc::Receiver<Vec<u8>>)> = None;
 
     loop {
         let expiry_fut = async {
@@ -701,7 +718,8 @@ async fn serve_seat_client(
                         }
                         None => {
                             pty.unsubscribe(sub_id);
-                            attached = None;
+                            let _ = io.send_frame(&ServerFrame::err(Errno::ENOBUFS, "seat output queue overflowed; reconnect to resume from scrollback")).await;
+                            break;
                         }
                     }
                 }
@@ -769,7 +787,7 @@ async fn serve_seat_client(
     reader_task.abort();
 }
 
-type AttachedPty = (Arc<PtyInstance>, u64, mpsc::UnboundedReceiver<Vec<u8>>);
+type AttachedPty = (Arc<PtyInstance>, u64, mpsc::Receiver<Vec<u8>>);
 
 async fn handle_authed_frame(
     handle: &Arc<SeatServerHandle>,
@@ -946,9 +964,24 @@ async fn handle_authed_frame(
                     return true;
                 }
             };
-            if let Err(e) = pty.write_from_master(&bytes) {
+            let mut offset = 0;
+            let result = loop {
+                match pty.write_master(&bytes[offset..], true, || Ok(())) {
+                    Ok(n) => {
+                        offset += n;
+                        if offset == bytes.len() {
+                            break Ok(());
+                        }
+                    }
+                    Err(e) => break Err(e),
+                }
+            };
+            if let Err(e) = result {
                 let _ = io
-                    .send_frame(&ServerFrame::err(e, "pty write failed"))
+                    .send_frame(&ServerFrame::err(
+                        e,
+                        format!("PTY input accepted {offset} of {} bytes", bytes.len()),
+                    ))
                     .await;
             }
             true
@@ -1276,7 +1309,8 @@ pub(crate) async fn ws_write_frame<W: AsyncWrite + Unpin>(
     }
     if mask_payload {
         let mut mask = [0u8; 4];
-        let _ = crate::dev_backend::fill_os_random(&mut mask);
+        crate::dev_backend::fill_os_random(&mut mask)
+            .map_err(|e| format!("WS mask entropy: {e:?}"))?;
         out.extend_from_slice(&mask);
         for (i, &b) in payload.iter().enumerate() {
             out.push(b ^ mask[i & 3]);
@@ -1416,4 +1450,20 @@ mod tests {
             ));
         });
     }
+}
+
+#[tokio::test]
+async fn unix_listener_refuses_existing_regular_file_and_symlink() {
+    let dir = std::env::temp_dir().join(crate::dev_backend::new_uuid_v4());
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("file");
+    let link = dir.join("link");
+    std::fs::write(&file, b"keep").unwrap();
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    for p in [&file, &link] {
+        assert!(bind_unix_0600(p).is_err());
+    }
+    assert!(link.is_symlink());
+    assert_eq!(std::fs::read(file).unwrap(), b"keep");
+    std::fs::remove_dir_all(dir).unwrap();
 }

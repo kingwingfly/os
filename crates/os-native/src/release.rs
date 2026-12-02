@@ -182,34 +182,50 @@ fn read_regular(path: &Path) -> Result<Vec<u8>, String> {
     fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
 }
 
+/// Resolve the configured anchor before reading it, including symlinked ancestors.
+pub fn load_external_trust(bundle: &Path, path: &Path) -> Result<Trust, String> {
+    let candidate = fs::canonicalize(bundle).map_err(|e| format!("resolve bundle: {e}"))?;
+    let anchor =
+        fs::canonicalize(path).map_err(|e| format!("resolve --trust {}: {e}", path.display()))?;
+    // A symlink inside the bundle can point out of it as well as into it.
+    // Reject any supplied ancestor controlled by the candidate's directory.
+    for component in path.ancestors() {
+        let component = if component.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            component
+        };
+        if fs::canonicalize(component)
+            .map_err(|e| format!("resolve --trust path: {e}"))?
+            .starts_with(&candidate)
+        {
+            return Err(
+                "--trust must point to an external trust anchor outside the candidate bundle"
+                    .into(),
+            );
+        }
+    }
+    let trust: Trust =
+        os_image::parse(&read_regular(&anchor)?).map_err(|e| format!("parse --trust: {e}"))?;
+    if trust.keys.is_empty() {
+        return Err("--trust contains no keys".into());
+    }
+    Ok(trust)
+}
+
 impl VerifiedReleaseBundle {
     /// Load and cryptographically verify a local Release v2 bundle directory completely offline.
     ///
-    /// When `trust` is `Some`, Ed25519 signatures over `SIGNING_DOMAIN_RELEASE_V2` and
-    /// `SIGNING_DOMAIN_IMAGE_V2` are strictly verified. When `trust` is `None` AND
-    /// `allow_unsigned_dev` is `false`, loads `<bundle>/publisher.json` and requires valid
-    /// signatures (failing closed if absent!).
+    /// Signed releases require trust supplied independently of the candidate directory.
     pub fn load(
         bundle_dir: impl AsRef<Path>,
         trust_override: Option<&Trust>,
         allow_unsigned_dev: bool,
     ) -> Result<Self, String> {
         let dir = bundle_dir.as_ref();
-        let trust_owned: Option<Trust> = if let Some(t) = trust_override {
-            Some(t.clone())
-        } else if !allow_unsigned_dev {
-            let pub_bytes = read_regular(&dir.join("publisher.json")).map_err(|e| {
-                format!("missing publisher trust bundle (use --trust or --allow-unsigned-dev): {e}")
-            })?;
-            let parsed: Trust = os_image::parse(&pub_bytes)
-                .map_err(|e| format!("invalid publisher.json trust bundle: {e}"))?;
-            if parsed.keys.is_empty() {
-                return Err("publisher.json contains no trusted keys".into());
-            }
-            Some(parsed)
-        } else {
-            None
-        };
+        if trust_override.is_none() && !allow_unsigned_dev {
+            return Err("signed boot requires an external trust anchor (--trust); in-bundle publisher.json is never trusted".into());
+        }
 
         let release_bytes = read_regular(&dir.join("release.json"))?;
         let release_id = os_image::digest(&release_bytes);
@@ -218,7 +234,7 @@ impl VerifiedReleaseBundle {
             return Err("release.json does not match releases/<id>/manifest.json".into());
         }
 
-        let signer_key = if let Some(ref trust) = trust_owned {
+        let signer_key = if let Some(trust) = trust_override {
             let sig_bytes =
                 read_regular(&dir.join(format!("releases/{release_id}/signature.json")))?;
             let signer = trust
@@ -239,7 +255,7 @@ impl VerifiedReleaseBundle {
             if os_image::digest(&img_bytes) != *expected_id {
                 return Err(format!("image digest mismatch for {expected_id}"));
             }
-            if let Some(ref trust) = trust_owned {
+            if let Some(trust) = trust_override {
                 let img_sig = read_regular(&dir.join(format!("images/{expected_id}.sig")))?;
                 trust
                     .verify(SIGNING_DOMAIN_IMAGE_V2, &img_bytes, &img_sig)
@@ -415,4 +431,162 @@ pub fn compose_system_image_entries(
         })
         .collect();
     Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+    use os_image::{Detached, Entry, LoaderMeta, Range};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn signed_bundle_requires_independent_publisher_trust() {
+        let dir = std::env::temp_dir().join(crate::dev_backend::new_uuid_v4());
+        let bundle = dir.join("candidate");
+        fs::create_dir_all(bundle.join("images")).unwrap();
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let public = key.verifying_key();
+        let key_id = os_image::digest(public.as_bytes());
+        let sign = |domain, bytes: &[u8]| {
+            serde_json::to_vec(&Detached {
+                format: "os.signature".into(),
+                version: 1,
+                key: key_id.clone(),
+                signature: os_image::hex(
+                    &key.sign(&os_image::signing_message(domain, bytes).unwrap())
+                        .to_bytes(),
+                ),
+            })
+            .unwrap()
+        };
+        let image = |kind, dirs: &[&str], files: &[&str]| {
+            let mut entries: Vec<_> = dirs
+                .iter()
+                .map(|path| (*path, Node::Directory))
+                .chain(files.iter().map(|path| {
+                    (
+                        *path,
+                        Node::File {
+                            sha256: os_image::EMPTY_SHA256.into(),
+                            size: 0,
+                            chunk_size: os_image::CHUNK_SIZE_DEFAULT,
+                            chunks: vec![],
+                        },
+                    )
+                }))
+                .map(|(path, node)| Entry {
+                    path: path.into(),
+                    uid: 0,
+                    gid: 0,
+                    mode: 0o755,
+                    node,
+                })
+                .collect();
+            entries.sort_by(|a, b| a.path.cmp(&b.path));
+            let bytes = serde_json::to_vec(&Image {
+                format: "os.image".into(),
+                version: os_image::IMAGE_VERSION,
+                kind,
+                name: "test".into(),
+                revision: "1".into(),
+                abi: os_image::ABI,
+                features: vec![],
+                level: os_image::LEVEL,
+                provenance: BTreeMap::new(),
+                entries,
+            })
+            .unwrap();
+            let id = os_image::digest(&bytes);
+            fs::write(bundle.join(format!("images/{id}.json")), &bytes).unwrap();
+            fs::write(
+                bundle.join(format!("images/{id}.sig")),
+                sign(SIGNING_DOMAIN_IMAGE_V2, &bytes),
+            )
+            .unwrap();
+            id
+        };
+        let range = |value| Range {
+            min: value,
+            max: value,
+        };
+        let release = ReleaseV2 {
+            format: "os.release".into(),
+            version: os_image::RELEASE_VERSION,
+            name: "candidate".into(),
+            loader: LoaderMeta {
+                entry: "/index.html".into(),
+                client_kernel_js: "/client-kernel.js".into(),
+                client_kernel_wasm: "/client_kernel_bg.wasm".into(),
+                client_kernel_sha256: os_image::EMPTY_SHA256.into(),
+                host_adapter: range(os_image::HOST_ADAPTER),
+            },
+            boot: image(
+                Kind::Boot,
+                &["/"],
+                &["/index.html", "/client-kernel.js", "/client_kernel_bg.wasm"],
+            ),
+            initramfs: image(
+                Kind::Initramfs,
+                &["/", "/bin"],
+                ReleaseV2::REQUIRED_INITRAMFS_BINS,
+            ),
+            root_template: image(
+                Kind::RootTemplate,
+                &["/", "/etc", "/var", "/root"],
+                &["/etc/passwd", "/etc/group"],
+            ),
+            base: image(Kind::Base, &["/"], &[]),
+            sysext: vec![],
+            confext: vec![],
+            protocol: range(os_image::PROTOCOL),
+            schema: range(os_image::SCHEMA),
+            release_seq: None,
+            provenance: BTreeMap::new(),
+        };
+        let release_bytes = serde_json::to_vec(&release).unwrap();
+        let release_dir = bundle
+            .join("releases")
+            .join(os_image::digest(&release_bytes));
+        fs::create_dir_all(&release_dir).unwrap();
+        fs::write(
+            release_dir.join("signature.json"),
+            sign(SIGNING_DOMAIN_RELEASE_V2, &release_bytes),
+        )
+        .unwrap();
+        fs::write(bundle.join("release.json"), release_bytes).unwrap();
+
+        let publisher = bundle.join("publisher.json");
+        let trust = Trust {
+            keys: BTreeMap::from([(key_id.clone(), os_image::hex(public.as_bytes()))]),
+            ..Trust::default()
+        };
+        let bytes = serde_json::to_vec(&trust).unwrap();
+        fs::write(&publisher, &bytes).unwrap();
+        let external = dir.join("trust.json");
+        fs::write(&external, &bytes).unwrap();
+        let verified = VerifiedReleaseBundle::load(
+            &bundle,
+            Some(&load_external_trust(&bundle, &external).unwrap()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(verified.signer_key.as_ref(), Some(&key_id));
+        assert!(
+            VerifiedReleaseBundle::load(&bundle, None, false)
+                .unwrap_err()
+                .contains("--trust")
+        );
+        let alias = dir.join("linked-publisher");
+        std::os::unix::fs::symlink(&publisher, &alias).unwrap();
+        std::os::unix::fs::symlink(&dir, bundle.join("external")).unwrap();
+        for path in [&publisher, &alias, &bundle.join("external/trust.json")] {
+            assert!(
+                load_external_trust(&bundle, path)
+                    .unwrap_err()
+                    .contains("outside")
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

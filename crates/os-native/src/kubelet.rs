@@ -4,12 +4,11 @@
 use crate::cluster_http::{
     HttpClusterClient, NativeOciTransport, NativeServiceAuthClient, NodeEnrollment,
 };
-use crate::dev_backend::{new_uuid_v4, random_hex};
+use crate::dev_backend::{try_new_uuid_v4, try_random_hex};
 use crate::sandbox::{
     SandboxRemoteAuth, SandboxRunSpec, delete_kubelet_volume, run_sandbox_attempt_blocking,
 };
 use abi::Errno;
-use os_cluster_state::{ClusterError, WatchServerFrame};
 use abi::kubelet_ctl::{
     KUBELET_CTL_VERSION, KUBELET_HOST_SOCK, KubeletHostReply, KubeletHostRequest, KubeletStatus,
     decode_payload, encode_frame,
@@ -18,6 +17,7 @@ use abi::socket::PeerCred;
 use cowtree::VolumeId;
 use os_cluster_state::fencing::FencedPublishFailure;
 use os_cluster_state::{BoxFuture as ClusterBoxFuture, ClusterGrant};
+use os_cluster_state::{ClusterError, WatchServerFrame};
 use os_cowfs::native_sqlite::{NativePackStore, NativeSqliteHeadStore};
 use os_cowfs::oci_client::OciClient;
 use os_cowfs::{OciPushOptions, push_cowfs_snapshot};
@@ -59,13 +59,15 @@ pub async fn enroll_native_node(
     base_url: &str,
     bootstrap_token: &str,
 ) -> Result<NodeEnrollment, String> {
-    let instance_id = new_uuid_v4();
-    let host_proof = random_hex(32);
+    let enrolled_origin = crate::cluster_http::canonical_origin(base_url)?;
+    let instance_id = try_new_uuid_v4().map_err(|e| format!("instance entropy: {e:?}"))?;
+    let host_proof = try_random_hex(32).map_err(|e| format!("host proof entropy: {e:?}"))?;
     let client = NativeServiceAuthClient::new(base_url);
     let issued = client
         .exchange_bootstrap(bootstrap_token.trim(), &instance_id, &host_proof)
         .await?;
     let enrollment = NodeEnrollment {
+        enrolled_origin,
         base_url: base_url.trim_end_matches('/').to_string(),
         cluster: issued.cluster,
         node_id: issued.node_id,
@@ -85,12 +87,21 @@ pub async fn enroll_native_node(
 
 /// Live shared state for an in-flight sandbox attempt so keepalive self-fencing, WS cancellation,
 /// artifact staging, and cleanup coordinate atomically.
+type AttemptKey = (String, u64);
+type ActiveAttempts = Arc<Mutex<HashMap<AttemptKey, ActiveAttempt>>>;
+
+#[derive(Default)]
 struct ActiveAttempt {
-    workload_id: String,
-    _attempt_generation: u64,
     cancel_flag: Arc<AtomicBool>,
-    derived_token: Option<String>,
+    credentials: Option<AttemptCredentials>,
     output_volume: Option<String>,
+}
+
+struct AttemptCredentials {
+    input: String,
+    output: String,
+    expires_at: u64,
+    expiry_task: Option<tokio::task::AbortHandle>,
 }
 
 /// Options for running `NativeKubeletRuntime`.
@@ -136,7 +147,7 @@ struct NativeSandboxRunner {
     enroll: NodeEnrollment,
     auth_client: NativeServiceAuthClient,
     store_dir: PathBuf,
-    active: Arc<Mutex<Option<ActiveAttempt>>>,
+    active: ActiveAttempts,
 }
 
 impl SandboxRunner for NativeSandboxRunner {
@@ -145,25 +156,98 @@ impl SandboxRunner for NativeSandboxRunner {
         req: &'a SandboxRunRequest,
     ) -> ClusterBoxFuture<'a, Result<SandboxRunOutcome, ClusterError>> {
         Box::pin(async move {
-            // 1. Derive strictly attenuated per-attempt storage credential (OCI + RO volumes ONLY;
-            //    ZERO cluster_* or cloud_fs permissions!).
-            let ttl = req.spec.timeout_secs.saturating_add(120).clamp(60, 3600);
-            let derived = self
-                .auth_client
-                .derive_attempt_storage_cred(&self.enroll, &req.workload_id, ttl)
-                .await
-                .map_err(|e| ClusterError::because(Errno::EACCES, e))?;
-
+            let key = (req.workload_id.clone(), req.attempt_generation);
             let cancel_flag = Arc::new(AtomicBool::new(false));
             {
-                let mut g = self.active.lock().unwrap();
-                *g = Some(ActiveAttempt {
-                    workload_id: req.workload_id.clone(),
-                    _attempt_generation: req.attempt_generation,
-                    cancel_flag: Arc::clone(&cancel_flag),
-                    derived_token: Some(derived.token.clone()),
-                    output_volume: None,
+                let mut active = self.active.lock().unwrap();
+                let std::collections::hash_map::Entry::Vacant(slot) = active.entry(key.clone())
+                else {
+                    return Err(ClusterError::because(
+                        Errno::EBUSY,
+                        "attempt already active",
+                    ));
+                };
+                slot.insert(ActiveAttempt {
+                    cancel_flag: cancel_flag.clone(),
+                    ..Default::default()
                 });
+            }
+            let ttl = req.spec.timeout_secs.saturating_add(120).clamp(60, 3600);
+            let derive = |output| {
+                self.auth_client.derive_attempt_storage_cred(
+                    &self.enroll,
+                    &req.workload_id,
+                    &req.spec,
+                    output,
+                    ttl,
+                )
+            };
+            let credentials = async {
+                let read = derive(false).await?;
+                match derive(true).await {
+                    Ok(output) => Ok((read, output)),
+                    Err(err) => {
+                        self.auth_client
+                            .revoke_tokens(&self.enroll, vec![read.token])
+                            .await?;
+                        Err(err)
+                    }
+                }
+            }
+            .await;
+            let (read, output) = credentials.map_err(|err| {
+                let mut active = self.active.lock().unwrap();
+                if active
+                    .get(&key)
+                    .is_some_and(|a| Arc::ptr_eq(&a.cancel_flag, &cancel_flag))
+                {
+                    active.remove(&key);
+                }
+                ClusterError::because(Errno::EACCES, err)
+            })?;
+            let expires_at = output.expires.min(read.expires);
+            let installed = {
+                let mut active = self.active.lock().unwrap();
+                if let Some(attempt) = active.get_mut(&key).filter(|a| {
+                    Arc::ptr_eq(&a.cancel_flag, &cancel_flag)
+                        && !a.cancel_flag.load(Ordering::Acquire)
+                        && expires_at > crate::cluster_http::credential_time()
+                }) {
+                    // ServiceAuth v2 has no requested TTL on DeriveServiceCred. Enforce the
+                    // shorter attempt deadline on lookup and revoke both bearer tokens at expiry.
+                    let client = self.auth_client.clone();
+                    let enroll = self.enroll.clone();
+                    let tokens = vec![read.token.clone(), output.token.clone()];
+                    let flag = cancel_flag.clone();
+                    let remaining = Duration::from_secs(
+                        expires_at.saturating_sub(crate::cluster_http::credential_time()),
+                    );
+                    let expiry_task = tokio::spawn(async move {
+                        tokio::time::sleep(remaining).await;
+                        flag.store(true, Ordering::Release);
+                        let _ = client.revoke_tokens(&enroll, tokens).await;
+                    })
+                    .abort_handle();
+                    attempt.credentials = Some(AttemptCredentials {
+                        input: read.token.clone(),
+                        output: output.token.clone(),
+                        expires_at,
+                        expiry_task: Some(expiry_task),
+                    });
+                    true
+                } else {
+                    false
+                }
+            };
+            if !installed {
+                let _ = self
+                    .auth_client
+                    .revoke_tokens(&self.enroll, vec![read.token, output.token])
+                    .await;
+                return Err(ClusterError::because(
+                    Errno::ECANCELED,
+                    "attempt expired or canceled during credential derivation",
+                ));
             }
 
             let sb_spec = SandboxRunSpec {
@@ -180,13 +264,13 @@ impl SandboxRunner for NativeSandboxRunner {
                 extra_inputs: req.spec.extra_inputs.clone(),
                 remote_auth: Some(SandboxRemoteAuth {
                     base_url: self.enroll.base_url.clone(),
-                    storage_token: derived.token,
+                    storage_token: read.token,
                     instance_id: self.enroll.instance_id.clone(),
                 }),
                 memory_max_bytes: req.spec.memory_max_bytes,
                 pids_max: req.spec.pids_max,
                 timeout: Duration::from_secs(req.spec.timeout_secs.max(1)),
-                cancel_flag,
+                cancel_flag: cancel_flag.clone(),
                 cni_attachment: None,
                 overlay_switch: None,
             };
@@ -211,11 +295,27 @@ impl SandboxRunner for NativeSandboxRunner {
                             output_handle: None,
                         });
                     }
-                    if let Some(ref vol) = outcome.output_volume
-                        && let Ok(mut g) = self.active.lock()
-                        && let Some(ref mut a) = *g
-                    {
-                        a.output_volume = Some(vol.clone());
+                    if let Some(vol) = &outcome.output_volume {
+                        let attached = {
+                            let mut active = self.active.lock().unwrap();
+                            active
+                                .get_mut(&key)
+                                .filter(|a| Arc::ptr_eq(&a.cancel_flag, &cancel_flag))
+                                .map(|a| a.output_volume = Some(vol.clone()))
+                                .is_some()
+                        };
+                        if !attached {
+                            let dir = self.store_dir.clone();
+                            let vol = vol.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                delete_kubelet_volume(&dir, &vol)
+                            })
+                            .await;
+                            return Err(ClusterError::because(
+                                Errno::ECANCELED,
+                                "attempt cleaned up during execution",
+                            ));
+                        }
                     }
                     let summary = outcome.summary.or_else(|| {
                         if !outcome.stderr.is_empty() && outcome.exit_code != 0 {
@@ -263,12 +363,17 @@ impl SandboxRunner for NativeSandboxRunner {
 
     fn cleanup_attempt<'a>(
         &'a self,
-        _workload_id: &'a str,
-        _attempt_generation: u64,
+        workload_id: &'a str,
+        attempt_generation: u64,
     ) -> ClusterBoxFuture<'a, ()> {
         Box::pin(async move {
-            let taken = self.active.lock().unwrap().take();
+            let taken = self
+                .active
+                .lock()
+                .unwrap()
+                .remove(&(workload_id.to_owned(), attempt_generation));
             if let Some(att) = taken {
+                att.cancel_flag.store(true, Ordering::Release);
                 if let Some(vol) = att.output_volume {
                     let dir = self.store_dir.clone();
                     let _ = tokio::task::spawn_blocking(move || {
@@ -276,11 +381,15 @@ impl SandboxRunner for NativeSandboxRunner {
                     })
                     .await;
                 }
-                if let Some(tok) = att.derived_token {
-                    let _ = self
+                if let Some(creds) = att.credentials
+                    && self
                         .auth_client
-                        .revoke_tokens(&self.enroll, vec![tok])
-                        .await;
+                        .revoke_tokens(&self.enroll, vec![creds.input, creds.output])
+                        .await
+                        .is_ok()
+                    && let Some(task) = creds.expiry_task
+                {
+                    task.abort();
                 }
             }
         })
@@ -290,17 +399,26 @@ impl SandboxRunner for NativeSandboxRunner {
 struct NativeArtifactStager {
     enroll: NodeEnrollment,
     store_dir: PathBuf,
-    active: Arc<Mutex<Option<ActiveAttempt>>>,
+    active: ActiveAttempts,
 }
 
 impl NativeArtifactStager {
-    fn current_storage_token(&self) -> String {
+    fn current_storage_token(
+        &self,
+        workload_id: &str,
+        generation: u64,
+    ) -> Result<String, ClusterError> {
         self.active
             .lock()
             .unwrap()
-            .as_ref()
-            .and_then(|a| a.derived_token.clone())
-            .unwrap_or_else(|| self.enroll.token.clone())
+            .get(&(workload_id.to_owned(), generation))
+            .filter(|a| !a.cancel_flag.load(Ordering::Acquire))
+            .and_then(|a| a.credentials.as_ref())
+            .filter(|cred| cred.expires_at > crate::cluster_http::credential_time())
+            .map(|cred| cred.output.clone())
+            .ok_or_else(|| {
+                ClusterError::because(Errno::EACCES, "missing or expired attempt credential")
+            })
     }
 }
 
@@ -323,7 +441,7 @@ impl ArtifactStager for NativeArtifactStager {
                 req.workload_id, req.attempt_generation, req.node_generation
             );
             let base_url = self.enroll.base_url.clone();
-            let token = self.current_storage_token();
+            let token = self.current_storage_token(&req.workload_id, req.attempt_generation)?;
             let instance_id = self.enroll.instance_id.clone();
             let store_dir = self.store_dir.clone();
             let vol_id = VolumeId(out_vol_id.clone());
@@ -370,7 +488,7 @@ impl ArtifactStager for NativeArtifactStager {
     ) -> ClusterBoxFuture<'a, Result<String, ClusterError>> {
         Box::pin(async move {
             let base_url = self.enroll.base_url.clone();
-            let token = self.current_storage_token();
+            let token = self.current_storage_token(&req.workload_id, req.attempt_generation)?;
             let instance_id = self.enroll.instance_id.clone();
             let repo = staged.repo.clone();
             let digest = staged.manifest_digest.clone();
@@ -402,12 +520,15 @@ impl ArtifactStager for NativeArtifactStager {
 
     fn cleanup_staged<'a>(
         &'a self,
-        _req: &'a SandboxRunRequest,
+        req: &'a SandboxRunRequest,
         staged: &'a StagedArtifact,
     ) -> ClusterBoxFuture<'a, ()> {
         Box::pin(async move {
             let base_url = self.enroll.base_url.clone();
-            let token = self.current_storage_token();
+            let Ok(token) = self.current_storage_token(&req.workload_id, req.attempt_generation)
+            else {
+                return;
+            };
             let instance_id = self.enroll.instance_id.clone();
             let repo = staged.repo.clone();
             let staging_tag = staged.staging_tag.clone();
@@ -444,7 +565,7 @@ pub async fn run_native_kubelet_loop(
     std::fs::create_dir_all(&store_dir)
         .map_err(|e| format!("create {}: {e}", store_dir.display()))?;
 
-    let cluster_client = HttpClusterClient::from_enrollment(&enroll);
+    let cluster_client = HttpClusterClient::from_enrollment(&enroll)?;
     let auth_client = NativeServiceAuthClient::new(&enroll.base_url);
     let grant = ClusterGrant {
         tenant: enroll.tenant.clone(),
@@ -500,7 +621,7 @@ pub async fn run_native_kubelet_loop(
         ready_info.lease_ttl_secs
     );
 
-    let active: Arc<Mutex<Option<ActiveAttempt>>> = Arc::new(Mutex::new(None));
+    let active: ActiveAttempts = Arc::default();
     let work_notify = Arc::new(Notify::new());
     let fenced_flag = Arc::new(AtomicBool::new(false));
     let auth_revoked_flag = Arc::new(AtomicBool::new(false));
@@ -540,7 +661,7 @@ pub async fn run_native_kubelet_loop(
                         let dl = deadline_atom.load(Ordering::SeqCst);
                         if dl > 0 && now_m >= dl {
                             fenced.store(true, Ordering::SeqCst);
-                            if let Some(ref a) = *act.lock().unwrap() {
+                            for a in act.lock().unwrap().values() {
                                 a.cancel_flag.store(true, Ordering::SeqCst);
                             }
                             wake_main.notify_one();
@@ -555,7 +676,7 @@ pub async fn run_native_kubelet_loop(
                         let dl = deadline_atom.load(Ordering::SeqCst);
                         if dl > 0 && send_m >= dl {
                             fenced.store(true, Ordering::SeqCst);
-                            if let Some(ref a) = *act.lock().unwrap() {
+                            for a in act.lock().unwrap().values() {
                                 a.cancel_flag.store(true, Ordering::SeqCst);
                             }
                             wake_main.notify_one();
@@ -582,7 +703,7 @@ pub async fn run_native_kubelet_loop(
                                 if e.errno == Errno::EACCES {
                                     auth_revoked.store(true, Ordering::SeqCst);
                                 }
-                                if let Some(ref a) = *act.lock().unwrap() {
+                                for a in act.lock().unwrap().values() {
                                     a.cancel_flag.store(true, Ordering::SeqCst);
                                 }
                                 wake_main.notify_one();
@@ -598,7 +719,7 @@ pub async fn run_native_kubelet_loop(
                                     auth_revoked.store(true, Ordering::SeqCst);
                                     fenced.store(true, Ordering::SeqCst);
                                     deadline_atom.store(0, Ordering::SeqCst);
-                                    if let Some(ref a) = *act.lock().unwrap() {
+                                    for a in act.lock().unwrap().values() {
                                         a.cancel_flag.store(true, Ordering::SeqCst);
                                     }
                                     wake_main.notify_one();
@@ -611,7 +732,7 @@ pub async fn run_native_kubelet_loop(
                                     auth_revoked.store(true, Ordering::SeqCst);
                                     fenced.store(true, Ordering::SeqCst);
                                     deadline_atom.store(0, Ordering::SeqCst);
-                                    if let Some(ref a) = *act.lock().unwrap() {
+                                    for a in act.lock().unwrap().values() {
                                         a.cancel_flag.store(true, Ordering::SeqCst);
                                     }
                                     wake_main.notify_one();
@@ -663,10 +784,10 @@ pub async fn run_native_kubelet_loop(
                                                     for ev in &events {
                                                         if let Some(rest) = ev.kv.key.strip_prefix(&wl_prefix)
                                                             && let Some(wid) = rest.strip_suffix("/canceled")
-                                                            && let Some(ref a) = *act.lock().unwrap()
-                                                            && a.workload_id == wid
                                                         {
-                                                            a.cancel_flag.store(true, Ordering::SeqCst);
+                                                            for ((id, _), attempt) in act.lock().unwrap().iter() {
+                                                                if id == wid { attempt.cancel_flag.store(true, Ordering::SeqCst); }
+                                                            }
                                                         }
                                                     }
                                                     notify.notify_one();
@@ -831,7 +952,7 @@ pub async fn run_native_kubelet_loop(
     }
 
     // Clean drain + deregister + detach!
-    if let Some(ref a) = *active.lock().unwrap() {
+    for a in active.lock().unwrap().values() {
         a.cancel_flag.store(true, Ordering::SeqCst);
     }
     keepalive_task.abort();
@@ -1230,7 +1351,12 @@ impl KubeletHostServer {
                     }
                 };
                 if let Some(url) = control_plane_url {
-                    enroll.base_url = url.trim_end_matches('/').to_string();
+                    if let Err(message) = enroll.set_endpoint(&url) {
+                        return KubeletHostReply::Error {
+                            errno: Errno::EACCES,
+                            message,
+                        };
+                    }
                 }
                 if !self.running {
                     let (tx, rx) = watch::channel(false);
@@ -1329,4 +1455,74 @@ impl Drop for KubeletHostServer {
             let _ = h.join();
         }
     }
+}
+
+#[tokio::test]
+async fn attempt_credentials_expiry_and_cleanup_are_keyed_by_workload_and_generation() {
+    let enroll = NodeEnrollment {
+        base_url: "http://host".into(),
+        enrolled_origin: "http://host:80".into(),
+        cluster: "c".into(),
+        node_id: "n".into(),
+        tenant: "t".into(),
+        enrollment_id: "e".into(),
+        ns: "n".into(),
+        instance_id: "i".into(),
+        host_proof: "p".into(),
+        token: "enrollment-secret".into(),
+        scope: Default::default(),
+        lease_seconds: 60,
+        expires: u64::MAX,
+    };
+    let active = ActiveAttempts::default();
+    let runner = NativeSandboxRunner {
+        active: active.clone(),
+        store_dir: PathBuf::new(),
+        auth_client: NativeServiceAuthClient::new("http://different-origin"),
+        enroll: enroll.clone(),
+    };
+    let stager = NativeArtifactStager {
+        active: active.clone(),
+        enroll,
+        store_dir: PathBuf::new(),
+    };
+    let token = |id, generation| {
+        stager
+            .current_storage_token(id, generation)
+            .map_err(|e| e.errno)
+    };
+    assert_eq!(token("a", 1), Err(Errno::EACCES));
+    for (id, generation, value, expiry) in [
+        ("a", 1, "first", u64::MAX),
+        ("a", 2, "second", u64::MAX),
+        ("b", 1, "other", u64::MAX),
+        ("b", 2, "expired", 0),
+    ] {
+        active.lock().unwrap().insert(
+            (id.into(), generation),
+            ActiveAttempt {
+                credentials: Some(AttemptCredentials {
+                    input: "read".into(),
+                    output: value.into(),
+                    expires_at: expiry,
+                    expiry_task: None,
+                }),
+                ..Default::default()
+            },
+        );
+    }
+    active
+        .lock()
+        .unwrap()
+        .insert(("pending".into(), 1), ActiveAttempt::default());
+    assert_eq!(token("pending", 1), Err(Errno::EACCES));
+    runner.cleanup_attempt("pending", 1).await;
+    assert_eq!(token("a", 1).unwrap(), "first");
+    assert_eq!(token("b", 2), Err(Errno::EACCES));
+    runner.cleanup_attempt("a", 1).await;
+    assert_eq!(token("a", 1), Err(Errno::EACCES));
+    assert_eq!(token("a", 2).unwrap(), "second");
+    assert_eq!(token("b", 1).unwrap(), "other");
+    runner.cleanup_attempt("a", 1).await;
+    assert_eq!(active.lock().unwrap().len(), 3);
 }

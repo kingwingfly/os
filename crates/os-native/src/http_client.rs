@@ -1,7 +1,7 @@
 //! Zero-dependency bounded HTTP/1.1 + RFC-6455 client WebSocket over `tokio::net::TcpStream`
 //! for `os-native` kubelet control-plane, OCI registry, and remote-volume calls.
 
-use crate::dev_backend::random_hex;
+use crate::dev_backend::fill_os_random;
 use crate::seat_server::{
     WS_HDR_LINE_MAX, WsEvent, WsFragState, read_bounded_line, ws_accept_key, ws_read_event,
     ws_write_frame,
@@ -321,7 +321,9 @@ impl HttpClient {
         let (r, mut w) = tokio::io::split(stream);
         let mut reader = BufReader::new(r);
 
-        let key = B64.encode(random_hex(8).as_bytes());
+        let mut nonce = [0u8; 16];
+        fill_os_random(&mut nonce).map_err(|e| format!("WebSocket nonce: {e:?}"))?;
+        let key = B64.encode(nonce);
         let mut req = format!(
             "GET {} HTTP/1.1\r\n\
              Host: {}\r\n\

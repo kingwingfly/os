@@ -6,9 +6,8 @@ use crate::kernel_rpc::{
     GuestFdEntry, GuestFdKind, KernelClient, KernelCmd, LoadedImage, SpawnProcessReq,
 };
 use crate::signals::{
-    CTRL_KILLED, CTRL_STOPPED, ProcessSignals, SA_NODEFER, SA_RESETHAND, SA_RESTART, SIG_CATCH,
-    SIG_DFL, SIG_IGN, SignalControl, SignalSnapshot, bit, is_ignored_by_default,
-    is_stopped_by_default,
+    ProcessSignals, SA_NODEFER, SA_RESETHAND, SA_RESTART, SIG_CATCH, SIG_DFL, SIG_IGN,
+    SignalControl, SignalSnapshot, bit, is_ignored_by_default, is_stopped_by_default,
 };
 use abi::Errno;
 use std::collections::{BTreeMap, HashMap};
@@ -629,18 +628,7 @@ pub fn pause_and_dispatch(
                 continue;
             }
             if is_stopped_by_default(sig) {
-                store
-                    .data()
-                    .signals
-                    .ctrl
-                    .stop_cause
-                    .store(u32::from(sig), std::sync::atomic::Ordering::SeqCst);
-                store
-                    .data()
-                    .signals
-                    .ctrl
-                    .state
-                    .store(CTRL_STOPPED, std::sync::atomic::Ordering::SeqCst);
+                store.data().signals.ctrl.try_stop(sig);
                 return pause_and_dispatch(store, interruptible);
             }
             return Err(wasmtime::Error::new(GuestControlFlow::Exit {
@@ -1341,7 +1329,7 @@ fn run_process_thread(
     store.set_epoch_deadline(1);
     store.epoch_deadline_callback(|ctx| {
         let host = ctx.data();
-        let killed = (host.signals.ctrl.state.load(Ordering::SeqCst) & CTRL_KILLED) != 0;
+        let killed = host.signals.ctrl.killed_signal().is_some();
         let canceled = host
             .cancel_flag
             .as_ref()
@@ -1574,7 +1562,7 @@ fn write_stderr_diag(store: &Store<ProcessHost>, msg: &str) {
     if let Some(entry) = store.data().fds.get(&2) {
         match &entry.kind {
             GuestFdKind::PtySlave { pty, .. } => {
-                let _ = pty.write_from_slave(msg.as_bytes());
+                let _ = pty.write_slave(msg.as_bytes(), true, || Ok(()));
             }
             GuestFdKind::Pipe { handle, .. } if handle.is_writer => {
                 let _ = handle.buf.write(msg.as_bytes(), true, || Ok(()));

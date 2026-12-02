@@ -64,6 +64,8 @@ pub mod cc {
     pub const VSUSP: usize = 10;
 }
 
+const SUBSCRIBER_CHUNKS: usize = 256;
+const OUTPUT_CHUNK: usize = 4096;
 pub const SCROLLBACK_MAX: usize = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,7 +197,9 @@ struct PtyInner {
     slave_refs: usize,
     line_buf: Vec<u8>,
     scrollback: VecDeque<u8>,
-    subscribers: HashMap<u64, mpsc::UnboundedSender<Vec<u8>>>,
+    subscribers: HashMap<u64, mpsc::Sender<Vec<u8>>>,
+    seat_output: bool,
+    slave_closed: bool,
 }
 
 /// One live PTY pair (`/dev/ptmx` master <-> `/dev/pts/<number>` slave).
@@ -242,6 +246,8 @@ impl PtyInstance {
                 line_buf: Vec::new(),
                 scrollback: VecDeque::with_capacity(4096),
                 subscribers: HashMap::new(),
+                seat_output: false,
+                slave_closed: false,
             }),
             next_sub: AtomicU64::new(1),
             signal_hook,
@@ -274,6 +280,7 @@ impl PtyInstance {
             let sid = g.session;
             drop(g);
             self.slave_in.drop_writer();
+            self.slave_in.notify_all();
             self.master_in.drop_reader();
             return Some((pgrp, sid));
         }
@@ -282,12 +289,23 @@ impl PtyInstance {
 
     pub fn add_slave_ref(&self) {
         let mut g = self.inner.lock().unwrap();
+        if g.slave_closed {
+            self.slave_in.add_reader();
+            self.master_in.add_writer();
+            g.slave_closed = false;
+        }
         g.slave_refs += 1;
     }
 
     pub fn drop_slave_ref(&self) {
         let mut g = self.inner.lock().unwrap();
         g.slave_refs = g.slave_refs.saturating_sub(1);
+        if g.slave_refs == 0 && !g.slave_closed {
+            g.slave_closed = true;
+            self.slave_in.drop_reader();
+            self.master_in.drop_writer();
+            self.master_in.notify_all();
+        }
     }
 
     pub fn master_refs(&self) -> usize {
@@ -316,22 +334,21 @@ impl PtyInstance {
 
     pub fn set_termios(&self, termios: Termios, flush: bool) -> Result<(), Errno> {
         termios.validate()?;
-        let mut to_flush = Vec::new();
-        {
-            let mut g = self.inner.lock().unwrap();
-            let was_canon = g.termios.canonical();
-            g.termios = termios;
-            if flush {
-                g.line_buf.clear();
-            } else if was_canon && !g.termios.canonical() && !g.line_buf.is_empty() {
-                to_flush = std::mem::take(&mut g.line_buf);
-            }
-        }
+        let mut g = self.inner.lock().unwrap();
         if flush {
+            g.line_buf.clear();
             self.slave_in.discard();
-        } else if !to_flush.is_empty() {
-            let _ = self.slave_in.try_put(&to_flush);
+        } else if g.termios.canonical() && !termios.canonical() && !g.line_buf.is_empty() {
+            if self.slave_in.room() < g.line_buf.len() {
+                return Err(Errno::EAGAIN);
+            }
+            if self.slave_in.reader_gone() {
+                return Err(Errno::EIO);
+            }
+            self.slave_in.try_put(&g.line_buf);
+            g.line_buf.clear();
         }
+        g.termios = termios;
         Ok(())
     }
 
@@ -374,9 +391,9 @@ impl PtyInstance {
     }
 
     /// Subscribe a remote seat/client to live slave output. Returns `(sub_id, scrollback_snapshot, rx)`.
-    pub fn subscribe(&self) -> (u64, Vec<u8>, mpsc::UnboundedReceiver<Vec<u8>>) {
+    pub fn subscribe(&self) -> (u64, Vec<u8>, mpsc::Receiver<Vec<u8>>) {
         let id = self.next_sub.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(SUBSCRIBER_CHUNKS);
         let mut g = self.inner.lock().unwrap();
         let snap: Vec<u8> = g.scrollback.iter().copied().collect();
         g.subscribers.insert(id, tx);
@@ -387,171 +404,190 @@ impl PtyInstance {
         self.inner.lock().unwrap().subscribers.remove(&sub_id);
     }
 
-    fn emit_output_raw(&self, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
-        }
-        let _ = self.master_in.try_put(bytes);
-        let mut g = self.inner.lock().unwrap();
-        for &b in bytes {
-            if g.scrollback.len() >= SCROLLBACK_MAX {
-                g.scrollback.pop_front();
-            }
-            g.scrollback.push_back(b);
-        }
-        g.subscribers
-            .retain(|_, tx| tx.send(bytes.to_vec()).is_ok());
+    /// A host-owned seat consumes output directly into scrollback and its live subscribers.
+    /// Guest master descriptors instead read their own flow-controlled byte queue.
+    pub(crate) fn use_seat_output(&self) {
+        self.inner.lock().unwrap().seat_output = true;
     }
 
-    /// Write bytes from a slave process to the PTY (applies `OPOST|ONLCR`, pushes to master & subscribers).
-    pub fn write_from_slave(&self, data: &[u8]) -> Result<usize, Errno> {
-        let transformed = {
-            let g = self.inner.lock().unwrap();
-            if g.hungup {
-                return Err(Errno::EIO);
+    fn output_room(&self, g: &PtyInner) -> usize {
+        if g.seat_output {
+            usize::MAX
+        } else {
+            self.master_in.room()
+        }
+    }
+
+    pub(crate) fn poll_write(&self, master: bool) -> (usize, bool) {
+        let g = self.inner.lock().unwrap();
+        if g.hungup || (master && g.slave_closed) {
+            return (0, true);
+        }
+        let output_room = self.output_room(&g).min(OUTPUT_CHUNK);
+        if !master {
+            return (output_room, false);
+        }
+        let input_room = if g.termios.canonical() {
+            if g.line_buf.len() < 4095 {
+                4095 - g.line_buf.len()
+            } else {
+                usize::from(self.slave_in.room() > g.line_buf.len())
             }
-            g.termios.transform_output(data)
+        } else {
+            self.slave_in.room()
         };
-        self.emit_output_raw(&transformed);
-        Ok(data.len())
+        (
+            if g.termios.echo() {
+                input_room.min(output_room)
+            } else {
+                input_room
+            },
+            false,
+        )
     }
 
-    /// Write input bytes from the master / remote seat into the PTY line discipline.
-    pub fn write_from_master(&self, data: &[u8]) -> Result<usize, Errno> {
-        let mut echo_out = Vec::new();
-        let mut to_slave: Vec<Option<Vec<u8>>> = Vec::new();
-        let mut signals_to_send: Vec<(u32, u8)> = Vec::new();
-        let mut discard_input = false;
+    fn emit_output(&self, g: &mut PtyInner, bytes: &[u8]) {
+        // All PTY producers hold inner and have reserved enough room for this complete unit.
+        if !g.seat_output {
+            let count = self.master_in.try_put(bytes);
+            debug_assert_eq!(count, bytes.len());
+        }
+        for chunk in bytes.chunks(OUTPUT_CHUNK) {
+            let excess = (g.scrollback.len() + chunk.len()).saturating_sub(SCROLLBACK_MAX);
+            g.scrollback.drain(..excess);
+            g.scrollback.extend(chunk);
+            // A lagging receiver drains its bounded backlog, then sees channel closure.
+            g.subscribers
+                .retain(|_, tx| tx.try_send(chunk.to_vec()).is_ok());
+        }
+    }
 
-        {
+    pub fn write_from_slave(&self, data: &[u8]) -> Result<usize, Errno> {
+        self.write_slave(data, false, || Ok(()))
+    }
+
+    pub fn write_slave(
+        &self,
+        data: &[u8],
+        nonblock: bool,
+        mut check: impl FnMut() -> Result<(), Errno>,
+    ) -> Result<usize, Errno> {
+        let mut written = 0;
+        while written < data.len() {
             let mut g = self.inner.lock().unwrap();
             if g.hungup {
-                return Err(Errno::EIO);
+                return partial(written, Errno::EIO);
             }
-            for &raw_byte in data {
-                let mut byte = raw_byte;
-                let inp = g.termios.iflag;
-                let loc = g.termios.lflag;
-                if byte == 13 {
-                    if (inp & iflag::IGNCR) != 0 {
-                        continue;
-                    }
-                    if (inp & iflag::ICRNL) != 0 {
-                        byte = 10;
-                    }
-                } else if byte == 10 && (inp & iflag::INLCR) != 0 {
-                    byte = 13;
+            let translate =
+                g.termios.oflag & (oflag::OPOST | oflag::ONLCR) == (oflag::OPOST | oflag::ONLCR);
+            let mut room = self.output_room(&g).min(OUTPUT_CHUNK);
+            let mut end = written;
+            for &b in &data[written..] {
+                let len = 1 + usize::from(translate && b == b'\n');
+                if len > room {
+                    break;
                 }
+                room -= len;
+                end += 1;
+            }
+            if end > written {
+                let bytes = g.termios.transform_output(&data[written..end]);
+                self.emit_output(&mut g, &bytes);
+                written = end;
+            } else {
+                let need = 1 + usize::from(translate && data[written] == b'\n');
+                drop(g);
+                if let Err(e) = self.master_in.wait_for_room(need, nonblock, &mut check) {
+                    return partial(written, e);
+                }
+            }
+        }
+        Ok(written)
+    }
 
-                if (loc & lflag::ISIG) != 0 {
-                    let sig = if g.termios.matches(cc::VINTR, byte) {
-                        Some(2u8)
-                    } else if g.termios.matches(cc::VQUIT, byte) {
-                        Some(3u8)
-                    } else if g.termios.matches(cc::VSUSP, byte) {
-                        Some(20u8)
+    pub fn write_from_master(&self, data: &[u8]) -> Result<usize, Errno> {
+        self.write_master(data, false, || Ok(()))
+    }
+
+    pub fn write_master(
+        &self,
+        data: &[u8],
+        nonblock: bool,
+        mut check: impl FnMut() -> Result<(), Errno>,
+    ) -> Result<usize, Errno> {
+        let mut written = 0;
+        while written < data.len() {
+            let mut g = self.inner.lock().unwrap();
+            if g.hungup || g.slave_closed {
+                return partial(written, Errno::EIO);
+            }
+            let action = match InputAction::new(&g, data[written]) {
+                Ok(action) => action,
+                Err(e) => return partial(written, e),
+            };
+            let need = match action.edit {
+                Edit::FlushLine(_) => {
+                    (g.line_buf.len() + usize::from(action.byte.is_some())).max(1)
+                }
+                Edit::Raw => 1,
+                _ => 0,
+            };
+            let wait = if need > self.slave_in.room() {
+                Some((&self.slave_in, need))
+            } else if action.echo.len() > self.output_room(&g) {
+                Some((&self.master_in, action.echo.len()))
+            } else {
+                None
+            };
+            if let Some((pipe, size)) = wait {
+                drop(g);
+                if let Err(e) = pipe.wait_for_room(size, nonblock, &mut || {
+                    check()?;
+                    let g = self.inner.lock().unwrap();
+                    if g.hungup || g.slave_closed {
+                        Err(Errno::EIO)
                     } else {
-                        None
-                    };
-                    if let Some(sig) = sig {
-                        if (loc & lflag::NOFLSH) == 0 {
-                            g.line_buf.clear();
-                            to_slave.clear();
-                            discard_input = true;
-                        }
-                        if (loc & lflag::ECHO) != 0 {
-                            echo_out.push(b'^');
-                            echo_out.push(byte.wrapping_add(64));
-                            echo_out.extend_from_slice(b"\r\n");
-                        }
-                        if g.pgrp != 0 {
-                            signals_to_send.push((g.pgrp, sig));
-                        }
-                        continue;
+                        Ok(())
                     }
+                }) {
+                    return partial(written, e);
                 }
-
-                if g.termios.canonical() {
-                    if g.termios.matches(cc::VERASE, byte) || byte == 8 {
-                        if !g.line_buf.is_empty() {
-                            let mut at = g.line_buf.len() - 1;
-                            while at > 0 && (g.line_buf[at] & 0xc0) == 0x80 {
-                                at -= 1;
-                            }
-                            let first = g.line_buf[at];
-                            g.line_buf.truncate(at);
-                            if (loc & lflag::ECHO) != 0 && (loc & lflag::ECHOE) != 0 {
-                                if first < 32 {
-                                    echo_out.extend_from_slice(b"\x08 \x08\x08 \x08");
-                                } else {
-                                    echo_out.extend_from_slice(b"\x08 \x08");
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    if g.termios.matches(cc::VKILL, byte) {
-                        while let Some(last) = g.line_buf.pop() {
-                            if (loc & lflag::ECHO) != 0 && (loc & lflag::ECHOE) != 0 {
-                                if last < 32 {
-                                    echo_out.extend_from_slice(b"\x08 \x08\x08 \x08");
-                                } else {
-                                    echo_out.extend_from_slice(b"\x08 \x08");
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    if g.termios.matches(cc::VEOF, byte) {
-                        if !g.line_buf.is_empty() {
-                            to_slave.push(Some(std::mem::take(&mut g.line_buf)));
-                        } else {
-                            to_slave.push(None);
-                        }
-                        continue;
-                    }
-                    if g.line_buf.len() >= 4095 && byte != 10 {
-                        continue;
-                    }
-                    g.line_buf.push(byte);
+                continue;
+            }
+            if let Some(byte) = action.byte {
+                if matches!(action.edit, Edit::Raw) {
+                    self.slave_in.try_put(&[byte]);
                 } else {
-                    to_slave.push(Some(vec![byte]));
+                    g.line_buf.push(byte);
                 }
-
-                if (loc & lflag::ECHO) != 0 || (byte == 10 && (loc & lflag::ECHONL) != 0) {
-                    if byte == 10 {
-                        echo_out.extend_from_slice(b"\r\n");
-                    } else if byte < 32 && byte != 9 && (loc & lflag::ECHOCTL) != 0 {
-                        echo_out.push(b'^');
-                        echo_out.push(byte + 64);
+            }
+            match action.edit {
+                Edit::Erase(n) => g.line_buf.truncate(n),
+                Edit::FlushLine(eof) => {
+                    if eof && g.line_buf.is_empty() {
+                        self.slave_in.push_eof();
                     } else {
-                        echo_out.push(byte);
+                        self.slave_in.try_put(&g.line_buf);
+                        g.line_buf.clear();
                     }
                 }
-                if g.termios.canonical() && byte == 10 {
-                    to_slave.push(Some(std::mem::take(&mut g.line_buf)));
+                Edit::Signal(_) if g.termios.lflag & lflag::NOFLSH == 0 => {
+                    self.slave_in.discard();
+                    g.line_buf.clear();
                 }
+                _ => {}
             }
-        }
-
-        if discard_input {
-            self.slave_in.discard();
-        }
-        if !echo_out.is_empty() {
-            self.emit_output_raw(&echo_out);
-        }
-        for chunk in to_slave {
-            match chunk {
-                Some(bytes) => {
-                    let _ = self.slave_in.try_put(&bytes);
-                }
-                None => self.slave_in.push_eof(),
+            self.emit_output(&mut g, &action.echo);
+            let pgid = g.pgrp;
+            drop(g);
+            if let Edit::Signal(sig) = action.edit
+                && pgid != 0
+            {
+                (self.signal_hook)(pgid, sig);
             }
+            written += 1;
         }
-        for (pgrp, sig) in signals_to_send {
-            (self.signal_hook)(pgrp, sig);
-        }
-        Ok(data.len())
+        Ok(written)
     }
 
     pub fn scrollback_snapshot(&self) -> Vec<u8> {
@@ -562,6 +598,104 @@ impl PtyInstance {
             .iter()
             .copied()
             .collect()
+    }
+}
+
+fn partial(n: usize, error: Errno) -> Result<usize, Errno> {
+    if n == 0 { Err(error) } else { Ok(n) }
+}
+
+#[derive(Clone, Copy)]
+enum Edit {
+    None,
+    Raw,
+    Erase(usize),
+    FlushLine(bool),
+    Signal(u8),
+}
+
+struct InputAction {
+    byte: Option<u8>,
+    edit: Edit,
+    echo: Vec<u8>,
+}
+
+impl InputAction {
+    fn new(g: &PtyInner, raw: u8) -> Result<Self, Errno> {
+        let t = &g.termios;
+        let mut a = Self {
+            byte: None,
+            edit: Edit::None,
+            echo: Vec::new(),
+        };
+        let b = match raw {
+            13 if t.iflag & iflag::IGNCR != 0 => return Ok(a),
+            13 if t.iflag & iflag::ICRNL != 0 => 10,
+            10 if t.iflag & iflag::INLCR != 0 => 13,
+            b => b,
+        };
+        if t.lflag & lflag::ISIG != 0 {
+            for (index, sig) in [(cc::VINTR, 2), (cc::VQUIT, 3), (cc::VSUSP, 20)] {
+                if t.matches(index, b) {
+                    a.edit = Edit::Signal(sig);
+                    if t.echo() {
+                        a.echo
+                            .extend_from_slice(&[b'^', b.wrapping_add(64), 13, 10]);
+                    }
+                    return Ok(a);
+                }
+            }
+        }
+        if t.canonical() {
+            let kill = t.matches(cc::VKILL, b);
+            if kill || t.matches(cc::VERASE, b) || b == 8 {
+                let mut at = g.line_buf.len().saturating_sub(1);
+                while at > 0 && g.line_buf[at] & 0xc0 == 0x80 {
+                    at -= 1;
+                }
+                if kill {
+                    at = 0;
+                }
+                a.edit = Edit::Erase(at);
+                if t.echo() && t.lflag & lflag::ECHOE != 0 {
+                    let erased = &g.line_buf[at..];
+                    let chars = if kill {
+                        erased
+                    } else {
+                        &erased[..erased.len().min(1)]
+                    };
+                    for &byte in chars.iter().rev() {
+                        a.echo.extend_from_slice(b"\x08 \x08");
+                        if byte < 32 {
+                            a.echo.extend_from_slice(b"\x08 \x08");
+                        }
+                    }
+                }
+                return Ok(a);
+            }
+            if t.matches(cc::VEOF, b) {
+                a.edit = Edit::FlushLine(true);
+                return Ok(a);
+            }
+            if b == 10 {
+                a.edit = Edit::FlushLine(false);
+            } else if g.line_buf.len() >= 4095 {
+                return Err(Errno::E2BIG);
+            }
+        } else {
+            a.edit = Edit::Raw;
+        }
+        a.byte = Some(b);
+        if t.echo() || (b == 10 && t.lflag & lflag::ECHONL != 0) {
+            if b == 10 {
+                a.echo.extend_from_slice(b"\r\n");
+            } else if b < 32 && b != 9 && t.lflag & lflag::ECHOCTL != 0 {
+                a.echo.extend_from_slice(&[b'^', b + 64]);
+            } else {
+                a.echo.push(b);
+            }
+        }
+        Ok(a)
     }
 }
 
@@ -709,5 +843,101 @@ impl PtyTable {
 
     pub fn remove(&self, num: u32) {
         self.ptys.lock().unwrap().remove(&num);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipes::PIPE_CAPACITY;
+    use std::time::Duration;
+
+    fn pty() -> Arc<PtyInstance> {
+        PtyInstance::new(
+            1,
+            1000,
+            1000,
+            false,
+            Arc::new(|_, _| {}),
+            Arc::new(|_, _, _| {}),
+        )
+    }
+
+    #[test]
+    fn nonblocking_writes_report_only_accepted_input_bytes() {
+        let p = pty();
+        let preset = vec![b'x'; PIPE_CAPACITY - 2];
+        assert_eq!(p.write_slave(&preset, true, || Ok(())), Ok(preset.len()));
+        assert_eq!(p.write_slave(b"\na", true, || Ok(())), Ok(1));
+        assert_eq!(p.write_slave(b"a", true, || Ok(())), Err(Errno::EAGAIN));
+        assert_eq!(p.poll_write(false), (0, false));
+        let mut buf = vec![0; PIPE_CAPACITY];
+        assert_eq!(
+            p.master_in.read(&mut buf, true, || Ok(())),
+            Ok(PIPE_CAPACITY)
+        );
+        assert_eq!(&buf[preset.len()..], b"\r\n");
+        let mut raw = p.termios();
+        raw.lflag = 0;
+        p.set_termios(raw, true).unwrap();
+        p.slave_in.try_put(&preset);
+        assert_eq!(p.write_master(b"abc", true, || Ok(())), Ok(2));
+        assert_eq!(p.write_master(b"c", true, || Ok(())), Err(Errno::EAGAIN));
+        p.slave_in.read(&mut buf, true, || Ok(())).unwrap();
+        assert_eq!(&buf[preset.len()..], b"ab");
+        assert!(p.poll_write(true).0 > 0);
+    }
+
+    #[test]
+    fn canonical_newline_retries_without_losing_the_line() {
+        let p = pty();
+        p.slave_in.try_put(&vec![0; PIPE_CAPACITY]);
+        assert_eq!(p.write_master(b"ab\n", true, || Ok(())), Ok(2));
+        assert_eq!(p.write_master(b"\n", true, || Ok(())), Err(Errno::EAGAIN));
+        p.slave_in.discard();
+        assert_eq!(p.write_master(b"\n", true, || Ok(())), Ok(1));
+        let mut line = [0; 3];
+        assert_eq!(p.slave_in.read(&mut line, true, || Ok(())), Ok(3));
+        assert_eq!(&line, b"ab\n");
+    }
+
+    #[test]
+    fn blocking_writer_waits_for_space_and_wakes_on_read() {
+        let p = pty();
+        p.master_in.try_put(&vec![0; PIPE_CAPACITY]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (started, wait) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                tx.send(p.write_slave(b"x", false, || {
+                    started.send(()).unwrap();
+                    Ok(())
+                }))
+                .unwrap()
+            });
+            wait.recv().unwrap();
+            assert!(rx.recv_timeout(Duration::from_millis(20)).is_err());
+            p.master_in.read(&mut [0], true, || Ok(())).unwrap();
+            assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), Ok(1));
+        });
+    }
+
+    #[test]
+    fn subscriber_overflow_disconnects_only_lagging_reader() {
+        let p = pty();
+        p.use_seat_output();
+        let (_, _, mut slow) = p.subscribe();
+        let (_, _, mut fast) = p.subscribe();
+        for _ in 0..=SUBSCRIBER_CHUNKS {
+            p.write_from_slave(b"x").unwrap();
+            assert_eq!(fast.try_recv().unwrap(), b"x");
+        }
+        for _ in 0..SUBSCRIBER_CHUNKS {
+            assert_eq!(slow.try_recv().unwrap(), b"x");
+        }
+        assert_eq!(
+            slow.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        );
     }
 }

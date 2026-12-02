@@ -5,12 +5,20 @@
 //! and performs ZERO network calls at boot or until a process explicitly calls `TUNSETIFF`
 //! while an uplink URL is configured.
 
-use crate::dev_backend::new_uuid_v4;
+use crate::dev_backend::try_new_uuid_v4;
 use crate::http_client::{HttpClient, WsClientConn, WsClientMessage};
 use crate::kernel_rpc::WakeBus;
 use abi::Errno;
-use abi::overlay::{DropReason, IpCidr, Ipv4Cidr, Ipv6Cidr, OVERLAY_VERSION, OverlayAttachReply, OverlayAttachRequest, OverlayClientFrame, OverlayDetachRequest, OverlayRenewRequest, OverlayServerFrame, TUN_DEFAULT_MTU, TUN_MAX_MTU, TUN_MIN_MTU, decode_overlay_l3_frame, encode_overlay_l3_frame, valid_overlay_network_name};
-use os_net_policy::overlay::{OVERLAY_V4_SUPERNET, OverlayEndpointPolicy, OverlayFirewall, derive_tenant_v4_cidr, derive_tenant_v6_cidr, parse_l3_packet};
+use abi::overlay::{
+    DropReason, IpCidr, Ipv4Cidr, Ipv6Cidr, OVERLAY_VERSION, OverlayAttachReply,
+    OverlayAttachRequest, OverlayClientFrame, OverlayDetachRequest, OverlayRenewRequest,
+    OverlayServerFrame, TUN_DEFAULT_MTU, TUN_MAX_MTU, TUN_MIN_MTU, decode_overlay_l3_frame,
+    encode_overlay_l3_frame, valid_overlay_network_name,
+};
+use os_net_policy::overlay::{
+    OVERLAY_V4_SUPERNET, OverlayEndpointPolicy, OverlayFirewall, derive_tenant_v4_cidr,
+    derive_tenant_v6_cidr, parse_l3_packet,
+};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -679,12 +687,7 @@ impl NativeOverlayRuntime {
             .requested_mtu
             .unwrap_or(TUN_DEFAULT_MTU)
             .clamp(TUN_MIN_MTU, TUN_MAX_MTU);
-        let allowed_cidrs: Vec<IpCidr> = self
-            .cfg
-            .allowed_peer_cidrs
-            .iter()
-            .filter_map(|s| IpCidr::parse(s))
-            .collect();
+        let allowed_cidrs = parse_allowed_cidrs(&self.cfg.allowed_peer_cidrs)?;
 
         // 1. Remote Worker `OverlayRelay` uplink (explicit opt-in via `--overlay-url`).
         if let Some(ref base_url) = self.cfg.overlay_url {
@@ -720,7 +723,7 @@ impl NativeOverlayRuntime {
             let cidr_v6 = ipv6.map(|_| derive_tenant_v6_cidr(&cni.tenant));
             let eff_mtu = mtu.min(cni.mtu).clamp(TUN_MIN_MTU, TUN_MAX_MTU);
             let ep_id = if cni.container_id.is_empty() {
-                format!("cni-{}", new_uuid_v4())
+                format!("cni-{}", try_new_uuid_v4()?)
             } else {
                 cni.container_id.clone()
             };
@@ -770,7 +773,7 @@ impl NativeOverlayRuntime {
         } else {
             self.switch.alloc_local_ip(&tenant, &network, cidr_v4)?
         };
-        let ep_id = format!("local-{}", new_uuid_v4());
+        let ep_id = format!("local-{}", try_new_uuid_v4()?);
         let host_tun_file = maybe_open_host_tun(
             self.cfg.host_driver,
             &prepared.name,
@@ -1072,11 +1075,10 @@ impl NativeOverlayRuntime {
         allowed_cidrs: Vec<IpCidr>,
     ) -> Result<PendingNativeAttach, Errno> {
         let token = self.cfg.token.clone().ok_or(Errno::EACCES)?;
-        let instance_id = self
-            .cfg
-            .instance_id
-            .clone()
-            .unwrap_or_else(|| format!("native-{}", new_uuid_v4()));
+        let instance_id = match &self.cfg.instance_id {
+            Some(id) => id.clone(),
+            None => format!("native-{}", try_new_uuid_v4()?),
+        };
         let network = if prepared.network.is_empty() {
             self.cfg.network.clone()
         } else {
@@ -1430,4 +1432,21 @@ fn open_linux_host_tun(
     }
     // SAFETY: `fd` is a live owned file descriptor.
     Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+fn parse_allowed_cidrs(entries: &[String]) -> Result<Vec<IpCidr>, Errno> {
+    entries
+        .iter()
+        .map(|s| IpCidr::parse(s).ok_or(Errno::EINVAL))
+        .collect()
+}
+
+#[test]
+fn invalid_allowlist_entries_fail_closed() {
+    for entries in [
+        vec!["invalid".into()],
+        vec!["10.0.0.0/8".into(), "bad".into()],
+    ] {
+        assert_eq!(parse_allowed_cidrs(&entries), Err(Errno::EINVAL));
+    }
 }

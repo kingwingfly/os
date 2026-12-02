@@ -1,6 +1,11 @@
 //! Filesystem engine for `os-local-helper`: sessions, ceiling grants, durable metadata store,
 //! confined `openat2` handle resolution, `renameat2(RENAME_NOREPLACE)`, `fsync`/`fdatasync`, and
 //! real host locking.
+//!
+//! Virtual UID, ACL and sticky-bit checks require exclusive host write access to the exported
+//! directory tree. Host processes with write access can replace directory entries between the
+//! authorization check and unlinkat/renameat2, which operate on names. The store lock serializes
+//! helper instances using the same state but cannot serialize independent host writers.
 
 use super::locks::LockManager;
 use super::store::{HostInodeKey, ROOT_INO, StateStore, StoredNode};
@@ -136,6 +141,19 @@ fn probe_entry_identity(dir_fd: BorrowedFd<'_>, name: &str) -> Option<EntryIdent
         btime: stx.btime,
         kind: stx.kind,
     })
+}
+
+fn confirmed_last_link(post: Result<HostStat, Errno>) -> bool {
+    post.is_ok_and(|stat| stat.nlink == 0)
+}
+
+fn recheck_entry(dir: BorrowedFd<'_>, name: &str, expected: &HostStat) -> Result<(), Errno> {
+    let fd = sys::open_beneath(dir, name, libc::O_PATH | libc::O_NOFOLLOW, 0)?;
+    let actual = sys::statx_fd(fd.as_fd())?;
+    if (actual.dev, actual.ino, actual.kind) != (expected.dev, expected.ino, expected.kind) {
+        return Err(Errno::ESTALE);
+    }
+    Ok(())
 }
 
 pub struct HelperEngine {
@@ -625,7 +643,7 @@ impl HelperEngine {
                     .map(|o| o.id);
                 if let Some(open_id) = fd_and_id {
                     let fd = &self.sessions[session_id].opens[&open_id].fd;
-                    self.locks.cancel_lock(open_id, Some(fd.as_fd()), &ticket)?;
+                    self.locks.cancel_lock(open_id, fd.as_fd(), &ticket)?;
                 }
                 Ok(json!({}))
             }
@@ -1695,11 +1713,9 @@ impl HelperEngine {
         }
         let (live_dir_rel, fresh_dir_fd) = self.reopen_confined_dir(&dir_res)?;
         let victim_rel = join_rel(&live_dir_rel, name);
+        recheck_entry(fresh_dir_fd.as_fd(), name, &victim_stx)?;
         sys::unlinkat_fd(fresh_dir_fd.as_fd(), name, directory)?;
-        let post_nlink = sys::statx_fd(victim_fd.as_fd())
-            .map(|s| s.nlink)
-            .unwrap_or(0);
-        let confirmed_last_link = directory || post_nlink == 0;
+        let confirmed_last_link = confirmed_last_link(sys::statx_fd(victim_fd.as_fd()));
         let open_inos = self.open_ino_set();
         self.store
             .remove_hint(&victim_rel, confirmed_last_link, &|id| {
@@ -1801,23 +1817,19 @@ impl HelperEngine {
         {
             return Err(Errno::EINVAL);
         }
+        recheck_entry(fresh_from_fd.as_fd(), from, &src_stx)?;
+        if let Some((_, target_stx, _)) = &existing {
+            recheck_entry(fresh_to_fd.as_fd(), to, target_stx)?;
+        }
         sys::renameat2_fd(
             fresh_from_fd.as_fd(),
             from,
             fresh_to_fd.as_fd(),
             to,
-            noreplace,
+            noreplace || existing.is_none(),
         )?;
-        let target_confirmed_last_link = match existing {
-            Some((_, target_stx, target_fd)) => {
-                target_stx.kind == HostKind::Dir
-                    || sys::statx_fd(target_fd.as_fd())
-                        .map(|s| s.nlink)
-                        .unwrap_or(0)
-                        == 0
-            }
-            None => false,
-        };
+        let target_confirmed_last_link =
+            existing.is_some_and(|(_, _, fd)| confirmed_last_link(sys::statx_fd(fd.as_fd())));
         let open_inos = self.open_ino_set();
         self.store.apply_rename(
             &src_live_rel,
@@ -2467,4 +2479,40 @@ fn entry_exists(dir_fd: BorrowedFd<'_>, name: &str) -> Result<bool, Errno> {
         Err(Errno::ENOENT) => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+#[test]
+fn unknown_post_unlink_link_count_preserves_live_inode_metadata() {
+    use std::fs;
+    let base = std::env::temp_dir().join(sys::new_uuid_v4().unwrap());
+    let root = base.join("root");
+    fs::create_dir_all(&root).unwrap();
+    let root_file = fs::File::open(&root).unwrap();
+    let root_stat = sys::statx_fd(root_file.as_fd()).unwrap();
+    let key = HostInodeKey::from_root(root_file.as_fd(), &root_stat).unwrap();
+    let mut store = StateStore::open(&root, &base.join("state"), key.clone()).unwrap();
+    store.ensure_root_node(&key, 0, 0).unwrap();
+    fs::write(root.join("name"), b"live").unwrap();
+    fs::hard_link(root.join("name"), root.join("alias")).unwrap();
+    let fd = fs::File::open(root.join("name")).unwrap();
+    let mut file_key = key;
+    file_key.host_ino = sys::statx_fd(fd.as_fd()).unwrap().ino;
+    file_key.kind = HostKind::File;
+    let ino = store
+        .insert_created(
+            "name",
+            file_key,
+            Node::file(123, 456, 0o600, String::new(), 0),
+            &|_| false,
+        )
+        .unwrap();
+    fs::remove_file(root.join("name")).unwrap();
+    store
+        .remove_hint("name", confirmed_last_link(Err(Errno::EIO)), &|_| false)
+        .unwrap();
+    let record = store.get(ino).unwrap();
+    assert!(!record.unlinked);
+    assert_eq!(record.node.owner, 123);
+    drop(store);
+    fs::remove_dir_all(base).unwrap();
 }

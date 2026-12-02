@@ -1,7 +1,7 @@
 //! Remote seat/PTY client (`os-native attach`, `os-native exec`, and `$STATE/host-ctl.sock`
 //! client for `os-native token create|list|revoke` & `os-native inspect`).
 
-use crate::dev_backend::random_hex;
+use crate::dev_backend::fill_os_random;
 use crate::seat_proto::{
     ClientFrame, ControlReply, ControlRequest, ServerFrame, TokenStore, server_hello,
 };
@@ -122,7 +122,9 @@ impl SeatClient {
             let (r, w) = tokio::io::split(stream);
             let mut reader: BufReader<DynRead> = BufReader::new(Box::new(r));
             let mut writer: DynWrite = Box::new(w);
-            let key = B64.encode(random_hex(8).as_bytes());
+            let mut nonce = [0u8; 16];
+            fill_os_random(&mut nonce).map_err(|e| format!("WebSocket nonce: {e:?}"))?;
+            let key = B64.encode(nonce);
             let req = format!(
                 "GET {path} HTTP/1.1\r\n\
                  Host: {host_port}\r\n\

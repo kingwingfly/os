@@ -1,7 +1,9 @@
 //! Authenticated `HostAdapter v2` remote seat/PTY wire protocol, `$STATE/seat-tokens.json`
 //! (`0600`) constant-time SHA-256 token store, and `$STATE/host-ctl.sock` (`0600`) control frames.
 
+#[cfg(test)]
 use crate::dev_backend::random_hex;
+use crate::dev_backend::try_random_hex;
 use crate::kernel_actor::now_secs;
 use crate::kernel_rpc::HostInspect;
 use abi::Errno;
@@ -9,7 +11,6 @@ use abi::contract::{Boundary, HOST_ADAPTER_VERSION, Hello, negotiate};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -215,13 +216,16 @@ impl TokenStore {
     }
 
     fn load_unlocked(&self) -> Result<TokenFile, String> {
-        if !self.path.exists() {
-            return Ok(TokenFile {
-                version: 1,
-                tokens: Vec::new(),
-            });
-        }
-        let raw = fs::read(&self.path).map_err(|e| format!("read {}: {e}", self.path.display()))?;
+        let raw = match fs::read(&self.path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(TokenFile {
+                    version: 1,
+                    tokens: Vec::new(),
+                });
+            }
+            Err(e) => return Err(format!("read {}: {e}", self.path.display())),
+        };
         let parsed: TokenFile = serde_json::from_slice(&raw)
             .map_err(|e| format!("parse {}: {e}", self.path.display()))?;
         Ok(parsed)
@@ -234,28 +238,8 @@ impl TokenStore {
         }
         let bytes =
             serde_json::to_vec_pretty(file).map_err(|e| format!("serialize tokens: {e}"))?;
-        let tmp = self
-            .path
-            .with_extension(format!("json.tmp.{}", random_hex(6)));
-        {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut f = fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&tmp)
-                .map_err(|e| format!("create {}: {e}", tmp.display()))?;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-            f.write_all(&bytes)
-                .map_err(|e| format!("write {}: {e}", tmp.display()))?;
-            let _ = f.sync_all();
-        }
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-        fs::rename(&tmp, &self.path)
-            .map_err(|e| format!("rename {} -> {}: {e}", tmp.display(), self.path.display()))?;
-        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600));
-        Ok(())
+        crate::dev_backend::atomic_replace(&self.path, &bytes)
+            .map_err(|e| format!("persist {}: {e:?}", self.path.display()))
     }
 
     /// Create a new scoped seat token. Returns `(record, plaintext_secret)`.
@@ -270,8 +254,14 @@ impl TokenStore {
         let _g = self.lock.lock().unwrap();
         let mut file = self.load_unlocked()?;
         let now = now_secs();
-        let id = format!("tok_{}", random_hex(8));
-        let secret = format!("{TOKEN_PREFIX}{}", random_hex(32));
+        let id = format!(
+            "tok_{}",
+            try_random_hex(8).map_err(|e| format!("token entropy: {e:?}"))?
+        );
+        let secret = format!(
+            "{TOKEN_PREFIX}{}",
+            try_random_hex(32).map_err(|e| format!("token entropy: {e:?}"))?
+        );
         let digest = sha256_bytes(secret.as_bytes());
         let record = TokenRecord {
             id,
@@ -394,6 +384,7 @@ pub enum ControlReply {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(test)]
     use std::os::unix::fs::PermissionsExt;
 
     #[test]

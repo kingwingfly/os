@@ -40,10 +40,10 @@ enum FsMutation {
     },
 }
 
-pub fn random_salt() -> [u8; 16] {
+pub fn random_salt() -> Result<[u8; 16], Errno> {
     let mut salt = [0u8; 16];
-    let _ = fill_os_random(&mut salt);
-    salt
+    fill_os_random(&mut salt)?;
+    Ok(salt)
 }
 
 fn parent_dir(path: &str) -> &str {

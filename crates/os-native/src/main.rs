@@ -1,7 +1,5 @@
 //! CLI entrypoint for `os-native`: `run`, `attach`, `exec`, `token`, and `inspect`.
 
-#[allow(unused_imports)]
-use os_net_policy::{NetScopeExt};
 use os_native::attach_cli::{run_attach_cli, run_exec_cli, send_control_request};
 use os_native::cluster_http::{HttpClusterClient, NativeServiceAuthClient, NodeEnrollment};
 use os_native::kubelet::{
@@ -11,9 +9,10 @@ use os_native::{
     ControlReply, ControlRequest, NativeBootConfig, NativeOsHost, NativeRootSpec, NativeWriterMode,
     SeatServerConfig, SeatServerHandle,
 };
+#[allow(unused_imports)]
+use os_net_policy::NetScopeExt;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -21,7 +20,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 fn usage() -> &'static str {
     "os-native — Standalone headless native OS host (Contract v2 / HostAdapter v2)\n\n\
      USAGE:\n\
-       os-native run --bundle <DIR> --state <DIR> [--net-policy <JSON|FILE>] [--net-allow-loopback-test <ADDR,...>] [OPTIONS]\n\
+       os-native run --bundle <DIR> --state <DIR> [--trust <EXTERNAL_FILE> | --allow-unsigned-dev] [--net-policy <JSON|FILE>] [--net-allow-loopback-test <ADDR,...>] [OPTIONS]\n\
        os-native attach --target <unix://...|tcp://...|ws://...> (--token <TOK> | --token-file <FILE>) [--seat <N>] [--spawn]\n\
        os-native exec --target <...> (--token <TOK> | --token-file <FILE>) [--cwd <DIR>] -- <CMD> [ARGS...]\n\
        os-native token create --state <DIR> [--uid <N>] [--label <STR>] [--seats <0,1>] [--no-exec] [--ttl <SECS>] [--json]\n\
@@ -114,7 +113,7 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
     let mut default_user = "user".to_string();
     let mut ephemeral = false;
     let mut volume_uuid: Option<String> = None;
-    let mut writer_mode = NativeWriterMode::ForkOnBusy;
+    let mut writer_mode = None;
     let mut recovery = false;
     let mut spawn_console_shell = true;
     let mut boot_timeout_secs = 30u64;
@@ -161,7 +160,7 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
             "--volume" => volume_uuid = Some(next_arg(args, &mut i, "--volume")?),
             "--writer-mode" => {
                 let v = next_arg(args, &mut i, "--writer-mode")?;
-                writer_mode = match v.as_str() {
+                writer_mode = Some(match v.as_str() {
                     "fork-on-busy" | "fork_on_busy" => NativeWriterMode::ForkOnBusy,
                     "exclusive" => NativeWriterMode::Exclusive,
                     _ => {
@@ -169,7 +168,7 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
                             "invalid --writer-mode '{v}' (expected fork-on-busy|exclusive)"
                         ));
                     }
-                };
+                });
             }
             "--recovery" => recovery = true,
             "--no-console-shell" => spawn_console_shell = false,
@@ -280,12 +279,13 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
         cni_attachment,
         ..os_native::NativeOverlayConfig::default()
     };
+    boot_cfg.writer_mode_override = writer_mode;
     boot_cfg.root = if ephemeral {
         NativeRootSpec::Ephemeral
     } else {
         NativeRootSpec::CowFs {
             volume_uuid,
-            writer_mode,
+            writer_mode: writer_mode.unwrap_or_default(),
         }
     };
 
@@ -311,23 +311,14 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
         }
     };
 
-    if let Some(ref tok_path) = bootstrap_token_file {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let (_rec, secret) =
-            server
-                .tokens
-                .create_token(0, "bootstrap".to_string(), Vec::new(), true, None)?;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(tok_path)
-            .map_err(|e| format!("create {}: {e}", tok_path.display()))?;
-        f.write_all(format!("{secret}\n").as_bytes())
-            .map_err(|e| format!("write {}: {e}", tok_path.display()))?;
-        let _ = std::fs::set_permissions(tok_path, std::fs::Permissions::from_mode(0o600));
+    if let Some(ref tok_path) = bootstrap_token_file
+        && let Err(error) = write_bootstrap_token(&server.tokens, tok_path)
+    {
+        server.stop();
+        return match host.shutdown().await {
+            Ok(true) => Err(error),
+            status => Err(format!("{error}; shutdown: {status:?}")),
+        };
     }
 
     let info = host.inspect().await;
@@ -764,7 +755,7 @@ async fn cmd_kubelet(args: &[String]) -> Result<i32, String> {
             let state_dir = state_dir.ok_or("missing required --state <DIR>")?;
             let mut enroll = NodeEnrollment::load(&enrollment_path(&state_dir))?;
             if let Some(u) = url_override {
-                enroll.base_url = u.trim_end_matches('/').to_string();
+                enroll.set_endpoint(&u)?;
             }
             let mut opts = NativeKubeletRunOptions::new(state_dir);
             opts.lease_ttl_secs = lease_ttl_secs;
@@ -823,7 +814,7 @@ async fn cmd_kubelet(args: &[String]) -> Result<i32, String> {
                 return Ok(0);
             }
             let en = NodeEnrollment::load(&path)?;
-            let client = HttpClusterClient::from_enrollment(&en);
+            let client = HttpClusterClient::from_enrollment(&en)?;
             let grant = os_cluster_state::ClusterGrant {
                 tenant: en.tenant.clone(),
                 owner: format!("node:{}", en.node_id),
@@ -1060,4 +1051,64 @@ async fn cmd_kubelet(args: &[String]) -> Result<i32, String> {
         }
         other => Err(format!("unknown kubelet subcommand '{other}'")),
     }
+}
+
+fn write_bootstrap_token(
+    store: &os_native::TokenStore,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| format!("create bootstrap token {}: {e}", path.display()))?;
+    publish_bootstrap_token(store, |secret| {
+        writeln!(file, "{secret}")?;
+        file.sync_all()
+    })
+}
+
+fn publish_bootstrap_token(
+    store: &os_native::TokenStore,
+    persist: impl FnOnce(&str) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let (record, secret) = store.create_token(0, "bootstrap".into(), Vec::new(), true, None)?;
+    if let Err(write_error) = persist(&secret) {
+        store
+            .revoke_token(&record.id)
+            .map_err(|e| format!("write bootstrap token: {write_error}; revoke: {e}"))?;
+        return Err(format!("write bootstrap token: {write_error}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn bootstrap_token_exclusive_creation_and_revocation() {
+    let dir = std::env::temp_dir().join(os_native::dev_backend::new_uuid_v4());
+    std::fs::create_dir(&dir).unwrap();
+    let store = os_native::TokenStore::new(&dir);
+    let file = dir.join("file");
+    std::fs::write(&file, b"untouched").unwrap();
+    let link = dir.join("link");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    for p in [&file, &link] {
+        assert!(write_bootstrap_token(&store, p).is_err());
+    }
+    assert_eq!(std::fs::read(file).unwrap(), b"untouched");
+    assert!(store.list_tokens().unwrap().is_empty());
+    let mut token = String::new();
+    assert!(
+        publish_bootstrap_token(&store, |secret| {
+            token = secret.to_owned();
+            Err(std::io::Error::other("disk full"))
+        })
+        .is_err()
+    );
+    assert!(store.list_tokens().unwrap()[0].revoked);
+    assert!(store.authenticate(&token).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
 }

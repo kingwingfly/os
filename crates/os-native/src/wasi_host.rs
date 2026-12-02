@@ -83,16 +83,7 @@ fn check_signals_caller(
                 continue;
             }
             if crate::signals::is_stopped_by_default(sig) {
-                caller
-                    .data()
-                    .signals
-                    .ctrl
-                    .stop_cause
-                    .store(u32::from(sig), std::sync::atomic::Ordering::SeqCst);
-                caller.data().signals.ctrl.state.store(
-                    crate::signals::CTRL_STOPPED,
-                    std::sync::atomic::Ordering::SeqCst,
-                );
+                caller.data().signals.ctrl.try_stop(sig);
                 return check_signals_caller(caller, interruptible);
             }
             return Err(wasmtime::Error::new(GuestControlFlow::Exit {
@@ -1017,15 +1008,26 @@ fn do_fd_write(
                 }
             }
         }
-        GuestFdKind::PtyMaster { pty, .. } => match pty.write_from_master(&payload) {
-            Ok(n) => n,
-            Err(e) => return Ok(abi_to_wasi(e)),
-        },
-        GuestFdKind::PtySlave { pty, writable, .. } => {
+        GuestFdKind::PtyMaster { pty, nonblock, .. } => {
+            match pty.write_master(&payload, nonblock, || {
+                should_interrupt_blocking(&caller.data().signals.ctrl)
+            }) {
+                Ok(n) => n,
+                Err(e) => return Ok(abi_to_wasi(e)),
+            }
+        }
+        GuestFdKind::PtySlave {
+            pty,
+            writable,
+            nonblock,
+            ..
+        } => {
             if !writable {
                 return Ok(WASI_EBADF);
             }
-            match pty.write_from_slave(&payload) {
+            match pty.write_slave(&payload, nonblock, || {
+                should_interrupt_blocking(&caller.data().signals.ctrl)
+            }) {
                 Ok(n) => n,
                 Err(e) => return Ok(abi_to_wasi(e)),
             }
@@ -2741,8 +2743,12 @@ fn register_wasi_preview1(linker: &mut Linker<ProcessHost>, module: &str) -> was
                             }
                             GuestFdKind::PtyMaster { pty, .. } => {
                                 if writing {
-                                    nbytes = 4096;
-                                    hangup = pty.is_hungup();
+                                    let (room, closed) = pty.poll_write(true);
+                                    if room == 0 && !closed {
+                                        continue;
+                                    }
+                                    nbytes = room as u64;
+                                    hangup = closed;
                                 } else {
                                     let (ok, nb, hu) = pty.master_in.poll(false);
                                     if !ok && !pty.is_hungup() {
@@ -2754,8 +2760,12 @@ fn register_wasi_preview1(linker: &mut Linker<ProcessHost>, module: &str) -> was
                             }
                             GuestFdKind::PtySlave { pty, .. } => {
                                 if writing {
-                                    nbytes = 4096;
-                                    hangup = pty.is_hungup();
+                                    let (room, closed) = pty.poll_write(false);
+                                    if room == 0 && !closed {
+                                        continue;
+                                    }
+                                    nbytes = room as u64;
+                                    hangup = closed;
                                 } else {
                                     let (ok, nb, hu) = pty.slave_in.poll(false);
                                     if !ok && !pty.is_hungup() {

@@ -53,7 +53,7 @@ pub struct SignalControl {
     /// Bit 0x100 => force killed (`killed_sig = word & 0xff`).
     /// Value 1 => stopped by job-control signal (`SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU`).
     /// Value 0 => running.
-    pub state: AtomicU32,
+    state: AtomicU32,
     pub stop_cause: AtomicU32,
     pub pending: AtomicU32,
     pub mask: AtomicU32,
@@ -91,6 +91,33 @@ impl SignalControl {
         let _ = self.cv.wait_timeout(g, dur);
     }
 
+    fn kill(&self, sig: u8) {
+        let _ = self
+            .state
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |old| {
+                (old & CTRL_KILLED == 0).then_some(CTRL_KILLED | u32::from(sig))
+            });
+        self.wake();
+    }
+
+    pub fn try_stop(&self, sig: u8) -> bool {
+        self.stop_cause.store(u32::from(sig), Ordering::SeqCst);
+        let stopped = self
+            .state
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |old| {
+                (old & CTRL_KILLED == 0).then_some(CTRL_STOPPED)
+            })
+            .is_ok();
+        self.wake();
+        stopped
+    }
+
+    fn resume(&self) {
+        let _ = self
+            .state
+            .compare_exchange(CTRL_STOPPED, 0, Ordering::SeqCst, Ordering::SeqCst);
+    }
+
     /// Deliver a signal from the kernel to this process.
     pub fn deliver(&self, sig: u8) {
         if sig == 0 || sig >= 32 {
@@ -98,31 +125,15 @@ impl SignalControl {
         }
         let b = bit(sig);
         match sig {
-            9 => {
-                // SIGKILL terminates immediately regardless of mask/stop state.
-                self.state
-                    .store(CTRL_KILLED | u32::from(sig), Ordering::SeqCst);
-                self.wake();
-            }
+            9 => self.kill(sig),
             19 => {
-                // SIGSTOP unconditionally stops unless already killed.
-                let cur = self.state.load(Ordering::SeqCst);
-                if (cur & CTRL_KILLED) == 0 {
-                    self.stop_cause.store(19, Ordering::SeqCst);
-                    self.state.store(CTRL_STOPPED, Ordering::SeqCst);
-                }
-                self.wake();
+                self.try_stop(sig);
             }
             18 => {
                 // SIGCONT resumes stopped process and discards pending stop signals.
                 let stop_bits = bit(19) | bit(20) | bit(21) | bit(22);
                 self.pending.fetch_and(!stop_bits, Ordering::SeqCst);
-                let _ = self.state.compare_exchange(
-                    CTRL_STOPPED,
-                    0,
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                );
+                self.resume();
                 if (self.ignored.load(Ordering::SeqCst) & b) == 0 {
                     self.pending.fetch_or(b, Ordering::SeqCst);
                 }
@@ -300,4 +311,25 @@ mod tests {
         ctrl.deliver(9);
         assert_eq!(ctrl.killed_signal(), Some(9));
     }
+}
+
+#[test]
+fn kill_is_irreversible_during_job_control_races() {
+    let ctrl = SignalControl::new();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            for _ in 0..1000 {
+                ctrl.deliver(19);
+                ctrl.deliver(18);
+            }
+        });
+        s.spawn(|| {
+            for _ in 0..1000 {
+                ctrl.try_stop(20);
+            }
+        });
+        ctrl.deliver(9);
+    });
+    assert!(!ctrl.try_stop(21));
+    assert_eq!(ctrl.killed_signal(), Some(9));
 }

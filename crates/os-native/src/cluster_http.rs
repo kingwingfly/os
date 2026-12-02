@@ -11,13 +11,13 @@ use abi::auth_v2::{
     MintBootstrapToken, NodeCredIssued, RemoteScope, RenewInstance, RenewResult,
     Request as AuthRequest, Response as AuthResponse, RevokeNode, RevokeTokens, ServiceCredIssued,
 };
-use os_cluster_state::{
-    CLUSTER_STATE_PROTOCOL, ClusterCall, ClusterError, ClusterReply, ClusterRpcRequest, RangeEnd,
-    WatchClientFrame, WatchServerFrame,
-};
 use abi::contract::InstanceIdentity;
 use os_cluster_state::{
     BoxFuture as ClusterBoxFuture, ClusterGrant, ClusterStore, WatchBatch, WatchCursor,
+};
+use os_cluster_state::{
+    CLUSTER_STATE_PROTOCOL, ClusterCall, ClusterError, ClusterReply, ClusterRpcRequest, RangeEnd,
+    WatchClientFrame, WatchServerFrame,
 };
 use os_cowfs::{OciHttpReply, OciTransport, RemoteHttpReply, RemoteVolumeTransport};
 use serde::{Deserialize, Serialize};
@@ -29,6 +29,8 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodeEnrollment {
     pub base_url: String,
+    #[serde(default)]
+    pub(crate) enrolled_origin: String,
     pub cluster: String,
     pub node_id: String,
     pub tenant: String,
@@ -42,38 +44,80 @@ pub struct NodeEnrollment {
     pub expires: u64,
 }
 
+pub(crate) fn canonical_origin(url: &str) -> Result<String, String> {
+    if !url.starts_with("http://")
+        || url
+            .bytes()
+            .any(|b| b.is_ascii_control() || b == b' ' || b == b'\\')
+        || url.contains('#')
+    {
+        return Err("invalid HTTP enrollment endpoint; re-enroll to change origin".into());
+    }
+    let parsed = ParsedHttpUrl::parse(url)?;
+    let host = if parsed.host_header.starts_with('[') {
+        format!(
+            "[{}]",
+            parsed
+                .host
+                .parse::<std::net::Ipv6Addr>()
+                .map_err(|_| "invalid IPv6 endpoint")?
+        )
+    } else {
+        let host = parsed.host.strip_suffix('.').unwrap_or(&parsed.host);
+        if host.is_empty()
+            || !host.split('.').all(|label| {
+                !label.is_empty()
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return Err("invalid enrollment endpoint host".into());
+        }
+        host.to_ascii_lowercase()
+    };
+    Ok(format!("http://{host}:{}", parsed.port))
+}
+
 impl NodeEnrollment {
+    fn validate_endpoint(&self, url: &str) -> Result<(), String> {
+        let origin = canonical_origin(url)?;
+        if origin != self.enrolled_origin
+            || canonical_origin(&self.base_url)? != self.enrolled_origin
+        {
+            return Err("endpoint origin differs from the enrolled origin; re-enroll before changing endpoints".into());
+        }
+        Ok(())
+    }
+
+    pub fn set_endpoint(&mut self, url: &str) -> Result<(), String> {
+        self.validate_endpoint(url)?;
+        self.base_url = url.trim_end_matches('/').to_owned();
+        Ok(())
+    }
+
     pub fn load(path: &Path) -> Result<Self, String> {
         let raw =
             std::fs::read(path).map_err(|e| format!("read enrollment {}: {e}", path.display()))?;
-        serde_json::from_slice(&raw)
-            .map_err(|e| format!("parse enrollment {}: {e}", path.display()))
+        let mut enroll: Self = serde_json::from_slice(&raw)
+            .map_err(|e| format!("parse enrollment {}: {e}", path.display()))?;
+        // Older enrollments already persisted the endpoint at which the token was issued.
+        if enroll.enrolled_origin.is_empty() {
+            enroll.enrolled_origin = canonical_origin(&enroll.base_url)?;
+        }
+        enroll.validate_endpoint(&enroll.base_url)?;
+        Ok(enroll)
     }
 
     pub fn save_0600(&self, path: &Path) -> Result<(), String> {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        self.validate_endpoint(&self.base_url)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
         }
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|e| format!("create {}: {e}", tmp.display()))?;
-        f.write_all(&bytes)
-            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
-        let _ = f.sync_all();
-        drop(f);
-        std::fs::rename(&tmp, path)
-            .map_err(|e| format!("rename {} -> {}: {e}", tmp.display(), path.display()))?;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-        Ok(())
+        crate::dev_backend::atomic_replace(path, &bytes)
+            .map_err(|e| format!("persist enrollment: {e:?}"))
     }
 }
 
@@ -136,6 +180,7 @@ impl NativeServiceAuthClient {
         &self,
         enroll: &NodeEnrollment,
     ) -> Result<RenewResult, String> {
+        enroll.validate_endpoint(&self.base_url)?;
         let req = AuthRequest::RenewInstance(RenewInstance {
             instance_id: enroll.instance_id.clone(),
             host_proof: enroll.host_proof.clone(),
@@ -153,50 +198,47 @@ impl NativeServiceAuthClient {
     pub async fn derive_attempt_storage_cred(
         &self,
         enroll: &NodeEnrollment,
-        _workload_id: &str,
-        _ttl_secs: u64,
+        workload_id: &str,
+        spec: &os_task_sdk::TaskSpec,
+        output: bool,
+        ttl_secs: u64,
     ) -> Result<ServiceCredIssued, String> {
-        let scope = RemoteScope {
-            cloud_fs: false,
-            devices: Vec::new(),
-            containers: false,
-            relay: false,
-            volumes: true,
-            volume_ids: enroll.scope.volume_ids.clone(),
-            volumes_ro: true,
-            registry_pull: true,
-            registry_push: true,
-            registry_repos: enroll.scope.registry_repos.clone(),
-            cluster_read: false,
-            cluster_write: false,
-            cluster_watch: false,
-            cluster_lease: false,
-            cluster_compact: false,
-            cluster_prefixes: Vec::new(),
-            cluster_node_id: None,
-            net: None,
-            overlay: None,
-            org_id: enroll.scope.org_id.clone(),
-            namespace_id: enroll.scope.namespace_id.clone(),
-            sysroot_id: enroll.scope.sysroot_id.clone(),
-            sysroot_ro: enroll.scope.sysroot_ro,
-            policy_epoch: enroll.scope.policy_epoch,
-        };
+        enroll.validate_endpoint(&self.base_url)?;
+        let scope = attempt_scope(&enroll.scope, workload_id, spec, output)?;
+        if ttl_secs == 0 {
+            return Err("attempt TTL must be positive".into());
+        }
+        let started = credential_time();
         let req = AuthRequest::DeriveServiceCred(DeriveServiceCred {
             instance_id: enroll.instance_id.clone(),
             host_proof: enroll.host_proof.clone(),
             parent_token: enroll.token.clone(),
-            scope,
+            scope: scope.clone(),
             cloud_access: false,
             umask: None,
-            cgroup: Some("/services/kubelet".into()),
+            cgroup: Some(format!("/services/kubelet/{workload_id}")),
             revoke_parent: false,
             rbps: None,
             wbps: None,
         });
         let hdrs = vec![("X-OS-Node-Enrollment".into(), enroll.enrollment_id.clone())];
         match self.post_auth(&req, &hdrs).await? {
-            AuthResponse::Cred(issued) => Ok(issued),
+            AuthResponse::Cred(mut issued) => {
+                if issued.token.is_empty() || issued.token == enroll.token {
+                    return Err("invalid derived credential".into());
+                }
+                let expires = attempt_expiry(started, credential_time(), ttl_secs, issued.expires);
+                if issued.instance_id != enroll.instance_id
+                    || issued.cloud_access
+                    || expires.is_none()
+                    || issued.scope != enroll.scope.attenuate_without_net(&scope)
+                {
+                    self.revoke_tokens(enroll, vec![issued.token]).await?;
+                    return Err("invalid scope or expiry on derived storage credential".into());
+                }
+                issued.expires = expires.ok_or("attempt expired during derivation")?;
+                Ok(issued)
+            }
             other => Err(format!("unexpected derive-service-cred reply: {other:?}")),
         }
     }
@@ -210,6 +252,7 @@ impl NativeServiceAuthClient {
         if tokens.is_empty() {
             return Ok(0);
         }
+        enroll.validate_endpoint(&self.base_url)?;
         let req = AuthRequest::RevokeTokens(RevokeTokens {
             instance_id: enroll.instance_id.clone(),
             host_proof: enroll.host_proof.clone(),
@@ -224,6 +267,7 @@ impl NativeServiceAuthClient {
 
     /// Detach an enrolled node's `Machine` instance on clean shutdown.
     pub async fn detach_node_instance(&self, enroll: &NodeEnrollment) -> Result<(), String> {
+        enroll.validate_endpoint(&self.base_url)?;
         let req = AuthRequest::DetachInstance(DetachInstance {
             instance_id: enroll.instance_id.clone(),
             host_proof: enroll.host_proof.clone(),
@@ -297,7 +341,7 @@ impl NativeServiceAuthClient {
 #[derive(Clone)]
 pub struct HttpClusterClient {
     http: HttpClient,
-    pub base_url: String,
+    base_url: String,
     pub cluster: String,
     token: Arc<RwLock<String>>,
     pub instance_id: String,
@@ -322,13 +366,14 @@ impl HttpClusterClient {
         }
     }
 
-    pub fn from_enrollment(enroll: &NodeEnrollment) -> Self {
-        Self::new(
+    pub fn from_enrollment(enroll: &NodeEnrollment) -> Result<Self, String> {
+        enroll.validate_endpoint(&enroll.base_url)?;
+        Ok(Self::new(
             enroll.base_url.clone(),
             enroll.cluster.clone(),
             enroll.token.clone(),
             enroll.instance_id.clone(),
-        )
+        ))
     }
 
     pub fn set_token(&self, token: String) {
@@ -500,6 +545,11 @@ impl OciTransport for NativeOciTransport {
         let hdrs = headers.to_vec();
         let body_v = body.to_vec();
         Box::pin(async move {
+            if canonical_origin(&full_url).map_err(|_| Errno::EACCES)?
+                != canonical_origin(&self.base_url).map_err(|_| Errno::EACCES)?
+            {
+                return Err(Errno::EACCES);
+            }
             let resp = self
                 .http
                 .request(&method_s, &full_url, &hdrs, &body_v)
@@ -567,6 +617,11 @@ impl RemoteVolumeTransport for NativeVolumeTransport {
         hdrs.push(("X-OS-Instance".into(), self.instance_id.clone()));
         let body_v = body.to_vec();
         Box::pin(async move {
+            if canonical_origin(&full_url).map_err(|_| Errno::EACCES)?
+                != canonical_origin(&self.base_url).map_err(|_| Errno::EACCES)?
+            {
+                return Err(Errno::EACCES);
+            }
             let resp = self
                 .http
                 .request(&method_s, &full_url, &hdrs, &body_v)
@@ -581,5 +636,153 @@ impl RemoteVolumeTransport for NativeVolumeTransport {
                 content_length,
             })
         })
+    }
+}
+
+pub(crate) fn credential_time() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(u64::MAX, |time| time.as_secs())
+}
+
+fn attempt_expiry(started: u64, now: u64, ttl: u64, issued_expires: u64) -> Option<u64> {
+    let expires = issued_expires.min(started.saturating_add(ttl.min(3600)));
+    (ttl > 0 && now >= started && now < expires).then_some(expires)
+}
+
+fn attempt_scope(
+    parent: &RemoteScope,
+    workload_id: &str,
+    spec: &os_task_sdk::TaskSpec,
+    output: bool,
+) -> Result<RemoteScope, String> {
+    use crate::sandbox::{SandboxRef, parse_sandbox_ref};
+    use std::collections::BTreeSet;
+    if workload_id != spec.workload_id || !abi::auth_v2::valid_cluster_record_id(workload_id) {
+        return Err("invalid attempt workload identity".into());
+    }
+    let mut volumes = BTreeSet::new();
+    let mut repos = BTreeSet::new();
+    if output {
+        if !os_oci::valid_repo_name(&spec.output_repo) {
+            return Err("invalid output repository".into());
+        }
+        repos.insert(spec.output_repo.clone());
+    } else {
+        for reference in std::iter::once(&spec.image_ref)
+            .chain(spec.input_snapshot_ref.iter())
+            .chain(spec.extra_inputs.values())
+        {
+            match parse_sandbox_ref(reference).map_err(|_| "invalid workload storage reference")? {
+                SandboxRef::Oci { repo, .. } => {
+                    repos.insert(repo);
+                }
+                SandboxRef::RemoteSnapshot { volume, .. } => {
+                    volumes.insert(volume);
+                }
+                SandboxRef::LocalSnapshot { .. } => {}
+            }
+        }
+    }
+    if !volumes.iter().all(|v| parent.allows_volume(v, false))
+        || !repos.iter().all(|r| {
+            os_oci::valid_repo_name(r)
+                && parent.allows_registry(r, false)
+                && (!output || parent.allows_registry(r, true))
+        })
+    {
+        return Err("workload storage exceeds enrollment scope".into());
+    }
+    Ok(RemoteScope {
+        volumes: !volumes.is_empty(),
+        volume_ids: volumes.into_iter().collect(),
+        volumes_ro: true,
+        registry_pull: !repos.is_empty(),
+        registry_push: output,
+        registry_repos: repos.into_iter().collect(),
+        org_id: parent.org_id.clone(),
+        namespace_id: parent.namespace_id.clone(),
+        sysroot_id: parent.sysroot_id.clone(),
+        sysroot_ro: parent.sysroot_ro,
+        policy_epoch: parent.policy_epoch,
+        ..RemoteScope::default()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attempt_expiry_is_bounded_by_workload_and_issuer() {
+        assert_eq!(attempt_expiry(10, 11, 20, 9999), Some(30));
+        assert_eq!(attempt_expiry(10, 11, 20, 15), Some(15));
+        assert_eq!(attempt_expiry(10, 11, 9000, 9999), Some(3610));
+        assert_eq!(attempt_expiry(10, 30, 20, 9999), None);
+        assert_eq!(attempt_expiry(10, 11, 0, 9999), None);
+    }
+
+    #[test]
+    fn attempt_scope_separates_input_reads_and_output_repo_writes() {
+        let mut parent = RemoteScope::full();
+        parent.volume_ids = vec!["input".into(), "unrelated".into()];
+        parent.registry_repos = vec!["team/*".into()];
+        let mut spec: os_task_sdk::TaskSpec = serde_json::from_value(serde_json::json!({
+            "workload_id":"task", "image_ref":"oci:team/image:v1", "entrypoint":"/app",
+            "input_snapshot_ref":"remote:snapshot:input@v1", "output_repo":"team/out"
+        }))
+        .unwrap();
+        let read = attempt_scope(&parent, "task", &spec, false).unwrap();
+        assert_eq!(read.volume_ids, ["input"]);
+        assert!(read.volumes_ro && read.registry_pull && !read.registry_push);
+        assert_eq!(read.registry_repos, ["team/image"]);
+        let output = attempt_scope(&parent, "task", &spec, true).unwrap();
+        assert!(output.registry_push && !output.volumes);
+        assert_eq!(output.registry_repos, ["team/out"]);
+        assert!(attempt_scope(&parent, "different", &spec, false).is_err());
+        spec.input_snapshot_ref = None;
+        let empty = attempt_scope(&parent, "task", &spec, false).unwrap();
+        assert!(!empty.volumes);
+        assert!(empty.volume_ids.is_empty());
+        spec.extra_inputs
+            .insert("other".into(), "remote:snapshot:outside@v1".into());
+        assert!(attempt_scope(&parent, "task", &spec, false).is_err());
+    }
+
+    #[test]
+    fn legacy_enrollment_binds_origin_before_overrides() {
+        let dir = std::env::temp_dir().join(crate::dev_backend::new_uuid_v4());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("enrollment.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "base_url":"http://Example.ORG:80", "cluster":"c", "node_id":"n", "tenant":"t",
+                "enrollment_id":"e", "ns":"ns", "instance_id":"i", "host_proof":"p",
+                "token":"secret", "scope":{}, "lease_seconds":30, "expires":100
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut en = NodeEnrollment::load(&path).unwrap();
+        en.set_endpoint("http://example.org/path").unwrap();
+        for url in [
+            "http://other.org",
+            "http://example.org:81",
+            "https://example.org",
+            "http://example.org@other.org",
+            "ws://example.org",
+        ] {
+            assert!(en.set_endpoint(url).is_err());
+        }
+        en.save_0600(&path).unwrap();
+        let mut tampered = NodeEnrollment::load(&path).unwrap();
+        tampered.base_url = "http://different".into();
+        assert!(HttpClusterClient::from_enrollment(&tampered).is_err());
+        assert!(
+            canonical_origin("http://[::1]").unwrap()
+                == canonical_origin("http://[0:0:0:0:0:0:0:1]:80").unwrap()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
