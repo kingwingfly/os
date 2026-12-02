@@ -64,6 +64,8 @@ enum PlacementMeta {
         instance_id: String,
         cgroup: String,
         scope: RemoteScope,
+        #[serde(default)]
+        hard_expires: Option<u64>,
     },
     Node {
         instance_id: String,
@@ -72,6 +74,8 @@ enum PlacementMeta {
         cluster: String,
         cgroup: String,
         scope: RemoteScope,
+        #[serde(default)]
+        hard_expires: Option<u64>,
     },
     ServiceAccount {
         instance_id: String,
@@ -100,6 +104,7 @@ impl Credential {
             PlacementMeta::Browser {
                 instance_id,
                 cgroup,
+                hard_expires,
                 ..
             } => {
                 (self.ns.starts_with("session.")
@@ -107,6 +112,7 @@ impl Credential {
                     || self.ns == ANONYMOUS)
                     && valid_id(instance_id)
                     && cgroup.starts_with('/')
+                    && hard_expires.is_none_or(|h| h > 0)
             }
             PlacementMeta::Node {
                 instance_id,
@@ -115,6 +121,7 @@ impl Credential {
                 cluster,
                 cgroup,
                 scope,
+                hard_expires,
             } => {
                 self.ns.strip_prefix("node.") == Some(enrollment_id)
                     && valid_id(instance_id)
@@ -123,6 +130,7 @@ impl Credential {
                     && os_cluster_state::valid_cluster_name(cluster)
                     && scope.cluster_node_id.as_deref() == Some(node_id)
                     && cgroup.starts_with('/')
+                    && hard_expires.is_none_or(|h| h > 0)
             }
             PlacementMeta::ServiceAccount {
                 instance_id,
@@ -324,15 +332,28 @@ impl Credential {
         }
     }
 
+    pub fn hard_expires(&self) -> Option<u64> {
+        match self.placement_meta()? {
+            PlacementMeta::Browser { hard_expires, .. }
+            | PlacementMeta::Node { hard_expires, .. } => hard_expires,
+            _ => None,
+        }
+    }
+
     /// Absolute hard expiration ceiling for this credential lineage (`started + 24h` for browser
-    /// sessions, or `started + 30d` for enrolled worker nodes).
+    /// sessions, or `started + 30d` for enrolled worker nodes), further bounded by any per-token
+    /// `hard_expires` ceiling requested at derivation (`BOOT-R2-P1-16`).
     pub fn max_expires(&self) -> Option<u64> {
         let cap = if self.is_node() {
             MAX_NODE_CREDENTIAL_LIFETIME
         } else {
             MAX_CREDENTIAL_LIFETIME
         };
-        (self.started > 0).then(|| self.started.saturating_add(cap))
+        let lineage_cap = (self.started > 0).then(|| self.started.saturating_add(cap));
+        match (lineage_cap, self.hard_expires()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     pub fn identity(&self) -> Identity {
@@ -1626,146 +1647,17 @@ pub async fn internal(
             })?
         }
         "/internal/service-auth/derive" => {
-            #[derive(Deserialize)]
-            struct DeriveAsked {
-                ns: String,
-                instance_id: String,
-                parent_hash: String,
-                new_hash: String,
-                #[serde(default)]
-                scope: RemoteScope,
-                #[serde(default = "default_true")]
-                cloud_access: bool,
-                #[serde(default)]
-                umask: Option<u16>,
-                #[serde(default)]
-                cgroup: Option<String>,
-                #[serde(default)]
-                revoke_parent: bool,
-            }
             let Ok(asked) = req.json::<DeriveAsked>().await else {
                 return Ok(Some(Reply::error("Invalid derive request", 400)));
             };
             let now = auth::now();
-            transact(state, move |db| {
-                let Some(parent) = db.credential_of(&asked.parent_hash, &asked.ns) else {
-                    return (
-                        crate::api::errno_reply(&Error::because(
-                            Errno::EACCES,
-                            "parent service credential expired or revoked",
-                        )),
-                        false,
-                    );
-                };
-                if parent.instance_id().as_deref() != Some(asked.instance_id.as_str()) {
-                    return (
-                        crate::api::errno_reply(&Error::because(
-                            Errno::EACCES,
-                            "parent credential belongs to another instance",
-                        )),
-                        false,
-                    );
-                }
-                let origin_started = if parent.started > 0 {
-                    parent.started
-                } else {
-                    now
-                };
-                let lifetime_cap = if parent.is_node() {
-                    MAX_NODE_CREDENTIAL_LIFETIME
-                } else {
-                    MAX_CREDENTIAL_LIFETIME
-                };
-                let max_exp = origin_started.saturating_add(lifetime_cap);
-                if now >= max_exp {
-                    db.revoke(&asked.ns, &asked.parent_hash);
-                    return (
-                        crate::api::errno_reply(&Error::because(
-                            Errno::EACCES,
-                            "service credential exceeded maximum lifetime",
-                        )),
-                        true,
-                    );
-                }
-                let Some(parent_scope) = parent.scope() else {
-                    return (crate::api::errno_reply(&Errno::EACCES.into()), false);
-                };
-                if !crate::iam::check_scope_policy_epoch(db, &parent_scope) {
-                    db.revoke(&asked.ns, &asked.parent_hash);
-                    return (
-                        crate::api::errno_reply(&Error::because(
-                            Errno::EACCES,
-                            "parent service credential policy epoch is stale",
-                        )),
-                        true,
-                    );
-                }
-                let mut new_scope = parent_scope.attenuate(&asked.scope);
-                if let Err(e) = crate::iam::stamp_epoch(db, &mut new_scope) {
-                    return (crate::api::errno_reply(&e.into()), false);
-                }
-                let new_cloud =
-                    (parent.cloud_access != 0) && asked.cloud_access && new_scope.cloud_fs;
-                let umask = asked.umask.unwrap_or(parent.umask) & 0o777;
-                let expires = now.saturating_add(abi::PROCESS_TOKEN_TTL).min(max_exp);
-                let lineage = parent.owner();
-                let placement = if parent.is_node() {
-                    json!({
-                        "kind": "node",
-                        "instance_id": asked.instance_id,
-                        "node_id": parent.node_id(),
-                        "cluster": parent.cluster(),
-                        "enrollment_id": parent.enrollment_id(),
-                        "cgroup": asked.cgroup.unwrap_or_else(|| "/services/kubelet".into()),
-                        "scope": new_scope,
-                    })
-                } else {
-                    json!({
-                        "kind": "browser",
-                        "instance_id": asked.instance_id,
-                        "cgroup": asked.cgroup.unwrap_or_else(|| "/user".into()),
-                        "scope": new_scope,
-                    })
-                };
-                db.run(
-                    "INSERT OR REPLACE INTO credentials(token, ns, pid, uid, gid, groups, umask, started, owner, expires, placement, generation, cloud_access) VALUES(?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    vec![
-                        text(&asked.new_hash),
-                        text(&asked.ns),
-                        int(parent.uid),
-                        int(parent.gid),
-                        text(&parent.groups),
-                        int(umask),
-                        int(origin_started),
-                        text(&lineage),
-                        int(expires),
-                        text(&placement.to_string()),
-                        parent.generation.as_deref().into(),
-                        int(u8::from(new_cloud)),
-                    ],
-                );
-                db.set_expiry("credential", &asked.new_hash, expires);
-                if new_cloud {
-                    db.inherit_cloud_opens(&asked.ns, &asked.parent_hash, &asked.new_hash);
-                }
-                if asked.revoke_parent {
-                    db.revoke(&asked.ns, &asked.parent_hash);
-                }
-                let groups_vec: Vec<u32> = parent.identity().groups.into_iter().collect();
-                (
-                    Reply::ok(json!({
-                        "uid": parent.uid,
-                        "gid": parent.gid,
-                        "groups": groups_vec,
-                        "umask": umask,
-                        "cloud_access": new_cloud,
-                        "scope": new_scope,
-                        "expires": expires,
-                        "lineage": lineage,
-                    })),
-                    true,
-                )
-            })?
+            if asked.requested_expires.is_some_and(|exp| exp <= now) {
+                return Ok(Some(crate::api::errno_reply(&Error::because(
+                    Errno::EINVAL,
+                    "requested_expires must be in the future",
+                ))));
+            }
+            transact(state, move |db| derive_service_cred_in_db(db, asked, now))?
         }
         "/internal/service-auth/renew" => {
             #[derive(Deserialize)]
@@ -2247,6 +2139,230 @@ pub async fn internal(
     }))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeriveAsked {
+    ns: String,
+    instance_id: String,
+    parent_hash: String,
+    new_hash: String,
+    #[serde(default)]
+    scope: RemoteScope,
+    #[serde(default = "default_true")]
+    cloud_access: bool,
+    #[serde(default)]
+    umask: Option<u16>,
+    #[serde(default)]
+    cgroup: Option<String>,
+    #[serde(default)]
+    revoke_parent: bool,
+    #[serde(default)]
+    requested_expires: Option<u64>,
+}
+
+/// Strictly clamp a derived credential's expiry to
+/// `min(parent_expires, lineage_max_expires, now + max_ttl, requested_expires)`,
+/// rejecting `requested_expires <= now` with `Errno::EINVAL` (HTTP 400).
+pub(crate) fn clamp_derived_expires(
+    now: u64,
+    parent_expires: u64,
+    lineage_max_expires: u64,
+    max_ttl: u64,
+    requested_expires: Option<u64>,
+) -> std::result::Result<u64, Error> {
+    if let Some(req_exp) = requested_expires
+        && req_exp <= now
+    {
+        return Err(Error::because(
+            Errno::EINVAL,
+            "requested_expires must be in the future",
+        ));
+    }
+    let mut expires = parent_expires
+        .min(lineage_max_expires)
+        .min(now.saturating_add(max_ttl));
+    if let Some(req_exp) = requested_expires {
+        expires = expires.min(req_exp);
+    }
+    if expires <= now {
+        return Err(Error::because(
+            Errno::EACCES,
+            "parent service credential expired",
+        ));
+    }
+    Ok(expires)
+}
+
+fn derive_service_cred_in_db(db: &mut Db, asked: DeriveAsked, now: u64) -> (Reply, bool) {
+    if asked.requested_expires.is_some_and(|exp| exp <= now) {
+        return (
+            crate::api::errno_reply(&Error::because(
+                Errno::EINVAL,
+                "requested_expires must be in the future",
+            )),
+            false,
+        );
+    }
+    let Some(parent) = db.credential_of(&asked.parent_hash, &asked.ns) else {
+        return (
+            crate::api::errno_reply(&Error::because(
+                Errno::EACCES,
+                "parent service credential expired or revoked",
+            )),
+            false,
+        );
+    };
+    if parent.instance_id().as_deref() != Some(asked.instance_id.as_str()) {
+        return (
+            crate::api::errno_reply(&Error::because(
+                Errno::EACCES,
+                "parent credential belongs to another instance",
+            )),
+            false,
+        );
+    }
+    #[derive(Deserialize)]
+    struct Deadline {
+        expires: u64,
+    }
+    let Some(parent_expires) = db
+        .rows::<Deadline>(
+            "SELECT expires FROM credentials WHERE token = ? AND ns = ?",
+            vec![text(&parent.token), text(&parent.ns)],
+        )
+        .pop()
+        .map(|d| d.expires)
+    else {
+        return (
+            crate::api::errno_reply(&Error::because(
+                Errno::EACCES,
+                "parent service credential expired or revoked",
+            )),
+            false,
+        );
+    };
+    let origin_started = if parent.started > 0 {
+        parent.started
+    } else {
+        now
+    };
+    let lifetime_cap = if parent.is_node() {
+        MAX_NODE_CREDENTIAL_LIFETIME
+    } else {
+        MAX_CREDENTIAL_LIFETIME
+    };
+    let lineage_cap = origin_started.saturating_add(lifetime_cap);
+    let max_exp = parent
+        .hard_expires()
+        .map_or(lineage_cap, |hard| lineage_cap.min(hard));
+    if now >= max_exp {
+        db.revoke(&asked.ns, &asked.parent_hash);
+        return (
+            crate::api::errno_reply(&Error::because(
+                Errno::EACCES,
+                "service credential exceeded maximum lifetime",
+            )),
+            true,
+        );
+    }
+    let Some(parent_scope) = parent.scope() else {
+        return (crate::api::errno_reply(&Errno::EACCES.into()), false);
+    };
+    if !crate::iam::check_scope_policy_epoch(db, &parent_scope) {
+        db.revoke(&asked.ns, &asked.parent_hash);
+        return (
+            crate::api::errno_reply(&Error::because(
+                Errno::EACCES,
+                "parent service credential policy epoch is stale",
+            )),
+            true,
+        );
+    }
+    let mut new_scope = parent_scope.attenuate(&asked.scope);
+    if let Err(e) = crate::iam::stamp_epoch(db, &mut new_scope) {
+        return (crate::api::errno_reply(&e.into()), false);
+    }
+    let new_cloud = (parent.cloud_access != 0) && asked.cloud_access && new_scope.cloud_fs;
+    let umask = asked.umask.unwrap_or(parent.umask) & 0o777;
+    let expires = match clamp_derived_expires(
+        now,
+        parent_expires,
+        max_exp,
+        abi::PROCESS_TOKEN_TTL,
+        asked.requested_expires,
+    ) {
+        Ok(exp) => exp,
+        Err(e) => return (crate::api::errno_reply(&e), false),
+    };
+    let hard_expires = if asked.requested_expires.is_some() || parent.hard_expires().is_some() {
+        Some(expires)
+    } else {
+        None
+    };
+    let lineage = parent.owner();
+    let mut placement = if parent.is_node() {
+        json!({
+            "kind": "node",
+            "instance_id": asked.instance_id,
+            "node_id": parent.node_id(),
+            "cluster": parent.cluster(),
+            "enrollment_id": parent.enrollment_id(),
+            "cgroup": asked.cgroup.unwrap_or_else(|| "/services/kubelet".into()),
+            "scope": new_scope,
+        })
+    } else {
+        json!({
+            "kind": "browser",
+            "instance_id": asked.instance_id,
+            "cgroup": asked.cgroup.unwrap_or_else(|| "/user".into()),
+            "scope": new_scope,
+        })
+    };
+    if let Some(hard) = hard_expires
+        && let Some(obj) = placement.as_object_mut()
+    {
+        obj.insert("hard_expires".into(), json!(hard));
+    }
+    db.run(
+        "INSERT OR REPLACE INTO credentials(token, ns, pid, uid, gid, groups, umask, started, owner, expires, placement, generation, cloud_access) VALUES(?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        vec![
+            text(&asked.new_hash),
+            text(&asked.ns),
+            int(parent.uid),
+            int(parent.gid),
+            text(&parent.groups),
+            int(umask),
+            int(origin_started),
+            text(&lineage),
+            int(expires),
+            text(&placement.to_string()),
+            parent.generation.as_deref().into(),
+            int(u8::from(new_cloud)),
+        ],
+    );
+    db.set_expiry("credential", &asked.new_hash, expires);
+    if new_cloud {
+        db.inherit_cloud_opens(&asked.ns, &asked.parent_hash, &asked.new_hash);
+    }
+    if asked.revoke_parent {
+        db.revoke(&asked.ns, &asked.parent_hash);
+    }
+    let groups_vec: Vec<u32> = parent.identity().groups.into_iter().collect();
+    (
+        Reply::ok(json!({
+            "uid": parent.uid,
+            "gid": parent.gid,
+            "groups": groups_vec,
+            "umask": umask,
+            "cloud_access": new_cloud,
+            "scope": new_scope,
+            "expires": expires,
+            "lineage": lineage,
+        })),
+        true,
+    )
+}
+
 fn self_db_ref(db: &mut Db) -> &mut Db {
     db
 }
@@ -2334,6 +2450,68 @@ mod tests {
             Errno::EACCES
         );
     }
+
+    #[test]
+    fn clamp_derived_expires_strictly_bounds_and_rejects_non_future() {
+        let now = 1_700_000_000;
+        let max_ttl = abi::PROCESS_TOKEN_TTL; // 3600
+
+        // Rejects requested_expires <= now with EINVAL (HTTP 400).
+        for bad in [0, now - 1, now] {
+            let err = clamp_derived_expires(now, now + 600, now + 86_400, max_ttl, Some(bad))
+                .unwrap_err();
+            assert_eq!(err.errno, Errno::EINVAL);
+        }
+
+        // Shorter requested_expires is honored strictly.
+        assert_eq!(
+            clamp_derived_expires(now, now + 600, now + 86_400, max_ttl, Some(now + 120)).unwrap(),
+            now + 120
+        );
+
+        // Longer requested_expires is clamped to parent_expires.
+        assert_eq!(
+            clamp_derived_expires(now, now + 600, now + 86_400, max_ttl, Some(now + 1800)).unwrap(),
+            now + 600
+        );
+
+        // Even when parent_expires is far in the future, clamps to now + max_ttl.
+        assert_eq!(
+            clamp_derived_expires(
+                now,
+                now + max_ttl * 4,
+                now + 86_400,
+                max_ttl,
+                Some(now + max_ttl * 2)
+            )
+            .unwrap(),
+            now + max_ttl
+        );
+
+        // Lineage max_expires ceiling is also respected.
+        assert_eq!(
+            clamp_derived_expires(now, now + 600, now + 300, max_ttl, Some(now + 500)).unwrap(),
+            now + 300
+        );
+
+        // None requested_expires clamps to min(parent_expires, now + max_ttl, lineage_max_expires).
+        assert_eq!(
+            clamp_derived_expires(now, now + 450, now + 86_400, max_ttl, None).unwrap(),
+            now + 450
+        );
+        assert_eq!(
+            clamp_derived_expires(now, now + max_ttl * 2, now + 86_400, max_ttl, None).unwrap(),
+            now + max_ttl
+        );
+
+        // Already-expired parent fails closed with EACCES.
+        assert_eq!(
+            clamp_derived_expires(now, now, now + 86_400, max_ttl, None)
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -2382,5 +2560,148 @@ mod persisted_tests {
         assert!(valid_gateway_namespace("sa.default"));
         assert!(!valid_gateway_namespace("sa."));
         assert!(!valid_gateway_namespace("guest.alice"));
+    }
+
+    #[test]
+    fn derive_service_cred_enforces_requested_expires_in_sqlite_authority() {
+        let mut db = Db::test_authority();
+        crate::test_sql::user(&mut db, 7, "operator");
+        crate::test_sql::enrolled_node(&mut db, 7);
+        let now = auth::now();
+        let parent_hash = auth::token_hash("node-token");
+        let parent_exp = now + 600;
+        db.run(
+            "UPDATE credentials SET expires = ? WHERE token = ? AND ns = 'node.enrolled'",
+            vec![int(parent_exp), text(&parent_hash)],
+        );
+
+        let storage_scope = RemoteScope {
+            registry_pull: true,
+            registry_repos: vec!["tasks/img".into()],
+            ..Default::default()
+        };
+
+        // 1. requested_expires <= now is rejected with HTTP 400 (EINVAL) and writes no row.
+        for bad_exp in [0, now - 5, now] {
+            let (reply, commit) = derive_service_cred_in_db(
+                &mut db,
+                DeriveAsked {
+                    ns: "node.enrolled".into(),
+                    instance_id: "inst".into(),
+                    parent_hash: parent_hash.clone(),
+                    new_hash: auth::token_hash("bad-child"),
+                    scope: storage_scope.clone(),
+                    cloud_access: false,
+                    umask: None,
+                    cgroup: Some("/services/kubelet/wl-1/attempt-1".into()),
+                    revoke_parent: false,
+                    requested_expires: Some(bad_exp),
+                },
+                now,
+            );
+            assert_eq!(reply.status, 400);
+            assert!(!commit);
+            assert!(
+                db.credential_of(&auth::token_hash("bad-child"), "node.enrolled")
+                    .is_none()
+            );
+        }
+
+        // 2. Tighter requested_expires (now + 90) is enforced in both reply and SQLite + hard_expires.
+        let short_hash = auth::token_hash("short-attempt");
+        let (reply, commit) = derive_service_cred_in_db(
+            &mut db,
+            DeriveAsked {
+                ns: "node.enrolled".into(),
+                instance_id: "inst".into(),
+                parent_hash: parent_hash.clone(),
+                new_hash: short_hash.clone(),
+                scope: storage_scope.clone(),
+                cloud_access: false,
+                umask: None,
+                cgroup: Some("/services/kubelet/wl-1/attempt-1".into()),
+                revoke_parent: false,
+                requested_expires: Some(now + 90),
+            },
+            now,
+        );
+        assert_eq!(reply.status, 200);
+        assert!(commit);
+        assert_eq!(reply.body["expires"].as_u64(), Some(now + 90));
+        let short_cred = db.credential_of(&short_hash, "node.enrolled").unwrap();
+        assert_eq!(short_cred.hard_expires(), Some(now + 90));
+        assert_eq!(short_cred.max_expires(), Some(now + 90));
+
+        // 3. Re-deriving a grandchild from the short-lived attempt token CANNOT extend past now + 90!
+        let grandchild_hash = auth::token_hash("grandchild");
+        let (gc_reply, gc_commit) = derive_service_cred_in_db(
+            &mut db,
+            DeriveAsked {
+                ns: "node.enrolled".into(),
+                instance_id: "inst".into(),
+                parent_hash: short_hash.clone(),
+                new_hash: grandchild_hash.clone(),
+                scope: storage_scope.clone(),
+                cloud_access: false,
+                umask: None,
+                cgroup: None,
+                revoke_parent: false,
+                requested_expires: Some(now + 500),
+            },
+            now,
+        );
+        assert_eq!(gc_reply.status, 200);
+        assert!(gc_commit);
+        assert_eq!(gc_reply.body["expires"].as_u64(), Some(now + 90));
+        let gc_cred = db.credential_of(&grandchild_hash, "node.enrolled").unwrap();
+        assert_eq!(gc_cred.hard_expires(), Some(now + 90));
+
+        // 4. requested_expires larger than parent_expires clamps strictly to parent_expires (now + 600).
+        let clamped_parent_hash = auth::token_hash("clamped-parent");
+        let (cp_reply, _) = derive_service_cred_in_db(
+            &mut db,
+            DeriveAsked {
+                ns: "node.enrolled".into(),
+                instance_id: "inst".into(),
+                parent_hash: parent_hash.clone(),
+                new_hash: clamped_parent_hash,
+                scope: storage_scope.clone(),
+                cloud_access: false,
+                umask: None,
+                cgroup: None,
+                revoke_parent: false,
+                requested_expires: Some(now + 2400),
+            },
+            now,
+        );
+        assert_eq!(cp_reply.status, 200);
+        assert_eq!(cp_reply.body["expires"].as_u64(), Some(parent_exp));
+
+        // 5. Even if parent_expires > now + PROCESS_TOKEN_TTL, clamps strictly to now + PROCESS_TOKEN_TTL.
+        db.run(
+            "UPDATE credentials SET expires = ? WHERE token = ? AND ns = 'node.enrolled'",
+            vec![int(now + abi::PROCESS_TOKEN_TTL * 3), text(&parent_hash)],
+        );
+        let (ttl_reply, _) = derive_service_cred_in_db(
+            &mut db,
+            DeriveAsked {
+                ns: "node.enrolled".into(),
+                instance_id: "inst".into(),
+                parent_hash,
+                new_hash: auth::token_hash("clamped-ttl"),
+                scope: storage_scope,
+                cloud_access: false,
+                umask: None,
+                cgroup: None,
+                revoke_parent: false,
+                requested_expires: Some(now + abi::PROCESS_TOKEN_TTL * 2),
+            },
+            now,
+        );
+        assert_eq!(ttl_reply.status, 200);
+        assert_eq!(
+            ttl_reply.body["expires"].as_u64(),
+            Some(now + abi::PROCESS_TOKEN_TTL)
+        );
     }
 }

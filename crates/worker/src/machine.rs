@@ -720,6 +720,12 @@ impl Machine {
                 {
                     return auth_error_response(&Errno::EINVAL.into());
                 }
+                if derive.requested_expires.is_some_and(|exp| exp <= now) {
+                    return auth_error_response(&Error::because(
+                        Errno::EINVAL,
+                        "requested_expires must be in the future",
+                    ));
+                }
                 let ns_v = ns.clone();
                 let inst_v = derive.instance_id.clone();
                 let proof_v = derive.host_proof.clone();
@@ -768,6 +774,7 @@ impl Machine {
                     "umask": derive.umask.map(|m| m & 0o777),
                     "cgroup": cgroup,
                     "revoke_parent": derive.revoke_parent,
+                    "requested_expires": derive.requested_expires,
                 });
                 let derived = match self
                     .call_authority(
@@ -792,9 +799,9 @@ impl Machine {
                 let auth_scope: auth_v2::RemoteScope = auth_scope;
                 let auth_cloud =
                     derived["cloud_access"].as_bool().unwrap_or(false) && auth_scope.cloud_fs;
-                let expires = derived["expires"]
-                    .as_u64()
-                    .unwrap_or_else(|| now.saturating_add(abi::PROCESS_TOKEN_TTL));
+                let Some(expires) = derived["expires"].as_u64() else {
+                    return auth_error_response(&Errno::EIO.into());
+                };
                 let lineage = derived["lineage"]
                     .as_str()
                     .map(str::to_string)

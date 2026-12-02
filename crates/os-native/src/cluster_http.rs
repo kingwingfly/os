@@ -238,7 +238,9 @@ impl NativeServiceAuthClient {
     }
 
     /// Derive a strictly attenuated per-attempt storage credential (OCI pull/push + RO remote volume
-    /// ONLY; ALL cluster permissions and cloud_fs stripped!).
+    /// ONLY; ALL cluster permissions and cloud_fs stripped!) with a server-enforced attempt deadline
+    /// (`BOOT-R2-P1-16`).
+    #[allow(clippy::too_many_arguments)]
     pub async fn derive_attempt_storage_cred(
         &self,
         enroll: &NodeEnrollment,
@@ -247,6 +249,7 @@ impl NativeServiceAuthClient {
         spec: &os_task_sdk::TaskSpec,
         output: bool,
         ttl_secs: u64,
+        requested_expires: Option<u64>,
     ) -> Result<DerivedAttemptCred, String> {
         enroll.validate_endpoint(&self.base_url)?;
         let scope = attempt_scope(&enroll.scope, workload_id, spec, output)?;
@@ -255,6 +258,12 @@ impl NativeServiceAuthClient {
         }
         let started = credential_time();
         let started_mono = Instant::now();
+        let max_requested = started.saturating_add(ttl_secs.min(3600));
+        let effective_requested_expires = requested_expires
+            .map_or(max_requested, |req_exp| req_exp.min(max_requested));
+        if effective_requested_expires <= started {
+            return Err("attempt deadline already expired".into());
+        }
         let req = AuthRequest::DeriveServiceCred(DeriveServiceCred {
             instance_id: enroll.instance_id.clone(),
             host_proof: enroll.host_proof.clone(),
@@ -268,6 +277,7 @@ impl NativeServiceAuthClient {
             revoke_parent: false,
             rbps: None,
             wbps: None,
+            requested_expires: Some(effective_requested_expires),
         });
         let hdrs = vec![("X-OS-Node-Enrollment".into(), enroll.enrollment_id.clone())];
         match self.post_auth(&req, &hdrs).await? {
@@ -277,9 +287,11 @@ impl NativeServiceAuthClient {
                 }
                 let server_expires = issued.expires;
                 let now = credential_time();
-                let expires = attempt_expiry(started, now, ttl_secs, server_expires);
+                let expires = attempt_expiry(started, now, ttl_secs, server_expires)
+                    .filter(|&e| e <= effective_requested_expires);
                 if issued.instance_id != enroll.instance_id
                     || issued.cloud_access
+                    || server_expires > effective_requested_expires
                     || expires.is_none()
                     || issued.scope != enroll.scope.attenuate_without_net(&scope)
                 {
@@ -991,5 +1003,144 @@ mod tests {
             vol.fetch("GET", "/api/volumes/v1", &[], &[]).await,
             Err(Errno::ECANCELED)
         ));
+    }
+
+    #[tokio::test]
+    async fn derive_attempt_storage_cred_requests_and_verifies_server_enforced_expiry() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::<AuthRequest>::new()));
+        let recorded_srv = Arc::clone(&recorded);
+        let exceed_flag = Arc::new(AtomicBool::new(false));
+        let exceed_srv = Arc::clone(&exceed_flag);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 16_384];
+                let mut total = 0usize;
+                loop {
+                    let n = sock.read(&mut buf[total..]).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                    if let Some(hdr_end) = buf[..total].windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr_str = std::str::from_utf8(&buf[..hdr_end]).unwrap_or("");
+                        let cl = hdr_str
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if total >= hdr_end + 4 + cl {
+                            let body = &buf[hdr_end + 4..hdr_end + 4 + cl];
+                            let req: AuthRequest = serde_json::from_slice(body).unwrap();
+                            recorded_srv.lock().unwrap().push(req.clone());
+                            let resp_json = match req {
+                                AuthRequest::DeriveServiceCred(d) => {
+                                    let req_exp = d.requested_expires.expect("requested_expires");
+                                    let issued_exp = if exceed_srv.load(Ordering::SeqCst) {
+                                        req_exp + 100
+                                    } else {
+                                        req_exp
+                                    };
+                                    serde_json::to_vec(&AuthResponse::Cred(ServiceCredIssued {
+                                        version: abi::auth_v2::VERSION,
+                                        token: "derived-attempt-tok".into(),
+                                        uid: 1000,
+                                        gid: 1000,
+                                        groups: vec![1000],
+                                        umask: 0o022,
+                                        cloud_access: false,
+                                        scope: RemoteScope::node_ceiling("node-1")
+                                            .attenuate_without_net(&d.scope),
+                                        expires: issued_exp,
+                                        instance_id: d.instance_id,
+                                        lineage: "node:e:n".into(),
+                                    }))
+                                    .unwrap()
+                                }
+                                AuthRequest::RevokeTokens(r) => {
+                                    serde_json::to_vec(&AuthResponse::Revoked {
+                                        count: r.tokens.len(),
+                                    })
+                                    .unwrap()
+                                }
+                                other => panic!("unexpected auth request: {other:?}"),
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                resp_json.len()
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            let _ = sock.write_all(&resp_json).await;
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let enroll = NodeEnrollment {
+            base_url: base_url.clone(),
+            enrolled_origin: base_url.clone(),
+            cluster: "default".into(),
+            node_id: "node-1".into(),
+            tenant: "u1000".into(),
+            enrollment_id: "enr-1".into(),
+            ns: "node.enr-1".into(),
+            instance_id: "inst-1".into(),
+            host_proof: "proof-1".into(),
+            token: "parent-node-tok".into(),
+            scope: RemoteScope::node_ceiling("node-1"),
+            lease_seconds: 90,
+            expires: credential_time() + 3600,
+        };
+        let spec: os_task_sdk::TaskSpec = serde_json::from_value(serde_json::json!({
+            "workload_id": "wl-ttl",
+            "image_ref": "oci:team/app:v1",
+            "entrypoint": "/app",
+            "output_repo": "team/out"
+        }))
+        .unwrap();
+        let client = NativeServiceAuthClient::new(&base_url);
+        let target_exp = credential_time() + 180;
+
+        // 1. Server honors requested_expires -> derivation succeeds with exact server_expires.
+        let ok = client
+            .derive_attempt_storage_cred(&enroll, "wl-ttl", 1, &spec, false, 180, Some(target_exp))
+            .await
+            .unwrap();
+        assert_eq!(ok.server_expires, target_exp);
+        assert_eq!(ok.cred.expires, target_exp);
+
+        // 2. Server ignores requested_expires and returns longer expiry -> fails closed & revokes!
+        exceed_flag.store(true, Ordering::SeqCst);
+        let err = client
+            .derive_attempt_storage_cred(&enroll, "wl-ttl", 2, &spec, false, 180, Some(target_exp))
+            .await
+            .unwrap_err();
+        assert!(err.contains("expiry"), "unexpected error: {err}");
+
+        srv.await.unwrap();
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        match &reqs[0] {
+            AuthRequest::DeriveServiceCred(d) => {
+                assert_eq!(d.requested_expires, Some(target_exp));
+            }
+            other => panic!("expected DeriveServiceCred, got {other:?}"),
+        }
+        assert!(matches!(reqs[2], AuthRequest::RevokeTokens(_)));
     }
 }

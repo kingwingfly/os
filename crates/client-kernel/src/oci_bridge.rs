@@ -102,6 +102,7 @@ impl BrowserOciTransport {
             revoke_parent: false,
             rbps: None,
             wbps: None,
+            requested_expires: None,
         });
         let Response::Cred(issued) = crate::service_auth_request(&request)
             .await

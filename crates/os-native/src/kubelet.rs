@@ -354,6 +354,8 @@ impl SandboxRunner for NativeSandboxRunner {
                 });
             }
             let ttl = req.spec.timeout_secs.saturating_add(120).clamp(60, 3600);
+            let attempt_requested_expires =
+                crate::cluster_http::credential_time().saturating_add(ttl);
             let derive = |output| {
                 self.auth_client.derive_attempt_storage_cred(
                     &self.enroll,
@@ -362,6 +364,7 @@ impl SandboxRunner for NativeSandboxRunner {
                     &req.spec,
                     output,
                     ttl,
+                    Some(attempt_requested_expires),
                 )
             };
             let credentials = async {

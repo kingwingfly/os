@@ -98,6 +98,185 @@ fn percent_encode_query(input: &str) -> String {
     out
 }
 
+fn percent_decode_query(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+            let val = u8::from_str_radix(hex, 16).ok()?;
+            out.push(val);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Maximum number of paginated HTTP responses followed by [`OciClient::list_referrers`].
+pub const MAX_REFERRER_PAGES: usize = 64;
+
+/// Maximum total referrer descriptors accepted across all pages by [`OciClient::list_referrers`].
+pub const MAX_REFERRER_ITEMS: usize = 4096;
+
+/// Parse an `http://` or `https://` URL into `(scheme_lower, canonical_host, port, rest)`.
+/// Rejects control characters, whitespace, backslashes, fragments, userinfo (`@`), and invalid hosts/ports.
+fn parse_http_url(u: &str) -> Option<(String, String, u16, &str)> {
+    if u.is_empty()
+        || u.bytes()
+            .any(|b| b < 0x20 || b == 0x7f || b == b' ' || b == b'\\' || b == b'#')
+    {
+        return None;
+    }
+    let scheme_end = u.find("://")?;
+    let scheme = u[..scheme_end].to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "http" => 80u16,
+        "https" => 443u16,
+        _ => return None,
+    };
+    let after_scheme = &u[scheme_end + 3..];
+    let auth_end = after_scheme.find(['/', '?']).unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..auth_end];
+    let rest = &after_scheme[auth_end..];
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let close = after_bracket.find(']')?;
+        let ip: std::net::Ipv6Addr = after_bracket[..close].parse().ok()?;
+        let tail = &after_bracket[close + 1..];
+        let port = if tail.is_empty() {
+            default_port
+        } else if let Some(p_str) = tail.strip_prefix(':') {
+            p_str.parse::<u16>().ok().filter(|&p| p != 0)?
+        } else {
+            return None;
+        };
+        (format!("[{ip}]"), port)
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        if h.is_empty() || h.contains(':') {
+            return None;
+        }
+        let port = p_str.parse::<u16>().ok().filter(|&p| p != 0)?;
+        (h.to_ascii_lowercase(), port)
+    } else {
+        (authority.to_ascii_lowercase(), default_port)
+    };
+    if !host.starts_with('[')
+        && (host.is_empty()
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')))
+    {
+        return None;
+    }
+    Some((scheme, host, port, rest))
+}
+
+/// Parse RFC 8288 `Link` headers and return the first `rel="next"` target URI, if present.
+fn parse_next_link(headers: &[(String, String)]) -> Result<Option<String>> {
+    for (name, value) in headers {
+        if !name.eq_ignore_ascii_case("link") {
+            continue;
+        }
+        let mut rest = value.as_str();
+        while !rest.is_empty() {
+            rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+            if rest.is_empty() {
+                break;
+            }
+            let Some(after_open) = rest.strip_prefix('<') else {
+                break;
+            };
+            let Some(close_idx) = after_open.find('>') else {
+                return Err(Errno::EIO);
+            };
+            let target = &after_open[..close_idx];
+            rest = &after_open[close_idx + 1..];
+
+            let mut is_next = false;
+            loop {
+                rest = rest.trim_start();
+                if rest.is_empty() {
+                    break;
+                }
+                if let Some(after_comma) = rest.strip_prefix(',') {
+                    rest = after_comma;
+                    break;
+                }
+                let Some(after_semi) = rest.strip_prefix(';') else {
+                    if let Some(comma) = rest.find(',') {
+                        rest = &rest[comma + 1..];
+                    } else {
+                        rest = "";
+                    }
+                    break;
+                };
+                rest = after_semi.trim_start();
+                let key_end = rest
+                    .find(|c: char| c == '=' || c == ';' || c == ',' || c.is_ascii_whitespace())
+                    .unwrap_or(rest.len());
+                let key = &rest[..key_end];
+                rest = rest[key_end..].trim_start();
+                let val = if let Some(after_eq) = rest.strip_prefix('=') {
+                    rest = after_eq.trim_start();
+                    if let Some(after_quote) = rest.strip_prefix('"') {
+                        let mut out = String::new();
+                        let mut chars = after_quote.char_indices();
+                        let mut end_idx = None;
+                        while let Some((i, ch)) = chars.next() {
+                            if ch == '\\' {
+                                if let Some((_, next_ch)) = chars.next() {
+                                    out.push(next_ch);
+                                }
+                            } else if ch == '"' {
+                                end_idx = Some(i);
+                                break;
+                            } else {
+                                out.push(ch);
+                            }
+                        }
+                        let close = end_idx.ok_or(Errno::EIO)?;
+                        rest = &after_quote[close + 1..];
+                        out
+                    } else {
+                        let val_end = rest
+                            .find(|c: char| c == ';' || c == ',' || c.is_ascii_whitespace())
+                            .unwrap_or(rest.len());
+                        let v = rest[..val_end].to_string();
+                        rest = &rest[val_end..];
+                        v
+                    }
+                } else {
+                    String::new()
+                };
+                if key.eq_ignore_ascii_case("rel")
+                    && val
+                        .split_ascii_whitespace()
+                        .any(|tok| tok.eq_ignore_ascii_case("next"))
+                {
+                    is_next = true;
+                }
+            }
+            if is_next {
+                let target = target.trim();
+                if target.is_empty() {
+                    return Err(Errno::EIO);
+                }
+                return Ok(Some(target.to_string()));
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn map_http_status(status: u16) -> Errno {
     match status {
         401 | 403 => Errno::EACCES,
@@ -165,7 +344,7 @@ impl<T: OciTransport> OciClient<T> {
             let authority_end = after_scheme.find('/').unwrap_or(after_scheme.len());
             Some(&u[..scheme_end + 3 + authority_end])
         }
-        if realm_url.starts_with('/') {
+        if realm_url.starts_with('/') && !realm_url.starts_with("//") {
             return true;
         }
         if self.base_url.is_empty() {
@@ -701,6 +880,120 @@ impl<T: OciTransport> OciClient<T> {
         Ok((list.tags, link))
     }
 
+    fn resolve_next_referrer_path(
+        &self,
+        repo: &str,
+        digest: &str,
+        raw_next: &str,
+        artifact_type: Option<&str>,
+    ) -> Result<String> {
+        if raw_next.is_empty()
+            || raw_next
+                .bytes()
+                .any(|b| b < 0x20 || b == 0x7f || b == b' ' || b == b'\\' || b == b'#')
+        {
+            return Err(Errno::EACCES);
+        }
+        let expected_path = format!("/v2/{repo}/referrers/{digest}");
+        let base_parsed = (!self.base_url.is_empty())
+            .then(|| parse_http_url(&self.base_url))
+            .flatten();
+        let base_path = base_parsed
+            .as_ref()
+            .map(|(_, _, _, rest)| {
+                rest.split_once('?')
+                    .map_or(*rest, |(p, _)| p)
+                    .trim_end_matches('/')
+            })
+            .unwrap_or("");
+        fn strip_base_path<'a>(base_path: &str, s: &'a str) -> &'a str {
+            if !base_path.is_empty()
+                && let Some(tail) = s.strip_prefix(base_path)
+                && tail.starts_with('/')
+            {
+                tail
+            } else {
+                s
+            }
+        }
+
+        let rel_path_and_query: String = if raw_next.starts_with("//") {
+            return Err(Errno::EACCES);
+        } else if raw_next.starts_with('?') {
+            format!("{expected_path}{raw_next}")
+        } else if raw_next.starts_with('/') {
+            strip_base_path(base_path, raw_next).to_string()
+        } else if raw_next.contains("://") {
+            let Some((bs, bh, bp, _)) = base_parsed else {
+                // Without an explicit client origin (e.g. browser relative transport),
+                // absolute Link targets cannot be verified same-origin.
+                return Err(Errno::EACCES);
+            };
+            let Some((ns, nh, np, nrest)) = parse_http_url(raw_next) else {
+                return Err(Errno::EACCES);
+            };
+            if bs != ns || bh != nh || bp != np || !nrest.starts_with('/') {
+                return Err(Errno::EACCES);
+            }
+            strip_base_path(base_path, nrest).to_string()
+        } else {
+            return Err(Errno::EACCES);
+        };
+
+        let (raw_path, query_opt) = match rel_path_and_query.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (rel_path_and_query.as_str(), None),
+        };
+        let path_lower = raw_path.to_ascii_lowercase();
+        if raw_path.contains("//")
+            || path_lower.contains("%2f")
+            || path_lower.contains("%5c")
+            || raw_path.split('/').any(|seg| seg == "." || seg == "..")
+        {
+            return Err(Errno::EACCES);
+        }
+        let encoded_upper = format!("/v2/{repo}/referrers/{}", digest.replacen(':', "%3A", 1));
+        let encoded_lower = format!("/v2/{repo}/referrers/{}", digest.replacen(':', "%3a", 1));
+        if raw_path != expected_path && raw_path != encoded_upper && raw_path != encoded_lower {
+            return Err(Errno::EACCES);
+        }
+
+        let want_at = artifact_type.filter(|s| !s.is_empty());
+        let mut has_at = false;
+        if let Some(q) = query_opt {
+            for part in q.split('&').filter(|s| !s.is_empty()) {
+                let (k, v) = part.split_once('=').unwrap_or((part, ""));
+                if k == "artifactType" {
+                    let decoded = percent_decode_query(v).ok_or(Errno::EIO)?;
+                    match want_at {
+                        Some(want) if decoded == want => has_at = true,
+                        _ => return Err(Errno::EIO),
+                    }
+                }
+            }
+        }
+
+        let mut next = expected_path;
+        match (query_opt.filter(|q| !q.is_empty()), want_at, has_at) {
+            (Some(q), Some(want), false) => {
+                next.push('?');
+                next.push_str(q);
+                next.push_str("&artifactType=");
+                next.push_str(&percent_encode_query(want));
+            }
+            (Some(q), _, _) => {
+                next.push('?');
+                next.push_str(q);
+            }
+            (None, Some(want), false) => {
+                next.push_str("?artifactType=");
+                next.push_str(&percent_encode_query(want));
+            }
+            (None, _, _) => {}
+        }
+        Ok(next)
+    }
+
     pub async fn list_referrers(
         &self,
         repo: &str,
@@ -710,21 +1003,65 @@ impl<T: OciTransport> OciClient<T> {
         if !valid_repo_name(repo) || parse_sha256_digest(digest).is_none() {
             return Err(Errno::EINVAL);
         }
+        let want_at = artifact_type.filter(|s| !s.is_empty());
         let mut path = format!("/v2/{repo}/referrers/{digest}");
-        if let Some(at) = artifact_type.filter(|s| !s.is_empty()) {
+        if let Some(at) = want_at {
             path.push_str("?artifactType=");
             path.push_str(&percent_encode_query(at));
         }
         let scopes = vec![format!("repository:{repo}:pull")];
-        let reply = self.send_authed("GET", &path, &[], &[], &scopes).await?;
-        if reply.status != 200 {
-            return Err(map_http_status(reply.status));
+
+        let mut visited: HashSet<String> = HashSet::new();
+        visited.insert(path.clone());
+        let mut seen_digests: HashSet<String> = HashSet::new();
+        let mut combined: Option<OciImageIndex> = None;
+        let mut total_items_seen: usize = 0;
+        let mut all_filtered = true;
+
+        for page in 0..MAX_REFERRER_PAGES {
+            let reply = self.send_authed("GET", &path, &[], &[], &scopes).await?;
+            if reply.status != 200 {
+                return Err(map_http_status(reply.status));
+            }
+            let mut index: OciImageIndex =
+                serde_json::from_slice(&reply.body).map_err(|_| Errno::EIO)?;
+            let page_filtered = reply
+                .headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("oci-filters-applied"))
+                .any(|(_, v)| v.split(',').any(|tok| tok.trim() == "artifactType"));
+            all_filtered &= page_filtered;
+
+            total_items_seen = total_items_seen
+                .checked_add(index.manifests.len())
+                .ok_or(Errno::EFBIG)?;
+            if total_items_seen > MAX_REFERRER_ITEMS {
+                return Err(Errno::EFBIG);
+            }
+
+            let page_manifests = std::mem::take(&mut index.manifests);
+            let out = combined.get_or_insert(index);
+            for desc in page_manifests {
+                if seen_digests.insert(desc.digest.clone()) {
+                    out.manifests.push(desc);
+                }
+            }
+
+            let Some(raw_next) = parse_next_link(&reply.headers)? else {
+                let index = combined.ok_or(Errno::EIO)?;
+                return Ok((index, all_filtered));
+            };
+            if page + 1 >= MAX_REFERRER_PAGES {
+                return Err(Errno::ELOOP);
+            }
+            let next_path = self.resolve_next_referrer_path(repo, digest, &raw_next, want_at)?;
+            if !visited.insert(next_path.clone()) {
+                return Err(Errno::ELOOP);
+            }
+            path = next_path;
         }
-        let index: OciImageIndex = serde_json::from_slice(&reply.body).map_err(|_| Errno::EIO)?;
-        let filtered = reply
-            .header("OCI-Filters-Applied")
-            .is_some_and(|v| v.contains("artifactType"));
-        Ok((index, filtered))
+
+        Err(Errno::ELOOP)
     }
 }
 
@@ -977,4 +1314,341 @@ pub async fn verify_ed25519_referrers<T: OciTransport>(
         }
     }
     Err(Errno::EACCES)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vfs::now_or_never;
+
+    const SUBJECT: &str =
+        "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+
+    fn desc(hex_char: char, idx: usize) -> OciDescriptor {
+        let hex = format!("{:064x}", idx + 1);
+        let digest = format!("sha256:{}{}", hex_char, &hex[1..]);
+        OciDescriptor {
+            media_type: OCI_IMAGE_MANIFEST_MEDIA_TYPE.into(),
+            digest,
+            size: 128,
+            urls: None,
+            annotations: None,
+            artifact_type: Some(OS_SIGNATURE_ARTIFACT_TYPE.into()),
+            platform: None,
+            data: None,
+        }
+    }
+
+    fn index_body(manifests: Vec<OciDescriptor>) -> Vec<u8> {
+        serde_json::to_vec(&OciImageIndex {
+            schema_version: 2,
+            media_type: Some(OCI_IMAGE_INDEX_MEDIA_TYPE.into()),
+            artifact_type: None,
+            manifests,
+            subject: None,
+            annotations: None,
+        })
+        .unwrap()
+    }
+
+    struct ScriptedTransport {
+        handler: Box<dyn Fn(&str) -> OciHttpReply>,
+        seen_urls: RefCell<Vec<String>>,
+    }
+
+    impl ScriptedTransport {
+        fn new(handler: impl Fn(&str) -> OciHttpReply + 'static) -> Rc<Self> {
+            Rc::new(Self {
+                handler: Box::new(handler),
+                seen_urls: RefCell::new(Vec::new()),
+            })
+        }
+    }
+
+    impl OciTransport for ScriptedTransport {
+        fn request<'a>(
+            &'a self,
+            _method: &'a str,
+            url: &'a str,
+            _headers: &'a [(String, String)],
+            _body: &'a [u8],
+        ) -> BoxFuture<'a, OciHttpReply> {
+            self.seen_urls.borrow_mut().push(url.to_string());
+            let reply = (self.handler)(url);
+            Box::pin(async move { Ok(reply) })
+        }
+    }
+
+    #[test]
+    fn list_referrers_follows_same_origin_pagination_preserves_artifact_type_and_dedups() {
+        let d1 = desc('a', 1);
+        let d2 = desc('a', 2);
+        let d3 = desc('a', 3);
+        let d4 = desc('a', 4);
+        let want_at = OS_SIGNATURE_ARTIFACT_TYPE;
+        let encoded_at = percent_encode_query(want_at);
+
+        let d1c = d1.clone();
+        let d2c = d2.clone();
+        let d3c = d3.clone();
+        let d4c = d4.clone();
+        let transport = ScriptedTransport::new(move |url| {
+            // Page 1: server omits `artifactType` from Link header! Client MUST re-attach it.
+            if !url.contains("last=") {
+                OciHttpReply {
+                    status: 200,
+                    headers: vec![
+                        ("OCI-Filters-Applied".into(), "artifactType".into()),
+                        (
+                            "Link".into(),
+                            format!(
+                                "</v2/org/app/referrers/{SUBJECT}?n=2&last=p1>; rel=\"prev\", \
+                                 </v2/org/app/referrers/{SUBJECT}?n=2&last=p2>; rel=\"next\""
+                            ),
+                        ),
+                    ],
+                    body: index_body(vec![d1c.clone(), d2c.clone()]),
+                }
+            } else if url.contains("last=p2") {
+                // Page 2: same-origin absolute URL with uppercase host + explicit default port :80
+                // and percent-encoded colon in digest + unquoted rel=next; also overlaps d2c.
+                assert!(
+                    url.contains(&format!("artifactType={encoded_at}")),
+                    "client must preserve artifactType on continuation: {url}"
+                );
+                let enc_subj = SUBJECT.replacen(':', "%3A", 1);
+                OciHttpReply {
+                    status: 200,
+                    headers: vec![
+                        ("OCI-Filters-Applied".into(), "artifactType".into()),
+                        (
+                            "Link".into(),
+                            format!(
+                                "<http://ORIGIN.INVALID:80/v2/org/app/referrers/{enc_subj}?n=2&last=p3&artifactType={encoded_at}>; rel=next"
+                            ),
+                        ),
+                    ],
+                    body: index_body(vec![d2c.clone(), d3c.clone()]),
+                }
+            } else {
+                // Page 3: final page with only rel="prev" (no next).
+                assert!(
+                    url.contains(&format!("artifactType={encoded_at}")),
+                    "page 3 must retain artifactType: {url}"
+                );
+                OciHttpReply {
+                    status: 200,
+                    headers: vec![
+                        ("OCI-Filters-Applied".into(), "artifactType".into()),
+                        (
+                            "Link".into(),
+                            format!("</v2/org/app/referrers/{SUBJECT}?n=2&last=p2>; rel=\"prev\""),
+                        ),
+                    ],
+                    body: index_body(vec![d4c.clone()]),
+                }
+            }
+        });
+
+        let client = OciClient::new("http://origin.invalid", Rc::clone(&transport));
+        let (index, filtered) = now_or_never(client.list_referrers("org/app", SUBJECT, Some(want_at)))
+            .unwrap()
+            .unwrap();
+        assert!(filtered);
+        let digests: Vec<&str> = index.manifests.iter().map(|m| m.digest.as_str()).collect();
+        assert_eq!(digests, vec![d1.digest, d2.digest, d3.digest, d4.digest]);
+        assert_eq!(transport.seen_urls.borrow().len(), 3);
+
+        // If any page omits OCI-Filters-Applied, overall `filtered` MUST be false.
+        let partial_transport = ScriptedTransport::new(move |url| {
+            if !url.contains("last=") {
+                OciHttpReply {
+                    status: 200,
+                    headers: vec![
+                        ("OCI-Filters-Applied".into(), "artifactType".into()),
+                        (
+                            "Link".into(),
+                            format!("</v2/org/app/referrers/{SUBJECT}?last=p2>; rel=\"next\""),
+                        ),
+                    ],
+                    body: index_body(vec![desc('b', 1)]),
+                }
+            } else {
+                OciHttpReply {
+                    status: 200,
+                    headers: vec![],
+                    body: index_body(vec![desc('b', 2)]),
+                }
+            }
+        });
+        let partial_client = OciClient::new("http://origin.invalid", partial_transport);
+        let (idx, filt) =
+            now_or_never(partial_client.list_referrers("org/app", SUBJECT, Some(want_at)))
+                .unwrap()
+                .unwrap();
+        assert_eq!(idx.manifests.len(), 2);
+        assert!(!filt);
+    }
+
+    #[test]
+    fn list_referrers_rejects_cross_origin_and_path_escape_links() {
+        let bad_links = [
+            format!("<https://evil.invalid/v2/org/app/referrers/{SUBJECT}?last=p2>; rel=\"next\""),
+            format!("<http://evil.invalid/v2/org/app/referrers/{SUBJECT}?last=p2>; rel=\"next\""),
+            format!("<http://origin.invalid:8080/v2/org/app/referrers/{SUBJECT}?last=p2>; rel=\"next\""),
+            format!("<https://origin.invalid/v2/org/app/referrers/{SUBJECT}?last=p2>; rel=\"next\""),
+            format!("<//evil.invalid/v2/org/app/referrers/{SUBJECT}?last=p2>; rel=\"next\""),
+            format!("<http://origin.invalid@evil.invalid/v2/org/app/referrers/{SUBJECT}?last=p2>; rel=\"next\""),
+            format!("</v2/other/app/referrers/{SUBJECT}?last=p2>; rel=\"next\""),
+            "</api/admin?last=p2>; rel=\"next\"".to_string(),
+            format!("</v2/org/app/referrers/sha256:2222222222222222222222222222222222222222222222222222222222222222?last=p2>; rel=\"next\""),
+        ];
+        for link in bad_links {
+            let link_clone = link.clone();
+            let transport = ScriptedTransport::new(move |_| OciHttpReply {
+                status: 200,
+                headers: vec![("Link".into(), link_clone.clone())],
+                body: index_body(vec![desc('c', 1)]),
+            });
+            let client = OciClient::new("http://origin.invalid", Rc::clone(&transport));
+            let err = now_or_never(client.list_referrers("org/app", SUBJECT, None))
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(err, Errno::EACCES, "must reject link {link}");
+            assert_eq!(
+                transport.seen_urls.borrow().len(),
+                1,
+                "must never issue request to rejected link {link}"
+            );
+        }
+
+        // Empty base_url (relative browser transport) MUST also reject absolute Link URLs.
+        let abs_transport = ScriptedTransport::new(move |_| OciHttpReply {
+            status: 200,
+            headers: vec![(
+                "Link".into(),
+                format!("<http://origin.invalid/v2/org/app/referrers/{SUBJECT}?last=p2>; rel=\"next\""),
+            )],
+            body: index_body(vec![desc('c', 2)]),
+        });
+        let rel_client = OciClient::new("", Rc::clone(&abs_transport));
+        assert_eq!(
+            now_or_never(rel_client.list_referrers("org/app", SUBJECT, None))
+                .unwrap()
+                .unwrap_err(),
+            Errno::EACCES
+        );
+        assert_eq!(abs_transport.seen_urls.borrow().len(), 1);
+
+        // Mutated `artifactType` in Link header fails closed with EIO.
+        let bad_at_transport = ScriptedTransport::new(move |_| OciHttpReply {
+            status: 200,
+            headers: vec![(
+                "Link".into(),
+                format!(
+                    "</v2/org/app/referrers/{SUBJECT}?last=p2&artifactType=application%2Fother>; rel=\"next\""
+                ),
+            )],
+            body: index_body(vec![desc('c', 3)]),
+        });
+        let client = OciClient::new("http://origin.invalid", bad_at_transport);
+        assert_eq!(
+            now_or_never(client.list_referrers("org/app", SUBJECT, Some(OS_SIGNATURE_ARTIFACT_TYPE)))
+                .unwrap()
+                .unwrap_err(),
+            Errno::EIO
+        );
+    }
+
+    #[test]
+    fn list_referrers_detects_loops_and_enforces_page_and_item_caps() {
+        // 1. Direct self-loop (even via same-origin absolute URL + %3A encoded colon).
+        let enc_subj = SUBJECT.replacen(':', "%3A", 1);
+        let self_loop = ScriptedTransport::new(move |_| OciHttpReply {
+            status: 200,
+            headers: vec![(
+                "Link".into(),
+                format!("<http://origin.invalid/v2/org/app/referrers/{enc_subj}>; rel=\"next\""),
+            )],
+            body: index_body(vec![desc('d', 1)]),
+        });
+        let client = OciClient::new("http://origin.invalid", Rc::clone(&self_loop));
+        assert_eq!(
+            now_or_never(client.list_referrers("org/app", SUBJECT, None))
+                .unwrap()
+                .unwrap_err(),
+            Errno::ELOOP
+        );
+        assert_eq!(self_loop.seen_urls.borrow().len(), 1);
+
+        // 2. Multi-step cycle: page 1 -> page 2 -> page 1.
+        let cycle = ScriptedTransport::new(move |url| {
+            let next = if url.contains("last=p2") {
+                format!("</v2/org/app/referrers/{SUBJECT}>; rel=\"next\"")
+            } else {
+                format!("</v2/org/app/referrers/{SUBJECT}?last=p2>; rel=\"next\"")
+            };
+            OciHttpReply {
+                status: 200,
+                headers: vec![("Link".into(), next)],
+                body: index_body(vec![desc('d', 2)]),
+            }
+        });
+        let client = OciClient::new("http://origin.invalid", Rc::clone(&cycle));
+        assert_eq!(
+            now_or_never(client.list_referrers("org/app", SUBJECT, None))
+                .unwrap()
+                .unwrap_err(),
+            Errno::ELOOP
+        );
+        assert_eq!(cycle.seen_urls.borrow().len(), 2);
+
+        // 3. Unbounded distinct cursors MUST stop at MAX_REFERRER_PAGES with ELOOP.
+        let counter = std::cell::Cell::new(0usize);
+        let endless = ScriptedTransport::new(move |_| {
+            let n = counter.get() + 1;
+            counter.set(n);
+            OciHttpReply {
+                status: 200,
+                headers: vec![(
+                    "Link".into(),
+                    format!("</v2/org/app/referrers/{SUBJECT}?last=page-{n}>; rel=\"next\""),
+                )],
+                body: index_body(vec![desc('e', n)]),
+            }
+        });
+        let client = OciClient::new("http://origin.invalid", Rc::clone(&endless));
+        assert_eq!(
+            now_or_never(client.list_referrers("org/app", SUBJECT, None))
+                .unwrap()
+                .unwrap_err(),
+            Errno::ELOOP
+        );
+        assert_eq!(endless.seen_urls.borrow().len(), MAX_REFERRER_PAGES);
+
+        // 4. Excessive total items MUST fail with EFBIG (even across pages or with duplicates).
+        let big_page: Vec<OciDescriptor> = (0..1025).map(|i| desc('f', i)).collect();
+        let page_num = std::cell::Cell::new(0usize);
+        let flood = ScriptedTransport::new(move |_| {
+            let n = page_num.get() + 1;
+            page_num.set(n);
+            OciHttpReply {
+                status: 200,
+                headers: vec![(
+                    "Link".into(),
+                    format!("</v2/org/app/referrers/{SUBJECT}?last=chunk-{n}>; rel=\"next\""),
+                )],
+                body: index_body(big_page.clone()),
+            }
+        });
+        let client = OciClient::new("http://origin.invalid", Rc::clone(&flood));
+        assert_eq!(
+            now_or_never(client.list_referrers("org/app", SUBJECT, None))
+                .unwrap()
+                .unwrap_err(),
+            Errno::EFBIG
+        );
+        // 4 * 1025 = 4100 > MAX_REFERRER_ITEMS (4096) -> trips on page 4!
+        assert_eq!(flood.seen_urls.borrow().len(), 4);
+    }
 }
