@@ -1,4 +1,4 @@
-import { verifyRelease, resolveOfflineInstalledRelease } from './release.js';
+import { asset, verifyRelease, resolveOfflineInstalledRelease } from './release.js';
 import { attachConsole, dimensions } from './kernel/page.js';
 import { createBootProfileStore } from './kernel/boot-profile.js';
 import { createCowfsStore } from './kernel/cowfs-store.js';
@@ -263,7 +263,7 @@ if (IS_WORKER) {
     // Codex Findings #2 & #10: execute real packaged Stage 1 `/init` (`early_init.wasm`) ->
     // `/bin/switch_root` -> Stage 2 `/usr/bin/init` (`init.wasm`) as PID 1 through the executor
     // preserving PID 1 & start time, and wait for PID 1 to write `/run/os/boot-healthy`!
-    const execUrl = new URL('/executor-host.js', self.location.href).href;
+    const execUrl = new URL(asset('/executor-host.js'), self.location.href).href;
     executorMod ??= await import(/* @vite-ignore */ execUrl);
     const proof = randomHex32();
     const inspected = JSON.parse(await kernel.machine_init_action(JSON.stringify({ op: 'inspect' }), kernelId));

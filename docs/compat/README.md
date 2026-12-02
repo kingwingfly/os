@@ -21,4 +21,4 @@ Run the harness unit tests with `node --test tests/conformance*.test.mjs`.
 
 ### Contract Guards
 
-- `tests/l6d-retirement.test.mjs` guards against reintroducing retired legacy bundles (`web/kernel/{init,login-boot}.js`) or deleted `/dev/present` drivers.
+- Run `cargo xtask e2e --dist dist --filter local-isolation` to check local boot traffic, retired desktop controls, per-user desktop actions, and cross-UID IPC isolation in Chromium.

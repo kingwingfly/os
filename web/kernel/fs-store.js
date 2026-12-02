@@ -221,9 +221,12 @@ async function resolveDirectoryUuid(handle, { idb, locks, allowNonCloneableHandl
         reqPromise(rtx.objectStore('handles').getAll()),
         txDone(rtx),
       ]);
-      if (storedVersion !== undefined && storedVersion !== null && storedVersion > STORE_FORMAT_VERSION) {
-        throw error('EPROTONOSUPPORT', 'directory handle registry belongs to a newer OS release');
+      const populated = Boolean(existing.length || fallback?.rows.length);
+      const hasVersion = storedVersion !== undefined && storedVersion !== null;
+      if ((hasVersion && storedVersion !== STORE_FORMAT_VERSION) || (!hasVersion && populated)) {
+        throw error('EPROTONOSUPPORT', 'unsupported directory handle registry version');
       }
+      const initializeVersion = !hasVersion;
 
       const registered = [
         ...(fallback?.rows ?? []),
@@ -242,32 +245,25 @@ async function resolveDirectoryUuid(handle, { idb, locks, allowNonCloneableHandl
         }
       }
 
-      if (matchedUuid !== null) {
-        if (storedVersion !== STORE_FORMAT_VERSION) {
-          const wtx = openTransaction(db, ['meta'], 'readwrite', true);
-          wtx.objectStore('meta').put(STORE_FORMAT_VERSION, 'version');
-          await txDone(wtx);
-        }
-        return matchedUuid;
-      }
+      if (matchedUuid !== null) return matchedUuid;
 
       const uuid = crypto.randomUUID();
       const wtx = openTransaction(db, ['meta', 'handles'], 'readwrite', true);
       try {
-        await Promise.all([
-          reqPromise(wtx.objectStore('handles').put({ uuid, handle })),
-          reqPromise(wtx.objectStore('meta').put(STORE_FORMAT_VERSION, 'version')),
-          txDone(wtx),
-        ]);
+        wtx.objectStore('handles').put({ uuid, handle });
+        if (initializeVersion) wtx.objectStore('meta').put(STORE_FORMAT_VERSION, 'version');
+        await txDone(wtx);
       } catch (err) {
         try { wtx.abort(); } catch {}
         // Plain JS mock handles in unit tests have method functions and cannot be structured-cloned;
         // retain them in the per-IDB fallback table without failing mount admission.
         if (fallback && (err?.name === 'DataCloneError' || /clone/i.test(err?.message ?? ''))) {
+          if (initializeVersion) {
+            const vtx = openTransaction(db, ['meta'], 'readwrite', true);
+            vtx.objectStore('meta').put(STORE_FORMAT_VERSION, 'version');
+            await txDone(vtx);
+          }
           fallback.rows.push({ uuid, handle });
-          const vtx = openTransaction(db, ['meta'], 'readwrite', true);
-          vtx.objectStore('meta').put(STORE_FORMAT_VERSION, 'version');
-          await txDone(vtx);
         } else {
           throw refusal(err);
         }

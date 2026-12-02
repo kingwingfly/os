@@ -2,7 +2,7 @@ use super::transport::{Event, Transport};
 use super::{Browser, CLOSE_TIMEOUT, COMMAND_TIMEOUT, CdpError, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -167,11 +167,48 @@ struct Session {
     worlds: HashMap<String, Vec<World>>, // frameId -> execution contexts in this renderer
 }
 
+const HISTORY_LIMIT: usize = 2048;
+
+struct History<T> {
+    entries: VecDeque<T>,
+    dropped: usize,
+}
+
+impl<T> History<T> {
+    fn new() -> Self {
+        Self {
+            entries: VecDeque::new(),
+            dropped: 0,
+        }
+    }
+
+    fn push(&mut self, entry: T) {
+        if self.entries.len() == HISTORY_LIMIT {
+            self.entries.pop_front();
+            self.dropped += 1;
+        }
+        self.entries.push_back(entry);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.dropped = 0;
+    }
+
+    fn snapshot(&self) -> Vec<T>
+    where
+        T: Clone,
+    {
+        self.entries.iter().cloned().collect()
+    }
+}
+
 struct PageState {
     sessions: HashMap<String, Session>,
-    console: Vec<ConsoleEntry>,
-    exceptions: Vec<PageException>,
-    failures: Vec<NetworkFailure>,
+    console: History<ConsoleEntry>,
+    exceptions: History<PageException>,
+    failures: History<NetworkFailure>,
+    requests: History<String>,
     paused: mpsc::Sender<PausedRequest>,
     attached: mpsc::Sender<(String, TargetKind)>,
 }
@@ -274,6 +311,11 @@ impl PageState {
                 request_id: p["requestId"].as_str().unwrap_or_default().to_owned(),
                 error_text: p["errorText"].as_str().unwrap_or_default().to_owned(),
             }),
+            "Network.requestWillBeSent" => {
+                if let Some(url) = p["request"]["url"].as_str() {
+                    self.requests.push(url.to_owned());
+                }
+            }
             "Fetch.requestPaused" => {
                 if let Some(id) = p["requestId"].as_str() {
                     let _ = self.paused.send(PausedRequest {
@@ -358,9 +400,10 @@ impl<'a> Page<'a> {
                     ..Session::default()
                 },
             )]),
-            console: vec![],
-            exceptions: vec![],
-            failures: vec![],
+            console: History::new(),
+            exceptions: History::new(),
+            failures: History::new(),
+            requests: History::new(),
             paused: paused_tx,
             attached,
         }));
@@ -714,11 +757,11 @@ impl Page<'_> {
     }
 
     pub fn console_messages(&self) -> Vec<ConsoleEntry> {
-        self.state.lock().unwrap().console.clone()
+        self.state.lock().unwrap().console.snapshot()
     }
 
     pub fn exceptions(&self) -> Vec<PageException> {
-        self.state.lock().unwrap().exceptions.clone()
+        self.state.lock().unwrap().exceptions.snapshot()
     }
 
     pub fn clear_exceptions(&self) {
@@ -726,30 +769,49 @@ impl Page<'_> {
     }
 
     pub fn network_failures(&self) -> Vec<NetworkFailure> {
-        self.state.lock().unwrap().failures.clone()
+        self.state.lock().unwrap().failures.snapshot()
+    }
+
+    pub fn requested_urls(&self) -> Vec<String> {
+        self.state.lock().unwrap().requests.snapshot()
+    }
+
+    pub fn dropped_requests(&self) -> usize {
+        self.state.lock().unwrap().requests.dropped
+    }
+
+    pub fn clear_requests(&self) {
+        self.state.lock().unwrap().requests.clear();
     }
 
     pub fn diagnostics(&self) -> String {
         let state = self.state.lock().unwrap();
         let mut lines = vec![format!(
-            "Browser console ({}), exceptions ({}), network failures ({})",
-            state.console.len(),
-            state.exceptions.len(),
-            state.failures.len()
+            "Browser console ({}), exceptions ({}), network failures ({}), requests ({})\nDropped: {} console, {} exceptions, {} failures, {} requests",
+            state.console.entries.len(),
+            state.exceptions.entries.len(),
+            state.failures.entries.len(),
+            state.requests.entries.len(),
+            state.console.dropped,
+            state.exceptions.dropped,
+            state.failures.dropped,
+            state.requests.dropped,
         )];
         lines.extend(
             state
                 .console
+                .entries
                 .iter()
                 .map(|e| format!("  console.{} [{}] {}", e.level, e.session_id, e.text)),
         );
         lines.extend(
             state
                 .exceptions
+                .entries
                 .iter()
                 .map(|e| format!("  exception [{}] {}", e.session_id, e.text)),
         );
-        lines.extend(state.failures.iter().map(|e| {
+        lines.extend(state.failures.entries.iter().map(|e| {
             format!(
                 "  network [{}] {} {}",
                 e.session_id, e.request_id, e.error_text
@@ -869,6 +931,22 @@ mod tests {
     use crate::cdp::transport::test_pipe::{pipes, read_command, respond};
     use std::io::PipeWriter;
 
+    #[test]
+    fn diagnostic_history_retains_the_latest_entries_and_counts_drops() {
+        let mut history = History::new();
+        for i in 0..HISTORY_LIMIT + 7 {
+            history.push(i);
+        }
+        assert_eq!(
+            history.snapshot(),
+            (7..HISTORY_LIMIT + 7).collect::<Vec<_>>()
+        );
+        assert_eq!(history.dropped, 7);
+        history.clear();
+        assert!(history.entries.is_empty());
+        assert_eq!(history.dropped, 0);
+    }
+
     fn event(pipe: &mut PipeWriter, session: &str, method: &str, params: Value) {
         respond(
             pipe,
@@ -915,6 +993,7 @@ mod tests {
                         }
                         "Fetch.enable" if session == Some("child") => {
                             assert_eq!(p["patterns"][0]["urlPattern"], "*fixture*");
+                            event(&mut replies, "child", "Network.requestWillBeSent", json!({"request":{"url":"https://example.test/fixture"}}));
                             event(&mut replies, "child", "Fetch.requestPaused", json!({"requestId":"paused","request":{"url":"https://example.test/fixture"}}));
                         }
                         "Fetch.fulfillRequest" => {
@@ -969,6 +1048,9 @@ mod tests {
             assert_eq!(frame.evaluate_async("window.origin").unwrap(), "null");
             assert_eq!(page.exceptions().len(), 1);
             assert_eq!(page.console_messages()[0].text, "frame log");
+            assert_eq!(page.requested_urls(), ["https://example.test/fixture"]);
+            page.clear_requests();
+            assert!(page.requested_urls().is_empty());
             let err = page
                 .wait_for(Duration::ZERO, Duration::ZERO, "missing")
                 .unwrap_err()

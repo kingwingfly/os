@@ -7,6 +7,7 @@ import { ShellSession } from './shell-session-controller.js';
 import { executionSupport } from './kernel/capabilities.js';
 
 async function boot() {
+  await verifyRelease();
   installLocalFiles();
   const { exec, closeConsole, loginSession, endLoginSession, restartLoginSession, bootStatus, cloudStatus, cloudSignInKernel } = await import('./kernel/page.js');
   window.os = { ...(window.os ?? {}), exec, loginSession, endLoginSession, restartLoginSession, bootStatus, cloudStatus };
@@ -64,7 +65,6 @@ async function boot() {
     detach: () => session.stop(), restart: () => { void session.start(); },
   };
   window.addEventListener('pagehide', () => session.stop());
-  await verifyRelease();
   await init();
   void session.start();
   void attachPendingCloudFromGreeter().catch(() => {});

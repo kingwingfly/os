@@ -19,7 +19,7 @@ All Phase 9 and Phase 10 subsystems build strictly on the frozen OS kernel, VFS,
 - **`os-nbd`**: Pure-Rust NBD Fixed Newstyle server/client over `0600` Unix sockets (`NBD_CMD_{READ,WRITE,FLUSH,TRIM,WRITE_ZEROES}`, `FUA` fenced commits, `4 MiB` I/O cap).
 - **`os-csi` (`cowfs.csi.os.dev`)**: Zero-dependency Protobuf v3 + gRPC-over-h2c CSI v1.9 Controller & Node plugin over `0600` Unix sockets:
   - Enforces single-writer fenced publish leases in `ClusterState` (refuses `MULTI_NODE_MULTI_WRITER`, allows `MULTI_NODE_READER_ONLY`).
-  - Stages volumes via pure-Rust `/dev/fuse` ABI v7.31 (`fusermount3` + `SCM_RIGHTS`) with automatic unprivileged `HostSubvol` fallback, and exports block volumes over per-volume `0600` `os-nbd` sockets.
+  - Stages filesystem volumes through FUSE (`/dev/fuse` ABI v7.31, `fusermount3` and `SCM_RIGHTS`) or a live, fenced CowFS actor in host-subvol mode. Block volumes use per-volume `0600` `os-nbd` sockets.
 - **`containerd-shim-os-v1`**: Standard containerd shim v2 speaking TTRPC v1 (`containerd.task.v2.Task` and `v3.Task`), running Wasm/WASIX containers in isolated `os-native` kernels with CSI `cowfs` + raw `/dev/vdN` mounts and `< 200 ms` `SIGKILL` preemption (refuses `\x7fELF` with `ENOEXEC`).
 
 ### Containerd & CSI Quick Setup
@@ -42,11 +42,17 @@ handler: os-wasm
 # Standalone combined CSI Controller + Node plugin
 os-csi --mode all \
   --endpoint unix:///run/os-csi/csi.sock \
+  --cluster-endpoint http://127.0.0.1:8787 \
+  --cluster production \
+  --token-file /run/secrets/os-csi-token \
+  --instance-id csi-node-1 \
   --node-id node-1 \
   --state /var/lib/os-csi \
   --tenant u0 \
   --stage-mode auto
 ```
+
+Supply the ClusterState endpoint, cluster name, instance ID, and a process token using `--token TOKEN` or `--token-file PATH`.
 
 Pass `-csi-state /var/lib/os-csi/node` (or `OS_CSI_NODE_STATE`) to `containerd-shim-os-v1` to coordinate single-writer leases and NBD block sockets with `os-csi`.
 

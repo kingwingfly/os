@@ -2552,6 +2552,7 @@ export function createOfflineSwHandler({
     if (request.method !== 'GET' && request.method !== 'HEAD') return null;
     const url = new URL(request.url, origin);
     if (url.origin !== origin) return null;
+    if (!url.pathname.startsWith('/boot/') && url.searchParams.get('recovery') === '1') return fetchFn(request);
     if (url.pathname.startsWith('/api/')) return null;
 
     if (url.pathname === '/boot/entries') {

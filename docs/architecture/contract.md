@@ -33,7 +33,7 @@ Authoritative kernel, VFS, mount, IPC, GUI, boot, and boundary invariants for OS
 
 - **Instance**: One booted OS kernel with its own root filesystem, local `/etc/{passwd,group,shadow,sudoers}`, PID 1 `/usr/bin/init`, process table, mount namespaces, and local cgroup v2 tree.
 - **Host**: The environment providing storage, timers, networking, and presentation (`web/` in browsers; `crates/os-native` on native Linux).
-- **Evidence**: Behavioral claims are backed by automated unit/integration tests (`npm test`), browser E2E (`npx playwright test --project=chromium`), and the recorded Linux vs OS conformance suite (`cargo xtask conformance --check --recorded` → [../compat/matrix.md](../compat/matrix.md)).
+- **Evidence**: Behavioral claims are backed by automated unit/integration tests (`npm test`), Playwright (`npx playwright test --project=chromium`), Chromium CDP (`cargo xtask e2e --url http://127.0.0.1:8787` against a deployment or `cargo xtask e2e --dist dist` against built assets), and the recorded Linux vs OS conformance suite (`cargo xtask conformance --check --recorded` → [../compat/matrix.md](../compat/matrix.md)).
 
 ---
 
@@ -45,11 +45,11 @@ One browser tab (or one native `os-native` process) boots one independent OS ins
 
 ### 2.2 Where kernel code lives (Decided)
 
-All portable kernel logic lives in Rust (`crates/abi`, `crates/core`, `crates/kernel`, `crates/vfs`, `crates/cowtree`, `crates/cowfs`, `crates/image`, `crates/gui-proto`, `crates/net-policy`, `crates/oci`, `crates/cloud-iam`, `crates/sha256`). Browser JS (`web/kernel/*`, `web/wasi/*`, `web/gui/*`) and `crates/os-native` are strictly thin host adapters for Workers, IndexedDB/OPFS, `MessagePort`, DOM/canvas presentation, and native Linux I/O.
+All portable kernel logic lives in Rust (`crates/abi`, `crates/core`, `crates/kernel`, `crates/vfs`, `crates/cowtree`, `crates/cowfs`, `crates/luks2`, `crates/image`, `crates/gui-proto`, `crates/net-policy`, `crates/oci`, `crates/cloud-iam`, `crates/sha256`). Browser JS (`web/kernel/*`, `web/wasi/*`, `web/gui/*`) and `crates/os-native` are strictly thin host adapters for Workers, IndexedDB/OPFS, `MessagePort`, DOM/canvas presentation, and native Linux I/O.
 
 ### 2.3 The remote filesystem protocol (Decided, amended in L0c)
 
-- **CloudFS (`CloudFs`, `/mnt/cloud`)**: Handle-addressed JSON control (`POST /api/fs`) + raw binary data (`POST /api/fs/data` with `X-OS-Filesystem` header), backed by Cloudflare Durable Object SQLite (**Schema 10**) + R2. Supports multi-sysroot isolation (`org:<slug>` / `ns:<org>:<ns>` / `sr:<org>:<ns>:<sr>`).
+- **CloudFS (`CloudFs`, `/mnt/cloud`)**: Handle-addressed JSON control (`POST /api/fs`) + raw binary data (`POST /api/fs/data` with `X-OS-Filesystem` header), backed by Cloudflare Durable Object SQLite (OsAuthority schema 11) + R2. Supports multi-sysroot isolation (`org:<slug>` / `ns:<org>:<ns>` / `sr:<org>:<ns>:<sr>`).
 - **Public staged files (`PublicSrvFs`, `/mnt/public`)**: Strict read-only HTTP driver over `/api/srv/*` (all mutating ops fail `EROFS`; strips write bits; zero network RPCs until accessed).
 - **Pure WebSocket control channels (`/run/ws.sock` → `/api/ws/channels`)**: Bounded text/binary control frames (`<= 64 KiB`); large files and presentation decks stage through CloudFS (`/srv/present`) and read via `/mnt/public`, never through WebSocket/R2 caches.
 - **Peer share (`ShareFs`) & Local Helper (`HelperFs`)**: Handle-addressed, version-negotiated protocols over WebRTC/relay and `127.0.0.1` Bearer-authenticated loopback HTTP respectively.
@@ -96,7 +96,7 @@ Every wire, storage, and image boundary carries an explicit version (`Hello { bo
 
 ### 2.12 Data preservation (Decided, owner, 2026-11-14; amended in L0c)
 
-Never silently wipe, reformat, or overwrite user data on version mismatch, corruption, or lock contention. Incompatible `os-cowfs` versions enter Stage 1 Recovery (`EPROTONOSUPPORT`); corrupt volumes offer `cowfsck` diagnostics and snapshot rollback; busy volumes fork copy-on-write (`ForkOnBusy`) or enter recovery (`Exclusive`). Older metadata-cache versions in `HostFs`/`HelperFs` reset metadata without touching host user files.
+Never silently wipe, reformat, or overwrite user data on version mismatch, corruption, or lock contention. Incompatible `os-cowfs` versions enter Stage 1 Recovery (`EPROTONOSUPPORT`); corrupt volumes offer `cowfsck` diagnostics and snapshot rollback; busy volumes fork copy-on-write (`ForkOnBusy`) or enter recovery (`Exclusive`). HostFs and HelperFs require version 3 for existing metadata. They reject incompatible versions with `EPROTONOSUPPORT` and preserve the store for explicit migration. HostFs also rejects a populated directory-handle registry with a missing version.
 
 ### 2.13 Dispatch (Decided)
 
@@ -164,6 +164,7 @@ Flushes according to the backing filesystem's durability contract (`EBADF` on in
 
 ### `cowfs`, reflink, and volume-device `ioctl`s
 - `FICLONE` (`cowfs` O(1) extent reflink), `cowfs` snapshot/subvolume/send/recv/fsck ioctls on `/dev/vdN`.
+- `cryptsetup` uses `os-luks2` for Linux LUKS2 keyslots (Argon2id or PBKDF2). It briefly holds the volume key for `DM_DEV_CREATE` and zeroizes its buffers immediately after setup. Kernel `DmCryptRegistry` retains the active key for `aes-xts-plain64` sector I/O on a pinned backing `FileRef` and zeroizes it when the mapping is released.
 - Dynamic loop device control (`LOOP_CTL_GET_FREE`, `LOOP_CTL_ADD`, `LOOP_CTL_REMOVE`) on `/dev/loop-control` and backing attach/detach on `/dev/loopN`.
 
 ### `unshare(flags)`, `setns(fd, nstype)`
@@ -187,6 +188,6 @@ PID 1 (`early_init`) and Stage 1 only (`EPERM` for non-PID-1, `EINVAL` once `/` 
 | `os-cowfs` volume format | `1` (`COWFS_FORMAT_VERSION = 1`) | `crates/cowtree` |
 | `Release` bundle manifest | `2` (`Kind::{Initramfs,RootTemplate,Base,Sysext,Confext}`) | `crates/image/src/lib.rs` |
 | `HostFs` / `HelperFs` local metadata store | `3` (`STORE_FORMAT_VERSION` / `STATE_FORMAT_VERSION = 3`) | `crates/vfs/src/fs/hostfs.rs`, `crates/local-helper` |
-| `Machine` DO schema | `4` (`MACHINE_SCHEMA_VERSION = 4`) | `crates/worker/src/machine.rs` |
-| `CloudFs` (`OsAuthority`) DO schema | `10` (`SCHEMA_VERSION = "10"`) | `crates/worker/src/db.rs` |
+| `Machine` DO schema | `5` (`MACHINE_SCHEMA_VERSION = 5`) | `crates/worker/src/procs.rs` |
+| `CloudFs` (`OsAuthority`) DO schema | `11` (`SCHEMA_VERSION = "11"`) | `crates/worker/src/db.rs` |
 | `abi::Call` syscall enum | `74` variants (frozen) | `crates/abi/src/lib.rs` |

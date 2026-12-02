@@ -12,11 +12,11 @@ Read [docs/architecture/contract.md](docs/architecture/contract.md) before modif
    - Local `root` (`uid 0`) owns only the local instance; never synthesize remote administrator privileges from local `root`/`sudo`.
 2. **Linux-native `/boot`, `/etc/fstab`, and `/etc/crypttab`** ([docs/architecture/boot-and-roadmap.md](docs/architecture/boot-and-roadmap.md))
    - `/boot` implements `systemd-boot` BLS Type #1 (`/boot/loader/{loader.conf,entries/*.conf,oneshot}`, `/boot/vmlinuz-*`, `/boot/initramfs-*.img`) and Multi-Kernel WASM Boot Contract v1 (`crates/abi/src/boot.rs`).
-   - Stage 1 (`crates/client-kernel/src/linux_boot.rs`) never dirties read-only or unmodified `ForkOnBusy` forks; `/etc/crypttab` auto-unlocks `OSLUKS1` containers strictly into volatile RAM `/dev/mapper/<name>`.
+   - Stage 1 (`crates/client-kernel/src/linux_boot.rs`) preserves read-only and unmodified `ForkOnBusy` forks. Keyfile entries in `/etc/crypttab` unlock Linux LUKS2 containers with `os-luks2` (Argon2id or PBKDF2) at `/dev/mapper/<name>`. During userspace unlock, `cryptsetup` zeroizes its transient key buffers after ioctl setup. The kernel keeps the active key in `DmCryptRegistry` and applies `aes-xts-plain64` to a pinned backing `FileRef`.
    - Stage 1/2 mounts local `/etc/fstab` entries before login sessions clone mount namespaces; PID 1 also mounts `_netdev` entries after `cloud.mount` activates and propagates system mounts to active session namespaces.
 3. **Explicit Cloud, Pure WebSockets, & GCP-Style IAM** ([docs/architecture/cloud-iam.md](docs/architecture/cloud-iam.md))
    - Cloud Sign-In (`ServiceAuth v2`) is strictly opt-in and never mutates local `/etc/passwd`.
-   - `/dev/present` is permanently retired (guarded by `tests/l6d-retirement.test.mjs`). WebSocket channels (`/run/ws.sock` → `/api/ws/channels`) carry small control frames only; presentation assets stage via CloudFS `/srv/present` and read through read-only `/mnt/public` (`PublicSrvFs`).
+   - `/dev/present` is permanently retired. WebSocket channels (`/run/ws.sock` → `/api/ws/channels`) carry small control frames only; presentation assets stage via CloudFS `/srv/present` and read through read-only `/mnt/public` (`PublicSrvFs`).
    - Remote devices are explicitly scoped (`/dev/{archive,media,snd}`); unknown `/dev/*` paths fail closed (`EPERM`).
 4. **Wayland-Style GUI & Portals** ([docs/architecture/gui-and-present.md](docs/architecture/gui-and-present.md))
    - All **7** built-in apps (`terminal`, `files`, `mounts`, `editor`, `preview`, `settings`, `present-app`) run as ordinary unprivileged WASI processes talking to `/usr/bin/compositor` over `Boundary::Gui` v1 (`crates/gui-proto`).
@@ -39,7 +39,9 @@ npm run build                                        # Compile WASI/WASM, dash, 
 npm run build:web                                    # Fast web-only rebuild
 worker-build --release crates/worker                 # Rebuild Cloudflare Worker WASM
 npm test                                             # Node unit tests + cargo test --workspace + os-preview --all-features
-npx playwright test --project=chromium               # Browser E2E (against local Wrangler dev server)
+npx playwright test --project=chromium               # Playwright against the local Wrangler dev server
+cargo xtask e2e --url http://127.0.0.1:8787          # Chromium CDP tests against a running server
+cargo xtask e2e --dist dist                          # Serve a built dist/ with isolation headers for CDP tests
 ```
 
 Run `npm run setup` to create local `.dev.vars` and `.local-password`. Assemble a Release v2 bundle with `cargo xtask boot`, then sign it with `cargo xtask sign`.

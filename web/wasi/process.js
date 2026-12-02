@@ -51,6 +51,7 @@ const INLINE = 256 * 1024, VFS_CHUNK = 512 * 1024;
 const EXPORT_DIR_IOCTL = 0x45580001;
 const FICLONE = 0x40049409, FICLONERANGE = 0x4020940d, ACCEL_SUBMIT = 0x54570101;
 const COWFS_IOC_SEND = 0x54570209, COWFS_IOC_RECEIVE = 0x5457020a, LOOP_SET_FD = 0x4c00;
+const DM_DEV_CREATE = 0xfd03;
 const COWFS_IOC_OCI_IMPORT = 0x54570222, COWFS_IOC_OCI_EXPORT = 0x54570223;
 
 class Exit { constructor(code, signal) { this.code = code; this.signal = signal; } }
@@ -84,7 +85,7 @@ function sendSync({ method, url, body, headers, binary }) {
   const xhr = new XMLHttpRequest();
   xhr.open(method, url, false);
   if (binary) xhr.responseType = 'arraybuffer';
-  xhr.setRequestHeader('X-OS-Release', releaseId);
+  if (/^[a-f0-9]{64}$/.test(releaseId)) xhr.setRequestHeader('X-OS-Release', releaseId);
   for (const [name, value] of Object.entries(headers)) xhr.setRequestHeader(name, value);
   try { xhr.send(body ?? null); } catch { throw new Errno(EIO); }
   return { status: xhr.status, text: binary ? '' : xhr.responseText, bytes: binary ? new Uint8Array(xhr.response) : null };
@@ -3219,6 +3220,8 @@ function translateCallFds(call) {
       args.arg.socket_fd = sockDescriptor(args.arg.socket_fd).sockId;
     } else if ((args.request === FICLONE || args.request === LOOP_SET_FD) && Number.isInteger(args.arg)) {
       args.arg = translateGuestFd(args.arg);
+    } else if (args.request === DM_DEV_CREATE && args.arg && typeof args.arg === 'object' && Number.isInteger(args.arg.backing_fd)) {
+      args.arg.backing_fd = translateGuestFd(args.arg.backing_fd);
     } else if (args.request === FICLONERANGE && args.arg && typeof args.arg === 'object' && Number.isInteger(args.arg.src_fd)) {
       args.arg.src_fd = translateGuestFd(args.arg.src_fd);
     } else if ((args.request === COWFS_IOC_SEND || args.request === COWFS_IOC_RECEIVE || args.request === COWFS_IOC_OCI_IMPORT || args.request === COWFS_IOC_OCI_EXPORT) && args.arg && typeof args.arg === 'object' && Number.isInteger(args.arg.stream_fd)) {
@@ -3314,7 +3317,8 @@ function osBatch(calls) {
       args[key] = fd;
     }
     if (!args?.invalidReference && call?.ioctl && args?.arg && typeof args.arg === 'object') {
-      const nestedKey = call.ioctl.request === GUI_IOC_BIND_SURFACE ? 'socket_fd' : call.ioctl.request === FICLONERANGE
+      const nestedKey = call.ioctl.request === DM_DEV_CREATE ? 'backing_fd'
+        : call.ioctl.request === GUI_IOC_BIND_SURFACE ? 'socket_fd' : call.ioctl.request === FICLONERANGE
         ? 'src_fd'
         : (call.ioctl.request === COWFS_IOC_SEND || call.ioctl.request === COWFS_IOC_RECEIVE || call.ioctl.request === COWFS_IOC_OCI_IMPORT || call.ioctl.request === COWFS_IOC_OCI_EXPORT)
           ? 'stream_fd'

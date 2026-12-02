@@ -10,7 +10,7 @@ use std::time::Instant;
 
 const DEFAULT_URL: &str = "http://127.0.0.1:8787";
 const USAGE: &str = "cargo xtask e2e [--url URL | --dist DIR] [--filter PAT] [--jobs N] [--headless-shell] [--screenshot-dir DIR]
-Runs desktop-boot, stage0-menu, and browser-conformance. PAT matches a substring of the suite name.
+Runs desktop-boot, stage0-menu, browser-conformance, and local-isolation. PAT matches a substring of the suite name.
 The URL defaults to OS_TEST_URL or http://127.0.0.1:8787. Use --dist DIR to serve a built dist/ directory
 with the built-in COOP/COEP HTTP server. The default job count is 1.";
 

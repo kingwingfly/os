@@ -43,7 +43,9 @@ async function freshCheck() {
   for(const [event,handler] of handlers)process.on(event,handler);
   try {
     // A missing registry means no listed differences, as report() reads it.
-    await copyFile(join(out,'expected-differences.toml'),join(fresh,'expected-differences.toml')).catch(error=>{if(error.code!=='ENOENT')throw error;});
+    for(const name of ['expected-differences.toml','follow-up-issues.json']) {
+      await copyFile(join(out,name),join(fresh,name)).catch(error=>{if(error.code!=='ENOENT')throw error;});
+    }
     for(const target of ['linux','os']) {
       if(interrupted)throw new Error('interrupted by '+interrupted);
       child=spawn(process.execPath,[script,'--target',target,'--out',fresh],{stdio:['ignore','inherit','inherit'],detached:true});

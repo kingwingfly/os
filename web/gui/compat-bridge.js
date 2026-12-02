@@ -658,7 +658,7 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
     }
     const rootSpec = `${sr.backing}:sr:${sr.org_slug}:${sr.namespace_slug}:${sr.slug}`;
     const strap = await exec(
-      [{ path: '/usr/bin/os-strap', argv: ['os-strap', mountpoint, '--root', rootSpec, '--hostname', sr.slug] }],
+      [{ path: '/usr/bin/os-strap', argv: ['os-strap', mountpoint, '--root', rootSpec, '--hostname', sr.slug, '--verify-bootable'] }],
       { sudo: false },
     );
     if (strap?.status !== 0) {

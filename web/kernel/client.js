@@ -1,3 +1,4 @@
+import { bootCloudScope, bootVolumeOptions, findBootSysroot, parseBootCmdline } from './boot-target.js';
 import { enqueueSeat } from '../gui/seat-queue.js';
 import { asset as releaseAsset, releaseId } from '../release.js';
 import { imageBlobRead } from './image-pager.js';
@@ -829,64 +830,6 @@ function extractEntryCmdline(espInfo, choice) {
   return Array.isArray(entry?.options) ? entry.options.join(' ') : String(entry?.options ?? '');
 }
 
-function parseBootCmdline(cmdline) {
-  let root = '', rootflags = '', readOnly = false;
-  for (const token of String(cmdline ?? '').split(/\p{White_Space}+/u)) {
-    if (token.startsWith('root=')) root = token.slice(5);
-    else if (token.startsWith('rootflags=')) rootflags = token.slice(10);
-    else if (token === 'ro' || token === 'rw') readOnly = token === 'ro';
-  }
-  for (const rawFlag of rootflags.split(',')) {
-    const flag = rawFlag.trim();
-    if (flag === 'ro' || flag === 'rw') readOnly = flag === 'ro';
-  }
-  const target = { root, rootflags, readOnly, backing: null };
-  const match = /^(cloudfs:|cowfs:sr:|oci:sr:)(.*)$/.exec(root);
-  if (!match) return target;
-  const coords = match[2] === 'default' ? ['default', 'default', 'default']
-    : match[2].replace(/^sr:/, '').split(':');
-  if (coords.length !== 3 || !coords.every(s => /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/.test(s))) return target;
-  const [orgSlug, nsSlug, slug] = coords;
-  return { ...target, backing: match[1].split(':')[0], orgSlug, nsSlug, slug };
-}
-
-function findBootSysroot(target, sysroots) {
-  return Array.isArray(sysroots) && target.backing
-    ? sysroots.find(sr => sr?.backing === target.backing && sr.org_slug === target.orgSlug
-      && sr.namespace_slug === target.nsSlug && sr.slug === target.slug)
-    : undefined;
-}
-
-function imageRepository(imageRef) {
-  if (typeof imageRef !== 'string') return null;
-  const ref = imageRef.replace(/^oci:/, '').trim();
-  const match = /^([^:@]+)(?:@sha256:[0-9a-f]{64}|:[A-Za-z0-9_][A-Za-z0-9._-]{0,127})$/.exec(ref);
-  const repo = match?.[1];
-  return repo && repo.length <= 255 && repo.split('/').every(s => /^[a-z0-9]+(?:(?:\.|_{1,2}|-+)[a-z0-9]+)*$/.test(s))
-    ? repo : null;
-}
-
-function bootCloudScope({ backing, readOnly }, volumeId, imageRef) {
-  const volumes = backing === 'cowfs';
-  if (volumes && (typeof volumeId !== 'string' || !volumeId.trim())) {
-    throw new Error('The selected CowFS sysroot has no resolved volume ID.');
-  }
-  const registryPull = backing === 'oci';
-  const repo = registryPull && imageRepository(imageRef);
-  return {
-    cloud_fs: backing === 'cloudfs',
-    volumes,
-    volume_ids: volumes ? [volumeId] : [],
-    volumes_ro: volumes ? readOnly : true,
-    devices: [],
-    containers: false,
-    relay: false,
-    registry_pull: registryPull,
-    ...(registryPull ? { registry_repos: repo ? [repo] : [] } : {}),
-    sysroot_ro: registryPull || readOnly,
-  };
-}
-
 function validStage0Scope(scope, { allowIssuedMeta = false } = {}) {
   if (!scope || typeof scope !== 'object' || Array.isArray(scope)) return false;
   const proto = Object.getPrototypeOf(scope);
@@ -915,7 +858,8 @@ function validStage0Scope(scope, { allowIssuedMeta = false } = {}) {
       default: return false;
     }
   }
-  return !scope.volumes || (scope.volume_ids?.length > 0);
+  return (!scope.volumes || scope.volume_ids?.length > 0)
+    && (!scope.registry_pull || scope.registry_repos?.length > 0);
 }
 
 function matchesBootScope(current, wanted) {
@@ -932,16 +876,15 @@ async function prepareCloudForCmdline(cmdline, choice) {
   const target = parseBootCmdline(cmdline);
   if (!target.backing) return {};
   const current = stage0CloudStatus();
-  let volumeId = choice?.cloudVolumeId;
-  let tenant = choice?.cloudTenant;
-  let imageRef = choice?.cloudImageRef;
-  const volumeOptions = () => target.backing === 'cowfs' ? { cloudVolumeId: volumeId, cloudTenant: tenant } : {};
-  const hasVolume = () => typeof volumeId === 'string' && volumeId.trim().length > 0;
-  const alreadyScoped = scope => current?.signed_in === true && matchesBootScope(current.scope, scope);
-  if (target.backing !== 'cowfs' || hasVolume()) {
-    const scope = bootCloudScope(target, volumeId, imageRef);
-    if ((target.backing !== 'oci' || scope.registry_repos.length) && alreadyScoped(scope)) return volumeOptions();
+  let volume;
+  try {
+    volume = bootVolumeOptions(target, choice?.cloudVolumeId, choice?.cloudTenant);
+  } catch (err) {
+    return { failure: { kind: 'volume_missing', message: err.message } };
   }
+  const alreadyScoped = scope => current?.signed_in === true && matchesBootScope(current.scope, scope);
+  let scope = bootCloudScope(target, volume.cloudVolumeId, choice?.cloudImageRef);
+  if (alreadyScoped(scope)) return volume;
 
   let ctx;
   try {
@@ -956,14 +899,16 @@ async function prepareCloudForCmdline(cmdline, choice) {
   }
   const sr = findBootSysroot(target, ctx.sysroots);
   if (sr) {
-    volumeId = sr.volume_id;
-    tenant = sr.tenant;
-    imageRef = sr.image_ref;
+    try {
+      bootVolumeOptions(target, sr.volume_id, sr.tenant);
+    } catch (err) {
+      return { failure: { kind: 'volume_missing', message: err.message } };
+    }
+    scope = bootCloudScope(target, volume.cloudVolumeId, sr.image_ref);
   }
-  if (target.backing === 'cowfs' && !hasVolume()) {
-    return { failure: { kind: 'volume_missing', message: 'The selected CowFS sysroot has no resolved volume ID.' } };
+  if (scope.registry_pull && !scope.registry_repos.length) {
+    return { failure: { kind: 'not_bootable', message: 'The selected OCI sysroot has no valid image repository.' } };
   }
-  const scope = bootCloudScope(target, volumeId, imageRef);
   if (!alreadyScoped(scope)) {
     try {
       await kernel.cloud_sign_in(
@@ -977,7 +922,7 @@ async function prepareCloudForCmdline(cmdline, choice) {
       return { failure: { kind: 'cloud_auth_required', message: `Cloud sign-in failed: ${failure(err).detail}` } };
     }
   }
-  return volumeOptions();
+  return volume;
 }
 
 function boot(bootOverride = null) {

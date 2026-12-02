@@ -382,6 +382,5 @@ bootStage1().catch(err => {
 `);
 if (assets) await copyTree(assets, join(out, 'content'));
 await writeFile(join(out, 'os-config.json'), JSON.stringify({ branding, games }));
-await rm(join(out, 'terminal-config.json'), { force: true });
 console.log('OS built: ' + out);
 

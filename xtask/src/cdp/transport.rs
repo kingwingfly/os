@@ -17,6 +17,34 @@ pub struct Event {
 
 type Subscriber = Box<dyn Fn(&Arc<Event>) -> bool + Send>;
 
+const MAX_FRAME: usize = 16 * 1024 * 1024;
+
+fn read_frame(reader: &mut impl BufRead, frame: &mut Vec<u8>) -> io::Result<()> {
+    frame.clear();
+    loop {
+        let chunk = match reader.fill_buf() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            other => other?,
+        };
+        if chunk.is_empty() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let end = chunk.iter().position(|&b| b == 0);
+        let len = end.unwrap_or(chunk.len());
+        if len > MAX_FRAME - frame.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "CDP frame exceeds 16 MiB",
+            ));
+        }
+        frame.extend_from_slice(&chunk[..len]);
+        reader.consume(len + usize::from(end.is_some()));
+        if end.is_some() {
+            return Ok(());
+        }
+    }
+}
+
 #[derive(Default)]
 struct Router {
     closed: bool,
@@ -44,8 +72,12 @@ impl Router {
                             .unwrap_or("unknown protocol error")
                             .to_owned(),
                     })
+                } else if let Some(result) = frame.get_mut("result") {
+                    Ok(result.take())
                 } else {
-                    Ok(frame["result"].take())
+                    Err(CdpError::Message(format!(
+                        "CDP reply {id} has neither result nor error"
+                    )))
                 };
                 let _ = reply.send(result);
             }
@@ -100,19 +132,11 @@ impl Transport {
             .spawn(move || {
                 let mut reader = BufReader::new(reader);
                 let mut frame = Vec::new();
-                loop {
-                    frame.clear();
-                    match reader.read_until(0, &mut frame) {
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Ok(n) if n > 0 && frame.pop() == Some(0) => {
-                            // A malformed or partial message makes the connection unreliable.
-                            let Ok(value) = serde_json::from_slice(&frame) else {
-                                break;
-                            };
-                            incoming.lock().unwrap().dispatch(value);
-                        }
-                        _ => break,
-                    }
+                while read_frame(&mut reader, &mut frame).is_ok() {
+                    let Ok(value) = serde_json::from_slice(&frame) else {
+                        break;
+                    };
+                    incoming.lock().unwrap().dispatch(value);
                 }
                 incoming.lock().unwrap().close();
             })?;
@@ -249,8 +273,7 @@ pub(super) mod test_pipe {
 
     pub(crate) fn read_command(commands: &mut impl BufRead) -> Value {
         let mut frame = Vec::new();
-        commands.read_until(0, &mut frame).unwrap();
-        assert_eq!(frame.pop(), Some(0));
+        read_frame(commands, &mut frame).unwrap();
         serde_json::from_slice(&frame).unwrap()
     }
 
@@ -366,6 +389,35 @@ mod tests {
             respond(&mut replies, json!({"id":late["id"], "result":"late"}));
             respond(&mut replies, json!({"id":new["id"], "result":"current"}));
             assert_eq!(next.join().unwrap().unwrap(), "current");
+        });
+    }
+
+    #[test]
+    fn oversized_unterminated_frame_closes_transport() {
+        let (transport, _commands, mut replies) = pipes();
+        let events = transport.subscribe();
+        replies.write_all(&vec![b' '; MAX_FRAME + 1]).unwrap();
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(3)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        assert!(matches!(
+            transport.send(None, "next", json!({}), Duration::from_secs(1)),
+            Err(CdpError::Closed)
+        ));
+    }
+
+    #[test]
+    fn reply_without_result_or_error_fails_the_request() {
+        let (transport, mut commands, mut replies) = pipes();
+        thread::scope(|scope| {
+            let pending =
+                scope.spawn(|| transport.send(None, "query", json!({}), Duration::from_secs(3)));
+            let command = read_command(&mut commands);
+            respond(&mut replies, json!({"id": command["id"]}));
+            assert!(
+                matches!(pending.join().unwrap(), Err(CdpError::Message(msg)) if msg.contains("neither result nor error"))
+            );
         });
     }
 }

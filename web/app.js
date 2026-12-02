@@ -50,6 +50,7 @@ export const ready = Promise.all([
   verifyRelease(),
   fetch('/os-config.json').then(r => (r.ok ? r.json() : DEFAULT_CONFIG)).catch(() => DEFAULT_CONFIG),
 ]).then(([, loaded]) => {
+  installDesktopActionBridge();
   configuration = loaded && loaded.branding ? loaded : DEFAULT_CONFIG;
   document.title = configuration.branding.name + configuration.branding.subtitle;
   const desc = document.querySelector('meta[name="description"]');
@@ -421,7 +422,6 @@ function installDesktopActionBridge() {
     }
   });
 }
-installDesktopActionBridge();
 
 async function open(path) {
   if (typeof path === 'string' && path.startsWith('/dev/snd/')) {

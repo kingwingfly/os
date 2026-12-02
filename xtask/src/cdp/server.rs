@@ -1,14 +1,17 @@
 //! Loopback HTTP fixtures with the isolation headers the browser OS requires.
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
+
+type EtagCache = Mutex<HashMap<(PathBuf, u64, SystemTime), String>>;
 
 pub struct StaticServer {
     address: SocketAddr,
@@ -33,7 +36,36 @@ impl StaticServer {
         let worker = thread::Builder::new()
             .name("cdp-http".into())
             .spawn(move || {
+                let (send, receive) = mpsc::sync_channel::<TcpStream>(128);
+                let receive = Mutex::new(receive);
+                let etags = EtagCache::default();
                 thread::scope(|scope| {
+                    for _ in 0..16 {
+                        scope.spawn(|| {
+                            loop {
+                                let next = receive.lock().unwrap().recv();
+                                let Ok(stream) = next else { break };
+                                if stopping.load(Ordering::Acquire) {
+                                    continue;
+                                }
+                                if stream
+                                    .set_read_timeout(Some(Duration::from_secs(5)))
+                                    .is_ok()
+                                    && stream
+                                        .set_write_timeout(Some(Duration::from_secs(15)))
+                                        .is_ok()
+                                {
+                                    let _ = serve(
+                                        &root,
+                                        boot_entries.as_deref(),
+                                        &etags,
+                                        &stream,
+                                        &stream,
+                                    );
+                                }
+                            }
+                        });
+                    }
                     for stream in listener.incoming() {
                         if stopping.load(Ordering::Acquire) {
                             break;
@@ -43,21 +75,11 @@ impl StaticServer {
                             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                             Err(_) => break,
                         };
-                        // An idle speculative connection must not block other asset requests.
-                        let root = &root;
-                        let entries = boot_entries.as_deref();
-                        scope.spawn(move || {
-                            if stream
-                                .set_read_timeout(Some(Duration::from_secs(5)))
-                                .is_ok()
-                                && stream
-                                    .set_write_timeout(Some(Duration::from_secs(15)))
-                                    .is_ok()
-                            {
-                                let _ = serve(root, entries, &stream, &stream);
-                            }
-                        });
+                        if send.send(stream).is_err() {
+                            break;
+                        }
                     }
+                    drop(send);
                 });
             })?;
         Ok(Self {
@@ -126,20 +148,20 @@ fn local_path(target: &str) -> Option<PathBuf> {
 }
 
 // Return an exclusive end for slicing. HTTP byte positions are inclusive.
-fn byte_range(range: &str, size: usize) -> Option<std::ops::Range<usize>> {
+fn byte_range(range: &str, size: u64) -> Option<std::ops::Range<u64>> {
     let (first, last) = range.strip_prefix("bytes=")?.split_once('-')?;
     if size == 0 {
         return None;
     }
     if first.is_empty() {
-        let count = last.parse::<usize>().ok()?;
+        let count = last.parse::<u64>().ok()?;
         return (count > 0).then(|| size.saturating_sub(count)..size);
     }
-    let start = first.parse::<usize>().ok()?;
+    let start = first.parse::<u64>().ok()?;
     let end = if last.is_empty() {
         size
     } else {
-        last.parse::<usize>().ok()?.saturating_add(1).min(size)
+        last.parse::<u64>().ok()?.saturating_add(1).min(size)
     };
     (start < end).then_some(start..end)
 }
@@ -148,30 +170,112 @@ const ISOLATION_HEADERS: &str = "Cross-Origin-Opener-Policy: same-origin\r\n\
     Cross-Origin-Embedder-Policy: require-corp\r\n\
     Cross-Origin-Resource-Policy: same-origin\r\n";
 
-fn response(
+fn response_headers(
     mut writer: impl Write,
     status: &str,
     headers: &str,
-    body: &[u8],
-    head: bool,
+    length: u64,
 ) -> io::Result<()> {
     write!(
         writer,
         "HTTP/1.1 {status}\r\n{ISOLATION_HEADERS}Connection: close\r\n{headers}"
     )?;
     if status != "304 Not Modified" {
-        write!(writer, "Content-Length: {}\r\n", body.len())?;
+        write!(writer, "Content-Length: {length}\r\n")?;
     }
     writer.write_all(b"\r\n")?;
-    if !head {
-        writer.write_all(body)?;
-    }
     writer.flush()
+}
+
+fn file_etag(
+    cache: &EtagCache,
+    path: PathBuf,
+    file: &mut File,
+    meta: &fs::Metadata,
+) -> io::Result<String> {
+    let key = (path, meta.len(), meta.modified()?);
+    if let Some(tag) = cache.lock().unwrap().get(&key) {
+        return Ok(tag.clone());
+    }
+    let mut hash = Sha256::new();
+    let mut buf = [0; 32 * 1024];
+    loop {
+        let len = file.read(&mut buf)?;
+        if len == 0 {
+            break;
+        }
+        hash.update(&buf[..len]);
+    }
+    let etag = format!("\"{}\"", os_image::hex(&hash.finalize()));
+    let mut cache = cache.lock().unwrap();
+    if cache.len() >= 4096 {
+        cache.clear();
+    } else {
+        cache.retain(|(path, ..), _| path != &key.0);
+    }
+    cache.insert(key, etag.clone());
+    Ok(etag)
+}
+
+#[derive(Default)]
+struct Request {
+    head: bool,
+    if_none_match: String,
+    if_range: Option<String>,
+    range: Option<String>,
+}
+
+impl Request {
+    fn respond(
+        &self,
+        mut writer: impl Write,
+        mut body: impl Read + Seek,
+        size: u64,
+        content_type: &str,
+        etag: &str,
+    ) -> io::Result<()> {
+        let mut headers =
+            format!("Content-Type: {content_type}\r\nETag: {etag}\r\nAccept-Ranges: bytes\r\n");
+        if self
+            .if_none_match
+            .split(',')
+            .map(str::trim)
+            .any(|v| v == "*" || v.strip_prefix("W/").unwrap_or(v) == etag)
+        {
+            return response_headers(writer, "304 Not Modified", &headers, 0);
+        }
+        let (status, span) = if let Some(range) = &self.range
+            && self.if_range.as_deref().is_none_or(|v| v == etag)
+        {
+            let Some(span) = byte_range(range, size) else {
+                headers.push_str(&format!("Content-Range: bytes */{size}\r\n"));
+                return response_headers(writer, "416 Range Not Satisfiable", &headers, 0);
+            };
+            headers.push_str(&format!(
+                "Content-Range: bytes {}-{}/{size}\r\n",
+                span.start,
+                span.end - 1
+            ));
+            ("206 Partial Content", span)
+        } else {
+            ("200 OK", 0..size)
+        };
+        let len = span.end - span.start;
+        response_headers(&mut writer, status, &headers, len)?;
+        if !self.head {
+            body.seek(SeekFrom::Start(span.start))?;
+            if io::copy(&mut body.take(len), &mut writer)? != len {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+        }
+        writer.flush()
+    }
 }
 
 fn serve(
     root: &Path,
     boot_entries: Option<&[u8]>,
+    etags: &EtagCache,
     stream: impl Read,
     writer: impl Write,
 ) -> io::Result<()> {
@@ -182,94 +286,74 @@ fn serve(
     let (Some(method), Some(target), Some("HTTP/1.1" | "HTTP/1.0")) =
         (fields.next(), fields.next(), fields.next())
     else {
-        return response(writer, "400 Bad Request", "", &[], false);
+        return response_headers(writer, "400 Bad Request", "", 0);
     };
-    let head = method == "HEAD";
-    if method != "GET" && !head {
-        return response(
-            writer,
-            "405 Method Not Allowed",
-            "Allow: GET, HEAD\r\n",
-            &[],
-            false,
-        );
+    let mut request = Request {
+        head: method == "HEAD",
+        ..Request::default()
+    };
+    if method != "GET" && !request.head {
+        return response_headers(writer, "405 Method Not Allowed", "Allow: GET, HEAD\r\n", 0);
     }
     let Some(path) = local_path(target) else {
-        return response(writer, "403 Forbidden", "", &[], head);
+        return response_headers(writer, "403 Forbidden", "", 0);
     };
-    let mut if_none_match = String::new();
-    let mut range = None;
     loop {
         line.clear();
         if reader.read_line(&mut line)? == 0 {
-            return response(writer, "400 Bad Request", "", &[], head);
+            return response_headers(writer, "400 Bad Request", "", 0);
         }
         if line == "\r\n" || line == "\n" {
             break;
         }
         let Some((name, value)) = line.split_once(':') else {
-            return response(writer, "400 Bad Request", "", &[], head);
+            return response_headers(writer, "400 Bad Request", "", 0);
         };
         if name.eq_ignore_ascii_case("If-None-Match") {
-            if_none_match.push(',');
-            if_none_match.push_str(value.trim());
+            request.if_none_match.push(',');
+            request.if_none_match.push_str(value.trim());
         } else if name.eq_ignore_ascii_case("Range") {
-            range = Some(value.trim().to_owned());
+            request.range = Some(value.trim().to_owned());
+        } else if name.eq_ignore_ascii_case("If-Range") {
+            // A repeated If-Range cannot be a single strong validator.
+            request.if_range = Some(match request.if_range {
+                Some(_) => String::new(),
+                None => value.trim().to_owned(),
+            });
         }
     }
-    let file;
-    let (body, content_type) = if path == Path::new("boot/entries")
+    if path == Path::new("boot/entries")
         && let Some(entries) = boot_entries
     {
-        (entries, "application/json")
-    } else {
-        let mut candidate = root.join(path);
-        if candidate.is_dir() {
-            candidate.push("index.html");
-        }
-        let Ok(file_path) = candidate.canonicalize() else {
-            return response(writer, "404 Not Found", "", &[], head);
-        };
-        if !file_path.starts_with(root) {
-            return response(writer, "403 Forbidden", "", &[], head);
-        }
-        if !file_path.is_file() {
-            return response(writer, "404 Not Found", "", &[], head);
-        }
-        file = match fs::read(&file_path) {
-            Ok(data) => data,
-            Err(_) => return response(writer, "404 Not Found", "", &[], head),
-        };
-        (file.as_slice(), mime(&file_path))
+        let etag = format!("\"{}\"", os_image::hex(&Sha256::digest(entries)));
+        return request.respond(
+            writer,
+            Cursor::new(entries),
+            entries.len() as u64,
+            "application/json",
+            &etag,
+        );
+    }
+    let mut candidate = root.join(path);
+    if candidate.is_dir() {
+        candidate.push("index.html");
+    }
+    let Ok(path) = candidate.canonicalize() else {
+        return response_headers(writer, "404 Not Found", "", 0);
     };
-    let hash: String = Sha256::digest(body)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    let etag = format!("\"{hash}\"");
-    let mut headers =
-        format!("Content-Type: {content_type}\r\nETag: {etag}\r\nAccept-Ranges: bytes\r\n");
-    if if_none_match
-        .split(',')
-        .map(str::trim)
-        .any(|v| v == "*" || v.strip_prefix("W/").unwrap_or(v) == etag)
-    {
-        return response(writer, "304 Not Modified", &headers, &[], head);
+    if !path.starts_with(root) {
+        return response_headers(writer, "403 Forbidden", "", 0);
     }
-    if let Some(range) = range {
-        let size = body.len();
-        let Some(span) = byte_range(&range, size) else {
-            headers.push_str(&format!("Content-Range: bytes */{size}\r\n"));
-            return response(writer, "416 Range Not Satisfiable", &headers, &[], head);
-        };
-        headers.push_str(&format!(
-            "Content-Range: bytes {}-{}/{size}\r\n",
-            span.start,
-            span.end - 1
-        ));
-        return response(writer, "206 Partial Content", &headers, &body[span], head);
+    if !path.is_file() {
+        return response_headers(writer, "404 Not Found", "", 0);
     }
-    response(writer, "200 OK", &headers, body, head)
+    let Ok(mut file) = File::open(&path) else {
+        return response_headers(writer, "404 Not Found", "", 0);
+    };
+    let meta = file.metadata()?;
+    let content_type = mime(&path);
+    let etag = file_etag(etags, path, &mut file, &meta)?;
+    request.respond(writer, file, meta.len(), content_type, &etag)
 }
 
 #[cfg(test)]
@@ -279,10 +363,15 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     fn request(root: &Path, request: &str) -> (String, String) {
+        cached_request(root, &EtagCache::default(), request)
+    }
+
+    fn cached_request(root: &Path, cache: &EtagCache, request: &str) -> (String, String) {
         let mut out = Vec::new();
         serve(
             root,
             Some(br#"["os-local.conf"]"#),
+            cache,
             request.as_bytes(),
             &mut out,
         )
@@ -335,6 +424,62 @@ mod tests {
         );
         assert!(headers.starts_with("HTTP/1.1 416"));
         assert!(headers.contains("Content-Range: bytes */6"));
+    }
+
+    #[test]
+    fn if_range_requires_the_exact_strong_etag() {
+        let tmp = TempDir::new("os-if-range").unwrap();
+        let root = tmp.path();
+        fs::write(root.join("index.html"), b"abcdef").unwrap();
+        let cache = EtagCache::default();
+        let (headers, _) = cached_request(root, &cache, "HEAD / HTTP/1.1\r\n\r\n");
+        let etag = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("ETag: "))
+            .unwrap();
+        for (validator, status, expected) in [
+            (etag.to_owned(), "206", "bc"),
+            (format!("W/{etag}"), "200", "abcdef"),
+            ("\"another-tag\"".to_string(), "200", "abcdef"),
+            (format!("W/{etag}\r\nIf-Range: {etag}"), "200", "abcdef"),
+        ] {
+            let (headers, body) = cached_request(
+                root,
+                &cache,
+                &format!("GET / HTTP/1.1\r\nRange: bytes=1-2\r\nIf-Range: {validator}\r\n\r\n"),
+            );
+            assert!(headers.starts_with(&format!("HTTP/1.1 {status}")));
+            assert_eq!(headers.contains("Content-Range:"), status == "206");
+            assert_eq!(body, expected);
+        }
+    }
+
+    #[test]
+    fn cached_etag_is_reused_for_head_and_ranges_and_invalidated_on_change() {
+        let tmp = TempDir::new("os-etag-cache").unwrap();
+        let path = tmp.path().join("index.html");
+        fs::write(&path, b"abcdef").unwrap();
+        let cache = EtagCache::default();
+        cached_request(tmp.path(), &cache, "GET / HTTP/1.1\r\n\r\n");
+        let meta = fs::metadata(&path).unwrap();
+        let key = (path.clone(), meta.len(), meta.modified().unwrap());
+        *cache.lock().unwrap().get_mut(&key).unwrap() = "\"cached\"".to_owned();
+        for (method, expected) in [("HEAD", ""), ("GET", "ef")] {
+            let (headers, body) = cached_request(
+                tmp.path(),
+                &cache,
+                &format!("{method} / HTTP/1.1\r\nRange: bytes=4-\r\nIf-Range: \"cached\"\r\n\r\n"),
+            );
+            assert!(headers.starts_with("HTTP/1.1 206"));
+            assert!(headers.contains("Content-Length: 2"));
+            assert!(headers.contains("ETag: \"cached\""));
+            assert_eq!(body, expected);
+        }
+        fs::write(path, b"changed").unwrap();
+        let (headers, body) = cached_request(tmp.path(), &cache, "GET / HTTP/1.1\r\n\r\n");
+        assert!(!headers.contains("ETag: \"cached\""));
+        assert_eq!(body, "changed");
+        assert!(!cache.lock().unwrap().contains_key(&key));
     }
 
     #[test]

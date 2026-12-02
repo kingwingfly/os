@@ -4,8 +4,9 @@ use serde_json::json;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -51,19 +52,50 @@ fn usable_path_binary(path: &Path) -> bool {
         && magic == *b"#!"
     {
         // Distro launchers can outlive their snap or installation directory.
-        return Command::new(Path::new(".").join(path))
-            .arg("--version")
-            .env_remove("DISPLAY")
-            .stdin(Stdio::null())
-            .output()
-            .is_ok_and(|out| {
-                out.status.success()
-                    && String::from_utf8_lossy(&out.stdout)
-                        .split_whitespace()
-                        .any(|word| word.as_bytes().first().is_some_and(u8::is_ascii_digit))
-            });
+        return probe_version(path, Duration::from_secs(3)).unwrap_or(false);
     }
     true
+}
+
+fn probe_version(path: &Path, timeout: Duration) -> io::Result<bool> {
+    let (output, stdout) = UnixStream::pair()?;
+    output.set_nonblocking(true)?;
+    let mut command = Command::new(Path::new(".").join(path));
+    command
+        .arg("--version")
+        .env_remove("DISPLAY")
+        .stdin(Stdio::null())
+        .stdout(OwnedFd::from(stdout))
+        .stderr(Stdio::null());
+    own_process_group(&mut command);
+    let mut child = command.spawn()?;
+    let deadline = Instant::now() + timeout;
+    let exited = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status.success()),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            _ => break None,
+        }
+    };
+    let success = match exited {
+        Some(ok) => ok,
+        None => {
+            kill_group_and_wait(&mut child);
+            false
+        }
+    };
+    if !success {
+        return Ok(false);
+    }
+    // A launcher can leave descendants holding stdout. Only inspect the version banner already written.
+    let mut banner = Vec::new();
+    match output.take(4096).read_to_end(&mut banner) {
+        Err(e) if e.kind() != io::ErrorKind::WouldBlock => return Err(e),
+        _ => {}
+    }
+    Ok(String::from_utf8_lossy(&banner)
+        .split_whitespace()
+        .any(|word| word.as_bytes().first().is_some_and(u8::is_ascii_digit)))
 }
 
 fn discover(
@@ -121,6 +153,33 @@ pub fn write_directory_permissions_prefs(profile_dir: &Path) -> io::Result<()> {
 
 unsafe extern "C" {
     fn dup2(oldfd: i32, newfd: i32) -> i32;
+    fn setpgid(pid: i32, pgid: i32) -> i32;
+    fn killpg(pgid: i32, sig: i32) -> i32;
+}
+
+fn own_process_group(command: &mut Command) {
+    // SAFETY: setpgid is async-signal-safe. The child becomes its own group leader before exec.
+    unsafe {
+        command.pre_exec(|| {
+            if setpgid(0, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+fn kill_group_and_wait(child: &mut Child) {
+    const SIGKILL: i32 = 9;
+    // SAFETY: the group was created by own_process_group with the child's positive PID as PGID.
+    if let Ok(pgid) = i32::try_from(child.id())
+        && pgid > 0
+    {
+        unsafe {
+            killpg(pgid, SIGKILL);
+        }
+    }
+    let _ = child.wait();
 }
 
 fn wire_pipe(command: &mut Command, child_read: RawFd, child_write: RawFd) {
@@ -207,6 +266,7 @@ impl Browser {
         let (child_read, writer) = io::pipe()?;
         let (reader, child_write) = io::pipe()?;
         let transport = Arc::new(Transport::new(reader, writer)?);
+        own_process_group(&mut command);
         wire_pipe(
             &mut command,
             child_read.as_raw_fd(),
@@ -234,18 +294,7 @@ impl Drop for Browser {
         let _ = self
             .transport
             .send(None, "Browser.close", json!({}), CLOSE_TIMEOUT);
-        let deadline = Instant::now() + CLOSE_TIMEOUT;
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
-                _ => {
-                    let _ = self.child.kill();
-                    break;
-                }
-            }
-        }
-        let _ = self.child.wait();
+        kill_group_and_wait(&mut self.child);
         // The profile is removed after the process releases its files.
     }
 }
@@ -314,6 +363,44 @@ mod tests {
             working
         );
         assert!(discover(None, None, None, false).is_err());
+    }
+
+    #[test]
+    fn hanging_version_probe_times_out() {
+        let tmp = TempDir::new("os-probe-timeout").unwrap();
+        let script = fixture(
+            tmp.path().join("chromium"),
+            b"#!/bin/sh\nsleep 30 & wait\n",
+            0o700,
+        );
+        let start = Instant::now();
+        assert!(!usable_path_binary(&script));
+        assert!((Duration::from_secs(3)..Duration::from_secs(10)).contains(&start.elapsed()));
+    }
+
+    #[test]
+    fn browser_drop_closes_pipes_in_descendant_processes() {
+        let (mut output, stdout) = io::pipe().unwrap();
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "sleep 30 & echo ready"]).stdout(stdout);
+        own_process_group(&mut command);
+        let child = command.spawn().unwrap();
+        drop(command);
+        let (transport, _, _) = crate::cdp::transport::test_pipe::pipes();
+        let browser = Browser {
+            child,
+            transport: Arc::new(transport),
+            _profile: TempDir::new("os-group").unwrap(),
+        };
+        let mut ready = [0; 6];
+        output.read_exact(&mut ready).unwrap();
+        assert_eq!(&ready, b"ready\n");
+        drop(browser);
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(output.read(&mut ready));
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap(), 0);
     }
 
     #[test]
