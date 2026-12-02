@@ -441,6 +441,69 @@ pub async fn walk(
         // Plain component(s): batch safely whenever names cannot hit a mountpoint or `/proc` link.
         let first = queue.pop_front().expect("checked non-empty");
         check_component(&first)?;
+
+        // Linux-VFS mountpoint fast-path for `CloudFs` root mounts (`/`): crossing a direct child
+        // mountpoint (`/usr`, `/run`, `/proc`, `/sys`, `/dev`, `/tmp`, `/boot`) resolves straight
+        // through the mount table with zero remote `/api/fs` round trips.
+        if !cur_pin.is_detached()
+            && cur_pin.fstype() == FsType::Cloud
+            && cur_handle.node == cur_pin.root_node()
+        {
+            if cur_ns.borrow().id() != cur_pin.ns_id() {
+                cur_ns = ns_for_pin(ns, proc_bridge, &cur_pin);
+            }
+            let fast_crossed = {
+                let ns_ref = cur_ns.borrow();
+                if cur_pin.id() == ns_ref.root_mount_id() {
+                    ns_ref
+                        .top_mount_at_name(cur_pin.id(), cur_handle.node, &first)
+                        .map(|(slot, root)| (slot.pin(), root))
+                } else {
+                    None
+                }
+            };
+            if let Some((top_pin, top_root)) = fast_crossed {
+                let is_last = queue.is_empty();
+                let step_info = Some((cur_pin.clone(), cur_handle.clone(), first));
+                if is_last && flags.contains(WalkFlags::UMOUNT_FINAL) {
+                    return Ok(WalkResult::Found {
+                        pin: top_pin,
+                        entry: Entry {
+                            handle: top_root,
+                            metadata: synthetic_mount_root_meta(),
+                        },
+                        magic: None,
+                        last_step: step_info,
+                    });
+                }
+                top_pin.guard_enter(cred)?;
+                let top_meta = top_pin
+                    .guard_op(cred, false, false, top_pin.fs().metadata(cred, &top_root))
+                    .await?;
+                cur_pin = top_pin;
+                cur_handle = top_root;
+                cur_meta = Some(top_meta);
+                cur_searchable = false;
+                last_step = step_info;
+                if queue.is_empty() {
+                    let meta = cur_meta.expect("populated");
+                    if (has_trailing_slash || must_be_dir) && !meta.is_dir() {
+                        return Err(Errno::ENOTDIR);
+                    }
+                    return Ok(WalkResult::Found {
+                        pin: cur_pin,
+                        entry: Entry {
+                            handle: cur_handle,
+                            metadata: meta,
+                        },
+                        magic: None,
+                        last_step,
+                    });
+                }
+                continue 'walk;
+            }
+        }
+
         let mut run = vec![first];
         {
             let ns_ref = cur_ns.borrow();

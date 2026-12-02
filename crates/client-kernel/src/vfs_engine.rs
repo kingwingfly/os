@@ -1525,6 +1525,14 @@ pub(crate) struct BootVfsOptions {
     pub(crate) boot_entry: Option<String>,
     #[serde(default, alias = "cmdline_override")]
     pub(crate) cmdline_override: Option<String>,
+    /// Direct BLS entry payload (e.g., an online Cloud Boot Preset not yet saved in local ESP).
+    #[serde(default, alias = "boot_entry_override")]
+    pub(crate) boot_entry_override: Option<abi::boot::BlsEntry>,
+    /// Optional explicit Cloud volume ID / tenant hint for `cowfs:sr:...` / `oci:sr:...` boots.
+    #[serde(default, alias = "cloud_volume_id")]
+    pub(crate) cloud_volume_id: Option<String>,
+    #[serde(default, alias = "cloud_tenant")]
+    pub(crate) cloud_tenant: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -2108,6 +2116,12 @@ pub(crate) struct VfsRuntime {
         Rc<cowfs::CowFs<crate::cowfs_bridge::JsCowfsStore, crate::cowfs_bridge::JsCowfsStore>>,
     >,
     pub(crate) root_dirty_guard: Option<crate::cowfs_bridge::DirtyFlushGuard>,
+    pub(crate) esp_cowfs: Option<
+        Rc<cowfs::CowFs<crate::cowfs_bridge::JsCowfsStore, crate::cowfs_bridge::JsCowfsStore>>,
+    >,
+    pub(crate) esp_dirty_guard: Option<crate::cowfs_bridge::DirtyFlushGuard>,
+    pub(crate) active_boot_entry: Option<abi::boot::ActiveBootEntry>,
+    pub(crate) stage1_failure: Option<abi::boot::Stage1Failure>,
     pub(crate) mounted_root: Option<crate::boot_stage::MountedRootInfo>,
     pub(crate) boot_profile: crate::boot_stage::BootProfile,
     pub(crate) boot_stage: crate::boot_stage::BootStage,
@@ -3287,6 +3301,10 @@ impl VfsRuntime {
             extra_cloud_mounts: HashMap::new(),
             root_cowfs: None,
             root_dirty_guard: None,
+            esp_cowfs: None,
+            esp_dirty_guard: None,
+            active_boot_entry: None,
+            stage1_failure: None,
             mounted_root: None,
             boot_profile: crate::boot_stage::BootProfile::default(),
             boot_stage: crate::boot_stage::BootStage::Stage1,
@@ -6521,7 +6539,7 @@ impl Kernel {
             let (target_uid, mut target_gid, mut target_groups) =
                 if let Some(ref target_user) = grant.user {
                     let acc = self
-                        .resolve_local_user_account(&vfs, target_user)
+                        .with_page_scope(false, self.resolve_local_user_account(&vfs, target_user))
                         .await
                         .map_err(map_errno)?;
                     (acc.uid, acc.gid, acc.groups)
@@ -6530,7 +6548,8 @@ impl Kernel {
                     (id.id, id.group, id.groups.iter().copied().collect())
                 };
             if let Some(ref target_group) = grant.group {
-                let resolved_gid = resolve_local_group_gid(&vfs, target_group)
+                let resolved_gid = self
+                    .with_page_scope(false, resolve_local_group_gid(&vfs, target_group))
                     .await
                     .map_err(map_errno)?;
                 target_gid = resolved_gid;
@@ -6559,7 +6578,36 @@ impl Kernel {
                     .map_err(|e| map_errno(e.errno))?
             };
             crate::revoke_remote_tokens_state(&self.state, revoked).await;
-            let _ = self.proc_set_creds(pid, target_uid, target_gid, target_groups, None, false);
+            let enable_cloud_root_access = {
+                let mut st = self.state.borrow_mut();
+                let ok = st.cloud_root_active
+                    && target_uid != os_core::permissions::GUEST
+                    && st.cloud_session.as_ref().is_some_and(|cs| {
+                        !cs.revoked
+                            && cs.scope.cloud_fs
+                            && (target_uid == cs.local_uid || target_uid == 0)
+                    });
+                if ok {
+                    let host = st
+                        .table
+                        .proc(pid)
+                        .map(|p| p.owner_host.clone())
+                        .unwrap_or_else(|| "browser".into());
+                    let ep = st.account_epoch;
+                    st.proc_account_epoch.insert(pid, ep);
+                    st.table.enable_cloud_root_service_access(&host, pid).is_ok()
+                } else {
+                    false
+                }
+            };
+            let _ = self.proc_set_creds(
+                pid,
+                target_uid,
+                target_gid,
+                target_groups,
+                None,
+                enable_cloud_root_access,
+            );
         }
         {
             let mut rt = self.vfs_rt.borrow_mut();

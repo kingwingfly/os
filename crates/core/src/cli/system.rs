@@ -426,3 +426,81 @@ impl Manual for Cryptsetup {
     ];
     const SEE: &'static [&'static str] = &["mount", "findmnt", "bootctl"];
 }
+
+/// initialize a mounted local volume or Cloud sysroot as a bootable OS root
+///
+/// Mirrors Arch Linux's `pacstrap` workflow for an immutable `/usr` DDI OS: writes the base
+/// Linux FHS hierarchy, usr-merge symlinks (`/bin -> usr/bin`), `/etc/{passwd,group,shadow,
+/// sudoers,os-release,hostname,fstab,crypttab}`, and optionally installs a BLS entry into `/boot`.
+#[derive(Parser, Debug)]
+#[command(
+    name = "os-strap",
+    override_usage = "os-strap TARGET_DIR [--root SPEC] [--subvol NAME] [--usr SPEC|none] [--boot-entry ID] [--set-default]"
+)]
+pub struct OsStrap {
+    #[arg(
+        value_name = "ARGS",
+        trailing_var_arg = true,
+        allow_hyphen_values = true
+    )]
+    pub args: Vec<String>,
+}
+impl Manual for OsStrap {
+    const SECTION: Section = Section::Files;
+    const NEEDS: &'static str = "Write access to TARGET_DIR (and root for writing /boot entries).";
+    const EXAMPLES: &'static [(&'static str, &'static str)] = &[
+        ("sudo os-strap /mnt/alt --root cowfs:UUID=vol-1 --subvol @alt --boot-entry os-alt.conf", "bootstrap an alternate subvolume and add a BLS entry"),
+    ];
+    const SEE: &'static [&'static str] = &["genfstab", "bootctl", "mount", "sysrootctl"];
+}
+
+/// generate /etc/fstab entries from active mounts under a target directory
+#[derive(Parser, Debug)]
+#[command(name = "genfstab", override_usage = "genfstab [-U] TARGET_DIR")]
+pub struct Genfstab {
+    #[arg(
+        value_name = "ARGS",
+        trailing_var_arg = true,
+        allow_hyphen_values = true
+    )]
+    pub args: Vec<String>,
+}
+impl Manual for Genfstab {
+    const SECTION: Section = Section::Files;
+    const NEEDS: &'static str = "Public read access to /proc/self/mountinfo.";
+    const EXAMPLES: &'static [(&'static str, &'static str)] = &[
+        ("genfstab -U /mnt/alt >> /mnt/alt/etc/fstab", "generate fstab entries for /mnt/alt"),
+    ];
+    const SEE: &'static [&'static str] = &["os-strap", "findmnt", "mount"];
+}
+
+/// cleanly shut down services, unmount filesystems, and reboot the system
+#[derive(Parser, Debug)]
+#[command(name = "reboot", override_usage = "reboot [--boot-menu]")]
+pub struct Reboot {
+    /// pause in the Stage 0 Boot Menu on the next boot
+    #[arg(long = "boot-menu", alias = "firmware-setup")]
+    pub boot_menu: bool,
+}
+impl Manual for Reboot {
+    const SECTION: Section = Section::Terminal;
+    const NEEDS: &'static str = "Root (sudo).";
+    const EXAMPLES: &'static [(&'static str, &'static str)] = &[
+        ("sudo reboot", "perform an ordered shutdown and reboot"),
+        ("sudo reboot --boot-menu", "reboot and pause at the Stage 0 Boot Menu"),
+    ];
+    const SEE: &'static [&'static str] = &["poweroff", "service", "bootctl"];
+}
+
+/// cleanly shut down services, unmount filesystems, and power off the system
+#[derive(Parser, Debug)]
+#[command(name = "poweroff", override_usage = "poweroff")]
+pub struct Poweroff {}
+impl Manual for Poweroff {
+    const SECTION: Section = Section::Terminal;
+    const NEEDS: &'static str = "Root (sudo).";
+    const EXAMPLES: &'static [(&'static str, &'static str)] = &[
+        ("sudo poweroff", "perform an ordered shutdown and power off"),
+    ];
+    const SEE: &'static [&'static str] = &["reboot", "service"];
+}

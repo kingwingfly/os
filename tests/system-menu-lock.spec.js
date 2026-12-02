@@ -80,9 +80,11 @@ test('2. clickable top-left wordmark opens macOS-style System Menu and locks/unl
   await expect(menu.getByRole('menuitem', { name: /Lock Screen/ })).toBeVisible();
   await expect(menu.getByRole('menuitem', { name: 'Switch Local Account…' })).toBeVisible();
   await expect(menu.getByRole('menuitem', { name: 'Cloud & Session Picker…' })).toBeVisible();
-  await expect(menu.getByRole('menuitem', { name: 'Restart Graphical Session' })).toBeVisible();
-  // Simplified menu must NOT include app launchers.
-  await expect(menu.getByRole('menuitem', { name: /Mounts|Applications|Terminal Shell/ })).toHaveCount(0);
+  await expect(menu.getByRole('menuitem', { name: 'Reboot…' })).toBeVisible();
+  await expect(menu.getByRole('menuitem', { name: 'Reboot to Boot Menu' })).toBeVisible();
+  await expect(menu.getByRole('menuitem', { name: 'Power Off' })).toBeVisible();
+  // Simplified menu must NOT include app launchers or "Restart Graphical Session" (#128).
+  await expect(menu.getByRole('menuitem', { name: /Mounts|Applications|Terminal Shell|Restart Graphical Session/ })).toHaveCount(0);
 
   // "About This OS" opens Settings.
   await menu.getByRole('menuitem', { name: 'About This OS' }).click();

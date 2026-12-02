@@ -114,6 +114,9 @@ const WRITING: &[&str] = &[
     "mount",
     "umount",
     "bootctl",
+    "os-strap",
+    "reboot",
+    "poweroff",
     "cryptsetup",
     "chroot",
     "switch_root",
@@ -184,6 +187,10 @@ pub const UTILITIES: &[&str] = &[
     "findmnt",
     "mountctl",
     "bootctl",
+    "os-strap",
+    "genfstab",
+    "reboot",
+    "poweroff",
     "cryptsetup",
     "chroot",
     "switch_root",
@@ -312,6 +319,10 @@ mod tests {
             assert_eq!(super::program(util), None);
         }
         assert!(super::writes("bootctl"));
+        assert!(super::writes("os-strap"));
+        assert!(!super::writes("genfstab"));
+        assert!(super::writes("reboot"));
+        assert!(super::writes("poweroff"));
         assert!(super::writes("cryptsetup"));
         assert!(!super::writes("iamctl"));
         assert!(!super::writes("sysrootctl"));

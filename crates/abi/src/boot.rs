@@ -26,6 +26,11 @@ pub const BOOT_DEFAULT_ENTRY_ID: &str = "os-local.conf";
 pub const BOOT_DEFAULT_KERNEL_PATH: &str = "/boot/vmlinuz-os-wasm";
 pub const BOOT_DEFAULT_INITRD_PATH: &str = "/boot/initramfs-os.img";
 
+/// Deterministic volume UUID for the dedicated local EFI System Partition (`/boot`).
+pub const ESP_VOLUME_ID: &str = "os-esp-boot-v1";
+/// Canonical immutable `/usr` DDI selector referring to the active Release v2 base image.
+pub const OS_USR_IMAGE_CURRENT: &str = "current";
+
 pub const FSTAB_PATH: &str = "/etc/fstab";
 pub const CRYPTTAB_PATH: &str = "/etc/crypttab";
 pub const CRYPT_KEYS_DIR: &str = "/etc/cryptsetup-keys.d";
@@ -613,7 +618,9 @@ pub fn default_local_bls_entry(volume_uuid: Option<&str>, version: &str) -> BlsE
         sort_key: Some("os".into()),
         linux: "/vmlinuz-os-wasm".into(),
         initrd: vec!["/initramfs-os.img".into()],
-        options: vec![format!("{root_arg} rw rootflags=subvol=@ init=/usr/bin/init")],
+        options: vec![format!(
+            "{root_arg} rw rootflags=subvol=@ os.usr={OS_USR_IMAGE_CURRENT} init=/usr/bin/init"
+        )],
         architecture: Some("wasm32".into()),
     }
 }
@@ -637,10 +644,291 @@ pub fn cloud_sysroot_bls_entry(
         linux: "/vmlinuz-os-wasm".into(),
         initrd: vec!["/initramfs-os.img".into()],
         options: vec![format!(
-            "root={backing}:sr:{org_slug}:{ns_slug}:{sr_slug} {rw_flag} init=/usr/bin/init fallback={BOOT_DEFAULT_ENTRY_ID}"
+            "root={backing}:sr:{org_slug}:{ns_slug}:{sr_slug} {rw_flag} os.usr={OS_USR_IMAGE_CURRENT} init=/usr/bin/init"
         )],
         architecture: Some("wasm32".into()),
     }
+}
+
+// ============================================================================
+// Stage 0 / Stage 1 Root Target, DDI `/usr` Declaration, & Failure DTOs (#128)
+// ============================================================================
+
+/// Parsed `root=` + `rootflags=` + `ro`/`rw` boot root specification from a BLS cmdline.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RootTarget {
+    /// Browser-local OPFS `os-cowfs` volume (`root=cowfs:UUID=<uuid>` or `root=UUID=<uuid>`).
+    /// `volume_uuid == None` denotes `UUID=auto` (primary local OS volume).
+    CowfsLocal {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        volume_uuid: Option<String>,
+        subvol: String,
+        read_only: bool,
+    },
+    /// Multi-writer CloudFS sysroot (`root=cloudfs:sr:<org>:<ns>:<slug>` or `root=cloudfs:default`).
+    CloudFs {
+        org_slug: String,
+        namespace_slug: String,
+        slug: String,
+        read_only: bool,
+    },
+    /// Remote `StorageVolume` `os-cowfs` sysroot (`root=cowfs:sr:<org>:<ns>:<slug>`).
+    RemoteCowfs {
+        org_slug: String,
+        namespace_slug: String,
+        slug: String,
+        subvol: String,
+        read_only: bool,
+    },
+    /// OCI-backed remote `os-cowfs` sysroot (`root=oci:sr:<org>:<ns>:<slug>`).
+    Oci {
+        org_slug: String,
+        namespace_slug: String,
+        slug: String,
+        subvol: String,
+        read_only: bool,
+    },
+    /// In-memory ephemeral `tmpfs` root (`root=tmpfs:ephemeral` or `root=ephemeral`).
+    Ephemeral,
+}
+
+impl RootTarget {
+    pub fn is_cloud(&self) -> bool {
+        matches!(
+            self,
+            Self::CloudFs { .. } | Self::RemoteCowfs { .. } | Self::Oci { .. }
+        )
+    }
+
+    pub fn cloud_sysroot_coords(&self) -> Option<(&str, &str, &str)> {
+        match self {
+            Self::CloudFs {
+                org_slug,
+                namespace_slug,
+                slug,
+                ..
+            }
+            | Self::RemoteCowfs {
+                org_slug,
+                namespace_slug,
+                slug,
+                ..
+            }
+            | Self::Oci {
+                org_slug,
+                namespace_slug,
+                slug,
+                ..
+            } => Some((org_slug, namespace_slug, slug)),
+            _ => None,
+        }
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        match self {
+            Self::CowfsLocal { read_only, .. }
+            | Self::CloudFs { read_only, .. }
+            | Self::RemoteCowfs { read_only, .. }
+            | Self::Oci { read_only, .. } => *read_only,
+            Self::Ephemeral => false,
+        }
+    }
+}
+
+/// Structured Stage 1 boot failure returned to Stage 0 Boot Menu (never silently hidden).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage1FailureKind {
+    CloudAuthRequired,
+    CloudOffline,
+    CloudAccessDenied,
+    NotBootable,
+    SubvolMissing,
+    VolumeMissing,
+    MountFailed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stage1Failure {
+    pub kind: Stage1FailureKind,
+    pub entry_id: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_spec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Parse a `key=value` parameter from a Linux kernel command line (last occurrence wins).
+pub fn cmdline_param(cmdline: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}=");
+    cmdline
+        .split_whitespace()
+        .rev()
+        .find_map(|tok| tok.strip_prefix(&prefix).map(str::to_string))
+}
+
+/// Check if a standalone flag (e.g. `ro`, `rw`, `quiet`) is present on the kernel command line.
+pub fn cmdline_has_flag(cmdline: &str, flag: &str) -> bool {
+    cmdline.split_whitespace().any(|tok| tok == flag)
+}
+
+/// Resolve the init executable path from cmdline (`init=...`, defaulting to `"/usr/bin/init"`).
+pub fn parse_init_from_cmdline(cmdline: &str) -> String {
+    cmdline_param(cmdline, "init")
+        .filter(|p| p.starts_with('/') && !p.contains(".."))
+        .unwrap_or_else(|| "/usr/bin/init".to_string())
+}
+
+/// Parse `rd.luks.name=<uuid>=<mapper>` tokens from a kernel command line (Arch/systemd style).
+pub fn parse_rd_luks_from_cmdline(cmdline: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for tok in cmdline.split_whitespace() {
+        if let Some(rest) = tok.strip_prefix("rd.luks.name=")
+            && let Some((dev, mapper)) = rest.split_once('=')
+            && !dev.is_empty()
+            && valid_mapper_name(mapper)
+        {
+            out.push((dev.to_string(), mapper.to_string()));
+        }
+    }
+    out
+}
+
+/// Parse `root=` + `rootflags=` + `ro`/`rw` from a kernel command line into a [`RootTarget`].
+pub fn parse_root_target_from_cmdline(cmdline: &str) -> Result<RootTarget, String> {
+    let root_raw = cmdline_param(cmdline, "root")
+        .ok_or_else(|| "missing root= kernel parameter".to_string())?;
+    let rootflags = cmdline_param(cmdline, "rootflags").unwrap_or_default();
+
+    let mut subvol = "@".to_string();
+    let mut read_only = false;
+    for tok in cmdline.split_whitespace() {
+        match tok {
+            "ro" => read_only = true,
+            "rw" => read_only = false,
+            _ => {}
+        }
+    }
+    for opt in rootflags.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(sv) = opt.strip_prefix("subvol=") {
+            let trimmed = sv.trim_start_matches('/');
+            if !trimmed.is_empty() {
+                subvol = trimmed.to_string();
+            }
+        } else if opt == "ro" {
+            read_only = true;
+        } else if opt == "rw" {
+            read_only = false;
+        }
+    }
+
+    if root_raw == "ephemeral" || root_raw == "tmpfs:ephemeral" {
+        return Ok(RootTarget::Ephemeral);
+    }
+
+    if let Some(rest) = root_raw
+        .strip_prefix("cowfs:UUID=")
+        .or_else(|| root_raw.strip_prefix("UUID="))
+    {
+        if rest.is_empty() {
+            return Err("empty root=UUID= value".to_string());
+        }
+        let volume_uuid = if rest == "auto" {
+            None
+        } else {
+            Some(rest.to_string())
+        };
+        return Ok(RootTarget::CowfsLocal {
+            volume_uuid,
+            subvol,
+            read_only,
+        });
+    }
+
+    let parse_sr_triplet = |s: &str| -> Result<(String, String, String), String> {
+        if s == "default" {
+            return Ok(("default".into(), "default".into(), "default".into()));
+        }
+        let body = s.strip_prefix("sr:").unwrap_or(s);
+        let parts: Vec<&str> = body.split(':').collect();
+        if parts.len() == 3
+            && parts.iter().all(|p| crate::sysroot::valid_slug(p))
+        {
+            Ok((parts[0].into(), parts[1].into(), parts[2].into()))
+        } else {
+            Err(format!("invalid sysroot coordinate '{s}' (expected sr:<org>:<ns>:<slug>)"))
+        }
+    };
+
+    if let Some(rest) = root_raw.strip_prefix("cloudfs:") {
+        let (org_slug, namespace_slug, slug) = parse_sr_triplet(rest)?;
+        return Ok(RootTarget::CloudFs {
+            org_slug,
+            namespace_slug,
+            slug,
+            read_only,
+        });
+    }
+
+    if let Some(rest) = root_raw.strip_prefix("cowfs:sr:") {
+        let (org_slug, namespace_slug, slug) = parse_sr_triplet(rest)?;
+        return Ok(RootTarget::RemoteCowfs {
+            org_slug,
+            namespace_slug,
+            slug,
+            subvol,
+            read_only,
+        });
+    }
+
+    if let Some(rest) = root_raw.strip_prefix("oci:sr:") {
+        let (org_slug, namespace_slug, slug) = parse_sr_triplet(rest)?;
+        return Ok(RootTarget::Oci {
+            org_slug,
+            namespace_slug,
+            slug,
+            subvol,
+            read_only,
+        });
+    }
+
+    Err(format!("unsupported root= specification '{root_raw}'"))
+}
+
+/// Determine whether a sysroot explicitly declares an immutable `/usr` DDI image via either
+/// BLS cmdline (`os.usr=<spec>`) or `/etc/fstab` (`<spec> /usr image ...`).
+///
+/// Returns `None` if neither is declared — enforcing strict Linux bootability (plain data
+/// volumes without `/usr/bin/init` and without an explicit `/usr` DDI declaration refuse to boot).
+pub fn parse_usr_image_spec(cmdline: &str, fstab_text: Option<&str>) -> Option<String> {
+    if let Some(spec) = cmdline_param(cmdline, "os.usr") {
+        let trimmed = spec.trim();
+        if !trimmed.is_empty() && trimmed != "none" {
+            return Some(trimmed.to_string());
+        }
+        if trimmed == "none" {
+            return None;
+        }
+    }
+    if let Some(raw) = fstab_text {
+        for entry in parse_fstab(raw) {
+            if entry.file.trim_end_matches('/') == "/usr" && entry.vfstype == "image" {
+                let opts = entry.parsed_options();
+                if let Some(tok) = opts.raw_tokens.iter().find_map(|t| t.strip_prefix("os.usr="))
+                    && !tok.is_empty()
+                {
+                    return Some(tok.to_string());
+                }
+                if !entry.spec.is_empty() {
+                    return Some(entry.spec);
+                }
+                return Some(OS_USR_IMAGE_CURRENT.to_string());
+            }
+        }
+    }
+    None
 }
 
 // ============================================================================
@@ -887,6 +1175,76 @@ pub fn default_fstab(root_uuid: Option<&str>) -> String {
             options: "rw,relatime,subvol=@".into(),
             freq: 0,
             passno: 1,
+        },
+        FstabEntry {
+            spec: format!("UUID={ESP_VOLUME_ID}"),
+            file: BOOT_DIR.into(),
+            vfstype: "cowfs".into(),
+            options: "rw,relatime,subvol=@".into(),
+            freq: 0,
+            passno: 2,
+        },
+        FstabEntry {
+            spec: "os-base".into(),
+            file: "/usr".into(),
+            vfstype: "image".into(),
+            options: format!("ro,os.usr={OS_USR_IMAGE_CURRENT}"),
+            freq: 0,
+            passno: 0,
+        },
+        FstabEntry {
+            spec: "tmpfs".into(),
+            file: "/tmp".into(),
+            vfstype: "tmpfs".into(),
+            options: "rw,nosuid,nodev,mode=1777".into(),
+            freq: 0,
+            passno: 0,
+        },
+        FstabEntry {
+            spec: "cloud-public".into(),
+            file: "/mnt/public".into(),
+            vfstype: "sharefs".into(),
+            options: "ro,nosuid,nodev,nofail,_netdev".into(),
+            freq: 0,
+            passno: 0,
+        },
+    ])
+}
+
+pub fn default_cloud_fstab(root_spec: &str, backing: &str, read_only: bool) -> String {
+    let vfstype = match backing {
+        "cowfs" | "oci" => "cowfs",
+        _ => "cloudfs",
+    };
+    let root_opts = if read_only {
+        "ro,_netdev"
+    } else {
+        "rw,_netdev"
+    };
+    format_fstab(&[
+        FstabEntry {
+            spec: root_spec.into(),
+            file: "/".into(),
+            vfstype: vfstype.into(),
+            options: root_opts.into(),
+            freq: 0,
+            passno: 1,
+        },
+        FstabEntry {
+            spec: format!("UUID={ESP_VOLUME_ID}"),
+            file: BOOT_DIR.into(),
+            vfstype: "cowfs".into(),
+            options: "rw,relatime,subvol=@".into(),
+            freq: 0,
+            passno: 2,
+        },
+        FstabEntry {
+            spec: "os-base".into(),
+            file: "/usr".into(),
+            vfstype: "image".into(),
+            options: format!("ro,os.usr={OS_USR_IMAGE_CURRENT}"),
+            freq: 0,
+            passno: 0,
         },
         FstabEntry {
             spec: "tmpfs".into(),
@@ -2114,5 +2472,94 @@ data /var/lib/data.luks /etc/cryptsetup-keys.d/data.key luks2,allow-discards,tri
         let mut tampered_payload = valid.clone();
         *tampered_payload.last_mut().unwrap() ^= 0x01;
         assert!(luks_open(&tampered_payload, b"pass").is_err());
+    }
+
+    #[test]
+    fn root_target_and_usr_ddi_parsing_follow_linux_bls_and_fstab() {
+        assert_eq!(
+            parse_root_target_from_cmdline(
+                "BOOT_IMAGE=/boot/vmlinuz-os-wasm root=cowfs:UUID=vol-123 rw rootflags=subvol=@work,compress=zstd os.usr=current init=/usr/bin/init"
+            )
+            .unwrap(),
+            RootTarget::CowfsLocal {
+                volume_uuid: Some("vol-123".into()),
+                subvol: "@work".into(),
+                read_only: false,
+            }
+        );
+        assert_eq!(
+            parse_root_target_from_cmdline("root=UUID=auto ro rootflags=subvol=/@ro").unwrap(),
+            RootTarget::CowfsLocal {
+                volume_uuid: None,
+                subvol: "@ro".into(),
+                read_only: true,
+            }
+        );
+        assert_eq!(
+            parse_root_target_from_cmdline("root=cloudfs:sr:acme:prod:app rw").unwrap(),
+            RootTarget::CloudFs {
+                org_slug: "acme".into(),
+                namespace_slug: "prod".into(),
+                slug: "app".into(),
+                read_only: false,
+            }
+        );
+        assert_eq!(
+            parse_root_target_from_cmdline("root=cowfs:sr:acme:dev:box ro rootflags=subvol=@snap")
+                .unwrap(),
+            RootTarget::RemoteCowfs {
+                org_slug: "acme".into(),
+                namespace_slug: "dev".into(),
+                slug: "box".into(),
+                subvol: "@snap".into(),
+                read_only: true,
+            }
+        );
+        assert_eq!(
+            parse_root_target_from_cmdline("root=oci:sr:acme:prod:img rw").unwrap(),
+            RootTarget::Oci {
+                org_slug: "acme".into(),
+                namespace_slug: "prod".into(),
+                slug: "img".into(),
+                subvol: "@".into(),
+                read_only: false,
+            }
+        );
+        assert_eq!(
+            parse_root_target_from_cmdline("root=tmpfs:ephemeral").unwrap(),
+            RootTarget::Ephemeral
+        );
+        assert!(parse_root_target_from_cmdline("quiet").is_err());
+        assert!(parse_root_target_from_cmdline("root=cloudfs:bad/slug").is_err());
+
+        // Strict `/usr` DDI resolution: cmdline `os.usr=` > `/etc/fstab` `/usr image` > None.
+        let local_fstab = default_fstab(Some("vol-123"));
+        assert_eq!(
+            parse_usr_image_spec("root=cowfs:UUID=vol-123 rw", Some(&local_fstab)).as_deref(),
+            Some("current")
+        );
+        assert_eq!(
+            parse_usr_image_spec("root=cowfs:UUID=vol-123 os.usr=release:abc", None).as_deref(),
+            Some("release:abc")
+        );
+        assert_eq!(
+            parse_usr_image_spec("root=cowfs:UUID=vol-123 os.usr=none", Some(&local_fstab)),
+            None
+        );
+        assert_eq!(
+            parse_usr_image_spec("root=cloudfs:sr:acme:prod:data rw", None),
+            None
+        );
+
+        // Arch-style rd.luks.name parsing.
+        assert_eq!(
+            parse_rd_luks_from_cmdline(
+                "rd.luks.name=1d07ec29-c1c1-49c6-ab14-4f1897a042b1=CRYPT root=/dev/mapper/CRYPT"
+            ),
+            vec![(
+                "1d07ec29-c1c1-49c6-ab14-4f1897a042b1".into(),
+                "CRYPT".into()
+            )]
+        );
     }
 }

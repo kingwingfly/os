@@ -155,6 +155,32 @@ impl MountNamespace {
         })
     }
 
+    /// Resolve a direct child mount attached at `(parent_mount, dir_node, name)` to the topmost
+    /// visible mount `(slot, root_handle)` without querying the underlying filesystem.
+    pub fn top_mount_at_name(
+        &self,
+        parent_mount: MountId,
+        dir_node: NodeId,
+        name: &str,
+    ) -> Option<(Rc<MountSlot>, Handle)> {
+        if !self.may_be_mountpoint_name(parent_mount, name) {
+            return None;
+        }
+        let mp_node = self.mounts.values().find_map(|entry| {
+            entry.parent.as_ref().and_then(|att| {
+                if att.parent_pin.id() == parent_mount
+                    && att.mp_parent_node == Some(dir_node)
+                    && att.mp_name.as_deref() == Some(name)
+                {
+                    Some(att.mountpoint.node)
+                } else {
+                    None
+                }
+            })
+        })?;
+        self.top_mount_at(parent_mount, mp_node)
+    }
+
     fn register_attachment_indices(&mut self, child_id: MountId, att: &MountAttachment) {
         let parent_id = att.parent_pin.id();
         self.children

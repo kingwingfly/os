@@ -5,35 +5,38 @@
 OS boots 100% locally and offline by default without requiring cloud credentials or outbound network calls.
 
 ### Stage 0 — Browser Host / Bootloader
-- **Dedicated kernel Worker** (`web/kernel/protocol.js`, `web/kernel/client.js`, `web/console-window.js`): each tab owns a dedicated `client-kernel.js` Web Worker running `client_kernel_bg.wasm`.
-- **BootProfile & Release v2**: loads `BootProfile` from IndexedDB (`os-boot-profile-v1`: root volume UUID, `ForkOnBusy`/`Exclusive` writer mode, release generation, `default_user`, `recovery`). When an offline Release v2 is installed, `web/kernel/offline-installer.js` verifies Ed25519 signatures and SHA-256 digests for `Initramfs`, `RootTemplate`, `Base`, and `Sysext`/`Confext` images offline.
-- **Stage 0 overrides & interactive `systemd-boot` menu**:
-  - URL query params (`?boot_entry=<id>&cmdline=<opts>`) or `sessionStorage['os-boot-override']` pass one-shot boot overrides into Stage 1.
-  - Standalone `/console.html` exposes an interactive `systemd-boot` Boot Menu (`Boot Menu` button, `?bootmenu=1`, or `timeout menu-force`): `↑`/`↓` select entry, `e` live-edit kernel command line, `d` set default in `/boot/loader/loader.conf`, `Enter` reboot into selected entry, `Esc` close.
+- **Dedicated kernel Worker** (`web/kernel/protocol.js`, `web/kernel/client.js`, `web/stage0-menu.js`, `web/console-window.js`): each tab owns a dedicated `client-kernel.js` Web Worker running `client_kernel_bg.wasm`.
+- **Independent local `/boot` ESP (`os-esp-boot-v1`)**: Stage 0 opens the dedicated local `os-cowfs` ESP volume (`ESP_VOLUME_ID = "os-esp-boot-v1"`, migrated non-destructively once from legacy `/boot` inside local `@`) **before** touching any root volume, and Stage 1 mounts it at `/boot` regardless of which `/` sysroot boots so `bootctl` always manages one unified boot menu.
+- **BootProfile & Release v2**: loads `BootProfile` from IndexedDB (`os-boot-profile-v1`: root volume UUID, `ForkOnBusy`/`Exclusive` writer mode, release generation, `default_user`, `recovery`). When an offline Release v2 is installed, `web/kernel/offline-installer.js` verifies Ed25519 signatures and SHA-256 digests offline.
+- **Interactive `systemd-boot` Stage 0 Boot Menu on `/` and `/console.html`**:
+  - Opens directly on `/` when `/boot/loader/loader.conf` has `timeout > 0` or `timeout menu-force`, Space/Esc is held during load, **Reboot to Boot Menu** (`reboot --boot-menu`), `?boot_menu=1`, or Stage 1 fails.
+  - Lists local `/boot/loader/entries/*.conf` entries offline-first (0 network RPCs), and when open online & signed in merges bootable Cloud sysroots (`labels["os.bootable"] == "true"`) as dynamic **Cloud Boot Presets** (bootable directly or saveable into local `/boot` via `s`).
+  - Supports `↑`/`↓` selection, `Enter` boot, `e` live kernel cmdline edit, `d` set default in `/boot`, and inline Cloud Sign-In + Retry + one-click local fallback on Cloud boot failure.
 
-### Stage 1 — Initramfs, `os-cowfs`, `/boot` BLS, & `/etc/crypttab`
+### Stage 1 — Initramfs, Genuine `root=` Dispatch, Strict DDI Bootability, & `/etc/crypttab`
 Implemented in `crates/client-kernel/src/{cloud_session,boot_stage,linux_boot}.rs` and `crates/abi/src/boot.rs`:
 
 1. Mounts Stage 1 `tmpfs` `/`, `/proc` (`ProcFs`), `/sys` (`SysFs` + `/sys/fs/cgroup` `cgroup2`, `/sys/kernel/security` `securityfs`, `/sys/kernel/debug` `debugfs`), `/dev` (`DevTmpFs` + `/dev/pts`, `/dev/shm`, `/dev/mqueue`), and `/run` (`tmpfs`).
-2. Checks `os-cowfs` format version (`EPROTONOSUPPORT` → Stage 1 Recovery without wiping user data) and runs `cowfsck` (corruption → Stage 1 Recovery with snapshot rollback).
-3. On first boot, seeds `RootTemplate` into `@` and `@home` and CAS-claims the new `volume_uuid`. On busy primary volumes, `ForkOnBusy` opens an O(1) copy-on-write fork (pruned on clean shutdown if unmodified).
-4. Mounts `/sysroot` (`cowfs`), `/sysroot/home` (`@home`), `/sysroot/usr` (signed read-only composed `ImageFs`), and `/sysroot/tmp` (`tmpfs` `01777,nosuid,nodev`).
-5. **Linux `/boot` BLS Type #1** (non-destructively ensured only on writable primary roots so read-only and unmodified `ForkOnBusy` forks stay untouched):
-   - Layout: `/boot/loader/loader.conf`, `/boot/loader/entries/*.conf`, `/boot/loader/oneshot`, `/boot/vmlinuz-os-wasm`, `/boot/initramfs-os.img`, `/etc/fstab`, `/etc/crypttab`, `/etc/cryptsetup-keys.d`.
-   - Entry precedence: Stage 0 override → `/boot/loader/oneshot` (atomically consumed) → `loader.conf` `default` (exact or glob) → first sorted entry (`sort-key`, descending natural `version`, `id`).
-   - Validates the selected kernel artifact under `/boot` (JSON `WasmKernelDescriptor` v1 or raw `\0asm` WASM binary), writes `/run/os/boot-entry.json` (`0444`), and populates live **`/proc/cmdline`** (`BOOT_IMAGE=<linux> <options>`).
-6. **Stage 1 `/etc/crypttab` auto-unlock**: unlocks non-`noauto` keyfile-backed `OSLUKS1` containers (PBKDF2-HMAC-SHA256 + ChaCha20-Poly1305 AEAD) strictly into volatile RAM `/dev/mapper/<name>` (`DevTmpFs`) and publishes `/run/crypttab/status.json`.
+2. **Reads `/boot` ESP** (`os-esp-boot-v1`): entry precedence is Stage 0 override → `/boot/loader/oneshot` (atomically consumed) → `loader.conf` `default` (exact or glob) → first sorted entry (`sort-key`, descending natural `version`, `id`). Validates the selected `/boot/vmlinuz-*` artifact (JSON `WasmKernelDescriptor` v1 or raw `\0asm` WASM binary).
+3. **Genuine `root=` target dispatch (ZERO silent fallback)**:
+   - `root=cowfs:UUID=<uuid|auto>` (+ `rootflags=subvol=<sv>`, `ro`/`rw`): checks `COWFS_FORMAT_VERSION`, runs `cowfsck`, seeds `RootTemplate` on first boot, handles `ForkOnBusy`, and opens the exact requested subvolume (`SubvolMissing` / `VolumeMissing` halts back to Stage 0 Boot Menu).
+   - `root=cloudfs:sr:<org>:<ns>:<slug>`, `root=cowfs:sr:<org>:<ns>:<slug>`, `root=oci:sr:<org>:<ns>:<slug>`: mounts the Cloud sysroot directly as `/sysroot` (`CloudAuthRequired` / `CloudOffline` pauses cleanly in Stage 0 Boot Menu with inline Cloud Sign-In; never silently falls back to local).
+   - `root=tmpfs:ephemeral`: mounts a fresh volatile `tmpfs` root.
+4. **Strict Linux + immutable `/usr` DDI bootability**: a volume is only bootable if it contains `/usr/bin/init` natively **or** explicitly declares its immutable `/usr` DDI via `/etc/fstab` (`/usr` `image` entry) or existing OS root + `os.usr=<spec>`. Plain data volumes fail cleanly (`NotBootable`) back to Stage 0 without mutating the disk.
+5. Mounts `/boot` (`os-esp-boot-v1`), `/sysroot/usr` (when DDI declared), `/sysroot/tmp` (`tmpfs` `01777,nosuid,nodev`), `/sysroot/mnt/public`, writes `/run/os/boot-entry.json` (`0444`), populates live **`/proc/cmdline`**, and unlocks non-`noauto` keyfile-backed `/etc/crypttab` `OSLUKS1` containers into volatile `/dev/mapper/<name>`.
+6. **OS Identity**: local `os-cowfs` roots resolve local `/etc/{passwd,group,shadow}` accounts; Cloud `/` roots resolve `/etc/{passwd,group,sudoers}` from that Cloud sysroot and sign the desktop session in as the authenticated Cloud IAM / OS Login user.
 
 ### `switch_root` & Stage 2 — PID 1 `/usr/bin/init`
-- `switch_root` (`crates/services/src/bin/early_init.rs` on standalone offline console; `cloud_session.rs` on desktop/shell) moves `/proc`, `/sys` (carrying `/sys/fs/cgroup`), `/dev` (carrying `/dev/pts`), and `/run` onto `/sysroot/...`, pivots `/`, reclaims Stage 1 `tmpfs`, and starts/preserves PID 1 `/usr/bin/init` (`crates/services/src/init.rs`).
-- Local non-`noauto`, non-`_netdev` `/etc/fstab` entries mount onto `system_namespace()` before login sessions clone mount namespaces; PID 1 runs an idempotent local pass at startup, mounts `_netdev` entries after `cloud.mount` activates, and propagates late system mounts into active session namespaces.
-- PID 1 starts the dependency graph (`local-fs.target` → `mountd` → `exportd` → `user-session@<uid>` → `multi-user.target`) and writes `/run/os/boot-healthy` (marking new Release v2 generations healthy).
-- Clean shutdown (`service poweroff` / `service reboot` / tab `pagehide` → `close_clean_root`) flushes and cleanly closes `os-cowfs` (pruning unmodified forks).
+- `switch_root` moves `/proc`, `/sys` (carrying `/sys/fs/cgroup`), `/dev` (carrying `/dev/pts`), and `/run` onto `/sysroot/...`, pivots `/`, reclaims Stage 1 `tmpfs`, and starts PID 1 (`init=` from cmdline, default `/usr/bin/init`).
+- Local non-`noauto`, non-`_netdev` `/etc/fstab` entries mount onto `system_namespace()` before login sessions clone mount namespaces; PID 1 starts the dependency graph (`local-fs.target` → `mountd` → `exportd` → `user-session@<uid>` → `multi-user.target`) and writes `/run/os/boot-healthy`.
+- Clean shutdown (`reboot`, `reboot --boot-menu`, `poweroff`, `service reboot|poweroff`, Topbar **Reboot…** / **Reboot to Boot Menu** / **Power Off**, or `pagehide` → `close_clean_root`) flushes and closes both `/` and `/boot` ESP cleanly.
 
 ### Boot & Storage CLI Tools
 - **`/usr/bin/bootctl`**: `status`, `list`, `set-default`, `set-oneshot`, `set-timeout`, `add`, `remove`, `install`, `update` (`--json`, `--esp-path`). Also exposed in **Settings → Local User & System**.
-- **`/usr/bin/cryptsetup`**: `luksFormat`, `open`/`luksOpen`, `close`/`luksClose` (reseals modified plaintext back into authenticated `OSLUKS1` ciphertext), `status`, `isLuks`, `unlock-all` (`--key-file`, `--passphrase`, `--readonly`, `--json`).
-- **`/usr/bin/mount` & `/usr/bin/findmnt`**: full 6-column Linux `/etc/fstab` support (`mount -a`, `--fstab`, `-O no_netdev|_netdev`, single-target lookup, `noauto`, `nofail`, `UUID=` → `volume:`; `findmnt --fstab`, `-F`, `-M`, `-t`, `-J`).
+- **`/usr/bin/os-strap` & `/usr/bin/genfstab`**: explicit Linux/Arch-style sysroot bootstrapper (`os-strap <dir> --root <spec> [--subvol <sv>] [--usr <spec|none>] [--boot-entry <id>] [--set-default]`) and `fstab(5)` generator from `/proc/self/mountinfo`. Also integrated into `sysrootctl create --bootable`, `sysrootctl bootstrap`, and Settings UI (**Initialize as bootable OS** / **Make Bootable**).
+- **`/usr/bin/reboot` & `/usr/bin/poweroff`**: ordered PID 1 shutdown/reboot (`reboot --boot-menu` pauses at Stage 0 Boot Menu).
+- **`/usr/bin/cryptsetup`**: `luksFormat`, `open`/`luksOpen`, `close`/`luksClose`, `status`, `isLuks`, `unlock-all`.
+- **`/usr/bin/mount` & `/usr/bin/findmnt`**: full 6-column Linux `/etc/fstab` support.
 
 ---
 

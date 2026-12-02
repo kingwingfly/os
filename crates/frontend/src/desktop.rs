@@ -16,6 +16,10 @@ extern "C" {
     fn bridge_shell_input(action: &JsValue);
     #[wasm_bindgen(js_namespace = osDesktop, js_name = restartGraphical)]
     fn bridge_restart_graphical() -> js_sys::Promise;
+    #[wasm_bindgen(js_namespace = osDesktop, js_name = rebootSystem)]
+    fn bridge_reboot_system(open_boot_menu: bool) -> js_sys::Promise;
+    #[wasm_bindgen(js_namespace = osDesktop, js_name = poweroffSystem)]
+    fn bridge_poweroff_system() -> js_sys::Promise;
     #[wasm_bindgen(js_namespace = osDesktop, js_name = greeterStatus)]
     pub fn bridge_greeter_status() -> js_sys::Promise;
     #[wasm_bindgen(js_namespace = osDesktop, js_name = startGreeter)]
@@ -98,6 +102,8 @@ pub struct Desktop {
     pub greeter_modal: RwSignal<bool>,
     pub greeter_switch_mode: RwSignal<bool>,
     pub restarting: RwSignal<bool>,
+    pub powered_off: RwSignal<bool>,
+    pub power_pending: RwSignal<Option<&'static str>>,
     pub loading_label: RwSignal<Option<String>>,
     pub launching_apps: RwSignal<Vec<String>>,
 }
@@ -136,6 +142,8 @@ impl Desktop {
             greeter_modal: RwSignal::new(false),
             greeter_switch_mode: RwSignal::new(false),
             restarting: RwSignal::new(false),
+            powered_off: RwSignal::new(false),
+            power_pending: RwSignal::new(None),
             loading_label: RwSignal::new(None),
             launching_apps: RwSignal::new(Vec::new()),
         };
@@ -183,6 +191,35 @@ impl Desktop {
             self.restarting.set(false);
             if res.is_ok() {
                 self.graphical_ended.set(false);
+            }
+        });
+    }
+
+    pub fn reboot_system(self, open_boot_menu: bool) {
+        if self.power_pending.get_untracked().is_some() {
+            return;
+        }
+        self.power_pending.set(Some(if open_boot_menu {
+            "Rebooting to Boot Menu…"
+        } else {
+            "Rebooting…"
+        }));
+        spawn_local(async move {
+            let _ = JsFuture::from(bridge_reboot_system(open_boot_menu)).await;
+            self.power_pending.set(None);
+        });
+    }
+
+    pub fn poweroff_system(self) {
+        if self.power_pending.get_untracked().is_some() {
+            return;
+        }
+        self.power_pending.set(Some("Powering off…"));
+        spawn_local(async move {
+            let res = JsFuture::from(bridge_poweroff_system()).await;
+            self.power_pending.set(None);
+            if res.is_ok() {
+                self.powered_off.set(true);
             }
         });
     }
@@ -287,6 +324,17 @@ pub fn run(desktop: Desktop) {
         on_loading.as_ref().unchecked_ref(),
     );
     on_loading.forget();
+
+    let on_system_poweroff = Closure::<dyn FnMut(bool)>::new(move |off: bool| {
+        desktop.powered_off.set(off);
+        desktop.power_pending.set(None);
+    });
+    let _ = js_sys::Reflect::set(
+        &cbs,
+        &"onSystemPoweroff".into(),
+        on_system_poweroff.as_ref().unchecked_ref(),
+    );
+    on_system_poweroff.forget();
 
     bridge_start(cbs.as_ref());
 }

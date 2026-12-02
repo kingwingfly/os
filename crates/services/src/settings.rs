@@ -276,6 +276,19 @@ pub enum SettingsUiMsg {
         backing: abi::sysroot::SysrootBacking,
         #[serde(default)]
         image_ref: Option<String>,
+        #[serde(default)]
+        bootable: bool,
+    },
+    BootstrapSysroot {
+        org_slug: String,
+        namespace_slug: String,
+        slug: String,
+        sysroot_id: String,
+        backing: abi::sysroot::SysrootBacking,
+        #[serde(default)]
+        tenant: Option<String>,
+        #[serde(default)]
+        volume_id: Option<String>,
     },
     AttachSysroot {
         org_slug: String,

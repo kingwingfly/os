@@ -213,6 +213,7 @@ pub struct MountedRootInfo {
 #[serde(rename_all = "snake_case")]
 pub enum BootStage {
     Stage0,
+    Stage0Menu,
     Stage1,
     Stage1Recovery,
     Stage2,

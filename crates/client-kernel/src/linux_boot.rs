@@ -10,17 +10,21 @@ use abi::boot::{
     ACTIVE_BOOT_ENTRY_PATH, ActiveBootEntry, BOOT_DEFAULT_ENTRY_ID, BOOT_DEFAULT_INITRD_PATH,
     BOOT_DEFAULT_KERNEL_PATH, BOOT_DIR, BOOT_ENTRIES_DIR, BOOT_LOADER_CONF, BOOT_LOADER_DIR,
     BOOT_ONESHOT_PATH, BlsEntry, CRYPT_KEYS_DIR, CRYPTTAB_PATH, CRYPTTAB_STATUS_PATH,
-    CryptMappingStatus, DEV_MAPPER_DIR, FSTAB_PATH, LoaderConfig, default_crypttab, default_fstab,
-    default_initramfs_descriptor, default_kernel_descriptor, default_loader_conf_text,
-    default_local_bls_entry, format_bls_entry, luks_open, parse_bls_entry, parse_crypttab,
-    parse_fstab, parse_kernel_descriptor, parse_loader_conf, resolve_boot_entry,
-    resolve_fstab_source, sort_bls_entries, valid_bls_entry_id,
+    CryptMappingStatus, DEV_MAPPER_DIR, ESP_VOLUME_ID, FSTAB_PATH, LoaderConfig,
+    OS_USR_IMAGE_CURRENT, default_crypttab, default_fstab, default_initramfs_descriptor,
+    default_kernel_descriptor, default_loader_conf_text, default_local_bls_entry, format_bls_entry,
+    format_loader_conf, luks_open, parse_bls_entry, parse_crypttab, parse_fstab,
+    parse_kernel_descriptor, parse_loader_conf, resolve_boot_entry, resolve_fstab_source,
+    sort_bls_entries, valid_bls_entry_id,
 };
-use abi::fs::SetAttr;
+use abi::fs::{SetAttr, Timespec};
 use abi::{Errno, S_IFDIR, S_IFREG};
+use cowfs::{ArenaConfig, CowFs, CowFsConfig, CowFsOpenMode};
+use cowtree::{HeadStore, PackStore, VolumeId, WriterMode};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use vfs::{StartAnchor, Vfs};
+use std::rc::Rc;
+use vfs::{Cred, Filesystem, Handle, OpenOptions, StartAnchor, Vfs, WriteAt};
 
 const INIT_PID: u32 = 1;
 const MAX_BOOT_FILE_BYTES: usize = 512 * 1024;
@@ -308,25 +312,10 @@ pub async fn prepare_linux_boot_at_prefix(
     }
     .unwrap_or_else(|| default_local_bls_entry(concrete_uuid, &version));
 
-    // Check if the selected entry is a Cloud root entry running during offline/local Stage 1
-    // and record fallback metadata cleanly while preserving the chosen entry's intent.
-    let mut fallback_used = false;
-    let effective_entry = if selected
-        .param("root")
-        .is_some_and(|r| r.starts_with("cloudfs:") || r.starts_with("cowfs:sr:"))
-        && concrete_uuid.is_some()
-    {
-        if let Some(fb_id) = selected.fallback_entry()
-            && let Some(fb) = entries.iter().find(|e| e.id == fb_id)
-        {
-            fallback_used = true;
-            fb.clone()
-        } else {
-            selected.clone()
-        }
-    } else {
-        selected.clone()
-    };
+    // 2b. Preserve the exact selected BLS entry — Stage 1 handles genuine `root=` mounting
+    //     for both local `os-cowfs` and Cloud sysroots with zero silent fallback (#128).
+    let effective_entry = selected;
+    let fallback_used = false;
 
     let kernel_desc = read_file_capped(
         vfs,
@@ -342,32 +331,554 @@ pub async fn prepare_linux_boot_at_prefix(
         None => effective_entry.full_proc_cmdline(),
     };
 
-    let active = ActiveBootEntry {
-        entry_id: effective_entry.id.clone(),
-        title: effective_entry.title.clone(),
-        version: effective_entry
-            .version
-            .clone()
-            .unwrap_or_else(|| version.clone()),
-        linux: effective_entry.kernel_path(),
-        initrd: effective_entry.initrd.clone(),
-        cmdline: cmdline.clone(),
+    publish_active_boot_entry(
+        vfs,
+        prefix,
+        &effective_entry,
+        &cmdline,
         oneshot_used,
         fallback_used,
-        kernel: kernel_desc,
-    };
+        &version,
+        kernel_desc,
+    )
+    .await
+}
 
-    // 3. Publish `/run/os/boot-entry.json` and live `/proc/cmdline`.
+/// Publish the resolved [`ActiveBootEntry`] to `/run/os/boot-entry.json`, update `/proc/cmdline`,
+/// and auto-unlock any non-`noauto` keyfile-backed `/etc/crypttab` entries on `prefix`.
+#[allow(clippy::too_many_arguments)]
+pub async fn publish_active_boot_entry(
+    vfs: &Vfs,
+    prefix: &str,
+    entry: &BlsEntry,
+    cmdline: &str,
+    oneshot_used: bool,
+    fallback_used: bool,
+    fallback_version: &str,
+    kernel_desc: Option<abi::boot::WasmKernelDescriptor>,
+) -> ActiveBootEntry {
+    let kernel = match kernel_desc {
+        Some(k) => Some(k),
+        None => read_file_capped(
+            vfs,
+            &join_prefix(prefix, &entry.kernel_path()),
+            MAX_BOOT_FILE_BYTES,
+        )
+        .await
+        .ok()
+        .and_then(|bytes| parse_kernel_descriptor(&bytes).ok()),
+    };
+    let active = ActiveBootEntry {
+        entry_id: entry.id.clone(),
+        title: entry.title.clone(),
+        version: entry
+            .version
+            .clone()
+            .unwrap_or_else(|| fallback_version.to_string()),
+        linux: entry.kernel_path(),
+        initrd: entry.initrd.clone(),
+        cmdline: cmdline.to_string(),
+        oneshot_used,
+        fallback_used,
+        kernel,
+    };
     let _ = ensure_dir(vfs, "/run/os", 0o755).await;
     if let Ok(bytes) = serde_json::to_vec_pretty(&active) {
         let _ = write_file(vfs, ACTIVE_BOOT_ENTRY_PATH, &bytes, 0o444).await;
     }
-    vfs.set_cmdline(cmdline);
-
-    // 4. Stage 1 `/etc/crypttab` auto-unlock for keyfile-backed encrypted containers.
+    vfs.set_cmdline(cmdline.to_string());
     unlock_crypttab_at_prefix(vfs, prefix).await;
-
     active
+}
+
+// ============================================================================
+// Independent Local EFI System Partition (`/boot` -> `os-esp-boot-v1`, #128)
+// ============================================================================
+
+/// Opened independent `/boot` ESP filesystem handle.
+pub struct OpenedEsp<H: HeadStore + 'static, P: PackStore + 'static> {
+    pub fs: Rc<CowFs<H, P>>,
+    pub read_only: bool,
+    pub newly_created: bool,
+}
+
+/// Snapshot of Stage 0 boot entries read directly from the independent ESP before mounting `/`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EspBootState {
+    pub esp_volume: String,
+    pub esp_read_only: bool,
+    pub loader: LoaderConfig,
+    pub entries: Vec<BlsEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oneshot: Option<String>,
+    pub oneshot_used: bool,
+    pub selected: BlsEntry,
+}
+
+async fn esp_ensure_dir<H: HeadStore + 'static, P: PackStore + 'static>(
+    esp: &CowFs<H, P>,
+    rel_parts: &[&str],
+) -> vfs::Result<Handle> {
+    let mut cred = Cred::root();
+    cred.umask = 0;
+    let mut dir = esp.root();
+    for seg in rel_parts {
+        match esp.lookup(&cred, &dir, seg).await {
+            Ok(e) => dir = e.handle,
+            Err(Errno::ENOENT) => {
+                let e = esp.mkdir(&cred, &dir, seg, 0o755).await?;
+                dir = e.handle;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(dir)
+}
+
+async fn esp_read_file<H: HeadStore + 'static, P: PackStore + 'static>(
+    esp: &CowFs<H, P>,
+    rel_parts: &[&str],
+) -> vfs::Result<Vec<u8>> {
+    let cred = Cred::root();
+    let mut cur = esp.root();
+    for seg in rel_parts {
+        let e = esp.lookup(&cred, &cur, seg).await?;
+        cur = e.handle;
+    }
+    let mut ro = OpenOptions::new();
+    ro.read(true);
+    let open = esp.open(&cred, &cur, &ro).await?;
+    let mut out = Vec::new();
+    let mut off = 0u64;
+    let mut buf = vec![0u8; 65_536];
+    loop {
+        let n = match esp.read_at(&open, &mut buf, off).await {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = esp.release(&open).await;
+                return Err(e);
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        if out.len().saturating_add(n) > MAX_BOOT_FILE_BYTES {
+            let _ = esp.release(&open).await;
+            return Err(Errno::EFBIG);
+        }
+        out.extend_from_slice(&buf[..n]);
+        off += n as u64;
+    }
+    let _ = esp.release(&open).await;
+    Ok(out)
+}
+
+async fn esp_write_file<H: HeadStore + 'static, P: PackStore + 'static>(
+    esp: &CowFs<H, P>,
+    parent_parts: &[&str],
+    name: &str,
+    bytes: &[u8],
+) -> vfs::Result<()> {
+    let mut cred = Cred::root();
+    cred.umask = 0;
+    let dir = esp_ensure_dir(esp, parent_parts).await?;
+    let _ = esp.unlink(&cred, &dir, name).await;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    let (_entry, open) = esp.create(&cred, &dir, name, 0o644, &opts).await?;
+    let mut off = 0u64;
+    while (off as usize) < bytes.len() {
+        let w = match esp
+            .write_at(&open, &bytes[off as usize..], WriteAt::Offset(off))
+            .await
+        {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = esp.release(&open).await;
+                return Err(e);
+            }
+        };
+        if w.len == 0 {
+            let _ = esp.release(&open).await;
+            return Err(Errno::EIO);
+        }
+        off += w.len as u64;
+    }
+    esp.release(&open).await?;
+    Ok(())
+}
+
+async fn esp_unlink_file<H: HeadStore + 'static, P: PackStore + 'static>(
+    esp: &CowFs<H, P>,
+    parent_parts: &[&str],
+    name: &str,
+) -> vfs::Result<()> {
+    let cred = Cred::root();
+    let mut dir = esp.root();
+    for seg in parent_parts {
+        let e = esp.lookup(&cred, &dir, seg).await?;
+        dir = e.handle;
+    }
+    esp.unlink(&cred, &dir, name).await
+}
+
+/// Open (or create & seed) the dedicated local `/boot` ESP volume (`os-esp-boot-v1`).
+/// Falls back cleanly to read-only if another tab holds the exclusive ESP writer lock (`EBUSY`).
+pub async fn open_or_create_esp<H: HeadStore + 'static, P: PackStore + 'static>(
+    head_store: Rc<H>,
+    pack_store: Rc<P>,
+    default_local_uuid: Option<&str>,
+    version: &str,
+    clock: Rc<dyn Fn() -> Timespec>,
+) -> vfs::Result<OpenedEsp<H, P>> {
+    let vol_id = VolumeId(ESP_VOLUME_ID.to_string());
+    let cfg = CowFsConfig::local_browser(Rc::clone(&clock)).with_arena(ArenaConfig::fixed_32mib());
+
+    let (fs, read_only) = match CowFs::open(
+        Rc::clone(&head_store),
+        Rc::clone(&pack_store),
+        vol_id.clone(),
+        CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+        cfg.clone(),
+    )
+    .await
+    {
+        Ok(fs) => (Rc::new(fs), false),
+        Err(Errno::ENOENT) => {
+            match CowFs::format_volume_with_label(
+                &*head_store,
+                &*pack_store,
+                vol_id.clone(),
+                0,
+                0,
+                0o755,
+                (clock)(),
+                Some("OS_ESP"),
+            )
+            .await
+            {
+                Ok(_) | Err(Errno::EEXIST) => {}
+                Err(e) => return Err(e),
+            }
+            match CowFs::open(
+                Rc::clone(&head_store),
+                Rc::clone(&pack_store),
+                vol_id.clone(),
+                CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                cfg.clone(),
+            )
+            .await
+            {
+                Ok(fs) => (Rc::new(fs), false),
+                Err(Errno::EBUSY) => {
+                    let ro_fs = CowFs::open(
+                        head_store,
+                        pack_store,
+                        vol_id,
+                        CowFsOpenMode::ReadOnly,
+                        cfg,
+                    )
+                    .await?;
+                    (Rc::new(ro_fs), true)
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Errno::EBUSY) => {
+            let ro_fs = CowFs::open(
+                head_store,
+                pack_store,
+                vol_id,
+                CowFsOpenMode::ReadOnly,
+                cfg,
+            )
+            .await?;
+            (Rc::new(ro_fs), true)
+        }
+        Err(e) => return Err(e),
+    };
+
+    let had_loader = esp_read_file(&fs, &["loader", "loader.conf"]).await.is_ok();
+    let newly_created = !had_loader;
+
+    if !read_only {
+        let mut dirty = false;
+        let _ = esp_ensure_dir(&fs, &["loader", "entries"]).await;
+
+        if esp_read_file(&fs, &["vmlinuz-os-wasm"]).await.is_err() {
+            let text =
+                serde_json::to_string_pretty(&default_kernel_descriptor(version)).unwrap_or_default()
+                    + "\n";
+            esp_write_file(&fs, &[], "vmlinuz-os-wasm", text.as_bytes()).await?;
+            dirty = true;
+        }
+        if esp_read_file(&fs, &["initramfs-os.img"]).await.is_err() {
+            let text = serde_json::to_string_pretty(&default_initramfs_descriptor(version))
+                .unwrap_or_default()
+                + "\n";
+            esp_write_file(&fs, &[], "initramfs-os.img", text.as_bytes()).await?;
+            dirty = true;
+        }
+        if !had_loader {
+            esp_write_file(
+                &fs,
+                &["loader"],
+                "loader.conf",
+                default_loader_conf_text().as_bytes(),
+            )
+            .await?;
+            dirty = true;
+        }
+        let concrete_uuid =
+            default_local_uuid.filter(|u| !u.is_empty() && *u != "ephemeral" && *u != "auto");
+        if esp_read_file(&fs, &["loader", "entries", BOOT_DEFAULT_ENTRY_ID])
+            .await
+            .is_err()
+        {
+            let entry = default_local_bls_entry(concrete_uuid, version);
+            esp_write_file(
+                &fs,
+                &["loader", "entries"],
+                BOOT_DEFAULT_ENTRY_ID,
+                format_bls_entry(&entry).as_bytes(),
+            )
+            .await?;
+            dirty = true;
+        }
+        if dirty {
+            let _ = fs.commit_tx_group().await;
+        }
+    }
+
+    Ok(OpenedEsp {
+        fs,
+        read_only,
+        newly_created,
+    })
+}
+
+/// Non-destructively migrate legacy `/boot/loader/*` entries stored inside an older local root
+/// volume into a freshly created independent ESP volume (runs at most once on upgrade).
+pub async fn migrate_legacy_boot_to_esp<H: HeadStore + 'static, P: PackStore + 'static>(
+    esp: &CowFs<H, P>,
+    vfs: &Vfs,
+    root_prefix: &str,
+) {
+    let mut dirty = false;
+    if let Ok(raw) =
+        read_file_capped(vfs, &join_prefix(root_prefix, BOOT_LOADER_CONF), MAX_BOOT_FILE_BYTES)
+            .await
+        && esp_write_file(esp, &["loader"], "loader.conf", &raw)
+            .await
+            .is_ok()
+    {
+        dirty = true;
+    }
+    if let Ok(raw) = read_file_capped(vfs, &join_prefix(root_prefix, BOOT_ONESHOT_PATH), 4096).await
+        && !raw.is_empty()
+        && esp_write_file(esp, &["loader"], "oneshot", &raw)
+            .await
+            .is_ok()
+    {
+        dirty = true;
+    }
+    let legacy_entries_dir = join_prefix(root_prefix, BOOT_ENTRIES_DIR);
+    if let Ok(dir_entries) = vfs.readdir(INIT_PID, StartAnchor::Root, &legacy_entries_dir).await {
+        for de in dir_entries {
+            if !valid_bls_entry_id(&de.name) {
+                continue;
+            }
+            let full = format!("{legacy_entries_dir}/{}", de.name);
+            if let Ok(raw) = read_file_capped(vfs, &full, MAX_BOOT_FILE_BYTES).await
+                && esp_write_file(esp, &["loader", "entries"], &de.name, &raw)
+                    .await
+                    .is_ok()
+            {
+                dirty = true;
+            }
+        }
+    }
+    let legacy_boot_dir = join_prefix(root_prefix, BOOT_DIR);
+    if let Ok(boot_entries) = vfs.readdir(INIT_PID, StartAnchor::Root, &legacy_boot_dir).await {
+        for de in boot_entries {
+            if de.name.starts_with("vmlinuz-") || de.name.starts_with("initramfs-") {
+                let full = format!("{legacy_boot_dir}/{}", de.name);
+                if let Ok(raw) = read_file_capped(vfs, &full, MAX_BOOT_FILE_BYTES).await
+                    && esp_write_file(esp, &[], &de.name, &raw).await.is_ok()
+                {
+                    dirty = true;
+                }
+            }
+        }
+    }
+    if dirty {
+        let _ = esp.commit_tx_group().await;
+    }
+}
+
+/// Read Stage 0 loader config, oneshot, and sorted BLS entries directly from the independent ESP.
+pub async fn read_esp_boot_state<H: HeadStore + 'static, P: PackStore + 'static>(
+    esp: &CowFs<H, P>,
+    default_local_uuid: Option<&str>,
+    version: &str,
+    consume_oneshot: bool,
+    read_only: bool,
+) -> EspBootState {
+    let concrete_uuid =
+        default_local_uuid.filter(|u| !u.is_empty() && *u != "ephemeral" && *u != "auto");
+
+    // Upgrade legacy `os-local.conf` once: bind `UUID=auto` -> concrete UUID and ensure `os.usr=current`.
+    if !read_only
+        && let Ok(raw) = esp_read_file(esp, &["loader", "entries", BOOT_DEFAULT_ENTRY_ID]).await
+        && let Ok(mut text) = String::from_utf8(raw)
+    {
+        let mut changed = false;
+        if let Some(uuid) = concrete_uuid
+            && text.contains("root=cowfs:UUID=auto")
+        {
+            text = text.replace("root=cowfs:UUID=auto", &format!("root=cowfs:UUID={uuid}"));
+            changed = true;
+        }
+        if text.contains("init=/usr/bin/init") && !text.contains("os.usr=") {
+            text = text.replace(
+                "init=/usr/bin/init",
+                &format!("os.usr={OS_USR_IMAGE_CURRENT} init=/usr/bin/init"),
+            );
+            changed = true;
+        }
+        if changed
+            && esp_write_file(
+                esp,
+                &["loader", "entries"],
+                BOOT_DEFAULT_ENTRY_ID,
+                text.as_bytes(),
+            )
+            .await
+            .is_ok()
+        {
+            let _ = esp.commit_tx_group().await;
+        }
+    }
+
+    let loader = match esp_read_file(esp, &["loader", "loader.conf"]).await {
+        Ok(raw) => String::from_utf8(raw)
+            .map(|s| parse_loader_conf(&s))
+            .unwrap_or_default(),
+        Err(_) => LoaderConfig::default(),
+    };
+
+    let oneshot = match esp_read_file(esp, &["loader", "oneshot"]).await {
+        Ok(raw) => {
+            let s = String::from_utf8_lossy(&raw).trim().to_string();
+            if consume_oneshot && !read_only && !s.is_empty() {
+                let _ = esp_unlink_file(esp, &["loader"], "oneshot").await;
+                let _ = esp.commit_tx_group().await;
+            }
+            (!s.is_empty()).then_some(s)
+        }
+        Err(_) => None,
+    };
+
+    let mut entries = Vec::new();
+    let cred = Cred::root();
+    if let Ok(loader_e) = esp.lookup(&cred, &esp.root(), "loader").await
+        && let Ok(entries_e) = esp.lookup(&cred, &loader_e.handle, "entries").await
+        && let Ok(dir_entries) = esp.read_dir(&cred, &entries_e.handle).await
+    {
+        for de in dir_entries {
+            if !valid_bls_entry_id(&de.name) {
+                continue;
+            }
+            if let Ok(raw) = esp_read_file(esp, &["loader", "entries", &de.name]).await
+                && let Ok(text) = String::from_utf8(raw)
+                && let Ok(entry) = parse_bls_entry(&de.name, &text)
+            {
+                entries.push(entry);
+            }
+        }
+    }
+    sort_bls_entries(&mut entries);
+
+    let oneshot_used = oneshot
+        .as_deref()
+        .is_some_and(|one| entries.iter().any(|e| e.id == one));
+    let selected = resolve_boot_entry(&entries, &loader, oneshot.as_deref())
+        .cloned()
+        .unwrap_or_else(|| default_local_bls_entry(concrete_uuid, version));
+
+    EspBootState {
+        esp_volume: ESP_VOLUME_ID.to_string(),
+        esp_read_only: read_only,
+        loader,
+        entries,
+        oneshot,
+        oneshot_used,
+        selected,
+    }
+}
+
+/// Update `default <entry_id>` inside the independent ESP's `/loader/loader.conf` durably.
+pub async fn write_esp_default<H: HeadStore + 'static, P: PackStore + 'static>(
+    esp: &CowFs<H, P>,
+    entry_id: &str,
+) -> vfs::Result<()> {
+    let mut cfg = match esp_read_file(esp, &["loader", "loader.conf"]).await {
+        Ok(raw) => String::from_utf8(raw)
+            .map(|s| parse_loader_conf(&s))
+            .unwrap_or_default(),
+        Err(_) => LoaderConfig::default(),
+    };
+    cfg.default = Some(entry_id.to_string());
+    esp_write_file(
+        esp,
+        &["loader"],
+        "loader.conf",
+        format_loader_conf(&cfg).as_bytes(),
+    )
+    .await?;
+    esp.commit_tx_group().await?;
+    Ok(())
+}
+
+/// Save a BLS entry into `/loader/entries/<id>` on the independent ESP (optionally setting default).
+pub async fn save_esp_entry<H: HeadStore + 'static, P: PackStore + 'static>(
+    esp: &CowFs<H, P>,
+    entry: &BlsEntry,
+    set_default: bool,
+) -> vfs::Result<()> {
+    if !valid_bls_entry_id(&entry.id) {
+        return Err(Errno::EINVAL);
+    }
+    esp_write_file(
+        esp,
+        &["loader", "entries"],
+        &entry.id,
+        format_bls_entry(entry).as_bytes(),
+    )
+    .await?;
+    if set_default {
+        write_esp_default(esp, &entry.id).await?;
+    } else {
+        esp.commit_tx_group().await?;
+    }
+    Ok(())
+}
+
+/// Read a kernel descriptor directly from the independent ESP (path relative to `/boot`, e.g. `/boot/vmlinuz-os-wasm` or `/vmlinuz-os-wasm`).
+pub async fn read_esp_kernel_descriptor<H: HeadStore + 'static, P: PackStore + 'static>(
+    esp: &CowFs<H, P>,
+    linux_path: &str,
+) -> Option<abi::boot::WasmKernelDescriptor> {
+    let rel = linux_path
+        .strip_prefix("/boot/")
+        .or_else(|| linux_path.strip_prefix('/'))
+        .unwrap_or(linux_path);
+    let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let raw = esp_read_file(esp, &parts).await.ok()?;
+    parse_kernel_descriptor(&raw).ok()
 }
 
 async fn unlock_crypttab_at_prefix(vfs: &Vfs, prefix: &str) {
@@ -832,18 +1343,18 @@ mod tests {
     }
 
     #[test]
-    fn prepare_linux_boot_cloud_entry_triggers_fallback_on_local_volume() {
+    fn prepare_linux_boot_preserves_cloud_entry_without_silent_fallback_and_esp_roundtrips() {
         block_on(async {
             let vfs = boot_test_vfs().await;
             let _ = prepare_linux_boot_at_prefix(&vfs, "", Some("vol-fb"), None, true, None, None)
                 .await;
 
             for (entry_name, root_opt) in [
-                ("os-cloud.conf", "root=cloudfs:default"),
-                ("os-sr.conf", "root=cowfs:sr:sr-prod-1"),
+                ("os-cloud.conf", "root=cloudfs:sr:default:default:default"),
+                ("os-sr.conf", "root=cowfs:sr:acme:prod:box"),
             ] {
                 let text = format!(
-                    "title Cloud Entry\nlinux /boot/vmlinuz-os-wasm\noptions {root_opt} rw fallback={BOOT_DEFAULT_ENTRY_ID}\n"
+                    "title Cloud Entry\nlinux /boot/vmlinuz-os-wasm\noptions {root_opt} rw os.usr=current init=/usr/bin/init\n"
                 );
                 write_file(
                     &vfs,
@@ -862,7 +1373,7 @@ mod tests {
                 .await
                 .unwrap();
 
-                // Concrete local UUID triggers fallback to `os-local.conf`.
+                // Even when a local UUID exists, Stage 1 NEVER silently falls back away from a Cloud entry (#128).
                 let active = prepare_linux_boot_at_prefix(
                     &vfs,
                     "",
@@ -873,28 +1384,64 @@ mod tests {
                     None,
                 )
                 .await;
-                assert_eq!(active.entry_id, BOOT_DEFAULT_ENTRY_ID);
-                assert!(active.fallback_used, "expected fallback for {root_opt}");
-
-                // Without a concrete local UUID (`None` or `"ephemeral"`), keeps Cloud entry.
-                let no_uuid =
-                    prepare_linux_boot_at_prefix(&vfs, "", None, None, false, None, None).await;
-                assert_eq!(no_uuid.entry_id, entry_name);
-                assert!(!no_uuid.fallback_used);
-
-                let eph = prepare_linux_boot_at_prefix(
-                    &vfs,
-                    "",
-                    Some("ephemeral"),
-                    None,
-                    false,
-                    None,
-                    None,
-                )
-                .await;
-                assert_eq!(eph.entry_id, entry_name);
-                assert!(!eph.fallback_used);
+                assert_eq!(active.entry_id, entry_name);
+                assert!(!active.fallback_used);
             }
+
+            // Independent local ESP (`os-esp-boot-v1`): open, seed, save entry, set default, migrate legacy `/boot`.
+            let head = Rc::new(cowtree::memory::MemoryHeadStore::new());
+            let pack = Rc::new(cowtree::memory::MemoryPackStore::new());
+            let clock: Rc<dyn Fn() -> Timespec> = Rc::new(|| Timespec {
+                sec: 1_700_000_000,
+                nsec: 0,
+            });
+            let opened = open_or_create_esp(
+                Rc::clone(&head),
+                Rc::clone(&pack),
+                Some("vol-local-1"),
+                "2.0.0-os",
+                Rc::clone(&clock),
+            )
+            .await
+            .unwrap();
+            assert!(opened.newly_created);
+            assert!(!opened.read_only);
+
+            let state = read_esp_boot_state(
+                &opened.fs,
+                Some("vol-local-1"),
+                "2.0.0-os",
+                false,
+                false,
+            )
+            .await;
+            assert_eq!(state.selected.id, BOOT_DEFAULT_ENTRY_ID);
+            assert!(state.selected.cmdline().contains("root=cowfs:UUID=vol-local-1"));
+            assert!(state.selected.cmdline().contains("os.usr=current"));
+
+            let cloud_entry = abi::boot::cloud_sysroot_bls_entry(
+                "acme",
+                "prod",
+                "app",
+                "cloudfs",
+                false,
+                "2.0.0-os",
+            );
+            save_esp_entry(&opened.fs, &cloud_entry, true).await.unwrap();
+            let state2 = read_esp_boot_state(
+                &opened.fs,
+                Some("vol-local-1"),
+                "2.0.0-os",
+                false,
+                false,
+            )
+            .await;
+            assert_eq!(state2.selected.id, "os-cloud-acme-prod-app.conf");
+            assert_eq!(
+                state2.loader.default.as_deref(),
+                Some("os-cloud-acme-prod-app.conf")
+            );
+            assert!(read_esp_kernel_descriptor(&opened.fs, "/boot/vmlinuz-os-wasm").await.is_some());
         });
     }
 

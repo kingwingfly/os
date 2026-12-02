@@ -1230,8 +1230,10 @@
       } else {
         for (const s of sel.srs) {
           const opt = document.createElement('option');
+          const bootFlag = s.labels?.['os.bootable'];
+          const isBoot = typeof bootFlag === 'string' && (bootFlag.toLowerCase() === 'true' || bootFlag === '1');
           opt.value = s.slug;
-          opt.textContent = `${s.slug} [${s.backing}]`;
+          opt.textContent = `${s.slug} [${s.backing} · ${isBoot ? 'Bootable OS' : 'Data'}]`;
           opt.selected = sel.sr && s.slug === sel.sr.slug;
           srSel.append(opt);
         }
@@ -1247,17 +1249,22 @@
       roleBadge.textContent = membership ? `Role: ${membership.role}` : 'member';
     }
 
+    const selectedBootFlag = sel?.sr?.labels?.['os.bootable'];
+    const selectedIsBootable = typeof selectedBootFlag === 'string'
+      && (selectedBootFlag.toLowerCase() === 'true' || selectedBootFlag === '1');
+
     const metaChips = root.querySelector('[data-sr-meta-chips]');
     if (metaChips) {
       metaChips.replaceChildren();
       if (sel?.sr) {
         const sr = sel.sr;
+        metaChips.append(el('span', selectedIsBootable ? 'chip chip-ok' : 'chip', selectedIsBootable ? 'Bootable OS' : 'Data Volume'));
         metaChips.append(el('span', 'chip', `engine: ${sr.backing}`));
         metaChips.append(el('span', 'chip', sr.id));
         const mp = sr.id === ctx.default_sysroot_id
           ? '/mnt/cloud'
           : `/mnt/sysroots/${sr.org_slug}/${sr.namespace_slug}/${sr.slug}`;
-        metaChips.append(el('span', 'chip', `mount: ${mp}`));
+        metaChips.append(el('span', 'chip', `attach: ${mp}`));
         if (sr.image_ref) metaChips.append(el('span', 'chip', `image: ${sr.image_ref}`));
         if (sr.labels && typeof sr.labels === 'object') {
           for (const [k, v] of Object.entries(sr.labels)) {
@@ -1269,27 +1276,35 @@
       }
     }
 
-    const bootPref = cloud.boot_pref || null;
-    const pinnedActive = Boolean(bootPref && bootPref.pin_default);
+    const loaderDefault = state?.boot?.loader_default || '';
+    const cloudDefaultActive = typeof loaderDefault === 'string' && loaderDefault.startsWith('os-cloud-');
     const bootBanner = root.querySelector('[data-sr-boot-banner]');
     if (bootBanner) {
-      bootBanner.hidden = !pinnedActive;
-      if (pinnedActive) {
-        bootBanner.textContent = `Pinned Cloud Boot default: ${bootPref.org_slug}/${bootPref.namespace_slug}/${bootPref.sysroot_slug} (${bootPref.backing}${bootPref.read_only ? ', ro' : ''})`;
+      bootBanner.hidden = !cloudDefaultActive;
+      if (cloudDefaultActive) {
+        bootBanner.textContent = `Default /boot entry: ${loaderDefault} — reboot to boot into this Cloud sysroot as /.`;
       }
     }
 
+    const canWrite = !membership || membership.role !== 'viewer';
     const attachBtn = root.querySelector('[data-sr-attach]');
-    const pinBtn = root.querySelector('[data-sr-pin-boot]');
-    const unpinBtn = root.querySelector('[data-sr-unpin-boot]');
+    const bootstrapBtn = root.querySelector('[data-sr-bootstrap]');
+    const addBootBtn = root.querySelector('[data-sr-add-boot]');
+    const resetLocalBootBtn = root.querySelector('[data-sr-reset-local-boot]');
     const toggleCreateBtn = root.querySelector('[data-sr-toggle-create]');
     if (attachBtn) attachBtn.disabled = busy || !sel?.sr;
-    if (pinBtn) pinBtn.disabled = busy || !sel?.sr;
-    if (unpinBtn) {
-      unpinBtn.hidden = !pinnedActive;
-      unpinBtn.disabled = busy;
+    if (bootstrapBtn) {
+      bootstrapBtn.hidden = !sel?.sr || selectedIsBootable || !canWrite || sel.sr.backing === 'oci';
+      bootstrapBtn.disabled = busy || !sel?.sr;
     }
-    const canWrite = !membership || membership.role !== 'viewer';
+    if (addBootBtn) {
+      addBootBtn.hidden = !sel?.sr || !selectedIsBootable;
+      addBootBtn.disabled = busy || !sel?.sr;
+    }
+    if (resetLocalBootBtn) {
+      resetLocalBootBtn.hidden = !cloudDefaultActive;
+      resetLocalBootBtn.disabled = busy;
+    }
     if (toggleCreateBtn) {
       toggleCreateBtn.disabled = busy || !canWrite;
     }
@@ -1381,20 +1396,24 @@
       const slugInput = root.querySelector('#cloud-sr-new-slug');
       const backingSel = root.querySelector('#cloud-sr-new-backing');
       const imgInput = root.querySelector('#cloud-sr-new-image');
+      const bootableChk = root.querySelector('#cloud-sr-new-bootable');
       const slug = (slugInput?.value || '').trim();
       const backing = backingSel?.value || 'cloudfs';
       const image_ref = backing === 'oci' ? (imgInput?.value || '').trim() : null;
+      const bootable = Boolean(bootableChk?.checked);
       if (!sel || !slug) return;
       pendingSelectSrSlug = slug;
       showCreateForm = false;
       if (slugInput) slugInput.value = '';
       if (imgInput) imgInput.value = '';
+      if (bootableChk) bootableChk.checked = false;
       send({
         t: 'create_sysroot',
         org_slug: sel.org.slug,
         namespace_slug: sel.ns.slug,
         slug,
         backing,
+        bootable,
         ...(image_ref ? { image_ref } : {}),
       });
       return;
@@ -1416,7 +1435,22 @@
       });
       return;
     }
-    if (e.target.closest('[data-sr-pin-boot]') && state?.cloud?.context) {
+    if (e.target.closest('[data-sr-bootstrap]') && state?.cloud?.context) {
+      const sel = getSelectedSysrootRecord(state.cloud.context);
+      if (!sel?.sr) return;
+      send({
+        t: 'bootstrap_sysroot',
+        org_slug: sel.sr.org_slug,
+        namespace_slug: sel.sr.namespace_slug,
+        slug: sel.sr.slug,
+        sysroot_id: sel.sr.id,
+        backing: sel.sr.backing,
+        tenant: sel.sr.tenant ?? null,
+        volume_id: sel.sr.volume_id ?? null,
+      });
+      return;
+    }
+    if (e.target.closest('[data-sr-add-boot]') && state?.cloud?.context) {
       const sel = getSelectedSysrootRecord(state.cloud.context);
       if (!sel?.sr) return;
       const ro = Boolean(root.querySelector('[data-sr-ro]')?.checked);
@@ -1428,14 +1462,14 @@
           sysroot_slug: sel.sr.slug,
           sysroot_id: sel.sr.id,
           backing: sel.sr.backing,
-          mode: 'attach',
+          mode: 'root',
           read_only: ro,
           pin_default: true,
         },
       });
       return;
     }
-    if (e.target.closest('[data-sr-unpin-boot]')) {
+    if (e.target.closest('[data-sr-reset-local-boot]')) {
       send({ t: 'set_cloud_boot_pref', pref: null });
       return;
     }

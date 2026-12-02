@@ -227,3 +227,38 @@ test('6. pre-seeded localStorage os-desktop migrates once into ~/.config/os/desk
   expect(Math.abs(termBox.w - 640)).toBeLessThanOrEqual(2);
   expect(Math.abs(termBox.h - 420)).toBeLessThanOrEqual(2);
 });
+
+test('7. restarting compositor.service via restartGraphical recovers desktop without freezing (#128)', async ({ page }) => {
+  await page.goto('/');
+  await waitDesktopReady(page);
+  await expect(terminalSurface(page)).toBeVisible();
+  await expect(filesSurface(page)).toBeVisible();
+  const beforePid = JSON.parse(
+    (await execCmd(page, ['/usr/bin/service', '--json', 'status', 'compositor.service'])).stdout,
+  ).unit.pid;
+
+  // Trigger a live graphical session restart while compositor is running (used by recovery & CLI).
+  await page.evaluate(() => window.osDesktop.restartGraphical());
+
+  // Compositor PID MUST advance and BOTH desktop surfaces MUST relaunch cleanly.
+  await expect.poll(async () => {
+    const comp = await execCmd(page, ['/usr/bin/service', '--json', 'status', 'compositor.service']);
+    try {
+      const u = JSON.parse(comp.stdout).unit;
+      return u?.state === 'active' && u.pid !== beforePid ? u.pid : null;
+    } catch {
+      return null;
+    }
+  }, { timeout: 25_000 }).not.toBeNull();
+
+  await expect(terminalSurface(page)).toBeVisible({ timeout: 20_000 });
+  await expect(filesSurface(page)).toBeVisible({ timeout: 20_000 });
+  await expect(page.locator('.graphical-ended-banner')).toHaveCount(0);
+
+  // Desktop MUST remain interactive after restart (open Settings from dock/launcher works!).
+  await page.locator('.topbar .wordmark-btn').click();
+  const menu = page.getByRole('menu', { name: 'System Menu' });
+  await expect(menu).toBeVisible();
+  await menu.getByRole('menuitem', { name: 'System Settings…' }).click();
+  await expect(page.locator('.surface[data-app-id="settings"]')).toBeVisible({ timeout: 20_000 });
+});

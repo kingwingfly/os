@@ -19,21 +19,8 @@ const MIME = {
   '.sig': 'application/json; charset=utf-8',
 };
 
-function resolveTargetDir() {
-  if (process.env.CARGO_TARGET_DIR) return process.env.CARGO_TARGET_DIR;
-  const local = join(repoRoot, 'target');
-  if (existsSync(local)) return local;
-  return undefined;
-}
-
 function runXtask(args) {
-  const targetDir = resolveTargetDir();
-  const xtaskBin = targetDir ? join(targetDir, 'release', 'xtask') : null;
-  if (xtaskBin && existsSync(xtaskBin)) {
-    return execFileSync(xtaskBin, args, { cwd: repoRoot, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 }).trim();
-  }
   const env = { ...process.env, CARGO_NET_OFFLINE: 'true' };
-  if (targetDir) env.CARGO_TARGET_DIR = targetDir;
   return execFileSync('cargo', ['run', '--locked', '--offline', '--release', '-p', 'xtask', '--', ...args], {
     cwd: repoRoot,
     env,
@@ -257,6 +244,8 @@ test.describe('Linux-native /boot (BLS + bootctl), /etc/fstab, /etc/crypttab, an
       return r.stdout;
     }, { timeout: 10_000 }).toContain('default os-custom.conf');
     await frame.locator('[data-boot-set-default="os-local.conf"]').click();
+    await expect(frame.locator('[data-boot-set-default="os-local.conf"]')).toHaveCount(0, { timeout: 10_000 });
+    await expect(frame.locator('[data-boot-timeout-apply]')).toBeEnabled({ timeout: 10_000 });
     await expect.poll(async () => {
       const r = await execCmd(page, ['cat', '/boot/loader/loader.conf']);
       return r.stdout;
@@ -266,6 +255,7 @@ test.describe('Linux-native /boot (BLS + bootctl), /etc/fstab, /etc/crypttab, an
     await frame.locator('[data-boot-timeout-select]').selectOption('5');
     await frame.locator('[data-boot-timeout-apply]').click();
     await expect(frame.locator('[data-boot-timeout-badge]')).toContainText('timeout: 5s', { timeout: 10_000 });
+    await expect(frame.locator('[data-boot-timeout-apply]')).toBeEnabled({ timeout: 10_000 });
     await expect.poll(async () => (await execCmd(page, ['cat', '/boot/loader/loader.conf'])).stdout, { timeout: 10_000 })
       .toContain('timeout 5');
 
@@ -300,14 +290,99 @@ test.describe('Linux-native /boot (BLS + bootctl), /etc/fstab, /etc/crypttab, an
     // 9. Test Stage 0 URL boot override (?boot_entry & ?cmdline).
     await page.evaluate(() => window.os.closeCleanRoot());
     await page.goto(
-      origin + '/?boot_entry=os-custom.conf&cmdline=' + encodeURIComponent('root=cowfs:UUID=override rw stage0_edit=yes'),
+      origin + '/?boot_entry=os-custom.conf&cmdline=' + encodeURIComponent('root=cowfs:UUID=auto rw stage0_edit=yes'),
     );
     await waitForDesktopReady(page);
 
     const overrideCmdline = (await execCmd(page, ['cat', '/proc/cmdline'])).stdout.trim();
-    expect(overrideCmdline).toBe('BOOT_IMAGE=/boot/vmlinuz-custom-wasm root=cowfs:UUID=override rw stage0_edit=yes');
+    expect(overrideCmdline).toBe('BOOT_IMAGE=/boot/vmlinuz-custom-wasm root=cowfs:UUID=auto rw stage0_edit=yes');
     const overrideStatus = JSON.parse((await execCmd(page, ['bootctl', 'status', '--json'])).stdout);
     expect(overrideStatus.active?.entry_id).toBe('os-custom.conf');
+  });
+
+  test('mounts independent /boot ESP, boots os-strap subvol=@alt, rejects unbootstrapped data subvol, and pauses Stage 0 on missing root (#128)', async ({ page }) => {
+    test.setTimeout(150_000);
+    await page.goto(origin + '/');
+    await waitForDesktopReady(page);
+
+    // 1. `/boot` MUST be mounted from the independent local ESP volume (`os-esp-boot-v1`), separate from `/`.
+    const bootMnt = await execCmd(page, ['findmnt', '-M', '/boot', '-J']);
+    expect(bootMnt.status, bootMnt.stderr).toBe(0);
+    const bootFs = JSON.parse(bootMnt.stdout).filesystems[0];
+    expect(bootFs.fstype).toBe('cowfs');
+    expect(bootFs.source).toContain('os-esp-boot-v1');
+
+    const rootInfo = await page.evaluate(() => window.os.bootStatus());
+    const localUuid = rootInfo?.mounted_root?.volume_uuid;
+    expect(typeof localUuid).toBe('string');
+    expect(localUuid.length).toBeGreaterThan(0);
+
+    // 2. Create two local subvolumes: `@alt` (bootstrapped via `os-strap`) and `@data` (plain empty data disk).
+    const mkSubvols = await execCmd(
+      page,
+      [
+        'sh', '-c',
+        [
+          'cowfs subvol create / @alt',
+          'cowfs subvol create / @data',
+          'mkdir -p /mnt/alt /mnt/data',
+          `mount -t cowfs -o rw,subvol=@alt volume:${localUuid} /mnt/alt`,
+          `os-strap /mnt/alt --root cowfs:UUID=${localUuid} --subvol @alt --hostname alt-os --boot-entry os-alt.conf --title "OS Alt Subvol"`,
+          'genfstab -U /mnt/alt > /tmp/alt.fstab',
+          'echo "alt-subvol-marker-128" > /mnt/alt/alt-marker.txt',
+          'umount /mnt/alt',
+        ].join(' && '),
+      ],
+      { sudo: true },
+    );
+    expect(mkSubvols.status, mkSubvols.stderr).toBe(0);
+
+    const genOut = await execCmd(page, ['cat', '/tmp/alt.fstab']);
+    expect(genOut.status).toBe(0);
+    expect(genOut.stdout).toContain('UUID=');
+
+    // 3. Boot into `@alt` via Stage 0 Boot Menu (`?boot_menu=1`): verify Stage 0 overlay opens cleanly!
+    await page.evaluate(() => window.os.closeCleanRoot());
+    await page.goto(origin + '/?boot_menu=1');
+    const stage0 = page.locator('[data-stage0-menu]');
+    await expect(stage0).toBeVisible({ timeout: 25_000 });
+    await expect(stage0.locator('[data-stage0-entry-id="os-local.conf"]')).toBeVisible();
+    await expect(stage0.locator('[data-stage0-entry-id="os-alt.conf"]')).toBeVisible();
+
+    await stage0.locator('[data-stage0-entry-id="os-alt.conf"]').click();
+    await stage0.locator('[data-stage0-boot-btn]').click();
+    await expect(stage0).toHaveCount(0, { timeout: 30_000 });
+    await waitForDesktopReady(page);
+
+    // Inside `@alt`: `/alt-marker.txt` and `/etc/hostname` are `@alt`'s, while `/boot` is STILL the SAME independent ESP!
+    expect((await execCmd(page, ['cat', '/alt-marker.txt'])).stdout.trim()).toBe('alt-subvol-marker-128');
+    expect((await execCmd(page, ['cat', '/etc/hostname'])).stdout.trim()).toBe('alt-os');
+    const altBootMnt = JSON.parse((await execCmd(page, ['findmnt', '-M', '/boot', '-J'])).stdout).filesystems[0];
+    expect(altBootMnt.source).toContain('os-esp-boot-v1');
+    const altBootStatus = JSON.parse((await execCmd(page, ['bootctl', 'status', '--json'])).stdout);
+    expect(altBootStatus.active?.entry_id).toBe('os-alt.conf');
+    expect(altBootStatus.cmdline).toContain('rootflags=subvol=@alt');
+
+    // 4. Attempting to boot plain unbootstrapped data subvolume `@data` MUST refuse cleanly (`not_bootable`) back to Stage 0!
+    await page.evaluate(() => window.os.closeCleanRoot());
+    await page.goto(
+      origin + '/?cmdline=' + encodeURIComponent(`root=cowfs:UUID=${localUuid} rw rootflags=subvol=@data os.usr=current init=/usr/bin/init`),
+    );
+    await expect(stage0).toBeVisible({ timeout: 25_000 });
+    await expect(stage0.locator('[data-stage0-failure="not_bootable"]')).toBeVisible();
+
+    // 5. Attempting to boot a nonexistent volume UUID MUST refuse cleanly (`volume_missing`) back to Stage 0 — ZERO silent fallback!
+    await page.goto(
+      origin + '/?cmdline=' + encodeURIComponent('root=cowfs:UUID=does-not-exist-128 rw os.usr=current init=/usr/bin/init'),
+    );
+    await expect(stage0).toBeVisible({ timeout: 25_000 });
+    await expect(stage0.locator('[data-stage0-failure="volume_missing"]')).toBeVisible();
+
+    // Clicking "Boot Local OS" recovers cleanly into `os-local.conf`!
+    await stage0.locator('[data-stage0-boot-local]').click();
+    await expect(stage0).toHaveCount(0, { timeout: 30_000 });
+    await waitForDesktopReady(page);
+    expect((await execCmd(page, ['stat', '/alt-marker.txt'])).status).not.toBe(0);
   });
 
   test('supports /etc/fstab via findmnt --fstab, mount -a, single-target mount, noauto, _netdev, nofail, and PID 1 auto-mount across reboot', async ({ page }) => {

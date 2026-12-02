@@ -337,7 +337,7 @@ test('B1-03: Settings Cloud Sysroots picker creates/attaches sysroot and shows C
   await expect(frame.locator('[data-sr-org]')).toHaveValue('default');
   await expect(frame.locator('[data-sr-ns]')).toHaveValue('default');
 
-  // Create a new cloudfs sysroot inline via Settings UI.
+  // Create a new cloudfs sysroot (plain Data Volume by default) inline via Settings UI.
   await frame.locator('[data-sr-toggle-create]').click();
   await expect(frame.locator('[data-sr-create-form]')).toBeVisible();
   await frame.locator('#cloud-sr-new-slug').fill(srSlug);
@@ -346,6 +346,9 @@ test('B1-03: Settings Cloud Sysroots picker creates/attaches sysroot and shows C
 
   await expect(frame.locator('[data-notice]')).toContainText(srSlug, { timeout: 15_000 });
   await expect(frame.locator('[data-sr-select]')).toHaveValue(srSlug, { timeout: 10_000 });
+  await expect(frame.locator('[data-sr-meta-chips]')).toContainText('Data Volume');
+  await expect(frame.locator('[data-sr-bootstrap]')).toBeVisible();
+  await expect(frame.locator('[data-sr-add-boot]')).toBeHidden();
 
   // Attach the newly created sysroot from Settings UI and write a file to it from Terminal!
   await frame.locator('[data-sr-attach]').click();
@@ -358,9 +361,16 @@ test('B1-03: Settings Cloud Sysroots picker creates/attaches sysroot and shows C
   expect(rwTest.status, rwTest.stderr).toBe(0);
   expect(rwTest.stdout.trim()).toBe(`settings-ok-${suffix}`);
 
-  // Pin as Cloud Boot default.
-  await frame.locator('[data-sr-pin-boot]').click();
-  await expect(frame.locator('[data-sr-boot-banner]')).toContainText(`default/default/${srSlug}`, { timeout: 10_000 });
+  // Bootstrap it into a Bootable OS via Settings UI ("Make Bootable (os-strap)"), then add to /boot & set default!
+  await frame.locator('[data-sr-bootstrap]').click();
+  await expect(frame.locator('[data-notice]')).toContainText(/Bootstrapped/i, { timeout: 25_000 });
+  await expect(frame.locator('[data-sr-meta-chips]')).toContainText('Bootable OS', { timeout: 15_000 });
+  await expect(frame.locator('[data-sr-add-boot]')).toBeVisible();
+
+  await frame.locator('[data-sr-add-boot]').click();
+  await expect(frame.locator('[data-sr-boot-banner]')).toContainText(`os-cloud-default-default-${srSlug}.conf`, { timeout: 15_000 });
+  await expect(frame.locator('[data-notice]')).toContainText('/boot ESP', { timeout: 15_000 });
+  await expect(frame.locator('[data-signout-btn]')).toBeEnabled({ timeout: 15_000 });
 
   // Sign out of Cloud so the session is expired on reload, then reload!
   await frame.locator('[data-signout-btn]').click();
@@ -368,19 +378,39 @@ test('B1-03: Settings Cloud Sysroots picker creates/attaches sysroot and shows C
 
   await page.evaluate(() => window.os.closeCleanRoot());
   await page.reload();
+
+  // Stage 0 Boot Menu MUST pause cleanly with `cloud_auth_required` (ZERO silent fallback to local!).
+  const stage0 = page.locator('[data-stage0-menu]');
+  await expect(stage0).toBeVisible({ timeout: 25_000 });
+  await expect(stage0.locator('[data-stage0-failure="cloud_auth_required"]')).toBeVisible();
+
+  // Sign in inline right inside Stage 0 Boot Menu and boot genuinely into the Cloud sysroot as `/`!
+  await stage0.locator('[data-stage0-user]').fill('root');
+  await stage0.locator('[data-stage0-pass]').fill(rootPassword);
+  await stage0.locator('[data-stage0-signin-submit]').click();
+  await expect(stage0).toHaveCount(0, { timeout: 35_000 });
   await waitForDesktopReady(page);
 
-  // Cloud Boot Fallback Chooser modal MUST appear cleanly (never bricking local OS)!
-  const fallback = page.locator('[data-cloud-boot-fallback]');
-  await expect(fallback).toBeVisible({ timeout: 20_000 });
-  await expect(fallback).toContainText(`default/default/${srSlug}`);
+  const cloudBoot = await page.evaluate(() => window.os.bootStatus());
+  expect(cloudBoot?.root_fstype).toBe('cloudfs');
+  expect(cloudBoot?.account?.user).toBe('root');
 
-  // Unpin default boot -> modal dismisses, localStorage unpinned, Local OS stays fully usable!
-  await fallback.locator('[data-cloud-boot-unpin]').click();
-  await expect(fallback).toHaveCount(0);
+  // The file written to that Cloud sysroot earlier is now directly at `/hi.txt`!
+  const rootMarker = await execCmd(page, ['cat', '/hi.txt']);
+  expect(rootMarker.status, rootMarker.stderr).toBe(0);
+  expect(rootMarker.stdout.trim()).toBe(`settings-ok-${suffix}`);
 
-  const prefAfter = await page.evaluate(() => JSON.parse(localStorage.getItem('os-cloud-boot') || 'null'));
-  expect(prefAfter?.pin_default).toBe(false);
+  // Independent `/boot` ESP is STILL mounted inside the Cloud `/` root so `bootctl` works identically!
+  const cloudBootctl = JSON.parse((await execCmd(page, ['bootctl', 'status', '--json'])).stdout);
+  expect(cloudBootctl.active?.entry_id).toBe(`os-cloud-default-default-${srSlug}.conf`);
+  expect(cloudBootctl.active?.fallback_used).toBe(false);
+
+  // Restore `os-local.conf` as default in `/boot` and reload cleanly back into local OS.
+  const restoreLocal = await execCmd(page, ['bootctl', 'set-default', 'os-local.conf'], { sudo: true });
+  expect(restoreLocal.status, restoreLocal.stderr).toBe(0);
+  await page.evaluate(() => window.os.closeCleanRoot());
+  await page.reload();
+  await waitForDesktopReady(page);
 
   const localOk = await execCmd(page, ['id']);
   expect(localOk.status).toBe(0);

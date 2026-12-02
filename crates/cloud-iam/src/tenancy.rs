@@ -140,6 +140,16 @@ pub struct CreateSysrootReq {
     pub image_ref: Option<String>,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    /// Mark and prepare this sysroot as a bootable OS root (sets `os.bootable=true` & `os.usr=current`).
+    #[serde(default)]
+    pub bootable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateSysrootLabelsReq {
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

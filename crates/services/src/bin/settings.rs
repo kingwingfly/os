@@ -514,6 +514,7 @@ impl SettingsApp {
                 slug,
                 backing,
                 image_ref,
+                bootable,
             } => {
                 self.send_mutating_portal(PortalRequest::Account {
                     action: AccountPortalAction::CreateSysroot {
@@ -522,6 +523,28 @@ impl SettingsApp {
                         slug,
                         backing,
                         image_ref,
+                        bootable,
+                    },
+                })?;
+            }
+            SettingsUiMsg::BootstrapSysroot {
+                org_slug,
+                namespace_slug,
+                slug,
+                sysroot_id,
+                backing,
+                tenant,
+                volume_id,
+            } => {
+                self.send_mutating_portal(PortalRequest::Account {
+                    action: AccountPortalAction::BootstrapSysroot {
+                        org_slug,
+                        namespace_slug,
+                        slug,
+                        sysroot_id,
+                        backing,
+                        tenant,
+                        volume_id,
                     },
                 })?;
             }
@@ -549,9 +572,9 @@ impl SettingsApp {
                 })?;
             }
             SettingsUiMsg::SetCloudBootPref { pref } => {
-                // Mirror Cloud Boot pin directly into real `/boot/loader/entries/*.conf` &
-                // `/boot/loader/loader.conf` via `bootctl` (#125)!
-                if let Some(ref p) = pref
+                // Write a real BLS Type #1 entry into the independent `/boot` ESP and set
+                // `default` in `/boot/loader/loader.conf` via `bootctl` (#128).
+                let boot_res = if let Some(ref p) = pref
                     && p.pin_default
                 {
                     let bls = abi::boot::cloud_sysroot_bls_entry(
@@ -562,7 +585,7 @@ impl SettingsApp {
                         p.read_only,
                         "2.0.0-os",
                     );
-                    let _ = run_bootctl_cmd(
+                    run_bootctl_cmd(
                         self.uid,
                         &[
                             "add".into(),
@@ -580,16 +603,21 @@ impl SettingsApp {
                             "--options".into(),
                             bls.cmdline(),
                         ],
-                    );
-                    let _ = run_bootctl_cmd(self.uid, &["set-default".into(), bls.id]);
+                    )
+                    .and_then(|()| run_bootctl_cmd(self.uid, &["set-default".into(), bls.id]))
                 } else {
-                    let _ = run_bootctl_cmd(
+                    run_bootctl_cmd(
                         self.uid,
                         &[
                             "set-default".into(),
                             abi::boot::BOOT_DEFAULT_ENTRY_ID.into(),
                         ],
-                    );
+                    )
+                };
+                self.core.boot = read_system_boot_summary();
+                if let Err(err) = boot_res {
+                    self.core.error = Some(format!("Failed updating /boot ESP: {err}"));
+                    return self.push_snapshot();
                 }
                 self.send_mutating_portal(PortalRequest::Account {
                     action: AccountPortalAction::SetCloudBootPref { pref },

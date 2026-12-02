@@ -1591,6 +1591,7 @@ mod tests {
             account_epoch: 1,
             proc_account_epoch: HashMap::new(),
             cloud_session: None,
+            cloud_root_active: false,
             sudo_timestamps: BTreeMap::new(),
             remote_attached: false,
             host_epoch: 0,

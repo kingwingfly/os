@@ -2501,6 +2501,27 @@ fn validate_portal_request(request: &PortalRequest) -> Result<()> {
                 }
                 Ok(())
             }
+            AccountPortalAction::BootstrapSysroot {
+                org_slug,
+                namespace_slug,
+                slug,
+                sysroot_id,
+                tenant,
+                volume_id,
+                ..
+            } => {
+                validate_portal_str(org_slug, 64, false)?;
+                validate_portal_str(namespace_slug, 64, false)?;
+                validate_portal_str(slug, 64, false)?;
+                validate_portal_str(sysroot_id, 128, false)?;
+                if let Some(t) = tenant {
+                    validate_portal_str(t, 64, true)?;
+                }
+                if let Some(v) = volume_id {
+                    validate_portal_str(v, 128, true)?;
+                }
+                Ok(())
+            }
             AccountPortalAction::AttachSysroot {
                 org_slug,
                 namespace_slug,

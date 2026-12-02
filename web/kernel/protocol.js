@@ -6,6 +6,18 @@ export const VERSION = 2;
 
 let connection;
 const portHooks = new Set();
+let earlyBootMenuHotkey = false;
+if (typeof globalThis.addEventListener === 'function') {
+  const captureEarlyBootKey = e => {
+    if (e.key === ' ' || e.code === 'Space' || e.key === 'Escape') {
+      earlyBootMenuHotkey = true;
+    }
+  };
+  globalThis.addEventListener('keydown', captureEarlyBootKey, { capture: true });
+  globalThis.addEventListener('os:desktop-ready', () => {
+    globalThis.removeEventListener('keydown', captureEarlyBootKey, { capture: true });
+  }, { once: true });
+}
 export function onKernelPort(fn) {
   portHooks.add(fn);
   if (connection) {
@@ -109,20 +121,37 @@ export function kernelPort() {
       const qs = new URLSearchParams(globalThis.location.search);
       const qEntry = qs.get('boot_entry')?.trim() || null;
       const qCmdline = qs.get('cmdline')?.trim() || null;
+      const qBootMenu = qs.get('boot_menu') === '1' || qs.get('boot_menu') === 'true';
       let stored = null;
+      let sessionOpenMenu = false;
       try {
         const raw = globalThis.sessionStorage?.getItem('os-boot-override');
         if (raw) {
           globalThis.sessionStorage.removeItem('os-boot-override');
           stored = JSON.parse(raw);
         }
+        if (globalThis.sessionStorage?.getItem('os-open-boot-menu') === '1') {
+          globalThis.sessionStorage.removeItem('os-open-boot-menu');
+          sessionOpenMenu = true;
+        }
       } catch { /* ignore storage errors */ }
       const bootEntry = qEntry || (typeof stored?.bootEntry === 'string' && stored.bootEntry.trim() ? stored.bootEntry.trim() : null);
       const cmdlineOverride = qCmdline || (typeof stored?.cmdlineOverride === 'string' && stored.cmdlineOverride.trim() ? stored.cmdlineOverride.trim() : null);
-      if (bootEntry || cmdlineOverride) {
+      const bootEntryOverride = stored?.bootEntryOverride && typeof stored.bootEntryOverride === 'object' ? stored.bootEntryOverride : null;
+      const cloudVolumeId = typeof stored?.cloudVolumeId === 'string' && stored.cloudVolumeId ? stored.cloudVolumeId : null;
+      const cloudTenant = typeof stored?.cloudTenant === 'string' && stored.cloudTenant ? stored.cloudTenant : null;
+      const path = globalThis.location.pathname || '/';
+      const supportsStage0Menu = path === '/' || path === '/index.html';
+      const forceBootMenu = Boolean(qBootMenu || sessionOpenMenu || (supportsStage0Menu && earlyBootMenuHotkey));
+      if (bootEntry || bootEntryOverride || cmdlineOverride || forceBootMenu || supportsStage0Menu) {
         pendingBootOverride = {
           ...(bootEntry ? { bootEntry } : {}),
+          ...(bootEntryOverride ? { bootEntryOverride } : {}),
           ...(cmdlineOverride ? { cmdlineOverride } : {}),
+          ...(cloudVolumeId ? { cloudVolumeId } : {}),
+          ...(cloudTenant ? { cloudTenant } : {}),
+          ...(forceBootMenu ? { forceBootMenu: true } : {}),
+          ...(supportsStage0Menu ? { supportsStage0Menu: true } : {}),
         };
       }
     } catch { /* ignore */ }

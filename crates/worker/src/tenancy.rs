@@ -25,8 +25,9 @@ use os_cloud_iam::{
     tenancy::{
         BreakGlassReq, CreateGroupReq, CreateNamespaceReq, CreateOrgReq, CreateSysrootReq,
         ForkSysrootReq, GroupMemberReq, MAX_DISPLAY_NAME_LEN, MAX_IMAGE_REF_LEN, OrgGroupRecord,
-        OrgRolePolicy, UpsertMemberReq, cloudfs_do_name, cowfs_volume_id_for, namespace_id_for,
-        org_id_for, org_tenant_name, sysroot_id_for, validate_labels,
+        OrgRolePolicy, UpdateSysrootLabelsReq, UpsertMemberReq, cloudfs_do_name,
+        cowfs_volume_id_for, namespace_id_for, org_id_for, org_tenant_name, sysroot_id_for,
+        validate_labels,
     },
 };
 use os_core::permissions::{Store, is_guest_id};
@@ -2118,9 +2119,16 @@ pub async fn handle(
         // POST /api/cloud/orgs/:org/namespaces/:ns/sysroots
         (Method::Post, ["namespaces", ns_slug, "sysroots"]) => {
             let ns_slug = (*ns_slug).to_string();
-            let Ok(body) = req.json::<CreateSysrootReq>().await else {
+            let Ok(mut body) = req.json::<CreateSysrootReq>().await else {
                 return Ok(Reply::error("Invalid create sysroot request", 400));
             };
+            if body.bootable {
+                body.labels
+                    .insert(abi::sysroot::LABEL_OS_BOOTABLE.into(), "true".into());
+                body.labels
+                    .entry(abi::sysroot::LABEL_OS_USR.into())
+                    .or_insert_with(|| abi::boot::OS_USR_IMAGE_CURRENT.into());
+            }
             if !valid_slug(&body.slug) {
                 return Ok(Reply::error(
                     "Invalid sysroot slug (lowercase alphanumeric and hyphens, 1-32 chars)",
@@ -2254,6 +2262,89 @@ pub async fn handle(
                 let mut reply = Reply::ok(json!({ "sysroot": record }));
                 reply.status = 201;
                 reply
+            })
+        }
+
+        // PATCH /api/cloud/orgs/:org/namespaces/:ns/sysroots/:slug
+        (Method::Patch, ["namespaces", ns_slug, "sysroots", sr_slug]) => {
+            let ns_slug = (*ns_slug).to_string();
+            let sr_slug = (*sr_slug).to_string();
+            let Ok(body) = req.json::<UpdateSysrootLabelsReq>().await else {
+                return Ok(Reply::error("Invalid update sysroot labels request", 400));
+            };
+            if let Err(msg) = validate_labels(&body.labels) {
+                return Ok(Reply::error(msg, 400));
+            }
+            api::run(state, move |db| {
+                let caller = match resolve_api_caller(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                ) {
+                    Ok(Some(c)) => c,
+                    Ok(None) => return Reply::error("Sign in to Cloud first", 401),
+                    Err(r) => return r,
+                };
+                let Some(org) = get_org_by_slug(db, &org_slug) else {
+                    return Reply::error("Organization not found", 404);
+                };
+                if !caller.allows_org(&org.id) || caller.forced_ro() {
+                    return Reply::error("Permission denied", 403);
+                }
+                let Some(ns) = get_namespace(db, &org.id, &ns_slug) else {
+                    return Reply::error("Namespace not found", 404);
+                };
+                if caller.pinned_ns().is_some_and(|p| p != ns.id) {
+                    return Reply::error("Permission denied", 403);
+                }
+                let Some(mut sr) = get_sysroot_by_slug(db, &ns.id, &sr_slug) else {
+                    return Reply::error("Sysroot not found", 404);
+                };
+                if caller.pinned_sr().is_some_and(|p| p != sr.id) {
+                    return Reply::error("Permission denied", 403);
+                }
+                if let Err(r) = crate::identity::check_org_sso_policy(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &caller,
+                    caller.session_key.as_deref(),
+                ) {
+                    return r;
+                }
+                let eval = crate::iam::check_permission_actor(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &sr.id,
+                    Some("sysroot"),
+                    Some(sr.backing.as_str()),
+                    caller.uid,
+                    caller.sa_principal.as_deref(),
+                    "sysroot.roots.mount_rw",
+                );
+                if !eval.allowed {
+                    return Reply::error(&format!("Permission denied: {}", eval.reason), 403);
+                }
+                for (k, v) in body.labels {
+                    if v.is_empty() {
+                        sr.labels.remove(&k);
+                    } else {
+                        sr.labels.insert(k, v);
+                    }
+                }
+                if let Err(msg) = validate_labels(&sr.labels) {
+                    return Reply::error(msg, 400);
+                }
+                let labels_json =
+                    serde_json::to_string(&sr.labels).unwrap_or_else(|_| "{}".into());
+                db.run(
+                    "UPDATE sysroots SET labels_json = ? WHERE id = ?",
+                    vec![text(&labels_json), text(&sr.id)],
+                );
+                Reply::ok(json!({ "sysroot": sr }))
             })
         }
 

@@ -2,10 +2,11 @@
 
 All filesystems implement the portable Rust `vfs::Filesystem` trait (`crates/vfs`) with JS-safe 53-bit `st_dev`/`st_ino` (`<= abi::fs::JS_SAFE`) and explicit `FsCapabilities`.
 
-## 1. Local Persistent Root (`os-cowfs` v1)
+## 1. Local Persistent Root & Independent `/boot` ESP (`os-cowfs` v1)
 - **Crates**: `crates/cowtree`, `crates/cowfs`, `crates/client-kernel/src/cowfs_bridge.rs`.
 - **Design**: Pure-Rust MIT-licensed single-map Merkle B+tree copy-on-write filesystem (`COWFS_FORMAT_VERSION = 1`) over pluggable `HeadStore` and `PackStore` (`COWP` content-addressed packs).
-  - Supports `@` (root) and `@home` subvolumes, O(1) snapshots/clones, O(1) `FICLONE` extent reflinks, `cowfsck` SHA-256 verification, GC, `send`/`recv`, and raw LBA block volumes (`ROOT_FEATURE_RAW_BLOCK`, `512..=65536` sector size, up to `16 TiB`).
+  - Supports `@` (root), `@home`, and arbitrary bootable subvolumes (initialized via `os-strap`), O(1) snapshots/clones, O(1) `FICLONE` extent reflinks, `cowfsck` SHA-256 verification, GC, `send`/`recv`, and raw LBA block volumes (`ROOT_FEATURE_RAW_BLOCK`, `512..=65536` sector size, up to `16 TiB`).
+  - **Independent `/boot` ESP (`os-esp-boot-v1`)**: dedicated local `os-cowfs` EFI System Partition volume storing `/loader/loader.conf`, `/loader/entries/*.conf`, `/loader/oneshot`, and kernel descriptors; read in Stage 0 before mounting `/` and mounted at `/boot` across all local and Cloud sysroots.
   - Bounded to a fixed `32 MiB` wasm32 arena so browser tabs stay predictable under memory pressure.
   - **Multi-tab concurrency**: exclusive writer locks per volume UUID; `ForkOnBusy` opens an isolated O(1) CoW fork that prunes automatically on clean close if unmodified.
   - **Durability & safety**: newer incompatible `format_version` fails closed with `EPROTONOSUPPORT` into Stage 1 Recovery (never wipes data).

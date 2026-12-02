@@ -667,6 +667,35 @@ pub fn default_system_units() -> Vec<UnitSpec> {
             ..Default::default()
         },
     };
+    let desktop_shell_root = UnitSpec {
+        version: UNIT_MANIFEST_VERSION,
+        name: "desktop-shell-root.service".into(),
+        kind: UnitKind::Service,
+        description: "Root desktop shell panel, dock, launcher, and layout service (uid 0 seats)"
+            .into(),
+        after: vec!["compositor.service".into()],
+        wants: Vec::new(),
+        requires: vec!["compositor.service".into()],
+        wanted_by: Vec::new(),
+        failure_policy: FailurePolicy::Optional,
+        readiness: Readiness::NotifySocket,
+        ready_timeout_ms: DEFAULT_READY_TIMEOUT_MS,
+        stop_timeout_ms: DEFAULT_STOP_TIMEOUT_MS,
+        restart: RestartPolicy::OnFailure {
+            max_attempts: 10,
+            backoff_ms: 250,
+        },
+        exec_start: Some(vec!["/usr/bin/desktop-shell".into()]),
+        exec_stop: None,
+        cwd: Some("/root".into()),
+        environment: BTreeMap::from([("HOME".into(), "/root".into())]),
+        mount: None,
+        enabled: false,
+        grant: CapabilityGrant {
+            mount_namespace: MountNsPolicy::System,
+            ..Default::default()
+        },
+    };
     let graphical = UnitSpec {
         version: UNIT_MANIFEST_VERSION,
         name: "graphical.target".into(),
@@ -692,6 +721,7 @@ pub fn default_system_units() -> Vec<UnitSpec> {
     vec![
         compositor,
         greeter,
+        desktop_shell_root,
         graphical,
         filesystem_service("mountd", false),
         filesystem_service("exportd", false),

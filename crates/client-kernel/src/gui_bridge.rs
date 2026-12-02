@@ -44,7 +44,10 @@ pub(crate) fn compute_peer_grants(
     if !live {
         return PeerGrants::default();
     }
-    if unit_image == Some("desktop-shell") && peer_uid == session_uid && same_login_session {
+    if unit_image == Some("desktop-shell")
+        && peer_uid == session_uid
+        && (same_login_session || (peer_uid == 0 && session_uid == 0))
+    {
         return PeerGrants {
             roles: vec![
                 SurfaceRole::Panel,
@@ -82,7 +85,10 @@ pub(crate) fn validate_gui_control_request(
     let allowed = if is_system {
         matches!(
             unit,
-            "graphical.target" | "compositor.service" | "greeter.service"
+            "graphical.target"
+                | "compositor.service"
+                | "greeter.service"
+                | "desktop-shell-root.service"
         )
     } else {
         matches!(unit, "graphical.target" | "desktop-shell.service")
@@ -607,6 +613,10 @@ impl Kernel {
             return Err(map_errno(Errno::EACCES));
         }
         let vfs = rt.vfs.clone();
+        let cloud_root = rt
+            .mounted_root
+            .as_ref()
+            .is_some_and(|m| m.fstype == "cloudfs");
         let sess = rt
             .sessions
             .get_mut(session_id)
@@ -636,7 +646,7 @@ impl Kernel {
                 identity: identity.clone(),
                 umask: 0o022,
                 remote: None,
-                cloud_access: false,
+                cloud_access: cloud_root,
                 allowed_remote_scope: None,
             },
             "gui-session-helper",
@@ -648,6 +658,8 @@ impl Kernel {
             .spawn(spec, crate::now_secs())
             .map_err(|e| map_errno(e.errno))?
             .pid;
+        let ep = state.account_epoch;
+        state.proc_account_epoch.insert(pid, ep);
         let cred = vfs::Cred::new(identity);
         if let Err(e) = vfs.spawn_process(
             pid,
@@ -663,11 +675,43 @@ impl Kernel {
             return Err(map_errno(e));
         }
         sess.gui_session_helper = Some(pid);
-        let mut meta =
-            crate::vfs_engine::ProcessVfsMeta::with_cred(Some(session_id.into()), false, cred);
+        rt.cloud_mount.set_cloud_access(pid, cloud_root);
+        let mut meta = crate::vfs_engine::ProcessVfsMeta::with_cred(
+            Some(session_id.into()),
+            cloud_root,
+            cred,
+        );
         meta.login_generation = Some(login_gen);
         rt.proc_meta.insert(pid, meta);
         Ok(pid)
+    }
+
+    /// Ensure the per-user service manager `user-session@<uid>.service` is running on system PID 1
+    /// for the active non-zero graphical login session UID (needed when switching accounts or
+    /// booting a Cloud `/` sysroot as a non-1000 Cloud IAM user; #128).
+    pub async fn ensure_user_session_rpc(
+        &self,
+        session_id: String,
+        socket_op: Function,
+    ) -> Result<JsValue, JsValue> {
+        let uid = {
+            let st = self.state.borrow();
+            if st.login_session.shutdown.is_some() || st.login_session.id != session_id {
+                return Err(map_errno(Errno::EACCES));
+            }
+            st.login_session.uid
+        };
+        if uid == 0 {
+            return Ok(json_to_js(&json!({ "status": "ok", "uid": 0 }))?);
+        }
+        let unit = format!("user-session@{uid}.service");
+        self.send_init_control_rpc(
+            true,
+            None,
+            json!({ "op": "start", "unit": unit }),
+            socket_op,
+        )
+        .await
     }
 
     /// Whitelisted graphical unit control RPC against PID 1 (`/run/init/control.sock`) or
@@ -681,6 +725,20 @@ impl Kernel {
     ) -> Result<JsValue, JsValue> {
         let req_val = validate_gui_control_request(is_system, &req_json).map_err(map_errno)?;
         self.send_init_control_rpc(is_system, Some(&session_id), req_val, socket_op)
+            .await
+    }
+
+    /// Whitelisted seat power-control RPC (`"reboot"` or `"poweroff"`) against system PID 1
+    /// (`/run/init/control.sock`), matching `systemd-logind` local seat reboot/poweroff policy (#128).
+    pub async fn system_power_control_rpc(
+        &self,
+        op: String,
+        socket_op: Function,
+    ) -> Result<JsValue, JsValue> {
+        if op != "reboot" && op != "poweroff" {
+            return Err(map_errno(Errno::EPERM));
+        }
+        self.send_init_control_rpc(true, None, json!({ "op": op }), socket_op)
             .await
     }
 

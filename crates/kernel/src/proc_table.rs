@@ -2066,6 +2066,37 @@ impl LocalProcessTable {
         revoked
     }
 
+    /// Grant or revoke PID 1 (`init`) initial `cloud_access` when Stage 1 mounts a `cloudfs` `/`
+    /// sysroot. Strictly scoped to PID 1 (`INIT`); when disabling, also drops any remote token.
+    pub fn set_init_cloud_access(&mut self, cloud_access: bool) {
+        if let Some(proc) = self.procs.get_mut(&1) {
+            proc.cred.cloud_access = cloud_access;
+            if !cloud_access {
+                proc.cred.remote = None;
+            }
+        }
+    }
+
+    /// Kernel-only helper used exclusively when PID 1 drops credentials via `grant.user` to the
+    /// active Cloud session owner on a `cloudfs` `/` root (leaves `remote = None` so the child
+    /// lazily mints its own non-elevated `ServiceAuth v2` token on first CloudFS access).
+    pub fn enable_cloud_root_service_access(
+        &mut self,
+        caller_host: &str,
+        pid: u32,
+    ) -> Result<(), Error> {
+        let proc = self.procs.get_mut(&pid).ok_or(Errno::ESRCH)?;
+        if proc.owner_host != caller_host || proc.state == ProcState::Zombie {
+            return Err(Errno::ESRCH.into());
+        }
+        if proc.cred.identity.id == os_core::permissions::GUEST {
+            return Err(Errno::EPERM.into());
+        }
+        proc.cred.remote = None;
+        proc.cred.cloud_access = true;
+        Ok(())
+    }
+
     /// Local `memory.max` linear-memory reservation (`resources-v1`, 64 KiB aligned).
     pub fn reserve_memory(&mut self, caller_host: &str, pid: u32, bytes: u64) -> Result<(), Error> {
         let aligned = align_memory(bytes)?;

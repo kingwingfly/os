@@ -340,6 +340,7 @@ pub(crate) async fn mint_for_service(
         proc_epoch,
         scope_cap,
         cloud_session,
+        cloud_root_active,
     ) = {
         let s = state.borrow();
         let proc = s
@@ -357,6 +358,7 @@ pub(crate) async fn mint_for_service(
             s.proc_account_epoch.get(&pid).copied(),
             proc.cred.allowed_remote_scope.clone(),
             s.cloud_session.clone(),
+            s.cloud_root_active,
         )
     };
     if let Some(rem) = existing {
@@ -431,8 +433,16 @@ pub(crate) async fn mint_for_service(
         && proc_uid == 0
         && proc_epoch == Some(cs.login_generation)
         && (cloud_allowed || explicit_overlay_cap);
+    // On a `cloudfs` `/` root, PID 1 (`init`) and system daemons running as local `uid 0` must
+    // traverse `/` (`CloudFs`) to reach `/usr`, `/etc`, `/run`, etc. They ALWAYS mint a
+    // non-elevated (`sudo: false`) token strictly bound to the signed-in Cloud user (`cs.cloud_uid`).
+    let cloud_root_system_ok = matches!(kind, ServiceMintKind::CloudFs)
+        && cloud_root_active
+        && proc_uid == 0
+        && cloud_allowed
+        && (pid == INIT || proc_epoch == Some(cs.login_generation));
     if proc_uid == os_core::permissions::GUEST
-        || (proc_uid != cs.local_uid && !overlay_local_root_ok)
+        || (proc_uid != cs.local_uid && !overlay_local_root_ok && !cloud_root_system_ok)
     {
         return Err(Error::because(
             Errno::EACCES,
@@ -577,7 +587,11 @@ pub(crate) async fn mint_for_service(
                         || (cur_id.id != cs.local_uid
                             && !(matches!(kind, ServiceMintKind::Overlay)
                                 && cur_id.id == 0
-                                && cur_epoch == Some(cs.login_generation))) =>
+                                && cur_epoch == Some(cs.login_generation))
+                            && !(matches!(kind, ServiceMintKind::CloudFs)
+                                && s.cloud_root_active
+                                && cur_id.id == 0
+                                && (pid == INIT || cur_epoch == Some(cs.login_generation)))) =>
                 {
                     Err(Errno::EACCES)
                 }
@@ -751,6 +765,7 @@ pub(crate) struct State {
     pub(crate) account_epoch: u64,
     pub(crate) proc_account_epoch: HashMap<u32, u64>,
     pub(crate) cloud_session: Option<CloudSession>,
+    pub(crate) cloud_root_active: bool,
     pub(crate) sudo_timestamps: BTreeMap<(u32, u32), u64>,
     pub(crate) remote_attached: bool,
     pub(crate) pending_detach: bool,
@@ -1091,6 +1106,7 @@ impl Kernel {
             account_epoch: 1,
             proc_account_epoch: HashMap::new(),
             cloud_session: None,
+            cloud_root_active: false,
             sudo_timestamps: BTreeMap::new(),
             remote_attached: false,
             pending_detach: false,
@@ -2273,6 +2289,12 @@ impl Kernel {
         let now = now_secs();
         let proof_hash = sha256_hex(&owner.proof);
         let token_hash = sha256_hex(token);
+        let is_cloud_root = {
+            let rt = self.vfs_rt.borrow();
+            rt.mounted_root
+                .as_ref()
+                .is_some_and(|m| m.fstype == "cloudfs")
+        };
         {
             let mut state = self.state.borrow_mut();
             state
@@ -2290,26 +2312,34 @@ impl Kernel {
             let _ = state.table.boot_init(host, now);
             // Update PID 1's owner_host to this host so `init` Worker can call waitpid/sync.
             let _ = state.table.set_tty(host, INIT, 0, Vec::new());
+            state.cloud_root_active = is_cloud_root;
+            state.table.set_init_cloud_access(is_cloud_root);
+            let ep = state.account_epoch;
+            state.proc_account_epoch.insert(INIT, ep);
         }
-        let _ = self.proc_set_creds(INIT, 0, 0, vec![0], None, false);
+        let _ = self.proc_set_creds(INIT, 0, 0, vec![0], None, is_cloud_root);
         let init_path = {
-            let (stage, vfs) = {
+            let (stage, vfs, active_init) = {
                 let rt = self.vfs_rt.borrow();
-                (rt.boot_stage, rt.vfs.clone())
+                let from_cmdline = rt
+                    .active_boot_entry
+                    .as_ref()
+                    .map(|e| abi::boot::parse_init_from_cmdline(&e.cmdline));
+                (rt.boot_stage, rt.vfs.clone(), from_cmdline)
             };
             if stage == boot_stage::BootStage::Stage1
-                && vfs
-                    .statat(INIT, vfs::StartAnchor::Root, "/init", true)
+                && self
+                    .with_proc_scope(INIT, vfs.statat(INIT, vfs::StartAnchor::Root, "/init", true))
                     .await
                     .is_ok_and(|st| st.kind() == abi::S_IFREG && (st.mode & 0o111) != 0)
             {
-                "/init"
+                "/init".to_string()
             } else {
-                "/usr/bin/init"
+                active_init.unwrap_or_else(|| "/usr/bin/init".to_string())
             }
         };
         let init_image = self
-            .resolve_init_exec(init_path)
+            .resolve_init_exec(&init_path)
             .await
             .map_err(|e| fail(Error::from(e)))?;
         let mut reply = json!({
@@ -4192,6 +4222,7 @@ mod tests {
             account_epoch: 1,
             proc_account_epoch: proc_epochs,
             cloud_session: None,
+            cloud_root_active: false,
             sudo_timestamps: std::collections::BTreeMap::new(),
             remote_attached: false,
             pending_detach: false,

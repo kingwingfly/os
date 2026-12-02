@@ -671,10 +671,38 @@ async function launchLocalInit() {
           localInitError = 'PID 1 reported unclean shutdown / unmount failure';
           localInitState = 'failed';
           broadcastInitStatus();
+          if (pendingPowerAction) {
+            const p = pendingPowerAction;
+            pendingPowerAction = null;
+            p.reject({ errno: 'EIO', detail: localInitError });
+          }
           return;
         }
-        // Honor `service reboot` cleanly after durable root close (Codex Finding #21).
-        if (closed?.shutdown?.mode === 'reboot') {
+        const shutdownMode = closed?.shutdown?.mode;
+        if (shutdownMode === 'poweroff') {
+          desktopActive = false;
+          broadcast({ v: VERSION, type: 'event', event: 'system-poweroff', value: { clean: true } });
+          if (pendingPowerAction) {
+            const p = pendingPowerAction;
+            pendingPowerAction = null;
+            p.resolve({ ok: true, action: 'poweroff', clean: true, closed });
+          }
+          return;
+        }
+        // Honor `service reboot` / `reboot` cleanly after durable root close (Codex Finding #21, #128).
+        if (shutdownMode === 'reboot') {
+          const bootMenu = Boolean(closed?.reboot_menu || pendingPowerAction?.bootMenu);
+          if (pendingPowerAction) {
+            const p = pendingPowerAction;
+            pendingPowerAction = null;
+            p.resolve({ ok: true, action: 'reboot', clean: true, bootMenu, closed });
+            return;
+          }
+          if (desktopAttached && ports.size > 0) {
+            desktopActive = false;
+            broadcast({ v: VERSION, type: 'event', event: 'system-reboot', value: { clean: true, bootMenu } });
+            return;
+          }
           try {
             const inspected = JSON.parse(await kernel.machine_init_action(JSON.stringify({ op: 'inspect' }), kernelId));
             // Remount root fresh and reset boot generation before relaunching PID 1.
@@ -744,6 +772,88 @@ async function launchLocalInit() {
   return runPromise;
 }
 
+let stage0ReadyResolve = null;
+const stage0Ready = new Promise(r => { stage0ReadyResolve = r; });
+let stage0SelectionWait = null;
+let stage0PausedState = null;
+let stage0CachedProfile = null;
+const STAGE0_RPCS = new Set([
+  'stage0_status',
+  'stage0_boot',
+  'stage0_esp_set_default',
+  'stage0_esp_save_entry',
+  'stage0_cloud_sign_in',
+]);
+
+function extractEntryCmdline(espInfo, choice, bootOverride) {
+  const overrideCmd = choice?.cmdlineOverride ?? bootOverride?.cmdlineOverride ?? null;
+  if (typeof overrideCmd === 'string' && overrideCmd.trim()) return overrideCmd.trim();
+  const entryObj = choice?.bootEntryOverride ?? bootOverride?.bootEntryOverride ?? null;
+  if (entryObj) {
+    return Array.isArray(entryObj.options) ? entryObj.options.join(' ') : String(entryObj.options ?? '');
+  }
+  const targetId = choice?.bootEntry ?? bootOverride?.bootEntry ?? null;
+  if (targetId && Array.isArray(espInfo?.entries)) {
+    const found = espInfo.entries.find(e => e.id === targetId);
+    if (found) return Array.isArray(found.options) ? found.options.join(' ') : String(found.options ?? '');
+  }
+  const sel = espInfo?.selected;
+  if (sel) return Array.isArray(sel.options) ? sel.options.join(' ') : String(sel.options ?? '');
+  return '';
+}
+
+async function prepareCloudForCmdline(cmdline, choice) {
+  const m = String(cmdline || '').match(/(?:^|\s)root=(cloudfs|cowfs|oci):sr:([^:\s]+):([^:\s]+):([^\s]+)/);
+  if (!m) return {};
+  const [, backing, orgSlug, nsSlug, slug] = m;
+  const wantVolumes = backing === 'cowfs' || backing === 'oci';
+  const readOnly = /(?:^|\s)ro(?:\s|$)/.test(cmdline);
+  let volumeId = choice?.cloudVolumeId ?? null;
+  let tenant = choice?.cloudTenant ?? null;
+  let currentCloud = null;
+  try { currentCloud = JSON.parse(kernel.cloud_status()); } catch {}
+  if (currentCloud?.signed_in && volumeId && !wantVolumes) {
+    return { cloudVolumeId: volumeId, cloudTenant: tenant };
+  }
+  try {
+    const res = await fetch('/api/cloud/context');
+    if (!res.ok) return {};
+    const ctx = await res.json();
+    if (!ctx?.signed_in) return {};
+    const sr = Array.isArray(ctx.sysroots)
+      ? ctx.sysroots.find(s => s.org_slug === orgSlug && s.namespace_slug === nsSlug && s.slug === slug)
+      : null;
+    if (sr) {
+      volumeId = sr.volume_id || sr.id || volumeId;
+      tenant = sr.tenant || tenant;
+    }
+    if (!currentCloud?.signed_in || (wantVolumes && !currentCloud?.scope?.volumes)) {
+      const scope = {
+        cloud_fs: true,
+        devices: ['archive', 'media', 'snd'],
+        containers: true,
+        relay: false,
+        volumes: wantVolumes,
+        volume_ids: wantVolumes && volumeId ? [volumeId] : [],
+        volumes_ro: readOnly,
+      };
+      await kernel.cloud_sign_in(
+        String(ctx.username ?? 'user'),
+        Number(ctx.uid ?? 1000),
+        Number(ctx.gid ?? ctx.uid ?? 1000),
+        JSON.stringify(Array.isArray(ctx.groups) ? ctx.groups : []),
+        JSON.stringify(scope),
+      );
+    }
+    return {
+      ...(volumeId ? { cloudVolumeId: volumeId } : {}),
+      ...(tenant ? { cloudTenant: tenant } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
 function boot(bootOverride = null) {
   starting ??= wasm_bindgen(asset('/client_kernel_bg.wasm') + CLIENT_KERNEL_WASM_V).then(async () => {
     self.wasm_bindgen = wasm_bindgen;
@@ -751,6 +861,7 @@ function boot(bootOverride = null) {
     const bootOpts = { ...(buildAssetSizesOption() ?? {}) };
     bootProfileStore = createBootProfileStore();
     cowfsStore = createCowfsStore();
+    stage0ReadyResolve?.();
     let bootRes = null;
     const hasIdb = typeof indexedDB !== 'undefined';
 
@@ -765,6 +876,7 @@ function boot(bootOverride = null) {
         // Codex Finding #11: NEVER swallow profile I/O errors as empty profiles; serialize
         // initial provisioning so concurrent first boots elect one default root UUID.
         let profile = await bootProfileStore.load();
+        stage0CachedProfile = profile;
 
         // Codex Finding #7: when a verified local Release v2 is installed in this profile,
         // feed its exact `root_template` and `base + sysext + confext` composition into boot
@@ -804,14 +916,21 @@ function boot(bootOverride = null) {
         }
 
         bootOptsCached = Object.keys(bootOpts).length > 0 ? { ...bootOpts } : null;
-        const firstBootOpts = {
-          ...(bootOptsCached ?? {}),
-          ...(bootOverride?.bootEntry ? { bootEntry: bootOverride.bootEntry } : {}),
-          ...(bootOverride?.cmdlineOverride ? { cmdlineOverride: bootOverride.cmdlineOverride } : {}),
-        };
-        const optsJson = Object.keys(firstBootOpts).length > 0 ? JSON.stringify(firstBootOpts) : undefined;
 
-        const runBoot = async currentProfile => {
+        // Stage 0: inspect the independent local `/boot` ESP (`os-esp-boot-v1`) BEFORE touching
+        // any root volume (#128). 0 network RPCs offline!
+        let espInfo = null;
+        try {
+          espInfo = JSON.parse(await kernel.stage0_inspect(
+            cowfsStore,
+            profile ? JSON.stringify(profile) : undefined,
+          ));
+        } catch {
+          espInfo = null;
+        }
+
+        const runBoot = async (currentProfile, attemptOpts) => {
+          const optsJson = Object.keys(attemptOpts).length > 0 ? JSON.stringify(attemptOpts) : undefined;
           const raw = await kernel.boot_cowfs_root(
             cowfsStore,
             currentProfile ? JSON.stringify(currentProfile) : undefined,
@@ -820,25 +939,97 @@ function boot(bootOverride = null) {
           return JSON.parse(raw);
         };
 
-        const needsFirstUuid = Boolean(profile?.root?.cow_fs && !profile.root.cow_fs.volume_uuid);
-        if (needsFirstUuid) {
-          bootRes = await bootProfileStore.withProvisionLock(async () => {
-            const freshProfile = await bootProfileStore.load();
-            const res = await runBoot(freshProfile);
-            const mintedUuid = res?.boot_profile?.root?.cow_fs?.volume_uuid ?? null;
-            if (mintedUuid && !freshProfile?.root?.cow_fs?.volume_uuid && res?.stage !== 'stage1_recovery') {
-              const claim = await bootProfileStore.claimVolumeUuid(mintedUuid, { locked: true });
-              if (!claim.won && claim.volumeUuid && claim.volumeUuid !== mintedUuid) {
-                // Another tab won first-boot provisioning: close our unexposed volume & reopen winner.
-                await kernel.close_clean_root().catch(() => {});
-                await kernel.boot_vfs(optsJson);
-                return runBoot(claim.profile);
+        const forceMenu = Boolean(bootOverride?.forceBootMenu);
+        const hasExplicitOverride = Boolean(
+          bootOverride?.bootEntry || bootOverride?.bootEntryOverride || bootOverride?.cmdlineOverride,
+        );
+        const shouldPauseFirst = forceMenu
+          || (Boolean(bootOverride?.supportsStage0Menu) && !hasExplicitOverride && Boolean(espInfo?.should_show_menu));
+
+        let pendingChoice = null;
+        if (shouldPauseFirst && espInfo) {
+          stage0PausedState = {
+            paused: true,
+            esp: espInfo,
+            failure: null,
+            timeout: espInfo.loader?.timeout ?? { seconds: 0 },
+            forced: forceMenu,
+          };
+          broadcast({ v: VERSION, type: 'event', event: 'stage0-menu', value: stage0PausedState });
+          pendingChoice = await new Promise(resolve => { stage0SelectionWait = { resolve }; });
+          stage0SelectionWait = null;
+        }
+
+        for (;;) {
+          const effectiveOverride = pendingChoice ?? bootOverride ?? {};
+          const cmdline = extractEntryCmdline(espInfo, pendingChoice, bootOverride);
+          const cloudMeta = await prepareCloudForCmdline(cmdline, effectiveOverride);
+          const attemptOpts = {
+            ...(bootOptsCached ?? {}),
+            ...(effectiveOverride.bootEntry ? { bootEntry: effectiveOverride.bootEntry } : {}),
+            ...(effectiveOverride.bootEntryOverride ? { bootEntryOverride: effectiveOverride.bootEntryOverride } : {}),
+            ...(effectiveOverride.cmdlineOverride ? { cmdlineOverride: effectiveOverride.cmdlineOverride } : {}),
+            ...(cloudMeta.cloudVolumeId ? { cloudVolumeId: cloudMeta.cloudVolumeId } : {}),
+            ...(cloudMeta.cloudTenant ? { cloudTenant: cloudMeta.cloudTenant } : {}),
+          };
+
+          const needsFirstUuid = Boolean(profile?.root?.cow_fs && !profile.root.cow_fs.volume_uuid);
+          if (needsFirstUuid && !cmdline.includes('root=cloudfs:') && !cmdline.includes('root=cowfs:sr:') && !cmdline.includes('root=oci:sr:')) {
+            bootRes = await bootProfileStore.withProvisionLock(async () => {
+              const freshProfile = await bootProfileStore.load();
+              const res = await runBoot(freshProfile, attemptOpts);
+              const mintedUuid = res?.boot_profile?.root?.cow_fs?.volume_uuid ?? null;
+              if (mintedUuid && !freshProfile?.root?.cow_fs?.volume_uuid && res?.stage !== 'stage1_recovery' && res?.stage !== 'stage0_menu') {
+                const claim = await bootProfileStore.claimVolumeUuid(mintedUuid, { locked: true });
+                if (!claim.won && claim.volumeUuid && claim.volumeUuid !== mintedUuid) {
+                  // Another tab won first-boot provisioning: close our unexposed volume & reopen winner.
+                  await kernel.close_clean_root().catch(() => {});
+                  const optsJson = Object.keys(attemptOpts).length > 0 ? JSON.stringify(attemptOpts) : undefined;
+                  await kernel.boot_vfs(optsJson);
+                  return runBoot(claim.profile, attemptOpts);
+                }
               }
+              return res;
+            });
+          } else {
+            bootRes = await runBoot(profile, attemptOpts);
+          }
+
+          if (bootRes?.stage === 'stage0_menu') {
+            await kernel.boot_vfs(bootOptsCached ? JSON.stringify(bootOptsCached) : undefined);
+            try {
+              espInfo = JSON.parse(await kernel.stage0_inspect(
+                cowfsStore,
+                profile ? JSON.stringify(profile) : undefined,
+              ));
+            } catch { /* retain prior espInfo */ }
+            stage0PausedState = {
+              paused: true,
+              esp: espInfo,
+              failure: bootRes.stage1_failure ?? null,
+              timeout: espInfo?.loader?.timeout ?? { seconds: 0 },
+              forced: true,
+            };
+            if (pendingChoice?.onAttemptResult) {
+              pendingChoice.onAttemptResult({
+                ok: false,
+                stage: 'stage0_menu',
+                failure: bootRes.stage1_failure ?? null,
+                esp: espInfo,
+              });
             }
-            return res;
-          });
-        } else {
-          bootRes = await runBoot(profile);
+            broadcast({ v: VERSION, type: 'event', event: 'stage0-menu', value: stage0PausedState });
+            pendingChoice = await new Promise(resolve => { stage0SelectionWait = { resolve }; });
+            stage0SelectionWait = null;
+            continue;
+          }
+
+          stage0PausedState = null;
+          if (pendingChoice?.onAttemptResult) {
+            pendingChoice.onAttemptResult({ ok: true, stage: bootRes?.stage ?? 'stage2', boot: bootRes });
+          }
+          broadcast({ v: VERSION, type: 'event', event: 'stage0-booted', value: bootRes });
+          break;
         }
       } catch (err) {
         const e = failure(err);
@@ -912,7 +1103,8 @@ const guiSession = () => {
 const bindingFor = id => JSON.parse(kernel.gui_surface_binding(BigInt(id)));
 const guiCanvases = new Map();
 let seatEpoch = 0, inputQueue = Promise.resolve();
-let desktopStarting = null, desktopActive = false, desktopActionsStarting = null;
+let desktopStarting = null, desktopActive = false, desktopAttached = false, desktopActionsStarting = null;
+let pendingPowerAction = null;
 let desktopActionsSrv = null, desktopActionSeq = 0, desktopActionsGen = 0, desktopActionsChain = Promise.resolve();
 const desktopActionClients = new Map();
 const textEncoder = new TextEncoder(), textDecoder = new TextDecoder();
@@ -1209,30 +1401,58 @@ async function startOrRestartDesktop(restart) {
     }
     const workspace = await guiExecutor.currentWorkspace();
     const sid = workspace?.id || login?.current()?.session?.id;
+    const activeUid = workspace?.identity?.uid ?? login?.current()?.session?.uid ?? 1000;
+    const isRootSeat = activeUid === 0;
+    const shellIsSystem = isRootSeat;
+    const shellStartUnit = isRootSeat ? 'desktop-shell-root.service' : 'graphical.target';
+    const shellUnit = isRootSeat ? 'desktop-shell-root.service' : 'desktop-shell.service';
     if (!sid) throw { errno: 'EACCES', detail: 'login session unavailable' };
+    if (!isRootSeat) {
+      await kernel.ensure_user_session_rpc(sid, guiExecutor.mountSocketOp).catch(() => {});
+    }
     let compositor;
     let shell;
+    desktopAttached = true;
     if (restart) {
       desktopActive = false;
       closeDesktopActionsServer();
+      // Cleanly terminate GUI client processes bound to the previous compositor seat so
+      // replacement `files` / `terminal` windows bind cleanly to the restarted compositor (#128).
+      const priorGui = [...guiJobs.values()];
+      const stopping = [];
+      for (const entry of priorGui) {
+        try { entry.job.signal(15); } catch {}
+        if (entry.done) stopping.push(entry.done);
+      }
+      if (stopping.length) {
+        await Promise.race([
+          Promise.allSettled(stopping),
+          new Promise(r => setTimeout(r, 800)),
+        ]);
+        for (const entry of priorGui) {
+          if ([...guiJobs.values()].includes(entry)) {
+            try { entry.job.signal(9); } catch {}
+          }
+        }
+      }
       await kernel.gui_service_control_rpc(
         true, sid, JSON.stringify({ op: 'restart', unit: 'compositor.service' }), guiExecutor.mountSocketOp,
       );
       compositor = await waitUnitActive(true, sid, 'compositor.service');
       await kernel.gui_service_control_rpc(
-        false, sid, JSON.stringify({ op: 'restart', unit: 'desktop-shell.service' }), guiExecutor.mountSocketOp,
+        shellIsSystem, sid, JSON.stringify({ op: 'restart', unit: shellUnit }), guiExecutor.mountSocketOp,
       );
-      shell = await waitUnitActive(false, sid, 'desktop-shell.service');
+      shell = await waitUnitActive(shellIsSystem, sid, shellUnit);
     } else {
-      // Start system `graphical.target` (compositor) and user `graphical.target` (desktop-shell)
-      // concurrently — desktop-shell cleanly waits for `/run/gui/seat0.sock` while both initialize.
+      // Start system `graphical.target` (compositor) and desktop-shell concurrently
+      // (per-user `graphical.target` for non-zero UIDs; `desktop-shell-root.service` for uid 0).
       [compositor, shell] = await Promise.all([
         kernel.gui_service_control_rpc(
           true, sid, JSON.stringify({ op: 'start', unit: 'graphical.target' }), guiExecutor.mountSocketOp,
         ).then(() => waitUnitActive(true, sid, 'compositor.service')),
         kernel.gui_service_control_rpc(
-          false, sid, JSON.stringify({ op: 'start', unit: 'graphical.target' }), guiExecutor.mountSocketOp,
-        ).then(() => waitUnitActive(false, sid, 'desktop-shell.service')),
+          shellIsSystem, sid, JSON.stringify({ op: 'start', unit: shellStartUnit }), guiExecutor.mountSocketOp,
+        ).then(() => waitUnitActive(shellIsSystem, sid, shellUnit)),
       ]);
     }
     desktopActive = true;
@@ -3040,6 +3260,37 @@ async function dispatch(message, host, tab, internal = false) {
       return JSON.parse(raw);
     }
     case 'close_clean_root': return JSON.parse(await kernel.close_clean_root());
+    case 'system_power_action': {
+      const action = args.action === 'poweroff' ? 'poweroff' : args.action === 'reboot' ? 'reboot' : null;
+      if (!action) throw { errno: 'EINVAL', detail: 'expected action reboot or poweroff' };
+      const bootMenu = Boolean(args.bootMenu);
+      guiExecutor ??= await import(asset('/executor-host.js'));
+      if (localInitState === 'running' && localInitJob) {
+        let resolveWait, rejectWait;
+        const done = new Promise((res, rej) => { resolveWait = res; rejectWait = rej; });
+        pendingPowerAction = { action, bootMenu, resolve: resolveWait, reject: rejectWait };
+        try {
+          await kernel.system_power_control_rpc(action, guiExecutor.mountSocketOp);
+        } catch (err) {
+          pendingPowerAction = null;
+          throw err;
+        }
+        return Promise.race([
+          done,
+          new Promise((_, rej) => setTimeout(() => {
+            if (pendingPowerAction?.resolve === resolveWait) pendingPowerAction = null;
+            rej({ errno: 'ETIMEDOUT', detail: `timed out waiting for PID 1 ${action}` });
+          }, 10000)),
+        ]);
+      }
+      // Fallback when PID 1 is not running (e.g., Stage 0 / recovery): flush & close root directly.
+      const closed = JSON.parse(await kernel.close_clean_root());
+      if (action === 'poweroff') {
+        desktopActive = false;
+        broadcast({ v: VERSION, type: 'event', event: 'system-poweroff', value: { clean: true } });
+      }
+      return { ok: true, action, bootMenu, clean: closed?.clean !== false, closed };
+    }
     case 'flush_root': return JSON.parse(await kernel.flush_root());
     case 'flush_pending_cloud_revocations': return JSON.parse(await kernel.flush_pending_cloud_revocations());
     case 'cloud_status': return JSON.parse(kernel.cloud_status());
@@ -3471,6 +3722,65 @@ async function handle(port, message) {
         throw Object.assign(new Error(refused.detail ?? refused.errno), refused);
       });
     };
+    if (STAGE0_RPCS.has(message.type)) {
+      if (!starting) void boot(message.bootOverride ?? null).catch(() => {});
+      await stage0Ready;
+      self.kernel = kernel;
+      const a = message.args ?? {};
+      let value;
+      if (message.type === 'stage0_status') {
+        if (stage0PausedState) {
+          try {
+            const freshEsp = JSON.parse(await kernel.stage0_inspect(
+              cowfsStore,
+              stage0CachedProfile ? JSON.stringify(stage0CachedProfile) : undefined,
+            ));
+            stage0PausedState = { ...stage0PausedState, esp: freshEsp };
+          } catch {}
+          value = stage0PausedState;
+        } else {
+          value = { paused: false };
+        }
+      } else if (message.type === 'stage0_boot') {
+        if (!stage0SelectionWait) {
+          value = { ok: true, stage: 'stage2' };
+        } else {
+          const resultPromise = new Promise(resolve => {
+            const waiter = stage0SelectionWait;
+            stage0SelectionWait = null;
+            waiter.resolve({ ...a, onAttemptResult: resolve });
+          });
+          value = await resultPromise;
+        }
+      } else if (message.type === 'stage0_esp_set_default') {
+        value = JSON.parse(await kernel.esp_set_default(cowfsStore, String(a.entryId ?? '')));
+      } else if (message.type === 'stage0_esp_save_entry') {
+        value = JSON.parse(await kernel.esp_save_entry(
+          cowfsStore,
+          typeof a.entry === 'string' ? a.entry : JSON.stringify(a.entry ?? {}),
+          Boolean(a.setDefault),
+        ));
+      } else if (message.type === 'stage0_cloud_sign_in') {
+        const scope = a.scope ?? {
+          cloud_fs: true,
+          devices: ['archive', 'media', 'snd'],
+          containers: true,
+          relay: false,
+          volumes: true,
+          volume_ids: [],
+          volumes_ro: false,
+        };
+        value = JSON.parse(await kernel.cloud_sign_in(
+          String(a.cloudUser ?? ''),
+          Number(a.cloudUid ?? 0),
+          Number(a.cloudGid ?? a.cloudUid ?? 0),
+          JSON.stringify(Array.isArray(a.cloudGroups) ? a.cloudGroups : []),
+          JSON.stringify(scope),
+        ));
+      }
+      port.postMessage({ v: VERSION, id: message.id, ok: value });
+      return;
+    }
     try { await boot(message.bootOverride ?? null); self.kernel = kernel; } catch (error) {
       if (message.type === 'mount_overlay') {
         port.postMessage({ v: VERSION, id: message.id, ok: null }); return;

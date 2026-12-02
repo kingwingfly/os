@@ -3,6 +3,7 @@
 // All desktop applications (`terminal`, `files`, `mounts`, `editor`, `preview`) run as ordinary
 // unprivileged WASIX GUI processes (`#64` `L6c`). Zero Window compat apps remain.
 import { kernelCall, kernelPort } from '../kernel/protocol.js';
+import { exec } from '../kernel/page.js';
 import { HostPresentationAdapter } from './host-adapter.js';
 import { createHostMediaBroker } from './media-broker.js';
 import { inspectFaststart } from '../faststart.mjs';
@@ -69,6 +70,8 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
   const nativeAppToSurface = new Map();
   const nativeSurfaceToApp = new Map();
   let sessionEpoch = 0;
+  let bootSeq = 0;
+  let restartingGraphical = false;
   const bootPendingApps = new Set();
   const pendingAppLaunches = new Map();
   const optimisticLaunchingApps = new Map(); // appId -> { label, timer }
@@ -594,32 +597,7 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
         }
       } catch { /* offline or unavailable */ }
     }
-    let bootPref = null;
-    try {
-      const rawPref = localStorage.getItem('os-cloud-boot');
-      if (rawPref) {
-        const p = JSON.parse(rawPref);
-        if (
-          p && typeof p === 'object'
-          && typeof p.org_slug === 'string'
-          && typeof p.namespace_slug === 'string'
-          && typeof p.sysroot_slug === 'string'
-          && typeof p.sysroot_id === 'string'
-          && (p.backing === 'cowfs' || p.backing === 'cloudfs' || p.backing === 'oci')
-        ) {
-          bootPref = {
-            org_slug: p.org_slug,
-            namespace_slug: p.namespace_slug,
-            sysroot_slug: p.sysroot_slug,
-            sysroot_id: p.sysroot_id,
-            backing: p.backing,
-            mode: typeof p.mode === 'string' ? p.mode : 'attach',
-            read_only: Boolean(p.read_only),
-            pin_default: Boolean(p.pin_default),
-          };
-        }
-      }
-    } catch { /* ignore storage errors */ }
+    const bootPref = null;
     const cloud = {
       signed_in: signedIn,
       cloud_user: typeof cloudRaw?.cloud_user === 'string' && cloudRaw.cloud_user ? cloudRaw.cloud_user : null,
@@ -908,6 +886,7 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
           const payload = {
             slug: action.slug,
             backing: action.backing,
+            ...(action.bootable ? { bootable: true } : {}),
             ...(action.image_ref ? { image_ref: action.image_ref } : {}),
           };
           const res = await fetch(
@@ -927,15 +906,90 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
             });
             return;
           }
+          let strappedNote = '';
+          if (action.bootable && action.backing !== 'oci' && data?.sysroot?.id) {
+            const sr = data.sysroot;
+            const attached = await kernelCall('attach_cloud_sysroot', {
+              sysroot_id: sr.id,
+              org_slug: sr.org_slug,
+              namespace_slug: sr.namespace_slug,
+              slug: sr.slug,
+              backing: sr.backing,
+              tenant: sr.tenant ?? null,
+              volume_id: sr.volume_id ?? null,
+              read_only: false,
+              mountpoint: null,
+            });
+            const rootSpec = `${sr.backing}:sr:${sr.org_slug}:${sr.namespace_slug}:${sr.slug}`;
+            const strap = await exec(
+              [{ path: '/usr/bin/os-strap', argv: ['os-strap', attached.mountpoint, '--root', rootSpec, '--hostname', sr.slug] }],
+              { sudo: false },
+            );
+            if (strap?.status !== 0) {
+              throw new Error(`os-strap failed (status ${strap?.status ?? 1}): ${strap?.stderr || strap?.stdout || ''}`.trim());
+            }
+            strappedNote = ` and bootstrapped OS layout at ${attached.mountpoint}`;
+          }
           const { local, cloud } = await gatherAccountPortalState();
+          onChanged?.();
           await sendOutcome({
             status: 'state',
             local,
             cloud,
-            notice: `Created ${action.backing} sysroot "${action.org_slug}/${action.namespace_slug}/${action.slug}".`,
+            notice: `Created ${action.bootable ? 'bootable OS ' : ''}${action.backing} sysroot "${action.org_slug}/${action.namespace_slug}/${action.slug}"${strappedNote}.`,
           });
         } catch (err) {
-          await sendOutcome({ status: 'error', errno: normalizeErrno(err?.errno), detail: String(err?.message ?? err) });
+          await sendOutcome({ status: 'error', errno: normalizeErrno(err?.errno), detail: String(err?.message ?? err?.detail ?? err) });
+        }
+        return;
+      }
+      if (action.action === 'bootstrap_sysroot') {
+        try {
+          const attached = await kernelCall('attach_cloud_sysroot', {
+            sysroot_id: action.sysroot_id,
+            org_slug: action.org_slug,
+            namespace_slug: action.namespace_slug,
+            slug: action.slug,
+            backing: action.backing,
+            tenant: action.tenant ?? null,
+            volume_id: action.volume_id ?? null,
+            read_only: false,
+            mountpoint: null,
+          });
+          const rootSpec = `${action.backing}:sr:${action.org_slug}:${action.namespace_slug}:${action.slug}`;
+          const strap = await exec(
+            [{ path: '/usr/bin/os-strap', argv: ['os-strap', attached.mountpoint, '--root', rootSpec, '--hostname', action.slug] }],
+            { sudo: false },
+          );
+          if (strap?.status !== 0) {
+            throw new Error(`os-strap failed (status ${strap?.status ?? 1}): ${strap?.stderr || strap?.stdout || ''}`.trim());
+          }
+          const patchRes = await fetch(
+            `/api/cloud/orgs/${encodeURIComponent(action.org_slug)}/namespaces/${encodeURIComponent(action.namespace_slug)}/sysroots/${encodeURIComponent(action.slug)}`,
+            {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ labels: { 'os.bootable': 'true', 'os.usr': 'current' } }),
+            },
+          );
+          const patchData = await patchRes.json().catch(() => ({}));
+          if (!patchRes.ok) {
+            throw new Error(patchData?.error || `Failed updating bootable label (HTTP ${patchRes.status})`);
+          }
+          const { local, cloud } = await gatherAccountPortalState();
+          onChanged?.();
+          await sendOutcome({
+            status: 'state',
+            local,
+            cloud,
+            notice: `Bootstrapped "${action.org_slug}/${action.namespace_slug}/${action.slug}" at ${attached.mountpoint} as a Bootable OS.`,
+          });
+        } catch (err) {
+          await sendOutcome({
+            status: 'error',
+            errno: normalizeErrno(err?.errno),
+            detail: String(err?.message ?? err?.detail ?? err),
+          });
         }
         return;
       }
@@ -975,19 +1029,16 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
       }
       if (action.action === 'set_cloud_boot_pref') {
         try {
-          if (action.pref) {
-            localStorage.setItem('os-cloud-boot', JSON.stringify(action.pref));
-          } else {
-            localStorage.removeItem('os-cloud-boot');
-          }
+          // `/boot` ESP (`bootctl` in Settings) is the sole source of truth; clear any legacy localStorage pin (#128).
+          try { localStorage.removeItem('os-cloud-boot'); } catch {}
           const { local, cloud } = await gatherAccountPortalState();
           await sendOutcome({
             status: 'state',
             local,
             cloud,
             notice: action.pref?.pin_default
-              ? `Pinned "${action.pref.org_slug}/${action.pref.namespace_slug}/${action.pref.sysroot_slug}" as default Cloud Boot target.`
-              : 'Cleared pinned Cloud Boot target (local-first default restored).',
+              ? `Added "${action.pref.org_slug}/${action.pref.namespace_slug}/${action.pref.sysroot_slug}" to /boot ESP and set as default (reboot to switch /).`
+              : 'Restored os-local.conf as the default boot entry in /boot ESP.',
           });
         } catch (err) {
           await sendOutcome({ status: 'error', errno: 'EIO', detail: String(err?.message ?? err) });
@@ -1296,7 +1347,7 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
         callbacks.onGreeterModal?.(false);
       }
       adapter?.display(cmd);
-      if (wasActive) callbacks.onGraphicalEnded?.(true);
+      if (wasActive && !restartingGraphical) callbacks.onGraphicalEnded?.(true);
       return;
     }
     if (cmd.op === 'shell_state') {
@@ -1518,19 +1569,25 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
       applyStaticFallback();
       return { supported: false };
     }
-    const epoch = ++sessionEpoch;
+    const seq = ++bootSeq;
+    let activeEpoch = ++sessionEpoch;
+    if (restart) restartingGraphical = true;
     clearAllPendingAppLaunches();
     bootPendingApps.add('files');
     bootPendingApps.add('terminal');
     try {
       supported = true;
       const res = await port.request(restart ? 'gui_restart_desktop' : 'gui_start_desktop');
+      if (restart && seq === bootSeq) restartingGraphical = false;
       if (res?.supported === false) {
         supported = false;
         applyStaticFallback();
         return res;
       }
-      if (epoch !== sessionEpoch) return res;
+      if (seq !== bootSeq) return res;
+      // Capture a fresh epoch AFTER `gui_restart_desktop` resolves so the `seat_reset` emitted
+      // while tearing down the previous compositor does NOT abort the replacement seat (#128).
+      activeEpoch = ++sessionEpoch;
       desktopActive = true;
       callbacks.onGraphicalEnded?.(false);
       sendViewport();
@@ -1548,7 +1605,7 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
         legacy_json: legacyJson,
       });
       await layoutReady;
-      if (epoch !== sessionEpoch || !desktopActive) return res;
+      if (seq !== bootSeq || activeEpoch !== sessionEpoch || !desktopActive) return res;
 
       // Spawn ordinary `/usr/bin/files` and `/usr/bin/terminal` GUI processes concurrently.
       // Default initial boot focus to `terminal` (or `preview` if `?speaker=` popup).
@@ -1568,14 +1625,15 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
       if (initialLaunches.length) {
         await Promise.all(initialLaunches);
       }
-      if (epoch !== sessionEpoch || !desktopActive) return res;
+      if (seq !== bootSeq || activeEpoch !== sessionEpoch || !desktopActive) return res;
       if (speakerDeck) {
         document.title = 'Speaker view · ' + speakerDeck.split('/').pop();
         void openSpeaker(speakerDeck).catch(err => console.warn('speaker popup launch failed:', err));
       }
       return res;
     } finally {
-      if (epoch === sessionEpoch) bootPendingApps.clear();
+      if (restart && seq === bootSeq) restartingGraphical = false;
+      if (seq === bootSeq && activeEpoch === sessionEpoch) bootPendingApps.clear();
     }
   }
 
@@ -1653,6 +1711,17 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
         });
       }
       port.on('gui-display', handleDisplayCmd);
+      port.on('system-reboot', info => {
+        if (info?.bootMenu) {
+          try { sessionStorage.setItem('os-open-boot-menu', '1'); } catch {}
+        }
+        window.location.reload();
+      });
+      port.on('system-poweroff', () => {
+        desktopActive = false;
+        callbacks.onGraphicalEnded?.(false);
+        callbacks.onSystemPoweroff?.(true);
+      });
       port.on('gui-loading', info => {
         kernelLoadingItems = Array.isArray(info?.items) ? info.items : [];
         emitLoadingState();
@@ -1723,6 +1792,30 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
         bootPromise = null;
       });
       return bootPromise;
+    },
+    async rebootSystem(openBootMenu = false) {
+      if (openBootMenu) {
+        try { sessionStorage.setItem('os-open-boot-menu', '1'); } catch {}
+      }
+      try {
+        if (port) {
+          await port.request('system_power_action', {
+            action: 'reboot',
+            bootMenu: Boolean(openBootMenu),
+          });
+        }
+      } catch (err) {
+        console.warn('ordered reboot fallback to clean reload:', err);
+      }
+      window.location.reload();
+    },
+    async poweroffSystem() {
+      if (port) {
+        await port.request('system_power_action', { action: 'poweroff' });
+      }
+      desktopActive = false;
+      callbacks.onGraphicalEnded?.(false);
+      callbacks.onSystemPoweroff?.(true);
     },
     async greeterStatus() {
       if (!port) return { username: 'user', uid: 1000, has_password: false, accounts: [] };

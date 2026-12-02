@@ -875,6 +875,7 @@ mod runtime {
                         "mountd.service"
                             | "compositor.service"
                             | "desktop-shell.service"
+                            | "desktop-shell-root.service"
                             | "greeter.service"
                             | "kubelet.service"
                             | "netd.service"
