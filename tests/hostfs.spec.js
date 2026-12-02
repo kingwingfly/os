@@ -1,4 +1,4 @@
-import { test, expect } from './storage-test.js';
+import { test, expect } from './test.js';
 import http from 'node:http';
 import { execFileSync } from 'node:child_process';
 import { accessSync, constants as fsConstants, mkdirSync, mkdtempSync, rmSync } from 'node:fs';

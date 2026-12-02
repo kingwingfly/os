@@ -1,5 +1,5 @@
 import { filesFrame, filesLocation, filesSurface, mountsFrame, mountsSurface, waitForFilesReady, waitForMountsReady } from './ui.js';
-import { test, expect } from './storage-test.js';
+import { test, expect } from './test.js';
 import { existsSync } from 'node:fs';
 import { readFile, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';

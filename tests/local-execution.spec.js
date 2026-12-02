@@ -1,4 +1,4 @@
-import { test, expect } from './storage-test.js';
+import { test, expect } from './test.js';
 import { readFile } from 'node:fs/promises';
 import binaryen from 'binaryen';
 import { mountsFrame, mountsSurface, switchLocalUser, waitForDesktopReady, waitForMountsReady } from './ui.js';

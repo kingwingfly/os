@@ -1,4 +1,4 @@
-import { test, expect } from './storage-test.js';
+import { test, expect } from './test.js';
 import { filesFrame, mountsFrame, waitForFilesReady, waitForMountsReady } from './ui.js';
 
 async function mountForm(page) {

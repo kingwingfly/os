@@ -1,6 +1,10 @@
 mod build;
+#[cfg(target_os = "linux")]
+pub mod cdp;
 mod conformance;
 mod container;
+#[cfg(target_os = "linux")]
+mod e2e;
 mod oci;
 mod package;
 use ed25519_dalek::{Signer, SigningKey};
@@ -17,6 +21,7 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELP: &str = "cargo xtask conformance --target linux|os [--out DIR] | --check [--recorded] [--out DIR] | --report [--out DIR]\n\
 cargo xtask build [build.mjs options]\n\
+cargo xtask e2e [--url URL | --dist DIR] [--filter PAT] [--jobs N] [--headless-shell] [--screenshot-dir DIR]\n\
 cargo xtask container --bundle BUNDLE --out STAGE_DIR [--bin BIN] [--tag TAG] [--build]\n\
 cargo xtask oci <push-snapshot|pull-snapshot|import-tar|export-tar|push-tar|sign|verify|mirror> ...\n\
 cargo xtask image --root TREE --kind initramfs|root-template|base|sysext|confext|workload --out PACKAGE [--name NAME] [--revision REV]\n\
@@ -48,6 +53,12 @@ fn run() -> Result<()> {
     }
     if command == "build" {
         return build::run(args.collect());
+    }
+    if command == "e2e" {
+        #[cfg(target_os = "linux")]
+        return e2e::run(args.collect());
+        #[cfg(not(target_os = "linux"))]
+        return Err("xtask e2e requires Linux Chromium".into());
     }
     if command == "container" {
         return container::run(args.collect());
