@@ -23,13 +23,13 @@ use os_cloud_iam::{
         PublicOidcProviderInfo, SA_TOKEN_DEFAULT_TTL_SECS, SA_TOKEN_MAX_TTL_SECS,
         SaTokenExchangeReq, ServiceAccountKeyRecord, ServiceAccountRecord,
         UpdateOrgSecurityPolicyReq, UpsertOrgOidcProviderReq, WorkloadIdentityBindingRecord,
-        WorkloadTokenExchangeReq, clamp_audit_detail, email_matches_domain, parse_jwt_unverified,
-        sa_email_for, sa_id_for, sa_posix_uid_for, sa_principal_for, sanitize_oidc_username,
+        WorkloadTokenExchangeReq, checked_sa_posix_uid, clamp_audit_detail, email_matches_domain,
+        parse_jwt_unverified, sa_email_for, sa_id_for, sa_principal_for, sanitize_oidc_username,
         select_jwks_candidates, valid_domain, valid_issuer_url, valid_subject_pattern,
         valid_workload_provider_kind, validate_jwt_claims, workload_subject_matches,
     },
 };
-use os_core::permissions::{GUEST, Id, Node, Store, User};
+use os_core::permissions::{GUEST, Id, Node, Store, User, is_guest_id};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -233,7 +233,8 @@ async fn verify_jwt_with_jwks(
 // ---------------------------------------------------------------------------
 
 pub(crate) const SCHEMA: &[&str] = &[
-    "CREATE TABLE IF NOT EXISTS service_accounts(id TEXT PRIMARY KEY, org_id TEXT NOT NULL, slug TEXT NOT NULL, display_name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', posix_uid INTEGER NOT NULL UNIQUE, disabled INTEGER NOT NULL DEFAULT 0, created_by INTEGER NOT NULL, created_at INTEGER NOT NULL, UNIQUE(org_id, slug))",
+    "CREATE TABLE IF NOT EXISTS service_accounts(id TEXT PRIMARY KEY, org_id TEXT NOT NULL, slug TEXT NOT NULL, display_name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', posix_uid INTEGER NOT NULL UNIQUE CHECK(posix_uid >= 200000 AND posix_uid < 1000000), disabled INTEGER NOT NULL DEFAULT 0, created_by INTEGER NOT NULL, created_at INTEGER NOT NULL, UNIQUE(org_id, slug))",
+    "INSERT INTO meta(k,v) SELECT 'sa_posix_uid_hwm',MAX(200000,COALESCE(MAX(posix_uid),0)) FROM service_accounts WHERE true ON CONFLICT(k) DO UPDATE SET v=MAX(CAST(meta.v AS INTEGER),CAST(excluded.v AS INTEGER))",
     "CREATE INDEX IF NOT EXISTS service_accounts_org ON service_accounts(org_id)",
     "CREATE TABLE IF NOT EXISTS service_account_keys(kid TEXT PRIMARY KEY, sa_id TEXT NOT NULL, org_id TEXT NOT NULL, algorithm TEXT NOT NULL, public_jwk TEXT NOT NULL, created_by INTEGER NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER, revoked INTEGER NOT NULL DEFAULT 0)",
     "CREATE INDEX IF NOT EXISTS service_account_keys_sa ON service_account_keys(sa_id)",
@@ -419,18 +420,22 @@ pub fn get_service_account_by_id(db: &Db, sa_id: &str) -> Option<ServiceAccountR
     .map(Into::into)
 }
 
-fn next_sa_posix_uid(db: &Db) -> u32 {
+fn next_sa_posix_uid(db: &mut Db) -> Option<u32> {
     #[derive(Deserialize)]
     struct MaxUid {
-        m: Option<u64>,
+        m: u64,
     }
-    let current = db
-        .rows::<MaxUid>("SELECT MAX(posix_uid) AS m FROM service_accounts", vec![])
-        .pop()
-        .and_then(|r| r.m)
-        .unwrap_or(u64::from(OSLOGIN_SA_UID_BASE));
-    let next = (current + 1).max(u64::from(OSLOGIN_SA_UID_BASE) + 1);
-    sa_posix_uid_for(next.saturating_sub(u64::from(OSLOGIN_SA_UID_BASE)))
+    let current = db.rows::<MaxUid>(
+        "SELECT MAX(COALESCE((SELECT MAX(posix_uid) FROM service_accounts),0), ?, COALESCE((SELECT CAST(v AS INTEGER) FROM meta WHERE k='sa_posix_uid_hwm'),0)) AS m",
+        vec![int(OSLOGIN_SA_UID_BASE)],
+    ).pop()?.m;
+    let uid = checked_sa_posix_uid(
+        current
+            .checked_sub(u64::from(OSLOGIN_SA_UID_BASE))?
+            .checked_add(1)?,
+    )?;
+    db.set_meta("sa_posix_uid_hwm", &uid.to_string());
+    Some(uid)
 }
 
 #[derive(Deserialize)]
@@ -649,6 +654,12 @@ fn mint_sa_credential(
     instance_id: Option<String>,
     ttl_secs: Option<u64>,
 ) -> std::result::Result<Value, Reply> {
+    if !(OSLOGIN_SA_UID_BASE..1_000_000).contains(&sa.posix_uid) {
+        return Err(Reply::error(
+            "Service account POSIX UID outside reserved range",
+            403,
+        ));
+    }
     if sa.disabled {
         return Err(Reply::error("Service account is disabled", 403));
     }
@@ -793,15 +804,34 @@ pub fn record_session_auth_meta(
     );
 }
 
+fn interactive_link_uid(
+    db: &Db,
+    process_token: Option<&str>,
+    session_key: Option<&str>,
+) -> std::result::Result<u32, Reply> {
+    if process_token.is_some() {
+        return Err(Reply::error(
+            "OIDC account links require an interactive browser session",
+            403,
+        ));
+    }
+    let uid = auth::identity(db, session_key).id;
+    if is_guest_id(uid) {
+        return Err(Reply::error("Sign in to Cloud first", 401));
+    }
+    Ok(uid)
+}
+
 pub(crate) fn org_login_allowed(
     db: &Db,
     org_id: &str,
     slug: &str,
     uid: u32,
     sa: Option<&str>,
+    is_node: bool,
     session: Option<&str>,
 ) -> bool {
-    if sa.is_some() {
+    if is_node || sa.is_some() {
         return true;
     }
     let disabled = crate::tenancy::break_glass_disabled(db);
@@ -850,6 +880,7 @@ pub fn check_org_sso_policy(
         org_slug,
         caller.uid,
         caller.sa_principal.as_deref(),
+        caller.cred.as_ref().is_some_and(Credential::is_node),
         session,
     ) {
         Ok(())
@@ -1365,22 +1396,13 @@ pub async fn handle_top_route(
         (Method::Delete, ["oidc", "links", link_id]) => {
             let link_id = (*link_id).to_owned();
             let reply = api::run(state, move |db| {
-                let caller = match require_caller(
-                    db,
-                    proc_token.as_deref(),
-                    instance_id.as_deref(),
-                    key.as_deref(),
-                    guest.as_deref(),
-                ) {
-                    Ok(c) => c,
+                let uid = match interactive_link_uid(db, proc_token.as_deref(), key.as_deref()) {
+                    Ok(uid) => uid,
                     Err(r) => return r,
                 };
-                if caller.forced_ro() || caller.sa_principal.is_some() {
-                    return Reply::error("Human writable credential required", 403);
-                }
                 db.run(
                     "DELETE FROM user_oidc_links WHERE id = ? AND uid = ?",
-                    vec![text(&link_id), int(caller.uid)],
+                    vec![text(&link_id), int(uid)],
                 );
                 Reply::ok(json!({ "unlinked": link_id }))
             })?;
@@ -1393,6 +1415,18 @@ pub async fn handle_top_route(
             let Ok(body) = req.json::<OidcExchangeReq>().await else {
                 return Ok(Some(Reply::error("Invalid OIDC exchange request", 400)));
             };
+            if body.link_to_current_user {
+                let cookie = key.clone();
+                let token = proc_token.clone();
+                if let Err(reply) = crate::db::transact(state, move |db| {
+                    (
+                        interactive_link_uid(db, token.as_deref(), cookie.as_deref()),
+                        false,
+                    )
+                })? {
+                    return Ok(Some(reply));
+                }
+            }
             if !valid_slug(&body.provider_slug) {
                 return Ok(Some(Reply::error("Invalid provider_slug", 400)));
             }
@@ -1534,24 +1568,13 @@ pub async fn handle_top_route(
 
                 // Mode A: Link this verified OIDC subject to the currently signed-in global user!
                 if body.link_to_current_user {
-                    let caller = match require_caller(
-                        db,
-                        proc_token.as_deref(),
-                        instance_id.as_deref(),
-                        key.as_deref(),
-                        guest.as_deref(),
-                    ) {
-                        Ok(c) => c,
+                    let uid = match interactive_link_uid(db, proc_token.as_deref(), key.as_deref())
+                    {
+                        Ok(uid) => uid,
                         Err(r) => return r,
                     };
-                    if caller.forced_ro() || caller.sa_principal.is_some() {
-                        return Reply::error(
-                            "Read-only credentials and service accounts cannot link human OIDC identities",
-                            400,
-                        );
-                    }
                     if let Some(ref ex) = existing_link
-                        && ex.uid != caller.uid
+                        && ex.uid != uid
                     {
                         return Reply::error("OIDC identity is already linked to another account", 409);
                     }
@@ -1566,7 +1589,7 @@ pub async fn handle_top_route(
                          ON CONFLICT(provider_scope, issuer, subject) DO UPDATE SET email = excluded.email, provider_scope = excluded.provider_scope",
                         vec![
                             text(&link_id),
-                            int(caller.uid),
+                            int(uid),
                             text(&resolved.scope_label),
                             text(&claims.iss),
                             text(&claims.sub),
@@ -1578,8 +1601,8 @@ pub async fn handle_top_route(
                         record_audit(
                             db,
                             oid,
-                            caller.uid,
-                            &format!("user:{}", caller.username),
+                            uid,
+                            &format!("user:{}", db.username(uid)),
                             "oidc.identity.link",
                             &resolved.scope_label,
                             "allow",
@@ -1590,7 +1613,7 @@ pub async fn handle_top_route(
                         "linked": true,
                         "link": LinkedOidcIdentityRecord {
                             id: link_id,
-                            uid: caller.uid,
+                            uid,
                             provider_scope: resolved.scope_label,
                             issuer: claims.iss,
                             subject: claims.sub,
@@ -1801,7 +1824,9 @@ pub async fn handle_org_route(
                 }
                 let now = auth::now();
                 let sa_id = sa_id_for(&org.slug, &body.slug);
-                let posix_uid = next_sa_posix_uid(db);
+                let Some(posix_uid) = next_sa_posix_uid(db) else {
+                    return Reply::error("Service account UID range exhausted", 409);
+                };
                 db.run(
                     "INSERT INTO service_accounts(id, org_id, slug, display_name, description, posix_uid, disabled, created_by, created_at) \
                      VALUES(?, ?, ?, ?, ?, ?, 0, ?, ?)",
@@ -2724,6 +2749,7 @@ mod security_tests {
             "a",
             7,
             None,
+            false,
             Some("session")
         ));
         assert!(!org_login_allowed(
@@ -2732,6 +2758,7 @@ mod security_tests {
             "b",
             7,
             None,
+            false,
             Some("session")
         ));
         db.run(
@@ -2744,18 +2771,64 @@ mod security_tests {
             "a",
             7,
             None,
+            false,
             Some("session")
         ));
+        assert!(org_login_allowed(&db, "org:a", "a", 7, None, true, None));
         test_sql::user(&mut db, 0, "root");
         crate::tenancy::set_break_glass_disabled(&mut db, true);
+        assert!(org_login_allowed(
+            &db,
+            "org:default",
+            "default",
+            0,
+            None,
+            true,
+            None
+        ));
         assert!(!org_login_allowed(
             &db,
             "org:default",
             "default",
             0,
             None,
+            false,
             None
         ));
+    }
+
+    #[test]
+    fn account_links_require_a_live_unlocked_browser_session() {
+        let mut db = Db::test_authority();
+        test_sql::user(&mut db, 7, "human");
+        test_sql::browser(&mut db, 7, &RemoteScope::full());
+        assert!(creds::resolve_service_cred(&db, "secret", true, "session.sid").is_some());
+        for token in ["secret", ""] {
+            for key in [Some("sid"), None] {
+                assert!(
+                    matches!(interactive_link_uid(&db,Some(token),key), Err(r) if r.status == 403)
+                );
+            }
+        }
+        assert_eq!(interactive_link_uid(&db, None, Some("sid")).ok(), Some(7));
+        db.run("UPDATE users SET locked=1 WHERE id=7", vec![]);
+        assert!(interactive_link_uid(&db, None, Some("sid")).is_err());
+        db.run("UPDATE users SET locked=0 WHERE id=7", vec![]);
+        db.run("UPDATE sessions SET expires=0", vec![]);
+        assert!(interactive_link_uid(&db, None, Some("sid")).is_err());
+        assert!(interactive_link_uid(&db, None, None).is_err());
+    }
+
+    #[test]
+    fn sa_uid_high_water_mark_survives_deletion_and_checks_exhaustion() {
+        let mut db = Db::test_authority();
+        let uid = next_sa_posix_uid(&mut db).unwrap();
+        db.run("INSERT INTO service_accounts(id,org_id,slug,display_name,posix_uid,created_by,created_at) VALUES('sa-1','org:a','ci','ci',?,0,0)",vec![int(uid)]);
+        db.run("DELETE FROM service_accounts WHERE id='sa-1'", vec![]);
+        assert_eq!(next_sa_posix_uid(&mut db), Some(uid + 1));
+        db.run("INSERT INTO service_accounts(id,org_id,slug,display_name,posix_uid,created_by,created_at) VALUES('sa-2','org:b','ci','ci',999998,0,0)",vec![]);
+        assert_eq!(next_sa_posix_uid(&mut db), Some(999999));
+        assert_eq!(next_sa_posix_uid(&mut db), None);
     }
 
     #[test]
@@ -2818,8 +2891,22 @@ mod security_tests {
         bump_policy_epoch(&mut db, "org:default");
         assert!(!sa_is_current(&db, &sa, 1));
         assert!(crate::creds::resolve_service_cred(&db, raw, false, "").is_none());
+        let fresh = mint_sa_credential(&mut db, &sa, None, Some("next".into()), Some(30))
+            .ok()
+            .unwrap();
+        let token = fresh["access_token"].as_str().unwrap();
+        let credential = crate::creds::resolve_service_cred(&db, token, false, "").unwrap();
+        let sid = credential.session();
+        let fd = db.add_fd(&sid, None, "/pending", 0, false, auth::now());
         db.run("UPDATE service_accounts SET disabled=1", vec![]);
         assert!(!sa_is_current(&db, &sa, 2));
+        assert_eq!(revoke_sa_credentials(&mut db, &sa.id), 2);
+        assert!(db.fd(&sid, fd).is_none());
+        assert!(crate::creds::resolve_service_cred(&db, token, false, "").is_none());
+        assert!(
+            db.rows::<Value>("SELECT token FROM credentials WHERE ns LIKE 'sa.%'", vec![])
+                .is_empty()
+        );
     }
 
     #[test]

@@ -485,6 +485,7 @@ impl Db {
                 let sa_id = cred.sa_id()?;
                 let sa = crate::identity::get_service_account_by_id(self, &sa_id)?;
                 if sa.disabled
+                    || !(os_cloud_iam::iam::OSLOGIN_SA_UID_BASE..1_000_000).contains(&sa.posix_uid)
                     || sa.posix_uid != cred.uid
                     || sa.posix_uid != cred.gid
                     || cred.sa_principal().as_deref() != Some(&sa.principal)
@@ -640,7 +641,11 @@ pub(crate) fn verify_relay(
 }
 
 pub(crate) fn relay_allowed(db: &Db, c: &Credential, instance: Option<&str>) -> bool {
-    if os_core::permissions::is_guest_id(c.uid)
+    if c.is_node()
+        || c.is_bootstrap()
+        || c.is_service_account()
+        || !c.ns.starts_with("session.")
+        || os_core::permissions::is_guest_id(c.uid)
         || c.check_instance(instance).is_err()
         || c.check_relay().is_err()
     {
@@ -663,8 +668,9 @@ pub(crate) fn relay_allowed(db: &Db, c: &Credential, instance: Option<&str>) -> 
             slug,
             c.uid,
             sa.as_deref(),
+            c.is_node(),
             c.ns.strip_prefix("session."),
-        ) || !crate::iam::check_permission_actor(
+        ) || !crate::iam::check_tenant_permission(
             db,
             &oid,
             slug,
@@ -923,7 +929,11 @@ pub async fn internal(
                         }
                         Reply::ok(json!(crate::storage_do::Grant {
                             tenant_admin: false,
+                            can_read: tg.volume_read,
+                            can_write: tg.volume_write,
+                            volume_generation: tg.volume_generation,
                             fork_destination: None,
+                            fork_generation: None,
                             tenant: tg.tenant,
                             ns: cred.ns,
                             owner: cred.token,
@@ -976,6 +986,10 @@ pub async fn internal(
                         }
                         Reply::ok(json!(crate::storage_do::Grant {
                             tenant_admin: false,
+                            can_read: false,
+                            can_write: false,
+                            volume_generation: None,
+                            fork_generation: None,
                             fork_destination: None,
                             tenant: tg.tenant,
                             ns: String::new(),
@@ -1036,7 +1050,7 @@ pub async fn internal(
                             && tg.admin
                             && tg.tenant.strip_prefix("org-").is_none_or(|slug| {
                                 let org = format!("org:{slug}");
-                                crate::iam::check_permission_actor(
+                                crate::iam::check_tenant_permission(
                                     db,
                                     &org,
                                     slug,
@@ -1051,6 +1065,10 @@ pub async fn internal(
                             });
                         Some(crate::storage_do::Grant {
                             tenant_admin,
+                            can_read: tg.volume_read,
+                            can_write: tg.volume_write,
+                            volume_generation: tg.volume_generation,
+                            fork_generation: None,
                             fork_destination: None,
                             tenant: tg.tenant,
                             ns: cred.ns,
@@ -1408,10 +1426,17 @@ pub async fn internal(
                     key.as_deref(),
                     guest.as_deref(),
                 ) {
-                    Some(c) => Reply::ok(
-                        json!({"uid": c.uid, "read_only": c.scope().is_none_or(|s| s.sysroot_ro)}),
-                    ),
-                    None => crate::api::errno_reply(&Errno::EACCES.into()),
+                    Some(c) if c.ns.starts_with("session.") => {
+                        let k = format!("relay_principal:{}", c.uid);
+                        let principal = db.meta(&k).unwrap_or_else(|| {
+                            let principal = auth::random_token();
+                            db.set_meta(&k, &principal);
+                            principal
+                        });
+                        Reply::ok(json!({"uid": c.uid, "principal_id": principal, "ns": c.ns,
+                            "read_only": c.scope().is_none_or(|s| s.sysroot_ro)}))
+                    }
+                    _ => crate::api::errno_reply(&Errno::EACCES.into()),
                 }
             })?
         }
@@ -2221,6 +2246,32 @@ mod tests {
 #[cfg(all(test, unix))]
 mod persisted_tests {
     use super::*;
+    #[test]
+    fn descriptor_queries_and_last_credential_revocation_use_live_sqlite_schema() {
+        let mut db = Db::test_authority();
+        crate::test_sql::user(&mut db, 7, "human");
+        crate::test_sql::browser(&mut db, 7, &RemoteScope::full());
+        let cred = resolve_service_cred(&db, "secret", false, "").unwrap();
+        let sid = cred.session();
+        let fd = db.add_fd(
+            &sid,
+            Some("contents"),
+            "/example",
+            abi::O_WRONLY,
+            true,
+            auth::now(),
+        );
+        assert!(db.fd(&sid, fd).unwrap().writes());
+        assert_eq!(db.fds_of(&sid)[0].fd, fd);
+        assert_eq!(db.writer("contents").unwrap().fd, fd);
+        db.revoke(&cred.ns, &cred.token);
+        assert!(
+            db.fd(&sid, fd).is_none()
+                && db.fds_of(&sid).is_empty()
+                && db.writer("contents").is_none()
+        );
+    }
+
     #[test]
     fn malformed_v2_placement_never_recovers_broad_cloud_access() {
         let mut db = Db::test_authority();

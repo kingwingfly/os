@@ -1064,6 +1064,10 @@ mod security_tests {
             scope: RemoteScope::full(),
             admin: true,
             tenant_admin: false,
+            can_read: false,
+            can_write: false,
+            volume_generation: None,
+            fork_generation: None,
             fork_destination: None,
         };
         dispatch(db, RegistryCommand { grant, action }, 1000000, 60)

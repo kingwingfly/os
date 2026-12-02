@@ -242,7 +242,7 @@ impl<S: ClusterStore> TaskSubmitter<S> {
         &self,
     ) -> Result<Vec<(NodeRecord, Option<NodeMetaRecord>)>, ClusterError> {
         let now = self.now_secs();
-        let (revision, kvs) = crate::range::scan_prefix(
+        let (revision, kvs) = os_cluster_state::range::scan_prefix(
             &self.store,
             &self.grant,
             &format!("/t/{}/nodes/", self.grant.tenant),

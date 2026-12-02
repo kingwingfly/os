@@ -209,7 +209,7 @@ impl<C: ClusterStore + Send + Sync + 'static> OsCsiController<C> {
             256
         };
         loop {
-            let (pinned, page, more) = crate::range::scan_page(
+            let (pinned, page, more) = os_cluster_state::range::scan_page(
                 &*self.store,
                 &self.cfg.grant,
                 &prefix,
@@ -1013,7 +1013,7 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
                         decode_record(&att_kv).map_err(map_cluster_err)?;
                     published_node_ids.push(att.node_id);
                 }
-                let (_, ro_kvs) = crate::range::scan_prefix_at(
+                let (_, ro_kvs) = os_cluster_state::range::scan_prefix_at(
                     &*self.store,
                     &self.cfg.grant,
                     &csi_ro_attachments_prefix(&self.cfg.tenant, &rec.volume_id)?,

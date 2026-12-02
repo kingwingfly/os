@@ -78,6 +78,7 @@ fn node_grant(node_id: &str) -> ClusterGrant {
 
 #[derive(Default)]
 struct MockRunner {
+    fail_run: bool,
     cleaned: Mutex<Vec<(String, u64)>>,
 }
 
@@ -87,6 +88,9 @@ impl SandboxRunner for MockRunner {
         req: &'a SandboxRunRequest,
     ) -> BoxFuture<'a, Result<SandboxRunOutcome, os_cluster_state::ClusterError>> {
         Box::pin(async move {
+            if self.fail_run {
+                return Err(os_cluster_state::ClusterError::new(abi::Errno::EIO));
+            }
             Ok(SandboxRunOutcome {
                 exit_code: 0,
                 summary: Some(format!("ran {} on {}", req.workload_id, req.node_id)),
@@ -112,6 +116,7 @@ impl SandboxRunner for MockRunner {
 
 #[derive(Default)]
 struct MockStager {
+    fail_stage: bool,
     fail_promotion: std::sync::atomic::AtomicBool,
     promoted: Mutex<Vec<String>>,
     cleaned_staged: Mutex<Vec<String>>,
@@ -124,6 +129,9 @@ impl ArtifactStager for MockStager {
         outcome: &'a SandboxRunOutcome,
     ) -> BoxFuture<'a, Result<Option<StagedArtifact>, os_cluster_state::ClusterError>> {
         Box::pin(async move {
+            if self.fail_stage {
+                return Err(os_cluster_state::ClusterError::new(abi::Errno::EIO));
+            }
             let Some(_) = outcome.output_handle else {
                 return Ok(None);
             };
@@ -787,4 +795,93 @@ fn workload_and_node_scans_reach_past_first_page() {
 #[test]
 fn uncommitted_shared_artifact_is_retained() {
     exercise_lost_reply(false, false, true);
+}
+
+#[test]
+fn runner_and_staging_failures_are_reclaimable_under_the_same_live_lease() {
+    use os_cluster_state::fencing::{attempt_key, decode_record};
+    use os_cluster_state::{ClusterCall, ClusterReply, RangeEnd};
+    for fail_run in [true, false] {
+        let store = SharedMemStore(Arc::new(MemoryClusterStore::new("default")));
+        let submitter = TaskSubmitter::new(store.clone(), admin_grant(), Arc::new(|| 100));
+        let mut engine = KubeletEngine::new(
+            store.clone(),
+            node_grant("a"),
+            KubeletConfig {
+                node_id: "a".into(),
+                host_kind: "os-native".into(),
+                instance_id: "inst".into(),
+                labels: BTreeMap::new(),
+                capabilities: vec![],
+                lease_ttl_secs: 60,
+            },
+        )
+        .unwrap();
+        let lease = block_on(engine.register(99, 0)).unwrap();
+        let spec = serde_json::from_value(serde_json::json!({"workload_id":"retry","entrypoint":"/job.wasm","image_ref":"oci:tasks/work@sha256:00","output_repo":"tasks/out"})).unwrap();
+        block_on(submitter.submit_task(&spec)).unwrap();
+        let runner = MockRunner {
+            fail_run,
+            ..Default::default()
+        };
+        let stager = MockStager {
+            fail_stage: !fail_run,
+            ..Default::default()
+        };
+        let first = block_on(engine.try_claim_next(100, 1000)).unwrap().unwrap();
+        let delayed = first.clone();
+        assert!(matches!(
+            block_on(engine.execute_claimed(first, &runner, &stager, 101, 2000)).unwrap(),
+            AttemptExecutionReport::AbortedBeforePublish {
+                attempt_generation: 1,
+                errno: abi::Errno::EIO,
+                ..
+            }
+        ));
+        let key = attempt_key("u0", "retry", 1).unwrap();
+        let ClusterReply::Range { kvs, .. } = block_on(store.rpc(
+            &admin_grant(),
+            ClusterCall::Range {
+                key,
+                revision: 0,
+                range_end: RangeEnd::Exact,
+                limit: Some(1),
+                keys_only: false,
+                count_only: false,
+            },
+            101,
+        ))
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            decode_record::<os_cluster_state::AttemptRecord>(&kvs[0])
+                .unwrap()
+                .state,
+            "aborted"
+        );
+        let retry = block_on(engine.try_claim_next(102, 3000)).unwrap().unwrap();
+        assert_eq!(
+            (retry.attempt.attempt_generation, retry.node_lease_id),
+            (2, lease.lease_id)
+        );
+        assert!(matches!(
+            block_on(engine.execute_claimed(delayed, &runner, &stager, 102, 3000)).unwrap(),
+            AttemptExecutionReport::Rejected { .. }
+        ));
+        assert!(matches!(
+            block_on(engine.execute_claimed(
+                retry,
+                &MockRunner::default(),
+                &MockStager::default(),
+                103,
+                4000
+            ))
+            .unwrap(),
+            AttemptExecutionReport::Published {
+                attempt_generation: 2,
+                ..
+            }
+        ));
+    }
 }

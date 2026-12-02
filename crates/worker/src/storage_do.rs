@@ -23,7 +23,9 @@ use worker::*;
 
 pub(crate) type VResult<T> = std::result::Result<T, Errno>;
 const STORAGE_SCHEMA_VERSION: u32 = 3;
+const GENERATIONS: &str = "CREATE TABLE IF NOT EXISTS volume_generations(volume TEXT NOT NULL,generation TEXT NOT NULL,retired INTEGER NOT NULL,PRIMARY KEY(volume,generation))";
 pub(crate) const SCHEMA: &[&str] = &[
+    GENERATIONS,
     "CREATE TABLE schema_meta(version INTEGER NOT NULL,tenant TEXT NOT NULL,store_incarnation INTEGER NOT NULL,checkpoint_seq INTEGER NOT NULL,checkpoint_nonce TEXT NOT NULL,publication_seq INTEGER NOT NULL,prev_checkpoint TEXT,pending_publish INTEGER NOT NULL DEFAULT 0,verify_restore INTEGER NOT NULL DEFAULT 0,inventory_cursor TEXT)",
     "CREATE TABLE volumes(volume TEXT PRIMARY KEY, format_version INTEGER NOT NULL, incarnation INTEGER NOT NULL, fence INTEGER NOT NULL, epoch INTEGER NOT NULL, root TEXT NOT NULL, parent_volume TEXT, ephemeral INTEGER NOT NULL, modified INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
     "CREATE TABLE writer_leases(volume TEXT PRIMARY KEY,incarnation INTEGER NOT NULL,fence INTEGER NOT NULL,owner TEXT NOT NULL,expires INTEGER NOT NULL)",
@@ -76,6 +78,10 @@ pub(crate) struct Grant {
     pub scope: RemoteScope,
     pub admin: bool,
     pub tenant_admin: bool,
+    pub can_read: bool,
+    pub can_write: bool,
+    pub volume_generation: Option<String>,
+    pub fork_generation: Option<String>,
     pub fork_destination: Option<String>,
 }
 
@@ -92,6 +98,7 @@ pub(crate) struct Command {
 pub(crate) struct CatalogFork {
     pub tenant: String,
     pub source: VolumeId,
+    pub source_generation: String,
     pub commit: Option<ForkReservation>,
 }
 
@@ -99,6 +106,7 @@ pub(crate) struct CatalogFork {
 pub(crate) struct ForkReservation {
     pub op: String,
     pub target: VolumeId,
+    pub target_generation: String,
     pub source_head: Option<VolumeHead>,
 }
 
@@ -295,6 +303,9 @@ impl DurableObject for StorageVolume {
         if req.method() != Method::Post {
             return Response::error("Not found", 404);
         }
+        if req.path() == "/internal/catalog-delete" {
+            return self.catalog_delete(&mut req).await;
+        }
         if req.path() == "/internal/catalog-fork" {
             return self.catalog_fork(&mut req).await;
         }
@@ -341,16 +352,51 @@ impl DurableObject for StorageVolume {
         // Abandon only releases the reservation identified by the gateway's random upload ID.
         if !matches!(cmd.action, Action::Abandon { .. }) {
             match crate::pack_gateway::verify(&req, &self.env).await {
-                Ok(live) if live.tenant == tenant && live.owner == cmd.grant.owner => {
+                Ok(mut live) if live.tenant == tenant && live.owner == cmd.grant.owner => {
+                    if live.volume_generation != cmd.grant.volume_generation {
+                        return error(Errno::ESTALE);
+                    }
+                    if let Some(dest) = cmd.grant.fork_destination.take() {
+                        match crate::pack_gateway::verify_with_volume(&req, &self.env, Some(&dest))
+                            .await
+                        {
+                            Ok(other)
+                                if live.can_read
+                                    && other.can_write
+                                    && other.tenant == tenant
+                                    && other.owner == live.owner
+                                    && other.scope.allows_volume(&dest, true) =>
+                            {
+                                if other.volume_generation != cmd.grant.fork_generation {
+                                    return error(Errno::ESTALE);
+                                }
+                                live.fork_generation = other.volume_generation;
+                                live.fork_destination = Some(dest);
+                            }
+                            _ => return error(Errno::EACCES),
+                        }
+                    }
                     cmd.grant = live
                 }
                 Ok(_) => return error(Errno::EACCES),
                 Err(e) => return error(e),
             }
         }
+        if !cmd.grant.permits(&cmd.volume, &cmd.action) {
+            return error(Errno::EACCES);
+        }
+        let v = cmd.volume.clone();
+        let generation = cmd.grant.volume_generation.clone();
+        let abandon = matches!(cmd.action, Action::Abandon { .. });
+        if let Err(e) = tx(&self.state, move |db| {
+            fence_action_generation(db, &v, generation.as_deref(), abandon)
+        }) {
+            return error(e);
+        }
         let aborted = match &cmd.action {
             Action::Rpc(Op::Commit { request } | Op::Receive { request, .. })
-                if cmd.grant.scope.allows_volume(&cmd.volume.0, true)
+                if cmd.grant.can_write
+                    && cmd.grant.scope.allows_volume(&cmd.volume.0, true)
                     && request.volume == cmd.volume =>
             {
                 Some((
@@ -513,6 +559,41 @@ impl StorageVolume {
                     .map_err(|_| Error::RustError("invalid GC retention".into()))
             })
     }
+    async fn catalog_delete(&self, req: &mut Request) -> Result<Response> {
+        let plan: crate::tenancy::CatalogDelete = req.json().await?;
+        let (Some(tenant), Some(volume)) = (plan.tenant, plan.volume_id) else {
+            return error(Errno::EINVAL);
+        };
+        if self
+            .env
+            .durable_object("STORAGE")?
+            .id_from_name(&format!("tenant:{tenant}"))?
+            != self.state.id()
+        {
+            return error(Errno::EACCES);
+        }
+        let _guard = self.gate.lock().await;
+        if let Err(e) = self.ensure_ready(&tenant).await {
+            return error(e);
+        }
+        let result = tx(&self.state, move |db| {
+            let before = checkpoint(db)?;
+            if fence_volume_generation(db, &VolumeId(volume), Some(&plan.generation), true)? {
+                advance(db, &before)?;
+            }
+            Ok(())
+        });
+        if let Err(e) = result {
+            return error(e);
+        }
+        self.ready.set(false);
+        if let Err(e) = self.finish_checkpoint(&tenant).await {
+            return error(e);
+        }
+        self.ready.set(true);
+        Response::ok("")
+    }
+
     async fn catalog_fork(&self, req: &mut Request) -> Result<Response> {
         let cmd: CatalogFork = serde_json::from_str(&req.text().await?)?;
         let tenant = cmd.tenant.clone();
@@ -581,6 +662,7 @@ impl StorageVolume {
             {
                 return Err(Errno::EPROTONOSUPPORT);
             }
+            db.run(GENERATIONS, vec![]);
             if string(db, "SELECT tenant v FROM schema_meta", vec![]).as_ref() != Some(&t) {
                 return Err(Errno::EACCES);
             }
@@ -956,7 +1038,9 @@ fn save_inventory_cursor(db: &mut Db, prefix: &str, cursor: Option<&str>) {
 }
 
 fn apply_catalog_fork(db: &mut Db, cmd: CatalogFork) -> VResult<Option<VolumeHead>> {
+    fence_volume_generation(db, &cmd.source, Some(&cmd.source_generation), false)?;
     if let Some(res) = &cmd.commit {
+        fence_volume_generation(db, &res.target, Some(&res.target_generation), false)?;
         let revision = serde_json::json!(res.source_head).to_string();
         if number(
             db,
@@ -1251,6 +1335,107 @@ fn clear_volume(db: &mut Db, v: &VolumeId) {
         vec![],
     );
 }
+fn purge_volume(db: &mut Db, v: &VolumeId) {
+    clear_volume(db, v);
+    for table in ["staged_nodes", "grace_pins", "quarantined_volumes"] {
+        db.run(
+            &format!("DELETE FROM {table} WHERE volume=?"),
+            vec![text(&v.0)],
+        );
+    }
+    db.run(
+        "DELETE FROM staged_blocks WHERE pin NOT IN (SELECT id FROM staging_pins)",
+        vec![],
+    );
+    db.run(
+        "DELETE FROM catalog_forks WHERE source=?1 OR target=?1",
+        vec![text(&v.0)],
+    );
+}
+
+/// A retired generation is permanently fenced, even after another generation is retired.
+/// Legacy catalog entries may adopt their original data once during the schema upgrade.
+fn fence_volume_generation(
+    db: &mut Db,
+    v: &VolumeId,
+    generation: Option<&str>,
+    deleting: bool,
+) -> VResult<bool> {
+    let Some(generation) = generation else {
+        if number(
+            db,
+            "SELECT 1 n FROM volume_generations WHERE volume=? LIMIT 1",
+            vec![text(&v.0)],
+        )
+        .is_some()
+        {
+            return Err(Errno::ESTALE);
+        }
+        return Ok(false);
+    };
+    if !crate::tenancy::valid_generation(generation) {
+        return Err(Errno::ESTALE);
+    }
+    let state = number(
+        db,
+        "SELECT retired n FROM volume_generations WHERE volume=? AND generation=?",
+        vec![text(&v.0), text(generation)],
+    );
+    if state == Some(1) {
+        return if deleting {
+            Ok(false)
+        } else {
+            Err(Errno::ESTALE)
+        };
+    }
+    if !deleting && state == Some(0) {
+        return Ok(false);
+    }
+    let live = string(
+        db,
+        "SELECT generation v FROM volume_generations WHERE volume=? AND retired=0",
+        vec![text(&v.0)],
+    );
+    if deleting && live.as_deref().is_some_and(|g| g != generation) {
+        return Err(Errno::ESTALE);
+    }
+    if deleting || live.is_some() || !generation.starts_with("legacy-") {
+        purge_volume(db, v);
+    }
+    db.run(
+        "UPDATE volume_generations SET retired=1 WHERE volume=? AND retired=0",
+        vec![text(&v.0)],
+    );
+    db.run(
+        "INSERT OR REPLACE INTO volume_generations VALUES(?,?,?)",
+        vec![text(&v.0), text(generation), int(u8::from(deleting))],
+    );
+    Ok(true)
+}
+
+fn fence_action_generation(
+    db: &mut Db,
+    volume: &VolumeId,
+    generation: Option<&str>,
+    abandon: bool,
+) -> VResult<()> {
+    // Abandon carries an existing upload capability. It may release its reservation after
+    // credentials expire, but only a freshly authorized request can activate a generation.
+    if abandon && let Some(generation) = generation {
+        if number(
+            db,
+            "SELECT 1 n FROM volume_generations WHERE volume=? AND generation=? AND retired=0",
+            vec![text(&volume.0), text(generation)],
+        )
+        .is_none()
+        {
+            return Err(Errno::ESTALE);
+        }
+        return Ok(());
+    }
+    fence_volume_generation(db, volume, generation, false).map(|_| ())
+}
+
 fn save_status(
     db: &mut Db,
     v: &VolumeId,
@@ -1279,6 +1464,22 @@ fn status(db: &Db, v: &VolumeId, id: &[u8; 16]) -> VResult<w::Status> {
     .unwrap_or(Ok(w::Status::Pending))
 }
 
+impl Grant {
+    pub(crate) fn permits(&self, volume: &VolumeId, action: &Action) -> bool {
+        let (needs_read, needs_write) = match action {
+            Action::Stat { .. } => (true, false),
+            Action::Begin { .. } | Action::Seal { .. } | Action::Abandon { .. } => (false, true),
+            Action::Rpc(Op::Hello { .. } | Op::FormatVersion {}) => (false, false),
+            Action::Rpc(Op::Fork { .. }) => (true, true),
+            Action::Rpc(op) => (!op.writes(), op.writes()),
+        };
+        (self.can_read || self.can_write)
+            && (!needs_read || self.can_read)
+            && (!needs_write || self.can_write)
+            && self.scope.allows_volume(&volume.0, needs_write)
+    }
+}
+
 fn dispatch(db: &mut Db, cmd: Command, quota: u64, retain: u64) -> VResult<serde_json::Value> {
     let Command {
         grant: g,
@@ -1286,14 +1487,15 @@ fn dispatch(db: &mut Db, cmd: Command, quota: u64, retain: u64) -> VResult<serde
         action,
     } = cmd;
     validate_volume(&v)?;
-    let write = match &action {
-        Action::Rpc(op) => op.writes(),
-        Action::Stat { .. } => false,
-        _ => true,
-    };
-    if !g.scope.allows_volume(&v.0, write) {
+    if !g.permits(&v, &action) {
         return Err(Errno::EACCES);
     }
+    fence_action_generation(
+        db,
+        &v,
+        g.volume_generation.as_deref(),
+        matches!(action, Action::Abandon { .. }),
+    )?;
     if number(
         db,
         "SELECT 1 n FROM quarantined_volumes WHERE volume=?",
@@ -1433,7 +1635,11 @@ fn rpc(db: &mut Db, g: &Grant, v: &VolumeId, op: Op) -> VResult<Reply> {
                 match mode {
                     WriterMode::Exclusive => return Err(Errno::EBUSY),
                     WriterMode::ForkOnBusy => {
+                        if !g.can_read {
+                            return Err(Errno::EACCES);
+                        }
                         let dest = VolumeId(g.fork_destination.clone().ok_or(Errno::EACCES)?);
+                        fence_volume_generation(db, &dest, g.fork_generation.as_deref(), false)?;
                         h = fresh(db, &dest, h.root)?;
                         h.parent_volume = Some(v.clone());
                         h.ephemeral_if_unmodified = true;
@@ -1650,6 +1856,7 @@ fn rpc(db: &mut Db, g: &Grant, v: &VolumeId, op: Op) -> VResult<Reply> {
             if !authorized {
                 return Err(Errno::ESTALE);
             }
+            fence_volume_generation(db, &r.new_volume, g.fork_generation.as_deref(), false)?;
             let mut h = fresh(db, &r.new_volume, root)?;
             h.parent_volume = Some(v.clone());
             h.ephemeral_if_unmodified = r.ephemeral_if_unmodified;
@@ -2714,6 +2921,141 @@ mod security_tests {
     use super::*;
 
     #[test]
+    fn catalog_delete_retires_volume_and_removes_all_private_references() {
+        let mut db = Db::testing(&[SCHEMA]);
+        db.run("INSERT INTO schema_meta(version,tenant,store_incarnation,checkpoint_seq,checkpoint_nonce,publication_seq) VALUES(3,'org-a',1,1,'start',1)",vec![]);
+        let v = VolumeId("sr_a_b_c".into());
+        let old = "1".repeat(32);
+        let new = "2".repeat(32);
+        fence_volume_generation(&mut db, &v, Some(&old), false).unwrap();
+        let original = fresh(&mut db, &v, [0; 32]).unwrap();
+        save(&mut db, &original);
+        db.run(
+            "INSERT INTO snapshots VALUES(?,'old','digest',1,0)",
+            vec![text(&v.0)],
+        );
+        db.run(
+            "INSERT INTO receipts VALUES(?,'op','hash','done')",
+            vec![text(&v.0)],
+        );
+        db.run(
+            "INSERT INTO catalog_forks VALUES('op','src',?,'null')",
+            vec![text(&v.0)],
+        );
+        db.run(
+            "INSERT INTO staging_pins VALUES('pin',?,1,1,'pack',300,1)",
+            vec![text(&v.0)],
+        );
+        db.run("INSERT INTO staged_blocks VALUES('pin','digest',0)", vec![]);
+        fence_volume_generation(&mut db, &v, Some(&old), true).unwrap();
+        for table in [
+            "volumes",
+            "snapshots",
+            "receipts",
+            "volume_roots",
+            "staging_pins",
+            "staged_blocks",
+            "catalog_forks",
+        ] {
+            assert_eq!(
+                number(&db, &format!("SELECT COUNT(*) n FROM {table}"), vec![]),
+                Some(0)
+            );
+        }
+        fence_volume_generation(&mut db, &v, Some(&new), false).unwrap();
+        assert_eq!(head(&db, &v), Err(Errno::ENOENT));
+        let h = fresh(&mut db, &v, [0; 32]).unwrap();
+        assert_ne!(h.incarnation, original.incarnation);
+        save(&mut db, &h);
+        assert_eq!(
+            fence_volume_generation(&mut db, &v, Some(&old), true),
+            Ok(false)
+        );
+        assert_eq!(
+            fence_volume_generation(&mut db, &v, Some(&old), false),
+            Err(Errno::ESTALE)
+        );
+        assert_eq!(
+            fence_volume_generation(&mut db, &v, None, false),
+            Err(Errno::ESTALE)
+        );
+        assert_eq!(head(&db, &v), Ok(h));
+        let successor = "3".repeat(32);
+        assert_eq!(
+            fence_action_generation(&mut db, &v, Some(&successor), true),
+            Err(Errno::ESTALE)
+        );
+        fence_volume_generation(&mut db, &v, Some(&successor), false).unwrap();
+        assert!(matches!(head(&db, &v), Err(Errno::ENOENT)));
+        assert_eq!(
+            fence_volume_generation(&mut db, &v, Some(&new), false),
+            Err(Errno::ESTALE)
+        );
+    }
+
+    #[test]
+    fn write_only_grants_cannot_read_pack_metadata_heads_or_snapshots() {
+        let mut db = Db::testing(&[SCHEMA]);
+        for (id, generation) in [("ordinary", None), ("sr_a_b_c", Some("a".repeat(32)))] {
+            let v = VolumeId(id.into());
+            let grant = Grant {
+                tenant: "org-a".into(),
+                ns: "session.a".into(),
+                owner: "writer".into(),
+                scope: RemoteScope::full(),
+                admin: false,
+                tenant_admin: false,
+                can_read: false,
+                can_write: true,
+                volume_generation: generation,
+                fork_destination: None,
+                fork_generation: None,
+            };
+            let actions = [
+                Action::Rpc(Op::ReadHead {}),
+                Action::Rpc(Op::ListVolumes {}),
+                Action::Rpc(Op::ListSnapshots {}),
+                Action::Rpc(Op::ListPacks {}),
+                Action::Rpc(Op::Fork {
+                    request: w::ForkRequest {
+                        source_volume: v.clone(),
+                        source_snapshot: None,
+                        source_root: [0; 32],
+                        new_volume: VolumeId("other".into()),
+                        ephemeral_if_unmodified: false,
+                        created_at: now(),
+                    },
+                }),
+                Action::Stat {
+                    pack_id: PackId("x".into()),
+                    read: false,
+                    range: None,
+                },
+            ];
+            for action in actions {
+                assert_eq!(
+                    dispatch(
+                        &mut db,
+                        Command {
+                            grant: grant.clone(),
+                            volume: v.clone(),
+                            action
+                        },
+                        100,
+                        0
+                    ),
+                    Err(Errno::EACCES)
+                );
+            }
+            assert!(grant.permits(&v, &Action::Rpc(Op::BeginReceive {})));
+            let mut read_only = grant;
+            read_only.can_write = false;
+            read_only.can_read = true;
+            assert!(!read_only.permits(&v, &Action::Rpc(Op::BeginReceive {})));
+        }
+    }
+
+    #[test]
     fn catalog_fork_checks_revision_and_records_empty_and_materialized_retries() {
         let mut db = Db::testing(&[SCHEMA]);
         db.run("INSERT INTO schema_meta(version,tenant,store_incarnation,checkpoint_seq,checkpoint_nonce,publication_seq) VALUES(3,'org-a',1,1,'start',1)",vec![]);
@@ -2721,9 +3063,11 @@ mod security_tests {
         let cmd = |op: &str, target: &str, source_head| CatalogFork {
             tenant: "org-a".into(),
             source: source.clone(),
+            source_generation: "1".repeat(32),
             commit: Some(ForkReservation {
                 op: op.into(),
                 target: VolumeId(target.into()),
+                target_generation: "2".repeat(32),
                 source_head,
             }),
         };

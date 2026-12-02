@@ -7,6 +7,7 @@ const hex = bytes => [...new Uint8Array(bytes)].map(n => n.toString(16).padStart
 const secret = () => hex(crypto.getRandomValues(new Uint8Array(32)));
 const digest = async text => hex(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)));
 const id = value => typeof value === 'string' && /^[a-f0-9-]{36}$/.test(value);
+const sameOwner = (a, b) => a.id === b.id && a.principal_id === b.principal_id;
 const FRAME_MAX = 384 * 1024;
 async function passwordHash(password, salt) {
   const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
@@ -40,9 +41,9 @@ export async function mountRoute(request, env) {
       method: 'POST', headers: { 'X-Process-Token': token, 'X-OS-Instance': instance, Cookie: request.headers.get('Cookie') ?? '' },
     }));
     const identity = auth.ok && await auth.json();
-    if (!Number.isInteger(identity?.uid) || typeof identity.read_only !== 'boolean' || identity.read_only && !['list', 'connect'].includes(action)) return json({ errno: 'EACCES' }, 403);
-    headers.set('X-OS-Mount-Identity', JSON.stringify({ id: identity.uid, read_only: identity.read_only }));
-    if (account) name = 'account:' + identity.uid;
+    if (!Number.isSafeInteger(identity?.uid) || !identity.ns?.startsWith('session.') || !/^[0-9a-f]{64}$/.test(identity.principal_id) || typeof identity.read_only !== 'boolean' || identity.read_only && !['list', 'connect'].includes(action)) return json({ errno: 'EACCES' }, 403);
+    headers.set('X-OS-Mount-Identity', JSON.stringify({ id: identity.uid, principal_id: identity.principal_id, read_only: identity.read_only }));
+    if (account) name = `account:${identity.uid}:${identity.principal_id}`;
   }
   headers.delete('X-Process-Token');
   headers.delete('X-OS-Instance');
@@ -63,7 +64,7 @@ export class MountRelay {
     if (url.pathname === '/internal/configure') {
       const asked = await request.json();
       const stored = await this.state.storage.get('export');
-      if (stored && (stored.id !== asked.id || stored.op !== asked.op || stored.owner.id !== asked.owner.id)) throw bad('EEXIST');
+      if (stored && (stored.id !== asked.id || stored.op !== asked.op || !sameOwner(stored.owner, asked.owner))) throw bad('EEXIST');
       const grant = stored ?? asked;
       if (grant.closed || grant.expires <= Date.now()) throw bad('ESTALE');
       if (!stored) await this.state.storage.put('export', grant);
@@ -78,6 +79,7 @@ export class MountRelay {
       // Persist the intent before contacting the export DO. A later list or publish
       // completes an interrupted configure with exactly the same operation and owner.
       const configure = async (key, entry) => {
+        if (!sameOwner(identity, entry.grant.owner)) throw bad('EACCES');
         const response = await this.relay(key).fetch(new Request('https://mount/internal/configure', {
           method: 'POST', body: JSON.stringify({ ...entry.grant, verifier: entry.verifier, op: entry.op }),
         }));
@@ -88,6 +90,7 @@ export class MountRelay {
         return ticket;
       };
       for (const [key, entry] of Object.entries(exports)) {
+        if (!sameOwner(identity, entry.grant.owner)) continue;
         if (entry.pending && entry.grant.expires > Date.now()) {
           try { await configure(key, entry); } catch { continue; }
         }
@@ -98,7 +101,7 @@ export class MountRelay {
       }
       await this.state.storage.put('exports-v3', exports);
       if (action === 'list') {
-        return json({ uid: identity.id, exports: Object.values(exports).filter(e => !e.pending).map(e => e.grant) });
+        return json({ uid: identity.id, exports: Object.values(exports).filter(e => !e.pending && sameOwner(identity, e.grant.owner)).map(e => e.grant) });
       }
       if (typeof args.name !== 'string' || !args.name || args.name.length > 80 || !Number.isInteger(args.seconds) || args.seconds < 1 || args.seconds > 3600 || typeof args.write !== 'boolean' || typeof args.execute !== 'boolean' || typeof args.password !== 'string' || args.password.length > 256) throw bad('EINVAL');
       if (args.id !== undefined && !id(args.id)) throw bad('EINVAL');
@@ -124,7 +127,7 @@ export class MountRelay {
     if (grant?.version !== 3 || grant.id !== exportId) throw bad('ESTALE');
     if (action === 'revoke') {
       const { reason = 'EACCES' } = await body(request);
-      if (identity.id !== grant.owner.id) throw bad('EACCES');
+      if (!sameOwner(identity, grant.owner)) throw bad('EACCES');
       if (!['EACCES', 'ESTALE', 'ENOTCONN'].includes(reason)) throw bad('EINVAL');
       await this.finish(reason); return json({ uid: identity.id, revoked: true });
     }
@@ -156,7 +159,7 @@ export class MountRelay {
     }
     if (action === 'admit') {
       const args = await body(request), state = this.sessions.get(sessionId);
-      if (identity.id !== grant.owner.id || !state?.admission || typeof args.ticket !== 'string'
+      if (!sameOwner(identity, grant.owner) || !state?.admission || typeof args.ticket !== 'string'
         || !equal(await digest(args.ticket), state.admission)) throw bad('EACCES');
       delete state.admission;
       return json(state.claim);

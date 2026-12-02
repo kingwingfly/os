@@ -4,10 +4,10 @@
 use crate::{TaskSpec, matches_node};
 use abi::Errno;
 use os_cluster_state::fencing::{
-    FencedPublishFailure, FencedPublishOutcome, attempt_key, build_claim_attempt_txn,
-    build_publish_result_txn, build_reclaim_attempt_txn, build_register_node_txn,
-    classify_fenced_publish_result, decode_record, encode_record, node_key, node_meta_key,
-    outbox_key, result_key, workload_canceled_key,
+    FencedPublishFailure, FencedPublishOutcome, attempt_key, build_abort_attempt_txn,
+    build_claim_attempt_txn, build_publish_result_txn, build_reclaim_attempt_txn,
+    build_register_node_txn, classify_fenced_publish_result, decode_record, encode_record,
+    node_key, node_meta_key, outbox_key, result_key, workload_canceled_key,
 };
 use os_cluster_state::{
     AttemptRecord, CLUSTER_LEASE_MAX_TTL_SECS, CLUSTER_LEASE_MIN_TTL_SECS, ClusterCall,
@@ -613,7 +613,8 @@ impl<S: ClusterStore> KubeletEngine<S> {
     ) -> Result<(), ClusterError> {
         let prefix = format!("/t/{}/outbox/promotions/", self.grant.tenant);
         let (_, rows) =
-            crate::range::scan_prefix(&self.store, &self.grant, &prefix, 256, now).await?;
+            os_cluster_state::range::scan_prefix(&self.store, &self.grant, &prefix, 256, now)
+                .await?;
         let mut result = Ok(());
         for kv in rows {
             let pending: PendingPromotion = decode_record(&kv)?;
@@ -730,7 +731,7 @@ impl<S: ClusterStore> KubeletEngine<S> {
         if let Some(artifact) = staged {
             // Pending promotions are created atomically with durable results. A digest may
             // also be referenced by a different workload in this tenant.
-            let (_, rows) = crate::range::scan_prefix(
+            let (_, rows) = os_cluster_state::range::scan_prefix(
                 &self.store,
                 &self.grant,
                 &format!("/t/{tenant}/results/"),
@@ -745,7 +746,7 @@ impl<S: ClusterStore> KubeletEngine<S> {
                     return Ok(None);
                 }
             }
-            let (_, pending) = crate::range::scan_prefix(
+            let (_, pending) = os_cluster_state::range::scan_prefix(
                 &self.store,
                 &self.grant,
                 &format!("/t/{tenant}/outbox/promotions/"),
@@ -766,7 +767,7 @@ impl<S: ClusterStore> KubeletEngine<S> {
     }
 
     /// Scan `/t/<tenant>/workloads/` and atomically claim one pending workload or reclaim one
-    /// orphaned running workload whose prior node lease has expired/rotated.
+    /// running workload whose attempt was relinquished or whose prior node lease has expired/rotated.
     pub async fn try_claim_next(
         &self,
         now_secs: u64,
@@ -780,8 +781,14 @@ impl<S: ClusterStore> KubeletEngine<S> {
         };
         let tenant = &self.grant.tenant;
         let wl_prefix = format!("/t/{tenant}/workloads/");
-        let (_, kvs) =
-            crate::range::scan_prefix(&self.store, &self.grant, &wl_prefix, 256, now_secs).await?;
+        let (_, kvs) = os_cluster_state::range::scan_prefix(
+            &self.store,
+            &self.grant,
+            &wl_prefix,
+            256,
+            now_secs,
+        )
+        .await?;
 
         let mut canceled_ids = std::collections::BTreeSet::new();
         for kv in &kvs {
@@ -894,31 +901,39 @@ impl<S: ClusterStore> KubeletEngine<S> {
                 let Ok(prev_attempt) = decode_record::<AttemptRecord>(&prev_att_kv) else {
                     continue;
                 };
-                // Check whether prior node's lease expired or rotated before sending reclaim Txn.
-                let prev_node_k = node_key(tenant, &prev_attempt.node_id)?;
-                let prev_node_alive_same_lease = match self
-                    .store
-                    .rpc(
-                        &self.grant,
-                        ClusterCall::Range {
-                            key: prev_node_k,
-                            range_end: RangeEnd::Exact,
-                            revision: 0,
-                            limit: Some(1),
-                            keys_only: true,
-                            count_only: false,
-                        },
-                        now_secs,
-                    )
-                    .await?
-                {
-                    ClusterReply::Range { kvs: nkvs, .. } => nkvs
-                        .first()
-                        .is_some_and(|nkv| nkv.lease_id == prev_attempt.node_lease_id),
-                    _ => true,
-                };
-                if prev_node_alive_same_lease {
+                if !matches!(
+                    prev_attempt.state.as_str(),
+                    "claimed" | "running" | "aborted"
+                ) {
                     continue;
+                }
+                if prev_attempt.state != "aborted" {
+                    // Check whether prior node's lease expired or rotated before sending reclaim Txn.
+                    let prev_node_k = node_key(tenant, &prev_attempt.node_id)?;
+                    let prev_node_alive_same_lease = match self
+                        .store
+                        .rpc(
+                            &self.grant,
+                            ClusterCall::Range {
+                                key: prev_node_k,
+                                range_end: RangeEnd::Exact,
+                                revision: 0,
+                                limit: Some(1),
+                                keys_only: true,
+                                count_only: false,
+                            },
+                            now_secs,
+                        )
+                        .await?
+                    {
+                        ClusterReply::Range { kvs: nkvs, .. } => nkvs
+                            .first()
+                            .is_some_and(|nkv| nkv.lease_id == prev_attempt.node_lease_id),
+                        _ => true,
+                    };
+                    if prev_node_alive_same_lease {
+                        continue;
+                    }
                 }
                 let next_gen = wl.current_attempt.saturating_add(1);
                 let mut updated = wl.clone();
@@ -986,6 +1001,42 @@ impl<S: ClusterStore> KubeletEngine<S> {
         .await
     }
 
+    async fn abort_claim(
+        &self,
+        claimed: &ClaimedAttempt,
+        errno: Errno,
+        now: u64,
+        workload_canceled: bool,
+    ) -> Result<AttemptExecutionReport, ClusterError> {
+        let txn = build_abort_attempt_txn(
+            &self.grant.tenant,
+            claimed.workload_mod_revision,
+            claimed.attempt_mod_revision,
+            &claimed.attempt,
+            now,
+            workload_canceled,
+        )?;
+        let ClusterReply::Txn { succeeded, .. } = self.store.rpc(&self.grant, txn, now).await?
+        else {
+            return Err(ClusterError::new(Errno::EIO));
+        };
+        let workload_id = claimed.attempt.workload_id.clone();
+        let attempt_generation = claimed.attempt.attempt_generation;
+        if succeeded {
+            Ok(AttemptExecutionReport::AbortedBeforePublish {
+                workload_id,
+                attempt_generation,
+                errno,
+            })
+        } else {
+            Ok(AttemptExecutionReport::Rejected {
+                workload_id,
+                attempt_generation,
+                failure: FencedPublishFailure::AttemptStale,
+            })
+        }
+    }
+
     /// Execute an already-claimed attempt using live wall/monotonic clocks and an optional live
     /// self-fence deadline reader sampled AFTER `run_attempt` finishes (before staging/publish).
     pub async fn execute_claimed_live<R, T, FWall, FMono, FDeadline>(
@@ -1018,11 +1069,9 @@ impl<S: ClusterStore> KubeletEngine<S> {
                 runner
                     .cleanup_attempt(&req.workload_id, req.attempt_generation)
                     .await;
-                return Ok(AttemptExecutionReport::AbortedBeforePublish {
-                    workload_id: req.workload_id,
-                    attempt_generation: req.attempt_generation,
-                    errno: err.errno,
-                });
+                return self
+                    .abort_claim(&claimed, err.errno, wall_secs(), false)
+                    .await;
             }
         };
 
@@ -1038,11 +1087,9 @@ impl<S: ClusterStore> KubeletEngine<S> {
             runner
                 .cleanup_attempt(&req.workload_id, req.attempt_generation)
                 .await;
-            return Ok(AttemptExecutionReport::AbortedBeforePublish {
-                workload_id: req.workload_id,
-                attempt_generation: req.attempt_generation,
-                errno: Errno::ESTALE,
-            });
+            return self
+                .abort_claim(&claimed, Errno::ESTALE, wall_secs(), false)
+                .await;
         }
         let cancel_k = workload_canceled_key(&self.grant.tenant, &req.workload_id)?;
         if let Ok(ClusterReply::Range { kvs, .. }) = self
@@ -1065,11 +1112,9 @@ impl<S: ClusterStore> KubeletEngine<S> {
             runner
                 .cleanup_attempt(&req.workload_id, req.attempt_generation)
                 .await;
-            return Ok(AttemptExecutionReport::AbortedBeforePublish {
-                workload_id: req.workload_id,
-                attempt_generation: req.attempt_generation,
-                errno: Errno::ECANCELED,
-            });
+            return self
+                .abort_claim(&claimed, Errno::ECANCELED, wall_secs(), true)
+                .await;
         }
 
         let staged = if outcome.exit_code == 0 {
@@ -1079,11 +1124,9 @@ impl<S: ClusterStore> KubeletEngine<S> {
                     runner
                         .cleanup_attempt(&req.workload_id, req.attempt_generation)
                         .await;
-                    return Ok(AttemptExecutionReport::AbortedBeforePublish {
-                        workload_id: req.workload_id,
-                        attempt_generation: req.attempt_generation,
-                        errno: err.errno,
-                    });
+                    return self
+                        .abort_claim(&claimed, err.errno, wall_secs(), false)
+                        .await;
                 }
             }
         } else {
@@ -1109,11 +1152,9 @@ impl<S: ClusterStore> KubeletEngine<S> {
                 .cleanup_attempt(&req.workload_id, req.attempt_generation)
                 .await;
             reconciled?;
-            return Ok(AttemptExecutionReport::AbortedBeforePublish {
-                workload_id: req.workload_id,
-                attempt_generation: req.attempt_generation,
-                errno: Errno::ESTALE,
-            });
+            return self
+                .abort_claim(&claimed, Errno::ESTALE, wall_secs(), false)
+                .await;
         }
 
         let result = async {
@@ -1227,6 +1268,15 @@ impl<S: ClusterStore> KubeletEngine<S> {
                         revision,
                         exit_code: outcome.exit_code,
                         output_ref: final_ref,
+                    })
+                }
+                FencedPublishOutcome::Rejected(FencedPublishFailure::Canceled) => {
+                    self.abort_claim(&claimed, Errno::ECANCELED, pub_wall_secs, true)
+                        .await?;
+                    Ok(AttemptExecutionReport::Rejected {
+                        workload_id: req.workload_id.clone(),
+                        attempt_generation: req.attempt_generation,
+                        failure: FencedPublishFailure::Canceled,
                     })
                 }
                 FencedPublishOutcome::Rejected(failure) => Ok(AttemptExecutionReport::Rejected {

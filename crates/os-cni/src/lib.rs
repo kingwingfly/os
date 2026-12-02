@@ -6,7 +6,6 @@
 pub mod http;
 pub mod ipam;
 pub mod netns;
-mod range;
 pub mod spec;
 
 use crate::ipam::{

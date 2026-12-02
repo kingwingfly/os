@@ -54,7 +54,7 @@ fn internal(
 pub(crate) async fn verify(req: &Request, env: &Env) -> VResult<Grant> {
     verify_with_volume(req, env, None).await
 }
-async fn verify_with_volume(
+pub(crate) async fn verify_with_volume(
     req: &Request,
     env: &Env,
     volume_override: Option<&str>,
@@ -245,10 +245,13 @@ async fn route(req: &mut Request, env: &Env) -> VResult<Response> {
         let rpc = w::Request::decode(&buf)?;
         let mut grant = verify_with_volume(req, env, Some(&rpc.volume.0)).await?;
         let destination = match &rpc.call {
+            w::Operation::Fork { .. } if !grant.can_read || !grant.can_write => {
+                return Err(Errno::EACCES);
+            }
             w::Operation::Fork { request } => Some(request.new_volume.0.clone()),
             w::Operation::AttachRw {
                 mode: cowtree::WriterMode::ForkOnBusy,
-            } => Some(crate::auth::random_token()),
+            } if grant.can_read && grant.can_write => Some(crate::auth::random_token()),
             _ => None,
         };
         if let Some(dest) = destination {
@@ -256,8 +259,10 @@ async fn route(req: &mut Request, env: &Env) -> VResult<Response> {
                 Ok(other)
                     if other.tenant == grant.tenant
                         && other.owner == grant.owner
+                        && other.can_write
                         && other.scope.allows_volume(&dest, true) =>
                 {
+                    grant.fork_generation = other.volume_generation;
                     grant.fork_destination = Some(dest)
                 }
                 Err(Errno::EACCES) | Ok(_) if matches!(rpc.call, w::Operation::AttachRw { .. }) => {
@@ -266,7 +271,11 @@ async fn route(req: &mut Request, env: &Env) -> VResult<Response> {
                 Ok(_) => return Err(Errno::EACCES),
             }
         }
-        return storage(req, env, &grant, &rpc.volume, Action::Rpc(rpc.call)).await;
+        let action = Action::Rpc(rpc.call);
+        if !grant.permits(&rpc.volume, &action) {
+            return Err(Errno::EACCES);
+        }
+        return storage(req, env, &grant, &rpc.volume, action).await;
     }
     let grant = verify(req, env).await?;
     let id = PackId(
@@ -276,7 +285,10 @@ async fn route(req: &mut Request, env: &Env) -> VResult<Response> {
     );
     digest_from_hex(&id.0)?;
     let v = VolumeId(header(req, "X-OS-Volume")?.ok_or(Errno::EINVAL)?);
-    if !grant.scope.allows_volume(&v.0, req.method() == Method::Put) {
+    if (req.method() == Method::Put && !grant.can_write)
+        || (matches!(req.method(), Method::Get | Method::Head) && !grant.can_read)
+        || !grant.scope.allows_volume(&v.0, req.method() == Method::Put)
+    {
         return Err(Errno::EACCES);
     }
     match req.method() {

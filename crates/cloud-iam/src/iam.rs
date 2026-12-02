@@ -1692,8 +1692,16 @@ pub struct ResolvedPosixIdentity {
 }
 
 /// Deterministic OS Login POSIX UID for a cloud account ID (`100_000 + uid`).
-pub const fn default_oslogin_posix_uid(cloud_uid: u32) -> u32 {
-    OSLOGIN_UID_BASE.saturating_add(cloud_uid)
+pub fn checked_oslogin_posix_uid(cloud_uid: u32) -> Option<u32> {
+    OSLOGIN_UID_BASE
+        .checked_add(cloud_uid)
+        .filter(|&id| id < OSLOGIN_GROUP_GID_BASE)
+}
+
+pub fn checked_oslogin_group_gid(seq: u64) -> Option<u32> {
+    OSLOGIN_GROUP_GID_BASE
+        .checked_add(u32::try_from(seq).ok()?)
+        .filter(|&id| id < OSLOGIN_SA_UID_BASE)
 }
 
 /// Resolve the effective POSIX `(uid, gid, groups)` for a verified caller accessing a secondary
@@ -1965,6 +1973,22 @@ mod tests {
         });
         assert!(exempted.allowed);
         assert_eq!(exempted.effect, IamEffect::Allow);
+    }
+
+    #[test]
+    fn posix_account_ranges_are_disjoint_and_overflow_is_rejected() {
+        assert_eq!(checked_oslogin_posix_uid(0), Some(100000));
+        assert_eq!(checked_oslogin_posix_uid(49999), Some(149999));
+        assert_eq!(checked_oslogin_posix_uid(50000), None);
+        assert_eq!(checked_oslogin_posix_uid(u32::MAX), None);
+        assert_eq!(checked_oslogin_group_gid(0), Some(150000));
+        assert_eq!(checked_oslogin_group_gid(49999), Some(199999));
+        assert_eq!(checked_oslogin_group_gid(50000), None);
+        assert_eq!(checked_oslogin_group_gid(u64::MAX), None);
+        assert_eq!(crate::identity::checked_sa_posix_uid(0), Some(200000));
+        assert_eq!(crate::identity::checked_sa_posix_uid(799999), Some(999999));
+        assert_eq!(crate::identity::checked_sa_posix_uid(800000), None);
+        assert_eq!(crate::identity::checked_sa_posix_uid(u64::MAX), None);
     }
 
     #[test]

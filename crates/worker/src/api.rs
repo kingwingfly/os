@@ -104,6 +104,15 @@ fn process_caller(
     let credential = db
         .credential(token, &ns)
         .ok_or_else(|| abi::Error::because(abi::Errno::EPERM, "not this browser's process"))?;
+    select_process(db, credential, instance_id, device_driver)
+}
+
+fn select_process(
+    db: &mut Db,
+    credential: crate::creds::Credential,
+    instance_id: Option<&str>,
+    device_driver: Option<&str>,
+) -> std::result::Result<Option<crate::creds::Credential>, abi::Error> {
     credential.check_instance(instance_id)?;
     crate::system::select(db, credential.generation.as_deref())?;
     if let Some(driver) = device_driver {
@@ -114,8 +123,12 @@ fn process_caller(
     Ok(Some(credential))
 }
 pub fn denied(message: &str, who: &Identity) -> Reply {
+    access_error(message, is_guest_id(who.id))
+}
+
+fn access_error(message: &str, guest: bool) -> Reply {
     let status = if commands::is_permission_error(message) {
-        if is_guest_id(who.id) { 401 } else { 403 }
+        if guest { 401 } else { 403 }
     } else if message.contains("does not exist") {
         404
     } else if message.contains("already exists")
@@ -155,6 +168,151 @@ macro_rules! real {
     ($db:expr, $who:expr, $path:expr, $follow:expr) => {
         acl!($db.physical($who, $path, $follow), $who)
     };
+}
+
+fn in_srv(path: &str) -> bool {
+    path == "/srv" || path.starts_with("/srv/")
+}
+
+fn read_path(
+    db: &mut Db,
+    path: &str,
+    token: Option<&str>,
+    instance: Option<&str>,
+    key: Option<&str>,
+    guest: Option<&str>,
+    release: Option<&str>,
+) -> Reply {
+    let public = in_srv(path);
+    let device = token.and_then(|_| crate::creds::Credential::remote_device_driver(path));
+    let (row, who) = if public || device.is_some() {
+        let resolved = if let Some(raw) = token
+            && key.is_none()
+            && guest.is_none()
+            && let Some(c) = crate::creds::resolve_service_cred(db, raw, false, "")
+        {
+            select_process(db, c, instance, device)
+        } else {
+            process_caller(db, token, instance, key, guest, release, device)
+        };
+        let row = match resolved {
+            Ok(c) => c,
+            Err(e) => return errno_reply(&e),
+        };
+        if row.as_ref().is_some_and(|c| c.job().is_some()) {
+            return errno_reply(&abi::Errno::EPERM.into());
+        }
+        let who = row
+            .as_ref()
+            .map_or_else(|| auth::identity_of(db, key, guest), |c| c.identity());
+        (row, who)
+    } else {
+        let grant = match crate::tenancy::authorize_sysroot(
+            db,
+            abi::sysroot::DEFAULT_SYSROOT_ID,
+            token,
+            instance,
+            key,
+            guest,
+        ) {
+            Ok(g) => g,
+            Err(e) => return errno_reply(&e.into()),
+        };
+        let selected = grant
+            .credential
+            .as_ref()
+            .map_or(release, |c| c.generation.as_deref());
+        if let Err(e) = crate::system::select(db, selected) {
+            return errno_reply(&e);
+        }
+        let who = Identity {
+            id: grant.uid,
+            group: grant.gid,
+            groups: grant.groups.into_iter().collect(),
+        };
+        (grant.credential, who)
+    };
+    // /proc's files are written as they are read; /proc/self/fd/N names what the
+    // descriptor has open.
+    let sid = crate::creds::sid_of(db, key, guest, row.as_ref());
+    let path = match crate::procfs::follow(db, sid.as_deref(), path, true) {
+        Ok(path) => path,
+        Err(error) => return errno_reply(&error),
+    };
+    if crate::procfs::is(&path) {
+        if let Some(cred) = &row
+            && let Err(error) = cred.cloud()
+        {
+            return errno_reply(&error).keep();
+        }
+        return match crate::procfs::read(db, sid.as_deref(), &who, &path) {
+            Ok(text) => Reply::ok(json!({ "generated": text })),
+            Err(error) => errno_reply(&error),
+        };
+    }
+    let guest_access = (public || device.is_some()) && is_guest_id(who.id);
+    let real = match db.physical(&who, &path, true) {
+        Ok(real) => real,
+        Err(message) => return access_error(&message, guest_access),
+    };
+    if public && !in_srv(&real) {
+        return errno_reply(&abi::Errno::EACCES.into());
+    }
+    if device.is_some() && crate::creds::Credential::remote_device_driver(&real) != device {
+        return errno_reply(&abi::Errno::EACCES.into());
+    }
+    if let Some(cred) = &row {
+        if let Some(driver) = crate::creds::Credential::remote_device_driver(&real) {
+            if let Err(error) = cred.check_device(driver) {
+                return errno_reply(&error).keep();
+            }
+        } else if let Err(error) = cred.cloud() {
+            return errno_reply(&error).keep();
+        }
+    }
+    let node = match db.access(&who, &real, READ) {
+        Ok(node) => node,
+        Err(message) => return access_error(&message, guest_access),
+    };
+    if (public && (node.is_device() || node.link.is_some()))
+        || (device.is_some() && !node.is_device())
+    {
+        return errno_reply(&abi::Errno::EACCES.into());
+    }
+    // /etc/passwd and /etc/group are the kernel's to write as they are read; a device's
+    // content is its driver's state.
+    if let Some(text) = crate::sys::generated(db, &real) {
+        return Reply::ok(json!({ "generated": text }));
+    }
+    if node.is_device() {
+        if let Some(device) = crate::dev::bytes(db, &real) {
+            return Reply::ok(json!({ "byte_device": device.name() }));
+        }
+        return match crate::dev::read(db, &who, sid.as_deref(), &real) {
+            Some(state) => Reply::ok(json!({ "device": state })),
+            None => Reply::error("No such device or address", 404),
+        };
+    }
+    let Some(id) = node.file else {
+        return Reply::error("This is a directory", 400);
+    };
+    // /usr's binaries are the build's, in the Worker's assets.
+    if let Some(asset) = crate::system::asset(&id) {
+        return Reply::ok(json!({ "asset": asset, "size": node.size }));
+    }
+    let Some(file) = db.file(&id) else {
+        return Reply::error("File content does not exist", 404);
+    };
+    let chunks: Vec<_> = db
+        .chunks(&id)
+        .into_iter()
+        .map(|c| json!([c.idx, c.key]))
+        .collect();
+    Reply::ok(json!({
+        "file": id, "size": file.size, "chunk_size": file.chunk_size,
+        "state": file.state, "etag": file.etag(), "mime": mime(&real), "chunks": chunks,
+        "readable": db.readable(&file), "extents": db.extents(&id),
+    }))
 }
 
 pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply> {
@@ -398,91 +556,15 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
             let proc_token = req.headers().get("X-Process-Token")?;
             let instance_id = req.headers().get("X-OS-Instance")?;
             run(state, move |db| {
-                // A process's byte request carries its token: it reads as its snapshot, never
-                // as the page signed in later.
-                let dev_driver = crate::creds::Credential::remote_device_driver(&path);
-                let row = match process_caller(
+                read_path(
                     db,
+                    &path,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
                     release.as_deref(),
-                    dev_driver,
-                ) {
-                    Ok(row) => row,
-                    Err(error) => return errno_reply(&error).keep(),
-                };
-                if row.as_ref().and_then(|c| c.job()).is_some() {
-                    return errno_reply(&abi::Errno::EPERM.into());
-                }
-                let who = row.as_ref().map_or_else(
-                    || auth::identity_of(db, key.as_deref(), guest.as_deref()),
-                    |row| row.identity(),
-                );
-                // /proc's files are written as they are read; /proc/self/fd/N names what the
-                // descriptor has open.
-                let sid = crate::creds::sid_of(db, key.as_deref(), guest.as_deref(), row.as_ref());
-                let path = match crate::procfs::follow(db, sid.as_deref(), &path, true) {
-                    Ok(path) => path,
-                    Err(error) => return errno_reply(&error),
-                };
-                if crate::procfs::is(&path) {
-                    if let Some(cred) = &row
-                        && let Err(error) = cred.cloud()
-                    {
-                        return errno_reply(&error).keep();
-                    }
-                    return match crate::procfs::read(db, sid.as_deref(), &who, &path) {
-                        Ok(text) => Reply::ok(json!({ "generated": text })),
-                        Err(error) => errno_reply(&error),
-                    };
-                }
-                let real = real!(db, &who, &path, true);
-                if let Some(cred) = &row {
-                    if let Some(driver) = crate::creds::Credential::remote_device_driver(&real) {
-                        if let Err(error) = cred.check_device(driver) {
-                            return errno_reply(&error).keep();
-                        }
-                    } else if let Err(error) = cred.cloud() {
-                        return errno_reply(&error).keep();
-                    }
-                }
-                let node = acl!(db.access(&who, &real, READ), &who);
-                // /etc/passwd and /etc/group are the kernel's to write as they are read; a device's
-                // content is its driver's state.
-                if let Some(text) = crate::sys::generated(db, &real) {
-                    return Reply::ok(json!({ "generated": text }));
-                }
-                if node.is_device() {
-                    if let Some(device) = crate::dev::bytes(db, &real) {
-                        return Reply::ok(json!({ "byte_device": device.name() }));
-                    }
-                    return match crate::dev::read(db, &who, sid.as_deref(), &real) {
-                        Some(state) => Reply::ok(json!({ "device": state })),
-                        None => Reply::error("No such device or address", 404),
-                    };
-                }
-                let Some(id) = node.file else {
-                    return Reply::error("This is a directory", 400);
-                };
-                // /usr's binaries are the build's, in the Worker's assets.
-                if let Some(asset) = crate::system::asset(&id) {
-                    return Reply::ok(json!({ "asset": asset, "size": node.size }));
-                }
-                let Some(file) = db.file(&id) else {
-                    return Reply::error("File content does not exist", 404);
-                };
-                let chunks: Vec<_> = db
-                    .chunks(&id)
-                    .into_iter()
-                    .map(|c| json!([c.idx, c.key]))
-                    .collect();
-                Reply::ok(json!({
-                    "file": id, "size": file.size, "chunk_size": file.chunk_size,
-                    "state": file.state, "etag": file.etag(), "mime": mime(&real), "chunks": chunks,
-                    "readable": db.readable(&file), "extents": db.extents(&id),
-                }))
+                )
             })
         }
         // A read token (fds.rs by_token): what the Worker reads it by, the kernel asked again.
@@ -1076,4 +1158,133 @@ pub async fn register(
             .status(201)
             .cookie(auth::cookie(https, &token, auth::TTL))
     })
+}
+
+#[cfg(all(test, unix))]
+mod path_read_tests {
+    use super::*;
+    use crate::{db::text, test_sql};
+    use abi::sysroot::{DEFAULT_ORG_ID, DEFAULT_SYSROOT_ID};
+
+    #[test]
+    fn private_download_applies_default_mount_iam_sso_pins_and_posix_access() {
+        let mut db = Db::test_authority();
+        test_sql::user(&mut db, 0, "root");
+        let mut scope = abi::auth_v2::RemoteScope::full();
+        test_sql::browser(&mut db, 0, &scope);
+        db.set_node("/", &Node::directory(0, 0, 0o755));
+        let file = db.create_file(1, 1, None, 0, "/private", None, auth::now());
+        db.set_node("/private", &Node::file(0, 0, 0o600, file.clone(), 1));
+        let read = |db: &mut Db| {
+            read_path(
+                db,
+                "/private",
+                Some("secret"),
+                Some("inst"),
+                Some("sid"),
+                None,
+                None,
+            )
+            .status
+        };
+        assert_eq!(read(&mut db), 200);
+        crate::tenancy::set_break_glass_disabled(&mut db, true);
+        assert_eq!(read(&mut db), 403);
+        crate::tenancy::set_break_glass_disabled(&mut db, false);
+        scope.org_id = Some(DEFAULT_ORG_ID.into());
+        crate::iam::stamp_epoch(&db, &mut scope).unwrap();
+        test_sql::browser(&mut db, 0, &scope);
+        crate::iam::bump_policy_epoch(&mut db, DEFAULT_ORG_ID);
+        assert_eq!(read(&mut db), 403);
+        crate::iam::stamp_epoch(&db, &mut scope).unwrap();
+        test_sql::browser(&mut db, 0, &scope);
+        let deny = |db: &mut Db, permissions: &[&str]| {
+            let rules =
+                json!([{"denied_principals":["allUsers"],"denied_permissions":permissions}]);
+            db.run(
+                "INSERT OR REPLACE INTO iam_deny_policies VALUES('deny',?,?,'deny',?,0,0)",
+                vec![
+                    text(DEFAULT_ORG_ID),
+                    text(DEFAULT_SYSROOT_ID),
+                    text(&rules.to_string()),
+                ],
+            );
+        };
+        deny(
+            &mut db,
+            &["sysroot.roots.mount_ro", "sysroot.roots.mount_rw"],
+        );
+        assert_eq!(read(&mut db), 403);
+        deny(&mut db, &["sysroot.roots.posix_root"]);
+        assert_eq!(read(&mut db), 403);
+        db.run("DELETE FROM iam_deny_policies", vec![]);
+        scope.sysroot_id = Some("sr:default:default:elsewhere".into());
+        test_sql::browser(&mut db, 0, &scope);
+        assert_eq!(read(&mut db), 403);
+        scope.sysroot_id = None;
+        test_sql::browser(&mut db, 0, &scope);
+        db.run("UPDATE credentials SET cloud_access=0", vec![]);
+        assert_eq!(read(&mut db), 403);
+        test_sql::user(&mut db, 7, "reader");
+        test_sql::browser(&mut db, 7, &scope);
+        db.set_node("/private", &Node::file(100007, 100007, 0o600, file, 1));
+        assert_eq!(read(&mut db), 200);
+        db.run(
+            "INSERT INTO org_security_policies(org_id,sso_only,updated_at) VALUES(?,1,0)",
+            vec![text(DEFAULT_ORG_ID)],
+        );
+        assert_eq!(read(&mut db), 403);
+    }
+
+    #[test]
+    fn delegated_device_reads_use_the_driver_scope() {
+        let mut db = Db::test_authority();
+        test_sql::user(&mut db, 7, "reader");
+        db.set_node("/", &Node::directory(0, 0, 0o755));
+        crate::dev::ensure(&mut db);
+        let mut scope = abi::auth_v2::RemoteScope::full();
+        scope.cloud_fs = false;
+        scope.devices = vec!["archive".into()];
+        test_sql::browser(&mut db, 7, &scope);
+        for cookie in [None, Some("sid")] {
+            let read = |db: &mut Db, path| {
+                read_path(db, path, Some("secret"), Some("inst"), cookie, None, None).status
+            };
+            assert_eq!(read(&mut db, abi::accelerator::ARCHIVE), 200);
+            assert_eq!(read(&mut db, abi::accelerator::MEDIA), 403);
+            assert_eq!(read(&mut db, "/private"), 403);
+        }
+    }
+
+    #[test]
+    fn public_staging_serves_guests_and_signed_in_users_and_confines_links_and_devices() {
+        let mut db = Db::test_authority();
+        test_sql::user(&mut db, 7, "reader");
+        test_sql::browser(&mut db, 7, &abi::auth_v2::RemoteScope::full());
+        for path in ["/", "/srv"] {
+            db.set_node(path, &Node::directory(0, 0, 0o755));
+        }
+        let file = db.create_file(1, 1, None, 0, "/srv/slides", None, auth::now());
+        for path in ["/srv/slides", "/private"] {
+            db.set_node(path, &Node::file(0, 0, 0o644, file.clone(), 1));
+        }
+        db.set_node("/srv/out", &Node::symlink(0, 0, "/private"));
+        db.set_node("/srv/device", &Node::device(0, 0, 0o644, "archive"));
+        db.run(
+            "INSERT INTO org_security_policies(org_id,sso_only,updated_at) VALUES(?,1,0)",
+            vec![text(DEFAULT_ORG_ID)],
+        );
+        for cookie in [None, Some("sid")] {
+            assert_eq!(
+                read_path(&mut db, "/srv/slides", None, None, cookie, None, None).status,
+                200
+            );
+            for denied in ["/srv/out", "/srv/device", "/private"] {
+                assert_eq!(
+                    read_path(&mut db, denied, None, None, cookie, None, None).status,
+                    403
+                );
+            }
+        }
+    }
 }

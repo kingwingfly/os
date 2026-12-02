@@ -202,9 +202,12 @@ fn resolve_caller(db: &Db, creds: &ReqCreds) -> Option<Caller> {
             creds.key.as_deref(),
             creds.guest_key.as_deref(),
         )?;
+        if !cred.ns.starts_with("session.") {
+            return None;
+        }
         return Some(Caller {
             uid: cred.uid,
-            name: cred.sa_principal().unwrap_or_else(|| db.username(cred.uid)),
+            name: db.username(cred.uid),
             guest: false,
             read_only: cred.scope()?.sysroot_ro,
             auth: ChannelAuth::Service {
@@ -294,8 +297,12 @@ fn can_read_with(
     access: &str,
     caller_uid: u32,
     caller_guest: bool,
+    global_principal: bool,
     mut is_writer: impl FnMut(u32) -> bool,
 ) -> bool {
+    if !global_principal {
+        return false;
+    }
     if caller_uid == owner_uid || caller_uid == 0 {
         return true;
     }
@@ -335,6 +342,7 @@ fn can_read(db: &Db, ch: &ChannelRow, caller: &Caller) -> bool {
         &ch.access,
         caller.uid,
         caller.guest,
+        !matches!(&caller.auth, ChannelAuth::Service {ns, ..} if !ns.starts_with("session.")),
         |uid| is_db_writer(db, &ch.name, uid),
     )
 }
@@ -1286,35 +1294,73 @@ mod tests {
 
         // Owner can read & write regardless of channel access mode.
         for access in ["public", "authenticated", "private", "unknown"] {
-            assert!(can_read_with(owner_uid, access, owner_uid, false, is_writer));
+            assert!(can_read_with(
+                owner_uid, access, owner_uid, false, true, is_writer
+            ));
             assert!(can_write_with(owner_uid, owner_uid, is_writer));
         }
 
         // Root (uid 0) can read every channel, even private, without being owner or DB writer,
         // while write permission still requires ownership or explicit writer grant.
         for access in ["public", "authenticated", "private", "unknown"] {
-            assert!(can_read_with(owner_uid, access, 0, false, |_| false));
+            assert!(can_read_with(owner_uid, access, 0, false, true, |_| false));
         }
         assert!(!can_write_with(owner_uid, 0, |_| false));
         assert!(can_write_with(owner_uid, 0, |u| u == 0));
 
         // Persistent DB writer can read & write even on private channels.
         for access in ["public", "authenticated", "private", "unknown"] {
-            assert!(can_read_with(owner_uid, access, writer_uid, false, is_writer));
+            assert!(can_read_with(
+                owner_uid, access, writer_uid, false, true, is_writer
+            ));
         }
         assert!(can_write_with(owner_uid, writer_uid, is_writer));
 
         // Regular authenticated non-writer: read on public & authenticated, denied on private/unknown; never write.
-        assert!(can_read_with(owner_uid, "public", other_uid, false, is_writer));
-        assert!(can_read_with(owner_uid, "authenticated", other_uid, false, is_writer));
-        assert!(!can_read_with(owner_uid, "private", other_uid, false, is_writer));
-        assert!(!can_read_with(owner_uid, "invalid", other_uid, false, is_writer));
+        assert!(can_read_with(
+            owner_uid, "public", other_uid, false, true, is_writer
+        ));
+        assert!(can_read_with(
+            owner_uid,
+            "authenticated",
+            other_uid,
+            false,
+            true,
+            is_writer
+        ));
+        assert!(!can_read_with(
+            owner_uid, "private", other_uid, false, true, is_writer
+        ));
+        assert!(!can_read_with(
+            owner_uid, "invalid", other_uid, false, true, is_writer
+        ));
         assert!(!can_write_with(owner_uid, other_uid, is_writer));
 
         // Guest: read only on public; never allowed as DB writer even if callback returned true.
-        assert!(can_read_with(owner_uid, "public", GUEST, true, |_| true));
-        assert!(!can_read_with(owner_uid, "authenticated", GUEST, true, |_| true));
-        assert!(!can_read_with(owner_uid, "private", GUEST, true, |_| true));
+        assert!(can_read_with(
+            owner_uid,
+            "public",
+            GUEST,
+            true,
+            true,
+            |_| true
+        ));
+        assert!(!can_read_with(
+            owner_uid,
+            "authenticated",
+            GUEST,
+            true,
+            true,
+            |_| true
+        ));
+        assert!(!can_read_with(
+            owner_uid,
+            "private",
+            GUEST,
+            true,
+            true,
+            |_| true
+        ));
         assert!(!can_write_with(owner_uid, GUEST, |_| true));
 
         // Live WebSocket message write guard: owner, transient writable peer, or non-guest DB writer.
@@ -1431,6 +1477,41 @@ mod tests {
 mod credential_tests {
     use super::*;
     use abi::auth_v2::RemoteScope;
+
+    #[test]
+    fn global_channels_reject_scoped_service_accounts_and_enrolled_nodes() {
+        let mut db = Db::test_authority();
+        crate::test_sql::user(&mut db, 0, "root");
+        crate::test_sql::enrolled_node(&mut db, 0);
+        db.run("INSERT INTO service_accounts(id,org_id,slug,display_name,posix_uid,created_by,created_at) VALUES('sa-ci','org:default','ci','ci',200001,0,0)",vec![]);
+        let mut scope = RemoteScope::full();
+        scope.org_id = Some("org:default".into());
+        crate::iam::stamp_epoch(&db, &mut scope).unwrap();
+        let placement = json!({"kind":"service_account","instance_id":"inst","sa_id":"sa-ci","sa_principal":"serviceAccount:default:ci",
+                              "org_id":"org:default","cgroup":"/services/sa","scope":scope});
+        let now = auth::now();
+        db.run("INSERT INTO credentials(token,ns,pid,uid,gid,groups,umask,started,owner,expires,placement,cloud_access) VALUES(?,'sa.default',0,200001,200001,'[]',18,?,'line',?,?,1)",
+               vec![text(&auth::token_hash("sa-token")),int(now),int(now+60),text(&placement.to_string())]);
+        for token in ["sa-token", "node-token"] {
+            let c = crate::creds::resolve_service_cred(&db, token, false, "").unwrap();
+            assert!(!crate::creds::relay_allowed(&db, &c, Some("inst")));
+            let req = ReqCreds {
+                key: None,
+                guest_key: None,
+                proc_token: Some(token.into()),
+                instance: Some("inst".into()),
+            };
+            assert!(resolve_caller(&db, &req).is_none());
+            assert!(!can_read_with(
+                c.uid,
+                "authenticated",
+                c.uid,
+                false,
+                false,
+                |_| true
+            ));
+        }
+    }
 
     #[test]
     fn explicit_tokens_never_fall_back_and_connected_credentials_expire() {

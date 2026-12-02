@@ -255,7 +255,7 @@ pub async fn list_prefix_kvs<C: ClusterStore>(
     limit: Option<u32>,
     now_secs: u64,
 ) -> CsiResult<Vec<KeyValue>> {
-    crate::range::scan_prefix(store, grant, &prefix, limit.unwrap_or(256), now_secs)
+    os_cluster_state::range::scan_prefix(store, grant, &prefix, limit.unwrap_or(256), now_secs)
         .await
         .map(|(_, rows)| rows)
         .map_err(map_cluster_err)

@@ -51,6 +51,7 @@ pub const HDR_INTERNAL_RO: &str = "X-OS-Internal-Ro";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AuthorizedSysroot {
     pub sysroot_id: String,
+    pub generation: String,
     pub do_name: String,
     #[serde(default = "default_read_only")]
     pub read_only: bool,
@@ -82,6 +83,9 @@ pub struct TenantGrant {
     pub tenant: String,
     pub force_ro: bool,
     pub admin: bool,
+    pub volume_read: bool,
+    pub volume_write: bool,
+    pub volume_generation: Option<String>,
 }
 
 /// Create tenancy tables idempotently (preserving `SCHEMA_VERSION = "11"`).
@@ -89,11 +93,11 @@ pub(crate) const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS orgs(id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL, created_at INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS namespaces(id TEXT PRIMARY KEY, org_id TEXT NOT NULL, slug TEXT NOT NULL, display_name TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE(org_id, slug))",
     "CREATE INDEX IF NOT EXISTS namespaces_org ON namespaces(org_id)",
-    "CREATE TABLE IF NOT EXISTS sysroots(id TEXT PRIMARY KEY, org_id TEXT NOT NULL, namespace_id TEXT NOT NULL, slug TEXT NOT NULL, display_name TEXT NOT NULL, backing TEXT NOT NULL, tenant TEXT, volume_id TEXT, image_ref TEXT, do_name TEXT, labels_json TEXT NOT NULL DEFAULT '{}', created_by INTEGER NOT NULL, created_at INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'ready', fork_op TEXT UNIQUE, source_id TEXT, source_revision TEXT, UNIQUE(namespace_id, slug), UNIQUE(tenant, volume_id))",
+    "CREATE TABLE IF NOT EXISTS sysroots(id TEXT PRIMARY KEY, org_id TEXT NOT NULL, namespace_id TEXT NOT NULL, slug TEXT NOT NULL, display_name TEXT NOT NULL, backing TEXT NOT NULL, tenant TEXT, volume_id TEXT, image_ref TEXT, do_name TEXT, labels_json TEXT NOT NULL DEFAULT '{}', created_by INTEGER NOT NULL, created_at INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'ready', fork_op TEXT UNIQUE, source_id TEXT, source_revision TEXT, generation TEXT NOT NULL DEFAULT (lower(hex(randomblob(16)))), delete_actor TEXT, source_generation TEXT, UNIQUE(namespace_id, slug), UNIQUE(tenant, volume_id))",
     "CREATE INDEX IF NOT EXISTS sysroots_org ON sysroots(org_id, namespace_id)",
     "CREATE TABLE IF NOT EXISTS org_members(org_id TEXT NOT NULL, uid INTEGER NOT NULL, role TEXT NOT NULL, joined_at INTEGER NOT NULL, PRIMARY KEY(org_id, uid))",
     "CREATE INDEX IF NOT EXISTS org_members_uid ON org_members(uid)",
-    "CREATE TABLE IF NOT EXISTS org_groups(gid_seq INTEGER PRIMARY KEY AUTOINCREMENT CHECK(gid_seq <= 4000000000), id TEXT NOT NULL UNIQUE, org_id TEXT NOT NULL, slug TEXT NOT NULL, display_name TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE(org_id, slug))",
+    "CREATE TABLE IF NOT EXISTS org_groups(gid_seq INTEGER PRIMARY KEY AUTOINCREMENT CHECK(gid_seq >= 0 AND gid_seq < 50000), id TEXT NOT NULL UNIQUE, org_id TEXT NOT NULL, slug TEXT NOT NULL, display_name TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE(org_id, slug))",
     "CREATE TABLE IF NOT EXISTS org_group_members(group_id TEXT NOT NULL, uid INTEGER NOT NULL, source_kind TEXT NOT NULL DEFAULT 'manual', provider_id TEXT NOT NULL DEFAULT '', PRIMARY KEY(group_id, uid, source_kind, provider_id))",
     "CREATE TABLE IF NOT EXISTS cloud_config(k TEXT PRIMARY KEY, v TEXT NOT NULL)",
 ];
@@ -102,6 +106,32 @@ pub fn schema(sql: &SqlStorage) -> Result<()> {
     for &stmt in SCHEMA {
         sql.exec(stmt, None)?;
     }
+    // Existing version-11 catalogs acquire an identity before accepting requests.
+    #[derive(Deserialize)]
+    struct Column {
+        name: String,
+    }
+    let cols: Vec<Column> = sql.exec("PRAGMA table_info(sysroots)", None)?.to_array()?;
+    for (column, ddl) in [
+        (
+            "generation",
+            "ALTER TABLE sysroots ADD COLUMN generation TEXT",
+        ),
+        (
+            "delete_actor",
+            "ALTER TABLE sysroots ADD COLUMN delete_actor TEXT",
+        ),
+        (
+            "source_generation",
+            "ALTER TABLE sysroots ADD COLUMN source_generation TEXT",
+        ),
+    ] {
+        if !cols.iter().any(|c| c.name == column) {
+            sql.exec(ddl, None)?;
+        }
+    }
+    sql.exec("UPDATE sysroots SET generation='legacy-' || lower(hex(randomblob(16))) WHERE generation IS NULL", None)?;
+    sql.exec("UPDATE sysroots AS t SET source_generation=(SELECT generation FROM sysroots WHERE id=t.source_id) WHERE t.state='creating' AND t.source_generation IS NULL", None)?;
     Ok(())
 }
 
@@ -128,7 +158,7 @@ pub fn ensure_bootstrap(db: &mut Db) {
         ],
     );
     db.run(
-        "INSERT OR IGNORE INTO sysroots(id, org_id, namespace_id, slug, display_name, backing, tenant, volume_id, image_ref, do_name, labels_json, created_by, created_at) VALUES(?, ?, ?, ?, ?, 'cloudfs', NULL, NULL, NULL, 'filesystem', '{}', 0, ?)",
+        "INSERT OR IGNORE INTO sysroots(id, org_id, namespace_id, slug, display_name, backing, tenant, volume_id, image_ref, do_name, labels_json, created_by, created_at, generation) VALUES(?, ?, ?, ?, ?, 'cloudfs', NULL, NULL, NULL, 'filesystem', '{}', 0, ?, lower(hex(randomblob(16))))",
         vec![
             text(DEFAULT_SYSROOT_ID),
             text(DEFAULT_ORG_ID),
@@ -290,6 +320,9 @@ pub fn authorize_tenant(
     let hierarchy_pinned = scope.namespace_id.is_some() || scope.sysroot_id.is_some();
     let mut admin = !is_node && cred_uid == 0;
     let mut force_ro = scope.sysroot_ro;
+    let mut volume_read = volume.is_some();
+    let mut volume_write = volume_read && !scope.volumes_ro && !scope.sysroot_ro;
+    let mut volume_generation = None;
     if let Some(slug) = tenant.strip_prefix("org-") {
         let org = get_org_by_slug(db, slug)?;
         if !crate::identity::org_login_allowed(
@@ -298,6 +331,7 @@ pub fn authorize_tenant(
             slug,
             cred_uid,
             sa_principal,
+            is_node,
             session_key,
         ) {
             return None;
@@ -328,7 +362,7 @@ pub fn authorize_tenant(
             TenantService::Network => "org",
         };
         let check = |permission| {
-            crate::iam::check_permission_actor(
+            crate::iam::check_tenant_permission(
                 db,
                 &org.id,
                 slug,
@@ -344,17 +378,23 @@ pub fn authorize_tenant(
             TenantService::Volume { .. } => {
                 let (read, write) = if sr.is_some() {
                     (
-                        check("sysroot.roots.mount_ro").allowed,
+                        check("sysroot.roots.mount_ro").allowed
+                            && check("volume.read").effect != IamEffect::Deny,
                         check("sysroot.roots.mount_rw").allowed
                             && check("volume.write").effect != IamEffect::Deny,
                     )
                 } else {
                     (check("volume.read").allowed, check("volume.write").allowed)
                 };
-                if !read && !write {
+                volume_read &= read;
+                volume_write &= write;
+                if let Some(sr) = &sr {
+                    volume_generation = Some(sysroot_generation(db, &sr.id)?);
+                }
+                if !volume_read && !volume_write {
                     return None;
                 }
-                force_ro |= !write;
+                force_ro |= !volume_write;
                 admin = !is_node && check("volume.admin").allowed;
             }
             TenantService::Cluster => {
@@ -408,6 +448,9 @@ pub fn authorize_tenant(
         tenant,
         admin,
         force_ro,
+        volume_read,
+        volume_write,
+        volume_generation,
     })
 }
 
@@ -539,6 +582,19 @@ pub(crate) fn get_namespace(db: &Db, org_id: &str, ns_slug: &str) -> Option<Name
 }
 
 pub fn get_sysroot_by_id(db: &Db, sysroot_id: &str) -> Option<SysrootRecord> {
+    lookup_sysroot(db, sysroot_id, false)
+}
+
+fn sysroot_generation(db: &Db, id: &str) -> Option<String> {
+    db.rows::<ConfigVal>(
+        "SELECT generation v FROM sysroots WHERE id=?",
+        vec![text(id)],
+    )
+    .pop()
+    .map(|r| r.v)
+}
+
+fn lookup_sysroot(db: &Db, sysroot_id: &str, include_pending: bool) -> Option<SysrootRecord> {
     db.rows::<SysrootRow>(
         "SELECT s.id, s.org_id, o.slug AS org_slug, s.namespace_id, n.slug AS namespace_slug, \
          s.slug, s.display_name, s.backing, s.tenant, s.volume_id, s.image_ref, s.do_name, \
@@ -546,8 +602,8 @@ pub fn get_sysroot_by_id(db: &Db, sysroot_id: &str) -> Option<SysrootRecord> {
          FROM sysroots s \
          JOIN orgs o ON o.id = s.org_id \
          JOIN namespaces n ON n.id = s.namespace_id \
-         WHERE s.state='ready' AND s.id = ?",
-        vec![text(sysroot_id)],
+         WHERE s.id = ? AND (s.state='ready' OR ?)",
+        vec![text(sysroot_id), int(u8::from(include_pending))],
     )
     .pop()
     .and_then(SysrootRow::into_record)
@@ -570,7 +626,7 @@ pub(crate) fn get_sysroot_by_volume(
     );
     match rows.as_slice() {
         [] => Ok(None),
-        [one] if one.state == "creating" => Err(Errno::EBUSY),
+        [one] if matches!(one.state.as_str(), "creating" | "deleting") => Err(Errno::EBUSY),
         [one] => get_sysroot_by_id(db, &one.id)
             .filter(|sr| sr.org_id == org_id)
             .map(Some)
@@ -602,8 +658,7 @@ fn check_fork_target(
             target,
             Some("sysroot"),
             Some(backing),
-            caller.uid,
-            caller.sa_principal.as_deref(),
+            &caller,
             "sysroot.roots.create",
         )
         .allowed
@@ -718,8 +773,7 @@ fn list_user_namespaces(db: &Db, caller: &ApiCaller) -> Vec<NamespaceRecord> {
                 &ns.id,
                 Some("namespace"),
                 None,
-                caller.uid,
-                caller.sa_principal.as_deref(),
+                caller,
                 "namespace.list",
             )
             .allowed
@@ -766,8 +820,7 @@ fn list_user_sysroots(db: &Db, caller: &ApiCaller) -> Vec<SysrootRecord> {
                     &sr.id,
                     Some("sysroot"),
                     Some(sr.backing.as_str()),
-                    caller.uid,
-                    caller.sa_principal.as_deref(),
+                    &caller,
                     "sysroot.roots.list",
                 )
                 .allowed
@@ -821,6 +874,24 @@ pub(crate) struct ApiCaller {
 }
 
 impl ApiCaller {
+    pub(crate) fn machine_credential(&self) -> bool {
+        self.cred
+            .as_ref()
+            .is_some_and(|c| c.is_node() || c.is_bootstrap())
+    }
+
+    fn can_manage_break_glass(&self, db: &Db) -> bool {
+        self.sa_principal.is_none()
+            && !self.machine_credential()
+            && self.allows_org(db, DEFAULT_ORG_ID)
+            && self
+                .scope
+                .as_ref()
+                .is_none_or(|s| scope_matches_resource(s, DEFAULT_ORG_ID, None, None, None))
+            && !self.forced_ro()
+            && member_role(db, DEFAULT_ORG_ID, self.uid).is_some_and(OrgRole::can_manage_org)
+    }
+
     pub(crate) fn pinned_org(&self) -> Option<&str> {
         self.scope.as_ref().and_then(|s| s.org_id.as_deref())
     }
@@ -870,9 +941,23 @@ pub(crate) fn resolve_api_caller(
         let has_cookie = key.is_some() || guest.is_some();
         let cookie_ns = Db::namespace(key, guest);
         let Some(cred) = creds::resolve_service_cred(db, tok, has_cookie, &cookie_ns) else {
+            if !db
+                .rows::<serde_json::Value>(
+                    "SELECT 1 FROM credentials WHERE (ns='bootstrap' OR ns GLOB 'node.*') AND token=? AND expires>?",
+                    vec![text(&auth::token_hash(tok)), int(auth::now())],
+                )
+                .is_empty()
+            {
+                return Err(Reply::error(
+                    "Machine credentials cannot access the cloud control plane",
+                    403,
+                ));
+            }
             return Err(Reply::error("Invalid or expired service credential", 401));
         };
-        if cred.job().is_some()
+        if cred.is_node()
+            || cred.is_bootstrap()
+            || cred.job().is_some()
             || cred.instance_id().is_none()
             || is_guest_id(cred.uid)
             || cred.check_instance(instance_id).is_err()
@@ -1009,8 +1094,7 @@ pub(crate) fn authorize_sysroot(
             &sr.id,
             Some("sysroot"),
             Some(sr.backing.as_str()),
-            caller.uid,
-            caller.sa_principal.as_deref(),
+            &caller,
             perm,
         )
         .allowed
@@ -1054,6 +1138,7 @@ pub(crate) fn authorize_sysroot(
         Db::namespace(key, guest)
     };
     Ok(AuthorizedSysroot {
+        generation: sysroot_generation(db, &sr.id).ok_or(Errno::ESTALE)?,
         sysroot_id: sr.id,
         do_name,
         read_only,
@@ -1097,6 +1182,142 @@ async fn storage_fork(
             .unwrap_or(Errno::EIO));
     }
     serde_json::from_str(&resp.text().await.map_err(|_| Errno::EIO)?).map_err(|_| Errno::EIO)
+}
+
+pub(crate) fn valid_generation(value: &str) -> bool {
+    let token = value.strip_prefix("legacy-").unwrap_or(value);
+    token.len() == 32
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct CatalogDelete {
+    pub id: String,
+    pub generation: String,
+    pub tenant: Option<String>,
+    pub volume_id: Option<String>,
+    pub do_name: Option<String>,
+}
+
+fn clear_sysroot_policy(db: &mut Db, id: &str) {
+    for table in ["iam_bindings", "iam_deny_policies", "tag_bindings"] {
+        db.run(
+            &format!("DELETE FROM {table} WHERE resource_id=?"),
+            vec![text(id)],
+        );
+    }
+    db.run(
+        "DELETE FROM sysroot_posix_config WHERE sysroot_id=?",
+        vec![text(id)],
+    );
+}
+
+fn begin_sysroot_delete(
+    db: &mut Db,
+    sr: &SysrootRecord,
+    actor: &str,
+) -> std::result::Result<CatalogDelete, Reply> {
+    if sr.id == DEFAULT_SYSROOT_ID {
+        return Err(Reply::error("Cannot delete the default sysroot", 409));
+    }
+    let generation =
+        sysroot_generation(db, &sr.id).ok_or_else(|| Reply::error("Sysroot not found", 404))?;
+    let started = db.rows::<ConfigVal>("UPDATE sysroots SET state='deleting',delete_actor=? WHERE id=? AND state!='deleting' RETURNING generation AS v",
+        vec![text(actor), text(&sr.id)]);
+    if !started.is_empty() {
+        clear_sysroot_policy(db, &sr.id);
+        crate::iam::bump_policy_epoch(db, &sr.org_id);
+    }
+    Ok(CatalogDelete {
+        id: sr.id.clone(),
+        generation,
+        tenant: sr.tenant.clone(),
+        volume_id: sr.volume_id.clone(),
+        do_name: sr.do_name.clone(),
+    })
+}
+
+fn finish_sysroot_delete(db: &mut Db, plan: &CatalogDelete) {
+    db.run(
+        "DELETE FROM sysroots WHERE id=? AND generation=? AND state='deleting'",
+        vec![text(&plan.id), text(&plan.generation)],
+    );
+}
+
+async fn purge_sysroot(env: &Env, plan: &CatalogDelete) -> Result<Response> {
+    let headers = Headers::new();
+    let (binding, name, url) = if let Some(name) = &plan.do_name {
+        headers.set(HDR_INTERNAL_SYSROOT, &plan.id)?;
+        (
+            "AUTHORITY",
+            name.clone(),
+            "https://authority/internal/sysroot-purge",
+        )
+    } else {
+        let tenant = plan
+            .tenant
+            .as_ref()
+            .ok_or_else(|| Error::RustError("Missing backing tenant".into()))?;
+        (
+            "STORAGE",
+            format!("tenant:{tenant}"),
+            "https://storage/internal/catalog-delete",
+        )
+    };
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post)
+        .with_headers(headers)
+        .with_body(Some(serde_json::to_string(plan)?.into()));
+    env.durable_object(binding)?
+        .get_by_name(&name)?
+        .fetch_with_request(Request::new_with_init(url, &init)?)
+        .await
+}
+
+async fn purge_and_finish(env: &Env, state: &State, plan: CatalogDelete) -> Result<Reply> {
+    match purge_sysroot(env, &plan).await {
+        Ok(response) if response.status_code() == 200 => api::run(state, move |db| {
+            finish_sysroot_delete(db, &plan);
+            Reply::ok(json!({"deleted":plan.id}))
+        }),
+        _ => Ok(Reply::error("Backing store purge is pending", 503)),
+    }
+}
+
+async fn fork_error(
+    env: &Env,
+    state: &State,
+    op: String,
+    actor: String,
+    error: Errno,
+) -> Result<Reply> {
+    if matches!(error, Errno::ESTALE | Errno::EEXIST) {
+        let cleanup = crate::db::transact(state, move |db| {
+            let reserved = db
+                .rows::<ConfigVal>(
+                    "SELECT id AS v FROM sysroots WHERE fork_op=? AND state='creating'",
+                    vec![text(&op)],
+                )
+                .pop();
+            let cleanup = reserved
+                .and_then(|row| lookup_sysroot(db, &row.v, true))
+                .map(|sr| begin_sysroot_delete(db, &sr, &actor));
+            let commit = matches!(cleanup, Some(Ok(_)));
+            (cleanup, commit)
+        })?;
+        if let Some(plan) = cleanup {
+            let reply = match plan {
+                Ok(plan) => purge_and_finish(env, state, plan).await?,
+                Err(reply) => reply,
+            };
+            if reply.status != 200 {
+                return Ok(reply);
+            }
+        }
+    }
+    Ok(api::errno_reply(&error.into()))
 }
 
 pub async fn handle(
@@ -1164,12 +1385,7 @@ pub async fn handle(
                     sysroots: Vec::new(),
                 }));
             };
-            let can_manage_bg = c.allows_org(db, DEFAULT_ORG_ID)
-                && c.scope
-                    .as_ref()
-                    .is_none_or(|s| scope_matches_resource(s, DEFAULT_ORG_ID, None, None, None))
-                && !c.forced_ro()
-                && member_role(db, DEFAULT_ORG_ID, c.uid).is_some_and(OrgRole::can_manage_org);
+            let can_manage_bg = c.can_manage_break_glass(db);
             let resp = CloudContextResponse {
                 signed_in: true,
                 uid: c.uid,
@@ -1205,16 +1421,7 @@ pub async fn handle(
                 Ok(None) => return Reply::error("Sign in to Cloud first", 401),
                 Err(r) => return r,
             };
-            if !caller.allows_org(db, DEFAULT_ORG_ID)
-                || caller
-                    .scope
-                    .as_ref()
-                    .is_some_and(|s| !scope_matches_resource(s, DEFAULT_ORG_ID, None, None, None))
-                || caller.forced_ro()
-            {
-                return Reply::error("Credential scope cannot manage break-glass settings", 403);
-            }
-            if !member_role(db, DEFAULT_ORG_ID, caller.uid).is_some_and(OrgRole::can_manage_org) {
+            if !caller.can_manage_break_glass(db) {
                 return Reply::error("Only an Owner or Admin of org:default may change break-glass policy", 403);
             }
             if body.disabled && !has_non_root_org_admin(db, DEFAULT_ORG_ID) {
@@ -1678,6 +1885,15 @@ pub async fn handle(
                 {
                     return Reply::error("Group already exists", 409);
                 }
+                if !db
+                    .rows::<serde_json::Value>(
+                        "SELECT 1 FROM sqlite_sequence WHERE name='org_groups' AND seq >= 49999",
+                        vec![],
+                    )
+                    .is_empty()
+                {
+                    return Reply::error("Organization group GID range exhausted", 409);
+                }
                 let now = auth::now();
                 db.run(
                     "INSERT INTO org_groups(id, org_id, slug, display_name, created_at) VALUES(?, ?, ?, ?, ?)",
@@ -2107,6 +2323,11 @@ pub async fn handle(
                         403,
                     );
                 }
+                if sysroot_generation(db, &sr_id).is_some() {
+                    return Reply::error("Sysroot already exists in this namespace", 409);
+                }
+                // Pre-upgrade deletes could leave resource policies behind for an unused slug.
+                clear_sysroot_policy(db, &sr_id);
                 let create_eval = crate::iam::check_permission_actor(
                     db,
                     &org.id,
@@ -2114,15 +2335,11 @@ pub async fn handle(
                     &sr_id,
                     Some("sysroot"),
                     Some(body.backing.as_str()),
-                    caller.uid,
-                    caller.sa_principal.as_deref(),
+                    &caller,
                     "sysroot.roots.create",
                 );
                 if !create_eval.allowed {
                     return Reply::error(&format!("Permission denied: {}", create_eval.reason), 403);
-                }
-                if get_sysroot_by_slug(db, &ns.id, &body.slug).is_some() {
-                    return Reply::error("Sysroot already exists in this namespace", 409);
                 }
                 let now = auth::now();
                 let (tenant, volume_id, do_name) = match body.backing {
@@ -2135,8 +2352,8 @@ pub async fn handle(
                 };
                 let labels_json = serde_json::to_string(&body.labels).unwrap_or_else(|_| "{}".into());
                 db.run(
-                    "INSERT INTO sysroots(id, org_id, namespace_id, slug, display_name, backing, tenant, volume_id, image_ref, do_name, labels_json, created_by, created_at) \
-                     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO sysroots(id, org_id, namespace_id, slug, display_name, backing, tenant, volume_id, image_ref, do_name, labels_json, created_by, created_at, generation) \
+                     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, lower(hex(randomblob(16))))",
                     vec![
                         text(&sr_id),
                         text(&org.id),
@@ -2232,8 +2449,7 @@ pub async fn handle(
                     &sr.id,
                     Some("sysroot"),
                     Some(sr.backing.as_str()),
-                    caller.uid,
-                    caller.sa_principal.as_deref(),
+                    &caller,
                     "sysroot.roots.mount_rw",
                 );
                 if !eval.allowed {
@@ -2263,7 +2479,7 @@ pub async fn handle(
         (Method::Delete, ["namespaces", ns_slug, "sysroots", sr_slug]) => {
             let ns_slug = (*ns_slug).to_string();
             let sr_slug = (*sr_slug).to_string();
-            api::run(state, move |db| {
+            let prepared = api::run(state, move |db| {
                 let caller = match resolve_api_caller(
                     db,
                     proc_token.as_deref(),
@@ -2287,7 +2503,8 @@ pub async fn handle(
                 if caller.pinned_ns().is_some_and(|p| p != ns.id) {
                     return Reply::error("Permission denied", 403);
                 }
-                let Some(sr) = get_sysroot_by_slug(db, &ns.id, &sr_slug) else {
+                let id = sysroot_id_for(&org.slug, &ns.slug, &sr_slug);
+                let Some(sr) = lookup_sysroot(db, &id, true) else {
                     return Reply::error("Sysroot not found", 404);
                 };
                 if !caller.includes_sysroot(&sr) {
@@ -2296,6 +2513,12 @@ pub async fn handle(
                 if sr.id == DEFAULT_SYSROOT_ID {
                     return Reply::error("Cannot delete the seeded default cloud sysroot", 409);
                 }
+                let actor = format!(
+                    "{}:{}",
+                    caller.sa_principal.as_deref().unwrap_or("user"),
+                    caller.uid
+                );
+                let retry = !db.rows::<ConfigVal>("SELECT generation v FROM sysroots WHERE id=? AND state='deleting' AND delete_actor=?", vec![text(&sr.id),text(&actor)]).is_empty();
                 let del_eval = crate::iam::check_permission_actor(
                     db,
                     &org.id,
@@ -2303,8 +2526,7 @@ pub async fn handle(
                     &sr.id,
                     Some("sysroot"),
                     Some(sr.backing.as_str()),
-                    caller.uid,
-                    caller.sa_principal.as_deref(),
+                    &caller,
                     "sysroot.roots.delete",
                 );
                 let creator_allowed = del_eval.effect != IamEffect::Deny
@@ -2319,14 +2541,22 @@ pub async fn handle(
                         false,
                     )
                     .is_ok();
-                if !del_eval.allowed && !creator_allowed {
+                if !del_eval.allowed
+                    && !creator_allowed
+                    && !(retry && del_eval.effect != IamEffect::Deny)
+                {
                     return Reply::error(&format!("Permission denied: {}", del_eval.reason), 403);
                 }
-                db.run("DELETE FROM sysroots WHERE id = ?", vec![text(&sr.id)]);
-                db.run("DELETE FROM tag_bindings WHERE resource_id = ?", vec![text(&sr.id)]);
-                db.run("DELETE FROM sysroot_posix_config WHERE sysroot_id = ?", vec![text(&sr.id)]);
-                Reply::ok(json!({ "deleted": sr.id }))
-            })
+                match begin_sysroot_delete(db, &sr, &actor) {
+                    Ok(plan) => Reply::ok(json!(plan)),
+                    Err(r) => r,
+                }
+            })?;
+            if prepared.status != 200 {
+                return Ok(prepared);
+            }
+            let plan: CatalogDelete = serde_json::from_value(prepared.body)?;
+            purge_and_finish(env, state, plan).await
         }
 
         // POST /api/cloud/orgs/:org/namespaces/:ns/sysroots/:slug/fork
@@ -2364,6 +2594,9 @@ pub async fn handle(
                 reservation: Reservation,
                 id: String,
                 source: VolumeId,
+                source_generation: String,
+                target_generation: String,
+                actor: String,
                 target: VolumeId,
                 tenant: String,
             }
@@ -2413,8 +2646,7 @@ pub async fn handle(
                         &source.id,
                         Some("sysroot"),
                         Some(source.backing.as_str()),
-                        caller.uid,
-                        caller.sa_principal.as_deref(),
+                        &caller,
                         "sysroot.roots.fork",
                     );
                     if !fork_eval.allowed {
@@ -2439,6 +2671,9 @@ pub async fn handle(
                         return (Err(Reply::error("Permission denied", 403)), false);
                     }
                     let target_sr_id = sysroot_id_for(&org.slug, &target_ns.slug, &target_slug);
+                    if sysroot_generation(db, &target_sr_id).is_none() {
+                        clear_sysroot_policy(db, &target_sr_id);
+                    }
                     if !check_fork_target(
                         db,
                         &caller,
@@ -2480,14 +2715,27 @@ pub async fn handle(
                     } else {
                         &requested_labels
                     };
-                    db.run("INSERT INTO sysroots(id,org_id,namespace_id,slug,display_name,backing,tenant,volume_id,image_ref,labels_json,created_by,created_at,state,source_id,fork_op)
-                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'creating',?,?) ON CONFLICT(id) DO NOTHING",
+                    let Some(source_generation) = sysroot_generation(db, &source.id) else {
+                        return (Err(Reply::error("Missing source generation", 409)), false);
+                    };
+                    db.run("INSERT INTO sysroots(id,org_id,namespace_id,slug,display_name,backing,tenant,volume_id,image_ref,labels_json,created_by,created_at,state,source_id,fork_op,source_generation,generation)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'creating',?,?,?,lower(hex(randomblob(16)))) ON CONFLICT(id) DO NOTHING",
                         vec![text(&target_sr_id),text(&org.id),text(&target_ns.id),text(&target_slug),text(&display),text(source.backing.as_str()),text(&tenant),text(&target),
-                        source.image_ref.as_deref().into(),text(&json!(labels).to_string()),int(caller.uid),int(auth::now()),text(&source.id),text(&auth::random_token())]);
-                    let Some(reservation) = db.rows::<Reservation>("SELECT fork_op,source_revision FROM sysroots WHERE id=? AND source_id=? AND created_by=? AND state='creating'",
-                        vec![text(&target_sr_id),text(&source.id),int(caller.uid)]).pop() else { return (Err(Reply::error("Conflicting fork reservation",409)),false); };
+                        source.image_ref.as_deref().into(),text(&json!(labels).to_string()),int(caller.uid),int(auth::now()),text(&source.id),text(&auth::random_token()),text(&source_generation)]);
+                    let Some(reservation) = db.rows::<Reservation>("SELECT fork_op,source_revision FROM sysroots WHERE id=? AND source_id=? AND created_by=? AND source_generation=? AND state='creating'",
+                        vec![text(&target_sr_id),text(&source.id),int(caller.uid),text(&source_generation)]).pop() else { return (Err(Reply::error("Conflicting fork reservation",409)),false); };
+                    let Some(target_generation) = sysroot_generation(db, &target_sr_id) else {
+                        return (Err(Reply::error("Missing target generation", 409)), false);
+                    };
                     (
                         Ok(ForkPlan {
+                            source_generation,
+                            target_generation,
+                            actor: format!(
+                                "{}:{}",
+                                caller.sa_principal.as_deref().unwrap_or("user"),
+                                caller.uid
+                            ),
                             reservation,
                             id: target_sr_id,
                             source: VolumeId(src.clone()),
@@ -2511,13 +2759,17 @@ pub async fn handle(
                         crate::storage_do::CatalogFork {
                             tenant: plan.tenant.clone(),
                             source: plan.source.clone(),
+                            source_generation: plan.source_generation.clone(),
                             commit: None,
                         },
                     )
                     .await
                     {
                         Ok(head) => head,
-                        Err(e) => return Ok(api::errno_reply(&e.into())),
+                        Err(e) => {
+                            return fork_error(env, state, plan.reservation.fork_op, plan.actor, e)
+                                .await;
+                        }
                     };
                     let op = plan.reservation.fork_op.clone();
                     let observed = serde_json::to_string(&observed)?;
@@ -2537,27 +2789,18 @@ pub async fn handle(
             let command = crate::storage_do::CatalogFork {
                 tenant: plan.tenant,
                 source: plan.source,
+                source_generation: plan.source_generation.clone(),
                 commit: Some(crate::storage_do::ForkReservation {
                     op: op.clone(),
                     target: plan.target,
+                    target_generation: plan.target_generation,
                     source_head: revision.clone(),
                 }),
             };
             match storage_fork(env, command).await {
                 Ok(confirmed) if confirmed == revision => (),
                 Ok(_) => return Ok(Reply::error("Storage fork revision mismatch", 502)),
-                Err(e) => {
-                    if matches!(e, Errno::ESTALE | Errno::EEXIST) {
-                        crate::db::transact(state, move |db| {
-                            db.run(
-                                "DELETE FROM sysroots WHERE fork_op=? AND state='creating'",
-                                vec![text(&op)],
-                            );
-                            ((), true)
-                        })?;
-                    }
-                    return Ok(api::errno_reply(&e.into()));
-                }
+                Err(e) => return fork_error(env, state, op, plan.actor, e).await,
             }
             api::run(state, move |db| {
                 let caller = match resolve_api_caller(
@@ -2598,6 +2841,9 @@ pub async fn handle(
                 ) {
                     return Reply::error("Fork target permission denied", 403);
                 }
+                if sysroot_generation(db, &source).as_ref() != Some(&plan.source_generation) {
+                    return Reply::error("Source generation changed", 409);
+                }
                 let Some(record) = finish_fork(db, &plan.id, &op, &revision_json) else {
                     return Reply::error("Fork reservation lost", 409);
                 };
@@ -2617,6 +2863,165 @@ pub async fn handle(
 mod security_tests {
     use super::*;
     use crate::{iam, test_sql};
+
+    #[test]
+    fn enrolled_owner_cannot_act_as_a_cloud_owner() {
+        let mut db = Db::test_authority();
+        test_sql::user(&mut db, 0, "root");
+        test_sql::enrolled_node(&mut db, 0);
+        let cred = creds::resolve_service_cred(&db, "node-token", false, "").unwrap();
+        assert!(cred.is_node());
+        assert!(
+            matches!(resolve_api_caller(&db,Some("node-token"),Some("inst"),None,None), Err(r) if r.status == 403)
+        );
+        assert!(matches!(
+            authorize_sysroot(
+                &db,
+                DEFAULT_SYSROOT_ID,
+                Some("node-token"),
+                Some("inst"),
+                None,
+                None
+            ),
+            Err(Errno::EACCES)
+        ));
+        let mut caller = ApiCaller {
+            uid: 0,
+            username: "root".into(),
+            sa_principal: None,
+            session_key: None,
+            scope: None,
+            cred: Some(cred),
+        };
+        assert!(!caller.can_manage_break_glass(&db));
+        assert!(
+            iam::require_iam(
+                &db,
+                DEFAULT_ORG_ID,
+                "default",
+                DEFAULT_ORG_ID,
+                &caller,
+                "org.owners.manage",
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            !iam::check_permission_actor(
+                &db,
+                DEFAULT_ORG_ID,
+                "default",
+                DEFAULT_ORG_ID,
+                None,
+                None,
+                &caller,
+                "org.owners.manage"
+            )
+            .allowed
+        );
+        caller.cred = None;
+        assert!(caller.can_manage_break_glass(&db));
+        caller.sa_principal = Some("serviceAccount:default:robot".into());
+        assert!(!caller.can_manage_break_glass(&db));
+    }
+
+    #[test]
+    fn volume_read_deny_is_independent_of_write_on_catalog_and_ordinary_volumes() {
+        let mut db = Db::test_authority();
+        test_sql::user(&mut db, 0, "root");
+        let id = "sr:default:default:app";
+        let sr_vol = "sr_default_default_app";
+        db.run("INSERT INTO sysroots(id,org_id,namespace_id,slug,display_name,backing,tenant,volume_id,created_by,created_at) VALUES(?,?,?,'app','app','cowfs','org-default',?,0,0)",
+            vec![text(id),text(DEFAULT_ORG_ID),text(DEFAULT_NS_ID),text(sr_vol)]);
+        let deny = json!([{"denied_principals":["allUsers"],"denied_permissions":["volume.read"]}]);
+        db.run(
+            "INSERT INTO iam_deny_policies VALUES('deny',?,?,'deny',?,0,0)",
+            vec![
+                text(DEFAULT_ORG_ID),
+                text(DEFAULT_ORG_ID),
+                text(&deny.to_string()),
+            ],
+        );
+        for volume in [sr_vol, "ordinary"] {
+            let mut scope = RemoteScope::full();
+            scope.org_id = Some(DEFAULT_ORG_ID.into());
+            iam::stamp_epoch(&db, &mut scope).unwrap();
+            let grant = |scope: &mut RemoteScope| {
+                authorize_tenant(
+                    &db,
+                    0,
+                    false,
+                    None,
+                    scope,
+                    None,
+                    None,
+                    false,
+                    TenantService::Volume {
+                        volume_id: Some(volume),
+                    },
+                )
+            };
+            let decision = grant(&mut scope).unwrap();
+            assert!(!decision.volume_read && decision.volume_write);
+            assert_eq!(decision.volume_generation.is_some(), volume == sr_vol);
+            let mut ro = scope.clone();
+            ro.volumes_ro = true;
+            assert!(grant(&mut ro).is_none());
+            scope.sysroot_ro = true;
+            assert!(grant(&mut scope).is_none());
+        }
+    }
+
+    #[test]
+    fn deleting_sysroot_revokes_resource_iam_and_fences_recreation() {
+        let mut db = Db::test_authority();
+        let id = "sr:default:default:app";
+        let create = |db: &mut Db| {
+            db.run("INSERT INTO sysroots(id,org_id,namespace_id,slug,display_name,backing,do_name,created_by,created_at) VALUES(?,?,?,'app','app','cloudfs',?,0,0)",
+            vec![text(id),text(DEFAULT_ORG_ID),text(DEFAULT_NS_ID),text(&cloudfs_do_name(id))])
+        };
+        create(&mut db);
+        let sr = get_sysroot_by_id(&db, id).unwrap();
+        let old = sysroot_generation(&db, id).unwrap();
+        db.run(
+            "INSERT INTO iam_bindings VALUES('allow',?,?, 'roles/owner','user:a',NULL,0,0)",
+            vec![text(DEFAULT_ORG_ID), text(id)],
+        );
+        db.run(
+            "INSERT INTO iam_deny_policies VALUES('deny',?,?,'deny','[]',0,0)",
+            vec![text(DEFAULT_ORG_ID), text(id)],
+        );
+        db.run(
+            "INSERT INTO tag_bindings VALUES(?,?,'k','v',0,0)",
+            vec![text(id), text(DEFAULT_ORG_ID)],
+        );
+        db.run(
+            "INSERT INTO sysroot_posix_config(sysroot_id,root_squash) VALUES(?,0)",
+            vec![text(id)],
+        );
+        let epoch = iam::org_policy_epoch(&db, DEFAULT_ORG_ID);
+        let plan = begin_sysroot_delete(&mut db, &sr, "user:0").ok().unwrap();
+        assert!(get_sysroot_by_id(&db, id).is_none());
+        assert_eq!(sysroot_generation(&db, id).unwrap(), old);
+        begin_sysroot_delete(&mut db, &sr, "user:0").ok().unwrap();
+        assert_eq!(iam::org_policy_epoch(&db, DEFAULT_ORG_ID), epoch + 1);
+        for table in [
+            "iam_bindings",
+            "iam_deny_policies",
+            "tag_bindings",
+            "sysroot_posix_config",
+        ] {
+            assert!(
+                db.rows::<serde_json::Value>(&format!("SELECT * FROM {table}"), vec![])
+                    .is_empty()
+            );
+        }
+        finish_sysroot_delete(&mut db, &plan);
+        create(&mut db);
+        assert_ne!(sysroot_generation(&db, id).unwrap(), old);
+        finish_sysroot_delete(&mut db, &plan);
+        assert!(get_sysroot_by_id(&db, id).is_some());
+    }
 
     #[test]
     fn default_sysroot_uses_live_pins_readonly_and_root_squash() {

@@ -100,6 +100,69 @@ impl OverlayErr {
     }
 }
 
+async fn used_ipv4<F, Fut>(
+    tenant: &str,
+    mut rpc: F,
+) -> std::result::Result<HashSet<Ipv4Addr>, OverlayErr>
+where
+    F: FnMut(ClusterCall) -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<ClusterReply, OverlayErr>>,
+{
+    let prefix = overlay_ipam_v4_prefix(tenant);
+    let end = os_cluster_state::prefix_range_end(&prefix)
+        .ok_or_else(|| OverlayErr::new(Errno::EINVAL, "invalid IPAM prefix"))?;
+    let mut start = prefix.clone();
+    let mut pinned = 0;
+    let mut used = HashSet::new();
+    const LIMIT: u32 = os_cluster_state::CLUSTER_RANGE_MAX_LIMIT;
+    const PAGES: usize =
+        os_cluster_state::CLUSTER_MAX_LIVE_KEYS_PER_TENANT.div_ceil(LIMIT as usize);
+    for _ in 0..PAGES {
+        let reply = rpc(ClusterCall::Range {
+            key: start.clone(),
+            range_end: RangeEnd::Key(end.clone()),
+            revision: pinned,
+            limit: Some(LIMIT),
+            keys_only: true,
+            count_only: false,
+        })
+        .await?;
+        let ClusterReply::Range {
+            revision,
+            kvs,
+            more,
+            ..
+        } = reply
+        else {
+            return Err(OverlayErr::new(Errno::EIO, "unexpected IPAM range reply"));
+        };
+        if pinned == 0 {
+            pinned = revision;
+        }
+        if more && (pinned == 0 || kvs.is_empty()) {
+            return Err(OverlayErr::new(Errno::EIO, "invalid IPAM cursor"));
+        }
+        for row in kvs {
+            let ip = row
+                .key
+                .strip_prefix(&prefix)
+                .and_then(os_net_policy::overlay::parse_ipv4_key_segment)
+                .filter(|_| row.key >= start)
+                .ok_or_else(|| OverlayErr::new(Errno::EIO, "invalid IPAM key"))?;
+            used.insert(ip);
+            start = row.key;
+            start.push('-');
+        }
+        if !more {
+            return Ok(used);
+        }
+    }
+    Err(OverlayErr::new(
+        Errno::E2BIG,
+        "IPAM range exceeds tenant key limit",
+    ))
+}
+
 fn io_err(e: worker::Error) -> OverlayErr {
     OverlayErr::new(Errno::EIO, e.to_string())
 }
@@ -746,31 +809,24 @@ async fn handle_attach(
     let mut allocated: Option<(Ipv4Addr, Option<String>)> = None;
 
     for _attempt in 0..8 {
-        let range_reply = cluster_overlay_rpc(
-            env,
-            &cluster,
-            &verified.tenant,
-            &verified.cred_hash,
-            ClusterCall::Range {
-                key: overlay_ipam_v4_prefix(&verified.tenant),
-                range_end: RangeEnd::Prefix,
-                limit: Some(512),
-                revision: 0,
-                keys_only: true,
-                count_only: false,
-            },
-        )
-        .await?;
-        let mut used: HashSet<Ipv4Addr> = HashSet::new();
-        if let ClusterReply::Range { kvs, .. } = range_reply {
-            for kv in kvs {
-                if let Some(seg) = kv.key.rsplit('/').next()
-                    && let Some(ip) = os_net_policy::overlay::parse_ipv4_key_segment(seg)
-                {
-                    used.insert(ip);
-                }
+        let used = match used_ipv4(&verified.tenant, |call| {
+            cluster_overlay_rpc(env, &cluster, &verified.tenant, &verified.cred_hash, call)
+        })
+        .await
+        {
+            Ok(used) => used,
+            Err(e) => {
+                let _ = cluster_overlay_rpc(
+                    env,
+                    &cluster,
+                    &verified.tenant,
+                    &verified.cred_hash,
+                    ClusterCall::LeaseRevoke { lease_id },
+                )
+                .await;
+                return Err(e);
             }
-        }
+        };
         // Enforce per-caller / per-node `max_interfaces` strictly against active node endpoints.
         let node_ep_prefix = format!("/t/{}/overlay/node-endpoints/{node_id}/", verified.tenant);
         let node_count_reply = cluster_overlay_rpc(
@@ -1636,4 +1692,60 @@ async fn handle_connect(
         .fetch_with_request(sub)
         .await
         .map_err(io_err)
+}
+
+#[cfg(test)]
+mod pagination_tests {
+    use super::*;
+    use futures_util::FutureExt;
+
+    #[test]
+    fn ipam_allocation_scans_past_512_at_one_revision() {
+        let mut keys = (0..513)
+            .map(|i| overlay_ipam_v4_key("u7", Ipv4Addr::from(i as u32)))
+            .collect::<Vec<_>>();
+        keys.sort();
+        let mut pages = 0;
+        let used = used_ipv4("u7", |call| {
+            let ClusterCall::Range {
+                key,
+                range_end,
+                revision,
+                limit,
+                keys_only,
+                ..
+            } = call
+            else {
+                panic!()
+            };
+            assert_eq!(limit, Some(512));
+            assert!(keys_only && matches!(range_end, RangeEnd::Key(_)));
+            assert_eq!(revision, if pages == 0 { 0 } else { 37 });
+            pages += 1;
+            let rows: Vec<_> = keys.iter().filter(|k| **k >= key).collect();
+            let kvs = rows
+                .iter()
+                .take(512)
+                .map(|k| os_cluster_state::KeyValue {
+                    key: (**k).clone(),
+                    value_b64: String::new(),
+                    create_revision: 1,
+                    mod_revision: 1,
+                    version: 1,
+                    lease_id: 1,
+                })
+                .collect();
+            std::future::ready(Ok(ClusterReply::Range {
+                revision: 37,
+                compacted_floor: 0,
+                kvs,
+                more: rows.len() > 512,
+                count: rows.len() as u64,
+            }))
+        })
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+        assert_eq!((pages, used.len()), (2, 513));
+    }
 }

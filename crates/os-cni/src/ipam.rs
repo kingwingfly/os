@@ -116,7 +116,7 @@ async fn list_prefix<C: ClusterStore>(
     prefix: &str,
     now_secs: u64,
 ) -> Result<(u64, Vec<KeyValue>), CniError> {
-    crate::range::scan_prefix(store, grant, prefix, 256, now_secs)
+    os_cluster_state::range::scan_prefix(store, grant, prefix, 256, now_secs)
         .await
         .map_err(|e| map_cluster_err(e, "range prefix"))
 }

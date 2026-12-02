@@ -10,7 +10,6 @@ pub mod fuse_cowfs;
 pub mod grpc_unix;
 pub mod node;
 pub mod proto;
-mod range;
 pub mod spec;
 
 pub const CSI_DRIVER_NAME: &str = "cowfs.csi.os.dev";

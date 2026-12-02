@@ -35,8 +35,10 @@ pub fn sa_email_for(org_slug: &str, sa_slug: &str) -> String {
 }
 
 /// Deterministic disjoint POSIX UID (`200_000+`) for a Service Account from its SQLite sequence.
-pub const fn sa_posix_uid_for(seq: u64) -> u32 {
-    OSLOGIN_SA_UID_BASE.saturating_add(seq as u32)
+pub fn checked_sa_posix_uid(seq: u64) -> Option<u32> {
+    OSLOGIN_SA_UID_BASE
+        .checked_add(u32::try_from(seq).ok()?)
+        .filter(|&id| id < 1_000_000)
 }
 
 /// Validate an HTTPS endpoint for OIDC or workload identity.
@@ -865,7 +867,7 @@ mod tests {
         assert_eq!(sa_id_for("acme", "ci"), "sa:acme:ci");
         assert_eq!(sa_principal_for("acme", "ci"), "serviceAccount:acme:ci");
         assert_eq!(sa_email_for("acme", "ci"), "ci@acme.sa.os");
-        assert_eq!(sa_posix_uid_for(7), OSLOGIN_SA_UID_BASE + 7);
+        assert_eq!(checked_sa_posix_uid(7), Some(OSLOGIN_SA_UID_BASE + 7));
     }
 
     #[test]

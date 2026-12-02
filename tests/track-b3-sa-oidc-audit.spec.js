@@ -266,6 +266,7 @@ test('B3-02: Workload Identity federation (k8s JWT), Two-Layer OIDC/SSO + group 
       {
         iss: 'https://k8s.acme.internal',
         sub: 'system:serviceaccount:prod:worker-1',
+        jti: `good-pod-${suffix}`,
         aud: 'os-cloud',
         iat: nowSec,
         exp: nowSec + 300,
@@ -287,6 +288,7 @@ test('B3-02: Workload Identity federation (k8s JWT), Two-Layer OIDC/SSO + group 
       {
         iss: 'https://k8s.acme.internal',
         sub: 'system:serviceaccount:evil:worker-1',
+        jti: `bad-pod-${suffix}`,
         aud: 'os-cloud',
         iat: nowSec,
         exp: nowSec + 300,
@@ -327,6 +329,7 @@ test('B3-02: Workload Identity federation (k8s JWT), Two-Layer OIDC/SSO + group 
         sub: `outsider-${suffix}`,
         aud: 'os-web-client',
         email: 'outsider@evil.example',
+        email_verified: true,
         iat: nowSec,
         exp: nowSec + 300,
       },
@@ -346,6 +349,7 @@ test('B3-02: Workload Identity federation (k8s JWT), Two-Layer OIDC/SSO + group 
         sub: `dana-${suffix}`,
         aud: 'os-web-client',
         email: `dana-${suffix}@acme.example`,
+        email_verified: true,
         preferred_username: `dana${suffix}`,
         groups: ['sre'],
         iat: nowSec,

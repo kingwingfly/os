@@ -19,13 +19,14 @@ use os_cloud_iam::iam::{
     CreateTagValueReq, CustomRoleRecord, IamBindingRecord, IamCondition, IamDenyPolicyRecord,
     IamDenyRule, IamEvalInput, IamExplainResult, MAX_DENY_PERMISSIONS, MAX_DENY_PRINCIPALS,
     MAX_DENY_RULES_PER_POLICY, MAX_DESCRIPTION_LEN, MAX_ROLE_PERMISSIONS, MAX_TITLE_LEN,
-    NssGroupEntry, NssPasswdEntry, OSLOGIN_GROUP_GID_BASE, OsLoginNssResp, OsLoginProfileRecord,
-    ROLE_OWNER, RoleDescriptor, SysrootPosixConfig, TagBindingRecord, TagKeyRecord, TagValueRecord,
-    TestIamReq, UnbindTagReq, UpdateCustomRoleReq, UpdateOsLoginReq, UpdateSysrootPosixReq,
-    canonicalize_principal, custom_role_id_for, default_oslogin_posix_uid, evaluate_iam,
-    org_role_to_iam_role, predefined_role_permissions, predefined_roles, resolve_effective_tags,
-    tag_key_id_for, tag_value_id_for, valid_deny_permission_pattern, valid_permission,
-    valid_resource_id_for_org, valid_role_id_for_org, valid_tag_short_name, valid_username_seg,
+    NssGroupEntry, NssPasswdEntry, OsLoginNssResp, OsLoginProfileRecord, ROLE_OWNER,
+    RoleDescriptor, SysrootPosixConfig, TagBindingRecord, TagKeyRecord, TagValueRecord, TestIamReq,
+    UnbindTagReq, UpdateCustomRoleReq, UpdateOsLoginReq, UpdateSysrootPosixReq,
+    canonicalize_principal, checked_oslogin_group_gid, checked_oslogin_posix_uid,
+    custom_role_id_for, evaluate_iam, org_role_to_iam_role, predefined_role_permissions,
+    predefined_roles, resolve_effective_tags, tag_key_id_for, tag_value_id_for,
+    valid_deny_permission_pattern, valid_permission, valid_resource_id_for_org,
+    valid_role_id_for_org, valid_tag_short_name, valid_username_seg,
 };
 use os_core::permissions::{Store, is_guest_id};
 use serde::Deserialize;
@@ -446,7 +447,7 @@ pub fn caller_org_group_gids(db: &Db, org_id: &str, uid: u32) -> Vec<u32> {
         vec![text(org_id), int(uid)],
     )
     .into_iter()
-    .map(|r| OSLOGIN_GROUP_GID_BASE.saturating_add(r.rowid as u32))
+    .filter_map(|r| checked_oslogin_group_gid(r.rowid))
     .collect()
 }
 
@@ -487,6 +488,9 @@ pub fn user_has_any_org_access(db: &Db, org_id: &str, org_slug: &str, uid: u32) 
 }
 
 pub(crate) fn actor_has_org_access(db: &Db, org_id: &str, slug: &str, caller: &ApiCaller) -> bool {
+    if caller.machine_credential() {
+        return false;
+    }
     match caller.sa_principal.as_deref() {
         Some(sa) => list_explicit_bindings(db, org_id)
             .iter()
@@ -521,7 +525,42 @@ pub fn check_permission(
 
 /// Evaluate live IAM authorization for either a human user (`uid`) or a Service Account (`sa_principal`).
 #[allow(clippy::too_many_arguments)]
-pub fn check_permission_actor(
+pub(crate) fn check_permission_actor(
+    db: &Db,
+    org_id: &str,
+    org_slug: &str,
+    resource_id: &str,
+    resource_kind: Option<&str>,
+    backing: Option<&str>,
+    caller: &ApiCaller,
+    permission: &str,
+) -> IamExplainResult {
+    if caller.machine_credential() {
+        return check_permission_for_principals(
+            db,
+            org_id,
+            resource_id,
+            resource_kind,
+            backing,
+            &BTreeSet::new(),
+            permission,
+        );
+    }
+    check_tenant_permission(
+        db,
+        org_id,
+        org_slug,
+        resource_id,
+        resource_kind,
+        backing,
+        caller.uid,
+        caller.sa_principal.as_deref(),
+        permission,
+    )
+}
+
+/// Intersect the enrolled service scope with the live IAM ceiling for a tenant gateway.
+pub(crate) fn check_tenant_permission(
     db: &Db,
     org_id: &str,
     org_slug: &str,
@@ -622,6 +661,7 @@ pub fn get_or_default_oslogin_profile(db: &Db, uid: u32) -> Option<OsLoginProfil
         return None;
     }
     let (uname, _user) = db.user_by_id(uid)?;
+    let puid = checked_oslogin_posix_uid(uid)?;
     if let Some(row) = db
         .rows::<OsLoginRow>(
             "SELECT uid, posix_uid, posix_gid, posix_username, home_dir, shell, updated_at \
@@ -630,6 +670,9 @@ pub fn get_or_default_oslogin_profile(db: &Db, uid: u32) -> Option<OsLoginProfil
         )
         .pop()
     {
+        if row.posix_uid != puid || row.posix_gid != puid {
+            return None;
+        }
         return Some(OsLoginProfileRecord {
             uid: row.uid,
             username: uname,
@@ -641,7 +684,7 @@ pub fn get_or_default_oslogin_profile(db: &Db, uid: u32) -> Option<OsLoginProfil
             updated_at: row.updated_at,
         });
     }
-    let puid = default_oslogin_posix_uid(uid);
+
     Some(OsLoginProfileRecord {
         uid,
         username: uname.clone(),
@@ -754,7 +797,9 @@ pub fn build_org_nss(db: &Db, org_id: &str) -> OsLoginNssResp {
         .map(|g| (g.id, g.member_uids))
         .collect();
     for g in raw_groups {
-        let gid = OSLOGIN_GROUP_GID_BASE.saturating_add(g.rowid as u32);
+        let Some(gid) = checked_oslogin_group_gid(g.rowid) else {
+            continue;
+        };
         let members = by_id
             .get(&g.id)
             .map(|uids| {
@@ -943,6 +988,12 @@ pub(crate) fn require_iam(
     permission: &str,
     write: bool,
 ) -> std::result::Result<IamExplainResult, Reply> {
+    if caller.machine_credential() {
+        return Err(Reply::error(
+            "Machine credentials cannot exercise cloud IAM",
+            403,
+        ));
+    }
     let Some(resource) = scoped_resource(db, org_id, org_slug, resource_id, caller) else {
         return Err(Reply::error(
             "Credential scope cannot access this organization",
@@ -968,8 +1019,7 @@ pub(crate) fn require_iam(
         resource_id,
         Some(resource.kind),
         resource.sysroot.as_ref().map(|s| s.backing.as_str()),
-        caller.uid,
-        caller.sa_principal.as_deref(),
+        caller,
         permission,
     );
     if !eval.allowed {

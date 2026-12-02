@@ -607,6 +607,7 @@ impl Db {
     pub(crate) fn test_authority() -> Self {
         let mut db = Self::testing(&[
             SCHEMA,
+            crate::cloudfs::SCHEMA,
             crate::tenancy::SCHEMA,
             crate::iam::SCHEMA,
             crate::identity::SCHEMA,
@@ -817,7 +818,7 @@ impl Db {
     /// The descriptor `fd` of the session `sid`.
     pub fn fd(&self, sid: &str, fd: u32) -> Option<Fd> {
         self.rows(
-            "SELECT fd, file, device, path, flags, created, leased, root, proc, exec, cred, ino, generation FROM fds WHERE sid = ? AND fd = ?",
+            "SELECT fd, file, device, path, flags, created, leased, proc, exec, cred, ino, generation FROM fds WHERE sid = ? AND fd = ?",
             vec![text(sid), int(fd)],
         )
         .pop()
@@ -825,14 +826,14 @@ impl Db {
     /// The descriptors of the session `sid`.
     pub fn fds_of(&self, sid: &str) -> Vec<Fd> {
         self.rows(
-            "SELECT fd, file, device, path, flags, created, leased, root, proc, exec, cred, ino, generation FROM fds WHERE sid = ? ORDER BY fd",
+            "SELECT fd, file, device, path, flags, created, leased, proc, exec, cred, ino, generation FROM fds WHERE sid = ? ORDER BY fd",
             vec![text(sid)],
         )
     }
     /// The descriptor writing `file`, if one is.
     pub fn writer(&self, file: &str) -> Option<Fd> {
         self.rows(
-            "SELECT fd, file, device, path, flags, created, leased, root, proc, exec, cred, ino, generation FROM fds WHERE file = ? AND flags & 3 != 0",
+            "SELECT fd, file, device, path, flags, created, leased, proc, exec, cred, ino, generation FROM fds WHERE file = ? AND flags & 3 != 0",
             vec![text(file)],
         )
         .pop()
@@ -2010,6 +2011,10 @@ impl Store for Db {
         }
     }
     fn delete_user(&mut self, name: &str) {
+        self.run(
+            "DELETE FROM meta WHERE k=(SELECT 'relay_principal:' || id FROM users WHERE name=?)",
+            vec![text(name)],
+        );
         self.run("DELETE FROM users WHERE name = ?", vec![text(name)]);
     }
 

@@ -238,6 +238,7 @@ pub async fn main(req: Request, env: Env, ctx: Context) -> Result<Response> {
         && matches!(path.as_str(), "/api/fs" | "/api/fs/data");
     if (cookieless_token
         && (path.starts_with("/api/volumes/")
+            || (path == "/api/file" && matches!(req.method(), Method::Get | Method::Head))
             || path == "/api/cloud"
             || path.starts_with("/api/cloud/")
             || path == "/api/ws"
@@ -252,6 +253,7 @@ pub async fn main(req: Request, env: Env, ctx: Context) -> Result<Response> {
         }
         let resp = match (req.method(), path.as_str()) {
             (_, p) if p.starts_with("/api/volumes/") => pack_gateway::gateway(req, &env).await?,
+            (Method::Get | Method::Head, "/api/file") => files::read(req, &env).await?,
             (Method::Post, "/api/fs/data") => cloud_data::gateway(req, &env).await?,
             (Method::Post, "/api/fs") => route_cloudfs(req, &env).await?,
             _ => {

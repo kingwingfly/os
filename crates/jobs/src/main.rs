@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use os_core::archive::Format;
 use os_jobs::faststart::{Outcome, faststart};
 use os_jobs::{Input, MIN_CHUNK_SIZE, VERSION, build, chunk_hashes, list};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
@@ -58,35 +58,72 @@ fn json_body<T: DeserializeOwned>(request: &mut Request) -> Result<T, Reply> {
     serde_json::from_slice(&bytes).map_err(|e| error(400, e))
 }
 
+#[derive(Serialize, Deserialize)]
+struct OutputReady {
+    job: String,
+    generation: u64,
+    size: u64,
+}
+
+fn remove_dir(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
 struct Jobs {
     root: PathBuf,
     job: Option<String>,
+    generation: u64,
 }
 impl Jobs {
     fn dir(&self) -> PathBuf {
-        self.root.join("job")
+        self.root.join(format!("job-{}", self.generation))
     }
     fn path(&self, name: &str) -> PathBuf {
         self.dir().join(name)
     }
-    /// Make `job` the one this container holds, forgetting another's files.
-    fn select(&mut self, job: &str) -> io::Result<()> {
-        if self.job.as_deref() != Some(job) {
-            let _ = fs::remove_dir_all(self.dir());
-            fs::create_dir_all(self.dir().join("in"))?;
-            self.job = Some(job.to_string());
+    fn clear(&mut self) -> io::Result<()> {
+        if self.job.is_some() {
+            remove_dir(&self.dir())?;
+            self.job = None;
         }
         Ok(())
     }
+    fn select(&mut self, job: &str) -> io::Result<()> {
+        if self.job.as_deref() == Some(job) {
+            return Ok(());
+        }
+        self.clear()?;
+        fs::create_dir_all(&self.root)?;
+        // Reserve a new directory exclusively, including after a container restart.
+        loop {
+            self.generation = self
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("job generation exhausted"))?;
+            match fs::create_dir(self.dir()) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                result => result?,
+            }
+            break;
+        }
+        fs::create_dir(self.path("in"))?;
+        self.job = Some(job.to_owned());
+        Ok(())
+    }
     fn ready_size(&self) -> Option<u64> {
-        let size = fs::read_to_string(self.path("output.ready"))
-            .ok()?
-            .parse()
-            .ok()?;
+        let marker: OutputReady =
+            serde_json::from_slice(&fs::read(self.path("output.ready")).ok()?).ok()?;
+        if self.job.as_deref() != Some(marker.job.as_str()) || self.generation != marker.generation
+        {
+            return None;
+        }
         fs::metadata(self.path("output"))
             .ok()
-            .filter(|m| m.is_file() && m.len() == size)
-            .map(|_| size)
+            .filter(|m| m.is_file() && m.len() == marker.size)
+            .map(|_| marker.size)
     }
 
     fn begin_output(&self, chunk_size: u64) -> Result<PathBuf, String> {
@@ -108,7 +145,18 @@ impl Jobs {
             let size = file.metadata()?.len();
             fs::rename(partial, self.path("output"))?;
             let marker = self.path("output.ready.partial");
-            fs::write(&marker, size.to_string())?;
+            let job = self
+                .job
+                .clone()
+                .ok_or_else(|| io::Error::other("no active job"))?;
+            fs::write(
+                &marker,
+                serde_json::to_vec(&OutputReady {
+                    job,
+                    generation: self.generation,
+                    size,
+                })?,
+            )?;
             File::open(&marker)?.sync_all()?;
             fs::rename(marker, self.path("output.ready"))?;
             File::open(self.dir())?.sync_all()?;
@@ -129,6 +177,12 @@ impl Jobs {
         let number = |name: &str| param(name).and_then(|v| v.parse::<u64>().ok());
         let method = request.method().clone();
         if (method.clone(), path) == (Method::Get, "/status") {
+            if self.job.is_none() {
+                return json_reply(
+                    200,
+                    json!({"job":null,"version":VERSION,"archive":false,"listed":false,"inputs":[],"output":null}),
+                );
+            }
             let inputs: Vec<String> = fs::read_dir(self.path("in"))
                 .into_iter()
                 .flatten()
@@ -154,7 +208,9 @@ impl Jobs {
         }
         match (method, path) {
             (Method::Put, "/archive") => {
-                let _ = fs::remove_dir_all(self.path("unpacked"));
+                if let Err(e) = remove_dir(&self.path("unpacked")) {
+                    return error(500, e);
+                }
                 receive(request, &self.path("archive"), MAX_UPLOAD)
             }
             (Method::Post, "/list") => {
@@ -162,8 +218,12 @@ impl Jobs {
                 // Unpacked aside, and named `unpacked` only once whole, as status says it is.
                 let target = self.path("unpacked");
                 let staging = self.path("unpacking");
-                let _ = fs::remove_dir_all(&target);
-                let _ = fs::remove_dir_all(&staging);
+                if let Err(e) = remove_dir(&target) {
+                    return error(500, e);
+                }
+                if let Err(e) = remove_dir(&staging) {
+                    return error(500, e);
+                }
                 match list(&self.path("archive"), unpack.then_some(staging.as_path())) {
                     Ok((format, members)) => {
                         if unpack && let Err(e) = fs::rename(&staging, &target) {
@@ -172,7 +232,9 @@ impl Jobs {
                         json_reply(200, json!({"format": format, "members": members}))
                     }
                     Err(e) => {
-                        let _ = fs::remove_dir_all(&staging);
+                        if let Err(e) = remove_dir(&staging) {
+                            return error(500, e);
+                        }
                         error(422, e)
                     }
                 }
@@ -265,8 +327,9 @@ impl Jobs {
                 number("length"),
             ),
             (Method::Delete, "/job") => {
-                let _ = fs::remove_dir_all(self.dir());
-                self.job = None;
+                if let Err(e) = self.clear() {
+                    return error(500, e);
+                }
                 json_reply(200, json!({"cleared": true}))
             }
             _ => error(404, "unknown endpoint"),
@@ -327,7 +390,11 @@ fn main() {
     let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
     let root = PathBuf::from(std::env::var("JOBS_DATA").unwrap_or_else(|_| "/tmp/jobs".into()));
     let server = Server::http(format!("0.0.0.0:{port}")).expect("listen");
-    let mut jobs = Jobs { root, job: None };
+    let mut jobs = Jobs {
+        root,
+        job: None,
+        generation: 0,
+    };
     eprintln!("jobs {VERSION} listening on {port}");
     // One job at a time, a request at a time: the runner sends them in order.
     for mut request in server.incoming_requests() {
@@ -358,11 +425,70 @@ mod tests {
     }
 
     #[test]
+    fn job_switches_and_cleanup_failures_cannot_publish_stale_output() {
+        let root = std::env::temp_dir().join(format!("jobs-switch-{}", std::process::id()));
+        let mut jobs = Jobs {
+            root: root.clone(),
+            job: None,
+            generation: 0,
+        };
+        jobs.select("one").unwrap();
+        let first_dir = jobs.dir();
+        let partial = jobs.begin_output(MIN_CHUNK_SIZE).unwrap();
+        fs::write(&partial, b"first").unwrap();
+        jobs.finish_output(&partial, MIN_CHUNK_SIZE).unwrap();
+        let old = fs::read(jobs.path("output.ready")).unwrap();
+        fs::write(jobs.path("output"), b"length changed").unwrap();
+        assert_eq!(jobs.ready_size(), None);
+        jobs.select("two").unwrap();
+        assert_ne!(jobs.dir(), first_dir);
+        fs::write(jobs.path("output"), b"other").unwrap();
+        fs::write(jobs.path("output.ready"), &old).unwrap();
+        assert_eq!(jobs.ready_size(), None);
+        jobs.select("one").unwrap();
+        fs::write(jobs.path("output"), b"first").unwrap();
+        fs::write(jobs.path("output.ready"), old).unwrap();
+        assert_eq!(jobs.ready_size(), None);
+        let request = |method, path| {
+            tiny_http::TestRequest::new()
+                .with_method(method)
+                .with_path(path)
+                .into()
+        };
+        assert_eq!(
+            jobs.handle(&mut request(Method::Get, "/output?job=one"))
+                .status_code()
+                .0,
+            404
+        );
+        fs::write(jobs.path("unpacked"), b"not a directory").unwrap();
+        for (method, path) in [
+            (Method::Put, "/archive?job=one"),
+            (Method::Post, "/list?job=one"),
+        ] {
+            assert_eq!(jobs.handle(&mut request(method, path)).status_code().0, 500);
+        }
+        fs::remove_dir_all(jobs.dir()).unwrap();
+        fs::write(jobs.dir(), b"directory cleanup must fail").unwrap();
+        assert_eq!(
+            jobs.handle(&mut request(Method::Delete, "/job?job=one"))
+                .status_code()
+                .0,
+            500
+        );
+        assert!(jobs.select("another").is_err());
+        assert_eq!(jobs.job.as_deref(), Some("one"));
+        assert!(jobs.clear().is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn only_completed_build_is_ready() {
         let root = std::env::temp_dir().join(format!("jobs-ready-{}", std::process::id()));
         let mut jobs = Jobs {
             root: root.clone(),
             job: None,
+            generation: 0,
         };
         jobs.select("one").unwrap();
         let partial = jobs.begin_output(MIN_CHUNK_SIZE).unwrap();

@@ -488,15 +488,21 @@ pub async fn authority(req: &mut Request, state: &State, env: &Env) -> Result<Re
             .await?
             {
                 Ok((fresh, _))
-                    if fresh.sysroot_id == prior.sysroot_id && fresh.do_name == prior.do_name =>
+                    if fresh.sysroot_id == prior.sysroot_id
+                        && fresh.do_name == prior.do_name
+                        && fresh.generation == prior.generation =>
                 {
                     ext_auth = Some(fresh)
                 }
-                _ => return Ok(api::errno_reply(&Errno::EACCES.into())),
+                Ok(_) => return Ok(api::errno_reply(&Errno::ESTALE.into())),
+                Err(_) => return Ok(api::errno_reply(&Errno::EACCES.into())),
             }
         }
     }
     api::run(state, move |db| {
+        if let Err(e) = crate::store::current_generation(db, ext_auth.as_ref()) {
+            return api::errno_reply(&e.into());
+        }
         cloudfs::reply(match path.as_str() {
             "/internal/fs/data" => {
                 prepare(db, &asked.request, instance_id.as_deref(), ext_auth.as_ref())
@@ -532,8 +538,12 @@ pub async fn authority(req: &mut Request, state: &State, env: &Env) -> Result<Re
         })
     })
 }
-fn extent_key(sysroot: &str, upload: &str) -> String {
-    format!("vfs/{sysroot}/{upload}")
+fn extent_key(sysroot: &str, generation: &str, upload: &str) -> String {
+    if sysroot == abi::sysroot::DEFAULT_SYSROOT_ID {
+        format!("vfs/{sysroot}/{upload}")
+    } else {
+        format!("vfs/{sysroot}/{generation}/{upload}")
+    }
 }
 
 impl Db {
@@ -542,6 +552,9 @@ impl Db {
             self.meta("sysroot_id")
                 .as_deref()
                 .unwrap_or(abi::sysroot::DEFAULT_SYSROOT_ID),
+            self.meta("sysroot_generation")
+                .as_deref()
+                .unwrap_or_default(),
             upload,
         )
     }
@@ -718,7 +731,7 @@ pub async fn gateway(req: Request, env: &Env) -> Result<Response> {
             let result = crate::files::store(
                 env,
                 &req,
-                &extent_key(&target.auth.sysroot_id, id),
+                &extent_key(&target.auth.sysroot_id, &target.auth.generation, id),
                 length,
                 "application/octet-stream",
                 None,
@@ -931,11 +944,15 @@ mod isolation_tests {
         let mut db = Db::test_authority();
         let default = db.cloud_extent_key("upload");
         db.set_meta("sysroot_id", "sr:acme:ns:other");
-        assert_eq!(db.cloud_extent_key("upload"), "vfs/sr:acme:ns:other/upload");
+        db.set_meta("sysroot_generation", "gen");
+        assert_eq!(
+            db.cloud_extent_key("upload"),
+            "vfs/sr:acme:ns:other/gen/upload"
+        );
         assert_ne!(db.cloud_extent_key("upload"), default);
         assert_eq!(
             default,
-            extent_key(abi::sysroot::DEFAULT_SYSROOT_ID, "upload")
+            extent_key(abi::sysroot::DEFAULT_SYSROOT_ID, "", "upload")
         );
     }
 }
