@@ -1,4 +1,4 @@
-//! The cloud driver's HTTP transport (docs/architecture/cloudfs.md): `POST /api/fs` with a JSON
+//! The cloud driver's HTTP transport (docs/architecture/storage.md): `POST /api/fs` with a JSON
 //! control envelope, and `POST /api/fs/data` with the `DataRequest` in `X-OS-Filesystem` and raw
 //! bytes in the body. Portable: the host supplies one HTTP POST, a timer, fresh tickets and the
 //! current kernel task, and nothing else. The host's POST is same-origin, so the browser adds the

@@ -23,7 +23,7 @@ Unquoted `*`, `?` and `[...]` expand to the matching paths, sorted by byte order
 
 ## Tabs and Applications
 
-Terminal, Files, Mounts, Editor and Preview run as ordinary unprivileged GUI processes under the supervised userspace `compositor` and `desktop-shell`. Each terminal tab owns its own PTY, working directory, history and jobs. Alt+T opens a tab, Alt+W closes it, and Alt+1–9 switch. Running processes retain their captured credentials across account switches.
+Terminal, Files, Mounts, Editor, Preview, Settings and Present run as ordinary unprivileged GUI processes under the supervised userspace `compositor` and `desktop-shell`. Each terminal tab owns its own PTY, working directory, history and jobs (starting in `$HOME`, with new tabs inheriting the active tab's directory). Alt+T opens a tab, Alt+W closes it, and Alt+1–9 switch. System administration tools include `bootctl`, `cryptsetup`, `mount`/`findmnt`, `service`, `iamctl` and `sysrootctl`. Running processes retain their captured credentials across account switches.
 
 ## Keys
 
