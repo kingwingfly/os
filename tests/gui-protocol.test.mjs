@@ -422,7 +422,7 @@ test('G-01..05, G-09..10 packaged WASI processes bind the seat, exchange private
     const termPid = await launch('terminal');
     const termMap = await display('map', c => c.owner_pid === termPid, after);
     assert.equal(termMap.app_id, 'terminal');
-    assert.equal(termMap.compat_app, null);
+    assert.equal('compat_app' in termMap, false);
     assert.equal(
       termMap.document.content_sha256,
       sha(await readFile(new URL('../dist/usr/share/gui/terminal/terminal.json', import.meta.url))),
@@ -492,7 +492,7 @@ test('G-01..05, G-09..10 packaged WASI processes bind the seat, exchange private
     st.after(async () => { await kill(filesPid).catch(() => {}); });
     const filesMap = await display('map', c => c.owner_pid === filesPid, after);
     assert.equal(filesMap.app_id, 'files');
-    assert.equal(filesMap.compat_app, null);
+    assert.equal('compat_app' in filesMap, false);
     assert.equal(
       filesMap.document.content_sha256,
       sha(await readFile(new URL('../dist/usr/share/gui/files/files.json', import.meta.url))),
@@ -583,7 +583,7 @@ test('G-01..05, G-09..10 packaged WASI processes bind the seat, exchange private
     st.after(async () => { await kill(mountsPid).catch(() => {}); });
     const mountsMap = await display('map', c => c.owner_pid === mountsPid, after);
     assert.equal(mountsMap.app_id, 'mounts');
-    assert.equal(mountsMap.compat_app, null);
+    assert.equal('compat_app' in mountsMap, false);
     assert.equal(
       mountsMap.document.content_sha256,
       sha(await readFile(new URL('../dist/usr/share/gui/mounts/mounts.json', import.meta.url))),
@@ -702,7 +702,7 @@ test('G-01..05, G-09..10 packaged WASI processes bind the seat, exchange private
     st.after(async () => { await kill(settingsPid).catch(() => {}); });
     const settingsMap = await display('map', c => c.owner_pid === settingsPid, after);
     assert.equal(settingsMap.app_id, 'settings');
-    assert.equal(settingsMap.compat_app, null);
+    assert.equal('compat_app' in settingsMap, false);
     assert.equal(
       settingsMap.document.content_sha256,
       sha(await readFile(new URL('../dist/usr/share/gui/settings/settings.json', import.meta.url))),
@@ -837,7 +837,7 @@ test('G-01..05, G-09..10 packaged WASI processes bind the seat, exchange private
     st.after(async () => { await kill(editorPid).catch(() => {}); });
     const editorMap = await display('map', c => c.owner_pid === editorPid, beforeStart);
     assert.equal(editorMap.app_id, 'editor');
-    assert.equal(editorMap.compat_app, null);
+    assert.equal('compat_app' in editorMap, false);
     assert.equal(editorMap.role, 'window');
     assert.ok(editorMap.document && editorMap.document.bundle?.js);
     await documentSource(editorMap.document, 'l6c-editor-nonce');
@@ -925,7 +925,7 @@ test('G-01..05, G-09..10 packaged WASI processes bind the seat, exchange private
     st.after(async () => { await kill(previewPid).catch(() => {}); });
     const previewMap = await display('map', c => c.owner_pid === previewPid, beforeStart);
     assert.equal(previewMap.app_id, 'preview');
-    assert.equal(previewMap.compat_app, null);
+    assert.equal('compat_app' in previewMap, false);
     assert.equal(previewMap.role, 'window');
     assert.ok(previewMap.document && previewMap.document.bundle?.js);
     await documentSource(previewMap.document, 'l6c-preview-nonce');

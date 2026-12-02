@@ -2,7 +2,7 @@
 //!
 //! Pure portable state machine and per-display layout persistence for `/usr/bin/desktop-shell`.
 //! Manages `Background`/`Panel`/`Launcher` chrome state, pinned and dynamic dock entries,
-//! launcher items, one-time conversion from legacy `localStorage['os-desktop']`, and atomic
+//! launcher items, and atomic
 //! `~/.config/os/desktop-layout.json` storage keyed by `seat_id`.
 use os_gui_proto::*;
 use serde::{Deserialize, Serialize};
@@ -150,79 +150,11 @@ pub fn save_layout_file_atomic(path: &Path, layout: &LayoutFile) -> io::Result<(
     write_res
 }
 
-#[derive(Deserialize)]
-struct LegacyFrame {
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
-    #[serde(default)]
-    place: Option<String>,
-    #[serde(default)]
-    minimized: bool,
-}
-
-/// Convert legacy `localStorage['os-desktop']` JSON into v1 `SavedWindowFrame` entries.
-pub fn convert_legacy_os_desktop(raw: &str) -> Option<BTreeMap<String, SavedWindowFrame>> {
-    let parsed: BTreeMap<String, serde_json::Value> = serde_json::from_str(raw).ok()?;
-    let mut frames = BTreeMap::new();
-    for (app_id, value) in parsed {
-        if !valid_app_id(&app_id) {
-            continue;
-        }
-        let Ok(legacy) = serde_json::from_value::<LegacyFrame>(value) else {
-            continue;
-        };
-        if !legacy.x.is_finite()
-            || !legacy.y.is_finite()
-            || !legacy.w.is_finite()
-            || !legacy.h.is_finite()
-            || legacy.w < 1.0
-            || legacy.h < 1.0
-        {
-            continue;
-        }
-        let rect = Rect {
-            x: legacy.x.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32,
-            y: legacy.y.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32,
-            width: legacy.w.round().clamp(1.0, u32::MAX as f64) as u32,
-            height: legacy.h.round().clamp(1.0, u32::MAX as f64) as u32,
-        };
-        let state = if legacy.minimized {
-            WindowState::Minimized
-        } else {
-            match legacy.place.as_deref() {
-                Some("maximized") => WindowState::Maximized,
-                Some("left") => WindowState::Left,
-                Some("right") => WindowState::Right,
-                _ => WindowState::Normal,
-            }
-        };
-        frames.insert(
-            app_id.clone(),
-            SavedWindowFrame {
-                rect,
-                state,
-                open: matches!(app_id.as_str(), "files" | "terminal"),
-            },
-        );
-    }
-    Some(frames)
-}
-
-fn valid_app_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 64
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
-
 pub fn app_label<'a>(app_id: &str, fallback: &'a str) -> &'a str {
     match app_id {
         "files" => "Files",
         "terminal" => "Terminal",
-        "preview" | "viewer" => "Preview",
+        "preview" => "Preview",
         "present" => "Present",
         "editor" => "Editor",
         "mounts" => "Mounts",
@@ -276,7 +208,6 @@ pub struct DesktopShellCore {
     layout: LayoutFile,
     save_blocked: bool,
     layout_dirty: bool,
-    pending_legacy_migration: Option<String>,
     loaded_layout_for_seat: bool,
     launcher_open: bool,
     windows: Vec<WindowSummary>,
@@ -298,7 +229,6 @@ impl DesktopShellCore {
             layout,
             save_blocked,
             layout_dirty: false,
-            pending_legacy_migration: None,
             loaded_layout_for_seat: false,
             launcher_open: false,
             windows: Vec::new(),
@@ -439,31 +369,9 @@ impl DesktopShellCore {
     pub fn handle_event(&mut self, event: ClientEvent) -> Vec<ClientReq> {
         let mut reqs = Vec::new();
         match event {
-            ClientEvent::SeatLayoutInit {
-                seat_id,
-                legacy_json,
-            } => {
+            ClientEvent::SeatLayoutInit { seat_id } => {
                 if !seat_id.is_empty() && seat_id.len() <= 64 {
-                    self.seat_id = seat_id.clone();
-                }
-                let already_has_display = self.layout.displays.contains_key(&self.seat_id);
-                if let Some(raw) = legacy_json.as_deref()
-                    && !self.save_blocked
-                {
-                    if !already_has_display {
-                        if let Some(converted) = convert_legacy_os_desktop(raw) {
-                            self.layout.displays.insert(self.seat_id.clone(), converted);
-                            self.layout_dirty = true;
-                            // Defer `LegacyLayoutMigrated` until after atomic disk save succeeds!
-                            self.pending_legacy_migration = Some(self.seat_id.clone());
-                        }
-                    } else {
-                        // Layout already persisted in `~/.config/os/desktop-layout.json`:
-                        // ask the browser to clear any leftover legacy localStorage key.
-                        reqs.push(ClientReq::LegacyLayoutMigrated {
-                            seat_id: self.seat_id.clone(),
-                        });
-                    }
+                    self.seat_id = seat_id;
                 }
                 let frames = self
                     .layout
@@ -623,22 +531,10 @@ impl DesktopShellCore {
         Some(self.layout.clone())
     }
 
-    /// Take the seat id awaiting `LegacyLayoutMigrated` acknowledgement after durable disk save.
-    pub fn take_pending_legacy_migration(&mut self) -> Option<String> {
-        if self.save_blocked {
-            self.pending_legacy_migration = None;
-            return None;
-        }
-        self.pending_legacy_migration.take()
-    }
-
-    /// Re-mark layout dirty and preserve any pending legacy migration when a disk save fails.
-    pub fn restore_pending_save(&mut self, pending_legacy: Option<String>) {
+    /// Retry the latest layout after a disk save fails.
+    pub fn restore_pending_save(&mut self) {
         if !self.save_blocked {
             self.layout_dirty = true;
-            if self.pending_legacy_migration.is_none() {
-                self.pending_legacy_migration = pending_legacy;
-            }
         }
     }
 }
@@ -646,6 +542,33 @@ impl DesktopShellCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn terminal_window_list(seat_id: &str, width: u32) -> ClientEvent {
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width,
+            height: 400,
+        };
+        ClientEvent::WindowList {
+            windows: vec![WindowSummary {
+                surface_id: 1,
+                app_id: Some("terminal".into()),
+                title: "Terminal".into(),
+                role: SurfaceRole::Window,
+                rect,
+                normal: rect,
+                state: WindowState::Normal,
+                focused: true,
+                visible: true,
+                z_index: 1,
+            }],
+            bounds: rect,
+            compact: false,
+            fullscreen: false,
+            seat_id: seat_id.into(),
+        }
+    }
 
     #[test]
     fn schema_version_reset_older_and_refuse_newer_without_overwrite() {
@@ -664,125 +587,51 @@ mod tests {
             LayoutLoadOutcome::ResetOlder(0)
         );
 
-        // Newer version (even with unknown future fields!) refuses AND blocks overwrites
-        // and MUST NOT emit LegacyLayoutMigrated.
         let v2 = br#"{"version":2,"future_field":true,"displays":{}}"#;
         let outcome = parse_layout_file(v2);
         assert_eq!(outcome, LayoutLoadOutcome::RefusedNewer(2));
         let mut core = DesktopShellCore::new(outcome);
         assert!(core.save_blocked());
-        let reqs = core.handle_event(ClientEvent::SeatLayoutInit {
+        core.handle_event(ClientEvent::SeatLayoutInit {
             seat_id: "seat0".into(),
-            legacy_json: Some(r#"{"terminal":{"x":12,"y":34,"w":500,"h":400}}"#.into()),
         });
-        assert!(
-            !reqs
-                .iter()
-                .any(|r| matches!(r, ClientReq::LegacyLayoutMigrated { .. }))
-        );
+        core.handle_event(terminal_window_list("seat0", 800));
+        core.restore_pending_save();
+        assert!(core.layout().displays.is_empty());
         assert!(core.take_dirty_layout().is_none());
-        assert!(core.take_pending_legacy_migration().is_none());
     }
 
     #[test]
-    fn convert_legacy_os_desktop_and_atomic_multi_display_persistence() {
-        let raw = r#"{
-            "terminal": {"x": 440.4, "y": 10.2, "w": 800.0, "h": 580.0, "place": "free", "minimized": false},
-            "files": {"x": 10, "y": 10, "w": 420, "h": 580, "place": "left", "minimized": false},
-            "viewer": {"x": 120, "y": 40, "w": 700, "h": 500, "place": "maximized", "minimized": true},
-            "bad": {"x": 0, "y": 0, "w": 0, "h": 100}
-        }"#;
-        let converted = convert_legacy_os_desktop(raw).unwrap();
-        assert_eq!(converted.len(), 3);
-        assert_eq!(
-            converted["terminal"],
-            SavedWindowFrame {
-                rect: Rect {
-                    x: 440,
-                    y: 10,
-                    width: 800,
-                    height: 580,
-                },
-                state: WindowState::Normal,
-                open: true,
-            }
-        );
-        assert_eq!(converted["files"].state, WindowState::Left);
-        assert_eq!(converted["viewer"].state, WindowState::Minimized);
-
+    fn atomic_multi_display_persistence() {
         let dir = std::env::temp_dir().join(format!("os-l5b-layout-{}", std::process::id()));
-        let path = dir.join(".config/os/desktop-layout.json");
+        let path = dir.join(LAYOUT_REL_PATH);
         let _ = fs::remove_dir_all(&dir);
+        let displays = [("display-1280x720", 800), ("display-412x915", 412)];
 
-        let mut core = DesktopShellCore::new(load_layout_file(&path));
-        let reqs = core.handle_event(ClientEvent::SeatLayoutInit {
-            seat_id: "display-1280x720".into(),
-            legacy_json: Some(raw.into()),
-        });
-        // LegacyLayoutMigrated is deferred until after durable atomic save succeeds.
-        assert!(
-            !reqs
-                .iter()
-                .any(|r| matches!(r, ClientReq::LegacyLayoutMigrated { .. }))
-        );
-        assert!(reqs.iter().any(|r| matches!(
-            r,
-            ClientReq::SetSavedLayout { seat_id, frames }
-                if seat_id == "display-1280x720" && frames.contains_key("terminal")
-        )));
-        let to_save = core.take_dirty_layout().unwrap();
-        let pending_seat = core.take_pending_legacy_migration();
-        assert_eq!(pending_seat.as_deref(), Some("display-1280x720"));
-        save_layout_file_atomic(&path, &to_save).unwrap();
+        for (seat_id, width) in displays {
+            let mut core = DesktopShellCore::new(load_layout_file(&path));
+            core.handle_event(ClientEvent::SeatLayoutInit {
+                seat_id: seat_id.into(),
+            });
+            core.handle_event(terminal_window_list(seat_id, width));
+            let snapshot = core.take_dirty_layout().unwrap();
+            core.restore_pending_save();
+            assert_eq!(core.take_dirty_layout().unwrap(), snapshot);
+            save_layout_file_atomic(&path, &snapshot).unwrap();
+        }
 
-        // Reload: now that display-1280x720 is already durably on disk, a leftover legacy key
-        // immediately receives LegacyLayoutMigrated.
-        let reloaded = load_layout_file(&path);
-        let mut reloaded_core = DesktopShellCore::new(reloaded.clone());
-        let follow = reloaded_core.handle_event(ClientEvent::SeatLayoutInit {
-            seat_id: "display-1280x720".into(),
-            legacy_json: Some(raw.into()),
-        });
-        assert!(follow.iter().any(|r| matches!(
-            r,
-            ClientReq::LegacyLayoutMigrated { seat_id } if seat_id == "display-1280x720"
-        )));
-
-        // Add a second independent display seat.
-        let LayoutLoadOutcome::Loaded(mut file) = reloaded else {
-            panic!("expected loaded v1 layout");
-        };
-        file.displays.insert(
-            "display-412x915".into(),
-            BTreeMap::from([(
-                "terminal".into(),
-                SavedWindowFrame {
-                    rect: Rect {
-                        x: 0,
-                        y: 0,
-                        width: 412,
-                        height: 820,
-                    },
-                    state: WindowState::Normal,
-                    open: true,
-                },
-            )]),
-        );
-        save_layout_file_atomic(&path, &file).unwrap();
-        let LayoutLoadOutcome::Loaded(final_file) = load_layout_file(&path) else {
-            panic!("expected reloaded multi-display file");
-        };
-        assert_eq!(
-            final_file.displays["display-1280x720"]["terminal"].rect.x,
-            440
-        );
-        assert_eq!(
-            final_file.displays["display-412x915"]["terminal"]
-                .rect
-                .width,
-            412
-        );
-        let _ = fs::remove_dir_all(&dir);
+        let mut reloaded = DesktopShellCore::new(load_layout_file(&path));
+        for (seat_id, width) in displays {
+            let reqs = reloaded.handle_event(ClientEvent::SeatLayoutInit {
+                seat_id: seat_id.into(),
+            });
+            assert!(reqs.iter().any(|req| matches!(
+                req, ClientReq::SetSavedLayout { seat_id: id, frames }
+                    if id == seat_id && frames["terminal"].rect.width == width
+            )));
+        }
+        assert!(reloaded.take_dirty_layout().is_none());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -794,7 +643,6 @@ mod tests {
 
         let _ = core.handle_event(ClientEvent::SeatLayoutInit {
             seat_id: "seat0".into(),
-            legacy_json: None,
         });
         let reqs = core.handle_event(ClientEvent::WindowList {
             windows: vec![
@@ -859,7 +707,7 @@ mod tests {
         ));
 
         // Toggling focused terminal minimizes it; toggling unfocused files focuses it;
-        // toggling closed viewer launches it.
+        // toggling closed preview launches it.
         let r1 = core.handle_event(ClientEvent::ShellInput {
             action: ShellAction::ToggleApp {
                 app_id: "terminal".into(),
@@ -878,12 +726,12 @@ mod tests {
         }));
         let r3 = core.handle_event(ClientEvent::ShellInput {
             action: ShellAction::ToggleApp {
-                app_id: "viewer".into(),
+                app_id: "preview".into(),
             },
         });
         assert!(r3.contains(&ClientReq::ShellCommand {
             action: ShellAction::Launch {
-                app_id: "viewer".into()
+                app_id: "preview".into()
             }
         }));
         let r4 = core.handle_event(ClientEvent::ShellInput {

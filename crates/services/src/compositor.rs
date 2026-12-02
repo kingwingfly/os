@@ -12,7 +12,6 @@ const MAX_PENDING_PER_UID: usize = 4;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_APP_ID_LEN: usize = 64;
 const MAX_SEAT_ID_LEN: usize = 64;
-const MAX_LEGACY_JSON_LEN: usize = 65_536;
 #[derive(Debug)]
 pub enum Output {
     Display(DisplayCmd),
@@ -63,7 +62,7 @@ pub struct CompositorCore {
     shell_subscribers: BTreeSet<u32>,
     seat_id: String,
     saved_layout: BTreeMap<String, SavedWindowFrame>,
-    pending_layout_init: Option<(String, Option<String>)>,
+    pending_layout_init: Option<String>,
     fullscreen: bool,
     fullscreen_surface: Option<SurfaceId>,
     pinned_assets: BTreeMap<SurfaceId, BTreeSet<u64>>,
@@ -663,14 +662,9 @@ impl CompositorCore {
                 self.shell_subscribers.insert(pid);
                 let wl = self.window_list_event();
                 self.output.push(Output::Client(pid, wl));
-                if let Some((seat_id, legacy_json)) = self.pending_layout_init.clone() {
-                    self.output.push(Output::Client(
-                        pid,
-                        ClientEvent::SeatLayoutInit {
-                            seat_id,
-                            legacy_json,
-                        },
-                    ));
+                if let Some(seat_id) = self.pending_layout_init.clone() {
+                    self.output
+                        .push(Output::Client(pid, ClientEvent::SeatLayoutInit { seat_id }));
                 }
                 Ok(ClientEvent::Ok)
             }
@@ -796,17 +790,6 @@ impl CompositorCore {
                 self.display(DisplayCmd::ShellState { state });
                 Ok(ClientEvent::Ok)
             }
-            LegacyLayoutMigrated { seat_id } => {
-                if !self.is_panel_peer(pid) {
-                    return Err(Errno::EPERM);
-                }
-                if !valid_identifier(&seat_id, MAX_SEAT_ID_LEN) {
-                    return Err(Errno::EINVAL);
-                }
-                self.pending_layout_init = Some((seat_id.clone(), None));
-                self.display(DisplayCmd::LegacyLayoutMigrated { seat_id });
-                Ok(ClientEvent::Ok)
-            }
             CreateSurface { mut spec } => {
                 if !self.has_role(pid, spec.role) {
                     return Err(Errno::EPERM);
@@ -828,31 +811,22 @@ impl CompositorCore {
                 {
                     return Err(Errno::EINVAL);
                 }
-                let (document, compat_app) = match &spec.kind {
-                    SurfaceKind::Document(source) => {
-                        (Some(verify_document(source, &load(source)?)?), None)
-                    }
-                    SurfaceKind::Pixel => (None, None),
+                let document = match &spec.kind {
+                    SurfaceKind::Document(source) => Some(verify_document(source, &load(source)?)?),
+                    SurfaceKind::Pixel => None,
                     SurfaceKind::Host { component } => {
-                        if spec.role == SurfaceRole::Window {
-                            // L6c-2: all built-in windows (Terminal, Files, Mounts, Editor, Preview)
-                            // run as ordinary GUI Document processes; Window Host compat is retired.
-                            let _ = component;
+                        let expected = match spec.role {
+                            SurfaceRole::Panel => "panel",
+                            SurfaceRole::Background => "background",
+                            SurfaceRole::Launcher => "launcher",
+                            SurfaceRole::Greeter => "greeter",
+                            SurfaceRole::Lock => "lock",
+                            SurfaceRole::Window => return Err(Errno::EPERM),
+                        };
+                        if !self.host_kind_peers.contains(&pid) || component != expected {
                             return Err(Errno::EPERM);
-                        } else {
-                            let expected = match spec.role {
-                                SurfaceRole::Panel => "panel",
-                                SurfaceRole::Background => "background",
-                                SurfaceRole::Launcher => "launcher",
-                                SurfaceRole::Greeter => "greeter",
-                                SurfaceRole::Lock => "lock",
-                                SurfaceRole::Window => unreachable!(),
-                            };
-                            if !self.host_kind_peers.contains(&pid) || component != expected {
-                                return Err(Errno::EPERM);
-                            }
-                            (None, Some(component.clone()))
                         }
+                        None
                     }
                 };
                 let id = self.id()?;
@@ -923,7 +897,6 @@ impl CompositorCore {
                     role,
                     rect: map_rect,
                     document,
-                    compat_app,
                     app_id,
                     generation: 1,
                 });
@@ -2170,25 +2143,17 @@ impl CompositorCore {
                     ));
                 }
             }
-            SeatLayoutInit {
-                seat_id,
-                legacy_json,
-            } => {
-                if !valid_identifier(&seat_id, MAX_SEAT_ID_LEN)
-                    || legacy_json
-                        .as_ref()
-                        .is_some_and(|s| s.len() > MAX_LEGACY_JSON_LEN)
-                {
+            SeatLayoutInit { seat_id } => {
+                if !valid_identifier(&seat_id, MAX_SEAT_ID_LEN) {
                     return Err(Errno::EINVAL);
                 }
                 self.seat_id = seat_id.clone();
-                self.pending_layout_init = Some((seat_id.clone(), legacy_json.clone()));
+                self.pending_layout_init = Some(seat_id.clone());
                 for pid in self.shell_subscribers.iter().copied().collect::<Vec<_>>() {
                     self.output.push(Output::Client(
                         pid,
                         ClientEvent::SeatLayoutInit {
                             seat_id: seat_id.clone(),
-                            legacy_json: legacy_json.clone(),
                         },
                     ));
                 }
@@ -2578,16 +2543,6 @@ fn validate_portal_request(request: &PortalRequest) -> Result<()> {
                 }
                 Ok(())
             }
-            AccountPortalAction::SetCloudBootPref { pref } => {
-                if let Some(p) = pref {
-                    validate_portal_str(&p.org_slug, 64, false)?;
-                    validate_portal_str(&p.namespace_slug, 64, false)?;
-                    validate_portal_str(&p.sysroot_slug, 64, false)?;
-                    validate_portal_str(&p.sysroot_id, 128, false)?;
-                    validate_portal_str(&p.mode, 32, false)?;
-                }
-                Ok(())
-            }
             AccountPortalAction::SetBreakGlass { .. } => Ok(()),
         },
         PortalRequest::Desktop { action } => match action {
@@ -2773,7 +2728,7 @@ fn default_app_rect(app_id: Option<&str>, b: Rect) -> Rect {
             width: term_w,
             height: full_h,
         },
-        Some("preview") | Some("viewer") => {
+        Some("preview") => {
             let w = ((b.width as f64) * 0.78).round().clamp(320.0, 1024.0) as u32;
             let max_h = usable_h.saturating_sub(24).max(220) as f64;
             let h = ((usable_h as f64) * 0.84).round().clamp(220.0, max_h) as u32;
@@ -3915,14 +3870,14 @@ mod tests {
         .unwrap();
         assert!(!s.host.modal.get());
 
-        // L6c-2: ALL built-in Window compat apps (`terminal`, `files`, `mounts`, `editor`, `viewer`)
+        // L6c-2: ALL built-in Window compat apps (`terminal`, `files`, `mounts`, `editor`, `preview`)
         // are retired; even compat proxy gets EPERM for every Window SurfaceKind::Host,
         // privileged roles, and shell RPCs.
         assert_eq!(
             s.req(
                 compat_pid,
                 ClientReq::CreateSurface {
-                    spec: host_spec(SurfaceRole::Window, "viewer", Some("viewer"))
+                    spec: host_spec(SurfaceRole::Window, "preview", Some("preview"))
                 }
             ),
             Err(Errno::EPERM)
@@ -4891,9 +4846,9 @@ mod tests {
     }
 
     #[test]
-    fn l6c_preview_fullscreen_stream_asset_and_viewer_host_eperm() {
+    fn l6c_preview_fullscreen_stream_asset_and_host_eperm() {
         let mut s = Suite::new();
-        // L6c-2 / L6d: no peer can create a Host `viewer` surface.
+        // L6c-2 / L6d: no peer can create a Host `preview` surface.
         s.core.grant_peer(peer(9), PeerGrants::default()).unwrap();
         s.hello(9);
         assert_eq!(
@@ -4903,9 +4858,9 @@ mod tests {
                     spec: SurfaceSpec {
                         role: SurfaceRole::Window,
                         kind: SurfaceKind::Host {
-                            component: "viewer".into(),
+                            component: "preview".into(),
                         },
-                        title: "Viewer".into(),
+                        title: "Preview".into(),
                         rect: Rect {
                             x: 0,
                             y: 0,
@@ -4918,7 +4873,7 @@ mod tests {
                         },
                         max_size: None,
                         resizable: true,
-                        app_id: Some("viewer".into()),
+                        app_id: Some("preview".into()),
                     },
                 },
             ),

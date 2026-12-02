@@ -17,7 +17,6 @@ pub struct HeadlessHostAdapter {
     lease_origin: Cell<Option<Rect>>,
     pub shell_state: RefCell<Option<ShellStateView>>,
     pub launched: RefCell<Vec<String>>,
-    pub migrated_seats: RefCell<Vec<String>>,
     pub ready_seats: RefCell<Vec<String>>,
     pub commands: RefCell<Vec<DisplayCmd>>,
 }
@@ -120,9 +119,6 @@ impl GuiHostSink for HeadlessHostAdapter {
             DisplayCmd::LaunchApp { app_id } => {
                 self.launched.borrow_mut().push(app_id.clone());
             }
-            DisplayCmd::LegacyLayoutMigrated { seat_id } => {
-                self.migrated_seats.borrow_mut().push(seat_id.clone());
-            }
             DisplayCmd::LayoutReady { seat_id } => {
                 self.ready_seats.borrow_mut().push(seat_id.clone());
             }
@@ -136,7 +132,6 @@ impl GuiHostSink for HeadlessHostAdapter {
                 self.lease_origin.take();
                 self.shell_state.take();
                 self.launched.borrow_mut().clear();
-                self.migrated_seats.borrow_mut().clear();
                 self.ready_seats.borrow_mut().clear();
             }
             _ => {}

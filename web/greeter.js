@@ -13,29 +13,20 @@ let lastWho;
 let session, boot;
 let controlsInspected = false;
 
-const DEFAULT_CLOUD_SCOPE = {
-  cloud_fs: true,
-  devices: ['archive', 'media', 'snd'],
-  containers: true,
-  relay: false,
-  volumes: false,
-  volume_ids: [],
-  volumes_ro: false,
-};
-
-function parseScope(scopeJson) {
-  if (typeof scopeJson === 'string' && scopeJson.trim()) {
-    try {
-      const parsed = JSON.parse(scopeJson);
-      if (parsed && typeof parsed === 'object') return parsed;
-    } catch { /* fall back to default scope */ }
+function parseScope(scopeJson, mode) {
+  if (mode === 'guest' && (scopeJson == null || (typeof scopeJson === 'string' && !scopeJson.trim()))) return null;
+  if (typeof scopeJson !== 'string' || !scopeJson.trim()) throw new TypeError('Choose the requested Cloud scopes.');
+  const scope = JSON.parse(scopeJson);
+  if (!scope || Object.getPrototypeOf(scope) !== Object.prototype) throw new TypeError('Cloud scope must be an object.');
+  for (const [key, value] of Object.entries(scope)) {
+    if (['cloud_fs', 'containers', 'relay', 'volumes', 'volumes_ro'].includes(key) && typeof value === 'boolean') continue;
+    if (['devices', 'volume_ids'].includes(key) && Array.isArray(value) && value.every(v => typeof v === 'string')) continue;
+    throw new TypeError(`Invalid requested Cloud scope field "${key}".`);
   }
-  return DEFAULT_CLOUD_SCOPE;
+  return scope;
 }
 
-let pendingScope = DEFAULT_CLOUD_SCOPE;
-
-function setPendingCloudAttach(payload, scope = pendingScope) {
+function setPendingCloudAttach(payload, scope) {
   try {
     if (!payload) {
       sessionStorage.removeItem('os-cloud-pending-attach');
@@ -48,12 +39,12 @@ function setPendingCloudAttach(payload, scope = pendingScope) {
       cloudUid: uid,
       cloudGid: typeof payload.gid === 'number' && Number.isInteger(payload.gid) ? payload.gid : uid,
       cloudGroups: Array.isArray(payload.groups) ? payload.groups : [],
-      scope: scope && typeof scope === 'object' ? scope : DEFAULT_CLOUD_SCOPE,
+      scope,
     }));
   } catch { /* ignore storage restrictions */ }
 }
 
-async function greeterCall(op, args) {
+async function greeterCall(op, args, scope) {
   if (op && typeof op === 'object') {
     if ('login_session' in op) return kernelCall('login_session_action', { action: op.login_session.action });
     if ('machine_init' in op) return kernelCall('machine_init_action', { action: op.machine_init.action });
@@ -71,7 +62,7 @@ async function greeterCall(op, args) {
       uid: body.uid,
       gid: body.gid,
       groups: body.groups,
-    });
+    }, scope);
     return body;
   }
   if (op === 'logout') {
@@ -160,15 +151,15 @@ window.osGreeter = {
     }
     windows?.postMessage('changed');
   },
-  enter: (mode, target, username, password, scopeJson) => {
-    pendingScope = parseScope(scopeJson);
+  enter: async (mode, target, username, password, scopeJson) => {
+    setPendingCloudAttach(null);
+    const scope = parseScope(scopeJson, mode);
     if (mode === 'current') {
-      setPendingCloudAttach(lastWho?.signed_in ? lastWho : null, pendingScope);
-    } else if (mode === 'guest') {
-      setPendingCloudAttach(null);
+      setPendingCloudAttach(lastWho?.signed_in ? lastWho : null, scope);
     }
     return enterSession({ mode, target, username, password, expected }, {
-      call: greeterCall, changed: () => windows?.postMessage('changed'), navigate: path => location.replace(path),
+      call: (op, args) => greeterCall(op, args, scope),
+      changed: () => windows?.postMessage('changed'), navigate: path => location.replace(path),
     });
   },
 };

@@ -808,82 +808,176 @@ const STAGE0_RPCS = new Set([
   'stage0_cloud_sign_in',
 ]);
 
+function stage0CloudStatus() {
+  try { return JSON.parse(kernel.cloud_status()); } catch { return null; }
+}
+
 function waitForStage0Choice(state) {
   currentBootStage = 'stage0_menu';
   stage0BootInFlight = false;
-  stage0PausedState = state;
+  stage0PausedState = { ...state, cloudSignedIn: stage0CloudStatus()?.signed_in === true };
   const choice = new Promise((resolve, reject) => { stage0SelectionWait = { resolve, reject }; });
-  broadcast({ v: VERSION, type: 'event', event: 'stage0-menu', value: state });
+  broadcast({ v: VERSION, type: 'event', event: 'stage0-menu', value: stage0PausedState });
   return choice;
 }
 
-function extractEntryCmdline(espInfo, choice, bootOverride) {
-  const overrideCmd = choice?.cmdlineOverride ?? bootOverride?.cmdlineOverride ?? null;
-  if (typeof overrideCmd === 'string' && overrideCmd.trim()) return overrideCmd.trim();
-  const entryObj = choice?.bootEntryOverride ?? bootOverride?.bootEntryOverride ?? null;
-  if (entryObj) {
-    return Array.isArray(entryObj.options) ? entryObj.options.join(' ') : String(entryObj.options ?? '');
+function extractEntryCmdline(espInfo, choice) {
+  const id = typeof choice.bootEntry === 'string' ? choice.bootEntry.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '') : '';
+  const entry = choice.bootEntryOverride ?? (id
+    ? espInfo?.entries?.find(e => e.id === id)
+    : espInfo?.selected);
+  return Array.isArray(entry?.options) ? entry.options.join(' ') : String(entry?.options ?? '');
+}
+
+function parseBootCmdline(cmdline) {
+  let root = '', rootflags = '', readOnly = false;
+  for (const token of String(cmdline ?? '').split(/\p{White_Space}+/u)) {
+    if (token.startsWith('root=')) root = token.slice(5);
+    else if (token.startsWith('rootflags=')) rootflags = token.slice(10);
+    else if (token === 'ro' || token === 'rw') readOnly = token === 'ro';
   }
-  const targetId = choice?.bootEntry ?? bootOverride?.bootEntry ?? null;
-  if (targetId && Array.isArray(espInfo?.entries)) {
-    const found = espInfo.entries.find(e => e.id === targetId);
-    if (found) return Array.isArray(found.options) ? found.options.join(' ') : String(found.options ?? '');
+  for (const rawFlag of rootflags.split(',')) {
+    const flag = rawFlag.trim();
+    if (flag === 'ro' || flag === 'rw') readOnly = flag === 'ro';
   }
-  const sel = espInfo?.selected;
-  if (sel) return Array.isArray(sel.options) ? sel.options.join(' ') : String(sel.options ?? '');
-  return '';
+  const target = { root, rootflags, readOnly, backing: null };
+  const match = /^(cloudfs:|cowfs:sr:|oci:sr:)(.*)$/.exec(root);
+  if (!match) return target;
+  const coords = match[2] === 'default' ? ['default', 'default', 'default']
+    : match[2].replace(/^sr:/, '').split(':');
+  if (coords.length !== 3 || !coords.every(s => /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/.test(s))) return target;
+  const [orgSlug, nsSlug, slug] = coords;
+  return { ...target, backing: match[1].split(':')[0], orgSlug, nsSlug, slug };
+}
+
+function findBootSysroot(target, sysroots) {
+  return Array.isArray(sysroots) && target.backing
+    ? sysroots.find(sr => sr?.backing === target.backing && sr.org_slug === target.orgSlug
+      && sr.namespace_slug === target.nsSlug && sr.slug === target.slug)
+    : undefined;
+}
+
+function imageRepository(imageRef) {
+  if (typeof imageRef !== 'string') return null;
+  const ref = imageRef.replace(/^oci:/, '').trim();
+  const match = /^([^:@]+)(?:@sha256:[0-9a-f]{64}|:[A-Za-z0-9_][A-Za-z0-9._-]{0,127})$/.exec(ref);
+  const repo = match?.[1];
+  return repo && repo.length <= 255 && repo.split('/').every(s => /^[a-z0-9]+(?:(?:\.|_{1,2}|-+)[a-z0-9]+)*$/.test(s))
+    ? repo : null;
+}
+
+function bootCloudScope({ backing, readOnly }, volumeId, imageRef) {
+  const volumes = backing === 'cowfs';
+  if (volumes && (typeof volumeId !== 'string' || !volumeId.trim())) {
+    throw new Error('The selected CowFS sysroot has no resolved volume ID.');
+  }
+  const registryPull = backing === 'oci';
+  const repo = registryPull && imageRepository(imageRef);
+  return {
+    cloud_fs: backing === 'cloudfs',
+    volumes,
+    volume_ids: volumes ? [volumeId] : [],
+    volumes_ro: volumes ? readOnly : true,
+    devices: [],
+    containers: false,
+    relay: false,
+    registry_pull: registryPull,
+    ...(registryPull ? { registry_repos: repo ? [repo] : [] } : {}),
+    sysroot_ro: registryPull || readOnly,
+  };
+}
+
+function validStage0Scope(scope, { allowIssuedMeta = false } = {}) {
+  if (!scope || typeof scope !== 'object' || Array.isArray(scope)) return false;
+  const proto = Object.getPrototypeOf(scope);
+  if (proto !== Object.prototype && proto !== null) return false;
+  for (const [key, value] of Object.entries(scope)) {
+    switch (key) {
+      case 'cloud_fs': case 'volumes': case 'volumes_ro': case 'registry_pull': case 'sysroot_ro':
+        if (typeof value !== 'boolean') return false;
+        break;
+      case 'volume_ids': case 'registry_repos':
+        if (!Array.isArray(value) || !Array.from(value).every(s => typeof s === 'string' && s.trim().length > 0)) return false;
+        break;
+      case 'devices': case 'cluster_prefixes':
+        if (!Array.isArray(value) || value.length) return false;
+        break;
+      case 'containers': case 'relay': case 'registry_push':
+      case 'cluster_read': case 'cluster_write': case 'cluster_watch': case 'cluster_lease': case 'cluster_compact':
+        if (value !== false) return false;
+        break;
+      case 'policy_epoch':
+        if (!allowIssuedMeta || (value !== null && (!Number.isInteger(value) || value < 0))) return false;
+        break;
+      case 'cluster_node_id': case 'net': case 'overlay': case 'org_id': case 'namespace_id': case 'sysroot_id':
+        if (!allowIssuedMeta || value !== null) return false;
+        break;
+      default: return false;
+    }
+  }
+  return !scope.volumes || (scope.volume_ids?.length > 0);
+}
+
+function matchesBootScope(current, wanted) {
+  if (!validStage0Scope(current, { allowIssuedMeta: true })) return false;
+  // RemoteScope omits empty devices/repositories and a false sysroot_ro on the wire.
+  return Object.entries({ registry_repos: [], ...wanted }).every(([key, value]) => {
+    if (!Array.isArray(value)) return (current[key] ?? false) === value;
+    const actual = current[key] ?? [];
+    return actual.length === value.length && value.every((id, i) => id === actual[i]);
+  });
 }
 
 async function prepareCloudForCmdline(cmdline, choice) {
-  const m = String(cmdline || '').match(/(?:^|\s)root=(cloudfs|cowfs|oci):sr:([^:\s]+):([^:\s]+):([^\s]+)/);
-  if (!m) return {};
-  const [, backing, orgSlug, nsSlug, slug] = m;
-  const wantVolumes = backing === 'cowfs' || backing === 'oci';
-  const readOnly = /(?:^|\s)ro(?:\s|$)/.test(cmdline);
-  let volumeId = choice?.cloudVolumeId ?? null;
-  let tenant = choice?.cloudTenant ?? null;
-  let currentCloud = null;
-  try { currentCloud = JSON.parse(kernel.cloud_status()); } catch {}
-  if (currentCloud?.signed_in && volumeId && !wantVolumes) {
-    return { cloudVolumeId: volumeId, cloudTenant: tenant };
+  const target = parseBootCmdline(cmdline);
+  if (!target.backing) return {};
+  const current = stage0CloudStatus();
+  let volumeId = choice?.cloudVolumeId;
+  let tenant = choice?.cloudTenant;
+  let imageRef = choice?.cloudImageRef;
+  const volumeOptions = () => target.backing === 'cowfs' ? { cloudVolumeId: volumeId, cloudTenant: tenant } : {};
+  const hasVolume = () => typeof volumeId === 'string' && volumeId.trim().length > 0;
+  const alreadyScoped = scope => current?.signed_in === true && matchesBootScope(current.scope, scope);
+  if (target.backing !== 'cowfs' || hasVolume()) {
+    const scope = bootCloudScope(target, volumeId, imageRef);
+    if ((target.backing !== 'oci' || scope.registry_repos.length) && alreadyScoped(scope)) return volumeOptions();
   }
+
+  let ctx;
   try {
     const res = await fetch('/api/cloud/context');
-    if (!res.ok) return {};
-    const ctx = await res.json();
-    if (!ctx?.signed_in) return {};
-    const sr = Array.isArray(ctx.sysroots)
-      ? ctx.sysroots.find(s => s.org_slug === orgSlug && s.namespace_slug === nsSlug && s.slug === slug)
-      : null;
-    if (sr) {
-      volumeId = sr.volume_id || sr.id || volumeId;
-      tenant = sr.tenant || tenant;
-    }
-    if (!currentCloud?.signed_in || (wantVolumes && !currentCloud?.scope?.volumes)) {
-      const scope = {
-        cloud_fs: true,
-        devices: ['archive', 'media', 'snd'],
-        containers: true,
-        relay: false,
-        volumes: wantVolumes,
-        volume_ids: wantVolumes && volumeId ? [volumeId] : [],
-        volumes_ro: readOnly,
-      };
+    if (res.ok) ctx = await res.json();
+    else if (res.status !== 401 && res.status !== 403) throw new Error(`HTTP ${res.status}`);
+  } catch (err) {
+    return { failure: { kind: 'cloud_offline', message: `Cannot load Cloud context: ${err.message}` } };
+  }
+  if (ctx?.signed_in !== true) {
+    return { failure: { kind: 'cloud_auth_required', message: 'Sign in to boot the selected Cloud sysroot.' } };
+  }
+  const sr = findBootSysroot(target, ctx.sysroots);
+  if (sr) {
+    volumeId = sr.volume_id;
+    tenant = sr.tenant;
+    imageRef = sr.image_ref;
+  }
+  if (target.backing === 'cowfs' && !hasVolume()) {
+    return { failure: { kind: 'volume_missing', message: 'The selected CowFS sysroot has no resolved volume ID.' } };
+  }
+  const scope = bootCloudScope(target, volumeId, imageRef);
+  if (!alreadyScoped(scope)) {
+    try {
       await kernel.cloud_sign_in(
         String(ctx.username ?? 'user'),
-        Number(ctx.uid ?? 1000),
-        Number(ctx.gid ?? ctx.uid ?? 1000),
+        Number(ctx.uid),
+        Number(ctx.gid ?? ctx.uid),
         JSON.stringify(Array.isArray(ctx.groups) ? ctx.groups : []),
         JSON.stringify(scope),
       );
+    } catch (err) {
+      return { failure: { kind: 'cloud_auth_required', message: `Cloud sign-in failed: ${failure(err).detail}` } };
     }
-    return {
-      ...(volumeId ? { cloudVolumeId: volumeId } : {}),
-      ...(tenant ? { cloudTenant: tenant } : {}),
-    };
-  } catch {
-    return {};
   }
+  return volumeOptions();
 }
 
 function boot(bootOverride = null) {
@@ -1000,19 +1094,39 @@ function boot(bootOverride = null) {
           stage0BootInFlight = true;
           stage0PausedState = null;
           const effectiveOverride = pendingChoice ?? bootOverride ?? {};
-          const cmdline = extractEntryCmdline(espInfo, pendingChoice, bootOverride);
-          const cloudMeta = await prepareCloudForCmdline(cmdline, effectiveOverride);
+          if (pendingChoice && !pendingChoice.bootEntryOverride && typeof pendingChoice.cmdlineOverride !== 'string') {
+            // The loader default, one-shot, or ESP entry may have changed while the menu was open.
+            try {
+              espInfo = JSON.parse(await kernel.stage0_inspect(cowfsStore, profile ? JSON.stringify(profile) : undefined));
+            } catch { /* retain prior espInfo */ }
+          }
+          const entryCmdline = extractEntryCmdline(espInfo, effectiveOverride);
+          const cmdline = typeof effectiveOverride.cmdlineOverride === 'string' ? effectiveOverride.cmdlineOverride : entryCmdline;
+          const target = parseBootCmdline(cmdline);
+          // A URL cmdline can replace the sysroot of a stored one-shot entry and its Cloud metadata.
+          const replacedRoot = !pendingChoice && (effectiveOverride.bootEntryOverride || effectiveOverride.bootEntry)
+            && cmdline !== entryCmdline && target.root !== parseBootCmdline(entryCmdline).root;
+          const cloudMeta = await prepareCloudForCmdline(cmdline, replacedRoot ? null : effectiveOverride);
           const attemptOpts = {
             ...(bootOptsCached ?? {}),
             ...(effectiveOverride.bootEntry ? { bootEntry: effectiveOverride.bootEntry } : {}),
             ...(effectiveOverride.bootEntryOverride ? { bootEntryOverride: effectiveOverride.bootEntryOverride } : {}),
-            ...(effectiveOverride.cmdlineOverride ? { cmdlineOverride: effectiveOverride.cmdlineOverride } : {}),
+            ...(typeof effectiveOverride.cmdlineOverride === 'string' ? { cmdlineOverride: effectiveOverride.cmdlineOverride } : {}),
             ...(cloudMeta.cloudVolumeId ? { cloudVolumeId: cloudMeta.cloudVolumeId } : {}),
             ...(cloudMeta.cloudTenant ? { cloudTenant: cloudMeta.cloudTenant } : {}),
           };
 
           const needsFirstUuid = Boolean(profile?.root?.cow_fs && !profile.root.cow_fs.volume_uuid);
-          if (needsFirstUuid && !cmdline.includes('root=cloudfs:') && !cmdline.includes('root=cowfs:sr:') && !cmdline.includes('root=oci:sr:')) {
+          if (cloudMeta.failure) {
+            bootRes = {
+              stage: 'stage0_menu',
+              stage1_failure: {
+                ...cloudMeta.failure,
+                root_spec: target.root,
+                entry_id: effectiveOverride.bootEntryOverride?.id ?? effectiveOverride.bootEntry ?? espInfo?.selected?.id,
+              },
+            };
+          } else if (needsFirstUuid && !target.backing) {
             bootRes = await bootProfileStore.withProvisionLock(async () => {
               const freshProfile = await bootProfileStore.load();
               const res = await runBoot(freshProfile, attemptOpts);
@@ -1054,6 +1168,8 @@ function boot(bootOverride = null) {
               paused: true,
               esp: espInfo,
               failure: bootRes.stage1_failure ?? null,
+              bootEntryOverride: effectiveOverride.bootEntryOverride,
+              cmdlineOverride: effectiveOverride.cmdlineOverride,
               timeout: espInfo?.loader?.timeout ?? { seconds: 0 },
               forced: true,
             });
@@ -3806,7 +3922,7 @@ async function handle(port, message) {
             if (stage0PausedState === paused) stage0PausedState = { ...paused, esp: freshEsp };
           } catch {}
         }
-        value = stage0PausedState ?? { paused: false };
+        value = { ...(stage0PausedState ?? { paused: false }), cloudSignedIn: stage0CloudStatus()?.signed_in === true };
       } else if (message.type === 'stage0_boot') {
         if (!stage0SelectionWait) {
           if (stage0BootInFlight) {
@@ -3831,15 +3947,10 @@ async function handle(port, message) {
           Boolean(a.setDefault),
         ));
       } else if (message.type === 'stage0_cloud_sign_in') {
-        const scope = a.scope ?? {
-          cloud_fs: true,
-          devices: ['archive', 'media', 'snd'],
-          containers: true,
-          relay: false,
-          volumes: true,
-          volume_ids: [],
-          volumes_ro: false,
-        };
+        const scope = a.scope;
+        if (!validStage0Scope(scope)) {
+          throw Object.assign(new Error('Invalid Stage 0 Cloud boot scope'), { errno: 'EINVAL' });
+        }
         value = JSON.parse(await kernel.cloud_sign_in(
           String(a.cloudUser ?? ''),
           Number(a.cloudUid ?? 0),

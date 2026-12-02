@@ -467,11 +467,51 @@ chown 1000:1000 /home/user/precious.txt
 
     // 4. Restore format_version = 1 and confirm user data is 100% intact.
     {
-        let store = os_cowfs::native_sqlite::NativeSqliteHeadStore::open(state.path())
-            .expect("re-open NativeSqliteHeadStore");
-        store
-            .set_stored_format_version(1)
-            .expect("restore format_version to 1");
+        use std::ffi::{CString, c_char, c_int, c_void};
+        use std::ptr;
+
+        type Callback =
+            unsafe extern "C" fn(*mut c_void, c_int, *mut *mut c_char, *mut *mut c_char) -> c_int;
+        #[link(name = "sqlite3")]
+        unsafe extern "C" {
+            fn sqlite3_open_v2(
+                filename: *const c_char,
+                db: *mut *mut c_void,
+                flags: c_int,
+                vfs: *const c_char,
+            ) -> c_int;
+            fn sqlite3_exec(
+                db: *mut c_void,
+                sql: *const c_char,
+                callback: Option<Callback>,
+                arg: *mut c_void,
+                errmsg: *mut *mut c_char,
+            ) -> c_int;
+            fn sqlite3_close_v2(db: *mut c_void) -> c_int;
+        }
+
+        const SQLITE_OPEN_READWRITE: c_int = 2;
+        let path = state.path().join("cowfs.sqlite");
+        let filename = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        let sql = c"INSERT OR REPLACE INTO meta (key, value) VALUES ('format_version', '1')";
+        let mut db = ptr::null_mut();
+        // SAFETY: the filename and SQL live through their calls. SQLite owns the handle until close.
+        unsafe {
+            let opened = sqlite3_open_v2(
+                filename.as_ptr(),
+                &mut db,
+                SQLITE_OPEN_READWRITE,
+                ptr::null(),
+            );
+            if opened != 0 {
+                sqlite3_close_v2(db);
+                panic!("opening cowfs.sqlite failed with SQLite status {opened}");
+            }
+            let restored = sqlite3_exec(db, sql.as_ptr(), None, ptr::null_mut(), ptr::null_mut());
+            let closed = sqlite3_close_v2(db);
+            assert_eq!(restored, 0, "restore format_version to 1");
+            assert_eq!(closed, 0, "close cowfs.sqlite");
+        }
     }
 
     {

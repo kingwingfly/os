@@ -151,10 +151,6 @@ pub enum AccountPortalAction {
         #[serde(default)]
         read_only: bool,
     },
-    SetCloudBootPref {
-        #[serde(default)]
-        pref: Option<abi::sysroot::CloudBootPref>,
-    },
     SetBreakGlass {
         disabled: bool,
     },

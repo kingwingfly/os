@@ -70,10 +70,9 @@ async function boot() {
   void attachPendingCloudFromGreeter().catch(() => {});
 }
 const support = executionSupport();
-const legacyManaged = new URLSearchParams(location.search).get('managed') === '1';
-if (!support.supported || legacyManaged) {
+if (!support.supported) {
   const root = document.getElementById('app');
-  root.textContent = legacyManaged ? 'This managed shell link is no longer supported. ' : support.reason + ' ';
+  root.textContent = support.reason + ' ';
   const link = document.createElement('a'); link.href = '/'; link.textContent = 'Open the desktop'; root.append(link);
 } else {
   boot().catch(() => { document.getElementById('app').textContent = 'The shell could not load. Refresh to try again.'; });

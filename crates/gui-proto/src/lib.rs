@@ -398,9 +398,6 @@ pub enum ClientReq {
     PublishShellState {
         state: ShellStateView,
     },
-    LegacyLayoutMigrated {
-        seat_id: String,
-    },
     Portal {
         surface_id: SurfaceId,
         request: PortalRequest,
@@ -551,7 +548,6 @@ pub enum ClientEvent {
     },
     SeatLayoutInit {
         seat_id: String,
-        legacy_json: Option<String>,
     },
     PortalResult {
         surface_id: SurfaceId,
@@ -699,7 +695,6 @@ pub enum InputEvent {
     },
     SeatLayoutInit {
         seat_id: String,
-        legacy_json: Option<String>,
     },
     FullscreenChanged {
         #[serde(default)]
@@ -762,8 +757,6 @@ pub enum DisplayCmd {
         role: SurfaceRole,
         rect: Rect,
         document: Option<VerifiedDocument>,
-        #[serde(default)]
-        compat_app: Option<String>,
         #[serde(default)]
         app_id: Option<String>,
         generation: u32,
@@ -857,9 +850,6 @@ pub enum DisplayCmd {
     },
     LaunchApp {
         app_id: String,
-    },
-    LegacyLayoutMigrated {
-        seat_id: String,
     },
     LayoutReady {
         seat_id: String,
@@ -1052,7 +1042,8 @@ mod tests {
         assert!(matches!(
             map,
             DisplayCmd::Map {
-                compat_app: None,
+                document: None,
+                app_id: None,
                 ..
             }
         ));

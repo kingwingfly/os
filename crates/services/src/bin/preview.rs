@@ -8,7 +8,7 @@
 //! maintains single-instance reuse over `/run/user/<uid>/preview.sock` (unless `--speaker`),
 //! and imports ZERO `gui_*` Wasm functions.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -35,9 +35,9 @@ use os_services::associations::load_effective_associations;
 use os_services::editor::export_filename;
 use os_services::gui_doc::{DocChunkAssembler, chunk_document_message};
 use os_services::preview::{
-    self, ARCHIVE_MAX, AudienceInfo, GAME_MANIFEST_MAX, Kind, LiveAsk, LiveAsking, LiveBarState,
-    LiveSending, LiveVoice, MAX_PREVIEW_ASSEMBLED_BYTES, MAX_PREVIEW_CHUNKS, PDF_MAX,
-    PLACES_REL_PATH, PlacesFile, PlacesLoadOutcome, PreviewControlReply, PreviewControlReq,
+    self, ARCHIVE_MAX, GAME_MANIFEST_MAX, Kind, LiveBarState, LiveSending,
+    MAX_PREVIEW_ASSEMBLED_BYTES, MAX_PREVIEW_CHUNKS, PDF_MAX, PLACES_REL_PATH, PlacesFile,
+    PlacesLoadOutcome, PreviewControlReply, PreviewControlReq,
     PreviewHostMsg, PreviewUiMsg, PreviewViewPayload, SystemOsConfig, TEXT_MAX, group_name,
     load_places_file, load_system_os_config, media_mime_from_name, sanitize_highlight_html,
     sanitize_svg, save_places_file_atomic, to_cloud_path, validate_game_manifest,
@@ -524,15 +524,6 @@ impl SeatConn {
     }
 }
 
-#[derive(Clone, Debug)]
-struct FollowingState {
-    device: String,
-    path: String,
-    owner: String,
-    controller: bool,
-    ended: bool,
-}
-
 enum PendingJob {
     PdfOpen { version: u64 },
     PdfRender { version: u64, req_id: u64 },
@@ -542,23 +533,10 @@ enum PendingJob {
 }
 
 struct ListeningStream {
-    device: String,
     version: String,
-    label: String,
-    is_voice: bool,
     retry_attempt: usize,
     retry_at: Option<Instant>,
     pending_listen_fd: Option<(u32, String)>,
-}
-
-#[allow(dead_code)]
-struct SpeakingState {
-    presentation: String,
-    ask_id: String,
-    granted_fd: Option<u32>,
-    write_fd: Option<u32>,
-    device: Option<String>,
-    stream_id: String,
 }
 
 #[derive(Clone)]
@@ -598,18 +576,8 @@ struct PreviewApp {
     pending_jobs: HashMap<u64, PendingJob>,
     heard: HashMap<String, [u32; 2]>,
     pending_where: HashMap<String, PendingWhere>,
-    following: Option<FollowingState>,
-    attend_seq: u64,
-    pending_attend_reqs: HashMap<u64, (String, u64)>,
-    declined_presentation: Option<String>,
     bar: LiveBarState,
-    bar_presented_versions: HashMap<String, String>,
-    allowed_asks: BTreeSet<String>,
-    asking_presentation: Option<String>,
-    asking_id: Option<String>,
-    speaking: Option<SpeakingState>,
     listening: BTreeMap<String, ListeningStream>,
-    pending_media_reqs: HashMap<u64, String>,
     last_bar_note_at: Option<Instant>,
     ctrl_listener: Option<UnixListener>,
     ctrl_path: Option<String>,
@@ -679,18 +647,7 @@ impl PreviewApp {
     }
 
     fn sync_followed_devices(&mut self) {
-        let mut devices: Vec<String> = Vec::new();
-        if let Some(ref f) = self.following {
-            devices.push(f.device.clone());
-        }
-        for s in self.listening.values() {
-            devices.push(s.device.clone());
-        }
-        if let Some(ref sp) = self.speaking
-            && let Some(ref d) = sp.device
-        {
-            devices.push(d.clone());
-        }
+        let devices: Vec<_> = self.listening.keys().cloned().collect();
         self.send_session_json(json!({ "follow": devices }));
     }
 
@@ -734,51 +691,6 @@ impl PreviewApp {
         self.next_media_req
     }
 
-    fn audience_info(&self, path: &str) -> Option<AudienceInfo> {
-        let f = self.following.as_ref()?;
-        if to_cloud_path(&f.path) == to_cloud_path(path) && !f.controller {
-            Some(AudienceInfo {
-                device: f.device.clone(),
-                owner: f.owner.clone(),
-                ended: f.ended,
-            })
-        } else {
-            None
-        }
-    }
-
-    fn unfollow(&mut self) {
-        self.attend_seq = self.attend_seq.wrapping_add(1);
-        self.pending_attend_reqs.clear();
-        if self.asking_presentation.take().is_some() {
-            self.stop_speaking();
-        }
-        self.asking_id = None;
-        if self.following.take().is_some() {
-            self.sync_followed_devices();
-        }
-    }
-
-    fn stop_speaking(&mut self) {
-        if let Some(sp) = self.speaking.take() {
-            let req_id = self.alloc_media_req();
-            let _ = self.seat.queue(&ClientReq::MediaControl {
-                surface_id: self.surface_id,
-                request_id: req_id,
-                control: MediaControlOp::StopCapture {
-                    stream_id: sp.stream_id,
-                },
-            });
-            if let Some(fd) = sp.write_fd.or(sp.granted_fd) {
-                let _ = sys_call(Call::Close { fd: FdRef::Fd(fd) });
-            }
-            self.sync_followed_devices();
-        }
-        self.bar.asking = None;
-        self.asking_id = None;
-        let _ = self.push_bar();
-    }
-
     fn push_bar(&mut self) -> Result<(), Errno> {
         let bar = self.bar.clone();
         self.send_doc_msg(&PreviewHostMsg::LiveBar { bar })
@@ -793,14 +705,10 @@ impl PreviewApp {
     fn refresh_bar_for_path(&mut self, path: &str) {
         self.bar.path = Some(path.to_owned());
         self.bar.user = is_cloud_signed_in_and_user(self.uid).map(|(u, _)| u);
-        self.bar_presented_versions.clear();
-        self.bar.presented.clear();
-        self.bar.asks.clear();
-        self.bar.voices.clear();
         let _ = self.push_bar();
     }
 
-    fn start_listening_sound(&mut self, device: &str, label: &str, is_voice: bool, attempt: usize) {
+    fn start_listening_sound(&mut self, device: &str, attempt: usize) {
         let stream_id = device.to_owned();
         let opened = sys_call(Call::Open {
             path: device.to_owned(),
@@ -843,24 +751,20 @@ impl PreviewApp {
         self.listening.insert(
             stream_id.clone(),
             ListeningStream {
-                device: device.to_owned(),
                 version,
-                label: label.to_owned(),
-                is_voice,
                 retry_attempt: attempt,
                 retry_at: None,
                 pending_listen_fd: Some((fd, session)),
             },
         );
-        self.pending_media_reqs.insert(req_id, stream_id.clone());
         let _ = self.seat.queue(&ClientReq::MediaControl {
             surface_id: self.surface_id,
             request_id: req_id,
             control: MediaControlOp::ListenSdp {
                 stream_id,
-                label: label.to_owned(),
+                label: device.to_owned(),
                 offer_sdp: offer_sdp.to_owned(),
-                is_voice,
+                is_voice: false,
             },
         });
         self.sync_followed_devices();
@@ -900,7 +804,6 @@ impl PreviewApp {
             },
             None => os_core::cli::index(),
         };
-        self.unfollow();
         self.trail.clear();
         self.cleanup_current_view();
         self.current_path = None;
@@ -934,18 +837,10 @@ impl PreviewApp {
         self.send_doc_msg(&msg).map_err(|e| e.text().to_owned())
     }
 
-    fn open_path(&mut self, path: &str, followed: bool, attending: bool) -> Result<(), Errno> {
+    fn open_path(&mut self, path: &str, followed: bool) -> Result<(), Errno> {
         if path.starts_with("/dev/snd/") {
-            self.start_listening_sound(path, path, false, 0);
+            self.start_listening_sound(path, 0);
             return Ok(());
-        }
-        if !attending
-            && self
-                .following
-                .as_ref()
-                .is_some_and(|f| to_cloud_path(&f.path) != to_cloud_path(path))
-        {
-            self.unfollow();
         }
         if !followed {
             self.trail.clear();
@@ -967,7 +862,6 @@ impl PreviewApp {
             .get(path)
             .or_else(|| self.heard.get(&to_cloud_path(path)))
             .copied();
-        let audience = self.audience_info(path);
 
         let st = match stat_path(path) {
             Ok(s) => s,
@@ -992,10 +886,7 @@ impl PreviewApp {
         let (assoc, _) = load_effective_associations(Some(&self.home));
         let listed_kind = assoc.resolve(path).kind;
 
-        if !attending
-            && self.following.is_none()
-            && matches!(listed_kind.as_str(), "slides" | "markdown" | "pdf")
-        {
+        if matches!(listed_kind.as_str(), "slides" | "markdown" | "pdf") {
             let initial_pos = last_presented.or_else(|| {
                 if listed_kind == "pdf" {
                     place
@@ -1111,7 +1002,7 @@ impl PreviewApp {
                 notes_size: self.places.notes_size,
                 place,
                 last_presented,
-                audience,
+                audience: None,
                 payload: PreviewViewPayload::Pdf {
                     pages: Vec::new(),
                     doc_id: 0,
@@ -1277,7 +1168,7 @@ impl PreviewApp {
                 notes_size: self.places.notes_size,
                 place,
                 last_presented,
-                audience,
+                audience: None,
                 payload: PreviewViewPayload::Slides { slides: deck },
             })?;
             self.refresh_bar_for_path(path);
@@ -1350,7 +1241,7 @@ impl PreviewApp {
             notes_size: self.places.notes_size,
             place,
             last_presented,
-            audience,
+            audience: None,
             payload,
         })?;
         if let Some((asset_id, mime, svg_fd)) = deferred_stream {
@@ -1407,7 +1298,7 @@ impl PreviewApp {
                 self.doc_ready = true;
                 if let Some(action) = self.pending_open.take() {
                     match action {
-                        InitialAction::File(path) => self.open_path(&path, false, false)?,
+                        InitialAction::File(path) => self.open_path(&path, false)?,
                         InitialAction::Manual(cmd) => {
                             if let Err(err) = self.open_manual(cmd.as_deref()) {
                                 self.show_error("/", &err)?;
@@ -1421,7 +1312,7 @@ impl PreviewApp {
             }
             PreviewUiMsg::Back {} => {
                 if let Some(prev) = self.trail.pop() {
-                    self.open_path(&prev, true, false)?;
+                    self.open_path(&prev, true)?;
                 }
             }
             PreviewUiMsg::Download {} => {
@@ -1475,7 +1366,7 @@ impl PreviewApp {
                 if let Some(cur) = self.current_path.clone() {
                     self.trail.push(cur);
                 }
-                self.open_path(&target, true, false)?;
+                self.open_path(&target, true)?;
             }
             PreviewUiMsg::RequestLocalImage { req_id, path } => {
                 let Some(resolved) = preview::file_path(&path) else {
@@ -1839,12 +1730,7 @@ impl PreviewApp {
             MediaEventPayload::PresentBroadcast { path, column, row } => {
                 self.apply_present_update(&path, column, row, false)?;
             }
-            MediaEventPayload::SdpAnswer {
-                request_id,
-                stream_id,
-                sdp,
-            } => {
-                self.pending_media_reqs.remove(&request_id);
+            MediaEventPayload::SdpAnswer { stream_id, sdp, .. } => {
                 if let Some(stream) = self.listening.get_mut(&stream_id)
                     && let Some((fd, session)) = stream.pending_listen_fd.take()
                 {
@@ -1859,29 +1745,9 @@ impl PreviewApp {
                     }
                 }
             }
-            MediaEventPayload::MicOffer { request_id, .. } => {
-                self.pending_media_reqs.remove(&request_id);
-                self.stop_speaking();
-            }
-            MediaEventPayload::MicConnected { stream_id, .. } => {
-                if self
-                    .speaking
-                    .as_ref()
-                    .is_some_and(|s| s.stream_id == stream_id)
-                {
-                    self.bar.asking = Some(LiveAsking {
-                        state: "speaking".into(),
-                        error: None,
-                    });
-                    self.sync_followed_devices();
-                    self.push_bar()?;
-                }
-            }
+            MediaEventPayload::MicOffer { .. } | MediaEventPayload::MicConnected { .. } => {}
             MediaEventPayload::StreamState { stream_id, state } => {
                 if state == "stopped_by_user" {
-                    if let Some(ref f) = self.following {
-                        self.declined_presentation = Some(f.device.clone());
-                    }
                     self.listening.remove(&stream_id);
                     self.sync_followed_devices();
                 } else if state == "failed" {
@@ -1894,13 +1760,6 @@ impl PreviewApp {
                             self.stop_listening_stream(&stream_id);
                         }
                     }
-                } else if state == "mic_ended"
-                    && self
-                        .speaking
-                        .as_ref()
-                        .is_some_and(|s| s.stream_id == stream_id)
-                {
-                    self.stop_speaking();
                 }
             }
             MediaEventPayload::LiveSoundState {
@@ -1928,22 +1787,8 @@ impl PreviewApp {
                     self.push_bar()?;
                 }
             }
-            MediaEventPayload::Error {
-                request_id,
-                stream_id,
-                detail,
-            } => {
-                self.pending_media_reqs.remove(&request_id);
-                if let Some(sid) = stream_id
-                    && self.speaking.as_ref().is_some_and(|s| s.stream_id == sid)
-                {
-                    self.stop_speaking();
-                    self.bar.asking = Some(LiveAsking {
-                        state: "error".into(),
-                        error: Some(detail),
-                    });
-                    self.push_bar()?;
-                } else if !detail.is_empty() {
+            MediaEventPayload::Error { detail, .. } => {
+                if !detail.is_empty() {
                     self.set_bar_note(detail);
                 }
             }
@@ -1984,12 +1829,10 @@ impl PreviewApp {
             return Ok(());
         };
         if msg.get("reconnected").and_then(Value::as_bool) == Some(true) {
-            if self.following.is_some() || !self.listening.is_empty() || self.speaking.is_some() {
+            if !self.listening.is_empty() {
                 self.sync_followed_devices();
             }
-            if let Some(cur) = self.current_path.clone()
-                && self.following.is_none()
-            {
+            if let Some(cur) = self.current_path.clone() {
                 self.ask_where(&cur, None);
             }
             return Ok(());
@@ -2016,115 +1859,6 @@ impl PreviewApp {
             }
             return Ok(());
         }
-        if let Some(sound) = msg.get("sound") {
-            let pres = sound
-                .get("presentation")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let dev = sound.get("device").and_then(Value::as_str).unwrap_or("");
-            if let Some(speaker) = sound.get("speaker").and_then(Value::as_str) {
-                let ask = sound.get("ask").and_then(Value::as_str).unwrap_or("");
-                if self.bar.presented.iter().any(|p| p == pres) {
-                    self.bar.voices.retain(|v| v.device != dev);
-                    self.bar.voices.push(LiveVoice {
-                        device: dev.to_owned(),
-                        speaker: speaker.to_owned(),
-                        presentation: pres.to_owned(),
-                        ask: ask.to_owned(),
-                    });
-                    self.push_bar()?;
-                    if self.allowed_asks.contains(ask) && !self.listening.contains_key(dev) {
-                        self.start_listening_sound(dev, &format!("{speaker} speaking"), true, 0);
-                    }
-                } else if self.following.as_ref().is_some_and(|f| f.device == pres)
-                    && Some(ask) != self.asking_id.as_deref()
-                    && !self.listening.contains_key(dev)
-                {
-                    self.start_listening_sound(dev, &format!("{speaker} speaking"), true, 0);
-                }
-            } else if self.following.as_ref().is_some_and(|f| f.device == pres)
-                && self.listening.values().all(|l| l.is_voice)
-                && self.declined_presentation.as_deref() != Some(pres)
-            {
-                self.start_listening_sound(dev, dev, false, 0);
-            }
-            return Ok(());
-        }
-        if let Some(asking) = msg.get("asking") {
-            let id = asking.get("id").and_then(Value::as_str).unwrap_or("");
-            self.bar.asks.retain(|a| a.id != id);
-            let gone = asking.get("gone").and_then(Value::as_bool).unwrap_or(false);
-            let error = asking.get("error").and_then(Value::as_str);
-            if !gone
-                && error.is_none()
-                && let (Some(name), Some(pres)) = (
-                    asking.get("name").and_then(Value::as_str),
-                    asking.get("presentation").and_then(Value::as_str),
-                )
-            {
-                self.bar.asks.push(LiveAsk {
-                    id: id.to_owned(),
-                    name: name.to_owned(),
-                    presentation: pres.to_owned(),
-                });
-            }
-            if let Some(err) = error {
-                self.set_bar_note(err.to_owned());
-            } else {
-                self.push_bar()?;
-            }
-            return Ok(());
-        }
-        if let Some(granted) = msg.get("granted") {
-            let pres = granted
-                .get("presentation")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if self.asking_presentation.as_deref() == Some(pres) {
-                let ask_id = granted
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let granted_fd = granted.get("fd").and_then(Value::as_u64).map(|v| v as u32);
-                let stream_id = format!("voice-{ask_id}");
-                self.speaking = Some(SpeakingState {
-                    presentation: pres.to_owned(),
-                    ask_id,
-                    granted_fd,
-                    write_fd: None,
-                    device: None,
-                    stream_id: stream_id.clone(),
-                });
-                self.bar.asking = Some(LiveAsking {
-                    state: "connecting".into(),
-                    error: None,
-                });
-                self.push_bar()?;
-                let req_id = self.alloc_media_req();
-                self.pending_media_reqs.insert(req_id, stream_id.clone());
-                self.seat.queue(&ClientReq::MediaControl {
-                    surface_id: self.surface_id,
-                    request_id: req_id,
-                    control: MediaControlOp::CaptureMicOffer { stream_id },
-                })?;
-            }
-            return Ok(());
-        }
-        if let Some(denied) = msg.get("denied") {
-            let pres = denied
-                .get("presentation")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if self.asking_presentation.as_deref() == Some(pres) {
-                self.bar.asking = Some(LiveAsking {
-                    state: "denied".into(),
-                    error: None,
-                });
-                self.push_bar()?;
-            }
-            return Ok(());
-        }
         if let Some(followed) = msg.get("followed") {
             if let (Some(name), Some(version)) = (
                 followed.get("name").and_then(Value::as_str),
@@ -2135,13 +1869,8 @@ impl PreviewApp {
                     .get(name)
                     .is_some_and(|l| l.version != version);
                 if rehear {
-                    let (label, is_voice) = self
-                        .listening
-                        .get(name)
-                        .map(|l| (l.label.clone(), l.is_voice))
-                        .unwrap_or_else(|| (name.to_owned(), false));
                     self.stop_listening_stream(name);
-                    self.start_listening_sound(name, &label, is_voice, 0);
+                    self.start_listening_sound(name, 0);
                 }
             }
             return Ok(());
@@ -2150,35 +1879,12 @@ impl PreviewApp {
             let name = device.get("name").and_then(Value::as_str).unwrap_or("");
             if device.get("replaced").and_then(Value::as_bool) == Some(true) {
                 if self.listening.contains_key(name) {
-                    let (label, is_voice) = self
-                        .listening
-                        .get(name)
-                        .map(|l| (l.label.clone(), l.is_voice))
-                        .unwrap_or_else(|| (name.to_owned(), false));
                     self.stop_listening_stream(name);
-                    self.start_listening_sound(name, &label, is_voice, 0);
+                    self.start_listening_sound(name, 0);
                 }
                 return Ok(());
             }
-            if let Some(f) = self.following.as_mut().filter(|f| f.device == name) {
-                f.ended = true;
-                let aud = self
-                    .current_path
-                    .as_deref()
-                    .and_then(|p| self.audience_info(p));
-                self.send_doc_msg(&PreviewHostMsg::AudienceUpdate { audience: aud })?;
-            }
-            if self.listening.contains_key(name) {
-                self.stop_listening_stream(name);
-            }
-            if self.asking_presentation.as_deref() == Some(name)
-                || self.speaking.as_ref().and_then(|s| s.device.as_deref()) == Some(name)
-            {
-                self.stop_speaking();
-            }
-            self.bar.presented.retain(|p| p != name);
-            self.bar.voices.retain(|v| v.device != name);
-            self.push_bar()?;
+            self.stop_listening_stream(name);
         }
         Ok(())
     }
@@ -2222,7 +1928,7 @@ impl PreviewApp {
                 None => &raw[..],
             };
             let reply = match serde_json::from_slice::<PreviewControlReq>(line) {
-                Ok(PreviewControlReq::Open { path }) => match self.open_path(&path, false, false) {
+                Ok(PreviewControlReq::Open { path }) => match self.open_path(&path, false) {
                     Ok(()) => PreviewControlReply {
                         ok: true,
                         stdout: None,
@@ -2279,25 +1985,15 @@ impl PreviewApp {
             let _ = self.push_bar();
         }
         let now = Instant::now();
-        let due: Vec<(String, String, bool, usize)> = self
+        let due: Vec<_> = self
             .listening
-            .values()
-            .filter_map(|s| {
-                if s.retry_at.is_some_and(|t| now >= t) {
-                    Some((
-                        s.device.clone(),
-                        s.label.clone(),
-                        s.is_voice,
-                        s.retry_attempt,
-                    ))
-                } else {
-                    None
-                }
-            })
+            .iter()
+            .filter(|(_, stream)| stream.retry_at.is_some_and(|t| now >= t))
+            .map(|(device, stream)| (device.clone(), stream.retry_attempt))
             .collect();
-        for (dev, label, is_voice, attempt) in due {
-            self.stop_listening_stream(&dev);
-            self.start_listening_sound(&dev, &label, is_voice, attempt);
+        for (device, attempt) in due {
+            self.stop_listening_stream(&device);
+            self.start_listening_sound(&device, attempt);
         }
     }
 
@@ -2359,7 +2055,6 @@ impl PreviewApp {
             poll_fds(&read_fds, &write_fds, 40);
         }
 
-        self.unfollow();
         self.cleanup_current_view();
         let _ = self.seat.send_blocking(&ClientReq::SessionEvents {
             surface_id: self.surface_id,
@@ -2595,18 +2290,8 @@ fn run() -> Result<(), Errno> {
         pending_jobs: HashMap::new(),
         heard: HashMap::new(),
         pending_where: HashMap::new(),
-        following: None,
-        attend_seq: 0,
-        pending_attend_reqs: HashMap::new(),
-        declined_presentation: None,
         bar: LiveBarState::default(),
-        bar_presented_versions: HashMap::new(),
-        allowed_asks: BTreeSet::new(),
-        asking_presentation: None,
-        asking_id: None,
-        speaking: None,
         listening: BTreeMap::new(),
-        pending_media_reqs: HashMap::new(),
         last_bar_note_at: None,
         ctrl_listener,
         ctrl_path,

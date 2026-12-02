@@ -186,48 +186,6 @@ test('5. unprivileged clients attempting privileged roles or SurfaceKind::Host r
   expect(rogueShell.status).not.toBe(0);
 });
 
-test('6. pre-seeded localStorage os-desktop migrates once into ~/.config/os/desktop-layout.json and persists across reload', async ({ page }) => {
-  await page.goto('/');
-  await page.evaluate(() => {
-    localStorage.setItem('os-desktop', JSON.stringify({
-      terminal: { x: 260, y: 24, w: 640, h: 420, place: 'free', minimized: false },
-      files: { x: 16, y: 24, w: 320, h: 420, place: 'free', minimized: false },
-    }));
-  });
-  await page.reload();
-  await waitDesktopReady(page);
-
-  // Legacy localStorage key is cleared after one-time conversion.
-  await expect.poll(() => page.evaluate(() => localStorage.getItem('os-desktop')), { timeout: 15_000 }).toBeNull();
-
-  // Persisted layout file exists in `~/.config/os/desktop-layout.json` with version 1 and seat0 coordinates.
-  await expect.poll(async () => {
-    const res = await execCmd(page, ['/usr/bin/cat', '/home/user/.config/os/desktop-layout.json']);
-    if (res.status !== 0) return null;
-    try { return JSON.parse(res.stdout); } catch { return null; }
-  }, { timeout: 15_000 }).toMatchObject({
-    version: 1,
-    displays: {
-      seat0: {
-        terminal: { rect: { x: 260, y: 24, width: 640, height: 420 } },
-      },
-    },
-  });
-
-  // Reload without localStorage preserves the migrated window placement.
-  await page.reload();
-  await waitDesktopReady(page);
-  const termBox = await terminalSurface(page).evaluate(e => {
-    const r = e.getBoundingClientRect();
-    const a = document.querySelector('.desktop-area').getBoundingClientRect();
-    return { x: Math.round(r.x - a.x), y: Math.round(r.y - a.y), w: Math.round(r.width), h: Math.round(r.height) };
-  });
-  expect(Math.abs(termBox.x - 260)).toBeLessThanOrEqual(2);
-  expect(Math.abs(termBox.y - 24)).toBeLessThanOrEqual(2);
-  expect(Math.abs(termBox.w - 640)).toBeLessThanOrEqual(2);
-  expect(Math.abs(termBox.h - 420)).toBeLessThanOrEqual(2);
-});
-
 test('7. restarting compositor.service via restartGraphical recovers desktop without freezing (#128)', async ({ page }) => {
   await page.goto('/');
   await waitDesktopReady(page);

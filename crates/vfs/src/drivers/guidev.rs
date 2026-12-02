@@ -197,7 +197,6 @@ impl GuiDeviceRegistry {
                 surface_id,
                 owner_pid,
                 document,
-                compat_app,
                 generation,
                 ..
             } => {
@@ -206,7 +205,7 @@ impl GuiDeviceRegistry {
                     return Err(Errno::EACCES);
                 }
                 b.mapped = true;
-                b.pixel = document.is_none() && compat_app.is_none();
+                b.pixel = document.is_none();
                 b.generation = *generation;
             }
             DisplayCmd::RecreatePixelCanvas {
@@ -496,8 +495,14 @@ mod tests {
                 width: 320,
                 height: 240,
             },
-            document: None,
-            compat_app: Some("files".into()),
+            document: Some({
+                let raw = br#"{"html":"Files","css":"","js":""}"#;
+                let source = DocumentSource {
+                    bundle_path: FILES_BUNDLE.into(),
+                    expected_sha256: sha256_hex(raw),
+                };
+                verify_document(&source, raw).unwrap()
+            }),
             app_id: Some("files".into()),
             generation: 1,
         })

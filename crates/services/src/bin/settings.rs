@@ -617,9 +617,16 @@ impl SettingsApp {
                     self.core.error = Some(format!("Failed updating /boot ESP: {err}"));
                     return self.push_snapshot();
                 }
-                self.send_mutating_portal(PortalRequest::Account {
-                    action: AccountPortalAction::SetCloudBootPref { pref },
-                })?;
+                self.core.error = None;
+                self.core.notice = Some(if let Some(p) = pref.filter(|p| p.pin_default) {
+                    format!(
+                        "Added \"{}/{}/{}\" to /boot ESP and set as default (reboot to switch /).",
+                        p.org_slug, p.namespace_slug, p.sysroot_slug
+                    )
+                } else {
+                    "Restored os-local.conf as the default boot entry in /boot ESP.".into()
+                });
+                return self.push_snapshot();
             }
             SettingsUiMsg::SetBreakGlass { disabled } => {
                 self.send_mutating_portal(PortalRequest::Account {

@@ -4,7 +4,7 @@
 //! - System PID 1 mode:
 //!   - Loads built-in units from `/usr/lib/os/units/*.json` (fallback `default_system_units()`)
 //!     plus overrides in `/etc/services/*.json`, instantiates `user-session@<default_uid>.service`
-//!     and `devattach@{archive,media,present,snd}.service`.
+//!     and `devattach@{archive,media,snd}.service`.
 //!   - Binds `/run/init/notify.sock` (`SOCK_DGRAM`, mode `0666`, strictly `SO_PEERCRED`-checked
 //!     `cred.pid == unit.pid`) and `/run/init/control.sock` (`SOCK_STREAM`, mode `0666`, mutating
 //!     operations strictly require kernel `SO_PEERCRED` `cred.uid == 0`).

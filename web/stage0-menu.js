@@ -6,10 +6,68 @@
 //   - Stage 1 failed (e.g., `CloudAuthRequired`, `CloudOffline`, `NotBootable`, `SubvolMissing`, `VolumeMissing`)
 //
 // Local ESP (`/boot` on `os-esp-boot-v1`) is ALWAYS primary (0 network RPCs when offline).
-// When the menu is visibly open and online, bootable Cloud sysroots (`labels['os.bootable'] === 'true'`)
-// are also listed as dynamic Cloud Boot Presets (bootable directly or saveable into local `/boot`).
+// Signed-in users and those who load Cloud presets can also boot them or save them to the ESP.
 
 import { onKernelPort, kernelPort } from './kernel/protocol.js';
+
+// Match parse_root_target_from_cmdline in abi::boot.
+export function parseBootCmdline(cmdline) {
+  let root = '', rootflags = '', readOnly = false;
+  for (const token of String(cmdline ?? '').split(/\p{White_Space}+/u)) {
+    if (token.startsWith('root=')) root = token.slice(5);
+    else if (token.startsWith('rootflags=')) rootflags = token.slice(10);
+    else if (token === 'ro' || token === 'rw') readOnly = token === 'ro';
+  }
+  for (const rawFlag of rootflags.split(',')) {
+    const flag = rawFlag.trim();
+    if (flag === 'ro' || flag === 'rw') readOnly = flag === 'ro';
+  }
+  const target = { root, rootflags, readOnly, backing: null };
+  const match = /^(cloudfs:|cowfs:sr:|oci:sr:)(.*)$/.exec(root);
+  if (!match) return target;
+  const coords = match[2] === 'default' ? ['default', 'default', 'default']
+    : match[2].replace(/^sr:/, '').split(':');
+  if (coords.length !== 3 || !coords.every(s => /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/.test(s))) return target;
+  const [orgSlug, nsSlug, slug] = coords;
+  return { ...target, backing: match[1].split(':')[0], orgSlug, nsSlug, slug };
+}
+
+export function findBootSysroot(target, sysroots) {
+  return Array.isArray(sysroots) && target.backing
+    ? sysroots.find(sr => sr?.backing === target.backing && sr.org_slug === target.orgSlug
+      && sr.namespace_slug === target.nsSlug && sr.slug === target.slug)
+    : undefined;
+}
+
+function imageRepository(imageRef) {
+  if (typeof imageRef !== 'string') return null;
+  const ref = imageRef.replace(/^oci:/, '').trim();
+  const match = /^([^:@]+)(?:@sha256:[0-9a-f]{64}|:[A-Za-z0-9_][A-Za-z0-9._-]{0,127})$/.exec(ref);
+  const repo = match?.[1];
+  return repo && repo.length <= 255 && repo.split('/').every(s => /^[a-z0-9]+(?:(?:\.|_{1,2}|-+)[a-z0-9]+)*$/.test(s))
+    ? repo : null;
+}
+
+export function bootCloudScope({ backing, readOnly }, volumeId, imageRef) {
+  const volumes = backing === 'cowfs';
+  if (volumes && (typeof volumeId !== 'string' || !volumeId.trim())) {
+    throw new Error('The selected CowFS sysroot has no resolved volume ID.');
+  }
+  const registryPull = backing === 'oci';
+  const repo = registryPull && imageRepository(imageRef);
+  return {
+    cloud_fs: backing === 'cloudfs',
+    volumes,
+    volume_ids: volumes ? [volumeId] : [],
+    volumes_ro: volumes ? readOnly : true,
+    devices: [],
+    containers: false,
+    relay: false,
+    registry_pull: registryPull,
+    ...(registryPull ? { registry_repos: repo ? [repo] : [] } : {}),
+    sysroot_ro: registryPull || readOnly,
+  };
+}
 
 function escHtml(s) {
   return String(s ?? '')
@@ -28,10 +86,9 @@ function entryOptionsString(entry) {
 
 function extractRootPreview(entry) {
   const opts = entryOptionsString(entry);
-  const m = opts.match(/(?:^|\s)(root=\S+)/);
-  const sv = opts.match(/(?:^|\s)(rootflags=\S+)/);
-  if (!m) return opts || '(default)';
-  return sv ? `${m[1]} ${sv[1]}` : m[1];
+  const { root, rootflags } = parseBootCmdline(opts);
+  if (!root) return opts || '(default)';
+  return rootflags ? `root=${root} rootflags=${rootflags}` : `root=${root}`;
 }
 
 function buildCloudPresetEntry(sr) {
@@ -39,7 +96,7 @@ function buildCloudPresetEntry(sr) {
   const usrSpec = sr.labels?.['os.usr'] || 'current';
   const opts = [
     `root=${backing}:sr:${sr.org_slug}:${sr.namespace_slug}:${sr.slug}`,
-    'rw',
+    backing === 'oci' ? 'ro' : 'rw',
     ...(usrSpec && usrSpec !== 'none' ? [`os.usr=${usrSpec}`] : []),
     'init=/usr/bin/init',
   ].join(' ');
@@ -57,15 +114,6 @@ function buildCloudPresetEntry(sr) {
     options: [opts],
     architecture: 'wasm32',
     _source: 'cloud-preset',
-    _cloud: {
-      sysroot_id: sr.id,
-      org_slug: sr.org_slug,
-      namespace_slug: sr.namespace_slug,
-      slug: sr.slug,
-      backing,
-      volume_id: sr.volume_id || sr.id,
-      tenant: sr.tenant || null,
-    },
   };
 }
 
@@ -89,9 +137,10 @@ function failureHeading(kind) {
 export function installStage0BootMenu() {
   let rootEl = null;
   let state = null;
-  let cloudPresets = [];
+  let cloudSysroots = [];
   let cloudContextUser = null;
   let cloudFetchError = null;
+  let contextRequest = null;
   let selectedIdx = 0;
   let editorOpen = false;
   let editorText = '';
@@ -116,8 +165,14 @@ export function installStage0BootMenu() {
     }));
     const existingIds = new Set(localEntries.map(e => e.id));
     const existingRoots = new Set(localEntries.map(e => extractRootPreview(e)));
-    const presets = cloudPresets.filter(p => !existingIds.has(p.id) && !existingRoots.has(extractRootPreview(p)));
-    return [...localEntries, ...presets];
+    const presets = cloudSysroots.filter(isBootableSysroot).map(buildCloudPresetEntry)
+      .filter(p => !existingIds.has(p.id) && !existingRoots.has(extractRootPreview(p)));
+    const entries = [...localEntries, ...presets];
+    const attempted = state?.bootEntryOverride;
+    if (attempted && !entries.some(e => e.id === attempted.id)) {
+      entries.push({ ...attempted, _source: 'one-shot' });
+    }
+    return entries;
   }
 
   function ensureSelectionInBounds(entries) {
@@ -129,6 +184,13 @@ export function installStage0BootMenu() {
     if (selectedIdx < 0) selectedIdx = 0;
   }
 
+  function clearCloudPresets() {
+    contextRequest?.abort();
+    cloudSysroots = [];
+    cloudContextUser = null;
+    cloudFetchError = null;
+  }
+
   function cleanup() {
     stopCountdown();
     document.removeEventListener('keydown', onKeyDown, true);
@@ -137,47 +199,41 @@ export function installStage0BootMenu() {
       rootEl = null;
     }
     state = null;
+    clearCloudPresets();
     busy = false;
     editorOpen = false;
     statusNote = '';
   }
 
-  async function fetchOnlineCloudPresets() {
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-      cloudPresets = [];
-      cloudContextUser = null;
-      cloudFetchError = 'Offline — showing local /boot ESP entries only.';
-      render();
-      return;
-    }
+  async function fetchOnlineCloudPresets({ explicit = false } = {}) {
+    contextRequest?.abort();
+    const request = new AbortController();
+    contextRequest = request;
+    let ctx = null;
+    let error = null;
     try {
-      const res = await fetch('/api/cloud/context');
-      if (!res.ok) {
-        cloudPresets = [];
-        cloudContextUser = null;
-        cloudFetchError = null;
-        render();
-        return;
+      if (navigator.onLine === false) {
+        error = 'Offline — showing local /boot ESP entries only.';
+      } else {
+        const res = await fetch('/api/cloud/context', { signal: request.signal });
+        if (res.ok) ctx = await res.json();
       }
-      const ctx = await res.json();
-      if (!ctx?.signed_in) {
-        cloudPresets = [];
-        cloudContextUser = null;
-        cloudFetchError = null;
-        render();
-        return;
-      }
-      cloudContextUser = ctx.username || `uid:${ctx.uid}`;
-      cloudFetchError = null;
-      const bootable = (Array.isArray(ctx.sysroots) ? ctx.sysroots : []).filter(isBootableSysroot);
-      cloudPresets = bootable.map(buildCloudPresetEntry);
-      render();
     } catch {
-      cloudPresets = [];
-      cloudContextUser = null;
-      cloudFetchError = 'Cloud unreachable — showing local /boot ESP entries only.';
-      render();
+      error = 'Cloud unreachable — showing local /boot ESP entries only.';
     }
+    if (request.signal.aborted) return null;
+    const previous = combinedEntries()[selectedIdx];
+    cloudSysroots = ctx?.signed_in === true && Array.isArray(ctx.sysroots) ? ctx.sysroots : [];
+    cloudContextUser = ctx?.signed_in === true ? ctx.username || `uid:${ctx.uid}` : null;
+    cloudFetchError = error ?? (explicit && ctx?.signed_in !== true
+      ? 'Not signed in to Cloud — sign in to load Cloud presets.'
+      : null);
+    if (previous) {
+      const idx = combinedEntries().findIndex(e => e.id === previous.id);
+      if (idx >= 0) selectedIdx = idx;
+    }
+    render();
+    return ctx?.signed_in === true ? ctx : null;
   }
 
   async function bootSelected(overrideEntry = null, { autoBoot = false } = {}) {
@@ -186,23 +242,32 @@ export function installStage0BootMenu() {
     const entries = combinedEntries();
     const target = overrideEntry ?? entries[selectedIdx] ?? entries[0];
     if (!target) return;
+    if (overrideEntry) {
+      selectedIdx = entries.findIndex(e => e.id === target.id);
+      editorOpen = false;
+    }
     busy = true;
     statusNote = `Booting ${target.title || target.id}…`;
     render();
     try {
       const payload = {};
-      if (target._source === 'cloud-preset') {
+      if (target._source !== 'esp') {
         const cleanEntry = { ...target };
         delete cleanEntry._source;
-        delete cleanEntry._cloud;
         payload.bootEntryOverride = cleanEntry;
-        payload.cloudVolumeId = target._cloud?.volume_id ?? null;
-        payload.cloudTenant = target._cloud?.tenant ?? null;
       } else if (!autoBoot) {
         payload.bootEntry = target.id;
       }
-      if (!overrideEntry && editorOpen && editorText.trim()) {
+      if (!overrideEntry && editorOpen) {
         payload.cmdlineOverride = editorText.trim();
+      }
+      const root = parseBootCmdline(payload.cmdlineOverride ?? entryOptionsString(target));
+      const sysroot = findBootSysroot(root, cloudSysroots);
+      if (sysroot?.backing === 'cowfs') {
+        payload.cloudVolumeId = sysroot.volume_id;
+        payload.cloudTenant = sysroot.tenant;
+      } else if (sysroot?.backing === 'oci') {
+        payload.cloudImageRef = sysroot.image_ref;
       }
       const res = await kernelPort().request('stage0_boot', payload);
       if (res?.stage === 'stage0_menu') {
@@ -234,10 +299,9 @@ export function installStage0BootMenu() {
     statusNote = `Saving default ${target.id} to /boot ESP…`;
     render();
     try {
-      if (target._source === 'cloud-preset') {
+      if (target._source !== 'esp') {
         const cleanEntry = { ...target };
         delete cleanEntry._source;
-        delete cleanEntry._cloud;
         await kernelPort().request('stage0_esp_save_entry', { entry: cleanEntry, setDefault: true });
       } else {
         await kernelPort().request('stage0_esp_set_default', { entryId: target.id });
@@ -266,7 +330,6 @@ export function installStage0BootMenu() {
     try {
       const cleanEntry = { ...target };
       delete cleanEntry._source;
-      delete cleanEntry._cloud;
       await kernelPort().request('stage0_esp_save_entry', { entry: cleanEntry, setDefault: false });
       const fresh = await kernelPort().request('stage0_status');
       if (fresh?.esp) state.esp = fresh.esp;
@@ -296,16 +359,31 @@ export function installStage0BootMenu() {
       if (!res.ok) {
         throw new Error(payload?.error || `Cloud sign-in failed (HTTP ${res.status})`);
       }
-      await kernelPort().request('stage0_cloud_sign_in', {
-        cloudUser: payload.username ?? payload.user ?? username,
-        cloudUid: payload.uid,
-        cloudGid: typeof payload.gid === 'number' ? payload.gid : payload.uid,
-        cloudGroups: Array.isArray(payload.groups) ? payload.groups : [],
-      });
+      const selectedId = combinedEntries()[selectedIdx]?.id;
+      const ctx = await fetchOnlineCloudPresets();
+      const entry = combinedEntries()[selectedIdx];
+      if (selectedId !== undefined && entry?.id !== selectedId) {
+        throw new Error('The selected boot entry changed. Select it again.');
+      }
+      const target = selectedId !== undefined
+        ? parseBootCmdline(editorOpen ? editorText : entryOptionsString(entry))
+        : { backing: null };
+      if (target.backing) {
+        if (!ctx) throw new Error('Could not load Cloud context for the selected sysroot.');
+        const sr = findBootSysroot(target, ctx.sysroots);
+        const scope = bootCloudScope(target, sr?.volume_id, sr?.image_ref);
+        await kernelPort().request('stage0_cloud_sign_in', {
+          cloudUser: payload.username ?? payload.user ?? username,
+          cloudUid: payload.uid,
+          cloudGid: typeof payload.gid === 'number' ? payload.gid : payload.uid,
+          cloudGroups: Array.isArray(payload.groups) ? payload.groups : [],
+          scope,
+        });
+        state.cloudSignedIn = true;
+      }
       showSignIn = false;
       busy = false;
       statusNote = `Signed in as ${payload.username ?? username}.`;
-      await fetchOnlineCloudPresets();
       if (retryAfter) {
         await bootSelected();
       } else {
@@ -319,7 +397,7 @@ export function installStage0BootMenu() {
   }
 
   function onKeyDown(e) {
-    if (!rootEl || !state) return;
+    if (!rootEl || !state || busy) return;
     const tag = (e.target?.tagName || '').toLowerCase();
     const inInput = tag === 'input' || tag === 'textarea' || tag === 'select';
     if (countdown != null) {
@@ -393,7 +471,9 @@ export function installStage0BootMenu() {
     const defaultId = state.esp?.loader?.default || null;
     const oneshotId = state.esp?.oneshot || null;
     const failure = state.failure || null;
-    const localEntry = entries.find(e => e.id === 'os-local.conf') || entries.find(e => e._source === 'esp');
+    const localEntries = entries.filter(e => e._source === 'esp' &&
+      /^(?:ephemeral|tmpfs:ephemeral|(?:cowfs:)?UUID=[A-Za-z0-9_.:-]{1,128})$/.test(parseBootCmdline(entryOptionsString(e)).root));
+    const localEntry = localEntries.find(e => e.id === 'os-local.conf') ?? localEntries[0];
 
     let failureHtml = '';
     if (failure) {
@@ -431,13 +511,13 @@ export function installStage0BootMenu() {
       const badges = [];
       if (entry._source === 'cloud-preset') {
         badges.push('<span class="stage0-badge cloud">Cloud Preset</span>');
-      } else {
+      } else if (entry._source === 'esp') {
         badges.push('<span class="stage0-badge esp">/boot ESP</span>');
       }
       if (entry.id === defaultId) badges.push('<span class="stage0-badge def">Default</span>');
-      if (entry.id === oneshotId) badges.push('<span class="stage0-badge oneshot">One-Shot</span>');
+      if (entry._source === 'one-shot' || entry.id === oneshotId) badges.push('<span class="stage0-badge oneshot">One-Shot</span>');
       return `
-        <button type="button" class="stage0-entry ${isSel ? 'selected' : ''}" data-stage0-entry-idx="${idx}" data-stage0-entry-id="${escHtml(entry.id)}">
+        <button type="button" class="stage0-entry ${isSel ? 'selected' : ''}" data-stage0-entry-idx="${idx}" data-stage0-entry-id="${escHtml(entry.id)}" ${busy ? 'disabled' : ''}>
           <div class="stage0-entry-main">
             <span class="stage0-entry-cursor">${isSel ? '▶' : ''}</span>
             <span class="stage0-entry-title">${escHtml(entry.title || entry.id)}</span>
@@ -458,7 +538,7 @@ export function installStage0BootMenu() {
     const editorHtml = editorOpen ? `
       <div class="stage0-editor">
         <label>Kernel cmdline options (for this boot only)</label>
-        <input type="text" data-stage0-cmdline-input value="${escHtml(editorText)}" spellcheck="false" autocomplete="off">
+        <input type="text" data-stage0-cmdline-input value="${escHtml(editorText)}" spellcheck="false" autocomplete="off" ${busy || state.esp?.loader?.editor === false ? 'disabled' : ''}>
       </div>
     ` : `
       <div class="stage0-cmdline-preview">
@@ -478,7 +558,8 @@ export function installStage0BootMenu() {
             <span class="stage0-pill">ESP: ${escHtml(state.esp?.esp_volume || 'os-esp-boot-v1')}${state.esp?.esp_read_only ? ' (ro)' : ''}</span>
             ${cloudContextUser
               ? `<span class="stage0-pill cloud">Cloud: ${escHtml(cloudContextUser)}</span>`
-              : `<button type="button" class="stage0-link-btn" data-stage0-toggle-signin>Sign in for Cloud Presets…</button>`}
+              : `<button type="button" class="stage0-link-btn" data-stage0-load-cloud-presets ${busy ? 'disabled' : ''}>Load Cloud Presets</button>
+                 <button type="button" class="stage0-link-btn" data-stage0-toggle-signin>Sign in for Cloud Presets…</button>`}
           </div>
         </header>
 
@@ -545,6 +626,10 @@ export function installStage0BootMenu() {
     });
     rootEl.querySelector('[data-stage0-default-btn]')?.addEventListener('click', () => void setDefaultSelected());
     rootEl.querySelector('[data-stage0-save-btn]')?.addEventListener('click', () => void saveSelectedPresetToEsp());
+    rootEl.querySelector('[data-stage0-load-cloud-presets]')?.addEventListener('click', () => {
+      stopCountdown();
+      void fetchOnlineCloudPresets({ explicit: true });
+    });
     rootEl.querySelectorAll('[data-stage0-toggle-signin]').forEach(btn => {
       btn.addEventListener('click', () => {
         stopCountdown();
@@ -569,18 +654,22 @@ export function installStage0BootMenu() {
     state = {
       esp: menuState?.esp ?? null,
       failure: menuState?.failure ?? null,
+      bootEntryOverride: menuState?.bootEntryOverride,
       timeout: menuState?.timeout ?? null,
       forced: Boolean(menuState?.forced),
+      cloudSignedIn: menuState?.cloudSignedIn === true,
     };
+    if (!state.cloudSignedIn) clearCloudPresets();
     busy = false;
     statusNote = '';
-    editorOpen = false;
     showSignIn = state.failure?.kind === 'cloud_auth_required';
 
     const entries = combinedEntries();
-    const targetId = state.failure?.entry_id || state.esp?.selected?.id || state.esp?.loader?.default;
+    const targetId = state.failure?.entry_id || state.bootEntryOverride?.id || state.esp?.selected?.id || state.esp?.loader?.default;
     const foundIdx = targetId ? entries.findIndex(e => e.id === targetId) : 0;
     selectedIdx = foundIdx >= 0 ? foundIdx : 0;
+    editorOpen = Boolean(state.failure) && typeof menuState.cmdlineOverride === 'string';
+    if (editorOpen) editorText = menuState.cmdlineOverride;
 
     stopCountdown();
     const timeoutSecs = typeof state.timeout?.seconds === 'number' ? state.timeout.seconds : 0;
@@ -602,7 +691,7 @@ export function installStage0BootMenu() {
     }
 
     render();
-    void fetchOnlineCloudPresets();
+    if (state.cloudSignedIn) void fetchOnlineCloudPresets();
   }
 
   const bindPort = port => {
