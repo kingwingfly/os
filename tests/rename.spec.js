@@ -1,10 +1,11 @@
 import { test, expect, request as requests } from './test.js';
 import binaryen from 'binaryen';
+import { readAdminPassword } from './service-auth.js';
 import { api, call, sys } from './sys.js';
 import { execCmd, filesLocation, pageMkdirp, pagePut, pageRmrf, terminalSurface, waitForFilesReady, waitForTerminalReady } from './ui.js';
 
 const origin = process.env.OS_TEST_URL || 'http://127.0.0.1:8787';
-const password = process.env.OS_TEST_ADMIN_PASSWORD || process.env.OS_PASSWORD || 'test-admin-password-w4b';
+const password = readAdminPassword();
 const cookies = async request => (await request.storageState()).cookies;
 const legacy = async (request, name, old) => {
   const cookie = (await cookies(request)).find(c => c.name === name);

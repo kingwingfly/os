@@ -384,7 +384,11 @@ export async function startMountHost(context) {
   serving.catch(e => context.onError?.(e));
   return async () => {
     controller.abort();
-    try { await serving; await Promise.allSettled(pending); }
-    finally { await context.socketOp({ pid, args: { op: 'close', sockId } }); }
+    try {
+      await serving.catch(() => {});
+      await Promise.allSettled(pending);
+    } finally {
+      await context.socketOp({ pid, args: { op: 'close', sockId } }).catch(() => {});
+    }
   };
 }

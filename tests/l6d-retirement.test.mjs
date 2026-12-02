@@ -154,3 +154,46 @@ test('L6d crates/worker/src/usr.rs carries no legacy "usr:terminal" alias', asyn
   const usr = await readFile('crates/worker/src/usr.rs', 'utf8');
   assert.doesNotMatch(usr, /"usr:terminal"/);
 });
+
+test('client-kernel Worker and build script no longer reference retired init-owner or login-boot bundles', async () => {
+  const clientJs = await readFile('web/kernel/client.js', 'utf8');
+  assert.ok(!clientJs.includes('init-owner.js'), 'client.js must not import init-owner.js');
+  assert.ok(!clientJs.includes('InitCoordinator'), 'client.js must not reference InitCoordinator');
+  assert.ok(!clientJs.includes('InitReaper'), 'client.js must not reference InitReaper');
+  assert.ok(!clientJs.includes('LoginStartup'), 'client.js must not reference LoginStartup');
+  assert.ok(clientJs.includes('boot_cowfs_root'), 'client.js must boot local os-cowfs root');
+
+  const loginJs = await readFile('web/kernel/login.js', 'utf8');
+  assert.ok(!loginJs.includes('login-boot.js'), 'login.js must not re-export login-boot.js');
+
+  const buildMjs = await readFile('scripts/build.mjs', 'utf8');
+  assert.ok(!buildMjs.includes("'init-owner': 'web/kernel/init.js'"), 'build.mjs must not bundle init-owner.js');
+});
+
+test('retired /dev/present driver stays deleted and does not reappear in crates/ or web/', async () => {
+  assert.equal(
+    existsSync('crates/worker/src/dev/present.rs'),
+    false,
+    'crates/worker/src/dev/present.rs must remain deleted',
+  );
+
+  const hits = [];
+  for (const file of await walkFiles('web', ['.js', '.mjs', '.html', '.css'])) {
+    const content = await readFile(file, 'utf8');
+    if (content.includes('/dev/present')) hits.push(file);
+  }
+  const crateFiles = (await walkFiles('crates', ['.rs', '.js', '.mjs']))
+    .filter(path => !path.includes('/tests/'));
+  for (const file of crateFiles) {
+    const raw = await readFile(file, 'utf8');
+    // Exclude inline `#[cfg(test)]` modules (e.g. negative EPERM assertions) and `//` comments.
+    const prod = file.endsWith('.rs') ? raw.split(/^\s*#\[cfg\(test\)\]/m)[0] : raw;
+    const lines = prod.split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const trimmed = lines[i].trim();
+      if (trimmed.startsWith('//')) continue;
+      if (trimmed.includes('/dev/present')) hits.push(`${file}:${i + 1}`);
+    }
+  }
+  assert.deepEqual(hits, [], `retired /dev/present references found in production sources:\n${hits.join('\n')}`);
+});

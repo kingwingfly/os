@@ -226,7 +226,13 @@ if (IS_WORKER) {
 
   async function bootStandaloneOnKernel(bootProfile, bootArgs) {
     await stopStandalonePid1();
-    if (executorMod) await executorMod.resetMountHost();
+    if (executorMod) {
+      if (standaloneSessionId) {
+        await executorMod.endWorkspace(standaloneSessionId).catch(() => {});
+      }
+      await executorMod.resetMountHost();
+      await executorMod.reconcile().catch(() => {});
+    }
     if (kernel) {
       try { await kernel.close_clean_root(); } catch {}
     }
@@ -733,7 +739,7 @@ async function runStandaloneOfflineBoot(params) {
     return typeof entry.options === 'string' ? entry.options.trim() : '';
   }
 
-  async function refreshBootMenu() {
+  async function refreshBootMenu({ autoOpen = true } = {}) {
     try {
       bootMenuData = await api.bootMenuInspect();
       const entries = bootMenuData?.entries ?? [];
@@ -741,7 +747,7 @@ async function runStandaloneOfflineBoot(params) {
       const idx = entries.findIndex(e => e.id === activeId);
       bootMenuSelectedIdx = idx >= 0 ? idx : 0;
       bootMenuCmdlineDraft = entryOptionsText(entries[bootMenuSelectedIdx]) || bootMenuData?.cmdline || '';
-      if (bootMenuData?.loader?.timeout === 'menu_force' || bootMenuData?.loader?.timeout === 'menu-force') {
+      if (autoOpen && (bootMenuData?.loader?.timeout === 'menu_force' || bootMenuData?.loader?.timeout === 'menu-force')) {
         bootMenuVisible = true;
       }
     } catch {
@@ -850,8 +856,9 @@ async function runStandaloneOfflineBoot(params) {
         type: 'button',
         'data-action': 'boot-menu',
         onClick: async () => {
-          if (!bootMenuVisible) await refreshBootMenu();
-          bootMenuVisible = !bootMenuVisible;
+          const nextVisible = !bootMenuVisible;
+          if (nextVisible) await refreshBootMenu({ autoOpen: false });
+          bootMenuVisible = nextVisible;
           bootMenuEditing = false;
           render();
         },

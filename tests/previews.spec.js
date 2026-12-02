@@ -1,6 +1,7 @@
 import { test, expect } from './test.js';
 import { readFile } from 'node:fs/promises';
-import { crc32, gzipSync } from 'node:zlib';
+import { gzipSync } from 'node:zlib';
+import { zipOf } from './archive-fixtures.js';
 import { api, mkdirp, put, rmrf } from './sys.js';
 import { closePreview, pageMkdirp, pagePut, pageRmrf, previewContent, previewFrame, previewSurface, previewTitle, runTerminal, waitForTerminalReady } from './ui.js';
 
@@ -10,18 +11,7 @@ const headers = { Origin: origin, 'CF-Connecting-IP': 'preview-regression' };
 const file = path => '/api/file?path=' + encodeURIComponent(path);
 const run = (page, text) => runTerminal(page, text);
 const close = async page => closePreview(page);
-// A ZIP archive of stored files, and a tar archive, as their formats lay them out.
-function zip(files) {
-  const parts = [], central = []; let offset = 0;
-  for (const [name, text] of files) {
-    const data = Buffer.from(text), path = Buffer.from(name), crc = crc32(data);
-    const local = Buffer.alloc(30); local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(20, 4); local.writeUInt32LE(crc, 14); local.writeUInt32LE(data.length, 18); local.writeUInt32LE(data.length, 22); local.writeUInt16LE(path.length, 26);
-    const entry = Buffer.alloc(46); entry.writeUInt32LE(0x02014b50, 0); entry.writeUInt16LE(20, 4); entry.writeUInt16LE(20, 6); entry.writeUInt32LE(crc, 16); entry.writeUInt32LE(data.length, 20); entry.writeUInt32LE(data.length, 24); entry.writeUInt16LE(path.length, 28); entry.writeUInt32LE(offset, 42);
-    parts.push(local, path, data); central.push(entry, path); offset += 30 + path.length + data.length;
-  }
-  const directory = Buffer.concat(central), end = Buffer.alloc(22); end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(files.length, 8); end.writeUInt16LE(files.length, 10); end.writeUInt32LE(directory.length, 12); end.writeUInt32LE(offset, 16);
-  return Buffer.concat([...parts, directory, end]);
-}
+// A tar archive, as the ustar format lays it out.
 function tar(files) {
   const blocks = [];
   for (const [name, text] of files) {
@@ -64,7 +54,7 @@ test('Rust previews: highlighted code, diagrams, maths, links within the filesys
     };
     for (const [name, text] of Object.entries(files)) await pagePut(page, base + '/' + name, Buffer.from(text));
     await pagePut(page, base + '/img/pixel.png', await readFile('tests/fixtures/pixel.png'));
-    await pagePut(page, base + '/bundle.zip', zip([['src/main.rs', 'fn main() {}'], ['notes.txt', 'hello']]));
+    await pagePut(page, base + '/bundle.zip', zipOf([['src/main.rs', 'fn main() {}'], ['notes.txt', 'hello']]));
     await pagePut(page, base + '/bundle.tar.gz', gzipSync(tar([['docs/a.txt', 'alpha']])));
     await pagePut(page, base + '/one.pdf', pdf());
 

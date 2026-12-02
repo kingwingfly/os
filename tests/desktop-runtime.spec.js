@@ -23,9 +23,18 @@ test('Applications opens existing desktop windows and stays anchored to its dock
     await page.setViewportSize({ width, height: 900 });
     const trigger = page.getByRole('button', { name: 'Applications', exact: true });
     await trigger.click(); const menu = page.getByRole('menu', { name: 'Applications', exact: true });
-    const a = await trigger.boundingBox(), b = await menu.boundingBox();
-    expect(Math.abs(b.x - a.x)).toBeLessThan(2); expect(b.y + b.height).toBeLessThan(a.y);
-    expect(b.x + b.width).toBeLessThanOrEqual(width);
+    // Move pointer off the dock icon so `.dock-item:hover` (`scale(1.1)`, shifting `a.x` ~2.18px)
+    // and `.launcher`'s `glass-pop-in` animation settle before asserting anchor alignment.
+    await page.mouse.move(0, 0);
+    await expect.poll(async () => {
+      const [a, b] = await Promise.all([trigger.boundingBox(), menu.boundingBox()]);
+      if (!a || !b) return null;
+      return {
+        anchored: Math.abs(b.x - a.x) < 2,
+        above: b.y + b.height < a.y,
+        fits: b.x + b.width <= width,
+      };
+    }, { timeout: 5_000 }).toEqual({ anchored: true, above: true, fits: true });
     await menu.getByRole('menuitem', { name: 'Terminal', exact: true }).click();
     await expect(terminalSurface(page)).toHaveAttribute('data-focused', 'true'); expect(context.pages()).toHaveLength(1);
     await trigger.click(); await trigger.press('Escape'); await expect(menu).toBeHidden();
@@ -79,7 +88,7 @@ test('missing isolation refuses command admission instead of running a broken se
 test('unavailable browser storage explains the supported alternatives without creating a mount', async ({ page }) => {
   // OPFS is acquired in the kernel worker, not passed from the page. Inject the
   // storage failure in that execution host so the real admission path is tested.
-  await page.route('**/client-kernel.js', async route => {
+  await page.route(/\/client-kernel\.js(?:\?|$)/, async route => {
     const response = await route.fetch();
     await route.fulfill({ response, body: "navigator.storage.getDirectory = () => Promise.reject(new DOMException('Unavailable', 'UnknownError'));\n" + await response.text() });
   });

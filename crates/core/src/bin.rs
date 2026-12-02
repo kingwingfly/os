@@ -303,4 +303,18 @@ mod tests {
             assert_eq!(super::image(daemon), Some(daemon), "missing {daemon}");
         }
     }
+
+    #[test]
+    fn boot_iam_and_present_utilities_are_registered() {
+        for util in ["bootctl", "cryptsetup", "iamctl", "sysrootctl", "present"] {
+            assert!(super::UTILITIES.contains(&util), "missing {util}");
+            assert_eq!(super::image(util), Some("utilities"));
+            assert_eq!(super::program(util), None);
+        }
+        assert!(super::writes("bootctl"));
+        assert!(super::writes("cryptsetup"));
+        assert!(!super::writes("iamctl"));
+        assert!(!super::writes("sysrootctl"));
+        assert!(!super::writes("present"));
+    }
 }

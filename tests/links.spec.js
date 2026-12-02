@@ -1,4 +1,5 @@
 import { test, expect } from './test.js';
+import { readAdminPassword } from './service-auth.js';
 import { api, entry, errno, mkdirp, rmrf } from './sys.js';
 import {
   cloudSignIn,
@@ -14,7 +15,7 @@ import {
 } from './ui.js';
 
 const origin = process.env.OS_TEST_URL || 'http://127.0.0.1:8787';
-const password = process.env.OS_TEST_ADMIN_PASSWORD || process.env.OS_PASSWORD || 'test-admin-password-w4b';
+const password = readAdminPassword();
 let base, cloudBase, headers;
 
 test.beforeEach(async ({ page }) => {

@@ -54,15 +54,3 @@ test('the same dropdown works inside a modal, including disabled options and dyn
   await dialog.locator('select').evaluate(select => { select.selectedIndex = 1; }); await expect(source).toContainText('Another');
   await source.click(); await dialog.evaluate(dialog => dialog.close()); await expect(page.locator('.os-select-menu')).toHaveCount(0);
 });
-
-test('unsupported browsers explain the API gap and recommend another browser before the renamed helper', async ({ page, browserName }) => {
-  await page.addInitScript(() => { window.showDirectoryPicker = undefined; });
-  const app = await mountForm(page), message = app.locator('[data-browser-limitation]');
-  await expect(message).toContainText('directory picker API');
-  if (browserName === 'firefox') await expect(message).toContainText('Firefox');
-  if (browserName === 'webkit') await expect(message).toContainText('Safari');
-  await expect(app.locator('[data-helper]')).toContainText('Chrome or Edge on macOS, Windows or Linux');
-  await expect(app.locator('[data-helper-command]')).toContainText('os-local-helper --root');
-  await expect(app.locator('[data-helper]')).not.toContainText('os-local-fs');
-  await expect(app.locator('[data-helper]')).toContainText('currently Linux only');
-});

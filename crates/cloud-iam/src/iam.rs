@@ -1944,4 +1944,420 @@ mod tests {
         assert_eq!(format_rfc3339_utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(format_rfc3339_utc(1_700_000_000), "2023-11-14T22:13:20Z");
     }
+
+    #[test]
+    fn principal_canonicalization_and_resource_hierarchy_validate_strictly() {
+        assert!(valid_username_seg("alice.smith_1-2"));
+        assert!(valid_username_seg(&"a".repeat(64)));
+        assert!(!valid_username_seg(""));
+        assert!(!valid_username_seg(&"a".repeat(65)));
+        assert!(!valid_username_seg("alice@acme"));
+        assert!(!valid_username_seg("alice:bob"));
+        assert!(!valid_username_seg("alice bob"));
+
+        // Special principals (with whitespace trimming).
+        assert_eq!(
+            canonicalize_principal("acme", " allOrgMembers "),
+            Some("allOrgMembers".into())
+        );
+        assert_eq!(
+            canonicalize_principal("acme", "allUsers"),
+            Some("allUsers".into())
+        );
+
+        // User principals.
+        assert_eq!(
+            canonicalize_principal("acme", "user:alice.1"),
+            Some("user:alice.1".into())
+        );
+        assert_eq!(canonicalize_principal("acme", "user:"), None);
+        assert_eq!(canonicalize_principal("acme", "user:bad user"), None);
+        assert_eq!(canonicalize_principal("acme", "user:a:b"), None);
+
+        // Group principals: shorthand expands to org; cross-org rejected.
+        assert_eq!(
+            canonicalize_principal("acme", "group:devs"),
+            Some("group:acme:devs".into())
+        );
+        assert_eq!(
+            canonicalize_principal("acme", "group:acme:devs"),
+            Some("group:acme:devs".into())
+        );
+        assert_eq!(canonicalize_principal("acme", "group:other:devs"), None);
+        assert_eq!(canonicalize_principal("acme", "group:acme:BAD"), None);
+        assert_eq!(canonicalize_principal("acme", "group:"), None);
+
+        // Service account principals: shorthand expands to org; cross-org rejected.
+        assert_eq!(
+            canonicalize_principal("acme", "serviceAccount:ci-bot"),
+            Some("serviceAccount:acme:ci-bot".into())
+        );
+        assert_eq!(
+            canonicalize_principal("acme", "serviceAccount:acme:ci-bot"),
+            Some("serviceAccount:acme:ci-bot".into())
+        );
+        assert_eq!(
+            canonicalize_principal("acme", "serviceAccount:other:ci-bot"),
+            None
+        );
+        assert_eq!(
+            canonicalize_principal("acme", "serviceAccount:acme:BAD_SLUG"),
+            None
+        );
+        assert_eq!(canonicalize_principal("acme", "unknown:foo"), None);
+        assert_eq!(canonicalize_principal("acme", ""), None);
+
+        // Resource ID validation & ancestor chains.
+        assert!(valid_resource_id_for_org("acme", "org:acme"));
+        assert!(!valid_resource_id_for_org("other", "org:acme"));
+        assert!(valid_resource_id_for_org("acme", "ns:acme:prod"));
+        assert!(!valid_resource_id_for_org("acme", "ns:other:prod"));
+        assert!(!valid_resource_id_for_org("acme", "ns:acme:prod:extra"));
+        assert!(!valid_resource_id_for_org("acme", "ns:acme:BAD"));
+        assert!(valid_resource_id_for_org("acme", "sr:acme:prod:web"));
+        assert!(!valid_resource_id_for_org("acme", "sr:other:prod:web"));
+        assert!(!valid_resource_id_for_org("acme", "sr:acme:prod"));
+        assert!(!valid_resource_id_for_org("acme", "sr:acme:prod:web:extra"));
+        assert!(!valid_resource_id_for_org("acme", "vol:acme:v1"));
+
+        assert_eq!(resource_ancestors("org:acme"), Some(vec!["org:acme".into()]));
+        assert_eq!(
+            resource_ancestors("ns:acme:prod"),
+            Some(vec!["org:acme".into(), "ns:acme:prod".into()])
+        );
+        assert_eq!(
+            resource_ancestors("sr:acme:prod:web"),
+            Some(vec![
+                "org:acme".into(),
+                "ns:acme:prod".into(),
+                "sr:acme:prod:web".into(),
+            ])
+        );
+        assert_eq!(resource_ancestors("org:BAD"), None);
+        assert_eq!(resource_ancestors("ns:acme"), None);
+        assert_eq!(resource_ancestors("sr:acme:prod"), None);
+        assert_eq!(resource_ancestors("sr:acme:prod:web:extra"), None);
+        assert_eq!(resource_ancestors("unknown:acme"), None);
+    }
+
+    #[test]
+    fn deny_permission_patterns_predefined_roles_and_tags_integrity() {
+        // Exact, wildcard, and prefix wildcard patterns.
+        assert!(valid_deny_permission_pattern("*"));
+        assert!(valid_deny_permission_pattern("sysroot.roots.mount_rw"));
+        assert!(valid_deny_permission_pattern("sysroot.roots.*"));
+        assert!(valid_deny_permission_pattern("sysroot.*"));
+        assert!(valid_deny_permission_pattern("iam.*"));
+        assert!(valid_deny_permission_pattern("cluster.*"));
+
+        for bad in [
+            "",
+            ".*",
+            "*.*",
+            "sysroot.roots*",
+            "sysroot.*.mount_rw",
+            "unknown.*",
+            "unknown.perm",
+            "sysroot.roots.mount_rw.*",
+        ] {
+            assert!(
+                !valid_deny_permission_pattern(bad),
+                "expected invalid deny pattern: {bad:?}"
+            );
+        }
+
+        assert!(deny_permission_matches("*", "volume.admin"));
+        assert!(deny_permission_matches(
+            "sysroot.roots.mount_rw",
+            "sysroot.roots.mount_rw"
+        ));
+        assert!(!deny_permission_matches(
+            "sysroot.roots.mount_rw",
+            "sysroot.roots.mount_ro"
+        ));
+        assert!(deny_permission_matches(
+            "sysroot.roots.*",
+            "sysroot.roots.mount_rw"
+        ));
+        assert!(deny_permission_matches("iam.*", "iam.policies.set"));
+        assert!(!deny_permission_matches("sysroot.roots.*", "volume.write"));
+        assert!(!deny_permission_matches("sysroot.roots.*", "sysroot.roots"));
+
+        // Predefined roles catalog integrity.
+        let roles = predefined_roles();
+        assert!(!roles.is_empty());
+        let mut seen_ids = BTreeSet::new();
+        for r in &roles {
+            assert!(r.predefined, "role {} must be predefined", r.id);
+            assert!(r.id.starts_with("roles/"), "bad role id {}", r.id);
+            assert!(seen_ids.insert(r.id.clone()), "duplicate role id {}", r.id);
+            assert!(!r.title.is_empty());
+            assert!(!r.description.is_empty());
+            assert!(!r.permissions.is_empty());
+            let mut seen_perms = BTreeSet::new();
+            for p in &r.permissions {
+                assert!(
+                    valid_permission(p),
+                    "role {} references unknown permission {p}",
+                    r.id
+                );
+                assert!(
+                    seen_perms.insert(p.as_str()),
+                    "role {} has duplicate permission {p}",
+                    r.id
+                );
+            }
+        }
+        let owner_perms = predefined_role_permissions(ROLE_OWNER).unwrap();
+        assert_eq!(owner_perms.len(), ALL_PERMISSIONS.len());
+        let admin_perms = predefined_role_permissions(ROLE_ORG_ADMIN).unwrap();
+        assert_eq!(admin_perms.len(), ALL_PERMISSIONS.len() - 1);
+        assert!(!admin_perms.iter().any(|p| p == "org.owners.manage"));
+        assert!(predefined_role_permissions("roles/does-not-exist").is_none());
+
+        for org_role in [OrgRole::Owner, OrgRole::Admin, OrgRole::Member, OrgRole::Viewer] {
+            let iam_role = org_role_to_iam_role(org_role);
+            assert!(predefined_role_permissions(iam_role).is_some());
+        }
+
+        assert!(valid_role_id_for_org("acme", ROLE_OWNER));
+        assert!(valid_role_id_for_org("acme", "orgs/acme/roles/deployer"));
+        assert!(!valid_role_id_for_org("acme", "orgs/other/roles/deployer"));
+        assert!(!valid_role_id_for_org("acme", "orgs/acme/roles/BAD"));
+        assert!(!valid_role_id_for_org("acme", "roles/unknown"));
+
+        // Governed tag short names.
+        assert!(valid_tag_short_name("env"));
+        assert!(valid_tag_short_name("a.b_c-1"));
+        assert!(valid_tag_short_name(&"t".repeat(MAX_TAG_SHORT_NAME_LEN)));
+        assert!(!valid_tag_short_name(""));
+        assert!(!valid_tag_short_name(&"t".repeat(MAX_TAG_SHORT_NAME_LEN + 1)));
+        assert!(!valid_tag_short_name("-leading"));
+        assert!(!valid_tag_short_name(".leading"));
+        assert!(!valid_tag_short_name("_leading"));
+        assert!(!valid_tag_short_name("Upper"));
+    }
+
+    #[test]
+    fn cel_precedence_tags_string_methods_comparisons_and_limits() {
+        let mut tags = BTreeMap::new();
+        tags.insert("env".into(), "prod-us".into());
+        let ctx = ConditionContext::from_resource(
+            "sr:acme:prod:app-web",
+            None,
+            Some("cowfs"),
+            tags,
+            "sysroot.roots.mount_rw",
+            1_700_000_000,
+        );
+
+        // Precedence: `!` binds tighter than `&&`, which binds tighter than `||`.
+        assert!(eval_condition("!false && false || true", &ctx));
+        assert!(eval_condition("true || false && false", &ctx));
+        assert!(eval_condition("false && true || true", &ctx));
+        assert!(!eval_condition("(true || true) && false", &ctx));
+        assert!(!eval_condition("!(true || false)", &ctx));
+        assert!(!eval_condition("!true || false", &ctx));
+        assert!(eval_condition("!!true", &ctx));
+
+        // Short-circuit evaluation avoids evaluating type-mismatched rhs.
+        assert!(!eval_condition("false && (1 == 'bad')", &ctx));
+        assert!(eval_condition("true || (1 == 'bad')", &ctx));
+
+        // Tags: hasTag, getTag (`resource.tag(...)`), absent tag defaults to "" while matchTag fails.
+        assert!(eval_condition("resource.hasTag('env')", &ctx));
+        assert!(!eval_condition("resource.hasTag('missing')", &ctx));
+        assert!(eval_condition("resource.tag('env') == 'prod-us'", &ctx));
+        assert!(eval_condition("resource.tag('missing') == ''", &ctx));
+        assert!(!eval_condition("resource.matchTag('missing', '')", &ctx));
+        assert!(eval_condition("resource.tag('env').startsWith('prod-')", &ctx));
+
+        // String methods & all attributes/aliases + escape sequences + UTF-8.
+        assert!(eval_condition(
+            "resource.id == 'sr:acme:prod:app-web' && resource.type == 'sysroot' && resource.org == 'acme' && resource.name == 'app-web' && request.permission == 'sysroot.roots.mount_rw'",
+            &ctx
+        ));
+        assert!(eval_condition("resource.name.startsWith('app-')", &ctx));
+        assert!(eval_condition("resource.name.endsWith('-web')", &ctx));
+        assert!(eval_condition("resource.name.contains('p-w')", &ctx));
+        assert!(!eval_condition("resource.name.endsWith('app')", &ctx));
+        assert!(eval_condition(r#""a\"b\\c" == 'a"b\\c'"#, &ctx));
+        assert!(eval_condition(r#"'it\'s' == "it's""#, &ctx));
+        assert!(eval_condition("'café' == \"café\"", &ctx));
+
+        // Comparisons on int/str/bool + fail-closed type mismatches & non-bool root.
+        assert!(eval_condition("request.epoch > 1699999999 && request.epoch <= 1700000000", &ctx));
+        assert!(eval_condition("request.epoch != 0 && true == true && true != false", &ctx));
+        assert!(!eval_condition("true < false", &ctx));
+        assert!(!eval_condition("resource.name == 42", &ctx));
+        assert!(!eval_condition("request.epoch.startsWith('17')", &ctx));
+        assert!(!eval_condition("'non-bool'", &ctx));
+        assert!(!eval_condition("42", &ctx));
+
+        // Parse rejections: length limit, token limit, nesting depth, escapes, control chars, trailing tokens.
+        let ok_len = format!("'{}' == ''", "a".repeat(MAX_CONDITION_LEN - 8));
+        assert_eq!(ok_len.len(), MAX_CONDITION_LEN);
+        assert!(parse_condition(&ok_len).is_ok());
+
+        let too_long = format!("'{}' == ''", "a".repeat(MAX_CONDITION_LEN - 7));
+        assert!(too_long.len() > MAX_CONDITION_LEN);
+        assert!(parse_condition(&too_long).is_err());
+
+        // > MAX_CONDITION_TOKENS (each "true||" is 2 tokens; 65 repeats = 130+ tokens, well under 512B).
+        let too_many_tokens = format!("{}true", "true||".repeat(65));
+        assert!(too_many_tokens.len() <= MAX_CONDITION_LEN);
+        assert!(parse_condition(&too_many_tokens).is_err());
+
+        // Deep unary `!` exceeds MAX_CONDITION_DEPTH.
+        let too_deep_unary = format!("{}true", "!".repeat(MAX_CONDITION_DEPTH + 2));
+        assert!(parse_condition(&too_deep_unary).is_err());
+
+        assert!(parse_condition("'unterminated").is_err());
+        assert!(parse_condition("'bad\\nescape' == ''").is_err());
+        assert!(parse_condition("'ctrl\x07char' == ''").is_err());
+        assert!(parse_condition("true false").is_err());
+        assert!(parse_condition("resource.name.matches('.*')").is_err());
+        assert!(parse_condition("resource.name.startsWith(123)").is_err());
+    }
+
+    #[test]
+    fn org_ns_sysroot_inheritance_and_service_account_principals() {
+        let sa_principal = "serviceAccount:acme:ci-bot".to_owned();
+        let principals = BTreeSet::from([sa_principal.clone(), "allOrgMembers".to_owned()]);
+
+        let bindings = vec![
+            IamBindingRecord {
+                id: "b-org".into(),
+                org_id: "org:acme".into(),
+                resource_id: "org:acme".into(),
+                role: ROLE_REGISTRY_READER.into(),
+                principal: sa_principal.clone(),
+                condition: None,
+                synthetic: false,
+                created_by: 0,
+                created_at: 1,
+            },
+            IamBindingRecord {
+                id: "b-ns".into(),
+                org_id: "org:acme".into(),
+                resource_id: "ns:acme:prod".into(),
+                role: ROLE_SYSROOT_WRITER.into(),
+                principal: sa_principal.clone(),
+                condition: None,
+                synthetic: false,
+                created_by: 0,
+                created_at: 1,
+            },
+            IamBindingRecord {
+                id: "b-sr".into(),
+                org_id: "org:acme".into(),
+                resource_id: "sr:acme:prod:app".into(),
+                role: ROLE_SYSROOT_ADMIN.into(),
+                principal: sa_principal.clone(),
+                condition: None,
+                synthetic: false,
+                created_by: 0,
+                created_at: 1,
+            },
+            // Unrelated org binding must never leak.
+            IamBindingRecord {
+                id: "b-other-org".into(),
+                org_id: "org:other".into(),
+                resource_id: "org:other".into(),
+                role: ROLE_OWNER.into(),
+                principal: sa_principal.clone(),
+                condition: None,
+                synthetic: false,
+                created_by: 0,
+                created_at: 1,
+            },
+        ];
+
+        let eval = |resource_id: &str, permission: &str, deny: &[IamDenyPolicyRecord]| {
+            evaluate_iam(&IamEvalInput {
+                resource_id,
+                resource_kind: None,
+                backing: Some("cloudfs"),
+                permission,
+                policy_epoch: 7,
+                now_sec: 1_700_000_000,
+                principals: &principals,
+                bindings: &bindings,
+                deny_policies: deny,
+                custom_roles: &[],
+                tag_bindings: &[],
+            })
+        };
+
+        // Org binding inherits down to NS and Sysroot.
+        assert!(eval("org:acme", "registry.pull", &[]).allowed);
+        assert!(eval("ns:acme:prod", "registry.pull", &[]).allowed);
+        assert!(eval("sr:acme:prod:app", "registry.pull", &[]).allowed);
+        assert!(eval("sr:acme:dev:box", "registry.pull", &[]).allowed);
+
+        // NS binding applies to ns:acme:prod and sr:acme:prod:*, NOT org:acme or ns:acme:dev.
+        assert!(eval("ns:acme:prod", "sysroot.roots.mount_rw", &[]).allowed);
+        assert!(eval("sr:acme:prod:app", "sysroot.roots.mount_rw", &[]).allowed);
+        assert!(eval("sr:acme:prod:worker", "sysroot.roots.mount_rw", &[]).allowed);
+        assert_eq!(
+            eval("org:acme", "sysroot.roots.mount_rw", &[]).effect,
+            IamEffect::DefaultDeny
+        );
+        assert_eq!(
+            eval("sr:acme:dev:box", "sysroot.roots.mount_rw", &[]).effect,
+            IamEffect::DefaultDeny
+        );
+
+        // Sysroot binding applies only to sr:acme:prod:app, NOT parent NS or sibling sysroot.
+        assert!(eval("sr:acme:prod:app", "sysroot.roots.posix_root", &[]).allowed);
+        assert_eq!(
+            eval("ns:acme:prod", "sysroot.roots.posix_root", &[]).effect,
+            IamEffect::DefaultDeny
+        );
+        assert_eq!(
+            eval("sr:acme:prod:worker", "sysroot.roots.posix_root", &[]).effect,
+            IamEffect::DefaultDeny
+        );
+
+        // Cross-org Owner binding does not grant org.owners.manage in acme.
+        assert_eq!(
+            eval("org:acme", "org.owners.manage", &[]).effect,
+            IamEffect::DefaultDeny
+        );
+
+        // Namespace-level wildcard Deny policy blocks serviceAccount on child sysroots only.
+        let ns_deny = vec![IamDenyPolicyRecord {
+            id: "dp-ns".into(),
+            org_id: "org:acme".into(),
+            resource_id: "ns:acme:prod".into(),
+            display_name: "Block prod sysroot ops for CI".into(),
+            rules: vec![IamDenyRule {
+                denied_principals: vec![sa_principal.clone()],
+                exception_principals: vec![],
+                denied_permissions: vec!["sysroot.roots.*".into()],
+                condition: None,
+            }],
+            created_by: 0,
+            created_at: 2,
+        }];
+        let blocked = eval("sr:acme:prod:app", "sysroot.roots.posix_root", &ns_deny);
+        assert_eq!(blocked.effect, IamEffect::Deny);
+        assert_eq!(blocked.matched_deny[0].matched_principal, sa_principal);
+        assert_eq!(blocked.matched_deny[0].matched_permission, "sysroot.roots.*");
+        // Non-matching permission on same resource still allowed.
+        assert!(eval("sr:acme:prod:app", "registry.pull", &ns_deny).allowed);
+
+        // Also check root_squash=false and read_only group stripping on resolve_posix_identity.
+        let no_squash_ro = resolve_posix_identity(0, 100_000, 100_000, &[150_001], true, false, false, Some(2500));
+        assert_eq!(no_squash_ro.uid, 0);
+        assert!(!no_squash_ro.root_squashed);
+        assert!(!no_squash_ro.groups.contains(&2500));
+        assert!(!no_squash_ro.groups.contains(&OSLOGIN_DEFAULT_WRITER_GID));
+        assert!(no_squash_ro.groups.contains(&150_001));
+
+        let user_ro = resolve_posix_identity(1001, 101_001, 101_001, &[150_002], true, false, true, Some(2500));
+        assert!(!user_ro.groups.contains(&2500));
+        assert!(!user_ro.groups.contains(&OSLOGIN_DEFAULT_WRITER_GID));
+        assert!(user_ro.groups.contains(&150_002));
+    }
 }

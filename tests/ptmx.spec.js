@@ -600,7 +600,7 @@ for (const phase of ['authorization', 'image loading', 'input signal', 'job stop
     await route.fulfill({ response, body: shim + await response.text() });
   };
   await page.route(`**${gatePath}`, gateRoute);
-  await page.route('**/client-kernel.js', kernelRoute);
+  await page.route(/\/client-kernel\.js(?:\?|$)/, kernelRoute);
   await connectHost(page);
   try {
     await startHost(page, 'loading', path, { terminalId: 'loading' }); await loading;
@@ -617,7 +617,7 @@ for (const phase of ['authorization', 'image loading', 'input signal', 'job stop
     expect(await hostOutput(page, 'loading')).not.toContain('must-not-start');
   } finally {
     release();
-    await page.unroute('**/client-kernel.js', kernelRoute).catch(() => {});
+    await page.unroute(/\/client-kernel\.js(?:\?|$)/, kernelRoute).catch(() => {});
     await page.unroute(`**${gatePath}`, gateRoute).catch(() => {});
     await closeHost(page);
   }

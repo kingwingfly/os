@@ -716,7 +716,7 @@ mod tests {
     }
 
     #[test]
-    fn mount_dispatches_list_tmpfs_bind_remount_propagation_and_rejects_fstab_flags() {
+    fn mount_dispatches_list_tmpfs_bind_remount_propagation_and_rejects_unsupported_flags() {
         let mut backend = MockMountBackend {
             mountinfo: "1 1 0:1 / / rw - r2 r2 rw\n2 1 0:2 / /mnt rw - tmpfs scratch rw,size=4m\n"
                 .into(),
@@ -855,6 +855,103 @@ tmpfs            /tmp/optfail tmpfs    rw,nofail                  0 0
         let (_, errs, code) = run_mount_with(&s(&["/tmp/manual"]), &mut mock);
         assert_eq!(code, 0, "errs={errs:?}");
         assert_eq!(mock.mounts.last().unwrap().target, "/tmp/manual");
+    }
+
+    #[test]
+    fn mount_fstab_strict_error_custom_fstab_path_and_missing_target() {
+        #[derive(Default)]
+        struct CustomFstabMock {
+            mountinfo: String,
+            fstabs: std::collections::BTreeMap<String, String>,
+            mounts: Vec<RecordedMount>,
+            fail_targets: Vec<String>,
+        }
+        impl MountBackend for CustomFstabMock {
+            fn read_mountinfo(&self) -> io::Result<String> {
+                Ok(self.mountinfo.clone())
+            }
+            fn read_fstab(&self, path: &str) -> io::Result<String> {
+                self.fstabs
+                    .get(path)
+                    .cloned()
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such fstab"))
+            }
+            fn mount(
+                &mut self,
+                source: Option<&str>,
+                target: &str,
+                fstype: Option<&str>,
+                flags: u64,
+                data: Option<&str>,
+            ) -> io::Result<()> {
+                if self.fail_targets.iter().any(|t| t == target) {
+                    return Err(io::Error::other("simulated strict failure"));
+                }
+                self.mounts.push(RecordedMount {
+                    source: source.map(str::to_string),
+                    target: target.to_string(),
+                    fstype: fstype.map(str::to_string),
+                    flags,
+                    data: data.map(str::to_string),
+                });
+                Ok(())
+            }
+            fn umount2(&mut self, _target: &str, _flags: u32) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut mock = CustomFstabMock {
+            mountinfo: "1 1 0:1 / / rw - cowfs volume:root rw\n".into(),
+            fstabs: std::collections::BTreeMap::from([
+                (
+                    abi::boot::FSTAB_PATH.to_string(),
+                    "\
+tmpfs /mnt/strict-fail tmpfs rw 0 0
+tmpfs /mnt/still-runs  tmpfs rw 0 0
+"
+                    .to_string(),
+                ),
+                (
+                    "/etc/fstab.alt".to_string(),
+                    "tmpfs /mnt/from-alt tmpfs rw,noexec 0 0\n".to_string(),
+                ),
+            ]),
+            mounts: Vec::new(),
+            fail_targets: vec!["/mnt/strict-fail".into()],
+        };
+
+        // `mount -a` fails with exit 32 on strict non-`nofail` failure (still mounts remaining).
+        let (_, errs, code) = run_mount_with(&s(&["-a"]), &mut mock);
+        assert_eq!(code, 32);
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].contains("/mnt/strict-fail"), "errs={errs:?}");
+        assert_eq!(mock.mounts.len(), 1);
+        assert_eq!(mock.mounts[0].target, "/mnt/still-runs");
+
+        // `mount -a --fstab /etc/fstab.alt` reads the custom fstab file.
+        mock.mounts.clear();
+        let (_, errs, code) =
+            run_mount_with(&s(&["-a", "--fstab", "/etc/fstab.alt"]), &mut mock);
+        assert_eq!(code, 0, "errs={errs:?}");
+        assert_eq!(mock.mounts.len(), 1);
+        assert_eq!(mock.mounts[0].target, "/mnt/from-alt");
+        assert_eq!(mock.mounts[0].flags, mount_flags::MS_NOEXEC);
+
+        // `mount -a --fstab /etc/missing` fails with exit 1.
+        let (_, errs, code) = run_mount_with(&s(&["-a", "--fstab", "/etc/missing"]), &mut mock);
+        assert_eq!(code, 1);
+        assert!(errs[0].contains("/etc/missing"), "errs={errs:?}");
+
+        // `mount <missing-target>` (single operand not present in fstab) exits 1 cleanly.
+        let (_, errs, code) = run_mount_with(&s(&["/mnt/not-in-fstab"]), &mut mock);
+        assert_eq!(code, 1);
+        assert!(errs[0].contains("can't find in"), "errs={errs:?}");
+
+        // `mount -a` combined with operands exits 2.
+        let (_, errs, code) = run_mount_with(&s(&["-a", "/mnt/extra"]), &mut mock);
+        assert_eq!(code, 2);
+        assert!(errs[0].contains("cannot be combined"), "errs={errs:?}");
     }
 
     #[test]

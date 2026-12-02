@@ -42,7 +42,12 @@ pub struct BootSummary {
 }
 
 pub fn read_system_boot_summary() -> BootSummary {
-    let loader = fs::read_to_string(BOOT_LOADER_CONF)
+    read_boot_summary_at(Path::new("/"))
+}
+
+pub fn read_boot_summary_at(root: &Path) -> BootSummary {
+    let under = |abs: &str| root.join(abs.trim_start_matches('/'));
+    let loader = fs::read_to_string(under(BOOT_LOADER_CONF))
         .map(|s| parse_loader_conf(&s))
         .unwrap_or_default();
     let loader_timeout = match loader.timeout {
@@ -50,12 +55,12 @@ pub fn read_system_boot_summary() -> BootSummary {
         LoaderTimeout::MenuForce => "menu-force".into(),
         LoaderTimeout::MenuHidden => "menu-hidden".into(),
     };
-    let oneshot = fs::read_to_string(BOOT_ONESHOT_PATH)
+    let oneshot = fs::read_to_string(under(BOOT_ONESHOT_PATH))
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let mut entries = Vec::new();
-    if let Ok(rd) = fs::read_dir(BOOT_ENTRIES_DIR) {
+    if let Ok(rd) = fs::read_dir(under(BOOT_ENTRIES_DIR)) {
         for item in rd.flatten() {
             let name = item.file_name().to_string_lossy().into_owned();
             if !valid_bls_entry_id(&name) {
@@ -69,20 +74,20 @@ pub fn read_system_boot_summary() -> BootSummary {
         }
     }
     sort_bls_entries(&mut entries);
-    let active_entry = fs::read_to_string(ACTIVE_BOOT_ENTRY_PATH)
+    let active_entry = fs::read_to_string(under(ACTIVE_BOOT_ENTRY_PATH))
         .ok()
         .and_then(|s| serde_json::from_str::<ActiveBootEntry>(&s).ok());
-    let cmdline = fs::read_to_string(PROC_CMDLINE_PATH)
+    let cmdline = fs::read_to_string(under(PROC_CMDLINE_PATH))
         .ok()
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
-    let fstab = fs::read_to_string(FSTAB_PATH)
+    let fstab = fs::read_to_string(under(FSTAB_PATH))
         .map(|s| parse_fstab(&s))
         .unwrap_or_default();
-    let crypttab = fs::read_to_string(CRYPTTAB_PATH)
+    let crypttab = fs::read_to_string(under(CRYPTTAB_PATH))
         .map(|s| parse_crypttab(&s))
         .unwrap_or_default();
-    let crypt_active = fs::read_to_string(CRYPTTAB_STATUS_PATH)
+    let crypt_active = fs::read_to_string(under(CRYPTTAB_STATUS_PATH))
         .ok()
         .and_then(|s| serde_json::from_str::<BTreeMap<String, CryptMappingStatus>>(&s).ok())
         .map(|m| m.into_values().collect())
@@ -604,5 +609,144 @@ mod tests {
             detail: "Invalid credentials".into(),
         });
         assert_eq!(core.error.as_deref(), Some("Invalid credentials"));
+    }
+
+    #[test]
+    fn settings_boot_ui_messages_serde_and_deny_unknown_fields() {
+        let def: SettingsUiMsg =
+            serde_json::from_str(r#"{"t":"set_boot_default","entry_id":"os-local.conf"}"#).unwrap();
+        assert_eq!(
+            def,
+            SettingsUiMsg::SetBootDefault {
+                entry_id: "os-local.conf".into()
+            }
+        );
+        let one: SettingsUiMsg =
+            serde_json::from_str(r#"{"t":"set_boot_oneshot","entry_id":"os-alt.conf"}"#).unwrap();
+        assert_eq!(
+            one,
+            SettingsUiMsg::SetBootOneshot {
+                entry_id: "os-alt.conf".into()
+            }
+        );
+        let to: SettingsUiMsg =
+            serde_json::from_str(r#"{"t":"set_boot_timeout","timeout":"menu-force"}"#).unwrap();
+        assert_eq!(
+            to,
+            SettingsUiMsg::SetBootTimeout {
+                timeout: "menu-force".into()
+            }
+        );
+
+        // Round-trip serialization preserves tagged wire representation.
+        let encoded = serde_json::to_string(&to).unwrap();
+        assert_eq!(serde_json::from_str::<SettingsUiMsg>(&encoded).unwrap(), to);
+
+        // `deny_unknown_fields` rejects extra properties.
+        assert!(
+            serde_json::from_str::<SettingsUiMsg>(
+                r#"{"t":"set_boot_default","entry_id":"os-local.conf","extra":1}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn read_boot_summary_at_parses_populated_tree_and_defaults_on_missing() {
+        let root = std::env::temp_dir().join(format!("os-settings-boot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        // Missing tree returns clean defaults without failing.
+        let empty = read_boot_summary_at(&root);
+        assert!(empty.cmdline.is_empty());
+        assert!(empty.entries.is_empty());
+        assert!(empty.fstab.is_empty());
+        assert!(empty.crypttab.is_empty());
+        assert!(empty.crypt_active.is_empty());
+        assert!(empty.oneshot.is_none());
+        assert!(empty.active_entry.is_none());
+
+        let write_rel = |abs: &str, data: &str| {
+            let full = root.join(abs.trim_start_matches('/'));
+            if let Some(p) = full.parent() {
+                fs::create_dir_all(p).unwrap();
+            }
+            fs::write(full, data).unwrap();
+        };
+
+        write_rel(BOOT_LOADER_CONF, "default os-local.conf\ntimeout menu-force\n");
+        write_rel(BOOT_ONESHOT_PATH, "os-alt.conf\n");
+        write_rel(
+            &format!("{BOOT_ENTRIES_DIR}/os-local.conf"),
+            "title Local OS\nversion 2.0.0\nlinux /boot/vmlinuz-os-wasm\noptions root=cowfs:UUID=u1 rw\n",
+        );
+        write_rel(
+            &format!("{BOOT_ENTRIES_DIR}/os-alt.conf"),
+            "title Alt OS\nversion 2.1.0\nlinux /boot/vmlinuz-os-wasm\noptions root=cowfs:UUID=u1 rw\n",
+        );
+        // Invalid entry name must be skipped cleanly.
+        write_rel(
+            &format!("{BOOT_ENTRIES_DIR}/.hidden.conf"),
+            "title Hidden\nlinux /boot/vmlinuz-os-wasm\n",
+        );
+        write_rel(PROC_CMDLINE_PATH, "BOOT_IMAGE=/boot/vmlinuz-os-wasm root=cowfs:UUID=u1 rw\n");
+        write_rel(
+            FSTAB_PATH,
+            "UUID=u1 / cowfs rw,relatime 0 1\ntmpfs /tmp tmpfs rw 0 0\n",
+        );
+        write_rel(
+            CRYPTTAB_PATH,
+            "vault /var/crypt/vault.img /etc/cryptsetup-keys.d/vault.key luks\n",
+        );
+        let active = ActiveBootEntry {
+            entry_id: "os-local.conf".into(),
+            title: "Local OS".into(),
+            version: "2.0.0".into(),
+            linux: "/boot/vmlinuz-os-wasm".into(),
+            initrd: vec!["/boot/initramfs-os.img".into()],
+            cmdline: "BOOT_IMAGE=/boot/vmlinuz-os-wasm root=cowfs:UUID=u1 rw".into(),
+            oneshot_used: false,
+            fallback_used: false,
+            kernel: None,
+        };
+        write_rel(ACTIVE_BOOT_ENTRY_PATH, &serde_json::to_string(&active).unwrap());
+        let status_map = BTreeMap::from([(
+            "vault".to_string(),
+            CryptMappingStatus {
+                name: "vault".into(),
+                mapper_path: "/dev/mapper/vault".into(),
+                backing_device: "/var/crypt/vault.img".into(),
+                cipher: "chacha20-poly1305".into(),
+                kdf: "pbkdf2-hmac-sha256".into(),
+                key_bits: 256,
+                read_only: false,
+                label: Some("vault".into()),
+                uuid: "1111-2222".into(),
+            },
+        )]);
+        write_rel(
+            CRYPTTAB_STATUS_PATH,
+            &serde_json::to_string(&status_map).unwrap(),
+        );
+
+        let summary = read_boot_summary_at(&root);
+        assert_eq!(summary.loader_default.as_deref(), Some("os-local.conf"));
+        assert_eq!(summary.loader_timeout, "menu-force");
+        assert_eq!(summary.oneshot.as_deref(), Some("os-alt.conf"));
+        assert_eq!(summary.entries.len(), 2);
+        assert_eq!(summary.active_entry.as_ref().unwrap().entry_id, "os-local.conf");
+        assert!(summary.cmdline.contains("root=cowfs:UUID=u1"));
+        assert_eq!(summary.fstab.len(), 2);
+        assert_eq!(summary.crypttab.len(), 1);
+        assert_eq!(summary.crypt_active.len(), 1);
+        assert_eq!(summary.crypt_active[0].name, "vault");
+
+        // Also check `menu-hidden` and numeric timeout formatting.
+        write_rel(BOOT_LOADER_CONF, "default os-local.conf\ntimeout menu-hidden\n");
+        assert_eq!(read_boot_summary_at(&root).loader_timeout, "menu-hidden");
+        write_rel(BOOT_LOADER_CONF, "default os-local.conf\ntimeout 9\n");
+        assert_eq!(read_boot_summary_at(&root).loader_timeout, "9");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

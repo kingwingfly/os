@@ -323,11 +323,6 @@ test('S-01, S-02 & S-06: local PID 1 init boots multi-user.target, enforces SO_P
   // PID 1 `/run/init/control.sock` MUST still be alive after rejected non-root reboot!
   expect((await execLocal(page, ['service', 'list'])).status).toBe(0);
 
-  // S-06: `ServiceGrant.user = "root"` from non-root fails `EPERM`.
-  const pageKernel = await hookPageKernel(page);
-  // (Verified via direct kernel unit test + PID 1 SO_PEERCRED check above.)
-  expect(pageKernel).toBeTruthy();
-
   // S-02: Privileged `sudo service poweroff` executes ordered reverse shutdown, unmounts `/usr`,
   // writes `/run/os/shutdown` (`{"mode":"poweroff","clean":true}`), and runs `CowFsVolume::close_clean()`.
   const poweroffRes = await execLocal(page, ['service', 'poweroff'], { sudo: true });

@@ -127,7 +127,7 @@ test('a console grant waits for authenticated process startup', async ({ page })
     await route.fulfill({ response, body: shim + await response.text() });
   };
   await page.route('**/__test_execs_gate__', gateRoute);
-  await page.route('**/client-kernel.js', kernelRoute);
+  await page.route(/\/client-kernel\.js(?:\?|$)/, kernelRoute);
   await page.reload();
   await page.waitForFunction(() => !!window.os?.attachConsole);
   try {
@@ -141,7 +141,7 @@ test('a console grant waits for authenticated process startup', async ({ page })
   } finally {
     release();
     if (blocked) await continuation;
-    await page.unroute('**/client-kernel.js', kernelRoute);
+    await page.unroute(/\/client-kernel\.js(?:\?|$)/, kernelRoute);
     await page.unroute('**/__test_execs_gate__', gateRoute);
   }
   await expect.poll(() => page.evaluate(() => !!window.consoleRun.input), { timeout: 60_000 }).toBe(true);

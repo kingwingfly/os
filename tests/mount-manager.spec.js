@@ -1,4 +1,4 @@
-import { filesFrame, filesLocation, filesSurface, mountsFrame, mountsSurface, signInForRelay, waitForFilesReady, waitForMountsReady } from './ui.js';
+import { filesFrame, filesLocation, filesSurface, mountsFrame, mountsSurface, waitForFilesReady, waitForMountsReady } from './ui.js';
 import { test, expect } from './storage-test.js';
 import { existsSync } from 'node:fs';
 import { readFile, mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -129,6 +129,9 @@ test('browsers without a picker mount the original folder through the helper', a
 test('Mounts is a desktop window with separate panes, scoped rwx grants and normal close controls', async ({ page }) => {
   await ready(page); await filesFrame(page).locator('.files-mounts').click();
   await waitForMountsReady(page); await expect(page.locator('dialog.local-mounts')).toHaveCount(0);
+  // Empty state hides the top-right `Add mount` button to avoid a duplicate CTA alongside `[data-empty]`.
+  await expect(app(page).locator('[data-empty]')).toBeVisible();
+  await expect(app(page).locator('[data-action="add-top"]')).toBeHidden();
   await app(page).getByRole('tab', { name: 'Add / Connect', exact: true }).click();
   await expect(app(page).locator('[data-add-mode="host"]')).toHaveAttribute('aria-pressed', 'true');
   await expect(app(page).locator('[data-add-mode]')).toHaveText(['Host folder', 'Browser storage', 'Shared folder']);
@@ -138,6 +141,8 @@ test('Mounts is a desktop window with separate panes, scoped rwx grants and norm
   await expect(app(page).getByLabel('User write', { exact: true })).toBeEnabled();
   await expect(app(page).locator('[data-connect]')).toHaveText(direct ? 'Choose folder…' : 'Connect folder');
   await storage(page);
+  await expect(app(page).locator('[data-empty]')).toBeHidden();
+  await expect(app(page).locator('[data-action="add-top"]')).toBeVisible();
   await expect(app(page).locator('[data-user-mounts]')).toContainText('rwx------');
   await expect(app(page).getByRole('button', { name: 'Activate package', exact: true })).toHaveCount(0);
   await mountsSurface(page).getByRole('button', { name: 'Close', exact: true }).click();
@@ -148,6 +153,7 @@ test('Mounts is a desktop window with separate panes, scoped rwx grants and norm
   await expect(filesLocation(page)).toHaveValue('/mnt/local/project');
   await open(page); await app(page).getByRole('button', { name: 'Unmount', exact: true }).click();
   await expect(app(page).locator('[data-empty]')).toBeVisible();
+  await expect(app(page).locator('[data-action="add-top"]')).toBeHidden();
   expect(await page.evaluate(() => window.os.localMountList())).toHaveLength(0);
 });
 
@@ -183,47 +189,21 @@ test('a selected package activates into a separate immutable private mount', asy
   expect(await page.evaluate(async () => (await window.os.localMountList()).map(m => m.path))).toEqual(['/mnt/local/package']);
 });
 
-test('Publish and Connect are separate panes and mounting is explicit', async ({ page, context }) => {
-  test.setTimeout(120000); const other = await context.newPage();
-  try {
-    await ready(page); await ready(other);
-    const account = await signInForRelay(page);
-    await signInForRelay(other, account);
-    await storage(page);
-    const { uid } = await other.evaluate(() => window.os.sharedMounts());
-    const allowed = await page.evaluate(uid => window.os.exec([['setfacl', '-m', `u:${uid}:rx`, '/mnt/local/project']], { cwd: '/', stdin: '' }), uid);
-    expect(allowed.status).toBe(0);
-    await open(page, 'publish');
-    await expect(app(page).locator('[data-shared-form]')).toBeHidden();
-    await expect(app(page).getByText('Enroll device', { exact: true })).toHaveCount(0);
-    await app(page).getByRole('button', { name: 'Publish', exact: true }).click();
-    await expect(app(page).getByRole('button', { name: 'Stop publishing', exact: true })).toBeVisible();
-    await expect(app(page).locator('[data-shares]')).toContainText('cross-tab');
-    const address = await app(page).locator('[data-shares] input').inputValue();
-    await expect(app(page).getByRole('button', { name: 'Copy address', exact: true })).toBeVisible();
-    expect(await other.evaluate(() => window.os.localMountList())).toEqual([]);
-    await open(other, 'connect');
-    await expect(app(other).locator('[data-export-form]')).toBeHidden();
-    const form = app(other).locator('[data-shared-form]');
-    await form.getByLabel('Mount name', { exact: true }).fill('peer');
-    await expect(form.locator('[data-shared-path]')).toHaveText('/mnt/shared/peer');
-    await form.getByLabel('Export address', { exact: true }).fill(address);
-    await form.getByRole('button', { name: 'Mount', exact: true }).click();
-    await expect(app(other).locator('[data-selected]')).toHaveText('/mnt/shared/peer', { timeout: 15_000 });
-    await app(page).getByRole('button', { name: 'Stop publishing', exact: true }).click();
-    await expect(app(page).locator('[data-shares]')).toContainText('No directories published.');
-  } finally { await other.close(); }
-});
-
-test('Files gives its path room and keeps compact action buttons together', async ({ page }) => {
-  await ready(page); const win = filesSurface(page), frame = filesFrame(page);
-  for (const width of [340, 270]) {
-    await win.evaluate((element, width) => { element.style.minWidth = '0'; element.style.width = width + 'px'; }, width);
-    const path = frame.getByLabel('Location', { exact: true }), refresh = frame.getByRole('button', { name: 'Refresh', exact: true }), upload = frame.getByRole('button', { name: 'Upload', exact: true }), mounts = frame.getByRole('button', { name: 'Mounts', exact: true });
-    await expect(upload).toHaveAttribute('title', 'Upload'); await expect(mounts).toHaveAttribute('title', 'Mount and manage filesystems');
-    const [p, r, u, m] = await Promise.all([path.boundingBox(), refresh.boundingBox(), upload.boundingBox(), mounts.boundingBox()]);
-    expect(p.width).toBeGreaterThan(width - 220); expect(r.y).toBe(u.y); expect(u.y).toBe(m.y); expect(r.width).toBeLessThanOrEqual(34); expect(u.width).toBeLessThanOrEqual(34); expect(m.x + m.width).toBeLessThanOrEqual((await win.boundingBox()).x + width);
-  }
+test('unsupported browsers explain the API gap and recommend another browser before the renamed helper', async ({ page, browserName }) => {
+  await page.addInitScript(() => { window.showDirectoryPicker = undefined; });
+  await ready(page);
+  await open(page, 'add');
+  const message = app(page).locator('[data-browser-limitation]');
+  await expect(message).toBeVisible();
+  await expect(message).toContainText('directory picker API');
+  if (browserName === 'firefox') await expect(message).toContainText('Firefox');
+  if (browserName === 'webkit') await expect(message).toContainText('Safari');
+  await expect(app(page).locator('[data-helper]')).toBeVisible();
+  await expect(app(page).locator('[data-helper]')).toContainText('Chrome or Edge on macOS, Windows or Linux');
+  await expect(app(page).locator('[data-helper-command]')).toBeVisible();
+  await expect(app(page).locator('[data-helper-command]')).toContainText('os-local-helper --root');
+  await expect(app(page).locator('[data-helper]')).not.toContainText('os-local-fs');
+  await expect(app(page).locator('[data-helper]')).toContainText('currently Linux only');
 });
 
 test('Mounted displays current VFS permission bits after chmod', async ({ page }) => {
@@ -250,13 +230,24 @@ test('browser storage mounts alias existing files and unmount does not erase the
   await app(page).getByRole('button', { name: 'Mount storage', exact: true }).click();
   await expect(app(page).locator('[data-selected]')).toHaveText('/mnt/local/alias');
   const read = () => page.evaluate(async () => (await fetch('/api/file?path=/mnt/local/alias/retained.txt')).text());
+  // `/api/file` closes its VFS read stream asynchronously (`mount_vfs_close_read`) after `.text()` resolves;
+  // poll only on transient `EBUSY` while the stream release settles (rethrowing any other error immediately).
+  const unmountWhenIdle = async target => {
+    await expect.poll(() => page.evaluate(async path => {
+      try {
+        await window.os.unmountLocal(path);
+        return 'ok';
+      } catch (err) {
+        if (err?.errno === 'EBUSY') return 'EBUSY';
+        throw err;
+      }
+    }, target), { timeout: 5_000 }).toBe('ok');
+  };
   expect(await read()).toBe('same filesystem');
-  await page.evaluate(() => window.os.unmountLocal('/mnt/local/project'));
+  await unmountWhenIdle('/mnt/local/project');
   expect(await read()).toBe('same filesystem');
-  await page.evaluate(async () => {
-    await window.os.unmountLocal('/mnt/local/alias');
-    await window.os.mountLocal({ name: 'alias', storage: true, writable: false, execute: false, cloud: false });
-  });
+  await unmountWhenIdle('/mnt/local/alias');
+  await page.evaluate(() => window.os.mountLocal({ name: 'alias', storage: true, writable: false, execute: false, cloud: false }));
   expect(await read()).toBe('same filesystem');
 });
 

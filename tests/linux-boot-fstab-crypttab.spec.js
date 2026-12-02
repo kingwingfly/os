@@ -1,7 +1,140 @@
 import { test, expect } from './test.js';
-import { execCmd, settingsFrame, waitForDesktopReady, waitForSettingsReady } from './ui.js';
+import { execCmd, pageCall, pagePut, settingsFrame, waitForDesktopReady, waitForSettingsReady } from './ui.js';
+import http from 'node:http';
+import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { extname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const origin = process.env.OS_TEST_URL || 'http://127.0.0.1:8787';
+const repoRoot = fileURLToPath(new URL('..', import.meta.url));
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.wasm': 'application/wasm',
+  '.sig': 'application/json; charset=utf-8',
+};
+
+function resolveTargetDir() {
+  if (process.env.CARGO_TARGET_DIR) return process.env.CARGO_TARGET_DIR;
+  const local = join(repoRoot, 'target');
+  if (existsSync(local)) return local;
+  return undefined;
+}
+
+function runXtask(args) {
+  const targetDir = resolveTargetDir();
+  const xtaskBin = targetDir ? join(targetDir, 'release', 'xtask') : null;
+  if (xtaskBin && existsSync(xtaskBin)) {
+    return execFileSync(xtaskBin, args, { cwd: repoRoot, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 }).trim();
+  }
+  const env = { ...process.env, CARGO_NET_OFFLINE: 'true' };
+  if (targetDir) env.CARGO_TARGET_DIR = targetDir;
+  return execFileSync('cargo', ['run', '--locked', '--offline', '--release', '-p', 'xtask', '--', ...args], {
+    cwd: repoRoot,
+    env,
+    encoding: 'utf8',
+    maxBuffer: 4 * 1024 * 1024,
+  }).trim();
+}
+
+function startStaticBootServer(distDir, bootDir, defaultId, trustObj) {
+  return new Promise((resolveStart, rejectStart) => {
+    const srv = http.createServer(async (req, res) => {
+      try {
+        const url = new URL(req.url, 'http://127.0.0.1');
+        const baseHeaders = {
+          'Cross-Origin-Opener-Policy': 'same-origin',
+          'Cross-Origin-Embedder-Policy': 'require-corp',
+          'Cross-Origin-Resource-Policy': 'same-origin',
+        };
+        if (url.pathname === '/boot/entries') {
+          const body = JSON.stringify({
+            format: 'os.boot',
+            version: 2,
+            default: defaultId,
+            protocol: 2,
+            schema: 10,
+            trust: trustObj,
+          });
+          res.writeHead(200, {
+            ...baseHeaders,
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+          });
+          res.end(body);
+          return;
+        }
+        const relPath = decodeURIComponent(url.pathname === '/' ? '/index.html' : url.pathname);
+        if (relPath.includes('..') || relPath.includes('\0')) {
+          res.writeHead(400, baseHeaders);
+          res.end('bad path');
+          return;
+        }
+        const isBoot = relPath.startsWith('/boot/');
+        const rootDir = resolve(isBoot ? bootDir : distDir);
+        const subPath = isBoot ? relPath.slice('/boot'.length) : relPath;
+        const filePath = resolve(rootDir, '.' + subPath);
+        if (!filePath.startsWith(rootDir)) {
+          res.writeHead(403, baseHeaders);
+          res.end('forbidden');
+          return;
+        }
+        const st = await stat(filePath).catch(() => null);
+        if (!st || !st.isFile()) {
+          res.writeHead(404, baseHeaders);
+          res.end('not found');
+          return;
+        }
+        const data = await readFile(filePath);
+        const contentType = MIME[extname(filePath)] ?? 'application/octet-stream';
+        const etag = url.pathname.startsWith('/boot/blobs/')
+          ? `"${url.pathname.slice('/boot/blobs/'.length)}"`
+          : undefined;
+        const rangeHeader = req.headers.range;
+        if (rangeHeader && rangeHeader.startsWith('bytes=')) {
+          const [startStr, endStr] = rangeHeader.slice(6).split('-');
+          const start = Number.parseInt(startStr, 10);
+          const end = endStr ? Math.min(Number.parseInt(endStr, 10), data.length - 1) : data.length - 1;
+          if (!Number.isFinite(start) || start < 0 || start > end || end >= data.length) {
+            res.writeHead(416, { ...baseHeaders, 'Content-Range': `bytes */${data.length}` });
+            res.end();
+            return;
+          }
+          const slice = data.subarray(start, end + 1);
+          res.writeHead(206, {
+            ...baseHeaders,
+            ...(etag ? { ETag: etag } : {}),
+            'Content-Type': contentType,
+            'Content-Range': `bytes ${start}-${end}/${data.length}`,
+            'Content-Length': String(slice.length),
+          });
+          res.end(slice);
+          return;
+        }
+        res.writeHead(200, {
+          ...baseHeaders,
+          ...(etag ? { ETag: etag } : {}),
+          'Content-Type': contentType,
+          'Content-Length': String(data.length),
+        });
+        res.end(data);
+      } catch (err) {
+        res.writeHead(500);
+        res.end(String(err));
+      }
+    });
+    srv.on('error', rejectStart);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      resolveStart({ srv, url: `http://127.0.0.1:${addr.port}` });
+    });
+  });
+}
 
 test.describe('Linux-native /boot (BLS + bootctl), /etc/fstab, /etc/crypttab, and /proc/cmdline (#125)', () => {
   test('seeds /boot BLS, populates /proc/cmdline, boots custom multi-kernel WASM oneshot, and controls boot entries from Settings', async ({ page }) => {
@@ -114,7 +247,7 @@ test.describe('Linux-native /boot (BLS + bootctl), /etc/fstab, /etc/crypttab, an
     expect(backDefaultStatus.active?.oneshot_used).toBe(false);
     expect(backDefaultStatus.cmdline).not.toContain('custom_kernel=1');
 
-    // 8. Test Settings UI Set Default button roundtrip.
+    // 8. Test Settings UI Set Default, Save Timeout, and Boot Once / Clear One-Shot roundtrips.
     await page.evaluate(() => window.os.openSettings('system'));
     await waitForSettingsReady(page);
     await frame.locator('#settings-tab-system').click();
@@ -129,6 +262,41 @@ test.describe('Linux-native /boot (BLS + bootctl), /etc/fstab, /etc/crypttab, an
       return r.stdout;
     }, { timeout: 10_000 }).toContain('default os-local.conf');
 
+    // Save Timeout dropdown + apply updates /boot/loader/loader.conf and badge.
+    await frame.locator('[data-boot-timeout-select]').selectOption('5');
+    await frame.locator('[data-boot-timeout-apply]').click();
+    await expect(frame.locator('[data-boot-timeout-badge]')).toContainText('timeout: 5s', { timeout: 10_000 });
+    await expect.poll(async () => (await execCmd(page, ['cat', '/boot/loader/loader.conf'])).stdout, { timeout: 10_000 })
+      .toContain('timeout 5');
+
+    await frame.locator('[data-boot-timeout-select]').selectOption('menu-force');
+    await frame.locator('[data-boot-timeout-apply]').click();
+    await expect(frame.locator('[data-boot-timeout-badge]')).toContainText('timeout: menu-force', { timeout: 10_000 });
+    await expect.poll(async () => (await execCmd(page, ['cat', '/boot/loader/loader.conf'])).stdout, { timeout: 10_000 })
+      .toContain('timeout menu-force');
+
+    await frame.locator('[data-boot-timeout-select]').selectOption('0');
+    await frame.locator('[data-boot-timeout-apply]').click();
+    await expect(frame.locator('[data-boot-timeout-badge]')).toContainText('timeout: 0s', { timeout: 10_000 });
+    await expect.poll(async () => (await execCmd(page, ['cat', '/boot/loader/loader.conf'])).stdout, { timeout: 10_000 })
+      .toContain('timeout 0');
+
+    // Boot Once / Clear One-Shot button writes and removes /boot/loader/oneshot.
+    const customRow = frame.locator('[data-boot-entries-list] .iam-row', { hasText: 'os-custom.conf' });
+    await customRow.locator('[data-boot-set-oneshot="os-custom.conf"]').click();
+    await expect(customRow).toContainText('One-Shot', { timeout: 10_000 });
+    await expect(customRow.locator('[data-boot-set-oneshot=""]')).toHaveText('Clear One-Shot');
+    await expect.poll(async () => {
+      const r = await execCmd(page, ['cat', '/boot/loader/oneshot']);
+      return r.status === 0 ? r.stdout.trim() : null;
+    }, { timeout: 10_000 }).toBe('os-custom.conf');
+
+    await customRow.locator('[data-boot-set-oneshot=""]').click();
+    await expect(customRow).not.toContainText('One-Shot', { timeout: 10_000 });
+    await expect(customRow.locator('[data-boot-set-oneshot="os-custom.conf"]')).toHaveText('Boot Once');
+    await expect.poll(async () => (await execCmd(page, ['stat', '/boot/loader/oneshot'])).status, { timeout: 10_000 })
+      .not.toBe(0);
+
     // 9. Test Stage 0 URL boot override (?boot_entry & ?cmdline).
     await page.evaluate(() => window.os.closeCleanRoot());
     await page.goto(
@@ -142,7 +310,7 @@ test.describe('Linux-native /boot (BLS + bootctl), /etc/fstab, /etc/crypttab, an
     expect(overrideStatus.active?.entry_id).toBe('os-custom.conf');
   });
 
-  test('supports /etc/fstab via findmnt --fstab, mount -a, single-target mount, noauto, and PID 1 auto-mount across reboot', async ({ page }) => {
+  test('supports /etc/fstab via findmnt --fstab, mount -a, single-target mount, noauto, _netdev, nofail, and PID 1 auto-mount across reboot', async ({ page }) => {
     test.setTimeout(90_000);
     await page.goto(origin + '/');
     await waitForDesktopReady(page);
@@ -154,24 +322,26 @@ test.describe('Linux-native /boot (BLS + bootctl), /etc/fstab, /etc/crypttab, an
     expect(parsedFstab.filesystems.some(f => f.target === '/')).toBe(true);
     expect(parsedFstab.filesystems.some(f => f.target === '/tmp')).toBe(true);
 
-    // 2. Append one automatic and one noauto tmpfs mount to /etc/fstab.
+    // 2. Append automatic, noauto, _netdev, and broken nofail entries to /etc/fstab.
     const setupRes = await execCmd(
       page,
       [
         'sh', '-c',
         [
-          'mkdir -p /mnt/fstab-auto /mnt/fstab-manual',
+          'mkdir -p /mnt/fstab-auto /mnt/fstab-manual /mnt/fstab-netdev /mnt/fstab-broken-nofail',
           "printf 'tmpfs /mnt/fstab-auto tmpfs rw,nosuid,nodev 0 0\\n' >> /etc/fstab",
           "printf 'tmpfs /mnt/fstab-manual tmpfs rw,noauto 0 0\\n' >> /etc/fstab",
+          "printf 'tmpfs /mnt/fstab-netdev tmpfs rw,_netdev 0 0\\n' >> /etc/fstab",
+          "printf 'bogus /mnt/fstab-broken-nofail bogusfs rw,nofail 0 0\\n' >> /etc/fstab",
         ].join(' && '),
       ],
       { sudo: true },
     );
     expect(setupRes.status, setupRes.stderr).toBe(0);
 
-    // 3. mount -a mounts /mnt/fstab-auto and skips noauto /mnt/fstab-manual.
-    const mountAllRes = await execCmd(page, ['mount', '-a'], { sudo: true });
-    expect(mountAllRes.status, mountAllRes.stderr).toBe(0);
+    // 3. mount -a -O no_netdev mounts /mnt/fstab-auto, skips noauto and _netdev, and tolerates broken nofail.
+    const mountLocalRes = await execCmd(page, ['mount', '-a', '-O', 'no_netdev'], { sudo: true });
+    expect(mountLocalRes.status, mountLocalRes.stderr).toBe(0);
 
     const autoCheck = await execCmd(page, ['findmnt', '-M', '/mnt/fstab-auto', '-J']);
     expect(autoCheck.status, autoCheck.stderr).toBe(0);
@@ -180,14 +350,29 @@ test.describe('Linux-native /boot (BLS + bootctl), /etc/fstab, /etc/crypttab, an
     const manualBefore = await execCmd(page, ['findmnt', '-M', '/mnt/fstab-manual', '-J']);
     expect(manualBefore.status).not.toBe(0);
 
-    // 4. Single-operand `mount /mnt/fstab-manual` resolves from /etc/fstab even with noauto.
+    const netdevBefore = await execCmd(page, ['findmnt', '-M', '/mnt/fstab-netdev', '-J']);
+    expect(netdevBefore.status).not.toBe(0);
+
+    const brokenCheck = await execCmd(page, ['findmnt', '-M', '/mnt/fstab-broken-nofail', '-J']);
+    expect(brokenCheck.status).not.toBe(0);
+
+    // 4. mount -a -O _netdev mounts only the _netdev entry while still skipping noauto.
+    const mountNetdevRes = await execCmd(page, ['mount', '-a', '-O', '_netdev'], { sudo: true });
+    expect(mountNetdevRes.status, mountNetdevRes.stderr).toBe(0);
+    const netdevAfter = await execCmd(page, ['findmnt', '-M', '/mnt/fstab-netdev', '-J']);
+    expect(netdevAfter.status, netdevAfter.stderr).toBe(0);
+    expect(JSON.parse(netdevAfter.stdout).filesystems[0].fstype).toBe('tmpfs');
+    expect((await execCmd(page, ['findmnt', '-M', '/mnt/fstab-manual', '-J'])).status).not.toBe(0);
+
+    // 5. Single-operand `mount /mnt/fstab-manual` resolves from /etc/fstab even with noauto.
     const mountManualRes = await execCmd(page, ['mount', '/mnt/fstab-manual'], { sudo: true });
     expect(mountManualRes.status, mountManualRes.stderr).toBe(0);
     const manualAfter = await execCmd(page, ['findmnt', '-M', '/mnt/fstab-manual', '-J']);
     expect(manualAfter.status, manualAfter.stderr).toBe(0);
     expect(JSON.parse(manualAfter.stdout).filesystems[0].fstype).toBe('tmpfs');
 
-    // 5. Clean reload: Stage 2 PID 1 auto-mounts /mnt/fstab-auto and leaves noauto /mnt/fstab-manual unmounted!
+    // 6. Clean offline reload: Stage 2 PID 1 auto-mounts /mnt/fstab-auto, does NOT fail on broken nofail,
+    //    and leaves noauto + _netdev unmounted while offline!
     await page.evaluate(() => window.os.closeCleanRoot());
     await page.reload();
     await waitForDesktopReady(page);
@@ -198,6 +383,12 @@ test.describe('Linux-native /boot (BLS + bootctl), /etc/fstab, /etc/crypttab, an
 
     const rebootManual = await execCmd(page, ['findmnt', '-M', '/mnt/fstab-manual', '-J']);
     expect(rebootManual.status).not.toBe(0);
+
+    const rebootNetdev = await execCmd(page, ['findmnt', '-M', '/mnt/fstab-netdev', '-J']);
+    expect(rebootNetdev.status).not.toBe(0);
+
+    const rebootBroken = await execCmd(page, ['findmnt', '-M', '/mnt/fstab-broken-nofail', '-J']);
+    expect(rebootBroken.status).not.toBe(0);
   });
 
   test('encrypts OSLUKS1 volumes with cryptsetup, reseals on close, and auto-unlocks via /etc/crypttab on Stage 1 reboot', async ({ page }) => {
@@ -288,5 +479,223 @@ test.describe('Linux-native /boot (BLS + bootctl), /etc/fstab, /etc/crypttab, an
     await frame.locator('#settings-tab-system').click();
     await expect(frame.locator('[data-boot-crypt-list]')).toContainText('/dev/mapper/vault');
     await expect(frame.locator('[data-boot-crypt-list]')).toContainText('Unlocked');
+  });
+
+  test('enforces non-root EPERM on bootctl/cryptsetup, deletes extra entries via bootctl remove, and rejects wrong passphrase or tampered OSLUKS1 ciphertext', async ({ page }) => {
+    test.setTimeout(90_000);
+    await page.goto(origin + '/');
+    await waitForDesktopReady(page);
+
+    // 1. Non-root (`sudo: false`) bootctl mutations must fail non-zero with Permission denied.
+    for (const argv of [
+      ['bootctl', 'add', 'os-unpriv', '--title', 'Unprivileged', '--linux', '/vmlinuz-os-wasm'],
+      ['bootctl', 'set-default', 'os-local.conf'],
+      ['bootctl', 'remove', 'os-local.conf'],
+    ]) {
+      const res = await execCmd(page, argv, { sudo: false });
+      expect(res.status, `expected non-root ${argv.join(' ')} to fail`).not.toBe(0);
+      expect(res.stderr).toMatch(/Permission denied/i);
+    }
+
+    // 2. Root `bootctl remove` deletes an extra entry cleanly and refuses removing the sole entry without --force.
+    const addExtra = await execCmd(
+      page,
+      ['bootctl', 'add', 'os-temp', '--title', 'Temporary Kernel', '--linux', '/vmlinuz-os-wasm', '--options', 'root=cowfs:UUID=auto rw'],
+      { sudo: true },
+    );
+    expect(addExtra.status, addExtra.stderr).toBe(0);
+    expect(JSON.parse((await execCmd(page, ['bootctl', 'list', '--json'])).stdout).entries.some(e => e.id === 'os-temp.conf')).toBe(true);
+
+    const rmExtra = await execCmd(page, ['bootctl', 'remove', 'os-temp'], { sudo: true });
+    expect(rmExtra.status, rmExtra.stderr).toBe(0);
+    expect(JSON.parse((await execCmd(page, ['bootctl', 'list', '--json'])).stdout).entries.some(e => e.id === 'os-temp.conf')).toBe(false);
+    expect((await execCmd(page, ['stat', '/boot/loader/entries/os-temp.conf'])).status).not.toBe(0);
+
+    const rmSole = await execCmd(page, ['bootctl', 'remove', 'os-local'], { sudo: true });
+    expect(rmSole.status).not.toBe(0);
+    expect(rmSole.stderr).toMatch(/sole remaining/i);
+
+    // 3. Non-root (`sudo: false`) cryptsetup mutations must fail non-zero with Permission denied.
+    for (const argv of [
+      ['cryptsetup', 'luksFormat', '/var/lib/unpriv.luks', '--passphrase', 'nope', '--iterations', '10'],
+      ['cryptsetup', 'open', '/var/lib/unpriv.luks', 'unpriv', '--passphrase', 'nope'],
+      ['cryptsetup', 'close', 'unpriv'],
+    ]) {
+      const res = await execCmd(page, argv, { sudo: false });
+      expect(res.status, `expected non-root ${argv.join(' ')} to fail`).not.toBe(0);
+      expect(res.stderr).toMatch(/Permission denied/i);
+    }
+
+    // 4. Passphrase-backed OSLUKS1 format/open/close + wrong passphrase rejection + 1-byte tampered ciphertext AEAD rejection.
+    const fmtPass = await execCmd(
+      page,
+      ['cryptsetup', 'luksFormat', '/var/lib/pass-vault.luks', '--passphrase', 'correct-pass-125', '--iterations', '50'],
+      { sudo: true },
+    );
+    expect(fmtPass.status, fmtPass.stderr).toBe(0);
+
+    const openOk = await execCmd(
+      page,
+      ['cryptsetup', 'open', '/var/lib/pass-vault.luks', 'passvault', '--passphrase', 'correct-pass-125'],
+      { sudo: true },
+    );
+    expect(openOk.status, openOk.stderr).toBe(0);
+    const writeSecret = await execCmd(page, ['sh', '-c', "printf 'PASSPHRASE_SECRET_125' > /dev/mapper/passvault"], { sudo: true });
+    expect(writeSecret.status, writeSecret.stderr).toBe(0);
+    const closeOk = await execCmd(page, ['cryptsetup', 'close', 'passvault'], { sudo: true });
+    expect(closeOk.status, closeOk.stderr).toBe(0);
+
+    // Wrong passphrase must fail without creating /dev/mapper/passvault.
+    const wrongPass = await execCmd(
+      page,
+      ['cryptsetup', 'open', '/var/lib/pass-vault.luks', 'passvault', '--passphrase', 'wrong-pass-999'],
+      { sudo: true },
+    );
+    expect(wrongPass.status).not.toBe(0);
+    expect(wrongPass.stderr).toMatch(/incorrect passphrase|authentication/i);
+    expect((await execCmd(page, ['stat', '/dev/mapper/passvault'], { sudo: true })).status).not.toBe(0);
+
+    // Right passphrase succeeds and recovers exact plaintext.
+    const reopenOk = await execCmd(
+      page,
+      ['cryptsetup', 'open', '/var/lib/pass-vault.luks', 'passvault', '--passphrase', 'correct-pass-125'],
+      { sudo: true },
+    );
+    expect(reopenOk.status, reopenOk.stderr).toBe(0);
+    expect((await execCmd(page, ['cat', '/dev/mapper/passvault'], { sudo: true })).stdout).toBe('PASSPHRASE_SECRET_125');
+    expect((await execCmd(page, ['cryptsetup', 'close', 'passvault'], { sudo: true })).status).toBe(0);
+
+    // 1-byte tampered ciphertext (past the 4096-byte OSLUKS1 header) fails Poly1305 AEAD check without creating /dev/mapper/<name>.
+    const rawLuks = await pageCall(
+      page,
+      { pread: { path: '/var/lib/pass-vault.luks', offset: 0, count: 65536 } },
+      { sudo: true },
+    );
+    const tampered = Buffer.from(rawLuks.data, 'base64');
+    expect(tampered.length).toBeGreaterThan(4096 + 16);
+    tampered[4096] ^= 0x01;
+    await pagePut(page, '/var/lib/pass-vault-tampered.luks', tampered, { mode: 0o600, sudo: true });
+
+    const openTampered = await execCmd(
+      page,
+      ['cryptsetup', 'open', '/var/lib/pass-vault-tampered.luks', 'tamperedvault', '--passphrase', 'correct-pass-125'],
+      { sudo: true },
+    );
+    expect(openTampered.status).not.toBe(0);
+    expect(openTampered.stderr).toMatch(/authentication tag verification failed/i);
+    expect((await execCmd(page, ['stat', '/dev/mapper/tamperedvault'], { sudo: true })).status).not.toBe(0);
+  });
+
+  test('drives Stage 0 interactive systemd-boot menu on /console.html (ArrowDown/ArrowUp, e live cmdline edit, Enter reboot, d set default, Esc close)', async ({ page }, testInfo) => {
+    const srcDist = join(repoRoot, 'dist');
+    test.skip(!existsSync(join(srcDist, 'client_kernel_bg.wasm')), 'requires built dist/client_kernel_bg.wasm for standalone /console.html boot');
+    test.setTimeout(180_000);
+
+    const workDir = testInfo.outputPath('stage0-boot');
+    const bundleDir = join(workDir, 'bundle');
+    const keyPath = join(workDir, 'TEST-KEY');
+    let server = null;
+
+    try {
+      await mkdir(workDir, { recursive: true });
+      await writeFile(keyPath, Buffer.alloc(32, 73), { mode: 0o600 });
+
+      const releaseId = runXtask(['boot', '--assets', srcDist, '--out', bundleDir, '--name', 'stage0-menu']);
+      runXtask(['sign', '--bundle', bundleDir, '--key-file', keyPath]);
+      const pub = JSON.parse(await readFile(join(bundleDir, 'publisher.json'), 'utf8'));
+      const trust = { keys: pub.keys, revoked: [] };
+
+      const started = await startStaticBootServer(srcDist, bundleDir, releaseId, trust);
+      server = started.srv;
+      const stage0Origin = started.url;
+
+      // 1. Install signed Release v2 and wait for offline Service Worker control.
+      await page.goto(`${stage0Origin}/offline-boot.html`);
+      await page.waitForFunction(() => Boolean(window.osOffline?.installer));
+      await page.evaluate(async id => {
+        await window.osOffline.registerOfflineServiceWorker('/offline-sw.js');
+        await window.osOffline.installer.install(id);
+      }, releaseId);
+      await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
+
+      // 2. First standalone boot of /console.html: add second BLS entry + set timeout menu-force.
+      await page.goto(`${stage0Origin}/console.html?standalone=1`);
+      await page.waitForFunction(() => Boolean(window.__osStandaloneBoot));
+      const boot1 = await page.evaluate(() => window.__osStandaloneBoot);
+      expect(boot1.error, JSON.stringify(boot1)).toBeUndefined();
+      expect(boot1.status.stage).toBe('stage2');
+
+      const prep = await page.evaluate(async () => {
+        const c = window.osStandaloneConsole;
+        const mk = await c.exec("sudo sh -c \"printf '\\000asm\\001\\000\\000\\000' > /boot/vmlinuz-alt-wasm\"");
+        const add = await c.exec(
+          "sudo bootctl add os-alt --title 'Alt Stage0 Kernel' --linux /vmlinuz-alt-wasm --version 3.1.0 --options 'root=cowfs:UUID=auto rw alt_entry=1'",
+        );
+        const to = await c.exec('sudo bootctl set-timeout menu-force');
+        await c.syncFs();
+        return { mk, add, to };
+      });
+      expect(prep.mk.code, prep.mk.output).toBe(0);
+      expect(prep.add.code, prep.add.output).toBe(0);
+      expect(prep.to.code, prep.to.output).toBe(0);
+
+      // 3. Clean reload: `timeout menu-force` auto-opens `[data-stage0-boot-menu]`.
+      await page.evaluate(() => window.osStandaloneConsole.closeClean());
+      await page.reload();
+      await page.waitForFunction(() => Boolean(window.__osStandaloneBoot));
+      const boot2 = await page.evaluate(() => window.__osStandaloneBoot);
+      expect(boot2.error, JSON.stringify(boot2)).toBeUndefined();
+      expect(boot2.status.stage).toBe('stage2');
+
+      const menu = page.locator('[data-stage0-boot-menu]');
+      await expect(menu).toBeVisible({ timeout: 15_000 });
+      await expect(page.locator('[data-active-bls-entry]')).toHaveAttribute('data-active-bls-entry', 'os-local.conf');
+      await expect(page.locator('[data-bls-entry-id="os-local.conf"]')).toHaveAttribute('data-bls-selected', '1');
+      await expect(page.locator('[data-boot-menu-cmdline]')).not.toBeFocused();
+
+      // 4. ArrowDown / ArrowUp keyboard navigation moves selection cleanly across BLS entries.
+      await page.keyboard.press('ArrowDown');
+      await expect(page.locator('[data-bls-entry-id="os-alt.conf"]')).toHaveAttribute('data-bls-selected', '1');
+      await expect(page.locator('[data-bls-entry-id="os-local.conf"]')).toHaveAttribute('data-bls-selected', '0');
+
+      await page.keyboard.press('ArrowUp');
+      await expect(page.locator('[data-bls-entry-id="os-local.conf"]')).toHaveAttribute('data-bls-selected', '1');
+
+      await page.keyboard.press('ArrowDown');
+      await expect(page.locator('[data-bls-entry-id="os-alt.conf"]')).toHaveAttribute('data-bls-selected', '1');
+
+      // 5. `d` sets selected entry (`os-alt.conf`) as default in /boot/loader/loader.conf.
+      await page.keyboard.press('d');
+      await expect(menu).toContainText('Default: os-alt.conf', { timeout: 15_000 });
+      const loaderConfText = await page.evaluate(() => window.osStandaloneConsole.readText('/boot/loader/loader.conf'));
+      expect(loaderConfText).toContain('default os-alt.conf');
+
+      // 6. Re-select `os-alt.conf` (refreshBootMenu resets selection to active entry), press `e` to live-edit
+      //    `[data-boot-menu-cmdline]`, and press `Enter` to reboot into `os-alt.conf` with edited `/proc/cmdline`!
+      await expect(page.locator('[data-bls-entry-id="os-local.conf"]')).toHaveAttribute('data-bls-selected', '1');
+      await page.keyboard.press('ArrowDown');
+      await expect(page.locator('[data-bls-entry-id="os-alt.conf"]')).toHaveAttribute('data-bls-selected', '1');
+
+      await page.keyboard.press('e');
+      const cmdInput = page.locator('[data-boot-menu-cmdline]');
+      await expect(cmdInput).toBeFocused();
+      await cmdInput.fill('root=cowfs:UUID=auto rw alt_entry=1 stage0_live_edit=42');
+      await cmdInput.press('Enter');
+
+      await expect(menu).toHaveCount(0, { timeout: 45_000 });
+      await expect(page.locator('[data-active-bls-entry]')).toHaveAttribute('data-active-bls-entry', 'os-alt.conf', { timeout: 45_000 });
+      const editedCmdline = (await page.evaluate(() => window.osStandaloneConsole.readText('/proc/cmdline'))).trim();
+      expect(editedCmdline).toBe('BOOT_IMAGE=/boot/vmlinuz-alt-wasm root=cowfs:UUID=auto rw alt_entry=1 stage0_live_edit=42');
+
+      // 7. Re-open Boot Menu via toolbar button (even while `timeout menu-force` is active) and verify `Escape` closes it cleanly.
+      await page.locator('[data-action="boot-menu"]').click();
+      await expect(menu).toBeVisible({ timeout: 10_000 });
+      await page.keyboard.press('Escape');
+      await expect(menu).toHaveCount(0);
+    } finally {
+      await page.evaluate(() => window.osStandaloneConsole?.closeClean?.()).catch(() => {});
+      if (server) await new Promise(r => server.close(r));
+      await rm(workDir, { recursive: true, force: true }).catch(() => {});
+    }
   });
 });

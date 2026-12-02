@@ -65,7 +65,7 @@ test('R2 API enforces auth, same-origin writes, no-overwrite and byte ranges', a
   expect((await put(request, '/api/file?path=' + name + '/x.txt', { headers: { Origin: origin }, data: 'x' })).status()).toBe(401);
 });
 
-test('terminal auto-login, local upload, sanitized Markdown, slides and media', async ({ page }) => {
+test('terminal auto-login, local upload, sanitized Markdown, slides and media', async ({ page }, testInfo) => {
   const errors = []; page.on('pageerror', e => errors.push(e.message));
   await page.goto('/');
   await waitForDesktopReady(page);
@@ -113,10 +113,10 @@ test('terminal auto-login, local upload, sanitized Markdown, slides and media', 
   await expect.poll(() => pf.locator('audio').evaluate(e => e.readyState)).toBeGreaterThan(0);
   await closePreview(page);
   expect(errors.filter(e => !e.includes('Using exceptions for control flow'))).toEqual([]);
-  await page.screenshot({ path: 'test-results/terminal.png', fullPage: true });
+  await page.screenshot({ path: testInfo.outputPath('terminal.png'), fullPage: true });
 });
 
-test('drag/drop uploads images and videos, warning of one that is not faststart', async ({ page }) => {
+test('drag/drop uploads images and videos, warning of one that is not faststart', async ({ page }, testInfo) => {
   const folder = '/home/user/media-test-' + Date.now();
   await page.goto('/');
   await waitForDesktopReady(page);
@@ -154,5 +154,5 @@ test('drag/drop uploads images and videos, warning of one that is not faststart'
   await closePreview(page);
   await page.setViewportSize({ width: 390, height: 844 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy();
-  await page.screenshot({ path: 'test-results/terminal-mobile.png', fullPage: true });
+  await page.screenshot({ path: testInfo.outputPath('terminal-mobile.png'), fullPage: true });
 });

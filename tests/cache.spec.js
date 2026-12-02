@@ -1,9 +1,10 @@
 import { test, expect } from './test.js';
+import { readAdminPassword } from './service-auth.js';
 import { api, mkdirp, put, rmrf } from './sys.js';
 import { browse, cloudSignIn, execCmd, filesFrame, filesNames, waitForTerminalReady } from './ui.js';
 
 const origin = process.env.OS_TEST_URL || 'http://127.0.0.1:8787';
-const password = process.env.OS_TEST_ADMIN_PASSWORD || process.env.OS_PASSWORD || 'test-admin-password-w4b';
+const password = readAdminPassword();
 const file = path => '/api/file?path=' + encodeURIComponent(path);
 
 // The page answers what only looks from a cache while the kernel tells it nothing changed in the

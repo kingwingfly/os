@@ -156,7 +156,7 @@ export async function execSh(page, script, opts = {}) {
 
 // Explicit Cloud / Cluster Sign-In & Sign-Out helpers (#57 L3d).
 // Local OS accounts are 100% local on `os-cowfs` (auto-login `user` uid 1000 in `wheel`);
-// tests requiring `/mnt/cloud` or remote devices (`/dev/{archive,media,present,snd}`) call this explicitly.
+// tests requiring `/mnt/cloud` or remote devices (`/dev/{archive,media,snd}`) call this explicitly.
 export async function cloudSignIn(page, username, password, scope) {
   return page.evaluate(
     ([u, p, s]) => window.os.cloudSignIn(u, p, s),

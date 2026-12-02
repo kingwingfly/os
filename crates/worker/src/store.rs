@@ -49,7 +49,8 @@ fn prune_stale_srv_present(db: &mut db::Db, now: u64) {
         // Keep active rooms untouched; only reap orphaned staged trees whose channel is gone.
         #[derive(serde::Deserialize)]
         struct Row {
-            name: String,
+            #[serde(rename = "name")]
+            _name: String,
         }
         let active = !db
             .rows::<Row>(

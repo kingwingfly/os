@@ -350,7 +350,7 @@ test('an opened PTY slave polls for real input, reads canonical data and keeps n
   };
   await page.route(`**${gatePath}`, gateRoute);
   await page.route(`**${exitPath}**`, exitRoute);
-  await page.route('**/client-kernel.js', kernelRoute);
+  await page.route(/\/client-kernel\.js(?:\?|$)/, kernelRoute);
   await page.goto('/'); await upload(page, path, slave);
   try {
     producerExited = false;
@@ -367,7 +367,7 @@ test('an opened PTY slave polls for real input, reads canonical data and keeps n
     await expect(screen(page)).not.toContainText('secret-text');
   } finally {
     release();
-    await page.unroute('**/client-kernel.js', kernelRoute).catch(() => {});
+    await page.unroute(/\/client-kernel\.js(?:\?|$)/, kernelRoute).catch(() => {});
     await page.unroute(`**${gatePath}`, gateRoute).catch(() => {});
     await page.unroute(`**${exitPath}**`, exitRoute).catch(() => {});
     await pageRmrf(page, path).catch(() => {});

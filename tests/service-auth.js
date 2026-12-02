@@ -1,8 +1,23 @@
-// Shared ServiceAuth v2, HostAdapter v2 (client-kernel Worker), and Cloud VFS mock helpers
+// Shared ServiceAuth v2 and HostAdapter v2 (client-kernel Worker) helpers
 // for migrated E2E and authority tests (Contract v2 / #54).
 import { randomBytes, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 
 export const DEFAULT_ORIGIN = process.env.OS_TEST_URL || 'http://127.0.0.1:8787';
+
+export function readAdminPassword() {
+  if (process.env.OS_TEST_ADMIN_PASSWORD) return process.env.OS_TEST_ADMIN_PASSWORD;
+  if (process.env.OS_PASSWORD) return process.env.OS_PASSWORD;
+  try {
+    const match = readFileSync('.dev.vars', 'utf8').match(/^ADMIN_PASSWORD=(.+)$/m);
+    if (match?.[1]) return match[1].trim();
+  } catch {}
+  try {
+    const local = readFileSync('.local-password', 'utf8').trim();
+    if (local) return local;
+  } catch {}
+  return '';
+}
 
 export const FULL_SCOPE = Object.freeze({
   cloud_fs: true,
@@ -369,175 +384,4 @@ export async function hookPageKernel(page, { name = '__pageKernel' } = {}) {
     },
   };
   return client;
-}
-
-// Client-kernel-compatible mock for page VFS `/api/sys` + `/api/pwrite` + `/api/file` routes
-// (RootCloudDriver requires unique inodes, fd_epoch + stat on open, pread data, and close metadata).
-export function createFakeCloud(getFiles, options = {}) {
-  const {
-    creds = {
-      uid: 65534,
-      gid: 65534,
-      groups: [65534],
-      user: 'guest',
-      group: 'guest',
-      group_names: ['guest'],
-      home: '/',
-      signed_in: false,
-      can_sudo: false,
-      sudo_active: false,
-    },
-    onWrite,
-  } = options;
-  const inodes = new Map([['/', 1]]);
-  let nextIno = 2;
-  const inoOf = path => {
-    if (!inodes.has(path)) inodes.set(path, nextIno++);
-    return inodes.get(path);
-  };
-  const fds = new Map();
-  let nextFd = 10;
-  let revision = 1;
-  const fdEpoch = 'a'.repeat(64);
-
-  const normalize = () => (typeof getFiles === 'function' ? getFiles() : getFiles);
-  const bytesOf = entry => {
-    if (entry?.content == null) return Buffer.alloc(entry?.size ?? 0);
-    return Buffer.isBuffer(entry.content) ? entry.content : Buffer.from(String(entry.content), 'utf8');
-  };
-  const makeStat = (path, entry = {}, directory = false) => {
-    const size = entry.content != null ? bytesOf(entry).length : (entry.size ?? 0);
-    return {
-      dev: 1,
-      ino: inoOf(path),
-      mode: (directory ? 0o040000 : 0o100000) | (entry.mode ?? (directory ? 0o755 : 0o644)),
-      nlink: 1,
-      uid: entry.uid ?? creds.uid,
-      gid: entry.gid ?? creds.gid,
-      user: entry.user ?? creds.user,
-      group: entry.group ?? creds.group,
-      size,
-      atime: 0,
-      mtime: 0,
-      ctime: 0,
-      version: `"${entry.version ?? revision}"`,
-    };
-  };
-
-  return {
-    handleSys(route) {
-      const known = normalize();
-      const { calls = [] } = JSON.parse(route.request().postData() || '{}');
-      const results = calls.map(call => {
-        if (call === 'getcreds') return { ok: creds };
-        const [name, args = {}] = Object.entries(call)[0];
-        if (name === 'getdents') {
-          const dir = args.path === '/' ? '/' : String(args.path).replace(/\/$/, '');
-          if (dir !== '/') return { err: { errno: 'ENOENT' } };
-          return {
-            ok: Object.entries(known)
-              .filter(([p]) => p.lastIndexOf('/') === 0)
-              .map(([p, f]) => ({ name: p.slice(1), stat: makeStat(p, f, false) })),
-          };
-        }
-        if (name === 'open') {
-          const path = args.path;
-          const flags = args.flags ?? 0;
-          const writable = (flags & 3) !== 0;
-          if (!(path in known) && !(flags & 0o100)) return { err: { errno: 'ENOENT' } };
-          const entry = known[path] ?? { content: '', mode: args.mode ?? 0o644 };
-          const fd = nextFd++;
-          fds.set(fd, { path, writable, chunks: [], bytes: bytesOf(entry) });
-          return {
-            ok: {
-              fd,
-              fd_epoch: fdEpoch,
-              size: writable ? 0 : bytesOf(entry).length,
-              chunk_size: 8 * 1024 * 1024,
-              created: !(path in known),
-              stat: makeStat(path, entry, false),
-            },
-          };
-        }
-        if (name === 'pread') {
-          let bytes;
-          if (args.fd != null) {
-            const open = fds.get(args.fd);
-            if (!open) return { err: { errno: 'EBADF' } };
-            bytes = open.bytes;
-          } else {
-            const path = args.path;
-            if (!(path in known)) return { err: { errno: 'ENOENT' } };
-            bytes = bytesOf(known[path]);
-          }
-          const offset = Number(args.offset ?? 0);
-          const count = Number(args.count ?? 4096);
-          const slice = bytes.subarray(offset, offset + count);
-          return { ok: { data: slice.toString('base64'), size: bytes.length } };
-        }
-        if (name === 'close') {
-          const open = fds.get(args.fd);
-          if (!open) return { err: { errno: 'EBADF' } };
-          fds.delete(args.fd);
-          if (open.writable) {
-            revision++;
-            const written = Buffer.concat(open.chunks);
-            if (onWrite) onWrite(open.path, written);
-            return { ok: { path: open.path, size: written.length, version: `"${revision}"` } };
-          }
-          return { ok: { path: open.path, size: open.bytes.length, version: `"${revision}"` } };
-        }
-        if (name === 'fstat') {
-          const open = fds.get(args.fd);
-          if (!open) return { err: { errno: 'EBADF' } };
-          return { ok: makeStat(open.path, known[open.path] ?? {}, false) };
-        }
-        const path = args.path;
-        if (path === '/') {
-          return { ok: name === 'access' ? null : makeStat('/', { mode: 0o755 }, true) };
-        }
-        if (!(path in known)) return { err: { errno: 'ENOENT' } };
-        if (name === 'access') return { ok: null };
-        if (name === 'stat' || name === 'lstat') return { ok: makeStat(path, known[path], false) };
-        return { ok: null };
-      });
-      return route.fulfill({ json: { results } });
-    },
-    handlePwrite(route) {
-      const req = route.request();
-      const url = new URL(req.url());
-      const fd = Number(url.searchParams.get('fd'));
-      const open = fds.get(fd);
-      const buf = req.postDataBuffer() ?? Buffer.from(req.postData() ?? '', 'utf8');
-      if (open) open.chunks.push(buf);
-      else if (onWrite) onWrite('/focus.txt', buf);
-      return route.fulfill({ json: { committed: Number(url.searchParams.get('index') ?? 0) } });
-    },
-    handleFile(route) {
-      const req = route.request();
-      const url = new URL(req.url());
-      const path = url.searchParams.get('path');
-      const known = normalize();
-      if (!(path in known)) return route.fulfill({ status: 404, json: { errno: 'ENOENT', error: 'No such file or directory' } });
-      const entry = known[path];
-      const bytes = bytesOf(entry);
-      const contentType = entry.contentType || 'text/plain';
-      const headers = { 'Content-Type': contentType, ETag: `"${entry.version ?? revision}"` };
-      const range = req.headers()['range'];
-      if (range) {
-        const m = /^bytes=(\d+)-(\d*)$/.exec(range);
-        if (m) {
-          const start = Number(m[1]);
-          const end = m[2] ? Math.min(bytes.length - 1, Number(m[2])) : bytes.length - 1;
-          if (start >= bytes.length) return route.fulfill({ status: 416 });
-          return route.fulfill({
-            status: 206,
-            body: req.method() === 'HEAD' ? Buffer.alloc(0) : bytes.subarray(start, end + 1),
-            headers: { ...headers, 'Content-Range': `bytes ${start}-${end}/${bytes.length}` },
-          });
-        }
-      }
-      return route.fulfill({ status: 200, body: req.method() === 'HEAD' ? Buffer.alloc(0) : bytes, headers });
-    },
-  };
 }

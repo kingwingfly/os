@@ -101,15 +101,24 @@ pub async fn handle(
         let Ok(acting) = renewing.of(db) else {
             return ((), false);
         };
-        let Some(sid) = acting.sid.filter(|sid| heard(sid)) else {
-            return ((), false);
-        };
+        let browser_sid = auth::sid(db, renewing.key.as_deref(), renewing.guest.as_deref());
         let now = auth::now();
-        crate::fds::renew(db, &sid, now);
-        if acting.credential.is_none() {
-            db.renew_lines(&renewing.namespace(), now);
+        let mut renewed = false;
+        if let Some(sid) = acting.sid.as_deref().filter(|sid| heard(sid)) {
+            crate::fds::renew(db, sid, now);
+            renewed = true;
+            if acting.credential.is_none() {
+                db.renew_lines(&renewing.namespace(), now);
+            }
         }
-        ((), true)
+        if let Some(wsid) = browser_sid
+            .as_deref()
+            .filter(|wsid| acting.sid.as_deref() != Some(*wsid) && heard(wsid))
+        {
+            db.set_expiry("watches", wsid, now + crate::fds::IDLE);
+            renewed = true;
+        }
+        ((), renewed)
     })?;
     let mut results = Vec::with_capacity(batch.calls.len());
     for mut call in batch.calls {
@@ -760,8 +769,8 @@ fn allowed_proc_path(path: &str) -> bool {
 
 fn allowed_dev_path_pure(path: &str, persisted_is_device: Option<bool>) -> bool {
     canonical_subpath(path, "/dev")
-        && !matches!(path, "/dev" | "/dev/pts" | "/dev/snd")
-        && matches!(os_core::parent(path), "/dev" | "/dev/snd")
+        && (matches!(path, "/dev/archive" | "/dev/media" | "/dev/system")
+            || os_core::parent(path) == "/dev/snd")
         && persisted_is_device.unwrap_or(true)
 }
 
@@ -871,6 +880,17 @@ fn authorize_process_v1(
     )
 }
 
+/// Session identifier under which `/api/events` looks up inotify watches (`Line.sid`).
+///
+/// Browser WebSockets always attach `auth::sid(db, key, guest)`, whereas process-token `/api/sys`
+/// calls use `acting.sid = "proc <lineage>"` to isolate per-process descriptors. Prefer the browser
+/// session `sid` so watches registered by GUI processes (such as `/usr/bin/files`) deliver
+/// `{"inotify": ...}` events on the tab's `/api/events` socket, falling back to `acting_sid` when
+/// no browser cookie session is present.
+fn watch_sid<'a>(browser_sid: Option<&'a str>, acting_sid: Option<&'a str>) -> Option<&'a str> {
+    browser_sid.or(acting_sid)
+}
+
 /// The call `call`, as `acting` found it: a process's own snapshot, or the session's account
 /// (signed in or not, under sudo if it asked).
 fn run(
@@ -968,8 +988,9 @@ fn run(
             Ok(json!(statfs(db)))
         }
         Call::InotifyAddWatch { path, mask, handle } => {
-            let sid = sid.ok_or(Errno::EBADF)?;
-            if let Some(handle) = handle {
+            let browser_sid = auth::sid(db, key, guest);
+            let sid = watch_sid(browser_sid.as_deref(), sid).ok_or(Errno::EBADF)?;
+            let real = if let Some(handle) = handle {
                 let node = crate::cloudfs::verify_handle(
                     db,
                     &session.namespace(),
@@ -984,28 +1005,28 @@ fn run(
                     ));
                 }
                 os_core::inode::require(&process.cred, &node, READ | EXEC)?;
-                let real = db.name_of(node.ino).ok_or(Errno::ESTALE)?;
-                return db
-                    .add_watch(sid, &real, mask)
-                    .map(|wd| json!(wd))
-                    .ok_or_else(|| Errno::ENOSPC.into());
-            }
-            let stat = kernel::stat(db, &process.cred, &path, true)?;
-            if !stat.is_dir() {
-                return Err(Error::because(
-                    Errno::ENOTDIR,
-                    "only a directory's changes are told",
-                ));
-            }
-            kernel::access(db, &process.cred, &path, abi::R_OK | abi::X_OK)?;
-            // The directory itself, wherever links on the way led.
-            let real = kernel::namei(db, &process.cred, &path, true)?.path;
-            db.add_watch(sid, &real, mask)
-                .map(|wd| json!(wd))
-                .ok_or_else(|| Errno::ENOSPC.into())
+                db.name_of(node.ino).ok_or(Errno::ESTALE)?
+            } else {
+                let stat = kernel::stat(db, &process.cred, &path, true)?;
+                if !stat.is_dir() {
+                    return Err(Error::because(
+                        Errno::ENOTDIR,
+                        "only a directory's changes are told",
+                    ));
+                }
+                kernel::access(db, &process.cred, &path, abi::R_OK | abi::X_OK)?;
+                // The directory itself, wherever links on the way led.
+                kernel::namei(db, &process.cred, &path, true)?.path
+            };
+            let wd = db
+                .add_watch(sid, &real, mask)
+                .ok_or_else(|| Error::from(Errno::ENOSPC))?;
+            db.set_expiry("watches", sid, auth::now() + crate::fds::IDLE);
+            Ok(json!(wd))
         }
         Call::InotifyRmWatch { wd } => {
-            let sid = sid.ok_or(Errno::EBADF)?;
+            let browser_sid = auth::sid(db, key, guest);
+            let sid = watch_sid(browser_sid.as_deref(), sid).ok_or(Errno::EBADF)?;
             if db.rm_watch(sid, wd) {
                 Ok(serde_json::Value::Null)
             } else {
@@ -1539,7 +1560,7 @@ mod tests {
         let cred = proc_credential();
         let is_dev = |path: &str| match path {
             "/dev/snd/mic" | "/dev/archive" | "/dev/media" | "/dev/system" => Some(true),
-            "/dev/not_a_device" => Some(false),
+            "/dev/not_a_device" | "/dev/snd/not_a_device" => Some(false),
             _ => None,
         };
 
@@ -1580,7 +1601,10 @@ mod tests {
             "/dev",
             "/dev/present",
             "/dev/present/deck",
+            "/dev/unknown",
             "/dev/snd",
+            "/dev/snd/not_a_device",
+            "/dev/snd/a/b",
             "/dev/pts",
             "/dev/pts/0",
             "/dev/../etc/passwd",
@@ -1669,5 +1693,19 @@ mod tests {
                 "expected EPERM for {bad_path} flags={bad_flags:#o}"
             );
         }
+    }
+
+    #[test]
+    fn watch_sid_prefers_browser_session_over_process_fd_namespace() {
+        assert_eq!(
+            watch_sid(Some("session-cookie-hash"), Some("proc lineage-1")),
+            Some("session-cookie-hash")
+        );
+        assert_eq!(
+            watch_sid(Some("guest.cookie-hash"), Some("proc lineage-2")),
+            Some("guest.cookie-hash")
+        );
+        assert_eq!(watch_sid(None, Some("proc lineage-3")), Some("proc lineage-3"));
+        assert_eq!(watch_sid(None, None), None);
     }
 }

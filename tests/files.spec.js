@@ -20,6 +20,7 @@ import {
   terminalScreen,
   terminalText,
   waitForDesktopReady,
+  waitForFilesReady,
 } from './ui.js';
 
 // The Files (`/usr/bin/files`): a directory of their own, apart from the terminal's;
@@ -69,6 +70,19 @@ test('the Files and the terminal each keep their own directory, and the Files ru
   await expect(location(page)).toHaveValue(base);
   // ~ is the local account's home (/home/user).
   await location(page).fill('~'); await location(page).press('Enter');
+  await expect(location(page)).toHaveValue('/home/user');
+  // Toolbar Up (`.files-up`) and Home (`.files-home`) buttons navigate cleanly; Up disables at `/`.
+  const upBtn = filesFrame(page).locator('.files-up');
+  const homeBtn = filesFrame(page).locator('.files-home');
+  await expect(upBtn).toBeEnabled();
+  await upBtn.click();
+  await expect(location(page)).toHaveValue('/home');
+  await upBtn.click();
+  await expect(location(page)).toHaveValue('/');
+  await expect(upBtn).toBeDisabled();
+  await go(page, '/etc');
+  await expect(upBtn).toBeEnabled();
+  await homeBtn.click();
   await expect(location(page)).toHaveValue('/home/user');
   // A reload finds the Files where they were (`os-files`).
   await go(page, base + '/docs');
@@ -150,4 +164,19 @@ test('Refresh and F5 bypass cached listings without navigation or losing scroll'
   expect(await page.evaluate(() => window.refreshTestPage)).toBe(true);
   await expect(location(page)).toHaveValue(base);
   await expect.poll(() => scroller.evaluate(element => element.scrollTop)).toBe(scroll);
+});
+
+test('Files gives its path room and keeps compact action buttons together', async ({ page }) => {
+  base = null;
+  await page.goto('/');
+  await waitForFilesReady(page);
+  const win = filesSurface(page), frame = filesFrame(page);
+  await expect(frame.locator('.files-mounts')).toBeVisible();
+  for (const width of [340, 270]) {
+    await win.evaluate((element, width) => { element.style.minWidth = '0'; element.style.width = width + 'px'; }, width);
+    const path = frame.getByLabel('Location', { exact: true }), refresh = frame.getByRole('button', { name: 'Refresh', exact: true }), upload = frame.getByRole('button', { name: 'Upload', exact: true }), mounts = frame.getByRole('button', { name: 'Mounts', exact: true });
+    await expect(upload).toHaveAttribute('title', 'Upload'); await expect(mounts).toHaveAttribute('title', 'Mount and manage filesystems');
+    const [p, r, u, m] = await Promise.all([path.boundingBox(), refresh.boundingBox(), upload.boundingBox(), mounts.boundingBox()]);
+    expect(p.width).toBeGreaterThan(width - 220); expect(r.y).toBe(u.y); expect(u.y).toBe(m.y); expect(r.width).toBeLessThanOrEqual(34); expect(u.width).toBeLessThanOrEqual(34); expect(m.x + m.width).toBeLessThanOrEqual((await win.boundingBox()).x + width);
+  }
 });

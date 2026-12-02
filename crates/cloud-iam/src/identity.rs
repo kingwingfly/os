@@ -722,13 +722,234 @@ mod tests {
         let jwks = json!({
             "keys": [
                 {"kty": "OKP", "crv": "Ed25519", "kid": "k1", "x": "pub1", "d": "SECRET"},
-                {"kty": "RSA", "kid": "k2", "n": "nnn", "e": "AQAB"}
+                {"kty": "RSA", "kid": "k2", "n": "nnn", "e": "AQAB", "d": "D", "p": "P", "q": "Q", "dp": "DP", "dq": "DQ", "qi": "QI"},
+                {"kty": "EC", "crv": "P-256", "kid": "k3", "x": "ex", "y": "ey", "d": "EC_SECRET"},
+                {"kty": "OKP", "crv": "Ed25519", "x": "nokid-pub"}
             ]
         });
         let found = select_jwks_candidates(&jwks, Some("k1"), "EdDSA");
-        assert_eq!(found.len(), 1);
+        assert_eq!(found.len(), 2); // k1 + keyless OKP fallback
         assert!(found[0].get("d").is_none());
         assert_eq!(found[0]["x"], "pub1");
-        assert!(select_jwks_candidates(&jwks, Some("k2"), "EdDSA").is_empty());
+        assert_eq!(select_jwks_candidates(&jwks, Some("k2"), "EdDSA").len(), 1); // only keyless OKP matches
+
+        // RS256 selects RSA and strips all private components (d, p, q, dp, dq, qi).
+        let rsa = select_jwks_candidates(&jwks, Some("k2"), "RS256");
+        assert_eq!(rsa.len(), 1);
+        for priv_key in ["d", "p", "q", "dp", "dq", "qi"] {
+            assert!(rsa[0].get(priv_key).is_none(), "RSA private field {priv_key} leaked");
+        }
+        assert_eq!(rsa[0]["n"], "nnn");
+
+        // ES256 selects EC and strips `d`.
+        let ec = select_jwks_candidates(&jwks, Some("k3"), "ES256");
+        assert_eq!(ec.len(), 1);
+        assert!(ec[0].get("d").is_none());
+        assert_eq!(ec[0]["x"], "ex");
+
+        // Single standalone JWK object (not wrapped in `{ "keys": [...] }`).
+        let single = json!({"kty": "EC", "crv": "P-256", "x": "sx", "y": "sy", "d": "PRIV"});
+        let single_found = select_jwks_candidates(&single, None, "ES256");
+        assert_eq!(single_found.len(), 1);
+        assert!(single_found[0].get("d").is_none());
+        assert!(select_jwks_candidates(&single, None, "RS256").is_empty());
+        assert!(select_jwks_candidates(&single, None, "HS256").is_empty());
+        assert!(select_jwks_candidates(&json!({}), None, "EdDSA").is_empty());
+    }
+
+    #[test]
+    fn sanitize_oidc_username_handles_reserved_truncation_and_punctuation() {
+        // Precedence: preferred_username > email local-part > sub.
+        assert_eq!(
+            sanitize_oidc_username(Some("Alice.Dev"), Some("bob@acme.com"), "sub-1"),
+            "alice.dev"
+        );
+        assert_eq!(
+            sanitize_oidc_username(None, Some("Bob+Tag@Acme.Example.Com"), "sub-1"),
+            "bob-tag"
+        );
+        assert_eq!(sanitize_oidc_username(None, None, "Sub_99"), "sub_99");
+
+        // Reserved system usernames are prefixed with `sso-`.
+        for reserved in ["root", "ROOT", "guest", "Guest", "nobody", "user"] {
+            assert_eq!(
+                sanitize_oidc_username(Some(reserved), None, "x"),
+                format!("sso-{}", reserved.to_ascii_lowercase())
+            );
+        }
+
+        // >28B truncation.
+        let long = "abcdefghijklmnopqrstuvwxyz0123456789";
+        let truncated = sanitize_oidc_username(Some(long), None, "x");
+        assert_eq!(truncated.len(), 28);
+        assert_eq!(truncated, &long[..28]);
+
+        // Empty / punctuation-only / leading underscore get `sso-` prefix; leading dots/hyphens trimmed.
+        assert_eq!(sanitize_oidc_username(Some("...---"), None, "x"), "sso-");
+        assert_eq!(sanitize_oidc_username(Some("!!!"), None, "x"), "sso-");
+        assert_eq!(sanitize_oidc_username(Some("_admin"), None, "x"), "sso-_admin");
+        assert_eq!(sanitize_oidc_username(Some("..alice--"), None, "x"), "alice");
+    }
+
+    #[test]
+    fn issuer_url_domain_provider_kind_and_sa_helpers_validate_boundaries() {
+        // Issuer URLs: HTTPS, loopback dev/test HTTP, and urn:os: accepted; plain HTTP & control/space rejected.
+        assert!(valid_issuer_url("https://idp.example.com/tenant"));
+        assert!(valid_issuer_url("  https://accounts.google.com  "));
+        assert!(valid_issuer_url("http://127.0.0.1:8080/oidc"));
+        assert!(valid_issuer_url("http://localhost:8787"));
+        assert!(valid_issuer_url("urn:os:workload:cluster-1"));
+        assert!(valid_issuer_url(&format!("https://{}", "a".repeat(MAX_ISSUER_LEN - 8))));
+        assert!(!valid_issuer_url(&format!("https://{}", "a".repeat(MAX_ISSUER_LEN - 7))));
+
+        for bad in [
+            "",
+            "   ",
+            "http://idp.example.com",
+            "ftp://idp.example.com",
+            "javascript:alert(1)",
+            "https://idp.example.com/has space",
+            "https://idp.example.com/\nnewline",
+            "https://idp.example.com/\0nul",
+        ] {
+            assert!(!valid_issuer_url(bad), "expected invalid issuer {bad:?}");
+        }
+
+        // Verified domains.
+        assert!(valid_domain("acme.example.com"));
+        assert!(valid_domain("  ACME.Example.COM  "));
+        assert!(valid_domain("a.b"));
+        for bad in [
+            "",
+            "localhost",
+            "a.",
+            ".example.com",
+            "a..b.com",
+            "-bad.example.com",
+            "bad_label.example.com",
+            &format!("{}.example.com", "a".repeat(120)),
+        ] {
+            assert!(!valid_domain(bad), "expected invalid domain {bad:?}");
+        }
+
+        assert!(valid_workload_provider_kind("k8s"));
+        assert!(valid_workload_provider_kind("cf_container"));
+        assert!(valid_workload_provider_kind("oidc"));
+        assert!(!valid_workload_provider_kind("aws"));
+
+        assert_eq!(sa_id_for("acme", "ci"), "sa:acme:ci");
+        assert_eq!(sa_principal_for("acme", "ci"), "serviceAccount:acme:ci");
+        assert_eq!(sa_email_for("acme", "ci"), "ci@acme.sa.os");
+        assert_eq!(sa_posix_uid_for(7), OSLOGIN_SA_UID_BASE + 7);
+    }
+
+    #[test]
+    fn clamp_audit_detail_trims_and_preserves_utf8_boundaries() {
+        assert_eq!(clamp_audit_detail("  created role  "), "created role");
+        let exact = "x".repeat(MAX_DESCRIPTION_LEN);
+        assert_eq!(clamp_audit_detail(&exact), exact);
+        let over_ascii = "x".repeat(MAX_DESCRIPTION_LEN + 50);
+        assert_eq!(clamp_audit_detail(&over_ascii).len(), MAX_DESCRIPTION_LEN);
+
+        // Multi-byte UTF-8: byte length > 256 while char count <= 256 never panics.
+        let cjk_100 = "界".repeat(100);
+        assert!(cjk_100.len() > MAX_DESCRIPTION_LEN);
+        assert_eq!(clamp_audit_detail(&cjk_100), cjk_100);
+
+        // Multi-byte UTF-8 exceeding 256 chars clamps cleanly to 256 Unicode scalar values.
+        let emoji_300 = "🚀".repeat(300);
+        let clamped = clamp_audit_detail(&emoji_300);
+        assert_eq!(clamped.chars().count(), MAX_DESCRIPTION_LEN);
+        assert!(clamped.chars().all(|c| c == '🚀'));
+    }
+
+    #[test]
+    fn jwt_parsing_and_claim_validation_cover_skew_nbf_iat_array_aud_and_errors() {
+        // Parse rejections.
+        assert!(parse_jwt_unverified("").is_err());
+        assert!(parse_jwt_unverified(&"a".repeat(MAX_JWT_BYTES + 1)).is_err());
+        assert!(parse_jwt_unverified("only.two").is_err());
+        assert!(parse_jwt_unverified("a.b.c.d").is_err());
+        assert!(parse_jwt_unverified("a..c").is_err());
+        assert!(parse_jwt_unverified("!!!.bbb.ccc").is_err());
+
+        let non_obj_pay = make_jwt(json!({"alg": "ES256"}), json!([1, 2, 3]));
+        assert!(parse_jwt_unverified(&non_obj_pay).is_err());
+
+        let hs256 = make_jwt(
+            json!({"alg": "HS256"}),
+            json!({"iss": "https://a", "sub": "u", "exp": 2000u64}),
+        );
+        assert!(parse_jwt_unverified(&hs256).is_err());
+
+        for alg in ["EdDSA", "ES256", "RS256"] {
+            let tok = make_jwt(
+                json!({"alg": alg, "kid": "k"}),
+                json!({"iss": "https://a", "sub": "u", "exp": 2000u64}),
+            );
+            assert_eq!(parse_jwt_unverified(&tok).unwrap().header.alg, alg);
+        }
+
+        let now = 1_700_000_000u64;
+        // Exact ±60s clock skew boundaries for exp, nbf, iat, plus array `aud`.
+        let edge_ok = json!({
+            "iss": "https://idp.example.com",
+            "sub": "u-1",
+            "aud": ["other", "os-cloud"],
+            "exp": now - JWT_CLOCK_SKEW_SECS,
+            "nbf": now + JWT_CLOCK_SKEW_SECS,
+            "iat": now + JWT_CLOCK_SKEW_SECS,
+            "jti": "jti-123",
+            "preferred_username": "alice",
+        });
+        let validated = validate_jwt_claims(
+            &edge_ok,
+            Some("https://idp.example.com"),
+            Some("os-cloud"),
+            None,
+            now,
+        )
+        .expect("exact +/-60s skew boundaries should pass");
+        assert_eq!(validated.jti.as_deref(), Some("jti-123"));
+        assert_eq!(validated.preferred_username.as_deref(), Some("alice"));
+
+        // 1 second beyond skew fails for exp, nbf, and future iat.
+        let exp_past = json!({"iss": "https://i", "sub": "u", "exp": now - JWT_CLOCK_SKEW_SECS - 1});
+        assert!(validate_jwt_claims(&exp_past, None, None, None, now).is_err());
+
+        let nbf_future = json!({
+            "iss": "https://i",
+            "sub": "u",
+            "exp": now + 600,
+            "nbf": now + JWT_CLOCK_SKEW_SECS + 1
+        });
+        assert!(validate_jwt_claims(&nbf_future, None, None, None, now).is_err());
+
+        let iat_future = json!({
+            "iss": "https://i",
+            "sub": "u",
+            "exp": now + 600,
+            "iat": now + JWT_CLOCK_SKEW_SECS + 1
+        });
+        assert!(validate_jwt_claims(&iat_future, None, None, None, now).is_err());
+
+        // Array aud mismatch & non-string aud rejected.
+        let bad_aud_arr = json!({"iss": "https://i", "sub": "u", "exp": now + 60, "aud": ["a", "b"]});
+        assert!(validate_jwt_claims(&bad_aud_arr, None, Some("os-cloud"), None, now).is_err());
+        let bad_aud_num = json!({"iss": "https://i", "sub": "u", "exp": now + 60, "aud": 123});
+        assert!(validate_jwt_claims(&bad_aud_num, None, Some("os-cloud"), None, now).is_err());
+
+        // Missing required claims and issuer mismatch.
+        assert!(validate_jwt_claims(&json!({"sub": "u", "exp": now + 60}), None, None, None, now).is_err());
+        assert!(validate_jwt_claims(&json!({"iss": "https://i", "exp": now + 60}), None, None, None, now).is_err());
+        assert!(validate_jwt_claims(&json!({"iss": "https://i", "sub": "u"}), None, None, None, now).is_err());
+        assert!(validate_jwt_claims(
+            &json!({"iss": "https://other", "sub": "u", "exp": now + 60}),
+            Some("https://expected"),
+            None,
+            None,
+            now
+        )
+        .is_err());
     }
 }

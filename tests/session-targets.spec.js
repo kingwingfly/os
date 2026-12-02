@@ -38,6 +38,66 @@ test('greeter offers fixed session choices and offline local desktop without boo
   await expect(page.getByRole('link', { name: 'Start session', exact: true })).toHaveCount(0);
 });
 
+test('greeter segmented control switches interactively between Shell and Desktop targets', async ({ page }) => {
+  await page.goto('/login.html');
+  const desktopOpt = page.locator('.greeter-segmented label.greeter-seg-opt', { hasText: 'Desktop' });
+  const shellOpt = page.locator('.greeter-segmented label.greeter-seg-opt', { hasText: 'Shell' });
+  await expect(page.getByLabel('Desktop', { exact: true })).toBeChecked();
+  await expect(page.getByRole('button', { name: 'Continue offline (local)', exact: true })).toBeEnabled();
+
+  // Click Shell inside .greeter-segmented -> submission lands on /shell.html.
+  await shellOpt.click();
+  await expect(page.getByLabel('Shell', { exact: true })).toBeChecked();
+  await expect(page.getByLabel('Desktop', { exact: true })).not.toBeChecked();
+  await page.getByRole('button', { name: 'Continue offline (local)', exact: true }).click();
+  await expect(page).toHaveURL(/\/shell(?:\.html)?$/, { timeout: 15_000 });
+  await expect(input(page)).toBeEnabled({ timeout: 30_000 });
+  await end(page).click();
+
+  // Start from ?target=shell, click Desktop inside .greeter-segmented -> submission lands on /.
+  await page.goto('/login.html?target=shell');
+  await expect(page.getByLabel('Shell', { exact: true })).toBeChecked();
+  await expect(page.getByRole('button', { name: 'Continue offline (local)', exact: true })).toBeEnabled();
+  await desktopOpt.click();
+  await expect(page.getByLabel('Desktop', { exact: true })).toBeChecked();
+  await expect(page.getByLabel('Shell', { exact: true })).not.toBeChecked();
+  await page.getByRole('button', { name: 'Continue offline (local)', exact: true }).click();
+  await expect(page).toHaveURL(/\/(?:index\.html)?$/, { timeout: 15_000 });
+  await expect(terminalSurface(page)).toBeVisible({ timeout: 25_000 });
+});
+
+test('greeter Light/Dark theme toggle persists across reload and boots Desktop in Dark theme', async ({ page }) => {
+  await page.goto('/login.html');
+  const toggleBtn = page.getByRole('button', { name: 'Toggle color theme', exact: true });
+  await expect(toggleBtn).toBeVisible();
+  await expect(toggleBtn).toHaveText('Dark');
+  await expect.poll(() => page.evaluate(() => document.documentElement.dataset.theme)).toBe('light');
+
+  await toggleBtn.click();
+  await expect.poll(() => page.evaluate(() => ({
+    theme: document.documentElement.dataset.theme,
+    stored: localStorage.getItem('os-theme'),
+  }))).toEqual({ theme: 'dark', stored: 'dark' });
+  await expect(toggleBtn).toHaveText('Light');
+
+  await page.reload();
+  await expect(toggleBtn).toBeVisible();
+  await expect(toggleBtn).toHaveText('Light');
+  await expect.poll(() => page.evaluate(() => ({
+    theme: document.documentElement.dataset.theme,
+    stored: localStorage.getItem('os-theme'),
+  }))).toEqual({ theme: 'dark', stored: 'dark' });
+
+  await expect(page.getByRole('button', { name: 'Continue offline (local)', exact: true })).toBeEnabled();
+  await page.getByRole('button', { name: 'Continue offline (local)', exact: true }).click();
+  await expect(page).toHaveURL(/\/(?:index\.html)?$/, { timeout: 15_000 });
+  await expect(terminalSurface(page)).toBeVisible({ timeout: 25_000 });
+  await expect.poll(() => page.evaluate(() => ({
+    theme: document.documentElement.dataset.theme,
+    stored: localStorage.getItem('os-theme'),
+  }))).toEqual({ theme: 'dark', stored: 'dark' });
+});
+
 test('sign-in selects a real local shell with Cloud root authenticated and no credentials in the URL', async ({ page }, testInfo) => {
   await page.goto('/login.html?target=shell'); await expect(page.getByLabel('Shell', { exact: true })).toBeChecked();
   await page.getByLabel('Cloud username', { exact: true }).fill('root');
@@ -58,7 +118,7 @@ test('failed sign-in stays on the greeter, clears the password and can retry wit
   await expect(page.getByRole('alert')).not.toBeEmpty(); await expect(page.getByLabel('Cloud password', { exact: true })).toHaveValue('');
   await expect(page).toHaveURL(/\/login(?:\.html)?$/); expect((await call(page.request, 'getcreds')).signed_in).toBe(false);
 
-  // Customize Requested scopes on /login.html: disable /dev/snd while keeping /mnt/cloud + archive/media/present.
+  // Customize Requested scopes on /login.html: disable /dev/snd while keeping /mnt/cloud + archive/media.
   await page.locator('.greeter-scopes > summary').click();
   const sndCheck = page.locator('.greeter-scopes input[name="dev_snd"]');
   await expect(sndCheck).toBeChecked();

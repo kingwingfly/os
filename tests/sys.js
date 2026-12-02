@@ -40,9 +40,9 @@ export async function cloudAuth(request, name, { headers: extra = {}, data = {} 
   throw new Error('no such cloudAuth call: ' + name);
 }
 
-// The account calls for server-side tests: `login`, `logout`, `register`, and `session` route
-// through `/api/cloud-auth/*`; retired local OS-account calls (`sudo`, `passwd`, `unregister`)
-// still hit `/api/sys` where the server fails closed with `ENOSYS`.
+// The account calls for server-side tests: `login`, `logout`, and `register` route
+// through `/api/cloud-auth/*`; retired `sudo` still hits `/api/sys` where the server
+// fails closed with `ENOSYS`.
 export async function api(request, name, { headers: extra = {}, data = {} } = {}) {
   const status = err => ({ EACCES: 401, EPERM: 403, ENOENT: 404, EEXIST: 409, EAGAIN: 429, ESTALE: 412, ENOSYS: 501 })[err.errno] ?? 400;
   const answer = (code, body) => ({ status: () => code, ok: () => code < 300, json: async () => body, text: async () => JSON.stringify(body) });
@@ -58,16 +58,6 @@ export async function api(request, name, { headers: extra = {}, data = {} } = {}
     case 'logout': return cloudAuth(request, 'logout', { headers: extra });
     case 'register': return cloudAuth(request, 'register', { headers: extra, data });
     case 'sudo': return one({ sudo: { password: data.password ?? '', revoke: !!data.revoke } });
-    case 'passwd': return one({ passwd: { username: data.username ?? null, password: data.password ?? '', current_password: data.current_password ?? null, force: !!data.force } }, { sudo: !!data.sudo });
-    case 'unregister': {
-      const creds = await call(request, 'getcreds');
-      return one({ userdel: { name: creds.user, remove: !!data.remove, password: data.password ?? '' } });
-    }
-    case 'session': {
-      const creds = await call(request, 'getcreds');
-      return answer(200, { username: creds.user, uid: creds.uid, authenticated: creds.signed_in, writable: creds.signed_in, home: creds.home,
-        group: creds.group, groups: creds.group_names, can_sudo: creds.can_sudo, sudo_active: creds.sudo_active });
-    }
   }
   throw new Error('no such account call: ' + name);
 }
@@ -225,59 +215,8 @@ async function tree(request, path, options) {
   for (const entry of listed.ok ?? []) below.push(...await tree(request, path.replace(/\/$/, '') + '/' + entry.name, options));
   return [path, ...below];
 }
-// The account programs, as user space makes them of their calls (crates/userland accounts.rs),
-// answered as a request is: the call's errno as a status, and what it said.
-async function accountProgram(request, args, sudo) {
-  const answer = (code, body) => ({ status: () => code, ok: () => code < 300, json: async () => body, text: async () => JSON.stringify(body) });
-  const [name, ...rest] = args;
-  const flags = {}, operands = [];
-  for (let i = 0; i < rest.length; i++) {
-    const arg = rest[i];
-    if (arg.startsWith('--')) flags[arg.slice(2)] = true;
-    else if (arg.startsWith('-') && arg.length > 1) {
-      for (const [j, flag] of [...arg.slice(1)].entries()) {
-        if ('dgGln'.includes(flag)) { flags[flag] = arg.slice(j + 2) || rest[++i]; break; }
-        flags[flag] = true;
-      }
-    } else operands.push(arg);
-  }
-  const options = { sudo };
-  const said = async op => {
-    const [result] = await sys(request, [op], options);
-    if ('ok' in result) return answer(200, { output: result.ok?.message ?? '' });
-    const code = { EACCES: 401, EPERM: 403, ENOENT: 404, EEXIST: 409, EAGAIN: 429 }[result.err.errno] ?? 400;
-    return answer(code === 401 && (await call(request, 'getcreds', options).catch(() => ({ signed_in: true }))).signed_in ? 403 : code, { error: result.err.detail || result.err.errno, errno: result.err.errno });
-  };
-  switch (name) {
-    case 'useradd': return said({ useradd: { name: operands[0], create_home: !!flags.m, home: flags.d ?? null, group: flags.g ?? null, groups: flags.G ?? null } });
-    case 'usermod': return said({ usermod: { name: operands[0], append: !!flags.a, groups: flags.G ?? null, group: flags.g ?? null, home: flags.d ?? null, move_home: !!flags.m, rename: flags.l ?? null, lock: !!flags.L, unlock: !!flags.U } });
-    case 'userdel': return said({ userdel: { name: operands[0], remove: !!flags.r } });
-    case 'groupadd': return said({ groupadd: { name: operands[0] } });
-    case 'groupdel': return said({ groupdel: { name: operands[0] } });
-    case 'groupmod': return said({ groupmod: { name: operands[0], new_name: flags.n } });
-  }
-  // whoami, id, users: of /etc/passwd and /etc/group, as the session (under sudo) is.
-  const [creds] = await sys(request, ['getcreds'], options);
-  if ('err' in creds) return answer(403, { error: creds.err.detail || creds.err.errno, errno: creds.err.errno });
-  const passwd = await idsOf(request, '/etc/passwd'), group = await idsOf(request, '/etc/group');
-  const groupName = gid => [...group.values()].find(fields => fields[2] === String(gid))?.[0] ?? String(gid);
-  if (name === 'whoami') return answer(200, { output: creds.ok.user });
-  if (name === 'users') {
-    if (creds.ok.uid !== 0) return answer(403, { error: 'Only root can list accounts' });
-    return answer(200, { output: [...passwd.values()].map(fields => `${fields[0]}\tuid=${fields[2]}\t${fields[5]}`).join('\n') });
-  }
-  if (name === 'id') {
-    const user = operands[0] ? passwd.get(operands[0]) : null;
-    if (operands[0] && !user) return answer(404, { error: 'User does not exist' });
-    const uid = user ? Number(user[2]) : creds.ok.uid, gid = user ? Number(user[3]) : creds.ok.gid;
-    const members = user ? [gid, ...[...group.values()].filter(fields => (fields[3] || '').split(',').includes(operands[0])).map(fields => Number(fields[2]))] : creds.ok.groups;
-    const ids = [...new Set(members)].sort((a, b) => a - b);
-    return answer(200, { output: `uid=${uid}(${user ? user[0] : creds.ok.user}) gid=${gid}(${groupName(gid)}) groups=${ids.map(id => `${id}(${groupName(id)})`).join(',')}` });
-  }
-  throw new Error('no such program here: ' + name);
-}
-export async function program(request, args, { cwd = '/', sudo = false, ...extra } = {}) {
-  if (!MOVED.has(args[0])) return accountProgram(request, args, sudo);
+export async function program(request, args, { cwd = '/', sudo = false } = {}) {
+  if (!MOVED.has(args[0])) throw new Error('no such program here: ' + args[0]);
   const options = { sudo };
   const creds = await call(request, 'getcreds', options);
   const absolute = p => p === '~' ? creds.home : p.startsWith('~/') ? creds.home + p.slice(1) : p.startsWith('/') ? p : (cwd === '/' ? '' : cwd) + '/' + p;
@@ -374,26 +313,4 @@ export async function program(request, args, { cwd = '/', sudo = false, ...extra
     : ['EACCES', 'EPERM'].includes(failure) ? (creds.signed_in ? 403 : 401)
     : failure === 'ENOENT' ? 404 : ['EEXIST', 'ENOTEMPTY', 'EISDIR', 'EBUSY'].includes(failure) ? 409 : 400;
   return { status: () => status, ok: () => status === 200, json: async () => ({ errno: failure }), text: async () => failure ?? '' };
-}
-
-// A kernel for a test's page that runs no server: it answers the system calls the page makes
-// about the files `files` gives (a map, or a function making one, of absolute path to {size,
-// mode, user}), all in `/`, and the directory itself.
-export function fakeKernel(files) {
-  const stat = (path, { size = 0, mode = 0o644, user = 'guest' } = {}, directory = false) => ({ ino: 1, mode: (directory ? 0o040000 : 0o100000) | mode,
-    nlink: 1, uid: 1000, gid: 1000, user, group: user, size, mtime: 0, ctime: 0 });
-  return route => {
-    const known = typeof files === 'function' ? files() : files;
-    const { calls } = JSON.parse(route.request().postData());
-    const answer = call => {
-      if (call === 'getcreds') return { ok: { uid: 65534, gid: 65534, groups: [65534], user: 'guest', group: 'guest', group_names: ['guest'], home: '/', signed_in: false, can_sudo: false, sudo_active: false } };
-      const [name, args] = Object.entries(call)[0];
-      const path = args.path;
-      if (name === 'getdents') return { ok: Object.entries(known).filter(([p]) => p.lastIndexOf('/') === 0).map(([p, f]) => ({ name: p.slice(1), stat: stat(p, f) })) };
-      if (path === '/') return { ok: name === 'access' ? null : stat('/', { mode: 0o755 }, true) };
-      if (!(path in known)) return { err: { errno: 'ENOENT' } };
-      return { ok: name === 'access' ? null : ['stat', 'lstat'].includes(name) ? stat(path, known[path]) : null };
-    };
-    return route.fulfill({ json: { results: calls.map(answer) } });
-  };
 }

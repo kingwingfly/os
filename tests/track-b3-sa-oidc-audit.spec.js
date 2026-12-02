@@ -390,7 +390,7 @@ test('B3-02: Workload Identity federation (k8s JWT), Two-Layer OIDC/SSO + group 
 });
 
 test('B3-03: iamctl Phase B3 CLI and Settings Cloud IAM Admin UI (Members, Explain Simulator, Service Accounts, Audit Log)', async ({ page }) => {
-  test.setTimeout(120_000);
+  test.setTimeout(150_000);
   const suffix = randomUUID().slice(0, 8);
   const cliSaSlug = `cli-sa-${suffix}`;
   const guiSaSlug = `gui-sa-${suffix}`;
@@ -469,17 +469,85 @@ test('B3-03: iamctl Phase B3 CLI and Settings Cloud IAM Admin UI (Members, Expla
   // Switch Resource Scope Picker from Organization -> Namespace -> Sysroot and verify live sync.
   const nsOptions = await frame.locator('[data-iam-ns] option').evaluateAll(opts => opts.map(o => o.value).filter(Boolean));
   expect(nsOptions.length).toBeGreaterThan(0);
-  const pickedNs = nsOptions[0];
+  const pickedNs = nsOptions.includes('default') ? 'default' : nsOptions[0];
+  const pickedNsId = `ns:default:${pickedNs}`;
   await frame.locator('[data-iam-ns]').selectOption(pickedNs);
-  await expect(frame.locator('[data-iam-scope-id]')).toHaveText(`ns:default:${pickedNs}`);
-  await expect(frame.locator('[data-iam-exp-res]')).toHaveValue(`ns:default:${pickedNs}`);
-  await expect(frame.locator('[data-iam-bind-res]')).toHaveValue(`ns:default:${pickedNs}`);
-  await expect(frame.locator('[data-iam-deny-res]')).toHaveValue(`ns:default:${pickedNs}`);
+  await expect(frame.locator('[data-iam-scope-id]')).toHaveText(pickedNsId);
+  await expect(frame.locator('[data-iam-breadcrumb]')).toContainText('Org: default');
+  await expect(frame.locator('[data-iam-breadcrumb]')).toContainText(`Namespace: ${pickedNs}`);
+  await expect(frame.locator('[data-iam-exp-res]')).toHaveValue(pickedNsId);
+  await expect(frame.locator('[data-iam-bind-res]')).toHaveValue(pickedNsId);
+  await expect(frame.locator('[data-iam-deny-res]')).toHaveValue(pickedNsId);
+
+  // Cascade down to Sysroot level (`sr:default:<ns>:<sr>`) and verify breadcrumb, canonical ID, auto-synced inputs & Copy ID.
+  await expect(frame.locator('[data-iam-sr]')).toBeEnabled();
+  const srOptions = await frame.locator('[data-iam-sr] option').evaluateAll(opts => opts.map(o => o.value).filter(Boolean));
+  expect(srOptions.length).toBeGreaterThan(0);
+  const pickedSr = srOptions.includes('default') ? 'default' : srOptions[0];
+  const pickedSrId = `sr:default:${pickedNs}:${pickedSr}`;
+  await frame.locator('[data-iam-sr]').selectOption(pickedSr);
+  await expect(frame.locator('[data-iam-scope-id]')).toHaveText(pickedSrId);
+  await expect(frame.locator('[data-iam-breadcrumb]')).toContainText('Org: default');
+  await expect(frame.locator('[data-iam-breadcrumb]')).toContainText(`Namespace: ${pickedNs}`);
+  await expect(frame.locator('[data-iam-breadcrumb]')).toContainText(`Sysroot: ${pickedSr}`);
+  await expect(frame.locator('[data-iam-exp-res]')).toHaveValue(pickedSrId);
+  await expect(frame.locator('[data-iam-bind-res]')).toHaveValue(pickedSrId);
+  await expect(frame.locator('[data-iam-deny-res]')).toHaveValue(pickedSrId);
+
+  await frame.locator('[data-iam-copy-scope]').click();
+  await expect(frame.locator('[data-notice]')).toContainText(`Copied ${pickedSrId}`, { timeout: 10_000 });
 
   await frame.locator('[data-iam-tab="policies"]').click();
 
+  // Guided Grant Access: `user` principal normalization + CEL condition preset + `scope` vs `all` binding filter.
+  await frame.locator('[data-iam-bind-ptype]').selectOption('user');
+  await frame.locator('[data-iam-bind-principal]').fill('root');
+  await frame.locator('[data-iam-bind-role]').selectOption('roles/sysroot.reader');
+  await frame.locator('[data-iam-cond-preset=\'resource.backing == "cowfs"\']').click();
+  await expect(frame.locator('[data-iam-bind-cond]')).toHaveValue('resource.backing == "cowfs"');
+  await frame.locator('[data-iam-bind-add]').click();
+  const condBindRow = frame.locator('[data-iam-bindings-list] .iam-row', { hasText: 'resource.backing == "cowfs"' });
+  await expect(condBindRow).toContainText('User', { timeout: 10_000 });
+  await expect(condBindRow).toContainText('root');
+  await expect(condBindRow).toContainText('roles/sysroot.reader');
+  await expect(condBindRow).toContainText(`scope: ${pickedSrId}`);
+
+  // Clear condition preset empties the CEL input.
+  await frame.locator('[data-iam-cond-preset=""]').click();
+  await expect(frame.locator('[data-iam-bind-cond]')).toHaveValue('');
+
+  // Binding scope filter: at Organization scope, `"scope"` hides Sysroot-scoped bindings while `"all"` reveals them.
+  await frame.locator('[data-iam-ns]').selectOption('');
+  await expect(frame.locator('[data-iam-scope-id]')).toHaveText('org:default');
+  await expect(frame.locator('[data-iam-bind-filter="scope"]')).toHaveClass(/active/);
+  await expect(frame.locator('[data-iam-bindings-list]')).not.toContainText('resource.backing == "cowfs"');
+
+  await frame.locator('[data-iam-bind-filter="all"]').click();
+  await expect(frame.locator('[data-iam-bind-filter="all"]')).toHaveClass(/active/);
+  await expect(condBindRow).toContainText(`scope: ${pickedSrId}`, { timeout: 10_000 });
+  await condBindRow.locator('[data-iam-unbind-id]').click();
+  await expect(frame.locator('[data-iam-bindings-list]')).not.toContainText('resource.backing == "cowfs"', { timeout: 10_000 });
+  await frame.locator('[data-iam-bind-filter="scope"]').click();
+  await expect(frame.locator('[data-iam-bind-filter="scope"]')).toHaveClass(/active/);
+
+  // Guided Grant Access: `allUsers` principal normalization locks principal input to `allUsers`, grants & revokes cleanly.
+  await frame.locator('[data-iam-ns]').selectOption(pickedNs);
+  await expect(frame.locator('[data-iam-scope-id]')).toHaveText(pickedNsId);
+  await frame.locator('[data-iam-bind-ptype]').selectOption('allUsers');
+  await expect(frame.locator('[data-iam-bind-principal]')).toHaveValue('allUsers');
+  await expect(frame.locator('[data-iam-bind-principal]')).toBeDisabled();
+  await frame.locator('[data-iam-bind-role]').selectOption('roles/sysroot.reader');
+  await frame.locator('[data-iam-bind-add]').click();
+  const publicBindRow = frame.locator('[data-iam-bindings-list] .iam-row', { hasText: 'allUsers' }).filter({ hasText: `scope: ${pickedNsId}` });
+  await expect(publicBindRow).toContainText('Public', { timeout: 10_000 });
+  await expect(publicBindRow).toContainText('roles/sysroot.reader');
+  await publicBindRow.locator('[data-iam-unbind-id]').click();
+  await expect(publicBindRow).toHaveCount(0, { timeout: 10_000 });
+
   // Guided Grant Access: select Service Account principal type + SA slug + role -> bind & revoke.
   await frame.locator('[data-iam-bind-ptype]').selectOption('serviceAccount');
+  await expect(frame.locator('[data-iam-bind-principal]')).toBeEnabled();
+  await expect(frame.locator('[data-iam-bind-principal]')).toHaveValue('');
   await frame.locator('[data-iam-bind-principal]').fill(cliSaSlug);
   await frame.locator('[data-iam-bind-role]').selectOption('roles/sysroot.reader');
   await expect(frame.locator('[data-iam-bind-role-desc]')).not.toBeEmpty();
@@ -489,7 +557,7 @@ test('B3-03: iamctl Phase B3 CLI and Settings Cloud IAM Admin UI (Members, Expla
   await revokeBtn.click();
   await expect(frame.locator('[data-iam-bindings-list]')).not.toContainText(`default:${cliSaSlug}`, { timeout: 10_000 });
 
-  // Governed Tags: create key/value, attach to current namespace scope, verify in Policy Troubleshooter, then detach.
+  // Governed Tags: create key/value, attach to current namespace scope, verify inheritance on Sysroot & in Policy Troubleshooter, then detach.
   const tagKey = `env${suffix.slice(0, 4)}`;
   const tagVal = 'staging';
   await frame.locator('[data-iam-tag-key]').fill(tagKey);
@@ -500,7 +568,18 @@ test('B3-03: iamctl Phase B3 CLI and Settings Cloud IAM Admin UI (Members, Expla
   await frame.locator('[data-iam-tag-bind-val]').selectOption(tagVal);
   await frame.locator('[data-iam-tag-bind-add]').click();
   await expect(frame.locator('[data-iam-tag-attached-list]')).toContainText(`${tagKey}=${tagVal}`, { timeout: 10_000 });
+  await expect(frame.locator('[data-iam-tag-attached-list] .iam-row', { hasText: `${tagKey}=${tagVal}` })).toContainText('Direct');
 
+  // Switch down to Sysroot scope and verify the Namespace tag cascades as Inherited (without a Detach button).
+  await frame.locator('[data-iam-sr]').selectOption(pickedSr);
+  await expect(frame.locator('[data-iam-tag-scope-label]')).toHaveText(pickedSrId);
+  const inheritedTagRow = frame.locator('[data-iam-tag-attached-list] .iam-row', { hasText: `${tagKey}=${tagVal}` });
+  await expect(inheritedTagRow).toContainText(`Inherited from ${pickedNsId}`, { timeout: 10_000 });
+  await expect(inheritedTagRow.locator('[data-iam-tag-unbind-key]')).toHaveCount(0);
+
+  // Return to Namespace scope, verify effective tag in Policy Troubleshooter, and detach.
+  await frame.locator('[data-iam-sr]').selectOption('');
+  await expect(frame.locator('[data-iam-scope-id]')).toHaveText(pickedNsId);
   await frame.locator('[data-iam-exp-perm]').fill('sysroot.roots.mount_rw');
   await frame.locator('[data-iam-exp-run]').click();
   await expect(frame.locator('[data-iam-explain-result]')).toContainText('ALLOW', { timeout: 10_000 });
@@ -529,4 +608,50 @@ test('B3-03: iamctl Phase B3 CLI and Settings Cloud IAM Admin UI (Members, Expla
 
   await frame.locator('[data-iam-exp-run]').click();
   await expect(frame.locator('[data-iam-explain-result]')).toContainText('ALLOW', { timeout: 10_000 });
+
+  // Explicit Deny Guardrail with exempt principal (`[data-iam-deny-except]`): exempts `user:root` while blocking non-exempt principals.
+  const exemptDenyName = `exempt-${suffix}`;
+  await frame.locator('[data-iam-deny-name]').fill(exemptDenyName);
+  await frame.locator('[data-iam-deny-principal]').fill('allUsers');
+  await frame.locator('[data-iam-deny-perm]').fill('sysroot.roots.delete');
+  await frame.locator('[data-iam-deny-except]').fill('user:root');
+  await frame.locator('[data-iam-deny-add]').click();
+  const exemptDenyRow = frame.locator('[data-iam-deny-list] .iam-row', { hasText: exemptDenyName });
+  await expect(exemptDenyRow).toContainText('except user:root', { timeout: 10_000 });
+
+  // Exempt `user:root` remains ALLOW, while non-exempt SA is explicitly DENIED by `exemptDenyName`.
+  await frame.locator('[data-iam-exp-principal]').fill('');
+  await frame.locator('[data-iam-exp-preset="sysroot.roots.delete"]').click();
+  await frame.locator('[data-iam-exp-run]').click();
+  await expect(frame.locator('[data-iam-explain-result]')).toContainText('ALLOW', { timeout: 10_000 });
+
+  await frame.locator('[data-iam-exp-principal]').fill(`serviceAccount:default:${cliSaSlug}`);
+  await frame.locator('[data-iam-exp-run]').click();
+  await expect(frame.locator('[data-iam-explain-result]')).toContainText('DENY', { timeout: 10_000 });
+  await expect(frame.locator('[data-iam-explain-result]')).toContainText(exemptDenyName);
+
+  await frame.locator('[data-iam-exp-principal]').fill('');
+  await frame.locator('[data-iam-deny-except]').fill('');
+  await exemptDenyRow.locator('[data-iam-deny-del]').click();
+  await expect(frame.locator('[data-iam-deny-list]')).not.toContainText(exemptDenyName, { timeout: 10_000 });
+
+  // Organization Security Policy switch (`[data-iam-sec-nokeys]`): toggle on & verify persistence, then restore off cleanly.
+  await frame.locator('[data-iam-tab="sa"]').click();
+  const noKeysSwitch = frame.locator('[data-iam-sec-nokeys]');
+  await expect(noKeysSwitch).toBeVisible();
+  const initialNoKeys = await noKeysSwitch.getAttribute('aria-checked');
+  const nextNoKeys = initialNoKeys === 'true' ? 'false' : 'true';
+  try {
+    await noKeysSwitch.click();
+    await expect(noKeysSwitch).toHaveAttribute('aria-checked', nextNoKeys, { timeout: 10_000 });
+    await expect(frame.locator('[data-notice]')).toContainText(
+      nextNoKeys === 'true' ? 'Static SA keys disabled' : 'Static SA keys enabled',
+      { timeout: 10_000 },
+    );
+  } finally {
+    if ((await noKeysSwitch.getAttribute('aria-checked')) !== initialNoKeys) {
+      await noKeysSwitch.click();
+      await expect(noKeysSwitch).toHaveAttribute('aria-checked', initialNoKeys ?? 'false', { timeout: 10_000 });
+    }
+  }
 });

@@ -38,6 +38,7 @@ use os_core::permissions::{GUEST, Id, Node, Store, User};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+#[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
 use worker::*;
 

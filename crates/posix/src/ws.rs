@@ -14,11 +14,14 @@ use abi::ws_ctl::{
 use abi::{Errno, Error};
 use serde_json::Value;
 
-fn send_all(sock: &UnixStream, data: &[u8]) -> Result<(), Error> {
+fn send_all_with(
+    mut send: impl FnMut(&[u8]) -> Result<usize, Errno>,
+    data: &[u8],
+) -> Result<(), Error> {
     let mut off = 0;
     while off < data.len() {
         let end = (off + 32 * 1024).min(data.len());
-        match sock.send(&data[off..end], MSG_NOSIGNAL) {
+        match send(&data[off..end]) {
             Ok(0) => return Err(Error::because(Errno::EPIPE, "ws socket peer closed")),
             Ok(n) => off += n,
             Err(Errno::EAGAIN) => {
@@ -30,7 +33,14 @@ fn send_all(sock: &UnixStream, data: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-fn read_control_resp(sock: &UnixStream, leftover: &mut Vec<u8>) -> Result<WsSocketResp, Error> {
+fn send_all(sock: &UnixStream, data: &[u8]) -> Result<(), Error> {
+    send_all_with(|chunk| sock.send(chunk, MSG_NOSIGNAL), data)
+}
+
+fn read_control_resp_with(
+    mut recv: impl FnMut(&mut [u8]) -> Result<usize, Errno>,
+    leftover: &mut Vec<u8>,
+) -> Result<WsSocketResp, Error> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
     let mut expected: Option<usize> = None;
@@ -44,7 +54,7 @@ fn read_control_resp(sock: &UnixStream, leftover: &mut Vec<u8>) -> Result<WsSock
             }
             return Ok(resp);
         }
-        match sock.recv(&mut tmp, 0) {
+        match recv(&mut tmp) {
             Ok(0) => {
                 return Err(Error::because(
                     Errno::ECONNRESET,
@@ -70,6 +80,25 @@ fn read_control_resp(sock: &UnixStream, leftover: &mut Vec<u8>) -> Result<WsSock
             Err(e) => return Err(e.into()),
         }
     }
+}
+
+fn read_control_resp(sock: &UnixStream, leftover: &mut Vec<u8>) -> Result<WsSocketResp, Error> {
+    read_control_resp_with(|buf| sock.recv(buf, 0), leftover)
+}
+
+fn map_ws_http_rejection(status: u16, body: &Value) -> Error {
+    let msg = body
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("WebSocket rejected (HTTP {status})"));
+    let errno = match status {
+        401 | 403 => Errno::EACCES,
+        404 => Errno::ENOENT,
+        409 => Errno::EBUSY,
+        _ => Errno::ECONNREFUSED,
+    };
+    Error::because(errno, msg)
 }
 
 /// Perform a single JSON REST request against same-origin `/api/ws/...` via `/run/ws.sock`.
@@ -141,20 +170,7 @@ impl WsSocket {
                 })
             }
             WsSocketResp::Error { errno, message } => Err(Error::because(errno, message)),
-            WsSocketResp::HttpReply { status, body } => {
-                let msg = body
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("WebSocket rejected (HTTP {status})"));
-                let errno = match status {
-                    401 | 403 => Errno::EACCES,
-                    404 => Errno::ENOENT,
-                    409 => Errno::EBUSY,
-                    _ => Errno::ECONNREFUSED,
-                };
-                Err(Error::because(errno, msg))
-            }
+            WsSocketResp::HttpReply { status, body } => Err(map_ws_http_rejection(status, &body)),
         }
     }
 
@@ -251,12 +267,141 @@ impl WsSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
 
     #[test]
     fn rejects_paths_outside_api_ws() {
-        let err = ws_http("GET", "/api/fs", None).unwrap_err();
-        assert_eq!(err.errno, Errno::EINVAL);
-        let err = WsSocket::connect("/api/ws/../fs").err().unwrap();
-        assert_eq!(err.errno, Errno::EINVAL);
+        let too_long = format!("/api/ws/{}", "a".repeat(520));
+        for bad in [
+            "/api/fs",
+            "/api/ws2",
+            "/api/ws/../fs",
+            "/api/ws/has space",
+            "/api/ws/has\nctl",
+            too_long.as_str(),
+        ] {
+            let err = ws_http("GET", bad, None).unwrap_err();
+            assert_eq!(err.errno, Errno::EINVAL, "ws_http should reject {bad:?}");
+            let err = WsSocket::connect(bad).err().unwrap();
+            assert_eq!(err.errno, Errno::EINVAL, "WsSocket::connect should reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn read_control_resp_handles_fragmentation_pipelining_and_size_bounds() {
+        let mut wire = encode_json_frame(&WsSocketResp::Connected {}).unwrap();
+        let pipelined_frame = encode_ws_frame(&WsFrame::Text("hello".into())).unwrap();
+        wire.extend_from_slice(&pipelined_frame);
+
+        // Deliver a fragmented header, an interspersed EAGAIN, and then the rest of the
+        // control response pipelined together with the first WebSocket frame in one recv.
+        let mut chunks: VecDeque<Result<Vec<u8>, Errno>> = VecDeque::from([
+            Ok(wire[..2].to_vec()),
+            Err(Errno::EAGAIN),
+            Ok(wire[2..6].to_vec()),
+            Ok(wire[6..].to_vec()),
+        ]);
+        let mut leftover = Vec::new();
+        let resp = read_control_resp_with(
+            |dst| match chunks.pop_front() {
+                Some(Ok(bytes)) => {
+                    dst[..bytes.len()].copy_from_slice(&bytes);
+                    Ok(bytes.len())
+                }
+                Some(Err(e)) => Err(e),
+                None => Ok(0),
+            },
+            &mut leftover,
+        )
+        .unwrap();
+        assert_eq!(resp, WsSocketResp::Connected {});
+        assert_eq!(leftover, pipelined_frame);
+
+        // Zero-length control reply -> EMSGSIZE.
+        let mut zero_sent = false;
+        let err = read_control_resp_with(
+            |dst| {
+                if !zero_sent {
+                    zero_sent = true;
+                    dst[..4].copy_from_slice(&0u32.to_be_bytes());
+                    Ok(4)
+                } else {
+                    Ok(0)
+                }
+            },
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(err.errno, Errno::EMSGSIZE);
+
+        // Oversized control reply (> WS_FRAME_MAX_BYTES) -> EMSGSIZE.
+        let mut big_sent = false;
+        let err = read_control_resp_with(
+            |dst| {
+                if !big_sent {
+                    big_sent = true;
+                    dst[..4].copy_from_slice(&((WS_FRAME_MAX_BYTES as u32) + 1).to_be_bytes());
+                    Ok(4)
+                } else {
+                    Ok(0)
+                }
+            },
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(err.errno, Errno::EMSGSIZE);
+
+        // Premature EOF -> ECONNRESET.
+        let err = read_control_resp_with(|_| Ok(0), &mut Vec::new()).unwrap_err();
+        assert_eq!(err.errno, Errno::ECONNRESET);
+    }
+
+    #[test]
+    fn send_all_and_http_rejection_mapping() {
+        // Chunked >32KiB send with EAGAIN retry.
+        let payload = vec![0xabu8; 70 * 1024];
+        let mut sent = Vec::new();
+        let mut calls = 0usize;
+        send_all_with(
+            |chunk| {
+                calls += 1;
+                assert!(chunk.len() <= 32 * 1024);
+                if calls == 2 {
+                    return Err(Errno::EAGAIN);
+                }
+                let take = chunk.len().min(10 * 1024);
+                sent.extend_from_slice(&chunk[..take]);
+                Ok(take)
+            },
+            &payload,
+        )
+        .unwrap();
+        assert_eq!(sent, payload);
+
+        // Peer close (`Ok(0)`) -> EPIPE.
+        assert_eq!(
+            send_all_with(|_| Ok(0), b"hi").unwrap_err().errno,
+            Errno::EPIPE
+        );
+
+        // HTTP upgrade rejection status -> Errno mapping.
+        let e401 = map_ws_http_rejection(401, &serde_json::json!({"error": "denied"}));
+        assert_eq!(e401.errno, Errno::EACCES);
+        assert!(e401.to_string().contains("denied"));
+        assert_eq!(
+            map_ws_http_rejection(403, &serde_json::json!({})).errno,
+            Errno::EACCES
+        );
+        assert_eq!(
+            map_ws_http_rejection(404, &serde_json::json!({})).errno,
+            Errno::ENOENT
+        );
+        assert_eq!(
+            map_ws_http_rejection(409, &serde_json::json!({})).errno,
+            Errno::EBUSY
+        );
+        let e500 = map_ws_http_rejection(500, &serde_json::json!({}));
+        assert_eq!(e500.errno, Errno::ECONNREFUSED);
+        assert!(e500.to_string().contains("500"));
     }
 }

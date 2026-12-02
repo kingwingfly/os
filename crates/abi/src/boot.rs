@@ -1689,4 +1689,430 @@ sr:acme:prod:team     /mnt/team     cloudfs rw,nofail,_netdev              0 0
         let (_, _, pt2) = luks_open(&updated, b"hunter2").unwrap();
         assert_eq!(pt2, b"updated-secret");
     }
+
+    #[test]
+    fn kernel_descriptor_parses_json_and_raw_wasm_and_rejects_invalid() {
+        let def = default_kernel_descriptor("2.3.0");
+        let raw_json = serde_json::to_vec(&def).unwrap();
+        assert_eq!(parse_kernel_descriptor(&raw_json).unwrap(), def);
+
+        let initrd = default_initramfs_descriptor("2.3.0");
+        let initrd_json = serde_json::to_vec(&initrd).unwrap();
+        assert_eq!(parse_kernel_descriptor(&initrd_json).unwrap(), initrd);
+
+        // Bad ABI version rejected.
+        let mut bad_abi = def.clone();
+        bad_abi.abi_version = KERNEL_ABI_VERSION + 1;
+        let err = parse_kernel_descriptor(&serde_json::to_vec(&bad_abi).unwrap()).unwrap_err();
+        assert!(err.contains("ABI version"), "unexpected error: {err}");
+
+        // Empty/whitespace name rejected.
+        let mut empty_name = def;
+        empty_name.name = "   ".into();
+        let err = parse_kernel_descriptor(&serde_json::to_vec(&empty_name).unwrap()).unwrap_err();
+        assert!(err.contains("missing name"), "unexpected error: {err}");
+
+        // Malformed JSON rejected.
+        assert!(parse_kernel_descriptor(b"not-json").is_err());
+
+        // Raw `\0asm` binary accepted with computed SHA-256 and `raw-wasm` capability.
+        let wasm = b"\0asm\x01\x00\x00\x00extra-section";
+        let raw_desc = parse_kernel_descriptor(wasm).unwrap();
+        assert_eq!(raw_desc.abi_version, KERNEL_ABI_VERSION);
+        assert_eq!(raw_desc.name, "custom-wasm");
+        assert_eq!(raw_desc.sha256.as_deref(), Some(os_sha256::sha256_hex(wasm).as_str()));
+        assert_eq!(raw_desc.capabilities, vec!["raw-wasm".to_string()]);
+    }
+
+    #[test]
+    fn bls_entry_id_cmdline_parsing_sorting_glob_and_loader_edge_cases() {
+        // valid_bls_entry_id boundaries & path traversal rejection.
+        assert!(valid_bls_entry_id("os-local.conf"));
+        assert!(valid_bls_entry_id("entry_1@v2.0.conf"));
+        let max_id = format!("{}.conf", "a".repeat(123));
+        assert_eq!(max_id.len(), 128);
+        assert!(valid_bls_entry_id(&max_id));
+        let over_id = format!("{}.conf", "a".repeat(124));
+        assert_eq!(over_id.len(), 129);
+        assert!(!valid_bls_entry_id(&over_id));
+        for bad in [
+            "",
+            ".conf",
+            ".hidden.conf",
+            "../evil.conf",
+            "sub/entry.conf",
+            "sub\\entry.conf",
+            "missing-ext",
+            "has space.conf",
+            "nul\0.conf",
+        ] {
+            assert!(!valid_bls_entry_id(bad), "expected invalid id {bad:?}");
+        }
+
+        // parse_cmdline_params quoted values, last-occurrence-wins, has_flag rejects key=val.
+        let params = parse_cmdline_params(
+            r#"root="LABEL=My Root" foo=first foo=second ro key=val quiet"#,
+        );
+        assert_eq!(params[0], ("root".into(), Some("LABEL=My Root".into())));
+        assert_eq!(params[3], ("ro".into(), None));
+
+        // parse_bls_entry: efi alias, omitted title fallback, error on missing linux / invalid id.
+        assert!(parse_bls_entry("../bad.conf", "linux /vmlinuz").is_err());
+        assert!(parse_bls_entry("no-linux.conf", "title Missing Kernel\n").is_err());
+
+        let efi_entry = parse_bls_entry(
+            "rescue-boot.conf",
+            "efi vmlinuz-rescue\noptions foo=first foo=second ro key=val fallback=os-local.conf\n",
+        )
+        .unwrap();
+        assert_eq!(efi_entry.title, "rescue-boot");
+        assert_eq!(efi_entry.kernel_path(), "/boot/vmlinuz-rescue");
+        assert_eq!(resolve_boot_artifact_path("/boot/vmlinuz-a"), "/boot/vmlinuz-a");
+        assert_eq!(resolve_boot_artifact_path("/vmlinuz-a"), "/boot/vmlinuz-a");
+        assert_eq!(resolve_boot_artifact_path("vmlinuz-a"), "/boot/vmlinuz-a");
+        assert_eq!(efi_entry.param("foo").as_deref(), Some("second"));
+        assert!(efi_entry.has_flag("ro"));
+        assert!(!efi_entry.has_flag("key"));
+        assert_eq!(efi_entry.fallback_entry().as_deref(), Some("os-local.conf"));
+        assert_eq!(
+            efi_entry.full_proc_cmdline(),
+            "BOOT_IMAGE=/boot/vmlinuz-rescue foo=first foo=second ro key=val fallback=os-local.conf"
+        );
+
+        let rt = parse_bls_entry("rescue-boot.conf", &format_bls_entry(&efi_entry)).unwrap();
+        assert_eq!(rt, efi_entry);
+
+        // compare_version_str & sort_bls_entries: leading zeros, sort-key presence, id tie-break.
+        assert_eq!(compare_version_str("01", "1"), Ordering::Equal);
+        assert_eq!(compare_version_str("002", "10"), Ordering::Less);
+        assert_eq!(compare_version_str("2.10.0", "2.2.0"), Ordering::Greater);
+        assert_eq!(compare_version_str("1.0", "1.0.1"), Ordering::Less);
+
+        let mk = |id: &str, sort_key: Option<&str>, version: Option<&str>| BlsEntry {
+            id: id.into(),
+            title: id.into(),
+            version: version.map(str::to_string),
+            machine_id: None,
+            sort_key: sort_key.map(str::to_string),
+            linux: "/vmlinuz".into(),
+            initrd: vec![],
+            options: vec![],
+            architecture: None,
+        };
+        let mut entries = vec![
+            mk("no-key-b.conf", None, Some("1.0")),
+            mk("no-key-a.conf", None, Some("1.0")),
+            mk("key-b.conf", Some("aa"), Some("01.0")),
+            mk("key-a.conf", Some("aa"), Some("1.0")),
+            mk("key-high.conf", Some("aa"), Some("10.0")),
+        ];
+        sort_bls_entries(&mut entries);
+        let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "key-high.conf",
+                "key-a.conf",
+                "key-b.conf",
+                "no-key-a.conf",
+                "no-key-b.conf",
+            ]
+        );
+
+        // bls_glob_match: `?`, multi-`*`, backtracking.
+        assert!(bls_glob_match("os-?.conf", "os-1.conf"));
+        assert!(!bls_glob_match("os-?.conf", "os-12.conf"));
+        assert!(!bls_glob_match("os-?.conf", "os-.conf"));
+        assert!(bls_glob_match("os-*-*.conf", "os-cloud-prod-app.conf"));
+        assert!(bls_glob_match("*ab", "ababab"));
+        assert!(bls_glob_match("a*bc*d", "axbcxbcxd"));
+        assert!(!bls_glob_match("a*bc*e", "axbcxbcxd"));
+        assert!(bls_glob_match("os-*", "os-"));
+
+        // resolve_boot_entry: empty list, unmatched oneshot/default fallback.
+        let loader_empty = LoaderConfig::default();
+        assert!(resolve_boot_entry(&[], &loader_empty, Some("anything")).is_none());
+
+        let loader_missing = LoaderConfig {
+            default: Some("does-not-exist-*.conf".into()),
+            ..LoaderConfig::default()
+        };
+        assert_eq!(
+            resolve_boot_entry(&entries, &loader_missing, Some("missing-oneshot.conf"))
+                .unwrap()
+                .id,
+            "key-high.conf"
+        );
+        let loader_specific = LoaderConfig {
+            default: Some("no-key-b.conf".into()),
+            ..LoaderConfig::default()
+        };
+        assert_eq!(
+            resolve_boot_entry(&entries, &loader_specific, Some("missing-oneshot.conf"))
+                .unwrap()
+                .id,
+            "no-key-b.conf"
+        );
+        assert_eq!(
+            resolve_boot_entry(&entries, &loader_specific, Some("no-key-?.conf"))
+                .unwrap()
+                .id,
+            "no-key-a.conf"
+        );
+
+        // parse_loader_conf & format_loader_conf: menu-force, menu-hidden, auto-entries no, extra preservation.
+        let mf = parse_loader_conf(
+            "default os-*.conf\ntimeout menu-force\nauto-entries no\neditor off\ncustom-opt hello world\n",
+        );
+        assert_eq!(mf.timeout, LoaderTimeout::MenuForce);
+        assert!(!mf.auto_entries);
+        assert!(!mf.editor);
+        assert_eq!(mf.extra, vec![("custom-opt".into(), "hello world".into())]);
+        assert_eq!(parse_loader_conf(&format_loader_conf(&mf)), mf);
+
+        let mh = parse_loader_conf("timeout menu-hidden\n");
+        assert_eq!(mh.timeout, LoaderTimeout::MenuHidden);
+        assert_eq!(parse_loader_conf(&format_loader_conf(&mh)).timeout, LoaderTimeout::MenuHidden);
+
+        let bad_t = parse_loader_conf("timeout not-a-number\n");
+        assert_eq!(bad_t.timeout, LoaderTimeout::Seconds(0));
+    }
+
+    #[test]
+    fn fstab_and_crypttab_edge_cases() {
+        // Escaping & unescaping: \040, \011, \012, \134, and invalid/truncated octal preserved safely.
+        let weird = "/mnt/a b\tc\nd\\e";
+        let escaped = escape_fstab_field(weird);
+        assert_eq!(escaped, r"/mnt/a\040b\011c\012d\134e");
+        assert_eq!(unescape_fstab_field(&escaped), weird);
+        assert_eq!(unescape_fstab_field(r"/mnt/\999\08\04"), r"/mnt/\999\08\04");
+
+        // `none` with bind/rbind is NOT ignored, while swap/ignore/plain-none ARE ignored.
+        let mk_fstab = |vfstype: &str, options: &str| FstabEntry {
+            spec: "/src".into(),
+            file: "/dst".into(),
+            vfstype: vfstype.into(),
+            options: options.into(),
+            freq: 0,
+            passno: 0,
+        };
+        assert!(mk_fstab("swap", "defaults").is_swap_or_ignore());
+        assert!(mk_fstab("ignore", "defaults").is_swap_or_ignore());
+        assert!(mk_fstab("none", "defaults").is_swap_or_ignore());
+        assert!(!mk_fstab("none", "bind").is_swap_or_ignore());
+        assert!(!mk_fstab("none", "rbind,ro").is_swap_or_ignore());
+
+        // `defaults` resets prior ro/nosuid/nodev/noexec/sync; `x-*` and `comment=` stripped from fs_data.
+        let opts = parse_fstab_options(
+            "ro,nosuid,nodev,noexec,sync,defaults,x-systemd.automount,comment=cloud,subvol=@,noatime,relatime",
+        );
+        assert_eq!(opts.mount_flags & mount_flags::MS_RDONLY, 0);
+        assert_eq!(opts.mount_flags & mount_flags::MS_NOSUID, 0);
+        assert_eq!(opts.mount_flags & mount_flags::MS_NODEV, 0);
+        assert_eq!(opts.mount_flags & mount_flags::MS_NOEXEC, 0);
+        assert_eq!(opts.mount_flags & mount_flags::MS_SYNCHRONOUS, 0);
+        assert_eq!(opts.mount_flags & mount_flags::MS_NOATIME, 0);
+        assert_ne!(opts.mount_flags & mount_flags::MS_RELATIME, 0);
+        assert_eq!(opts.fs_data, "subvol=@");
+
+        let bind_opts = parse_fstab_options("rbind,nosymfollow,lazytime,remount,user,auto,fail");
+        assert_ne!(bind_opts.mount_flags & mount_flags::MS_BIND, 0);
+        assert_ne!(bind_opts.mount_flags & mount_flags::MS_REC, 0);
+        assert_ne!(bind_opts.mount_flags & mount_flags::MS_NOSYMFOLLOW, 0);
+        assert_ne!(bind_opts.mount_flags & mount_flags::MS_LAZYTIME, 0);
+        assert_ne!(bind_opts.mount_flags & mount_flags::MS_REMOUNT, 0);
+        assert!(bind_opts.user && !bind_opts.noauto && !bind_opts.nofail);
+
+        // Compound matches_test_opts.
+        let net_entry = mk_fstab("sharefs", "ro,nofail,_netdev,noauto");
+        assert!(matches_test_opts(&net_entry, "_netdev,nofail,ro"));
+        assert!(!matches_test_opts(&net_entry, "_netdev,rw"));
+        assert!(!matches_test_opts(&net_entry, "no_netdev,nofail"));
+        assert!(!matches_test_opts(&net_entry, "nonofail"));
+        assert!(!matches_test_opts(&net_entry, "nonoauto"));
+        assert!(matches_test_opts(&net_entry, "noauto,norw"));
+
+        // format_fstab & default_fstab round-trip + resolve_fstab_source.
+        let def_auto = parse_fstab(&default_fstab(None));
+        assert_eq!(def_auto[0].spec, "UUID=auto");
+        let def_uuid = parse_fstab(&default_fstab(Some("1234-5678")));
+        assert_eq!(def_uuid[0].spec, "UUID=1234-5678");
+        assert_eq!(resolve_fstab_source("UUID=1234-5678", "cowfs"), "volume:1234-5678");
+        assert_eq!(resolve_fstab_source("UUID=1234-5678", "ext4"), "1234-5678");
+        assert_eq!(resolve_fstab_source("/dev/mapper/v", "cowfs"), "/dev/mapper/v");
+
+        // Crypttab: valid_mapper_name rejections, format_crypttab round-trip, options edge cases.
+        assert!(valid_mapper_name("vault_01-a.b"));
+        assert!(valid_mapper_name(&"m".repeat(64)));
+        assert!(!valid_mapper_name(&"m".repeat(65)));
+        for bad in ["", ".hidden", "..", "a/b", "a\\b", "a\0b", "a b", "bad@name"] {
+            assert!(!valid_mapper_name(bad), "expected invalid mapper {bad:?}");
+        }
+
+        let crypt_raw = "\
+# comment
+bad/name /var/lib/a.luks none luks
+onlyonecol
+vault /var/lib/vault.luks - ro,discard,tries=bad
+data /var/lib/data.luks /etc/cryptsetup-keys.d/data.key luks2,allow-discards,tries=0
+";
+        let crypts = parse_crypttab(crypt_raw);
+        assert_eq!(crypts.len(), 2);
+        assert_eq!(crypts[0].name, "vault");
+        assert!(crypts[0].key_file.is_none());
+        let co0 = crypts[0].parsed_options();
+        assert!(co0.readonly && co0.discard && co0.tries == 3);
+        let co1 = crypts[1].parsed_options();
+        assert!(co1.luks && co1.discard && !co1.readonly && co1.tries == 0);
+
+        // format_crypttab round-trip (empty options defaults to `luks`, None key_file -> `none`).
+        let formatted = format_crypttab(&[
+            CrypttabEntry {
+                name: "bare".into(),
+                device: "/var/lib/bare.luks".into(),
+                key_file: None,
+                options: vec![],
+            },
+            crypts[1].clone(),
+        ]);
+        let reparsed = parse_crypttab(&formatted);
+        assert_eq!(reparsed[0].options, vec!["luks".to_string()]);
+        assert_eq!(reparsed[0].key_file, None);
+        assert_eq!(reparsed[1], crypts[1]);
+
+        let mut active = BTreeMap::new();
+        active.insert(
+            "vault".into(),
+            CryptMappingStatus {
+                name: "vault".into(),
+                mapper_path: "/dev/mapper/vault".into(),
+                backing_device: "/var/lib/vault.luks".into(),
+                cipher: OSLUKS_CIPHER_NAME.into(),
+                kdf: OSLUKS_KDF_NAME.into(),
+                key_bits: 256,
+                read_only: false,
+                label: None,
+                uuid: "u-1".into(),
+            },
+        );
+        assert_eq!(
+            resolve_mapper_device("/dev/mapper/vault", &active).as_deref(),
+            Some("/dev/mapper/vault")
+        );
+        assert_eq!(resolve_mapper_device("/dev/mapper/missing", &active), None);
+        assert_eq!(resolve_mapper_device("/var/lib/vault.luks", &active), None);
+    }
+
+    #[test]
+    fn pbkdf2_multi_iteration_long_key_and_aead_and_osluks1_header_validation() {
+        let to_hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+
+        // PBKDF2-HMAC-SHA256 known vectors for c=2, c=4096, and c=0 clamp to c=1.
+        assert_eq!(
+            to_hex(&pbkdf2_hmac_sha256(b"password", b"salt", 0)),
+            "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+        );
+        assert_eq!(
+            to_hex(&pbkdf2_hmac_sha256(b"password", b"salt", 2)),
+            "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+        );
+        assert_eq!(
+            to_hex(&pbkdf2_hmac_sha256(b"password", b"salt", 4096)),
+            "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
+        );
+
+        // RFC 4231 Test Case 6 (>64B key hashed with SHA-256 first) & PBKDF2 long-password equivalence.
+        let long_key = [0xaau8; 131];
+        assert_eq!(
+            to_hex(&hmac_sha256(
+                &long_key,
+                b"Test Using Larger Than Block-Size Key - Hash Key First"
+            )),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+        let hashed_long_key = os_sha256::sha256_bytes(&long_key);
+        assert_eq!(
+            pbkdf2_hmac_sha256(&long_key, b"salt", 5),
+            pbkdf2_hmac_sha256(&hashed_long_key, b"salt", 5)
+        );
+
+        // ChaCha20-Poly1305: empty plaintext, AAD tamper, tag tamper, truncated <16B.
+        let key = [0x42u8; 32];
+        let nonce = [0x11u8; 12];
+        let sealed_empty = chacha20_poly1305_seal(&key, &nonce, b"aad-v1", b"");
+        assert_eq!(sealed_empty.len(), 16);
+        assert_eq!(
+            chacha20_poly1305_open(&key, &nonce, b"aad-v1", &sealed_empty).unwrap(),
+            b""
+        );
+        assert!(chacha20_poly1305_open(&key, &nonce, b"aad-v2", &sealed_empty).is_err());
+        let mut flipped_tag = sealed_empty.clone();
+        flipped_tag[15] ^= 0x80;
+        assert!(chacha20_poly1305_open(&key, &nonce, b"aad-v1", &flipped_tag).is_err());
+        assert!(chacha20_poly1305_open(&key, &nonce, b"aad-v1", &[]).is_err());
+        assert!(chacha20_poly1305_open(&key, &nonce, b"aad-v1", &[0u8; 15]).is_err());
+
+        // OSLUKS1 malformed / tampered header & payload checks.
+        let valid = luks_format(
+            b"pass",
+            b"",
+            "uuid-1",
+            None,
+            0, // clamped to 1
+            [1u8; 16],
+            [2u8; 32],
+            [3u8; 12],
+            [4u8; 12],
+        )
+        .unwrap();
+        let (hdr, _, pt) = luks_open(&valid, b"pass").unwrap();
+        assert_eq!(hdr.iterations, 1);
+        assert!(pt.is_empty());
+
+        // Truncated <4096 and bad magic.
+        assert!(!is_osluks_container(&valid[..OSLUKS_HEADER_LEN - 1]));
+        assert!(luks_inspect_header(&valid[..OSLUKS_HEADER_LEN - 1]).is_err());
+        let mut bad_magic = valid.clone();
+        bad_magic[0] = b'X';
+        assert!(!is_osluks_container(&bad_magic));
+        assert!(luks_inspect_header(&bad_magic).is_err());
+
+        // json_len == 0 and json_len overflow.
+        let mut zero_len = valid.clone();
+        zero_len[8..12].copy_from_slice(&0u32.to_le_bytes());
+        assert!(luks_inspect_header(&zero_len).is_err());
+        let mut big_len = valid.clone();
+        big_len[8..12].copy_from_slice(&(OSLUKS_HEADER_LEN as u32).to_le_bytes());
+        assert!(luks_inspect_header(&big_len).is_err());
+
+        // version != 1 rejected.
+        let mut bad_ver_hdr = hdr.clone();
+        bad_ver_hdr.version = 2;
+        let bad_ver = encode_osluks_container(&bad_ver_hdr, &valid[OSLUKS_HEADER_LEN..]).unwrap();
+        assert!(luks_inspect_header(&bad_ver).is_err());
+
+        // Bad base64 and bad decoded byte length rejected by luks_open.
+        let mut bad_b64_hdr = hdr.clone();
+        bad_b64_hdr.salt_b64 = "!!!not-base64!!!".into();
+        let bad_b64 = encode_osluks_container(&bad_b64_hdr, &valid[OSLUKS_HEADER_LEN..]).unwrap();
+        assert!(luks_open(&bad_b64, b"pass").is_err());
+
+        let mut short_salt_hdr = hdr.clone();
+        short_salt_hdr.salt_b64 = STANDARD.encode([1u8; 8]);
+        let short_salt =
+            encode_osluks_container(&short_salt_hdr, &valid[OSLUKS_HEADER_LEN..]).unwrap();
+        assert!(luks_open(&short_salt, b"pass").is_err());
+
+        // Header UUID tamper breaks AAD authentication on wrapped master key & payload.
+        let mut tampered_uuid_hdr = hdr;
+        tampered_uuid_hdr.uuid = "uuid-tampered".into();
+        let tampered_uuid =
+            encode_osluks_container(&tampered_uuid_hdr, &valid[OSLUKS_HEADER_LEN..]).unwrap();
+        assert!(luks_open(&tampered_uuid, b"pass").is_err());
+
+        // Payload ciphertext tamper rejected by luks_open.
+        let mut tampered_payload = valid.clone();
+        *tampered_payload.last_mut().unwrap() ^= 0x01;
+        assert!(luks_open(&tampered_payload, b"pass").is_err());
+    }
 }

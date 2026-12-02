@@ -62,6 +62,10 @@ fn with_cloud_ctl<T>(f: impl FnOnce(u32) -> Result<T, String>) -> Result<T, Stri
 }
 
 fn cloud_api(method: &str, path: &str, body: Option<Value>) -> Result<CloudApiIoctlResp, String> {
+    #[cfg(test)]
+    if let Some(res) = tests::mock_cloud_api(method, path, body.clone()) {
+        return res;
+    }
     with_cloud_ctl(|fd| {
         let req = CloudApiIoctlReq {
             method: method.to_owned(),
@@ -79,6 +83,10 @@ fn cloud_api(method: &str, path: &str, body: Option<Value>) -> Result<CloudApiIo
 }
 
 fn cloud_attach(req: CloudAttachSysrootReq) -> Result<CloudAttachSysrootResp, String> {
+    #[cfg(test)]
+    if let Some(res) = tests::mock_cloud_attach(req.clone()) {
+        return res;
+    }
     with_cloud_ctl(|fd| {
         let raw = batch_call(Call::Ioctl {
             fd: fd.into(),
@@ -685,4 +693,298 @@ fn cmd_break_glass(args: &[String], as_json: bool) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct RecordedApi {
+        method: String,
+        path: String,
+        body: Option<Value>,
+    }
+
+    struct MockTransport {
+        apis: Vec<RecordedApi>,
+        attaches: Vec<CloudAttachSysrootReq>,
+        api_responses: VecDeque<Result<CloudApiIoctlResp, String>>,
+        attach_responses: VecDeque<Result<CloudAttachSysrootResp, String>>,
+    }
+
+    thread_local! {
+        static MOCK: RefCell<Option<MockTransport>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn mock_cloud_api(
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> Option<Result<CloudApiIoctlResp, String>> {
+        MOCK.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let mock = slot.as_mut()?;
+            mock.apis.push(RecordedApi {
+                method: method.to_owned(),
+                path: path.to_owned(),
+                body,
+            });
+            Some(mock.api_responses.pop_front().unwrap_or_else(|| {
+                Ok(CloudApiIoctlResp {
+                    status: 200,
+                    body: json!({}),
+                })
+            }))
+        })
+    }
+
+    pub(super) fn mock_cloud_attach(
+        req: CloudAttachSysrootReq,
+    ) -> Option<Result<CloudAttachSysrootResp, String>> {
+        MOCK.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let mock = slot.as_mut()?;
+            mock.attaches.push(req);
+            Some(mock.attach_responses.pop_front().unwrap_or_else(|| {
+                Err("unexpected cloud_attach call".into())
+            }))
+        })
+    }
+
+    fn with_mock<F: FnOnce()>(
+        api_responses: Vec<Result<CloudApiIoctlResp, String>>,
+        attach_responses: Vec<Result<CloudAttachSysrootResp, String>>,
+        f: F,
+    ) -> (Vec<RecordedApi>, Vec<CloudAttachSysrootReq>) {
+        MOCK.with(|cell| {
+            *cell.borrow_mut() = Some(MockTransport {
+                apis: Vec::new(),
+                attaches: Vec::new(),
+                api_responses: api_responses.into(),
+                attach_responses: attach_responses.into(),
+            });
+        });
+        f();
+        let m = MOCK.with(|cell| cell.borrow_mut().take().unwrap());
+        (m.apis, m.attaches)
+    }
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn strip_json_flag_and_check_status_helpers() {
+        let (as_json, rest) = strip_json_flag(&s(&["--json", "org", "list"]));
+        assert!(as_json);
+        assert_eq!(rest, s(&["org", "list"]));
+
+        assert!(
+            check_status(CloudApiIoctlResp {
+                status: 204,
+                body: json!(null)
+            })
+            .is_ok()
+        );
+        assert_eq!(
+            check_status(CloudApiIoctlResp {
+                status: 404,
+                body: json!({"error": "sysroot not found"})
+            })
+            .unwrap_err(),
+            "HTTP 404: sysroot not found"
+        );
+        assert_eq!(
+            check_status(CloudApiIoctlResp {
+                status: 502,
+                body: json!({})
+            })
+            .unwrap_err(),
+            "HTTP 502: cloud request failed"
+        );
+    }
+
+    #[test]
+    fn sysrootctl_create_fork_attach_member_and_break_glass_encoding() {
+        let sr_record = json!({
+            "id": "sr-1",
+            "org_id": "org-1",
+            "org_slug": "acme",
+            "namespace_id": "ns-1",
+            "namespace_slug": "prod",
+            "slug": "web",
+            "display_name": "Web",
+            "backing": "cowfs",
+            "tenant": "t-acme",
+            "volume_id": "vol-web-1",
+            "image_ref": null,
+            "do_name": null,
+            "labels": {},
+            "created_by": 1000,
+            "created_at": 100
+        });
+        let (apis, attaches) = with_mock(
+            vec![
+                Ok(CloudApiIoctlResp {
+                    status: 201,
+                    body: json!({"sysroot": sr_record}),
+                }),
+                Ok(CloudApiIoctlResp {
+                    status: 201,
+                    body: json!({"sysroot": {"id": "sr-2"}}),
+                }),
+                Ok(CloudApiIoctlResp {
+                    status: 200,
+                    body: json!({"sysroots": [sr_record]}),
+                }),
+                Ok(CloudApiIoctlResp {
+                    status: 200,
+                    body: json!({"ok": true}),
+                }),
+                Ok(CloudApiIoctlResp {
+                    status: 200,
+                    body: json!({"disabled": true}),
+                }),
+            ],
+            vec![Ok(CloudAttachSysrootResp {
+                sysroot_id: "sr-1".into(),
+                mountpoint: "/mnt/sysroots/web-ro".into(),
+                backing: SysrootBacking::Cowfs,
+                read_only: true,
+            })],
+            || {
+                assert_eq!(
+                    run(&s(&[
+                        "create",
+                        "acme",
+                        "prod",
+                        "web",
+                        "--backing",
+                        "oci",
+                        "--image",
+                        "ghcr.io/os/base:v1",
+                        "--label",
+                        "env=prod",
+                        "--label",
+                        "tier=frontend",
+                        "--name",
+                        "Web Root",
+                    ])),
+                    0
+                );
+                assert_eq!(
+                    run(&s(&[
+                        "fork",
+                        "acme",
+                        "prod",
+                        "web",
+                        "web-canary",
+                        "--target-ns",
+                        "staging",
+                        "--name",
+                        "Canary",
+                    ])),
+                    0
+                );
+                assert_eq!(
+                    run(&s(&[
+                        "attach",
+                        "acme",
+                        "prod",
+                        "web",
+                        "--ro",
+                        "--mountpoint",
+                        "/mnt/sysroots/web-ro",
+                        "--json",
+                    ])),
+                    0
+                );
+                assert_eq!(run(&s(&["member", "set", "acme", "alice", "admin"])), 0);
+                assert_eq!(run(&s(&["break-glass", "disable"])), 0);
+            },
+        );
+
+        assert_eq!(apis.len(), 5);
+        assert_eq!(apis[0].method, "POST");
+        assert_eq!(apis[0].path, "/api/cloud/orgs/acme/namespaces/prod/sysroots");
+        assert_eq!(
+            apis[0].body,
+            Some(json!({
+                "slug": "web",
+                "display_name": "Web Root",
+                "backing": "oci",
+                "labels": {"env": "prod", "tier": "frontend"},
+                "image_ref": "ghcr.io/os/base:v1",
+            }))
+        );
+
+        assert_eq!(apis[1].method, "POST");
+        assert_eq!(
+            apis[1].path,
+            "/api/cloud/orgs/acme/namespaces/prod/sysroots/web/fork"
+        );
+        assert_eq!(
+            apis[1].body,
+            Some(json!({
+                "target_slug": "web-canary",
+                "display_name": "Canary",
+                "target_namespace": "staging",
+            }))
+        );
+
+        assert_eq!(attaches.len(), 1);
+        assert_eq!(attaches[0].sysroot_id, "sr-1");
+        assert!(attaches[0].read_only);
+        assert_eq!(
+            attaches[0].mountpoint.as_deref(),
+            Some("/mnt/sysroots/web-ro")
+        );
+
+        assert_eq!(apis[3].path, "/api/cloud/orgs/acme/members");
+        assert_eq!(
+            apis[3].body,
+            Some(json!({"username": "alice", "role": "admin"}))
+        );
+
+        assert_eq!(apis[4].path, "/api/cloud/admin/break-glass");
+        assert_eq!(apis[4].body, Some(json!({"disabled": true})));
+    }
+
+    #[test]
+    fn sysrootctl_help_and_argument_validation_errors_make_no_rpc() {
+        let (apis, attaches) = with_mock(vec![], vec![], || {
+            assert_eq!(run(&[]), 0);
+            assert_eq!(run(&s(&["--help"])), 0);
+            assert_eq!(run(&s(&["unknown-cmd"])), 2);
+            // Missing `--backing`, invalid `--backing`, malformed `--label`
+            assert_eq!(run(&s(&["create", "acme", "prod", "s1"])), 1);
+            assert_eq!(
+                run(&s(&["create", "acme", "prod", "s1", "--backing", "ext9"])),
+                1
+            );
+            assert_eq!(
+                run(&s(&[
+                    "create",
+                    "acme",
+                    "prod",
+                    "s1",
+                    "--backing",
+                    "cowfs",
+                    "--label",
+                    "no-equals",
+                ])),
+                1
+            );
+            // Invalid org role and invalid break-glass verb
+            assert_eq!(run(&s(&["member", "set", "acme", "alice", "superuser"])), 1);
+            assert_eq!(run(&s(&["break-glass", "toggle"])), 1);
+            // `list` with 1 arg is invalid (requires 0 or 2 args)
+            assert_eq!(run(&s(&["list", "acme"])), 1);
+        });
+        assert!(apis.is_empty());
+        assert!(attaches.is_empty());
+    }
 }

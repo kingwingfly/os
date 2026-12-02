@@ -306,13 +306,13 @@ async function gateImageLoad(page, { needle, onExit } = {}) {
   };
   await page.route(`**${gatePath}`, gateRoute);
   if (onExit) await page.route(`**${exitPath}**`, exitRoute);
-  await page.route('**/client-kernel.js', kernelRoute);
+  await page.route(/\/client-kernel\.js(?:\?|$)/, kernelRoute);
   return {
     blocked: () => blocked,
     release: () => release(),
     cleanup: async () => {
       release();
-      await page.unroute('**/client-kernel.js', kernelRoute).catch(() => {});
+      await page.unroute(/\/client-kernel\.js(?:\?|$)/, kernelRoute).catch(() => {});
       await page.unroute(`**${gatePath}`, gateRoute).catch(() => {});
       if (onExit) await page.unroute(`**${exitPath}**`, exitRoute).catch(() => {});
     },

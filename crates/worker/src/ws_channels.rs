@@ -24,6 +24,43 @@ const MAX_WS_PAYLOAD_BYTES: usize = 64 * 1024;
 const MAX_CHANNEL_NAME_JSON_BYTES: usize = 64 * 1024;
 const CHANNEL_TAG_PREFIX: &str = "ch:";
 
+fn within_payload_cap(len: usize) -> bool {
+    len <= MAX_WS_PAYLOAD_BYTES
+}
+
+fn within_channel_json_cap(len: usize) -> bool {
+    len <= MAX_CHANNEL_NAME_JSON_BYTES
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateReq {
+    name: String,
+    #[serde(default)]
+    access: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    meta: Option<Value>,
+    #[serde(default)]
+    state: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PatchReq {
+    #[serde(default)]
+    access: Option<String>,
+    #[serde(default)]
+    meta: Option<Value>,
+    #[serde(default)]
+    state: Option<Value>,
+    #[serde(default)]
+    add_writer: Option<String>,
+    #[serde(default)]
+    remove_writer: Option<String>,
+}
+
 /// Idempotent schema creation inside `OsAuthority` SQLite (no `SCHEMA_VERSION` bump required).
 pub fn schema(sql: &SqlStorage) -> Result<()> {
     sql.exec(
@@ -197,25 +234,60 @@ fn is_db_writer(db: &Db, channel: &str, uid: u32) -> bool {
     .is_empty()
 }
 
-fn can_read(db: &Db, ch: &ChannelRow, caller: &Caller) -> bool {
-    if caller.uid == ch.owner_uid || caller.uid == 0 {
+fn can_read_with(
+    owner_uid: u32,
+    access: &str,
+    caller_uid: u32,
+    caller_guest: bool,
+    mut is_writer: impl FnMut(u32) -> bool,
+) -> bool {
+    if caller_uid == owner_uid || caller_uid == 0 {
         return true;
     }
-    if is_db_writer(db, &ch.name, caller.uid) {
+    if !is_guest_id(caller_uid) && is_writer(caller_uid) {
         return true;
     }
-    match ch.access.as_str() {
+    match access {
         "public" => true,
-        "authenticated" => !caller.guest,
+        "authenticated" => !caller_guest,
         _ => false,
     }
 }
 
-fn can_write(db: &Db, ch: &ChannelRow, caller: &Caller) -> bool {
-    if caller.uid == ch.owner_uid {
+fn can_write_with(
+    owner_uid: u32,
+    caller_uid: u32,
+    mut is_writer: impl FnMut(u32) -> bool,
+) -> bool {
+    if caller_uid == owner_uid {
         return true;
     }
-    is_db_writer(db, &ch.name, caller.uid)
+    !is_guest_id(caller_uid) && is_writer(caller_uid)
+}
+
+fn peer_can_write_with(
+    peer_is_owner: bool,
+    peer_writable: bool,
+    peer_uid: u32,
+    mut is_writer: impl FnMut(u32) -> bool,
+) -> bool {
+    peer_writable || peer_is_owner || (!is_guest_id(peer_uid) && is_writer(peer_uid))
+}
+
+fn can_read(db: &Db, ch: &ChannelRow, caller: &Caller) -> bool {
+    can_read_with(
+        ch.owner_uid,
+        &ch.access,
+        caller.uid,
+        caller.guest,
+        |uid| is_db_writer(db, &ch.name, uid),
+    )
+}
+
+fn can_write(db: &Db, ch: &ChannelRow, caller: &Caller) -> bool {
+    can_write_with(ch.owner_uid, caller.uid, |uid| {
+        is_db_writer(db, &ch.name, uid)
+    })
 }
 
 fn channel_json(db: &Db, ch: &ChannelRow, caller: &Caller, peer_count: usize) -> Value {
@@ -272,20 +344,23 @@ fn close_all_channel_sockets(state: &State, name: &str, reason_event: &str) {
     }
 }
 
+fn peer_retains_access(peer: &WsChannelPeer, access: &str, writer_uids: &[u32]) -> bool {
+    peer.is_owner
+        || peer.writable
+        || (!peer.guest && writer_uids.contains(&peer.uid))
+        || match access {
+            "public" => true,
+            "authenticated" => !peer.guest,
+            _ => false,
+        }
+}
+
 fn enforce_access_on_connected(state: &State, ch: &ChannelRow, writer_uids: &[u32]) {
     for ws in channel_sockets(state, &ch.name) {
         let Some(peer) = WsChannelPeer::of(&ws) else {
             continue;
         };
-        let allowed = peer.is_owner
-            || peer.writable
-            || (!peer.guest && writer_uids.contains(&peer.uid))
-            || match ch.access.as_str() {
-                "public" => true,
-                "authenticated" => !peer.guest,
-                _ => false,
-            };
-        if !allowed {
+        if !peer_retains_access(&peer, &ch.access, writer_uids) {
             send_json(&ws, &json!({ "event": "revoked", "channel": ch.name }));
             let _ = ws.close(Some(1000), Some("revoked"));
         }
@@ -455,19 +530,6 @@ pub async fn handle(req: &mut Request, state: &State) -> Result<Response> {
 
     // REST: `POST /api/ws/channels`
     if method == Method::Post && path == "/api/ws/channels" {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct CreateReq {
-            name: String,
-            #[serde(default)]
-            access: Option<String>,
-            #[serde(default)]
-            kind: Option<String>,
-            #[serde(default)]
-            meta: Option<Value>,
-            #[serde(default)]
-            state: Option<Value>,
-        }
         let Ok(body) = req.json::<CreateReq>().await else {
             return Reply::error("Invalid create channel request", 400).response();
         };
@@ -486,9 +548,7 @@ pub async fn handle(req: &mut Request, state: &State) -> Result<Response> {
         }
         let meta_json = body.meta.unwrap_or_else(|| json!({})).to_string();
         let state_json = body.state.unwrap_or_else(|| json!({})).to_string();
-        if meta_json.len() > MAX_CHANNEL_NAME_JSON_BYTES
-            || state_json.len() > MAX_CHANNEL_NAME_JSON_BYTES
-        {
+        if !within_channel_json_cap(meta_json.len()) || !within_channel_json_cap(state_json.len()) {
             return Reply::error("Channel payload exceeds 64 KiB limit", 413).response();
         }
         let name_for_broadcast = body.name.clone();
@@ -598,20 +658,6 @@ pub async fn handle(req: &mut Request, state: &State) -> Result<Response> {
             }
         }
         Method::Patch => {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct PatchReq {
-                #[serde(default)]
-                access: Option<String>,
-                #[serde(default)]
-                meta: Option<Value>,
-                #[serde(default)]
-                state: Option<Value>,
-                #[serde(default)]
-                add_writer: Option<String>,
-                #[serde(default)]
-                remove_writer: Option<String>,
-            }
             let Ok(body) = req.json::<PatchReq>().await else {
                 return Reply::error("Invalid channel update request", 400).response();
             };
@@ -649,14 +695,14 @@ pub async fn handle(req: &mut Request, state: &State) -> Result<Response> {
                 }
                 if let Some(ref m) = body.meta {
                     let s = m.to_string();
-                    if s.len() > MAX_CHANNEL_NAME_JSON_BYTES {
+                    if !within_channel_json_cap(s.len()) {
                         return (Err(Reply::error("Meta exceeds 64 KiB", 413)), false);
                     }
                     ch.meta_json = s;
                 }
                 if let Some(ref st) = body.state {
                     let s = st.to_string();
-                    if s.len() > MAX_CHANNEL_NAME_JSON_BYTES {
+                    if !within_channel_json_cap(s.len()) {
                         return (Err(Reply::error("State exceeds 64 KiB", 413)), false);
                     }
                     ch.state_json = s;
@@ -787,7 +833,7 @@ pub fn on_message(state: &State, ws: &WebSocket, raw: &str) {
         let _ = ws.send_with_str("pong");
         return;
     }
-    if raw.len() > MAX_WS_PAYLOAD_BYTES {
+    if !within_payload_cap(raw.len()) {
         send_json(ws, &json!({ "event": "error", "error": "message exceeds 64 KiB" }));
         return;
     }
@@ -816,7 +862,9 @@ pub fn on_message(state: &State, ws: &WebSocket, raw: &str) {
                 let Some(_ch) = get_channel(db, &ch_q) else {
                     return (Err("channel closed"), false);
                 };
-                let ok = peer_writable || peer_is_owner || is_db_writer(db, &ch_q, peer_uid);
+                let ok = peer_can_write_with(peer_is_owner, peer_writable, peer_uid, |uid| {
+                    is_db_writer(db, &ch_q, uid)
+                });
                 if !ok {
                     return (Err("write permission denied"), false);
                 }
@@ -857,7 +905,9 @@ pub fn on_message(state: &State, ws: &WebSocket, raw: &str) {
             let ok = transact(state, move |db| {
                 let exists = get_channel(db, &ch_q).is_some();
                 let can = exists
-                    && (peer_writable || peer_is_owner || is_db_writer(db, &ch_q, peer_uid));
+                    && peer_can_write_with(peer_is_owner, peer_writable, peer_uid, |uid| {
+                        is_db_writer(db, &ch_q, uid)
+                    });
                 (can, false)
             })
             .unwrap_or(false);
@@ -1070,4 +1120,212 @@ pub fn on_close(state: &State, ws: &WebSocket) {
         }),
         Some(ws),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_peer(uid: u32, is_owner: bool, writable: bool, guest: bool) -> WsChannelPeer {
+        WsChannelPeer {
+            ws_channel: true,
+            channel: "room-1".into(),
+            peer_id: "peer-abc".into(),
+            uid,
+            name: if guest { "guest".into() } else { format!("u{uid}") },
+            is_owner,
+            writable,
+            guest,
+        }
+    }
+
+    #[test]
+    fn validates_access_kind_channel_name_and_tag() {
+        for ok in ["public", "authenticated", "private"] {
+            assert!(valid_access(ok), "expected valid access {ok}");
+        }
+        for bad in ["", "PUBLIC", "public ", " private", "readonly", "org", "all"] {
+            assert!(!valid_access(bad), "expected invalid access {bad:?}");
+        }
+
+        for ok in [
+            "generic",
+            "present",
+            "a",
+            "0-9_a-z",
+            &"k".repeat(32),
+        ] {
+            assert!(valid_kind(ok), "expected valid kind {ok}");
+        }
+        for bad in [
+            "",
+            &"k".repeat(33),
+            "Generic",
+            "has space",
+            "a.b",
+            "a/b",
+            "kind\0",
+        ] {
+            assert!(!valid_kind(bad), "expected invalid kind {bad:?}");
+        }
+
+        assert!(valid_channel_name("room-1"));
+        assert!(valid_channel_name("a.b_c-0"));
+        assert!(!valid_channel_name(""));
+        assert!(!valid_channel_name(".leading-dot"));
+        assert!(!valid_channel_name("_leading-underscore"));
+        assert!(!valid_channel_name("UpperCase"));
+        assert!(!valid_channel_name("a/b"));
+        assert_eq!(channel_tag("room-1"), "ch:room-1");
+    }
+
+    #[test]
+    fn access_matrix_covers_owner_root_writer_auth_guest_and_unknown_modes() {
+        let owner_uid = 1001;
+        let writer_uid = 1002;
+        let other_uid = 1003;
+        let writers = [writer_uid];
+        let is_writer = |uid: u32| writers.contains(&uid);
+
+        // Owner can read & write regardless of channel access mode.
+        for access in ["public", "authenticated", "private", "unknown"] {
+            assert!(can_read_with(owner_uid, access, owner_uid, false, is_writer));
+            assert!(can_write_with(owner_uid, owner_uid, is_writer));
+        }
+
+        // Root (uid 0) can read every channel, even private, without being owner or DB writer,
+        // while write permission still requires ownership or explicit writer grant.
+        for access in ["public", "authenticated", "private", "unknown"] {
+            assert!(can_read_with(owner_uid, access, 0, false, |_| false));
+        }
+        assert!(!can_write_with(owner_uid, 0, |_| false));
+        assert!(can_write_with(owner_uid, 0, |u| u == 0));
+
+        // Persistent DB writer can read & write even on private channels.
+        for access in ["public", "authenticated", "private", "unknown"] {
+            assert!(can_read_with(owner_uid, access, writer_uid, false, is_writer));
+        }
+        assert!(can_write_with(owner_uid, writer_uid, is_writer));
+
+        // Regular authenticated non-writer: read on public & authenticated, denied on private/unknown; never write.
+        assert!(can_read_with(owner_uid, "public", other_uid, false, is_writer));
+        assert!(can_read_with(owner_uid, "authenticated", other_uid, false, is_writer));
+        assert!(!can_read_with(owner_uid, "private", other_uid, false, is_writer));
+        assert!(!can_read_with(owner_uid, "invalid", other_uid, false, is_writer));
+        assert!(!can_write_with(owner_uid, other_uid, is_writer));
+
+        // Guest: read only on public; never allowed as DB writer even if callback returned true.
+        assert!(can_read_with(owner_uid, "public", GUEST, true, |_| true));
+        assert!(!can_read_with(owner_uid, "authenticated", GUEST, true, |_| true));
+        assert!(!can_read_with(owner_uid, "private", GUEST, true, |_| true));
+        assert!(!can_write_with(owner_uid, GUEST, |_| true));
+
+        // Live WebSocket message write guard: owner, transient writable peer, or non-guest DB writer.
+        assert!(peer_can_write_with(true, false, owner_uid, |_| false));
+        assert!(peer_can_write_with(false, true, GUEST, |_| false));
+        assert!(peer_can_write_with(false, false, writer_uid, is_writer));
+        assert!(!peer_can_write_with(false, false, other_uid, is_writer));
+        assert!(!peer_can_write_with(false, false, GUEST, |_| true));
+    }
+
+    #[test]
+    fn revocation_rules_enforce_access_on_connected_peers() {
+        let writer_uids = [1002_u32, GUEST];
+        let owner = mk_peer(1001, true, true, false);
+        let owner_flag_only = mk_peer(1001, true, false, false);
+        let transient_writer_guest = mk_peer(GUEST, false, true, true);
+        let db_writer = mk_peer(1002, false, false, false);
+        let auth_viewer = mk_peer(1003, false, false, false);
+        let guest_viewer = mk_peer(GUEST, false, false, true);
+
+        // Public: everyone currently connected stays connected.
+        for peer in [
+            &owner,
+            &owner_flag_only,
+            &transient_writer_guest,
+            &db_writer,
+            &auth_viewer,
+            &guest_viewer,
+        ] {
+            assert!(peer_retains_access(peer, "public", &writer_uids));
+        }
+
+        // Authenticated: non-writable guest is revoked even if GUEST uid appears in writer_uids;
+        // owner, transient writable peer, DB writer, and authenticated viewers stay.
+        assert!(peer_retains_access(&owner, "authenticated", &writer_uids));
+        assert!(peer_retains_access(&owner_flag_only, "authenticated", &writer_uids));
+        assert!(peer_retains_access(&transient_writer_guest, "authenticated", &writer_uids));
+        assert!(peer_retains_access(&db_writer, "authenticated", &writer_uids));
+        assert!(peer_retains_access(&auth_viewer, "authenticated", &writer_uids));
+        assert!(!peer_retains_access(&guest_viewer, "authenticated", &writer_uids));
+
+        // Private: only owner, writable peers, and non-guest DB writers stay; authenticated and guest viewers are revoked.
+        assert!(peer_retains_access(&owner, "private", &writer_uids));
+        assert!(peer_retains_access(&owner_flag_only, "private", &writer_uids));
+        assert!(peer_retains_access(&transient_writer_guest, "private", &writer_uids));
+        assert!(peer_retains_access(&db_writer, "private", &writer_uids));
+        assert!(!peer_retains_access(&auth_viewer, "private", &writer_uids));
+        assert!(!peer_retains_access(&guest_viewer, "private", &writer_uids));
+
+        // Removing DB writer from writer_uids revokes a non-writable peer when channel is private.
+        assert!(!peer_retains_access(&db_writer, "private", &[]));
+        // Unknown access mode defaults closed for non-owner/non-writer peers.
+        assert!(!peer_retains_access(&auth_viewer, "unknown", &[]));
+        assert!(peer_retains_access(&owner, "unknown", &[]));
+    }
+
+    #[test]
+    fn enforces_64_kib_payload_cap_and_strict_request_schemas() {
+        assert_eq!(MAX_WS_PAYLOAD_BYTES, 65_536);
+        assert_eq!(MAX_CHANNEL_NAME_JSON_BYTES, 65_536);
+        assert!(within_payload_cap(0));
+        assert!(within_payload_cap(65_536));
+        assert!(!within_payload_cap(65_537));
+        assert!(within_channel_json_cap(65_536));
+        assert!(!within_channel_json_cap(65_537));
+
+        let create: CreateReq = serde_json::from_value(json!({
+            "name": "deck-1",
+            "access": "authenticated",
+            "kind": "present",
+            "meta": { "title": "Demo" },
+            "state": { "slide": 0 }
+        }))
+        .expect("valid CreateReq");
+        assert_eq!(create.name, "deck-1");
+        assert_eq!(create.access.as_deref(), Some("authenticated"));
+        assert_eq!(create.kind.as_deref(), Some("present"));
+        assert!(
+            serde_json::from_value::<CreateReq>(json!({
+                "name": "deck-1",
+                "extra": true
+            }))
+            .is_err(),
+            "CreateReq must reject unknown fields"
+        );
+
+        let patch: PatchReq = serde_json::from_value(json!({
+            "access": "private",
+            "add_writer": "alice"
+        }))
+        .expect("valid PatchReq");
+        assert_eq!(patch.access.as_deref(), Some("private"));
+        assert_eq!(patch.add_writer.as_deref(), Some("alice"));
+        assert!(
+            serde_json::from_value::<PatchReq>(json!({
+                "access": "private",
+                "bogus": 1
+            }))
+            .is_err(),
+            "PatchReq must reject unknown fields"
+        );
+
+        let peer = mk_peer(1001, true, true, false);
+        let roundtrip: WsChannelPeer =
+            serde_json::from_str(&serde_json::to_string(&peer).unwrap()).unwrap();
+        assert!(roundtrip.ws_channel);
+        assert_eq!(roundtrip.channel, "room-1");
+        assert_eq!(roundtrip.uid, 1001);
+        assert!(roundtrip.is_owner && roundtrip.writable && !roundtrip.guest);
+    }
 }

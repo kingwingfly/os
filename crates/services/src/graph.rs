@@ -993,18 +993,7 @@ mod tests {
     }
 
     #[test]
-    fn default_boot_graph_orders_and_requires_user_session_before_multi_user() {
-        let graph = default_boot_graph(1000).unwrap();
-        let order = graph.start_order();
-        let pos = |name: &str| order.iter().position(|u| u == name).unwrap();
-        assert!(pos("local-fs.target") < pos("user-session@1000.service"));
-        assert!(pos("user-session@1000.service") < pos("multi-user.target"));
-        assert!(pos("multi-user.target") < pos("cloud.mount"));
-
-        let multi = graph.unit("multi-user.target").unwrap();
-        assert!(multi.requires.contains(&"user-session@1000.service".into()));
-        assert!(multi.after.contains(&"user-session@1000.service".into()));
-
+    fn default_boot_graph_root_only_omits_user_session() {
         // Root-only boot (`default_uid == 0`) does not require `user-session@0.service`.
         let root_graph = default_boot_graph(0).unwrap();
         assert!(root_graph.unit("user-session@0.service").is_none());

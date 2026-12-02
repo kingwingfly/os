@@ -4,6 +4,8 @@ import { api, cloudAuth, entry, mkdirp, names, program, put, rmrf } from './sys.
 import {
   cloudSignIn,
   execCmd,
+  pageCall,
+  pageErrno,
   pagePut,
   presentFrame,
   presentSurface,
@@ -46,9 +48,10 @@ async function registerCloudUser(username, password) {
   }
 }
 
-async function device(browser, username, password) {
+async function device(browser, username, password, { onRequest } = {}) {
   const context = await browser.newContext({ permissions: ['microphone'], extraHTTPHeaders: { 'CF-Connecting-IP': address(username || 'guest') } });
   const page = await context.newPage();
+  if (onRequest) page.on('request', onRequest);
   await page.goto(origin + '/');
   await page.waitForFunction(() => Boolean(window.os?.cloudSignIn && window.os?.exec));
   await waitForTerminalReady(page);
@@ -61,14 +64,48 @@ async function device(browser, username, password) {
   return { context, page };
 }
 
-let root, name, password, base;
+async function switchThemeViaQuickSettings(page, mode) {
+  const popover = page.locator('.cc-popover');
+  if (!(await popover.isVisible().catch(() => false))) {
+    await page.locator('.topbar-qs-btn').click();
+    await expect(popover).toBeVisible();
+  }
+  await popover.locator('button', { hasText: mode === 'dark' ? 'Dark' : 'Light' }).click();
+  await expect.poll(() => page.evaluate(() => document.documentElement.dataset.theme)).toBe(mode);
+  if (await popover.isVisible().catch(() => false)) {
+    await page.locator('.topbar-qs-btn').click();
+    await expect(popover).toBeHidden();
+  }
+}
+
+async function assertHoveredButtonContrast(btn) {
+  await expect(btn).toBeVisible();
+  await btn.hover();
+  await expect.poll(async () => {
+    const { hovered, color, backgroundColor } = await btn.evaluate(el => {
+      const cs = getComputedStyle(el);
+      return { hovered: el.matches(':hover'), color: cs.color, backgroundColor: cs.backgroundColor };
+    });
+    const nonTransparent = Boolean(
+      backgroundColor &&
+      backgroundColor !== 'transparent' &&
+      backgroundColor !== 'rgba(0, 0, 0, 0)',
+    );
+    return hovered && nonTransparent && Boolean(color) && color !== backgroundColor;
+  }).toBe(true);
+}
+
+let root, name, cohostName, password, base;
 test.beforeAll(async () => {
   root = await playwrightRequest.newContext({ baseURL: origin, extraHTTPHeaders: { Origin: origin, 'CF-Connecting-IP': address('api') } });
   expect((await api(root, 'login', { data: { password: rootPassword } })).ok()).toBe(true);
-  name = 'live' + Date.now().toString(36);
+  const tag = Date.now().toString(36);
+  name = 'live' + tag;
+  cohostName = 'cohost' + tag;
   password = 'live-password-' + Date.now();
   await registerCloudUser(name, password);
-  base = '/live-' + Date.now().toString(36);
+  await registerCloudUser(cohostName, password);
+  base = '/live-' + tag;
   await mkdirp(root, base);
   expect((await program(root, ['chown', name, base])).ok()).toBe(true);
 });
@@ -394,7 +431,7 @@ test('Present app stages large PDF decks in CloudFS (/srv/present -> /mnt/public
     expect(hostSize.w).toBeGreaterThan(100);
     expect(hostSize.h).toBeGreaterThan(100);
 
-    // 2. Guest joins the room, downloads the PDF attachment from R2, and renders page 1 / 2.
+    // 2. Guest joins the room, reads the staged PDF from CloudFS via /mnt/public/present/<room>/deck.pdf, and renders page 1 / 2.
     await runTerminal(guest.page, `present join ${roomName}`);
     await expect(presentSurface(guest.page)).toBeVisible({ timeout: 20_000 });
     const gFrame = presentFrame(guest.page);
@@ -441,6 +478,239 @@ test('Present app stages large PDF decks in CloudFS (/srv/present -> /mnt/public
     const afterStop = await execCmd(host.page, ['/usr/bin/stat', `/mnt/cloud/srv/present/${roomName}/deck.pdf`]);
     expect(afterStop.status).not.toBe(0);
   } finally {
+    await host.context.close();
+    await guest.context.close();
+  }
+});
+
+test('present CLI hosts a local deck with co-host turns; /mnt/public enforces strict EROFS, zero boot RPCs, and authenticated room ACL', async ({ browser }) => {
+  test.setTimeout(120_000);
+  const srvRequests = [];
+  const contexts = [];
+  const tag = Date.now().toString(36) + ++sequence;
+  const room = `deck-${tag}`;
+  const authRoom = `auth-${tag}`;
+  const localDeck = `/home/user/${room}.slides.md`;
+  let host;
+  try {
+    const guest = await device(browser, null, null, {
+      onRequest: req => {
+        if (new URL(req.url()).pathname === '/api/srv') srvRequests.push(req.url());
+      },
+    });
+    contexts.push(guest.context);
+    // Untouched `/mnt/public` makes ZERO `/api/srv` network RPCs at boot (even after local root stat).
+    await pageCall(guest.page, { stat: { path: '/mnt/public' } });
+    expect(srvRequests).toEqual([]);
+
+    host = await device(browser, name, password);
+    contexts.push(host.context);
+    const cohost = await device(browser, cohostName, password);
+    contexts.push(cohost.context);
+    await pagePut(host.page, localDeck, '# Alpha\n\n---\n\n# Beta\n\n---\n\n# Gamma\n');
+    // 1. Host presents a local file via CLI `present -n <room> <file>`.
+    await runTerminal(host.page, `present -n ${room} ${localDeck}`);
+    await expect(presentSurface(host.page)).toBeVisible({ timeout: 20_000 });
+    const hFrame = presentFrame(host.page);
+    await expect(hFrame.locator('[data-slide-canvas] h1')).toHaveText('Alpha', { timeout: 15_000 });
+
+    // 2. Add persistent co-host via CLI (`present cohost <room> add <user>`).
+    const addRes = await execCmd(host.page, ['/usr/bin/present', 'cohost', room, 'add', cohostName]);
+    expect(addRes.status, addRes.stderr).toBe(0);
+
+    // 3. Both co-host and guest join the room.
+    await runTerminal(cohost.page, `present join ${room}`);
+    await runTerminal(guest.page, `present join ${room}`);
+    const cFrame = presentFrame(cohost.page);
+    const gFrame = presentFrame(guest.page);
+    await expect(cFrame.locator('[data-role-badge]')).toContainText('Co-presenting', { timeout: 15_000 });
+    await expect(gFrame.locator('[data-role-badge]')).toContainText(`Following ${name}`, { timeout: 15_000 });
+    await expect(gFrame.locator('[data-slide-canvas] h1')).toHaveText('Alpha');
+
+    // 4. Co-host turns slides -> both host and guest immediately advance.
+    await cFrame.locator('[data-next-slide]').click();
+    await expect(hFrame.locator('[data-slide-canvas] h1')).toHaveText('Beta', { timeout: 10_000 });
+    await expect(gFrame.locator('[data-slide-canvas] h1')).toHaveText('Beta', { timeout: 10_000 });
+
+    // 5. `/mnt/public` allows read on public room deck and strictly fails EROFS on write/unlink/mkdir/chmod.
+    const publicDeck = `/mnt/public/present/${room}/deck.slides.md`;
+    const publicRead = await execCmd(guest.page, ['/usr/bin/cat', publicDeck]);
+    expect(publicRead.status, publicRead.stderr).toBe(0);
+    expect(publicRead.stdout).toContain('# Beta');
+
+    expect(await pageErrno(guest.page, { open: { path: publicDeck, flags: 0o1 | 0o100, mode: 0o644 } })).toBe('EROFS');
+    expect(await pageErrno(guest.page, { open: { path: '/mnt/public/ro-probe.txt', flags: 0o1 | 0o100, mode: 0o644 } })).toBe('EROFS');
+    expect(await pageErrno(guest.page, { unlink: { path: publicDeck } })).toBe('EROFS');
+    expect(await pageErrno(guest.page, { mkdir: { path: '/mnt/public/ro-dir', mode: 0o755 } })).toBe('EROFS');
+    expect(await pageErrno(guest.page, { chmod: { path: publicDeck, mode: 0o644 } })).toBe('EROFS');
+
+    // 6. Host stops the public room from UI -> followers see "The presentation ended."
+    await hFrame.locator('[data-stop-room]').click();
+    await expect(gFrame.locator('[data-ended-banner]')).toBeVisible({ timeout: 10_000 });
+    await expect(gFrame.locator('[data-ended-text]')).toContainText('The presentation ended');
+
+    // 7. `authenticated` room mode (`/srv/present/<room>` gid 100 `users`) denies signed-out guest on `/mnt/public`
+    //    while allowing another signed-in Cloud user (not a co-host) to read and join.
+    const authHostRes = await execCmd(host.page, ['/usr/bin/present', '-n', authRoom, '--access', 'authenticated', localDeck]);
+    expect(authHostRes.status, authHostRes.stderr).toBe(0);
+    await expect(hFrame.locator('[data-room-badge]')).toContainText(`Room: ${authRoom} (authenticated)`, { timeout: 15_000 });
+
+    const authPublicDeck = `/mnt/public/present/${authRoom}/deck.slides.md`;
+    expect(await pageErrno(guest.page, { stat: { path: authPublicDeck } })).toBe('EACCES');
+    const guestDenied = await execCmd(guest.page, ['/usr/bin/cat', authPublicDeck]);
+    expect(guestDenied.status).not.toBe(0);
+
+    const authedAllowed = await execCmd(cohost.page, ['/usr/bin/cat', authPublicDeck]);
+    expect(authedAllowed.status, authedAllowed.stderr).toBe(0);
+    expect(authedAllowed.stdout).toContain('# Alpha');
+
+    const authedJoinRes = await execCmd(cohost.page, ['/usr/bin/present', 'join', authRoom]);
+    expect(authedJoinRes.status, authedJoinRes.stderr).toBe(0);
+    await expect(cFrame.locator('[data-room-badge]')).toContainText(`Room: ${authRoom} (authenticated)`, { timeout: 15_000 });
+    await expect(cFrame.locator('[data-role-badge]')).toContainText(`Following ${name}`, { timeout: 15_000 });
+    await expect(cFrame.locator('[data-slide-canvas] h1')).toHaveText('Alpha');
+  } finally {
+    if (host) {
+      await execCmd(host.page, ['/usr/bin/present', 'stop', room]).catch(() => {});
+      await execCmd(host.page, ['/usr/bin/present', 'stop', authRoom]).catch(() => {});
+    }
+    for (const ctx of contexts) await ctx.close();
+  }
+});
+
+test('Present UX: Light/Dark theme & hover contrast, Speaker Notes drawer, 2D vertical slides, nonexistent room error toast, and Back to Lobby', async ({ browser }) => {
+  test.setTimeout(120_000);
+  const host = await device(browser, name, password);
+  const guest = await device(browser);
+  const room = 'ux-' + Date.now().toString(36) + ++sequence;
+  const localDeck = `/home/user/${room}.slides.md`;
+  const deckMd = [
+    '# Slide One',
+    '',
+    'Note: Opening remarks for slide one.',
+    '',
+    '---',
+    '',
+    '# Slide Two Top',
+    '',
+    '--',
+    '',
+    '# Slide Two Below',
+    '',
+    'Note: Deep dive note below.',
+    '',
+  ].join('\n');
+  await pagePut(host.page, localDeck, deckMd);
+  try {
+    // 1. Joining a nonexistent room in Lobby surfaces an error toast that dismisses cleanly.
+    await guest.page.getByRole('button', { name: 'Applications' }).click();
+    await guest.page.getByRole('menuitem', { name: 'Present' }).click();
+    await expect(presentSurface(guest.page)).toBeVisible({ timeout: 20_000 });
+    const gFrame = presentFrame(guest.page);
+    await expect(gFrame.locator('[data-lobby]')).toBeVisible({ timeout: 15_000 });
+
+    await gFrame.locator('[data-join-form] input[name="room"]').fill(`missing-${room}`);
+    await gFrame.locator('[data-join-btn]').click();
+    await expect(gFrame.locator('[data-error-toast]')).toBeVisible({ timeout: 10_000 });
+    await expect(gFrame.locator('[data-error]')).toContainText(/not found|no such|denied/i);
+    await gFrame.locator('[data-dismiss-error]').click();
+    await expect(gFrame.locator('[data-error-toast]')).toBeHidden();
+
+    // 2. Host presents the 2D deck with speaker notes.
+    await runTerminal(host.page, `present -n ${room} ${localDeck}`);
+    await expect(presentSurface(host.page)).toBeVisible({ timeout: 20_000 });
+    const hFrame = presentFrame(host.page);
+    await expect(hFrame.locator('[data-room-badge]')).toContainText(`Room: ${room}`, { timeout: 15_000 });
+    await expect(hFrame.locator('[data-slide-canvas] h1')).toHaveText('Slide One');
+
+    // 3. Speaker Notes drawer toggles open & closed on slides with notes.
+    await expect(hFrame.locator('[data-toggle-notes]')).toBeVisible();
+    await expect(hFrame.locator('[data-notes-drawer]')).toBeHidden();
+    await hFrame.locator('[data-toggle-notes]').click();
+    await expect(hFrame.locator('[data-notes-drawer]')).toBeVisible();
+    await expect(hFrame.locator('[data-notes-body]')).toContainText('Opening remarks for slide one.');
+    await hFrame.locator('[data-toggle-notes]').click();
+    await expect(hFrame.locator('[data-notes-drawer]')).toBeHidden();
+
+    // 4. 2D vertical slide navigation (`[data-up-slide]` / `[data-down-slide]`).
+    await expect(hFrame.locator('[data-up-slide]')).toBeHidden();
+    await expect(hFrame.locator('[data-down-slide]')).toBeHidden();
+    await hFrame.locator('[data-next-slide]').click();
+    await expect(hFrame.locator('[data-slide-canvas] h1')).toHaveText('Slide Two Top');
+    await expect(hFrame.locator('[data-slide-counter]')).toHaveText('2.1 / 2');
+    await expect(hFrame.locator('[data-up-slide]')).toBeVisible();
+    await expect(hFrame.locator('[data-up-slide]')).toBeDisabled();
+    await expect(hFrame.locator('[data-down-slide]')).toBeVisible();
+    await expect(hFrame.locator('[data-down-slide]')).toBeEnabled();
+
+    await hFrame.locator('[data-down-slide]').click();
+    await expect(hFrame.locator('[data-slide-canvas] h1')).toHaveText('Slide Two Below');
+    await expect(hFrame.locator('[data-slide-counter]')).toHaveText('2.2 / 2');
+    await expect(hFrame.locator('[data-up-slide]')).toBeEnabled();
+    await expect(hFrame.locator('[data-down-slide]')).toBeDisabled();
+    await hFrame.locator('[data-toggle-notes]').click();
+    await expect(hFrame.locator('[data-notes-body]')).toContainText('Deep dive note below.');
+    await hFrame.locator('[data-toggle-notes]').click();
+
+    await hFrame.locator('[data-up-slide]').click();
+    await expect(hFrame.locator('[data-slide-canvas] h1')).toHaveText('Slide Two Top');
+    await expect(hFrame.locator('[data-slide-counter]')).toHaveText('2.1 / 2');
+
+    // 5. Guest refreshes Lobby, joins room, free-browses so `.btn-sync` is visible, and checks
+    //    Light/Dark theme propagation + hover contrast on `.btn-primary`, `.btn-sync`, `.btn-pending`, `.btn-danger`.
+    await gFrame.locator('[data-refresh-lobby]').click();
+    await expect(gFrame.locator(`[data-join-room="${room}"]`)).toBeVisible({ timeout: 10_000 });
+    await gFrame.locator(`[data-join-room="${room}"]`).click();
+    await expect(gFrame.locator('[data-role-badge]')).toContainText(`Following ${name}`, { timeout: 15_000 });
+    await expect(gFrame.locator('[data-slide-canvas] h1')).toHaveText('Slide Two Top');
+
+    await gFrame.locator('[data-prev-slide]').click();
+    await expect(gFrame.locator('[data-slide-canvas] h1')).toHaveText('Slide One');
+    await expect(gFrame.locator('[data-follow-host].btn-sync')).toBeVisible({ timeout: 10_000 });
+
+    // Light theme defaults & hover contrast.
+    await expect(hFrame.locator(':root')).toHaveAttribute('data-theme', 'light');
+    await expect(gFrame.locator(':root')).toHaveAttribute('data-theme', 'light');
+    await assertHoveredButtonContrast(hFrame.locator('[data-stop-room].btn-danger'));
+    await assertHoveredButtonContrast(gFrame.locator('[data-ask-speak].btn-primary'));
+    await assertHoveredButtonContrast(gFrame.locator('[data-follow-host].btn-sync'));
+    await gFrame.locator('[data-ask-speak]').click();
+    await expect(gFrame.locator('[data-ask-speak]')).toHaveClass(/btn-pending/, { timeout: 10_000 });
+    await assertHoveredButtonContrast(gFrame.locator('[data-ask-speak].btn-pending'));
+
+    // Switch to Dark theme via Quick Settings -> propagates to Present iframe; re-verify hover contrast.
+    await switchThemeViaQuickSettings(host.page, 'dark');
+    await switchThemeViaQuickSettings(guest.page, 'dark');
+    await expect(hFrame.locator(':root')).toHaveAttribute('data-theme', 'dark', { timeout: 10_000 });
+    await expect(gFrame.locator(':root')).toHaveAttribute('data-theme', 'dark', { timeout: 10_000 });
+    await assertHoveredButtonContrast(hFrame.locator('[data-stop-room].btn-danger'));
+    await assertHoveredButtonContrast(gFrame.locator('[data-ask-speak].btn-pending'));
+    await assertHoveredButtonContrast(gFrame.locator('[data-follow-host].btn-sync'));
+    await gFrame.locator('[data-ask-speak]').click();
+    await expect(gFrame.locator('[data-ask-speak]')).toHaveClass(/btn-primary/, { timeout: 10_000 });
+    await assertHoveredButtonContrast(gFrame.locator('[data-ask-speak].btn-primary'));
+
+    // Switch back to Light theme -> propagates back to Present iframe.
+    await switchThemeViaQuickSettings(host.page, 'light');
+    await expect(hFrame.locator(':root')).toHaveAttribute('data-theme', 'light', { timeout: 10_000 });
+
+    // 6. `← Lobby` (`[data-leave-room]`) leaves the active room cleanly & refreshes live room list.
+    await gFrame.locator('[data-leave-room]').click();
+    await expect(gFrame.locator('[data-lobby]')).toBeVisible({ timeout: 10_000 });
+    await expect(gFrame.locator('[data-stage]')).toBeHidden();
+    await expect(gFrame.locator(`[data-join-room="${room}"]`)).toBeVisible({ timeout: 10_000 });
+
+    // Re-join, stop room on Host, then verify `Back to Lobby` (`[data-ended-back]`) leaves & refreshes room list.
+    await gFrame.locator(`[data-join-room="${room}"]`).click();
+    await expect(gFrame.locator('[data-stage]')).toBeVisible({ timeout: 15_000 });
+    await hFrame.locator('[data-stop-room]').click();
+    await expect(gFrame.locator('[data-ended-banner]')).toBeVisible({ timeout: 10_000 });
+    await gFrame.locator('[data-ended-back]').click();
+    await expect(gFrame.locator('[data-lobby]')).toBeVisible({ timeout: 10_000 });
+    await expect(gFrame.locator('[data-stage]')).toBeHidden();
+    await expect(gFrame.locator(`[data-join-room="${room}"]`)).toHaveCount(0);
+  } finally {
+    await execCmd(host.page, ['/usr/bin/present', 'stop', room]).catch(() => {});
     await host.context.close();
     await guest.context.close();
   }

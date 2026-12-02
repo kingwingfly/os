@@ -149,7 +149,7 @@ fn what_is_made_takes_the_umask_the_setgid_group_and_a_default_acl() {
 }
 
 #[test]
-fn a_home_not_made_yet_is_its_accounts_to_make() {
+fn kernel_mkdir_reserves_uncreated_home_with_eacces() {
     let mut fs = fs();
     dir(&mut fs, "/guest", 0, 0o1777);
     let ann = User {

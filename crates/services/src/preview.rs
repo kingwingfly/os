@@ -1291,26 +1291,6 @@ fn date(value: &str) -> String {
     }
 }
 
-/// Default presentation name for a path (matching `web/dev.mjs` `defaultName`).
-pub fn default_present_name(path: &str) -> String {
-    let file = path.rsplit('/').next().unwrap_or(path);
-    let lower = file.to_lowercase();
-    let stem = if lower.ends_with(".slides.md") && file.len() > ".slides.md".len() {
-        &file[..file.len() - ".slides.md".len()]
-    } else if let Some((s, _)) = file.rsplit_once('.')
-        && !s.is_empty()
-    {
-        s
-    } else {
-        file
-    };
-    if stem.is_empty() {
-        file.to_owned()
-    } else {
-        stem.to_owned()
-    }
-}
-
 /// Strip `/mnt/cloud` prefix to canonical cloud-relative path.
 pub fn to_cloud_path(path: &str) -> String {
     if path == "/mnt/cloud" {

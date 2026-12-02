@@ -105,6 +105,16 @@ fn require_root(override_uid: Option<u32>, action: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn chmod_best_effort(path: &Path, mode: u32) {
+    if os_posix::chmod(path, mode).is_err() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        }
+    }
+}
+
 fn load_active_keys(paths: &CryptPaths) -> BTreeMap<String, ActiveKeyRecord> {
     fs::read_to_string(&paths.keys_runtime_path)
         .ok()
@@ -129,7 +139,7 @@ fn save_active_maps(
     let keys_json = serde_json::to_string_pretty(records).map_err(|e| e.to_string())?;
     fs::write(&paths.keys_runtime_path, keys_json)
         .map_err(|e| format!("cryptsetup: write {}: {e}", paths.keys_runtime_path.display()))?;
-    let _ = os_posix::chmod(&paths.keys_runtime_path, 0o600);
+    chmod_best_effort(&paths.keys_runtime_path, 0o600);
     Ok(())
 }
 
@@ -161,7 +171,7 @@ fn open_single_device(
     let mapper_path = paths.mapper_dir.join(name);
     fs::write(&mapper_path, &plaintext)
         .map_err(|e| format!("cryptsetup: write {}: {e}", mapper_path.display()))?;
-    let _ = os_posix::chmod(&mapper_path, if readonly { 0o400 } else { 0o600 });
+    chmod_best_effort(&mapper_path, if readonly { 0o400 } else { 0o600 });
 
     let status = CryptMappingStatus {
         name: name.to_string(),
@@ -303,7 +313,7 @@ fn run_with_paths(
                     1,
                 );
             }
-            let _ = os_posix::chmod(Path::new(device), 0o600);
+            chmod_best_effort(Path::new(device), 0o600);
             (
                 format!("Formatted OSLUKS1 container {device} (UUID={uuid})\n"),
                 Vec::new(),
@@ -595,6 +605,187 @@ mod tests {
         assert_eq!(
             fs::read(paths.mapper_dir.join("vault")).unwrap(),
             b"top-secret-payload"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cryptsetup_eperm_readonly_tamper_inactive_isluks_and_unlock_all_edge_cases() {
+        let base = std::env::temp_dir().join(format!("os-cryptsetup-edge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let paths = CryptPaths {
+            mapper_dir: base.join("mapper"),
+            status_path: base.join("run/status.json"),
+            keys_runtime_path: base.join("run/keys.json"),
+        };
+
+        let container = base.join("ro.luks");
+        let keyfile = base.join("ro.key");
+        let wrong_keyfile = base.join("wrong.key");
+        let plain_file = base.join("plain.txt");
+        fs::write(&keyfile, b"ro-key-material").unwrap();
+        fs::write(&wrong_keyfile, b"wrong-key-material").unwrap();
+        fs::write(&plain_file, b"not a luks container").unwrap();
+        fs::write(&container, b"initial-ro-plaintext").unwrap();
+
+        let dev_str = container.to_string_lossy().into_owned();
+        let key_str = keyfile.to_string_lossy().into_owned();
+        let wrong_key_str = wrong_keyfile.to_string_lossy().into_owned();
+        let plain_str = plain_file.to_string_lossy().into_owned();
+
+        // Non-root EPERM on every mutating verb.
+        for args in [
+            s(&["luksFormat", &dev_str, "--key-file", &key_str]),
+            s(&["open", &dev_str, "rovol", "--key-file", &key_str]),
+            s(&["close", "rovol"]),
+            s(&["unlock-all"]),
+        ] {
+            let (_, errs, code) = run_with_paths(&args, &paths, Some(1000));
+            assert_eq!(code, 1, "expected EPERM for {args:?}");
+            assert!(
+                errs[0].contains("Permission denied"),
+                "expected Permission denied for {args:?}, got {errs:?}"
+            );
+        }
+
+        // `isLuks` returns exit 1 on non-LUKS and missing files.
+        let (_, _, code) = run_with_paths(&s(&["isLuks", &plain_str]), &paths, Some(1000));
+        assert_eq!(code, 1);
+        let missing_str = base.join("missing.luks").to_string_lossy().into_owned();
+        let (_, _, code) = run_with_paths(&s(&["isLuks", &missing_str]), &paths, Some(1000));
+        assert_eq!(code, 1);
+
+        // `status` (text and `--json`) and `close` on inactive mapper return exit 4.
+        let (st_txt, _, code) = run_with_paths(&s(&["status", "ghost"]), &paths, Some(1000));
+        assert_eq!(code, 4);
+        assert!(st_txt.contains("is inactive"));
+        let (st_json, _, code) =
+            run_with_paths(&s(&["status", "ghost", "--json"]), &paths, Some(1000));
+        assert_eq!(code, 4);
+        let parsed: serde_json::Value = serde_json::from_str(&st_json).unwrap();
+        assert_eq!(parsed["active"], false);
+        let (_, errs, code) = run_with_paths(&s(&["close", "ghost"]), &paths, Some(0));
+        assert_eq!(code, 4);
+        assert!(errs[0].contains("not active"));
+
+        // Format container cleanly.
+        let (_, errs, code) = run_with_paths(
+            &s(&[
+                "luksFormat",
+                &dev_str,
+                "--key-file",
+                &key_str,
+                "--iterations",
+                "10",
+            ]),
+            &paths,
+            Some(0),
+        );
+        assert_eq!(code, 0, "errs={errs:?}");
+        let original_container_bytes = fs::read(&container).unwrap();
+
+        // Invalid mapper name is rejected on `open`.
+        for bad_name in ["../escape", "sub/vol", ".hidden", ""] {
+            let (_, errs, code) = run_with_paths(
+                &s(&["open", &dev_str, bad_name, "--key-file", &key_str]),
+                &paths,
+                Some(0),
+            );
+            assert_eq!(code, 1, "bad_name={bad_name}");
+            assert!(errs[0].contains("invalid mapper name"), "errs={errs:?}");
+        }
+
+        // `open --readonly` sets mode 0400, reports readonly status, and does NOT reseal on `close`.
+        let (_, errs, code) = run_with_paths(
+            &s(&["open", &dev_str, "rovol", "--key-file", &key_str, "--readonly"]),
+            &paths,
+            Some(0),
+        );
+        assert_eq!(code, 0, "errs={errs:?}");
+        let mapper_file = paths.mapper_dir.join("rovol");
+        assert_eq!(fs::read(&mapper_file).unwrap(), b"initial-ro-plaintext");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&mapper_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o400);
+        }
+        let (st_out, _, code) = run_with_paths(&s(&["status", "rovol"]), &paths, Some(1000));
+        assert_eq!(code, 0);
+        assert!(st_out.contains("readonly"));
+
+        // Even if the volatile mapper file were altered, closing a `--readonly` mapping MUST NOT
+        // overwrite/reseal the backing container.
+        chmod_best_effort(&mapper_file, 0o600);
+        fs::write(&mapper_file, b"attempted-mutation").unwrap();
+        let (_, errs, code) = run_with_paths(&s(&["close", "rovol"]), &paths, Some(0));
+        assert_eq!(code, 0, "errs={errs:?}");
+        assert_eq!(fs::read(&container).unwrap(), original_container_bytes);
+
+        // Tamper detection: flipping a ciphertext byte causes `open` to fail with exit 1.
+        let tampered = base.join("tampered.luks");
+        let mut tampered_bytes = original_container_bytes.clone();
+        let last = tampered_bytes.len() - 1;
+        tampered_bytes[last] ^= 0xFF;
+        fs::write(&tampered, &tampered_bytes).unwrap();
+        let tampered_str = tampered.to_string_lossy().into_owned();
+        let (_, errs, code) = run_with_paths(
+            &s(&["open", &tampered_str, "tvol", "--key-file", &key_str]),
+            &paths,
+            Some(0),
+        );
+        assert_eq!(code, 1);
+        assert!(!errs.is_empty());
+
+        // `unlock-all`:
+        // (a) skips `noauto`, fails on missing keyfile / `none` / wrong key without `nofail`.
+        let strict_ct = base.join("crypttab.strict");
+        fs::write(
+            &strict_ct,
+            format!(
+                "\
+skip_noauto {dev_str} {key_str} luks,noauto
+fail_none {dev_str} none luks
+fail_wrong {dev_str} {wrong_key_str} luks
+fail_missing_key {dev_str} /nonexistent/keyfile luks
+"
+            ),
+        )
+        .unwrap();
+        let strict_str = strict_ct.to_string_lossy().into_owned();
+        let (_, errs, code) =
+            run_with_paths(&s(&["unlock-all", "--crypttab", &strict_str]), &paths, Some(0));
+        assert_eq!(code, 1);
+        assert_eq!(errs.len(), 3, "errs={errs:?}");
+        assert!(!paths.mapper_dir.join("skip_noauto").exists());
+
+        // (b) succeeds when failing entries carry `nofail`, while unlocking valid entries.
+        let nofail_ct = base.join("crypttab.nofail");
+        fs::write(
+            &nofail_ct,
+            format!(
+                "\
+skip_noauto {dev_str} {key_str} luks,noauto
+tolerate_none {dev_str} none luks,nofail
+tolerate_wrong {dev_str} {wrong_key_str} luks,nofail
+tolerate_missing {dev_str} /nonexistent/keyfile luks,nofail
+okvol {dev_str} {key_str} luks,readonly
+"
+            ),
+        )
+        .unwrap();
+        let nofail_str = nofail_ct.to_string_lossy().into_owned();
+        let (out, errs, code) =
+            run_with_paths(&s(&["unlock-all", "--crypttab", &nofail_str]), &paths, Some(0));
+        assert_eq!(code, 0, "errs={errs:?}");
+        assert!(errs.is_empty());
+        assert!(out.contains("okvol"));
+        assert!(!paths.mapper_dir.join("skip_noauto").exists());
+        assert_eq!(
+            fs::read(paths.mapper_dir.join("okvol")).unwrap(),
+            b"initial-ro-plaintext"
         );
 
         let _ = fs::remove_dir_all(&base);

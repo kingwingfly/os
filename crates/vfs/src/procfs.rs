@@ -2009,4 +2009,108 @@ mod tests {
         let root_status = read_str(&vfs, 1, "/proc/3/status").unwrap();
         assert!(root_status.contains("State:\tT (stopped)\n"));
     }
+
+    #[test]
+    fn proc_cmdline_renders_static_and_dynamic_hooks_with_0444_mode() {
+        let root_fs = Rc::new(MemFs::new(
+            FsId("mem:root-cmdline".into()),
+            1,
+            0,
+            0,
+            0o755,
+            Box::new(|| (1_700_000_000, 0)),
+        ));
+        let root_backing = Rc::new(MountBacking::new(root_fs, FsType::TmpFs));
+        let vfs = now_or_never(Vfs::boot(
+            "inst-proc-cmdline",
+            root_backing,
+            "tmpfs",
+            Rc::new(DefaultFilesystemFactory::default()),
+        ))
+        .unwrap()
+        .unwrap();
+        now_or_never(vfs.mkdirat(1, StartAnchor::Root, "/proc", 0o555))
+            .unwrap()
+            .unwrap();
+        let proc_fs = Rc::new(ProcFs::local(
+            FsId("proc:cmdline".into()),
+            Timespec { sec: 100, nsec: 0 },
+        ));
+        proc_fs.bind_bridge(vfs.proc_bridge());
+        let sys_ns = vfs.system_namespace();
+        now_or_never(vfs.mount_on_namespace(
+            &sys_ns,
+            &Cred::root(),
+            Rc::new(MountBacking::new(proc_fs, FsType::Proc)),
+            None,
+            "proc",
+            "/proc",
+            MountFlags::default(),
+            0,
+            None,
+        ))
+        .unwrap()
+        .unwrap();
+
+        let ann_cred = Cred {
+            identity: Identity {
+                id: 1000,
+                group: 1000,
+                groups: BTreeSet::from([1000]),
+            },
+            umask: 0o022,
+            token: None,
+        };
+        vfs.spawn_process(2, 1, ann_cred, None, None, None).unwrap();
+
+        // Present in `/proc` directory listing and readable with mode 0444.
+        let entries: Vec<String> = now_or_never(vfs.readdir(2, StartAnchor::Root, "/proc"))
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert!(entries.contains(&"cmdline".to_string()));
+
+        let meta = now_or_never(vfs.statat(2, StartAnchor::Root, "/proc/cmdline", true))
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.kind(), abi::S_IFREG);
+        assert_eq!(meta.mode & 0o7777, 0o444);
+        assert_eq!(meta.uid, 0);
+        assert_eq!(meta.gid, 0);
+
+        // Unset cmdline still yields a single trailing newline.
+        assert_eq!(read_str(&vfs, 2, "/proc/cmdline").unwrap(), "\n");
+
+        // Static `set_cmdline` appends `\n` if missing and avoids doubling if already present.
+        vfs.set_cmdline("BOOT_IMAGE=/boot/vmlinuz-os-wasm root=cowfs:UUID=abc rw");
+        assert_eq!(
+            read_str(&vfs, 2, "/proc/cmdline").unwrap(),
+            "BOOT_IMAGE=/boot/vmlinuz-os-wasm root=cowfs:UUID=abc rw\n"
+        );
+        vfs.set_cmdline("BOOT_IMAGE=/boot/vmlinuz-os-wasm quiet\n");
+        assert_eq!(
+            read_str(&vfs, 2, "/proc/cmdline").unwrap(),
+            "BOOT_IMAGE=/boot/vmlinuz-os-wasm quiet\n"
+        );
+
+        // Non-root cannot open `/proc/cmdline` for writing.
+        assert_eq!(
+            now_or_never(vfs.openat(2, StartAnchor::Root, "/proc/cmdline", abi::O_WRONLY, 0))
+                .unwrap(),
+            Err(Errno::EACCES)
+        );
+
+        // Dynamic `set_cmdline_hook` reflects live updates across subsequent reads.
+        let live = Rc::new(RefCell::new(String::from("boot=stage1")));
+        let live_ref = Rc::clone(&live);
+        vfs.set_cmdline_hook(Rc::new(move || live_ref.borrow().clone()));
+        assert_eq!(read_str(&vfs, 2, "/proc/cmdline").unwrap(), "boot=stage1\n");
+        *live.borrow_mut() = "boot=stage2 quiet".to_string();
+        assert_eq!(
+            read_str(&vfs, 2, "/proc/cmdline").unwrap(),
+            "boot=stage2 quiet\n"
+        );
+    }
 }

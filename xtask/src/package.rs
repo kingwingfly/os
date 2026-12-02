@@ -954,6 +954,76 @@ mod tests {
         let root_dir = find("/root");
         assert_eq!((root_dir.uid, root_dir.gid, root_dir.mode), (0, 0, 0o700));
 
+        // Verify newly seeded Linux boot, fstab, crypttab, and mountpoint entries & exact modes.
+        let read_blob = |entry: &os_image::Entry| -> String {
+            match &entry.node {
+                os_image::Node::File { sha256, .. } => {
+                    fs::read_to_string(out.join("blobs").join(sha256)).unwrap()
+                }
+                other => panic!("expected file node for {}, got {other:?}", entry.path),
+            }
+        };
+
+        for (dir_path, expected_mode) in [
+            ("/boot", 0o755u16),
+            ("/boot/loader", 0o755),
+            ("/boot/loader/entries", 0o755),
+            ("/etc/cryptsetup-keys.d", 0o700),
+            ("/mnt/public", 0o755),
+            ("/mnt/sysroots", 0o755),
+        ] {
+            let entry = find(dir_path);
+            assert_eq!(
+                (entry.uid, entry.gid, entry.mode),
+                (0, 0, expected_mode),
+                "mode mismatch on {dir_path}"
+            );
+            assert!(
+                matches!(entry.node, os_image::Node::Directory),
+                "expected Directory for {dir_path}"
+            );
+        }
+
+        let loader_conf = find("/boot/loader/loader.conf");
+        assert_eq!((loader_conf.uid, loader_conf.gid, loader_conf.mode), (0, 0, 0o644));
+        let parsed_loader = abi::boot::parse_loader_conf(&read_blob(loader_conf));
+        assert_eq!(
+            parsed_loader.default.as_deref(),
+            Some(abi::boot::BOOT_DEFAULT_ENTRY_ID)
+        );
+
+        let local_entry = find("/boot/loader/entries/os-local.conf");
+        assert_eq!((local_entry.uid, local_entry.gid, local_entry.mode), (0, 0, 0o644));
+        let parsed_bls =
+            abi::boot::parse_bls_entry("os-local.conf", &read_blob(local_entry)).unwrap();
+        assert_eq!(parsed_bls.kernel_path(), abi::boot::BOOT_DEFAULT_KERNEL_PATH);
+        assert!(parsed_bls.cmdline().contains("root=cowfs:UUID=auto"));
+
+        let kernel_entry = find("/boot/vmlinuz-os-wasm");
+        assert_eq!((kernel_entry.uid, kernel_entry.gid, kernel_entry.mode), (0, 0, 0o644));
+        let parsed_kernel =
+            abi::boot::parse_kernel_descriptor(read_blob(kernel_entry).as_bytes()).unwrap();
+        assert_eq!(parsed_kernel.abi_version, abi::boot::KERNEL_ABI_VERSION);
+
+        let initrd_entry = find("/boot/initramfs-os.img");
+        assert_eq!((initrd_entry.uid, initrd_entry.gid, initrd_entry.mode), (0, 0, 0o644));
+        let initrd_json: serde_json::Value =
+            serde_json::from_str(&read_blob(initrd_entry)).unwrap();
+        assert!(initrd_json.is_object());
+
+        let fstab_entry = find("/etc/fstab");
+        assert_eq!((fstab_entry.uid, fstab_entry.gid, fstab_entry.mode), (0, 0, 0o644));
+        let fstab_rows = abi::boot::parse_fstab(&read_blob(fstab_entry));
+        assert!(fstab_rows.iter().any(|r| r.file == "/"));
+        assert!(fstab_rows.iter().any(|r| r.file == "/mnt/public"));
+
+        let crypttab_entry = find("/etc/crypttab");
+        assert_eq!(
+            (crypttab_entry.uid, crypttab_entry.gid, crypttab_entry.mode),
+            (0, 0, 0o600)
+        );
+        assert!(!read_blob(crypttab_entry).is_empty());
+
         let _ = fs::remove_dir_all(&dir);
     }
 

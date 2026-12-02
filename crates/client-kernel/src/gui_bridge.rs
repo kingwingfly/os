@@ -112,7 +112,6 @@ pub(crate) fn validate_cloud_control_request(req_json: &str) -> Result<Value, Er
             | "cloud.mount"
             | "devattach@archive.service"
             | "devattach@media.service"
-            | "devattach@present.service"
             | "devattach@snd.service"
     );
     if !allowed {
@@ -1279,6 +1278,14 @@ mod tests {
         assert!(validate_cloud_control_request(r#"{"op":"stop","unit":"cloud.mount"}"#).is_ok());
         assert!(validate_cloud_control_request(r#"{"op":"start","unit":"devattach@archive.service"}"#).is_ok());
         assert!(validate_cloud_control_request(r#"{"op":"status","unit":"devattach@snd.service"}"#).is_ok());
+        assert_eq!(
+            validate_cloud_control_request(r#"{"op":"start","unit":"devattach@present.service"}"#),
+            Err(Errno::EPERM)
+        );
+        assert_eq!(
+            validate_cloud_control_request(r#"{"op":"status","unit":"devattach@present.service"}"#),
+            Err(Errno::EPERM)
+        );
         assert_eq!(
             validate_cloud_control_request(r#"{"op":"start","unit":"kubelet.service"}"#),
             Err(Errno::EPERM)

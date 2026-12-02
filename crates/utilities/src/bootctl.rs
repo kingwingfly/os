@@ -659,4 +659,133 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn bootctl_status_timeout_oneshot_clear_glob_validation_force_remove_and_update() {
+        let dir = std::env::temp_dir().join(format!("os-bootctl-edge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Install base tree as root.
+        let (_, errs, code) = run_with_context(&s(&["install"]), &dir, Some(0));
+        assert_eq!(code, 0, "errs={errs:?}");
+
+        // Non-root EPERM on EVERY mutating subcommand.
+        for args in [
+            s(&["set-default", "os-local.conf"]),
+            s(&["set-oneshot", "os-local.conf"]),
+            s(&["set-timeout", "5"]),
+            s(&["add", "os-x", "--linux", "/boot/vmlinuz-os-wasm"]),
+            s(&["remove", "os-local.conf", "--force"]),
+            s(&["install"]),
+            s(&["update"]),
+        ] {
+            let (_, errs, code) = run_with_context(&args, &dir, Some(1000));
+            assert_eq!(code, 1, "expected EPERM for {args:?}");
+            assert!(
+                errs[0].contains("Permission denied"),
+                "expected Permission denied for {args:?}, got {errs:?}"
+            );
+        }
+
+        // `status` text & `--json`, plus `--esp-path` flag form.
+        let esp_str = dir.to_string_lossy().into_owned();
+        let (txt, errs, code) = run_with_context(
+            &s(&["status", "--esp-path", &esp_str]),
+            Path::new("/nonexistent"),
+            Some(1000),
+        );
+        assert_eq!(code, 0, "errs={errs:?}");
+        assert!(txt.contains("systemd-boot"));
+        assert!(txt.contains("Entries: 1"));
+
+        let (js, errs, code) = run_with_context(
+            &s(&["status", "--json", &format!("--esp-path={esp_str}")]),
+            Path::new("/nonexistent"),
+            Some(1000),
+        );
+        assert_eq!(code, 0, "errs={errs:?}");
+        let st: serde_json::Value = serde_json::from_str(&js).unwrap();
+        assert_eq!(st["entries_count"], 1);
+        assert_eq!(st["default_entry"], "os-local.conf");
+
+        // `set-timeout menu-force`, `menu-hidden`, and invalid value.
+        let (_, errs, code) = run_with_context(&s(&["set-timeout", "menu-force"]), &dir, Some(0));
+        assert_eq!(code, 0, "errs={errs:?}");
+        let (txt, _, code) = run_with_context(&s(&["status"]), &dir, Some(1000));
+        assert_eq!(code, 0);
+        assert!(txt.contains("Timeout: menu-force"));
+
+        let (_, errs, code) = run_with_context(&s(&["set-timeout", "menu-hidden"]), &dir, Some(0));
+        assert_eq!(code, 0, "errs={errs:?}");
+        let (txt, _, code) = run_with_context(&s(&["status"]), &dir, Some(1000));
+        assert_eq!(code, 0);
+        assert!(txt.contains("Timeout: menu-hidden"));
+
+        let (_, errs, code) = run_with_context(&s(&["set-timeout", "not-a-number"]), &dir, Some(0));
+        assert_eq!(code, 2);
+        assert!(errs[0].contains("invalid timeout"));
+
+        // `set-default` missing entry fails; glob pattern matches existing entry.
+        let (_, errs, code) = run_with_context(&s(&["set-default", "no-such.conf"]), &dir, Some(0));
+        assert_eq!(code, 1);
+        assert!(errs[0].contains("not found"));
+
+        let (_, errs, code) = run_with_context(&s(&["set-default", "os-*.conf"]), &dir, Some(0));
+        assert_eq!(code, 0, "errs={errs:?}");
+
+        // `set-oneshot` set then clear via `""` (empty arg) and omitted arg.
+        let (_, errs, code) =
+            run_with_context(&s(&["set-oneshot", "os-local.conf"]), &dir, Some(0));
+        assert_eq!(code, 0, "errs={errs:?}");
+        assert!(dir.join("loader/oneshot").exists());
+        let (_, errs, code) = run_with_context(&s(&["set-oneshot", ""]), &dir, Some(0));
+        assert_eq!(code, 0, "errs={errs:?}");
+        assert!(!dir.join("loader/oneshot").exists());
+
+        // `add` rejects traversal IDs, hidden IDs, missing `--linux`, and unknown flags.
+        for bad_id in ["../evil", "sub/entry", ".hidden"] {
+            let (_, errs, code) = run_with_context(
+                &s(&["add", bad_id, "--linux", "/boot/vmlinuz-os-wasm"]),
+                &dir,
+                Some(0),
+            );
+            assert_eq!(code, 2, "bad_id={bad_id}");
+            assert!(errs[0].contains("invalid entry id"), "errs={errs:?}");
+        }
+        let (_, errs, code) =
+            run_with_context(&s(&["add", "os-nolinux", "--title", "No Linux"]), &dir, Some(0));
+        assert_eq!(code, 2);
+        assert!(errs[0].contains("--linux"));
+
+        // `update` preserves existing `loader.conf` and `os-local.conf`.
+        let custom_loader = "default os-*.conf\ntimeout menu-hidden\n# preserve-me\n";
+        fs::write(dir.join("loader/loader.conf"), custom_loader).unwrap();
+        let custom_entry = "title Preserved Entry\nlinux /boot/vmlinuz-os-wasm\n";
+        fs::write(dir.join("loader/entries/os-local.conf"), custom_entry).unwrap();
+        let (_, errs, code) = run_with_context(&s(&["update"]), &dir, Some(0));
+        assert_eq!(code, 0, "errs={errs:?}");
+        assert_eq!(fs::read_to_string(dir.join("loader/loader.conf")).unwrap(), custom_loader);
+        assert_eq!(
+            fs::read_to_string(dir.join("loader/entries/os-local.conf")).unwrap(),
+            custom_entry
+        );
+
+        // `remove --force` removes even the sole remaining entry.
+        let (_, errs, code) =
+            run_with_context(&s(&["remove", "os-local", "--force"]), &dir, Some(0));
+        assert_eq!(code, 0, "errs={errs:?}");
+        let (list_out, _, code) = run_with_context(&s(&["list"]), &dir, Some(1000));
+        assert_eq!(code, 0);
+        assert_eq!(list_out, "No boot loader entries found.\n");
+
+        // Unknown subcommand exits 2; `--help` exits 0.
+        let (_, _, code) = run_with_context(&s(&["bogus-cmd"]), &dir, Some(0));
+        assert_eq!(code, 2);
+        let (help, _, code) = run_with_context(&s(&["--help"]), &dir, Some(1000));
+        assert_eq!(code, 0);
+        assert!(help.contains("Usage:"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

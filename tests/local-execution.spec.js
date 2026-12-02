@@ -161,7 +161,7 @@ test('local code requires explicit matching authority admission before any guest
   };
   const kernel = await hookPageKernel(page);
   await page.route('**/__test_tamper_execs__', tamperRoute);
-  await page.route('**/client-kernel.js', kernelRoute);
+  await page.route(/\/client-kernel\.js(?:\?|$)/, kernelRoute);
   try {
     await ready(page); await kernel.ready(); await storage(page); await write(page, 'probe', hello('MUST_NOT_RUN'));
     const sessionId = (await page.evaluate(() => window.os.loginSession()))?.session?.id ?? '';
@@ -187,7 +187,7 @@ test('local code requires explicit matching authority admission before any guest
       expect(procStat.err.errno).toBe('ENOENT');
     }
   } finally {
-    await page.unroute('**/client-kernel.js', kernelRoute);
+    await page.unroute(/\/client-kernel\.js(?:\?|$)/, kernelRoute);
     await page.unroute('**/__test_tamper_execs__', tamperRoute);
   }
 });

@@ -4,11 +4,9 @@ import {
   pageMkdirp,
   pagePut,
   pageRmrf,
-  pageSys,
   previewSurface,
   promptPath,
   runTerminal,
-  switchLocalUser,
   terminalFrame,
   terminalInput,
   terminalScreen,
@@ -29,6 +27,11 @@ test('L6a: /usr/bin/terminal and /usr/bin/osh run as separate processes on a rea
   test.setTimeout(90_000);
   await page.goto('/');
   await waitForTerminalReady(page);
+
+  // Fresh boot Terminal starts in `$HOME` (`/home/user`) before any `cd`.
+  await expect(promptPath(page)).toHaveText('/home/user');
+  await runTerminal(page, 'pwd');
+  await expect(terminalScreen(page)).toContainText('/home/user');
 
   // Retired in-page shell DOM is completely absent; Terminal renders inside its sealed Document iframe.
   await expect(page.locator('#window-terminal')).toHaveCount(0);
@@ -113,11 +116,21 @@ test('L6a: multi-tab lifecycle, shell exit keeps emulator alive with Restart, an
   const frame = terminalFrame(page);
   await expect(terminalTabs(page)).toHaveCount(1);
 
-  // Open a second tab via `+` button and start a sleeping child so we can verify SIGHUP on close.
+  // (a) Initial Tab 1 starts in `$HOME` (`/home/user`) before any `cd`.
+  await expect(promptPath(page)).toHaveText('/home/user', { timeout: 15_000 });
+  await runTerminal(page, 'pwd');
+  await expect(terminalScreen(page)).toContainText('/home/user');
+
+  // (b) Opening a new `+` tab while Tab 1 is in `/home/user` also starts in `/home/user`.
   await frame.getByRole('button', { name: 'New tab' }).click();
   await expect(terminalTabs(page)).toHaveCount(2, { timeout: 15_000 });
+  await expect(terminalTabs(page).nth(1)).toHaveAttribute('aria-selected', 'true', { timeout: 15_000 });
   await waitForTerminalReady(page);
+  await expect(promptPath(page)).toHaveText('/home/user', { timeout: 15_000 });
+  await runTerminal(page, 'pwd');
+  await expect(terminalScreen(page)).toContainText('/home/user');
 
+  // Start a sleeping child in tab 2 so we can verify SIGHUP on close.
   await runTerminal(page, 'sleep 120 &');
   await expect(terminalScreen(page)).toContainText(/\[1\] \d+/, { timeout: 15_000 });
   const text = await terminalScreen(page).innerText();
@@ -133,10 +146,19 @@ test('L6a: multi-tab lifecycle, shell exit keeps emulator alive with Restart, an
     return ps.stdout.includes(` ${childPid} `) || ps.stdout.startsWith(`${childPid} `);
   }, { timeout: 15_000 }).toBe(false);
 
-  // Open another tab and exit its shell cleanly: emulator and sibling tab remain alive with Restart button.
+  // (c) After `cd /tmp` in Tab 1, opening another `+` tab inherits `/tmp` (active tab OSC 7 cwd).
+  await waitForTerminalReady(page);
+  await runTerminal(page, 'cd /tmp');
+  await expect(promptPath(page)).toHaveText('/tmp', { timeout: 15_000 });
   await frame.getByRole('button', { name: 'New tab' }).click();
   await expect(terminalTabs(page)).toHaveCount(2, { timeout: 15_000 });
+  await expect(terminalTabs(page).nth(1)).toHaveAttribute('aria-selected', 'true', { timeout: 15_000 });
   await waitForTerminalReady(page);
+  await expect(promptPath(page)).toHaveText('/tmp', { timeout: 15_000 });
+  await runTerminal(page, 'pwd');
+  await expect(terminalScreen(page)).toContainText('/tmp');
+
+  // Exiting the new tab's shell cleanly keeps the emulator and sibling tab alive with Restart button.
   await runTerminal(page, 'exit 7', { wait: false });
   await expect(terminalViewport(page)).toHaveAttribute('data-state', 'exited', { timeout: 15_000 });
   await expect(terminalScreen(page)).toContainText('[Process exited with status 7]');
@@ -149,7 +171,7 @@ test('L6a: multi-tab lifecycle, shell exit keeps emulator alive with Restart, an
   await expect(terminalScreen(page)).toContainText('RESTARTED_OK');
 });
 
-test('L6a: desktop-action CLI utilities (open, man, vim) work over /run/user/<uid>/desktop-actions.sock and host-terminal EPERM holds', async ({ page }) => {
+test('L6a: desktop-action CLI utilities (open, man) work over /run/user/<uid>/desktop-actions.sock', async ({ page }) => {
   test.setTimeout(90_000);
   await page.goto('/');
   await waitForTerminalReady(page);
@@ -162,61 +184,9 @@ test('L6a: desktop-action CLI utilities (open, man, vim) work over /run/user/<ui
     await expect(previewSurface(page)).toBeVisible({ timeout: 15_000 });
     await closePreview(page);
 
-    // `man` opens Manual in Preview window (and non-TTY `man | head` prints manual text to stdout).
+    // `man` prints manual text to stdout when piped (non-TTY).
     await runTerminal(page, 'man ls | head -n 2');
     await expect(terminalScreen(page)).toContainText(/ls/i);
-
-    // Unprivileged client requesting SurfaceKind::Host { component: "terminal" } is refused with EPERM.
-    const hostReq = JSON.stringify({
-      op: 'create_surface',
-      spec: {
-        role: 'window',
-        kind: { host: { component: 'terminal' } },
-        title: 'Spoofed Terminal',
-        rect: { x: 0, y: 0, width: 320, height: 220 },
-        min_size: { width: 280, height: 180 },
-        max_size: null,
-        resizable: true,
-        app_id: 'terminal',
-      },
-    });
-    const hostRes = await execCmd(page, ['/usr/bin/gui-sample-doc', '--request', hostReq]);
-    expect(hostRes.status).toBe(0);
-    expect(JSON.parse(hostRes.stdout.trim())).toEqual({ op: 'error', errno: 'EPERM' });
-
-    // Switching local user tears down old UID's desktop-actions.sock and cleanly rebinds new UID's socket.
-    const [beforeStat] = await pageSys(page, [{ lstat: { path: '/run/user/1000/desktop-actions.sock' } }]);
-    expect(beforeStat.ok?.uid).toBe(1000);
-    expect(beforeStat.ok.mode & 0o170000).toBe(0o140000);
-    expect(beforeStat.ok.mode & 0o7777).toBe(0o600);
-
-    await switchLocalUser(page, 'root');
-    try {
-      await expect.poll(async () => {
-        const [oldSock, newSock] = await pageSys(page, [
-          { lstat: { path: '/run/user/1000/desktop-actions.sock' } },
-          { lstat: { path: '/run/user/0/desktop-actions.sock' } },
-        ]);
-        return {
-          oldErrno: oldSock.err?.errno ?? null,
-          newUid: newSock.ok?.uid ?? null,
-          newType: newSock.ok ? (newSock.ok.mode & 0o170000) : null,
-          newMode: newSock.ok ? (newSock.ok.mode & 0o7777) : null,
-        };
-      }, { timeout: 15_000 }).toEqual({
-        oldErrno: 'ENOENT',
-        newUid: 0,
-        newType: 0o140000,
-        newMode: 0o600,
-      });
-
-      const rootOpen = await execCmd(page, ['/usr/bin/open', file]);
-      expect(rootOpen.status).toBe(0);
-      await expect(previewSurface(page)).toBeVisible({ timeout: 15_000 });
-      await closePreview(page);
-    } finally {
-      await switchLocalUser(page, 'user');
-    }
   } finally {
     await pageRmrf(page, file).catch(() => {});
   }

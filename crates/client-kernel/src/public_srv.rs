@@ -729,3 +729,434 @@ impl Filesystem for PublicSrvFs {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    fn block_on<F: Future>(fut: F) -> F::Output {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut fut = std::pin::pin!(fut);
+        loop {
+            if let Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
+                return v;
+            }
+        }
+    }
+
+    #[test]
+    fn encode_uri_component_and_http_status_mapping() {
+        assert_eq!(
+            encode_uri_component("/srv/present/Deck 1 (v2)?a=b&c=100%#frag"),
+            "/srv/present/Deck%201%20%28v2%29%3Fa%3Db%26c%3D100%25%23frag"
+        );
+        assert_eq!(
+            encode_uri_component("/srv/a-z_0.9~A/日本語"),
+            "/srv/a-z_0.9~A/%E6%97%A5%E6%9C%AC%E8%AA%9E"
+        );
+
+        assert_eq!(map_http_status(401), Errno::EACCES);
+        assert_eq!(map_http_status(403), Errno::EACCES);
+        assert_eq!(map_http_status(404), Errno::ENOENT);
+        assert_eq!(map_http_status(400), Errno::EINVAL);
+        assert_eq!(map_http_status(409), Errno::EEXIST);
+        assert_eq!(map_http_status(412), Errno::ESTALE);
+        assert_eq!(map_http_status(413), Errno::EFBIG);
+        assert_eq!(map_http_status(500), Errno::EIO);
+        assert_eq!(map_http_status(503), Errno::EIO);
+    }
+
+    #[test]
+    fn srv_stat_to_metadata_strips_write_bits_and_preserves_fields() {
+        let dir_meta = srv_stat_to_metadata(&SrvStatResp {
+            ino: 42,
+            file_type: "dir".into(),
+            mode: 0o777,
+            uid: 1000,
+            gid: 100,
+            size: 0,
+            mtime_sec: 1_700_000_001,
+            mtime_nsec: 123,
+        });
+        assert_eq!(dir_meta.file_type, FileType::Dir);
+        assert_eq!(dir_meta.mode, 0o555);
+        assert_eq!(dir_meta.nlink, 2);
+        assert_eq!(dir_meta.uid, 1000);
+        assert_eq!(dir_meta.gid, 100);
+        assert_eq!(dir_meta.mtime.sec, 1_700_000_001);
+        assert_eq!(dir_meta.mtime.nsec, 123);
+
+        let file_meta = srv_stat_to_metadata(&SrvStatResp {
+            ino: 99,
+            file_type: "file".into(),
+            mode: 0o664,
+            uid: 0,
+            gid: 0,
+            size: 2048,
+            mtime_sec: 55,
+            mtime_nsec: 0,
+        });
+        assert_eq!(file_meta.file_type, FileType::File);
+        assert_eq!(file_meta.mode, 0o444);
+        assert_eq!(file_meta.nlink, 1);
+        assert_eq!(file_meta.size, 2048);
+
+        let exec_meta = srv_stat_to_metadata(&SrvStatResp {
+            ino: 100,
+            file_type: "file".into(),
+            mode: 0o750,
+            uid: 1000,
+            gid: 1000,
+            size: 16,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+        });
+        assert_eq!(exec_meta.mode, 0o550);
+    }
+
+    #[test]
+    fn zero_network_root_metadata_statfs_handles_and_remember_collision_avoidance() {
+        block_on(async {
+            let fs = PublicSrvFs::new();
+            let cred = Cred::root();
+            let root = fs.root();
+            assert_eq!(fs.id(), &FsId("cloud:public-srv".into()));
+
+            // Root metadata and statfs succeed locally with zero network calls.
+            let meta = fs.metadata(&cred, &root).await.expect("root metadata");
+            assert_eq!(meta.file_type, FileType::Dir);
+            assert_eq!(meta.mode, 0o555);
+            assert_eq!(meta.nlink, 2);
+
+            let sf = fs.statfs(&cred).await.expect("statfs");
+            assert_eq!(sf.block_size, 4096);
+            assert_eq!(sf.name_max, NAME_MAX as u64);
+
+            assert!(fs.parent(&cred, &root).await.unwrap().is_none());
+            assert_eq!(fs.read_link(&cred, &root).await.unwrap_err(), Errno::EINVAL);
+            assert_eq!(
+                fs.getxattr(&cred, &root, "user.a").await.unwrap_err(),
+                Errno::ENODATA
+            );
+            assert!(fs.listxattr(&cred, &root).await.unwrap().is_empty());
+            // No-op setattr returns cached metadata rather than EROFS.
+            assert_eq!(
+                fs.setattr(&cred, &root, &SetAttr::default()).await.unwrap().mode,
+                0o555
+            );
+
+            // Foreign fs_id, wrong generation, and stale inode handles are rejected.
+            let foreign_fs = Handle {
+                fs: FsId("other:fs".into()),
+                node: root.node,
+                proof: "x".into(),
+            };
+            assert_eq!(fs.metadata(&cred, &foreign_fs).await.unwrap_err(), Errno::EACCES);
+
+            let bad_gen = Handle {
+                fs: root.fs.clone(),
+                node: NodeId {
+                    ino: ROOT_INO,
+                    generation: GENERATION + 1,
+                },
+                proof: "x".into(),
+            };
+            assert_eq!(fs.metadata(&cred, &bad_gen).await.unwrap_err(), Errno::EACCES);
+
+            let stale = Handle {
+                fs: root.fs.clone(),
+                node: NodeId {
+                    ino: 999_999,
+                    generation: GENERATION,
+                },
+                proof: "x".into(),
+            };
+            assert_eq!(fs.metadata(&cred, &stale).await.unwrap_err(), Errno::ESTALE);
+
+            // `remember` avoids ROOT_INO collision and populates `parent()`.
+            let child_dir = fs.remember(
+                ROOT_INO,
+                "present",
+                "/srv/present".into(),
+                &SrvStatResp {
+                    ino: ROOT_INO,
+                    file_type: "dir".into(),
+                    mode: 0o755,
+                    uid: 0,
+                    gid: 0,
+                    size: 0,
+                    mtime_sec: 1,
+                    mtime_nsec: 0,
+                },
+            );
+            assert_eq!(child_dir.handle.node.ino, ROOT_INO + 1_000_000);
+            let (parent_entry, child_name) = fs
+                .parent(&cred, &child_dir.handle)
+                .await
+                .unwrap()
+                .expect("parent of child");
+            assert_eq!(parent_entry.handle.node.ino, ROOT_INO);
+            assert_eq!(child_name, "present");
+
+            let child_file = fs.remember(
+                child_dir.handle.node.ino,
+                "deck.md",
+                "/srv/present/deck.md".into(),
+                &SrvStatResp {
+                    ino: 77,
+                    file_type: "file".into(),
+                    mode: 0o644,
+                    uid: 1000,
+                    gid: 100,
+                    size: 128,
+                    mtime_sec: 2,
+                    mtime_nsec: 0,
+                },
+            );
+            assert_eq!(
+                fs.lookup(&cred, &child_file.handle, "sub").await.unwrap_err(),
+                Errno::ENOTDIR
+            );
+            assert_eq!(
+                fs.read_dir(&cred, &child_file.handle).await.unwrap_err(),
+                Errno::ENOTDIR
+            );
+            assert_eq!(
+                fs.parent(&cred, &child_file.handle).await.unwrap_err(),
+                Errno::ENOTDIR
+            );
+        });
+    }
+
+    #[test]
+    fn all_mutating_ops_and_write_opens_fail_with_erofs_and_exec_and_locks_denied() {
+        block_on(async {
+            let fs = PublicSrvFs::new();
+            let cred = Cred::root();
+            let root = fs.root();
+            let ro_opts = *OpenOptions::new().read(true);
+
+            // All 11+ mutating `Filesystem` operations return `EROFS`.
+            assert_eq!(
+                fs.setattr(
+                    &cred,
+                    &root,
+                    &SetAttr {
+                        mode: Some(0o755),
+                        ..SetAttr::default()
+                    }
+                )
+                .await
+                .unwrap_err(),
+                Errno::EROFS
+            );
+            assert_eq!(
+                fs.create(&cred, &root, "a", 0o644, &ro_opts).await.unwrap_err(),
+                Errno::EROFS
+            );
+            assert_eq!(fs.mkdir(&cred, &root, "d", 0o755).await.unwrap_err(), Errno::EROFS);
+            assert_eq!(
+                fs.mknod(&cred, &root, "n", 0o644, "null").await.unwrap_err(),
+                Errno::EROFS
+            );
+            assert_eq!(
+                fs.mksock(&cred, &root, "s", 0o666).await.unwrap_err(),
+                Errno::EROFS
+            );
+            assert_eq!(
+                fs.symlink(&cred, &root, "l", "/tmp").await.unwrap_err(),
+                Errno::EROFS
+            );
+            assert_eq!(
+                fs.link(&cred, &root, &root, "h").await.unwrap_err(),
+                Errno::EROFS
+            );
+            assert_eq!(fs.unlink(&cred, &root, "a").await.unwrap_err(), Errno::EROFS);
+            assert_eq!(fs.rmdir(&cred, &root, "d").await.unwrap_err(), Errno::EROFS);
+            assert_eq!(
+                fs.rename(&cred, &root, "a", &root, "b", RenameFlags::default())
+                    .await
+                    .unwrap_err(),
+                Errno::EROFS
+            );
+            assert_eq!(
+                fs.setxattr(&cred, &root, "user.k", b"v", XattrFlags::default())
+                    .await
+                    .unwrap_err(),
+                Errno::EROFS
+            );
+            assert_eq!(
+                fs.removexattr(&cred, &root, "user.k").await.unwrap_err(),
+                Errno::EROFS
+            );
+
+            // `open` rejects write, read+write, truncate, and create with `EROFS`, and exec with `EACCES`.
+            assert_eq!(
+                fs.open(&cred, &root, OpenOptions::new().write(true)).await.unwrap_err(),
+                Errno::EROFS
+            );
+            assert_eq!(
+                fs.open(&cred, &root, OpenOptions::new().read(true).write(true))
+                    .await
+                    .unwrap_err(),
+                Errno::EROFS
+            );
+            assert_eq!(
+                fs.open(&cred, &root, OpenOptions::new().read(true).truncate(true))
+                    .await
+                    .unwrap_err(),
+                Errno::EROFS
+            );
+            assert_eq!(
+                fs.open(&cred, &root, OpenOptions::new().read(true).create(true))
+                    .await
+                    .unwrap_err(),
+                Errno::EROFS
+            );
+            assert_eq!(
+                fs.open(&cred, &root, OpenOptions::new().exec(true)).await.unwrap_err(),
+                Errno::EACCES
+            );
+
+            // Opening the root directory `O_RDONLY` succeeds locally without network.
+            let dir_open = fs.open(&cred, &root, &ro_opts).await.expect("open root dir");
+            assert_eq!(fs.open_metadata(&dir_open).await.unwrap().file_type, FileType::Dir);
+            assert_eq!(
+                fs.write_at(&dir_open, b"x", WriteAt::Offset(0)).await.unwrap_err(),
+                Errno::EROFS
+            );
+            assert_eq!(fs.set_len(&dir_open, 0).await.unwrap_err(), Errno::EROFS);
+            fs.sync_all(&dir_open).await.expect("sync_all ok");
+
+            // Locks return `EOPNOTSUPP`.
+            let range = LockRange::WHOLE;
+            assert_eq!(
+                fs.lock(&dir_open, LockFamily::Flock, LockKind::Shared, range)
+                    .await
+                    .unwrap_err(),
+                Errno::EOPNOTSUPP
+            );
+            assert_eq!(
+                fs.try_lock(&dir_open, LockFamily::Posix, LockKind::Exclusive, range)
+                    .await
+                    .unwrap_err(),
+                Errno::EOPNOTSUPP
+            );
+            assert_eq!(
+                fs.unlock(&dir_open, LockFamily::Flock, range).await.unwrap_err(),
+                Errno::EOPNOTSUPP
+            );
+            assert_eq!(
+                fs.test_lock(&dir_open, LockKind::Shared, range)
+                    .await
+                    .unwrap_err(),
+                Errno::EOPNOTSUPP
+            );
+
+            fs.release(&dir_open).await.unwrap();
+            assert_eq!(fs.open_metadata(&dir_open).await.unwrap_err(), Errno::EBADF);
+        });
+    }
+
+    #[test]
+    fn read_at_enforces_bounds_access_eisdir_eof_and_foreign_open_checks() {
+        block_on(async {
+            let fs = PublicSrvFs::new();
+            let cred = Cred::root();
+            let root = fs.root();
+
+            let dir_open = fs
+                .open(&cred, &root, OpenOptions::new().read(true))
+                .await
+                .expect("open dir");
+            let mut buf = [0u8; 16];
+
+            // Reading a directory returns `EISDIR`.
+            assert_eq!(fs.read_at(&dir_open, &mut buf, 0).await.unwrap_err(), Errno::EISDIR);
+
+            // Foreign fs_id -> `EACCES`.
+            let foreign_open = OpenRef {
+                fs: FsId("other:fs".into()),
+                id: dir_open.id,
+                node: dir_open.node,
+                access: Access::Read,
+            };
+            assert_eq!(
+                fs.read_at(&foreign_open, &mut buf, 0).await.unwrap_err(),
+                Errno::EACCES
+            );
+            assert_eq!(
+                fs.open_metadata(&foreign_open).await.unwrap_err(),
+                Errno::EACCES
+            );
+            assert_eq!(fs.sync_all(&foreign_open).await.unwrap_err(), Errno::EACCES);
+
+            // Non-Read access -> `EBADF`.
+            let path_open = fs
+                .open(&cred, &root, OpenOptions::new().path(true))
+                .await
+                .expect("open O_PATH");
+            assert_eq!(
+                fs.read_at(&path_open, &mut buf, 0).await.unwrap_err(),
+                Errno::EBADF
+            );
+
+            // `offset > FILE_MAX` or `offset + len > FILE_MAX` -> `EINVAL`.
+            assert_eq!(
+                fs.read_at(&dir_open, &mut buf, FILE_MAX + 1).await.unwrap_err(),
+                Errno::EINVAL
+            );
+            assert_eq!(
+                fs.read_at(&dir_open, &mut buf, FILE_MAX - 4).await.unwrap_err(),
+                Errno::EINVAL
+            );
+
+            // Insert a regular file open entry directly to test empty-buf and EOF short-circuits
+            // without requiring a JS host fetch hook.
+            let file_open_id = 4242;
+            fs.opens.borrow_mut().insert(
+                file_open_id,
+                OpenFile {
+                    path: "/srv/present/demo.txt".into(),
+                    meta: srv_stat_to_metadata(&SrvStatResp {
+                        ino: 500,
+                        file_type: "file".into(),
+                        mode: 0o644,
+                        uid: 0,
+                        gid: 0,
+                        size: 32,
+                        mtime_sec: 0,
+                        mtime_nsec: 0,
+                    }),
+                },
+            );
+            let file_open = OpenRef {
+                fs: fs.id().clone(),
+                id: file_open_id,
+                node: NodeId {
+                    ino: 500,
+                    generation: GENERATION,
+                },
+                access: Access::Read,
+            };
+            let mut empty = [];
+            assert_eq!(fs.read_at(&file_open, &mut empty, 0).await.unwrap(), 0);
+            assert_eq!(fs.read_at(&file_open, &mut buf, 32).await.unwrap(), 0);
+            assert_eq!(fs.read_at(&file_open, &mut buf, 100).await.unwrap(), 0);
+
+            // Unknown open id -> `EBADF`.
+            let missing_open = OpenRef {
+                fs: fs.id().clone(),
+                id: 99999,
+                node: root.node,
+                access: Access::Read,
+            };
+            assert_eq!(
+                fs.read_at(&missing_open, &mut buf, 0).await.unwrap_err(),
+                Errno::EBADF
+            );
+        });
+    }
+}

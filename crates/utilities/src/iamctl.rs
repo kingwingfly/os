@@ -75,6 +75,10 @@ fn with_cloud_ctl<T>(f: impl FnOnce(u32) -> Result<T, String>) -> Result<T, Stri
 }
 
 fn cloud_api(method: &str, path: &str, body: Option<Value>) -> Result<CloudApiIoctlResp, String> {
+    #[cfg(test)]
+    if let Some(res) = tests::mock_cloud_api(method, path, body.clone()) {
+        return res;
+    }
     with_cloud_ctl(|fd| {
         let req = CloudApiIoctlReq {
             method: method.to_owned(),
@@ -1451,4 +1455,292 @@ fn cmd_audit(args: &[String], as_json: bool) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct RecordedReq {
+        method: String,
+        path: String,
+        body: Option<Value>,
+    }
+
+    struct MockTransport {
+        requests: Vec<RecordedReq>,
+        responses: VecDeque<Result<CloudApiIoctlResp, String>>,
+    }
+
+    thread_local! {
+        static MOCK: RefCell<Option<MockTransport>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn mock_cloud_api(
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> Option<Result<CloudApiIoctlResp, String>> {
+        MOCK.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let mock = slot.as_mut()?;
+            mock.requests.push(RecordedReq {
+                method: method.to_owned(),
+                path: path.to_owned(),
+                body,
+            });
+            Some(mock.responses.pop_front().unwrap_or_else(|| {
+                Ok(CloudApiIoctlResp {
+                    status: 200,
+                    body: json!({}),
+                })
+            }))
+        })
+    }
+
+    fn with_mock<F: FnOnce()>(
+        responses: Vec<Result<CloudApiIoctlResp, String>>,
+        f: F,
+    ) -> Vec<RecordedReq> {
+        MOCK.with(|cell| {
+            *cell.borrow_mut() = Some(MockTransport {
+                requests: Vec::new(),
+                responses: responses.into(),
+            });
+        });
+        f();
+        MOCK.with(|cell| cell.borrow_mut().take().unwrap().requests)
+    }
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn pure_helpers_strip_json_url_encode_parse_bool_and_check_status() {
+        let (as_json, rest) = strip_json_flag(&s(&["role", "--json", "list", "acme"]));
+        assert!(as_json);
+        assert_eq!(rest, s(&["role", "list", "acme"]));
+
+        let (as_json, rest) = strip_json_flag(&s(&["policy", "acme"]));
+        assert!(!as_json);
+        assert_eq!(rest, s(&["policy", "acme"]));
+
+        assert_eq!(
+            url_encode_param("ns:acme/prod?x=1&y=a b"),
+            "ns%3Aacme%2Fprod%3Fx%3D1%26y%3Da%20b"
+        );
+        assert_eq!(url_encode_param("Az09-_.~"), "Az09-_.~");
+
+        for t in ["true", "1", "on", "yes"] {
+            assert_eq!(parse_bool_flag(t, "--flag").unwrap(), true);
+        }
+        for f in ["false", "0", "off", "no"] {
+            assert_eq!(parse_bool_flag(f, "--flag").unwrap(), false);
+        }
+        assert!(parse_bool_flag("maybe", "--sso-only").unwrap_err().contains("--sso-only"));
+
+        let ok = check_status(CloudApiIoctlResp {
+            status: 201,
+            body: json!({"ok": true}),
+        })
+        .unwrap();
+        assert_eq!(ok["ok"], true);
+
+        let err_with_msg = check_status(CloudApiIoctlResp {
+            status: 403,
+            body: json!({"error": "forbidden by deny policy"}),
+        })
+        .unwrap_err();
+        assert_eq!(err_with_msg, "HTTP 403: forbidden by deny policy");
+
+        let err_default = check_status(CloudApiIoctlResp {
+            status: 500,
+            body: json!({}),
+        })
+        .unwrap_err();
+        assert_eq!(err_default, "HTTP 500: cloud IAM request failed");
+    }
+
+    #[test]
+    fn iamctl_role_policy_bind_deny_secpolicy_and_audit_encoding() {
+        let reqs = with_mock(
+            vec![
+                Ok(CloudApiIoctlResp {
+                    status: 200,
+                    body: json!({"role": {"id": "roles/acme.deployer"}, "policy_epoch": 3}),
+                }),
+                Ok(CloudApiIoctlResp {
+                    status: 200,
+                    body: json!({"bindings": []}),
+                }),
+                Ok(CloudApiIoctlResp {
+                    status: 200,
+                    body: json!({"binding": {"id": "b-1"}}),
+                }),
+                Ok(CloudApiIoctlResp {
+                    status: 200,
+                    body: json!({"policy": {"id": "dp-1"}, "policy_epoch": 4}),
+                }),
+                Ok(CloudApiIoctlResp {
+                    status: 200,
+                    body: json!({"security_policy": {"disable_sa_key_creation": true, "sso_only": false}}),
+                }),
+                Ok(CloudApiIoctlResp {
+                    status: 200,
+                    body: json!({"events": []}),
+                }),
+            ],
+            || {
+                // `role create` splits comma-separated `--perm` values and encodes payload.
+                assert_eq!(
+                    run(&s(&[
+                        "role",
+                        "create",
+                        "acme",
+                        "deployer",
+                        "--perm",
+                        "sysroot.read,sysroot.write",
+                        "--perm",
+                        "sysroot.exec",
+                        "--title",
+                        "Deployer",
+                        "--desc",
+                        "CI role",
+                        "--json",
+                    ])),
+                    0
+                );
+                // `policy` encodes `--resource` query param and `--explicit` (`include_synthetic=0`).
+                assert_eq!(
+                    run(&s(&[
+                        "policy",
+                        "acme",
+                        "--resource",
+                        "ns:acme/prod",
+                        "--explicit",
+                    ])),
+                    0
+                );
+                // `bind` encodes optional CEL `--condition` + `--title`.
+                assert_eq!(
+                    run(&s(&[
+                        "bind",
+                        "acme",
+                        "org:acme",
+                        "user:alice",
+                        "roles/viewer",
+                        "--condition",
+                        "resource.hasTag('env','prod')",
+                        "--title",
+                        "Prod only",
+                    ])),
+                    0
+                );
+                // `deny create` encodes principals, exceptions, split perms, condition.
+                assert_eq!(
+                    run(&s(&[
+                        "deny",
+                        "create",
+                        "acme",
+                        "org:acme",
+                        "--principal",
+                        "allOrgMembers",
+                        "--except",
+                        "user:root",
+                        "--perm",
+                        "iam.roles.*,sysroot.delete",
+                        "--name",
+                        "Guardrail",
+                    ])),
+                    0
+                );
+                // `secpolicy set` parses boolean flags.
+                assert_eq!(
+                    run(&s(&[
+                        "secpolicy",
+                        "set",
+                        "acme",
+                        "--disable-sa-keys",
+                        "yes",
+                        "--sso-only",
+                        "0",
+                    ])),
+                    0
+                );
+                // `audit` URL-encodes `--action` and passes `--limit`.
+                assert_eq!(
+                    run(&s(&[
+                        "audit",
+                        "acme",
+                        "--limit",
+                        "25",
+                        "--action",
+                        "iam.deny/create",
+                    ])),
+                    0
+                );
+            },
+        );
+
+        assert_eq!(reqs.len(), 6);
+        assert_eq!(reqs[0].method, "POST");
+        assert_eq!(reqs[0].path, "/api/cloud/orgs/acme/iam/roles");
+        assert_eq!(
+            reqs[0].body.as_ref().unwrap()["permissions"],
+            json!(["sysroot.read", "sysroot.write", "sysroot.exec"])
+        );
+
+        assert_eq!(reqs[1].method, "GET");
+        assert_eq!(
+            reqs[1].path,
+            "/api/cloud/orgs/acme/iam/bindings?resource=ns%3Aacme%2Fprod&include_synthetic=0"
+        );
+
+        assert_eq!(reqs[2].method, "POST");
+        assert_eq!(
+            reqs[2].body.as_ref().unwrap()["condition"],
+            json!({"title": "Prod only", "expression": "resource.hasTag('env','prod')"})
+        );
+
+        assert_eq!(reqs[3].method, "POST");
+        assert_eq!(
+            reqs[3].body.as_ref().unwrap()["rules"][0]["denied_permissions"],
+            json!(["iam.roles.*", "sysroot.delete"])
+        );
+        assert_eq!(
+            reqs[3].body.as_ref().unwrap()["rules"][0]["exception_principals"],
+            json!(["user:root"])
+        );
+
+        assert_eq!(reqs[4].method, "PUT");
+        assert_eq!(
+            reqs[4].body,
+            Some(json!({"disable_sa_key_creation": true, "sso_only": false}))
+        );
+
+        assert_eq!(reqs[5].method, "GET");
+        assert_eq!(
+            reqs[5].path,
+            "/api/cloud/orgs/acme/audit?limit=25&action=iam.deny%2Fcreate"
+        );
+    }
+
+    #[test]
+    fn iamctl_help_and_argument_validation_errors_make_no_rpc() {
+        let reqs = with_mock(vec![], || {
+            assert_eq!(run(&[]), 0);
+            assert_eq!(run(&s(&["--help"])), 0);
+            assert!(dispatch(&s(&["nonexistent"]), false).unwrap_err().contains("unknown subcommand"));
+            assert!(dispatch(&s(&["role", "list"]), false).is_err());
+            assert!(dispatch(&s(&["role", "create", "acme", "s", "--bogus"]), false).is_err());
+            assert!(dispatch(&s(&["bind", "acme", "org:acme"]), false).is_err());
+            assert!(dispatch(&s(&["secpolicy", "set", "acme", "--sso-only", "bogus"]), false).is_err());
+            assert!(dispatch(&s(&["audit", "acme", "--limit", "nan"]), false).is_err());
+        });
+        assert!(reqs.is_empty(), "validation failures must not issue RPCs");
+    }
 }

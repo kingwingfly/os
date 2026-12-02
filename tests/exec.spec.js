@@ -1,6 +1,7 @@
 import { withoutJspi } from './transport.js';
 import { test, expect } from './test.js';
 import { readFile } from 'node:fs/promises';
+import { readAdminPassword } from './service-auth.js';
 import { api, call, mkdirp, put, rmrf } from './sys.js';
 import {
   cloudSignIn,
@@ -18,7 +19,7 @@ import {
 } from './ui.js';
 
 const origin = process.env.OS_TEST_URL || 'http://127.0.0.1:8787';
-const password = process.env.OS_TEST_ADMIN_PASSWORD || process.env.OS_PASSWORD || 'test-admin-password-w4b';
+const password = readAdminPassword();
 const binaryen = (await import('binaryen')).default;
 const coreutils = await readFile('dist/usr/bin/coreutils.wasm');
 const file = path => '/api/file?path=' + encodeURIComponent(path);

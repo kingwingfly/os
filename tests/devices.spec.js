@@ -1,4 +1,5 @@
 import { test, expect, request as playwrightRequest } from './test.js';
+import { readAdminPassword } from './service-auth.js';
 import { api, mkdirp, rmrf } from './sys.js';
 import {
   browse,
@@ -17,7 +18,7 @@ import {
 } from './ui.js';
 
 const origin = process.env.OS_TEST_URL || 'http://127.0.0.1:8787';
-const rootPassword = process.env.OS_TEST_ADMIN_PASSWORD || process.env.OS_PASSWORD;
+const rootPassword = readAdminPassword();
 const file = path => '/api/file?path=' + encodeURIComponent(path);
 const CHUNK = 8 * 1024 * 1024;
 let sequence = 0;

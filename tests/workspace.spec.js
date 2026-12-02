@@ -41,7 +41,7 @@ function pdfBytes() {
   const xref = Buffer.byteLength(text); text += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n` + offsets.slice(1).map(n => String(n).padStart(10, '0') + ' 00000 n \n').join(''); text += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`; return Buffer.from(text);
 }
 
-test('manual, dock, listing colors, and Files icons work across desktop and phone viewports', async ({ page }) => {
+test('manual, dock, listing colors, and Files icons work across desktop and phone viewports', async ({ page }, testInfo) => {
   await page.goto('/');
   await waitForDesktopReady(page);
   const terminal = terminalSurface(page);
@@ -75,7 +75,7 @@ test('manual, dock, listing colors, and Files icons work across desktop and phon
   await expect(pf.locator('.manual h2')).toHaveText(['Options', 'Permissions', 'Examples', 'See also']);
   await expect(pf.locator('.manual table td').first()).toHaveText('-R, --recursive');
   await closePreview(page);
-  await page.screenshot({ path: 'test-results/workspace-desktop.png', fullPage: true });
+  await page.screenshot({ path: testInfo.outputPath('workspace-desktop.png'), fullPage: true });
 });
 
 test('vim edits highlighted Rust, saves conditionally, preserves conflicting drafts, and respects read-only permissions', async ({ page }) => {

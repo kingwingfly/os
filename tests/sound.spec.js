@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { test, expect, request as playwrightRequest } from './test.js';
-import { api, call, cloudAuth, entry, names, program, put, rmrf, sys } from './sys.js';
+import { api, call, cloudAuth, entry, names, rmrf, sys } from './sys.js';
 import {
   cloudSignIn,
   runTerminal,
@@ -145,17 +145,11 @@ test('a recording whose microphone stops on its own is saved, with what it heard
   }
 });
 
-test('live sound: /dev/snd/NAME is heard by whoever may read it, and with the presentation of its name', async ({ browser }) => {
+test('live sound: /dev/snd/NAME is heard by whoever may read it', async ({ browser }) => {
   test.skip(!realtime, 'The site has no Cloudflare Realtime app (REALTIME_APP_ID, REALTIME_APP_TOKEN)');
   const speaker = await device(browser, name, password), guest = await device(browser);
-  const remote = await speaker.context.newPage(); await remote.goto(origin + '/');
-  await remote.waitForFunction(() => Boolean(window.os?.cloudSignIn));
-  await waitForTerminalReady(remote);
-  await cloudSignIn(remote, name, password);
-  const recording = home + '/lecture.weba', deck = home + '/lecture.slides.md';
+  const recording = home + '/lecture.weba';
   try {
-    expect((await put(root, file(deck), { data: '# One\n\n---\n\n# Two\n' })).status()).toBe(201);
-    for (const args of [['chmod', '755', home], ['chmod', '644', deck]]) expect((await program(root, args)).ok()).toBe(true);
     await runTerminal(speaker.page, `cd ${cloudPath(home)}`);
     const seq = await promptSeq(speaker.page);
     await runTerminal(speaker.page, 'stream -n lecture lecture.weba', { wait: false });
@@ -171,7 +165,7 @@ test('live sound: /dev/snd/NAME is heard by whoever may read it, and with the pr
     await waitIdleAfter(speaker.page, seq);
     await expect(guest.page.getByRole('region', { name: 'Live sound' })).toBeHidden({ timeout: 10_000 });
   } finally {
-    await rmrf(root, recording); await rmrf(root, deck);
+    await rmrf(root, recording);
     await speaker.context.close(); await guest.context.close();
   }
 });

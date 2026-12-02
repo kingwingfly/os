@@ -19,7 +19,7 @@ function fallbackProcessWorkers() {
   };
 }
 
-export const withoutJspi = page => page.context().route('**/client-kernel.js', async route => {
+export const withoutJspi = page => page.context().route(/\/client-kernel\.js(?:\?|$)/, async route => {
   const response = await route.fetch();
   await route.fulfill({ response, body: `(${fallbackProcessWorkers.toString()})();\n` + await response.text() });
 });
