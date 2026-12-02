@@ -126,7 +126,7 @@ pub struct DraftRecord {
 pub enum DraftLoadOutcome {
     Loaded(DraftRecord),
     Missing,
-    ResetOlder(u32),
+    Corrupt,
     RefusedNewer(u32),
 }
 
@@ -248,40 +248,37 @@ pub fn draft_path_for(home: &str, canonical_path: &str) -> PathBuf {
 }
 
 pub fn parse_draft_record(bytes: &[u8]) -> DraftLoadOutcome {
-    if bytes.len() > MAX_DRAFT_FILE_BYTES {
-        return DraftLoadOutcome::ResetOlder(0);
+    #[derive(Deserialize)]
+    struct Header {
+        version: u32,
     }
-    let Ok(raw) = serde_json::from_slice::<serde_json::Value>(bytes) else {
-        return DraftLoadOutcome::ResetOlder(0);
-    };
-    let Some(version) = raw
-        .get("version")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok())
-    else {
-        return DraftLoadOutcome::ResetOlder(0);
+    let Ok(Header { version }) = serde_json::from_slice(bytes) else {
+        return DraftLoadOutcome::Corrupt;
     };
     if version > DRAFT_VERSION {
         return DraftLoadOutcome::RefusedNewer(version);
     }
-    if version < DRAFT_VERSION {
-        return DraftLoadOutcome::ResetOlder(version);
+    if version < DRAFT_VERSION || bytes.len() > MAX_DRAFT_FILE_BYTES {
+        return DraftLoadOutcome::Corrupt;
     }
     match serde_json::from_slice::<DraftRecord>(bytes) {
         Ok(rec) if rec.content.len() <= MAX_EDIT_BYTES && !rec.content.contains('\0') => {
             DraftLoadOutcome::Loaded(rec)
         }
-        _ => DraftLoadOutcome::ResetOlder(version),
+        _ => DraftLoadOutcome::Corrupt,
+    }
+}
+
+fn read_draft_file(path: &Path) -> io::Result<DraftLoadOutcome> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(parse_draft_record(&bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(DraftLoadOutcome::Missing),
+        Err(e) => Err(e),
     }
 }
 
 pub fn load_draft(home: &str, canonical_path: &str) -> DraftLoadOutcome {
-    let path = draft_path_for(home, canonical_path);
-    match fs::read(&path) {
-        Ok(bytes) => parse_draft_record(&bytes),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => DraftLoadOutcome::Missing,
-        Err(_) => DraftLoadOutcome::ResetOlder(0),
-    }
+    read_draft_file(&draft_path_for(home, canonical_path)).unwrap_or(DraftLoadOutcome::Corrupt)
 }
 
 fn set_mode(path: &Path, mode: u16) {
@@ -341,19 +338,25 @@ pub fn save_draft_atomic(home: &str, record: &DraftRecord) -> io::Result<()> {
         SEQ.fetch_add(1, Ordering::Relaxed)
     };
     let tmp_path = dir.join(format!(".draft.tmp.{:x}.{tmp_seq}", record.updated_at_ms));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(all(unix, not(target_os = "wasi")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp_path)?;
+    set_mode(&tmp_path, 0o600);
     let res = (|| -> io::Result<()> {
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(all(unix, not(target_os = "wasi")))]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp_path)?;
-        set_mode(&tmp_path, 0o600);
         f.write_all(&bytes)?;
         f.sync_all()?;
         drop(f);
+        if let DraftLoadOutcome::RefusedNewer(version) = read_draft_file(&target)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("draft uses newer version {version}"),
+            ));
+        }
         fs::rename(&tmp_path, &target)?;
         Ok(())
     })();
@@ -361,42 +364,54 @@ pub fn save_draft_atomic(home: &str, record: &DraftRecord) -> io::Result<()> {
         let _ = fs::remove_file(&tmp_path);
         return res;
     }
-    prune_old_drafts(&dir, MAX_DRAFTS);
+    prune_old_drafts(&dir, MAX_DRAFTS, &target);
     Ok(())
 }
 
 /// Remove the recovery draft for `canonical_path` if present.
 pub fn remove_draft(home: &str, canonical_path: &str) {
-    let path = draft_path_for(home, canonical_path);
-    let _ = fs::remove_file(path);
+    remove_draft_file(&draft_path_for(home, canonical_path));
 }
 
-fn prune_old_drafts(dir: &Path, limit: usize) {
+fn remove_draft_file(path: &Path) {
+    if matches!(
+        read_draft_file(path),
+        Ok(DraftLoadOutcome::Loaded(_) | DraftLoadOutcome::Corrupt)
+    ) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn prune_old_drafts(dir: &Path, limit: usize, just_saved: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     let mut files: Vec<(u64, PathBuf)> = Vec::new();
+    let mut total = 0;
     for entry in entries.flatten() {
         let p = entry.path();
         if p.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let stamp = fs::read(&p)
-            .ok()
-            .and_then(|b| match parse_draft_record(&b) {
-                DraftLoadOutcome::Loaded(r) => Some(r.updated_at_ms),
-                _ => None,
-            })
-            .unwrap_or(0);
+        total += 1;
+        // A directory full of protected drafts must still retain the current recovery copy.
+        if p == just_saved {
+            continue;
+        }
+        let stamp = match read_draft_file(&p) {
+            Ok(DraftLoadOutcome::Loaded(r)) => r.updated_at_ms,
+            Ok(DraftLoadOutcome::Corrupt) => 0,
+            _ => continue,
+        };
         files.push((stamp, p));
     }
-    if files.len() <= limit {
+    if total <= limit {
         return;
     }
     files.sort_by_key(|(stamp, _)| *stamp);
-    let excess = files.len() - limit;
+    let excess = total - limit;
     for (_, path) in files.into_iter().take(excess) {
-        let _ = fs::remove_file(path);
+        remove_draft_file(&path);
     }
 }
 
@@ -693,6 +708,13 @@ mod tests {
             DraftLoadOutcome::RefusedNewer(99)
         );
 
+        assert_eq!(parse_draft_record(b"bad"), DraftLoadOutcome::Corrupt);
+        let protected = draft_path_for(home, &rec.path);
+        fs::write(&protected, newer).unwrap();
+        remove_draft(home, &rec.path);
+        assert!(save_draft_atomic(home, &rec).is_err());
+        assert_eq!(fs::read(&protected).unwrap(), newer);
+
         // Exceed MAX_DRAFTS and confirm oldest drafts are pruned.
         for i in 0..(MAX_DRAFTS + 5) {
             save_draft_atomic(
@@ -715,11 +737,14 @@ mod tests {
             .count();
         assert!(count <= MAX_DRAFTS);
 
-        remove_draft(home, "/home/user/notes.md");
-        assert_eq!(
-            load_draft(home, "/home/user/notes.md"),
-            DraftLoadOutcome::Missing
-        );
+        assert_eq!(fs::read(&protected).unwrap(), newer);
+        let current_path = format!("/home/user/file-{}.txt", MAX_DRAFTS + 4);
+        let current = draft_path_for(home, &current_path);
+        prune_old_drafts(&dir, 1, &current);
+        assert!(current.exists());
+        assert_eq!(fs::read(&protected).unwrap(), newer);
+        remove_draft(home, &current_path);
+        assert_eq!(load_draft(home, &current_path), DraftLoadOutcome::Missing);
         let _ = fs::remove_dir_all(&tmp);
     }
 

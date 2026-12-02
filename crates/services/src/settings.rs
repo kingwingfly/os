@@ -135,17 +135,50 @@ pub fn normalize_theme(raw: &str) -> String {
     }
 }
 
-pub fn load_settings_file(path: &Path) -> Option<DesktopSettingsFile> {
-    let bytes = fs::read(path).ok()?;
-    let parsed: DesktopSettingsFile = serde_json::from_slice(&bytes).ok()?;
-    if parsed.version != SETTINGS_VERSION {
-        return None;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SettingsLoadOutcome {
+    Missing,
+    Loaded(DesktopSettingsFile),
+    Corrupt,
+    RefusedNewer(u32),
+}
+
+fn read_settings_file(path: &Path) -> io::Result<SettingsLoadOutcome> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(SettingsLoadOutcome::Missing),
+        Err(e) => return Err(e),
+    };
+    #[derive(Deserialize)]
+    struct Header {
+        version: u32,
     }
-    Some(DesktopSettingsFile {
-        version: SETTINGS_VERSION,
-        theme: normalize_theme(&parsed.theme),
-        dock_autohide: parsed.dock_autohide,
-    })
+    let Ok(Header { version }) = serde_json::from_slice(&bytes) else {
+        return Ok(SettingsLoadOutcome::Corrupt);
+    };
+    if version > SETTINGS_VERSION {
+        return Ok(SettingsLoadOutcome::RefusedNewer(version));
+    }
+    Ok(
+        match serde_json::from_slice::<DesktopSettingsFile>(&bytes) {
+            Ok(mut prefs) if version == SETTINGS_VERSION => {
+                prefs.theme = normalize_theme(&prefs.theme);
+                SettingsLoadOutcome::Loaded(prefs)
+            }
+            _ => SettingsLoadOutcome::Corrupt,
+        },
+    )
+}
+
+pub fn load_settings_file(path: &Path) -> SettingsLoadOutcome {
+    read_settings_file(path).unwrap_or(SettingsLoadOutcome::Corrupt)
+}
+
+fn newer_settings_error(version: u32) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("settings.json uses newer version {version} (supported {SETTINGS_VERSION})"),
+    )
 }
 
 fn set_mode(path: &Path, mode: u16) {
@@ -195,16 +228,18 @@ pub fn save_settings_file_atomic(path: &Path, settings: &DesktopSettingsFile) ->
         .map_or(0, |d| d.as_nanos() as u64);
     let tmp_name = format!(".settings.json.tmp.{tmp_stamp:x}.{tmp_seq}");
     let tmp_path: PathBuf = parent.join(tmp_name);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)?;
+    set_mode(&tmp_path, 0o600);
     let write_res = (|| -> io::Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp_path)?;
-        set_mode(&tmp_path, 0o600);
         file.write_all(&bytes)?;
         file.sync_all()?;
         drop(file);
+        if let SettingsLoadOutcome::RefusedNewer(version) = read_settings_file(path)? {
+            return Err(newer_settings_error(version));
+        }
         fs::rename(&tmp_path, path)?;
         if let Ok(dir) = fs::File::open(parent) {
             let _ = dir.sync_all();
@@ -412,16 +447,23 @@ pub struct SettingsCore {
     pub account_loaded: bool,
     pub prefs_loaded: bool,
     pub has_disk_prefs: bool,
+    refused_version: Option<u32>,
 }
 
 impl SettingsCore {
     pub fn new(
         section: SettingsSection,
         settings_path: String,
-        disk_prefs: Option<DesktopSettingsFile>,
+        disk_prefs: SettingsLoadOutcome,
     ) -> Self {
-        let has_disk_prefs = disk_prefs.is_some();
-        let prefs = disk_prefs.unwrap_or_default();
+        let has_disk_prefs = matches!(disk_prefs, SettingsLoadOutcome::Loaded(_));
+        let (prefs, refused_version) = match disk_prefs {
+            SettingsLoadOutcome::Loaded(prefs) => (prefs, None),
+            SettingsLoadOutcome::RefusedNewer(version) => {
+                (DesktopSettingsFile::default(), Some(version))
+            }
+            _ => (DesktopSettingsFile::default(), None),
+        };
         Self {
             section,
             local: LocalIdentitySummary {
@@ -442,20 +484,29 @@ impl SettingsCore {
             fullscreen: false,
             settings_path,
             busy: false,
-            error: None,
+            error: refused_version.map(|v| newer_settings_error(v).to_string()),
             notice: None,
             account_loaded: false,
             prefs_loaded: has_disk_prefs,
             has_disk_prefs,
+            refused_version,
         }
     }
 
-    pub fn disk_settings(&self) -> DesktopSettingsFile {
-        DesktopSettingsFile {
-            version: SETTINGS_VERSION,
-            theme: normalize_theme(&self.theme),
-            dock_autohide: self.dock_autohide,
+    pub fn save_preferences(&mut self, theme: &str, dock_autohide: bool) -> io::Result<()> {
+        if let Some(version) = self.refused_version {
+            return Err(newer_settings_error(version));
         }
+        let prefs = DesktopSettingsFile {
+            version: SETTINGS_VERSION,
+            theme: normalize_theme(theme),
+            dock_autohide,
+        };
+        save_settings_file_atomic(Path::new(&self.settings_path), &prefs)?;
+        self.theme = prefs.theme;
+        self.dock_autohide = dock_autohide;
+        self.has_disk_prefs = true;
+        Ok(())
     }
 
     pub fn apply_account_outcome(&mut self, outcome: AccountPortalOutcome) {
@@ -549,7 +600,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("os-settings-test-{}", std::process::id()));
         let path = dir.join(".config/os/settings.json");
         let _ = fs::remove_dir_all(&dir);
-        assert!(load_settings_file(&path).is_none());
+        assert_eq!(load_settings_file(&path), SettingsLoadOutcome::Missing);
 
         let file = DesktopSettingsFile {
             version: SETTINGS_VERSION,
@@ -557,11 +608,33 @@ mod tests {
             dock_autohide: true,
         };
         save_settings_file_atomic(&path, &file).unwrap();
-        let loaded = load_settings_file(&path).unwrap();
+        let SettingsLoadOutcome::Loaded(loaded) = load_settings_file(&path) else {
+            panic!("missing settings")
+        };
         assert_eq!(loaded.version, SETTINGS_VERSION);
         assert_eq!(loaded.theme, "dark");
         assert!(loaded.dock_autohide);
 
+        fs::write(&path, "{").unwrap();
+        assert_eq!(load_settings_file(&path), SettingsLoadOutcome::Corrupt);
+        let newer = br#"{"version":22,"new_preferences":[]}"#;
+        fs::write(&path, newer).unwrap();
+        let outcome = load_settings_file(&path);
+        assert_eq!(outcome, SettingsLoadOutcome::RefusedNewer(22));
+        let mut core = SettingsCore::new(
+            SettingsSection::Appearance,
+            path.display().to_string(),
+            outcome,
+        );
+        assert!(
+            core.save_preferences("dark", true)
+                .unwrap_err()
+                .to_string()
+                .contains("newer version 22")
+        );
+        assert!(!core.has_disk_prefs);
+        assert!(save_settings_file_atomic(&path, &file).is_err());
+        assert_eq!(fs::read(&path).unwrap(), newer);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -570,7 +643,7 @@ mod tests {
         let mut core = SettingsCore::new(
             SettingsSection::parse("appearance"),
             "/home/user/.config/os/settings.json".into(),
-            None,
+            SettingsLoadOutcome::Missing,
         );
         assert_eq!(core.section, SettingsSection::Appearance);
         assert_eq!(core.theme, "light");

@@ -111,10 +111,18 @@ pub fn parse_args(args: &[String]) -> Result<SudoAction, (String, i32)> {
 
 pub trait SudoBackend {
     fn getcreds(&mut self) -> Result<Creds, abi::Error>;
+    fn read_passwd(&mut self) -> io::Result<String> {
+        std::fs::read_to_string("/etc/passwd")
+    }
     fn prompt_password(&mut self, prompt: &str) -> Result<String, String>;
     fn sudo_call(&mut self, password: &str, revoke: bool) -> Result<(), abi::Error>;
     fn login_as(&mut self, user: &str) -> Result<(), abi::Error>;
-    fn execvp(&mut self, prog: &str, argv: &[String]) -> Result<(), io::Error>;
+    fn execvp(&mut self, prog: &str, argv: &[String]) -> io::Result<()> {
+        crate::exec_trusted(prog, |path| self.execve(path, argv, &[]))
+    }
+    fn execve(&mut self, prog: &str, argv: &[String], env: &[String]) -> io::Result<()> {
+        Err(os_posix::process::execve(prog, argv, env))
+    }
 }
 
 struct OsSudoBackend;
@@ -149,10 +157,6 @@ impl SudoBackend for OsSudoBackend {
         }])
         .map_err(|e| abi::Error::because(Errno::EIO, e.to_string()))?;
         reply.results.remove(0).into_result().map(|_| ())
-    }
-
-    fn execvp(&mut self, prog: &str, argv: &[String]) -> Result<(), io::Error> {
-        Err(os_posix::execvp(prog, argv))
     }
 }
 
@@ -247,15 +251,40 @@ pub fn run_with(
             if let Err(msg) = ensure_authenticated(backend, &creds, non_interactive) {
                 return (None, Some(msg), 1);
             }
-            if let Some(target_user) = user
-                && let Err(err) = backend.login_as(&target_user)
+            let target_name = user.as_deref().unwrap_or("root");
+            let passwd = match backend.read_passwd() {
+                Ok(passwd) => passwd,
+                Err(e) => return (None, Some(format!("sudo: cannot read /etc/passwd: {e}")), 1),
+            };
+            let Some(target) = passwd
+                .lines()
+                .filter_map(crate::parse_passwd_line)
+                .find(|u| u.name == target_name)
+            else {
+                return (None, Some(format!("sudo: unknown user '{target_name}'")), 1);
+            };
+            if user.is_some()
+                && let Err(err) = backend.login_as(target_name)
             {
                 return (None, Some(format!("sudo: {err}")), 1);
             }
-            if command.is_empty() {
-                return (None, None, 0);
-            }
-            match backend.execvp(&command[0], &command) {
+            let mut env =
+                target.environment(target.login_shell(), true, |key| std::env::var(key).ok());
+            env.extend([
+                format!("SUDO_USER={}", creds.user),
+                format!("SUDO_UID={}", creds.uid),
+                format!("SUDO_GID={}", creds.gid),
+            ]);
+            match crate::exec_trusted(&command[0], |path| {
+                let sudo_command = std::iter::once(path)
+                    .chain(command[1..].iter().map(String::as_str))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                env.push(format!("SUDO_COMMAND={sudo_command}"));
+                let result = backend.execve(path, &command, &env);
+                env.pop();
+                result
+            }) {
                 Ok(()) => (None, None, 0),
                 Err(err) => {
                     let code = if os_posix::errno_of(&err) == Some(Errno::ENOENT)
@@ -292,9 +321,14 @@ mod tests {
         creds: Creds,
         password: Option<String>,
         steps: Vec<String>,
+        env: Vec<String>,
     }
 
     impl SudoBackend for MockSudo {
+        fn read_passwd(&mut self) -> io::Result<String> {
+            Ok("root:x:0:0::/root:/bin/sh\nalice:x:1001:1001::/srv/alice:/bin/dash\n".into())
+        }
+
         fn getcreds(&mut self) -> Result<Creds, abi::Error> {
             Ok(self.creds.clone())
         }
@@ -314,7 +348,8 @@ mod tests {
             Ok(())
         }
 
-        fn execvp(&mut self, prog: &str, argv: &[String]) -> Result<(), io::Error> {
+        fn execve(&mut self, prog: &str, argv: &[String], env: &[String]) -> io::Result<()> {
+            self.env = env.to_vec();
             self.steps.push(format!("exec:{prog}:{}", argv.join(" ")));
             Ok(())
         }
@@ -336,10 +371,11 @@ mod tests {
             },
             password: None,
             steps: Vec::new(),
+            env: Vec::new(),
         };
         let (_, err, code) = run_with(&s(&["id", "-u"]), &mut nopw);
         assert_eq!((err, code), (None, 0));
-        assert_eq!(nopw.steps, vec!["sudo:false:", "exec:id:id -u"]);
+        assert_eq!(nopw.steps, vec!["sudo:false:", "exec:/usr/bin/id:id -u"]);
 
         // Non-interactive fails when password required.
         let mut need_pw = MockSudo {
@@ -352,6 +388,7 @@ mod tests {
             },
             password: Some("my-secret".into()),
             steps: Vec::new(),
+            env: Vec::new(),
         };
         assert_eq!(run_with(&s(&["-n", "id"]), &mut need_pw).2, 1);
 
@@ -363,7 +400,7 @@ mod tests {
             vec![
                 "prompt:[sudo] password for user: ",
                 "sudo:false:my-secret",
-                "exec:ls:ls -la",
+                "exec:/usr/bin/ls:ls -la",
             ]
         );
 
@@ -385,6 +422,7 @@ mod tests {
             },
             password: None,
             steps: Vec::new(),
+            env: Vec::new(),
         };
         let (_, err, code) = run_with(&s(&["id"]), &mut denied);
         assert_eq!(code, 1);
@@ -401,6 +439,7 @@ mod tests {
             },
             password: None,
             steps: Vec::new(),
+            env: Vec::new(),
         };
         let (_, err, code) = run_with(&s(&["-u", "alice"]), &mut no_cmd);
         assert_eq!(code, 1);
@@ -420,13 +459,28 @@ mod tests {
             },
             password: None,
             steps: Vec::new(),
+            env: Vec::new(),
         };
         let (_, err, code) = run_with(&s(&["-u", "alice", "id"]), &mut wheel);
         assert_eq!((err, code), (None, 0));
         assert_eq!(
             wheel.steps,
-            vec!["sudo:false:", "login:alice", "exec:id:id"]
+            vec!["sudo:false:", "login:alice", "exec:/usr/bin/id:id"]
         );
+
+        for value in [
+            "HOME=/srv/alice",
+            "SHELL=/bin/dash",
+            "USER=alice",
+            "LOGNAME=alice",
+            "PATH=/usr/bin:/bin",
+            "SUDO_UID=1000",
+            "SUDO_USER=user",
+            "SUDO_GID=0",
+            "SUDO_COMMAND=/usr/bin/id",
+        ] {
+            assert!(wheel.env.iter().any(|v| v == value), "{value}");
+        }
 
         let mut root = MockSudo {
             creds: Creds {
@@ -436,10 +490,14 @@ mod tests {
             },
             password: None,
             steps: Vec::new(),
+            env: Vec::new(),
         };
         let (_, err, code) = run_with(&s(&["-u", "alice", "whoami"]), &mut root);
         assert_eq!((err, code), (None, 0));
-        assert_eq!(root.steps, vec!["login:alice", "exec:whoami:whoami"]);
+        assert_eq!(
+            root.steps,
+            vec!["login:alice", "exec:/usr/bin/whoami:whoami"]
+        );
 
         // Failed auth must NEVER call `login_as`.
         let mut denied = MockSudo {
@@ -452,6 +510,7 @@ mod tests {
             },
             password: None,
             steps: Vec::new(),
+            env: Vec::new(),
         };
         assert_eq!(run_with(&s(&["-u", "alice", "id"]), &mut denied).2, 1);
         assert!(denied.steps.is_empty());

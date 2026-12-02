@@ -7,7 +7,7 @@
 //!   `<newroot><init>` exists and is executable (`ENOENT`/`EACCES`), and target mount directories
 //!   (`<newroot>/proc`, `<newroot>/dev`, `<newroot>/run`) are real directories without following
 //!   symlinks.
-//! - Detach Stage 1 `/usr` (`MNT_DETACH`), open old `/` (`O_RDONLY | O_DIRECTORY | O_CLOEXEC`),
+//! - Open old `/` (`O_RDONLY | O_DIRECTORY | O_CLOEXEC`), detach Stage 1 `/usr` (`MNT_DETACH`),
 //!   move `/proc`, `/dev` (carrying `/dev/pts`), and `/run` onto `<newroot>` with rollback on
 //!   failure before pivot, then `chdir(<newroot>)`, `mount(".", "/", MS_MOVE)`, `chroot(".")`,
 //!   `chdir("/")`.
@@ -19,7 +19,7 @@
 use abi::Errno;
 use abi::contract::{fs_magic, mount_flags, umount_flags};
 use std::collections::VecDeque;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::Path;
 
 const USAGE: &str = "Usage: switch_root NEWROOT INIT [ARG]...\n\n\
@@ -63,7 +63,6 @@ pub(crate) trait SwitchRootBackend {
     fn readlink(&self, path: &str) -> io::Result<String>;
     fn read_head(&self, path: &str, max_bytes: usize) -> io::Result<Vec<u8>>;
     fn stage_rescue(&mut self, src: &str, dst: &str, mode: u32) -> io::Result<()>;
-    fn remove_file(&mut self, path: &str) -> io::Result<()>;
     fn open_dir(&mut self, dirfd: Option<u32>, path: &str, nofollow: bool) -> io::Result<u32>;
     fn fstat_dir(&self, fd: u32) -> io::Result<NodeInfo>;
     fn fstatat(&self, dirfd: u32, name: &str, follow: bool) -> io::Result<NodeInfo>;
@@ -146,15 +145,35 @@ impl SwitchRootBackend for OsSwitchRootBackend {
     }
 
     fn stat(&self, path: &str, follow: bool) -> io::Result<NodeInfo> {
-        let st = os_posix::stat(Path::new(path), follow)?;
-        Ok(NodeInfo {
-            dev: st.dev,
-            mode: st.mode,
-        })
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = if follow {
+                std::fs::metadata(path)?
+            } else {
+                std::fs::symlink_metadata(path)?
+            };
+            Ok(NodeInfo {
+                dev: meta.dev(),
+                mode: meta.mode(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let st = os_posix::stat(Path::new(path), follow)?;
+            Ok(NodeInfo {
+                dev: st.dev,
+                mode: st.mode,
+            })
+        }
     }
 
     fn readlink(&self, path: &str) -> io::Result<String> {
-        os_posix::readlinkat(None, Path::new(path))?
+        #[cfg(unix)]
+        let target = std::fs::read_link(path)?;
+        #[cfg(not(unix))]
+        let target = os_posix::readlinkat(None, Path::new(path))?;
+        target
             .into_os_string()
             .into_string()
             .map_err(|_| errno_io(Errno::EINVAL, "non-UTF8 symlink target"))
@@ -178,25 +197,34 @@ impl SwitchRootBackend for OsSwitchRootBackend {
         if let Some(parent) = Path::new(dst).parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(dst, &bytes)?;
-        os_posix::chmod(Path::new(dst), mode)?;
-        let st = os_posix::stat(Path::new(dst), false)?;
-        let info = NodeInfo {
-            dev: st.dev,
-            mode: st.mode,
+        // Publish only a complete executable. A failed retry leaves any retained shell intact.
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let (tmp, mut file) = loop {
+            let tmp = format!("{dst}.new-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+            match std::fs::File::create_new(&tmp) {
+                Ok(file) => break (tmp, file),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
         };
-        if !info.is_file() || !info.is_executable() {
-            let _ = std::fs::remove_file(dst);
-            return Err(errno_io(
-                Errno::EACCES,
-                "staged rescue binary is not an executable regular file",
-            ));
+        let staged = (|| {
+            file.write_all(&bytes)?;
+            drop(file);
+            os_posix::chmod(Path::new(&tmp), mode)?;
+            let st = os_posix::stat(Path::new(&tmp), false)?;
+            if !st.is_file() || st.mode & 0o111 == 0 || st.size != bytes.len() as u64 {
+                return Err(errno_io(
+                    Errno::EACCES,
+                    "incomplete staged rescue executable",
+                ));
+            }
+            std::fs::rename(&tmp, dst)
+        })();
+        if staged.is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
-        Ok(())
-    }
-
-    fn remove_file(&mut self, path: &str) -> io::Result<()> {
-        std::fs::remove_file(path)
+        staged
     }
 
     fn open_dir(&mut self, dirfd: Option<u32>, path: &str, nofollow: bool) -> io::Result<u32> {
@@ -404,8 +432,7 @@ fn join_newroot(newroot: &str, rel: &str) -> String {
 }
 
 fn is_valid_binary_header(header: &[u8]) -> bool {
-    (header.starts_with(b"\0asm") && header.len() >= 8)
-        || (header.starts_with(b"\x7fELF") && header.len() >= 4)
+    header.starts_with(b"\0asm") && header.len() >= 8
 }
 
 fn parse_shebang_interpreter(header: &[u8]) -> io::Result<String> {
@@ -420,18 +447,19 @@ fn parse_shebang_interpreter(header: &[u8]) -> io::Result<String> {
         }
         None => rest,
     };
+    if line_bytes.contains(&0) {
+        return Err(errno_io(Errno::ENOEXEC, "NUL in shebang line"));
+    }
     let line_bytes = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
     let line = std::str::from_utf8(line_bytes)
         .map_err(|_| errno_io(Errno::ENOEXEC, "shebang line is not valid UTF-8"))?;
     let trimmed = line.trim_start_matches([' ', '\t']);
     let interp = trimmed.split([' ', '\t']).next().unwrap_or("");
-    if interp.is_empty() || !interp.starts_with('/') {
-        return Err(errno_io(
-            Errno::ENOEXEC,
-            "shebang interpreter must be an absolute path",
-        ));
+    if interp.is_empty() {
+        return Err(errno_io(Errno::ENOEXEC, "missing shebang interpreter"));
     }
-    Ok(interp.to_string())
+    // Stage 2 starts with cwd at its root, including for relative interpreters.
+    Ok(join_newroot("/", interp))
 }
 
 /// Resolve `abs_path` strictly inside `newroot`, following relative and absolute symlinks without
@@ -550,6 +578,17 @@ fn preflight_validate_init(
         ));
     }
     Err(errno_io(Errno::ELOOP, "exceeded #! recursion limit"))
+}
+
+/// Apply the same Stage 2 executable admission rules to a bootstrapped root without a /usr DDI.
+pub(super) fn validate_native_init(newroot: &Path) -> io::Result<()> {
+    preflight_validate_init(
+        &OsSwitchRootBackend,
+        newroot
+            .to_str()
+            .ok_or_else(|| errno_io(Errno::EINVAL, "non-UTF8 root path"))?,
+        "/usr/bin/init",
+    )
 }
 
 /// Recursively unlink every non-mountpoint entry under `dirfd`, strictly checking `st_dev == root_dev`
@@ -685,71 +724,63 @@ pub(crate) fn switch_root_with(
     };
     backend.stage_rescue(STAGE1_RESCUE_SRC, &rescue_stage_dst, 0o700)?;
 
-    // Step 2: Detach Stage 1 `/usr` (`MNT_DETACH`) if mounted (never move Stage 1 `/usr` or `/tmp`),
-    // plus any optional `/sys` mount when `<newroot>/sys` is absent.
-    if let Ok(usr_info) = backend.stat("/usr", false)
-        && usr_info.dev != root_info.dev
-        && let Err(err) = backend.umount2("/usr", umount_flags::MNT_DETACH)
-    {
-        let _ = backend.remove_file(&rescue_stage_dst);
-        return Err(err);
-    }
-    for opt_dir in detach_optional {
-        let _ = backend.umount2(opt_dir, umount_flags::MNT_DETACH);
-    }
-
-    // Step 3: Open initial root (`/`) as a descriptor so Stage 1 tmpfs can be cleaned post-pivot.
-    let oldroot_fd = match backend.open_dir(None, "/", false) {
-        Ok(fd) => fd,
-        Err(err) => {
-            let _ = backend.remove_file(&rescue_stage_dst);
-            return Err(err);
-        }
-    };
+    let oldroot_fd = backend.open_dir(None, "/", false)?;
     let oldroot_dev = match backend.fstat_dir(oldroot_fd) {
         Ok(info) => info.dev,
         Err(err) => {
             let _ = backend.close_dir(oldroot_fd);
-            let _ = backend.remove_file(&rescue_stage_dst);
             return Err(err);
         }
     };
-
-    // Step 4: Move live mounts (`/proc`, `/dev` carrying `/dev/pts`, `/run`) onto `<newroot>`.
-    // Roll back completed moves on error BEFORE step 6 pivot.
-    let mut moved: Vec<(&str, String)> = Vec::new();
-    for (src, dst) in to_move {
-        if let Err(err) = backend.mount(Some(src), &dst, None, mount_flags::MS_MOVE, None) {
-            for (orig_src, moved_dst) in moved.into_iter().rev() {
-                let _ = backend.mount(Some(&moved_dst), orig_src, None, mount_flags::MS_MOVE, None);
-            }
-            let _ = backend.close_dir(oldroot_fd);
-            let _ = backend.remove_file(&rescue_stage_dst);
+    let mut detached_usr = false;
+    let mut moved = Vec::new();
+    let pivot = (|| {
+        if let Ok(usr_info) = backend.stat("/usr", false)
+            && usr_info.dev != root_info.dev
+        {
+            backend.umount2("/usr", umount_flags::MNT_DETACH)?;
+            detached_usr = true;
+        }
+        for opt_dir in detach_optional {
+            backend.umount2(opt_dir, umount_flags::MNT_DETACH)?;
+        }
+        for (src, dst) in to_move {
+            backend.mount(Some(src), &dst, None, mount_flags::MS_MOVE, None)?;
+            moved.push((src, dst));
+        }
+        backend.chdir(newroot)?;
+        if let Err(err) = backend.mount(Some("."), "/", None, mount_flags::MS_MOVE, None) {
+            let _ = backend.chdir("/");
             return Err(err);
         }
-        moved.push((src, dst));
-    }
-
-    // Steps 5–8: `chdir(<newroot>)`, `mount(".", "/", MS_MOVE)`, `chroot(".")`, `chdir("/")`.
-    if let Err(err) = backend.chdir(newroot) {
-        for (orig_src, moved_dst) in moved.into_iter().rev() {
-            let _ = backend.mount(Some(&moved_dst), orig_src, None, mount_flags::MS_MOVE, None);
+        Ok(())
+    })();
+    if let Err(err) = pivot {
+        let mut rescue_path = rescue_stage_dst;
+        for (src, dst) in moved.into_iter().rev() {
+            if backend
+                .mount(Some(&dst), src, None, mount_flags::MS_MOVE, None)
+                .is_err()
+                && src == "/run"
+            {
+                rescue_path = join_newroot(newroot, RETAINED_RESCUE_PATH);
+            }
         }
         let _ = backend.close_dir(oldroot_fd);
-        let _ = backend.remove_file(&rescue_stage_dst);
-        return Err(err);
-    }
-    if let Err(err) = backend.mount(Some("."), "/", None, mount_flags::MS_MOVE, None) {
-        let _ = backend.chdir("/");
-        for (orig_src, moved_dst) in moved.into_iter().rev() {
-            let _ = backend.mount(Some(&moved_dst), orig_src, None, mount_flags::MS_MOVE, None);
+        if detached_usr {
+            return exec_rescue(backend, &rescue_path, err);
         }
-        let _ = backend.close_dir(oldroot_fd);
-        let _ = backend.remove_file(&rescue_stage_dst);
         return Err(err);
     }
-    backend.chroot(".")?;
-    backend.chdir("/")?;
+    if let Err(err) = backend.chroot(".") {
+        let _ = backend.close_dir(oldroot_fd);
+        // cwd still pins the moved root, even if absolute names resolve from Stage 1.
+        return exec_rescue(backend, RETAINED_RESCUE_PATH.trim_start_matches('/'), err);
+    }
+    if let Err(err) = backend.chdir("/") {
+        let _ = backend.close_dir(oldroot_fd);
+        return exec_rescue(backend, RETAINED_RESCUE_PATH, err);
+    }
 
     // Step 9: Recursively unlink every non-mountpoint entry under `oldroot_fd` (strictly comparing
     // `st_dev == oldroot_dev` so traversal never crosses into `<newroot>`), then close `oldroot_fd`.
@@ -763,16 +794,23 @@ pub(crate) fn switch_root_with(
     argv.push(init_path.to_string());
     argv.extend(init_args.iter().cloned());
     let env = backend.current_env();
-    if let Err(init_err) = backend.execve(init_path, &argv, &env) {
-        eprintln!(
-            "switch_root: execve({init_path}) failed after pivot ({init_err}); transferring PID 1 to {RETAINED_RESCUE_PATH}"
-        );
-        let rescue_argv = vec![RETAINED_RESCUE_PATH.to_string(), "-i".to_string()];
-        return backend
-            .execve(RETAINED_RESCUE_PATH, &rescue_argv, &env)
-            .map_err(|_| init_err);
-    }
-    Ok(())
+    backend
+        .execve(init_path, &argv, &env)
+        .or_else(|err| exec_rescue(backend, RETAINED_RESCUE_PATH, err))
+}
+
+fn exec_rescue(
+    backend: &mut impl SwitchRootBackend,
+    path: &str,
+    cause: io::Error,
+) -> io::Result<()> {
+    eprintln!("switch_root: {cause}; transferring PID 1 to {path}");
+    let env = backend.current_env();
+    let argv = [RETAINED_RESCUE_PATH.to_string(), "-i".into()];
+    backend.execve(path, &argv, &env).map_err(|err| {
+        eprintln!("switch_root: rescue execve({path}) failed: {err}");
+        cause
+    })
 }
 
 pub(crate) fn run_with(
@@ -848,6 +886,7 @@ mod tests {
         sub_fds: BTreeMap<(u32, String), u32>,
         next_fd: u32,
         fail_move_src: Option<String>,
+        fail_step: Option<&'static str>,
         fail_execve_paths: BTreeSet<String>,
         steps: Vec<String>,
         unlinked: Vec<(u32, String, bool)>,
@@ -1010,6 +1049,7 @@ mod tests {
                 sub_fds,
                 next_fd: 100,
                 fail_move_src: None,
+                fail_step: None,
                 fail_execve_paths: BTreeSet::new(),
                 steps: Vec::new(),
                 unlinked: Vec::new(),
@@ -1067,12 +1107,6 @@ mod tests {
                 .push(format!("stage_rescue:{src}->{dst}:0o{mode:o}"));
             Ok(())
         }
-        fn remove_file(&mut self, path: &str) -> io::Result<()> {
-            self.files.remove(path);
-            self.nodes.remove(path);
-            self.steps.push(format!("remove_file:{path}"));
-            Ok(())
-        }
         fn open_dir(&mut self, dirfd: Option<u32>, path: &str, _nofollow: bool) -> io::Result<u32> {
             if let Some(dfd) = dirfd {
                 let fd = self
@@ -1081,6 +1115,9 @@ mod tests {
                     .copied()
                     .ok_or_else(|| errno_io(Errno::ENOENT, path))?;
                 return Ok(fd);
+            }
+            if self.fail_step == Some("open") {
+                return Err(errno_io(Errno::EIO, "failed to open old root"));
             }
             let fd = self.next_fd;
             self.next_fd += 1;
@@ -1147,10 +1184,16 @@ mod tests {
         }
         fn chdir(&mut self, path: &str) -> io::Result<()> {
             self.steps.push(format!("chdir:{path}"));
+            if path == "/" && self.fail_step == Some("chdir") {
+                return Err(errno_io(Errno::EIO, "chdir"));
+            }
             Ok(())
         }
         fn chroot(&mut self, path: &str) -> io::Result<()> {
             self.steps.push(format!("chroot:{path}"));
+            if self.fail_step == Some("chroot") {
+                return Err(errno_io(Errno::EIO, "chroot"));
+            }
             Ok(())
         }
         fn execve(
@@ -1179,8 +1222,8 @@ mod tests {
             mock.steps,
             vec![
                 "stage_rescue:/bin/sh->/run/os/.rescue:0o700",
-                "umount2:/usr:2",
                 "open_dir:/->100",
+                "umount2:/usr:2",
                 "mount:\"/proc\"->/sysroot/proc:0x2000",
                 "mount:\"/dev\"->/sysroot/dev:0x2000",
                 "mount:\"/run\"->/sysroot/run:0x2000",
@@ -1234,9 +1277,10 @@ mod tests {
         assert_eq!(os_posix::errno_of(&err), Some(Errno::EACCES));
         assert!(m4.steps.is_empty());
 
-        // Move failure on `/run` rolls back `/dev` and `/proc` and cleans up staged rescue!
+        // Move failure on `/run` rolls back `/dev` and `/proc` and preserves the staged rescue.
         let mut m5 = MockSwitchRoot::healthy_stage1();
         m5.fail_move_src = Some("/run".into());
+        m5.fail_execve_paths.insert(RETAINED_RESCUE_PATH.into());
         let err = switch_root_with("/sysroot", "/usr/bin/init", &[], &mut m5).unwrap_err();
         assert_eq!(os_posix::errno_of(&err), Some(Errno::EBUSY));
         assert!(
@@ -1247,10 +1291,7 @@ mod tests {
             m5.steps
                 .contains(&"mount:\"/sysroot/proc\"->/proc:0x2000".to_string())
         );
-        assert!(
-            m5.steps
-                .contains(&"remove_file:/run/os/.rescue".to_string())
-        );
+        assert_eq!(m5.files[RETAINED_RESCUE_PATH], m5.files[STAGE1_RESCUE_SRC]);
     }
 
     #[test]
@@ -1322,6 +1363,47 @@ mod tests {
             valid_script.steps.last().map(String::as_str),
             Some("execve:/usr/bin/init:/usr/bin/init")
         );
+    }
+
+    #[test]
+    fn elf_and_invalid_shebang_fail_before_staging_or_detaching() {
+        for header in [&b"\x7fELF\x01\0\0\0"[..], b"#!/usr/bin/init ignored\0arg\n"] {
+            let mut mock = MockSwitchRoot::healthy_stage1();
+            mock.files
+                .insert("/sysroot/usr/bin/init".into(), header.to_vec());
+            let err = switch_root_with("/sysroot", "/usr/bin/init", &[], &mut mock).unwrap_err();
+            assert_eq!(os_posix::errno_of(&err), Some(Errno::ENOEXEC));
+            assert!(mock.steps.is_empty());
+        }
+    }
+
+    #[test]
+    fn oldroot_open_failure_preserves_usr_and_staged_rescue() {
+        let mut mock = MockSwitchRoot::healthy_stage1();
+        mock.fail_step = Some("open");
+        assert!(switch_root_with("/sysroot", "/usr/bin/init", &[], &mut mock).is_err());
+        assert_eq!(mock.steps.len(), 1);
+        assert_eq!(
+            mock.files[RETAINED_RESCUE_PATH],
+            mock.files[STAGE1_RESCUE_SRC]
+        );
+    }
+
+    #[test]
+    fn failed_post_move_directory_changes_transfer_to_rescue_before_cleanup() {
+        for (step, path) in [
+            ("chroot", "run/os/.rescue"),
+            ("chdir", RETAINED_RESCUE_PATH),
+        ] {
+            let mut mock = MockSwitchRoot::healthy_stage1();
+            mock.fail_step = Some(step);
+            switch_root_with("/sysroot", "/usr/bin/init", &[], &mut mock).unwrap();
+            assert!(mock.unlinked.is_empty());
+            assert!(mock.steps.ends_with(&[
+                "close_dir:100".into(),
+                format!("execve:{path}:{RETAINED_RESCUE_PATH} -i")
+            ]));
+        }
     }
 
     #[test]

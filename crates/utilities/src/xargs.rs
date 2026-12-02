@@ -113,7 +113,25 @@ fn delimiter(value: &str) -> io::Result<u8> {
     }
 }
 fn size(args: &[String]) -> usize {
-    args.iter().map(|arg| arg.len() + 1).sum()
+    args.iter().fold(0usize, |n, arg| {
+        n.saturating_add(arg.len()).saturating_add(1)
+    })
+}
+
+fn expand(command: &[String], token: &str, item: &str) -> io::Result<Vec<String>> {
+    let mut remaining = LIMIT;
+    for arg in command {
+        let matches = arg.matches(token).count();
+        // Matches are non-overlapping, so their original bytes fit in the argument.
+        let literal = arg.len() - matches * token.len();
+        remaining = matches
+            .checked_mul(item.len())
+            .and_then(|n| remaining.checked_sub(n))
+            .and_then(|n| n.checked_sub(literal))
+            .and_then(|n| n.checked_sub(1)) // terminating NUL
+            .ok_or_else(|| io::Error::other("expanded command exceeds process limit"))?;
+    }
+    Ok(command.iter().map(|arg| arg.replace(token, item)).collect())
 }
 
 /// Return both xargs' status and whether it must stop consuming input.
@@ -187,13 +205,7 @@ pub fn run(args: &[String]) -> io::Result<i32> {
     while let Some(item) = input.next()? {
         seen = true;
         if let Some(replace) = &options.replace {
-            let expanded: Vec<_> = command
-                .iter()
-                .map(|arg| arg.replace(replace, &item))
-                .collect();
-            if size(&expanded) > LIMIT {
-                return Err(io::Error::other("expanded command exceeds process limit"));
-            }
+            let expanded = expand(&command, replace, &item)?;
             let (code, stop) = execute(&expanded, options.open_tty, options.verbose);
             if stop {
                 return Ok(code);
@@ -237,6 +249,15 @@ pub fn run(args: &[String]) -> io::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn replacement_budget_counts_all_arguments_and_their_terminators() {
+        let args = ["echo".into(), "♀♀".into()];
+        let item = "a".repeat((LIMIT - 6) / 2);
+        assert_eq!(size(&expand(&args, "♀", &item).unwrap()), LIMIT);
+        assert!(expand(&args, "♀", &(item + "b")).is_err());
+        assert_eq!(expand(&args, "♀", "").unwrap(), ["echo", ""]);
+        assert!(expand(&["x".repeat(LIMIT - 1)], "x", &"a".repeat(LIMIT - 1)).is_err());
+    }
     fn collect(input: &[u8], delimiter: Delimiter) -> io::Result<Vec<String>> {
         let mut items = Items {
             input: io::BufReader::with_capacity(1, input),

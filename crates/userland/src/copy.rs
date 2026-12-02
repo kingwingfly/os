@@ -15,6 +15,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What cp's options ask of each copy.
+#[derive(Default)]
 struct Options {
     recursive: bool,
     /// Links below copied as links, and a file's names kept together (-d, -a).
@@ -62,8 +63,8 @@ enum Step {
 
 struct Copier {
     options: Options,
-    /// The copy made of each file with several names, by its inode (-d, -a).
-    seen: BTreeMap<u64, (String, String)>,
+    /// The copy made of each file with several names, by filesystem and inode (-d, -a).
+    seen: BTreeMap<(u64, u64), (String, String)>,
     /// Directories made, or merged into, to finish once what they hold is copied: their mode
     /// may forbid writing in them.
     dirs: Vec<(Item, bool)>,
@@ -196,7 +197,7 @@ impl Copier {
         let mut walked = BTreeSet::new();
         while let Some(at) = todo.pop() {
             let top = items[at].clone();
-            if !walked.insert(top.stat.ino) {
+            if !walked.insert((top.stat.dev, top.stat.ino)) {
                 io.fail(format!(
                     "cp: {}: directory causes a cycle",
                     quote(&top.shown_from)
@@ -288,9 +289,28 @@ impl Copier {
                 })
                 .cloned()
                 .collect();
-            self.level(sys, io, level).await;
+            // Later names of a hard-linked file depend on the first successful copy.
+            // Keep independent operations batched, and retry the next name if one fails.
+            let mut rest = level.as_slice();
+            while !rest.is_empty() {
+                let mut pending = BTreeSet::new();
+                let end = rest
+                    .iter()
+                    .position(|item| {
+                        self.hard_link_key(&item.stat).is_some_and(|key| {
+                            !self.seen.contains_key(&key) && !pending.insert(key)
+                        })
+                    })
+                    .unwrap_or(rest.len());
+                self.level(sys, io, &rest[..end]).await;
+                rest = &rest[end..];
+            }
             start = end;
         }
+    }
+
+    fn hard_link_key(&self, stat: &Stat) -> Option<(u64, u64)> {
+        (self.options.links && stat.is_file() && stat.nlink > 1).then_some((stat.dev, stat.ino))
     }
 
     /// What is done with each item of a level, given what is at its destination.
@@ -317,13 +337,10 @@ impl Copier {
                     continue;
                 }
             };
-            let first = (self.options.links && source.is_file() && source.nlink > 1)
-                .then(|| self.seen.get(&source.ino).map(|(to, _)| to.clone()))
-                .flatten();
-            if self.options.links && source.is_file() && source.nlink > 1 && first.is_none() {
-                self.seen
-                    .insert(source.ino, (item.to.clone(), item.shown_to.clone()));
-            }
+            let first = self
+                .hard_link_key(source)
+                .and_then(|key| self.seen.get(&key))
+                .map(|(to, _)| to.clone());
             let Some(existing) = existing else {
                 steps.push(match first {
                     Some(first) => Step::Link {
@@ -336,26 +353,27 @@ impl Copier {
                 });
                 continue;
             };
-            let failure = if existing.ino == source.ino && !source.is_dir() {
-                Some(format!(
-                    "cp: {} and {} are the same file",
-                    quote(&item.shown_from),
-                    quote(&item.shown_to)
-                ))
-            } else if source.is_dir() && !existing.is_dir() {
-                Some(format!(
-                    "cp: cannot overwrite non-directory {} with directory {}",
-                    quote(&item.shown_to),
-                    quote(&item.shown_from)
-                ))
-            } else if !source.is_dir() && existing.is_dir() {
-                Some(format!(
-                    "cp: cannot overwrite directory {} with non-directory",
-                    quote(&item.shown_to)
-                ))
-            } else {
-                None
-            };
+            let failure =
+                if (existing.dev, existing.ino) == (source.dev, source.ino) && !source.is_dir() {
+                    Some(format!(
+                        "cp: {} and {} are the same file",
+                        quote(&item.shown_from),
+                        quote(&item.shown_to)
+                    ))
+                } else if source.is_dir() && !existing.is_dir() {
+                    Some(format!(
+                        "cp: cannot overwrite non-directory {} with directory {}",
+                        quote(&item.shown_to),
+                        quote(&item.shown_from)
+                    ))
+                } else if !source.is_dir() && existing.is_dir() {
+                    Some(format!(
+                        "cp: cannot overwrite directory {} with non-directory",
+                        quote(&item.shown_to)
+                    ))
+                } else {
+                    None
+                };
             if let Some(failure) = failure {
                 io.fail(failure);
                 self.status = 1;
@@ -383,11 +401,24 @@ impl Copier {
             } else {
                 // A file is written through a link to one, as open(2) writes; not one leading
                 // nowhere.
-                if existing.is_link() && stat(sys, &item.to).await.is_err() {
-                    io.fail(format!(
-                        "cp: not writing through dangling symlink {}",
-                        quote(&item.shown_to)
-                    ));
+                if existing.is_link() {
+                    match stat(sys, &item.to).await {
+                        Ok(target) if (target.dev, target.ino) == (source.dev, source.ino) => {
+                            io.fail(format!(
+                                "cp: {} and {} are the same file",
+                                quote(&item.shown_from),
+                                quote(&item.shown_to)
+                            ));
+                        }
+                        Err(_) => io.fail(format!(
+                            "cp: not writing through dangling symlink {}",
+                            quote(&item.shown_to)
+                        )),
+                        Ok(_) => {
+                            steps.push(Step::File { replace: true });
+                            continue;
+                        }
+                    }
                     self.status = 1;
                     steps.push(Step::Skip);
                     continue;
@@ -423,8 +454,8 @@ impl Copier {
         self.status = 1;
     }
 
-    async fn level(&mut self, sys: &impl Sys, io: &mut Io<'_>, level: Vec<Item>) {
-        let steps = self.steps(sys, io, &level).await;
+    async fn level(&mut self, sys: &impl Sys, io: &mut Io<'_>, level: &[Item]) {
+        let steps = self.steps(sys, io, level).await;
         // Names made, and descriptors opened: a call or two an item, in one batch.
         let mut made: Vec<Call> = Vec::new();
         let mut spans = Vec::with_capacity(level.len());
@@ -693,12 +724,20 @@ impl Copier {
             }
         }
         // Other names of files copied, once those are whole.
-        for (item, step) in level.iter().zip(&steps) {
+        for ((item, step), &success) in level.iter().zip(&steps).zip(&copied) {
+            if success
+                && matches!(step, Step::File { .. })
+                && let Some(key) = self.hard_link_key(&item.stat)
+            {
+                self.seen
+                    .insert(key, (item.to.clone(), item.shown_to.clone()));
+            }
             if let Step::Link { first, .. } = step {
                 cleanup.push(Call::Link {
                     from: first.clone(),
                     to: item.to.clone(),
-                    follow: false,
+                    // The first file may have been written through a destination symlink.
+                    follow: true,
                 });
             }
         }
@@ -716,7 +755,7 @@ impl Copier {
                 Err(error) => {
                     let first = self
                         .seen
-                        .get(&item.stat.ino)
+                        .get(&(item.stat.dev, item.stat.ino))
                         .map(|(_, shown)| shown.clone())
                         .unwrap_or_default();
                     io.fail(format!(
@@ -746,7 +785,7 @@ impl Copier {
                     !item.stat.is_dir()
                         && !item.stat.is_link()
                         && matches!(step, Step::File { .. })
-                        && fds[*index].is_some()
+                        && copied[*index]
                 })
                 .map(|((item, _), _)| item.clone())
                 .collect();
@@ -903,5 +942,215 @@ fn open_writing(item: &Item, replace: bool) -> Call {
         size: Some(item.stat.size),
         sha256: None,
         version: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    #[derive(Default)]
+    struct CopyFs {
+        calls: RefCell<Vec<Call>>,
+    }
+
+    fn file(dev: u64) -> Stat {
+        Stat {
+            dev,
+            ino: 7,
+            nlink: 2,
+            mode: abi::S_IFREG | 0o644,
+            ..Stat::default()
+        }
+    }
+
+    impl Sys for CopyFs {
+        async fn batch(&self, calls: Vec<Call>) -> Vec<Result<Value, Error>> {
+            let results = calls
+                .iter()
+                .map(|call| {
+                    Ok(match call {
+                        Call::Lstat { path } if path == "/to/existing" => {
+                            serde_json::json!(file(99))
+                        }
+                        Call::Lstat { path } if path == "/to/back-to-source" => {
+                            serde_json::json!(Stat {
+                                dev: 1,
+                                ino: 600,
+                                mode: abi::S_IFLNK | 0o777,
+                                ..Default::default()
+                            })
+                        }
+                        Call::Stat { path } if path == "/to/back-to-source" => {
+                            serde_json::json!(file(1))
+                        }
+                        Call::Lstat { .. } => return Err(Errno::ENOENT.into()),
+                        Call::Open { path, .. } => serde_json::json!(Opened {
+                            fd: if path == "/to/fail" { 9 } else { 8 },
+                            created: path.starts_with("/to/"),
+                            ..Default::default()
+                        }),
+                        Call::Ioctl {
+                            fd,
+                            request: FICLONE,
+                            ..
+                        } if fd.number() == 9 => return Err(Errno::EIO.into()),
+                        Call::Ioctl {
+                            request: FICLONE, ..
+                        }
+                        | Call::Close { .. }
+                        | Call::Unlink { .. }
+                        | Call::Link { .. } => Value::Null,
+                        Call::Getdents { path, .. } if path == "/from/root" => {
+                            serde_json::json!([abi::Dirent {
+                                name: "mounted".into(),
+                                stat: Some(Stat {
+                                    mode: abi::S_IFLNK | 0o777,
+                                    ..Stat::default()
+                                })
+                            }])
+                        }
+                        Call::Stat { path } if path == "/from/root/mounted" => {
+                            serde_json::json!(Stat {
+                                mode: abi::S_IFDIR,
+                                ..file(2)
+                            })
+                        }
+                        Call::Getdents { path, .. } if path == "/from/root/mounted" => {
+                            serde_json::json!([abi::Dirent {
+                                name: "child".into(),
+                                stat: Some(file(2))
+                            }])
+                        }
+                        other => panic!("unexpected copy call {other:?}"),
+                    })
+                })
+                .collect();
+            self.calls.borrow_mut().extend(calls);
+            results
+        }
+        async fn read(&self, _: &str) -> Result<Vec<u8>, Error> {
+            unreachable!("these files support FICLONE")
+        }
+    }
+
+    fn ready<F: Future>(future: F) -> F::Output {
+        let Poll::Ready(value) = std::pin::pin!(future)
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("in-memory filesystem unexpectedly blocked")
+        };
+        value
+    }
+
+    fn copier() -> Copier {
+        Copier {
+            options: Options {
+                links: true,
+                follow_below: true,
+                ..Default::default()
+            },
+            seen: BTreeMap::new(),
+            dirs: vec![],
+            failed: BTreeSet::new(),
+            status: 0,
+        }
+    }
+
+    fn io() -> Io<'static> {
+        Io {
+            args: vec![],
+            cwd: "/".into(),
+            home: "/".into(),
+            now: 0,
+            stdin: None,
+            out: String::new(),
+            err: vec![],
+            found: vec![],
+            cancelled: &|| false,
+            ask: &|_| Box::pin(async { None }),
+        }
+    }
+
+    fn item(name: &str, dev: u64) -> Item {
+        Item {
+            from: format!("/from/{name}"),
+            to: format!("/to/{name}"),
+            stat: file(dev),
+            shown_from: name.into(),
+            shown_to: name.into(),
+            depth: 0,
+        }
+    }
+
+    #[test]
+    fn equal_inodes_on_distinct_devices_are_copied_and_walked() {
+        let fs = CopyFs::default();
+        let mut copier = copier();
+        let mut io = io();
+        ready(copier.copy(&fs, &mut io, vec![item("existing", 1), item("other", 2)]));
+        let calls = fs.calls.borrow();
+        assert_eq!(copier.status, 0, "{:?}", io.err);
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| matches!(
+                    c,
+                    Call::Ioctl {
+                        request: FICLONE,
+                        ..
+                    }
+                ))
+                .count(),
+            2
+        );
+        assert!(!calls.iter().any(|c| matches!(c, Call::Link { .. })));
+        drop(calls);
+        let mut root = item("root", 1);
+        root.stat.mode = abi::S_IFDIR;
+        let walked = ready(copier.gather(&fs, &mut io, root)).unwrap();
+        assert!(walked.iter().any(|i| i.from == "/from/root/mounted/child"));
+        assert_eq!(copier.status, 0, "{:?}", io.err);
+    }
+
+    #[test]
+    fn same_file_through_a_destination_symlink_is_never_opened_for_writing() {
+        let fs = CopyFs::default();
+        let mut copier = copier();
+        ready(copier.copy(&fs, &mut io(), vec![item("back-to-source", 1)]));
+        assert_eq!(copier.status, 1);
+        assert!(copier.seen.is_empty());
+        assert!(
+            !fs.calls
+                .borrow()
+                .iter()
+                .any(|c| matches!(c, Call::Open { .. }))
+        );
+    }
+
+    #[test]
+    fn skipped_and_failed_destinations_never_become_hard_link_sources() {
+        let fs = CopyFs::default();
+        let mut copier = copier();
+        copier.options.no_clobber = true;
+        let items = ["existing", "fail", "good", "alias"]
+            .map(|n| item(n, 1))
+            .to_vec();
+        ready(copier.copy(&fs, &mut io(), items));
+        assert_eq!(copier.status, 1);
+        assert_eq!(copier.seen[&(1, 7)].0, "/to/good");
+        let calls = fs.calls.borrow();
+        let links: Vec<_> = calls
+            .iter()
+            .filter_map(|c| match c {
+                Call::Link { from, to, .. } => Some((from.as_str(), to.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(links, [("/to/good", "/to/alias")]);
     }
 }

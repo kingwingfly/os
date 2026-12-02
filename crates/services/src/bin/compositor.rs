@@ -25,7 +25,7 @@ use std::{
     io::Write,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 static STOP: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "wasi")]
@@ -520,12 +520,9 @@ fn run() -> Result<()> {
     let mut owners = BTreeMap::new();
     while !STOP.load(Ordering::Acquire) {
         for _ in 0..MAX_SURFACES {
-            if clients.len() >= MAX_SURFACES {
-                break;
-            }
             match listener.accept_flags(SOCK_NONBLOCK | SOCK_CLOEXEC) {
                 Ok((socket, peer)) => {
-                    if clients.contains_key(&peer.pid) {
+                    if !core.accept_peer(peer, Instant::now()) {
                         continue;
                     }
                     if let Ok(grants) =
@@ -555,7 +552,9 @@ fn run() -> Result<()> {
             }
         }
         clients.retain(|&pid, c| {
-            if c.service(&mut core, &display, &directory).is_err() {
+            if core.hello_expired(pid, Instant::now())
+                || c.service(&mut core, &display, &directory).is_err()
+            {
                 core.client_gone(pid);
                 false
             } else {

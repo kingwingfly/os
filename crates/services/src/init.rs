@@ -23,10 +23,20 @@ mod notify;
 #[cfg_attr(not(target_os = "wasi"), allow(dead_code))]
 mod helpers {
     use abi::Errno;
-    use os_services::graph::{CLOUD_DEVICE_INSTANCES, UnitGraph};
-    use os_services::unit::{ResourceLimits, UnitSpec};
+    use os_services::control::{
+        ControlRequest, ControlResponse, MAX_CONTROL_FRAME_BYTES, PeerCred, UnitStatusView,
+        authorize_control, decode_request_frame, encode_response_frame,
+    };
+    use os_services::graph::{CLOUD_DEVICE_INSTANCES, GraphError, UnitGraph};
+    use os_services::manager::{ManagerAction, ServiceManager, UnitState};
+    use os_services::unit::{
+        FailurePolicy, ResourceLimits, UnitKind, UnitSpec, split_template_instance,
+    };
     use std::collections::BTreeMap;
-    use std::io;
+    use std::fs;
+    use std::io::{self, Read, Write};
+    use std::path::Path;
+    use std::time::{Duration, Instant};
 
     /// Path where Stage 1 `switch_root` retains a verified rescue binary across the pivot.
     /// Stage 2 PID 1 unlinks it cleanly on startup once PID 1 is alive.
@@ -35,54 +45,484 @@ mod helpers {
     /// Targets unmounted by PID 1 during `CloseCleanRoot`.
     pub const SHUTDOWN_UNMOUNT_TARGETS: &[&str] = &["/mnt/cloud", "/tmp", "/usr"];
 
-    /// Build the system unit graph from default + on-disk specs, ensuring that when
-    /// `default_uid != 0`, `user-session@<default_uid>.service` is instantiated and ordered/required
-    /// BEFORE `multi-user.target` so `MarkBootHealthy` cannot fire until the user session is ready.
+    #[derive(Clone, Default)]
+    struct FailedUnit {
+        message: String,
+        enabled: bool,
+        required: bool,
+        wanted_by: Vec<String>,
+    }
+
+    impl FailedUnit {
+        fn status(&self, name: &str) -> UnitStatusView {
+            let kind = if name.ends_with(".target") {
+                UnitKind::Target
+            } else if name.ends_with(".mount") {
+                UnitKind::Mount
+            } else {
+                UnitKind::Service
+            };
+            UnitStatusView {
+                name: name.to_owned(),
+                kind,
+                state: UnitState::Failed.as_str().into(),
+                enabled: self.enabled,
+                pid: None,
+                attempts: 0,
+                status_text: None,
+                last_error: Some(self.message.clone()),
+            }
+        }
+    }
+
+    #[derive(Default)]
+    pub struct FailedUnits(BTreeMap<String, FailedUnit>);
+
+    impl FailedUnits {
+        fn record(&mut self, name: String, message: String, replaced: Option<UnitSpec>) {
+            eprintln!("init: {name}: {message}");
+            let failure = self.0.entry(name).or_default();
+            failure.message = message;
+            if let Some(spec) = replaced {
+                // Retain activation metadata for status and the boot health barrier.
+                // No executable or grant from the shadowed unit enters the runnable graph.
+                failure.enabled = spec.enabled;
+                failure.required = spec.failure_policy == FailurePolicy::Required;
+                failure.wanted_by = spec.wanted_by;
+            }
+        }
+
+        fn get(&self, unit: &str, graph: &UnitGraph) -> Option<&FailedUnit> {
+            self.0.get(unit).or_else(|| {
+                if graph.unit(unit).is_some() {
+                    return None;
+                }
+                let (template, _) = split_template_instance(unit)?;
+                self.0.get(&template)
+            })
+        }
+
+        pub fn permits_boot_health(&self, manager: &ServiceManager) -> bool {
+            if !self.0.values().any(|f| f.required) {
+                return true;
+            }
+            let graph = manager.graph();
+            let Ok(plan) = graph.start_plan_for_with_enabled("multi-user.target", true, |name| {
+                manager.unit_runtime(name).is_some_and(|r| r.enabled)
+            }) else {
+                return false;
+            };
+            !self.0.iter().any(|(name, f)| {
+                f.required
+                    && plan.iter().any(|root| {
+                        (f.enabled && f.wanted_by.contains(root))
+                            || graph.unit(root).is_some_and(|s| s.wants.contains(name))
+                    })
+            })
+        }
+
+        pub fn boot_target(
+            &self,
+            manager: &mut ServiceManager,
+            target: &str,
+        ) -> Result<(), String> {
+            if !self.0.contains_key(target) {
+                manager.boot_target(target).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        }
+    }
+
+    pub fn load_units_from_dir(
+        dir: &Path,
+        units: &mut BTreeMap<String, UnitSpec>,
+        failed: &mut FailedUnits,
+        manager_uid: u32,
+        packaged: bool,
+    ) -> Result<(), String> {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("read {}: {e}", dir.display())),
+        };
+        let mut paths = Vec::new();
+        for entry in entries {
+            let path = entry
+                .map_err(|e| format!("read {}: {e}", dir.display()))?
+                .path();
+            if path.extension().is_some_and(|e| e == "json")
+                && !path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .starts_with('.')
+            {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+        for path in paths {
+            let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+            let canonical = [".service", ".mount", ".target"]
+                .iter()
+                .any(|s| stem.ends_with(s));
+            let mut name = if canonical {
+                stem.to_string()
+            } else {
+                format!("{stem}.service")
+            };
+            let result = (|| {
+                let mut bytes = Vec::new();
+                fs::File::open(&path)
+                    .and_then(|f| {
+                        f.take(os_services::unit::MAX_UNIT_SPEC_BYTES as u64 + 1)
+                            .read_to_end(&mut bytes)
+                    })
+                    .map_err(|e| e.to_string())?;
+                if !canonical {
+                    // Older manifests may use an arbitrary JSON filename. Recover the declared
+                    // identity even when other fields fail schema or manager validation.
+                    #[derive(serde::Deserialize)]
+                    struct Identity {
+                        name: String,
+                    }
+                    if let Ok(id) = serde_json::from_slice::<Identity>(&bytes) {
+                        name = id.name;
+                    }
+                }
+                let spec = UnitSpec::parse_json(&bytes)?;
+                if spec.name != name {
+                    return Err(format!("manifest declares '{}' for '{name}'", spec.name));
+                }
+                if packaged
+                    && spec.grant.export_impersonate
+                    && let Some(builtin) = units.get(&name)
+                    && builtin.grant.export_impersonate
+                    && serde_json::to_value(builtin).map_err(|e| e.to_string())?
+                        == serde_json::to_value(&spec).map_err(|e| e.to_string())?
+                {
+                    // The release image serializes the compiled catalog without its private
+                    // provenance bit. Only the exact packaged copy can reuse that catalog entry.
+                    return Ok(builtin.clone());
+                }
+                spec.authorize_for_manager(manager_uid)
+                    .map_err(|e| e.to_string())?;
+                Ok(spec)
+            })();
+            match result {
+                Ok(spec) => {
+                    failed.0.remove(&name);
+                    units.insert(name, spec);
+                }
+                Err(error) => {
+                    let replaced = units.remove(&name);
+                    failed.record(
+                        name,
+                        format!("invalid override {}: {error}", path.display()),
+                        replaced,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Remove invalid graph members and their hard dependents so healthy units and the
+    // control socket remain available even when a boot target itself failed to load.
+    pub fn build_graph(
+        mut units: BTreeMap<String, UnitSpec>,
+        failed: &mut FailedUnits,
+    ) -> Result<UnitGraph, String> {
+        loop {
+            match UnitGraph::build(units.values().cloned().collect()) {
+                Ok(graph) => return Ok(graph),
+                Err(e) => {
+                    let message = e.to_string();
+                    let names = match e {
+                        GraphError::UnknownDependency { unit, .. } => vec![unit],
+                        GraphError::Cycle(names) if !names.is_empty() => names,
+                        _ => return Err(message),
+                    };
+                    for name in names {
+                        if let Some(spec) = units.remove(&name) {
+                            failed.record(name, message.clone(), Some(spec));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub fn build_system_graph(
         default_uid: u32,
         mut by_name: BTreeMap<String, UnitSpec>,
+        failed: &mut FailedUnits,
     ) -> Result<UnitGraph, String> {
         let user_session =
             (default_uid != 0).then(|| format!("user-session@{default_uid}.service"));
-        if let Some(ref us) = user_session {
-            if let Some(tmpl) = by_name.get_mut("user-session@.service") {
-                // Defensively strip legacy `multi-user.target` ordering from older unit files.
-                tmpl.after.retain(|dep| dep != "multi-user.target");
+        for name in user_session.iter().cloned().chain(
+            CLOUD_DEVICE_INSTANCES
+                .iter()
+                .map(|d| format!("devattach@{d}.service")),
+        ) {
+            if by_name.contains_key(&name) || failed.0.contains_key(&name) {
+                continue;
             }
-            if !by_name.contains_key(us)
-                && let Some(tmpl) = by_name.get("user-session@.service").cloned()
-            {
-                let concrete = tmpl.instantiate(&default_uid.to_string())?;
-                by_name.insert(concrete.name.clone(), concrete);
+            let (template, instance) = split_template_instance(&name).unwrap();
+            if let Some(tmpl) = by_name.get(&template) {
+                match tmpl.instantiate(&instance) {
+                    Ok(spec) => {
+                        by_name.insert(name, spec);
+                    }
+                    Err(e) => failed.record(name, e, Some(tmpl.clone())),
+                }
+            } else if let Some(e) = failed.0.get(&template) {
+                failed.0.insert(name, e.clone());
             }
+        }
+        if let Some(us) = user_session {
             if let Some(multi_user) = by_name.get_mut("multi-user.target") {
-                if !multi_user.after.contains(us) {
+                if !multi_user.after.contains(&us) {
                     multi_user.after.push(us.clone());
                 }
-                if !multi_user.requires.contains(us) {
+                if !multi_user.requires.contains(&us) {
                     multi_user.requires.push(us.clone());
                 }
             }
             if let Some(cloud_mount) = by_name.get_mut("cloud.mount")
-                && !cloud_mount.after.contains(us)
+                && !cloud_mount.after.contains(&us)
             {
-                cloud_mount.after.push(us.clone());
+                cloud_mount.after.push(us);
+            }
+        }
+        build_graph(by_name, failed)
+    }
+
+    pub fn apply_enabled_overrides_map(
+        graph: &mut UnitGraph,
+        overrides: &BTreeMap<String, bool>,
+        failed: &mut FailedUnits,
+    ) {
+        for (unit, &enabled) in overrides {
+            if let Some(failure) = failed.0.get_mut(unit) {
+                failure.enabled = enabled;
+            } else if failed.get(unit, graph).is_none() {
+                let _ = graph.set_unit_enabled(unit, enabled);
+            }
+        }
+    }
+
+    pub fn read_enabled_overrides(path: &Path) -> Result<BTreeMap<String, bool>, String> {
+        match fs::read(path) {
+            Ok(raw) => {
+                serde_json::from_slice(&raw).map_err(|e| format!("parse {}: {e}", path.display()))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(e) => Err(format!("read {}: {e}", path.display())),
+        }
+    }
+
+    pub(super) fn write_enabled_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        fs::create_dir_all(parent)?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".enabled.tmp.{stamp:x}.{seq}"));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        let result = written.and_then(|()| fs::rename(&tmp, path));
+        if result.is_err() {
+            let _ = fs::remove_file(tmp);
+        }
+        result
+    }
+
+    pub fn save_enabled_override(path: &Path, unit: &str, enabled: bool) -> Result<(), String> {
+        let mut map = read_enabled_overrides(path)?;
+        map.insert(unit.to_owned(), enabled);
+        let bytes = serde_json::to_vec_pretty(&map).map_err(|e| e.to_string())?;
+        write_enabled_file(path, &bytes).map_err(|e| format!("save {}: {e}", path.display()))
+    }
+
+    fn control_error(errno: Errno, message: String) -> (ControlResponse, Vec<ManagerAction>) {
+        (ControlResponse::Error { errno, message }, Vec::new())
+    }
+
+    pub fn dispatch_control(
+        manager: &mut ServiceManager,
+        failed: &FailedUnits,
+        path: Option<&Path>,
+        peer: PeerCred,
+        req: ControlRequest,
+        now_ms: u64,
+    ) -> (ControlResponse, Vec<ManagerAction>) {
+        use ControlRequest::*;
+        if let Err(e) = authorize_control(manager.manager_uid(), peer, &req) {
+            return control_error(e.errno, e.to_string());
+        }
+        let name = match &req {
+            Start { unit }
+            | Stop { unit }
+            | Restart { unit }
+            | Enable { unit }
+            | Disable { unit }
+            | Status { unit: Some(unit) } => Some(unit),
+            RegisterUnit { spec } => Some(&spec.name),
+            _ => None,
+        };
+        if let Some(unit) = name
+            && let Some(failure) = failed.get(unit, manager.graph())
+        {
+            if matches!(req, Status { .. }) {
+                return (
+                    ControlResponse::Unit {
+                        unit: failure.status(unit),
+                    },
+                    Vec::new(),
+                );
+            }
+            return control_error(Errno::EINVAL, format!("{unit} failed: {}", failure.message));
+        }
+        let toggle = match &req {
+            Enable { unit } | Disable { unit } => Some((
+                unit.clone(),
+                matches!(req, Enable { .. }),
+                manager.unit_runtime(unit).map(|rt| rt.enabled),
+            )),
+            _ => None,
+        };
+        let (mut response, actions) = manager.handle_control(peer, req, now_ms);
+        if let ControlResponse::Units { units } = &mut response {
+            units.extend(failed.0.iter().map(|(name, failure)| failure.status(name)));
+        }
+        if let Some((unit, enabled, previous)) = toggle
+            && matches!(response, ControlResponse::Ok { .. })
+        {
+            let result = path
+                .ok_or_else(|| "missing enablement file path".to_owned())
+                .and_then(|path| save_enabled_override(path, &unit, enabled));
+            if let Err(e) = result {
+                // The manager may just have instantiated a template. Its graph spec
+                // still holds the original flag, independent of the runtime toggle.
+                let previous =
+                    previous.unwrap_or_else(|| manager.graph().unit(&unit).unwrap().enabled);
+                let undo = if previous {
+                    Enable { unit }
+                } else {
+                    Disable { unit }
+                };
+                manager.handle_control(peer, undo, now_ms);
+                return control_error(Errno::EIO, e);
+            }
+        }
+        (response, actions)
+    }
+
+    pub const MAX_CONTROL_CLIENTS: usize = 32;
+    pub const CONTROL_CLIENTS_PER_UID: usize = 4;
+    pub const ACCEPTS_PER_TICK: usize = 8;
+    const CONTROL_IO_CHUNK: usize = 4096;
+    pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
+
+    pub struct ControlClient {
+        pub peer: PeerCred,
+        deadline: Instant,
+        rx: Vec<u8>,
+        tx: Vec<u8>,
+        sent: usize,
+    }
+
+    pub fn admit_control<S>(clients: &[(S, ControlClient)], uid: u32, manager_uid: u32) -> bool {
+        (manager_uid == 0 || uid == manager_uid)
+            && clients.len() < MAX_CONTROL_CLIENTS
+            && clients.iter().filter(|(_, c)| c.peer.uid == uid).count() < CONTROL_CLIENTS_PER_UID
+    }
+
+    impl ControlClient {
+        pub fn new(peer: PeerCred, now: Instant) -> Self {
+            Self {
+                peer,
+                deadline: now + CONTROL_TIMEOUT,
+                rx: Vec::new(),
+                tx: Vec::new(),
+                sent: 0,
             }
         }
 
-        let mut graph =
-            UnitGraph::build(by_name.into_values().collect()).map_err(|e| e.to_string())?;
-        for dev in CLOUD_DEVICE_INSTANCES {
-            let _ = graph.instantiate_template(&format!("devattach@{dev}.service"));
-        }
-        Ok(graph)
-    }
-
-    /// Apply persisted unit enablement overrides onto a fully instantiated [`UnitGraph`],
-    /// including pre-instantiated and on-demand template instances (`devattach@snd.service`, etc.).
-    pub fn apply_enabled_overrides_map(graph: &mut UnitGraph, overrides: &BTreeMap<String, bool>) {
-        for (unit, &enabled) in overrides {
-            let _ = graph.set_unit_enabled(unit, enabled);
+        // One receive and one send per client per tick. A trickle of bytes never
+        // extends the receive deadline, and a partially sent response is never replayed.
+        pub fn service(
+            &mut self,
+            now: Instant,
+            recv: impl FnOnce(&mut [u8]) -> Result<usize, Errno>,
+            send: impl FnOnce(&[u8]) -> Result<usize, Errno>,
+            dispatch: impl FnOnce(PeerCred, ControlRequest) -> ControlResponse,
+        ) -> bool {
+            if now >= self.deadline {
+                return false;
+            }
+            if self.tx.is_empty() {
+                let mut buf = [0; CONTROL_IO_CHUNK];
+                let limit = buf.len().min(MAX_CONTROL_FRAME_BYTES + 1 - self.rx.len());
+                let request = match recv(&mut buf[..limit]) {
+                    Ok(0) if self.rx.is_empty() => return false,
+                    Ok(0) => decode_request_frame(&self.rx),
+                    Ok(n) => {
+                        let newline = buf[..n].iter().position(|&b| b == b'\n');
+                        let end = newline.map_or(n, |i| i + 1);
+                        if self.rx.len() + end > MAX_CONTROL_FRAME_BYTES {
+                            Err(abi::Error::because(
+                                Errno::E2BIG,
+                                "control request too large",
+                            ))
+                        } else {
+                            self.rx.extend_from_slice(&buf[..end]);
+                            if newline.is_none() {
+                                return true;
+                            }
+                            decode_request_frame(&self.rx)
+                        }
+                    }
+                    Err(Errno::EAGAIN | Errno::EINTR) => return true,
+                    Err(_) => return false,
+                };
+                let response = match request {
+                    Ok(req) => dispatch(self.peer, req),
+                    Err(e) => ControlResponse::Error {
+                        errno: e.errno,
+                        message: e.to_string(),
+                    },
+                };
+                self.tx = match encode_response_frame(&response) {
+                    Ok(tx) => tx,
+                    Err(e) => encode_response_frame(&ControlResponse::Error {
+                        errno: e.errno,
+                        message: e.to_string(),
+                    })
+                    .expect("bounded frame encoding error"),
+                };
+                self.rx = Vec::new();
+                self.deadline = now + CONTROL_TIMEOUT;
+            }
+            let end = (self.sent + CONTROL_IO_CHUNK).min(self.tx.len());
+            match send(&self.tx[self.sent..end]) {
+                Ok(0) => false,
+                Ok(n) => {
+                    self.sent += n;
+                    self.sent < self.tx.len()
+                }
+                Err(Errno::EAGAIN | Errno::EINTR) => true,
+                Err(_) => false,
+            }
         }
     }
 
@@ -154,6 +594,14 @@ mod helpers {
             }
         }
         Err(format!("user '{user_spec}' not found in /etc/passwd"))
+    }
+
+    pub fn exportd_identity(passwd: &str) -> Result<(u32, u32), String> {
+        let (uid, gid) = lookup_passwd_uid_gid(passwd, "exportd")?;
+        if uid == 0 {
+            return Err("exportd requires a non-root account".into());
+        }
+        Ok((uid, gid))
     }
 
     /// Minimal filesystem status needed to verify `/run/user/<uid>` ownership and mode.
@@ -401,10 +849,12 @@ mod helpers {
 #[cfg(target_os = "wasi")]
 mod runtime {
     use crate::helpers::{
-        CgroupOps, DirStat, RETAINED_RESCUE_PATH, SHUTDOWN_UNMOUNT_TARGETS, UserRuntimeDirOps,
-        apply_fstab_mounts, build_system_graph, ensure_user_mode_runtime_dir, format_shutdown_record,
-        lookup_passwd_uid_gid, prepare_user_runtime_dir, setup_service_cgroup,
-        unmount_shutdown_targets,
+        ACCEPTS_PER_TICK, CgroupOps, ControlClient, DirStat, FailedUnits, RETAINED_RESCUE_PATH,
+        SHUTDOWN_UNMOUNT_TARGETS, UserRuntimeDirOps, admit_control, apply_enabled_overrides_map,
+        apply_fstab_mounts, build_graph, build_system_graph, dispatch_control,
+        ensure_user_mode_runtime_dir, exportd_identity, format_shutdown_record,
+        load_units_from_dir, lookup_passwd_uid_gid, prepare_user_runtime_dir,
+        read_enabled_overrides, setup_service_cgroup, unmount_shutdown_targets,
     };
     use crate::notify::{Notification, notify_socket_ready};
     use abi::{Call, CgroupLifetime, Creds, Errno};
@@ -413,16 +863,13 @@ mod runtime {
     };
     use os_posix::socket::{
         MSG_DONTWAIT, MSG_NOSIGNAL, SOCK_CLOEXEC, SOCK_NONBLOCK, UnixDatagram, UnixListener,
-        UnixStream,
     };
     use os_services::control::{
-        ControlResponse, MAX_CONTROL_FRAME_BYTES, MAX_NOTIFY_DATAGRAM_BYTES, PeerCred,
-        SYSTEM_CONTROL_SOCKET, SYSTEM_NOTIFY_SOCKET, decode_request_frame, encode_response_frame,
+        MAX_NOTIFY_DATAGRAM_BYTES, PeerCred, SYSTEM_CONTROL_SOCKET, SYSTEM_NOTIFY_SOCKET,
         user_manager_socket,
     };
     use os_services::graph::{UnitGraph, default_system_units};
     use os_services::manager::{ManagerAction, ServiceManager, ShutdownMode};
-    use os_services::unit::UnitSpec;
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::Path;
@@ -522,65 +969,6 @@ mod runtime {
         1000
     }
 
-    fn load_units_from_dir(dir: &str, out: &mut BTreeMap<String, UnitSpec>) {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return;
-        };
-        let mut paths: Vec<_> = entries
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| !n.starts_with('.'))
-                    && p.extension().is_some_and(|ext| ext == "json")
-            })
-            .collect();
-        paths.sort();
-        for path in paths {
-            let Ok(bytes) = fs::read(&path) else {
-                continue;
-            };
-            if let Ok(spec) = UnitSpec::parse_json(&bytes) {
-                if spec.grant.export_impersonate {
-                    eprintln!(
-                        "init: {}: EPERM: export impersonation requires the built-in exportd unit",
-                        path.display()
-                    );
-                    continue;
-                }
-                out.insert(spec.name.clone(), spec);
-            }
-        }
-    }
-
-    fn apply_enabled_overrides_to_graph(path: &str, graph: &mut UnitGraph) {
-        let Ok(raw) = fs::read(path) else {
-            return;
-        };
-        let Ok(map) = serde_json::from_slice::<BTreeMap<String, bool>>(&raw) else {
-            return;
-        };
-        super::helpers::apply_enabled_overrides_map(graph, &map);
-    }
-
-    fn save_enabled_override(path: &str, unit: &str, enabled: bool) {
-        if let Some(parent) = Path::new(path).parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let mut map = fs::read(path)
-            .ok()
-            .and_then(|raw| serde_json::from_slice::<BTreeMap<String, bool>>(&raw).ok())
-            .unwrap_or_default();
-        map.insert(unit.to_owned(), enabled);
-        if let Ok(bytes) = serde_json::to_vec_pretty(&map) {
-            let tmp = format!("{path}.tmp");
-            if fs::write(&tmp, &bytes).is_ok() {
-                let _ = fs::rename(&tmp, path);
-            }
-        }
-    }
-
     struct OsRuntimeOps;
 
     impl UserRuntimeDirOps for OsRuntimeOps {
@@ -659,76 +1047,57 @@ mod runtime {
         }
     }
 
-    fn load_system_graph(default_uid: u32) -> Result<UnitGraph, String> {
-        let mut by_name = BTreeMap::new();
-        for spec in default_system_units() {
-            by_name.insert(spec.name.clone(), spec);
+    fn apply_enabled_file(path: &Path, graph: &mut UnitGraph, failed: &mut FailedUnits) {
+        match read_enabled_overrides(path) {
+            Ok(map) => apply_enabled_overrides_map(graph, &map, failed),
+            Err(e) => eprintln!("init: {e}"),
         }
-        load_units_from_dir("/usr/lib/os/units", &mut by_name);
-        load_units_from_dir("/etc/services", &mut by_name);
-        let mut graph = build_system_graph(default_uid, by_name)?;
-        apply_enabled_overrides_to_graph("/etc/services/.enabled.json", &mut graph);
-        Ok(graph)
     }
 
-    fn load_user_graph(home: &str) -> Result<UnitGraph, String> {
-        let mut by_name = os_services::graph::default_user_units()
+    fn load_system_graph(default_uid: u32) -> Result<(UnitGraph, FailedUnits), String> {
+        let mut units = default_system_units()
             .into_iter()
-            .map(|unit| (unit.name.clone(), unit))
+            .map(|u| (u.name.clone(), u))
             .collect();
-        if !home.is_empty() {
-            load_units_from_dir(&format!("{home}/.config/os/units"), &mut by_name);
-        }
-        let mut graph =
-            UnitGraph::build(by_name.into_values().collect()).map_err(|e| e.to_string())?;
-        if !home.is_empty() {
-            apply_enabled_overrides_to_graph(
-                &format!("{home}/.config/os/units/.enabled.json"),
-                &mut graph,
-            );
-        }
-        Ok(graph)
+        let mut failed = FailedUnits::default();
+        load_units_from_dir(
+            Path::new("/usr/lib/os/units"),
+            &mut units,
+            &mut failed,
+            0,
+            true,
+        )?;
+        load_units_from_dir(
+            Path::new("/etc/services"),
+            &mut units,
+            &mut failed,
+            0,
+            false,
+        )?;
+        let mut graph = build_system_graph(default_uid, units, &mut failed)?;
+        apply_enabled_file(
+            Path::new("/etc/services/.enabled.json"),
+            &mut graph,
+            &mut failed,
+        );
+        Ok((graph, failed))
     }
 
-    fn read_control_frame(stream: &UnixStream) -> Result<Vec<u8>, Errno> {
-        let mut data = Vec::new();
-        let mut buf = [0u8; 4096];
-        for _ in 0..200 {
-            match stream.recv(&mut buf, MSG_DONTWAIT) {
-                Ok(0) => break,
-                Ok(n) => {
-                    data.extend_from_slice(&buf[..n]);
-                    if data.len() > MAX_CONTROL_FRAME_BYTES {
-                        return Err(Errno::E2BIG);
-                    }
-                    if data.ends_with(b"\n") {
-                        break;
-                    }
-                }
-                Err(Errno::EAGAIN) => {
-                    if !data.is_empty() && data.ends_with(b"\n") {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                Err(Errno::EINTR) => continue,
-                Err(e) => return Err(e),
-            }
+    fn load_user_graph(home: &str, uid: u32) -> Result<(UnitGraph, FailedUnits), String> {
+        let mut units = os_services::graph::default_user_units()
+            .into_iter()
+            .map(|u| (u.name.clone(), u))
+            .collect();
+        let mut failed = FailedUnits::default();
+        let dir = Path::new(home).join(".config/os/units");
+        if !home.is_empty() {
+            load_units_from_dir(&dir, &mut units, &mut failed, uid, false)?;
         }
-        Ok(data)
-    }
-
-    fn write_control_frame(stream: &UnixStream, frame: &[u8]) {
-        let mut written = 0;
-        while written < frame.len() {
-            match stream.send(&frame[written..], MSG_NOSIGNAL) {
-                Ok(0) => break,
-                Ok(n) => written += n,
-                Err(Errno::EINTR) => continue,
-                Err(Errno::EAGAIN) => std::thread::sleep(Duration::from_millis(2)),
-                Err(_) => break,
-            }
+        let mut graph = build_graph(units, &mut failed)?;
+        if !home.is_empty() {
+            apply_enabled_file(&dir.join(".enabled.json"), &mut graph, &mut failed);
         }
+        Ok((graph, failed))
     }
 
     fn run_devattach(device: &str) -> Result<(), String> {
@@ -748,6 +1117,7 @@ mod runtime {
     fn execute_actions(
         actions: Vec<ManagerAction>,
         manager: &mut ServiceManager,
+        failed: &FailedUnits,
         live: &mut BTreeMap<String, LiveUnit>,
         is_system: bool,
         user_home: Option<&str>,
@@ -947,7 +1317,7 @@ mod runtime {
                     }]);
                 }
                 ManagerAction::MarkBootHealthy => {
-                    if is_system {
+                    if is_system && failed.permits_boot_health(manager) {
                         ensure_dir_mode("/run/os", 0o755);
                         let _ = fs::write("/run/os/boot-healthy", "{\"healthy\":true}\n");
                     }
@@ -977,12 +1347,21 @@ mod runtime {
 
     fn run_manager_loop(
         mut manager: ServiceManager,
+        failed: FailedUnits,
         control_sock: UnixListener,
         notify_sock: UnixDatagram,
         is_system: bool,
         user_home: Option<&str>,
     ) -> Result<(), String> {
         let mut live: BTreeMap<String, LiveUnit> = BTreeMap::new();
+        let mut clients = Vec::new();
+        let enabled_path = if is_system {
+            Some(std::path::PathBuf::from("/etc/services/.enabled.json"))
+        } else {
+            user_home
+                .filter(|h| !h.is_empty())
+                .map(|h| Path::new(h).join(".config/os/units/.enabled.json"))
+        };
         let clock = Instant::now();
         let now_ms = || clock.elapsed().as_millis().min(u64::MAX as u128) as u64;
         let mut notify_buf = vec![0u8; MAX_NOTIFY_DATAGRAM_BYTES];
@@ -997,7 +1376,15 @@ mod runtime {
             let stop_sig = STOP.load(Ordering::SeqCst);
             if stop_sig != 0 && manager.shutdown_mode() == ShutdownMode::None {
                 let actions = manager.begin_local_shutdown(now);
-                if execute_actions(actions, &mut manager, &mut live, is_system, user_home, now) {
+                if execute_actions(
+                    actions,
+                    &mut manager,
+                    &failed,
+                    &mut live,
+                    is_system,
+                    user_home,
+                    now,
+                ) {
                     return Ok(());
                 }
             }
@@ -1031,6 +1418,7 @@ mod runtime {
                             if execute_actions(
                                 actions,
                                 &mut manager,
+                                &failed,
                                 &mut live,
                                 is_system,
                                 user_home,
@@ -1062,6 +1450,7 @@ mod runtime {
                         if execute_actions(
                             actions,
                             &mut manager,
+                            &failed,
                             &mut live,
                             is_system,
                             user_home,
@@ -1074,7 +1463,7 @@ mod runtime {
             }
 
             // 3. Drain non-blocking `NOTIFY_SOCKET` datagrams authenticated via kernel `SO_PEERCRED`.
-            loop {
+            for _ in 0..32 {
                 match notify_sock.recv_with_cred(&mut notify_buf, 0, MSG_DONTWAIT) {
                     Ok((n, _, raw_cred, _)) if n > 0 => {
                         let cred = PeerCred {
@@ -1116,80 +1505,12 @@ mod runtime {
                 // Readiness timeout or child exit handles failure cleanly.
             }
 
-            // 5. Accept & process framed JSON control connections with kernel `SO_PEERCRED`.
-            loop {
-                match control_sock.accept_flags(SOCK_CLOEXEC | SOCK_NONBLOCK) {
-                    Ok((stream, raw_cred)) => {
-                        let cred = PeerCred {
-                            pid: raw_cred.pid,
-                            uid: raw_cred.uid,
-                            gid: raw_cred.gid,
-                        };
-                        let parsed_req = read_control_frame(&stream)
-                            .and_then(|raw| decode_request_frame(&raw).map_err(|e| e.errno));
-                        let persist_toggle = match &parsed_req {
-                            Ok(os_services::control::ControlRequest::Enable { unit }) => {
-                                Some((unit.clone(), true))
-                            }
-                            Ok(os_services::control::ControlRequest::Disable { unit }) => {
-                                Some((unit.clone(), false))
-                            }
-                            _ => None,
-                        };
-                        let (resp, actions) = match parsed_req {
-                            Ok(req) => manager.handle_control(cred, req, now_ms()),
-                            Err(errno) => (
-                                ControlResponse::Error {
-                                    errno,
-                                    message: format!("invalid control request ({})", errno.text()),
-                                },
-                                Vec::new(),
-                            ),
-                        };
-                        if matches!(resp, ControlResponse::Ok { .. })
-                            && let Some((unit_name, enabled)) = persist_toggle
-                        {
-                            if is_system {
-                                save_enabled_override(
-                                    "/etc/services/.enabled.json",
-                                    &unit_name,
-                                    enabled,
-                                );
-                            } else if let Some(home) = user_home
-                                && !home.is_empty()
-                            {
-                                save_enabled_override(
-                                    &format!("{home}/.config/os/units/.enabled.json"),
-                                    &unit_name,
-                                    enabled,
-                                );
-                            }
-                        }
-                        if let Ok(encoded) = encode_response_frame(&resp) {
-                            write_control_frame(&stream, &encoded);
-                        }
-                        if execute_actions(
-                            actions,
-                            &mut manager,
-                            &mut live,
-                            is_system,
-                            user_home,
-                            now_ms(),
-                        ) {
-                            return Ok(());
-                        }
-                    }
-                    Err(Errno::EAGAIN) => break,
-                    Err(Errno::EINTR) => continue,
-                    Err(_) => break,
-                }
-            }
-
-            // 6. Advance DAG state machine (starts, stops, backoffs, timeouts, shutdown barrier).
+            // 5. Advance DAG state machine (starts, stops, backoffs, timeouts, shutdown barrier).
             let actions = manager.tick(now_ms());
             if execute_actions(
                 actions,
                 &mut manager,
+                &failed,
                 &mut live,
                 is_system,
                 user_home,
@@ -1198,6 +1519,63 @@ mod runtime {
                 return Ok(());
             }
             if manager.is_shutdown_complete() {
+                return Ok(());
+            }
+
+            // 6. Bound both accept work and total I/O, including repeated EINTR.
+            for _ in 0..ACCEPTS_PER_TICK {
+                match control_sock.accept_flags(SOCK_CLOEXEC | SOCK_NONBLOCK) {
+                    Ok((stream, raw))
+                        if admit_control(&clients, raw.uid, manager.manager_uid()) =>
+                    {
+                        let peer = PeerCred {
+                            pid: raw.pid,
+                            uid: raw.uid,
+                            gid: raw.gid,
+                        };
+                        clients.push((stream, ControlClient::new(peer, Instant::now())));
+                    }
+                    Ok(_) | Err(Errno::EINTR) => {}
+                    Err(_) => break,
+                }
+            }
+            let mut exiting = false;
+            clients.retain_mut(|(stream, client)| {
+                if exiting {
+                    return false;
+                }
+                let mut actions = Vec::new();
+                let keep = client.service(
+                    Instant::now(),
+                    |buf| stream.recv(buf, MSG_DONTWAIT),
+                    |buf| stream.send(buf, MSG_DONTWAIT | MSG_NOSIGNAL),
+                    |peer, req| {
+                        let (response, pending) = dispatch_control(
+                            &mut manager,
+                            &failed,
+                            enabled_path.as_deref(),
+                            peer,
+                            req,
+                            now_ms(),
+                        );
+                        actions = pending;
+                        response
+                    },
+                );
+                if !actions.is_empty() {
+                    exiting = execute_actions(
+                        actions,
+                        &mut manager,
+                        &failed,
+                        &mut live,
+                        is_system,
+                        user_home,
+                        now_ms(),
+                    );
+                }
+                keep
+            });
+            if exiting {
                 return Ok(());
             }
 
@@ -1269,20 +1647,16 @@ mod runtime {
 
             let control_sock = UnixListener::bind(&control_path)
                 .map_err(|e| format!("bind {control_path}: {}", e.text()))?;
-            let _ = control_sock.set_nonblocking(true);
+            control_sock.set_nonblocking(true).map_err(|e| e.text().to_owned())?;
             chmod_path(&control_path, 0o600);
 
-            let graph = load_user_graph(&creds.home)?;
+            let (graph, failed) = load_user_graph(&creds.home, creds.uid)?;
             let mut manager =
                 ServiceManager::new_user(creds.uid, graph).map_err(|e| e.to_string())?;
-            manager
-                .boot_target("mountd.service")
-                .map_err(|e| e.to_string())?;
-            manager
-                .boot_target("exportd.service")
-                .map_err(|e| e.to_string())?;
+            failed.boot_target(&mut manager, "mountd.service")?;
+            failed.boot_target(&mut manager, "exportd.service")?;
             let _ = notify_socket_ready(Some(&format!("user manager ready (uid {})", creds.uid)));
-            return run_manager_loop(manager, control_sock, notify_sock, false, Some(&creds.home));
+            return run_manager_loop(manager, failed, control_sock, notify_sock, false, Some(&creds.home));
         }
 
         // System PID 1 mode.
@@ -1299,35 +1673,7 @@ mod runtime {
         ensure_dir_mode("/run/user", 0o755);
         let mut dirs = OsRuntimeOps;
         let passwd = fs::read_to_string("/etc/passwd").map_err(|e| e.to_string())?;
-        // An existing writable root may predate the dedicated locked service account.
-        let (uid, gid) = if passwd.lines().any(|row| row.starts_with("exportd:")) {
-            lookup_passwd_uid_gid(&passwd, "exportd")?
-        } else {
-            let result = os_posix::batch(&[Call::Useradd {
-                name: "exportd".into(),
-                create_home: false,
-                home: Some("/nonexistent".into()),
-                group: None,
-                groups: None,
-                password: None,
-                short_password: false,
-            }])
-            .map_err(|e| e.to_string())?;
-            result
-                .results
-                .into_iter()
-                .next()
-                .ok_or("missing useradd result")?
-                .into_result()
-                .map_err(|e| e.to_string())?;
-            lookup_passwd_uid_gid(
-                &fs::read_to_string("/etc/passwd").map_err(|e| e.to_string())?,
-                "exportd",
-            )?
-        };
-        if uid == 0 {
-            return Err("exportd requires a non-root account".into());
-        }
+        let (uid, gid) = exportd_identity(&passwd)?;
         for (path, mode) in [
             ("/run/mount", 0o755),
             ("/run/kubelet", 0o755),
@@ -1355,16 +1701,16 @@ mod runtime {
 
         let control_sock = UnixListener::bind(SYSTEM_CONTROL_SOCKET)
             .map_err(|e| format!("bind {SYSTEM_CONTROL_SOCKET}: {}", e.text()))?;
-        let _ = control_sock.set_nonblocking(true);
+        control_sock
+            .set_nonblocking(true)
+            .map_err(|e| e.text().to_owned())?;
         chmod_path(SYSTEM_CONTROL_SOCKET, 0o666);
 
         let default_uid = resolve_default_uid();
-        let graph = load_system_graph(default_uid)?;
+        let (graph, failed) = load_system_graph(default_uid)?;
         let mut manager = ServiceManager::new_system(graph).map_err(|e| e.to_string())?;
-        manager
-            .boot_target("multi-user.target")
-            .map_err(|e| e.to_string())?;
-        run_manager_loop(manager, control_sock, notify_sock, true, None)
+        failed.boot_target(&mut manager, "multi-user.target")?;
+        run_manager_loop(manager, failed, control_sock, notify_sock, true, None)
     }
 }
 
@@ -1383,25 +1729,385 @@ fn main() {
 mod tests {
     use super::helpers::*;
     use abi::Errno;
-    use os_services::graph::default_system_units;
+    use os_services::control::{
+        ControlRequest, ControlResponse, MAX_CONTROL_FRAME_BYTES, PeerCred, decode_response_frame,
+    };
+    use os_services::graph::{default_system_units, default_user_units};
+    use os_services::manager::ServiceManager;
     use os_services::unit::ResourceLimits;
     use std::collections::BTreeMap;
+    use std::fs;
     use std::io;
+    use std::path::Path;
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    fn test_dir(label: &str) -> std::path::PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("init-{label}-{stamp}"));
+        fs::create_dir(&dir).unwrap();
+        dir
+    }
 
     fn os_err(errno: Errno) -> io::Error {
         io::Error::other(os_posix::OsCallError(abi::Error::new(errno)))
     }
 
     #[test]
-    fn build_system_graph_requires_user_session_before_multi_user_even_with_legacy_unit() {
-        let mut by_name = BTreeMap::new();
-        for mut spec in default_system_units() {
-            if spec.name == "user-session@.service" {
-                spec.after.push("multi-user.target".into());
+    fn control_client_fragmented_request_and_blocked_partial_reply() {
+        let now = Instant::now();
+        let peer = PeerCred {
+            uid: 12,
+            pid: 88,
+            gid: 13,
+        };
+        let mut c = ControlClient::new(peer, now);
+        assert!(c.service(
+            now,
+            |_| Err(Errno::EAGAIN),
+            |_| unreachable!(),
+            |_, _| unreachable!()
+        ));
+        let first = br#"{"op":"li"#;
+        assert!(c.service(
+            now,
+            |buf| {
+                buf[..first.len()].copy_from_slice(first);
+                Ok(first.len())
+            },
+            |_| unreachable!(),
+            |_, _| unreachable!()
+        ));
+        let response = ControlResponse::Ok {
+            message: Some("x".repeat(8192)),
+        };
+        assert!(c.service(
+            now,
+            |buf| {
+                buf[..5].copy_from_slice(b"st\"}\n");
+                Ok(5)
+            },
+            |_| Err(Errno::EAGAIN),
+            |p, req| {
+                assert_eq!(p, peer);
+                assert_eq!(req, ControlRequest::List);
+                response.clone()
             }
+        ));
+        let mut wire = Vec::new();
+        while c.service(
+            now,
+            |_| unreachable!(),
+            |buf| {
+                assert!(buf.len() <= 4096);
+                let n = buf.len().min(123);
+                wire.extend_from_slice(&buf[..n]);
+                Ok(n)
+            },
+            |_, _| unreachable!(),
+        ) {}
+        assert_eq!(decode_response_frame(&wire).unwrap(), response);
+    }
+
+    #[test]
+    fn control_caps_deadlines_and_oversize_frames() {
+        let now = Instant::now();
+        let mut clients = Vec::new();
+        for i in 0..MAX_CONTROL_CLIENTS {
+            let uid = (i / CONTROL_CLIENTS_PER_UID) as u32;
+            assert!(admit_control(&clients, uid, 0));
+            clients.push((
+                (),
+                ControlClient::new(
+                    PeerCred {
+                        uid,
+                        ..Default::default()
+                    },
+                    now,
+                ),
+            ));
+            if i == CONTROL_CLIENTS_PER_UID - 1 {
+                assert!(!admit_control(&clients, uid, 0));
+                assert!(admit_control(&clients, 100, 100));
+                assert!(!admit_control(&clients, 100, 101));
+            }
+        }
+        assert!(!admit_control(&clients, 100, 0));
+        let c = &mut clients[0].1;
+        assert!(c.service(
+            now,
+            |b| {
+                b[0] = b'{';
+                Ok(1)
+            },
+            |_| unreachable!(),
+            |_, _| unreachable!()
+        ));
+        assert!(!c.service(
+            now + CONTROL_TIMEOUT,
+            |_| unreachable!(),
+            |_| unreachable!(),
+            |_, _| unreachable!()
+        ));
+
+        let c = &mut clients[1].1;
+        let mut received = 0;
+        while received < MAX_CONTROL_FRAME_BYTES {
+            assert!(c.service(
+                now,
+                |b| {
+                    b.fill(b' ');
+                    received += b.len();
+                    Ok(b.len())
+                },
+                |_| unreachable!(),
+                |_, _| unreachable!()
+            ));
+        }
+        assert!(c.service(
+            now,
+            |b| {
+                assert_eq!(b.len(), 1);
+                b[0] = b'x';
+                Ok(1)
+            },
+            |b| {
+                assert!(matches!(
+                    decode_response_frame(b),
+                    Ok(ControlResponse::Error {
+                        errno: Errno::E2BIG,
+                        ..
+                    })
+                ));
+                Err(Errno::EAGAIN)
+            },
+            |_, _| unreachable!()
+        ));
+        assert!(!c.service(
+            now + CONTROL_TIMEOUT,
+            |_| unreachable!(),
+            |_| unreachable!(),
+            |_, _| unreachable!()
+        ));
+    }
+
+    #[test]
+    fn invalid_overrides_are_failed_and_cannot_be_activated() {
+        let dir = test_dir("failed-units");
+        let mut units: BTreeMap<_, _> = default_system_units()
+            .into_iter()
+            .map(|u| (u.name.clone(), u))
+            .collect();
+        let mut failed = FailedUnits::default();
+        let export = serde_json::to_vec(&units["exportd.service"]).unwrap();
+        fs::write(dir.join("exportd.service.json"), &export).unwrap();
+        load_units_from_dir(&dir, &mut units, &mut failed, 0, true).unwrap();
+        assert!(units["exportd.service"].authorize_for_manager(0).is_ok());
+        fs::write(dir.join("netd.service.json"), "{").unwrap();
+        fs::write(
+            dir.join("bad-version.json"),
+            r#"{"name":"kubelet.service","kind":"service","version":55}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("devattach@snd.service.json"), "{}").unwrap();
+        load_units_from_dir(&dir, &mut units, &mut failed, 0, false).unwrap();
+        let graph = build_system_graph(1000, units, &mut failed).unwrap();
+        let mut manager = ServiceManager::new_system(graph).unwrap();
+        assert!(!failed.permits_boot_health(&manager));
+        for unit in [
+            "exportd.service",
+            "netd.service",
+            "kubelet.service",
+            "devattach@snd.service",
+        ] {
+            assert!(manager.graph().unit(unit).is_none());
+            let status = ControlRequest::Status {
+                unit: Some(unit.into()),
+            };
+            let (resp, _) =
+                dispatch_control(&mut manager, &failed, None, PeerCred::default(), status, 0);
+            let ControlResponse::Unit { unit: status } = resp else {
+                panic!("missing status for {unit}");
+            };
+            assert_eq!(status.name, unit);
+            assert_eq!(status.state, "failed");
+            assert!(status.last_error.as_deref().unwrap().contains(".json"));
+            let (resp, actions) = dispatch_control(
+                &mut manager,
+                &failed,
+                None,
+                PeerCred::default(),
+                ControlRequest::Start { unit: unit.into() },
+                0,
+            );
+            assert!(actions.is_empty());
+            assert!(matches!(
+                resp,
+                ControlResponse::Error {
+                    errno: Errno::EINVAL,
+                    ..
+                }
+            ));
+        }
+        let (resp, _) = dispatch_control(
+            &mut manager,
+            &failed,
+            None,
+            PeerCred::default(),
+            ControlRequest::List,
+            0,
+        );
+        let ControlResponse::Units { units } = resp else {
+            panic!("missing unit list");
+        };
+        assert!(units.iter().filter(|s| s.state == "failed").count() >= 4);
+        let mut units = default_user_units()
+            .into_iter()
+            .map(|u| (u.name.clone(), u))
+            .collect();
+        let mut failed = FailedUnits::default();
+        load_units_from_dir(&dir, &mut units, &mut failed, 1000, false).unwrap();
+        let graph = build_graph(units, &mut failed).unwrap();
+        assert!(graph.unit("exportd.service").is_none());
+        let mut manager = ServiceManager::new_user(1000, graph).unwrap();
+        let peer = PeerCred {
+            uid: 1000,
+            ..Default::default()
+        };
+        let (resp, _) = dispatch_control(
+            &mut manager,
+            &failed,
+            None,
+            peer,
+            ControlRequest::Start {
+                unit: "exportd.service".into(),
+            },
+            0,
+        );
+        assert!(
+            matches!(resp, ControlResponse::Error { message, .. } if message.contains("impersonation"))
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn enablement_is_atomic_and_failed_persistence_restores_the_original_flag() {
+        let dir = test_dir("enablement");
+        let path = dir.join(".enabled.json");
+        let _ = fs::remove_file(&path);
+        save_enabled_override(&path, "first.service", true).unwrap();
+        save_enabled_override(&path, "second.service", false).unwrap();
+        assert_eq!(
+            read_enabled_overrides(&path).unwrap(),
+            BTreeMap::from([
+                ("first.service".into(), true),
+                ("second.service".into(), false)
+            ])
+        );
+        fs::create_dir_all(dir.join("directory")).unwrap();
+        assert!(write_enabled_file(&dir.join("directory"), b"{}").is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+
+        let mut failed = FailedUnits::default();
+        let units = default_system_units()
+            .into_iter()
+            .map(|u| (u.name.clone(), u))
+            .collect();
+        let graph = build_system_graph(0, units, &mut failed).unwrap();
+        let mut manager = ServiceManager::new_system(graph).unwrap();
+        let unit = "kubelet.service";
+        let enable = || ControlRequest::Enable { unit: unit.into() };
+        let disable = || ControlRequest::Disable { unit: unit.into() };
+        let toggle = |m: &mut ServiceManager, req, p: &Path| {
+            dispatch_control(m, &failed, Some(p), PeerCred::default(), req, 0).0
+        };
+        assert!(matches!(
+            toggle(&mut manager, enable(), &path),
+            ControlResponse::Ok { .. }
+        ));
+        assert!(read_enabled_overrides(&path).unwrap()[unit]);
+        fs::write(&path, b"broken json").unwrap();
+        for req in [disable(), enable()] {
+            assert!(matches!(
+                toggle(&mut manager, req, &path),
+                ControlResponse::Error { .. }
+            ));
+            assert!(manager.unit_runtime(unit).unwrap().enabled);
+            assert_eq!(fs::read(&path).unwrap(), b"broken json");
+        }
+        fs::write(&path, b"{}").unwrap();
+        assert!(matches!(
+            toggle(&mut manager, disable(), &path),
+            ControlResponse::Ok { .. }
+        ));
+        assert!(!read_enabled_overrides(&path).unwrap()[unit]);
+        fs::write(&path, b"invalid").unwrap();
+        assert!(matches!(
+            toggle(&mut manager, enable(), &path),
+            ControlResponse::Error { .. }
+        ));
+        assert!(!manager.unit_runtime(unit).unwrap().enabled);
+        let instance = "devattach@extra.service";
+        assert!(manager.unit_runtime(instance).is_none());
+        let req = ControlRequest::Disable {
+            unit: instance.into(),
+        };
+        assert!(matches!(
+            toggle(&mut manager, req, &dir.join("directory")),
+            ControlResponse::Error { .. }
+        ));
+        assert!(manager.unit_runtime(instance).unwrap().enabled);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cyclic_user_session_ordering_is_reported_as_a_failure() {
+        let mut units: BTreeMap<_, _> = default_system_units()
+            .into_iter()
+            .map(|u| (u.name.clone(), u))
+            .collect();
+        units
+            .get_mut("user-session@.service")
+            .unwrap()
+            .after
+            .push("multi-user.target".into());
+        let mut failed = FailedUnits::default();
+        let graph = build_system_graph(1000, units, &mut failed).unwrap();
+        let mut manager = ServiceManager::new_system(graph).unwrap();
+        let (resp, _) = dispatch_control(
+            &mut manager,
+            &failed,
+            None,
+            PeerCred::default(),
+            ControlRequest::Start {
+                unit: "user-session@1000.service".into(),
+            },
+            0,
+        );
+        assert!(
+            matches!(resp, ControlResponse::Error { message, .. } if message.contains("cycle"))
+        );
+    }
+
+    #[test]
+    fn exportd_requires_a_provisioned_nonroot_account() {
+        assert!(exportd_identity("root:x:0:0:root:/:/bin/sh").is_err());
+        assert!(exportd_identity("exportd:x:0:0::/:").is_err());
+        assert_eq!(
+            exportd_identity("exportd:x:77:88::/nonexistent:").unwrap(),
+            (77, 88)
+        );
+    }
+
+    #[test]
+    fn build_system_graph_requires_user_session_before_multi_user() {
+        let mut by_name = BTreeMap::new();
+        for spec in default_system_units() {
             by_name.insert(spec.name.clone(), spec);
         }
-        let graph = build_system_graph(1000, by_name).unwrap();
+        let graph = build_system_graph(1000, by_name, &mut FailedUnits::default()).unwrap();
         let order = graph.start_order();
         let pos = |n: &str| order.iter().position(|u| u == n).unwrap();
         assert!(pos("local-fs.target") < pos("user-session@1000.service"));
@@ -1628,12 +2334,12 @@ mod tests {
         for spec in default_system_units() {
             by_name.insert(spec.name.clone(), spec);
         }
-        let mut graph = build_system_graph(1000, by_name).unwrap();
+        let mut graph = build_system_graph(1000, by_name, &mut FailedUnits::default()).unwrap();
         let mut overrides = BTreeMap::new();
         overrides.insert("kubelet.service".to_owned(), true);
         overrides.insert("devattach@snd.service".to_owned(), false);
         overrides.insert("netd.service".to_owned(), false);
-        apply_enabled_overrides_map(&mut graph, &overrides);
+        apply_enabled_overrides_map(&mut graph, &overrides, &mut FailedUnits::default());
 
         assert!(graph.unit("kubelet.service").unwrap().enabled);
         assert!(!graph.unit("devattach@snd.service").unwrap().enabled);

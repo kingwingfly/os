@@ -24,7 +24,6 @@ use os_services::gui_doc::{DocChunkAssembler, chunk_document_message};
 use os_services::settings::{
     SETTINGS_REL_PATH, SettingsControlReply, SettingsControlReq, SettingsCore, SettingsHostMsg,
     SettingsSection, SettingsUiMsg, load_settings_file, normalize_theme, read_system_boot_summary,
-    save_settings_file_atomic,
 };
 use serde_json::{Value, json};
 
@@ -332,7 +331,6 @@ enum PendingSeatReq {
 
 struct SettingsApp {
     uid: u32,
-    settings_path: PathBuf,
     seat: SeatConn,
     surface_id: SurfaceId,
     core: SettingsCore,
@@ -632,18 +630,13 @@ impl SettingsApp {
                 theme,
                 dock_autohide,
             } => {
-                let normalized = normalize_theme(&theme);
-                self.core.theme = normalized.clone();
-                self.core.dock_autohide = dock_autohide;
-                self.core.has_disk_prefs = true;
-                if let Err(err) =
-                    save_settings_file_atomic(&self.settings_path, &self.core.disk_settings())
-                {
+                if let Err(err) = self.core.save_preferences(&theme, dock_autohide) {
                     self.core.error = Some(format!("Failed saving {}: {err}", self.core.settings_path));
+                    return self.push_snapshot();
                 }
                 self.send_mutating_portal(PortalRequest::Desktop {
                     action: DesktopPortalAction::ApplyPreferences {
-                        theme: normalized,
+                        theme: self.core.theme.clone(),
                         dock_autohide,
                     },
                 })?;
@@ -1114,7 +1107,6 @@ fn run() -> Result<(), Errno> {
 
     let app = SettingsApp {
         uid,
-        settings_path,
         seat,
         surface_id,
         core,

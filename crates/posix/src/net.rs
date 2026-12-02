@@ -402,8 +402,16 @@ fn handshake_hello(sock: &UnixStream) -> Result<(), NetError> {
             versions: vec![NETD_VERSION],
         },
     )?;
-    match recv_resp(sock)? {
-        NetdResp::Welcome { .. } => Ok(()),
+    validate_welcome(recv_resp(sock)?)
+}
+
+fn validate_welcome(reply: NetdResp) -> Result<(), NetError> {
+    match reply {
+        NetdResp::Welcome {
+            version: NETD_VERSION,
+            max_chunk: NET_DATA_CHUNK_MAX,
+            initial_window: abi::net_ctl::NET_INITIAL_WINDOW_BYTES,
+        } => Ok(()),
         NetdResp::Error {
             errno,
             error,
@@ -593,6 +601,27 @@ impl Drop for WasixTcpStream {
 mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn hello_requires_the_supported_version_and_frame_limits() {
+        use abi::net_ctl::NET_INITIAL_WINDOW_BYTES as WINDOW;
+        let welcome = |version, max_chunk, initial_window| NetdResp::Welcome {
+            version,
+            max_chunk,
+            initial_window,
+        };
+        assert!(validate_welcome(welcome(NETD_VERSION, NET_DATA_CHUNK_MAX, WINDOW)).is_ok());
+        for reply in [
+            welcome(NETD_VERSION + 1, NET_DATA_CHUNK_MAX, WINDOW),
+            welcome(NETD_VERSION, NET_DATA_CHUNK_MAX / 2, WINDOW),
+            welcome(NETD_VERSION, NET_DATA_CHUNK_MAX, 0),
+        ] {
+            assert_eq!(
+                validate_welcome(reply).unwrap_err().errno,
+                Errno::EPROTONOSUPPORT
+            );
+        }
+    }
 
     #[test]
     fn net_error_display_and_kind_mapping() {

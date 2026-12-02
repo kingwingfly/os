@@ -6,6 +6,7 @@ use crate::acl::Entries;
 use crate::inode::permission;
 use crate::permissions::{Identity, Node, READ, STICKY, WRITE};
 use abi::{ACL_ACCESS, ACL_DEFAULT, Errno, XATTR_CREATE, XATTR_REPLACE};
+use serde::{Deserialize, Serialize, Serializer, de::IntoDeserializer, ser::Impossible};
 use std::collections::BTreeMap;
 
 /// The longest name, ...
@@ -255,7 +256,9 @@ pub fn decode(text: &str) -> Result<Vec<u8>, String> {
             .collect();
     }
     if let Some(encoded) = text.strip_prefix("0s").or_else(|| text.strip_prefix("0S")) {
-        return base64(encoded).ok_or_else(invalid);
+        let bytes: Result<abi::Bytes, serde::de::value::Error> =
+            abi::Bytes::deserialize(encoded.into_deserializer());
+        return bytes.map(|bytes| bytes.0).map_err(|_| invalid());
     }
     let Some(quoted) = text.strip_prefix('"').and_then(|t| t.strip_suffix('"')) else {
         return Ok(text.as_bytes().to_vec());
@@ -298,7 +301,12 @@ pub fn encode(value: &[u8], encoding: &str) -> String {
             "0x{}",
             value.iter().map(|b| format!("{b:02x}")).collect::<String>()
         ),
-        "base64" => format!("0s{}", to_base64(value)),
+        "base64" => {
+            let encoded = abi::Bytes(value.to_vec())
+                .serialize(Base64String)
+                .expect("abi::Bytes serializes as a base64 string");
+            format!("0s{encoded}")
+        }
         _ => {
             let mut out = String::from("\"");
             for &b in value {
@@ -317,40 +325,61 @@ pub fn encode(value: &[u8], encoding: &str) -> String {
     }
 }
 
-const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+/// Capture the ABI's canonical wire string without adding a second base64 codec.
+struct Base64String;
 
-fn to_base64(bytes: &[u8]) -> String {
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let n = chunk
-            .iter()
-            .enumerate()
-            .fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
+macro_rules! reject_non_string {
+    ($($method:ident $(<$t:ident>)? ($($arg:ty),*) -> $out:ty;)*) => {
+        $(fn $method $(<$t: ?Sized + Serialize>)?(self, $(_: $arg),*) -> Result<$out, Self::Error> {
+            Err(serde::ser::Error::custom("expected an ABI byte string"))
+        })*
+    };
 }
 
-fn base64(text: &str) -> Option<Vec<u8>> {
-    let text = text.trim_end_matches('=');
-    let mut out = Vec::new();
-    let mut n = 0u32;
-    let mut bits = 0;
-    for c in text.bytes() {
-        n = n << 6 | ALPHABET.iter().position(|a| *a == c)? as u32;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((n >> bits & 0xff) as u8);
-        }
+impl Serializer for Base64String {
+    type Ok = String;
+    type Error = serde::de::value::Error;
+    type SerializeSeq = Impossible<String, Self::Error>;
+    type SerializeTuple = Self::SerializeSeq;
+    type SerializeTupleStruct = Self::SerializeSeq;
+    type SerializeTupleVariant = Self::SerializeSeq;
+    type SerializeMap = Self::SerializeSeq;
+    type SerializeStruct = Self::SerializeSeq;
+    type SerializeStructVariant = Self::SerializeSeq;
+
+    fn serialize_str(self, value: &str) -> Result<String, Self::Error> {
+        Ok(value.to_owned())
     }
-    Some(out)
+
+    reject_non_string! {
+        serialize_bool(bool) -> String;
+        serialize_i8(i8) -> String;
+        serialize_i16(i16) -> String;
+        serialize_i32(i32) -> String;
+        serialize_i64(i64) -> String;
+        serialize_u8(u8) -> String;
+        serialize_u16(u16) -> String;
+        serialize_u32(u32) -> String;
+        serialize_u64(u64) -> String;
+        serialize_f32(f32) -> String;
+        serialize_f64(f64) -> String;
+        serialize_char(char) -> String;
+        serialize_bytes(&[u8]) -> String;
+        serialize_none() -> String;
+        serialize_some<T>(&T) -> String;
+        serialize_unit() -> String;
+        serialize_unit_struct(&'static str) -> String;
+        serialize_unit_variant(&'static str, u32, &'static str) -> String;
+        serialize_newtype_struct<T>(&'static str, &T) -> String;
+        serialize_newtype_variant<T>(&'static str, u32, &'static str, &T) -> String;
+        serialize_seq(Option<usize>) -> Self::SerializeSeq;
+        serialize_tuple(usize) -> Self::SerializeTuple;
+        serialize_tuple_struct(&'static str, usize) -> Self::SerializeTupleStruct;
+        serialize_tuple_variant(&'static str, u32, &'static str, usize) -> Self::SerializeTupleVariant;
+        serialize_map(Option<usize>) -> Self::SerializeMap;
+        serialize_struct(&'static str, usize) -> Self::SerializeStruct;
+        serialize_struct_variant(&'static str, u32, &'static str, usize) -> Self::SerializeStructVariant;
+    }
 }
 
 #[cfg(test)]
@@ -372,6 +401,24 @@ mod tests {
             decode(&encode(b"any\x01bytes", "base64")).unwrap(),
             b"any\x01bytes"
         );
+    }
+
+    #[test]
+    fn base64_requires_canonical_padding_and_zero_unused_bits() {
+        for invalid in [
+            "A", "AB", "ABC", "aGk", "aGk==", "====", "aGl=", "Zh==", "aG?=", "aG k",
+        ] {
+            assert!(decode(&format!("0s{invalid}")).is_err(), "{invalid:?}");
+        }
+        for (bytes, encoded) in [
+            (&b""[..], "0s"),
+            (b"f", "0sZg=="),
+            (b"hi", "0saGk="),
+            (b"abc", "0sYWJj"),
+        ] {
+            assert_eq!(decode(encoded).unwrap(), bytes);
+            assert_eq!(encode(bytes, "base64"), encoded);
+        }
     }
 
     #[test]

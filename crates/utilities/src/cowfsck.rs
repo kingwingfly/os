@@ -83,23 +83,18 @@ impl TargetFd {
         arg: impl serde::Serialize,
     ) -> io::Result<T> {
         let arg = serde_json::to_value(arg).map_err(|e| errno_io(Errno::EINVAL, &e.to_string()))?;
-        let mut reply = os_posix::batch(&[abi::Call::Ioctl {
+        let val = crate::cowfs::call_one(abi::Call::Ioctl {
             fd: self.0.into(),
             request,
             arg,
-        }])?;
-        let val = reply
-            .results
-            .remove(0)
-            .into_result()
-            .map_err(|e| errno_io(e.errno, e.detail.as_deref().unwrap_or("")))?;
+        })?;
         serde_json::from_value(val).map_err(|e| errno_io(Errno::EIO, &e.to_string()))
     }
 }
 
 impl Drop for TargetFd {
     fn drop(&mut self) {
-        let _ = os_posix::batch(&[abi::Call::Close { fd: self.0.into() }]);
+        crate::cowfs::close_fd(self.0);
     }
 }
 
@@ -110,64 +105,40 @@ struct OsCowfsckBackend {
 
 impl OsCowfsckBackend {
     fn open_fd(path: &str, flags: u32) -> io::Result<TargetFd> {
-        let mut reply = os_posix::batch(&[abi::Call::Open {
-            path: path.to_string(),
-            flags,
-            mode: 0,
-            size: None,
-            sha256: None,
-            version: None,
-        }])?;
-        let val = reply
-            .results
-            .remove(0)
-            .into_result()
-            .map_err(|e| errno_io(e.errno, e.detail.as_deref().unwrap_or("")))?;
-        val["fd"]
-            .as_u64()
-            .and_then(|n| u32::try_from(n).ok())
-            .map(TargetFd)
-            .ok_or_else(|| errno_io(Errno::EIO, "open returned invalid descriptor"))
-    }
-
-    fn query_device_info(path: &str) -> io::Result<CowfsInfoResp> {
-        Self::open_fd(path, abi::O_RDONLY | abi::O_NOFOLLOW)?.ioctl(cowfs_ioctl::COWFS_IOC_INFO, ())
-    }
-
-    fn send_fsck_ioctl(path: &str, req: &CowfsFsckReq) -> io::Result<CowfsFsckResp> {
-        Self::open_fd(path, abi::O_RDONLY | abi::O_NOFOLLOW)?
-            .ioctl(cowfs_ioctl::COWFS_IOC_FSCK, req)
+        crate::cowfs::open_fd(path, flags, 0).map(TargetFd)
     }
 
     /// Scan `/dev/vd0`..`/dev/vd15` via `COWFS_IOC_INFO` to locate a device attached to `uuid`,
     /// also remembering the first accessible `/dev/vdN` device so unmounted volumes in the same
     /// store can still be verified via `COWFS_IOC_FSCK { volume: Some(uuid) }`.
-    fn find_vblk_for_volume(uuid: &str) -> io::Result<(Option<String>, Option<String>)> {
-        let mut first_dev: Option<String> = None;
+    fn find_vblk_for_volume(uuid: &str) -> io::Result<(TargetFd, bool)> {
+        let mut first_dev = None;
         for idx in 0..MAX_VBLK_SCAN {
             let path = format!("/dev/vd{idx}");
-            let Ok(st) = os_posix::stat(Path::new(&path), false) else {
+            let Ok(st) = crate::cowfs::call_one(abi::Call::Lstat { path: path.clone() })
+                .and_then(|value| serde_json::from_value::<abi::Stat>(value).map_err(Into::into))
+            else {
                 continue;
             };
             if !st.is_device() || !st.rdev.as_deref().is_some_and(|r| r.starts_with("vblk:")) {
                 continue;
             }
-            if first_dev.is_none() {
-                first_dev = Some(path.clone());
-            }
-            match Self::query_device_info(&path) {
-                Ok(info) => {
-                    if info.volume == uuid {
-                        return Ok((Some(path), first_dev));
-                    }
-                }
+            let Ok(fd) = Self::open_fd(&path, abi::O_RDONLY | abi::O_NOFOLLOW) else {
+                continue;
+            };
+            match fd.ioctl::<CowfsInfoResp>(cowfs_ioctl::COWFS_IOC_INFO, ()) {
+                Ok(info) if info.volume == uuid => return Ok((fd, true)),
                 Err(err) if os_posix::errno_of(&err) == Some(Errno::EPROTONOSUPPORT) => {
                     return Err(err);
                 }
-                Err(_) => continue,
+                _ => {
+                    first_dev.get_or_insert(fd);
+                }
             }
         }
-        Ok((None, first_dev))
+        first_dev
+            .map(|fd| (fd, false))
+            .ok_or_else(|| errno_io(Errno::ENOENT, "no /dev/vdN device available for volume"))
     }
 }
 
@@ -182,6 +153,7 @@ impl CowfsckBackend for OsCowfsckBackend {
         snapshot: Option<&str>,
         archive: bool,
     ) -> io::Result<CowfsFsckResp> {
+        self.verified_target.take();
         if archive {
             let st = os_posix::stat(Path::new(target), true)?;
             if (st.mode & abi::S_IFMT) != abi::S_IFREG {
@@ -202,16 +174,13 @@ impl CowfsckBackend for OsCowfsckBackend {
             if vol.is_empty() || vol.contains(['/', '\0']) {
                 return Err(errno_io(Errno::EINVAL, "invalid volume identifier"));
             }
-            let (matched, first_dev) = Self::find_vblk_for_volume(vol)?;
-            let dev_path = matched.or(first_dev).ok_or_else(|| {
-                errno_io(Errno::ENOENT, "no /dev/vdN device available for volume")
-            })?;
+            let (fd, attached) = Self::find_vblk_for_volume(vol)?;
             let req = CowfsFsckReq {
                 volume: Some(vol.to_string()),
                 snapshot: snapshot.map(str::to_owned),
                 archive: false,
             };
-            let resp = Self::send_fsck_ioctl(&dev_path, &req)?;
+            let resp: CowfsFsckResp = fd.ioctl(cowfs_ioctl::COWFS_IOC_FSCK, &req)?;
             if resp.volume != vol {
                 return Err(errno_io(
                     Errno::ENOENT,
@@ -220,6 +189,11 @@ impl CowfsckBackend for OsCowfsckBackend {
                         resp.volume
                     ),
                 ));
+            }
+            // FSCK can inspect another volume in the store, but FORK operates on
+            // the attached volume of this descriptor and takes no source override.
+            if attached {
+                self.verified_target.replace(Some((target.to_owned(), fd)));
             }
             return Ok(resp);
         }
@@ -260,28 +234,17 @@ impl CowfsckBackend for OsCowfsckBackend {
     }
 
     fn fork_snapshot(&mut self, target: &str, req: &CowfsForkReq) -> io::Result<CowfsForkResp> {
-        if let Some((name, fd)) = self.verified_target.take()
-            && name == target
-        {
-            return fd.ioctl(cowfs_ioctl::COWFS_IOC_FORK, req);
-        }
-        let dev_path = if let Some(vol) = target.strip_prefix("volume:") {
-            if vol.is_empty() || vol.contains(['/', '\0']) {
-                return Err(errno_io(Errno::EINVAL, "invalid volume identifier"));
-            }
-            let (matched, _) = Self::find_vblk_for_volume(vol)?;
-            matched.ok_or_else(|| {
+        let (_, fd) = self
+            .verified_target
+            .take()
+            .filter(|(name, _)| name == target)
+            .ok_or_else(|| {
                 errno_io(
                     Errno::ENODEV,
-                    &format!("volume '{vol}' is not attached to any /dev/vdN device"),
+                    "no verified descriptor attached to rollback target",
                 )
-            })?
-        } else {
-            target.to_string()
-        };
-
-        Self::open_fd(&dev_path, abi::O_RDONLY | abi::O_NOFOLLOW)?
-            .ioctl(cowfs_ioctl::COWFS_IOC_FORK, req)
+            })?;
+        fd.ioctl(cowfs_ioctl::COWFS_IOC_FORK, req)
     }
 }
 
@@ -823,6 +786,53 @@ mod tests {
                 .iter()
                 .any(|l| l.contains("pack trailer verification failed"))
         );
+    }
+
+    #[test]
+    fn volume_rollback_forks_the_descriptor_that_was_verified() {
+        use abi::Call;
+        let req = CowfsForkReq {
+            snapshot: Some("s".into()),
+            new_volume: "new".into(),
+            ephemeral_if_unmodified: false,
+        };
+        for (volume, attached) in [("data", true), ("unattached", false)] {
+            let target = format!("volume:{volume}");
+            let ((), calls) = crate::cowfs::tests::trace_devices(|| {
+                let mut backend = OsCowfsckBackend::default();
+                assert_eq!(backend.verify_merkle(&target).unwrap().volume, volume);
+                let fork = backend.fork_snapshot(&target, &req);
+                if attached {
+                    assert_eq!(fork.unwrap().parent_volume, volume);
+                } else {
+                    assert_eq!(os_posix::errno_of(&fork.unwrap_err()), Some(Errno::ENODEV));
+                }
+            });
+            let fsck = calls.iter().position(|c| matches!(c, Call::Ioctl { fd, request: cowfs_ioctl::COWFS_IOC_FSCK, .. } if fd.number() == 7)).unwrap();
+            let following = &calls[fsck + 1..];
+            if attached {
+                assert!(
+                    matches!(following, [Call::Ioctl { fd, request: cowfs_ioctl::COWFS_IOC_FORK, .. }, Call::Close { fd: closed }]
+                    if fd.number() == 7 && closed == fd)
+                );
+            } else {
+                assert!(matches!(following, [Call::Close { fd }] if fd.number() == 7));
+            }
+        }
+    }
+
+    #[test]
+    fn rollback_never_reopens_an_unverified_volume_or_path() {
+        let mut backend = OsCowfsckBackend::default();
+        let req = CowfsForkReq {
+            snapshot: Some("good".into()),
+            new_volume: "rolled-back".into(),
+            ephemeral_if_unmodified: false,
+        };
+        for target in ["volume:data", "/dev/vd1"] {
+            let err = backend.fork_snapshot(target, &req).unwrap_err();
+            assert_eq!(os_posix::errno_of(&err), Some(Errno::ENODEV));
+        }
     }
 
     #[test]

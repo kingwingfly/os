@@ -3,9 +3,13 @@
 use abi::{Errno, socket::PeerCred};
 use os_gui_proto::*;
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, Errno>;
 pub const COMPACT_WIDTH: u32 = 650;
+const MAX_PENDING_HELLOS: usize = 16;
+const MAX_PENDING_PER_UID: usize = 4;
+const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_APP_ID_LEN: usize = 64;
 const MAX_SEAT_ID_LEN: usize = 64;
 const MAX_LEGACY_JSON_LEN: usize = 65_536;
@@ -51,6 +55,7 @@ struct PendingPortal {
 pub struct CompositorCore {
     surfaces: BTreeMap<SurfaceId, Surface>,
     z: Vec<SurfaceId>,
+    pending_hellos: BTreeMap<u32, (u32, Instant)>,
     negotiated: BTreeMap<u32, bool>,
     shell: Option<u32>,
     role_grants: BTreeMap<u32, BTreeSet<SurfaceRole>>,
@@ -91,6 +96,7 @@ impl CompositorCore {
         Self {
             surfaces: BTreeMap::new(),
             z: vec![],
+            pending_hellos: BTreeMap::new(),
             negotiated: BTreeMap::new(),
             shell: None,
             role_grants: BTreeMap::new(),
@@ -127,6 +133,30 @@ impl CompositorCore {
             output: vec![],
         }
     }
+    pub fn accept_peer(&mut self, peer: PeerCred, now: Instant) -> bool {
+        if self.pending_hellos.len() >= MAX_PENDING_HELLOS
+            || self.pending_hellos.contains_key(&peer.pid)
+            || self.negotiated.contains_key(&peer.pid)
+            || self
+                .pending_hellos
+                .values()
+                .filter(|(uid, _)| *uid == peer.uid)
+                .count()
+                >= MAX_PENDING_PER_UID
+        {
+            return false;
+        }
+        self.pending_hellos
+            .insert(peer.pid, (peer.uid, now + HELLO_TIMEOUT));
+        true
+    }
+
+    pub fn hello_expired(&self, pid: u32, now: Instant) -> bool {
+        self.pending_hellos
+            .get(&pid)
+            .is_some_and(|(_, deadline)| now >= *deadline)
+    }
+
     pub fn grant_peer(&mut self, peer: PeerCred, grants: PeerGrants) -> Result<()> {
         if grants.roles.is_empty() {
             self.role_grants.remove(&peer.pid);
@@ -613,7 +643,11 @@ impl CompositorCore {
             if self.negotiated.contains_key(&pid) {
                 return Err(Errno::EPROTONOSUPPORT);
             }
+            if self.negotiated.len() >= MAX_SURFACES {
+                return Err(Errno::ENOSPC);
+            }
             let version = negotiate(&versions, &required)?;
+            self.pending_hellos.remove(&pid);
             self.negotiated
                 .insert(pid, required.iter().any(|c| c == "pixel-input"));
             return Ok(ClientEvent::Hello { version });
@@ -2426,6 +2460,7 @@ impl CompositorCore {
         for id in ids {
             self.remove(id);
         }
+        self.pending_hellos.remove(&pid);
         self.negotiated.remove(&pid);
         self.role_grants.remove(&pid);
         self.host_kind_peers.remove(&pid);
@@ -2916,6 +2951,48 @@ mod tests {
             gid: 1000,
         }
     }
+
+    #[test]
+    fn pending_peers_have_separate_uid_global_and_time_limits() {
+        let mut core = CompositorCore::default();
+        let now = Instant::now();
+        let hello = ClientReq::Hello {
+            versions: vec![1],
+            required: vec![],
+        };
+        for i in 0..MAX_SURFACES {
+            let p = peer(i as u32 + 1);
+            assert!(core.accept_peer(p, now));
+            core.request(p, hello.clone(), 0, |_| unreachable!())
+                .unwrap();
+            assert!(!core.hello_expired(p.pid, now + HELLO_TIMEOUT));
+        }
+        for i in 0..MAX_PENDING_HELLOS {
+            let mut p = peer(1000 + i as u32);
+            p.uid = (i / MAX_PENDING_PER_UID) as u32;
+            assert!(core.accept_peer(p, now));
+            assert!(!core.hello_expired(p.pid, now));
+            assert!(core.hello_expired(p.pid, now + HELLO_TIMEOUT));
+            if i == MAX_PENDING_PER_UID - 1 {
+                assert!(!core.accept_peer(PeerCred { pid: 5000, ..p }, now));
+            }
+        }
+        let other = PeerCred {
+            pid: 6000,
+            uid: 6000,
+            gid: 6000,
+        };
+        assert!(!core.accept_peer(other, now));
+        assert_eq!(
+            core.request(peer(1000), hello.clone(), 0, |_| unreachable!()),
+            Err(Errno::ENOSPC)
+        );
+        core.client_gone(1000);
+        assert!(core.accept_peer(other, now));
+        core.client_gone(1);
+        assert!(core.request(other, hello, 0, |_| unreachable!()).is_ok());
+    }
+
     fn spec(doc: bool) -> SurfaceSpec {
         SurfaceSpec {
             role: SurfaceRole::Window,
