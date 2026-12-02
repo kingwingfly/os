@@ -121,6 +121,7 @@ pub struct DevTmpFs<D = DefaultDeviceBackend> {
     backend: D,
     attached_remotes: RefCell<HashMap<String, String>>,
     remote_open_hook: RefCell<Option<RemoteDeviceOpenHook>>,
+    dm_sizes: RefCell<HashMap<String, u64>>,
 }
 
 impl<D: DeviceBackend> DevTmpFs<D> {
@@ -184,7 +185,17 @@ impl<D: DeviceBackend> DevTmpFs<D> {
             backend,
             attached_remotes: RefCell::new(HashMap::new()),
             remote_open_hook: RefCell::new(None),
+            dm_sizes: RefCell::new(HashMap::new()),
         }
+    }
+
+    fn patch_metadata(&self, mut meta: Metadata) -> Metadata {
+        if let Some(ref rdev) = meta.rdev
+            && let Some(&size) = self.dm_sizes.borrow().get(rdev)
+        {
+            meta.size = size;
+        }
+        meta
     }
 
     /// Install a per-caller authorization check for opening attached remote device nodes
@@ -309,6 +320,86 @@ impl<D: DeviceBackend> DevTmpFs<D> {
     pub fn register_loop_devices(&self) -> Result<()> {
         let _ = self.register_loop_control();
         Ok(())
+    }
+
+    fn ensure_mapper_dir(&self) -> Result<Entry> {
+        let mut root_cred = Cred::root();
+        root_cred.umask = 0;
+        let root = self.inner.root();
+        match now_or_never(self.inner.lookup(&root_cred, &root, "mapper")).expect("sync memfs lookup") {
+            Ok(entry) => Ok(entry),
+            Err(Errno::ENOENT) => {
+                now_or_never(self.inner.mkdir(&root_cred, &root, "mapper", 0o755))
+                    .expect("sync memfs mkdir")
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Register `/dev/mapper` (`0755`, root) and `/dev/mapper/control` (`0644`, root,
+    /// rdev `"dm:control"`). Non-root callers may open `O_RDONLY` for non-secret
+    /// `DM_DEV_STATUS`/`DM_LIST_DEVICES`, while `DM_DEV_CREATE`/`DM_DEV_REMOVE` enforce
+    /// `euid == 0` (`EPERM`) in [`crate::dmcrypt::DmCryptRegistry`].
+    pub fn register_dm_devices(&self) -> Result<()> {
+        let mut root_cred = Cred::root();
+        root_cred.umask = 0;
+        let mapper_dir = self.ensure_mapper_dir()?;
+        if now_or_never(self.inner.lookup(&root_cred, &mapper_dir.handle, "control"))
+            .expect("sync memfs lookup")
+            .is_err()
+        {
+            now_or_never(self.inner.mknod(
+                &root_cred,
+                &mapper_dir.handle,
+                "control",
+                0o644,
+                crate::dmcrypt::DM_CONTROL_RDEV,
+            ))
+            .expect("sync memfs mknod")?;
+        }
+        Ok(())
+    }
+
+    /// Ensure `/dev/mapper/<name>` exists (`0600` RW / `0400` RO, rdev `"dm:<name>"`).
+    /// Returns `Ok(true)` if newly created, `Ok(false)` if already present.
+    pub fn ensure_dm_node(&self, name: &str, read_only: bool, data_size: u64) -> Result<bool> {
+        if !abi::boot::valid_mapper_name(name) {
+            return Err(Errno::EINVAL);
+        }
+        let mut root_cred = Cred::root();
+        root_cred.umask = 0;
+        let mapper_dir = self.ensure_mapper_dir()?;
+        let rdev = crate::dmcrypt::dm_rdev(name);
+        if now_or_never(self.inner.lookup(&root_cred, &mapper_dir.handle, name))
+            .expect("sync memfs lookup")
+            .is_ok()
+        {
+            self.dm_sizes.borrow_mut().insert(rdev, data_size);
+            return Ok(false);
+        }
+        let mode = if read_only { 0o400 } else { 0o600 };
+        now_or_never(
+            self.inner
+                .mknod(&root_cred, &mapper_dir.handle, name, mode, &rdev),
+        )
+        .expect("sync memfs mknod")?;
+        self.dm_sizes.borrow_mut().insert(rdev, data_size);
+        Ok(true)
+    }
+
+    /// Remove `/dev/mapper/<name>` from `devtmpfs`; returns `Err(Errno::ENOENT)` if absent.
+    pub fn remove_dm_node(&self, name: &str) -> Result<()> {
+        if !abi::boot::valid_mapper_name(name) {
+            return Err(Errno::EINVAL);
+        }
+        let rdev = crate::dmcrypt::dm_rdev(name);
+        self.dm_sizes.borrow_mut().remove(&rdev);
+        let root_cred = Cred::root();
+        let root = self.inner.root();
+        let mapper_dir = now_or_never(self.inner.lookup(&root_cred, &root, "mapper"))
+            .expect("sync memfs lookup")?;
+        now_or_never(self.inner.unlink(&root_cred, &mapper_dir.handle, name))
+            .expect("sync memfs unlink")
     }
 
     /// Explicitly attach a remote device driver (`archive`, `media`, or `snd`)
@@ -470,7 +561,11 @@ impl<D: DeviceBackend> Filesystem for DevTmpFs<D> {
         dir: &'a Handle,
         name: &'a str,
     ) -> BoxFuture<'a, Entry> {
-        self.inner.lookup(cred, dir, name)
+        Box::pin(async move {
+            let mut entry = self.inner.lookup(cred, dir, name).await?;
+            entry.metadata = self.patch_metadata(entry.metadata);
+            Ok(entry)
+        })
     }
     fn walk<'a>(
         &'a self,
@@ -478,7 +573,13 @@ impl<D: DeviceBackend> Filesystem for DevTmpFs<D> {
         dir: &'a Handle,
         names: &'a [String],
     ) -> BoxFuture<'a, Walked> {
-        self.inner.walk(cred, dir, names)
+        Box::pin(async move {
+            let mut walked = self.inner.walk(cred, dir, names).await?;
+            for entry in &mut walked.entries {
+                entry.metadata = self.patch_metadata(entry.metadata.clone());
+            }
+            Ok(walked)
+        })
     }
     fn parent<'a>(
         &'a self,
@@ -488,7 +589,10 @@ impl<D: DeviceBackend> Filesystem for DevTmpFs<D> {
         self.inner.parent(cred, dir)
     }
     fn metadata<'a>(&'a self, cred: &'a Cred, handle: &'a Handle) -> BoxFuture<'a, Metadata> {
-        self.inner.metadata(cred, handle)
+        Box::pin(async move {
+            let meta = self.inner.metadata(cred, handle).await?;
+            Ok(self.patch_metadata(meta))
+        })
     }
     fn setattr<'a>(
         &'a self,
@@ -512,7 +616,29 @@ impl<D: DeviceBackend> Filesystem for DevTmpFs<D> {
         mode: u16,
         options: &'a OpenOptions,
     ) -> BoxFuture<'a, (Entry, OpenRef)> {
-        self.inner.create(cred, dir, name, mode, options)
+        Box::pin(async move {
+            let (mut entry, open) = self.inner.create(cred, dir, name, mode, options).await?;
+            if let Some(driver) = entry.metadata.rdev.as_deref() {
+                if REMOTE_DEVICE_DRIVERS.contains(&driver) {
+                    if !self.is_remote_attached(driver) {
+                        let _ = self.inner.release(&open).await;
+                        return Err(Errno::ENOTCONN);
+                    }
+                    if let Some(hook) = self.remote_open_hook.borrow().clone()
+                        && let Err(err) = hook(cred, driver)
+                    {
+                        let _ = self.inner.release(&open).await;
+                        return Err(err);
+                    }
+                }
+                if let Err(error) = self.backend.open_device(driver, cred, &open) {
+                    let _ = self.inner.release(&open).await;
+                    return Err(error);
+                }
+            }
+            entry.metadata = self.patch_metadata(entry.metadata);
+            Ok((entry, open))
+        })
     }
     fn mkdir<'a>(
         &'a self,
@@ -638,7 +764,10 @@ impl<D: DeviceBackend> Filesystem for DevTmpFs<D> {
         })
     }
     fn open_metadata<'a>(&'a self, open: &'a OpenRef) -> BoxFuture<'a, Metadata> {
-        self.inner.open_metadata(open)
+        Box::pin(async move {
+            let meta = self.inner.open_metadata(open).await?;
+            Ok(self.patch_metadata(meta))
+        })
     }
     fn read_at<'a>(
         &'a self,

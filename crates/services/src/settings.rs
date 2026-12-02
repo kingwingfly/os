@@ -41,8 +41,36 @@ pub struct BootSummary {
     pub crypt_active: Vec<CryptMappingStatus>,
 }
 
+fn query_live_dm_devices() -> Option<Vec<CryptMappingStatus>> {
+    let mut open_reply = os_posix::batch(&[abi::Call::Open {
+        path: abi::boot::DEV_MAPPER_CONTROL.to_string(),
+        flags: abi::O_RDONLY,
+        mode: 0,
+        size: None,
+        sha256: None,
+        version: None,
+    }])
+    .ok()?;
+    let fd_val = open_reply.results.remove(0).into_result().ok()?;
+    let ctl_fd = fd_val["fd"].as_u64().and_then(|n| u32::try_from(n).ok())?;
+    let ioctl_res = os_posix::batch(&[abi::Call::Ioctl {
+        fd: ctl_fd.into(),
+        request: abi::contract::dm_ioctl::DM_LIST_DEVICES,
+        arg: serde_json::Value::Null,
+    }]);
+    let _ = os_posix::batch(&[abi::Call::Close { fd: ctl_fd.into() }]);
+    let mut ioctl_reply = ioctl_res.ok()?;
+    let val = ioctl_reply.results.remove(0).into_result().ok()?;
+    let list: abi::contract::dm_ioctl::DmListResponse = serde_json::from_value(val).ok()?;
+    Some(list.devices)
+}
+
 pub fn read_system_boot_summary() -> BootSummary {
-    read_boot_summary_at(Path::new("/"))
+    let mut summary = read_boot_summary_at(Path::new("/"));
+    if let Some(live) = query_live_dm_devices() {
+        summary.crypt_active = live;
+    }
+    summary
 }
 
 pub fn read_boot_summary_at(root: &Path) -> BootSummary {
@@ -800,14 +828,19 @@ mod tests {
             "vault".to_string(),
             CryptMappingStatus {
                 name: "vault".into(),
-                mapper_path: "/dev/mapper/vault".into(),
-                backing_device: "/var/crypt/vault.img".into(),
-                cipher: "chacha20-poly1305".into(),
-                kdf: "pbkdf2-hmac-sha256".into(),
-                key_bits: 256,
+                type_name: "LUKS2".into(),
+                device_path: "/dev/mapper/vault".into(),
+                backing_path: "/var/crypt/vault.img".into(),
+                cipher: "aes-xts-plain64".into(),
+                key_bits: 512,
+                kdf: "argon2id".into(),
+                sector_size: 512,
+                data_offset: 1024 * 1024,
+                data_size: 1024 * 1024,
                 read_only: false,
-                label: Some("vault".into()),
                 uuid: "1111-2222".into(),
+                label: "vault".into(),
+                dm_minor: 0,
             },
         )]);
         write_rel(

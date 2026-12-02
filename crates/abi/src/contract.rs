@@ -659,6 +659,87 @@ pub mod loop_ioctl {
     pub const LOOP_CTL_GET_FREE: u32 = 0x4C82;
 }
 
+/// Linux-numbered ioctl(2) constants and typed payloads for `/dev/mapper/control`
+/// (`dm-crypt` / LUKS2 kernel device-mapper).
+pub mod dm_ioctl {
+    use crate::boot::CryptMappingStatus;
+    use serde::{Deserialize, Serialize};
+    use std::fmt;
+
+    /// List all active device-mapper mappings (`DmListResponse`, any user).
+    pub const DM_LIST_DEVICES: u32 = 0xFD02;
+    /// Create an active `dm-crypt` mapping `/dev/mapper/<name>` (root `euid == 0` only).
+    pub const DM_DEV_CREATE: u32 = 0xFD03;
+    /// Remove an active `dm-crypt` mapping (root `euid == 0` only; `EBUSY` if open/mounted).
+    pub const DM_DEV_REMOVE: u32 = 0xFD04;
+    /// Query status of a single named mapping (`CryptMappingStatus` or `ENOENT`, any user).
+    pub const DM_DEV_STATUS: u32 = 0xFD07;
+
+    /// Request payload for [`DM_DEV_CREATE`].
+    ///
+    /// Custom [`fmt::Debug`] redacts `volume_key_b64` so key material is never printed.
+    #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct DmCreateRequest {
+        pub name: String,
+        pub backing_fd: u32,
+        pub backing_path: String,
+        pub cipher: String,
+        pub key_bits: u16,
+        pub kdf: String,
+        pub sector_size: u32,
+        pub data_offset: u64,
+        pub data_size: u64,
+        #[serde(default)]
+        pub iv_tweak: u64,
+        #[serde(default)]
+        pub read_only: bool,
+        #[serde(default)]
+        pub uuid: String,
+        #[serde(default)]
+        pub label: String,
+        pub volume_key_b64: String,
+    }
+
+    impl fmt::Debug for DmCreateRequest {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("DmCreateRequest")
+                .field("name", &self.name)
+                .field("backing_fd", &self.backing_fd)
+                .field("backing_path", &self.backing_path)
+                .field("cipher", &self.cipher)
+                .field("key_bits", &self.key_bits)
+                .field("kdf", &self.kdf)
+                .field("sector_size", &self.sector_size)
+                .field("data_offset", &self.data_offset)
+                .field("data_size", &self.data_size)
+                .field("iv_tweak", &self.iv_tweak)
+                .field("read_only", &self.read_only)
+                .field("uuid", &self.uuid)
+                .field("label", &self.label)
+                .field("volume_key_b64", &"<redacted>")
+                .finish()
+        }
+    }
+
+    /// Request payload for [`DM_DEV_REMOVE`].
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct DmRemoveRequest {
+        pub name: String,
+    }
+
+    /// Request payload for [`DM_DEV_STATUS`].
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct DmStatusRequest {
+        pub name: String,
+    }
+
+    /// Response payload for [`DM_LIST_DEVICES`].
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct DmListResponse {
+        pub devices: Vec<CryptMappingStatus>,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -867,5 +948,32 @@ mod tests {
             assert_eq!(accepted_setns(CLONE_NEWNS | CLONE_FS), Err(Errno::EINVAL));
             assert_eq!(accepted_setns(0x1000_0000), Err(Errno::EINVAL));
         }
+    }
+
+    #[test]
+    fn dm_create_request_debug_redacts_volume_key() {
+        let req = dm_ioctl::DmCreateRequest {
+            name: "vault".into(),
+            backing_fd: 3,
+            backing_path: "/var/lib/vault.luks".into(),
+            cipher: "aes-xts-plain64".into(),
+            key_bits: 512,
+            kdf: "argon2id".into(),
+            sector_size: 512,
+            data_offset: 1_048_576,
+            data_size: 1_048_576,
+            iv_tweak: 0,
+            read_only: false,
+            uuid: "550e8400-e29b-41d4-a716-446655440000".into(),
+            label: "vault".into(),
+            volume_key_b64: "SUPER_SECRET_VOLUME_KEY_MATERIAL_DO_NOT_LEAK".into(),
+        };
+        let dbg = format!("{req:?}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(!dbg.contains("SUPER_SECRET_VOLUME_KEY_MATERIAL_DO_NOT_LEAK"));
+        assert_eq!(dm_ioctl::DM_LIST_DEVICES, 0xFD02);
+        assert_eq!(dm_ioctl::DM_DEV_CREATE, 0xFD03);
+        assert_eq!(dm_ioctl::DM_DEV_REMOVE, 0xFD04);
+        assert_eq!(dm_ioctl::DM_DEV_STATUS, 0xFD07);
     }
 }

@@ -1,108 +1,246 @@
-//! `/usr/bin/cryptsetup` — `OSLUKS1` encrypted container & `/dev/mapper` manager (`#125`).
+//! `/usr/bin/cryptsetup` — standard Linux LUKS2 + kernel `dm-crypt` manager.
 //!
-//! Formats, opens, closes, and inspects ChaCha20-Poly1305 + PBKDF2-HMAC-SHA256 authenticated
-//! encrypted containers (`OSLUKS1`), exposing unlocked plaintext under `/dev/mapper/<name>` (in
-//! volatile RAM `devtmpfs`) and honoring `/etc/crypttab`.
+//! Formats, inspects, opens, closes, and queries standard Linux LUKS2 containers
+//! (`aes-xts-plain64`, Argon2id / PBKDF2) using pure-Rust `os-luks2` in userspace and
+//! registers live sector-encrypted block devices in the kernel via `/dev/mapper/control`
+//! (`dm_ioctl::{DM_DEV_CREATE, DM_DEV_REMOVE, DM_DEV_STATUS, DM_LIST_DEVICES}`).
+//!
+//! Volume keys are held exclusively in kernel `DmCryptRegistry` memory; ZERO plaintext mirror
+//! files and ZERO secret files in `/run` are ever written.
 
+use abi::Errno;
 use abi::boot::{
-    CRYPTTAB_PATH, CRYPTTAB_STATUS_PATH, CryptMappingStatus, DEV_MAPPER_DIR,
-    OSLUKS_DEFAULT_ITERATIONS, OsLuksHeader, is_osluks_container, luks_format, luks_inspect_header,
-    luks_open, luks_reseal_payload, parse_crypttab, valid_mapper_name,
+    CRYPTTAB_PATH, CryptMappingStatus, DEV_MAPPER_CONTROL, DEV_MAPPER_DIR, parse_crypttab,
+    valid_mapper_name,
 };
+use abi::contract::dm_ioctl::{self, DmCreateRequest, DmRemoveRequest, DmStatusRequest};
 use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
-use serde::{Deserialize, Serialize};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use os_luks2::cipher::CIPHER_AES_XTS_PLAIN64;
+use os_luks2::kdf::{
+    DEFAULT_ARGON2_CPUS, DEFAULT_ARGON2_MEMORY_KIB, DEFAULT_ARGON2_TIME, DEFAULT_PBKDF2_ITERATIONS,
+    KdfLimits, KdfParams,
+};
+use os_luks2::{
+    FormatOptions, Luks2Info, UnlockedVolume, format_to_writer, inspect_from_reader, is_luks2,
+    open_from_reader,
+};
 use serde_json::json;
-use std::collections::BTreeMap;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read};
+use std::path::Path;
+use zeroize::{Zeroize, Zeroizing};
 
 const USAGE: &str = "\
 Usage:
-  cryptsetup luksFormat DEVICE [--key-file FILE | --passphrase PASS] [--label LABEL] [--iterations N]
+  cryptsetup luksFormat DEVICE [--key-file FILE | --passphrase PASS] [OPTIONS]
   cryptsetup open|luksOpen DEVICE NAME [--key-file FILE | --passphrase PASS] [--readonly]
   cryptsetup close|luksClose NAME
+  cryptsetup luksDump DEVICE [--json]
   cryptsetup status NAME [--json]
   cryptsetup isLuks DEVICE
   cryptsetup unlock-all [--crypttab FILE]
+
+Options:
+  -d, --key-file FILE              Read passphrase/key material from FILE (or '-' for stdin)
+  -p, --passphrase PASS            Supply passphrase directly
+      --label LABEL                LUKS2 volume label (max 47 UTF-8 bytes)
+      --subsystem NAME             LUKS2 subsystem label (max 47 UTF-8 bytes)
+      --uuid UUID                  Explicit lowercase RFC 4122 UUID
+      --cipher CIPHER              Cipher specification (default: aes-xts-plain64)
+  -s, --key-size BITS              XTS key size in bits: 512 (default) or 256
+      --sector-size BYTES          Data sector size: 512 (default) or 4096
+      --pbkdf ALGO                 Keyslot KDF: argon2id (default), argon2i, or pbkdf2
+      --pbkdf-memory KIB           Argon2 memory cost in KiB (default: 32768)
+      --pbkdf-force-iterations N   KDF time cost (Argon2) or iterations (PBKDF2)
+      --pbkdf-parallel N           Argon2 parallelism lanes (default: 1)
+      --luks2-keyslots-size SIZE   Keyslots area size (e.g. 256K, 1M, 16M)
+      --size SIZE                  Create/resize backing image file to SIZE (e.g. 2M, 4M, 16M)
+  -r, --readonly                   Open mapping read-only
+  -q, --batch-mode                 Do not prompt for confirmation
+  -J, --json                       Emit structured JSON output (status, luksDump)
+      --type TYPE                  LUKS format type (luks2)
+      --crypttab FILE              Alternate crypttab path for unlock-all (default: /etc/crypttab)
 ";
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct ActiveKeyRecord {
-    status: CryptMappingStatus,
-    header: OsLuksHeader,
-    master_key_b64: String,
+pub(crate) trait CryptBackend {
+    fn uid(&self) -> io::Result<u32>;
+    fn dm_create(
+        &mut self,
+        backing_path: &str,
+        name: &str,
+        unlocked: &UnlockedVolume,
+        data_size: u64,
+        read_only: bool,
+    ) -> io::Result<CryptMappingStatus>;
+    fn dm_remove(&mut self, name: &str) -> io::Result<()>;
+    fn dm_status(&self, name: &str) -> io::Result<Option<CryptMappingStatus>>;
 }
 
-struct CryptPaths {
-    mapper_dir: PathBuf,
-    status_path: PathBuf,
-    keys_runtime_path: PathBuf,
-}
-
-impl Default for CryptPaths {
-    fn default() -> Self {
-        Self {
-            mapper_dir: PathBuf::from(DEV_MAPPER_DIR),
-            status_path: PathBuf::from(CRYPTTAB_STATUS_PATH),
-            keys_runtime_path: PathBuf::from("/run/crypttab/active-keys.json"),
-        }
-    }
-}
-
-fn fill_entropy(buf: &mut [u8]) {
-    // Use `/dev/urandom` if available (real CSPRNG in OS kernel & Linux), falling back to a
-    // SHA-256 counter mix seeded from time + stack address for isolated unit tests.
-    if let Ok(mut f) = fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        if f.read_exact(buf).is_ok() {
-            return;
-        }
-    }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let mut seed = Vec::with_capacity(32);
-    seed.extend_from_slice(&now.to_le_bytes());
-    seed.extend_from_slice(&(buf.as_ptr() as usize).to_le_bytes());
-    seed.extend_from_slice(&std::process::id().to_le_bytes());
-    let mut produced = 0;
-    let mut ctr = 0u64;
-    while produced < buf.len() {
-        let mut block = seed.clone();
-        block.extend_from_slice(&ctr.to_le_bytes());
-        let h = os_sha256::sha256_bytes(&block);
-        let take = (buf.len() - produced).min(32);
-        buf[produced..produced + take].copy_from_slice(&h[..take]);
-        produced += take;
-        ctr += 1;
-    }
-}
-
-fn random_uuid() -> String {
-    let mut b = [0u8; 16];
-    fill_entropy(&mut b);
-    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
-    format!(
-        "{}-{}-4{}-8{}-{}",
-        &hex[0..8],
-        &hex[8..12],
-        &hex[13..16],
-        &hex[17..20],
-        &hex[20..32]
+fn errno_io(errno: Errno, detail: &str) -> io::Error {
+    let kind = match errno {
+        Errno::EPERM | Errno::EACCES => io::ErrorKind::PermissionDenied,
+        Errno::ENOENT => io::ErrorKind::NotFound,
+        Errno::EINVAL => io::ErrorKind::InvalidInput,
+        Errno::EEXIST => io::ErrorKind::AlreadyExists,
+        _ => io::ErrorKind::Other,
+    };
+    io::Error::new(
+        kind,
+        os_posix::OsCallError(abi::Error::because(errno, detail)),
     )
 }
 
-fn require_root(override_uid: Option<u32>, action: &str) -> Result<(), String> {
-    let uid = match override_uid {
-        Some(u) => u,
-        None => crate::mountctl::current_uid().map_err(|e| e.to_string())?,
-    };
-    if uid != 0 {
-        return Err(format!("cryptsetup: {action}: Permission denied (run with sudo)"));
+fn call_one(call: abi::Call) -> io::Result<serde_json::Value> {
+    let mut reply = os_posix::batch(&[call])?;
+    reply
+        .results
+        .remove(0)
+        .into_result()
+        .map_err(|e| errno_io(e.errno, e.detail.as_deref().unwrap_or("")))
+}
+
+fn open_fd(path: &str, flags: u32) -> io::Result<u32> {
+    let val = call_one(abi::Call::Open {
+        path: path.to_string(),
+        flags,
+        mode: 0,
+        size: None,
+        sha256: None,
+        version: None,
+    })?;
+    val["fd"]
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| errno_io(Errno::EIO, "open returned invalid descriptor"))
+}
+
+fn close_fd(fd: u32) {
+    let _ = os_posix::batch(&[abi::Call::Close { fd: fd.into() }]);
+}
+
+struct OsCryptBackend;
+
+impl CryptBackend for OsCryptBackend {
+    fn uid(&self) -> io::Result<u32> {
+        let val = call_one(abi::Call::Getcreds)?;
+        let creds: abi::Creds =
+            serde_json::from_value(val).map_err(|e| errno_io(Errno::EIO, &e.to_string()))?;
+        Ok(creds.uid)
     }
-    Ok(())
+
+    fn dm_create(
+        &mut self,
+        backing_path: &str,
+        name: &str,
+        unlocked: &UnlockedVolume,
+        data_size: u64,
+        read_only: bool,
+    ) -> io::Result<CryptMappingStatus> {
+        let backing_flags = if read_only {
+            abi::O_RDONLY
+        } else {
+            abi::O_RDWR
+        };
+        let backing_fd = open_fd(backing_path, backing_flags)?;
+        let ctl_fd = match open_fd(DEV_MAPPER_CONTROL, abi::O_RDWR) {
+            Ok(fd) => fd,
+            Err(e) => {
+                close_fd(backing_fd);
+                return Err(e);
+            }
+        };
+
+        let mut req = DmCreateRequest {
+            name: name.to_string(),
+            backing_fd,
+            backing_path: backing_path.to_string(),
+            cipher: unlocked.info.cipher.clone(),
+            key_bits: u16::try_from(unlocked.info.key_bits)
+                .map_err(|_| errno_io(Errno::EINVAL, "invalid key_bits"))?,
+            kdf: unlocked.info.kdf.clone(),
+            volume_key_b64: BASE64.encode(unlocked.volume_key.as_bytes()),
+            sector_size: unlocked.info.sector_size,
+            data_offset: unlocked.info.data_offset,
+            data_size,
+            iv_tweak: unlocked.info.iv_tweak,
+            read_only,
+            uuid: unlocked.info.uuid.clone(),
+            label: unlocked.info.label.clone(),
+        };
+        let arg_res = serde_json::to_value(&req);
+        req.volume_key_b64.zeroize();
+        let arg = match arg_res {
+            Ok(v) => v,
+            Err(e) => {
+                close_fd(ctl_fd);
+                close_fd(backing_fd);
+                return Err(errno_io(Errno::EINVAL, &e.to_string()));
+            }
+        };
+
+        let mut call = abi::Call::Ioctl {
+            fd: ctl_fd.into(),
+            request: dm_ioctl::DM_DEV_CREATE,
+            arg,
+        };
+        let res = os_posix::batch(std::slice::from_ref(&call)).and_then(|mut reply| {
+            reply
+                .results
+                .remove(0)
+                .into_result()
+                .map_err(|e| errno_io(e.errno, e.detail.as_deref().unwrap_or("")))
+        });
+        if let abi::Call::Ioctl { ref mut arg, .. } = call
+            && let Some(obj) = arg.as_object_mut()
+            && let Some(serde_json::Value::String(s)) = obj.get_mut("volume_key_b64")
+        {
+            s.zeroize();
+        }
+        close_fd(ctl_fd);
+        close_fd(backing_fd);
+
+        let val = res?;
+        serde_json::from_value(val).map_err(|e| errno_io(Errno::EIO, &e.to_string()))
+    }
+
+    fn dm_remove(&mut self, name: &str) -> io::Result<()> {
+        let ctl_fd = open_fd(DEV_MAPPER_CONTROL, abi::O_RDWR)?;
+        let req = DmRemoveRequest {
+            name: name.to_string(),
+        };
+        let arg = serde_json::to_value(&req).map_err(|e| errno_io(Errno::EINVAL, &e.to_string()))?;
+        let res = call_one(abi::Call::Ioctl {
+            fd: ctl_fd.into(),
+            request: dm_ioctl::DM_DEV_REMOVE,
+            arg,
+        });
+        close_fd(ctl_fd);
+        res.map(|_| ())
+    }
+
+    fn dm_status(&self, name: &str) -> io::Result<Option<CryptMappingStatus>> {
+        let ctl_fd = open_fd(DEV_MAPPER_CONTROL, abi::O_RDONLY)?;
+        let req = DmStatusRequest {
+            name: name.to_string(),
+        };
+        let arg = serde_json::to_value(&req).map_err(|e| errno_io(Errno::EINVAL, &e.to_string()))?;
+        let res = call_one(abi::Call::Ioctl {
+            fd: ctl_fd.into(),
+            request: dm_ioctl::DM_DEV_STATUS,
+            arg,
+        });
+        close_fd(ctl_fd);
+        match res {
+            Ok(val) => {
+                let st =
+                    serde_json::from_value(val).map_err(|e| errno_io(Errno::EIO, &e.to_string()))?;
+                Ok(Some(st))
+            }
+            Err(e) if os_posix::errno_of(&e) == Some(Errno::ENOENT) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 fn chmod_best_effort(path: &Path, mode: u32) {
@@ -115,346 +253,795 @@ fn chmod_best_effort(path: &Path, mode: u32) {
     }
 }
 
-fn load_active_keys(paths: &CryptPaths) -> BTreeMap<String, ActiveKeyRecord> {
-    fs::read_to_string(&paths.keys_runtime_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
-}
-
-fn save_active_maps(
-    paths: &CryptPaths,
-    records: &BTreeMap<String, ActiveKeyRecord>,
-) -> Result<(), String> {
-    if let Some(p) = paths.status_path.parent() {
-        fs::create_dir_all(p).map_err(|e| format!("cryptsetup: mkdir {}: {e}", p.display()))?;
+fn parse_byte_size(raw: &str) -> Result<u64, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("size must not be empty".to_string());
     }
-    let status_map: BTreeMap<String, CryptMappingStatus> = records
-        .iter()
-        .map(|(k, v)| (k.clone(), v.status.clone()))
-        .collect();
-    let status_json = serde_json::to_string_pretty(&status_map).map_err(|e| e.to_string())?;
-    fs::write(&paths.status_path, status_json)
-        .map_err(|e| format!("cryptsetup: write {}: {e}", paths.status_path.display()))?;
-    let keys_json = serde_json::to_string_pretty(records).map_err(|e| e.to_string())?;
-    fs::write(&paths.keys_runtime_path, keys_json)
-        .map_err(|e| format!("cryptsetup: write {}: {e}", paths.keys_runtime_path.display()))?;
-    chmod_best_effort(&paths.keys_runtime_path, 0o600);
-    Ok(())
+    let split = s
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(s.len());
+    let (num_part, suffix) = s.split_at(split);
+    if num_part.is_empty() {
+        return Err(format!("invalid size '{raw}'"));
+    }
+    let base: u64 = num_part
+        .parse()
+        .map_err(|_| format!("invalid size '{raw}'"))?;
+    let mult: u64 = match suffix.to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kib" => 1024,
+        "kb" => 1_000,
+        "m" | "mib" => 1024 * 1024,
+        "mb" => 1_000_000,
+        "g" | "gib" => 1024 * 1024 * 1024,
+        "gb" => 1_000_000_000,
+        _ => return Err(format!("unknown size suffix '{suffix}' in '{raw}'")),
+    };
+    base.checked_mul(mult)
+        .ok_or_else(|| format!("size '{raw}' overflows u64"))
 }
 
-fn read_secret(key_file: Option<&str>, passphrase: Option<&str>) -> Result<Vec<u8>, String> {
+fn read_secret(
+    key_file: Option<&str>,
+    passphrase: Option<&str>,
+) -> Result<Zeroizing<Vec<u8>>, String> {
     if let Some(kf) = key_file {
-        return fs::read(kf).map_err(|e| format!("cryptsetup: cannot read key file {kf}: {e}"));
+        if kf == "-" {
+            let mut buf = Zeroizing::new(Vec::new());
+            io::stdin()
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("cryptsetup: cannot read passphrase from stdin: {e}"))?;
+            return Ok(buf);
+        }
+        let data =
+            fs::read(kf).map_err(|e| format!("cryptsetup: cannot read key file {kf}: {e}"))?;
+        return Ok(Zeroizing::new(data));
     }
     if let Some(pw) = passphrase {
-        return Ok(pw.as_bytes().to_vec());
+        return Ok(Zeroizing::new(pw.as_bytes().to_vec()));
     }
     Err("cryptsetup: provide --key-file FILE or --passphrase PASS".into())
 }
 
+fn require_root(backend: &dyn CryptBackend, action: &str) -> Result<(), String> {
+    let uid = backend
+        .uid()
+        .map_err(|e| format!("cryptsetup: {action}: cannot query credentials: {e}"))?;
+    if uid != 0 {
+        return Err(format!(
+            "cryptsetup: {action}: Permission denied (run with sudo)"
+        ));
+    }
+    Ok(())
+}
+
+fn compute_data_size(unlocked: &UnlockedVolume, backing_size: u64) -> Result<u64, String> {
+    let offset = unlocked.info.data_offset;
+    let sector = u64::from(unlocked.info.sector_size);
+    if sector == 0 {
+        return Err("cryptsetup: invalid LUKS2 sector_size 0".into());
+    }
+    let avail = backing_size.checked_sub(offset).ok_or_else(|| {
+        format!(
+            "cryptsetup: backing device ({backing_size} B) is smaller than LUKS2 data offset ({offset} B)"
+        )
+    })?;
+    let size = match unlocked.info.data_size {
+        Some(fixed) => {
+            if fixed > avail {
+                return Err(format!(
+                    "cryptsetup: LUKS2 segment ({fixed} B) exceeds backing device ({avail} B available)"
+                ));
+            }
+            fixed
+        }
+        None => avail - (avail % sector),
+    };
+    if size == 0 {
+        return Err(
+            "cryptsetup: backing device has zero usable sectors after LUKS2 metadata".into(),
+        );
+    }
+    Ok(size)
+}
+
 fn open_single_device(
-    paths: &CryptPaths,
+    backend: &mut dyn CryptBackend,
     device: &str,
     name: &str,
     secret: &[u8],
     readonly: bool,
-) -> Result<CryptMappingStatus, String> {
+) -> Result<CryptMappingStatus, (String, i32)> {
     if !valid_mapper_name(name) {
-        return Err(format!("cryptsetup: invalid mapper name '{name}'"));
+        return Err((format!("cryptsetup: invalid mapper name '{name}'"), 1));
     }
-    let raw = fs::read(device).map_err(|e| format!("cryptsetup: read {device}: {e}"))?;
-    let (hdr, master_key, plaintext) =
-        luks_open(&raw, secret).map_err(|e| format!("cryptsetup: {e}"))?;
-    fs::create_dir_all(&paths.mapper_dir)
-        .map_err(|e| format!("cryptsetup: mkdir {}: {e}", paths.mapper_dir.display()))?;
-    let mapper_path = paths.mapper_dir.join(name);
-    fs::write(&mapper_path, &plaintext)
-        .map_err(|e| format!("cryptsetup: write {}: {e}", mapper_path.display()))?;
-    chmod_best_effort(&mapper_path, if readonly { 0o400 } else { 0o600 });
+    let mut file = fs::File::open(device)
+        .map_err(|e| (format!("cryptsetup: cannot open {device}: {e}"), 1))?;
+    let backing_size = file
+        .metadata()
+        .map_err(|e| (format!("cryptsetup: stat {device}: {e}"), 1))?
+        .len();
+    let unlocked = open_from_reader(&mut file, secret, &KdfLimits::default())
+        .map_err(|e| (format!("cryptsetup: {e}"), 1))?;
+    let data_size = compute_data_size(&unlocked, backing_size).map_err(|e| (e, 1))?;
+    drop(file);
 
-    let status = CryptMappingStatus {
-        name: name.to_string(),
-        mapper_path: mapper_path.to_string_lossy().into_owned(),
-        backing_device: device.to_string(),
-        cipher: hdr.cipher.clone(),
-        kdf: hdr.kdf.clone(),
-        key_bits: 256,
-        read_only: readonly,
-        label: hdr.label.clone(),
-        uuid: hdr.uuid.clone(),
-    };
-    let mut records = load_active_keys(paths);
-    records.insert(
-        name.to_string(),
-        ActiveKeyRecord {
-            status: status.clone(),
-            header: hdr,
-            master_key_b64: STANDARD.encode(master_key),
-        },
-    );
-    save_active_maps(paths, &records)?;
-    Ok(status)
+    backend
+        .dm_create(device, name, &unlocked, data_size, readonly)
+        .map_err(|e| {
+            let msg = match os_posix::errno_of(&e) {
+                Some(Errno::EEXIST) => format!("cryptsetup: device '{name}' already exists"),
+                Some(Errno::EPERM | Errno::EACCES) => {
+                    format!("cryptsetup: open {name}: Permission denied (run with sudo)")
+                }
+                _ => format!("cryptsetup: activate '{name}' failed: {e}"),
+            };
+            (msg, 1)
+        })
 }
 
-fn run_with_paths(
+fn format_luks_dump_text(info: &Luks2Info) -> String {
+    let label = if info.label.is_empty() {
+        "(no label)"
+    } else {
+        info.label.as_str()
+    };
+    let subsystem = if info.subsystem.is_empty() {
+        "(no subsystem)"
+    } else {
+        info.subsystem.as_str()
+    };
+    let seg_len = match info.data_size {
+        Some(n) => format!("{n} [bytes]"),
+        None => "(whole device)".to_string(),
+    };
+
+    let mut out = String::new();
+    out.push_str("LUKS header information\n");
+    out.push_str("Version:       \t2\n");
+    out.push_str(&format!("Epoch:         \t{}\n", info.seqid));
+    out.push_str(&format!("Metadata area: \t{} [bytes]\n", info.hdr_size));
+    out.push_str(&format!("Keyslots area: \t{} [bytes]\n", info.keyslots_size));
+    out.push_str(&format!("UUID:          \t{}\n", info.uuid));
+    out.push_str(&format!("Label:         \t{label}\n"));
+    out.push_str(&format!("Subsystem:     \t{subsystem}\n"));
+    out.push_str("Flags:         \t(no flags)\n");
+    out.push('\n');
+    out.push_str("Data segments:\n");
+    out.push_str("  0: crypt\n");
+    out.push_str(&format!("\toffset: {} [bytes]\n", info.data_offset));
+    out.push_str(&format!("\tlength: {seg_len}\n"));
+    out.push_str(&format!("\tcipher: {}\n", info.cipher));
+    out.push_str(&format!("\tsector: {} [bytes]\n", info.sector_size));
+    out.push('\n');
+    out.push_str("Keyslots:\n");
+    for ks in &info.keyslots {
+        out.push_str(&format!("  {}: luks2\n", ks.id));
+        out.push_str(&format!("\tKey:        {} bits\n", ks.key_bits));
+        out.push_str(&format!("\tCipher:     {}\n", ks.cipher));
+        match &ks.kdf {
+            KdfParams::Argon2id {
+                time,
+                memory_kib,
+                cpus,
+            } => {
+                out.push_str("\tPBKDF:      argon2id\n");
+                out.push_str(&format!("\tTime cost:  {time}\n"));
+                out.push_str(&format!("\tMemory:     {memory_kib}\n"));
+                out.push_str(&format!("\tThreads:    {cpus}\n"));
+            }
+            KdfParams::Argon2i {
+                time,
+                memory_kib,
+                cpus,
+            } => {
+                out.push_str("\tPBKDF:      argon2i\n");
+                out.push_str(&format!("\tTime cost:  {time}\n"));
+                out.push_str(&format!("\tMemory:     {memory_kib}\n"));
+                out.push_str(&format!("\tThreads:    {cpus}\n"));
+            }
+            KdfParams::Pbkdf2 { hash, iterations } => {
+                out.push_str("\tPBKDF:      pbkdf2\n");
+                out.push_str(&format!("\tHash:       {hash}\n"));
+                out.push_str(&format!("\tIterations: {iterations}\n"));
+            }
+        }
+        out.push_str(&format!("\tAF stripes: {}\n", ks.af_stripes));
+        out.push_str(&format!("\tAF hash:    {}\n", ks.af_hash));
+        out.push_str(&format!("\tArea offset:{} [bytes]\n", ks.area_offset));
+        out.push_str(&format!("\tArea length:{} [bytes]\n", ks.area_size));
+    }
+    out
+}
+
+fn format_status_text(st: &CryptMappingStatus) -> String {
+    let mut out = format!("{} is active.\n", st.device_path);
+    out.push_str(&format!("  type:    {}\n", st.type_name));
+    out.push_str(&format!("  cipher:  {}\n", st.cipher));
+    out.push_str(&format!("  keysize: {} bits\n", st.key_bits));
+    out.push_str(&format!("  kdf:     {}\n", st.kdf));
+    out.push_str(&format!("  device:  {}\n", st.backing_path));
+    out.push_str(&format!("  sector size:  {}\n", st.sector_size));
+    out.push_str(&format!("  offset:  {} sectors\n", st.data_offset / 512));
+    out.push_str(&format!("  size:    {} sectors\n", st.data_size / 512));
+    out.push_str(&format!("  uuid:    {}\n", st.uuid));
+    if !st.label.is_empty() {
+        out.push_str(&format!("  label:   {}\n", st.label));
+    }
+    out.push_str(&format!(
+        "  mode:    {}\n",
+        if st.read_only { "readonly" } else { "read/write" }
+    ));
+    out
+}
+
+#[derive(Default)]
+struct ParsedArgs {
+    key_file: Option<String>,
+    passphrase: Option<String>,
+    label: Option<String>,
+    subsystem: Option<String>,
+    uuid: Option<String>,
+    cipher: Option<String>,
+    key_size: Option<u32>,
+    sector_size: Option<u32>,
+    pbkdf: Option<String>,
+    pbkdf_memory: Option<u32>,
+    pbkdf_force_iterations: Option<u32>,
+    pbkdf_parallel: Option<u32>,
+    keyslots_size: Option<u64>,
+    size: Option<u64>,
+    readonly: bool,
+    batch_mode: bool,
+    json_mode: bool,
+    luks_type: Option<String>,
+    crypttab_path: Option<String>,
+    pos: Vec<String>,
+}
+
+fn take_val(
     args: &[String],
-    paths: &CryptPaths,
-    override_uid: Option<u32>,
+    idx: &mut usize,
+    inline: Option<&str>,
+    flag: &str,
+) -> Result<String, String> {
+    if let Some(v) = inline {
+        return Ok(v.to_string());
+    }
+    let next = args
+        .get(*idx + 1)
+        .ok_or_else(|| format!("cryptsetup: option '{flag}' requires a value"))?;
+    *idx += 1;
+    Ok(next.clone())
+}
+
+fn parse_cli(args: &[String]) -> Result<ParsedArgs, String> {
+    let mut out = ParsedArgs::default();
+    let mut i = 0;
+    let mut after_ddash = false;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if after_ddash {
+            out.pos.push(args[i].clone());
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            after_ddash = true;
+            i += 1;
+            continue;
+        }
+        let (flag, inline) = if let Some((k, v)) = arg.split_once('=')
+            && k.starts_with("--")
+        {
+            (k, Some(v))
+        } else {
+            (arg, None)
+        };
+        match flag {
+            "--key-file" | "-d" => {
+                out.key_file = Some(take_val(args, &mut i, inline, flag)?);
+            }
+            "--passphrase" | "-p" => {
+                out.passphrase = Some(take_val(args, &mut i, inline, flag)?);
+            }
+            "--label" => {
+                out.label = Some(take_val(args, &mut i, inline, flag)?);
+            }
+            "--subsystem" => {
+                out.subsystem = Some(take_val(args, &mut i, inline, flag)?);
+            }
+            "--uuid" => {
+                out.uuid = Some(take_val(args, &mut i, inline, flag)?);
+            }
+            "--cipher" | "-c" => {
+                out.cipher = Some(take_val(args, &mut i, inline, flag)?);
+            }
+            "--key-size" | "-s" => {
+                let v = take_val(args, &mut i, inline, flag)?;
+                let bits: u32 = v
+                    .parse()
+                    .map_err(|_| format!("cryptsetup: invalid --key-size '{v}'"))?;
+                out.key_size = Some(bits);
+            }
+            "--sector-size" => {
+                let v = take_val(args, &mut i, inline, flag)?;
+                let sz: u32 = v
+                    .parse()
+                    .map_err(|_| format!("cryptsetup: invalid --sector-size '{v}'"))?;
+                out.sector_size = Some(sz);
+            }
+            "--pbkdf" => {
+                out.pbkdf = Some(take_val(args, &mut i, inline, flag)?);
+            }
+            "--pbkdf-memory" => {
+                let v = take_val(args, &mut i, inline, flag)?;
+                let kib: u32 = v
+                    .parse()
+                    .map_err(|_| format!("cryptsetup: invalid --pbkdf-memory '{v}'"))?;
+                out.pbkdf_memory = Some(kib);
+            }
+            "--pbkdf-force-iterations" => {
+                let v = take_val(args, &mut i, inline, flag)?;
+                let iters: u32 = v
+                    .parse()
+                    .map_err(|_| format!("cryptsetup: invalid --pbkdf-force-iterations '{v}'"))?;
+                out.pbkdf_force_iterations = Some(iters);
+            }
+            "--pbkdf-parallel" => {
+                let v = take_val(args, &mut i, inline, flag)?;
+                let cpus: u32 = v
+                    .parse()
+                    .map_err(|_| format!("cryptsetup: invalid --pbkdf-parallel '{v}'"))?;
+                out.pbkdf_parallel = Some(cpus);
+            }
+            "--luks2-keyslots-size" => {
+                let v = take_val(args, &mut i, inline, flag)?;
+                let sz = parse_byte_size(&v)
+                    .map_err(|e| format!("cryptsetup: --luks2-keyslots-size: {e}"))?;
+                out.keyslots_size = Some(sz);
+            }
+            "--size" => {
+                let v = take_val(args, &mut i, inline, flag)?;
+                let sz = parse_byte_size(&v).map_err(|e| format!("cryptsetup: --size: {e}"))?;
+                out.size = Some(sz);
+            }
+            "--type" => {
+                out.luks_type = Some(take_val(args, &mut i, inline, flag)?);
+            }
+            "--crypttab" => {
+                out.crypttab_path = Some(take_val(args, &mut i, inline, flag)?);
+            }
+            "--readonly" | "-r" => {
+                out.readonly = true;
+            }
+            "--batch-mode" | "-q" => {
+                out.batch_mode = true;
+            }
+            "--json" | "-J" => {
+                out.json_mode = true;
+            }
+            _ if flag.starts_with('-') && flag != "-" => {
+                return Err(format!(
+                    "cryptsetup: unrecognized option '{flag}'; cryptsetup -h shows usage"
+                ));
+            }
+            _ => {
+                out.pos.push(args[i].clone());
+            }
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn build_kdf_params(parsed: &ParsedArgs) -> Result<KdfParams, String> {
+    let algo = parsed
+        .pbkdf
+        .as_deref()
+        .unwrap_or("argon2id")
+        .to_ascii_lowercase();
+    match algo.as_str() {
+        "argon2id" => Ok(KdfParams::Argon2id {
+            time: parsed.pbkdf_force_iterations.unwrap_or(DEFAULT_ARGON2_TIME),
+            memory_kib: parsed.pbkdf_memory.unwrap_or(DEFAULT_ARGON2_MEMORY_KIB),
+            cpus: parsed.pbkdf_parallel.unwrap_or(DEFAULT_ARGON2_CPUS),
+        }),
+        "argon2i" => Ok(KdfParams::Argon2i {
+            time: parsed.pbkdf_force_iterations.unwrap_or(DEFAULT_ARGON2_TIME),
+            memory_kib: parsed.pbkdf_memory.unwrap_or(DEFAULT_ARGON2_MEMORY_KIB),
+            cpus: parsed.pbkdf_parallel.unwrap_or(DEFAULT_ARGON2_CPUS),
+        }),
+        "pbkdf2" => Ok(KdfParams::Pbkdf2 {
+            hash: "sha256".to_string(),
+            iterations: parsed
+                .pbkdf_force_iterations
+                .unwrap_or(DEFAULT_PBKDF2_ITERATIONS),
+        }),
+        other => Err(format!(
+            "cryptsetup: unsupported --pbkdf '{other}' (expected argon2id, argon2i, or pbkdf2)"
+        )),
+    }
+}
+
+pub(crate) fn run_with_backend(
+    args: &[String],
+    backend: &mut dyn CryptBackend,
 ) -> (String, Vec<String>, i32) {
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
         return (USAGE.to_string(), Vec::new(), 0);
     }
 
-    let mut key_file: Option<String> = None;
-    let mut passphrase: Option<String> = None;
-    let mut label: Option<String> = None;
-    let mut crypttab_path: String = CRYPTTAB_PATH.to_string();
-    let mut iterations: u32 = OSLUKS_DEFAULT_ITERATIONS;
-    let mut readonly = false;
-    let mut json_mode = false;
-    let mut pos: Vec<String> = Vec::new();
+    let parsed = match parse_cli(args) {
+        Ok(p) => p,
+        Err(e) => return (String::new(), vec![e], 2),
+    };
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--key-file" | "-d" => {
-                key_file = args.get(i + 1).cloned();
-                i += 2;
-            }
-            "--passphrase" | "-p" => {
-                passphrase = args.get(i + 1).cloned();
-                i += 2;
-            }
-            "--label" => {
-                label = args.get(i + 1).cloned();
-                i += 2;
-            }
-            "--crypttab" => {
-                if let Some(v) = args.get(i + 1) {
-                    crypttab_path = v.clone();
-                }
-                i += 2;
-            }
-            "--iterations" => {
-                if let Some(v) = args.get(i + 1).and_then(|s| s.parse::<u32>().ok()) {
-                    iterations = v.max(1);
-                }
-                i += 2;
-            }
-            "--readonly" | "-r" => {
-                readonly = true;
-                i += 1;
-            }
-            "--json" | "-J" => {
-                json_mode = true;
-                i += 1;
-            }
-            _ => {
-                pos.push(args[i].clone());
-                i += 1;
-            }
+    if let Some(ref ty) = parsed.luks_type {
+        let lower = ty.to_ascii_lowercase();
+        if lower != "luks2" && lower != "luks" {
+            return (
+                String::new(),
+                vec![format!(
+                    "cryptsetup: unsupported --type '{ty}' (only 'luks2' is supported)"
+                )],
+                2,
+            );
         }
     }
 
-    let Some(cmd) = pos.first().map(String::as_str) else {
+    let Some(cmd) = parsed.pos.first().map(String::as_str) else {
         return (USAGE.to_string(), Vec::new(), 0);
     };
+    let _batch_mode = parsed.batch_mode;
 
     match cmd {
         "luksFormat" | "format" => {
-            if let Err(e) = require_root(override_uid, "luksFormat") {
+            if let Err(e) = require_root(backend, "luksFormat") {
                 return (String::new(), vec![e], 1);
             }
-            let Some(device) = pos.get(1) else {
+            let Some(device) = parsed.pos.get(1) else {
                 return (
                     String::new(),
                     vec!["cryptsetup: luksFormat requires DEVICE".into()],
                     2,
                 );
             };
-            let secret = match read_secret(key_file.as_deref(), passphrase.as_deref()) {
+            let secret = match read_secret(parsed.key_file.as_deref(), parsed.passphrase.as_deref())
+            {
                 Ok(s) => s,
                 Err(e) => return (String::new(), vec![e], 2),
             };
-            let initial_plain = fs::read(device).unwrap_or_default();
-            let mut salt = [0u8; 16];
-            let mut master_key = [0u8; 32];
-            let mut key_nonce = [0u8; 12];
-            let mut payload_nonce = [0u8; 12];
-            fill_entropy(&mut salt);
-            fill_entropy(&mut master_key);
-            fill_entropy(&mut key_nonce);
-            fill_entropy(&mut payload_nonce);
-            let uuid = random_uuid();
-            let container = match luks_format(
-                &secret,
-                &initial_plain,
-                &uuid,
-                label,
-                iterations,
-                salt,
-                master_key,
-                key_nonce,
-                payload_nonce,
-            ) {
-                Ok(c) => c,
-                Err(e) => return (String::new(), vec![format!("cryptsetup: {e}")], 1),
+            let kdf = match build_kdf_params(&parsed) {
+                Ok(k) => k,
+                Err(e) => return (String::new(), vec![e], 2),
             };
-            if let Some(parent) = Path::new(device).parent()
-                && !parent.as_os_str().is_empty()
-            {
-                let _ = fs::create_dir_all(parent);
-            }
-            if let Err(e) = fs::write(device, &container) {
+            let dev_path = Path::new(device);
+            let existed = dev_path.exists();
+            if !existed && parsed.size.is_none() {
                 return (
                     String::new(),
-                    vec![format!("cryptsetup: write {device}: {e}")],
+                    vec![format!(
+                        "cryptsetup: {device} does not exist (pass --size SIZE or pre-allocate a backing image)"
+                    )],
                     1,
                 );
             }
-            chmod_best_effort(Path::new(device), 0o600);
+            if !existed
+                && let Some(parent) = dev_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                if let Err(e) = fs::create_dir_all(parent) {
+                    return (
+                        String::new(),
+                        vec![format!("cryptsetup: mkdir {}: {e}", parent.display())],
+                        1,
+                    );
+                }
+            }
+
+            let mut file = match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(parsed.size.is_some())
+                .open(dev_path)
+            {
+                Ok(f) => f,
+                Err(e) => {
+                    return (
+                        String::new(),
+                        vec![format!("cryptsetup: open {device}: {e}")],
+                        1,
+                    );
+                }
+            };
+
+            let target_size = match parsed.size {
+                Some(sz) => {
+                    if let Err(e) = file.set_len(sz) {
+                        if !existed {
+                            let _ = fs::remove_file(dev_path);
+                        }
+                        return (
+                            String::new(),
+                            vec![format!("cryptsetup: resize {device} to {sz} bytes: {e}")],
+                            1,
+                        );
+                    }
+                    sz
+                }
+                None => match file.metadata() {
+                    Ok(meta) => meta.len(),
+                    Err(e) => {
+                        return (
+                            String::new(),
+                            vec![format!("cryptsetup: stat {device}: {e}")],
+                            1,
+                        );
+                    }
+                },
+            };
+
+            if target_size == 0 {
+                return (
+                    String::new(),
+                    vec![format!(
+                        "cryptsetup: {device} is 0 bytes (pass --size SIZE or allocate with truncate/dd first)"
+                    )],
+                    1,
+                );
+            }
+
+            let opts = FormatOptions {
+                label: parsed.label.clone().unwrap_or_default(),
+                subsystem: parsed.subsystem.clone().unwrap_or_default(),
+                uuid: parsed.uuid.clone(),
+                cipher: parsed
+                    .cipher
+                    .clone()
+                    .unwrap_or_else(|| CIPHER_AES_XTS_PLAIN64.to_string()),
+                key_bits: parsed.key_size.unwrap_or(512),
+                sector_size: parsed.sector_size.unwrap_or(512),
+                kdf,
+                keyslots_size: parsed.keyslots_size,
+                device_size: Some(target_size),
+                ..Default::default()
+            };
+
+            let unlocked = match format_to_writer(&mut file, &secret, &opts) {
+                Ok(u) => u,
+                Err(e) => {
+                    drop(file);
+                    if !existed {
+                        let _ = fs::remove_file(dev_path);
+                    }
+                    return (String::new(), vec![format!("cryptsetup: {e}")], 1);
+                }
+            };
+            let _ = file.sync_all();
+            drop(file);
+            if !existed {
+                chmod_best_effort(dev_path, 0o600);
+            }
             (
-                format!("Formatted OSLUKS1 container {device} (UUID={uuid})\n"),
+                format!(
+                    "Formatted LUKS2 container {device} (UUID={}, cipher={}, key-size={}, sector-size={})\n",
+                    unlocked.info.uuid,
+                    unlocked.info.cipher,
+                    unlocked.info.key_bits,
+                    unlocked.info.sector_size
+                ),
                 Vec::new(),
                 0,
             )
         }
 
         "open" | "luksOpen" => {
-            if let Err(e) = require_root(override_uid, "open") {
+            if let Err(e) = require_root(backend, "open") {
                 return (String::new(), vec![e], 1);
             }
-            let (Some(device), Some(name)) = (pos.get(1), pos.get(2)) else {
+            let (Some(device), Some(name)) = (parsed.pos.get(1), parsed.pos.get(2)) else {
                 return (
                     String::new(),
                     vec!["cryptsetup: open requires DEVICE and NAME".into()],
                     2,
                 );
             };
-            let secret = match read_secret(key_file.as_deref(), passphrase.as_deref()) {
+            let secret = match read_secret(parsed.key_file.as_deref(), parsed.passphrase.as_deref())
+            {
                 Ok(s) => s,
                 Err(e) => return (String::new(), vec![e], 2),
             };
-            match open_single_device(paths, device, name, &secret, readonly) {
+            match open_single_device(backend, device, name, &secret, parsed.readonly) {
                 Ok(st) => (
-                    format!("Unlocked {} -> {} (UUID={})\n", st.backing_device, st.mapper_path, st.uuid),
+                    format!(
+                        "Unlocked {} -> {} (UUID={})\n",
+                        st.backing_path, st.device_path, st.uuid
+                    ),
                     Vec::new(),
                     0,
                 ),
-                Err(e) => (String::new(), vec![e], 1),
+                Err((e, code)) => (String::new(), vec![e], code),
             }
         }
 
         "close" | "luksClose" => {
-            if let Err(e) = require_root(override_uid, "close") {
+            if let Err(e) = require_root(backend, "close") {
                 return (String::new(), vec![e], 1);
             }
-            let Some(name) = pos.get(1) else {
-                return (String::new(), vec!["cryptsetup: close requires NAME".into()], 2);
-            };
-            let mut records = load_active_keys(paths);
-            let Some(rec) = records.remove(name) else {
+            let Some(name) = parsed.pos.get(1) else {
                 return (
+                    String::new(),
+                    vec!["cryptsetup: close requires NAME".into()],
+                    2,
+                );
+            };
+            if !valid_mapper_name(name) {
+                return (
+                    String::new(),
+                    vec![format!("cryptsetup: invalid mapper name '{name}'")],
+                    1,
+                );
+            }
+            match backend.dm_remove(name) {
+                Ok(()) => (format!("Closed {DEV_MAPPER_DIR}/{name}\n"), Vec::new(), 0),
+                Err(e) if os_posix::errno_of(&e) == Some(Errno::ENOENT) => (
                     String::new(),
                     vec![format!("cryptsetup: device '{name}' is not active")],
                     4,
-                );
-            };
-            let mapper_path = PathBuf::from(&rec.status.mapper_path);
-            if !rec.status.read_only
-                && let Ok(updated_plain) = fs::read(&mapper_path)
-                && let Ok(mk_raw) = STANDARD.decode(&rec.master_key_b64)
-                && let Ok(mk) = <[u8; 32]>::try_from(mk_raw.as_slice())
-            {
-                let mut new_nonce = [0u8; 12];
-                fill_entropy(&mut new_nonce);
-                match luks_reseal_payload(&rec.header, &mk, &updated_plain, new_nonce) {
-                    Ok(sealed) => {
-                        if let Err(e) = fs::write(&rec.status.backing_device, &sealed) {
-                            return (
-                                String::new(),
-                                vec![format!(
-                                    "cryptsetup: failed to flush encrypted data to {}: {e}",
-                                    rec.status.backing_device
-                                )],
-                                1,
-                            );
-                        }
-                    }
-                    Err(e) => return (String::new(), vec![format!("cryptsetup: reseal: {e}")], 1),
-                }
+                ),
+                Err(e) if os_posix::errno_of(&e) == Some(Errno::EBUSY) => (
+                    String::new(),
+                    vec![format!("cryptsetup: device '{name}' is still in use")],
+                    5,
+                ),
+                Err(e) => (
+                    String::new(),
+                    vec![format!("cryptsetup: close '{name}': {e}")],
+                    1,
+                ),
             }
-            let _ = fs::remove_file(&mapper_path);
-            if let Err(e) = save_active_maps(paths, &records) {
-                return (String::new(), vec![e], 1);
-            }
-            (format!("Closed /dev/mapper/{name}\n"), Vec::new(), 0)
         }
 
-        "status" => {
-            let Some(name) = pos.get(1) else {
-                return (String::new(), vec!["cryptsetup: status requires NAME".into()], 2);
+        "luksDump" => {
+            let Some(device) = parsed.pos.get(1) else {
+                return (
+                    String::new(),
+                    vec!["cryptsetup: luksDump requires DEVICE".into()],
+                    2,
+                );
             };
-            let status_map: BTreeMap<String, CryptMappingStatus> =
-                fs::read_to_string(&paths.status_path)
-                    .ok()
-                    .and_then(|s| serde_json::from_str(&s).ok())
-                    .unwrap_or_default();
-            let Some(st) = status_map.get(name) else {
-                if json_mode {
+            let mut file = match fs::File::open(device) {
+                Ok(f) => f,
+                Err(e) => {
                     return (
-                        format!(
-                            "{}\n",
-                            serde_json::to_string_pretty(&json!({ "active": false, "name": name })).unwrap()
-                        ),
-                        Vec::new(),
-                        4,
+                        String::new(),
+                        vec![format!("cryptsetup: cannot open {device}: {e}")],
+                        1,
                     );
                 }
-                return (format!("/dev/mapper/{name} is inactive.\n"), Vec::new(), 4);
             };
-            if json_mode {
+            let info = match inspect_from_reader(&mut file) {
+                Ok(i) => i,
+                Err(e) => return (String::new(), vec![format!("cryptsetup: {e}")], 1),
+            };
+            if parsed.json_mode {
+                let doc = json!({
+                    "version": 2,
+                    "uuid": info.uuid,
+                    "label": info.label,
+                    "subsystem": info.subsystem,
+                    "seqid": info.seqid,
+                    "hdr_size": info.hdr_size,
+                    "json_size": info.json_size,
+                    "keyslots_size": info.keyslots_size,
+                    "data_offset": info.data_offset,
+                    "data_size": info.data_size,
+                    "sector_size": info.sector_size,
+                    "iv_tweak": info.iv_tweak,
+                    "cipher": info.cipher,
+                    "key_bits": info.key_bits,
+                    "kdf": info.kdf,
+                    "primary_valid": info.primary_valid,
+                    "secondary_valid": info.secondary_valid,
+                    "recovered_from_secondary": info.recovered_from_secondary,
+                    "keyslots": info.keyslots,
+                    "metadata": info.metadata,
+                });
                 return (
-                    format!(
-                        "{}\n",
-                        serde_json::to_string_pretty(&json!({ "active": true, "mapping": st })).unwrap()
-                    ),
+                    format!("{}\n", serde_json::to_string_pretty(&doc).unwrap()),
                     Vec::new(),
                     0,
                 );
             }
-            let mut out = format!("{} is active.\n", st.mapper_path);
-            out.push_str("  type:    OSLUKS1\n");
-            out.push_str(&format!("  cipher:  {}\n", st.cipher));
-            out.push_str(&format!("  kdf:     {}\n", st.kdf));
-            out.push_str(&format!("  keysize: {} bits\n", st.key_bits));
-            out.push_str(&format!("  device:  {}\n", st.backing_device));
-            out.push_str(&format!("  uuid:    {}\n", st.uuid));
-            out.push_str(&format!(
-                "  mode:    {}\n",
-                if st.read_only { "readonly" } else { "read/write" }
-            ));
-            (out, Vec::new(), 0)
+            (format_luks_dump_text(&info), Vec::new(), 0)
+        }
+
+        "status" => {
+            let Some(name) = parsed.pos.get(1) else {
+                return (
+                    String::new(),
+                    vec!["cryptsetup: status requires NAME".into()],
+                    2,
+                );
+            };
+            if !valid_mapper_name(name) {
+                return (
+                    String::new(),
+                    vec![format!("cryptsetup: invalid mapper name '{name}'")],
+                    1,
+                );
+            }
+            match backend.dm_status(name) {
+                Ok(Some(st)) => {
+                    if parsed.json_mode {
+                        return (
+                            format!(
+                                "{}\n",
+                                serde_json::to_string_pretty(&json!({
+                                    "active": true,
+                                    "mapping": st,
+                                }))
+                                .unwrap()
+                            ),
+                            Vec::new(),
+                            0,
+                        );
+                    }
+                    (format_status_text(&st), Vec::new(), 0)
+                }
+                Ok(None) => {
+                    if parsed.json_mode {
+                        return (
+                            format!(
+                                "{}\n",
+                                serde_json::to_string_pretty(&json!({
+                                    "active": false,
+                                    "name": name,
+                                }))
+                                .unwrap()
+                            ),
+                            Vec::new(),
+                            4,
+                        );
+                    }
+                    (format!("{DEV_MAPPER_DIR}/{name} is inactive.\n"), Vec::new(), 4)
+                }
+                Err(e) => (
+                    String::new(),
+                    vec![format!("cryptsetup: status '{name}': {e}")],
+                    1,
+                ),
+            }
         }
 
         "isLuks" => {
-            let Some(device) = pos.get(1) else {
-                return (String::new(), vec!["cryptsetup: isLuks requires DEVICE".into()], 2);
+            let Some(device) = parsed.pos.get(1) else {
+                return (
+                    String::new(),
+                    vec!["cryptsetup: isLuks requires DEVICE".into()],
+                    2,
+                );
             };
-            match fs::read(device) {
-                Ok(raw) if is_osluks_container(&raw) && luks_inspect_header(&raw).is_ok() => {
-                    (String::new(), Vec::new(), 0)
-                }
-                _ => (String::new(), Vec::new(), 1),
+            match fs::File::open(device) {
+                Ok(mut f) => match is_luks2(&mut f) {
+                    Ok(true) => (String::new(), Vec::new(), 0),
+                    _ => (String::new(), Vec::new(), 1),
+                },
+                Err(_) => (String::new(), Vec::new(), 1),
             }
         }
 
         "unlock-all" => {
-            if let Err(e) = require_root(override_uid, "unlock-all") {
+            if let Err(e) = require_root(backend, "unlock-all") {
                 return (String::new(), vec![e], 1);
             }
-            let text = match fs::read_to_string(&crypttab_path) {
+            let crypttab_path = parsed
+                .crypttab_path
+                .as_deref()
+                .unwrap_or(CRYPTTAB_PATH);
+            let text = match fs::read_to_string(crypttab_path) {
                 Ok(t) => t,
                 Err(e) => {
                     return (
@@ -483,12 +1070,19 @@ fn run_with_paths(
                     continue;
                 };
                 match fs::read(kf)
-                    .map_err(|e| format!("read keyfile {kf}: {e}"))
+                    .map(Zeroizing::new)
+                    .map_err(|e| (format!("read keyfile {kf}: {e}"), 1))
                     .and_then(|sec| {
-                        open_single_device(paths, &entry.device, &entry.name, &sec, opts.readonly)
+                        open_single_device(
+                            backend,
+                            &entry.device,
+                            &entry.name,
+                            &sec,
+                            opts.readonly,
+                        )
                     }) {
-                    Ok(st) => out.push_str(&format!("Unlocked {}\n", st.mapper_path)),
-                    Err(e) => {
+                    Ok(st) => out.push_str(&format!("Unlocked {}\n", st.device_path)),
+                    Err((e, _)) => {
                         if !opts.nofail {
                             errs.push(format!("cryptsetup: {}: {e}", entry.name));
                             code = 1;
@@ -501,15 +1095,17 @@ fn run_with_paths(
 
         other => (
             String::new(),
-            vec![format!("cryptsetup: unknown action '{other}'; cryptsetup -h shows usage")],
+            vec![format!(
+                "cryptsetup: unknown action '{other}'; cryptsetup -h shows usage"
+            )],
             2,
         ),
     }
 }
 
 pub fn run(args: &[String]) -> i32 {
-    let paths = CryptPaths::default();
-    let (out, errs, code) = run_with_paths(args, &paths, None);
+    let mut backend = OsCryptBackend;
+    let (out, errs, code) = run_with_backend(args, &mut backend);
     if !out.is_empty() {
         print!("{out}");
     }
@@ -522,127 +1118,256 @@ pub fn run(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     fn s(items: &[&str]) -> Vec<String> {
         items.iter().map(|v| (*v).to_string()).collect()
     }
 
+    struct MockCryptBackend {
+        uid: u32,
+        next_minor: u32,
+        busy: std::collections::BTreeSet<String>,
+        active: BTreeMap<String, CryptMappingStatus>,
+    }
+
+    impl MockCryptBackend {
+        fn new(uid: u32) -> Self {
+            Self {
+                uid,
+                next_minor: 0,
+                busy: Default::default(),
+                active: BTreeMap::new(),
+            }
+        }
+    }
+
+    impl CryptBackend for MockCryptBackend {
+        fn uid(&self) -> io::Result<u32> {
+            Ok(self.uid)
+        }
+
+        fn dm_create(
+            &mut self,
+            backing_path: &str,
+            name: &str,
+            unlocked: &UnlockedVolume,
+            data_size: u64,
+            read_only: bool,
+        ) -> io::Result<CryptMappingStatus> {
+            if self.uid != 0 {
+                return Err(errno_io(Errno::EPERM, "root required"));
+            }
+            if self.active.contains_key(name) {
+                return Err(errno_io(Errno::EEXIST, "mapping already exists"));
+            }
+            let minor = self.next_minor;
+            self.next_minor += 1;
+            let status = CryptMappingStatus {
+                name: name.to_string(),
+                type_name: "LUKS2".to_string(),
+                device_path: format!("{DEV_MAPPER_DIR}/{name}"),
+                backing_path: backing_path.to_string(),
+                cipher: unlocked.info.cipher.clone(),
+                key_bits: unlocked.info.key_bits as u16,
+                kdf: unlocked.info.kdf.clone(),
+                sector_size: unlocked.info.sector_size,
+                data_offset: unlocked.info.data_offset,
+                data_size,
+                read_only,
+                uuid: unlocked.info.uuid.clone(),
+                label: unlocked.info.label.clone(),
+                dm_minor: minor,
+            };
+            self.active.insert(name.to_string(), status.clone());
+            Ok(status)
+        }
+
+        fn dm_remove(&mut self, name: &str) -> io::Result<()> {
+            if self.uid != 0 {
+                return Err(errno_io(Errno::EPERM, "root required"));
+            }
+            if !self.active.contains_key(name) {
+                return Err(errno_io(Errno::ENOENT, "not active"));
+            }
+            if self.busy.contains(name) {
+                return Err(errno_io(Errno::EBUSY, "device is busy"));
+            }
+            self.active.remove(name);
+            Ok(())
+        }
+
+        fn dm_status(&self, name: &str) -> io::Result<Option<CryptMappingStatus>> {
+            Ok(self.active.get(name).cloned())
+        }
+    }
+
     #[test]
-    fn cryptsetup_format_open_modify_close_reopen_and_crypttab_unlock() {
-        let base = std::env::temp_dir().join(format!("os-cryptsetup-test-{}", std::process::id()));
+    fn parse_byte_size_supports_human_and_raw_units() {
+        assert_eq!(parse_byte_size("4096").unwrap(), 4096);
+        assert_eq!(parse_byte_size("256K").unwrap(), 256 * 1024);
+        assert_eq!(parse_byte_size("2M").unwrap(), 2 * 1024 * 1024);
+        assert_eq!(parse_byte_size("16MiB").unwrap(), 16 * 1024 * 1024);
+        assert_eq!(parse_byte_size("1G").unwrap(), 1024 * 1024 * 1024);
+        assert!(parse_byte_size("").is_err());
+        assert!(parse_byte_size("12X").is_err());
+    }
+
+    #[test]
+    fn cryptsetup_luks2_format_dump_isluks_open_status_close_and_unlock_all() {
+        let base = std::env::temp_dir().join(format!("os-cryptsetup-luks2-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
-        let paths = CryptPaths {
-            mapper_dir: base.join("mapper"),
-            status_path: base.join("run/status.json"),
-            keys_runtime_path: base.join("run/keys.json"),
-        };
 
-        let container = base.join("vault.luks");
+        let container = base.join("vault.img");
         let keyfile = base.join("vault.key");
         fs::write(&keyfile, b"super-secret-keyfile-material").unwrap();
 
         let dev_str = container.to_string_lossy().into_owned();
         let key_str = keyfile.to_string_lossy().into_owned();
+        let mut backend = MockCryptBackend::new(0);
 
-        // Format encrypted container.
-        let (_, errs, code) = run_with_paths(
+        // Format a 2 MiB LUKS2 container with PBKDF2 (fast in debug tests) and label/subsystem.
+        let (fmt_out, errs, code) = run_with_backend(
             &s(&[
                 "luksFormat",
                 &dev_str,
+                "--size=2M",
                 "--key-file",
                 &key_str,
                 "--label",
                 "vault",
-                "--iterations",
-                "100",
+                "--subsystem",
+                "os-test",
+                "--pbkdf",
+                "pbkdf2",
+                "--pbkdf-force-iterations",
+                "1000",
+                "--batch-mode",
             ]),
-            &paths,
-            Some(0),
+            &mut backend,
         );
         assert_eq!(code, 0, "errs={errs:?}");
+        assert!(fmt_out.contains("LUKS2"));
+        assert_eq!(fs::metadata(&container).unwrap().len(), 2 * 1024 * 1024);
 
-        // isLuks succeeds.
-        let (_, _, code) = run_with_paths(&s(&["isLuks", &dev_str]), &paths, Some(1000));
+        // `isLuks` works as non-root.
+        backend.uid = 1000;
+        let (_, _, code) = run_with_backend(&s(&["isLuks", &dev_str]), &mut backend);
         assert_eq!(code, 0);
 
-        // Wrong passphrase rejected.
-        let (_, _, code) = run_with_paths(
+        // `luksDump` text and JSON work as non-root and contain zero key material.
+        let (dump_txt, errs, code) = run_with_backend(&s(&["luksDump", &dev_str]), &mut backend);
+        assert_eq!(code, 0, "errs={errs:?}");
+        assert!(dump_txt.contains("Version:"));
+        assert!(dump_txt.contains("aes-xts-plain64"));
+        assert!(dump_txt.contains("vault"));
+        assert!(dump_txt.contains("os-test"));
+
+        let (dump_json, errs, code) =
+            run_with_backend(&s(&["luksDump", &dev_str, "--json"]), &mut backend);
+        assert_eq!(code, 0, "errs={errs:?}");
+        let parsed: serde_json::Value = serde_json::from_str(&dump_json).unwrap();
+        assert_eq!(parsed["version"], 2);
+        assert_eq!(parsed["cipher"], "aes-xts-plain64");
+        assert_eq!(parsed["key_bits"], 512);
+        assert_eq!(parsed["sector_size"], 512);
+        assert_eq!(parsed["label"], "vault");
+        assert_eq!(parsed["data_offset"], 1024 * 1024);
+
+        // Wrong passphrase rejected on open.
+        backend.uid = 0;
+        let (_, _, code) = run_with_backend(
             &s(&["open", &dev_str, "vault", "--passphrase", "wrong"]),
-            &paths,
-            Some(0),
+            &mut backend,
         );
         assert_eq!(code, 1);
 
-        // Open with keyfile, write secret data into mapper, close -> re-encrypts!
-        let (_, errs, code) = run_with_paths(
+        // Open with keyfile creates active dm-crypt mapping with 1 MiB data size.
+        let (open_out, errs, code) = run_with_backend(
             &s(&["open", &dev_str, "vault", "--key-file", &key_str]),
-            &paths,
-            Some(0),
+            &mut backend,
         );
         assert_eq!(code, 0, "errs={errs:?}");
-        fs::write(paths.mapper_dir.join("vault"), b"top-secret-payload").unwrap();
+        assert!(open_out.contains("/dev/mapper/vault"));
 
-        let (status_out, _, code) =
-            run_with_paths(&s(&["status", "vault", "--json"]), &paths, Some(1000));
+        // Duplicate open fails with EEXIST message.
+        let (_, errs, code) = run_with_backend(
+            &s(&["open", &dev_str, "vault", "--key-file", &key_str]),
+            &mut backend,
+        );
+        assert_eq!(code, 1);
+        assert!(errs[0].contains("already exists"));
+
+        // `status` works as non-root (text + JSON).
+        backend.uid = 1000;
+        let (st_txt, _, code) = run_with_backend(&s(&["status", "vault"]), &mut backend);
         assert_eq!(code, 0);
-        assert!(status_out.contains("chacha20-poly1305"));
+        assert!(st_txt.contains("LUKS2"));
+        assert!(st_txt.contains("aes-xts-plain64"));
+        assert!(st_txt.contains("512 bits"));
 
-        let (_, errs, code) = run_with_paths(&s(&["close", "vault"]), &paths, Some(0));
+        let (st_json, _, code) = run_with_backend(&s(&["status", "vault", "--json"]), &mut backend);
+        assert_eq!(code, 0);
+        let st_doc: serde_json::Value = serde_json::from_str(&st_json).unwrap();
+        assert_eq!(st_doc["active"], true);
+        assert_eq!(st_doc["mapping"]["type_name"], "LUKS2");
+        assert_eq!(st_doc["mapping"]["data_size"], 1024 * 1024);
+
+        // Close returns exit 5 while busy, and exit 0 once released.
+        backend.uid = 0;
+        backend.busy.insert("vault".to_string());
+        let (_, errs, code) = run_with_backend(&s(&["close", "vault"]), &mut backend);
+        assert_eq!(code, 5);
+        assert!(errs[0].contains("still in use"));
+
+        backend.busy.remove("vault");
+        let (close_out, errs, code) = run_with_backend(&s(&["close", "vault"]), &mut backend);
         assert_eq!(code, 0, "errs={errs:?}");
-        assert!(!paths.mapper_dir.join("vault").exists());
-        // Raw container on disk MUST NOT contain plaintext!
-        let raw_on_disk = fs::read(&container).unwrap();
-        assert!(!raw_on_disk.windows(18).any(|w| w == b"top-secret-payload"));
+        assert!(close_out.contains("Closed /dev/mapper/vault"));
 
-        // Unlock via `/etc/crypttab` (`unlock-all`) and verify plaintext recovered!
+        // Unlock via crypttab (`unlock-all`).
         let crypttab = base.join("crypttab");
         fs::write(&crypttab, format!("vault {dev_str} {key_str} luks\n")).unwrap();
         let ct_str = crypttab.to_string_lossy().into_owned();
-        let (_, errs, code) =
-            run_with_paths(&s(&["unlock-all", "--crypttab", &ct_str]), &paths, Some(0));
+        let (ua_out, errs, code) =
+            run_with_backend(&s(&["unlock-all", "--crypttab", &ct_str]), &mut backend);
         assert_eq!(code, 0, "errs={errs:?}");
-        assert_eq!(
-            fs::read(paths.mapper_dir.join("vault")).unwrap(),
-            b"top-secret-payload"
-        );
+        assert!(ua_out.contains("/dev/mapper/vault"));
+        assert!(backend.active.contains_key("vault"));
 
         let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
-    fn cryptsetup_eperm_readonly_tamper_inactive_isluks_and_unlock_all_edge_cases() {
-        let base = std::env::temp_dir().join(format!("os-cryptsetup-edge-{}", std::process::id()));
+    fn cryptsetup_eperm_invalid_names_inactive_tamper_and_unlock_all_edge_cases() {
+        let base =
+            std::env::temp_dir().join(format!("os-cryptsetup-luks2-edge-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
-        let paths = CryptPaths {
-            mapper_dir: base.join("mapper"),
-            status_path: base.join("run/status.json"),
-            keys_runtime_path: base.join("run/keys.json"),
-        };
 
-        let container = base.join("ro.luks");
+        let container = base.join("ro.img");
         let keyfile = base.join("ro.key");
         let wrong_keyfile = base.join("wrong.key");
         let plain_file = base.join("plain.txt");
         fs::write(&keyfile, b"ro-key-material").unwrap();
         fs::write(&wrong_keyfile, b"wrong-key-material").unwrap();
         fs::write(&plain_file, b"not a luks container").unwrap();
-        fs::write(&container, b"initial-ro-plaintext").unwrap();
 
         let dev_str = container.to_string_lossy().into_owned();
         let key_str = keyfile.to_string_lossy().into_owned();
         let wrong_key_str = wrong_keyfile.to_string_lossy().into_owned();
         let plain_str = plain_file.to_string_lossy().into_owned();
+        let mut backend = MockCryptBackend::new(1000);
 
         // Non-root EPERM on every mutating verb.
         for args in [
-            s(&["luksFormat", &dev_str, "--key-file", &key_str]),
+            s(&["luksFormat", &dev_str, "--size", "2M", "--key-file", &key_str]),
             s(&["open", &dev_str, "rovol", "--key-file", &key_str]),
             s(&["close", "rovol"]),
             s(&["unlock-all"]),
         ] {
-            let (_, errs, code) = run_with_paths(&args, &paths, Some(1000));
+            let (_, errs, code) = run_with_backend(&args, &mut backend);
             assert_eq!(code, 1, "expected EPERM for {args:?}");
             assert!(
                 errs[0].contains("Permission denied"),
@@ -651,96 +1376,86 @@ mod tests {
         }
 
         // `isLuks` returns exit 1 on non-LUKS and missing files.
-        let (_, _, code) = run_with_paths(&s(&["isLuks", &plain_str]), &paths, Some(1000));
+        let (_, _, code) = run_with_backend(&s(&["isLuks", &plain_str]), &mut backend);
         assert_eq!(code, 1);
-        let missing_str = base.join("missing.luks").to_string_lossy().into_owned();
-        let (_, _, code) = run_with_paths(&s(&["isLuks", &missing_str]), &paths, Some(1000));
+        let missing_str = base.join("missing.img").to_string_lossy().into_owned();
+        let (_, _, code) = run_with_backend(&s(&["isLuks", &missing_str]), &mut backend);
         assert_eq!(code, 1);
 
         // `status` (text and `--json`) and `close` on inactive mapper return exit 4.
-        let (st_txt, _, code) = run_with_paths(&s(&["status", "ghost"]), &paths, Some(1000));
+        let (st_txt, _, code) = run_with_backend(&s(&["status", "ghost"]), &mut backend);
         assert_eq!(code, 4);
         assert!(st_txt.contains("is inactive"));
-        let (st_json, _, code) =
-            run_with_paths(&s(&["status", "ghost", "--json"]), &paths, Some(1000));
+        let (st_json, _, code) = run_with_backend(&s(&["status", "ghost", "--json"]), &mut backend);
         assert_eq!(code, 4);
         let parsed: serde_json::Value = serde_json::from_str(&st_json).unwrap();
         assert_eq!(parsed["active"], false);
-        let (_, errs, code) = run_with_paths(&s(&["close", "ghost"]), &paths, Some(0));
+
+        backend.uid = 0;
+        let (_, errs, code) = run_with_backend(&s(&["close", "ghost"]), &mut backend);
         assert_eq!(code, 4);
         assert!(errs[0].contains("not active"));
 
-        // Format container cleanly.
-        let (_, errs, code) = run_with_paths(
+        // Format a 2 MiB LUKS2 container with AES-128-XTS + 4096-byte sectors.
+        let (_, errs, code) = run_with_backend(
             &s(&[
                 "luksFormat",
                 &dev_str,
+                "--size",
+                "2M",
                 "--key-file",
                 &key_str,
-                "--iterations",
-                "10",
+                "--key-size",
+                "256",
+                "--sector-size",
+                "4096",
+                "--pbkdf",
+                "pbkdf2",
+                "--pbkdf-force-iterations",
+                "1000",
             ]),
-            &paths,
-            Some(0),
+            &mut backend,
         );
         assert_eq!(code, 0, "errs={errs:?}");
-        let original_container_bytes = fs::read(&container).unwrap();
 
-        // Invalid mapper name is rejected on `open`.
-        for bad_name in ["../escape", "sub/vol", ".hidden", ""] {
-            let (_, errs, code) = run_with_paths(
+        // Invalid mapper names (including `"control"`) rejected on `open`.
+        for bad_name in ["control", "../escape", "sub/vol", ".hidden", ""] {
+            let (_, errs, code) = run_with_backend(
                 &s(&["open", &dev_str, bad_name, "--key-file", &key_str]),
-                &paths,
-                Some(0),
+                &mut backend,
             );
             assert_eq!(code, 1, "bad_name={bad_name}");
             assert!(errs[0].contains("invalid mapper name"), "errs={errs:?}");
         }
 
-        // `open --readonly` sets mode 0400, reports readonly status, and does NOT reseal on `close`.
-        let (_, errs, code) = run_with_paths(
+        // Open readonly reports readonly + 256-bit key + 4096B sector size.
+        let (_, errs, code) = run_with_backend(
             &s(&["open", &dev_str, "rovol", "--key-file", &key_str, "--readonly"]),
-            &paths,
-            Some(0),
+            &mut backend,
         );
         assert_eq!(code, 0, "errs={errs:?}");
-        let mapper_file = paths.mapper_dir.join("rovol");
-        assert_eq!(fs::read(&mapper_file).unwrap(), b"initial-ro-plaintext");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&mapper_file).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o400);
-        }
-        let (st_out, _, code) = run_with_paths(&s(&["status", "rovol"]), &paths, Some(1000));
+        let (st_out, _, code) = run_with_backend(&s(&["status", "rovol"]), &mut backend);
         assert_eq!(code, 0);
         assert!(st_out.contains("readonly"));
+        assert!(st_out.contains("256 bits"));
+        assert!(st_out.contains("4096"));
+        let (_, _, code) = run_with_backend(&s(&["close", "rovol"]), &mut backend);
+        assert_eq!(code, 0);
 
-        // Even if the volatile mapper file were altered, closing a `--readonly` mapping MUST NOT
-        // overwrite/reseal the backing container.
-        chmod_best_effort(&mapper_file, 0o600);
-        fs::write(&mapper_file, b"attempted-mutation").unwrap();
-        let (_, errs, code) = run_with_paths(&s(&["close", "rovol"]), &paths, Some(0));
-        assert_eq!(code, 0, "errs={errs:?}");
-        assert_eq!(fs::read(&container).unwrap(), original_container_bytes);
-
-        // Tamper detection: flipping a ciphertext byte causes `open` to fail with exit 1.
-        let tampered = base.join("tampered.luks");
-        let mut tampered_bytes = original_container_bytes.clone();
-        let last = tampered_bytes.len() - 1;
-        tampered_bytes[last] ^= 0xFF;
+        // Tampering with keyslot 0 area causes `open` to fail with exit 1.
+        let tampered = base.join("tampered.img");
+        let mut tampered_bytes = fs::read(&container).unwrap();
+        tampered_bytes[32_768] ^= 0xFF;
         fs::write(&tampered, &tampered_bytes).unwrap();
         let tampered_str = tampered.to_string_lossy().into_owned();
-        let (_, errs, code) = run_with_paths(
+        let (_, errs, code) = run_with_backend(
             &s(&["open", &tampered_str, "tvol", "--key-file", &key_str]),
-            &paths,
-            Some(0),
+            &mut backend,
         );
         assert_eq!(code, 1);
         assert!(!errs.is_empty());
 
-        // `unlock-all`:
-        // (a) skips `noauto`, fails on missing keyfile / `none` / wrong key without `nofail`.
+        // `unlock-all`: strict vs `nofail` & `noauto`.
         let strict_ct = base.join("crypttab.strict");
         fs::write(
             &strict_ct,
@@ -756,12 +1471,11 @@ fail_missing_key {dev_str} /nonexistent/keyfile luks
         .unwrap();
         let strict_str = strict_ct.to_string_lossy().into_owned();
         let (_, errs, code) =
-            run_with_paths(&s(&["unlock-all", "--crypttab", &strict_str]), &paths, Some(0));
+            run_with_backend(&s(&["unlock-all", "--crypttab", &strict_str]), &mut backend);
         assert_eq!(code, 1);
         assert_eq!(errs.len(), 3, "errs={errs:?}");
-        assert!(!paths.mapper_dir.join("skip_noauto").exists());
+        assert!(!backend.active.contains_key("skip_noauto"));
 
-        // (b) succeeds when failing entries carry `nofail`, while unlocking valid entries.
         let nofail_ct = base.join("crypttab.nofail");
         fs::write(
             &nofail_ct,
@@ -778,15 +1492,12 @@ okvol {dev_str} {key_str} luks,readonly
         .unwrap();
         let nofail_str = nofail_ct.to_string_lossy().into_owned();
         let (out, errs, code) =
-            run_with_paths(&s(&["unlock-all", "--crypttab", &nofail_str]), &paths, Some(0));
+            run_with_backend(&s(&["unlock-all", "--crypttab", &nofail_str]), &mut backend);
         assert_eq!(code, 0, "errs={errs:?}");
         assert!(errs.is_empty());
         assert!(out.contains("okvol"));
-        assert!(!paths.mapper_dir.join("skip_noauto").exists());
-        assert_eq!(
-            fs::read(paths.mapper_dir.join("okvol")).unwrap(),
-            b"initial-ro-plaintext"
-        );
+        assert!(!backend.active.contains_key("skip_noauto"));
+        assert!(backend.active["okvol"].read_only);
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -397,15 +397,16 @@ impl Manual for Bootctl {
     const SEE: &'static [&'static str] = &["mount", "findmnt", "cryptsetup", "service"];
 }
 
-/// manage OSLUKS1 encrypted containers and /dev/mapper devices (/etc/crypttab)
+/// manage Linux LUKS2 encrypted containers and kernel dm-crypt /dev/mapper devices (/etc/crypttab)
 ///
-/// Formats, opens, closes, and inspects ChaCha20-Poly1305 + PBKDF2-HMAC-SHA256 authenticated
-/// encrypted containers (`OSLUKS1`) mapped into `/dev/mapper/<name>` and configured via
-/// `/etc/crypttab`.
+/// Formats, inspects, opens, closes, and queries standard Linux LUKS2 containers
+/// (`aes-xts-plain64`, Argon2id / PBKDF2) via `/dev/mapper/control`, exposing live
+/// sector-encrypted block devices at `/dev/mapper/<name>` (and metadata under `/sys/block/dm-N`)
+/// and honoring `/etc/crypttab`.
 #[derive(Parser, Debug)]
 #[command(
     name = "cryptsetup",
-    override_usage = "cryptsetup luksFormat DEVICE [--key-file FILE | --passphrase PASS] [--label LABEL]\n       cryptsetup open DEVICE NAME [--key-file FILE | --passphrase PASS] [--readonly]\n       cryptsetup close NAME\n       cryptsetup status NAME [--json]\n       cryptsetup isLuks DEVICE\n       cryptsetup unlock-all [--crypttab FILE]"
+    override_usage = "cryptsetup luksFormat DEVICE [--size SIZE] [--key-file FILE | --passphrase PASS] [--label LABEL] [--pbkdf argon2id|pbkdf2]\n       cryptsetup open DEVICE NAME [--key-file FILE | --passphrase PASS] [--readonly]\n       cryptsetup close NAME\n       cryptsetup luksDump DEVICE [--json]\n       cryptsetup status NAME [--json]\n       cryptsetup isLuks DEVICE\n       cryptsetup unlock-all [--crypttab FILE]"
 )]
 pub struct Cryptsetup {
     #[arg(
@@ -417,12 +418,13 @@ pub struct Cryptsetup {
 }
 impl Manual for Cryptsetup {
     const SECTION: Section = Section::Files;
-    const NEEDS: &'static str = "Root (sudo) to manage /dev/mapper and unlock /etc/crypttab.";
+    const NEEDS: &'static str = "Root (sudo) to manage /dev/mapper and unlock /etc/crypttab; any user for luksDump, status, and isLuks.";
     const EXAMPLES: &'static [(&'static str, &'static str)] = &[
-        ("sudo cryptsetup luksFormat /var/lib/vault.luks --key-file /etc/cryptsetup-keys.d/vault.key", "initialize an encrypted container"),
-        ("sudo cryptsetup open /var/lib/vault.luks vault --key-file /etc/cryptsetup-keys.d/vault.key", "unlock into /dev/mapper/vault"),
-        ("cryptsetup status vault", "inspect active mapper status"),
-        ("sudo cryptsetup close vault", "re-encrypt changes and close /dev/mapper/vault"),
+        ("sudo cryptsetup luksFormat /var/lib/vault.img --size 2M --key-file /etc/cryptsetup-keys.d/vault.key --batch-mode", "initialize a standard Linux LUKS2 container"),
+        ("cryptsetup luksDump /var/lib/vault.img", "inspect LUKS2 header, cipher, and keyslot metadata"),
+        ("sudo cryptsetup open /var/lib/vault.img vault --key-file /etc/cryptsetup-keys.d/vault.key", "unlock as live dm-crypt block device /dev/mapper/vault"),
+        ("cryptsetup status vault", "inspect active dm-crypt mapper status"),
+        ("sudo cryptsetup close vault", "flush and remove /dev/mapper/vault (zeroizing in-kernel volume key)"),
     ];
     const SEE: &'static [&'static str] = &["mount", "findmnt", "bootctl"];
 }

@@ -103,7 +103,7 @@ test('B1-01: org/namespace/sysroot tenancy, cross-org isolation, org groups, and
     });
     expect(srCow.status, srCow.text).toBe(201);
     expect(srCow.json.sysroot.tenant).toBe(`org-${orgSlug}`);
-    expect(srCow.json.sysroot.volume_id).toBe(`sr-${orgSlug}-prod-app-vol`);
+    expect(srCow.json.sysroot.volume_id).toBe(`sr_${orgSlug}_prod_app-vol`);
 
     const srOci = await apiJson(aliceCtx, 'POST', `/api/cloud/orgs/${orgSlug}/namespaces/prod/sysroots`, {
       slug: 'base-img',

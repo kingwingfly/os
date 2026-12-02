@@ -34,7 +34,8 @@ pub mod volume;
 pub mod ws_ctl;
 
 pub use contract::{
-    cowfs_ioctl, fs_magic, loop_ioctl, mount_flags, statfs_flags, umount_flags, unshare_flags,
+    cowfs_ioctl, dm_ioctl, fs_magic, loop_ioctl, mount_flags, statfs_flags, umount_flags,
+    unshare_flags,
 };
 pub use gui::gui_ioctl;
 pub use overlay::tun_ioctl;

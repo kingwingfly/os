@@ -11,6 +11,7 @@
 //! - `/sys/fs/{cgroup,fuse/connections}` (mountpoint for `cgroup2`)
 //! - `/sys/kernel/{ostype,osrelease,hostname,pid_max,cgroup_features,debug,security}`
 
+use crate::drivers::dmcrypt::{DM_MAJOR, DmCryptRegistry};
 use crate::drivers::loopdev::LoopRegistry;
 use crate::drivers::tundev::TunRegistry;
 use crate::drivers::vblk::VblkRegistry;
@@ -18,6 +19,7 @@ use crate::fs::kernfs::{Kernfs, KernfsNode, KernfsOps};
 use crate::{FileType, FsId, Timespec, profiles};
 use abi::contract::FsCapabilities;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Live block device snapshot rendered under `/sys/block/<name>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,10 +72,20 @@ impl Default for SysKernelInfo {
     }
 }
 
+/// Non-secret device-mapper identity attributes rendered under `/sys/block/dm-N/dm/*`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SysDmInfo {
+    pub name: String,
+    pub uuid: String,
+}
+
 /// Pluggable live state provider for [`SysFs`].
 pub trait SysFsProvider {
     fn block_devices(&self) -> Vec<SysBlockDevice> {
         Vec::new()
+    }
+    fn dm_info(&self, _block_name: &str) -> Option<SysDmInfo> {
+        None
     }
     fn net_devices(&self) -> Vec<SysNetDevice> {
         vec![loopback_net_device()]
@@ -101,12 +113,14 @@ pub fn loopback_net_device() -> SysNetDevice {
 pub struct DefaultSysFsProvider;
 impl SysFsProvider for DefaultSysFsProvider {}
 
-/// Live [`SysFsProvider`] reading directly from [`VblkRegistry`], [`LoopRegistry`], and
-/// [`TunRegistry`] so `/sys/block` and `/sys/class/net` reflect runtime attach/detach immediately.
+/// Live [`SysFsProvider`] reading directly from [`VblkRegistry`], [`LoopRegistry`],
+/// [`DmCryptRegistry`], and [`TunRegistry`] so `/sys/block` and `/sys/class/net` reflect runtime
+/// attach/detach immediately.
 #[derive(Clone)]
 pub struct RegistrySysFsProvider {
     vblk: Option<Rc<VblkRegistry>>,
     loop_reg: Option<LoopRegistry>,
+    dm_reg: Option<Arc<DmCryptRegistry>>,
     tun_reg: Option<Rc<TunRegistry>>,
     kernel: SysKernelInfo,
     hostname_hook: Option<Rc<dyn Fn() -> String>>,
@@ -123,6 +137,7 @@ impl RegistrySysFsProvider {
         Self {
             vblk: None,
             loop_reg: None,
+            dm_reg: None,
             tun_reg: None,
             kernel: SysKernelInfo::default(),
             hostname_hook: None,
@@ -136,6 +151,11 @@ impl RegistrySysFsProvider {
 
     pub fn with_loop(mut self, loop_reg: LoopRegistry) -> Self {
         self.loop_reg = Some(loop_reg);
+        self
+    }
+
+    pub fn with_dm(mut self, dm_reg: Arc<DmCryptRegistry>) -> Self {
+        self.dm_reg = Some(dm_reg);
         self
     }
 
@@ -201,7 +221,40 @@ impl SysFsProvider for RegistrySysFsProvider {
                 });
             }
         }
+        if let Some(dm_reg) = &self.dm_reg {
+            for st in dm_reg.list_devices() {
+                out.push(SysBlockDevice {
+                    name: format!("dm-{}", st.dm_minor),
+                    dev_major: DM_MAJOR,
+                    dev_minor: st.dm_minor,
+                    read_only: st.read_only,
+                    sectors: st.data_size / 512,
+                    logical_block_size: st.sector_size,
+                    physical_block_size: st.sector_size,
+                    removable: false,
+                    backing_file: None,
+                });
+            }
+        }
         out
+    }
+
+    fn dm_info(&self, block_name: &str) -> Option<SysDmInfo> {
+        let minor = block_name.strip_prefix("dm-")?.parse::<u32>().ok()?;
+        let dm_reg = self.dm_reg.as_ref()?;
+        let st = dm_reg
+            .list_devices()
+            .into_iter()
+            .find(|d| d.dm_minor == minor)?;
+        let uuid = if st.uuid.is_empty() {
+            String::new()
+        } else {
+            format!("CRYPT-LUKS2-{}-{}", st.uuid, st.name)
+        };
+        Some(SysDmInfo {
+            name: st.name,
+            uuid,
+        })
     }
 
     fn net_devices(&self) -> Vec<SysNetDevice> {
@@ -296,6 +349,9 @@ impl<P: SysFsProvider> KernfsOps for SysFsOps<P> {
                         if dev.backing_file.is_some() {
                             children.push(("loop".into(), FileType::Dir));
                         }
+                        if self.provider.dm_info(dev_name).is_some() {
+                            children.push(("dm".into(), FileType::Dir));
+                        }
                         children.sort_by(|a, b| a.0.cmp(&b.0));
                         Some(KernfsNode::Dir {
                             mode: 0o555,
@@ -331,6 +387,21 @@ impl<P: SysFsProvider> KernfsOps for SysFsOps<P> {
                     }),
                     ["loop", "backing_file"] => {
                         Some(ro_file(format!("{}\n", dev.backing_file?).into_bytes()))
+                    }
+                    ["dm"] if self.provider.dm_info(dev_name).is_some() => Some(KernfsNode::Dir {
+                        mode: 0o555,
+                        children: vec![
+                            ("name".into(), FileType::File),
+                            ("uuid".into(), FileType::File),
+                        ],
+                    }),
+                    ["dm", "name"] => {
+                        let dm = self.provider.dm_info(dev_name)?;
+                        Some(ro_file(format!("{}\n", dm.name).into_bytes()))
+                    }
+                    ["dm", "uuid"] => {
+                        let dm = self.provider.dm_info(dev_name)?;
+                        Some(ro_file(format!("{}\n", dm.uuid).into_bytes()))
                     }
                     _ => None,
                 }
@@ -378,10 +449,16 @@ impl<P: SysFsProvider> KernfsOps for SysFsOps<P> {
             ["class", "misc"] => Some(KernfsNode::Dir {
                 mode: 0o555,
                 children: vec![
+                    ("device-mapper".into(), FileType::Dir),
                     ("loop-control".into(), FileType::Dir),
                     ("tun".into(), FileType::Dir),
                 ],
             }),
+            ["class", "misc", "device-mapper"] => Some(KernfsNode::Dir {
+                mode: 0o555,
+                children: vec![("dev".into(), FileType::File)],
+            }),
+            ["class", "misc", "device-mapper", "dev"] => Some(ro_file(b"10:236\n".to_vec())),
             ["class", "misc", "loop-control"] => Some(KernfsNode::Dir {
                 mode: 0o555,
                 children: vec![("dev".into(), FileType::File)],

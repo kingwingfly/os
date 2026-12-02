@@ -11,7 +11,9 @@ path = "src/main.rs"
 [dependencies]
 abi = { package = "os-abi", path = "../abi" }
 base64 = "0.23"
+getrandom = "0.4"
 os-cloud-iam = { path = "../cloud-iam" }
+os-luks2 = { path = "../luks2" }
 os-sha256 = { path = "../sha256" }
 os-posix = { path = "../posix" }
 os-core = { path = "../core" }
@@ -19,3 +21,4 @@ os-userland = { path = "../userland" }
 serde_json.workspace = true
 serde.workspace = true
 futures = { version = "0.3", features = ["executor"] }
+zeroize = { version = "1.9", features = ["derive"] }

@@ -109,11 +109,11 @@ Core local-first OS gates (`L0`–`L6d`) are complete. Phase 9 (`os-native`, `St
 ### 2.15 Storage substrate (`os-cowfs` v1) and three-stage offline boot (Decided)
 
 - **`os-cowfs` v1** (`crates/cowtree`, `crates/cowfs`): MIT-licensed pure-Rust Merkle B+tree CoW filesystem and raw LBA block volume format over pluggable `HeadStore`/`PackStore` traits (IndexedDB/OPFS in browser, local files in `os-native`, `StorageVolume` DO in cloud), bounded to a fixed `32 MiB` wasm32 arena with O(1) snapshots/forks, SHA-256 verification (`cowfsck`), and `send`/`recv`.
-- **Three-stage zero-network boot**: `Stage 0` (Release v2 verification + `BootProfile` + interactive `systemd-boot` menu) → `Stage 1` (`tmpfs` initramfs, `cowfsck`, `/sysroot` mount, `/boot` BLS resolution, `/proc/cmdline`, `/etc/crypttab` `OSLUKS1` unlock into `/dev/mapper/*`, `switch_root`, local `/etc/fstab` mount) → `Stage 2` (PID 1 `/usr/bin/init`, unit graph, `/run/os/boot-healthy`, optional `cloud-online.target` + `_netdev` fstab). See [boot-and-roadmap.md](boot-and-roadmap.md).
+- **Three-stage zero-network boot**: `Stage 0` (Release v2 verification + `BootProfile` + interactive `systemd-boot` menu) → `Stage 1` (`tmpfs` initramfs, `cowfsck`, `/sysroot` mount, `/boot` BLS resolution, `/proc/cmdline`, `/etc/crypttab` Linux LUKS2 unlock into kernel `dm-crypt` `/dev/mapper/*`, `switch_root`, local `/etc/fstab` mount) → `Stage 2` (PID 1 `/usr/bin/init`, unit graph, `/run/os/boot-healthy`, optional `cloud-online.target` + `_netdev` fstab). See [boot-and-roadmap.md](boot-and-roadmap.md).
 
 ### 2.16 Virtual hardware, portable Wasm/WASIX container runtime, and cluster boundaries (Decided)
 
-- **Virtual hardware**: `/dev/vdN` (`cowfs` or raw LBA block devices), dynamic `/dev/loop-control` + `/dev/loopN`, `/dev/mapper/*` (`OSLUKS1`), `/dev/net/tun` (L3 overlay), `/dev/gui`, `/dev/cloud-ctl`, and explicit remote `/dev/{archive,media,snd}`.
+- **Virtual hardware**: `/dev/vdN` (`cowfs` or raw LBA block devices), dynamic `/dev/loop-control` + `/dev/loopN`, `/dev/mapper/control` + `/dev/mapper/<name>` (Linux LUKS2 + kernel `dm-crypt`, `/sys/block/dm-N`), `/dev/net/tun` (L3 overlay), `/dev/gui`, `/dev/cloud-ctl`, and explicit remote `/dev/{archive,media,snd}`.
 - **Wasm/WASIX runtime & cluster**: Strict `\0asm` execution (zero Linux ELF delegation — `\x7fELF` returns `ENOEXEC`), OCI v1.1 registry (`crates/oci`), `ClusterState` (`crates/cluster-state`), `kubelet` + `os-task-sdk`, CSI v1.9 (`crates/os-csi` + `crates/os-nbd`), `containerd-shim-os-v1`, `netd` (`crates/net-policy`), and `os-cni`. See [cluster-and-network.md](cluster-and-network.md).
 
 ---

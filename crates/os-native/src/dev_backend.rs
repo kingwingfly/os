@@ -2,11 +2,14 @@
 
 use abi::Errno;
 use std::rc::Rc;
+use std::sync::Arc;
 use vfs::devfs::DeviceBackend;
+use vfs::dmcrypt::{DmCryptDeviceBackend, DmCryptRegistry};
 use vfs::guidev::{GuiDeviceBackend, GuiDeviceRegistry};
 use vfs::loopdev::{LoopDeviceBackend, LoopRegistry};
 use vfs::tundev::{TunDeviceBackend, TunRegistry};
 use vfs::vblk::{VblkDeviceBackend, VblkRegistry};
+use vfs::{BoxFuture, Cred, OpenRef, WriteAt, Written};
 
 #[cfg(test)]
 thread_local! { static FAIL_ENTROPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
@@ -78,19 +81,113 @@ impl DeviceBackend for NativeRandomBackend {
 }
 
 /// Complete stacked `/dev` backend for `os-native` (ZERO remote devices at boot):
-/// `TunDeviceBackend` -> `GuiDeviceBackend` -> `LoopDeviceBackend` -> `VblkDeviceBackend` -> `NativeRandomBackend`.
-pub type NativeDevBackend =
-    TunDeviceBackend<GuiDeviceBackend<LoopDeviceBackend<VblkDeviceBackend<NativeRandomBackend>>>>;
+/// `TunDeviceBackend` -> `GuiDeviceBackend` -> `DmCryptDeviceBackend` -> `LoopDeviceBackend` -> `VblkDeviceBackend` -> `NativeRandomBackend`.
+type NativeDevStack = TunDeviceBackend<
+    GuiDeviceBackend<
+        DmCryptDeviceBackend<LoopDeviceBackend<VblkDeviceBackend<NativeRandomBackend>>>,
+    >,
+>;
+
+pub struct NativeDevBackend {
+    stack: NativeDevStack,
+    pub registry: Rc<TunRegistry>,
+    dm_reg: Arc<DmCryptRegistry>,
+}
+
+impl NativeDevBackend {
+    pub fn inner(
+        &self,
+    ) -> &GuiDeviceBackend<
+        DmCryptDeviceBackend<LoopDeviceBackend<VblkDeviceBackend<NativeRandomBackend>>>,
+    > {
+        self.stack.inner()
+    }
+
+    pub fn dm_reg(&self) -> &Arc<DmCryptRegistry> {
+        &self.dm_reg
+    }
+}
+
+impl DeviceBackend for NativeDevBackend {
+    fn open_device(&self, rdev: &str, cred: &Cred, open: &OpenRef) -> vfs::Result<()> {
+        self.stack.open_device(rdev, cred, open)
+    }
+
+    fn release_device(&self, open: &OpenRef) {
+        self.stack.release_device(open)
+    }
+
+    fn poll_device(&self, rdev: &str, open: &OpenRef, writing: bool) -> vfs::Result<Option<usize>> {
+        self.stack.poll_device(rdev, open, writing)
+    }
+
+    fn fill_random(&self, buf: &mut [u8]) -> vfs::Result<()> {
+        self.stack.fill_random(buf)
+    }
+
+    fn read_open_device<'a>(
+        &'a self,
+        rdev: &'a str,
+        open: &'a OpenRef,
+        buf: &'a mut [u8],
+        offset: u64,
+    ) -> BoxFuture<'a, usize> {
+        self.stack.read_open_device(rdev, open, buf, offset)
+    }
+
+    fn write_open_device<'a>(
+        &'a self,
+        rdev: &'a str,
+        open: &'a OpenRef,
+        buf: &'a [u8],
+        at: WriteAt,
+    ) -> BoxFuture<'a, Written> {
+        self.stack.write_open_device(rdev, open, buf, at)
+    }
+
+    fn read_device<'a>(
+        &'a self,
+        rdev: &'a str,
+        buf: &'a mut [u8],
+        offset: u64,
+    ) -> BoxFuture<'a, usize> {
+        self.stack.read_device(rdev, buf, offset)
+    }
+
+    fn write_device<'a>(
+        &'a self,
+        rdev: &'a str,
+        buf: &'a [u8],
+        at: WriteAt,
+    ) -> BoxFuture<'a, Written> {
+        self.stack.write_device(rdev, buf, at)
+    }
+
+    fn sync_open_device<'a>(&'a self, rdev: &'a str, open: &'a OpenRef) -> BoxFuture<'a, ()> {
+        self.stack.sync_open_device(rdev, open)
+    }
+
+    fn sync_device<'a>(&'a self, rdev: &'a str) -> BoxFuture<'a, ()> {
+        self.stack.sync_device(rdev)
+    }
+}
 
 pub fn build_native_dev_backend(
     loop_reg: LoopRegistry,
     gui_reg: GuiDeviceRegistry,
     tun_reg: Rc<TunRegistry>,
 ) -> NativeDevBackend {
+    let dm_reg = Arc::new(DmCryptRegistry::new());
     let vblk = VblkDeviceBackend::new(NativeRandomBackend);
     let loop_b = LoopDeviceBackend::new(loop_reg, vblk);
-    let gui_b = GuiDeviceBackend::new(loop_b, gui_reg);
-    TunDeviceBackend::new(gui_b, tun_reg)
+    let dm_b = DmCryptDeviceBackend::new(Arc::clone(&dm_reg), loop_b);
+    let gui_b = GuiDeviceBackend::new(dm_b, gui_reg);
+    let stack = TunDeviceBackend::new(gui_b, Rc::clone(&tun_reg));
+    NativeDevBackend {
+        stack,
+        registry: tun_reg,
+        dm_reg,
+    }
 }
 
 pub fn build_native_dev_backend_with_vblk(
@@ -99,10 +196,32 @@ pub fn build_native_dev_backend_with_vblk(
     vblk_reg: Rc<VblkRegistry>,
     tun_reg: Rc<TunRegistry>,
 ) -> NativeDevBackend {
+    build_native_dev_backend_with_vblk_and_dm(
+        loop_reg,
+        gui_reg,
+        vblk_reg,
+        tun_reg,
+        Arc::new(DmCryptRegistry::new()),
+    )
+}
+
+pub fn build_native_dev_backend_with_vblk_and_dm(
+    loop_reg: LoopRegistry,
+    gui_reg: GuiDeviceRegistry,
+    vblk_reg: Rc<VblkRegistry>,
+    tun_reg: Rc<TunRegistry>,
+    dm_reg: Arc<DmCryptRegistry>,
+) -> NativeDevBackend {
     let vblk = VblkDeviceBackend::with_registry(NativeRandomBackend, vblk_reg);
     let loop_b = LoopDeviceBackend::new(loop_reg, vblk);
-    let gui_b = GuiDeviceBackend::new(loop_b, gui_reg);
-    TunDeviceBackend::new(gui_b, tun_reg)
+    let dm_b = DmCryptDeviceBackend::new(Arc::clone(&dm_reg), loop_b);
+    let gui_b = GuiDeviceBackend::new(dm_b, gui_reg);
+    let stack = TunDeviceBackend::new(gui_b, Rc::clone(&tun_reg));
+    NativeDevBackend {
+        stack,
+        registry: tun_reg,
+        dm_reg,
+    }
 }
 
 /// Durably publish a private state file, including its parent directory entry.

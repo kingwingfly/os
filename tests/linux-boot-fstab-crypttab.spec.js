@@ -466,12 +466,12 @@ test.describe('Linux-native /boot (BLS + bootctl), /etc/fstab, /etc/crypttab, an
     expect(rebootBroken.status).not.toBe(0);
   });
 
-  test('encrypts OSLUKS1 volumes with cryptsetup, reseals on close, and auto-unlocks via /etc/crypttab on Stage 1 reboot', async ({ page }) => {
+  test('encrypts LUKS2 volumes with cryptsetup + kernel dm-crypt, persists sector ciphertext directly, and auto-unlocks via /etc/crypttab on Stage 1 reboot', async ({ page }) => {
     test.setTimeout(90_000);
     await page.goto(origin + '/');
     await waitForDesktopReady(page);
 
-    // 1. Create root-only keyfile and format an OSLUKS1 container.
+    // 1. Create root-only keyfile and format a standard 2 MiB Linux LUKS2 container.
     const prepRes = await execCmd(
       page,
       [
@@ -484,54 +484,102 @@ test.describe('Linux-native /boot (BLS + bootctl), /etc/fstab, /etc/crypttab, an
 
     const fmtRes = await execCmd(
       page,
-      ['cryptsetup', 'luksFormat', '/var/lib/vault.luks', '--key-file', '/etc/cryptsetup-keys.d/vault.key', '--iterations', '100'],
+      [
+        'cryptsetup', 'luksFormat', '/var/lib/vault.img',
+        '--size', '2M',
+        '--key-file', '/etc/cryptsetup-keys.d/vault.key',
+        '--label', 'vault',
+        '--pbkdf', 'pbkdf2',
+        '--pbkdf-force-iterations', '1000',
+        '--batch-mode',
+      ],
       { sudo: true },
     );
     expect(fmtRes.status, fmtRes.stderr).toBe(0);
 
-    const isLuksRes = await execCmd(page, ['cryptsetup', 'isLuks', '/var/lib/vault.luks'], { sudo: true });
+    const isLuksRes = await execCmd(page, ['cryptsetup', 'isLuks', '/var/lib/vault.img'], { sudo: true });
     expect(isLuksRes.status, isLuksRes.stderr).toBe(0);
 
-    // 2. Open volume into volatile /dev/mapper/vault and write secret payload.
+    const dumpRes = await execCmd(page, ['cryptsetup', 'luksDump', '/var/lib/vault.img', '--json'], { sudo: true });
+    expect(dumpRes.status, dumpRes.stderr).toBe(0);
+    const dumpJson = JSON.parse(dumpRes.stdout);
+    expect(dumpJson.version).toBe(2);
+    expect(dumpJson.cipher).toBe('aes-xts-plain64');
+    expect(dumpJson.key_bits).toBe(512);
+    expect(dumpJson.sector_size).toBe(512);
+    expect(dumpJson.label).toBe('vault');
+    expect(dumpJson.data_offset).toBe(1048576);
+
+    // 2. Open volume via /dev/mapper/control into kernel dm-crypt /dev/mapper/vault and write secret payload.
     const openRes = await execCmd(
       page,
-      ['cryptsetup', 'open', '/var/lib/vault.luks', 'vault', '--key-file', '/etc/cryptsetup-keys.d/vault.key'],
+      ['cryptsetup', 'open', '/var/lib/vault.img', 'vault', '--key-file', '/etc/cryptsetup-keys.d/vault.key'],
       { sudo: true },
     );
     expect(openRes.status, openRes.stderr).toBe(0);
 
+    const dmNameRes = await execCmd(page, ['cat', '/sys/block/dm-0/dm/name']);
+    expect(dmNameRes.status, dmNameRes.stderr).toBe(0);
+    expect(dmNameRes.stdout.trim()).toBe('vault');
+
+    // Secret keyfiles must NEVER exist anywhere under /run/crypttab.
+    const noSecretKeys = await execCmd(
+      page,
+      ['sh', '-c', 'test ! -d /run/crypttab || ! ls /run/crypttab | grep -qi key'],
+      { sudo: true },
+    );
+    expect(noSecretKeys.status, noSecretKeys.stderr).toBe(0);
+
+    const payload = 'TOP_SECRET_LUKS2_PAYLOAD_42';
     const writePayload = await execCmd(
       page,
-      ['sh', '-c', "printf 'TOP_SECRET_OSLUKS1_PAYLOAD_42' > /dev/mapper/vault"],
+      ['sh', '-c', `printf '${payload}' > /dev/mapper/vault`],
       { sudo: true },
     );
     expect(writePayload.status, writePayload.stderr).toBe(0);
+
+    const readBack = await pageCall(
+      page,
+      { pread: { path: '/dev/mapper/vault', offset: 0, count: payload.length } },
+      { sudo: true },
+    );
+    expect(Buffer.from(readBack.data, 'base64').toString('utf8')).toBe(payload);
 
     const stRes = await execCmd(page, ['cryptsetup', 'status', 'vault', '--json'], { sudo: true });
     expect(stRes.status, stRes.stderr).toBe(0);
     const stJson = JSON.parse(stRes.stdout);
     expect(stJson.active).toBe(true);
-    expect(stJson.mapping?.mapper_path).toBe('/dev/mapper/vault');
-    expect(stJson.mapping?.cipher).toBe('chacha20-poly1305');
+    expect(stJson.mapping?.type_name).toBe('LUKS2');
+    expect(stJson.mapping?.device_path).toBe('/dev/mapper/vault');
+    expect(stJson.mapping?.backing_path).toBe('/var/lib/vault.img');
+    expect(stJson.mapping?.cipher).toBe('aes-xts-plain64');
+    expect(stJson.mapping?.key_bits).toBe(512);
+    expect(stJson.mapping?.sector_size).toBe(512);
+    expect(stJson.mapping?.data_offset).toBe(1048576);
+    expect(stJson.mapping?.data_size).toBe(1048576);
 
-    // 3. Close reseals plaintext back into authenticated ciphertext and removes /dev/mapper/vault.
+    // 3. Sector-level XTS encryption writes ciphertext directly into the backing file; plaintext must NEVER appear.
+    const rawSector = await pageCall(
+      page,
+      { pread: { path: '/var/lib/vault.img', offset: 1048576, count: 512 } },
+      { sudo: true },
+    );
+    const rawSectorBytes = Buffer.from(rawSector.data, 'base64');
+    expect(rawSectorBytes.length).toBe(512);
+    expect(rawSectorBytes.includes(Buffer.from(payload))).toBe(false);
+    expect(rawSectorBytes.some(b => b !== 0)).toBe(true);
+
+    // 4. Close removes /dev/mapper/vault and drops the in-kernel volume key.
     const closeRes = await execCmd(page, ['cryptsetup', 'close', 'vault'], { sudo: true });
     expect(closeRes.status, closeRes.stderr).toBe(0);
 
     const goneRes = await execCmd(page, ['stat', '/dev/mapper/vault'], { sudo: true });
     expect(goneRes.status).not.toBe(0);
 
-    const cipherCheck = await execCmd(
-      page,
-      ['sh', '-c', "grep -q 'TOP_SECRET_OSLUKS1_PAYLOAD_42' /var/lib/vault.luks"],
-      { sudo: true },
-    );
-    expect(cipherCheck.status, 'plaintext must NEVER appear unencrypted in /var/lib/vault.luks').not.toBe(0);
-
-    // 4. Register in /etc/crypttab and perform clean reboot: Stage 1 auto-unlocks into /dev/mapper/vault!
+    // 5. Register in /etc/crypttab and perform clean reboot: Stage 1 auto-unlocks into /dev/mapper/vault!
     const regRes = await execCmd(
       page,
-      ['sh', '-c', "printf 'vault /var/lib/vault.luks /etc/cryptsetup-keys.d/vault.key luks\\n' >> /etc/crypttab"],
+      ['sh', '-c', "printf 'vault /var/lib/vault.img /etc/cryptsetup-keys.d/vault.key luks\\n' >> /etc/crypttab"],
       { sudo: true },
     );
     expect(regRes.status, regRes.stderr).toBe(0);
@@ -540,14 +588,18 @@ test.describe('Linux-native /boot (BLS + bootctl), /etc/fstab, /etc/crypttab, an
     await page.reload();
     await waitForDesktopReady(page);
 
-    const recovered = await execCmd(page, ['cat', '/dev/mapper/vault'], { sudo: true });
-    expect(recovered.status, recovered.stderr).toBe(0);
-    expect(recovered.stdout).toBe('TOP_SECRET_OSLUKS1_PAYLOAD_42');
+    const recovered = await pageCall(
+      page,
+      { pread: { path: '/dev/mapper/vault', offset: 0, count: payload.length } },
+      { sudo: true },
+    );
+    expect(Buffer.from(recovered.data, 'base64').toString('utf8')).toBe(payload);
 
     const postBootStatus = JSON.parse((await execCmd(page, ['cryptsetup', 'status', 'vault', '--json'], { sudo: true })).stdout);
     expect(postBootStatus.active).toBe(true);
+    expect(postBootStatus.mapping?.type_name).toBe('LUKS2');
 
-    // 5. Verify Settings -> Local User & System lists /dev/mapper/vault as Unlocked.
+    // 6. Verify Settings -> Local User & System lists /dev/mapper/vault as Unlocked.
     await page.evaluate(() => window.os.openSettings('system'));
     await waitForSettingsReady(page);
     const frame = settingsFrame(page);
@@ -556,7 +608,7 @@ test.describe('Linux-native /boot (BLS + bootctl), /etc/fstab, /etc/crypttab, an
     await expect(frame.locator('[data-boot-crypt-list]')).toContainText('Unlocked');
   });
 
-  test('enforces non-root EPERM on bootctl/cryptsetup, deletes extra entries via bootctl remove, and rejects wrong passphrase or tampered OSLUKS1 ciphertext', async ({ page }) => {
+  test('enforces non-root EPERM on bootctl/cryptsetup, deletes extra entries via bootctl remove, and rejects wrong passphrase or tampered LUKS2 keyslot', async ({ page }) => {
     test.setTimeout(90_000);
     await page.goto(origin + '/');
     await waitForDesktopReady(page);
@@ -592,8 +644,8 @@ test.describe('Linux-native /boot (BLS + bootctl), /etc/fstab, /etc/crypttab, an
 
     // 3. Non-root (`sudo: false`) cryptsetup mutations must fail non-zero with Permission denied.
     for (const argv of [
-      ['cryptsetup', 'luksFormat', '/var/lib/unpriv.luks', '--passphrase', 'nope', '--iterations', '10'],
-      ['cryptsetup', 'open', '/var/lib/unpriv.luks', 'unpriv', '--passphrase', 'nope'],
+      ['cryptsetup', 'luksFormat', '/var/lib/unpriv.img', '--size', '2M', '--passphrase', 'nope', '--pbkdf', 'pbkdf2', '--pbkdf-force-iterations', '1000'],
+      ['cryptsetup', 'open', '/var/lib/unpriv.img', 'unpriv', '--passphrase', 'nope'],
       ['cryptsetup', 'close', 'unpriv'],
     ]) {
       const res = await execCmd(page, argv, { sudo: false });
@@ -601,21 +653,29 @@ test.describe('Linux-native /boot (BLS + bootctl), /etc/fstab, /etc/crypttab, an
       expect(res.stderr).toMatch(/Permission denied/i);
     }
 
-    // 4. Passphrase-backed OSLUKS1 format/open/close + wrong passphrase rejection + 1-byte tampered ciphertext AEAD rejection.
+    // 4. Passphrase-backed LUKS2 format/open/close + wrong passphrase rejection + tampered LUKS2 keyslot rejection.
     const fmtPass = await execCmd(
       page,
-      ['cryptsetup', 'luksFormat', '/var/lib/pass-vault.luks', '--passphrase', 'correct-pass-125', '--iterations', '50'],
+      [
+        'cryptsetup', 'luksFormat', '/var/lib/pass-vault.img',
+        '--size', '2M',
+        '--passphrase', 'correct-pass-125',
+        '--pbkdf', 'pbkdf2',
+        '--pbkdf-force-iterations', '1000',
+        '--batch-mode',
+      ],
       { sudo: true },
     );
     expect(fmtPass.status, fmtPass.stderr).toBe(0);
 
     const openOk = await execCmd(
       page,
-      ['cryptsetup', 'open', '/var/lib/pass-vault.luks', 'passvault', '--passphrase', 'correct-pass-125'],
+      ['cryptsetup', 'open', '/var/lib/pass-vault.img', 'passvault', '--passphrase', 'correct-pass-125'],
       { sudo: true },
     );
     expect(openOk.status, openOk.stderr).toBe(0);
-    const writeSecret = await execCmd(page, ['sh', '-c', "printf 'PASSPHRASE_SECRET_125' > /dev/mapper/passvault"], { sudo: true });
+    const passSecret = 'PASSPHRASE_SECRET_125';
+    const writeSecret = await execCmd(page, ['sh', '-c', `printf '${passSecret}' > /dev/mapper/passvault`], { sudo: true });
     expect(writeSecret.status, writeSecret.stderr).toBe(0);
     const closeOk = await execCmd(page, ['cryptsetup', 'close', 'passvault'], { sudo: true });
     expect(closeOk.status, closeOk.stderr).toBe(0);
@@ -623,41 +683,51 @@ test.describe('Linux-native /boot (BLS + bootctl), /etc/fstab, /etc/crypttab, an
     // Wrong passphrase must fail without creating /dev/mapper/passvault.
     const wrongPass = await execCmd(
       page,
-      ['cryptsetup', 'open', '/var/lib/pass-vault.luks', 'passvault', '--passphrase', 'wrong-pass-999'],
+      ['cryptsetup', 'open', '/var/lib/pass-vault.img', 'passvault', '--passphrase', 'wrong-pass-999'],
       { sudo: true },
     );
     expect(wrongPass.status).not.toBe(0);
-    expect(wrongPass.stderr).toMatch(/incorrect passphrase|authentication/i);
+    expect(wrongPass.stderr).toMatch(/no key available|passphrase/i);
     expect((await execCmd(page, ['stat', '/dev/mapper/passvault'], { sudo: true })).status).not.toBe(0);
 
     // Right passphrase succeeds and recovers exact plaintext.
     const reopenOk = await execCmd(
       page,
-      ['cryptsetup', 'open', '/var/lib/pass-vault.luks', 'passvault', '--passphrase', 'correct-pass-125'],
+      ['cryptsetup', 'open', '/var/lib/pass-vault.img', 'passvault', '--passphrase', 'correct-pass-125'],
       { sudo: true },
     );
     expect(reopenOk.status, reopenOk.stderr).toBe(0);
-    expect((await execCmd(page, ['cat', '/dev/mapper/passvault'], { sudo: true })).stdout).toBe('PASSPHRASE_SECRET_125');
-    expect((await execCmd(page, ['cryptsetup', 'close', 'passvault'], { sudo: true })).status).toBe(0);
-
-    // 1-byte tampered ciphertext (past the 4096-byte OSLUKS1 header) fails Poly1305 AEAD check without creating /dev/mapper/<name>.
-    const rawLuks = await pageCall(
+    const passRead = await pageCall(
       page,
-      { pread: { path: '/var/lib/pass-vault.luks', offset: 0, count: 65536 } },
+      { pread: { path: '/dev/mapper/passvault', offset: 0, count: passSecret.length } },
       { sudo: true },
     );
-    const tampered = Buffer.from(rawLuks.data, 'base64');
-    expect(tampered.length).toBeGreaterThan(4096 + 16);
-    tampered[4096] ^= 0x01;
-    await pagePut(page, '/var/lib/pass-vault-tampered.luks', tampered, { mode: 0o600, sudo: true });
+    expect(Buffer.from(passRead.data, 'base64').toString('utf8')).toBe(passSecret);
+    expect((await execCmd(page, ['cryptsetup', 'close', 'passvault'], { sudo: true })).status).toBe(0);
+
+    // 1-byte tampered LUKS2 keyslot area (offset 32768) fails volume-key digest verification without creating /dev/mapper/<name>.
+    const part1 = await pageCall(
+      page,
+      { pread: { path: '/var/lib/pass-vault.img', offset: 0, count: 1048576 } },
+      { sudo: true },
+    );
+    const part2 = await pageCall(
+      page,
+      { pread: { path: '/var/lib/pass-vault.img', offset: 1048576, count: 1048576 } },
+      { sudo: true },
+    );
+    const tampered = Buffer.concat([Buffer.from(part1.data, 'base64'), Buffer.from(part2.data, 'base64')]);
+    expect(tampered.length).toBe(2 * 1024 * 1024);
+    tampered[32768] ^= 0xff;
+    await pagePut(page, '/var/lib/pass-vault-tampered.img', tampered, { mode: 0o600, sudo: true });
 
     const openTampered = await execCmd(
       page,
-      ['cryptsetup', 'open', '/var/lib/pass-vault-tampered.luks', 'tamperedvault', '--passphrase', 'correct-pass-125'],
+      ['cryptsetup', 'open', '/var/lib/pass-vault-tampered.img', 'tamperedvault', '--passphrase', 'correct-pass-125'],
       { sudo: true },
     );
     expect(openTampered.status).not.toBe(0);
-    expect(openTampered.stderr).toMatch(/authentication tag verification failed/i);
+    expect(openTampered.stderr).toMatch(/no key available|passphrase|invalid|checksum/i);
     expect((await execCmd(page, ['stat', '/dev/mapper/tamperedvault'], { sudo: true })).status).not.toBe(0);
   });
 

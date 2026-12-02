@@ -10,25 +10,30 @@ use abi::boot::{
     ACTIVE_BOOT_ENTRY_PATH, ActiveBootEntry, BOOT_DEFAULT_ENTRY_ID, BOOT_DEFAULT_INITRD_PATH,
     BOOT_DEFAULT_KERNEL_PATH, BOOT_DIR, BOOT_ENTRIES_DIR, BOOT_LOADER_CONF, BOOT_LOADER_DIR,
     BOOT_ONESHOT_PATH, BlsEntry, CRYPT_KEYS_DIR, CRYPTTAB_PATH, CRYPTTAB_STATUS_PATH,
-    CryptMappingStatus, DEV_MAPPER_DIR, ESP_VOLUME_ID, FSTAB_PATH, LoaderConfig, default_crypttab,
-    default_fstab, default_initramfs_descriptor, default_kernel_descriptor,
-    default_loader_conf_text, default_local_bls_entry, format_bls_entry, format_loader_conf,
-    luks_open, parse_bls_entry, parse_crypttab, parse_fstab, parse_kernel_descriptor,
-    parse_loader_conf, resolve_boot_entry, resolve_fstab_source, sort_bls_entries,
-    valid_bls_entry_id,
+    CryptMappingStatus, ESP_VOLUME_ID, FSTAB_PATH, LoaderConfig, default_crypttab, default_fstab,
+    default_initramfs_descriptor, default_kernel_descriptor, default_loader_conf_text,
+    default_local_bls_entry, format_bls_entry, format_loader_conf, parse_bls_entry, parse_crypttab,
+    parse_fstab, parse_kernel_descriptor, parse_loader_conf, resolve_boot_entry,
+    resolve_fstab_source, sort_bls_entries, valid_bls_entry_id,
 };
 use abi::fs::SetAttr;
 use abi::{Errno, Error, S_IFDIR, S_IFREG};
 use cowfs::{CowFs, CowFsConfig, CowFsOpenMode};
 use cowtree::{HeadStore, PackStore, VolumeId, WriterMode};
+use os_luks2::header::{
+    LUKS2_BIN_HDR_LEN, LUKS2_MAGIC_PRIMARY, LUKS2_MAGIC_SECONDARY, VALID_HDR_SIZES,
+};
+use os_luks2::kdf::KdfLimits;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::rc::Rc;
-use vfs::{Cred, Filesystem, Handle, OpenOptions, StartAnchor, Vfs, WriteAt};
+use vfs::dmcrypt::DmCryptRegistry;
+use vfs::{Cred, FileRef, Filesystem, Handle, OpenOptions, StartAnchor, Vfs, WriteAt};
+use zeroize::Zeroizing;
 
 const INIT_PID: u32 = 1;
 const MAX_BOOT_FILE_BYTES: usize = 512 * 1024;
-const MAX_CRYPT_CONTAINER_BYTES: usize = 16 * 1024 * 1024;
 
 fn join_prefix(prefix: &str, abs_path: &str) -> String {
     let p = prefix.trim_end_matches('/');
@@ -231,6 +236,7 @@ async fn list_bls_entries_at(vfs: &Vfs, prefix: &str) -> Vec<BlsEntry> {
 #[allow(clippy::too_many_arguments)]
 pub async fn prepare_linux_boot_at_prefix(
     vfs: &Vfs,
+    dm_reg: &DmCryptRegistry,
     prefix: &str,
     volume_uuid: Option<&str>,
     generation: Option<&str>,
@@ -323,7 +329,7 @@ pub async fn prepare_linux_boot_at_prefix(
             .await
             .map_err(|e| boot_error(&oneshot_path, e))?;
     }
-    publish_active_boot_entry(vfs, prefix, &entry, &cmdline, used, &version, kernel).await
+    publish_active_boot_entry(vfs, dm_reg, prefix, &entry, &cmdline, used, &version, kernel).await
 }
 
 pub(crate) fn effective_cmdline(entry: &BlsEntry, cmdline: Option<&str>) -> String {
@@ -482,6 +488,7 @@ fn validate_kernel(raw: &[u8]) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
 #[allow(clippy::too_many_arguments)]
 pub async fn publish_active_boot_entry(
     vfs: &Vfs,
+    dm_reg: &DmCryptRegistry,
     prefix: &str,
     entry: &BlsEntry,
     cmdline: &str,
@@ -489,7 +496,7 @@ pub async fn publish_active_boot_entry(
     fallback_version: &str,
     kernel: abi::boot::WasmKernelDescriptor,
 ) -> Result<ActiveBootEntry, Error> {
-    let warnings = unlock_crypttab_at_prefix(vfs, prefix).await?;
+    let warnings = unlock_crypttab_at_prefix(vfs, dm_reg, prefix).await?;
     if !warnings.is_empty() {
         ensure_dir(vfs, "/run/crypttab", 0o755).await?;
         write_file(
@@ -927,7 +934,206 @@ fn parse_boot_table<T>(
     Ok(entries)
 }
 
-async fn unlock_crypttab_at_prefix(vfs: &Vfs, prefix: &str) -> Result<Vec<String>, Error> {
+/// Sparse range-backed `Read + Seek` view populated asynchronously from a VFS [`FileRef`],
+/// allowing `os_luks2::{inspect_from_reader, open_from_reader}` to stream ONLY the LUKS2 headers
+/// and keyslot areas without ever buffering the container's encrypted data segment.
+struct SparseLuksReader {
+    regions: Vec<(u64, Vec<u8>)>,
+    pos: u64,
+    total_len: u64,
+}
+
+impl SparseLuksReader {
+    fn new(total_len: u64) -> Self {
+        Self {
+            regions: Vec::new(),
+            pos: 0,
+            total_len,
+        }
+    }
+
+    fn insert(&mut self, start: u64, bytes: Vec<u8>) {
+        self.regions.push((start, bytes));
+    }
+
+    fn has_coverage(&self, start: u64, len: u64) -> bool {
+        let Some(end) = start.checked_add(len) else {
+            return false;
+        };
+        self.regions.iter().any(|(r_start, data)| {
+            let r_end = r_start.saturating_add(data.len() as u64);
+            *r_start <= start && end <= r_end
+        })
+    }
+}
+
+impl Read for SparseLuksReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() || self.pos >= self.total_len {
+            return Ok(0);
+        }
+        for (start, data) in &self.regions {
+            let end = start.saturating_add(data.len() as u64);
+            if self.pos >= *start && self.pos < end {
+                let off = (self.pos - *start) as usize;
+                let avail = data.len() - off;
+                let take = avail.min(buf.len());
+                buf[..take].copy_from_slice(&data[off..off + take]);
+                self.pos = self.pos.saturating_add(take as u64);
+                return Ok(take);
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "requested LUKS2 region was not buffered",
+        ))
+    }
+}
+
+impl Seek for SparseLuksReader {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let next = match pos {
+            SeekFrom::Start(off) => off,
+            SeekFrom::End(delta) => {
+                let base = i128::from(self.total_len);
+                let target = base + i128::from(delta);
+                if target < 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "seek before start of file",
+                    ));
+                }
+                u64::try_from(target).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "seek offset overflow")
+                })?
+            }
+            SeekFrom::Current(delta) => {
+                let base = i128::from(self.pos);
+                let target = base + i128::from(delta);
+                if target < 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "seek before start of file",
+                    ));
+                }
+                u64::try_from(target).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "seek offset overflow")
+                })?
+            }
+        };
+        self.pos = next;
+        Ok(next)
+    }
+}
+
+async fn read_file_range_exact(file: &FileRef, offset: u64, len: usize) -> vfs::Result<Vec<u8>> {
+    let mut out = vec![0u8; len];
+    let mut got = 0usize;
+    while got < len {
+        let n = file.read_at(&mut out[got..], offset + got as u64).await?;
+        if n == 0 {
+            return Err(Errno::EIO);
+        }
+        got += n;
+    }
+    Ok(out)
+}
+
+async fn stream_open_luks2(
+    file: &FileRef,
+    file_size: u64,
+    passphrase: &[u8],
+) -> vfs::Result<os_luks2::UnlockedVolume> {
+    if file_size < LUKS2_BIN_HDR_LEN as u64 {
+        return Err(Errno::EINVAL);
+    }
+    let mut reader = SparseLuksReader::new(file_size);
+    let primary_4k = read_file_range_exact(file, 0, LUKS2_BIN_HDR_LEN).await?;
+
+    let mut primary_hdr_size: Option<u64> = None;
+    if primary_4k[..6] == LUKS2_MAGIC_PRIMARY {
+        let sz = u64::from_be_bytes(primary_4k[8..16].try_into().map_err(|_| Errno::EINVAL)?);
+        if VALID_HDR_SIZES.contains(&sz) && sz.checked_mul(2).is_some_and(|both| both <= file_size) {
+            primary_hdr_size = Some(sz);
+            let both = read_file_range_exact(file, 0, (sz * 2) as usize).await?;
+            reader.insert(0, both);
+        }
+    }
+
+    let info = match primary_hdr_size {
+        Some(_) => match os_luks2::inspect_from_reader(&mut reader) {
+            Ok(info) => info,
+            Err(_) => {
+                for &sec_off in &VALID_HDR_SIZES {
+                    if sec_off.saturating_add(LUKS2_BIN_HDR_LEN as u64) > file_size {
+                        break;
+                    }
+                    if reader.has_coverage(sec_off, sec_off) {
+                        continue;
+                    }
+                    let sec_4k = read_file_range_exact(file, sec_off, LUKS2_BIN_HDR_LEN).await?;
+                    if sec_4k[..6] == LUKS2_MAGIC_SECONDARY {
+                        let sec_sz = u64::from_be_bytes(
+                            sec_4k[8..16].try_into().map_err(|_| Errno::EINVAL)?,
+                        );
+                        if sec_sz == sec_off
+                            && sec_off
+                                .checked_add(sec_sz)
+                                .is_some_and(|end| end <= file_size)
+                        {
+                            let sec_full =
+                                read_file_range_exact(file, sec_off, sec_sz as usize).await?;
+                            reader.insert(sec_off, sec_full);
+                            break;
+                        }
+                    }
+                }
+                os_luks2::inspect_from_reader(&mut reader).map_err(|_| Errno::EINVAL)?
+            }
+        },
+        None => {
+            reader.insert(0, primary_4k);
+            // Probe standard LUKS2 secondary header offsets for corrupt-primary recovery.
+            for &sec_off in &VALID_HDR_SIZES {
+                if sec_off.saturating_add(LUKS2_BIN_HDR_LEN as u64) > file_size {
+                    break;
+                }
+                let sec_4k = read_file_range_exact(file, sec_off, LUKS2_BIN_HDR_LEN).await?;
+                if sec_4k[..6] == LUKS2_MAGIC_SECONDARY {
+                    let sec_sz =
+                        u64::from_be_bytes(sec_4k[8..16].try_into().map_err(|_| Errno::EINVAL)?);
+                    if sec_sz == sec_off
+                        && sec_off
+                            .checked_add(sec_sz)
+                            .is_some_and(|end| end <= file_size)
+                    {
+                        let sec_full =
+                            read_file_range_exact(file, sec_off, sec_sz as usize).await?;
+                        reader.insert(sec_off, sec_full);
+                        break;
+                    }
+                }
+            }
+            os_luks2::inspect_from_reader(&mut reader).map_err(|_| Errno::EINVAL)?
+        }
+    };
+    for ks in &info.keyslots {
+        if !reader.has_coverage(ks.area_offset, ks.area_size) {
+            let area_len = usize::try_from(ks.area_size).map_err(|_| Errno::EINVAL)?;
+            let area = read_file_range_exact(file, ks.area_offset, area_len).await?;
+            reader.insert(ks.area_offset, area);
+        }
+    }
+
+    os_luks2::open_from_reader(&mut reader, passphrase, &KdfLimits::default())
+        .map_err(|_| Errno::EACCES)
+}
+
+async fn unlock_crypttab_at_prefix(
+    vfs: &Vfs,
+    dm_reg: &DmCryptRegistry,
+    prefix: &str,
+) -> Result<Vec<String>, Error> {
     let text = read_optional_text(vfs, &join_prefix(prefix, CRYPTTAB_PATH))
         .await?
         .unwrap_or_default();
@@ -940,34 +1146,55 @@ async fn unlock_crypttab_at_prefix(vfs: &Vfs, prefix: &str) -> Result<Vec<String
         }
         let result = async {
             let key = entry.key_file.as_ref().ok_or(Errno::EACCES)?;
-            let key_bytes = read_file_capped(vfs, &join_prefix(prefix, key), 65_536).await?;
-            let bytes = read_file_capped(
-                vfs,
-                &join_prefix(prefix, &entry.device),
-                MAX_CRYPT_CONTAINER_BYTES,
-            )
-            .await?;
-            let (hdr, _, plaintext) = luks_open(&bytes, &key_bytes).map_err(|_| Errno::EACCES)?;
-            ensure_dir(vfs, DEV_MAPPER_DIR, 0o755).await?;
-            let mapper_path = format!("{DEV_MAPPER_DIR}/{}", entry.name);
-            write_file(
-                vfs,
-                &mapper_path,
-                &plaintext,
-                if opts.readonly { 0o400 } else { 0o600 },
-            )
-            .await?;
-            Ok(CryptMappingStatus {
-                name: entry.name.clone(),
-                mapper_path,
-                backing_device: entry.device,
-                cipher: hdr.cipher,
-                kdf: hdr.kdf,
-                key_bits: 256,
-                read_only: opts.readonly,
-                label: hdr.label,
-                uuid: hdr.uuid,
-            })
+            let key_bytes = Zeroizing::new(
+                read_file_capped(vfs, &join_prefix(prefix, key), 65_536).await?,
+            );
+            let open_flags = if opts.readonly {
+                abi::O_RDONLY
+            } else {
+                abi::O_RDWR
+            };
+            let backing_fd = vfs
+                .openat(
+                    INIT_PID,
+                    StartAnchor::Root,
+                    &join_prefix(prefix, &entry.device),
+                    open_flags,
+                    0,
+                )
+                .await?;
+            let backing_file = {
+                let fds = vfs.process_fds(INIT_PID)?;
+                fds.borrow().get(backing_fd)?
+            };
+            let _ = vfs.close(INIT_PID, backing_fd).await;
+
+            let file_size = backing_file.metadata().await?.size;
+            let unlocked = match stream_open_luks2(&backing_file, file_size, &key_bytes).await {
+                Ok(u) => u,
+                Err(e) => {
+                    let _ = backing_file.close().await;
+                    return Err(e);
+                }
+            };
+            let status = match dm_reg
+                .create_mapping_from_unlocked(
+                    &Cred::root(),
+                    backing_file.clone(),
+                    entry.name.clone(),
+                    entry.device.clone(),
+                    unlocked,
+                    opts.readonly,
+                )
+                .await
+            {
+                Ok(st) => st,
+                Err(e) => {
+                    let _ = backing_file.close().await;
+                    return Err(e);
+                }
+            };
+            Ok(status)
         }
         .await;
         match result {
@@ -1078,7 +1305,7 @@ pub struct BootMenuSnapshot {
     pub crypt_active: Vec<CryptMappingStatus>,
 }
 
-pub async fn inspect_boot_menu(vfs: &Vfs) -> BootMenuSnapshot {
+pub async fn inspect_boot_menu(vfs: &Vfs, dm_reg: &DmCryptRegistry) -> BootMenuSnapshot {
     let loader = match read_file_capped(vfs, BOOT_LOADER_CONF, MAX_BOOT_FILE_BYTES).await {
         Ok(raw) => String::from_utf8(raw)
             .map(|s| parse_loader_conf(&s))
@@ -1112,12 +1339,7 @@ pub async fn inspect_boot_menu(vfs: &Vfs) -> BootMenuSnapshot {
         .and_then(|b| String::from_utf8(b).ok())
         .map(|s| parse_crypttab(&s))
         .unwrap_or_default();
-    let crypt_active = read_file_capped(vfs, CRYPTTAB_STATUS_PATH, MAX_BOOT_FILE_BYTES)
-        .await
-        .ok()
-        .and_then(|b| serde_json::from_slice::<BTreeMap<String, CryptMappingStatus>>(&b).ok())
-        .map(|m| m.into_values().collect())
-        .unwrap_or_default();
+    let crypt_active = dm_reg.list_devices();
     BootMenuSnapshot {
         loader,
         oneshot,
@@ -1133,11 +1355,16 @@ pub async fn inspect_boot_menu(vfs: &Vfs) -> BootMenuSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use abi::boot::luks_format;
     use abi::contract::mount_flags;
+    use os_luks2::kdf::KdfParams;
+    use os_luks2::{FormatOptions, format_to_writer};
     use std::future::Future;
+    use std::io::Cursor;
     use std::rc::Rc;
+    use std::sync::Arc;
     use std::task::{Context, Poll, Waker};
+    use vfs::devfs::{DefaultDeviceBackend, DevTmpFs};
+    use vfs::dmcrypt::{DmCryptDeviceBackend, DmNodeManager};
     use vfs::memfs::MemFs;
     use vfs::procfs::{EmptyProcProvider, ProcFs};
     use vfs::{
@@ -1155,7 +1382,7 @@ mod tests {
         }
     }
 
-    async fn boot_test_vfs() -> Vfs {
+    async fn boot_test_vfs() -> (Vfs, Arc<DmCryptRegistry>) {
         let ts = Timespec {
             sec: 1_700_000_000,
             nsec: 0,
@@ -1182,15 +1409,42 @@ mod tests {
             ensure_dir(&vfs, dir, 0o755).await.expect("mkdir base dir");
         }
 
+        let dm_reg = Arc::new(DmCryptRegistry::new());
+        let dev_fs = Rc::new(DevTmpFs::new(
+            FsId("devtmpfs".into()),
+            1,
+            Box::new(|| (1_700_000_000, 0)),
+            DmCryptDeviceBackend::new(Arc::clone(&dm_reg), DefaultDeviceBackend),
+        ));
+        dev_fs.register_dm_devices().expect("register dm devices");
+        dm_reg.attach_devfs(Rc::clone(&dev_fs) as Rc<dyn DmNodeManager>);
+
+        let sys_ns = vfs.system_namespace();
+        let mut root_cred = Cred::root();
+        root_cred.umask = 0;
+        vfs.mount_on_namespace(
+            &sys_ns,
+            &root_cred,
+            Rc::new(MountBacking::new(
+                dev_fs as Rc<dyn Filesystem>,
+                FsType::DevTmpFs,
+            )),
+            None,
+            "devtmpfs",
+            "/dev",
+            MountFlags::default(),
+            0,
+            None,
+        )
+        .await
+        .expect("mount /dev");
+
         let proc_fs = Rc::new(ProcFs::new(FsId("proc".into()), ts, EmptyProcProvider));
         proc_fs.bind_bridge(vfs.proc_bridge());
         let proc_backing = Rc::new(
             MountBacking::new(proc_fs as Rc<dyn Filesystem>, FsType::Proc)
                 .with_ceilings(true, true),
         );
-        let sys_ns = vfs.system_namespace();
-        let mut root_cred = Cred::root();
-        root_cred.umask = 0;
         vfs.mount_on_namespace(
             &sys_ns,
             &root_cred,
@@ -1213,7 +1467,47 @@ mod tests {
         )
         .await
         .expect("mount /proc");
-        vfs
+        (vfs, dm_reg)
+    }
+
+    fn make_luks2_with_payload(key: &[u8], uuid: &str, label: &str, payload: &[u8]) -> Vec<u8> {
+        let total = 2 * 1024 * 1024;
+        let mut cur = Cursor::new(vec![0u8; total]);
+        let opts = FormatOptions {
+            label: label.into(),
+            uuid: Some(uuid.into()),
+            kdf: KdfParams::Pbkdf2 {
+                hash: "sha256".into(),
+                iterations: 1000,
+            },
+            digest_iterations: 1000,
+            device_size: Some(total as u64),
+            ..Default::default()
+        };
+        let unlocked = format_to_writer(&mut cur, key, &opts).expect("format luks2");
+        let mut img = cur.into_inner();
+        let data_off = unlocked.info.data_offset as usize;
+        let mut sector0 = [0u8; 512];
+        sector0[..payload.len()].copy_from_slice(payload);
+        unlocked
+            .cipher()
+            .unwrap()
+            .encrypt_sector(0, unlocked.info.iv_tweak, &mut sector0)
+            .unwrap();
+        img[data_off..data_off + 512].copy_from_slice(&sector0);
+        img
+    }
+
+    async fn read_prefix(vfs: &Vfs, path: &str, len: usize) -> Vec<u8> {
+        let fd = vfs
+            .openat(INIT_PID, StartAnchor::Root, path, abi::O_RDONLY, 0)
+            .await
+            .unwrap();
+        let mut buf = vec![0u8; len];
+        let n = vfs.pread(INIT_PID, fd, &mut buf, 0).await.unwrap();
+        vfs.close(INIT_PID, fd).await.unwrap();
+        buf.truncate(n);
+        buf
     }
 
     async fn read_text(vfs: &Vfs, path: &str) -> String {
@@ -1226,11 +1520,12 @@ mod tests {
     #[test]
     fn prepare_linux_boot_preserves_existing_boot_configuration() {
         block_on(async {
-            let vfs = boot_test_vfs().await;
+            let (vfs, dm_reg) = boot_test_vfs().await;
 
             // First boot with `UUID=auto` seeds all files & directories with exact modes.
             let first = prepare_linux_boot_at_prefix(
                 &vfs,
+                &dm_reg,
                 "",
                 Some("auto"),
                 Some("deadbeef12345678"),
@@ -1292,6 +1587,7 @@ mod tests {
             // A new profile UUID preserves the existing auto selection and file contents.
             let second = prepare_linux_boot_at_prefix(
                 &vfs,
+                &dm_reg,
                 "",
                 Some("vol-1234-5678"),
                 Some("deadbeef12345678"),
@@ -1315,6 +1611,7 @@ mod tests {
             // Later profile changes also preserve the boot configuration.
             let third = prepare_linux_boot_at_prefix(
                 &vfs,
+                &dm_reg,
                 "",
                 Some("vol-9999"),
                 Some("deadbeef12345678"),
@@ -1332,10 +1629,19 @@ mod tests {
     #[test]
     fn prepare_linux_boot_oneshot_consumed_vs_preserved_and_overrides() {
         block_on(async {
-            let vfs = boot_test_vfs().await;
-            let _ = prepare_linux_boot_at_prefix(&vfs, "", Some("vol-1"), None, true, None, None)
-                .await
-                .unwrap();
+            let (vfs, dm_reg) = boot_test_vfs().await;
+            let _ = prepare_linux_boot_at_prefix(
+                &vfs,
+                &dm_reg,
+                "",
+                Some("vol-1"),
+                None,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
 
             let alt_entry = "title Alternate Kernel\nversion 2.1.0\nlinux /boot/vmlinuz-os-wasm\noptions root=cowfs:UUID=vol-1 rw alt=1\n";
             write_file(
@@ -1351,28 +1657,52 @@ mod tests {
                 .unwrap();
 
             // `allow_seed = false` selects oneshot but preserves `/boot/loader/oneshot`.
-            let ro_boot =
-                prepare_linux_boot_at_prefix(&vfs, "", Some("vol-1"), None, false, None, None)
-                    .await
-                    .unwrap();
+            let ro_boot = prepare_linux_boot_at_prefix(
+                &vfs,
+                &dm_reg,
+                "",
+                Some("vol-1"),
+                None,
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
             assert_eq!(ro_boot.entry_id, "os-alt.conf");
             assert!(ro_boot.oneshot_used);
             assert!(file_exists(&vfs, BOOT_ONESHOT_PATH).await);
 
             // `allow_seed = true` selects oneshot and consumes (unlinks) `/boot/loader/oneshot`.
-            let rw_boot =
-                prepare_linux_boot_at_prefix(&vfs, "", Some("vol-1"), None, true, None, None)
-                    .await
-                    .unwrap();
+            let rw_boot = prepare_linux_boot_at_prefix(
+                &vfs,
+                &dm_reg,
+                "",
+                Some("vol-1"),
+                None,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
             assert_eq!(rw_boot.entry_id, "os-alt.conf");
             assert!(rw_boot.oneshot_used);
             assert!(!file_exists(&vfs, BOOT_ONESHOT_PATH).await);
 
             // Next boot returns to default entry.
-            let next_boot =
-                prepare_linux_boot_at_prefix(&vfs, "", Some("vol-1"), None, true, None, None)
-                    .await
-                    .unwrap();
+            let next_boot = prepare_linux_boot_at_prefix(
+                &vfs,
+                &dm_reg,
+                "",
+                Some("vol-1"),
+                None,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
             assert_eq!(next_boot.entry_id, BOOT_DEFAULT_ENTRY_ID);
             assert!(!next_boot.oneshot_used);
 
@@ -1382,6 +1712,7 @@ mod tests {
                 .unwrap();
             let overridden = prepare_linux_boot_at_prefix(
                 &vfs,
+                &dm_reg,
                 "",
                 Some("vol-1"),
                 None,
@@ -1407,10 +1738,19 @@ mod tests {
     #[test]
     fn prepare_linux_boot_preserves_cloud_entry_without_silent_fallback_and_esp_roundtrips() {
         block_on(async {
-            let vfs = boot_test_vfs().await;
-            let _ = prepare_linux_boot_at_prefix(&vfs, "", Some("vol-fb"), None, true, None, None)
-                .await
-                .unwrap();
+            let (vfs, dm_reg) = boot_test_vfs().await;
+            let _ = prepare_linux_boot_at_prefix(
+                &vfs,
+                &dm_reg,
+                "",
+                Some("vol-fb"),
+                None,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
 
             for (entry_name, root_opt) in [
                 ("os-cloud.conf", "root=cloudfs:sr:default:default:default"),
@@ -1437,10 +1777,18 @@ mod tests {
                 .unwrap();
 
                 // Even when a local UUID exists, Stage 1 NEVER silently falls back away from a Cloud entry (#128).
-                let active =
-                    prepare_linux_boot_at_prefix(&vfs, "", Some("vol-fb"), None, false, None, None)
-                        .await
-                        .unwrap();
+                let active = prepare_linux_boot_at_prefix(
+                    &vfs,
+                    &dm_reg,
+                    "",
+                    Some("vol-fb"),
+                    None,
+                    false,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
                 assert_eq!(active.entry_id, entry_name);
             }
 
@@ -1570,7 +1918,7 @@ mod tests {
     #[test]
     fn failed_pivot_restores_stage1_anchors_and_original_mounts() {
         block_on(async {
-            let vfs = boot_test_vfs().await;
+            let (vfs, _dm_reg) = boot_test_vfs().await;
             for path in ["/usr", "/tmp", "/sysroot"] {
                 ensure_dir(&vfs, path, 0o755).await.unwrap();
                 vfs.mount(INIT_PID, "tmpfs", path, Some("tmpfs"), 0, None)
@@ -1694,7 +2042,7 @@ mod tests {
     #[test]
     fn invalid_or_missing_root_in_an_override_cannot_select_the_profile() {
         block_on(async {
-            let vfs = boot_test_vfs().await;
+            let (vfs, dm_reg) = boot_test_vfs().await;
             for cmdline in [
                 "",
                 "rw quiet",
@@ -1704,6 +2052,7 @@ mod tests {
             ] {
                 let result = prepare_linux_boot_at_prefix(
                     &vfs,
+                    &dm_reg,
                     "",
                     Some("existing"),
                     None,
@@ -1720,11 +2069,12 @@ mod tests {
     #[test]
     fn prepare_linux_boot_parses_json_and_raw_wasm_kernel_descriptors() {
         block_on(async {
-            let vfs = boot_test_vfs().await;
+            let (vfs, dm_reg) = boot_test_vfs().await;
 
             // Default JSON kernel descriptor.
             let json_boot = prepare_linux_boot_at_prefix(
                 &vfs,
+                &dm_reg,
                 "",
                 Some("vol-k"),
                 Some("gen1"),
@@ -1754,6 +2104,7 @@ mod tests {
             .unwrap();
             let raw_boot = prepare_linux_boot_at_prefix(
                 &vfs,
+                &dm_reg,
                 "",
                 Some("vol-k"),
                 None,
@@ -1788,6 +2139,7 @@ mod tests {
             .unwrap();
             let bad_boot = prepare_linux_boot_at_prefix(
                 &vfs,
+                &dm_reg,
                 "",
                 Some("vol-k"),
                 None,
@@ -1804,7 +2156,7 @@ mod tests {
     #[test]
     fn unlock_crypttab_at_prefix_mounts_rw_ro_status_and_skips_non_unlockable() {
         block_on(async {
-            let vfs = boot_test_vfs().await;
+            let (vfs, dm_reg) = boot_test_vfs().await;
             ensure_dir(&vfs, CRYPT_KEYS_DIR, 0o700).await.unwrap();
             ensure_dir(&vfs, "/var", 0o755).await.unwrap();
             ensure_dir(&vfs, "/var/crypt", 0o700).await.unwrap();
@@ -1818,30 +2170,18 @@ mod tests {
                 .await
                 .unwrap();
 
-            let rw_img = luks_format(
+            let rw_img = make_luks2_with_payload(
                 rw_key,
-                b"plaintext-rw-data",
                 "11111111-2222-3333-4444-555555555555",
-                Some("rwvol".into()),
-                2,
-                [1u8; 16],
-                [2u8; 32],
-                [3u8; 12],
-                [4u8; 12],
-            )
-            .expect("luks format rw");
-            let ro_img = luks_format(
+                "rwvol",
+                b"plaintext-rw-data",
+            );
+            let ro_img = make_luks2_with_payload(
                 ro_key,
-                b"plaintext-ro-data",
                 "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
-                Some("rovol".into()),
-                2,
-                [5u8; 16],
-                [6u8; 32],
-                [7u8; 12],
-                [8u8; 12],
-            )
-            .expect("luks format ro");
+                "rovol",
+                b"plaintext-ro-data",
+            );
 
             write_file(&vfs, "/var/crypt/rw.img", &rw_img, 0o600)
                 .await
@@ -1863,7 +2203,7 @@ skip_missing /var/crypt/does-not-exist.img /etc/cryptsetup-keys.d/rw.key luks,no
                 .await
                 .unwrap();
 
-            let warnings = unlock_crypttab_at_prefix(&vfs, "").await.unwrap();
+            let warnings = unlock_crypttab_at_prefix(&vfs, &dm_reg, "").await.unwrap();
             assert_eq!(warnings.len(), 3);
             write_file(
                 &vfs,
@@ -1873,33 +2213,33 @@ skip_missing /var/crypt/does-not-exist.img /etc/cryptsetup-keys.d/rw.key luks,no
             )
             .await
             .unwrap();
-            let failure = unlock_crypttab_at_prefix(&vfs, "").await.unwrap_err();
+            let failure = unlock_crypttab_at_prefix(&vfs, &dm_reg, "")
+                .await
+                .unwrap_err();
             assert_eq!(failure.errno, Errno::ENOENT);
             assert!(failure.to_string().contains("required"));
 
-            // `rwdata` unlocked with mode 0600 and exact plaintext.
+            // `rwdata` unlocked as real dm-crypt device with mode 0600 and exact decrypted payload.
             let rw_st = vfs
                 .statat(INIT_PID, StartAnchor::Root, "/dev/mapper/rwdata", false)
                 .await
                 .expect("rwdata mapper");
             assert_eq!(rw_st.mode & 0o777, 0o600);
+            assert_eq!(rw_st.size, 1024 * 1024);
             assert_eq!(
-                read_file_capped(&vfs, "/dev/mapper/rwdata", 1024)
-                    .await
-                    .unwrap(),
+                read_prefix(&vfs, "/dev/mapper/rwdata", b"plaintext-rw-data".len()).await,
                 b"plaintext-rw-data"
             );
 
-            // `rodata` unlocked with mode 0400 and exact plaintext.
+            // `rodata` unlocked with mode 0400 and exact decrypted payload.
             let ro_st = vfs
                 .statat(INIT_PID, StartAnchor::Root, "/dev/mapper/rodata", false)
                 .await
                 .expect("rodata mapper");
             assert_eq!(ro_st.mode & 0o777, 0o400);
+            assert_eq!(ro_st.size, 1024 * 1024);
             assert_eq!(
-                read_file_capped(&vfs, "/dev/mapper/rodata", 1024)
-                    .await
-                    .unwrap(),
+                read_prefix(&vfs, "/dev/mapper/rodata", b"plaintext-ro-data".len()).await,
                 b"plaintext-ro-data"
             );
 
@@ -1917,7 +2257,20 @@ skip_missing /var/crypt/does-not-exist.img /etc/cryptsetup-keys.d/rw.key luks,no
                 assert_eq!(err, Errno::ENOENT, "{skipped} should not be unlocked");
             }
 
-            // `/run/crypttab/status.json` records only active mappings.
+            // Kernel DmCryptRegistry holds active non-secret LUKS2 mappings, and no secret keyfile exists in /run!
+            let active_list = dm_reg.list_devices();
+            assert_eq!(active_list.len(), 2);
+            let rw_info = dm_reg.status("rwdata").unwrap();
+            assert_eq!(rw_info.type_name, "LUKS2");
+            assert_eq!(rw_info.cipher, "aes-xts-plain64");
+            assert_eq!(rw_info.key_bits, 512);
+            assert!(!rw_info.read_only);
+            assert_eq!(rw_info.label, "rwvol");
+            let ro_info = dm_reg.status("rodata").unwrap();
+            assert!(ro_info.read_only);
+            assert_eq!(ro_info.label, "rovol");
+
+            // `/run/crypttab/status.json` contains only non-secret status metadata.
             let status_bytes = read_file_capped(&vfs, CRYPTTAB_STATUS_PATH, MAX_BOOT_FILE_BYTES)
                 .await
                 .expect("crypttab status.json");
@@ -1925,16 +2278,16 @@ skip_missing /var/crypt/does-not-exist.img /etc/cryptsetup-keys.d/rw.key luks,no
                 serde_json::from_slice(&status_bytes).expect("parse status json");
             assert_eq!(status.len(), 2);
             assert!(!status["rwdata"].read_only);
-            assert_eq!(status["rwdata"].label.as_deref(), Some("rwvol"));
+            assert_eq!(status["rwdata"].label, "rwvol");
             assert!(status["rodata"].read_only);
-            assert_eq!(status["rodata"].label.as_deref(), Some("rovol"));
+            assert_eq!(status["rodata"].label, "rovol");
         });
     }
 
     #[test]
     fn mount_local_fstab_entries_skips_mounted_octal_escapes_and_respects_allow_mkdir() {
         block_on(async {
-            let vfs = boot_test_vfs().await;
+            let (vfs, _dm_reg) = boot_test_vfs().await;
 
             // Pre-mount a tmpfs at a path with a space (encoded as `\040` in mountinfo and fstab).
             ensure_dir(&vfs, "/mnt/already mounted", 0o755)
@@ -2028,7 +2381,7 @@ tmpfs /mnt/lazy_new tmpfs rw,nosuid 0 0
     #[test]
     fn inspect_boot_menu_returns_complete_live_snapshot() {
         block_on(async {
-            let vfs = boot_test_vfs().await;
+            let (vfs, dm_reg) = boot_test_vfs().await;
             ensure_dir(&vfs, CRYPT_KEYS_DIR, 0o700).await.unwrap();
             ensure_dir(&vfs, "/var", 0o755).await.unwrap();
             ensure_dir(&vfs, "/var/crypt", 0o700).await.unwrap();
@@ -2037,18 +2390,12 @@ tmpfs /mnt/lazy_new tmpfs rw,nosuid 0 0
             write_file(&vfs, "/etc/cryptsetup-keys.d/s.key", key, 0o400)
                 .await
                 .unwrap();
-            let img = luks_format(
+            let img = make_luks2_with_payload(
                 key,
-                b"snap-plain",
                 "99999999-8888-7777-6666-555555555555",
-                Some("snap".into()),
-                1,
-                [9u8; 16],
-                [10u8; 32],
-                [11u8; 12],
-                [12u8; 12],
-            )
-            .unwrap();
+                "snap",
+                b"snap-plain",
+            );
             write_file(&vfs, "/var/crypt/s.img", &img, 0o600)
                 .await
                 .unwrap();
@@ -2063,6 +2410,7 @@ tmpfs /mnt/lazy_new tmpfs rw,nosuid 0 0
 
             let active = prepare_linux_boot_at_prefix(
                 &vfs,
+                &dm_reg,
                 "",
                 Some("vol-snap"),
                 Some("abc123"),
@@ -2076,7 +2424,7 @@ tmpfs /mnt/lazy_new tmpfs rw,nosuid 0 0
                 .await
                 .unwrap();
 
-            let snap = inspect_boot_menu(&vfs).await;
+            let snap = inspect_boot_menu(&vfs, &dm_reg).await;
             assert_eq!(snap.oneshot.as_deref(), Some("os-local.conf"));
             assert_eq!(snap.entries.len(), 1);
             assert_eq!(snap.entries[0].id, BOOT_DEFAULT_ENTRY_ID);
@@ -2090,6 +2438,7 @@ tmpfs /mnt/lazy_new tmpfs rw,nosuid 0 0
             assert_eq!(snap.crypttab[0].name, "snapvol");
             assert_eq!(snap.crypt_active.len(), 1);
             assert_eq!(snap.crypt_active[0].name, "snapvol");
+            assert_eq!(snap.crypt_active[0].type_name, "LUKS2");
             assert_eq!(snap.loader.default.as_deref(), Some(BOOT_DEFAULT_ENTRY_ID));
         });
     }

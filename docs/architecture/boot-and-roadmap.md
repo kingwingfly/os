@@ -23,7 +23,7 @@ Implemented in `crates/client-kernel/src/{cloud_session,boot_stage,linux_boot}.r
    - `root=cloudfs:sr:<org>:<ns>:<slug>`, `root=cowfs:sr:<org>:<ns>:<slug>`, `root=oci:sr:<org>:<ns>:<slug>`: mounts the Cloud sysroot directly as `/sysroot` (`CloudAuthRequired` / `CloudOffline` pauses cleanly in Stage 0 Boot Menu with inline Cloud Sign-In; never silently falls back to local).
    - `root=tmpfs:ephemeral`: mounts a fresh volatile `tmpfs` root.
 4. **Strict Linux + immutable `/usr` DDI bootability**: a volume is only bootable if it contains `/usr/bin/init` natively **or** explicitly declares its immutable `/usr` DDI via `/etc/fstab` (`/usr` `image` entry) or existing OS root + `os.usr=<spec>`. Plain data volumes fail cleanly (`NotBootable`) back to Stage 0 without mutating the disk.
-5. Mounts `/boot` (`os-esp-boot-v1`), `/sysroot/usr` (when DDI declared), `/sysroot/tmp` (`tmpfs` `01777,nosuid,nodev`), `/sysroot/mnt/public`, writes `/run/os/boot-entry.json` (`0444`), populates live **`/proc/cmdline`**, and unlocks non-`noauto` keyfile-backed `/etc/crypttab` `OSLUKS1` containers into volatile `/dev/mapper/<name>`.
+5. Mounts `/boot` (`os-esp-boot-v1`), `/sysroot/usr` (when DDI declared), `/sysroot/tmp` (`tmpfs` `01777,nosuid,nodev`), `/sysroot/mnt/public`, writes `/run/os/boot-entry.json` (`0444`), populates live **`/proc/cmdline`**, and unlocks non-`noauto` keyfile-backed `/etc/crypttab` Linux LUKS2 containers via `os-luks2` into kernel `dm-crypt` (`/dev/mapper/<name>`, `/sys/block/dm-N`) without ever writing secret keys to `/run`.
 6. **OS Identity**: local `os-cowfs` roots resolve local `/etc/{passwd,group,shadow}` accounts; Cloud `/` roots resolve `/etc/{passwd,group,sudoers}` from that Cloud sysroot and sign the desktop session in as the authenticated Cloud IAM / OS Login user.
 
 ### `switch_root` & Stage 2 — PID 1 `/usr/bin/init`
@@ -35,7 +35,7 @@ Implemented in `crates/client-kernel/src/{cloud_session,boot_stage,linux_boot}.r
 - **`/usr/bin/bootctl`**: `status`, `list`, `set-default`, `set-oneshot`, `set-timeout`, `add`, `remove`, `install`, `update` (`--json`, `--esp-path`). Also exposed in **Settings → Local User & System**.
 - **`/usr/bin/os-strap` & `/usr/bin/genfstab`**: explicit Linux/Arch-style sysroot bootstrapper (`os-strap <dir> --root <spec> [--subvol <sv>] [--usr <spec|none>] [--boot-entry <id>] [--set-default]`) and `fstab(5)` generator from `/proc/self/mountinfo`. Also integrated into `sysrootctl create --bootable`, `sysrootctl bootstrap`, and Settings UI (**Initialize as bootable OS** / **Make Bootable**).
 - **`/usr/bin/reboot` & `/usr/bin/poweroff`**: ordered PID 1 shutdown/reboot (`reboot --boot-menu` pauses at Stage 0 Boot Menu).
-- **`/usr/bin/cryptsetup`**: `luksFormat`, `open`/`luksOpen`, `close`/`luksClose`, `status`, `isLuks`, `unlock-all`.
+- **`/usr/bin/cryptsetup`**: standard Linux LUKS2 + kernel `dm-crypt` (`/dev/mapper/control`) — `luksFormat`, `open`/`luksOpen`, `close`/`luksClose`, `luksDump`, `status`, `isLuks`, `unlock-all`.
 - **`/usr/bin/mount` & `/usr/bin/findmnt`**: full 6-column Linux `/etc/fstab` support.
 
 ---
@@ -63,6 +63,6 @@ Implemented in `crates/client-kernel/src/{cloud_session,boot_stage,linux_boot}.r
    - Signed package repositories, `/etc/pacman.conf`, `/var/lib/pacman/local`, and `/usr/bin/pacman` (`-S`, `-R`, `-Syu`, `-Q`, conflict & file-ownership checks).
    - `/usr/bin/pacstrap` to bootstrap fresh sysroots (local `os-cowfs` subvolumes or Cloud sysroots) with alternative userland packages or third-party WASM kernel implementations dropped directly into `/boot/vmlinuz-*` and registered via `bootctl`.
 2. **Interactive Stage 0 Encrypted Root Unlock**
-   - Stage 0/1 passphrase prompt for `OSLUKS1`-encrypted root volumes (`rd.luks.name=...`) in addition to keyfile-backed `/etc/crypttab` data volumes.
+   - Stage 0/1 passphrase prompt for Linux LUKS2-encrypted root volumes (`rd.luks.name=...`) in addition to keyfile-backed `/etc/crypttab` data volumes.
 3. **True Multi-Kernel Stage 0 Dispatch**
    - Load and instantiate alternative verified `\0asm` kernel binaries selected via BLS entry directly in the Stage 0 Worker bootstrapper against the stable `HostAdapter v2` boundary.

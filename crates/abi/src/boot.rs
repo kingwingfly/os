@@ -1,14 +1,11 @@
 //! Linux-native `/boot` (Boot Loader Specification / `systemd-boot`), `/etc/fstab`,
-//! `/etc/crypttab`, authenticated `OSLUKS1` container encryption (RFC 8439 ChaCha20-Poly1305 +
-//! RFC 2898 PBKDF2-HMAC-SHA256), and Multi-Kernel WASM Boot Contract v1 (`#125`).
+//! `/etc/crypttab`, Linux LUKS2 / `dm-crypt` device-mapper status types, and Multi-Kernel
+//! WASM Boot Contract v1 (`#125`).
 //!
 //! Pure, deterministic, zero-I/O types and parsers shared across `os-vfs`, `os-client-kernel`,
 //! `os-services`, `os-utilities`, `os-core`, `os-native`, and `xtask`.
 
 use crate::contract::mount_flags;
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
-use os_sha256::ResumableSha256;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -35,6 +32,7 @@ pub const FSTAB_PATH: &str = "/etc/fstab";
 pub const CRYPTTAB_PATH: &str = "/etc/crypttab";
 pub const CRYPT_KEYS_DIR: &str = "/etc/cryptsetup-keys.d";
 pub const DEV_MAPPER_DIR: &str = "/dev/mapper";
+pub const DEV_MAPPER_CONTROL: &str = "/dev/mapper/control";
 
 pub const ACTIVE_BOOT_ENTRY_PATH: &str = "/run/os/boot-entry.json";
 pub const CRYPTTAB_STATUS_PATH: &str = "/run/crypttab/status.json";
@@ -1290,7 +1288,10 @@ pub struct CrypttabOptions {
 
 pub fn valid_mapper_name(name: &str) -> bool {
     !name.is_empty()
-        && name.len() <= 64
+        && name.len() <= 127
+        && name != "."
+        && name != ".."
+        && name != "control"
         && !name.starts_with('.')
         && !name.contains(['/', '\\', '\0'])
         && name
@@ -1393,491 +1394,36 @@ pub fn default_crypttab() -> String {
     )
 }
 
-/// Active device-mapper mapping record persisted under `/run/crypttab/status.json`.
+/// Non-secret metadata for an active kernel `dm-crypt` LUKS2 mapping (`/dev/mapper/<name>`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CryptMappingStatus {
     pub name: String,
-    pub mapper_path: String,
-    pub backing_device: String,
+    pub type_name: String,
+    pub device_path: String,
+    pub backing_path: String,
     pub cipher: String,
+    pub key_bits: u16,
     pub kdf: String,
-    pub key_bits: u32,
+    pub sector_size: u32,
+    pub data_offset: u64,
+    pub data_size: u64,
     pub read_only: bool,
-    pub label: Option<String>,
     pub uuid: String,
-}
-
-// ============================================================================
-// Pure-Rust Authenticated Container Encryption (`OSLUKS1`)
-// PBKDF2-HMAC-SHA256 (RFC 2898) + ChaCha20-Poly1305 (RFC 8439)
-// ============================================================================
-
-pub const OSLUKS_MAGIC: &[u8; 8] = b"OSLUKS1\0";
-pub const OSLUKS_HEADER_LEN: usize = 4096;
-pub const OSLUKS_CIPHER_NAME: &str = "chacha20-poly1305";
-pub const OSLUKS_KDF_NAME: &str = "pbkdf2-hmac-sha256";
-pub const OSLUKS_DEFAULT_ITERATIONS: u32 = 10_000;
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OsLuksHeader {
-    pub version: u32,
-    pub uuid: String,
-    pub label: Option<String>,
-    pub cipher: String,
-    pub kdf: String,
-    pub iterations: u32,
-    pub salt_b64: String,
-    pub key_nonce_b64: String,
-    pub wrapped_master_key_b64: String,
-    pub payload_nonce_b64: String,
-    pub payload_len: u64,
-}
-
-fn sha256(data: &[u8]) -> [u8; 32] {
-    os_sha256::sha256_bytes(data)
-}
-
-/// RFC 2104 HMAC-SHA256.
-pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
-    let mut k_block = [0u8; 64];
-    if key.len() > 64 {
-        let h = sha256(key);
-        k_block[..32].copy_from_slice(&h);
-    } else {
-        k_block[..key.len()].copy_from_slice(key);
-    }
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for i in 0..64 {
-        ipad[i] ^= k_block[i];
-        opad[i] ^= k_block[i];
-    }
-    let mut inner = ResumableSha256::new();
-    inner.update(&ipad);
-    inner.update(msg);
-    let inner_hash = inner.finalize_bytes();
-
-    let mut outer = ResumableSha256::new();
-    outer.update(&opad);
-    outer.update(&inner_hash);
-    outer.finalize_bytes()
-}
-
-/// RFC 2898 PBKDF2-HMAC-SHA256 deriving a 32-byte key.
-pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
-    let iters = iterations.max(1);
-    let mut salt_block = Vec::with_capacity(salt.len() + 4);
-    salt_block.extend_from_slice(salt);
-    salt_block.extend_from_slice(&1u32.to_be_bytes());
-    let mut u = hmac_sha256(password, &salt_block);
-    let mut out = u;
-    for _ in 1..iters {
-        u = hmac_sha256(password, &u);
-        for i in 0..32 {
-            out[i] ^= u[i];
-        }
-    }
-    out
-}
-
-#[inline]
-fn quarter_round(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
-    state[a] = state[a].wrapping_add(state[b]);
-    state[d] ^= state[a];
-    state[d] = state[d].rotate_left(16);
-
-    state[c] = state[c].wrapping_add(state[d]);
-    state[b] ^= state[c];
-    state[b] = state[b].rotate_left(12);
-
-    state[a] = state[a].wrapping_add(state[b]);
-    state[d] ^= state[a];
-    state[d] = state[d].rotate_left(8);
-
-    state[c] = state[c].wrapping_add(state[d]);
-    state[b] ^= state[c];
-    state[b] = state[b].rotate_left(7);
-}
-
-fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
-    let mut state = [0u32; 16];
-    state[0] = 0x6170_7865;
-    state[1] = 0x3320_646e;
-    state[2] = 0x7962_2d32;
-    state[3] = 0x6b20_6574;
-    for i in 0..8 {
-        state[4 + i] = u32::from_le_bytes(key[i * 4..i * 4 + 4].try_into().unwrap());
-    }
-    state[12] = counter;
-    state[13] = u32::from_le_bytes(nonce[0..4].try_into().unwrap());
-    state[14] = u32::from_le_bytes(nonce[4..8].try_into().unwrap());
-    state[15] = u32::from_le_bytes(nonce[8..12].try_into().unwrap());
-
-    let mut working = state;
-    for _ in 0..10 {
-        quarter_round(&mut working, 0, 4, 8, 12);
-        quarter_round(&mut working, 1, 5, 9, 13);
-        quarter_round(&mut working, 2, 6, 10, 14);
-        quarter_round(&mut working, 3, 7, 11, 15);
-        quarter_round(&mut working, 0, 5, 10, 15);
-        quarter_round(&mut working, 1, 6, 11, 12);
-        quarter_round(&mut working, 2, 7, 8, 13);
-        quarter_round(&mut working, 3, 4, 9, 14);
-    }
-
-    let mut out = [0u8; 64];
-    for i in 0..16 {
-        let w = working[i].wrapping_add(state[i]).to_le_bytes();
-        out[i * 4..i * 4 + 4].copy_from_slice(&w);
-    }
-    out
-}
-
-fn chacha20_xor(key: &[u8; 32], initial_counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
-    let mut counter = initial_counter;
-    for chunk in data.chunks_mut(64) {
-        let ks = chacha20_block(key, counter, nonce);
-        for (d, k) in chunk.iter_mut().zip(ks.iter()) {
-            *d ^= *k;
-        }
-        counter = counter.wrapping_add(1);
-    }
-}
-
-/// RFC 8439 Poly1305 authenticator using exact 5×26-bit limb arithmetic (mod 2^130 - 5).
-fn poly1305_mac(otk: &[u8; 32], msg: &[u8]) -> [u8; 16] {
-    // Clamp r per RFC 8439 §2.5.
-    let mut r_bytes = [0u8; 16];
-    r_bytes.copy_from_slice(&otk[0..16]);
-    r_bytes[3] &= 15;
-    r_bytes[7] &= 15;
-    r_bytes[11] &= 15;
-    r_bytes[15] &= 15;
-    r_bytes[4] &= 252;
-    r_bytes[8] &= 252;
-    r_bytes[12] &= 252;
-
-    let t0 = u32::from_le_bytes(r_bytes[0..4].try_into().unwrap()) as u64;
-    let t1 = u32::from_le_bytes(r_bytes[4..8].try_into().unwrap()) as u64;
-    let t2 = u32::from_le_bytes(r_bytes[8..12].try_into().unwrap()) as u64;
-    let t3 = u32::from_le_bytes(r_bytes[12..16].try_into().unwrap()) as u64;
-
-    let r0 = t0 & 0x03ff_ffff;
-    let r1 = ((t0 >> 26) | (t1 << 6)) & 0x03ff_ffff;
-    let r2 = ((t1 >> 20) | (t2 << 12)) & 0x03ff_ffff;
-    let r3 = ((t2 >> 14) | (t3 << 18)) & 0x03ff_ffff;
-    let r4 = t3 >> 8;
-
-    let s1 = r1 * 5;
-    let s2 = r2 * 5;
-    let s3 = r3 * 5;
-    let s4 = r4 * 5;
-
-    let (mut h0, mut h1, mut h2, mut h3, mut h4) = (0u64, 0u64, 0u64, 0u64, 0u64);
-
-    for chunk in msg.chunks(16) {
-        let mut block = [0u8; 17];
-        block[..chunk.len()].copy_from_slice(chunk);
-        block[chunk.len()] = 1;
-
-        let b0 = u32::from_le_bytes(block[0..4].try_into().unwrap()) as u64;
-        let b1 = u32::from_le_bytes(block[4..8].try_into().unwrap()) as u64;
-        let b2 = u32::from_le_bytes(block[8..12].try_into().unwrap()) as u64;
-        let b3 = u32::from_le_bytes(block[12..16].try_into().unwrap()) as u64;
-        let hibit = (block[16] as u64) << 24;
-
-        h0 += b0 & 0x03ff_ffff;
-        h1 += ((b0 >> 26) | (b1 << 6)) & 0x03ff_ffff;
-        h2 += ((b1 >> 20) | (b2 << 12)) & 0x03ff_ffff;
-        h3 += ((b2 >> 14) | (b3 << 18)) & 0x03ff_ffff;
-        h4 += (b3 >> 8) | hibit;
-
-        let d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
-        let d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
-        let d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
-        let d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
-        let d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
-
-        let mut c = d0 >> 26;
-        h0 = d0 & 0x03ff_ffff;
-        let d1 = d1 + c;
-        c = d1 >> 26;
-        h1 = d1 & 0x03ff_ffff;
-        let d2 = d2 + c;
-        c = d2 >> 26;
-        h2 = d2 & 0x03ff_ffff;
-        let d3 = d3 + c;
-        c = d3 >> 26;
-        h3 = d3 & 0x03ff_ffff;
-        let d4 = d4 + c;
-        c = d4 >> 26;
-        h4 = d4 & 0x03ff_ffff;
-        h0 += c * 5;
-        c = h0 >> 26;
-        h0 &= 0x03ff_ffff;
-        h1 += c;
-    }
-
-    // Full carry & conditional reduction mod (2^130 - 5).
-    let mut c = h1 >> 26;
-    h1 &= 0x03ff_ffff;
-    h2 += c;
-    c = h2 >> 26;
-    h2 &= 0x03ff_ffff;
-    h3 += c;
-    c = h3 >> 26;
-    h3 &= 0x03ff_ffff;
-    h4 += c;
-    c = h4 >> 26;
-    h4 &= 0x03ff_ffff;
-    h0 += c * 5;
-    c = h0 >> 26;
-    h0 &= 0x03ff_ffff;
-    h1 += c;
-
-    let mut g0 = h0 + 5;
-    c = g0 >> 26;
-    g0 &= 0x03ff_ffff;
-    let mut g1 = h1 + c;
-    c = g1 >> 26;
-    g1 &= 0x03ff_ffff;
-    let mut g2 = h2 + c;
-    c = g2 >> 26;
-    g2 &= 0x03ff_ffff;
-    let mut g3 = h3 + c;
-    c = g3 >> 26;
-    g3 &= 0x03ff_ffff;
-    let g4 = h4.wrapping_add(c).wrapping_sub(1 << 26);
-
-    let mask = (g4 >> 63).wrapping_sub(1);
-    g0 &= mask;
-    g1 &= mask;
-    g2 &= mask;
-    g3 &= mask;
-    let g4 = g4 & mask;
-    let nmask = !mask;
-    h0 = (h0 & nmask) | g0;
-    h1 = (h1 & nmask) | g1;
-    h2 = (h2 & nmask) | g2;
-    h3 = (h3 & nmask) | g3;
-    h4 = (h4 & nmask) | g4;
-
-    let f0 = ((h0) | (h1 << 26)) & 0xffff_ffff;
-    let f1 = ((h1 >> 6) | (h2 << 20)) & 0xffff_ffff;
-    let f2 = ((h2 >> 12) | (h3 << 14)) & 0xffff_ffff;
-    let f3 = ((h3 >> 18) | (h4 << 8)) & 0xffff_ffff;
-
-    let k0 = u32::from_le_bytes(otk[16..20].try_into().unwrap()) as u64;
-    let k1 = u32::from_le_bytes(otk[20..24].try_into().unwrap()) as u64;
-    let k2 = u32::from_le_bytes(otk[24..28].try_into().unwrap()) as u64;
-    let k3 = u32::from_le_bytes(otk[28..32].try_into().unwrap()) as u64;
-
-    let f0 = f0 + k0;
-    let f1 = f1 + k1 + (f0 >> 32);
-    let f2 = f2 + k2 + (f1 >> 32);
-    let f3 = f3 + k3 + (f2 >> 32);
-
-    let mut tag = [0u8; 16];
-    tag[0..4].copy_from_slice(&(f0 as u32).to_le_bytes());
-    tag[4..8].copy_from_slice(&(f1 as u32).to_le_bytes());
-    tag[8..12].copy_from_slice(&(f2 as u32).to_le_bytes());
-    tag[12..16].copy_from_slice(&(f3 as u32).to_le_bytes());
-    tag
-}
-
-fn poly1305_aead_tag(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
-    let block0 = chacha20_block(key, 0, nonce);
-    let mut otk = [0u8; 32];
-    otk.copy_from_slice(&block0[..32]);
-
-    let aad_pad = (16 - (aad.len() % 16)) % 16;
-    let ct_pad = (16 - (ciphertext.len() % 16)) % 16;
-    let mut mac_data = Vec::with_capacity(aad.len() + aad_pad + ciphertext.len() + ct_pad + 16);
-    mac_data.extend_from_slice(aad);
-    mac_data.resize(mac_data.len() + aad_pad, 0);
-    mac_data.extend_from_slice(ciphertext);
-    mac_data.resize(mac_data.len() + ct_pad, 0);
-    mac_data.extend_from_slice(&(aad.len() as u64).to_le_bytes());
-    mac_data.extend_from_slice(&(ciphertext.len() as u64).to_le_bytes());
-    poly1305_mac(&otk, &mac_data)
-}
-
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-/// RFC 8439 ChaCha20-Poly1305 authenticated encryption (`ciphertext || 16-byte tag`).
-pub fn chacha20_poly1305_seal(
-    key: &[u8; 32],
-    nonce: &[u8; 12],
-    aad: &[u8],
-    plaintext: &[u8],
-) -> Vec<u8> {
-    let mut ct = plaintext.to_vec();
-    chacha20_xor(key, 1, nonce, &mut ct);
-    let tag = poly1305_aead_tag(key, nonce, aad, &ct);
-    ct.extend_from_slice(&tag);
-    ct
-}
-
-/// RFC 8439 ChaCha20-Poly1305 authenticated decryption.
-pub fn chacha20_poly1305_open(
-    key: &[u8; 32],
-    nonce: &[u8; 12],
-    aad: &[u8],
-    ciphertext_and_tag: &[u8],
-) -> Result<Vec<u8>, String> {
-    if ciphertext_and_tag.len() < 16 {
-        return Err("ciphertext truncated".into());
-    }
-    let split = ciphertext_and_tag.len() - 16;
-    let (ct, tag) = ciphertext_and_tag.split_at(split);
-    let expected = poly1305_aead_tag(key, nonce, aad, ct);
-    if !ct_eq(tag, &expected) {
-        return Err("authentication tag verification failed (wrong key or tampered data)".into());
-    }
-    let mut pt = ct.to_vec();
-    chacha20_xor(key, 1, nonce, &mut pt);
-    Ok(pt)
-}
-
-fn decode_fixed<const N: usize>(b64: &str, field: &str) -> Result<[u8; N], String> {
-    let raw = STANDARD
-        .decode(b64)
-        .map_err(|e| format!("invalid base64 in {field}: {e}"))?;
-    raw.try_into()
-        .map_err(|_| format!("invalid byte length for {field} (expected {N})"))
-}
-
-/// Check whether `raw` begins with the `OSLUKS1\0` magic header.
-pub fn is_osluks_container(raw: &[u8]) -> bool {
-    raw.len() >= OSLUKS_HEADER_LEN && &raw[..8] == OSLUKS_MAGIC
-}
-
-/// Inspect the unencrypted metadata header of an `OSLUKS1` container.
-pub fn luks_inspect_header(raw: &[u8]) -> Result<OsLuksHeader, String> {
-    if !is_osluks_container(raw) {
-        return Err("not an OSLUKS1 encrypted container".into());
-    }
-    let json_len = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
-    if json_len == 0 || 12 + json_len > OSLUKS_HEADER_LEN {
-        return Err("corrupt OSLUKS1 header length".into());
-    }
-    let header: OsLuksHeader = serde_json::from_slice(&raw[12..12 + json_len])
-        .map_err(|e| format!("invalid OSLUKS1 header JSON: {e}"))?;
-    if header.version != 1 {
-        return Err(format!("unsupported OSLUKS version {}", header.version));
-    }
-    Ok(header)
-}
-
-/// Format a new `OSLUKS1` encrypted container with caller-supplied entropy (`salt`, `master_key`,
-/// `key_nonce`, `payload_nonce`) and initial plaintext payload.
-#[allow(clippy::too_many_arguments)]
-pub fn luks_format(
-    passphrase_or_key: &[u8],
-    plaintext: &[u8],
-    uuid: &str,
-    label: Option<String>,
-    iterations: u32,
-    salt: [u8; 16],
-    master_key: [u8; 32],
-    key_nonce: [u8; 12],
-    payload_nonce: [u8; 12],
-) -> Result<Vec<u8>, String> {
-    let kek = pbkdf2_hmac_sha256(passphrase_or_key, &salt, iterations);
-    let wrapped_mk = chacha20_poly1305_seal(&kek, &key_nonce, uuid.as_bytes(), &master_key);
-    let sealed_payload =
-        chacha20_poly1305_seal(&master_key, &payload_nonce, uuid.as_bytes(), plaintext);
-
-    let header = OsLuksHeader {
-        version: 1,
-        uuid: uuid.to_string(),
-        label,
-        cipher: OSLUKS_CIPHER_NAME.into(),
-        kdf: OSLUKS_KDF_NAME.into(),
-        iterations: iterations.max(1),
-        salt_b64: STANDARD.encode(salt),
-        key_nonce_b64: STANDARD.encode(key_nonce),
-        wrapped_master_key_b64: STANDARD.encode(&wrapped_mk),
-        payload_nonce_b64: STANDARD.encode(payload_nonce),
-        payload_len: plaintext.len() as u64,
-    };
-    encode_osluks_container(&header, &sealed_payload)
-}
-
-fn encode_osluks_container(header: &OsLuksHeader, sealed_payload: &[u8]) -> Result<Vec<u8>, String> {
-    let hdr_json = serde_json::to_vec(header).map_err(|e| e.to_string())?;
-    if 12 + hdr_json.len() > OSLUKS_HEADER_LEN {
-        return Err("OSLUKS1 header exceeds 4096 bytes".into());
-    }
-    let mut out = vec![0u8; OSLUKS_HEADER_LEN + sealed_payload.len()];
-    out[0..8].copy_from_slice(OSLUKS_MAGIC);
-    out[8..12].copy_from_slice(&(hdr_json.len() as u32).to_le_bytes());
-    out[12..12 + hdr_json.len()].copy_from_slice(&hdr_json);
-    out[OSLUKS_HEADER_LEN..].copy_from_slice(sealed_payload);
-    Ok(out)
-}
-
-/// Unlock an `OSLUKS1` container, returning `(header, master_key, decrypted_plaintext)`.
-pub fn luks_open(
-    raw: &[u8],
-    passphrase_or_key: &[u8],
-) -> Result<(OsLuksHeader, [u8; 32], Vec<u8>), String> {
-    let header = luks_inspect_header(raw)?;
-    let salt: [u8; 16] = decode_fixed(&header.salt_b64, "salt")?;
-    let key_nonce: [u8; 12] = decode_fixed(&header.key_nonce_b64, "key_nonce")?;
-    let payload_nonce: [u8; 12] = decode_fixed(&header.payload_nonce_b64, "payload_nonce")?;
-    let wrapped_mk = STANDARD
-        .decode(&header.wrapped_master_key_b64)
-        .map_err(|e| format!("invalid wrapped_master_key: {e}"))?;
-
-    let kek = pbkdf2_hmac_sha256(passphrase_or_key, &salt, header.iterations);
-    let mk_vec = chacha20_poly1305_open(&kek, &key_nonce, header.uuid.as_bytes(), &wrapped_mk)
-        .map_err(|_| "incorrect passphrase or keyfile for OSLUKS1 container".to_string())?;
-    let master_key: [u8; 32] = mk_vec
-        .try_into()
-        .map_err(|_| "corrupt master key size".to_string())?;
-    let plaintext = chacha20_poly1305_open(
-        &master_key,
-        &payload_nonce,
-        header.uuid.as_bytes(),
-        &raw[OSLUKS_HEADER_LEN..],
-    )?;
-    Ok((header, master_key, plaintext))
-}
-
-/// Re-encrypt an updated plaintext payload using the container's existing header + unlocked
-/// master key and a fresh 12-byte payload nonce.
-pub fn luks_reseal_payload(
-    header: &OsLuksHeader,
-    master_key: &[u8; 32],
-    plaintext: &[u8],
-    new_payload_nonce: [u8; 12],
-) -> Result<Vec<u8>, String> {
-    let sealed_payload =
-        chacha20_poly1305_seal(master_key, &new_payload_nonce, header.uuid.as_bytes(), plaintext);
-    let mut updated = header.clone();
-    updated.payload_nonce_b64 = STANDARD.encode(new_payload_nonce);
-    updated.payload_len = plaintext.len() as u64;
-    encode_osluks_container(&updated, &sealed_payload)
+    pub label: String,
+    pub dm_minor: u32,
 }
 
 /// Helper map of known device-mapper unlocked paths (`/dev/mapper/<name>`) for resolution.
-pub fn resolve_mapper_device(spec: &str, active: &BTreeMap<String, CryptMappingStatus>) -> Option<String> {
+pub fn resolve_mapper_device(
+    spec: &str,
+    active: &BTreeMap<String, CryptMappingStatus>,
+) -> Option<String> {
     let name = spec.strip_prefix("/dev/mapper/")?;
-    active.get(name).map(|m| m.mapper_path.clone())
+    active.get(name).map(|m| m.device_path.clone())
 }
 
 // ============================================================================
-// Unit Tests (including RFC 6070 & RFC 8439 Cryptographic Test Vectors)
+// Unit Tests
 // ============================================================================
 
 #[cfg(test)]
@@ -1966,86 +1512,6 @@ sr:acme:prod:team     /mnt/team     cloudfs rw,nofail,_netdev              0 0
         assert!(entries[1].key_file.is_none());
         let o1 = entries[1].parsed_options();
         assert!(o1.noauto && o1.readonly);
-    }
-
-    #[test]
-    fn rfc6070_pbkdf2_hmac_sha256_vector() {
-        // Test vector: password="password", salt="salt", c=1
-        // Expected: 120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b
-        let dk = pbkdf2_hmac_sha256(b"password", b"salt", 1);
-        let hex: String = dk.iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(
-            hex,
-            "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
-        );
-    }
-
-    #[test]
-    fn rfc8439_chacha20_poly1305_aead_vector() {
-        // Exact RFC 8439 Section 2.8.2 test vector!
-        let key: [u8; 32] = [
-            0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d,
-            0x8e, 0x8f, 0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0x9b,
-            0x9c, 0x9d, 0x9e, 0x9f,
-        ];
-        let nonce: [u8; 12] = [
-            0x07, 0x00, 0x00, 0x00, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47,
-        ];
-        let aad: [u8; 12] = [
-            0x50, 0x51, 0x52, 0x53, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7,
-        ];
-        let pt = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
-        let expected_ct: [u8; 114] = [
-            0xd3, 0x1a, 0x8d, 0x34, 0x64, 0x8e, 0x60, 0xdb, 0x7b, 0x86, 0xaf, 0xbc, 0x53, 0xef,
-            0x7e, 0xc2, 0xa4, 0xad, 0xed, 0x51, 0x29, 0x6e, 0x08, 0xfe, 0xa9, 0xe2, 0xb5, 0xa7,
-            0x36, 0xee, 0x62, 0xd6, 0x3d, 0xbe, 0xa4, 0x5e, 0x8c, 0xa9, 0x67, 0x12, 0x82, 0xfa,
-            0xfb, 0x69, 0xda, 0x92, 0x72, 0x8b, 0x1a, 0x71, 0xde, 0x0a, 0x9e, 0x06, 0x0b, 0x29,
-            0x05, 0xd6, 0xa5, 0xb6, 0x7e, 0xcd, 0x3b, 0x36, 0x92, 0xdd, 0xbd, 0x7f, 0x2d, 0x77,
-            0x8b, 0x8c, 0x98, 0x03, 0xae, 0xe3, 0x28, 0x09, 0x1b, 0x58, 0xfa, 0xb3, 0x24, 0xe4,
-            0xfa, 0xd6, 0x75, 0x94, 0x55, 0x85, 0x80, 0x8b, 0x48, 0x31, 0xd7, 0xbc, 0x3f, 0xf4,
-            0xde, 0xf0, 0x8e, 0x4b, 0x7a, 0x9d, 0xe5, 0x76, 0xd2, 0x65, 0x86, 0xce, 0xc6, 0x4b,
-            0x61, 0x16,
-        ];
-        let expected_tag: [u8; 16] = [
-            0x1a, 0xe1, 0x0b, 0x59, 0x4f, 0x09, 0xe2, 0x6a, 0x7e, 0x90, 0x2e, 0xcb, 0xd0, 0x60,
-            0x06, 0x91,
-        ];
-        let sealed = chacha20_poly1305_seal(&key, &nonce, &aad, pt);
-        assert_eq!(&sealed[..114], &expected_ct);
-        assert_eq!(&sealed[114..], &expected_tag);
-        let opened = chacha20_poly1305_open(&key, &nonce, &aad, &sealed).unwrap();
-        assert_eq!(opened.as_slice(), pt);
-
-        // Tampering fails authentication.
-        let mut tampered = sealed.clone();
-        tampered[10] ^= 1;
-        assert!(chacha20_poly1305_open(&key, &nonce, &aad, &tampered).is_err());
-    }
-
-    #[test]
-    fn osluks1_format_open_reseal_and_wrong_key_reject() {
-        let container = luks_format(
-            b"hunter2",
-            b"secret-payload-contents",
-            "vol-crypt-1",
-            Some("vault".into()),
-            100,
-            [1u8; 16],
-            [2u8; 32],
-            [3u8; 12],
-            [4u8; 12],
-        )
-        .unwrap();
-        assert!(is_osluks_container(&container));
-        let (hdr, mk, pt) = luks_open(&container, b"hunter2").unwrap();
-        assert_eq!(hdr.uuid, "vol-crypt-1");
-        assert_eq!(hdr.label.as_deref(), Some("vault"));
-        assert_eq!(pt, b"secret-payload-contents");
-        assert!(luks_open(&container, b"wrong-pass").is_err());
-
-        let updated = luks_reseal_payload(&hdr, &mk, b"updated-secret", [5u8; 12]).unwrap();
-        let (_, _, pt2) = luks_open(&updated, b"hunter2").unwrap();
-        assert_eq!(pt2, b"updated-secret");
     }
 
     #[test]
@@ -2301,9 +1767,20 @@ sr:acme:prod:team     /mnt/team     cloudfs rw,nofail,_netdev              0 0
 
         // Crypttab: valid_mapper_name rejections, format_crypttab round-trip, options edge cases.
         assert!(valid_mapper_name("vault_01-a.b"));
-        assert!(valid_mapper_name(&"m".repeat(64)));
-        assert!(!valid_mapper_name(&"m".repeat(65)));
-        for bad in ["", ".hidden", "..", "a/b", "a\\b", "a\0b", "a b", "bad@name"] {
+        assert!(valid_mapper_name(&"m".repeat(127)));
+        assert!(!valid_mapper_name(&"m".repeat(128)));
+        for bad in [
+            "",
+            ".",
+            "..",
+            "control",
+            ".hidden",
+            "a/b",
+            "a\\b",
+            "a\0b",
+            "a b",
+            "bad@name",
+        ] {
             assert!(!valid_mapper_name(bad), "expected invalid mapper {bad:?}");
         }
 
@@ -2343,14 +1820,19 @@ data /var/lib/data.luks /etc/cryptsetup-keys.d/data.key luks2,allow-discards,tri
             "vault".into(),
             CryptMappingStatus {
                 name: "vault".into(),
-                mapper_path: "/dev/mapper/vault".into(),
-                backing_device: "/var/lib/vault.luks".into(),
-                cipher: OSLUKS_CIPHER_NAME.into(),
-                kdf: OSLUKS_KDF_NAME.into(),
-                key_bits: 256,
+                type_name: "LUKS2".into(),
+                device_path: "/dev/mapper/vault".into(),
+                backing_path: "/var/lib/vault.luks".into(),
+                cipher: "aes-xts-plain64".into(),
+                key_bits: 512,
+                kdf: "argon2id".into(),
+                sector_size: 512,
+                data_offset: 1_048_576,
+                data_size: 1_048_576,
                 read_only: false,
-                label: None,
                 uuid: "u-1".into(),
+                label: String::new(),
+                dm_minor: 0,
             },
         );
         assert_eq!(
@@ -2359,119 +1841,6 @@ data /var/lib/data.luks /etc/cryptsetup-keys.d/data.key luks2,allow-discards,tri
         );
         assert_eq!(resolve_mapper_device("/dev/mapper/missing", &active), None);
         assert_eq!(resolve_mapper_device("/var/lib/vault.luks", &active), None);
-    }
-
-    #[test]
-    fn pbkdf2_multi_iteration_long_key_and_aead_and_osluks1_header_validation() {
-        let to_hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
-
-        // PBKDF2-HMAC-SHA256 known vectors for c=2, c=4096, and c=0 clamp to c=1.
-        assert_eq!(
-            to_hex(&pbkdf2_hmac_sha256(b"password", b"salt", 0)),
-            "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
-        );
-        assert_eq!(
-            to_hex(&pbkdf2_hmac_sha256(b"password", b"salt", 2)),
-            "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
-        );
-        assert_eq!(
-            to_hex(&pbkdf2_hmac_sha256(b"password", b"salt", 4096)),
-            "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
-        );
-
-        // RFC 4231 Test Case 6 (>64B key hashed with SHA-256 first) & PBKDF2 long-password equivalence.
-        let long_key = [0xaau8; 131];
-        assert_eq!(
-            to_hex(&hmac_sha256(
-                &long_key,
-                b"Test Using Larger Than Block-Size Key - Hash Key First"
-            )),
-            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
-        );
-        let hashed_long_key = os_sha256::sha256_bytes(&long_key);
-        assert_eq!(
-            pbkdf2_hmac_sha256(&long_key, b"salt", 5),
-            pbkdf2_hmac_sha256(&hashed_long_key, b"salt", 5)
-        );
-
-        // ChaCha20-Poly1305: empty plaintext, AAD tamper, tag tamper, truncated <16B.
-        let key = [0x42u8; 32];
-        let nonce = [0x11u8; 12];
-        let sealed_empty = chacha20_poly1305_seal(&key, &nonce, b"aad-v1", b"");
-        assert_eq!(sealed_empty.len(), 16);
-        assert_eq!(
-            chacha20_poly1305_open(&key, &nonce, b"aad-v1", &sealed_empty).unwrap(),
-            b""
-        );
-        assert!(chacha20_poly1305_open(&key, &nonce, b"aad-v2", &sealed_empty).is_err());
-        let mut flipped_tag = sealed_empty.clone();
-        flipped_tag[15] ^= 0x80;
-        assert!(chacha20_poly1305_open(&key, &nonce, b"aad-v1", &flipped_tag).is_err());
-        assert!(chacha20_poly1305_open(&key, &nonce, b"aad-v1", &[]).is_err());
-        assert!(chacha20_poly1305_open(&key, &nonce, b"aad-v1", &[0u8; 15]).is_err());
-
-        // OSLUKS1 malformed / tampered header & payload checks.
-        let valid = luks_format(
-            b"pass",
-            b"",
-            "uuid-1",
-            None,
-            0, // clamped to 1
-            [1u8; 16],
-            [2u8; 32],
-            [3u8; 12],
-            [4u8; 12],
-        )
-        .unwrap();
-        let (hdr, _, pt) = luks_open(&valid, b"pass").unwrap();
-        assert_eq!(hdr.iterations, 1);
-        assert!(pt.is_empty());
-
-        // Truncated <4096 and bad magic.
-        assert!(!is_osluks_container(&valid[..OSLUKS_HEADER_LEN - 1]));
-        assert!(luks_inspect_header(&valid[..OSLUKS_HEADER_LEN - 1]).is_err());
-        let mut bad_magic = valid.clone();
-        bad_magic[0] = b'X';
-        assert!(!is_osluks_container(&bad_magic));
-        assert!(luks_inspect_header(&bad_magic).is_err());
-
-        // json_len == 0 and json_len overflow.
-        let mut zero_len = valid.clone();
-        zero_len[8..12].copy_from_slice(&0u32.to_le_bytes());
-        assert!(luks_inspect_header(&zero_len).is_err());
-        let mut big_len = valid.clone();
-        big_len[8..12].copy_from_slice(&(OSLUKS_HEADER_LEN as u32).to_le_bytes());
-        assert!(luks_inspect_header(&big_len).is_err());
-
-        // version != 1 rejected.
-        let mut bad_ver_hdr = hdr.clone();
-        bad_ver_hdr.version = 2;
-        let bad_ver = encode_osluks_container(&bad_ver_hdr, &valid[OSLUKS_HEADER_LEN..]).unwrap();
-        assert!(luks_inspect_header(&bad_ver).is_err());
-
-        // Bad base64 and bad decoded byte length rejected by luks_open.
-        let mut bad_b64_hdr = hdr.clone();
-        bad_b64_hdr.salt_b64 = "!!!not-base64!!!".into();
-        let bad_b64 = encode_osluks_container(&bad_b64_hdr, &valid[OSLUKS_HEADER_LEN..]).unwrap();
-        assert!(luks_open(&bad_b64, b"pass").is_err());
-
-        let mut short_salt_hdr = hdr.clone();
-        short_salt_hdr.salt_b64 = STANDARD.encode([1u8; 8]);
-        let short_salt =
-            encode_osluks_container(&short_salt_hdr, &valid[OSLUKS_HEADER_LEN..]).unwrap();
-        assert!(luks_open(&short_salt, b"pass").is_err());
-
-        // Header UUID tamper breaks AAD authentication on wrapped master key & payload.
-        let mut tampered_uuid_hdr = hdr;
-        tampered_uuid_hdr.uuid = "uuid-tampered".into();
-        let tampered_uuid =
-            encode_osluks_container(&tampered_uuid_hdr, &valid[OSLUKS_HEADER_LEN..]).unwrap();
-        assert!(luks_open(&tampered_uuid, b"pass").is_err());
-
-        // Payload ciphertext tamper rejected by luks_open.
-        let mut tampered_payload = valid.clone();
-        *tampered_payload.last_mut().unwrap() ^= 0x01;
-        assert!(luks_open(&tampered_payload, b"pass").is_err());
     }
 
     #[test]

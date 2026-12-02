@@ -4,7 +4,9 @@
 //! with `HeadlessHostAdapter`, and `MountHostServer`).
 
 use crate::accounts::{VfsAccountFs, random_salt, read_vfs_file_as_root};
-use crate::dev_backend::{NativeDevBackend, build_native_dev_backend_with_vblk, try_new_uuid_v4};
+use crate::dev_backend::{
+    NativeDevBackend, build_native_dev_backend_with_vblk_and_dm, try_new_uuid_v4,
+};
 use crate::errno::wasi_filetype_from_mode;
 use crate::export_host::{NativeExportBridge, NativeExportGrant};
 use crate::kernel_rpc::{
@@ -20,8 +22,8 @@ use crate::release::{
 };
 use crate::signals::SignalControl;
 use abi::contract::{
-    Durability, InstanceIdentity, WriterModel, cowfs_ioctl, fs_magic, loop_ioctl, mount_flags,
-    unshare_flags,
+    Durability, InstanceIdentity, WriterModel, cowfs_ioctl, dm_ioctl, fs_magic, loop_ioctl,
+    mount_flags, unshare_flags,
 };
 use abi::overlay::{TUN_RDEV, tun_ioctl};
 use abi::socket::{MSG_DONTWAIT, PeerCred, SOCK_STREAM};
@@ -47,6 +49,7 @@ use tokio::sync::mpsc;
 use vfs::cgroupfs::{CgroupBridge, CgroupDirInfo, CgroupFs};
 use vfs::debugfs::new_debugfs;
 use vfs::devfs::{DefaultDeviceBackend, DevPtsFs, DevTmpFs};
+use vfs::dmcrypt::{DmCryptRegistry, DmNodeManager, is_dm_control_rdev};
 use vfs::gui_headless::HeadlessHostAdapter;
 use vfs::guidev::{GuiDevice, GuiDeviceRegistry};
 use vfs::imagefs::ImageFs;
@@ -687,6 +690,7 @@ impl KernelActor {
         // Shared registries used by system mounters & ioctls.
         let vblk = Rc::new(VblkRegistry::new());
         let loop_reg = LoopRegistry::new();
+        let dm_reg = Arc::new(DmCryptRegistry::new());
         let gui_caller = Rc::new(Cell::new(None));
         let headless_gui = Rc::new(HeadlessHostAdapter::default());
         let gui_reg = GuiDeviceRegistry::new(
@@ -706,11 +710,12 @@ impl KernelActor {
         let root_cowfs: RootCowFsCell = Rc::new(RefCell::new(None));
         let root_volume_uuid: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
 
-        let dev_backend = build_native_dev_backend_with_vblk(
+        let dev_backend = build_native_dev_backend_with_vblk_and_dm(
             loop_reg.clone(),
             gui_reg,
             Rc::clone(&vblk),
             Rc::clone(&tun_reg),
+            Arc::clone(&dm_reg),
         );
         let dev_fs = Rc::new(DevTmpFs::new(
             FsId("devtmpfs".to_string()),
@@ -724,8 +729,9 @@ impl KernelActor {
         let gui_reg = Rc::clone(&dev_fs.backend().inner().registry);
         let tun_reg = Rc::clone(&dev_fs.backend().registry);
 
-        // Seed `/dev/loop-control` (loop0..7 created on demand), `/dev/display`, `/dev/input`, and
-        // placeholder `/dev/vd0` (attached to the native head/pack store so `cowfsck` works before root mount!).
+        // Seed `/dev/loop-control` (loop0..7 created on demand), `/dev/mapper/control`,
+        // `/dev/display`, `/dev/input`, and placeholder `/dev/vd0` (attached to the native
+        // head/pack store so `cowfsck` works before root mount!).
         {
             let mut root_cred = Cred::root();
             root_cred.umask = 0;
@@ -734,6 +740,8 @@ impl KernelActor {
                 .mknod(&root_cred, &dev_root, "loop-control", 0o660, "loop:control")
                 .await;
             loop_reg.attach_devfs(Rc::clone(&dev_fs) as Rc<dyn vfs::loopdev::LoopNodeManager>);
+            let _ = dev_fs.register_dm_devices();
+            dm_reg.attach_devfs(Rc::clone(&dev_fs) as Rc<dyn DmNodeManager>);
             let _ = dev_fs
                 .mknod(&root_cred, &dev_root, "display", 0o600, "gui:display")
                 .await;
@@ -1268,11 +1276,12 @@ impl KernelActor {
         .await
         .map_err(|e| format!("mount /proc: {e:?}"))?;
 
-        // 3b. `/sys` (`SysFs` backed by live `vblk`/`loop`/`tun`) and `/sys/fs/cgroup` (`CgroupFs`).
+        // 3b. `/sys` (`SysFs` backed by live `vblk`/`loop`/`dm`/`tun`) and `/sys/fs/cgroup` (`CgroupFs`).
         {
             let sys_provider = RegistrySysFsProvider::new()
                 .with_vblk(Rc::clone(&vblk))
                 .with_loop(loop_reg.clone())
+                .with_dm(Arc::clone(&dm_reg))
                 .with_tun(Rc::clone(&tun_reg));
             let cg_bridge: Rc<dyn CgroupBridge> = Rc::new(NativeCgroupBridge {
                 proc_table: Rc::clone(&proc_table),
@@ -5173,6 +5182,54 @@ impl KernelActor {
                     {
                         self.overlay.update_mtu(tun_id, new_mtu);
                     }
+                    let val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                    ret_ok(val)
+                }
+                Err(e) => ret_err(e),
+            };
+        }
+
+        // Check `DM_*` (`/dev/mapper/control`).
+        if matches!(
+            request,
+            dm_ioctl::DM_DEV_CREATE
+                | dm_ioctl::DM_DEV_REMOVE
+                | dm_ioctl::DM_DEV_STATUS
+                | dm_ioctl::DM_LIST_DEVICES
+        ) || stat.rdev.as_deref().is_some_and(is_dm_control_rdev)
+        {
+            let mut effective_arg = arg.clone();
+            if request == dm_ioctl::DM_DEV_CREATE
+                && let Some(obj) = effective_arg.as_object_mut()
+                && let Some(bf) = obj.get("backing_fd").cloned()
+            {
+                let backing_ref = match serde_json::from_value::<FdRef>(bf) {
+                    Ok(r) => r,
+                    Err(_) => return ret_err(Errno::EINVAL),
+                };
+                let backing_kfd = match Self::resolve_fdref(backing_ref, guest_fds, opened_kfds) {
+                    Ok(fd) => fd,
+                    Err(e) => return ret_err(e),
+                };
+                obj.insert("backing_fd".to_string(), json!(backing_kfd));
+            }
+            let mut payload = if effective_arg.is_null() {
+                Vec::new()
+            } else {
+                serde_json::to_vec(&effective_arg).unwrap_or_default()
+            };
+            if let Some(obj) = effective_arg.as_object_mut()
+                && let Some(Value::String(s)) = obj.get_mut("volume_key_b64")
+            {
+                zeroize::Zeroize::zeroize(s);
+            }
+            let dm_reg = Arc::clone(self.dev_fs.backend().dm_reg());
+            let res = dm_reg
+                .ioctl_fd(&self.vfs, pid, kfd, request, &payload)
+                .await;
+            zeroize::Zeroize::zeroize(&mut payload);
+            return match res {
+                Ok(bytes) => {
                     let val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
                     ret_ok(val)
                 }

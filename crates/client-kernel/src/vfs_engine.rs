@@ -15,7 +15,7 @@ use crate::mounts::{Grant, errno_code};
 
 use crate::{INIT, Kernel};
 use abi::accelerator::{self, Operation, PathAt, Submit};
-use abi::contract::{cowfs_ioctl, loop_ioctl, mount_flags, umount_flags, unshare_flags};
+use abi::contract::{cowfs_ioctl, dm_ioctl, loop_ioctl, mount_flags, umount_flags, unshare_flags};
 use abi::{
     Batch, Bytes, Call, Dirent, Errno, FICLONE, FdRef, LocalExecutable, OS_FD_CWD, OS_FD_ROOT,
     Return, Time,
@@ -27,9 +27,11 @@ use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 use vfs::cgroupfs::{CgroupBridge, CgroupDirInfo, CgroupFs};
 use vfs::debugfs::new_debugfs;
 use vfs::devfs::{DevPtsFs, DevTmpFs, DeviceBackend};
+use vfs::dmcrypt::{DmCryptDeviceBackend, DmCryptRegistry};
 use vfs::guidev::{GuiDeviceBackend, GuiDeviceRegistry};
 use vfs::imagefs::{
     BlobStore, BuildAssetSizes, ImageEntry, ImageFs, ImageNodeKind, MemoryBlobStore,
@@ -2115,6 +2117,7 @@ pub(crate) struct VfsRuntime {
     pub(crate) dev_pts: Rc<DevPtsFs<JsDeviceBackend>>,
     pub(crate) vblk: Rc<VblkRegistry>,
     pub(crate) loop_reg: Rc<LoopRegistry>,
+    pub(crate) dm_reg: Arc<DmCryptRegistry>,
     pub(crate) cowfs_ctx: Rc<RefCell<CowfsMountContext>>,
     pub(crate) stage1_fs_weak: std::rc::Weak<MemFs>,
     pub(crate) stage1_reclaimed_entries: usize,
@@ -2217,7 +2220,11 @@ fn default_asset_sizes() -> BuildAssetSizes {
 }
 
 type SeatDevFs = DevTmpFs<
-    TunDeviceBackend<GuiDeviceBackend<LoopDeviceBackend<VblkDeviceBackend<JsDeviceBackend>>>>,
+    TunDeviceBackend<
+        GuiDeviceBackend<
+            DmCryptDeviceBackend<LoopDeviceBackend<VblkDeviceBackend<JsDeviceBackend>>>,
+        >,
+    >,
 >;
 
 type ConstructedVfs = (
@@ -2226,6 +2233,7 @@ type ConstructedVfs = (
     Rc<DevPtsFs<JsDeviceBackend>>,
     Rc<VblkRegistry>,
     Rc<LoopRegistry>,
+    Arc<DmCryptRegistry>,
     Rc<RefCell<CowfsMountContext>>,
     std::rc::Weak<MemFs>,
     FsId,
@@ -2599,6 +2607,7 @@ async fn construct_vfs(
     let factory = Rc::new(vfs::DefaultFilesystemFactory::new(Rc::new(js_now_timespec)));
     let vblk = Rc::new(VblkRegistry::new());
     let loop_reg = Rc::new(LoopRegistry::new());
+    let dm_reg = Arc::new(DmCryptRegistry::new());
     let cowfs_ctx = Rc::new(RefCell::new(CowfsMountContext::default()));
     // Stage 1 local `tmpfs` `/` seeded with FHS mountpoints, merged-`/usr` symlinks, and
     // local `/etc/{passwd,group,shadow,sudoers}` (ZERO RootCloudDriver, ZERO network RPCs!).
@@ -2800,9 +2809,12 @@ async fn construct_vfs(
         Box::new(js_now_timespec),
         TunDeviceBackend::new(
             GuiDeviceBackend::new(
-                LoopDeviceBackend::new(
-                    (*loop_reg).clone(),
-                    VblkDeviceBackend::new(JsDeviceBackend::default()),
+                DmCryptDeviceBackend::new(
+                    Arc::clone(&dm_reg),
+                    LoopDeviceBackend::new(
+                        (*loop_reg).clone(),
+                        VblkDeviceBackend::new(JsDeviceBackend::default()),
+                    ),
                 ),
                 GuiDeviceRegistry::new(
                     Rc::new(crate::gui_bridge::BrowserGuiSink::new(gui_pinned_fds)),
@@ -2815,14 +2827,17 @@ async fn construct_vfs(
     dev_fs.register_gui_devices()?;
     dev_fs.register_loop_devices()?;
     loop_reg.attach_devfs(Rc::clone(&dev_fs) as Rc<dyn vfs::loopdev::LoopNodeManager>);
+    dev_fs.register_dm_devices()?;
+    dm_reg.attach_devfs(Rc::clone(&dev_fs) as Rc<dyn vfs::dmcrypt::DmNodeManager>);
     dev_fs.register_tun_device()?;
 
-    // 2b. `/sys` (`SysFs` backed by live `vblk`/`loop`/`tun` registries) and `/sys/fs/cgroup`
+    // 2b. `/sys` (`SysFs` backed by live `vblk`/`loop`/`dm`/`tun` registries) and `/sys/fs/cgroup`
     // (`CgroupFs` backed by live `LocalProcessTable` cgroup v2 hierarchy).
     {
         let sys_provider = RegistrySysFsProvider::new()
             .with_vblk(Rc::clone(&vblk))
             .with_loop((*loop_reg).clone())
+            .with_dm(Arc::clone(&dm_reg))
             .with_tun(Rc::clone(&tun_reg));
         let cg_bridge: Rc<dyn CgroupBridge> = Rc::new(BrowserCgroupBridge::new(Rc::clone(&state)));
 
@@ -3207,6 +3222,7 @@ async fn construct_vfs(
         dev_pts,
         vblk,
         loop_reg,
+        dm_reg,
         cowfs_ctx,
         stage1_fs_weak,
         usr_fs_id,
@@ -3267,6 +3283,7 @@ impl VfsRuntime {
             dev_pts,
             vblk,
             loop_reg,
+            dm_reg,
             cowfs_ctx,
             stage1_fs_weak,
             usr_fs_id,
@@ -3299,6 +3316,7 @@ impl VfsRuntime {
             dev_pts,
             vblk,
             loop_reg,
+            dm_reg,
             cowfs_ctx,
             stage1_fs_weak,
             stage1_reclaimed_entries: 0,
@@ -4228,6 +4246,7 @@ impl Kernel {
             dev_pts,
             vblk,
             loop_reg,
+            dm_reg,
             cowfs_ctx,
             stage1_fs_weak,
             usr_fs_id,
@@ -4250,6 +4269,7 @@ impl Kernel {
             rt.dev_pts = dev_pts;
             rt.vblk = vblk;
             rt.loop_reg = loop_reg;
+            rt.dm_reg = dm_reg;
             rt.cowfs_ctx = cowfs_ctx;
             rt.stage1_fs_weak = stage1_fs_weak;
             rt.stage1_reclaimed_entries = 0;
@@ -11774,6 +11794,47 @@ impl Kernel {
                 )
                 .await?;
             return Ok(Value::Null);
+        }
+
+        // 1a-dm. Local `/dev/mapper/control` dm-crypt ioctls (`DM_*`).
+        if matches!(
+            request,
+            dm_ioctl::DM_DEV_CREATE
+                | dm_ioctl::DM_DEV_REMOVE
+                | dm_ioctl::DM_DEV_STATUS
+                | dm_ioctl::DM_LIST_DEVICES
+        ) {
+            let dm_reg = Arc::clone(&self.vfs_rt.borrow().dm_reg);
+            let mut arg = arg;
+            if request == dm_ioctl::DM_DEV_CREATE
+                && let Some(obj) = arg.as_object_mut()
+                && let Some(bf) = obj.get("backing_fd").cloned()
+            {
+                let backing_ref: FdRef =
+                    serde_json::from_value(bf).map_err(|_| abi::Error::from(Errno::EINVAL))?;
+                obj.insert(
+                    "backing_fd".to_string(),
+                    json!(parse_fd_ref(backing_ref, fd_refs)?),
+                );
+            }
+            let mut payload = if arg.is_null() {
+                Vec::new()
+            } else {
+                serde_json::to_vec(&arg).map_err(|_| abi::Error::from(Errno::EINVAL))?
+            };
+            if let Some(obj) = arg.as_object_mut()
+                && let Some(Value::String(s)) = obj.get_mut("volume_key_b64")
+            {
+                zeroize::Zeroize::zeroize(s);
+            }
+            let reply_res = dm_reg
+                .ioctl_fd(vfs, pid, raw_fd, request, &payload)
+                .await;
+            zeroize::Zeroize::zeroize(&mut payload);
+            let reply_bytes = reply_res?;
+            let val: Value =
+                serde_json::from_slice(&reply_bytes).map_err(|_| abi::Error::from(Errno::EIO))?;
+            return Ok(val);
         }
 
         // 1a. Local `/dev/loop-control` and `/dev/loop0..7` ioctls (`LOOP_*`).

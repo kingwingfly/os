@@ -19,7 +19,7 @@ All filesystems implement the portable Rust `vfs::Filesystem` trait (`crates/vfs
 ## 3. Virtual Block & Loop Devices
 - **`/dev/vdN`**: Attached `os-cowfs` volumes (`/dev/vd0` rootfs, `/dev/vd1` scratch) and raw LBA block devices (`pread`/`pwrite`/`fsync`/`trim`).
 - **`/dev/loop-control` & `/dev/loopN`**: Dynamic loop device allocation (`LOOP_CTL_GET_FREE`, `LOOP_CTL_ADD`, `LOOP_CTL_REMOVE`) backed by regular files.
-- **`/dev/mapper/*`**: Volatile RAM `DevTmpFs` nodes holding decrypted `OSLUKS1` mappings unlocked by Stage 1 `/etc/crypttab` or `cryptsetup open` (plaintext never persists to `cowfs`).
+- **`/dev/mapper/control` & `/dev/mapper/<name>` (Linux LUKS2 + kernel `dm-crypt`)**: Pure-Rust standard Linux LUKS2 (`crates/luks2`, `os-luks2`, `aes-xts-plain64`, Argon2id/PBKDF2) wired into kernel `DmCryptRegistry` (`crates/vfs/src/drivers/dmcrypt.rs`). Volume keys live exclusively in kernel memory (zeroized on close/drop; zero plaintext copies and zero secret files in `/run`), sector-level XTS encryption/decryption runs on-the-fly directly against the pinned backing `FileRef`, and non-secret metadata is exposed under `/sys/block/dm-N` (`size`, `ro`, `dm/name`, `dm/uuid`). Unlocked via Stage 1 `/etc/crypttab` or userspace `cryptsetup` (`dm_ioctl::{DM_DEV_CREATE, DM_DEV_REMOVE, DM_DEV_STATUS, DM_LIST_DEVICES}`).
 
 ## 4. Browser-Backed Local Mounts (`HostFs`)
 - **Crates / Files**: `crates/vfs/src/fs/hostfs.rs`, `crates/client-kernel/src/{hostfs,mounts}.rs`, `web/kernel/fs-store.js`.

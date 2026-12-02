@@ -384,15 +384,15 @@
       const active = Array.isArray(boot.crypt_active) ? boot.crypt_active : [];
       const configured = Array.isArray(boot.crypttab) ? boot.crypttab : [];
       if (!active.length && !configured.length) {
-        cryptList.append(el('div', 'iam-empty', 'No encrypted volumes configured in /etc/crypttab. Use sudo cryptsetup luksFormat to create an OSLUKS1 volume.'));
+        cryptList.append(el('div', 'iam-empty', 'No encrypted volumes configured in /etc/crypttab. Use sudo cryptsetup luksFormat to create a LUKS2 volume.'));
       } else {
         for (const m of active) {
           const row = el('div', 'iam-row');
           const main = el('div', 'iam-row-main');
           const title = el('div', 'iam-row-title');
-          title.append(el('strong', null, m.mapper_path), el('span', 'badge badge-online', 'Unlocked'), el('code', null, m.cipher));
+          title.append(el('strong', null, m.device_path), el('span', 'badge badge-online', 'Unlocked'), el('code', null, m.cipher));
           main.append(title);
-          main.append(el('span', 'iam-row-sub', `backing=${m.backing_device} · uuid=${m.uuid}`));
+          main.append(el('span', 'iam-row-sub', `backing=${m.backing_path} · uuid=${m.uuid}`));
           row.append(main);
           cryptList.append(row);
         }

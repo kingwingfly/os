@@ -1203,7 +1203,7 @@ impl Kernel {
                     ));
                 }
                 let vol_id = req.volume_id.clone().unwrap_or_else(|| {
-                    format!("sr-{}-{}-{}", req.org_slug, req.namespace_slug, req.slug)
+                    format!("sr_{}_{}_{}", req.org_slug, req.namespace_slug, req.slug)
                 });
                 let tenant = req
                     .tenant
@@ -1442,8 +1442,11 @@ impl Kernel {
     /// Inspect live Linux `/boot` BLS loader/entries, `/proc/cmdline`, `/etc/fstab`, and
     /// `/etc/crypttab` state for Stage 0 boot menu and Settings. ZERO network RPCs.
     pub async fn boot_menu_inspect(&self) -> String {
-        let vfs = self.vfs_rt.borrow().vfs.clone();
-        let snap = crate::linux_boot::inspect_boot_menu(&vfs).await;
+        let (vfs, dm_reg) = {
+            let rt = self.vfs_rt.borrow();
+            (rt.vfs.clone(), rt.dm_reg.clone())
+        };
+        let snap = crate::linux_boot::inspect_boot_menu(&vfs, &dm_reg).await;
         serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string())
     }
 
@@ -2145,7 +2148,7 @@ impl Kernel {
                 let vol_id = opts
                     .as_ref()
                     .and_then(|o| o.cloud_volume_id.clone())
-                    .unwrap_or_else(|| format!("sr-{org_slug}-{namespace_slug}-{slug}"));
+                    .unwrap_or_else(|| format!("sr_{org_slug}_{namespace_slug}_{slug}"));
                 let tenant = opts
                     .as_ref()
                     .and_then(|o| o.cloud_tenant.clone())
@@ -3554,11 +3557,13 @@ impl Kernel {
                         ));
                     }
                 }
+                let dm_reg = self.vfs_rt.borrow().dm_reg.clone();
                 let published = self
                     .with_page_scope(
                         false,
                         crate::linux_boot::publish_active_boot_entry(
                             &vfs,
+                            &dm_reg,
                             "/sysroot",
                             chosen_bls_entry,
                             &effective_cmdline,
@@ -5302,8 +5307,10 @@ impl Kernel {
         // Prepare Linux `/boot` (BLS), `/etc/fstab`, `/etc/crypttab`, `/proc/cmdline`,
         // `/run/os/boot-entry.json`, and auto-unlock keyfile-backed `/etc/crypttab` volumes
         // BEFORE launching `/init` -> `switch_root` -> `/usr/bin/init`.
+        let dm_reg = self.vfs_rt.borrow().dm_reg.clone();
         if let Err(e) = crate::linux_boot::prepare_linux_boot_at_prefix(
             &vfs,
+            &dm_reg,
             "/sysroot",
             Some(info.volume_uuid.as_str()),
             profile.generation.as_deref(),

@@ -46,9 +46,11 @@ use serde_json::json;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 use vfs::cgroupfs::{CgroupBridge, CgroupDirInfo, CgroupFs};
 use vfs::debugfs::new_debugfs;
 use vfs::devfs::{DevPtsFs, DevTmpFs};
+use vfs::dmcrypt::{DmCryptDeviceBackend, DmCryptRegistry, DmNodeManager};
 use vfs::imagefs::{BlobStore, ImageFs};
 use vfs::memfs::MemFs;
 use vfs::mqueue::MqueueFs;
@@ -329,9 +331,10 @@ pub struct TwoStageBoot<
     stage: BootStage,
     vfs: Vfs,
     proc_table: Rc<RefCell<LocalProcessTable>>,
-    dev_fs: Rc<DevTmpFs<VblkDeviceBackend<JsDeviceBackend>>>,
+    dev_fs: Rc<DevTmpFs<DmCryptDeviceBackend<VblkDeviceBackend<JsDeviceBackend>>>>,
     _dev_pts: Rc<DevPtsFs<JsDeviceBackend>>,
     vblk: Rc<VblkRegistry>,
+    dm_reg: Arc<DmCryptRegistry>,
     head_store: Rc<H>,
     pack_store: Rc<P>,
     blobs: B,
@@ -1151,12 +1154,15 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
         )
         .await?;
 
-        // 4. Local `/dev` (`DevTmpFs` + `VblkDeviceBackend`, ZERO remote devices) and `/dev/pts`.
+        // 4. Local `/dev` (`DevTmpFs` + `DmCryptDeviceBackend` + `VblkDeviceBackend`, ZERO remote devices) and `/dev/pts`.
         let vblk = Rc::new(VblkRegistry::new());
-        // 3b. `/sys` (`SysFs` backed by live `vblk`) and `/sys/fs/cgroup` (`CgroupFs` backed by
+        let dm_reg = Arc::new(DmCryptRegistry::new());
+        // 3b. `/sys` (`SysFs` backed by live `vblk` + `dm_reg`) and `/sys/fs/cgroup` (`CgroupFs` backed by
         // `LocalProcessTable`).
         {
-            let sys_provider = RegistrySysFsProvider::new().with_vblk(Rc::clone(&vblk));
+            let sys_provider = RegistrySysFsProvider::new()
+                .with_vblk(Rc::clone(&vblk))
+                .with_dm(Arc::clone(&dm_reg));
             let cg_bridge: Rc<dyn CgroupBridge> = Rc::new(Stage1CgroupBridge {
                 proc_table: Rc::clone(&proc_table),
                 clock: Rc::clone(&clock),
@@ -1301,13 +1307,16 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             )
             .await?;
         }
-        let dev_backend = VblkDeviceBackend::new(JsDeviceBackend);
+        let dev_backend =
+            DmCryptDeviceBackend::new(Arc::clone(&dm_reg), VblkDeviceBackend::new(JsDeviceBackend));
         let dev_fs = Rc::new(DevTmpFs::new(
             FsId("devtmpfs".to_string()),
             1,
             timespec_pair(&clock),
             dev_backend,
         ));
+        dev_fs.register_dm_devices()?;
+        dm_reg.attach_devfs(Rc::clone(&dev_fs) as Rc<dyn DmNodeManager>);
         let dev_backing = Rc::new(MountBacking::new(
             Rc::clone(&dev_fs) as Rc<dyn Filesystem>,
             FsType::DevTmpFs,
@@ -1453,6 +1462,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             dev_fs,
             _dev_pts: dev_pts,
             vblk,
+            dm_reg,
             head_store,
             pack_store,
             blobs,
@@ -2021,6 +2031,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
         write_file_on_vfs(&self.vfs, MOUNTED_ROOT_INFO_PATH, &info_bytes, 0o444).await?;
         crate::linux_boot::prepare_linux_boot_at_prefix(
             &self.vfs,
+            &self.dm_reg,
             "/sysroot",
             None,
             self.boot_profile.generation.as_deref(),
@@ -2260,6 +2271,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
         write_file_on_vfs(&self.vfs, MOUNTED_ROOT_INFO_PATH, &info_bytes, 0o444).await?;
         crate::linux_boot::prepare_linux_boot_at_prefix(
             &self.vfs,
+            &self.dm_reg,
             "/sysroot",
             Some(volume_uuid),
             self.boot_profile.generation.as_deref(),
@@ -2392,6 +2404,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
         self.mount_stage2_usr_and_tmp(now).await?;
         crate::linux_boot::prepare_linux_boot_at_prefix(
             &self.vfs,
+            &self.dm_reg,
             "/sysroot",
             Some(info.volume_uuid.as_str()),
             self.boot_profile.generation.as_deref(),
@@ -3272,7 +3285,7 @@ impl OfflineBootRuntime {
     }
 
     pub async fn boot_menu_inspect(&self) -> Result<JsValue, JsValue> {
-        let snap = crate::linux_boot::inspect_boot_menu(self.inner.vfs()).await;
+        let snap = crate::linux_boot::inspect_boot_menu(self.inner.vfs(), &self.inner.dm_reg).await;
         crate::cowfs_bridge::to_js_json(&snap)
     }
 

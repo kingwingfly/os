@@ -43,7 +43,7 @@ pub mod net;
 
 // Backward-compatible top-level module aliases so callers may import either
 // `vfs::fs::sysfs` / `vfs::drivers::vblk` / `vfs::net::unix_sock` or legacy `vfs::*`.
-pub use drivers::{gui_headless, guidev, loopdev, tundev, vblk};
+pub use drivers::{dmcrypt, gui_headless, guidev, loopdev, tundev, vblk};
 pub use fs::{
     cgroupfs, cloud, cloud_http, debugfs, devfs, helperfs, hostfs, imagefs, memfs, mqueue, procfs,
     securityfs, sharefs_ipc, sysfs,
@@ -67,8 +67,8 @@ pub use fs::pipefs::{PIPE_BUF, PIPE_CAPACITY, PIPE_MAX_CAPACITY, PipeChannel, Pi
 pub use fs::securityfs::{SecurityFs, SecurityFsOps, new_securityfs};
 pub use fs::sockfs::{SocketFile, SocketTransport};
 pub use fs::sysfs::{
-    DefaultSysFsProvider, RegistrySysFsProvider, SysBlockDevice, SysFs, SysFsOps, SysFsProvider,
-    SysKernelInfo, SysNetDevice, loopback_net_device, new_sysfs,
+    DefaultSysFsProvider, RegistrySysFsProvider, SysBlockDevice, SysDmInfo, SysFs, SysFsOps,
+    SysFsProvider, SysKernelInfo, SysNetDevice, loopback_net_device, new_sysfs,
 };
 pub use fs::{KernMounts, format_proc_filesystems};
 pub use mount::{
