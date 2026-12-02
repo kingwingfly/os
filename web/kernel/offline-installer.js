@@ -40,7 +40,7 @@ const ALLOWED_IMAGE_FEATURES = new Set(['wasi-preview1', 'os-abi-1', 'wasix-fork
 const INITRAMFS_DIRS = new Set(['/dev', '/proc', '/run', '/sysroot', '/tmp']);
 const ROOT_TEMPLATE_DIRS = new Set([
   '/boot', '/dev', '/dev/pts', '/mnt', '/mnt/cloud', '/mnt/local', '/mnt/public', '/mnt/shared',
-  '/opt', '/opt/private', '/proc', '/run', '/srv', '/sys', '/tmp', '/usr',
+  '/mnt/sysroots', '/opt', '/opt/private', '/proc', '/run', '/srv', '/sys', '/tmp', '/usr',
 ]);
 const BASE_TOP_LINKS = new Set(['/bin', '/sbin', '/lib', '/lib64']);
 const BASE_MERGE_DIRS = new Set(['/opt', '/etc']);
@@ -620,7 +620,8 @@ function allowsImagePath(kind, path, isDir) {
       return (
         !below(path, '/etc/os-trust')
         && (
-          below(path, '/etc')
+          below(path, '/boot')
+          || below(path, '/etc')
           || below(path, '/var')
           || below(path, '/root')
           || below(path, '/home')

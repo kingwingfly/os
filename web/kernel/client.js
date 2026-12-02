@@ -744,7 +744,7 @@ async function launchLocalInit() {
   return runPromise;
 }
 
-function boot() {
+function boot(bootOverride = null) {
   starting ??= wasm_bindgen(asset('/client_kernel_bg.wasm') + CLIENT_KERNEL_WASM_V).then(async () => {
     self.wasm_bindgen = wasm_bindgen;
     kernel = new wasm_bindgen.Kernel('', kernelId);
@@ -803,8 +803,13 @@ function boot() {
           }
         }
 
-        bootOptsCached = Object.keys(bootOpts).length > 0 ? bootOpts : null;
-        const optsJson = bootOptsCached ? JSON.stringify(bootOptsCached) : undefined;
+        bootOptsCached = Object.keys(bootOpts).length > 0 ? { ...bootOpts } : null;
+        const firstBootOpts = {
+          ...(bootOptsCached ?? {}),
+          ...(bootOverride?.bootEntry ? { bootEntry: bootOverride.bootEntry } : {}),
+          ...(bootOverride?.cmdlineOverride ? { cmdlineOverride: bootOverride.cmdlineOverride } : {}),
+        };
+        const optsJson = Object.keys(firstBootOpts).length > 0 ? JSON.stringify(firstBootOpts) : undefined;
 
         const runBoot = async currentProfile => {
           const raw = await kernel.boot_cowfs_root(
@@ -3024,6 +3029,7 @@ async function dispatch(message, host, tab, internal = false) {
       return value;
     }
     case 'boot_status': return JSON.parse(kernel.boot_status());
+    case 'boot_menu_inspect': return JSON.parse(await kernel.boot_menu_inspect());
     case 'boot_cowfs_root': {
       const store = args.store ?? cowfsStore ?? createCowfsStore();
       const raw = await kernel.boot_cowfs_root(
@@ -3465,7 +3471,7 @@ async function handle(port, message) {
         throw Object.assign(new Error(refused.detail ?? refused.errno), refused);
       });
     };
-    try { await boot(); self.kernel = kernel; } catch (error) {
+    try { await boot(message.bootOverride ?? null); self.kernel = kernel; } catch (error) {
       if (message.type === 'mount_overlay') {
         port.postMessage({ v: VERSION, id: message.id, ok: null }); return;
       }

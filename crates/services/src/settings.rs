@@ -1,15 +1,104 @@
 //! Portable state machine, wire protocol types, and `~/.config/os/settings.json` persistence
 //! for `/usr/bin/settings` (GNOME/COSMIC-aligned Settings app over the unified GUI Portal IPC).
 use abi::auth_v2::RemoteScope;
+use abi::boot::{
+    ACTIVE_BOOT_ENTRY_PATH, ActiveBootEntry, BOOT_ENTRIES_DIR, BOOT_LOADER_CONF, BOOT_ONESHOT_PATH,
+    BlsEntry, CRYPTTAB_PATH, CRYPTTAB_STATUS_PATH, CryptMappingStatus, CrypttabEntry, FSTAB_PATH,
+    FstabEntry, LoaderTimeout, PROC_CMDLINE_PATH, parse_bls_entry, parse_crypttab, parse_fstab,
+    parse_loader_conf, sort_bls_entries, valid_bls_entry_id,
+};
 use os_gui_proto::{
     AccountPortalOutcome, CloudAccountSummary, DesktopPortalOutcome, LocalIdentitySummary,
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
 };
+
+/// Live Linux boot configuration read from `/boot`, `/proc/cmdline`, `/etc/fstab`, and `/etc/crypttab`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootSummary {
+    #[serde(default)]
+    pub cmdline: String,
+    #[serde(default)]
+    pub loader_default: Option<String>,
+    #[serde(default)]
+    pub loader_timeout: String,
+    #[serde(default)]
+    pub oneshot: Option<String>,
+    #[serde(default)]
+    pub active_entry: Option<ActiveBootEntry>,
+    #[serde(default)]
+    pub entries: Vec<BlsEntry>,
+    #[serde(default)]
+    pub fstab: Vec<FstabEntry>,
+    #[serde(default)]
+    pub crypttab: Vec<CrypttabEntry>,
+    #[serde(default)]
+    pub crypt_active: Vec<CryptMappingStatus>,
+}
+
+pub fn read_system_boot_summary() -> BootSummary {
+    let loader = fs::read_to_string(BOOT_LOADER_CONF)
+        .map(|s| parse_loader_conf(&s))
+        .unwrap_or_default();
+    let loader_timeout = match loader.timeout {
+        LoaderTimeout::Seconds(s) => s.to_string(),
+        LoaderTimeout::MenuForce => "menu-force".into(),
+        LoaderTimeout::MenuHidden => "menu-hidden".into(),
+    };
+    let oneshot = fs::read_to_string(BOOT_ONESHOT_PATH)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut entries = Vec::new();
+    if let Ok(rd) = fs::read_dir(BOOT_ENTRIES_DIR) {
+        for item in rd.flatten() {
+            let name = item.file_name().to_string_lossy().into_owned();
+            if !valid_bls_entry_id(&name) {
+                continue;
+            }
+            if let Ok(text) = fs::read_to_string(item.path())
+                && let Ok(entry) = parse_bls_entry(&name, &text)
+            {
+                entries.push(entry);
+            }
+        }
+    }
+    sort_bls_entries(&mut entries);
+    let active_entry = fs::read_to_string(ACTIVE_BOOT_ENTRY_PATH)
+        .ok()
+        .and_then(|s| serde_json::from_str::<ActiveBootEntry>(&s).ok());
+    let cmdline = fs::read_to_string(PROC_CMDLINE_PATH)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let fstab = fs::read_to_string(FSTAB_PATH)
+        .map(|s| parse_fstab(&s))
+        .unwrap_or_default();
+    let crypttab = fs::read_to_string(CRYPTTAB_PATH)
+        .map(|s| parse_crypttab(&s))
+        .unwrap_or_default();
+    let crypt_active = fs::read_to_string(CRYPTTAB_STATUS_PATH)
+        .ok()
+        .and_then(|s| serde_json::from_str::<BTreeMap<String, CryptMappingStatus>>(&s).ok())
+        .map(|m| m.into_values().collect())
+        .unwrap_or_default();
+    BootSummary {
+        cmdline,
+        loader_default: loader.default,
+        loader_timeout,
+        oneshot,
+        active_entry,
+        entries,
+        fstab,
+        crypttab,
+        crypt_active,
+    }
+}
 
 pub const SETTINGS_VERSION: u32 = 1;
 pub const SETTINGS_REL_PATH: &str = ".config/os/settings.json";
@@ -220,6 +309,15 @@ pub enum SettingsUiMsg {
         #[serde(default)]
         body: Option<serde_json::Value>,
     },
+    SetBootDefault {
+        entry_id: String,
+    },
+    SetBootOneshot {
+        entry_id: String,
+    },
+    SetBootTimeout {
+        timeout: String,
+    },
 }
 
 /// Control request accepted on `/run/user/<uid>/settings.sock`.
@@ -258,6 +356,8 @@ pub enum SettingsHostMsg {
         section: String,
         local: LocalIdentitySummary,
         cloud: CloudAccountSummary,
+        #[serde(default)]
+        boot: BootSummary,
         theme: String,
         dock_autohide: bool,
         fullscreen: bool,
@@ -283,6 +383,7 @@ pub struct SettingsCore {
     pub section: SettingsSection,
     pub local: LocalIdentitySummary,
     pub cloud: CloudAccountSummary,
+    pub boot: BootSummary,
     pub theme: String,
     pub dock_autohide: bool,
     pub fullscreen: bool,
@@ -317,6 +418,7 @@ impl SettingsCore {
                 root_fstype: "cowfs".into(),
             },
             cloud: CloudAccountSummary::default(),
+            boot: BootSummary::default(),
             theme: prefs.theme,
             dock_autohide: prefs.dock_autohide,
             fullscreen: false,
@@ -407,6 +509,7 @@ impl SettingsCore {
             section: self.section.as_str().into(),
             local: self.local.clone(),
             cloud: self.cloud.clone(),
+            boot: self.boot.clone(),
             theme: self.theme.clone(),
             dock_autohide: self.dock_autohide,
             fullscreen: self.fullscreen,

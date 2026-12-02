@@ -248,6 +248,7 @@ if (IS_WORKER) {
       bootArgs.rootTemplateJson,
       bootArgs.baseJson,
       bootArgs.extensionsJson ?? [],
+      bootArgs.bootOptsJson ?? undefined,
     ));
     if (stage1Status.stage !== 'stage1') {
       return { status: stage1Status, bootHealthy: false, pagerStats: pager.stats() };
@@ -360,6 +361,7 @@ if (IS_WORKER) {
             rootTemplateJson: args.rootTemplateJson,
             baseJson: args.baseJson,
             extensionsJson: args.extensionsJson ?? [],
+            bootOptsJson: args.bootOptsJson ?? null,
           };
           if (globalThis.crossOriginIsolated) {
             runtime = null;
@@ -410,6 +412,47 @@ if (IS_WORKER) {
         case 'status':
           result = kernel ? JSON.parse(kernel.standalone_status()) : runtime.status();
           break;
+        case 'boot_menu_inspect':
+          result = kernel ? JSON.parse(await kernel.boot_menu_inspect()) : await runtime.boot_menu_inspect();
+          break;
+        case 'reboot_with_boot_entry': {
+          const bootOpts = {};
+          if (typeof args.bootEntry === 'string' && args.bootEntry.trim()) bootOpts.bootEntry = args.bootEntry.trim();
+          if (typeof args.cmdlineOverride === 'string' && args.cmdlineOverride.trim()) bootOpts.cmdlineOverride = args.cmdlineOverride.trim();
+          const bootOptsJson = Object.keys(bootOpts).length > 0 ? JSON.stringify(bootOpts) : null;
+          if (globalThis.crossOriginIsolated) {
+            const nextArgs = { ...lastBootArgs, bootOptsJson };
+            result = await bootStandaloneOnKernel(lastBootArgs.bootProfile, nextArgs);
+          } else {
+            if (runtime && bootOpts.bootEntry) {
+              try {
+                await runtime.write_file(
+                  '/boot/loader/oneshot',
+                  new TextEncoder().encode(`${bootOpts.bootEntry}\n`),
+                  0o644,
+                  true,
+                );
+              } catch { /* best-effort */ }
+            }
+            if (runtime) {
+              try { await runtime.close_clean_with_prune(); } catch {}
+            }
+            runtime = await wasmBindgenCached.OfflineBootRuntime.boot(
+              store,
+              JSON.stringify(lastBootArgs.bootProfile),
+              lastBootArgs.initramfsJson,
+              lastBootArgs.rootTemplateJson,
+              lastBootArgs.baseJson,
+              lastBootArgs.extensionsJson ?? [],
+            );
+            result = {
+              status: runtime.status(),
+              bootHealthy: false,
+              pagerStats: pager.stats(),
+            };
+          }
+          break;
+        }
         case 'exec': {
           if (kernel && executorMod) {
             const st = JSON.parse(kernel.standalone_status());
@@ -674,9 +717,108 @@ async function runStandaloneOfflineBoot(params) {
   const rpc = createWorkerRpc();
   let currentStatus = null;
   let bootMeta = null;
+  let bootMenuData = null;
+  let bootMenuVisible = params.get('bootmenu') === '1';
+  let bootMenuSelectedIdx = 0;
+  let bootMenuEditing = false;
+  let bootMenuCmdlineDraft = '';
+  let bootMenuBusy = false;
   let closed = false;
 
   const transcriptLines = [];
+
+  function entryOptionsText(entry) {
+    if (!entry) return '';
+    if (Array.isArray(entry.options)) return entry.options.join(' ').trim();
+    return typeof entry.options === 'string' ? entry.options.trim() : '';
+  }
+
+  async function refreshBootMenu() {
+    try {
+      bootMenuData = await api.bootMenuInspect();
+      const entries = bootMenuData?.entries ?? [];
+      const activeId = bootMenuData?.active?.entry_id ?? bootMenuData?.loader?.default ?? null;
+      const idx = entries.findIndex(e => e.id === activeId);
+      bootMenuSelectedIdx = idx >= 0 ? idx : 0;
+      bootMenuCmdlineDraft = entryOptionsText(entries[bootMenuSelectedIdx]) || bootMenuData?.cmdline || '';
+      if (bootMenuData?.loader?.timeout === 'menu_force' || bootMenuData?.loader?.timeout === 'menu-force') {
+        bootMenuVisible = true;
+      }
+    } catch {
+      bootMenuData = null;
+    }
+  }
+
+  function formatLoaderConf(loader, defaultId) {
+    const lines = ['# /boot/loader/loader.conf — systemd-boot loader configuration'];
+    if (defaultId) lines.push(`default ${defaultId}`);
+    if (loader?.timeout != null) {
+      if (typeof loader.timeout === 'object' && loader.timeout !== null && 'seconds' in loader.timeout) {
+        lines.push(`timeout ${loader.timeout.seconds}`);
+      } else if (loader.timeout === 'menu_force' || loader.timeout === 'menu-force') {
+        lines.push('timeout menu-force');
+      } else if (loader.timeout === 'menu_hidden' || loader.timeout === 'menu-hidden') {
+        lines.push('timeout menu-hidden');
+      } else if (typeof loader.timeout === 'number' || typeof loader.timeout === 'string') {
+        lines.push(`timeout ${loader.timeout}`);
+      }
+    } else {
+      lines.push('timeout 0');
+    }
+    if (loader?.console_mode) lines.push(`console-mode ${loader.console_mode}`);
+    if (loader?.editor === false) lines.push('editor no');
+    return lines.join('\n') + '\n';
+  }
+
+  async function bootSelectedEntry(customCmdline = null) {
+    const entries = bootMenuData?.entries ?? [];
+    const entry = entries[bootMenuSelectedIdx];
+    if (!entry || bootMenuBusy) return;
+    bootMenuBusy = true;
+    const cmdlineOverride = customCmdline != null && customCmdline.trim() && customCmdline.trim() !== entryOptionsText(entry)
+      ? customCmdline.trim()
+      : null;
+    transcriptLines.push(
+      `[stage0] Rebooting into BLS entry ${entry.id} (${entry.title})${cmdlineOverride ? ` [cmdline override: ${cmdlineOverride}]` : ''}...`,
+    );
+    render();
+    try {
+      const rb = await api.rebootWithBootEntry(entry.id, cmdlineOverride);
+      currentStatus = rb.status;
+      await refreshBootMenu();
+      bootMenuVisible = false;
+      bootMenuEditing = false;
+      if (currentStatus?.stage === 'stage2') {
+        transcriptLines.push(
+          `[stage2] Booted BLS entry ${bootMenuData?.active?.entry_id ?? entry.id} · cmdline: ${bootMenuData?.cmdline ?? ''}`,
+        );
+      }
+    } catch (err) {
+      transcriptLines.push(`[boot-menu] reboot failed: ${err?.message ?? String(err)}`);
+    } finally {
+      bootMenuBusy = false;
+      render();
+    }
+  }
+
+  async function setSelectedAsDefault() {
+    const entries = bootMenuData?.entries ?? [];
+    const entry = entries[bootMenuSelectedIdx];
+    if (!entry || bootMenuBusy) return;
+    bootMenuBusy = true;
+    try {
+      const text = formatLoaderConf(bootMenuData?.loader, entry.id);
+      await api.writeFile('/boot/loader/loader.conf', text, 0o644, { sudo: true });
+      await api.syncFs().catch(() => {});
+      await refreshBootMenu();
+      transcriptLines.push(`[boot-menu] Default boot entry set to ${entry.id}`);
+    } catch (err) {
+      transcriptLines.push(`[boot-menu] set-default failed: ${err?.message ?? String(err)}`);
+    } finally {
+      bootMenuBusy = false;
+      render();
+    }
+  }
 
   function render() {
     app.replaceChildren();
@@ -697,9 +839,23 @@ async function runStandaloneOfflineBoot(params) {
         badges.append(el('span', { className: 'standalone-badge fork', 'data-forked-from': rootInfo.forked_from }, `Fork of ${rootInfo.forked_from.slice(0, 12)}`));
       }
     }
+    if (bootMenuData?.active?.entry_id) {
+      badges.append(el('span', { className: 'standalone-badge', 'data-active-bls-entry': bootMenuData.active.entry_id }, `BLS: ${bootMenuData.active.entry_id}`));
+    }
 
     const actions = el('div', { className: 'standalone-actions' });
     if (stage === 'stage2' && !closed) {
+      actions.append(el('button', {
+        className: 'standalone-btn',
+        type: 'button',
+        'data-action': 'boot-menu',
+        onClick: async () => {
+          if (!bootMenuVisible) await refreshBootMenu();
+          bootMenuVisible = !bootMenuVisible;
+          bootMenuEditing = false;
+          render();
+        },
+      }, bootMenuVisible ? 'Hide Boot Menu' : 'Boot Menu'));
       actions.append(el('button', {
         className: 'standalone-btn',
         type: 'button',
@@ -718,6 +874,101 @@ async function runStandaloneOfflineBoot(params) {
       for (const msg of currentStatus.banners) {
         container.append(el('div', { className: 'standalone-banner', 'data-fork-banner': '1' }, msg));
       }
+    }
+
+    if (stage === 'stage2' && !closed && bootMenuVisible) {
+      const entries = bootMenuData?.entries ?? [];
+      const selected = entries[bootMenuSelectedIdx] ?? null;
+      const menuBox = el('div', {
+        className: 'standalone-boot-menu',
+        'data-stage0-boot-menu': '1',
+        tabindex: '0',
+      });
+      const defaultId = bootMenuData?.loader?.default ?? '(auto)';
+      const activeId = bootMenuData?.active?.entry_id ?? '(none)';
+      menuBox.append(
+        el('div', { className: 'standalone-boot-menu-head' },
+          el('strong', {}, 'Stage 0 · systemd-boot (/boot/loader/entries/*.conf)'),
+          el('span', {}, `Active: ${activeId} · Default: ${defaultId}`),
+        ),
+      );
+      const list = el('ul', { className: 'standalone-boot-menu-list' });
+      if (entries.length === 0) {
+        list.append(el('li', { className: 'standalone-boot-entry-meta' }, 'No BLS entries found in /boot/loader/entries/.'));
+      } else {
+        entries.forEach((entry, idx) => {
+          const isSel = idx === bootMenuSelectedIdx;
+          const tags = [];
+          if (entry.id === activeId) tags.push('active');
+          if (entry.id === defaultId) tags.push('default');
+          if (entry.id === bootMenuData?.oneshot) tags.push('oneshot');
+          const li = el('li', {
+            className: `standalone-boot-entry${isSel ? ' selected' : ''}`,
+            'data-bls-entry-id': entry.id,
+            'data-bls-selected': isSel ? '1' : '0',
+            onClick: () => {
+              bootMenuSelectedIdx = idx;
+              bootMenuCmdlineDraft = entryOptionsText(entry);
+              render();
+            },
+          },
+            el('div', {},
+              el('div', {}, `${isSel ? '▸ ' : '  '}${entry.title || entry.id}${tags.length ? ` [${tags.join(', ')}]` : ''}`),
+              el('div', { className: 'standalone-boot-entry-meta' }, `${entry.id} · linux ${entry.linux}${entry.version ? ` · v${entry.version}` : ''}`),
+            ),
+            el('span', { className: 'standalone-boot-entry-meta' }, entryOptionsText(entry)),
+          );
+          list.append(li);
+        });
+      }
+      menuBox.append(list);
+
+      if (selected && (bootMenuEditing || bootMenuData?.loader?.editor !== false)) {
+        const cmdInput = el('input', {
+          className: 'standalone-input',
+          type: 'text',
+          value: bootMenuCmdlineDraft,
+          placeholder: 'Kernel command line options (e.g. root=cowfs:UUID=... rw quiet)',
+          'data-boot-menu-cmdline': '1',
+          onInput: ev => { bootMenuCmdlineDraft = ev.target.value; },
+          onKeydown: ev => {
+            if (ev.key === 'Enter') {
+              ev.preventDefault();
+              void bootSelectedEntry(bootMenuCmdlineDraft);
+            }
+          },
+        });
+        menuBox.append(el('div', { className: 'standalone-boot-cmdline-row' },
+          el('span', { className: 'standalone-boot-hint' }, 'options:'),
+          cmdInput,
+        ));
+      }
+
+      const menuActions = el('div', { className: 'standalone-actions' },
+        el('button', {
+          className: 'standalone-btn',
+          type: 'button',
+          'data-boot-menu-boot': '1',
+          ...(bootMenuBusy || !selected ? { disabled: 'disabled' } : {}),
+          onClick: () => { void bootSelectedEntry(bootMenuCmdlineDraft); },
+        }, bootMenuBusy ? 'Rebooting…' : 'Boot Selected (Enter)'),
+        el('button', {
+          className: 'standalone-btn',
+          type: 'button',
+          'data-boot-menu-set-default': '1',
+          ...(bootMenuBusy || !selected ? { disabled: 'disabled' } : {}),
+          onClick: () => { void setSelectedAsDefault(); },
+        }, 'Set Default (d)'),
+        el('button', {
+          className: 'standalone-btn',
+          type: 'button',
+          'data-boot-menu-close': '1',
+          onClick: () => { bootMenuVisible = false; render(); },
+        }, 'Close (Esc)'),
+      );
+      menuBox.append(menuActions);
+      menuBox.append(el('div', { className: 'standalone-boot-hint' }, 'Keys: ↑/↓ select entry · Enter boot · e edit kernel options · d set default · Esc close'));
+      container.append(menuBox);
     }
 
     if (stage === 'stage1_recovery' && recovery) {
@@ -839,6 +1090,12 @@ async function runStandaloneOfflineBoot(params) {
 
     const jsCopy = new Uint8Array(clientKernelJsBytes);
     const wasmCopy = new Uint8Array(clientKernelWasmBytes);
+    const qBootEntry = params.get('boot_entry')?.trim() || null;
+    const qCmdline = params.get('cmdline')?.trim() || null;
+    const initialBootOpts = {};
+    if (qBootEntry) initialBootOpts.bootEntry = qBootEntry;
+    if (qCmdline) initialBootOpts.cmdlineOverride = qCmdline;
+    const bootOptsJson = Object.keys(initialBootOpts).length > 0 ? JSON.stringify(initialBootOpts) : null;
     const runBootWorker = async profileToBoot => {
       const jBuf = new Uint8Array(jsCopy);
       const wBuf = new Uint8Array(wasmCopy);
@@ -851,6 +1108,7 @@ async function runStandaloneOfflineBoot(params) {
           rootTemplateJson,
           baseJson,
           extensionsJson,
+          bootOptsJson,
           clientKernelJsBytes: jBuf,
           clientKernelWasmBytes: wBuf,
           expectedWasmSha256: expectedWasmSha,
@@ -898,9 +1156,15 @@ async function runStandaloneOfflineBoot(params) {
     }
 
     if (currentStatus.stage === 'stage2') {
+      await refreshBootMenu();
       transcriptLines.push(
         `[stage2] Ready on os-cowfs volume ${currentStatus.mounted_root.volume_uuid} (PID 1 = ${currentStatus.pid1.path}, started=${currentStatus.pid1.started})`,
       );
+      if (bootMenuData?.active?.entry_id) {
+        transcriptLines.push(
+          `[boot] Active BLS entry: ${bootMenuData.active.entry_id} (${bootMenuData.active.title || 'OS'}) · cmdline: ${bootMenuData.cmdline || ''}`,
+        );
+      }
     } else if (currentStatus.stage === 'stage1_recovery') {
       transcriptLines.push(`[stage1] Paused in Stage 1 Recovery: ${currentStatus.recovery?.message}`);
     }
@@ -911,6 +1175,7 @@ async function runStandaloneOfflineBoot(params) {
       releaseId: boot.releaseId,
       rolledBack: Boolean(boot.rolledBack),
       bootProfile: await profileStore.load(),
+      bootMenu: bootMenuData,
       pagerStats: bootRes.pagerStats,
     };
     window.__osStandaloneBoot = summary;
@@ -922,6 +1187,14 @@ async function runStandaloneOfflineBoot(params) {
     installer,
     registerOfflineServiceWorker,
     status: () => rpc.call('status'),
+    bootMenuInspect: () => rpc.call('boot_menu_inspect'),
+    rebootWithBootEntry: async (bootEntry, cmdlineOverride = null) => {
+      const rb = await rpc.call('reboot_with_boot_entry', { bootEntry, cmdlineOverride });
+      currentStatus = rb.status;
+      await refreshBootMenu();
+      render();
+      return rb;
+    },
     exec: line => rpc.call('exec', { line }),
     readFile: async (path, opts = {}) => new Uint8Array(await rpc.call('read_file', { path, sudo: Boolean(opts?.sudo) })),
     readText: async (path, opts = {}) => new TextDecoder('utf-8').decode(new Uint8Array(await rpc.call('read_file', { path, sudo: Boolean(opts?.sudo) }))),
@@ -962,6 +1235,44 @@ async function runStandaloneOfflineBoot(params) {
       return outcome;
     },
   };
+
+  window.addEventListener('keydown', ev => {
+    if (!bootMenuVisible || closed || currentStatus?.stage !== 'stage2') return;
+    if (document.activeElement?.matches?.('[data-boot-menu-cmdline], [data-console-input]')) {
+      if (ev.key === 'Escape') {
+        bootMenuEditing = false;
+        document.activeElement.blur();
+      }
+      return;
+    }
+    const entries = bootMenuData?.entries ?? [];
+    if (ev.key === 'ArrowDown' && entries.length > 0) {
+      ev.preventDefault();
+      bootMenuSelectedIdx = (bootMenuSelectedIdx + 1) % entries.length;
+      bootMenuCmdlineDraft = entryOptionsText(entries[bootMenuSelectedIdx]);
+      render();
+    } else if (ev.key === 'ArrowUp' && entries.length > 0) {
+      ev.preventDefault();
+      bootMenuSelectedIdx = (bootMenuSelectedIdx - 1 + entries.length) % entries.length;
+      bootMenuCmdlineDraft = entryOptionsText(entries[bootMenuSelectedIdx]);
+      render();
+    } else if (ev.key === 'Enter' && entries.length > 0) {
+      ev.preventDefault();
+      void bootSelectedEntry(bootMenuCmdlineDraft);
+    } else if ((ev.key === 'e' || ev.key === 'E') && entries.length > 0) {
+      ev.preventDefault();
+      bootMenuEditing = true;
+      render();
+      document.querySelector('[data-boot-menu-cmdline]')?.focus();
+    } else if ((ev.key === 'd' || ev.key === 'D') && entries.length > 0) {
+      ev.preventDefault();
+      void setSelectedAsDefault();
+    } else if (ev.key === 'Escape') {
+      ev.preventDefault();
+      bootMenuVisible = false;
+      render();
+    }
+  });
 
   window.addEventListener('pagehide', event => {
     if (!closed) {

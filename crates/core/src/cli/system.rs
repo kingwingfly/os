@@ -69,9 +69,18 @@ impl Manual for ProviderCtl {
 #[derive(Parser, Debug)]
 #[command(
     name = "mount",
-    override_usage = "mount [-t FSTYPE]\n       mount [-t FSTYPE] [-o OPTS] [-r|-w] SOURCE TARGET\n       mount -B|-R|-M SOURCE TARGET\n       mount --make-private|--make-shared|--make-slave|--make-unbindable TARGET"
+    override_usage = "mount [-t FSTYPE]\n       mount -a [-T FSTAB] [-t FSTYPE] [-O OPTS]\n       mount [-T FSTAB] TARGET\n       mount [-t FSTYPE] [-o OPTS] [-r|-w] SOURCE TARGET\n       mount -B|-R|-M SOURCE TARGET\n       mount --make-private|--make-shared|--make-slave|--make-unbindable TARGET"
 )]
 pub struct Mount {
+    /// mount all filesystems mentioned in fstab (skipping noauto)
+    #[arg(short = 'a', long = "all")]
+    pub all: bool,
+    /// alternative fstab file instead of /etc/fstab
+    #[arg(short = 'T', long = "fstab", value_name = "FILE", value_hint = ValueHint::FilePath)]
+    pub fstab: Option<String>,
+    /// limit the set of filesystems to which -a applies by option filter (e.g. no_netdev)
+    #[arg(short = 'O', long = "test-opts", value_name = "OPTS")]
+    pub test_opts: Option<String>,
     /// filesystem type (for mounting or filtering listed mounts)
     #[arg(short = 't', long = "types", value_name = "FSTYPE")]
     pub types: Option<String>,
@@ -170,6 +179,12 @@ impl Manual for Umount {
 #[derive(Parser, Debug)]
 #[command(name = "findmnt")]
 pub struct Findmnt {
+    /// search in static table of filesystems (/etc/fstab)
+    #[arg(short = 's', long = "fstab")]
+    pub fstab: bool,
+    /// specify an alternative fstab file
+    #[arg(short = 'F', long = "tab-file", value_name = "FILE", value_hint = ValueHint::FilePath)]
+    pub tab_file: Option<String>,
     /// format output as a flat list rather than a tree
     #[arg(short = 'l', long = "list")]
     pub list: bool,
@@ -351,4 +366,63 @@ impl Manual for Tunctl {
     const EXAMPLES: &'static [(&'static str, &'static str)] =
         &[("tunctl info", "show /dev/net/tun capabilities and queues")];
     const SEE: &'static [&'static str] = &["netctl", "service"];
+}
+
+/// control the systemd-boot Boot Loader Specification entries in /boot
+///
+/// Inspects and manages `/boot/loader/loader.conf`, `/boot/loader/entries/*.conf`, one-shot boot
+/// overrides, and verified WASM kernel descriptors under `/boot/`.
+#[derive(Parser, Debug)]
+#[command(
+    name = "bootctl",
+    override_usage = "bootctl status [--json]\n       bootctl list [--json]\n       bootctl set-default|set-oneshot ENTRY\n       bootctl set-timeout SECONDS\n       bootctl add ID --title TITLE --linux PATH [--initrd PATH] [--options OPTS]\n       bootctl remove ID [--force]\n       bootctl install|update"
+)]
+pub struct Bootctl {
+    #[arg(
+        value_name = "ARGS",
+        trailing_var_arg = true,
+        allow_hyphen_values = true
+    )]
+    pub args: Vec<String>,
+}
+impl Manual for Bootctl {
+    const SECTION: Section = Section::Files;
+    const NEEDS: &'static str = "Read access for status/list; root (sudo) for modifying /boot.";
+    const EXAMPLES: &'static [(&'static str, &'static str)] = &[
+        ("bootctl status", "show firmware, loader, and active /proc/cmdline"),
+        ("bootctl list", "list all BLS boot entries in /boot/loader/entries"),
+        ("sudo bootctl set-default os-local.conf", "set the default boot entry"),
+        ("sudo bootctl set-oneshot os-alt.conf", "boot an entry once on next reboot"),
+    ];
+    const SEE: &'static [&'static str] = &["mount", "findmnt", "cryptsetup", "service"];
+}
+
+/// manage OSLUKS1 encrypted containers and /dev/mapper devices (/etc/crypttab)
+///
+/// Formats, opens, closes, and inspects ChaCha20-Poly1305 + PBKDF2-HMAC-SHA256 authenticated
+/// encrypted containers (`OSLUKS1`) mapped into `/dev/mapper/<name>` and configured via
+/// `/etc/crypttab`.
+#[derive(Parser, Debug)]
+#[command(
+    name = "cryptsetup",
+    override_usage = "cryptsetup luksFormat DEVICE [--key-file FILE | --passphrase PASS] [--label LABEL]\n       cryptsetup open DEVICE NAME [--key-file FILE | --passphrase PASS] [--readonly]\n       cryptsetup close NAME\n       cryptsetup status NAME [--json]\n       cryptsetup isLuks DEVICE\n       cryptsetup unlock-all [--crypttab FILE]"
+)]
+pub struct Cryptsetup {
+    #[arg(
+        value_name = "ARGS",
+        trailing_var_arg = true,
+        allow_hyphen_values = true
+    )]
+    pub args: Vec<String>,
+}
+impl Manual for Cryptsetup {
+    const SECTION: Section = Section::Files;
+    const NEEDS: &'static str = "Root (sudo) to manage /dev/mapper and unlock /etc/crypttab.";
+    const EXAMPLES: &'static [(&'static str, &'static str)] = &[
+        ("sudo cryptsetup luksFormat /var/lib/vault.luks --key-file /etc/cryptsetup-keys.d/vault.key", "initialize an encrypted container"),
+        ("sudo cryptsetup open /var/lib/vault.luks vault --key-file /etc/cryptsetup-keys.d/vault.key", "unlock into /dev/mapper/vault"),
+        ("cryptsetup status vault", "inspect active mapper status"),
+        ("sudo cryptsetup close vault", "re-encrypt changes and close /dev/mapper/vault"),
+    ];
+    const SEE: &'static [&'static str] = &["mount", "findmnt", "bootctl"];
 }

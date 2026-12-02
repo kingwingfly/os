@@ -559,6 +559,47 @@
           <button type="button" class="btn-secondary" data-action="switch-user">Switch Local Account…</button>
         </div>
       </article>
+
+      <article class="card" data-boot-card>
+        <header class="card-head">
+          <div>
+            <h2>Boot Loader (<code>/boot</code> · systemd-boot BLS)</h2>
+            <p class="card-sub">Manage declarative Boot Loader Specification entries in <code>/boot/loader/entries/*.conf</code>, kernel command lines, and menu timeout.</p>
+          </div>
+          <span class="badge" data-boot-timeout-badge>timeout: 0s</span>
+        </header>
+
+        <div class="iam-scope-strip" style="margin-bottom: 10px;">
+          <span class="iam-quick-label">Active <code>/proc/cmdline</code></span>
+          <code class="iam-scope-code" data-boot-cmdline>—</code>
+        </div>
+
+        <div class="iam-inline-form">
+          <select data-boot-timeout-select aria-label="Boot menu timeout">
+            <option value="0">Timeout: 0s (immediate boot)</option>
+            <option value="3">Timeout: 3 seconds</option>
+            <option value="5">Timeout: 5 seconds</option>
+            <option value="10">Timeout: 10 seconds</option>
+            <option value="menu-force">menu-force (always show menu)</option>
+          </select>
+          <button type="button" class="btn-secondary" data-boot-timeout-apply>Save Timeout</button>
+        </div>
+
+        <div class="iam-list" data-boot-entries-list></div>
+      </article>
+
+      <article class="card" data-fstab-card>
+        <header class="card-head">
+          <div>
+            <h2>Static Filesystems (<code>/etc/fstab</code>) &amp; Encrypted Volumes (<code>/etc/crypttab</code>)</h2>
+            <p class="card-sub">Mounted automatically by Stage 2 PID 1 (respecting <code>noauto</code>, <code>nofail</code>, and <code>_netdev</code>). Edit with <code>sudo vim /etc/fstab</code> or run <code>mount -a</code> / <code>findmnt --fstab</code>.</p>
+          </div>
+        </header>
+        <h3 class="iam-subhead"><code>/etc/fstab</code> Entries</h3>
+        <div class="iam-list" data-boot-fstab-list></div>
+        <h3 class="iam-subhead"><code>/etc/crypttab</code> &amp; Active <code>/dev/mapper/*</code></h3>
+        <div class="iam-list" data-boot-crypt-list></div>
+      </article>
     </section>
 
     <section role="tabpanel" id="settings-pane-appearance" aria-labelledby="settings-tab-appearance" data-view="appearance" hidden>

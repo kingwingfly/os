@@ -2898,6 +2898,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "bitflags",
+ "os-sha256",
  "serde",
  "serde_json",
 ]
@@ -3288,11 +3289,13 @@ dependencies = [
 name = "os-utilities"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "futures",
  "os-abi",
  "os-cloud-iam",
  "os-core",
  "os-posix",
+ "os-sha256",
  "os-userland",
  "serde",
  "serde_json",

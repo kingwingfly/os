@@ -224,8 +224,7 @@ fn check_unsupported_flags(args: &[String]) -> Result<(), String> {
             break;
         }
         for bad in [
-            "--fstab", "--kernel", "--mtab", "--poll", "--df", "--task", "-s", "-k", "-m", "-p",
-            "-D", "-N",
+            "--kernel", "--mtab", "--poll", "--df", "--task", "-k", "-m", "-p", "-D", "-N",
         ] {
             if arg == bad
                 || (bad.starts_with("--") && arg.starts_with(&format!("{bad}=")))
@@ -239,6 +238,48 @@ fn check_unsupported_flags(args: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn fstab_to_mount_records(text: &str) -> Vec<MountRecord> {
+    let entries = abi::boot::parse_fstab(text);
+    let mut records: Vec<MountRecord> = entries
+        .into_iter()
+        .enumerate()
+        .map(|(idx, e)| MountRecord {
+            id: (idx + 1) as u64,
+            parent_id: 0,
+            maj_min: "0:0".to_string(),
+            root: "/".to_string(),
+            target: e.file,
+            mount_opts: e.options,
+            optional_fields: Vec::new(),
+            fstype: e.vfstype,
+            source: e.spec,
+            super_opts: String::new(),
+        })
+        .collect();
+    // Derive synthetic parent IDs from path ancestry so tree mode renders cleanly for `--fstab`!
+    let targets: Vec<(u64, String)> = records.iter().map(|r| (r.id, r.target.clone())).collect();
+    for rec in &mut records {
+        let mut best_parent: Option<(usize, u64)> = None;
+        for (cid, ctgt) in &targets {
+            if *cid == rec.id {
+                continue;
+            }
+            let is_anc = if ctgt == "/" {
+                rec.target.starts_with('/') && rec.target != "/"
+            } else {
+                rec.target
+                    .strip_prefix(ctgt.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+            };
+            if is_anc && best_parent.is_none_or(|(len, _)| ctgt.len() > len) {
+                best_parent = Some((ctgt.len(), *cid));
+            }
+        }
+        rec.parent_id = best_parent.map_or(rec.id, |(_, pid)| pid);
+    }
+    records
 }
 
 fn normalize_path(raw: &str, cwd: Option<&str>) -> String {
@@ -349,7 +390,11 @@ pub(crate) fn execute_with_mountinfo(
     }
     let opts = parse::<Findmnt>(args).map_err(|msg| (msg, 2))?;
     let cols = Column::parse_list(opts.output.as_deref()).map_err(|msg| (msg, 2))?;
-    let all_records = parse_mountinfo(mountinfo);
+    let all_records = if opts.fstab || opts.tab_file.is_some() {
+        fstab_to_mount_records(mountinfo)
+    } else {
+        parse_mountinfo(mountinfo)
+    };
 
     let has_filter = opts.types.is_some()
         || opts.mountpoint.is_some()
@@ -653,10 +698,22 @@ pub fn run(args: &[String]) -> i32 {
         eprintln!("{msg}");
         return 2;
     }
-    let mountinfo = match std::fs::read_to_string("/proc/self/mountinfo") {
+    let parsed_preview = parse::<Findmnt>(args).ok();
+    let use_fstab = parsed_preview
+        .as_ref()
+        .is_some_and(|p| p.fstab || p.tab_file.is_some());
+    let table_path = if use_fstab {
+        parsed_preview
+            .as_ref()
+            .and_then(|p| p.tab_file.as_deref())
+            .unwrap_or(abi::boot::FSTAB_PATH)
+    } else {
+        "/proc/self/mountinfo"
+    };
+    let mountinfo = match std::fs::read_to_string(table_path) {
         Ok(text) => text,
         Err(err) => {
-            eprintln!("findmnt: cannot read /proc/self/mountinfo: {err}");
+            eprintln!("findmnt: cannot read {table_path}: {err}");
             return 1;
         }
     };
@@ -779,9 +836,28 @@ mod tests {
         assert_eq!(sub_out, "/mnt/work dir\n/mnt/work dir/nested\n");
 
         let (err_msg, err_code) =
-            execute_with_mountinfo(&s(&["--fstab"]), SAMPLE_MOUNTINFO, Some("/"), |_| None)
-                .expect_err("fstab rejected");
+            execute_with_mountinfo(&s(&["--poll"]), SAMPLE_MOUNTINFO, Some("/"), |_| None)
+                .expect_err("poll rejected");
         assert_eq!(err_code, 2);
         assert!(err_msg.contains("unsupported option"));
+
+        // Real `--fstab` parsing and JSON/tree rendering (#125)!
+        let sample_fstab = "\
+UUID=abc-123 / cowfs rw,relatime,subvol=@ 0 1
+tmpfs /tmp tmpfs rw,nosuid,nodev,mode=1777 0 0
+cloud-public /mnt/public sharefs ro,nofail,_netdev 0 0
+";
+        let (fstab_json, fcode) = execute_with_mountinfo(
+            &s(&["--fstab", "-J"]),
+            sample_fstab,
+            Some("/"),
+            |_| None,
+        )
+        .expect("fstab json");
+        assert_eq!(fcode, 0);
+        let parsed: Value = serde_json::from_str(&fstab_json).expect("valid fstab json");
+        assert_eq!(parsed["filesystems"][0]["target"], "/");
+        assert_eq!(parsed["filesystems"][0]["source"], "UUID=abc-123");
+        assert_eq!(parsed["filesystems"][0]["children"].as_array().unwrap().len(), 2);
     }
 }

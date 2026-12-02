@@ -534,6 +534,7 @@ fn proc_is_local_only_root_child(name: &str) -> bool {
     name == "mounts"
         || name == "self"
         || name == "uptime"
+        || name == "cmdline"
         || name.parse::<u32>().is_ok_and(|pid| pid.to_string() == name)
 }
 
@@ -1504,6 +1505,10 @@ pub(crate) struct BootVfsOptions {
     pub(crate) root_template: Option<String>,
     #[serde(default, alias = "bind_mounts")]
     pub(crate) bind_mounts: Vec<ServiceBindSpec>,
+    #[serde(default, alias = "boot_entry")]
+    pub(crate) boot_entry: Option<String>,
+    #[serde(default, alias = "cmdline_override")]
+    pub(crate) cmdline_override: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -9153,6 +9158,11 @@ impl Kernel {
                         data,
                     } => {
                         let ns_id = vfs.process_namespace(pid).map(|n| n.borrow().id()).ok();
+                        let sys_before_ids = if pid == 1 {
+                            Some(Self::collect_mount_ids(&vfs.system_namespace()))
+                        } else {
+                            None
+                        };
                         let res = vfs
                             .mount(
                                 pid,
@@ -9169,6 +9179,81 @@ impl Kernel {
                             && let Some(nid) = ns_id
                         {
                             self.notify_ns_changed(nid);
+                            // Propagate PID 1 system mounts (e.g. `_netdev` / late `/etc/fstab`
+                            // mounts) to existing user session namespaces so active shells observe
+                            // system-level mounts without requiring a fresh login.
+                            if let Some(before_ids) = sys_before_ids
+                                && !target.starts_with("/sysroot")
+                                && !matches!(
+                                    target.as_str(),
+                                    "/mnt/local" | "/mnt/shared" | "/opt/private"
+                                )
+                            {
+                                let sys_ns = vfs.system_namespace();
+                                let prop_info = {
+                                    let ns_b = sys_ns.borrow();
+                                    ns_b.mounts().iter().rev().find_map(|(mid, m)| {
+                                        if !before_ids.contains(mid) {
+                                            Some((
+                                                Rc::clone(&m.slot.backing),
+                                                m.source.clone(),
+                                                m.slot.effective_flags(),
+                                            ))
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                };
+                                if let Some((backing, src_label, mflags)) = prop_info {
+                                    let sess_namespaces: Vec<(
+                                        vfs::NamespaceId,
+                                        Rc<RefCell<vfs::MountNamespace>>,
+                                    )> = {
+                                        let rt = self.vfs_rt.borrow();
+                                        rt.sessions
+                                            .values()
+                                            .map(|s| (s.mnt_ns.borrow().id(), Rc::clone(&s.mnt_ns)))
+                                            .collect()
+                                    };
+                                    let mut root_cred = Cred::root();
+                                    root_cred.umask = 0;
+                                    let norm_t = {
+                                        let t = target.trim_end_matches('/');
+                                        if t.is_empty() { "/" } else { t }
+                                    };
+                                    for (snid, sns) in sess_namespaces {
+                                        let root_anchor = sns.borrow().root_anchor();
+                                        let mi =
+                                            format_mountinfo(&root_cred, &sns, &root_anchor, true)
+                                                .await;
+                                        let already = mi.lines().any(|line| {
+                                            line.split_whitespace().nth(4).is_some_and(|p| {
+                                                let u = unescape_mountinfo(p);
+                                                let n = u.trim_end_matches('/');
+                                                (if n.is_empty() { "/" } else { n }) == norm_t
+                                            })
+                                        });
+                                        if !already
+                                            && vfs
+                                                .mount_on_namespace(
+                                                    &sns,
+                                                    &root_cred,
+                                                    Rc::clone(&backing),
+                                                    None,
+                                                    &src_label,
+                                                    &target,
+                                                    mflags,
+                                                    0,
+                                                    None,
+                                                )
+                                                .await
+                                                .is_ok()
+                                        {
+                                            self.notify_ns_changed(snid);
+                                        }
+                                    }
+                                }
+                            }
                         }
                         res
                     }

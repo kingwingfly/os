@@ -330,13 +330,79 @@ mod helpers {
         }
         Ok(cg_path)
     }
+
+    /// Mount `/etc/fstab` entries in order during Stage 2 PID 1 startup (when `only_netdev = false`,
+    /// skipping `_netdev` so offline boot never blocks) or upon `cloud-online` activation
+    /// (`only_netdev = true`). Always skips `noauto`, `swap`/`ignore`, and targets already listed
+    /// in `/proc/self/mountinfo`. Honors `nofail` (logs warning without failing).
+    pub fn apply_fstab_mounts<F>(
+        fstab_text: &str,
+        mountinfo_text: &str,
+        only_netdev: bool,
+        mut mount_fn: F,
+    ) -> Vec<String>
+    where
+        F: FnMut(&str, &str, Option<&str>, u64, Option<&str>) -> io::Result<()>,
+    {
+        let mut mounted: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for line in mountinfo_text.lines() {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() >= 5 {
+                let t = abi::mount_ctl::unescape_mountinfo(cols[4]);
+                let norm = t.trim_end_matches('/');
+                mounted.insert(if norm.is_empty() { "/".into() } else { norm.into() });
+            }
+        }
+        let mut errors = Vec::new();
+        for entry in abi::boot::parse_fstab(fstab_text) {
+            if entry.is_swap_or_ignore() {
+                continue;
+            }
+            let opts = entry.parsed_options();
+            if opts.noauto {
+                continue;
+            }
+            if only_netdev && !opts.netdev {
+                continue;
+            }
+            if !only_netdev && opts.netdev {
+                continue;
+            }
+            let norm_target = {
+                let t = entry.file.trim_end_matches('/');
+                if t.is_empty() { "/".to_string() } else { t.to_string() }
+            };
+            if mounted.contains(&norm_target) {
+                continue;
+            }
+            let src = abi::boot::resolve_fstab_source(&entry.spec, &entry.vfstype);
+            let is_bind = (opts.mount_flags & abi::mount_flags::MS_BIND) != 0;
+            let fstype = if is_bind || entry.vfstype == "none" || entry.vfstype == "auto" {
+                None
+            } else {
+                Some(entry.vfstype.as_str())
+            };
+            let data = (!opts.fs_data.is_empty()).then_some(opts.fs_data.as_str());
+            match mount_fn(&src, &entry.file, fstype, opts.mount_flags, data) {
+                Ok(()) => {
+                    mounted.insert(norm_target);
+                }
+                Err(err) => {
+                    if !opts.nofail {
+                        errors.push(format!("{}: {err}", entry.file));
+                    }
+                }
+            }
+        }
+        errors
+    }
 }
 
 #[cfg(target_os = "wasi")]
 mod runtime {
     use crate::helpers::{
         CgroupOps, DirStat, RETAINED_RESCUE_PATH, SHUTDOWN_UNMOUNT_TARGETS, UserRuntimeDirOps,
-        build_system_graph, ensure_user_mode_runtime_dir, format_shutdown_record,
+        apply_fstab_mounts, build_system_graph, ensure_user_mode_runtime_dir, format_shutdown_record,
         lookup_passwd_uid_gid, prepare_user_runtime_dir, setup_service_cgroup,
         unmount_shutdown_targets,
     };
@@ -861,7 +927,11 @@ mod runtime {
                         spec.options.as_deref(),
                     )
                     .map_err(|e| e.to_string());
+                    let mount_ok = res.is_ok();
                     let _ = manager.on_mount_result(&unit, res, now_ms);
+                    if mount_ok && unit == "cloud.mount" {
+                        mount_system_fstab(true);
+                    }
                 }
                 ManagerAction::UmountFs { target, .. } => {
                     let _ = os_posix::umount2(
@@ -1139,6 +1209,26 @@ mod runtime {
         }
     }
 
+    fn mount_system_fstab(only_netdev: bool) {
+        let Ok(fstab) = fs::read_to_string(abi::boot::FSTAB_PATH) else {
+            return;
+        };
+        let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        let errors = apply_fstab_mounts(&fstab, &mountinfo, only_netdev, |src, tgt, fstype, flags, data| {
+            let _ = fs::create_dir_all(tgt);
+            os_posix::mount(
+                Some(std::path::Path::new(src)),
+                std::path::Path::new(tgt),
+                fstype,
+                flags,
+                data,
+            )
+        });
+        for err in errors {
+            eprintln!("init: fstab mount failed: {err}");
+        }
+    }
+
     pub fn run() -> Result<(), String> {
         let args: Vec<String> = std::env::args().collect();
         if args.get(1).map(String::as_str) == Some("--devattach") {
@@ -1252,6 +1342,8 @@ mod runtime {
         }
         // Finding #9: Stage 2 PID 1 is alive; unlink retained Stage 1 rescue binary cleanly.
         let _ = fs::remove_file(RETAINED_RESCUE_PATH);
+        // Mount local `/etc/fstab` filesystems (skipping `noauto` and `_netdev`, respecting `nofail`).
+        mount_system_fstab(false);
         let _ = fs::remove_file(SYSTEM_NOTIFY_SOCKET);
         let _ = fs::remove_file(SYSTEM_CONTROL_SOCKET);
 
@@ -1552,5 +1644,70 @@ mod tests {
         let cloud = graph.start_plan_for("cloud-online.target").unwrap();
         assert!(!cloud.contains(&"devattach@snd.service".to_string()));
         assert!(cloud.contains(&"devattach@media.service".to_string()));
+    }
+
+    #[test]
+    fn apply_fstab_mounts_honors_noauto_netdev_nofail_and_mounted_skip() {
+        let fstab = r#"
+# Linux fstab test
+UUID=vol-123          /                 cowfs   rw,relatime              0 1
+tmpfs                 /tmp              tmpfs   rw,nosuid,nodev          0 0
+tmpfs                 /mnt/auto         tmpfs   rw,nosuid,nodev          0 0
+tmpfs                 /mnt/manual       tmpfs   rw,noauto                0 0
+cloudfs:org/ns/sr     /mnt/cloud-extra  cloudfs rw,_netdev,nofail        0 0
+/var/data             /mnt/bind         none    bind,ro                  0 0
+tmpfs                 /mnt/broken       tmpfs   rw,nofail                0 0
+tmpfs                 /mnt/strict-fail  tmpfs   rw                       0 0
+"#;
+        let mountinfo = "1 0 0:1 / / rw - cowfs cowfs:vol-123 rw\n\
+                         2 1 0:2 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw\n";
+
+        let mut local_calls = Vec::new();
+        let local_errs = apply_fstab_mounts(fstab, mountinfo, false, |src, dst, fstype, flags, data| {
+            local_calls.push((
+                src.to_string(),
+                dst.to_string(),
+                fstype.map(str::to_string),
+                flags,
+                data.map(str::to_string),
+            ));
+            if dst == "/mnt/broken" || dst == "/mnt/strict-fail" {
+                Err(std::io::Error::new(std::io::ErrorKind::NotFound, "ENOENT"))
+            } else {
+                Ok(())
+            }
+        });
+        // Skips `/`, `/tmp` (already mounted), `/mnt/manual` (noauto), `/mnt/cloud-extra` (_netdev).
+        assert_eq!(
+            local_calls
+                .iter()
+                .map(|c| c.1.as_str())
+                .collect::<Vec<_>>(),
+            vec!["/mnt/auto", "/mnt/bind", "/mnt/broken", "/mnt/strict-fail"]
+        );
+        // Bind mount passes fstype=None and MS_BIND | MS_RDONLY.
+        let bind_call = &local_calls[1];
+        assert_eq!(bind_call.0, "/var/data");
+        assert_eq!(bind_call.2, None);
+        assert_ne!(bind_call.3 & abi::mount_flags::MS_BIND, 0);
+        assert_ne!(bind_call.3 & abi::mount_flags::MS_RDONLY, 0);
+        // `nofail` on `/mnt/broken` is tolerated; `/mnt/strict-fail` is reported.
+        assert_eq!(local_errs, vec!["/mnt/strict-fail: ENOENT".to_string()]);
+
+        // Pass 2 (`only_netdev = true`): mounts only `_netdev` entries and respects `nofail`.
+        let mut net_calls = Vec::new();
+        let net_errs = apply_fstab_mounts(fstab, mountinfo, true, |src, dst, fstype, _flags, _data| {
+            net_calls.push((src.to_string(), dst.to_string(), fstype.map(str::to_string)));
+            Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "ENOTCONN"))
+        });
+        assert_eq!(
+            net_calls,
+            vec![(
+                "cloudfs:org/ns/sr".to_string(),
+                "/mnt/cloud-extra".to_string(),
+                Some("cloudfs".to_string())
+            )]
+        );
+        assert!(net_errs.is_empty());
     }
 }

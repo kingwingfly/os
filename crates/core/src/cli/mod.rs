@@ -151,6 +151,8 @@ pub static DEFINITIONS: &[&dyn Definition] = &[
     &Def::<system::Mount>::NEW,
     &Def::<system::Umount>::NEW,
     &Def::<system::Findmnt>::NEW,
+    &Def::<system::Bootctl>::NEW,
+    &Def::<system::Cryptsetup>::NEW,
     &Def::<files::Rmdir>::NEW,
     &Def::<files::Fd>::NEW,
     &Def::<files::Upload>::NEW,

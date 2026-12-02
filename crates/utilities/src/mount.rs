@@ -10,6 +10,13 @@ use std::path::Path;
 
 pub(crate) trait MountBackend {
     fn read_mountinfo(&self) -> io::Result<String>;
+    fn read_fstab(&self, path: &str) -> io::Result<String> {
+        let _ = path;
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "fstab not available",
+        ))
+    }
     fn resolve_mountpoint(&self, target: &str) -> String {
         normalize_mountpoint_target(target)
     }
@@ -40,6 +47,10 @@ struct OsMountBackend;
 impl MountBackend for OsMountBackend {
     fn read_mountinfo(&self) -> io::Result<String> {
         std::fs::read_to_string("/proc/self/mountinfo")
+    }
+
+    fn read_fstab(&self, path: &str) -> io::Result<String> {
+        std::fs::read_to_string(path)
     }
 
     fn resolve_mountpoint(&self, target: &str) -> String {
@@ -261,20 +272,7 @@ fn check_unsupported_mount_flags(args: &[String]) -> Result<(), String> {
         if arg == "--" {
             break;
         }
-        for bad in [
-            "-a",
-            "--all",
-            "-L",
-            "--label",
-            "-U",
-            "--uuid",
-            "-N",
-            "--namespace",
-            "--fstab",
-            "-T",
-            "-f",
-            "--fake",
-        ] {
+        for bad in ["-L", "--label", "-U", "--uuid", "-N", "--namespace", "-f", "--fake"] {
             if arg == bad
                 || (bad.starts_with("--") && arg.starts_with(&format!("{bad}=")))
                 || (bad.len() == 2
@@ -321,11 +319,49 @@ fn check_unsupported_umount_flags(args: &[String]) -> Result<(), String> {
 }
 
 fn matches_type_filter(fstype: &str, filter: &str) -> bool {
-    filter
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .any(|item| item == fstype)
+    let mut positive = Vec::new();
+    let mut negative = Vec::new();
+    for item in filter.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(neg) = item.strip_prefix("no")
+            && !neg.is_empty()
+        {
+            negative.push(neg);
+        } else {
+            positive.push(item);
+        }
+    }
+    if negative.contains(&fstype) {
+        return false;
+    }
+    positive.is_empty() || positive.contains(&fstype)
+}
+
+fn mount_fstab_entry(
+    entry: &abi::boot::FstabEntry,
+    extra_options: &[String],
+    parsed_cli: &Mount,
+    backend: &mut impl MountBackend,
+) -> io::Result<()> {
+    let fopts = entry.parsed_options();
+    let (merged_flags, extra_data) = parse_mount_options_with_base(fopts.mount_flags, extra_options);
+    let flags = apply_cli_mount_modifiers(merged_flags, parsed_cli);
+    let mut data_parts = Vec::new();
+    if !fopts.fs_data.is_empty() {
+        data_parts.push(fopts.fs_data);
+    }
+    if !extra_data.is_empty() {
+        data_parts.push(extra_data);
+    }
+    let data = data_parts.join(",");
+    let data_opt = (!data.is_empty()).then_some(data.as_str());
+    let resolved_src = abi::boot::resolve_fstab_source(&entry.spec, &entry.vfstype);
+    let is_bind = (flags & mount_flags::MS_BIND) != 0;
+    let fstype = if is_bind || entry.vfstype == "none" || entry.vfstype == "auto" {
+        None
+    } else {
+        Some(entry.vfstype.as_str())
+    };
+    backend.mount(Some(&resolved_src), &entry.file, fstype, flags, data_opt)
 }
 
 pub(crate) fn run_mount_with(
@@ -339,6 +375,65 @@ pub(crate) fn run_mount_with(
         Ok(m) => m,
         Err(msg) => return (String::new(), vec![msg], 2),
     };
+
+    let fstab_path = parsed.fstab.as_deref().unwrap_or(abi::boot::FSTAB_PATH);
+
+    // `mount -a` (`--all`): mount every non-`noauto` entry from fstab that is not yet mounted.
+    if parsed.all {
+        if !parsed.operands.is_empty() {
+            return (
+                String::new(),
+                vec!["mount: -a cannot be combined with explicit operands".into()],
+                2,
+            );
+        }
+        let text = match backend.read_fstab(fstab_path) {
+            Ok(t) => t,
+            Err(err) => {
+                return (
+                    String::new(),
+                    vec![format!("mount: cannot read {fstab_path}: {err}")],
+                    1,
+                );
+            }
+        };
+        let mounted_targets: std::collections::BTreeSet<String> = backend
+            .read_mountinfo()
+            .map(|mi| parse_mountinfo(&mi).into_iter().map(|r| r.target).collect())
+            .unwrap_or_default();
+        let mut errs = Vec::new();
+        let mut exit_code = 0;
+        for entry in abi::boot::parse_fstab(&text) {
+            if entry.is_swap_or_ignore() {
+                continue;
+            }
+            let fopts = entry.parsed_options();
+            if fopts.noauto {
+                continue;
+            }
+            if let Some(ref tf) = parsed.types
+                && !matches_type_filter(&entry.vfstype, tf)
+            {
+                continue;
+            }
+            if let Some(ref topts) = parsed.test_opts
+                && !abi::boot::matches_test_opts(&entry, topts)
+            {
+                continue;
+            }
+            let norm_target = normalize_mountpoint_target(&entry.file);
+            if mounted_targets.contains(&norm_target) {
+                continue;
+            }
+            if let Err(err) = mount_fstab_entry(&entry, &parsed.options, &parsed, backend) {
+                if !fopts.nofail {
+                    errs.push(format!("mount: {}: {err}", entry.file));
+                    exit_code = 32;
+                }
+            }
+        }
+        return (String::new(), errs, exit_code);
+    }
 
     let (prelim_flags, data) = parse_mount_options(&parsed.options);
     let mut flags = apply_cli_mount_modifiers(prelim_flags, &parsed);
@@ -432,10 +527,27 @@ pub(crate) fn run_mount_with(
             }
             [target] if parsed.types.is_some() => (None, target, parsed.types.as_deref()),
             [only] => {
+                // Single-operand fstab lookup (`mount /mnt/target` or `mount UUID=...`).
+                if let Ok(text) = backend.read_fstab(fstab_path) {
+                    let norm = normalize_mountpoint_target(only);
+                    let entries = abi::boot::parse_fstab(&text);
+                    if let Some(entry) = entries.into_iter().find(|e| {
+                        normalize_mountpoint_target(&e.file) == norm || e.spec == *only
+                    }) {
+                        return match mount_fstab_entry(&entry, &parsed.options, &parsed, backend) {
+                            Ok(()) => (String::new(), Vec::new(), 0),
+                            Err(err) => (
+                                String::new(),
+                                vec![format!("mount: {}: {err}", entry.file)],
+                                32,
+                            ),
+                        };
+                    }
+                }
                 return (
                     String::new(),
                     vec![format!(
-                        "mount: {only}: can't find in /etc/fstab (specify SOURCE and TARGET)"
+                        "mount: {only}: can't find in {fstab_path} (specify SOURCE and TARGET)"
                     )],
                     1,
                 );
@@ -670,11 +782,79 @@ mod tests {
             }
         );
 
-        for unsupported in ["-a", "-L", "-U", "-N", "--fstab", "-f"] {
+        for unsupported in ["-L", "-U", "-N", "-f"] {
             let (_, errs, bad_code) = run_mount_with(&s(&[unsupported]), &mut backend);
             assert_eq!(bad_code, 2, "flag {unsupported}");
             assert!(errs[0].contains("unsupported option"), "errs={errs:?}");
         }
+    }
+
+    #[test]
+    fn mount_supports_fstab_all_single_target_nofail_noauto_and_netdev() {
+        #[derive(Default)]
+        struct FstabMock {
+            mountinfo: String,
+            fstab: String,
+            mounts: Vec<RecordedMount>,
+            fail_targets: Vec<String>,
+        }
+        impl MountBackend for FstabMock {
+            fn read_mountinfo(&self) -> io::Result<String> {
+                Ok(self.mountinfo.clone())
+            }
+            fn read_fstab(&self, _path: &str) -> io::Result<String> {
+                Ok(self.fstab.clone())
+            }
+            fn mount(
+                &mut self,
+                source: Option<&str>,
+                target: &str,
+                fstype: Option<&str>,
+                flags: u64,
+                data: Option<&str>,
+            ) -> io::Result<()> {
+                if self.fail_targets.iter().any(|t| t == target) {
+                    return Err(io::Error::other("simulated unavailable device"));
+                }
+                self.mounts.push(RecordedMount {
+                    source: source.map(str::to_string),
+                    target: target.to_string(),
+                    fstype: fstype.map(str::to_string),
+                    flags,
+                    data: data.map(str::to_string),
+                });
+                Ok(())
+            }
+            fn umount2(&mut self, _target: &str, _flags: u32) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut mock = FstabMock {
+            mountinfo: "1 1 0:1 / / rw - cowfs volume:root rw\n".into(),
+            fstab: "\
+UUID=root        /            cowfs    rw,relatime,subvol=@       0 1
+tmpfs            /tmp/scratch tmpfs    rw,nosuid,nodev,mode=1777  0 0
+tmpfs            /tmp/manual  tmpfs    rw,noauto                  0 0
+cloud-public     /mnt/public  sharefs  ro,nofail,_netdev          0 0
+tmpfs            /tmp/optfail tmpfs    rw,nofail                  0 0
+"
+            .into(),
+            mounts: Vec::new(),
+            fail_targets: vec!["/tmp/optfail".into()],
+        };
+
+        // `mount -a -O no_netdev`: skips `/`, skips `noauto`, skips `_netdev`, tolerates `nofail`.
+        let (_, errs, code) = run_mount_with(&s(&["-a", "-O", "no_netdev"]), &mut mock);
+        assert_eq!(code, 0, "errs={errs:?}");
+        assert_eq!(mock.mounts.len(), 1);
+        assert_eq!(mock.mounts[0].target, "/tmp/scratch");
+        assert_eq!(mock.mounts[0].data.as_deref(), Some("mode=1777"));
+
+        // Explicit single-target lookup mounts a `noauto` entry!
+        let (_, errs, code) = run_mount_with(&s(&["/tmp/manual"]), &mut mock);
+        assert_eq!(code, 0, "errs={errs:?}");
+        assert_eq!(mock.mounts.last().unwrap().target, "/tmp/manual");
     }
 
     #[test]

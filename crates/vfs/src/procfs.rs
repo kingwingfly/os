@@ -23,6 +23,7 @@ const ROOT_INO: u64 = 1;
 const TOP_MOUNTS_INO: u64 = 2;
 const TOP_SELF_INO: u64 = 3;
 const TOP_UPTIME_INO: u64 = 4;
+const TOP_CMDLINE_INO: u64 = 5;
 
 const TAG_TOP_DYN: u64 = 1;
 const TAG_PID_FIXED: u64 = 2;
@@ -51,6 +52,7 @@ pub enum ProcNode {
     TopMounts,
     TopSelf,
     TopUptime,
+    TopCmdline,
     TopDynamic(u16),
     PidDir(u32),
     PidMountinfo(u32),
@@ -77,6 +79,7 @@ pub fn encode_proc_ino(node: ProcNode) -> u64 {
         ProcNode::TopMounts => TOP_MOUNTS_INO,
         ProcNode::TopSelf => TOP_SELF_INO,
         ProcNode::TopUptime => TOP_UPTIME_INO,
+        ProcNode::TopCmdline => TOP_CMDLINE_INO,
         ProcNode::TopDynamic(idx) => pack(TAG_TOP_DYN, 0, idx),
         ProcNode::PidDir(pid) => pack(TAG_PID_FIXED, pid, SUB_PID_DIR),
         ProcNode::PidMountinfo(pid) => pack(TAG_PID_FIXED, pid, SUB_MOUNTINFO),
@@ -109,6 +112,9 @@ pub fn decode_proc_ino(ino: u64) -> Option<ProcNode> {
     }
     if ino == TOP_UPTIME_INO {
         return Some(ProcNode::TopUptime);
+    }
+    if ino == TOP_CMDLINE_INO {
+        return Some(ProcNode::TopCmdline);
     }
     if ino > abi::fs::JS_SAFE {
         return None;
@@ -196,6 +202,9 @@ pub trait ProcBridge {
     }
     fn uptime_secs(&self) -> u64 {
         0
+    }
+    fn cmdline(&self) -> String {
+        String::new()
     }
 }
 
@@ -419,7 +428,9 @@ impl<P: ProcProvider> ProcFs<P> {
                     caller_pid.to_string().len() as u64,
                 ))
             }
-            ProcNode::TopUptime => Ok(self.make_meta(FileType::File, 0o444, 0, 0, 0)),
+            ProcNode::TopUptime | ProcNode::TopCmdline => {
+                Ok(self.make_meta(FileType::File, 0o444, 0, 0, 0))
+            }
             ProcNode::TopDynamic(idx) => {
                 let name = self
                     .state
@@ -546,6 +557,8 @@ impl<P: ProcProvider> ProcFs<P> {
                     }
                     if name == "uptime" {
                         ProcNode::TopUptime
+                    } else if name == "cmdline" {
+                        ProcNode::TopCmdline
                     } else {
                         return Err(Errno::ENOENT);
                     }
@@ -654,6 +667,13 @@ impl<P: ProcProvider> ProcFs<P> {
             ProcNode::TopUptime => {
                 let secs = self.bridge().map_or(0, |b| b.uptime_secs());
                 Ok(format!("{secs}.00 0.00\n").into_bytes())
+            }
+            ProcNode::TopCmdline => {
+                let mut line = self.bridge().map_or_else(String::new, |b| b.cmdline());
+                if !line.ends_with('\n') {
+                    line.push('\n');
+                }
+                Ok(line.into_bytes())
             }
             ProcNode::PidStatus(pid) => {
                 let (info, snap) = self.local_snapshot(cred, pid)?;
@@ -1079,9 +1099,12 @@ impl<P: ProcProvider> Filesystem for ProcFs<P> {
                         file_type: FileType::Symlink,
                     });
                     let mut provider_has_uptime = false;
+                    let mut provider_has_cmdline = false;
                     for dyn_entry in self.provider.top_entries(cred).await? {
                         if dyn_entry.name == "uptime" {
                             provider_has_uptime = true;
+                        } else if dyn_entry.name == "cmdline" {
+                            provider_has_cmdline = true;
                         }
                         let idx = self.state.borrow_mut().top_names.intern(&dyn_entry.name)?;
                         out.push(DirEntry {
@@ -1098,6 +1121,16 @@ impl<P: ProcProvider> Filesystem for ProcFs<P> {
                             name: "uptime".into(),
                             node: NodeId {
                                 ino: TOP_UPTIME_INO,
+                                generation: GENERATION,
+                            },
+                            file_type: FileType::File,
+                        });
+                    }
+                    if !provider_has_cmdline {
+                        out.push(DirEntry {
+                            name: "cmdline".into(),
+                            node: NodeId {
+                                ino: TOP_CMDLINE_INO,
                                 generation: GENERATION,
                             },
                             file_type: FileType::File,

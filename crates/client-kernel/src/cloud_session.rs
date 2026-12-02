@@ -1024,6 +1024,14 @@ impl Kernel {
         self.boot_status_json().to_string()
     }
 
+    /// Inspect live Linux `/boot` BLS loader/entries, `/proc/cmdline`, `/etc/fstab`, and
+    /// `/etc/crypttab` state for Stage 0 boot menu and Settings. ZERO network RPCs.
+    pub async fn boot_menu_inspect(&self) -> String {
+        let vfs = self.vfs_rt.borrow().vfs.clone();
+        let snap = crate::linux_boot::inspect_boot_menu(&vfs).await;
+        serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string())
+    }
+
     /// Stage 1 -> Stage 2 standalone offline boot onto browser-local persistent `os-cowfs` `/`
     /// (`#56` L3c + `#57` L3d, Contract v2 §5). ZERO network RPCs, ZERO `RootCloudDriver`!
     pub async fn boot_cowfs_root(
@@ -2238,6 +2246,20 @@ impl Kernel {
                     .await;
             }
 
+            // Non-destructively ensure Linux `/boot` (BLS), `/etc/fstab`, `/etc/crypttab`,
+            // resolve active BLS entry & kernel descriptor, populate `/proc/cmdline`, and
+            // auto-unlock keyfile-backed `/etc/crypttab` containers into `/dev/mapper/<name>`.
+            let _active_boot_entry = crate::linux_boot::prepare_linux_boot_at_prefix(
+                &vfs,
+                "/sysroot",
+                Some(info.volume_uuid.as_str()),
+                profile.generation.as_deref(),
+                !mounted_root_rdonly && !info.ephemeral_if_unmodified,
+                opts.as_ref().and_then(|o| o.boot_entry.as_deref()),
+                opts.as_ref().and_then(|o| o.cmdline_override.as_deref()),
+            )
+            .await;
+
             // Contract §5 `switch_root` with strict error checking & pre-pivot rollback (Codex #8):
             // Retain `oldroot_fd`, `MS_MOVE` every active mount onto `/sysroot/...` recording each
             // completed move, then `chdir("/sysroot")`, `mount(".", "/", MS_MOVE)`, `chroot(".")`,
@@ -2379,6 +2401,14 @@ impl Kernel {
                         .await;
                 }
             }
+
+            // Apply local `/etc/fstab` mounts (skipping `noauto`, `_netdev`, and already-mounted
+            // targets) on `system_namespace()` BEFORE `login.tick()` clones session namespaces.
+            crate::linux_boot::mount_local_fstab_entries(
+                &vfs,
+                !mounted_root_rdonly && !info.ephemeral_if_unmodified,
+            )
+            .await;
 
             let mut rt = self.vfs_rt.borrow_mut();
             rt.usr_fs_id = usr_fs_id;
@@ -2952,7 +2982,19 @@ impl Kernel {
         root_template_json: String,
         base_json: String,
         extensions_json: JsValue,
+        boot_opts_json: Option<String>,
     ) -> Result<String, JsValue> {
+        let boot_opts: Option<BootVfsOptions> = boot_opts_json
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| {
+                fail(Error::because(
+                    Errno::EINVAL,
+                    format!("invalid boot_opts_json: {e}"),
+                ))
+            })?;
         let mut profile: BootProfile = serde_json::from_str(&boot_profile_json).map_err(|e| {
             fail(Error::because(
                 Errno::EINVAL,
@@ -3950,6 +3992,22 @@ impl Kernel {
                 fsck_report,
             ));
         }
+
+        // Prepare Linux `/boot` (BLS), `/etc/fstab`, `/etc/crypttab`, `/proc/cmdline`,
+        // `/run/os/boot-entry.json`, and auto-unlock keyfile-backed `/etc/crypttab` volumes
+        // BEFORE launching `/init` -> `switch_root` -> `/usr/bin/init`.
+        let _active_boot_entry = crate::linux_boot::prepare_linux_boot_at_prefix(
+            &vfs,
+            "/sysroot",
+            Some(info.volume_uuid.as_str()),
+            profile.generation.as_deref(),
+            !root_rdonly && !info.ephemeral_if_unmodified,
+            boot_opts.as_ref().and_then(|o| o.boot_entry.as_deref()),
+            boot_opts
+                .as_ref()
+                .and_then(|o| o.cmdline_override.as_deref()),
+        )
+        .await;
 
         {
             let mut rt = self.vfs_rt.borrow_mut();
