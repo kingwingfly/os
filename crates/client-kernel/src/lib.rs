@@ -9,7 +9,7 @@
 //!   explicit credentialed attachment)
 //! - Local `Init` reaper and `Login` session scope coordinators
 //!
-//! Remote cloud services (`CloudFs`, remote `/dev/{archive,media,present,snd}`, containers, relay)
+//! Remote cloud services (`CloudFs`, remote `/dev/{archive,media,snd}`, containers, relay)
 //! attach lazily on first remote use through `ServiceAuth v2` (`POST /api/service-auth`), fencing
 //! `(instance_id, host_proof)` and immediately revoking remote credentials on exit, `SIGKILL`,
 //! privilege drop, or login-scope end.
@@ -49,6 +49,7 @@ use abi::{
     Call, Errno, Error, Exec, InitAction, InitOwner, LocalExecutable, LoginAction, PROC_POLL_MAX,
     Placement, ProcState, SIGCONT, SIGHUP, SIGKILL, SIGTERM, SharingMode, Target,
 };
+use futures_util::lock::Mutex;
 use kernel::init::Init;
 use kernel::local_cgroups::normalize_cgroup_path;
 use kernel::login::Session as LoginSession;
@@ -60,7 +61,7 @@ use kernel::startup::{Profile as StartupProfile, Startup};
 use os_core::permissions::Identity;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use wasm_bindgen::JsCast;
@@ -112,51 +113,83 @@ pub(crate) fn now_secs() -> u64 {
     }
 }
 
-/// Generate a 32-byte (64-hex-char) high-entropy local secret (e.g. `host_proof` or random id).
-pub(crate) fn random_hex(bytes_len: usize) -> String {
-    let mut buf = vec![0u8; bytes_len];
+/// Fill the entire buffer from the platform CSPRNG or report an I/O failure.
+pub(crate) fn fill_csprng_bytes(buf: &mut [u8]) -> Result<(), Errno> {
     #[cfg(target_arch = "wasm32")]
     {
-        let mut filled = false;
-        let global = js_sys::global();
-        if let Ok(crypto) = js_sys::Reflect::get(&global, &"crypto".into())
-            && let Ok(func) = js_sys::Reflect::get(&crypto, &"getRandomValues".into())
-                .and_then(|v| v.dyn_into::<js_sys::Function>())
-        {
-            let arr = js_sys::Uint8Array::new_with_length(bytes_len as u32);
-            if func.call1(&crypto, &arr).is_ok() {
-                arr.copy_to(&mut buf);
-                filled = true;
-            }
+        let crypto =
+            js_sys::Reflect::get(&js_sys::global(), &"crypto".into()).map_err(|_| Errno::EIO)?;
+        let fill = js_sys::Reflect::get(&crypto, &"getRandomValues".into())
+            .and_then(|v| v.dyn_into::<js_sys::Function>())
+            .map_err(|_| Errno::EIO)?;
+        for chunk in buf.chunks_mut(65_536) {
+            let arr = js_sys::Uint8Array::new_with_length(chunk.len() as u32);
+            fill.call1(&crypto, &arr).map_err(|_| Errno::EIO)?;
+            arr.copy_to(chunk);
         }
-        if !filled {
-            for b in &mut buf {
-                *b = (js_sys::Math::random() * 256.0) as u8;
-            }
-        }
+        Ok(())
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), not(test), unix))]
     {
-        static CTR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let mut seed = now_secs()
-            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-            .wrapping_add(CTR.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        for chunk in buf.chunks_mut(8) {
-            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = seed;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            z ^= z >> 31;
-            let raw = z.to_le_bytes();
-            chunk.copy_from_slice(&raw[..chunk.len()]);
-        }
+        use std::io::Read;
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(buf))
+            .map_err(|_| Errno::EIO)
     }
+    #[cfg(all(not(target_arch = "wasm32"), test))]
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        for chunk in buf.chunks_mut(8) {
+            let bytes = NEXT.fetch_add(1, Ordering::Relaxed).to_le_bytes();
+            chunk.copy_from_slice(&bytes[..chunk.len()]);
+        }
+        Ok(())
+    }
+    #[cfg(all(not(target_arch = "wasm32"), not(test), not(unix)))]
+    {
+        let _ = buf;
+        Err(Errno::EIO)
+    }
+}
+
+pub(crate) fn random_hex(bytes_len: usize) -> Result<String, Errno> {
+    let mut buf = vec![0; bytes_len];
+    fill_csprng_bytes(&mut buf)?;
     let mut out = String::with_capacity(bytes_len * 2);
     for b in buf {
         use std::fmt::Write as _;
         let _ = write!(out, "{b:02x}");
     }
-    out
+    Ok(out)
+}
+
+/// The VFS ticket interfaces are infallible. Obtain the secret when opening the
+/// transport, where an entropy failure can still be returned to the caller.
+pub(crate) struct LockTickets {
+    secret: [u8; 32],
+    sequence: std::cell::Cell<u64>,
+}
+
+impl LockTickets {
+    pub(crate) fn new() -> Result<Self, Errno> {
+        let mut secret = [0; 32];
+        fill_csprng_bytes(&mut secret)?;
+        Ok(Self {
+            secret,
+            sequence: Default::default(),
+        })
+    }
+
+    pub(crate) fn next(&self) -> String {
+        let seq = self.sequence.get();
+        self.sequence
+            .set(seq.checked_add(1).expect("lock ticket sequence exhausted"));
+        let mut input = [0; 40];
+        input[..32].copy_from_slice(&self.secret);
+        input[32..].copy_from_slice(&seq.to_be_bytes());
+        image::digest(&input)
+    }
 }
 
 fn sha256_hex(input: &str) -> String {
@@ -243,6 +276,14 @@ pub(crate) async fn service_auth_request(
 pub(crate) async fn ensure_remote_attached_state(
     state: &Rc<RefCell<State>>,
 ) -> std::result::Result<(String, String), Error> {
+    let (gen_before, lock) = {
+        let s = state.borrow();
+        (s.cloud_session_gen, s.attachment_lock.clone())
+    };
+    let _guard = lock.lock().await;
+    if state.borrow().cloud_session_gen != gen_before {
+        return Err(Errno::ESTALE.into());
+    }
     let (already, instance_id, host_proof) = {
         let s = state.borrow();
         (
@@ -264,6 +305,9 @@ pub(crate) async fn ensure_remote_attached_state(
     match service_auth_request(&req).await? {
         auth_v2::Response::Attached(res) => {
             let mut s = state.borrow_mut();
+            if s.cloud_session_gen != gen_before {
+                return Err(Errno::ESTALE.into());
+            }
             s.remote_attached = true;
             s.host_epoch = res.host_epoch;
             Ok((instance_id, host_proof))
@@ -326,6 +370,15 @@ pub(crate) async fn mint_for_registry(
     mint_for_service(state, pid, ServiceMintKind::Registry { write }).await
 }
 
+fn issued_scope_fits(
+    session: &RemoteScope,
+    cap: Option<&RemoteScope>,
+    issued: &RemoteScope,
+) -> bool {
+    let allowed = cap.map(|cap| kernel::proc_table::intersect_remote_scope(session, cap));
+    allowed.as_ref().unwrap_or(session).attenuate(issued) == *issued
+}
+
 pub(crate) async fn mint_for_service(
     state: &Rc<RefCell<State>>,
     pid: u32,
@@ -340,6 +393,7 @@ pub(crate) async fn mint_for_service(
         proc_epoch,
         scope_cap,
         cloud_session,
+        session_gen,
         cloud_root_active,
     ) = {
         let s = state.borrow();
@@ -358,6 +412,7 @@ pub(crate) async fn mint_for_service(
             s.proc_account_epoch.get(&pid).copied(),
             proc.cred.allowed_remote_scope.clone(),
             s.cloud_session.clone(),
+            s.cloud_session_gen,
             s.cloud_root_active,
         )
     };
@@ -376,7 +431,11 @@ pub(crate) async fn mint_for_service(
             ServiceMintKind::NetEgress => rem.scope.has_net(),
             ServiceMintKind::Overlay => rem.scope.has_overlay(),
         };
-        if !ok {
+        if !ok
+            || scope_cap
+                .as_ref()
+                .is_some_and(|cap| cap.attenuate(&rem.scope) != rem.scope)
+        {
             return Err(Errno::EACCES.into());
         }
         return Ok(rem);
@@ -473,7 +532,8 @@ pub(crate) async fn mint_for_service(
                     .is_some_and(|d| d.contains("unknown or detached instance"))
                 && {
                     let s = state.borrow();
-                    s.remote_attached
+                    s.cloud_session_gen == session_gen
+                        && s.remote_attached
                         && !s.pending_detach
                         && s.cloud_session.as_ref().is_some_and(|cur| {
                             cur.cloud_uid == cs.cloud_uid
@@ -518,13 +578,20 @@ pub(crate) async fn mint_for_service(
     // Verify the issued cloud UID matches the active CloudSession (prevents cookie-swap escalation).
     if issued.uid != cs.cloud_uid {
         revoke_remote_tokens_state(state, vec![issued.token]).await;
-        if retried_attach {
+        if retried_attach && state.borrow().cloud_session_gen == session_gen {
+            let lock = state.borrow().attachment_lock.clone();
+            let _guard = lock.lock().await;
+            if state.borrow().cloud_session_gen != session_gen {
+                return Err(Errno::ESTALE.into());
+            }
             let _ = service_auth_request(&auth_v2::Request::DetachInstance(DetachInstance {
                 instance_id,
                 host_proof,
             }))
             .await;
-            state.borrow_mut().remote_attached = false;
+            if state.borrow().cloud_session_gen == session_gen {
+                state.borrow_mut().remote_attached = false;
+            }
         }
         return Err(Error::because(
             Errno::EACCES,
@@ -545,12 +612,14 @@ pub(crate) async fn mint_for_service(
     // privilege drop, cloud sign-out, or process exit mid-await can never be overwritten.
     let rebind_result = {
         let mut s = state.borrow_mut();
-        if s.cloud_session.as_ref().is_none_or(|cur| {
-            cur.cloud_uid != cs.cloud_uid
-                || cur.local_uid != s.account.uid
-                || cur.login_generation != s.account_epoch
-                || cur.revoked
-        }) {
+        if s.cloud_session_gen != session_gen
+            || s.cloud_session.as_ref().is_none_or(|cur| {
+                cur.cloud_uid != cs.cloud_uid
+                    || cur.local_uid != s.account.uid
+                    || cur.login_generation != s.account_epoch
+                    || cur.revoked
+            })
+        {
             Err(Errno::ENOTCONN)
         } else {
             let current_proc = s
@@ -573,7 +642,12 @@ pub(crate) async fn mint_for_service(
                     };
                     (
                         p.owner_host.clone(),
-                        p.cred.cloud_access || scope_allows_now,
+                        (p.cred.cloud_access || scope_allows_now)
+                            && issued_scope_fits(
+                                &cs.scope,
+                                p.cred.allowed_remote_scope.as_ref(),
+                                &issued.scope,
+                            ),
                         p.cred.identity.clone(),
                         p.cgroup.clone(),
                         s.proc_account_epoch.get(&pid).copied(),
@@ -597,7 +671,8 @@ pub(crate) async fn mint_for_service(
                 }
                 Some((host, _, cur_id, cur_cg, _)) => {
                     match s.table.set_cred(&host, pid, cur_id, Some(rem.clone())) {
-                        Ok(_) => Ok((
+                        Ok(displaced) => Ok((
+                            displaced,
                             cur_cg.clone(),
                             s.table.cgroups().effective_io_limit(&cur_cg),
                         )),
@@ -607,13 +682,14 @@ pub(crate) async fn mint_for_service(
             }
         }
     };
-    let (active_cgroup, io_limit) = match rebind_result {
+    let (displaced, active_cgroup, io_limit) = match rebind_result {
         Ok(pair) => pair,
         Err(errno) => {
             revoke_remote_tokens_state(state, vec![rem.token]).await;
             return Err(errno.into());
         }
     };
+    revoke_remote_tokens_state(state, displaced).await;
     if active_cgroup != cgroup || io_limit != io_at_mint {
         let _ = service_auth_request(&auth_v2::Request::SetRemoteIoQuota(RemoteIoQuota {
             instance_id,
@@ -625,6 +701,16 @@ pub(crate) async fn mint_for_service(
         }))
         .await;
     }
+    let st = state.borrow();
+    if st.cloud_session_gen != session_gen
+        || !st
+            .table
+            .proc(pid)
+            .and_then(|p| p.cred.remote.as_ref())
+            .is_some_and(|r| r.token == rem.token)
+    {
+        return Err(Errno::ESTALE.into());
+    }
     Ok(rem)
 }
 
@@ -634,15 +720,16 @@ pub(crate) async fn revoke_remote_tokens_state(state: &Rc<RefCell<State>>, token
     if tokens.is_empty() {
         return;
     }
-    let (attached, instance_id, host_proof) = {
-        let s = state.borrow();
-        (
-            s.remote_attached,
-            s.instance_id.clone(),
-            s.host_proof.clone(),
-        )
+    let (instance_id, host_proof) = {
+        let mut s = state.borrow_mut();
+        for token in &tokens {
+            if !s.pending_revocations.contains(token) {
+                s.pending_revocations.push(token.clone());
+            }
+        }
+        (s.instance_id.clone(), s.host_proof.clone())
     };
-    if !attached || cloudfs::installed("serviceAuthPost").is_err() {
+    if cloudfs::installed("serviceAuthPost").is_err() {
         return;
     }
     // Wait for any in-flight `/api/overlay/detach` requests using these tokens before revoking them.
@@ -653,13 +740,11 @@ pub(crate) async fn revoke_remote_tokens_state(state: &Rc<RefCell<State>>, token
             host_proof: host_proof.clone(),
             tokens: chunk.to_vec(),
         });
-        if service_auth_request(&req).await.is_err() {
-            let mut s = state.borrow_mut();
-            for tok in chunk {
-                if !s.pending_revocations.contains(tok) {
-                    s.pending_revocations.push(tok.clone());
-                }
-            }
+        if service_auth_request(&req).await.is_ok() {
+            state
+                .borrow_mut()
+                .pending_revocations
+                .retain(|t| !chunk.contains(t));
         }
     }
 }
@@ -765,6 +850,8 @@ pub(crate) struct State {
     pub(crate) account_epoch: u64,
     pub(crate) proc_account_epoch: HashMap<u32, u64>,
     pub(crate) cloud_session: Option<CloudSession>,
+    pub(crate) cloud_session_gen: u64,
+    attachment_lock: Rc<Mutex<()>>,
     pub(crate) cloud_root_active: bool,
     pub(crate) sudo_timestamps: BTreeMap<(u32, u32), u64>,
     pub(crate) remote_attached: bool,
@@ -1000,57 +1087,6 @@ fn validate_local_exec(local: &LocalExecutable) -> std::result::Result<(), Error
     Ok(())
 }
 
-/// Cooperative single-threaded FIFO async lock used to serialize account DB read-validate-commit
-/// operations per `Kernel` instance across `.await` points without any extra dependency.
-pub(crate) struct AccountAsyncLock {
-    locked: Cell<bool>,
-    waiters: RefCell<std::collections::VecDeque<std::task::Waker>>,
-}
-
-pub(crate) struct AccountLockGuard {
-    lock: Rc<AccountAsyncLock>,
-}
-
-impl Drop for AccountLockGuard {
-    fn drop(&mut self) {
-        self.lock.locked.set(false);
-        if let Some(waker) = self.lock.waiters.borrow_mut().pop_front() {
-            waker.wake();
-        }
-    }
-}
-
-impl AccountAsyncLock {
-    pub(crate) fn new() -> Rc<Self> {
-        Rc::new(Self {
-            locked: Cell::new(false),
-            waiters: RefCell::new(std::collections::VecDeque::new()),
-        })
-    }
-
-    pub(crate) fn acquire(self: &Rc<Self>) -> impl std::future::Future<Output = AccountLockGuard> {
-        struct Acquire(Rc<AccountAsyncLock>);
-        impl std::future::Future for Acquire {
-            type Output = AccountLockGuard;
-            fn poll(
-                self: std::pin::Pin<&mut Self>,
-                cx: &mut std::task::Context<'_>,
-            ) -> std::task::Poll<Self::Output> {
-                if !self.0.locked.get() {
-                    self.0.locked.set(true);
-                    std::task::Poll::Ready(AccountLockGuard {
-                        lock: Rc::clone(&self.0),
-                    })
-                } else {
-                    self.0.waiters.borrow_mut().push_back(cx.waker().clone());
-                    std::task::Poll::Pending
-                }
-            }
-        }
-        Acquire(Rc::clone(self))
-    }
-}
-
 #[wasm_bindgen]
 pub struct Kernel {
     state: Rc<RefCell<State>>,
@@ -1061,7 +1097,12 @@ pub struct Kernel {
     /// Unified `os_vfs::Vfs` mount/namespace/descriptor engine (vfs_engine.rs).
     vfs_rt: RefCell<vfs_engine::VfsRuntime>,
     /// Serializes account DB read-validate-publish-commit across concurrent calls.
-    account_lock: Rc<AccountAsyncLock>,
+    account_lock: Rc<Mutex<()>>,
+    esp_lock: Mutex<()>,
+    cloud_transition: Mutex<()>,
+    cloud_mount_lock: Mutex<()>,
+    tun_pending: tun_bridge::TunReservations,
+    optional_cloud_mounts: RefCell<Vec<(std::rc::Weak<vfs::MountBacking>, vfs::Handle)>>,
     exports: Rc<export_bridge::ExportBridge>,
 }
 
@@ -1069,16 +1110,16 @@ pub struct Kernel {
 impl Kernel {
     /// Create a fresh isolated client kernel instance (ZERO network RPCs).
     #[wasm_bindgen(constructor)]
-    pub fn new(boot: &str, id: &str) -> Kernel {
+    pub fn new(boot: &str, id: &str) -> Result<Kernel, JsValue> {
         let now = now_secs();
         let instance_id = if !id.is_empty() && auth_v2::valid_id(id) {
             id.to_string()
         } else if !boot.is_empty() && auth_v2::valid_id(boot) {
             boot.to_string()
         } else {
-            format!("inst-{}", random_hex(12))
+            format!("inst-{}", random_hex(12).map_err(vfs_engine::map_errno)?)
         };
-        let host_proof = random_hex(32);
+        let host_proof = random_hex(32).map_err(vfs_engine::map_errno)?;
         let boot_id = if !boot.is_empty() {
             boot.to_string()
         } else {
@@ -1106,6 +1147,8 @@ impl Kernel {
             account_epoch: 1,
             proc_account_epoch: HashMap::new(),
             cloud_session: None,
+            cloud_session_gen: 0,
+            attachment_lock: Default::default(),
             cloud_root_active: false,
             sudo_timestamps: BTreeMap::new(),
             remote_attached: false,
@@ -1128,14 +1171,19 @@ impl Kernel {
             Rc::clone(&current),
             connector.clone(),
         ));
-        Kernel {
+        Ok(Kernel {
             current,
             cloud: connector,
             state,
             vfs_rt,
-            account_lock: AccountAsyncLock::new(),
+            account_lock: Rc::default(),
+            esp_lock: Mutex::new(()),
+            cloud_transition: Mutex::new(()),
+            cloud_mount_lock: Mutex::new(()),
+            tun_pending: Default::default(),
+            optional_cloud_mounts: Default::default(),
             exports: Default::default(),
-        }
+        })
     }
 
     /// The `HostAdapter` protocol version (`"2"`).
@@ -1473,7 +1521,7 @@ impl Kernel {
                             {
                                 return Err(fail(Errno::EBUSY.into()));
                             }
-                            let rev = random_hex(8);
+                            let rev = random_hex(8).map_err(vfs_engine::map_errno)?;
                             let profile = StartupProfile::new(rev, path).map_err(fail)?;
                             state.login_profiles.insert(uid, profile.clone());
                             state.login_session.startup = Some(Startup::new(profile));
@@ -1817,7 +1865,7 @@ impl Kernel {
         let env_vec: Vec<String> = parse(env, "env")?;
         let cloud_req = local_exec.as_ref().is_none_or(|l| l.cloud);
 
-        let (prev_remote, prev_cloud, cgroup, io_at_derive) = {
+        let (prev_remote, prev_cloud, cgroup, io_at_derive, generation) = {
             let state = self.state.borrow();
             let proc = state
                 .table
@@ -1830,6 +1878,7 @@ impl Kernel {
                 proc.cred.cloud_access,
                 proc.cgroup.clone(),
                 io,
+                state.cloud_session_gen,
             )
         };
 
@@ -1881,34 +1930,51 @@ impl Kernel {
 
         let reexec_res = {
             let mut state = self.state.borrow_mut();
-            state
-                .table
-                .reexec(
-                    host,
-                    pid,
-                    ReexecSpec {
-                        path: path.into(),
-                        argv: argv_vec,
-                        env: env_vec,
-                        cwd: (!cwd.is_empty()).then(|| cwd.to_string()),
-                        runtime: Some(kernel::local_cgroups::RESOURCE_CONTRACT.into()),
-                        cloud_access: next_cloud,
-                        new_remote: derived_remote.clone(),
-                    },
-                    now_secs(),
-                )
-                .map(|(proc, mut dropped)| {
-                    if !cloud_req
-                        && let Ok(extra) =
-                            state
-                                .table
-                                .set_remote_scope_cap(host, pid, RemoteScope::default())
-                    {
-                        dropped.extend(extra);
-                    }
-                    let updated = state.table.proc(pid).cloned().unwrap_or(proc);
-                    (updated, dropped)
-                })
+            if derived_remote.as_ref().is_some_and(|derived| {
+                state.cloud_session_gen != generation
+                    || state.table.proc(pid).is_none_or(|p| {
+                        p.cred.remote != prev_remote
+                            || prev_remote.as_ref().is_none_or(|parent| {
+                                derived.uid != parent.uid
+                                    || !issued_scope_fits(
+                                        &parent.scope,
+                                        p.cred.allowed_remote_scope.as_ref(),
+                                        &derived.scope,
+                                    )
+                            })
+                    })
+            }) {
+                Err(Error::from(Errno::ESTALE))
+            } else {
+                state
+                    .table
+                    .reexec(
+                        host,
+                        pid,
+                        ReexecSpec {
+                            path: path.into(),
+                            argv: argv_vec,
+                            env: env_vec,
+                            cwd: (!cwd.is_empty()).then(|| cwd.to_string()),
+                            runtime: Some(kernel::local_cgroups::RESOURCE_CONTRACT.into()),
+                            cloud_access: next_cloud,
+                            new_remote: derived_remote.clone(),
+                        },
+                        now_secs(),
+                    )
+                    .map(|(proc, mut dropped)| {
+                        if !cloud_req
+                            && let Ok(extra) =
+                                state
+                                    .table
+                                    .set_remote_scope_cap(host, pid, RemoteScope::default())
+                        {
+                            dropped.extend(extra);
+                        }
+                        let updated = state.table.proc(pid).cloned().unwrap_or(proc);
+                        (updated, dropped)
+                    })
+            }
         };
         let (updated_proc, dropped_tokens) = match reexec_res {
             Ok(pair) => pair,
@@ -1934,20 +2000,7 @@ impl Kernel {
             meta.verified_present_image = false;
         }
         self.exports.release_process(pid).await;
-        let new_token = updated_proc.cred.remote.as_ref().map(|r| r.token.clone());
-        let id = updated_proc.cred.identity.clone();
-        let setup = async {
-            self.proc_exec_preserve(pid).await?;
-            self.proc_set_creds(
-                pid,
-                id.id,
-                id.group,
-                id.groups.into_iter().collect(),
-                new_token.clone(),
-                updated_proc.cred.cloud_access,
-            )
-        }
-        .await;
+        let setup = self.proc_exec_preserve(pid).await;
         if let Err(error) = setup {
             let _ = self.exit(pid, 126, None, host).await;
             let error = error
@@ -1958,6 +2011,18 @@ impl Kernel {
             return Err(error);
         }
 
+        // Re-read the table after exec cleanup. A sign-out or attenuation during an
+        // await must also be reflected in the VFS credentials and executor reply.
+        self.sync_vfs_proc_creds(pid);
+        let updated_proc = self
+            .state
+            .borrow()
+            .table
+            .proc(pid)
+            .filter(|p| p.state != ProcState::Zombie)
+            .cloned()
+            .ok_or_else(|| fail(Errno::ESRCH.into()))?;
+        let new_token = updated_proc.cred.remote.as_ref().map(|r| r.token.clone());
         let boot_id = self.state.borrow().boot.clone();
         let exec = Exec {
             pid,
@@ -2575,20 +2640,6 @@ impl Kernel {
         .to_string())
     }
 
-    /// Legacy batching hooks retained as no-ops (all process state is synchronous & local).
-    pub fn pending(&self) -> bool {
-        false
-    }
-    pub fn queued(&self) -> f64 {
-        0.0
-    }
-    pub fn reported(&self) -> f64 {
-        0.0
-    }
-    pub async fn flush(&self) -> Result<(), JsValue> {
-        Ok(())
-    }
-
     /// Local cgroup v2 policy operations (ZERO network RPCs except `io.max` push when remote
     /// attached or `cgroup.kill` revoking remote tokens).
     pub async fn cgroup_create(&self, path: &str) -> Result<String, JsValue> {
@@ -2730,7 +2781,7 @@ impl Kernel {
             Some(s) if !s.is_empty() && s != "null" => parse(s, "remote scope")?,
             _ => RemoteScope::full(),
         };
-        let (cgroup, io_at_mint, proc_uid, scope_cap, cs) = {
+        let (cgroup, io_at_mint, proc_uid, scope_cap, cs, generation) = {
             let state = self.state.borrow();
             let cs = state.cloud_session.clone().ok_or_else(|| {
                 fail(Error::because(
@@ -2738,7 +2789,10 @@ impl Kernel {
                     "not signed into Cloud; remote credentials unavailable",
                 ))
             })?;
-            if cs.revoked {
+            if cs.revoked
+                || cs.login_generation != state.account_epoch
+                || cs.local_uid != state.account.uid
+            {
                 return Err(fail(Error::because(
                     Errno::EACCES,
                     "cloud session tokens were revoked; sign in again",
@@ -2770,6 +2824,7 @@ impl Kernel {
                 proc.cred.identity.id,
                 proc.cred.allowed_remote_scope.clone(),
                 cs,
+                state.cloud_session_gen,
             )
         };
         let session_capped =
@@ -2805,7 +2860,7 @@ impl Kernel {
             auth_v2::Response::Cred(c) => c,
             _ => return Err(fail(Error::because(Errno::EIO, "unexpected cred reply"))),
         };
-        if issued.uid != cs.cloud_uid {
+        if issued.uid != cs.cloud_uid || !issued_scope_fits(&effective_scope, None, &issued.scope) {
             revoke_remote_tokens_state(&self.state, vec![issued.token]).await;
             return Err(fail(Error::because(
                 Errno::EACCES,
@@ -2824,10 +2879,13 @@ impl Kernel {
         };
         let bind_res = {
             let mut state = self.state.borrow_mut();
-            if state
-                .cloud_session
-                .as_ref()
-                .is_none_or(|cur| cur.cloud_uid != cs.cloud_uid)
+            if state.cloud_session_gen != generation
+                || state.cloud_session.as_ref().is_none_or(|cur| {
+                    cur.revoked
+                        || cur.cloud_uid != cs.cloud_uid
+                        || cur.login_generation != state.account_epoch
+                        || cur.local_uid != state.account.uid
+                })
             {
                 Err(Error::from(Errno::ENOTCONN))
             } else {
@@ -2837,7 +2895,12 @@ impl Kernel {
                     .filter(|p| p.state != ProcState::Zombie && p.owner_host == host)
                     .map(|p| {
                         (
-                            p.cred.cloud_access,
+                            p.cred.cloud_access
+                                && issued_scope_fits(
+                                    &cs.scope,
+                                    p.cred.allowed_remote_scope.as_ref(),
+                                    &issued.scope,
+                                ),
                             p.cred.identity.clone(),
                             p.cgroup.clone(),
                         )
@@ -2881,6 +2944,16 @@ impl Kernel {
             self.sync_remote_io_quota_for_token(&rem.token, &active_cg)
                 .await;
         }
+        let st = self.state.borrow();
+        if st.cloud_session_gen != generation
+            || st
+                .table
+                .proc(pid)
+                .and_then(|p| p.cred.remote.as_ref())
+                .is_none_or(|r| r.token != rem.token)
+        {
+            return Err(fail(Errno::ESTALE.into()));
+        }
         Ok(json!({
             "uid": rem.uid,
             "gid": rem.gid,
@@ -2902,6 +2975,7 @@ impl Kernel {
         pid: Option<u32>,
         host: &str,
     ) -> Result<String, JsValue> {
+        let session_gen = self.state.borrow().cloud_session_gen;
         if !vfs::devfs::REMOTE_DEVICE_DRIVERS.contains(&driver) {
             return Err(fail(Errno::ENODEV.into()));
         }
@@ -2974,6 +3048,9 @@ impl Kernel {
             format!("service-auth-v2:{instance_id}:{driver}")
         };
 
+        if self.state.borrow().cloud_session_gen != session_gen {
+            return Err(fail(Errno::ESTALE.into()));
+        }
         let mode = match driver {
             "archive" | "media" => 0o666,
             _ => 0o755,
@@ -2982,13 +3059,16 @@ impl Kernel {
         dev_fs
             .attach_remote(driver, mode, &scope_label)
             .map_err(|e| fail(Error::from(e)))?;
-        if driver == "snd" {
-            self.mount_remote_cloud_dev(driver).await;
-        }
         self.state
             .borrow_mut()
             .attached_devices
             .insert(driver.to_string(), scope_label.clone());
+        if driver == "snd" {
+            self.mount_remote_cloud_dev(driver).await;
+        }
+        if self.state.borrow().cloud_session_gen != session_gen {
+            return Err(fail(Errno::ESTALE.into()));
+        }
         Ok(json!({ "driver": driver, "attached": true, "scope": scope_label }).to_string())
     }
 
@@ -3006,6 +3086,14 @@ impl Kernel {
     /// Cleanly detach this instance from `ServiceAuth v2`, revoking all remote credentials and
     /// releasing its host fence immediately.
     pub async fn detach_instance(&self) -> Result<String, JsValue> {
+        let (gen_before, lock) = {
+            let st = self.state.borrow();
+            (st.cloud_session_gen, st.attachment_lock.clone())
+        };
+        let _guard = lock.lock().await;
+        if self.state.borrow().cloud_session_gen != gen_before {
+            return Err(fail(Errno::ESTALE.into()));
+        }
         let (attached, prev_pending, instance_id, host_proof) = {
             let mut s = self.state.borrow_mut();
             let attached = s.remote_attached;
@@ -3032,10 +3120,15 @@ impl Kernel {
         {
             Ok(resp) => resp,
             Err(err) => {
-                self.state.borrow_mut().pending_detach = prev_pending;
+                if self.state.borrow().cloud_session_gen == gen_before {
+                    self.state.borrow_mut().pending_detach = prev_pending;
+                }
                 return Err(fail(err));
             }
         };
+        if self.state.borrow().cloud_session_gen != gen_before {
+            return Err(fail(Errno::ESTALE.into()));
+        }
         let affected: Vec<(u32, Identity)> = {
             let mut s = self.state.borrow_mut();
             s.remote_attached = false;
@@ -4222,6 +4315,8 @@ mod tests {
             account_epoch: 1,
             proc_account_epoch: proc_epochs,
             cloud_session: None,
+            cloud_session_gen: 0,
+            attachment_lock: Default::default(),
             cloud_root_active: false,
             sudo_timestamps: std::collections::BTreeMap::new(),
             remote_attached: false,

@@ -65,6 +65,10 @@ impl BrowserVolumeTransport {
         tenant: Option<String>,
     ) -> vfs::Result<Self> {
         use abi::auth_v2::{DeriveServiceCred, RemoteScope, Request, Response};
+        let (generation, session_gen) = {
+            let s = state.borrow();
+            (s.account_epoch, s.cloud_session_gen)
+        };
         let parent_token = match &cred.token {
             Some(token) => token.clone(),
             None => {
@@ -78,7 +82,7 @@ impl BrowserVolumeTransport {
                 .token
             }
         };
-        let generation = state.borrow().account_epoch;
+
         let (instance_id, host_proof) = crate::ensure_remote_attached_state(&state)
             .await
             .map_err(|e| e.errno)?;
@@ -108,6 +112,7 @@ impl BrowserVolumeTransport {
         let valid = {
             let s = state.borrow();
             s.remote_attached
+                && s.cloud_session_gen == session_gen
                 && s.account_epoch == generation
                 && !s.pending_detach
                 && s.cloud_session
@@ -187,6 +192,9 @@ impl RemoteVolumeTransport for BrowserVolumeTransport {
             let r = fetch_volume(method, path, &fields, &js_sys::Uint8Array::from(body))
                 .await
                 .map_err(|_| Errno::ENOTCONN)?;
+            if !self.state.borrow().volume_tokens.contains(&self.token) {
+                return Err(Errno::EACCES);
+            }
             let get = |key: &str| js_sys::Reflect::get(&r, &key.into()).map_err(|_| Errno::EIO);
             Ok(RemoteHttpReply {
                 status: get("status")?.as_f64().ok_or(Errno::EIO)? as u16,

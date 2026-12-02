@@ -77,32 +77,12 @@ pub struct ExportBridge {
 
 fn random_bytes<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0u8; N];
-    #[cfg(target_arch = "wasm32")]
-    {
-        let crypto = Reflect::get(&js_sys::global(), &"crypto".into()).map_err(|_| Errno::EIO)?;
-        let get: Function = Reflect::get(&crypto, &"getRandomValues".into())
-            .map_err(|_| Errno::EIO)?
-            .dyn_into()
-            .map_err(|_| Errno::EIO)?;
-        let out = Uint8Array::new_with_length(N as u32);
-        get.call1(&crypto, &out).map_err(|_| Errno::EIO)?;
-        out.copy_to(&mut bytes);
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        use std::io::Read;
-        std::fs::File::open("/dev/urandom")
-            .and_then(|mut f| f.read_exact(&mut bytes))
-            .map_err(|_| Errno::EIO)?;
-    }
+    crate::fill_csprng_bytes(&mut bytes)?;
     Ok(bytes)
 }
 
 fn token() -> Result<String> {
-    Ok(random_bytes::<32>()?
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
+    crate::random_hex(32)
 }
 fn peer_cred(peer: PeerIdentity) -> Cred {
     let mut groups = peer

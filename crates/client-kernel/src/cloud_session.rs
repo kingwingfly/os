@@ -52,11 +52,11 @@ pub(crate) async fn ensure_dir_vfs(vfs: &Vfs, path: &str, mode: u16) -> vfs::Res
         cur.push_str(part);
         let is_last = i + 1 == parts.len();
         let m = if is_last { mode } else { 0o755 };
-        if let Ok(st) = vfs.statat(INIT, StartAnchor::Root, &cur, false).await {
-            if st.kind() != S_IFDIR {
-                return Err(Errno::ENOTDIR);
-            }
-            continue;
+        match vfs.statat(INIT, StartAnchor::Root, &cur, false).await {
+            Ok(st) if st.kind() == S_IFDIR => continue,
+            Ok(_) => return Err(Errno::ENOTDIR),
+            Err(Errno::ENOENT) => {}
+            Err(e) => return Err(e),
         }
         match vfs.mkdirat(INIT, StartAnchor::Root, &cur, m).await {
             Ok(_) | Err(Errno::EEXIST) => {
@@ -171,8 +171,61 @@ async fn populate_ephemeral_memfs(fs: &MemFs, root_template: Option<&Image>) -> 
     Ok(())
 }
 
+#[derive(Default)]
+struct Stage1BootAttempt {
+    sysroot: Option<vfs::MountId>,
+    root: Option<Rc<CowFs<JsCowfsStore, JsCowfsStore>>>,
+    root_dirty: Option<DirtyFlushGuard>,
+    esp: Option<crate::linux_boot::OpenedEsp<JsCowfsStore, JsCowfsStore>>,
+    esp_dirty: Option<DirtyFlushGuard>,
+}
+
+impl Stage1BootAttempt {
+    async fn cleanup(self, kernel: &Kernel) -> vfs::Result<()> {
+        let mut result = Ok(());
+        if let Some(id) = self.sysroot {
+            // Detach this attempt's entire subtree, including /sysroot/boot, even if a
+            // disconnected remote root can no longer resolve individual mountpoints.
+            let ns = kernel.vfs_rt.borrow().vfs.system_namespace();
+            result = ns.borrow_mut().detach_subtree(id).map(drop);
+        }
+        if let Some(fs) = self.root {
+            let (ctx, devices) = {
+                let rt = kernel.vfs_rt.borrow();
+                (rt.cowfs_ctx.clone(), rt.vblk.clone())
+            };
+            if ctx
+                .borrow_mut()
+                .active_volumes
+                .remove(&fs.current_head().volume.0)
+                .is_some()
+            {
+                let _ = devices.detach("vd0");
+            }
+            if let Err(e) = fs.close_clean().await {
+                let mut rt = kernel.vfs_rt.borrow_mut();
+                rt.root_cowfs = Some(fs);
+                rt.root_dirty_guard = self.root_dirty;
+                rt.last_shutdown = Some(json!({"clean":false,"errno":e}));
+                result = result.and(Err(e));
+            }
+        }
+        if let Some(esp) = self.esp
+            && let Err(e) = esp.fs.close_clean().await
+        {
+            let mut rt = kernel.vfs_rt.borrow_mut();
+            rt.esp_cowfs = Some(esp.fs);
+            rt.esp_dirty_guard = self.esp_dirty;
+            rt.last_shutdown = Some(json!({"clean":false,"errno":e}));
+            result = result.and(Err(e));
+        }
+        result
+    }
+}
+
 async fn teardown_sysroot_mounts(vfs: &Vfs) {
     for target in [
+        "/sysroot/boot",
         "/sysroot/mnt/public",
         "/sysroot/tmp",
         "/sysroot/usr",
@@ -390,7 +443,327 @@ fn default_asset_sizes() -> BuildAssetSizes {
     }
 }
 
+fn safe_cloud_home(home: &str, uid: u32) -> bool {
+    (uid == 0 && home == "/root")
+        || home.strip_prefix("/home/").is_some_and(|tail| {
+            tail.split('/').all(|s| {
+                !matches!(s, "" | "." | "..")
+                    && !s.contains('\\')
+                    && !s.chars().any(char::is_control)
+            })
+        })
+}
+
+async fn validate_cloud_home(vfs: &Vfs, home: &str, uid: u32) -> Result<(), Error> {
+    if !safe_cloud_home(home, uid) {
+        return Err(Errno::EACCES.into());
+    }
+    let mut path = String::from("/sysroot");
+    for component in home.split('/').skip(1) {
+        path.push('/');
+        path.push_str(component);
+        match vfs.statat(INIT, StartAnchor::Root, &path, false).await {
+            Ok(st) if st.kind() == S_IFDIR => {}
+            Ok(_) => return Err(Errno::ENOTDIR.into()),
+            Err(Errno::ENOENT) => break,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+async fn cloud_api(
+    inst_id: &str,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> Result<abi::sysroot::CloudApiIoctlResp, Error> {
+    let (global, fetch_fn) = crate::cloudfs::installed("cloudApiFetch")
+        .map_err(|_| Error::because(Errno::ENOSYS, "cloudApiFetch host bridge unavailable"))?;
+    let headers = js_sys::Object::new();
+    js_sys::Reflect::set(&headers, &"X-Process-Token".into(), &token.into())
+        .map_err(|_| Error::from(Errno::EIO))?;
+    if !inst_id.is_empty() {
+        js_sys::Reflect::set(&headers, &"X-OS-Instance".into(), &inst_id.into())
+            .map_err(|_| Error::from(Errno::EIO))?;
+    }
+    let body_js = match body {
+        Some(v) => {
+            js_sys::Reflect::set(&headers, &"Content-Type".into(), &"application/json".into())
+                .map_err(|_| Error::from(Errno::EIO))?;
+            JsValue::from_str(&v.to_string())
+        }
+        None => JsValue::NULL,
+    };
+    let args_arr = js_sys::Array::of4(
+        &JsValue::from_str(method),
+        &JsValue::from_str(path),
+        &headers.into(),
+        &body_js,
+    );
+    let promise = fetch_fn
+        .apply(&global, &args_arr)
+        .map_err(|_| Error::from(Errno::EIO))?;
+    let reply = crate::cloudfs::promised(promise)
+        .await
+        .map_err(|_| Error::from(Errno::EIO))?;
+    let status = js_sys::Reflect::get(&reply, &"status".into())
+        .ok()
+        .and_then(|v| v.as_f64())
+        .ok_or_else(|| Error::from(Errno::EIO))? as u16;
+    let text = js_sys::Reflect::get(&reply, &"text".into())
+        .ok()
+        .and_then(|v| v.as_string())
+        .unwrap_or_default();
+    let body = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({ "raw": text }));
+    Ok(abi::sysroot::CloudApiIoctlResp { status, body })
+}
+
+async fn verified_cloud_context(
+    instance: &str,
+    token: &str,
+    uid: u32,
+) -> Result<abi::sysroot::CloudContextResponse, Error> {
+    let reply = cloud_api(instance, token, "GET", "/api/cloud/context", None).await?;
+    if reply.status != 200 {
+        return Err(Error::because(
+            Errno::EACCES,
+            format!("cloud context HTTP {}", reply.status),
+        ));
+    }
+    let ctx: abi::sysroot::CloudContextResponse =
+        serde_json::from_value(reply.body).map_err(|_| Errno::EIO)?;
+    if !ctx.signed_in || ctx.uid != uid {
+        return Err(Errno::EACCES.into());
+    }
+    Ok(ctx)
+}
+
 impl Kernel {
+    async fn mount_verified_oci_sysroot(
+        &self,
+        id: &str,
+        subvol: &str,
+        read_only: bool,
+        cs: &CloudSession,
+        pid: Option<u32>,
+    ) -> Result<(vfs::MountedFs, String), Error> {
+        if !cs.scope.registry_pull {
+            return Err(Error::because(
+                Errno::EACCES,
+                "OCI boot requires registry_pull",
+            ));
+        }
+        if !read_only {
+            return Err(Error::because(
+                Errno::EROFS,
+                "OCI roots require ro until a writable overlay is available",
+            ));
+        }
+        let (instance, generation) = {
+            let st = self.state.borrow();
+            (st.instance_id.clone(), st.cloud_session_gen)
+        };
+        let ctx = verified_cloud_context(&instance, &cs.page_token, cs.cloud_uid).await?;
+        let record = ctx
+            .sysroots
+            .iter()
+            .find(|r| r.id == id && r.backing == abi::sysroot::SysrootBacking::Oci)
+            .ok_or_else(|| Error::because(Errno::ENOENT, format!("missing OCI sysroot {id}")))?;
+        let image = record
+            .image_ref
+            .as_deref()
+            .and_then(os_oci::OciReference::parse)
+            .filter(|r| r.is_digest && os_oci::parse_sha256_digest(&r.reference).is_some())
+            .ok_or_else(|| {
+                Error::because(
+                    Errno::EINVAL,
+                    format!("{id} requires a digest-pinned image_ref"),
+                )
+            })?;
+        if self.state.borrow().cloud_session_gen != generation {
+            return Err(Errno::ESTALE.into());
+        }
+        let source = format!("oci:{}@{}", image.repo, image.reference);
+        let opts = vfs::vblk::CowfsMountOptions {
+            subvol: subvol.into(),
+            ro: true,
+            ..vfs::vblk::CowfsMountOptions::parse(None)?
+        };
+        let mut cred = Cred::root();
+        if pid.is_none() {
+            cred.token = Some(cs.page_token.clone());
+        }
+        let (vblk, devfs) = {
+            let rt = self.vfs_rt.borrow();
+            (rt.vblk.clone(), rt.dev_fs.clone())
+        };
+        let mounted = crate::oci_bridge::mount_oci_cowfs(
+            &source,
+            &opts,
+            (self.state.clone(), pid, cred),
+            vblk,
+            devfs,
+        )
+        .await?;
+        if self.state.borrow().cloud_session_gen != generation {
+            return Err(Errno::ESTALE.into());
+        }
+        Ok((mounted, source))
+    }
+
+    fn boot_cloud_session_is_current(&self, generation: u64) -> bool {
+        let st = self.state.borrow();
+        st.cloud_session_gen == generation
+            && st.cloud_session.as_ref().is_some_and(|cs| {
+                !cs.revoked
+                    && cs.local_uid == st.account.uid
+                    && cs.login_generation == st.account_epoch
+            })
+    }
+
+    async fn cloud_boot_account(
+        &self,
+        vfs: &Vfs,
+        generation: u64,
+        ro: bool,
+    ) -> Result<LocalAccount, Error> {
+        let (cs, instance) = {
+            let st = self.state.borrow();
+            if st.cloud_session_gen != generation {
+                return Err(Errno::ESTALE.into());
+            }
+            (
+                st.cloud_session
+                    .clone()
+                    .filter(|cs| !cs.revoked)
+                    .ok_or(Errno::ENOTCONN)?,
+                st.instance_id.clone(),
+            )
+        };
+        let ctx = verified_cloud_context(&instance, &cs.page_token, cs.cloud_uid).await?;
+        if !kernel::accounts::valid_account_name(&ctx.username) {
+            return Err(Errno::EINVAL.into());
+        }
+        if !self.boot_cloud_session_is_current(generation) {
+            return Err(Errno::ESTALE.into());
+        }
+        match crate::local_accounts::resolve_user_at(vfs, "/sysroot", &cs.cloud_uid.to_string())
+            .await
+        {
+            Ok(acct) => {
+                if acct.uid != cs.cloud_uid || acct.user != ctx.username {
+                    return Err(Errno::EACCES.into());
+                }
+                validate_cloud_home(vfs, &acct.home, acct.uid).await?;
+                Ok(acct)
+            }
+            Err(Errno::ENOENT) => {
+                // The name may already belong to a different UID on this sysroot.
+                match crate::local_accounts::resolve_user_at(vfs, "/sysroot", &ctx.username).await {
+                    Err(Errno::ENOENT) => {}
+                    Err(e) => return Err(e.into()),
+                    Ok(_) => return Err(Errno::EACCES.into()),
+                }
+                let home = if cs.cloud_uid == 0 {
+                    "/root".into()
+                } else {
+                    format!("/home/{}", ctx.username)
+                };
+                validate_cloud_home(vfs, &home, cs.cloud_uid).await?;
+                if !self.boot_cloud_session_is_current(generation) {
+                    return Err(Errno::ESTALE.into());
+                }
+                if !ro {
+                    let parent = if cs.cloud_uid == 0 {
+                        "/sysroot"
+                    } else {
+                        "/sysroot/home"
+                    };
+                    ensure_dir_vfs(vfs, parent, 0o755).await?;
+                    let flags = abi::O_RDONLY | abi::O_DIRECTORY | abi::O_NOFOLLOW;
+                    let dir = vfs
+                        .openat(INIT, StartAnchor::Root, parent, flags, 0)
+                        .await?;
+                    let name = home.rsplit('/').next().ok_or(Errno::EINVAL)?;
+                    let result: vfs::Result<()> = async {
+                        let created = match vfs
+                            .mkdirat(INIT, StartAnchor::DirFd(dir), name, 0o750)
+                            .await
+                        {
+                            Ok(entry) => Some(entry.handle),
+                            Err(Errno::EEXIST) => None,
+                            Err(e) => return Err(e),
+                        };
+                        let fd = vfs
+                            .openat(INIT, StartAnchor::DirFd(dir), name, flags, 0)
+                            .await?;
+                        let checked = async {
+                            if !self.boot_cloud_session_is_current(generation) {
+                                return Err(Errno::ESTALE);
+                            }
+                            if let Some(handle) = created {
+                                if vfs.get_file(INIT, fd)?.handle() != &handle {
+                                    return Err(Errno::ESTALE);
+                                }
+                                vfs.fsetattr(
+                                    INIT,
+                                    fd,
+                                    &SetAttr {
+                                        uid: Some(cs.cloud_uid),
+                                        gid: Some(cs.cloud_gid),
+                                        ..Default::default()
+                                    },
+                                )
+                                .await?;
+                            } else if vfs.fstat(INIT, fd).await?.uid != cs.cloud_uid {
+                                return Err(Errno::EACCES);
+                            }
+                            Ok(())
+                        }
+                        .await;
+                        checked.and(vfs.close(INIT, fd).await)
+                    }
+                    .await;
+                    result.and(vfs.close(INIT, dir).await)?;
+                }
+                let mut groups = cs.cloud_groups.clone();
+                if !groups.contains(&cs.cloud_gid) {
+                    groups.push(cs.cloud_gid);
+                }
+                Ok(LocalAccount {
+                    uid: cs.cloud_uid,
+                    gid: cs.cloud_gid,
+                    groups,
+                    user: ctx.username.clone(),
+                    group: ctx.username,
+                    home,
+                    shell: "/bin/sh".into(),
+                    signed_in: true,
+                })
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    async fn check_committed_sign_in(&self, generation: u64, epoch: u64) -> Result<(), JsValue> {
+        {
+            let mut st = self.state.borrow_mut();
+            if st.cloud_session_gen != generation {
+                // Its replacement already drained this sign-in's token.
+                return Err(fail(Errno::ESTALE.into()));
+            }
+            if st.account_epoch == epoch {
+                return Ok(());
+            }
+            st.cloud_session_gen += 1;
+        }
+        self.invalidate_cloud_session();
+        self.flush_pending_cloud_revocations_internal().await;
+        Err(fail(Errno::ESTALE.into()))
+    }
+
     fn boot_status_json(&self) -> Value {
         let rt = self.vfs_rt.borrow();
         let st = self.state.borrow();
@@ -417,6 +790,68 @@ impl Kernel {
         })
     }
 
+    fn is_optional_cloud_mount(&self, entry: &vfs::MountEntry) -> bool {
+        entry.parent.as_ref().is_some_and(|att| {
+            self.optional_cloud_mounts
+                .borrow()
+                .iter()
+                .any(|(backing, target)| {
+                    att.mountpoint == *target && backing.ptr_eq(&Rc::downgrade(&entry.slot.backing))
+                })
+        })
+    }
+
+    fn track_optional_cloud_mount(&self, ns: &vfs::MountNamespace, id: vfs::MountId) {
+        if let Some(entry) = ns.entry(id)
+            && let Some(att) = &entry.parent
+        {
+            let mut mounts = self.optional_cloud_mounts.borrow_mut();
+            mounts.retain(|(backing, _)| backing.strong_count() != 0);
+            mounts.push((Rc::downgrade(&entry.slot.backing), att.mountpoint.clone()));
+        }
+    }
+
+    /// Drain every source of local cloud authority before yielding to the host.
+    fn invalidate_cloud_session(&self) {
+        self.unmount_cloud_fs_internal();
+        self.detach_all_remote_devices();
+        self.invalidate_cloud_credentials_only();
+    }
+
+    fn invalidate_cloud_credentials_only(&self) {
+        {
+            let mut st = self.state.borrow_mut();
+            let mut tokens = st.table.active_remote_tokens();
+            tokens.extend(std::mem::take(&mut st.volume_tokens));
+            if let Some(old) = st.cloud_session.take()
+                && !old.page_token.is_empty()
+            {
+                tokens.push(old.page_token);
+            }
+            for token in tokens {
+                st.table.drop_revoked_remote_token(&token);
+                if !st.pending_revocations.contains(&token) {
+                    st.pending_revocations.push(token);
+                }
+            }
+        }
+        let pids = self.state.borrow().table.all_pids();
+        for pid in pids {
+            self.sync_vfs_proc_creds(pid);
+        }
+        self.exports.close_relay();
+        self.hangup_all_tuns(Errno::EACCES);
+        self.cloud.clear();
+        let rt = self.vfs_rt.borrow();
+        rt.cloud_mount.clear_cached_state();
+        // Mounted namespaces may still reference these drivers. Keep tracking them
+        // so subsequent replacements invalidate their caches too.
+        for driver in rt.extra_cloud_mounts.values() {
+            driver.connector().clear();
+            driver.clear_cached_state();
+        }
+    }
+
     fn cloud_status_json(&self) -> Value {
         let st = self.state.borrow();
         let rt = self.vfs_rt.borrow();
@@ -426,7 +861,7 @@ impl Kernel {
             .borrow()
             .mounts()
             .values()
-            .any(|m| m.slot.backing.fstype == FsType::Cloud && m.root_in_fs == "/");
+            .any(|m| self.is_optional_cloud_mount(m));
         match &st.cloud_session {
             Some(cs) => json!({
                 "signed_in": true,
@@ -464,12 +899,16 @@ impl Kernel {
         &self,
         ns: &Rc<RefCell<vfs::MountNamespace>>,
     ) -> vfs::Result<()> {
+        let _guard = self.cloud_mount_lock.lock().await;
+        let generation = self.state.borrow().cloud_session_gen;
         let allowed = || {
-            self.state
-                .borrow()
-                .cloud_session
-                .as_ref()
-                .is_some_and(|cs| cs.scope.cloud_fs)
+            self.state.borrow().cloud_session_gen == generation
+                && self
+                    .state
+                    .borrow()
+                    .cloud_session
+                    .as_ref()
+                    .is_some_and(|cs| cs.scope.cloud_fs && !cs.revoked)
         };
         if !allowed() {
             return Err(Errno::ENOTCONN);
@@ -479,11 +918,7 @@ impl Kernel {
                 .borrow()
                 .mounts()
                 .values()
-                .any(|m| {
-                    m.slot.backing.fstype == FsType::Cloud
-                        && m.root_in_fs == "/"
-                        && m.slot.backing.fs.id().0 != "cloud:public-srv"
-                })
+                .any(|m| self.is_optional_cloud_mount(m))
         };
         if has_cloud(ns) {
             return Ok(());
@@ -492,7 +927,8 @@ impl Kernel {
             let rt = self.vfs_rt.borrow();
             (rt.vfs.clone(), Rc::clone(&rt.cloud_mount))
         };
-        let _ = ensure_dir_vfs(&vfs, "/mnt/cloud", 0o755).await;
+        self.with_page_scope(false, ensure_dir_vfs(&vfs, "/mnt/cloud", 0o755))
+            .await?;
         if !allowed() {
             return Err(Errno::ENOTCONN);
         }
@@ -505,26 +941,32 @@ impl Kernel {
         ));
         let mut root_cred = Cred::root();
         root_cred.umask = 0;
-        self.with_page_scope(
-            false,
-            vfs.mount_on_namespace(
-                ns,
-                &root_cred,
-                backing,
-                None,
-                "cloud",
-                "/mnt/cloud",
-                MountFlags {
-                    nosuid: true,
-                    nodev: true,
-                    ..MountFlags::default()
-                },
-                mount_flags::MS_NOSUID | mount_flags::MS_NODEV,
-                None,
-            ),
-        )
-        .await
-        .map(|_| ())
+        let id = self
+            .with_page_scope(
+                false,
+                vfs.mount_on_namespace(
+                    ns,
+                    &root_cred,
+                    backing,
+                    None,
+                    "cloud",
+                    "/mnt/cloud",
+                    MountFlags {
+                        nosuid: true,
+                        nodev: true,
+                        ..MountFlags::default()
+                    },
+                    mount_flags::MS_NOSUID | mount_flags::MS_NODEV,
+                    None,
+                ),
+            )
+            .await?;
+        self.track_optional_cloud_mount(&ns.borrow(), id);
+        if !allowed() {
+            ns.borrow_mut().detach_subtree(id)?;
+            return Err(Errno::ESTALE);
+        }
+        Ok(())
     }
 
     /// Mount optional `FsType::Cloud` at `/mnt/cloud` in `system_mnt_ns` and every active session
@@ -548,30 +990,33 @@ impl Kernel {
             if !allowed() {
                 break;
             }
-            let pending: Vec<Rc<RefCell<vfs::MountNamespace>>> =
-                {
-                    let rt = self.vfs_rt.borrow();
-                    let mut list = Vec::new();
-                    for sess in rt.sessions.values() {
-                        let already =
-                            sess.mnt_ns.borrow().mounts().values().any(|m| {
-                                m.slot.backing.fstype == FsType::Cloud && m.root_in_fs == "/"
-                            });
-                        if !already {
-                            list.push(Rc::clone(&sess.mnt_ns));
-                        }
+            let pending: Vec<Rc<RefCell<vfs::MountNamespace>>> = {
+                let rt = self.vfs_rt.borrow();
+                let mut list = Vec::new();
+                for sess in rt.sessions.values() {
+                    let already = sess
+                        .mnt_ns
+                        .borrow()
+                        .mounts()
+                        .values()
+                        .any(|m| self.is_optional_cloud_mount(m));
+                    if !already {
+                        list.push(Rc::clone(&sess.mnt_ns));
                     }
-                    if let Some(guest) = &rt.guest_page {
-                        let already =
-                            guest.mnt_ns.borrow().mounts().values().any(|m| {
-                                m.slot.backing.fstype == FsType::Cloud && m.root_in_fs == "/"
-                            });
-                        if !already {
-                            list.push(Rc::clone(&guest.mnt_ns));
-                        }
+                }
+                if let Some(guest) = &rt.guest_page {
+                    let already = guest
+                        .mnt_ns
+                        .borrow()
+                        .mounts()
+                        .values()
+                        .any(|m| self.is_optional_cloud_mount(m));
+                    if !already {
+                        list.push(Rc::clone(&guest.mnt_ns));
                     }
-                    list
-                };
+                }
+                list
+            };
             if pending.is_empty() {
                 break;
             }
@@ -611,12 +1056,7 @@ impl Kernel {
                 .borrow()
                 .mounts()
                 .iter()
-                .filter_map(|(&id, m)| {
-                    (m.slot.backing.fstype == FsType::Cloud
-                        && m.root_in_fs == "/"
-                        && m.slot.backing.fs.id().0 != "cloud:public-srv")
-                        .then_some(id)
-                })
+                .filter_map(|(&id, m)| (self.is_optional_cloud_mount(m)).then_some(id))
                 .collect();
             for id in ids {
                 let _ = ns.borrow_mut().detach_subtree(id);
@@ -743,7 +1183,19 @@ impl Kernel {
                     effective_ro,
                 )
             }
-            SysrootBacking::Cowfs | SysrootBacking::Oci => {
+            SysrootBacking::Oci => {
+                let (mounted, source) = self
+                    .mount_verified_oci_sysroot(
+                        &req.sysroot_id,
+                        "@",
+                        req.read_only,
+                        &cs,
+                        caller_pid,
+                    )
+                    .await?;
+                (mounted.backing, FsType::Cowfs, source, true)
+            }
+            SysrootBacking::Cowfs => {
                 if !cs.scope.volumes {
                     return Err(Error::because(
                         Errno::EACCES,
@@ -910,7 +1362,10 @@ impl Kernel {
                 )
                 .await
             {
-                Ok(_) => {
+                Ok(id) => {
+                    if target == "/mnt/cloud" && fstype == FsType::Cloud {
+                        self.track_optional_cloud_mount(&ns.borrow(), id);
+                    }
                     mounted_any = true;
                     self.notify_ns_changed(ns_id);
                 }
@@ -971,51 +1426,8 @@ impl Kernel {
         let rem = crate::mint_for_service(&self.state, pid, crate::ServiceMintKind::CloudControl)
             .await?;
         let inst_id = self.state.borrow().instance_id.clone();
-        let (global, fetch_fn) = crate::cloudfs::installed("cloudApiFetch")
-            .map_err(|_| Error::because(Errno::ENOSYS, "cloudApiFetch host bridge unavailable"))?;
-        let headers = js_sys::Object::new();
-        js_sys::Reflect::set(&headers, &"X-Process-Token".into(), &rem.token.into())
-            .map_err(|_| Error::from(Errno::EIO))?;
-        if !inst_id.is_empty() {
-            js_sys::Reflect::set(&headers, &"X-OS-Instance".into(), &inst_id.into())
-                .map_err(|_| Error::from(Errno::EIO))?;
-        }
-        let body_js = match req.body {
-            Some(v) => {
-                js_sys::Reflect::set(
-                    &headers,
-                    &"Content-Type".into(),
-                    &"application/json".into(),
-                )
-                .map_err(|_| Error::from(Errno::EIO))?;
-                JsValue::from_str(&v.to_string())
-            }
-            None => JsValue::NULL,
-        };
-        let args_arr = js_sys::Array::of4(
-            &JsValue::from_str(&method),
-            &JsValue::from_str(&req.path),
-            &headers.into(),
-            &body_js,
-        );
-        let promise = fetch_fn
-            .apply(&global, &args_arr)
-            .map_err(|_| Error::from(Errno::EIO))?;
-        let reply = crate::cloudfs::promised(promise)
-            .await
-            .map_err(|_| Error::from(Errno::EIO))?;
-        let status = js_sys::Reflect::get(&reply, &"status".into())
-            .ok()
-            .and_then(|v| v.as_f64())
-            .ok_or_else(|| Error::from(Errno::EIO))? as u16;
-        let text = js_sys::Reflect::get(&reply, &"text".into())
-            .ok()
-            .and_then(|v| v.as_string())
-            .unwrap_or_default();
-        let body = serde_json::from_str::<Value>(&text)
-            .unwrap_or_else(|_| json!({ "raw": text }));
-        serde_json::to_value(abi::sysroot::CloudApiIoctlResp { status, body })
-            .map_err(|_| Error::from(Errno::EIO))
+        let reply = cloud_api(&inst_id, &rem.token, &method, &req.path, req.body).await?;
+        serde_json::to_value(reply).map_err(|_| Errno::EIO.into())
     }
 }
 
@@ -1044,6 +1456,7 @@ impl Kernel {
         store: JsValue,
         boot_profile_json: Option<String>,
     ) -> Result<String, JsValue> {
+        let _guard = self.esp_lock.lock().await;
         let profile: BootProfile = match boot_profile_json.as_deref() {
             Some(s) if !s.is_empty() && s != "null" => serde_json::from_str(s)
                 .map_err(|e| fail(Error::because(Errno::EINVAL, e.to_string())))?,
@@ -1051,7 +1464,6 @@ impl Kernel {
         };
         let default_local_uuid = match &profile.root {
             RootSpec::CowFs { volume_uuid, .. } => volume_uuid.as_deref(),
-            RootSpec::Snapshot { volume_uuid, .. } => Some(volume_uuid.as_str()),
             _ => None,
         };
         let version = profile
@@ -1068,20 +1480,18 @@ impl Kernel {
             Rc::clone(&js_store),
             default_local_uuid,
             &version,
-            clock,
+            CowFsConfig::local_browser(clock).with_arena(ArenaConfig::fixed_32mib()),
         )
         .await
         .map_err(|e| fail(Error::from(e)))?;
 
-        let state = crate::linux_boot::read_esp_boot_state(
-            &opened.fs,
-            default_local_uuid,
-            &version,
-            false,
-            opened.read_only,
-        )
-        .await;
-        let _ = opened.fs.close_clean().await;
+        let state = crate::linux_boot::read_esp_boot_state(&opened.fs, None, false).await;
+        opened
+            .fs
+            .close_clean()
+            .await
+            .map_err(crate::vfs_engine::map_errno)?;
+        let state = state.map_err(fail)?;
 
         let should_show_menu = match state.loader.timeout {
             abi::boot::LoaderTimeout::MenuForce => true,
@@ -1102,8 +1512,17 @@ impl Kernel {
     }
 
     /// Stage 0 helper: durably update `default <entry_id>` inside the independent `/boot` ESP.
-    pub async fn esp_set_default(&self, store: JsValue, entry_id: String) -> Result<String, JsValue> {
-        if let Some(esp) = self.vfs_rt.borrow().esp_cowfs.clone() {
+    pub async fn esp_set_default(
+        &self,
+        store: JsValue,
+        entry_id: String,
+    ) -> Result<String, JsValue> {
+        let _guard = self.esp_lock.lock().await;
+        let esp = self.vfs_rt.borrow().esp_cowfs.clone();
+        if self.vfs_rt.borrow().esp_mount_read_only {
+            return Err(fail(Errno::EROFS.into()));
+        }
+        if let Some(esp) = esp {
             crate::linux_boot::write_esp_default(&esp, &entry_id)
                 .await
                 .map_err(|e| fail(Error::from(e)))?;
@@ -1116,19 +1535,27 @@ impl Kernel {
             Rc::clone(&js_store),
             None,
             "2.0.0-os",
-            clock,
+            CowFsConfig::local_browser(clock).with_arena(ArenaConfig::fixed_32mib()),
         )
         .await
         .map_err(|e| fail(Error::from(e)))?;
         if opened.read_only {
-            let _ = opened.fs.close_clean().await;
+            opened
+                .fs
+                .close_clean()
+                .await
+                .map_err(crate::vfs_engine::map_errno)?;
             return Err(fail(Error::because(
                 Errno::EROFS,
                 "ESP is mounted read-only (another tab holds the writer lock)",
             )));
         }
         let res = crate::linux_boot::write_esp_default(&opened.fs, &entry_id).await;
-        let _ = opened.fs.close_clean().await;
+        opened
+            .fs
+            .close_clean()
+            .await
+            .map_err(crate::vfs_engine::map_errno)?;
         res.map_err(|e| fail(Error::from(e)))?;
         Ok(json!({ "ok": true, "default": entry_id }).to_string())
     }
@@ -1143,7 +1570,12 @@ impl Kernel {
     ) -> Result<String, JsValue> {
         let entry: abi::boot::BlsEntry = serde_json::from_str(&entry_json)
             .map_err(|e| fail(Error::because(Errno::EINVAL, e.to_string())))?;
-        if let Some(esp) = self.vfs_rt.borrow().esp_cowfs.clone() {
+        let _guard = self.esp_lock.lock().await;
+        let esp = self.vfs_rt.borrow().esp_cowfs.clone();
+        if self.vfs_rt.borrow().esp_mount_read_only {
+            return Err(fail(Errno::EROFS.into()));
+        }
+        if let Some(esp) = esp {
             crate::linux_boot::save_esp_entry(&esp, &entry, set_default)
                 .await
                 .map_err(|e| fail(Error::from(e)))?;
@@ -1156,30 +1588,70 @@ impl Kernel {
             Rc::clone(&js_store),
             None,
             "2.0.0-os",
-            clock,
+            CowFsConfig::local_browser(clock).with_arena(ArenaConfig::fixed_32mib()),
         )
         .await
         .map_err(|e| fail(Error::from(e)))?;
         if opened.read_only {
-            let _ = opened.fs.close_clean().await;
+            opened
+                .fs
+                .close_clean()
+                .await
+                .map_err(crate::vfs_engine::map_errno)?;
             return Err(fail(Error::because(
                 Errno::EROFS,
                 "ESP is mounted read-only (another tab holds the writer lock)",
             )));
         }
         let res = crate::linux_boot::save_esp_entry(&opened.fs, &entry, set_default).await;
-        let _ = opened.fs.close_clean().await;
+        opened
+            .fs
+            .close_clean()
+            .await
+            .map_err(crate::vfs_engine::map_errno)?;
         res.map_err(|e| fail(Error::from(e)))?;
         Ok(json!({ "ok": true, "id": entry.id, "default": set_default }).to_string())
     }
 
-    /// Stage 1 -> Stage 2 standalone offline boot onto browser-local persistent `os-cowfs` `/`
-    /// (`#56` L3c + `#57` L3d, Contract v2 §5). ZERO network RPCs, ZERO `RootCloudDriver`!
+    /// Boot the root selected by the BLS entry on the independent local ESP.
     pub async fn boot_cowfs_root(
         &self,
         store: JsValue,
         boot_profile_json: Option<String>,
         opts_json: Option<String>,
+    ) -> Result<String, JsValue> {
+        let _esp_guard = self.esp_lock.lock().await;
+        let mut attempt = Stage1BootAttempt::default();
+        let result = self
+            .with_page_scope(
+                false,
+                self.boot_selected_root(store, boot_profile_json, opts_json, &mut attempt),
+            )
+            .await;
+        if let Err(e) = attempt.cleanup(self).await {
+            let mut rt = self.vfs_rt.borrow_mut();
+            if let Some(failure) = &mut rt.stage1_failure {
+                let detail = failure.detail.get_or_insert_with(String::new);
+                detail.push_str(&format!(" (boot cleanup: {e:?})"));
+            } else if let Some(recovery) = &mut rt.recovery {
+                recovery
+                    .message
+                    .push_str(&format!(" (boot cleanup: {e:?})"));
+            } else {
+                return Err(fail(Error::from(e)));
+            }
+            drop(rt);
+            return Ok(self.boot_status_json().to_string());
+        }
+        result
+    }
+
+    async fn boot_selected_root(
+        &self,
+        store: JsValue,
+        boot_profile_json: Option<String>,
+        opts_json: Option<String>,
+        attempt: &mut Stage1BootAttempt,
     ) -> Result<String, JsValue> {
         let mut profile: BootProfile = match boot_profile_json.as_deref() {
             Some(s) if !s.is_empty() && s != "null" => serde_json::from_str(s)
@@ -1204,10 +1676,11 @@ impl Kernel {
         let profile_bytes = serde_json::to_vec_pretty(&profile).unwrap_or_else(|_| b"{}".to_vec());
         let _ = write_file_vfs(&vfs, BOOT_PROFILE_PATH, &profile_bytes, 0o444).await;
 
+        let initial_profile = profile.clone();
         let enter_recovery =
             |reason: RecoveryReason, vol: Option<String>, snaps: Vec<String>, msg: String| {
                 let mut rt = self.vfs_rt.borrow_mut();
-                rt.boot_profile = profile.clone();
+                rt.boot_profile = initial_profile.clone();
                 rt.boot_stage = BootStage::Stage1Recovery;
                 rt.recovery = Some(RecoveryState {
                     reason,
@@ -1242,11 +1715,8 @@ impl Kernel {
             None => None,
         };
 
-        let mut opened_cowfs: Option<Rc<CowFs<JsCowfsStore, JsCowfsStore>>> = None;
-        let mut opened_dirty_guard: Option<DirtyFlushGuard> = None;
         let mut opened_ro_home_cowfs: Option<Rc<dyn Filesystem>> = None;
-        let mut opened_esp: Option<crate::linux_boot::OpenedEsp<JsCowfsStore, JsCowfsStore>> = None;
-        let mut opened_esp_dirty_guard: Option<DirtyFlushGuard> = None;
+        let mut mounted_remote = None;
         let mut mounted_root_fs: Option<Rc<dyn Filesystem>> = None;
         let mut mounted_root_fstype = FsType::Cowfs;
         let mut mounted_root_rdonly = false;
@@ -1256,7 +1726,11 @@ impl Kernel {
         let mut banners: Vec<String> = Vec::new();
 
         // Clear any prior Stage 1 failure before starting a fresh boot attempt.
-        self.vfs_rt.borrow_mut().stage1_failure = None;
+        {
+            let mut rt = self.vfs_rt.borrow_mut();
+            rt.stage1_failure = None;
+            rt.recovery = None;
+        }
 
         let version = profile
             .generation
@@ -1267,91 +1741,13 @@ impl Kernel {
 
         let default_local_uuid_hint = match &profile.root {
             RootSpec::CowFs { volume_uuid, .. } => volume_uuid.as_deref(),
-            RootSpec::Snapshot { volume_uuid, .. } => Some(volume_uuid.as_str()),
             _ => None,
         };
 
         // 0. Open the independent local `/boot` ESP volume (`os-esp-boot-v1`) FIRST before
         //    touching any root `/` volume (#128).
         let clock: Rc<dyn Fn() -> abi::fs::Timespec> = Rc::new(now_timespec);
-        let esp_boot_state = match crate::linux_boot::open_or_create_esp(
-            Rc::clone(&js_store),
-            Rc::clone(&js_store),
-            default_local_uuid_hint,
-            &version,
-            Rc::clone(&clock),
-        )
-        .await
-        {
-            Ok(esp) => {
-                if !esp.read_only {
-                    let esp_ref = Rc::clone(&esp.fs);
-                    let (_cfg, binder) = bind_dirty_flush_timer::<JsCowfsStore, JsCowfsStore>(
-                        CowFsConfig::local_browser(Rc::clone(&clock)),
-                    );
-                    opened_esp_dirty_guard = Some(binder.attach(&esp_ref));
-                }
-                let st = crate::linux_boot::read_esp_boot_state(
-                    &esp.fs,
-                    default_local_uuid_hint,
-                    &version,
-                    true,
-                    esp.read_only,
-                )
-                .await;
-                opened_esp = Some(esp);
-                Some(st)
-            }
-            Err(_) => None,
-        };
-
-        // Resolve the active BLS entry & effective cmdline from Stage 0 selection:
-        // explicit preset override > explicit boot_entry ID > ESP oneshot/default > default local.
-        let mut chosen_bls_entry = if let Some(preset) =
-            opts.as_ref().and_then(|o| o.boot_entry_override.clone())
-        {
-            preset
-        } else if let Some(ov_id) = opts
-            .as_ref()
-            .and_then(|o| o.boot_entry.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            esp_boot_state
-                .as_ref()
-                .and_then(|s| s.entries.iter().find(|e| e.id == ov_id).cloned())
-                .unwrap_or_else(|| {
-                    esp_boot_state
-                        .as_ref()
-                        .map(|s| s.selected.clone())
-                        .unwrap_or_else(|| {
-                            abi::boot::default_local_bls_entry(default_local_uuid_hint, &version)
-                        })
-                })
-        } else {
-            esp_boot_state
-                .as_ref()
-                .map(|s| s.selected.clone())
-                .unwrap_or_else(|| {
-                    abi::boot::default_local_bls_entry(default_local_uuid_hint, &version)
-                })
-        };
-        let chosen_oneshot_used = esp_boot_state
-            .as_ref()
-            .is_some_and(|s| s.oneshot_used && s.selected.id == chosen_bls_entry.id);
-        let mut effective_cmdline = match opts
-            .as_ref()
-            .and_then(|o| o.cmdline_override.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(custom) => format!("BOOT_IMAGE={} {custom}", chosen_bls_entry.kernel_path()),
-            None => chosen_bls_entry.full_proc_cmdline(),
-        };
-        let init_path = abi::boot::parse_init_from_cmdline(&effective_cmdline);
-
         // Helper to fail Stage 1 cleanly back into Stage 0 Boot Menu without silently falling back.
-        let initial_profile = profile.clone();
         let fail_to_stage0 = |kind: abi::boot::Stage1FailureKind,
                               message: String,
                               detail: Option<String>,
@@ -1371,10 +1767,113 @@ impl Kernel {
             self.boot_status_json().to_string()
         };
 
-        if profile.recovery {
-            if let Some(esp) = opened_esp.take() {
-                let _ = esp.fs.close_clean().await;
+        let boot_opts = opts.as_ref();
+        let preset = boot_opts.and_then(|o| o.boot_entry_override.as_ref());
+        let explicit_entry_id = boot_opts
+            .and_then(|o| o.boot_entry.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let requested_label = preset.map(|p| p.id.as_str()).or(explicit_entry_id);
+        let custom_cmdline = boot_opts.and_then(|o| o.cmdline_override.as_deref());
+        if let Some(p) = preset
+            && !abi::boot::valid_bls_entry_id(&p.id)
+        {
+            return Ok(fail_to_stage0(
+                abi::boot::Stage1FailureKind::NotBootable,
+                "Invalid Stage 0 boot entry preset identifier.".into(),
+                Some(p.id.clone()),
+                None,
+                p.id.clone(),
+            ));
+        }
+        let (esp_cfg, binder) = bind_dirty_flush_timer(
+            CowFsConfig::local_browser(clock.clone()).with_arena(ArenaConfig::fixed_32mib()),
+        );
+        let esp = match crate::linux_boot::open_or_create_esp(
+            js_store.clone(),
+            js_store.clone(),
+            default_local_uuid_hint,
+            &version,
+            esp_cfg,
+        )
+        .await
+        {
+            Ok(esp) => esp,
+            Err(e) => {
+                return Ok(fail_to_stage0(
+                    abi::boot::Stage1FailureKind::MountFailed,
+                    format!("Cannot open /boot ESP ({e:?})."),
+                    Some(format!("{}: {e:?}", abi::boot::ESP_VOLUME_ID)),
+                    None,
+                    requested_label.unwrap_or_default().into(),
+                ));
             }
+        };
+        if !esp.read_only {
+            attempt.esp_dirty = Some(binder.attach(&esp.fs));
+        }
+        let esp = attempt.esp.insert(esp);
+        let state = match crate::linux_boot::read_esp_boot_state(
+            &esp.fs,
+            if preset.is_some() {
+                None
+            } else {
+                explicit_entry_id
+            },
+            preset.is_some() || custom_cmdline.is_some(),
+        )
+        .await
+        {
+            Ok(state) => state,
+            Err(e) => {
+                return Ok(fail_to_stage0(
+                    abi::boot::Stage1FailureKind::NotBootable,
+                    "Cannot select a boot entry from the ESP.".into(),
+                    Some(e.to_string()),
+                    None,
+                    requested_label.unwrap_or_default().into(),
+                ));
+            }
+        };
+        let chosen_bls_entry = preset.unwrap_or(&state.selected);
+        let chosen_oneshot_used = preset.is_none() && state.oneshot_used;
+        let effective_cmdline =
+            crate::linux_boot::effective_cmdline(chosen_bls_entry, custom_cmdline);
+        let init_path = abi::boot::parse_init_from_cmdline(&effective_cmdline);
+        let parsed_bls_target = match abi::boot::parse_root_target_from_cmdline(&effective_cmdline)
+        {
+            Ok(target) => target,
+            Err(e) => {
+                return Ok(fail_to_stage0(
+                    abi::boot::Stage1FailureKind::NotBootable,
+                    "Invalid boot entry command line.".into(),
+                    Some(e),
+                    Some(effective_cmdline),
+                    chosen_bls_entry.id.clone(),
+                ));
+            }
+        };
+        let kernel_desc = match crate::linux_boot::read_esp_kernel_descriptor(
+            &esp.fs,
+            &chosen_bls_entry.kernel_path(),
+        )
+        .await
+        {
+            Ok(kernel) => kernel,
+            Err(e) => {
+                return Ok(fail_to_stage0(
+                    abi::boot::Stage1FailureKind::NotBootable,
+                    format!(
+                        "Cannot boot kernel {} ({e:?}).",
+                        chosen_bls_entry.kernel_path()
+                    ),
+                    Some(format!("{e:?}")),
+                    None,
+                    chosen_bls_entry.id.clone(),
+                ));
+            }
+        };
+        if profile.recovery {
             let vol = match &profile.root {
                 RootSpec::CowFs { volume_uuid, .. } => volume_uuid.clone(),
                 RootSpec::Snapshot { volume_uuid, .. } => Some(volume_uuid.clone()),
@@ -1398,323 +1897,329 @@ impl Kernel {
             ));
         }
 
-        // Determine if the selected BLS entry targets a Cloud root, alternate local subvol,
-        // or ephemeral root (when `profile.root` is normal `RootSpec::CowFs`).
-        let parsed_bls_target = if matches!(profile.root, RootSpec::CowFs { .. }) {
-            abi::boot::parse_root_target_from_cmdline(&effective_cmdline).ok()
-        } else {
-            None
-        };
+        if let Err(e) = crate::linux_boot::consume_esp_oneshot(&esp.fs, &state).await {
+            return Ok(fail_to_stage0(
+                abi::boot::Stage1FailureKind::MountFailed,
+                format!("Cannot commit {} ({e:?}).", abi::boot::BOOT_ONESHOT_PATH),
+                Some(format!("{e:?}")),
+                None,
+                chosen_bls_entry.id.clone(),
+            ));
+        }
         let mut target_local_subvol = "@".to_string();
         let mut target_local_ro = false;
-        let mut target_local_uuid_override: Option<String> = None;
-        let mut legacy_boot_migration_candidate = false;
-
-        if let Some(ref target) = parsed_bls_target {
-            match target {
-                abi::boot::RootTarget::CowfsLocal {
-                    volume_uuid,
-                    subvol,
-                    read_only,
-                } => {
-                    target_local_subvol = subvol.clone();
-                    target_local_ro = *read_only;
-                    target_local_uuid_override = volume_uuid.clone();
-                }
-                abi::boot::RootTarget::CloudFs {
-                    org_slug,
-                    namespace_slug,
-                    slug,
-                    read_only,
-                } => {
-                    let sr_id = format!("sr:{org_slug}:{namespace_slug}:{slug}");
-                    let root_spec_str = format!("cloudfs:{sr_id}");
-                    let cs = match self
-                        .state
-                        .borrow()
-                        .cloud_session
-                        .clone()
-                        .filter(|cs| !cs.revoked)
-                    {
-                        Some(cs) => cs,
-                        None => {
-                            if let Some(esp) = opened_esp.take() {
-                                let _ = esp.fs.close_clean().await;
-                            }
-                            return Ok(fail_to_stage0(
-                                abi::boot::Stage1FailureKind::CloudAuthRequired,
-                                format!(
-                                    "Sign in to Cloud to boot sysroot {org_slug}/{namespace_slug}/{slug}."
-                                ),
-                                Some("no active Cloud session".into()),
-                                Some(root_spec_str),
-                                chosen_bls_entry.id.clone(),
-                            ));
-                        }
-                    };
-                    if !cs.scope.cloud_fs {
-                        if let Some(esp) = opened_esp.take() {
-                            let _ = esp.fs.close_clean().await;
-                        }
+        let mut local_spec = profile.root.clone();
+        let mut may_provision = false;
+        let mut explicit_alt_uuid = false;
+        let boot_cloud_gen = self.state.borrow().cloud_session_gen;
+        match &parsed_bls_target {
+            abi::boot::RootTarget::CowfsLocal {
+                volume_uuid,
+                subvol,
+                read_only,
+            } => {
+                target_local_subvol = subvol.clone();
+                target_local_ro = *read_only;
+                if let Some(id) = volume_uuid {
+                    if !abi::auth_v2::valid_id(id) {
                         return Ok(fail_to_stage0(
-                            abi::boot::Stage1FailureKind::CloudAccessDenied,
-                            format!(
-                                "Cloud session scope does not permit CloudFS access for {org_slug}/{namespace_slug}/{slug}."
-                            ),
-                            Some("scope.cloud_fs=false".into()),
-                            Some(root_spec_str),
-                            chosen_bls_entry.id.clone(),
-                        ));
-                    }
-                    let driver = if sr_id == abi::sysroot::DEFAULT_SYSROOT_ID {
-                        Rc::clone(&self.vfs_rt.borrow().cloud_mount)
-                    } else {
-                        let mut rt = self.vfs_rt.borrow_mut();
-                        let base = Rc::clone(&rt.cloud_mount);
-                        rt.extra_cloud_mounts
-                            .entry(sr_id.clone())
-                            .or_insert_with(|| base.spawn_sysroot_driver(sr_id.clone()))
-                            .clone()
-                    };
-                    match self.with_page_scope(false, driver.statfs(&Cred::root())).await {
-                        Ok(_) => {}
-                        Err(errno) => {
-                            if sr_id != abi::sysroot::DEFAULT_SYSROOT_ID {
-                                self.vfs_rt.borrow_mut().extra_cloud_mounts.remove(&sr_id);
-                            }
-                            if let Some(esp) = opened_esp.take() {
-                                let _ = esp.fs.close_clean().await;
-                            }
-                            let kind = match errno {
-                                Errno::EACCES | Errno::EPERM => {
-                                    abi::boot::Stage1FailureKind::CloudAccessDenied
-                                }
-                                _ => abi::boot::Stage1FailureKind::CloudOffline,
-                            };
-                            return Ok(fail_to_stage0(
-                                kind,
-                                format!(
-                                    "Cannot reach CloudFS sysroot {org_slug}/{namespace_slug}/{slug} ({errno:?})."
-                                ),
-                                Some(format!("statfs failed: {errno:?}")),
-                                Some(root_spec_str),
-                                chosen_bls_entry.id.clone(),
-                            ));
-                        }
-                    }
-                    mounted_root_fs = Some(driver as Rc<dyn Filesystem>);
-                    mounted_root_fstype = FsType::Cloud;
-                    mounted_root_rdonly = *read_only || cs.scope.sysroot_ro;
-                    mounted_root_is_cloud = true;
-                    mounted_root_source = format!("cloudfs:{sr_id}");
-                    info_opt = Some(MountedRootInfo {
-                        fstype: "cloudfs".into(),
-                        volume_uuid: sr_id,
-                        forked_from: None,
-                        base_epoch: 0,
-                        ephemeral_if_unmodified: false,
-                        first_boot_seeded: false,
-                        writer_mode: BootWriterMode::Exclusive,
-                        mounted_at: now_secs(),
-                    });
-                }
-                abi::boot::RootTarget::RemoteCowfs {
-                    org_slug,
-                    namespace_slug,
-                    slug,
-                    subvol,
-                    read_only,
-                }
-                | abi::boot::RootTarget::Oci {
-                    org_slug,
-                    namespace_slug,
-                    slug,
-                    subvol,
-                    read_only,
-                } => {
-                    let is_oci = matches!(target, abi::boot::RootTarget::Oci { .. });
-                    let sr_id = format!("sr:{org_slug}:{namespace_slug}:{slug}");
-                    let root_spec_str = format!(
-                        "{}:{sr_id}",
-                        if is_oci { "oci" } else { "cowfs" }
-                    );
-                    let cs = match self
-                        .state
-                        .borrow()
-                        .cloud_session
-                        .clone()
-                        .filter(|cs| !cs.revoked)
-                    {
-                        Some(cs) => cs,
-                        None => {
-                            if let Some(esp) = opened_esp.take() {
-                                let _ = esp.fs.close_clean().await;
-                            }
-                            return Ok(fail_to_stage0(
-                                abi::boot::Stage1FailureKind::CloudAuthRequired,
-                                format!(
-                                    "Sign in to Cloud to boot remote volume sysroot {org_slug}/{namespace_slug}/{slug}."
-                                ),
-                                Some("no active Cloud session".into()),
-                                Some(root_spec_str),
-                                chosen_bls_entry.id.clone(),
-                            ));
-                        }
-                    };
-                    if !cs.scope.volumes || cs.page_token.is_empty() {
-                        if let Some(esp) = opened_esp.take() {
-                            let _ = esp.fs.close_clean().await;
-                        }
-                        return Ok(fail_to_stage0(
-                            abi::boot::Stage1FailureKind::CloudAccessDenied,
-                            format!(
-                                "Cloud session scope does not permit remote volume boot for {org_slug}/{namespace_slug}/{slug}."
-                            ),
-                            Some("scope.volumes=false".into()),
-                            Some(root_spec_str),
-                            chosen_bls_entry.id.clone(),
-                        ));
-                    }
-                    let vol_id = opts
-                        .as_ref()
-                        .and_then(|o| o.cloud_volume_id.clone())
-                        .unwrap_or_else(|| format!("sr-{org_slug}-{namespace_slug}-{slug}"));
-                    let tenant = opts
-                        .as_ref()
-                        .and_then(|o| o.cloud_tenant.clone())
-                        .unwrap_or_else(|| format!("org-{org_slug}"));
-                    let mut cred = Cred::root();
-                    cred.token = Some(cs.page_token.clone());
-                    let mount_ro = *read_only || cs.scope.sysroot_ro || cs.scope.volumes_ro;
-                    let mount_opts = vfs::vblk::CowfsMountOptions {
-                        subvol: subvol.clone(),
-                        ro: mount_ro,
-                        excl: false,
-                        refresh: false,
-                        remote: true,
-                        takeover: false,
-                        tenant: Some(tenant),
-                    };
-                    let (vblk, devfs, cowfs_ctx) = {
-                        let rt = self.vfs_rt.borrow();
-                        (
-                            Rc::clone(&rt.vblk),
-                            Rc::clone(&rt.dev_fs),
-                            Rc::clone(&rt.cowfs_ctx),
-                        )
-                    };
-                    let remote_src = format!("remote:volume:{vol_id}");
-                    match crate::remote_volume_bridge::mount_remote_cowfs(
-                        (&remote_src, None),
-                        &mount_opts,
-                        mount_ro,
-                        (self.state.clone(), None, cred),
-                        vblk,
-                        devfs,
-                        cowfs_ctx,
-                    )
-                    .await
-                    {
-                        Ok(mounted) => {
-                            mounted_root_fs = Some(mounted.backing.fs.clone());
-                            mounted_root_fstype = FsType::Cowfs;
-                            mounted_root_rdonly = mount_ro;
-                            mounted_root_is_cloud = true;
-                            mounted_root_source = format!(
-                                "{}:{sr_id}",
-                                if is_oci { "oci" } else { "remote-cowfs" }
-                            );
-                            info_opt = Some(MountedRootInfo {
-                                fstype: if is_oci { "oci-cowfs" } else { "remote-cowfs" }.into(),
-                                volume_uuid: sr_id,
-                                forked_from: None,
-                                base_epoch: 0,
-                                ephemeral_if_unmodified: false,
-                                first_boot_seeded: false,
-                                writer_mode: BootWriterMode::Exclusive,
-                                mounted_at: now_secs(),
-                            });
-                        }
-                        Err(errno) => {
-                            if let Some(esp) = opened_esp.take() {
-                                let _ = esp.fs.close_clean().await;
-                            }
-                            let kind = match errno {
-                                Errno::ENOENT => abi::boot::Stage1FailureKind::VolumeMissing,
-                                Errno::EACCES | Errno::EPERM => {
-                                    abi::boot::Stage1FailureKind::CloudAccessDenied
-                                }
-                                _ => abi::boot::Stage1FailureKind::CloudOffline,
-                            };
-                            return Ok(fail_to_stage0(
-                                kind,
-                                format!(
-                                    "Cannot mount remote sysroot volume {org_slug}/{namespace_slug}/{slug} ({errno:?})."
-                                ),
-                                Some(format!("mount_remote_cowfs failed: {errno:?}")),
-                                Some(root_spec_str),
-                                chosen_bls_entry.id.clone(),
-                            ));
-                        }
-                    }
-                }
-                abi::boot::RootTarget::Ephemeral => {
-                    let eph_fs = Rc::new(MemFs::new(
-                        FsId("tmpfs:ephemeral-root".to_string()),
-                        4,
-                        0,
-                        0,
-                        0o755,
-                        Box::new(|| {
-                            let ts = now_timespec();
-                            (ts.sec, ts.nsec)
-                        }),
-                    ));
-                    if let Err(e) =
-                        populate_ephemeral_memfs(&eph_fs, parsed_root_template.as_ref()).await
-                    {
-                        if let Some(esp) = opened_esp.take() {
-                            let _ = esp.fs.close_clean().await;
-                        }
-                        return Ok(fail_to_stage0(
-                            abi::boot::Stage1FailureKind::MountFailed,
-                            format!("Failed to populate ephemeral root ({e:?})."),
+                            abi::boot::Stage1FailureKind::NotBootable,
+                            "Invalid local volume identifier.".into(),
+                            Some(id.clone()),
                             None,
-                            Some("tmpfs:ephemeral".into()),
                             chosen_bls_entry.id.clone(),
                         ));
                     }
-                    mounted_root_fs = Some(eph_fs as Rc<dyn Filesystem>);
-                    mounted_root_fstype = FsType::TmpFs;
-                    mounted_root_source = "tmpfs:ephemeral".into();
-                    info_opt = Some(MountedRootInfo {
-                        fstype: "tmpfs".into(),
-                        volume_uuid: "ephemeral".into(),
-                        forked_from: None,
-                        base_epoch: 0,
-                        ephemeral_if_unmodified: true,
-                        first_boot_seeded: true,
-                        writer_mode: BootWriterMode::ForkOnBusy,
-                        mounted_at: now_secs(),
-                    });
+                    let writer_mode = match profile.root {
+                        RootSpec::CowFs { writer_mode, .. } => writer_mode,
+                        _ => BootWriterMode::Exclusive,
+                    };
+                    explicit_alt_uuid = !matches!(
+                        &profile.root,
+                        RootSpec::CowFs { volume_uuid: Some(cur), .. } if cur == id
+                    );
+                    may_provision = profile.pending_provision
+                        && matches!(&profile.root,
+                                RootSpec::CowFs { volume_uuid: Some(pending), .. } if pending == id);
+                    local_spec = RootSpec::CowFs {
+                        volume_uuid: Some(id.clone()),
+                        writer_mode,
+                    };
+                } else if let RootSpec::CowFs { volume_uuid, .. } = &profile.root {
+                    may_provision = profile.pending_provision || volume_uuid.is_none();
                 }
             }
-        }
+            abi::boot::RootTarget::CloudFs {
+                org_slug,
+                namespace_slug,
+                slug,
+                read_only,
+            } => {
+                let sr_id = format!("sr:{org_slug}:{namespace_slug}:{slug}");
+                let root_spec_str = format!("cloudfs:{sr_id}");
+                let cs = match self
+                    .state
+                    .borrow()
+                    .cloud_session
+                    .clone()
+                    .filter(|cs| !cs.revoked)
+                {
+                    Some(cs) => cs,
+                    None => {
+                        return Ok(fail_to_stage0(
+                            abi::boot::Stage1FailureKind::CloudAuthRequired,
+                            format!(
+                                "Sign in to Cloud to boot sysroot {org_slug}/{namespace_slug}/{slug}."
+                            ),
+                            Some("no active Cloud session".into()),
+                            Some(root_spec_str),
+                            chosen_bls_entry.id.clone(),
+                        ));
+                    }
+                };
+                if !cs.scope.cloud_fs {
+                    return Ok(fail_to_stage0(
+                        abi::boot::Stage1FailureKind::CloudAccessDenied,
+                        format!(
+                            "Cloud session scope does not permit CloudFS access for {org_slug}/{namespace_slug}/{slug}."
+                        ),
+                        Some("scope.cloud_fs=false".into()),
+                        Some(root_spec_str),
+                        chosen_bls_entry.id.clone(),
+                    ));
+                }
+                let driver = if sr_id == abi::sysroot::DEFAULT_SYSROOT_ID {
+                    Rc::clone(&self.vfs_rt.borrow().cloud_mount)
+                } else {
+                    let mut rt = self.vfs_rt.borrow_mut();
+                    let base = Rc::clone(&rt.cloud_mount);
+                    rt.extra_cloud_mounts
+                        .entry(sr_id.clone())
+                        .or_insert_with(|| base.spawn_sysroot_driver(sr_id.clone()))
+                        .clone()
+                };
+                match self
+                    .with_page_scope(false, driver.statfs(&Cred::root()))
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(errno) => {
+                        if sr_id != abi::sysroot::DEFAULT_SYSROOT_ID {
+                            self.vfs_rt.borrow_mut().extra_cloud_mounts.remove(&sr_id);
+                        }
 
-        if mounted_root_fs.is_none() {
-        match profile.root.clone() {
-            RootSpec::CloudOptIn { .. } => {
-                return Ok(enter_recovery(
-                    RecoveryReason::IoError {
-                        errno: "EOPNOTSUPP".into(),
-                        detail: "Standalone boot requires a local CowFs, Snapshot, or Ephemeral root".into(),
-                    },
-                    None,
-                    Vec::new(),
-                    "Standalone offline boot requires a local os-cowfs, snapshot, or ephemeral root.".into(),
-                ));
+                        let kind = match errno {
+                            Errno::EACCES | Errno::EPERM => {
+                                abi::boot::Stage1FailureKind::CloudAccessDenied
+                            }
+                            _ => abi::boot::Stage1FailureKind::CloudOffline,
+                        };
+                        return Ok(fail_to_stage0(
+                            kind,
+                            format!(
+                                "Cannot reach CloudFS sysroot {org_slug}/{namespace_slug}/{slug} ({errno:?})."
+                            ),
+                            Some(format!("statfs failed: {errno:?}")),
+                            Some(root_spec_str),
+                            chosen_bls_entry.id.clone(),
+                        ));
+                    }
+                }
+                mounted_root_fs = Some(driver as Rc<dyn Filesystem>);
+                mounted_root_fstype = FsType::Cloud;
+                mounted_root_rdonly = *read_only || cs.scope.sysroot_ro;
+                mounted_root_is_cloud = true;
+                mounted_root_source = format!("cloudfs:{sr_id}");
+                info_opt = Some(MountedRootInfo {
+                    fstype: "cloudfs".into(),
+                    volume_uuid: sr_id,
+                    forked_from: None,
+                    base_epoch: 0,
+                    ephemeral_if_unmodified: false,
+                    first_boot_seeded: false,
+                    writer_mode: BootWriterMode::Exclusive,
+                    mounted_at: now_secs(),
+                });
             }
-            RootSpec::Ephemeral => {
+            abi::boot::RootTarget::Oci {
+                org_slug,
+                namespace_slug,
+                slug,
+                subvol,
+                read_only,
+            } => {
+                let id = format!("sr:{org_slug}:{namespace_slug}:{slug}");
+                let root = format!("oci:{id}");
+                let cs = self
+                    .state
+                    .borrow()
+                    .cloud_session
+                    .clone()
+                    .filter(|cs| !cs.revoked);
+                let Some(cs) = cs else {
+                    return Ok(fail_to_stage0(
+                        abi::boot::Stage1FailureKind::CloudAuthRequired,
+                        "Sign in to boot an OCI sysroot.".into(),
+                        None,
+                        Some(root),
+                        chosen_bls_entry.id.clone(),
+                    ));
+                };
+                match self
+                    .mount_verified_oci_sysroot(&id, subvol, *read_only, &cs, None)
+                    .await
+                {
+                    Ok((mounted, source)) => {
+                        mounted_remote = Some(mounted);
+                        mounted_root_source = source;
+                    }
+                    Err(e) => {
+                        return Ok(fail_to_stage0(
+                            match e.errno {
+                                Errno::EACCES | Errno::EPERM => {
+                                    abi::boot::Stage1FailureKind::CloudAccessDenied
+                                }
+                                Errno::ENOENT => abi::boot::Stage1FailureKind::VolumeMissing,
+                                _ => abi::boot::Stage1FailureKind::MountFailed,
+                            },
+                            e.to_string(),
+                            Some(format!("{:?}", e.errno)),
+                            Some(root),
+                            chosen_bls_entry.id.clone(),
+                        ));
+                    }
+                }
+                mounted_root_rdonly = true;
+                mounted_root_is_cloud = true;
+                info_opt = Some(MountedRootInfo {
+                    fstype: "oci-cowfs".into(),
+                    volume_uuid: id,
+                    forked_from: None,
+                    base_epoch: 0,
+                    ephemeral_if_unmodified: false,
+                    first_boot_seeded: false,
+                    writer_mode: BootWriterMode::Exclusive,
+                    mounted_at: now_secs(),
+                });
+            }
+            abi::boot::RootTarget::RemoteCowfs {
+                org_slug,
+                namespace_slug,
+                slug,
+                subvol,
+                read_only,
+            } => {
+                let sr_id = format!("sr:{org_slug}:{namespace_slug}:{slug}");
+                let root_spec_str = format!("cowfs:{sr_id}");
+                let cs = match self
+                    .state
+                    .borrow()
+                    .cloud_session
+                    .clone()
+                    .filter(|cs| !cs.revoked)
+                {
+                    Some(cs) => cs,
+                    None => {
+                        return Ok(fail_to_stage0(
+                            abi::boot::Stage1FailureKind::CloudAuthRequired,
+                            format!(
+                                "Sign in to Cloud to boot remote volume sysroot {org_slug}/{namespace_slug}/{slug}."
+                            ),
+                            Some("no active Cloud session".into()),
+                            Some(root_spec_str),
+                            chosen_bls_entry.id.clone(),
+                        ));
+                    }
+                };
+                if !cs.scope.volumes || cs.page_token.is_empty() {
+                    return Ok(fail_to_stage0(
+                        abi::boot::Stage1FailureKind::CloudAccessDenied,
+                        format!(
+                            "Cloud session scope does not permit remote volume boot for {org_slug}/{namespace_slug}/{slug}."
+                        ),
+                        Some("scope.volumes=false".into()),
+                        Some(root_spec_str),
+                        chosen_bls_entry.id.clone(),
+                    ));
+                }
+                let vol_id = opts
+                    .as_ref()
+                    .and_then(|o| o.cloud_volume_id.clone())
+                    .unwrap_or_else(|| format!("sr-{org_slug}-{namespace_slug}-{slug}"));
+                let tenant = opts
+                    .as_ref()
+                    .and_then(|o| o.cloud_tenant.clone())
+                    .unwrap_or_else(|| format!("org-{org_slug}"));
+                let mut cred = Cred::root();
+                cred.token = Some(cs.page_token.clone());
+                let mount_ro = *read_only || cs.scope.sysroot_ro || cs.scope.volumes_ro;
+                let mount_opts = vfs::vblk::CowfsMountOptions {
+                    subvol: subvol.clone(),
+                    ro: mount_ro,
+                    excl: false,
+                    refresh: false,
+                    remote: true,
+                    takeover: false,
+                    tenant: Some(tenant),
+                };
+                let (vblk, devfs, cowfs_ctx) = {
+                    let rt = self.vfs_rt.borrow();
+                    (
+                        Rc::clone(&rt.vblk),
+                        Rc::clone(&rt.dev_fs),
+                        Rc::clone(&rt.cowfs_ctx),
+                    )
+                };
+                let remote_src = format!("remote:volume:{vol_id}");
+                match crate::remote_volume_bridge::mount_remote_cowfs(
+                    (&remote_src, None),
+                    &mount_opts,
+                    mount_ro,
+                    (self.state.clone(), None, cred),
+                    vblk,
+                    devfs,
+                    cowfs_ctx,
+                )
+                .await
+                {
+                    Ok(mounted) => {
+                        mounted_remote = Some(mounted);
+                        mounted_root_fstype = FsType::Cowfs;
+                        mounted_root_rdonly = mount_ro;
+                        mounted_root_is_cloud = true;
+                        mounted_root_source = format!("remote-cowfs:{sr_id}");
+                        info_opt = Some(MountedRootInfo {
+                            fstype: "remote-cowfs".into(),
+                            volume_uuid: sr_id,
+                            forked_from: None,
+                            base_epoch: 0,
+                            ephemeral_if_unmodified: false,
+                            first_boot_seeded: false,
+                            writer_mode: BootWriterMode::Exclusive,
+                            mounted_at: now_secs(),
+                        });
+                    }
+                    Err(errno) => {
+                        let kind = match errno {
+                            Errno::ENOENT => abi::boot::Stage1FailureKind::VolumeMissing,
+                            Errno::EACCES | Errno::EPERM => {
+                                abi::boot::Stage1FailureKind::CloudAccessDenied
+                            }
+                            _ => abi::boot::Stage1FailureKind::CloudOffline,
+                        };
+                        return Ok(fail_to_stage0(
+                            kind,
+                            format!(
+                                "Cannot mount remote sysroot volume {org_slug}/{namespace_slug}/{slug} ({errno:?})."
+                            ),
+                            Some(format!("mount_remote_cowfs failed: {errno:?}")),
+                            Some(root_spec_str),
+                            chosen_bls_entry.id.clone(),
+                        ));
+                    }
+                }
+            }
+            abi::boot::RootTarget::Ephemeral => {
                 let eph_fs = Rc::new(MemFs::new(
                     FsId("tmpfs:ephemeral-root".to_string()),
                     4,
@@ -1729,14 +2234,12 @@ impl Kernel {
                 if let Err(e) =
                     populate_ephemeral_memfs(&eph_fs, parsed_root_template.as_ref()).await
                 {
-                    return Ok(enter_recovery(
-                        RecoveryReason::IoError {
-                            errno: format!("{e:?}"),
-                            detail: format!("failed to populate ephemeral root: {e:?}"),
-                        },
-                        None,
-                        Vec::new(),
+                    return Ok(fail_to_stage0(
+                        abi::boot::Stage1FailureKind::MountFailed,
                         format!("Failed to populate ephemeral root ({e:?})."),
+                        None,
+                        Some("tmpfs:ephemeral".into()),
+                        chosen_bls_entry.id.clone(),
                     ));
                 }
                 mounted_root_fs = Some(eph_fs as Rc<dyn Filesystem>);
@@ -1753,430 +2256,440 @@ impl Kernel {
                     mounted_at: now_secs(),
                 });
             }
-            RootSpec::Snapshot {
-                volume_uuid,
-                snapshot,
-            } => {
-                match js_store.format_version().await {
-                    Ok(Some(ver)) if ver != COWFS_FORMAT_VERSION => {
-                        return Ok(enter_recovery(
-                            RecoveryReason::IncompatibleFormat {
-                                found_version: Some(ver),
-                                expected_version: COWFS_FORMAT_VERSION,
-                            },
-                            Some(volume_uuid),
-                            Vec::new(),
-                            format!(
-                                "Refusing to mount incompatible os-cowfs format version {ver} (expected {COWFS_FORMAT_VERSION}): EPROTONOSUPPORT."
-                            ),
-                        ));
-                    }
-                    Ok(_) => {}
-                    Err(Errno::EPROTONOSUPPORT) => {
-                        return Ok(enter_recovery(
-                            RecoveryReason::IncompatibleFormat {
-                                found_version: None,
-                                expected_version: COWFS_FORMAT_VERSION,
-                            },
-                            Some(volume_uuid),
-                            Vec::new(),
-                            format!(
-                                "Refusing to mount incompatible os-cowfs store (expected version {COWFS_FORMAT_VERSION}): EPROTONOSUPPORT."
-                            ),
-                        ));
-                    }
-                    Err(e) => {
-                        return Ok(enter_recovery(
-                            RecoveryReason::IoError {
-                                errno: format!("{e:?}"),
-                                detail: format!("format version probe failed: {e:?}"),
-                            },
-                            Some(volume_uuid),
-                            Vec::new(),
-                            format!("Failed to probe os-cowfs format version ({e:?})."),
-                        ));
-                    }
-                }
-                let vol_id = VolumeId(volume_uuid.clone());
-                let snap_rec = match js_store.get_snapshot(&vol_id, &snapshot).await {
-                    Ok(s) => s,
-                    Err(e) => {
-                        let snaps = js_store
-                            .list_snapshots(&vol_id)
-                            .await
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|s| s.name)
-                            .collect();
-                        return Ok(enter_recovery(
-                            RecoveryReason::IoError {
-                                errno: format!("{e:?}"),
-                                detail: format!("snapshot {snapshot:?} unavailable: {e:?}"),
-                            },
-                            Some(volume_uuid),
-                            snaps,
-                            format!("Snapshot {snapshot:?} could not be opened ({e:?})."),
-                        ));
-                    }
-                };
-                let clock: Rc<dyn Fn() -> abi::fs::Timespec> = Rc::new(now_timespec);
-                let cfg = CowFsConfig::local_browser(Rc::clone(&clock))
-                    .with_arena(ArenaConfig::fixed_32mib());
-                let snap_fs = match CowFs::open(
-                    Rc::clone(&js_store),
-                    Rc::clone(&js_store),
-                    vol_id.clone(),
-                    cowfs::CowFsOpenMode::Snapshot(snapshot.clone()),
-                    cfg,
-                )
-                .await
-                {
-                    Ok(fs) => Rc::new(fs),
-                    Err(e) => {
-                        return Ok(enter_recovery(
-                            RecoveryReason::CorruptVolume {
-                                detail: format!("snapshot {snapshot:?} failed open: {e:?}"),
-                                snapshots: vec![snapshot.clone()],
-                            },
-                            Some(volume_uuid),
-                            vec![snapshot],
-                            format!("Snapshot failed open/verification ({e:?})."),
-                        ));
-                    }
-                };
-                if let Ok(raw_root) = js_store.get_node(&snap_rec.root).await
-                    && let Ok(root_obj) = RootObject::decode_verified(&snap_rec.root, &raw_root)
-                    && root_obj.subvols.contains_key("@home")
-                {
-                    let home_cfg = CowFsConfig::local_browser(Rc::clone(&clock))
-                        .with_arena(ArenaConfig::fixed_32mib())
-                        .with_subvol("@home");
-                    if let Ok(home_fs) = CowFs::open(
-                        Rc::clone(&js_store),
-                        Rc::clone(&js_store),
-                        vol_id,
-                        cowfs::CowFsOpenMode::Snapshot(snapshot.clone()),
-                        home_cfg,
-                    )
-                    .await
-                    {
-                        opened_ro_home_cowfs = Some(Rc::new(home_fs) as Rc<dyn Filesystem>);
-                    }
-                }
-                {
-                    let (vblk, dev_fs, cowfs_ctx) = {
-                        let rt = self.vfs_rt.borrow();
-                        (
-                            Rc::clone(&rt.vblk),
-                            Rc::clone(&rt.dev_fs),
-                            Rc::clone(&rt.cowfs_ctx),
-                        )
-                    };
-                    cowfs_ctx.borrow_mut().store = Some(Rc::clone(&js_store));
-                    let _ = vblk.detach("vd0");
-                    let _ = vblk.attach_named(
-                        "vd0",
-                        Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(&snap_fs))),
-                    );
-                    let _ = vblk.register_node(&dev_fs, "vd0", 0o660);
-                    if vblk.get("vd1").is_none() {
-                        let _ = vblk.attach_named(
-                            "vd1",
-                            Rc::new(CowFsVolumeDevice::unmounted(
-                                VolumeId("scratch-vd1".to_string()),
-                                Rc::clone(&js_store),
-                                Rc::clone(&js_store),
-                                abi::contract::WriterModel::Local,
-                                abi::contract::Durability::TreeCommit,
-                                Rc::new(now_timespec),
-                            )),
-                        );
-                        let _ = vblk.register_node(&dev_fs, "vd1", 0o660);
-                    }
-                }
-                mounted_root_fs = Some(Rc::clone(&snap_fs) as Rc<dyn Filesystem>);
-                opened_cowfs = Some(snap_fs);
-                mounted_root_fstype = FsType::Cowfs;
-                mounted_root_rdonly = true;
-                mounted_root_source = format!("snapshot:{volume_uuid}@{snapshot}");
-                info_opt = Some(MountedRootInfo {
-                    fstype: "cowfs-snapshot".into(),
-                    volume_uuid: format!("{volume_uuid}@{snapshot}"),
-                    forked_from: None,
-                    base_epoch: snap_rec.epoch,
-                    ephemeral_if_unmodified: false,
-                    first_boot_seeded: false,
-                    writer_mode: BootWriterMode::Exclusive,
-                    mounted_at: now_secs(),
-                });
-            }
-            RootSpec::CowFs {
-                volume_uuid,
-                writer_mode,
-            } => {
-                // 1. Format version check FIRST — NEVER silently wipe or reformat user data!
-                match js_store.format_version().await {
-                    Ok(Some(ver)) if ver != COWFS_FORMAT_VERSION => {
-                        return Ok(enter_recovery(
-                            RecoveryReason::IncompatibleFormat {
-                                found_version: Some(ver),
-                                expected_version: COWFS_FORMAT_VERSION,
-                            },
-                            volume_uuid,
-                            Vec::new(),
-                            format!(
-                                "Refusing to mount or reformat incompatible os-cowfs format version {ver} (expected {COWFS_FORMAT_VERSION}): EPROTONOSUPPORT."
-                            ),
-                        ));
-                    }
-                    Ok(_) => {}
-                    Err(Errno::EPROTONOSUPPORT) => {
-                        return Ok(enter_recovery(
-                            RecoveryReason::IncompatibleFormat {
-                                found_version: None,
-                                expected_version: COWFS_FORMAT_VERSION,
-                            },
-                            volume_uuid,
-                            Vec::new(),
-                            format!(
-                                "Refusing to mount or reformat incompatible os-cowfs store (expected version {COWFS_FORMAT_VERSION}): EPROTONOSUPPORT."
-                            ),
-                        ));
-                    }
-                    Err(e) => {
-                        return Ok(enter_recovery(
-                            RecoveryReason::IoError {
-                                errno: format!("{e:?}"),
-                                detail: format!("format version probe failed: {e:?}"),
-                            },
-                            volume_uuid,
-                            Vec::new(),
-                            format!("Failed to probe os-cowfs format version ({e:?})."),
-                        ));
-                    }
-                }
+        }
 
-                // 2. Provision or open `os-cowfs` root volume (`ForkOnBusy` default):
-                //    - Codex #13: acquires writer/fork FIRST and verifies THAT EXACT live head!
-                //    - Codex #14: binds the 5-second dirty commit deadline timer via `on_dirty`.
-                //    - Codex #7: when a verified Release v2 `RootTemplate` is supplied, seeds
-                //      strictly from it; otherwise on fresh dev boot only, seeds built-in defaults.
-                let clock: Rc<dyn Fn() -> abi::fs::Timespec> = Rc::new(now_timespec);
-                let mut existing_volume_present = false;
-                let explicit_alt_uuid = target_local_uuid_override
-                    .as_ref()
-                    .is_some_and(|ov| volume_uuid.as_ref() != Some(ov));
-                let effective_uuid = target_local_uuid_override.clone().or(volume_uuid.clone());
-                let (mut opened, dirty_binder) = if let Some(ref existing_uuid) = effective_uuid {
-                    let (config, binder) = bind_dirty_flush_timer::<JsCowfsStore, JsCowfsStore>(
-                        CowFsConfig::local_browser(Rc::clone(&clock))
-                            .with_arena(ArenaConfig::fixed_32mib())
-                            .with_subvol(&target_local_subvol),
-                    );
-                    match open_for_boot_stores_detailed(
-                        Rc::clone(&js_store),
-                        Rc::clone(&js_store),
-                        Some(existing_uuid.clone()),
-                        writer_mode.to_cowtree_mode(),
-                        parsed_root_template.as_ref(),
-                        parsed_root_template
-                            .as_ref()
-                            .map(|_| &VerifiedAssetBlobStore),
-                        config,
-                        || existing_uuid.clone(),
-                    )
-                    .await
+        if mounted_root_fs.is_none() && mounted_remote.is_none() {
+            match local_spec {
+                RootSpec::CloudOptIn { .. } => {
+                    return Ok(enter_recovery(
+                    RecoveryReason::IoError {
+                        errno: "EOPNOTSUPP".into(),
+                        detail: "Standalone boot requires a local CowFs, Snapshot, or Ephemeral root".into(),
+                    },
+                    None,
+                    Vec::new(),
+                    "Standalone offline boot requires a local os-cowfs, snapshot, or ephemeral root.".into(),
+                ));
+                }
+                RootSpec::Ephemeral => {
+                    let eph_fs = Rc::new(MemFs::new(
+                        FsId("tmpfs:ephemeral-root".to_string()),
+                        4,
+                        0,
+                        0,
+                        0o755,
+                        Box::new(|| {
+                            let ts = now_timespec();
+                            (ts.sec, ts.nsec)
+                        }),
+                    ));
+                    if let Err(e) =
+                        populate_ephemeral_memfs(&eph_fs, parsed_root_template.as_ref()).await
                     {
-                        Ok(res) => {
-                            existing_volume_present = true;
-                            (res, binder)
-                        }
-                        Err(BootOpenError::Errno(Errno::ENOENT))
-                            if target_local_subvol != "@"
-                                && js_store
-                                    .read_head(&VolumeId(existing_uuid.clone()))
-                                    .await
-                                    .is_ok() =>
-                        {
-                            if let Some(esp) = opened_esp.take() {
-                                let _ = esp.fs.close_clean().await;
-                            }
-                            return Ok(fail_to_stage0(
-                                abi::boot::Stage1FailureKind::SubvolMissing,
-                                format!(
-                                    "Subvolume '{target_local_subvol}' does not exist on volume {existing_uuid}."
-                                ),
-                                Some("rootflags=subvol target missing".into()),
-                                Some(format!("cowfs:UUID={existing_uuid}")),
-                                chosen_bls_entry.id.clone(),
-                            ));
-                        }
-                        Err(BootOpenError::Errno(Errno::ENOENT)) if explicit_alt_uuid => {
-                            if let Some(esp) = opened_esp.take() {
-                                let _ = esp.fs.close_clean().await;
-                            }
-                            return Ok(fail_to_stage0(
-                                abi::boot::Stage1FailureKind::VolumeMissing,
-                                format!("Local os-cowfs volume '{existing_uuid}' was not found."),
-                                Some("explicit root=UUID not present in OPFS/IDB".into()),
-                                Some(format!("cowfs:UUID={existing_uuid}")),
-                                chosen_bls_entry.id.clone(),
-                            ));
-                        }
-                        Err(BootOpenError::Errno(Errno::ENOENT))
-                            if matches!(
-                                js_store.read_head(&VolumeId(existing_uuid.clone())).await,
-                                Err(Errno::ENOENT)
-                            ) =>
-                        {
-                            // Pre-minted first-boot UUID does not exist in IDB yet: provision it!
-                            let preferred = existing_uuid.clone();
-                            let (fresh_cfg, fresh_binder) =
-                                bind_dirty_flush_timer::<JsCowfsStore, JsCowfsStore>(
-                                    CowFsConfig::local_browser(Rc::clone(&clock))
-                                        .with_arena(ArenaConfig::fixed_32mib())
-                                        .with_subvol(&target_local_subvol),
-                                );
-                            match open_for_boot_stores_detailed(
-                                Rc::clone(&js_store),
-                                Rc::clone(&js_store),
-                                None,
-                                writer_mode.to_cowtree_mode(),
-                                parsed_root_template.as_ref(),
-                                parsed_root_template
-                                    .as_ref()
-                                    .map(|_| &VerifiedAssetBlobStore),
-                                fresh_cfg,
-                                move || preferred,
-                            )
-                            .await
-                            {
-                                Ok(res) => (res, fresh_binder),
-                                Err(BootOpenError::Errno(Errno::EPROTONOSUPPORT)) => {
-                                    return Ok(enter_recovery(
-                                        RecoveryReason::IncompatibleFormat {
-                                            found_version: None,
-                                            expected_version: COWFS_FORMAT_VERSION,
-                                        },
-                                        volume_uuid,
-                                        Vec::new(),
-                                        "Incompatible os-cowfs format version (EPROTONOSUPPORT)."
-                                            .into(),
-                                    ));
-                                }
-                                Err(e) => {
-                                    let errno = e.errno();
-                                    return Ok(enter_recovery(
-                                        RecoveryReason::IoError {
-                                            errno: format!("{errno:?}"),
-                                            detail: format!("os-cowfs provision failed: {errno:?}"),
-                                        },
-                                        volume_uuid,
-                                        Vec::new(),
-                                        format!("Failed to provision os-cowfs root ({errno:?})."),
-                                    ));
-                                }
-                            }
-                        }
-                        Err(BootOpenError::Corrupt { volume, report }) => {
-                            let report_bytes = serde_json::to_vec_pretty(&report)
-                                .unwrap_or_else(|_| b"{}".to_vec());
-                            let _ = write_file_vfs(&vfs, COWFSCK_REPORT_PATH, &report_bytes, 0o444)
-                                .await;
-                            let detail = if report.errors.is_empty() {
-                                "cowfsck reported volume corruption".into()
-                            } else {
-                                report.errors.join("; ")
-                            };
-                            let snaps: Vec<String> = js_store
-                                .list_snapshots(&VolumeId(existing_uuid.clone()))
-                                .await
-                                .unwrap_or_default()
-                                .into_iter()
-                                .map(|s| s.name)
-                                .collect();
+                        return Ok(enter_recovery(
+                            RecoveryReason::IoError {
+                                errno: format!("{e:?}"),
+                                detail: format!("failed to populate ephemeral root: {e:?}"),
+                            },
+                            None,
+                            Vec::new(),
+                            format!("Failed to populate ephemeral root ({e:?})."),
+                        ));
+                    }
+                    mounted_root_fs = Some(eph_fs as Rc<dyn Filesystem>);
+                    mounted_root_fstype = FsType::TmpFs;
+                    mounted_root_source = "tmpfs:ephemeral".into();
+                    info_opt = Some(MountedRootInfo {
+                        fstype: "tmpfs".into(),
+                        volume_uuid: "ephemeral".into(),
+                        forked_from: None,
+                        base_epoch: 0,
+                        ephemeral_if_unmodified: true,
+                        first_boot_seeded: true,
+                        writer_mode: BootWriterMode::ForkOnBusy,
+                        mounted_at: now_secs(),
+                    });
+                }
+                RootSpec::Snapshot {
+                    volume_uuid,
+                    snapshot,
+                } => {
+                    match js_store.format_version().await {
+                        Ok(Some(ver)) if ver != COWFS_FORMAT_VERSION => {
                             return Ok(enter_recovery(
-                                RecoveryReason::CorruptVolume {
-                                    detail: detail.clone(),
-                                    snapshots: snaps.clone(),
+                                RecoveryReason::IncompatibleFormat {
+                                    found_version: Some(ver),
+                                    expected_version: COWFS_FORMAT_VERSION,
                                 },
-                                Some(existing_uuid.clone()),
-                                snaps,
+                                Some(volume_uuid),
+                                Vec::new(),
                                 format!(
-                                    "Stage 1 cowfsck detected corruption on volume {volume}: {detail}"
+                                    "Refusing to mount incompatible os-cowfs format version {ver} (expected {COWFS_FORMAT_VERSION}): EPROTONOSUPPORT."
                                 ),
                             ));
                         }
-                        Err(BootOpenError::Errno(Errno::EPROTONOSUPPORT)) => {
+                        Ok(_) => {}
+                        Err(Errno::EPROTONOSUPPORT) => {
                             return Ok(enter_recovery(
                                 RecoveryReason::IncompatibleFormat {
                                     found_version: None,
                                     expected_version: COWFS_FORMAT_VERSION,
                                 },
-                                volume_uuid,
+                                Some(volume_uuid),
                                 Vec::new(),
-                                "Incompatible os-cowfs format version (EPROTONOSUPPORT).".into(),
-                            ));
-                        }
-                        Err(BootOpenError::Errno(Errno::EBUSY)) => {
-                            let busy = existing_uuid.clone();
-                            let snaps: Vec<String> = js_store
-                                .list_snapshots(&VolumeId(busy.clone()))
-                                .await
-                                .unwrap_or_default()
-                                .into_iter()
-                                .map(|s| s.name)
-                                .collect();
-                            return Ok(enter_recovery(
-                                RecoveryReason::VolumeBusy {
-                                    volume_uuid: busy.clone(),
-                                },
-                                volume_uuid,
-                                snaps,
                                 format!(
-                                    "Volume {busy} is locked exclusively by another tab (EBUSY). Choose Fork & Boot or close the other tab."
+                                    "Refusing to mount incompatible os-cowfs store (expected version {COWFS_FORMAT_VERSION}): EPROTONOSUPPORT."
                                 ),
                             ));
                         }
-                        Err(BootOpenError::Errno(e)) => {
-                            let vol_id = VolumeId(existing_uuid.clone());
-                            let snaps: Vec<String> = js_store
+                        Err(e) => {
+                            return Ok(enter_recovery(
+                                RecoveryReason::IoError {
+                                    errno: format!("{e:?}"),
+                                    detail: format!("format version probe failed: {e:?}"),
+                                },
+                                Some(volume_uuid),
+                                Vec::new(),
+                                format!("Failed to probe os-cowfs format version ({e:?})."),
+                            ));
+                        }
+                    }
+                    let vol_id = VolumeId(volume_uuid.clone());
+                    let snap_rec = match js_store.get_snapshot(&vol_id, &snapshot).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let snaps = js_store
                                 .list_snapshots(&vol_id)
                                 .await
                                 .unwrap_or_default()
                                 .into_iter()
                                 .map(|s| s.name)
                                 .collect();
-                            match cowfsck_volume_stores(&*js_store, &*js_store, &vol_id).await {
-                                Ok(report) => {
-                                    let report_bytes = serde_json::to_vec_pretty(&report)
-                                        .unwrap_or_else(|_| b"{}".to_vec());
-                                    let _ = write_file_vfs(
-                                        &vfs,
-                                        COWFSCK_REPORT_PATH,
-                                        &report_bytes,
-                                        0o444,
-                                    )
-                                    .await;
-                                    let detail = if report.errors.is_empty() {
-                                        format!("os-cowfs open failed: {e:?}")
-                                    } else {
-                                        report.errors.join("; ")
-                                    };
-                                    return Ok(enter_recovery(
-                                        RecoveryReason::CorruptVolume {
-                                            detail: detail.clone(),
-                                            snapshots: snaps.clone(),
-                                        },
-                                        Some(existing_uuid.clone()),
-                                        snaps,
-                                        format!(
-                                            "Stage 1 cowfsck detected corruption on volume {existing_uuid}: {detail}"
+                            return Ok(enter_recovery(
+                                RecoveryReason::IoError {
+                                    errno: format!("{e:?}"),
+                                    detail: format!("snapshot {snapshot:?} unavailable: {e:?}"),
+                                },
+                                Some(volume_uuid),
+                                snaps,
+                                format!("Snapshot {snapshot:?} could not be opened ({e:?})."),
+                            ));
+                        }
+                    };
+                    let clock: Rc<dyn Fn() -> abi::fs::Timespec> = Rc::new(now_timespec);
+                    let cfg = CowFsConfig::local_browser(Rc::clone(&clock))
+                        .with_arena(ArenaConfig::fixed_32mib());
+                    let snap_fs = match CowFs::open(
+                        Rc::clone(&js_store),
+                        Rc::clone(&js_store),
+                        vol_id.clone(),
+                        cowfs::CowFsOpenMode::Snapshot(snapshot.clone()),
+                        cfg,
+                    )
+                    .await
+                    {
+                        Ok(fs) => Rc::new(fs),
+                        Err(e) => {
+                            return Ok(enter_recovery(
+                                RecoveryReason::CorruptVolume {
+                                    detail: format!("snapshot {snapshot:?} failed open: {e:?}"),
+                                    snapshots: vec![snapshot.clone()],
+                                },
+                                Some(volume_uuid),
+                                vec![snapshot],
+                                format!("Snapshot failed open/verification ({e:?})."),
+                            ));
+                        }
+                    };
+                    if let Ok(raw_root) = js_store.get_node(&snap_rec.root).await
+                        && let Ok(root_obj) = RootObject::decode_verified(&snap_rec.root, &raw_root)
+                        && root_obj.subvols.contains_key("@home")
+                    {
+                        let home_cfg = CowFsConfig::local_browser(Rc::clone(&clock))
+                            .with_arena(ArenaConfig::fixed_32mib())
+                            .with_subvol("@home");
+                        if let Ok(home_fs) = CowFs::open(
+                            Rc::clone(&js_store),
+                            Rc::clone(&js_store),
+                            vol_id,
+                            cowfs::CowFsOpenMode::Snapshot(snapshot.clone()),
+                            home_cfg,
+                        )
+                        .await
+                        {
+                            opened_ro_home_cowfs = Some(Rc::new(home_fs) as Rc<dyn Filesystem>);
+                        }
+                    }
+                    {
+                        let (vblk, dev_fs, cowfs_ctx) = {
+                            let rt = self.vfs_rt.borrow();
+                            (
+                                Rc::clone(&rt.vblk),
+                                Rc::clone(&rt.dev_fs),
+                                Rc::clone(&rt.cowfs_ctx),
+                            )
+                        };
+                        cowfs_ctx.borrow_mut().store = Some(Rc::clone(&js_store));
+                        let _ = vblk.detach("vd0");
+                        let _ = vblk.attach_named(
+                            "vd0",
+                            Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(&snap_fs))),
+                        );
+                        let _ = vblk.register_node(&dev_fs, "vd0", 0o660);
+                        if vblk.get("vd1").is_none() {
+                            let _ = vblk.attach_named(
+                                "vd1",
+                                Rc::new(CowFsVolumeDevice::unmounted(
+                                    VolumeId("scratch-vd1".to_string()),
+                                    Rc::clone(&js_store),
+                                    Rc::clone(&js_store),
+                                    abi::contract::WriterModel::Local,
+                                    abi::contract::Durability::TreeCommit,
+                                    Rc::new(now_timespec),
+                                )),
+                            );
+                            let _ = vblk.register_node(&dev_fs, "vd1", 0o660);
+                        }
+                    }
+                    mounted_root_fs = Some(Rc::clone(&snap_fs) as Rc<dyn Filesystem>);
+                    attempt.root = Some(snap_fs);
+                    mounted_root_fstype = FsType::Cowfs;
+                    mounted_root_rdonly = true;
+                    mounted_root_source = format!("snapshot:{volume_uuid}@{snapshot}");
+                    info_opt = Some(MountedRootInfo {
+                        fstype: "cowfs-snapshot".into(),
+                        volume_uuid: format!("{volume_uuid}@{snapshot}"),
+                        forked_from: None,
+                        base_epoch: snap_rec.epoch,
+                        ephemeral_if_unmodified: false,
+                        first_boot_seeded: false,
+                        writer_mode: BootWriterMode::Exclusive,
+                        mounted_at: now_secs(),
+                    });
+                }
+                RootSpec::CowFs {
+                    volume_uuid,
+                    writer_mode,
+                } => {
+                    // 1. Format version check FIRST — NEVER silently wipe or reformat user data!
+                    match js_store.format_version().await {
+                        Ok(Some(ver)) if ver != COWFS_FORMAT_VERSION => {
+                            return Ok(enter_recovery(
+                                RecoveryReason::IncompatibleFormat {
+                                    found_version: Some(ver),
+                                    expected_version: COWFS_FORMAT_VERSION,
+                                },
+                                volume_uuid,
+                                Vec::new(),
+                                format!(
+                                    "Refusing to mount or reformat incompatible os-cowfs format version {ver} (expected {COWFS_FORMAT_VERSION}): EPROTONOSUPPORT."
+                                ),
+                            ));
+                        }
+                        Ok(_) => {}
+                        Err(Errno::EPROTONOSUPPORT) => {
+                            return Ok(enter_recovery(
+                                RecoveryReason::IncompatibleFormat {
+                                    found_version: None,
+                                    expected_version: COWFS_FORMAT_VERSION,
+                                },
+                                volume_uuid,
+                                Vec::new(),
+                                format!(
+                                    "Refusing to mount or reformat incompatible os-cowfs store (expected version {COWFS_FORMAT_VERSION}): EPROTONOSUPPORT."
+                                ),
+                            ));
+                        }
+                        Err(e) => {
+                            return Ok(enter_recovery(
+                                RecoveryReason::IoError {
+                                    errno: format!("{e:?}"),
+                                    detail: format!("format version probe failed: {e:?}"),
+                                },
+                                volume_uuid,
+                                Vec::new(),
+                                format!("Failed to probe os-cowfs format version ({e:?})."),
+                            ));
+                        }
+                    }
+
+                    // 2. Provision or open `os-cowfs` root volume (`ForkOnBusy` default):
+                    //    - Codex #13: acquires writer/fork FIRST and verifies THAT EXACT live head!
+                    //    - Codex #14: binds the 5-second dirty commit deadline timer via `on_dirty`.
+                    //    - Codex #7: when a verified Release v2 `RootTemplate` is supplied, seeds
+                    //      strictly from it; otherwise on fresh dev boot only, seeds built-in defaults.
+                    let clock: Rc<dyn Fn() -> abi::fs::Timespec> = Rc::new(now_timespec);
+                    let config = CowFsConfig::local_browser(clock.clone())
+                        .with_arena(ArenaConfig::fixed_32mib())
+                        .with_subvol(&target_local_subvol);
+                    let (config, dirty_binder) = if target_local_ro {
+                        (config, None)
+                    } else {
+                        let (cfg, binder) = bind_dirty_flush_timer(config);
+                        (cfg, Some(binder))
+                    };
+                    let mut opened = if let Some(ref existing_uuid) = volume_uuid {
+                        match open_for_boot_stores_detailed(
+                            Rc::clone(&js_store),
+                            Rc::clone(&js_store),
+                            Some(existing_uuid.clone()),
+                            writer_mode.to_cowtree_mode(),
+                            target_local_ro,
+                            may_provision,
+                            parsed_root_template.as_ref(),
+                            parsed_root_template
+                                .as_ref()
+                                .map(|_| &VerifiedAssetBlobStore),
+                            config.clone(),
+                            || Ok(existing_uuid.clone()),
+                        )
+                        .await
+                        {
+                            Ok(res) => res,
+                            Err(BootOpenError::Errno(Errno::ENOENT))
+                                if target_local_subvol != "@"
+                                    && js_store
+                                        .read_head(&VolumeId(existing_uuid.clone()))
+                                        .await
+                                        .is_ok() =>
+                            {
+                                return Ok(fail_to_stage0(
+                                    abi::boot::Stage1FailureKind::SubvolMissing,
+                                    format!(
+                                        "Subvolume '{target_local_subvol}' does not exist on volume {existing_uuid}."
+                                    ),
+                                    Some("rootflags=subvol target missing".into()),
+                                    Some(format!("cowfs:UUID={existing_uuid}")),
+                                    chosen_bls_entry.id.clone(),
+                                ));
+                            }
+                            Err(BootOpenError::Errno(Errno::ENOENT)) if explicit_alt_uuid => {
+                                return Ok(fail_to_stage0(
+                                    abi::boot::Stage1FailureKind::VolumeMissing,
+                                    format!(
+                                        "Local os-cowfs volume '{existing_uuid}' was not found."
+                                    ),
+                                    Some("explicit root=UUID not present in OPFS/IDB".into()),
+                                    Some(format!("cowfs:UUID={existing_uuid}")),
+                                    chosen_bls_entry.id.clone(),
+                                ));
+                            }
+                            Err(BootOpenError::Errno(Errno::ENOENT)) => {
+                                return Ok(enter_recovery(
+                                    RecoveryReason::IoError {
+                                        errno: "ENOENT".into(),
+                                        detail: format!(
+                                            "established local os-cowfs volume '{existing_uuid}' head is missing (ENOENT)"
                                         ),
-                                    ));
-                                }
-                                Err(Errno::EPROTONOSUPPORT) => {
-                                    return Ok(enter_recovery(
+                                    },
+                                    Some(existing_uuid.clone()),
+                                    Vec::new(),
+                                    format!(
+                                        "Established local root volume '{existing_uuid}' was not found; refusing to reprovision under the same UUID."
+                                    ),
+                                ));
+                            }
+                            Err(BootOpenError::Corrupt { volume, report }) => {
+                                let report_bytes = serde_json::to_vec_pretty(&report)
+                                    .unwrap_or_else(|_| b"{}".to_vec());
+                                let _ =
+                                    write_file_vfs(&vfs, COWFSCK_REPORT_PATH, &report_bytes, 0o444)
+                                        .await;
+                                let detail = if report.errors.is_empty() {
+                                    "cowfsck reported volume corruption".into()
+                                } else {
+                                    report.errors.join("; ")
+                                };
+                                let snaps: Vec<String> = js_store
+                                    .list_snapshots(&VolumeId(existing_uuid.clone()))
+                                    .await
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .map(|s| s.name)
+                                    .collect();
+                                return Ok(enter_recovery(
+                                    RecoveryReason::CorruptVolume {
+                                        detail: detail.clone(),
+                                        snapshots: snaps.clone(),
+                                    },
+                                    Some(existing_uuid.clone()),
+                                    snaps,
+                                    format!(
+                                        "Stage 1 cowfsck detected corruption on volume {volume}: {detail}"
+                                    ),
+                                ));
+                            }
+                            Err(BootOpenError::Errno(Errno::EPROTONOSUPPORT)) => {
+                                return Ok(enter_recovery(
+                                    RecoveryReason::IncompatibleFormat {
+                                        found_version: None,
+                                        expected_version: COWFS_FORMAT_VERSION,
+                                    },
+                                    volume_uuid,
+                                    Vec::new(),
+                                    "Incompatible os-cowfs format version (EPROTONOSUPPORT)."
+                                        .into(),
+                                ));
+                            }
+                            Err(BootOpenError::Errno(Errno::EBUSY)) => {
+                                let busy = existing_uuid.clone();
+                                let snaps: Vec<String> = js_store
+                                    .list_snapshots(&VolumeId(busy.clone()))
+                                    .await
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .map(|s| s.name)
+                                    .collect();
+                                return Ok(enter_recovery(
+                                    RecoveryReason::VolumeBusy {
+                                        volume_uuid: busy.clone(),
+                                    },
+                                    volume_uuid,
+                                    snaps,
+                                    format!(
+                                        "Volume {busy} is locked exclusively by another tab (EBUSY). Choose Fork & Boot or close the other tab."
+                                    ),
+                                ));
+                            }
+                            Err(BootOpenError::Errno(e)) => {
+                                let vol_id = VolumeId(existing_uuid.clone());
+                                let snaps: Vec<String> = js_store
+                                    .list_snapshots(&vol_id)
+                                    .await
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .map(|s| s.name)
+                                    .collect();
+                                match cowfsck_volume_stores(&*js_store, &*js_store, &vol_id).await {
+                                    Ok(report) => {
+                                        let report_bytes = serde_json::to_vec_pretty(&report)
+                                            .unwrap_or_else(|_| b"{}".to_vec());
+                                        let _ = write_file_vfs(
+                                            &vfs,
+                                            COWFSCK_REPORT_PATH,
+                                            &report_bytes,
+                                            0o444,
+                                        )
+                                        .await;
+                                        let detail = if report.errors.is_empty() {
+                                            format!("os-cowfs open failed: {e:?}")
+                                        } else {
+                                            report.errors.join("; ")
+                                        };
+                                        return Ok(enter_recovery(
+                                            RecoveryReason::CorruptVolume {
+                                                detail: detail.clone(),
+                                                snapshots: snaps.clone(),
+                                            },
+                                            Some(existing_uuid.clone()),
+                                            snaps,
+                                            format!(
+                                                "Stage 1 cowfsck detected corruption on volume {existing_uuid}: {detail}"
+                                            ),
+                                        ));
+                                    }
+                                    Err(Errno::EPROTONOSUPPORT) => {
+                                        return Ok(enter_recovery(
                                         RecoveryReason::IncompatibleFormat {
                                             found_version: None,
                                             expected_version: COWFS_FORMAT_VERSION,
@@ -2186,194 +2699,188 @@ impl Kernel {
                                         "Incompatible os-cowfs format version (EPROTONOSUPPORT)."
                                             .into(),
                                     ));
-                                }
-                                Err(_) => {
-                                    return Ok(enter_recovery(
-                                        RecoveryReason::CorruptVolume {
-                                            detail: format!("os-cowfs open failed: {e:?}"),
-                                            snapshots: snaps.clone(),
-                                        },
-                                        Some(existing_uuid.clone()),
-                                        snaps,
-                                        format!(
-                                            "Stage 1 cowfsck failed on volume {existing_uuid} ({e:?})."
-                                        ),
-                                    ));
+                                    }
+                                    Err(_) => {
+                                        return Ok(enter_recovery(
+                                            RecoveryReason::CorruptVolume {
+                                                detail: format!("os-cowfs open failed: {e:?}"),
+                                                snapshots: snaps.clone(),
+                                            },
+                                            Some(existing_uuid.clone()),
+                                            snaps,
+                                            format!(
+                                                "Stage 1 cowfsck failed on volume {existing_uuid} ({e:?})."
+                                            ),
+                                        ));
+                                    }
                                 }
                             }
                         }
-                    }
-                } else {
-                    let (config, binder) = bind_dirty_flush_timer::<JsCowfsStore, JsCowfsStore>(
-                        CowFsConfig::local_browser(Rc::clone(&clock))
-                            .with_arena(ArenaConfig::fixed_32mib()),
-                    );
-                    match open_for_boot_stores_detailed(
-                        Rc::clone(&js_store),
-                        Rc::clone(&js_store),
-                        None,
-                        writer_mode.to_cowtree_mode(),
-                        parsed_root_template.as_ref(),
-                        parsed_root_template
-                            .as_ref()
-                            .map(|_| &VerifiedAssetBlobStore),
-                        config,
-                        || format!("vol-{}", crate::random_hex(8)),
-                    )
-                    .await
-                    {
-                        Ok(res) => (res, binder),
-                        Err(BootOpenError::Errno(Errno::EPROTONOSUPPORT)) => {
-                            return Ok(enter_recovery(
-                                RecoveryReason::IncompatibleFormat {
-                                    found_version: None,
-                                    expected_version: COWFS_FORMAT_VERSION,
-                                },
-                                None,
-                                Vec::new(),
-                                "Incompatible os-cowfs format version (EPROTONOSUPPORT).".into(),
-                            ));
+                    } else {
+                        match open_for_boot_stores_detailed(
+                            Rc::clone(&js_store),
+                            Rc::clone(&js_store),
+                            None,
+                            writer_mode.to_cowtree_mode(),
+                            target_local_ro,
+                            may_provision,
+                            parsed_root_template.as_ref(),
+                            parsed_root_template
+                                .as_ref()
+                                .map(|_| &VerifiedAssetBlobStore),
+                            config,
+                            || Ok(format!("vol-{}", crate::random_hex(8)?)),
+                        )
+                        .await
+                        {
+                            Ok(res) => res,
+                            Err(BootOpenError::Errno(Errno::EPROTONOSUPPORT)) => {
+                                return Ok(enter_recovery(
+                                    RecoveryReason::IncompatibleFormat {
+                                        found_version: None,
+                                        expected_version: COWFS_FORMAT_VERSION,
+                                    },
+                                    None,
+                                    Vec::new(),
+                                    "Incompatible os-cowfs format version (EPROTONOSUPPORT)."
+                                        .into(),
+                                ));
+                            }
+                            Err(e) => {
+                                let errno = e.errno();
+                                return Ok(enter_recovery(
+                                    RecoveryReason::IoError {
+                                        errno: format!("{errno:?}"),
+                                        detail: format!("os-cowfs open failed: {errno:?}"),
+                                    },
+                                    None,
+                                    Vec::new(),
+                                    format!("Failed to open os-cowfs root volume ({errno:?})."),
+                                ));
+                            }
                         }
-                        Err(e) => {
-                            let errno = e.errno();
+                    };
+                    if let Some(ref rep) = opened.fsck_report {
+                        let report_bytes =
+                            serde_json::to_vec_pretty(rep).unwrap_or_else(|_| b"{}".to_vec());
+                        let _ =
+                            write_file_vfs(&vfs, COWFSCK_REPORT_PATH, &report_bytes, 0o444).await;
+                    }
+                    attempt.root = Some(opened.fs.clone());
+                    attempt.root_dirty = dirty_binder.map(|binder| binder.attach(&opened.fs));
+
+                    // Only seed built-in dev defaults on a freshly formatted volume with NO verified
+                    // `RootTemplate` (Codex #7 & #24: never overwrite existing volumes or templates!).
+                    if opened.newly_created && parsed_root_template.is_none() {
+                        if let Err(e) = seed_fresh_cowfs_root(&*opened.fs).await {
                             return Ok(enter_recovery(
                                 RecoveryReason::IoError {
-                                    errno: format!("{errno:?}"),
-                                    detail: format!("os-cowfs open failed: {errno:?}"),
+                                    errno: format!("{e:?}"),
+                                    detail: format!("failed to seed fresh os-cowfs root: {e:?}"),
                                 },
-                                None,
+                                Some(opened.volume_uuid),
                                 Vec::new(),
-                                format!("Failed to open os-cowfs root volume ({errno:?})."),
+                                format!("Failed to seed fresh os-cowfs root ({e:?})."),
                             ));
                         }
+                        if let Err(e) = opened.fs.commit_tx_group().await {
+                            return Ok(enter_recovery(
+                                RecoveryReason::IoError {
+                                    errno: format!("{e:?}"),
+                                    detail: format!("failed to commit fresh os-cowfs seed: {e:?}"),
+                                },
+                                Some(opened.volume_uuid),
+                                Vec::new(),
+                                format!("Failed to commit initial os-cowfs root ({e:?})."),
+                            ));
+                        }
+                        opened.first_boot_seeded = true;
+                        opened.base_epoch = opened.fs.current_head().epoch;
                     }
-                };
-                if let Some(ref rep) = opened.fsck_report {
-                    let report_bytes =
-                        serde_json::to_vec_pretty(rep).unwrap_or_else(|_| b"{}".to_vec());
-                    let _ = write_file_vfs(&vfs, COWFSCK_REPORT_PATH, &report_bytes, 0o444).await;
-                }
-                opened_dirty_guard = Some(dirty_binder.attach(&opened.fs));
 
-                // Only seed built-in dev defaults on a freshly formatted volume with NO verified
-                // `RootTemplate` (Codex #7 & #24: never overwrite existing volumes or templates!).
-                if !existing_volume_present && parsed_root_template.is_none() {
-                    if let Err(e) = seed_fresh_cowfs_root(&*opened.fs).await {
-                        let _ = opened.fs.close_clean().await;
-                        return Ok(enter_recovery(
-                            RecoveryReason::IoError {
-                                errno: format!("{e:?}"),
-                                detail: format!("failed to seed fresh os-cowfs root: {e:?}"),
-                            },
-                            Some(opened.volume_uuid),
-                            Vec::new(),
-                            format!("Failed to seed fresh os-cowfs root ({e:?})."),
-                        ));
+                    // Persist first-boot minted volume UUID into profile & `/run/os/boot-profile.json`.
+                    if let RootSpec::CowFs {
+                        volume_uuid: ref mut vu,
+                        ..
+                    } = profile.root
+                        && vu.is_none()
+                        && may_provision
+                    {
+                        *vu = Some(opened.volume_uuid.clone());
                     }
-                    if let Err(e) = opened.fs.commit_tx_group().await {
-                        let _ = opened.fs.close_clean().await;
-                        return Ok(enter_recovery(
-                            RecoveryReason::IoError {
-                                errno: format!("{e:?}"),
-                                detail: format!("failed to commit fresh os-cowfs seed: {e:?}"),
-                            },
-                            Some(opened.volume_uuid),
-                            Vec::new(),
-                            format!("Failed to commit initial os-cowfs root ({e:?})."),
-                        ));
+
+                    if may_provision {
+                        profile.pending_provision = false;
                     }
-                    opened.first_boot_seeded = true;
-                    opened.base_epoch = opened.fs.current_head().epoch;
-                }
 
-                // Persist first-boot minted volume UUID into profile & `/run/os/boot-profile.json`.
-                if let RootSpec::CowFs {
-                    volume_uuid: ref mut vu,
-                    ..
-                } = profile.root
-                    && vu.is_none()
-                {
-                    *vu = Some(opened.volume_uuid.clone());
-                }
-
-                if let Some(ref parent) = opened.forked_from {
-                    banners.push(format!(
+                    if let Some(ref parent) = opened.forked_from {
+                        banners.push(format!(
                         "ForkOnBusy: booted on O(1) copy-on-write fork {} (parent {}); unmodified forks are pruned automatically on clean exit.",
                         opened.volume_uuid, parent
                     ));
-                }
+                    }
 
-                // Attach `/dev/vd0` (`CowFsVolumeDevice`) and scratch `/dev/vd1` to local `/dev`.
-                {
-                    let (vblk, dev_fs, cowfs_ctx) = {
-                        let rt = self.vfs_rt.borrow();
-                        (
-                            Rc::clone(&rt.vblk),
-                            Rc::clone(&rt.dev_fs),
-                            Rc::clone(&rt.cowfs_ctx),
-                        )
-                    };
+                    // Attach `/dev/vd0` (`CowFsVolumeDevice`) and scratch `/dev/vd1` to local `/dev`.
                     {
-                        let mut ctx = cowfs_ctx.borrow_mut();
-                        ctx.store = Some(Rc::clone(&js_store));
-                        ctx.active_volumes
-                            .insert(opened.volume_uuid.clone(), Rc::clone(&opened.fs));
-                    }
-                    let _ = vblk.detach("vd0");
-                    let _ = vblk.attach_named(
-                        "vd0",
-                        Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(&opened.fs))),
-                    );
-                    let _ = vblk.register_node(&dev_fs, "vd0", 0o660);
-                    if vblk.get("vd1").is_none() {
+                        let (vblk, dev_fs, cowfs_ctx) = {
+                            let rt = self.vfs_rt.borrow();
+                            (
+                                Rc::clone(&rt.vblk),
+                                Rc::clone(&rt.dev_fs),
+                                Rc::clone(&rt.cowfs_ctx),
+                            )
+                        };
+                        {
+                            let mut ctx = cowfs_ctx.borrow_mut();
+                            ctx.store = Some(Rc::clone(&js_store));
+                            ctx.active_volumes
+                                .insert(opened.volume_uuid.clone(), Rc::clone(&opened.fs));
+                        }
+                        let _ = vblk.detach("vd0");
                         let _ = vblk.attach_named(
-                            "vd1",
-                            Rc::new(CowFsVolumeDevice::unmounted(
-                                VolumeId("scratch-vd1".to_string()),
-                                Rc::clone(&js_store),
-                                Rc::clone(&js_store),
-                                abi::contract::WriterModel::Local,
-                                abi::contract::Durability::TreeCommit,
-                                Rc::new(now_timespec),
-                            )),
+                            "vd0",
+                            Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(&opened.fs))),
                         );
-                        let _ = vblk.register_node(&dev_fs, "vd1", 0o660);
+                        let _ = vblk.register_node(&dev_fs, "vd0", 0o660);
+                        if vblk.get("vd1").is_none() {
+                            let _ = vblk.attach_named(
+                                "vd1",
+                                Rc::new(CowFsVolumeDevice::unmounted(
+                                    VolumeId("scratch-vd1".to_string()),
+                                    Rc::clone(&js_store),
+                                    Rc::clone(&js_store),
+                                    abi::contract::WriterModel::Local,
+                                    abi::contract::Durability::TreeCommit,
+                                    Rc::new(now_timespec),
+                                )),
+                            );
+                            let _ = vblk.register_node(&dev_fs, "vd1", 0o660);
+                        }
                     }
-                }
 
-                if existing_volume_present
-                    && target_local_subvol == "@"
-                    && opened_esp
-                        .as_ref()
-                        .is_some_and(|e| e.newly_created && !e.read_only)
-                {
-                    legacy_boot_migration_candidate = true;
+                    if target_local_ro {
+                        mounted_root_rdonly = true;
+                    }
+                    mounted_root_source = if target_local_subvol == "@" {
+                        format!("cowfs:{}", opened.volume_uuid)
+                    } else {
+                        format!("cowfs:{}:{}", opened.volume_uuid, target_local_subvol)
+                    };
+                    mounted_root_fs = Some(Rc::clone(&opened.fs) as Rc<dyn Filesystem>);
+                    info_opt = Some(MountedRootInfo {
+                        fstype: "cowfs".into(),
+                        volume_uuid: opened.volume_uuid.clone(),
+                        forked_from: opened.forked_from.clone(),
+                        base_epoch: opened.base_epoch,
+                        ephemeral_if_unmodified: opened.ephemeral_if_unmodified,
+                        first_boot_seeded: opened.first_boot_seeded,
+                        writer_mode,
+                        mounted_at: now_secs(),
+                    });
                 }
-                if target_local_ro {
-                    mounted_root_rdonly = true;
-                }
-                mounted_root_source = if target_local_subvol == "@" {
-                    format!("cowfs:{}", opened.volume_uuid)
-                } else {
-                    format!("cowfs:{}:{}", opened.volume_uuid, target_local_subvol)
-                };
-                mounted_root_fs = Some(Rc::clone(&opened.fs) as Rc<dyn Filesystem>);
-                info_opt = Some(MountedRootInfo {
-                    fstype: "cowfs".into(),
-                    volume_uuid: opened.volume_uuid.clone(),
-                    forked_from: opened.forked_from.clone(),
-                    base_epoch: opened.base_epoch,
-                    ephemeral_if_unmodified: opened.ephemeral_if_unmodified,
-                    first_boot_seeded: opened.first_boot_seeded,
-                    writer_mode,
-                    mounted_at: now_secs(),
-                });
-                opened_cowfs = Some(opened.fs);
             }
         }
-        }
 
-        let root_fs = mounted_root_fs.expect("root filesystem prepared");
         let info = info_opt.expect("mounted root info prepared");
         let profile_bytes = serde_json::to_vec_pretty(&profile).unwrap_or_else(|_| b"{}".to_vec());
         let _ = write_file_vfs(&vfs, BOOT_PROFILE_PATH, &profile_bytes, 0o444).await;
@@ -2393,7 +2900,18 @@ impl Kernel {
             .await
             .map_err(|e| fail(Error::from(e)))?;
 
-        if root_statfs.f_type == fs_magic::TMPFS_MAGIC {
+        let account;
+        let oldroot;
+        if root_statfs.f_type != fs_magic::TMPFS_MAGIC {
+            return Ok(fail_to_stage0(
+                abi::boot::Stage1FailureKind::MountFailed,
+                "Stage 1 requires an initramfs root.".into(),
+                Some("EINVAL".into()),
+                None,
+                chosen_bls_entry.id.clone(),
+            ));
+        }
+        {
             let abort_before_pivot = |reason: RecoveryReason, msg: String| {
                 let mut rt = self.vfs_rt.borrow_mut();
                 rt.boot_profile = profile.clone();
@@ -2409,12 +2927,6 @@ impl Kernel {
             };
 
             if let Err(e) = ensure_dir_vfs(&vfs, "/sysroot", 0o755).await {
-                if let Some(fs) = opened_cowfs.take() {
-                    let _ = fs.close_clean().await;
-                }
-                if let Some(esp) = opened_esp.take() {
-                    let _ = esp.fs.close_clean().await;
-                }
                 return Ok(abort_before_pivot(
                     RecoveryReason::IoError {
                         errno: format!("{e:?}"),
@@ -2423,49 +2935,59 @@ impl Kernel {
                     format!("Failed to prepare /sysroot mountpoint ({e:?})."),
                 ));
             }
-            let mut root_backing = MountBacking::new(root_fs, mounted_root_fstype);
-            if let Some(ref cowfs) = opened_cowfs {
-                root_backing = root_backing
-                    .with_volume_device(Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(cowfs))));
-            }
-            if mounted_root_rdonly {
-                root_backing = root_backing.with_ceilings(true, false);
-            }
-            if let Err(e) = vfs
-                .mount_on_namespace(
-                    &sys_ns,
-                    &root_cred,
-                    Rc::new(root_backing),
-                    None,
-                    &mounted_root_source,
-                    "/sysroot",
-                    MountFlags {
-                        rdonly: mounted_root_rdonly,
-                        ..MountFlags::default()
-                    },
-                    if mounted_root_rdonly {
-                        mount_flags::MS_RDONLY
-                    } else {
-                        0
-                    },
+            let (root_backing, subroot) = if let Some(mounted) = mounted_remote {
+                (mounted.backing, Some((mounted.root, mounted.root_in_fs)))
+            } else {
+                let mut backing = MountBacking::new(
+                    mounted_root_fs.expect("prepared filesystem"),
+                    mounted_root_fstype,
+                );
+                if let Some(ref fs) = attempt.root {
+                    backing = backing
+                        .with_volume_device(Rc::new(CowFsVolumeDevice::from_mounted(fs.clone())));
+                }
+                (
+                    Rc::new(backing.with_ceilings(mounted_root_rdonly, false)),
                     None,
                 )
-                .await
-            {
-                if let Some(fs) = opened_cowfs.take() {
-                    let _ = fs.close_clean().await;
-                }
-                if let Some(esp) = opened_esp.take() {
-                    let _ = esp.fs.close_clean().await;
-                }
-                return Ok(abort_before_pivot(
-                    RecoveryReason::IoError {
-                        errno: format!("{e:?}"),
-                        detail: format!("mount /sysroot failed: {e:?}"),
-                    },
-                    format!("Failed to mount root filesystem at /sysroot ({e:?})."),
-                ));
-            }
+            };
+            attempt.sysroot = Some(
+                match self
+                    .with_page_scope(
+                        false,
+                        vfs.mount_on_namespace(
+                            &sys_ns,
+                            &root_cred,
+                            root_backing,
+                            subroot,
+                            &mounted_root_source,
+                            "/sysroot",
+                            MountFlags {
+                                rdonly: mounted_root_rdonly,
+                                ..MountFlags::default()
+                            },
+                            if mounted_root_rdonly {
+                                mount_flags::MS_RDONLY
+                            } else {
+                                0
+                            },
+                            None,
+                        ),
+                    )
+                    .await
+                {
+                    Ok(id) => id,
+                    Err(e) => {
+                        return Ok(abort_before_pivot(
+                            RecoveryReason::IoError {
+                                errno: format!("{e:?}"),
+                                detail: format!("mount /sysroot failed: {e:?}"),
+                            },
+                            format!("Failed to mount root filesystem at /sysroot ({e:?})."),
+                        ));
+                    }
+                },
+            );
 
             // Mount RO `@home` subvolume on snapshot roots or RW `@home` subvolume on RW roots (Codex #32).
             if let Some(home_fs) = opened_ro_home_cowfs.take()
@@ -2476,7 +2998,7 @@ impl Kernel {
             {
                 let mut home_backing =
                     MountBacking::new(home_fs, FsType::Cowfs).with_ceilings(true, false);
-                if let Some(ref cowfs) = opened_cowfs {
+                if let Some(ref cowfs) = attempt.root {
                     home_backing = home_backing.with_volume_device(Rc::new(
                         CowFsVolumeDevice::from_mounted(Rc::clone(cowfs)),
                     ));
@@ -2499,13 +3021,6 @@ impl Kernel {
                     )
                     .await
                 {
-                    teardown_sysroot_mounts(&vfs).await;
-                    if let Some(fs) = opened_cowfs.take() {
-                        let _ = fs.close_clean().await;
-                    }
-                    if let Some(esp) = opened_esp.take() {
-                        let _ = esp.fs.close_clean().await;
-                    }
                     return Ok(abort_before_pivot(
                         RecoveryReason::IoError {
                             errno: format!("{e:?}"),
@@ -2515,7 +3030,7 @@ impl Kernel {
                     ));
                 }
             } else if !mounted_root_rdonly
-                && let Some(ref cowfs) = opened_cowfs
+                && let Some(ref cowfs) = attempt.root
                 && cowfs.has_subvol("@home")
             {
                 let mount_home_res: vfs::Result<()> = async {
@@ -2542,13 +3057,6 @@ impl Kernel {
                 }
                 .await;
                 if let Err(e) = mount_home_res {
-                    teardown_sysroot_mounts(&vfs).await;
-                    if let Some(fs) = opened_cowfs.take() {
-                        let _ = fs.close_clean().await;
-                    }
-                    if let Some(esp) = opened_esp.take() {
-                        let _ = esp.fs.close_clean().await;
-                    }
                     return Ok(abort_before_pivot(
                         RecoveryReason::IoError {
                             errno: format!("{e:?}"),
@@ -2574,32 +3082,8 @@ impl Kernel {
                         .statat(INIT, StartAnchor::Root, &init_target_in_sysroot, true)
                         .await
                         .is_ok_and(|st| st.kind() == S_IFREG && (st.mode & 0o111) != 0);
-                    let fstab_text = match vfs
-                        .openat(INIT, StartAnchor::Root, "/sysroot/etc/fstab", abi::O_RDONLY, 0)
-                        .await
-                    {
-                        Ok(fd) => {
-                            let mut out = Vec::new();
-                            let mut off = 0u64;
-                            let mut buf = [0u8; 8192];
-                            loop {
-                                match vfs.pread(INIT, fd, &mut buf, off).await {
-                                    Ok(0) => break,
-                                    Ok(n) => {
-                                        out.extend_from_slice(&buf[..n]);
-                                        off += n as u64;
-                                        if out.len() > 256 * 1024 {
-                                            break;
-                                        }
-                                    }
-                                    Err(_) => break,
-                                }
-                            }
-                            let _ = vfs.close(INIT, fd).await;
-                            String::from_utf8(out).ok()
-                        }
-                        Err(_) => None,
-                    };
+                    let fstab_text =
+                        crate::linux_boot::read_optional_text(&vfs, "/sysroot/etc/fstab").await;
                     let os_files = vfs
                         .statat(INIT, StartAnchor::Root, "/sysroot/etc/os-release", false)
                         .await
@@ -2611,27 +3095,26 @@ impl Kernel {
                     (native, fstab_text, os_files)
                 })
                 .await;
-            let fstab_usr_ddi =
-                abi::boot::parse_usr_image_spec("", sysroot_fstab_text.as_deref());
-            let declared_usr_ddi = abi::boot::parse_usr_image_spec(
-                &effective_cmdline,
-                sysroot_fstab_text.as_deref(),
-            );
+            let sysroot_fstab_text = match sysroot_fstab_text {
+                Ok(text) => text,
+                Err(e) => {
+                    return Ok(fail_to_stage0(
+                        abi::boot::Stage1FailureKind::MountFailed,
+                        e.to_string(),
+                        Some(format!("{:?}", e.errno)),
+                        None,
+                        chosen_bls_entry.id.clone(),
+                    ));
+                }
+            };
+            let fstab_usr_ddi = abi::boot::parse_usr_image_spec("", sysroot_fstab_text.as_deref());
+            let declared_usr_ddi =
+                abi::boot::parse_usr_image_spec(&effective_cmdline, sysroot_fstab_text.as_deref());
             let allow_ddi_usr = !has_native_init
                 && (fstab_usr_ddi.is_some()
                     || (declared_usr_ddi.is_some() && has_os_root_files)
-                    || matches!(
-                        profile.root,
-                        RootSpec::Snapshot { .. } | RootSpec::Ephemeral
-                    ));
+                    || matches!(info.fstype.as_str(), "cowfs-snapshot" | "tmpfs"));
             if !has_native_init && !allow_ddi_usr {
-                teardown_sysroot_mounts(&vfs).await;
-                if let Some(fs) = opened_cowfs.take() {
-                    let _ = fs.close_clean().await;
-                }
-                if let Some(esp) = opened_esp.take() {
-                    let _ = esp.fs.close_clean().await;
-                }
                 return Ok(fail_to_stage0(
                     abi::boot::Stage1FailureKind::NotBootable,
                     format!(
@@ -2658,21 +3141,26 @@ impl Kernel {
                 "/mnt/shared",
                 "/opt/private",
             ];
-            let mut active_moves: Vec<&str> = Vec::new();
+            let mut active_moves = Vec::new();
             for sub in move_candidates {
-                if vfs
-                    .statat(INIT, StartAnchor::Root, sub, false)
-                    .await
-                    .is_ok_and(|st| st.kind() == S_IFDIR)
-                {
-                    active_moves.push(sub);
+                match crate::boot_stage::original_mount_attachment(&vfs, sub).await {
+                    Ok(Some((id, attachment))) => active_moves.push((sub, id, attachment)),
+                    Ok(None) => {}
+                    Err(e) => {
+                        return Ok(abort_before_pivot(
+                            RecoveryReason::IoError {
+                                errno: format!("{e:?}"),
+                                detail: format!("cannot resolve {sub}: {e:?}"),
+                            },
+                            format!("Cannot prepare Stage 1 mount {sub} ({e:?})."),
+                        ));
+                    }
                 }
             }
             let preflight_dirs: Result<(), Errno> = self
                 .with_page_scope(false, async {
                     if !mounted_root_rdonly {
                         for (path, mode) in [
-                            ("/sysroot/boot", 0o755u16),
                             ("/sysroot/usr", 0o755u16),
                             ("/sysroot/tmp", 0o1777u16),
                             ("/sysroot/proc", 0o555u16),
@@ -2682,7 +3170,7 @@ impl Kernel {
                         ] {
                             ensure_dir_vfs(&vfs, path, mode).await?;
                         }
-                        for sub in &active_moves {
+                        for (sub, _, _) in &active_moves {
                             let dst = format!("/sysroot{sub}");
                             ensure_dir_vfs(&vfs, &dst, 0o755).await?;
                             let st = vfs.statat(INIT, StartAnchor::Root, &dst, false).await?;
@@ -2691,7 +3179,13 @@ impl Kernel {
                             }
                         }
                     } else {
-                        for path in ["/sysroot/usr", "/sysroot/tmp", "/sysroot/proc", "/sysroot/dev", "/sysroot/run"] {
+                        for path in [
+                            "/sysroot/usr",
+                            "/sysroot/tmp",
+                            "/sysroot/proc",
+                            "/sysroot/dev",
+                            "/sysroot/run",
+                        ] {
                             let st = vfs.statat(INIT, StartAnchor::Root, path, false).await?;
                             if st.kind() != S_IFDIR {
                                 return Err(Errno::ENOTDIR);
@@ -2702,13 +3196,6 @@ impl Kernel {
                 })
                 .await;
             if let Err(e) = preflight_dirs {
-                teardown_sysroot_mounts(&vfs).await;
-                if let Some(fs) = opened_cowfs.take() {
-                    let _ = fs.close_clean().await;
-                }
-                if let Some(esp) = opened_esp.take() {
-                    let _ = esp.fs.close_clean().await;
-                }
                 return Ok(abort_before_pivot(
                     RecoveryReason::IoError {
                         errno: format!("{e:?}"),
@@ -2718,73 +3205,54 @@ impl Kernel {
                 ));
             }
 
-            // One-time non-destructive migration of legacy `/boot/loader/*` from an older local
-            // root volume into the dedicated independent `/boot` ESP (`os-esp-boot-v1`).
-            if legacy_boot_migration_candidate
-                && let Some(ref esp) = opened_esp
             {
-                crate::linux_boot::migrate_legacy_boot_to_esp(&esp.fs, &vfs, "/sysroot").await;
-                let refreshed = crate::linux_boot::read_esp_boot_state(
-                    &esp.fs,
-                    Some(info.volume_uuid.as_str()),
-                    &version,
-                    true,
-                    esp.read_only,
-                )
-                .await;
-                if opts
-                    .as_ref()
-                    .is_none_or(|o| o.boot_entry.is_none() && o.boot_entry_override.is_none())
-                {
-                    chosen_bls_entry = refreshed.selected;
-                    if opts
-                        .as_ref()
-                        .is_none_or(|o| o.cmdline_override.as_deref().map(str::trim).unwrap_or("").is_empty())
-                    {
-                        effective_cmdline = chosen_bls_entry.full_proc_cmdline();
-                    }
-                }
-            }
-
-            // Mount the independent `/boot` ESP (`os-esp-boot-v1`) onto `/sysroot/boot` so every
-            // booted sysroot (local CowFS, alternate subvol, or Cloud `/`) edits the same `/boot` (#128).
-            if let Some(ref esp) = opened_esp
-                && self
-                    .with_page_scope(false, async {
-                        vfs.statat(INIT, StartAnchor::Root, "/sysroot/boot", false)
-                            .await
-                            .is_ok_and(|st| st.kind() == S_IFDIR)
-                    })
-                    .await
-            {
+                let esp_ro = esp.read_only || mounted_root_rdonly;
                 let mut esp_backing =
                     MountBacking::new(Rc::clone(&esp.fs) as Rc<dyn Filesystem>, FsType::Cowfs)
                         .with_volume_device(Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(
                             &esp.fs,
                         ))));
-                if esp.read_only {
+                if esp_ro {
                     esp_backing = esp_backing.with_ceilings(true, false);
                 }
-                let _ = vfs
-                    .mount_on_namespace(
-                        &sys_ns,
-                        &root_cred,
-                        Rc::new(esp_backing),
+                if let Err(e) = self
+                    .with_page_scope(false, async {
+                        if !mounted_root_rdonly {
+                            ensure_dir_vfs(&vfs, "/sysroot/boot", 0o755).await?;
+                        } else if vfs
+                            .statat(INIT, StartAnchor::Root, "/sysroot/boot", false)
+                            .await?
+                            .kind()
+                            != S_IFDIR
+                        {
+                            return Err(Errno::ENOTDIR);
+                        }
+                        vfs.mount_on_namespace(
+                            &sys_ns,
+                            &root_cred,
+                            Rc::new(esp_backing),
+                            None,
+                            &format!("cowfs:{}", abi::boot::ESP_VOLUME_ID),
+                            "/sysroot/boot",
+                            MountFlags {
+                                rdonly: esp_ro,
+                                ..MountFlags::default()
+                            },
+                            if esp_ro { mount_flags::MS_RDONLY } else { 0 },
+                            None,
+                        )
+                        .await
+                    })
+                    .await
+                {
+                    return Ok(fail_to_stage0(
+                        abi::boot::Stage1FailureKind::MountFailed,
+                        format!("Cannot mount /sysroot/boot ({e:?})."),
+                        Some(format!("{e:?}")),
                         None,
-                        &format!("cowfs:{}", abi::boot::ESP_VOLUME_ID),
-                        "/sysroot/boot",
-                        MountFlags {
-                            rdonly: esp.read_only,
-                            ..MountFlags::default()
-                        },
-                        if esp.read_only {
-                            mount_flags::MS_RDONLY
-                        } else {
-                            0
-                        },
-                        None,
-                    )
-                    .await;
+                        chosen_bls_entry.id.clone(),
+                    ));
+                }
             }
 
             let mut usr_fs_id = FsId("image:usr".to_string());
@@ -2824,13 +3292,7 @@ impl Kernel {
                             crate::release_v2::compose_system_image_entries(&base_img, &ext_imgs)
                                 .map_err(|_| Errno::EINVAL)?;
                         Ok((
-                            ImageFs::new(
-                                usr_fs_id.clone(),
-                                true,
-                                mounted_at,
-                                entries,
-                                blob_store,
-                            )?,
+                            ImageFs::new(usr_fs_id.clone(), true, mounted_at, entries, blob_store)?,
                             sup_digests,
                         ))
                     })();
@@ -2840,13 +3302,6 @@ impl Kernel {
                             img
                         }
                         Err(e) => {
-                            teardown_sysroot_mounts(&vfs).await;
-                            if let Some(fs) = opened_cowfs.take() {
-                                let _ = fs.close_clean().await;
-                            }
-                            if let Some(esp) = opened_esp.take() {
-                                let _ = esp.fs.close_clean().await;
-                            }
                             return Ok(abort_before_pivot(
                                 RecoveryReason::IoError {
                                     errno: format!("{e:?}"),
@@ -2874,13 +3329,6 @@ impl Kernel {
                             img
                         }
                         Err(e) => {
-                            teardown_sysroot_mounts(&vfs).await;
-                            if let Some(fs) = opened_cowfs.take() {
-                                let _ = fs.close_clean().await;
-                            }
-                            if let Some(esp) = opened_esp.take() {
-                                let _ = esp.fs.close_clean().await;
-                            }
                             return Ok(abort_before_pivot(
                                 RecoveryReason::IoError {
                                     errno: format!("{e:?}"),
@@ -2954,13 +3402,6 @@ impl Kernel {
                     )
                     .await
                 {
-                    teardown_sysroot_mounts(&vfs).await;
-                    if let Some(fs) = opened_cowfs.take() {
-                        let _ = fs.close_clean().await;
-                    }
-                    if let Some(esp) = opened_esp.take() {
-                        let _ = esp.fs.close_clean().await;
-                    }
                     return Ok(abort_before_pivot(
                         RecoveryReason::IoError {
                             errno: format!("{e:?}"),
@@ -2985,13 +3426,6 @@ impl Kernel {
                 })
                 .await;
             if !init_ok {
-                teardown_sysroot_mounts(&vfs).await;
-                if let Some(fs) = opened_cowfs.take() {
-                    let _ = fs.close_clean().await;
-                }
-                if let Some(esp) = opened_esp.take() {
-                    let _ = esp.fs.close_clean().await;
-                }
                 return Ok(fail_to_stage0(
                     abi::boot::Stage1FailureKind::NotBootable,
                     format!(
@@ -3046,13 +3480,6 @@ impl Kernel {
                 )
                 .await
             {
-                teardown_sysroot_mounts(&vfs).await;
-                if let Some(fs) = opened_cowfs.take() {
-                    let _ = fs.close_clean().await;
-                }
-                if let Some(esp) = opened_esp.take() {
-                    let _ = esp.fs.close_clean().await;
-                }
                 return Ok(abort_before_pivot(
                     RecoveryReason::IoError {
                         errno: format!("{e:?}"),
@@ -3063,7 +3490,10 @@ impl Kernel {
             }
 
             // Lazy, strictly read-only `/sysroot/mnt/public` view of server `/srv` (0 RPCs at boot).
-            if ensure_dir_vfs(&vfs, "/sysroot/mnt/public", 0o755).await.is_ok() {
+            if ensure_dir_vfs(&vfs, "/sysroot/mnt/public", 0o755)
+                .await
+                .is_ok()
+            {
                 let pub_fs = Rc::new(crate::public_srv::PublicSrvFs::new());
                 let pub_backing = Rc::new(MountBacking::new(pub_fs, FsType::ShareFs));
                 let _ = vfs
@@ -3099,98 +3529,88 @@ impl Kernel {
                 if seed_local_etc {
                     let concrete_uuid = Some(info.volume_uuid.as_str())
                         .filter(|u| !u.is_empty() && *u != "ephemeral" && *u != "auto");
-                    let _ = ensure_dir_vfs(&vfs, "/sysroot/etc", 0o755).await;
-                    let _ = ensure_dir_vfs(&vfs, "/sysroot/etc/cryptsetup-keys.d", 0o700).await;
-                    let _ = ensure_dir_vfs(&vfs, "/sysroot/mnt", 0o755).await;
-                    let _ = ensure_dir_vfs(&vfs, "/sysroot/mnt/public", 0o755).await;
-                    let _ = ensure_dir_vfs(&vfs, "/sysroot/mnt/sysroots", 0o755).await;
-                    let fstab_p = "/sysroot/etc/fstab";
-                    if vfs
-                        .statat(INIT, StartAnchor::Root, fstab_p, false)
-                        .await
-                        .is_err()
-                    {
-                        let _ = write_file_vfs(
-                            &vfs,
-                            fstab_p,
-                            abi::boot::default_fstab(concrete_uuid).as_bytes(),
-                            0o644,
-                        )
-                        .await;
-                    }
-                    let crypttab_p = "/sysroot/etc/crypttab";
-                    if vfs
-                        .statat(INIT, StartAnchor::Root, crypttab_p, false)
-                        .await
-                        .is_err()
-                    {
-                        let _ = write_file_vfs(
-                            &vfs,
-                            crypttab_p,
-                            abi::boot::default_crypttab().as_bytes(),
-                            0o600,
-                        )
-                        .await;
-                    }
-                    // Patch `root=cowfs:UUID=auto` -> concrete UUID in ESP `os-local.conf` once known.
-                    if let (Some(uuid), Some(esp)) = (concrete_uuid, opened_esp.as_ref())
-                        && !esp.read_only
-                    {
-                        let refreshed = crate::linux_boot::read_esp_boot_state(
-                            &esp.fs,
-                            Some(uuid),
-                            &version,
-                            false,
-                            false,
-                        )
-                        .await;
-                        if chosen_bls_entry.id == abi::boot::BOOT_DEFAULT_ENTRY_ID
-                            && effective_cmdline.contains("root=cowfs:UUID=auto")
-                        {
-                            effective_cmdline = effective_cmdline
-                                .replace("root=cowfs:UUID=auto", &format!("root=cowfs:UUID={uuid}"));
-                            if let Some(updated) = refreshed
-                                .entries
-                                .into_iter()
-                                .find(|e| e.id == abi::boot::BOOT_DEFAULT_ENTRY_ID)
-                            {
-                                chosen_bls_entry = updated;
-                            }
+                    let setup: Result<(), Error> = async {
+                        for (dir, mode) in [
+                            ("/sysroot/etc", 0o755),
+                            ("/sysroot/etc/cryptsetup-keys.d", 0o700),
+                            ("/sysroot/mnt", 0o755),
+                            ("/sysroot/mnt/public", 0o755),
+                            ("/sysroot/mnt/sysroots", 0o755),
+                        ] {
+                            ensure_dir_vfs(&vfs, dir, mode)
+                                .await
+                                .map_err(|e| Error::because(e, dir))?;
                         }
+                        crate::linux_boot::seed_local_tables(&vfs, "/sysroot", concrete_uuid).await
+                    }
+                    .await;
+                    if let Err(e) = setup {
+                        return Ok(fail_to_stage0(
+                            abi::boot::Stage1FailureKind::MountFailed,
+                            e.to_string(),
+                            Some(format!("{:?}", e.errno)),
+                            None,
+                            chosen_bls_entry.id.clone(),
+                        ));
                     }
                 }
-                let kernel_desc = if let Some(ref esp) = opened_esp {
-                    crate::linux_boot::read_esp_kernel_descriptor(
-                        &esp.fs,
-                        &chosen_bls_entry.kernel_path(),
-                    )
-                    .await
-                } else {
-                    None
-                };
                 let published = self
                     .with_page_scope(
                         false,
                         crate::linux_boot::publish_active_boot_entry(
                             &vfs,
                             "/sysroot",
-                            &chosen_bls_entry,
+                            chosen_bls_entry,
                             &effective_cmdline,
                             chosen_oneshot_used,
-                            false,
                             &version,
                             kernel_desc,
                         ),
                     )
                     .await;
-                active_boot_entry_opt = Some(published);
+                active_boot_entry_opt = Some(match published {
+                    Ok(active) => active,
+                    Err(e) => {
+                        return Ok(fail_to_stage0(
+                            abi::boot::Stage1FailureKind::MountFailed,
+                            e.to_string(),
+                            Some(format!("{:?}", e.errno)),
+                            None,
+                            chosen_bls_entry.id.clone(),
+                        ));
+                    }
+                });
             }
 
-            // Contract §5 `switch_root` with strict error checking & pre-pivot rollback (Codex #8):
-            // Retain `oldroot_fd`, `MS_MOVE` every active mount onto `/sysroot/...` recording each
-            // completed move, then `chdir("/sysroot")`, `mount(".", "/", MS_MOVE)`, `chroot(".")`,
-            // `chdir("/")`. On ANY failure prior to pivot, undo ALL completed moves in reverse
-            // order, unmount `/sysroot/*`, and enter `Stage1Recovery` on the intact Stage 1 root!
+            account = match self
+                .with_page_scope(false, async {
+                    if mounted_root_is_cloud {
+                        self.cloud_boot_account(&vfs, boot_cloud_gen, mounted_root_rdonly)
+                            .await
+                    } else {
+                        crate::local_accounts::resolve_user_at(
+                            &vfs,
+                            "/sysroot",
+                            &profile.default_user,
+                        )
+                        .await
+                        .map_err(Error::from)
+                    }
+                })
+                .await
+            {
+                Ok(account) => account,
+                Err(e) => {
+                    return Ok(abort_before_pivot(
+                        RecoveryReason::AccountResolutionFailed {
+                            default_user: profile.default_user.clone(),
+                            detail: e.to_string(),
+                        },
+                        format!("Cannot resolve boot account: {e}"),
+                    ));
+                }
+            };
+
             let oldroot_fd = match vfs
                 .openat(
                     INIT,
@@ -3203,13 +3623,6 @@ impl Kernel {
             {
                 Ok(fd) => fd,
                 Err(e) => {
-                    teardown_sysroot_mounts(&vfs).await;
-                    if let Some(fs) = opened_cowfs.take() {
-                        let _ = fs.close_clean().await;
-                    }
-                    if let Some(esp) = opened_esp.take() {
-                        let _ = esp.fs.close_clean().await;
-                    }
                     return Ok(abort_before_pivot(
                         RecoveryReason::IoError {
                             errno: format!("{e:?}"),
@@ -3223,13 +3636,7 @@ impl Kernel {
                 Ok(st) => st.dev,
                 Err(e) => {
                     let _ = vfs.close(INIT, oldroot_fd).await;
-                    teardown_sysroot_mounts(&vfs).await;
-                    if let Some(fs) = opened_cowfs.take() {
-                        let _ = fs.close_clean().await;
-                    }
-                    if let Some(esp) = opened_esp.take() {
-                        let _ = esp.fs.close_clean().await;
-                    }
+
                     return Ok(abort_before_pivot(
                         RecoveryReason::IoError {
                             errno: format!("{e:?}"),
@@ -3240,331 +3647,164 @@ impl Kernel {
                 }
             };
 
-            let mut moved: Vec<(&str, String)> = Vec::new();
-            let mut move_err: Option<(&str, Errno)> = None;
-            for &sub in &active_moves {
-                let dst = format!("/sysroot{sub}");
-                match vfs
-                    .mount(INIT, sub, &dst, None, mount_flags::MS_MOVE, None)
-                    .await
-                {
-                    Ok(()) => moved.push((sub, dst)),
-                    Err(e) => {
-                        move_err = Some((sub, e));
-                        break;
-                    }
-                }
-            }
-            if let Some((failed_sub, e)) = move_err {
-                for (orig, target) in moved.into_iter().rev() {
-                    let _ = vfs
-                        .mount(INIT, &target, orig, None, mount_flags::MS_MOVE, None)
-                        .await;
-                }
+            let pivot = self
+                .with_page_scope(
+                    false,
+                    crate::boot_stage::pivot_stage1_mounts(&vfs, "/sysroot", active_moves, async {
+                        if let Some(o) = opts.as_ref() {
+                            for bm in &o.bind_mounts {
+                                let flags = mount_flags::MS_BIND
+                                    | if bm.read_only {
+                                        mount_flags::MS_RDONLY
+                                    } else {
+                                        0
+                                    };
+                                let _ = vfs
+                                    .mount(INIT, &bm.source, &bm.target, None, flags, None)
+                                    .await;
+                            }
+                        }
+                        banners.extend(
+                            crate::linux_boot::mount_local_fstab_entries(
+                                &vfs,
+                                !mounted_root_rdonly && !info.ephemeral_if_unmodified,
+                            )
+                            .await?,
+                        );
+                        if mounted_root_is_cloud
+                            && !self.boot_cloud_session_is_current(boot_cloud_gen)
+                        {
+                            return Err(Errno::ESTALE.into());
+                        }
+                        Ok(())
+                    }),
+                )
+                .await;
+            if let Err(e) = pivot {
+                let detail = e.to_string();
                 let _ = vfs.close(INIT, oldroot_fd).await;
-                teardown_sysroot_mounts(&vfs).await;
-                if let Some(fs) = opened_cowfs.take() {
-                    let _ = fs.close_clean().await;
-                }
-                if let Some(esp) = opened_esp.take() {
-                    let _ = esp.fs.close_clean().await;
-                }
                 return Ok(abort_before_pivot(
                     RecoveryReason::IoError {
-                        errno: format!("{e:?}"),
-                        detail: format!(
-                            "MS_MOVE {failed_sub} -> /sysroot{failed_sub} failed: {e:?}"
-                        ),
+                        errno: format!("{:?}", e.errno),
+                        detail: detail.clone(),
                     },
-                    format!(
-                        "Refusing to switch_root: failed to move {failed_sub} ({e:?}); rolled back to Stage 1."
-                    ),
+                    detail,
                 ));
             }
-
-            // Detach Stage 1-only `/usr` & `/tmp` right before pivot (all moves succeeded!).
-            let _ = vfs.umount2(INIT, "/usr", umount_flags::MNT_DETACH).await;
-            let _ = vfs.umount2(INIT, "/tmp", umount_flags::MNT_DETACH).await;
-
-            let pivot_res: vfs::Result<()> = async {
-                vfs.chdir(INIT, "/sysroot").await?;
-                vfs.mount(INIT, ".", "/", None, mount_flags::MS_MOVE, None)
-                    .await?;
-                Ok(())
-            }
-            .await;
-            if let Err(e) = pivot_res {
-                let _ = vfs.chdir(INIT, "/").await;
-                for (orig, target) in moved.into_iter().rev() {
-                    let _ = vfs
-                        .mount(INIT, &target, orig, None, mount_flags::MS_MOVE, None)
-                        .await;
-                }
-                let _ = vfs.close(INIT, oldroot_fd).await;
-                teardown_sysroot_mounts(&vfs).await;
-                if let Some(fs) = opened_cowfs.take() {
-                    let _ = fs.close_clean().await;
-                }
-                if let Some(esp) = opened_esp.take() {
-                    let _ = esp.fs.close_clean().await;
-                }
-                return Ok(abort_before_pivot(
-                    RecoveryReason::IoError {
-                        errno: format!("{e:?}"),
-                        detail: format!("switch_root pivot failed: {e:?}"),
-                    },
-                    format!("switch_root pivot failed ({e:?}); rolled back to Stage 1."),
-                ));
-            }
-
-            vfs.chroot(INIT, ".")
-                .await
-                .map_err(|e| fail(Error::from(e)))?;
-            vfs.chdir(INIT, "/")
-                .await
-                .map_err(|e| fail(Error::from(e)))?;
-            let mut reclaimed = 0usize;
-            unlink_oldroot_bounded(&vfs, oldroot_fd, oldroot_dev, &mut reclaimed).await;
-            let _ = vfs.close(INIT, oldroot_fd).await;
-
-            // Optional bind mounts from `opts`.
-            if let Some(o) = opts {
-                for bm in o.bind_mounts {
-                    let mut mflags = mount_flags::MS_BIND;
-                    if bm.read_only {
-                        mflags |= mount_flags::MS_RDONLY;
-                    }
-                    let _ = vfs
-                        .mount(INIT, &bm.source, &bm.target, None, mflags, None)
-                        .await;
-                }
-            }
-
-            // Apply local `/etc/fstab` mounts (skipping `noauto`, `_netdev`, and already-mounted
-            // targets) on `system_namespace()` BEFORE `login.tick()` clones session namespaces.
-            self.with_page_scope(
-                false,
-                crate::linux_boot::mount_local_fstab_entries(
-                    &vfs,
-                    !mounted_root_rdonly && !info.ephemeral_if_unmodified,
-                ),
-            )
-            .await;
-
+            attempt.sysroot = None;
+            oldroot = (oldroot_fd, oldroot_dev);
             let mut rt = self.vfs_rt.borrow_mut();
             rt.usr_fs_id = usr_fs_id;
             rt.usr_blob_paths = usr_blob_paths;
             rt.trusted_service_digests = trusted_service_digests;
-            rt.stage1_reclaimed_entries = reclaimed;
             rt.active_boot_entry = active_boot_entry_opt;
         }
 
-        // Resolve session OS identity (#128):
-        // - On a Cloud `/` root: use the Cloud sysroot's own `/etc/{passwd,group,sudoers}` +
-        //   auto-sign in as the authenticated Cloud IAM / OS Login user (keeping local browser
-        //   accounts strictly isolated to local `os-cowfs` roots).
-        // - On a local `os-cowfs` root: resolve `BootProfile.default_user` strictly from local
-        //   `/etc/passwd` + `/etc/group` (Codex Finding #24).
-        let account_res: std::result::Result<LocalAccount, Error> = if mounted_root_is_cloud {
-            let cs = self.state.borrow().cloud_session.clone();
-            match cs {
-                Some(cs) if !cs.revoked => {
-                    let existing = self
-                        .with_page_scope(
-                            false,
-                            self.resolve_local_user_account(&vfs, &cs.cloud_user),
-                        )
-                        .await;
-                    match existing {
-                        Ok(acct) => Ok(acct),
-                        Err(_) => {
-                            let home = if cs.cloud_uid == 0 {
-                                "/root".to_string()
-                            } else {
-                                format!("/home/{}", cs.cloud_user)
-                            };
-                            let mut groups = cs.cloud_groups.clone();
-                            if !groups.contains(&cs.cloud_gid) {
-                                groups.push(cs.cloud_gid);
-                            }
-                            if cs.cloud_uid == 0 && !groups.contains(&10) {
-                                groups.push(10);
-                            }
-                            if !mounted_root_rdonly {
-                                let _ = self
-                                    .with_page_scope(false, async {
-                                        let _ = ensure_dir_vfs(&vfs, "/home", 0o755).await;
-                                        let _ = ensure_dir_vfs(&vfs, &home, 0o750).await;
-                                        let _ = vfs
-                                            .setattrat(
-                                                INIT,
-                                                StartAnchor::Root,
-                                                &home,
-                                                &SetAttr {
-                                                    uid: Some(cs.cloud_uid),
-                                                    gid: Some(cs.cloud_gid),
-                                                    ..SetAttr::default()
-                                                },
-                                                false,
-                                            )
-                                            .await;
-                                    })
-                                    .await;
-                            }
-                            Ok(LocalAccount {
-                                uid: cs.cloud_uid,
-                                gid: cs.cloud_gid,
-                                groups,
-                                user: cs.cloud_user.clone(),
-                                group: cs.cloud_user.clone(),
-                                home,
-                                shell: "/bin/sh".into(),
-                                signed_in: true,
-                            })
-                        }
-                    }
-                }
-                _ => Err(Error::because(
-                    Errno::ENOTCONN,
-                    "active Cloud session required for Cloud root identity",
-                )),
-            }
-        } else {
-            self.resolve_local_user_account(&vfs, &profile.default_user)
-                .await
-                .map_err(Error::from)
-        };
-
-        match account_res {
-            Ok(account) => {
-                let acct_uid = account.uid;
-                let acct_gid = account.gid;
-                if mounted_root_is_cloud {
-                    profile.default_user = account.user.clone();
-                }
-                {
-                    let mut rt = self.vfs_rt.borrow_mut();
-                    rt.root_cowfs = opened_cowfs;
-                    rt.root_dirty_guard = opened_dirty_guard;
-                    rt.esp_cowfs = opened_esp.map(|e| e.fs);
-                    rt.esp_dirty_guard = opened_esp_dirty_guard;
-                    rt.mounted_root = Some(info);
-                    rt.boot_profile = profile.clone();
-                    rt.boot_stage = BootStage::Stage2;
-                    rt.stage1_failure = None;
-                    rt.recovery = None;
-                    rt.banners = banners;
-                }
-                self.apply_account_update(account);
-                let is_cloudfs_root = mounted_root_fstype == FsType::Cloud;
-                {
-                    let mut st = self.state.borrow_mut();
-                    st.cloud_root_active = is_cloudfs_root;
-                    st.table.set_init_cloud_access(is_cloudfs_root);
-                    let ep = st.account_epoch;
-                    st.proc_account_epoch.insert(INIT, ep);
-                }
-                let _ = self.proc_set_creds(INIT, 0, 0, vec![0], None, is_cloudfs_root);
-                if mounted_root_is_cloud {
-                    let profile_bytes =
-                        serde_json::to_vec_pretty(&profile).unwrap_or_else(|_| b"{}".to_vec());
-                    let _ = write_file_vfs(&vfs, BOOT_PROFILE_PATH, &profile_bytes, 0o444).await;
-                    let cloud_meta = {
-                        let mut st = self.state.borrow_mut();
-                        let acct_gen = st.account_epoch;
-                        if let Some(ref mut cs) = st.cloud_session {
-                            cs.local_uid = acct_uid;
-                            cs.login_generation = acct_gen;
-                            Some((
-                                cs.cloud_user.clone(),
-                                cs.cloud_uid,
-                                cs.scope.clone(),
-                                cs.signed_in_at,
-                            ))
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some((cloud_user, cloud_uid, scope, signed_in_at)) = cloud_meta {
-                        let user_run_dir = format!("/run/user/{acct_uid}");
-                        let _ = ensure_dir_vfs(&vfs, "/run/user", 0o755).await;
-                        let _ = ensure_dir_vfs(&vfs, &user_run_dir, 0o700).await;
-                        let _ = vfs
-                            .setattrat(
-                                INIT,
-                                StartAnchor::Root,
-                                &user_run_dir,
-                                &SetAttr {
-                                    uid: Some(acct_uid),
-                                    gid: Some(acct_gid),
-                                    ..SetAttr::default()
-                                },
-                                false,
-                            )
-                            .await;
-                        let creds_path = format!("{user_run_dir}/cloud-creds.json");
-                        let creds_bytes = serde_json::to_vec_pretty(&json!({
-                            "signed_in": true,
-                            "cloud_user": cloud_user,
-                            "cloud_uid": cloud_uid,
-                            "scope": scope,
-                            "signed_in_at": signed_in_at,
-                        }))
-                        .unwrap_or_else(|_| b"{}".to_vec());
-                        let _ = write_file_vfs(&vfs, &creds_path, &creds_bytes, 0o600).await;
-                        let _ = vfs
-                            .setattrat(
-                                INIT,
-                                StartAnchor::Root,
-                                &creds_path,
-                                &SetAttr {
-                                    uid: Some(acct_uid),
-                                    gid: Some(acct_gid),
-                                    ..SetAttr::default()
-                                },
-                                false,
-                            )
-                            .await;
-                    }
-                    self.with_page_scope(false, self.refresh_local_account_caches(&vfs))
-                        .await;
-                } else {
-                    self.refresh_local_account_caches(&vfs).await;
-                }
-                Ok(self.boot_status_json().to_string())
-            }
-            Err(err) => {
-                let detail = err
-                    .detail
-                    .clone()
-                    .unwrap_or_else(|| err.errno.text().to_string());
-                {
-                    let mut rt = self.vfs_rt.borrow_mut();
-                    rt.root_cowfs = opened_cowfs;
-                    rt.root_dirty_guard = opened_dirty_guard;
-                    rt.esp_cowfs = opened_esp.map(|e| e.fs);
-                    rt.esp_dirty_guard = opened_esp_dirty_guard;
-                    rt.mounted_root = Some(info.clone());
-                    rt.boot_profile = profile.clone();
-                    rt.boot_stage = BootStage::Stage1Recovery;
-                    rt.recovery = Some(RecoveryState {
-                        reason: RecoveryReason::AccountResolutionFailed {
-                            default_user: profile.default_user.clone(),
-                            detail: detail.clone(),
-                        },
-                        volume_uuid: Some(info.volume_uuid),
-                        available_snapshots: Vec::new(),
-                        message: format!(
-                            "Failed to resolve configured default_user {:?} from /etc/passwd: {detail}",
-                            profile.default_user
-                        ),
-                    });
-                    rt.banners = banners;
-                }
-                self.apply_account_update(LocalAccount::signed_out_nobody());
-                Ok(self.boot_status_json().to_string())
-            }
+        let acct_uid = account.uid;
+        let acct_gid = account.gid;
+        if mounted_root_is_cloud {
+            profile.default_user = account.user.clone();
         }
+        {
+            let mut rt = self.vfs_rt.borrow_mut();
+            rt.root_cowfs = attempt.root.take();
+            rt.root_dirty_guard = attempt.root_dirty.take();
+            rt.esp_mount_read_only =
+                mounted_root_rdonly || attempt.esp.as_ref().is_some_and(|e| e.read_only);
+            rt.esp_cowfs = attempt.esp.take().map(|e| e.fs);
+            rt.esp_dirty_guard = attempt.esp_dirty.take();
+            rt.mounted_root = Some(info);
+            rt.boot_profile = profile.clone();
+            rt.boot_stage = BootStage::Stage2;
+            rt.stage1_failure = None;
+            rt.recovery = None;
+            rt.banners = banners;
+        }
+        self.apply_account_update(account);
+        let is_cloudfs_root = mounted_root_fstype == FsType::Cloud;
+        {
+            let mut st = self.state.borrow_mut();
+            st.cloud_root_active = is_cloudfs_root;
+            st.table.set_init_cloud_access(is_cloudfs_root);
+            let ep = st.account_epoch;
+            st.proc_account_epoch.insert(INIT, ep);
+        }
+        let _ = self.proc_set_creds(INIT, 0, 0, vec![0], None, is_cloudfs_root);
+        let cloud_meta = {
+            let mut st = self.state.borrow_mut();
+            let acct_gen = st.account_epoch;
+            if mounted_root_is_cloud
+                && st.cloud_session_gen == boot_cloud_gen
+                && let Some(ref mut cs) = st.cloud_session
+            {
+                cs.cloud_user = profile.default_user.clone();
+                cs.local_uid = acct_uid;
+                cs.login_generation = acct_gen;
+                Some((
+                    cs.cloud_user.clone(),
+                    cs.cloud_uid,
+                    cs.scope.clone(),
+                    cs.signed_in_at,
+                ))
+            } else {
+                None
+            }
+        };
+        let mut reclaimed = 0;
+        unlink_oldroot_bounded(&vfs, oldroot.0, oldroot.1, &mut reclaimed).await;
+        let _ = vfs.close(INIT, oldroot.0).await;
+        self.vfs_rt.borrow_mut().stage1_reclaimed_entries = reclaimed;
+        if mounted_root_is_cloud {
+            let profile_bytes =
+                serde_json::to_vec_pretty(&profile).unwrap_or_else(|_| b"{}".to_vec());
+            let _ = write_file_vfs(&vfs, BOOT_PROFILE_PATH, &profile_bytes, 0o444).await;
+            if let Some((cloud_user, cloud_uid, scope, signed_in_at)) = cloud_meta {
+                let user_run_dir = format!("/run/user/{acct_uid}");
+                let _ = ensure_dir_vfs(&vfs, "/run/user", 0o755).await;
+                let _ = ensure_dir_vfs(&vfs, &user_run_dir, 0o700).await;
+                let _ = vfs
+                    .setattrat(
+                        INIT,
+                        StartAnchor::Root,
+                        &user_run_dir,
+                        &SetAttr {
+                            uid: Some(acct_uid),
+                            gid: Some(acct_gid),
+                            ..SetAttr::default()
+                        },
+                        false,
+                    )
+                    .await;
+                let creds_path = format!("{user_run_dir}/cloud-creds.json");
+                let creds_bytes = serde_json::to_vec_pretty(&json!({
+                    "signed_in": true,
+                    "cloud_user": cloud_user,
+                    "cloud_uid": cloud_uid,
+                    "scope": scope,
+                    "signed_in_at": signed_in_at,
+                }))
+                .unwrap_or_else(|_| b"{}".to_vec());
+                let _ = write_file_vfs(&vfs, &creds_path, &creds_bytes, 0o600).await;
+                let _ = vfs
+                    .setattrat(
+                        INIT,
+                        StartAnchor::Root,
+                        &creds_path,
+                        &SetAttr {
+                            uid: Some(acct_uid),
+                            gid: Some(acct_gid),
+                            ..SetAttr::default()
+                        },
+                        false,
+                    )
+                    .await;
+            }
+            self.with_page_scope(false, self.refresh_local_account_caches(&vfs))
+                .await;
+        } else {
+            self.refresh_local_account_caches(&vfs).await;
+        }
+        Ok(self.boot_status_json().to_string())
     }
 
     /// Cleanly commit, prune unmodified `ForkOnBusy` fork if applicable, and release the `os-cowfs`
@@ -3573,6 +3813,7 @@ impl Kernel {
     /// Codex Finding #15: retains `rt.root_cowfs` in a retryable state until durable close succeeds
     /// and preserves honest `shutdown_marker.clean` status.
     pub async fn close_clean_root(&self) -> Result<String, JsValue> {
+        let _guard = self.esp_lock.lock().await;
         let vfs = self.vfs_rt.borrow().vfs.clone();
         let reboot_menu = vfs
             .statat(INIT, StartAnchor::Root, "/run/os/reboot-menu", false)
@@ -3597,7 +3838,10 @@ impl Kernel {
             (rt.root_cowfs.clone(), rt.esp_cowfs.clone(), base)
         };
         if let Some(esp) = esp_cowfs {
-            let _ = esp.close_clean().await;
+            esp.close_clean().await.map_err(|e| {
+                self.vfs_rt.borrow_mut().last_shutdown = Some(json!({"clean":false,"errno":e}));
+                fail(Error::from(e))
+            })?;
             let mut rt = self.vfs_rt.borrow_mut();
             rt.esp_dirty_guard = None;
             rt.esp_cowfs = None;
@@ -3658,12 +3902,15 @@ impl Kernel {
     /// its writer lock, for resumable bfcache suspension (`pagehide` with `event.persisted === true`,
     /// Codex Finding #16). Does not mutate unmodified ephemeral forks.
     pub async fn flush_root(&self) -> Result<String, JsValue> {
+        let _guard = self.esp_lock.lock().await;
         let (cowfs, esp_cowfs) = {
             let rt = self.vfs_rt.borrow();
             (rt.root_cowfs.clone(), rt.esp_cowfs.clone())
         };
         if let Some(esp) = esp_cowfs {
-            let _ = esp.flush_for_suspend().await;
+            esp.flush_for_suspend()
+                .await
+                .map_err(crate::vfs_engine::map_errno)?;
         }
         let Some(fs) = cowfs else {
             return Ok(json!({ "flushed": false }).to_string());
@@ -3718,6 +3965,27 @@ impl Kernel {
         cloud_groups_json: Option<String>,
         scope_json: Option<String>,
     ) -> Result<String, JsValue> {
+        let (start_local_uid, local_gid, expected_epoch, expected_gen) = {
+            let mut st = self.state.borrow_mut();
+            st.cloud_session_gen += 1;
+            st.pending_detach = false;
+            (
+                st.account.uid,
+                st.account.gid,
+                st.account_epoch,
+                st.cloud_session_gen,
+            )
+        };
+        self.invalidate_cloud_session();
+        let _transition = self.cloud_transition.lock().await;
+        let check_generation = |generation| {
+            let st = self.state.borrow();
+            st.cloud_session_gen == generation && st.account_epoch == expected_epoch
+        };
+        self.flush_pending_cloud_revocations_internal().await;
+        if !check_generation(expected_gen) {
+            return Err(fail(Errno::ESTALE.into()));
+        }
         if cloud_user.is_empty() {
             return Err(fail(Error::because(
                 Errno::EINVAL,
@@ -3738,21 +4006,13 @@ impl Kernel {
             _ => RemoteScope::full(),
         };
 
-        // Capture local `(uid, login_generation)` BEFORE awaiting remote credential minting
-        // (Codex Finding #23: reject if the cookie resolved to a different `cloud_uid` OR if the
-        // local account changed mid-flight, revoking the orphaned token immediately).
-        let (start_local_uid, start_local_gid, start_gen) = {
-            let st = self.state.borrow();
-            (st.account.uid, st.account.gid, st.account_epoch)
-        };
-
-        // Negotiate ServiceAuth v2 instance attachment and mint a non-elevated (`sudo: false`)
-        // service credential matching the authenticated cloud cookie. Always re-attach here
-        // because `/api/cloud-auth/login` rotates `os_session` to a fresh `Machine` DO shard.
         self.state.borrow_mut().remote_attached = false;
         let (instance_id, host_proof) = ensure_remote_attached_state(&self.state)
             .await
             .map_err(fail)?;
+        if !check_generation(expected_gen) {
+            return Err(fail(Errno::ESTALE.into()));
+        }
         let resp = service_auth_request(&auth_v2::Request::MintServiceCred(MintServiceCred {
             instance_id,
             host_proof,
@@ -3777,72 +4037,36 @@ impl Kernel {
             }
         };
 
-        // Verify minted subject matches the authenticated `/api/cloud-auth/login` numeric UID!
-        if issued.uid != cloud_uid {
-            if !issued.token.is_empty() {
-                revoke_remote_tokens_state(&self.state, vec![issued.token]).await;
-            }
-            return Err(fail(Error::because(
-                Errno::EACCES,
-                format!(
-                    "cloud subject mismatch: login returned uid {cloud_uid}, mint returned uid {}",
-                    issued.uid
-                ),
-            )));
-        }
-
-        // Recheck local UID & login generation after async mint (Codex #1 & #23).
-        let (cur_local_uid, cur_gen) = {
-            let st = self.state.borrow();
-            (st.account.uid, st.account_epoch)
+        let validation = if !check_generation(expected_gen) {
+            Err(Errno::ESTALE.into())
+        } else if issued.uid != cloud_uid {
+            Err(Error::because(Errno::EACCES, "cloud subject mismatch"))
+        } else {
+            Ok(())
         };
-        if cur_local_uid != start_local_uid || cur_gen != start_gen {
-            if !issued.token.is_empty() {
-                revoke_remote_tokens_state(&self.state, vec![issued.token]).await;
-            }
-            return Err(fail(Error::because(
-                Errno::ESTALE,
-                "local account changed while completing cloud sign-in",
-            )));
+        if let Err(e) = validation {
+            revoke_remote_tokens_state(&self.state, vec![issued.token]).await;
+            return Err(fail(e));
         }
-
         let local_uid = start_local_uid;
-        let local_gid = start_local_gid;
-        let prev_session = {
+        let committed_gen = {
             let mut st = self.state.borrow_mut();
-            let old = st
-                .cloud_session
-                .as_ref()
-                .map(|c| (c.cloud_uid, c.page_token.clone()));
+            st.cloud_session_gen += 1;
             st.cloud_session = Some(CloudSession {
-                cloud_user: cloud_user.to_string(),
+                // Display hint only. Root login resolves a POSIX account by the issued UID.
+                cloud_user: cloud_user.to_owned(),
                 cloud_uid: issued.uid,
                 cloud_gid: issued.gid,
                 cloud_groups: issued.groups.clone(),
                 local_uid,
-                login_generation: start_gen,
+                login_generation: expected_epoch,
                 scope: issued.scope.clone(),
                 page_token: issued.token.clone(),
                 signed_in_at: now_secs(),
                 revoked: false,
             });
-            old
+            st.cloud_session_gen
         };
-        if let Some((old_uid, old_tok)) = prev_session {
-            self.exports.close_relay();
-            if old_uid != issued.uid {
-                self.hangup_all_tuns(Errno::EACCES);
-                for driver in self.vfs_rt.borrow_mut().extra_cloud_mounts.drain().map(|(_, d)| d) {
-                    driver.connector().clear();
-                    driver.clear_cached_state();
-                }
-                self.cloud.clear();
-                self.vfs_rt.borrow().cloud_mount.clear_cached_state();
-            }
-            if !old_tok.is_empty() {
-                revoke_remote_tokens_state(&self.state, vec![old_tok]).await;
-            }
-        }
 
         // Write `/run/user/<local_uid>/cloud-creds.json` with mode `0600` (owned by local UID).
         let vfs = self.vfs_rt.borrow().vfs.clone();
@@ -3889,16 +4113,22 @@ impl Kernel {
         // Mount optional `/mnt/cloud` only once Stage 2 `/` is booted (during Stage 0/1 sign-in,
         // Stage 1 may be about to mount a Cloud sysroot directly as `/`!).
         let in_stage2 = self.vfs_rt.borrow().boot_stage == BootStage::Stage2;
+        self.check_committed_sign_in(committed_gen, expected_epoch)
+            .await?;
         if in_stage2 && issued.scope.cloud_fs {
             let _ = self.mount_cloud_fs_internal().await;
         }
-        // Attach requested remote devices (`archive`, `media`, `present`, `snd`).
+        // Attach requested remote devices (`archive`, `media`, `snd`).
         for dev in &issued.scope.devices {
+            self.check_committed_sign_in(committed_gen, expected_epoch)
+                .await?;
             if vfs::devfs::REMOTE_DEVICE_DRIVERS.contains(&dev.as_str()) {
                 let _ = self.attach_remote_device(dev, None, "browser").await;
             }
         }
 
+        self.check_committed_sign_in(committed_gen, expected_epoch)
+            .await?;
         Ok(self.cloud_status_json().to_string())
     }
 
@@ -3909,48 +4139,34 @@ impl Kernel {
     ///   server (Codex Finding #27 — never drops pending revocations before network ack!).
     /// - NEVER kills, signals, or logs out any local process or local account!
     pub async fn cloud_sign_out(&self) -> Result<String, JsValue> {
-        self.exports.close_relay();
-        self.hangup_all_tuns(Errno::EACCES);
-        self.unmount_cloud_fs_internal();
-        self.detach_all_remote_devices();
-
-        let local_uid = {
+        if self
+            .vfs_rt
+            .borrow()
+            .vfs
+            .system_namespace()
+            .borrow()
+            .root_entry()
+            .slot
+            .backing
+            .fstype
+            == FsType::Cloud
+        {
+            return Err(fail(Error::because(
+                Errno::EBUSY,
+                "Switch root or reboot before signing out of a CloudFS root.",
+            )));
+        }
+        let (local_uid, generation) = {
             let mut st = self.state.borrow_mut();
-            let mut toks = st.table.active_remote_tokens();
-            toks.extend(std::mem::take(&mut st.volume_tokens));
-            if let Some(cs) = st.cloud_session.take()
-                && !cs.page_token.is_empty()
-                && !toks.contains(&cs.page_token)
-            {
-                toks.push(cs.page_token);
-            }
-            for tok in &toks {
-                st.table.drop_revoked_remote_token(tok);
-                if !st.pending_revocations.contains(tok) {
-                    st.pending_revocations.push(tok.clone());
-                }
-            }
-            if st.remote_attached {
-                st.pending_detach = true;
-            }
-            st.account.uid
+            st.cloud_session_gen += 1;
+            st.pending_detach |= st.remote_attached || st.attachment_lock.try_lock().is_none();
+            (st.account.uid, st.cloud_session_gen)
         };
-
-        // Sync process VFS creds to clear remote tokens immediately (keeping local processes alive!).
-        let pids: Vec<u32> = self.state.borrow().table.all_pids();
-        for pid in pids {
-            if pid != INIT {
-                self.sync_vfs_proc_creds(pid);
-            }
+        self.invalidate_cloud_session();
+        let _transition = self.cloud_transition.lock().await;
+        if self.state.borrow().cloud_session_gen != generation {
+            return Err(fail(Errno::ESTALE.into()));
         }
-
-        for driver in self.vfs_rt.borrow_mut().extra_cloud_mounts.drain().map(|(_, d)| d) {
-            driver.connector().clear();
-            driver.clear_cached_state();
-        }
-        self.cloud.clear();
-        self.vfs_rt.borrow().cloud_mount.clear_cached_state();
-
         let vfs = self.vfs_rt.borrow().vfs.clone();
         let _ = vfs
             .unlinkat(
@@ -3970,17 +4186,19 @@ impl Kernel {
             let st = self.state.borrow();
             return st.pending_revocations.is_empty() && !st.pending_detach;
         }
-        // Let any in-flight `/api/overlay/detach` complete before revoking tokens or detaching instance.
-        self.flush_overlay_detaches().await;
-        let (instance_id, host_proof, pending_tokens, want_detach) = {
+        let (instance_id, host_proof, pending_tokens, want_detach, generation, lock) = {
             let st = self.state.borrow();
             (
                 st.instance_id.clone(),
                 st.host_proof.clone(),
                 st.pending_revocations.clone(),
                 st.pending_detach,
+                st.cloud_session_gen,
+                st.attachment_lock.clone(),
             )
         };
+        // Let any in-flight `/api/overlay/detach` complete before revoking tokens or detaching instance.
+        self.flush_overlay_detaches().await;
         for chunk in pending_tokens.chunks(auth_v2::TOKENS_MAX.max(1)) {
             let ok = service_auth_request(&auth_v2::Request::RevokeTokens(auth_v2::RevokeTokens {
                 instance_id: instance_id.clone(),
@@ -3994,7 +4212,11 @@ impl Kernel {
                 st.pending_revocations.retain(|t| !chunk.contains(t));
             }
         }
-        if want_detach {
+        let _guard = lock.lock().await;
+        if want_detach
+            && self.state.borrow().cloud_session_gen == generation
+            && self.state.borrow().pending_detach
+        {
             let detach_ok =
                 service_auth_request(&auth_v2::Request::DetachInstance(DetachInstance {
                     instance_id,
@@ -4002,7 +4224,7 @@ impl Kernel {
                 }))
                 .await
                 .is_ok();
-            if detach_ok {
+            if detach_ok && self.state.borrow().cloud_session_gen == generation {
                 let mut st = self.state.borrow_mut();
                 st.pending_detach = false;
                 st.remote_attached = false;
@@ -4035,56 +4257,20 @@ impl Kernel {
     /// Revoke active `ServiceAuth v2` remote tokens on the server while keeping `/mnt/cloud`
     /// mounted and all local processes alive (verifies non-fatal remote revocation -> `EACCES`).
     pub async fn revoke_cloud_tokens_only(&self) -> Result<String, JsValue> {
-        self.exports.close_relay();
-        self.hangup_all_tuns(Errno::EACCES);
-        let (attached, instance_id, host_proof, tokens) = {
+        let revoked_session = {
             let mut st = self.state.borrow_mut();
-            let mut toks = st.table.active_remote_tokens();
-            toks.extend(std::mem::take(&mut st.volume_tokens));
-            if let Some(ref mut cs) = st.cloud_session {
+            st.cloud_session_gen += 1;
+            st.cloud_session.clone().map(|mut cs| {
                 cs.revoked = true;
-                if !cs.page_token.is_empty() {
-                    if !toks.contains(&cs.page_token) {
-                        toks.push(cs.page_token.clone());
-                    }
-                    cs.page_token.clear();
-                }
-            }
-            for tok in &toks {
-                st.table.drop_revoked_remote_token(tok);
-                if !st.pending_revocations.contains(tok) {
-                    st.pending_revocations.push(tok.clone());
-                }
-            }
-            (
-                st.remote_attached,
-                st.instance_id.clone(),
-                st.host_proof.clone(),
-                toks,
-            )
+                cs.page_token.clear();
+                cs
+            })
         };
-        let pids: Vec<u32> = self.state.borrow().table.all_pids();
-        for pid in pids {
-            if pid != INIT {
-                self.sync_vfs_proc_creds(pid);
-            }
-        }
-        let count = tokens.len();
-        if attached && !tokens.is_empty() && crate::cloudfs::installed("serviceAuthPost").is_ok() {
-            self.flush_overlay_detaches().await;
-            let _ = service_auth_request(&auth_v2::Request::RevokeTokens(auth_v2::RevokeTokens {
-                instance_id,
-                host_proof,
-                tokens,
-            }))
-            .await;
-        }
-        for driver in self.vfs_rt.borrow_mut().extra_cloud_mounts.drain().map(|(_, d)| d) {
-            driver.connector().clear();
-            driver.clear_cached_state();
-        }
-        self.cloud.clear();
-        self.vfs_rt.borrow().cloud_mount.clear_cached_state();
+        // Retain the optional mount for the revoke-only API.
+        self.invalidate_cloud_credentials_only();
+        self.state.borrow_mut().cloud_session = revoked_session;
+        let count = self.state.borrow().pending_revocations.len();
+        self.flush_pending_cloud_revocations_internal().await;
         Ok(json!({ "revoked": count }).to_string())
     }
 
@@ -4615,20 +4801,12 @@ impl Kernel {
                     Rc::clone(&js_store),
                     volume_uuid.clone(),
                     writer_mode.to_cowtree_mode(),
+                    false,
+                    profile.pending_provision,
                     Some(&root_template),
                     Some(&VerifiedAssetBlobStore),
                     cfg,
-                    || {
-                        let hex = crate::random_hex(16);
-                        format!(
-                            "{}-{}-4{}-8{}-{}",
-                            &hex[0..8],
-                            &hex[8..12],
-                            &hex[13..16],
-                            &hex[17..20],
-                            &hex[20..32]
-                        )
-                    },
+                    crate::boot_stage::make_uuid,
                 )
                 .await
                 {
@@ -4793,6 +4971,7 @@ impl Kernel {
                     fsck_report = opened.fsck_report;
                 }
                 opened_dirty_guard = Some(dirty_binder.attach(&opened.fs));
+                profile.pending_provision = false;
                 if opened.first_boot_seeded
                     && let RootSpec::CowFs {
                         volume_uuid: ref mut vu,
@@ -5123,7 +5302,7 @@ impl Kernel {
         // Prepare Linux `/boot` (BLS), `/etc/fstab`, `/etc/crypttab`, `/proc/cmdline`,
         // `/run/os/boot-entry.json`, and auto-unlock keyfile-backed `/etc/crypttab` volumes
         // BEFORE launching `/init` -> `switch_root` -> `/usr/bin/init`.
-        let _active_boot_entry = crate::linux_boot::prepare_linux_boot_at_prefix(
+        if let Err(e) = crate::linux_boot::prepare_linux_boot_at_prefix(
             &vfs,
             "/sysroot",
             Some(info.volume_uuid.as_str()),
@@ -5134,7 +5313,26 @@ impl Kernel {
                 .as_ref()
                 .and_then(|o| o.cmdline_override.as_deref()),
         )
-        .await;
+        .await
+        {
+            teardown_sysroot_mounts(&vfs).await;
+            if let Some(fs) = opened_cowfs {
+                fs.close_clean()
+                    .await
+                    .map_err(crate::vfs_engine::map_errno)?;
+            }
+            return Ok(enter_recovery(
+                &profile,
+                RecoveryReason::IoError {
+                    errno: format!("{:?}", e.errno),
+                    detail: e.to_string(),
+                },
+                Some(info.volume_uuid),
+                Vec::new(),
+                e.to_string(),
+                fsck_report,
+            ));
+        }
 
         {
             let mut rt = self.vfs_rt.borrow_mut();
@@ -5623,15 +5821,7 @@ impl Kernel {
             .get_snapshot(&source_vol, &snapshot_name)
             .await
             .map_err(|e| fail(Error::from(e)))?;
-        let hex = crate::random_hex(16);
-        let rolled_uuid = format!(
-            "{}-{}-4{}-8{}-{}",
-            &hex[0..8],
-            &hex[8..12],
-            &hex[13..16],
-            &hex[17..20],
-            &hex[20..32]
-        );
+        let rolled_uuid = crate::boot_stage::make_uuid().map_err(crate::vfs_engine::map_errno)?;
         js_store
             .fork_volume(&cowtree::ForkRequest {
                 source_volume: source_vol,

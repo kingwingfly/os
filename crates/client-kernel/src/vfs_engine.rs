@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use vfs::cgroupfs::{CgroupBridge, CgroupDirInfo, CgroupFs};
 use vfs::debugfs::new_debugfs;
-use vfs::devfs::{DefaultDeviceBackend, DevPtsFs, DevTmpFs, DeviceBackend};
+use vfs::devfs::{DevPtsFs, DevTmpFs, DeviceBackend};
 use vfs::guidev::{GuiDeviceBackend, GuiDeviceRegistry};
 use vfs::imagefs::{
     BlobStore, BuildAssetSizes, ImageEntry, ImageFs, ImageNodeKind, MemoryBlobStore,
@@ -51,7 +51,6 @@ use vfs::{
     ProviderState, RenameFlags, SeekFrom, SetAttr, StartAnchor, Timespec, Vfs, XattrFlags,
     check_component, format_mountinfo, now_or_never,
 };
-use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
 const MAX_USER_MOUNTS: usize = 16;
@@ -226,29 +225,12 @@ fn emit_mounts_changed(session_id: &str, generation: u64) {
     }
 }
 
-/// Device backend using browser/Node WebCrypto (`crypto.getRandomValues`) when present.
 #[derive(Clone, Default)]
-pub(crate) struct JsDeviceBackend {
-    fallback: DefaultDeviceBackend,
-}
+pub(crate) struct JsDeviceBackend;
 
 impl DeviceBackend for JsDeviceBackend {
     fn fill_random(&self, buf: &mut [u8]) -> vfs::Result<()> {
-        let global = js_sys::global();
-        if let Ok(crypto) = js_sys::Reflect::get(&global, &"crypto".into())
-            && let Ok(func) = js_sys::Reflect::get(&crypto, &"getRandomValues".into())
-                .and_then(|v| v.dyn_into::<js_sys::Function>())
-        {
-            for chunk in buf.chunks_mut(65536) {
-                let arr = js_sys::Uint8Array::new_with_length(chunk.len() as u32);
-                if func.call1(&crypto, &arr).is_err() {
-                    return self.fallback.fill_random(buf);
-                }
-                arr.copy_to(chunk);
-            }
-            return Ok(());
-        }
-        self.fallback.fill_random(buf)
+        crate::fill_csprng_bytes(buf)
     }
 }
 
@@ -2119,6 +2101,7 @@ pub(crate) struct VfsRuntime {
     pub(crate) esp_cowfs: Option<
         Rc<cowfs::CowFs<crate::cowfs_bridge::JsCowfsStore, crate::cowfs_bridge::JsCowfsStore>>,
     >,
+    pub(crate) esp_mount_read_only: bool,
     pub(crate) esp_dirty_guard: Option<crate::cowfs_bridge::DirtyFlushGuard>,
     pub(crate) active_boot_entry: Option<abi::boot::ActiveBootEntry>,
     pub(crate) stage1_failure: Option<abi::boot::Stage1Failure>,
@@ -3302,6 +3285,7 @@ impl VfsRuntime {
             root_cowfs: None,
             root_dirty_guard: None,
             esp_cowfs: None,
+            esp_mount_read_only: false,
             esp_dirty_guard: None,
             active_boot_entry: None,
             stage1_failure: None,
@@ -3356,8 +3340,7 @@ impl VfsRuntime {
         }
         let seq = self.next_exec_ticket;
         self.next_exec_ticket = self.next_exec_ticket.wrapping_add(1).max(1);
-        let rand_bits = js_sys::Math::random().to_bits();
-        let ticket = format!("xt:{seq}:{rand_bits:016x}");
+        let ticket = format!("xt:{seq}:{}", crate::random_hex(16)?);
         self.exec_tickets.insert(ticket.clone(), entry);
         Ok(ticket)
     }

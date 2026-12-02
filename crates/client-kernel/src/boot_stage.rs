@@ -28,6 +28,7 @@ use crate::release_v2::{
     VerifiedAssetBlobStore, compose_system_image_entries, image_to_vfs_entries,
     read_verified_image_file,
 };
+use crate::vfs_engine::JsDeviceBackend;
 use abi::contract::{InstanceIdentity, fs_magic, mount_flags, umount_flags};
 use abi::fs::{FsId, OpenOptions, SetAttr, Timespec, WriteAt};
 use abi::{Errno, ProcState, S_IFDIR, S_IFREG, Stat, StatFs};
@@ -47,7 +48,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::rc::{Rc, Weak};
 use vfs::cgroupfs::{CgroupBridge, CgroupDirInfo, CgroupFs};
 use vfs::debugfs::new_debugfs;
-use vfs::devfs::{DefaultDeviceBackend, DevPtsFs, DevTmpFs};
+use vfs::devfs::{DevPtsFs, DevTmpFs};
 use vfs::imagefs::{BlobStore, ImageFs};
 use vfs::memfs::MemFs;
 use vfs::mqueue::MqueueFs;
@@ -137,6 +138,9 @@ pub struct BootProfile {
     pub generation: Option<String>,
     /// When `true`, Stage 1 pauses in the interactive recovery chooser before mounting `/sysroot`.
     pub recovery: bool,
+    /// Stage 0 reserved the local UUID for initial provisioning.
+    #[serde(default)]
+    pub pending_provision: bool,
 }
 
 impl Default for BootProfile {
@@ -147,6 +151,7 @@ impl Default for BootProfile {
             default_user: "user".to_string(),
             generation: None,
             recovery: false,
+            pending_provision: false,
         }
     }
 }
@@ -324,8 +329,8 @@ pub struct TwoStageBoot<
     stage: BootStage,
     vfs: Vfs,
     proc_table: Rc<RefCell<LocalProcessTable>>,
-    dev_fs: Rc<DevTmpFs<VblkDeviceBackend<DefaultDeviceBackend>>>,
-    _dev_pts: Rc<DevPtsFs<DefaultDeviceBackend>>,
+    dev_fs: Rc<DevTmpFs<VblkDeviceBackend<JsDeviceBackend>>>,
+    _dev_pts: Rc<DevPtsFs<JsDeviceBackend>>,
     vblk: Rc<VblkRegistry>,
     head_store: Rc<H>,
     pack_store: Rc<P>,
@@ -372,16 +377,16 @@ fn errno_name(e: Errno) -> String {
         .unwrap_or_else(|| format!("{e:?}"))
 }
 
-fn make_uuid() -> String {
-    let hex = crate::random_hex(16);
-    format!(
+pub(crate) fn make_uuid() -> vfs::Result<String> {
+    let hex = crate::random_hex(16)?;
+    Ok(format!(
         "{}-{}-4{}-8{}-{}",
         &hex[0..8],
         &hex[8..12],
         &hex[13..16],
         &hex[17..20],
         &hex[20..32]
-    )
+    ))
 }
 
 async fn write_file_on_vfs(vfs: &Vfs, path: &str, bytes: &[u8], mode: u16) -> vfs::Result<()> {
@@ -569,6 +574,81 @@ async fn resolve_default_account_at_prefix(
             entry.shell
         },
     })
+}
+
+pub(crate) async fn original_mount_attachment(
+    vfs: &Vfs,
+    path: &str,
+) -> vfs::Result<Option<(vfs::MountId, vfs::MountAttachment)>> {
+    let target = match vfs
+        .resolve_open(1, StartAnchor::Root, path, abi::O_PATH | abi::O_NOFOLLOW)
+        .await
+    {
+        Ok(vfs::WalkResult::Found { pin, entry, .. }) => (pin, entry),
+        Ok(_) | Err(Errno::ENOENT) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let ns = vfs.system_namespace();
+    let ns = ns.borrow();
+    let mount = ns.entry(target.0.id()).ok_or(Errno::ESTALE)?;
+    let Some(att) = &mount.parent else {
+        return Ok(None);
+    };
+    if mount.root != target.1.handle {
+        return Ok(None);
+    }
+    Ok(Some((
+        target.0.id(),
+        vfs::MountAttachment {
+            parent_pin: att.parent_pin.clone(),
+            mountpoint: att.mountpoint.clone(),
+            mountpoint_open: att.mountpoint_open.clone(),
+            mp_parent_node: att.mp_parent_node,
+            mp_name: att.mp_name.clone(),
+        },
+    )))
+}
+
+/// Keep the Stage 1 anchors and covered mountpoints pinned until every fallible operation
+/// on the candidate root succeeds. Reversal by mount ID also works after remote I/O fails.
+pub(crate) async fn pivot_stage1_mounts(
+    vfs: &Vfs,
+    newroot: &str,
+    mounts: Vec<(&str, vfs::MountId, vfs::MountAttachment)>,
+    before_promotion: impl std::future::Future<Output = Result<(), abi::Error>>,
+) -> Result<(), abi::Error> {
+    let ns = vfs.system_namespace();
+    let context = vfs.process_fs_context(1)?;
+    let original = context.borrow().clone();
+    let mut moved = Vec::new();
+    let result = async {
+        for (path, id, attachment) in mounts {
+            let dst = format!("{newroot}{path}");
+            vfs.mount(1, path, &dst, None, mount_flags::MS_MOVE, None)
+                .await
+                .map_err(|e| abi::Error::because(e, format!("moving {path} to {dst}: {e:?}")))?;
+            moved.push((path, id, attachment));
+        }
+        vfs.chdir(1, newroot).await?;
+        vfs.chroot(1, ".").await?;
+        vfs.chdir(1, "/").await?;
+        before_promotion.await?;
+        // This is the namespace commit used by mount(".", "/", MS_MOVE).
+        ns.borrow_mut()
+            .switch_root_move(context.borrow().root.pin.id())?;
+        Ok(())
+    }
+    .await;
+    if let Err(mut error) = result {
+        *context.borrow_mut() = original;
+        for (path, id, attachment) in moved.into_iter().rev() {
+            if let Err(undo) = ns.borrow_mut().move_mount(id, attachment) {
+                error = abi::Error::because(undo, format!("{error}, restoring {path}: {undo:?}"));
+            }
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 async fn validate_init_executable_in_root(
@@ -1221,7 +1301,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             )
             .await?;
         }
-        let dev_backend = VblkDeviceBackend::new(DefaultDeviceBackend);
+        let dev_backend = VblkDeviceBackend::new(JsDeviceBackend);
         let dev_fs = Rc::new(DevTmpFs::new(
             FsId("devtmpfs".to_string()),
             1,
@@ -1253,7 +1333,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             FsId("devpts".to_string()),
             1,
             timespec_pair(&clock),
-            DefaultDeviceBackend,
+            JsDeviceBackend,
         ));
         let pts_backing = Rc::new(MountBacking::new(
             Rc::clone(&dev_pts) as Rc<dyn Filesystem>,
@@ -1552,10 +1632,12 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             Rc::clone(&self.pack_store),
             volume_uuid.clone(),
             writer_mode.to_cowtree_mode(),
+            false,
+            self.boot_profile.pending_provision,
             Some(&self.release.root_template),
             Some(&self.blobs),
             config,
-            new_volume_uuid,
+            || Ok(new_volume_uuid()),
         )
         .await
         {
@@ -1937,7 +2019,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
         };
         let info_bytes = serde_json::to_vec_pretty(&info).map_err(|_| Errno::EIO)?;
         write_file_on_vfs(&self.vfs, MOUNTED_ROOT_INFO_PATH, &info_bytes, 0o444).await?;
-        let _ = crate::linux_boot::prepare_linux_boot_at_prefix(
+        crate::linux_boot::prepare_linux_boot_at_prefix(
             &self.vfs,
             "/sysroot",
             None,
@@ -1946,7 +2028,8 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             None,
             None,
         )
-        .await;
+        .await
+        .map_err(|e| e.errno)?;
         self.cowfs = None;
         self.home_cowfs = None;
         self.mounted_root = Some(info);
@@ -2175,7 +2258,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
         };
         let info_bytes = serde_json::to_vec_pretty(&info).map_err(|_| Errno::EIO)?;
         write_file_on_vfs(&self.vfs, MOUNTED_ROOT_INFO_PATH, &info_bytes, 0o444).await?;
-        let _ = crate::linux_boot::prepare_linux_boot_at_prefix(
+        crate::linux_boot::prepare_linux_boot_at_prefix(
             &self.vfs,
             "/sysroot",
             Some(volume_uuid),
@@ -2184,7 +2267,8 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             None,
             None,
         )
-        .await;
+        .await
+        .map_err(|e| e.errno)?;
         self.cowfs = Some(snap_fs);
         self.home_cowfs = home_cowfs;
         self.mounted_root = Some(info);
@@ -2205,13 +2289,16 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
         }
 
         // Persist first-boot minted volume UUID in the active BootProfile & `/run/os/boot-profile.json`.
-        if opened.first_boot_seeded
+        if (opened.newly_created || self.boot_profile.pending_provision)
             && let RootSpec::CowFs {
                 ref mut volume_uuid,
                 ..
             } = self.boot_profile.root
         {
-            *volume_uuid = Some(opened.volume_uuid.clone());
+            if volume_uuid.is_none() {
+                *volume_uuid = Some(opened.volume_uuid.clone());
+            }
+            self.boot_profile.pending_provision = false;
             let profile_bytes =
                 serde_json::to_vec_pretty(&self.boot_profile).map_err(|_| Errno::EIO)?;
             write_file_on_vfs(&self.vfs, BOOT_PROFILE_PATH, &profile_bytes, 0o444).await?;
@@ -2303,7 +2390,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
         }
 
         self.mount_stage2_usr_and_tmp(now).await?;
-        let _ = crate::linux_boot::prepare_linux_boot_at_prefix(
+        crate::linux_boot::prepare_linux_boot_at_prefix(
             &self.vfs,
             "/sysroot",
             Some(info.volume_uuid.as_str()),
@@ -2312,7 +2399,8 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             None,
             None,
         )
-        .await;
+        .await
+        .map_err(|e| e.errno)?;
         self.cowfs = Some(opened.fs);
         self.dirty_flush_guard = Some(dirty_guard);
         self.home_cowfs = home_cowfs;
@@ -2367,7 +2455,6 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
                 return Err(Errno::ENOTDIR);
             }
         }
-        let mut detach_sys = false;
         if let Ok(sys_src) = self.vfs.statat(1, StartAnchor::Root, "/sys", false).await
             && sys_src.kind() == S_IFDIR
             && sys_src.dev != oldroot_st.dev
@@ -2376,7 +2463,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             match self.vfs.statat(1, StartAnchor::Root, &sys_dst, false).await {
                 Ok(st) if st.kind() == S_IFDIR => submounts.push("/sys"),
                 Ok(_) => return Err(Errno::ENOTDIR),
-                Err(Errno::ENOENT) => detach_sys = true,
+                Err(Errno::ENOENT) => {}
                 Err(e) => return Err(e),
             }
         }
@@ -2385,10 +2472,12 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
         //     resolvable executable interpreter inside `<newroot>`) BEFORE any mounts move!
         validate_init_executable_in_root(&self.vfs, clean_newroot, init_path).await?;
 
-        // Step 4: Detach Stage 1 `/usr` before pivoting so no Stage 1 `ImageFs` mount remains.
-        let _ = self.vfs.umount2(1, "/usr", umount_flags::MNT_DETACH).await;
-        if detach_sys {
-            let _ = self.vfs.umount2(1, "/sys", umount_flags::MNT_DETACH).await;
+        let mut moves = Vec::new();
+        for sub in submounts {
+            let (id, att) = original_mount_attachment(&self.vfs, sub)
+                .await?
+                .ok_or(Errno::EINVAL)?;
+            moves.push((sub, id, att));
         }
 
         // Step 5: Retain a directory descriptor on the old Stage 1 `tmpfs` `/` and record `st_dev`.
@@ -2410,60 +2499,10 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             }
         };
 
-        // Step 6: `MS_MOVE` `/proc`, `/dev` (with `/dev/pts`), `/run`, and `/sys` (with `/sys/fs/cgroup`)
-        // onto `<newroot>`. Roll back any already-moved mounts if a subsequent move fails!
-        let mut moved: Vec<(&str, String)> = Vec::new();
-        for sub in submounts {
-            let dst = format!("{clean_newroot}{sub}");
-            if let Err(e) = self
-                .vfs
-                .mount(1, sub, &dst, None, mount_flags::MS_MOVE, None)
-                .await
-            {
-                for (orig, target) in moved.into_iter().rev() {
-                    let _ = self
-                        .vfs
-                        .mount(1, &target, orig, None, mount_flags::MS_MOVE, None)
-                        .await;
-                }
-                let _ = self.vfs.close(1, oldroot_fd).await;
-                return Err(e);
-            }
-            moved.push((sub, dst));
-        }
-
-        // Step 7: `chdir(newroot)` and `mount(".", "/", MS_MOVE)` — if either fails before the
-        // root pivot succeeds, restore cwd to `/` and roll back moved `/proc`, `/dev`, `/run`.
-        if let Err(e) = async {
-            self.vfs.chdir(1, clean_newroot).await?;
-            self.vfs
-                .mount(1, ".", "/", None, mount_flags::MS_MOVE, None)
-                .await?;
-            Ok::<(), Errno>(())
-        }
-        .await
-        {
-            let _ = self.vfs.chdir(1, "/").await;
-            for (orig, target) in moved.into_iter().rev() {
-                let _ = self
-                    .vfs
-                    .mount(1, &target, orig, None, mount_flags::MS_MOVE, None)
-                    .await;
-            }
-            let _ = self.vfs.close(1, oldroot_fd).await;
-            return Err(e);
-        }
-
-        // Step 8: `chroot(".")`, `chdir("/")`.
-        if let Err(e) = async {
-            self.vfs.chroot(1, ".").await?;
-            self.vfs.chdir(1, "/").await?;
-            Ok::<(), Errno>(())
-        }
-        .await
+        if let Err(e) = pivot_stage1_mounts(&self.vfs, clean_newroot, moves, async { Ok(()) }).await
         {
             let _ = self.vfs.close(1, oldroot_fd).await;
-            return Err(e);
+            return Err(e.errno);
         }
 
         // Step 9: Recursively unlink every entry in Stage 1 `tmpfs` strictly bounded by `oldroot_dev`,
@@ -2611,7 +2650,8 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             serde_json::to_vec_pretty(&self.boot_profile).map_err(|_| Errno::EIO)?;
         write_file_on_vfs(&self.vfs, BOOT_PROFILE_PATH, &profile_bytes, 0o444).await?;
 
-        let stage = self.prepare_cowfs_root(make_uuid).await?;
+        let uuid = make_uuid()?;
+        let stage = self.prepare_cowfs_root(|| uuid).await?;
         if stage == BootStage::Stage1 {
             let args = vec![DEFAULT_STAGE2_INIT.to_string()];
             self.switch_root(1, "/sysroot", DEFAULT_STAGE2_INIT, &args)
@@ -2639,7 +2679,8 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             serde_json::to_vec_pretty(&self.boot_profile).map_err(|_| Errno::EIO)?;
         write_file_on_vfs(&self.vfs, BOOT_PROFILE_PATH, &profile_bytes, 0o444).await?;
 
-        let stage = self.prepare_cowfs_root(make_uuid).await?;
+        let uuid = make_uuid()?;
+        let stage = self.prepare_cowfs_root(|| uuid).await?;
         if stage == BootStage::Stage1 {
             let args = vec![DEFAULT_STAGE2_INIT.to_string()];
             self.switch_root(1, "/sysroot", DEFAULT_STAGE2_INIT, &args)
@@ -3203,7 +3244,8 @@ impl OfflineBootRuntime {
         let extensions = parse_extensions_array(&extensions_json)?;
 
         let adapter = Rc::new(JsCowfsStore { obj: store });
-        let instance_id = format!("os-{}", crate::random_hex(12));
+        let instance_id = format!("os-{}", crate::random_hex(12).map_err(map_vfs_err)?);
+        let uuid = make_uuid().map_err(map_vfs_err)?;
         let inner = TwoStageBoot::new_cowfs_root(
             instance_id,
             profile,
@@ -3217,7 +3259,7 @@ impl OfflineBootRuntime {
             adapter,
             VerifiedAssetBlobStore,
             Rc::new(now_timespec),
-            make_uuid,
+            || uuid,
         )
         .await
         .map_err(map_vfs_err)?;
@@ -3343,8 +3385,9 @@ impl OfflineBootRuntime {
     }
 
     pub async fn rollback_snapshot(&mut self, snapshot_name: String) -> Result<JsValue, JsValue> {
+        let uuid = make_uuid().map_err(map_vfs_err)?;
         self.inner
-            .rollback_to_snapshot(&snapshot_name, make_uuid)
+            .rollback_to_snapshot(&snapshot_name, || uuid)
             .await
             .map_err(map_vfs_err)?;
         self.status()

@@ -36,7 +36,6 @@ extern "C" {
 
 thread_local! {
     static NEXT_GENERATION: Cell<u64> = const { Cell::new(1) };
-    static NEXT_SNAPSHOT_ID: Cell<u64> = const { Cell::new(1) };
 }
 
 fn next_generation() -> u64 {
@@ -45,25 +44,6 @@ fn next_generation() -> u64 {
         c.set(g.wrapping_add(1));
         g
     })
-}
-
-fn next_snapshot_uuid() -> String {
-    let id = NEXT_SNAPSHOT_ID.with(|c| {
-        let cur = c.get();
-        c.set(cur.wrapping_add(1));
-        cur
-    });
-    let suffix = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("crypto"))
-        .ok()
-        .and_then(|c| {
-            let f = js_sys::Reflect::get(&c, &JsValue::from_str("randomUUID"))
-                .ok()?
-                .dyn_into::<js_sys::Function>()
-                .ok()?;
-            f.call0(&c).ok()?.as_string()
-        })
-        .unwrap_or_else(|| format!("{id:012x}"));
-    format!("snapshot-{id}-{suffix}")
 }
 
 fn ensure_js_safe(value: u64) -> vfs::Result<()> {
@@ -254,16 +234,16 @@ fn expected_ino_to_js(expected_ino: Option<u64>) -> JsValue {
 struct JsStore {
     obj: JsValue,
     revoke_cb: RefCell<Option<Closure<dyn FnMut()>>>,
-    next_ticket: Cell<u64>,
+    tickets: crate::LockTickets,
 }
 
 impl JsStore {
-    fn new(obj: JsValue) -> Rc<Self> {
-        Rc::new(Self {
+    fn new(obj: JsValue) -> vfs::Result<Rc<Self>> {
+        Ok(Rc::new(Self {
             obj,
             revoke_cb: RefCell::new(None),
-            next_ticket: Cell::new(1),
-        })
+            tickets: crate::LockTickets::new()?,
+        }))
     }
 
     fn method(&self, name: &str) -> vfs::Result<js_sys::Function> {
@@ -648,20 +628,72 @@ impl HostTree for JsHostTree {
     }
 }
 
-struct JsMetaStore(Rc<JsStore>);
+struct JsMetaStore(Rc<JsStore>, RefCell<BTreeMap<String, Value>>);
+
+#[derive(Debug, Serialize, Deserialize)]
+struct StoredHeader {
+    #[serde(flatten)]
+    header: StoreHeader,
+    #[serde(flatten)]
+    extensions: BTreeMap<String, Value>,
+}
+
+fn check_store_version(version: f64) -> vfs::Result<u32> {
+    if !(0.0..=u32::MAX as f64).contains(&version) || version.fract() != 0.0 {
+        return Err(Errno::EIO);
+    }
+    if version != vfs::hostfs::STORE_FORMAT_VERSION as f64 {
+        return Err(Errno::EPROTONOSUPPORT);
+    }
+    Ok(vfs::hostfs::STORE_FORMAT_VERSION)
+}
+
+fn parse_store_header(text: &str) -> vfs::Result<StoredHeader> {
+    let raw: Value = serde_json::from_str(text).map_err(|_| Errno::EIO)?;
+    check_store_version(raw["format_version"].as_f64().ok_or(Errno::EIO)?)?;
+    let stored: StoredHeader = serde_json::from_value(raw).map_err(|_| Errno::EIO)?;
+    let header = &stored.header;
+    if header.uuid.is_empty()
+        || header.uuid.contains(['/', '\\'])
+        || header
+            .uuid
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+        || header.next_ino <= vfs::hostfs::ROOT_INO
+        || header.next_ino > abi::fs::JS_SAFE
+        || header.next_open_id == 0
+        || header.next_open_id > abi::fs::JS_SAFE
+    {
+        return Err(Errno::EIO);
+    }
+    if stored
+        .extensions
+        .get("next_generation")
+        .is_some_and(|v| v.as_u64().unwrap_or(0) == 0)
+        || stored.extensions.get("handle_key").is_some_and(|v| {
+            !v.as_str()
+                .is_some_and(|key| key.len() == 64 && key.bytes().all(|c| c.is_ascii_hexdigit()))
+        })
+    {
+        return Err(Errno::EIO);
+    }
+    Ok(stored)
+}
 
 impl MetaStore for JsMetaStore {
     fn read_version(&self) -> BoxFuture<'_, Option<u32>> {
         Box::pin(async move {
             let val = self.0.call_async("readVersion", &[]).await?;
             if val.is_null() || val.is_undefined() {
+                if self.read_header().await?.is_some()
+                    || !self.list_all_inodes().await?.is_empty()
+                    || !self.list_all_locks().await?.is_empty()
+                {
+                    return Err(Errno::EIO);
+                }
                 return Ok(None);
             }
-            let n = val.as_f64().ok_or(Errno::EIO)?;
-            if !n.is_finite() || n < 0.0 || n > (u32::MAX as f64) {
-                return Err(Errno::EPROTONOSUPPORT);
-            }
-            Ok(Some(n as u32))
+            check_store_version(val.as_f64().ok_or(Errno::EIO)?).map(Some)
         })
     }
 
@@ -672,13 +704,18 @@ impl MetaStore for JsMetaStore {
                 return Ok(None);
             }
             let text = val.as_string().ok_or(Errno::EIO)?;
-            let header: StoreHeader = serde_json::from_str(&text).map_err(|_| Errno::EIO)?;
-            Ok(Some(header))
+            let stored = parse_store_header(&text)?;
+            *self.1.borrow_mut() = stored.extensions;
+            Ok(Some(stored.header))
         })
     }
 
     fn reset_to_current(&self, header: StoreHeader, root: InodeRecord) -> BoxFuture<'_, ()> {
         Box::pin(async move {
+            // HostFs calls this under the mint lock. Only an empty database may be initialized.
+            if self.read_version().await?.is_some() {
+                return Err(Errno::EIO);
+            }
             let header_json = serde_json::to_string(&header).map_err(|_| Errno::EIO)?;
             let root_row = inode_to_row(&root)?;
             let backing_js = match root_row.backing {
@@ -715,7 +752,11 @@ impl MetaStore for JsMetaStore {
                 .call_async("getInode", &[JsValue::from_f64(ino as f64)])
                 .await?;
             if val.is_null() || val.is_undefined() {
-                return Ok(None);
+                return if ino == vfs::hostfs::ROOT_INO {
+                    Err(Errno::EIO)
+                } else {
+                    Ok(None)
+                };
             }
             let text = val.as_string().ok_or(Errno::EIO)?;
             let rec: InodeRecord = serde_json::from_str(&text).map_err(|_| Errno::EIO)?;
@@ -786,7 +827,13 @@ impl MetaStore for JsMetaStore {
             let (version, header_json) = match batch.header {
                 Some(ref h) => (
                     Some(h.format_version),
-                    Some(serde_json::to_string(h).map_err(|_| Errno::EIO)?),
+                    Some(
+                        serde_json::to_string(&StoredHeader {
+                            header: h.clone(),
+                            extensions: self.1.borrow().clone(),
+                        })
+                        .map_err(|_| Errno::EIO)?,
+                    ),
                 ),
                 None => (None, None),
             };
@@ -970,15 +1017,7 @@ impl ProfileLocks for JsProfileLocks {
     }
 
     fn new_ticket(&self) -> String {
-        let id = self.0.next_ticket.get();
-        self.0.next_ticket.set(id.wrapping_add(1));
-        if let Ok(func) = self.0.method("newTicket")
-            && let Ok(val) = func.call0(&self.0.obj)
-            && let Some(s) = val.as_string()
-        {
-            return s;
-        }
-        format!("t-{id}")
+        self.0.tickets.next()
     }
 }
 
@@ -997,12 +1036,12 @@ fn parse_grant(grant_json: &str) -> Result<(Grant, HostGrant), JsValue> {
 #[wasm_bindgen]
 pub async fn mount_opfs(store: JsValue, grant_json: &str) -> Result<LocalMount, JsValue> {
     let (grant, host_grant) = parse_grant(grant_json)?;
-    let js_store = JsStore::new(store);
+    let js_store = JsStore::new(store).map_err(map_vfs_err)?;
     let fs = match HostFs::opfs(
         host_grant,
         next_generation(),
         JsHostTree(Rc::clone(&js_store)),
-        JsMetaStore(Rc::clone(&js_store)),
+        JsMetaStore(Rc::clone(&js_store), RefCell::default()),
         JsProfileLocks(Rc::clone(&js_store)),
         js_clock(),
     )
@@ -1024,12 +1063,12 @@ pub async fn mount_opfs(store: JsValue, grant_json: &str) -> Result<LocalMount, 
 #[wasm_bindgen]
 pub async fn mount_directory(store: JsValue, grant_json: &str) -> Result<LocalMount, JsValue> {
     let (grant, host_grant) = parse_grant(grant_json)?;
-    let js_store = JsStore::new(store);
+    let js_store = JsStore::new(store).map_err(map_vfs_err)?;
     let fs = match HostFs::directory(
         host_grant,
         next_generation(),
         JsHostTree(Rc::clone(&js_store)),
-        JsMetaStore(Rc::clone(&js_store)),
+        JsMetaStore(Rc::clone(&js_store), RefCell::default()),
         JsProfileLocks(Rc::clone(&js_store)),
         js_clock(),
     )
@@ -1224,7 +1263,10 @@ pub async fn mount_snapshot(files: JsValue, grant_json: &str) -> Result<LocalMou
         read_only: false,
         execute: grant.execute,
     };
-    let meta = SnapshotMeta(sim.meta_handle(), next_snapshot_uuid());
+    let meta = SnapshotMeta(
+        sim.meta_handle(),
+        format!("snapshot-{}", crate::random_hex(16).map_err(map_vfs_err)?),
+    );
     let fs = HostFs::opfs(
         host_grant,
         next_generation(),
@@ -1321,4 +1363,37 @@ pub async fn mount_snapshot(files: JsValue, grant_json: &str) -> Result<LocalMou
     let _ = json!({});
 
     Ok(LocalMount::from_snapshot(Rc::new(fs), grant))
+}
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+
+    #[test]
+    fn existing_metadata_must_be_supported_and_intact() {
+        let version = vfs::hostfs::STORE_FORMAT_VERSION;
+        let header = json!({"format_version":version,"uuid":"workspace","next_ino":2,"next_open_id":1,"pending_rename":null});
+        assert!(parse_store_header(&header.to_string()).is_ok());
+        for (field, value, errno) in [
+            ("format_version", json!(version - 1), Errno::EPROTONOSUPPORT),
+            ("format_version", json!(version + 1), Errno::EPROTONOSUPPORT),
+            ("uuid", json!(""), Errno::EIO),
+            ("next_ino", json!(1), Errno::EIO),
+            ("next_open_id", json!(0), Errno::EIO),
+            ("next_generation", json!(0), Errno::EIO),
+            ("handle_key", json!("invalid"), Errno::EIO),
+        ] {
+            let mut corrupt = header.clone();
+            corrupt[field] = value;
+            assert_eq!(parse_store_header(&corrupt.to_string()).unwrap_err(), errno);
+        }
+        let mut extended = header;
+        extended["next_generation"] = json!(7);
+        extended["handle_key"] = json!("ab".repeat(32));
+        let parsed = parse_store_header(&extended.to_string()).unwrap();
+        let encoded = serde_json::to_value(parsed).unwrap();
+        assert_eq!(encoded["handle_key"], extended["handle_key"]);
+        assert_eq!(encoded["next_generation"], extended["next_generation"]);
+        assert_eq!(parse_store_header("{").unwrap_err(), Errno::EIO);
+    }
 }

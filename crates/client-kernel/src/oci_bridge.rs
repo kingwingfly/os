@@ -42,6 +42,10 @@ impl BrowserOciTransport {
         if !os_oci::valid_repo_name(repo) {
             return Err(Errno::EINVAL);
         }
+        let (generation, session_gen) = {
+            let s = state.borrow();
+            (s.account_epoch, s.cloud_session_gen)
+        };
         let parent_token = match &cred.token {
             Some(token) => token.clone(),
             None => {
@@ -51,7 +55,7 @@ impl BrowserOciTransport {
                     .token
             }
         };
-        let generation = state.borrow().account_epoch;
+
         let (instance_id, host_proof) = crate::ensure_remote_attached_state(&state)
             .await
             .map_err(|e| e.errno)?;
@@ -82,6 +86,7 @@ impl BrowserOciTransport {
         let valid = {
             let s = state.borrow();
             s.remote_attached
+                && s.cloud_session_gen == session_gen
                 && s.account_epoch == generation
                 && !s.pending_detach
                 && s.cloud_session
@@ -137,6 +142,9 @@ impl OciTransport for BrowserOciTransport {
             let reply = fetch_oci(method, url, &fields, &js_sys::Uint8Array::from(body))
                 .await
                 .map_err(|_| Errno::ENOTCONN)?;
+            if !self.state.borrow().volume_tokens.contains(&self.token) {
+                return Err(Errno::EACCES);
+            }
             let get = |key: &str| js_sys::Reflect::get(&reply, &key.into()).map_err(|_| Errno::EIO);
             let status = get("status")?.as_f64().ok_or(Errno::EIO)? as u16;
             let raw_headers = get("headers")?;

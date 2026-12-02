@@ -16,9 +16,9 @@ use crate::vfs_engine::SCOPED_PAGE_PID_BASE;
 use crate::{INIT, Kernel, LocalAccount, now_secs, random_hex, revoke_remote_tokens_state};
 use abi::{Call, Creds, Errno, Error};
 use kernel::accounts::{
-    AccountFs, DEFAULT_GROUP, DEFAULT_PASSWD, DEFAULT_SHADOW, DEFAULT_SUDOERS, GROUP_MODE,
-    GroupEntry, LocalAccountStore, PASSWD_MODE, PasswdEntry, SHADOW_MODE, SUDOERS_MODE, SudoCheck,
-    UseraddReq, UsermodReq, parse_group, parse_passwd, parse_shadow,
+    AccountFs, DEFAULT_GROUP, DEFAULT_PASSWD, DEFAULT_SUDOERS, GROUP_MODE, GroupEntry,
+    LocalAccountStore, PASSWD_MODE, PasswdEntry, SHADOW_MODE, SUDOERS_MODE, SudoCheck, UseraddReq,
+    UsermodReq, parse_group, parse_passwd, parse_shadow,
 };
 use os_core::permissions::Identity;
 use serde_json::{Value, json};
@@ -30,31 +30,19 @@ const PASSWD_PATH: &str = "/etc/passwd";
 const GROUP_PATH: &str = "/etc/group";
 const SHADOW_PATH: &str = "/etc/shadow";
 const SUDOERS_PATH: &str = "/etc/sudoers";
+/// First-boot `/etc/shadow`: `root` is locked (`!`), while `user` is explicitly passwordless
+/// unlocked (`""`) until configured via `passwd` or locked via `passwd -l`.
+const FIRST_BOOT_SHADOW: &str = "root:!:0:0:99999:7:::\nuser::0:0:99999:7:::\n";
 
 const SUDO_TTL_SECS: u64 = 300;
 /// Hard ceiling for reading local `/etc/{passwd,group,shadow,sudoers}` files without truncation.
 /// Files exceeding this size fail closed with `Errno::EFBIG` instead of silently truncating.
 pub(crate) const MAX_ACCOUNT_FILE_BYTES: usize = 16 * 1024 * 1024;
 
-fn random_salt() -> [u8; 16] {
-    let hex = random_hex(16);
-    let mut out = [0u8; 16];
-    let bytes = hex.as_bytes();
-    for (i, slot) in out.iter_mut().enumerate() {
-        let hi = hex_nibble(bytes.get(i * 2).copied().unwrap_or(b'0'));
-        let lo = hex_nibble(bytes.get(i * 2 + 1).copied().unwrap_or(b'0'));
-        *slot = (hi << 4) | lo;
-    }
-    out
-}
-
-fn hex_nibble(b: u8) -> u8 {
-    match b {
-        b'0'..=b'9' => b - b'0',
-        b'a'..=b'f' => b - b'a' + 10,
-        b'A'..=b'F' => b - b'A' + 10,
-        _ => 0,
-    }
+fn random_salt() -> vfs::Result<[u8; 16]> {
+    let mut salt = [0; 16];
+    crate::fill_csprng_bytes(&mut salt)?;
+    Ok(salt)
 }
 
 /// Recorded mutation emitted by `LocalAccountStore` while operating on the sync snapshot.
@@ -218,6 +206,12 @@ impl VfsSnapshotAccountFs {
             }
         }
 
+        let rollback_nonce = if renames.is_empty() {
+            String::new()
+        } else {
+            random_hex(8)?
+        };
+
         // Phase 1: Stage ALL `WriteFile` operations (`*.tmp.*`) first. If ANY write fails, clean
         // up every already-staged temp file and return `Err` without touching live `/etc/*`!
         let mut staged_files: Vec<String> = Vec::with_capacity(writes.len());
@@ -271,7 +265,7 @@ impl VfsSnapshotAccountFs {
                                 uid,
                                 gid,
                             } => {
-                                let rb_tmp = format!("{target}.rollback.{}", random_hex(8));
+                                let rb_tmp = format!("{target}.rollback.{rollback_nonce}");
                                 let restored =
                                     write_vfs_file_as_root(vfs, &rb_tmp, &bytes, mode, uid, gid)
                                         .await
@@ -803,7 +797,7 @@ pub(crate) async fn seed_local_stage1_memfs(mem: &MemFs) -> vfs::Result<()> {
     let defaults: &[(&str, u16, &[u8])] = &[
         ("passwd", 0o644, DEFAULT_PASSWD.as_bytes()),
         ("group", 0o644, DEFAULT_GROUP.as_bytes()),
-        ("shadow", 0o600, DEFAULT_SHADOW.as_bytes()),
+        ("shadow", 0o600, FIRST_BOOT_SHADOW.as_bytes()),
         ("sudoers", 0o440, DEFAULT_SUDOERS.as_bytes()),
         ("hostname", 0o644, b"os\n"),
         (
@@ -905,7 +899,7 @@ pub(crate) async fn seed_fresh_cowfs_root<F: Filesystem>(fs: &F) -> vfs::Result<
     let defaults: &[(&str, u16, &[u8])] = &[
         ("passwd", 0o644, DEFAULT_PASSWD.as_bytes()),
         ("group", 0o644, DEFAULT_GROUP.as_bytes()),
-        ("shadow", 0o600, DEFAULT_SHADOW.as_bytes()),
+        ("shadow", 0o600, FIRST_BOOT_SHADOW.as_bytes()),
         ("sudoers", 0o440, DEFAULT_SUDOERS.as_bytes()),
         ("hostname", 0o644, b"os\n"),
         (
@@ -1022,7 +1016,7 @@ fn build_creds_from_records(
 /// production and by a pure-Rust harness in native unit tests (zero `js_sys` dependencies).
 trait LocalAccountHost {
     fn state(&self) -> &std::rc::Rc<std::cell::RefCell<crate::State>>;
-    fn account_lock(&self) -> &std::rc::Rc<crate::AccountAsyncLock>;
+    fn account_lock(&self) -> &std::rc::Rc<futures_util::lock::Mutex<()>>;
     fn default_user(&self) -> String;
     fn apply_account_update_host(&self, account: LocalAccount);
     fn proc_set_creds_host(
@@ -1047,7 +1041,7 @@ impl LocalAccountHost for Kernel {
     fn state(&self) -> &std::rc::Rc<std::cell::RefCell<crate::State>> {
         &self.state
     }
-    fn account_lock(&self) -> &std::rc::Rc<crate::AccountAsyncLock> {
+    fn account_lock(&self) -> &std::rc::Rc<futures_util::lock::Mutex<()>> {
         &self.account_lock
     }
     fn default_user(&self) -> String {
@@ -1086,14 +1080,19 @@ fn page_sudo_sid_for_state(state: &std::rc::Rc<std::cell::RefCell<crate::State>>
 }
 
 async fn resolve_local_user_account_vfs(vfs: &Vfs, user_spec: &str) -> Result<LocalAccount, Errno> {
+    resolve_user_at(vfs, "", user_spec).await
+}
+
+pub(crate) async fn resolve_user_at(
+    vfs: &Vfs,
+    prefix: &str,
+    user_spec: &str,
+) -> Result<LocalAccount, Errno> {
     if user_spec.is_empty() {
         return Err(Errno::ENOENT);
     }
-    let raw_pw = read_vfs_file_as_root(vfs, PASSWD_PATH).await?;
-    let raw_gr = read_vfs_file_as_root(vfs, GROUP_PATH).await?;
+    let raw_pw = read_vfs_file_as_root(vfs, &format!("{prefix}{PASSWD_PATH}")).await?;
     let passwd = parse_passwd(std::str::from_utf8(&raw_pw).map_err(|_| Errno::EINVAL)?)
-        .map_err(|e| e.errno)?;
-    let groups = parse_group(std::str::from_utf8(&raw_gr).map_err(|_| Errno::EINVAL)?)
         .map_err(|e| e.errno)?;
     let rec = if let Ok(num_uid) = user_spec.parse::<u32>() {
         passwd.iter().find(|u| u.uid == num_uid)
@@ -1101,6 +1100,11 @@ async fn resolve_local_user_account_vfs(vfs: &Vfs, user_spec: &str) -> Result<Lo
         passwd.iter().find(|u| u.name == user_spec)
     }
     .ok_or(Errno::ENOENT)?;
+    let raw_gr = read_vfs_file_as_root(vfs, &format!("{prefix}{GROUP_PATH}"))
+        .await
+        .map_err(|e| if e == Errno::ENOENT { Errno::EIO } else { e })?;
+    let groups = parse_group(std::str::from_utf8(&raw_gr).map_err(|_| Errno::EINVAL)?)
+        .map_err(|e| e.errno)?;
     let (_, gid_vec, _) = identity_for_passwd(rec, &groups);
     let group = groups
         .iter()
@@ -1185,41 +1189,52 @@ pub(crate) async fn local_lock_status_vfs(
     Ok((username, uid, has_password, accounts))
 }
 
-/// Verify an in-session lock-screen unlock attempt for `(uid, fallback_user)`.
-/// - When the account has NO local password set (`!` / `*` locked shadow entry, the default on a
-///   fresh instance until `passwd` is run), unlock succeeds without a password.
-/// - When the account HAS an active password hash in `/etc/shadow`, `password` MUST verify in
-///   constant time via [`LocalAccountStore::authenticate`], returning `Errno::EACCES` otherwise.
+/// The desktop permits an explicitly empty shadow field only for the active account.
+fn authenticate_desktop(
+    snap: &VfsSnapshotAccountFs,
+    user: &str,
+    password: &str,
+    same_uid: bool,
+) -> Result<(), Error> {
+    let denied = || Error::because(Errno::EACCES, "Incorrect password or locked account.");
+    let raw = snap.read_file(SHADOW_PATH).map_err(|_| denied())?;
+    let rows =
+        parse_shadow(std::str::from_utf8(&raw).map_err(|_| denied())?).map_err(|_| denied())?;
+    let row = rows
+        .iter()
+        .find(|row| row.name == user)
+        .ok_or_else(denied)?;
+    // parse_shadow groups empty fields with non-password logins. An actual lock
+    // marker (!, *, or a prefixed hash) is always nonempty.
+    if same_uid && password.is_empty() && row.password_hash.is_empty() {
+        return Ok(());
+    }
+    if !same_uid && (row.locked || row.password_hash.is_empty()) {
+        return Err(Error::because(
+            Errno::EACCES,
+            format!("Set an active password with sudo passwd {user}."),
+        ));
+    }
+    LocalAccountStore::new()
+        .authenticate(snap, user, password)
+        .map(|_| ())
+        .map_err(|_| denied())
+}
+
 pub(crate) async fn local_unlock_verify_vfs(
     vfs: &Vfs,
     uid: u32,
-    fallback_user: &str,
+    _fallback_user: &str,
     password: &str,
 ) -> Result<(), Errno> {
     let snap = VfsSnapshotAccountFs::load(vfs, &[])
         .await
         .map_err(|e| e.errno)?;
-    let username = snap
-        .read_file(PASSWD_PATH)
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .and_then(|text| parse_passwd(&text).ok())
-        .and_then(|rows| rows.into_iter().find(|r| r.uid == uid).map(|r| r.name))
-        .unwrap_or_else(|| fallback_user.to_owned());
-    let shadow_bytes = snap.read_file(SHADOW_PATH).map_err(|e| e.errno)?;
-    let shadow_text = std::str::from_utf8(&shadow_bytes).map_err(|_| Errno::EINVAL)?;
-    let shadows = parse_shadow(shadow_text).map_err(|e| e.errno)?;
-    let Some(shadow) = shadows.into_iter().find(|s| s.name == username) else {
-        return Ok(());
-    };
-    if shadow.locked || shadow.password_hash.is_empty() {
-        return Ok(());
-    }
-    let store = LocalAccountStore::new();
-    store
-        .authenticate(&snap, &username, password)
-        .map(|_| ())
-        .map_err(|e| e.errno)
+    let raw = snap.read_file(PASSWD_PATH).map_err(|e| e.errno)?;
+    let rows = parse_passwd(std::str::from_utf8(&raw).map_err(|_| Errno::EACCES)?)
+        .map_err(|_| Errno::EACCES)?;
+    let account = rows.iter().find(|r| r.uid == uid).ok_or(Errno::EACCES)?;
+    authenticate_desktop(&snap, &account.name, password, true).map_err(|e| e.errno)
 }
 
 /// Authenticate and switch the desktop session's active local OS account (`st.account`) against
@@ -1230,20 +1245,20 @@ async fn local_switch_desktop_user_on<H: LocalAccountHost>(
     username: &str,
     password: &str,
 ) -> Result<LocalAccount, Error> {
-    let _guard = host.account_lock().acquire().await;
+    let _guard = host.account_lock().lock().await;
     let snap = VfsSnapshotAccountFs::load(vfs, &[]).await?;
     let raw_pw = snap.read_file(PASSWD_PATH)?;
     let raw_gr = snap.read_file(GROUP_PATH)?;
-    let raw_sh = snap.read_file(SHADOW_PATH)?;
-    let passwd = parse_passwd(std::str::from_utf8(&raw_pw).map_err(|_| Error::from(Errno::EINVAL))?)?;
-    let groups = parse_group(std::str::from_utf8(&raw_gr).map_err(|_| Error::from(Errno::EINVAL))?)?;
-    let shadows =
-        parse_shadow(std::str::from_utf8(&raw_sh).map_err(|_| Error::from(Errno::EINVAL))?)?;
-
-    let target_rec = passwd
-        .iter()
-        .find(|u| u.name == username)
-        .ok_or_else(|| Error::because(Errno::ENOENT, format!("No such local account '{username}'.")))?;
+    let passwd =
+        parse_passwd(std::str::from_utf8(&raw_pw).map_err(|_| Error::from(Errno::EINVAL))?)?;
+    let groups =
+        parse_group(std::str::from_utf8(&raw_gr).map_err(|_| Error::from(Errno::EINVAL))?)?;
+    let target_rec = passwd.iter().find(|u| u.name == username).ok_or_else(|| {
+        Error::because(
+            Errno::ENOENT,
+            format!("No such local account '{username}'."),
+        )
+    })?;
     if !is_login_eligible(target_rec) {
         return Err(Error::because(
             Errno::EACCES,
@@ -1252,28 +1267,7 @@ async fn local_switch_desktop_user_on<H: LocalAccountHost>(
     }
 
     let cur_uid = host.state().borrow().account.uid;
-    let shadow = shadows.iter().find(|s| s.name == username);
-    let has_password = shadow.is_some_and(|s| !s.locked && !s.password_hash.is_empty());
-
-    if target_rec.uid == cur_uid {
-        if has_password {
-            LocalAccountStore::new()
-                .authenticate(&snap, username, password)
-                .map_err(|_| Error::because(Errno::EACCES, "Incorrect password. Please try again."))?;
-        }
-    } else {
-        if !has_password {
-            return Err(Error::because(
-                Errno::EACCES,
-                format!(
-                    "Account '{username}' has no local password set. Run 'sudo passwd {username}' in Terminal first."
-                ),
-            ));
-        }
-        LocalAccountStore::new()
-            .authenticate(&snap, username, password)
-            .map_err(|_| Error::because(Errno::EACCES, "Incorrect password. Please try again."))?;
-    }
+    authenticate_desktop(&snap, username, password, target_rec.uid == cur_uid)?;
 
     let (_, gid_vec, _) = identity_for_passwd(target_rec, &groups);
     let target_group = groups
@@ -1366,7 +1360,7 @@ async fn eval_local_account_call_on<H: LocalAccountHost>(
     // mutations BEFORE loading `/etc/*` so two concurrent `useradd` calls never race on UIDs
     // or overwrite each other's updates.
     let _account_guard = if is_mutating {
-        Some(host.account_lock().acquire().await)
+        Some(host.account_lock().lock().await)
     } else {
         None
     };
@@ -1723,7 +1717,7 @@ async fn eval_local_account_call_on<H: LocalAccountHost>(
                 current_password.as_deref(),
                 &password,
                 force,
-                random_salt(),
+                random_salt()?,
             )?;
             snap.flush(vfs).await?;
             host.state()
@@ -1767,7 +1761,7 @@ async fn eval_local_account_call_on<H: LocalAccountHost>(
                     password,
                     short_password,
                 },
-                random_salt(),
+                random_salt()?,
             )?;
             snap.flush(vfs).await?;
             host.commit_root_cowfs_host().await?;
@@ -1993,7 +1987,7 @@ impl Kernel {
 mod tests {
     use super::*;
     use crate::cloudfs::{CloudMountDriver, Connector};
-    use crate::{AccountAsyncLock, CloudSession, State};
+    use crate::{CloudSession, State};
     use abi::auth_v2::RemoteScope;
     use abi::contract::{FsCapabilities, InstanceIdentity};
     use cowfs::{CowFs, CowFsConfig, CowFsOpenMode};
@@ -2381,7 +2375,7 @@ mod tests {
 
     struct TestAccountHost {
         state: Rc<RefCell<State>>,
-        account_lock: Rc<AccountAsyncLock>,
+        account_lock: Rc<futures_util::lock::Mutex<()>>,
         cloud_mount: Rc<CloudMountDriver>,
         root_cowfs: Option<Rc<CowFs<FailingCommitHeadStore, TestCowPackStore>>>,
     }
@@ -2408,6 +2402,8 @@ mod tests {
                 account_epoch: 1,
                 proc_account_epoch: HashMap::new(),
                 cloud_session: None,
+                cloud_session_gen: 0,
+                attachment_lock: Default::default(),
                 cloud_root_active: false,
                 sudo_timestamps: BTreeMap::new(),
                 remote_attached: false,
@@ -2437,7 +2433,7 @@ mod tests {
             ));
             Self {
                 state,
-                account_lock: AccountAsyncLock::new(),
+                account_lock: Rc::default(),
                 cloud_mount,
                 root_cowfs: None,
             }
@@ -2482,7 +2478,7 @@ mod tests {
         fn state(&self) -> &Rc<RefCell<State>> {
             &self.state
         }
-        fn account_lock(&self) -> &Rc<AccountAsyncLock> {
+        fn account_lock(&self) -> &Rc<futures_util::lock::Mutex<()>> {
             &self.account_lock
         }
         fn default_user(&self) -> String {
@@ -4169,14 +4165,61 @@ mod tests {
     }
 
     #[test]
+    fn desktop_authentication_requires_an_unlocked_shadow_row() {
+        block_on(async {
+            let (_, vfs) = seeded_faulty_vfs().await;
+            let host = TestAccountHost::new("desktop-auth");
+            host.state.borrow_mut().account.uid = 1000;
+            for row in [
+                "root:!:",
+                "user:!:",
+                "user:*:",
+                "user:!hash:",
+                "user",
+                "user:bad-hash:",
+            ] {
+                write_vfs_file_as_root(&vfs, SHADOW_PATH, row.as_bytes(), 0o600, 0, 0)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    local_unlock_verify_vfs(&vfs, 1000, "user", "").await,
+                    Err(Errno::EACCES)
+                );
+                assert_eq!(
+                    local_switch_desktop_user_on(&host, &vfs, "user", "")
+                        .await
+                        .unwrap_err()
+                        .errno,
+                    Errno::EACCES
+                );
+            }
+            write_vfs_file_as_root(&vfs, SHADOW_PATH, b"user::0:0:99999:7:::", 0o600, 0, 0)
+                .await
+                .unwrap();
+            local_unlock_verify_vfs(&vfs, 1000, "user", "")
+                .await
+                .unwrap();
+            local_switch_desktop_user_on(&host, &vfs, "user", "")
+                .await
+                .unwrap();
+            assert_eq!(
+                local_unlock_verify_vfs(&vfs, 1000, "user", "wrong").await,
+                Err(Errno::EACCES)
+            );
+        });
+    }
+
+    #[test]
     fn local_lock_status_and_unlock_verify_enforce_shadow_password_when_set() {
         block_on(async {
             let (_fs, vfs) = seeded_faulty_vfs().await;
             let kernel = TestAccountHost::new("lock-test");
 
-            // 1. Default `/etc/shadow` has `user:!:` (locked / no password configured):
-            //    lock status reports `has_password == false`, and empty password unlocks.
-            let (user, uid, has_pw, accounts) = local_lock_status_vfs(&vfs, 1000, "user").await.unwrap();
+            // 1. Fresh first-boot `/etc/shadow` seeds `user::` (unlocked passwordless) and
+            //    `root:!:` (locked): lock status reports `has_password == false`, and empty
+            //    password unlocks the active `user` session while `root` remains locked.
+            let (user, uid, has_pw, accounts) =
+                local_lock_status_vfs(&vfs, 1000, "user").await.unwrap();
             assert_eq!(user, "user");
             assert_eq!(uid, 1000);
             assert!(!has_pw);

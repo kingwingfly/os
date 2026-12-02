@@ -83,8 +83,9 @@ impl<F: Future> Future for Acted<F> {
 }
 
 /// Browser transport adapter for `CloudFs<HttpTransport<BrowserHost>>`:
-/// `self.cloudFsPost(path, headers, body)`, `cloudFsSleep(ms)`, `cloudFsTicket()`.
+/// `self.cloudFsPost(path, headers, body)`, `cloudFsSleep(ms)`.
 pub(crate) struct BrowserHost {
+    tickets: crate::LockTickets,
     pub(crate) state: Rc<RefCell<State>>,
     pub(crate) current: Rc<RefCell<Actor>>,
     pub(crate) sysroot_id: Option<String>,
@@ -159,11 +160,7 @@ impl Host for BrowserHost {
     }
 
     fn ticket(&self) -> String {
-        installed("cloudFsTicket")
-            .ok()
-            .and_then(|(global, ticket)| ticket.call0(&global).ok())
-            .and_then(|ticket| ticket.as_string())
-            .unwrap_or_default()
+        self.tickets.next()
     }
 
     fn caller(&self) -> vfs::Result<(String, Option<u32>)> {
@@ -207,6 +204,7 @@ pub(crate) struct Cloud {
 pub(crate) struct ConnectorInner {
     pub(crate) clouds: RefCell<HashMap<u32, Rc<Cloud>>>,
     latest_uid: Cell<Option<u32>>,
+    generation: Cell<u64>,
     busy: Cell<bool>,
     waiters: RefCell<Vec<Waker>>,
     sysroot_id: Option<String>,
@@ -250,6 +248,7 @@ impl Connector {
     }
 
     pub(crate) fn clear(&self) {
+        self.0.generation.set(self.0.generation.get() + 1);
         self.0.clouds.borrow_mut().clear();
         self.0.latest_uid.set(None);
     }
@@ -278,6 +277,7 @@ impl Connector {
         uid: u32,
         token: &str,
     ) -> vfs::Result<Rc<Cloud>> {
+        let generation = self.0.generation.get();
         poll_fn(|context| {
             if self.0.clouds.borrow().contains_key(&uid) || !self.0.busy.get() {
                 Poll::Ready(())
@@ -287,6 +287,9 @@ impl Connector {
             }
         })
         .await;
+        if self.0.generation.get() != generation {
+            return Err(Errno::ESTALE);
+        }
         if let Some(cloud) = self.0.clouds.borrow().get(&uid).cloned() {
             self.0.latest_uid.set(Some(uid));
             return Ok(cloud);
@@ -294,11 +297,18 @@ impl Connector {
         self.0.busy.set(true);
         let _connecting = Connecting(&self.0);
         let host = BrowserHost {
+            tickets: crate::LockTickets::new()?,
             state: state.clone(),
             current: current.clone(),
             sysroot_id: self.0.sysroot_id.clone(),
         };
         let fs = Rc::new(CloudFs::connect(HttpTransport(host), token.to_string()).await?);
+        if self.0.generation.get() != generation {
+            let mut cred = Cred::root();
+            cred.token = Some(token.to_owned());
+            let _ = fs.disconnect(&cred).await;
+            return Err(Errno::ESTALE);
+        }
         let cloud = Rc::new(Cloud {
             fs,
             live_opens: Cell::new(0),
@@ -1591,6 +1601,8 @@ mod tests {
             account_epoch: 1,
             proc_account_epoch: HashMap::new(),
             cloud_session: None,
+            cloud_session_gen: 0,
+            attachment_lock: Default::default(),
             cloud_root_active: false,
             sudo_timestamps: BTreeMap::new(),
             remote_attached: false,

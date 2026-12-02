@@ -957,6 +957,7 @@ fn b02_first_boot_seeds_root_template_and_persists_across_cold_reboot() {
         default_user: "user".to_string(),
         generation: None,
         recovery: false,
+        pending_provision: false,
     };
     let mut boot2 = vfs::now_or_never(TwoStageBoot::new_cowfs_root(
         "inst-2",
@@ -1158,6 +1159,7 @@ fn b04_and_b05_fork_on_busy_prunes_unmodified_and_retains_modified_isolated_fork
         default_user: "user".to_string(),
         generation: None,
         recovery: false,
+        pending_provision: false,
     };
 
     // B-04: Tab 2 opens while Tab 1 holds the writer lock -> O(1) persistent fork (`ephemeral_if_unmodified = true`).
@@ -1254,6 +1256,7 @@ fn b04_and_b05_fork_on_busy_prunes_unmodified_and_retains_modified_isolated_fork
             default_user: "user".to_string(),
             generation: None,
             recovery: false,
+            pending_provision: false,
         },
         release,
         Rc::clone(&head),
@@ -1320,6 +1323,7 @@ fn b06_incompatible_format_version_fails_eprotonosupport_and_never_wipes_user_da
         default_user: "user".to_string(),
         generation: None,
         recovery: false,
+        pending_provision: false,
     };
 
     // 3. Boot -> MUST enter Stage1Recovery with `IncompatibleFormat { found_version: Some(99) }`
@@ -1420,6 +1424,7 @@ fn b07_corrupt_cowfsck_enters_recovery_with_rollback_and_exclusive_busy_fails_eb
         default_user: "user".to_string(),
         generation: None,
         recovery: false,
+        pending_provision: false,
     };
     let mut boot_busy = vfs::now_or_never(TwoStageBoot::new_cowfs_root(
         "inst-b07-busy",
@@ -1477,6 +1482,7 @@ fn b07_corrupt_cowfsck_enters_recovery_with_rollback_and_exclusive_busy_fails_eb
             default_user: "user".to_string(),
             generation: None,
             recovery: false,
+            pending_provision: false,
         },
         release,
         Rc::clone(&head),
@@ -1652,6 +1658,7 @@ fn codex_24_and_32_ephemeral_snapshot_roots_and_missing_default_user_fail_closed
             default_user: "user".to_string(),
             generation: None,
             recovery: false,
+            pending_provision: false,
         },
         release.clone(),
         Rc::clone(&head),
@@ -1734,6 +1741,7 @@ fn codex_24_and_32_ephemeral_snapshot_roots_and_missing_default_user_fail_closed
             default_user: "user".to_string(),
             generation: None,
             recovery: false,
+            pending_provision: false,
         },
         release.clone(),
         Rc::clone(&head),
@@ -1764,6 +1772,7 @@ fn codex_24_and_32_ephemeral_snapshot_roots_and_missing_default_user_fail_closed
             default_user: "user".to_string(),
             generation: None,
             recovery: false,
+            pending_provision: false,
         },
         release,
         Rc::clone(&head),
@@ -1832,6 +1841,7 @@ fn codex_32_rw_home_subvol_mounts_at_home_and_persists_separately() {
         default_user: "user".to_string(),
         generation: None,
         recovery: false,
+        pending_provision: false,
     };
     let mut boot2 = vfs::now_or_never(TwoStageBoot::new_cowfs_root(
         "inst-subvol-2",
