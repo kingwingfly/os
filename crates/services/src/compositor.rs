@@ -2873,7 +2873,7 @@ fn sanitize(item: &mut TransferItem) -> Result<()> {
 // Both crates use this exact presentation implementation. The test build avoids
 // introducing a dependency from userspace services to the kernel filesystem.
 #[cfg(test)]
-#[path = "../../vfs/src/gui_headless.rs"]
+#[path = "../../vfs/src/drivers/gui_headless.rs"]
 mod headless;
 #[cfg(test)]
 mod tests {

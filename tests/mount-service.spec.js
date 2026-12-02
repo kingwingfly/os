@@ -235,9 +235,11 @@ test('M-09 kernel executes root mount, bind, recursive bind, move and remount', 
   await ok(page,['mount','-o','remount,ro','/tmp/mount-moved'],opts);
   expect(await ok(page,['findmnt','/tmp/mount-moved'],opts)).toMatch(/tmpfs.*ro/);
   for (const dir of ['recursive','moved','src']) await ok(page,['umount','/tmp/mount-'+dir],opts);
-  const unsupported = await exec(page,['mount','-t','sysfs','sysfs','/tmp/mount-src'],opts);
+  const unsupported = await exec(page,['mount','-t','ext4','ext4','/tmp/mount-src'],opts);
   expect(unsupported.status).not.toBe(0);
   expect(unsupported.err).toMatch(/ENODEV|No such device/i);
+  expect(await ok(page,['findmnt','/sys'],opts)).toMatch(/sysfs/);
+  expect(await ok(page,['findmnt','/sys/fs/cgroup'],opts)).toMatch(/cgroup2/);
   const volume = '/tmp/mount-src', view = '/tmp/mount-recursive', pack = '/tmp/mount-service.cowpack';
   await ok(page, ['mkfs.cowfs', '--label', 'mount-service', '/dev/vd1'], opts);
   await ok(page, ['mountctl', 'attach', '-t', 'cowfs', '/dev/vd1', volume], opts);

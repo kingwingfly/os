@@ -1551,7 +1551,7 @@ impl ScopedDir {
 // VFS implementation. Exercise its actual portable engine at this boundary
 // without introducing a Cargo dependency in either direction.
 #[cfg(test)]
-#[path = "../../services/src/export_proto.rs"]
+#[path = "../../../services/src/export_proto.rs"]
 mod export_proto;
 
 #[cfg(test)]

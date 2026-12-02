@@ -7,8 +7,14 @@
 //! `MS_SYNCHRONOUS` durability, export revocation (`EACCES`), provider loss (`ENOTCONN` / `EIO`
 //! uncertain writes), and `MNT_FORCE` (`EIO`).
 
-use crate::mount::{MountPin, ProviderHealth, ProviderState};
+use crate::fs::anon_inodes::AnonInodeFile;
+use crate::fs::libfs::PseudoFs;
+pub use crate::fs::nsfs::MountNsFile;
+use crate::fs::pipefs::{PipeChannel, PipeFile};
+use crate::fs::sockfs::{SocketFile, SocketTransport};
+use crate::mount::{FsType, MountPin, ProviderHealth, ProviderState};
 use crate::namespace::MountNamespace;
+use crate::net::unix_sock::PipeEnd;
 use crate::{
     Access, Conflict, Cred, FileType, Filesystem, Handle, LockFamily, LockKind, LockRange,
     Metadata, OpenOptions, OpenRef, Result, SeekFrom, SetAttr, Timespec, WriteAt,
@@ -203,16 +209,28 @@ impl Drop for PosGuard<'_> {
     }
 }
 
-/// Kernel namespace payload carried by a `/proc/<pid>/ns/mnt` file description (`setns(2)`).
-#[derive(Clone)]
-pub struct MountNsFile {
-    pub instance_id: String,
-    pub ns: Rc<RefCell<MountNamespace>>,
-}
-
 enum FilePayload {
     Driver,
-    MountNs(MountNsFile),
+    MountNs {
+        info: MountNsFile,
+        pseudo: Option<Rc<PseudoFs>>,
+        closed: Cell<bool>,
+    },
+    Pipe {
+        pipe: PipeFile,
+        pseudo: Rc<PseudoFs>,
+        closed: Cell<bool>,
+    },
+    Socket {
+        sock: SocketFile,
+        pseudo: Rc<PseudoFs>,
+        closed: Cell<bool>,
+    },
+    AnonInode {
+        anon: AnonInodeFile,
+        pseudo: Rc<PseudoFs>,
+        closed: Cell<bool>,
+    },
     VirtualBytes {
         bytes: Rc<Vec<u8>>,
         metadata: Metadata,
@@ -235,6 +253,7 @@ pub struct File {
     pos: Cell<u64>,
     pos_lock: PosLock,
     append: Cell<bool>,
+    nonblock: Cell<bool>,
     /// The counted references ([`FileRef`]) to it.
     refs: Cell<usize>,
     releases: ReleaseQueue,
@@ -243,6 +262,7 @@ pub struct File {
 impl Drop for File {
     fn drop(&mut self) {
         self.release_writable_tracking();
+        self.release_pseudo();
     }
 }
 
@@ -289,9 +309,63 @@ impl File {
     }
     pub fn mount_ns(&self) -> Option<&MountNsFile> {
         match &self.payload {
-            FilePayload::MountNs(ns) => Some(ns),
+            FilePayload::MountNs { info, .. } => Some(info),
             _ => None,
         }
+    }
+    pub fn pipe_file(&self) -> Option<&PipeFile> {
+        match &self.payload {
+            FilePayload::Pipe { pipe, .. } => Some(pipe),
+            _ => None,
+        }
+    }
+    pub fn socket_file(&self) -> Option<&SocketFile> {
+        match &self.payload {
+            FilePayload::Socket { sock, .. } => Some(sock),
+            _ => None,
+        }
+    }
+    pub fn anon_inode_file(&self) -> Option<&AnonInodeFile> {
+        match &self.payload {
+            FilePayload::AnonInode { anon, .. } => Some(anon),
+            _ => None,
+        }
+    }
+    /// Kernel-internal pseudo-filesystem type backing this open description, if any.
+    pub fn pseudo_fstype(&self) -> Option<FsType> {
+        match &self.payload {
+            FilePayload::Pipe { .. } => Some(FsType::PipeFs),
+            FilePayload::Socket { .. } => Some(FsType::SockFs),
+            FilePayload::MountNs { .. } => Some(FsType::NsFs),
+            FilePayload::AnonInode { .. } => Some(FsType::AnonInodeFs),
+            FilePayload::Driver | FilePayload::VirtualBytes { .. } => None,
+        }
+    }
+    /// Linux-compatible `/proc/<pid>/fd/<n>` symlink text for kernel-internal pseudo-filesystems
+    /// (`pipe:[ino]`, `socket:[ino]`, `mnt:[ns_id]`, `anon_inode:<label>`).
+    pub fn pseudo_link(&self) -> Option<String> {
+        match &self.payload {
+            FilePayload::Pipe { pseudo, .. } => Some(
+                pseudo
+                    .link_label(self.handle.node.ino)
+                    .unwrap_or_else(|| format!("pipe:[{}]", self.handle.node.ino)),
+            ),
+            FilePayload::Socket { pseudo, .. } => Some(
+                pseudo
+                    .link_label(self.handle.node.ino)
+                    .unwrap_or_else(|| format!("socket:[{}]", self.handle.node.ino)),
+            ),
+            FilePayload::MountNs { info, .. } => {
+                let ns_id = info.ns.borrow().id().0;
+                Some(format!("mnt:[{ns_id}]"))
+            }
+            FilePayload::AnonInode { anon, .. } => Some(format!("anon_inode:{}", anon.label)),
+            FilePayload::Driver | FilePayload::VirtualBytes { .. } => None,
+        }
+    }
+    /// Whether this description lives on a kernel-internal (`kern_mount`) pseudo-filesystem.
+    pub fn is_pseudo(&self) -> bool {
+        self.pseudo_fstype().is_some()
     }
     pub fn is_virtual(&self) -> bool {
         !matches!(self.payload, FilePayload::Driver)
@@ -306,6 +380,53 @@ impl File {
     /// fcntl(F_SETFL) of O_APPEND: shared by every descriptor of the description.
     pub fn set_append(&self, append: bool) {
         self.append.set(append);
+    }
+    pub fn is_nonblock(&self) -> bool {
+        self.nonblock.get()
+    }
+    /// fcntl(F_SETFL) of O_NONBLOCK: shared by every descriptor of the description.
+    pub fn set_nonblock(&self, nonblock: bool) {
+        self.nonblock.set(nonblock);
+    }
+
+    fn release_pseudo(&self) {
+        match &self.payload {
+            FilePayload::Pipe {
+                pipe,
+                pseudo,
+                closed,
+            } => {
+                if !closed.replace(true) {
+                    pipe.channel.close_end(pipe.end);
+                    pseudo.release_inode(self.handle.node.ino);
+                }
+            }
+            FilePayload::Socket { pseudo, closed, .. } => {
+                if !closed.replace(true) {
+                    pseudo.release_inode(self.handle.node.ino);
+                }
+            }
+            FilePayload::MountNs { pseudo, closed, .. } => {
+                if !closed.replace(true)
+                    && let Some(p) = pseudo
+                {
+                    p.release_inode(self.handle.node.ino);
+                }
+            }
+            FilePayload::AnonInode {
+                anon,
+                pseudo,
+                closed,
+            } => {
+                if !closed.replace(true) {
+                    if let Some(ops) = &anon.ops {
+                        ops.on_close();
+                    }
+                    pseudo.release_inode(self.handle.node.ino);
+                }
+            }
+            FilePayload::Driver | FilePayload::VirtualBytes { .. } => {}
+        }
     }
 
     fn release_writable_tracking(&self) {
@@ -362,6 +483,7 @@ impl Drop for FileRef {
     fn drop(&mut self) {
         if self.counted && self.put() {
             self.file.release_writable_tracking();
+            self.file.release_pseudo();
             if matches!(self.file.payload, FilePayload::Driver) {
                 let provider = self.file.effective_provider().cloned();
                 let owner_uid = self.file.effective_owner_uid();
@@ -403,6 +525,7 @@ impl FileRef {
                 pos: Cell::new(0),
                 pos_lock: PosLock::default(),
                 append: Cell::new(options.is_append()),
+                nonblock: Cell::new(false),
                 refs: Cell::new(1),
                 releases: releases.clone(),
             }),
@@ -439,6 +562,7 @@ impl FileRef {
                 pos: Cell::new(0),
                 pos_lock: PosLock::default(),
                 append: Cell::new(options.is_append()),
+                nonblock: Cell::new(false),
                 refs: Cell::new(1),
                 releases: releases.clone(),
             }),
@@ -490,6 +614,7 @@ impl FileRef {
                 pos: Cell::new(0),
                 pos_lock: PosLock::default(),
                 append: Cell::new(options.is_append()),
+                nonblock: Cell::new(false),
                 refs: Cell::new(1),
                 releases: releases.clone(),
             }),
@@ -497,7 +622,8 @@ impl FileRef {
         }
     }
 
-    /// A kernel namespace description opened from `/proc/<pid>/ns/mnt` for `setns(2)`.
+    /// A kernel namespace description opened from `/proc/<pid>/ns/mnt` for `setns(2)` (legacy
+    /// signature preserved for tests; prefer [`FileRef::new_ns_on_nsfs`]).
     pub fn new_mount_ns(
         proc_fs: Rc<dyn Filesystem>,
         pin: Option<MountPin>,
@@ -531,11 +657,237 @@ impl FileRef {
                 mount: pin,
                 backing_provider: None,
                 backing_owner_uid: None,
-                payload: FilePayload::MountNs(MountNsFile { instance_id, ns }),
+                payload: FilePayload::MountNs {
+                    info: MountNsFile { instance_id, ns },
+                    pseudo: None,
+                    closed: Cell::new(false),
+                },
                 writable_tracked: Cell::new(false),
                 pos: Cell::new(0),
                 pos_lock: PosLock::default(),
                 append: Cell::new(false),
+                nonblock: Cell::new(false),
+                refs: Cell::new(1),
+                releases: releases.clone(),
+            }),
+            counted: true,
+        }
+    }
+
+    /// A kernel namespace description backed by internal `nsfs` (`NSFS_MAGIC`, `mnt:[<id>]`).
+    pub fn new_ns_on_nsfs(
+        nsfs: Rc<PseudoFs>,
+        instance_id: String,
+        ns: Rc<RefCell<MountNamespace>>,
+        access: Access,
+        cred: Cred,
+        releases: &ReleaseQueue,
+    ) -> Self {
+        let ns_id = ns.borrow().id().0;
+        let (handle, _, _) = nsfs.alloc_inode(
+            FileType::File,
+            0o444,
+            0,
+            0,
+            Some(ns_id),
+            |ino| format!("mnt:[{ino}]"),
+        );
+        let open = nsfs.open_existing(handle.node, access, false);
+        let fs: Rc<dyn Filesystem> = Rc::clone(&nsfs) as Rc<dyn Filesystem>;
+        Self {
+            file: Rc::new(File {
+                fs,
+                open,
+                handle,
+                file_type: Some(FileType::File),
+                cred,
+                mount: None,
+                backing_provider: None,
+                backing_owner_uid: None,
+                payload: FilePayload::MountNs {
+                    info: MountNsFile { instance_id, ns },
+                    pseudo: Some(nsfs),
+                    closed: Cell::new(false),
+                },
+                writable_tracked: Cell::new(false),
+                pos: Cell::new(0),
+                pos_lock: PosLock::default(),
+                append: Cell::new(false),
+                nonblock: Cell::new(false),
+                refs: Cell::new(1),
+                releases: releases.clone(),
+            }),
+            counted: true,
+        }
+    }
+
+    /// Allocate a paired `(read_end, write_end)` on internal `pipefs` (`PIPEFS_MAGIC`, `S_IFIFO`)
+    /// sharing one `(st_dev, st_ino)` inode and one [`PipeChannel`], matching Linux `pipe2(2)`.
+    pub fn new_pipe_pair(
+        pipefs: Rc<PseudoFs>,
+        channel: Rc<PipeChannel>,
+        cred: Cred,
+        nonblock: bool,
+        releases: &ReleaseQueue,
+    ) -> (Self, Self) {
+        let (handle, _, _) = pipefs.alloc_inode(
+            FileType::Fifo,
+            0o600,
+            cred.identity.id,
+            cred.identity.group,
+            None,
+            |ino| format!("pipe:[{ino}]"),
+        );
+        let r_open = pipefs.open_existing(handle.node, Access::Read, false);
+        let w_open = pipefs.open_existing(handle.node, Access::Write, true);
+        let fs_r: Rc<dyn Filesystem> = Rc::clone(&pipefs) as Rc<dyn Filesystem>;
+        let fs_w: Rc<dyn Filesystem> = Rc::clone(&pipefs) as Rc<dyn Filesystem>;
+        let r_file = Self {
+            file: Rc::new(File {
+                fs: fs_r,
+                open: r_open,
+                handle: handle.clone(),
+                file_type: Some(FileType::Fifo),
+                cred: cred.clone(),
+                mount: None,
+                backing_provider: None,
+                backing_owner_uid: None,
+                payload: FilePayload::Pipe {
+                    pipe: PipeFile {
+                        channel: Rc::clone(&channel),
+                        end: PipeEnd::Read,
+                    },
+                    pseudo: Rc::clone(&pipefs),
+                    closed: Cell::new(false),
+                },
+                writable_tracked: Cell::new(false),
+                pos: Cell::new(0),
+                pos_lock: PosLock::default(),
+                append: Cell::new(false),
+                nonblock: Cell::new(nonblock),
+                refs: Cell::new(1),
+                releases: releases.clone(),
+            }),
+            counted: true,
+        };
+        let w_file = Self {
+            file: Rc::new(File {
+                fs: fs_w,
+                open: w_open,
+                handle,
+                file_type: Some(FileType::Fifo),
+                cred,
+                mount: None,
+                backing_provider: None,
+                backing_owner_uid: None,
+                payload: FilePayload::Pipe {
+                    pipe: PipeFile {
+                        channel,
+                        end: PipeEnd::Write,
+                    },
+                    pseudo: pipefs,
+                    closed: Cell::new(false),
+                },
+                writable_tracked: Cell::new(false),
+                pos: Cell::new(0),
+                pos_lock: PosLock::default(),
+                append: Cell::new(false),
+                nonblock: Cell::new(nonblock),
+                refs: Cell::new(1),
+                releases: releases.clone(),
+            }),
+            counted: true,
+        };
+        (r_file, w_file)
+    }
+
+    /// Allocate a socket file description on internal `sockfs` (`SOCKFS_MAGIC`, `S_IFSOCK`,
+    /// `socket:[<ino>]`), matching Linux `sock_alloc_file`.
+    pub fn new_socket(
+        sockfs: Rc<PseudoFs>,
+        transport: SocketTransport,
+        cred: Cred,
+        nonblock: bool,
+        releases: &ReleaseQueue,
+    ) -> Self {
+        let (handle, _, _) = sockfs.alloc_inode(
+            FileType::Socket,
+            0o777,
+            cred.identity.id,
+            cred.identity.group,
+            None,
+            |ino| format!("socket:[{ino}]"),
+        );
+        let open = sockfs.open_existing(handle.node, Access::ReadWrite, false);
+        let fs: Rc<dyn Filesystem> = Rc::clone(&sockfs) as Rc<dyn Filesystem>;
+        Self {
+            file: Rc::new(File {
+                fs,
+                open,
+                handle,
+                file_type: Some(FileType::Socket),
+                cred,
+                mount: None,
+                backing_provider: None,
+                backing_owner_uid: None,
+                payload: FilePayload::Socket {
+                    sock: SocketFile { transport },
+                    pseudo: sockfs,
+                    closed: Cell::new(false),
+                },
+                writable_tracked: Cell::new(false),
+                pos: Cell::new(0),
+                pos_lock: PosLock::default(),
+                append: Cell::new(false),
+                nonblock: Cell::new(nonblock),
+                refs: Cell::new(1),
+                releases: releases.clone(),
+            }),
+            counted: true,
+        }
+    }
+
+    /// Allocate an anonymous kernel inode description on internal `anon_inodefs`
+    /// (`ANON_INODE_FS_MAGIC`, `anon_inode:<label>`), matching Linux `anon_inode_getfile`.
+    pub fn new_anon_inode(
+        anon_fs: Rc<PseudoFs>,
+        anon: AnonInodeFile,
+        access: Access,
+        cred: Cred,
+        nonblock: bool,
+        releases: &ReleaseQueue,
+    ) -> Self {
+        let label = anon.label.clone();
+        let (handle, _, _) = anon_fs.alloc_inode(
+            FileType::File,
+            0o600,
+            cred.identity.id,
+            cred.identity.group,
+            None,
+            move |_| format!("anon_inode:{label}"),
+        );
+        let open = anon_fs.open_existing(handle.node, access, false);
+        let fs: Rc<dyn Filesystem> = Rc::clone(&anon_fs) as Rc<dyn Filesystem>;
+        Self {
+            file: Rc::new(File {
+                fs,
+                open,
+                handle,
+                file_type: Some(FileType::File),
+                cred,
+                mount: None,
+                backing_provider: None,
+                backing_owner_uid: None,
+                payload: FilePayload::AnonInode {
+                    anon,
+                    pseudo: anon_fs,
+                    closed: Cell::new(false),
+                },
+                writable_tracked: Cell::new(false),
+                pos: Cell::new(0),
+                pos_lock: PosLock::default(),
+                append: Cell::new(false),
+                nonblock: Cell::new(nonblock),
                 refs: Cell::new(1),
                 releases: releases.clone(),
             }),
@@ -582,6 +934,7 @@ impl FileRef {
                 pos: Cell::new(0),
                 pos_lock: PosLock::default(),
                 append: Cell::new(false),
+                nonblock: Cell::new(false),
                 refs: Cell::new(1),
                 releases: releases.clone(),
             }),
@@ -622,6 +975,7 @@ impl FileRef {
                 pos: Cell::new(0),
                 pos_lock: PosLock::default(),
                 append: Cell::new(false),
+                nonblock: Cell::new(false),
                 refs: Cell::new(1),
                 releases: releases.clone(),
             }),
@@ -647,6 +1001,7 @@ impl FileRef {
     pub async fn close(mut self) -> Result<()> {
         let result = if self.file.refs.get() == 1 {
             self.file.release_writable_tracking();
+            self.file.release_pseudo();
             match &self.file.payload {
                 FilePayload::Driver => match self.file.effective_provider() {
                     Some(prov) => {
@@ -665,7 +1020,11 @@ impl FileRef {
                     }
                     None => self.file.fs.release(&self.file.open).await,
                 },
-                FilePayload::MountNs(_) | FilePayload::VirtualBytes { .. } => Ok(()),
+                FilePayload::MountNs { .. }
+                | FilePayload::Pipe { .. }
+                | FilePayload::Socket { .. }
+                | FilePayload::AnonInode { .. }
+                | FilePayload::VirtualBytes { .. } => Ok(()),
             }
         } else {
             Ok(())
@@ -687,9 +1046,15 @@ impl FileRef {
                 self.guard(cred, false, false, self.fs.open_metadata(&self.open))
                     .await
             }
-            FilePayload::MountNs(_) => {
+            FilePayload::Pipe { .. } | FilePayload::Socket { .. } | FilePayload::AnonInode { .. } => {
+                self.fs.open_metadata(&self.open).await
+            }
+            FilePayload::MountNs { pseudo, .. } => {
                 if let Some(pin) = &self.mount {
                     pin.guard_enter(cred)?;
+                }
+                if pseudo.is_some() {
+                    return self.fs.open_metadata(&self.open).await;
                 }
                 Ok(Metadata {
                     file_type: FileType::File,
@@ -751,7 +1116,11 @@ impl FileRef {
                 }
                 Ok(meta)
             }
-            FilePayload::MountNs(_) | FilePayload::VirtualBytes { .. } => {
+            FilePayload::MountNs { .. }
+            | FilePayload::Pipe { .. }
+            | FilePayload::Socket { .. }
+            | FilePayload::AnonInode { .. }
+            | FilePayload::VirtualBytes { .. } => {
                 pin.guard_enter(cred)?;
                 if pin.effective_rdonly() {
                     return Err(Errno::EROFS);
@@ -769,7 +1138,7 @@ impl FileRef {
             && self.file.fs.is_nonseekable_open(&self.file.open)
     }
 
-    /// lseek(2), as `Seek::seek`: EINVAL for a position before 0.
+    /// lseek(2), as `Seek::seek`: EINVAL for a position before 0, ESPIPE on pipes/sockets/nsfs/anon_inode.
     pub async fn seek(&self, from: SeekFrom) -> Result<u64> {
         self.seek_as(&self.cred, from).await
     }
@@ -778,8 +1147,14 @@ impl FileRef {
         if self.access() == Access::Path {
             return Err(Errno::EBADF);
         }
-        if matches!(self.payload, FilePayload::MountNs(_)) {
-            return Err(Errno::EINVAL);
+        if matches!(
+            self.payload,
+            FilePayload::Pipe { .. }
+                | FilePayload::Socket { .. }
+                | FilePayload::MountNs { .. }
+                | FilePayload::AnonInode { .. }
+        ) {
+            return Err(Errno::ESPIPE);
         }
         if self.is_tun_device() {
             return Err(Errno::EPIPE);
@@ -812,7 +1187,10 @@ impl FileRef {
                         }
                         bytes.len() as u64
                     }
-                    FilePayload::MountNs(_) => unreachable!(),
+                    FilePayload::MountNs { .. }
+                    | FilePayload::Pipe { .. }
+                    | FilePayload::Socket { .. }
+                    | FilePayload::AnonInode { .. } => unreachable!(),
                 };
                 (size, offset)
             }
@@ -834,8 +1212,21 @@ impl FileRef {
         if !self.access().reads() {
             return Err(Errno::EBADF);
         }
-        if matches!(self.payload, FilePayload::MountNs(_)) {
-            return Err(Errno::EINVAL);
+        match &self.payload {
+            FilePayload::MountNs { .. } => return Err(Errno::EINVAL),
+            FilePayload::Pipe { pipe, .. } => {
+                let _call = self.clone();
+                return pipe.channel.read(buf, self.is_nonblock()).await;
+            }
+            FilePayload::Socket { .. } => return Err(Errno::ENOTCONN),
+            FilePayload::AnonInode { anon, .. } => {
+                let _call = self.clone();
+                return match &anon.ops {
+                    Some(ops) => ops.read(buf, self.is_nonblock()),
+                    None => Err(Errno::EINVAL),
+                };
+            }
+            FilePayload::Driver | FilePayload::VirtualBytes { .. } => {}
         }
         let is_tun = self.is_tun_device();
         let _call = self.clone();
@@ -852,7 +1243,7 @@ impl FileRef {
                 }
                 read_slice(bytes, at, buf)?
             }
-            FilePayload::MountNs(_) => unreachable!(),
+            _ => unreachable!(),
         };
         if !is_tun {
             self.pos.set(at + read as u64);
@@ -867,14 +1258,41 @@ impl FileRef {
     }
 
     pub async fn write_as(&self, cred: &Cred, buf: &[u8]) -> Result<usize> {
-        if matches!(self.payload, FilePayload::MountNs(_)) {
-            return Err(if self.access().writes() {
-                Errno::EINVAL
-            } else {
-                Errno::EBADF
-            });
+        match &self.payload {
+            FilePayload::MountNs { .. } => {
+                return Err(if self.access().writes() {
+                    Errno::EINVAL
+                } else {
+                    Errno::EBADF
+                });
+            }
+            FilePayload::Pipe { pipe, .. } => {
+                if !self.access().writes() {
+                    return Err(Errno::EBADF);
+                }
+                let _call = self.clone();
+                return pipe.channel.write(buf, self.is_nonblock()).await;
+            }
+            FilePayload::Socket { .. } => {
+                if !self.access().writes() {
+                    return Err(Errno::EBADF);
+                }
+                return Err(Errno::ENOTCONN);
+            }
+            FilePayload::AnonInode { anon, .. } => {
+                if !self.access().writes() {
+                    return Err(Errno::EBADF);
+                }
+                let _call = self.clone();
+                return match &anon.ops {
+                    Some(ops) => ops.write(buf, self.is_nonblock()),
+                    None => Err(Errno::EINVAL),
+                };
+            }
+            FilePayload::VirtualBytes { .. } => return Err(Errno::EBADF),
+            FilePayload::Driver => {}
         }
-        if !self.access().writes() || matches!(self.payload, FilePayload::VirtualBytes { .. }) {
+        if !self.access().writes() {
             return Err(Errno::EBADF);
         }
         let is_tun = self.is_tun_device();
@@ -934,7 +1352,10 @@ impl FileRef {
                 }
                 read_slice(bytes, offset, buf)
             }
-            FilePayload::MountNs(_) => Err(Errno::EINVAL),
+            FilePayload::Pipe { .. }
+            | FilePayload::Socket { .. }
+            | FilePayload::MountNs { .. }
+            | FilePayload::AnonInode { .. } => Err(Errno::ESPIPE),
         }
     }
 
@@ -964,14 +1385,21 @@ impl FileRef {
         buf: &[u8],
         at: WriteAt,
     ) -> Result<usize> {
-        if matches!(self.payload, FilePayload::MountNs(_)) {
-            return Err(if self.access().writes() {
-                Errno::EINVAL
-            } else {
-                Errno::EBADF
-            });
+        match &self.payload {
+            FilePayload::Pipe { .. }
+            | FilePayload::Socket { .. }
+            | FilePayload::MountNs { .. }
+            | FilePayload::AnonInode { .. } => {
+                return Err(if self.access().writes() {
+                    Errno::ESPIPE
+                } else {
+                    Errno::EBADF
+                });
+            }
+            FilePayload::VirtualBytes { .. } => return Err(Errno::EBADF),
+            FilePayload::Driver => {}
         }
-        if !self.access().writes() || matches!(self.payload, FilePayload::VirtualBytes { .. }) {
+        if !self.access().writes() {
             return Err(Errno::EBADF);
         }
         let is_char_dev = self.file.file_type == Some(FileType::CharDevice);
@@ -1039,7 +1467,10 @@ impl FileRef {
                 }
                 Ok(())
             }
-            FilePayload::MountNs(_) => Err(Errno::EINVAL),
+            FilePayload::MountNs { .. }
+            | FilePayload::Pipe { .. }
+            | FilePayload::Socket { .. }
+            | FilePayload::AnonInode { .. } => Err(Errno::EINVAL),
         }
     }
 
@@ -1064,7 +1495,10 @@ impl FileRef {
                 }
                 Ok(())
             }
-            FilePayload::MountNs(_) => Err(Errno::EINVAL),
+            FilePayload::MountNs { .. }
+            | FilePayload::Pipe { .. }
+            | FilePayload::Socket { .. }
+            | FilePayload::AnonInode { .. } => Err(Errno::EINVAL),
         }
     }
 

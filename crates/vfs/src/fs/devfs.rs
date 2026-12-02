@@ -151,7 +151,7 @@ impl<D: DeviceBackend> DevTmpFs<D> {
                 .expect("seed dev node");
         }
 
-        for (name, mode) in [("pts", 0o755), ("shm", 0o1777)] {
+        for (name, mode) in [("pts", 0o755), ("shm", 0o1777), ("mqueue", 0o1777)] {
             let entry = now_or_never(inner.mkdir(&root_cred, &root, name, mode))
                 .expect("sync memfs mkdir")
                 .expect("seed dev dir");

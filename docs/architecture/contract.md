@@ -124,7 +124,9 @@ Core local-first OS gates (`L0`–`L6d`) are complete. Phase 9 (`os-native`, `St
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `os-cowfs` (`/` & `@home`) | `cowfs` | Single-writer (`ForkOnBusy` / fenced) | `TreeCommit` (`fsync`) | Hard + Sym | Full | Local (`flock` + `fcntl`) | Yes |
 | `ImageFs` (`/usr`) | `image` | Read-only immutable | Immutable | Sym | Read-only | No (`EROFS` write) | N/A |
-| `MemFs` (`/tmp`, `/run`, `/dev`) | `tmpfs`/`devtmpfs` | Local volatile | Volatile | Hard + Sym | Full | Local | Yes |
+| `MemFs` (`/tmp`, `/run`, `/dev`) | `tmpfs`/`ramfs`/`devtmpfs` | Local volatile | Volatile | Hard + Sym | Full | Local | Yes |
+| `ProcFs` / `Kernfs` / `CgroupFs` / `MqueueFs` | `proc`/`sysfs`/`cgroup2`/`mqueue`/`securityfs`/`debugfs` | Local volatile | Volatile | Virtual / `EPERM` | Read-only | `EINVAL` | N/A |
+| `PseudoFs` (`kern_mount`) | `pipefs`/`sockfs`/`nsfs`/`anon_inodefs` | Kernel-internal | Volatile | `EPERM` | `EOPNOTSUPP` | `EINVAL` | Reclaimed on last close |
 | `HostFs` (OPFS) | `hostfs` | Multi-tab profile lock | `SyncAccessHandle` + IDB strict | Hard + Sym | Full | Profile-wide Web Locks | Yes (orphan dir) |
 | `HostFs` (Dir Handle) | `hostfs` | Host shared | `WritableClose` + IDB strict | Refused (`EPERM`) | Virtual | Profile-wide Web Locks | `ESTALE` |
 | `HelperFs` (`os-local-helper`) | `helperfs` | Host Linux (`openat2`) | Real `fsync`/`fdatasync` | Hard + Sym | Virtual + host | Real `flock` + `F_OFD_SETLK` | Yes (`OwnedFd`) |

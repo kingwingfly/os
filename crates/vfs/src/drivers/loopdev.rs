@@ -197,6 +197,15 @@ impl LoopRegistry {
         }
     }
 
+    /// Snapshot all currently bound loop devices (`loop0`, ...) for `/sys/block`.
+    pub fn list_bound(&self) -> Vec<(usize, LoopStatus64)> {
+        self.slots
+            .borrow()
+            .iter()
+            .filter_map(|slot| slot.status().map(|st| (slot.index, st)))
+            .collect()
+    }
+
     /// Return the lowest unbound slot index `0..LOOP_COUNT` (`LOOP_CTL_GET_FREE`, root only),
     /// dynamically creating `/dev/loopN` in `devtmpfs` on demand.
     pub fn get_free(&self, cred: &Cred) -> Result<u32> {

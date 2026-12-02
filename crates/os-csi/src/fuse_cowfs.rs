@@ -195,6 +195,7 @@ fn dtype_from_filetype(ft: FileType) -> u32 {
         FileType::Symlink => libc::DT_LNK as u32,
         FileType::CharDevice => libc::DT_CHR as u32,
         FileType::Socket => libc::DT_SOCK as u32,
+        FileType::Fifo => libc::DT_FIFO as u32,
     }
 }
 

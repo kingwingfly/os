@@ -103,6 +103,8 @@ pub(crate) const WASI_ERANGE: i32 = 68;
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) const WASI_EROFS: i32 = 69;
 #[cfg(any(target_arch = "wasm32", test))]
+pub(crate) const WASI_ESPIPE: i32 = 70;
+#[cfg(any(target_arch = "wasm32", test))]
 pub(crate) const WASI_ESRCH: i32 = 71;
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) const WASI_ESTALE: i32 = 72;
@@ -166,6 +168,7 @@ pub(crate) fn wasi_errno_to_abi(code: i32) -> Option<abi::Errno> {
         WASI_EPROTOTYPE => EPROTOTYPE,
         WASI_ERANGE => ERANGE,
         WASI_EROFS => EROFS,
+        WASI_ESPIPE => ESPIPE,
         WASI_ESRCH => ESRCH,
         WASI_ESTALE => ESTALE,
         WASI_ETIMEDOUT => ETIMEDOUT,
@@ -205,6 +208,7 @@ pub(crate) fn abi_errno_to_wasi(errno: abi::Errno) -> i32 {
         EFBIG => WASI_EFBIG,
         ENOSPC => WASI_ENOSPC,
         EROFS => WASI_EROFS,
+        ESPIPE => WASI_ESPIPE,
         EMLINK => WASI_EMLINK,
         EPIPE => WASI_EPIPE,
         ERANGE => WASI_ERANGE,

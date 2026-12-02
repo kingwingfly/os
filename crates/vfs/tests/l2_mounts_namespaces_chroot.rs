@@ -218,7 +218,18 @@ fn fs_types_mount_flags_propagation_and_tmpfs_options() {
         ("sharefs", FsType::ShareFs, fs_magic::FUSE_SUPER_MAGIC, true),
         ("image", FsType::Image, fs_magic::SQUASHFS_MAGIC, true),
         ("tmpfs", FsType::TmpFs, fs_magic::TMPFS_MAGIC, false),
+        ("ramfs", FsType::RamFs, fs_magic::RAMFS_MAGIC, false),
         ("proc", FsType::Proc, fs_magic::PROC_SUPER_MAGIC, false),
+        ("sysfs", FsType::SysFs, fs_magic::SYSFS_MAGIC, false),
+        ("cgroup2", FsType::Cgroup2, fs_magic::CGROUP2_SUPER_MAGIC, false),
+        ("mqueue", FsType::Mqueue, fs_magic::MQUEUE_MAGIC, false),
+        (
+            "securityfs",
+            FsType::SecurityFs,
+            fs_magic::SECURITYFS_MAGIC,
+            false,
+        ),
+        ("debugfs", FsType::DebugFs, fs_magic::DEBUGFS_MAGIC, false),
         (
             "devtmpfs",
             FsType::DevTmpFs,
@@ -239,16 +250,31 @@ fn fs_types_mount_flags_propagation_and_tmpfs_options() {
         assert_eq!(parsed.is_user_mountable(), user_ok);
     }
 
-    for bad in ["sysfs", "", "ext4", "overlay", "TMPFS"] {
+    for bad in [
+        "",
+        "ext4",
+        "overlay",
+        "TMPFS",
+        "pipefs",
+        "sockfs",
+        "nsfs",
+        "anon_inodefs",
+    ] {
         assert_eq!(FsType::parse(bad), Err(Errno::ENODEV), "for {bad}");
     }
 
     let env = boot_env();
     run(env.vfs.mkdirat(1, StartAnchor::Root, "/mnt/t", 0o755)).unwrap();
 
-    // Unknown fstypes including "sysfs" -> ENODEV; missing fstype -> EINVAL.
+    // Unknown and kernel-internal fstypes -> ENODEV; missing fstype -> EINVAL.
     assert_eq!(
-        run(env.vfs.mount(1, "sysfs", "/mnt/t", Some("sysfs"), 0, None)),
+        run(env.vfs.mount(1, "ext4", "/mnt/t", Some("ext4"), 0, None)),
+        Err(Errno::ENODEV)
+    );
+    assert_eq!(
+        run(env
+            .vfs
+            .mount(1, "sockfs", "/mnt/t", Some("sockfs"), 0, None)),
         Err(Errno::ENODEV)
     );
     assert_eq!(

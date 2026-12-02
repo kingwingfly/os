@@ -1928,6 +1928,7 @@ impl Kernel {
             // Ensure required `/sysroot` mountpoint directories exist (FAIL on non-dir like file/symlink!).
             let move_candidates = [
                 "/proc",
+                "/sys",
                 "/dev",
                 "/run",
                 "/mnt/local",
@@ -1949,6 +1950,7 @@ impl Kernel {
                     ("/sysroot/usr", 0o755u16),
                     ("/sysroot/tmp", 0o1777u16),
                     ("/sysroot/proc", 0o555u16),
+                    ("/sysroot/sys", 0o555u16),
                     ("/sysroot/dev", 0o755u16),
                     ("/sysroot/run", 0o755u16),
                 ] {

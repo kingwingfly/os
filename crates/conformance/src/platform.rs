@@ -47,6 +47,7 @@ pub fn error(e: io::Error) -> String {
         (libc::EFBIG, "EFBIG"),
         (libc::ENOSPC, "ENOSPC"),
         (libc::EROFS, "EROFS"),
+        (libc::ESPIPE, "ESPIPE"),
         (libc::EMLINK, "EMLINK"),
         (libc::EPIPE, "EPIPE"),
         (libc::ERANGE, "ERANGE"),

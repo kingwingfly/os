@@ -27,6 +27,8 @@ use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
+use vfs::cgroupfs::{CgroupBridge, CgroupDirInfo, CgroupFs};
+use vfs::debugfs::new_debugfs;
 use vfs::devfs::{DefaultDeviceBackend, DevPtsFs, DevTmpFs, DeviceBackend};
 use vfs::guidev::{GuiDeviceBackend, GuiDeviceRegistry};
 use vfs::imagefs::{
@@ -34,7 +36,10 @@ use vfs::imagefs::{
 };
 use vfs::loopdev::{LoopDeviceBackend, LoopRegistry, parse_loop_device_path, parse_loop_rdev};
 use vfs::memfs::MemFs;
+use vfs::mqueue::MqueueFs;
 use vfs::procfs::{ProcDynamicEntry, ProcFs, ProcProvider};
+use vfs::securityfs::new_securityfs;
+use vfs::sysfs::{RegistrySysFsProvider, new_sysfs};
 use vfs::tundev::{TunDeviceBackend, TunPolicy, TunRegistry};
 use vfs::vblk::{
     CowfsMountOptions, VblkDeviceBackend, VblkRegistry, is_cowfs_or_blk_ioctl,
@@ -136,6 +141,7 @@ pub(crate) fn wasi_errno_num(errno: Errno) -> i32 {
         Errno::EPROTOTYPE => 67,
         Errno::ERANGE => 68,
         Errno::EROFS => 69,
+        Errno::ESPIPE => 70,
         Errno::ESRCH => 71,
         Errno::ESTALE => 72,
         Errno::ETIMEDOUT => 73,
@@ -531,11 +537,20 @@ fn proc_is_remote_ino(ino: u64) -> bool {
 }
 
 fn proc_is_local_only_root_child(name: &str) -> bool {
-    name == "mounts"
-        || name == "self"
-        || name == "uptime"
-        || name == "cmdline"
-        || name.parse::<u32>().is_ok_and(|pid| pid.to_string() == name)
+    matches!(
+        name,
+        "mounts"
+            | "self"
+            | "uptime"
+            | "cmdline"
+            | "filesystems"
+            | "version"
+            | "meminfo"
+            | "cpuinfo"
+            | "stat"
+            | "loadavg"
+            | "sys"
+    ) || name.parse::<u32>().is_ok_and(|pid| pid.to_string() == name)
 }
 
 fn proc_is_remote_job_id(name: &str) -> bool {
@@ -551,6 +566,7 @@ fn proc_file_type_from_mode(mode: u32) -> FileType {
         abi::S_IFLNK => FileType::Symlink,
         abi::S_IFCHR => FileType::CharDevice,
         abi::S_IFSOCK => FileType::Socket,
+        abi::S_IFIFO => FileType::Fifo,
         _ => FileType::File,
     }
 }
@@ -2501,6 +2517,81 @@ fn register_cowfs_mounter(
     });
 }
 
+struct BrowserCgroupBridge {
+    state: Rc<RefCell<crate::State>>,
+}
+
+impl BrowserCgroupBridge {
+    fn new(state: Rc<RefCell<crate::State>>) -> Self {
+        Self { state }
+    }
+}
+
+impl CgroupBridge for BrowserCgroupBridge {
+    fn stat_cgroup(&self, path: &str) -> vfs::Result<CgroupDirInfo> {
+        let st = self.state.borrow();
+        let snap = st.table.cgroup_snapshot(path).map_err(|e| e.errno)?;
+        Ok(CgroupDirInfo {
+            path: snap.path,
+            owner_uid: snap.owner_uid,
+            controllers: snap.controllers,
+            pids_current: snap.pids_current,
+            pids_max: snap.pids_max,
+            memory_current: snap.memory_current,
+            memory_max: snap.memory_max,
+            io_max: snap.io_max,
+            cpu_max: snap.cpu_max,
+            cpu_weight: snap.cpu_weight,
+            frozen: snap.frozen,
+            devices_allow: snap.devices_allow,
+            devices_deny: snap.devices_deny,
+            direct_pids: snap.direct_pids,
+            subtree_populated: snap.subtree_populated,
+        })
+    }
+
+    fn list_children(&self, path: &str) -> vfs::Result<Vec<String>> {
+        self.state
+            .borrow()
+            .table
+            .cgroup_children(path)
+            .map_err(|e| e.errno)
+    }
+
+    fn create_cgroup(&self, cred: &Cred, path: &str) -> vfs::Result<()> {
+        self.state
+            .borrow_mut()
+            .table
+            .cgroup_create(&cred.identity, None, path, None, None)
+            .map_err(|e| e.errno)
+    }
+
+    fn remove_cgroup(&self, cred: &Cred, path: &str) -> vfs::Result<()> {
+        self.state
+            .borrow_mut()
+            .table
+            .cgroup_remove(&cred.identity, path)
+            .map_err(|e| e.errno)
+    }
+
+    fn set_control(&self, cred: &Cred, path: &str, key: &str, value: &str) -> vfs::Result<()> {
+        self.state
+            .borrow_mut()
+            .table
+            .cgroup_set_with_revocations(&cred.identity, path, key, value, crate::now_secs())
+            .map(|_| ())
+            .map_err(|e| e.errno)
+    }
+
+    fn attach_pid(&self, cred: &Cred, pid: u32, path: &str) -> vfs::Result<()> {
+        self.state
+            .borrow_mut()
+            .table
+            .cgroup_attach(&cred.identity, pid, path)
+            .map_err(|e| e.errno)
+    }
+}
+
 async fn construct_vfs(
     instance_id: &str,
     cloud_mount: Rc<CloudMountDriver>,
@@ -2721,13 +2812,169 @@ async fn construct_vfs(
                     Rc::clone(&cloud_mount.active_pid),
                 ),
             ),
-            tun_reg,
+            tun_reg.clone(),
         ),
     ));
     dev_fs.register_gui_devices()?;
     dev_fs.register_loop_devices()?;
     loop_reg.attach_devfs(Rc::clone(&dev_fs) as Rc<dyn vfs::loopdev::LoopNodeManager>);
     dev_fs.register_tun_device()?;
+
+    // 2b. `/sys` (`SysFs` backed by live `vblk`/`loop`/`tun` registries) and `/sys/fs/cgroup`
+    // (`CgroupFs` backed by live `LocalProcessTable` cgroup v2 hierarchy).
+    {
+        let sys_provider = RegistrySysFsProvider::new()
+            .with_vblk(Rc::clone(&vblk))
+            .with_loop((*loop_reg).clone())
+            .with_tun(Rc::clone(&tun_reg));
+        let cg_bridge: Rc<dyn CgroupBridge> = Rc::new(BrowserCgroupBridge::new(Rc::clone(&state)));
+
+        let sys_provider_mounter = sys_provider.clone();
+        factory.register_system_mounter(vfs::FsType::SysFs, move |_cred, _src, _flags, _data| {
+            let fs = Rc::new(new_sysfs(
+                FsId("sysfs".to_string()),
+                Timespec::from(js_now_timespec()),
+                sys_provider_mounter.clone(),
+            ));
+            let root = fs.root();
+            Ok(vfs::MountedFs {
+                backing: Rc::new(MountBacking::new(fs, vfs::FsType::SysFs)),
+                root,
+                root_in_fs: "/".to_string(),
+            })
+        });
+        let cg_bridge_mounter = Rc::clone(&cg_bridge);
+        factory.register_system_mounter(
+            vfs::FsType::Cgroup2,
+            move |_cred, _src, _flags, _data| {
+                let fs = Rc::new(CgroupFs::new(
+                    FsId("cgroup2".to_string()),
+                    Timespec::from(js_now_timespec()),
+                    Rc::clone(&cg_bridge_mounter),
+                ));
+                let root = fs.root();
+                Ok(vfs::MountedFs {
+                    backing: Rc::new(MountBacking::new(fs, vfs::FsType::Cgroup2)),
+                    root,
+                    root_in_fs: "/".to_string(),
+                })
+            },
+        );
+        let km_mounter = vfs.kern_mounts().clone();
+        factory.register_system_mounter(vfs::FsType::DebugFs, move |_cred, _src, _flags, _data| {
+            let fs = Rc::new(new_debugfs(
+                FsId("debugfs".to_string()),
+                Timespec::from(js_now_timespec()),
+                Some(km_mounter.clone()),
+            ));
+            let root = fs.root();
+            Ok(vfs::MountedFs {
+                backing: Rc::new(MountBacking::new(fs, vfs::FsType::DebugFs)),
+                root,
+                root_in_fs: "/".to_string(),
+            })
+        });
+
+        let sys_fs = Rc::new(new_sysfs(FsId("sysfs".to_string()), mounted_at, sys_provider));
+        let sys_backing = Rc::new(MountBacking::new(
+            sys_fs as Rc<dyn Filesystem>,
+            vfs::FsType::SysFs,
+        ));
+        vfs.mount_on_namespace(
+            &sys_ns,
+            &root_cred,
+            sys_backing,
+            None,
+            "sysfs",
+            "/sys",
+            MountFlags {
+                nosuid: true,
+                nodev: true,
+                noexec: true,
+                ..MountFlags::default()
+            },
+            mount_flags::MS_NOSUID | mount_flags::MS_NODEV | mount_flags::MS_NOEXEC,
+            None,
+        )
+        .await?;
+
+        let cg_fs = Rc::new(CgroupFs::new(
+            FsId("cgroup2".to_string()),
+            mounted_at,
+            cg_bridge,
+        ));
+        let cg_backing = Rc::new(MountBacking::new(
+            cg_fs as Rc<dyn Filesystem>,
+            vfs::FsType::Cgroup2,
+        ));
+        vfs.mount_on_namespace(
+            &sys_ns,
+            &root_cred,
+            cg_backing,
+            None,
+            "cgroup2",
+            "/sys/fs/cgroup",
+            MountFlags {
+                nosuid: true,
+                nodev: true,
+                noexec: true,
+                ..MountFlags::default()
+            },
+            mount_flags::MS_NOSUID | mount_flags::MS_NODEV | mount_flags::MS_NOEXEC,
+            None,
+        )
+        .await?;
+
+        let sec_fs = Rc::new(new_securityfs(FsId("securityfs".to_string()), mounted_at));
+        let sec_backing = Rc::new(MountBacking::new(
+            sec_fs as Rc<dyn Filesystem>,
+            vfs::FsType::SecurityFs,
+        ));
+        vfs.mount_on_namespace(
+            &sys_ns,
+            &root_cred,
+            sec_backing,
+            None,
+            "securityfs",
+            "/sys/kernel/security",
+            MountFlags {
+                nosuid: true,
+                nodev: true,
+                noexec: true,
+                ..MountFlags::default()
+            },
+            mount_flags::MS_NOSUID | mount_flags::MS_NODEV | mount_flags::MS_NOEXEC,
+            None,
+        )
+        .await?;
+
+        let dbg_fs = Rc::new(new_debugfs(
+            FsId("debugfs".to_string()),
+            mounted_at,
+            Some(vfs.kern_mounts().clone()),
+        ));
+        let dbg_backing = Rc::new(MountBacking::new(
+            dbg_fs as Rc<dyn Filesystem>,
+            vfs::FsType::DebugFs,
+        ));
+        vfs.mount_on_namespace(
+            &sys_ns,
+            &root_cred,
+            dbg_backing,
+            None,
+            "debugfs",
+            "/sys/kernel/debug",
+            MountFlags {
+                nosuid: true,
+                nodev: true,
+                noexec: true,
+                ..MountFlags::default()
+            },
+            mount_flags::MS_NOSUID | mount_flags::MS_NODEV | mount_flags::MS_NOEXEC,
+            None,
+        )
+        .await?;
+    }
     register_cowfs_mounter(
         &factory,
         Rc::clone(&vblk),
@@ -2809,6 +3056,67 @@ async fn construct_vfs(
         None,
     )
     .await?;
+
+    // `/dev/shm` (`tmpfs` `01777`) & `/dev/mqueue` (`mqueue` `01777`).
+    {
+        let shm_fs = Rc::new(MemFs::new(
+            FsId("tmpfs:shm".to_string()),
+            90,
+            0,
+            0,
+            0o1777,
+            Box::new(js_now_timespec),
+        ));
+        let shm_root = shm_fs.root();
+        let _ = shm_fs
+            .setattr(
+                &root_cred,
+                &shm_root,
+                &SetAttr {
+                    mode: Some(0o1777),
+                    ..SetAttr::default()
+                },
+            )
+            .await;
+        vfs.mount_on_namespace(
+            &sys_ns,
+            &root_cred,
+            Rc::new(MountBacking::new(shm_fs, vfs::FsType::TmpFs)),
+            None,
+            "tmpfs",
+            "/dev/shm",
+            MountFlags {
+                nosuid: true,
+                nodev: true,
+                ..MountFlags::default()
+            },
+            mount_flags::MS_NOSUID | mount_flags::MS_NODEV,
+            None,
+        )
+        .await?;
+
+        let mq_fs = Rc::new(MqueueFs::new(FsId("mqueue".to_string()), mounted_at));
+        vfs.mount_on_namespace(
+            &sys_ns,
+            &root_cred,
+            Rc::new(MountBacking::new(
+                mq_fs as Rc<dyn Filesystem>,
+                vfs::FsType::Mqueue,
+            )),
+            None,
+            "mqueue",
+            "/dev/mqueue",
+            MountFlags {
+                nosuid: true,
+                nodev: true,
+                noexec: true,
+                ..MountFlags::default()
+            },
+            mount_flags::MS_NOSUID | mount_flags::MS_NODEV | mount_flags::MS_NOEXEC,
+            None,
+        )
+        .await?;
+    }
 
     // 4. Instance-local `/run`, `/tmp` (`01777` sticky tmpfs, Contract §2.1), `/mnt/local`,
     // `/mnt/shared`, `/opt/private` (`MemFs` tmpfs carriers).
@@ -7440,6 +7748,7 @@ impl Kernel {
                         FileType::Symlink => "symlink",
                         FileType::CharDevice => "char",
                         FileType::Socket => "socket",
+                        FileType::Fifo => "fifo",
                         FileType::File => "file",
                     },
                 })

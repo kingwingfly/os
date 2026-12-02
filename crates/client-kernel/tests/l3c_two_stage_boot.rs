@@ -704,6 +704,7 @@ fn synthetic_release() -> (ReleaseImages, MemoryBlobStore) {
         ("/proc", 0, 0, 0o755),
         ("/root", 0, 0, 0o700),
         ("/run", 0, 0, 0o755),
+        ("/sys", 0, 0, 0o555),
         ("/tmp", 0, 0, 0o1777),
         ("/usr", 0, 0, 0o755),
         ("/var", 0, 0, 0o755),
@@ -1082,6 +1083,38 @@ fn b03_switch_root_preserves_pid1_reclaims_stage1_tmpfs_and_detaches_stage1_usr(
     assert!(
         !mountinfo.contains("initramfs-usr"),
         "Stage 1 /usr leaked: {mountinfo}"
+    );
+    // 4b. Unified Linux pseudo-filesystems (`/sys`, `/sys/fs/cgroup`, `/sys/kernel/security`,
+    //     `/sys/kernel/debug`, `/dev/mqueue`, `/proc/filesystems`) survived `switch_root` intact!
+    assert!(mountinfo.contains(" /sys "), "missing /sys: {mountinfo}");
+    assert!(
+        mountinfo.contains(" /sys/fs/cgroup "),
+        "missing /sys/fs/cgroup: {mountinfo}"
+    );
+    assert!(
+        mountinfo.contains(" /sys/kernel/security "),
+        "missing /sys/kernel/security: {mountinfo}"
+    );
+    assert!(
+        mountinfo.contains(" /sys/kernel/debug "),
+        "missing /sys/kernel/debug: {mountinfo}"
+    );
+    assert!(
+        mountinfo.contains(" /dev/mqueue "),
+        "missing /dev/mqueue: {mountinfo}"
+    );
+    let filesystems = String::from_utf8(
+        vfs::now_or_never(boot.read_file("/proc/filesystems"))
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        filesystems.contains("nodev\tsysfs\n")
+            && filesystems.contains("nodev\tcgroup2\n")
+            && filesystems.contains("nodev\tpipefs\n")
+            && filesystems.contains("nodev\tsockfs\n"),
+        "unexpected /proc/filesystems: {filesystems}"
     );
     assert!(mountinfo.contains(" / ") && mountinfo.contains(" - cowfs "));
     assert!(mountinfo.contains(" /usr ") && mountinfo.contains(" - image usr"));

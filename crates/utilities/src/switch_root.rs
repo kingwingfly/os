@@ -645,24 +645,32 @@ pub(crate) fn switch_root_with(
     // executable permissions and binary/shebang validity.
     preflight_validate_init(backend, newroot, init_path)?;
 
-    // Determine which Stage 1 system mounts (`/proc`, `/dev`, `/run`) are mounted and verify their
-    // destination directories under `<newroot>` are real directories (without following symlinks)
-    // BEFORE moving anything!
+    // Determine which Stage 1 system mounts (`/proc`, `/sys`, `/dev`, `/run`) are mounted and
+    // verify their destination directories under `<newroot>` are real directories (without
+    // following symlinks) BEFORE moving anything!
     let mut to_move: Vec<(&str, String)> = Vec::new();
-    for mount_dir in ["/proc", "/dev", "/run"] {
+    let mut detach_optional: Vec<&str> = Vec::new();
+    for mount_dir in ["/proc", "/sys", "/dev", "/run"] {
         if let Ok(src_info) = backend.stat(mount_dir, false)
             && src_info.is_dir()
             && src_info.dev != root_info.dev
         {
             let dst = join_newroot(newroot, mount_dir);
-            let dst_info = backend.stat(&dst, false)?;
-            if !dst_info.is_dir() {
-                return Err(errno_io(
-                    Errno::ENOTDIR,
-                    "move target under newroot is not a directory",
-                ));
+            match backend.stat(&dst, false) {
+                Ok(dst_info) => {
+                    if !dst_info.is_dir() {
+                        return Err(errno_io(
+                            Errno::ENOTDIR,
+                            "move target under newroot is not a directory",
+                        ));
+                    }
+                    to_move.push((mount_dir, dst));
+                }
+                Err(err) if mount_dir == "/sys" && err.kind() == io::ErrorKind::NotFound => {
+                    detach_optional.push(mount_dir);
+                }
+                Err(err) => return Err(err),
             }
-            to_move.push((mount_dir, dst));
         }
     }
 
@@ -677,13 +685,17 @@ pub(crate) fn switch_root_with(
     };
     backend.stage_rescue(STAGE1_RESCUE_SRC, &rescue_stage_dst, 0o700)?;
 
-    // Step 2: Detach Stage 1 `/usr` (`MNT_DETACH`) if mounted (never move Stage 1 `/usr` or `/tmp`).
+    // Step 2: Detach Stage 1 `/usr` (`MNT_DETACH`) if mounted (never move Stage 1 `/usr` or `/tmp`),
+    // plus any optional `/sys` mount when `<newroot>/sys` is absent.
     if let Ok(usr_info) = backend.stat("/usr", false)
         && usr_info.dev != root_info.dev
         && let Err(err) = backend.umount2("/usr", umount_flags::MNT_DETACH)
     {
         let _ = backend.remove_file(&rescue_stage_dst);
         return Err(err);
+    }
+    for opt_dir in detach_optional {
+        let _ = backend.umount2(opt_dir, umount_flags::MNT_DETACH);
     }
 
     // Step 3: Open initial root (`/`) as a descriptor so Stage 1 tmpfs can be cleaned post-pivot.

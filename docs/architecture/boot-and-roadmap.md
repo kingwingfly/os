@@ -14,7 +14,7 @@ OS boots 100% locally and offline by default without requiring cloud credentials
 ### Stage 1 — Initramfs, `os-cowfs`, `/boot` BLS, & `/etc/crypttab`
 Implemented in `crates/client-kernel/src/{cloud_session,boot_stage,linux_boot}.rs` and `crates/abi/src/boot.rs`:
 
-1. Mounts Stage 1 `tmpfs` `/`, `/proc` (`ProcFs`), `/dev` (`DevTmpFs`), and `/run` (`tmpfs`).
+1. Mounts Stage 1 `tmpfs` `/`, `/proc` (`ProcFs`), `/sys` (`SysFs` + `/sys/fs/cgroup` `cgroup2`, `/sys/kernel/security` `securityfs`, `/sys/kernel/debug` `debugfs`), `/dev` (`DevTmpFs` + `/dev/pts`, `/dev/shm`, `/dev/mqueue`), and `/run` (`tmpfs`).
 2. Checks `os-cowfs` format version (`EPROTONOSUPPORT` → Stage 1 Recovery without wiping user data) and runs `cowfsck` (corruption → Stage 1 Recovery with snapshot rollback).
 3. On first boot, seeds `RootTemplate` into `@` and `@home` and CAS-claims the new `volume_uuid`. On busy primary volumes, `ForkOnBusy` opens an O(1) copy-on-write fork (pruned on clean shutdown if unmodified).
 4. Mounts `/sysroot` (`cowfs`), `/sysroot/home` (`@home`), `/sysroot/usr` (signed read-only composed `ImageFs`), and `/sysroot/tmp` (`tmpfs` `01777,nosuid,nodev`).
@@ -25,7 +25,7 @@ Implemented in `crates/client-kernel/src/{cloud_session,boot_stage,linux_boot}.r
 6. **Stage 1 `/etc/crypttab` auto-unlock**: unlocks non-`noauto` keyfile-backed `OSLUKS1` containers (PBKDF2-HMAC-SHA256 + ChaCha20-Poly1305 AEAD) strictly into volatile RAM `/dev/mapper/<name>` (`DevTmpFs`) and publishes `/run/crypttab/status.json`.
 
 ### `switch_root` & Stage 2 — PID 1 `/usr/bin/init`
-- `switch_root` (`crates/services/src/bin/early_init.rs` on standalone offline console; `cloud_session.rs` on desktop/shell) moves `/proc`, `/dev`, `/run`, etc. onto `/sysroot/...`, pivots `/`, reclaims Stage 1 `tmpfs`, and starts/preserves PID 1 `/usr/bin/init` (`crates/services/src/init.rs`).
+- `switch_root` (`crates/services/src/bin/early_init.rs` on standalone offline console; `cloud_session.rs` on desktop/shell) moves `/proc`, `/sys` (carrying `/sys/fs/cgroup`), `/dev` (carrying `/dev/pts`), and `/run` onto `/sysroot/...`, pivots `/`, reclaims Stage 1 `tmpfs`, and starts/preserves PID 1 `/usr/bin/init` (`crates/services/src/init.rs`).
 - Local non-`noauto`, non-`_netdev` `/etc/fstab` entries mount onto `system_namespace()` before login sessions clone mount namespaces; PID 1 runs an idempotent local pass at startup, mounts `_netdev` entries after `cloud.mount` activates, and propagates late system mounts into active session namespaces.
 - PID 1 starts the dependency graph (`local-fs.target` → `mountd` → `exportd` → `user-session@<uid>` → `multi-user.target`) and writes `/run/os/boot-healthy` (marking new Release v2 generations healthy).
 - Clean shutdown (`service poweroff` / `service reboot` / tab `pagehide` → `close_clean_root`) flushes and cleanly closes `os-cowfs` (pruning unmodified forks).

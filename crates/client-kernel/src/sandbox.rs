@@ -649,6 +649,7 @@ fn wasi_filetype(ft: FileType) -> u8 {
         FileType::Symlink => 7,
         FileType::CharDevice => 2,
         FileType::Socket => 6,
+        FileType::Fifo => 0,
     }
 }
 

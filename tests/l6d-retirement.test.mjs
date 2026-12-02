@@ -141,7 +141,7 @@ test('L6d optional CloudFs (/mnt/cloud) remains retained feature-frozen per #75'
   const graph = await readFile('crates/services/src/graph.rs', 'utf8');
   assert.match(graph, /cloud\.mount/);
   assert.match(graph, /\/mnt\/cloud/);
-  assert.equal(existsSync('crates/vfs/src/cloud.rs'), true);
+  assert.equal(existsSync('crates/vfs/src/fs/cloud.rs'), true);
 });
 
 test('L6d scripts/seed.mjs authenticates via /api/cloud-auth/login rather than retired /api/sys login', async () => {

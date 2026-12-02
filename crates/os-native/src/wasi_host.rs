@@ -4837,14 +4837,14 @@ fn register_os_module(linker: &mut Linker<ProcessHost>, module: &str) -> wasmtim
                     ..RawStatFs::default()
                 },
                 GuestFdKind::UnixSock { .. } | GuestFdKind::InetSock { .. } => RawStatFs {
-                    f_type: 0x534f_434b,
+                    f_type: abi::fs_magic::SOCKFS_MAGIC,
                     f_bsize: 4096,
                     f_frsize: 4096,
                     f_namelen: 255,
                     ..RawStatFs::default()
                 },
                 GuestFdKind::Pipe { .. } => RawStatFs {
-                    f_type: 0x5049_5045,
+                    f_type: abi::fs_magic::PIPEFS_MAGIC,
                     f_bsize: 4096,
                     f_frsize: 4096,
                     f_namelen: 255,

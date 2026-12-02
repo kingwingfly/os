@@ -44,13 +44,18 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
+use vfs::cgroupfs::{CgroupBridge, CgroupDirInfo, CgroupFs};
+use vfs::debugfs::new_debugfs;
 use vfs::devfs::{DefaultDeviceBackend, DevPtsFs, DevTmpFs};
 use vfs::gui_headless::HeadlessHostAdapter;
 use vfs::guidev::{GuiDevice, GuiDeviceRegistry};
 use vfs::imagefs::ImageFs;
 use vfs::loopdev::{LoopRegistry, is_loop_control_rdev, parse_loop_device_path, parse_loop_rdev};
 use vfs::memfs::MemFs;
+use vfs::mqueue::MqueueFs;
 use vfs::procfs::{EmptyProcProvider, ProcFs, ProcMetaSnapshot};
+use vfs::securityfs::new_securityfs;
+use vfs::sysfs::{RegistrySysFsProvider, new_sysfs};
 use vfs::tundev::{TunPolicy, TunRegistry};
 use vfs::unix_sock::{InFlightFd, SockId, SockType, SocketInodeKey, UnixSocketTable};
 use vfs::vblk::{
@@ -204,6 +209,70 @@ fn persist_boot_profile(state_dir: &Path, profile: &NativeBootProfile) -> Result
     }
     fs::rename(&tmp, &dst).map_err(|e| crate::errno::io_err_to_abi(&e))?;
     Ok(())
+}
+
+struct NativeCgroupBridge {
+    proc_table: Rc<RefCell<LocalProcessTable>>,
+}
+
+impl CgroupBridge for NativeCgroupBridge {
+    fn stat_cgroup(&self, path: &str) -> vfs::Result<CgroupDirInfo> {
+        let tbl = self.proc_table.borrow();
+        let snap = tbl.cgroup_snapshot(path).map_err(|e| e.errno)?;
+        Ok(CgroupDirInfo {
+            path: snap.path,
+            owner_uid: snap.owner_uid,
+            controllers: snap.controllers,
+            pids_current: snap.pids_current,
+            pids_max: snap.pids_max,
+            memory_current: snap.memory_current,
+            memory_max: snap.memory_max,
+            io_max: snap.io_max,
+            cpu_max: snap.cpu_max,
+            cpu_weight: snap.cpu_weight,
+            frozen: snap.frozen,
+            devices_allow: snap.devices_allow,
+            devices_deny: snap.devices_deny,
+            direct_pids: snap.direct_pids,
+            subtree_populated: snap.subtree_populated,
+        })
+    }
+
+    fn list_children(&self, path: &str) -> vfs::Result<Vec<String>> {
+        self.proc_table
+            .borrow()
+            .cgroup_children(path)
+            .map_err(|e| e.errno)
+    }
+
+    fn create_cgroup(&self, cred: &Cred, path: &str) -> vfs::Result<()> {
+        self.proc_table
+            .borrow_mut()
+            .cgroup_create(&cred.identity, None, path, None, None)
+            .map_err(|e| e.errno)
+    }
+
+    fn remove_cgroup(&self, cred: &Cred, path: &str) -> vfs::Result<()> {
+        self.proc_table
+            .borrow_mut()
+            .cgroup_remove(&cred.identity, path)
+            .map_err(|e| e.errno)
+    }
+
+    fn set_control(&self, cred: &Cred, path: &str, key: &str, value: &str) -> vfs::Result<()> {
+        self.proc_table
+            .borrow_mut()
+            .cgroup_set(&cred.identity, path, key, value, now_secs())
+            .map(|_| ())
+            .map_err(|e| e.errno)
+    }
+
+    fn attach_pid(&self, cred: &Cred, pid: u32, path: &str) -> vfs::Result<()> {
+        self.proc_table
+            .borrow_mut()
+            .cgroup_attach(&cred.identity, pid, path)
+            .map_err(|e| e.errno)
+    }
 }
 
 async fn populate_stage1_tmpfs(
@@ -584,6 +653,11 @@ impl KernelActor {
         populate_stage1_tmpfs(&stage1_fs, &release.initramfs, &release.blobs)
             .await
             .map_err(|e| format!("populate stage1 tmpfs: {e:?}"))?;
+        {
+            let mut rc = Cred::root();
+            rc.umask = 0;
+            let _ = stage1_fs.mkdir(&rc, &stage1_fs.root(), "sys", 0o555).await;
+        }
 
         let factory = Rc::new(DefaultFilesystemFactory::new(Rc::clone(&clock_pair)));
 
@@ -1090,7 +1164,7 @@ impl KernelActor {
             stage1_fs as Rc<dyn Filesystem>,
             FsType::TmpFs,
         ));
-        let vfs = Vfs::boot(&instance_id, root_backing, "initramfs", factory)
+        let vfs = Vfs::boot(&instance_id, root_backing, "initramfs", factory.clone())
             .await
             .map_err(|e| format!("Vfs::boot: {e:?}"))?;
 
@@ -1168,6 +1242,164 @@ impl KernelActor {
         .await
         .map_err(|e| format!("mount /proc: {e:?}"))?;
 
+        // 3b. `/sys` (`SysFs` backed by live `vblk`/`loop`/`tun`) and `/sys/fs/cgroup` (`CgroupFs`).
+        {
+            let sys_provider = RegistrySysFsProvider::new()
+                .with_vblk(Rc::clone(&vblk))
+                .with_loop(loop_reg.clone())
+                .with_tun(Rc::clone(&tun_reg));
+            let cg_bridge: Rc<dyn CgroupBridge> = Rc::new(NativeCgroupBridge {
+                proc_table: Rc::clone(&proc_table),
+            });
+            let sys_provider_mounter = sys_provider.clone();
+            factory.register_system_mounter(FsType::SysFs, move |_cred, _src, _flags, _data| {
+                let fs = Rc::new(new_sysfs(
+                    FsId("sysfs".to_string()),
+                    now_timespec(),
+                    sys_provider_mounter.clone(),
+                ));
+                let root = fs.root();
+                Ok(MountedFs {
+                    backing: Rc::new(MountBacking::new(fs, FsType::SysFs)),
+                    root,
+                    root_in_fs: "/".to_string(),
+                })
+            });
+            let cg_bridge_mounter = Rc::clone(&cg_bridge);
+            factory.register_system_mounter(FsType::Cgroup2, move |_cred, _src, _flags, _data| {
+                let fs = Rc::new(CgroupFs::new(
+                    FsId("cgroup2".to_string()),
+                    now_timespec(),
+                    Rc::clone(&cg_bridge_mounter),
+                ));
+                let root = fs.root();
+                Ok(MountedFs {
+                    backing: Rc::new(MountBacking::new(fs, FsType::Cgroup2)),
+                    root,
+                    root_in_fs: "/".to_string(),
+                })
+            });
+            let km_mounter = vfs.kern_mounts().clone();
+            factory.register_system_mounter(FsType::DebugFs, move |_cred, _src, _flags, _data| {
+                let fs = Rc::new(new_debugfs(
+                    FsId("debugfs".to_string()),
+                    now_timespec(),
+                    Some(km_mounter.clone()),
+                ));
+                let root = fs.root();
+                Ok(MountedFs {
+                    backing: Rc::new(MountBacking::new(fs, FsType::DebugFs)),
+                    root,
+                    root_in_fs: "/".to_string(),
+                })
+            });
+            let sys_fs = Rc::new(new_sysfs(
+                FsId("sysfs".to_string()),
+                boot_ts,
+                sys_provider,
+            ));
+            let sys_backing = Rc::new(MountBacking::new(
+                sys_fs as Rc<dyn Filesystem>,
+                FsType::SysFs,
+            ));
+            vfs.mount_on_namespace(
+                &sys_ns,
+                &root_cred,
+                sys_backing,
+                None,
+                "sysfs",
+                "/sys",
+                MountFlags {
+                    nosuid: true,
+                    nodev: true,
+                    noexec: true,
+                    ..MountFlags::default()
+                },
+                mount_flags::MS_NOSUID | mount_flags::MS_NODEV | mount_flags::MS_NOEXEC,
+                None,
+            )
+            .await
+            .map_err(|e| format!("mount /sys: {e:?}"))?;
+
+            let cg_fs = Rc::new(CgroupFs::new(
+                FsId("cgroup2".to_string()),
+                boot_ts,
+                cg_bridge,
+            ));
+            let cg_backing = Rc::new(MountBacking::new(
+                cg_fs as Rc<dyn Filesystem>,
+                FsType::Cgroup2,
+            ));
+            vfs.mount_on_namespace(
+                &sys_ns,
+                &root_cred,
+                cg_backing,
+                None,
+                "cgroup2",
+                "/sys/fs/cgroup",
+                MountFlags {
+                    nosuid: true,
+                    nodev: true,
+                    noexec: true,
+                    ..MountFlags::default()
+                },
+                mount_flags::MS_NOSUID | mount_flags::MS_NODEV | mount_flags::MS_NOEXEC,
+                None,
+            )
+            .await
+            .map_err(|e| format!("mount /sys/fs/cgroup: {e:?}"))?;
+
+            let sec_fs = Rc::new(new_securityfs(FsId("securityfs".to_string()), boot_ts));
+            vfs.mount_on_namespace(
+                &sys_ns,
+                &root_cred,
+                Rc::new(MountBacking::new(
+                    sec_fs as Rc<dyn Filesystem>,
+                    FsType::SecurityFs,
+                )),
+                None,
+                "securityfs",
+                "/sys/kernel/security",
+                MountFlags {
+                    nosuid: true,
+                    nodev: true,
+                    noexec: true,
+                    ..MountFlags::default()
+                },
+                mount_flags::MS_NOSUID | mount_flags::MS_NODEV | mount_flags::MS_NOEXEC,
+                None,
+            )
+            .await
+            .map_err(|e| format!("mount /sys/kernel/security: {e:?}"))?;
+
+            let dbg_fs = Rc::new(new_debugfs(
+                FsId("debugfs".to_string()),
+                boot_ts,
+                Some(vfs.kern_mounts().clone()),
+            ));
+            vfs.mount_on_namespace(
+                &sys_ns,
+                &root_cred,
+                Rc::new(MountBacking::new(
+                    dbg_fs as Rc<dyn Filesystem>,
+                    FsType::DebugFs,
+                )),
+                None,
+                "debugfs",
+                "/sys/kernel/debug",
+                MountFlags {
+                    nosuid: true,
+                    nodev: true,
+                    noexec: true,
+                    ..MountFlags::default()
+                },
+                mount_flags::MS_NOSUID | mount_flags::MS_NODEV | mount_flags::MS_NOEXEC,
+                None,
+            )
+            .await
+            .map_err(|e| format!("mount /sys/kernel/debug: {e:?}"))?;
+        }
+
         // 4. Local `/dev` and `/dev/pts`.
         let dev_backing = Rc::new(MountBacking::new(
             Rc::clone(&dev_fs) as Rc<dyn Filesystem>,
@@ -1221,6 +1453,29 @@ impl KernelActor {
         )
         .await
         .map_err(|e| format!("mount /dev/pts: {e:?}"))?;
+
+        let mq_fs = Rc::new(MqueueFs::new(FsId("mqueue".to_string()), boot_ts));
+        vfs.mount_on_namespace(
+            &sys_ns,
+            &root_cred,
+            Rc::new(MountBacking::new(
+                mq_fs as Rc<dyn Filesystem>,
+                FsType::Mqueue,
+            )),
+            None,
+            "mqueue",
+            "/dev/mqueue",
+            MountFlags {
+                nosuid: true,
+                nodev: true,
+                noexec: true,
+                ..MountFlags::default()
+            },
+            mount_flags::MS_NOSUID | mount_flags::MS_NODEV | mount_flags::MS_NOEXEC,
+            None,
+        )
+        .await
+        .map_err(|e| format!("mount /dev/mqueue: {e:?}"))?;
 
         // 5. `/run` (`tmpfs` carrying `/run/os/boot-profile.json`, `/run/os/root`, sockets).
         let run_backing = Rc::new(MountBacking::new(run_fs, FsType::TmpFs));
@@ -1963,6 +2218,7 @@ impl KernelActor {
                                     crate::errno::WASI_FILETYPE_CHARACTER_DEVICE
                                 }
                                 FileType::Socket => crate::errno::WASI_FILETYPE_SOCKET_STREAM,
+                                FileType::Fifo => crate::errno::WASI_FILETYPE_UNKNOWN,
                             },
                         })
                         .collect()

@@ -204,7 +204,7 @@ async fn resolve_initial_anchor(
         StartAnchor::Anchor(a) => Ok((a.pin.clone(), a.handle.clone(), None)),
         StartAnchor::DirFd(fd) => {
             let file = fds.get_fd(*fd)?;
-            if file.mount_ns().is_some() {
+            if file.is_pseudo() {
                 return Err(Errno::ENOTDIR);
             }
             let pin = file.mount_pin().ok_or(Errno::EBADF)?.clone();
@@ -609,7 +609,7 @@ pub async fn walk(
                                 .get(Fd::from(fd))
                                 .map_err(|_| Errno::ENOENT)?;
                             if !is_last || has_trailing_slash {
-                                if file.mount_ns().is_some() {
+                                if file.is_pseudo() {
                                     return Err(Errno::ENOTDIR);
                                 }
                                 let f_meta = file.metadata_as(cred).await?;
@@ -640,6 +640,21 @@ pub async fn walk(
                                         instance_id: ns_f.instance_id.clone(),
                                         ns: Rc::clone(&ns_f.ns),
                                     }),
+                                    last_step: None,
+                                });
+                            }
+                            if file.is_pseudo() {
+                                if must_be_dir {
+                                    return Err(Errno::ENOTDIR);
+                                }
+                                let f_meta = file.metadata_as(cred).await?;
+                                return Ok(WalkResult::Found {
+                                    pin: cur_pin,
+                                    entry: Entry {
+                                        handle: file.handle().clone(),
+                                        metadata: f_meta,
+                                    },
+                                    magic: Some(MagicResolved::OpenFile(file)),
                                     last_step: None,
                                 });
                             }

@@ -7,6 +7,10 @@ use crate::mount::{
     FsType, MountAttachment, MountBacking, MountEntry, MountFlags, MountId, MountPin, MountSlot,
     NamespaceId,
 };
+use crate::fs::anon_inodes::{AnonInodeFile, EpollFd, EventFd, PidFd, SignalFd, TimerFd};
+use crate::fs::pipefs::PipeChannel;
+use crate::fs::sockfs::SocketTransport;
+use crate::fs::KernMounts;
 use crate::namespace::MountNamespace;
 use crate::procfs::{ProcBridge, ProcCallerInfo, ProcMetaSnapshot, ProcTargetInfo};
 use crate::stat::stat as to_abi_stat;
@@ -180,6 +184,108 @@ impl FilesystemFactory for DefaultFilesystemFactory {
                         root_in_fs: "/".to_string(),
                     })
                 }
+                FsType::RamFs => {
+                    let seq = self.next_id.get();
+                    self.next_id.set(seq + 1);
+                    let fs = Rc::new(MemFs::new(
+                        crate::FsId(format!("ramfs:{seq}")),
+                        seq,
+                        cred.identity.id,
+                        cred.identity.group,
+                        0o755,
+                        self.make_clock(),
+                    ));
+                    let root = fs.root();
+                    let backing = Rc::new(MountBacking::new(fs, FsType::RamFs));
+                    Ok(MountedFs {
+                        backing,
+                        root,
+                        root_in_fs: "/".to_string(),
+                    })
+                }
+                FsType::SysFs => {
+                    let seq = self.next_id.get();
+                    self.next_id.set(seq + 1);
+                    let (sec, nsec) = (self.clock)();
+                    let fs = Rc::new(crate::fs::sysfs::new_sysfs(
+                        crate::FsId(format!("sysfs:{seq}")),
+                        crate::Timespec { sec, nsec },
+                        crate::fs::sysfs::DefaultSysFsProvider,
+                    ));
+                    let root = fs.root();
+                    let backing = Rc::new(MountBacking::new(fs, FsType::SysFs));
+                    Ok(MountedFs {
+                        backing,
+                        root,
+                        root_in_fs: "/".to_string(),
+                    })
+                }
+                FsType::Cgroup2 => {
+                    let seq = self.next_id.get();
+                    self.next_id.set(seq + 1);
+                    let (sec, nsec) = (self.clock)();
+                    let fs = Rc::new(crate::fs::cgroupfs::CgroupFs::new(
+                        crate::FsId(format!("cgroup2:{seq}")),
+                        crate::Timespec { sec, nsec },
+                        Rc::new(crate::fs::cgroupfs::InMemoryCgroupBridge::new()),
+                    ));
+                    let root = fs.root();
+                    let backing = Rc::new(MountBacking::new(fs, FsType::Cgroup2));
+                    Ok(MountedFs {
+                        backing,
+                        root,
+                        root_in_fs: "/".to_string(),
+                    })
+                }
+                FsType::Mqueue => {
+                    let seq = self.next_id.get();
+                    self.next_id.set(seq + 1);
+                    let (sec, nsec) = (self.clock)();
+                    let fs = Rc::new(crate::fs::mqueue::MqueueFs::new(
+                        crate::FsId(format!("mqueue:{seq}")),
+                        crate::Timespec { sec, nsec },
+                    ));
+                    let root = fs.root();
+                    let backing = Rc::new(MountBacking::new(fs, FsType::Mqueue));
+                    Ok(MountedFs {
+                        backing,
+                        root,
+                        root_in_fs: "/".to_string(),
+                    })
+                }
+                FsType::SecurityFs => {
+                    let seq = self.next_id.get();
+                    self.next_id.set(seq + 1);
+                    let (sec, nsec) = (self.clock)();
+                    let fs = Rc::new(crate::fs::securityfs::new_securityfs(
+                        crate::FsId(format!("securityfs:{seq}")),
+                        crate::Timespec { sec, nsec },
+                    ));
+                    let root = fs.root();
+                    let backing = Rc::new(MountBacking::new(fs, FsType::SecurityFs));
+                    Ok(MountedFs {
+                        backing,
+                        root,
+                        root_in_fs: "/".to_string(),
+                    })
+                }
+                FsType::DebugFs => {
+                    let seq = self.next_id.get();
+                    self.next_id.set(seq + 1);
+                    let (sec, nsec) = (self.clock)();
+                    let fs = Rc::new(crate::fs::debugfs::new_debugfs(
+                        crate::FsId(format!("debugfs:{seq}")),
+                        crate::Timespec { sec, nsec },
+                        None,
+                    ));
+                    let root = fs.root();
+                    let backing = Rc::new(MountBacking::new(fs, FsType::DebugFs));
+                    Ok(MountedFs {
+                        backing,
+                        root,
+                        root_in_fs: "/".to_string(),
+                    })
+                }
                 FsType::Cowfs => {
                     crate::vblk::CowfsMountOptions::parse(data)?;
                     if crate::vblk::is_non_block_tree_source(source) {
@@ -225,6 +331,7 @@ struct VfsInner {
     next_ns_id: Cell<u64>,
     active_pid: Cell<Option<u32>>,
     releases: ReleaseQueue,
+    kern_mounts: KernMounts,
     factory: Rc<dyn FilesystemFactory>,
     system_ns: Rc<RefCell<MountNamespace>>,
     namespaces: RefCell<HashMap<NamespaceId, Weak<RefCell<MountNamespace>>>>,
@@ -460,6 +567,7 @@ impl Vfs {
         let mut namespaces = HashMap::new();
         namespaces.insert(ns_id, Rc::downgrade(&system_ns));
 
+        let kern_mounts = KernMounts::new(Rc::new(|| (0, 0)));
         Ok(Self {
             inner: Rc::new(VfsInner {
                 instance_id: instance_id.into(),
@@ -467,6 +575,7 @@ impl Vfs {
                 next_ns_id: Cell::new(2),
                 active_pid: Cell::new(None),
                 releases,
+                kern_mounts,
                 factory,
                 system_ns,
                 namespaces: RefCell::new(namespaces),
@@ -489,6 +598,181 @@ impl Vfs {
 
     pub fn releases(&self) -> &ReleaseQueue {
         &self.inner.releases
+    }
+
+    /// Kernel-internal (`kern_mount`) pseudo-filesystems (`pipefs`, `sockfs`, `nsfs`, `anon_inodefs`).
+    pub fn kern_mounts(&self) -> &KernMounts {
+        &self.inner.kern_mounts
+    }
+
+    /// Allocate a POSIX pipe pair `(read_fd, write_fd)` in `pid`'s `FdTable` backed by internal
+    /// `pipefs` (`PIPEFS_MAGIC`, shared `(st_dev, st_ino)`, `S_IFIFO`), matching Linux `pipe2(2)`.
+    pub fn pipe(&self, pid: u32, cloexec: bool, nonblock: bool) -> Result<(Fd, Fd)> {
+        self.pipe_with_channel(pid, PipeChannel::new(), cloexec, nonblock)
+    }
+
+    /// Allocate a `pipefs`-backed pipe pair `(read_fd, write_fd)` attached to a custom
+    /// [`PipeChannel`] (e.g. carrying a browser `SockArena` fast-path slot).
+    pub fn pipe_with_channel(
+        &self,
+        pid: u32,
+        channel: Rc<PipeChannel>,
+        cloexec: bool,
+        nonblock: bool,
+    ) -> Result<(Fd, Fd)> {
+        let (cred, _, _, fds) = self.snapshot_proc(pid)?;
+        let (r_file, w_file) = FileRef::new_pipe_pair(
+            Rc::clone(&self.inner.kern_mounts.pipefs),
+            channel,
+            cred,
+            nonblock,
+            &self.inner.releases,
+        );
+        let mut tbl = fds.borrow_mut();
+        let rfd = tbl.insert(r_file, cloexec)?;
+        match tbl.insert(w_file, cloexec) {
+            Ok(wfd) => Ok((rfd, wfd)),
+            Err(e) => {
+                let _ = tbl.take(rfd);
+                Err(e)
+            }
+        }
+    }
+
+    /// Allocate a socket descriptor in `pid`'s `FdTable` backed by internal `sockfs`
+    /// (`SOCKFS_MAGIC`, `S_IFSOCK`, `socket:[<ino>]`), matching Linux `sock_alloc_file`.
+    pub fn alloc_socket_fd(
+        &self,
+        pid: u32,
+        transport: SocketTransport,
+        cloexec: bool,
+        nonblock: bool,
+    ) -> Result<Fd> {
+        let (cred, _, _, fds) = self.snapshot_proc(pid)?;
+        let file = FileRef::new_socket(
+            Rc::clone(&self.inner.kern_mounts.sockfs),
+            transport,
+            cred,
+            nonblock,
+            &self.inner.releases,
+        );
+        fds.borrow_mut().insert(file, cloexec)
+    }
+
+    /// Allocate an anonymous kernel inode descriptor in `pid`'s `FdTable` backed by internal
+    /// `anon_inodefs` (`ANON_INODE_FS_MAGIC`, `anon_inode:<label>`).
+    pub fn alloc_anon_inode_fd(
+        &self,
+        pid: u32,
+        anon: AnonInodeFile,
+        access: Access,
+        cloexec: bool,
+        nonblock: bool,
+    ) -> Result<Fd> {
+        let (cred, _, _, fds) = self.snapshot_proc(pid)?;
+        let file = FileRef::new_anon_inode(
+            Rc::clone(&self.inner.kern_mounts.anon_inodefs),
+            anon,
+            access,
+            cred,
+            nonblock,
+            &self.inner.releases,
+        );
+        fds.borrow_mut().insert(file, cloexec)
+    }
+
+    /// Create an `anon_inodefs`-backed Linux `eventfd(2)` descriptor (`anon_inode:[eventfd]`).
+    pub fn eventfd(
+        &self,
+        pid: u32,
+        initval: u64,
+        semaphore: bool,
+        cloexec: bool,
+        nonblock: bool,
+    ) -> Result<(Fd, Rc<EventFd>)> {
+        let ev = EventFd::new(initval, semaphore);
+        let fd = self.alloc_anon_inode_fd(
+            pid,
+            Rc::clone(&ev).into_file(),
+            Access::ReadWrite,
+            cloexec,
+            nonblock,
+        )?;
+        Ok((fd, ev))
+    }
+
+    /// Create an `anon_inodefs`-backed Linux `timerfd_create(2)` descriptor (`anon_inode:[timerfd]`).
+    pub fn timerfd(
+        &self,
+        pid: u32,
+        clock_id: u32,
+        now_ns: Rc<dyn Fn() -> u64>,
+        cloexec: bool,
+        nonblock: bool,
+    ) -> Result<(Fd, Rc<TimerFd>)> {
+        let tfd = TimerFd::new(clock_id, now_ns);
+        let fd = self.alloc_anon_inode_fd(
+            pid,
+            Rc::clone(&tfd).into_file(),
+            Access::Read,
+            cloexec,
+            nonblock,
+        )?;
+        Ok((fd, tfd))
+    }
+
+    /// Create an `anon_inodefs`-backed Linux `signalfd(2)` descriptor (`anon_inode:[signalfd]`).
+    pub fn signalfd(
+        &self,
+        pid: u32,
+        mask: u64,
+        cloexec: bool,
+        nonblock: bool,
+    ) -> Result<(Fd, Rc<SignalFd>)> {
+        let sfd = SignalFd::new(mask);
+        let fd = self.alloc_anon_inode_fd(
+            pid,
+            Rc::clone(&sfd).into_file(),
+            Access::Read,
+            cloexec,
+            nonblock,
+        )?;
+        Ok((fd, sfd))
+    }
+
+    /// Create an `anon_inodefs`-backed Linux `epoll_create1(2)` descriptor (`anon_inode:[eventpoll]`).
+    pub fn epoll_create(&self, pid: u32, cloexec: bool) -> Result<(Fd, Rc<EpollFd>)> {
+        let ep = EpollFd::new();
+        let fd = self.alloc_anon_inode_fd(
+            pid,
+            Rc::clone(&ep).into_file(),
+            Access::ReadWrite,
+            cloexec,
+            false,
+        )?;
+        Ok((fd, ep))
+    }
+
+    /// Create an `anon_inodefs`-backed Linux `pidfd_open(2)` descriptor (`anon_inode:[pidfd]`).
+    pub fn pidfd_open(
+        &self,
+        pid: u32,
+        target_pid: u32,
+        cloexec: bool,
+        nonblock: bool,
+    ) -> Result<(Fd, Rc<PidFd>)> {
+        if target_pid == 0 {
+            return Err(Errno::EINVAL);
+        }
+        let pfd = PidFd::new(target_pid);
+        let fd = self.alloc_anon_inode_fd(
+            pid,
+            Rc::clone(&pfd).into_file(),
+            Access::Read,
+            cloexec,
+            nonblock,
+        )?;
+        Ok((fd, pfd))
     }
 
     pub fn proc_bridge(&self) -> Weak<dyn ProcBridge> {
@@ -1282,7 +1566,7 @@ impl Vfs {
         self.with_caller(pid, async move {
             let (cred, _, fs_ctx, fds) = self.snapshot_proc(pid)?;
             let file = fds.borrow().get(fd)?;
-            if file.mount_ns().is_some() {
+            if file.is_pseudo() {
                 return Err(Errno::ENOTDIR);
             }
             let pin = file.mount_pin().ok_or(Errno::EBADF)?.clone();
@@ -2394,20 +2678,28 @@ impl Vfs {
             if let Some(pin) = file.mount_pin() {
                 return self.statfs_on_pin(&cred, pin).await;
             }
-            if file.mount_ns().is_some() {
-                return Ok(abi::StatFs {
-                    f_type: FsType::Proc.magic(),
-                    bsize: 4096,
-                    frsize: 4096,
+            if let Some(pseudo_ty) = file.pseudo_fstype() {
+                let raw = file.fs().statfs(&cred).await.unwrap_or(crate::StatFs {
+                    block_size: 4096,
                     blocks: 0,
-                    bfree: 0,
-                    bavail: 0,
+                    blocks_free: 0,
                     files: 0,
-                    ffree: 0,
+                    files_free: 0,
+                    name_max: abi::NAME_MAX as u64,
+                });
+                return Ok(abi::StatFs {
+                    f_type: pseudo_ty.magic(),
+                    bsize: raw.block_size,
+                    frsize: raw.block_size,
+                    blocks: raw.blocks,
+                    bfree: raw.blocks_free,
+                    bavail: raw.blocks_free,
+                    files: raw.files,
+                    ffree: raw.files_free,
                     fsid: file.fs().id().dev(),
-                    namelen: abi::NAME_MAX as u64,
+                    namelen: raw.name_max,
                     flags: 0,
-                    fstype: "proc".into(),
+                    fstype: pseudo_ty.as_str().into(),
                 });
             }
             let raw = file.fs().statfs(&cred).await?;
@@ -2565,16 +2857,16 @@ impl Vfs {
                             if access.writes() || options.is_truncate() || access == Access::Exec {
                                 return Err(Errno::EACCES);
                             }
-                            let ns_ino = ns.borrow().id().0;
+                            let file_ref = FileRef::new_ns_on_nsfs(
+                                Rc::clone(&self.inner.kern_mounts.nsfs),
+                                instance_id,
+                                ns,
+                                access,
+                                cred,
+                                &self.inner.releases,
+                            );
                             let ns_entry = Entry {
-                                handle: Handle {
-                                    fs: pin.fs().id().clone(),
-                                    node: NodeId {
-                                        ino: ns_ino,
-                                        generation: 1,
-                                    },
-                                    proof: String::new(),
-                                },
+                                handle: file_ref.handle().clone(),
                                 metadata: Metadata {
                                     file_type: FileType::File,
                                     mode: 0o444,
@@ -2589,15 +2881,6 @@ impl Vfs {
                                     acl: false,
                                 },
                             };
-                            let file_ref = FileRef::new_mount_ns(
-                                Rc::clone(pin.fs()),
-                                Some(pin),
-                                instance_id,
-                                ns,
-                                access,
-                                cred,
-                                &self.inner.releases,
-                            );
                             return Ok((file_ref, ns_entry));
                         }
                         Some(MagicResolved::OpenFile(orig))
@@ -2613,6 +2896,14 @@ impl Vfs {
                                 && (access.writes() || options.is_truncate() || is_creat)
                             {
                                 return Err(Errno::EISDIR);
+                            }
+                            if orig.is_pseudo() {
+                                if orig.socket_file().is_some() {
+                                    return Err(Errno::ENXIO);
+                                }
+                                if orig.pipe_file().is_some() || orig.anon_inode_file().is_some() {
+                                    return Err(Errno::ENXIO);
+                                }
                             }
                             if orig.is_virtual() {
                                 if access.writes()
@@ -3075,7 +3366,7 @@ impl Vfs {
             if file.access() == Access::Path {
                 return Err(Errno::EBADF);
             }
-            if file.mount_ns().is_some() {
+            if file.is_pseudo() {
                 return Err(Errno::ENOTDIR);
             }
             let meta = file.metadata_as(&cred).await?;
@@ -4388,7 +4679,7 @@ impl Vfs {
             if file.access() == Access::Path {
                 return Err(Errno::EBADF);
             }
-            if file.mount_ns().is_some() {
+            if file.is_pseudo() {
                 return Err(Errno::ENOTDIR);
             }
             let meta = file.metadata_as(&cred).await?;

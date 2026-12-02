@@ -318,6 +318,26 @@ pub enum WaitOutcome {
 }
 
 /// Read-only snapshot consumed by local `/proc` rendering (`ProcBridge`).
+/// Live snapshot of a single cgroup v2 directory for `cgroup2` (`CgroupFs`) rendering.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CgroupSnapshot {
+    pub path: String,
+    pub owner_uid: u32,
+    pub controllers: String,
+    pub pids_current: u64,
+    pub pids_max: Option<u32>,
+    pub memory_current: u64,
+    pub memory_max: Option<u64>,
+    pub io_max: Option<String>,
+    pub cpu_max: Option<String>,
+    pub cpu_weight: u32,
+    pub frozen: bool,
+    pub devices_allow: Vec<String>,
+    pub devices_deny: Vec<String>,
+    pub direct_pids: Vec<u32>,
+    pub subtree_populated: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProcSnapshot {
     pub pid: u32,
@@ -2212,6 +2232,64 @@ impl LocalProcessTable {
 
     pub fn cgroup_list(&self, path: &str) -> Vec<String> {
         self.cgroups.list(path)
+    }
+
+    /// Structured live snapshot of one cgroup directory for `cgroup2` (`CgroupFs`) VFS rendering.
+    pub fn cgroup_snapshot(&self, path: &str) -> Result<CgroupSnapshot, Error> {
+        let norm = normalize_cgroup_path(path)?;
+        let cg = self.cgroups.get(&norm).ok_or(Errno::ENOENT)?;
+        let direct_pids: Vec<u32> = self
+            .procs
+            .values()
+            .filter(|p| p.state != ProcState::Zombie && p.cgroup == norm)
+            .map(|p| p.pid)
+            .collect();
+        let subtree_count = self
+            .procs
+            .values()
+            .filter(|p| p.state != ProcState::Zombie && in_subtree(&p.cgroup, &norm))
+            .count() as u64;
+        let memory_current = self.subtree_memory_bytes(&norm);
+        Ok(CgroupSnapshot {
+            path: cg.path.clone(),
+            owner_uid: cg.owner,
+            controllers: cg.controllers.clone(),
+            pids_current: subtree_count,
+            pids_max: cg.pids_max,
+            memory_current,
+            memory_max: cg.memory_max,
+            io_max: cg.io_max.clone(),
+            cpu_max: cg.cpu_max.clone(),
+            cpu_weight: cg.cpu_weight,
+            frozen: cg.frozen,
+            devices_allow: cg.devices_allow.clone(),
+            devices_deny: cg.devices_deny.clone(),
+            direct_pids,
+            subtree_populated: subtree_count > 0,
+        })
+    }
+
+    /// Direct child cgroup leaf names under `path` for `cgroup2` (`CgroupFs`) `readdir`.
+    pub fn cgroup_children(&self, path: &str) -> Result<Vec<String>, Error> {
+        let norm = normalize_cgroup_path(path)?;
+        if self.cgroups.get(&norm).is_none() {
+            return Err(Errno::ENOENT.into());
+        }
+        let prefix = if norm == "/" {
+            "/".to_string()
+        } else {
+            format!("{norm}/")
+        };
+        let mut out = Vec::new();
+        for full in self.cgroups.list(&norm) {
+            if let Some(rest) = full.strip_prefix(&prefix)
+                && !rest.is_empty()
+                && !rest.contains('/')
+            {
+                out.push(rest.to_string());
+            }
+        }
+        Ok(out)
     }
 
     /// `hidepid=invisible`: root sees all; non-root sees own uid + PID 1.

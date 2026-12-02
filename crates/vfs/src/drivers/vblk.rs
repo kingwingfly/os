@@ -614,6 +614,15 @@ impl VblkRegistry {
         self.devices.borrow().get(name)?.device.clone()
     }
 
+    /// Snapshot all currently attached virtual block devices (`vd0`, `vd1`, ...) for `/sys/block`.
+    pub fn list_devices(&self) -> Vec<(String, Rc<dyn VolumeDevice>)> {
+        self.devices
+            .borrow()
+            .iter()
+            .filter_map(|(name, slot)| slot.device.as_ref().map(|d| (name.clone(), Rc::clone(d))))
+            .collect()
+    }
+
     pub fn registered_rdev(&self, name: &str) -> Result<String> {
         let slots = self.devices.borrow();
         let slot = slots

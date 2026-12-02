@@ -114,8 +114,9 @@ pub fn negotiate(ours: &Hello, theirs: &Hello) -> Option<u32> {
         .copied()
 }
 
-/// Canonical filesystem types defined by `contract.md` §2.7 and §5 (11 types in Contract v2).
-/// Unknown types (explicitly including `"sysfs"`) return `Err(Errno::ENODEV)`.
+/// Canonical filesystem types defined by `contract.md` §2.7 and §5, unified with Linux's
+/// mountable and kernel-internal (`kern_mount`) pseudo-filesystems.
+/// Unknown or kernel-internal types return `Err(Errno::ENODEV)` from [`FsType::parse`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FsType {
@@ -135,17 +136,63 @@ pub enum FsType {
     Image,
     /// Instance-local in-memory filesystem.
     TmpFs,
+    /// Instance-local unbounded RAM filesystem (`ramfs`).
+    RamFs,
     /// Instance-local process/mount virtual filesystem (`/proc`).
     Proc,
+    /// Instance-local kernel/device virtual filesystem (`/sys`).
+    SysFs,
+    /// Instance-local cgroup v2 hierarchy filesystem (`/sys/fs/cgroup`).
+    Cgroup2,
     /// Instance-local device node filesystem (`/dev`).
     DevTmpFs,
     /// Instance-local slave PTY filesystem (`/dev/pts`).
     DevPts,
+    /// Instance-local POSIX message queue filesystem (`/dev/mqueue`).
+    Mqueue,
+    /// Instance-local kernel security policy filesystem (`/sys/kernel/security`).
+    SecurityFs,
+    /// Instance-local root-only kernel diagnostics filesystem (`/sys/kernel/debug`).
+    DebugFs,
+    /// Kernel-internal (`kern_mount`) anonymous pipe filesystem backing `pipe(2)` / `pipe2(2)`.
+    PipeFs,
+    /// Kernel-internal (`kern_mount`) socket filesystem backing `socket(2)` / `socketpair(2)`.
+    SockFs,
+    /// Kernel-internal (`kern_mount`) namespace filesystem backing `/proc/<pid>/ns/*`.
+    NsFs,
+    /// Kernel-internal (`kern_mount`) anonymous inode filesystem (`epoll`/`eventfd`/`timerfd`).
+    AnonInodeFs,
 }
 
 impl FsType {
-    /// Parse a canonical contract §5 fstype string. Unknown types (explicitly including `"sysfs"`)
-    /// return `Err(Errno::ENODEV)`.
+    /// Complete catalog of registered filesystems (used to render Linux `/proc/filesystems`).
+    pub const ALL: &'static [Self] = &[
+        Self::SysFs,
+        Self::TmpFs,
+        Self::RamFs,
+        Self::Proc,
+        Self::Cgroup2,
+        Self::DevTmpFs,
+        Self::DevPts,
+        Self::Mqueue,
+        Self::SecurityFs,
+        Self::DebugFs,
+        Self::PipeFs,
+        Self::SockFs,
+        Self::NsFs,
+        Self::AnonInodeFs,
+        Self::Cowfs,
+        Self::Image,
+        Self::Cloud,
+        Self::Opfs,
+        Self::HostFs,
+        Self::HelperFs,
+        Self::ShareFs,
+    ];
+
+    /// Parse a mountable canonical contract §5 fstype string. Unknown and kernel-internal
+    /// pseudo-filesystem types (`pipefs`, `sockfs`, `nsfs`, `anon_inodefs`) return
+    /// `Err(Errno::ENODEV)`, matching Linux `mount(2)`.
     pub fn parse(name: &str) -> Result<Self, Errno> {
         match name {
             "cloud" => Ok(Self::Cloud),
@@ -156,9 +203,15 @@ impl FsType {
             "sharefs" => Ok(Self::ShareFs),
             "image" => Ok(Self::Image),
             "tmpfs" => Ok(Self::TmpFs),
+            "ramfs" => Ok(Self::RamFs),
             "proc" => Ok(Self::Proc),
+            "sysfs" => Ok(Self::SysFs),
+            "cgroup2" => Ok(Self::Cgroup2),
             "devtmpfs" => Ok(Self::DevTmpFs),
             "devpts" => Ok(Self::DevPts),
+            "mqueue" => Ok(Self::Mqueue),
+            "securityfs" => Ok(Self::SecurityFs),
+            "debugfs" => Ok(Self::DebugFs),
             _ => Err(Errno::ENODEV),
         }
     }
@@ -173,9 +226,19 @@ impl FsType {
             Self::ShareFs => "sharefs",
             Self::Image => "image",
             Self::TmpFs => "tmpfs",
+            Self::RamFs => "ramfs",
             Self::Proc => "proc",
+            Self::SysFs => "sysfs",
+            Self::Cgroup2 => "cgroup2",
             Self::DevTmpFs => "devtmpfs",
             Self::DevPts => "devpts",
+            Self::Mqueue => "mqueue",
+            Self::SecurityFs => "securityfs",
+            Self::DebugFs => "debugfs",
+            Self::PipeFs => "pipefs",
+            Self::SockFs => "sockfs",
+            Self::NsFs => "nsfs",
+            Self::AnonInodeFs => "anon_inodefs",
         }
     }
 
@@ -188,10 +251,35 @@ impl FsType {
             }
             Self::Image => fs_magic::SQUASHFS_MAGIC,
             Self::TmpFs => fs_magic::TMPFS_MAGIC,
+            Self::RamFs => fs_magic::RAMFS_MAGIC,
             Self::Proc => fs_magic::PROC_SUPER_MAGIC,
+            Self::SysFs => fs_magic::SYSFS_MAGIC,
+            Self::Cgroup2 => fs_magic::CGROUP2_SUPER_MAGIC,
             Self::DevTmpFs => fs_magic::DEVTMPFS_MAGIC,
             Self::DevPts => fs_magic::DEVPTS_SUPER_MAGIC,
+            Self::Mqueue => fs_magic::MQUEUE_MAGIC,
+            Self::SecurityFs => fs_magic::SECURITYFS_MAGIC,
+            Self::DebugFs => fs_magic::DEBUGFS_MAGIC,
+            Self::PipeFs => fs_magic::PIPEFS_MAGIC,
+            Self::SockFs => fs_magic::SOCKFS_MAGIC,
+            Self::NsFs => fs_magic::NSFS_MAGIC,
+            Self::AnonInodeFs => fs_magic::ANON_INODE_FS_MAGIC,
         }
+    }
+
+    /// Whether this filesystem requires no backing block device (rendered with `nodev\t` prefix
+    /// in Linux `/proc/filesystems`).
+    pub const fn is_nodev(self) -> bool {
+        !matches!(self, Self::Cowfs | Self::Image)
+    }
+
+    /// Whether this filesystem is a kernel-internal (`kern_mount`) pseudo-filesystem that never
+    /// appears in `/proc/mounts` and cannot be passed to userspace `mount(2)`.
+    pub const fn is_internal(self) -> bool {
+        matches!(
+            self,
+            Self::PipeFs | Self::SockFs | Self::NsFs | Self::AnonInodeFs
+        )
     }
 
     /// Whether an ordinary (non-root) local user with an explicit mount grant may invoke
@@ -491,9 +579,19 @@ pub mod statfs_flags {
 /// Linux and OS `f_type` magic numbers returned by `StatFs`.
 pub mod fs_magic {
     pub const TMPFS_MAGIC: u64 = 0x0102_1994;
+    pub const RAMFS_MAGIC: u64 = 0x8584_58f6;
     pub const PROC_SUPER_MAGIC: u64 = 0x0000_9fa0;
+    pub const SYSFS_MAGIC: u64 = 0x6265_6572;
+    pub const CGROUP2_SUPER_MAGIC: u64 = 0x6367_7270;
     pub const DEVPTS_SUPER_MAGIC: u64 = 0x0000_1cd1;
     pub const DEVTMPFS_MAGIC: u64 = 0x0102_1994;
+    pub const MQUEUE_MAGIC: u64 = 0x1980_0202;
+    pub const SECURITYFS_MAGIC: u64 = 0x7363_6673;
+    pub const DEBUGFS_MAGIC: u64 = 0x6462_6720;
+    pub const PIPEFS_MAGIC: u64 = 0x5049_5045;
+    pub const SOCKFS_MAGIC: u64 = 0x534f_434b;
+    pub const NSFS_MAGIC: u64 = 0x6e73_6673;
+    pub const ANON_INODE_FS_MAGIC: u64 = 0x0904_1934;
     pub const SQUASHFS_MAGIC: u64 = 0x7371_7368;
     pub const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
     /// `"OSCL"`: optional `FsType::Cloud` shared tree.
@@ -627,7 +725,15 @@ mod tests {
             ("sharefs", FsType::ShareFs, fs_magic::FUSE_SUPER_MAGIC, true),
             ("image", FsType::Image, fs_magic::SQUASHFS_MAGIC, true),
             ("tmpfs", FsType::TmpFs, fs_magic::TMPFS_MAGIC, false),
+            ("ramfs", FsType::RamFs, fs_magic::RAMFS_MAGIC, false),
             ("proc", FsType::Proc, fs_magic::PROC_SUPER_MAGIC, false),
+            ("sysfs", FsType::SysFs, fs_magic::SYSFS_MAGIC, false),
+            (
+                "cgroup2",
+                FsType::Cgroup2,
+                fs_magic::CGROUP2_SUPER_MAGIC,
+                false,
+            ),
             (
                 "devtmpfs",
                 FsType::DevTmpFs,
@@ -640,13 +746,38 @@ mod tests {
                 fs_magic::DEVPTS_SUPER_MAGIC,
                 false,
             ),
+            ("mqueue", FsType::Mqueue, fs_magic::MQUEUE_MAGIC, false),
+            (
+                "securityfs",
+                FsType::SecurityFs,
+                fs_magic::SECURITYFS_MAGIC,
+                false,
+            ),
+            ("debugfs", FsType::DebugFs, fs_magic::DEBUGFS_MAGIC, false),
         ] {
             assert_eq!(FsType::parse(name), Ok(fstype));
             assert_eq!(fstype.as_str(), name);
             assert_eq!(fstype.magic(), magic);
             assert_eq!(fstype.is_user_mountable(), user_ok);
+            assert!(!fstype.is_internal());
         }
-        for bad in ["sysfs", "", "ext4", "btrfs", "overlay", "COWFS"] {
+        for (name, fstype, magic) in [
+            ("pipefs", FsType::PipeFs, fs_magic::PIPEFS_MAGIC),
+            ("sockfs", FsType::SockFs, fs_magic::SOCKFS_MAGIC),
+            ("nsfs", FsType::NsFs, fs_magic::NSFS_MAGIC),
+            (
+                "anon_inodefs",
+                FsType::AnonInodeFs,
+                fs_magic::ANON_INODE_FS_MAGIC,
+            ),
+        ] {
+            assert_eq!(FsType::parse(name), Err(Errno::ENODEV));
+            assert_eq!(fstype.as_str(), name);
+            assert_eq!(fstype.magic(), magic);
+            assert!(!fstype.is_user_mountable());
+            assert!(fstype.is_internal());
+        }
+        for bad in ["", "ext4", "btrfs", "overlay", "COWFS", "pipefs", "sockfs", "nsfs", "anon_inodefs"] {
             assert_eq!(FsType::parse(bad), Err(Errno::ENODEV), "for {bad}");
         }
 

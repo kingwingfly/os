@@ -38,3 +38,21 @@ All filesystems implement the portable Rust `vfs::Filesystem` trait (`crates/vfs
 - **`PublicSrvFs` (`/mnt/public`)**: Strict read-only HTTP filesystem backed by `/api/srv/*` (`crates/client-kernel/src/public_srv.rs`). Exposes staged public/authenticated presentation assets (e.g. `/mnt/public/present/<room>/<file>`) with write bits stripped (`mode & 0o555`), `EROFS` on all mutating calls, and zero boot RPCs until touched.
 - **`ShareFs` (`/mnt/shared/*`)**: Peer-to-peer exported folder mounts (`exportd` over WebRTC/relay, `Boundary::Export` v1) with explicit `rwx` ceilings and immediate revocation.
 - **Mount sharing (`allow_other`)**: User mounts under `/mnt/local`, `/mnt/shared`, and `/opt/private` default to owner-only visibility; root can opt in via `/etc/fuse.conf` (`user_allow_other`) + `-o allow_other`.
+
+## 7. Linux-Unified Virtual & Kernel-Internal Pseudo-Filesystems
+`crates/vfs/src/` is organized like the Linux kernel into core VFS (`vfs`, `file`, `fdtable`, `context`, `mount`, `namespace`, `walk`, `locks`), **`fs/`** (all filesystem implementations + `libfs` & `kernfs`), **`drivers/`** (`vblk`, `loopdev`, `tundev`, `guidev`), and **`net/`** (`unix_sock`). All virtual filesystems share the `vfs::Filesystem` + `vfs::File` abstraction with exact Linux `f_type` magic numbers, JS-safe 53-bit `(st_dev, st_ino)`, and automatic `/proc/filesystems` listing:
+
+- **Mountable (visible in `/proc/mounts` and `/proc/<pid>/mountinfo`)**:
+  - **`proc` (`fs::procfs`, `/proc`, `PROC_SUPER_MAGIC`)**: `/proc/filesystems`, `/proc/mounts`, `/proc/cmdline`, `/proc/uptime`, `/proc/{version,meminfo,cpuinfo,stat,loadavg}`, `/proc/sys/kernel/*`, and `/proc/<pid>/{status,stat,cmdline,cgroup,mountinfo,ns/mnt,root,cwd,fd,fdinfo}`.
+  - **`sysfs` (`fs::sysfs` over `fs::kernfs`, `/sys`, `SYSFS_MAGIC`)**: live device and kernel tree backed by `VblkRegistry`, `LoopRegistry`, and `TunRegistry` (`/sys/block/{vd*,loop*}`, `/sys/bus/virtio/devices`, `/sys/class/{block,misc,net,tty}`, `/sys/devices/virtual/*`, `/sys/fs/{cgroup,fuse/connections}`, `/sys/kernel/*`).
+  - **`cgroup2` (`fs::cgroupfs`, `/sys/fs/cgroup`, `CGROUP2_SUPER_MAGIC`)**: standard Linux cgroup v2 VFS interface over `LocalProcessTable` (`mkdir`/`rmdir`, `cgroup.*`, `pids.*`, `memory.*`, `io.max`, `cpu.*`, `devices.*`).
+  - **`devtmpfs` (`/dev`) & `devpts` (`/dev/pts`) (`fs::devfs`)**: local character/block/loop/mapper/TUN/GUI nodes, `/dev/shm` (`tmpfs`), and UNIX 98 slave PTYs.
+  - **`tmpfs` & `ramfs` (`fs::memfs`)**: bounded/unbounded volatile in-memory filesystems (`TMPFS_MAGIC` / `RAMFS_MAGIC`).
+  - **`mqueue` (`fs::mqueue`, `/dev/mqueue`, `MQUEUE_MAGIC`)**: flat POSIX priority message queue filesystem (`QSIZE:` status reads, `mq_send`/`mq_receive`).
+  - **`securityfs` (`fs::securityfs` over `fs::kernfs`, `/sys/kernel/security`, `SECURITYFS_MAGIC`)**: active OS security posture (`lsm`, `capabilities`, `sandbox`, `cloud_auth`).
+  - **`debugfs` (`fs::debugfs` over `fs::kernfs`, `/sys/kernel/debug`, `DEBUGFS_MAGIC`)**: root-only (`0700`) live kernel diagnostics (`kern_mounts`, `vfs_info`).
+- **Kernel-internal (`fs::KernMounts` / `kern_mount` over `fs::libfs::PseudoFs`; listed as `nodev` in `/proc/filesystems`, never in `/proc/mounts`, `mount(2)` returns `ENODEV`)**:
+  - **`pipefs` (`fs::pipefs`, `PIPEFS_MAGIC`)**: backs `pipe`/`pipe2` FDs (`S_IFIFO`, shared `(st_dev, st_ino)`, `F_SETPIPE_SZ`, `ESPIPE` on seek, `pipe:[<ino>]`).
+  - **`sockfs` (`fs::sockfs`, `SOCKFS_MAGIC`)**: backs `AF_UNIX`/`AF_INET` FDs (`S_IFSOCK`, `ESPIPE` on seek, `socket:[<ino>]`, `ENXIO` on `open(/proc/<pid>/fd/<sock>)`).
+  - **`nsfs` (`fs::nsfs`, `NSFS_MAGIC`)**: backs `/proc/<pid>/ns/*` namespace handles (`mnt:[<ns_id>]`, `NsKind`, `ESPIPE` on seek) without pinning `/proc` busy.
+  - **`anon_inodefs` (`fs::anon_inodes`, `ANON_INODE_FS_MAGIC`)**: backs `EventFd` (`[eventfd]`), `TimerFd` (`[timerfd]`), `SignalFd` (`[signalfd]`), `EpollFd` (`[eventpoll]`), and `PidFd` (`[pidfd]`) with Linux-formatted `/proc/<pid>/fdinfo/<fd>`.

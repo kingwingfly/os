@@ -199,6 +199,20 @@ impl TunRegistry {
         }
     }
 
+    /// Snapshot all currently bound L3 overlay interfaces (`name`, `mtu`, `up`) for `/sys/class/net`.
+    pub fn list_interfaces(&self) -> Vec<(String, u16, bool)> {
+        let tbl = self.table.borrow();
+        tbl.by_name
+            .iter()
+            .filter_map(|(name, open_id)| match tbl.slots.get(open_id)? {
+                TunSlot::Bound(iface) => {
+                    Some((name.clone(), iface.policy.mtu, iface.hungup.is_none()))
+                }
+                TunSlot::Unbound { .. } => None,
+            })
+            .collect()
+    }
+
     pub fn set_policy(&self, policy: TunPolicy) {
         self.policy.set(policy);
     }

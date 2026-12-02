@@ -215,3 +215,21 @@ pub const DEVPTS: FsCapabilities = FsCapabilities {
     durability: Durability::Volatile,
     locks: LockScope::Instance,
 };
+
+/// Instance `/sys` virtual filesystem (`sysfs` fstype).
+pub const SYSFS: FsCapabilities = PROC;
+
+/// Instance `/sys/fs/cgroup` cgroup v2 virtual filesystem (`cgroup2` fstype).
+pub const CGROUP2: FsCapabilities = PROC;
+
+/// Instance `/dev/mqueue` POSIX message queue filesystem (`mqueue` fstype).
+pub const MQUEUE: FsCapabilities = PROC;
+
+/// Instance `/sys/kernel/security` policy filesystem (`securityfs` fstype).
+pub const SECURITYFS: FsCapabilities = PROC;
+
+/// Instance `/sys/kernel/debug` diagnostics filesystem (`debugfs` fstype).
+pub const DEBUGFS: FsCapabilities = PROC;
+
+/// Kernel-internal (`kern_mount`) pseudo-filesystems (`pipefs`, `sockfs`, `nsfs`, `anon_inodefs`).
+pub const KERNEL_PSEUDO: FsCapabilities = PROC;

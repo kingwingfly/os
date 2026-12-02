@@ -24,6 +24,18 @@ const TOP_MOUNTS_INO: u64 = 2;
 const TOP_SELF_INO: u64 = 3;
 const TOP_UPTIME_INO: u64 = 4;
 const TOP_CMDLINE_INO: u64 = 5;
+const TOP_FILESYSTEMS_INO: u64 = 6;
+const TOP_VERSION_INO: u64 = 7;
+const TOP_MEMINFO_INO: u64 = 8;
+const TOP_CPUINFO_INO: u64 = 9;
+const TOP_STAT_INO: u64 = 10;
+const TOP_LOADAVG_INO: u64 = 11;
+const TOP_SYS_DIR_INO: u64 = 12;
+const TOP_SYS_KERNEL_DIR_INO: u64 = 13;
+const TOP_SYS_KERNEL_OSTYPE_INO: u64 = 14;
+const TOP_SYS_KERNEL_OSRELEASE_INO: u64 = 15;
+const TOP_SYS_KERNEL_HOSTNAME_INO: u64 = 16;
+const TOP_SYS_KERNEL_PID_MAX_INO: u64 = 17;
 
 const TAG_TOP_DYN: u64 = 1;
 const TAG_PID_FIXED: u64 = 2;
@@ -53,6 +65,18 @@ pub enum ProcNode {
     TopSelf,
     TopUptime,
     TopCmdline,
+    TopFilesystems,
+    TopVersion,
+    TopMeminfo,
+    TopCpuinfo,
+    TopStat,
+    TopLoadavg,
+    TopSysDir,
+    TopSysKernelDir,
+    TopSysKernelOstype,
+    TopSysKernelOsrelease,
+    TopSysKernelHostname,
+    TopSysKernelPidMax,
     TopDynamic(u16),
     PidDir(u32),
     PidMountinfo(u32),
@@ -80,6 +104,18 @@ pub fn encode_proc_ino(node: ProcNode) -> u64 {
         ProcNode::TopSelf => TOP_SELF_INO,
         ProcNode::TopUptime => TOP_UPTIME_INO,
         ProcNode::TopCmdline => TOP_CMDLINE_INO,
+        ProcNode::TopFilesystems => TOP_FILESYSTEMS_INO,
+        ProcNode::TopVersion => TOP_VERSION_INO,
+        ProcNode::TopMeminfo => TOP_MEMINFO_INO,
+        ProcNode::TopCpuinfo => TOP_CPUINFO_INO,
+        ProcNode::TopStat => TOP_STAT_INO,
+        ProcNode::TopLoadavg => TOP_LOADAVG_INO,
+        ProcNode::TopSysDir => TOP_SYS_DIR_INO,
+        ProcNode::TopSysKernelDir => TOP_SYS_KERNEL_DIR_INO,
+        ProcNode::TopSysKernelOstype => TOP_SYS_KERNEL_OSTYPE_INO,
+        ProcNode::TopSysKernelOsrelease => TOP_SYS_KERNEL_OSRELEASE_INO,
+        ProcNode::TopSysKernelHostname => TOP_SYS_KERNEL_HOSTNAME_INO,
+        ProcNode::TopSysKernelPidMax => TOP_SYS_KERNEL_PID_MAX_INO,
         ProcNode::TopDynamic(idx) => pack(TAG_TOP_DYN, 0, idx),
         ProcNode::PidDir(pid) => pack(TAG_PID_FIXED, pid, SUB_PID_DIR),
         ProcNode::PidMountinfo(pid) => pack(TAG_PID_FIXED, pid, SUB_MOUNTINFO),
@@ -101,20 +137,25 @@ pub fn encode_proc_ino(node: ProcNode) -> u64 {
 }
 
 pub fn decode_proc_ino(ino: u64) -> Option<ProcNode> {
-    if ino == ROOT_INO {
-        return Some(ProcNode::Root);
-    }
-    if ino == TOP_MOUNTS_INO {
-        return Some(ProcNode::TopMounts);
-    }
-    if ino == TOP_SELF_INO {
-        return Some(ProcNode::TopSelf);
-    }
-    if ino == TOP_UPTIME_INO {
-        return Some(ProcNode::TopUptime);
-    }
-    if ino == TOP_CMDLINE_INO {
-        return Some(ProcNode::TopCmdline);
+    match ino {
+        ROOT_INO => return Some(ProcNode::Root),
+        TOP_MOUNTS_INO => return Some(ProcNode::TopMounts),
+        TOP_SELF_INO => return Some(ProcNode::TopSelf),
+        TOP_UPTIME_INO => return Some(ProcNode::TopUptime),
+        TOP_CMDLINE_INO => return Some(ProcNode::TopCmdline),
+        TOP_FILESYSTEMS_INO => return Some(ProcNode::TopFilesystems),
+        TOP_VERSION_INO => return Some(ProcNode::TopVersion),
+        TOP_MEMINFO_INO => return Some(ProcNode::TopMeminfo),
+        TOP_CPUINFO_INO => return Some(ProcNode::TopCpuinfo),
+        TOP_STAT_INO => return Some(ProcNode::TopStat),
+        TOP_LOADAVG_INO => return Some(ProcNode::TopLoadavg),
+        TOP_SYS_DIR_INO => return Some(ProcNode::TopSysDir),
+        TOP_SYS_KERNEL_DIR_INO => return Some(ProcNode::TopSysKernelDir),
+        TOP_SYS_KERNEL_OSTYPE_INO => return Some(ProcNode::TopSysKernelOstype),
+        TOP_SYS_KERNEL_OSRELEASE_INO => return Some(ProcNode::TopSysKernelOsrelease),
+        TOP_SYS_KERNEL_HOSTNAME_INO => return Some(ProcNode::TopSysKernelHostname),
+        TOP_SYS_KERNEL_PID_MAX_INO => return Some(ProcNode::TopSysKernelPidMax),
+        _ => {}
     }
     if ino > abi::fs::JS_SAFE {
         return None;
@@ -428,8 +469,20 @@ impl<P: ProcProvider> ProcFs<P> {
                     caller_pid.to_string().len() as u64,
                 ))
             }
-            ProcNode::TopUptime | ProcNode::TopCmdline => {
-                Ok(self.make_meta(FileType::File, 0o444, 0, 0, 0))
+            ProcNode::TopUptime
+            | ProcNode::TopCmdline
+            | ProcNode::TopFilesystems
+            | ProcNode::TopVersion
+            | ProcNode::TopMeminfo
+            | ProcNode::TopCpuinfo
+            | ProcNode::TopStat
+            | ProcNode::TopLoadavg
+            | ProcNode::TopSysKernelOstype
+            | ProcNode::TopSysKernelOsrelease
+            | ProcNode::TopSysKernelHostname
+            | ProcNode::TopSysKernelPidMax => Ok(self.make_meta(FileType::File, 0o444, 0, 0, 0)),
+            ProcNode::TopSysDir | ProcNode::TopSysKernelDir => {
+                Ok(self.make_meta(FileType::Dir, 0o555, 0, 0, 4096))
             }
             ProcNode::TopDynamic(idx) => {
                 let name = self
@@ -555,15 +608,31 @@ impl<P: ProcProvider> ProcFs<P> {
                             ),
                         });
                     }
-                    if name == "uptime" {
-                        ProcNode::TopUptime
-                    } else if name == "cmdline" {
-                        ProcNode::TopCmdline
-                    } else {
-                        return Err(Errno::ENOENT);
+                    match name {
+                        "uptime" => ProcNode::TopUptime,
+                        "cmdline" => ProcNode::TopCmdline,
+                        "filesystems" => ProcNode::TopFilesystems,
+                        "version" => ProcNode::TopVersion,
+                        "meminfo" => ProcNode::TopMeminfo,
+                        "cpuinfo" => ProcNode::TopCpuinfo,
+                        "stat" => ProcNode::TopStat,
+                        "loadavg" => ProcNode::TopLoadavg,
+                        "sys" => ProcNode::TopSysDir,
+                        _ => return Err(Errno::ENOENT),
                     }
                 }
             }
+            ProcNode::TopSysDir => match name {
+                "kernel" => ProcNode::TopSysKernelDir,
+                _ => return Err(Errno::ENOENT),
+            },
+            ProcNode::TopSysKernelDir => match name {
+                "ostype" => ProcNode::TopSysKernelOstype,
+                "osrelease" => ProcNode::TopSysKernelOsrelease,
+                "hostname" => ProcNode::TopSysKernelHostname,
+                "pid_max" => ProcNode::TopSysKernelPidMax,
+                _ => return Err(Errno::ENOENT),
+            },
             ProcNode::PidDir(pid) => {
                 let (uid, _, is_local) = self.pid_owner(cred, pid).await?;
                 let has_snapshot = is_local
@@ -675,6 +744,35 @@ impl<P: ProcProvider> ProcFs<P> {
                 }
                 Ok(line.into_bytes())
             }
+            ProcNode::TopFilesystems => Ok(crate::fs::format_proc_filesystems().into_bytes()),
+            ProcNode::TopVersion => {
+                Ok(b"OS version 2.0-os-wasm (rustc wasm32) #1 SMP\n".to_vec())
+            }
+            ProcNode::TopMeminfo => Ok(
+                b"MemTotal:        4194304 kB\nMemFree:         3145728 kB\nMemAvailable:    3145728 kB\n"
+                    .to_vec(),
+            ),
+            ProcNode::TopCpuinfo => Ok(
+                b"processor\t: 0\nvendor_id\t: WasmVM\nmodel name\t: OS Virtual WebAssembly CPU\n"
+                    .to_vec(),
+            ),
+            ProcNode::TopStat => {
+                let count = self.bridge().map_or(1, |b| b.local_pids().len().max(1));
+                Ok(format!(
+                    "cpu  0 0 0 0 0 0 0 0 0 0\ncpu0 0 0 0 0 0 0 0 0 0\nprocesses {count}\nprocs_running 1\nprocs_blocked 0\n"
+                )
+                .into_bytes())
+            }
+            ProcNode::TopLoadavg => {
+                let pids = self.bridge().map_or_else(|| vec![1], |b| b.local_pids());
+                let count = pids.len().max(1);
+                let last = pids.into_iter().max().unwrap_or(1);
+                Ok(format!("0.00 0.00 0.00 1/{count} {last}\n").into_bytes())
+            }
+            ProcNode::TopSysKernelOstype => Ok(b"OS\n".to_vec()),
+            ProcNode::TopSysKernelOsrelease => Ok(b"2.0-os-wasm\n".to_vec()),
+            ProcNode::TopSysKernelHostname => Ok(b"localhost\n".to_vec()),
+            ProcNode::TopSysKernelPidMax => Ok(b"4194304\n".to_vec()),
             ProcNode::PidStatus(pid) => {
                 let (info, snap) = self.local_snapshot(cred, pid)?;
                 let (code, word) = match snap.state {
@@ -780,17 +878,28 @@ impl<P: ProcProvider> ProcFs<P> {
                 if file.is_append() {
                     flags |= abi::O_APPEND;
                 }
+                if file.is_nonblock() {
+                    flags |= 0o4000;
+                }
                 if cloexec {
                     flags |= 0o2_000_000;
                 }
                 let mnt_id = file.mount_pin().map_or(0, |p| p.id().0);
-                Ok(format!(
-                    "pos:\t{}\nflags:\t0{:o}\nmnt_id:\t{}\n",
+                let ino = file.handle().node.ino;
+                let mut text = format!(
+                    "pos:\t{}\nflags:\t0{:o}\nmnt_id:\t{}\nino:\t{}\n",
                     file.position(),
                     flags,
-                    mnt_id
-                )
-                .into_bytes())
+                    mnt_id,
+                    ino
+                );
+                if let Some(anon) = file.anon_inode_file()
+                    && let Some(ops) = &anon.ops
+                    && let Some(extra) = ops.fdinfo()
+                {
+                    text.push_str(&extra);
+                }
+                Ok(text.into_bytes())
             }
             ProcNode::TopDynamic(idx) => {
                 let name = self
@@ -1035,6 +1144,8 @@ impl<P: ProcProvider> Filesystem for ProcFs<P> {
             let node = self.check_handle(dir)?;
             let (parent_node, name) = match node {
                 ProcNode::Root => return Ok(None),
+                ProcNode::TopSysDir => (ProcNode::Root, "sys".to_string()),
+                ProcNode::TopSysKernelDir => (ProcNode::TopSysDir, "kernel".to_string()),
                 ProcNode::PidDir(pid) => (ProcNode::Root, pid.to_string()),
                 ProcNode::PidNsDir(pid) => (ProcNode::PidDir(pid), "ns".to_string()),
                 ProcNode::PidFdDir(pid) => (ProcNode::PidDir(pid), "fd".to_string()),
@@ -1098,14 +1209,9 @@ impl<P: ProcProvider> Filesystem for ProcFs<P> {
                         },
                         file_type: FileType::Symlink,
                     });
-                    let mut provider_has_uptime = false;
-                    let mut provider_has_cmdline = false;
+                    let mut provider_names: BTreeSet<String> = BTreeSet::new();
                     for dyn_entry in self.provider.top_entries(cred).await? {
-                        if dyn_entry.name == "uptime" {
-                            provider_has_uptime = true;
-                        } else if dyn_entry.name == "cmdline" {
-                            provider_has_cmdline = true;
-                        }
+                        provider_names.insert(dyn_entry.name.clone());
                         let idx = self.state.borrow_mut().top_names.intern(&dyn_entry.name)?;
                         out.push(DirEntry {
                             name: dyn_entry.name,
@@ -1116,25 +1222,27 @@ impl<P: ProcProvider> Filesystem for ProcFs<P> {
                             file_type: dyn_entry.file_type,
                         });
                     }
-                    if !provider_has_uptime {
-                        out.push(DirEntry {
-                            name: "uptime".into(),
-                            node: NodeId {
-                                ino: TOP_UPTIME_INO,
-                                generation: GENERATION,
-                            },
-                            file_type: FileType::File,
-                        });
-                    }
-                    if !provider_has_cmdline {
-                        out.push(DirEntry {
-                            name: "cmdline".into(),
-                            node: NodeId {
-                                ino: TOP_CMDLINE_INO,
-                                generation: GENERATION,
-                            },
-                            file_type: FileType::File,
-                        });
+                    for (name, ino, ft) in [
+                        ("cmdline", TOP_CMDLINE_INO, FileType::File),
+                        ("cpuinfo", TOP_CPUINFO_INO, FileType::File),
+                        ("filesystems", TOP_FILESYSTEMS_INO, FileType::File),
+                        ("loadavg", TOP_LOADAVG_INO, FileType::File),
+                        ("meminfo", TOP_MEMINFO_INO, FileType::File),
+                        ("stat", TOP_STAT_INO, FileType::File),
+                        ("sys", TOP_SYS_DIR_INO, FileType::Dir),
+                        ("uptime", TOP_UPTIME_INO, FileType::File),
+                        ("version", TOP_VERSION_INO, FileType::File),
+                    ] {
+                        if !provider_names.contains(name) {
+                            out.push(DirEntry {
+                                name: name.into(),
+                                node: NodeId {
+                                    ino,
+                                    generation: GENERATION,
+                                },
+                                file_type: ft,
+                            });
+                        }
                     }
                     let mut pids: BTreeSet<u32> = BTreeSet::new();
                     if let Some(bridge) = self.bridge() {
@@ -1155,6 +1263,33 @@ impl<P: ProcProvider> Filesystem for ProcFs<P> {
                                 generation: GENERATION,
                             },
                             file_type: FileType::Dir,
+                        });
+                    }
+                }
+                ProcNode::TopSysDir => {
+                    out.push(DirEntry {
+                        name: "kernel".into(),
+                        node: NodeId {
+                            ino: TOP_SYS_KERNEL_DIR_INO,
+                            generation: GENERATION,
+                        },
+                        file_type: FileType::Dir,
+                    });
+                }
+                ProcNode::TopSysKernelDir => {
+                    for (name, ino) in [
+                        ("hostname", TOP_SYS_KERNEL_HOSTNAME_INO),
+                        ("osrelease", TOP_SYS_KERNEL_OSRELEASE_INO),
+                        ("ostype", TOP_SYS_KERNEL_OSTYPE_INO),
+                        ("pid_max", TOP_SYS_KERNEL_PID_MAX_INO),
+                    ] {
+                        out.push(DirEntry {
+                            name: name.into(),
+                            node: NodeId {
+                                ino,
+                                generation: GENERATION,
+                            },
+                            file_type: FileType::File,
                         });
                     }
                 }
@@ -1371,9 +1506,8 @@ impl<P: ProcProvider> Filesystem for ProcFs<P> {
                             return Err(Errno::ENOENT);
                         }
                     };
-                    if let Some(ns_file) = file.mount_ns() {
-                        let ns_id = ns_file.ns.borrow().id().0;
-                        return Ok(format!("mnt:[{ns_id}]"));
+                    if let Some(link) = file.pseudo_link() {
+                        return Ok(link);
                     }
                     if let Some(pin) = file.mount_pin() {
                         pin.guard_enter(cred)?;
