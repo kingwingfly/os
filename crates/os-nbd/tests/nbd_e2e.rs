@@ -123,6 +123,25 @@ fn nbd_full_ops_ro_rejection_oversize_and_competing_writer_fencing() {
         assert_eq!(&zcheck[4..20], &[0u8; 16]);
         assert_eq!(&zcheck[20..24], &[0x5a; 4]);
 
+        // NBD_CMD_FLAG_NO_HOLE full-provisioning zeroing + unknown command flags rejected with EINVAL.
+        c.write_zeroes_with_flags(4096, 4096, true, true)
+            .await
+            .unwrap();
+        assert_eq!(c.read(4096, 4096).await.unwrap(), vec![0u8; 4096]);
+        assert_eq!(
+            c.send_raw_header_and_read_reply(NBD_CMD_READ, os_nbd::NBD_CMD_FLAG_FUA, 0, 512)
+                .await
+                .unwrap(),
+            os_nbd::NBD_EINVAL
+        );
+        assert_eq!(
+            c.send_raw_header_and_read_reply(os_nbd::NBD_CMD_WRITE_ZEROES, 1 << 8, 0, 512)
+                .await
+                .unwrap(),
+            os_nbd::NBD_EINVAL
+        );
+        let zcheck = c.read(4096, 24).await.unwrap();
+
         // Oversize READ (> 4 MiB) rejected client-side before allocation, and raw oversize READ
         // header rejected server-side with NBD_EOVERFLOW cleanly without dropping connection.
         assert!(matches!(

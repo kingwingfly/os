@@ -660,7 +660,7 @@ pub fn get_or_default_oslogin_profile(db: &Db, uid: u32) -> Option<OsLoginProfil
     if is_guest_id(uid) {
         return None;
     }
-    let (uname, _user) = db.user_by_id(uid)?;
+    let (uname, user) = db.user_by_id(uid)?;
     let puid = checked_oslogin_posix_uid(uid)?;
     if let Some(row) = db
         .rows::<OsLoginRow>(
@@ -685,13 +685,18 @@ pub fn get_or_default_oslogin_profile(db: &Db, uid: u32) -> Option<OsLoginProfil
         });
     }
 
+    let home_dir = if !user.home.is_empty() && user.home.starts_with('/') {
+        user.home
+    } else {
+        format!("/home/{uname}")
+    };
     Some(OsLoginProfileRecord {
         uid,
         username: uname.clone(),
         posix_uid: puid,
         posix_gid: puid,
-        posix_username: uname.clone(),
-        home_dir: format!("/home/{uname}"),
+        posix_username: uname,
+        home_dir,
         shell: "/bin/osh".into(),
         updated_at: 0,
     })

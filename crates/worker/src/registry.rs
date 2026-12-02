@@ -70,6 +70,8 @@ impl LiveBearer {
             pid: None,
             write,
             bytes,
+            settle_admitted: false,
+            instance_id: None,
         })
     }
 }
@@ -268,6 +270,8 @@ async fn verify_bearer_live(
                 pid: None,
                 write: false,
                 bytes: 0,
+                settle_admitted: false,
+                instance_id: None,
             },
         )
         .await
@@ -738,6 +742,8 @@ async fn handle_token(req: &Request, url: &Url, env: &Env) -> RResult<Response> 
                 pid: None,
                 write: false,
                 bytes: 0,
+                settle_admitted: false,
+                instance_id: None,
             },
         )
         .await
@@ -1214,7 +1220,7 @@ async fn handle_monolithic_upload(
     let tmp_id = auth::random_token()[..32].to_string();
     let mut sha = ResumableSha256::new();
     let streamed =
-        stream_body_to_parts(req, env, live, &bucket, &tmp_id, 0, 0, max_blob, &mut sha).await;
+        stream_body_to_parts(req, env, live, &bucket, &tmp_id, 0, 0, max_blob, &mut sha, None).await;
     let (parts, added) = match streamed {
         Ok(v) => v,
         Err((e, partial_keys)) => {
@@ -1339,6 +1345,7 @@ async fn stream_body_to_parts(
     start_part_idx: u32,
     max_total_bytes: u64,
     sha: &mut ResumableSha256,
+    mut chunk_sha: Option<&mut ResumableSha256>,
 ) -> std::result::Result<(Vec<UploadChunkMeta>, u64), (RegErr, Vec<String>)> {
     let mut parts: Vec<UploadChunkMeta> = Vec::new();
     let mut created_keys: Vec<String> = Vec::new();
@@ -1381,6 +1388,9 @@ async fn stream_body_to_parts(
             return Err((RegErr::Errno(e), created_keys));
         }
         sha.update(&chunk);
+        if let Some(csha) = chunk_sha.as_deref_mut() {
+            csha.update(&chunk);
+        }
         total_added += n;
 
         let mut slice = chunk.as_slice();
@@ -1547,6 +1557,7 @@ async fn handle_upload_patch(
         part_count,
         max_blob,
         &mut sha,
+        None,
     )
     .await
     {
@@ -1649,88 +1660,195 @@ async fn handle_upload_finalize(
         received_bytes,
         part_count,
         sha_state_b64,
+        state: upload_state,
+        digest: upload_digest,
+        final_chunk_offset,
+        final_chunk_len,
+        final_chunk_sha256,
         ..
     } = status_reply
     else {
         return Err(oci_err(500, "UNKNOWN", "unexpected upload status"));
     };
 
-    let expected_range_len = if let Some(cr) = header(req, "Content-Range")? {
-        let Some((start, end)) = parse_upload_content_range(&cr) else {
-            return Err(oci_err(416, "RANGE_INVALID", "invalid Content-Range"));
-        };
-        if start != received_bytes {
+    let bucket = env.bucket("FILES").map_err(io_err)?;
+    let (extra_parts, extra_keys, sha_state, fc_offset, fc_len, fc_sha256) = if upload_state != "open"
+    {
+        // Idempotent retry of a finalizing PUT (with empty body OR identical final chunk).
+        if upload_digest.as_deref() != Some(hex) {
             return Err(oci_err(
-                416,
-                "RANGE_INVALID",
-                "final chunk start does not match current upload offset",
+                400,
+                "DIGEST_INVALID",
+                "upload is finalizing under a different digest",
             ));
         }
-        let range_len = end
-            .checked_sub(start)
-            .and_then(|d| d.checked_add(1))
-            .ok_or_else(|| oci_err(416, "RANGE_INVALID", "invalid Content-Range span"))?;
-        if let Some(cl_hdr) = header(req, "Content-Length")?
-            && let Ok(cl) = cl_hdr.parse::<u64>()
-            && cl != range_len
+        let mut expected_retry_len = None;
+        if let Some(cr) = header(req, "Content-Range")? {
+            let Some((start, end)) = parse_upload_content_range(&cr) else {
+                return Err(oci_err(416, "RANGE_INVALID", "invalid Content-Range"));
+            };
+            let range_len = end
+                .checked_sub(start)
+                .and_then(|d| d.checked_add(1))
+                .ok_or_else(|| oci_err(416, "RANGE_INVALID", "invalid Content-Range span"))?;
+            if let Some(cl_hdr) = header(req, "Content-Length")?
+                && let Ok(cl) = cl_hdr.parse::<u64>()
+                && cl != range_len
+            {
+                return Err(oci_err(
+                    416,
+                    "RANGE_INVALID",
+                    "Content-Length does not match Content-Range",
+                ));
+            }
+            if Some(start) != final_chunk_offset || Some(range_len) != final_chunk_len {
+                return Err(oci_err(
+                    416,
+                    "RANGE_INVALID",
+                    "retry Content-Range does not match saved finalizing chunk",
+                ));
+            }
+            expected_retry_len = Some(range_len);
+        }
+        let max_retry = final_chunk_len.unwrap_or(0);
+        let mut retry_sha = ResumableSha256::new();
+        let mut retry_len = 0u64;
+        if let Ok(mut stream) = req.stream() {
+            while let Some(item) = stream.next().await {
+                let chunk = item.map_err(io_err)?;
+                if chunk.is_empty() {
+                    continue;
+                }
+                retry_len = retry_len
+                    .checked_add(chunk.len() as u64)
+                    .ok_or_else(|| oci_err(416, "RANGE_INVALID", "retry chunk overflow"))?;
+                if retry_len > max_retry {
+                    return Err(oci_err(
+                        416,
+                        "RANGE_INVALID",
+                        "retry chunk exceeds saved finalizing chunk",
+                    ));
+                }
+                retry_sha.update(&chunk);
+            }
+        }
+        if let Some(exp_len) = expected_retry_len
+            && retry_len != exp_len
         {
             return Err(oci_err(
                 416,
                 "RANGE_INVALID",
-                "Content-Length does not match Content-Range",
+                "received bytes did not match Content-Range",
             ));
         }
-        Some(range_len)
-    } else {
-        None
-    };
-
-    let mut sha = ResumableSha256::from_base64(&sha_state_b64)
-        .ok_or_else(|| oci_err(500, "UNKNOWN", "corrupt upload hash state"))?;
-    let max_blob = max_blob_bytes(env);
-    let bucket = env.bucket("FILES").map_err(io_err)?;
-    let (extra_parts, added) = match stream_body_to_parts(
-        req,
-        env,
-        &live,
-        &bucket,
-        uuid,
-        received_bytes,
-        part_count,
-        max_blob,
-        &mut sha,
-    )
-    .await
-    {
-        Ok(v) => v,
-        Err((e, keys)) => {
-            if !keys.is_empty() {
-                let _ = bucket.delete_multiple(keys).await;
+        if retry_len > 0 {
+            let retry_hex = retry_sha.finalize_hex();
+            if Some(retry_len) != final_chunk_len
+                || final_chunk_sha256.as_deref() != Some(retry_hex.as_str())
+            {
+                return Err(oci_err(
+                    400,
+                    "DIGEST_INVALID",
+                    "retry final chunk did not match original finalizing chunk",
+                ));
             }
-            return Err(e);
         }
+        (
+            Vec::new(),
+            Vec::new(),
+            sha_state_b64,
+            final_chunk_offset,
+            final_chunk_len,
+            final_chunk_sha256,
+        )
+    } else {
+        let expected_range_len = if let Some(cr) = header(req, "Content-Range")? {
+            let Some((start, end)) = parse_upload_content_range(&cr) else {
+                return Err(oci_err(416, "RANGE_INVALID", "invalid Content-Range"));
+            };
+            if start != received_bytes {
+                return Err(oci_err(
+                    416,
+                    "RANGE_INVALID",
+                    "final chunk start does not match current upload offset",
+                ));
+            }
+            let range_len = end
+                .checked_sub(start)
+                .and_then(|d| d.checked_add(1))
+                .ok_or_else(|| oci_err(416, "RANGE_INVALID", "invalid Content-Range span"))?;
+            if let Some(cl_hdr) = header(req, "Content-Length")?
+                && let Ok(cl) = cl_hdr.parse::<u64>()
+                && cl != range_len
+            {
+                return Err(oci_err(
+                    416,
+                    "RANGE_INVALID",
+                    "Content-Length does not match Content-Range",
+                ));
+            }
+            Some(range_len)
+        } else {
+            None
+        };
+
+        let mut sha = ResumableSha256::from_base64(&sha_state_b64)
+            .ok_or_else(|| oci_err(500, "UNKNOWN", "corrupt upload hash state"))?;
+        let mut final_chunk_sha = ResumableSha256::new();
+        let max_blob = max_blob_bytes(env);
+        let (extra_parts, added) = match stream_body_to_parts(
+            req,
+            env,
+            &live,
+            &bucket,
+            uuid,
+            received_bytes,
+            part_count,
+            max_blob,
+            &mut sha,
+            Some(&mut final_chunk_sha),
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err((e, keys)) => {
+                if !keys.is_empty() {
+                    let _ = bucket.delete_multiple(keys).await;
+                }
+                return Err(e);
+            }
+        };
+        let extra_keys: Vec<String> = extra_parts.iter().map(|p| p.r2_key.clone()).collect();
+        if let Some(exp_len) = expected_range_len
+            && added != exp_len
+        {
+            if !extra_keys.is_empty() {
+                let _ = bucket.delete_multiple(extra_keys).await;
+            }
+            return Err(oci_err(
+                416,
+                "RANGE_INVALID",
+                "received bytes did not match Content-Range",
+            ));
+        }
+        let sha_state = sha.to_base64();
+        let actual_hex = sha.finalize_hex();
+        if actual_hex != hex {
+            if !extra_keys.is_empty() {
+                let _ = bucket.delete_multiple(extra_keys).await;
+            }
+            return Err(oci_err(400, "DIGEST_INVALID", "blob digest mismatch"));
+        }
+        let fc_hex = (added > 0).then(|| final_chunk_sha.finalize_hex());
+        (
+            extra_parts,
+            extra_keys,
+            sha_state,
+            Some(received_bytes),
+            Some(added),
+            fc_hex,
+        )
     };
-    let extra_keys: Vec<String> = extra_parts.iter().map(|p| p.r2_key.clone()).collect();
-    if let Some(exp_len) = expected_range_len
-        && added != exp_len
-    {
-        if !extra_keys.is_empty() {
-            let _ = bucket.delete_multiple(extra_keys).await;
-        }
-        return Err(oci_err(
-            416,
-            "RANGE_INVALID",
-            "received bytes did not match Content-Range",
-        ));
-    }
-    let sha_state = sha.to_base64();
-    let actual_hex = sha.finalize_hex();
-    if actual_hex != hex {
-        if !extra_keys.is_empty() {
-            let _ = bucket.delete_multiple(extra_keys).await;
-        }
-        return Err(oci_err(400, "DIGEST_INVALID", "blob digest mismatch"));
-    }
 
     let plan = match storage_call(
         req,
@@ -1744,6 +1862,9 @@ async fn handle_upload_finalize(
             expected_revision: revision,
             extra_chunks: extra_parts,
             new_sha_state_b64: sha_state,
+            final_chunk_offset: fc_offset,
+            final_chunk_len: fc_len,
+            final_chunk_sha256: fc_sha256,
         },
     )
     .await

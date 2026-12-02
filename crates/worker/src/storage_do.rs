@@ -66,7 +66,7 @@ pub(crate) const SCHEMA: &[&str] = &[
     "CREATE INDEX registry_manifest_refs_target ON registry_manifest_refs(ref_kind,ref_digest)",
     "CREATE TABLE catalog_forks(op TEXT PRIMARY KEY, source TEXT NOT NULL, target TEXT NOT NULL, revision TEXT NOT NULL)",
     "CREATE TABLE inventory_cursors(prefix TEXT PRIMARY KEY,cursor TEXT)",
-    "CREATE TABLE registry_uploads(upload_id TEXT PRIMARY KEY,repo TEXT NOT NULL,owner TEXT NOT NULL,received_bytes INTEGER NOT NULL,part_count INTEGER NOT NULL,sha_state_b64 TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'open',revision INTEGER NOT NULL DEFAULT 0,digest TEXT,ordered_parts TEXT,created_at INTEGER NOT NULL,expires INTEGER NOT NULL)",
+    "CREATE TABLE registry_uploads(upload_id TEXT PRIMARY KEY,repo TEXT NOT NULL,owner TEXT NOT NULL,received_bytes INTEGER NOT NULL,part_count INTEGER NOT NULL,sha_state_b64 TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'open',revision INTEGER NOT NULL DEFAULT 0,digest TEXT,ordered_parts TEXT,final_chunk_offset INTEGER,final_chunk_len INTEGER,final_chunk_sha256 TEXT,created_at INTEGER NOT NULL,expires INTEGER NOT NULL)",
     "CREATE TABLE registry_upload_chunks(upload_id TEXT NOT NULL,part_idx INTEGER NOT NULL,offset INTEGER NOT NULL,len INTEGER NOT NULL,r2_key TEXT NOT NULL,PRIMARY KEY(upload_id,part_idx))",
     "CREATE TABLE registry_pending_deletes(r2_key TEXT PRIMARY KEY,in_flight INTEGER NOT NULL,delete_after INTEGER NOT NULL DEFAULT 0)",
 ];
@@ -840,10 +840,16 @@ impl StorageVolume {
             .filter_map(|obj| obj.key().strip_prefix(&prefix).map(str::to_owned))
             .collect();
         tx(&self.state, move |db| {
+            let now = auth::now();
             for id in ids {
                 if digest_from_hex(&id).is_ok() {
-                    db.run("INSERT OR IGNORE INTO gc_pending_deletes SELECT ?1,0,?2 WHERE NOT EXISTS(SELECT 1 FROM packs WHERE pack_id=?1) AND NOT EXISTS(SELECT 1 FROM registry_blobs WHERE digest=?1)",
-                        vec![text(&id),int(auth::now()+retain)]);
+                    db.run(
+                        "INSERT OR IGNORE INTO gc_pending_deletes SELECT ?1,0,?2
+                         WHERE NOT EXISTS(SELECT 1 FROM packs WHERE pack_id=?1)
+                           AND NOT EXISTS(SELECT 1 FROM registry_blobs WHERE digest=?1)
+                           AND NOT EXISTS(SELECT 1 FROM staging_pins WHERE pack_id=?1 AND expires>?3)",
+                        vec![text(&id), int(now.saturating_add(retain)), int(now)],
+                    );
                 }
             }
             db.run("UPDATE schema_meta SET inventory_cursor=?",vec![next.as_deref().into()]);

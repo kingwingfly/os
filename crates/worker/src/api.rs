@@ -545,6 +545,7 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
             | "/internal/service-auth/verify-registry-basic"
             | "/internal/service-auth/verify-registry-bearer"
             | "/internal/relay-identity"
+            | "/internal/relay-check"
             | "/internal/identity"
             | "/internal/revoke"
             | "/internal/tell",
@@ -1147,9 +1148,15 @@ pub async fn register(
                 hash,
             },
         );
-        // Its home is /guest/NAME, made as useradd -m makes one, or not at all.
+        // Provision OS Login profile and create home owned by the canonical OS Login POSIX UID/GID
+        // so CloudFS mounts (`authorize_sysroot`) can immediately access the new user's home.
+        let profile = crate::iam::ensure_oslogin_profile(db, uid);
+        let (home_uid, home_gid) = profile
+            .as_ref()
+            .map(|p| (p.posix_uid, p.posix_gid))
+            .unwrap_or((uid, gid));
         if create_home {
-            db.set_node(&home, &Node::directory(uid, gid, 0o700));
+            db.set_node(&home, &Node::directory(home_uid, home_gid, 0o700));
         }
         let (mut body, token) = auth::issue(db, key.as_deref(), uid);
         body["home"] = json!(home);

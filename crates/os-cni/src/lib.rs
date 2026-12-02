@@ -5,6 +5,7 @@
 
 pub mod http;
 pub mod ipam;
+pub mod keepalive;
 pub mod netns;
 pub mod spec;
 
@@ -93,6 +94,16 @@ impl<C: ClusterStore> OsCniPlugin<C> {
         match cmd {
             CniCommand::Version => unreachable!(),
             CniCommand::Add => {
+                if driver.driver_name() == "linux-tun"
+                    && !cfg.allow_unmanaged_lease
+                    && !crate::keepalive::keepalive_lock_held(&cfg.state_dir)?
+                {
+                    return Err(CniError::new(
+                        crate::spec::CNI_ERR_TRY_AGAIN_LATER,
+                        "node CNI lease keepalive daemon is not running",
+                        "run `os-cni keepalive` against stateDir so persisted linux-tun interfaces renew their IPAM leases and self-fence on expiry",
+                    ));
+                }
                 let static_ip = cfg.requested_static_ip(env)?;
                 if let Some(existing) = &local {
                     check_ipam(self.store.as_ref(), &self.grant, existing, now).await?;

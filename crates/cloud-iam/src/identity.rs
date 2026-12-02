@@ -469,6 +469,7 @@ pub struct ValidatedJwtClaims {
 }
 
 /// Validate standard JWT claims (`iss`, `sub`, `aud`, `exp`, `nbf`, `iat`) with bounded clock skew.
+/// Preserves exact untrimmed `iss`, `sub`, and `jti` strings so distinct signed identities never collapse.
 pub fn validate_jwt_claims(
     claims: &Value,
     expected_iss: Option<&str>,
@@ -479,7 +480,6 @@ pub fn validate_jwt_claims(
     let iss = claims
         .get("iss")
         .and_then(Value::as_str)
-        .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or("JWT missing 'iss' claim")?
         .to_owned();
@@ -491,7 +491,6 @@ pub fn validate_jwt_claims(
     let sub = claims
         .get("sub")
         .and_then(Value::as_str)
-        .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or("JWT missing 'sub' claim")?
         .to_owned();
@@ -540,7 +539,6 @@ pub fn validate_jwt_claims(
     let jti = claims
         .get("jti")
         .and_then(Value::as_str)
-        .map(str::trim)
         .filter(|s| !s.is_empty() && s.len() <= 128)
         .map(str::to_owned);
     let email = claims
@@ -575,6 +573,75 @@ pub fn validate_jwt_claims(
         preferred_username,
         groups,
     })
+}
+
+/// Validate OpenID Connect Core 1.0 §3.1.3.7 ID Token claims:
+/// - Exact untrimmed `iss == expected_iss` and non-empty untrimmed `sub`.
+/// - Required `exp` (unexpired) and required `iat` (not in future beyond skew), plus optional `nbf`.
+/// - `aud` MUST contain `client_id`, and every additional audience MUST be in `trusted_extra_audiences`.
+/// - If `aud` has multiple entries (or any entry != `client_id`), `azp` MUST be present and equal `client_id`.
+/// - If `azp` is present at all, it MUST equal `client_id`.
+pub fn validate_oidc_id_token_claims(
+    claims: &Value,
+    expected_iss: &str,
+    client_id: &str,
+    trusted_extra_audiences: &[&str],
+    group_claim_name: Option<&str>,
+    now_sec: u64,
+) -> Result<ValidatedJwtClaims, String> {
+    if expected_iss.is_empty() {
+        return Err("Empty configured issuer".into());
+    }
+    if client_id.is_empty() {
+        return Err("Empty configured OIDC client_id".into());
+    }
+    let validated = validate_jwt_claims(claims, Some(expected_iss), None, group_claim_name, now_sec)?;
+    if validated.iat.is_none() {
+        return Err("OIDC ID token missing required numeric 'iat' claim".into());
+    }
+
+    let aud_list: Vec<&str> = match claims.get("aud") {
+        Some(Value::String(s)) if !s.is_empty() => vec![s.as_str()],
+        Some(Value::Array(arr)) if !arr.is_empty() => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("OIDC ID token 'aud' array must contain non-empty strings")?;
+                out.push(s);
+            }
+            out
+        }
+        _ => return Err("OIDC ID token missing valid 'aud' claim".into()),
+    };
+
+    if !aud_list.contains(&client_id) {
+        return Err("OIDC ID token 'aud' claim does not contain configured client_id".into());
+    }
+    for &aud in &aud_list {
+        if aud != client_id && !trusted_extra_audiences.contains(&aud) {
+            return Err("OIDC ID token 'aud' claim contains untrusted audience".into());
+        }
+    }
+
+    let multi_aud = aud_list.len() > 1 || aud_list.iter().any(|&a| a != client_id);
+    match claims.get("azp") {
+        Some(Value::String(azp)) => {
+            if azp != client_id {
+                return Err("OIDC ID token 'azp' claim does not match configured client_id".into());
+            }
+        }
+        Some(_) => return Err("OIDC ID token 'azp' claim must be a string".into()),
+        None if multi_aud => {
+            return Err(
+                "OIDC ID token with multiple audiences requires 'azp' matching client_id".into(),
+            );
+        }
+        None => {}
+    }
+
+    Ok(validated)
 }
 
 /// Select matching public JWK(s) from a JWKS document (`{ "keys": [...] }`) or single JWK object.
@@ -978,5 +1045,129 @@ mod tests {
             now
         )
         .is_err());
+
+        // Untrimmed iss/sub must never collapse distinct signed identities.
+        assert!(validate_jwt_claims(
+            &json!({"iss": " https://expected ", "sub": "u", "exp": now + 60}),
+            Some("https://expected"),
+            None,
+            None,
+            now
+        )
+        .is_err());
+        let padded_sub = validate_jwt_claims(
+            &json!({"iss": "https://expected", "sub": " u ", "exp": now + 60}),
+            Some("https://expected"),
+            None,
+            None,
+            now,
+        )
+        .unwrap();
+        assert_eq!(padded_sub.sub, " u ");
+    }
+
+    #[test]
+    fn oidc_id_token_validation_enforces_exact_identities_iat_client_id_and_azp() {
+        let now = 1_700_000_000u64;
+        let iss = "https://idp.example.com";
+        let client_id = "client-123";
+
+        // Valid single-audience ID token.
+        let ok_single = json!({
+            "iss": iss,
+            "sub": "alice",
+            "aud": client_id,
+            "exp": now + 300,
+            "iat": now - 10,
+        });
+        let v = validate_oidc_id_token_claims(&ok_single, iss, client_id, &[], None, now).unwrap();
+        assert_eq!(v.iss, iss);
+        assert_eq!(v.sub, "alice");
+        assert_eq!(v.iat, Some(now - 10));
+
+        // Missing iat rejected.
+        let no_iat = json!({"iss": iss, "sub": "alice", "aud": client_id, "exp": now + 300});
+        assert!(validate_oidc_id_token_claims(&no_iat, iss, client_id, &[], None, now).is_err());
+
+        // Audience missing client_id rejected (even if trusted_extra_audiences matches).
+        let wrong_aud = json!({
+            "iss": iss,
+            "sub": "alice",
+            "aud": "extra-aud",
+            "exp": now + 300,
+            "iat": now,
+        });
+        assert!(
+            validate_oidc_id_token_claims(&wrong_aud, iss, client_id, &["extra-aud"], None, now)
+                .is_err()
+        );
+
+        // Multi-audience with untrusted extra audience rejected.
+        let untrusted_extra = json!({
+            "iss": iss,
+            "sub": "alice",
+            "aud": [client_id, "other-client"],
+            "azp": client_id,
+            "exp": now + 300,
+            "iat": now,
+        });
+        assert!(
+            validate_oidc_id_token_claims(&untrusted_extra, iss, client_id, &[], None, now)
+                .is_err()
+        );
+
+        // Multi-audience with trusted extra audience but missing azp rejected.
+        let missing_azp = json!({
+            "iss": iss,
+            "sub": "alice",
+            "aud": [client_id, "api-aud"],
+            "exp": now + 300,
+            "iat": now,
+        });
+        assert!(
+            validate_oidc_id_token_claims(&missing_azp, iss, client_id, &["api-aud"], None, now)
+                .is_err()
+        );
+
+        // Multi-audience with trusted extra audience and mismatched azp rejected.
+        let bad_azp = json!({
+            "iss": iss,
+            "sub": "alice",
+            "aud": [client_id, "api-aud"],
+            "azp": "other-client",
+            "exp": now + 300,
+            "iat": now,
+        });
+        assert!(
+            validate_oidc_id_token_claims(&bad_azp, iss, client_id, &["api-aud"], None, now)
+                .is_err()
+        );
+
+        // Single-audience with mismatched azp rejected.
+        let single_bad_azp = json!({
+            "iss": iss,
+            "sub": "alice",
+            "aud": client_id,
+            "azp": "other-client",
+            "exp": now + 300,
+            "iat": now,
+        });
+        assert!(
+            validate_oidc_id_token_claims(&single_bad_azp, iss, client_id, &[], None, now).is_err()
+        );
+
+        // Multi-audience with trusted extra audience and matching azp accepted.
+        let ok_multi = json!({
+            "iss": iss,
+            "sub": "alice",
+            "aud": [client_id, "api-aud"],
+            "azp": client_id,
+            "exp": now + 300,
+            "iat": now,
+        });
+        assert!(
+            validate_oidc_id_token_claims(&ok_multi, iss, client_id, &["api-aud"], None, now)
+                .is_ok()
+        );
     }
 }

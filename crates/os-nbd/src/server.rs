@@ -2,14 +2,15 @@
 
 use crate::proto::{
     DEFAULT_HANDSHAKE_TIMEOUT, MAX_HANDSHAKE_OPTIONS, MAX_NBD_IO_BYTES, MAX_OPTION_LEN,
-    NBD_CMD_DISC, NBD_CMD_FLAG_FUA, NBD_CMD_FLUSH, NBD_CMD_READ, NBD_CMD_TRIM, NBD_CMD_WRITE,
-    NBD_CMD_WRITE_ZEROES, NBD_EINVAL, NBD_EIO, NBD_ENOSPC, NBD_EOVERFLOW, NBD_EPERM,
-    NBD_FLAG_C_FIXED_NEWSTYLE, NBD_FLAG_C_NO_ZEROES, NBD_FLAG_FIXED_NEWSTYLE, NBD_FLAG_HAS_FLAGS,
-    NBD_FLAG_NO_ZEROES, NBD_FLAG_READ_ONLY, NBD_FLAG_SEND_FLUSH, NBD_FLAG_SEND_FUA,
-    NBD_FLAG_SEND_TRIM, NBD_FLAG_SEND_WRITE_ZEROES, NBD_OK, NBD_OPT_ABORT, NBD_OPT_EXPORT_NAME,
-    NBD_OPT_GO, NBD_OPT_INFO, NBD_OPT_LIST, NBD_REP_ACK, NBD_REP_ERR_INVALID, NBD_REP_ERR_UNKNOWN,
-    NBD_REP_ERR_UNSUP, NBD_REP_INFO, NBD_REP_SERVER, encode_info_block_size, encode_info_export,
-    encode_info_name, errno_to_nbd_error, read_client_option, read_request,
+    NBD_CMD_DISC, NBD_CMD_FLAG_FUA, NBD_CMD_FLAG_NO_HOLE, NBD_CMD_FLUSH, NBD_CMD_READ,
+    NBD_CMD_TRIM, NBD_CMD_WRITE, NBD_CMD_WRITE_ZEROES, NBD_EINVAL, NBD_EIO, NBD_ENOSPC,
+    NBD_EOVERFLOW, NBD_EPERM, NBD_FLAG_C_FIXED_NEWSTYLE, NBD_FLAG_C_NO_ZEROES,
+    NBD_FLAG_FIXED_NEWSTYLE, NBD_FLAG_HAS_FLAGS, NBD_FLAG_NO_ZEROES, NBD_FLAG_READ_ONLY,
+    NBD_FLAG_SEND_FLUSH, NBD_FLAG_SEND_FUA, NBD_FLAG_SEND_TRIM, NBD_FLAG_SEND_WRITE_ZEROES,
+    NBD_OK, NBD_OPT_ABORT, NBD_OPT_EXPORT_NAME, NBD_OPT_GO, NBD_OPT_INFO, NBD_OPT_LIST,
+    NBD_REP_ACK, NBD_REP_ERR_INVALID, NBD_REP_ERR_UNKNOWN, NBD_REP_ERR_UNSUP, NBD_REP_INFO,
+    NBD_REP_SERVER, encode_info_block_size, encode_info_export, encode_info_name,
+    errno_to_nbd_error, read_client_option, read_request_with_header_timeout,
     write_newstyle_greeting, write_option_reply,
 };
 use abi::Errno;
@@ -315,6 +316,7 @@ enum ActorCmd {
         offset: u64,
         len: u64,
         fua: bool,
+        no_hole: bool,
         reply: oneshot::Sender<Result<(), Errno>>,
     },
     MarkFenced,
@@ -416,12 +418,23 @@ impl NbdVolumeActorHandle {
     }
 
     pub async fn write_zeroes(&self, offset: u64, len: u64, fua: bool) -> Result<(), Errno> {
+        self.write_zeroes_with_flags(offset, len, fua, false).await
+    }
+
+    pub async fn write_zeroes_with_flags(
+        &self,
+        offset: u64,
+        len: u64,
+        fua: bool,
+        no_hole: bool,
+    ) -> Result<(), Errno> {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(ActorCmd::WriteZeroes {
                 offset,
                 len,
                 fua,
+                no_hole,
                 reply,
             })
             .await
@@ -441,11 +454,14 @@ impl NbdVolumeActorHandle {
 /// Optional callback fired whenever the NBD raw-block actor detects fencing (`ESTALE`).
 pub type OnFencedCallback = Arc<dyn Fn() + Send + Sync>;
 
+/// Optional thread-safe lease/fence validator checked before every mutating NBD operation.
+pub type FenceValidator = Arc<dyn Fn() -> Result<(), Errno> + Send + Sync>;
+
 /// Spawn a `!Send` [`RawBlockVolume`] actor onto the active `tokio::task::LocalSet`.
 pub fn spawn_raw_volume_actor_on_local<H: HeadStore + 'static, P: PackStore + 'static>(
     vol: Rc<RawBlockVolume<H, P>>,
 ) -> NbdVolumeActorHandle {
-    spawn_raw_volume_actor_on_local_with_fence(vol, None, None)
+    spawn_raw_volume_actor_on_local_with_validator(vol, None, None, None)
 }
 
 /// Spawn a `!Send` [`RawBlockVolume`] actor onto the active `tokio::task::LocalSet`, propagating
@@ -457,6 +473,20 @@ pub fn spawn_raw_volume_actor_on_local_with_fence<
     vol: Rc<RawBlockVolume<H, P>>,
     external_fence_flag: Option<Arc<AtomicBool>>,
     on_fenced: Option<OnFencedCallback>,
+) -> NbdVolumeActorHandle {
+    spawn_raw_volume_actor_on_local_with_validator(vol, external_fence_flag, on_fenced, None)
+}
+
+/// Spawn a `!Send` [`RawBlockVolume`] actor onto the active `tokio::task::LocalSet`, enforcing an
+/// authoritative `fence_validator` (e.g. monotonic lease deadline) prior to every mutation.
+pub fn spawn_raw_volume_actor_on_local_with_validator<
+    H: HeadStore + 'static,
+    P: PackStore + 'static,
+>(
+    vol: Rc<RawBlockVolume<H, P>>,
+    external_fence_flag: Option<Arc<AtomicBool>>,
+    on_fenced: Option<OnFencedCallback>,
+    fence_validator: Option<FenceValidator>,
 ) -> NbdVolumeActorHandle {
     let info = vol.info();
     let fenced = Arc::new(AtomicBool::new(info.fenced));
@@ -472,6 +502,27 @@ pub fn spawn_raw_volume_actor_on_local_with_fence<
             if let Some(ref cb) = on_fenced {
                 cb();
             }
+        };
+        let check_write_fence = || -> Result<(), Errno> {
+            if fenced_actor.load(Ordering::SeqCst)
+                || external_fence_flag
+                    .as_ref()
+                    .is_some_and(|ext| ext.load(Ordering::SeqCst))
+            {
+                vol.mark_fenced();
+                trip_fence();
+                return Err(Errno::ESTALE);
+            }
+            if let Some(ref validator) = fence_validator
+                && let Err(e) = validator()
+            {
+                if e == Errno::ESTALE {
+                    vol.mark_fenced();
+                    trip_fence();
+                }
+                return Err(e);
+            }
+            Ok(())
         };
         while let Some(cmd) = rx.recv().await {
             if fenced_actor.load(Ordering::SeqCst) {
@@ -493,9 +544,15 @@ pub fn spawn_raw_volume_actor_on_local_with_fence<
                     fua,
                     reply,
                 } => {
-                    let mut res = vol.write_at(offset, &data).await.map(|_| ());
+                    let mut res = check_write_fence();
+                    if res.is_ok() {
+                        res = vol.write_at(offset, &data).await.map(|_| ());
+                    }
                     if res.is_ok() && fua {
-                        res = vol.flush().await.map(|_| ());
+                        res = check_write_fence();
+                        if res.is_ok() {
+                            res = vol.flush().await.map(|_| ());
+                        }
                     }
                     if res == Err(Errno::ESTALE) || vol.fencing_state().fenced {
                         trip_fence();
@@ -503,7 +560,10 @@ pub fn spawn_raw_volume_actor_on_local_with_fence<
                     let _ = reply.send(res);
                 }
                 ActorCmd::Flush { reply } => {
-                    let res = vol.flush().await.map(|_| ());
+                    let res = match check_write_fence() {
+                        Ok(()) => vol.flush().await.map(|_| ()),
+                        Err(e) => Err(e),
+                    };
                     if res == Err(Errno::ESTALE) || vol.fencing_state().fenced {
                         trip_fence();
                     }
@@ -515,9 +575,15 @@ pub fn spawn_raw_volume_actor_on_local_with_fence<
                     fua,
                     reply,
                 } => {
-                    let mut res = vol.trim(offset, len).await;
+                    let mut res = check_write_fence();
+                    if res.is_ok() {
+                        res = vol.trim(offset, len).await;
+                    }
                     if res.is_ok() && fua {
-                        res = vol.flush().await.map(|_| ());
+                        res = check_write_fence();
+                        if res.is_ok() {
+                            res = vol.flush().await.map(|_| ());
+                        }
                     }
                     if res == Err(Errno::ESTALE) || vol.fencing_state().fenced {
                         trip_fence();
@@ -528,11 +594,40 @@ pub fn spawn_raw_volume_actor_on_local_with_fence<
                     offset,
                     len,
                     fua,
+                    no_hole,
                     reply,
                 } => {
-                    let mut res = vol.write_zeroes(offset, len).await;
+                    let mut res = check_write_fence();
+                    if res.is_ok() {
+                        if no_hole {
+                            // Full provisioning requested (`NBD_CMD_FLAG_NO_HOLE`): write explicit
+                            // allocated zero bytes instead of punching sparse holes.
+                            const ZERO_CHUNK: usize = 64 * 1024;
+                            let zeros = vec![0u8; ZERO_CHUNK.min(len as usize)];
+                            let mut cur = offset;
+                            let mut remaining = len;
+                            while remaining > 0 {
+                                let step = (remaining as usize).min(zeros.len());
+                                res = check_write_fence();
+                                if res.is_err() {
+                                    break;
+                                }
+                                res = vol.write_at(cur, &zeros[..step]).await.map(|_| ());
+                                if res.is_err() {
+                                    break;
+                                }
+                                cur = cur.saturating_add(step as u64);
+                                remaining -= step as u64;
+                            }
+                        } else {
+                            res = vol.write_zeroes(offset, len).await;
+                        }
+                    }
                     if res.is_ok() && fua {
-                        res = vol.flush().await.map(|_| ());
+                        res = check_write_fence();
+                        if res.is_ok() {
+                            res = vol.flush().await.map(|_| ());
+                        }
                     }
                     if res == Err(Errno::ESTALE) || vol.fencing_state().fenced {
                         trip_fence();
@@ -628,6 +723,31 @@ impl NbdServerHandle {
         external_fence_flag: Option<Arc<AtomicBool>>,
         on_fenced: Option<OnFencedCallback>,
     ) -> io::Result<Self> {
+        Self::start_unix_native_with_fence_validator(
+            socket_path,
+            store_dir,
+            volume_id,
+            config,
+            mode,
+            external_fence_flag,
+            on_fenced,
+            None,
+        )
+    }
+
+    /// Start an NBD Unix-socket server with an optional `fence_validator` enforced before every
+    /// mutating operation (e.g. monotonic CSI lease deadline check).
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_unix_native_with_fence_validator(
+        socket_path: PathBuf,
+        store_dir: PathBuf,
+        volume_id: VolumeId,
+        config: NbdExportConfig,
+        mode: RawBlockOpenMode,
+        external_fence_flag: Option<Arc<AtomicBool>>,
+        on_fenced: Option<OnFencedCallback>,
+        fence_validator: Option<FenceValidator>,
+    ) -> io::Result<Self> {
         validate_safe_unix_socket_path(&socket_path)?;
         let (ready_tx, ready_rx) =
             std::sync::mpsc::channel::<io::Result<(watch::Sender<bool>, NbdVolumeActorHandle)>>();
@@ -677,14 +797,17 @@ impl NbdServerHandle {
                                 })
                         });
                         let mut raw_cfg = RawBlockConfig::remote_fenced(clock);
-                        if let Some(ref flag) = external_fence_flag {
-                            let flag_c = Arc::clone(flag);
+                        if external_fence_flag.is_some() || fence_validator.is_some() {
+                            let flag_c = external_fence_flag.clone();
+                            let val_c = fence_validator.clone();
                             raw_cfg = raw_cfg.with_fence_validator(Rc::new(move || {
-                                if flag_c.load(Ordering::SeqCst) {
-                                    Err(Errno::ESTALE)
-                                } else {
-                                    Ok(())
+                                if flag_c.as_ref().is_some_and(|f| f.load(Ordering::SeqCst)) {
+                                    return Err(Errno::ESTALE);
                                 }
+                                if let Some(ref v) = val_c {
+                                    v()?;
+                                }
+                                Ok(())
                             }));
                         }
                         let vol = Rc::new(
@@ -692,10 +815,11 @@ impl NbdServerHandle {
                                 .await
                                 .map_err(|e| io::Error::other(format!("open raw volume: {e:?}")))?,
                         );
-                        let actor = spawn_raw_volume_actor_on_local_with_fence(
+                        let actor = spawn_raw_volume_actor_on_local_with_validator(
                             vol,
                             external_fence_flag,
                             on_fenced,
+                            fence_validator,
                         );
                         let (shutdown_tx, shutdown_rx) = watch::channel(false);
                         Ok((listener, shutdown_tx, shutdown_rx, actor))
@@ -977,7 +1101,7 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 }
                 continue;
             }
-            r = io_deadline(IO_TIMEOUT, read_request(&mut stream)) => {
+            r = read_request_with_header_timeout(&mut stream, IO_TIMEOUT) => {
                 match r? {
                     Some(req) => req,
                     None => break,
@@ -986,6 +1110,7 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
         };
 
         let fua = (req.flags & NBD_CMD_FLAG_FUA) != 0;
+        let no_hole = (req.flags & NBD_CMD_FLAG_NO_HOLE) != 0;
         if matches!(req.cmd, NBD_CMD_TRIM | NBD_CMD_WRITE_ZEROES) && req.length > max_io {
             write_simple_reply(&mut stream, NBD_EOVERFLOW, req.handle, None).await?;
             continue;
@@ -993,6 +1118,10 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
         match req.cmd {
             NBD_CMD_DISC => break,
             NBD_CMD_READ => {
+                if req.flags != 0 {
+                    write_simple_reply(&mut stream, NBD_EINVAL, req.handle, None).await?;
+                    continue;
+                }
                 if req.length > max_io {
                     write_simple_reply(&mut stream, NBD_EOVERFLOW, req.handle, None).await?;
                     continue;
@@ -1030,6 +1159,10 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 if !payload.is_empty() {
                     io_deadline(IO_TIMEOUT, stream.read_exact(&mut payload)).await?;
                 }
+                if (req.flags & !NBD_CMD_FLAG_FUA) != 0 {
+                    write_simple_reply(&mut stream, NBD_EINVAL, req.handle, None).await?;
+                    continue;
+                }
                 if actor.is_read_only() {
                     write_simple_reply(&mut stream, NBD_EPERM, req.handle, None).await?;
                     continue;
@@ -1053,7 +1186,7 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 }
             }
             NBD_CMD_FLUSH => {
-                if req.offset != 0 || req.length != 0 {
+                if req.flags != 0 || req.offset != 0 || req.length != 0 {
                     write_simple_reply(&mut stream, NBD_EINVAL, req.handle, None).await?;
                     continue;
                 }
@@ -1072,6 +1205,10 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 }
             }
             NBD_CMD_TRIM => {
+                if (req.flags & !NBD_CMD_FLAG_FUA) != 0 {
+                    write_simple_reply(&mut stream, NBD_EINVAL, req.handle, None).await?;
+                    continue;
+                }
                 if actor.is_read_only() {
                     write_simple_reply(&mut stream, NBD_EPERM, req.handle, None).await?;
                     continue;
@@ -1095,6 +1232,10 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 }
             }
             NBD_CMD_WRITE_ZEROES => {
+                if (req.flags & !(NBD_CMD_FLAG_FUA | NBD_CMD_FLAG_NO_HOLE)) != 0 {
+                    write_simple_reply(&mut stream, NBD_EINVAL, req.handle, None).await?;
+                    continue;
+                }
                 if actor.is_read_only() {
                     write_simple_reply(&mut stream, NBD_EPERM, req.handle, None).await?;
                     continue;
@@ -1108,7 +1249,7 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     continue;
                 }
                 match actor
-                    .write_zeroes(req.offset, u64::from(req.length), fua)
+                    .write_zeroes_with_flags(req.offset, u64::from(req.length), fua, no_hole)
                     .await
                 {
                     Ok(()) => {
@@ -1184,6 +1325,26 @@ mod socket_tests {
                 .kind(),
             io::ErrorKind::TimedOut
         );
+    }
+
+    #[tokio::test]
+    async fn idle_wait_has_no_timeout_while_partial_request_header_times_out() {
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        // Idle stream with zero bytes sent stays pending past the short partial-header timeout.
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(40),
+                read_request_with_header_timeout(&mut reader, Duration::from_millis(10)),
+            )
+            .await
+            .is_err()
+        );
+        // Once the first byte arrives without the rest of the 28-byte header, timeout fires!
+        writer.write_all(&[0x25]).await.unwrap();
+        let err = read_request_with_header_timeout(&mut reader, Duration::from_millis(15))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]

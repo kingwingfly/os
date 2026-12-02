@@ -399,6 +399,69 @@ fn open_input(dir: &Path, slot: &str) -> Result<File, String> {
     Ok(file)
 }
 
+/// Maximum number of input slots staged for a single job.
+pub const MAX_INPUT_SLOTS: usize = ENTRIES_MAX;
+/// Maximum total staged input bytes across all slots for a single job.
+pub const MAX_JOB_STAGED_BYTES: u64 = EXPANDED_MAX;
+/// Maximum total expanded member bytes or built archive output bytes per job.
+pub const MAX_BUILD_OUTPUT_BYTES: u64 = EXPANDED_MAX;
+/// Maximum number of chunk hashes returned in one build/faststart response.
+pub const MAX_CHUNK_HASHES: usize = 65_536;
+
+/// Seekable writer enforcing a hard upper bound on the furthest written offset.
+struct LimitedSeekWriter<W> {
+    inner: W,
+    pos: u64,
+    max_written: u64,
+    limit: u64,
+}
+
+impl<W> LimitedSeekWriter<W> {
+    fn new(inner: W, limit: u64) -> Self {
+        Self {
+            inner,
+            pos: 0,
+            max_written: 0,
+            limit,
+        }
+    }
+
+    fn into_inner(self) -> W {
+        self.inner
+    }
+}
+
+impl<W: Write> Write for LimitedSeekWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let end = self
+            .pos
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| io::Error::other("archive output exceeds byte limit"))?;
+        if end > self.limit {
+            return Err(io::Error::other("archive output exceeds byte limit"));
+        }
+        let n = self.inner.write(buf)?;
+        self.pos = self.pos.saturating_add(n as u64);
+        self.max_written = self.max_written.max(self.pos);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl<W: Seek> Seek for LimitedSeekWriter<W> {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        let next = self.inner.seek(pos)?;
+        if next > self.limit {
+            return Err(io::Error::other("archive output exceeds byte limit"));
+        }
+        self.pos = next;
+        Ok(next)
+    }
+}
+
 /// Build an archive of `inputs`, read from the directory `files`, at `out`; every member is
 /// dated `mtime`. Returns its size.
 pub fn build(
@@ -407,6 +470,26 @@ pub fn build(
     inputs: &[Input],
     files: &Path,
     out: &Path,
+) -> Result<u64, String> {
+    build_with_limits(
+        format,
+        mtime,
+        inputs,
+        files,
+        out,
+        EXPANDED_MAX,
+        MAX_BUILD_OUTPUT_BYTES,
+    )
+}
+
+fn build_with_limits(
+    format: Format,
+    mtime: u64,
+    inputs: &[Input],
+    files: &Path,
+    out: &Path,
+    max_expanded_bytes: u64,
+    max_output_bytes: u64,
 ) -> Result<u64, String> {
     if inputs.len() > ENTRIES_MAX {
         return Err("too many archive inputs".into());
@@ -419,7 +502,11 @@ pub fn build(
             }
         }
     }
-    let writer = BufWriter::new(File::create(out).map_err(err)?);
+    let mut expanded_bytes = 0u64;
+    let writer = LimitedSeekWriter::new(
+        BufWriter::new(File::create(out).map_err(err)?),
+        max_output_bytes,
+    );
     let open = |input: &Input| -> Result<File, String> {
         let name = input
             .file
@@ -451,12 +538,28 @@ pub fn build(
                         .compression_method(zip::CompressionMethod::Deflated)
                         .compression_level(Some(i64::from(LEVEL)))
                 };
+                let left = max_expanded_bytes.saturating_sub(expanded_bytes);
+                let file = open(input)?;
+                let declared = file.metadata().map_err(err)?.len();
+                if declared > left {
+                    return Err("archive expanded inputs exceed byte limit".into());
+                }
                 zip.start_file(input.name.as_str(), options).map_err(err)?;
-                io::copy(&mut BufReader::new(open(input)?), &mut zip).map_err(err)?;
+                let copied = io::copy(&mut BufReader::new(file).take(left + 1), &mut zip)
+                    .map_err(err)?;
+                if copied > left {
+                    return Err("archive expanded inputs exceed byte limit".into());
+                }
+                expanded_bytes = expanded_bytes
+                    .checked_add(copied)
+                    .ok_or("archive expanded inputs exceed byte limit")?;
             }
-            let mut file = zip.finish().map_err(err)?;
-            file.flush().map_err(err)?;
-            let file = file.into_inner().map_err(|e| err(e.error()))?;
+            let mut writer = zip.finish().map_err(err)?;
+            writer.flush().map_err(err)?;
+            let file = writer
+                .into_inner()
+                .into_inner()
+                .map_err(|e| err(e.error()))?;
             size_of(file)
         }
         Format::Tar | Format::Tgz => {
@@ -502,11 +605,19 @@ pub fn build(
                         tar.append_data(&mut header, name, io::empty())
                             .map_err(err)?;
                     } else {
+                        let left = max_expanded_bytes.saturating_sub(expanded_bytes);
                         let file = open(input)?;
+                        let len = file.metadata().map_err(err)?.len();
+                        if len > left {
+                            return Err("archive expanded inputs exceed byte limit".into());
+                        }
                         header.set_entry_type(tar::EntryType::Regular);
-                        header.set_size(file.metadata().map_err(err)?.len());
-                        tar.append_data(&mut header, &input.name, BufReader::new(file))
+                        header.set_size(len);
+                        tar.append_data(&mut header, &input.name, BufReader::new(file).take(len))
                             .map_err(err)?;
+                        expanded_bytes = expanded_bytes
+                            .checked_add(len)
+                            .ok_or("archive expanded inputs exceed byte limit")?;
                     }
                 }
                 tar.finish().map_err(err)?;
@@ -516,7 +627,7 @@ pub fn build(
                 }
             }
             writer.flush().map_err(err)?;
-            size_of(writer.into_inner().map_err(err)?)
+            size_of(writer.into_inner().into_inner().map_err(err)?)
         }
     }
 }
@@ -528,12 +639,30 @@ pub const MIN_CHUNK_SIZE: u64 = 4096;
 
 /// The SHA-256, in hexadecimal, of each `chunk_size` bytes of the file at `path`.
 pub fn chunk_hashes(path: &Path, chunk_size: u64) -> Result<Vec<String>, String> {
+    chunk_hashes_with_limit(path, chunk_size, MAX_BUILD_OUTPUT_BYTES, MAX_CHUNK_HASHES)
+}
+
+fn chunk_hashes_with_limit(
+    path: &Path,
+    chunk_size: u64,
+    max_output_bytes: u64,
+    max_chunks: usize,
+) -> Result<Vec<String>, String> {
     if chunk_size < MIN_CHUNK_SIZE {
         return Err("chunk_size must be at least 4096".into());
     }
-    let mut file = BufReader::new(File::open(path).map_err(err)?);
+    let raw_file = File::open(path).map_err(err)?;
+    let declared_len = raw_file.metadata().map_err(err)?.len();
+    if declared_len > max_output_bytes {
+        return Err("output exceeds byte limit".into());
+    }
+    if declared_len.div_ceil(chunk_size) > max_chunks as u64 {
+        return Err(format!("output exceeds maximum chunk count ({max_chunks})"));
+    }
+    let mut file = BufReader::new(raw_file);
     let mut hashes = Vec::new();
     let mut buffer = vec![0u8; 1 << 16];
+    let mut total_read = 0u64;
     loop {
         let mut hasher = Sha256::new();
         let mut read = 0u64;
@@ -543,11 +672,20 @@ pub fn chunk_hashes(path: &Path, chunk_size: u64) -> Result<Vec<String>, String>
             if n == 0 {
                 break;
             }
+            total_read = total_read
+                .checked_add(n as u64)
+                .ok_or("output exceeds byte limit")?;
+            if total_read > max_output_bytes {
+                return Err("output exceeds byte limit".into());
+            }
             hasher.update(&buffer[..n]);
             read += n as u64;
         }
         if read == 0 {
             break;
+        }
+        if hashes.len() >= max_chunks {
+            return Err(format!("output exceeds maximum chunk count ({max_chunks})"));
         }
         hashes.push(
             hasher
@@ -872,6 +1010,55 @@ mod tests {
             chunk_hashes(&s.path("empty"), MIN_CHUNK_SIZE)
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn repeated_members_and_chunk_hashes_respect_aggregate_budgets() {
+        let s = Scratch::new("budgets");
+        // Incompressible bytes so even gzip output exceeds the small output cap below.
+        let mut payload = Vec::with_capacity(1024);
+        let mut x = 0x1234_5678u32;
+        for _ in 0..1024 {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            payload.push((x >> 24) as u8);
+        }
+        fs::write(s.path("in/0"), &payload).unwrap();
+        let make = |name: &str| Input {
+            name: name.into(),
+            file: Some("0".into()),
+            mode: 0o644,
+            owner: "alice".into(),
+            group: "team".into(),
+            uid: 1000,
+            gid: 1000,
+            store: true,
+            symlink: None,
+            hardlink: None,
+        };
+        let repeated = vec![make("a"), make("b"), make("c")];
+        for format in [Format::Zip, Format::Tar, Format::Tgz] {
+            // 3 * 1024 = 3072 > 2048 expanded limit must be rejected even though slot 0 is only 1024B.
+            assert!(
+                build_with_limits(format, 1_761_400_000, &repeated, &s.path("in"), &s.path("out"), 2048, 65_536)
+                    .is_err(),
+                "expected expanded budget rejection for {format:?}"
+            );
+            // Output byte cap must reject even when expanded input bytes are within limit.
+            assert!(
+                build_with_limits(format, 1_761_400_000, &[make("a")], &s.path("in"), &s.path("out"), 65_536, 512)
+                    .is_err(),
+                "expected output byte cap rejection for {format:?}"
+            );
+        }
+        // Chunk hash vector count cap must reject excessive chunk counts.
+        fs::write(s.path("chunks.bin"), vec![1u8; (MIN_CHUNK_SIZE * 4) as usize]).unwrap();
+        assert!(chunk_hashes_with_limit(&s.path("chunks.bin"), MIN_CHUNK_SIZE, 65_536, 3).is_err());
+        assert_eq!(
+            chunk_hashes_with_limit(&s.path("chunks.bin"), MIN_CHUNK_SIZE, 65_536, 4)
+                .unwrap()
+                .len(),
+            4
         );
     }
 }

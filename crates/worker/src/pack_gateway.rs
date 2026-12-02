@@ -90,6 +90,8 @@ pub(crate) async fn verify_with_volume(
             pid: None,
             write: false,
             bytes: 0,
+            settle_admitted: false,
+            instance_id: None,
         },
     )
     .await
@@ -214,6 +216,8 @@ async fn paced_stream(
         pid: None,
         write,
         bytes: 0,
+        settle_admitted: false,
+        instance_id: None,
     };
     paced_stream_io(env, io, stream, len).await
 }

@@ -7,10 +7,10 @@
 //! - Lease keepalive + local monotonic self-fencing watchdog.
 
 use crate::controller::{ClockFn, system_clock_secs};
-use crate::fencing::{CsiVolumeKind, sha256_hex, verify_volume_fence};
+use crate::fencing::{CsiVolumeKind, sha256_hex, verify_volume_fence_with_ttl};
 use crate::fuse_cowfs::{
-    FuseControlCmd, FuseCowFsSession, mount_via_fusermount3, serve_fuse_fd_with_control,
-    unmount_via_fusermount3,
+    FuseControlCmd, FuseCowFsSession, mount_via_fusermount3_with_options,
+    serve_fuse_fd_with_control, unmount_via_fusermount3,
 };
 use crate::spec::*;
 use crate::{CSI_DRIVER_NAME, CSI_DRIVER_VERSION};
@@ -137,11 +137,95 @@ pub fn check_fence_state_file(
     Ok(())
 }
 
+/// Monotonic conservative lease deadline shared across the expiry enforcer, keepalive renewer,
+/// FUSE3 session, `CowFs` host actor, and `os-nbd` block server (`CLOUD2-P1-13`).
+struct LeaseDeadline {
+    origin: Instant,
+    /// Nanoseconds after `origin` at which the local writer MUST self-fence (`0` = expired).
+    deadline_nanos: AtomicU64,
+}
+
+impl LeaseDeadline {
+    fn conservative_ttl(remaining_ttl_secs: u64) -> Duration {
+        let margin = if remaining_ttl_secs >= 10 {
+            (remaining_ttl_secs / 4).clamp(2, 5)
+        } else if remaining_ttl_secs >= 3 {
+            1
+        } else {
+            0
+        };
+        Duration::from_secs(remaining_ttl_secs.saturating_sub(margin))
+    }
+
+    fn new(rpc_start: Instant, remaining_ttl_secs: u64) -> Self {
+        let ttl = Self::conservative_ttl(remaining_ttl_secs);
+        let nanos = u64::try_from(ttl.as_nanos()).unwrap_or(u64::MAX);
+        Self {
+            origin: rpc_start,
+            deadline_nanos: AtomicU64::new(nanos),
+        }
+    }
+
+    fn extend(&self, rpc_start: Instant, remaining_ttl_secs: u64) {
+        let ttl = Self::conservative_ttl(remaining_ttl_secs);
+        let base_nanos = rpc_start
+            .checked_duration_since(self.origin)
+            .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        let next = base_nanos.saturating_add(u64::try_from(ttl.as_nanos()).unwrap_or(u64::MAX));
+        let _ = self
+            .deadline_nanos
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                if cur == 0 { None } else { Some(cur.max(next)) }
+            });
+    }
+
+    fn expire_now(&self) {
+        self.deadline_nanos.store(0, Ordering::SeqCst);
+    }
+
+    fn is_expired(&self) -> bool {
+        let dl = self.deadline_nanos.load(Ordering::SeqCst);
+        if dl == 0 {
+            return true;
+        }
+        let elapsed = u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        elapsed >= dl
+    }
+
+    fn time_until_deadline(&self) -> Option<Duration> {
+        let dl = self.deadline_nanos.load(Ordering::SeqCst);
+        if dl == 0 {
+            return None;
+        }
+        let elapsed = u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        if elapsed >= dl {
+            None
+        } else {
+            Some(Duration::from_nanos(dl - elapsed))
+        }
+    }
+}
+
+/// Lifecycle state persisted on [`PublishedVolumeDescriptor`] so a mid-publish crash is
+/// recoverable on retry or unpublish (`CLOUD2-P1-14`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PublicationState {
+    Publishing,
+    #[default]
+    Published,
+}
+
 /// Published volume descriptor stored strictly in `$NODE_STATE/published/<hash>.json` (NEVER in
 /// the user volume root) so `containerd-shim-os-v1` and node diagnostics can locate the live
 /// fenced backing volume or NBD socket without polluting guest filesystem contents.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublishedVolumeDescriptor {
+    #[serde(default)]
+    pub state: PublicationState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_id: Option<u64>,
     pub volume_id: String,
     pub volume_kind: CsiVolumeKind,
     pub store_dir: PathBuf,
@@ -208,10 +292,18 @@ pub fn read_published_descriptor(
     validate_node_path(&path.to_string_lossy(), Some(root))?;
     let desc: Option<PublishedVolumeDescriptor> =
         read_state(&path).map_err(|e| CsiError::internal(format!("read publication: {e}")))?;
-    if desc.as_ref().is_some_and(|d| d.target_path != target) {
-        return Err(CsiError::failed_precondition(
-            "persisted target path mismatch",
-        ));
+    if let Some(ref d) = desc {
+        if d.target_path != target {
+            return Err(CsiError::failed_precondition(
+                "persisted target path mismatch",
+            ));
+        }
+        if !matches!(d.stage_backend.as_str(), "shim" | "fuse3") {
+            return Err(CsiError::failed_precondition(format!(
+                "unsupported publication stage_backend '{}'",
+                d.stage_backend
+            )));
+        }
     }
     Ok(desc)
 }
@@ -292,6 +384,9 @@ pub struct CsiNodeConfig {
     pub default_store_dir: PathBuf,
     pub allowed_mount_root: Option<PathBuf>,
     pub stage_mode: StageMode,
+    /// Opt-in `allow_other` for privileged/kubelet FUSE3 CSI mounts (default `false` so
+    /// rootless hosts without `/etc/fuse.conf` `user_allow_other` keep working, `CLOUD2-P2-14`).
+    pub fuse_allow_other: bool,
     pub max_volumes_per_node: i64,
     pub clock: ClockFn,
     pub keepalive_interval_override: Option<Duration>,
@@ -313,6 +408,7 @@ impl CsiNodeConfig {
             default_store_dir,
             allowed_mount_root: None,
             stage_mode: StageMode::Auto,
+            fuse_allow_other: false,
             max_volumes_per_node: 64,
             clock: system_clock_secs(),
             keepalive_interval_override: None,
@@ -430,6 +526,7 @@ impl CowFsActorHandle {
         readonly: bool,
         writer_mode: WriterMode,
         fence_flag: Arc<AtomicBool>,
+        lease_deadline: Arc<LeaseDeadline>,
         fence_file: PathBuf,
         fence_state_base: FenceStateFile,
         handoff_socket: Option<PathBuf>,
@@ -555,9 +652,20 @@ impl CowFsActorHandle {
 
                     let trip_fence = || {
                         actor_fence.store(true, Ordering::SeqCst);
+                        lease_deadline.expire_now();
                         let mut st = fence_state_base.clone();
                         st.fenced = true;
                         let _ = write_fence_state_file(&fence_file, &st);
+                    };
+                    let check_fenced = || -> bool {
+                        if actor_fence.load(Ordering::SeqCst) {
+                            return true;
+                        }
+                        if lease_deadline.is_expired() {
+                            trip_fence();
+                            return true;
+                        }
+                        false
                     };
 
                     let mut handed_off = false;
@@ -571,7 +679,7 @@ impl CowFsActorHandle {
                             } => {
                                 let res = if readonly {
                                     Err(Errno::EROFS)
-                                } else if actor_fence.load(Ordering::SeqCst) {
+                                } else if check_fenced() {
                                     Err(Errno::ESTALE)
                                 } else if let Some(ref fs) = fs_opt {
                                     let res = match write_cowfs_rel_file(fs, &rel_path, &bytes)
@@ -600,7 +708,7 @@ impl CowFsActorHandle {
                             CowFsActorCmd::Flush { reply } => {
                                 let res = if readonly {
                                     Ok(())
-                                } else if actor_fence.load(Ordering::SeqCst) {
+                                } else if check_fenced() {
                                     Err(Errno::ESTALE)
                                 } else if handed_off {
                                     Err(Errno::EBUSY)
@@ -632,7 +740,7 @@ impl CowFsActorHandle {
                             CowFsActorCmd::HandoffAcquire { reply } => {
                                 let res = if readonly {
                                     Err(Errno::EROFS)
-                                } else if actor_fence.load(Ordering::SeqCst) {
+                                } else if check_fenced() {
                                     Err(Errno::ESTALE)
                                 } else if handed_off {
                                     Err(Errno::EBUSY)
@@ -880,14 +988,16 @@ impl FuseDaemonHandle {
         store_dir: PathBuf,
         volume_id: VolumeId,
         readonly: bool,
+        allow_other: bool,
         writer_mode: WriterMode,
         fence_flag: Arc<AtomicBool>,
+        lease_deadline: Arc<LeaseDeadline>,
         fence_file: PathBuf,
         fence_state_base: FenceStateFile,
         handoff_socket: Option<PathBuf>,
         clock: ClockFn,
     ) -> std::io::Result<Self> {
-        let fd = mount_via_fusermount3(&mountpoint, &volume_id.0, readonly)?;
+        let fd = mount_via_fusermount3_with_options(&mountpoint, &volume_id.0, readonly, allow_other)?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop);
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<FuseControlCmd>();
@@ -1011,13 +1121,16 @@ impl FuseDaemonHandle {
                     let _ = ready_tx.send(Ok(()));
                     let ff = fence_file.clone();
                     let fsb = fence_state_base.clone();
-                    let session = FuseCowFsSession::new(fs, fence_flag.clone()).with_on_fenced(Arc::new(
-                        move || {
+                    let dl_for_fuse = Arc::clone(&lease_deadline);
+                    let dl_for_cb = Arc::clone(&lease_deadline);
+                    let session = FuseCowFsSession::new(fs, fence_flag.clone())
+                        .with_fence_validator(Arc::new(move || !dl_for_fuse.is_expired()))
+                        .with_on_fenced(Arc::new(move || {
+                            dl_for_cb.expire_now();
                             let mut st = fsb.clone();
                             st.fenced = true;
                             let _ = write_fence_state_file(&ff, &st);
-                        },
-                    ));
+                        }));
                     let served = serve_fuse_fd_with_control(
                         fd,
                         session,
@@ -1122,11 +1235,13 @@ struct StagedVolume {
     block_size: u32,
     capacity_bytes: u64,
     fence_flag: Arc<AtomicBool>,
+    lease_deadline: Arc<LeaseDeadline>,
     fence_file: PathBuf,
     handoff_socket: Option<PathBuf>,
     lock_file: PathBuf,
     keepalive_stop: watch::Sender<bool>,
     keepalive_task: Option<tokio::task::JoinHandle<()>>,
+    expiry_task: Option<tokio::task::JoinHandle<()>>,
     backend: StagedBackend,
     _stage_owner: std::fs::File,
 }
@@ -1160,6 +1275,9 @@ impl StagedVolume {
         if let Some(t) = self.keepalive_task.take() {
             t.abort();
         }
+        if let Some(t) = self.expiry_task.take() {
+            t.abort();
+        }
         match &mut self.backend {
             StagedBackend::Fuse(f) => f.shutdown(),
             StagedBackend::HostSubvol { .. } => {}
@@ -1188,14 +1306,29 @@ fn sync_mount(path: &Path) -> CsiResult<()> {
     Ok(())
 }
 
-fn is_mountpoint(path: &Path) -> CsiResult<bool> {
+fn fd_mount_id(f: &std::fs::File) -> std::io::Result<u64> {
     use std::os::fd::AsRawFd;
-    let mount_id = |f: &std::fs::File| -> std::io::Result<u64> {
-        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", f.as_raw_fd()))?;
-        info.lines()
-            .find_map(|line| line.strip_prefix("mnt_id:")?.trim().parse().ok())
-            .ok_or_else(|| std::io::Error::other("mount ID unavailable"))
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", f.as_raw_fd()))?;
+    info.lines()
+        .find_map(|line| line.strip_prefix("mnt_id:")?.trim().parse().ok())
+        .ok_or_else(|| std::io::Error::other("mount ID unavailable"))
+}
+
+fn current_mount_id(path: &Path) -> CsiResult<Option<u64>> {
+    let f = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        res => res.map_err(|e| CsiError::internal(e.to_string()))?,
     };
+    fd_mount_id(&f)
+        .map(Some)
+        .map_err(|e| CsiError::internal(e.to_string()))
+}
+
+fn is_mountpoint(path: &Path) -> CsiResult<bool> {
     let path_file = |p: &Path| {
         std::fs::OpenOptions::new()
             .read(true)
@@ -1209,7 +1342,7 @@ fn is_mountpoint(path: &Path) -> CsiResult<bool> {
     let parent = path
         .parent()
         .ok_or_else(|| CsiError::invalid_argument("root mount is not a publication"))?;
-    let distinct = || Ok::<_, std::io::Error>(mount_id(&target)? != mount_id(&path_file(parent)?)?);
+    let distinct = || Ok::<_, std::io::Error>(fd_mount_id(&target)? != fd_mount_id(&path_file(parent)?)?);
     distinct().map_err(|e| CsiError::internal(e.to_string()))
 }
 
@@ -1262,7 +1395,7 @@ impl<C: ClusterStore + Send + Sync + 'static> OsCsiNode<C> {
             .lock()
             .unwrap()
             .get(volume_id)
-            .is_some_and(|s| s.fence_flag.load(Ordering::SeqCst))
+            .is_some_and(|s| s.fence_flag.load(Ordering::SeqCst) || s.lease_deadline.is_expired())
     }
 
     /// Directly exercise a staged `HostSubvol` volume's live fenced `CowFs` actor: write + commit.
@@ -1312,7 +1445,7 @@ impl<C: ClusterStore + Send + Sync + 'static> OsCsiNode<C> {
     /// Re-verify a staged volume's fencing lease against `ClusterState`; trips local sticky fence
     /// AND atomically marks the CSI fence state file fenced (`ESTALE`).
     pub async fn check_and_enforce_fence(&self, volume_id: &str) -> Result<(), Errno> {
-        let (fence_epoch, lease_id, readonly, fence_flag, fence_file) = {
+        let (fence_epoch, lease_id, readonly, fence_flag, lease_deadline, fence_file) = {
             let guard = self.staged.lock().unwrap();
             let staged = guard.get(volume_id).ok_or(Errno::ENOENT)?;
             (
@@ -1320,11 +1453,13 @@ impl<C: ClusterStore + Send + Sync + 'static> OsCsiNode<C> {
                 staged.lease_id,
                 staged.readonly,
                 Arc::clone(&staged.fence_flag),
+                Arc::clone(&staged.lease_deadline),
                 staged.fence_file.clone(),
             )
         };
         let now = (self.cfg.clock)();
-        match verify_volume_fence(
+        let rpc_start = Instant::now();
+        match verify_volume_fence_with_ttl(
             &*self.store,
             &self.cfg.grant,
             &self.cfg.tenant,
@@ -1337,9 +1472,13 @@ impl<C: ClusterStore + Send + Sync + 'static> OsCsiNode<C> {
         )
         .await
         {
-            Ok(_) => Ok(()),
+            Ok(verified) => {
+                lease_deadline.extend(rpc_start, verified.remaining_ttl_secs);
+                Ok(())
+            }
             Err(_) => {
                 fence_flag.store(true, Ordering::SeqCst);
+                lease_deadline.expire_now();
                 let _ = write_fence_state_file(
                     &fence_file,
                     &FenceStateFile {
@@ -1364,9 +1503,15 @@ impl<C: ClusterStore + Send + Sync + 'static> OsCsiNode<C> {
         lease_ttl_secs: u64,
         readonly: bool,
         fence_flag: Arc<AtomicBool>,
+        lease_deadline: Arc<LeaseDeadline>,
         fence_file: PathBuf,
-    ) -> (watch::Sender<bool>, tokio::task::JoinHandle<()>) {
-        let (stop_tx, mut stop_rx) = watch::channel(false);
+    ) -> (
+        watch::Sender<bool>,
+        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (stop_tx, mut stop_rx_ka) = watch::channel(false);
+        let mut stop_rx_exp = stop_tx.subscribe();
         let store = Arc::clone(&self.store);
         let grant = self.cfg.grant.clone();
         let tenant = self.cfg.tenant.clone();
@@ -1376,12 +1521,50 @@ impl<C: ClusterStore + Send + Sync + 'static> OsCsiNode<C> {
             .cfg
             .keepalive_interval_override
             .unwrap_or_else(|| Duration::from_secs((lease_ttl_secs / 3).max(1)));
-        let margin_secs = (lease_ttl_secs / 3).clamp(1, 5);
 
-        let task = tokio::spawn(async move {
-            let mut last_confirmed = Instant::now();
+        // Task 1: Independent monotonic expiry enforcer (NEVER blocks on network RPCs, CLOUD2-P1-13).
+        let exp_flag = Arc::clone(&fence_flag);
+        let exp_dl = Arc::clone(&lease_deadline);
+        let exp_file = fence_file.clone();
+        let exp_vid = volume_id.clone();
+        let exp_nid = node_id.clone();
+        let expiry_task = tokio::spawn(async move {
+            loop {
+                if exp_flag.load(Ordering::SeqCst) {
+                    exp_dl.expire_now();
+                    break;
+                }
+                let Some(wait) = exp_dl.time_until_deadline() else {
+                    exp_flag.store(true, Ordering::SeqCst);
+                    exp_dl.expire_now();
+                    let _ = write_fence_state_file(
+                        &exp_file,
+                        &FenceStateFile {
+                            volume_id: exp_vid.clone(),
+                            fence_epoch,
+                            lease_id,
+                            node_id: exp_nid.clone(),
+                            fenced: true,
+                        },
+                    );
+                    break;
+                };
+                tokio::select! {
+                    changed = stop_rx_exp.changed() => {
+                        if changed.is_err() || *stop_rx_exp.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(wait) => {}
+                }
+            }
+        });
+
+        // Task 2: Periodic keepalive + authoritative fence verification.
+        let keepalive_task = tokio::spawn(async move {
             let mark_fenced = || {
                 fence_flag.store(true, Ordering::SeqCst);
+                lease_deadline.expire_now();
                 let _ = write_fence_state_file(
                     &fence_file,
                     &FenceStateFile {
@@ -1395,39 +1578,51 @@ impl<C: ClusterStore + Send + Sync + 'static> OsCsiNode<C> {
             };
             loop {
                 tokio::select! {
-                    changed = stop_rx.changed() => {
-                        if changed.is_err() || *stop_rx.borrow() {
+                    changed = stop_rx_ka.changed() => {
+                        if changed.is_err() || *stop_rx_ka.borrow() {
                             break;
                         }
                     }
                     _ = tokio::time::sleep(interval) => {
-                        if fence_flag.load(Ordering::SeqCst) {
+                        if fence_flag.load(Ordering::SeqCst) || lease_deadline.is_expired() {
                             mark_fenced();
                             break;
                         }
                         let now = (clock)();
-                        // Local monotonic self-fencing check.
-                        if last_confirmed.elapsed() >= Duration::from_secs(lease_ttl_secs.saturating_sub(margin_secs).max(1))
-                            && verify_volume_fence(&*store, &grant, &tenant, &volume_id, &node_id, fence_epoch, lease_id, readonly, now).await.is_err()
-                        {
-                            mark_fenced();
-                            break;
-                        }
+                        let rpc_start = Instant::now();
                         let ka = store
                             .rpc(&grant, ClusterCall::LeaseKeepAlive { lease_id }, now)
                             .await;
-                        if ka.is_err()
-                            || verify_volume_fence(&*store, &grant, &tenant, &volume_id, &node_id, fence_epoch, lease_id, readonly, now).await.is_err()
-                        {
+                        if ka.is_err() {
                             mark_fenced();
                             break;
                         }
-                        last_confirmed = Instant::now();
+                        let verified = verify_volume_fence_with_ttl(
+                            &*store,
+                            &grant,
+                            &tenant,
+                            &volume_id,
+                            &node_id,
+                            fence_epoch,
+                            lease_id,
+                            readonly,
+                            now,
+                        )
+                        .await;
+                        match verified {
+                            Ok(v) if !fence_flag.load(Ordering::SeqCst) && !lease_deadline.is_expired() => {
+                                lease_deadline.extend(rpc_start, v.remaining_ttl_secs);
+                            }
+                            _ => {
+                                mark_fenced();
+                                break;
+                            }
+                        }
                     }
                 }
             }
         });
-        (stop_tx, task)
+        (stop_tx, keepalive_task, expiry_task)
     }
 
     fn check_publications(
@@ -1554,6 +1749,8 @@ impl<C: ClusterStore + Send + Sync + 'static> OsCsiNode<C> {
             }
             (
                 PublishedVolumeDescriptor {
+                    state: PublicationState::Published,
+                    mount_id: None,
                     volume_id: sv.volume_id.clone(),
                     volume_kind: sv.volume_kind,
                     store_dir: sv.store_dir.clone(),
@@ -1710,7 +1907,8 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                 .unwrap_or(64 * 1024 * 1024);
 
             let now = (self.cfg.clock)();
-            verify_volume_fence(
+            let verify_start = Instant::now();
+            let verified_fence = verify_volume_fence_with_ttl(
                 &*self.store,
                 &self.cfg.grant,
                 &self.cfg.tenant,
@@ -1722,6 +1920,11 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                 now,
             )
             .await?;
+            let lease_deadline = Arc::new(LeaseDeadline::new(
+                verify_start,
+                verified_fence.remaining_ttl_secs,
+            ));
+            let effective_ttl = lease_ttl_secs.min(verified_fence.remaining_ttl_secs).max(1);
 
             if let Some(existing) = self.staged.lock().unwrap().get(&req.volume_id)
                 && existing.lease_id == lease_id
@@ -1732,11 +1935,15 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                     || existing.volume_kind != volume_kind
                     || existing.store_dir != store_dir
                     || existing.fence_flag.load(Ordering::SeqCst)
+                    || existing.lease_deadline.is_expired()
                 {
                     return Err(CsiError::failed_precondition(
                         "stage path, capability or fence changed",
                     ));
                 }
+                existing
+                    .lease_deadline
+                    .extend(verify_start, verified_fence.remaining_ttl_secs);
                 return Ok(NodeStageVolumeResponse {});
             }
             self.check_publications(&req.volume_id, Some((fence_epoch, lease_id)))?;
@@ -1811,15 +2018,26 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                     } else {
                         RawBlockOpenMode::ReadWrite(writer_mode)
                     };
-                    // P1-3: Propagate NBD CAS `ESTALE` fencing back into `fence_flag` AND `fence_file`.
+                    // P1-3 & CLOUD2-P1-13: Propagate NBD CAS `ESTALE` fencing and enforce
+                    // monotonic lease deadline directly on every NBD write/flush/trim!
                     let ff_cb = fence_file.clone();
                     let fsb_cb = fence_state_init.clone();
+                    let dl_for_cb = Arc::clone(&lease_deadline);
                     let on_fenced: os_nbd::OnFencedCallback = Arc::new(move || {
+                        dl_for_cb.expire_now();
                         let mut st = fsb_cb.clone();
                         st.fenced = true;
                         let _ = write_fence_state_file(&ff_cb, &st);
                     });
-                    let handle = NbdServerHandle::start_unix_native_with_on_fenced(
+                    let dl_for_nbd = Arc::clone(&lease_deadline);
+                    let nbd_validator: os_nbd::FenceValidator = Arc::new(move || {
+                        if dl_for_nbd.is_expired() {
+                            Err(Errno::ESTALE)
+                        } else {
+                            Ok(())
+                        }
+                    });
+                    let handle = NbdServerHandle::start_unix_native_with_fence_validator(
                         sock_path,
                         store_dir.clone(),
                         VolumeId(req.volume_id.clone()),
@@ -1827,6 +2045,7 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                         open_mode,
                         Some(Arc::clone(&fence_flag)),
                         Some(on_fenced),
+                        Some(nbd_validator),
                     )
                     .map_err(|e| CsiError::internal(format!("start os-nbd server: {e}")))?;
                     StagedBackend::NbdBlock(handle)
@@ -1870,8 +2089,10 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                             store_dir.clone(),
                             VolumeId(req.volume_id.clone()),
                             readonly,
+                            self.cfg.fuse_allow_other,
                             writer_mode,
                             Arc::clone(&fence_flag),
+                            Arc::clone(&lease_deadline),
                             fence_file.clone(),
                             fence_state_init.clone(),
                             handoff_socket.clone(),
@@ -1891,6 +2112,7 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                                     readonly,
                                     writer_mode,
                                     Arc::clone(&fence_flag),
+                                    Arc::clone(&lease_deadline),
                                     fence_file.clone(),
                                     fence_state_init.clone(),
                                     handoff_socket.clone(),
@@ -1911,6 +2133,7 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                             readonly,
                             writer_mode,
                             Arc::clone(&fence_flag),
+                            Arc::clone(&lease_deadline),
                             fence_file.clone(),
                             fence_state_init.clone(),
                             handoff_socket.clone(),
@@ -1925,13 +2148,14 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                 }
             };
 
-            let (keepalive_stop, keepalive_task) = self.spawn_keepalive_watchdog(
+            let (keepalive_stop, keepalive_task, expiry_task) = self.spawn_keepalive_watchdog(
                 req.volume_id.clone(),
                 fence_epoch,
                 lease_id,
-                lease_ttl_secs,
+                effective_ttl,
                 readonly,
                 Arc::clone(&fence_flag),
+                Arc::clone(&lease_deadline),
                 fence_file.clone(),
             );
 
@@ -1946,11 +2170,13 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                 block_size,
                 capacity_bytes,
                 fence_flag,
+                lease_deadline,
                 fence_file,
                 handoff_socket,
                 lock_file,
                 keepalive_stop,
                 keepalive_task: Some(keepalive_task),
+                expiry_task: Some(expiry_task),
                 backend,
                 _stage_owner: stage_owner,
             };
@@ -2038,12 +2264,12 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
     ) -> BoxFuture<'a, CsiResult<NodePublishVolumeResponse>> {
         Box::pin(async move {
             let _op = self.operations.lock().await;
-            let (desc, staged_readonly) = self.publication(&req).await?;
+            let (mut desc, staged_readonly) = self.publication(&req).await?;
             let target_path = desc.target_path.clone();
             let _target_lock = self.lock_target(&target_path)?;
             if desc.volume_kind == CsiVolumeKind::Block {
                 return Err(CsiError::failed_precondition(
-                    "kernel block attachment is unavailable",
+                    "standard CSI NodePublishVolume does not support kernel block attachment (use /os.csi.NativeNode/PublishForShim for userspace NBD)",
                 ));
             }
             if desc.stage_backend != "fuse3" {
@@ -2063,63 +2289,185 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
             if target_path == desc.staging_target_path {
                 return Err(CsiError::invalid_argument("target equals staging path"));
             }
+            let same_identity = |a: &PublishedVolumeDescriptor, b: &PublishedVolumeDescriptor| {
+                a.volume_id == b.volume_id
+                    && a.volume_kind == b.volume_kind
+                    && a.store_dir == b.store_dir
+                    && a.staging_target_path == b.staging_target_path
+                    && a.target_path == b.target_path
+                    && a.readonly == b.readonly
+                    && a.fence_epoch == b.fence_epoch
+                    && a.lease_id == b.lease_id
+                    && a.node_id == b.node_id
+                    && a.stage_backend == b.stage_backend
+            };
             if let Some(existing) = read_published_descriptor(&self.cfg.state_dir, &target_path)? {
-                if existing != desc {
+                if !same_identity(&existing, &desc) {
                     return Err(CsiError::failed_precondition(
                         "target has another publication",
                     ));
                 }
-                if same_inode(&target_path, &desc.staging_target_path)? {
-                    return Ok(NodePublishVolumeResponse {});
+                match existing.state {
+                    PublicationState::Published => {
+                        if same_inode(&target_path, &desc.staging_target_path)?
+                            && existing
+                                .mount_id
+                                .is_none_or(|id| current_mount_id(&target_path).ok().flatten() == Some(id))
+                        {
+                            return Ok(NodePublishVolumeResponse {});
+                        }
+                    }
+                    PublicationState::Publishing => {
+                        // Recover from a prior mid-publish crash by cleaning up any partial mount
+                        // owned by this publication before redoing atomic staged bind-mount.
+                        if is_mountpoint(&target_path)? {
+                            if !same_inode(&target_path, &desc.staging_target_path)? {
+                                return Err(CsiError::failed_precondition(
+                                    "target has an unrelated mount",
+                                ));
+                            }
+                            let dst = CString::new(target_path.as_os_str().as_bytes()).unwrap();
+                            if unsafe { libc::umount(dst.as_ptr()) } != 0 {
+                                return Err(CsiError::internal(format!(
+                                    "recover partial publish unmount: {}",
+                                    std::io::Error::last_os_error()
+                                )));
+                            }
+                        }
+                    }
                 }
             }
             std::fs::create_dir_all(&target_path).map_err(|e| CsiError::internal(e.to_string()))?;
-            let dst = CString::new(target_path.as_os_str().as_bytes()).unwrap();
             if is_mountpoint(&target_path)? {
                 return Err(CsiError::failed_precondition("target already has a mount"));
             }
-            if unsafe {
-                libc::mount(
-                    source.as_ptr(),
-                    dst.as_ptr(),
-                    std::ptr::null(),
-                    libc::MS_BIND,
-                    std::ptr::null(),
-                )
-            } != 0
-            {
-                return Err(CsiError::failed_precondition(format!(
-                    "bind live filesystem: {}",
-                    std::io::Error::last_os_error()
-                )));
-            }
-            let publish = || {
-                if desc.readonly
-                    && !staged_readonly
-                    && unsafe {
+
+            // CLOUD2-P1-14: Persist recoverable `Publishing` intent BEFORE calling mount(2) so a
+            // crash mid-publish is always recoverable on retry or unpublish.
+            desc.state = PublicationState::Publishing;
+            desc.mount_id = None;
+            self.persist_published_descriptor(&desc)?;
+
+            // Stage the bind mount under a private `0700` node-state directory, apply MS_PRIVATE
+            // and MS_RDONLY BEFORE exposing at `target_path` via atomic MS_MOVE so a workload can
+            // NEVER observe a transient RW mount on an RO publish request!
+            let tmp_root = self.cfg.state_dir.join("tmp-bind");
+            let tmp_mount = tmp_root.join(sha256_hex(&target_path.to_string_lossy()));
+            let setup_res = (|| -> CsiResult<()> {
+                std::fs::create_dir_all(&tmp_mount)
+                    .map_err(|e| CsiError::internal(format!("create private bind dir: {e}")))?;
+                let _ =
+                    std::fs::set_permissions(&tmp_root, std::fs::Permissions::from_mode(0o700));
+                let _ =
+                    std::fs::set_permissions(&tmp_mount, std::fs::Permissions::from_mode(0o700));
+                let tmp_c = CString::new(tmp_mount.as_os_str().as_bytes()).unwrap();
+                let dst = CString::new(target_path.as_os_str().as_bytes()).unwrap();
+
+                // Ensure `tmp_root` is private (required by Linux MS_MOVE) if it is a mountpoint.
+                if !is_mountpoint(&tmp_root)? {
+                    let root_c = CString::new(tmp_root.as_os_str().as_bytes()).unwrap();
+                    if unsafe {
+                        libc::mount(
+                            root_c.as_ptr(),
+                            root_c.as_ptr(),
+                            std::ptr::null(),
+                            libc::MS_BIND,
+                            std::ptr::null(),
+                        )
+                    } == 0
+                    {
+                        let _ = unsafe {
+                            libc::mount(
+                                std::ptr::null(),
+                                root_c.as_ptr(),
+                                std::ptr::null(),
+                                libc::MS_PRIVATE,
+                                std::ptr::null(),
+                            )
+                        };
+                    }
+                }
+                if unsafe {
+                    libc::mount(
+                        source.as_ptr(),
+                        tmp_c.as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_BIND,
+                        std::ptr::null(),
+                    )
+                } != 0
+                {
+                    return Err(CsiError::failed_precondition(format!(
+                        "bind live filesystem: {}",
+                        std::io::Error::last_os_error()
+                    )));
+                }
+                let configure_and_move = || -> CsiResult<()> {
+                    let _ = unsafe {
                         libc::mount(
                             std::ptr::null(),
+                            tmp_c.as_ptr(),
+                            std::ptr::null(),
+                            libc::MS_PRIVATE,
+                            std::ptr::null(),
+                        )
+                    };
+                    if desc.readonly
+                        && !staged_readonly
+                        && unsafe {
+                            libc::mount(
+                                std::ptr::null(),
+                                tmp_c.as_ptr(),
+                                std::ptr::null(),
+                                libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY,
+                                std::ptr::null(),
+                            )
+                        } != 0
+                    {
+                        return Err(CsiError::failed_precondition(format!(
+                            "set read-only mount before expose: {}",
+                            std::io::Error::last_os_error()
+                        )));
+                    }
+                    if unsafe {
+                        libc::mount(
+                            tmp_c.as_ptr(),
                             dst.as_ptr(),
                             std::ptr::null(),
-                            libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY,
+                            libc::MS_MOVE,
                             std::ptr::null(),
                         )
                     } != 0
-                {
-                    return Err(CsiError::failed_precondition(format!(
-                        "set read-only mount: {}",
-                        std::io::Error::last_os_error()
-                    )));
+                    {
+                        return Err(CsiError::failed_precondition(format!(
+                            "atomic move-mount to target: {}",
+                            std::io::Error::last_os_error()
+                        )));
+                    }
+                    Ok(())
+                };
+                if let Err(e) = configure_and_move() {
+                    let _ = unsafe { libc::umount(tmp_c.as_ptr()) };
+                    let _ = std::fs::remove_dir(&tmp_mount);
+                    return Err(e);
                 }
+                let _ = std::fs::remove_dir(&tmp_mount);
+                desc.mount_id = current_mount_id(&target_path)?;
+                desc.state = PublicationState::Published;
                 self.persist_published_descriptor(&desc)
-            };
-            if let Err(e) = publish() {
-                if unsafe { libc::umount(dst.as_ptr()) } != 0 {
-                    return Err(CsiError::internal(format!(
-                        "{e}, rollback unmount: {}",
-                        std::io::Error::last_os_error()
-                    )));
+            })();
+            if let Err(e) = setup_res {
+                if is_mountpoint(&target_path).unwrap_or(false) {
+                    let dst = CString::new(target_path.as_os_str().as_bytes()).unwrap();
+                    if unsafe { libc::umount(dst.as_ptr()) } != 0 {
+                        // Keep `Publishing` descriptor on disk so retry/unpublish can reconcile it.
+                        return Err(CsiError::internal(format!(
+                            "{e}, rollback unmount: {}",
+                            std::io::Error::last_os_error()
+                        )));
+                    }
                 }
+                let _ = std::fs::remove_file(descriptor_path(&self.cfg.state_dir, &target_path));
                 return Err(e);
             }
             Ok(NodePublishVolumeResponse {})
@@ -2135,6 +2483,7 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
             let (mut desc, _) = self.publication(&req).await?;
             let _target_lock = self.lock_target(&desc.target_path)?;
             desc.stage_backend = "shim".into();
+            desc.state = PublicationState::Published;
             if let Some(old) = read_published_descriptor(&self.cfg.state_dir, &desc.target_path)?
                 && old != desc
             {
@@ -2160,6 +2509,12 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                 validate_node_path(&req.target_path, self.cfg.allowed_mount_root.as_deref())?;
             let _target_lock = self.lock_target(&target_path)?;
             let Some(desc) = read_published_descriptor(&self.cfg.state_dir, &target_path)? else {
+                // CLOUD2-P1-14: Never falsely succeed when an unexplained mount remains at target_path.
+                if is_mountpoint(&target_path)? {
+                    return Err(CsiError::failed_precondition(
+                        "target is still mounted without a publication descriptor",
+                    ));
+                }
                 return Ok(NodeUnpublishVolumeResponse {});
             };
             if desc.volume_id != req.volume_id || desc.node_id != self.cfg.node_id {
@@ -2218,8 +2573,17 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                     }
                 }
                 "fuse3" if desc.staging_target_path != target_path => {
-                    if same_inode(&target_path, &desc.staging_target_path)? {
-                        if !desc.readonly {
+                    if is_mountpoint(&target_path)? {
+                        let mount_matches = same_inode(&target_path, &desc.staging_target_path)?
+                            || desc
+                                .mount_id
+                                .is_some_and(|id| current_mount_id(&target_path).ok().flatten() == Some(id));
+                        if !mount_matches {
+                            return Err(CsiError::failed_precondition(
+                                "target is a different mount",
+                            ));
+                        }
+                        if !desc.readonly && desc.state == PublicationState::Published {
                             sync_mount(&target_path)?;
                         }
                         let dst = CString::new(target_path.as_os_str().as_bytes()).unwrap();
@@ -2229,14 +2593,17 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                                 std::io::Error::last_os_error()
                             )));
                         }
-                    } else if is_mountpoint(&target_path)? {
-                        return Err(CsiError::failed_precondition("target is a different mount"));
+                        if is_mountpoint(&target_path)? {
+                            return Err(CsiError::internal(
+                                "target mount remained active after unmount",
+                            ));
+                        }
                     }
                 }
-                _ => {
-                    return Err(CsiError::failed_precondition(
-                        "legacy projection requires manual recovery",
-                    ));
+                other => {
+                    return Err(CsiError::failed_precondition(format!(
+                        "unsupported stage_backend '{other}'"
+                    )));
                 }
             }
             std::fs::remove_file(descriptor_path(&self.cfg.state_dir, &target_path))

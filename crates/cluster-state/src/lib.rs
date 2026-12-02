@@ -6,6 +6,7 @@
 //! Kubernetes wire protocol compatibility is claimed.
 pub mod authz;
 pub mod fencing;
+pub mod http_url;
 pub mod memory;
 pub mod range;
 pub mod records;

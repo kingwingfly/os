@@ -19,8 +19,8 @@ pub use proto::{
     NBD_REP_SERVER, NBD_REQUEST_MAGIC, NBD_SIMPLE_REPLY_MAGIC, NBDMAGIC,
 };
 pub use server::{
-    NbdExportConfig, NbdServerHandle, NbdVolumeActorHandle, OnFencedCallback,
+    FenceValidator, NbdExportConfig, NbdServerHandle, NbdVolumeActorHandle, OnFencedCallback,
     bind_unix_socket_0600, ensure_private_runtime_dir, serve_unix_on_local_set,
     spawn_raw_volume_actor_on_local, spawn_raw_volume_actor_on_local_with_fence,
-    validate_safe_unix_socket_path,
+    spawn_raw_volume_actor_on_local_with_validator, validate_safe_unix_socket_path,
 };

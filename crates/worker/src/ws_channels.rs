@@ -1038,6 +1038,7 @@ pub fn on_message(state: &State, ws: &WebSocket, raw: &str) {
             for sock in channel_sockets(state, &channel) {
                 if let Some(p) = WsChannelPeer::of(&sock)
                     && p.is_owner
+                    && check_peer(state, &sock, &p)
                 {
                     send_json(&sock, &out);
                 }
@@ -1062,6 +1063,7 @@ pub fn on_message(state: &State, ws: &WebSocket, raw: &str) {
             for sock in channel_sockets(state, &channel) {
                 if let Some(p) = WsChannelPeer::of(&sock)
                     && p.peer_id == target
+                    && check_peer(state, &sock, &p)
                 {
                     send_json(&sock, &out);
                 }

@@ -170,6 +170,8 @@ pub(crate) async fn verify_cluster(
             pid: None,
             write: false,
             bytes: 0,
+            settle_admitted: false,
+            instance_id: None,
         },
     )
     .await
@@ -249,6 +251,8 @@ pub(crate) async fn revalidate_sessions(
                 pid: None,
                 write: false,
                 bytes: 0,
+                settle_admitted: false,
+                instance_id: None,
             },
         )
         .await

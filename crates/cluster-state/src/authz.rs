@@ -259,6 +259,44 @@ fn check_node_write_key(grant: &ClusterGrant, key: &str) -> Result<(), ClusterEr
             }
         }
     }
+    if let Some(rest) = rel.strip_prefix("overlay/networks/")
+        && let Some((_, after_net)) = rest.split_once('/')
+        && let Some(node_rest) = after_net.strip_prefix("node-endpoints/")
+    {
+        let target_node = node_rest.split('/').next().unwrap_or("");
+        if target_node != bound_node {
+            return Err(ClusterError::because(
+                Errno::EACCES,
+                "credential cluster_node_id cannot mutate another node's record",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_node_delete_in_dir(
+    tenant: &str,
+    bound_node: &str,
+    dir: &str,
+    resolved: &ResolvedRange,
+) -> Result<(), ClusterError> {
+    let dir_start = format!("/t/{tenant}/{dir}/");
+    let dir_end = prefix_range_end(&dir_start).unwrap_or_default();
+    if !intervals_overlap(&resolved.start, &resolved.end, &dir_start, &dir_end) {
+        return Ok(());
+    }
+    let own_exact = format!("/t/{tenant}/{dir}/{bound_node}");
+    let own_exact_end = exact_key_end(&own_exact);
+    let own_sub = format!("{own_exact}/");
+    let own_sub_end = prefix_range_end(&own_sub).unwrap_or_default();
+    let within_exact = resolved.start >= own_exact && resolved.end <= own_exact_end;
+    let within_sub = resolved.start >= own_sub && resolved.end <= own_sub_end;
+    if !within_exact && !within_sub {
+        return Err(ClusterError::because(
+            Errno::EACCES,
+            "credential cluster_node_id cannot delete outside its own node record",
+        ));
+    }
     Ok(())
 }
 
@@ -270,23 +308,34 @@ fn check_node_delete_range(
         return Ok(());
     };
     for dir in ["nodes", "node-meta", "overlay/node-endpoints"] {
-        let dir_start = format!("/t/{}/{dir}/", grant.tenant);
-        let dir_end = prefix_range_end(&dir_start).unwrap_or_default();
-        if !intervals_overlap(&resolved.start, &resolved.end, &dir_start, &dir_end) {
-            continue;
-        }
-        let own_exact = format!("/t/{}/{dir}/{bound_node}", grant.tenant);
-        let own_exact_end = exact_key_end(&own_exact);
-        let own_sub = format!("{own_exact}/");
-        let own_sub_end = prefix_range_end(&own_sub).unwrap_or_default();
-        let within_exact = resolved.start >= own_exact && resolved.end <= own_exact_end;
-        let within_sub = resolved.start >= own_sub && resolved.end <= own_sub_end;
-        if !within_exact && !within_sub {
+        check_node_delete_in_dir(&grant.tenant, bound_node, dir, resolved)?;
+    }
+    let nets_start = format!("/t/{}/overlay/networks/", grant.tenant);
+    let nets_end = prefix_range_end(&nets_start).unwrap_or_default();
+    if intervals_overlap(&resolved.start, &resolved.end, &nets_start, &nets_end) {
+        let Some(rest) = resolved.start.strip_prefix(&nets_start) else {
             return Err(ClusterError::because(
                 Errno::EACCES,
-                "credential cluster_node_id cannot delete outside its own node record",
+                "credential cluster_node_id cannot delete across named overlay networks",
+            ));
+        };
+        let net = rest.split('/').next().unwrap_or("");
+        if net.is_empty() {
+            return Err(ClusterError::because(
+                Errno::EACCES,
+                "credential cluster_node_id cannot delete across named overlay networks",
             ));
         }
+        let net_prefix = format!("{nets_start}{net}/");
+        let net_end = prefix_range_end(&net_prefix).unwrap_or_default();
+        if resolved.start < net_prefix || resolved.end > net_end {
+            return Err(ClusterError::because(
+                Errno::EACCES,
+                "credential cluster_node_id cannot delete across named overlay networks",
+            ));
+        }
+        let dir = format!("overlay/networks/{net}/node-endpoints");
+        check_node_delete_in_dir(&grant.tenant, bound_node, &dir, resolved)?;
     }
     Ok(())
 }
@@ -602,4 +651,104 @@ pub fn eval_compare(kv: Option<&KeyValue>, cmp: &Compare) -> Result<bool, Cluste
         CompareOp::Less => ord.is_lt(),
         CompareOp::Greater => ord.is_gt(),
     })
+}
+
+#[cfg(test)]
+mod named_network_authz_tests {
+    use super::*;
+    use abi::auth_v2::RemoteScope;
+
+    fn node_grant(tenant: &str, node: &str) -> ClusterGrant {
+        ClusterGrant {
+            tenant: tenant.to_string(),
+            owner: format!("node:{node}"),
+            admin: false,
+            scope: RemoteScope::node_ceiling(node),
+        }
+    }
+
+    #[test]
+    fn named_network_node_endpoints_enforce_cluster_node_id() {
+        let g = node_grant("u1", "node-a");
+
+        // Own named-network node-endpoint Put & DeleteRange allowed.
+        assert!(
+            authorize_txn(
+                &g,
+                &[],
+                &[TxnOp::Put {
+                    key: "/t/u1/overlay/networks/prod/node-endpoints/node-a/ep1".into(),
+                    value_b64: String::new(),
+                    lease_id: 0,
+                    prev_kv: false,
+                }],
+                &[],
+            )
+            .is_ok()
+        );
+        assert!(
+            authorize_txn(
+                &g,
+                &[],
+                &[TxnOp::DeleteRange {
+                    key: "/t/u1/overlay/networks/prod/node-endpoints/node-a/ep1".into(),
+                    range_end: RangeEnd::Exact,
+                    prev_kv: false,
+                }],
+                &[],
+            )
+            .is_ok()
+        );
+        assert!(
+            authorize_txn(
+                &g,
+                &[],
+                &[TxnOp::DeleteRange {
+                    key: "/t/u1/overlay/networks/prod/ipam/v4/10-64-0-2".into(),
+                    range_end: RangeEnd::Exact,
+                    prev_kv: false,
+                }],
+                &[],
+            )
+            .is_ok()
+        );
+
+        // Other node's named-network node-endpoint Put & DeleteRange rejected with EACCES.
+        for bad_op in [
+            TxnOp::Put {
+                key: "/t/u1/overlay/networks/prod/node-endpoints/node-b/ep1".into(),
+                value_b64: String::new(),
+                lease_id: 0,
+                prev_kv: false,
+            },
+            TxnOp::DeleteRange {
+                key: "/t/u1/overlay/networks/prod/node-endpoints/node-b/ep1".into(),
+                range_end: RangeEnd::Exact,
+                prev_kv: false,
+            },
+            TxnOp::DeleteRange {
+                key: "/t/u1/overlay/networks/prod/node-endpoints/".into(),
+                range_end: RangeEnd::Prefix,
+                prev_kv: false,
+            },
+            TxnOp::DeleteRange {
+                key: "/t/u1/overlay/networks/prod/".into(),
+                range_end: RangeEnd::Prefix,
+                prev_kv: false,
+            },
+            TxnOp::DeleteRange {
+                key: "/t/u1/overlay/networks/".into(),
+                range_end: RangeEnd::Prefix,
+                prev_kv: false,
+            },
+            TxnOp::DeleteRange {
+                key: "/t/u1/overlay/networks/a/z".into(),
+                range_end: RangeEnd::Key("/t/u1/overlay/networks/b/a".into()),
+                prev_kv: false,
+            },
+        ] {
+            let err = authorize_txn(&g, &[], &[bad_op], &[]).unwrap_err();
+            assert_eq!(err.errno, Errno::EACCES);
+        }
+    }
 }

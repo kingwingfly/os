@@ -17,7 +17,10 @@ use std::path::{Path, PathBuf};
 
 use os_core::archive::Format;
 use os_jobs::faststart::{Outcome, faststart};
-use os_jobs::{Input, MIN_CHUNK_SIZE, VERSION, build, chunk_hashes, list};
+use os_jobs::{
+    Input, MAX_INPUT_SLOTS, MAX_JOB_STAGED_BYTES, MIN_CHUNK_SIZE, VERSION, build, chunk_hashes,
+    list,
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
@@ -76,8 +79,51 @@ struct Jobs {
     root: PathBuf,
     job: Option<String>,
     generation: u64,
+    max_input_slots: usize,
+    max_staged_bytes: u64,
 }
 impl Jobs {
+    fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            job: None,
+            generation: 0,
+            max_input_slots: MAX_INPUT_SLOTS,
+            max_staged_bytes: MAX_JOB_STAGED_BYTES,
+        }
+    }
+    fn input_budget_for(&self, index: u64) -> io::Result<Result<u64, Reply>> {
+        let target_name = index.to_string();
+        let mut slot_count = 0usize;
+        let mut other_bytes = 0u64;
+        let mut target_exists = false;
+        for entry in fs::read_dir(self.path("in"))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with('.') {
+                continue;
+            }
+            let meta = entry.metadata()?;
+            if !meta.is_file() {
+                continue;
+            }
+            if name_str == target_name {
+                target_exists = true;
+            } else {
+                slot_count = slot_count.saturating_add(1);
+                other_bytes = other_bytes.saturating_add(meta.len());
+            }
+        }
+        if !target_exists && slot_count >= self.max_input_slots {
+            return Ok(Err(error(413, "input slot count exceeds job limit")));
+        }
+        if other_bytes > self.max_staged_bytes {
+            return Ok(Err(error(413, "staged input bytes exceed job limit")));
+        }
+        let remaining = self.max_staged_bytes - other_bytes;
+        Ok(Ok(remaining.min(MAX_UPLOAD)))
+    }
     fn dir(&self) -> PathBuf {
         self.root.join(format!("job-{}", self.generation))
     }
@@ -248,7 +294,13 @@ impl Jobs {
                 None => error(400, "name the member with ?index="),
             },
             (Method::Put, "/input") => match number("index") {
-                Some(index) => receive(request, &self.path(&format!("in/{index}")), MAX_UPLOAD),
+                Some(index) => match self.input_budget_for(index) {
+                    Ok(Ok(remaining)) => {
+                        receive(request, &self.path(&format!("in/{index}")), remaining)
+                    }
+                    Ok(Err(reply)) => reply,
+                    Err(e) => error(500, e),
+                },
                 None => error(400, "name the input with ?index="),
             },
             (Method::Post, "/build") => {
@@ -390,11 +442,7 @@ fn main() {
     let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
     let root = PathBuf::from(std::env::var("JOBS_DATA").unwrap_or_else(|_| "/tmp/jobs".into()));
     let server = Server::http(format!("0.0.0.0:{port}")).expect("listen");
-    let mut jobs = Jobs {
-        root,
-        job: None,
-        generation: 0,
-    };
+    let mut jobs = Jobs::new(root);
     eprintln!("jobs {VERSION} listening on {port}");
     // One job at a time, a request at a time: the runner sends them in order.
     for mut request in server.incoming_requests() {
@@ -427,11 +475,7 @@ mod tests {
     #[test]
     fn job_switches_and_cleanup_failures_cannot_publish_stale_output() {
         let root = std::env::temp_dir().join(format!("jobs-switch-{}", std::process::id()));
-        let mut jobs = Jobs {
-            root: root.clone(),
-            job: None,
-            generation: 0,
-        };
+        let mut jobs = Jobs::new(root.clone());
         jobs.select("one").unwrap();
         let first_dir = jobs.dir();
         let partial = jobs.begin_output(MIN_CHUNK_SIZE).unwrap();
@@ -485,11 +529,7 @@ mod tests {
     #[test]
     fn only_completed_build_is_ready() {
         let root = std::env::temp_dir().join(format!("jobs-ready-{}", std::process::id()));
-        let mut jobs = Jobs {
-            root: root.clone(),
-            job: None,
-            generation: 0,
-        };
+        let mut jobs = Jobs::new(root.clone());
         jobs.select("one").unwrap();
         let partial = jobs.begin_output(MIN_CHUNK_SIZE).unwrap();
         fs::write(&partial, b"partial").unwrap();
@@ -499,6 +539,34 @@ mod tests {
         jobs.begin_output(MIN_CHUNK_SIZE).unwrap();
         fs::write(&partial, b"interrupted").unwrap();
         assert_eq!(jobs.ready_size(), None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn per_job_input_slot_and_aggregate_byte_budgets_enforced() {
+        let root = std::env::temp_dir().join(format!("jobs-budget-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut jobs = Jobs::new(root.clone());
+        jobs.max_input_slots = 2;
+        jobs.max_staged_bytes = 10;
+        let put = |idx: u64, data: &'static str| -> Request {
+            tiny_http::TestRequest::new()
+                .with_method(Method::Put)
+                .with_path(&format!("/input?job=b1&index={idx}"))
+                .with_body(data)
+                .into()
+        };
+        assert_eq!(jobs.handle(&mut put(0, "123456")).status_code().0, 200);
+        // Second slot exceeds aggregate 10-byte cap (6 + 5 > 10).
+        assert_eq!(jobs.handle(&mut put(1, "12345")).status_code().0, 413);
+        // Second slot within remaining 4-byte budget succeeds.
+        assert_eq!(jobs.handle(&mut put(1, "1234")).status_code().0, 200);
+        // Third distinct slot exceeds max_input_slots=2 even with empty body.
+        assert_eq!(jobs.handle(&mut put(2, "")).status_code().0, 413);
+        // Overwriting existing slot 0 reclaims its prior 6 bytes (4 + 6 = 10 <= 10).
+        assert_eq!(jobs.handle(&mut put(0, "abcdef")).status_code().0, 200);
+        // Overwriting existing slot 0 with 7 bytes exceeds aggregate cap (4 + 7 = 11 > 10).
+        assert_eq!(jobs.handle(&mut put(0, "abcdefg")).status_code().0, 413);
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -8,7 +8,7 @@ use os_cni::OsCniPlugin;
 use os_cni::spec::{
     CNI_ERR_INCOMPATIBLE_VERSION, CNI_ERR_INVALID_CONFIG, CNI_ERR_INVALID_ENV,
     CNI_ERR_TRY_AGAIN_LATER, CNI_SPEC_VERSION, CniEnv, CniError, CniResult, CniVersionResult,
-    load_cni_attachment,
+    load_attachment, load_cni_attachment,
 };
 use os_net_policy::overlay::{overlay_endpoint_key, overlay_ipam_v4_key};
 use std::io::Write;
@@ -215,7 +215,11 @@ async fn ov03_ipam_add_check_del_exhaustion_and_host_loss_cas() {
             .await
             .is_ok()
     );
-    assert!(load_cni_attachment(&dir, "pod-5").unwrap().is_none());
+    assert!(
+        load_attachment(&dir, "u1000", "default", "pod-5", "eth0")
+            .unwrap()
+            .is_none()
+    );
     assert!(
         plugin
             .execute(&cni_env("DEL", "pod-5", "eth0", "/run/netns/pod-5"), &cfg)
@@ -224,7 +228,9 @@ async fn ov03_ipam_add_check_del_exhaustion_and_host_loss_cas() {
     );
 
     // 4. Simulated host loss while lease is STILL active: wipe pod-4's local state, then DEL!
-    let pod4_desc = load_cni_attachment(&dir, "pod-4").unwrap().unwrap();
+    let pod4_desc = load_attachment(&dir, "u1000", "default", "pod-4", "eth0")
+        .unwrap()
+        .unwrap();
     let pod4_ip: Ipv4Addr = pod4_desc.ip.parse().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     std::fs::create_dir_all(&dir).unwrap();
@@ -559,9 +565,20 @@ async fn interfaces_and_networks_have_independent_attachments() {
         .execute(&cni_env("DEL", "pod", "eth0", ""), &config("default"))
         .await
         .unwrap();
+    // Host-global `<container_id>.json` alias MUST never exist (CLOUD2-P1-11).
+    assert!(load_cni_attachment(&dir, "pod").unwrap().is_none());
     assert_eq!(
-        load_cni_attachment(&dir, "pod").unwrap().unwrap().network,
+        load_attachment(&dir, "u1000", "other", "pod", "eth1")
+            .unwrap()
+            .unwrap()
+            .network,
         "other"
+    );
+    // Cross-tenant lookup for the same container_id must return None.
+    assert!(
+        load_attachment(&dir, "u2000", "other", "pod", "eth1")
+            .unwrap()
+            .is_none()
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -704,10 +721,9 @@ async fn auto_setup_failure_never_becomes_a_userspace_attachment() {
 }
 
 #[tokio::test]
-async fn legacy_container_key_is_moved_with_its_lease_and_stale_del_cannot_release_it() {
-    use os_cluster_state::TxnOp;
-    use os_cni::spec::{load_attachment, save_cni_attachment};
-    let dir = unique_temp_dir("legacy");
+async fn stale_fence_epoch_del_cannot_release_active_scoped_lease() {
+    use os_cni::spec::save_cni_attachment;
+    let dir = unique_temp_dir("fence-del");
     let grant = node_grant("u1000", "node-a");
     let store = Arc::new(MemoryClusterStore::new("default"));
     let plugin = OsCniPlugin::new(store.clone(), grant.clone());
@@ -717,53 +733,6 @@ async fn legacy_container_key_is_moved_with_its_lease_and_stale_del_cannot_relea
     let mut desc = load_attachment(&dir, "u1000", "default", "pod", "eth1")
         .unwrap()
         .unwrap();
-    for prefix in ["endpoints", "node-endpoints/node-a"] {
-        let old = format!("/t/u1000/overlay/{prefix}/pod");
-        let new = format!("{old}/eth1");
-        let ClusterReply::Range { kvs, .. } = store
-            .rpc(
-                &grant,
-                ClusterCall::Range {
-                    key: new.clone(),
-                    range_end: RangeEnd::Exact,
-                    keys_only: false,
-                    count_only: false,
-                    revision: 0,
-                    limit: None,
-                },
-                0,
-            )
-            .await
-            .unwrap()
-        else {
-            panic!()
-        };
-        store
-            .rpc(
-                &grant,
-                ClusterCall::Txn {
-                    compare: vec![],
-                    failure: vec![],
-                    success: vec![
-                        TxnOp::Put {
-                            key: old,
-                            value_b64: kvs[0].value_b64.clone(),
-                            lease_id: desc.lease_id,
-                            prev_kv: false,
-                        },
-                        TxnOp::DeleteRange {
-                            key: new,
-                            range_end: RangeEnd::Exact,
-                            prev_kv: false,
-                        },
-                    ],
-                },
-                0,
-            )
-            .await
-            .unwrap();
-    }
-    plugin.execute(&env, &cfg).await.unwrap();
     let epoch = desc.fence_epoch;
     desc.fence_epoch += 1;
     save_cni_attachment(&dir, &desc).unwrap();
@@ -786,4 +755,128 @@ async fn legacy_container_key_is_moved_with_its_lease_and_stale_del_cannot_relea
     save_cni_attachment(&dir, &desc).unwrap();
     plugin.execute(&del, &cfg).await.unwrap();
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn lease_keeper_renews_past_ttl_and_self_fences_on_lease_loss() {
+    use os_cni::keepalive::{CniLeaseKeeper, KeepaliveLock, keepalive_lock_held};
+    use os_cni::netns::UserspaceNetnsDriver;
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = unique_temp_dir("keepalive");
+    let now = Arc::new(AtomicU64::new(1_700_000_000));
+    let clock: os_cni::ipam::ClockFn = {
+        let now = Arc::clone(&now);
+        Arc::new(move || now.load(Ordering::SeqCst))
+    };
+    let grant = node_grant("u1000", "node-a");
+    let store = Arc::new(MemoryClusterStore::new("default"));
+    let plugin = OsCniPlugin::new(Arc::clone(&store), grant.clone()).with_clock(Arc::clone(&clock));
+
+    // Verify keepalive lock lifecycle.
+    assert!(!keepalive_lock_held(&dir).unwrap());
+    let lock = KeepaliveLock::acquire(&dir).unwrap();
+    assert!(keepalive_lock_held(&dir).unwrap());
+
+    let cfg = base_config_json(&dir, r#""cidr":"10.65.0.0/29""#);
+    let res_json = plugin
+        .execute(&cni_env("ADD", "pod-long", "eth0", "/run/netns/long"), &cfg)
+        .await
+        .unwrap()
+        .unwrap();
+    let res: CniResult = serde_json::from_str(&res_json).unwrap();
+    assert_eq!(res.ips[0].address, "10.65.0.2/29");
+
+    let fenced_count = Arc::new(AtomicUsize::new(0));
+    let mut keeper = CniLeaseKeeper::new(
+        Arc::clone(&store),
+        grant.clone(),
+        dir.clone(),
+        "u1000".into(),
+        "node-a".into(),
+        Arc::new(UserspaceNetnsDriver),
+    )
+    .with_clock(Arc::clone(&clock))
+    .with_fence_callback({
+        let fenced_count = Arc::clone(&fenced_count);
+        Arc::new(move |_| {
+            fenced_count.fetch_add(1, Ordering::SeqCst);
+        })
+    });
+
+    // Advance 6 * 15s = 90s (3x the 30s TTL!), renewing every 15s.
+    for _ in 0..6 {
+        now.fetch_add(15, Ordering::SeqCst);
+        let rep = keeper.reconcile_once().await.unwrap();
+        assert_eq!(rep.renewed, 1);
+        assert!(rep.fenced.is_empty());
+    }
+    // CHECK must still pass at t+90s and a new pod must NOT steal 10.65.0.2!
+    plugin
+        .execute(
+            &cni_env("CHECK", "pod-long", "eth0", "/run/netns/long"),
+            &cfg,
+        )
+        .await
+        .expect("lease kept alive past 3x TTL");
+    let res2_json = plugin
+        .execute(&cni_env("ADD", "pod-other", "eth0", "/run/netns/other"), &cfg)
+        .await
+        .unwrap()
+        .unwrap();
+    let res2: CniResult = serde_json::from_str(&res2_json).unwrap();
+    assert_ne!(res2.ips[0].address, "10.65.0.2/29");
+
+    // Simulate authoritative lease revocation -> keeper must self-fence immediately!
+    let desc = load_attachment(&dir, "u1000", "default", "pod-long", "eth0")
+        .unwrap()
+        .unwrap();
+    store
+        .rpc(
+            &grant,
+            ClusterCall::LeaseRevoke {
+                lease_id: desc.lease_id,
+            },
+            now.load(Ordering::SeqCst),
+        )
+        .await
+        .unwrap();
+    let rep = keeper.reconcile_once().await.unwrap();
+    assert_eq!(rep.fenced, vec!["pod-long".to_string()]);
+    assert_eq!(fenced_count.load(Ordering::SeqCst), 1);
+    assert!(
+        load_attachment(&dir, "u1000", "default", "pod-long", "eth0")
+            .unwrap()
+            .is_none(),
+        "fenced attachment descriptor must be removed locally"
+    );
+
+    drop(lock);
+    assert!(!keepalive_lock_held(&dir).unwrap());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn http_client_refuses_non_loopback_plaintext_credentials() {
+    use os_cni::http::HttpClusterStore;
+    let store = HttpClusterStore::new(
+        "http://10.0.0.5:8787",
+        "default",
+        "u1000",
+        Some("secret-token".into()),
+        Some("inst-1".into()),
+    );
+    let grant = node_grant("u1000", "node-a");
+    let err = store
+        .rpc(
+            &grant,
+            ClusterCall::LeaseTimeToLive {
+                lease_id: 1,
+                keys: false,
+            },
+            0,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.errno, abi::Errno::EACCES);
 }

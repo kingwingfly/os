@@ -885,3 +885,126 @@ fn runner_and_staging_failures_are_reclaimable_under_the_same_live_lease() {
         ));
     }
 }
+
+#[test]
+fn failed_promotion_outbox_backs_off_and_does_not_halt_tenant_scheduling() {
+    struct AlwaysFailFirstWlStager {
+        outbox_calls: Mutex<Vec<String>>,
+    }
+    impl ArtifactStager for AlwaysFailFirstWlStager {
+        fn stage_output<'a>(
+            &'a self,
+            req: &'a SandboxRunRequest,
+            outcome: &'a SandboxRunOutcome,
+        ) -> BoxFuture<'a, Result<Option<StagedArtifact>, os_cluster_state::ClusterError>> {
+            Box::pin(async move {
+                let Some(_) = outcome.output_handle else {
+                    return Ok(None);
+                };
+                let digest = format!("sha256:{:064x}", req.attempt_generation);
+                Ok(Some(StagedArtifact {
+                    repo: req.spec.output_repo.clone(),
+                    staging_tag: format!("staging-{}-{}", req.workload_id, req.attempt_generation),
+                    manifest_digest: digest.clone(),
+                    media_type: os_oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE.into(),
+                    output_ref: format!("oci:{}@{digest}", req.spec.output_repo),
+                }))
+            })
+        }
+        fn promote_staged<'a>(
+            &'a self,
+            req: &'a SandboxRunRequest,
+            staged: &'a StagedArtifact,
+        ) -> BoxFuture<'a, Result<String, os_cluster_state::ClusterError>> {
+            let wid = req.workload_id.clone();
+            let out_ref = staged.output_ref.clone();
+            Box::pin(async move {
+                if wid == "wl-broken-promo" {
+                    return Err(os_cluster_state::ClusterError::new(abi::Errno::EACCES));
+                }
+                Ok(out_ref)
+            })
+        }
+        fn promote_outbox<'a>(
+            &'a self,
+            req: &'a SandboxRunRequest,
+            staged: &'a StagedArtifact,
+            op_id: &'a str,
+        ) -> BoxFuture<'a, Result<String, os_cluster_state::ClusterError>> {
+            let wid = req.workload_id.clone();
+            let op = op_id.to_string();
+            let out_ref = staged.output_ref.clone();
+            Box::pin(async move {
+                self.outbox_calls.lock().unwrap().push(format!("{wid}:{op}"));
+                if wid == "wl-broken-promo" {
+                    return Err(os_cluster_state::ClusterError::new(abi::Errno::EACCES));
+                }
+                Ok(out_ref)
+            })
+        }
+        fn cleanup_staged<'a>(
+            &'a self,
+            _req: &'a SandboxRunRequest,
+            _staged: &'a StagedArtifact,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    let store = SharedMemStore(Arc::new(MemoryClusterStore::new("default")));
+    let submitter = TaskSubmitter::new(store.clone(), admin_grant(), Arc::new(|| 100));
+    let mut engine = KubeletEngine::new(
+        store.clone(),
+        node_grant("node-a"),
+        KubeletConfig {
+            node_id: "node-a".into(),
+            host_kind: "os-native".into(),
+            instance_id: "inst".into(),
+            labels: BTreeMap::new(),
+            capabilities: vec![],
+            lease_ttl_secs: 60,
+        },
+    )
+    .unwrap();
+    block_on(engine.register(100, 0)).unwrap();
+
+    let broken_spec: TaskSpec = serde_json::from_value(serde_json::json!({
+        "workload_id": "wl-broken-promo",
+        "entrypoint": "/job.wasm",
+        "image_ref": "oci:tasks/work@sha256:00",
+        "output_repo": "tasks/out"
+    }))
+    .unwrap();
+    let healthy_spec: TaskSpec = serde_json::from_value(serde_json::json!({
+        "workload_id": "wl-healthy",
+        "entrypoint": "/job.wasm",
+        "image_ref": "oci:tasks/work@sha256:00",
+        "output_repo": "tasks/out"
+    }))
+    .unwrap();
+    block_on(submitter.submit_task(&broken_spec)).unwrap();
+    let runner = MockRunner::default();
+    let stager = AlwaysFailFirstWlStager {
+        outbox_calls: Mutex::new(Vec::new()),
+    };
+    // First workload publishes but fails immediate promotion, leaving an outbox entry.
+    assert!(block_on(engine.poll_and_execute_one(&runner, &stager, 101, 1000)).is_err());
+
+    // Submit a second healthy workload: the failed promotion outbox MUST NOT block claiming or
+    // completing it!
+    block_on(submitter.submit_task(&healthy_spec)).unwrap();
+    let report = block_on(engine.poll_and_execute_one(&runner, &stager, 105, 5000))
+        .unwrap()
+        .expect("healthy workload must be claimed despite broken outbox entry");
+    assert!(matches!(
+        report,
+        AttemptExecutionReport::Published { ref workload_id, .. } if workload_id == "wl-healthy"
+    ));
+    // Verify the outbox retry used `promote_outbox` with the committed operation_id.
+    assert_eq!(stager.outbox_calls.lock().unwrap().len(), 1);
+    assert!(stager.outbox_calls.lock().unwrap()[0].starts_with("wl-broken-promo:pub-"));
+    // Immediate subsequent sweep respects per-entry backoff (`deferred == 1`, no extra call).
+    let summary = block_on(engine.retry_pending_promotions(&stager, 105)).unwrap();
+    assert_eq!(summary.deferred, 1);
+    assert_eq!(stager.outbox_calls.lock().unwrap().len(), 1);
+}

@@ -26,7 +26,8 @@ use os_cloud_iam::{
         WorkloadTokenExchangeReq, checked_sa_posix_uid, clamp_audit_detail, email_matches_domain,
         parse_jwt_unverified, sa_email_for, sa_id_for, sa_principal_for, sanitize_oidc_username,
         select_jwks_candidates, valid_domain, valid_issuer_url, valid_subject_pattern,
-        valid_workload_provider_kind, validate_jwt_claims, workload_subject_matches,
+        valid_workload_provider_kind, validate_jwt_claims, validate_oidc_id_token_claims,
+        workload_subject_matches,
     },
 };
 use os_core::permissions::{GUEST, Id, Node, Store, User, is_guest_id};
@@ -245,7 +246,7 @@ pub(crate) const SCHEMA: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS org_oidc_providers_org ON org_oidc_providers(org_id)",
     "CREATE TABLE IF NOT EXISTS user_oidc_links(id TEXT PRIMARY KEY, uid INTEGER NOT NULL, provider_scope TEXT NOT NULL, issuer TEXT NOT NULL, subject TEXT NOT NULL, email TEXT, linked_at INTEGER NOT NULL, UNIQUE(provider_scope, issuer, subject))",
     "CREATE INDEX IF NOT EXISTS user_oidc_links_uid ON user_oidc_links(uid)",
-    "CREATE TABLE IF NOT EXISTS jwt_replay_jti(issuer TEXT NOT NULL, jti TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY(issuer, jti))",
+    "CREATE TABLE IF NOT EXISTS jwt_replay_jti(trust_domain TEXT NOT NULL, issuer TEXT NOT NULL, jti TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY(trust_domain, issuer, jti))",
     "CREATE TABLE IF NOT EXISTS session_auth_meta(session_key TEXT PRIMARY KEY, auth_method TEXT NOT NULL, provider TEXT, org_id TEXT, created_at INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS iam_audit_events(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, org_id TEXT NOT NULL, actor_uid INTEGER NOT NULL, actor_principal TEXT NOT NULL, action TEXT NOT NULL, resource_id TEXT NOT NULL, decision TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL)",
     "CREATE INDEX IF NOT EXISTS iam_audit_org_seq ON iam_audit_events(org_id, seq DESC)",
@@ -564,6 +565,7 @@ fn sa_is_current(db: &Db, sa: &ServiceAccountRecord, epoch: u64) -> bool {
 
 fn consume_assertion(
     db: &mut Db,
+    trust_domain: &str,
     claims: &os_cloud_iam::identity::ValidatedJwtClaims,
     now: u64,
 ) -> std::result::Result<(), Reply> {
@@ -573,19 +575,35 @@ fn consume_assertion(
     let jti = claims
         .jti
         .as_deref()
-        .filter(|id| !id.trim().is_empty())
+        .filter(|id| !id.is_empty())
         .ok_or_else(|| Reply::error("JWT requires jti", 401))?;
     db.run(
         "DELETE FROM jwt_replay_jti WHERE expires_at < ?",
         vec![int(now)],
     );
     let inserted = db.rows::<Value>(
-        "INSERT INTO jwt_replay_jti(issuer, jti, expires_at) VALUES(?, ?, ?) ON CONFLICT DO NOTHING RETURNING jti",
-        vec![text(&claims.iss), text(jti), int(claims.exp.saturating_add(os_cloud_iam::identity::JWT_CLOCK_SKEW_SECS))]);
+        "INSERT INTO jwt_replay_jti(trust_domain, issuer, jti, expires_at) VALUES(?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING jti",
+        vec![
+            text(trust_domain),
+            text(&claims.iss),
+            text(jti),
+            int(claims.exp.saturating_add(os_cloud_iam::identity::JWT_CLOCK_SKEW_SECS)),
+        ],
+    );
     if inserted.len() == 1 {
         Ok(())
     } else {
         Err(Reply::error("Replayed JWT assertion", 401))
+    }
+}
+
+fn workload_trust_domain(org_id: &str, jwks_url: Option<&str>, static_jwks: Option<&str>) -> String {
+    if let Some(raw) = static_jwks.filter(|s| !s.trim().is_empty()) {
+        format!("wi:{org_id}:static:{}", auth::token_hash(raw))
+    } else if let Some(url) = jwks_url.filter(|s| !s.trim().is_empty()) {
+        format!("wi:{org_id}:url:{url}")
+    } else {
+        format!("wi:{org_id}:none")
     }
 }
 
@@ -654,6 +672,18 @@ fn mint_sa_credential(
     instance_id: Option<String>,
     ttl_secs: Option<u64>,
 ) -> std::result::Result<Value, Reply> {
+    mint_sa_credential_with_io(db, sa, requested_scope, instance_id, ttl_secs, None, None)
+}
+
+fn mint_sa_credential_with_io(
+    db: &mut Db,
+    sa: &ServiceAccountRecord,
+    requested_scope: Option<RemoteScope>,
+    instance_id: Option<String>,
+    ttl_secs: Option<u64>,
+    io_rbps: Option<u64>,
+    io_wbps: Option<u64>,
+) -> std::result::Result<Value, Reply> {
     if !(OSLOGIN_SA_UID_BASE..1_000_000).contains(&sa.posix_uid) {
         return Err(Reply::error(
             "Service account POSIX UID outside reserved range",
@@ -695,7 +725,7 @@ fn mint_sa_credential(
     let ns = format!("sa.{}", sa.org_slug);
     let lineage = format!("sa:{}:{}", sa.id, &token_hash[..16.min(token_hash.len())]);
     let groups_json = serde_json::to_string(&vec![sa.posix_uid]).unwrap_or_else(|_| "[]".into());
-    let placement = json!({
+    let mut placement = json!({
         "kind": "service_account",
         "instance_id": inst,
         "sa_id": sa.id,
@@ -704,6 +734,12 @@ fn mint_sa_credential(
         "cgroup": "/services/sa",
         "scope": scope,
     });
+    if let Some(r) = io_rbps {
+        placement["io_rbps"] = json!(r);
+    }
+    if let Some(w) = io_wbps {
+        placement["io_wbps"] = json!(w);
+    }
     let cloud_access = u8::from(scope.cloud_fs);
     db.run(
         "INSERT OR REPLACE INTO credentials(token, ns, pid, uid, gid, groups, umask, started, owner, expires, placement, generation, cloud_access) \
@@ -1166,7 +1202,8 @@ pub async fn handle_top_route(
                     Ok(c) => c,
                     Err(e) => return Reply::error(&e, 401),
                 };
-                if let Err(r) = consume_assertion(db, &claims, now) {
+                let trust_domain = format!("sa-key:{}", sa.org_id);
+                if let Err(r) = consume_assertion(db, &trust_domain, &claims, now) {
                     return r;
                 }
                 let ttl = claims.exp.saturating_sub(now).min(SA_TOKEN_MAX_TTL_SECS);
@@ -1290,7 +1327,12 @@ pub async fn handle_top_route(
                     Ok(c) => c,
                     Err(e) => return Reply::error(&e, 401),
                 };
-                if let Err(r) = consume_assertion(db, &claims, now) {
+                let trust_domain = workload_trust_domain(
+                    &sa.org_id,
+                    binding.jwks_url.as_deref(),
+                    binding.static_jwks_json.as_deref(),
+                );
+                if let Err(r) = consume_assertion(db, &trust_domain, &claims, now) {
                     return r;
                 }
                 let binding_id = binding.id;
@@ -1441,7 +1483,8 @@ pub async fn handle_top_route(
                 org_id: Option<String>,
                 org_slug: Option<String>,
                 issuer: String,
-                audience: String,
+                client_id: String,
+                extra_audiences: Vec<String>,
                 jwks_url: Option<String>,
                 static_jwks_json: Option<String>,
                 verified_domain: Option<String>,
@@ -1466,6 +1509,11 @@ pub async fn handle_top_route(
                     if p.enabled == 0 {
                         return (Err(Reply::error("Organization OIDC provider is disabled", 403)), false);
                     }
+                    let extra_audiences = if !p.audience.is_empty() && p.audience != p.client_id {
+                        vec![p.audience.clone()]
+                    } else {
+                        Vec::new()
+                    };
                     (
                         Ok(ResolvedProvider {
                             verified_provider: Some(p.clone()),
@@ -1473,7 +1521,8 @@ pub async fn handle_top_route(
                             org_id: Some(org.id),
                             org_slug: Some(org.slug),
                             issuer: p.issuer,
-                            audience: p.audience,
+                            client_id: p.client_id,
+                            extra_audiences,
                             jwks_url: p.jwks_url,
                             static_jwks_json: p.static_jwks_json,
                             verified_domain: p.verified_domain,
@@ -1495,7 +1544,11 @@ pub async fn handle_top_route(
                 else {
                     return Ok(Some(Reply::error("Instance OIDC provider not found", 404)));
                 };
-                let aud = inst_p.audience.unwrap_or_else(|| inst_p.client_id.clone());
+                let extra_audiences = inst_p
+                    .audience
+                    .filter(|a| !a.is_empty() && a != &inst_p.client_id)
+                    .into_iter()
+                    .collect();
                 let static_str = inst_p
                     .static_jwks
                     .as_ref()
@@ -1506,7 +1559,8 @@ pub async fn handle_top_route(
                     org_id: None,
                     org_slug: None,
                     issuer: inst_p.issuer,
-                    audience: aud,
+                    client_id: inst_p.client_id,
+                    extra_audiences,
                     jwks_url: inst_p.jwks_url,
                     static_jwks_json: static_str,
                     verified_domain: None,
@@ -1517,10 +1571,13 @@ pub async fn handle_top_route(
             };
 
             let now = auth::now();
-            let claims = match validate_jwt_claims(
+            let extra_aud_refs: Vec<&str> =
+                resolved.extra_audiences.iter().map(String::as_str).collect();
+            let claims = match validate_oidc_id_token_claims(
                 &parsed.claims,
-                Some(&resolved.issuer),
-                Some(&resolved.audience),
+                &resolved.issuer,
+                &resolved.client_id,
+                &extra_aud_refs,
                 resolved.group_claim.as_deref(),
                 now,
             ) {
@@ -1669,8 +1726,13 @@ pub async fn handle_top_route(
                             hash,
                         },
                     );
+                    let profile = crate::iam::ensure_oslogin_profile(db, new_uid);
+                    let (home_uid, home_gid) = profile
+                        .as_ref()
+                        .map(|p| (p.posix_uid, p.posix_gid))
+                        .unwrap_or((new_uid, gid));
                     if db.node("/guest").is_some_and(|nd| nd.directory) && db.node(&home).is_none() {
-                        db.set_node(&home, &Node::directory(new_uid, gid, 0o700));
+                        db.set_node(&home, &Node::directory(home_uid, home_gid, 0o700));
                     }
                     let link_id = format!("oidc-{}", &auth::random_token()[..16]);
                     db.run(
@@ -1756,8 +1818,186 @@ pub async fn handle_top_route(
 // Org-Scoped `/api/cloud/orgs/:org/{service-accounts,security-policy,oidc,audit}` Router
 // ---------------------------------------------------------------------------
 
+fn parse_impersonate_sa_req(bytes: &[u8]) -> std::result::Result<ImpersonateSaReq, Reply> {
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(ImpersonateSaReq {
+            ttl_secs: None,
+            instance_id: None,
+            scope: None,
+        });
+    }
+    serde_json::from_slice::<ImpersonateSaReq>(bytes)
+        .map_err(|_| Reply::error("Invalid service account impersonation request", 400))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_org_oidc_provider_db(
+    db: &mut Db,
+    org_id: &str,
+    org_slug: &str,
+    caller_uid: u32,
+    slug: &str,
+    display_name: &str,
+    issuer: &str,
+    client_id: &str,
+    audience: &str,
+    jwks_url: Option<&str>,
+    static_json: Option<&str>,
+    verified_domain: Option<&str>,
+    group_claim: &str,
+    sync_groups: bool,
+    auto_provision: bool,
+    enabled: bool,
+) -> (OrgOidcProviderRecord, bool) {
+    let now = auth::now();
+    let existing = get_org_oidc_raw(db, org_id, slug);
+    let trust_changed = existing.as_ref().is_some_and(|old| {
+        old.issuer != issuer
+            || old.client_id != client_id
+            || old.audience != audience
+            || old.jwks_url.as_deref() != jwks_url
+            || old.static_jwks_json.as_deref() != static_json
+            || old.verified_domain.as_deref() != verified_domain
+    });
+    let group_policy_changed = trust_changed
+        || existing.as_ref().is_some_and(|old| {
+            old.group_claim != group_claim || (old.sync_groups != 0) != sync_groups
+        });
+    let enabled_changed = existing
+        .as_ref()
+        .is_some_and(|old| (old.enabled != 0) != enabled);
+
+    let id = if let Some(ref old) = existing {
+        if trust_changed {
+            // Rotate provider ID so old user_oidc_links, SSO sessions, and synced group
+            // memberships can never survive a trust-domain / JWKS replacement.
+            db.run(
+                "DELETE FROM user_oidc_links WHERE provider_scope = ?",
+                vec![text(&old.id)],
+            );
+            db.run(
+                "DELETE FROM session_auth_meta WHERE provider = ?",
+                vec![text(&old.id)],
+            );
+            db.run(
+                "DELETE FROM org_group_members WHERE source_kind = 'oidc' AND provider_id = ?",
+                vec![text(&old.id)],
+            );
+            db.run(
+                "DELETE FROM org_oidc_providers WHERE id = ?",
+                vec![text(&old.id)],
+            );
+            format!("idp-{}", auth::random_token())
+        } else {
+            if group_policy_changed {
+                db.run(
+                    "DELETE FROM org_group_members WHERE source_kind = 'oidc' AND provider_id = ?",
+                    vec![text(&old.id)],
+                );
+            }
+            if enabled_changed && !enabled {
+                db.run(
+                    "DELETE FROM session_auth_meta WHERE provider = ?",
+                    vec![text(&old.id)],
+                );
+            }
+            old.id.clone()
+        }
+    } else {
+        format!("idp-{}", auth::random_token())
+    };
+
+    db.run(
+        "INSERT INTO org_oidc_providers(id, org_id, slug, display_name, issuer, client_id, audience, jwks_url, static_jwks_json, verified_domain, group_claim, sync_groups, auto_provision, enabled, created_by, created_at) \
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT(org_id, slug) DO UPDATE SET display_name=excluded.display_name, issuer=excluded.issuer, client_id=excluded.client_id, audience=excluded.audience, jwks_url=excluded.jwks_url, static_jwks_json=excluded.static_jwks_json, verified_domain=excluded.verified_domain, group_claim=excluded.group_claim, sync_groups=excluded.sync_groups, auto_provision=excluded.auto_provision, enabled=excluded.enabled",
+        vec![
+            text(&id),
+            text(org_id),
+            text(slug),
+            text(display_name),
+            text(issuer),
+            text(client_id),
+            text(audience),
+            jwks_url.into(),
+            static_json.into(),
+            verified_domain.into(),
+            text(group_claim),
+            int(u8::from(sync_groups)),
+            int(u8::from(auto_provision)),
+            int(u8::from(enabled)),
+            int(caller_uid),
+            int(now),
+        ],
+    );
+
+    if trust_changed || group_policy_changed || enabled_changed {
+        let epoch = bump_policy_epoch(db, org_id);
+        if trust_changed || (enabled_changed && !enabled) {
+            revoke_stale_org_credentials(db, org_id, epoch, None);
+        }
+    }
+
+    (
+        OrgOidcProviderRecord {
+            id,
+            org_id: org_id.to_owned(),
+            org_slug: org_slug.to_owned(),
+            slug: slug.to_owned(),
+            display_name: display_name.to_owned(),
+            issuer: issuer.to_owned(),
+            client_id: client_id.to_owned(),
+            audience: audience.to_owned(),
+            jwks_url: jwks_url.map(str::to_owned),
+            has_static_jwks: static_json.is_some(),
+            verified_domain: verified_domain.map(str::to_owned),
+            group_claim: group_claim.to_owned(),
+            sync_groups,
+            auto_provision,
+            enabled,
+            created_by: caller_uid,
+            created_at: now,
+        },
+        trust_changed,
+    )
+}
+
+async fn fetch_parent_io_quota(
+    env: &Env,
+    ns: &str,
+    token_hash: &str,
+) -> (Option<u64>, Option<u64>) {
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post).with_body(Some(
+        json!({ "ns": ns, "token_hash": token_hash })
+            .to_string()
+            .into(),
+    ));
+    let Ok(req) = Request::new_with_init("https://machine/internal/io-quota", &init) else {
+        return (None, None);
+    };
+    let Ok(ns_binding) = env.durable_object("MACHINE") else {
+        return (None, None);
+    };
+    let Ok(stub) = ns_binding.id_from_name(ns).and_then(|id| id.get_stub()) else {
+        return (None, None);
+    };
+    let Ok(mut resp) = stub.fetch_with_request(req).await else {
+        return (None, None);
+    };
+    if resp.status_code() != 200 {
+        return (None, None);
+    }
+    let Ok(v) = resp.json::<Value>().await else {
+        return (None, None);
+    };
+    (v["rbps"].as_u64(), v["wbps"].as_u64())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_org_route(
     req: &mut Request,
+    env: &Env,
     state: &State,
     org_slug: &str,
     segs: &[&str],
@@ -2159,14 +2399,50 @@ pub async fn handle_org_route(
         // -------------------------------------------------------------------
         (Method::Post, ["service-accounts", sa_slug, "token"]) => {
             let sa_slug = (*sa_slug).to_owned();
-            let body = req
-                .json::<ImpersonateSaReq>()
-                .await
-                .unwrap_or(ImpersonateSaReq {
-                    ttl_secs: None,
-                    instance_id: None,
-                    scope: None,
-                });
+            let raw_body = req.bytes().await.unwrap_or_default();
+            let body = match parse_impersonate_sa_req(&raw_body) {
+                Ok(b) => b,
+                Err(r) => return Ok(Some(r)),
+            };
+            // Resolve parent credential's live Machine DO `io.max` pacing limits (if caller uses a
+            // process token) so `actAs` impersonation never resets parent I/O pacing.
+            let parent_token_info = if let Some(ref raw_tok) = proc_token {
+                let raw_tok_c = raw_tok.clone();
+                let inst_c = instance_id.clone();
+                let key_c = key.clone();
+                let guest_c = guest.clone();
+                crate::db::transact(state, move |db| {
+                    let info = resolve_api_caller(
+                        db,
+                        Some(&raw_tok_c),
+                        inst_c.as_deref(),
+                        key_c.as_deref(),
+                        guest_c.as_deref(),
+                    )
+                    .ok()
+                    .flatten()
+                    .and_then(|c| c.cred)
+                    .map(|c| {
+                        let (r, w) = c.sa_io_limits();
+                        (c.ns, c.token, r, w)
+                    });
+                    (info, false)
+                })?
+            } else {
+                None
+            };
+            let (parent_rbps, parent_wbps) = match parent_token_info {
+                Some((p_ns, p_hash, cred_r, cred_w)) => {
+                    let (m_r, m_w) = fetch_parent_io_quota(env, &p_ns, &p_hash).await;
+                    let min_opt = |a: Option<u64>, b: Option<u64>| match (a, b) {
+                        (Some(x), Some(y)) => Some(x.min(y)),
+                        (Some(x), None) | (None, Some(x)) => Some(x),
+                        (None, None) => None,
+                    };
+                    (min_opt(cred_r, m_r), min_opt(cred_w, m_w))
+                }
+                None => (None, None),
+            };
             api::run(state, move |db| {
                 let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
                     Ok(c) => c,
@@ -2199,7 +2475,15 @@ pub async fn handle_org_route(
                     };
                     ttl = ttl.min(parent.expires.saturating_sub(auth::now()));
                 }
-                match mint_sa_credential(db, &sa, Some(scope), body.instance_id, Some(ttl)) {
+                match mint_sa_credential_with_io(
+                    db,
+                    &sa,
+                    Some(scope),
+                    body.instance_id,
+                    Some(ttl),
+                    parent_rbps,
+                    parent_wbps,
+                ) {
                     Ok(v) => {
                         let actor = caller_actor_principal(&caller);
                         record_audit(
@@ -2539,54 +2823,35 @@ pub async fn handle_org_route(
                 if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, key.as_deref(), "org.members.manage", true) {
                     return r;
                 }
-                let id = get_org_oidc_raw(db, &org.id, &body.slug)
-                    .map(|p| p.id)
-                    .unwrap_or_else(|| format!("idp-{}", auth::random_token()));
-                let now = auth::now();
-                db.run(
-                    "INSERT INTO org_oidc_providers(id, org_id, slug, display_name, issuer, client_id, audience, jwks_url, static_jwks_json, verified_domain, group_claim, sync_groups, auto_provision, enabled, created_by, created_at) \
-                     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-                     ON CONFLICT(org_id, slug) DO UPDATE SET display_name=excluded.display_name, issuer=excluded.issuer, client_id=excluded.client_id, audience=excluded.audience, jwks_url=excluded.jwks_url, static_jwks_json=excluded.static_jwks_json, verified_domain=excluded.verified_domain, group_claim=excluded.group_claim, sync_groups=excluded.sync_groups, auto_provision=excluded.auto_provision, enabled=excluded.enabled",
-                    vec![
-                        text(&id),
-                        text(&org.id),
-                        text(&body.slug),
-                        text(&display_name),
-                        text(&body.issuer),
-                        text(&client_id),
-                        text(&audience),
-                        body.jwks_url.as_deref().into(),
-                        static_json.as_deref().into(),
-                        body.verified_domain.as_deref().into(),
-                        text(&group_claim),
-                        int(u8::from(body.sync_groups)),
-                        int(u8::from(body.auto_provision)),
-                        int(u8::from(body.enabled)),
-                        int(caller.uid),
-                        int(now),
-                    ],
+                let (rec, rotated) = upsert_org_oidc_provider_db(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    caller.uid,
+                    &body.slug,
+                    &display_name,
+                    &body.issuer,
+                    &client_id,
+                    &audience,
+                    body.jwks_url.as_deref(),
+                    static_json.as_deref(),
+                    body.verified_domain.as_deref(),
+                    &group_claim,
+                    body.sync_groups,
+                    body.auto_provision,
+                    body.enabled,
                 );
                 let actor = caller_actor_principal(&caller);
-                record_audit(db, &org.id, caller.uid, &actor, "oidc.provider.upsert", &id, "allow", &body.issuer);
-                let rec = OrgOidcProviderRecord {
-                    id,
-                    org_id: org.id,
-                    org_slug: org.slug,
-                    slug: body.slug,
-                    display_name,
-                    issuer: body.issuer,
-                    client_id,
-                    audience,
-                    jwks_url: body.jwks_url,
-                    has_static_jwks: static_json.is_some(),
-                    verified_domain: body.verified_domain,
-                    group_claim,
-                    sync_groups: body.sync_groups,
-                    auto_provision: body.auto_provision,
-                    enabled: body.enabled,
-                    created_by: caller.uid,
-                    created_at: now,
-                };
+                record_audit(
+                    db,
+                    &org.id,
+                    caller.uid,
+                    &actor,
+                    "oidc.provider.upsert",
+                    &rec.id,
+                    "allow",
+                    &format!("issuer={} rotated={rotated}", body.issuer),
+                );
                 let mut reply = Reply::ok(json!({ "provider": rec }));
                 reply.status = 201;
                 reply
@@ -2618,8 +2883,13 @@ pub async fn handle_org_route(
                     "DELETE FROM user_oidc_links WHERE provider_scope=?",
                     vec![text(&id)],
                 );
+                db.run(
+                    "DELETE FROM session_auth_meta WHERE provider=?",
+                    vec![text(&id)],
+                );
                 db.run("DELETE FROM org_oidc_providers WHERE id=?", vec![text(&id)]);
-                bump_policy_epoch(db, &org.id);
+                let epoch = bump_policy_epoch(db, &org.id);
+                revoke_stale_org_credentials(db, &org.id, epoch, None);
                 let actor = caller_actor_principal(&caller);
                 record_audit(
                     db,
@@ -2689,12 +2959,15 @@ mod security_tests {
         let mut db = Db::test_authority();
         let a = claims("issuer-a");
         db.run("BEGIN", vec![]);
-        assert!(consume_assertion(&mut db, &a, 200).is_ok());
+        assert!(consume_assertion(&mut db, "td-a", &a, 200).is_ok());
         db.run("ROLLBACK", vec![]);
-        assert!(consume_assertion(&mut db, &a, 200).is_ok());
-        assert!(consume_assertion(&mut db, &a, 201).is_err());
-        assert!(consume_assertion(&mut db, &claims("issuer-b"), 201).is_ok());
-        assert!(consume_assertion(&mut db, &claims("issuer-c"), 400).is_err());
+        assert!(consume_assertion(&mut db, "td-a", &a, 200).is_ok());
+        assert!(consume_assertion(&mut db, "td-a", &a, 201).is_err());
+        // Independent trust domains using the same issuer + jti do not consume each other's jti.
+        assert!(consume_assertion(&mut db, "td-b", &a, 201).is_ok());
+        assert!(consume_assertion(&mut db, "td-b", &a, 202).is_err());
+        assert!(consume_assertion(&mut db, "td-a", &claims("issuer-b"), 201).is_ok());
+        assert!(consume_assertion(&mut db, "td-a", &claims("issuer-c"), 400).is_err());
         for key in ["iat", "nbf", "exp"] {
             let mut c = json!({"iss":"i","sub":"s","aud":"gateway","exp":400});
             for bad in [json!("250"), json!(1.2), json!(null)] {
@@ -2942,5 +3215,84 @@ mod security_tests {
             assert!(!effective.registry_push && !effective.cluster_read);
             assert_eq!(effective.registry_repos, ["one"]);
         }
+        // Malformed actAs JSON body returns 400 instead of falling back to broad defaults.
+        assert!(parse_impersonate_sa_req(b"").is_ok());
+        assert!(parse_impersonate_sa_req(b"   \n ").is_ok());
+        assert!(matches!(parse_impersonate_sa_req(b"{bad json"), Err(r) if r.status == 400));
+        assert!(matches!(parse_impersonate_sa_req(b"{\"ttl_secs\":\"bad\"}"), Err(r) if r.status == 400));
+    }
+
+    #[test]
+    fn replacing_org_idp_trust_material_rotates_id_and_invalidates_links_sessions_and_groups() {
+        let mut db = Db::test_authority();
+        db.run(
+            "INSERT INTO org_security_policies(org_id,sso_only,updated_at) VALUES('org:default',1,0)",
+            vec![],
+        );
+        db.run(
+            "INSERT INTO org_groups(id,org_id,slug,display_name,created_at) VALUES('grp-ops','org:default','ops','ops',0)",
+            vec![],
+        );
+        let (p1, rotated1) = upsert_org_oidc_provider_db(
+            &mut db,
+            "org:default",
+            "default",
+            0,
+            "corp",
+            "Corp SSO",
+            "https://idp-1.example.com",
+            "client-1",
+            "client-1",
+            None,
+            Some("{\"keys\":[]}"),
+            None,
+            "groups",
+            true,
+            true,
+            true,
+        );
+        assert!(!rotated1);
+        db.run(
+            "INSERT INTO user_oidc_links(id,uid,provider_scope,issuer,subject,linked_at) VALUES('lnk-1',7,?,'https://idp-1.example.com','sub-1',0)",
+            vec![text(&p1.id)],
+        );
+        record_session_auth_meta(&mut db, "sess-old", "oidc", Some(&p1.id), Some("org:default"));
+        assert!(reconcile_provider_groups(&mut db, "org:default", 7, &p1.id, &["ops".into()]).0);
+        assert!(org_login_allowed(&db, "org:default", "default", 7, None, false, Some("sess-old")));
+        let epoch_before = org_policy_epoch(&db, "org:default");
+
+        // Swapping static_jwks_json must rotate provider ID, drop old links/sessions/groups, and bump epoch.
+        let (p2, rotated2) = upsert_org_oidc_provider_db(
+            &mut db,
+            "org:default",
+            "default",
+            0,
+            "corp",
+            "Corp SSO",
+            "https://idp-1.example.com",
+            "client-1",
+            "client-1",
+            None,
+            Some("{\"keys\":[{\"kty\":\"OKP\"}]}"),
+            None,
+            "groups",
+            true,
+            true,
+            true,
+        );
+        assert!(rotated2);
+        assert_ne!(p1.id, p2.id);
+        assert!(org_policy_epoch(&db, "org:default") > epoch_before);
+        assert!(!org_login_allowed(&db, "org:default", "default", 7, None, false, Some("sess-old")));
+        assert!(
+            db.rows::<Value>(
+                "SELECT id FROM user_oidc_links WHERE provider_scope = ?",
+                vec![text(&p1.id)]
+            )
+            .is_empty()
+        );
+        assert!(
+            crate::iam::caller_org_group_slugs(&db, "org:default", 7).is_empty()
+        );
     }
 }

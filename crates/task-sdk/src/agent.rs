@@ -89,10 +89,35 @@ pub struct StagedArtifact {
     pub output_ref: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct PendingPromotion {
     request: SandboxRunRequest,
     artifact: StagedArtifact,
+    #[serde(default)]
+    operation_id: String,
+    #[serde(default)]
+    attempts: u32,
+    #[serde(default)]
+    next_retry_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claimed_by: Option<String>,
+    #[serde(default)]
+    claim_until: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_error: Option<String>,
+}
+
+/// Result summary of one independent outbox promotion retry sweep.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PromotionRetrySummary {
+    pub promoted: usize,
+    pub deferred: usize,
+    pub failed: usize,
+}
+
+fn promotion_backoff_secs(attempts: u32) -> u64 {
+    let shift = attempts.saturating_sub(1).min(6);
+    (1u64 << shift).min(60)
 }
 
 fn operation_id(req: &SandboxRunRequest, claim_revision: u64) -> String {
@@ -151,6 +176,18 @@ pub trait ArtifactStager {
         req: &'a SandboxRunRequest,
         staged: &'a StagedArtifact,
     ) -> BoxFuture<'a, Result<String, ClusterError>>;
+
+    /// Idempotent outbox promotion authorized from the committed publish operation (independent of
+    /// ephemeral per-attempt credentials that may already have been revoked during attempt cleanup).
+    /// Defaults to `promote_staged` for stagers whose credentials are already independent of attempts.
+    fn promote_outbox<'a>(
+        &'a self,
+        req: &'a SandboxRunRequest,
+        staged: &'a StagedArtifact,
+        _operation_id: &'a str,
+    ) -> BoxFuture<'a, Result<String, ClusterError>> {
+        self.promote_staged(req, staged)
+    }
 
     fn cleanup_staged<'a>(
         &'a self,
@@ -542,7 +579,9 @@ impl<S: ClusterStore> KubeletEngine<S> {
         if self.draining || self.is_self_fenced(pre_mono) {
             return Ok(None);
         }
-        self.retry_promotions(stager, wall_secs()).await?;
+        // Best-effort independent outbox sweep: one failing promotion entry backs off per entry
+        // and MUST NOT block workload claiming across the tenant.
+        let _ = self.retry_pending_promotions(stager, wall_secs()).await;
         let Some(claimed) = self.try_claim_next(wall_secs(), pre_mono).await? else {
             return Ok(None);
         };
@@ -565,10 +604,53 @@ impl<S: ClusterStore> KubeletEngine<S> {
         pending: &PendingPromotion,
         revision: u64,
         now: u64,
+        from_outbox: bool,
     ) -> Result<String, ClusterError> {
-        let output = stager
-            .promote_staged(&pending.request, &pending.artifact)
-            .await?;
+        let promo_res = if from_outbox {
+            stager
+                .promote_outbox(&pending.request, &pending.artifact, &pending.operation_id)
+                .await
+        } else {
+            stager
+                .promote_staged(&pending.request, &pending.artifact)
+                .await
+        };
+        let output = match promo_res {
+            Ok(out) => out,
+            Err(err) => {
+                let mut failed = pending.clone();
+                failed.attempts = failed.attempts.saturating_add(1);
+                failed.next_retry_at = now.saturating_add(promotion_backoff_secs(failed.attempts));
+                failed.claimed_by = None;
+                failed.claim_until = 0;
+                failed.last_error = Some(err.to_string());
+                let key = pending_key(&self.grant.tenant, &pending.request);
+                if let Ok(value_b64) = encode_record(&failed) {
+                    let _ = self
+                        .store
+                        .rpc(
+                            &self.grant,
+                            ClusterCall::Txn {
+                                compare: vec![Compare {
+                                    key: key.clone(),
+                                    op: CompareOp::Equal,
+                                    target: CompareTarget::ModRevision(revision),
+                                }],
+                                success: vec![TxnOp::Put {
+                                    key,
+                                    value_b64,
+                                    lease_id: 0,
+                                    prev_kv: false,
+                                }],
+                                failure: vec![],
+                            },
+                            now,
+                        )
+                        .await;
+                }
+                return Err(err);
+            }
+        };
         let key = pending_key(&self.grant.tenant, &pending.request);
         let reply = self
             .store
@@ -594,7 +676,8 @@ impl<S: ClusterStore> KubeletEngine<S> {
             ClusterReply::Txn {
                 succeeded: true, ..
             } => {}
-            ClusterReply::Txn { responses, .. } if matches!(responses.first(), Some(TxnOpReply::Range { kvs, .. }) if kvs.is_empty()) =>
+            ClusterReply::Txn { responses, .. }
+                if matches!(responses.first(), Some(TxnOpReply::Range { kvs, .. }) if kvs.is_empty()) =>
                 {}
             _ => {
                 return Err(ClusterError::because(
@@ -606,34 +689,94 @@ impl<S: ClusterStore> KubeletEngine<S> {
         Ok(output)
     }
 
-    async fn retry_promotions<T: ArtifactStager>(
+    /// Claim and retry eligible outbox promotion entries independently with per-entry backoff.
+    /// Individual promotion errors update that entry's backoff without halting sibling entries
+    /// or blocking workload scheduling.
+    pub async fn retry_pending_promotions<T: ArtifactStager>(
         &self,
         stager: &T,
         now: u64,
-    ) -> Result<(), ClusterError> {
+    ) -> Result<PromotionRetrySummary, ClusterError> {
         let prefix = format!("/t/{}/outbox/promotions/", self.grant.tenant);
         let (_, rows) =
             os_cluster_state::range::scan_prefix(&self.store, &self.grant, &prefix, 256, now)
                 .await?;
-        let mut result = Ok(());
+        let claim_lease = (self.config.lease_ttl_secs / 2).clamp(5, 30);
+        let mut summary = PromotionRetrySummary::default();
         for kv in rows {
-            let pending: PendingPromotion = decode_record(&kv)?;
+            let Ok(pending) = decode_record::<PendingPromotion>(&kv) else {
+                summary.failed = summary.failed.saturating_add(1);
+                continue;
+            };
             if pending_key(&self.grant.tenant, &pending.request) != kv.key {
-                return Err(ClusterError::because(
-                    Errno::EIO,
-                    "invalid promotion outbox key",
-                ));
+                summary.failed = summary.failed.saturating_add(1);
+                continue;
             }
-            if let Err(error) = self
-                .finish_promotion(stager, &pending, kv.mod_revision, now)
+            if pending.next_retry_at > now {
+                summary.deferred = summary.deferred.saturating_add(1);
+                continue;
+            }
+            if pending.claim_until > now
+                && pending.claimed_by.as_deref() != Some(self.config.node_id.as_str())
+            {
+                summary.deferred = summary.deferred.saturating_add(1);
+                continue;
+            }
+            // CAS-claim this outbox entry before running promotion so concurrent nodes do not race.
+            let mut claimed = pending;
+            claimed.claimed_by = Some(self.config.node_id.clone());
+            claimed.claim_until = now.saturating_add(claim_lease);
+            let Ok(value_b64) = encode_record(&claimed) else {
+                summary.failed = summary.failed.saturating_add(1);
+                continue;
+            };
+            let claim_reply = self
+                .store
+                .rpc(
+                    &self.grant,
+                    ClusterCall::Txn {
+                        compare: vec![Compare {
+                            key: kv.key.clone(),
+                            op: CompareOp::Equal,
+                            target: CompareTarget::ModRevision(kv.mod_revision),
+                        }],
+                        success: vec![TxnOp::Put {
+                            key: kv.key.clone(),
+                            value_b64,
+                            lease_id: 0,
+                            prev_kv: false,
+                        }],
+                        failure: vec![],
+                    },
+                    now,
+                )
+                .await;
+            let claimed_rev = match claim_reply {
+                Ok(ClusterReply::Txn {
+                    succeeded: true,
+                    revision,
+                    ..
+                }) => revision,
+                Ok(ClusterReply::Txn {
+                    succeeded: false, ..
+                }) => {
+                    summary.deferred = summary.deferred.saturating_add(1);
+                    continue;
+                }
+                Ok(_) | Err(_) => {
+                    summary.failed = summary.failed.saturating_add(1);
+                    continue;
+                }
+            };
+            match self
+                .finish_promotion(stager, &claimed, claimed_rev, now, true)
                 .await
             {
-                if result.is_ok() {
-                    result = Err(error);
-                }
+                Ok(_) => summary.promoted = summary.promoted.saturating_add(1),
+                Err(_) => summary.failed = summary.failed.saturating_add(1),
             }
         }
-        result
+        Ok(summary)
     }
 
     /// Compete atomically with an in-flight publish for the same durable operation ID.
@@ -1204,6 +1347,12 @@ impl<S: ClusterStore> KubeletEngine<S> {
             let pending = staged.as_ref().map(|artifact| PendingPromotion {
                 request: req.clone(),
                 artifact: artifact.clone(),
+                operation_id: outbox.outbox_id.clone(),
+                attempts: 0,
+                next_retry_at: 0,
+                claimed_by: None,
+                claim_until: 0,
+                last_error: None,
             });
             if let ClusterCall::Txn {
                 compare, success, ..
@@ -1256,7 +1405,7 @@ impl<S: ClusterStore> KubeletEngine<S> {
                 FencedPublishOutcome::Published { revision } => {
                     let final_ref = match pending {
                         Some(p) => Some(
-                            self.finish_promotion(stager, &p, revision, pub_wall_secs)
+                            self.finish_promotion(stager, &p, revision, pub_wall_secs, false)
                                 .await?,
                         ),
                         None => None,

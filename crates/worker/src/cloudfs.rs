@@ -395,6 +395,8 @@ impl Caller {
             write,
             bytes,
             token_is_hash: false,
+            settle_admitted: false,
+            instance_id: None,
         })
     }
     fn proof(&self, node: NodeId) -> Hmac<Sha256> {
@@ -641,8 +643,12 @@ fn file_type(node: &Node) -> FileType {
     }
 }
 fn check_home(db: &Db, uid: u32, path: &str, detail: &mut Option<String>) -> Result<()> {
-    // An absent home belongs to its account (or root), even in a writable parent.
-    if uid != 0 && db.home_of(path).is_some_and(|owner| owner != uid) {
+    // An absent home belongs to its account (raw UID or mapped OS Login POSIX UID) or root.
+    if uid != 0
+        && db.home_of(path).is_some_and(|owner| {
+            owner != uid && os_cloud_iam::iam::checked_oslogin_posix_uid(owner) != Some(uid)
+        })
+    {
         *detail = Some(format!("{path} is another account's home"));
         return Err(Errno::EACCES);
     }

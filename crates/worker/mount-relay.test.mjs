@@ -106,3 +106,56 @@ test('global mounts require a human session and distinguish principals with the 
   revoke.headers.set('X-OS-Mount-Identity', JSON.stringify({ id: 7, principal_id: b }));
   assert.equal((await peer.fetch(revoke)).status, 403);
 });
+
+test('mount relay clamps deadlines to credential expiry and closes sessions on live revocation', async () => {
+  const revokedHashes = new Set();
+  const env = {
+    AUTHORITY: {
+      idFromName: x => x,
+      get: () => ({
+        fetch: async req => {
+          const body = await req.json();
+          const revoked = body.items.filter(i => revokedHashes.has(i.cred_hash)).map(i => i.cred_hash);
+          return Response.json({ revoked });
+        },
+      }),
+    },
+  };
+  const ownerHash = '1'.repeat(64), peerHash = '2'.repeat(64);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const owner = { id: 7, principal_id: 'a'.repeat(64), ns: 'session.o', cred_hash: ownerHash, instance_id: 'i1', expires_at: nowSec + 10, read_only: false };
+  const target = { id: 8, principal_id: 'b'.repeat(64), ns: 'session.p', cred_hash: peerHash, instance_id: 'i2', expires_at: nowSec + 5, read_only: false };
+  const exportDo = new MountRelay({ storage: storage() }, env);
+  const accountDo = new MountRelay({ storage: storage() }, env);
+  accountDo.relay = () => exportDo;
+  const exportId = crypto.randomUUID();
+  const pubReq = new Request('https://mount/api/mounts/publish', {
+    method: 'POST',
+    headers: { 'X-OS-Mount-Identity': JSON.stringify(owner) },
+    body: JSON.stringify({ op_id: exportId, name: 'share', seconds: 3600, write: false, execute: false, password: '' }),
+  });
+  const pub = await (await accountDo.fetch(pubReq)).json();
+  // Export expiry must be clamped to owner's credential expiry (+10s), NOT 3600s!
+  assert.ok(pub.expires <= owner.expires_at * 1000);
+
+  exportDo.listener = { send() {}, close() {} };
+  const connReq = new Request('https://mount/api/mounts/connect/' + exportId, {
+    method: 'POST',
+    headers: { 'X-OS-Mount-Identity': JSON.stringify(target) },
+    body: JSON.stringify({ password: '', write: false, execute: false }),
+  });
+  const conn = await (await exportDo.fetch(connReq)).json();
+  // Session expiry must be clamped to peer's earlier credential expiry (+5s)!
+  assert.ok(conn.expires <= target.expires_at * 1000);
+
+  // Attach mock sockets and verify live revocation closes the session immediately on revalidation.
+  const closedEvents = [];
+  const state = exportDo.sessions.get(conn.session);
+  state.sockets.set('owner', { send(m) { closedEvents.push(['owner', m]); }, close() {} });
+  state.sockets.set('target', { send(m) { closedEvents.push(['target', m]); }, close() {} });
+  revokedHashes.add(peerHash);
+  const grant = await exportDo.state.storage.get('export');
+  assert.equal(await exportDo.revalidateSession(grant, conn.session, true), false);
+  assert.equal(exportDo.sessions.has(conn.session), false);
+  assert.ok(closedEvents.some(([, m]) => JSON.parse(m).errno === 'EACCES'));
+});

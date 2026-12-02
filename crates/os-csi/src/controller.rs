@@ -27,6 +27,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const DEFAULT_VOLUME_CAPACITY_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_BLOCK_SIZE: u32 = 4096;
 pub const DEFAULT_PUBLISH_LEASE_TTL_SECS: u64 = 30;
+pub const TOPOLOGY_KEY_NODE: &str = "topology.cowfs.csi.os.dev/node";
 
 pub type ClockFn = Arc<dyn Fn() -> u64 + Send + Sync>;
 
@@ -46,6 +47,12 @@ pub struct CsiControllerConfig {
     pub store_dir: PathBuf,
     pub lease_ttl_secs: u64,
     pub enable_controller_capability: bool,
+    /// When set, volumes created against this store are node-local to this node ID,
+    /// advertised in `accessible_topology`, and enforced at `ControllerPublishVolume` (`CLOUD2-P2-13`).
+    pub local_node_topology: Option<String>,
+    /// Whether standard CSI `NodePublishVolume` supports `AccessType::Block` (false by default;
+    /// userspace NBD block attachments use `/os.csi.NativeNode/PublishForShim`, `CLOUD2-P2-12`).
+    pub standard_block_publish: bool,
     pub clock: ClockFn,
 }
 
@@ -57,6 +64,8 @@ impl CsiControllerConfig {
             store_dir,
             lease_ttl_secs: DEFAULT_PUBLISH_LEASE_TTL_SECS,
             enable_controller_capability: true,
+            local_node_topology: None,
+            standard_block_publish: false,
             clock: system_clock_secs(),
         }
     }
@@ -268,12 +277,21 @@ impl<C: ClusterStore + Send + Sync + 'static> OsCsiController<C> {
                     volume_id: vid.clone(),
                 })
         };
+        let accessible_topology = rec
+            .topology_node
+            .as_ref()
+            .map(|nid| {
+                let mut segments = BTreeMap::new();
+                segments.insert(TOPOLOGY_KEY_NODE.into(), nid.clone());
+                vec![Topology { segments }]
+            })
+            .unwrap_or_default();
         Volume {
             capacity_bytes: rec.capacity_bytes as i64,
             volume_id: rec.volume_id.clone(),
             volume_context: ctx,
             content_source,
-            accessible_topology: Vec::new(),
+            accessible_topology,
         }
     }
 
@@ -286,7 +304,7 @@ impl<C: ClusterStore + Send + Sync + 'static> OsCsiController<C> {
                 seconds: rec.created_at as i64,
                 nanos: 0,
             }),
-            ready_to_use: true,
+            ready_to_use: rec.state == VolumeState::Ready,
         }
     }
 
@@ -443,6 +461,10 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiIdentity for OsCsiController<C>
             let mut service_capabilities = Vec::new();
             if self.cfg.enable_controller_capability {
                 service_capabilities.push(PluginServiceCapability::ControllerService);
+            }
+            if self.cfg.local_node_topology.is_some() {
+                service_capabilities
+                    .push(PluginServiceCapability::VolumeAccessibilityConstraints);
             }
             Ok(GetPluginCapabilitiesResponse {
                 service_capabilities,
@@ -602,6 +624,11 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
                             .ok_or_else(|| CsiError::not_found("source snapshot missing"))?;
                             let src: CsiSnapshotRecord =
                                 decode_record(&kv).map_err(map_cluster_err)?;
+                            if src.state != VolumeState::Ready {
+                                return Err(CsiError::failed_precondition(
+                                    "source snapshot is not ready",
+                                ));
+                            }
                             source_snapshot_id = Some(snapshot_id.clone());
                             (
                                 src.volume_kind,
@@ -661,6 +688,7 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
                     created_at: now,
                     state: VolumeState::Provisioning,
                     spec_hash: Some(spec_hash),
+                    topology_node: self.cfg.local_node_topology.clone(),
                 };
                 let revision = self
                     .catalog_txn(
@@ -882,6 +910,17 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
                     CsiError::not_found(format!("volume {} not found", req.volume_id))
                 })?;
             let rec: CsiVolumeRecord = decode_record(&vol_kv).map_err(map_cluster_err)?;
+            if rec.state != VolumeState::Ready {
+                return Err(CsiError::failed_precondition("volume is not ready"));
+            }
+            if let Some(ref pinned_node) = rec.topology_node
+                && pinned_node != &req.node_id
+            {
+                return Err(CsiError::failed_precondition(format!(
+                    "volume {} is node-local to {} and cannot be published on {}",
+                    rec.volume_id, pinned_node, req.node_id
+                )));
+            }
             if rec.kind != vol_kind {
                 return Err(CsiError::invalid_argument(
                     "volume_capability access_type mismatches volume kind",
@@ -963,6 +1002,18 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
                     CsiError::not_found(format!("volume {} not found", req.volume_id))
                 })?;
             let rec: CsiVolumeRecord = decode_record(&vol_kv).map_err(map_cluster_err)?;
+            if rec.state != VolumeState::Ready {
+                return Err(CsiError::failed_precondition("volume is not ready"));
+            }
+
+            if !self.cfg.standard_block_publish
+                && req.volume_capabilities.iter().any(|c| c.is_block())
+            {
+                return Ok(ValidateVolumeCapabilitiesResponse {
+                    confirmed: None,
+                    message: "standard CSI NodePublishVolume does not support AccessType::Block; use /os.csi.NativeNode/PublishForShim for userspace NBD".into(),
+                });
+            }
 
             match Self::validate_capabilities_list(&req.volume_capabilities, Some(rec.kind)) {
                 Ok(_) => Ok(ValidateVolumeCapabilitiesResponse {
@@ -1073,48 +1124,115 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
             }
             let now = self.now_secs();
             let now_ts = self.now_timespec();
+            let tenant = &self.cfg.tenant;
             let name_hash = sha256_hex(&req.name);
-            let sname_key = csi_snapshot_name_key(&self.cfg.tenant, &name_hash)?;
+            let sname_key = csi_snapshot_name_key(tenant, &name_hash)?;
 
-            if let Some(existing_name_kv) =
-                get_exact_kv(&*self.store, &self.cfg.grant, sname_key.clone(), now).await?
-            {
-                let existing_id: String =
-                    decode_record(&existing_name_kv).map_err(map_cluster_err)?;
-                let skey = csi_snapshot_key(&self.cfg.tenant, &existing_id)?;
-                if let Some(skv) = get_exact_kv(&*self.store, &self.cfg.grant, skey, now).await? {
-                    let existing: CsiSnapshotRecord =
-                        decode_record(&skv).map_err(map_cluster_err)?;
-                    if existing.source_volume_id != req.source_volume_id {
-                        return Err(CsiError::already_exists(
-                            "snapshot name already exists for a different source volume",
+            let existing_id = get_exact_kv(&*self.store, &self.cfg.grant, sname_key.clone(), now)
+                .await?
+                .map(|kv| decode_record::<String>(&kv))
+                .transpose()
+                .map_err(map_cluster_err)?;
+            let snapshot_id = existing_id.clone().unwrap_or_else(|| {
+                format!(
+                    "snap-{}",
+                    &sha256_hex(&format!("{tenant}/{}", req.name))[..24]
+                )
+            });
+            let skey = csi_snapshot_key(tenant, &snapshot_id)?;
+
+            let (mut rec, reservation) = if existing_id.is_some() {
+                let skv = get_exact_kv(&*self.store, &self.cfg.grant, skey.clone(), now)
+                    .await?
+                    .ok_or_else(|| {
+                        CsiError::new(
+                            CsiStatusCode::Aborted,
+                            "snapshot name changed concurrently",
+                        )
+                    })?;
+                let existing: CsiSnapshotRecord = decode_record(&skv).map_err(map_cluster_err)?;
+                if existing.source_volume_id != req.source_volume_id || existing.name != req.name {
+                    return Err(CsiError::already_exists(
+                        "snapshot name already exists for a different source volume",
+                    ));
+                }
+                match existing.state {
+                    VolumeState::Ready => {
+                        return Ok(CreateSnapshotResponse {
+                            snapshot: Self::record_to_snapshot(&existing),
+                        });
+                    }
+                    VolumeState::Deleting => {
+                        return Err(CsiError::new(
+                            CsiStatusCode::Aborted,
+                            "snapshot is being deleted",
                         ));
                     }
-                    return Ok(CreateSnapshotResponse {
-                        snapshot: Self::record_to_snapshot(&existing),
-                    });
+                    VolumeState::Provisioning => (existing, skv.mod_revision),
                 }
-            }
+            } else {
+                let vol_key = csi_volume_key(tenant, &req.source_volume_id)?;
+                let vol_kv = get_exact_kv(&*self.store, &self.cfg.grant, vol_key.clone(), now)
+                    .await?
+                    .ok_or_else(|| {
+                        CsiError::not_found(format!(
+                            "source volume {} not found",
+                            req.source_volume_id
+                        ))
+                    })?;
+                let vol_rec: CsiVolumeRecord = decode_record(&vol_kv).map_err(map_cluster_err)?;
+                if vol_rec.state != VolumeState::Ready {
+                    return Err(CsiError::failed_precondition("source volume is not ready"));
+                }
+                let rec = CsiSnapshotRecord {
+                    state: VolumeState::Provisioning,
+                    block_size: Some(vol_rec.block_size),
+                    snapshot_id: snapshot_id.clone(),
+                    name: req.name.clone(),
+                    name_hash,
+                    source_volume_id: req.source_volume_id.clone(),
+                    cowfs_snapshot_name: snapshot_id.clone(),
+                    volume_kind: vol_rec.kind,
+                    size_bytes: vol_rec.capacity_bytes,
+                    created_at: now,
+                };
+                let rev = self
+                    .catalog_txn(
+                        vec![
+                            absent(&sname_key),
+                            absent(&skey),
+                            at_revision(&vol_key, vol_kv.mod_revision),
+                        ],
+                        vec![put(&skey, &rec)?, put(&sname_key, &snapshot_id)?],
+                    )
+                    .await?;
+                (rec, rev)
+            };
 
-            let vol_key = csi_volume_key(&self.cfg.tenant, &req.source_volume_id)?;
-            let vol_kv = get_exact_kv(&*self.store, &self.cfg.grant, vol_key, now)
+            let _lock = self.backing_lock(&snapshot_id).await?;
+            let skv = get_exact_kv(&*self.store, &self.cfg.grant, skey.clone(), now)
                 .await?
                 .ok_or_else(|| {
-                    CsiError::not_found(format!("source volume {} not found", req.source_volume_id))
+                    CsiError::new(CsiStatusCode::Aborted, "snapshot reservation removed")
                 })?;
-            let vol_rec: CsiVolumeRecord = decode_record(&vol_kv).map_err(map_cluster_err)?;
-
-            if vol_rec.state != VolumeState::Ready {
-                return Err(CsiError::failed_precondition("source volume is not ready"));
+            if skv.mod_revision != reservation {
+                return Err(CsiError::new(
+                    CsiStatusCode::Aborted,
+                    "snapshot reservation changed",
+                ));
             }
-            let snapshot_id = format!("snap-{}", &name_hash[..24]);
-            let cowfs_snap_name = snapshot_id.clone();
-            let src_vol_id = VolumeId(req.source_volume_id.clone());
-            let snap_name_for_store = cowfs_snap_name.clone();
 
+            let src_vol_id = VolumeId(rec.source_volume_id.clone());
+            let snap_name_for_store = rec.cowfs_snapshot_name.clone();
             run_local_storage(self.cfg.store_dir.clone(), move |hs, _ps| {
                 block_on_local(async move {
                     let _gc = hs.acquire_gc_lock(false).await?;
+                    // Idempotent resume if backing snapshot was created before a crash.
+                    match hs.get_snapshot(&src_vol_id, &snap_name_for_store).await {
+                        Ok(_) => return Ok(()),
+                        Err(Errno::ENOENT) => {}
+                        Err(e) => return Err(e),
+                    }
                     let head = hs.read_head(&src_vol_id).await?;
                     hs.create_snapshot(&src_vol_id, &snap_name_for_store, &head, now_ts)
                         .await?;
@@ -1123,65 +1241,12 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
             })
             .await?;
 
-            let rec = CsiSnapshotRecord {
-                block_size: Some(vol_rec.block_size),
-                snapshot_id: snapshot_id.clone(),
-                name: req.name.clone(),
-                name_hash,
-                source_volume_id: req.source_volume_id.clone(),
-                cowfs_snapshot_name: cowfs_snap_name,
-                volume_kind: vol_rec.kind,
-                size_bytes: vol_rec.capacity_bytes,
-                created_at: now,
-            };
-            let skey = csi_snapshot_key(&self.cfg.tenant, &snapshot_id)?;
-            let txn = self
-                .store
-                .rpc(
-                    &self.cfg.grant,
-                    ClusterCall::Txn {
-                        compare: vec![
-                            Compare {
-                                key: sname_key.clone(),
-                                op: CompareOp::Equal,
-                                target: CompareTarget::Version(0),
-                            },
-                            Compare {
-                                key: skey.clone(),
-                                op: CompareOp::Equal,
-                                target: CompareTarget::Version(0),
-                            },
-                        ],
-                        success: vec![
-                            TxnOp::Put {
-                                key: skey,
-                                value_b64: encode_record(&rec).map_err(map_cluster_err)?,
-                                lease_id: 0,
-                                prev_kv: false,
-                            },
-                            TxnOp::Put {
-                                key: sname_key,
-                                value_b64: encode_record(&snapshot_id).map_err(map_cluster_err)?,
-                                lease_id: 0,
-                                prev_kv: false,
-                            },
-                        ],
-                        failure: vec![],
-                    },
-                    now,
-                )
-                .await
-                .map_err(map_cluster_err)?;
-            match txn {
-                ClusterReply::Txn {
-                    succeeded: true, ..
-                } => Ok(CreateSnapshotResponse {
-                    snapshot: Self::record_to_snapshot(&rec),
-                }),
-                _ => Err(CsiError::already_exists(
-                    "concurrent CreateSnapshot collision",
-                )),
-            }
+            rec.state = VolumeState::Ready;
+            self.catalog_txn(vec![at_revision(&skey, reservation)], vec![put(&skey, &rec)?])
+                .await?;
+            Ok(CreateSnapshotResponse {
+                snapshot: Self::record_to_snapshot(&rec),
+            })
         })
     }
 
@@ -1199,37 +1264,35 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
             else {
                 return Ok(DeleteSnapshotResponse {});
             };
-            let rec: CsiSnapshotRecord = decode_record(&skv).map_err(map_cluster_err)?;
+            let mut rec: CsiSnapshotRecord = decode_record(&skv).map_err(map_cluster_err)?;
             let sname_key = csi_snapshot_name_key(&self.cfg.tenant, &rec.name_hash)?;
 
-            let _ = self
-                .store
-                .rpc(
-                    &self.cfg.grant,
-                    ClusterCall::Txn {
-                        compare: vec![],
-                        success: vec![
-                            TxnOp::DeleteRange {
-                                key: skey,
-                                range_end: RangeEnd::Exact,
-                                prev_kv: false,
-                            },
-                            TxnOp::DeleteRange {
-                                key: sname_key,
-                                range_end: RangeEnd::Exact,
-                                prev_kv: false,
-                            },
-                        ],
-                        failure: vec![],
-                    },
-                    now,
+            let deleting_rev = if rec.state == VolumeState::Deleting {
+                skv.mod_revision
+            } else {
+                rec.state = VolumeState::Deleting;
+                self.catalog_txn(
+                    vec![at_revision(&skey, skv.mod_revision)],
+                    vec![put(&skey, &rec)?],
                 )
-                .await
-                .map_err(map_cluster_err)?;
+                .await?
+            };
+
+            let _lock = self.backing_lock(&req.snapshot_id).await?;
+            let current = get_exact_kv(&*self.store, &self.cfg.grant, skey.clone(), now).await?;
+            if current.is_none() {
+                return Ok(DeleteSnapshotResponse {});
+            }
+            if current.is_none_or(|kv| kv.mod_revision != deleting_rev) {
+                return Err(CsiError::new(
+                    CsiStatusCode::Aborted,
+                    "snapshot deletion generation changed",
+                ));
+            }
 
             let src_vol = VolumeId(rec.source_volume_id);
             let snap_name = rec.cowfs_snapshot_name;
-            let _ = run_local_storage(self.cfg.store_dir.clone(), move |hs, _ps| {
+            run_local_storage(self.cfg.store_dir.clone(), move |hs, _ps| {
                 block_on_local(async move {
                     match hs.delete_snapshot(&src_vol, &snap_name).await {
                         Ok(()) | Err(Errno::ENOENT) => Ok(()),
@@ -1237,7 +1300,20 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
                     }
                 })
             })
-            .await;
+            .await?;
+
+            self.catalog_txn(
+                vec![at_revision(&skey, deleting_rev)],
+                [skey, sname_key]
+                    .into_iter()
+                    .map(|key| TxnOp::DeleteRange {
+                        key,
+                        range_end: RangeEnd::Exact,
+                        prev_kv: false,
+                    })
+                    .collect(),
+            )
+            .await?;
 
             Ok(DeleteSnapshotResponse {})
         })
@@ -1258,7 +1334,8 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
                     &req.starting_token,
                     req.max_entries,
                     |r: &CsiSnapshotRecord| {
-                        (req.snapshot_id.is_empty() || r.snapshot_id == req.snapshot_id)
+                        r.state == VolumeState::Ready
+                            && (req.snapshot_id.is_empty() || r.snapshot_id == req.snapshot_id)
                             && (req.source_volume_id.is_empty()
                                 || r.source_volume_id == req.source_volume_id)
                     },

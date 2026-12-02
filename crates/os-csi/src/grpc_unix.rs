@@ -34,9 +34,126 @@ const FLAG_END_HEADERS: u8 = 0x4;
 const FLAG_PADDED: u8 = 0x8;
 const FLAG_PRIORITY: u8 = 0x20;
 
+const DEFAULT_H2_MAX_FRAME_SIZE: usize = 16_384;
+const DEFAULT_H2_INITIAL_WINDOW_SIZE: i64 = 65_535;
+const MAX_H2_WINDOW_SIZE: i64 = 0x7fff_ffff;
 const MAX_H2_FRAME_PAYLOAD: usize = 64 * 1024;
 const MAX_HEADER_BLOCK_BYTES: usize = 64 * 1024;
 const INITIAL_WINDOW_SIZE: u32 = 4 * 1024 * 1024 + 65_536;
+
+/// RFC 9113 peer `SETTINGS` and connection/stream send flow-control state (`CLOUD2-P2-15`).
+struct H2FlowControl {
+    peer_max_frame_size: usize,
+    peer_initial_window_size: i64,
+    conn_send_window: i64,
+}
+
+impl Default for H2FlowControl {
+    fn default() -> Self {
+        Self {
+            peer_max_frame_size: DEFAULT_H2_MAX_FRAME_SIZE,
+            peer_initial_window_size: DEFAULT_H2_INITIAL_WINDOW_SIZE,
+            conn_send_window: DEFAULT_H2_INITIAL_WINDOW_SIZE,
+        }
+    }
+}
+
+impl H2FlowControl {
+    fn apply_settings(
+        &mut self,
+        payload: &[u8],
+        stream_windows: &mut HashMap<u32, i64>,
+    ) -> io::Result<()> {
+        if !payload.len().is_multiple_of(6) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "SETTINGS frame length is not a multiple of 6",
+            ));
+        }
+        for chunk in payload.chunks_exact(6) {
+            let id = u16::from_be_bytes([chunk[0], chunk[1]]);
+            let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
+            match id {
+                0x04 => {
+                    // SETTINGS_INITIAL_WINDOW_SIZE
+                    if val > MAX_H2_WINDOW_SIZE as u32 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "SETTINGS_INITIAL_WINDOW_SIZE exceeds 2^31-1",
+                        ));
+                    }
+                    let new_init = i64::from(val);
+                    let delta = new_init - self.peer_initial_window_size;
+                    self.peer_initial_window_size = new_init;
+                    for w in stream_windows.values_mut() {
+                        *w = w.checked_add(delta).ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidData, "stream window overflow")
+                        })?;
+                        if *w > MAX_H2_WINDOW_SIZE {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "stream window exceeds 2^31-1",
+                            ));
+                        }
+                    }
+                }
+                0x05 => {
+                    // SETTINGS_MAX_FRAME_SIZE
+                    if !(DEFAULT_H2_MAX_FRAME_SIZE as u32..=16_777_215).contains(&val) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "SETTINGS_MAX_FRAME_SIZE out of RFC 9113 bounds",
+                        ));
+                    }
+                    self.peer_max_frame_size = (val as usize).min(MAX_H2_FRAME_PAYLOAD);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_window_update(
+        &mut self,
+        stream_id: u32,
+        payload: &[u8],
+        stream_windows: &mut HashMap<u32, i64>,
+    ) -> io::Result<()> {
+        if payload.len() != 4 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "WINDOW_UPDATE payload length must be 4",
+            ));
+        }
+        let inc = i64::from(
+            u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) & 0x7fff_ffff,
+        );
+        if inc == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "WINDOW_UPDATE increment must be non-zero",
+            ));
+        }
+        if stream_id == 0 {
+            self.conn_send_window += inc;
+            if self.conn_send_window > MAX_H2_WINDOW_SIZE {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "connection send window overflow",
+                ));
+            }
+        } else if let Some(w) = stream_windows.get_mut(&stream_id) {
+            *w += inc;
+            if *w > MAX_H2_WINDOW_SIZE {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "stream send window overflow",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
 
 // ---------------------------------------------------------------------------
 // RFC 7541 HPACK Static Table (1-indexed, 61 entries)
@@ -1133,43 +1250,185 @@ struct StreamAccum {
     data: Vec<u8>,
 }
 
-async fn send_grpc_response<W: AsyncWrite + Unpin>(
+async fn write_header_block_chunked<W: AsyncWrite + Unpin>(
     stream: &mut W,
     stream_id: u32,
-    result: CsiResult<Vec<u8>>,
+    end_stream: bool,
+    block: &[u8],
+    max_frame_size: usize,
 ) -> io::Result<()> {
-    match result {
+    let limit = max_frame_size.max(DEFAULT_H2_MAX_FRAME_SIZE);
+    let end_flag = if end_stream { FLAG_END_STREAM } else { 0 };
+    if block.len() <= limit {
+        return write_h2_frame(
+            stream,
+            FRAME_HEADERS,
+            FLAG_END_HEADERS | end_flag,
+            stream_id,
+            block,
+        )
+        .await;
+    }
+    let chunks: Vec<&[u8]> = block.chunks(limit).collect();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == chunks.len();
+        if idx == 0 {
+            let flags = end_flag | if is_last { FLAG_END_HEADERS } else { 0 };
+            write_h2_frame(stream, FRAME_HEADERS, flags, stream_id, chunk).await?;
+        } else {
+            let flags = if is_last { FLAG_END_HEADERS } else { 0 };
+            write_h2_frame(stream, FRAME_CONTINUATION, flags, stream_id, chunk).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Write a DATA payload respecting RFC 9113 peer `SETTINGS_MAX_FRAME_SIZE` and both connection
+/// and stream flow-control windows, reading incoming control frames whenever a window hits zero.
+/// Returns `Ok(true)` if the full payload was sent, or `Ok(false)` if the stream was reset/closed.
+async fn write_data_flow_controlled<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    stream_id: u32,
+    payload: &[u8],
+    end_stream_on_last: bool,
+    flow: &mut H2FlowControl,
+    stream_windows: &mut HashMap<u32, i64>,
+    pending_frames: &mut VecDeque<H2Frame>,
+) -> io::Result<bool> {
+    if payload.is_empty() {
+        if end_stream_on_last {
+            write_h2_frame(stream, FRAME_DATA, FLAG_END_STREAM, stream_id, &[]).await?;
+        }
+        return Ok(true);
+    }
+    let mut offset = 0usize;
+    while offset < payload.len() {
+        loop {
+            let Some(&sw) = stream_windows.get(&stream_id) else {
+                return Ok(false);
+            };
+            let avail = flow.conn_send_window.min(sw);
+            if avail > 0 {
+                break;
+            }
+            stream.flush().await?;
+            let Some(frame) = read_h2_frame(stream).await? else {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "peer closed connection while awaiting WINDOW_UPDATE",
+                ));
+            };
+            match frame.frame_type {
+                FRAME_SETTINGS => {
+                    if (frame.flags & FLAG_ACK) == 0 {
+                        flow.apply_settings(&frame.payload, stream_windows)?;
+                        write_h2_frame(stream, FRAME_SETTINGS, FLAG_ACK, 0, &[]).await?;
+                        stream.flush().await?;
+                    }
+                }
+                FRAME_WINDOW_UPDATE => {
+                    flow.apply_window_update(frame.stream_id, &frame.payload, stream_windows)?;
+                }
+                FRAME_PING => {
+                    if (frame.flags & FLAG_ACK) == 0 && frame.payload.len() == 8 {
+                        write_h2_frame(stream, FRAME_PING, FLAG_ACK, 0, &frame.payload).await?;
+                        stream.flush().await?;
+                    }
+                }
+                FRAME_RST_STREAM if frame.stream_id == stream_id => {
+                    stream_windows.remove(&stream_id);
+                    return Ok(false);
+                }
+                FRAME_GOAWAY => {
+                    pending_frames.push_back(frame);
+                    return Ok(false);
+                }
+                _ => {
+                    pending_frames.push_back(frame);
+                }
+            }
+        }
+        let sw = *stream_windows.get(&stream_id).unwrap_or(&0);
+        let avail = flow.conn_send_window.min(sw).max(0) as usize;
+        let remaining = payload.len() - offset;
+        let send_len = remaining.min(flow.peer_max_frame_size).min(avail);
+        let is_last = offset + send_len == payload.len();
+        let flags = if is_last && end_stream_on_last {
+            FLAG_END_STREAM
+        } else {
+            0
+        };
+        write_h2_frame(
+            stream,
+            FRAME_DATA,
+            flags,
+            stream_id,
+            &payload[offset..offset + send_len],
+        )
+        .await?;
+        flow.conn_send_window -= send_len as i64;
+        if let Some(w) = stream_windows.get_mut(&stream_id) {
+            *w -= send_len as i64;
+        }
+        offset += send_len;
+    }
+    Ok(true)
+}
+
+async fn send_grpc_response<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    stream_id: u32,
+    result: CsiResult<Vec<u8>>,
+    flow: &mut H2FlowControl,
+    stream_windows: &mut HashMap<u32, i64>,
+    pending_frames: &mut VecDeque<H2Frame>,
+) -> io::Result<()> {
+    let out = match result {
         Ok(msg) => {
             let framed = match encode_grpc_frame(&msg) {
                 Ok(f) => f,
-                Err(e) => return send_grpc_error(stream, stream_id, e).await,
+                Err(e) => {
+                    stream_windows.remove(&stream_id);
+                    return send_grpc_error(stream, stream_id, e, flow.peer_max_frame_size).await;
+                }
             };
             let resp_headers =
                 hpack_encode_headers(&[(":status", "200"), ("content-type", "application/grpc")]);
-            write_h2_frame(
+            write_header_block_chunked(
                 stream,
-                FRAME_HEADERS,
-                FLAG_END_HEADERS,
                 stream_id,
+                false,
                 &resp_headers,
+                flow.peer_max_frame_size,
             )
             .await?;
-            for chunk in framed.chunks(MAX_H2_FRAME_PAYLOAD) {
-                write_h2_frame(stream, FRAME_DATA, 0, stream_id, chunk).await?;
-            }
-            let trailers = hpack_encode_headers(&[("grpc-status", "0")]);
-            write_h2_frame(
+            let sent = write_data_flow_controlled(
                 stream,
-                FRAME_HEADERS,
-                FLAG_END_HEADERS | FLAG_END_STREAM,
                 stream_id,
-                &trailers,
+                &framed,
+                false,
+                flow,
+                stream_windows,
+                pending_frames,
             )
             .await?;
+            if sent {
+                let trailers = hpack_encode_headers(&[("grpc-status", "0")]);
+                write_header_block_chunked(
+                    stream,
+                    stream_id,
+                    true,
+                    &trailers,
+                    flow.peer_max_frame_size,
+                )
+                .await?;
+            }
             stream.flush().await
         }
-        Err(e) => send_grpc_error(stream, stream_id, e).await,
-    }
+        Err(e) => send_grpc_error(stream, stream_id, e, flow.peer_max_frame_size).await,
+    };
+    stream_windows.remove(&stream_id);
+    out
 }
 
 fn truncate_grpc_error_message(msg: &str) -> &str {
@@ -1189,6 +1448,7 @@ async fn send_grpc_error<W: AsyncWrite + Unpin>(
     stream: &mut W,
     stream_id: u32,
     err: CsiError,
+    max_frame_size: usize,
 ) -> io::Result<()> {
     let status_str = err.code.as_u32().to_string();
     let msg_enc = percent_encode_grpc_message(truncate_grpc_error_message(&err.message));
@@ -1198,14 +1458,7 @@ async fn send_grpc_error<W: AsyncWrite + Unpin>(
         ("grpc-status", &status_str),
         ("grpc-message", &msg_enc),
     ]);
-    write_h2_frame(
-        stream,
-        FRAME_HEADERS,
-        FLAG_END_HEADERS | FLAG_END_STREAM,
-        stream_id,
-        &headers,
-    )
-    .await?;
+    write_header_block_chunked(stream, stream_id, true, &headers, max_frame_size).await?;
     stream.flush().await
 }
 
@@ -1226,19 +1479,26 @@ async fn handle_h2c_connection<S: AsyncRead + AsyncWrite + Unpin>(
 
     let mut hpack = HpackDecoder::new(4096);
     let mut streams: HashMap<u32, StreamAccum> = HashMap::new();
+    let mut flow = H2FlowControl::default();
+    let mut stream_windows: HashMap<u32, i64> = HashMap::new();
+    let mut pending_frames: VecDeque<H2Frame> = VecDeque::new();
 
     loop {
-        let frame = tokio::select! {
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    break;
+        let frame = if let Some(queued) = pending_frames.pop_front() {
+            queued
+        } else {
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            f = read_h2_frame(&mut stream) => {
-                match f? {
-                    Some(f) => f,
-                    None => break,
+                f = read_h2_frame(&mut stream) => {
+                    match f? {
+                        Some(f) => f,
+                        None => break,
+                    }
                 }
             }
         };
@@ -1246,6 +1506,7 @@ async fn handle_h2c_connection<S: AsyncRead + AsyncWrite + Unpin>(
         match frame.frame_type {
             FRAME_SETTINGS => {
                 if (frame.flags & FLAG_ACK) == 0 {
+                    flow.apply_settings(&frame.payload, &mut stream_windows)?;
                     write_h2_frame(&mut stream, FRAME_SETTINGS, FLAG_ACK, 0, &[]).await?;
                     stream.flush().await?;
                 }
@@ -1256,9 +1517,12 @@ async fn handle_h2c_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     stream.flush().await?;
                 }
             }
-            FRAME_WINDOW_UPDATE => {}
+            FRAME_WINDOW_UPDATE => {
+                flow.apply_window_update(frame.stream_id, &frame.payload, &mut stream_windows)?;
+            }
             FRAME_RST_STREAM => {
                 streams.remove(&frame.stream_id);
+                stream_windows.remove(&frame.stream_id);
             }
             FRAME_GOAWAY => break,
             FRAME_HEADERS | FRAME_CONTINUATION => {
@@ -1282,6 +1546,7 @@ async fn handle_h2c_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         stream.flush().await?;
                         continue;
                     }
+                    stream_windows.insert(sid, flow.peer_initial_window_size);
                 }
                 let frag = strip_header_block(frame.frame_type, frame.flags, &frame.payload)?;
                 let entry = streams.entry(sid).or_insert_with(|| StreamAccum {
@@ -1293,10 +1558,12 @@ async fn handle_h2c_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 });
                 if entry.header_block.len() + frag.len() > MAX_HEADER_BLOCK_BYTES {
                     streams.remove(&sid);
+                    stream_windows.remove(&sid);
                     send_grpc_error(
                         &mut stream,
                         sid,
                         CsiError::resource_exhausted("HTTP/2 header block exceeds limit"),
+                        flow.peer_max_frame_size,
                     )
                     .await?;
                     continue;
@@ -1322,7 +1589,15 @@ async fn handle_h2c_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         Err(_) if acc.data.is_empty() => router.dispatch(&acc.path, &[]).await,
                         Err(e) => Err(e),
                     };
-                    send_grpc_response(&mut stream, sid, res).await?;
+                    send_grpc_response(
+                        &mut stream,
+                        sid,
+                        res,
+                        &mut flow,
+                        &mut stream_windows,
+                        &mut pending_frames,
+                    )
+                    .await?;
                 }
             }
             FRAME_DATA => {
@@ -1369,10 +1644,12 @@ async fn handle_h2c_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 }
                 if oversize {
                     streams.remove(&sid);
+                    stream_windows.remove(&sid);
                     send_grpc_error(
                         &mut stream,
                         sid,
                         CsiError::resource_exhausted("gRPC request exceeds 4 MiB"),
+                        flow.peer_max_frame_size,
                     )
                     .await?;
                     continue;
@@ -1384,7 +1661,15 @@ async fn handle_h2c_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         Ok(body) => router.dispatch(&acc.path, body).await,
                         Err(e) => Err(e),
                     };
-                    send_grpc_response(&mut stream, sid, res).await?;
+                    send_grpc_response(
+                        &mut stream,
+                        sid,
+                        res,
+                        &mut flow,
+                        &mut stream_windows,
+                        &mut pending_frames,
+                    )
+                    .await?;
                 }
             }
             _ => {}
@@ -1401,6 +1686,9 @@ pub struct CsiGrpcClient {
     stream: UnixStream,
     hpack: HpackDecoder,
     next_stream_id: u32,
+    flow: H2FlowControl,
+    stream_windows: HashMap<u32, i64>,
+    pending_frames: VecDeque<H2Frame>,
 }
 
 impl CsiGrpcClient {
@@ -1412,6 +1700,9 @@ impl CsiGrpcClient {
             stream,
             hpack: HpackDecoder::new(4096),
             next_stream_id: 1,
+            flow: H2FlowControl::default(),
+            stream_windows: HashMap::new(),
+            pending_frames: VecDeque::new(),
         })
     }
 
@@ -1427,26 +1718,32 @@ impl CsiGrpcClient {
             ("content-type", "application/grpc"),
             ("te", "trailers"),
         ]);
-        write_h2_frame(
+        self.stream_windows
+            .insert(sid, self.flow.peer_initial_window_size);
+        write_header_block_chunked(
             &mut self.stream,
-            FRAME_HEADERS,
-            FLAG_END_HEADERS,
             sid,
+            false,
             &req_headers,
+            self.flow.peer_max_frame_size,
         )
         .await
         .map_err(|e| CsiError::unavailable(format!("h2 write headers: {e}")))?;
 
-        let chunks: Vec<&[u8]> = framed.chunks(MAX_H2_FRAME_PAYLOAD).collect();
-        for (idx, chunk) in chunks.iter().enumerate() {
-            let flags = if idx + 1 == chunks.len() {
-                FLAG_END_STREAM
-            } else {
-                0
-            };
-            write_h2_frame(&mut self.stream, FRAME_DATA, flags, sid, chunk)
-                .await
-                .map_err(|e| CsiError::unavailable(format!("h2 write data: {e}")))?;
+        let sent = write_data_flow_controlled(
+            &mut self.stream,
+            sid,
+            &framed,
+            true,
+            &mut self.flow,
+            &mut self.stream_windows,
+            &mut self.pending_frames,
+        )
+        .await
+        .map_err(|e| CsiError::unavailable(format!("h2 write data: {e}")))?;
+        self.stream_windows.remove(&sid);
+        if !sent {
+            return Err(CsiError::unavailable("stream reset while sending request"));
         }
         self.stream
             .flush()
@@ -1460,13 +1757,20 @@ impl CsiGrpcClient {
         let mut client_end_stream = false;
 
         loop {
-            let frame = read_h2_frame(&mut self.stream)
-                .await
-                .map_err(|e| CsiError::unavailable(format!("h2 read: {e}")))?
-                .ok_or_else(|| CsiError::unavailable("server closed h2c connection"))?;
+            let frame = if let Some(queued) = self.pending_frames.pop_front() {
+                queued
+            } else {
+                read_h2_frame(&mut self.stream)
+                    .await
+                    .map_err(|e| CsiError::unavailable(format!("h2 read: {e}")))?
+                    .ok_or_else(|| CsiError::unavailable("server closed h2c connection"))?
+            };
             match frame.frame_type {
                 FRAME_SETTINGS => {
                     if (frame.flags & FLAG_ACK) == 0 {
+                        self.flow
+                            .apply_settings(&frame.payload, &mut self.stream_windows)
+                            .map_err(|e| CsiError::internal(format!("bad peer SETTINGS: {e}")))?;
                         let _ = write_h2_frame(&mut self.stream, FRAME_SETTINGS, FLAG_ACK, 0, &[])
                             .await;
                         let _ = self.stream.flush().await;
@@ -1485,7 +1789,15 @@ impl CsiGrpcClient {
                         let _ = self.stream.flush().await;
                     }
                 }
-                FRAME_WINDOW_UPDATE => {}
+                FRAME_WINDOW_UPDATE => {
+                    self.flow
+                        .apply_window_update(
+                            frame.stream_id,
+                            &frame.payload,
+                            &mut self.stream_windows,
+                        )
+                        .map_err(|e| CsiError::internal(format!("bad peer WINDOW_UPDATE: {e}")))?;
+                }
                 FRAME_HEADERS | FRAME_CONTINUATION if frame.stream_id == sid => {
                     let frag = strip_header_block(frame.frame_type, frame.flags, &frame.payload)
                         .map_err(|e| CsiError::internal(format!("bad response headers: {e}")))?;
@@ -1787,5 +2099,75 @@ mod tests {
             truncate_grpc_error_message(&"\u{00e9}".repeat(2000)).len()
                 <= MAX_GRPC_ERROR_MSG_BYTES / 3
         );
+    }
+
+    #[tokio::test]
+    async fn h2_respects_default_16kib_frame_limit_and_window_update_flow_control() {
+        let (mut srv, mut cli) = tokio::io::duplex(256 * 1024);
+        let payload: Vec<u8> = (0..80_000usize).map(|i| (i % 251) as u8).collect();
+        let expected = payload.clone();
+
+        let server_task = tokio::spawn(async move {
+            let mut flow = H2FlowControl::default();
+            let mut stream_windows = HashMap::from([(1u32, flow.peer_initial_window_size)]);
+            let mut pending = VecDeque::new();
+            send_grpc_response(
+                &mut srv,
+                1,
+                Ok(payload),
+                &mut flow,
+                &mut stream_windows,
+                &mut pending,
+            )
+            .await
+            .unwrap();
+        });
+
+        // Client uses RFC 9113 defaults: 16,384 max frame size, 65,535 flow-control window.
+        let hdr = read_h2_frame(&mut cli).await.unwrap().unwrap();
+        assert_eq!(hdr.frame_type, FRAME_HEADERS);
+        assert_eq!(hdr.stream_id, 1);
+
+        let mut received = Vec::new();
+        let mut frame_sizes = Vec::new();
+        let mut sent_window_update = false;
+
+        loop {
+            let frame = read_h2_frame(&mut cli).await.unwrap().unwrap();
+            match frame.frame_type {
+                FRAME_DATA => {
+                    assert!(
+                        frame.payload.len() <= DEFAULT_H2_MAX_FRAME_SIZE,
+                        "frame length {} exceeded RFC 9113 default 16384",
+                        frame.payload.len()
+                    );
+                    frame_sizes.push(frame.payload.len());
+                    received.extend_from_slice(&frame.payload);
+                    if received.len() == DEFAULT_H2_INITIAL_WINDOW_SIZE as usize
+                        && !sent_window_update
+                    {
+                        sent_window_update = true;
+                        let inc = 65_536u32.to_be_bytes();
+                        write_h2_frame(&mut cli, FRAME_WINDOW_UPDATE, 0, 0, &inc)
+                            .await
+                            .unwrap();
+                        write_h2_frame(&mut cli, FRAME_WINDOW_UPDATE, 0, 1, &inc)
+                            .await
+                            .unwrap();
+                        cli.flush().await.unwrap();
+                    }
+                }
+                FRAME_HEADERS => {
+                    assert_ne!(frame.flags & FLAG_END_STREAM, 0);
+                    break;
+                }
+                other => panic!("unexpected frame type {other}"),
+            }
+        }
+
+        server_task.await.unwrap();
+        assert!(sent_window_update, "sender must pause at 65535 until WINDOW_UPDATE");
+        assert!(frame_sizes.len() >= 5);
+        assert_eq!(decode_grpc_frame(&received).unwrap(), expected.as_slice());
     }
 }

@@ -1286,6 +1286,23 @@ async fn purge_and_finish(env: &Env, state: &State, plan: CatalogDelete) -> Resu
     }
 }
 
+fn abort_creating_fork(
+    db: &mut Db,
+    id: &str,
+    op: &str,
+    generation: &str,
+    actor: &str,
+) -> Option<CatalogDelete> {
+    let matched = db
+        .rows::<ConfigVal>(
+            "SELECT id AS v FROM sysroots WHERE id=? AND fork_op=? AND generation=? AND state='creating'",
+            vec![text(id), text(op), text(generation)],
+        )
+        .pop()?;
+    let sr = lookup_sysroot(db, &matched.v, true)?;
+    begin_sysroot_delete(db, &sr, actor).ok()
+}
+
 async fn fork_error(
     env: &Env,
     state: &State,
@@ -1564,6 +1581,7 @@ pub async fn handle(
     // Phase B3 Service Accounts, Workload Identity, Org Security Policies, Org OIDC IdPs, and Audit Log.
     if let Some(reply) = crate::identity::handle_org_route(
         req,
+        env,
         state,
         &org_slug,
         &segs[2..],
@@ -2786,6 +2804,7 @@ pub async fn handle(
             };
             let revision_json = serde_json::to_string(&revision)?;
             let op = plan.reservation.fork_op;
+            let target_generation = plan.target_generation.clone();
             let command = crate::storage_do::CatalogFork {
                 tenant: plan.tenant,
                 source: plan.source,
@@ -2793,7 +2812,7 @@ pub async fn handle(
                 commit: Some(crate::storage_do::ForkReservation {
                     op: op.clone(),
                     target: plan.target,
-                    target_generation: plan.target_generation,
+                    target_generation: target_generation.clone(),
                     source_head: revision.clone(),
                 }),
             };
@@ -2802,7 +2821,14 @@ pub async fn handle(
                 Ok(_) => return Ok(Reply::error("Storage fork revision mismatch", 502)),
                 Err(e) => return fork_error(env, state, op, plan.actor, e).await,
             }
-            api::run(state, move |db| {
+            let actor = plan.actor.clone();
+            let (final_reply, abort_plan) = crate::db::transact(state, move |db| {
+                let abort = |db: &mut Db, reply: Reply| {
+                    let cleanup =
+                        abort_creating_fork(db, &plan.id, &op, &target_generation, &actor);
+                    let commit = cleanup.is_some();
+                    ((reply, cleanup), commit)
+                };
                 let caller = match resolve_api_caller(
                     db,
                     proc_token.as_deref(),
@@ -2811,8 +2837,8 @@ pub async fn handle(
                     guest.as_deref(),
                 ) {
                     Ok(Some(c)) => c,
-                    Ok(None) => return Reply::error("Sign in to Cloud first", 401),
-                    Err(r) => return r,
+                    Ok(None) => return abort(db, Reply::error("Sign in to Cloud first", 401)),
+                    Err(r) => return abort(db, r),
                 };
                 let source = sysroot_id_for(&org_slug, &ns_slug, &sr_slug);
                 let org_id = org_id_for(&org_slug);
@@ -2825,10 +2851,10 @@ pub async fn handle(
                     "sysroot.roots.fork",
                     true,
                 ) {
-                    return r;
+                    return abort(db, r);
                 }
                 let Some(sr) = get_sysroot_by_id(db, &source) else {
-                    return Reply::error("Source sysroot disappeared", 409);
+                    return abort(db, Reply::error("Source sysroot disappeared", 409));
                 };
                 if !check_fork_target(
                     db,
@@ -2839,20 +2865,24 @@ pub async fn handle(
                     &plan.id,
                     sr.backing.as_str(),
                 ) {
-                    return Reply::error("Fork target permission denied", 403);
+                    return abort(db, Reply::error("Fork target permission denied", 403));
                 }
                 if sysroot_generation(db, &source).as_ref() != Some(&plan.source_generation) {
-                    return Reply::error("Source generation changed", 409);
+                    return abort(db, Reply::error("Source generation changed", 409));
                 }
                 let Some(record) = finish_fork(db, &plan.id, &op, &revision_json) else {
-                    return Reply::error("Fork reservation lost", 409);
+                    return abort(db, Reply::error("Fork reservation lost", 409));
                 };
                 let mut reply = Reply::ok(
                     json!({"sysroot":record,"forked_from":source,"cow_volume_forked":revision.is_some()}),
                 );
                 reply.status = 201;
-                reply
-            })
+                ((reply, None), true)
+            })?;
+            if let Some(cleanup) = abort_plan {
+                let _ = purge_and_finish(env, state, cleanup).await;
+            }
+            Ok(final_reply)
         }
 
         _ => Ok(Reply::error("Not found", 404)),

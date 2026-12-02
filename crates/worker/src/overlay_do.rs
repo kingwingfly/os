@@ -90,7 +90,7 @@ CREATE TABLE IF NOT EXISTS overlay_endpoints (
 );
 CREATE TABLE IF NOT EXISTS overlay_pending_io (
     seq INTEGER PRIMARY KEY AUTOINCREMENT, conn_id TEXT NOT NULL, direction INTEGER NOT NULL,
-    ns TEXT NOT NULL, cred_hash TEXT NOT NULL, bytes INTEGER NOT NULL
+    ns TEXT NOT NULL, cred_hash TEXT NOT NULL, instance_id TEXT NOT NULL DEFAULT '', bytes INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS overlay_stats (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -208,6 +208,8 @@ struct PendingIo {
     direction: u8,
     ns: String,
     cred_hash: String,
+    #[serde(default)]
+    instance_id: String,
     bytes: u64,
 }
 
@@ -251,8 +253,18 @@ fn drain_io(
         &format!("UPDATE overlay_endpoints SET {counter}=0,{clock}=? WHERE conn_id=?"),
         vec![int(now_ms), text(&row.conn_id)],
     );
-    db.rows("INSERT INTO overlay_pending_io(conn_id,direction,ns,cred_hash,bytes) VALUES(?,?,?,?,?) RETURNING *",
-        vec![text(&row.conn_id), int(u8::from(write)), text(&row.ns), text(&row.cred_hash), int(total)]).pop()
+    db.rows(
+        "INSERT INTO overlay_pending_io(conn_id,direction,ns,cred_hash,instance_id,bytes) VALUES(?,?,?,?,?,?) RETURNING *",
+        vec![
+            text(&row.conn_id),
+            int(u8::from(write)),
+            text(&row.ns),
+            text(&row.cred_hash),
+            text(&row.instance_id),
+            int(total),
+        ],
+    )
+    .pop()
 }
 
 fn remove_connection(db: &mut Db, endpoint: &str, conn_id: &str) -> Option<EndpointRow> {
@@ -595,6 +607,29 @@ impl DurableObject for OverlayRelay {
                     }
                 }
             }
+            // Flush any live endpoints holding unbilled tail bursts past CHARGE_BATCH_INTERVAL_MS
+            // so small sub-32 KiB bursts on idle renewed endpoints are always billed.
+            let flush_now_ms = now_ms();
+            let _ = tx(&self.state, move |db| {
+                let rows = db.rows::<EndpointRow>(
+                    "SELECT * FROM overlay_endpoints WHERE unbilled_tx > 0 OR unbilled_rx > 0",
+                    vec![],
+                );
+                for r in rows {
+                    if r.unbilled_tx > 0
+                        && flush_now_ms.saturating_sub(r.last_charge_ms) >= CHARGE_BATCH_INTERVAL_MS
+                    {
+                        drain_io(db, &r, true, 0, flush_now_ms, true);
+                    }
+                    if r.unbilled_rx > 0
+                        && flush_now_ms.saturating_sub(r.last_rx_charge_ms)
+                            >= CHARGE_BATCH_INTERVAL_MS
+                    {
+                        drain_io(db, &r, false, 0, flush_now_ms, true);
+                    }
+                }
+                Ok(())
+            });
             let pending = tx(&self.state, |db| {
                 Ok(db.rows::<PendingIo>(
                     "SELECT * FROM overlay_pending_io ORDER BY seq LIMIT 64",
@@ -684,7 +719,13 @@ impl OverlayRelay {
             let pending = !db
                 .rows::<PendingIo>("SELECT * FROM overlay_pending_io LIMIT 1", vec![])
                 .is_empty();
-            Ok(if pending {
+            let has_unbilled = !db
+                .rows::<OptNumRow>(
+                    "SELECT CAST(1 AS TEXT) AS n FROM overlay_endpoints WHERE unbilled_tx > 0 OR unbilled_rx > 0 LIMIT 1",
+                    vec![],
+                )
+                .is_empty();
+            Ok(if pending || has_unbilled {
                 Some(next.unwrap_or(u64::MAX).min(auth::now() + 1))
             } else {
                 next
@@ -748,14 +789,14 @@ impl OverlayRelay {
                 pid: None,
                 write: batch.direction != 0,
                 bytes: batch.bytes,
+                settle_admitted: true,
+                instance_id: (!batch.instance_id.is_empty()).then_some(batch.instance_id),
             },
         )
         .await;
-        if result.is_ok()
-            || result
-                .as_ref()
-                .is_err_and(|e| matches!(e.errno, Errno::EACCES | Errno::EPERM | Errno::ESTALE))
-        {
+        // Admitted bytes MUST be settled durably; never discard pending charges on auth errors
+        // (Machine settles idempotently even after credential expiry). Only delete on `Ok(())`.
+        if result.is_ok() {
             tx(&self.state, move |db| {
                 db.run("DELETE FROM overlay_pending_io WHERE seq=?", vec![int(seq)]);
                 Ok(())
@@ -776,15 +817,25 @@ impl OverlayRelay {
     ) -> std::result::Result<(), abi::Error> {
         let eid = row.endpoint_id.clone();
         let cid = row.conn_id.clone();
-        let batch = tx(&self.state, move |db| {
+        let (batch, buffered_first) = tx(&self.state, move |db| {
             let row = load_endpoint(db, &eid)
                 .filter(|r| r.conn_id == cid)
                 .ok_or_else(|| OverlayErr::new(Errno::ESTALE, "connection expired"))?;
-            Ok(drain_io(db, &row, write, added, now_ms(), flush))
+            let was_zero = if write {
+                row.unbilled_tx == 0
+            } else {
+                row.unbilled_rx == 0
+            };
+            let batch = drain_io(db, &row, write, added, now_ms(), flush);
+            let buffered_first = batch.is_none() && was_zero && added > 0;
+            Ok((batch, buffered_first))
         })
         .map_err(|e| e.errno)?;
         if let Some(batch) = batch {
             self.settle_batch(batch).await?;
+        } else if buffered_first {
+            // Schedule flush alarm when the first unbilled tail byte arrives.
+            let _ = self.reschedule_alarm().await;
         }
         Ok(())
     }

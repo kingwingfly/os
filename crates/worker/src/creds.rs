@@ -80,6 +80,10 @@ enum PlacementMeta {
         org_id: String,
         cgroup: String,
         scope: RemoteScope,
+        #[serde(default)]
+        io_rbps: Option<u64>,
+        #[serde(default)]
+        io_wbps: Option<u64>,
     },
     Bootstrap {
         node_id: String,
@@ -127,6 +131,7 @@ impl Credential {
                 org_id,
                 cgroup,
                 scope,
+                ..
             } => {
                 self.ns.strip_prefix("sa.").is_some_and(|slug| {
                     abi::sysroot::valid_slug(slug) && *org_id == format!("org:{slug}")
@@ -168,6 +173,16 @@ impl Credential {
             Some(sa_principal)
         } else {
             None
+        }
+    }
+    pub fn sa_io_limits(&self) -> (Option<u64>, Option<u64>) {
+        if let Some(PlacementMeta::ServiceAccount {
+            io_rbps, io_wbps, ..
+        }) = self.placement_meta()
+        {
+            (io_rbps, io_wbps)
+        } else {
+            (None, None)
         }
     }
     pub fn is_bootstrap(&self) -> bool {
@@ -727,10 +742,12 @@ pub async fn internal(
                 else {
                     return crate::api::errno_reply(&Errno::EACCES.into());
                 };
+                let (io_rbps, io_wbps) = c.sa_io_limits();
                 Reply::ok(
                     json!({"token_hash": c.token, "ns": c.ns, "instance_id": c.instance_id(), "uid": c.uid, "gid": c.gid,
                     "lineage": c.owner(), "cgroup": "/services/sa", "scope": c.scope().map(|s| json!(s).to_string()),
-                    "cloud_access": c.cloud_access, "expires": deadline.expires}),
+                    "cloud_access": c.cloud_access, "expires": deadline.expires,
+                    "io_rbps": io_rbps, "io_wbps": io_wbps}),
                 )
             })?
         }
@@ -1340,6 +1357,7 @@ pub async fn internal(
                         "instance_id": inst,
                         "uid": cred.uid,
                         "node_id": cred.node_id(),
+                        "enrolled_cluster": cred.cluster(),
                         "overlay": overlay,
                     }))
                 });
@@ -1427,17 +1445,92 @@ pub async fn internal(
                     guest.as_deref(),
                 ) {
                     Some(c) if c.ns.starts_with("session.") => {
+                        #[derive(Deserialize)]
+                        struct Deadline {
+                            expires: u64,
+                        }
+                        let Some(cred_exp) = db
+                            .rows::<Deadline>(
+                                "SELECT expires FROM credentials WHERE token=? AND ns=?",
+                                vec![text(&c.token), text(&c.ns)],
+                            )
+                            .pop()
+                            .map(|d| d.expires)
+                        else {
+                            return crate::api::errno_reply(&Errno::EACCES.into());
+                        };
+                        let sess_exp = c
+                            .ns
+                            .strip_prefix("session.")
+                            .and_then(|sk| {
+                                db.rows::<Deadline>(
+                                    "SELECT expires FROM sessions WHERE key=?",
+                                    vec![text(sk)],
+                                )
+                                .pop()
+                                .map(|d| d.expires)
+                            })
+                            .unwrap_or(0);
+                        let expires_at = cred_exp.min(sess_exp);
+                        if expires_at <= auth::now() {
+                            return crate::api::errno_reply(&Errno::EACCES.into());
+                        }
                         let k = format!("relay_principal:{}", c.uid);
                         let principal = db.meta(&k).unwrap_or_else(|| {
                             let principal = auth::random_token();
                             db.set_meta(&k, &principal);
                             principal
                         });
-                        Reply::ok(json!({"uid": c.uid, "principal_id": principal, "ns": c.ns,
-                            "read_only": c.scope().is_none_or(|s| s.sysroot_ro)}))
+                        Reply::ok(json!({
+                            "uid": c.uid,
+                            "principal_id": principal,
+                            "ns": c.ns,
+                            "cred_hash": c.token,
+                            "instance_id": c.instance_id(),
+                            "expires_at": expires_at,
+                            "read_only": c.scope().is_none_or(|s| s.sysroot_ro)
+                        }))
                     }
                     _ => crate::api::errno_reply(&Errno::EACCES.into()),
                 }
+            })?
+        }
+        "/internal/relay-check" => {
+            #[derive(Deserialize)]
+            struct RelayCheckItem {
+                ns: String,
+                cred_hash: String,
+                instance_id: String,
+            }
+            #[derive(Deserialize)]
+            struct RelayCheckReq {
+                items: Vec<RelayCheckItem>,
+            }
+            let Ok(asked) = req.json::<RelayCheckReq>().await else {
+                return Ok(Some(Reply::error("Invalid relay check request", 400)));
+            };
+            if asked.items.len() > 64 {
+                return Ok(Some(Reply::error("Relay check batch too large", 413)));
+            }
+            transact(state, move |db| {
+                let now = auth::now();
+                let mut revoked = Vec::new();
+                for item in asked.items {
+                    let ok = item.ns.starts_with("session.")
+                        && cred_ns_alive(db, &item.ns, now)
+                        && db
+                            .credential_of(&item.cred_hash, &item.ns)
+                            .is_some_and(|c| {
+                                c.check_relay().is_ok()
+                                    && c.instance_id().as_deref() == Some(item.instance_id.as_str())
+                                    && !os_core::permissions::is_guest_id(c.uid)
+                                    && db.user_by_id(c.uid).is_some_and(|(_, u)| !u.locked)
+                            });
+                    if !ok {
+                        revoked.push(item.cred_hash);
+                    }
+                }
+                (Reply::ok(json!({ "revoked": revoked })), false)
             })?
         }
         "/internal/service-auth/mint" => {

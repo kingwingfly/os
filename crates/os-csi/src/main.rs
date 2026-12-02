@@ -17,8 +17,11 @@ struct CliArgs {
     node_id: String,
     state_dir: PathBuf,
     store_dir: PathBuf,
+    store_is_node_local: bool,
     tenant: String,
     stage_mode: StageMode,
+    fuse_allow_other: bool,
+    allow_insecure_http: bool,
     cluster_endpoint: String,
     cluster: String,
     token: String,
@@ -38,6 +41,8 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut token_file = std::env::var("OS_CSI_TOKEN_FILE").ok();
     let mut instance_id = std::env::var("OS_CSI_INSTANCE_ID").ok();
     let mut stage_mode = StageMode::Auto;
+    let mut fuse_allow_other = false;
+    let mut allow_insecure_http = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -67,9 +72,11 @@ fn parse_args() -> Result<CliArgs, String> {
                 stage_mode =
                     StageMode::parse(&raw).ok_or_else(|| format!("invalid --stage-mode: {raw}"))?;
             }
+            "--fuse-allow-other" => fuse_allow_other = true,
+            "--allow-insecure-http" => allow_insecure_http = true,
             "--help" | "-h" => {
                 println!(
-                    "os-csi --endpoint unix://<path> --mode controller|node|all --node-id <id> --state <dir> --cluster-endpoint http://<host> --cluster <name> (--token <token> | --token-file <path>) --instance-id <id> [--store-dir <shared backing dir>] [--tenant u0] [--stage-mode auto|fuse|host-subvol]"
+                    "os-csi --endpoint unix://<path> --mode controller|node|all --node-id <id> --state <dir> --cluster-endpoint http://127.0.0.1:<port> --cluster <name> (--token <token> | --token-file <path>) --instance-id <id> [--store-dir <shared backing dir>] [--tenant u0] [--stage-mode auto|fuse|host-subvol] [--fuse-allow-other] [--allow-insecure-http]"
                 );
                 std::process::exit(0);
             }
@@ -97,7 +104,8 @@ fn parse_args() -> Result<CliArgs, String> {
     };
     let cluster_endpoint = cluster_endpoint.ok_or("missing --cluster-endpoint")?;
     let instance_id = instance_id.ok_or("missing --instance-id")?;
-    if !cluster_endpoint.starts_with("http://")
+    if os_cluster_state::http_url::validate_http_endpoint(&cluster_endpoint, allow_insecure_http)
+        .is_err()
         || !os_cluster_state::valid_cluster_name(&cluster)
         || !os_cluster_state::valid_tenant_name(&tenant)
         || token.trim().is_empty()
@@ -105,9 +113,11 @@ fn parse_args() -> Result<CliArgs, String> {
     {
         return Err("invalid cluster endpoint, identity or credentials".into());
     }
+    let store_is_node_local = store_dir.is_none();
     let store_dir = store_dir.unwrap_or_else(|| state_dir.join("store"));
     Ok(CliArgs {
         store_dir,
+        store_is_node_local,
         cluster_endpoint,
         cluster,
         token,
@@ -118,6 +128,8 @@ fn parse_args() -> Result<CliArgs, String> {
         state_dir,
         tenant,
         stage_mode,
+        fuse_allow_other,
+        allow_insecure_http,
     })
 }
 
@@ -166,17 +178,22 @@ fn main() {
         },
     };
 
-    let cluster = Arc::new(HttpClusterStore::new(
-        cli.cluster_endpoint,
-        cli.cluster,
-        cli.tenant.clone(),
-        cli.token,
-        cli.instance_id,
-    ));
-    let ctrl = Arc::new(OsCsiController::new(
-        Arc::clone(&cluster),
-        CsiControllerConfig::new(cli.tenant.clone(), grant.clone(), store_dir.clone()),
-    ));
+    let cluster = Arc::new(
+        HttpClusterStore::new(
+            cli.cluster_endpoint,
+            cli.cluster,
+            cli.tenant.clone(),
+            cli.token,
+            cli.instance_id,
+        )
+        .with_allow_insecure_http(cli.allow_insecure_http),
+    );
+    let mut ctrl_cfg =
+        CsiControllerConfig::new(cli.tenant.clone(), grant.clone(), store_dir.clone());
+    if cli.store_is_node_local {
+        ctrl_cfg.local_node_topology = Some(cli.node_id.clone());
+    }
+    let ctrl = Arc::new(OsCsiController::new(Arc::clone(&cluster), ctrl_cfg));
     let mut node_cfg = CsiNodeConfig::new(
         cli.node_id.clone(),
         cli.tenant.clone(),
@@ -185,6 +202,7 @@ fn main() {
         store_dir,
     );
     node_cfg.stage_mode = cli.stage_mode;
+    node_cfg.fuse_allow_other = cli.fuse_allow_other;
     let node = Arc::new(OsCsiNode::new(Arc::clone(&cluster), node_cfg));
 
     let router = match cli.mode.as_str() {

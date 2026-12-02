@@ -514,9 +514,15 @@ pub trait TtrpcHandler: Send + Sync + 'static {
 async fn dispatch<H: TtrpcHandler>(
     handler: Arc<H>,
     req: TtrpcRequest,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    req_guard: InFlightGuard,
 ) -> Result<Vec<u8>, RpcStatus> {
     match req.timeout_nano {
-        0 => handler.handle(req).await,
+        0 => {
+            let _permit = permit;
+            let _guard = req_guard;
+            handler.handle(req).await
+        }
         nanos if nanos > 0 => {
             let duration = Duration::from_nanos(nanos as u64);
             let deadline =
@@ -525,13 +531,21 @@ async fn dispatch<H: TtrpcHandler>(
                 req.method.as_str(),
                 "Create" | "Start" | "Kill" | "Exec" | "Delete" | "Shutdown"
             ) {
-                // A blocking runtime mutation can outlive its RPC. Keep its lifecycle guard until completion.
-                let task = tokio::task::spawn_local(async move { handler.handle(req).await });
+                // CLOUD2-P2-20: A blocking runtime mutation can outlive its RPC deadline.
+                // Move both the semaphore permit and in-flight guard INTO the spawned task so
+                // concurrency accounting remains bounded until the mutation actually finishes.
+                let task = tokio::task::spawn_local(async move {
+                    let _permit = permit;
+                    let _guard = req_guard;
+                    handler.handle(req).await
+                });
                 tokio::time::timeout(duration, task)
                     .await
                     .map_err(deadline)?
                     .map_err(|e| RpcStatus::err(RpcCode::Internal, e.to_string()))?
             } else {
+                let _permit = permit;
+                let _guard = req_guard;
                 tokio::time::timeout(duration, handler.handle(req))
                     .await
                     .map_err(deadline)?
@@ -635,10 +649,8 @@ pub async fn serve_ttrpc_unix<H: TtrpcHandler>(
                         let req_guard = InFlightGuard(Arc::clone(&conn_in_flight));
 
                         tokio::task::spawn_local(async move {
-                            let _permit = permit;
-                            let _guard = req_guard;
                             let resp = match decode_ttrpc_request(&body) {
-                                Ok(req) => match dispatch(h_req, req).await {
+                                Ok(req) => match dispatch(h_req, req, permit, req_guard).await {
                                     Ok(payload) => TtrpcResponse {
                                         status: RpcStatus::ok(),
                                         payload,
@@ -648,10 +660,14 @@ pub async fn serve_ttrpc_unix<H: TtrpcHandler>(
                                         payload: Vec::new(),
                                     },
                                 },
-                                Err(e) => TtrpcResponse {
-                                    status: RpcStatus::err(RpcCode::InvalidArgument, e),
-                                    payload: Vec::new(),
-                                },
+                                Err(e) => {
+                                    drop(permit);
+                                    drop(req_guard);
+                                    TtrpcResponse {
+                                        status: RpcStatus::err(RpcCode::InvalidArgument, e),
+                                        payload: Vec::new(),
+                                    }
+                                }
                             };
                             let encoded = encode_ttrpc_response(&resp);
                             let mut w = w_req.lock().await;
@@ -851,31 +867,84 @@ impl Drop for MultiplexedTtrpcClient {
 #[cfg(test)]
 mod deadline_tests {
     use super::*;
-    struct Pending;
+    use tokio::sync::Notify;
+
+    struct Pending(Arc<Notify>);
     impl TtrpcHandler for Pending {
         fn handle<'a>(
             &'a self,
             _: TtrpcRequest,
         ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, RpcStatus>> + 'a>> {
-            Box::pin(std::future::pending())
+            let n = Arc::clone(&self.0);
+            Box::pin(async move {
+                n.notified().await;
+                Ok(Vec::new())
+            })
         }
     }
+
     #[tokio::test]
-    async fn decoded_timeout_expires_wait_and_mutating_requests() {
+    async fn decoded_timeout_expires_wait_and_holds_mutation_permit_until_completion() {
         tokio::task::LocalSet::new()
             .run_until(async {
-                for method in ["Wait", "Delete"] {
-                    let wire = encode_ttrpc_request(&TtrpcRequest {
-                        method: method.into(),
-                        timeout_nano: 1_000_000,
-                        ..Default::default()
-                    });
-                    let req = decode_ttrpc_request(&wire).unwrap();
-                    assert_eq!(
-                        dispatch(Arc::new(Pending), req).await.unwrap_err().code,
-                        RpcCode::DeadlineExceeded as i32
-                    );
-                }
+                // Non-mutating Wait releases permit immediately on timeout.
+                let sem = Arc::new(Semaphore::new(1));
+                let in_flight = Arc::new(AtomicUsize::new(1));
+                let notify_wait = Arc::new(Notify::new());
+                let wire = encode_ttrpc_request(&TtrpcRequest {
+                    method: "Wait".into(),
+                    timeout_nano: 1_000_000,
+                    ..Default::default()
+                });
+                let req = decode_ttrpc_request(&wire).unwrap();
+                let permit = Arc::clone(&sem).try_acquire_owned().unwrap();
+                let guard = InFlightGuard(Arc::clone(&in_flight));
+                assert_eq!(
+                    dispatch(Arc::new(Pending(notify_wait)), req, permit, guard)
+                        .await
+                        .unwrap_err()
+                        .code,
+                    RpcCode::DeadlineExceeded as i32
+                );
+                assert_eq!(sem.available_permits(), 1);
+                assert_eq!(in_flight.load(Ordering::Acquire), 0);
+
+                // Mutating Delete keeps semaphore permit & in-flight guard until completion!
+                in_flight.store(1, Ordering::Release);
+                let notify_del = Arc::new(Notify::new());
+                let wire = encode_ttrpc_request(&TtrpcRequest {
+                    method: "Delete".into(),
+                    timeout_nano: 1_000_000,
+                    ..Default::default()
+                });
+                let req = decode_ttrpc_request(&wire).unwrap();
+                let permit = Arc::clone(&sem).try_acquire_owned().unwrap();
+                let guard = InFlightGuard(Arc::clone(&in_flight));
+                assert_eq!(
+                    dispatch(
+                        Arc::new(Pending(Arc::clone(&notify_del))),
+                        req,
+                        permit,
+                        guard
+                    )
+                    .await
+                    .unwrap_err()
+                    .code,
+                    RpcCode::DeadlineExceeded as i32
+                );
+                assert_eq!(
+                    sem.available_permits(),
+                    0,
+                    "timed-out mutation must hold semaphore permit until task finishes"
+                );
+                assert_eq!(in_flight.load(Ordering::Acquire), 1);
+
+                // Once the underlying mutation completes, permit & guard are released.
+                notify_del.notify_one();
+                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                assert_eq!(sem.available_permits(), 1);
+                assert_eq!(in_flight.load(Ordering::Acquire), 0);
             })
             .await
     }

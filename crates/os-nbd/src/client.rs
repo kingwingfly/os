@@ -1,12 +1,13 @@
 //! Async NBD Fixed Newstyle client over Unix sockets (and generic `AsyncRead + AsyncWrite`).
 
 use crate::proto::{
-    NBD_CMD_DISC, NBD_CMD_FLAG_FUA, NBD_CMD_FLUSH, NBD_CMD_READ, NBD_CMD_TRIM, NBD_CMD_WRITE,
-    NBD_CMD_WRITE_ZEROES, NBD_FLAG_C_FIXED_NEWSTYLE, NBD_FLAG_C_NO_ZEROES, NBD_FLAG_FIXED_NEWSTYLE,
-    NBD_INFO_BLOCK_SIZE, NBD_INFO_EXPORT, NBD_INFO_NAME, NBD_OK, NBD_OPT_ABORT, NBD_OPT_GO,
-    NBD_OPT_INFO, NBD_OPT_LIST, NBD_REP_ACK, NBD_REP_INFO, NBD_REP_SERVER, NbdRequest,
-    read_newstyle_greeting, read_option_reply, read_simple_reply, write_client_option,
-    write_request,
+    NBD_CMD_DISC, NBD_CMD_FLAG_FUA, NBD_CMD_FLAG_NO_HOLE, NBD_CMD_FLUSH, NBD_CMD_READ,
+    NBD_CMD_TRIM, NBD_CMD_WRITE, NBD_CMD_WRITE_ZEROES, NBD_FLAG_C_FIXED_NEWSTYLE,
+    NBD_FLAG_C_NO_ZEROES, NBD_FLAG_FIXED_NEWSTYLE, NBD_FLAG_SEND_FLUSH, NBD_FLAG_SEND_FUA,
+    NBD_FLAG_SEND_TRIM, NBD_FLAG_SEND_WRITE_ZEROES, NBD_INFO_BLOCK_SIZE, NBD_INFO_EXPORT,
+    NBD_INFO_NAME, NBD_OK, NBD_OPT_ABORT, NBD_OPT_GO, NBD_OPT_INFO, NBD_OPT_LIST, NBD_REP_ACK,
+    NBD_REP_INFO, NBD_REP_SERVER, NbdRequest, read_newstyle_greeting, read_option_reply,
+    read_simple_reply, write_client_option, write_request,
 };
 use std::fmt;
 use std::io;
@@ -55,6 +56,7 @@ pub struct NbdClient<S> {
     stream: S,
     next_handle: u64,
     in_transmission: bool,
+    export_info: Option<NbdExportInfo>,
 }
 
 impl NbdClient<UnixStream> {
@@ -84,7 +86,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NbdClient<S> {
             stream,
             next_handle: 1,
             in_transmission: false,
+            export_info: None,
         })
+    }
+
+    pub fn export_info(&self) -> Option<&NbdExportInfo> {
+        self.export_info.as_ref()
     }
 
     async fn option_reply(
@@ -98,9 +105,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NbdClient<S> {
         Ok(reply)
     }
 
-    fn check_length(len: u32) -> Result<(), NbdClientError> {
-        if len > crate::MAX_NBD_IO_BYTES {
+    fn check_length(&self, len: u32) -> Result<(), NbdClientError> {
+        let cap = self
+            .export_info
+            .as_ref()
+            .and_then(|info| info.max_block_size)
+            .map(|m| m.min(crate::MAX_NBD_IO_BYTES))
+            .unwrap_or(crate::MAX_NBD_IO_BYTES);
+        if len > cap {
             return Err(NbdClientError::Protocol("I/O exceeds size limit".into()));
+        }
+        Ok(())
+    }
+
+    fn check_flag(&self, required: u16, capability: &str) -> Result<(), NbdClientError> {
+        if let Some(info) = &self.export_info
+            && (info.transmission_flags & required) == 0
+        {
+            return Err(NbdClientError::Protocol(format!(
+                "server export does not advertise {capability}"
+            )));
         }
         Ok(())
     }
@@ -209,6 +233,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NbdClient<S> {
                     }
                     if opt == NBD_OPT_GO {
                         self.in_transmission = true;
+                        self.export_info = Some(info.clone());
                     }
                     return Ok(info);
                 }
@@ -249,7 +274,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NbdClient<S> {
     }
 
     pub async fn read(&mut self, offset: u64, len: u32) -> Result<Vec<u8>, NbdClientError> {
-        Self::check_length(len)?;
+        self.check_length(len)?;
         let handle = self.alloc_handle();
         write_request(
             &mut self.stream,
@@ -285,7 +310,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NbdClient<S> {
     ) -> Result<(), NbdClientError> {
         let len = u32::try_from(data.len())
             .map_err(|_| NbdClientError::Protocol("write length overflow".into()))?;
-        Self::check_length(len)?;
+        self.check_length(len)?;
+        if fua {
+            self.check_flag(NBD_FLAG_SEND_FUA, "NBD_FLAG_SEND_FUA")?;
+        }
         let handle = self.alloc_handle();
         write_request(
             &mut self.stream,
@@ -313,6 +341,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NbdClient<S> {
     }
 
     pub async fn flush(&mut self) -> Result<(), NbdClientError> {
+        self.check_flag(NBD_FLAG_SEND_FLUSH, "NBD_FLAG_SEND_FLUSH")?;
         let handle = self.alloc_handle();
         write_request(
             &mut self.stream,
@@ -337,7 +366,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NbdClient<S> {
     }
 
     pub async fn trim(&mut self, offset: u64, len: u32, fua: bool) -> Result<(), NbdClientError> {
-        Self::check_length(len)?;
+        self.check_length(len)?;
+        self.check_flag(NBD_FLAG_SEND_TRIM, "NBD_FLAG_SEND_TRIM")?;
+        if fua {
+            self.check_flag(NBD_FLAG_SEND_FUA, "NBD_FLAG_SEND_FUA")?;
+        }
         let handle = self.alloc_handle();
         write_request(
             &mut self.stream,
@@ -367,12 +400,33 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NbdClient<S> {
         len: u32,
         fua: bool,
     ) -> Result<(), NbdClientError> {
-        Self::check_length(len)?;
+        self.write_zeroes_with_flags(offset, len, fua, false).await
+    }
+
+    pub async fn write_zeroes_with_flags(
+        &mut self,
+        offset: u64,
+        len: u32,
+        fua: bool,
+        no_hole: bool,
+    ) -> Result<(), NbdClientError> {
+        self.check_length(len)?;
+        self.check_flag(NBD_FLAG_SEND_WRITE_ZEROES, "NBD_FLAG_SEND_WRITE_ZEROES")?;
+        if fua {
+            self.check_flag(NBD_FLAG_SEND_FUA, "NBD_FLAG_SEND_FUA")?;
+        }
+        let mut flags = 0u16;
+        if fua {
+            flags |= NBD_CMD_FLAG_FUA;
+        }
+        if no_hole {
+            flags |= NBD_CMD_FLAG_NO_HOLE;
+        }
         let handle = self.alloc_handle();
         write_request(
             &mut self.stream,
             &NbdRequest {
-                flags: if fua { NBD_CMD_FLAG_FUA } else { 0 },
+                flags,
                 cmd: NBD_CMD_WRITE_ZEROES,
                 handle,
                 offset,
@@ -462,6 +516,59 @@ mod tests {
             assert!(c.read(0, u32::MAX).await.is_err());
             assert!(matches!(
                 c.list_exports().await,
+                Err(NbdClientError::Protocol(_))
+            ));
+        };
+        tokio::join!(peer, caller);
+    }
+
+    #[tokio::test]
+    async fn client_enforces_negotiated_capabilities_and_block_limits() {
+        let (mut server, client) = tokio::io::duplex(4096);
+        let peer = async {
+            crate::proto::write_newstyle_greeting(
+                &mut server,
+                NBD_FLAG_FIXED_NEWSTYLE | crate::NBD_FLAG_NO_ZEROES,
+            )
+            .await
+            .unwrap();
+            let _ = server.read_u32().await.unwrap();
+            let (opt, len) = crate::proto::read_client_option(&mut server).await.unwrap();
+            assert_eq!(opt, NBD_OPT_GO);
+            let mut body = vec![0u8; len as usize];
+            server.read_exact(&mut body).await.unwrap();
+            // Export without FLUSH/FUA/TRIM/WRITE_ZEROES and max_block_size = 4096.
+            let exp = crate::proto::encode_info_export(65536, crate::NBD_FLAG_HAS_FLAGS);
+            crate::proto::write_option_reply(&mut server, opt, NBD_REP_INFO, &exp)
+                .await
+                .unwrap();
+            let blk = crate::proto::encode_info_block_size(512, 4096, 4096);
+            crate::proto::write_option_reply(&mut server, opt, NBD_REP_INFO, &blk)
+                .await
+                .unwrap();
+            crate::proto::write_option_reply(&mut server, opt, NBD_REP_ACK, &[])
+                .await
+                .unwrap();
+        };
+        let caller = async {
+            let mut c = NbdClient::from_stream(client).await.unwrap();
+            let info = c.go("limited").await.unwrap();
+            assert_eq!(c.export_info(), Some(&info));
+            assert!(matches!(c.flush().await, Err(NbdClientError::Protocol(_))));
+            assert!(matches!(
+                c.write(0, b"abc", true).await,
+                Err(NbdClientError::Protocol(_))
+            ));
+            assert!(matches!(
+                c.trim(0, 512, false).await,
+                Err(NbdClientError::Protocol(_))
+            ));
+            assert!(matches!(
+                c.write_zeroes(0, 512, false).await,
+                Err(NbdClientError::Protocol(_))
+            ));
+            assert!(matches!(
+                c.read(0, 8192).await,
                 Err(NbdClientError::Protocol(_))
             ));
         };

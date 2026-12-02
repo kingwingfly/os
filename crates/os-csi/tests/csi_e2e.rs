@@ -808,8 +808,10 @@ async fn catalog_lists_pin_revision_and_validate_continuations_past_512() {
             created_at: 1,
             state: VolumeState::Ready,
             spec_hash: None,
+            topology_node: None,
         };
         let s = CsiSnapshotRecord {
+            state: VolumeState::Ready,
             snapshot_id: id.clone(),
             name: id.clone(),
             name_hash: id.clone(),
@@ -954,6 +956,8 @@ async fn unpublish_validates_persisted_actor_before_touching_target_and_retains_
     let owner = std::fs::File::create(lock_path.with_extension("stage")).unwrap();
     owner.lock().unwrap();
     let d = PublishedVolumeDescriptor {
+        state: os_csi::node::PublicationState::Published,
+        mount_id: None,
         volume_id: "vol".into(),
         volume_kind: CsiVolumeKind::Cowfs,
         store_dir: root.join("store"),
@@ -1096,5 +1100,421 @@ async fn private_shim_rpc_publishes_fenced_backing_without_a_host_projection() {
     .await
     .unwrap();
     assert!(verify_live_publication(&state, &desc).is_err());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn publish_and_validate_require_ready_state_enforce_topology_and_align_block_caps() {
+    use os_cluster_state::fencing::encode_record;
+    use os_cluster_state::{ClusterCall, ClusterStore, TxnOp};
+    use os_csi::controller::TOPOLOGY_KEY_NODE;
+    use os_csi::fencing::{CsiVolumeKind, CsiVolumeRecord, VolumeState, csi_volume_key};
+
+    let root = unique_test_dir("r2-controller");
+    let store_dir = root.join("store");
+    let grant = csi_grant("u0");
+    let cluster = Arc::new(MemoryClusterStore::new("default"));
+    let mut cfg = CsiControllerConfig::new("u0", grant.clone(), store_dir.clone());
+    cfg.local_node_topology = Some("node-1".into());
+    let ctrl = OsCsiController::new(Arc::clone(&cluster), cfg);
+
+    // 1. Plugin capabilities advertise VolumeAccessibilityConstraints when node-local.
+    let caps = ctrl
+        .get_plugin_capabilities(GetPluginCapabilitiesRequest {})
+        .await
+        .unwrap();
+    assert!(
+        caps.service_capabilities
+            .contains(&PluginServiceCapability::VolumeAccessibilityConstraints)
+    );
+
+    // 2. Provisioned volume carries node-1 accessible_topology and rejects cross-node publish.
+    let fs_cap = VolumeCapability::mount("cowfs", AccessMode::SingleNodeWriter);
+    let vol = ctrl
+        .create_volume(CreateVolumeRequest {
+            name: "local-vol".into(),
+            volume_capabilities: vec![fs_cap.clone()],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .volume;
+    assert_eq!(vol.accessible_topology.len(), 1);
+    assert_eq!(
+        vol.accessible_topology[0]
+            .segments
+            .get(TOPOLOGY_KEY_NODE)
+            .map(String::as_str),
+        Some("node-1")
+    );
+    let wrong_node = ctrl
+        .controller_publish_volume(ControllerPublishVolumeRequest {
+            volume_id: vol.volume_id.clone(),
+            node_id: "node-2".into(),
+            volume_capability: Some(fs_cap.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(wrong_node.code, CsiStatusCode::FailedPrecondition);
+
+    // 3. ValidateVolumeCapabilities confirms Mount(cowfs) but refuses to confirm Block (CLOUD2-P2-12).
+    let val_fs = ctrl
+        .validate_volume_capabilities(ValidateVolumeCapabilitiesRequest {
+            volume_id: vol.volume_id.clone(),
+            volume_capabilities: vec![fs_cap.clone()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(val_fs.confirmed.is_some());
+
+    let blk_cap = VolumeCapability::block(AccessMode::SingleNodeWriter);
+    let blk_vol = ctrl
+        .create_volume(CreateVolumeRequest {
+            name: "blk-vol".into(),
+            volume_capabilities: vec![blk_cap.clone()],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .volume;
+    let val_blk = ctrl
+        .validate_volume_capabilities(ValidateVolumeCapabilitiesRequest {
+            volume_id: blk_vol.volume_id.clone(),
+            volume_capabilities: vec![blk_cap.clone()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(val_blk.confirmed.is_none());
+
+    // 4. Provisioning and Deleting volumes MUST be rejected by ControllerPublishVolume &
+    //    ValidateVolumeCapabilities (CLOUD2-P1-21).
+    for (id, st) in [
+        ("vol-prov", VolumeState::Provisioning),
+        ("vol-del", VolumeState::Deleting),
+    ] {
+        let rec = CsiVolumeRecord {
+            state: st,
+            spec_hash: None,
+            topology_node: Some("node-1".into()),
+            volume_id: id.into(),
+            name: id.into(),
+            name_hash: id.into(),
+            kind: CsiVolumeKind::Cowfs,
+            capacity_bytes: 4096,
+            block_size: 4096,
+            source_snapshot_id: None,
+            source_volume_id: None,
+            created_at: 1,
+        };
+        cluster
+            .rpc(
+                &grant,
+                ClusterCall::Txn {
+                    compare: vec![],
+                    success: vec![TxnOp::Put {
+                        key: csi_volume_key("u0", id).unwrap(),
+                        value_b64: encode_record(&rec).unwrap(),
+                        lease_id: 0,
+                        prev_kv: false,
+                    }],
+                    failure: vec![],
+                },
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            ctrl.controller_publish_volume(ControllerPublishVolumeRequest {
+                volume_id: id.into(),
+                node_id: "node-1".into(),
+                volume_capability: Some(fs_cap.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code,
+            CsiStatusCode::FailedPrecondition
+        );
+        assert_eq!(
+            ctrl.validate_volume_capabilities(ValidateVolumeCapabilitiesRequest {
+                volume_id: id.into(),
+                volume_capabilities: vec![fs_cap.clone()],
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code,
+            CsiStatusCode::FailedPrecondition
+        );
+    }
+
+    // 5. Snapshot reservation survives backing failure, tenant-scoped IDs, DeleteSnapshot
+    //    propagates backing failure until resolved (CLOUD2-P2-10).
+    let snap_req = CreateSnapshotRequest {
+        source_volume_id: vol.volume_id.clone(),
+        name: "s1".into(),
+        ..Default::default()
+    };
+    let saved_store = root.join("store-saved");
+    std::fs::rename(&store_dir, &saved_store).unwrap();
+    std::fs::write(&store_dir, b"block snap creation").unwrap();
+    assert!(ctrl.create_snapshot(snap_req.clone()).await.is_err());
+    // Pending Provisioning snapshot must not appear in ListSnapshots.
+    assert!(
+        ctrl.list_snapshots(ListSnapshotsRequest::default())
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    // Restoring backing dir allows idempotent retry to succeed!
+    std::fs::remove_file(&store_dir).unwrap();
+    std::fs::rename(&saved_store, &store_dir).unwrap();
+    let snap = ctrl.create_snapshot(snap_req.clone()).await.unwrap().snapshot;
+    assert!(snap.ready_to_use);
+
+    // Block backing dir during DeleteSnapshot -> MUST fail (not silently drop catalog!).
+    std::fs::rename(&store_dir, &saved_store).unwrap();
+    std::fs::write(&store_dir, b"block snap delete").unwrap();
+    let del_snap = DeleteSnapshotRequest {
+        snapshot_id: snap.snapshot_id.clone(),
+        ..Default::default()
+    };
+    assert!(ctrl.delete_snapshot(del_snap.clone()).await.is_err());
+    assert_eq!(
+        ctrl.create_snapshot(snap_req).await.unwrap_err().code,
+        CsiStatusCode::Aborted
+    );
+    std::fs::remove_file(&store_dir).unwrap();
+    std::fs::rename(&saved_store, &store_dir).unwrap();
+    ctrl.delete_snapshot(del_snap.clone()).await.unwrap();
+    ctrl.delete_snapshot(del_snap).await.unwrap();
+    assert!(
+        ctrl.list_snapshots(ListSnapshotsRequest::default())
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn monotonic_deadline_fences_staged_writer_even_when_keepalive_rpc_stalls() {
+    use os_cluster_state::{BoxFuture, ClusterCall, ClusterError, ClusterReply, ClusterStore, WatchBatch, WatchCursor};
+    use std::sync::atomic::AtomicBool;
+
+    struct StallingKeepaliveStore {
+        inner: Arc<MemoryClusterStore>,
+        stall_keepalive: Arc<AtomicBool>,
+    }
+
+    impl ClusterStore for StallingKeepaliveStore {
+        fn rpc<'a>(
+            &'a self,
+            grant: &'a ClusterGrant,
+            call: ClusterCall,
+            now_secs: u64,
+        ) -> BoxFuture<'a, Result<ClusterReply, ClusterError>> {
+            let stall = self.stall_keepalive.load(Ordering::SeqCst);
+            let is_ka = matches!(call, ClusterCall::LeaseKeepAlive { .. });
+            Box::pin(async move {
+                if stall && is_ka {
+                    // Simulate hung network RPC during keepalive!
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }
+                self.inner.rpc(grant, call, now_secs).await
+            })
+        }
+
+        fn poll_watch<'a>(
+            &'a self,
+            grant: &'a ClusterGrant,
+            cursor: &'a mut WatchCursor,
+            limit: u32,
+            now_secs: u64,
+        ) -> BoxFuture<'a, Result<WatchBatch, ClusterError>> {
+            self.inner.poll_watch(grant, cursor, limit, now_secs)
+        }
+    }
+
+    let root = unique_test_dir("monotonic-fence");
+    let store_dir = root.join("store");
+    let node_state = root.join("node");
+    let grant = csi_grant("u0");
+    let inner = Arc::new(MemoryClusterStore::new("default"));
+    let stall_flag = Arc::new(AtomicBool::new(true));
+    let cluster = Arc::new(StallingKeepaliveStore {
+        inner: Arc::clone(&inner),
+        stall_keepalive: Arc::clone(&stall_flag),
+    });
+
+    // 5s lease TTL, then advance clock 3s BEFORE NodeStageVolume so authoritative
+    // remaining_ttl_secs is only 2s (proving node enforces remaining_ttl_secs instead of 5s
+    // publish_context TTL, even while keepalive RPC is hung for 60s!).
+    let clock_secs = Arc::new(AtomicU64::new(1_700_000_000));
+    let clk_fn: os_csi::controller::ClockFn = {
+        let c = Arc::clone(&clock_secs);
+        Arc::new(move || c.load(Ordering::SeqCst))
+    };
+    let mut ctrl_cfg = CsiControllerConfig::new("u0", grant.clone(), store_dir.clone());
+    ctrl_cfg.lease_ttl_secs = 5;
+    ctrl_cfg.clock = Arc::clone(&clk_fn);
+    let ctrl = OsCsiController::new(Arc::clone(&cluster), ctrl_cfg);
+
+    let mut node_cfg = CsiNodeConfig::new("node-1", "u0", grant, node_state, store_dir);
+    node_cfg.stage_mode = StageMode::HostSubvol;
+    node_cfg.clock = Arc::clone(&clk_fn);
+    node_cfg.keepalive_interval_override = Some(Duration::from_millis(100));
+    let node = OsCsiNode::new(Arc::clone(&cluster), node_cfg);
+
+    let fs_cap = VolumeCapability::mount("cowfs", AccessMode::SingleNodeWriter);
+    let vol = ctrl
+        .create_volume(CreateVolumeRequest {
+            name: "stall-vol".into(),
+            volume_capabilities: vec![fs_cap.clone()],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .volume;
+    let pub_ctx = ctrl
+        .controller_publish_volume(ControllerPublishVolumeRequest {
+            volume_id: vol.volume_id.clone(),
+            node_id: "node-1".into(),
+            volume_capability: Some(fs_cap.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .publish_context;
+    // 3s elapse between ControllerPublishVolume and NodeStageVolume -> only 2s remain!
+    clock_secs.fetch_add(3, Ordering::SeqCst);
+    let stage = root.join("stage");
+    node.node_stage_volume(NodeStageVolumeRequest {
+        volume_id: vol.volume_id.clone(),
+        publish_context: pub_ctx,
+        staging_target_path: stage.display().to_string(),
+        volume_capability: Some(fs_cap),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // Immediately writable before deadline expires.
+    node.write_staged_file(&vol.volume_id, "ok.txt", b"before", true)
+        .await
+        .unwrap();
+
+    // Wait just past the 2s monotonic deadline while keepalive RPC is hung for 60s!
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    assert!(
+        node.is_volume_fenced(&vol.volume_id),
+        "independent monotonic expiry enforcer must trip fence even while keepalive RPC is hung"
+    );
+    let err = node
+        .write_staged_file(&vol.volume_id, "late.txt", b"after", true)
+        .await
+        .unwrap_err();
+    assert_eq!(err, Errno::ESTALE);
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn release_publish_lease_returns_retryable_error_when_store_fails() {
+    use os_cluster_state::{BoxFuture, ClusterCall, ClusterError, ClusterReply, ClusterStore, WatchBatch, WatchCursor};
+    use std::sync::atomic::AtomicBool;
+
+    struct FailingDeleteStore {
+        inner: Arc<MemoryClusterStore>,
+        fail_writes: Arc<AtomicBool>,
+    }
+
+    impl ClusterStore for FailingDeleteStore {
+        fn rpc<'a>(
+            &'a self,
+            grant: &'a ClusterGrant,
+            call: ClusterCall,
+            now_secs: u64,
+        ) -> BoxFuture<'a, Result<ClusterReply, ClusterError>> {
+            let fail = self.fail_writes.load(Ordering::SeqCst);
+            let is_mut = matches!(call, ClusterCall::Txn { .. } | ClusterCall::LeaseRevoke { .. });
+            Box::pin(async move {
+                if fail && is_mut {
+                    return Err(ClusterError::because(Errno::EIO, "transient store outage"));
+                }
+                self.inner.rpc(grant, call, now_secs).await
+            })
+        }
+
+        fn poll_watch<'a>(
+            &'a self,
+            grant: &'a ClusterGrant,
+            cursor: &'a mut WatchCursor,
+            limit: u32,
+            now_secs: u64,
+        ) -> BoxFuture<'a, Result<WatchBatch, ClusterError>> {
+            self.inner.poll_watch(grant, cursor, limit, now_secs)
+        }
+    }
+
+    let root = unique_test_dir("release-err");
+    let store_dir = root.join("store");
+    let grant = csi_grant("u0");
+    let inner = Arc::new(MemoryClusterStore::new("default"));
+    let fail_flag = Arc::new(AtomicBool::new(false));
+    let cluster = Arc::new(FailingDeleteStore {
+        inner: Arc::clone(&inner),
+        fail_writes: Arc::clone(&fail_flag),
+    });
+    let ctrl = OsCsiController::new(
+        Arc::clone(&cluster),
+        CsiControllerConfig::new("u0", grant, store_dir),
+    );
+    let fs_cap = VolumeCapability::mount("cowfs", AccessMode::SingleNodeWriter);
+    let vol = ctrl
+        .create_volume(CreateVolumeRequest {
+            name: "rel-vol".into(),
+            volume_capabilities: vec![fs_cap.clone()],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .volume;
+    ctrl.controller_publish_volume(ControllerPublishVolumeRequest {
+        volume_id: vol.volume_id.clone(),
+        node_id: "node-1".into(),
+        volume_capability: Some(fs_cap),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // Inject store outage during unpublish -> MUST fail retryably (NOT return OK!).
+    fail_flag.store(true, Ordering::SeqCst);
+    let err = ctrl
+        .controller_unpublish_volume(ControllerUnpublishVolumeRequest {
+            volume_id: vol.volume_id.clone(),
+            node_id: "node-1".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, CsiStatusCode::Unavailable);
+
+    // Recover store -> retry succeeds cleanly.
+    fail_flag.store(false, Ordering::SeqCst);
+    ctrl.controller_unpublish_volume(ControllerUnpublishVolumeRequest {
+        volume_id: vol.volume_id,
+        node_id: "node-1".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }

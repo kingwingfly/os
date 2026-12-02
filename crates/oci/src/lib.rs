@@ -188,7 +188,6 @@ pub struct OciPlatform {
     pub os: String,
     #[serde(
         rename = "os.version",
-        alias = "osVersion",
         default,
         skip_serializing_if = "Option::is_none"
     )]
@@ -351,6 +350,10 @@ mod tests {
         let minimal = serde_json::json!({"architecture":"arm64", "os":"linux"});
         let platform: OciPlatform = serde_json::from_value(minimal.clone()).unwrap();
         assert_eq!(serde_json::to_value(platform).unwrap(), minimal);
+        // Legacy camelCase `osVersion` is ignored; only spec `os.version` populates `os_version`.
+        let legacy = serde_json::json!({"architecture":"amd64","os":"windows","osVersion":"10.0"});
+        let parsed_legacy: OciPlatform = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed_legacy.os_version, None);
     }
 
     #[test]

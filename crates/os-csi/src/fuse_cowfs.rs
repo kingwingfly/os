@@ -257,6 +257,7 @@ pub struct FuseCowFsSession<H: HeadStore + 'static, P: PackStore + 'static> {
     fs: Option<Rc<CowFs<H, P>>>,
     readonly: bool,
     fence_flag: Arc<AtomicBool>,
+    fence_validator: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     on_fenced: Option<Arc<dyn Fn() + Send + Sync>>,
     nodes: HashMap<u64, NodeSlot>,
     open_files: HashMap<u64, OpenRef>,
@@ -279,6 +280,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> FuseCowFsSession<H, P> {
             fs: Some(fs),
             readonly,
             fence_flag,
+            fence_validator: None,
             on_fenced: None,
             nodes,
             open_files: HashMap::new(),
@@ -292,8 +294,22 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> FuseCowFsSession<H, P> {
         self
     }
 
+    pub fn with_fence_validator(mut self, validator: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        self.fence_validator = Some(validator);
+        self
+    }
+
     pub fn is_fenced(&self) -> bool {
-        self.fence_flag.load(Ordering::SeqCst)
+        if self.fence_flag.load(Ordering::SeqCst) {
+            return true;
+        }
+        if let Some(ref v) = self.fence_validator
+            && !v()
+        {
+            self.trip_fence();
+            return true;
+        }
+        false
     }
 
     fn trip_fence(&self) {
@@ -307,7 +323,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> FuseCowFsSession<H, P> {
         if self.readonly {
             return Err(Errno::EROFS);
         }
-        if self.fence_flag.load(Ordering::SeqCst) {
+        if self.is_fenced() {
             return Err(Errno::ESTALE);
         }
         Ok(())
@@ -327,7 +343,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> FuseCowFsSession<H, P> {
         if self.readonly {
             return Err(Errno::EROFS);
         }
-        if self.fence_flag.load(Ordering::SeqCst) {
+        if self.is_fenced() {
             return Err(Errno::ESTALE);
         }
         let Some(fs) = self.fs.as_ref() else {
@@ -1056,6 +1072,18 @@ pub fn mount_via_fusermount3(
     fsname: &str,
     read_only: bool,
 ) -> io::Result<OwnedFd> {
+    mount_via_fusermount3_with_options(mountpoint, fsname, read_only, false)
+}
+
+/// Mount `mountpoint` using `fusermount3` with explicit `allow_other` opt-in (`CLOUD2-P2-14`).
+/// Always retains `default_permissions` and surfaces an explicit error if host `/etc/fuse.conf`
+/// policy rejects `allow_other`.
+pub fn mount_via_fusermount3_with_options(
+    mountpoint: &Path,
+    fsname: &str,
+    read_only: bool,
+    allow_other: bool,
+) -> io::Result<OwnedFd> {
     if fsname.is_empty()
         || fsname.len() > 128
         || !fsname
@@ -1077,20 +1105,34 @@ pub fn mount_via_fusermount3(
     let _ = unsafe { libc::fcntl(parent_fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
 
     let mut opts = format!("fsname={fsname},subtype=cowfs,default_permissions");
+    if allow_other {
+        opts.push_str(",allow_other");
+    }
     if read_only {
         opts.push_str(",ro");
     }
-    let status = Command::new("fusermount3")
+    let output = Command::new("fusermount3")
         .arg("-o")
         .arg(&opts)
         .arg("--")
         .arg(mountpoint)
         .env("_FUSE_COMMFD", child_fd.as_raw_fd().to_string())
-        .status()?;
+        .output()?;
     drop(child_fd);
-    if !status.success() {
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if allow_other {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "fusermount3 failed with allow_other ({}): {stderr} (ensure user_allow_other is enabled in /etc/fuse.conf or run privileged)",
+                    output.status
+                ),
+            ));
+        }
         return Err(io::Error::other(format!(
-            "fusermount3 exited with status {status}"
+            "fusermount3 exited with status {}: {stderr}",
+            output.status
         )));
     }
     recv_scm_rights_fd(parent_fd.as_raw_fd())

@@ -771,8 +771,57 @@ impl Db {
         self.carry_bucket_debt(ns, instance_id, parent_cg, cgroup);
     }
 
+    fn charge_bucket(
+        &mut self,
+        ns: &str,
+        instance_id: &str,
+        cgroup: &str,
+        write: bool,
+        bytes: u64,
+        rate: u64,
+        now_ms: u64,
+    ) -> Result<u64, Error> {
+        self.run(
+            "INSERT OR IGNORE INTO io_buckets(ns, instance_id, cgroup) VALUES(?, ?, ?)",
+            vec![text(ns), text(instance_id), text(cgroup)],
+        );
+        let bucket = self
+            .rows::<IoBucketRow>(
+                "SELECT * FROM io_buckets WHERE ns = ? AND instance_id = ? AND cgroup = ?",
+                vec![text(ns), text(instance_id), text(cgroup)],
+            )
+            .pop()
+            .ok_or(Errno::EIO)?;
+        let prev = if write {
+            bucket.write_end
+        } else {
+            bucket.read_end
+        };
+        let end = kernel::resource::io_deadline(now_ms, prev, Some(rate), bytes)?;
+        let (col_end, col_bytes) = if write {
+            ("write_end", "write_bytes")
+        } else {
+            ("read_end", "read_bytes")
+        };
+        self.run(
+            &format!(
+                "UPDATE io_buckets SET {col_end} = ?, {col_bytes} = {col_bytes} + ? WHERE ns = ? AND instance_id = ? AND cgroup = ?"
+            ),
+            vec![
+                int(end),
+                int(bytes),
+                text(ns),
+                text(instance_id),
+                text(cgroup),
+            ],
+        );
+        Ok(end)
+    }
+
     /// Enforce server-side remote `io.max` pacing/rate limits bucketed by `(ns, instance_id, cgroup)`
     /// against the strictest limit in the bucket and the server-side ceiling floor.
+    /// For `sa.*` credentials, ALSO charges a shared immutable SA billing bucket (`sa-uid:<uid>`)
+    /// so minting tokens across fresh `instance_id`s can never multiply bandwidth N×.
     #[allow(clippy::too_many_arguments)]
     pub fn charge_remote_io(
         &mut self,
@@ -830,7 +879,7 @@ impl Db {
                 vec![text(&tok.token_hash), text(ns)],
             )
             .pop()
-            .map_or(tok.cgroup, |q| q.cgroup);
+            .map_or(tok.cgroup.clone(), |q| q.cgroup);
         // Aggregate the strictest client rate across ALL tokens sharing `(ns, instance_id, cgroup)`,
         // clamped by `SERVER_IO_CEILING_BPS` so clients can never bypass or multiply bandwidth N×.
         let min_rates = self
@@ -840,45 +889,146 @@ impl Db {
             )
             .pop();
         let client_rate = min_rates.and_then(|r| if write { r.min_wbps } else { r.min_rbps });
-        let rate = Some(effective_server_io_rate(client_rate));
-        self.run(
-            "INSERT OR IGNORE INTO io_buckets(ns, instance_id, cgroup) VALUES(?, ?, ?)",
-            vec![text(ns), text(&tok.instance_id), text(&quota_cg)],
-        );
-        let bucket = self
-            .rows::<IoBucketRow>(
-                "SELECT * FROM io_buckets WHERE ns = ? AND instance_id = ? AND cgroup = ?",
-                vec![text(ns), text(&tok.instance_id), text(&quota_cg)],
-            )
-            .pop()
-            .ok_or(Errno::EIO)?;
-        let prev = if write {
-            bucket.write_end
+        let inst_rate = effective_server_io_rate(client_rate);
+
+        // For Service Accounts (`sa.*`), enforce a shared immutable per-SA billing ceiling bucket
+        // (`sa-uid:<uid>`) across ALL tokens/instances of that SA, taking the strictest SA quota.
+        let mut end = if ns.starts_with("sa.") {
+            let sa_key = format!("sa-uid:{}", tok.uid);
+            let sa_min_rates = self
+                .rows::<MinRatesRow>(
+                    "SELECT MIN(q.rbps) AS min_rbps, MIN(q.wbps) AS min_wbps \
+                     FROM io_quotas q JOIN service_tokens t ON t.token_hash = q.token_hash \
+                     WHERE t.ns = ? AND t.uid = ?",
+                    vec![text(ns), int(tok.uid)],
+                )
+                .pop();
+            let sa_client_rate =
+                sa_min_rates.and_then(|r| if write { r.min_wbps } else { r.min_rbps });
+            let sa_rate = effective_server_io_rate(min_opt_rate(sa_client_rate, client_rate));
+            let sa_end =
+                self.charge_bucket(ns, &sa_key, "/services/sa", write, bytes, sa_rate, now_ms)?;
+            if tok.instance_id != sa_key {
+                let inst_end = self.charge_bucket(
+                    ns,
+                    &tok.instance_id,
+                    &quota_cg,
+                    write,
+                    bytes,
+                    inst_rate,
+                    now_ms,
+                )?;
+                sa_end.max(inst_end)
+            } else {
+                sa_end
+            }
         } else {
-            bucket.read_end
+            self.charge_bucket(
+                ns,
+                &tok.instance_id,
+                &quota_cg,
+                write,
+                bytes,
+                inst_rate,
+                now_ms,
+            )?
         };
-        let end = kernel::resource::io_deadline(now_ms, prev, rate, bytes)?;
-        let (col_end, col_bytes) = if write {
-            ("write_end", "write_bytes")
-        } else {
-            ("read_end", "read_bytes")
-        };
-        self.run(
-            &format!(
-                "UPDATE io_buckets SET {col_end} = ?, {col_bytes} = {col_bytes} + ? WHERE ns = ? AND instance_id = ? AND cgroup = ?"
-            ),
-            vec![
-                int(end),
-                int(bytes),
-                text(ns),
-                text(&tok.instance_id),
-                text(&quota_cg),
-            ],
-        );
+        if end < now_ms {
+            end = now_ms;
+        }
         if let Some(id) = batch_id {
             self.run("INSERT INTO io_receipts(token_hash,batch_id,direction,bytes,deadline) VALUES(?,?,?,?,?)",
                 vec![text(&tok.token_hash), text(id), int(u8::from(write)), int(bytes), int(end)]);
         }
+        Ok(end.saturating_sub(now_ms))
+    }
+
+    /// Durably and idempotently settle bytes that were already admitted and delivered (e.g.
+    /// overlay relay traffic flushed during teardown or retry after credential/lease expiry).
+    #[allow(clippy::too_many_arguments)]
+    pub fn settle_admitted_io(
+        &mut self,
+        ns: &str,
+        token: &str,
+        token_is_hash: bool,
+        fallback_instance_id: Option<&str>,
+        write: bool,
+        bytes: u64,
+        batch_id: &str,
+        now_secs: u64,
+        now_ms: u64,
+    ) -> Result<u64, Error> {
+        if !abi::auth_v2::valid_id(batch_id) {
+            return Err(Errno::EINVAL.into());
+        }
+        let token_hash = if token_is_hash {
+            token.to_owned()
+        } else {
+            auth::token_hash(token)
+        };
+        #[derive(Deserialize)]
+        struct Receipt {
+            direction: u8,
+            bytes: u64,
+            deadline: u64,
+        }
+        if let Some(r) = self
+            .rows::<Receipt>(
+                "SELECT direction,bytes,deadline FROM io_receipts WHERE token_hash=? AND batch_id=?",
+                vec![text(&token_hash), text(batch_id)],
+            )
+            .pop()
+        {
+            if r.direction != u8::from(write) || r.bytes != bytes {
+                return Err(Errno::EINVAL.into());
+            }
+            return Ok(r.deadline.saturating_sub(now_ms));
+        }
+        // Fast path: credential and instance are still live — charge normally.
+        match self.charge_remote_io(
+            ns,
+            token,
+            token_is_hash,
+            write,
+            bytes,
+            Some(batch_id),
+            now_secs,
+            now_ms,
+        ) {
+            Ok(delay) => return Ok(delay),
+            Err(e) if !matches!(e.errno, Errno::EPERM | Errno::EACCES | Errno::ESTALE) => {
+                return Err(e);
+            }
+            Err(_) => {}
+        }
+        // Credential or instance expired AFTER bytes were already admitted/delivered: settle
+        // durably into the namespace/instance billing bucket and record the idempotent receipt.
+        let inst = fallback_instance_id
+            .filter(|s| !s.is_empty())
+            .unwrap_or("settled");
+        let end = if bytes == 0 {
+            now_ms
+        } else {
+            self.charge_bucket(
+                ns,
+                inst,
+                "/overlay",
+                write,
+                bytes,
+                SERVER_IO_CEILING_BPS,
+                now_ms,
+            )?
+        };
+        self.run(
+            "INSERT INTO io_receipts(token_hash,batch_id,direction,bytes,deadline) VALUES(?,?,?,?,?)",
+            vec![
+                text(&token_hash),
+                text(batch_id),
+                int(u8::from(write)),
+                int(bytes),
+                int(end),
+            ],
+        );
         Ok(end.saturating_sub(now_ms))
     }
 
@@ -1287,5 +1437,58 @@ mod security_tests {
                 .is_empty()
         );
         assert!(bill(&mut db, "conn-tx-2", 30).is_err());
+
+        // Admitted bytes settle durably and idempotently even after token deletion/expiry.
+        db.settle_admitted_io(
+            "sa.test",
+            "hash",
+            true,
+            Some("inst"),
+            true,
+            50,
+            "conn-tx-3",
+            600,
+            600_000,
+        )
+        .unwrap();
+        // Retrying the same settled batch_id is a no-op (idempotent).
+        db.settle_admitted_io(
+            "sa.test",
+            "hash",
+            true,
+            Some("inst"),
+            true,
+            50,
+            "conn-tx-3",
+            601,
+            601_000,
+        )
+        .unwrap();
+        assert_eq!(
+            db.rows::<serde_json::Value>(
+                "SELECT write_bytes FROM io_buckets WHERE instance_id='inst' AND cgroup='/overlay'",
+                vec![]
+            )[0]["write_bytes"],
+            50
+        );
+    }
+
+    #[test]
+    fn sa_tokens_across_multiple_instances_share_immutable_sa_pacing_ceiling() {
+        let mut db = Db::testing(&[]);
+        create(&mut db).unwrap();
+        db.run("INSERT INTO service_tokens VALUES('h1','sa.org','inst-1',200005,200005,'sa:sa:org:ci:1','/services/sa','{}',1,500)", vec![]);
+        db.run("INSERT INTO service_tokens VALUES('h2','sa.org','inst-2',200005,200005,'sa:sa:org:ci:2','/services/sa','{}',1,500)", vec![]);
+        // Impose 1000 B/s write limit on token h1 (e.g. inherited via actAs).
+        db.run("INSERT INTO io_quotas(token_hash, ns, instance_id, cgroup, rbps, wbps) VALUES('h1','sa.org','inst-1','/services/sa',NULL,1000)", vec![]);
+        let d1 = db
+            .charge_remote_io("sa.org", "h1", true, true, 1000, None, 100, 100_000)
+            .unwrap();
+        assert!(d1 >= 1000);
+        // Second token with a fresh instance_id for the SAME SA shares the same SA ceiling bucket & debt!
+        let d2 = db
+            .charge_remote_io("sa.org", "h2", true, true, 1000, None, 100, 100_000)
+            .unwrap();
+        assert!(d2 >= 2000, "expected cumulative SA pacing delay >= 2000ms, got {d2}");
     }
 }

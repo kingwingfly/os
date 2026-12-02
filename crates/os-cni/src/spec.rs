@@ -216,6 +216,13 @@ pub struct CniNetConfig {
     pub dns: Option<CniDns>,
     #[serde(default)]
     pub prev_result: Option<serde_json::Value>,
+    /// Explicit dev-only opt-in to allow plaintext `http://` to non-loopback endpoints.
+    #[serde(default)]
+    pub allow_insecure_http: bool,
+    /// Explicit dev/test opt-in to allow persisting a `linux-tun` interface without a live
+    /// `os-cni keepalive` daemon holding `<stateDir>/keepalive.lock`.
+    #[serde(default)]
+    pub allow_unmanaged_lease: bool,
 }
 
 fn default_network_name() -> String {
@@ -685,20 +692,21 @@ pub fn load_attachment(
     ifname: &str,
 ) -> Result<Option<CniAttachmentDescriptor>, CniError> {
     let scoped = scoped_dir(state_dir, tenant, network, ifname)?;
-    let matches = |d: &CniAttachmentDescriptor| {
-        d.tenant == tenant && d.network == network && d.ifname == ifname
+    let Some(desc) = load_cni_attachment(&scoped, container)? else {
+        return Ok(None);
     };
-    if let Some(desc) = load_cni_attachment(&scoped, container)? {
-        if !matches(&desc) {
-            return Err(CniError::new(
-                CNI_ERR_INVALID_CONFIG,
-                "attachment identity mismatch",
-                "",
-            ));
-        }
-        return Ok(Some(desc));
+    if desc.tenant != tenant
+        || desc.network != network
+        || desc.ifname != ifname
+        || desc.container_id != container
+    {
+        return Err(CniError::new(
+            CNI_ERR_INVALID_CONFIG,
+            "attachment identity mismatch",
+            "",
+        ));
     }
-    Ok(load_cni_attachment(state_dir, container)?.filter(matches))
+    Ok(Some(desc))
 }
 
 pub fn save_cni_attachment(
@@ -706,55 +714,84 @@ pub fn save_cni_attachment(
     desc: &CniAttachmentDescriptor,
 ) -> Result<PathBuf, CniError> {
     let dir = scoped_dir(state_dir, &desc.tenant, &desc.network, &desc.ifname)?;
-    let path = save_at(&dir, desc)?;
-    // The single-interface native reader consumes this primary attachment index.
-    if load_cni_attachment(state_dir, &desc.container_id)?.is_none_or(|old| {
-        old.tenant == desc.tenant && old.network == desc.network && old.ifname == desc.ifname
-    }) {
-        save_at(state_dir, desc)?;
-    }
-    Ok(path)
+    save_at(&dir, desc)
 }
 
 pub fn remove_attachment(state_dir: &Path, desc: &CniAttachmentDescriptor) -> Result<(), CniError> {
     let dir = scoped_dir(state_dir, &desc.tenant, &desc.network, &desc.ifname)?;
-    remove_cni_attachment(&dir, &desc.container_id)?;
-    if load_cni_attachment(state_dir, &desc.container_id)?.as_ref() == Some(desc) {
-        // Keep a primary descriptor for single-interface consumers when other attachments remain.
-        let mut dirs = vec![state_dir.join("networks")];
-        for _ in 0..3 {
-            let mut children = Vec::new();
-            for dir in dirs {
-                let entries = match std::fs::read_dir(&dir) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    result => result.map_err(attachment_io)?,
-                };
-                for entry in entries {
-                    let entry = entry.map_err(attachment_io)?;
-                    if entry.file_type().map_err(attachment_io)?.is_dir() {
-                        children.push(entry.path());
-                    }
-                }
-            }
-            dirs = children;
-        }
-        dirs.sort();
-        for dir in dirs {
-            if let Some(next) = load_cni_attachment(&dir, &desc.container_id)? {
-                if scoped_dir(state_dir, &next.tenant, &next.network, &next.ifname)? != dir {
-                    return Err(CniError::new(
-                        CNI_ERR_INVALID_CONFIG,
-                        "attachment identity mismatch",
-                        dir.display().to_string(),
-                    ));
-                }
-                save_at(state_dir, &next)?;
-                return Ok(());
-            }
-        }
-        remove_cni_attachment(state_dir, &desc.container_id)?;
+    remove_cni_attachment(&dir, &desc.container_id)
+}
+
+/// Enumerate all valid scoped attachments for a single `(tenant, node_id)` under
+/// `$stateDir/networks/<tenant>/<network>/<ifname>/attachments/<container>.json`.
+pub fn list_scoped_attachments(
+    state_dir: &Path,
+    tenant: &str,
+    node_id: &str,
+) -> Result<Vec<CniAttachmentDescriptor>, CniError> {
+    validate_path_no_traversal(state_dir, "stateDir")?;
+    if !valid_tenant_name(tenant) || !valid_cluster_record_id(node_id) {
+        return Err(CniError::new(
+            CNI_ERR_INVALID_CONFIG,
+            "invalid tenant or node_id",
+            "",
+        ));
     }
-    Ok(())
+    let tenant_dir = state_dir.join("networks").join(tenant);
+    validate_no_symlinks_on_existing_path(&tenant_dir, "stateDir/networks/<tenant>")?;
+    let nets = match std::fs::read_dir(&tenant_dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(attachment_io(e)),
+    };
+    let mut out = Vec::new();
+    for net_ent in nets {
+        let net_ent = net_ent.map_err(attachment_io)?;
+        if !net_ent.file_type().map_err(attachment_io)?.is_dir() {
+            continue;
+        }
+        let network = net_ent.file_name().to_string_lossy().into_owned();
+        if !valid_overlay_network_name(&network) {
+            continue;
+        }
+        let ifaces = match std::fs::read_dir(net_ent.path()) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(attachment_io(e)),
+        };
+        for if_ent in ifaces {
+            let if_ent = if_ent.map_err(attachment_io)?;
+            if !if_ent.file_type().map_err(attachment_io)?.is_dir() {
+                continue;
+            }
+            let ifname = if_ent.file_name().to_string_lossy().into_owned();
+            if !valid_tun_ifname(&ifname) {
+                continue;
+            }
+            let att_dir = if_ent.path().join("attachments");
+            let files = match std::fs::read_dir(&att_dir) {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(attachment_io(e)),
+            };
+            for f_ent in files {
+                let f_ent = f_ent.map_err(attachment_io)?;
+                let fname = f_ent.file_name().to_string_lossy().into_owned();
+                let Some(cid) = fname.strip_suffix(".json") else {
+                    continue;
+                };
+                if !valid_cluster_record_id(cid) {
+                    continue;
+                }
+                if let Some(desc) = load_attachment(state_dir, tenant, &network, cid, &ifname)?
+                    && desc.node_id == node_id
+                {
+                    out.push(desc);
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn attachment_io(e: std::io::Error) -> CniError {

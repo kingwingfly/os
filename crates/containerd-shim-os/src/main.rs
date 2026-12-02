@@ -1,7 +1,7 @@
 //! `containerd-shim-os-v1` CLI implementing containerd's shim v2 bootstrap (`start` / `delete` /
 //! `-version` / `-info`) and TTRPC `Task` v2/v3 server daemon.
 
-use containerd_shim_os::shim::{OsShimService, ShimConfig};
+use containerd_shim_os::shim::{OsShimService, ShimConfig, unwind_all_work_root_mounts};
 use containerd_shim_os::task_proto::{DeleteResponse, Timestamp};
 use containerd_shim_os::ttrpc::{
     ensure_private_shim_runtime_dir, serve_ttrpc_unix, validate_safe_socket_path,
@@ -21,6 +21,8 @@ struct CliArgs {
     bundle: Option<PathBuf>,
     socket: Option<PathBuf>,
     csi_state: Option<PathBuf>,
+    address: Option<String>,
+    publish_binary: Option<PathBuf>,
     serve: bool,
     version: bool,
     info: bool,
@@ -34,6 +36,8 @@ fn parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, S
         bundle: None,
         socket: None,
         csi_state: std::env::var_os("OS_CSI_NODE_STATE").map(PathBuf::from),
+        address: None,
+        publish_binary: None,
         serve: false,
         version: false,
         info: false,
@@ -64,10 +68,11 @@ fn parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, S
             "-id" | "--id" => {
                 args.id = take_val("-id")?;
             }
-            "-address" | "--address" | "-publish-binary" | "--publish-binary" => {
-                if inline_val.is_none() {
-                    let _ = it.next();
-                }
+            "-address" | "--address" => {
+                args.address = Some(take_val("-address")?);
+            }
+            "-publish-binary" | "--publish-binary" => {
+                args.publish_binary = Some(PathBuf::from(take_val("-publish-binary")?));
             }
             "-bundle" | "--bundle" => {
                 args.bundle = Some(PathBuf::from(take_val("-bundle")?));
@@ -194,6 +199,12 @@ fn run_start(args: &CliArgs) -> Result<(), String> {
     if let Some(st) = &args.csi_state {
         cmd.arg("-csi-state").arg(st);
     }
+    if let Some(addr) = &args.address {
+        cmd.arg("-address").arg(addr);
+    }
+    if let Some(pb) = &args.publish_binary {
+        cmd.arg("-publish-binary").arg(pb);
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -269,6 +280,8 @@ fn run_delete(args: &CliArgs) -> Result<(), String> {
         && !meta.file_type().is_symlink()
         && meta.file_type().is_dir()
     {
+        // CLOUD2-P1-17: Unwind any persisted snapshotter rootfs mounts before removing work_root.
+        unwind_all_work_root_mounts(&work_root)?;
         std::fs::remove_dir_all(&work_root).map_err(|e| format!("remove work directory: {e}"))?;
     }
 
@@ -320,7 +333,11 @@ fn run_serve(args: &CliArgs) -> Result<(), String> {
                 namespace: args.namespace.clone(),
                 csi_node_state_dir: args.csi_state.clone(),
                 cni_state_dir: std::env::var_os("OS_CNI_STATE").map(PathBuf::from),
+                cni_tenant: std::env::var("OS_CNI_TENANT").ok(),
                 work_root: work_root.clone(),
+                containerd_address: args.address.clone(),
+                publish_binary: args.publish_binary.clone(),
+                event_publisher: None,
             },
             shutdown_tx,
         ));
@@ -383,6 +400,7 @@ mod tests {
             "--socket=unix:///tmp/test.sock".to_string(),
             "-csi-state=/var/lib/csi".to_string(),
             "-address=/run/containerd/containerd.sock".to_string(),
+            "-publish-binary=/usr/bin/containerd".to_string(),
             "start".to_string(),
         ])
         .unwrap();
@@ -391,6 +409,14 @@ mod tests {
         assert_eq!(parsed.bundle, Some(PathBuf::from("/var/run/bundle")));
         assert_eq!(parsed.socket, Some(PathBuf::from("/tmp/test.sock")));
         assert_eq!(parsed.csi_state, Some(PathBuf::from("/var/lib/csi")));
+        assert_eq!(
+            parsed.address.as_deref(),
+            Some("/run/containerd/containerd.sock")
+        );
+        assert_eq!(
+            parsed.publish_binary,
+            Some(PathBuf::from("/usr/bin/containerd"))
+        );
         assert_eq!(parsed.subcommand.as_deref(), Some("start"));
     }
 }

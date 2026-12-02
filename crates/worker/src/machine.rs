@@ -49,6 +49,7 @@ impl DurableObject for Machine {
         let response = match (req.method(), path.as_str()) {
             (Method::Post, "/api/service-auth") => self.handle_service_auth(&mut req).await?,
             (Method::Post, "/internal/io") => self.handle_internal_io(&mut req).await?,
+            (Method::Post, "/internal/io-quota") => self.handle_internal_io_quota(&mut req).await?,
             (Method::Post, "/internal/node-enroll") => self.handle_node_enroll(&mut req).await?,
             (Method::Post, "/internal/node-revoke") => self.handle_node_revoke(&mut req).await?,
             (Method::Post, "/internal/verify-session-instance") => {
@@ -113,8 +114,17 @@ impl Machine {
                 json!({"ns": ns, "token_hash": hash}),
             )
             .await;
-        let token = match verified {
-            Ok(v) => serde_json::from_value::<procs::ServiceTokenRow>(v).map_err(|_| Errno::EIO)?,
+        #[derive(serde::Deserialize)]
+        struct SaIoToken {
+            #[serde(flatten)]
+            row: procs::ServiceTokenRow,
+            #[serde(default)]
+            io_rbps: Option<u64>,
+            #[serde(default)]
+            io_wbps: Option<u64>,
+        }
+        let synced = match verified {
+            Ok(v) => serde_json::from_value::<SaIoToken>(v).map_err(|_| Errno::EIO)?,
             Err(e) => {
                 if e.errno == Errno::EACCES {
                     let ns = ns.to_owned();
@@ -128,6 +138,9 @@ impl Machine {
                 return Err(e);
             }
         };
+        let token = synced.row;
+        let io_rbps = synced.io_rbps;
+        let io_wbps = synced.io_wbps;
         if token.ns != ns || token.token_hash != hash || token.expires <= auth::now() {
             return Err(Errno::EACCES.into());
         }
@@ -135,8 +148,41 @@ impl Machine {
             db.run("INSERT INTO service_tokens(token_hash,ns,instance_id,uid,gid,lineage,cgroup,scope,cloud_access,expires) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(token_hash) DO NOTHING",
                 vec![crate::db::text(&token.token_hash), crate::db::text(&token.ns), crate::db::text(&token.instance_id), crate::db::int(token.uid), crate::db::int(token.gid),
                      crate::db::text(&token.lineage), crate::db::text(&token.cgroup), crate::db::text(&token.scope), crate::db::int(token.cloud_access), crate::db::int(token.expires)]);
+            if io_rbps.is_some() || io_wbps.is_some() {
+                db.run(
+                    "INSERT INTO io_quotas(token_hash, ns, instance_id, cgroup, rbps, wbps) VALUES(?, ?, ?, ?, ?, ?) \
+                     ON CONFLICT(token_hash) DO UPDATE SET rbps = CASE WHEN io_quotas.rbps IS NULL THEN excluded.rbps WHEN excluded.rbps IS NULL THEN io_quotas.rbps ELSE MIN(io_quotas.rbps, excluded.rbps) END, \
+                     wbps = CASE WHEN io_quotas.wbps IS NULL THEN excluded.wbps WHEN excluded.wbps IS NULL THEN io_quotas.wbps ELSE MIN(io_quotas.wbps, excluded.wbps) END",
+                    vec![
+                        crate::db::text(&token.token_hash),
+                        crate::db::text(&token.ns),
+                        crate::db::text(&token.instance_id),
+                        crate::db::text(&token.cgroup),
+                        io_rbps.map_or(SqlStorageValue::Null, crate::db::int),
+                        io_wbps.map_or(SqlStorageValue::Null, crate::db::int),
+                    ],
+                );
+            }
             ((), true)
         }).map_err(|_| Errno::EIO.into())
+    }
+
+    async fn handle_internal_io_quota(&self, req: &mut Request) -> Result<Response> {
+        #[derive(serde::Deserialize)]
+        struct QuotaReq {
+            ns: String,
+            token_hash: String,
+        }
+        let Ok(ask) = req.json::<QuotaReq>().await else {
+            return Response::from_json(&json!({ "rbps": null, "wbps": null }));
+        };
+        let row = transact(&self.state, move |db| {
+            (db.io_quota_of(&ask.ns, &ask.token_hash), false)
+        })?;
+        Response::from_json(&json!({
+            "rbps": row.as_ref().and_then(|r| r.rbps),
+            "wbps": row.as_ref().and_then(|r| r.wbps),
+        }))
     }
 
     async fn handle_internal_io(&self, req: &mut Request) -> Result<Response> {
@@ -152,15 +198,29 @@ impl Machine {
             } else {
                 auth::token_hash(&ask.token)
             };
-            if let Err(e) = self.sync_sa_token(&ask.ns, &hash).await {
+            if let Err(e) = self.sync_sa_token(&ask.ns, &hash).await
+                && !(ask.settle_admitted && ask.batch_id.is_some())
+            {
                 return Response::from_json(&Return::Err(e));
             }
         }
         let now_secs = auth::now();
         let now_ms = js_sys::Date::now() as u64;
         let result = transact(&self.state, move |db| {
-            let res = db
-                .charge_remote_io(
+            let res = if ask.settle_admitted && ask.batch_id.is_some() {
+                db.settle_admitted_io(
+                    &ask.ns,
+                    &ask.token,
+                    ask.token_is_hash,
+                    ask.instance_id.as_deref(),
+                    ask.write,
+                    ask.bytes,
+                    ask.batch_id.as_deref().unwrap_or(""),
+                    now_secs,
+                    now_ms,
+                )
+            } else {
+                db.charge_remote_io(
                     &ask.ns,
                     &ask.token,
                     ask.token_is_hash,
@@ -170,7 +230,8 @@ impl Machine {
                     now_secs,
                     now_ms,
                 )
-                .map(|delay_ms| json!({ "delay_ms": delay_ms }));
+            }
+            .map(|delay_ms| json!({ "delay_ms": delay_ms }));
             let commit = res.is_ok();
             (res, commit)
         })?;
