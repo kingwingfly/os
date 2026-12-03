@@ -1754,3 +1754,170 @@ fn st_dev_is_stable_per_filesystem() {
     assert_ne!(one.dev(), FsId("opfs:1234".into()).dev());
     assert_ne!(FsId(String::new()).dev(), 0);
 }
+
+#[test]
+fn posix_locks_are_keyed_by_process_fdtable_and_release_on_any_fd_close() {
+    let fs = fs();
+    let root = fs.root();
+    let alice = user(1000);
+    let releases = ReleaseQueue::new();
+    let file = new_file(&fs, &alice, &root, "record.db", 0o666, b"hello");
+
+    let mut proc1 = FdTable::new();
+    let mut proc2 = FdTable::new();
+
+    // Independent opens of the same inode inside proc1 (`fd1` RW, `fd2` RW, `fd3` RO).
+    let fd1 = proc1
+        .insert(file_ref(&fs, &alice, &file, read_write(), &releases), false)
+        .unwrap();
+    let fd2 = proc1
+        .insert(file_ref(&fs, &alice, &file, read_write(), &releases), false)
+        .unwrap();
+    let fd3_ro = proc1
+        .insert(file_ref(&fs, &alice, &file, read(), &releases), false)
+        .unwrap();
+    let p2_fd = proc2
+        .insert(file_ref(&fs, &alice, &file, read_write(), &releases), false)
+        .unwrap();
+
+    // 1. Same process's independent opens do NOT self-conflict on POSIX locks; they merge/upgrade.
+    run(proc1
+        .get(fd1)
+        .unwrap()
+        .try_lock(LockFamily::Posix, LockKind::Exclusive, range(0, 100)))
+    .unwrap();
+    run(proc1
+        .get(fd2)
+        .unwrap()
+        .try_lock(LockFamily::Posix, LockKind::Exclusive, range(50, 150)))
+    .unwrap();
+    assert_eq!(
+        run(proc1.get(fd2).unwrap().test_lock(LockKind::Exclusive, range(0, 150))).unwrap(),
+        None
+    );
+
+    // 2. Flock locks REMAIN keyed by open description (`open.id`), so fd1 and fd2 DO conflict!
+    run(proc1
+        .get(fd1)
+        .unwrap()
+        .try_lock(LockFamily::Flock, LockKind::Exclusive, LockRange::WHOLE))
+    .unwrap();
+    assert_eq!(
+        run(proc1
+            .get(fd2)
+            .unwrap()
+            .try_lock(LockFamily::Flock, LockKind::Exclusive, LockRange::WHOLE))
+        .unwrap_err(),
+        Errno::EAGAIN
+    );
+
+    // 3. Another process (`proc2`) sees the merged POSIX lock [0, 150) owned by `proc1`.
+    assert_eq!(
+        run(proc2
+            .get(p2_fd)
+            .unwrap()
+            .try_lock(LockFamily::Posix, LockKind::Shared, range(10, 20)))
+        .unwrap_err(),
+        Errno::EAGAIN
+    );
+    let conflict = run(proc2
+        .get(p2_fd)
+        .unwrap()
+        .test_lock(LockKind::Shared, range(10, 20)))
+    .unwrap()
+    .unwrap();
+    assert_eq!(conflict.owner, proc1.posix_owner());
+    assert_eq!(conflict.range, range(0, 150));
+
+    // 4. `fork()` (`proc1.clone()`) does NOT inherit POSIX locks, and child's close does NOT drop
+    //    parent's POSIX locks — while Flock remains shared via the inherited `FileRef` (`open.id`).
+    let mut child = proc1.clone();
+    assert_ne!(child.posix_owner(), proc1.posix_owner());
+    assert_eq!(
+        run(child
+            .get(fd1)
+            .unwrap()
+            .try_lock(LockFamily::Posix, LockKind::Exclusive, range(0, 10)))
+        .unwrap_err(),
+        Errno::EAGAIN
+    );
+    // Child closing inherited fd1 must NOT disturb proc1's POSIX lock or Flock lock!
+    run(child.close_all());
+    assert_eq!(
+        run(proc2
+            .get(p2_fd)
+            .unwrap()
+            .try_lock(LockFamily::Posix, LockKind::Shared, range(10, 20)))
+        .unwrap_err(),
+        Errno::EAGAIN
+    );
+    assert_eq!(
+        run(proc2
+            .get(p2_fd)
+            .unwrap()
+            .try_lock(LockFamily::Flock, LockKind::Shared, LockRange::WHOLE))
+        .unwrap_err(),
+        Errno::EAGAIN
+    );
+
+    // 5. Closing ANY fd for that inode in `proc1` (here, read-only `fd3_ro`) immediately releases
+    //    ALL of `proc1`'s POSIX locks on the inode while leaving `fd1`'s Flock lock intact!
+    run(proc1.close(fd3_ro)).unwrap();
+    assert_eq!(
+        run(proc2
+            .get(p2_fd)
+            .unwrap()
+            .test_lock(LockKind::Exclusive, range(0, 150)))
+        .unwrap(),
+        None
+    );
+    run(proc2
+        .get(p2_fd)
+        .unwrap()
+        .try_lock(LockFamily::Posix, LockKind::Exclusive, range(0, 150)))
+    .unwrap();
+    // Flock on `fd1` is STILL held until `fd1` closes!
+    assert_eq!(
+        run(proc2
+            .get(p2_fd)
+            .unwrap()
+            .try_lock(LockFamily::Flock, LockKind::Shared, LockRange::WHOLE))
+        .unwrap_err(),
+        Errno::EAGAIN
+    );
+
+    // 6. Re-lock POSIX via `fd1`, `dup` `fd1` -> closing the dup releases POSIX lock but keeps Flock!
+    run(proc2.get(p2_fd).unwrap().unlock(LockFamily::Posix, LockRange::WHOLE)).unwrap();
+    run(proc1
+        .get(fd1)
+        .unwrap()
+        .try_lock(LockFamily::Posix, LockKind::Exclusive, range(0, 50)))
+    .unwrap();
+    let dup_fd = proc1.dup(fd1, 0, false).unwrap();
+    run(proc1.close(dup_fd)).unwrap();
+    assert_eq!(
+        run(proc2
+            .get(p2_fd)
+            .unwrap()
+            .test_lock(LockKind::Exclusive, range(0, 50)))
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        run(proc2
+            .get(p2_fd)
+            .unwrap()
+            .try_lock(LockFamily::Flock, LockKind::Shared, LockRange::WHOLE))
+        .unwrap_err(),
+        Errno::EAGAIN
+    );
+
+    run(proc1.close_all());
+    // Now `fd1` is closed, so `proc2` can acquire Flock too.
+    run(proc2
+        .get(p2_fd)
+        .unwrap()
+        .try_lock(LockFamily::Flock, LockKind::Exclusive, LockRange::WHOLE))
+    .unwrap();
+    run(proc2.close_all());
+}

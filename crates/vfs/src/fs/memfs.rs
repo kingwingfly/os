@@ -1067,7 +1067,7 @@ impl MemFs {
     ) -> Result<Option<u64>> {
         let mut state = self.state.borrow_mut();
         let ino = self.lockable(&state, open, family, Some(kind), range)?;
-        let owner = open.id;
+        let owner = crate::locks::resolve_lock_owner(open, family);
         // flock conversions first give up the old lock, even if the new one cannot be
         // granted. Keeping it during an upgrade could leave two shared owners stuck forever.
         if family == LockFamily::Flock
@@ -1136,8 +1136,9 @@ impl MemFs {
     fn do_unlock(&self, open: &OpenRef, family: LockFamily, range: LockRange) -> Result<()> {
         let mut state = self.state.borrow_mut();
         let ino = self.lockable(&state, open, family, None, range)?;
+        let owner = crate::locks::resolve_lock_owner(open, family);
         if let Some(locks) = state.locks.get_mut(&ino) {
-            carve(locks, open.id, family, range);
+            carve(locks, owner, family, range);
         }
         drop(state);
         self.wake(ino);
@@ -1153,10 +1154,11 @@ impl MemFs {
         // F_GETLK tests conflicts without acquiring a lock, so it does not require the access
         // that F_SETLK of this kind would need. O_PATH remains invalid.
         let ino = self.lockable(&state, open, LockFamily::Posix, None, range)?;
+        let owner = crate::locks::resolve_lock_owner(open, LockFamily::Posix);
         Ok(Self::conflict(
             &state,
             ino,
-            open.id,
+            owner,
             LockFamily::Posix,
             kind,
             range,

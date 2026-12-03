@@ -17,11 +17,13 @@ use crate::{
 use abi::Errno;
 use abi::contract::FsCapabilities;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 const GENERATION: u64 = 1;
 const ROOT_INO: u64 = 1;
+const KNOWN_CONTROLLERS: [&str; 5] = ["cpu", "io", "memory", "pids", "devices"];
+const DEFAULT_IO_DEVICE: &str = "0:0";
 
 /// Live metadata snapshot of one cgroup v2 directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,6 +49,11 @@ pub struct CgroupDirInfo {
 /// Bridge connecting [`CgroupFs`] to the instance's cgroup v2 engine (`LocalProcessTable`).
 pub trait CgroupBridge {
     fn stat_cgroup(&self, path: &str) -> Result<CgroupDirInfo>;
+    /// Enabled child-subtree controllers (`cgroup.subtree_control`) for `path`, distinct from
+    /// available controllers in `CgroupDirInfo::controllers` (`cgroup.controllers`).
+    fn subtree_control(&self, path: &str) -> Result<String> {
+        Ok(self.stat_cgroup(path)?.controllers)
+    }
     fn list_children(&self, path: &str) -> Result<Vec<String>>;
     fn create_cgroup(&self, cred: &Cred, path: &str) -> Result<()>;
     fn remove_cgroup(&self, cred: &Cred, path: &str) -> Result<()>;
@@ -54,10 +61,73 @@ pub trait CgroupBridge {
     fn attach_pid(&self, cred: &Cred, pid: u32, path: &str) -> Result<()>;
 }
 
+fn known_ctrl(name: &str) -> Option<&'static str> {
+    KNOWN_CONTROLLERS.iter().copied().find(|&c| c == name)
+}
+
+fn parse_ctrl_set(s: &str) -> BTreeSet<&'static str> {
+    s.split_whitespace().filter_map(known_ctrl).collect()
+}
+
+fn format_ctrl_set(set: &BTreeSet<&'static str>) -> String {
+    let mut out = Vec::new();
+    for &c in &KNOWN_CONTROLLERS {
+        if set.contains(c) {
+            out.push(c);
+        }
+    }
+    out.join(" ")
+}
+
+fn parse_io_dev(tok: &str) -> Option<(u32, u32)> {
+    let (maj_s, min_s) = tok.split_once(':')?;
+    if maj_s.is_empty()
+        || min_s.is_empty()
+        || min_s.contains(':')
+        || !maj_s.bytes().all(|b| b.is_ascii_digit())
+        || !min_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((maj_s.parse().ok()?, min_s.parse().ok()?))
+}
+
+fn format_io_limits(limits: &BTreeMap<String, (Option<u64>, Option<u64>)>) -> Option<String> {
+    let mut entries: Vec<((u32, u32), &str, Option<u64>, Option<u64>)> = limits
+        .iter()
+        .filter(|(_, (r, w))| r.is_some() || w.is_some())
+        .map(|(dev, &(r, w))| {
+            let key = parse_io_dev(dev).unwrap_or((u32::MAX, u32::MAX));
+            (key, dev.as_str(), r, w)
+        })
+        .collect();
+    if entries.is_empty() {
+        return None;
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    let lines: Vec<String> = entries
+        .into_iter()
+        .map(|(_, dev, r, w)| {
+            format!(
+                "{dev} rbps={} wbps={}",
+                r.map_or_else(|| "max".into(), |v| v.to_string()),
+                w.map_or_else(|| "max".into(), |v| v.to_string()),
+            )
+        })
+        .collect();
+    Some(lines.join("\n"))
+}
+
+struct InMemoryGroup {
+    info: CgroupDirInfo,
+    subtree_control: String,
+    io_limits: BTreeMap<String, (Option<u64>, Option<u64>)>,
+}
+
 /// Standalone in-memory [`CgroupBridge`] used by [`crate::DefaultFilesystemFactory`] when no
 /// `LocalProcessTable` bridge is attached.
 pub struct InMemoryCgroupBridge {
-    groups: RefCell<BTreeMap<String, CgroupDirInfo>>,
+    groups: RefCell<BTreeMap<String, InMemoryGroup>>,
 }
 
 impl Default for InMemoryCgroupBridge {
@@ -69,25 +139,30 @@ impl Default for InMemoryCgroupBridge {
 impl InMemoryCgroupBridge {
     pub fn new() -> Self {
         let mut map = BTreeMap::new();
+        let all = KNOWN_CONTROLLERS.join(" ");
         for p in ["/", "/init", "/user", "/system", "/cluster"] {
             map.insert(
                 p.to_string(),
-                CgroupDirInfo {
-                    path: p.to_string(),
-                    owner_uid: 0,
-                    controllers: "pids memory io devices".into(),
-                    pids_current: 0,
-                    pids_max: None,
-                    memory_current: 0,
-                    memory_max: None,
-                    io_max: None,
-                    cpu_max: None,
-                    cpu_weight: 100,
-                    frozen: false,
-                    devices_allow: Vec::new(),
-                    devices_deny: Vec::new(),
-                    direct_pids: Vec::new(),
-                    subtree_populated: false,
+                InMemoryGroup {
+                    info: CgroupDirInfo {
+                        path: p.to_string(),
+                        owner_uid: 0,
+                        controllers: all.clone(),
+                        pids_current: 0,
+                        pids_max: None,
+                        memory_current: 0,
+                        memory_max: None,
+                        io_max: None,
+                        cpu_max: None,
+                        cpu_weight: 100,
+                        frozen: false,
+                        devices_allow: Vec::new(),
+                        devices_deny: Vec::new(),
+                        direct_pids: Vec::new(),
+                        subtree_populated: false,
+                    },
+                    subtree_control: all.clone(),
+                    io_limits: BTreeMap::new(),
                 },
             );
         }
@@ -99,7 +174,19 @@ impl InMemoryCgroupBridge {
 
 impl CgroupBridge for InMemoryCgroupBridge {
     fn stat_cgroup(&self, path: &str) -> Result<CgroupDirInfo> {
-        self.groups.borrow().get(path).cloned().ok_or(Errno::ENOENT)
+        self.groups
+            .borrow()
+            .get(path)
+            .map(|g| g.info.clone())
+            .ok_or(Errno::ENOENT)
+    }
+
+    fn subtree_control(&self, path: &str) -> Result<String> {
+        self.groups
+            .borrow()
+            .get(path)
+            .map(|g| g.subtree_control.clone())
+            .ok_or(Errno::ENOENT)
     }
 
     fn list_children(&self, path: &str) -> Result<Vec<String>> {
@@ -130,31 +217,37 @@ impl CgroupBridge for InMemoryCgroupBridge {
             return Err(Errno::EEXIST);
         }
         let parent = parent_cgroup_path(path).ok_or(Errno::EINVAL)?;
-        let parent_info = groups.get(parent).ok_or(Errno::ENOENT)?;
+        let (parent_owner, available) = {
+            let parent_group = groups.get(parent).ok_or(Errno::ENOENT)?;
+            (parent_group.info.owner_uid, parent_group.subtree_control.clone())
+        };
         if cred.identity.id != 0
-            && !(path.starts_with("/user/")
-                && (parent == "/user" || parent_info.owner_uid == cred.identity.id))
+            && !(path.starts_with("/user/") && (parent == "/user" || parent_owner == cred.identity.id))
         {
             return Err(Errno::EACCES);
         }
         groups.insert(
             path.to_string(),
-            CgroupDirInfo {
-                path: path.to_string(),
-                owner_uid: cred.identity.id,
-                controllers: "pids memory io devices".into(),
-                pids_current: 0,
-                pids_max: None,
-                memory_current: 0,
-                memory_max: None,
-                io_max: None,
-                cpu_max: None,
-                cpu_weight: 100,
-                frozen: false,
-                devices_allow: Vec::new(),
-                devices_deny: Vec::new(),
-                direct_pids: Vec::new(),
-                subtree_populated: false,
+            InMemoryGroup {
+                info: CgroupDirInfo {
+                    path: path.to_string(),
+                    owner_uid: cred.identity.id,
+                    controllers: available,
+                    pids_current: 0,
+                    pids_max: None,
+                    memory_current: 0,
+                    memory_max: None,
+                    io_max: None,
+                    cpu_max: None,
+                    cpu_weight: 100,
+                    frozen: false,
+                    devices_allow: Vec::new(),
+                    devices_deny: Vec::new(),
+                    direct_pids: Vec::new(),
+                    subtree_populated: false,
+                },
+                subtree_control: String::new(),
+                io_limits: BTreeMap::new(),
             },
         );
         Ok(())
@@ -165,12 +258,12 @@ impl CgroupBridge for InMemoryCgroupBridge {
             return Err(Errno::EBUSY);
         }
         let mut groups = self.groups.borrow_mut();
-        let info = groups.get(path).ok_or(Errno::ENOENT)?;
-        if cred.identity.id != 0 && info.owner_uid != cred.identity.id {
+        let group = groups.get(path).ok_or(Errno::ENOENT)?;
+        if cred.identity.id != 0 && group.info.owner_uid != cred.identity.id {
             return Err(Errno::EACCES);
         }
         let prefix = format!("{path}/");
-        if groups.keys().any(|k| k.starts_with(&prefix)) || !info.direct_pids.is_empty() {
+        if groups.keys().any(|k| k.starts_with(&prefix)) || !group.info.direct_pids.is_empty() {
             return Err(Errno::EBUSY);
         }
         groups.remove(path);
@@ -179,12 +272,13 @@ impl CgroupBridge for InMemoryCgroupBridge {
 
     fn set_control(&self, cred: &Cred, path: &str, key: &str, value: &str) -> Result<()> {
         let mut groups = self.groups.borrow_mut();
-        let info = groups.get_mut(path).ok_or(Errno::ENOENT)?;
-        if cred.identity.id != 0 && info.owner_uid != cred.identity.id {
+        let owner_uid = groups.get(path).ok_or(Errno::ENOENT)?.info.owner_uid;
+        if cred.identity.id != 0 && owner_uid != cred.identity.id {
             return Err(Errno::EACCES);
         }
         match key {
             "pids.max" => {
+                let info = &mut groups.get_mut(path).unwrap().info;
                 if value == "max" {
                     info.pids_max = None;
                 } else {
@@ -193,6 +287,7 @@ impl CgroupBridge for InMemoryCgroupBridge {
                 Ok(())
             }
             "memory.max" => {
+                let info = &mut groups.get_mut(path).unwrap().info;
                 if value == "max" {
                     info.memory_max = None;
                 } else {
@@ -201,15 +296,77 @@ impl CgroupBridge for InMemoryCgroupBridge {
                 Ok(())
             }
             "io.max" => {
-                info.io_max = if value.is_empty() || value == "max" {
-                    None
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    return Err(Errno::EINVAL);
+                }
+                let group = groups.get_mut(path).unwrap();
+                if trimmed == "max" {
+                    group.io_limits.clear();
+                    group.info.io_max = None;
+                    return Ok(());
+                }
+                let parts: Vec<&str> = trimmed.split_whitespace().collect();
+                let (device, fields) = if parts[0].contains(':') {
+                    let (maj, min) = parse_io_dev(parts[0]).ok_or(Errno::EINVAL)?;
+                    if parts.len() < 2 {
+                        return Err(Errno::EINVAL);
+                    }
+                    (format!("{maj}:{min}"), &parts[1..])
                 } else {
-                    Some(value.to_string())
+                    (DEFAULT_IO_DEVICE.to_string(), parts.as_slice())
                 };
+                if fields == ["max"] {
+                    group.io_limits.remove(&device);
+                    group.info.io_max = format_io_limits(&group.io_limits);
+                    return Ok(());
+                }
+                let mut next_r: Option<Option<u64>> = None;
+                let mut next_w: Option<Option<u64>> = None;
+                let mut seen = 0u8;
+                for part in fields {
+                    let (name, raw) = part.split_once('=').ok_or(Errno::EINVAL)?;
+                    let (slot, bit) = match name {
+                        "rbps" => (&mut next_r, 1u8),
+                        "wbps" => (&mut next_w, 2u8),
+                        _ => return Err(Errno::EINVAL),
+                    };
+                    if seen & bit != 0 {
+                        return Err(Errno::EINVAL);
+                    }
+                    seen |= bit;
+                    let val = if raw == "max" {
+                        None
+                    } else {
+                        if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                            return Err(Errno::EINVAL);
+                        }
+                        Some(raw.parse::<u64>().map_err(|_| Errno::EINVAL)?)
+                    };
+                    *slot = Some(val);
+                }
+                if seen == 0 {
+                    return Err(Errno::EINVAL);
+                }
+                let (mut cur_r, mut cur_w) =
+                    group.io_limits.get(&device).copied().unwrap_or((None, None));
+                if let Some(r) = next_r {
+                    cur_r = r;
+                }
+                if let Some(w) = next_w {
+                    cur_w = w;
+                }
+                if cur_r.is_none() && cur_w.is_none() {
+                    group.io_limits.remove(&device);
+                } else {
+                    group.io_limits.insert(device, (cur_r, cur_w));
+                }
+                group.info.io_max = format_io_limits(&group.io_limits);
                 Ok(())
             }
             "cpu.max" | "cpu.weight" => Err(Errno::EOPNOTSUPP),
             "cgroup.freeze" => {
+                let info = &mut groups.get_mut(path).unwrap().info;
                 if value == "0" {
                     info.frozen = false;
                     Ok(())
@@ -220,19 +377,85 @@ impl CgroupBridge for InMemoryCgroupBridge {
                 }
             }
             "cgroup.kill" => {
-                if value == "1" {
-                    Ok(())
-                } else {
+                if path == "/" || value != "1" {
                     Err(Errno::EINVAL)
+                } else {
+                    Ok(())
                 }
             }
-            "cgroup.subtree_control" => Ok(()),
+            "cgroup.subtree_control" => {
+                let (avail_str, cur_str) = {
+                    let g = groups.get(path).unwrap();
+                    (g.info.controllers.clone(), g.subtree_control.clone())
+                };
+                let avail = parse_ctrl_set(&avail_str);
+                let mut next = parse_ctrl_set(&cur_str);
+                let mut to_enable: BTreeSet<&'static str> = BTreeSet::new();
+                let mut to_disable: BTreeSet<&'static str> = BTreeSet::new();
+                for word in value.split_whitespace() {
+                    if let Some(name) = word.strip_prefix('+') {
+                        to_enable.insert(known_ctrl(name).ok_or(Errno::EINVAL)?);
+                    } else if let Some(name) = word.strip_prefix('-') {
+                        to_disable.insert(known_ctrl(name).ok_or(Errno::EINVAL)?);
+                    } else {
+                        return Err(Errno::EINVAL);
+                    }
+                }
+                if to_enable.intersection(&to_disable).next().is_some() {
+                    return Err(Errno::EINVAL);
+                }
+                for &ctrl in &to_enable {
+                    if !avail.contains(ctrl) {
+                        return Err(Errno::ENOENT);
+                    }
+                    next.insert(ctrl);
+                }
+                let mut disabled = Vec::new();
+                for &ctrl in &to_disable {
+                    if next.remove(ctrl) {
+                        disabled.push(ctrl);
+                    }
+                }
+                if !disabled.is_empty() {
+                    for (child_path, child) in groups.iter() {
+                        if parent_cgroup_path(child_path) == Some(path) {
+                            let child_sub = parse_ctrl_set(&child.subtree_control);
+                            if disabled.iter().any(|c| child_sub.contains(c)) {
+                                return Err(Errno::EBUSY);
+                            }
+                        }
+                    }
+                }
+                let formatted = format_ctrl_set(&next);
+                groups.get_mut(path).unwrap().subtree_control = formatted.clone();
+                let direct_children: Vec<String> = groups
+                    .keys()
+                    .filter(|p| parent_cgroup_path(p) == Some(path))
+                    .cloned()
+                    .collect();
+                for child_path in direct_children {
+                    if let Some(child) = groups.get_mut(&child_path) {
+                        child.info.controllers = formatted.clone();
+                    }
+                }
+                Ok(())
+            }
             "devices.allow" => {
-                info.devices_allow.push(value.to_string());
+                groups
+                    .get_mut(path)
+                    .unwrap()
+                    .info
+                    .devices_allow
+                    .push(value.to_string());
                 Ok(())
             }
             "devices.deny" => {
-                info.devices_deny.push(value.to_string());
+                groups
+                    .get_mut(path)
+                    .unwrap()
+                    .info
+                    .devices_deny
+                    .push(value.to_string());
                 Ok(())
             }
             _ => Err(Errno::ENOENT),
@@ -241,7 +464,7 @@ impl CgroupBridge for InMemoryCgroupBridge {
 
     fn attach_pid(&self, cred: &Cred, pid: u32, path: &str) -> Result<()> {
         let mut groups = self.groups.borrow_mut();
-        let info = groups.get_mut(path).ok_or(Errno::ENOENT)?;
+        let info = &mut groups.get_mut(path).ok_or(Errno::ENOENT)?.info;
         if cred.identity.id != 0 && info.owner_uid != cred.identity.id {
             return Err(Errno::EACCES);
         }
@@ -508,8 +731,21 @@ impl CgroupFs {
 
     fn render_control(&self, info: &CgroupDirInfo, file: &str) -> Result<Vec<u8>> {
         let s = match file {
-            "cgroup.controllers" => format!("{}\n", info.controllers),
-            "cgroup.subtree_control" => format!("{}\n", info.controllers),
+            "cgroup.controllers" => {
+                if info.controllers.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}\n", info.controllers)
+                }
+            }
+            "cgroup.subtree_control" => {
+                let sub = self.bridge.subtree_control(&info.path)?;
+                if sub.is_empty() {
+                    String::new()
+                } else {
+                    format!("{sub}\n")
+                }
+            }
             "cgroup.events" => format!(
                 "populated {}\nfrozen {}\n",
                 if info.subtree_populated { 1 } else { 0 },

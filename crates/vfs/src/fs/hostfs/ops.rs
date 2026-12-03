@@ -272,7 +272,7 @@ impl<T: HostTree, M: MetaStore, L: ProfileLocks> HostFs<T, M, L> {
         Ok(())
     }
 
-    async fn load_header(&self) -> Result<StoreHeader> {
+    pub(super) async fn load_header(&self) -> Result<StoreHeader> {
         self.ensure_version().await?;
         self.meta.read_header().await?.ok_or(Errno::EIO)
     }
@@ -286,7 +286,7 @@ impl<T: HostTree, M: MetaStore, L: ProfileLocks> HostFs<T, M, L> {
         Ok(ino)
     }
 
-    fn alloc_open_id(header: &mut StoreHeader) -> Result<u64> {
+    pub(super) fn alloc_open_id(header: &mut StoreHeader) -> Result<u64> {
         let id = header.next_open_id;
         if id == 0 || id > abi::fs::JS_SAFE {
             return Err(Errno::EMFILE);

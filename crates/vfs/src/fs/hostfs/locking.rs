@@ -34,8 +34,81 @@ impl<T: HostTree, M: MetaStore, L: ProfileLocks> HostFs<T, M, L> {
         self.locks.acquire(&name, LockKind::Exclusive).await
     }
 
-    /// Prune locks and queued waits belonging to crashed tabs (whose `os-fs-open` Web Lock is
-    /// gone) or dropped `LockWait` futures (whose `os-fs-wait` Web Lock is gone).
+    /// Resolve the globally-unique cross-tab owner ID for a process/fd-table `local_owner`.
+    async fn resolve_posix_owner_id(&self, local_owner: u64, alloc: bool) -> Result<Option<u64>> {
+        if let Some(&global_id) = self.local.borrow().posix_owners.get(&local_owner) {
+            return Ok(Some(global_id));
+        }
+        if !alloc {
+            return Ok(None);
+        }
+        let _ns = self.ns_lock(LockKind::Exclusive).await?;
+        if let Some(&global_id) = self.local.borrow().posix_owners.get(&local_owner) {
+            return Ok(Some(global_id));
+        }
+        let mut header = self.load_header().await?;
+        let global_id = Self::alloc_open_id(&mut header)?;
+        self.meta
+            .commit(
+                MetaBatch {
+                    header: Some(header),
+                    ..MetaBatch::default()
+                },
+                false,
+            )
+            .await?;
+        self.local
+            .borrow_mut()
+            .posix_owners
+            .insert(local_owner, global_id);
+        Ok(Some(global_id))
+    }
+
+    async fn resolve_lock_owner_id(
+        &self,
+        open: &OpenRef,
+        family: LockFamily,
+        posix_local: Option<u64>,
+        alloc: bool,
+    ) -> Result<Option<u64>> {
+        match (family, posix_local) {
+            (LockFamily::Posix, Some(local_owner)) => {
+                self.resolve_posix_owner_id(local_owner, alloc).await
+            }
+            _ => Ok(Some(open.id)),
+        }
+    }
+
+    async fn ensure_posix_guard(&self, ino: u64, owner: u64) -> Result<()> {
+        if self
+            .local
+            .borrow()
+            .posix_open_guards
+            .contains_key(&(ino, owner))
+        {
+            return Ok(());
+        }
+        let name = format!("os-fs-posix:{}:{ino}:{owner}", self.uuid);
+        let guard = self.locks.acquire(&name, LockKind::Exclusive).await?;
+        self.local
+            .borrow_mut()
+            .posix_open_guards
+            .entry((ino, owner))
+            .or_insert(guard);
+        Ok(())
+    }
+
+    fn release_posix_guard_if_unused(&self, ino: u64, owner: u64, table: Option<&Locks>) {
+        if !table.is_some_and(|t| t.has_owner_family(owner, LockFamily::Posix)) {
+            self.local
+                .borrow_mut()
+                .posix_open_guards
+                .remove(&(ino, owner));
+        }
+    }
+
+    /// Prune locks and queued waits belonging to crashed tabs (whose `os-fs-open` / `os-fs-posix`
+    /// Web Lock is gone) or dropped `LockWait` futures (whose `os-fs-wait` Web Lock is gone).
     fn prune_tables(
         &self,
         tables: &mut BTreeMap<u64, Locks>,
@@ -43,20 +116,27 @@ impl<T: HostTree, M: MetaStore, L: ProfileLocks> HostFs<T, M, L> {
     ) -> BTreeSet<u64> {
         let mut dirty = BTreeSet::new();
         for (&ino, table) in tables.iter_mut() {
-            let mut owners = BTreeSet::new();
+            let mut owner_families: HashSet<(u64, LockFamily)> = HashSet::new();
             for h in &table.held {
-                owners.insert(h.owner);
+                owner_families.insert((h.owner, h.family));
             }
             for w in &table.waits {
-                owners.insert(w.lock.owner);
+                owner_families.insert((w.lock.owner, w.lock.family));
             }
             for d in &table.displaced {
-                owners.insert(d.lock.owner);
+                owner_families.insert((d.lock.owner, d.lock.family));
             }
-            for owner in owners {
+            for (owner, family) in owner_families {
                 let open_lock = format!("os-fs-open:{}:{ino}:{owner}", self.uuid);
-                if !held_locks.contains(&open_lock) {
-                    table.release(owner);
+                let live = match family {
+                    LockFamily::Flock => held_locks.contains(&open_lock),
+                    LockFamily::Posix => {
+                        let posix_lock = format!("os-fs-posix:{}:{ino}:{owner}", self.uuid);
+                        held_locks.contains(&open_lock) || held_locks.contains(&posix_lock)
+                    }
+                };
+                if !live {
+                    table.release_family(owner, family);
                     dirty.insert(ino);
                 }
             }
@@ -80,12 +160,14 @@ impl<T: HostTree, M: MetaStore, L: ProfileLocks> HostFs<T, M, L> {
         dirty
     }
 
-    async fn load_and_prune_tables(&self) -> Result<(BTreeMap<u64, Locks>, BTreeSet<u64>)> {
+    async fn load_and_prune_tables(
+        &self,
+    ) -> Result<(BTreeMap<u64, Locks>, BTreeSet<u64>, HashSet<String>)> {
         let held_locks = self.locks.held_locks().await?;
         let mut tables: BTreeMap<u64, Locks> =
             self.meta.list_all_locks().await?.into_iter().collect();
         let dirty = self.prune_tables(&mut tables, &held_locks);
-        Ok((tables, dirty))
+        Ok((tables, dirty, held_locks))
     }
 
     async fn flush_dirty_tables(
@@ -138,6 +220,9 @@ impl<T: HostTree, M: MetaStore, L: ProfileLocks> HostFs<T, M, L> {
         kind: LockKind,
         range: LockRange,
     ) -> Result<()> {
+        let posix_local = (family == LockFamily::Posix)
+            .then(locks::active_posix_lock_owner)
+            .flatten();
         self.ensure_version().await?;
         let (ino, access, _) = self.get_open_info(open)?;
         locks::validate(access, family, Some(kind), range)?;
@@ -145,14 +230,21 @@ impl<T: HostTree, M: MetaStore, L: ProfileLocks> HostFs<T, M, L> {
             let _ns = self.ns_lock(self.read_ns_kind()).await?;
             self.validate_inode_by_id(ino).await?;
         }
+        let owner = self
+            .resolve_lock_owner_id(open, family, posix_local, true)
+            .await?
+            .expect("allocated lock owner");
+        if posix_local.is_some() {
+            self.ensure_posix_guard(ino, owner).await?;
+        }
 
         let _guard = self.lock_mutex().await?;
-        let (mut tables, mut dirty) = self.load_and_prune_tables().await?;
+        let (mut tables, mut dirty, _) = self.load_and_prune_tables().await?;
         let mut target = tables.remove(&ino).unwrap_or_default();
         let others: Vec<Locks> = tables.values().cloned().collect();
         let res = target.acquire(
             Held {
-                owner: open.id,
+                owner,
                 family,
                 kind,
                 range,
@@ -163,6 +255,9 @@ impl<T: HostTree, M: MetaStore, L: ProfileLocks> HostFs<T, M, L> {
         );
         // Even on EAGAIN, a flock conversion may have released the old lock before failing.
         dirty.insert(ino);
+        if posix_local.is_some() {
+            self.release_posix_guard_if_unused(ino, owner, Some(&target));
+        }
         tables.insert(ino, target);
         self.flush_dirty_tables(&tables, dirty).await?;
         self.locks.notify_locks();
@@ -176,6 +271,9 @@ impl<T: HostTree, M: MetaStore, L: ProfileLocks> HostFs<T, M, L> {
         kind: LockKind,
         range: LockRange,
     ) -> Result<()> {
+        let posix_local = (family == LockFamily::Posix)
+            .then(locks::active_posix_lock_owner)
+            .flatten();
         self.ensure_version().await?;
         let (ino, access, _) = self.get_open_info(open)?;
         locks::validate(access, family, Some(kind), range)?;
@@ -183,9 +281,16 @@ impl<T: HostTree, M: MetaStore, L: ProfileLocks> HostFs<T, M, L> {
             let _ns = self.ns_lock(self.read_ns_kind()).await?;
             self.validate_inode_by_id(ino).await?;
         }
+        let owner = self
+            .resolve_lock_owner_id(open, family, posix_local, true)
+            .await?
+            .expect("allocated lock owner");
+        if posix_local.is_some() {
+            self.ensure_posix_guard(ino, owner).await?;
+        }
 
         let ticket = self.locks.new_ticket();
-        let wait_lock_name = format!("os-fs-wait:{}:{ino}:{}:{ticket}", self.uuid, open.id);
+        let wait_lock_name = format!("os-fs-wait:{}:{ino}:{owner}:{ticket}", self.uuid);
         let wait_guard = self
             .locks
             .acquire(&wait_lock_name, LockKind::Exclusive)
@@ -206,7 +311,7 @@ impl<T: HostTree, M: MetaStore, L: ProfileLocks> HostFs<T, M, L> {
 
             let (guard, blocking_locks) = {
                 let guard = self.lock_mutex().await?;
-                let (mut tables, mut dirty) = self.load_and_prune_tables().await?;
+                let (mut tables, mut dirty, held_locks) = self.load_and_prune_tables().await?;
                 let pruned = !dirty.is_empty();
                 let mut target = tables.remove(&ino).unwrap_or_default();
                 let before_table = serde_json::to_vec(&target).ok();
@@ -214,7 +319,7 @@ impl<T: HostTree, M: MetaStore, L: ProfileLocks> HostFs<T, M, L> {
                 let others: Vec<Locks> = tables.values().cloned().collect();
                 let res = target.acquire(
                     Held {
-                        owner: open.id,
+                        owner,
                         family,
                         kind,
                         range,
@@ -225,7 +330,7 @@ impl<T: HostTree, M: MetaStore, L: ProfileLocks> HostFs<T, M, L> {
                 );
                 match res {
                     Ok(true) => {
-                        target.acknowledge(open.id, &ticket);
+                        target.acknowledge(owner, &ticket);
                         target.wake();
                         dirty.insert(ino);
                         tables.insert(ino, target);
@@ -236,19 +341,27 @@ impl<T: HostTree, M: MetaStore, L: ProfileLocks> HostFs<T, M, L> {
                     }
                     Ok(false) => {
                         let mut blockers = BTreeSet::new();
-                        for h in &target.held {
-                            if h.owner != open.id {
-                                blockers
-                                    .insert(format!("os-fs-open:{}:{ino}:{}", self.uuid, h.owner));
+                        let mut add_blocker = |other_owner: u64, other_family: LockFamily| {
+                            if other_owner == owner {
+                                return;
                             }
-                        }
-                        for w in &target.waits {
-                            if w.lock.owner != open.id {
+                            let posix_lock =
+                                format!("os-fs-posix:{}:{ino}:{other_owner}", self.uuid);
+                            if other_family == LockFamily::Posix && held_locks.contains(&posix_lock)
+                            {
+                                blockers.insert(posix_lock);
+                            } else {
                                 blockers.insert(format!(
-                                    "os-fs-open:{}:{ino}:{}",
-                                    self.uuid, w.lock.owner
+                                    "os-fs-open:{}:{ino}:{other_owner}",
+                                    self.uuid
                                 ));
                             }
+                        };
+                        for h in &target.held {
+                            add_blocker(h.owner, h.family);
+                        }
+                        for w in &target.waits {
+                            add_blocker(w.lock.owner, w.lock.family);
                         }
                         let table_changed =
                             before_table.as_ref() != serde_json::to_vec(&target).ok().as_ref();
@@ -267,6 +380,9 @@ impl<T: HostTree, M: MetaStore, L: ProfileLocks> HostFs<T, M, L> {
                     Err(err) => {
                         if before_table.as_ref() != serde_json::to_vec(&target).ok().as_ref() {
                             dirty.insert(ino);
+                        }
+                        if posix_local.is_some() {
+                            self.release_posix_guard_if_unused(ino, owner, Some(&target));
                         }
                         tables.insert(ino, target);
                         self.flush_dirty_tables(&tables, dirty).await?;
@@ -295,6 +411,9 @@ impl<T: HostTree, M: MetaStore, L: ProfileLocks> HostFs<T, M, L> {
         family: LockFamily,
         range: LockRange,
     ) -> Result<()> {
+        let posix_local = (family == LockFamily::Posix)
+            .then(locks::active_posix_lock_owner)
+            .flatten();
         self.ensure_version().await?;
         let (ino, access, _) = self.get_open_info(open)?;
         locks::validate(access, family, None, range)?;
@@ -302,13 +421,22 @@ impl<T: HostTree, M: MetaStore, L: ProfileLocks> HostFs<T, M, L> {
             let _ns = self.ns_lock(self.read_ns_kind()).await?;
             self.validate_inode_by_id(ino).await?;
         }
+        let Some(owner) = self
+            .resolve_lock_owner_id(open, family, posix_local, false)
+            .await?
+        else {
+            return Ok(());
+        };
 
         let _guard = self.lock_mutex().await?;
-        let (mut tables, mut dirty) = self.load_and_prune_tables().await?;
+        let (mut tables, mut dirty, _) = self.load_and_prune_tables().await?;
         if let Some(target) = tables.get_mut(&ino) {
-            target.carve(open.id, family, range);
+            target.carve(owner, family, range);
             target.wake();
             dirty.insert(ino);
+        }
+        if posix_local.is_some() {
+            self.release_posix_guard_if_unused(ino, owner, tables.get(&ino));
         }
         self.flush_dirty_tables(&tables, dirty).await?;
         self.locks.notify_locks();
@@ -321,6 +449,7 @@ impl<T: HostTree, M: MetaStore, L: ProfileLocks> HostFs<T, M, L> {
         kind: LockKind,
         range: LockRange,
     ) -> Result<Option<Conflict>> {
+        let posix_local = locks::active_posix_lock_owner();
         self.ensure_version().await?;
         let (ino, access, _) = self.get_open_info(open)?;
         locks::validate(access, LockFamily::Posix, None, range)?;
@@ -328,12 +457,16 @@ impl<T: HostTree, M: MetaStore, L: ProfileLocks> HostFs<T, M, L> {
             let _ns = self.ns_lock(self.read_ns_kind()).await?;
             self.validate_inode_by_id(ino).await?;
         }
+        let owner = self
+            .resolve_lock_owner_id(open, LockFamily::Posix, posix_local, false)
+            .await?
+            .unwrap_or(0);
 
         let _guard = self.lock_mutex().await?;
-        let (tables, dirty) = self.load_and_prune_tables().await?;
+        let (tables, dirty, _) = self.load_and_prune_tables().await?;
         let conflict = tables.get(&ino).and_then(|target| {
             target.conflict(&Held {
-                owner: open.id,
+                owner,
                 family: LockFamily::Posix,
                 kind,
                 range,

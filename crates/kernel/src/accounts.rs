@@ -312,6 +312,24 @@ impl ShadowAging {
     pub const fn password_change_required(&self) -> bool {
         matches!(self.last_change, Some(0))
     }
+
+    /// Returns `true` if this entry configures positive day-based account or password expiry
+    /// (`sp_expire > 0`, or `sp_lstchg > 0 && sp_max > 0`) that requires a live non-zero wall
+    /// clock to enforce safely.
+    pub const fn has_day_based_expiry(&self) -> bool {
+        if let Some(exp) = self.expire_days
+            && exp > 0
+        {
+            return true;
+        }
+        if let (Some(last), Some(max)) = (self.last_change, self.max_days)
+            && last > 0
+            && max > 0
+        {
+            return true;
+        }
+        false
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -331,23 +349,37 @@ impl ShadowEntry {
     }
 }
 
-fn current_unix_secs() -> u64 {
+fn current_unix_secs() -> Result<u64> {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
-            .unwrap_or(0)
+            .map_err(|_| {
+                Error::because(
+                    Errno::EACCES,
+                    "system wall clock is before UNIX_EPOCH; call authenticate_at with a trusted clock",
+                )
+            })
     }
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
-        0
+        Err(Error::because(
+            Errno::ENOSYS,
+            "wall clock unavailable on wasm32-unknown-unknown; call authenticate_at with an explicit Unix timestamp",
+        ))
     }
 }
 
 fn verify_shadow_account_active(shadow: &ShadowEntry, now_secs: u64) -> Result<()> {
-    let today_days = now_secs / 86_400;
     let aging = shadow.aging();
+    if now_secs == 0 && aging.has_day_based_expiry() {
+        return Err(Error::because(
+            Errno::EACCES,
+            "cannot verify shadow account/password expiry without a valid wall clock",
+        ));
+    }
+    let today_days = now_secs / 86_400;
     if aging.is_account_expired(today_days) {
         return Err(Error::because(Errno::EACCES, "account has expired"));
     }
@@ -1064,14 +1096,21 @@ impl LocalAccountStore {
     }
 
     /// Authenticate `username` with `password` against local `/etc/shadow` (constant-time
-    /// PBKDF2-HMAC-SHA256) at wall-clock time. Locked or expired accounts always fail with `EACCES`.
+    /// PBKDF2-HMAC-SHA256) at host wall-clock time. Locked or expired accounts always fail with
+    /// `EACCES`.
+    ///
+    /// Prefer [`Self::authenticate_at`] with an explicit trusted Unix timestamp. On
+    /// `wasm32-unknown-unknown` (where `std::time::SystemTime` is unavailable), this fails closed
+    /// with `ENOSYS` instead of falling back to timestamp `0`.
+    #[deprecated(note = "use authenticate_at with an explicit wall clock")]
     pub fn authenticate(
         &self,
         fs: &dyn AccountFs,
         username: &str,
         password: &str,
     ) -> Result<Identity> {
-        self.authenticate_at(fs, username, password, current_unix_secs())
+        let now_secs = current_unix_secs()?;
+        self.authenticate_at(fs, username, password, now_secs)
     }
 
     /// Authenticate `username` with `password` against local `/etc/shadow` at trusted Unix
@@ -2680,6 +2719,55 @@ nobody:*:18000:1:365:30:10:25000:\n";
             .find(|s| s.name == "bob")
             .unwrap()
             .extra_fields = "0:0:99999:7::0:".into();
+        fs.write_file(
+            SHADOW_PATH,
+            format_shadow(&shadows).unwrap().as_bytes(),
+            SHADOW_MODE,
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            store
+                .authenticate_at(&fs, "bob", "bob-strong-passphrase", 0)
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+
+        // KERNEL3-P2-01: positive day-based expiry (`sp_expire > 0` or `sp_lstchg > 0 && sp_max > 0`)
+        // MUST fail closed when given timestamp `0` (broken/missing wall clock) instead of
+        // silently bypassing expiry!
+        let mut shadows =
+            parse_shadow(&String::from_utf8(fs.read_file(SHADOW_PATH).unwrap()).unwrap()).unwrap();
+        shadows
+            .iter_mut()
+            .find(|s| s.name == "bob")
+            .unwrap()
+            .extra_fields = "19000:0::7::20000:".into();
+        fs.write_file(
+            SHADOW_PATH,
+            format_shadow(&shadows).unwrap().as_bytes(),
+            SHADOW_MODE,
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            store
+                .authenticate_at(&fs, "bob", "bob-strong-passphrase", 0)
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+
+        let mut shadows =
+            parse_shadow(&String::from_utf8(fs.read_file(SHADOW_PATH).unwrap()).unwrap()).unwrap();
+        shadows
+            .iter_mut()
+            .find(|s| s.name == "bob")
+            .unwrap()
+            .extra_fields = "19000:0:90:7:10::".into();
         fs.write_file(
             SHADOW_PATH,
             format_shadow(&shadows).unwrap().as_bytes(),

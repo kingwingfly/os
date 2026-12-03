@@ -290,6 +290,13 @@ struct OpenEntry {
 
 struct LocalState {
     opens: HashMap<u64, OpenEntry>,
+    /// Maps process/fd-table local POSIX lock owner IDs (`FdTable::posix_owner`) to globally
+    /// unique cross-tab owner IDs allocated from `StoreHeader::next_open_id`.
+    posix_owners: HashMap<u64, u64>,
+    /// Per-`(ino, global_posix_owner)` Web Lock guards (`os-fs-posix:<uuid>:<ino>:<owner>`)
+    /// kept alive while a process holds POSIX locks or pending waits on `ino`, so crashed tabs
+    /// are pruned cleanly by surviving tabs.
+    posix_open_guards: HashMap<(u64, u64), Box<dyn LockGuard>>,
 }
 
 /// Portable browser filesystem driver implementing [`Filesystem`] for OPFS and directory handles.
@@ -418,6 +425,8 @@ impl<T: HostTree, M: MetaStore, L: ProfileLocks> HostFs<T, M, L> {
             clock,
             local: RefCell::new(LocalState {
                 opens: HashMap::new(),
+                posix_owners: HashMap::new(),
+                posix_open_guards: HashMap::new(),
             }),
         };
 

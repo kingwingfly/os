@@ -21,7 +21,10 @@ use crate::header::{
     KeyslotKdf, KeyslotPriority, Luks2Config, Luks2Metadata, ParsedHeaderCopy,
     STANDARD_DATA_OFFSET, STANDARD_KEYSLOTS_SIZE, Segment, SegmentSize, aligned_keyslot_area_size,
     default_luks1_af, generate_uuid_v4, is_valid_uuid, load_headers, round_up_sector,
-    validate_header_and_metadata, validate_header_support, validate_keyslot_support,
+    validate_header_and_metadata,
+};
+pub use crate::header::{
+    validate_header_support, validate_keyslot_support, validate_metadata_support,
 };
 use crate::kdf::{
     DEFAULT_DIGEST_ITERATIONS, DEFAULT_SALT_LEN, KdfLimits, KdfParams, KdfUnlockBudget,
@@ -191,6 +194,14 @@ pub struct Luks2Info {
     pub recovered_from_secondary: bool,
     pub raw_json: String,
     pub metadata: Luks2Metadata,
+}
+
+impl Luks2Info {
+    /// Validate that this container's reconciled metadata uses only features, ciphers, sector
+    /// sizes, and keyslots supported for activation by `os-luks2`.
+    pub fn validate_support(&self) -> Result<(), Luks2Error> {
+        validate_metadata_support(&self.metadata)
+    }
 }
 
 /// Result of successfully unlocking or formatting a LUKS2 container.
@@ -1616,5 +1627,41 @@ mod tests {
         let u1 =
             open_from_reader(&mut Cursor::new(&raw), b"slot1-secret", &pbkdf2_capped).unwrap();
         assert_eq!(u1.keyslot_id, "1");
+    }
+
+    #[test]
+    fn root_reexported_support_validators_accept_valid_and_reject_unsupported_metadata() {
+        let mut raw = vec![0u8; 2 * 1024 * 1024];
+        let mut opts = FormatOptions::default();
+        opts.device_size = Some(raw.len() as u64);
+        opts.kdf = KdfParams::Pbkdf2 {
+            hash: "sha256".into(),
+            iterations: 1000,
+        };
+        opts.digest_iterations = 100;
+        format_to_writer(&mut Cursor::new(&mut raw), b"valid-pass", &opts).unwrap();
+
+        let info = inspect_from_reader(&mut Cursor::new(&raw)).unwrap();
+        info.validate_support().unwrap();
+        validate_metadata_support(&info.metadata).unwrap();
+        validate_keyslot_support("0", &info.metadata.keyslots["0"]).unwrap();
+
+        // Unsupported mandatory requirement -> Unsupported.
+        let mut bad_req = info.clone();
+        bad_req.metadata.config.requirements = Some(header::Luks2Requirements {
+            mandatory: Some(vec!["online-reencrypt-v2".into()]),
+        });
+        assert!(matches!(
+            bad_req.validate_support(),
+            Err(Luks2Error::Unsupported(_))
+        ));
+
+        // Unsupported keyslot area encryption -> validate_keyslot_support returns Unsupported.
+        let mut bad_ks = info.metadata.keyslots["0"].clone();
+        bad_ks.area.encryption = Some("serpent-xts-plain64".into());
+        assert!(matches!(
+            validate_keyslot_support("0", &bad_ks),
+            Err(Luks2Error::Unsupported(_))
+        ));
     }
 }

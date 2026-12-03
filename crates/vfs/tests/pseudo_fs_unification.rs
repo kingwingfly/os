@@ -619,6 +619,132 @@ fn cgroup2_supports_mkdir_rmdir_controls_pid_attach_and_delegation() {
 }
 
 #[test]
+fn cgroup2_separates_controllers_from_subtree_control_and_tracks_per_device_io_max() {
+    let (vfs, _) = boot_unified_vfs();
+
+    run(vfs.mkdirat(1, StartAnchor::Root, "/sys/fs/cgroup/user/parent", 0o755)).unwrap();
+    // Available controllers inherited from `/user`'s `subtree_control`; own `subtree_control` starts empty!
+    assert_eq!(
+        read_text(&vfs, 1, "/sys/fs/cgroup/user/parent/cgroup.controllers").unwrap(),
+        "cpu io memory pids devices\n"
+    );
+    assert_eq!(
+        read_text(&vfs, 1, "/sys/fs/cgroup/user/parent/cgroup.subtree_control").unwrap(),
+        ""
+    );
+
+    // Non-delta write rejected with EINVAL.
+    assert_eq!(
+        write_text(
+            &vfs,
+            1,
+            "/sys/fs/cgroup/user/parent/cgroup.subtree_control",
+            "pids\n"
+        ),
+        Err(Errno::EINVAL)
+    );
+
+    // `+` deltas accumulate cleanly without changing `cgroup.controllers`.
+    write_text(
+        &vfs,
+        1,
+        "/sys/fs/cgroup/user/parent/cgroup.subtree_control",
+        "+pids\n",
+    )
+    .unwrap();
+    write_text(
+        &vfs,
+        1,
+        "/sys/fs/cgroup/user/parent/cgroup.subtree_control",
+        "+memory +io\n",
+    )
+    .unwrap();
+    assert_eq!(
+        read_text(&vfs, 1, "/sys/fs/cgroup/user/parent/cgroup.subtree_control").unwrap(),
+        "io memory pids\n"
+    );
+    assert_eq!(
+        read_text(&vfs, 1, "/sys/fs/cgroup/user/parent/cgroup.controllers").unwrap(),
+        "cpu io memory pids devices\n"
+    );
+
+    // Child's `cgroup.controllers` reflects parent's `subtree_control`; enabling unavailable `+cpu` fails ENOENT.
+    run(vfs.mkdirat(
+        1,
+        StartAnchor::Root,
+        "/sys/fs/cgroup/user/parent/child",
+        0o755,
+    ))
+    .unwrap();
+    assert_eq!(
+        read_text(&vfs, 1, "/sys/fs/cgroup/user/parent/child/cgroup.controllers").unwrap(),
+        "io memory pids\n"
+    );
+    assert_eq!(
+        write_text(
+            &vfs,
+            1,
+            "/sys/fs/cgroup/user/parent/child/cgroup.subtree_control",
+            "+cpu\n"
+        ),
+        Err(Errno::ENOENT)
+    );
+    write_text(
+        &vfs,
+        1,
+        "/sys/fs/cgroup/user/parent/child/cgroup.subtree_control",
+        "+pids\n",
+    )
+    .unwrap();
+    // Parent cannot disable `-pids` while child enables it (`EBUSY`), but CAN disable `-io`.
+    assert_eq!(
+        write_text(
+            &vfs,
+            1,
+            "/sys/fs/cgroup/user/parent/cgroup.subtree_control",
+            "-pids\n"
+        ),
+        Err(Errno::EBUSY)
+    );
+    write_text(
+        &vfs,
+        1,
+        "/sys/fs/cgroup/user/parent/cgroup.subtree_control",
+        "-io\n",
+    )
+    .unwrap();
+    assert_eq!(
+        read_text(&vfs, 1, "/sys/fs/cgroup/user/parent/child/cgroup.controllers").unwrap(),
+        "memory pids\n"
+    );
+
+    // Per-`MAJ:MIN` `io.max` partial updates preserve sibling directions and other devices.
+    write_text(&vfs, 1, "/sys/fs/cgroup/user/parent/io.max", "8:0 rbps=4096\n").unwrap();
+    write_text(&vfs, 1, "/sys/fs/cgroup/user/parent/io.max", "8:0 wbps=8192\n").unwrap();
+    write_text(
+        &vfs,
+        1,
+        "/sys/fs/cgroup/user/parent/io.max",
+        "259:0 rbps=1024\n",
+    )
+    .unwrap();
+    assert_eq!(
+        read_text(&vfs, 1, "/sys/fs/cgroup/user/parent/io.max").unwrap(),
+        "8:0 rbps=4096 wbps=8192\n259:0 rbps=1024 wbps=max\n"
+    );
+    write_text(&vfs, 1, "/sys/fs/cgroup/user/parent/io.max", "8:0 rbps=max\n").unwrap();
+    assert_eq!(
+        read_text(&vfs, 1, "/sys/fs/cgroup/user/parent/io.max").unwrap(),
+        "8:0 rbps=max wbps=8192\n259:0 rbps=1024 wbps=max\n"
+    );
+    write_text(&vfs, 1, "/sys/fs/cgroup/user/parent/io.max", "8:0 wbps=max\n").unwrap();
+    assert_eq!(
+        read_text(&vfs, 1, "/sys/fs/cgroup/user/parent/io.max").unwrap(),
+        "259:0 rbps=1024 wbps=max\n"
+    );
+}
+
+#[test]
 fn kern_mount_pipefs_sockfs_nsfs_and_all_anon_inodefs_objects() {
     let (vfs, _) = boot_unified_vfs();
 

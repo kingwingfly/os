@@ -1145,8 +1145,9 @@ impl<B: BlobStore> ImageFs<B> {
             (LockFamily::Posix, LockKind::Exclusive) if access.writes() => {}
             (LockFamily::Posix, _) => return Err(Errno::EBADF),
         }
+        let owner = crate::locks::resolve_lock_owner(open, family);
         let wanted = Lock {
-            owner: open.id,
+            owner,
             family,
             kind,
             range,
@@ -1157,10 +1158,10 @@ impl<B: BlobStore> ImageFs<B> {
                 .get(&ino)
                 .into_iter()
                 .flatten()
-                .any(|l| l.owner == open.id && l.family == LockFamily::Flock && l.kind != kind);
+                .any(|l| l.owner == owner && l.family == LockFamily::Flock && l.kind != kind);
             if had_other {
                 if let Some(list) = state.locks.get_mut(&ino) {
-                    carve(list, open.id, LockFamily::Flock, LockRange::WHOLE);
+                    carve(list, owner, LockFamily::Flock, LockRange::WHOLE);
                 }
                 Self::wake_waiters(&mut state, ino);
             }
@@ -1176,7 +1177,7 @@ impl<B: BlobStore> ImageFs<B> {
                 state.waiters.remove(wid);
             }
             let list = state.locks.entry(ino).or_default();
-            carve(list, open.id, family, range);
+            carve(list, owner, family, range);
             list.push(wanted);
             return Ok(true);
         }
@@ -1789,8 +1790,9 @@ impl<B: BlobStore> Filesystem for ImageFs<B> {
                 return Err(Errno::EBADF);
             }
             let ino = rec.ino;
+            let owner = crate::locks::resolve_lock_owner(open, family);
             if let Some(list) = state.locks.get_mut(&ino) {
-                carve(list, open.id, family, range);
+                carve(list, owner, family, range);
                 if list.is_empty() {
                     state.locks.remove(&ino);
                 }
@@ -1813,7 +1815,7 @@ impl<B: BlobStore> Filesystem for ImageFs<B> {
                 return Err(Errno::EBADF);
             }
             let wanted = Lock {
-                owner: open.id,
+                owner: crate::locks::resolve_lock_owner(open, LockFamily::Posix),
                 family: LockFamily::Posix,
                 kind,
                 range,

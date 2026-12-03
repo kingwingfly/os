@@ -3726,7 +3726,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         waker: Option<&Waker>,
     ) -> Result<Option<u64>> {
         let ino = self.lockable(ctx, open, family, Some(kind), range)?;
-        let owner = open.id;
+        let owner = vfs::locks::resolve_lock_owner(open, family);
         let sv_key = (ctx.subvol.to_string(), ino);
 
         // flock conversion drops the old lock before waiting, matching Linux.
@@ -5849,11 +5849,12 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             let ino = self.lockable(ctx, open, family, None, range)?;
+            let owner = vfs::locks::resolve_lock_owner(open, family);
             let sv_key = (ctx.subvol.to_string(), ino);
             {
                 let mut st = self.state.borrow_mut();
                 if let Some(locks) = st.locks.get_mut(&sv_key) {
-                    carve(locks, open.id, family, range);
+                    carve(locks, owner, family, range);
                 }
             }
             self.wake_lock_waiters(ctx.subvol, ino);
@@ -5870,12 +5871,13 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     ) -> BoxFuture<'a, Option<Conflict>> {
         Box::pin(async move {
             let ino = self.lockable(ctx, open, LockFamily::Posix, None, range)?;
+            let owner = vfs::locks::resolve_lock_owner(open, LockFamily::Posix);
             let st = self.state.borrow();
             Ok(Self::conflict(
                 &st,
                 ctx.subvol,
                 ino,
-                open.id,
+                owner,
                 LockFamily::Posix,
                 kind,
                 range,
@@ -7331,5 +7333,96 @@ mod tests {
         // Clean close MUST auto-prune the untouched ephemeral fork!
         block_on(fork.close_clean()).unwrap();
         assert_eq!(block_on(hs.read_head(&fork_vol)), Err(Errno::ENOENT));
+    }
+
+    #[test]
+    fn posix_locks_are_process_keyed_and_released_on_any_fd_close_while_flock_stays_ofd() {
+        let hs = Rc::new(MemoryHeadStore::new());
+        let ps = Rc::new(MemoryPackStore::new());
+        let vol = VolumeId("vol-posix-lock-owner".into());
+        let now = Timespec { sec: 1000, nsec: 0 };
+        let clock: CowFsClock = Rc::new(move || now);
+        block_on(CowFs::format_volume(&*hs, &*ps, vol.clone(), 0, 0, 0o755, now)).unwrap();
+        let fs = Rc::new(
+            block_on(CowFs::open(
+                hs,
+                ps,
+                vol,
+                CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                CowFsConfig::local_native(clock),
+            ))
+            .unwrap(),
+        );
+        let fs_dyn: Rc<dyn Filesystem> = fs.clone();
+        let root_cred = Cred::root();
+        let releases = vfs::ReleaseQueue::new();
+        let mut rw = OpenOptions::new();
+        rw.read(true).write(true).create(true);
+        let (entry, o1) = block_on(fs.create(&root_cred, &fs.root(), "lock.dat", 0o666, &rw)).unwrap();
+        let o2 = block_on(fs.open(&root_cred, &entry.handle, &rw)).unwrap();
+        let o3 = block_on(fs.open(&root_cred, &entry.handle, &rw)).unwrap();
+
+        let mut proc1 = vfs::FdTable::new();
+        let mut proc2 = vfs::FdTable::new();
+        let fd1 = proc1
+            .insert(
+                vfs::FileRef::new(fs_dyn.clone(), o1, entry.handle.clone(), root_cred.clone(), &rw, &releases),
+                false,
+            )
+            .unwrap();
+        let fd2 = proc1
+            .insert(
+                vfs::FileRef::new(fs_dyn.clone(), o2, entry.handle.clone(), root_cred.clone(), &rw, &releases),
+                false,
+            )
+            .unwrap();
+        let p2_fd = proc2
+            .insert(
+                vfs::FileRef::new(fs_dyn.clone(), o3, entry.handle.clone(), root_cred.clone(), &rw, &releases),
+                false,
+            )
+            .unwrap();
+
+        let r0 = LockRange::new(0, Some(64)).unwrap();
+        let r1 = LockRange::new(32, Some(96)).unwrap();
+
+        // Independent opens in proc1 share POSIX lock ownership (no self-conflict) while Flock conflicts!
+        block_on(proc1.get(fd1).unwrap().try_lock(LockFamily::Posix, LockKind::Exclusive, r0)).unwrap();
+        block_on(proc1.get(fd2).unwrap().try_lock(LockFamily::Posix, LockKind::Exclusive, r1)).unwrap();
+        assert_eq!(
+            block_on(proc1.get(fd2).unwrap().test_lock(LockKind::Exclusive, r0)).unwrap(),
+            None
+        );
+        block_on(proc1.get(fd1).unwrap().try_lock(LockFamily::Flock, LockKind::Exclusive, LockRange::WHOLE))
+            .unwrap();
+        assert_eq!(
+            block_on(proc1.get(fd2).unwrap().try_lock(LockFamily::Flock, LockKind::Exclusive, LockRange::WHOLE)),
+            Err(Errno::EAGAIN)
+        );
+
+        // proc2 sees the merged POSIX lock [0, 96) owned by proc1.
+        let conflict = block_on(proc2.get(p2_fd).unwrap().test_lock(LockKind::Shared, r0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(conflict.owner, proc1.posix_owner());
+        assert_eq!(conflict.range, LockRange::new(0, Some(96)).unwrap());
+        assert_eq!(
+            block_on(proc2.get(p2_fd).unwrap().try_lock(LockFamily::Posix, LockKind::Exclusive, r0)),
+            Err(Errno::EAGAIN)
+        );
+
+        // Closing `fd2` in proc1 releases ALL of proc1's POSIX locks on the inode, keeping `fd1`'s Flock!
+        block_on(proc1.close(fd2)).unwrap();
+        block_on(proc2.get(p2_fd).unwrap().try_lock(LockFamily::Posix, LockKind::Exclusive, r0)).unwrap();
+        assert_eq!(
+            block_on(proc2.get(p2_fd).unwrap().try_lock(LockFamily::Flock, LockKind::Shared, LockRange::WHOLE)),
+            Err(Errno::EAGAIN)
+        );
+
+        block_on(proc1.close_all());
+        block_on(proc2.get(p2_fd).unwrap().try_lock(LockFamily::Flock, LockKind::Exclusive, LockRange::WHOLE))
+            .unwrap();
+        block_on(proc2.close_all());
+        block_on(fs.close_clean()).unwrap();
     }
 }

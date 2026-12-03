@@ -755,7 +755,20 @@ impl DmCryptRegistry {
             return Err(Errno::EINVAL);
         }
 
-        let target = {
+        struct ClosingGuard {
+            dev: Arc<DmCryptDevice>,
+            armed: bool,
+        }
+
+        impl Drop for ClosingGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.dev.closing.store(false, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let mut closing_guard = {
             let state = self.state.lock().map_err(|_| Errno::EIO)?;
             let dev = state.devices.get(name).ok_or(Errno::ENOENT)?;
             if dev.closing.load(Ordering::SeqCst)
@@ -765,31 +778,30 @@ impl DmCryptRegistry {
                 return Err(Errno::EBUSY);
             }
             dev.closing.store(true, Ordering::SeqCst);
-            Arc::clone(dev)
+            ClosingGuard {
+                dev: Arc::clone(dev),
+                armed: true,
+            }
         };
 
-        if !target.read_only
-            && let Err(e) = target.sync_all().await
-        {
-            target.closing.store(false, Ordering::SeqCst);
-            return Err(e);
+        if !closing_guard.dev.read_only {
+            closing_guard.dev.sync_all().await?;
         }
 
         if let Some(mgr) = self.upgrade_nodes() {
             match mgr.remove_dm_node(name) {
                 Ok(()) | Err(Errno::ENOENT) => {}
-                Err(e) => {
-                    target.closing.store(false, Ordering::SeqCst);
-                    return Err(e);
-                }
+                Err(e) => return Err(e),
             }
         }
 
         let removed = {
             let mut state = self.state.lock().map_err(|_| Errno::EIO)?;
-            state.devices.remove(name)
+            let removed = state.devices.remove(name);
+            closing_guard.armed = false;
+            removed
         };
-        drop(target);
+        drop(closing_guard);
         if let Some(removed) = removed {
             match Arc::try_unwrap(removed) {
                 Ok(mut dev) => {
@@ -2485,5 +2497,342 @@ mod tests {
             dm_reg.remove_mapping(&root_cred, "vd_crypt").await.unwrap();
             vblk_reg.detach("vd0").unwrap();
         });
+    }
+
+    #[test]
+    fn remove_mapping_cancellation_mid_sync_clears_closing_flag() {
+        use crate::{
+            BoxFuture, Conflict, DirEntry, Entry, Filesystem, FsId, Handle, LockFamily, LockKind,
+            LockRange, Metadata, OpenOptions, OpenRef, RenameFlags, SetAttr, StatFs, Walked,
+            WriteAt, Written, XattrFlags,
+        };
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        struct GatedSyncFs {
+            inner: Rc<MemFs>,
+            hold_sync: Rc<Cell<bool>>,
+            sync_started: Rc<Cell<usize>>,
+        }
+
+        impl Filesystem for GatedSyncFs {
+            fn id(&self) -> &FsId {
+                self.inner.id()
+            }
+            fn capabilities(&self) -> abi::contract::FsCapabilities {
+                self.inner.capabilities()
+            }
+            fn root(&self) -> Handle {
+                self.inner.root()
+            }
+            fn lookup<'a>(
+                &'a self,
+                cred: &'a Cred,
+                dir: &'a Handle,
+                name: &'a str,
+            ) -> BoxFuture<'a, Entry> {
+                self.inner.lookup(cred, dir, name)
+            }
+            fn walk<'a>(
+                &'a self,
+                cred: &'a Cred,
+                dir: &'a Handle,
+                names: &'a [String],
+            ) -> BoxFuture<'a, Walked> {
+                self.inner.walk(cred, dir, names)
+            }
+            fn parent<'a>(
+                &'a self,
+                cred: &'a Cred,
+                dir: &'a Handle,
+            ) -> BoxFuture<'a, Option<(Entry, String)>> {
+                self.inner.parent(cred, dir)
+            }
+            fn metadata<'a>(&'a self, cred: &'a Cred, handle: &'a Handle) -> BoxFuture<'a, Metadata> {
+                self.inner.metadata(cred, handle)
+            }
+            fn setattr<'a>(
+                &'a self,
+                cred: &'a Cred,
+                handle: &'a Handle,
+                attr: &'a SetAttr,
+            ) -> BoxFuture<'a, Metadata> {
+                self.inner.setattr(cred, handle, attr)
+            }
+            fn read_dir<'a>(
+                &'a self,
+                cred: &'a Cred,
+                dir: &'a Handle,
+            ) -> BoxFuture<'a, Vec<DirEntry>> {
+                self.inner.read_dir(cred, dir)
+            }
+            fn read_link<'a>(&'a self, cred: &'a Cred, link: &'a Handle) -> BoxFuture<'a, String> {
+                self.inner.read_link(cred, link)
+            }
+            fn create<'a>(
+                &'a self,
+                cred: &'a Cred,
+                dir: &'a Handle,
+                name: &'a str,
+                mode: u16,
+                options: &'a OpenOptions,
+            ) -> BoxFuture<'a, (Entry, OpenRef)> {
+                self.inner.create(cred, dir, name, mode, options)
+            }
+            fn mkdir<'a>(
+                &'a self,
+                cred: &'a Cred,
+                dir: &'a Handle,
+                name: &'a str,
+                mode: u16,
+            ) -> BoxFuture<'a, Entry> {
+                self.inner.mkdir(cred, dir, name, mode)
+            }
+            fn mknod<'a>(
+                &'a self,
+                cred: &'a Cred,
+                dir: &'a Handle,
+                name: &'a str,
+                mode: u16,
+                rdev: &'a str,
+            ) -> BoxFuture<'a, Entry> {
+                self.inner.mknod(cred, dir, name, mode, rdev)
+            }
+            fn symlink<'a>(
+                &'a self,
+                cred: &'a Cred,
+                dir: &'a Handle,
+                name: &'a str,
+                target: &'a str,
+            ) -> BoxFuture<'a, Entry> {
+                self.inner.symlink(cred, dir, name, target)
+            }
+            fn link<'a>(
+                &'a self,
+                cred: &'a Cred,
+                target: &'a Handle,
+                dir: &'a Handle,
+                name: &'a str,
+            ) -> BoxFuture<'a, Entry> {
+                self.inner.link(cred, target, dir, name)
+            }
+            fn unlink<'a>(&'a self, cred: &'a Cred, dir: &'a Handle, name: &'a str) -> BoxFuture<'a, ()> {
+                self.inner.unlink(cred, dir, name)
+            }
+            fn rmdir<'a>(&'a self, cred: &'a Cred, dir: &'a Handle, name: &'a str) -> BoxFuture<'a, ()> {
+                self.inner.rmdir(cred, dir, name)
+            }
+            fn rename<'a>(
+                &'a self,
+                cred: &'a Cred,
+                from_dir: &'a Handle,
+                from: &'a str,
+                to_dir: &'a Handle,
+                to: &'a str,
+                flags: RenameFlags,
+            ) -> BoxFuture<'a, ()> {
+                self.inner.rename(cred, from_dir, from, to_dir, to, flags)
+            }
+            fn getxattr<'a>(
+                &'a self,
+                cred: &'a Cred,
+                handle: &'a Handle,
+                name: &'a str,
+            ) -> BoxFuture<'a, Vec<u8>> {
+                self.inner.getxattr(cred, handle, name)
+            }
+            fn setxattr<'a>(
+                &'a self,
+                cred: &'a Cred,
+                handle: &'a Handle,
+                name: &'a str,
+                value: &'a [u8],
+                flags: XattrFlags,
+            ) -> BoxFuture<'a, ()> {
+                self.inner.setxattr(cred, handle, name, value, flags)
+            }
+            fn listxattr<'a>(
+                &'a self,
+                cred: &'a Cred,
+                handle: &'a Handle,
+            ) -> BoxFuture<'a, Vec<String>> {
+                self.inner.listxattr(cred, handle)
+            }
+            fn removexattr<'a>(
+                &'a self,
+                cred: &'a Cred,
+                handle: &'a Handle,
+                name: &'a str,
+            ) -> BoxFuture<'a, ()> {
+                self.inner.removexattr(cred, handle, name)
+            }
+            fn statfs<'a>(&'a self, cred: &'a Cred) -> BoxFuture<'a, StatFs> {
+                self.inner.statfs(cred)
+            }
+            fn open<'a>(
+                &'a self,
+                cred: &'a Cred,
+                handle: &'a Handle,
+                options: &'a OpenOptions,
+            ) -> BoxFuture<'a, OpenRef> {
+                self.inner.open(cred, handle, options)
+            }
+            fn open_metadata<'a>(&'a self, open: &'a OpenRef) -> BoxFuture<'a, Metadata> {
+                self.inner.open_metadata(open)
+            }
+            fn read_at<'a>(
+                &'a self,
+                open: &'a OpenRef,
+                buf: &'a mut [u8],
+                offset: u64,
+            ) -> BoxFuture<'a, usize> {
+                self.inner.read_at(open, buf, offset)
+            }
+            fn write_at<'a>(
+                &'a self,
+                open: &'a OpenRef,
+                buf: &'a [u8],
+                at: WriteAt,
+            ) -> BoxFuture<'a, Written> {
+                self.inner.write_at(open, buf, at)
+            }
+            fn set_len<'a>(&'a self, open: &'a OpenRef, size: u64) -> BoxFuture<'a, ()> {
+                self.inner.set_len(open, size)
+            }
+            fn sync_all<'a>(&'a self, open: &'a OpenRef) -> BoxFuture<'a, ()> {
+                let hold = Rc::clone(&self.hold_sync);
+                let started = Rc::clone(&self.sync_started);
+                if hold.get() {
+                    Box::pin(async move {
+                        started.set(started.get() + 1);
+                        std::future::poll_fn(move |_| {
+                            if hold.get() {
+                                Poll::Pending
+                            } else {
+                                Poll::Ready(Ok(()))
+                            }
+                        })
+                        .await
+                    })
+                } else {
+                    self.inner.sync_all(open)
+                }
+            }
+            fn lock<'a>(
+                &'a self,
+                open: &'a OpenRef,
+                family: LockFamily,
+                kind: LockKind,
+                range: LockRange,
+            ) -> BoxFuture<'a, ()> {
+                self.inner.lock(open, family, kind, range)
+            }
+            fn try_lock<'a>(
+                &'a self,
+                open: &'a OpenRef,
+                family: LockFamily,
+                kind: LockKind,
+                range: LockRange,
+            ) -> BoxFuture<'a, ()> {
+                self.inner.try_lock(open, family, kind, range)
+            }
+            fn unlock<'a>(
+                &'a self,
+                open: &'a OpenRef,
+                family: LockFamily,
+                range: LockRange,
+            ) -> BoxFuture<'a, ()> {
+                self.inner.unlock(open, family, range)
+            }
+            fn test_lock<'a>(
+                &'a self,
+                open: &'a OpenRef,
+                kind: LockKind,
+                range: LockRange,
+            ) -> BoxFuture<'a, Option<Conflict>> {
+                self.inner.test_lock(open, kind, range)
+            }
+            fn release<'a>(&'a self, open: &'a OpenRef) -> BoxFuture<'a, ()> {
+                self.inner.release(open)
+            }
+        }
+
+        let hold_sync = Rc::new(Cell::new(false));
+        let sync_started = Rc::new(Cell::new(0usize));
+        let inner = Rc::new(MemFs::new(
+            FsId("gated-root".into()),
+            1,
+            0,
+            0,
+            0o755,
+            Box::new(|| (1_700_000_000, 0)),
+        ));
+        let gated: Rc<dyn Filesystem> = Rc::new(GatedSyncFs {
+            inner,
+            hold_sync: Rc::clone(&hold_sync),
+            sync_started: Rc::clone(&sync_started),
+        });
+        let root_cred = Cred::root();
+        let releases = crate::ReleaseQueue::new();
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        let (entry, open) = run(gated.create(&root_cred, &gated.root(), "disk.img", 0o600, &opts))
+            .unwrap();
+        run(gated.set_len(&open, 2 * 1024 * 1024)).unwrap();
+        let backing = FileRef::new(
+            gated,
+            open,
+            entry.handle,
+            root_cred.clone(),
+            &opts,
+            &releases,
+        );
+
+        let dm_reg = Arc::new(DmCryptRegistry::new());
+        let key = Zeroizing::new(vec![0x33u8; 64]);
+        run(dm_reg.create_mapping_inner(
+            &root_cred,
+            backing,
+            CreateParams {
+                name: "cancel_me".into(),
+                backing_path: "/disk.img".into(),
+                cipher: "aes-xts-plain64".into(),
+                key_bits: 512,
+                kdf: "pbkdf2".into(),
+                sector_size: 512,
+                data_offset: 1024 * 1024,
+                data_size: 1024 * 1024,
+                iv_tweak: 0,
+                read_only: false,
+                uuid: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into(),
+                label: String::new(),
+            },
+            key,
+        ))
+        .unwrap();
+
+        // Park `remove_mapping` mid-`sync_all()` and verify `closing` is true while in flight.
+        hold_sync.set(true);
+        let mut cx = Context::from_waker(Waker::noop());
+        {
+            let mut remove_fut = std::pin::pin!(dm_reg.remove_mapping(&root_cred, "cancel_me"));
+            assert!(matches!(remove_fut.as_mut().poll(&mut cx), Poll::Pending));
+            assert_eq!(sync_started.get(), 1);
+            assert!(dm_reg.acquire_mount("cancel_me", false).is_err());
+            assert_eq!(
+                run(dm_reg.remove_mapping(&root_cred, "cancel_me")).unwrap_err(),
+                Errno::EBUSY
+            );
+            // Dropping `remove_fut` cancels the removal mid-`sync_all()`.
+        }
+
+        // RAII `ClosingGuard` MUST have cleared `closing = false` so the device is NOT wedged!
+        let (_dev, mnt_guard) = dm_reg.acquire_mount("cancel_me", true).unwrap();
+        drop(mnt_guard);
+
+        // Once `sync_all()` is allowed to finish, a subsequent `remove_mapping` succeeds cleanly.
+        hold_sync.set(false);
+        run(dm_reg.remove_mapping(&root_cred, "cancel_me")).unwrap();
+        assert_eq!(dm_reg.status("cancel_me").unwrap_err(), Errno::ENOENT);
     }
 }

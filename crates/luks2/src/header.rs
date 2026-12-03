@@ -947,7 +947,7 @@ pub fn validate_keyslot_support(slot_id: &str, ks: &Keyslot) -> Result<(), Luks2
     Ok(())
 }
 
-/// Validate activation feature support on the reconciled authoritative LUKS2 header.
+/// Validate activation feature support on the reconciled authoritative LUKS2 metadata.
 ///
 /// Fails closed with [`Luks2Error::Unsupported`] on:
 /// - non-empty `config.requirements.mandatory`
@@ -956,10 +956,7 @@ pub fn validate_keyslot_support(slot_id: &str, ks: &Keyslot) -> Result<(), Luks2
 ///   `segment.flags`
 /// - unsupported segment cipher or sector size
 /// - containers where no `"luks2"` keyslot uses supported encryption/AF/area parameters
-pub fn validate_header_support(
-    _binary: &BinaryHeader,
-    metadata: &Luks2Metadata,
-) -> Result<(), Luks2Error> {
+pub fn validate_metadata_support(metadata: &Luks2Metadata) -> Result<(), Luks2Error> {
     if let Some(reqs) = &metadata.config.requirements
         && let Some(mandatory) = &reqs.mandatory
         && !mandatory.is_empty()
@@ -1046,6 +1043,14 @@ pub fn validate_header_support(
     }
 
     Ok(())
+}
+
+/// Validate activation feature support on the reconciled authoritative LUKS2 header.
+pub fn validate_header_support(
+    _binary: &BinaryHeader,
+    metadata: &Luks2Metadata,
+) -> Result<(), Luks2Error> {
+    validate_metadata_support(metadata)
 }
 
 /// Validate a parsed binary header and JSON metadata together for both structural invariants and

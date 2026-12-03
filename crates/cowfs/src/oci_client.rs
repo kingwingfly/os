@@ -328,7 +328,10 @@ impl<T: OciTransport> OciClient<T> {
     }
 
     fn resolve_url(&self, path_or_url: &str) -> String {
-        if path_or_url.starts_with("http://") || path_or_url.starts_with("https://") {
+        let is_http = (path_or_url.len() >= 7
+            && path_or_url[..7].eq_ignore_ascii_case("http://"))
+            || (path_or_url.len() >= 8 && path_or_url[..8].eq_ignore_ascii_case("https://"));
+        if is_http {
             path_or_url.to_string()
         } else if path_or_url.starts_with('/') {
             format!("{}{}", self.base_url, path_or_url)
@@ -338,29 +341,66 @@ impl<T: OciTransport> OciClient<T> {
     }
 
     fn realm_same_origin(&self, realm_url: &str) -> bool {
-        fn origin_of(u: &str) -> Option<&str> {
-            let scheme_end = u.find("://")?;
-            let after_scheme = &u[scheme_end + 3..];
-            let authority_end = after_scheme.find('/').unwrap_or(after_scheme.len());
-            Some(&u[..scheme_end + 3 + authority_end])
+        if realm_url.is_empty()
+            || realm_url
+                .bytes()
+                .any(|b| b < 0x20 || b == 0x7f || b == b' ' || b == b'\\' || b == b'#')
+        {
+            return false;
         }
         if realm_url.starts_with('/') && !realm_url.starts_with("//") {
             return true;
         }
+        let Some((ts, th, tp, trest)) = parse_http_url(realm_url) else {
+            return false;
+        };
         if self.base_url.is_empty() {
             // Transport owns the origin (e.g. BrowserOciTransport -> self.ociRegistryFetch checks
             // `resolved.origin === self.location.origin`); still require http(s) + `/v2` path.
-            let Some(origin) = origin_of(realm_url) else {
-                return false;
+            return trest == "/v2" || trest.starts_with("/v2/");
+        }
+        match parse_http_url(&self.base_url) {
+            Some((bs, bh, bp, _)) => bs == ts && bh == th && bp == tp,
+            None => false,
+        }
+    }
+
+    /// Validate a registry-returned blob upload `Location` header before forwarding
+    /// `Authorization: Bearer` tokens and upload payload bytes via [`Self::send_authed`].
+    ///
+    /// Rejects control characters, whitespace, backslashes, fragments, protocol-relative URLs,
+    /// non-`http(s)` schemes, userinfo (`@`), cross-origin URLs, and absolute URLs when
+    /// `self.base_url` is empty (relative browser transport).
+    fn validate_upload_location(&self, raw_loc: &str) -> Result<String> {
+        if raw_loc.is_empty()
+            || raw_loc
+                .bytes()
+                .any(|b| b < 0x20 || b == 0x7f || b == b' ' || b == b'\\' || b == b'#')
+            || raw_loc.starts_with("//")
+        {
+            return Err(Errno::EACCES);
+        }
+        if raw_loc.starts_with('/') {
+            if !self.realm_same_origin(raw_loc) {
+                return Err(Errno::EACCES);
+            }
+            return Ok(raw_loc.to_string());
+        }
+        if raw_loc.contains("://") {
+            if self.base_url.is_empty() {
+                // Without an explicit client origin (e.g. browser relative transport),
+                // absolute Location targets cannot be verified same-origin.
+                return Err(Errno::EACCES);
+            }
+            let Some((_, _, _, rest)) = parse_http_url(raw_loc) else {
+                return Err(Errno::EACCES);
             };
-            let rest = &realm_url[origin.len()..];
-            return (origin.starts_with("http://") || origin.starts_with("https://"))
-                && (rest == "/v2" || rest.starts_with("/v2/"));
+            if !rest.starts_with('/') || !self.realm_same_origin(raw_loc) {
+                return Err(Errno::EACCES);
+            }
+            return Ok(raw_loc.to_string());
         }
-        match (origin_of(&self.base_url), origin_of(realm_url)) {
-            (Some(base_o), Some(realm_o)) => base_o.eq_ignore_ascii_case(realm_o),
-            _ => false,
-        }
+        Err(Errno::EACCES)
     }
 
     async fn fetch_bearer_token(
@@ -368,6 +408,9 @@ impl<T: OciTransport> OciClient<T> {
         challenge: &BearerChallenge,
         explicit_scopes: &[String],
     ) -> Result<String> {
+        if challenge.realm.starts_with("//") {
+            return Err(Errno::EACCES);
+        }
         let mut url = self.resolve_url(&challenge.realm);
         if !self.realm_same_origin(&url) {
             return Err(Errno::EACCES);
@@ -576,8 +619,9 @@ impl<T: OciTransport> OciClient<T> {
         }
         // Fallback to chunked upload if a registry returns 202 for monolithic POST.
         if reply.status == 202
-            && let Some(loc) = reply.header("Location")
+            && let Some(raw_loc) = reply.header("Location")
         {
+            let loc = self.validate_upload_location(raw_loc)?;
             let sep = if loc.contains('?') { '&' } else { '?' };
             let fin = self
                 .send_authed(
@@ -623,7 +667,7 @@ impl<T: OciTransport> OciClient<T> {
         if start.status != 202 {
             return Err(map_http_status(start.status));
         }
-        let mut loc = start.header("Location").ok_or(Errno::EIO)?.to_string();
+        let mut loc = self.validate_upload_location(start.header("Location").ok_or(Errno::EIO)?)?;
         let mut offset = 0usize;
         for chunk in bytes.chunks(chunk_size) {
             let end = offset + chunk.len() - 1;
@@ -638,7 +682,7 @@ impl<T: OciTransport> OciClient<T> {
                 return Err(map_http_status(patch.status));
             }
             if let Some(next_loc) = patch.header("Location") {
-                loc = next_loc.to_string();
+                loc = self.validate_upload_location(next_loc)?;
             }
             offset += chunk.len();
         }
@@ -1650,5 +1694,172 @@ mod tests {
         );
         // 4 * 1025 = 4100 > MAX_REFERRER_ITEMS (4096) -> trips on page 4!
         assert_eq!(flood.seen_urls.borrow().len(), 4);
+    }
+
+    #[test]
+    fn blob_uploads_reject_cross_origin_and_malformed_location_headers() {
+        let payload = b"secret-layer-payload";
+        let digest = format!("sha256:{}", digest_to_hex(&sha256(payload)));
+        let bad_locations = [
+            "https://evil.invalid/v2/org/app/blobs/uploads/u1",
+            "http://evil.invalid/v2/org/app/blobs/uploads/u1",
+            "http://origin.invalid:8080/v2/org/app/blobs/uploads/u1",
+            "https://origin.invalid/v2/org/app/blobs/uploads/u1",
+            "//evil.invalid/v2/org/app/blobs/uploads/u1",
+            "http://origin.invalid@evil.invalid/v2/org/app/blobs/uploads/u1",
+            "ftp://origin.invalid/v2/org/app/blobs/uploads/u1",
+            "javascript:alert(1)",
+            "/v2/org/app/blobs/uploads/u1\r\nX-Injected: 1",
+            "/v2/org/app/blobs/uploads/u1 with space",
+            "/v2/org/app/blobs/uploads/u1\\evil",
+            "/v2/org/app/blobs/uploads/u1#frag",
+            "http://origin.invalid?nopath=1",
+        ];
+
+        for bad in bad_locations {
+            // 1. Monolithic 202 fallback must reject bad Location BEFORE issuing PUT.
+            let bad_str = bad.to_string();
+            let mono_transport = ScriptedTransport::new(move |_| OciHttpReply {
+                status: 202,
+                headers: vec![("Location".into(), bad_str.clone())],
+                body: Vec::new(),
+            });
+            let client = OciClient::new("http://origin.invalid", Rc::clone(&mono_transport));
+            client
+                .tokens
+                .borrow_mut()
+                .insert("repository:org/app:pull,push".into(), "push-secret".into());
+            assert_eq!(
+                now_or_never(client.put_blob_monolithic("org/app", &digest, payload))
+                    .unwrap()
+                    .unwrap_err(),
+                Errno::EACCES,
+                "monolithic must reject Location {bad:?}"
+            );
+            assert_eq!(
+                mono_transport.seen_urls.borrow().len(),
+                1,
+                "monolithic must never send PUT/Authorization to rejected Location {bad:?}"
+            );
+
+            // 2. Chunked POST must reject bad initial Location BEFORE issuing PATCH/PUT.
+            let bad_str = bad.to_string();
+            let chunk_start_transport = ScriptedTransport::new(move |_| OciHttpReply {
+                status: 202,
+                headers: vec![("Location".into(), bad_str.clone())],
+                body: Vec::new(),
+            });
+            let client = OciClient::new("http://origin.invalid", Rc::clone(&chunk_start_transport));
+            client
+                .tokens
+                .borrow_mut()
+                .insert("repository:org/app:pull,push".into(), "push-secret".into());
+            assert_eq!(
+                now_or_never(client.put_blob_chunked("org/app", &digest, payload, 8))
+                    .unwrap()
+                    .unwrap_err(),
+                Errno::EACCES,
+                "chunked start must reject Location {bad:?}"
+            );
+            assert_eq!(
+                chunk_start_transport.seen_urls.borrow().len(),
+                1,
+                "chunked start must never send PATCH/Authorization to rejected Location {bad:?}"
+            );
+
+            // 3. Chunked PATCH must reject bad updated Location BEFORE issuing next PATCH/PUT.
+            let bad_str = bad.to_string();
+            let step = std::cell::Cell::new(0u32);
+            let chunk_patch_transport = ScriptedTransport::new(move |_| {
+                let n = step.get();
+                step.set(n + 1);
+                if n == 0 {
+                    OciHttpReply {
+                        status: 202,
+                        headers: vec![("Location".into(), "/v2/org/app/blobs/uploads/u1".into())],
+                        body: Vec::new(),
+                    }
+                } else {
+                    OciHttpReply {
+                        status: 202,
+                        headers: vec![("Location".into(), bad_str.clone())],
+                        body: Vec::new(),
+                    }
+                }
+            });
+            let client = OciClient::new("http://origin.invalid", Rc::clone(&chunk_patch_transport));
+            client
+                .tokens
+                .borrow_mut()
+                .insert("repository:org/app:pull,push".into(), "push-secret".into());
+            assert_eq!(
+                now_or_never(client.put_blob_chunked("org/app", &digest, payload, 8))
+                    .unwrap()
+                    .unwrap_err(),
+                Errno::EACCES,
+                "chunked PATCH must reject Location {bad:?}"
+            );
+            assert_eq!(
+                chunk_patch_transport.seen_urls.borrow().len(),
+                2,
+                "chunked PATCH must stop before following rejected Location {bad:?}"
+            );
+        }
+
+        // Empty base_url (browser relative transport) must reject absolute Location URLs.
+        let abs_transport = ScriptedTransport::new(move |_| OciHttpReply {
+            status: 202,
+            headers: vec![(
+                "Location".into(),
+                "http://origin.invalid/v2/org/app/blobs/uploads/u1".into(),
+            )],
+            body: Vec::new(),
+        });
+        let rel_client = OciClient::new("", Rc::clone(&abs_transport));
+        assert_eq!(
+            now_or_never(rel_client.put_blob_monolithic("org/app", &digest, payload))
+                .unwrap()
+                .unwrap_err(),
+            Errno::EACCES
+        );
+        assert_eq!(abs_transport.seen_urls.borrow().len(), 1);
+
+        // Valid relative & canonical same-origin upload Locations succeed cleanly.
+        let step = std::cell::Cell::new(0u32);
+        let ok_transport = ScriptedTransport::new(move |url| {
+            let n = step.get();
+            step.set(n + 1);
+            match n {
+                0 => OciHttpReply {
+                    status: 202,
+                    headers: vec![(
+                        "Location".into(),
+                        "http://ORIGIN.INVALID:80/v2/org/app/blobs/uploads/u1".into(),
+                    )],
+                    body: Vec::new(),
+                },
+                1 => {
+                    assert!(url.contains("/v2/org/app/blobs/uploads/u1"));
+                    OciHttpReply {
+                        status: 202,
+                        headers: vec![("Location".into(), "/v2/org/app/blobs/uploads/u2".into())],
+                        body: Vec::new(),
+                    }
+                }
+                _ => {
+                    assert!(url.contains("/v2/org/app/blobs/uploads/u2?digest="));
+                    OciHttpReply {
+                        status: 201,
+                        headers: vec![],
+                        body: Vec::new(),
+                    }
+                }
+            }
+        });
+        let ok_client = OciClient::new("http://origin.invalid", Rc::clone(&ok_transport));
+        now_or_never(ok_client.put_blob_chunked("org/app", &digest, payload, payload.len()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok_transport.seen_urls.borrow().len(), 3);
     }
 }

@@ -2554,3 +2554,165 @@ fn interrupted_opfs_open_unlink_repairs_live_backing_despite_surviving_open_fd()
         let _ = tab3;
     });
 }
+
+#[test]
+fn hostfs_posix_locks_are_process_keyed_cross_tab_and_release_on_any_fd_close() {
+    use os_vfs::{FdTable, FileRef, ReleaseQueue};
+    use std::rc::Rc;
+
+    let owner = user(10, 10, &[10], 0o022);
+    let sim = SimProfile::new();
+    let releases = ReleaseQueue::new();
+
+    let (tab1, tab2, proc1, mut proc2, fd1, fd2, p2_fd, r0) = block_on(async {
+        let tab1 = Rc::new(
+            sim.mount_opfs(1, grant(&owner, false, true), 1)
+                .await
+                .unwrap(),
+        );
+        let tab2 = Rc::new(
+            sim.mount_opfs(2, grant(&owner, false, true), 2)
+                .await
+                .unwrap(),
+        );
+        let tab1_dyn: Rc<dyn Filesystem> = tab1.clone();
+        let tab2_dyn: Rc<dyn Filesystem> = tab2.clone();
+        let mut rw = OpenOptions::new();
+        rw.read(true).write(true);
+
+        let (f1, o1) = tab1
+            .create(&owner, &tab1.root(), "shared.lock", 0o600, &rw)
+            .await
+            .unwrap();
+        let o2 = tab1.open(&owner, &f1.handle, &rw).await.unwrap();
+        let f2 = tab2
+            .lookup(&owner, &tab2.root(), "shared.lock")
+            .await
+            .unwrap();
+        let o3 = tab2.open(&owner, &f2.handle, &rw).await.unwrap();
+
+        let mut proc1 = FdTable::new();
+        let mut proc2 = FdTable::new();
+        let fd1 = proc1
+            .insert(
+                FileRef::new(tab1_dyn.clone(), o1, f1.handle.clone(), owner.clone(), &rw, &releases),
+                false,
+            )
+            .unwrap();
+        let fd2 = proc1
+            .insert(
+                FileRef::new(tab1_dyn, o2, f1.handle.clone(), owner.clone(), &rw, &releases),
+                false,
+            )
+            .unwrap();
+        let p2_fd = proc2
+            .insert(
+                FileRef::new(tab2_dyn, o3, f2.handle.clone(), owner.clone(), &rw, &releases),
+                false,
+            )
+            .unwrap();
+        let r0 = LockRange::new(0, Some(64)).unwrap();
+        let r1 = LockRange::new(32, Some(96)).unwrap();
+
+        // 1. Independent opens in proc1 do NOT self-conflict on POSIX locks; Flock still conflicts.
+        proc1
+            .get(fd1)
+            .unwrap()
+            .try_lock(LockFamily::Posix, LockKind::Exclusive, r0)
+            .await
+            .unwrap();
+        proc1
+            .get(fd2)
+            .unwrap()
+            .try_lock(LockFamily::Posix, LockKind::Exclusive, r1)
+            .await
+            .unwrap();
+        assert_eq!(
+            proc1
+                .get(fd2)
+                .unwrap()
+                .test_lock(LockKind::Exclusive, r0)
+                .await
+                .unwrap(),
+            None
+        );
+        proc1
+            .get(fd1)
+            .unwrap()
+            .try_lock(LockFamily::Flock, LockKind::Exclusive, LockRange::WHOLE)
+            .await
+            .unwrap();
+        assert_eq!(
+            proc1
+                .get(fd2)
+                .unwrap()
+                .try_lock(LockFamily::Flock, LockKind::Exclusive, LockRange::WHOLE)
+                .await,
+            Err(Errno::EAGAIN)
+        );
+
+        // 2. Process in tab2 conflicts with proc1's POSIX lock.
+        assert_eq!(
+            proc2
+                .get(p2_fd)
+                .unwrap()
+                .try_lock(LockFamily::Posix, LockKind::Shared, r0)
+                .await,
+            Err(Errno::EAGAIN)
+        );
+
+        // 3. Closing `fd2` in proc1 releases proc1's POSIX locks across the inode, keeping `fd1`'s Flock!
+        proc1.close(fd2).await.unwrap();
+        proc2
+            .get(p2_fd)
+            .unwrap()
+            .try_lock(LockFamily::Posix, LockKind::Exclusive, r0)
+            .await
+            .unwrap();
+        assert_eq!(
+            proc2
+                .get(p2_fd)
+                .unwrap()
+                .try_lock(LockFamily::Flock, LockKind::Shared, LockRange::WHOLE)
+                .await,
+            Err(Errno::EAGAIN)
+        );
+
+        // 4. Re-acquire POSIX lock in tab1, then crash tab1 -> tab2 prunes `os-fs-posix` and acquires!
+        proc2
+            .get(p2_fd)
+            .unwrap()
+            .unlock(LockFamily::Posix, LockRange::WHOLE)
+            .await
+            .unwrap();
+        proc1
+            .get(fd1)
+            .unwrap()
+            .try_lock(LockFamily::Posix, LockKind::Exclusive, r0)
+            .await
+            .unwrap();
+        assert_eq!(
+            proc2
+                .get(p2_fd)
+                .unwrap()
+                .try_lock(LockFamily::Posix, LockKind::Exclusive, r0)
+                .await,
+            Err(Errno::EAGAIN)
+        );
+
+        (tab1, tab2, proc1, proc2, fd1, fd2, p2_fd, r0)
+    });
+
+    let _ = (tab1, tab2, fd1, fd2);
+    sim.crash_tab(1);
+    block_on(async {
+        proc2
+            .get(p2_fd)
+            .unwrap()
+            .try_lock(LockFamily::Posix, LockKind::Exclusive, r0)
+            .await
+            .unwrap();
+        proc2.close_all().await;
+    });
+    drop(proc1);
+}

@@ -32,12 +32,33 @@ use std::task::{Poll, Waker};
 #[derive(Clone, Default)]
 pub struct ReleaseQueue(Rc<RefCell<Vec<Release>>>);
 
+#[derive(Clone, Copy)]
+enum ReleaseAction {
+    ReleaseOpen,
+    UnlockPosix(u64),
+}
+
 type Release = (
     Rc<dyn Filesystem>,
     OpenRef,
     Option<Rc<ProviderState>>,
     Option<u32>,
+    ReleaseAction,
 );
+
+/// Deferred POSIX unlock payload created when an [`crate::FdTable`] drops without calling
+/// `close_all().await`.
+pub(crate) struct DeferredPosixUnlock {
+    queue: ReleaseQueue,
+    item: Release,
+}
+
+impl DeferredPosixUnlock {
+    pub(crate) fn push(self) {
+        let (fs, open, provider, owner_uid, action) = self.item;
+        self.queue.push_action(fs, open, provider, owner_uid, action);
+    }
+}
 
 /// A release removed from the queue but not yet answered. Cancellation puts it back.
 struct PendingRelease<'a> {
@@ -46,8 +67,8 @@ struct PendingRelease<'a> {
 }
 impl Drop for PendingRelease<'_> {
     fn drop(&mut self) {
-        if let Some((fs, open, provider, owner_uid)) = self.item.take() {
-            self.queue.push(fs, open, provider, owner_uid);
+        if let Some((fs, open, provider, owner_uid, action)) = self.item.take() {
+            self.queue.push_action(fs, open, provider, owner_uid, action);
         }
     }
 }
@@ -69,13 +90,25 @@ impl ReleaseQueue {
         provider: Option<Rc<ProviderState>>,
         owner_uid: Option<u32>,
     ) {
+        self.push_action(fs, open, provider, owner_uid, ReleaseAction::ReleaseOpen);
+    }
+    fn push_action(
+        &self,
+        fs: Rc<dyn Filesystem>,
+        open: OpenRef,
+        provider: Option<Rc<ProviderState>>,
+        owner_uid: Option<u32>,
+        action: ReleaseAction,
+    ) {
         if provider
             .as_ref()
             .is_some_and(|p| p.health() != ProviderHealth::Connected)
         {
             return;
         }
-        self.0.borrow_mut().push((fs, open, provider, owner_uid));
+        self.0
+            .borrow_mut()
+            .push((fs, open, provider, owner_uid, action));
     }
 
     async fn run_one(&self, item: Release) -> Result<()> {
@@ -90,14 +123,27 @@ impl ReleaseQueue {
             queue: self,
             item: Some(item),
         };
-        let (fs, open, provider, _) = pending.item.as_ref().expect("pending release");
-        let released = match provider {
-            Some(p) => match p.guard_future(false, fs.release(open)).await {
-                Ok(()) => Ok(()),
-                Err(_) if p.health() != ProviderHealth::Connected => Ok(()),
-                Err(e) => Err(e),
+        let (fs, open, provider, _, action) = pending.item.as_ref().expect("pending release");
+        let released = match *action {
+            ReleaseAction::ReleaseOpen => match provider {
+                Some(p) => match p.guard_future(false, fs.release(open)).await {
+                    Ok(()) => Ok(()),
+                    Err(_) if p.health() != ProviderHealth::Connected => Ok(()),
+                    Err(e) => Err(e),
+                },
+                None => fs.release(open).await,
             },
-            None => fs.release(open).await,
+            ReleaseAction::UnlockPosix(owner) => {
+                let fut = crate::locks::with_posix_lock_owner(
+                    Some(owner),
+                    fs.unlock(open, LockFamily::Posix, LockRange::WHOLE),
+                );
+                let _ = match provider {
+                    Some(p) => p.guard_future(false, fut).await,
+                    None => fut.await,
+                };
+                Ok(())
+            }
         };
         pending.item.take();
         released
@@ -140,11 +186,11 @@ impl ReleaseQueue {
         loop {
             let next = {
                 let mut vec = self.0.borrow_mut();
-                vec.retain(|(_, _, prov, _)| {
+                vec.retain(|(_, _, prov, _, _)| {
                     prov.as_ref()
                         .is_none_or(|p| p.health() == ProviderHealth::Connected)
                 });
-                let pos = vec.iter().rposition(|(_, _, prov, owner_uid)| match prov {
+                let pos = vec.iter().rposition(|(_, _, prov, owner_uid, _)| match prov {
                     None => true,
                     Some(p) => {
                         owner_uid.is_none_or(|u| u == caller_uid)
@@ -489,6 +535,9 @@ pub struct FileRef {
     file: Rc<File>,
     /// Whether dropping it gives its reference back: [`FileRef::close`] gives it back itself.
     counted: bool,
+    /// Process/fd-table owner ID for POSIX (`F_SETLK`/`F_SETLKW`) locks when obtained from an
+    /// [`crate::FdTable`], or `None` for standalone open file description references.
+    posix_owner: Option<u64>,
 }
 
 impl std::ops::Deref for FileRef {
@@ -504,6 +553,7 @@ impl Clone for FileRef {
         Self {
             file: self.file.clone(),
             counted: true,
+            posix_owner: self.posix_owner,
         }
     }
 }
@@ -559,6 +609,7 @@ impl FileRef {
                 releases: releases.clone(),
             }),
             counted: true,
+            posix_owner: None,
         }
     }
 
@@ -596,6 +647,7 @@ impl FileRef {
                 releases: releases.clone(),
             }),
             counted: true,
+            posix_owner: None,
         }
     }
 
@@ -648,6 +700,7 @@ impl FileRef {
                 releases: releases.clone(),
             }),
             counted: true,
+            posix_owner: None,
         }
     }
 
@@ -695,6 +748,7 @@ impl FileRef {
                 releases: releases.clone(),
             }),
             counted: true,
+            posix_owner: None,
         }
     }
 
@@ -746,6 +800,7 @@ impl FileRef {
                 releases: releases.clone(),
             }),
             counted: true,
+            posix_owner: None,
         };
         let w_file = Self {
             file: Rc::new(File {
@@ -774,6 +829,7 @@ impl FileRef {
                 releases: releases.clone(),
             }),
             counted: true,
+            posix_owner: None,
         };
         (r_file, w_file)
     }
@@ -821,6 +877,7 @@ impl FileRef {
                 releases: releases.clone(),
             }),
             counted: true,
+            posix_owner: None,
         }
     }
 
@@ -869,6 +926,7 @@ impl FileRef {
                 releases: releases.clone(),
             }),
             counted: true,
+            posix_owner: None,
         }
     }
 
@@ -916,6 +974,7 @@ impl FileRef {
                 releases: releases.clone(),
             }),
             counted: true,
+            posix_owner: None,
         }
     }
 
@@ -957,12 +1016,62 @@ impl FileRef {
                 releases: releases.clone(),
             }),
             counted: true,
+            posix_owner: None,
         })
     }
 
     /// Whether two references are to the same description.
     pub fn ptr_eq(&self, other: &FileRef) -> bool {
         Rc::ptr_eq(&self.file, &other.file)
+    }
+
+    /// Process/fd-table POSIX lock owner associated with this handle, if obtained from an
+    /// [`crate::FdTable`].
+    pub fn posix_owner(&self) -> Option<u64> {
+        self.posix_owner
+    }
+
+    /// Clone this description reference and associate it with a process/fd-table POSIX lock owner.
+    pub fn with_posix_owner(&self, owner: u64) -> Self {
+        let mut cloned = self.clone();
+        cloned.posix_owner = Some(owner);
+        cloned
+    }
+
+    pub(crate) fn into_posix_owner(mut self, owner: u64) -> Self {
+        self.posix_owner = Some(owner);
+        self
+    }
+
+    pub(crate) fn without_posix_owner(mut self) -> Self {
+        self.posix_owner = None;
+        self
+    }
+
+    pub(crate) fn posix_unlock_item(&self, owner: u64) -> Option<DeferredPosixUnlock> {
+        if !matches!(self.file.payload, FilePayload::Driver)
+            || self.file.open.access == Access::Path
+        {
+            return None;
+        }
+        let provider = self.file.effective_provider().cloned();
+        if provider
+            .as_ref()
+            .is_some_and(|p| p.health() != ProviderHealth::Connected)
+        {
+            return None;
+        }
+        let owner_uid = self.file.effective_owner_uid();
+        Some(DeferredPosixUnlock {
+            queue: self.file.releases.clone(),
+            item: (
+                self.file.fs.clone(),
+                self.file.open.clone(),
+                provider,
+                owner_uid,
+                ReleaseAction::UnlockPosix(owner),
+            ),
+        })
     }
 
     /// Give this reference back; whether it was the last.
@@ -972,10 +1081,46 @@ impl FileRef {
         refs == 0
     }
 
-    /// close(2): give this reference back now. If it was the last, the driver's open reference
-    /// is released before this returns, and its error, if any, is close's (except on revoked or
-    /// lost mounts where local descriptor cleanup succeeds per contract §4).
+    /// close(2): give this reference back now. If obtained from an [`crate::FdTable`], releases
+    /// all POSIX (`F_SETLK`/`F_SETLKW`) locks held by that process/fd-table on this inode even if
+    /// other descriptors remain open. If it was the last reference to the open description, the
+    /// driver's open reference is released before this returns (freeing any `flock` locks), and
+    /// its error, if any, is close's (except on revoked or lost mounts where local descriptor
+    /// cleanup succeeds per contract §4).
     pub async fn close(mut self) -> Result<()> {
+        if let Some(owner) = self.posix_owner
+            && matches!(self.file.payload, FilePayload::Driver)
+            && self.file.open.access != Access::Path
+        {
+            let connected = self
+                .file
+                .effective_provider()
+                .is_none_or(|p| p.health() == ProviderHealth::Connected);
+            if connected {
+                let _ = crate::locks::with_posix_lock_owner(Some(owner), async {
+                    match self.file.effective_provider() {
+                        Some(prov) => {
+                            prov.guard_future(
+                                false,
+                                self.file.fs.unlock(
+                                    &self.file.open,
+                                    LockFamily::Posix,
+                                    LockRange::WHOLE,
+                                ),
+                            )
+                            .await
+                        }
+                        None => {
+                            self.file
+                                .fs
+                                .unlock(&self.file.open, LockFamily::Posix, LockRange::WHOLE)
+                                .await
+                        }
+                    }
+                })
+                .await;
+            }
+        }
         let result = if self.file.refs.get() == 1 {
             self.file.release_writable_tracking();
             self.file.release_pseudo();
@@ -1495,12 +1640,16 @@ impl FileRef {
             return Err(Errno::EINVAL);
         }
         let _call = self.clone();
-        self.guard(
-            cred,
-            false,
-            false,
-            self.fs.lock(&self.open, family, kind, range),
-        )
+        let owner = self.posix_owner;
+        crate::locks::with_posix_lock_owner(owner, async move {
+            self.guard(
+                cred,
+                false,
+                false,
+                self.fs.lock(&self.open, family, kind, range),
+            )
+            .await
+        })
         .await
     }
 
@@ -1525,12 +1674,16 @@ impl FileRef {
             return Err(Errno::EINVAL);
         }
         let _call = self.clone();
-        self.guard(
-            cred,
-            false,
-            false,
-            self.fs.try_lock(&self.open, family, kind, range),
-        )
+        let owner = self.posix_owner;
+        crate::locks::with_posix_lock_owner(owner, async move {
+            self.guard(
+                cred,
+                false,
+                false,
+                self.fs.try_lock(&self.open, family, kind, range),
+            )
+            .await
+        })
         .await
     }
 
@@ -1543,12 +1696,16 @@ impl FileRef {
             return Err(Errno::EINVAL);
         }
         let _call = self.clone();
-        self.guard(
-            cred,
-            false,
-            false,
-            self.fs.unlock(&self.open, family, range),
-        )
+        let owner = self.posix_owner;
+        crate::locks::with_posix_lock_owner(owner, async move {
+            self.guard(
+                cred,
+                false,
+                false,
+                self.fs.unlock(&self.open, family, range),
+            )
+            .await
+        })
         .await
     }
 
@@ -1567,12 +1724,16 @@ impl FileRef {
             return Err(Errno::EINVAL);
         }
         let _call = self.clone();
-        self.guard(
-            cred,
-            false,
-            false,
-            self.fs.test_lock(&self.open, kind, range),
-        )
+        let owner = self.posix_owner;
+        crate::locks::with_posix_lock_owner(owner, async move {
+            self.guard(
+                cred,
+                false,
+                false,
+                self.fs.test_lock(&self.open, kind, range),
+            )
+            .await
+        })
         .await
     }
 }
