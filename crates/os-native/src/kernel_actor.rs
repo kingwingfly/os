@@ -386,6 +386,15 @@ impl CgroupBridge for NativeCgroupBridge {
         })
     }
 
+    fn subtree_control(&self, path: &str) -> vfs::Result<String> {
+        Ok(self
+            .proc_table
+            .borrow()
+            .cgroup_snapshot(path)
+            .map_err(|e| e.errno)?
+            .subtree_control)
+    }
+
     fn list_children(&self, path: &str) -> vfs::Result<Vec<String>> {
         self.proc_table
             .borrow()
@@ -6708,4 +6717,39 @@ async fn native_stage1_esp_resolves_single_bls_entry_and_fails_closed_on_ro_ones
             let _ = fs::remove_dir_all(&dir);
         })
         .await;
+}
+
+#[test]
+fn native_cgroup_bridge_reports_subtree_control_separately_from_controllers() {
+    let proc_table = Rc::new(RefCell::new(LocalProcessTable::new(
+        InstanceIdentity {
+            instance: "native-cg-test".to_string(),
+            host: HOST_LABEL.to_string(),
+        },
+        1_700_000_000,
+    )));
+    let bridge = NativeCgroupBridge { proc_table };
+    let root_cred = Cred::root();
+    bridge.create_cgroup(&root_cred, "/user/native-grp").unwrap();
+
+    let info = bridge.stat_cgroup("/user/native-grp").unwrap();
+    assert_eq!(info.controllers, "cpu io memory pids devices");
+    assert_eq!(bridge.subtree_control("/user/native-grp").unwrap(), "");
+
+    bridge
+        .set_control(
+            &root_cred,
+            "/user/native-grp",
+            "cgroup.subtree_control",
+            "+cpu +pids",
+        )
+        .unwrap();
+    assert_eq!(
+        bridge.subtree_control("/user/native-grp").unwrap(),
+        "cpu pids"
+    );
+    assert_eq!(
+        bridge.stat_cgroup("/user/native-grp").unwrap().controllers,
+        "cpu io memory pids devices"
+    );
 }

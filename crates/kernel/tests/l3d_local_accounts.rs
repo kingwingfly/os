@@ -88,12 +88,15 @@ fn default_seed_supports_auto_login_wheel_nopasswd_and_exact_file_modes() {
 
     // Locked shadow hash "!" cannot password-authenticate...
     assert_eq!(
-        store.authenticate(&fs, "user", "").unwrap_err().errno,
+        store
+            .authenticate_at(&fs, "user", "", 1_700_000_000)
+            .unwrap_err()
+            .errno,
         Errno::EACCES
     );
     assert_eq!(
         store
-            .authenticate(&fs, "user", "anything")
+            .authenticate_at(&fs, "user", "anything", 1_700_000_000)
             .unwrap_err()
             .errno,
         Errno::EACCES
@@ -296,7 +299,7 @@ fn full_local_user_and_group_crud_lifecycle_and_permissions() {
 
     // Authenticate alice locally (zero network!).
     let alice_id = store
-        .authenticate(&fs, "alice", "alice-strong-passphrase")
+        .authenticate_at(&fs, "alice", "alice-strong-passphrase", 1_700_000_000)
         .unwrap();
     assert_eq!(alice_id.id, alice.uid);
     assert!(alice_id.groups.contains(&devs.gid));
@@ -346,12 +349,12 @@ fn full_local_user_and_group_crud_lifecycle_and_permissions() {
         .unwrap();
     assert!(
         store
-            .authenticate(&fs, "alice", "alice-strong-passphrase")
+            .authenticate_at(&fs, "alice", "alice-strong-passphrase", 1_700_000_000)
             .is_err()
     );
     assert!(
         store
-            .authenticate(&fs, "alice", "alice-newer-passphrase")
+            .authenticate_at(&fs, "alice", "alice-newer-passphrase", 1_700_000_000)
             .is_ok()
     );
 
@@ -369,7 +372,7 @@ fn full_local_user_and_group_crud_lifecycle_and_permissions() {
         .unwrap();
     assert_eq!(
         store
-            .authenticate(&fs, "alice", "alice-newer-passphrase")
+            .authenticate_at(&fs, "alice", "alice-newer-passphrase", 1_700_000_000)
             .unwrap_err()
             .errno,
         Errno::EACCES
@@ -387,7 +390,7 @@ fn full_local_user_and_group_crud_lifecycle_and_permissions() {
         .unwrap();
     assert!(
         store
-            .authenticate(&fs, "alice", "alice-newer-passphrase")
+            .authenticate_at(&fs, "alice", "alice-newer-passphrase", 1_700_000_000)
             .is_ok()
     );
 
@@ -413,7 +416,7 @@ fn full_local_user_and_group_crud_lifecycle_and_permissions() {
     assert!(!fs.exists("/home/alice"));
     assert!(fs.exists("/home/alicia"));
     let alicia_id = store
-        .authenticate(&fs, "alicia", "alice-newer-passphrase")
+        .authenticate_at(&fs, "alicia", "alice-newer-passphrase", 1_700_000_000)
         .unwrap();
     assert!(alicia_id.groups.contains(&devs.gid));
     assert!(alicia_id.groups.contains(&10)); // wheel
@@ -663,7 +666,11 @@ fn input_validation_rejects_injection_delimiters_and_duplicates() {
             [0x77; 16],
         )
         .unwrap();
-    assert!(store.authenticate(&fs, "bob", "short").is_ok());
+    assert!(
+        store
+            .authenticate_at(&fs, "bob", "short", 1_700_000_000)
+            .is_ok()
+    );
 }
 
 #[test]

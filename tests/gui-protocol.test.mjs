@@ -174,6 +174,112 @@ test('WEB-R2-P1-08 registered game embeds use opaque sandbox and postMessage dis
   assert.equal(removed, true);
   assert.deepEqual(posted, [{ msg: { type: 'os-game-dispose' }, origin: '*' }]);
 });
+test('delayed document iframe load does not steal focus from another focused surface', async t => {
+  const parent = new EventTarget();
+  const makeEl = tag => {
+    const el = Object.assign(new EventTarget(), {
+      tagName: tag.toUpperCase(),
+      className: '',
+      style: {},
+      dataset: {},
+      hidden: false,
+      inert: false,
+      children: [],
+      setAttribute(k, v) { this[k] = v; },
+      append(...nodes) {
+        for (const n of nodes) {
+          if (n && typeof n === 'object') n.parentElement = this;
+          this.children.push(n);
+        }
+      },
+      prepend(...nodes) {
+        for (const n of nodes) {
+          if (n && typeof n === 'object') n.parentElement = this;
+        }
+        this.children.unshift(...nodes);
+      },
+      contains(node) {
+        let cur = node;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur.parentElement ?? null;
+        }
+        return false;
+      },
+      classList: { add() {}, remove() {}, toggle() {} },
+      remove() {},
+      closest(sel) {
+        let cur = this;
+        while (cur) {
+          if (sel === '.surface' && cur.dataset?.surfaceId) return cur;
+          cur = cur.parentElement ?? null;
+        }
+        return null;
+      },
+      focus() { document.activeElement = this; this.focusCount = (this.focusCount || 0) + 1; },
+      contentWindow: { focus() { this.focusCount = (this.focusCount || 0) + 1; }, postMessage() {} },
+    });
+    return el;
+  };
+  const body = makeEl('body');
+  globalThis.window = parent;
+  globalThis.document = {
+    body,
+    activeElement: body,
+    documentElement: { dataset: { theme: 'light' } },
+    createElement: makeEl,
+  };
+  t.after(() => { delete globalThis.window; delete globalThis.document; });
+  const root = makeEl('div');
+  const adapter = new HostPresentationAdapter(root, {
+    input() {},
+    port() {},
+    revoke() {},
+    error: assert.fail,
+  });
+  const bundle = { html: '', css: '', js: '' };
+  const doc = { bundle, script_sha256: sha(''), style_sha256: sha('') };
+  const mapCmd = (surface_id, app_id) => ({
+    op: 'map',
+    surface_id,
+    app_id,
+    role: 'window',
+    title: app_id,
+    rect: { x: 0, y: 0, width: 400, height: 300 },
+    state: 'normal',
+    visible: true,
+    document: doc,
+  });
+
+  // Map surface 2 (files) first and focus its frame.
+  await adapter.display(mapCmd(2, 'files'));
+  const filesSurf = adapter.surfaces.get(2);
+  filesSurf.frame.focus();
+  assert.equal(document.activeElement, filesSurf.frame);
+
+  // Map surface 1 (terminal) with active=1, simulating terminal finishing load while user is in files.
+  adapter.active = 1;
+  await adapter.display(mapCmd(1, 'terminal'));
+  const termSurf = adapter.surfaces.get(1);
+  // Post-await auto-focus must NOT steal focus from filesSurf.frame.
+  assert.equal(document.activeElement, filesSurf.frame);
+  assert.equal(termSurf.frame.focusCount ?? 0, 0);
+
+  // Delayed `load` event on terminal iframe must ALSO NOT steal focus from filesSurf.frame.
+  termSurf.frame.dispatchEvent(new Event('load'));
+  assert.equal(document.activeElement, filesSurf.frame);
+  assert.equal(termSurf.frame.focusCount ?? 0, 0);
+
+  // When focus is back on document.body (unclaimed), delayed load DOES focus the active surface.
+  document.activeElement = body;
+  await adapter.display(mapCmd(3, 'editor'));
+  adapter.active = 3;
+  const editorSurf = adapter.surfaces.get(3);
+  editorSurf.frame.dispatchEvent(new Event('load'));
+  assert.equal(document.activeElement, editorSurf.frame);
+
+  for (const id of [...adapter.surfaces.keys()]) adapter.remove(id);
+});
 test('mandatory seat transitions retry queue pressure and stop on a retired seat', async () => {
   let attempts = 0, wakes = 0, delivered = 0;
   await enqueueSeat(() => {

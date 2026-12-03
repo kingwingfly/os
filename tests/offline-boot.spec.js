@@ -23,8 +23,8 @@ import { serveOfflineBootFixture } from './offline-boot-fixture.mjs';
 import http from 'node:http';
 import { execFileSync } from 'node:child_process';
 import { cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
-import { accessSync, constants as fsConstants, existsSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { accessSync, constants as fsConstants, existsSync, statSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -42,22 +42,52 @@ const MIME = {
 let tmpRoot, bundleDir, releaseId, trust, server, origin;
 const serverHits = [];
 
-function resolveTargetDir() {
-  if (process.env.CARGO_TARGET_DIR) return process.env.CARGO_TARGET_DIR;
-  const local = join(repoRoot, 'target');
-  if (existsSync(local)) return local;
-  return undefined;
+function candidateTargetDirs() {
+  const dirs = [];
+  const seen = new Set();
+  const add = dir => {
+    if (!dir) return;
+    const resolved = resolve(dir);
+    if (seen.has(resolved)) return;
+    seen.add(resolved);
+    dirs.push(resolved);
+  };
+  add(process.env.CARGO_TARGET_DIR);
+  add(join(homedir(), 'target'));
+  add('/home/ai/target');
+  add(join(repoRoot, 'target'));
+  return dirs;
+}
+
+function findNewestBin(targetDir, name) {
+  let best = null;
+  let bestMtime = -Infinity;
+  for (const profile of ['release', 'debug']) {
+    const candidate = join(targetDir, profile, name);
+    try {
+      accessSync(candidate, fsConstants.X_OK);
+      const mtime = statSync(candidate).mtimeMs;
+      if (mtime > bestMtime) {
+        best = candidate;
+        bestMtime = mtime;
+      }
+    } catch {}
+  }
+  return best;
 }
 
 function runXtask(args) {
-  const targetDir = resolveTargetDir();
-  const xtaskBin = targetDir ? join(targetDir, 'release', 'xtask') : null;
-  if (xtaskBin && existsSync(xtaskBin)) {
-    return execFileSync(xtaskBin, args, { cwd: repoRoot, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 }).trim();
+  const dirs = candidateTargetDirs();
+  for (const dir of dirs) {
+    const xtaskBin = findNewestBin(dir, 'xtask');
+    if (xtaskBin) {
+      return execFileSync(xtaskBin, args, { cwd: repoRoot, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 }).trim();
+    }
   }
+  const fallbackTargetDir = dirs.find(dir => existsSync(dir)) ?? dirs[0];
   const env = { ...process.env, CARGO_NET_OFFLINE: 'true' };
-  if (targetDir) env.CARGO_TARGET_DIR = targetDir;
-  return execFileSync('cargo', ['run', '--locked', '--offline', '--release', '-p', 'xtask', '--', ...args], {
+  if (fallbackTargetDir) env.CARGO_TARGET_DIR = fallbackTargetDir;
+  return execFileSync('cargo', ['run', '--locked', '--offline', '-p', 'xtask', '--', ...args], {
     cwd: repoRoot,
     env,
     encoding: 'utf8',

@@ -265,7 +265,7 @@ test('B2-02: iamctl CLI, OS Login 100_000+ POSIX UIDs/NSS, root_squash (65534), 
       devices: ['archive', 'media', 'snd'],
       containers: true,
       relay: false,
-      volumes: true,
+      volumes: false,
       volume_ids: [],
       volumes_ro: false,
     });
@@ -327,7 +327,7 @@ test('B2-02: iamctl CLI, OS Login 100_000+ POSIX UIDs/NSS, root_squash (65534), 
       devices: ['archive', 'media', 'snd'],
       containers: true,
       relay: false,
-      volumes: true,
+      volumes: false,
       volume_ids: [],
       volumes_ro: false,
     });
@@ -414,7 +414,7 @@ test('B2-03: per-sysroot cowfs IAM Deny enforces read-only on StorageVolume imme
       containers: true,
       relay: false,
       volumes: true,
-      volume_ids: [],
+      volume_ids: [`sr_${orgSlug}_prod_vol1`],
       volumes_ro: false,
     });
 

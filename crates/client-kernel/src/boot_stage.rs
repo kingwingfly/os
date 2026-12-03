@@ -728,6 +728,15 @@ impl CgroupBridge for Stage1CgroupBridge {
         })
     }
 
+    fn subtree_control(&self, path: &str) -> vfs::Result<String> {
+        Ok(self
+            .proc_table
+            .borrow()
+            .cgroup_snapshot(path)
+            .map_err(|e| e.errno)?
+            .subtree_control)
+    }
+
     fn list_children(&self, path: &str) -> vfs::Result<Vec<String>> {
         self.proc_table
             .borrow()
@@ -3935,5 +3944,46 @@ impl OfflineBootRuntime {
             .await
             .map_err(map_vfs_err)?;
         crate::cowfs_bridge::to_js_json(&outcome)
+    }
+}
+
+#[cfg(test)]
+mod cgroup_bridge_tests {
+    use super::*;
+
+    #[test]
+    fn stage1_cgroup_bridge_reports_subtree_control_separately_from_controllers() {
+        let proc_table = Rc::new(RefCell::new(LocalProcessTable::new(
+            InstanceIdentity {
+                instance: "stage1-cg-test".to_string(),
+                host: HOST_LABEL.to_string(),
+            },
+            1_700_000_000,
+        )));
+        let bridge = Stage1CgroupBridge {
+            proc_table,
+            clock: Rc::new(|| Timespec {
+                sec: 1_700_000_000,
+                nsec: 0,
+            }),
+        };
+        let root_cred = Cred::root();
+        bridge.create_cgroup(&root_cred, "/user/test-grp").unwrap();
+
+        let info = bridge.stat_cgroup("/user/test-grp").unwrap();
+        assert_eq!(info.controllers, "cpu io memory pids devices");
+        assert_eq!(bridge.subtree_control("/user/test-grp").unwrap(), "");
+
+        bridge
+            .set_control(&root_cred, "/user/test-grp", "cgroup.subtree_control", "+pids +memory")
+            .unwrap();
+        assert_eq!(
+            bridge.subtree_control("/user/test-grp").unwrap(),
+            "memory pids"
+        );
+        assert_eq!(
+            bridge.stat_cgroup("/user/test-grp").unwrap().controllers,
+            "cpu io memory pids devices"
+        );
     }
 }

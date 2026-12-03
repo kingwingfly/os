@@ -363,10 +363,15 @@ export class HostPresentationAdapter {
       }
       if (s.controller.signal.aborted) { loader.remove(); return; }
       s.frame.title = s.titleText || 'Document'; content.append(s.frame);
-      if (this.active === id) this.focus(s);
+      const autoFocusIfUnclaimed = () => {
+        if (this.active !== id || s.controller.signal.aborted) return;
+        const activeSurf = this.surfaceOf(document.activeElement);
+        if (!activeSurf || activeSurf === s) this.focus(s);
+      };
+      autoFocusIfUnclaimed();
       s.frame.addEventListener('load', () => {
         loader.remove();
-        if (this.active === id && !s.controller.signal.aborted) this.focus(s);
+        autoFocusIfUnclaimed();
       }, { once: true, signal: s.controller.signal });
     } else this.canvas(s, cmd.generation, null);
   }

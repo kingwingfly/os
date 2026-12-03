@@ -243,3 +243,42 @@ test('WEB-R3-P2-01: _deriveStorageTokens revokes readToken immediately if output
   );
   assert.deepEqual(revoked, ['tok-ro-leak-check']);
 });
+
+test('kubelet host control wire status matches strict abi::kubelet_ctl::KubeletStatus schema', async () => {
+  const agent = new KubeletAgent({
+    baseUrl: 'https://cluster.test',
+    fetchImpl: async () => new Response('', { status: 404 }),
+    storage: { load: async () => null, save: async () => {}, clear: async () => {} },
+  });
+  // Populate JS-only diagnostic fields to ensure they are excluded from `/run/kubelet/host.sock` wire replies.
+  agent.unschedulableReasons.set('wl-big', 'memory exceeds node limit');
+
+  const expectedStatusKeys = [
+    'active_attempts',
+    'cluster',
+    'completed_attempts',
+    'enrolled',
+    'enrollment_id',
+    'instance_id',
+    'last_error',
+    'node_generation',
+    'node_id',
+    'running',
+    'state',
+    'tenant',
+  ];
+
+  const hello = JSON.parse(await agent.handleHostControlRequest(JSON.stringify({ op: 'hello', versions: [1] })));
+  assert.deepEqual(hello, { kind: 'welcome', version: 1, host_kind: 'browser' });
+
+  for (const [op, expectedKind] of [['status', 'status'], ['drain', 'draining'], ['stop', 'stopped']]) {
+    const reply = JSON.parse(await agent.handleHostControlRequest(JSON.stringify({ op })));
+    assert.equal(reply.kind, expectedKind);
+    assert.deepEqual(Object.keys(reply.status).sort(), expectedStatusKeys);
+    assert.equal('node_limits' in reply.status, false);
+    assert.equal('unschedulable' in reply.status, false);
+  }
+  // JS-side diagnostic snapshot still preserves node_limits and unschedulable.
+  assert.equal(agent.status().unschedulable['wl-big'], 'memory exceeds node limit');
+  assert.ok(agent.status().node_limits);
+});

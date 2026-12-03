@@ -238,7 +238,7 @@ test('B1-02: sysrootctl CLI creates & attaches isolated multi-DO cloudfs and org
     containers: true,
     relay: false,
     volumes: true,
-    volume_ids: [],
+    volume_ids: [`sr_${orgSlug}_stage_data`, `sr_${orgSlug}_stage_data-fork`],
     volumes_ro: false,
   });
 

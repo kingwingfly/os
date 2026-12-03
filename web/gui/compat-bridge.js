@@ -1540,13 +1540,28 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
         void (async () => {
           if (uidChanged) {
             try { sessionStorage.removeItem(FILES_SAVED_KEY); } catch {}
-            window.dispatchEvent(new Event('os:login-changed'));
-            // `login_refresh` has already terminated the prior UID's `files` (and `terminal`
-            // on explicit desktop account switch); relaunch them under the new UID concurrently.
-            const launches = [];
-            if (hadFiles) launches.push(launchFiles([], null, { force: true }));
-            if (hadTerminal) launches.push(launchTerminal([], null, { force: true }));
-            if (launches.length) await Promise.all(launches);
+            // `gui_greeter_switch_user` / `login_refresh` has already rotated the kernel login
+            // session before emitting `gui-session-rebind`; notify page UI listeners without
+            // firing a duplicate concurrent `login_refresh` mid-relaunch.
+            window.dispatchEvent(new CustomEvent('os:login-changed', { detail: { skipKernelRefresh: true } }));
+            // Relaunch `terminal` before `files` when both were active so `terminal` maps first
+            // and cannot arrive asynchronously after `files` is ready and steal keyboard focus
+            // while the user is typing in `files`.
+            if (hadTerminal) {
+              const prevTermId = nativeAppToSurface.get('terminal');
+              await launchTerminal([], null, { force: true });
+              if (hadFiles) {
+                const deadline = Date.now() + 4000;
+                while (Date.now() < deadline) {
+                  const curTermId = nativeAppToSurface.get('terminal');
+                  if (curTermId != null && curTermId !== prevTermId) break;
+                  await new Promise(r => setTimeout(r, 25));
+                }
+              }
+            }
+            if (hadFiles) {
+              await launchFiles([], null, { force: true });
+            }
           }
         })();
       });

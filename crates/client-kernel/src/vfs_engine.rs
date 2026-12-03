@@ -2630,6 +2630,16 @@ impl CgroupBridge for BrowserCgroupBridge {
         })
     }
 
+    fn subtree_control(&self, path: &str) -> vfs::Result<String> {
+        Ok(self
+            .state
+            .borrow()
+            .table
+            .cgroup_snapshot(path)
+            .map_err(|e| e.errno)?
+            .subtree_control)
+    }
+
     fn list_children(&self, path: &str) -> vfs::Result<Vec<String>> {
         self.state
             .borrow()

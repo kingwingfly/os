@@ -119,7 +119,7 @@
 
     currentCwd = nextCwd;
     if (upBtn) upBtn.disabled = nextCwd === '/';
-    if (!editing || msg.keep_scroll || nextCwd !== prevCwd) {
+    if (!editing || nextCwd !== prevCwd) {
       editing = false;
       locationInput.value = nextCwd;
     }

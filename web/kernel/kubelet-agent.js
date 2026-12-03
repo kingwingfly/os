@@ -459,6 +459,25 @@ export class KubeletAgent {
     };
   }
 
+  // Strict `abi::kubelet_ctl::KubeletStatus` wire projection (`#[serde(deny_unknown_fields)]`)
+  // for `/run/kubelet/host.sock` replies to `/usr/bin/kubelet`.
+  wireStatus(st = this.status()) {
+    return {
+      state: st.state,
+      enrolled: Boolean(st.enrolled),
+      running: Boolean(st.running),
+      node_id: st.node_id ?? null,
+      cluster: st.cluster ?? null,
+      tenant: st.tenant ?? null,
+      enrollment_id: st.enrollment_id ?? null,
+      instance_id: st.instance_id ?? null,
+      node_generation: Number(st.node_generation ?? 0),
+      active_attempts: Number(st.active_attempts ?? 0),
+      completed_attempts: Number(st.completed_attempts ?? 0),
+      last_error: st.last_error ?? null,
+    };
+  }
+
   isSelfFenced() {
     return this.leaseId === 0 || this.selfFenceDeadlineMs === 0 || monoMs() >= this.selfFenceDeadlineMs;
   }
@@ -1624,15 +1643,15 @@ export class KubeletAgent {
             labels: req.labels || {},
             leaseTtlSecs: req.lease_ttl_secs || undefined,
           });
-          return JSON.stringify({ kind: 'started', status });
+          return JSON.stringify({ kind: 'started', status: this.wireStatus(status) });
         }
         case 'status':
           await this.loadEnrollment();
-          return JSON.stringify({ kind: 'status', status: this.status() });
+          return JSON.stringify({ kind: 'status', status: this.wireStatus() });
         case 'drain':
-          return JSON.stringify({ kind: 'draining', status: await this.drain() });
+          return JSON.stringify({ kind: 'draining', status: this.wireStatus(await this.drain()) });
         case 'stop':
-          return JSON.stringify({ kind: 'stopped', status: await this.stop() });
+          return JSON.stringify({ kind: 'stopped', status: this.wireStatus(await this.stop()) });
         default:
           return JSON.stringify({ kind: 'error', errno: 'EINVAL', message: `unknown op ${req.op}` });
       }
