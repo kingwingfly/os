@@ -1,9 +1,10 @@
-import { chromium, expect } from '@playwright/test';
+import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, readFile, writeFile, rm, open } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { randomBytes, createHash } from 'node:crypto';
 import { needsPodman, egressImage, startPodman, configureWrangler } from '../podman.mjs';
+import { launchBrowser } from './cdp.mjs';
 import { conformanceConfig, compilerConfig, compilerImage, isSleep, sameSleep, withCleanup, mountHandle, browserOptions, directoryProfile, helperConnection, recordReattach, putFile, mountOutcome, heldProbe } from './fixtures.mjs';
 import { ShutdownScope } from '../process.mjs';
 import { containerLease } from './containers.mjs';
@@ -36,17 +37,55 @@ async function exec(page, path, args = [], cwd = '/') {
     return result.stdout;
   }, { path, args, cwd });
 }
+async function pollUntil(check, predicate, { timeout = 30000, interval = 100, label = 'condition' } = {}) {
+  const deadline = Date.now() + timeout;
+  let lastValue, lastError;
+  while (true) {
+    try {
+      lastValue = await check();
+      lastError = null;
+      if (predicate(lastValue)) return lastValue;
+    } catch (error) {
+      lastError = error;
+    }
+    if (Date.now() >= deadline) {
+      const detail = lastError ? `last error: ${lastError.message}` : `last value: ${JSON.stringify(lastValue)}`;
+      assert.fail(`Timed out after ${timeout}ms waiting for ${label} (${detail})`);
+    }
+    await new Promise(resolve => setTimeout(resolve, Math.min(interval, Math.max(1, deadline - Date.now()))));
+  }
+}
+function elementVisible(selector) {
+  const el = document.querySelector(selector);
+  if (!el?.checkVisibility?.({ checkVisibilityCSS: true, checkOpacity: true })) return false;
+  const rect = el.getBoundingClientRect();
+  return rect.width > 0 && rect.height > 0;
+}
+async function isVisible(page, selector) {
+  return Boolean(await page.evaluate(elementVisible, selector));
+}
+async function waitForVisible(page, selector, timeout = 30000) {
+  await page.waitForFunction(elementVisible, selector, { timeout });
+}
+async function waitForHidden(page, selector, timeout = 15000) {
+  await page.waitForFunction(sel => {
+    const el = document.querySelector(sel);
+    if (!el?.checkVisibility?.({ checkVisibilityCSS: true, checkOpacity: true })) return true;
+    const rect = el.getBoundingClientRect();
+    return rect.width === 0 || rect.height === 0;
+  }, selector, { timeout });
+}
 async function ready(page, url) {
-  await page.goto(url);
-  await page.waitForFunction(() => Boolean(window.os?.exec && window.os?.mountLocal && window.os?.cloudSignIn && window.os?.bootStatus));
-  const terminal = page.locator('.surface[data-app-id="terminal"]');
-  await expect(terminal).toBeVisible({ timeout: 120000 });
-  await expect(terminal.frameLocator('iframe').locator('#viewport')).toHaveAttribute('data-state', 'idle', { timeout: 120000 });
+  await page.navigate(url);
+  await page.waitForFunction(() => Boolean(window.os?.exec && window.os?.mountLocal && window.os?.cloudSignIn && window.os?.bootStatus), undefined, { timeout: 120000 });
+  await waitForVisible(page, '.surface[data-app-id="terminal"]', 120000);
+  const terminal = await page.opaqueFrame('.surface[data-app-id="terminal"] iframe', 120000);
+  await terminal.waitForFunction(() => document.querySelector('#viewport')?.getAttribute('data-state') === 'idle', undefined, { timeout: 120000 });
 }
 let loginSeq = 0;
 async function waitForUserServices(page) {
   const [creds] = await checked(page, ['getcreds']);
-  await expect.poll(async () => {
+  await pollUntil(async () => {
     const paths = [
       '/run/mount/control.sock',
       '/run/export/control.sock',
@@ -54,8 +93,8 @@ async function waitForUserServices(page) {
     ];
     const rows = await batch(page, paths.map(path => ({ stat: { path } })));
     return rows.every(r => (r.ok?.mode & 0o170000) === 0o140000);
-  }, { timeout: 30000 }).toBe(true);
-  await expect(page.locator('.surface[data-app-id="files"]')).toBeVisible({ timeout: 30000 });
+  }, readyState => readyState === true, { timeout: 30000, label: 'user service control sockets' });
+  await waitForVisible(page, '.surface[data-app-id="files"]', 30000);
 }
 async function uploadTool(page, bytes) {
   await page.evaluate(async bytes => {
@@ -68,23 +107,23 @@ async function probe(page, mode, root, alias, cross, creds, extra = []) {
 }
 
 // Register a Cloud/Cluster account via `/api/cloud-auth/register` (decoupled from local `/etc/passwd`).
-async function registerCloudAccount(browser, url, name, password) {
-  const ctx = await browser.newContext();
-  try {
-    const response = await ctx.request.post(url + '/api/cloud-auth/register', {
-      headers: { Origin: url, 'CF-Connecting-IP': 'register-' + name },
-      data: { username: name, password, create_home: true },
-    });
-    if (!response.ok()) throw new Error(`cloud registration failed (${response.status()}): ${await response.text()}`);
-    const body = await response.json();
-    const uid = Number(body.uid);
-    const gid = Number(body.gid ?? body.uid);
-    const groups = Array.isArray(body.groups) && body.groups.length ? body.groups : [gid, 65534];
-    const home = body.home || ('/guest/' + name);
-    return { username: name, uid, gid, groups, home };
-  } finally {
-    await ctx.close();
-  }
+async function registerCloudAccount(url, name, password) {
+  const response = await fetch(url + '/api/cloud-auth/register', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Origin: url,
+      'CF-Connecting-IP': 'register-' + name,
+    },
+    body: JSON.stringify({ username: name, password, create_home: true }),
+  });
+  if (!response.ok) throw new Error(`cloud registration failed (${response.status}): ${await response.text()}`);
+  const body = await response.json();
+  const uid = Number(body.uid);
+  const gid = Number(body.gid ?? body.uid);
+  const groups = Array.isArray(body.groups) && body.groups.length ? body.groups : [gid, 65534];
+  const home = body.home || ('/guest/' + name);
+  return { username: name, uid, gid, groups, home };
 }
 
 // Provision local OS accounts in local `os-cowfs` `/etc/{passwd,group,shadow}` and sign in to Cloud
@@ -92,17 +131,13 @@ async function registerCloudAccount(browser, url, name, password) {
 async function account(browser, url, name, password, bytes, existingContext = null, cloudMeta = null) {
   const cfIp = `conformance-${name}-${++loginSeq}`;
   const context = existingContext || await browser.newContext({
-    baseURL: url,
     viewport: { width: 1440, height: 1000 },
   });
   await context.addInitScript(() => { delete globalThis.SharedWorker; });
   const page = await context.newPage();
-  // Scope CF-Connecting-IP strictly to cloud-auth requests on the Worker origin so Playwright
-  // never injects it into cross-origin loopback fetches (e.g. os-local-helper CORS preflight).
-  await page.route(url + '/api/cloud-auth/**', route => {
-    const headers = { ...route.request().headers(), 'cf-connecting-ip': cfIp };
-    return route.continue({ headers });
-  });
+  // Scope CF-Connecting-IP strictly to cloud-auth requests on the Worker origin so CDP Fetch
+  // interception never injects it into cross-origin loopback fetches (e.g. os-local-helper CORS preflight).
+  await page.setRequestHeader(url + '/api/cloud-auth/*', 'cf-connecting-ip', cfIp);
   await ready(page, url);
   if (name === 'root') {
     await checked(page, [{ login: { username: 'root', password: '', force: true } }], { sudo: true });
@@ -284,12 +319,13 @@ export async function os() {
       await new Promise(r => setTimeout(r, 300));
     }
     const profile = await directoryProfile(join(state, 'profile'));
-    persistent = await scope.acquire('browser', () => chromium.launchPersistentContext(profile, browserOptions()), context => context.close());
-    browser = persistent.browser();
+    browser = await scope.acquire('browser', () => launchBrowser(browserOptions({ userDataDir: profile })), b => b.close());
+    await record.addGroup('browser', browser.pid);
+    persistent = browser.defaultContext;
     const admin = await account(browser, url, 'root', password, bytes);
     const cloudAccounts = {
-      'conformance-a': await registerCloudAccount(browser, url, 'conformance-a', password),
-      'conformance-b': await registerCloudAccount(browser, url, 'conformance-b', password),
+      'conformance-a': await registerCloudAccount(url, 'conformance-a', password),
+      'conformance-b': await registerCloudAccount(url, 'conformance-b', password),
     };
     const observations = {}, latencies = {}, diagnostics = [];
     for (const filesystem of filesystems) {
@@ -316,7 +352,7 @@ export async function os() {
       await put(page, cross + '/target', Buffer.from('target'));
       let primary = filesystem === 'cloud' ? creds.home + '/probe-' + filesystem : '/mnt/local/primary';
       let alias = filesystem === 'cloud' ? creds.home + '/alias' : '/mnt/local/alias';
-      if (filesystem === 'directory-handle') await mountHandle(page, context, source);
+      if (filesystem === 'directory-handle') await mountHandle(page, source);
       if (filesystem === 'local-helper') {
         helper = scope.own('helper', () => start(join(target, 'release/os-local-helper'), ['--root', source, '--state-dir', join(state, 'helper-state'), '--origin', url, '--write', '--execute'], { stdio: ['ignore', 'pipe', log.fd] }), stop);
         await record.addGroup('helper', helper.pid);
@@ -416,7 +452,7 @@ export async function os() {
 async function processFacts(admin, url) {
   const { page, context } = admin;
   const ps = async (target = page) => readProc(target);
-  await expect.poll(async () => (await page.evaluate(() => window.os.machineInit()))?.reaper?.state, { timeout: 30000 }).toBe('running');
+  await pollUntil(async () => (await page.evaluate(() => window.os.machineInit()))?.reaper?.state, state => state === 'running', { timeout: 30000, label: 'machineInit reaper running' });
   const [init, boot] = await page.evaluate(() => Promise.all([window.os.machineInit(), window.os.bootStatus()]));
   const initComm = await exec(page, '/usr/bin/cat', ['/proc/1/cmdline']);
   const rows = [ok('startup', 'pid1', 'read /proc/1/cmdline', { comm: initComm.split('\0')[0].split('/').at(-1) })];
@@ -436,7 +472,7 @@ async function processFacts(admin, url) {
     }
     const service = await page.evaluate(() => ({ done: window.conformanceService.done, error: window.conformanceService.error }));
     if (service.done) throw new Error('service fixture exited before inspection: ' + JSON.stringify(service));
-    await expect.poll(async () => (await page.evaluate(() => window.os.loginSession())).session?.managed?.pid, { timeout: 30000 }).toBeGreaterThan(1);
+    await pollUntil(async () => (await page.evaluate(() => window.os.loginSession())).session?.managed?.pid, pid => typeof pid === 'number' && pid > 1, { timeout: 30000, label: 'managed login supervisor PID > 1' });
     const login = await page.evaluate(() => window.os.loginSession()), processes = await ps();
     const supervisor = processes.find(p => p.pid === login.session.managed.pid);
     rows.push(ok('startup', 'ownership', 'inspect live local init, boot status and managed supervisor', {
@@ -452,38 +488,39 @@ async function processFacts(admin, url) {
     await page.evaluate(async () => { const session = (await window.os.loginSession()).session; if (session?.managed) await window.os.signalLoginServices(session); });
     await page.waitForFunction(() => window.conformanceService.done, null, { timeout: 40000 });
   });
-  await expect.poll(async () => (await ps()).some(p => p.argv?.some(a => a.includes('conformance-services') || a.includes('CONFORMANCE_SERVICE_READY')) || p.argv?.[0] === 'sleep'), { timeout: 30000 }).toBe(false);
+  await pollUntil(async () => (await ps()).some(p => p.argv?.some(a => a.includes('conformance-services') || a.includes('CONFORMANCE_SERVICE_READY')) || p.argv?.[0] === 'sleep'), running => running === false, { timeout: 30000, label: 'login services stopped' });
   const images = rows => [...new Set(rows.map(p => JSON.stringify({ path: p.path, argv: p.argv })))].sort().map(s => JSON.parse(s));
   // Wait for the fixture's completed cat to be reaped before taking the idle
   // Files snapshot; otherwise scheduler timing would leak into the baseline.
-  await expect.poll(async () => (await ps()).some(p => p.argv?.includes('/proc/1/cmdline')), { timeout: 30000 }).toBe(false);
+  await pollUntil(async () => (await ps()).some(p => p.argv?.includes('/proc/1/cmdline')), running => running === false, { timeout: 30000, label: 'cat /proc/1/cmdline reaped' });
   const before = images(await ps());
   await page.evaluate(() => { void window.os.localMounts(); });
-  await expect(page.locator('.surface[data-app-id="mounts"]')).toBeVisible({ timeout: 30000 });
+  await waitForVisible(page, '.surface[data-app-id="mounts"]', 30000);
   const mounts = images(await ps());
   const notePath = '/root/conformance-note.txt';
   await put(page, notePath, Buffer.from('hello'));
   // Files and Mounts are visible; open native Editor and Preview GUI surfaces.
-  await page.locator('.surface[data-app-id="mounts"]').getByRole('button', { name: 'Close', exact: true }).click();
-  await expect(page.locator('.surface[data-app-id="mounts"]')).toBeHidden({ timeout: 15000 });
-  await expect.poll(async () => (await ps()).some(p => p.comm === 'mounts'), { timeout: 15000 }).toBe(false);
+  await page.clickSelector('.surface[data-app-id="mounts"] > .titlebar button[aria-label="Close"]');
+  await waitForHidden(page, '.surface[data-app-id="mounts"]', 15000);
+  await pollUntil(async () => (await ps()).some(p => p.comm === 'mounts'), running => running === false, { timeout: 15000, label: 'mounts process exited' });
   const editorRun = page.evaluate(path => window.os.exec([{ path: '/usr/bin/vim', argv: ['vim', path] }], { cwd: '/', stdin: '' }), notePath);
-  const editorSurface = page.locator('.surface[data-app-id="editor"]');
-  await expect(editorSurface).toBeVisible({ timeout: 30000 });
-  const editorVisible = await editorSurface.isVisible();
+  const editorSelector = '.surface[data-app-id="editor"]';
+  await waitForVisible(page, editorSelector, 30000);
+  const editorVisible = await isVisible(page, editorSelector);
+  assert.equal(editorVisible, true);
   const editor = images(await ps());
-  await editorSurface.getByRole('button', { name: 'Close', exact: true }).click();
-  await expect(editorSurface).toBeHidden({ timeout: 15000 });
+  await page.clickSelector('.surface[data-app-id="editor"] > .titlebar button[aria-label="Close"]');
+  await waitForHidden(page, editorSelector, 15000);
   await editorRun;
-  await expect.poll(async () => (await ps()).some(p => p.comm === 'editor' || p.comm === 'vim'), { timeout: 15000 }).toBe(false);
+  await pollUntil(async () => (await ps()).some(p => p.comm === 'editor' || p.comm === 'vim'), running => running === false, { timeout: 15000, label: 'editor/vim process exited' });
   await page.evaluate(path => window.os.open(path), notePath);
-  const previewSurface = page.locator('.surface[data-app-id="preview"]');
-  await expect(previewSurface).toBeVisible({ timeout: 30000 });
+  const previewSelector = '.surface[data-app-id="preview"]';
+  await waitForVisible(page, previewSelector, 30000);
   const preview = images(await ps());
   rows.push(ok('gui-processes', 'ps', 'open Files/Mounts/Editor/Preview; inspect /proc', {
-    files_visible: await page.locator('.surface[data-app-id="files"]').isVisible(),
+    files_visible: await isVisible(page, '.surface[data-app-id="files"]'),
     editor_visible: editorVisible,
-    preview_visible: await previewSurface.isVisible(),
+    preview_visible: await isVisible(page, previewSelector),
     images_with_files: before,
     images_with_mounts: mounts,
     images_with_editor: editor,
@@ -491,7 +528,7 @@ async function processFacts(admin, url) {
   }));
   const tab = await context.newPage(); await ready(tab, url);
   await page.evaluate(() => { window.conformanceSleep = window.os.exec([{ path: '/usr/bin/sleep', argv: ['sleep', '60'] }], { cwd: '/', stdin: '' }); });
-  await expect.poll(async () => (await ps()).some(isSleep), { timeout: 30000 }).toBe(true);
+  await pollUntil(async () => (await ps()).some(isSleep), found => found === true, { timeout: 30000, label: 'sleep process visible' });
   const one = await ps(), two = await ps(tab);
   const sleep = one.find(isSleep);
   rows.push(ok('tab-pids', 'visibility', 'start sleep in tab A; inspect /proc in tab B', { other_tab_pid_visible: two.some(p => sameSleep(p, sleep)) }));

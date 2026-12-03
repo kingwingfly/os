@@ -1,7 +1,6 @@
 import { createInterface } from 'node:readline';
-import { mkdir, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { validRow } from './common.mjs';
+import { writeDirectoryPermissionsPrefs } from './cdp.mjs';
 
 export function compilerImage(image) {
   if(!/^[a-zA-Z0-9][a-zA-Z0-9_./:@-]*$/.test(image))throw new Error('invalid compiler image reference');
@@ -20,28 +19,23 @@ export async function withCleanup(action,cleanup) {
   }
 }
 
-export function browserOptions() {
-  const env={...process.env};delete env.DISPLAY;
-  return {channel:'chromium',headless:true,env,handleSIGINT:false,handleSIGTERM:false,
-    viewport:{width:1440,height:1000},args:['--ozone-platform=headless','--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader']};
+export function browserOptions(extra={}) {
+  return {
+    viewport:{width:1440,height:1000},
+    args:['--ozone-platform=headless','--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader'],
+    ...extra,
+  };
 }
 export async function directoryProfile(profile) {
-  // Full Chromium's permission context can grant the selected real directory;
-  // an incognito context or headless-shell's delegate denies write requests.
-  await mkdir(join(profile,'Default'),{recursive:true});
-  await writeFile(join(profile,'Default/Preferences'),JSON.stringify({profile:{default_content_setting_values:{file_system_read_guard:1,file_system_write_guard:1}}}));
-  return profile;
+  return writeDirectoryPermissionsPrefs(profile);
 }
-export async function mountHandle(page,context,dir) {
+export async function mountHandle(page,dir) {
   await page.evaluate(captureDirectoryDrop);
   try {
-    const cdp=await context.newCDPSession(page);
-    try {
-      for(const type of ['dragEnter','dragOver','drop'])await cdp.send('Input.dispatchDragEvent',{type,x:500,y:300,data:{items:[],files:[dir],dragOperationsMask:1}});
-    } finally {await cdp.detach();}
+    await page.dispatchDragFiles(500,300,[dir]);
     await page.evaluate(async()=>{window.conformanceHandle=await window.conformanceHandle;});
-    await page.mouse.click(500,300);
-    const permission=await page.evaluate(()=>window.conformanceHandle.requestPermission({mode:'readwrite'}));
+    await page.clickPoint(500,300);
+    const permission=await page.evaluate(()=>window.conformanceHandle.requestPermission({mode:'readwrite'}),undefined,{userGesture:true});
     if(permission!=='granted')throw new Error('host directory write grant unavailable: '+permission);
   } finally {
     await page.evaluate(()=>{document.getElementById('os-conformance-drop-shield')?.remove();}).catch(()=>{});
@@ -114,7 +108,7 @@ export async function putFile(call,path,bytes) {
   }
   await call([{close:{fd:opened.fd}}]);
 }
-// These callbacks execute in the browser: only returned data crosses Playwright.
+// These callbacks execute in the browser: only returned data crosses CDP.
 // Keep all mount-operation error handling here, including held-process detach.
 export async function mountOutcome({operation,path,filesystem,name,connection,address}) {
   try {

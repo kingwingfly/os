@@ -139,7 +139,7 @@ These three facts belong to the runtime, independently of filesystem profiles. A
 
 ## GUI protocol v1
 
-The opt-in seat has its own protocol checks. Rust exercises the portable compositor and headless host. Node launches the packaged WASI processes. Playwright exercises browser presentation. [Seat and surface contract](../architecture/contract.md#29-gui-surfaces-decided)
+The opt-in seat has its own protocol checks. Rust exercises the portable compositor and headless host. Node launches the packaged WASI processes. Rust CDP (`cargo xtask e2e`) exercises browser presentation. [Seat and surface contract](../architecture/contract.md#29-gui-surfaces-decided)
 
 | Case | Contract exercised |
 | --- | --- |
