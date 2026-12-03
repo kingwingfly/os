@@ -1617,3 +1617,272 @@ test('WEB-R2-P1-11: interrupted install with alternate chunk_size on shared blob
   assert.equal(rangeRes.status, 206);
   assert.deepEqual(Buffer.from(await rangeRes.arrayBuffer()), sharedBytes.subarray(0, 16));
 });
+
+test('WEB-R3-P1-01: verifyRelease() permits authorized rollback of a healthy sequenced generation below minReleaseSeq and still rejects unhealthy downgrades', async () => {
+  const keyPair = generateKeyPairSync('ed25519');
+  const rawPub = keyPair.publicKey.export({ format: 'der', type: 'spki' }).subarray(-32);
+  const keyId = hash(rawPub);
+  const makeSequenced = (name, seq) => {
+    const b = makeSignedReleaseBundle(name, { keyPair });
+    const rel = JSON.parse(b.routes.get(`/boot/releases/${b.releaseId}/manifest.json`).toString('utf8'));
+    rel.release_seq = seq;
+    const relBuf = Buffer.from(JSON.stringify(rel));
+    const newId = hash(relBuf);
+    const sig = Buffer.from(JSON.stringify({
+      format: 'os.signature',
+      version: 1,
+      key: keyId,
+      signature: sign(null, Buffer.concat([Buffer.from(SIGNING_DOMAIN_RELEASE_V2 + '\0'), relBuf]), keyPair.privateKey).toString('hex'),
+    }));
+    const routes = new Map(b.routes);
+    routes.set(`/boot/releases/${newId}/manifest.json`, relBuf);
+    routes.set(`/boot/releases/${newId}/signature.json`, sig);
+    for (const [k, v] of [...b.routes.entries()]) {
+      if (k.startsWith(`/boot/releases/${b.releaseId}/assets/`)) {
+        routes.set(k.replace(b.releaseId, newId), v);
+      }
+    }
+    routes.set('/boot/entries', Buffer.from(JSON.stringify({
+      format: 'os.boot',
+      version: 2,
+      default: newId,
+      protocol: 2,
+      schema: 10,
+      min_release_seq: seq,
+      trust: b.trust,
+    })));
+    return { ...b, releaseId: newId, routes };
+  };
+
+  const rel1 = makeSequenced('rollback-seq-1', 1);
+  const rel2 = makeSequenced('rollback-seq-2', 2);
+  const stores = buildMemoryStores();
+  let activeRoutes = rel1.routes;
+
+  const installer = createOfflineInstaller({
+    ...stores,
+    fetch: async url => {
+      const buf = activeRoutes.get(url);
+      return buf ? new Response(buf, { status: 200 }) : new Response(null, { status: 404 });
+    },
+  });
+
+  // 1. Install seq 1 -> boot -> markBootHealthy (`generations[rel1].healthy === true`).
+  await installer.install(rel1.releaseId);
+  await installer.beginOfflineBoot();
+  await installer.markBootHealthy(rel1.releaseId);
+  assert.equal((await installer.getState()).generations[rel1.releaseId].healthy, true);
+
+  // 2. Install seq 2 (ratchets `trustRoot.minReleaseSeq = 2`, `previous = rel1`).
+  activeRoutes = rel2.routes;
+  await installer.install(rel2.releaseId);
+  const stAfter2 = await installer.getState();
+  assert.equal(stAfter2.active, rel2.releaseId);
+  assert.equal(stAfter2.previous, rel1.releaseId);
+  assert.equal(stAfter2.trustRoot.minReleaseSeq, 2);
+
+  // 3. Simulate crash of seq 2 before `markBootHealthy`, then auto-rollback to healthy seq 1.
+  await installer.beginOfflineBoot();
+  await installer.abortOfflineBoot(rel2.releaseId);
+  const rolled = await installer.beginOfflineBoot();
+  assert.equal(rolled.rolledBack, true);
+  assert.equal(rolled.releaseId, rel1.releaseId);
+  const stRolled = await installer.getState();
+  assert.equal(stRolled.active, rel1.releaseId);
+  assert.equal(stRolled.generations[rel1.releaseId].healthy, true);
+  assert.equal(stRolled.trustRoot.minReleaseSeq, 2);
+
+  // 4. Run real `verifyRelease()` on the rolled-back pinned URL `/boot/releases/<rel1>/assets/index.html`
+  //    using the exact IDB state + OPFS files (zero network fetches allowed).
+  const makeMockIdb = stateReader => ({
+    open() {
+      const req = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null, onblocked: null };
+      queueMicrotask(() => {
+        req.result = {
+          objectStoreNames: { contains: () => true },
+          transaction() {
+            const tx = { oncomplete: null, onerror: null, onabort: null };
+            return {
+              ...tx,
+              objectStore() {
+                return {
+                  get() {
+                    const getReq = { result: undefined, error: null, onerror: null };
+                    stateReader().then(val => {
+                      getReq.result = val;
+                      tx.oncomplete?.();
+                    }, err => {
+                      getReq.error = err;
+                      getReq.onerror?.();
+                      tx.onerror?.();
+                    });
+                    return getReq;
+                  },
+                };
+              },
+              set oncomplete(fn) { tx.oncomplete = fn; },
+              set onerror(fn) { tx.onerror = fn; },
+              set onabort(fn) { tx.onabort = fn; },
+            };
+          },
+          close() {},
+        };
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  });
+  const makeOpfsDir = prefixPath => ({
+    async getDirectoryHandle(name) {
+      const next = prefixPath ? `${prefixPath}/${name}` : name;
+      const hasAny = [...stores.opfs.files.keys()].some(k => k.startsWith(`${next}/`));
+      if (!hasAny) throw Object.assign(new Error('not found'), { name: 'NotFoundError' });
+      return makeOpfsDir(next);
+    },
+    async getFileHandle(name) {
+      const full = prefixPath ? `${prefixPath}/${name}` : name;
+      const data = stores.opfs.files.get(full);
+      if (!data) throw Object.assign(new Error('not found'), { name: 'NotFoundError' });
+      return {
+        async getFile() {
+          return {
+            async arrayBuffer() {
+              return data.slice().buffer;
+            },
+          };
+        },
+      };
+    },
+  });
+
+  const saved = {
+    location: globalThis.location,
+    fetch: globalThis.fetch,
+    flag: globalThis.__osReleaseFetch,
+    indexedDB: globalThis.indexedDB,
+    navigatorDesc: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
+  };
+  const setNavigator = value => {
+    Object.defineProperty(globalThis, 'navigator', { value, configurable: true, writable: true });
+  };
+  try {
+    globalThis.indexedDB = makeMockIdb(() => stores.stateStore.read());
+    setNavigator({ storage: { getDirectory: async () => makeOpfsDir('') } });
+    globalThis.fetch = async () => { throw new Error('verifyRelease must not touch network for local rollback'); };
+    globalThis.location = {
+      pathname: `/boot/releases/${rel1.releaseId}/assets/index.html`,
+      href: `https://os.test/boot/releases/${rel1.releaseId}/assets/index.html`,
+      origin: 'https://os.test',
+    };
+    delete globalThis.__osReleaseFetch;
+    const modHealthy = await import(`../web/release.js?test=${sequence++}`);
+    await modHealthy.verifyRelease();
+
+    // 5. Conversely, if a local generation below `minReleaseSeq` is NOT healthy (`healthy: false`),
+    //    `verifyRelease()` MUST STILL refuse the downgrade!
+    await stores.stateStore.updateStrict(cur => {
+      cur.generations[rel1.releaseId].healthy = false;
+      cur.activeBootVerified = false;
+      return cur;
+    });
+    delete globalThis.__osReleaseFetch;
+    const modUnhealthy = await import(`../web/release.js?test=${sequence++}`);
+    await assert.rejects(modUnhealthy.verifyRelease(), /Release downgrade refused \(seq 1 < minReleaseSeq 2\)/);
+  } finally {
+    globalThis.location = saved.location;
+    globalThis.fetch = saved.fetch;
+    globalThis.__osReleaseFetch = saved.flag;
+    globalThis.indexedDB = saved.indexedDB;
+    if (saved.navigatorDesc) Object.defineProperty(globalThis, 'navigator', saved.navigatorDesc);
+    else delete globalThis.navigator;
+  }
+});
+
+test('WEB-R3-P1-02: shared Stage 1 boot helper executes /init, gates Stage 2 strictly on real switch_root, and refuses healthy ack when /init exits 1', async () => {
+  const {
+    claimPid1Owner,
+    createStage1SwitchRootWaiter,
+    execPid1Boot,
+    isStage2AfterSwitchRoot,
+    releasePid1Owner,
+    waitForPid1BootHealthy,
+  } = await import('../web/kernel/stage1-boot.js');
+
+  // 1. Valid-WASM `/init` exiting 1 before switch_root NEVER transitions to stage2 or healthy.
+  let stage = 'stage1';
+  let healthyFileExists = true; // Even if `/run/os/boot-healthy` were forged pre-switch_root!
+  const released = [];
+  const fakeKernel = {
+    boot_status: () => JSON.stringify({ stage }),
+    machine_init_action: async reqJson => {
+      const req = JSON.parse(reqJson);
+      if (req.op === 'inspect') return JSON.stringify({ boot: 'b1', generation: 1 });
+      if (req.op === 'claim') return JSON.stringify({ boot: 'b1', generation: 2, owner: req.owner });
+      if (req.op === 'release') {
+        released.push(req.owner);
+        return JSON.stringify({ boot: 'b1', generation: 2 });
+      }
+      throw new Error(`unexpected op ${req.op}`);
+    },
+    proc_statat: async (_pid, _anchor, path) => {
+      if (path === '/run/os/boot-healthy' && healthyFileExists) return { mode: 0o100644 };
+      throw Object.assign(new Error('ENOENT'), { errno: 'ENOENT' });
+    },
+  };
+
+  const { owner } = await claimPid1Owner(fakeKernel, 'host-1', 'a'.repeat(64));
+  assert.equal(owner.boot, 'b1');
+  assert.equal(owner.generation, 2);
+  assert.equal(isStage2AfterSwitchRoot(fakeKernel, 1), false);
+
+  const invoked = [];
+  const waiterFail = createStage1SwitchRootWaiter(500);
+  const resFail = await execPid1Boot({
+    exec: async (stages, opts) => {
+      invoked.push(stages);
+      await opts.prepare();
+      return { status: 1 };
+    },
+    kernelRequest: async (type, args) => {
+      assert.equal(type, 'boot_init');
+      assert.equal(args.owner.generation, 2);
+      return { pid: 1, path: '/init' };
+    },
+    owner,
+    token: 'b'.repeat(64),
+    stage1: true,
+  });
+  assert.deepEqual(invoked, [[['/init']]]);
+  assert.equal(resFail.status, 1);
+  assert.equal(isStage2AfterSwitchRoot(fakeKernel, 1), false);
+  waiterFail.settle({ ok: false, stage: 'stage1_recovery', error: 'Stage 1 /init exited 1' });
+  const failOutcome = await waiterFail.promise;
+  assert.equal(failOutcome.ok, false);
+  assert.equal(failOutcome.stage, 'stage1_recovery');
+
+  // Health check MUST refuse to report healthy while stage !== 'stage2'!
+  const notHealthy = await waitForPid1BootHealthy({
+    kernel: fakeKernel,
+    timeoutMs: 80,
+    pollMs: 10,
+    requireStage2: true,
+  });
+  assert.equal(notHealthy.healthy, false);
+
+  // 2. Real switch_root flips kernel boot_status().stage to 'stage2', allowing PID 1 reexec + health ack.
+  healthyFileExists = false;
+  stage = 'stage2';
+  assert.equal(isStage2AfterSwitchRoot(fakeKernel, 2), false, 'non-PID-1 must never trigger Stage 2');
+  assert.equal(isStage2AfterSwitchRoot(fakeKernel, 1), true);
+  setTimeout(() => { healthyFileExists = true; }, 25);
+  const healthyRes = await waitForPid1BootHealthy({
+    kernel: fakeKernel,
+    timeoutMs: 500,
+    pollMs: 10,
+    requireStage2: true,
+  });
+  assert.equal(healthyRes.healthy, true);
+
+  await releasePid1Owner(fakeKernel, 'host-1', owner);
+  assert.equal(released.length, 1);
+});

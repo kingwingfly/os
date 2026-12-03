@@ -645,35 +645,35 @@ test.describe('Linux-native /boot (BLS + bootctl), /etc/fstab, /etc/crypttab, an
     expect(rmSole.stderr).toMatch(/sole remaining/i);
 
     // 3. Non-root (`sudo: false`) cryptsetup mutations must fail non-zero with Permission denied.
-    for (const argv of [
-      ['cryptsetup', 'luksFormat', '/var/lib/unpriv.img', '--size', '2M', '--passphrase', 'nope', '--pbkdf', 'pbkdf2', '--pbkdf-force-iterations', '1000'],
-      ['cryptsetup', 'open', '/var/lib/unpriv.img', 'unpriv', '--passphrase', 'nope'],
-      ['cryptsetup', 'close', 'unpriv'],
+    for (const [argv, stdin] of [
+      [['cryptsetup', 'luksFormat', '/var/lib/unpriv.img', '--size', '2M', '--key-file', '-', '--pbkdf', 'pbkdf2', '--pbkdf-force-iterations', '1000'], 'nope'],
+      [['cryptsetup', 'open', '/var/lib/unpriv.img', 'unpriv', '--key-file', '-'], 'nope'],
+      [['cryptsetup', 'close', 'unpriv'], ''],
     ]) {
-      const res = await execCmd(page, argv, { sudo: false });
+      const res = await execCmd(page, argv, { sudo: false, stdin });
       expect(res.status, `expected non-root ${argv.join(' ')} to fail`).not.toBe(0);
       expect(res.stderr).toMatch(/Permission denied/i);
     }
 
-    // 4. Passphrase-backed LUKS2 format/open/close + wrong passphrase rejection + tampered LUKS2 keyslot rejection.
+    // 4. Stdin-keyed (`--key-file -`) LUKS2 format/open/close + wrong passphrase rejection + tampered LUKS2 keyslot rejection.
     const fmtPass = await execCmd(
       page,
       [
         'cryptsetup', 'luksFormat', '/var/lib/pass-vault.img',
         '--size', '2M',
-        '--passphrase', 'correct-pass-125',
+        '--key-file', '-',
         '--pbkdf', 'pbkdf2',
         '--pbkdf-force-iterations', '1000',
         '--batch-mode',
       ],
-      { sudo: true },
+      { sudo: true, stdin: 'correct-pass-125' },
     );
     expect(fmtPass.status, fmtPass.stderr).toBe(0);
 
     const openOk = await execCmd(
       page,
-      ['cryptsetup', 'open', '/var/lib/pass-vault.img', 'passvault', '--passphrase', 'correct-pass-125'],
-      { sudo: true },
+      ['cryptsetup', 'open', '/var/lib/pass-vault.img', 'passvault', '--key-file', '-'],
+      { sudo: true, stdin: 'correct-pass-125' },
     );
     expect(openOk.status, openOk.stderr).toBe(0);
     const passSecret = 'PASSPHRASE_SECRET_125';
@@ -685,8 +685,8 @@ test.describe('Linux-native /boot (BLS + bootctl), /etc/fstab, /etc/crypttab, an
     // Wrong passphrase must fail without creating /dev/mapper/passvault.
     const wrongPass = await execCmd(
       page,
-      ['cryptsetup', 'open', '/var/lib/pass-vault.img', 'passvault', '--passphrase', 'wrong-pass-999'],
-      { sudo: true },
+      ['cryptsetup', 'open', '/var/lib/pass-vault.img', 'passvault', '--key-file', '-'],
+      { sudo: true, stdin: 'wrong-pass-999' },
     );
     expect(wrongPass.status).not.toBe(0);
     expect(wrongPass.stderr).toMatch(/no key available|passphrase/i);
@@ -695,8 +695,8 @@ test.describe('Linux-native /boot (BLS + bootctl), /etc/fstab, /etc/crypttab, an
     // Right passphrase succeeds and recovers exact plaintext.
     const reopenOk = await execCmd(
       page,
-      ['cryptsetup', 'open', '/var/lib/pass-vault.img', 'passvault', '--passphrase', 'correct-pass-125'],
-      { sudo: true },
+      ['cryptsetup', 'open', '/var/lib/pass-vault.img', 'passvault', '--key-file', '-'],
+      { sudo: true, stdin: 'correct-pass-125' },
     );
     expect(reopenOk.status, reopenOk.stderr).toBe(0);
     const passRead = await pageCall(
@@ -731,8 +731,8 @@ test.describe('Linux-native /boot (BLS + bootctl), /etc/fstab, /etc/crypttab, an
 
     const openTampered = await execCmd(
       page,
-      ['cryptsetup', 'open', '/var/lib/pass-vault-tampered.img', 'tamperedvault', '--passphrase', 'correct-pass-125'],
-      { sudo: true },
+      ['cryptsetup', 'open', '/var/lib/pass-vault-tampered.img', 'tamperedvault', '--key-file', '-'],
+      { sudo: true, stdin: 'correct-pass-125' },
     );
     expect(openTampered.status).not.toBe(0);
     expect(openTampered.stderr).toMatch(/no key available|passphrase|invalid|checksum/i);

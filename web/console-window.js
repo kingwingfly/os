@@ -4,6 +4,13 @@ import { createBootProfileStore } from './kernel/boot-profile.js';
 import { createCowfsStore } from './kernel/cowfs-store.js';
 import { createImagePager } from './kernel/image-pager.js';
 import { createOfflineInstaller, registerOfflineServiceWorker } from './kernel/offline-installer.js';
+import {
+  claimPid1Owner,
+  execPid1Boot,
+  isStage2AfterSwitchRoot,
+  releasePid1Owner,
+  waitForPid1BootHealthy,
+} from './kernel/stage1-boot.js';
 
 const IS_WORKER = typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScope;
 
@@ -36,6 +43,7 @@ if (IS_WORKER) {
   let pid1Owner = null;
   let pid1Ended = false;
   let pid1Error = '';
+  let pid1SwitchedToStage2 = false;
   let standaloneSessionId = '';
   const kernelId = self.crypto?.randomUUID?.() ?? `standalone-${Date.now()}-${Math.random()}`;
 
@@ -85,7 +93,10 @@ if (IS_WORKER) {
         }
         case 'reexec': {
           const image = JSON.parse(await kernel.reexec(args.pid, JSON.stringify(args.local ?? null), args.path, JSON.stringify(args.argv ?? []), JSON.stringify(args.env ?? []), args.cwd ?? '/', '', host));
-          if (args.pid === 1 && kernel.is_service_image(1, 'init')) await kernel.standalone_prepare_login();
+          if (args.pid === 1 && (isStage2AfterSwitchRoot(kernel, args.pid) || kernel.is_service_image(1, 'init'))) {
+            pid1SwitchedToStage2 = true;
+            if (kernel.is_service_image(1, 'init')) await kernel.standalone_prepare_login();
+          }
           if (kernel.is_service_image(args.pid, 'mountd')) await executorMod.ensureMountHost();
           return image;
         }
@@ -217,9 +228,7 @@ if (IS_WORKER) {
     pid1Job = null;
     pid1Promise = null;
     if (pid1Owner && kernel) {
-      try {
-        await kernel.machine_init_action(JSON.stringify({ op: 'release', owner: pid1Owner }), kernelId);
-      } catch { /* ignore */ }
+      await releasePid1Owner(kernel, kernelId, pid1Owner);
     }
     pid1Owner = null;
   }
@@ -245,6 +254,7 @@ if (IS_WORKER) {
     pid1Owner = null;
     pid1Ended = false;
     pid1Error = '';
+    pid1SwitchedToStage2 = false;
     standaloneSessionId = '';
 
     const stage1Status = JSON.parse(await kernel.boot_stage1_standalone(
@@ -260,23 +270,21 @@ if (IS_WORKER) {
       return { status: stage1Status, bootHealthy: false, pagerStats: pager.stats() };
     }
 
-    // Codex Findings #2 & #10: execute real packaged Stage 1 `/init` (`early_init.wasm`) ->
-    // `/bin/switch_root` -> Stage 2 `/usr/bin/init` (`init.wasm`) as PID 1 through the executor
-    // preserving PID 1 & start time, and wait for PID 1 to write `/run/os/boot-healthy`!
+    // Execute real packaged Stage 1 `/init` (`early_init.wasm`) -> `/bin/switch_root` ->
+    // Stage 2 `/usr/bin/init` (`init.wasm`) as PID 1 through the shared boot path, preserving
+    // PID 1 & start time, and wait for real Stage 2 PID 1 to write `/run/os/boot-healthy`!
     const execUrl = new URL(asset('/executor-host.js'), self.location.href).href;
     executorMod ??= await import(/* @vite-ignore */ execUrl);
     const proof = randomHex32();
-    const inspected = JSON.parse(await kernel.machine_init_action(JSON.stringify({ op: 'inspect' }), kernelId));
-    const claimed = JSON.parse(await kernel.machine_init_action(
-      JSON.stringify({ op: 'claim', owner: { boot: inspected.boot, host: kernelId, proof, generation: inspected.generation } }),
-      kernelId,
-    ));
-    const owner = { boot: claimed.boot, host: kernelId, proof, generation: claimed.generation };
+    const { owner } = await claimPid1Owner(kernel, kernelId, proof);
     pid1Owner = owner;
     const token = randomHex32();
-    pid1Promise = executorMod.exec([['/init']], {
-      stdin: '',
-      prepare: async () => [{ ok: await self.kernelRequest('boot_init', { owner, token }) }],
+    pid1Promise = execPid1Boot({
+      exec: executorMod.exec,
+      kernelRequest: self.kernelRequest,
+      owner,
+      token,
+      stage1: true,
       onJob: job => { pid1Job = job; },
       onOutput: (fd, text) => {
         if (fd === 2) pid1Error = (pid1Error + text).slice(-4096);
@@ -290,21 +298,18 @@ if (IS_WORKER) {
       return { status: 1 };
     });
 
-    const deadline = Date.now() + 30_000;
-    let healthy = false;
-    while (Date.now() < deadline) {
-      if (pid1Ended) {
-        throw new Error(`PID 1 init exited prematurely before boot-healthy: ${pid1Error.trim() || 'exit'}`);
-      }
-      try {
-        await kernel.proc_statat(1, 0x7ffffffd, '/run/os/boot-healthy', true);
-        healthy = true;
-        break;
-      } catch {
-        await new Promise(r => setTimeout(r, 40));
-      }
+    const health = await waitForPid1BootHealthy({
+      kernel,
+      timeoutMs: 30_000,
+      pollMs: 40,
+      shouldStop: () => pid1Ended,
+      requireStage2: true,
+      isStage2Verified: () => pid1SwitchedToStage2,
+    });
+    if (pid1Ended) {
+      throw new Error(`PID 1 init exited prematurely before boot-healthy: ${pid1Error.trim() || 'exit'}`);
     }
-    if (!healthy) {
+    if (!health.healthy) {
       throw new Error(`Timed out waiting for PID 1 /usr/bin/init boot-healthy (${pid1Error.trim() || 'no stderr'})`);
     }
 

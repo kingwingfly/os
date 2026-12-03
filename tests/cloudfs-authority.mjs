@@ -406,7 +406,7 @@ test('L2 root seeding + EROFS, v2 statfs + non-root mknod, v2 FICLONE, and X-Pro
 
   await postAuthority('/api/sys', { calls: ['getcreds'] });
   const sql = await mf.unsafeGetDurableObjectStorage('cloudfs-l2-boundary', 'OsAuthority', { name: 'filesystem' });
-  assert.equal((await sql.exec("SELECT v FROM meta WHERE k = 'schema'"))[0].v, '10');
+  assert.equal((await sql.exec("SELECT v FROM meta WHERE k = 'schema'"))[0].v, '11');
 
   const now = Math.floor(Date.now() / 1000);
   const rootToken = randomUUID(), rootHash = createHash('sha256').update(rootToken).digest('base64url');

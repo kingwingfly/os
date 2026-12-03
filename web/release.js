@@ -389,7 +389,7 @@ export function verifyRelease(options = {}) {
       local
       && state
       && (state.active === releaseId || state.previous === releaseId)
-      && state.generations?.[releaseId]?.verified === true,
+      && state.generations?.[releaseId]?.healthy === true,
     );
     if (!isVerifiedLocalGeneration) {
       if (explicitSeq !== null) {

@@ -194,7 +194,7 @@ export function extractCowfsVolumeFromRef(rawRef) {
   return vol && /^[A-Za-z0-9._-]+$/.test(vol) && vol.length <= 128 ? vol : null;
 }
 
-export function buildTaskStorageScope(spec) {
+export function buildTaskReadScope(spec) {
   const repos = new Set();
   const volumeIds = new Set();
   const imgRepo = extractOciRepoFromRef(spec.image_ref);
@@ -202,10 +202,6 @@ export function buildTaskStorageScope(spec) {
     throw Object.assign(new Error(`Invalid task image_ref repository: ${spec.image_ref}`), { errno: 'EINVAL' });
   }
   repos.add(imgRepo);
-  if (!validRepoName(spec.output_repo)) {
-    throw Object.assign(new Error(`Invalid task output_repo: ${spec.output_repo}`), { errno: 'EINVAL' });
-  }
-  repos.add(spec.output_repo);
 
   const inputRefs = [];
   if (spec.input_snapshot_ref) inputRefs.push(spec.input_snapshot_ref);
@@ -236,8 +232,8 @@ export function buildTaskStorageScope(spec) {
     volumes: volumeList.length > 0,
     volume_ids: volumeList,
     volumes_ro: true,
-    registry_pull: true,
-    registry_push: true,
+    registry_pull: repoList.length > 0,
+    registry_push: false,
     registry_repos: repoList,
     cluster_read: false,
     cluster_write: false,
@@ -246,6 +242,38 @@ export function buildTaskStorageScope(spec) {
     cluster_compact: false,
     cluster_prefixes: [],
     cluster_node_id: null,
+  };
+}
+
+export function buildTaskOutputScope(spec) {
+  if (!validRepoName(spec.output_repo)) {
+    throw Object.assign(new Error(`Invalid task output_repo: ${spec.output_repo}`), { errno: 'EINVAL' });
+  }
+  return {
+    cloud_fs: false,
+    devices: [],
+    containers: false,
+    relay: false,
+    volumes: false,
+    volume_ids: [],
+    volumes_ro: true,
+    registry_pull: true,
+    registry_push: true,
+    registry_repos: [spec.output_repo],
+    cluster_read: false,
+    cluster_write: false,
+    cluster_watch: false,
+    cluster_lease: false,
+    cluster_compact: false,
+    cluster_prefixes: [],
+    cluster_node_id: null,
+  };
+}
+
+export function buildTaskStorageScopes(spec) {
+  return {
+    read: buildTaskReadScope(spec),
+    output: buildTaskOutputScope(spec),
   };
 }
 
@@ -325,12 +353,18 @@ function normalizeUrl(base, path) {
   return path.startsWith('http://') || path.startsWith('https://') ? path : `${root}${path}`;
 }
 
-function defaultOciFetch(fetchImpl, baseUrl) {
+function defaultOciFetch(fetchImpl, baseUrl, getAuthToken = null) {
   return async (method, url, headersObj, bodyBytes) => {
     const resolved = normalizeUrl(baseUrl, url);
     const headers = {};
     if (headersObj && typeof headersObj === 'object') {
-      for (const [k, v] of Object.entries(headersObj)) headers[k] = String(v);
+      for (const [k, v] of Object.entries(headersObj)) {
+        if (typeof getAuthToken === 'function' && k.toLowerCase() === 'x-process-token') {
+          headers[k] = String(getAuthToken());
+        } else {
+          headers[k] = String(v);
+        }
+      }
     }
     const init = {
       method,
@@ -760,9 +794,8 @@ export class KubeletAgent {
     }
   }
 
-  async _deriveStorageToken(spec) {
+  async _deriveAttemptToken(spec, scope, requestedExpires) {
     const en = this.enrollment;
-    const scope = buildTaskStorageScope(spec);
     const reply = await this._serviceAuthPost({
       derive_service_cred: {
         instance_id: en.instance_id,
@@ -772,10 +805,25 @@ export class KubeletAgent {
         cloud_access: false,
         cgroup: `/services/kubelet/attempts/${spec.workload_id}`,
         revoke_parent: false,
+        ...(Number.isSafeInteger(requestedExpires) ? { requested_expires: requestedExpires } : {}),
       },
     }, en.enrollment_id);
     if (!reply?.cred?.token) throw Object.assign(new Error('derive_service_cred failed'), { errno: 'EACCES' });
     return reply.cred.token;
+  }
+
+  async _deriveStorageTokens(spec) {
+    const scopes = buildTaskStorageScopes(spec);
+    const ttl = Math.max(60, Math.min(3600, Number(spec.timeout_secs || 300) + 120));
+    const requestedExpires = nowSecs() + ttl;
+    const readToken = await this._deriveAttemptToken(spec, scopes.read, requestedExpires);
+    try {
+      const outputToken = await this._deriveAttemptToken(spec, scopes.output, requestedExpires);
+      return { readToken, outputToken };
+    } catch (err) {
+      await this._revokeTokens([readToken]);
+      throw err;
+    }
   }
 
   async _scanPrefixAll(prefix, pageSize = CLUSTER_RANGE_PAGE_LIMIT) {
@@ -1038,7 +1086,7 @@ export class KubeletAgent {
       throw Object.assign(new Error('SandboxKernel wasm binding unavailable'), { errno: 'ENOSYS' });
     }
 
-    const storageToken = await this._deriveStorageToken(spec);
+    const { readToken, outputToken } = await this._deriveStorageTokens(spec);
     const active = {
       workloadId: wid,
       attemptGeneration: attemptGen,
@@ -1051,6 +1099,7 @@ export class KubeletAgent {
     let sb = null;
     let staged = null;
     let publishedCommitted = false;
+    let activeOciToken = readToken;
     try {
       const bootCfg = {
         workload_id: wid,
@@ -1064,12 +1113,12 @@ export class KubeletAgent {
         input_ref: spec.input_snapshot_ref,
         extra_inputs: spec.extra_inputs,
         base_url: this.baseUrl,
-        storage_token: storageToken,
+        storage_token: readToken,
         instance_id: en.instance_id,
         memory_max_bytes: spec.memory_max_bytes,
         pids_max: spec.pids_max,
       };
-      const ociFetch = defaultOciFetch(this.fetchImpl, this.baseUrl);
+      const ociFetch = defaultOciFetch(this.fetchImpl, this.baseUrl, () => activeOciToken);
       let exitCode = 0;
       let summary = null;
       try {
@@ -1206,12 +1255,15 @@ export class KubeletAgent {
       if (exitCode === 0 && !this.isSelfFenced() && !active.abortedReason) {
         const stagingTag = `staging-${wid}-${attemptGen}-${nodeGen}`;
         const annotation = `${wid}:${attemptGen}:${nodeGen}`;
+        // Switch OCI token exchange to the output-only push token strictly AFTER the guest worker
+        // exits and ONLY for staging/promoting `spec.output_repo` (WEB-R3-P2-01).
+        activeOciToken = outputToken;
         const stagedJson = await sb.stage_output(spec.output_repo, stagingTag, annotation);
         staged = JSON.parse(stagedJson);
       }
 
       if (this.isSelfFenced() || active.abortedReason) {
-        if (staged) await this._cleanupStaged(storageToken, staged);
+        if (staged) await this._cleanupStaged(outputToken, staged);
         return;
       }
 
@@ -1234,7 +1286,7 @@ export class KubeletAgent {
             if (confirmed === true) {
               const toPromote = staged;
               staged = null;
-              await this._promoteStaged(storageToken, wid, toPromote).catch(err => {
+              await this._promoteStaged(outputToken, wid, toPromote).catch(err => {
                 this.lastError = `output tag promotion failed after reconciled publish: ${err?.message ?? err}`;
               });
               this.completedAttempts++;
@@ -1249,12 +1301,12 @@ export class KubeletAgent {
         const toPromote = staged;
         staged = null;
         if (toPromote) {
-          await this._promoteStaged(storageToken, wid, toPromote);
+          await this._promoteStaged(outputToken, wid, toPromote);
         }
         this.completedAttempts++;
       } else {
         if (staged) {
-          await this._cleanupStaged(storageToken, staged);
+          await this._cleanupStaged(outputToken, staged);
           staged = null;
         }
         if (published.nodeFenced) {
@@ -1263,14 +1315,14 @@ export class KubeletAgent {
       }
     } finally {
       if (staged && !publishedCommitted) {
-        await this._cleanupStaged(storageToken, staged).catch(() => {});
+        await this._cleanupStaged(outputToken, staged).catch(() => {});
       }
       if (sb) {
         try { await sb.close(); } catch { /* ignore */ }
         try { sb.free?.(); } catch { /* ignore */ }
       }
       if (this.activeAttempt === active) this.activeAttempt = null;
-      await this._revokeTokens([storageToken]);
+      await this._revokeTokens([readToken, outputToken]);
     }
   }
 

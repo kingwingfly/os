@@ -3,7 +3,6 @@
 // All desktop applications (`terminal`, `files`, `mounts`, `editor`, `preview`) run as ordinary
 // unprivileged WASIX GUI processes (`#64` `L6c`). Zero Window compat apps remain.
 import { kernelCall, kernelPort } from '../kernel/protocol.js';
-import { exec } from '../kernel/page.js';
 import { HostPresentationAdapter } from './host-adapter.js';
 import { createHostMediaBroker } from './media-broker.js';
 import { inspectFaststart } from '../faststart.mjs';
@@ -636,49 +635,6 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
     return { local, cloud };
   }
 
-  async function bootstrapCloudSysroot(sr) {
-    if (sr.backing !== 'cloudfs' && sr.backing !== 'cowfs') {
-      throw new Error('Cannot run os-strap on an immutable OCI sysroot.');
-    }
-    const attached = await kernelCall('attach_cloud_sysroot', {
-      sysroot_id: sr.id,
-      org_slug: sr.org_slug,
-      namespace_slug: sr.namespace_slug,
-      slug: sr.slug,
-      backing: sr.backing,
-      tenant: sr.tenant ?? null,
-      volume_id: sr.volume_id ?? null,
-      read_only: false,
-      mountpoint: null,
-    });
-    const mountpoint = sr.id === 'sr:default:default:default' ? '/mnt/cloud'
-      : `/mnt/sysroots/${sr.org_slug}/${sr.namespace_slug}/${sr.slug}`;
-    if (attached?.mountpoint !== mountpoint || attached.read_only !== false) {
-      throw new Error(`Expected a writable sysroot at ${mountpoint}.`);
-    }
-    const rootSpec = `${sr.backing}:sr:${sr.org_slug}:${sr.namespace_slug}:${sr.slug}`;
-    const strap = await exec(
-      [{ path: '/usr/bin/os-strap', argv: ['os-strap', mountpoint, '--root', rootSpec, '--hostname', sr.slug, '--verify-bootable'] }],
-      { sudo: false },
-    );
-    if (strap?.status !== 0) {
-      throw new Error(`os-strap failed (status ${strap?.status ?? 1}): ${strap?.stderr || strap?.stdout || ''}`.trim());
-    }
-    const patchRes = await fetch(
-      `/api/cloud/orgs/${encodeURIComponent(sr.org_slug)}/namespaces/${encodeURIComponent(sr.namespace_slug)}/sysroots/${encodeURIComponent(sr.slug)}`,
-      {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ labels: { 'os.bootable': 'true', 'os.usr': 'current' } }),
-      },
-    );
-    const patchData = await patchRes.json().catch(() => null);
-    if (!patchRes.ok || patchData?.sysroot?.labels?.['os.bootable'] !== 'true') {
-      throw new Error(patchData?.error || `Bootable label was not confirmed (HTTP ${patchRes.status}).`);
-    }
-    return mountpoint;
-  }
-
   async function handleHostPortal(cmd) {
     if (!port || !desktopActive) return;
     const { request_id, surface_id, request } = cmd;
@@ -924,144 +880,6 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
       if (action.action === 'open_mounts') {
         void openMounts(action.tab || 'mounted');
         await sendOutcome({ status: 'action_done', notice: null });
-        return;
-      }
-      if (action.action === 'create_sysroot') {
-        try {
-          const payload = {
-            slug: action.slug,
-            backing: action.backing,
-            bootable: false,
-            ...(action.image_ref ? { image_ref: action.image_ref } : {}),
-          };
-          const res = await fetch(
-            `/api/cloud/orgs/${encodeURIComponent(action.org_slug)}/namespaces/${encodeURIComponent(action.namespace_slug)}/sysroots`,
-            {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(payload),
-            },
-          );
-          const data = await res.json().catch(() => ({}));
-          if (!res.ok) {
-            await sendOutcome({
-              status: 'error',
-              errno: res.status === 403 ? 'EACCES' : res.status === 409 ? 'EEXIST' : 'EINVAL',
-              detail: String(data?.error || `HTTP ${res.status}`),
-            });
-            return;
-          }
-          const sr = data?.sysroot;
-          const coords = [action.org_slug, action.namespace_slug, action.slug];
-          if (!coords.every(s => typeof s === 'string' && /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/.test(s))
-              || sr?.id !== `sr:${coords.join(':')}` || sr.org_slug !== action.org_slug
-              || sr.namespace_slug !== action.namespace_slug || sr.slug !== action.slug
-              || sr.backing !== action.backing || !['cloudfs', 'cowfs', 'oci'].includes(sr.backing)) {
-            throw new Error('Cloud returned a different or invalid sysroot.');
-          }
-          if ((sr.labels !== undefined && (!sr.labels || Object.getPrototypeOf(sr.labels) !== Object.prototype))
-              || ![undefined, 'false', '0'].includes(sr.labels?.['os.bootable'])
-              || (sr.bootable !== undefined && sr.bootable !== false)) {
-            throw new Error('Cloud did not confirm creation of a non-bootable sysroot.');
-          }
-          const bootable = action.bootable === true;
-          const strappedNote = bootable
-            ? ` and bootstrapped OS layout at ${await bootstrapCloudSysroot(sr)}` : '';
-          const { local, cloud } = await gatherAccountPortalState();
-          onChanged?.();
-          await sendOutcome({
-            status: 'state',
-            local,
-            cloud,
-            notice: `Created ${bootable ? 'bootable OS ' : ''}${action.backing} sysroot "${action.org_slug}/${action.namespace_slug}/${action.slug}"${strappedNote}.`,
-          });
-        } catch (err) {
-          await sendOutcome({ status: 'error', errno: normalizeErrno(err?.errno), detail: String(err?.message ?? err?.detail ?? err) });
-        }
-        return;
-      }
-      if (action.action === 'bootstrap_sysroot') {
-        try {
-          const mountpoint = await bootstrapCloudSysroot({ ...action, id: action.sysroot_id });
-          const { local, cloud } = await gatherAccountPortalState();
-          onChanged?.();
-          await sendOutcome({
-            status: 'state',
-            local,
-            cloud,
-            notice: `Bootstrapped "${action.org_slug}/${action.namespace_slug}/${action.slug}" at ${mountpoint} as a Bootable OS.`,
-          });
-        } catch (err) {
-          await sendOutcome({
-            status: 'error',
-            errno: normalizeErrno(err?.errno),
-            detail: String(err?.message ?? err?.detail ?? err),
-          });
-        }
-        return;
-      }
-      if (action.action === 'attach_sysroot') {
-        try {
-          const resp = await kernelCall('attach_cloud_sysroot', {
-            sysroot_id: action.sysroot_id,
-            org_slug: action.org_slug,
-            namespace_slug: action.namespace_slug,
-            slug: action.slug,
-            backing: action.backing,
-            tenant: action.tenant ?? null,
-            volume_id: action.volume_id ?? null,
-            read_only: Boolean(action.read_only),
-            mountpoint: null,
-          });
-          if (sessionStale()) {
-            await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
-            return;
-          }
-          const { local, cloud } = await gatherAccountPortalState();
-          onChanged?.();
-          await sendOutcome({
-            status: 'state',
-            local,
-            cloud,
-            notice: `Attached ${action.org_slug}/${action.namespace_slug}/${action.slug} at ${resp.mountpoint}${resp.read_only ? ' (ro)' : ''}.`,
-          });
-        } catch (err) {
-          await sendOutcome({
-            status: 'error',
-            errno: normalizeErrno(err?.errno),
-            detail: String(err?.message ?? err?.detail ?? err),
-          });
-        }
-        return;
-      }
-      if (action.action === 'set_break_glass') {
-        try {
-          const res = await fetch('/api/cloud/admin/break-glass', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ disabled: Boolean(action.disabled) }),
-          });
-          const data = await res.json().catch(() => ({}));
-          if (!res.ok) {
-            await sendOutcome({
-              status: 'error',
-              errno: res.status === 403 ? 'EACCES' : res.status === 409 ? 'EBUSY' : 'EINVAL',
-              detail: String(data?.error || `HTTP ${res.status}`),
-            });
-            return;
-          }
-          const { local, cloud } = await gatherAccountPortalState();
-          await sendOutcome({
-            status: 'state',
-            local,
-            cloud,
-            notice: action.disabled
-              ? 'Break-glass root cloud sign-in disabled.'
-              : 'Break-glass root cloud sign-in re-enabled.',
-          });
-        } catch (err) {
-          await sendOutcome({ status: 'error', errno: normalizeErrno(err?.errno), detail: String(err?.message ?? err) });
-        }
         return;
       }
       await sendOutcome({ status: 'error', errno: 'EOPNOTSUPP', detail: 'Unsupported account portal action.' });

@@ -22,7 +22,7 @@ import { test, expect } from './test.js';
 import { serveOfflineBootFixture } from './offline-boot-fixture.mjs';
 import http from 'node:http';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { accessSync, constants as fsConstants, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { extname, join, resolve } from 'node:path';
@@ -403,4 +403,79 @@ test('B-01..03 & B-08: installed Release v2 boots /console.html offline (0 reque
   expect(outboundRequests).toEqual([]);
   expect(serverHits).toEqual([]);
   expect(pageErrors).toEqual([]);
+});
+
+function buildValidWasiExit1Wasm() {
+  const enc = s => [...Buffer.from(s, 'utf8')];
+  const sec = (id, body) => [id, body.length, ...body];
+  const bytes = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...sec(1, [2, 0x60, 1, 0x7f, 0, 0x60, 0, 0]),
+    ...sec(2, [1, 22, ...enc('wasi_snapshot_preview1'), 9, ...enc('proc_exit'), 0x00, 0]),
+    ...sec(3, [1, 1]),
+    ...sec(5, [1, 0x00, 1]),
+    ...sec(7, [2, 6, ...enc('memory'), 0x02, 0, 6, ...enc('_start'), 0x00, 1]),
+    ...sec(10, [1, 6, 0, 0x41, 1, 0x10, 0, 0x0b]),
+  ]);
+  if (!WebAssembly.validate(bytes)) {
+    throw new Error('minimal WASI exit-1 wasm failed validation');
+  }
+  return bytes;
+}
+
+test('WEB-R3-P1-02: signed desktop boot executes real Stage 1 /init and rejects a valid-WASM /init that exits 1 (while Stage 2 /usr/bin/init is valid)', async ({ page }) => {
+  test.setTimeout(180_000);
+  const srcDist = join(repoRoot, 'dist');
+  const stageDir = await mkdtemp(join(tmpdir(), 'os-r3-p1-02-'));
+  let badSrv = null;
+  try {
+    const brokenAssetsDir = join(stageDir, 'dist-bad-early-init');
+    const outBundle = join(stageDir, 'bundle');
+    const keyPath = join(stageDir, 'TEST-KEY');
+    await cp(srcDist, brokenAssetsDir, { recursive: true });
+    // Replace ONLY Stage 1 `/init` (`usr/bin/early_init.wasm`) with a valid-WASM binary that exits 1;
+    // Stage 2 `/usr/bin/init.wasm` remains completely valid!
+    await mkdir(join(brokenAssetsDir, 'usr', 'bin'), { recursive: true });
+    await writeFile(join(brokenAssetsDir, 'usr', 'bin', 'early_init.wasm'), buildValidWasiExit1Wasm());
+    await writeFile(keyPath, Buffer.alloc(32, 79), { mode: 0o600 });
+
+    const badReleaseId = runXtask(['boot', '--assets', brokenAssetsDir, '--out', outBundle, '--name', 'bad-stage1-init']);
+    runXtask(['sign', '--bundle', outBundle, '--key-file', keyPath]);
+    const pub = JSON.parse(await readFile(join(outBundle, 'publisher.json'), 'utf8'));
+    const badTrust = { keys: pub.keys, revoked: [] };
+
+    const started = await startStaticBootServer(brokenAssetsDir, outBundle, badReleaseId, badTrust);
+    badSrv = started.srv;
+
+    // 1. Install signed Release v2 with broken Stage 1 `/init` + register offline SW.
+    await page.goto(`${started.url}/offline-boot.html`);
+    await page.waitForFunction(() => Boolean(window.osOffline?.installer));
+    await page.evaluate(async id => {
+      await window.osOffline.registerOfflineServiceWorker('/offline-sw.js');
+      await window.osOffline.installer.install(id);
+    }, badReleaseId);
+    await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
+
+    // 2. Boot signed desktop (`/`, 307-redirected to pinned `/boot/releases/<id>/assets/index.html`).
+    //    Stage 1 `/init` exits 1 before `switch_root` -> desktop MUST enter `stage1_recovery`
+    //    with `stage1_init_failed` and NEVER reach `stage2` or mark healthy!
+    await page.goto(`${started.url}/`);
+    await page.waitForFunction(() => Boolean(window.os?.bootStatus), null, { timeout: 60_000 });
+    expect(await page.evaluate(() => window.crossOriginIsolated)).toBe(true);
+    const status = await page.evaluate(() => window.os.bootStatus());
+    expect(status.stage).toBe('stage1_recovery');
+    expect(status.recovery?.reason?.kind).toBe('stage1_init_failed');
+    expect(status.boot_healthy).toBe(false);
+
+    // 3. Verify offline installer state did NOT mark the broken generation healthy.
+    await page.goto(`${started.url}/offline-boot.html`);
+    await page.waitForFunction(() => Boolean(window.osOffline?.installer));
+    const state = await page.evaluate(() => window.osOffline.installer.getState());
+    expect(state.active).toBe(badReleaseId);
+    expect(state.activeBootVerified).toBe(false);
+    expect(Boolean(state.generations?.[badReleaseId]?.healthy)).toBe(false);
+  } finally {
+    if (badSrv) await new Promise(r => badSrv.close(r));
+    await rm(stageDir, { recursive: true, force: true });
+  }
 });

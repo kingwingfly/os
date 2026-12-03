@@ -5,6 +5,16 @@ import { imageBlobRead } from './image-pager.js';
 import { createBootProfileStore } from './boot-profile.js';
 import { createCowfsStore } from './cowfs-store.js';
 import { runPreviewJob, cancelPreviewJobsForSurface, resetAllPreviewWorkers, setPreviewActivityListener } from './preview-workers.js';
+import {
+  buildPid1BootOptions,
+  claimPid1Owner,
+  createStage1SwitchRootWaiter,
+  execPid1Boot,
+  isStage2AfterSwitchRoot,
+  readKernelBootStatus,
+  releasePid1Owner,
+  waitForPid1BootHealthy,
+} from './stage1-boot.js';
 // The client kernel: a classic dedicated Worker (one isolated OS instance per tab), so it can
 // importScripts the no-modules wasm-bindgen build. The Rust kernel (crates/client-kernel) owns
 // this instance's LocalProcessTable, persistent local `os-cowfs` root volume, local accounts
@@ -50,6 +60,8 @@ let offlineInstaller;
 let bootedOfflineReleaseId = null;
 let bootedOfflinePinned = false;
 let bootHealthMarked = false;
+let stage1SwitchRootVerified = false;
+let stage1HandoffWait = null;
 let bootOptsCached = null;
 let kubeletHostLoaded = false;
 let netdHostLoaded = false;
@@ -479,16 +491,20 @@ function broadcastInitStatus() {
   broadcast({ v: VERSION, type: 'event', event: 'machine_init', value: currentInitStatus() });
 }
 
+function settleStage1Handoff(runId, outcome) {
+  if (!stage1HandoffWait) return;
+  if (runId == null || stage1HandoffWait.runId === 0 || stage1HandoffWait.runId === runId) {
+    const waiter = stage1HandoffWait;
+    stage1HandoffWait = null;
+    waiter.settle(outcome);
+  }
+}
+
 async function releaseLocalInitOwner() {
   const owner = localInitOwner;
   localInitOwner = null;
-  if (!owner || !kernel) return;
-  try {
-    localInitView = JSON.parse(await kernel.machine_init_action(
-      JSON.stringify({ op: 'release', owner }),
-      kernelId,
-    ));
-  } catch { /* already released or rebooted */ }
+  const released = await releasePid1Owner(kernel, kernelId, owner);
+  if (released) localInitView = released;
 }
 
 async function abortUnhealthyOfflineBoot() {
@@ -503,23 +519,29 @@ async function waitForPid1BootHealthyAndMark(runId) {
   if (!kernel) return;
   const targetReleaseId = bootedOfflineReleaseId;
   const shouldMarkOffline = Boolean(targetReleaseId && !bootedOfflinePinned && !bootHealthMarked);
-  const deadline = Date.now() + 20_000;
-  while (Date.now() < deadline) {
-    if (runId !== localInitRunId || localInitAbort || !localInitRunning || !kernel) return;
-    try {
-      await kernel.proc_statat(1, 0x7ffffffd, '/run/os/boot-healthy', true);
-      if (runId !== localInitRunId || localInitAbort || !localInitRunning) return;
-      if (shouldMarkOffline && bootedOfflineReleaseId === targetReleaseId && !bootHealthMarked) {
-        // Codex Finding #10: bind health acknowledgement strictly to the boot attempt's own
-        // release ID, and ONLY after PID 1 writes `/run/os/boot-healthy` (multi-user + user-session active).
-        await offlineInstaller.markBootHealthy(targetReleaseId);
-      }
-      bootHealthMarked = true;
-      broadcast({ v: VERSION, type: 'event', event: 'boot-healthy', value: { releaseId: targetReleaseId ?? releaseId } });
-      return;
-    } catch {
-      await new Promise(r => setTimeout(r, 40));
+  const res = await waitForPid1BootHealthy({
+    kernel,
+    timeoutMs: 20_000,
+    pollMs: 40,
+    shouldStop: () => runId !== localInitRunId || localInitAbort || !localInitRunning || !kernel,
+    requireStage2: true,
+    isStage2Verified: () => (
+      readKernelBootStatus(kernel)?.stage === 'stage2'
+      && (!bootOptsCached?.executeStage1Init || stage1SwitchRootVerified)
+    ),
+  });
+  if (res.aborted) return;
+  if (res.healthy) {
+    if (runId !== localInitRunId || localInitAbort || !localInitRunning) return;
+    if (shouldMarkOffline && bootedOfflineReleaseId === targetReleaseId && !bootHealthMarked) {
+      // Codex Finding #10 + WEB-R3-P1-02: bind health acknowledgement strictly to the boot attempt's
+      // own release ID, and ONLY after real Stage 1 `/init` -> `switch_root` -> Stage 2 PID 1
+      // writes `/run/os/boot-healthy` (multi-user + user-session active).
+      await offlineInstaller.markBootHealthy(targetReleaseId);
     }
+    bootHealthMarked = true;
+    broadcast({ v: VERSION, type: 'event', event: 'boot-healthy', value: { releaseId: targetReleaseId ?? releaseId } });
+    return;
   }
   if (shouldMarkOffline && runId === localInitRunId && bootedOfflineReleaseId === targetReleaseId) {
     await abortUnhealthyOfflineBoot();
@@ -571,9 +593,43 @@ async function driveCloudOnlineTarget(action, scope = null) {
   } catch { /* fallback to direct kernel mount/detach already applied */ }
 }
 
-async function launchLocalInit() {
-  if (currentBootStage !== 'stage2' || !kernel || localInitRunning || localInitAbort) return;
+async function launchStage1InitAndWaitSwitchRoot(timeoutMs = 30_000) {
+  if (!globalThis.crossOriginIsolated) {
+    await abortUnhealthyOfflineBoot();
+    localInitState = 'unavailable';
+    localInitError = 'Cross-origin isolation is required to execute Stage 1 /init and PID 1 /usr/bin/init.';
+    currentBootStage = 'stage1';
+    broadcastInitStatus();
+    return { ok: false, stage: 'stage1', error: localInitError };
+  }
+  const waiter = createStage1SwitchRootWaiter(timeoutMs, () => {
+    if (localInitJob) {
+      try { localInitJob.signal(9); } catch {}
+    }
+  });
+  stage1HandoffWait = { runId: 0, settle: waiter.settle };
+  void launchLocalInit({ stage1: true });
+  const outcome = await waiter.promise;
+  if (stage1HandoffWait?.settle === waiter.settle) stage1HandoffWait = null;
+  return outcome;
+}
+
+async function launchLocalInit({ stage1 = false } = {}) {
+  const stageAllowed = stage1 ? currentBootStage === 'stage1' : currentBootStage === 'stage2';
+  if (!stageAllowed || !kernel || localInitRunning || localInitAbort) {
+    if (stage1) {
+      settleStage1Handoff(null, {
+        ok: false,
+        stage: 'stage1_recovery',
+        error: 'Unable to launch Stage 1 /init in current kernel state.',
+      });
+    }
+    return;
+  }
   const runId = ++localInitRunId;
+  if (stage1 && stage1HandoffWait && stage1HandoffWait.runId === 0) {
+    stage1HandoffWait.runId = runId;
+  }
   const previous = localInitPromise;
   localInitRunning = true;
   localInitState = 'starting';
@@ -584,47 +640,22 @@ async function launchLocalInit() {
       if (previous) {
         await Promise.race([previous.catch(() => {}), new Promise(r => setTimeout(r, 2000))]);
       }
-      if (runId !== localInitRunId || localInitAbort || !kernel) return;
+      if (runId !== localInitRunId || localInitAbort || !kernel) {
+        if (stage1) {
+          settleStage1Handoff(runId, { ok: false, stage: 'stage1_recovery', error: 'Stage 1 /init launch aborted.' });
+        }
+        return;
+      }
       if (!localInitProof) localInitProof = randomHex32();
-      const inspected = JSON.parse(await kernel.machine_init_action(
-        JSON.stringify({ op: 'inspect' }),
-        kernelId,
-      ));
-      if (runId !== localInitRunId || localInitAbort) return;
-      const claimed = JSON.parse(await kernel.machine_init_action(
-        JSON.stringify({
-          op: 'claim',
-          owner: {
-            boot: inspected.boot,
-            host: kernelId,
-            proof: localInitProof,
-            generation: inspected.generation,
-          },
-        }),
-        kernelId,
-      ));
+      const { claimed, owner } = await claimPid1Owner(kernel, kernelId, localInitProof);
       if (runId !== localInitRunId || localInitAbort) {
-        await kernel.machine_init_action(
-          JSON.stringify({
-            op: 'release',
-            owner: {
-              boot: claimed.boot,
-              host: kernelId,
-              proof: localInitProof,
-              generation: claimed.generation,
-            },
-          }),
-          kernelId,
-        ).catch(() => {});
+        await releasePid1Owner(kernel, kernelId, owner);
+        if (stage1) {
+          settleStage1Handoff(runId, { ok: false, stage: 'stage1_recovery', error: 'Stage 1 /init launch canceled.' });
+        }
         return;
       }
       localInitView = claimed;
-      const owner = {
-        boot: claimed.boot,
-        host: kernelId,
-        proof: localInitProof,
-        generation: claimed.generation,
-      };
       localInitOwner = owner;
       broadcastInitStatus();
       if (!globalThis.crossOriginIsolated) {
@@ -637,23 +668,34 @@ async function launchLocalInit() {
         localInitError = 'Cross-origin isolation is required to execute PID 1 /usr/bin/init.';
         currentBootStage = 'stage1';
         broadcastInitStatus();
+        if (stage1) {
+          settleStage1Handoff(runId, { ok: false, stage: 'stage1', error: localInitError });
+        }
         return;
       }
       const { exec } = await import(asset('/executor-host.js'));
-      if (runId !== localInitRunId || localInitAbort) return;
+      if (runId !== localInitRunId || localInitAbort) {
+        if (stage1) {
+          settleStage1Handoff(runId, { ok: false, stage: 'stage1_recovery', error: 'Stage 1 /init launch canceled.' });
+        }
+        return;
+      }
       let error = '';
       const token = randomHex32();
-      const result = await exec([['init']], {
-        stdin: '',
+      const pid1BootParams = {
+        kernelRequest: self.kernelRequest,
+        owner,
+        token,
         cancelled: () => runId !== localInitRunId || localInitAbort,
-        prepare: async () => [{ ok: await self.kernelRequest('boot_init', { owner, token }) }],
         onJob: job => {
           if (runId !== localInitRunId || localInitAbort) {
             job.signal(9);
             return;
           }
           localInitJob = job;
-          if (job.started && job.pids.includes(1) && localInitState !== 'running') {
+          // In Stage 1, keep `localInitState = 'starting'` until `/bin/switch_root` -> `reexec`
+          // actually transitions the kernel to `stage2` (WEB-R3-P1-02).
+          if (!stage1 && job.started && job.pids.includes(1) && localInitState !== 'running') {
             localInitState = 'running';
             broadcastInitStatus();
             void waitForPid1BootHealthyAndMark(runId);
@@ -662,7 +704,10 @@ async function launchLocalInit() {
         onOutput: (fd, text) => {
           if (fd === 2) error = (error + text).slice(-4096);
         },
-      });
+      };
+      const result = stage1
+        ? await execPid1Boot({ exec, ...pid1BootParams, stage1: true })
+        : await exec([['init']], buildPid1BootOptions(pid1BootParams));
       if (runId !== localInitRunId) return;
       localInitJob = null;
       localInitRunning = false;
@@ -670,6 +715,19 @@ async function launchLocalInit() {
         await releaseLocalInitOwner();
         localInitState = 'stopped';
         broadcastInitStatus();
+        if (stage1 && !stage1SwitchRootVerified) {
+          settleStage1Handoff(runId, { ok: false, stage: 'stage1_recovery', error: 'Stage 1 /init aborted before switch_root.' });
+        }
+        return;
+      }
+      if (stage1 && !stage1SwitchRootVerified) {
+        await releaseLocalInitOwner();
+        localInitFailures++;
+        localInitError = error.trim() || `Stage 1 /init exited before switch_root (status ${result?.status ?? 'unknown'})`;
+        localInitState = 'failed';
+        broadcastInitStatus();
+        await abortUnhealthyOfflineBoot();
+        settleStage1Handoff(runId, { ok: false, stage: 'stage1_recovery', error: localInitError });
         return;
       }
       if (result?.status === 0) {
@@ -735,9 +793,7 @@ async function launchLocalInit() {
             await resetWsHostIfLoaded();
             await (await import(asset('/executor-host.js'))).resetMountHost();
             await kernel.boot_vfs(bootOptsCached ? JSON.stringify(bootOptsCached) : undefined);
-            if (bootOptsCached?.initramfs) {
-              await wasm_bindgen.boot_stage1_initramfs(bootOptsCached.initramfs);
-            }
+            stage1SwitchRootVerified = false;
             const prof = bootProfileStore ? await bootProfileStore.load() : null;
             let rbBootRes = { stage: 'stage2' };
             if (cowfsStore) {
@@ -749,7 +805,7 @@ async function launchLocalInit() {
             }
             lastBootRes = rbBootRes;
             currentBootStage = rbBootRes?.stage ?? 'stage1_recovery';
-            if (currentBootStage !== 'stage2') {
+            if (currentBootStage !== 'stage2' && currentBootStage !== 'stage1') {
               await abortUnhealthyOfflineBoot();
               localInitState = currentBootStage === 'stage1_recovery' ? 'recovery' : 'stopped';
               localInitError = rbBootRes?.recovery?.message ?? rbBootRes?.stage1_failure?.message ?? 'Reboot did not reach Stage 2.';
@@ -764,10 +820,25 @@ async function launchLocalInit() {
             localInitView = rebooted;
             const executor = await import(asset('/executor-host.js'));
             void executor.reconcile().catch(() => {});
-            await login?.reset?.();
             localInitFailures = 0;
             localInitError = '';
-            void launchLocalInit();
+            if (localInitPromise === runPromise) localInitPromise = null;
+            if (currentBootStage === 'stage1') {
+              const handoff = await launchStage1InitAndWaitSwitchRoot(30_000);
+              if (!handoff.ok || currentBootStage !== 'stage2') {
+                await abortUnhealthyOfflineBoot();
+                currentBootStage = handoff.stage === 'stage1' ? 'stage1' : 'stage1_recovery';
+                localInitError = handoff.error || 'Reboot Stage 1 /init failed before switch_root.';
+                localInitState = currentBootStage === 'stage1' ? 'unavailable' : 'recovery';
+                broadcastInitStatus();
+                return;
+              }
+              lastBootRes = handoff.boot ?? readKernelBootStatus(kernel) ?? lastBootRes;
+              await login?.reset?.();
+            } else {
+              await login?.reset?.();
+              void launchLocalInit();
+            }
           } catch (rbErr) {
             await abortUnhealthyOfflineBoot();
             currentBootStage = 'stage1_recovery';
@@ -799,6 +870,11 @@ async function launchLocalInit() {
       localInitState = 'failed';
       broadcastInitStatus();
       console.warn('local PID 1 init launch failed:', err);
+      if (stage1 && !stage1SwitchRootVerified) {
+        await abortUnhealthyOfflineBoot();
+        settleStage1Handoff(runId, { ok: false, stage: 'stage1_recovery', error: localInitError });
+        return;
+      }
       if (runId === localInitRunId && !localInitAbort && localInitFailures <= 3) {
         setTimeout(() => {
           if (runId === localInitRunId && !localInitAbort) void launchLocalInit();
@@ -994,6 +1070,8 @@ function boot(bootOverride = null) {
     bootedOfflineReleaseId = null;
     bootedOfflinePinned = false;
     bootHealthMarked = false;
+    stage1SwitchRootVerified = false;
+    stage1HandoffWait = null;
     if (hasIdb || hasTestStores) {
       try {
         profile = await bootProfileStore.load();
@@ -1030,6 +1108,7 @@ function boot(bootOverride = null) {
           }
           if (resolved.images?.initramfs) {
             bootOpts.initramfs = JSON.stringify(resolved.images.initramfs);
+            bootOpts.executeStage1Init = true;
           }
           if (resolved.images?.root_template) {
             bootOpts.rootTemplate = JSON.stringify(resolved.images.root_template);
@@ -1052,15 +1131,20 @@ function boot(bootOverride = null) {
     }
     self.wasm_bindgen = wasm_bindgen;
     kernel = new wasm_bindgen.Kernel('', kernelId);
+    self.kernel = kernel;
+    if (!self.kernelRequest) {
+      self.kernelRequest = async (type, args) => {
+        const run = () => dispatch({ type, args }, kernelId, '', true);
+        return await (isConcurrentCall(type) ? run() : serially(run)).catch(error => {
+          const refused = failure(error);
+          throw Object.assign(new Error(refused.detail ?? refused.errno), refused);
+        });
+      };
+    }
     stage0ReadyResolve();
     let bootRes = null;
     try {
       if (profileLoadErr) throw profileLoadErr;
-      if (resolvedOffline && bootOpts.initramfs) {
-        // Verify packaged Stage 1 initramfs (`/init`, `/bin/mount`, `/bin/switch_root`, `/bin/cowfsck`, `/bin/sh`)
-        // before pivoting into Stage 2 (WEB-R2-P1-04).
-        await wasm_bindgen.boot_stage1_initramfs(bootOpts.initramfs);
-      }
       if (!hasIdb && !hasTestStores) {
         if (testStores?.allowEphemeralTestMode !== true) {
           throw Object.assign(new Error('IndexedDB is unavailable. Refusing ephemeral boot fallback.'), { errno: 'ENOTSUP' });
@@ -1220,7 +1304,35 @@ function boot(bootOverride = null) {
       };
     }
     lastBootRes = bootRes;
-    if (bootRes?.stage === 'stage1_recovery') {
+    const value = JSON.parse(await kernel.init());
+    let pid1AlreadyLaunched = false;
+    if (bootRes?.stage === 'stage1') {
+      // Signed Release v2 desktop boot: execute real packaged Stage 1 `/init` (`early_init.wasm`)
+      // -> `/bin/switch_root` -> Stage 2 `/usr/bin/init` before establishing login sessions or
+      // reporting `stage2` (WEB-R3-P1-02).
+      currentBootStage = 'stage1';
+      const handoff = await launchStage1InitAndWaitSwitchRoot(30_000);
+      if (handoff.ok && currentBootStage === 'stage2') {
+        pid1AlreadyLaunched = true;
+        bootRes = handoff.boot ?? readKernelBootStatus(kernel) ?? { ...bootRes, stage: 'stage2' };
+        lastBootRes = bootRes;
+      } else {
+        currentBootStage = handoff.stage === 'stage1' ? 'stage1' : 'stage1_recovery';
+        if (currentBootStage === 'stage1_recovery') {
+          bootRes = {
+            ...(bootRes ?? {}),
+            stage: 'stage1_recovery',
+            recovery: {
+              reason: { kind: 'stage1_init_failed', detail: handoff.error || 'Stage 1 /init failed before switch_root.' },
+              message: handoff.error || 'Stage 1 /init failed before switch_root.',
+              available_snapshots: [],
+            },
+          };
+          lastBootRes = bootRes;
+        }
+        await abortUnhealthyOfflineBoot();
+      }
+    } else if (bootRes?.stage === 'stage1_recovery') {
       currentBootStage = bootRes.stage;
       stage0BootInFlight = false;
       pendingChoice?.onAttemptResult({ ok: false, stage: 'stage1_recovery', boot: bootRes, recovery: bootRes.recovery });
@@ -1228,7 +1340,6 @@ function boot(bootOverride = null) {
       await abortUnhealthyOfflineBoot();
     }
     await restoreSeatPolicyForAccount();
-    const value = JSON.parse(await kernel.init());
     const { LoginCoordinator } = await import(asset('/login-session.js'));
     const proof = randomHex32();
     let lastLogin;
@@ -1254,15 +1365,20 @@ function boot(bootOverride = null) {
       },
     });
     await login.tick();
-    currentBootStage = bootRes?.stage ?? 'stage2';
+    currentBootStage = bootRes?.stage ?? (currentBootStage === 'stage1' ? 'stage1' : 'stage2');
     stage0BootInFlight = false;
-    pendingChoice?.onAttemptResult({ ok: currentBootStage === 'stage2', stage: currentBootStage, boot: bootRes });
+    pendingChoice?.onAttemptResult({
+      ok: currentBootStage === 'stage2',
+      stage: currentBootStage,
+      boot: bootRes,
+      ...(bootRes?.recovery ? { recovery: bootRes.recovery } : {}),
+    });
     pendingChoice = null;
-    if (currentBootStage === 'stage2') {
+    if (currentBootStage === 'stage2' && !pid1AlreadyLaunched) {
       void launchLocalInit();
-    } else {
-      localInitState = 'recovery';
-      localInitError = bootRes?.recovery?.message ?? '';
+    } else if (currentBootStage !== 'stage2') {
+      if (localInitState !== 'unavailable') localInitState = 'recovery';
+      localInitError = bootRes?.recovery?.message ?? localInitError;
       broadcastInitStatus();
     }
     if (bootRes) broadcast({ v: VERSION, type: 'event', event: 'stage0-booted', value: bootRes });
@@ -3747,6 +3863,17 @@ async function dispatch(message, host, tab, internal = false) {
     // A process's own execve: its image replaced, its pid, credentials and descriptors kept.
     case 'reexec': {
       const image = JSON.parse(await kernel.reexec(args.pid, JSON.stringify(args.local ?? null), args.path, JSON.stringify(args.argv ?? []), JSON.stringify(args.env ?? []), args.cwd ?? '/', tab ?? '', host));
+      if (args.pid === 1 && currentBootStage === 'stage1' && isStage2AfterSwitchRoot(kernel, args.pid)) {
+        stage1SwitchRootVerified = true;
+        currentBootStage = 'stage2';
+        lastBootRes = readKernelBootStatus(kernel) ?? lastBootRes;
+        if (localInitRunning && localInitState !== 'running') {
+          localInitState = 'running';
+          broadcastInitStatus();
+          void waitForPid1BootHealthyAndMark(localInitRunId);
+        }
+        settleStage1Handoff(localInitRunId, { ok: true, stage: 'stage2', boot: lastBootRes });
+      }
       if (kernel.is_service_image(args.pid, 'mountd')) {
         const executor = await import(asset('/executor-host.js'));
         await executor.ensureMountHost();
