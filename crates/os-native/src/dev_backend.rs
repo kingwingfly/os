@@ -170,6 +170,18 @@ impl DeviceBackend for NativeDevBackend {
     fn sync_device<'a>(&'a self, rdev: &'a str) -> BoxFuture<'a, ()> {
         self.stack.sync_device(rdev)
     }
+
+    fn device_stat(&self, rdev: &str) -> Option<(u64, bool)> {
+        self.stack.device_stat(rdev)
+    }
+
+    fn acquire_device_mount_guard(
+        &self,
+        rdev: &str,
+        want_writable: bool,
+    ) -> vfs::Result<Option<Box<dyn std::any::Any>>> {
+        self.stack.acquire_device_mount_guard(rdev, want_writable)
+    }
 }
 
 pub fn build_native_dev_backend(
@@ -391,5 +403,210 @@ mod tests {
         assert_eq!(std::fs::read_dir(&moved).unwrap().count(), 1);
         assert_eq!(std::fs::read(orig.join("state")).unwrap(), b"decoy");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_dev_backend_delegates_loop_stat_dm_create_and_busy_detach_guard() {
+        use abi::contract::dm_ioctl::DmCreateRequest;
+        use base64::Engine;
+        use std::cell::Cell;
+        use vfs::devfs::DevTmpFs;
+        use vfs::guidev::GuiDeviceRegistry;
+        use vfs::loopdev::{LoopNodeManager, LoopRegistry};
+        use vfs::memfs::MemFs;
+        use vfs::tundev::{TunPolicy, TunRegistry};
+        use vfs::{Cred, Filesystem, FsId, MountBacking, StartAnchor, Vfs};
+
+        struct DummyGuiSink;
+        impl os_gui_proto::GuiHostSink for DummyGuiSink {
+            fn display(&self, _cmd: os_gui_proto::DisplayCmd) {}
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let loop_reg = LoopRegistry::new();
+            let dm_reg = Arc::new(DmCryptRegistry::new());
+            let caller = Rc::new(Cell::new(Some(1u32)));
+            let gui_reg = GuiDeviceRegistry::new(
+                Rc::new(DummyGuiSink) as Rc<dyn os_gui_proto::GuiHostSink>,
+                Rc::clone(&caller),
+            );
+            let tun_reg = Rc::new(TunRegistry::with_policy(
+                Rc::new(vfs::tundev::QueueOnlyTunSink),
+                Rc::clone(&caller),
+                TunPolicy {
+                    allow_root_open: true,
+                },
+            ));
+            let vblk_reg = Rc::new(VblkRegistry::new());
+            let backend = build_native_dev_backend_with_vblk_and_dm(
+                loop_reg.clone(),
+                gui_reg,
+                vblk_reg,
+                tun_reg,
+                Arc::clone(&dm_reg),
+            );
+            let dev_fs = Rc::new(DevTmpFs::new(
+                FsId("devtmpfs".into()),
+                2,
+                Box::new(|| (1_700_000_000, 0)),
+                backend,
+            ));
+            let mut root_cred = Cred::root();
+            root_cred.umask = 0;
+            dev_fs
+                .mknod(
+                    &root_cred,
+                    &dev_fs.root(),
+                    "loop-control",
+                    0o660,
+                    "loop:control",
+                )
+                .await
+                .unwrap();
+            loop_reg.attach_devfs(Rc::clone(&dev_fs) as Rc<dyn LoopNodeManager>);
+            dev_fs.register_dm_devices().unwrap();
+            dm_reg.attach_devfs(Rc::clone(&dev_fs) as Rc<dyn vfs::dmcrypt::DmNodeManager>);
+
+            let mem = Rc::new(MemFs::new(
+                FsId("tmpfs:root".into()),
+                1,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1_700_000_000, 0)),
+            ));
+            let factory = Rc::new(vfs::DefaultFilesystemFactory::new(Rc::new(|| {
+                (1_700_000_000, 0)
+            })));
+            let vfs = Vfs::boot(
+                "native-dev-test",
+                Rc::new(MountBacking::new(mem as Rc<dyn Filesystem>, vfs::FsType::TmpFs)),
+                "tmpfs",
+                factory,
+            )
+            .await
+            .unwrap();
+            vfs.mkdirat(1, StartAnchor::Root, "/dev", 0o755)
+                .await
+                .unwrap();
+            vfs.mount_on_namespace(
+                &vfs.system_namespace(),
+                &root_cred,
+                Rc::new(MountBacking::new(
+                    Rc::clone(&dev_fs) as Rc<dyn Filesystem>,
+                    vfs::FsType::DevTmpFs,
+                )),
+                None,
+                "devtmpfs",
+                "/dev",
+                vfs::MountFlags::default(),
+                0,
+                None,
+            )
+            .await
+            .unwrap();
+
+            // Create a 2 MiB backing image file in `/` and attach it via `/dev/loop0`.
+            let total_size: usize = 2 * 1024 * 1024;
+            let img = vec![0u8; total_size];
+            let fd = vfs
+                .openat(
+                    1,
+                    StartAnchor::Root,
+                    "/luks.img",
+                    abi::O_CREAT | abi::O_RDWR,
+                    0o600,
+                )
+                .await
+                .unwrap();
+            let mut off = 0usize;
+            while off < img.len() {
+                let n = vfs.pwrite(1, fd, &img[off..], off as u64).await.unwrap();
+                off += n;
+            }
+            let _ = vfs.close(1, fd).await;
+
+            // Attach read-only first to verify `device_stat` reports exact size AND strips write bits.
+            let loop_idx = loop_reg.get_free(&root_cred).unwrap() as usize;
+            assert_eq!(loop_idx, 0);
+            let fd_ro = vfs
+                .openat(1, StartAnchor::Root, "/luks.img", abi::O_RDONLY, 0)
+                .await
+                .unwrap();
+            loop_reg.set_fd(&vfs, 1, loop_idx, fd_ro).await.unwrap();
+            let _ = vfs.close(1, fd_ro).await;
+            let st_ro = vfs
+                .statat(1, StartAnchor::Root, "/dev/loop0", false)
+                .await
+                .unwrap();
+            assert_eq!(st_ro.size, total_size as u64);
+            assert_eq!(st_ro.mode & 0o222, 0, "RO loop0 must strip write mode bits");
+            loop_reg.clr_fd(&root_cred, loop_idx).await.unwrap();
+
+            // Re-attach read-write and verify full capacity + write bits + DM_DEV_CREATE over /dev/loop0.
+            let fd_rw = vfs
+                .openat(1, StartAnchor::Root, "/luks.img", abi::O_RDWR, 0)
+                .await
+                .unwrap();
+            loop_reg.set_fd(&vfs, 1, loop_idx, fd_rw).await.unwrap();
+            let _ = vfs.close(1, fd_rw).await;
+            let st_rw = vfs
+                .statat(1, StartAnchor::Root, "/dev/loop0", false)
+                .await
+                .unwrap();
+            assert_eq!(st_rw.size, total_size as u64);
+            assert_ne!(st_rw.mode & 0o200, 0, "RW loop0 must expose write mode bit");
+
+            // Open `/dev/loop0` and create a dm-crypt mapping over it (requires live `device_stat` > 0
+            // and pins the loop backing via `acquire_device_mount_guard`).
+            let loop_fd = vfs
+                .openat(1, StartAnchor::Root, "/dev/loop0", abi::O_RDWR, 0)
+                .await
+                .unwrap();
+            let loop_file = vfs.process_fds(1).unwrap().borrow().get(loop_fd).unwrap();
+            let _ = vfs.close(1, loop_fd).await;
+
+            let req = DmCreateRequest {
+                name: "vault0".into(),
+                backing_fd: 0,
+                backing_path: "/dev/loop0".into(),
+                cipher: "aes-xts-plain64".into(),
+                key_bits: 512,
+                kdf: "pbkdf2".into(),
+                sector_size: 512,
+                data_offset: 1024 * 1024,
+                data_size: 0,
+                iv_tweak: 0,
+                read_only: false,
+                uuid: "11111111-2222-4333-8444-555555555555".into(),
+                label: "vault0".into(),
+                volume_key_b64: base64::engine::general_purpose::STANDARD.encode([0x5au8; 64]),
+            };
+            let dm_status = dm_reg
+                .create_mapping_from_request(&root_cred, loop_file, req)
+                .await
+                .unwrap();
+            assert_eq!(dm_status.data_size, 1024 * 1024);
+            let dm_st = vfs
+                .statat(1, StartAnchor::Root, "/dev/mapper/vault0", false)
+                .await
+                .unwrap();
+            assert_eq!(dm_st.size, dm_status.data_size);
+
+            // Detaching `/dev/loop0` (`LOOP_CLR_FD`) while mapped by `dm-crypt` MUST fail `EBUSY`!
+            assert_eq!(
+                loop_reg.clr_fd(&root_cred, loop_idx).await,
+                Err(Errno::EBUSY)
+            );
+
+            // Removing the dm-crypt mapping releases the backing guard so `LOOP_CLR_FD` succeeds.
+            dm_reg.remove_mapping(&root_cred, "vault0").await.unwrap();
+            loop_reg.clr_fd(&root_cred, loop_idx).await.unwrap();
+        });
     }
 }

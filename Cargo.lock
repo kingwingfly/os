@@ -2991,6 +2991,7 @@ dependencies = [
  "sha2 0.11.1",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wasmparser",
  "zeroize",
 ]
 

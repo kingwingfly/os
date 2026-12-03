@@ -764,49 +764,88 @@ impl SettingsApp {
                 })?;
             }
             SettingsUiMsg::SetBootDefault { entry_id } => {
-                match run_bootctl_cmd(self.uid, &["set-default".into(), entry_id.clone()]) {
-                    Ok(()) => {
-                        self.core.error = None;
-                        self.core.notice = Some(format!("Default boot entry set to {entry_id}"));
-                    }
-                    Err(e) => {
-                        self.core.notice = None;
-                        self.core.error = Some(e);
+                let trimmed = entry_id.trim();
+                if trimmed.is_empty()
+                    || trimmed.starts_with('-')
+                    || !abi::boot::valid_bls_entry_id(trimmed)
+                {
+                    self.core.notice = None;
+                    self.core.error = Some(format!("Invalid boot entry ID: {entry_id}"));
+                } else {
+                    match run_bootctl_cmd(
+                        self.uid,
+                        &["set-default".into(), "--".into(), trimmed.to_string()],
+                    ) {
+                        Ok(()) => {
+                            self.core.error = None;
+                            self.core.notice =
+                                Some(format!("Default boot entry set to {trimmed}"));
+                        }
+                        Err(e) => {
+                            self.core.notice = None;
+                            self.core.error = Some(e);
+                        }
                     }
                 }
                 self.push_snapshot()?;
             }
             SettingsUiMsg::SetBootOneshot { entry_id } => {
-                let args = if entry_id.trim().is_empty() {
-                    vec!["set-oneshot".into()]
+                let trimmed = entry_id.trim();
+                if !trimmed.is_empty()
+                    && (trimmed.starts_with('-') || !abi::boot::valid_bls_entry_id(trimmed))
+                {
+                    self.core.notice = None;
+                    self.core.error = Some(format!("Invalid one-shot boot entry ID: {entry_id}"));
                 } else {
-                    vec!["set-oneshot".into(), entry_id.clone()]
-                };
-                match run_bootctl_cmd(self.uid, &args) {
-                    Ok(()) => {
-                        self.core.error = None;
-                        self.core.notice = Some(if entry_id.trim().is_empty() {
-                            "Cleared one-shot boot entry".into()
-                        } else {
-                            format!("Scheduled one-shot boot into {entry_id}")
-                        });
-                    }
-                    Err(e) => {
-                        self.core.notice = None;
-                        self.core.error = Some(e);
+                    let args = if trimmed.is_empty() {
+                        vec!["set-oneshot".into()]
+                    } else {
+                        vec!["set-oneshot".into(), "--".into(), trimmed.to_string()]
+                    };
+                    match run_bootctl_cmd(self.uid, &args) {
+                        Ok(()) => {
+                            self.core.error = None;
+                            self.core.notice = Some(if trimmed.is_empty() {
+                                "Cleared one-shot boot entry".into()
+                            } else {
+                                format!("Scheduled one-shot boot into {trimmed}")
+                            });
+                        }
+                        Err(e) => {
+                            self.core.notice = None;
+                            self.core.error = Some(e);
+                        }
                     }
                 }
                 self.push_snapshot()?;
             }
             SettingsUiMsg::SetBootTimeout { timeout } => {
-                match run_bootctl_cmd(self.uid, &["set-timeout".into(), timeout.clone()]) {
-                    Ok(()) => {
-                        self.core.error = None;
-                        self.core.notice = Some(format!("Boot menu timeout set to {timeout}"));
-                    }
-                    Err(e) => {
-                        self.core.notice = None;
-                        self.core.error = Some(e);
+                let trimmed = timeout.trim();
+                let valid_timeout = !trimmed.is_empty()
+                    && !trimmed.starts_with('-')
+                    && (matches!(trimmed, "menu-force" | "menu-hidden")
+                        || trimmed
+                            .strip_suffix('s')
+                            .unwrap_or(trimmed)
+                            .parse::<u32>()
+                            .is_ok());
+                if !valid_timeout {
+                    self.core.notice = None;
+                    self.core.error = Some(format!("Invalid boot menu timeout: {timeout}"));
+                } else {
+                    match run_bootctl_cmd(
+                        self.uid,
+                        &["set-timeout".into(), "--".into(), trimmed.to_string()],
+                    ) {
+                        Ok(()) => {
+                            self.core.error = None;
+                            self.core.notice =
+                                Some(format!("Boot menu timeout set to {trimmed}"));
+                        }
+                        Err(e) => {
+                            self.core.notice = None;
+                            self.core.error = Some(e);
+                        }
                     }
                 }
                 self.push_snapshot()?;
@@ -1002,7 +1041,7 @@ impl SettingsApp {
                     ClientEvent::DocumentMessage { surface_id, text }
                         if surface_id == self.surface_id =>
                     {
-                        if let Some(full) = self.doc_asm.feed(&text)
+                        if let Some(full) = self.doc_asm.feed(&text).into_payload(&text)
                             && let Ok(msg) = serde_json::from_str::<SettingsUiMsg>(&full)
                         {
                             self.handle_ui_msg(msg)?;

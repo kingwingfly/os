@@ -18,8 +18,9 @@
 use abi::Errno;
 use abi::boot::{
     ACTIVE_BOOT_ENTRY_PATH, ActiveBootEntry, BOOT_ENTRIES_DIR, BOOT_LOADER_CONF,
-    BOOT_ONESHOT_PATH, FSTAB_PATH, LoaderConfig, RootTarget, cmdline_has_flag, cmdline_param,
-    parse_bls_entry, parse_init_from_cmdline, parse_loader_conf, parse_root_target_from_cmdline,
+    BOOT_ONESHOT_PATH, CRYPTTAB_PATH, CRYPTTAB_STATUS_PATH, ESP_VOLUME_ID, FSTAB_PATH,
+    LoaderConfig, RootTarget, cmdline_has_flag, cmdline_param, parse_bls_entry,
+    parse_init_from_cmdline, parse_loader_conf, parse_root_target_from_cmdline,
     parse_usr_image_spec, resolve_boot_entry, valid_bls_entry_id,
 };
 use abi::contract::mount_flags;
@@ -115,6 +116,12 @@ pub trait EarlyInitBackend {
     }
     fn write_file(&mut self, path: &str, content: &str, mode: u32) -> io::Result<()>;
     fn run_cowfsck(&mut self, target: &str) -> io::Result<i32>;
+    fn run_cryptsetup_unlock_all(&mut self, _crypttab_path: &str, _prefix: &str) -> io::Result<i32> {
+        Ok(0)
+    }
+    fn run_cryptsetup_close(&mut self, _name: &str) -> io::Result<i32> {
+        Ok(0)
+    }
     fn mount(
         &mut self,
         source: Option<&str>,
@@ -187,6 +194,41 @@ impl EarlyInitBackend for OsEarlyInitBackend {
         )?;
         let status = child.wait()?;
         Ok(status.code().unwrap_or(8))
+    }
+
+    fn run_cryptsetup_unlock_all(&mut self, crypttab_path: &str, prefix: &str) -> io::Result<i32> {
+        let bin = if Path::new("/sysroot/usr/bin/cryptsetup").exists() {
+            "/sysroot/usr/bin/cryptsetup"
+        } else {
+            "/usr/bin/cryptsetup"
+        };
+        let child = os_posix::process::spawn(
+            &[
+                bin.to_string(),
+                "unlock-all".to_string(),
+                "--crypttab".to_string(),
+                crypttab_path.to_string(),
+                "--prefix".to_string(),
+                prefix.to_string(),
+            ],
+            os_posix::process::Stdin::Null,
+        )?;
+        let status = child.wait()?;
+        Ok(status.code().unwrap_or(1))
+    }
+
+    fn run_cryptsetup_close(&mut self, name: &str) -> io::Result<i32> {
+        let bin = if Path::new("/sysroot/usr/bin/cryptsetup").exists() {
+            "/sysroot/usr/bin/cryptsetup"
+        } else {
+            "/usr/bin/cryptsetup"
+        };
+        let child = os_posix::process::spawn(
+            &[bin.to_string(), "close".to_string(), name.to_string()],
+            os_posix::process::Stdin::Null,
+        )?;
+        let status = child.wait()?;
+        Ok(status.code().unwrap_or(1))
     }
 
     fn mount(
@@ -309,7 +351,7 @@ fn verify_volume_with_cowfsck(
     }
 }
 
-fn resolve_bls_cmdline(backend: &impl EarlyInitBackend) -> io::Result<Option<String>> {
+fn resolve_bls_cmdline(backend: &impl EarlyInitBackend) -> io::Result<Option<(String, bool)>> {
     match backend.read_file(ACTIVE_BOOT_ENTRY_PATH) {
         Ok(raw) => {
             let active: ActiveBootEntry = serde_json::from_str(&raw).map_err(|e| {
@@ -319,7 +361,9 @@ fn resolve_bls_cmdline(backend: &impl EarlyInitBackend) -> io::Result<Option<Str
                 )
             })?;
             if !active.cmdline.trim().is_empty() {
-                return Ok(Some(active.cmdline));
+                let is_default_local =
+                    !active.oneshot_used && active.entry_id == abi::boot::BOOT_DEFAULT_ENTRY_ID;
+                return Ok(Some((active.cmdline, is_default_local)));
             }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -361,7 +405,9 @@ fn resolve_bls_cmdline(backend: &impl EarlyInitBackend) -> io::Result<Option<Str
                             "no selectable BLS entry under /boot/loader/entries",
                         )
                     })?;
-                return Ok(Some(selected.cmdline()));
+                let is_default_local = oneshot.as_deref() != Some(selected.id.as_str())
+                    && selected.id == abi::boot::BOOT_DEFAULT_ENTRY_ID;
+                return Ok(Some((selected.cmdline(), is_default_local)));
             }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -376,7 +422,7 @@ fn resolve_bls_cmdline(backend: &impl EarlyInitBackend) -> io::Result<Option<Str
                     || cmdline_param(trimmed, "os.usr").is_some()
                     || cmdline_param(trimmed, "init").is_some())
             {
-                return Ok(Some(trimmed.to_string()));
+                return Ok(Some((trimmed.to_string(), false)));
             }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -425,8 +471,9 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
 
     // Step 1b: Resolve selected BLS boot plan (`/run/os/boot-active.json`, `/boot/loader/*`,
     // or `/proc/cmdline`) before falling back to `BootProfile` (`USER2-P1-04` / `BOOT-R2-P1-05`).
-    let bls_cmdline = match resolve_bls_cmdline(backend) {
-        Ok(plan) => plan,
+    let (bls_cmdline, is_default_local_entry) = match resolve_bls_cmdline(backend) {
+        Ok(Some((plan, is_default))) => (Some(plan), is_default),
+        Ok(None) => (None, false),
         Err(err) => {
             let errno = os_posix::errno_of(&err);
             return enter_recovery_outcome(
@@ -453,8 +500,12 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
         stage2_init_path = parse_init_from_cmdline(cmdline);
     }
 
-    // Step 2: Mount `/sysroot` from the selected BLS boot plan (or legacy `BootProfile`).
-    let root_info = if let Some(ref cmdline) = bls_cmdline {
+    // Step 2: Mount `/sysroot` from the selected BLS boot plan (or legacy/snapshot `BootProfile`).
+    let use_bls_root = bls_cmdline.is_some()
+        && !(matches!(profile.root, RootSpec::Snapshot { .. }) && is_default_local_entry);
+    let root_info = if use_bls_root
+        && let Some(ref cmdline) = bls_cmdline
+    {
         let target = match parse_root_target_from_cmdline(cmdline) {
             Ok(t) => t,
             Err(msg) => {
@@ -949,8 +1000,72 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
         );
     }
 
+    // Mount independent ESP (`volume:os-esp-boot-v1`) onto `/sysroot/boot` when Stage 1 exposed
+    // `/boot` so Stage 2 `bootctl` and `fstab` see the live independent ESP (`BOOT-R3-P1-03`).
+    if backend.list_dir(BOOT_ENTRIES_DIR).is_ok() {
+        let esp_source = format!("volume:{ESP_VOLUME_ID}");
+        let _ = backend.mount(Some(&esp_source), "/sysroot/boot", Some("cowfs"), 0, None);
+    }
+
+    // Step 3b: Auto-unlock non-`noauto` keyfile-backed `/sysroot/etc/crypttab` entries BEFORE
+    // `switch_root` (with full rollback on failure) when not already unlocked by Stage 1 host
+    // (`BOOT-R3-P1-03`).
+    let mut unlocked_crypttab_here = false;
+    let sysroot_crypttab_path = format!("/sysroot{CRYPTTAB_PATH}");
+    if backend.read_file(CRYPTTAB_STATUS_PATH).is_err() {
+        match backend.read_file(&sysroot_crypttab_path) {
+            Ok(text) => {
+                let has_entries = text
+                    .lines()
+                    .map(str::trim)
+                    .any(|l| !l.is_empty() && !l.starts_with('#'));
+                if has_entries {
+                    match backend.run_cryptsetup_unlock_all(&sysroot_crypttab_path, "/sysroot") {
+                        Ok(0) => {
+                            unlocked_crypttab_here = true;
+                        }
+                        Ok(code) => {
+                            return enter_recovery_outcome(
+                                backend,
+                                format!(
+                                    "Stage 1 /etc/crypttab auto-unlock failed (exit {code}); rolled back partial mappings"
+                                ),
+                                Some(Errno::EACCES),
+                            );
+                        }
+                        Err(err) => {
+                            let errno = os_posix::errno_of(&err);
+                            return enter_recovery_outcome(
+                                backend,
+                                format!("Stage 1 /etc/crypttab auto-unlock error: {err}"),
+                                errno,
+                            );
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                let errno = os_posix::errno_of(&err);
+                return enter_recovery_outcome(
+                    backend,
+                    format!("failed to read {sysroot_crypttab_path}: {err}"),
+                    errno,
+                );
+            }
+        }
+    }
+
     // Step 4: Transfer PID 1 to Stage 2 via `switch_root` using the selected `init=` target.
     if let Err(err) = backend.exec_switch_root("/sysroot", &stage2_init_path) {
+        if unlocked_crypttab_here
+            && let Ok(raw) = backend.read_file(CRYPTTAB_STATUS_PATH)
+            && let Ok(map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw)
+        {
+            for name in map.keys().rev() {
+                let _ = backend.run_cryptsetup_close(name);
+            }
+        }
         let errno = os_posix::errno_of(&err);
         return enter_recovery_outcome(backend, format!("switch_root failed: {err}"), errno);
     }
@@ -978,8 +1093,13 @@ mod tests {
         files: BTreeMap<String, String>,
         cowfsck_code: i32,
         cowfsck_targets: Vec<String>,
+        cryptsetup_code: i32,
+        cryptsetup_calls: Vec<(String, String)>,
+        cryptsetup_closed: Vec<String>,
+        cryptsetup_status_on_ok: Option<String>,
         mount_fail_errno: Option<Errno>,
         home_subvol_errno: Option<Errno>,
+        fail_switch_root: bool,
         fail_recovery_exec: bool,
         mounts: Vec<(String, String, u64, Option<String>)>,
         logs: Vec<String>,
@@ -999,8 +1119,13 @@ mod tests {
                 files,
                 cowfsck_code: 0,
                 cowfsck_targets: Vec::new(),
+                cryptsetup_code: 0,
+                cryptsetup_calls: Vec::new(),
+                cryptsetup_closed: Vec::new(),
+                cryptsetup_status_on_ok: None,
                 mount_fail_errno: None,
                 home_subvol_errno: Some(Errno::ENOENT),
+                fail_switch_root: false,
                 fail_recovery_exec: false,
                 mounts: Vec::new(),
                 logs: Vec::new(),
@@ -1044,6 +1169,21 @@ mod tests {
             self.cowfsck_targets.push(target.to_string());
             Ok(self.cowfsck_code)
         }
+        fn run_cryptsetup_unlock_all(&mut self, crypttab_path: &str, prefix: &str) -> io::Result<i32> {
+            self.cryptsetup_calls
+                .push((crypttab_path.to_string(), prefix.to_string()));
+            if self.cryptsetup_code == 0
+                && let Some(ref status_json) = self.cryptsetup_status_on_ok
+            {
+                self.files
+                    .insert(CRYPTTAB_STATUS_PATH.to_string(), status_json.clone());
+            }
+            Ok(self.cryptsetup_code)
+        }
+        fn run_cryptsetup_close(&mut self, name: &str) -> io::Result<i32> {
+            self.cryptsetup_closed.push(name.to_string());
+            Ok(0)
+        }
         fn mount(
             &mut self,
             source: Option<&str>,
@@ -1078,6 +1218,11 @@ mod tests {
             self.logs.push(line.to_string());
         }
         fn exec_switch_root(&mut self, newroot: &str, init: &str) -> io::Result<()> {
+            if self.fail_switch_root {
+                return Err(io::Error::other(os_posix::OsCallError(abi::Error::new(
+                    Errno::ENOEXEC,
+                ))));
+            }
             self.switched = Some((newroot.to_string(), init.to_string()));
             Ok(())
         }
@@ -1397,13 +1542,50 @@ mod tests {
             Some(("/sysroot".into(), "/sbin/custom-init".into()))
         );
         assert_eq!(mock.cowfsck_targets, vec!["volume:vol-custom"]);
-        assert_eq!(mock.mounts.len(), 2);
+        assert_eq!(mock.mounts.len(), 3);
         assert_eq!(mock.mounts[0].0, "cowfs:volume:vol-custom");
         assert_eq!(mock.mounts[0].1, "/sysroot");
         assert_eq!(mock.mounts[0].3.as_deref(), Some("subvol=@work,excl"));
         // `/sysroot/usr` MUST NOT be mounted when `os.usr=none`!
         assert!(!mock.mounts.iter().any(|m| m.1 == "/sysroot/usr"));
         assert_eq!(mock.mounts[1].1, "/sysroot/tmp");
+        assert_eq!(mock.mounts[2].0, format!("cowfs:volume:{ESP_VOLUME_ID}"));
+        assert_eq!(mock.mounts[2].1, "/sysroot/boot");
+    }
+
+    #[test]
+    fn early_init_runs_stage1_crypttab_unlock_all_and_rolls_back_on_failure() {
+        // 1. Non-zero `cryptsetup unlock-all` fails closed into Stage 1 recovery before switch_root.
+        let mut fail_mock = MockEarlyInit::new(&BootProfile::default());
+        fail_mock.files.insert(
+            format!("/sysroot{CRYPTTAB_PATH}"),
+            "vault /var/vault.img /etc/cryptsetup-keys.d/vault.key luks\n".into(),
+        );
+        fail_mock.cryptsetup_code = 1;
+        let out = run_early_init(&mut fail_mock).unwrap();
+        assert!(matches!(out, EarlyBootOutcome::Recovery { .. }));
+        assert_eq!(
+            fail_mock.cryptsetup_calls,
+            vec![(format!("/sysroot{CRYPTTAB_PATH}"), "/sysroot".to_string())]
+        );
+        assert!(fail_mock.switched.is_none());
+
+        // 2. When `cryptsetup unlock-all` succeeds and `switch_root` subsequently fails,
+        //    Stage 1 closes the mappers it opened in reverse order before entering recovery.
+        let mut rollback_mock = MockEarlyInit::new(&BootProfile::default());
+        rollback_mock.files.insert(
+            format!("/sysroot{CRYPTTAB_PATH}"),
+            "a_vault /var/a.img /etc/cryptsetup-keys.d/a.key luks\nb_vault /var/b.img /etc/cryptsetup-keys.d/b.key luks\n".into(),
+        );
+        rollback_mock.cryptsetup_status_on_ok =
+            Some(r#"{"a_vault":{"active":true},"b_vault":{"active":true}}"#.into());
+        rollback_mock.fail_switch_root = true;
+        let out = run_early_init(&mut rollback_mock).unwrap();
+        assert!(matches!(out, EarlyBootOutcome::Recovery { .. }));
+        assert_eq!(
+            rollback_mock.cryptsetup_closed,
+            vec!["b_vault".to_string(), "a_vault".to_string()]
+        );
     }
 
     #[test]

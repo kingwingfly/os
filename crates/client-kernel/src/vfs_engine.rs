@@ -1503,6 +1503,11 @@ pub(crate) struct BootVfsOptions {
     pub(crate) extension_images: Vec<String>,
     #[serde(default, alias = "root_template")]
     pub(crate) root_template: Option<String>,
+    /// Optional Stage 1 `Kind::Initramfs` manifest JSON for booting via real `/init` -> `switch_root` (`WEB-R3-P1-02`).
+    #[serde(default)]
+    pub(crate) initramfs: Option<String>,
+    #[serde(default, alias = "execute_stage1_init")]
+    pub(crate) execute_stage1_init: bool,
     #[serde(default, alias = "bind_mounts")]
     pub(crate) bind_mounts: Vec<ServiceBindSpec>,
     #[serde(default, alias = "boot_entry")]
@@ -1784,6 +1789,7 @@ pub(crate) struct ProcessVfsMeta {
     // A manager-spawned child may consume its grant on its next verified exec only.
     pub(crate) pending_unit: Option<bool>,
     pub(crate) unit_image: Option<&'static str>,
+    pub(crate) verified_builtin_app: Option<&'static str>,
     pub(crate) verified_mounts_image: bool,
     pub(crate) verified_settings_image: bool,
     pub(crate) verified_preview_image: bool,
@@ -1857,6 +1863,7 @@ impl ProcessVfsMeta {
             supervisor: false,
             pending_unit: None,
             unit_image: None,
+            verified_builtin_app: None,
             verified_mounts_image: false,
             verified_settings_image: false,
             verified_preview_image: false,
@@ -2240,10 +2247,42 @@ type ConstructedVfs = (
     HashMap<u64, String>,
 );
 
+struct DmCryptArchiveReader(std::sync::Arc<vfs::dmcrypt::DmCryptDevice>);
+
+impl cowtree::archive::ArchiveReader for DmCryptArchiveReader {
+    fn size(&self) -> vfs::BoxFuture<'_, u64> {
+        let sz = self.0.data_size();
+        Box::pin(async move { Ok(sz) })
+    }
+
+    fn read_at<'a>(&'a self, offset: u64, len: usize) -> vfs::BoxFuture<'a, Vec<u8>> {
+        Box::pin(async move {
+            if len == 0 {
+                return Ok(Vec::new());
+            }
+            let mut buf = vec![0u8; len];
+            let mut done = 0usize;
+            while done < len {
+                let n = self
+                    .0
+                    .read_at(offset.saturating_add(done as u64), &mut buf[done..])
+                    .await?;
+                if n == 0 {
+                    buf.truncate(done);
+                    break;
+                }
+                done += n;
+            }
+            Ok(buf)
+        })
+    }
+}
+
 fn register_cowfs_mounter(
     factory: &vfs::DefaultFilesystemFactory,
     vblk: Rc<VblkRegistry>,
     loop_reg: Rc<LoopRegistry>,
+    dm_reg: Arc<DmCryptRegistry>,
     cowfs_ctx: Rc<RefCell<CowfsMountContext>>,
     devfs: Rc<crate::remote_volume_bridge::BrowserDevFs>,
     state: Rc<RefCell<crate::State>>,
@@ -2252,6 +2291,7 @@ fn register_cowfs_mounter(
     factory.register_async_system_mounter(vfs::FsType::Cowfs, move |cred, source, flags, data| {
         let vblk = Rc::clone(&vblk);
         let loop_reg = Rc::clone(&loop_reg);
+        let dm_reg = Arc::clone(&dm_reg);
         let cowfs_ctx = Rc::clone(&cowfs_ctx);
         let devfs = Rc::clone(&devfs);
         let state = Rc::clone(&state);
@@ -2329,6 +2369,41 @@ fn register_cowfs_mounter(
                         .with_ceilings(true, false)
                         .with_volume_device(dev)
                         .with_on_release(move || drop(loop_guard)),
+                );
+                return Ok(vfs::MountedFs {
+                    backing,
+                    root,
+                    root_in_fs: "/".to_string(),
+                });
+            }
+
+            // 1b. Read-only `.cowpack` (`OSCOWA1`) dm-crypt archive mount (`/dev/mapper/<name>`, `BOOT-R3-P1-02`).
+            if let Some(dm_name) = vfs::dmcrypt::parse_dm_device_path(&source) {
+                if !ro {
+                    return Err(Errno::EROFS);
+                }
+                let (dm_dev, dm_guard) = dm_reg.acquire_mount(dm_name, false)?;
+                let reader = Rc::new(DmCryptArchiveReader(dm_dev));
+                let clock: cowfs::CowFsClock = Rc::new(crate::cowfs_bridge::now_timespec);
+                let cfg = cowfs::CowFsConfig::local_browser(clock)
+                    .with_arena(cowtree::ArenaConfig::fixed_32mib())
+                    .with_subvol(&opts.subvol);
+                let fs = match cowfs::open_archive_cowfs(reader, format!("dm:{dm_name}"), cfg).await
+                {
+                    Ok(f) => Rc::new(f),
+                    Err(e) => {
+                        drop(dm_guard);
+                        return Err(e);
+                    }
+                };
+                let root = fs.root();
+                let dev: Rc<dyn vfs::vblk::VolumeDevice> =
+                    Rc::new(cowfs::CowFsVolumeDevice::from_mounted(Rc::clone(&fs)));
+                let backing = Rc::new(
+                    MountBacking::new(fs as Rc<dyn Filesystem>, vfs::FsType::Cowfs)
+                        .with_ceilings(true, false)
+                        .with_volume_device(dev)
+                        .with_on_release(move || drop(dm_guard)),
                 );
                 return Ok(vfs::MountedFs {
                     backing,
@@ -2991,6 +3066,7 @@ async fn construct_vfs(
         &factory,
         Rc::clone(&vblk),
         Rc::clone(&loop_reg),
+        Arc::clone(&dm_reg),
         Rc::clone(&cowfs_ctx),
         Rc::clone(&dev_fs),
         Rc::clone(&state),
@@ -6661,6 +6737,7 @@ impl Kernel {
                 supervisor: false,
                 pending_unit: None,
                 unit_image: None,
+                verified_builtin_app: None,
                 verified_mounts_image: false,
                 verified_settings_image: false,
                 verified_preview_image: false,
@@ -6802,6 +6879,7 @@ impl Kernel {
                 if meta.cred.identity.id != uid {
                     meta.supervisor = false;
                     meta.unit_image = None;
+                    meta.verified_builtin_app = None;
                     meta.verified_mounts_image = false;
                     meta.verified_settings_image = false;
                     meta.verified_preview_image = false;
@@ -6955,6 +7033,8 @@ impl Kernel {
             let expected_fs = match (target.as_str(), fstype.as_deref()) {
                 ("/sysroot", Some("cowfs")) => Some(vfs::FsType::Cowfs),
                 ("/sysroot", Some("tmpfs")) => Some(vfs::FsType::TmpFs),
+                ("/sysroot", Some("cloud")) => Some(vfs::FsType::Cloud),
+                ("/sysroot/boot", Some("cowfs")) => Some(vfs::FsType::Cowfs),
                 ("/sysroot/home", Some("cowfs")) => Some(vfs::FsType::Cowfs),
                 ("/sysroot/usr", Some("image")) => Some(vfs::FsType::Image),
                 ("/sysroot/tmp", Some("tmpfs")) => Some(vfs::FsType::TmpFs),
@@ -6969,6 +7049,7 @@ impl Kernel {
                         vfs::FsType::Cowfs => sf.f_type == abi::contract::fs_magic::OS_COWFS_MAGIC,
                         vfs::FsType::Image => sf.f_type == abi::contract::fs_magic::SQUASHFS_MAGIC,
                         vfs::FsType::TmpFs => sf.f_type == abi::contract::fs_magic::TMPFS_MAGIC,
+                        vfs::FsType::Cloud => sf.f_type == abi::contract::fs_magic::OS_CLOUD_MAGIC,
                         _ => false,
                     })
                     .unwrap_or(false);
@@ -7073,6 +7154,8 @@ impl Kernel {
             return Ok(());
         }
         let remount_target = (raw_flags & mount_flags::MS_REMOUNT != 0).then(|| target.clone());
+        let move_onto_root =
+            pid == INIT && (raw_flags & mount_flags::MS_MOVE) != 0 && target == "/";
         self.with_proc_scope(pid, async move {
             vfs.mount(
                 pid,
@@ -7086,6 +7169,14 @@ impl Kernel {
         })
         .await
         .map_err(map_errno)?;
+        // `WEB-R3-P1-02`: transition `boot_stage` from `Stage1` -> `Stage2` strictly when PID 1
+        // completes the real `switch_root` root pivot (`MS_MOVE` onto `"/"`).
+        if move_onto_root {
+            let mut rt = self.vfs_rt.borrow_mut();
+            if rt.boot_stage == crate::boot_stage::BootStage::Stage1 {
+                rt.boot_stage = crate::boot_stage::BootStage::Stage2;
+            }
+        }
         if let Some(ref target) = remount_target {
             let mut rt = self.vfs_rt.borrow_mut();
             if let Some(shared) = rt.shared_user_mounts.get_mut(target) {

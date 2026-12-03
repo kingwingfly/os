@@ -969,6 +969,9 @@ impl NativeOverlayRuntime {
             let renew_actor_tx = self.actor_tx.clone();
             let renew_wake = Arc::clone(&self.wake);
             let renew_task = tokio::spawn(async move {
+                let Ok(_) = validate_overlay_base_origin(&renew_base) else {
+                    return;
+                };
                 let client = HttpClient {
                     timeout: Duration::from_secs(10),
                     ..HttpClient::default()
@@ -1074,6 +1077,7 @@ impl NativeOverlayRuntime {
         mtu: u16,
         allowed_cidrs: Vec<IpCidr>,
     ) -> Result<PendingNativeAttach, Errno> {
+        let _base_origin = validate_overlay_base_origin(base_url)?;
         let token = self.cfg.token.clone().ok_or(Errno::EACCES)?;
         let instance_id = match &self.cfg.instance_id {
             Some(id) => id.clone(),
@@ -1154,11 +1158,13 @@ impl NativeOverlayRuntime {
             }
         };
 
-        let ws_http_url = HttpClient::resolve_url(base_url, &attached.ws_url);
-        let ws_url = ws_http_url
-            .strip_prefix("http://")
-            .map(|r| format!("ws://{r}"))
-            .unwrap_or(ws_http_url);
+        let ws_url = match resolve_validated_overlay_ws_url(base_url, &attached.ws_url) {
+            Ok(u) => u,
+            Err(e) => {
+                spawn_detach_request(detach);
+                return Err(e);
+            }
+        };
         let ws_headers = vec![
             ("X-Process-Token".to_string(), token),
             ("X-OS-Instance".to_string(), instance_id),
@@ -1299,7 +1305,47 @@ impl TunHostSink for NativeTunSink {
     }
 }
 
+fn validate_overlay_base_origin(base_url: &str) -> Result<String, Errno> {
+    crate::cluster_http::canonical_origin(base_url).map_err(|_| Errno::EACCES)
+}
+
+fn resolve_validated_overlay_ws_url(base_url: &str, ws_url: &str) -> Result<String, Errno> {
+    let base_origin = validate_overlay_base_origin(base_url)?;
+    let trimmed = ws_url.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b == b' ' || b == b'\\')
+        || trimmed.contains('#')
+    {
+        return Err(Errno::EACCES);
+    }
+    let candidate_http = if let Some(rest) = trimmed.strip_prefix("ws://") {
+        format!("http://{rest}")
+    } else if trimmed.starts_with("wss://") || trimmed.starts_with("https://") {
+        return Err(Errno::EACCES);
+    } else if trimmed.starts_with("http://") {
+        trimmed.to_string()
+    } else if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+        HttpClient::resolve_url(base_url, trimmed)
+    } else {
+        return Err(Errno::EACCES);
+    };
+    let ws_origin =
+        crate::cluster_http::canonical_origin(&candidate_http).map_err(|_| Errno::EACCES)?;
+    if ws_origin != base_origin {
+        return Err(Errno::EACCES);
+    }
+    candidate_http
+        .strip_prefix("http://")
+        .map(|rest| format!("ws://{rest}"))
+        .ok_or(Errno::EACCES)
+}
+
 fn spawn_detach_request(info: RemoteDetachInfo) {
+    if validate_overlay_base_origin(&info.base_url).is_err() {
+        return;
+    }
     tokio::spawn(async move {
         let client = HttpClient {
             timeout: Duration::from_secs(5),
@@ -1448,5 +1494,53 @@ fn invalid_allowlist_entries_fail_closed() {
         vec!["10.0.0.0/8".into(), "bad".into()],
     ] {
         assert_eq!(parse_allowed_cidrs(&entries), Err(Errno::EINVAL));
+    }
+}
+
+#[test]
+fn overlay_rejects_non_loopback_base_and_cross_origin_ws_url() {
+    // Non-loopback base_url must fail closed before transmitting X-Process-Token.
+    assert_eq!(
+        validate_overlay_base_origin("http://192.0.2.10:8787"),
+        Err(Errno::EACCES)
+    );
+    assert_eq!(
+        validate_overlay_base_origin("http://evil.example.com:8787"),
+        Err(Errno::EACCES)
+    );
+    assert_eq!(
+        validate_overlay_base_origin("https://127.0.0.1:8787"),
+        Err(Errno::EACCES)
+    );
+
+    // Loopback base_url + relative or exact same-origin ws_url succeeds.
+    assert_eq!(
+        resolve_validated_overlay_ws_url("http://127.0.0.1:8787", "/api/overlay/ws?lease=1"),
+        Ok("ws://127.0.0.1:8787/api/overlay/ws?lease=1".to_string())
+    );
+    assert_eq!(
+        resolve_validated_overlay_ws_url(
+            "http://127.0.0.1:8787",
+            "ws://127.0.0.1:8787/api/overlay/ws"
+        ),
+        Ok("ws://127.0.0.1:8787/api/overlay/ws".to_string())
+    );
+
+    // Cross-origin, different-port, protocol-relative, or CRLF-injected ws_url MUST fail closed!
+    for bad in [
+        "ws://evil.example.com:8787/ws",
+        "http://evil.example.com:8787/ws",
+        "ws://127.0.0.1:9999/ws",
+        "ws://localhost:8787/ws",
+        "//evil.example.com/ws",
+        "wss://127.0.0.1:8787/ws",
+        "/api/overlay/ws\r\nX-Evil: 1",
+        "relative-no-slash",
+    ] {
+        assert_eq!(
+            resolve_validated_overlay_ws_url("http://127.0.0.1:8787", bad),
+            Err(Errno::EACCES),
+            "expected ws_url={bad:?} to be rejected"
+        );
     }
 }

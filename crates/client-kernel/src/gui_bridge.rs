@@ -37,6 +37,7 @@ pub(crate) struct PinnedGuiFd {
 pub(crate) fn compute_peer_grants(
     live: bool,
     unit_image: Option<&str>,
+    builtin_app: Option<&str>,
     peer_uid: u32,
     session_uid: u32,
     same_login_session: bool,
@@ -55,12 +56,21 @@ pub(crate) fn compute_peer_grants(
                 SurfaceRole::Launcher,
             ],
             allow_host_kind: true,
+            builtin_app: None,
         };
     }
     if unit_image == Some("greeter") && peer_uid == 0 {
         return PeerGrants {
             roles: vec![SurfaceRole::Lock, SurfaceRole::Greeter],
             allow_host_kind: true,
+            builtin_app: None,
+        };
+    }
+    if let Some(app_id) = builtin_app {
+        return PeerGrants {
+            roles: Vec::new(),
+            allow_host_kind: false,
+            builtin_app: Some(app_id.to_string()),
         };
     }
     PeerGrants::default()
@@ -348,7 +358,14 @@ impl Kernel {
                 let grants = if let Some(meta) = rt.proc_meta.get(&peer.pid) {
                     let same_session = meta.login_session.as_deref() == Some(&session.id)
                         && meta.login_generation == Some(session.generation());
-                    compute_peer_grants(live, meta.unit_image, peer.uid, session.uid, same_session)
+                    compute_peer_grants(
+                        live,
+                        meta.unit_image,
+                        meta.verified_builtin_app,
+                        peer.uid,
+                        session.uid,
+                        same_session,
+                    )
                 } else {
                     PeerGrants::default()
                 };
@@ -1258,7 +1275,7 @@ mod tests {
     #[test]
     fn peer_roles_grants_follow_kernel_privilege_matrix() {
         // desktop-shell.service (matching user + login session) -> Panel/Background/Launcher + host kind
-        let shell = compute_peer_grants(true, Some("desktop-shell"), 1000, 1000, true);
+        let shell = compute_peer_grants(true, Some("desktop-shell"), None, 1000, 1000, true);
         assert_eq!(
             shell.roles,
             vec![
@@ -1268,26 +1285,44 @@ mod tests {
             ]
         );
         assert!(shell.allow_host_kind);
+        assert_eq!(shell.builtin_app, None);
 
         // Manually executed /usr/bin/desktop-shell (unit_image = None) -> ZERO grants
-        let manual = compute_peer_grants(true, None, 1000, 1000, true);
+        let manual = compute_peer_grants(true, None, None, 1000, 1000, true);
         assert_eq!(manual, PeerGrants::default());
 
         // desktop-shell from wrong session -> ZERO grants
-        let wrong_sess = compute_peer_grants(true, Some("desktop-shell"), 1000, 1000, false);
+        let wrong_sess = compute_peer_grants(true, Some("desktop-shell"), None, 1000, 1000, false);
         assert_eq!(wrong_sess, PeerGrants::default());
 
         // greeter.service as root -> Lock/Greeter + host kind
-        let greeter = compute_peer_grants(true, Some("greeter"), 0, 1000, false);
+        let greeter = compute_peer_grants(true, Some("greeter"), None, 0, 1000, false);
         assert_eq!(greeter.roles, vec![SurfaceRole::Lock, SurfaceRole::Greeter]);
         assert!(greeter.allow_host_kind);
+        assert_eq!(greeter.builtin_app, None);
 
         // greeter as non-root -> ZERO grants
-        let bad_greeter = compute_peer_grants(true, Some("greeter"), 1000, 1000, true);
+        let bad_greeter = compute_peer_grants(true, Some("greeter"), None, 1000, 1000, true);
         assert_eq!(bad_greeter, PeerGrants::default());
 
-        // Exited process -> ZERO grants
-        let dead = compute_peer_grants(false, Some("desktop-shell"), 1000, 1000, true);
+        // Digest-verified built-in window apps receive ONLY `builtin_app` (never host roles!).
+        for app in [
+            "terminal",
+            "files",
+            "editor",
+            "mounts",
+            "settings",
+            "preview",
+            "present",
+        ] {
+            let g = compute_peer_grants(true, None, Some(app), 1000, 1000, true);
+            assert!(g.roles.is_empty());
+            assert!(!g.allow_host_kind);
+            assert_eq!(g.builtin_app.as_deref(), Some(app));
+        }
+
+        // Exited process -> ZERO grants (even if verified built-in app)
+        let dead = compute_peer_grants(false, Some("desktop-shell"), Some("settings"), 1000, 1000, true);
         assert_eq!(dead, PeerGrants::default());
     }
 

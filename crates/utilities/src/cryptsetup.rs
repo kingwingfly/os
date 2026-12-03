@@ -10,8 +10,8 @@
 
 use abi::Errno;
 use abi::boot::{
-    CRYPTTAB_PATH, CryptMappingStatus, DEV_MAPPER_CONTROL, DEV_MAPPER_DIR, parse_crypttab_strict,
-    valid_mapper_name,
+    CRYPTTAB_PATH, CRYPTTAB_STATUS_PATH, CryptMappingStatus, DEV_MAPPER_CONTROL, DEV_MAPPER_DIR,
+    LUKS2_MAX_KEYFILE_BYTES, parse_crypttab_strict, valid_mapper_name,
 };
 use abi::contract::dm_ioctl::{self, DmCreateRequest, DmRemoveRequest, DmStatusRequest};
 use base64::Engine;
@@ -38,8 +38,8 @@ use std::path::Path;
 use zeroize::{Zeroize, Zeroizing};
 
 /// Maximum keyfile size accepted by `cryptsetup` (`--key-file`, stdin `-`, and `unlock-all`),
-/// matching Linux `cryptsetup`'s default 8 MiB keyfile ceiling (`USER2-P1-11`).
-pub const MAX_KEYFILE_BYTES: usize = 8 * 1024 * 1024;
+/// shared with Stage 1 `/etc/crypttab` via `abi::boot::LUKS2_MAX_KEYFILE_BYTES` (`USER3-P2-04`).
+pub const MAX_KEYFILE_BYTES: usize = LUKS2_MAX_KEYFILE_BYTES;
 /// Maximum interactive passphrase size (matching Linux `cryptsetup` default 512 bytes).
 pub const MAX_PASSPHRASE_BYTES: usize = 512;
 
@@ -51,11 +51,10 @@ Usage:
   cryptsetup luksDump DEVICE [--json]
   cryptsetup status NAME [--json]
   cryptsetup isLuks DEVICE
-  cryptsetup unlock-all [--crypttab FILE]
+  cryptsetup unlock-all [--crypttab FILE] [--prefix DIR]
 
 Options:
   -d, --key-file FILE              Read passphrase/key material from FILE (or '-' for stdin; max 8 MiB)
-  -p, --passphrase PASS            [DEPRECATED/INSECURE] Supply passphrase via argv
       --label LABEL                LUKS2 volume label (max 47 UTF-8 bytes)
       --subsystem NAME             LUKS2 subsystem label (max 47 UTF-8 bytes)
       --uuid UUID                  Explicit lowercase RFC 4122 UUID
@@ -73,6 +72,7 @@ Options:
   -J, --json                       Emit structured JSON output (status, luksDump)
       --type TYPE                  LUKS format type (luks2)
       --crypttab FILE              Alternate crypttab path for unlock-all (default: /etc/crypttab)
+      --prefix DIR                 Resolve non-/dev backing & keyfile paths relative to DIR (Stage 1 /sysroot)
 ";
 
 pub(crate) trait CryptBackend {
@@ -376,26 +376,12 @@ fn read_secret(
     device: &str,
     confirm: bool,
     key_file: Option<&str>,
-    passphrase: Option<&str>,
-    warnings: &mut Vec<String>,
 ) -> Result<Zeroizing<Vec<u8>>, String> {
     if let Some(kf) = key_file {
         if kf == "-" {
             return read_stream_capped(io::stdin(), MAX_KEYFILE_BYTES, "passphrase from stdin");
         }
         return read_keyfile_capped(kf, MAX_KEYFILE_BYTES);
-    }
-    if let Some(pw) = passphrase {
-        if pw.len() > MAX_KEYFILE_BYTES {
-            return Err(format!(
-                "cryptsetup: passphrase exceeds maximum size ({MAX_KEYFILE_BYTES} bytes)"
-            ));
-        }
-        warnings.push(
-            "cryptsetup: warning: --passphrase exposes secrets in argv/history; use an interactive prompt or --key-file"
-                .into(),
-        );
-        return Ok(Zeroizing::new(pw.as_bytes().to_vec()));
     }
     let pw = backend
         .prompt_passphrase(&format!("Enter passphrase for {device}: "))
@@ -604,7 +590,6 @@ fn format_status_text(st: &CryptMappingStatus) -> String {
 #[derive(Default)]
 struct ParsedArgs {
     key_file: Option<String>,
-    passphrase: Option<Zeroizing<String>>,
     label: Option<String>,
     subsystem: Option<String>,
     uuid: Option<String>,
@@ -622,6 +607,7 @@ struct ParsedArgs {
     json_mode: bool,
     luks_type: Option<String>,
     crypttab_path: Option<String>,
+    prefix: Option<String>,
     pos: Vec<String>,
 }
 
@@ -667,9 +653,6 @@ fn parse_cli(args: &[String]) -> Result<ParsedArgs, String> {
         match flag {
             "--key-file" | "-d" => {
                 out.key_file = Some(take_val(args, &mut i, inline, flag)?);
-            }
-            "--passphrase" | "-p" => {
-                out.passphrase = Some(Zeroizing::new(take_val(args, &mut i, inline, flag)?));
             }
             "--label" => {
                 out.label = Some(take_val(args, &mut i, inline, flag)?);
@@ -737,6 +720,9 @@ fn parse_cli(args: &[String]) -> Result<ParsedArgs, String> {
             }
             "--crypttab" => {
                 out.crypttab_path = Some(take_val(args, &mut i, inline, flag)?);
+            }
+            "--prefix" => {
+                out.prefix = Some(take_val(args, &mut i, inline, flag)?);
             }
             "--readonly" | "-r" => {
                 out.readonly = true;
@@ -832,14 +818,11 @@ pub(crate) fn run_with_backend(
                     2,
                 );
             };
-            let mut warnings = Vec::new();
             let secret = match read_secret(
                 backend,
                 device,
                 !parsed.batch_mode,
                 parsed.key_file.as_deref(),
-                parsed.passphrase.as_deref().map(String::as_str),
-                &mut warnings,
             ) {
                 Ok(s) => s,
                 Err(e) => return (String::new(), vec![e], 2),
@@ -1048,7 +1031,7 @@ pub(crate) fn run_with_backend(
                     unlocked.info.key_bits,
                     unlocked.info.sector_size
                 ),
-                warnings,
+                Vec::new(),
                 0,
             )
         }
@@ -1064,14 +1047,11 @@ pub(crate) fn run_with_backend(
                     2,
                 );
             };
-            let mut warnings = Vec::new();
             let secret = match read_secret(
                 backend,
                 device,
                 false,
                 parsed.key_file.as_deref(),
-                parsed.passphrase.as_deref().map(String::as_str),
-                &mut warnings,
             ) {
                 Ok(s) => s,
                 Err(e) => return (String::new(), vec![e], 2),
@@ -1082,7 +1062,7 @@ pub(crate) fn run_with_backend(
                         "Unlocked {} -> {} (UUID={})\n",
                         st.backing_path, st.device_path, st.uuid
                     ),
-                    warnings,
+                    Vec::new(),
                     0,
                 ),
                 Err((e, code)) => (String::new(), vec![e], code),
@@ -1299,9 +1279,23 @@ pub(crate) fn run_with_backend(
                     );
                 }
             };
+            let prefix = parsed
+                .prefix
+                .as_deref()
+                .map(|p| p.trim_end_matches('/'))
+                .filter(|p| !p.is_empty() && *p != "/");
+            let join_pref = |path: &str| -> String {
+                match prefix {
+                    Some(p) => format!("{p}{path}"),
+                    None => path.to_string(),
+                }
+            };
             let mut out = String::new();
             let mut errs = Vec::new();
-            let mut code = 0;
+            let mut unlocked_names: Vec<String> = Vec::new();
+            let mut active_map: std::collections::BTreeMap<String, CryptMappingStatus> =
+                std::collections::BTreeMap::new();
+            let mut failed_mandatory = false;
             for entry in entries {
                 let opts = entry.parsed_options();
                 if opts.noauto {
@@ -1313,31 +1307,61 @@ pub(crate) fn run_with_backend(
                             "cryptsetup: {}: missing keyfile for non-interactive unlock",
                             entry.name
                         ));
-                        code = 1;
+                        failed_mandatory = true;
+                        break;
                     }
                     continue;
                 };
-                match read_keyfile_capped(kf, MAX_KEYFILE_BYTES)
+                let key_path = join_pref(kf);
+                // `/dev/*` backing devices live in live Stage 1 `/dev` (never under `--prefix`).
+                let dev_path = if entry.device.starts_with("/dev/") {
+                    entry.device.clone()
+                } else {
+                    join_pref(&entry.device)
+                };
+                match read_keyfile_capped(&key_path, MAX_KEYFILE_BYTES)
                     .map_err(|e| (e, 1))
                     .and_then(|sec| {
                         open_single_device(
                             backend,
-                            &entry.device,
+                            &dev_path,
                             &entry.name,
                             &sec,
                             opts.readonly || parsed.readonly,
                         )
                     }) {
-                    Ok(st) => out.push_str(&format!("Unlocked {}\n", st.device_path)),
+                    Ok(st) => {
+                        out.push_str(&format!("Unlocked {}\n", st.device_path));
+                        unlocked_names.push(entry.name.clone());
+                        active_map.insert(entry.name, st);
+                    }
                     Err((e, _)) => {
                         if !opts.nofail {
                             errs.push(format!("cryptsetup: {}: {e}", entry.name));
-                            code = 1;
+                            failed_mandatory = true;
+                            break;
                         }
                     }
                 }
             }
-            (out, errs, code)
+            if failed_mandatory {
+                // Roll back any mappings unlocked during this attempt in reverse order (`BOOT-R3-P1-03`).
+                for name in unlocked_names.iter().rev() {
+                    let _ = backend.dm_remove(name);
+                }
+                return (String::new(), errs, 1);
+            }
+            if !active_map.is_empty()
+                && let Ok(bytes) = serde_json::to_vec_pretty(&active_map)
+            {
+                let status_path = Path::new(CRYPTTAB_STATUS_PATH);
+                if let Some(parent) = status_path.parent()
+                    && fs::create_dir_all(parent).is_ok()
+                {
+                    let _ = fs::write(status_path, &bytes);
+                }
+            }
+            (out, errs, 0)
         }
 
         other => (
@@ -1541,12 +1565,10 @@ mod tests {
         assert_eq!(parsed["label"], "vault");
         assert_eq!(parsed["data_offset"], 1024 * 1024);
 
-        // Wrong passphrase rejected on open.
+        // Wrong passphrase rejected on open (via interactive prompt).
         backend.uid = 0;
-        let (_, _, code) = run_with_backend(
-            &s(&["open", &dev_str, "vault", "--passphrase", "wrong"]),
-            &mut backend,
-        );
+        backend.push_prompt_ok("wrong");
+        let (_, _, code) = run_with_backend(&s(&["open", &dev_str, "vault"]), &mut backend);
         assert_eq!(code, 1);
 
         // Open with keyfile creates active dm-crypt mapping with 1 MiB data size.
@@ -1721,13 +1743,14 @@ mod tests {
         assert_eq!(code, 1);
         assert!(!errs.is_empty());
 
-        // `unlock-all`: strict vs `nofail` & `noauto`.
+        // `unlock-all`: strict fail-fast with rollback vs `nofail` & `noauto` (`BOOT-R3-P1-03`).
         let strict_ct = base.join("crypttab.strict");
         fs::write(
             &strict_ct,
             format!(
                 "\
 skip_noauto {dev_str} {key_str} luks,noauto
+first_ok {dev_str} {key_str} luks
 fail_none {dev_str} none luks
 fail_wrong {dev_str} {wrong_key_str} luks
 fail_missing_key {dev_str} /nonexistent/keyfile luks
@@ -1739,8 +1762,13 @@ fail_missing_key {dev_str} /nonexistent/keyfile luks
         let (_, errs, code) =
             run_with_backend(&s(&["unlock-all", "--crypttab", &strict_str]), &mut backend);
         assert_eq!(code, 1);
-        assert_eq!(errs.len(), 3, "errs={errs:?}");
+        assert_eq!(errs.len(), 1, "errs={errs:?}");
+        assert!(errs[0].contains("fail_none"), "errs={errs:?}");
         assert!(!backend.active.contains_key("skip_noauto"));
+        assert!(
+            !backend.active.contains_key("first_ok"),
+            "mandatory failure must roll back earlier unlocked mappers"
+        );
 
         let nofail_ct = base.join("crypttab.nofail");
         fs::write(
@@ -2025,25 +2053,24 @@ okvol {dev_str} {key_str} luks,readonly
         let (_, _, code) = run_with_backend(&s(&["close", "prompted"]), &mut backend);
         assert_eq!(code, 0);
 
-        // 5. `--passphrase` remains backward-compatible but emits a deprecation warning on stderr.
-        let (out, warnings, code) = run_with_backend(
-            &s(&[
-                "open",
-                &dev_str,
-                "prompted",
-                "--passphrase",
-                "interactive-vault-pass",
-            ]),
-            &mut backend,
-        );
-        assert_eq!(code, 0);
-        assert!(out.contains("/dev/mapper/prompted"));
-        assert!(
-            warnings.iter().any(|w| w.contains("--passphrase")),
-            "warnings={warnings:?}"
-        );
-        let (_, _, code) = run_with_backend(&s(&["close", "prompted"]), &mut backend);
-        assert_eq!(code, 0);
+        // 5. Legacy plaintext `--passphrase` / `-p` argv flags are completely rejected (`USER3-P2-03`).
+        for bad_flag in ["--passphrase", "-p"] {
+            let (_, errs, code) = run_with_backend(
+                &s(&[
+                    "open",
+                    &dev_str,
+                    "prompted",
+                    bad_flag,
+                    "interactive-vault-pass",
+                ]),
+                &mut backend,
+            );
+            assert_eq!(code, 2, "expected {bad_flag} to be rejected: errs={errs:?}");
+            assert!(
+                errs.iter().any(|e| e.contains("unrecognized option")),
+                "errs={errs:?}"
+            );
+        }
 
         // 6. Keyfile reads are capped at MAX_KEYFILE_BYTES (8 MiB) on stream, luksFormat, open, unlock-all.
         let exact = vec![b'k'; 64];

@@ -176,13 +176,14 @@ fn default_true() -> bool {
 fn default_window_state() -> WindowState {
     WindowState::Normal
 }
-record!(
-    #[derive(Default)]
-    PeerGrants {
-        roles: Vec<SurfaceRole>,
-        allow_host_kind: bool
-    }
-);
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerGrants {
+    pub roles: Vec<SurfaceRole>,
+    pub allow_host_kind: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builtin_app: Option<String>,
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DragLease {
@@ -1055,9 +1056,21 @@ mod tests {
                 SurfaceRole::Launcher,
             ],
             allow_host_kind: true,
+            builtin_app: None,
         };
         let mut raw = frame(&grants).unwrap();
         assert_eq!(take_frame::<PeerGrants>(&mut raw).unwrap(), Some(grants));
+
+        let app_grants = PeerGrants {
+            roles: vec![],
+            allow_host_kind: false,
+            builtin_app: Some("settings".into()),
+        };
+        let mut app_raw = frame(&app_grants).unwrap();
+        assert_eq!(
+            take_frame::<PeerGrants>(&mut app_raw).unwrap(),
+            Some(app_grants)
+        );
 
         assert!(
             serde_json::from_str::<ClientReq>(

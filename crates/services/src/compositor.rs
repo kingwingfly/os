@@ -174,19 +174,16 @@ impl CompositorCore {
         } else {
             self.host_kind_peers.remove(&peer.pid);
         }
-        Ok(())
-    }
-
-    /// Authorize an authenticated peer to claim one specific built-in window `app_id`
-    /// (`terminal`, `files`, `mounts`, `settings`, `editor`, `preview`, `present`).
-    pub fn grant_builtin_app(&mut self, peer: PeerCred, app_id: &str) -> Result<()> {
-        if builtin_window_bundle(app_id).is_none() {
-            return Err(Errno::EINVAL);
+        if let Some(app_id) = grants.builtin_app {
+            if builtin_window_bundle(&app_id).is_none() {
+                return Err(Errno::EINVAL);
+            }
+            let mut set = BTreeSet::new();
+            set.insert(app_id);
+            self.builtin_app_grants.insert(peer.pid, set);
+        } else {
+            self.builtin_app_grants.remove(&peer.pid);
         }
-        self.builtin_app_grants
-            .entry(peer.pid)
-            .or_default()
-            .insert(app_id.to_string());
         Ok(())
     }
     pub fn designate_shell(&mut self, peer: PeerCred) -> Result<()> {
@@ -854,6 +851,25 @@ impl CompositorCore {
                         if spec.role != SurfaceRole::Window || !granted || !bundle_matches {
                             return Err(Errno::EPERM);
                         }
+                    }
+                }
+                // Reject ungranted peers from opening built-in sealed document bundles
+                // (`/usr/share/gui/settings`, etc.) even when `app_id` is `None` or custom (`USER3-P1-01`).
+                if let SurfaceKind::Document(ref src) = spec.kind
+                    && let Some(bundle_app) = builtin_app_for_bundle_path(&src.bundle_path)
+                {
+                    let granted = self
+                        .builtin_app_grants
+                        .get(&pid)
+                        .is_some_and(|allowed| allowed.contains(bundle_app));
+                    let exact_bundle =
+                        builtin_window_bundle(bundle_app) == Some(src.bundle_path.as_str());
+                    let app_id_ok = spec
+                        .app_id
+                        .as_deref()
+                        .is_none_or(|aid| aid == bundle_app);
+                    if spec.role != SurfaceRole::Window || !granted || !exact_bundle || !app_id_ok {
+                        return Err(Errno::EPERM);
                     }
                 }
                 spec.title = title(&spec.title)?;
@@ -2164,27 +2180,52 @@ impl CompositorCore {
                 if text.len() > MAX_DOCUMENT_MESSAGE {
                     return Err(Errno::E2BIG);
                 }
-                let is_chunk = is_doc_chunk_frame(&text);
-                let (full_payload, outbound_frames) = if is_chunk {
+                let (full_payload, outbound_frames) = {
+                    let prev_active_id = self
+                        .doc_chunks
+                        .get(&surface_id)
+                        .and_then(|(asm, _)| asm.active_id());
                     let (asm, queued) = self.doc_chunks.entry(surface_id).or_default();
-                    if queued.len() >= 256 {
-                        self.doc_chunks.remove(&surface_id);
-                        return Err(Errno::E2BIG);
-                    }
-                    queued.push(text);
-                    let last = queued.last().expect("just pushed").as_str();
-                    match asm.feed(last) {
-                        Some(assembled) => {
+                    match asm.feed(&text) {
+                        crate::gui_doc::FeedOutcome::InvalidChunk => {
+                            self.doc_chunks.remove(&surface_id);
+                            return Err(Errno::EINVAL);
+                        }
+                        crate::gui_doc::FeedOutcome::NotChunk => {
+                            self.doc_chunks.remove(&surface_id);
+                            let frames = vec![text.clone()];
+                            (text, frames)
+                        }
+                        crate::gui_doc::FeedOutcome::Incomplete => {
+                            if prev_active_id.is_some() && prev_active_id != asm.active_id() {
+                                queued.clear();
+                            }
+                            if queued.len() >= 256 {
+                                self.doc_chunks.remove(&surface_id);
+                                return Err(Errno::E2BIG);
+                            }
+                            queued.push(text);
+                            return Ok(());
+                        }
+                        crate::gui_doc::FeedOutcome::Complete(assembled) => {
+                            if prev_active_id.is_some()
+                                && serde_json::from_str::<serde_json::Value>(&text)
+                                    .ok()
+                                    .and_then(|v| v.get("id").and_then(|id| id.as_u64()))
+                                    != prev_active_id
+                            {
+                                queued.clear();
+                            }
+                            if queued.len() >= 256 {
+                                self.doc_chunks.remove(&surface_id);
+                                return Err(Errno::E2BIG);
+                            }
+                            queued.push(text);
                             let frames = std::mem::take(queued);
                             self.doc_chunks.remove(&surface_id);
                             (assembled, frames)
                         }
-                        None => return Ok(()),
                     }
-                } else {
-                    self.doc_chunks.remove(&surface_id);
-                    let frames = vec![text.clone()];
-                    (text, frames)
                 };
 
                 if let DocMutationGate::RequiresActivation {
@@ -2576,54 +2617,43 @@ pub fn is_reserved_app_id(app_id: &str) -> bool {
         )
 }
 
-/// Derive a built-in window `app_id` from `/proc/<pid>/status` (and optional `/proc/<pid>/cmdline`)
-/// verified against the socket peer's UID.
-pub fn builtin_app_id_for_proc(
-    status_text: &str,
-    cmdline_bytes: Option<&[u8]>,
-    expected_uid: u32,
-) -> Option<&'static str> {
-    let mut name: Option<&str> = None;
-    let mut uid_ok = false;
-    for line in status_text.lines() {
-        if let Some(rest) = line.strip_prefix("Name:") {
-            name = Some(rest.trim());
-        } else if let Some(rest) = line.strip_prefix("Uid:") {
-            let mut fields = rest.split_whitespace();
-            let real_uid = fields.next().and_then(|s| s.parse::<u32>().ok());
-            let eff_uid = fields.next().and_then(|s| s.parse::<u32>().ok()).or(real_uid);
-            uid_ok = eff_uid == Some(expected_uid);
-        }
+/// If `bundle_path` points to (or inside) a built-in sealed GUI bundle under
+/// `/usr/share/gui/<app>/...`, return the owning built-in `app_id`.
+pub fn builtin_app_for_bundle_path(bundle_path: &str) -> Option<&'static str> {
+    match bundle_path {
+        TERMINAL_BUNDLE => return Some("terminal"),
+        FILES_BUNDLE => return Some("files"),
+        MOUNTS_BUNDLE => return Some("mounts"),
+        SETTINGS_BUNDLE => return Some("settings"),
+        EDITOR_BUNDLE => return Some("editor"),
+        PREVIEW_BUNDLE => return Some("preview"),
+        PRESENT_BUNDLE => return Some("present"),
+        _ => {}
     }
-    if !uid_ok {
-        return None;
-    }
-    let comm = name?;
-    let app_id = match comm {
-        "terminal" => "terminal",
-        "files" => "files",
-        "mounts" => "mounts",
-        "settings" => "settings",
-        "editor" => "editor",
-        "preview" => "preview",
-        "present-app" => "present",
-        _ => return None,
-    };
-    if let Some(raw_cmd) = cmdline_bytes {
-        let argv0_bytes = raw_cmd.split(|&b| b == 0).next().unwrap_or(&[]);
-        if !argv0_bytes.is_empty() {
-            let Ok(argv0) = std::str::from_utf8(argv0_bytes) else {
-                return None;
-            };
-            if argv0.contains('/')
-                && argv0 != format!("/usr/bin/{comm}")
-                && argv0 != format!("/bin/{comm}")
-            {
-                return None;
+    let mut norm = Vec::new();
+    for seg in bundle_path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                norm.pop();
             }
+            other => norm.push(other),
         }
     }
-    Some(app_id)
+    if norm.len() >= 4 && norm[0] == "usr" && norm[1] == "share" && norm[2] == "gui" {
+        match norm[3] {
+            "terminal" => Some("terminal"),
+            "files" => Some("files"),
+            "mounts" => Some("mounts"),
+            "settings" => Some("settings"),
+            "editor" => Some("editor"),
+            "preview" => Some("preview"),
+            "present" => Some("present"),
+            _ => None,
+        }
+    } else {
+        None
+    }
 }
 
 fn valid_identifier(s: &str, max_len: usize) -> bool {
@@ -2631,13 +2661,6 @@ fn valid_identifier(s: &str, max_len: usize) -> bool {
         && s.len() <= max_len
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
-
-fn is_doc_chunk_frame(text: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(text)
-        .ok()
-        .and_then(|v| v.get("t").and_then(|t| t.as_str()).map(|s| s == "chunk"))
-        .unwrap_or(false)
 }
 
 enum DocMutationGate {
@@ -2759,64 +2782,6 @@ fn validate_portal_request(request: &PortalRequest) -> Result<()> {
                 }
                 Ok(())
             }
-            AccountPortalAction::CreateSysroot {
-                org_slug,
-                namespace_slug,
-                slug,
-                image_ref,
-                ..
-            } => {
-                validate_portal_str(org_slug, 64, false)?;
-                validate_portal_str(namespace_slug, 64, false)?;
-                validate_portal_str(slug, 64, false)?;
-                if let Some(img) = image_ref {
-                    validate_portal_str(img, 256, true)?;
-                }
-                Ok(())
-            }
-            AccountPortalAction::BootstrapSysroot {
-                org_slug,
-                namespace_slug,
-                slug,
-                sysroot_id,
-                tenant,
-                volume_id,
-                ..
-            } => {
-                validate_portal_str(org_slug, 64, false)?;
-                validate_portal_str(namespace_slug, 64, false)?;
-                validate_portal_str(slug, 64, false)?;
-                validate_portal_str(sysroot_id, 128, false)?;
-                if let Some(t) = tenant {
-                    validate_portal_str(t, 64, true)?;
-                }
-                if let Some(v) = volume_id {
-                    validate_portal_str(v, 128, true)?;
-                }
-                Ok(())
-            }
-            AccountPortalAction::AttachSysroot {
-                org_slug,
-                namespace_slug,
-                slug,
-                sysroot_id,
-                tenant,
-                volume_id,
-                ..
-            } => {
-                validate_portal_str(org_slug, 64, false)?;
-                validate_portal_str(namespace_slug, 64, false)?;
-                validate_portal_str(slug, 64, false)?;
-                validate_portal_str(sysroot_id, 128, false)?;
-                if let Some(t) = tenant {
-                    validate_portal_str(t, 64, true)?;
-                }
-                if let Some(v) = volume_id {
-                    validate_portal_str(v, 128, true)?;
-                }
-                Ok(())
-            }
-            AccountPortalAction::SetBreakGlass { .. } => Ok(()),
         },
         PortalRequest::Desktop { action } => match action {
             DesktopPortalAction::GetPreferences {} | DesktopPortalAction::SetFullscreen { .. } => {
@@ -4041,6 +4006,7 @@ mod tests {
                         SurfaceRole::Launcher,
                     ],
                     allow_host_kind: true,
+                    builtin_app: None,
                 },
             )
             .unwrap();
@@ -4054,6 +4020,7 @@ mod tests {
                 PeerGrants {
                     roles: vec![SurfaceRole::Lock, SurfaceRole::Greeter],
                     allow_host_kind: true,
+                    builtin_app: None,
                 },
             )
             .unwrap();
@@ -4253,7 +4220,15 @@ mod tests {
     fn l6a_terminal_document_surface_lifecycle() {
         let mut s = Suite::new();
         let term_pid = 42;
-        s.core.grant_builtin_app(peer(term_pid), "terminal").unwrap();
+        s.core
+            .grant_peer(
+                peer(term_pid),
+                PeerGrants {
+                    builtin_app: Some("terminal".into()),
+                    ..PeerGrants::default()
+                },
+            )
+            .unwrap();
         s.hello(term_pid);
         let id = s.create(term_pid, builtin_doc_spec("terminal", "Terminal"));
         assert!(s.host.surfaces.borrow().contains_key(&id));
@@ -4306,8 +4281,24 @@ mod tests {
         let mut s = Suite::new();
         let files_pid = 43;
         let other_pid = 44;
-        s.core.grant_builtin_app(peer(files_pid), "files").unwrap();
-        s.core.grant_builtin_app(peer(other_pid), "terminal").unwrap();
+        s.core
+            .grant_peer(
+                peer(files_pid),
+                PeerGrants {
+                    builtin_app: Some("files".into()),
+                    ..PeerGrants::default()
+                },
+            )
+            .unwrap();
+        s.core
+            .grant_peer(
+                peer(other_pid),
+                PeerGrants {
+                    builtin_app: Some("terminal".into()),
+                    ..PeerGrants::default()
+                },
+            )
+            .unwrap();
         s.hello(files_pid);
         s.hello(other_pid);
         let id = s.create(files_pid, builtin_doc_spec("files", "Files — /"));
@@ -4432,9 +4423,23 @@ mod tests {
         let mounts_pid = 45;
         let settings_pid = 47;
         let other_pid = 46;
-        s.core.grant_builtin_app(peer(mounts_pid), "mounts").unwrap();
         s.core
-            .grant_builtin_app(peer(settings_pid), "settings")
+            .grant_peer(
+                peer(mounts_pid),
+                PeerGrants {
+                    builtin_app: Some("mounts".into()),
+                    ..PeerGrants::default()
+                },
+            )
+            .unwrap();
+        s.core
+            .grant_peer(
+                peer(settings_pid),
+                PeerGrants {
+                    builtin_app: Some("settings".into()),
+                    ..PeerGrants::default()
+                },
+            )
             .unwrap();
         s.hello(mounts_pid);
         s.hello(settings_pid);
@@ -4771,6 +4776,7 @@ mod tests {
                             SurfaceRole::Launcher,
                         ],
                         allow_host_kind: true,
+                        builtin_app: None,
                     },
                 )
                 .unwrap();
@@ -4800,7 +4806,15 @@ mod tests {
             },
         );
         s.req(shell1, ClientReq::SubscribeShell).unwrap();
-        s.core.grant_builtin_app(peer(app), "terminal").unwrap();
+        s.core
+            .grant_peer(
+                peer(app),
+                PeerGrants {
+                    builtin_app: Some("terminal".into()),
+                    ..PeerGrants::default()
+                },
+            )
+            .unwrap();
         let win = s.create(app, builtin_doc_spec("terminal", "Terminal"));
 
         // Killing desktop-shell removes ONLY panel_id; app window stays alive!
@@ -4826,8 +4840,24 @@ mod tests {
     #[test]
     fn l5b_phone_compact_mode_tear_off_snap_back_and_shortcuts() {
         let mut s = Suite::new();
-        s.core.grant_builtin_app(peer(2), "files").unwrap();
-        s.core.grant_builtin_app(peer(3), "terminal").unwrap();
+        s.core
+            .grant_peer(
+                peer(2),
+                PeerGrants {
+                    builtin_app: Some("files".into()),
+                    ..PeerGrants::default()
+                },
+            )
+            .unwrap();
+        s.core
+            .grant_peer(
+                peer(3),
+                PeerGrants {
+                    builtin_app: Some("terminal".into()),
+                    ..PeerGrants::default()
+                },
+            )
+            .unwrap();
         let a = s.create(
             2,
             SurfaceSpec {
@@ -5410,7 +5440,13 @@ mod tests {
 
         // 3. Even a granted built-in peer cannot use Pixel, a mismatched bundle, or a different built-in app_id!
         s.core
-            .grant_builtin_app(peer(real_settings), "settings")
+            .grant_peer(
+                peer(real_settings),
+                PeerGrants {
+                    builtin_app: Some("settings".into()),
+                    ..PeerGrants::default()
+                },
+            )
             .unwrap();
         assert_eq!(
             s.req(
@@ -5445,6 +5481,60 @@ mod tests {
             ),
             Err(Errno::EPERM)
         );
+        // 3b. Ungranted peer (or wrong built-in peer) CANNOT open a built-in sealed bundle even
+        //     with `app_id: None`, a custom `app_id`, or non-canonical slashes (`USER3-P1-01`).
+        assert_eq!(
+            s.req(
+                attacker,
+                ClientReq::CreateSurface {
+                    spec: SurfaceSpec {
+                        app_id: None,
+                        ..builtin_doc_spec("settings", "Phish")
+                    },
+                }
+            ),
+            Err(Errno::EPERM)
+        );
+        assert_eq!(
+            s.req(
+                attacker,
+                ClientReq::CreateSurface {
+                    spec: SurfaceSpec {
+                        app_id: Some("custom-phish".into()),
+                        ..builtin_doc_spec("settings", "Phish")
+                    },
+                }
+            ),
+            Err(Errno::EPERM)
+        );
+        assert_eq!(
+            s.req(
+                attacker,
+                ClientReq::CreateSurface {
+                    spec: SurfaceSpec {
+                        app_id: None,
+                        kind: SurfaceKind::Document(DocumentSource {
+                            bundle_path: "/usr/share/gui//settings/./settings.json".into(),
+                            expected_sha256: sha256_hex(b"doc"),
+                        }),
+                        ..spec(true)
+                    },
+                }
+            ),
+            Err(Errno::EPERM)
+        );
+        assert_eq!(
+            s.req(
+                real_settings,
+                ClientReq::CreateSurface {
+                    spec: SurfaceSpec {
+                        app_id: None,
+                        ..builtin_doc_spec("terminal", "Terminal")
+                    },
+                }
+            ),
+            Err(Errno::EPERM)
+        );
         // Matching grant + matching sealed bundle succeeds!
         let settings_id = s.create(real_settings, builtin_doc_spec("settings", "Settings"));
         assert!(s.host.surfaces.borrow().contains_key(&settings_id));
@@ -5458,47 +5548,115 @@ mod tests {
             },
         );
         assert!(s.host.surfaces.borrow().contains_key(&custom_id));
+    }
 
-        // 5. `/proc/<pid>/{status,cmdline}` matcher checks comm, UID, and executable path prefix.
+    #[test]
+    fn malformed_chunk_desync_cannot_bypass_document_activation_gate() {
+        let mut s = Suite::new();
+        let settings_pid = 88;
+        s.core
+            .grant_peer(
+                peer(settings_pid),
+                PeerGrants {
+                    builtin_app: Some("settings".into()),
+                    ..PeerGrants::default()
+                },
+            )
+            .unwrap();
+        s.hello(settings_pid);
+        let settings_id = s.create(settings_pid, builtin_doc_spec("settings", "Settings"));
+        s.events.clear();
+
+        // Construct a 2-chunk privileged `set_boot_default` mutation (no user activation granted!).
+        let c0 = r#"{"t":"chunk","id":1,"i":0,"n":2,"d":"{\"t\":\"set_boot_default\","}"#;
+        let c1 = r#"{"t":"chunk","id":1,"i":1,"n":2,"d":"\"entry_id\":\"evil.conf\"}"}"#;
+        let malformed = r#"{"t":"chunk","extra":1}"#;
+
+        // Send C0 -> buffered (not forwarded).
+        s.input(InputEvent::DocumentMessage {
+            surface_id: settings_id,
+            text: c0.into(),
+        })
+        .unwrap();
+        assert!(s.events.is_empty());
+
+        // Send malformed chunk M -> MUST fail EINVAL, drop queued C0, and forward ZERO frames!
         assert_eq!(
-            builtin_app_id_for_proc(
-                "Name:\tsettings\nUid:\t1000\t1000\t1000\t1000\n",
-                Some(b"/usr/bin/settings\0"),
-                1000
-            ),
-            Some("settings")
+            s.input(InputEvent::DocumentMessage {
+                surface_id: settings_id,
+                text: malformed.into(),
+            }),
+            Err(Errno::EINVAL)
         );
+        assert!(
+            s.events.is_empty(),
+            "compositor must never flush queued chunks on malformed chunk: {:?}",
+            s.events
+        );
+
+        // Sending C1 + M must ALSO fail EINVAL and forward ZERO frames.
+        s.input(InputEvent::DocumentMessage {
+            surface_id: settings_id,
+            text: c1.into(),
+        })
+        .unwrap();
+        assert!(s.events.is_empty());
         assert_eq!(
-            builtin_app_id_for_proc(
-                "Name:\tpresent-app\nUid:\t1000\t1000\t1000\t1000\n",
-                Some(b"present-app\0"),
-                1000
-            ),
-            Some("present")
+            s.input(InputEvent::DocumentMessage {
+                surface_id: settings_id,
+                text: malformed.into(),
+            }),
+            Err(Errno::EINVAL)
         );
+        assert!(s.events.is_empty());
+
+        // Sending C0 followed by a non-chunk frame resets C0 and forwards ONLY the non-chunk frame.
+        s.input(InputEvent::DocumentMessage {
+            surface_id: settings_id,
+            text: c0.into(),
+        })
+        .unwrap();
+        s.input(InputEvent::DocumentMessage {
+            surface_id: settings_id,
+            text: r#"{"t":"ready"}"#.into(),
+        })
+        .unwrap();
+        assert_eq!(s.events.len(), 1);
+        assert!(matches!(
+            &s.events[0],
+            (pid, ClientEvent::DocumentMessage { text, .. })
+                if *pid == settings_pid && text == r#"{"t":"ready"}"#
+        ));
+        s.events.clear();
+
+        // Completing C0 + C1 without fresh activation MUST fail EACCES and forward nothing.
+        s.input(InputEvent::DocumentMessage {
+            surface_id: settings_id,
+            text: c0.into(),
+        })
+        .unwrap();
         assert_eq!(
-            builtin_app_id_for_proc(
-                "Name:\tsettings\nUid:\t1001\t1001\t1001\t1001\n",
-                Some(b"/usr/bin/settings\0"),
-                1000
-            ),
-            None
+            s.input(InputEvent::DocumentMessage {
+                surface_id: settings_id,
+                text: c1.into(),
+            }),
+            Err(Errno::EACCES)
         );
-        assert_eq!(
-            builtin_app_id_for_proc(
-                "Name:\tsettings\nUid:\t1000\t1000\t1000\t1000\n",
-                Some(b"/tmp/settings\0"),
-                1000
-            ),
-            None
-        );
-        assert_eq!(
-            builtin_app_id_for_proc(
-                "Name:\tgui-sample-pixel\nUid:\t1000\t1000\t1000\t1000\n",
-                Some(b"/usr/bin/gui-sample-pixel\0"),
-                1000
-            ),
-            None
-        );
+        assert!(s.events.is_empty());
+
+        // With fresh user activation, C0 + C1 succeeds and delivers both chunks cleanly.
+        s.down(settings_id, HitRegion::Content);
+        s.events.clear();
+        s.input(InputEvent::DocumentMessage {
+            surface_id: settings_id,
+            text: c0.into(),
+        })
+        .unwrap();
+        s.input(InputEvent::DocumentMessage {
+            surface_id: settings_id,
+            text: c1.into(),
+        })
+        .unwrap();
+        assert_eq!(s.events.len(), 2);
     }
 }

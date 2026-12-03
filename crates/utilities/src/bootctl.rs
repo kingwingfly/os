@@ -47,8 +47,101 @@ fn require_root(uid: Option<u32>, action: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Exclusive RAII lockfile serializing ESP mutations (`USER2-P2-08`) across both native Unix
-/// and `wasm32-wasip1` targets using atomic `O_CREAT | O_EXCL` creation.
+const ESP_LOCK_STALE_AGE_MS: u64 = 30_000;
+const ESP_LOCK_MAX_RECLAIM_ROUNDS: usize = 2;
+
+static ESP_STALE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn current_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis().min(u64::MAX as u128) as u64)
+}
+
+fn current_pid() -> u32 {
+    #[cfg(target_os = "wasi")]
+    {
+        #[link(wasm_import_module = "wasix_32v1")]
+        unsafe extern "C" {
+            fn proc_id(pid: *mut u32) -> u32;
+        }
+        let mut pid = 0u32;
+        // SAFETY: scalar out-pointer valid for the duration of the import call.
+        if unsafe { proc_id(&mut pid) } == 0 && pid != 0 {
+            return pid;
+        }
+        if let Ok(reply) = os_posix::batch(&[abi::Call::Getpid])
+            && let Some(Ok(val)) = reply.results.into_iter().next().map(|r| r.into_result())
+            && let Some(p) = val
+                .as_u64()
+                .or_else(|| val.get("pid").and_then(|v| v.as_u64()))
+                .and_then(|v| u32::try_from(v).ok())
+            && p != 0
+        {
+            return p;
+        }
+        0
+    }
+    #[cfg(not(target_os = "wasi"))]
+    {
+        std::process::id()
+    }
+}
+
+fn esp_lock_is_stale(lock_path: &Path, now_ms: u64) -> bool {
+    let text = match fs::read_to_string(lock_path) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let mut parts = text.split_whitespace();
+    if let (Some(pid_s), Some(ts_s)) = (parts.next(), parts.next())
+        && let (Ok(pid), Ok(epoch_ms)) = (pid_s.parse::<u32>(), ts_s.parse::<u64>())
+    {
+        if epoch_ms > 0 && now_ms.saturating_sub(epoch_ms) > ESP_LOCK_STALE_AGE_MS {
+            return true;
+        }
+        if pid > 0 && Path::new("/proc").is_dir() {
+            match fs::metadata(format!("/proc/{pid}/status")) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return true,
+                _ => {}
+            }
+        }
+        return false;
+    }
+    if let Ok(meta) = fs::metadata(lock_path)
+        && let Ok(mtime) = meta.modified()
+        && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
+    {
+        let mtime_ms = dur.as_millis().min(u64::MAX as u128) as u64;
+        if now_ms.saturating_sub(mtime_ms) > ESP_LOCK_STALE_AGE_MS {
+            return true;
+        }
+    }
+    false
+}
+
+fn try_reclaim_stale_esp_lock(lock_path: &Path, my_pid: u32, now_ms: u64) -> bool {
+    if !esp_lock_is_stale(lock_path, now_ms) {
+        return false;
+    }
+    let Some(parent) = lock_path.parent() else {
+        return false;
+    };
+    let seq = ESP_STALE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stale_path = parent.join(format!(".bootctl.lock.stale.{my_pid}.{now_ms:x}.{seq}"));
+    match fs::rename(lock_path, &stale_path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&stale_path);
+            true
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+/// Exclusive RAII lockfile serializing ESP mutations (`USER2-P2-08`, `USER3-P2-02`) across both
+/// native Unix and `wasm32-wasip1` targets using atomic `O_CREAT | O_EXCL` creation with
+/// dead-PID / >30s stale-lock recovery.
 struct EspLockGuard {
     path: PathBuf,
 }
@@ -59,30 +152,39 @@ impl EspLockGuard {
         fs::create_dir_all(&loader_dir)
             .map_err(|e| format!("bootctl: mkdir {}: {e}", loader_dir.display()))?;
         let lock_path = loader_dir.join(".bootctl.lock");
-        for attempt in 0..200 {
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
-                Ok(mut f) => {
-                    let _ = writeln!(f, "locked");
-                    let _ = f.sync_all();
-                    return Ok(Self { path: lock_path });
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 199 => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    return Err(format!(
-                        "bootctl: ESP lock {} is busy; retry once the concurrent update finishes",
-                        lock_path.display()
-                    ));
-                }
-                Err(e) => {
-                    return Err(format!("bootctl: lock {}: {e}", lock_path.display()));
+        let my_pid = current_pid();
+        for round in 0..=ESP_LOCK_MAX_RECLAIM_ROUNDS {
+            for attempt in 0..200 {
+                match OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&lock_path)
+                {
+                    Ok(mut f) => {
+                        let _ = writeln!(f, "{} {}", my_pid, current_epoch_ms());
+                        let _ = f.sync_all();
+                        return Ok(Self { path: lock_path });
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 199 => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        break;
+                    }
+                    Err(e) => {
+                        return Err(format!("bootctl: lock {}: {e}", lock_path.display()));
+                    }
                 }
             }
+            if round < ESP_LOCK_MAX_RECLAIM_ROUNDS
+                && try_reclaim_stale_esp_lock(&lock_path, my_pid, current_epoch_ms())
+            {
+                continue;
+            }
+            return Err(format!(
+                "bootctl: ESP lock {} is busy; retry once the concurrent update finishes",
+                lock_path.display()
+            ));
         }
         Err(format!("bootctl: ESP lock {} timed out", lock_path.display()))
     }
@@ -207,8 +309,18 @@ pub(crate) fn run_with_context(
     let mut esp = default_esp.to_path_buf();
     let mut positional: Vec<String> = Vec::new();
     let mut i = 0;
+    let mut after_ddash = false;
     while i < args.len() {
+        if after_ddash {
+            positional.push(args[i].clone());
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
+            "--" => {
+                after_ddash = true;
+                i += 1;
+            }
             "-h" | "--help" => return (USAGE.to_string(), Vec::new(), 0),
             "--json" | "-J" => {
                 json_mode = true;
@@ -994,6 +1106,29 @@ mod tests {
             let name = entry.file_name().to_string_lossy().into_owned();
             assert!(!name.contains(".tmp."), "leftover tmp file: {name}");
         }
+
+        // Stale-lock recovery: dead PID or >30s timestamp is reclaimed, fresh live PID blocks.
+        let lock_path = dir.join("loader/.bootctl.lock");
+        fs::write(&lock_path, format!("999999999 {}\n", current_epoch_ms())).unwrap();
+        let (_, errs, code) = run_with_context(&s(&["set-timeout", "4"]), &dir, Some(0));
+        assert_eq!(code, 0, "dead-pid lock should be reclaimed: errs={errs:?}");
+        assert!(!lock_path.exists());
+
+        let old_ts = current_epoch_ms().saturating_sub(ESP_LOCK_STALE_AGE_MS + 5_000);
+        fs::write(&lock_path, format!("{} {}\n", current_pid(), old_ts)).unwrap();
+        let (_, errs, code) = run_with_context(&s(&["set-timeout", "5"]), &dir, Some(0));
+        assert_eq!(code, 0, "expired lock should be reclaimed: errs={errs:?}");
+        assert!(!lock_path.exists());
+
+        fs::write(
+            &lock_path,
+            format!("{} {}\n", current_pid(), current_epoch_ms()),
+        )
+        .unwrap();
+        let (_, errs, code) = run_with_context(&s(&["set-timeout", "6"]), &dir, Some(0));
+        assert_eq!(code, 1, "fresh live-pid lock must not be stolen");
+        assert!(errs.iter().any(|e| e.contains("busy")), "errs={errs:?}");
+        assert!(lock_path.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

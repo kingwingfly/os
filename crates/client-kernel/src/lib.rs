@@ -1014,31 +1014,58 @@ impl State {
     }
 }
 
+pub(crate) fn canonical_verified_service_path(path: &str) -> Option<(&'static str, &'static str)> {
+    let stripped = path.strip_suffix(".wasm").unwrap_or(path);
+    let normalized = stripped.strip_prefix("/bin/").unwrap_or_else(|| {
+        stripped.strip_prefix("/usr/bin/").unwrap_or("")
+    });
+    if stripped.strip_prefix("/usr/bin/").is_none() && stripped.strip_prefix("/bin/").is_none() {
+        return None;
+    }
+    match normalized {
+        "init" => Some(("/usr/bin/init", "init")),
+        "supervise" => Some(("/usr/bin/supervise", "supervise")),
+        "mountd" => Some(("/usr/bin/mountd", "mountd")),
+        "exportd" => Some(("/usr/bin/exportd", "exportd")),
+        "kubelet" => Some(("/usr/bin/kubelet", "kubelet")),
+        "netd" => Some(("/usr/bin/netd", "netd")),
+        "compositor" => Some(("/usr/bin/compositor", "compositor")),
+        "desktop-shell" => Some(("/usr/bin/desktop-shell", "desktop-shell")),
+        "greeter" => Some(("/usr/bin/greeter", "greeter")),
+        "gui-sample-doc" => Some(("/usr/bin/gui-sample-doc", "gui-sample-doc")),
+        "terminal" => Some(("/usr/bin/terminal", "terminal")),
+        "files" => Some(("/usr/bin/files", "files")),
+        "mounts" => Some(("/usr/bin/mounts", "mounts")),
+        "settings" => Some(("/usr/bin/settings", "settings")),
+        "editor" => Some(("/usr/bin/editor", "editor")),
+        "preview" => Some(("/usr/bin/preview", "preview")),
+        "present-app" => Some(("/usr/bin/present-app", "present-app")),
+        _ => None,
+    }
+}
+
+pub(crate) fn builtin_app_id_for_verified_service(service: &str) -> Option<&'static str> {
+    match service {
+        "terminal" => Some("terminal"),
+        "files" => Some("files"),
+        "mounts" => Some("mounts"),
+        "settings" => Some("settings"),
+        "editor" => Some("editor"),
+        "preview" => Some("preview"),
+        "present-app" => Some("present"),
+        _ => None,
+    }
+}
+
 fn verified_service(
     exec: &Exec,
     trusted_digests: &HashMap<String, String>,
 ) -> Option<&'static str> {
     let path = exec.path.as_deref()?;
-    let name = match path {
-        "/usr/bin/init" => "init",
-        "/usr/bin/supervise" => "supervise",
-        "/usr/bin/mountd" => "mountd",
-        "/usr/bin/exportd" => "exportd",
-        "/usr/bin/kubelet" => "kubelet",
-        "/usr/bin/netd" => "netd",
-        "/usr/bin/compositor" => "compositor",
-        "/usr/bin/desktop-shell" => "desktop-shell",
-        "/usr/bin/greeter" => "greeter",
-        "/usr/bin/gui-sample-doc" => "gui-sample-doc",
-        "/usr/bin/mounts" => "mounts",
-        "/usr/bin/settings" => "settings",
-        "/usr/bin/preview" => "preview",
-        "/usr/bin/present-app" => "present-app",
-        _ => return None,
-    };
+    let (canonical_path, name) = canonical_verified_service_path(path)?;
     let verified = match &exec.local {
-        Some(local) => trusted_digests.get(path) == Some(&local.digest),
-        None => exec.asset.is_some() && exec.asset == system_usr_asset(path),
+        Some(local) => trusted_digests.get(canonical_path) == Some(&local.digest),
+        None => exec.asset.is_some() && exec.asset == system_usr_asset(canonical_path),
     };
     verified.then_some(name)
 }
@@ -1995,6 +2022,7 @@ impl Kernel {
         if let Some(meta) = self.vfs_rt.borrow_mut().proc_meta.get_mut(&pid) {
             meta.supervisor = false;
             meta.unit_image = None;
+            meta.verified_builtin_app = None;
             meta.verified_mounts_image = false;
             meta.verified_settings_image = false;
             meta.verified_preview_image = false;
@@ -2058,6 +2086,7 @@ impl Kernel {
             let mut strip_gui_devices = None;
             if let Some(meta) = rt.proc_meta.get_mut(&pid) {
                 meta.supervisor = matches!(image, Some("init" | "supervise"));
+                meta.verified_builtin_app = image.and_then(builtin_app_id_for_verified_service);
                 meta.verified_mounts_image = image == Some("mounts");
                 meta.verified_settings_image = image == Some("settings");
                 meta.verified_preview_image = image == Some("preview");
@@ -2078,6 +2107,16 @@ impl Kernel {
             if let Some(remaining) = strip_gui_devices {
                 rt.dev_fs.backend().inner().registry.grant(pid, &remaining);
             }
+        }
+        // `WEB-R3-P1-02`: when PID 1 pivots into Stage 2 `/usr/bin/init` after real `switch_root`,
+        // refresh local account caches from the new Stage 2 root `/etc/{passwd,group,shadow,sudoers}`.
+        if pid == INIT
+            && self.vfs_rt.borrow().boot_stage == crate::boot_stage::BootStage::Stage2
+            && verified_service(&exec, &self.vfs_rt.borrow().trusted_service_digests)
+                == Some("init")
+        {
+            let vfs = self.vfs_rt.borrow().vfs.clone();
+            self.refresh_local_account_caches(&vfs).await;
         }
         to_json(&exec)
     }
@@ -4103,6 +4142,8 @@ impl Kernel {
                                 meta.login_generation = login_generations.get(&exec.pid).copied();
                             }
                             meta.supervisor = is_sup;
+                            meta.verified_builtin_app =
+                                image.and_then(builtin_app_id_for_verified_service);
                             meta.verified_mounts_image = image == Some("mounts");
                             meta.verified_settings_image = image == Some("settings");
                             meta.verified_preview_image = image == Some("preview");

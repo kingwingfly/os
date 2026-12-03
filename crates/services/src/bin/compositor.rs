@@ -10,7 +10,7 @@ use abi::{
 use os_gui_proto::*;
 use os_posix::socket::{UnixDatagram, UnixListener, UnixStream};
 use os_services::{
-    compositor::{CompositorCore, Output, builtin_app_id_for_proc, is_reserved_app_id},
+    compositor::{CompositorCore, Output, builtin_app_for_bundle_path, is_reserved_app_id},
     exportd::now_ms,
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -82,9 +82,15 @@ struct BundleRead {
 impl BundleRead {
     fn begin(spec: SurfaceSpec, received: Option<File>, directory: &File) -> Result<Self> {
         let file = if let Some(fd) = received {
-            // Built-in / reserved app_ids MUST always load their sealed document bundle from
+            // Built-in / reserved app_ids and built-in sealed bundle paths MUST always load from
             // immutable `/usr/share/gui/`, never from a client-supplied SCM_RIGHTS file descriptor.
-            if spec.app_id.as_deref().is_some_and(is_reserved_app_id) {
+            if spec.app_id.as_deref().is_some_and(is_reserved_app_id)
+                || matches!(
+                    &spec.kind,
+                    SurfaceKind::Document(src)
+                        if builtin_app_for_bundle_path(&src.bundle_path).is_some()
+                )
+            {
                 return Err(Errno::EPERM);
             }
             fd
@@ -534,14 +540,6 @@ fn run() -> Result<()> {
                         ioctl::<PeerGrants>(&display, ioc::PEER_ROLES, socket.as_raw_fd())
                     {
                         let _ = core.grant_peer(peer, grants);
-                    }
-                    if let Ok(status) = std::fs::read_to_string(format!("/proc/{}/status", peer.pid)) {
-                        let cmdline = std::fs::read(format!("/proc/{}/cmdline", peer.pid)).ok();
-                        if let Some(app_id) =
-                            builtin_app_id_for_proc(&status, cmdline.as_deref(), peer.uid)
-                        {
-                            let _ = core.grant_builtin_app(peer, app_id);
-                        }
                     }
                     if Some(peer.pid) == shell_pid && peer.uid == 0 {
                         shell_pid.take();

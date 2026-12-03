@@ -406,7 +406,7 @@ impl Manual for Bootctl {
 #[derive(Parser, Debug)]
 #[command(
     name = "cryptsetup",
-    override_usage = "cryptsetup luksFormat DEVICE [--size SIZE] [--key-file FILE | --passphrase PASS] [--label LABEL] [--pbkdf argon2id|pbkdf2]\n       cryptsetup open DEVICE NAME [--key-file FILE | --passphrase PASS] [--readonly]\n       cryptsetup close NAME\n       cryptsetup luksDump DEVICE [--json]\n       cryptsetup status NAME [--json]\n       cryptsetup isLuks DEVICE\n       cryptsetup unlock-all [--crypttab FILE]"
+    override_usage = "cryptsetup luksFormat DEVICE [--size SIZE] [--key-file FILE] [--label LABEL] [--pbkdf argon2id|pbkdf2]\n       cryptsetup open DEVICE NAME [--key-file FILE] [--readonly]\n       cryptsetup close NAME\n       cryptsetup luksDump DEVICE [--json]\n       cryptsetup status NAME [--json]\n       cryptsetup isLuks DEVICE\n       cryptsetup unlock-all [--crypttab FILE]"
 )]
 pub struct Cryptsetup {
     #[arg(

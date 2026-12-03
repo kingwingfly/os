@@ -716,7 +716,9 @@ mod tests {
         let mut assembled = None;
         for f in &frames {
             assert!(f.len() <= os_gui_proto::MAX_DOCUMENT_MESSAGE);
-            assembled = asm.feed(f);
+            if let Some(full) = asm.feed(f).into_payload(f) {
+                assembled = Some(full.into_owned());
+            }
         }
         assert_eq!(assembled.as_deref(), Some(payload.as_str()));
     }

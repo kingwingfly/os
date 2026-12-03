@@ -333,7 +333,12 @@ pub async fn prepare_linux_boot_at_prefix(
     let cmdline = effective_cmdline(&entry, override_cmdline);
     abi::boot::parse_root_target_from_cmdline(&cmdline)
         .map_err(|e| Error::because(Errno::EINVAL, e))?;
-    if used && allow_seed {
+    if used {
+        if !allow_seed {
+            // Fail closed on read-only oneshot consumption (`BOOT-R3-P1-03`):
+            // never report `oneshot_used = true` without actually removing the oneshot file.
+            return Err(boot_error(&oneshot_path, Errno::EROFS));
+        }
         vfs.unlinkat(INIT_PID, StartAnchor::Root, &oneshot_path, false)
             .await
             .map_err(|e| boot_error(&oneshot_path, e))?;
@@ -380,102 +385,15 @@ fn validate_wasm_module(raw: &[u8]) -> vfs::Result<()> {
     }
 }
 
-/// Pure-Rust WebAssembly binary section & type-section validation for native harnesses
-/// (zero external `node` subprocess dependency).
+/// Full pure-Rust WebAssembly binary validation (sections, types, instructions, function bodies,
+/// and references) via `wasmparser::Validator` matching browser `WebAssembly.validate` (`BOOT-R3-P2-03`).
 #[cfg(not(target_arch = "wasm32"))]
 fn validate_wasm_module(raw: &[u8]) -> vfs::Result<()> {
-    fn read_u32_leb(bytes: &[u8], pos: &mut usize) -> vfs::Result<u32> {
-        let mut out: u32 = 0;
-        let mut shift: u32 = 0;
-        for i in 0..5 {
-            let b = *bytes.get(*pos).ok_or(Errno::ENOEXEC)?;
-            *pos += 1;
-            if i == 4 && (b & 0xf0) != 0 {
-                return Err(Errno::ENOEXEC);
-            }
-            out |= u32::from(b & 0x7f) << shift;
-            if (b & 0x80) == 0 {
-                return Ok(out);
-            }
-            shift += 7;
-        }
-        Err(Errno::ENOEXEC)
-    }
-
-    fn is_valtype(b: u8) -> bool {
-        matches!(b, 0x7f | 0x7e | 0x7d | 0x7c | 0x7b | 0x70 | 0x6f)
-    }
-
-    if raw.len() < 8 || &raw[..4] != b"\0asm" || &raw[4..8] != &[1, 0, 0, 0] {
-        return Err(Errno::ENOEXEC);
-    }
-    let mut pos = 8usize;
-    let mut last_rank = 0u8;
-    while pos < raw.len() {
-        let id = raw[pos];
-        pos += 1;
-        if id != 0 {
-            let rank = match id {
-                1 => 1,
-                2 => 2,
-                3 => 3,
-                4 => 4,
-                5 => 5,
-                13 => 6,
-                6 => 7,
-                7 => 8,
-                8 => 9,
-                9 => 10,
-                12 => 11,
-                10 => 12,
-                11 => 13,
-                _ => return Err(Errno::ENOEXEC),
-            };
-            if rank <= last_rank {
-                return Err(Errno::ENOEXEC);
-            }
-            last_rank = rank;
-        }
-        let sec_len = read_u32_leb(raw, &mut pos)? as usize;
-        let end = pos.checked_add(sec_len).ok_or(Errno::ENOEXEC)?;
-        let payload = raw.get(pos..end).ok_or(Errno::ENOEXEC)?;
-        pos = end;
-        match id {
-            0 => {
-                let mut sub = 0usize;
-                let name_len = read_u32_leb(payload, &mut sub)? as usize;
-                let name_end = sub.checked_add(name_len).ok_or(Errno::ENOEXEC)?;
-                let name = payload.get(sub..name_end).ok_or(Errno::ENOEXEC)?;
-                if std::str::from_utf8(name).is_err() {
-                    return Err(Errno::ENOEXEC);
-                }
-            }
-            1 => {
-                let mut sub = 0usize;
-                let count = read_u32_leb(payload, &mut sub)?;
-                for _ in 0..count {
-                    if payload.get(sub).copied() != Some(0x60) {
-                        return Err(Errno::ENOEXEC);
-                    }
-                    sub += 1;
-                    for _ in 0..2 {
-                        let n = read_u32_leb(payload, &mut sub)? as usize;
-                        let vec_end = sub.checked_add(n).ok_or(Errno::ENOEXEC)?;
-                        let types = payload.get(sub..vec_end).ok_or(Errno::ENOEXEC)?;
-                        if !types.iter().copied().all(is_valtype) {
-                            return Err(Errno::ENOEXEC);
-                        }
-                        sub = vec_end;
-                    }
-                }
-                if sub != payload.len() {
-                    return Err(Errno::ENOEXEC);
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(())
+    let mut validator = wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::default());
+    validator
+        .validate_all(raw)
+        .map(|_| ())
+        .map_err(|_| Errno::ENOEXEC)
 }
 
 fn validate_kernel(raw: &[u8]) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
@@ -1175,7 +1093,14 @@ async fn stream_open_luks2(
         }
     }
 
-    let info = match primary_hdr_size {
+    let map_luks_err = |e: os_luks2::Luks2Error| match e {
+        os_luks2::Luks2Error::Unsupported(_) => Errno::EOPNOTSUPP,
+        os_luks2::Luks2Error::KdfLimitExceeded(_) => Errno::EFBIG,
+        os_luks2::Luks2Error::WrongPassphrase => Errno::EACCES,
+        _ => Errno::EINVAL,
+    };
+
+    let mut info = match primary_hdr_size {
         Some(_) => match os_luks2::inspect_from_reader(&mut reader) {
             Ok(info) => info,
             Err(_) => {
@@ -1203,7 +1128,7 @@ async fn stream_open_luks2(
                         }
                     }
                 }
-                os_luks2::inspect_from_reader(&mut reader).map_err(|_| Errno::EINVAL)?
+                os_luks2::inspect_from_reader(&mut reader).map_err(map_luks_err)?
             }
         },
         None => {
@@ -1229,25 +1154,33 @@ async fn stream_open_luks2(
                     }
                 }
             }
-            os_luks2::inspect_from_reader(&mut reader).map_err(|_| Errno::EINVAL)?
+            os_luks2::inspect_from_reader(&mut reader).map_err(map_luks_err)?
         }
     };
+
+    // Enforce LUKS2 feature/header support BEFORE running any KDF (`BOOT-R3-P2-01`):
+    // rejects `dm-integrity`, multi-segment containers, mandatory requirements, and unsupported
+    // segment ciphers/sector sizes immediately with `Errno::EOPNOTSUPP`.
+    let loaded = os_luks2::header::load_headers(&mut reader).map_err(map_luks_err)?;
+    os_luks2::header::validate_header_support(&loaded.active.binary, &loaded.active.metadata)
+        .map_err(map_luks_err)?;
+    drop(loaded);
 
     let header_bytes: usize = reader.regions.iter().map(|(_, b)| b.len()).sum();
     drop(reader);
 
     // Order candidate `luks2` keyslots by LUKS2 priority (`Prefer` -> `Normal`/default, skipping
     // `Ignore`) and stream ONLY one candidate's padded AF payload at a time (`BOOT-R2-P2-02`).
-    let primary_segment_id = if info.metadata.segments.contains_key("0") {
-        "0".to_string()
-    } else {
-        info.metadata
-            .segments
-            .keys()
-            .next()
-            .cloned()
-            .ok_or(Errno::EINVAL)?
-    };
+    if info.metadata.segments.len() != 1 {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    let primary_segment_id = info
+        .metadata
+        .segments
+        .keys()
+        .next()
+        .cloned()
+        .ok_or(Errno::EINVAL)?;
     let mut candidate_ids: Vec<(u8, u64, String)> = Vec::new();
     for (id, ks) in &info.metadata.keyslots {
         if ks.slot_type != "luks2" {
@@ -1265,18 +1198,35 @@ async fn stream_open_luks2(
 
     let limits = KdfLimits::default();
     let mut cumulative_kdf_kib = 0u64;
+    let mut saw_unsupported = false;
+    let mut tried_supported = false;
 
     for (_, _, slot_id) in candidate_ids {
         let Some(ks) = info.metadata.keyslots.get(&slot_id) else {
             continue;
         };
         let Some(digest) = info.metadata.digests.values().find(|d| {
-            d.digest_type == "pbkdf2"
-                && d.keyslots.iter().any(|k| k == &slot_id)
+            d.keyslots.iter().any(|k| k == &slot_id)
                 && d.segments.iter().any(|s| s == &primary_segment_id)
         }) else {
             continue;
         };
+        if digest.digest_type != "pbkdf2"
+            || !matches!(digest.hash.as_str(), "sha256" | "sha512")
+        {
+            saw_unsupported = true;
+            continue;
+        }
+        // Skip individually unsupported keyslots instead of aborting so later supported slots
+        // (e.g. slot 1 after an unsupported slot 0) still unlock cleanly (`BOOT-R3-P2-01`).
+        match os_luks2::header::validate_keyslot_support(&slot_id, ks) {
+            Ok(()) => {}
+            Err(os_luks2::Luks2Error::Unsupported(_)) => {
+                saw_unsupported = true;
+                continue;
+            }
+            Err(e) => return Err(map_luks_err(e)),
+        }
         let Some(kdf) = ks.kdf.as_ref() else {
             return Err(Errno::EINVAL);
         };
@@ -1290,11 +1240,32 @@ async fn stream_open_luks2(
             return Err(Errno::EINVAL);
         };
 
+        let kdf_salt = kdf.decode_salt().map_err(|_| Errno::EINVAL)?;
+        if kdf_salt.len() < 8 || kdf_salt.len() > 1024 {
+            return Err(Errno::EINVAL);
+        }
+        let digest_salt = digest.decode_salt().map_err(|_| Errno::EINVAL)?;
+        if digest_salt.is_empty() || digest_salt.len() > 1024 {
+            return Err(Errno::EINVAL);
+        }
+        let expected_digest = digest.decode_digest().map_err(|_| Errno::EINVAL)?;
+        if !(20..=64).contains(&expected_digest.len()) {
+            return Err(Errno::EINVAL);
+        }
+        let af_hash = os_luks2::af::AfHash::parse(&af.hash).map_err(map_luks_err)?;
+
         let kdf_params = kdf.params();
-        if limits.validate(&kdf_params).is_err()
-            || limits
-                .validate_pbkdf2_iterations(digest.iterations, "digest PBKDF2")
-                .is_err()
+        match limits.validate(&kdf_params) {
+            Ok(()) => {}
+            Err(os_luks2::Luks2Error::Unsupported(_)) => {
+                saw_unsupported = true;
+                continue;
+            }
+            Err(_) => continue,
+        }
+        if limits
+            .validate_pbkdf2_iterations(digest.iterations, "digest PBKDF2")
+            .is_err()
         {
             continue;
         }
@@ -1318,7 +1289,7 @@ async fn stream_open_luks2(
             return Err(Errno::EFBIG);
         }
 
-        let kdf_salt = kdf.decode_salt().map_err(|_| Errno::EINVAL)?;
+        tried_supported = true;
         let area_key =
             os_luks2::kdf::derive_key(passphrase, &kdf_salt, &kdf_params, area_key_size, &limits)
                 .map_err(|_| Errno::EACCES)?;
@@ -1337,15 +1308,12 @@ async fn stream_open_luks2(
         drop(area_cipher);
         drop(area_key);
 
-        let af_hash = os_luks2::af::AfHash::parse(&af.hash).map_err(|_| Errno::EINVAL)?;
         let mut candidate_key =
             os_luks2::af::af_merge(&area_buf[..af_len], ks.key_size, af.stripes, af_hash)
                 .map_err(|_| Errno::EINVAL)?;
         // Drop and zeroize this slot's encrypted AF buffer before proceeding!
         drop(area_buf);
 
-        let digest_salt = digest.decode_salt().map_err(|_| Errno::EINVAL)?;
-        let expected_digest = digest.decode_digest().map_err(|_| Errno::EINVAL)?;
         let matched = os_luks2::kdf::verify_pbkdf2_digest(
             &candidate_key,
             &digest_salt,
@@ -1360,6 +1328,9 @@ async fn stream_open_luks2(
                 .map_err(|_| Errno::EINVAL)?;
             let _ = os_luks2::cipher::XtsCipher::new(&info.cipher, volume_key.as_bytes())
                 .map_err(|_| Errno::EINVAL)?;
+            // Update activation metadata from the ACTUAL unlocked keyslot (`BOOT-R3-P2-01`).
+            info.key_bits = (ks.key_size as u32).saturating_mul(8);
+            info.kdf = kdf_params.type_name().to_string();
             return Ok(os_luks2::UnlockedVolume {
                 info,
                 volume_key,
@@ -1368,10 +1339,13 @@ async fn stream_open_luks2(
         }
     }
 
+    if !tried_supported && saw_unsupported {
+        return Err(Errno::EOPNOTSUPP);
+    }
     Err(Errno::EACCES)
 }
 
-async fn unwind_dm_mappers(dm_reg: &DmCryptRegistry, names: &[String]) {
+pub(crate) async fn unwind_dm_mappers(dm_reg: &DmCryptRegistry, names: &[String]) {
     let root_cred = Cred::root();
     for name in names.iter().rev() {
         let _ = dm_reg.remove_mapping(&root_cred, name).await;
@@ -1397,18 +1371,29 @@ async fn unlock_crypttab_at_prefix(
         }
         let result = async {
             let key = entry.key_file.as_ref().ok_or(Errno::EACCES)?;
-            let key_bytes =
-                read_secret_file_capped(vfs, &join_prefix(prefix, key), 65_536).await?;
+            let key_bytes = read_secret_file_capped(
+                vfs,
+                &join_prefix(prefix, key),
+                abi::boot::LUKS2_MAX_KEYFILE_BYTES,
+            )
+            .await?;
             let open_flags = if opts.readonly {
                 abi::O_RDONLY
             } else {
                 abi::O_RDWR
             };
+            // `/dev/*` backing devices live in Stage 1 `devtmpfs` at `/dev/...` pre-pivot
+            // (never under `/sysroot/dev/...`, `BOOT-R3-P1-02`).
+            let backing_path = if entry.device.starts_with("/dev/") {
+                entry.device.clone()
+            } else {
+                join_prefix(prefix, &entry.device)
+            };
             let backing_fd = vfs
                 .openat(
                     INIT_PID,
                     StartAnchor::Root,
-                    &join_prefix(prefix, &entry.device),
+                    &backing_path,
                     open_flags,
                     0,
                 )
@@ -1918,8 +1903,9 @@ mod tests {
                 .await
                 .unwrap();
 
-            // `allow_seed = false` selects oneshot but preserves `/boot/loader/oneshot`.
-            let ro_boot = prepare_linux_boot_at_prefix(
+            // `allow_seed = false` (RO) fails closed (`EROFS`) rather than reporting `oneshot_used = true`
+            // without removing `/boot/loader/oneshot` (`BOOT-R3-P1-03`).
+            let ro_err = prepare_linux_boot_at_prefix(
                 &vfs,
                 &dm_reg,
                 "",
@@ -1930,9 +1916,8 @@ mod tests {
                 None,
             )
             .await
-            .unwrap();
-            assert_eq!(ro_boot.entry_id, "os-alt.conf");
-            assert!(ro_boot.oneshot_used);
+            .unwrap_err();
+            assert_eq!(ro_err.errno, Errno::EROFS);
             assert!(file_exists(&vfs, BOOT_ONESHOT_PATH).await);
 
             // `allow_seed = true` selects oneshot and consumes (unlinks) `/boot/loader/oneshot`.
@@ -2882,6 +2867,247 @@ secondvol /var/crypt/missing.img /etc/cryptsetup-keys.d/first.key luks
             assert_eq!(
                 read_prefix(&vfs, "/dev/mapper/firstvol", b"first-payload".len()).await,
                 b"first-payload"
+            );
+        });
+    }
+
+    #[test]
+    fn native_wasm_validator_rejects_malformed_code_bodies_and_accepts_valid_modules() {
+        // Minimal valid WASM module: header + type () -> () + func 0 + code body `end` (0x0b).
+        let valid_wasm: Vec<u8> = vec![
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic + version 1
+            0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type section: 1 func () -> ()
+            0x03, 0x02, 0x01, 0x00, // function section: func 0 -> type 0
+            0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b, // code section: 0 locals, `end`
+        ];
+        assert!(validate_wasm_module(&valid_wasm).is_ok());
+
+        // Malformed code section: type mismatch (pushes i32 onto stack for () -> () function!).
+        // The old manual parser skipped section 10 (`_ => {}`) and falsely accepted this!
+        let bad_stack_wasm: Vec<u8> = vec![
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+            0x03, 0x02, 0x01, 0x00,
+            0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, 0x2a, 0x0b, // i32.const 42; end
+        ];
+        assert_eq!(validate_wasm_module(&bad_stack_wasm), Err(Errno::ENOEXEC));
+
+        // Malformed code section: invalid opcode 0xff inside function body.
+        let bad_opcode_wasm: Vec<u8> = vec![
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+            0x03, 0x02, 0x01, 0x00,
+            0x0a, 0x05, 0x01, 0x03, 0x00, 0xff, 0x0b,
+        ];
+        assert_eq!(validate_wasm_module(&bad_opcode_wasm), Err(Errno::ENOEXEC));
+    }
+
+    #[test]
+    fn stream_open_luks2_rejects_unsupported_headers_and_skips_unsupported_keyslot_updating_meta() {
+        use std::io::Cursor;
+
+        fn rewrite_both_headers(img: &mut [u8], mutate: impl FnOnce(&mut os_luks2::header::Luks2Metadata)) {
+            let mut cur = Cursor::new(&img[..]);
+            let loaded = os_luks2::header::load_headers(&mut cur).unwrap();
+            let mut meta = loaded.active.metadata;
+            mutate(&mut meta);
+            let json = serde_json::to_string(&meta).unwrap();
+            let mut primary = loaded.active.binary.clone();
+            primary.is_secondary = false;
+            primary.hdr_offset = 0;
+            let mut secondary = primary.clone();
+            secondary.is_secondary = true;
+            secondary.hdr_offset = primary.hdr_size;
+            secondary.salt[0] ^= 0xff;
+            let p_bytes = primary.serialize_with_json(json.as_bytes()).unwrap();
+            let s_bytes = secondary.serialize_with_json(json.as_bytes()).unwrap();
+            let hsz = primary.hdr_size as usize;
+            img[..hsz].copy_from_slice(&p_bytes);
+            img[hsz..hsz * 2].copy_from_slice(&s_bytes);
+        }
+
+        block_on(async {
+            let (vfs, _dm_reg) = boot_test_vfs().await;
+
+            // 1. Container with `dm-integrity` segment must fail immediately with EOPNOTSUPP.
+            let mut integrity_img = make_luks2_with_payload(
+                b"slot-pass",
+                "aaaaaaaa-1111-4222-8333-444444444444",
+                "integrity",
+                b"payload",
+            );
+            rewrite_both_headers(&mut integrity_img, |meta| {
+                meta.segments.get_mut("0").unwrap().integrity = Some(serde_json::json!({
+                    "type": "hmac(sha256)",
+                    "journal_encryption": "none",
+                    "journal_integrity": "none",
+                }));
+            });
+            write_file(&vfs, "/integrity.img", &integrity_img, 0o600)
+                .await
+                .unwrap();
+            let fd = vfs
+                .openat(INIT_PID, StartAnchor::Root, "/integrity.img", abi::O_RDONLY, 0)
+                .await
+                .unwrap();
+            let f = vfs.process_fds(INIT_PID).unwrap().borrow().get(fd).unwrap();
+            let _ = vfs.close(INIT_PID, fd).await;
+            assert_eq!(
+                stream_open_luks2(&f, integrity_img.len() as u64, b"slot-pass")
+                    .await
+                    .unwrap_err(),
+                Errno::EOPNOTSUPP
+            );
+
+            // 2. Slot 0 uses unsupported area encryption + 256-bit key_size while Slot 1 is a valid
+            //    512-bit pbkdf2 slot -> stream_open_luks2 skips slot 0, unlocks slot 1, and updates
+            //    `info.key_bits = 512` and `info.kdf = "pbkdf2"`.
+            let mut multi_slot_img = make_luks2_with_payload(
+                b"slot1-pass",
+                "bbbbbbbb-1111-4222-8333-555555555555",
+                "multislot",
+                b"payload",
+            );
+            rewrite_both_headers(&mut multi_slot_img, |meta| {
+                let real_slot = meta.keyslots.remove("0").unwrap();
+                let mut bad_slot0 = real_slot.clone();
+                bad_slot0.key_size = 32; // differs from slot 1 (64 bytes = 512 bits)
+                bad_slot0.area.encryption = Some("serpent-xts-plain64".into());
+                // Place bad_slot0 non-overlapping after real_slot inside the keyslots area.
+                let next_off = real_slot.area.offset + real_slot.area.size;
+                bad_slot0.area.offset = next_off;
+                meta.keyslots.insert("0".into(), bad_slot0);
+                meta.keyslots.insert("1".into(), real_slot);
+                for d in meta.digests.values_mut() {
+                    d.keyslots = vec!["0".into(), "1".into()];
+                }
+            });
+            write_file(&vfs, "/multislot.img", &multi_slot_img, 0o600)
+                .await
+                .unwrap();
+            let fd = vfs
+                .openat(INIT_PID, StartAnchor::Root, "/multislot.img", abi::O_RDONLY, 0)
+                .await
+                .unwrap();
+            let f = vfs.process_fds(INIT_PID).unwrap().borrow().get(fd).unwrap();
+            let _ = vfs.close(INIT_PID, fd).await;
+            let unlocked = stream_open_luks2(&f, multi_slot_img.len() as u64, b"slot1-pass")
+                .await
+                .expect("slot 1 must unlock cleanly after skipping unsupported slot 0");
+            assert_eq!(unlocked.keyslot_id, "1");
+            assert_eq!(unlocked.info.key_bits, 512);
+            assert_eq!(unlocked.info.kdf, "pbkdf2");
+        });
+    }
+
+    #[test]
+    fn crypttab_at_sysroot_prefix_opens_dev_backing_in_live_stage1_dev() {
+        use vfs::loopdev::{LoopDeviceBackend, LoopNodeManager, LoopRegistry};
+        block_on(async {
+            let clock: Rc<dyn Fn() -> (u64, u32)> = Rc::new(|| (1_700_000_000, 0));
+            let root_fs = Rc::new(MemFs::new(
+                FsId("memfs:stage1".into()),
+                1,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1_700_000_000, 0)),
+            ));
+            let factory = Rc::new(DefaultFilesystemFactory::new(Rc::clone(&clock)));
+            let vfs = Vfs::boot(
+                "test-crypttab-dev",
+                Rc::new(MountBacking::new(
+                    root_fs as Rc<dyn Filesystem>,
+                    FsType::TmpFs,
+                )),
+                "memfs",
+                factory,
+            )
+            .await
+            .unwrap();
+            for dir in ["/dev", "/run", "/sysroot", "/sysroot/etc", "/sysroot/etc/cryptsetup-keys.d"] {
+                ensure_dir(&vfs, dir, 0o755).await.unwrap();
+            }
+
+            let dm_reg = Arc::new(DmCryptRegistry::new());
+            let loop_reg = LoopRegistry::new();
+            let dev_fs = Rc::new(DevTmpFs::new(
+                FsId("devtmpfs".into()),
+                2,
+                Box::new(|| (1_700_000_000, 0)),
+                DmCryptDeviceBackend::new(
+                    Arc::clone(&dm_reg),
+                    LoopDeviceBackend::new(loop_reg.clone(), DefaultDeviceBackend),
+                ),
+            ));
+            let mut root_cred = Cred::root();
+            root_cred.umask = 0;
+            dev_fs
+                .mknod(&root_cred, &dev_fs.root(), "loop-control", 0o660, "loop:control")
+                .await
+                .unwrap();
+            loop_reg.attach_devfs(Rc::clone(&dev_fs) as Rc<dyn LoopNodeManager>);
+            dev_fs.register_dm_devices().unwrap();
+            dm_reg.attach_devfs(Rc::clone(&dev_fs) as Rc<dyn DmNodeManager>);
+            vfs.mount_on_namespace(
+                &vfs.system_namespace(),
+                &root_cred,
+                Rc::new(MountBacking::new(
+                    dev_fs as Rc<dyn Filesystem>,
+                    FsType::DevTmpFs,
+                )),
+                None,
+                "devtmpfs",
+                "/dev",
+                MountFlags::default(),
+                0,
+                None,
+            )
+            .await
+            .unwrap();
+
+            let key = b"stage1-dev-backing-key";
+            write_file(
+                &vfs,
+                "/sysroot/etc/cryptsetup-keys.d/devvault.key",
+                key,
+                0o400,
+            )
+            .await
+            .unwrap();
+            let img = make_luks2_with_payload(
+                key,
+                "cccccccc-1111-4222-8333-666666666666",
+                "devvault",
+                b"stage1-dev-payload",
+            );
+            write_file(&vfs, "/backing.img", &img, 0o600).await.unwrap();
+            let fd = vfs
+                .openat(INIT_PID, StartAnchor::Root, "/backing.img", abi::O_RDWR, 0)
+                .await
+                .unwrap();
+            let idx = loop_reg.get_free(&Cred::root()).unwrap() as usize;
+            loop_reg.set_fd(&vfs, INIT_PID, idx, fd).await.unwrap();
+            let _ = vfs.close(INIT_PID, fd).await;
+
+            // Reference live `/dev/loop0` inside `/sysroot/etc/crypttab` (while `/sysroot/dev` does not even exist!).
+            write_file(
+                &vfs,
+                "/sysroot/etc/crypttab",
+                b"devvault /dev/loop0 /etc/cryptsetup-keys.d/devvault.key luks\n",
+                0o600,
+            )
+            .await
+            .unwrap();
+
+            let (warnings, unlocked) = unlock_crypttab_at_prefix(&vfs, &dm_reg, "/sysroot")
+                .await
+                .expect("crypttab /dev/loop0 must open in live Stage 1 /dev");
+            assert!(warnings.is_empty());
+            assert_eq!(unlocked, vec!["devvault".to_string()]);
+            assert_eq!(
+                read_prefix(&vfs, "/dev/mapper/devvault", b"stage1-dev-payload".len()).await,
+                b"stage1-dev-payload"
             );
         });
     }

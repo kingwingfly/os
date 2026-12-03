@@ -2197,7 +2197,7 @@ impl PresentApp {
                     ClientEvent::DocumentMessage { surface_id, text }
                         if surface_id == self.surface_id =>
                     {
-                        if let Some(full) = self.doc_asm.feed(&text)
+                        if let Some(full) = self.doc_asm.feed(&text).into_payload(&text)
                             && let Ok(ui_msg) = serde_json::from_str::<PresentUiMsg>(&full)
                         {
                             self.handle_ui_msg(ui_msg);

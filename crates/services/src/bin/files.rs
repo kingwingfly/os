@@ -1200,7 +1200,7 @@ impl FilesApp {
     }
 
     fn handle_doc_message(&mut self, raw: &str) -> Result<(), Errno> {
-        let Some(full) = self.doc_asm.feed(raw) else {
+        let Some(full) = self.doc_asm.feed(raw).into_payload(raw) else {
             return Ok(());
         };
         let Ok(msg) = serde_json::from_str::<FilesUiMsg>(&full) else {

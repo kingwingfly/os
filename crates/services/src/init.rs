@@ -1023,7 +1023,7 @@ mod runtime {
     }
 
     struct LiveUnit {
-        child: Child,
+        child: Option<Child>,
         ready_pipe: Option<Notification>,
         stop_child: Option<Child>,
         cgroup: Option<String>,
@@ -1405,15 +1405,21 @@ mod runtime {
                             }
                             let pid = child.id();
                             if manager.on_spawned(&unit, pid, now_ms).is_ok() {
-                                live.insert(
+                                if let Some(prev) = live.insert(
                                     unit,
                                     LiveUnit {
-                                        child,
+                                        child: Some(child),
                                         ready_pipe,
                                         stop_child: None,
                                         cgroup: cgroup_path,
                                     },
-                                );
+                                ) && let Some(old_sc) = prev.stop_child
+                                {
+                                    let _ = os_posix::batch(&[Call::Kill {
+                                        pid: old_sc.id().to_string(),
+                                        signal: Some(abi::SIGKILL),
+                                    }]);
+                                }
                             }
                         }
                         Err(err) => {
@@ -1551,11 +1557,23 @@ mod runtime {
                         abi::umount_flags::MNT_DETACH,
                     );
                 }
-                ManagerAction::SignalUnit { pid, signal, .. } => {
+                ManagerAction::SignalUnit { unit, pid, signal } => {
                     let _ = os_posix::batch(&[Call::Kill {
                         pid: pid.to_string(),
                         signal: Some(signal),
                     }]);
+                    // On `SIGKILL` (e.g. `stop_timeout_ms` escalation), also terminate any hung
+                    // `exec_stop` helper so it cannot leak or pin the unit's cgroup (`USER3-P2-05`).
+                    if signal == abi::SIGKILL
+                        && let Some(stop_pid) = live
+                            .get(&unit)
+                            .and_then(|entry| entry.stop_child.as_ref().map(Child::id))
+                    {
+                        let _ = os_posix::batch(&[Call::Kill {
+                            pid: stop_pid.to_string(),
+                            signal: Some(abi::SIGKILL),
+                        }]);
+                    }
                 }
                 ManagerAction::MarkBootHealthy => {
                     if is_system && failed.permits_boot_health(manager) {
@@ -1659,19 +1677,38 @@ mod runtime {
                         .then(|| name.clone())
                 });
                 let actions = if let Some(unit_name) = stop_owner {
+                    let mut remove_entry = false;
                     if let Some(entry) = live.get_mut(&unit_name) {
                         entry.stop_child = None;
+                        remove_entry = entry.child.is_none();
                     }
-                    manager.on_exec_stop_finished(&unit_name, exit_code, now_ms())
-                } else {
-                    let main_owner = live.iter().find_map(|(name, u)| {
-                        (u.child.id() == reaped_pid).then(|| name.clone())
-                    });
-                    if let Some(unit_name) = main_owner
+                    if remove_entry
                         && let Some(removed) = live.remove(&unit_name)
                         && let Some(ref cg) = removed.cgroup
                     {
                         let _ = OsRuntimeOps.remove(cg);
+                    }
+                    manager.on_exec_stop_finished(&unit_name, exit_code, now_ms())
+                } else {
+                    let main_owner = live.iter().find_map(|(name, u)| {
+                        u.child
+                            .as_ref()
+                            .is_some_and(|c| c.id() == reaped_pid)
+                            .then(|| name.clone())
+                    });
+                    if let Some(unit_name) = main_owner {
+                        let mut remove_entry = false;
+                        if let Some(entry) = live.get_mut(&unit_name) {
+                            entry.child = None;
+                            entry.ready_pipe = None;
+                            remove_entry = entry.stop_child.is_none();
+                        }
+                        if remove_entry
+                            && let Some(removed) = live.remove(&unit_name)
+                            && let Some(ref cg) = removed.cgroup
+                        {
+                            let _ = OsRuntimeOps.remove(cg);
+                        }
                     }
                     manager.on_exited(reaped_pid, exit_code, now_ms())
                 };
@@ -1696,7 +1733,9 @@ mod runtime {
             } else if !live.is_empty() {
                 let mut managed_pids: Vec<u32> = Vec::with_capacity(live.len());
                 for u in live.values() {
-                    managed_pids.push(u.child.id());
+                    if let Some(ref child) = u.child {
+                        managed_pids.push(child.id());
+                    }
                     if let Some(ref sc) = u.stop_child {
                         managed_pids.push(sc.id());
                     }
@@ -1735,10 +1774,12 @@ mod runtime {
             let mut ready_events: Vec<(String, u32)> = Vec::new();
             let mut failed_pipes: Vec<String> = Vec::new();
             for (name, unit) in &mut live {
-                if let Some(ref mut pipe) = unit.ready_pipe {
+                if let Some(ref mut pipe) = unit.ready_pipe
+                    && let Some(ref child) = unit.child
+                {
                     match pipe.check() {
                         Ok(true) => {
-                            ready_events.push((name.clone(), unit.child.id()));
+                            ready_events.push((name.clone(), child.id()));
                             unit.ready_pipe = None;
                         }
                         Ok(false) => {}

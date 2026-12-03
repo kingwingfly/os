@@ -1204,9 +1204,15 @@ fn authenticate_desktop(
         .iter()
         .find(|row| row.name == user)
         .ok_or_else(denied)?;
+    let now = now_secs();
     // parse_shadow groups empty fields with non-password logins. An actual lock
     // marker (!, *, or a prefixed hash) is always nonempty.
     if same_uid && password.is_empty() && row.password_hash.is_empty() {
+        let aging = row.aging();
+        let today = now / 86_400;
+        if aging.is_account_expired(today) || aging.is_password_expired(today) {
+            return Err(denied());
+        }
         return Ok(());
     }
     if !same_uid && (row.locked || row.password_hash.is_empty()) {
@@ -1216,7 +1222,7 @@ fn authenticate_desktop(
         ));
     }
     LocalAccountStore::new()
-        .authenticate(snap, user, password)
+        .authenticate_at(snap, user, password, now)
         .map(|_| ())
         .map_err(|_| denied())
 }
@@ -1475,7 +1481,7 @@ async fn eval_local_account_call_on<H: LocalAccountHost>(
                         .iter()
                         .find(|u| u.uid == caller_identity.id)
                         .ok_or_else(|| Error::from(Errno::ENOENT))?;
-                    store.authenticate(&snap, &user_rec.name, &password)?;
+                    store.authenticate_at(&snap, &user_rec.name, &password, now)?;
                 }
             }
             host.state().borrow_mut().sudo_timestamps.insert(
@@ -1537,7 +1543,7 @@ async fn eval_local_account_call_on<H: LocalAccountHost>(
             let groups =
                 parse_group(std::str::from_utf8(&raw_gr).map_err(|_| Error::from(Errno::EINVAL))?)?;
             if !force {
-                store.authenticate(&snap, &username, &password)?;
+                store.authenticate_at(&snap, &username, &password, now)?;
             }
             let target_rec = passwd
                 .iter()
@@ -4308,6 +4314,178 @@ mod tests {
                 .unwrap();
             assert_eq!(switched.user, "alice");
             assert_eq!(kernel.state.borrow().account.user, "alice");
+        });
+    }
+
+    #[test]
+    fn shadow_expiry_enforced_across_login_unlock_and_sudo() {
+        block_on(async {
+            let (_fs, vfs) = seeded_faulty_vfs().await;
+            let kernel = TestAccountHost::new("shadow-expiry-test");
+            let root_pid = spawn_proc(&kernel, Identity::root(), 1);
+            let user_pid = spawn_proc(
+                &kernel,
+                Identity {
+                    id: 1000,
+                    group: 1000,
+                    groups: BTreeSet::from([1000, 10]),
+                },
+                1,
+            );
+
+            // Set a real password for `user` and require password for `sudo` via `/etc/sudoers`.
+            kernel
+                .eval_local_account_call(
+                    &vfs,
+                    root_pid,
+                    None,
+                    false,
+                    Call::Passwd {
+                        username: Some("user".into()),
+                        current_password: None,
+                        password: "valid-expiry-secret-123".into(),
+                        force: false,
+                    },
+                )
+                .await
+                .unwrap();
+            write_vfs_file_as_root(
+                &vfs,
+                SUDOERS_PATH,
+                b"root ALL=(ALL:ALL) ALL\n%wheel ALL=(ALL:ALL) ALL\n",
+                0o440,
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+
+            // Sanity: active account authenticates across unlock, login, and sudo.
+            local_unlock_verify_vfs(&vfs, 1000, "user", "valid-expiry-secret-123")
+                .await
+                .unwrap();
+            kernel
+                .eval_local_account_call(
+                    &vfs,
+                    SCOPED_PAGE_PID_BASE + 1,
+                    Some("page-1"),
+                    false,
+                    Call::Login {
+                        username: "user".into(),
+                        password: "valid-expiry-secret-123".into(),
+                        force: false,
+                    },
+                )
+                .await
+                .unwrap();
+
+            // Read generated PBKDF2 hash for `user` and rewrite `/etc/shadow` with expired `sp_expire=1`.
+            let snap = VfsSnapshotAccountFs::load(&vfs, &[]).await.unwrap();
+            let raw_shadow = snap.read_file(SHADOW_PATH).unwrap();
+            let rows = parse_shadow(std::str::from_utf8(&raw_shadow).unwrap()).unwrap();
+            let user_hash = rows
+                .iter()
+                .find(|r| r.name == "user")
+                .unwrap()
+                .password_hash
+                .clone();
+
+            let expired_account = format!("root:!:0:0:99999:7:::\nuser:{user_hash}:1:0:99999:7::1:\n");
+            write_vfs_file_as_root(&vfs, SHADOW_PATH, expired_account.as_bytes(), 0o600, 0, 0)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                local_unlock_verify_vfs(&vfs, 1000, "user", "valid-expiry-secret-123").await,
+                Err(Errno::EACCES)
+            );
+            assert_eq!(
+                local_switch_desktop_user_on(&kernel, &vfs, "user", "valid-expiry-secret-123")
+                    .await
+                    .unwrap_err()
+                    .errno,
+                Errno::EACCES
+            );
+            assert_eq!(
+                kernel
+                    .eval_local_account_call(
+                        &vfs,
+                        SCOPED_PAGE_PID_BASE + 1,
+                        Some("page-1"),
+                        false,
+                        Call::Login {
+                            username: "user".into(),
+                            password: "valid-expiry-secret-123".into(),
+                            force: false,
+                        },
+                    )
+                    .await
+                    .unwrap_err()
+                    .errno,
+                Errno::EACCES
+            );
+            assert_eq!(
+                kernel
+                    .eval_local_account_call(
+                        &vfs,
+                        user_pid,
+                        None,
+                        false,
+                        Call::Sudo {
+                            password: "valid-expiry-secret-123".into(),
+                            revoke: false,
+                        },
+                    )
+                    .await
+                    .unwrap_err()
+                    .errno,
+                Errno::EACCES
+            );
+
+            // Password max-age expiry (`sp_lstchg=1, sp_max=10`) must also fail across all three paths.
+            let expired_pw = format!("root:!:0:0:99999:7:::\nuser:{user_hash}:1:0:10:7:::\n");
+            write_vfs_file_as_root(&vfs, SHADOW_PATH, expired_pw.as_bytes(), 0o600, 0, 0)
+                .await
+                .unwrap();
+            assert_eq!(
+                local_unlock_verify_vfs(&vfs, 1000, "user", "valid-expiry-secret-123").await,
+                Err(Errno::EACCES)
+            );
+            assert_eq!(
+                kernel
+                    .eval_local_account_call(
+                        &vfs,
+                        SCOPED_PAGE_PID_BASE + 1,
+                        Some("page-1"),
+                        false,
+                        Call::Login {
+                            username: "user".into(),
+                            password: "valid-expiry-secret-123".into(),
+                            force: false,
+                        },
+                    )
+                    .await
+                    .unwrap_err()
+                    .errno,
+                Errno::EACCES
+            );
+            assert_eq!(
+                kernel
+                    .eval_local_account_call(
+                        &vfs,
+                        user_pid,
+                        None,
+                        false,
+                        Call::Sudo {
+                            password: "valid-expiry-secret-123".into(),
+                            revoke: false,
+                        },
+                    )
+                    .await
+                    .unwrap_err()
+                    .errno,
+                Errno::EACCES
+            );
         });
     }
 }

@@ -33,6 +33,8 @@ pub const CRYPTTAB_PATH: &str = "/etc/crypttab";
 pub const CRYPT_KEYS_DIR: &str = "/etc/cryptsetup-keys.d";
 pub const DEV_MAPPER_DIR: &str = "/dev/mapper";
 pub const DEV_MAPPER_CONTROL: &str = "/dev/mapper/control";
+/// Shared upper bound on LUKS2 keyfile size across `cryptsetup` and Stage 1 `/etc/crypttab` (`USER3-P2-04`).
+pub const LUKS2_MAX_KEYFILE_BYTES: usize = 8 * 1024 * 1024;
 
 pub const ACTIVE_BOOT_ENTRY_PATH: &str = "/run/os/boot-entry.json";
 pub const CRYPTTAB_STATUS_PATH: &str = "/run/crypttab/status.json";
