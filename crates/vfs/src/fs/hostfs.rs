@@ -368,16 +368,7 @@ impl<T: HostTree, M: MetaStore, L: ProfileLocks> HostFs<T, M, L> {
                         return Err(Errno::EPROTONOSUPPORT);
                     }
                     if meta.get_inode(ROOT_INO).await?.is_none() {
-                        let now = clock();
-                        let root = Self::default_root(&grant, now);
-                        meta.commit(
-                            MetaBatch {
-                                put_inodes: vec![root],
-                                ..MetaBatch::default()
-                            },
-                            true,
-                        )
-                        .await?;
+                        return Err(Errno::EIO);
                     }
                     header.uuid
                 }

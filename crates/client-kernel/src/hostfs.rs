@@ -752,11 +752,7 @@ impl MetaStore for JsMetaStore {
                 .call_async("getInode", &[JsValue::from_f64(ino as f64)])
                 .await?;
             if val.is_null() || val.is_undefined() {
-                return if ino == vfs::hostfs::ROOT_INO {
-                    Err(Errno::EIO)
-                } else {
-                    Ok(None)
-                };
+                return Ok(None);
             }
             let text = val.as_string().ok_or(Errno::EIO)?;
             let rec: InodeRecord = serde_json::from_str(&text).map_err(|_| Errno::EIO)?;
