@@ -14,9 +14,11 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-#[derive(Default)]
+#[derive(Default, Clone, Debug)]
 pub struct BrowserConfig {
     pub headless_shell: bool,
+    pub extra_args: Vec<String>,
+    pub user_data_dir: Option<PathBuf>,
 }
 
 fn executable(path: &Path) -> bool {
@@ -217,7 +219,7 @@ fn wire_pipe(command: &mut Command, child_read: RawFd, child_write: RawFd) {
 pub struct Browser {
     pub(super) transport: Arc<Transport>,
     child: Child,
-    _profile: TempDir,
+    _profile: Option<TempDir>,
 }
 
 impl Browser {
@@ -230,8 +232,18 @@ impl Browser {
             std::env::var_os("PATH").as_deref(),
             config.headless_shell,
         )?;
-        let profile = TempDir::new("os-cdp-chromium")?;
-        write_directory_permissions_prefs(profile.path())?;
+        let (profile_path, owned_profile) = if let Some(dir) = config.user_data_dir {
+            fs::create_dir_all(&dir)?;
+            if !dir.join("Default/Preferences").exists() {
+                write_directory_permissions_prefs(&dir)?;
+            }
+            (dir, None)
+        } else {
+            let temp = TempDir::new("os-cdp-chromium")?;
+            write_directory_permissions_prefs(temp.path())?;
+            let path = temp.path().to_owned();
+            (path, Some(temp))
+        };
         let mut command = Command::new(std::path::absolute(&bin)?);
         let resolved = bin.canonicalize().unwrap_or_else(|_| bin.clone());
         if ![&bin, &resolved]
@@ -241,7 +253,7 @@ impl Browser {
             command.arg("--headless=new");
         }
         let mut profile_arg = std::ffi::OsString::from("--user-data-dir=");
-        profile_arg.push(profile.path());
+        profile_arg.push(&profile_path);
         command
             .args([
                 "--ozone-platform=headless",
@@ -258,6 +270,7 @@ impl Browser {
                 "--mute-audio",
                 "--remote-debugging-pipe",
             ])
+            .args(&config.extra_args)
             .arg(profile_arg)
             .env_remove("DISPLAY")
             .stdin(Stdio::null())
@@ -279,12 +292,18 @@ impl Browser {
         let browser = Self {
             transport,
             child,
-            _profile: profile,
+            _profile: owned_profile,
         };
         browser
             .transport
             .send(None, "Browser.getVersion", json!({}), COMMAND_TIMEOUT)
             .map_err(|e| CdpError::Message(format!("starting {}: {e}", bin.display())))?;
+        let _ = browser.transport.send(
+            None,
+            "Target.setDiscoverTargets",
+            json!({"discover": true}),
+            COMMAND_TIMEOUT,
+        );
         Ok(browser)
     }
 }
@@ -390,7 +409,7 @@ mod tests {
         let browser = Browser {
             child,
             transport: Arc::new(transport),
-            _profile: TempDir::new("os-group").unwrap(),
+            _profile: Some(TempDir::new("os-group").unwrap()),
         };
         let mut ready = [0; 6];
         output.read_exact(&mut ready).unwrap();

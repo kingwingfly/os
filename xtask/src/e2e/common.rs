@@ -1,0 +1,753 @@
+//! Shared E2E suite context, browser UI helpers, Cloud API helpers,
+//! and in-process Release v2 fixture builders.
+#![allow(dead_code)]
+
+use crate::cdp::{
+    Browser, BrowserContext, CdpError, HttpClient, HttpResponse, OpaqueFrame, Page, Result,
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use ed25519_dalek::{Signer, SigningKey};
+use os_image::{
+    Detached, Image, Release, SIGNING_DOMAIN_IMAGE_V2, SIGNING_DOMAIN_RELEASE_V2, Trust, digest,
+    hex, signing_message,
+};
+use serde_json::{Value, json};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub const READY: Duration = Duration::from_secs(60);
+pub const POLL: Duration = Duration::from_millis(100);
+
+pub const TERMINAL_IFRAME: &str = r#".surface[data-app-id="terminal"] iframe"#;
+pub const FILES_IFRAME: &str = r#".surface[data-app-id="files"] iframe"#;
+pub const SETTINGS_IFRAME: &str = r#".surface[data-app-id="settings"] iframe"#;
+pub const EDITOR_IFRAME: &str = r#".surface[data-app-id="editor"] iframe"#;
+pub const PREVIEW_IFRAME: &str = r#".surface[data-app-id="preview"] iframe"#;
+pub const MOUNTS_IFRAME: &str = r#".surface[data-app-id="mounts"] iframe"#;
+pub const PRESENT_IFRAME: &str = r#".surface[data-app-id="present"] iframe"#;
+pub const TERMINAL_IDLE: &str = "document.querySelector('#viewport')?.dataset.state === 'idle'";
+
+pub struct SuiteContext<'a> {
+    pub browser: &'a Browser,
+    pub context: &'a BrowserContext<'a>,
+    pub page: &'a Page<'a>,
+    pub base_url: &'a str,
+    pub dist_dir: &'a Path,
+    pub repo_root: &'a Path,
+    pub is_wrangler: bool,
+}
+
+impl SuiteContext<'_> {
+    pub fn http_client(&self) -> Result<HttpClient> {
+        let client = HttpClient::new(self.base_url)?
+            .with_default_header("Origin", self.base_url)
+            .with_default_header("CF-Connecting-IP", format!("e2e-{}", unique_suffix()));
+        Ok(client)
+    }
+
+    pub fn root_password(&self) -> Result<String> {
+        root_password(self.repo_root)
+    }
+}
+
+pub fn wait_visible(page: &Page<'_>, selector: &str) -> Result<()> {
+    let predicate = format!(
+        r#"(() => {{
+        const e = document.querySelector({});
+        if (!e?.checkVisibility({{checkVisibilityCSS:true, checkOpacity:true}})) return false;
+        const r = e.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+    }})()"#,
+        json!(selector)
+    );
+    page.wait_for(READY, POLL, &predicate)
+}
+
+pub fn no_exceptions(page: &Page<'_>) -> Result<()> {
+    let setup_errors = page.setup_errors();
+    if !setup_errors.is_empty() {
+        return Err(CdpError::Message(format!(
+            "CDP target setup errors: {setup_errors:?}"
+        )));
+    }
+    let exceptions = page.exceptions();
+    if !exceptions.is_empty() {
+        return Err(CdpError::Message(format!(
+            "uncaught page exceptions: {exceptions:?}"
+        )));
+    }
+    Ok(())
+}
+
+pub fn terminal_frame<'p>(page: &'p Page<'_>) -> Result<OpaqueFrame<'p>> {
+    let frame = page.opaque_frame(TERMINAL_IFRAME, READY)?;
+    frame.wait_for(READY, POLL, TERMINAL_IDLE)?;
+    Ok(frame)
+}
+
+pub fn files_frame<'p>(page: &'p Page<'_>) -> Result<OpaqueFrame<'p>> {
+    let frame = page.opaque_frame(FILES_IFRAME, READY)?;
+    frame.wait_for(
+        READY,
+        POLL,
+        "document.querySelector('input.location')?.value.startsWith('/') === true",
+    )?;
+    Ok(frame)
+}
+
+pub fn settings_frame<'p>(page: &'p Page<'_>) -> Result<OpaqueFrame<'p>> {
+    wait_visible(page, r#".surface[data-app-id="settings"]"#)?;
+    let frame = page.opaque_frame(SETTINGS_IFRAME, READY)?;
+    frame.wait_for(
+        READY,
+        POLL,
+        r#"Boolean(document.querySelector('#settings-app')) && /Local:|Cloud:/.test(document.querySelector('[data-sidebar-status]')?.textContent || '')"#,
+    )?;
+    Ok(frame)
+}
+
+pub fn editor_frame<'p>(page: &'p Page<'_>) -> Result<OpaqueFrame<'p>> {
+    wait_visible(page, r#".surface[data-app-id="editor"]"#)?;
+    page.opaque_frame(EDITOR_IFRAME, READY)
+}
+
+pub fn preview_frame<'p>(page: &'p Page<'_>) -> Result<OpaqueFrame<'p>> {
+    wait_visible(page, r#".surface[data-app-id="preview"]"#)?;
+    page.opaque_frame(PREVIEW_IFRAME, READY)
+}
+
+pub fn mounts_frame<'p>(page: &'p Page<'_>) -> Result<OpaqueFrame<'p>> {
+    wait_visible(page, r#".surface[data-app-id="mounts"]"#)?;
+    let frame = page.opaque_frame(MOUNTS_IFRAME, READY)?;
+    frame.wait_for(
+        READY,
+        POLL,
+        "Boolean(document.querySelector('#mount-manager')) && document.querySelector('[data-connect]')?.disabled === false",
+    )?;
+    Ok(frame)
+}
+
+pub fn present_frame<'p>(page: &'p Page<'_>) -> Result<OpaqueFrame<'p>> {
+    wait_visible(page, r#".surface[data-app-id="present"]"#)?;
+    page.opaque_frame(PRESENT_IFRAME, READY)
+}
+
+/// Wait for the Desktop GUI shell to finish booting (Terminal ready, plus Files ready on >650px viewports).
+pub fn wait_for_desktop_ready(page: &Page<'_>) -> Result<()> {
+    terminal_frame(page)?;
+    let width = page
+        .evaluate("window.innerWidth")?
+        .as_f64()
+        .unwrap_or(1280.0);
+    if width > 650.0 {
+        files_frame(page)?;
+    }
+    Ok(())
+}
+
+/// Type and execute a command in the Terminal GUI app.
+pub fn run_terminal(page: &Page<'_>, command: &str, wait: bool) -> Result<()> {
+    let terminal = terminal_frame(page)?;
+    let before = terminal
+        .evaluate("Number(document.querySelector('#viewport')?.dataset.promptSeq || '0')")?
+        .as_u64()
+        .unwrap_or(0);
+    terminal.fill_input("#term-input", command)?;
+    terminal.press_key("Enter", "Enter", 13)?;
+    if wait {
+        terminal.wait_for(
+            READY,
+            POLL,
+            &format!(
+                "{TERMINAL_IDLE} && Number(document.querySelector('#viewport')?.dataset.promptSeq || '0') > {before}"
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+/// Open a desktop application by `app_id` (e.g. `"terminal"`, `"files"`, `"settings"`, `"mounts"`, `"present"`).
+pub fn open_app(page: &Page<'_>, app_id: &str) -> Result<()> {
+    let surface_sel = format!(r#".surface[data-app-id="{app_id}"]"#);
+    let already_visible = page
+        .evaluate(&format!(
+            r#"Boolean(document.querySelector({})?.checkVisibility({{checkVisibilityCSS:true, checkOpacity:true}}))"#,
+            json!(surface_sel)
+        ))?
+        .as_bool()
+        .unwrap_or(false);
+    if already_visible {
+        return Ok(());
+    }
+    let label = match app_id {
+        "terminal" => "Terminal",
+        "files" => "Files",
+        "mounts" => "Mounts",
+        "settings" => "Settings",
+        "present" => "Present",
+        "preview" => "Preview",
+        "editor" => "Editor",
+        "manual" => "Manual",
+        other => other,
+    };
+    let dock_sel = format!(r#"nav.dock button.dock-item[aria-label="{label}"]"#);
+    let in_dock = page
+        .evaluate(&format!(
+            r#"Boolean(document.querySelector({}))"#,
+            json!(dock_sel)
+        ))?
+        .as_bool()
+        .unwrap_or(false);
+    if in_dock {
+        page.click_selector(&dock_sel)?;
+    } else {
+        page.click_selector(r#"button.dock-launcher[aria-label="Applications"]"#)?;
+        wait_visible(page, r#"[role="menu"][aria-label="Applications"]"#)?;
+        let item_sel = format!(
+            r#"[role="menu"][aria-label="Applications"] [role="menuitem"][aria-label="{label}"]"#
+        );
+        wait_visible(page, &item_sel)?;
+        page.click_selector(&item_sel)?;
+    }
+    wait_visible(page, &surface_sel)
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct ExecOpts<'a> {
+    pub cwd: Option<&'a str>,
+    pub env: Option<&'a [(&'a str, &'a str)]>,
+    pub sudo: bool,
+    pub stdin: &'a str,
+    pub tty: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExecResult {
+    pub status: i64,
+    pub stdout: String,
+    pub stderr: String,
+    pub raw: Value,
+}
+
+pub fn exec_cmd(page: &Page<'_>, argv: &[&str], opts: ExecOpts<'_>) -> Result<ExecResult> {
+    let env_json: Value = match opts.env {
+        Some(pairs) => {
+            let mut map = serde_json::Map::new();
+            for (k, v) in pairs {
+                map.insert((*k).to_owned(), json!(v));
+            }
+            Value::Object(map)
+        }
+        None => Value::Null,
+    };
+    let val = page.evaluate_async(&format!(
+        r#"(async () => {{
+            let out = '', stderr = '';
+            const opts = {{
+                stdin: {stdin},
+                sudo: {sudo},
+                onOutput(fd, text) {{
+                    if (fd === 2) stderr += text;
+                    else if (fd === 1) out += text;
+                }},
+            }};
+            const cwd = {cwd};
+            if (cwd !== null) opts.cwd = cwd;
+            const env = {env};
+            if (env !== null) opts.environment = env;
+            if ({tty}) opts.tty = true;
+            const result = await window.os.exec([{argv}], opts);
+            return {{ ...result, stdout: result.stdout || out, stderr }};
+        }})()"#,
+        argv = json!(argv),
+        stdin = json!(opts.stdin),
+        sudo = opts.sudo,
+        cwd = json!(opts.cwd),
+        env = env_json,
+        tty = opts.tty,
+    ))?;
+    let status = val["status"].as_i64().unwrap_or(-1);
+    let stdout = val["stdout"].as_str().unwrap_or_default().to_owned();
+    let stderr = val["stderr"].as_str().unwrap_or_default().to_owned();
+    Ok(ExecResult {
+        status,
+        stdout,
+        stderr,
+        raw: val,
+    })
+}
+
+pub fn exec_cmd_ok(page: &Page<'_>, argv: &[&str], opts: ExecOpts<'_>) -> Result<ExecResult> {
+    let res = exec_cmd(page, argv, opts)?;
+    if res.status != 0 {
+        return Err(CdpError::Message(format!(
+            "{argv:?} exited {}: stdout={:?} stderr={:?}",
+            res.status, res.stdout, res.stderr
+        )));
+    }
+    Ok(res)
+}
+
+pub fn exec_sh(page: &Page<'_>, script: &str, opts: ExecOpts<'_>) -> Result<ExecResult> {
+    exec_cmd(page, &["/bin/sh", "-c", script], opts)
+}
+
+pub fn page_sys(page: &Page<'_>, calls: Value, sudo: bool) -> Result<Vec<Value>> {
+    let body = json!({ "calls": calls, "sudo": sudo }).to_string();
+    let results = page.evaluate_async(&format!(
+        r#"(async () => {{
+            const res = await fetch('/api/sys', {{
+                method: 'POST',
+                headers: {{ 'Content-Type': 'application/json' }},
+                body: {body},
+            }});
+            if (!res.ok) throw new Error('/api/sys: ' + res.status + ' ' + await res.text());
+            return (await res.json()).results;
+        }})()"#,
+        body = json!(body)
+    ))?;
+    results
+        .as_array()
+        .cloned()
+        .ok_or_else(|| CdpError::Message(format!("unexpected /api/sys response: {results}")))
+}
+
+pub fn page_call(page: &Page<'_>, call: Value, sudo: bool) -> Result<Value> {
+    let results = page_sys(page, json!([call]), sudo)?;
+    let first = results
+        .into_iter()
+        .next()
+        .ok_or_else(|| CdpError::Message("empty /api/sys batch result".into()))?;
+    if let Some(ok) = first.get("ok") {
+        return Ok(ok.clone());
+    }
+    Err(CdpError::Message(format!("page_call failed: {first}")))
+}
+
+pub fn page_errno(page: &Page<'_>, call: Value, sudo: bool) -> Result<Option<String>> {
+    let results = page_sys(page, json!([call]), sudo)?;
+    let first = results
+        .into_iter()
+        .next()
+        .ok_or_else(|| CdpError::Message("empty /api/sys batch result".into()))?;
+    Ok(first
+        .get("err")
+        .and_then(|e| e["errno"].as_str())
+        .map(str::to_owned))
+}
+
+pub fn page_put(
+    page: &Page<'_>,
+    path: &str,
+    data: &[u8],
+    mode: u32,
+    overwrite: bool,
+    sudo: bool,
+) -> Result<Value> {
+    let b64 = STANDARD.encode(data);
+    let res = page.evaluate_async(&format!(
+        r#"(async () => {{
+            const bin = atob({b64});
+            const bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+            const flags = 0o1 | 0o100 | ({overwrite} ? 0o1000 : 0o200);
+            const openRes = await fetch('/api/sys', {{
+                method: 'POST',
+                headers: {{ 'Content-Type': 'application/json' }},
+                body: JSON.stringify({{ calls: [{{ open: {{ path: {path}, flags, mode: {mode}, size: bytes.length }} }}], sudo: {sudo} }}),
+            }});
+            const [opened] = (await openRes.json()).results;
+            if (opened.err) return {{ ok: false, errno: opened.err.errno, detail: opened.err.detail }};
+            const {{ fd, chunk_size: chunk = 8 * 1024 * 1024 }} = opened.ok;
+            for (let idx = 0; idx * chunk < bytes.length; idx++) {{
+                const slice = bytes.subarray(idx * chunk, (idx + 1) * chunk);
+                const pw = await fetch(`/api/pwrite?fd=${{fd}}&index=${{idx}}`, {{
+                    method: 'PUT',
+                    headers: {{ 'Content-Type': 'application/octet-stream' }},
+                    body: slice,
+                }});
+                if (!pw.ok) {{
+                    await fetch('/api/sys', {{
+                        method: 'POST',
+                        headers: {{ 'Content-Type': 'application/json' }},
+                        body: JSON.stringify({{ calls: [{{ close: {{ fd }} }}], sudo: {sudo} }}),
+                    }});
+                    return {{ ok: false, status: pw.status, detail: await pw.text() }};
+                }}
+            }}
+            const closeRes = await fetch('/api/sys', {{
+                method: 'POST',
+                headers: {{ 'Content-Type': 'application/json' }},
+                body: JSON.stringify({{ calls: [{{ close: {{ fd }} }}], sudo: {sudo} }}),
+            }});
+            const [closed] = (await closeRes.json()).results;
+            if (closed.err) return {{ ok: false, errno: closed.err.errno, detail: closed.err.detail }};
+            return {{ ok: true, result: closed.ok }};
+        }})()"#,
+        b64 = json!(b64),
+        path = json!(path),
+        mode = mode,
+        overwrite = overwrite,
+        sudo = sudo,
+    ))?;
+    if res["ok"] == true {
+        Ok(res["result"].clone())
+    } else {
+        Err(CdpError::Message(format!("page_put({path}) failed: {res}")))
+    }
+}
+
+pub fn page_get_text(page: &Page<'_>, path: &str) -> Result<Option<String>> {
+    let res = page.evaluate_async(&format!(
+        r#"(async () => {{
+            const r = await fetch('/api/file?path=' + encodeURIComponent({path}));
+            if (!r.ok) return null;
+            return await r.text();
+        }})()"#,
+        path = json!(path)
+    ))?;
+    Ok(res.as_str().map(str::to_owned))
+}
+
+pub fn page_rmrf(page: &Page<'_>, path: &str, sudo: bool) -> Result<Option<String>> {
+    let found = page_sys(page, json!([{"lstat": {"path": path}}]), sudo)?;
+    let Some(first) = found.first() else {
+        return Ok(None);
+    };
+    if let Some(err) = first.get("err") {
+        let errno = err["errno"].as_str().unwrap_or_default();
+        return Ok((errno != "ENOENT").then(|| errno.to_owned()));
+    }
+    let mode = first["ok"]["mode"].as_u64().unwrap_or(0);
+    if (mode & 0o170000) != 0o040000 {
+        return page_errno(page, json!({"unlink": {"path": path}}), sudo);
+    }
+    let listed = page_sys(page, json!([{"getdents": {"path": path}}]), sudo)?;
+    if let Some(err) = listed.first().and_then(|v| v.get("err")) {
+        return Ok(err["errno"].as_str().map(str::to_owned));
+    }
+    let mut failure = None;
+    let base = path.trim_end_matches('/');
+    if let Some(entries) = listed
+        .first()
+        .and_then(|v| v["ok"].as_array())
+    {
+        for entry in entries {
+            if let Some(name) = entry["name"].as_str() {
+                let child = format!("{base}/{name}");
+                if failure.is_none() {
+                    failure = page_rmrf(page, &child, sudo)?;
+                }
+            }
+        }
+    }
+    if failure.is_some() {
+        Ok(failure)
+    } else {
+        page_errno(page, json!({"rmdir": {"path": path}}), sudo)
+    }
+}
+
+pub fn default_cloud_scope() -> Value {
+    json!({
+        "cloud_fs": true,
+        "devices": ["archive", "media", "snd"],
+        "containers": true,
+        "relay": false,
+        "volumes": false,
+        "volume_ids": [],
+        "volumes_ro": false,
+    })
+}
+
+pub fn cloud_sign_in(
+    page: &Page<'_>,
+    username: &str,
+    password: &str,
+    scope: Option<Value>,
+) -> Result<Value> {
+    let scope = scope.unwrap_or_else(default_cloud_scope);
+    page.evaluate_async(&format!(
+        "window.os.cloudSignIn({}, {}, {})",
+        json!(username),
+        json!(password),
+        scope
+    ))
+}
+
+pub fn cloud_sign_out(page: &Page<'_>) -> Result<Value> {
+    page.evaluate_async("window.os.cloudSignOut()")
+}
+
+pub fn cloud_status(page: &Page<'_>) -> Result<Value> {
+    page.evaluate_async("window.os.cloudStatus()")
+}
+
+pub fn api_register_user(
+    client: &mut HttpClient,
+    username: &str,
+    password: &str,
+    create_home: bool,
+) -> Result<HttpResponse> {
+    let origin = client.origin();
+    client.post_json(
+        "/api/cloud-auth/register",
+        &[("Origin", &origin)],
+        &json!({
+            "username": username,
+            "password": password,
+            "create_home": create_home,
+        }),
+    )
+}
+
+pub fn api_login(
+    client: &mut HttpClient,
+    username: &str,
+    password: &str,
+) -> Result<HttpResponse> {
+    let origin = client.origin();
+    client.post_json(
+        "/api/cloud-auth/login",
+        &[("Origin", &origin)],
+        &json!({
+            "username": username,
+            "password": password,
+        }),
+    )
+}
+
+pub fn api_login_root(client: &mut HttpClient, password: &str) -> Result<HttpResponse> {
+    api_login(client, "root", password)
+}
+
+pub fn unique_suffix() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    let pid = std::process::id();
+    format!("{:04x}{:02x}{:02x}", nanos & 0xFFFF, pid & 0xFF, seq & 0xFF)
+}
+
+pub fn root_password(repo_root: &Path) -> Result<String> {
+    for key in ["OS_TEST_ADMIN_PASSWORD", "OS_PASSWORD"] {
+        if let Ok(val) = std::env::var(key)
+            && !val.trim().is_empty()
+        {
+            return Ok(val.trim().to_owned());
+        }
+    }
+    let dev_vars = repo_root.join(".dev.vars");
+    if let Ok(text) = fs::read_to_string(&dev_vars) {
+        for line in text.lines() {
+            if let Some(val) = line.strip_prefix("ADMIN_PASSWORD=") {
+                let val = val.trim();
+                if !val.is_empty() {
+                    return Ok(val.to_owned());
+                }
+            }
+        }
+    }
+    let local_pw = repo_root.join(".local-password");
+    if let Ok(text) = fs::read_to_string(&local_pw) {
+        let val = text.trim();
+        if !val.is_empty() {
+            return Ok(val.to_owned());
+        }
+    }
+    Err(CdpError::Message(
+        "could not determine root admin password from OS_TEST_ADMIN_PASSWORD, OS_PASSWORD, .dev.vars, or .local-password".into(),
+    ))
+}
+
+#[derive(Clone, Debug)]
+pub struct SignedReleaseV2 {
+    pub release_id: String,
+    pub key_id: String,
+    pub trust_json: Value,
+}
+
+/// Build and sign a complete Release v2 bundle directly in-process using `crate::package`
+/// and `ed25519-dalek` (zero subprocess invocations).
+pub fn build_signed_release_v2(
+    dist_dir: &Path,
+    out_dir: &Path,
+    name: &str,
+    release_seq: Option<u64>,
+) -> Result<SignedReleaseV2> {
+    build_signed_release_v2_with_options(dist_dir, out_dir, name, release_seq, &[], &[], [71u8; 32])
+}
+
+pub fn build_signed_release_v2_with_options(
+    dist_dir: &Path,
+    out_dir: &Path,
+    name: &str,
+    release_seq: Option<u64>,
+    sysext: &[PathBuf],
+    confext: &[PathBuf],
+    key_seed: [u8; 32],
+) -> Result<SignedReleaseV2> {
+    let release_id =
+        crate::package::boot(dist_dir, out_dir, name, sysext, confext, release_seq)
+            .map_err(|e| CdpError::Message(format!("package::boot failed: {e}")))?;
+    sign_release_v2_bundle(out_dir, &release_id, key_seed)
+}
+
+/// Sign an already-packaged Release v2 bundle directory in-process and verify its signatures.
+pub fn sign_release_v2_bundle(
+    bundle_dir: &Path,
+    release_id: &str,
+    key_seed: [u8; 32],
+) -> Result<SignedReleaseV2> {
+    let key = SigningKey::from_bytes(&key_seed);
+    let pub_bytes = key.verifying_key().to_bytes();
+    let key_id = digest(&pub_bytes);
+
+    let release_path = bundle_dir.join(format!("releases/{release_id}/manifest.json"));
+    let release_bytes = fs::read(&release_path)?;
+    let release = Release::parse(&release_bytes)
+        .map_err(|e| CdpError::Message(format!("parse release manifest: {e}")))?;
+
+    let make_sig = |domain: &str, data: &[u8]| -> Result<Vec<u8>> {
+        let msg = signing_message(domain, data)
+            .map_err(|e| CdpError::Message(format!("signing_message: {e}")))?;
+        let det = Detached {
+            format: "os.signature".into(),
+            version: 1,
+            key: key_id.clone(),
+            signature: hex(&key.sign(&msg).to_bytes()),
+        };
+        serde_json::to_vec(&det).map_err(|e| CdpError::Message(format!("serialize sig: {e}")))
+    };
+
+    for image in release.images() {
+        let img_bytes = fs::read(bundle_dir.join(format!("images/{image}.json")))?;
+        Image::parse(&img_bytes)
+            .map_err(|e| CdpError::Message(format!("parse image {image}: {e}")))?;
+        crate::package::replace(
+            &bundle_dir.join(format!("images/{image}.sig")),
+            &make_sig(SIGNING_DOMAIN_IMAGE_V2, &img_bytes)?,
+        )
+        .map_err(|e| CdpError::Message(format!("write image sig: {e}")))?;
+    }
+    crate::package::replace(
+        &bundle_dir.join(format!("releases/{release_id}/signature.json")),
+        &make_sig(SIGNING_DOMAIN_RELEASE_V2, &release_bytes)?,
+    )
+    .map_err(|e| CdpError::Message(format!("write release sig: {e}")))?;
+
+    let mut trust = Trust::default();
+    trust.keys.insert(key_id.clone(), hex(&pub_bytes));
+    let publisher_bytes = serde_json::to_vec(&trust)
+        .map_err(|e| CdpError::Message(format!("serialize publisher trust: {e}")))?;
+    crate::package::replace(&bundle_dir.join("publisher.json"), &publisher_bytes)
+        .map_err(|e| CdpError::Message(format!("write publisher.json: {e}")))?;
+
+    // Also update bundle_dir/release.json to point at this release so package::verify checks it.
+    crate::package::replace(&bundle_dir.join("release.json"), &release_bytes)
+        .map_err(|e| CdpError::Message(format!("write release.json: {e}")))?;
+    crate::package::verify(bundle_dir, Some(&trust))
+        .map_err(|e| CdpError::Message(format!("verify signed bundle: {e}")))?;
+
+    let trust_json = json!({
+        "keys": trust.keys,
+        "revoked": [],
+    });
+    Ok(SignedReleaseV2 {
+        release_id: release_id.to_owned(),
+        key_id,
+        trust_json,
+    })
+}
+
+/// Build a minimal valid WASI preview1 `.wasm` module whose `_start` calls `proc_exit(1)`.
+/// Used by WEB-R3-P1-02 (failing Stage 1 `/init` -> `stage1_recovery`) and WASI runtime tests.
+pub fn build_valid_wasi_exit1_wasm() -> Vec<u8> {
+    fn section(id: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(2 + body.len());
+        out.push(id);
+        out.push(body.len() as u8);
+        out.extend_from_slice(body);
+        out
+    }
+
+    let mut bytes = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    // Type section: type 0 = (i32) -> (), type 1 = () -> ()
+    bytes.extend_from_slice(&section(1, &[2, 0x60, 1, 0x7f, 0, 0x60, 0, 0]));
+    // Import section: wasi_snapshot_preview1.proc_exit : func type 0
+    let mut import_sec = vec![1, 22];
+    import_sec.extend_from_slice(b"wasi_snapshot_preview1");
+    import_sec.push(9);
+    import_sec.extend_from_slice(b"proc_exit");
+    import_sec.extend_from_slice(&[0x00, 0]);
+    bytes.extend_from_slice(&section(2, &import_sec));
+    // Function section: 1 function of type 1
+    bytes.extend_from_slice(&section(3, &[1, 1]));
+    // Memory section: 1 memory, min 1 page
+    bytes.extend_from_slice(&section(5, &[1, 0x00, 1]));
+    // Export section: memory (mem 0), _start (func 1)
+    let mut export_sec = vec![2, 6];
+    export_sec.extend_from_slice(b"memory");
+    export_sec.extend_from_slice(&[0x02, 0, 6]);
+    export_sec.extend_from_slice(b"_start");
+    export_sec.extend_from_slice(&[0x00, 1]);
+    bytes.extend_from_slice(&section(7, &export_sec));
+    // Code section: body = 0 locals, i32.const 1, call 0, end
+    bytes.extend_from_slice(&section(10, &[1, 6, 0, 0x41, 1, 0x10, 0, 0x0b]));
+    bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unique_suffix_produces_distinct_short_hex_tokens() {
+        let a = unique_suffix();
+        let b = unique_suffix();
+        assert_ne!(a, b);
+        assert!(a.len() == 8 && a.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert!(b.len() == 8 && b.bytes().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn valid_wasi_exit1_wasm_has_expected_header_and_sections() {
+        let wasm = build_valid_wasi_exit1_wasm();
+        assert_eq!(&wasm[..8], b"\x00asm\x01\x00\x00\x00");
+        assert!(wasm.windows(b"wasi_snapshot_preview1".len()).any(|w| w == b"wasi_snapshot_preview1"));
+        assert!(wasm.windows(b"proc_exit".len()).any(|w| w == b"proc_exit"));
+        assert!(wasm.windows(b"_start".len()).any(|w| w == b"_start"));
+        // Ends with i32.const 1 (0x41 0x01), call 0 (0x10 0x00), end (0x0b).
+        assert_eq!(&wasm[wasm.len() - 5..], &[0x41, 0x01, 0x10, 0x00, 0x0b]);
+    }
+
+    #[test]
+    fn default_cloud_scope_matches_contract_fields() {
+        let scope = default_cloud_scope();
+        assert_eq!(scope["cloud_fs"], true);
+        assert_eq!(scope["devices"], json!(["archive", "media", "snd"]));
+        assert_eq!(scope["containers"], true);
+        assert_eq!(scope["relay"], false);
+    }
+
+    #[test]
+    fn root_password_reads_dev_vars_and_local_password() {
+        let tmp = std::env::temp_dir().join(format!("os-e2e-pw-{}", unique_suffix()));
+        fs::create_dir_all(&tmp).unwrap();
+        // Only exercise file fallback when env vars aren't overriding.
+        if std::env::var("OS_TEST_ADMIN_PASSWORD").is_err()
+            && std::env::var("OS_PASSWORD").is_err()
+        {
+            fs::write(tmp.join(".local-password"), "local-secret\n").unwrap();
+            assert_eq!(root_password(&tmp).unwrap(), "local-secret");
+            fs::write(tmp.join(".dev.vars"), "OTHER=1\nADMIN_PASSWORD=dev-secret\n").unwrap();
+            assert_eq!(root_password(&tmp).unwrap(), "dev-secret");
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

@@ -1,5 +1,5 @@
 //! Loopback HTTP fixtures with the isolation headers the browser OS requires.
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -13,14 +13,155 @@ use std::time::{Duration, SystemTime};
 
 type EtagCache = Mutex<HashMap<(PathBuf, u64, SystemTime), String>>;
 
+/// Embedded test-only offline Release v2 installer & Stage 1 diagnostic harness
+/// matching `tests/offline-boot-fixture.mjs` (WEB-R2-P1-05).
+pub const OFFLINE_BOOT_HTML: &str = r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>OS Offline Test Fixture (Release v2)</title><link rel="icon" href="data:,"></head>
+<body><pre id="status">Offline test fixture ready.</pre>
+<script src="/client_kernel.js"></script>
+<script type="module">
+import { createOfflineInstaller, registerOfflineServiceWorker } from '/offline-installer.js';
+import { createImagePager } from '/image-pager.js';
+const installer = createOfflineInstaller();
+const pager = createImagePager();
+globalThis.imageBlobRead = pager.imageBlobRead;
+
+function hexOf(buf) {
+  const bytes = new Uint8Array(buf);
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, '0');
+  return out;
+}
+
+// Inspects Stage 1 initramfs offline WITHOUT calling markBootHealthy():
+// production health acknowledgement belongs exclusively to PID 1 /run/os/boot-healthy.
+async function runStage1Check({ verifyAllBlobs = true, verifyCache = true } = {}) {
+  const statusEl = document.getElementById('status');
+  const state = await installer.getState();
+  if (!state.active) {
+    statusEl.textContent = 'No offline Release v2 installed.';
+    return { status: 'not-installed', state };
+  }
+  const boot = await installer.beginOfflineBoot({ verifyAllBlobs, verifyCache });
+  const wasmUrl = '/boot/releases/' + boot.releaseId + '/assets' + boot.release.loader.client_kernel_wasm;
+  const wasmRes = await fetch(wasmUrl, { cache: 'no-store' });
+  if (!wasmRes.ok) {
+    await installer.abortOfflineBoot(boot.releaseId).catch(() => {});
+    throw new Error('Failed to load client kernel Wasm (HTTP ' + wasmRes.status + ')');
+  }
+  const wasmBytes = new Uint8Array(await wasmRes.arrayBuffer());
+  const actualWasmSha = hexOf(await crypto.subtle.digest('SHA-256', wasmBytes));
+  if (actualWasmSha !== boot.release.loader.client_kernel_sha256) {
+    await installer.abortOfflineBoot(boot.releaseId).catch(() => {});
+    throw new Error('Client kernel Wasm SHA-256 mismatch before instantiation.');
+  }
+  await wasm_bindgen({ module_or_path: wasmBytes });
+  const bundleSummary = wasm_bindgen.verify_release_v2_bundle(
+    boot.manifestText,
+    boot.signatureText,
+    boot.trustText,
+    boot.imagesRaw,
+    boot.sigsRaw,
+  );
+  const stage1 = await wasm_bindgen.boot_stage1_initramfs(boot.imagesRaw[1]);
+  const liveState = await installer.getState();
+  statusEl.textContent = 'Stage 1 verified (awaiting PID 1 boot-healthy): ' + boot.releaseId;
+  return {
+    status: 'stage1-verified',
+    releaseId: boot.releaseId,
+    rolledBack: boot.rolledBack,
+    rolledBackFrom: boot.rolledBackFrom,
+    bundleSummary,
+    stage1,
+    pagerStats: pager.stats(),
+    state: liveState,
+  };
+}
+
+globalThis.osOffline = {
+  installer,
+  pager,
+  registerOfflineServiceWorker,
+  runStage1Check,
+};
+</script></body></html>
+"#;
+
+#[derive(Clone, Debug)]
+pub struct RouteOverride {
+    pub status: u16,
+    pub content_type: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl RouteOverride {
+    pub fn new(status: u16, content_type: impl Into<String>, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            content_type: content_type.into(),
+            headers: Vec::new(),
+            body,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ReleaseV2Config {
+    bundle_dir: PathBuf,
+    release_id: String,
+    trust_json: Value,
+}
+
+#[derive(Default)]
+struct ServerState {
+    boot_entries: Option<Vec<u8>>,
+    release_v2: Option<ReleaseV2Config>,
+    route_overrides: HashMap<String, RouteOverride>,
+    hits: Vec<String>,
+}
+
 pub struct StaticServer {
     address: SocketAddr,
     stopped: Arc<AtomicBool>,
+    state: Arc<Mutex<ServerState>>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl StaticServer {
     pub fn start(root: &Path, boot_entries: Option<Value>) -> io::Result<Self> {
+        let state = ServerState {
+            boot_entries: boot_entries.map(|v| v.to_string().into_bytes()),
+            ..ServerState::default()
+        };
+        Self::spawn(root, state)
+    }
+
+    pub fn start_release_v2(
+        dist_dir: &Path,
+        bundle_dir: &Path,
+        release_id: &str,
+        trust_json: Value,
+    ) -> io::Result<Self> {
+        let bundle_dir = bundle_dir.canonicalize()?;
+        if !bundle_dir.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                bundle_dir.display().to_string(),
+            ));
+        }
+        let state = ServerState {
+            release_v2: Some(ReleaseV2Config {
+                bundle_dir,
+                release_id: release_id.to_owned(),
+                trust_json,
+            }),
+            ..ServerState::default()
+        };
+        Self::spawn(dist_dir, state)
+    }
+
+    fn spawn(root: &Path, initial_state: ServerState) -> io::Result<Self> {
         let root = root.canonicalize()?;
         if !root.is_dir() {
             return Err(io::Error::new(
@@ -28,11 +169,12 @@ impl StaticServer {
                 root.display().to_string(),
             ));
         }
-        let boot_entries = boot_entries.map(|v| v.to_string().into_bytes());
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let address = listener.local_addr()?;
         let stopped = Arc::new(AtomicBool::new(false));
         let stopping = Arc::clone(&stopped);
+        let state = Arc::new(Mutex::new(initial_state));
+        let shared_state = Arc::clone(&state);
         let worker = thread::Builder::new()
             .name("cdp-http".into())
             .spawn(move || {
@@ -55,13 +197,7 @@ impl StaticServer {
                                         .set_write_timeout(Some(Duration::from_secs(15)))
                                         .is_ok()
                                 {
-                                    let _ = serve(
-                                        &root,
-                                        boot_entries.as_deref(),
-                                        &etags,
-                                        &stream,
-                                        &stream,
-                                    );
+                                    let _ = serve(&root, &shared_state, &etags, &stream, &stream);
                                 }
                             }
                         });
@@ -85,12 +221,63 @@ impl StaticServer {
         Ok(Self {
             address,
             stopped,
+            state,
             worker: Some(worker),
         })
     }
 
     pub fn url(&self) -> String {
         format!("http://{}", self.address)
+    }
+
+    pub fn set_active_release(&self, release_id: &str, trust_json: Value) {
+        let mut guard = self.state.lock().unwrap();
+        if let Some(cfg) = guard.release_v2.as_mut() {
+            cfg.release_id = release_id.to_owned();
+            cfg.trust_json = trust_json;
+        }
+    }
+
+    pub fn set_route_override(&self, path: &str, status: u16, content_type: &str, body: Vec<u8>) {
+        self.set_route_override_with_headers(path, RouteOverride::new(status, content_type, body));
+    }
+
+    pub fn set_route_override_with_headers(&self, path: &str, config: RouteOverride) {
+        let normalized = if path.starts_with('/') {
+            path.to_owned()
+        } else {
+            format!("/{path}")
+        };
+        self.state
+            .lock()
+            .unwrap()
+            .route_overrides
+            .insert(normalized, config);
+    }
+
+    pub fn clear_route_override(&self, path: &str) {
+        let normalized = if path.starts_with('/') {
+            path.to_owned()
+        } else {
+            format!("/{path}")
+        };
+        self.state
+            .lock()
+            .unwrap()
+            .route_overrides
+            .remove(&normalized);
+    }
+
+    pub fn clear_route_overrides(&self) {
+        self.state.lock().unwrap().route_overrides.clear();
+    }
+
+    pub fn hits(&self) -> Vec<String> {
+        self.state.lock().unwrap().hits.clone()
+    }
+
+    pub fn clear_hits(&self) {
+        self.state.lock().unwrap().hits.clear();
     }
 }
 
@@ -109,7 +296,7 @@ fn mime(path: &Path) -> &'static str {
         "html" | "htm" => "text/html; charset=utf-8",
         "js" | "mjs" => "text/javascript; charset=utf-8",
         "css" => "text/css; charset=utf-8",
-        "json" | "map" => "application/json",
+        "json" | "map" | "sig" => "application/json; charset=utf-8",
         "wasm" => "application/wasm",
         "webmanifest" => "application/manifest+json",
         "svg" => "image/svg+xml",
@@ -119,8 +306,32 @@ fn mime(path: &Path) -> &'static str {
         "ico" => "image/x-icon",
         "woff2" => "font/woff2",
         "mp4" => "video/mp4",
+        "weba" | "webm" => "audio/webm",
         "txt" | "conf" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
+    }
+}
+
+fn status_reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        206 => "Partial Content",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        412 => "Precondition Failed",
+        416 => "Range Not Satisfiable",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Status",
     }
 }
 
@@ -217,6 +428,10 @@ fn file_etag(
     Ok(etag)
 }
 
+fn is_sha256_hex(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 #[derive(Default)]
 struct Request {
     head: bool,
@@ -233,9 +448,11 @@ impl Request {
         size: u64,
         content_type: &str,
         etag: &str,
+        extra_headers: &str,
     ) -> io::Result<()> {
-        let mut headers =
-            format!("Content-Type: {content_type}\r\nETag: {etag}\r\nAccept-Ranges: bytes\r\n");
+        let mut headers = format!(
+            "Content-Type: {content_type}\r\nETag: {etag}\r\nAccept-Ranges: bytes\r\n{extra_headers}"
+        );
         if self
             .if_none_match
             .split(',')
@@ -274,10 +491,10 @@ impl Request {
 
 fn serve(
     root: &Path,
-    boot_entries: Option<&[u8]>,
+    state: &Mutex<ServerState>,
     etags: &EtagCache,
     stream: impl Read,
-    writer: impl Write,
+    mut writer: impl Write,
 ) -> io::Result<()> {
     let mut reader = BufReader::new(stream.take(64 * 1024));
     let mut line = String::new();
@@ -288,6 +505,7 @@ fn serve(
     else {
         return response_headers(writer, "400 Bad Request", "", 0);
     };
+    let method = method.to_owned();
     let mut request = Request {
         head: method == "HEAD",
         ..Request::default()
@@ -322,8 +540,92 @@ fn serve(
             });
         }
     }
+
+    let pathname = format!("/{}", path.to_string_lossy());
+    let (override_hit, boot_entries, release_v2) = {
+        let mut guard = state.lock().unwrap();
+        guard.hits.push(format!("{method} {pathname}"));
+        let ov = guard.route_overrides.get(&pathname).cloned();
+        let be = guard.boot_entries.clone();
+        let rv2 = guard.release_v2.clone();
+        (ov, be, rv2)
+    };
+
+    if let Some(ov) = override_hit {
+        let mut extra = format!(
+            "Content-Type: {}\r\nCache-Control: no-store\r\n",
+            ov.content_type
+        );
+        for (k, v) in &ov.headers {
+            extra.push_str(&format!("{k}: {v}\r\n"));
+        }
+        let status = format!("{} {}", ov.status, status_reason(ov.status));
+        response_headers(&mut writer, &status, &extra, ov.body.len() as u64)?;
+        if !request.head && !ov.body.is_empty() {
+            writer.write_all(&ov.body)?;
+        }
+        return writer.flush();
+    }
+
+    if let Some(rv2) = &release_v2 {
+        if pathname == "/offline-boot.html" || pathname == "/__test/offline-boot.html" {
+            let bytes = OFFLINE_BOOT_HTML.as_bytes();
+            let headers = "Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n";
+            response_headers(&mut writer, "200 OK", headers, bytes.len() as u64)?;
+            if !request.head {
+                writer.write_all(bytes)?;
+            }
+            return writer.flush();
+        }
+        if pathname == "/boot/entries" {
+            let body = json!({
+                "format": "os.boot",
+                "version": 2,
+                "default": rv2.release_id,
+                "protocol": 2,
+                "schema": 10,
+                "trust": rv2.trust_json,
+            })
+            .to_string()
+            .into_bytes();
+            let headers =
+                "Content-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\n";
+            response_headers(&mut writer, "200 OK", headers, body.len() as u64)?;
+            if !request.head {
+                writer.write_all(&body)?;
+            }
+            return writer.flush();
+        }
+        if let Ok(rel_boot) = path.strip_prefix("boot") {
+            let candidate = rv2.bundle_dir.join(rel_boot);
+            let Ok(resolved) = candidate.canonicalize() else {
+                return response_headers(writer, "404 Not Found", "", 0);
+            };
+            if !resolved.starts_with(&rv2.bundle_dir) {
+                return response_headers(writer, "403 Forbidden", "", 0);
+            }
+            if !resolved.is_file() {
+                return response_headers(writer, "404 Not Found", "", 0);
+            }
+            let Ok(mut file) = File::open(&resolved) else {
+                return response_headers(writer, "404 Not Found", "", 0);
+            };
+            let meta = file.metadata()?;
+            let content_type = mime(&resolved);
+            let etag = if let Ok(blob_rel) = rel_boot.strip_prefix("blobs")
+                && let Some(name) = blob_rel.to_str()
+                && is_sha256_hex(name)
+            {
+                format!("\"{name}\"")
+            } else {
+                file_etag(etags, resolved, &mut file, &meta)?
+            };
+            return request.respond(writer, file, meta.len(), content_type, &etag, "");
+        }
+    }
+
     if path == Path::new("boot/entries")
-        && let Some(entries) = boot_entries
+        && let Some(entries) = boot_entries.as_deref()
     {
         let etag = format!("\"{}\"", os_image::hex(&Sha256::digest(entries)));
         return request.respond(
@@ -332,8 +634,10 @@ fn serve(
             entries.len() as u64,
             "application/json",
             &etag,
+            "",
         );
     }
+
     let mut candidate = root.join(path);
     if candidate.is_dir() {
         candidate.push("index.html");
@@ -353,13 +657,14 @@ fn serve(
     let meta = file.metadata()?;
     let content_type = mime(&path);
     let etag = file_etag(etags, path, &mut file, &meta)?;
-    request.respond(writer, file, meta.len(), content_type, &etag)
+    request.respond(writer, file, meta.len(), content_type, &etag, "")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cdp::TempDir;
+    use crate::cdp::http_client::HttpClient;
     use std::os::unix::fs::symlink;
 
     fn request(root: &Path, request: &str) -> (String, String) {
@@ -368,14 +673,11 @@ mod tests {
 
     fn cached_request(root: &Path, cache: &EtagCache, request: &str) -> (String, String) {
         let mut out = Vec::new();
-        serve(
-            root,
-            Some(br#"["os-local.conf"]"#),
-            cache,
-            request.as_bytes(),
-            &mut out,
-        )
-        .unwrap();
+        let state = Mutex::new(ServerState {
+            boot_entries: Some(br#"["os-local.conf"]"#.to_vec()),
+            ..ServerState::default()
+        });
+        serve(root, &state, cache, request.as_bytes(), &mut out).unwrap();
         let out = String::from_utf8(out).unwrap();
         let (headers, body) = out.split_once("\r\n\r\n").unwrap();
         for header in ISOLATION_HEADERS.lines() {
@@ -519,5 +821,78 @@ mod tests {
         assert!(out.ends_with("\r\n\r\ndesktop"));
         drop(server);
         assert!(TcpStream::connect(addr).is_err());
+    }
+
+    #[test]
+    fn release_v2_server_serves_offline_fixture_boot_tree_release_switch_and_overrides() {
+        let tmp = TempDir::new("os-release-v2-srv").unwrap();
+        let dist = tmp.path().join("dist");
+        let bundle = tmp.path().join("bundle");
+        let blob_sha = "a".repeat(64);
+        fs::create_dir_all(&dist).unwrap();
+        fs::create_dir_all(bundle.join("releases/rel-a")).unwrap();
+        fs::create_dir_all(bundle.join("images")).unwrap();
+        fs::create_dir_all(bundle.join("blobs")).unwrap();
+        fs::write(dist.join("index.html"), "<h1>desktop</h1>").unwrap();
+        fs::write(bundle.join("releases/rel-a/manifest.json"), r#"{"id":"rel-a"}"#).unwrap();
+        fs::write(bundle.join("images/img1.sig"), r#"{"sig":"ok"}"#).unwrap();
+        fs::write(bundle.join("blobs").join(&blob_sha), b"0123456789abcdef").unwrap();
+
+        let trust_a = json!({"keys": {"k1": "pub1"}, "revoked": []});
+        let srv = StaticServer::start_release_v2(&dist, &bundle, "rel-a", trust_a).unwrap();
+        let mut http = HttpClient::new(&srv.url()).unwrap();
+
+        // Embedded /offline-boot.html fixture with COOP/COEP
+        let fixture = http.get("/offline-boot.html", &[]).unwrap();
+        assert_eq!(fixture.status, 200);
+        assert_eq!(fixture.header("Cross-Origin-Opener-Policy"), Some("same-origin"));
+        assert_eq!(fixture.header("Cross-Origin-Embedder-Policy"), Some("require-corp"));
+        assert!(fixture.text().contains("globalThis.osOffline"));
+
+        // /boot/entries returns active Release v2 JSON
+        let entries = http.get("/boot/entries", &[]).unwrap().json().unwrap();
+        assert_eq!(entries["format"], "os.boot");
+        assert_eq!(entries["version"], 2);
+        assert_eq!(entries["default"], "rel-a");
+        assert_eq!(entries["trust"]["keys"]["k1"], "pub1");
+
+        // /boot/releases, /boot/images, and /boot/blobs Range + If-Range
+        assert_eq!(
+            http.get("/boot/releases/rel-a/manifest.json", &[])
+                .unwrap()
+                .json()
+                .unwrap()["id"],
+            "rel-a"
+        );
+        assert_eq!(
+            http.get("/boot/images/img1.sig", &[]).unwrap().json().unwrap()["sig"],
+            "ok"
+        );
+        let blob_range = http
+            .get(
+                &format!("/boot/blobs/{blob_sha}"),
+                &[("Range", "bytes=2-5"), ("If-Range", &format!("\"{blob_sha}\""))],
+            )
+            .unwrap();
+        assert_eq!(blob_range.status, 206);
+        assert_eq!(blob_range.text(), "2345");
+
+        // Live release switch updates /boot/entries atomically
+        let trust_b = json!({"keys": {"k1": "pub1", "k2": "pub2"}, "revoked": ["k1"]});
+        srv.set_active_release("rel-b", trust_b);
+        let switched = http.get("/boot/entries", &[]).unwrap().json().unwrap();
+        assert_eq!(switched["default"], "rel-b");
+        assert_eq!(switched["trust"]["revoked"], json!(["k1"]));
+
+        // Mutable route override + clear
+        srv.set_route_override("/offline-boot.html", 404, "text/plain", b"not found".to_vec());
+        assert_eq!(http.get("/offline-boot.html", &[]).unwrap().status, 404);
+        srv.clear_route_override("/offline-boot.html");
+        assert_eq!(http.get("/offline-boot.html", &[]).unwrap().status, 200);
+
+        // Request hit tracking
+        assert!(srv.hits().iter().any(|h| h == "GET /boot/entries"));
+        srv.clear_hits();
+        assert!(srv.hits().is_empty());
     }
 }

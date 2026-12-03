@@ -1,12 +1,18 @@
 //! Chromium's Linux debugging pipe and the browser primitives used by the E2E suites.
 mod chromium;
+pub mod http_client;
 mod page;
 pub mod server;
 pub mod transport;
 
 pub use chromium::{Browser, BrowserConfig, write_directory_permissions_prefs};
+pub use http_client::{
+    CookieJar, HttpClient, HttpResponse, StreamingRequest, WsClient, WsFrame, ed25519_public_jwk,
+    sign_ed25519_jwt, sign_ed25519_jwt_from_jwk,
+};
 pub use page::{
-    BrowserContext, ConsoleEntry, NetworkFailure, OpaqueFrame, Page, PageException, PausedRequest,
+    BrowserContext, ConsoleEntry, DownloadEvent, FileChooserEvent, NetworkFailure,
+    NetworkRequestRecord, OpaqueFrame, Page, PageException, PausedRequest, wait_for_download_file,
 };
 
 use std::fmt;

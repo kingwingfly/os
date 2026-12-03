@@ -2,7 +2,9 @@ use super::transport::{Event, Transport};
 use super::{Browser, CLOSE_TIMEOUT, COMMAND_TIMEOUT, CdpError, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -11,6 +13,24 @@ fn string_field<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
     value[field]
         .as_str()
         .ok_or_else(|| CdpError::Message(format!("missing CDP field {field} in {value}")))
+}
+
+fn normalize_permission_name(perm: &str) -> &str {
+    match perm {
+        "clipboard-read" => "clipboardReadWrite",
+        "clipboard-write" => "clipboardSanitizedWrite",
+        "microphone" => "audioCapture",
+        "camera" => "videoCapture",
+        "local-network-access" => "localNetworkAccess",
+        other => other,
+    }
+}
+
+fn abs_path_string(path: &Path) -> String {
+    std::path::absolute(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
 }
 
 impl Browser {
@@ -26,11 +46,111 @@ impl Browser {
             id: string_field(&reply, "browserContextId")?.to_owned(),
         })
     }
+
+    /// Open a page in Chromium's default (non-incognito) profile context — useful when launching
+    /// with a persistent `BrowserConfig::user_data_dir`.
+    pub fn new_default_page(&self) -> Result<Page<'_>> {
+        let reply = self.transport.send(
+            None,
+            "Target.createTarget",
+            json!({"url": "about:blank"}),
+            COMMAND_TIMEOUT,
+        )?;
+        Page::attach(
+            &self.transport,
+            string_field(&reply, "targetId")?.to_owned(),
+        )
+    }
+
+    pub fn grant_permissions(&self, origin: Option<&str>, permissions: &[&str]) -> Result<()> {
+        let perms: Vec<&str> = permissions
+            .iter()
+            .map(|p| normalize_permission_name(p))
+            .collect();
+        let mut params = json!({"permissions": perms});
+        if let Some(origin) = origin {
+            params["origin"] = json!(origin);
+        }
+        self.transport
+            .send(None, "Browser.grantPermissions", params, COMMAND_TIMEOUT)?;
+        Ok(())
+    }
+
+    pub fn set_download_behavior(&self, download_path: &Path) -> Result<()> {
+        let path = abs_path_string(download_path);
+        self.transport.send(
+            None,
+            "Browser.setDownloadBehavior",
+            json!({
+                "behavior": "allow",
+                "downloadPath": path,
+                "eventsEnabled": true
+            }),
+            COMMAND_TIMEOUT,
+        )?;
+        Ok(())
+    }
+
+    pub fn set_ignore_cert_errors(&self, ignore: bool) -> Result<()> {
+        self.transport.send(
+            None,
+            "Security.setIgnoreCertificateErrors",
+            json!({"ignore": ignore}),
+            COMMAND_TIMEOUT,
+        )?;
+        Ok(())
+    }
 }
 
 pub struct BrowserContext<'a> {
     browser: &'a Browser,
     id: String,
+}
+
+impl BrowserContext<'_> {
+    pub fn clear_cookies(&self) -> Result<()> {
+        self.browser.transport.send(
+            None,
+            "Storage.clearCookies",
+            json!({"browserContextId": self.id}),
+            COMMAND_TIMEOUT,
+        )?;
+        Ok(())
+    }
+
+    pub fn grant_permissions(&self, origin: Option<&str>, permissions: &[&str]) -> Result<()> {
+        let perms: Vec<&str> = permissions
+            .iter()
+            .map(|p| normalize_permission_name(p))
+            .collect();
+        let mut params = json!({"permissions": perms, "browserContextId": self.id});
+        if let Some(origin) = origin {
+            params["origin"] = json!(origin);
+        }
+        self.browser.transport.send(
+            None,
+            "Browser.grantPermissions",
+            params,
+            COMMAND_TIMEOUT,
+        )?;
+        Ok(())
+    }
+
+    pub fn set_download_behavior(&self, download_path: &Path) -> Result<()> {
+        let path = abs_path_string(download_path);
+        self.browser.transport.send(
+            None,
+            "Browser.setDownloadBehavior",
+            json!({
+                "behavior": "allow",
+                "browserContextId": self.id,
+                "downloadPath": path,
+                "eventsEnabled": true
+            }),
+            COMMAND_TIMEOUT,
+        )?;
+        Ok(())
+    }
 }
 
 impl Drop for BrowserContext<'_> {
@@ -45,7 +165,7 @@ impl Drop for BrowserContext<'_> {
 }
 
 struct Target<'a> {
-    transport: &'a Transport,
+    transport: &'a Arc<Transport>,
     id: String,
 }
 
@@ -115,11 +235,73 @@ pub struct NetworkFailure {
     pub error_text: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkRequestRecord {
+    pub session_id: String,
+    pub method: String,
+    pub url: String,
+    pub post_data: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadEvent {
+    pub guid: String,
+    pub url: String,
+    pub suggested_filename: String,
+    pub state: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileChooserEvent {
+    pub session_id: String,
+    pub frame_id: String,
+    pub mode: String,
+    pub backend_node_id: i64,
+}
+
 #[derive(Debug)]
 pub struct PausedRequest {
     pub session_id: String,
     pub request_id: String,
     pub params: Value,
+}
+
+impl PausedRequest {
+    pub fn url(&self) -> &str {
+        self.params["request"]["url"].as_str().unwrap_or_default()
+    }
+
+    pub fn method(&self) -> &str {
+        self.params["request"]["method"].as_str().unwrap_or("GET")
+    }
+
+    pub fn resource_type(&self) -> &str {
+        self.params["resourceType"].as_str().unwrap_or_default()
+    }
+
+    pub fn response_status(&self) -> u16 {
+        self.params["responseStatusCode"].as_u64().unwrap_or(200) as u16
+    }
+
+    pub fn response_headers(&self) -> Vec<(String, String)> {
+        self.params["responseHeaders"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry["name"].as_str()?.to_owned();
+                let value = entry["value"].as_str()?.to_owned();
+                Some((name, value))
+            })
+            .collect()
+    }
+
+    pub fn response_headers_without(&self, strip: &[&str]) -> Vec<(String, String)> {
+        self.response_headers()
+            .into_iter()
+            .filter(|(name, _)| !strip.iter().any(|s| name.eq_ignore_ascii_case(s)))
+            .collect()
+    }
 }
 
 fn remote_text(object: &Value) -> String {
@@ -166,6 +348,7 @@ struct Session {
     kind: TargetKind,
     parent: Option<String>,
     target_id: String,
+    url: String,
     network_ready: bool,
     worlds: HashMap<String, Vec<World>>, // frameId -> execution contexts in this renderer
 }
@@ -213,13 +396,20 @@ struct AttachedChild {
 }
 
 struct PageState {
+    target_id: String,
     sessions: HashMap<String, Session>,
     console: History<ConsoleEntry>,
     exceptions: History<PageException>,
     failures: History<NetworkFailure>,
-    requests: History<String>,
+    requests: History<NetworkRequestRecord>,
+    downloads: History<DownloadEvent>,
+    download_meta: HashMap<String, (String, String)>,
+    seen_popups: HashSet<String>,
     setup_errors: History<String>,
     paused: mpsc::Sender<PausedRequest>,
+    file_choosers: mpsc::Sender<FileChooserEvent>,
+    download_events: mpsc::Sender<DownloadEvent>,
+    popups: mpsc::Sender<String>,
     attached: mpsc::Sender<AttachedChild>,
 }
 
@@ -237,21 +427,83 @@ impl PageState {
         }
     }
 
+    fn record_popup(&mut self, target_id: &str) {
+        if target_id != self.target_id && self.seen_popups.insert(target_id.to_owned()) {
+            let _ = self.popups.send(target_id.to_owned());
+        }
+    }
+
+    fn record_download(&mut self, method: &str, p: &Value) -> bool {
+        match method {
+            "Browser.downloadWillBegin" | "Page.downloadWillBegin" => {
+                if let Some(guid) = p["guid"].as_str() {
+                    let url = p["url"].as_str().unwrap_or_default().to_owned();
+                    let suggested = p["suggestedFilename"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    self.download_meta.insert(guid.to_owned(), (url, suggested));
+                }
+                true
+            }
+            "Browser.downloadProgress" | "Page.downloadProgress" => {
+                let state = p["state"].as_str().unwrap_or_default();
+                if matches!(state, "completed" | "canceled")
+                    && let Some(guid) = p["guid"].as_str()
+                {
+                    let (url, suggested_filename) =
+                        self.download_meta.remove(guid).unwrap_or_default();
+                    let item = DownloadEvent {
+                        guid: guid.to_owned(),
+                        url,
+                        suggested_filename,
+                        state: state.to_owned(),
+                    };
+                    self.downloads.push(item.clone());
+                    let _ = self.download_events.send(item);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn record(&mut self, event: &Event) {
+        let p = &event.params;
+        if self.record_download(event.method.as_str(), p) {
+            return;
+        }
+        if event.session_id.is_none() {
+            if event.method == "Target.targetCreated" {
+                let info = &p["targetInfo"];
+                if info["type"].as_str() == Some("page")
+                    && info["openerId"].as_str() == Some(self.target_id.as_str())
+                    && let Some(tid) = info["targetId"].as_str()
+                {
+                    self.record_popup(tid);
+                }
+            }
+            return;
+        }
         let Some(source) = event.session_id.as_deref() else {
             return;
         };
         let Some(session) = self.sessions.get_mut(source) else {
             return;
         };
-        let p = &event.params;
         match event.method.as_str() {
             "Target.attachedToTarget" => {
                 let Some(child) = p["sessionId"].as_str() else {
                     return;
                 };
                 let waiting_for_debugger = p["waitingForDebugger"] == true;
-                let kind = match p["targetInfo"]["type"].as_str() {
+                let target_type = p["targetInfo"]["type"].as_str();
+                if target_type == Some("page")
+                    && let Some(tid) = p["targetInfo"]["targetId"].as_str()
+                {
+                    self.record_popup(tid);
+                }
+                let kind = match target_type {
                     Some("iframe") => Some(TargetKind::Frame),
                     Some("worker" | "dedicated_worker" | "shared_worker") => {
                         Some(TargetKind::Worker)
@@ -260,12 +512,17 @@ impl PageState {
                     _ => None,
                 };
                 if let (Some(kind), Some(target)) = (kind, p["targetInfo"]["targetId"].as_str()) {
+                    let url = p["targetInfo"]["url"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
                     self.sessions.insert(
                         child.to_owned(),
                         Session {
                             kind,
                             parent: Some(source.to_owned()),
                             target_id: target.to_owned(),
+                            url,
                             ..Session::default()
                         },
                     );
@@ -337,7 +594,17 @@ impl PageState {
             }),
             "Network.requestWillBeSent" => {
                 if let Some(url) = p["request"]["url"].as_str() {
-                    self.requests.push(url.to_owned());
+                    let method = p["request"]["method"]
+                        .as_str()
+                        .unwrap_or("GET")
+                        .to_owned();
+                    let post_data = p["request"]["postData"].as_str().map(str::to_owned);
+                    self.requests.push(NetworkRequestRecord {
+                        session_id: source.to_owned(),
+                        method,
+                        url: url.to_owned(),
+                        post_data,
+                    });
                 }
             }
             "Fetch.requestPaused" => {
@@ -346,6 +613,16 @@ impl PageState {
                         session_id: source.to_owned(),
                         request_id: id.to_owned(),
                         params: p.clone(),
+                    });
+                }
+            }
+            "Page.fileChooserOpened" => {
+                if let Some(backend_node_id) = p["backendNodeId"].as_i64() {
+                    let _ = self.file_choosers.send(FileChooserEvent {
+                        session_id: source.to_owned(),
+                        frame_id: p["frameId"].as_str().unwrap_or_default().to_owned(),
+                        mode: p["mode"].as_str().unwrap_or_default().to_owned(),
+                        backend_node_id,
                     });
                 }
             }
@@ -367,6 +644,15 @@ impl PageState {
             .max_by_key(|(priority, _, _)| *priority)
             .map(|(_, id, world)| (id.clone(), world))
     }
+
+    fn worker_session(&self, url_contains: &str) -> Option<String> {
+        self.sessions
+            .iter()
+            .find(|(_, s)| {
+                s.kind == TargetKind::Worker && s.network_ready && s.url.contains(url_contains)
+            })
+            .map(|(id, _)| id.clone())
+    }
 }
 
 struct AttachWorker(Option<JoinHandle<()>>);
@@ -386,6 +672,10 @@ pub struct Page<'a> {
     state: Arc<Mutex<PageState>>,
     network: Arc<Mutex<BTreeMap<&'static str, Value>>>,
     paused: Mutex<mpsc::Receiver<PausedRequest>>,
+    file_choosers: Mutex<mpsc::Receiver<FileChooserEvent>>,
+    download_events: Mutex<mpsc::Receiver<DownloadEvent>>,
+    popups: Mutex<mpsc::Receiver<String>>,
+    mouse_buttons: AtomicU32,
     _attach_worker: AttachWorker,
 }
 
@@ -414,8 +704,12 @@ impl<'a> Page<'a> {
         )?;
         let session = string_field(&reply, "sessionId")?.to_owned();
         let (paused_tx, paused) = mpsc::channel();
+        let (file_choosers_tx, file_choosers) = mpsc::channel();
+        let (download_events_tx, download_events) = mpsc::channel();
+        let (popups_tx, popups) = mpsc::channel();
         let (attached, children) = mpsc::channel();
         let state = Arc::new(Mutex::new(PageState {
+            target_id: target.id.clone(),
             sessions: HashMap::from([(
                 session.clone(),
                 Session {
@@ -428,8 +722,14 @@ impl<'a> Page<'a> {
             exceptions: History::new(),
             failures: History::new(),
             requests: History::new(),
+            downloads: History::new(),
+            download_meta: HashMap::new(),
+            seen_popups: HashSet::new(),
             setup_errors: History::new(),
             paused: paused_tx,
+            file_choosers: file_choosers_tx,
+            download_events: download_events_tx,
+            popups: popups_tx,
             attached,
         }));
         // Record events before the reader delivers the next command response.
@@ -452,15 +752,25 @@ impl<'a> Page<'a> {
             .name("cdp-attached-targets".into())
             .spawn(move || {
                 let configure = |child: &str, kind| -> Result<()> {
+                    if let Some(state) = observer.upgrade()
+                        && !state.lock().unwrap().sessions.contains_key(child)
+                    {
+                        return Ok(());
+                    }
                     enable_domains(&child_transport, child, kind)?;
-                    let settings = child_network.lock().unwrap();
-                    for (method, params) in settings.iter() {
-                        child_transport.send(
-                            Some(child),
-                            method,
-                            params.clone(),
-                            COMMAND_TIMEOUT,
-                        )?;
+                    let settings: Vec<(&'static str, Value)> = child_network
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|(&m, v)| (m, v.clone()))
+                        .collect();
+                    for (method, params) in settings {
+                        if method == "Page.setInterceptFileChooserDialog"
+                            && kind != TargetKind::Frame
+                        {
+                            continue;
+                        }
+                        child_transport.send(Some(child), method, params, COMMAND_TIMEOUT)?;
                     }
                     if let Some(state) = observer.upgrade()
                         && let Some(session) = state.lock().unwrap().sessions.get_mut(child)
@@ -514,6 +824,10 @@ impl<'a> Page<'a> {
             state,
             network,
             paused: Mutex::new(paused),
+            file_choosers: Mutex::new(file_choosers),
+            download_events: Mutex::new(download_events),
+            popups: Mutex::new(popups),
+            mouse_buttons: AtomicU32::new(0),
             _attach_worker: AttachWorker(Some(worker)),
         };
         enable_domains(transport, &page.session, TargetKind::Frame)?;
@@ -529,7 +843,7 @@ impl<'a> Page<'a> {
     }
 }
 
-impl Page<'_> {
+impl<'a> Page<'a> {
     fn command(&self, method: &str, params: Value) -> Result<Value> {
         self.target
             .transport
@@ -704,6 +1018,11 @@ impl Page<'_> {
         )
     }
 
+    pub fn clear_cookies(&self) -> Result<()> {
+        self.command("Network.clearBrowserCookies", json!({}))?;
+        Ok(())
+    }
+
     pub fn enable_fetch(&self, patterns: &[Value]) -> Result<()> {
         self.configure_network(
             "Fetch.enable",
@@ -713,6 +1032,42 @@ impl Page<'_> {
                 json!({"patterns":patterns})
             },
         )
+    }
+
+    pub fn enable_fetch_response(&self, url_pattern: &str) -> Result<()> {
+        self.enable_fetch(&[json!({
+            "urlPattern": url_pattern,
+            "requestStage": "Response"
+        })])
+    }
+
+    pub fn disable_fetch(&self) -> Result<()> {
+        {
+            let mut settings = self.network.lock().unwrap();
+            settings.remove("Fetch.enable");
+        }
+        let sessions: Vec<_> = self
+            .state
+            .lock()
+            .unwrap()
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.network_ready)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in sessions {
+            if let Err(err) =
+                self.target
+                    .transport
+                    .send(Some(&id), "Fetch.disable", json!({}), COMMAND_TIMEOUT)
+                && self.state.lock().unwrap().sessions.contains_key(&id)
+            {
+                return Err(err);
+            }
+        }
+        let paused = self.paused.lock().unwrap();
+        while paused.try_recv().is_ok() {}
+        Ok(())
     }
 
     pub fn next_paused_request(&self, timeout: Duration) -> Result<PausedRequest> {
@@ -744,6 +1099,23 @@ impl Page<'_> {
         self.fetch_reply(request, "Fetch.failRequest", json!({"errorReason":reason}))
     }
 
+    pub fn fetch_get_response_body(&self, request: &PausedRequest) -> Result<Vec<u8>> {
+        let reply = self.target.transport.send(
+            Some(&request.session_id),
+            "Fetch.getResponseBody",
+            json!({"requestId": request.request_id}),
+            COMMAND_TIMEOUT,
+        )?;
+        let body = string_field(&reply, "body")?;
+        if reply["base64Encoded"] == true {
+            STANDARD
+                .decode(body)
+                .map_err(|e| CdpError::Message(format!("decoding Fetch.getResponseBody: {e}")))
+        } else {
+            Ok(body.as_bytes().to_vec())
+        }
+    }
+
     pub fn fulfill_request(
         &self,
         request: &PausedRequest,
@@ -751,11 +1123,296 @@ impl Page<'_> {
         headers: &[(&str, &str)],
         body: &[u8],
     ) -> Result<()> {
+        self.fetch_fulfill(request, status, headers, body)
+    }
+
+    pub fn fetch_fulfill<K: AsRef<str>, V: AsRef<str>>(
+        &self,
+        request: &PausedRequest,
+        status: u16,
+        headers: &[(K, V)],
+        body: &[u8],
+    ) -> Result<()> {
         let headers: Vec<_> = headers
             .iter()
-            .map(|(name, value)| json!({"name":name,"value":value}))
+            .map(|(name, value)| json!({"name": name.as_ref(), "value": value.as_ref()}))
             .collect();
-        self.fetch_reply(request, "Fetch.fulfillRequest", json!({"responseCode":status, "responseHeaders":headers, "body": STANDARD.encode(body)}))
+        self.fetch_reply(
+            request,
+            "Fetch.fulfillRequest",
+            json!({
+                "responseCode": status,
+                "responseHeaders": headers,
+                "body": STANDARD.encode(body)
+            }),
+        )
+    }
+
+    pub fn continue_response<K: AsRef<str>, V: AsRef<str>>(
+        &self,
+        request: &PausedRequest,
+        status: Option<u16>,
+        headers: Option<&[(K, V)]>,
+    ) -> Result<()> {
+        let mut params = json!({});
+        if let Some(code) = status {
+            params["responseCode"] = json!(code);
+        }
+        if let Some(headers) = headers {
+            let list: Vec<_> = headers
+                .iter()
+                .map(|(name, value)| json!({"name": name.as_ref(), "value": value.as_ref()}))
+                .collect();
+            params["responseHeaders"] = json!(list);
+        }
+        self.fetch_reply(request, "Fetch.continueResponse", params)
+    }
+
+    pub fn set_viewport(&self, width: u32, height: u32, mobile: bool, dpr: f64) -> Result<()> {
+        self.command(
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width": width,
+                "height": height,
+                "deviceScaleFactor": dpr,
+                "mobile": mobile
+            }),
+        )?;
+        Ok(())
+    }
+
+    pub fn set_touch_enabled(&self, enabled: bool) -> Result<()> {
+        let params = if enabled {
+            json!({"enabled": true, "maxTouchPoints": 5})
+        } else {
+            json!({"enabled": false})
+        };
+        self.command("Emulation.setTouchEmulationEnabled", params)?;
+        Ok(())
+    }
+
+    pub fn tap_point(&self, x: f64, y: f64) -> Result<()> {
+        self.command(
+            "Input.dispatchTouchEvent",
+            json!({
+                "type": "touchStart",
+                "touchPoints": [{"x": x, "y": y, "id": 1}]
+            }),
+        )?;
+        self.command(
+            "Input.dispatchTouchEvent",
+            json!({
+                "type": "touchEnd",
+                "touchPoints": []
+            }),
+        )?;
+        Ok(())
+    }
+
+    pub fn add_init_script(&self, js: &str) -> Result<String> {
+        let reply = self.command("Page.addScriptToEvaluateOnNewDocument", json!({"source": js}))?;
+        Ok(reply["identifier"].as_str().unwrap_or_default().to_owned())
+    }
+
+    pub fn remove_init_script(&self, identifier: &str) -> Result<()> {
+        self.command(
+            "Page.removeScriptToEvaluateOnNewDocument",
+            json!({"identifier": identifier}),
+        )?;
+        Ok(())
+    }
+
+    pub fn dispatch_drag_files(&self, x: f64, y: f64, paths: &[&Path]) -> Result<()> {
+        let files: Vec<String> = paths.iter().map(|p| abs_path_string(p)).collect();
+        for kind in ["dragEnter", "dragOver", "drop"] {
+            self.command(
+                "Input.dispatchDragEvent",
+                json!({
+                    "type": kind,
+                    "x": x,
+                    "y": y,
+                    "data": {
+                        "items": [],
+                        "files": files,
+                        "dragOperationsMask": 1
+                    }
+                }),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn set_intercept_file_chooser(&self, enabled: bool) -> Result<()> {
+        let params = json!({"enabled": enabled});
+        {
+            let mut settings = self.network.lock().unwrap();
+            if enabled {
+                settings.insert("Page.setInterceptFileChooserDialog", params.clone());
+            } else {
+                settings.remove("Page.setInterceptFileChooserDialog");
+            }
+        }
+        let sessions: Vec<_> = self
+            .state
+            .lock()
+            .unwrap()
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.network_ready && s.kind == TargetKind::Frame)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in sessions {
+            if let Err(err) = self.target.transport.send(
+                Some(&id),
+                "Page.setInterceptFileChooserDialog",
+                params.clone(),
+                COMMAND_TIMEOUT,
+            ) && self.state.lock().unwrap().sessions.contains_key(&id)
+            {
+                return Err(err);
+            }
+        }
+        if !enabled {
+            let rx = self.file_choosers.lock().unwrap();
+            while rx.try_recv().is_ok() {}
+        }
+        Ok(())
+    }
+
+    pub fn next_file_chooser(&self, timeout: Duration) -> Result<FileChooserEvent> {
+        self.file_choosers
+            .lock()
+            .unwrap()
+            .recv_timeout(timeout)
+            .map_err(|e| match e {
+                mpsc::RecvTimeoutError::Timeout => {
+                    CdpError::Timeout(format!("Page.fileChooserOpened after {timeout:?}"))
+                }
+                mpsc::RecvTimeoutError::Disconnected => CdpError::Closed,
+            })
+    }
+
+    pub fn accept_file_chooser(&self, event: &FileChooserEvent, paths: &[&Path]) -> Result<()> {
+        let files: Vec<String> = paths.iter().map(|p| abs_path_string(p)).collect();
+        self.target.transport.send(
+            Some(&event.session_id),
+            "DOM.setFileInputFiles",
+            json!({
+                "backendNodeId": event.backend_node_id,
+                "files": files
+            }),
+            COMMAND_TIMEOUT,
+        )?;
+        Ok(())
+    }
+
+    pub fn wait_for_file_chooser_and_accept(
+        &self,
+        paths: &[&Path],
+        timeout: Duration,
+    ) -> Result<()> {
+        let event = self.next_file_chooser(timeout)?;
+        self.accept_file_chooser(&event, paths)
+    }
+
+    pub fn set_ignore_cert_errors(&self, ignore: bool) -> Result<()> {
+        self.command("Security.setIgnoreCertificateErrors", json!({"ignore": ignore}))?;
+        Ok(())
+    }
+
+    pub fn wait_for_download(&self, timeout: Duration) -> Result<DownloadEvent> {
+        self.download_events
+            .lock()
+            .unwrap()
+            .recv_timeout(timeout)
+            .map_err(|e| match e {
+                mpsc::RecvTimeoutError::Timeout => {
+                    CdpError::Timeout(format!("Browser.downloadProgress after {timeout:?}"))
+                }
+                mpsc::RecvTimeoutError::Disconnected => CdpError::Closed,
+            })
+    }
+
+    pub fn downloads(&self) -> Vec<DownloadEvent> {
+        self.state.lock().unwrap().downloads.snapshot()
+    }
+
+    pub fn clear_downloads(&self) {
+        self.state.lock().unwrap().downloads.clear();
+        let rx = self.download_events.lock().unwrap();
+        while rx.try_recv().is_ok() {}
+    }
+
+    pub fn wait_for_popup(&self, timeout: Duration) -> Result<Page<'a>> {
+        let target_id = self
+            .popups
+            .lock()
+            .unwrap()
+            .recv_timeout(timeout)
+            .map_err(|e| match e {
+                mpsc::RecvTimeoutError::Timeout => {
+                    CdpError::Timeout(format!("popup Target.targetCreated after {timeout:?}"))
+                }
+                mpsc::RecvTimeoutError::Disconnected => CdpError::Closed,
+            })?;
+        Page::attach(self.target.transport, target_id)
+    }
+
+    pub fn frame_tree(&self) -> Result<Value> {
+        self.command("Page.getFrameTree", json!({}))
+    }
+
+    pub fn full_ax_tree(&self) -> Result<Value> {
+        self.command("Accessibility.getFullAXTree", json!({}))
+    }
+
+    pub fn full_ax_tree_for_frame(&self, frame_id: &str) -> Result<Value> {
+        let session = self
+            .state
+            .lock()
+            .unwrap()
+            .frame_context(frame_id)
+            .map(|(id, _)| id)
+            .unwrap_or_else(|| self.session.clone());
+        self.target.transport.send(
+            Some(&session),
+            "Accessibility.getFullAXTree",
+            json!({"frameId": frame_id}),
+            COMMAND_TIMEOUT,
+        )
+    }
+
+    pub fn ime_set_composition(&self, text: &str) -> Result<()> {
+        let len = text.encode_utf16().count();
+        self.command(
+            "Input.imeSetComposition",
+            json!({"text": text, "selectionStart": len, "selectionEnd": len}),
+        )?;
+        Ok(())
+    }
+
+    pub fn worker_urls(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .sessions
+            .values()
+            .filter(|s| s.kind == TargetKind::Worker)
+            .map(|s| s.url.clone())
+            .collect()
+    }
+
+    pub fn evaluate_worker(&self, url_contains: &str, expr: &str) -> Result<Value> {
+        let session_id = self.poll(
+            Duration::from_secs(10),
+            Duration::from_millis(25),
+            &format!("worker matching {url_contains:?}"),
+            |_| Ok(self.state.lock().unwrap().worker_session(url_contains)),
+        )?;
+        Ok(
+            self.runtime_evaluate(&session_id, None, expr, true, COMMAND_TIMEOUT)?["value"]
+                .take(),
+        )
     }
 
     pub fn capture_screenshot(&self) -> Result<Vec<u8>> {
@@ -765,17 +1422,41 @@ impl Page<'_> {
             .map_err(|e| CdpError::Message(format!("decoding screenshot: {e}")))
     }
 
-    pub fn click_selector(&self, selector: &str) -> Result<()> {
-        let point = self.evaluate(&element_center(selector))?;
-        self.click_point(&point)
+    pub fn move_mouse(&self, x: f64, y: f64) -> Result<()> {
+        self.mouse_move(x, y)
     }
 
-    fn click_point(&self, point: &Value) -> Result<()> {
-        let (Some(x), Some(y)) = (point["x"].as_f64(), point["y"].as_f64()) else {
-            return Err(CdpError::Message(format!(
-                "invalid click coordinates: {point}"
-            )));
+    pub fn mouse_move(&self, x: f64, y: f64) -> Result<()> {
+        let buttons = self.mouse_buttons.load(Ordering::Relaxed);
+        let params = if buttons != 0 {
+            json!({"type": "mouseMoved", "x": x, "y": y, "button": "left", "buttons": buttons})
+        } else {
+            json!({"type": "mouseMoved", "x": x, "y": y, "buttons": 0})
         };
+        self.command("Input.dispatchMouseEvent", params)?;
+        Ok(())
+    }
+
+    pub fn mouse_down(&self, x: f64, y: f64) -> Result<()> {
+        self.mouse_buttons.store(1, Ordering::Relaxed);
+        self.command(
+            "Input.dispatchMouseEvent",
+            json!({"type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1}),
+        )?;
+        Ok(())
+    }
+
+    pub fn mouse_up(&self, x: f64, y: f64) -> Result<()> {
+        self.mouse_buttons.store(0, Ordering::Relaxed);
+        self.command(
+            "Input.dispatchMouseEvent",
+            json!({"type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1}),
+        )?;
+        Ok(())
+    }
+
+    pub fn click_point(&self, x: f64, y: f64) -> Result<()> {
+        self.mouse_buttons.store(0, Ordering::Relaxed);
         self.command(
             "Input.dispatchMouseEvent",
             json!({"type":"mouseMoved","x":x,"y":y}),
@@ -789,6 +1470,35 @@ impl Page<'_> {
             json!({"type":"mouseReleased","x":x,"y":y,"button":"left","buttons":0,"clickCount":1}),
         )?;
         Ok(())
+    }
+
+    pub fn dblclick_point(&self, x: f64, y: f64) -> Result<()> {
+        self.mouse_buttons.store(0, Ordering::Relaxed);
+        self.command(
+            "Input.dispatchMouseEvent",
+            json!({"type":"mouseMoved","x":x,"y":y}),
+        )?;
+        for count in [1, 2] {
+            self.command(
+                "Input.dispatchMouseEvent",
+                json!({"type":"mousePressed","x":x,"y":y,"button":"left","buttons":1,"clickCount":count}),
+            )?;
+            self.command(
+                "Input.dispatchMouseEvent",
+                json!({"type":"mouseReleased","x":x,"y":y,"button":"left","buttons":0,"clickCount":count}),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn click_selector(&self, selector: &str) -> Result<()> {
+        let (x, y) = point_xy(&self.evaluate(&element_center(selector))?)?;
+        self.click_point(x, y)
+    }
+
+    pub fn dblclick_selector(&self, selector: &str) -> Result<()> {
+        let (x, y) = point_xy(&self.evaluate(&element_center(selector))?)?;
+        self.dblclick_point(x, y)
     }
 
     pub fn reload(&self) -> Result<()> {
@@ -811,6 +1521,7 @@ impl Page<'_> {
 
     pub fn drag(&self, from_x: f64, from_y: f64, to_x: f64, to_y: f64, steps: u32) -> Result<()> {
         let steps = steps.max(1);
+        self.mouse_buttons.store(0, Ordering::Relaxed);
         self.command(
             "Input.dispatchMouseEvent",
             json!({"type":"mouseMoved","x":from_x,"y":from_y}),
@@ -854,6 +1565,21 @@ impl Page<'_> {
         Ok(())
     }
 
+    pub fn press_raw_key_chord(
+        &self,
+        key: &str,
+        code: &str,
+        vk: u32,
+        modifiers: u32,
+    ) -> Result<()> {
+        for kind in ["rawKeyDown", "keyUp"] {
+            self.command("Input.dispatchKeyEvent", json!({
+                "type":kind,"key":key,"code":code,"windowsVirtualKeyCode":vk,"nativeVirtualKeyCode":vk,"modifiers":modifiers
+            }))?;
+        }
+        Ok(())
+    }
+
     pub fn console_messages(&self) -> Vec<ConsoleEntry> {
         self.state.lock().unwrap().console.snapshot()
     }
@@ -875,7 +1601,30 @@ impl Page<'_> {
     }
 
     pub fn requested_urls(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .requests
+            .entries
+            .iter()
+            .map(|r| r.url.clone())
+            .collect()
+    }
+
+    pub fn network_requests(&self) -> Vec<NetworkRequestRecord> {
         self.state.lock().unwrap().requests.snapshot()
+    }
+
+    pub fn requested_posts(&self) -> Vec<NetworkRequestRecord> {
+        self.state
+            .lock()
+            .unwrap()
+            .requests
+            .entries
+            .iter()
+            .filter(|r| r.method.eq_ignore_ascii_case("POST"))
+            .cloned()
+            .collect()
     }
 
     pub fn dropped_requests(&self) -> usize {
@@ -932,6 +1681,43 @@ impl Page<'_> {
     }
 }
 
+fn point_xy(point: &Value) -> Result<(f64, f64)> {
+    match (point["x"].as_f64(), point["y"].as_f64()) {
+        (Some(x), Some(y)) => Ok((x, y)),
+        _ => Err(CdpError::Message(format!(
+            "invalid coordinates: {point}"
+        ))),
+    }
+}
+
+/// Wait until a completed (non-`.crdownload`) file appears inside `dir`, returning its path.
+pub fn wait_for_download_file(dir: &Path, timeout: Duration) -> Result<PathBuf> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file()
+                    && path.extension().and_then(|e| e.to_str()) != Some("crdownload")
+                    && !path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with('.'))
+                {
+                    return Ok(path);
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(CdpError::Timeout(format!(
+                "downloaded file in {}",
+                dir.display()
+            )));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 impl CdpError {
     fn is_context_gone(&self) -> bool {
         matches!(self, Self::Protocol { message, .. }
@@ -961,6 +1747,10 @@ pub struct OpaqueFrame<'a> {
 }
 
 impl OpaqueFrame<'_> {
+    pub fn frame_id(&self) -> &str {
+        &self.frame_id
+    }
+
     fn context(&self) -> Option<(String, i64)> {
         self.page
             .state
@@ -1000,22 +1790,47 @@ impl OpaqueFrame<'_> {
         )
     }
 
-    pub fn click_selector(&self, selector: &str) -> Result<()> {
-        let point = self.evaluate(&element_center(selector))?;
+    pub fn viewport_point(&self, frame_x: f64, frame_y: f64) -> Result<(f64, f64)> {
         // Input.dispatchMouseEvent uses the top-level viewport. Account for the
         // owning iframe's position, border and CSS scale in the desktop.
         let point = self.page.evaluate(&format!(
             r#"(() => {{
             const frame = document.querySelector({});
             frame.scrollIntoView({{block:'nearest', inline:'nearest', behavior:'instant'}});
-            const r = frame.getBoundingClientRect(), p = {};
+            const r = frame.getBoundingClientRect(), p = {{x:{}, y:{}}};
             return {{x:r.x + (frame.clientLeft + p.x)*r.width/frame.offsetWidth,
                      y:r.y + (frame.clientTop + p.y)*r.height/frame.offsetHeight}};
         }})()"#,
             json!(self.selector),
-            point
+            frame_x,
+            frame_y
         ))?;
-        self.page.click_point(&point)
+        point_xy(&point)
+    }
+
+    fn selector_viewport_point(&self, selector: &str) -> Result<(f64, f64)> {
+        let (fx, fy) = point_xy(&self.evaluate(&element_center(selector))?)?;
+        self.viewport_point(fx, fy)
+    }
+
+    pub fn click_selector(&self, selector: &str) -> Result<()> {
+        let (x, y) = self.selector_viewport_point(selector)?;
+        self.page.click_point(x, y)
+    }
+
+    pub fn hover_selector(&self, selector: &str) -> Result<()> {
+        let (x, y) = self.selector_viewport_point(selector)?;
+        self.page.move_mouse(x, y)
+    }
+
+    pub fn dblclick_selector(&self, selector: &str) -> Result<()> {
+        let (x, y) = self.selector_viewport_point(selector)?;
+        self.page.dblclick_point(x, y)
+    }
+
+    pub fn drag_selector_by(&self, selector: &str, dx: f64, dy: f64) -> Result<()> {
+        let (x, y) = self.selector_viewport_point(selector)?;
+        self.page.drag(x, y, x + dx, y + dy, 8)
     }
 
     pub fn fill_input(&self, selector: &str, text: &str) -> Result<()> {
@@ -1033,6 +1848,20 @@ impl OpaqueFrame<'_> {
     pub fn press_key(&self, key: &str, code: &str, vk: u32) -> Result<()> {
         self.evaluate("window.focus()")?;
         self.page.press_key(key, code, vk)
+    }
+
+    pub fn press_key_chord(&self, modifiers: u32, key: &str, code: &str, vk: i64) -> Result<()> {
+        self.evaluate("window.focus()")?;
+        let vk_u32 = u32::try_from(vk).unwrap_or(0);
+        self.page.press_key_chord(key, code, vk_u32, modifiers)
+    }
+
+    pub fn ime_set_composition(&self, text: &str) -> Result<()> {
+        self.page.ime_set_composition(text)
+    }
+
+    pub fn full_ax_tree(&self) -> Result<Value> {
+        self.page.full_ax_tree_for_frame(&self.frame_id)
     }
 }
 
@@ -1271,5 +2100,439 @@ mod tests {
             )
             .unwrap();
         });
+    }
+
+    #[test]
+    fn extended_cdp_primitives_fetch_response_worker_filechooser_download_popup_and_input() {
+        let (transport, mut commands, mut replies) = pipes();
+        let transport = Arc::new(transport);
+        let timeout = Duration::from_secs(3);
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                let mut closed_targets = 0usize;
+                let mut drag_types = Vec::new();
+                let mut touch_types = Vec::new();
+                let mut mouse_events = Vec::new();
+                loop {
+                    let command = read_command(&mut commands);
+                    let method = command["method"].as_str().unwrap().to_owned();
+                    let p = &command["params"];
+                    let session = command["sessionId"].as_str().map(str::to_owned);
+                    let mut result = json!({});
+                    match method.as_str() {
+                        "Target.attachToTarget" => {
+                            let tid = p["targetId"].as_str().unwrap();
+                            result = json!({"sessionId": format!("sess-{tid}")});
+                        }
+                        "Fetch.enable" => {
+                            assert_eq!(p["patterns"][0]["requestStage"], "Response");
+                            event(
+                                &mut replies,
+                                "sess-target",
+                                "Network.requestWillBeSent",
+                                json!({
+                                    "request": {
+                                        "method": "POST",
+                                        "url": "http://127.0.0.1/api/sys",
+                                        "postData": "{\"calls\":[]}"
+                                    }
+                                }),
+                            );
+                            event(
+                                &mut replies,
+                                "sess-target",
+                                "Fetch.requestPaused",
+                                json!({
+                                    "requestId": "req-resp",
+                                    "request": {"url": "http://127.0.0.1/", "method": "GET"},
+                                    "resourceType": "Document",
+                                    "responseStatusCode": 200,
+                                    "responseHeaders": [
+                                        {"name": "Content-Type", "value": "text/html"},
+                                        {"name": "Cross-Origin-Opener-Policy", "value": "same-origin"},
+                                        {"name": "Cross-Origin-Embedder-Policy", "value": "require-corp"}
+                                    ]
+                                }),
+                            );
+                        }
+                        "Fetch.getResponseBody" => {
+                            assert_eq!(p["requestId"], "req-resp");
+                            result = json!({"body": STANDARD.encode("<html>ok</html>"), "base64Encoded": true});
+                        }
+                        "Fetch.fulfillRequest" => {
+                            let hdrs = p["responseHeaders"].as_array().unwrap();
+                            assert_eq!(hdrs.len(), 1);
+                            assert_eq!(hdrs[0]["name"], "Content-Type");
+                        }
+                        "Page.setInterceptFileChooserDialog" if p["enabled"] == true => {
+                            event(
+                                &mut replies,
+                                "sess-target",
+                                "Page.fileChooserOpened",
+                                json!({"frameId": "target", "mode": "selectSingle", "backendNodeId": 77}),
+                            );
+                        }
+                        "DOM.setFileInputFiles" => {
+                            assert_eq!(p["backendNodeId"], 77);
+                            assert_eq!(p["files"].as_array().unwrap().len(), 1);
+                        }
+                        "Input.dispatchDragEvent" => {
+                            drag_types.push(p["type"].as_str().unwrap().to_owned());
+                            assert_eq!(p["data"]["files"].as_array().unwrap().len(), 1);
+                        }
+                        "Input.dispatchTouchEvent" => {
+                            touch_types.push(p["type"].as_str().unwrap().to_owned());
+                        }
+                        "Input.dispatchMouseEvent" => {
+                            mouse_events.push((
+                                p["type"].as_str().unwrap().to_owned(),
+                                p["buttons"].as_u64().unwrap_or(0),
+                                p["clickCount"].as_u64().unwrap_or(0),
+                            ));
+                        }
+                        "Page.addScriptToEvaluateOnNewDocument" => {
+                            assert_eq!(p["source"], "delete WebAssembly.Suspending;");
+                            result = json!({"identifier": "init-1"});
+                        }
+                        "Page.getFrameTree" => {
+                            result = json!({"frameTree": {"frame": {"id": "target"}}});
+                        }
+                        "Accessibility.getFullAXTree" => {
+                            result = json!({"nodes": [{"role": {"value": "RootWebArea"}}]});
+                        }
+                        "Input.imeSetComposition" => {
+                            assert_eq!(p["text"], "にほん");
+                            assert_eq!(p["selectionStart"], 3);
+                            assert_eq!(p["selectionEnd"], 3);
+                        }
+                        "Page.navigate" => {
+                            event(
+                                &mut replies,
+                                "sess-target",
+                                "Target.attachedToTarget",
+                                json!({
+                                    "sessionId": "w1",
+                                    "waitingForDebugger": true,
+                                    "targetInfo": {
+                                        "type": "worker",
+                                        "targetId": "wt1",
+                                        "url": "http://127.0.0.1/client-kernel.js"
+                                    }
+                                }),
+                            );
+                            respond(
+                                &mut replies,
+                                json!({
+                                    "method": "Browser.downloadWillBegin",
+                                    "params": {"guid": "dl-1", "url": "blob:1", "suggestedFilename": "notes.txt"}
+                                }),
+                            );
+                            respond(
+                                &mut replies,
+                                json!({
+                                    "method": "Browser.downloadProgress",
+                                    "params": {"guid": "dl-1", "state": "completed"}
+                                }),
+                            );
+                            respond(
+                                &mut replies,
+                                json!({
+                                    "method": "Target.targetCreated",
+                                    "params": {
+                                        "targetInfo": {
+                                            "targetId": "popup-1",
+                                            "type": "page",
+                                            "openerId": "target"
+                                        }
+                                    }
+                                }),
+                            );
+                        }
+                        "Runtime.evaluate" if session.as_deref() == Some("w1") => {
+                            assert_eq!(p["expression"], "self.kernelReady");
+                            result = json!({"result": {"type": "boolean", "value": true}});
+                        }
+                        "Target.closeTarget" => {
+                            closed_targets += 1;
+                        }
+                        _ => {}
+                    }
+                    respond(&mut replies, json!({"id": command["id"], "result": result}));
+                    if closed_targets == 2 {
+                        assert_eq!(drag_types, vec!["dragEnter", "dragOver", "drop"]);
+                        assert_eq!(touch_types, vec!["touchStart", "touchEnd"]);
+                        assert!(mouse_events.contains(&("mousePressed".into(), 1, 1)));
+                        assert!(mouse_events.contains(&("mouseMoved".into(), 1, 0)));
+                        assert!(mouse_events.contains(&("mouseReleased".into(), 0, 1)));
+                        assert!(mouse_events.contains(&("mousePressed".into(), 1, 2)));
+                        break;
+                    }
+                }
+            });
+
+            let page = Page::attach(&transport, "target".into()).unwrap();
+            page.enable_fetch_response("*").unwrap();
+            let paused = page.next_paused_request(timeout).unwrap();
+            assert_eq!(paused.response_status(), 200);
+            let body = page.fetch_get_response_body(&paused).unwrap();
+            assert_eq!(body, b"<html>ok</html>");
+            let stripped = paused.response_headers_without(&[
+                "cross-origin-opener-policy",
+                "cross-origin-embedder-policy",
+            ]);
+            page.fetch_fulfill(&paused, 200, &stripped, &body).unwrap();
+            page.disable_fetch().unwrap();
+
+            let posts = page.requested_posts();
+            assert_eq!(posts.len(), 1);
+            assert_eq!(posts[0].post_data.as_deref(), Some("{\"calls\":[]}"));
+
+            page.set_viewport(390, 844, true, 2.0).unwrap();
+            page.set_touch_enabled(true).unwrap();
+            page.tap_point(10.0, 20.0).unwrap();
+            let init_id = page
+                .add_init_script("delete WebAssembly.Suspending;")
+                .unwrap();
+            assert_eq!(init_id, "init-1");
+            page.dispatch_drag_files(50.0, 60.0, &[Path::new("/tmp/host-dir")])
+                .unwrap();
+            page.set_intercept_file_chooser(true).unwrap();
+            page.wait_for_file_chooser_and_accept(&[Path::new("/tmp/a.txt")], timeout)
+                .unwrap();
+            page.set_ignore_cert_errors(true).unwrap();
+            page.ime_set_composition("にほん").unwrap();
+            assert_eq!(page.frame_tree().unwrap()["frameTree"]["frame"]["id"], "target");
+            assert_eq!(
+                page.full_ax_tree().unwrap()["nodes"][0]["role"]["value"],
+                "RootWebArea"
+            );
+
+            page.mouse_down(10.0, 10.0).unwrap();
+            page.mouse_move(20.0, 20.0).unwrap();
+            page.mouse_up(20.0, 20.0).unwrap();
+            page.dblclick_point(30.0, 30.0).unwrap();
+
+            page.navigate("http://127.0.0.1/").unwrap();
+            assert_eq!(
+                page.evaluate_worker("client-kernel.js", "self.kernelReady")
+                    .unwrap(),
+                true
+            );
+            let dl = page.wait_for_download(timeout).unwrap();
+            assert_eq!(dl.suggested_filename, "notes.txt");
+            assert_eq!(dl.state, "completed");
+
+            let popup = page.wait_for_popup(timeout).unwrap();
+            assert_eq!(popup.target.id, "popup-1");
+            drop(popup);
+            drop(page);
+        });
+    }
+
+    #[test]
+    #[ignore = "launches real Chromium to smoke-test all CDP protocol methods end-to-end"]
+    fn live_chromium_cdp_primitives_smoke() {
+        use crate::cdp::{BrowserConfig, TempDir, server::StaticServer};
+        let fixture = TempDir::new("os-cdp-live-smoke").unwrap();
+        let root = fixture.path();
+        let dl_dir = root.join("downloads");
+        let drop_dir = root.join("drop-host-dir");
+        let profile_dir = root.join("persist-profile");
+        let upload_file = root.join("hello.txt");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        std::fs::create_dir_all(&drop_dir).unwrap();
+        std::fs::write(&upload_file, b"uploaded-payload").unwrap();
+        std::fs::write(drop_dir.join("inside.txt"), b"from-host").unwrap();
+        std::fs::write(root.join("worker.js"), "self.workerPing = 42;").unwrap();
+        std::fs::write(
+            root.join("popup.html"),
+            "<!doctype html><title>Popup</title><div id=p>popup-ok</div>",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("index.html"),
+            r#"<!doctype html><html><body>
+            <input id="box" type="text" aria-label="Text Box" />
+            <input id="picker" type="file" />
+            <button id="open-popup" onclick="window.open('/popup.html')">Open</button>
+            <button id="dl" onclick="const a=document.createElement('a');a.href=window.URL.createObjectURL(new Blob(['hi'], {type:'text/plain'}));a.download='smoke.txt';a.click();">DL</button>
+            <script>
+                window.w = new Worker('/worker.js');
+                window.taps = 0;
+                window.addEventListener('touchstart', () => { window.taps++; });
+                window.addEventListener('dragover', e => e.preventDefault());
+                window.addEventListener('drop', e => {
+                    e.preventDefault();
+                    window.droppedPromise = e.dataTransfer?.items?.[0]?.getAsFileSystemHandle?.();
+                });
+                document.getElementById('picker').addEventListener('change', async e => {
+                    const f = e.target.files[0];
+                    window.pickedText = f ? await f.text() : null;
+                });
+            </script></body></html>"#,
+        )
+        .unwrap();
+
+        let srv = StaticServer::start(root, None).unwrap();
+        let origin = srv.url();
+        let browser = Browser::launch(BrowserConfig {
+            extra_args: vec![
+                "--use-fake-device-for-media-stream".into(),
+                "--use-fake-ui-for-media-stream".into(),
+            ],
+            user_data_dir: Some(profile_dir.clone()),
+            ..BrowserConfig::default()
+        })
+        .unwrap();
+
+        let ctx = browser.new_context().unwrap();
+        // 1. grant_permissions (browser + context)
+        browser
+            .grant_permissions(
+                Some(&origin),
+                &[
+                    "clipboard-read",
+                    "clipboard-write",
+                    "microphone",
+                    "local-network-access",
+                ],
+            )
+            .unwrap();
+        ctx.grant_permissions(
+            Some(&origin),
+            &[
+                "clipboard-read",
+                "clipboard-write",
+                "microphone",
+                "local-network-access",
+            ],
+        )
+        .unwrap();
+        // 2. set_download_behavior
+        browser.set_download_behavior(&dl_dir).unwrap();
+        ctx.set_download_behavior(&dl_dir).unwrap();
+
+        let page = ctx.new_page().unwrap();
+        let timeout = Duration::from_secs(10);
+
+        // 3. set_ignore_cert_errors & add_init_script
+        page.set_ignore_cert_errors(true).unwrap();
+        let init_id = page.add_init_script("window.__initRan = 'yes';").unwrap();
+        assert!(!init_id.is_empty());
+
+        // 4. Fetch Response-stage header stripping -> crossOriginIsolated === false -> disable_fetch -> true
+        page.enable_fetch_response(&format!("{origin}/")).unwrap();
+        thread::scope(|s| {
+            s.spawn(|| {
+                let paused = page.next_paused_request(timeout).unwrap();
+                let body = page.fetch_get_response_body(&paused).unwrap();
+                let stripped = paused.response_headers_without(&[
+                    "cross-origin-opener-policy",
+                    "cross-origin-embedder-policy",
+                ]);
+                page.fetch_fulfill(&paused, paused.response_status(), &stripped, &body)
+                    .unwrap();
+            });
+            page.navigate(&format!("{origin}/")).unwrap();
+        });
+        page.wait_for(timeout, Duration::from_millis(25), "window.__initRan === 'yes'")
+            .unwrap();
+        assert_eq!(page.evaluate("window.crossOriginIsolated").unwrap(), false);
+        page.disable_fetch().unwrap();
+        page.reload().unwrap();
+        page.wait_for(
+            timeout,
+            Duration::from_millis(25),
+            "window.crossOriginIsolated === true",
+        )
+        .unwrap();
+
+        // 5. clear_cookies (context + page)
+        page.evaluate("document.cookie = 'a=1; path=/'").unwrap();
+        assert!(page.evaluate("document.cookie").unwrap().as_str().unwrap().contains("a=1"));
+        ctx.clear_cookies().unwrap();
+        assert_eq!(page.evaluate("document.cookie").unwrap(), "");
+        page.evaluate("document.cookie = 'b=2; path=/'").unwrap();
+        page.clear_cookies().unwrap();
+        assert_eq!(page.evaluate("document.cookie").unwrap(), "");
+
+        // 6. viewport + touch + tap_point
+        page.set_viewport(390, 844, true, 2.0).unwrap();
+        page.set_touch_enabled(true).unwrap();
+        page.tap_point(50.0, 50.0).unwrap();
+        assert!(page.evaluate("window.taps").unwrap().as_u64().unwrap() >= 1);
+        page.set_touch_enabled(false).unwrap();
+        page.set_viewport(1440, 1000, false, 1.0).unwrap();
+
+        // 7. evaluate_worker
+        assert_eq!(
+            page.evaluate_worker("worker.js", "self.workerPing").unwrap(),
+            42
+        );
+
+        // 8. dispatch_drag_files (real OS dir handle!)
+        page.dispatch_drag_files(100.0, 100.0, &[&drop_dir]).unwrap();
+        let dropped_kind = page
+            .evaluate_async("(async () => (await window.droppedPromise)?.kind)()")
+            .unwrap();
+        assert_eq!(dropped_kind, "directory");
+
+        // 9. set_intercept_file_chooser + wait_for_file_chooser_and_accept
+        page.set_intercept_file_chooser(true).unwrap();
+        thread::scope(|s| {
+            s.spawn(|| {
+                page.wait_for_file_chooser_and_accept(&[&upload_file], timeout)
+                    .unwrap();
+            });
+            page.click_selector("#picker").unwrap();
+        });
+        page.wait_for(
+            timeout,
+            Duration::from_millis(25),
+            "window.pickedText === 'uploaded-payload'",
+        )
+        .unwrap();
+        page.set_intercept_file_chooser(false).unwrap();
+
+        // 10. ime_set_composition + frame_tree + full_ax_tree
+        page.click_selector("#box").unwrap();
+        page.ime_set_composition("にほん").unwrap();
+        assert_eq!(
+            page.evaluate("document.getElementById('box').value").unwrap(),
+            "にほん"
+        );
+        assert!(page.frame_tree().unwrap()["frameTree"]["frame"]["id"].is_string());
+        let ax = page.full_ax_tree().unwrap();
+        assert!(
+            ax["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n["name"]["value"] == "Text Box")
+        );
+
+        // 11. download capture
+        page.click_selector("#dl").unwrap();
+        let dl = page.wait_for_download(timeout).unwrap();
+        assert_eq!(dl.suggested_filename, "smoke.txt");
+        assert_eq!(dl.state, "completed");
+        assert!(wait_for_download_file(&dl_dir, timeout).unwrap().ends_with("smoke.txt"));
+
+        // 12. wait_for_popup
+        page.click_selector("#open-popup").unwrap();
+        let popup = page.wait_for_popup(timeout).unwrap();
+        popup
+            .wait_for(
+                timeout,
+                Duration::from_millis(25),
+                "document.getElementById('p')?.textContent === 'popup-ok'",
+            )
+            .unwrap();
+        drop(popup);
+        drop(page);
+        drop(ctx);
+        drop(browser);
+        // Persistent user_data_dir survives Browser::drop!
+        assert!(profile_dir.join("Default/Preferences").is_file());
     }
 }

@@ -1,9 +1,11 @@
+pub mod common;
 mod suites;
 
 use crate::cdp::{self, Browser, BrowserConfig, CdpError, server::StaticServer};
+pub use common::SuiteContext;
 use std::collections::HashSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Instant;
@@ -87,10 +89,25 @@ impl Options {
     }
 }
 
-fn run_suite(browser: &Browser, suite: &suites::Suite, options: &Options) -> cdp::Result<()> {
+fn run_suite(
+    browser: &Browser,
+    suite: &suites::Suite,
+    options: &Options,
+    dist_dir: &Path,
+    repo_root: &Path,
+) -> cdp::Result<()> {
     let context = browser.new_context()?;
     let page = context.new_page()?;
-    let outcome = (suite.run)(&page, &options.url).and_then(|()| {
+    let ctx = SuiteContext {
+        browser,
+        context: &context,
+        page: &page,
+        base_url: &options.url,
+        dist_dir,
+        repo_root,
+        is_wrangler: options.dist.is_none(),
+    };
+    let outcome = (suite.run)(&ctx).and_then(|()| {
         let setup_errors = page.setup_errors();
         if !setup_errors.is_empty() {
             return Err(CdpError::Message(format!(
@@ -136,6 +153,14 @@ pub fn run(args: Vec<String>) -> crate::Result<()> {
     if selected.is_empty() {
         return Err(format!("no e2e suite matches {:?}", options.filter).into());
     }
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .ok_or("cannot determine repository root")?
+        .to_path_buf();
+    let dist_dir = options
+        .dist
+        .clone()
+        .unwrap_or_else(|| repo_root.join("dist"));
     let _server = match &options.dist {
         Some(dir) => {
             let server = StaticServer::start(dir, None)?;
@@ -146,6 +171,7 @@ pub fn run(args: Vec<String>) -> crate::Result<()> {
     };
     let browser = Browser::launch(BrowserConfig {
         headless_shell: options.headless_shell,
+        ..BrowserConfig::default()
     })?;
     let next = AtomicUsize::new(0);
     let failures = AtomicUsize::new(0);
@@ -154,7 +180,7 @@ pub fn run(args: Vec<String>) -> crate::Result<()> {
             scope.spawn(|| {
                 while let Some(suite) = selected.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let start = Instant::now();
-                    match run_suite(&browser, suite, &options) {
+                    match run_suite(&browser, suite, &options, &dist_dir, &repo_root) {
                         Ok(()) => println!("PASS {} ({:.2?})", suite.name, start.elapsed()),
                         Err(e) => {
                             failures.fetch_add(1, Ordering::Relaxed);

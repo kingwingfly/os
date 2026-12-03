@@ -48,22 +48,39 @@ fn read_frame(reader: &mut impl BufRead, frame: &mut Vec<u8>) -> io::Result<()> 
 #[derive(Default)]
 struct Router {
     closed: bool,
-    pending: HashMap<u64, mpsc::SyncSender<Result<Value>>>,
+    pending: HashMap<u64, (Option<String>, mpsc::SyncSender<Result<Value>>)>,
     subscribers: Vec<Subscriber>,
 }
 
 impl Router {
     fn close(&mut self) {
         self.closed = true;
-        for (_, reply) in self.pending.drain() {
+        for (_, (_, reply)) in self.pending.drain() {
             let _ = reply.send(Err(CdpError::Closed));
         }
         self.subscribers.clear();
     }
 
+    fn detach_session(&mut self, detached: &str) {
+        let mut stale = Vec::new();
+        for (&id, (sess, _)) in &self.pending {
+            if sess.as_deref() == Some(detached) {
+                stale.push(id);
+            }
+        }
+        for id in stale {
+            if let Some((_, reply)) = self.pending.remove(&id) {
+                let _ = reply.send(Err(CdpError::Protocol {
+                    code: -32001,
+                    message: format!("Session with given id not found: {detached}"),
+                }));
+            }
+        }
+    }
+
     fn dispatch(&mut self, mut frame: Value) {
         if let Some(id) = frame["id"].as_u64() {
-            if let Some(reply) = self.pending.remove(&id) {
+            if let Some((_, reply)) = self.pending.remove(&id) {
                 let result = if let Some(error) = frame.get("error") {
                     Err(CdpError::Protocol {
                         code: error["code"].as_i64().unwrap_or_default(),
@@ -87,6 +104,11 @@ impl Router {
                 session_id: frame["sessionId"].as_str().map(str::to_owned),
                 params: frame["params"].take(),
             });
+            if event.method == "Target.detachedFromTarget"
+                && let Some(detached) = event.params["sessionId"].as_str()
+            {
+                self.detach_session(detached);
+            }
             self.subscribers.retain(|receive| receive(&event));
         }
     }
@@ -238,7 +260,9 @@ impl Transport {
             if router.closed {
                 return Err(CdpError::Closed);
             }
-            router.pending.insert(id, tx);
+            router
+                .pending
+                .insert(id, (session_id.map(str::to_owned), tx));
         }
         if let Err(err) = self.write_frame(&frame, start, timeout, method) {
             self.router.lock().unwrap().pending.remove(&id);
@@ -418,6 +442,29 @@ mod tests {
             assert!(
                 matches!(pending.join().unwrap(), Err(CdpError::Message(msg)) if msg.contains("neither result nor error"))
             );
+        });
+    }
+
+    #[test]
+    fn detached_child_session_immediately_aborts_its_pending_commands() {
+        let (transport, mut commands, mut replies) = pipes();
+        thread::scope(|scope| {
+            let pending = scope.spawn(|| {
+                transport.send(Some("dead-worker"), "Runtime.enable", json!({}), Duration::from_secs(10))
+            });
+            let _cmd = read_command(&mut commands);
+            respond(
+                &mut replies,
+                json!({
+                    "sessionId": "page",
+                    "method": "Target.detachedFromTarget",
+                    "params": {"sessionId": "dead-worker"}
+                }),
+            );
+            assert!(matches!(
+                pending.join().unwrap(),
+                Err(CdpError::Protocol { code: -32001, .. })
+            ));
         });
     }
 }

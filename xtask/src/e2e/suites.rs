@@ -1,10 +1,11 @@
+use super::SuiteContext;
 use crate::cdp::{CdpError, OpaqueFrame, Page, Result};
 use serde_json::{Value, json};
 use std::time::Duration;
 
 pub(super) struct Suite {
     pub name: &'static str,
-    pub run: fn(&Page<'_>, &str) -> Result<()>,
+    pub run: fn(&SuiteContext<'_>) -> Result<()>,
 }
 
 pub(super) const ALL: &[Suite] = &[
@@ -59,7 +60,8 @@ fn ready_terminal<'p>(page: &'p Page<'_>) -> Result<OpaqueFrame<'p>> {
     Ok(terminal)
 }
 
-fn desktop_boot(page: &Page<'_>, url: &str) -> Result<()> {
+fn desktop_boot(ctx: &SuiteContext<'_>) -> Result<()> {
+    let (page, url) = (ctx.page, ctx.base_url);
     page.navigate(&format!("{url}/"))?;
     page.wait_for(READY, POLL, "window.crossOriginIsolated === true")?;
     visible(page, "header.topbar")?;
@@ -162,7 +164,8 @@ fn verify_boot(page: &Page<'_>, expected_entry: &str, token: Option<&str>) -> Re
     )
 }
 
-fn stage0_menu(page: &Page<'_>, url: &str) -> Result<()> {
+fn stage0_menu(ctx: &SuiteContext<'_>) -> Result<()> {
+    let (page, url) = (ctx.page, ctx.base_url);
     const ALT: &str = "os-e2e-alt.conf";
     page.navigate(&format!("{url}/"))?;
     ready_terminal(page)?;
@@ -222,7 +225,8 @@ fn stage0_menu(page: &Page<'_>, url: &str) -> Result<()> {
     result.and(cleanup)
 }
 
-fn browser_conformance(page: &Page<'_>, url: &str) -> Result<()> {
+fn browser_conformance(ctx: &SuiteContext<'_>) -> Result<()> {
+    let (page, url) = (ctx.page, ctx.base_url);
     page.navigate(&format!("{url}/"))?;
     let terminal = ready_terminal(page)?;
     let sandbox = page.evaluate(&format!(
@@ -434,7 +438,8 @@ fn other_user_isolation(page: &Page<'_>, grant_id: &str) -> Result<()> {
     Ok(())
 }
 
-fn local_isolation(page: &Page<'_>, url: &str) -> Result<()> {
+fn local_isolation(ctx: &SuiteContext<'_>) -> Result<()> {
+    let (page, url) = (ctx.page, ctx.base_url);
     check_local_boot(page, url)?;
     let owner = local_call(page, json!("getcreds"), false)?;
     if owner["uid"] != 1000 || owner["user"] != "user" {
@@ -643,7 +648,8 @@ fn surface_rect(page: &Page<'_>, app_id: &str) -> Result<(f64, f64, f64, f64)> {
     Ok((x, y, w, h))
 }
 
-fn system_menu_lock(page: &Page<'_>, url: &str) -> Result<()> {
+fn system_menu_lock(ctx: &SuiteContext<'_>) -> Result<()> {
+    let (page, url) = (ctx.page, ctx.base_url);
     page.navigate(&format!("{url}/"))?;
     let (before_comp_pid, _shell_pid) = wait_desktop_ready(page)?;
 
@@ -779,7 +785,8 @@ fn system_menu_lock(page: &Page<'_>, url: &str) -> Result<()> {
     no_exceptions(page)
 }
 
-fn desktop_shell(page: &Page<'_>, url: &str) -> Result<()> {
+fn desktop_shell(ctx: &SuiteContext<'_>) -> Result<()> {
+    let (page, url) = (ctx.page, ctx.base_url);
     page.navigate(&format!("{url}/"))?;
     wait_desktop_ready(page)?;
 
