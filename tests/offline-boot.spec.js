@@ -21,6 +21,7 @@
 import { test, expect } from './test.js';
 import { serveOfflineBootFixture } from './offline-boot-fixture.mjs';
 import http from 'node:http';
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { accessSync, constants as fsConstants, existsSync, statSync } from 'node:fs';
@@ -464,9 +465,17 @@ test('WEB-R3-P1-02: signed desktop boot executes real Stage 1 /init and rejects 
     const keyPath = join(stageDir, 'TEST-KEY');
     await cp(srcDist, brokenAssetsDir, { recursive: true });
     // Replace ONLY Stage 1 `/init` (`usr/bin/early_init.wasm`) with a valid-WASM binary that exits 1;
-    // Stage 2 `/usr/bin/init.wasm` remains completely valid!
+    // Stage 2 `/usr/bin/init.wasm` remains completely valid! Update the staged copy's build provenance
+    // record so `xtask boot` packages this intentionally broken Stage 1 `/init`.
+    const badEarlyInit = buildValidWasiExit1Wasm();
+    const badEarlyInitHash = createHash('sha256').update(badEarlyInit).digest('hex');
     await mkdir(join(brokenAssetsDir, 'usr', 'bin'), { recursive: true });
-    await writeFile(join(brokenAssetsDir, 'usr', 'bin', 'early_init.wasm'), buildValidWasiExit1Wasm());
+    await writeFile(join(brokenAssetsDir, 'usr', 'bin', 'early_init.wasm'), badEarlyInit);
+    const provPath = join(brokenAssetsDir, 'build-provenance.json');
+    const prov = JSON.parse(await readFile(provPath, 'utf8'));
+    if (prov.files) prov.files['usr/bin/early_init.wasm'] = badEarlyInitHash;
+    if (prov.native?.artifacts) prov.native.artifacts['usr/bin/early_init.wasm'] = badEarlyInitHash;
+    await writeFile(provPath, JSON.stringify(prov));
     await writeFile(keyPath, Buffer.alloc(32, 79), { mode: 0o600 });
 
     const badReleaseId = runXtask(['boot', '--assets', brokenAssetsDir, '--out', outBundle, '--name', 'bad-stage1-init']);

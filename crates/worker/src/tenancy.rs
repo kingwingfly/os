@@ -259,6 +259,10 @@ pub(crate) fn scope_matches_resource(
     sysroot: Option<&str>,
     volume: Option<&str>,
 ) -> bool {
+    let volume_ok = match volume {
+        Some(id) => scope.volume_ids.is_empty() || scope.volume_ids.iter().any(|pin| pin == id),
+        None => scope.volume_ids.is_empty() || scope.cloud_fs,
+    };
     scope.org_id.as_deref().is_none_or(|id| id == org)
         && scope
             .namespace_id
@@ -268,8 +272,7 @@ pub(crate) fn scope_matches_resource(
             .sysroot_id
             .as_deref()
             .is_none_or(|id| Some(id) == sysroot)
-        && (scope.volume_ids.is_empty()
-            || volume.is_some_and(|id| scope.volume_ids.iter().any(|pin| pin == id)))
+        && volume_ok
 }
 
 pub fn authorize_tenant(
@@ -2330,12 +2333,25 @@ pub async fn handle(
                     return r;
                 }
                 let sr_id = sysroot_id_for(&org.slug, &ns.slug, &body.slug);
-                // A scoped credential can operate only on a backing volume already in the catalog.
-                if caller
-                    .scope
-                    .as_ref()
-                    .is_some_and(|scope| !scope.volume_ids.is_empty())
-                {
+                let (tenant, volume_id, do_name) = match body.backing {
+                    SysrootBacking::Cowfs | SysrootBacking::Oci => (
+                        Some(org_tenant_name(&org.slug)),
+                        Some(cowfs_volume_id_for(&org.slug, &ns.slug, &body.slug)),
+                        None,
+                    ),
+                    SysrootBacking::Cloudfs => (None, None, Some(cloudfs_do_name(&sr_id))),
+                };
+                // A volume-pinned credential may create only a volume explicitly named in its scope
+                // (or a non-volume CloudFS sysroot when the credential also carries `cloud_fs`).
+                if caller.scope.as_ref().is_some_and(|scope| {
+                    !scope_matches_resource(
+                        scope,
+                        &org.id,
+                        Some(&ns.id),
+                        Some(&sr_id),
+                        volume_id.as_deref(),
+                    )
+                }) {
                     return Reply::error(
                         "Cannot create an unmapped volume with a volume-scoped credential",
                         403,
@@ -2360,14 +2376,6 @@ pub async fn handle(
                     return Reply::error(&format!("Permission denied: {}", create_eval.reason), 403);
                 }
                 let now = auth::now();
-                let (tenant, volume_id, do_name) = match body.backing {
-                    SysrootBacking::Cowfs | SysrootBacking::Oci => (
-                        Some(org_tenant_name(&org.slug)),
-                        Some(cowfs_volume_id_for(&org.slug, &ns.slug, &body.slug)),
-                        None,
-                    ),
-                    SysrootBacking::Cloudfs => (None, None, Some(cloudfs_do_name(&sr_id))),
-                };
                 let labels_json = serde_json::to_string(&body.labels).unwrap_or_else(|_| "{}".into());
                 db.run(
                     "INSERT INTO sysroots(id, org_id, namespace_id, slug, display_name, backing, tenant, volume_id, image_ref, do_name, labels_json, created_by, created_at, generation) \
@@ -2712,22 +2720,33 @@ pub async fn handle(
                             false,
                         );
                     }
+                    let Some(src) = source.volume_id.as_ref() else {
+                        return (Err(Reply::error("Missing source volume", 409)), false);
+                    };
+                    let tenant = org_tenant_name(&org.slug);
+                    let target = cowfs_volume_id_for(&org.slug, &target_ns.slug, &target_slug);
                     if caller.pinned_ns().is_some_and(|p| p != src_ns.id)
-                        || caller
-                            .scope
-                            .as_ref()
-                            .is_some_and(|s| !s.volume_ids.is_empty())
+                        || caller.scope.as_ref().is_some_and(|s| {
+                            !scope_matches_resource(
+                                s,
+                                &org.id,
+                                Some(&src_ns.id),
+                                Some(&source.id),
+                                Some(src.as_str()),
+                            ) || !scope_matches_resource(
+                                s,
+                                &org.id,
+                                Some(&target_ns.id),
+                                Some(&target_sr_id),
+                                Some(target.as_str()),
+                            )
+                        })
                     {
                         return (
                             Err(Reply::error("Fork exceeds credential resource scope", 403)),
                             false,
                         );
                     }
-                    let Some(src) = source.volume_id.as_ref() else {
-                        return (Err(Reply::error("Missing source volume", 409)), false);
-                    };
-                    let tenant = org_tenant_name(&org.slug);
-                    let target = cowfs_volume_id_for(&org.slug, &target_ns.slug, &target_slug);
                     let labels = if requested_labels.is_empty() {
                         &source.labels
                     } else {
