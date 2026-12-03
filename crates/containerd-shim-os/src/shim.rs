@@ -461,19 +461,6 @@ impl OsShimService {
         let proc_spec = spec.process.clone().unwrap_or_default();
         let is_sandbox = spec.is_cri_sandbox();
         let user = proc_spec.user.unwrap_or_default();
-        let work_store_dir = self.cfg.work_root.join(format!(
-            "ctr-{}-{}-{}",
-            sanitize_id(&req.id),
-            std::process::id(),
-            WORK_DIR_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-
-        // CLOUD2-P1-17: Apply snapshotter `req.rootfs` mounts onto the validated bundle rootfs
-        // (persisting mount metadata before mounting and failing closed instead of launching empty).
-        if !req.rootfs.is_empty() {
-            apply_rootfs_mounts(&work_store_dir, &rootfs_dir, &req.rootfs)?;
-        }
-
         let cni_state_dir = self
             .cfg
             .cni_state_dir
@@ -486,6 +473,23 @@ impl OsShimService {
         let overlay_switch = cni_attachment
             .as_ref()
             .map(|_| Arc::clone(&self.overlay_switch));
+
+        let work_store_dir = self.cfg.work_root.join(format!(
+            "ctr-{}-{}-{}",
+            sanitize_id(&req.id),
+            std::process::id(),
+            WORK_DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+
+        // RAII guard ensures any recorded rootfs mounts and work_store_dir are unwound on every
+        // error/cancel/panic path until the container is registered in `self.containers`.
+        let mut work_guard = RootfsWorkGuard::new(work_store_dir.clone());
+
+        // CLOUD2-P1-17: Apply snapshotter `req.rootfs` mounts onto the validated bundle rootfs
+        // (persisting mount metadata before mounting and failing closed instead of launching empty).
+        if !req.rootfs.is_empty() {
+            apply_rootfs_mounts(&work_store_dir, &rootfs_dir, &req.rootfs)?;
+        }
 
         let run_spec = OciBundleRunSpec {
             container_id: req.id.clone(),
@@ -514,20 +518,10 @@ impl OsShimService {
             overlay_switch,
         };
 
-        let created = tokio::task::spawn_blocking(move || OciContainerHandle::create(run_spec))
+        let handle = tokio::task::spawn_blocking(move || OciContainerHandle::create(run_spec))
             .await
             .map_err(|e| RpcStatus::err(RpcCode::Internal, format!("create join: {e}")))
-            .and_then(|res| res.map_err(|errno| Self::errno_to_status(errno, "Create")));
-        let handle = match created {
-            Ok(h) => h,
-            Err(e) => {
-                if !req.rootfs.is_empty() {
-                    let _ = unwind_recorded_rootfs_mounts(&work_store_dir);
-                }
-                let _ = std::fs::remove_dir_all(&work_store_dir);
-                return Err(e);
-            }
-        };
+            .and_then(|res| res.map_err(|errno| Self::errno_to_status(errno, "Create")))?;
 
         let pid = handle.state().pid;
         let (exit_tx, exit_rx) = watch::channel(None);
@@ -548,6 +542,7 @@ impl OsShimService {
             exit_watcher_started: AtomicBool::new(false),
         });
         self.containers.lock().unwrap().insert(req.id.clone(), managed);
+        work_guard.disarm();
 
         self.emit_event(
             TOPIC_TASK_CREATE,
@@ -1169,11 +1164,61 @@ fn write_recorded_mounts(work_dir: &Path, mounts: &[RecordedRootfsMount]) -> Res
     Ok(())
 }
 
-fn parse_mount_flags_and_data(options: &[String]) -> Result<(libc::c_ulong, String, bool, bool), RpcStatus> {
-    let mut flags: libc::c_ulong = 0;
+struct RootfsWorkGuard {
+    work_store_dir: PathBuf,
+    armed: bool,
+}
+
+impl RootfsWorkGuard {
+    fn new(work_store_dir: PathBuf) -> Self {
+        Self {
+            work_store_dir,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RootfsWorkGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = unwind_recorded_rootfs_mounts(&self.work_store_dir);
+            let _ = std::fs::remove_dir_all(&self.work_store_dir);
+        }
+    }
+}
+
+const BIND_REMOUNT_FLAGS: libc::c_ulong = libc::MS_RDONLY
+    | libc::MS_NOSUID
+    | libc::MS_NODEV
+    | libc::MS_NOEXEC
+    | libc::MS_RELATIME
+    | libc::MS_NOATIME
+    | libc::MS_STRICTATIME
+    | libc::MS_SYNCHRONOUS
+    | libc::MS_DIRSYNC;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ParsedMountOptions {
+    mount_flags: libc::c_ulong,
+    propagation_flags: libc::c_ulong,
+    data: String,
+    is_bind: bool,
+}
+
+fn bind_remount_flags(mount_flags: libc::c_ulong) -> Option<libc::c_ulong> {
+    let vfs_flags = mount_flags & BIND_REMOUNT_FLAGS;
+    (vfs_flags != 0).then_some(libc::MS_BIND | libc::MS_REMOUNT | vfs_flags)
+}
+
+fn parse_mount_flags_and_data(options: &[String]) -> Result<ParsedMountOptions, RpcStatus> {
+    let mut mount_flags: libc::c_ulong = 0;
+    let mut propagation_flags: libc::c_ulong = 0;
     let mut data_opts = Vec::new();
     let mut is_bind = false;
-    let mut is_ro = false;
     for opt in options {
         if opt.contains('\0') {
             return Err(RpcStatus::err(
@@ -1183,28 +1228,25 @@ fn parse_mount_flags_and_data(options: &[String]) -> Result<(libc::c_ulong, Stri
         }
         match opt.as_str() {
             "bind" => {
-                flags |= libc::MS_BIND;
+                mount_flags |= libc::MS_BIND;
                 is_bind = true;
             }
             "rbind" => {
-                flags |= libc::MS_BIND | libc::MS_REC;
+                mount_flags |= libc::MS_BIND | libc::MS_REC;
                 is_bind = true;
             }
-            "ro" => {
-                flags |= libc::MS_RDONLY;
-                is_ro = true;
-            }
+            "ro" => mount_flags |= libc::MS_RDONLY,
             "rw" => {}
-            "nosuid" => flags |= libc::MS_NOSUID,
-            "nodev" => flags |= libc::MS_NODEV,
-            "noexec" => flags |= libc::MS_NOEXEC,
-            "relatime" => flags |= libc::MS_RELATIME,
-            "noatime" => flags |= libc::MS_NOATIME,
-            "strictatime" => flags |= libc::MS_STRICTATIME,
-            "sync" => flags |= libc::MS_SYNCHRONOUS,
-            "dirsync" => flags |= libc::MS_DIRSYNC,
-            "private" => flags |= libc::MS_PRIVATE,
-            "rprivate" => flags |= libc::MS_PRIVATE | libc::MS_REC,
+            "nosuid" => mount_flags |= libc::MS_NOSUID,
+            "nodev" => mount_flags |= libc::MS_NODEV,
+            "noexec" => mount_flags |= libc::MS_NOEXEC,
+            "relatime" => mount_flags |= libc::MS_RELATIME,
+            "noatime" => mount_flags |= libc::MS_NOATIME,
+            "strictatime" => mount_flags |= libc::MS_STRICTATIME,
+            "sync" => mount_flags |= libc::MS_SYNCHRONOUS,
+            "dirsync" => mount_flags |= libc::MS_DIRSYNC,
+            "private" => propagation_flags |= libc::MS_PRIVATE,
+            "rprivate" => propagation_flags |= libc::MS_PRIVATE | libc::MS_REC,
             other => {
                 // Validate overlayfs path options (`lowerdir=...`, `upperdir=...`, `workdir=...`).
                 if let Some(paths) = other
@@ -1226,10 +1268,27 @@ fn parse_mount_flags_and_data(options: &[String]) -> Result<(libc::c_ulong, Stri
             }
         }
     }
-    Ok((flags, data_opts.join(","), is_bind, is_ro))
+    Ok(ParsedMountOptions {
+        mount_flags,
+        propagation_flags,
+        data: data_opts.join(","),
+        is_bind,
+    })
 }
 
 fn apply_rootfs_mounts(
+    work_dir: &Path,
+    rootfs_dir: &Path,
+    mounts: &[Mount],
+) -> Result<(), RpcStatus> {
+    if let Err(e) = apply_rootfs_mounts_inner(work_dir, rootfs_dir, mounts) {
+        let _ = unwind_recorded_rootfs_mounts(work_dir);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn apply_rootfs_mounts_inner(
     work_dir: &Path,
     rootfs_dir: &Path,
     mounts: &[Mount],
@@ -1241,7 +1300,6 @@ fn apply_rootfs_mounts(
     let mut recorded: Vec<RecordedRootfsMount> = Vec::new();
     for m in mounts {
         if m.mount_type.contains('\0') || m.source.contains('\0') || m.target.contains('\0') {
-            let _ = unwind_recorded_rootfs_mounts(work_dir);
             return Err(RpcStatus::err(
                 RpcCode::InvalidArgument,
                 "NUL byte in rootfs mount",
@@ -1260,9 +1318,12 @@ fn apply_rootfs_mounts(
             joined
         };
 
-        let (mut flags, data, opt_bind, is_ro) = parse_mount_flags_and_data(&m.options)?;
+        let parsed = parse_mount_flags_and_data(&m.options)?;
+        let mut flags = parsed.mount_flags;
+        let propagation_flags = parsed.propagation_flags;
+        let data = parsed.data;
         let mtype = m.mount_type.as_str();
-        let effective_bind = opt_bind || matches!(mtype, "bind" | "rbind");
+        let effective_bind = parsed.is_bind || matches!(mtype, "bind" | "rbind");
         let fs_type: Option<&str> = match mtype {
             "bind" => {
                 flags |= libc::MS_BIND;
@@ -1280,7 +1341,6 @@ fn apply_rootfs_mounts(
             "squashfs" => Some("squashfs"),
             "tmpfs" => Some("tmpfs"),
             other => {
-                let _ = unwind_recorded_rootfs_mounts(work_dir);
                 return Err(RpcStatus::err(
                     RpcCode::FailedPrecondition,
                     format!("unsupported rootfs mount type '{other}'"),
@@ -1290,7 +1350,6 @@ fn apply_rootfs_mounts(
 
         if effective_bind || matches!(fs_type, Some("erofs" | "ext4" | "xfs" | "squashfs")) {
             if m.source.is_empty() {
-                let _ = unwind_recorded_rootfs_mounts(work_dir);
                 return Err(RpcStatus::err(
                     RpcCode::InvalidArgument,
                     "rootfs mount requires non-empty source",
@@ -1324,8 +1383,10 @@ fn apply_rootfs_mounts(
             })?)
         };
 
+        // Linux ignores VFS mount flags on initial MS_BIND and requires propagation flags
+        // (e.g. MS_PRIVATE) in a separate mount(2) call.
         let mount_flags = if effective_bind {
-            flags & !libc::MS_RDONLY
+            (flags & (libc::MS_BIND | libc::MS_REC)) | libc::MS_BIND
         } else {
             flags
         };
@@ -1344,7 +1405,6 @@ fn apply_rootfs_mounts(
             let err = std::io::Error::last_os_error();
             recorded.pop();
             let _ = write_recorded_mounts(work_dir, &recorded);
-            let _ = unwind_recorded_rootfs_mounts(work_dir);
             let code = if err.raw_os_error() == Some(libc::EPERM) {
                 RpcCode::PermissionDenied
             } else {
@@ -1356,22 +1416,42 @@ fn apply_rootfs_mounts(
             ));
         }
 
-        if effective_bind && is_ro {
+        if effective_bind
+            && let Some(remount_flags) = bind_remount_flags(flags)
+        {
             let remount_rc = unsafe {
                 libc::mount(
                     std::ptr::null(),
                     tgt_c.as_ptr(),
                     std::ptr::null(),
-                    libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY,
+                    remount_flags,
                     std::ptr::null(),
                 )
             };
             if remount_rc != 0 {
                 let err = std::io::Error::last_os_error();
-                let _ = unwind_recorded_rootfs_mounts(work_dir);
                 return Err(RpcStatus::err(
                     RpcCode::FailedPrecondition,
-                    format!("remount read-only rootfs {}: {err}", target.display()),
+                    format!("remount bind rootfs {}: {err}", target.display()),
+                ));
+            }
+        }
+
+        if propagation_flags != 0 {
+            let prop_rc = unsafe {
+                libc::mount(
+                    std::ptr::null(),
+                    tgt_c.as_ptr(),
+                    std::ptr::null(),
+                    propagation_flags,
+                    std::ptr::null(),
+                )
+            };
+            if prop_rc != 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(RpcStatus::err(
+                    RpcCode::FailedPrecondition,
+                    format!("set rootfs mount propagation {}: {err}", target.display()),
                 ));
             }
         }
@@ -1961,6 +2041,155 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code, RpcCode::FailedPrecondition as i32);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bind_remount_preserves_security_and_atime_flags_and_separates_propagation() {
+        let rw_opts = parse_mount_flags_and_data(&[
+            "bind".into(),
+            "nosuid".into(),
+            "nodev".into(),
+            "noexec".into(),
+            "relatime".into(),
+            "private".into(),
+        ])
+        .unwrap();
+        assert!(rw_opts.is_bind);
+        assert_eq!(rw_opts.propagation_flags, libc::MS_PRIVATE);
+        assert_eq!(
+            rw_opts.mount_flags & (libc::MS_BIND | libc::MS_REC),
+            libc::MS_BIND
+        );
+        assert_eq!(
+            bind_remount_flags(rw_opts.mount_flags),
+            Some(
+                libc::MS_BIND
+                    | libc::MS_REMOUNT
+                    | libc::MS_NOSUID
+                    | libc::MS_NODEV
+                    | libc::MS_NOEXEC
+                    | libc::MS_RELATIME
+            )
+        );
+
+        let ro_opts = parse_mount_flags_and_data(&[
+            "rbind".into(),
+            "ro".into(),
+            "nosuid".into(),
+            "noatime".into(),
+            "strictatime".into(),
+            "sync".into(),
+            "dirsync".into(),
+            "rprivate".into(),
+        ])
+        .unwrap();
+        assert!(ro_opts.is_bind);
+        assert_eq!(ro_opts.propagation_flags, libc::MS_PRIVATE | libc::MS_REC);
+        assert_eq!(
+            ro_opts.mount_flags & (libc::MS_BIND | libc::MS_REC),
+            libc::MS_BIND | libc::MS_REC
+        );
+        assert_eq!(
+            bind_remount_flags(ro_opts.mount_flags),
+            Some(
+                libc::MS_BIND
+                    | libc::MS_REMOUNT
+                    | libc::MS_RDONLY
+                    | libc::MS_NOSUID
+                    | libc::MS_NOATIME
+                    | libc::MS_STRICTATIME
+                    | libc::MS_SYNCHRONOUS
+                    | libc::MS_DIRSYNC
+            )
+        );
+
+        // `rprivate` must NOT leak `MS_REC` into a non-recursive `bind`.
+        let rpriv_bind = parse_mount_flags_and_data(&["bind".into(), "rprivate".into()]).unwrap();
+        assert_eq!(
+            rpriv_bind.mount_flags & (libc::MS_BIND | libc::MS_REC),
+            libc::MS_BIND
+        );
+        assert_eq!(rpriv_bind.propagation_flags, libc::MS_PRIVATE | libc::MS_REC);
+        assert_eq!(bind_remount_flags(rpriv_bind.mount_flags), None);
+    }
+
+    #[tokio::test]
+    async fn handle_create_loads_cni_before_rootfs_mounts_and_unwinds_work_dir_on_error() {
+        let root = std::env::temp_dir().join(format!("shim-r3-cni-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bundle = root.join("bundle");
+        let cni_dir = root.join("cni");
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::create_dir_all(&cni_dir).unwrap();
+        // Forged tenant annotation fails load_scoped_cni_attachment with PermissionDenied.
+        std::fs::write(
+            bundle.join("config.json"),
+            br#"{"ociVersion":"1.0.2","annotations":{"io.kubernetes.cri.container-type":"sandbox","os.cni/tenant":"u2000"}}"#,
+        )
+        .unwrap();
+        let events = Arc::new(RecordingEventPublisher::new());
+        let shim = service_with_events(&root, "u1000", Some(cni_dir), events);
+        let err = shim
+            .handle_create(
+                &CreateTaskRequest {
+                    id: "cni-before-rootfs".into(),
+                    bundle: bundle.display().to_string(),
+                    rootfs: vec![Mount {
+                        mount_type: "unknownfs".into(),
+                        source: "/nonexistent".into(),
+                        target: String::new(),
+                        options: Vec::new(),
+                    }],
+                    ..Default::default()
+                }
+                .encode(),
+            )
+            .await
+            .unwrap_err();
+        // Must fail on CNI permission check BEFORE apply_rootfs_mounts (which would return FailedPrecondition).
+        assert_eq!(err.code, RpcCode::PermissionDenied as i32);
+        // No leaked work_store_dir under work_root.
+        let work_root = root.join("work");
+        if work_root.exists() {
+            assert_eq!(std::fs::read_dir(&work_root).unwrap().count(), 0);
+        }
+
+        // Verify RootfsWorkGuard cleans up work_store_dir and recorded state on drop unless disarmed.
+        let wd = root.join("guard-test");
+        write_recorded_mounts(&wd, &[RecordedRootfsMount {
+            target: root.join("nonexistent-target"),
+            mount_id: None,
+        }])
+        .unwrap();
+        assert!(wd.join(ROOTFS_MOUNTS_FILE).exists());
+        {
+            let _guard = RootfsWorkGuard::new(wd.clone());
+        }
+        assert!(!wd.exists());
+
+        // Verify apply_rootfs_mounts unwinds recorded state on mid-loop `?` error.
+        let wd2 = root.join("mid-loop-test");
+        let rootfs2 = root.join("rootfs2");
+        write_recorded_mounts(&wd2, &[RecordedRootfsMount {
+            target: root.join("nonexistent-target-2"),
+            mount_id: None,
+        }])
+        .unwrap();
+        let err2 = apply_rootfs_mounts(
+            &wd2,
+            &rootfs2,
+            &[Mount {
+                mount_type: "bind".into(),
+                source: "/src".into(),
+                target: "../escape".into(),
+                options: Vec::new(),
+            }],
+        )
+        .unwrap_err();
+        assert_eq!(err2.code, RpcCode::InvalidArgument as i32);
+        assert!(!wd2.join(ROOTFS_MOUNTS_FILE).exists());
+
         std::fs::remove_dir_all(root).unwrap();
     }
 }

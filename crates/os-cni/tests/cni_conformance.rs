@@ -880,3 +880,134 @@ async fn http_client_refuses_non_loopback_plaintext_credentials() {
         .unwrap_err();
     assert_eq!(err.errno, abi::Errno::EACCES);
 }
+
+#[tokio::test]
+async fn lease_keeper_propagates_non_not_found_delete_interface_error_and_retries() {
+    use os_cni::keepalive::{CniLeaseKeeper, KeepaliveLock};
+    use os_cni::netns::NetnsDriver;
+    use os_cni::spec::{CNI_ERR_IO_FAILURE, CNI_ERR_UNKNOWN_CONTAINER, CniAttachmentDescriptor, CniError};
+    use std::path::Path;
+    use std::sync::atomic::AtomicUsize;
+
+    struct FlakyDeleteDriver {
+        fail_calls: AtomicUsize,
+    }
+
+    impl NetnsDriver for FlakyDeleteDriver {
+        fn driver_name(&self) -> &'static str {
+            "flaky"
+        }
+
+        fn setup_interface(
+            &self,
+            _state_dir: &Path,
+            _desc: &CniAttachmentDescriptor,
+        ) -> Result<String, CniError> {
+            Ok("flaky".into())
+        }
+
+        fn check_interface(
+            &self,
+            _state_dir: &Path,
+            _desc: &CniAttachmentDescriptor,
+        ) -> Result<(), CniError> {
+            Ok(())
+        }
+
+        fn delete_interface(
+            &self,
+            _state_dir: &Path,
+            _container_id: &str,
+            _netns: &str,
+            _ifname: &str,
+        ) -> Result<(), CniError> {
+            let n = self.fail_calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Err(CniError::new(
+                    CNI_ERR_IO_FAILURE,
+                    "transient netns error",
+                    "busy",
+                ))
+            } else {
+                Err(CniError::new(
+                    CNI_ERR_UNKNOWN_CONTAINER,
+                    "interface already absent",
+                    "not found",
+                ))
+            }
+        }
+    }
+
+    let dir = unique_temp_dir("keepalive-del-err");
+    let now = Arc::new(AtomicU64::new(1_700_000_000));
+    let clock: os_cni::ipam::ClockFn = {
+        let now = Arc::clone(&now);
+        Arc::new(move || now.load(Ordering::SeqCst))
+    };
+    let grant = node_grant("u1000", "node-a");
+    let store = Arc::new(MemoryClusterStore::new("default"));
+    let plugin = OsCniPlugin::new(Arc::clone(&store), grant.clone()).with_clock(Arc::clone(&clock));
+    let _lock = KeepaliveLock::acquire(&dir).unwrap();
+    let cfg = base_config_json(&dir, r#""cidr":"10.65.0.0/29""#);
+    plugin
+        .execute(&cni_env("ADD", "pod-flaky", "eth0", "/run/netns/flaky"), &cfg)
+        .await
+        .unwrap();
+
+    // Revoke lease so keepalive attempts to fence immediately.
+    let desc = load_attachment(&dir, "u1000", "default", "pod-flaky", "eth0")
+        .unwrap()
+        .unwrap();
+    store
+        .rpc(
+            &grant,
+            ClusterCall::LeaseRevoke {
+                lease_id: desc.lease_id,
+            },
+            now.load(Ordering::SeqCst),
+        )
+        .await
+        .unwrap();
+
+    let driver = Arc::new(FlakyDeleteDriver {
+        fail_calls: AtomicUsize::new(0),
+    });
+    let fenced_cb = Arc::new(AtomicUsize::new(0));
+    let mut keeper = CniLeaseKeeper::new(
+        Arc::clone(&store),
+        grant,
+        dir.clone(),
+        "u1000".into(),
+        "node-a".into(),
+        driver,
+    )
+    .with_clock(clock)
+    .with_fence_callback({
+        let fenced_cb = Arc::clone(&fenced_cb);
+        Arc::new(move |_| {
+            fenced_cb.fetch_add(1, Ordering::SeqCst);
+        })
+    });
+
+    // First tick: transient IO failure from delete_interface MUST propagate and preserve descriptor!
+    let err = keeper.reconcile_once().await.unwrap_err();
+    assert_eq!(err.code, CNI_ERR_IO_FAILURE);
+    assert_eq!(fenced_cb.load(Ordering::SeqCst), 0);
+    assert!(
+        load_attachment(&dir, "u1000", "default", "pod-flaky", "eth0")
+            .unwrap()
+            .is_some(),
+        "descriptor must remain on disk so next tick retries fencing"
+    );
+
+    // Second tick: NotFound (CNI_ERR_UNKNOWN_CONTAINER) allows descriptor cleanup and completes fence.
+    let rep = keeper.reconcile_once().await.unwrap();
+    assert_eq!(rep.fenced, vec!["pod-flaky".to_string()]);
+    assert_eq!(fenced_cb.load(Ordering::SeqCst), 1);
+    assert!(
+        load_attachment(&dir, "u1000", "default", "pod-flaky", "eth0")
+            .unwrap()
+            .is_none()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -84,18 +84,36 @@ export class MountRelay {
       this.closeSession(sessionId, 'ESTALE');
       return false;
     }
+    if (state.revalidating) return await state.revalidating;
     if (!force && now - (state.lastCheck ?? 0) < REVALIDATE_INTERVAL_MS) return true;
-    state.lastCheck = now;
-    const revoked = await this.checkRevocations([grant.owner, state.peer]);
-    if (grant.owner?.cred_hash && revoked.has(grant.owner.cred_hash)) {
-      await this.finish('EACCES');
-      return false;
-    }
-    if (state.peer?.cred_hash && revoked.has(state.peer.cred_hash)) {
-      this.closeSession(sessionId, 'EACCES');
-      return false;
-    }
-    return true;
+    const check = (async () => {
+      try {
+        const revoked = await this.checkRevocations([grant.owner, state.peer]);
+        if (this.sessions.get(sessionId) !== state) return false;
+        const after = Date.now();
+        if (after >= state.expires || after >= grant.expires || after >= credDeadlineMs(grant.owner) || after >= credDeadlineMs(state.peer)) {
+          this.closeSession(sessionId, 'ESTALE');
+          return false;
+        }
+        if (grant.owner?.cred_hash && revoked.has(grant.owner.cred_hash)) {
+          await this.finish('EACCES');
+          return false;
+        }
+        if (state.peer?.cred_hash && revoked.has(state.peer.cred_hash)) {
+          this.closeSession(sessionId, 'EACCES');
+          return false;
+        }
+        state.lastCheck = after;
+        return true;
+      } catch {
+        this.closeSession(sessionId, 'EIO');
+        return false;
+      } finally {
+        if (state.revalidating === check) state.revalidating = null;
+      }
+    })();
+    state.revalidating = check;
+    return await check;
   }
   async scheduleNextAlarm(grant) {
     let next = Math.min(grant.expires, credDeadlineMs(grant.owner));
@@ -276,26 +294,30 @@ export class MountRelay {
     server.binaryType = 'arraybuffer';
     server.accept(); state.sockets.set(role, server);
     let signals = 0, window = Date.now();
+    let queue = Promise.resolve();
     server.addEventListener('message', event => {
-      void (async () => {
+      const data = event.data;
+      queue = queue.then(async () => {
         try {
+          if (this.sessions.get(session) !== state) return;
           if (Date.now() >= Math.min(grant.expires, state.expires)) { this.closeSession(session, 'ESTALE'); return; }
           if (!(await this.revalidateSession(grant, session, false))) return;
+          if (this.sessions.get(session) !== state) return;
           const other = state.sockets.get(role === 'owner' ? 'target' : 'owner');
-          if (event.data instanceof ArrayBuffer) {
-            if (!other || event.data.byteLength > FRAME_MAX + 4) throw bad('EIO');
-            other.send(event.data); return;
+          if (data instanceof ArrayBuffer) {
+            if (!other || data.byteLength > FRAME_MAX + 4) throw bad('EIO');
+            other.send(data); return;
           }
-          if (typeof event.data !== 'string' || event.data.length > FRAME_MAX) throw bad('E2BIG');
-          const message = JSON.parse(event.data);
+          if (typeof data !== 'string' || data.length > FRAME_MAX) throw bad('E2BIG');
+          const message = JSON.parse(data);
           if (!other) throw bad('ENODEV');
           if (message.type === 'signal') {
             if (Date.now() - window > 60000) { signals = 0; window = Date.now(); }
-            if (event.data.length > 32768 || ++signals > 128) throw bad('E2BIG');
+            if (data.length > 32768 || ++signals > 128) throw bad('E2BIG');
           } else if (!((role === 'target' && message.type === 'request') || (role === 'owner' && message.type === 'reply'))) throw bad('EACCES');
-          other.send(event.data);
+          other.send(data);
         } catch { this.closeSession(session, 'EIO'); }
-      })();
+      });
     });
     server.addEventListener('close', () => this.closeSession(session, 'ENODEV')); server.addEventListener('error', () => this.closeSession(session, 'ENODEV'));
     if (state.sockets.size === 2) {
@@ -326,6 +348,7 @@ export class MountRelay {
     for (const sessionId of [...this.sessions.keys()]) {
       await this.revalidateSession(grant, sessionId, true);
     }
-    if (!grant.closed) await this.scheduleNextAlarm(grant);
+    const latest = await this.state.storage.get('export');
+    if (latest && !latest.closed) await this.scheduleNextAlarm(latest);
   }
 }

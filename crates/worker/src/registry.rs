@@ -1122,10 +1122,12 @@ async fn handle_monolithic_upload(
         let RegistryReply::MonolithicReady {
             already_sealed,
             etag: existing_etag,
+            pin_id,
         } = ready
         else {
             return Err(oci_err(500, "UNKNOWN", "unexpected begin reply"));
         };
+        let skipped_put = already_sealed && existing_etag.is_some();
         let hash = Rc::new(RefCell::new(Sha256::new()));
         let etag = if size == 0 {
             let actual: [u8; 32] = Sha256::new().finalize().into();
@@ -1210,6 +1212,8 @@ async fn handle_monolithic_upload(
                 digest: hex.into(),
                 size,
                 etag,
+                pin_id,
+                already_sealed: skipped_put,
             },
         )
         .await?;
@@ -1261,6 +1265,7 @@ async fn handle_monolithic_upload(
     let RegistryReply::MonolithicReady {
         already_sealed,
         etag: existing_etag,
+        pin_id,
     } = ready
     else {
         if !part_keys.is_empty() {
@@ -1268,6 +1273,13 @@ async fn handle_monolithic_upload(
         }
         return Err(oci_err(500, "UNKNOWN", "unexpected begin reply"));
     };
+    if already_sealed && existing_etag.is_none() {
+        if !part_keys.is_empty() {
+            let _ = bucket.delete_multiple(part_keys).await;
+        }
+        return Err(oci_err(400, "DIGEST_INVALID", "digest mismatch"));
+    }
+    let skipped_put = already_sealed && existing_etag.is_some();
     let etag = if let Some(et) = existing_etag.filter(|_| already_sealed) {
         et
     } else if added == 0 {
@@ -1310,6 +1322,8 @@ async fn handle_monolithic_upload(
             digest: hex.into(),
             size: added,
             etag,
+            pin_id,
+            already_sealed: skipped_put,
         },
     )
     .await?;
@@ -1889,6 +1903,7 @@ async fn handle_upload_finalize(
     };
 
     let key = pack_key(&live.grant.tenant, &PackId(hex.to_string()));
+    let skipped_put = already_sealed && existing_etag.is_some();
     let etag = if let Some(et) = existing_etag.filter(|_| already_sealed) {
         et
     } else if total_size == 0 {
@@ -1923,6 +1938,7 @@ async fn handle_upload_finalize(
             digest: hex.into(),
             total_size,
             etag,
+            already_sealed: skipped_put,
         },
     )
     .await?;

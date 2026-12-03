@@ -2822,13 +2822,15 @@ pub(crate) fn collect(db: &mut Db, retain: u64) -> VResult<CowfsGcResp> {
     m.packs
         .extend(strings(db, "SELECT pack_id v FROM staging_pins", vec![]));
     let vol_live_packs = m.packs.clone();
-    // Cross-boundary GC safety: live OCI registry manifest refs + grace-window repo blobs pin
-    // shared `t/{tenant}/packs/{hex}` objects against volume GC.
+    // Cross-boundary GC safety: live OCI registry manifest refs, grace-window repo/blob rows,
+    // and active registry staging pins protect shared `t/{tenant}/packs/{hex}` objects and
+    // `registry_blobs` metadata against concurrent GC.
     let reg_live_blobs: HashSet<String> = strings(
         db,
         "SELECT ref_digest v FROM registry_manifest_refs WHERE ref_kind='blob'
          UNION SELECT digest v FROM registry_repo_blobs WHERE created_at>?1
-         UNION SELECT digest v FROM registry_blobs WHERE status!='deleting' AND created_at>?1",
+         UNION SELECT digest v FROM registry_blobs WHERE status!='deleting' AND created_at>?1
+         UNION SELECT pack_id v FROM staging_pins WHERE volume='__registry__'",
         vec![int(old)],
     )
     .into_iter()

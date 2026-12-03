@@ -1355,6 +1355,48 @@ fn same_inode(target: &Path, stage: &Path) -> CsiResult<bool> {
     Ok((dst.dev(), dst.ino()) == (src.dev(), src.ino()))
 }
 
+fn tmp_bind_path(state_dir: &Path, target_path: &Path) -> PathBuf {
+    state_dir
+        .join("tmp-bind")
+        .join(sha256_hex(&target_path.to_string_lossy()))
+}
+
+/// Fail-closed cleanup of the private staged bind-mount path for `target_path`.
+/// Repeatedly unmounts `tmp_mount` while it remains a mountpoint and removes the directory
+/// so crash/retry/unpublish never leaks a staged mount or stacks bind mounts on retry.
+fn cleanup_tmp_bind(state_dir: &Path, target_path: &Path) -> CsiResult<()> {
+    let tmp_mount = tmp_bind_path(state_dir, target_path);
+    let tmp_c = CString::new(tmp_mount.as_os_str().as_bytes())
+        .map_err(|e| CsiError::invalid_argument(format!("invalid tmp-bind path: {e}")))?;
+    const MAX_UNMOUNTS: usize = 64;
+    for _ in 0..MAX_UNMOUNTS {
+        if !is_mountpoint(&tmp_mount)? {
+            break;
+        }
+        if unsafe { libc::umount(tmp_c.as_ptr()) } != 0 {
+            return Err(CsiError::internal(format!(
+                "cleanup staged tmp-bind unmount {}: {}",
+                tmp_mount.display(),
+                std::io::Error::last_os_error()
+            )));
+        }
+    }
+    if is_mountpoint(&tmp_mount)? {
+        return Err(CsiError::internal(format!(
+            "staged tmp-bind mount remained active after unmount: {}",
+            tmp_mount.display()
+        )));
+    }
+    match std::fs::remove_dir(&tmp_mount) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(CsiError::internal(format!(
+            "remove staged tmp-bind dir {}: {e}",
+            tmp_mount.display()
+        ))),
+    }
+}
+
 /// CSI v1.9 Node plugin generic over `ClusterStore`.
 pub struct OsCsiNode<C: ClusterStore + Send + Sync + 'static> {
     store: Arc<C>,
@@ -2318,8 +2360,10 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                         }
                     }
                     PublicationState::Publishing => {
-                        // Recover from a prior mid-publish crash by cleaning up any partial mount
-                        // owned by this publication before redoing atomic staged bind-mount.
+                        // Recover from a prior mid-publish crash by cleaning up any staged
+                        // tmp-bind mount and partial target mount owned by this publication
+                        // before redoing atomic staged bind-mount.
+                        cleanup_tmp_bind(&self.cfg.state_dir, &target_path)?;
                         if is_mountpoint(&target_path)? {
                             if !same_inode(&target_path, &desc.staging_target_path)? {
                                 return Err(CsiError::failed_precondition(
@@ -2352,8 +2396,9 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
             // and MS_RDONLY BEFORE exposing at `target_path` via atomic MS_MOVE so a workload can
             // NEVER observe a transient RW mount on an RO publish request!
             let tmp_root = self.cfg.state_dir.join("tmp-bind");
-            let tmp_mount = tmp_root.join(sha256_hex(&target_path.to_string_lossy()));
+            let tmp_mount = tmp_bind_path(&self.cfg.state_dir, &target_path);
             let setup_res = (|| -> CsiResult<()> {
+                cleanup_tmp_bind(&self.cfg.state_dir, &target_path)?;
                 std::fs::create_dir_all(&tmp_mount)
                     .map_err(|e| CsiError::internal(format!("create private bind dir: {e}")))?;
                 let _ =
@@ -2446,24 +2491,34 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                     }
                     Ok(())
                 };
-                if let Err(e) = configure_and_move() {
-                    let _ = unsafe { libc::umount(tmp_c.as_ptr()) };
-                    let _ = std::fs::remove_dir(&tmp_mount);
-                    return Err(e);
-                }
-                let _ = std::fs::remove_dir(&tmp_mount);
+                configure_and_move()?;
+                cleanup_tmp_bind(&self.cfg.state_dir, &target_path)?;
                 desc.mount_id = current_mount_id(&target_path)?;
                 desc.state = PublicationState::Published;
                 self.persist_published_descriptor(&desc)
             })();
             if let Err(e) = setup_res {
-                if is_mountpoint(&target_path).unwrap_or(false) {
-                    let dst = CString::new(target_path.as_os_str().as_bytes()).unwrap();
-                    if unsafe { libc::umount(dst.as_ptr()) } != 0 {
-                        // Keep `Publishing` descriptor on disk so retry/unpublish can reconcile it.
+                if let Err(clean_err) = cleanup_tmp_bind(&self.cfg.state_dir, &target_path) {
+                    // Keep `Publishing` descriptor on disk so retry/unpublish can reconcile it.
+                    return Err(CsiError::internal(format!(
+                        "{e}, rollback tmp-bind cleanup: {clean_err}"
+                    )));
+                }
+                match is_mountpoint(&target_path) {
+                    Ok(true) => {
+                        let dst = CString::new(target_path.as_os_str().as_bytes()).unwrap();
+                        if unsafe { libc::umount(dst.as_ptr()) } != 0 {
+                            // Keep `Publishing` descriptor on disk so retry/unpublish can reconcile it.
+                            return Err(CsiError::internal(format!(
+                                "{e}, rollback unmount: {}",
+                                std::io::Error::last_os_error()
+                            )));
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(mp_err) => {
                         return Err(CsiError::internal(format!(
-                            "{e}, rollback unmount: {}",
-                            std::io::Error::last_os_error()
+                            "{e}, rollback mountpoint check: {mp_err}"
                         )));
                     }
                 }
@@ -2515,6 +2570,7 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                         "target is still mounted without a publication descriptor",
                     ));
                 }
+                cleanup_tmp_bind(&self.cfg.state_dir, &target_path)?;
                 return Ok(NodeUnpublishVolumeResponse {});
             };
             if desc.volume_id != req.volume_id || desc.node_id != self.cfg.node_id {
@@ -2606,6 +2662,7 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                     )));
                 }
             }
+            cleanup_tmp_bind(&self.cfg.state_dir, &target_path)?;
             std::fs::remove_file(descriptor_path(&self.cfg.state_dir, &target_path))
                 .map_err(|e| CsiError::internal(e.to_string()))?;
             Ok(NodeUnpublishVolumeResponse {})
@@ -2681,5 +2738,40 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                 accessible_topology: Some(Topology { segments }),
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tmp_bind_tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_tmp_bind_removes_stale_dir_and_fails_closed_when_unremovable() {
+        let dir = std::env::temp_dir().join(format!(
+            "os-csi-tmp-bind-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_dir = dir.join("state");
+        let target_path = dir.join("pods/pod-1/vol");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        // Missing tmp-bind dir is a clean no-op.
+        cleanup_tmp_bind(&state_dir, &target_path).unwrap();
+
+        // Empty stale tmp-bind dir is removed cleanly.
+        let tmp_mount = tmp_bind_path(&state_dir, &target_path);
+        std::fs::create_dir_all(&tmp_mount).unwrap();
+        assert!(tmp_mount.exists());
+        cleanup_tmp_bind(&state_dir, &target_path).unwrap();
+        assert!(!tmp_mount.exists());
+
+        // Non-empty / unremovable tmp-bind dir fails closed instead of silently ignoring.
+        std::fs::create_dir_all(&tmp_mount).unwrap();
+        std::fs::write(tmp_mount.join("busy"), b"x").unwrap();
+        let err = cleanup_tmp_bind(&state_dir, &target_path).unwrap_err();
+        assert_eq!(err.code, crate::CsiStatusCode::Internal);
+        assert!(tmp_mount.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

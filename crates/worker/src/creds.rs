@@ -1517,42 +1517,14 @@ pub async fn internal(
             })?
         }
         "/internal/relay-check" => {
-            #[derive(Deserialize)]
-            struct RelayCheckItem {
-                ns: String,
-                cred_hash: String,
-                instance_id: String,
-            }
-            #[derive(Deserialize)]
-            struct RelayCheckReq {
-                items: Vec<RelayCheckItem>,
-            }
             let Ok(asked) = req.json::<RelayCheckReq>().await else {
                 return Ok(Some(Reply::error("Invalid relay check request", 400)));
             };
             if asked.items.len() > 64 {
                 return Ok(Some(Reply::error("Relay check batch too large", 413)));
             }
-            transact(state, move |db| {
-                let now = auth::now();
-                let mut revoked = Vec::new();
-                for item in asked.items {
-                    let ok = item.ns.starts_with("session.")
-                        && cred_ns_alive(db, &item.ns, now)
-                        && db
-                            .credential_of(&item.cred_hash, &item.ns)
-                            .is_some_and(|c| {
-                                c.check_relay().is_ok()
-                                    && c.instance_id().as_deref() == Some(item.instance_id.as_str())
-                                    && !os_core::permissions::is_guest_id(c.uid)
-                                    && db.user_by_id(c.uid).is_some_and(|(_, u)| !u.locked)
-                            });
-                    if !ok {
-                        revoked.push(item.cred_hash);
-                    }
-                }
-                (Reply::ok(json!({ "revoked": revoked })), false)
-            })?
+            let now = auth::now();
+            transact(state, move |db| relay_check_in_db(db, &asked.items, now))?
         }
         "/internal/service-auth/mint" => {
             #[derive(Deserialize)]
@@ -1670,38 +1642,7 @@ pub async fn internal(
             };
             let now = auth::now();
             transact(state, move |db| {
-                let mut revoked = Vec::new();
-                for hash in &asked.hashes {
-                    if let Some(cred) = db.credential_of(hash, &asked.ns) {
-                        if let Some(sc) = cred.scope()
-                            && !crate::iam::check_scope_policy_epoch(db, &sc)
-                        {
-                            db.revoke(&asked.ns, hash);
-                            revoked.push(hash.clone());
-                            continue;
-                        }
-                        if cred.is_service_account() {
-                            revoked.push(hash.clone());
-                            continue;
-                        }
-                        let max_exp = cred.max_expires().unwrap_or(u64::MAX);
-                        if now >= max_exp {
-                            db.revoke(&asked.ns, hash);
-                            revoked.push(hash.clone());
-                            continue;
-                        }
-                        let deadline = now.saturating_add(abi::PROCESS_TOKEN_TTL).min(max_exp);
-                        db.run(
-                            "UPDATE credentials SET expires = ? WHERE ns = ? AND token = ?",
-                            vec![int(deadline), text(&asked.ns), text(hash)],
-                        );
-                        db.set_expiry("credential", hash, deadline);
-                        crate::fds::renew(self_db_ref(db), &cred.session(), now);
-                    } else {
-                        revoked.push(hash.clone());
-                    }
-                }
-                (Reply::ok(json!({ "revoked": revoked })), true)
+                renew_service_creds_in_db(db, &asked.ns, &asked.hashes, now)
             })?
         }
         "/internal/service-auth/mint-bootstrap" => {
@@ -2363,6 +2304,73 @@ fn derive_service_cred_in_db(db: &mut Db, asked: DeriveAsked, now: u64) -> (Repl
     )
 }
 
+#[derive(Deserialize)]
+struct RelayCheckItem {
+    ns: String,
+    cred_hash: String,
+    instance_id: String,
+}
+
+#[derive(Deserialize)]
+struct RelayCheckReq {
+    items: Vec<RelayCheckItem>,
+}
+
+fn relay_check_in_db(db: &Db, items: &[RelayCheckItem], now: u64) -> (Reply, bool) {
+    let mut revoked = Vec::new();
+    for item in items {
+        let ok = item.ns.starts_with("session.")
+            && cred_ns_alive(db, &item.ns, now)
+            && db
+                .credential_of(&item.cred_hash, &item.ns)
+                .is_some_and(|c| relay_allowed(db, &c, Some(item.instance_id.as_str())));
+        if !ok {
+            revoked.push(item.cred_hash.clone());
+        }
+    }
+    (Reply::ok(json!({ "revoked": revoked })), false)
+}
+
+fn renew_service_creds_in_db(db: &mut Db, ns: &str, hashes: &[String], now: u64) -> (Reply, bool) {
+    let mut revoked = Vec::new();
+    let mut deadlines = serde_json::Map::new();
+    for hash in hashes {
+        if let Some(cred) = db.credential_of(hash, ns) {
+            if let Some(sc) = cred.scope()
+                && !crate::iam::check_scope_policy_epoch(db, &sc)
+            {
+                db.revoke(ns, hash);
+                revoked.push(hash.clone());
+                continue;
+            }
+            if cred.is_service_account() {
+                revoked.push(hash.clone());
+                continue;
+            }
+            let max_exp = cred.max_expires().unwrap_or(u64::MAX);
+            if now >= max_exp {
+                db.revoke(ns, hash);
+                revoked.push(hash.clone());
+                continue;
+            }
+            let deadline = now.saturating_add(abi::PROCESS_TOKEN_TTL).min(max_exp);
+            db.run(
+                "UPDATE credentials SET expires = ? WHERE ns = ? AND token = ?",
+                vec![int(deadline), text(ns), text(hash)],
+            );
+            db.set_expiry("credential", hash, deadline);
+            crate::fds::renew(self_db_ref(db), &cred.session(), now);
+            deadlines.insert(hash.clone(), json!(deadline));
+        } else {
+            revoked.push(hash.clone());
+        }
+    }
+    (
+        Reply::ok(json!({ "revoked": revoked, "deadlines": deadlines })),
+        true,
+    )
+}
+
 fn self_db_ref(db: &mut Db) -> &mut Db {
     db
 }
@@ -2703,5 +2711,200 @@ mod persisted_tests {
             ttl_reply.body["expires"].as_u64(),
             Some(now + abi::PROCESS_TOKEN_TTL)
         );
+    }
+
+    #[test]
+    fn service_auth_renew_preserves_hard_expires_in_machine_and_fails_closed_on_missing_deadlines() {
+        let mut auth_db = Db::test_authority();
+        crate::test_sql::user(&mut auth_db, 7, "operator");
+        crate::test_sql::enrolled_node(&mut auth_db, 7);
+        let now = auth::now();
+        let ns = "node.enrolled";
+        let parent_hash = auth::token_hash("node-token");
+        auth_db.run(
+            "UPDATE credentials SET expires = ? WHERE token = ? AND ns = ?",
+            vec![int(now + abi::PROCESS_TOKEN_TTL), text(&parent_hash), text(ns)],
+        );
+
+        let short_raw = "short-attempt-token";
+        let short_hash = auth::token_hash(short_raw);
+        let (reply, commit) = derive_service_cred_in_db(
+            &mut auth_db,
+            DeriveAsked {
+                ns: ns.into(),
+                instance_id: "inst".into(),
+                parent_hash: parent_hash.clone(),
+                new_hash: short_hash.clone(),
+                scope: RemoteScope::full(),
+                cloud_access: false,
+                umask: None,
+                cgroup: Some("/services/kubelet/wl-1/attempt-1".into()),
+                revoke_parent: false,
+                requested_expires: Some(now + 90),
+            },
+            now,
+        );
+        assert_eq!(reply.status, 200);
+        assert!(commit);
+        assert_eq!(reply.body["expires"].as_u64(), Some(now + 90));
+
+        // Second token near MAX_NODE_CREDENTIAL_LIFETIME ceiling (120s left).
+        let cap_raw = "lineage-cap-token";
+        let cap_hash = auth::token_hash(cap_raw);
+        let (cap_reply, _) = derive_service_cred_in_db(
+            &mut auth_db,
+            DeriveAsked {
+                ns: ns.into(),
+                instance_id: "inst".into(),
+                parent_hash: parent_hash.clone(),
+                new_hash: cap_hash.clone(),
+                scope: RemoteScope::full(),
+                cloud_access: false,
+                umask: None,
+                cgroup: Some("/services/kubelet/wl-2".into()),
+                revoke_parent: false,
+                requested_expires: None,
+            },
+            now,
+        );
+        assert_eq!(cap_reply.status, 200);
+        let cap_started = now.saturating_sub(MAX_NODE_CREDENTIAL_LIFETIME - 120);
+        auth_db.run(
+            "UPDATE credentials SET started = ?, expires = ? WHERE token = ? AND ns = ?",
+            vec![int(cap_started), int(now + 120), text(&cap_hash), text(ns)],
+        );
+
+        // Set up Machine DO with attached instance and both tokens + active net stream.
+        let mut machine_db = Db::testing(&[]);
+        crate::procs::create(&mut machine_db).unwrap();
+        let proof = "host-proof-secret-1234";
+        machine_db
+            .attach_instance(ns, "inst", "node-1", proof, now)
+            .unwrap();
+        let scope_json = serde_json::to_string(&RemoteScope::full()).unwrap();
+        machine_db.run(
+            "INSERT INTO service_tokens VALUES(?, ?, 'inst', 7, 7, 'lin-1', '/services/kubelet/wl-1/attempt-1', ?, 0, ?)",
+            vec![text(&short_hash), text(ns), text(&scope_json), int(now + 90)],
+        );
+        machine_db.run(
+            "INSERT INTO service_tokens VALUES(?, ?, 'inst', 7, 7, 'lin-2', '/services/kubelet/wl-2', ?, 0, ?)",
+            vec![text(&cap_hash), text(ns), text(&scope_json), int(now + 120)],
+        );
+
+        // Renew through OsAuthority -> Machine DO.
+        let owned = machine_db
+            .collect_owned_tokens(
+                ns,
+                "inst",
+                proof,
+                &[short_raw.to_string(), cap_raw.to_string()],
+                now,
+            )
+            .unwrap();
+        assert_eq!(owned.len(), 2);
+        let hashes: Vec<String> = owned.iter().map(|(_, h)| h.clone()).collect();
+        let (renew_reply, renew_commit) = renew_service_creds_in_db(&mut auth_db, ns, &hashes, now);
+        assert_eq!(renew_reply.status, 200);
+        assert!(renew_commit);
+        assert_eq!(renew_reply.body["deadlines"][&short_hash].as_u64(), Some(now + 90));
+        assert_eq!(renew_reply.body["deadlines"][&cap_hash].as_u64(), Some(now + 120));
+
+        let (live_deadlines, dead_hashes, revoked_raw) =
+            crate::machine::resolve_renewal_deadlines(&owned, &renew_reply.body, now);
+        assert!(dead_hashes.is_empty());
+        assert!(revoked_raw.is_empty());
+        machine_db
+            .commit_instance_renewal(ns, "inst", proof, &live_deadlines, &dead_hashes, now)
+            .unwrap();
+
+        // Machine DO MUST preserve exact deadlines (NEVER extend to now + PROCESS_TOKEN_TTL).
+        assert_eq!(
+            machine_db.service_token_by_hash(ns, &short_hash, now).unwrap().expires,
+            now + 90
+        );
+        assert_eq!(
+            machine_db.service_token_by_hash(ns, &cap_hash, now).unwrap().expires,
+            now + 120
+        );
+
+        // Pre-issued net stream cannot continue past hard_expires (now + 90), well before +3600s.
+        let quota = abi::net_ctl::NetQuota::default();
+        machine_db
+            .reserve_net_ticket(
+                ns,
+                "inst",
+                &short_hash,
+                7,
+                "ticket-1",
+                "stream-1",
+                "example.com",
+                443,
+                "tls",
+                &quota,
+                &scope_json,
+                now,
+            )
+            .unwrap();
+        machine_db
+            .consume_net_ticket(ns, "ticket-1", now + 10)
+            .unwrap();
+        assert!(
+            machine_db
+                .charge_net_stream(ns, "stream-1", &short_hash, 128, 0, now + 89, (now + 89) * 1000)
+                .is_ok()
+        );
+        assert_eq!(
+            machine_db
+                .charge_net_stream(ns, "stream-1", &short_hash, 128, 0, now + 90, (now + 90) * 1000)
+                .unwrap_err()
+                .errno,
+            Errno::EPERM
+        );
+        assert!(machine_db.service_token_by_hash(ns, &short_hash, now + 90).is_none());
+
+        // Missing hash from authority `deadlines` MUST fail closed and drop the token in Machine.
+        let partial_reply = json!({
+            "revoked": [],
+            "deadlines": {
+                &cap_hash: now + 120,
+            }
+        });
+        let (live2, dead2, rev2) =
+            crate::machine::resolve_renewal_deadlines(&owned, &partial_reply, now);
+        assert_eq!(live2, vec![(cap_hash.clone(), now + 120)]);
+        assert_eq!(dead2, vec![short_hash.clone()]);
+        assert_eq!(rev2, vec![short_raw.to_string()]);
+        machine_db
+            .commit_instance_renewal(ns, "inst", proof, &live2, &dead2, now)
+            .unwrap();
+        assert!(machine_db.service_token_by_hash(ns, &short_hash, now).is_none());
+        assert_eq!(
+            machine_db.service_token_by_hash(ns, &cap_hash, now).unwrap().expires,
+            now + 120
+        );
+    }
+
+    #[test]
+    fn relay_check_delegates_to_relay_allowed_for_parity() {
+        let mut db = Db::test_authority();
+        crate::test_sql::user(&mut db, 7, "human");
+        // Browser credential with namespace_id set is rejected by relay_allowed.
+        let mut scoped = RemoteScope::full();
+        scoped.namespace_id = Some("ns:default:prod".into());
+        crate::test_sql::browser(&mut db, 7, &scoped);
+        let cred = resolve_service_cred(&db, "secret", false, "").unwrap();
+        let (reply, commit) = relay_check_in_db(
+            &db,
+            &[RelayCheckItem {
+                ns: cred.ns.clone(),
+                cred_hash: cred.token.clone(),
+                instance_id: "inst".into(),
+            }],
+            auth::now(),
+        );
+        assert_eq!(reply.status, 200);
+        assert!(!commit);
+        let revoked: Vec<String> = serde_json::from_value(reply.body["revoked"].clone()).unwrap();
+        assert_eq!(revoked, vec![cred.token]);
     }
 }

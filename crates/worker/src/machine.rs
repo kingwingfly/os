@@ -903,7 +903,8 @@ impl Machine {
                     }
                 }
                 let mut dead_hashes = Vec::new();
-                if !owned.is_empty() {
+                let mut live_deadlines = Vec::new();
+                let post_now = if !owned.is_empty() {
                     let hashes: Vec<String> = owned.iter().map(|(_, h)| h.clone()).collect();
                     let val = match self
                         .call_authority(
@@ -917,29 +918,25 @@ impl Machine {
                         Ok(v) => v,
                         Err(err) => return auth_error_response(&err),
                     };
-                    dead_hashes =
-                        serde_json::from_value(val["revoked"].clone()).unwrap_or_default();
-                    for (raw, hash) in &owned {
-                        if dead_hashes.contains(hash) {
-                            revoked_raw.push(raw.clone());
-                        }
-                    }
-                }
-                let live_hashes: Vec<String> = owned
-                    .iter()
-                    .filter(|(_, h)| !dead_hashes.contains(h))
-                    .map(|(_, h)| h.clone())
-                    .collect();
+                    let post_now = auth::now();
+                    let (live, dead, extra_revoked) =
+                        resolve_renewal_deadlines(&owned, &val, post_now);
+                    live_deadlines = live;
+                    dead_hashes = dead;
+                    revoked_raw.extend(extra_revoked);
+                    post_now
+                } else {
+                    auth::now()
+                };
                 let ns_c = ns.clone();
                 let inst_c = renew.instance_id.clone();
                 let proof_c = renew.host_proof.clone();
-                let post_now = auth::now();
                 let commit_res = transact(&self.state, move |db| {
                     let r = db.commit_instance_renewal(
                         &ns_c,
                         &inst_c,
                         &proof_c,
-                        &live_hashes,
+                        &live_deadlines,
                         &dead_hashes,
                         post_now,
                     );
@@ -1135,6 +1132,49 @@ impl Machine {
             let _ = self.state.storage().set_alarm(at).await;
         }
     }
+}
+
+/// Parse `OsAuthority`'s `/internal/service-auth/renew` reply into `(live_deadlines, dead_hashes,
+/// revoked_raw)`. Fails closed on any owned token that is marked revoked, absent from `deadlines`,
+/// has a non-future deadline (`<= post_now`), or if the reply payload is malformed.
+pub(crate) fn resolve_renewal_deadlines(
+    owned: &[(String, String)],
+    reply: &Value,
+    post_now: u64,
+) -> (Vec<(String, u64)>, Vec<String>, Vec<String>) {
+    let Ok(mut dead_hashes) = serde_json::from_value::<Vec<String>>(reply["revoked"].clone()) else {
+        let dead = owned.iter().map(|(_, h)| h.clone()).collect();
+        let rev = owned.iter().map(|(r, _)| r.clone()).collect();
+        return (Vec::new(), dead, rev);
+    };
+    let Ok(deadlines) =
+        serde_json::from_value::<BTreeMap<String, u64>>(reply["deadlines"].clone())
+    else {
+        for (_, hash) in owned {
+            if !dead_hashes.contains(hash) {
+                dead_hashes.push(hash.clone());
+            }
+        }
+        let rev = owned.iter().map(|(r, _)| r.clone()).collect();
+        return (Vec::new(), dead_hashes, rev);
+    };
+    let mut live_deadlines = Vec::new();
+    let mut revoked_raw = Vec::new();
+    for (raw, hash) in owned {
+        if dead_hashes.contains(hash) {
+            revoked_raw.push(raw.clone());
+        } else if let Some(&deadline) = deadlines.get(hash)
+            && deadline > post_now
+        {
+            live_deadlines.push((hash.clone(), deadline));
+        } else {
+            if !dead_hashes.contains(hash) {
+                dead_hashes.push(hash.clone());
+            }
+            revoked_raw.push(raw.clone());
+        }
+    }
+    (live_deadlines, dead_hashes, revoked_raw)
 }
 
 fn auth_error_response(err: &Error) -> Result<Response> {

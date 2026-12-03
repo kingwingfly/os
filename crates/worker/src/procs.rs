@@ -450,28 +450,34 @@ impl Db {
         Ok(owned)
     }
 
-    /// Commit an instance lease & token renewal ONLY AFTER `OsAuthority` confirmed live tokens.
+    /// Commit an instance lease & token renewal ONLY AFTER `OsAuthority` confirmed live tokens
+    /// and their clamped expiration deadlines.
     pub fn commit_instance_renewal(
         &mut self,
         ns: &str,
         instance_id: &str,
         host_proof: &str,
-        live_hashes: &[String],
+        live_deadlines: &[(String, u64)],
         dead_hashes: &[String],
         now: u64,
     ) -> Result<(), Error> {
         self.verify_instance(ns, instance_id, host_proof, now)?;
         let inst_expires = now.saturating_add(INSTANCE_LEASE_SECONDS);
-        let tok_expires = now.saturating_add(abi::PROCESS_TOKEN_TTL);
+        let max_tok_expires = now.saturating_add(abi::PROCESS_TOKEN_TTL);
         self.run(
             "UPDATE instances SET expires = ?, updated = ? WHERE instance_id = ? AND ns = ?",
             vec![int(inst_expires), int(now), text(instance_id), text(ns)],
         );
-        for hash in live_hashes {
-            self.run(
-                "UPDATE service_tokens SET expires = ? WHERE token_hash = ? AND ns = ? AND instance_id = ?",
-                vec![int(tok_expires), text(hash), text(ns), text(instance_id)],
-            );
+        for (hash, deadline) in live_deadlines {
+            let clamped = (*deadline).min(max_tok_expires);
+            if clamped <= now {
+                self.drop_service_token_hash(ns, hash);
+            } else {
+                self.run(
+                    "UPDATE service_tokens SET expires = ? WHERE token_hash = ? AND ns = ? AND instance_id = ?",
+                    vec![int(clamped), text(hash), text(ns), text(instance_id)],
+                );
+            }
         }
         for hash in dead_hashes {
             self.drop_service_token_hash(ns, hash);

@@ -10,9 +10,9 @@
 use crate::ipam::{ClockFn, system_clock_secs};
 use crate::netns::NetnsDriver;
 use crate::spec::{
-    CNI_ERR_IO_FAILURE, CNI_ERR_TRY_AGAIN_LATER, CniAttachmentDescriptor, CniError,
-    attachment_lock, list_scoped_attachments, load_attachment, remove_attachment,
-    validate_no_symlinks_on_existing_path, validate_path_no_traversal,
+    CNI_ERR_IO_FAILURE, CNI_ERR_TRY_AGAIN_LATER, CNI_ERR_UNKNOWN_CONTAINER,
+    CniAttachmentDescriptor, CniError, attachment_lock, list_scoped_attachments, load_attachment,
+    remove_attachment, validate_no_symlinks_on_existing_path, validate_path_no_traversal,
 };
 use abi::Errno;
 use os_cluster_state::{ClusterCall, ClusterGrant, ClusterReply, ClusterStore};
@@ -283,12 +283,15 @@ impl<C: ClusterStore> CniLeaseKeeper<C> {
         if current.as_ref().is_some_and(|c| {
             c.lease_id == desc.lease_id && c.fence_epoch == desc.fence_epoch
         }) {
-            let _ = self.driver.delete_interface(
+            if let Err(err) = self.driver.delete_interface(
                 &self.state_dir,
                 &desc.container_id,
                 &desc.netns,
                 &desc.ifname,
-            );
+            ) && err.code != CNI_ERR_UNKNOWN_CONTAINER
+            {
+                return Err(err);
+            }
             remove_attachment(&self.state_dir, desc)?;
             if let Some(ref cb) = self.on_fence {
                 cb(desc);
