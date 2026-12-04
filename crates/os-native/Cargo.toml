@@ -22,6 +22,7 @@ base64 = "0.23"
 cowtree = { package = "os-cowtree", path = "../cowtree" }
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
 libc = "0.2"
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize"] }
 os-cluster-state = { path = "../cluster-state" }
 os-core = { path = "../core" }
 os-cowfs = { path = "../cowfs" }
@@ -29,9 +30,11 @@ os-image = { path = "../image" }
 os-kernel = { path = "../kernel" }
 os-nbd = { path = "../os-nbd" }
 os-task-sdk = { path = "../task-sdk" }
+pqc-common = { path = "../pqc-common" }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11"
+slh-dsa = { version = "0.2.0", features = ["zeroize"] }
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "io-util", "signal", "macros"] }
 vfs = { package = "os-vfs", path = "../vfs" }
 wasmtime = { version = "51.0.0", default-features = false, features = ["cranelift", "runtime", "threads", "std"] }

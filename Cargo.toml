@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/conformance", "crates/vfs", "crates/cowtree", "crates/cowfs", "crates/luks2", "crates/cluster-state", "crates/cloud-iam", "crates/sha256", "crates/pqc-common", "crates/oci", "crates/net-policy", "crates/gui-proto", "crates/task-sdk", "crates/local-helper", "crates/image", "xtask", "crates/abi", "crates/services", "crates/posix", "crates/utilities", "crates/kernel", "crates/userland", "crates/core", "crates/worker", "crates/frontend", "crates/preview", "crates/jobs", "crates/client-kernel", "crates/os-native", "crates/os-nbd", "crates/os-csi", "crates/os-cni", "crates/containerd-shim-os"]
+members = ["crates/conformance", "crates/vfs", "crates/cowtree", "crates/cowfs", "crates/luks2", "crates/cluster-state", "crates/cloud-iam", "crates/sha256", "crates/pqc-common", "crates/pqc-verify", "crates/oci", "crates/net-policy", "crates/gui-proto", "crates/task-sdk", "crates/local-helper", "crates/image", "xtask", "crates/abi", "crates/services", "crates/posix", "crates/utilities", "crates/kernel", "crates/userland", "crates/core", "crates/worker", "crates/frontend", "crates/preview", "crates/jobs", "crates/client-kernel", "crates/os-native", "crates/os-nbd", "crates/os-csi", "crates/os-cni", "crates/containerd-shim-os"]
 resolver = "2"
 
 [workspace.dependencies]
@@ -40,6 +40,16 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.xts-mode]
 opt-level = 3
+[profile.dev.package.ml-dsa]
+opt-level = 3
+[profile.dev.package.slh-dsa]
+opt-level = 3
+[profile.dev.package.module-lattice]
+opt-level = 3
+[profile.dev.package.shake]
+opt-level = 3
+[profile.dev.package.keccak]
+opt-level = 3
 
 # The Mermaid preview worker, the most Rust code the terminal loads: built for size, it takes a
 # third less, and still draws a diagram in milliseconds. The PDF and grammar workers are mostly
@@ -50,3 +60,6 @@ opt-level = "z"
 lto = "fat"
 codegen-units = 1
 strip = "debuginfo"
+
+[profile.size.package.sha2]
+opt-level = 3
