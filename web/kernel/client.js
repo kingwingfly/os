@@ -1,6 +1,6 @@
 import { bootCloudScope, bootVolumeOptions, findBootSysroot, parseBootCmdline } from './boot-target.js';
 import { enqueueSeat } from '../gui/seat-queue.js';
-import { asset as releaseAsset, releaseId } from '../release.js';
+import { asset as releaseAsset, isLegacyProfileError, releaseId, resetLegacyOfflineState } from '../release.js';
 import { imageBlobRead } from './image-pager.js';
 import { createBootProfileStore } from './boot-profile.js';
 import { createCowfsStore } from './cowfs-store.js';
@@ -913,6 +913,7 @@ const STAGE0_RPCS = new Set([
   'stage0_esp_set_default',
   'stage0_esp_save_entry',
   'stage0_cloud_sign_in',
+  'stage0_reset_legacy_profile',
 ]);
 
 function stage0CloudStatus() {
@@ -1061,10 +1062,11 @@ function boot(bootOverride = null) {
     bootProfileStore = hasTestStores ? testStores.bootProfileStore : createBootProfileStore();
     cowfsStore = hasTestStores ? testStores.cowfsStore : createCowfsStore();
 
-    // Resolve and cryptographically authenticate any installed Release v2 BEFORE
+    // Resolve and cryptographically authenticate any installed Release v3 BEFORE
     // instantiating `client_kernel_bg.wasm` (WEB-R2-P1-01).
     let profile = null;
     let profileLoadErr = null;
+    let legacyProfileErr = null;
     let verifiedWasmBytes = null;
     let resolvedOffline = null;
     bootedOfflineReleaseId = null;
@@ -1077,48 +1079,74 @@ function boot(bootOverride = null) {
         profile = await bootProfileStore.load();
         stage0CachedProfile = profile;
       } catch (err) {
-        if (failure(err).errno === 'EPROTONOSUPPORT') throw err;
-        profileLoadErr = err;
+        if (isLegacyProfileError(err)) {
+          legacyProfileErr = err;
+          profile = null;
+        } else if (failure(err).errno === 'EPROTONOSUPPORT') {
+          throw err;
+        } else {
+          profileLoadErr = err;
+        }
       }
-      if (hasIdb) {
-        const { createOfflineInstaller } = await import(asset('/offline-installer.js'));
-        offlineInstaller ??= createOfflineInstaller();
-        const st = await offlineInstaller.getState();
-        if (st && (st.active || st.previous || st.generations?.[profile?.generation ?? releaseId])) {
-          const resolved = await offlineInstaller.resolveInstalledForBoot({
-            generation: profile?.generation ?? (releaseId !== 'legacy' ? releaseId : null),
-            trackActiveBoot: !profile?.generation,
-            verifyAllBlobs: false,
-            verifyCache: true,
-          });
-          bootedOfflineReleaseId = resolved.releaseId;
-          if (releaseId !== 'legacy' && resolved.releaseId !== releaseId) {
-            throw new Error(`Verified /usr generation ${resolved.releaseId} differs from kernel release ${releaseId}.`);
+      if (hasIdb && !legacyProfileErr) {
+        try {
+          const { createOfflineInstaller } = await import(asset('/offline-installer.js'));
+          offlineInstaller ??= createOfflineInstaller();
+          const st = await offlineInstaller.getState();
+          if (st && (st.active || st.previous || st.generations?.[profile?.generation ?? releaseId])) {
+            const resolved = await offlineInstaller.resolveInstalledForBoot({
+              generation: profile?.generation ?? (releaseId !== 'legacy' ? releaseId : null),
+              trackActiveBoot: !profile?.generation,
+              verifyAllBlobs: false,
+              verifyCache: true,
+            });
+            bootedOfflineReleaseId = resolved.releaseId;
+            if (releaseId !== 'legacy' && resolved.releaseId !== releaseId) {
+              throw new Error(`Verified /usr generation ${resolved.releaseId} differs from kernel release ${releaseId}.`);
+            }
+            bootedOfflinePinned = Boolean(resolved.pinnedGeneration);
+            resolvedOffline = resolved;
+            verifiedWasmBytes = await offlineInstaller.readVerifiedBootAsset(
+              resolved,
+              resolved.release.loader.client_kernel_wasm,
+            );
+            const actualSha = [...new Uint8Array(await crypto.subtle.digest('SHA-384', verifiedWasmBytes))]
+              .map(b => b.toString(16).padStart(2, '0')).join('');
+            if (actualSha !== resolved.release.loader.client_kernel_sha384) {
+              throw new Error('Client kernel Wasm SHA-384 mismatch before instantiation.');
+            }
+            const verifiedPqcBytes = await offlineInstaller.readVerifiedBootAsset(
+              resolved,
+              resolved.release.loader.pqc_verify_wasm,
+            );
+            const actualPqcSha = [...new Uint8Array(await crypto.subtle.digest('SHA-384', verifiedPqcBytes))]
+              .map(b => b.toString(16).padStart(2, '0')).join('');
+            if (actualPqcSha !== resolved.release.loader.pqc_verify_sha384) {
+              throw new Error('pqc-verify Wasm SHA-384 mismatch before instantiation.');
+            }
+            if (resolved.images?.initramfs) {
+              bootOpts.initramfs = JSON.stringify(resolved.images.initramfs);
+              bootOpts.executeStage1Init = true;
+            }
+            if (resolved.images?.root_template) {
+              bootOpts.rootTemplate = JSON.stringify(resolved.images.root_template);
+            }
+            if (resolved.images?.base) {
+              bootOpts.baseImage = JSON.stringify(resolved.images.base);
+              bootOpts.extensionImages = [
+                ...(resolved.images.sysext ?? []),
+                ...(resolved.images.confext ?? []),
+              ].map(img => JSON.stringify(img));
+            }
           }
-          bootedOfflinePinned = Boolean(resolved.pinnedGeneration);
-          resolvedOffline = resolved;
-          verifiedWasmBytes = await offlineInstaller.readVerifiedBootAsset(
-            resolved,
-            resolved.release.loader.client_kernel_wasm,
-          );
-          const actualSha = [...new Uint8Array(await crypto.subtle.digest('SHA-256', verifiedWasmBytes))]
-            .map(b => b.toString(16).padStart(2, '0')).join('');
-          if (actualSha !== resolved.release.loader.client_kernel_sha256) {
-            throw new Error('Client kernel Wasm SHA-256 mismatch before instantiation.');
-          }
-          if (resolved.images?.initramfs) {
-            bootOpts.initramfs = JSON.stringify(resolved.images.initramfs);
-            bootOpts.executeStage1Init = true;
-          }
-          if (resolved.images?.root_template) {
-            bootOpts.rootTemplate = JSON.stringify(resolved.images.root_template);
-          }
-          if (resolved.images?.base) {
-            bootOpts.baseImage = JSON.stringify(resolved.images.base);
-            bootOpts.extensionImages = [
-              ...(resolved.images.sysext ?? []),
-              ...(resolved.images.confext ?? []),
-            ].map(img => JSON.stringify(img));
+        } catch (err) {
+          if (isLegacyProfileError(err)) {
+            legacyProfileErr = err;
+            resolvedOffline = null;
+            verifiedWasmBytes = null;
+            bootedOfflineReleaseId = null;
+          } else {
+            throw err;
           }
         }
       }
@@ -1186,7 +1214,20 @@ function boot(bootOverride = null) {
         const shouldPauseFirst = forceMenu
           || (Boolean(bootOverride?.supportsStage0Menu) && !hasExplicitOverride && Boolean(espInfo?.should_show_menu));
 
-        if (shouldPauseFirst && espInfo) {
+        if (legacyProfileErr) {
+          pendingChoice = await waitForStage0Choice({
+            paused: true,
+            esp: espInfo,
+            failure: {
+              kind: 'legacy_profile',
+              message: 'Pre-PQC legacy release profile detected.',
+              detail: legacyProfileErr.message,
+            },
+            timeout: { seconds: 0 },
+            forced: true,
+          });
+          if (!profile && stage0CachedProfile) profile = stage0CachedProfile;
+        } else if (shouldPauseFirst && espInfo) {
           pendingChoice = await waitForStage0Choice({
             paused: true,
             esp: espInfo,
@@ -1197,6 +1238,7 @@ function boot(bootOverride = null) {
         }
 
         for (;;) {
+          if (!profile && stage0CachedProfile) profile = stage0CachedProfile;
           currentBootStage = 'stage1';
           stage0BootInFlight = true;
           stage0PausedState = null;
@@ -4126,6 +4168,18 @@ async function handle(port, message) {
           JSON.stringify(Array.isArray(a.cloudGroups) ? a.cloudGroups : []),
           JSON.stringify(scope),
         ));
+      } else if (message.type === 'stage0_reset_legacy_profile') {
+        const nextProfile = bootProfileStore ? await bootProfileStore.resetLegacyGeneration() : null;
+        if (offlineInstaller?.resetLegacyProfile) {
+          await offlineInstaller.resetLegacyProfile();
+        } else {
+          await resetLegacyOfflineState();
+        }
+        stage0CachedProfile = nextProfile;
+        if (stage0PausedState?.failure?.kind === 'legacy_profile') {
+          stage0PausedState = { ...stage0PausedState, failure: null };
+        }
+        value = { ok: true, reset: true, profile: nextProfile };
       }
       port.postMessage({ v: VERSION, id: message.id, ok: value });
       return;

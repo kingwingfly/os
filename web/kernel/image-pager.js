@@ -7,7 +7,7 @@ export const GUI_BUNDLE_MAX = 2 * 1024 * 1024;
 export const MAX_CONCURRENT_FETCHES = 4;
 const DEFAULT_MAX_CACHE_BYTES = 8 * 1024 * 1024;
 
-const HEX64 = /^[a-f0-9]{64}$/;
+const HEX96 = /^[a-f0-9]{96}$/;
 const CONTENT_RANGE_RE = /^bytes (\d+)-(\d+)\/(\d+)$/;
 const DIGITS_RE = /^\d+$/;
 
@@ -35,12 +35,12 @@ function validateManifest(manifest) {
   if (!manifest || typeof manifest !== 'object') {
     throw errnoError('EINVAL', 'invalid chunk manifest');
   }
-  const sha256 = manifest.sha256;
+  const sha384 = manifest.sha384;
   const size = Number(manifest.size);
   const chunkSize = Number(manifest.chunk_size ?? manifest.chunkSize);
   const chunks = manifest.chunks;
-  if (typeof sha256 !== 'string' || !HEX64.test(sha256)) {
-    throw errnoError('EINVAL', 'invalid manifest sha256');
+  if (typeof sha384 !== 'string' || !HEX96.test(sha384)) {
+    throw errnoError('EINVAL', 'invalid manifest sha384');
   }
   if (!Number.isSafeInteger(size) || size < 0) {
     throw errnoError('EINVAL', 'invalid manifest size');
@@ -53,33 +53,36 @@ function validateManifest(manifest) {
     throw errnoError('EINVAL', 'chunk digest list length mismatch');
   }
   for (let i = 0; i < chunks.length; i++) {
-    if (typeof chunks[i] !== 'string' || !HEX64.test(chunks[i])) {
+    if (typeof chunks[i] !== 'string' || !HEX96.test(chunks[i])) {
       throw errnoError('EINVAL', `invalid chunk digest at index ${i}`);
     }
   }
-  if (chunks.length === 1 && chunks[0] !== sha256) {
-    throw errnoError('EINVAL', 'single-chunk digest must match file sha256');
+  if (chunks.length === 1 && chunks[0] !== sha384) {
+    throw errnoError('EINVAL', 'single-chunk digest must match file sha384');
   }
-  return { sha256, size, chunkSize, chunks };
+  return { sha384, size, chunkSize, chunks };
 }
 
 function defaultResolveUrl(blobId) {
   if (typeof blobId !== 'string' || !blobId) {
     throw errnoError('EINVAL', 'missing blobId');
   }
-  if (blobId.startsWith('sha256:')) {
+  if (blobId.startsWith('sha384:')) {
     const hash = blobId.slice(7);
-    if (!HEX64.test(hash)) throw errnoError('EINVAL', 'invalid sha256 blobId');
+    if (!HEX96.test(hash)) throw errnoError('EINVAL', 'invalid sha384 blobId');
     return `/boot/blobs/${hash}`;
   }
-  if (HEX64.test(blobId)) {
+  if (blobId.startsWith('sha256:')) {
+    throw errnoError('EINVAL', 'legacy sha256 blobId is unsupported; use sha384:');
+  }
+  if (HEX96.test(blobId)) {
     return `/boot/blobs/${blobId}`;
   }
   return asset(blobId.startsWith('/') ? blobId : `/${blobId}`);
 }
 
-export async function readOpfsBlobRange(sha256, start, endExclusive, rootProvider) {
-  if (!HEX64.test(sha256)) return null;
+export async function readOpfsBlobRange(sha384, start, endExclusive, rootProvider) {
+  if (!HEX96.test(sha384)) return null;
   let root;
   try {
     root = rootProvider ? await rootProvider() : await globalThis.navigator?.storage?.getDirectory?.();
@@ -90,7 +93,7 @@ export async function readOpfsBlobRange(sha256, start, endExclusive, rootProvide
   try {
     const releasesDir = await root.getDirectoryHandle('os-releases');
     const blobsDir = await releasesDir.getDirectoryHandle('blobs');
-    const fileHandle = await blobsDir.getFileHandle(sha256);
+    const fileHandle = await blobsDir.getFileHandle(sha384);
     const file = await fileHandle.getFile();
     const slice = file.slice(start, endExclusive);
     return new Uint8Array(await slice.arrayBuffer());
@@ -109,21 +112,21 @@ async function cancelBody(response, reason) {
 }
 
 /**
- * Creates a bounded, streaming, range-verified Release v2 image pager:
- * - OPFS-first local read (`/os-releases/blobs/<sha256>`) with ZERO network requests when installed.
- * - On remote miss: bounded `Range` + strong `If-Range: "<sha256>"` fetch per `<= 1 MiB` chunk.
+ * Creates a bounded, streaming, range-verified Release v3 image pager:
+ * - OPFS-first local read (`/os-releases/blobs/<sha384>`) with ZERO network requests when installed.
+ * - On remote miss: bounded `Range` + strong `If-Range: "<sha384>"` fetch per `<= 1 MiB` chunk.
  * - Max 4 concurrent network fetches via shared semaphore.
- * - In-flight `(sha256, chunkIdx)` promise coalescing.
+ * - In-flight `(sha384, chunkIdx)` promise coalescing.
  * - Streaming byte counter via `response.body.getReader()` aborting oversized, truncated,
  *   mismatched `Content-Range`, or unexpected `200 OK` full-body responses with `EIO`.
- * - SHA-256 verification of every chunk BEFORE exposing any byte.
+ * - SHA-384 verification of every chunk BEFORE exposing any byte.
  */
 export function createImagePager(options = {}) {
   const fetchFn = options.fetch ?? ((...args) => globalThis.fetch(...args));
   const cryptoApi = options.crypto ?? globalThis.crypto;
   const resolveUrl = options.resolveUrl ?? defaultResolveUrl;
   const readLocalRange = options.readLocalRange
-    ?? ((sha256, start, endExclusive) => readOpfsBlobRange(sha256, start, endExclusive, options.opfsRoot));
+    ?? ((sha384, start, endExclusive) => readOpfsBlobRange(sha384, start, endExclusive, options.opfsRoot));
   const maxConcurrent = options.maxConcurrent ?? MAX_CONCURRENT_FETCHES;
   const maxCacheBytes = options.maxCacheBytes ?? DEFAULT_MAX_CACHE_BYTES;
 
@@ -131,7 +134,7 @@ export function createImagePager(options = {}) {
   const cache = new Map();
   let cacheBytes = 0;
 
-  // In-flight chunk fetches keyed by `${sha256}:${chunkIdx}`.
+  // In-flight chunk fetches keyed by `${sha384}:${chunkIdx}`.
   const inFlight = new Map();
 
   // Concurrency semaphore for network fetches (strictly <= maxConcurrent).
@@ -147,10 +150,10 @@ export function createImagePager(options = {}) {
   let currentBufferedBytes = 0;
   let peakBufferedBytes = 0;
 
-  async function sha256Hex(bytes) {
+  async function sha384Hex(bytes) {
     const subtle = cryptoApi?.subtle ?? globalThis.crypto?.subtle;
-    if (!subtle) throw errnoError('EIO', 'WebCrypto SHA-256 unavailable');
-    return toHex(await subtle.digest('SHA-256', bytes));
+    if (!subtle) throw errnoError('EIO', 'WebCrypto SHA-384 unavailable');
+    return toHex(await subtle.digest('SHA-384', bytes));
   }
 
   function acquireSlot() {
@@ -207,7 +210,7 @@ export function createImagePager(options = {}) {
     cacheBytes += bytes.byteLength;
   }
 
-  async function fetchVerifiedChunkRemote(url, sha256, chunkIdx, cStart, cEnd, totalSize, chunkSize, expectedChunkSha) {
+  async function fetchVerifiedChunkRemote(url, sha384, chunkIdx, cStart, cEnd, totalSize, chunkSize, expectedChunkSha) {
     const expectedLen = cEnd - cStart + 1;
     await acquireSlot();
     const controller = new AbortController();
@@ -216,7 +219,7 @@ export function createImagePager(options = {}) {
       totalNetworkFetches++;
       const headers = {
         Range: `bytes=${cStart}-${cEnd}`,
-        'If-Range': `"${sha256}"`,
+        'If-Range': `"${sha384}"`,
       };
       const response = await fetchFn(url, { headers, cache: 'no-store', signal: controller.signal });
       if (response.status === 404) {
@@ -300,10 +303,10 @@ export function createImagePager(options = {}) {
         throw errnoError('EIO', `truncated chunk stream: got ${received}, expected ${expectedLen}`);
       }
 
-      const actualDigest = await sha256Hex(chunkBuf);
+      const actualDigest = await sha384Hex(chunkBuf);
       if (actualDigest !== expectedChunkSha) {
         chunkBuf.fill(0);
-        throw errnoError('EIO', `chunk ${chunkIdx} SHA-256 mismatch`);
+        throw errnoError('EIO', `chunk ${chunkIdx} SHA-384 mismatch`);
       }
 
       return chunkBuf;
@@ -316,16 +319,16 @@ export function createImagePager(options = {}) {
   }
 
   async function getVerifiedChunk(url, manifest, chunkIdx) {
-    const { sha256, size, chunkSize, chunks } = manifest;
+    const { sha384, size, chunkSize, chunks } = manifest;
     const cStart = chunkIdx * chunkSize;
     const cEnd = Math.min(size, cStart + chunkSize) - 1;
     const expectedLen = cEnd - cStart + 1;
     const expectedChunkSha = chunks[chunkIdx];
-    const key = `${sha256}:${chunkSize}:${chunkIdx}:${expectedChunkSha}`;
+    const key = `${sha384}:${chunkSize}:${chunkIdx}:${expectedChunkSha}`;
 
     const cached = cacheGet(key);
     if (cached) {
-      if (cached.byteLength === expectedLen && (await sha256Hex(cached)) === expectedChunkSha) {
+      if (cached.byteLength === expectedLen && (await sha384Hex(cached)) === expectedChunkSha) {
         cacheHits++;
         return cached;
       }
@@ -338,15 +341,15 @@ export function createImagePager(options = {}) {
     }
 
     const promise = (async () => {
-      // 1. OPFS-first local read (ZERO network calls when Release v2 is installed).
-      const localBytes = await readLocalRange(sha256, cStart, cEnd + 1);
+      // 1. OPFS-first local read (ZERO network calls when Release v3 is installed).
+      const localBytes = await readLocalRange(sha384, cStart, cEnd + 1);
       if (localBytes !== null && localBytes !== undefined) {
         if (localBytes.byteLength !== expectedLen) {
           throw errnoError('EIO', `OPFS chunk ${chunkIdx} length mismatch`);
         }
-        const actualDigest = await sha256Hex(localBytes);
+        const actualDigest = await sha384Hex(localBytes);
         if (actualDigest !== expectedChunkSha) {
-          throw errnoError('EIO', `OPFS chunk ${chunkIdx} SHA-256 mismatch`);
+          throw errnoError('EIO', `OPFS chunk ${chunkIdx} SHA-384 mismatch`);
         }
         localOpfsHits++;
         cachePut(key, localBytes);
@@ -356,7 +359,7 @@ export function createImagePager(options = {}) {
       // 2. Bounded streaming remote Range + strong If-Range fetch.
       const remoteBytes = await fetchVerifiedChunkRemote(
         url,
-        sha256,
+        sha384,
         chunkIdx,
         cStart,
         cEnd,
@@ -467,15 +470,18 @@ export function createImagePager(options = {}) {
   }
 
   async function readUnmanifestedRange(blobId, url, start, count) {
-    const sha = blobId.startsWith('sha256:')
+    if (blobId.startsWith('sha256:')) {
+      throw errnoError('EINVAL', 'legacy sha256 blobId is unsupported; use sha384:');
+    }
+    const sha = blobId.startsWith('sha384:')
       ? blobId.slice(7)
-      : HEX64.test(blobId)
+      : HEX96.test(blobId)
         ? blobId
         : null;
 
-    // Content-addressed blobs MUST supply a chunk manifest so every exposed byte is SHA-256 verified.
+    // Content-addressed blobs MUST supply a chunk manifest so every exposed byte is SHA-384 verified.
     if (sha) {
-      throw errnoError('EINVAL', 'chunk manifest is required for content-addressed sha256 blob reads');
+      throw errnoError('EINVAL', 'chunk manifest is required for content-addressed sha384 blob reads');
     }
 
     // Legacy /usr/share/gui/*/*.json document bundles and /usr/share/{desktop,os}/*.json config

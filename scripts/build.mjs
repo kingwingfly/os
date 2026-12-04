@@ -1,6 +1,6 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { rm, mkdir, readFile, writeFile, readdir, stat, realpath } from 'node:fs/promises';
+import { rm, mkdir, readFile, writeFile, readdir, stat, realpath, rename } from 'node:fs/promises';
 import { resolve, dirname, join, relative, isAbsolute, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -109,6 +109,7 @@ async function cleanOwnedOutput(dir, keepSet = new Set()) {
 if (webOnly) {
   const required = [
     'pkg/frontend.js', 'pkg/frontend_bg.wasm', 'client_kernel.js', 'client_kernel_bg.wasm',
+    'pqc-verify.js', 'pqc_verify_bg.wasm',
     'usr/bin/early_init.wasm', ...systemAssets.flatMap(asset => [asset.slice(1), asset.slice(1) + '.rv1']),
     ...previews.flatMap(([, , bins]) => bins.flatMap(bin => [bin + '.js', bin + '_bg.wasm'])),
   ];
@@ -185,6 +186,15 @@ if (webOnly) {
   run(process.execPath, ['scripts/build-shell.mjs', '--out-dir', out]);
   run('cargo', ['build', '--locked', '-p', 'os-client-kernel', '--target', 'wasm32-unknown-unknown', '--release']);
   run('wasm-bindgen', ['--target', 'no-modules', '--no-typescript', '--out-dir', out, '--out-name', 'client_kernel', join(target, 'wasm32-unknown-unknown/release/os_client_kernel.wasm')]);
+  run('cargo', ['build', '--locked', '-p', 'pqc-verify', '--target', 'wasm32-unknown-unknown', '--profile', 'size']);
+  run('wasm-bindgen', ['--target', 'web', '--no-typescript', '--out-dir', out, '--out-name', 'pqc_verify', join(target, 'wasm32-unknown-unknown/size/pqc_verify.wasm')]);
+  const pqcVerifyWasmPath = join(out, 'pqc_verify_bg.wasm');
+  const wasmOpt = spawnSync('wasm-opt', ['-Oz', '-o', pqcVerifyWasmPath, pqcVerifyWasmPath], { stdio: 'inherit' });
+  if (wasmOpt.error && wasmOpt.error.code !== 'ENOENT') throw wasmOpt.error;
+  if (!wasmOpt.error && wasmOpt.status !== 0) {
+    throw new Error(`wasm-opt failed on pqc_verify_bg.wasm (status ${wasmOpt.status})`);
+  }
+  await rename(join(out, 'pqc_verify.js'), join(out, 'pqc-verify.js'));
 
   const { default: binaryen } = await import('binaryen');
   for (const asset of systemAssets) {
@@ -208,9 +218,26 @@ const wasiProcessV = await fileVersion('wasi-process.js');
 await build({ absWorkingDir: root, entryPoints: { 'local-compiler': 'web/kernel/local-compiler.js' }, external: ['node:*'], bundle: true, format: 'esm', outdir: out, minify: true });
 await build({ absWorkingDir: root, entryPoints: { 'login-session': 'web/kernel/login.js' }, bundle: true, format: 'esm', outdir: out, minify: true });
 const loginSessionV = await fileVersion('login-session.js');
-await build({ absWorkingDir: root, entryPoints: { 'image-pager': 'web/kernel/image-pager.js' }, bundle: true, format: 'esm', outdir: out, minify: true });
-await build({ absWorkingDir: root, entryPoints: { 'offline-installer': 'web/kernel/offline-installer.js' }, bundle: true, format: 'esm', outdir: out, minify: true });
-await build({ absWorkingDir: root, entryPoints: { 'offline-sw': 'web/kernel/offline-installer.js' }, bundle: true, format: 'iife', outdir: out, minify: true });
+const pqcVerifyJsV = await fileVersion('pqc-verify.js');
+const pqcVerifyWasmV = await fileVersion('pqc_verify_bg.wasm');
+const pqcVerifyDefine = {
+  __OS_PQC_VERIFY_JS_V__: JSON.stringify(pqcVerifyJsV),
+  __OS_PQC_VERIFY_WASM_V__: JSON.stringify(pqcVerifyWasmV),
+};
+const pqcVerifyIife = await build({
+  absWorkingDir: root,
+  entryPoints: [join(out, 'pqc-verify.js')],
+  bundle: true,
+  format: 'iife',
+  globalName: '__osPqcVerifyGlue',
+  minify: true,
+  write: false,
+  define: { 'import.meta.url': 'self.location.href' },
+});
+const pqcVerifySwBanner = `${pqcVerifyIife.outputFiles[0].text}globalThis.__osPqcVerifyGlue=__osPqcVerifyGlue;\n`;
+await build({ absWorkingDir: root, entryPoints: { 'image-pager': 'web/kernel/image-pager.js' }, bundle: true, format: 'esm', outdir: out, minify: true, define: pqcVerifyDefine });
+await build({ absWorkingDir: root, entryPoints: { 'offline-installer': 'web/kernel/offline-installer.js' }, bundle: true, format: 'esm', outdir: out, minify: true, define: pqcVerifyDefine });
+await build({ absWorkingDir: root, entryPoints: { 'offline-sw': 'web/kernel/offline-installer.js' }, bundle: true, format: 'iife', outdir: out, minify: true, banner: { js: pqcVerifySwBanner }, define: pqcVerifyDefine });
 await build({ absWorkingDir: root, entryPoints: { 'sandbox-worker': 'web/kernel/sandbox-worker.js' }, external: ['node:*'], bundle: true, format: 'esm', outdir: out, minify: true });
 await build({ absWorkingDir: root, entryPoints: { 'kubelet-agent': 'web/kernel/kubelet-agent.js' }, external: ['node:*'], bundle: true, format: 'esm', outdir: out, minify: true });
 await build({ absWorkingDir: root, entryPoints: { 'netd-host': 'web/kernel/netd-host.js' }, external: ['node:*'], bundle: true, format: 'esm', outdir: out, minify: true });
@@ -325,10 +352,11 @@ await build({
     __OS_EXECUTOR_HOST_V__: JSON.stringify(executorHostV),
     __OS_WS_HOST_V__: JSON.stringify(wsHostV),
     __OS_LOGIN_SESSION_V__: JSON.stringify(loginSessionV),
+    ...pqcVerifyDefine,
   },
 });
 const clientKernelWorkerV = await fileVersion('client-kernel.js');
-const pageWorkerDefine = { __OS_CLIENT_KERNEL_WORKER_V__: JSON.stringify(clientKernelWorkerV) };
+const pageWorkerDefine = { __OS_CLIENT_KERNEL_WORKER_V__: JSON.stringify(clientKernelWorkerV), ...pqcVerifyDefine };
 await build({ absWorkingDir: root, entryPoints: { bridge: 'web/app.js' },
   splitting: true,
   chunkNames: 'chunks/[name]-[hash]', bundle: true, format: 'esm', outdir: out, minify: true, define: pageWorkerDefine });

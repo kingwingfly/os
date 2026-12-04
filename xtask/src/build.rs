@@ -55,6 +55,8 @@ const EXTRA_NATIVE_ARTIFACTS: &[&str] = &[
     "pkg/frontend_bg.wasm",
     "client_kernel.js",
     "client_kernel_bg.wasm",
+    "pqc-verify.js",
+    "pqc_verify_bg.wasm",
     "usr/bin/early_init.wasm",
 ];
 

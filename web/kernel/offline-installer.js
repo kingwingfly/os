@@ -1,18 +1,21 @@
-// Atomic Offline Release v2 Installer & Offline Service Worker (#78 L2.5b, Blueprint §2.4 & §3.3).
+// Atomic Offline Release v3 Installer & Offline Service Worker (CNSA 2.0 / Pure-PQC).
 //
-// - Persists a profile-wide anchored monotonic trust root in IndexedDB `{ durability: "strict" }`:
-//   revocations ratchet monotonically across all generations and rollback targets; new publisher
-//   keys are accepted only via a cryptographically signed rotation statement (or pinned root);
-//   downgrades below `minReleaseSeq` / previously superseded generations are refused.
-// - Streams & verifies every blob (full SHA-256 + every chunk SHA-256) in bounded `<= 1 MiB`
-//   buffers straight into OPFS staging using atomic temp-file + checked write + rename.
+// - Persists a profile-wide anchored monotonic Trust v3 head (`rawTrustB64` + parsed `os.trust` v3)
+//   in IndexedDB `{ durability: "strict" }`: keys, revocations, and `min_release_seq` update ONLY
+//   via a dual-signed `os.trust.rotation.v3` chain (BOTH ML-DSA-87 AND SLH-DSA-SHA2-256s over
+//   exact raw bytes chained via `previous_trust_sha384`). Unsigned `/boot/entries` mutations are
+//   strictly rejected.
+// - Streams & verifies every blob (full SHA-384 via `pqc-verify.wasm` `IncrementalSha384` + every
+//   chunk SHA-384 via WebCrypto) in bounded `<= 1 MiB` buffers straight into OPFS staging using
+//   atomic temp-file + checked write + rename.
 // - Enforces full symlink-confinement and `Base + Sysext + Confext` composition rules plus
-//   Cache Storage loader asset integrity checks on both install and offline boot.
+//   Cache Storage loader asset integrity checks (`client_kernel_sha384`, `pqc_verify_sha384`) on
+//   both install and offline boot.
 // - Holds a shared Web Lock (`os-boot-attempt:<releaseId>`) during Stage 1 boot so concurrent
 //   tab/iframe navigations never prematurely auto-roll back a healthy upgrade.
 // - When evaluated in a ServiceWorkerGlobalScope (`/offline-sw.js`), routes `/boot/entries`
-//   network-first (ratcheting revocations into IDB on every online visit) and serves OPFS
-//   `/boot/blobs/*` Range requests via bounded `file.slice(...)` + covering-chunk verification.
+//   network-first (applying only verified dual-signed rotations) and serves OPFS `/boot/blobs/*`
+//   Range requests via bounded `file.slice(...)` + covering-chunk SHA-384 verification.
 
 import { openStrictWriteTransaction } from './fs-store.js';
 
@@ -20,11 +23,13 @@ export const OFFLINE_DB_NAME = 'os-offline-releases-v2';
 export const OFFLINE_DB_VERSION = 1;
 export const OFFLINE_STORE = 'state';
 export const OFFLINE_STATE_KEY = 'generations';
-export const CACHE_PREFIX = 'os-release-v2:';
+export const OFFLINE_STATE_VERSION = 3;
+export const CACHE_PREFIX = 'os-release-v3:';
+export const PQC_VERIFY_CACHE_NAME = 'os-pqc-verify-v1';
 export const BOOT_LOCK_PREFIX = 'os-boot-attempt:';
 
-export const RELEASE_VERSION = 2;
-export const IMAGE_VERSION = 2;
+export const RELEASE_VERSION = 3;
+export const IMAGE_VERSION = 3;
 export const IMAGE_ABI = 1;
 export const IMAGE_LEVEL = 1;
 export const PROTOCOL_VERSION = 2;
@@ -33,10 +38,22 @@ export const HOST_ADAPTER_VERSION = 2;
 export const MANIFEST_MAX = 4 * 1024 * 1024;
 export const CHUNK_SIZE_MIN = 64 * 1024;
 export const CHUNK_SIZE_MAX = 1024 * 1024;
-export const SIGNING_DOMAIN_RELEASE_V2 = 'os.release.v2';
-export const SIGNING_DOMAIN_IMAGE_V2 = 'os.image.v2';
-export const SIGNING_DOMAIN_TRUST_V2 = 'os.trust.v2';
-export const EMPTY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+
+export const ALG_ML_DSA_87 = 'ml-dsa-87';
+export const ALG_SLH_DSA_SHA2_256S = 'slh-dsa-sha2-256s';
+export const ML_DSA_87_PK_LEN = 2592;
+export const ML_DSA_87_SIG_LEN = 4627;
+export const SLH_DSA_SHA2_256S_PK_LEN = 64;
+export const SLH_DSA_SHA2_256S_SIG_LEN = 29792;
+
+export const SIGNING_DOMAIN_RELEASE_V3 = 'os.release.v3';
+export const SIGNING_DOMAIN_IMAGE_V3 = 'os.image.v3';
+export const SIGNING_DOMAIN_KERNEL_V3 = 'os.kernel.v3';
+export const SIGNING_DOMAIN_TRUST_ROTATION_V3 = 'os.trust.rotation.v3';
+export const EMPTY_SHA384 = '38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b';
+
+const PQC_VERIFY_JS_V = typeof __OS_PQC_VERIFY_JS_V__ === 'string' && __OS_PQC_VERIFY_JS_V__ ? `?v=${__OS_PQC_VERIFY_JS_V__}` : '';
+const PQC_VERIFY_WASM_V = typeof __OS_PQC_VERIFY_WASM_V__ === 'string' && __OS_PQC_VERIFY_WASM_V__ ? `?v=${__OS_PQC_VERIFY_WASM_V__}` : '';
 
 const ALLOWED_IMAGE_FEATURES = new Set(['wasi-preview1', 'os-abi-1', 'wasix-fork-v4']);
 const INITRAMFS_DIRS = new Set(['/dev', '/proc', '/run', '/sysroot', '/tmp']);
@@ -65,110 +82,92 @@ const PROTECTED_PATHS = [
   '/etc/os-trust',
 ];
 
+const HEX96 = /^[a-f0-9]{96}$/;
 const HEX64 = /^[a-f0-9]{64}$/;
-const HEX128 = /^[a-f0-9]{128}$/;
 const DIGITS_RE = /^\d+$/;
 
-// Incremental FIPS 180-4 SHA-256 for bounded streaming verification (O(1) memory).
-const SHA256_K = new Uint32Array([
-  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-]);
+const B64URL_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+const B64URL_LUT = new Int8Array(128).fill(-1);
+for (let i = 0; i < B64URL_ALPHABET.length; i++) B64URL_LUT[B64URL_ALPHABET.charCodeAt(i)] = i;
 
-class IncrementalSha256 {
-  constructor() {
-    this.h = new Uint32Array([
-      0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-      0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-    ]);
-    this.w = new Uint32Array(64);
-    this.buf = new Uint8Array(64);
-    this.bufLen = 0;
-    this.totalBytes = 0;
-  }
+function base64UrlExpectedLen(byteLen) {
+  const rem = byteLen % 3;
+  return ((byteLen - rem) / 3) * 4 + (rem === 0 ? 0 : rem + 1);
+}
 
-  _compress(block, offset) {
-    const w = this.w;
-    for (let i = 0; i < 16; i++) {
-      const j = offset + i * 4;
-      w[i] = ((block[j] << 24) | (block[j + 1] << 16) | (block[j + 2] << 8) | block[j + 3]) >>> 0;
-    }
-    for (let i = 16; i < 64; i++) {
-      const x = w[i - 15];
-      const s0 = (((x >>> 7) | (x << 25)) ^ ((x >>> 18) | (x << 14)) ^ (x >>> 3)) >>> 0;
-      const y = w[i - 2];
-      const s1 = (((y >>> 17) | (y << 15)) ^ ((y >>> 19) | (y << 13)) ^ (y >>> 10)) >>> 0;
-      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
-    }
-    const h = this.h;
-    let a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
-    for (let i = 0; i < 64; i++) {
-      const s1 = (((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7))) >>> 0;
-      const ch = ((e & f) ^ ((~e) & g)) >>> 0;
-      const temp1 = (hh + s1 + ch + SHA256_K[i] + w[i]) >>> 0;
-      const s0 = (((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10))) >>> 0;
-      const maj = ((a & b) ^ (a & c) ^ (b & c)) >>> 0;
-      const temp2 = (s0 + maj) >>> 0;
-      hh = g; g = f; f = e; e = (d + temp1) >>> 0;
-      d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
-    }
-    h[0] = (h[0] + a) >>> 0;
-    h[1] = (h[1] + b) >>> 0;
-    h[2] = (h[2] + c) >>> 0;
-    h[3] = (h[3] + d) >>> 0;
-    h[4] = (h[4] + e) >>> 0;
-    h[5] = (h[5] + f) >>> 0;
-    h[6] = (h[6] + g) >>> 0;
-    h[7] = (h[7] + hh) >>> 0;
+export function decodeBase64UrlStrict(str, expectedByteLen = null) {
+  if (typeof str !== 'string') throw new Error('Invalid base64url string.');
+  const len = str.length;
+  if (expectedByteLen !== null && len !== base64UrlExpectedLen(expectedByteLen)) {
+    throw new Error(`Invalid base64url length (expected ${base64UrlExpectedLen(expectedByteLen)}, got ${len}).`);
   }
+  const rem = len % 4;
+  if (rem === 1) throw new Error('Invalid base64url length.');
+  if (len === 0) return new Uint8Array(0);
+  const outLen = ((len - rem) / 4) * 3 + (rem === 0 ? 0 : rem - 1);
+  const out = new Uint8Array(outLen);
+  let j = 0;
+  const fullEnd = len - rem;
+  for (let i = 0; i < fullEnd; i += 4) {
+    const c0 = str.charCodeAt(i);
+    const c1 = str.charCodeAt(i + 1);
+    const c2 = str.charCodeAt(i + 2);
+    const c3 = str.charCodeAt(i + 3);
+    if ((c0 | c1 | c2 | c3) > 127) throw new Error('Invalid base64url character.');
+    const v0 = B64URL_LUT[c0];
+    const v1 = B64URL_LUT[c1];
+    const v2 = B64URL_LUT[c2];
+    const v3 = B64URL_LUT[c3];
+    if ((v0 | v1 | v2 | v3) < 0) throw new Error('Invalid base64url character.');
+    out[j++] = (v0 << 2) | (v1 >> 4);
+    out[j++] = ((v1 & 0x0f) << 4) | (v2 >> 2);
+    out[j++] = ((v2 & 0x03) << 6) | v3;
+  }
+  if (rem === 2) {
+    const c0 = str.charCodeAt(fullEnd);
+    const c1 = str.charCodeAt(fullEnd + 1);
+    if ((c0 | c1) > 127) throw new Error('Invalid base64url character.');
+    const v0 = B64URL_LUT[c0];
+    const v1 = B64URL_LUT[c1];
+    if ((v0 | v1) < 0) throw new Error('Invalid base64url character.');
+    if ((v1 & 0x0f) !== 0) throw new Error('Non-canonical base64url trailing bits.');
+    out[j++] = (v0 << 2) | (v1 >> 4);
+  } else if (rem === 3) {
+    const c0 = str.charCodeAt(fullEnd);
+    const c1 = str.charCodeAt(fullEnd + 1);
+    const c2 = str.charCodeAt(fullEnd + 2);
+    if ((c0 | c1 | c2) > 127) throw new Error('Invalid base64url character.');
+    const v0 = B64URL_LUT[c0];
+    const v1 = B64URL_LUT[c1];
+    const v2 = B64URL_LUT[c2];
+    if ((v0 | v1 | v2) < 0) throw new Error('Invalid base64url character.');
+    if ((v2 & 0x03) !== 0) throw new Error('Non-canonical base64url trailing bits.');
+    out[j++] = (v0 << 2) | (v1 >> 4);
+    out[j++] = ((v1 & 0x0f) << 4) | (v2 >> 2);
+  }
+  return out;
+}
 
-  update(data) {
-    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
-    this.totalBytes += bytes.byteLength;
-    let pos = 0;
-    if (this.bufLen > 0) {
-      const take = Math.min(64 - this.bufLen, bytes.byteLength);
-      this.buf.set(bytes.subarray(0, take), this.bufLen);
-      this.bufLen += take;
-      pos += take;
-      if (this.bufLen === 64) {
-        this._compress(this.buf, 0);
-        this.bufLen = 0;
-      }
-    }
-    while (pos + 64 <= bytes.byteLength) {
-      this._compress(bytes, pos);
-      pos += 64;
-    }
-    if (pos < bytes.byteLength) {
-      const rem = bytes.byteLength - pos;
-      this.buf.set(bytes.subarray(pos), 0);
-      this.bufLen = rem;
-    }
+export function encodeBase64Url(bytes) {
+  const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  let out = '';
+  let i = 0;
+  for (; i + 2 < data.length; i += 3) {
+    const n = (data[i] << 16) | (data[i + 1] << 8) | data[i + 2];
+    out += B64URL_ALPHABET[(n >> 18) & 63]
+      + B64URL_ALPHABET[(n >> 12) & 63]
+      + B64URL_ALPHABET[(n >> 6) & 63]
+      + B64URL_ALPHABET[n & 63];
   }
-
-  hex() {
-    const padLen = this.bufLen < 56 ? 64 : 128;
-    const pad = new Uint8Array(padLen);
-    pad.set(this.buf.subarray(0, this.bufLen), 0);
-    pad[this.bufLen] = 0x80;
-    const totalBitsHi = Math.floor(this.totalBytes / 0x20000000);
-    const totalBitsLo = (this.totalBytes * 8) >>> 0;
-    const dv = new DataView(pad.buffer);
-    dv.setUint32(padLen - 8, totalBitsHi >>> 0, false);
-    dv.setUint32(padLen - 4, totalBitsLo, false);
-    this._compress(pad, 0);
-    if (padLen === 128) this._compress(pad, 64);
-    let out = '';
-    for (let i = 0; i < 8; i++) out += this.h[i].toString(16).padStart(8, '0');
-    return out;
+  const rem = data.length - i;
+  if (rem === 1) {
+    const n = data[i];
+    out += B64URL_ALPHABET[n >> 2] + B64URL_ALPHABET[(n & 3) << 4];
+  } else if (rem === 2) {
+    const n = (data[i] << 8) | data[i + 1];
+    out += B64URL_ALPHABET[n >> 10] + B64URL_ALPHABET[(n >> 4) & 63] + B64URL_ALPHABET[(n & 15) << 2];
   }
+  return out;
 }
 
 function toHex(buffer) {
@@ -178,15 +177,33 @@ function toHex(buffer) {
   return out;
 }
 
-function unhex(value) {
-  if (typeof value !== 'string' || value.length === 0 || value.length % 2 !== 0 || !/^[a-f0-9]+$/.test(value)) {
-    throw new Error('Invalid hexadecimal encoding.');
+function assertPlainObjectWithKeys(obj, requiredKeys, optionalKeys = [], label = 'object') {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj) || Object.getPrototypeOf(obj) !== Object.prototype) {
+    throw new Error(`Invalid ${label}: expected JSON object.`);
   }
-  const out = new Uint8Array(value.length / 2);
-  for (let i = 0; i < out.length; i++) {
-    out[i] = Number.parseInt(value.slice(i * 2, i * 2 + 2), 16);
+  const allowed = new Set([...requiredKeys, ...optionalKeys]);
+  for (const k of Object.keys(obj)) {
+    if (!allowed.has(k)) throw new Error(`Unknown field '${k}' in ${label}.`);
   }
-  return out;
+  for (const k of requiredKeys) {
+    if (!Object.hasOwn(obj, k)) throw new Error(`Missing required field '${k}' in ${label}.`);
+  }
+}
+
+function legacyProfileError(reason, message) {
+  return Object.assign(new Error(message), {
+    errno: 'EPROTONOSUPPORT',
+    legacyProfile: true,
+    legacyReason: reason,
+  });
+}
+
+export function isLegacyProfileError(err) {
+  return Boolean(err && (err.legacyProfile === true || err.cause?.legacyProfile === true));
+}
+
+function dynamicImport(specifier) {
+  return import(/* @vite-ignore */ specifier);
 }
 
 function randomHex(bytes = 12) {
@@ -254,229 +271,538 @@ function isolatedHeaders(contentType, etag) {
   return headers;
 }
 
-async function sha256Hex(bytes, cryptoApi = globalThis.crypto) {
+async function sha384Hex(bytes, cryptoApi = globalThis.crypto) {
   const subtle = cryptoApi?.subtle ?? globalThis.crypto?.subtle;
-  if (!subtle) throw new Error('WebCrypto SHA-256 unavailable.');
-  return toHex(await subtle.digest('SHA-256', bytes));
+  if (!subtle) throw new Error('WebCrypto SHA-384 unavailable.');
+  return toHex(await subtle.digest('SHA-384', bytes));
 }
 
-export async function verifyEd25519Detached(domain, bytes, sigObj, trust, cryptoApi = globalThis.crypto) {
-  if (
-    domain !== SIGNING_DOMAIN_RELEASE_V2
-    && domain !== SIGNING_DOMAIN_IMAGE_V2
-    && domain !== SIGNING_DOMAIN_TRUST_V2
-  ) {
-    throw new Error(`Unsupported signing domain: ${domain}`);
+async function loadPqcWasmBytes({ opfs, cachesApi, cacheStore, fetchFn, state, cryptoApi } = {}) {
+  // 1. Prefer verified `pqc_verify_bg.wasm` from an installed release in OPFS or Cache Storage (0 network!).
+  if (state?.generations) {
+    const candidateIds = [];
+    if (state.active && state.generations[state.active]) candidateIds.push(state.active);
+    if (state.previous && state.generations[state.previous] && !candidateIds.includes(state.previous)) {
+      candidateIds.push(state.previous);
+    }
+    for (const id of Object.keys(state.generations)) {
+      if (!candidateIds.includes(id)) candidateIds.push(id);
+    }
+    for (const id of candidateIds) {
+      const loader = state.generations[id]?.loader;
+      const expectedSha = loader?.pqc_verify_sha384;
+      if (typeof expectedSha !== 'string' || !HEX96.test(expectedSha)) continue;
+      if (opfs?.readFile) {
+        const bytes = await opfs.readFile(`os-releases/blobs/${expectedSha}`).catch(() => null);
+        if (bytes && await sha384Hex(bytes, cryptoApi) === expectedSha) {
+          return bytes;
+        }
+      }
+      const wasmPath = loader?.pqc_verify_wasm;
+      if (typeof wasmPath === 'string' && validPath(wasmPath)) {
+        const pinnedUrl = `/boot/releases/${id}/assets${encodeAssetPath(wasmPath)}`;
+        if (cacheStore?.match) {
+          const hit = await cacheStore.match(`${CACHE_PREFIX}${id}`, pinnedUrl).catch(() => null);
+          const bytes = await readCacheHitBytes(hit);
+          if (bytes && await sha384Hex(bytes, cryptoApi) === expectedSha) return bytes;
+        }
+        if (cachesApi?.open) {
+          const cache = await cachesApi.open(`${CACHE_PREFIX}${id}`).catch(() => null);
+          const hit = cache ? await cache.match(pinnedUrl).catch(() => null) : null;
+          const bytes = await readCacheHitBytes(hit);
+          if (bytes && await sha384Hex(bytes, cryptoApi) === expectedSha) return bytes;
+        }
+      }
+    }
   }
-  if (!sigObj || sigObj.format !== 'os.signature' || sigObj.version !== 1) {
+  // 2. Try dedicated SW pre-cache `os-pqc-verify-v1`.
+  if (cachesApi?.open) {
+    try {
+      const cache = await cachesApi.open(PQC_VERIFY_CACHE_NAME);
+      const hit = await cache.match('/pqc_verify_bg.wasm');
+      const bytes = await readCacheHitBytes(hit);
+      if (bytes && bytes.byteLength > 0) return bytes;
+    } catch { /* ignore */ }
+  }
+  if (cacheStore?.match) {
+    try {
+      const hit = await cacheStore.match(PQC_VERIFY_CACHE_NAME, '/pqc_verify_bg.wasm');
+      const bytes = await readCacheHitBytes(hit);
+      if (bytes && bytes.byteLength > 0) return bytes;
+    } catch { /* ignore */ }
+  }
+  // 3. Network fallback when online.
+  const fetcher = fetchFn ?? ((...args) => globalThis.fetch(...args));
+  const res = await fetcher('/pqc_verify_bg.wasm' + PQC_VERIFY_WASM_V, { cache: 'no-store' });
+  if (!res.ok) throw new Error(`Failed to fetch /pqc_verify_bg.wasm (HTTP ${res.status}).`);
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  if (cachesApi?.open) {
+    try {
+      const cache = await cachesApi.open(PQC_VERIFY_CACHE_NAME);
+      await cache.put('/pqc_verify_bg.wasm', new Response(bytes, { status: 200, headers: isolatedHeaders('application/wasm') }));
+    } catch { /* best-effort */ }
+  }
+  return bytes;
+}
+
+let cachedPqcVerifyPromise = null;
+export async function ensurePqcVerify(options = {}) {
+  if (options.pqcVerify) return options.pqcVerify;
+  if (cachedPqcVerifyPromise) return cachedPqcVerifyPromise;
+  const pending = (async () => {
+    if (globalThis.__osPqcVerifyGlue) {
+      const glue = globalThis.__osPqcVerifyGlue;
+      const wasmBytes = options.wasmBytes ?? await loadPqcWasmBytes(options);
+      await glue.default({ module_or_path: wasmBytes });
+      return glue;
+    }
+    if (typeof process !== 'undefined' && process.versions?.node) {
+      const [fsMod, pathMod, urlMod] = await Promise.all([
+        dynamicImport('node:' + 'fs/promises'),
+        dynamicImport('node:' + 'path'),
+        dynamicImport('node:' + 'url'),
+      ]);
+      const distDir = globalThis.__osPqcVerifyDistDir || pathMod.resolve(process.cwd(), 'dist');
+      const jsPath = pathMod.join(distDir, 'pqc-verify.js');
+      const wasmPath = pathMod.join(distDir, 'pqc_verify_bg.wasm');
+      const mod = await dynamicImport(urlMod.pathToFileURL(jsPath).href);
+      const bytes = options.wasmBytes ?? new Uint8Array(await fsMod.readFile(wasmPath));
+      mod.initSync({ module: bytes });
+      return mod;
+    }
+    const mod = await dynamicImport('/pqc-verify.js' + PQC_VERIFY_JS_V);
+    const wasmBytes = options.wasmBytes ?? await loadPqcWasmBytes(options);
+    await mod.default({ module_or_path: wasmBytes });
+    return mod;
+  })();
+  cachedPqcVerifyPromise = pending.catch(err => {
+    if (cachedPqcVerifyPromise === pending) cachedPqcVerifyPromise = null;
+    throw err;
+  });
+  return cachedPqcVerifyPromise;
+}
+
+// --- Pure-PQC v3 trust validation, signature verification & dual-signed rotation ---
+
+function validateTrustKeyMap(map, expectedAlg, expectedPkLen, label, pqc) {
+  if (!map || typeof map !== 'object' || Array.isArray(map) || Object.getPrototypeOf(map) !== Object.prototype) {
+    throw new Error(`Invalid ${label} in trust bundle.`);
+  }
+  const normalized = {};
+  for (const [keyId, entry] of Object.entries(map)) {
+    if (!HEX96.test(keyId)) {
+      throw new Error(`Invalid key identifier in ${label}.`);
+    }
+    assertPlainObjectWithKeys(entry, ['alg', 'public_key'], [], `${label} entry`);
+    if (entry.alg !== expectedAlg) {
+      throw new Error(`Unexpected algorithm '${entry.alg}' in ${label} (expected '${expectedAlg}').`);
+    }
+    const pkBytes = decodeBase64UrlStrict(entry.public_key, expectedPkLen);
+    if (pqc.key_id_hex(entry.alg, pkBytes) !== keyId) {
+      throw new Error('Publisher key identifier mismatch in trust policy.');
+    }
+    normalized[keyId] = { alg: entry.alg, public_key: entry.public_key };
+  }
+  return normalized;
+}
+
+export function validateTrustV3(trust, pqc) {
+  assertPlainObjectWithKeys(
+    trust,
+    ['format', 'version', 'epoch', 'min_release_seq', 'root_mldsa_keys', 'root_slh_keys', 'release_keys', 'revoked'],
+    [],
+    'os.trust v3',
+  );
+  if (trust.format !== 'os.trust' || trust.version !== 3) {
+    throw new Error('Unsupported trust bundle format or version.');
+  }
+  if (!Number.isSafeInteger(trust.epoch) || trust.epoch < 1) {
+    throw new Error('Invalid trust bundle epoch.');
+  }
+  if (!Number.isSafeInteger(trust.min_release_seq) || trust.min_release_seq < 0) {
+    throw new Error('Invalid trust bundle min_release_seq.');
+  }
+  const root_mldsa_keys = validateTrustKeyMap(trust.root_mldsa_keys, ALG_ML_DSA_87, ML_DSA_87_PK_LEN, 'root_mldsa_keys', pqc);
+  const root_slh_keys = validateTrustKeyMap(trust.root_slh_keys, ALG_SLH_DSA_SHA2_256S, SLH_DSA_SHA2_256S_PK_LEN, 'root_slh_keys', pqc);
+  const release_keys = validateTrustKeyMap(trust.release_keys, ALG_ML_DSA_87, ML_DSA_87_PK_LEN, 'release_keys', pqc);
+  if (!Array.isArray(trust.revoked)) throw new Error('Invalid revoked key list in trust policy.');
+  const revokedSet = new Set();
+  for (const r of trust.revoked) {
+    if (typeof r !== 'string' || !HEX96.test(r)) {
+      throw new Error('Invalid revoked key identifier in trust policy.');
+    }
+    revokedSet.add(r);
+  }
+  return {
+    format: 'os.trust',
+    version: 3,
+    epoch: trust.epoch,
+    min_release_seq: trust.min_release_seq,
+    root_mldsa_keys,
+    root_slh_keys,
+    release_keys,
+    revoked: [...revokedSet].sort(),
+  };
+}
+
+function keyMapsEqual(a, b) {
+  const aKeys = Object.keys(a).sort();
+  const bKeys = Object.keys(b).sort();
+  if (aKeys.length !== bKeys.length) return false;
+  for (let i = 0; i < aKeys.length; i++) {
+    const k = aKeys[i];
+    if (k !== bKeys[i]) return false;
+    if (a[k].alg !== b[k].alg || a[k].public_key !== b[k].public_key) return false;
+  }
+  return true;
+}
+
+function trustsEqual(a, b) {
+  if (a.epoch !== b.epoch || a.min_release_seq !== b.min_release_seq) return false;
+  const aRev = [...new Set(a.revoked)].sort();
+  const bRev = [...new Set(b.revoked)].sort();
+  if (aRev.length !== bRev.length || aRev.some((v, i) => v !== bRev[i])) return false;
+  return keyMapsEqual(a.root_mldsa_keys, b.root_mldsa_keys)
+    && keyMapsEqual(a.root_slh_keys, b.root_slh_keys)
+    && keyMapsEqual(a.release_keys, b.release_keys);
+}
+
+export async function verifyPqcDetached(domain, bytes, sigObj, trust, options = {}) {
+  const pqc = options.pqc ?? await ensurePqcVerify(options);
+  let requiredAlg = options.requiredAlg ?? null;
+  let keyMap = options.keyMap ?? null;
+  if (!requiredAlg || !keyMap) {
+    if (
+      domain === SIGNING_DOMAIN_RELEASE_V3
+      || domain === SIGNING_DOMAIN_IMAGE_V3
+      || domain === SIGNING_DOMAIN_KERNEL_V3
+    ) {
+      requiredAlg = ALG_ML_DSA_87;
+      keyMap = trust?.release_keys;
+    } else if (domain === SIGNING_DOMAIN_TRUST_ROTATION_V3) {
+      throw new Error('Use verifyTrustRotationV3 for dual-signed os.trust.rotation.v3 verification.');
+    } else {
+      throw new Error(`Unsupported signing domain: ${domain}`);
+    }
+  }
+  assertPlainObjectWithKeys(sigObj, ['format', 'version', 'alg', 'key', 'signature'], [], 'os.signature v3');
+  if (sigObj.format !== 'os.signature' || sigObj.version !== 3) {
     throw new Error('Unsupported signature format.');
   }
-  if (typeof sigObj.key !== 'string' || !HEX64.test(sigObj.key)) {
+  if (sigObj.alg !== requiredAlg) {
+    throw new Error(`Signature algorithm mismatch (expected '${requiredAlg}', got '${sigObj.alg}').`);
+  }
+  if (typeof sigObj.key !== 'string' || !HEX96.test(sigObj.key)) {
     throw new Error('Invalid publisher key identifier.');
   }
-  if (typeof sigObj.signature !== 'string' || !HEX128.test(sigObj.signature)) {
-    throw new Error('Invalid Ed25519 signature encoding.');
-  }
-  if (!trust || typeof trust !== 'object' || typeof trust.keys !== 'object') {
+  if (!trust || typeof trust !== 'object') {
     throw new Error('Missing publisher trust configuration.');
   }
   const revoked = Array.isArray(trust.revoked) ? trust.revoked : [];
   if (revoked.includes(sigObj.key)) {
     throw new Error('Release publisher key is revoked.');
   }
-  const pubHex = trust.keys[sigObj.key];
-  if (typeof pubHex !== 'string' || !HEX64.test(pubHex)) {
+  const entry = keyMap && typeof keyMap === 'object' && Object.hasOwn(keyMap, sigObj.key)
+    ? keyMap[sigObj.key]
+    : null;
+  if (!entry) {
     throw new Error('Release publisher is not trusted.');
   }
-  const pubBytes = unhex(pubHex);
-  if (await sha256Hex(pubBytes, cryptoApi) !== sigObj.key) {
+  assertPlainObjectWithKeys(entry, ['alg', 'public_key'], [], 'trust key entry');
+  if (entry.alg !== sigObj.alg || entry.alg !== requiredAlg) {
+    throw new Error('Publisher key algorithm mismatch.');
+  }
+  const pkLen = requiredAlg === ALG_ML_DSA_87 ? ML_DSA_87_PK_LEN : SLH_DSA_SHA2_256S_PK_LEN;
+  const sigLen = requiredAlg === ALG_ML_DSA_87 ? ML_DSA_87_SIG_LEN : SLH_DSA_SHA2_256S_SIG_LEN;
+  const pkBytes = decodeBase64UrlStrict(entry.public_key, pkLen);
+  if (pqc.key_id_hex(entry.alg, pkBytes) !== sigObj.key) {
     throw new Error('Publisher key identifier mismatch.');
   }
-  const subtle = cryptoApi?.subtle ?? globalThis.crypto?.subtle;
-  const key = await subtle.importKey('raw', pubBytes, 'Ed25519', false, ['verify']);
-  const prefix = new TextEncoder().encode(domain + '\0');
-  const message = new Uint8Array(prefix.length + bytes.byteLength);
-  message.set(prefix, 0);
-  message.set(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes), prefix.length);
-  const ok = await subtle.verify('Ed25519', key, unhex(sigObj.signature), message);
-  if (!ok) throw new Error('Invalid release/image Ed25519 signature.');
+  const sigBytes = decodeBase64UrlStrict(sigObj.signature, sigLen);
+  const payload = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const ok = requiredAlg === ALG_ML_DSA_87
+    ? pqc.verify_ml_dsa_87(domain, payload, pkBytes, sigBytes)
+    : pqc.verify_slh_dsa_sha2_256s(domain, payload, pkBytes, sigBytes);
+  if (!ok) {
+    throw new Error(`Invalid ${requiredAlg} signature.`);
+  }
   return sigObj.key;
 }
 
-// --- Anchored monotonic trust store helpers ---
-
-async function normalizeTrustObject(trust, cryptoApi) {
-  if (!trust || typeof trust !== 'object' || !trust.keys || typeof trust.keys !== 'object' || Array.isArray(trust.keys)) {
-    throw new Error('Invalid publisher trust configuration.');
+export async function verifyTrustRotationV3(
+  currentRawTrustBytes,
+  currentTrust,
+  rawRotationBytes,
+  rotationSigObj,
+  options = {},
+) {
+  const pqc = options.pqc ?? await ensurePqcVerify(options);
+  const cryptoApi = options.cryptoApi ?? globalThis.crypto;
+  const validCurrent = validateTrustV3(currentTrust, pqc);
+  assertPlainObjectWithKeys(rotationSigObj, ['format', 'version', 'mldsa', 'slh'], [], 'os.rotation-signatures v3');
+  if (rotationSigObj.format !== 'os.rotation-signatures' || rotationSigObj.version !== 3) {
+    throw new Error('Unsupported rotation signatures format.');
   }
-  const keys = {};
-  for (const [k, v] of Object.entries(trust.keys)) {
-    if (!HEX64.test(k) || typeof v !== 'string' || !HEX64.test(v)) {
-      throw new Error('Invalid publisher key entry in trust policy.');
-    }
-    if (await sha256Hex(unhex(v), cryptoApi) !== k) {
-      throw new Error('Publisher key identifier mismatch in trust policy.');
-    }
-    keys[k] = v;
+  const rotBytes = rawRotationBytes instanceof Uint8Array ? rawRotationBytes : new Uint8Array(rawRotationBytes);
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const payload = JSON.parse(decoder.decode(rotBytes));
+  assertPlainObjectWithKeys(
+    payload,
+    ['format', 'version', 'epoch', 'previous_trust_sha384', 'trust_b64'],
+    [],
+    'os.trust.rotation v3',
+  );
+  if (payload.format !== 'os.trust.rotation' || payload.version !== 3) {
+    throw new Error('Unsupported trust rotation format.');
   }
-  const revokedSet = new Set();
-  const revokedRaw = trust.revoked ?? [];
-  if (!Array.isArray(revokedRaw)) throw new Error('Invalid revoked key list in trust policy.');
-  for (const r of revokedRaw) {
-    if (typeof r !== 'string' || !HEX64.test(r)) {
-      throw new Error('Invalid revoked key identifier in trust policy.');
-    }
-    revokedSet.add(r);
+  if (!Number.isSafeInteger(payload.epoch) || payload.epoch !== validCurrent.epoch + 1) {
+    throw new Error(`Trust rotation epoch mismatch (expected ${validCurrent.epoch + 1}, got ${payload.epoch}).`);
   }
-  return { keys, revoked: [...revokedSet].sort() };
+  if (typeof payload.previous_trust_sha384 !== 'string' || !HEX96.test(payload.previous_trust_sha384)) {
+    throw new Error('Invalid previous_trust_sha384 in trust rotation.');
+  }
+  const currentSha384 = await sha384Hex(currentRawTrustBytes, cryptoApi);
+  if (payload.previous_trust_sha384 !== currentSha384) {
+    throw new Error('Trust rotation previous_trust_sha384 mismatch.');
+  }
+  // Dual-signed trust rotation: BOTH ML-DSA-87 AND SLH-DSA-SHA2-256s MUST verify over exact raw bytes!
+  const mldsaSigner = await verifyPqcDetached(
+    SIGNING_DOMAIN_TRUST_ROTATION_V3,
+    rotBytes,
+    rotationSigObj.mldsa,
+    validCurrent,
+    { requiredAlg: ALG_ML_DSA_87, keyMap: validCurrent.root_mldsa_keys, pqc },
+  );
+  const slhSigner = await verifyPqcDetached(
+    SIGNING_DOMAIN_TRUST_ROTATION_V3,
+    rotBytes,
+    rotationSigObj.slh,
+    validCurrent,
+    { requiredAlg: ALG_SLH_DSA_SHA2_256S, keyMap: validCurrent.root_slh_keys, pqc },
+  );
+  if (typeof payload.trust_b64 !== 'string' || payload.trust_b64.length === 0) {
+    throw new Error('Invalid trust_b64 in trust rotation.');
+  }
+  const nextRawTrustBytes = decodeBase64UrlStrict(payload.trust_b64);
+  const nextTrustRaw = JSON.parse(decoder.decode(nextRawTrustBytes));
+  const nextTrust = validateTrustV3(nextTrustRaw, pqc);
+  if (nextTrust.epoch !== payload.epoch) {
+    throw new Error('Rotated trust bundle epoch does not match rotation payload epoch.');
+  }
+  if (nextTrust.min_release_seq < validCurrent.min_release_seq) {
+    throw new Error('Trust rotation attempted min_release_seq downgrade.');
+  }
+  const nextRevoked = new Set(nextTrust.revoked);
+  for (const revKey of validCurrent.revoked) {
+    if (!nextRevoked.has(revKey)) {
+      throw new Error(`Trust rotation dropped revoked key ${revKey}.`);
+    }
+  }
+  return {
+    rawTrustBytes: nextRawTrustBytes,
+    rawTrustB64: payload.trust_b64,
+    trust: nextTrust,
+    mldsaSigner,
+    slhSigner,
+  };
 }
+
+// --- Anchored monotonic Trust v3 head helpers ---
 
 function cloneTrustRoot(root) {
   return {
-    keys: { ...(root.keys ?? {}) },
-    revoked: [...new Set(Array.isArray(root.revoked) ? root.revoked : [])].sort(),
-    minReleaseSeq: Number.isSafeInteger(root.minReleaseSeq) ? root.minReleaseSeq : 0,
-    requireExplicitSeq: Boolean(root.requireExplicitSeq),
+    format: 'os.trust.head',
+    version: 3,
+    rawTrustB64: root.rawTrustB64,
+    trust: structuredClone(root.trust),
+    minReleaseSeq: Number.isSafeInteger(root.minReleaseSeq) ? root.minReleaseSeq : (root.trust?.min_release_seq ?? 0),
+    requireExplicitSeq: Boolean(root.requireExplicitSeq) || (root.trust?.min_release_seq ?? 0) > 0,
     maxInstalledSeq: Number.isSafeInteger(root.maxInstalledSeq) ? root.maxInstalledSeq : 0,
     releaseSeqs: { ...(root.releaseSeqs ?? {}) },
   };
 }
 
-function publicTrustOf(root) {
+function buildTrustHeadFromBytes(rawTrustBytes, pqc) {
+  const bytes = rawTrustBytes instanceof Uint8Array ? rawTrustBytes : new Uint8Array(rawTrustBytes);
+  const parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+  const trust = validateTrustV3(parsed, pqc);
   return {
-    keys: { ...(root.keys ?? {}) },
-    revoked: [...new Set(Array.isArray(root.revoked) ? root.revoked : [])].sort(),
+    format: 'os.trust.head',
+    version: 3,
+    rawTrustB64: encodeBase64Url(bytes),
+    trust,
+    minReleaseSeq: trust.min_release_seq,
+    requireExplicitSeq: trust.min_release_seq > 0,
+    maxInstalledSeq: 0,
+    releaseSeqs: {},
   };
 }
 
-async function applySignedTrustRotation(rotation, root, cryptoApi) {
-  if (!rotation || typeof rotation !== 'object') throw new Error('Invalid trust rotation statement.');
-  if (rotation.format !== 'os.trust.rotation' || rotation.version !== 1 || typeof rotation.payload !== 'string') {
-    throw new Error('Unsupported trust rotation format.');
+function normalizePinnedTrustInput(pinnedTrust, pqc) {
+  if (pinnedTrust instanceof Uint8Array) {
+    return buildTrustHeadFromBytes(pinnedTrust, pqc);
   }
-  const payloadBytes = new TextEncoder().encode(rotation.payload);
-  await verifyEd25519Detached(SIGNING_DOMAIN_TRUST_V2, payloadBytes, rotation.signature, publicTrustOf(root), cryptoApi);
-  const parsed = JSON.parse(rotation.payload);
-  if (!parsed || typeof parsed !== 'object') throw new Error('Invalid trust rotation payload.');
+  if (typeof pinnedTrust === 'string') {
+    return buildTrustHeadFromBytes(decodeBase64UrlStrict(pinnedTrust), pqc);
+  }
+  if (pinnedTrust && typeof pinnedTrust === 'object') {
+    if (pinnedTrust.rawBytes instanceof Uint8Array) {
+      const head = buildTrustHeadFromBytes(pinnedTrust.rawBytes, pqc);
+      if (pinnedTrust.trust && !trustsEqual(head.trust, validateTrustV3(pinnedTrust.trust, pqc))) {
+        throw new Error('Pinned trust rawBytes does not match trust object.');
+      }
+      return head;
+    }
+    if (typeof pinnedTrust.rawTrustB64 === 'string') {
+      const head = buildTrustHeadFromBytes(decodeBase64UrlStrict(pinnedTrust.rawTrustB64), pqc);
+      if (pinnedTrust.trust && !trustsEqual(head.trust, validateTrustV3(pinnedTrust.trust, pqc))) {
+        throw new Error('Pinned trust rawTrustB64 does not match trust object.');
+      }
+      return head;
+    }
+    const trust = validateTrustV3(pinnedTrust, pqc);
+    const rawBytes = new TextEncoder().encode(JSON.stringify(pinnedTrust));
+    return {
+      format: 'os.trust.head',
+      version: 3,
+      rawTrustB64: encodeBase64Url(rawBytes),
+      trust,
+      minReleaseSeq: trust.min_release_seq,
+      requireExplicitSeq: trust.min_release_seq > 0,
+      maxInstalledSeq: 0,
+      releaseSeqs: {},
+    };
+  }
+  throw new Error('Invalid pinned trust configuration.');
+}
 
-  const revoked = new Set(root.revoked);
-  if (Array.isArray(parsed.revoke_keys)) {
-    for (const keyId of parsed.revoke_keys) {
-      if (typeof keyId !== 'string' || !HEX64.test(keyId)) {
-        throw new Error('Invalid revoked key identifier in trust rotation.');
-      }
-      revoked.add(keyId);
+function normalizeRotationsInput(rotations) {
+  if (!rotations) return [];
+  const list = Array.isArray(rotations) ? rotations : [rotations];
+  return list.map(item => {
+    if (!item || typeof item !== 'object') throw new Error('Invalid trust rotation entry.');
+    const rawBytes = item.payloadBytes instanceof Uint8Array
+      ? item.payloadBytes
+      : typeof item.payload_b64 === 'string'
+        ? decodeBase64UrlStrict(item.payload_b64)
+        : null;
+    if (!rawBytes || !item.signature) {
+      throw new Error('Trust rotation entry must include payload_b64 (or payloadBytes) and signature.');
     }
-  }
-  if (parsed.add_keys && typeof parsed.add_keys === 'object' && !Array.isArray(parsed.add_keys)) {
-    for (const [k, v] of Object.entries(parsed.add_keys)) {
-      if (!HEX64.test(k) || typeof v !== 'string' || !HEX64.test(v)) {
-        throw new Error('Invalid added key in trust rotation.');
-      }
-      if (await sha256Hex(unhex(v), cryptoApi) !== k) {
-        throw new Error('Added publisher key identifier mismatch in trust rotation.');
-      }
-      if (k in root.keys && root.keys[k] !== v) {
-        throw new Error('Conflicting publisher public key in trust rotation.');
-      }
-      if (!revoked.has(k)) {
-        root.keys[k] = v;
-      }
-    }
-  }
-  if (parsed.min_release_seq !== undefined) {
-    if (!Number.isSafeInteger(parsed.min_release_seq) || parsed.min_release_seq < 0) {
-      throw new Error('Invalid min_release_seq in trust rotation.');
-    }
-    root.minReleaseSeq = Math.max(root.minReleaseSeq, parsed.min_release_seq);
-    if (parsed.min_release_seq > 0) root.requireExplicitSeq = true;
-  }
-  root.revoked = [...revoked].sort();
+    return { rawBytes, signature: item.signature };
+  });
 }
 
 async function reconcileTrustRoot(existingRoot, incomingTrust, {
   pinnedTrust = null,
-  rotation = null,
+  incomingRawTrustBytes = null,
+  rotations = null,
   incomingMinReleaseSeq = undefined,
   allowBootstrap = true,
+  pqc = null,
   cryptoApi = globalThis.crypto,
 } = {}) {
+  const verifier = pqc ?? await ensurePqcVerify({ cryptoApi });
   let root;
+  let headBytes;
+  let rotated = false;
+
   if (existingRoot) {
     root = cloneTrustRoot(existingRoot);
+    if (typeof root.rawTrustB64 !== 'string' || !root.rawTrustB64) {
+      throw new Error('Anchored trust root is missing rawTrustB64.');
+    }
+    headBytes = decodeBase64UrlStrict(root.rawTrustB64);
+    const parsedStored = validateTrustV3(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(headBytes)), verifier);
+    root.trust = validateTrustV3(root.trust, verifier);
+    if (!trustsEqual(parsedStored, root.trust)) {
+      throw new Error('Stored offline trust root raw bytes mismatch.');
+    }
     if (pinnedTrust) {
-      const normPinned = await normalizeTrustObject(pinnedTrust, cryptoApi);
-      const rev = new Set(root.revoked);
-      for (const r of normPinned.revoked) rev.add(r);
-      for (const [k, v] of Object.entries(normPinned.keys)) {
-        if (k in root.keys && root.keys[k] !== v) {
-          throw new Error('Conflicting publisher public key against pinned trust root.');
-        }
-        root.keys[k] = v;
+      const pinnedHead = normalizePinnedTrustInput(pinnedTrust, verifier);
+      if (pinnedHead.trust.epoch > root.trust.epoch) {
+        throw new Error('Pinned trust epoch exceeds anchored trust root without signed rotation.');
       }
-      root.revoked = [...rev].sort();
+      if (pinnedHead.trust.epoch === root.trust.epoch && !trustsEqual(pinnedHead.trust, root.trust)) {
+        throw new Error('Conflicting publisher trust bundle against anchored trust root.');
+      }
     }
   } else if (pinnedTrust) {
-    const normPinned = await normalizeTrustObject(pinnedTrust, cryptoApi);
-    root = cloneTrustRoot({ ...normPinned, minReleaseSeq: 0, requireExplicitSeq: false, maxInstalledSeq: 0, releaseSeqs: {} });
-  } else if (allowBootstrap && incomingTrust) {
-    const normIncoming = await normalizeTrustObject(incomingTrust, cryptoApi);
-    root = cloneTrustRoot({ ...normIncoming, minReleaseSeq: 0, requireExplicitSeq: false, maxInstalledSeq: 0, releaseSeqs: {} });
+    root = normalizePinnedTrustInput(pinnedTrust, verifier);
+    headBytes = decodeBase64UrlStrict(root.rawTrustB64);
+  } else if (allowBootstrap && (incomingRawTrustBytes || incomingTrust)) {
+    if (incomingRawTrustBytes) {
+      root = buildTrustHeadFromBytes(incomingRawTrustBytes, verifier);
+      headBytes = incomingRawTrustBytes instanceof Uint8Array ? incomingRawTrustBytes : new Uint8Array(incomingRawTrustBytes);
+      if (incomingTrust && !trustsEqual(root.trust, validateTrustV3(incomingTrust, verifier))) {
+        throw new Error('Boot entries trust_b64 does not match trust object.');
+      }
+    } else {
+      root = normalizePinnedTrustInput(incomingTrust, verifier);
+      headBytes = decodeBase64UrlStrict(root.rawTrustB64);
+    }
   } else {
     throw new Error('No anchored profile trust root available.');
   }
 
-  if (rotation) {
-    await applySignedTrustRotation(rotation, root, cryptoApi);
+  // Apply ONLY dual-signed `os.trust.rotation.v3` steps chained from current raw bytes & epoch!
+  const rotList = normalizeRotationsInput(rotations);
+  for (const rot of rotList) {
+    const step = await verifyTrustRotationV3(headBytes, root.trust, rot.rawBytes, rot.signature, {
+      pqc: verifier,
+      cryptoApi,
+    });
+    headBytes = step.rawTrustBytes;
+    root.rawTrustB64 = step.rawTrustB64;
+    root.trust = step.trust;
+    root.minReleaseSeq = Math.max(root.minReleaseSeq, step.trust.min_release_seq);
+    if (step.trust.min_release_seq > 0) root.requireExplicitSeq = true;
+    rotated = true;
   }
 
-  if (incomingTrust) {
-    // When anchored, monotonically merge revocations and verify key consistency,
-    // but NEVER adopt unauthenticated new keys from an unverified /boot/entries response.
-    const normIncoming = await normalizeTrustObject(incomingTrust, cryptoApi);
-    const rev = new Set(root.revoked);
-    for (const r of normIncoming.revoked) rev.add(r);
-    for (const [k, v] of Object.entries(normIncoming.keys)) {
-      if (k in root.keys && root.keys[k] !== v) {
-        throw new Error('Conflicting publisher public key for existing key identifier.');
+  // CRITICAL (Opus H9 / Codex B6): NEVER adopt unsigned trust mutations from `/boot/entries`!
+  // Once anchored, any mismatch between incoming unsigned trust and the anchored (or newly rotated)
+  // trust head MUST be rejected without mutating stored trust!
+  if (existingRoot || pinnedTrust) {
+    if (incomingRawTrustBytes) {
+      const parsedInc = validateTrustV3(
+        JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(incomingRawTrustBytes)),
+        verifier,
+      );
+      if (!trustsEqual(parsedInc, root.trust)) {
+        throw new Error('Unsigned trust mutation rejected: trust updates require a dual-signed os.trust.rotation.v3.');
       }
     }
-    root.revoked = [...rev].sort();
+    if (incomingTrust) {
+      const normIncoming = validateTrustV3(incomingTrust, verifier);
+      if (!trustsEqual(normIncoming, root.trust)) {
+        throw new Error('Unsigned trust mutation rejected: trust updates require a dual-signed os.trust.rotation.v3.');
+      }
+    }
   }
 
   if (incomingMinReleaseSeq !== undefined) {
     if (!Number.isSafeInteger(incomingMinReleaseSeq) || incomingMinReleaseSeq < 0) {
       throw new Error('Invalid min_release_seq in boot entries.');
     }
-    root.minReleaseSeq = Math.max(root.minReleaseSeq, incomingMinReleaseSeq);
-    if (incomingMinReleaseSeq > 0) root.requireExplicitSeq = true;
+    if (incomingMinReleaseSeq > root.trust.min_release_seq) {
+      throw new Error('Unsigned min_release_seq mutation rejected: update min_release_seq via dual-signed os.trust.rotation.v3.');
+    }
   }
 
-  return { trustRoot: root, trust: publicTrustOf(root) };
-}
-
-function trustRootChanged(before, after) {
-  if (!before) return false;
-  if ((before.minReleaseSeq || 0) !== (after.minReleaseSeq || 0)) return true;
-  if (Boolean(before.requireExplicitSeq) !== Boolean(after.requireExplicitSeq)) return true;
-  const bRev = [...new Set(before.revoked ?? [])].sort();
-  const aRev = [...new Set(after.revoked ?? [])].sort();
-  if (bRev.length !== aRev.length || bRev.some((v, i) => v !== aRev[i])) return true;
-  const bKeys = Object.keys(before.keys ?? {}).sort();
-  const aKeys = Object.keys(after.keys ?? {}).sort();
-  if (bKeys.length !== aKeys.length || bKeys.some((k, i) => k !== aKeys[i] || before.keys[k] !== after.keys[k])) return true;
-  return false;
+  return { trustRoot: root, trust: structuredClone(root.trust), rawTrustBytes: headBytes, rotated };
 }
 
 function isGenerationRevoked(gen, trustRoot) {
-  if (!gen || !trustRoot) return true;
-  const revoked = new Set(Array.isArray(trustRoot.revoked) ? trustRoot.revoked : []);
-  const keys = trustRoot.keys ?? {};
+  if (!gen || !hasTrustRoot(trustRoot)) return true;
+  const trust = trustRoot.trust;
+  const revoked = new Set(Array.isArray(trust.revoked) ? trust.revoked : []);
+  const keys = trust.release_keys ?? {};
   // Missing or malformed signer metadata is NEVER trusted; force recovery.
-  if (typeof gen.signer !== 'string' || !HEX64.test(gen.signer)) return true;
+  if (typeof gen.signer !== 'string' || !HEX96.test(gen.signer)) return true;
   if (!Array.isArray(gen.imageSigners) || gen.imageSigners.length === 0) return true;
   const signers = [gen.signer, ...gen.imageSigners];
-  if (!signers.every(k => typeof k === 'string' && HEX64.test(k))) return true;
+  if (!signers.every(k => typeof k === 'string' && HEX96.test(k))) return true;
   return signers.some(k => revoked.has(k) || !Object.hasOwn(keys, k));
 }
 
@@ -507,11 +833,14 @@ function extractReleaseSeq(release) {
 
 function checkAndAdvanceAntiDowngrade(root, releaseId, explicitSeq, { allowDowngrade = false } = {}) {
   const next = cloneTrustRoot(root);
+  const floor = Math.max(next.minReleaseSeq, next.trust?.min_release_seq ?? 0);
+  next.minReleaseSeq = floor;
+  if (floor > 0) next.requireExplicitSeq = true;
   if (explicitSeq !== null) {
-    if (!allowDowngrade && explicitSeq < next.minReleaseSeq) {
-      throw new Error(`Release downgrade refused (seq ${explicitSeq} < minReleaseSeq ${next.minReleaseSeq}).`);
+    if (!allowDowngrade && explicitSeq < floor) {
+      throw new Error(`Release downgrade refused (seq ${explicitSeq} < minReleaseSeq ${floor}).`);
     }
-    next.minReleaseSeq = Math.max(next.minReleaseSeq, explicitSeq);
+    next.minReleaseSeq = Math.max(floor, explicitSeq);
     next.requireExplicitSeq = true;
     next.releaseSeqs[releaseId] = explicitSeq;
   } else {
@@ -531,7 +860,7 @@ function checkAndAdvanceAntiDowngrade(root, releaseId, explicitSeq, { allowDowng
   return next;
 }
 
-export function validateReleaseV2Manifest(release) {
+export function validateReleaseV3Manifest(release) {
   if (!release || typeof release !== 'object') throw new Error('Invalid release manifest.');
   if (release.format !== 'os.release' || release.version !== RELEASE_VERSION) {
     throw new Error(`Unsupported release format/version (${release.format} v${release.version}).`);
@@ -548,13 +877,16 @@ export function validateReleaseV2Manifest(release) {
   extractReleaseSeq(release);
   const loader = release.loader;
   if (!loader || typeof loader !== 'object') throw new Error('Missing release loader metadata.');
-  for (const field of ['entry', 'client_kernel_js', 'client_kernel_wasm']) {
+  for (const field of ['entry', 'client_kernel_js', 'client_kernel_wasm', 'pqc_verify_js', 'pqc_verify_wasm']) {
     if (!validPath(loader[field]) || loader[field] === '/') {
       throw new Error(`Invalid loader.${field}`);
     }
   }
-  if (typeof loader.client_kernel_sha256 !== 'string' || !HEX64.test(loader.client_kernel_sha256)) {
-    throw new Error('Invalid loader.client_kernel_sha256.');
+  if (typeof loader.client_kernel_sha384 !== 'string' || !HEX96.test(loader.client_kernel_sha384)) {
+    throw new Error('Invalid loader.client_kernel_sha384.');
+  }
+  if (typeof loader.pqc_verify_sha384 !== 'string' || !HEX96.test(loader.pqc_verify_sha384)) {
+    throw new Error('Invalid loader.pqc_verify_sha384.');
   }
   if (!loader.host_adapter || loader.host_adapter.min > HOST_ADAPTER_VERSION || loader.host_adapter.max < HOST_ADAPTER_VERSION) {
     throw new Error('Incompatible host_adapter version range.');
@@ -565,7 +897,7 @@ export function validateReleaseV2Manifest(release) {
   const all = [release.boot, release.initramfs, release.root_template, release.base, ...release.sysext, ...release.confext];
   const seen = new Set();
   for (const id of all) {
-    if (typeof id !== 'string' || !HEX64.test(id)) throw new Error('Invalid image digest in release.');
+    if (typeof id !== 'string' || !HEX96.test(id)) throw new Error('Invalid image digest in release.');
     if (seen.has(id)) throw new Error('Duplicate image digest in release.');
     seen.add(id);
   }
@@ -649,7 +981,7 @@ function allowsImagePath(kind, path, isDir) {
   }
 }
 
-export function validateImageV2Manifest(image, expectedKind) {
+export function validateImageV3Manifest(image, expectedKind) {
   if (!image || typeof image !== 'object') throw new Error('Invalid image manifest.');
   if (image.format !== 'os.image' || image.version !== IMAGE_VERSION) {
     throw new Error(`Unsupported image format/version (${image.format} v${image.version}).`);
@@ -696,8 +1028,8 @@ export function validateImageV2Manifest(image, expectedKind) {
       throw new Error('Boot assets cannot contain symlinks.');
     }
     if (entry.node?.type === 'file') {
-      const { sha256, size, chunk_size: chunkSize, chunks } = entry.node;
-      if (typeof sha256 !== 'string' || !HEX64.test(sha256)) throw new Error('Invalid file sha256.');
+      const { sha384, size, chunk_size: chunkSize, chunks } = entry.node;
+      if (typeof sha384 !== 'string' || !HEX96.test(sha384)) throw new Error('Invalid file sha384.');
       if (!Number.isSafeInteger(size) || size < 0) throw new Error('Invalid file size.');
       if (!isPowerOfTwo(chunkSize) || chunkSize < CHUNK_SIZE_MIN || chunkSize > CHUNK_SIZE_MAX) {
         throw new Error('Invalid file chunk_size.');
@@ -707,10 +1039,10 @@ export function validateImageV2Manifest(image, expectedKind) {
         throw new Error(`Chunk digest count mismatch on ${entry.path}.`);
       }
       for (const c of chunks) {
-        if (typeof c !== 'string' || !HEX64.test(c)) throw new Error('Invalid chunk digest hex.');
+        if (typeof c !== 'string' || !HEX96.test(c)) throw new Error('Invalid chunk digest hex.');
       }
-      if (size === 0 && sha256 !== EMPTY_SHA256) throw new Error('Empty file sha256 mismatch.');
-      if (chunks.length === 1 && chunks[0] !== sha256) throw new Error('Single-chunk digest mismatch.');
+      if (size === 0 && sha384 !== EMPTY_SHA384) throw new Error('Empty file sha384 mismatch.');
+      if (chunks.length === 1 && chunks[0] !== sha384) throw new Error('Single-chunk digest mismatch.');
     } else if (entry.node?.type === 'symlink') {
       const target = entry.node.target;
       if (typeof target !== 'string' || !target || target.length > 4096 || target.includes('\0')) {
@@ -767,14 +1099,17 @@ export function validateImageV2Manifest(image, expectedKind) {
 }
 
 function validateBootLoaderBinding(release, bootByPath) {
-  for (const field of ['entry', 'client_kernel_js', 'client_kernel_wasm']) {
+  for (const field of ['entry', 'client_kernel_js', 'client_kernel_wasm', 'pqc_verify_js', 'pqc_verify_wasm']) {
     const found = bootByPath.get(release.loader[field]);
     if (!found || found.node.type !== 'file') {
       throw new Error(`Boot image missing loader asset ${release.loader[field]}.`);
     }
   }
-  if (bootByPath.get(release.loader.client_kernel_wasm).node.sha256 !== release.loader.client_kernel_sha256) {
-    throw new Error('Loader client_kernel_sha256 does not match boot image.');
+  if (bootByPath.get(release.loader.client_kernel_wasm).node.sha384 !== release.loader.client_kernel_sha384) {
+    throw new Error('Loader client_kernel_sha384 does not match boot image.');
+  }
+  if (bootByPath.get(release.loader.pqc_verify_wasm).node.sha384 !== release.loader.pqc_verify_sha384) {
+    throw new Error('Loader pqc_verify_sha384 does not match boot image.');
   }
 }
 
@@ -853,7 +1188,7 @@ function openBrowserDb(idbFactory = globalThis.indexedDB) {
 function emptyOfflineState() {
   return {
     format: 'os.offline.state',
-    version: 2,
+    version: OFFLINE_STATE_VERSION,
     revision: 0,
     active: null,
     previous: null,
@@ -866,7 +1201,13 @@ function emptyOfflineState() {
 
 function offlineStateRecord(raw) {
   if (raw === undefined) return emptyOfflineState();
-  if (raw?.format !== 'os.offline.state' || raw.version !== 2) {
+  if (raw?.format === 'os.offline.state' && (raw.version === 1 || raw.version === 2)) {
+    throw legacyProfileError(
+      `offline_state_v${raw.version}`,
+      `Legacy pre-PQC offline release profile detected (v${raw.version}). Open Stage 0 recovery to reset legacy profile.`,
+    );
+  }
+  if (raw?.format !== 'os.offline.state' || raw.version !== OFFLINE_STATE_VERSION) {
     throw Object.assign(new Error('Unsupported offline release state format or version.'), { errno: 'EPROTONOSUPPORT' });
   }
   return raw;
@@ -921,6 +1262,21 @@ function createBrowserStateStore(idbFactory = globalThis.indexedDB) {
           tx.oncomplete = () => resolve(nextState);
           tx.onerror = () => reject(tx.error ?? new Error('Strict IndexedDB transaction failed.'));
           tx.onabort = () => reject(tx.error ?? new Error('Strict IndexedDB transaction aborted.'));
+        });
+      } finally {
+        db.close();
+      }
+    },
+    async resetStrict() {
+      const db = await openBrowserDb(idbFactory);
+      try {
+        return await new Promise((resolve, reject) => {
+          const tx = openStrictWriteTransaction(db, OFFLINE_STORE);
+          const fresh = emptyOfflineState();
+          tx.objectStore(OFFLINE_STORE).put(fresh, OFFLINE_STATE_KEY);
+          tx.oncomplete = () => resolve(fresh);
+          tx.onerror = () => reject(tx.error ?? new Error('Strict IndexedDB reset failed.'));
+          tx.onabort = () => reject(tx.error ?? new Error('Strict IndexedDB reset aborted.'));
         });
       } finally {
         db.close();
@@ -1308,7 +1664,7 @@ async function readResponseBytesCapped(res, maxBytes, controller, label) {
   return out;
 }
 
-async function verifyOpfsBlobStreaming(opfs, relPath, node, cryptoApi) {
+async function verifyOpfsBlobStreaming(opfs, relPath, node, pqc, cryptoApi) {
   const expectedSize = node.size;
   const cs = node.chunk_size;
   const expectedChunks = node.chunks;
@@ -1316,50 +1672,56 @@ async function verifyOpfsBlobStreaming(opfs, relPath, node, cryptoApi) {
   if (typeof opfs.fileSize === 'function' && typeof opfs.readRange === 'function') {
     const actualSize = await opfs.fileSize(relPath);
     if (actualSize === null || actualSize === undefined) {
-      throw new Error(`Pinned blob missing in OPFS: ${node.sha256}`);
+      throw new Error(`Pinned blob missing in OPFS: ${node.sha384}`);
     }
     if (actualSize !== expectedSize) {
       throw new Error(`Blob length mismatch: got ${actualSize}, expected ${expectedSize}.`);
     }
     if (expectedSize === 0) {
-      if (node.sha256 !== EMPTY_SHA256 || expectedChunks.length !== 0) {
+      if (node.sha384 !== EMPTY_SHA384 || expectedChunks.length !== 0) {
         throw new Error('Invalid empty blob metadata.');
       }
       return;
     }
-    const wholeHash = new IncrementalSha256();
-    let idx = 0;
-    for (let off = 0; off < expectedSize; off += cs, idx++) {
-      const end = Math.min(expectedSize, off + cs);
-      const slice = await opfs.readRange(relPath, off, end);
-      if (!slice || slice.byteLength !== end - off) {
-        throw new Error(`OPFS blob short read at chunk ${idx}.`);
+    let wholeHash = new pqc.IncrementalSha384();
+    try {
+      let idx = 0;
+      for (let off = 0; off < expectedSize; off += cs, idx++) {
+        const end = Math.min(expectedSize, off + cs);
+        const slice = await opfs.readRange(relPath, off, end);
+        if (!slice || slice.byteLength !== end - off) {
+          throw new Error(`OPFS blob short read at chunk ${idx}.`);
+        }
+        const chunkSha = await sha384Hex(slice, cryptoApi);
+        if (chunkSha !== expectedChunks[idx]) {
+          throw new Error(`Chunk ${idx} SHA-384 mismatch: got ${chunkSha}, expected ${expectedChunks[idx]}.`);
+        }
+        wholeHash.update(slice);
       }
-      const chunkSha = await sha256Hex(slice, cryptoApi);
-      if (chunkSha !== expectedChunks[idx]) {
-        throw new Error(`Chunk ${idx} SHA-256 mismatch: got ${chunkSha}, expected ${expectedChunks[idx]}.`);
+      if (idx !== expectedChunks.length) {
+        throw new Error('Chunk count mismatch during verification.');
       }
-      wholeHash.update(slice);
-    }
-    if (idx !== expectedChunks.length) {
-      throw new Error('Chunk count mismatch during verification.');
-    }
-    const fullSha = wholeHash.hex();
-    if (fullSha !== node.sha256) {
-      throw new Error(`Blob SHA-256 mismatch: got ${fullSha}, expected ${node.sha256}.`);
+      const h = wholeHash;
+      wholeHash = null;
+      const fullSha = h.finalize_hex();
+      if (fullSha !== node.sha384) {
+        throw new Error(`Blob SHA-384 mismatch: got ${fullSha}, expected ${node.sha384}.`);
+      }
+    } finally {
+      if (wholeHash) wholeHash.free();
     }
     return;
   }
 
   // Fallback for minimal in-memory test mocks without readRange/fileSize.
   const bytes = await opfs.readFile(relPath);
-  if (!bytes) throw new Error(`Pinned blob missing in OPFS: ${node.sha256}`);
+  if (!bytes) throw new Error(`Pinned blob missing in OPFS: ${node.sha384}`);
   if (bytes.byteLength !== expectedSize) {
     throw new Error(`Blob length mismatch: got ${bytes.byteLength}, expected ${expectedSize}.`);
   }
-  const fullSha = await sha256Hex(bytes, cryptoApi);
-  if (fullSha !== node.sha256) {
-    throw new Error(`Blob SHA-256 mismatch: got ${fullSha}, expected ${node.sha256}.`);
+  const fullSha = await sha384Hex(bytes, cryptoApi);
+  if (fullSha !== node.sha384) {
+    throw new Error(`Blob SHA-384 mismatch: got ${fullSha}, expected ${node.sha384}.`);
   }
   if (bytes.byteLength === 0) {
     if (expectedChunks.length !== 0) throw new Error('Non-empty chunk list for empty blob.');
@@ -1368,9 +1730,9 @@ async function verifyOpfsBlobStreaming(opfs, relPath, node, cryptoApi) {
   let idx = 0;
   for (let off = 0; off < bytes.byteLength; off += cs, idx++) {
     const slice = bytes.subarray(off, Math.min(bytes.byteLength, off + cs));
-    const chunkSha = await sha256Hex(slice, cryptoApi);
+    const chunkSha = await sha384Hex(slice, cryptoApi);
     if (chunkSha !== expectedChunks[idx]) {
-      throw new Error(`Chunk ${idx} SHA-256 mismatch: got ${chunkSha}, expected ${expectedChunks[idx]}.`);
+      throw new Error(`Chunk ${idx} SHA-384 mismatch: got ${chunkSha}, expected ${expectedChunks[idx]}.`);
     }
   }
   if (idx !== expectedChunks.length) {
@@ -1378,24 +1740,30 @@ async function verifyOpfsBlobStreaming(opfs, relPath, node, cryptoApi) {
   }
 }
 
-async function verifyExistingCommittedBlob(opfs, blobPath, expectedSha, expectedSize, cryptoApi) {
+async function verifyExistingCommittedBlob(opfs, blobPath, expectedSha, expectedSize, pqc, cryptoApi) {
   if (typeof opfs.fileSize === 'function' && typeof opfs.readRange === 'function') {
     const actualSize = await opfs.fileSize(blobPath).catch(() => null);
     if (actualSize !== expectedSize) return false;
-    if (expectedSize === 0) return expectedSha === EMPTY_SHA256;
-    const hash = new IncrementalSha256();
-    for (let off = 0; off < expectedSize; off += CHUNK_SIZE_MAX) {
-      const end = Math.min(expectedSize, off + CHUNK_SIZE_MAX);
-      const slice = await opfs.readRange(blobPath, off, end).catch(() => null);
-      if (!slice || slice.byteLength !== end - off) return false;
-      hash.update(slice);
+    if (expectedSize === 0) return expectedSha === EMPTY_SHA384;
+    let hash = new pqc.IncrementalSha384();
+    try {
+      for (let off = 0; off < expectedSize; off += CHUNK_SIZE_MAX) {
+        const end = Math.min(expectedSize, off + CHUNK_SIZE_MAX);
+        const slice = await opfs.readRange(blobPath, off, end).catch(() => null);
+        if (!slice || slice.byteLength !== end - off) return false;
+        hash.update(slice);
+      }
+      const h = hash;
+      hash = null;
+      return h.finalize_hex() === expectedSha;
+    } finally {
+      if (hash) hash.free();
     }
-    return hash.hex() === expectedSha;
   }
   const existing = await opfs.readFile(blobPath).catch(() => null);
   return existing !== null
     && existing.byteLength === expectedSize
-    && (await sha256Hex(existing, cryptoApi)) === expectedSha;
+    && (await sha384Hex(existing, cryptoApi)) === expectedSha;
 }
 
 function encodeAssetPath(path) {
@@ -1420,23 +1788,23 @@ function decodeAssetPath(encoded) {
   return validPath(path) ? path : null;
 }
 
-async function verifyInstalledManifests(opfs, releaseId, trust, cryptoApi) {
+async function verifyInstalledManifests(opfs, releaseId, trust, pqc, cryptoApi) {
   const dir = `os-releases/releases/${releaseId}`;
   const manifestBytes = await opfs.readFile(`${dir}/manifest.json`);
   const sigBytes = await opfs.readFile(`${dir}/signature.json`);
   if (!manifestBytes || !sigBytes) {
     throw new Error(`Release ${releaseId} is not fully pinned in OPFS.`);
   }
-  if (await sha256Hex(manifestBytes, cryptoApi) !== releaseId) {
+  if (await sha384Hex(manifestBytes, cryptoApi) !== releaseId) {
     throw new Error('Pinned release manifest digest mismatch.');
   }
   const decoder = new TextDecoder('utf-8', { fatal: true });
   const signatureText = decoder.decode(sigBytes);
   const manifestText = decoder.decode(manifestBytes);
   const sigObj = JSON.parse(signatureText);
-  await verifyEd25519Detached(SIGNING_DOMAIN_RELEASE_V2, manifestBytes, sigObj, trust, cryptoApi);
+  await verifyPqcDetached(SIGNING_DOMAIN_RELEASE_V3, manifestBytes, sigObj, trust, { pqc });
   const release = JSON.parse(manifestText);
-  const imageHashes = validateReleaseV2Manifest(release);
+  const imageHashes = validateReleaseV3Manifest(release);
 
   const expectedKinds = [
     'boot',
@@ -1456,13 +1824,13 @@ async function verifyInstalledManifests(opfs, releaseId, trust, cryptoApi) {
     const imgBytes = await opfs.readFile(`${dir}/images/${hash}.json`);
     const imgSigBytes = await opfs.readFile(`${dir}/images/${hash}.sig`);
     if (!imgBytes || !imgSigBytes) throw new Error(`Pinned image ${hash} missing in OPFS.`);
-    if (await sha256Hex(imgBytes, cryptoApi) !== hash) throw new Error(`Pinned image ${hash} digest mismatch.`);
+    if (await sha384Hex(imgBytes, cryptoApi) !== hash) throw new Error(`Pinned image ${hash} digest mismatch.`);
     const sigText = decoder.decode(imgSigBytes);
     const imgSigObj = JSON.parse(sigText);
-    await verifyEd25519Detached(SIGNING_DOMAIN_IMAGE_V2, imgBytes, imgSigObj, trust, cryptoApi);
+    await verifyPqcDetached(SIGNING_DOMAIN_IMAGE_V3, imgBytes, imgSigObj, trust, { pqc });
     const imageText = decoder.decode(imgBytes);
     const parsed = JSON.parse(imageText);
-    const byPath = validateImageV2Manifest(parsed, expectedKinds[i]);
+    const byPath = validateImageV3Manifest(parsed, expectedKinds[i]);
     imagesRaw.push(imageText);
     sigsRaw.push(sigText);
     parsedImages.push(parsed);
@@ -1501,8 +1869,8 @@ async function withReleaseCommit(id, locks, commit) {
 }
 
 /**
- * Creates an atomic Release v2 offline installer.
- * Accepts optional injected `{ fetch, opfs, stateStore, cacheStore, crypto, locks, pinnedTrust }`
+ * Creates an atomic Release v3 offline installer (Pure-PQC ML-DSA-87 + SLH-DSA-SHA2-256s + SHA-384).
+ * Accepts optional injected `{ fetch, opfs, stateStore, cacheStore, crypto, locks, pinnedTrust, pqcVerify }`
  * for deterministic unit tests; defaults to real browser OPFS, IndexedDB `{ durability: "strict" }`,
  * Web Locks, and Cache Storage.
  */
@@ -1512,8 +1880,18 @@ export function createOfflineInstaller(options = {}) {
   const opfs = options.opfs ?? createBrowserOpfsStore(options.opfsRoot);
   const stateStore = options.stateStore ?? createBrowserStateStore(options.indexedDB);
   const cacheStore = options.cacheStore ?? createBrowserCacheStore(options.caches);
+  const cachesApi = options.caches ?? globalThis.caches;
   const locksApi = options.locks !== undefined ? options.locks : globalThis.navigator?.locks;
   const pinnedTrust = options.pinnedTrust ?? null;
+  const getPqc = (state = null) => ensurePqcVerify({
+    pqcVerify: options.pqcVerify,
+    opfs,
+    cachesApi,
+    cacheStore,
+    fetchFn,
+    state,
+    cryptoApi,
+  });
 
   const activeBootLockReleases = new Map();
 
@@ -1543,9 +1921,9 @@ export function createOfflineInstaller(options = {}) {
 
   /**
    * Streams a verified blob directly to OPFS staging using at most ONE chunk (`<= 1 MiB`)
-   * of working memory plus an incremental SHA-256 hasher.
+   * of working memory plus a WASM `IncrementalSha384` hasher.
    */
-  async function streamFetchAndVerifyToOpfs(url, node, destPath) {
+  async function streamFetchAndVerifyToOpfs(url, node, destPath, pqc) {
     const expectedSize = node.size;
     const cs = node.chunk_size;
     const expectedChunks = node.chunks;
@@ -1567,7 +1945,7 @@ export function createOfflineInstaller(options = {}) {
     const writer = await opfs.openWriter?.(destPath);
     const fallbackBuf = writer ? null : new Uint8Array(expectedSize);
 
-    const wholeHash = new IncrementalSha256();
+    let wholeHash = new pqc.IncrementalSha384();
     const chunkBuf = new Uint8Array(Math.min(cs, Math.max(1, expectedSize)));
     let chunkFilled = 0;
     let chunkIdx = 0;
@@ -1579,9 +1957,9 @@ export function createOfflineInstaller(options = {}) {
         throw new Error('Chunk count exceeded manifest.');
       }
       const view = chunkBuf.subarray(0, chunkFilled);
-      const chunkSha = await sha256Hex(view, cryptoApi);
+      const chunkSha = await sha384Hex(view, cryptoApi);
       if (chunkSha !== expectedChunks[chunkIdx]) {
-        throw new Error(`Chunk ${chunkIdx} SHA-256 mismatch: got ${chunkSha}, expected ${expectedChunks[chunkIdx]}.`);
+        throw new Error(`Chunk ${chunkIdx} SHA-384 mismatch: got ${chunkSha}, expected ${expectedChunks[chunkIdx]}.`);
       }
       if (writer) await writer.write(view);
       chunkFilled = 0;
@@ -1639,9 +2017,11 @@ export function createOfflineInstaller(options = {}) {
       if (chunkIdx !== expectedChunks.length) {
         throw new Error('Chunk count mismatch during verification.');
       }
-      const fullSha = wholeHash.hex();
-      if (fullSha !== node.sha256) {
-        throw new Error(`Blob SHA-256 mismatch: got ${fullSha}, expected ${node.sha256}.`);
+      const h = wholeHash;
+      wholeHash = null;
+      const fullSha = h.finalize_hex();
+      if (fullSha !== node.sha384) {
+        throw new Error(`Blob SHA-384 mismatch: got ${fullSha}, expected ${node.sha384}.`);
       }
 
       if (writer) {
@@ -1652,6 +2032,8 @@ export function createOfflineInstaller(options = {}) {
     } catch (err) {
       if (writer) await writer.abort().catch(() => {});
       throw err;
+    } finally {
+      if (wholeHash) wholeHash.free();
     }
   }
 
@@ -1661,10 +2043,10 @@ export function createOfflineInstaller(options = {}) {
     await opfs.writeFile(relPath, bytes);
   }
 
-  async function promoteBlobs(stagingDir, stagedBlobs) {
+  async function promoteBlobs(stagingDir, stagedBlobs, pqc) {
     for (const [sha, meta] of stagedBlobs.entries()) {
       const blobPath = `os-releases/blobs/${sha}`;
-      const validExisting = await verifyExistingCommittedBlob(opfs, blobPath, sha, meta.size, cryptoApi);
+      const validExisting = await verifyExistingCommittedBlob(opfs, blobPath, sha, meta.size, pqc, cryptoApi);
       if (!validExisting) {
         if (typeof opfs.moveFile === 'function') {
           await opfs.moveFile(`${stagingDir}/blobs/${sha}`, blobPath);
@@ -1680,9 +2062,61 @@ export function createOfflineInstaller(options = {}) {
     }
   }
 
+  async function persistVerifiedRotationHead(nextHead) {
+    return stateStore.updateStrict(cur => {
+      if (!cur.trustRoot) {
+        cur.trustRoot = cloneTrustRoot(nextHead);
+        return advanceRevision(cur);
+      }
+      if (cur.trustRoot.trust.epoch >= nextHead.trust.epoch) {
+        return cur;
+      }
+      const updated = cloneTrustRoot(cur.trustRoot);
+      updated.rawTrustB64 = nextHead.rawTrustB64;
+      updated.trust = structuredClone(nextHead.trust);
+      updated.minReleaseSeq = Math.max(updated.minReleaseSeq, nextHead.trust.min_release_seq);
+      updated.requireExplicitSeq = updated.requireExplicitSeq || nextHead.trust.min_release_seq > 0;
+      cur.trustRoot = updated;
+      return advanceRevision(cur);
+    });
+  }
+
+  /**
+   * Explicitly verify and atomically apply a dual-signed `os.trust.rotation.v3` step (or ordered chain)
+   * against the anchored profile trust head in strict IDB.
+   */
+  async function applyTrustRotation(rotationPayloadOrList, rotationSignatures = null) {
+    const existingState = await stateStore.read();
+    if (!hasTrustRoot(existingState?.trustRoot)) {
+      throw new Error('No anchored profile trust root available for rotation.');
+    }
+    const pqc = await getPqc(existingState);
+    const rotations = Array.isArray(rotationPayloadOrList)
+      ? rotationPayloadOrList
+      : [{
+          ...(rotationPayloadOrList instanceof Uint8Array
+            ? { payloadBytes: rotationPayloadOrList }
+            : typeof rotationPayloadOrList === 'string'
+              ? { payload_b64: rotationPayloadOrList }
+              : rotationPayloadOrList),
+          ...(rotationSignatures ? { signature: rotationSignatures } : {}),
+        }];
+    const reconciled = await reconcileTrustRoot(existingState.trustRoot, null, {
+      rotations,
+      allowBootstrap: false,
+      pqc,
+      cryptoApi,
+    });
+    const nextState = await persistVerifiedRotationHead(reconciled.trustRoot);
+    return { trustRoot: nextState.trustRoot, trust: structuredClone(nextState.trustRoot.trust), state: nextState };
+  }
+
   async function install(releaseId, installOpts = {}) {
-    if (typeof releaseId !== 'string' || !HEX64.test(releaseId)) {
-      throw new Error('Invalid Release v2 digest identifier.');
+    if (typeof releaseId !== 'string' || !HEX96.test(releaseId)) {
+      if (typeof releaseId === 'string' && HEX64.test(releaseId)) {
+        throw legacyProfileError('legacy_release_id', 'Legacy SHA-256 release digest is unsupported; Release v3 requires SHA-384.');
+      }
+      throw new Error('Invalid Release v3 digest identifier.');
     }
 
     const attemptId = toHex(cryptoApi.getRandomValues(new Uint8Array(8)));
@@ -1690,6 +2124,7 @@ export function createOfflineInstaller(options = {}) {
     const committedDir = `os-releases/releases/${releaseId}`;
     const cacheName = `${CACHE_PREFIX}${releaseId}`;
     const existingState = await stateStore.read();
+    const pqc = await getPqc(existingState);
 
     // Request durable browser storage persistence per Contract §2.15.
     try {
@@ -1699,11 +2134,15 @@ export function createOfflineInstaller(options = {}) {
     }
 
     try {
-      // 1. Acquire & reconcile anchored monotonic trust policy (NEVER blindly adopt entries.trust!).
+      // 1. Acquire & reconcile anchored monotonic Trust v3 policy (NEVER adopt unsigned mutations!).
       let incomingTrust = installOpts.trust ?? null;
-      let incomingRotation = installOpts.trustRotation ?? null;
+      let incomingRawTrustBytes = installOpts.rawTrustBytes
+        ?? (typeof installOpts.trustB64 === 'string' ? decodeBase64UrlStrict(installOpts.trustB64) : null);
+      let incomingRotations = installOpts.trustRotations
+        ?? (installOpts.trustRotation ? [installOpts.trustRotation] : null);
       let incomingMinReleaseSeq = installOpts.minReleaseSeq;
-      if (!incomingTrust) {
+
+      if (!incomingTrust && !incomingRawTrustBytes) {
         const entriesBytes = await fetchBytesStrict('/boot/entries', MANIFEST_MAX);
         const entries = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(entriesBytes));
         if (
@@ -1714,50 +2153,60 @@ export function createOfflineInstaller(options = {}) {
         ) {
           throw new Error('Incompatible boot authority entries.');
         }
-        incomingTrust = entries.trust;
-        if (!incomingRotation && entries.trust_rotation) incomingRotation = entries.trust_rotation;
+        incomingTrust = entries.trust ?? null;
+        if (typeof entries.trust_b64 === 'string') {
+          incomingRawTrustBytes = decodeBase64UrlStrict(entries.trust_b64);
+        }
+        if (!incomingRotations) {
+          if (Array.isArray(entries.trust_rotations) && entries.trust_rotations.length > 0) {
+            incomingRotations = entries.trust_rotations;
+          } else if (entries.trust_rotation) {
+            incomingRotations = [entries.trust_rotation];
+          }
+        }
         if (incomingMinReleaseSeq === undefined && entries.min_release_seq !== undefined) {
           incomingMinReleaseSeq = entries.min_release_seq;
+        }
+        // Optional separate `/boot/trust.json` fetch on first bootstrap when `trust_b64` is absent.
+        if (!existingState.trustRoot && !incomingRawTrustBytes) {
+          try {
+            const trustRes = await fetchFn('/boot/trust.json', { cache: 'no-store' });
+            if (trustRes.ok) {
+              incomingRawTrustBytes = await readResponseBytesCapped(trustRes, MANIFEST_MAX, null, '/boot/trust.json');
+            }
+          } catch { /* fall back to entries.trust */ }
         }
       }
 
       const reconciled = await reconcileTrustRoot(existingState.trustRoot, incomingTrust, {
         pinnedTrust: installOpts.pinnedTrust ?? pinnedTrust,
-        rotation: incomingRotation,
+        incomingRawTrustBytes,
+        rotations: incomingRotations,
         incomingMinReleaseSeq,
         allowBootstrap: true,
+        pqc,
         cryptoApi,
       });
 
-      // Immediately ratchet newly learned revocations / minReleaseSeq / verified rotations
-      // into strict IDB when already anchored, even if installing the candidate subsequently fails!
-      if (existingState.trustRoot && trustRootChanged(existingState.trustRoot, reconciled.trustRoot)) {
-        await stateStore.updateStrict(cur => {
-          const base = cur.trustRoot ? cloneTrustRoot(cur.trustRoot) : cloneTrustRoot(reconciled.trustRoot);
-          const rev = new Set([...base.revoked, ...reconciled.trustRoot.revoked]);
-          for (const [k, v] of Object.entries(reconciled.trustRoot.keys)) {
-            if (!(k in base.keys)) base.keys[k] = v;
-          }
-          base.revoked = [...rev].sort();
-          base.minReleaseSeq = Math.max(base.minReleaseSeq, reconciled.trustRoot.minReleaseSeq);
-          base.requireExplicitSeq = base.requireExplicitSeq || reconciled.trustRoot.requireExplicitSeq;
-          cur.trustRoot = base;
-          return advanceRevision(cur);
-        });
+      // Immediately persist verified dual-signed trust rotations into strict IDB when already anchored,
+      // even if installing the candidate subsequently fails (e.g. if the rotation revoked its signer!).
+      if (existingState.trustRoot && reconciled.rotated) {
+        await persistVerifiedRotationHead(reconciled.trustRoot);
       }
 
       const trust = reconciled.trust;
+      const rawTrustBytes = reconciled.rawTrustBytes;
 
-      // 2. Fetch & cryptographically verify Release v2 manifest + Ed25519 signature (`os.release.v2`).
+      // 2. Fetch & cryptographically verify Release v3 manifest + ML-DSA-87 signature (`os.release.v3`).
       const manifestBytes = await fetchBytesStrict(`/boot/releases/${releaseId}/manifest.json`, MANIFEST_MAX);
-      if (await sha256Hex(manifestBytes, cryptoApi) !== releaseId) {
-        throw new Error('Release manifest SHA-256 digest mismatch.');
+      if (await sha384Hex(manifestBytes, cryptoApi) !== releaseId) {
+        throw new Error('Release manifest SHA-384 digest mismatch.');
       }
       const sigBytes = await fetchBytesStrict(`/boot/releases/${releaseId}/signature.json`, MANIFEST_MAX);
       const sigObj = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(sigBytes));
-      const releaseSigner = await verifyEd25519Detached(SIGNING_DOMAIN_RELEASE_V2, manifestBytes, sigObj, trust, cryptoApi);
+      const releaseSigner = await verifyPqcDetached(SIGNING_DOMAIN_RELEASE_V3, manifestBytes, sigObj, trust, { pqc });
       const release = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(manifestBytes));
-      const imageHashes = validateReleaseV2Manifest(release);
+      const imageHashes = validateReleaseV3Manifest(release);
       const explicitSeq = extractReleaseSeq(release);
 
       // Enforce monotonic anti-downgrade policy before fetching or staging any image blobs.
@@ -1778,19 +2227,20 @@ export function createOfflineInstaller(options = {}) {
       for (let i = 0; i < imageHashes.length; i++) {
         const hash = imageHashes[i];
         const imgBytes = await fetchBytesStrict(`/boot/images/${hash}.json`, MANIFEST_MAX);
-        if (await sha256Hex(imgBytes, cryptoApi) !== hash) {
+        if (await sha384Hex(imgBytes, cryptoApi) !== hash) {
           throw new Error(`Image ${hash} digest mismatch.`);
         }
         const imgSigBytes = await fetchBytesStrict(`/boot/images/${hash}.sig`, MANIFEST_MAX);
         const imgSigObj = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(imgSigBytes));
-        const imgSigner = await verifyEd25519Detached(SIGNING_DOMAIN_IMAGE_V2, imgBytes, imgSigObj, trust, cryptoApi);
+        const imgSigner = await verifyPqcDetached(SIGNING_DOMAIN_IMAGE_V3, imgBytes, imgSigObj, trust, { pqc });
         imageSignerSet.add(imgSigner);
         const parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(imgBytes));
-        const byPath = validateImageV2Manifest(parsed, expectedKinds[i]);
+        const byPath = validateImageV3Manifest(parsed, expectedKinds[i]);
         imageRecords.push({ hash, bytes: imgBytes, sigBytes: imgSigBytes, parsed, byPath });
       }
 
-      // Bind ReleaseV2.loader to actual Boot image entries and enforce full Base+Sysext+Confext composition rules.
+      // Bind ReleaseV3.loader (including pqc_verify_js/pqc_verify_wasm/pqc_verify_sha384) to Boot image
+      // and enforce full Base+Sysext+Confext composition rules.
       validateBootLoaderBinding(release, imageRecords[0].byPath);
       validateSystemComposition(imageRecords[3].parsed, imageRecords.slice(4).map(r => r.parsed));
 
@@ -1801,16 +2251,16 @@ export function createOfflineInstaller(options = {}) {
       for (const { parsed } of imageRecords) {
         for (const { path, node } of parsed.entries) {
           if (node.type !== 'file') continue;
-          const sha = node.sha256;
+          const sha = node.sha384;
           const stagedPath = `${stagingDir}/blobs/${sha}`;
           const prior = stagedBlobs.get(sha);
           if (parsed.kind === 'boot') {
-            await streamFetchAndVerifyToOpfs(`/boot/releases/${releaseId}/assets${encodeAssetPath(path)}`, node, stagedPath);
-            bootAssets.push({ path, sha256: sha, mime: mimeTypeFor(path), etag: `"${sha}"` });
+            await streamFetchAndVerifyToOpfs(`/boot/releases/${releaseId}/assets${encodeAssetPath(path)}`, node, stagedPath, pqc);
+            bootAssets.push({ path, sha384: sha, mime: mimeTypeFor(path), etag: `"${sha}"` });
           } else if (!prior) {
-            await streamFetchAndVerifyToOpfs(`/boot/blobs/${sha}`, node, stagedPath);
+            await streamFetchAndVerifyToOpfs(`/boot/blobs/${sha}`, node, stagedPath, pqc);
           } else if (!sameChunkMetadata(prior, node)) {
-            await verifyOpfsBlobStreaming(opfs, stagedPath, node, cryptoApi);
+            await verifyOpfsBlobStreaming(opfs, stagedPath, node, pqc, cryptoApi);
           }
           if (!prior) {
             stagedBlobs.set(sha, { size: node.size, chunk_size: node.chunk_size, chunks: node.chunks });
@@ -1818,11 +2268,10 @@ export function createOfflineInstaller(options = {}) {
         }
       }
 
-      // Write staged release metadata to OPFS staging.
-      const trustBytes = new TextEncoder().encode(JSON.stringify(trust));
+      // Write staged release metadata (including EXACT raw trust bytes!) to OPFS staging.
       await opfs.writeFile(`${stagingDir}/manifest.json`, manifestBytes);
       await opfs.writeFile(`${stagingDir}/signature.json`, sigBytes);
-      await opfs.writeFile(`${stagingDir}/trust.json`, trustBytes);
+      await opfs.writeFile(`${stagingDir}/trust.json`, rawTrustBytes);
       for (const rec of imageRecords) {
         await opfs.writeFile(`${stagingDir}/images/${rec.hash}.json`, rec.bytes);
         await opfs.writeFile(`${stagingDir}/images/${rec.hash}.sig`, rec.sigBytes);
@@ -1833,11 +2282,11 @@ export function createOfflineInstaller(options = {}) {
         let touchedCommittedDir = false;
         let touchedCache = false;
         try {
-          await promoteBlobs(stagingDir, stagedBlobs);
+          await promoteBlobs(stagingDir, stagedBlobs, pqc);
           touchedCommittedDir = true;
           await writeFileIfChanged(`${committedDir}/manifest.json`, manifestBytes);
           await writeFileIfChanged(`${committedDir}/signature.json`, sigBytes);
-          await writeFileIfChanged(`${committedDir}/trust.json`, trustBytes);
+          await writeFileIfChanged(`${committedDir}/trust.json`, rawTrustBytes);
           for (const rec of imageRecords) {
             await writeFileIfChanged(`${committedDir}/images/${rec.hash}.json`, rec.bytes);
             await writeFileIfChanged(`${committedDir}/images/${rec.hash}.sig`, rec.sigBytes);
@@ -1850,26 +2299,74 @@ export function createOfflineInstaller(options = {}) {
             await cacheStore.put(cacheName, `/boot/images/${rec.hash}.json`, rec.bytes, 'application/json; charset=utf-8', `"${rec.hash}"`);
             await cacheStore.put(cacheName, `/boot/images/${rec.hash}.sig`, rec.sigBytes, 'application/json; charset=utf-8');
           }
-          for (const { path, sha256, mime, etag } of bootAssets) {
-            const bytes = await opfs.readFile(`os-releases/blobs/${sha256}`);
-            if (!bytes || await sha256Hex(bytes, cryptoApi) !== sha256) {
+          let verifiedPqcJsBytes = null;
+          let verifiedPqcWasmBytes = null;
+          for (const { path, sha384, mime, etag } of bootAssets) {
+            const bytes = await opfs.readFile(`os-releases/blobs/${sha384}`);
+            if (!bytes || await sha384Hex(bytes, cryptoApi) !== sha384) {
               throw new Error(`Boot asset digest mismatch during promotion: ${path}`);
+            }
+            if (path === release.loader.client_kernel_wasm && sha384 !== release.loader.client_kernel_sha384) {
+              throw new Error('Loader client_kernel_sha384 mismatch during promotion.');
+            }
+            if (path === release.loader.pqc_verify_wasm) {
+              if (sha384 !== release.loader.pqc_verify_sha384) {
+                throw new Error('Loader pqc_verify_sha384 mismatch during promotion.');
+              }
+              verifiedPqcWasmBytes = bytes;
+            }
+            if (path === release.loader.pqc_verify_js) {
+              verifiedPqcJsBytes = bytes;
             }
             const encoded = encodeAssetPath(path);
             await cacheStore.put(cacheName, `/boot/releases/${releaseId}/assets${encoded}`, bytes, mime, etag);
           }
+          if (!verifiedPqcJsBytes || !verifiedPqcWasmBytes) {
+            throw new Error('Release Boot image missing required pqc_verify_js or pqc_verify_wasm assets.');
+          }
+          // Pre-cache verified pqc-verify assets in the SW verification cache for zero-network cold boot.
+          try {
+            await cacheStore.put(
+              PQC_VERIFY_CACHE_NAME,
+              '/pqc-verify.js',
+              verifiedPqcJsBytes,
+              'application/javascript; charset=utf-8',
+            );
+            await cacheStore.put(
+              PQC_VERIFY_CACHE_NAME,
+              '/pqc_verify_bg.wasm',
+              verifiedPqcWasmBytes,
+              'application/wasm',
+              `"${release.loader.pqc_verify_sha384}"`,
+            );
+          } catch { /* best-effort pre-cache */ }
 
           // Atomically swap IndexedDB `{ durability: "strict" }` generation pointer & anchored trustRoot.
           // Preserves known-good `previous` generation intact across back-to-back unverified installs
           // until `markBootHealthy(releaseId)` is called!
           const activate = installOpts.activate !== false;
           const nextState = await stateStore.updateStrict(state => {
-            // Other releases can commit while this one is staging. Check the signers and
-            // advance the sequence against the current trust root in the pointer transaction.
-            const root = cloneTrustRoot(state.trustRoot ?? reconciled.trustRoot);
-            root.revoked = [...new Set([...root.revoked, ...reconciled.trustRoot.revoked])].sort();
-            root.minReleaseSeq = Math.max(root.minReleaseSeq, reconciled.trustRoot.minReleaseSeq);
-            root.requireExplicitSeq ||= reconciled.trustRoot.requireExplicitSeq;
+            // Other releases or dual-signed rotations can commit while this one is staging.
+            // Preserve the highest verified epoch head and check signers against the live committed trust root.
+            let root;
+            if (state.trustRoot) {
+              if (state.trustRoot.trust.epoch > reconciled.trustRoot.trust.epoch) {
+                root = cloneTrustRoot(state.trustRoot);
+              } else if (state.trustRoot.trust.epoch === reconciled.trustRoot.trust.epoch) {
+                if (state.trustRoot.rawTrustB64 !== reconciled.trustRoot.rawTrustB64) {
+                  throw new Error('Conflicting concurrent trust root head during release commit.');
+                }
+                root = cloneTrustRoot(state.trustRoot);
+              } else {
+                root = cloneTrustRoot(reconciled.trustRoot);
+                root.minReleaseSeq = Math.max(root.minReleaseSeq, state.trustRoot.minReleaseSeq || 0);
+                root.requireExplicitSeq = root.requireExplicitSeq || Boolean(state.trustRoot.requireExplicitSeq);
+                root.maxInstalledSeq = Math.max(root.maxInstalledSeq, state.trustRoot.maxInstalledSeq || 0);
+                root.releaseSeqs = { ...(state.trustRoot.releaseSeqs ?? {}), ...(root.releaseSeqs ?? {}) };
+              }
+            } else {
+              root = cloneTrustRoot(reconciled.trustRoot);
+            }
             const signers = { signer: releaseSigner, imageSigners: [...imageSignerSet] };
             if (isGenerationRevoked(signers, root)) {
               throw new Error('Release or image publisher is no longer trusted.');
@@ -1883,7 +2380,7 @@ export function createOfflineInstaller(options = {}) {
               healthy: Boolean(state.generations?.[releaseId]?.healthy && state.active === releaseId && state.activeBootVerified),
               ...signers,
               releaseSeq: explicitSeq,
-              trust: publicTrustOf(state.trustRoot),
+              trust: structuredClone(state.trustRoot.trust),
               loader: release.loader,
               images: {
                 boot: release.boot,
@@ -1932,60 +2429,63 @@ export function createOfflineInstaller(options = {}) {
   }
 
   /**
-   * Verifies a locally pinned Release v2 completely offline (0 network requests):
-   * - Profile-wide monotonic `trustRoot` (NEVER trusts a generation's frozen `trust.json`!)
-   * - Ed25519 signatures, manifest structure, full symlink confinement, `Base+Sysext+Confext` composition
-   * - Cache Storage loader asset integrity (`entry`, `client_kernel_js`, `client_kernel_wasm`)
-   * - Streaming bounded full + per-chunk SHA-256 verification of every pinned OPFS blob.
+   * Verifies a locally pinned Release v3 completely offline (0 network requests):
+   * - Profile-wide monotonic Trust v3 head (NEVER trusts a generation's frozen `trust.json`!)
+   * - ML-DSA-87 signatures, manifest v3 structure, full symlink confinement, `Base+Sysext+Confext` composition
+   * - Cache Storage loader asset integrity (`entry`, `client_kernel_js`, `client_kernel_wasm`, `pqc_verify_js`, `pqc_verify_wasm`)
+   * - Streaming bounded full + per-chunk SHA-384 verification of every pinned OPFS blob.
    */
   async function verifyInstalledOffline(releaseId, { verifyAllBlobs = true, verifyCache = true } = {}) {
     const state = await stateStore.read();
-    const { trust } = await reconcileTrustRoot(state?.trustRoot ?? null, null, {
+    const pqc = await getPqc(state);
+    const { trust, rawTrustBytes } = await reconcileTrustRoot(state?.trustRoot ?? null, null, {
       pinnedTrust,
       allowBootstrap: false,
+      pqc,
       cryptoApi,
     });
     const { release, manifestText, signatureText, imagesRaw, sigsRaw, parsedImages, bootMap } =
-      await verifyInstalledManifests(opfs, releaseId, trust, cryptoApi);
+      await verifyInstalledManifests(opfs, releaseId, trust, pqc, cryptoApi);
     if (verifyAllBlobs) {
       const checkedBlobs = new Set();
       for (const parsed of parsedImages) {
         for (const entry of parsed.entries) {
           if (entry.node.type !== 'file') continue;
-          const cacheKey = `${entry.node.sha256}:${entry.node.chunk_size}:${entry.node.chunks.length}`;
+          const cacheKey = `${entry.node.sha384}:${entry.node.chunk_size}:${entry.node.chunks.length}`;
           if (checkedBlobs.has(cacheKey)) continue;
-          await verifyOpfsBlobStreaming(opfs, `os-releases/blobs/${entry.node.sha256}`, entry.node, cryptoApi);
+          await verifyOpfsBlobStreaming(opfs, `os-releases/blobs/${entry.node.sha384}`, entry.node, pqc, cryptoApi);
           checkedBlobs.add(cacheKey);
         }
       }
     }
 
-    // Verify ALL Cache Storage Boot assets (entry pages, workers, imported chunks, Wasm)
+    // Verify ALL Cache Storage Boot assets (entry pages, workers, imported chunks, Wasm, pqc-verify)
     // against the cryptographically verified `Boot` image manifest.
     if (verifyCache && cacheStore && typeof cacheStore.match === 'function') {
       const cacheName = `${CACHE_PREFIX}${releaseId}`;
       for (const [assetPath, entry] of bootMap.entries()) {
         if (entry.node?.type !== 'file') continue;
-        const expectedSha = entry.node.sha256;
+        const expectedSha = entry.node.sha384;
         const pinnedUrl = `/boot/releases/${releaseId}/assets${encodeAssetPath(assetPath)}`;
         const hit = await cacheStore.match(cacheName, pinnedUrl);
         const cachedBytes = await readCacheHitBytes(hit);
         if (!cachedBytes) {
           throw new Error(`Cached loader asset missing: ${pinnedUrl}`);
         }
-        if (cachedBytes.byteLength !== entry.node.size || await sha256Hex(cachedBytes, cryptoApi) !== expectedSha) {
+        if (cachedBytes.byteLength !== entry.node.size || await sha384Hex(cachedBytes, cryptoApi) !== expectedSha) {
           throw new Error(`Cached loader asset digest mismatch: ${pinnedUrl}`);
         }
       }
     }
 
+    const trustText = new TextDecoder('utf-8', { fatal: true }).decode(rawTrustBytes);
     return {
       releaseId,
       release,
       trust,
       manifestText,
       signatureText,
-      trustText: JSON.stringify(trust),
+      trustText,
       imagesRaw,
       sigsRaw,
       images: {
@@ -2165,7 +2665,13 @@ export function createOfflineInstaller(options = {}) {
    */
   async function resolveInstalledForBoot({ generation = null, trackActiveBoot = false, verifyAllBlobs = true, verifyCache = true } = {}) {
     if (generation) {
-      if (typeof generation !== 'string' || !HEX64.test(generation)) {
+      if (typeof generation === 'string' && HEX64.test(generation)) {
+        throw legacyProfileError(
+          'legacy_pinned_generation',
+          'Legacy pre-PQC pinned generation (SHA-256) detected. Open Stage 0 recovery to reset legacy profile.',
+        );
+      }
+      if (typeof generation !== 'string' || !HEX96.test(generation)) {
         throw new Error(`Invalid BootProfile pinned generation: ${generation}`);
       }
       const state = await stateStore.read();
@@ -2175,7 +2681,7 @@ export function createOfflineInstaller(options = {}) {
       }
       const tryPinned = async () => {
         if (!state.generations?.[generation]) {
-          throw new Error(`Pinned Release v2 generation ${generation} is not installed locally.`);
+          throw new Error(`Pinned Release v3 generation ${generation} is not installed locally.`);
         }
         const verified = await verifyInstalledOffline(generation, { verifyAllBlobs, verifyCache });
         return {
@@ -2229,9 +2735,9 @@ export function createOfflineInstaller(options = {}) {
   }
 
   /**
-   * Read a verified boot asset (`client_kernel.js`, `client_kernel_bg.wasm`, etc.) strictly from
-   * local OPFS / Cache Storage with ZERO network requests, checking its exact SHA-256 digest
-   * against the signed `Boot` image manifest before returning bytes.
+   * Read a verified boot asset (`client_kernel.js`, `client_kernel_bg.wasm`, `pqc-verify.js`,
+   * `pqc_verify_bg.wasm`, etc.) strictly from local OPFS / Cache Storage with ZERO network
+   * requests, checking its exact SHA-384 digest against the signed `Boot` image manifest.
    */
   async function readVerifiedBootAsset(boot, assetPath) {
     const bootImg = boot?.images?.boot;
@@ -2242,11 +2748,11 @@ export function createOfflineInstaller(options = {}) {
     if (!entry) {
       throw new Error(`Boot image missing asset ${assetPath}`);
     }
-    const expectedSha = entry.node.sha256;
+    const expectedSha = entry.node.sha384;
     const opfsBytes = await opfs.readFile(`os-releases/blobs/${expectedSha}`);
     if (opfsBytes && opfsBytes.byteLength === entry.node.size) {
-      if (await sha256Hex(opfsBytes, cryptoApi) !== expectedSha) {
-        throw new Error(`OPFS boot asset SHA-256 mismatch for ${assetPath}`);
+      if (await sha384Hex(opfsBytes, cryptoApi) !== expectedSha) {
+        throw new Error(`OPFS boot asset SHA-384 mismatch for ${assetPath}`);
       }
       return opfsBytes;
     }
@@ -2256,8 +2762,8 @@ export function createOfflineInstaller(options = {}) {
       const hit = await cacheStore.match(cacheName, pinnedUrl);
       const bytes = await readCacheHitBytes(hit);
       if (bytes) {
-        if (bytes.byteLength !== entry.node.size || await sha256Hex(bytes, cryptoApi) !== expectedSha) {
-          throw new Error(`Cached boot asset SHA-256 mismatch for ${assetPath}`);
+        if (bytes.byteLength !== entry.node.size || await sha384Hex(bytes, cryptoApi) !== expectedSha) {
+          throw new Error(`Cached boot asset SHA-384 mismatch for ${assetPath}`);
         }
         return bytes;
       }
@@ -2265,8 +2771,33 @@ export function createOfflineInstaller(options = {}) {
     throw new Error(`Local boot asset unavailable offline: ${assetPath}`);
   }
 
+  /**
+   * Explicitly resets a pre-PQC legacy offline profile (v1/v2) on user recovery action.
+   */
+  async function resetLegacyProfile() {
+    await releaseBootLock();
+    if (typeof stateStore.resetStrict === 'function') {
+      await stateStore.resetStrict();
+    } else {
+      await stateStore.updateStrict(() => emptyOfflineState());
+    }
+    await opfs.removeDir('os-releases').catch(() => {});
+    if (cachesApi?.keys && cachesApi?.delete) {
+      try {
+        const names = await cachesApi.keys();
+        await Promise.all(
+          names
+            .filter(n => n.startsWith('os-release-v2:') || n.startsWith('os-release-v1:') || n.startsWith(CACHE_PREFIX))
+            .map(n => cachesApi.delete(n).catch(() => {})),
+        );
+      } catch { /* ignore */ }
+    }
+    return stateStore.read();
+  }
+
   return {
     install,
+    applyTrustRotation,
     verifyInstalledOffline,
     beginOfflineBoot,
     resolveInstalledForBoot,
@@ -2275,6 +2806,7 @@ export function createOfflineInstaller(options = {}) {
     markBootHealthy,
     rollback,
     getState,
+    resetLegacyProfile,
   };
 }
 
@@ -2324,9 +2856,16 @@ async function getOpfsBlobSize(opfs, relPath) {
 }
 
 function hasTrustRoot(root) {
-  return root && typeof root === 'object' && root.keys && typeof root.keys === 'object'
-    && !Array.isArray(root.keys) && Object.keys(root.keys).length > 0
-    && (root.revoked === undefined || Array.isArray(root.revoked));
+  return Boolean(
+    root
+    && typeof root === 'object'
+    && typeof root.rawTrustB64 === 'string'
+    && root.rawTrustB64.length > 0
+    && root.trust
+    && typeof root.trust === 'object'
+    && root.trust.format === 'os.trust'
+    && root.trust.version === 3,
+  );
 }
 
 const TOP_LEVEL_ENTRY_PAGES = {
@@ -2353,8 +2892,8 @@ function recoveryHtmlResponse(reason) {
   );
 }
 
-async function authenticatedGenerationIndex(state, opfs, cryptoApi) {
-  const { trust } = await reconcileTrustRoot(state.trustRoot, null, { allowBootstrap: false, cryptoApi });
+async function authenticatedGenerationIndex(state, opfs, pqc, cryptoApi) {
+  const { trust } = await reconcileTrustRoot(state.trustRoot, null, { allowBootstrap: false, pqc, cryptoApi });
   const generations = new Map();
   const allBlobLayouts = new Map();
   const allImages = new Map();
@@ -2365,10 +2904,10 @@ async function authenticatedGenerationIndex(state, opfs, cryptoApi) {
   entries.sort(([a], [b]) => (a === state.active ? -1 : b === state.active ? 1 : a.localeCompare(b)));
 
   for (const [id, gen] of entries) {
-    if (!HEX64.test(id) || isGenerationRevoked(gen, state.trustRoot)) continue;
+    if (!HEX96.test(id) || isGenerationRevoked(gen, state.trustRoot)) continue;
     let manifests;
     try {
-      manifests = await verifyInstalledManifests(opfs, id, trust, cryptoApi);
+      manifests = await verifyInstalledManifests(opfs, id, trust, pqc, cryptoApi);
     } catch {
       // A damaged or untrusted generation cannot vouch for any boot asset or blob.
       continue;
@@ -2378,10 +2917,10 @@ async function authenticatedGenerationIndex(state, opfs, cryptoApi) {
     for (const [assetPath, entry] of manifests.bootMap.entries()) {
       if (entry.node?.type !== 'file') continue;
       bootAssets.set(assetPath, {
-        sha256: entry.node.sha256,
+        sha384: entry.node.sha384,
         size: entry.node.size,
         mime: mimeTypeFor(assetPath),
-        etag: `"${entry.node.sha256}"`,
+        etag: `"${entry.node.sha384}"`,
       });
     }
 
@@ -2389,17 +2928,17 @@ async function authenticatedGenerationIndex(state, opfs, cryptoApi) {
     for (const image of manifests.parsedImages) {
       for (const { node } of image.entries) {
         if (node.type !== 'file') continue;
-        const { sha256, size, chunk_size, chunks } = node;
+        const { sha384, size, chunk_size, chunks } = node;
         const layout = { size, chunk_size, chunks };
-        const genList = blobLayouts.get(sha256) ?? [];
+        const genList = blobLayouts.get(sha384) ?? [];
         if (!genList.some(meta => sameChunkMetadata(meta, node))) {
           genList.push(layout);
-          blobLayouts.set(sha256, genList);
+          blobLayouts.set(sha384, genList);
         }
-        const globalList = allBlobLayouts.get(sha256) ?? [];
+        const globalList = allBlobLayouts.get(sha384) ?? [];
         if (!globalList.some(meta => sameChunkMetadata(meta, node))) {
           globalList.push(layout);
-          allBlobLayouts.set(sha256, globalList);
+          allBlobLayouts.set(sha384, globalList);
         }
       }
     }
@@ -2437,10 +2976,10 @@ async function authenticatedGenerationIndex(state, opfs, cryptoApi) {
 
 function requestReleaseContext(request) {
   const headerId = request.headers?.get?.('X-OS-Release');
-  if (typeof headerId === 'string' && HEX64.test(headerId)) return headerId;
+  if (typeof headerId === 'string' && HEX96.test(headerId)) return headerId;
   const referrer = request.referrer ?? request.headers?.get?.('Referer') ?? '';
   if (typeof referrer === 'string') {
-    const match = /\/boot\/releases\/([a-f0-9]{64})(?:\/|$)/.exec(referrer);
+    const match = /\/boot\/releases\/([a-f0-9]{96})(?:\/|$)/.exec(referrer);
     if (match) return match[1];
   }
   return null;
@@ -2453,19 +2992,32 @@ export function createOfflineSwHandler({
   fetchFn = (...args) => globalThis.fetch(...args),
   locksApi = globalThis.navigator?.locks,
   cryptoApi = globalThis.crypto,
+  pqcVerify = null,
   origin = globalThis.location?.origin ?? 'http://localhost',
 } = {}) {
   let indexKey;
   let genIndex;
+  const getPqc = (state = null) => ensurePqcVerify({
+    pqcVerify,
+    opfs,
+    cachesApi,
+    fetchFn,
+    state,
+    cryptoApi,
+  });
+
   function verifiedIndex(state) {
     const genMeta = Object.entries(state.generations ?? {})
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([id, g]) => [id, g?.signer ?? null, Array.isArray(g?.imageSigners) ? g.imageSigners : null]);
     const key = JSON.stringify([state.revision ?? 0, state.active, state.previous, genMeta,
-      state.trustRoot.keys, state.trustRoot.revoked]);
+      state.trustRoot.rawTrustB64, state.trustRoot.trust]);
     if (key !== indexKey) {
       indexKey = key;
-      const pending = authenticatedGenerationIndex(state, opfs, cryptoApi).catch(err => {
+      const pending = (async () => {
+        const pqc = await getPqc(state);
+        return authenticatedGenerationIndex(state, opfs, pqc, cryptoApi);
+      })().catch(err => {
         if (genIndex === pending) {
           indexKey = undefined;
           genIndex = undefined;
@@ -2536,7 +3088,7 @@ export function createOfflineSwHandler({
         if (!chunkBytes || chunkBytes.byteLength !== cEndExclusive - cStart) {
           return new Response('corrupted local blob', { status: 409 });
         }
-        if (await sha256Hex(chunkBytes, cryptoApi) !== chunkMeta.chunks[idx]) {
+        if (await sha384Hex(chunkBytes, cryptoApi) !== chunkMeta.chunks[idx]) {
           return new Response('corrupted local blob', { status: 409 });
         }
         const copyStart = Math.max(0, start - cStart);
@@ -2552,45 +3104,65 @@ export function createOfflineSwHandler({
       return new Response(null, { status: 200, headers });
     }
     if (totalSize === 0) {
-      if (sha !== EMPTY_SHA256) return new Response('corrupted local blob', { status: 409 });
+      if (sha !== EMPTY_SHA384) return new Response('corrupted local blob', { status: 409 });
       return new Response(new Uint8Array(0), { status: 200, headers });
     }
     if (totalSize <= CHUNK_SIZE_MAX) {
       const bytes = await readOpfsBlobSlice(opfs, blobPath, 0, totalSize);
-      if (!bytes || bytes.byteLength !== totalSize || await sha256Hex(bytes, cryptoApi) !== sha) {
+      if (!bytes || bytes.byteLength !== totalSize || await sha384Hex(bytes, cryptoApi) !== sha) {
         return new Response('corrupted local blob', { status: 409 });
       }
       return new Response(bytes, { status: 200, headers });
     }
-    // Stream large 200 responses chunk-by-chunk (bounded <= 1 MiB RAM).
+    // Stream large 200 responses chunk-by-chunk (bounded <= 1 MiB RAM) using WASM IncrementalSha384.
+    const pqc = await getPqc(state);
     const step = chunkMeta.chunk_size;
     let offset = 0;
     let chunkIdx = 0;
-    const wholeHash = new IncrementalSha256();
+    let wholeHash = new pqc.IncrementalSha384();
+    const releaseHash = () => {
+      if (wholeHash) {
+        const h = wholeHash;
+        wholeHash = null;
+        h.free();
+      }
+    };
     const stream = new ReadableStream({
       async pull(controller) {
-        if (offset >= totalSize) {
-          if (wholeHash.hex() !== sha) {
+        try {
+          if (offset >= totalSize) {
+            const h = wholeHash;
+            wholeHash = null;
+            if (!h || h.finalize_hex() !== sha) {
+              controller.error(new Error('corrupted local blob'));
+              return;
+            }
+            controller.close();
+            return;
+          }
+          const end = Math.min(totalSize, offset + step);
+          const piece = await readOpfsBlobSlice(opfs, blobPath, offset, end);
+          if (!piece || piece.byteLength !== end - offset) {
+            releaseHash();
             controller.error(new Error('corrupted local blob'));
             return;
           }
-          controller.close();
-          return;
+          if (await sha384Hex(piece, cryptoApi) !== chunkMeta.chunks[chunkIdx]) {
+            releaseHash();
+            controller.error(new Error('corrupted local blob chunk'));
+            return;
+          }
+          wholeHash.update(piece);
+          offset = end;
+          chunkIdx++;
+          controller.enqueue(piece);
+        } catch (err) {
+          releaseHash();
+          controller.error(err);
         }
-        const end = Math.min(totalSize, offset + step);
-        const piece = await readOpfsBlobSlice(opfs, blobPath, offset, end);
-        if (!piece || piece.byteLength !== end - offset) {
-          controller.error(new Error('corrupted local blob'));
-          return;
-        }
-        if (await sha256Hex(piece, cryptoApi) !== chunkMeta.chunks[chunkIdx]) {
-          controller.error(new Error('corrupted local blob chunk'));
-          return;
-        }
-        wholeHash.update(piece);
-        offset = end;
-        chunkIdx++;
-        controller.enqueue(piece);
+      },
+      cancel() {
+        releaseHash();
       },
     });
     return new Response(stream, { status: 200, headers });
@@ -2628,7 +3200,7 @@ export function createOfflineSwHandler({
         const hit = await cache.match(url.pathname);
         if (hit) {
           bytes = await readCacheHitBytes(hit);
-          if (!bytes || await sha256Hex(bytes, cryptoApi) !== targetId) {
+          if (!bytes || await sha384Hex(bytes, cryptoApi) !== targetId) {
             return failClosed('Cached release manifest digest mismatch.');
           }
         }
@@ -2670,14 +3242,14 @@ export function createOfflineSwHandler({
         const hit = await cache.match(url.pathname);
         if (hit) {
           bytes = await readCacheHitBytes(hit);
-          if (!bytes || bytes.byteLength !== expected.size || await sha256Hex(bytes, cryptoApi) !== expected.sha256) {
+          if (!bytes || bytes.byteLength !== expected.size || await sha384Hex(bytes, cryptoApi) !== expected.sha384) {
             return failClosed(`Cached boot asset digest mismatch: ${decodedPath}`);
           }
         }
       }
       if (!bytes) {
-        const opfsBytes = await opfs.readFile(`os-releases/blobs/${expected.sha256}`);
-        if (!opfsBytes || opfsBytes.byteLength !== expected.size || await sha256Hex(opfsBytes, cryptoApi) !== expected.sha256) {
+        const opfsBytes = await opfs.readFile(`os-releases/blobs/${expected.sha384}`);
+        if (!opfsBytes || opfsBytes.byteLength !== expected.size || await sha384Hex(opfsBytes, cryptoApi) !== expected.sha384) {
           return failClosed(`Local boot asset unavailable or corrupted: ${decodedPath}`);
         }
         bytes = opfsBytes;
@@ -2694,7 +3266,7 @@ export function createOfflineSwHandler({
   }
 
   async function serveAuthenticatedImageManifest(request, url, state) {
-    const match = /^\/boot\/images\/([a-f0-9]{64})\.(json|sig)$/.exec(url.pathname);
+    const match = /^\/boot\/images\/([a-f0-9]{96})\.(json|sig)$/.exec(url.pathname);
     if (!match) return null;
     const [, imgHash, ext] = match;
     let imgRec;
@@ -2712,7 +3284,7 @@ export function createOfflineSwHandler({
       if (hit) {
         bytes = await readCacheHitBytes(hit);
         const valid = ext === 'json'
-          ? (bytes && await sha256Hex(bytes, cryptoApi) === imgHash)
+          ? (bytes && await sha384Hex(bytes, cryptoApi) === imgHash)
           : (bytes && bytesEqual(bytes, imgRec.sigBytes));
         if (!valid) {
           return new Response('Cached image manifest mismatch.', { status: 409 });
@@ -2724,60 +3296,55 @@ export function createOfflineSwHandler({
     return new Response(request.method === 'HEAD' ? null : bytes, { status: 200, headers });
   }
 
+  async function serveOfflinePqcVerifyAsset(request, pathname, state) {
+    try {
+      const netRes = await fetchFn(request);
+      if (netRes.ok) return netRes;
+    } catch { /* fall through to verified offline copy */ }
+
+    if (state?.active && state.generations?.[state.active] && hasTrustRoot(state.trustRoot)) {
+      try {
+        const verifiedGen = (await verifiedIndex(state)).generations.get(state.active);
+        const assetPath = pathname === '/pqc-verify.js'
+          ? verifiedGen?.release?.loader?.pqc_verify_js
+          : verifiedGen?.release?.loader?.pqc_verify_wasm;
+        const expected = assetPath ? verifiedGen.bootAssets.get(assetPath) : null;
+        if (expected) {
+          const bytes = await opfs.readFile(`os-releases/blobs/${expected.sha384}`);
+          if (bytes && bytes.byteLength === expected.size && await sha384Hex(bytes, cryptoApi) === expected.sha384) {
+            return new Response(request.method === 'HEAD' ? null : bytes, {
+              status: 200,
+              headers: isolatedHeaders(expected.mime, expected.etag),
+            });
+          }
+        }
+      } catch { /* fall through to SW pre-cache */ }
+    }
+    if (cachesApi?.open) {
+      const cache = await cachesApi.open(PQC_VERIFY_CACHE_NAME).catch(() => null);
+      const hit = cache ? await cache.match(pathname).catch(() => null) : null;
+      if (hit) return hit;
+    }
+    return new Response('pqc-verify asset unavailable offline.', {
+      status: 503,
+      headers: isolatedHeaders('text/plain; charset=utf-8'),
+    });
+  }
+
   async function handleBootEntries(request) {
-    // ALWAYS network-first for `/boot/entries` so online revocations propagate immediately!
+    // ALWAYS network-first for `/boot/entries`; apply ONLY dual-signed `os.trust.rotation.v3` updates
+    // and strictly REJECT unsigned trust mutations (Opus H9 / Codex B6) without altering IDB!
+    let netRes;
+    let rawBytes;
     try {
       const controller = new AbortController();
-      const netRes = await fetchFn(request.url, { cache: 'no-store', signal: controller.signal });
+      netRes = await fetchFn(request.url, { cache: 'no-store', signal: controller.signal });
       if (netRes.status === 503 || !netRes.ok) {
         return netRes;
       }
-      const rawBytes = await readResponseBytesCapped(netRes, MANIFEST_MAX, controller, '/boot/entries');
-      let entries;
-      try {
-        entries = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(rawBytes));
-      } catch {
-        return new Response(rawBytes, { status: netRes.status, headers: netRes.headers });
-      }
-      if (entries?.format === 'os.boot' && entries.version === RELEASE_VERSION && entries.trust) {
-        const curState = await stateStore.read();
-        if (curState?.trustRoot) {
-          const reconciled = await reconcileTrustRoot(curState.trustRoot, entries.trust, {
-            rotation: entries.trust_rotation ?? null,
-            incomingMinReleaseSeq: entries.min_release_seq,
-            allowBootstrap: false,
-            cryptoApi,
-          });
-          if (trustRootChanged(curState.trustRoot, reconciled.trustRoot)) {
-            await stateStore.updateStrict(cur => {
-              if (!cur.trustRoot) return cur;
-              const merged = cloneTrustRoot(cur.trustRoot);
-              const rev = new Set([...merged.revoked, ...reconciled.trustRoot.revoked]);
-              for (const [k, v] of Object.entries(reconciled.trustRoot.keys)) {
-                if (!(k in merged.keys)) merged.keys[k] = v;
-              }
-              merged.revoked = [...rev].sort();
-              merged.minReleaseSeq = Math.max(merged.minReleaseSeq, reconciled.trustRoot.minReleaseSeq);
-              merged.requireExplicitSeq = merged.requireExplicitSeq || reconciled.trustRoot.requireExplicitSeq;
-              cur.trustRoot = merged;
-              return advanceRevision(cur);
-            });
-          }
-          const outEntries = { ...entries, trust: reconciled.trust };
-          const headers = new Headers(netRes.headers);
-          headers.set('Content-Type', 'application/json; charset=utf-8');
-          headers.set('Cache-Control', 'no-store');
-          return new Response(JSON.stringify(outEntries), { status: 200, headers });
-        }
-      }
-      const headers = new Headers(netRes.headers);
-      headers.set('Cache-Control', 'no-store');
-      return new Response(rawBytes, { status: 200, headers });
-    } catch (err) {
-      if (err?.errno === 'EPROTONOSUPPORT' || err?.errno === 'EOPNOTSUPP') {
-        return new Response(err.message, { status: 503 });
-      }
-      // Offline fallback: synthesize `/boot/entries` strictly from profile-wide monotonic `trustRoot`.
+      rawBytes = await readResponseBytesCapped(netRes, MANIFEST_MAX, controller, '/boot/entries');
+    } catch {
+      // Offline fallback: synthesize `/boot/entries` strictly from anchored Trust v3 head.
       const state = await stateStore.read().catch(() => null);
       if (state?.active && hasTrustRoot(state.trustRoot)) {
         const offlineEntries = {
@@ -2786,7 +3353,8 @@ export function createOfflineSwHandler({
           default: state.active,
           protocol: PROTOCOL_VERSION,
           schema: SCHEMA_VERSION,
-          trust: publicTrustOf(state.trustRoot),
+          trust: state.trustRoot.trust,
+          trust_b64: state.trustRoot.rawTrustB64,
         };
         const headers = isolatedHeaders('application/json; charset=utf-8');
         headers.set('Cache-Control', 'no-store');
@@ -2794,6 +3362,75 @@ export function createOfflineSwHandler({
       }
       return new Response('Offline and no trusted boot entries installed.', { status: 503 });
     }
+
+    let entries;
+    try {
+      entries = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(rawBytes));
+    } catch {
+      return new Response(rawBytes, { status: netRes.status, headers: netRes.headers });
+    }
+    if (entries?.format === 'os.boot' && entries.version === RELEASE_VERSION && entries.trust) {
+      let curState;
+      try {
+        curState = await stateStore.read();
+      } catch (err) {
+        return new Response(err?.message ?? 'Offline release state invalid.', {
+          status: 503,
+          headers: isolatedHeaders('text/plain; charset=utf-8'),
+        });
+      }
+      if (curState?.trustRoot) {
+        try {
+          const pqc = await getPqc(curState);
+          const incomingRawTrustBytes = typeof entries.trust_b64 === 'string'
+            ? decodeBase64UrlStrict(entries.trust_b64)
+            : null;
+          const rotations = Array.isArray(entries.trust_rotations) && entries.trust_rotations.length > 0
+            ? entries.trust_rotations
+            : entries.trust_rotation
+              ? [entries.trust_rotation]
+              : null;
+          const reconciled = await reconcileTrustRoot(curState.trustRoot, entries.trust, {
+            incomingRawTrustBytes,
+            rotations,
+            incomingMinReleaseSeq: entries.min_release_seq,
+            allowBootstrap: false,
+            pqc,
+            cryptoApi,
+          });
+          if (reconciled.rotated) {
+            await stateStore.updateStrict(cur => {
+              if (!cur.trustRoot) return cur;
+              if (cur.trustRoot.trust.epoch >= reconciled.trustRoot.trust.epoch) return cur;
+              const updated = cloneTrustRoot(cur.trustRoot);
+              updated.rawTrustB64 = reconciled.trustRoot.rawTrustB64;
+              updated.trust = structuredClone(reconciled.trustRoot.trust);
+              updated.minReleaseSeq = Math.max(updated.minReleaseSeq, reconciled.trustRoot.trust.min_release_seq);
+              updated.requireExplicitSeq = updated.requireExplicitSeq || reconciled.trustRoot.trust.min_release_seq > 0;
+              cur.trustRoot = updated;
+              return advanceRevision(cur);
+            });
+          }
+          const outEntries = {
+            ...entries,
+            trust: reconciled.trust,
+            trust_b64: reconciled.trustRoot.rawTrustB64,
+          };
+          const headers = new Headers(netRes.headers);
+          headers.set('Content-Type', 'application/json; charset=utf-8');
+          headers.set('Cache-Control', 'no-store');
+          return new Response(JSON.stringify(outEntries), { status: 200, headers });
+        } catch (err) {
+          // Reject tampered/unsigned trust mutations cleanly without altering stored trustRoot!
+          const headers = isolatedHeaders('text/plain; charset=utf-8');
+          headers.set('Cache-Control', 'no-store');
+          return new Response(err?.message ?? 'Trust reconciliation failed.', { status: 503, headers });
+        }
+      }
+    }
+    const headers = new Headers(netRes.headers);
+    headers.set('Cache-Control', 'no-store');
+    return new Response(rawBytes, { status: 200, headers });
   }
 
   return async function handleFetch(request) {
@@ -2829,6 +3466,11 @@ export function createOfflineSwHandler({
       }
       return fetchFn(request);
     }
+
+    if (url.pathname === '/pqc-verify.js' || url.pathname === '/pqc_verify_bg.wasm') {
+      return serveOfflinePqcVerifyAsset(request, url.pathname, state);
+    }
+
     if (!state?.active && !Object.keys(state?.generations ?? {}).length) return fetchFn(request);
     if (!hasTrustRoot(state.trustRoot)) {
       if (request.mode === 'navigate') return recoveryHtmlResponse('No trusted release publisher is installed.');
@@ -2873,7 +3515,7 @@ export function createOfflineSwHandler({
     // Direct content-addressed blob lookup from OPFS (bounded Range slicing).
     if (url.pathname.startsWith('/boot/blobs/')) {
       const sha = url.pathname.slice('/boot/blobs/'.length);
-      if (HEX64.test(sha)) {
+      if (HEX96.test(sha)) {
         const local = await serveOpfsBlob(request, sha, state);
         if (local) return local;
       }
@@ -2888,7 +3530,7 @@ export function createOfflineSwHandler({
     }
 
     // Authenticated pinned release resources (`/boot/releases/<id>/...`).
-    const releaseMatch = /^\/boot\/releases\/([a-f0-9]{64})(?:\/|$)/.exec(url.pathname);
+    const releaseMatch = /^\/boot\/releases\/([a-f0-9]{96})(?:\/|$)/.exec(url.pathname);
     if (releaseMatch) {
       const pinnedRes = await serveAuthenticatedPinnedRelease(request, url, releaseMatch[1], state);
       if (pinnedRes) return pinnedRes;
@@ -2948,7 +3590,22 @@ if (typeof ServiceWorkerGlobalScope !== 'undefined' && self instanceof ServiceWo
   });
 
   self.addEventListener('install', event => {
-    event.waitUntil(self.skipWaiting());
+    event.waitUntil((async () => {
+      try {
+        const cache = await self.caches.open(PQC_VERIFY_CACHE_NAME);
+        for (const [path, versioned, mime] of [
+          ['/pqc-verify.js', '/pqc-verify.js' + PQC_VERIFY_JS_V, 'application/javascript; charset=utf-8'],
+          ['/pqc_verify_bg.wasm', '/pqc_verify_bg.wasm' + PQC_VERIFY_WASM_V, 'application/wasm'],
+        ]) {
+          const res = await self.fetch(versioned, { cache: 'no-store' });
+          if (res.ok) {
+            const bytes = new Uint8Array(await res.arrayBuffer());
+            await cache.put(path, new Response(bytes, { status: 200, headers: isolatedHeaders(mime) }));
+          }
+        }
+      } catch { /* best-effort; release installs also populate verified OPFS + cache */ }
+      await self.skipWaiting();
+    })());
   });
 
   self.addEventListener('activate', event => {

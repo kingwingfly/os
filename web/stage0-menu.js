@@ -69,6 +69,7 @@ function isBootableSysroot(sr) {
 
 function failureHeading(kind) {
   switch (kind) {
+    case 'legacy_profile': return 'Legacy Pre-PQC Profile Detected';
     case 'cloud_auth_required': return 'Cloud Sign-In Required';
     case 'cloud_offline': return 'Cloud Sysroot Unreachable';
     case 'not_bootable': return 'Root Filesystem Is Not Bootable';
@@ -262,6 +263,27 @@ export function installStage0BootMenu() {
     }
   }
 
+  async function resetLegacyProfile() {
+    if (busy || !state) return;
+    stopCountdown();
+    busy = true;
+    statusNote = 'Resetting legacy pre-PQC profile…';
+    render();
+    try {
+      await kernelPort().request('stage0_reset_legacy_profile', {});
+      const fresh = await kernelPort().request('stage0_status');
+      if (fresh?.esp) state.esp = fresh.esp;
+      state.failure = fresh?.failure ?? null;
+      busy = false;
+      statusNote = 'Legacy pre-PQC profile reset. Select a boot entry to continue.';
+      render();
+    } catch (err) {
+      busy = false;
+      statusNote = `Failed to reset legacy profile: ${err?.detail || err?.message || err}`;
+      render();
+    }
+  }
+
   async function saveSelectedPresetToEsp() {
     if (busy || !state) return;
     stopCountdown();
@@ -429,6 +451,7 @@ export function installStage0BootMenu() {
           <div class="stage0-alert-msg">${escHtml(failure.message)}</div>
           ${failure.detail ? `<div class="stage0-alert-detail">${escHtml(failure.detail)}</div>` : ''}
           <div class="stage0-alert-actions">
+            ${failure.kind === 'legacy_profile' ? `<button type="button" class="primary" data-stage0-reset-legacy-profile ${busy ? 'disabled' : ''}>Reset Legacy Profile</button>` : ''}
             ${failure.kind === 'cloud_auth_required' ? `<button type="button" class="primary" data-stage0-toggle-signin>Sign in to Cloud</button>` : ''}
             <button type="button" data-stage0-retry ${busy ? 'disabled' : ''}>Retry Selected</button>
             ${localEntry ? `<button type="button" data-stage0-boot-local ${busy ? 'disabled' : ''}>Boot Local OS (${escHtml(localEntry.id)})</button>` : ''}
@@ -554,6 +577,7 @@ export function installStage0BootMenu() {
 
     rootEl.querySelector('[data-stage0-boot-btn]')?.addEventListener('click', () => void bootSelected());
     rootEl.querySelector('[data-stage0-retry]')?.addEventListener('click', () => void bootSelected());
+    rootEl.querySelector('[data-stage0-reset-legacy-profile]')?.addEventListener('click', () => void resetLegacyProfile());
     rootEl.querySelector('[data-stage0-boot-local]')?.addEventListener('click', () => {
       if (localEntry) void bootSelected(localEntry);
     });
