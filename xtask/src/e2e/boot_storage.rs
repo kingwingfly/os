@@ -986,7 +986,8 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
         ExecOpts::default(),
     )?;
 
-    // Install custom raw WASM kernel + BLS entry + oneshot + timeout 3.
+    // Negative check: raw `\0asm` bytes without a JSON `WasmKernelDescriptor` fail closed
+    // (`kernel_valid: false` in bootctl and ENOEXEC in Stage 1).
     exec_cmd_ok(
         page,
         &[
@@ -1012,6 +1013,43 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
             "root=cowfs:UUID=auto rw custom_kernel=1",
         ],
         sudo.clone(),
+    )?;
+    let raw_list = parse_json(
+        &exec_cmd_ok(page, &["bootctl", "list", "--json"], ExecOpts::default())?.stdout,
+        "bootctl list after raw wasm kernel",
+    )?;
+    let raw_custom = raw_list["entries"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|e| e["id"] == "os-custom.conf"))
+        .cloned()
+        .unwrap_or_default();
+    check(
+        raw_custom["kernel_valid"] == false,
+        format!("raw \\0asm kernel must fail closed (kernel_valid=false): {raw_custom}"),
+    )?;
+
+    // Install a valid JSON `WasmKernelDescriptor` (and detached `.sig` if present) + oneshot + timeout 3.
+    exec_cmd_ok(
+        page,
+        &[
+            "sh",
+            "-c",
+            "cp /boot/vmlinuz-os-wasm /boot/vmlinuz-custom-wasm && if [ -f /boot/vmlinuz-os-wasm.sig ]; then cp /boot/vmlinuz-os-wasm.sig /boot/vmlinuz-custom-wasm.sig; fi",
+        ],
+        sudo.clone(),
+    )?;
+    let valid_list = parse_json(
+        &exec_cmd_ok(page, &["bootctl", "list", "--json"], ExecOpts::default())?.stdout,
+        "bootctl list after valid json kernel descriptor",
+    )?;
+    let valid_custom = valid_list["entries"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|e| e["id"] == "os-custom.conf"))
+        .cloned()
+        .unwrap_or_default();
+    check(
+        valid_custom["kernel_valid"] == true,
+        format!("valid JSON WasmKernelDescriptor must report kernel_valid=true: {valid_custom}"),
     )?;
     exec_cmd_ok(
         page,
