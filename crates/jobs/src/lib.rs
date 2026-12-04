@@ -11,7 +11,7 @@ use std::path::Path;
 use flate2::{Compression, GzBuilder, read::MultiGzDecoder};
 use os_core::archive::{ENTRIES_MAX, EXPANDED_MAX, Format};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha384};
 
 /// The job container's version, recorded with each archive built, since another version may build
 /// different bytes.
@@ -637,7 +637,7 @@ fn size_of(mut file: File) -> Result<u64, String> {
 
 pub const MIN_CHUNK_SIZE: u64 = 4096;
 
-/// The SHA-256, in hexadecimal, of each `chunk_size` bytes of the file at `path`.
+/// The SHA-384, in hexadecimal, of each `chunk_size` bytes of the file at `path`.
 pub fn chunk_hashes(path: &Path, chunk_size: u64) -> Result<Vec<String>, String> {
     chunk_hashes_with_limit(path, chunk_size, MAX_BUILD_OUTPUT_BYTES, MAX_CHUNK_HASHES)
 }
@@ -664,7 +664,7 @@ fn chunk_hashes_with_limit(
     let mut buffer = vec![0u8; 1 << 16];
     let mut total_read = 0u64;
     loop {
-        let mut hasher = Sha256::new();
+        let mut hasher = Sha384::new();
         let mut read = 0u64;
         while read < chunk_size {
             let want = (buffer.len() as u64).min(chunk_size - read) as usize;
@@ -1005,6 +1005,7 @@ mod tests {
         fs::write(s.path("f"), vec![7u8; 10_000]).unwrap();
         let hashes = chunk_hashes(&s.path("f"), MIN_CHUNK_SIZE).unwrap();
         assert_eq!(hashes.len(), 3);
+        assert!(hashes.iter().all(|h| h.len() == 96));
         fs::write(s.path("empty"), b"").unwrap();
         assert!(
             chunk_hashes(&s.path("empty"), MIN_CHUNK_SIZE)

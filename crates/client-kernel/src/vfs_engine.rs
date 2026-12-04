@@ -23,7 +23,7 @@ use abi::{
 use futures_util::lock::Mutex;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha384};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
@@ -1628,7 +1628,7 @@ struct MountUserSpec {
 struct UploadDigest {
     expected: String,
     // None after a non-sequential change. Only the verifier may read the underlying bytes.
-    sequential: Mutex<Option<(u64, Sha256)>>,
+    sequential: Mutex<Option<(u64, Sha384)>>,
     fresh_contents: bool,
 }
 
@@ -6268,7 +6268,7 @@ impl Kernel {
             .map_err(map_errno)?;
         if let Some(state) = progress.as_deref_mut() {
             if size == 0 {
-                *state = Some((0, Sha256::new()));
+                *state = Some((0, Sha384::new()));
             } else if state.as_ref().is_none_or(|(n, _)| *n != size) {
                 *state = None;
             }
@@ -10543,9 +10543,9 @@ impl Kernel {
         file: &FileRef,
         length: u64,
         digest: &UploadDigest,
-        progress: &Option<(u64, Sha256)>,
+        progress: &Option<(u64, Sha384)>,
     ) -> vfs::Result<()> {
-        let mut hash = Sha256::new();
+        let mut hash = Sha384::new();
         if let Some((n, sequential)) = progress
             && *n == length
         {
@@ -10627,7 +10627,7 @@ impl Kernel {
                     meta.mtime.nsec
                 ));
             }
-            let mut hash = Sha256::new();
+            let mut hash = Sha384::new();
             let mut buf = vec![0u8; 256 * 1024];
             let mut off = 0u64;
             while off < meta.size {
@@ -10706,7 +10706,7 @@ impl Kernel {
                 return Err(Errno::EIO);
             }
             if let Some(exp_hex) = expected_sha256 {
-                let mut hash = Sha256::new();
+                let mut hash = Sha384::new();
                 let mut buf = vec![0u8; 256 * 1024];
                 let mut off = 0u64;
                 while off < meta.size {
@@ -10986,7 +10986,7 @@ impl Kernel {
             }
             if sha256
                 .as_ref()
-                .is_some_and(|h| h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()))
+                .is_some_and(|h| h.len() != 96 || !h.bytes().all(|b| b.is_ascii_hexdigit()))
             {
                 return Err(Errno::EINVAL.into());
             }
@@ -11012,7 +11012,7 @@ impl Kernel {
             }
             if sha256
                 .as_ref()
-                .is_some_and(|h| h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()))
+                .is_some_and(|h| h.len() != 96 || !h.bytes().all(|b| b.is_ascii_hexdigit()))
             {
                 return Err(Errno::EINVAL.into());
             }
@@ -11148,7 +11148,7 @@ impl Kernel {
                     digest: sha256.map(|expected| {
                         Rc::new(UploadDigest {
                             expected,
-                            sequential: Mutex::new(Some((0, Sha256::new()))),
+                            sequential: Mutex::new(Some((0, Sha384::new()))),
                             fresh_contents: created || flags & abi::O_TRUNC != 0,
                         })
                     }),

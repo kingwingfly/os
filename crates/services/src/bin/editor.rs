@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use os_gui_proto::{
     ClientEvent, ClientReq, DocumentSource, EDITOR_BUNDLE, MAX_EXPORT_INLINE, Rect, SOCKET, Size,
-    SurfaceId, SurfaceKind, SurfaceRole, SurfaceSpec, TransferItem, frame, sha256_hex, sha384_hex,
+    SurfaceId, SurfaceKind, SurfaceRole, SurfaceSpec, TransferItem, frame, sha384_hex,
     take_frame,
 };
 use abi::socket::{MSG_CMSG_CLOEXEC, MSG_DONTWAIT, MSG_NOSIGNAL};
@@ -369,7 +369,7 @@ fn save_file_conditional(
         flags,
         mode: 0o666,
         size: Some(bytes.len() as u64),
-        sha256: Some(sha256_hex(bytes)),
+        sha256: Some(sha384_hex(bytes)),
         version,
     })?;
     let fd = opened_val

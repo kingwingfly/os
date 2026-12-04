@@ -1078,7 +1078,7 @@ test('write-only page upload verifies a sparse file above 128 MiB', async t => {
   const { k } = createHarness(t);
   const block = Buffer.alloc(1024 * 1024);
   const size = 128 * block.length + 1;
-  const hash = createHash('sha256');
+  const hash = createHash('sha384');
   for (let i = 0; i < 128; i++) hash.update(block);
   hash.update(block.subarray(0, 1));
   const batch = async call => JSON.parse(await k.vfs_sys('', JSON.stringify({ calls: [call] }))).results[0];
@@ -1093,7 +1093,7 @@ test('ordinary page uploads verify mode 0200 files after sequential and out-of-o
   const h = createHarness(t), sid = 'write-only';
   await h.beginSession(sid, 1001);
   const batch = async call => JSON.parse(await h.k.vfs_sys(sid, JSON.stringify({ calls: [call] }))).results[0];
-  const sha256 = createHash('sha256').update('abcd').digest('hex');
+  const sha256 = createHash('sha384').update('abcd').digest('hex');
   for (const offsets of [[0, 2], [2, 0]]) {
     const path = '/tmp/write-only-' + offsets[0];
     const { ok: opened } = await batch({ open: { path, mode: 0o200, flags: O_CREAT | O_WRONLY, size: 4, sha256 } });
@@ -1257,7 +1257,7 @@ test('Contract 4 serviceGrant (system/isolated/session), streamed vfs_open_read,
   for (let i = 0; i < bigSize; i++) chunk[i] = i & 0xff;
   const openBatch = JSON.parse(await k.vfs_sys('sess-svc', JSON.stringify({
     calls: [{ open: { path: '/mnt/local/proj/big.bin', flags: O_WRONLY | O_CREAT | O_TRUNC, mode: 0o644,
-      size: bigSize, sha256: createHash('sha256').update(chunk).digest('hex') } }],
+      size: bigSize, sha256: createHash('sha384').update(chunk).digest('hex') } }],
     sudo: false,
     umask: 0o022,
   })));
@@ -1272,7 +1272,7 @@ test('Contract 4 serviceGrant (system/isolated/session), streamed vfs_open_read,
   const [conflict] = await pageSys({ open: { path: saved, flags: O_WRONLY | O_CREAT, size: 3 } });
   assert.equal(conflict.err.errno, 'EEXIST');
   assert.equal(await h.readText(supPid, saved), 'old');
-  const badUpload = path => ({ open: { path, flags: O_WRONLY | O_CREAT | O_TRUNC, size: 1, sha256: '0'.repeat(64) } });
+  const badUpload = path => ({ open: { path, flags: O_WRONLY | O_CREAT | O_TRUNC, size: 1, sha256: '0'.repeat(96) } });
   const [existing] = await pageSys(badUpload(saved));
   const [write] = await pageSys({ pwrite: { fd: existing.ok.fd, index: 0, data: btoa('x') } });
   assert.ok('ok' in write, JSON.stringify(write));

@@ -1630,13 +1630,15 @@ mod tests {
     #[test]
     fn root_reexported_support_validators_accept_valid_and_reject_unsupported_metadata() {
         let mut raw = vec![0u8; 2 * 1024 * 1024];
-        let mut opts = FormatOptions::default();
-        opts.device_size = Some(raw.len() as u64);
-        opts.kdf = KdfParams::Pbkdf2 {
-            hash: "sha512".into(),
-            iterations: 1000,
+        let opts = FormatOptions {
+            device_size: Some(raw.len() as u64),
+            kdf: KdfParams::Pbkdf2 {
+                hash: "sha512".into(),
+                iterations: 1000,
+            },
+            digest_iterations: 100,
+            ..Default::default()
         };
-        opts.digest_iterations = 100;
         format_to_writer(&mut Cursor::new(&mut raw), b"valid-pass", &opts).unwrap();
 
         let info = inspect_from_reader(&mut Cursor::new(&raw)).unwrap();

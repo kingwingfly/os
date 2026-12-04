@@ -1211,9 +1211,7 @@ async fn stream_open_luks2(
         }) else {
             continue;
         };
-        if digest.digest_type != "pbkdf2"
-            || !matches!(digest.hash.as_str(), "sha256" | "sha512")
-        {
+        if digest.digest_type != "pbkdf2" || digest.hash != "sha512" {
             saw_unsupported = true;
             continue;
         }
@@ -1252,7 +1250,14 @@ async fn stream_open_luks2(
         if !(20..=64).contains(&expected_digest.len()) {
             return Err(Errno::EINVAL);
         }
-        let af_hash = os_luks2::af::AfHash::parse(&af.hash).map_err(map_luks_err)?;
+        let af_hash = match os_luks2::af::AfHash::parse(&af.hash) {
+            Ok(h) => h,
+            Err(os_luks2::Luks2Error::Unsupported(_)) => {
+                saw_unsupported = true;
+                continue;
+            }
+            Err(e) => return Err(map_luks_err(e)),
+        };
 
         let kdf_params = kdf.params();
         match limits.validate(&kdf_params) {
@@ -1724,7 +1729,7 @@ mod tests {
             label: label.into(),
             uuid: Some(uuid.into()),
             kdf: KdfParams::Pbkdf2 {
-                hash: "sha256".into(),
+                hash: "sha512".into(),
                 iterations: 1000,
             },
             digest_iterations: 1000,

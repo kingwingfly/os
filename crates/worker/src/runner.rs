@@ -691,17 +691,11 @@ impl JobRunner {
         let data = Data::ReadableStream(streams::fixed_length(stream, length));
         let bucket = self.env.bucket("FILES")?;
         let mut put = bucket.put(key, data);
-        if let Some(bytes) = digest.and_then(decode_hex) {
-            match bytes.len() {
-                48 => put = put.sha384(bytes),
-                32 => put = put.sha256(bytes),
-                _ => {
-                    return Err(Error::RustError(
-                        "invalid chunk digest length (expected 48-byte SHA-384 or 32-byte SHA-256)"
-                            .into(),
-                    ));
-                }
-            }
+        if let Some(hex) = digest {
+            let bytes = decode_hex(hex).filter(|b| b.len() == 48).ok_or_else(|| {
+                Error::RustError("invalid chunk digest (expected 48-byte SHA-384 hex)".into())
+            })?;
+            put = put.sha384(bytes);
         }
         put.execute().await?;
         Ok(())

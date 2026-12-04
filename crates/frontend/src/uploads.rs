@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use sha2::{Digest, Sha256, Sha384};
+use sha2::{Digest, Sha384};
 use wasm_bindgen::{JsValue, closure::Closure};
 
 fn hex(digest: &[u8]) -> String {
@@ -41,14 +41,9 @@ pub fn register() {
         Closure::<dyn Fn(js_sys::Uint8Array) -> String>::new(|bytes: js_sys::Uint8Array| {
             hex(&Sha384::digest(bytes.to_vec()))
         });
-    let digest256 =
-        Closure::<dyn Fn(js_sys::Uint8Array) -> String>::new(|bytes: js_sys::Uint8Array| {
-            hex(&Sha256::digest(bytes.to_vec()))
-        });
     let new_hasher = Closure::<dyn Fn() -> js_sys::Object>::new(hasher);
     let api = js_sys::Object::new();
     let _ = js_sys::Reflect::set(&api, &"sha384".into(), &digest384.into_js_value());
-    let _ = js_sys::Reflect::set(&api, &"sha256".into(), &digest256.into_js_value());
     let _ = js_sys::Reflect::set(&api, &"hasher".into(), &new_hasher.into_js_value());
     let _ = js_sys::Reflect::set(
         &api,

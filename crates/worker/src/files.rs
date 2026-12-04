@@ -542,18 +542,13 @@ impl Reader {
 }
 
 /// Stream the request's body, of `length` bytes, to the R2 object `key`.
-pub(crate) enum ChunkDigest {
-    Sha384(Vec<u8>),
-    Sha256(Vec<u8>),
-}
-
 pub(crate) async fn store(
     env: &Env,
     req: &Request,
     key: &str,
     length: u64,
     content_type: &str,
-    digest: Option<ChunkDigest>,
+    sha384: Option<Vec<u8>>,
 ) -> Result<()> {
     let body = req
         .inner()
@@ -566,18 +561,16 @@ pub(crate) async fn store(
             content_type: Some(content_type.into()),
             ..Default::default()
         });
-    match digest {
-        Some(ChunkDigest::Sha384(bytes)) => put = put.sha384(bytes),
-        Some(ChunkDigest::Sha256(bytes)) => put = put.sha256(bytes),
-        None => {}
+    if let Some(bytes) = sha384 {
+        put = put.sha384(bytes);
     }
     put.execute().await.map(|_| ())
 }
 
 /// pwrite(2) of chunk `index` through the descriptor `fd` (open, a system call): the body
-/// streams to R2, which checks it against `X-Chunk-SHA384` (or `X-Chunk-SHA256`) if given, and
-/// the kernel records it. Writing a chunk again is harmless: the copy committed first stays, so
-/// an interrupted write goes on by sending what is missing.
+/// streams to R2, which checks it against `X-Chunk-SHA384` if given, and the kernel records it.
+/// Writing a chunk again is harmless: the copy committed first stays, so an interrupted write
+/// goes on by sending what is missing.
 pub async fn pwrite(req: Request, env: &Env) -> Result<Response> {
     let fd = param(&req, "fd")?;
     let index = param(&req, "index")?;
@@ -585,16 +578,13 @@ pub async fn pwrite(req: Request, env: &Env) -> Result<Response> {
         return error_response("A write must say its length (Content-Length)", 411);
     };
     let sha384 = req.headers().get("X-Chunk-SHA384")?;
-    let sha256 = req.headers().get("X-Chunk-SHA256")?;
+    if sha384.is_none() && req.headers().get("X-Chunk-SHA256")?.is_some() {
+        return error_response("X-Chunk-SHA384 must be 96 hexadecimal digits", 400);
+    }
     let (chunk_hash, digest) = if let Some(hex) = sha384 {
         match decode_hex(&hex) {
-            Some(bytes) if bytes.len() == 48 => (Some(hex), Some(ChunkDigest::Sha384(bytes))),
+            Some(bytes) if bytes.len() == 48 => (Some(hex), Some(bytes)),
             _ => return error_response("X-Chunk-SHA384 must be 96 hexadecimal digits", 400),
-        }
-    } else if let Some(hex) = sha256 {
-        match decode_hex(&hex) {
-            Some(bytes) if bytes.len() == 32 => (Some(hex), Some(ChunkDigest::Sha256(bytes))),
-            _ => return error_response("X-Chunk-SHA256 must be 64 hexadecimal digits", 400),
         }
     } else {
         (None, None)

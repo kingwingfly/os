@@ -3182,6 +3182,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             encoded: Vec<u8>,
         }
 
+        #[allow(clippy::large_enum_variant)]
         enum StraddlePlan {
             None,
             InlineReplace {

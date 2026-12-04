@@ -2777,7 +2777,7 @@ nobody:*:18000:1:365:30:10:25000:\n";
             .authenticate_at(&fs, "bob", "bob-strong-passphrase", day_19090)
             .unwrap();
         store
-            .sudo_authenticate(&mut fs, &bob_id, 1, Some("bob-strong-passphrase"), day_19090)
+            .sudo_authenticate(&fs, &bob_id, 1, Some("bob-strong-passphrase"), day_19090)
             .unwrap();
         store.sudo_revoke(bob_id.id, 1);
 
@@ -2792,7 +2792,7 @@ nobody:*:18000:1:365:30:10:25000:\n";
         );
         assert_eq!(
             store
-                .sudo_authenticate(&mut fs, &bob_id, 1, Some("bob-strong-passphrase"), day_19091)
+                .sudo_authenticate(&fs, &bob_id, 1, Some("bob-strong-passphrase"), day_19091)
                 .unwrap_err()
                 .errno,
             Errno::EACCES
@@ -2833,7 +2833,7 @@ nobody:*:18000:1:365:30:10:25000:\n";
         );
         assert_eq!(
             store
-                .sudo_authenticate(&mut fs, &bob_id, 2, Some("bob-strong-passphrase"), day_20000)
+                .sudo_authenticate(&fs, &bob_id, 2, Some("bob-strong-passphrase"), day_20000)
                 .unwrap_err()
                 .errno,
             Errno::EACCES

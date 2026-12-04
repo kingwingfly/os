@@ -31,7 +31,7 @@ use os_image::{
     SIGNING_DOMAIN_RELEASE_V2, digest, hex, signing_message,
 };
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha384};
 use std::fs;
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
@@ -109,8 +109,8 @@ fn parse_json(text: &str, label: &str) -> Result<Value> {
         .map_err(|err| fail(format!("invalid JSON for {label}: {err} ({text})")))
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    os_image::hex(&Sha256::digest(bytes))
+fn sha384_hex(bytes: &[u8]) -> String {
+    os_image::hex(&Sha384::digest(bytes))
 }
 
 fn resolve_dist_dir(ctx: &SuiteContext<'_>) -> Result<PathBuf> {
@@ -2213,7 +2213,7 @@ fn cowfs_tools_offline(ctx: &SuiteContext<'_>) -> Result<()> {
         )?;
         let lo_json = parse_json(res["loList"]["output"].as_str().unwrap_or_default(), "loList")?;
         check(
-            lo_json["loopdevices"][0]["archive_format"] == "cowpack-v1"
+            lo_json["loopdevices"][0]["archive_format"] == "cowpack-v2"
                 && lo_json["loopdevices"][0]["read_only"] == true,
             format!("unexpected losetup -a -J: {lo_json}"),
         )?;
@@ -2736,7 +2736,7 @@ fn pwrite_chunk(
     client.put_bytes(
         &format!("/api/pwrite?fd={fd}&index={index}"),
         &[
-            ("X-Chunk-SHA256", sha),
+            ("X-Chunk-SHA384", sha),
             ("Content-Type", "application/octet-stream"),
         ],
         bytes,
@@ -2957,13 +2957,13 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
                 "stale version open must return ESTALE",
             )?;
 
-            // A3. Chunked 20 MiB SHA-256 verification, EBUSY, cross-session resume, late chunk 409, unlink invalidation.
+            // A3. Chunked 20 MiB SHA-384 verification, EBUSY, cross-session resume, late chunk 409, unlink invalidation.
             http_mkdirp(&mut admin, &uploads_base)?;
             let data_path = format!("{uploads_base}/data.bin");
             let bytes = build_chunked_bytes();
             let parts: Vec<&[u8]> = bytes.chunks(CHUNK_SIZE).collect();
-            let whole_sha = sha256_hex(&bytes);
-            let shas: Vec<String> = parts.iter().map(|p| sha256_hex(p)).collect();
+            let whole_sha = sha384_hex(&bytes);
+            let shas: Vec<String> = parts.iter().map(|p| sha384_hex(p)).collect();
 
             let open_data = |client: &mut HttpClient| -> Result<Value> {
                 http_sys_one(
@@ -2982,7 +2982,7 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
             // Wrong SHA, wrong length, out-of-range index -> 400.
             check(
                 pwrite_chunk(&mut admin, fd, 0, parts[0], &shas[1])?.status == 400,
-                "wrong X-Chunk-SHA256 must return 400",
+                "wrong X-Chunk-SHA384 must return 400",
             )?;
             check(
                 pwrite_chunk(&mut admin, fd, 2, parts[1], &shas[1])?.status == 400,
@@ -3107,7 +3107,7 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
             )?;
             let ten = [0u8; 10];
             check(
-                pwrite_chunk(&mut admin, gone_fd, 0, &ten, &sha256_hex(&ten))?.status == 409,
+                pwrite_chunk(&mut admin, gone_fd, 0, &ten, &sha384_hex(&ten))?.status == 409,
                 "pwrite after unlink must return 409",
             )?;
 

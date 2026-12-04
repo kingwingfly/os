@@ -780,6 +780,7 @@ pub struct Receipt {
     pub payload_hash: Digest,
     pub head: VolumeHead,
 }
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Status {

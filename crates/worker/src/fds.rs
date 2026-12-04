@@ -301,12 +301,13 @@ fn open(
     if size > MAX_FILE {
         return Err(Errno::EFBIG.into());
     }
-    if sha256.as_ref().is_some_and(|h| {
-        !(h.len() == 96 || h.len() == 64) || !h.bytes().all(|b| b.is_ascii_hexdigit())
-    }) {
+    if sha256
+        .as_ref()
+        .is_some_and(|h| h.len() != 96 || !h.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
         return Err(Error::because(
             Errno::EINVAL,
-            "a file digest must be 96 (SHA-384) or 64 (SHA-256) hexadecimal digits",
+            "a file digest must be 96 hexadecimal digits (SHA-384)",
         ));
     }
     let (path, node, base) = match opening {
