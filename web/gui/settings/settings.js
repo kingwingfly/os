@@ -1430,7 +1430,7 @@
     cidInp.dataset.iamOidcClientId = '1';
     const jwksInp = document.createElement('input');
     jwksInp.type = 'text';
-    jwksInp.placeholder = 'JWKS URI (optional)';
+    jwksInp.placeholder = 'JWKS URL (optional)';
     jwksInp.autocomplete = 'off';
     jwksInp.dataset.iamOidcJwksUri = '1';
     const rsaLabel = el('label', 'check-row');
@@ -2163,17 +2163,17 @@
       const slug = root.querySelector('[data-iam-oidc-slug]')?.value?.trim();
       const issuer = root.querySelector('[data-iam-oidc-issuer]')?.value?.trim();
       const client_id = root.querySelector('[data-iam-oidc-client-id]')?.value?.trim();
-      const jwks_uri = root.querySelector('[data-iam-oidc-jwks-uri]')?.value?.trim() || null;
+      const jwks_url = root.querySelector('[data-iam-oidc-jwks-uri]')?.value?.trim() || null;
       const allow_classical_rsa = Boolean(root.querySelector('[data-iam-oidc-allow-rsa]')?.checked);
       if (!slug || !issuer || !client_id) {
         showToast('error', 'Enter OIDC provider slug, issuer, and client ID.');
         return;
       }
-      const resp = await cloudApiCall('POST', `/api/cloud/orgs/${iamOrgSlug}/oidc/providers`, {
+      const resp = await cloudApiCall('POST', `/api/cloud/orgs/${encodeURIComponent(iamOrgSlug)}/oidc/providers`, {
         slug,
         issuer,
         client_id,
-        ...(jwks_uri ? { jwks_uri } : {}),
+        ...(jwks_url ? { jwks_url } : {}),
         allow_classical_rsa,
       });
       if (resp.status >= 200 && resp.status < 300) {
@@ -2190,19 +2190,12 @@
       const existing = iamData.oidcProviders.find(p => p.slug === slug);
       if (!existing) return;
       const nextRsa = !Boolean(existing.allow_classical_rsa);
-      const resp = await cloudApiCall('POST', `/api/cloud/orgs/${iamOrgSlug}/oidc/providers`, {
-        slug: existing.slug,
-        display_name: existing.display_name,
-        issuer: existing.issuer,
-        client_id: existing.client_id,
-        jwks_uri: existing.jwks_uri ?? null,
-        verified_domain: existing.verified_domain ?? null,
-        group_claim: existing.group_claim ?? null,
-        sync_groups: Boolean(existing.sync_groups),
-        auto_provision: Boolean(existing.auto_provision),
-        enabled: existing.enabled !== false,
-        allow_classical_rsa: nextRsa,
-      });
+      // Codex M7: Field-specific PATCH preserves static_jwks_json, jwks_url, and custom audience.
+      const resp = await cloudApiCall(
+        'PATCH',
+        `/api/cloud/orgs/${encodeURIComponent(iamOrgSlug)}/oidc/providers/${encodeURIComponent(slug)}`,
+        { allow_classical_rsa: nextRsa },
+      );
       if (resp.status >= 200 && resp.status < 300) {
         showToast('notice', `OIDC provider ${slug}: ${nextRsa ? 'Classical RSA opt-in enabled' : 'Enforcing pure ML-DSA-87 only'}`);
         loadIamOrgData(iamOrgSlug);

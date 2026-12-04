@@ -396,6 +396,7 @@ await build({
     __OS_LOGIN_SESSION_V__: JSON.stringify(loginSessionV),
     'import.meta.url': 'self.location.href',
     ...pqcVerifyDefine,
+    ...pqcAuthDefine,
   },
 });
 const clientKernelWorkerV = await fileVersion('client-kernel.js');

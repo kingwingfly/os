@@ -136,6 +136,13 @@ pub enum AccountPortalAction {
         #[serde(default)]
         expires_at: Option<u64>,
     },
+    FinalizeSaKey {
+        key_request_id: String,
+        committed: bool,
+        kid: String,
+        #[serde(default)]
+        error: Option<String>,
+    },
     VaultAction {
         op: String,
         #[serde(default)]
@@ -163,6 +170,12 @@ pub enum AccountPortalOutcome {
     ActionDone {
         #[serde(default)]
         notice: Option<String>,
+    },
+    SaKeyGenerated {
+        key_request_id: String,
+        kid: String,
+        public_jwk_json: String,
+        kem_public_key_b64: String,
     },
     Canceled {
         errno: Errno,
@@ -229,6 +242,7 @@ impl PortalRequest {
                 action: MountConsentAction::Capabilities {}
             } | Self::Account {
                 action: AccountPortalAction::Status {}
+                    | AccountPortalAction::FinalizeSaKey { .. }
             } | Self::Desktop {
                 action: DesktopPortalAction::GetPreferences {}
             }

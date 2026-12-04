@@ -3,7 +3,7 @@
 
 use super::SuiteContext;
 use super::common::{
-    ExecOpts, POLL, READY, api_login, api_login_root, api_register_user,
+    ExecOpts, POLL, READY, api_bootstrap_root, api_login, api_register_user,
     api_register_user_with_enrollment, browser_cloud_login, cloud_sign_in, cloud_sign_out,
     cloud_status, default_cloud_scope, exec_cmd, exec_cmd_ok, exec_sh, no_exceptions, open_app,
     page_call, page_errno, settings_frame, unique_suffix, wait_for_desktop_ready, wait_visible,
@@ -838,7 +838,47 @@ fn cloud_signin_auth(ctx: &SuiteContext<'_>) -> Result<()> {
     if !ctx.is_wrangler {
         return Ok(());
     }
+    let bootstrap_secret = ctx.bootstrap_secret()?;
     let root_pw = ctx.root_password()?;
+    ensure(
+        bootstrap_secret != root_pw,
+        "Codex B2: E2E root_password must be distinct from deployment bootstrap_secret",
+    )?;
+
+    // Codex B2: Bootstrap root with an independent root_password != bootstrap_secret, verify
+    // re-bootstrap returns 409, and verify bootstrap_secret CANNOT be used for ordinary root login.
+    {
+        let mut root_b2 = ctx.http_client()?;
+        let boot_or_login = ctx.login_root(&mut root_b2)?;
+        ensure(
+            boot_or_login.ok(),
+            format!("root bootstrap/login failed ({}): {}", boot_or_login.status(), boot_or_login.text()),
+        )?;
+
+        let mut second_bs = ctx.http_client()?;
+        let second_resp = api_bootstrap_root(&mut second_bs, &bootstrap_secret, &root_pw)?;
+        ensure_eq(
+            second_resp.status(),
+            409,
+            &format!("second bootstrap-root must return 409: {}", second_resp.text()),
+        )?;
+
+        let mut bs_as_pw = ctx.http_client()?;
+        let bs_login = api_login(&mut bs_as_pw, "root", &bootstrap_secret)?;
+        ensure_eq(
+            bs_login.status(),
+            401,
+            &format!("bootstrap_secret must fail 401 on ordinary root login: {}", bs_login.text()),
+        )?;
+
+        let mut rp_login_cli = ctx.http_client()?;
+        let rp_login = api_login(&mut rp_login_cli, "root", &root_pw)?;
+        ensure_eq(
+            rp_login.status(),
+            200,
+            &format!("independent root_password login failed: {}", rp_login.text()),
+        )?;
+    }
 
     // Phase A: Live `/api/service-auth` v2 negotiation, host-proof fencing, and retired `/api/sys` refusal.
     {
@@ -1199,7 +1239,7 @@ fn cloud_signin_auth(ctx: &SuiteContext<'_>) -> Result<()> {
 
         // Prepare a test cloud file for immediate `/api/file` revocation check.
         let mut root_http = ctx.http_client()?;
-        ensure(api_login_root(&mut root_http, &root_pw)?.ok(), "root http login")?;
+        ensure(ctx.login_root(&mut root_http)?.ok(), "root http login")?;
         let rev_file = format!("/guest/sigkill-rev-{}.txt", unique_suffix());
         let reexec_file = format!("/guest/reexec-rot-{}.txt", unique_suffix());
         sys_put(&mut root_http, &rev_file, b"SECRET_SIGKILL")?;
@@ -1434,7 +1474,7 @@ fn cloudfs_instance_isolation(ctx: &SuiteContext<'_>) -> Result<()> {
     {
         let mut client = ctx.http_client()?;
         sys_call(&mut client, json!("getcreds"))?;
-        ensure(api_login_root(&mut client, &root_pw)?.ok(), "root login failed")?;
+        ensure(ctx.login_root(&mut client)?.ok(), "root login failed")?;
 
         let inst = AttachedInstance::attach(&mut client)?;
         let p = inst.mint(&mut client, full_scope(), true, "/user", false)?;
@@ -1701,7 +1741,7 @@ fn cloudfs_instance_isolation(ctx: &SuiteContext<'_>) -> Result<()> {
     // Phase B: Browser `/mnt/cloud` + `ENOTCONN` reconnect via CDP Fetch interception on dedicated client-kernel Worker.
     {
         let mut root_http = ctx.http_client()?;
-        ensure(api_login_root(&mut root_http, &root_pw)?.ok(), "root login for phase B")?;
+        ensure(ctx.login_root(&mut root_http)?.ok(), "root login for phase B")?;
         let base = format!("/cloudfs-ck-{}", unique_suffix());
         sys_mkdirp(&mut root_http, &base, 0o755)?;
         sys_put(&mut root_http, &format!("{base}/ok.txt"), b"ok-reconnect")?;
@@ -1849,7 +1889,7 @@ fn cloudfs_instance_isolation(ctx: &SuiteContext<'_>) -> Result<()> {
     // Phase C: 2-tab `/mnt/cloud` sharing with isolated PIDs, `/proc`, `/run`, and `/tmp`.
     {
         let mut cleanup_http = ctx.http_client()?;
-        ensure(api_login_root(&mut cleanup_http, &root_pw)?.ok(), "cleanup root login")?;
+        ensure(ctx.login_root(&mut cleanup_http)?.ok(), "cleanup root login")?;
         let shared_file = format!("/guest/shared-inst-{}.txt", unique_suffix());
 
         let tab_a = ctx.page;
@@ -2142,7 +2182,7 @@ fn cloud_track_b1_sysroots(ctx: &SuiteContext<'_>) -> Result<()> {
         )?;
 
         // Break-glass root lockout & guaranteed recovery!
-        let root_resp = api_login_root(&mut root_cli, &root_pw)?;
+        let root_resp = ctx.login_root(&mut root_cli)?;
         ensure_eq(root_resp.status(), 200, &format!("root login: {}", root_resp.text()))?;
 
         let (_, members_before, _) = api_json(&mut root_cli, "GET", "/api/cloud/orgs/default/members", None, &[])?;
@@ -2196,7 +2236,7 @@ fn cloud_track_b1_sysroots(ctx: &SuiteContext<'_>) -> Result<()> {
         ensure_val(&en_body["break_glass_disabled"], json!(false), "break_glass_disabled false")?;
         ensure_eq(st_dem, 200, &format!("demote alice: {txt_dem}"))?;
 
-        let retry_resp = api_login_root(&mut root_cli, &root_pw)?;
+        let retry_resp = ctx.login_root(&mut root_cli)?;
         ensure_eq(retry_resp.status(), 200, &format!("root retry login: {}", retry_resp.text()))?;
     }
 
@@ -2434,6 +2474,7 @@ fn cloud_track_b2_iam(ctx: &SuiteContext<'_>) -> Result<()> {
     if !ctx.is_wrangler {
         return Ok(());
     }
+    ctx.ensure_root_bootstrapped()?;
     let root_pw = ctx.root_password()?;
 
     // B2-01: Governed Tags inheritance, Custom Roles, CEL Conditional Allow, Explicit Deny override & IAM-filtered listings.
@@ -3346,7 +3387,7 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
 
         // Prune stale `guard-*`/`exempt-*` deny policies left in `default` org by earlier interrupted runs.
         let mut root_api = ctx.http_client()?;
-        let root_resp = api_login_root(&mut root_api, &root_pw)?;
+        let root_resp = ctx.login_root(&mut root_api)?;
         ensure_eq(root_resp.status(), 200, &format!("root login for b3-03 cleanup: {}", root_resp.text()))?;
         let (st, denies, _) = api_json(&mut root_api, "GET", "/api/cloud/orgs/default/iam/deny", None, &[])?;
         if st == 200 {
@@ -3742,15 +3783,30 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
             &format!("register recovery user: {}", reg_resp.text()),
         )?;
 
-        // 1. Reload unlock-share fetch -> DELETE -> 404 -> create: true re-mint.
+        // 1. Codex H6 unlock-share lifecycle: NOT pre-minted on register (GET -> 404),
+        //    explicit POST { create: true } mints -> read-only GET returns same share ->
+        //    DELETE -> GET returns 404 -> POST { create: true } re-mints fresh share.
+        let (st_pre, _, txt_pre) = api_json(
+            &mut rec_cli,
+            "GET",
+            "/api/cloud-auth/unlock-share",
+            None,
+            &[],
+        )?;
+        ensure_eq(
+            st_pre,
+            404,
+            &format!("unlock-share must not be pre-minted on register (GET -> 404): {txt_pre}"),
+        )?;
+
         let (st, sh1, txt) = api_json(
             &mut rec_cli,
             "POST",
             "/api/cloud-auth/unlock-share",
-            Some(&json!({})),
+            Some(&json!({ "create": true })),
             &[],
         )?;
-        ensure_eq(st, 200, &format!("initial unlock-share: {txt}"))?;
+        ensure_eq(st, 200, &format!("mint unlock-share: {txt}"))?;
         let share1_b64 = sh1["unlock_share_b64"]
             .as_str()
             .ok_or_else(|| fail(format!("missing unlock_share_b64: {sh1}")))?;
@@ -3768,6 +3824,20 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
             format!("unlock-share missing session_id: {sh1}"),
         )?;
 
+        let (st_get1, sh1_get, txt_get1) = api_json(
+            &mut rec_cli,
+            "GET",
+            "/api/cloud-auth/unlock-share",
+            None,
+            &[],
+        )?;
+        ensure_eq(st_get1, 200, &format!("read-only GET unlock-share: {txt_get1}"))?;
+        ensure_eq(
+            sh1_get["unlock_share_b64"].as_str(),
+            Some(share1_b64),
+            "read-only GET unlock-share returns minted share",
+        )?;
+
         let (st_del, _, txt_del) = api_json(
             &mut rec_cli,
             "DELETE",
@@ -3779,12 +3849,12 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
 
         let (st_gone, _, _) = api_json(
             &mut rec_cli,
-            "POST",
+            "GET",
             "/api/cloud-auth/unlock-share",
-            Some(&json!({})),
+            None,
             &[],
         )?;
-        ensure_eq(st_gone, 404, "deleted unlock-share returns 404 when create=false")?;
+        ensure_eq(st_gone, 404, "deleted unlock-share returns 404 on read-only GET")?;
 
         let (st_remint, sh2, txt_remint) = api_json(
             &mut rec_cli,
@@ -3965,9 +4035,9 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
         )?;
         let (st_old_sh, _, _) = api_json(
             &mut rec_cli,
-            "POST",
+            "GET",
             "/api/cloud-auth/unlock-share",
-            Some(&json!({})),
+            None,
             &[],
         )?;
         ensure_eq(st_old_sh, 401, "old unlock-share rejected after recovery")?;

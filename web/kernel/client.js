@@ -12,6 +12,7 @@ import {
 import { imageBlobRead } from './image-pager.js';
 import { createBootProfileStore } from './boot-profile.js';
 import { createCowfsStore } from './cowfs-store.js';
+import { createVaultHost, VAULT_HOST_RPCS } from './vault-host.js';
 import { runPreviewJob, cancelPreviewJobsForSurface, resetAllPreviewWorkers, setPreviewActivityListener } from './preview-workers.js';
 import {
   buildPid1BootOptions,
@@ -778,6 +779,8 @@ async function launchLocalInit({ stage1 = false } = {}) {
         }
         const shutdownMode = closed?.shutdown?.mode;
         if (shutdownMode === 'poweroff') {
+          // Codex H5: Normal PID 1 poweroff MUST immediately zeroize volatile vault custody.
+          zeroizeVaultCustody({ broadcastType: 'vault-locked' });
           desktopActive = false;
           broadcast({ v: VERSION, type: 'event', event: 'system-poweroff', value: { clean: true } });
           if (pendingPowerAction) {
@@ -935,81 +938,20 @@ const STAGE0_RPCS = new Set([
   'stage0_reset_legacy_profile',
 ]);
 
-// Wave C Decision 3: volatile post-quantum UserSecretBundle custody (96 bytes:
-// 64B FIPS 203 ML-KEM-1024 (d, z) seed || 32B FIPS 204 ML-DSA-87 seed).
-// Kept strictly inside this dedicated client-kernel Worker realm; NEVER returned over RPC
-// and zeroized immediately on `vault_lock`, `cloud_sign_out`, `revoke_cloud_tokens_only`,
-// or `system_power_action`.
-const VAULT_BUNDLE_BYTES = 96;
-const VAULT_RPCS = new Set(['vault_set_bundle', 'vault_status', 'vault_lock']);
-let vaultCustody = null;
+// Wave C Decision 3 + Codex H4/H5/H6/H7: dedicated Worker-side PQC vault custody host.
+// All UserSecretBundle generation-for-custody, unwrap, public-key verification, and split-share
+// IDB reload encrypt/decrypt run strictly inside this dedicated kernel Worker; plaintext seeds
+// are held ONLY as raw `Uint8Array(96)` (never base64 strings) and NEVER cross to the main page.
+const VAULT_RPCS = VAULT_HOST_RPCS;
+const vaultHost = createVaultHost({
+  asset: releaseAsset,
+  getKernelCloudIdentity: () => {
+    try { return kernel ? JSON.parse(kernel.cloud_status()) : null; } catch { return null; }
+  },
+});
 
-function zeroizeVaultCustody() {
-  if (vaultCustody?.bundleBytes instanceof Uint8Array) {
-    vaultCustody.bundleBytes.fill(0);
-  }
-  vaultCustody = null;
-}
-
-function publicVaultStatus() {
-  if (!vaultCustody) {
-    return {
-      unlocked: false,
-      userId: null,
-      keyVersion: null,
-      mlKem1024PkB64: null,
-      mlDsa87PkB64: null,
-      unlockedAt: null,
-    };
-  }
-  return {
-    unlocked: true,
-    userId: vaultCustody.userId,
-    keyVersion: vaultCustody.keyVersion,
-    mlKem1024PkB64: vaultCustody.mlKem1024PkB64,
-    mlDsa87PkB64: vaultCustody.mlDsa87PkB64,
-    unlockedAt: vaultCustody.unlockedAt,
-  };
-}
-
-function handleVaultRpc(type, args = {}) {
-  if (type === 'vault_status') {
-    return publicVaultStatus();
-  }
-  if (type === 'vault_lock') {
-    zeroizeVaultCustody();
-    return { ...publicVaultStatus(), locked: true };
-  }
-  if (type === 'vault_set_bundle') {
-    const userId = typeof args.userId === 'string' ? args.userId.trim() : '';
-    const keyVersion = Number(args.keyVersion);
-    const mlKem1024PkB64 = typeof args.mlKem1024PkB64 === 'string' ? args.mlKem1024PkB64 : '';
-    const mlDsa87PkB64 = typeof args.mlDsa87PkB64 === 'string' ? args.mlDsa87PkB64 : '';
-    const raw = args.bundleBytes instanceof Uint8Array
-      ? args.bundleBytes
-      : (args.bundleBytes instanceof ArrayBuffer ? new Uint8Array(args.bundleBytes) : null);
-    if (!userId || !Number.isInteger(keyVersion) || keyVersion < 1 || !raw || raw.byteLength !== VAULT_BUNDLE_BYTES) {
-      if (raw instanceof Uint8Array) raw.fill(0);
-      throw Object.assign(
-        new Error('vault_set_bundle requires userId, keyVersion >= 1, and a 96-byte UserSecretBundle.'),
-        { errno: 'EINVAL' },
-      );
-    }
-    const owned = new Uint8Array(VAULT_BUNDLE_BYTES);
-    owned.set(raw);
-    raw.fill(0);
-    zeroizeVaultCustody();
-    vaultCustody = {
-      userId,
-      keyVersion,
-      mlKem1024PkB64,
-      mlDsa87PkB64,
-      bundleBytes: owned,
-      unlockedAt: Date.now(),
-    };
-    return publicVaultStatus();
-  }
-  throw Object.assign(new Error(`Unsupported vault RPC: ${type}`), { errno: 'ENOSYS' });
+function zeroizeVaultCustody(opts = undefined) {
+  vaultHost.zeroizeCustody(opts);
 }
 
 function stage0CloudStatus() {
@@ -4250,7 +4192,7 @@ async function dispatch(message, host, tab, internal = false) {
         throw { errno: 'EIO', detail: 'Root volume did not close cleanly.' };
       }
       if (action === 'poweroff') {
-        zeroizeVaultCustody();
+        zeroizeVaultCustody({ broadcastType: 'vault-locked' });
         desktopActive = false;
         broadcast({ v: VERSION, type: 'event', event: 'system-poweroff', value: { clean: true } });
       }
@@ -4274,15 +4216,15 @@ async function dispatch(message, host, tab, internal = false) {
       return res;
     }
     case 'cloud_sign_out': {
-      // Zeroize any unlocked PQC secret bundle immediately on cloud logout.
-      zeroizeVaultCustody();
+      // Zeroize any unlocked PQC secret bundle immediately on cloud logout and notify sibling tabs (H5).
+      zeroizeVaultCustody({ broadcastType: 'vault-logout' });
       // Codex Finding #27: drive `cloud-online.target` teardown through PID 1, then immediately
       // clear local kernel authority & queue/flush remote revocations.
       await driveCloudOnlineTarget('stop');
       return JSON.parse(await kernel.cloud_sign_out());
     }
     case 'revoke_cloud_tokens_only': {
-      zeroizeVaultCustody();
+      zeroizeVaultCustody({ broadcastType: 'vault-logout' });
       return JSON.parse(await kernel.revoke_cloud_tokens_only());
     }
     case 'attach_cloud_sysroot': {
@@ -4785,7 +4727,7 @@ async function handle(port, message) {
       });
     };
     if (VAULT_RPCS.has(message.type)) {
-      const value = handleVaultRpc(message.type, message.args ?? {});
+      const value = await vaultHost.handleRpc(message.type, message.args ?? {});
       port.postMessage({ v: VERSION, id: message.id, ok: value });
       return;
     }

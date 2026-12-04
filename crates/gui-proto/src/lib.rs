@@ -1360,6 +1360,34 @@ mod tests {
                 expires_at: None,
             }
         );
+        assert!(PortalRequest::Account { action: sa_act }.is_mutating());
+        let fin_act: AccountPortalAction = serde_json::from_str(
+            r#"{"action":"finalize_sa_key","key_request_id":"req-1","committed":true,"kid":"kid-1"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            fin_act,
+            AccountPortalAction::FinalizeSaKey {
+                key_request_id: "req-1".into(),
+                committed: true,
+                kid: "kid-1".into(),
+                error: None,
+            }
+        );
+        assert!(!PortalRequest::Account { action: fin_act }.is_mutating());
+        let gen_out: AccountPortalOutcome = serde_json::from_str(
+            r#"{"status":"sa_key_generated","key_request_id":"req-1","kid":"kid-1","public_jwk_json":"{}","kem_public_key_b64":"AAAA"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            gen_out,
+            AccountPortalOutcome::SaKeyGenerated {
+                key_request_id: "req-1".into(),
+                kid: "kid-1".into(),
+                public_jwk_json: "{}".into(),
+                kem_public_key_b64: "AAAA".into(),
+            }
+        );
         let vault_act: AccountPortalAction =
             serde_json::from_str(r#"{"action":"vault_action","op":"lock"}"#).unwrap();
         assert_eq!(

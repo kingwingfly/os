@@ -53,8 +53,39 @@ impl SuiteContext<'_> {
         Ok(client)
     }
 
+    pub fn bootstrap_secret(&self) -> Result<String> {
+        bootstrap_secret(self.repo_root)
+    }
+
     pub fn root_password(&self) -> Result<String> {
         root_password(self.repo_root)
+    }
+
+    pub fn login_root(&self, client: &mut HttpClient) -> Result<HttpResponse> {
+        let bs = self.bootstrap_secret()?;
+        let pw = self.root_password()?;
+        api_login_root(client, &bs, &pw)
+    }
+
+    pub fn ensure_root_bootstrapped(&self) -> Result<()> {
+        let mut client = self.http_client()?;
+        if let Ok(status_resp) = client.get("/api/cloud-auth/status", &[])
+            && status_resp.ok()
+            && let Ok(status_json) = status_resp.json()
+            && status_json["root_bootstrapped"].as_bool() == Some(false)
+        {
+            let bs = self.bootstrap_secret()?;
+            let pw = self.root_password()?;
+            let boot = api_bootstrap_root(&mut client, &bs, &pw)?;
+            if !boot.ok() && boot.status() != 409 {
+                return Err(CdpError::Message(format!(
+                    "root bootstrap failed ({}): {}",
+                    boot.status(),
+                    boot.text()
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -525,15 +556,29 @@ pub fn random_user_id() -> Result<String> {
     Ok(out)
 }
 
-pub fn api_bootstrap_root(client: &mut HttpClient, password: &str) -> Result<HttpResponse> {
+pub fn api_bootstrap_root(
+    client: &mut HttpClient,
+    bootstrap_secret: &str,
+    root_password: &str,
+) -> Result<HttpResponse> {
+    if bootstrap_secret.is_empty() || root_password.is_empty() {
+        return Err(CdpError::Message(
+            "api_bootstrap_root requires non-empty bootstrap_secret and root_password".into(),
+        ));
+    }
+    if bootstrap_secret == root_password {
+        return Err(CdpError::Message(
+            "Codex B2: root_password must differ from deployment bootstrap_secret".into(),
+        ));
+    }
     let origin = client.origin();
-    let enrolled = pqc_auth::generate_enrollment(ROOT_USER_ID, password)
+    let enrolled = pqc_auth::generate_enrollment(ROOT_USER_ID, root_password)
         .map_err(|e| CdpError::Message(format!("pqc_auth root enrollment failed: {e}")))?;
     client.post_json(
         "/api/cloud-auth/bootstrap-root",
         &[("Origin", &origin)],
         &json!({
-            "bootstrap_secret": password,
+            "bootstrap_secret": bootstrap_secret,
             "user_id": ROOT_USER_ID,
             "kdf": enrolled.kdf_params,
             "auth_pk_b64": enrolled.auth_pk_b64,
@@ -592,13 +637,22 @@ pub fn api_login_with_opts(
     switch: bool,
 ) -> Result<HttpResponse> {
     let origin = client.origin();
+    let challenge_body = if sudo {
+        json!({
+            "username": username,
+            "purpose": "reauth",
+            "action": "sudo",
+        })
+    } else {
+        json!({
+            "username": username,
+            "purpose": "login",
+        })
+    };
     let challenge_resp = client.post_json(
         "/api/cloud-auth/challenge",
         &[("Origin", &origin)],
-        &json!({
-            "username": username,
-            "purpose": "login",
-        }),
+        &challenge_body,
     )?;
     if !challenge_resp.ok() {
         return Ok(challenge_resp);
@@ -621,14 +675,28 @@ pub fn api_login_with_opts(
 
     let keys = pqc_auth::derive_password_keys(password, user_id, &kdf)
         .map_err(|e| CdpError::Message(format!("pqc_auth derive_password_keys failed: {e}")))?;
-    let sig = pqc_auth::sign_login_challenge(
-        &keys.auth_sign_seed,
-        &origin,
-        user_id,
-        challenge_id,
-        &nonce,
-    )
-    .map_err(|e| CdpError::Message(format!("pqc_auth sign_login_challenge failed: {e}")))?;
+    let sig = if sudo {
+        let empty_sha384: [u8; 48] = Sha384::digest(b"").into();
+        pqc_auth::sign_reauth_challenge(
+            &keys.auth_sign_seed,
+            &origin,
+            user_id,
+            "sudo",
+            challenge_id,
+            &nonce,
+            &empty_sha384,
+        )
+        .map_err(|e| CdpError::Message(format!("pqc_auth sign_reauth_challenge failed: {e}")))?
+    } else {
+        pqc_auth::sign_login_challenge(
+            &keys.auth_sign_seed,
+            &origin,
+            user_id,
+            challenge_id,
+            &nonce,
+        )
+        .map_err(|e| CdpError::Message(format!("pqc_auth sign_login_challenge failed: {e}")))?
+    };
 
     let mut payload = json!({
         "username": username,
@@ -652,18 +720,22 @@ pub fn api_login(
     api_login_with_opts(client, username, password, false, false)
 }
 
-pub fn api_login_root(client: &mut HttpClient, password: &str) -> Result<HttpResponse> {
+pub fn api_login_root(
+    client: &mut HttpClient,
+    bootstrap_secret: &str,
+    root_password: &str,
+) -> Result<HttpResponse> {
     if let Ok(status_resp) = client.get("/api/cloud-auth/status", &[])
         && status_resp.ok()
         && let Ok(status_json) = status_resp.json()
         && status_json["root_bootstrapped"].as_bool() == Some(false)
     {
-        let boot_resp = api_bootstrap_root(client, password)?;
+        let boot_resp = api_bootstrap_root(client, bootstrap_secret, root_password)?;
         if boot_resp.status() != 409 {
             return Ok(boot_resp);
         }
     }
-    api_login(client, "root", password)
+    api_login(client, "root", root_password)
 }
 
 /// Perform PQC challenge-response login inside a browser page (`/` or `/login`)
@@ -709,34 +781,97 @@ pub fn unique_suffix() -> String {
     format!("{:04x}{:02x}{:02x}", nanos & 0xFFFF, pid & 0xFF, seq & 0xFF)
 }
 
-pub fn root_password(repo_root: &Path) -> Result<String> {
-    for key in ["OS_TEST_ADMIN_PASSWORD", "OS_PASSWORD"] {
+fn candidate_repo_roots(repo_root: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![repo_root.to_path_buf()];
+    let dot_git = repo_root.join(".git");
+    if let Ok(text) = fs::read_to_string(&dot_git)
+        && let Some(gitdir) = text.trim().strip_prefix("gitdir:")
+    {
+        let gitdir = PathBuf::from(gitdir.trim());
+        let resolved = if gitdir.is_absolute() {
+            gitdir
+        } else {
+            repo_root.join(gitdir)
+        };
+        if let Some(common_git) = resolved.parent().and_then(|p| p.parent())
+            && let Some(main_root) = common_git.parent()
+            && main_root != repo_root
+        {
+            roots.push(main_root.to_path_buf());
+        }
+    }
+    roots
+}
+
+/// Resolve the one-time deployment bootstrap secret (`ADMIN_PASSWORD` in `.dev.vars` or env).
+pub fn bootstrap_secret(repo_root: &Path) -> Result<String> {
+    for key in [
+        "OS_TEST_BOOTSTRAP_SECRET",
+        "BOOTSTRAP_SECRET",
+        "OS_TEST_ADMIN_PASSWORD",
+    ] {
         if let Ok(val) = std::env::var(key)
             && !val.trim().is_empty()
         {
             return Ok(val.trim().to_owned());
         }
     }
-    let dev_vars = repo_root.join(".dev.vars");
-    if let Ok(text) = fs::read_to_string(&dev_vars) {
-        for line in text.lines() {
-            if let Some(val) = line.strip_prefix("ADMIN_PASSWORD=") {
-                let val = val.trim();
-                if !val.is_empty() {
-                    return Ok(val.to_owned());
+    for root in candidate_repo_roots(repo_root) {
+        let dev_vars = root.join(".dev.vars");
+        if let Ok(text) = fs::read_to_string(&dev_vars) {
+            for line in text.lines() {
+                if let Some(val) = line.strip_prefix("ADMIN_PASSWORD=") {
+                    let val = val.trim();
+                    if !val.is_empty() {
+                        return Ok(val.to_owned());
+                    }
                 }
             }
         }
     }
-    let local_pw = repo_root.join(".local-password");
-    if let Ok(text) = fs::read_to_string(&local_pw) {
-        let val = text.trim();
-        if !val.is_empty() {
-            return Ok(val.to_owned());
+    Err(CdpError::Message(
+        "could not determine deployment bootstrap secret from OS_TEST_BOOTSTRAP_SECRET, BOOTSTRAP_SECRET, OS_TEST_ADMIN_PASSWORD, or .dev.vars".into(),
+    ))
+}
+
+fn derive_e2e_root_password_from_bootstrap(bs: &str) -> String {
+    let mut h = Sha384::new();
+    h.update(b"os.e2e.independent-root-passphrase.v1\0");
+    h.update(bs.as_bytes());
+    let digest = h.finalize();
+    let mut derived = String::from("pqc-root-");
+    for byte in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut derived, "{byte:02x}");
+    }
+    derived
+}
+
+/// Resolve the independent root passphrase (Codex B2: ALWAYS distinct from `bootstrap_secret`).
+pub fn root_password(repo_root: &Path) -> Result<String> {
+    let bs = bootstrap_secret(repo_root).ok();
+    for key in ["OS_TEST_ROOT_PASSWORD", "ROOT_PASSWORD", "OS_PASSWORD"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && bs.as_deref() != Some(trimmed) {
+                return Ok(trimmed.to_owned());
+            }
         }
     }
+    for root in candidate_repo_roots(repo_root) {
+        let local_pw = root.join(".local-password");
+        if let Ok(text) = fs::read_to_string(&local_pw) {
+            let val = text.trim();
+            if !val.is_empty() && bs.as_deref() != Some(val) {
+                return Ok(val.to_owned());
+            }
+        }
+    }
+    if let Some(bs_val) = bs {
+        return Ok(derive_e2e_root_password_from_bootstrap(&bs_val));
+    }
     Err(CdpError::Message(
-        "could not determine root admin password from OS_TEST_ADMIN_PASSWORD, OS_PASSWORD, .dev.vars, or .local-password".into(),
+        "could not determine independent root password from OS_TEST_ROOT_PASSWORD, ROOT_PASSWORD, OS_PASSWORD, .local-password, or .dev.vars".into(),
     ))
 }
 
@@ -1005,13 +1140,25 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("os-e2e-pw-{}", unique_suffix()));
         fs::create_dir_all(&tmp).unwrap();
         // Only exercise file fallback when env vars aren't overriding.
-        if std::env::var("OS_TEST_ADMIN_PASSWORD").is_err()
+        if std::env::var("OS_TEST_BOOTSTRAP_SECRET").is_err()
+            && std::env::var("BOOTSTRAP_SECRET").is_err()
+            && std::env::var("OS_TEST_ADMIN_PASSWORD").is_err()
+            && std::env::var("OS_TEST_ROOT_PASSWORD").is_err()
+            && std::env::var("ROOT_PASSWORD").is_err()
             && std::env::var("OS_PASSWORD").is_err()
         {
             fs::write(tmp.join(".local-password"), "local-secret\n").unwrap();
             assert_eq!(root_password(&tmp).unwrap(), "local-secret");
             fs::write(tmp.join(".dev.vars"), "OTHER=1\nADMIN_PASSWORD=dev-secret\n").unwrap();
-            assert_eq!(root_password(&tmp).unwrap(), "dev-secret");
+            assert_eq!(bootstrap_secret(&tmp).unwrap(), "dev-secret");
+            // Distinct .local-password is preserved as root_password.
+            assert_eq!(root_password(&tmp).unwrap(), "local-secret");
+            assert_ne!(root_password(&tmp).unwrap(), bootstrap_secret(&tmp).unwrap());
+            // When .local-password mistakenly equals ADMIN_PASSWORD, root_password derives a distinct secret.
+            fs::write(tmp.join(".local-password"), "dev-secret\n").unwrap();
+            let derived = root_password(&tmp).unwrap();
+            assert_ne!(derived, "dev-secret");
+            assert!(derived.starts_with("pqc-root-"));
         }
         let _ = fs::remove_dir_all(&tmp);
     }

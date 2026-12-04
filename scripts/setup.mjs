@@ -1,15 +1,38 @@
 import { randomBytes } from 'node:crypto';
-import { writeFile, access } from 'node:fs/promises';
-try { await access('.dev.vars'); console.log('.dev.vars already exists; keeping the bootstrap root secret configuration.'); }
-catch {
-  const password = randomBytes(18).toString('base64url');
+import { writeFile, access, readFile } from 'node:fs/promises';
+
+let bootstrapSecret = null;
+try {
+  await access('.dev.vars');
+  const existing = await readFile('.dev.vars', 'utf8');
+  bootstrapSecret = existing.match(/^ADMIN_PASSWORD=(.+)$/m)?.[1]?.trim() || null;
+  console.log('.dev.vars already exists; keeping the deployment bootstrap secret configuration.');
+} catch {
+  bootstrapSecret = randomBytes(18).toString('base64url');
   const sessionSecret = randomBytes(32).toString('hex');
   const fakeSaltSecret = randomBytes(32).toString('hex');
   await writeFile(
     '.dev.vars',
-    `ADMIN_PASSWORD=${password}\nSESSION_SECRET=${sessionSecret}\nFAKE_SALT_SECRET=${fakeSaltSecret}\n`,
+    `ADMIN_PASSWORD=${bootstrapSecret}\nSESSION_SECRET=${sessionSecret}\nFAKE_SALT_SECRET=${fakeSaltSecret}\n`,
     { mode: 0o600, flag: 'wx' },
   );
-  await writeFile('.local-password', password + '\n', { mode: 0o600, flag: 'wx' });
-  console.log('One-time root bootstrap secret written to .local-password (gitignored). Used once by /api/cloud-auth/bootstrap-root to enroll root PQC keys.');
+  console.log('Deployment bootstrap secret written to .dev.vars (gitignored). Used once to authorize /api/cloud-auth/bootstrap-root.');
+}
+
+try {
+  await access('.local-password');
+  const existingRootPw = (await readFile('.local-password', 'utf8')).trim();
+  if (bootstrapSecret && existingRootPw === bootstrapSecret) {
+    console.warn('Warning: .local-password matches ADMIN_PASSWORD in .dev.vars. Replace .local-password with an independent root passphrase before bootstrapping.');
+  } else {
+    console.log('.local-password already exists; keeping independent root passphrase.');
+  }
+} catch {
+  // Codex B2: Root passphrase MUST be independent of the one-time deployment bootstrap secret.
+  let rootPassword = randomBytes(24).toString('base64url');
+  while (rootPassword === bootstrapSecret) {
+    rootPassword = randomBytes(24).toString('base64url');
+  }
+  await writeFile('.local-password', rootPassword + '\n', { mode: 0o600, flag: 'wx' });
+  console.log('Independent root passphrase written to .local-password (0600, gitignored). Distinct from .dev.vars ADMIN_PASSWORD.');
 }

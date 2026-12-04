@@ -15,7 +15,7 @@
 //!   invariants.
 
 use super::common::{
-    ExecOpts, POLL, READY, SignedReleaseV2, SuiteContext, api_login, api_login_root,
+    ExecOpts, POLL, READY, SignedReleaseV2, SuiteContext, api_login,
     api_register_user, browser_cloud_login, build_signed_release_v2_with_options,
     build_valid_wasi_exit1_wasm, cloud_sign_in, exec_cmd, exec_cmd_ok, files_frame, no_exceptions,
     page_call, page_put, settings_frame, terminal_frame, unique_suffix, wait_for_desktop_ready,
@@ -3104,9 +3104,9 @@ fn file_url(path: &str) -> String {
     format!("/api/file?path={}", url_encode_path(path))
 }
 
-fn http_root_client(ctx: &SuiteContext<'_>, password: &str) -> Result<HttpClient> {
+fn http_root_client(ctx: &SuiteContext<'_>, _password: &str) -> Result<HttpClient> {
     let mut client = ctx.http_client()?;
-    let login = api_login_root(&mut client, password)?;
+    let login = ctx.login_root(&mut client)?;
     check(
         login.status == 200,
         format!("root login failed ({}): {}", login.status, login.text()),

@@ -2795,6 +2795,19 @@ fn validate_portal_request(request: &PortalRequest) -> Result<()> {
                 }
                 Ok(())
             }
+            AccountPortalAction::FinalizeSaKey {
+                key_request_id,
+                kid,
+                error,
+                ..
+            } => {
+                validate_portal_str(key_request_id, 128, false)?;
+                validate_portal_str(kid, 128, false)?;
+                if let Some(err) = error {
+                    validate_portal_str(err, 512, true)?;
+                }
+                Ok(())
+            }
             AccountPortalAction::VaultAction {
                 op,
                 password,
@@ -2882,6 +2895,18 @@ fn validate_portal_response(response: &PortalResponse) -> Result<()> {
                 if let Some(n) = notice.as_deref() {
                     validate_portal_str(n, 512, true)?;
                 }
+                Ok(())
+            }
+            AccountPortalOutcome::SaKeyGenerated {
+                key_request_id,
+                kid,
+                public_jwk_json,
+                kem_public_key_b64,
+            } => {
+                validate_portal_str(key_request_id, 128, false)?;
+                validate_portal_str(kid, 128, false)?;
+                validate_portal_str(public_jwk_json, 8192, false)?;
+                validate_portal_str(kem_public_key_b64, 4096, false)?;
                 Ok(())
             }
             AccountPortalOutcome::Canceled { .. } => Ok(()),

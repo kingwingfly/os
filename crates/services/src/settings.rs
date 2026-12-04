@@ -516,6 +516,10 @@ impl SettingsCore {
                     self.notice = notice;
                 }
             }
+            AccountPortalOutcome::SaKeyGenerated { .. } => {
+                // Handled directly in `bin/settings.rs` via scoped `/dev/cloud-ctl` + `FinalizeSaKey`.
+                self.busy = true;
+            }
             AccountPortalOutcome::Canceled { .. } => {
                 self.error = None;
                 self.notice = Some("Cancelled.".into());

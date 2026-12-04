@@ -10,7 +10,7 @@
 //!   `tests/exec.spec.js`, `tests/fork.spec.js`
 
 use super::common::{
-    self, ExecOpts, POLL, READY, SuiteContext, api_login, api_login_root, api_register_user,
+    self, ExecOpts, POLL, READY, SuiteContext, api_login, api_register_user,
     browser_cloud_login, cloud_sign_in, cloud_sign_out, exec_cmd, exec_cmd_ok, exec_sh,
     no_exceptions, page_call, page_put, page_rmrf, page_sys, run_terminal, terminal_frame,
     unique_suffix, wait_for_desktop_ready,
@@ -2119,7 +2119,7 @@ fn svc_kubelet_overlay(ctx: &SuiteContext<'_>) -> Result<()> {
     {
         let mut admin = ctx.http_client()?;
         let origin = admin.origin();
-        let login = api_login_root(&mut admin, &password)?;
+        let login = ctx.login_root(&mut admin)?;
         ensure(
             login.ok(),
             format!("KB-08 admin login failed HTTP {}: {}", login.status(), login.text()),
@@ -2507,6 +2507,7 @@ fn svc_kubelet_overlay(ctx: &SuiteContext<'_>) -> Result<()> {
             "Boolean(window.os?.cloudSignIn && window.os?.overlayDebugState && window.os?.exec)",
         )?;
 
+        ctx.ensure_root_bootstrapped()?;
         let sign_in = cloud_sign_in(&ov_page, "root", &password, Some(overlay_scope()))?;
         ensure(
             sign_in["signed_in"] == true,
@@ -2877,6 +2878,7 @@ fn svc_lifecycle_policies(ctx: &SuiteContext<'_>) -> Result<()> {
 
     // 2. Orphaned setsid + reexec descendant live /api/fs credential revocation (live Wrangler).
     if ctx.is_wrangler {
+        ctx.ensure_root_bootstrapped()?;
         let password = admin_password(ctx)?;
         let orphan_ctx = ctx.browser.new_context()?;
         let opage = orphan_ctx.new_page()?;
@@ -2979,6 +2981,7 @@ fn svc_lifecycle_policies(ctx: &SuiteContext<'_>) -> Result<()> {
     // 3. `/login` root-only `Restart Machine` control (non-root & Cloud-root-only hidden;
     //    local root exposes `Restart Machine` and performs real Machine boot rollover).
     if ctx.is_wrangler {
+        ctx.ensure_root_bootstrapped()?;
         let password = admin_password(ctx)?;
         let login_ctx = ctx.browser.new_context()?;
         let lpage = login_ctx.new_page()?;
@@ -3297,8 +3300,7 @@ fn svc_lifecycle_policies(ctx: &SuiteContext<'_>) -> Result<()> {
                 unauth_zero.status()
             ),
         )?;
-        let password = admin_password(ctx)?;
-        let login = api_login_root(&mut client, &password)?;
+        let login = ctx.login_root(&mut client)?;
         ensure(
             login.ok(),
             format!("byte-device root login failed HTTP {}: {}", login.status(), login.text()),
@@ -3480,7 +3482,7 @@ fn svc_archive_sound(ctx: &SuiteContext<'_>) -> Result<()> {
     // (skipping container-execution steps cleanly when Wrangler ran with `--enable-containers=false`).
     {
         let mut root = ctx.http_client()?;
-        let login = api_login_root(&mut root, &password)?;
+        let login = ctx.login_root(&mut root)?;
         ensure(
             login.ok(),
             format!("archive root login failed HTTP {}: {}", login.status(), login.text()),
@@ -3935,7 +3937,7 @@ fn svc_archive_sound(ctx: &SuiteContext<'_>) -> Result<()> {
     // mid-stream read + `Ctrl+C` finalize!
     {
         let mut root = ctx.http_client()?;
-        let login = api_login_root(&mut root, &password)?;
+        let login = ctx.login_root(&mut root)?;
         ensure(
             login.ok(),
             format!("sound root login failed HTTP {}: {}", login.status(), login.text()),
@@ -4437,9 +4439,10 @@ fn svc_wasi_runtime(ctx: &SuiteContext<'_>) -> Result<()> {
 
     // 3. Cross-Worker `SCM_RIGHTS` attenuated CloudFs fd + sender `SIGKILL` revocation (U-10).
     if ctx.is_wrangler {
+        ctx.ensure_root_bootstrapped()?;
         let password = admin_password(ctx)?;
         let mut root = ctx.http_client()?;
-        let login = api_login_root(&mut root, &password)?;
+        let login = ctx.login_root(&mut root)?;
         ensure(
             login.ok(),
             format!("U-10 root login failed HTTP {}: {}", login.status(), login.text()),

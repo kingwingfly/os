@@ -10,7 +10,7 @@
 
 use super::common::{
     EDITOR_IFRAME, ExecOpts, FILES_IFRAME, POLL, PRESENT_IFRAME, PREVIEW_IFRAME, READY,
-    SuiteContext, TERMINAL_IDLE, api_login_root, api_register_user, cloud_sign_in, cloud_sign_out,
+    SuiteContext, TERMINAL_IDLE, api_register_user, cloud_sign_in, cloud_sign_out,
     editor_frame, exec_cmd_ok, exec_sh, files_frame, mounts_frame, no_exceptions,
     open_app, page_call, page_errno, page_get_text, page_put, page_rmrf, page_sys, present_frame,
     preview_frame, settings_frame, terminal_frame, unique_suffix,
@@ -1814,7 +1814,7 @@ fn gui_files_editor(ctx: &SuiteContext<'_>) -> Result<()> {
         if ctx.is_wrangler {
             let pw = ctx.root_password()?;
             let mut api = ctx.http_client()?;
-            let login = api_login_root(&mut api, &pw)?;
+            let login = ctx.login_root(&mut api)?;
             ensure(login.ok(), format!("root login failed: {}", login.status))?;
             let cloud_dir = format!("/cache-e2e-{suffix}");
             let mnt_dir = format!("/mnt/cloud{cloud_dir}");
@@ -2000,9 +2000,8 @@ fn gui_previews_security(ctx: &SuiteContext<'_>) -> Result<()> {
 
         // Check server-side /api/file SVG sandbox headers when running against Wrangler.
         if ctx.is_wrangler {
-            let pw = ctx.root_password()?;
             let mut api = ctx.http_client()?;
-            ensure(api_login_root(&mut api, &pw)?.ok(), "root login for SVG check failed")?;
+            ensure(ctx.login_root(&mut api)?.ok(), "root login for SVG check failed")?;
             http_mkdirp(&mut api, &server_svg_dir)?;
             server_svg_created = true;
             let put_svg = http_put_file(&mut api, &format!("{server_svg_dir}/logo.svg"), svg_source.as_bytes())?;
@@ -2710,9 +2709,8 @@ fn gui_previews_security(ctx: &SuiteContext<'_>) -> Result<()> {
     let _ = page.set_viewport(1440, 1000, false, 1.0);
     let _ = page_rmrf(page, &base, true);
     if server_svg_created
-        && let Ok(pw) = ctx.root_password()
         && let Ok(mut api) = ctx.http_client()
-        && api_login_root(&mut api, &pw).is_ok()
+        && ctx.login_root(&mut api).is_ok()
     {
         let _ = http_rmrf(&mut api, &server_svg_dir);
     }
@@ -3018,6 +3016,7 @@ fn gui_settings_targets(ctx: &SuiteContext<'_>) -> Result<()> {
 
     // Wrangler Cloud sign-in failure + custom Requested Scopes activating cloud.mount & devattach@archive while keeping devattach@snd inactive!
     if ctx.is_wrangler {
+        ctx.ensure_root_bootstrapped()?;
         let pw = ctx.root_password()?;
         login_page.navigate(&format!("{url}/login.html"))?;
         wait_visible(&login_page, "#login-user")?;
@@ -4092,7 +4091,6 @@ fn gui_mobile_ux_seat(ctx: &SuiteContext<'_>) -> Result<()> {
 
     // 5. Live Wrangler multi-context `/api/ws/channels` + Preview -> Present handoff + staged PDF `/mnt/public` EROFS.
     if ctx.is_wrangler {
-        let root_pw = ctx.root_password()?;
         let live_user = format!("live{suffix}");
         let live_pw = format!("live-pass-{suffix}");
         let live_dir = format!("/live-{suffix}");
@@ -4104,7 +4102,7 @@ fn gui_mobile_ux_seat(ctx: &SuiteContext<'_>) -> Result<()> {
         ensure(reg.ok(), format!("register {live_user} failed: {} {}", reg.status, reg.text()))?;
 
         let mut root_api = ctx.http_client()?;
-        ensure(api_login_root(&mut root_api, &root_pw)?.ok(), "root login for live failed")?;
+        ensure(ctx.login_root(&mut root_api)?.ok(), "root login for live failed")?;
         http_mkdirp(&mut root_api, &live_dir)?;
         http_chown(&mut root_api, &live_user, &live_dir)?;
         let put_deck = http_put_file(

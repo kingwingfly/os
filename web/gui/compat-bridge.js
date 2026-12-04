@@ -56,6 +56,7 @@ export function installDesktopCompatBridge({
   onCloudSignIn,
   onCloudSignOut,
   onCreateSaKey,
+  onFinalizeSaKey,
   onVaultAction,
 } = {}) {
   let callbacks = {};
@@ -911,15 +912,43 @@ export function installDesktopCompatBridge({
           return;
         }
         try {
-          const result = await onCreateSaKey(action);
+          // Codex H1: Generate keypair purely locally and return ONLY public material so
+          // `/usr/bin/settings` registers via its scoped `/dev/cloud-ctl` handle.
+          const result = await onCreateSaKey(action, { loginEpoch: beforeEpoch, sessionStale });
           if (sessionStale()) {
+            if (result?.key_request_id && typeof onFinalizeSaKey === 'function') {
+              await onFinalizeSaKey(
+                { key_request_id: result.key_request_id, committed: false, kid: String(result?.kid || '') },
+                { loginEpoch: beforeEpoch, sessionStale },
+              ).catch(() => {});
+            }
             await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
             return;
           }
           await sendOutcome({
-            status: 'action_done',
-            notice: result?.notice ?? 'Generated ML-DSA-87 + ML-KEM-1024 Service Account key.',
+            status: 'sa_key_generated',
+            key_request_id: String(result?.key_request_id || ''),
+            kid: String(result?.kid || ''),
+            public_jwk_json: String(result?.public_jwk_json || ''),
+            kem_public_key_b64: String(result?.kem_public_key_b64 || ''),
           });
+        } catch (err) {
+          await sendOutcome({
+            status: 'error',
+            errno: normalizeErrno(err?.errno),
+            detail: String(err?.message ?? err?.detail ?? err),
+          });
+        }
+        return;
+      }
+      if (action.action === 'finalize_sa_key') {
+        if (typeof onFinalizeSaKey !== 'function') {
+          await sendOutcome({ status: 'error', errno: 'ENOSYS', detail: 'PQC Service Account key finalization is unavailable.' });
+          return;
+        }
+        try {
+          const outcome = await onFinalizeSaKey(action, { loginEpoch: beforeEpoch, sessionStale });
+          await sendOutcome(outcome ?? { status: 'action_done', notice: null });
         } catch (err) {
           await sendOutcome({
             status: 'error',

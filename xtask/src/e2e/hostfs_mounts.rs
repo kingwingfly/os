@@ -13,7 +13,7 @@
 
 use super::SuiteContext;
 use super::common::{
-    ExecOpts, POLL, READY, api_login_root, api_register_user, cloud_sign_in, exec_cmd, exec_cmd_ok,
+    ExecOpts, POLL, READY, api_register_user, cloud_sign_in, exec_cmd, exec_cmd_ok,
     exec_sh, files_frame, mounts_frame, no_exceptions, page_call, page_errno, page_get_text,
     page_sys, run_terminal, terminal_frame, unique_suffix, wait_for_desktop_ready, wait_visible,
 };
@@ -3204,7 +3204,7 @@ fn local_exec_sync(ctx: &SuiteContext<'_>) -> Result<()> {
 
     let password = ctx.root_password()?;
     let mut other = ctx.http_client()?;
-    let login = api_login_root(&mut other, &password)?;
+    let login = ctx.login_root(&mut other)?;
     assert_true(login.ok(), format!("root API login failed ({}): {}", login.status(), login.text()))?;
 
     let suffix = unique_suffix();
