@@ -32,7 +32,7 @@ pub const BOOTSTRAP_NS: &str = "bootstrap";
 /// A remote service credential (or remote container job credential).
 #[derive(Clone, Debug, serde::Serialize, Deserialize)]
 pub struct Credential {
-    /// The SHA-256 hash of the token carried in requests.
+    /// The SHA-384 hash (64-char base64url) of the token carried in requests.
     pub token: String,
     pub ns: String,
     /// Legacy/job numeric pid field (0 for ServiceAuth v2 instance-scoped credentials).

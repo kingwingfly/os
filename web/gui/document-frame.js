@@ -157,17 +157,17 @@ function bootstrap(nonce, shortcut) {
 }
 const utf8 = new TextEncoder();
 async function hash(source) {
-  return new Uint8Array(await crypto.subtle.digest('SHA-256', utf8.encode(source)));
+  return new Uint8Array(await crypto.subtle.digest('SHA-384', utf8.encode(source)));
 }
 const hex = bytes => Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
 const base64 = bytes => btoa(String.fromCharCode(...bytes));
 export async function documentSource(verified, nonce, theme) {
-  const { bundle, script_sha256, style_sha256 } = verified;
+  const { bundle, script_sha384, style_sha384 } = verified;
   const resolvedTheme = theme === 'dark' ? 'dark' : 'light';
   const boot = '(' + bootstrap.toString() + ')(' + JSON.stringify(nonce) + ',' + reservedShortcut.toString() + ');';
   const [script, style, bootHash] = await Promise.all([hash(bundle.js), hash(bundle.css), hash(boot)]);
-  if (hex(script) !== script_sha256 || hex(style) !== style_sha256) throw new Error('Invalid GUI document digest');
-  const csp = "default-src 'none'; script-src 'sha256-" + base64(bootHash) + "' 'sha256-" + base64(script) +
+  if (hex(script) !== script_sha384 || hex(style) !== style_sha384) throw new Error('Invalid GUI document digest');
+  const csp = "default-src 'none'; script-src 'sha384-" + base64(bootHash) + "' 'sha384-" + base64(script) +
     "'; style-src 'unsafe-inline'; img-src data: blob:; media-src blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; frame-src 'none'";
   return '<!doctype html><html data-theme="' + resolvedTheme + '"><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="' + csp +
     '"><script>' + boot + '</script><body><script type="application/json" id="gui-application">' + JSON.stringify(bundle).replaceAll('<', '\\u003c') + '</script></body></html>';

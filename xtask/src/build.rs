@@ -1,12 +1,17 @@
 use crate::{Result, package};
 use os_image::digest;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha384};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
     path::Path,
     process::Command,
 };
+
+fn sha384_hex(bytes: &[u8]) -> String {
+    os_image::hex(&Sha384::digest(bytes))
+}
 
 const RECORD: &str = "build-provenance.json";
 
@@ -58,8 +63,8 @@ const COMPILER_ENV_KEYS: &[&str] = &["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CC
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TransformedPair {
-    pub raw_sha256: String,
-    pub rv1_sha256: String,
+    pub raw_sha384: String,
+    pub rv1_sha384: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +82,8 @@ struct Record {
     version: u32,
     inputs: BTreeMap<String, String>,
     files: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    files_sha384: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     native: Option<NativeInventory>,
 }
@@ -105,11 +112,16 @@ fn required_native_artifact_paths() -> Vec<String> {
 
 // Hash exact output bytes. Retained releases are separate build products; the record
 // itself cannot hash itself. Symlinks/special files are never accepted as build output.
-fn files(root: &Path, output: bool) -> Result<BTreeMap<String, String>> {
+fn files_with(
+    root: &Path,
+    output: bool,
+    hasher: fn(&[u8]) -> String,
+) -> Result<BTreeMap<String, String>> {
     fn walk(
         root: &Path,
         path: &Path,
         output: bool,
+        hasher: fn(&[u8]) -> String,
         result: &mut BTreeMap<String, String>,
     ) -> Result<()> {
         for entry in fs::read_dir(path)? {
@@ -120,9 +132,9 @@ fn files(root: &Path, output: bool) -> Result<BTreeMap<String, String>> {
             }
             let kind = fs::symlink_metadata(&path)?.file_type();
             if kind.is_dir() {
-                walk(root, &path, output, result)?;
+                walk(root, &path, output, hasher, result)?;
             } else if kind.is_file() {
-                result.insert(name.into(), digest(&fs::read(path)?));
+                result.insert(name.into(), hasher(&fs::read(path)?));
             } else {
                 return Err("build output must contain regular files/directories".into());
             }
@@ -130,8 +142,16 @@ fn files(root: &Path, output: bool) -> Result<BTreeMap<String, String>> {
         Ok(())
     }
     let mut result = BTreeMap::new();
-    walk(root, root, output, &mut result)?;
+    walk(root, root, output, hasher, &mut result)?;
     Ok(result)
+}
+
+fn files(root: &Path, output: bool) -> Result<BTreeMap<String, String>> {
+    files_with(root, output, digest)
+}
+
+fn files_sha384(root: &Path, output: bool) -> Result<BTreeMap<String, String>> {
+    files_with(root, output, sha384_hex)
 }
 
 fn parse_record(path: &Path) -> Result<(Vec<u8>, Record)> {
@@ -142,7 +162,10 @@ fn parse_record(path: &Path) -> Result<(Vec<u8>, Record)> {
     }
     let bytes = fs::read(path)?;
     let record: Record = serde_json::from_slice(&bytes)?;
-    if record.format != "os.build" || record.version != 1 || record.inputs.is_empty() {
+    if record.format != "os.build"
+        || !matches!(record.version, 1 | 2)
+        || record.inputs.is_empty()
+    {
         return Err("invalid build provenance".into());
     }
     Ok((bytes, record))
@@ -241,6 +264,7 @@ fn rust_producer_inputs(all_inputs: &BTreeMap<String, String>) -> Result<BTreeMa
         "rustc",
         "node",
         "wasm-bindgen",
+        "rust.source.sha384",
         "rust.source.sha256",
     ] {
         if let Some(val) = all_inputs.get(key) {
@@ -253,7 +277,7 @@ fn rust_producer_inputs(all_inputs: &BTreeMap<String, String>) -> Result<BTreeMa
             rust.insert(key, val.clone());
         }
     }
-    if !rust.contains_key("rust.source.sha256") {
+    if !rust.contains_key("rust.source.sha384") && !rust.contains_key("rust.source.sha256") {
         rust.insert("rust.source.sha256".into(), package::rust_source_digest()?);
     }
     Ok(rust)
@@ -283,10 +307,10 @@ fn verify_usr_manifest_transformed(
             .get(&key)
             .and_then(|v| v.as_str())
             .ok_or_else(|| format!("usr/manifest.json missing transformed digest for {key}"))?;
-        if recorded != pair.rv1_sha256 {
+        if recorded != pair.rv1_sha384 {
             return Err(format!(
                 "usr/manifest.json transformed digest mismatch for {key}: manifest={recorded} inventory={}",
-                pair.rv1_sha256
+                pair.rv1_sha384
             )
             .into());
         }
@@ -298,7 +322,7 @@ fn verify_native_inventory(
     out: &Path,
     native: &NativeInventory,
     expected_producer: Option<&BTreeMap<String, String>>,
-    disk_files: &BTreeMap<String, String>,
+    disk_files_sha384: &BTreeMap<String, String>,
 ) -> Result<()> {
     if let Some(expected) = expected_producer
         && native.producer_inputs != *expected
@@ -317,7 +341,7 @@ fn verify_native_inventory(
             .artifacts
             .get(rel)
             .ok_or_else(|| format!("native inventory missing required artifact: {rel}"))?;
-        let actual_sha = disk_files
+        let actual_sha = disk_files_sha384
             .get(rel)
             .ok_or_else(|| format!("missing prebuilt native artifact on disk: {rel}"))?;
         if actual_sha != expected_sha {
@@ -337,16 +361,16 @@ fn verify_native_inventory(
             .transformed_pairs
             .get(&raw_rel)
             .ok_or_else(|| format!("native inventory missing transformed pair for {raw_rel}"))?;
-        if native.artifacts.get(&raw_rel) != Some(&pair.raw_sha256)
-            || disk_files.get(&raw_rel) != Some(&pair.raw_sha256)
+        if native.artifacts.get(&raw_rel) != Some(&pair.raw_sha384)
+            || disk_files_sha384.get(&raw_rel) != Some(&pair.raw_sha384)
         {
             return Err(format!(
                 "raw binary digest mismatch against transformed pair for {raw_rel}"
             )
             .into());
         }
-        if native.artifacts.get(&rv1_rel) != Some(&pair.rv1_sha256)
-            || disk_files.get(&rv1_rel) != Some(&pair.rv1_sha256)
+        if native.artifacts.get(&rv1_rel) != Some(&pair.rv1_sha384)
+            || disk_files_sha384.get(&rv1_rel) != Some(&pair.rv1_sha384)
         {
             return Err(format!(
                 "transformed .rv1 sidecar digest mismatch for {rv1_rel}"
@@ -361,11 +385,11 @@ fn verify_native_inventory(
 fn build_native_inventory(
     out: &Path,
     producer_inputs: BTreeMap<String, String>,
-    disk_files: &BTreeMap<String, String>,
+    disk_files_sha384: &BTreeMap<String, String>,
 ) -> Result<NativeInventory> {
     let mut artifacts = BTreeMap::new();
     for rel in required_native_artifact_paths() {
-        let sha = disk_files
+        let sha = disk_files_sha384
             .get(&rel)
             .ok_or_else(|| format!("full build missing required native artifact: {rel}"))?;
         artifacts.insert(rel, sha.clone());
@@ -374,19 +398,19 @@ fn build_native_inventory(
     for bin in SYSTEM_BINS {
         let raw_rel = format!("usr/bin/{bin}.wasm");
         let rv1_rel = format!("usr/bin/{bin}.wasm.rv1");
-        let raw_sha256 = artifacts
+        let raw_sha384 = artifacts
             .get(&raw_rel)
             .ok_or_else(|| format!("missing raw artifact {raw_rel}"))?
             .clone();
-        let rv1_sha256 = artifacts
+        let rv1_sha384 = artifacts
             .get(&rv1_rel)
             .ok_or_else(|| format!("missing transformed artifact {rv1_rel}"))?
             .clone();
         transformed_pairs.insert(
             raw_rel,
             TransformedPair {
-                raw_sha256,
-                rv1_sha256,
+                raw_sha384,
+                rv1_sha384,
             },
         );
     }
@@ -395,7 +419,7 @@ fn build_native_inventory(
         artifacts,
         transformed_pairs,
     };
-    verify_native_inventory(out, &inv, None, disk_files)?;
+    verify_native_inventory(out, &inv, None, disk_files_sha384)?;
     Ok(inv)
 }
 
@@ -433,12 +457,12 @@ pub fn run(args: Vec<String>) -> Result<()> {
         if let Some(path) = &content {
             let bytes = fs::read(path)?;
             let config: serde_json::Value = serde_json::from_slice(&bytes)?;
-            inputs.insert("content.config.sha256".into(), digest(&bytes));
+            inputs.insert("content.config.sha384".into(), sha384_hex(&bytes));
             if let Some(assets) = config["assets"].as_str() {
                 let tree = path.parent().ok_or("missing content parent")?.join(assets);
                 inputs.insert(
-                    "content.assets.sha256".into(),
-                    digest(&serde_json::to_vec(&files(&tree, false)?)?),
+                    "content.assets.sha384".into(),
+                    sha384_hex(&serde_json::to_vec(&files_sha384(&tree, false)?)?),
                 );
             }
         }
@@ -454,8 +478,8 @@ pub fn run(args: Vec<String>) -> Result<()> {
         let native_inv = prior_record.native.clone().ok_or(
             "--web-only requires a prior full build native artifact inventory; run a full `cargo xtask build`",
         )?;
-        let current_disk = files(&out, true)?;
-        verify_native_inventory(&out, &native_inv, Some(&rust_inputs), &current_disk)?;
+        let current_disk_sha384 = files_sha384(&out, true)?;
+        verify_native_inventory(&out, &native_inv, Some(&rust_inputs), &current_disk_sha384)?;
         // Remove all stale owned web/chunk/content files while preserving verified native artifacts.
         let keep: BTreeSet<String> = native_inv.artifacts.keys().cloned().collect();
         clean_owned_files(&out, &prior_record.files, &keep)?;
@@ -478,17 +502,19 @@ pub fn run(args: Vec<String>) -> Result<()> {
         return Err("build inputs changed during assembly; rebuild before packaging".into());
     }
     let built_files = files(&out, true)?;
+    let built_files_sha384 = files_sha384(&out, true)?;
     let native = if let Some(native_inv) = preserved_native {
-        verify_native_inventory(&out, &native_inv, Some(&rust_inputs), &built_files)?;
+        verify_native_inventory(&out, &native_inv, Some(&rust_inputs), &built_files_sha384)?;
         native_inv
     } else {
-        build_native_inventory(&out, rust_inputs, &built_files)?
+        build_native_inventory(&out, rust_inputs, &built_files_sha384)?
     };
     let record = Record {
         format: "os.build".into(),
-        version: 1,
+        version: 2,
         inputs: before,
         files: built_files,
+        files_sha384: Some(built_files_sha384),
         native: Some(native),
     };
     package::replace(&out.join(RECORD), &serde_json::to_vec(&record)?)
@@ -500,11 +526,24 @@ pub fn verify_build(assets: &Path) -> Result<VerifiedBuild> {
     if disk != record.files {
         return Err("assets differ from the recorded build; rebuild before packaging".into());
     }
+    let disk_sha384 = if record.files_sha384.is_some() || record.native.is_some() {
+        Some(files_sha384(assets, true)?)
+    } else {
+        None
+    };
+    if let Some(expected_sha384) = &record.files_sha384
+        && disk_sha384.as_ref() != Some(expected_sha384)
+    {
+        return Err(
+            "assets differ from the recorded SHA-384 build provenance; rebuild before packaging"
+                .into(),
+        );
+    }
     if let Some(native) = &record.native {
-        verify_native_inventory(assets, native, None, &disk)?;
+        verify_native_inventory(assets, native, None, disk_sha384.as_ref().unwrap())?;
     }
     let mut inputs = record.inputs;
-    inputs.insert("build.record.sha256".into(), digest(&bytes));
+    inputs.insert("build.record.sha384".into(), sha384_hex(&bytes));
     Ok(VerifiedBuild {
         inputs,
         files: record.files,
@@ -531,17 +570,19 @@ mod tests {
 
     fn seed_synthetic_full_build(dir: &Path) -> Record {
         let mut disk_files = BTreeMap::new();
+        let mut disk_files_sha384 = BTreeMap::new();
         for rel in required_native_artifact_paths() {
             let full = dir.join(&rel);
             fs::create_dir_all(full.parent().unwrap()).unwrap();
             let bytes = format!("native-bytes:{rel}").into_bytes();
             fs::write(&full, &bytes).unwrap();
-            disk_files.insert(rel, digest(&bytes));
+            disk_files.insert(rel.clone(), digest(&bytes));
+            disk_files_sha384.insert(rel, sha384_hex(&bytes));
         }
         let mut transformed_digests = serde_json::Map::new();
         for bin in SYSTEM_BINS {
             let raw = format!("/usr/bin/{bin}.wasm");
-            let rv1_sha = disk_files[&format!("usr/bin/{bin}.wasm.rv1")].clone();
+            let rv1_sha = disk_files_sha384[&format!("usr/bin/{bin}.wasm.rv1")].clone();
             transformed_digests.insert(raw, serde_json::Value::String(rv1_sha));
         }
         let manifest_bytes = serde_json::to_vec(&serde_json::json!({
@@ -553,21 +594,24 @@ mod tests {
         .unwrap();
         fs::write(dir.join("usr/manifest.json"), &manifest_bytes).unwrap();
         disk_files.insert("usr/manifest.json".into(), digest(&manifest_bytes));
+        disk_files_sha384.insert("usr/manifest.json".into(), sha384_hex(&manifest_bytes));
 
         let index_bytes = b"<html>ok</html>";
         fs::write(dir.join("index.html"), index_bytes).unwrap();
         disk_files.insert("index.html".into(), digest(index_bytes));
+        disk_files_sha384.insert("index.html".into(), sha384_hex(index_bytes));
 
         let mut producer = BTreeMap::new();
-        producer.insert("rust.source.sha256".into(), "a".repeat(64));
+        producer.insert("rust.source.sha384".into(), "a".repeat(96));
         producer.insert("rustc".into(), "rustc 1.85.0".into());
 
-        let native = build_native_inventory(dir, producer.clone(), &disk_files).unwrap();
+        let native = build_native_inventory(dir, producer.clone(), &disk_files_sha384).unwrap();
         let record = Record {
             format: "os.build".into(),
-            version: 1,
+            version: 2,
             inputs: producer,
             files: disk_files,
+            files_sha384: Some(disk_files_sha384),
             native: Some(native),
         };
         fs::write(dir.join(RECORD), serde_json::to_vec(&record).unwrap()).unwrap();
@@ -615,20 +659,22 @@ mod tests {
         let dir = temp_dir("p1-12-native");
         let record = seed_synthetic_full_build(&dir);
         let native = record.native.as_ref().unwrap();
-        let disk = files(&dir, true).unwrap();
+        let disk = files_sha384(&dir, true).unwrap();
 
         // Matching producer inputs and intact artifacts succeed.
         verify_native_inventory(&dir, native, Some(&native.producer_inputs), &disk).unwrap();
+        let verified = verify_build(&dir).unwrap();
+        assert_eq!(verified.inputs["build.record.sha384"].len(), 96);
 
         // Changed Rust source input rejects `--web-only` reuse.
         let mut changed = native.producer_inputs.clone();
-        changed.insert("rust.source.sha256".into(), "b".repeat(64));
+        changed.insert("rust.source.sha384".into(), "b".repeat(96));
         let err = verify_native_inventory(&dir, native, Some(&changed), &disk).unwrap_err();
         assert!(err.to_string().contains("Rust/native build inputs changed"));
 
         // Tampered `.rv1` sidecar is rejected.
         fs::write(dir.join("usr/bin/init.wasm.rv1"), b"tampered-rv1").unwrap();
-        let tampered_disk = files(&dir, true).unwrap();
+        let tampered_disk = files_sha384(&dir, true).unwrap();
         let err =
             verify_native_inventory(&dir, native, Some(&native.producer_inputs), &tampered_disk)
                 .unwrap_err();

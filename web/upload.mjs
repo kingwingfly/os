@@ -1,9 +1,9 @@
 // Chunked, resumable uploads, through a file descriptor (system calls: open, pwrite, close). A
-// file is hashed first: its SHA-256 and size, opened at its destination, go on with the chunks
+// file is hashed first: its SHA-384 and size, opened at its destination, go on with the chunks
 // the kernel already has of it, so choosing the same file again, on this device or another
 // signed in to the same account, resumes it. One descriptor writes a file at a time: its page
 // keeps it (http.mjs hold), and no other session goes on with it until this one has not been
-// heard from for a while (fds::LEASE). Each chunk carries its own SHA-256, which R2 checks.
+// heard from for a while (fds::LEASE). Each chunk carries its own SHA-384, which R2 checks.
 // Others can read a file while it uploads.
 import { O_CREAT, O_WRONLY, call, closeOnLeaving, hold, sys } from './http.mjs';
 
@@ -21,31 +21,31 @@ export class Cancelled extends Error { constructor() { super('Upload cancelled')
 // As the file panel counts it (lib.rs upload_progress): whole percents of the bytes arrived.
 const percent = (done, total) => total ? Math.floor(done * 100 / total) + '%' : '100%';
 
-// The SHA-256 of `file`, and of each of its chunks.
+// The SHA-384 of `file`, and of each of its chunks.
 async function hash(file, size, progress, signal) {
   const rust = window.osUploads, whole = rust.hasher(), parts = [];
   const count = Math.ceil(file.size / size);
   for (let index = 0; index < count; index++) {
     if (signal.aborted) throw new Cancelled();
     const bytes = new Uint8Array(await file.slice(index * size, Math.min((index + 1) * size, file.size)).arrayBuffer());
-    whole.update(bytes); parts.push(rust.sha256(bytes));
+    whole.update(bytes); parts.push(rust.sha384(bytes));
     progress('hashing ' + percent(index + 1, count));
   }
-  return { sha256: whole.hex(), parts };
+  return { sha384: whole.hex(), parts };
 }
 
 const CLIENT_PAGE_FD_BASE = 0x40000000;
 
 // pwrite(2) of chunk `index`, as an XMLHttpRequest for remote authority uploads (which reports
 // progress and stops when asked) or intercepted `fetch` for client-mounted filesystems.
-function send({ fd, fd_epoch }, index, blob, sha256, requests) {
+function send({ fd, fd_epoch }, index, blob, sha384, requests) {
   if (fd >= CLIENT_PAGE_FD_BASE) {
     const controller = new AbortController();
     const handle = { abort: () => controller.abort() };
     requests.add(handle);
     return fetch(`/api/pwrite?fd=${fd}&index=${index}`, {
       method: 'PUT',
-      headers: { 'X-Chunk-SHA256': sha256 },
+      headers: { 'X-Chunk-SHA384': sha384 },
       body: blob,
       signal: controller.signal,
     }).then(async response => {
@@ -64,7 +64,7 @@ function send({ fd, fd_epoch }, index, blob, sha256, requests) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest(); requests.add(xhr);
     xhr.open('PUT', `/api/pwrite?fd=${fd}&index=${index}`);
-    xhr.setRequestHeader('X-Chunk-SHA256', sha256);
+    xhr.setRequestHeader('X-Chunk-SHA384', sha384);
     if (fd_epoch) xhr.setRequestHeader('X-Fd-Epoch', fd_epoch);
     const done = () => requests.delete(xhr);
     xhr.onload = () => {
@@ -80,9 +80,9 @@ function send({ fd, fd_epoch }, index, blob, sha256, requests) {
 }
 // Send a chunk, again after a moment if the network or the server failed; a refusal is final.
 // `halted` says whether the upload stopped meanwhile, as another chunk failed.
-async function sendWithRetries(opened, index, blob, sha256, requests, signal, halted) {
+async function sendWithRetries(opened, index, blob, sha384, requests, signal, halted) {
   for (let attempt = 0; ; attempt++) {
-    try { return await send(opened, index, blob, sha256, requests); }
+    try { return await send(opened, index, blob, sha384, requests); }
     catch (error) {
       if (signal.aborted || error instanceof Cancelled) throw new Cancelled();
       if (attempt + 1 >= RETRIES || (error.status >= 400 && error.status < 500 && error.status !== 400)) throw error;
@@ -103,11 +103,11 @@ function refused(error) {
 export async function uploadFile(file, destination, { progress = () => {}, signal = new AbortController().signal } = {}) {
   const size = window.osUploads.chunkSize;
   const count = Math.ceil(file.size / size);
-  const { sha256, parts } = await hash(file, size, progress, signal);
+  const { sha384, parts } = await hash(file, size, progress, signal);
   if (signal.aborted) throw new Cancelled();
   // A new file, or the same one, gone on with: refused while another page writes it.
   let opened;
-  try { opened = await call('open', { path: destination, flags: O_WRONLY | O_CREAT, mode: 0o666, size: file.size, sha256 }); }
+  try { opened = await call('open', { path: destination, flags: O_WRONLY | O_CREAT, mode: 0o666, size: file.size, sha256: sha384 }); }
   catch (error) { throw refused(error); }
   const fd = opened.fd;
   const committed = new Set(opened.committed || []);

@@ -35,7 +35,7 @@ for (const [entry, path] of Object.entries(config.games || {})) {
 }
 const run = (command, args) => execFileSync(command, args, { stdio: 'inherit' });
 const copy = async (from, to) => writeFile(to, await readFile(from));
-const fileVersion = async relPath => createHash('sha256').update(await readFile(join(out, relPath))).digest('hex').slice(0, 16);
+const fileVersion = async relPath => createHash('sha384').update(await readFile(join(out, relPath))).digest('hex').slice(0, 16);
 async function copyTree(from, to) {
   await mkdir(to, { recursive: true });
   for (const item of await readdir(from, { withFileTypes: true })) {
@@ -89,7 +89,7 @@ async function cleanOwnedOutput(dir, keepSet = new Set()) {
   } catch {
     throw new Error(`Refusing to overwrite non-empty output directory without valid build-provenance.json: ${dir}`);
   }
-  if (!record || record.format !== 'os.build' || record.version !== 1 || !record.files || typeof record.files !== 'object' || Array.isArray(record.files)) {
+  if (!record || record.format !== 'os.build' || (record.version !== 1 && record.version !== 2) || !record.files || typeof record.files !== 'object' || Array.isArray(record.files)) {
     throw new Error(`Refusing to overwrite non-empty output directory with invalid build-provenance.json: ${dir}`);
   }
   const existing = await collectRelFiles(dir);
@@ -220,7 +220,7 @@ await build({ absWorkingDir: root, entryPoints: { 'overlay-transport': 'web/kern
 // Digest the actual sidecars in both full and web-only builds.
 const transformedDigests = {};
 for (const asset of systemAssets) {
-  transformedDigests[asset] = createHash('sha256').update(await readFile(join(out, asset + '.rv1'))).digest('hex');
+  transformedDigests[asset] = createHash('sha384').update(await readFile(join(out, asset + '.rv1'))).digest('hex');
 }
 const docAsset = '/usr/share/gui/samples/doc-view.json';
 await mkdir(dirname(join(out, docAsset)), { recursive: true });

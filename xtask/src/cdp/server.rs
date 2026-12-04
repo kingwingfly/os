@@ -1,6 +1,6 @@
 //! Loopback HTTP fixtures with the isolation headers the browser OS requires.
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha384};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom, Write};
@@ -49,10 +49,19 @@ async function runStage1Check({ verifyAllBlobs = true, verifyCache = true } = {}
     throw new Error('Failed to load client kernel Wasm (HTTP ' + wasmRes.status + ')');
   }
   const wasmBytes = new Uint8Array(await wasmRes.arrayBuffer());
-  const actualWasmSha = hexOf(await crypto.subtle.digest('SHA-256', wasmBytes));
-  if (actualWasmSha !== boot.release.loader.client_kernel_sha256) {
-    await installer.abortOfflineBoot(boot.releaseId).catch(() => {});
-    throw new Error('Client kernel Wasm SHA-256 mismatch before instantiation.');
+  const expectedWasmSha384 = boot.release.loader.client_kernel_sha384;
+  if (typeof expectedWasmSha384 === 'string') {
+    const actualWasmSha = hexOf(await crypto.subtle.digest('SHA-384', wasmBytes));
+    if (actualWasmSha !== expectedWasmSha384) {
+      await installer.abortOfflineBoot(boot.releaseId).catch(() => {});
+      throw new Error('Client kernel Wasm SHA-384 mismatch before instantiation.');
+    }
+  } else {
+    const actualWasmSha = hexOf(await crypto.subtle.digest('SHA-256', wasmBytes));
+    if (actualWasmSha !== boot.release.loader.client_kernel_sha256) {
+      await installer.abortOfflineBoot(boot.releaseId).catch(() => {});
+      throw new Error('Client kernel Wasm SHA-256 mismatch before instantiation.');
+    }
   }
   await wasm_bindgen({ module_or_path: wasmBytes });
   const bundleSummary = wasm_bindgen.verify_release_v2_bundle(
@@ -407,7 +416,7 @@ fn file_etag(
     if let Some(tag) = cache.lock().unwrap().get(&key) {
         return Ok(tag.clone());
     }
-    let mut hash = Sha256::new();
+    let mut hash = Sha384::new();
     let mut buf = [0; 32 * 1024];
     loop {
         let len = file.read(&mut buf)?;
@@ -427,8 +436,9 @@ fn file_etag(
     Ok(etag)
 }
 
-fn is_sha256_hex(name: &str) -> bool {
-    name.len() == 64 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+fn is_content_digest_hex(name: &str) -> bool {
+    (name.len() == 96 || name.len() == 64)
+        && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 #[derive(Default)]
@@ -613,7 +623,7 @@ fn serve(
             let content_type = mime(&resolved);
             let etag = if let Ok(blob_rel) = rel_boot.strip_prefix("blobs")
                 && let Some(name) = blob_rel.to_str()
-                && is_sha256_hex(name)
+                && is_content_digest_hex(name)
             {
                 format!("\"{name}\"")
             } else {
@@ -626,7 +636,7 @@ fn serve(
     if path == Path::new("boot/entries")
         && let Some(entries) = boot_entries.as_deref()
     {
-        let etag = format!("\"{}\"", os_image::hex(&Sha256::digest(entries)));
+        let etag = format!("\"{}\"", os_image::hex(&Sha384::digest(entries)));
         return request.respond(
             writer,
             Cursor::new(entries),
@@ -686,7 +696,7 @@ mod tests {
     }
 
     #[test]
-    fn static_mime_sha256_etag_conditional_get_and_ranges() {
+    fn static_mime_sha384_etag_conditional_get_and_ranges() {
         let tmp = TempDir::new("os-static").unwrap();
         let root = tmp.path();
         fs::write(root.join("kernel.wasm"), b"abcdef").unwrap();
@@ -694,7 +704,7 @@ mod tests {
         assert!(headers.starts_with("HTTP/1.1 200 OK"));
         assert!(headers.contains("Content-Type: application/wasm"));
         assert_eq!(body, "abcdef");
-        let etag = "\"bef57ec7f53a6d40beb640a780a639c83bc29ac8a9816f1fc6c5c6dcd93c4721\"";
+        let etag = "\"c6a4c65b227e7387b9c3e839d44869c4cfca3ef583dea64117859b808c1e3d8ae689e1e314eeef52a6ffe22681aa11f5\"";
         assert!(headers.contains(&format!("ETag: {etag}")));
         let (headers, body) = request(
             root,

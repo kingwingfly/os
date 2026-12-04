@@ -18,7 +18,7 @@ use std::os::wasi::io::{AsRawFd, FromRawFd};
 use abi::Errno;
 use os_gui_proto::{
     ClientEvent, ClientReq, DocumentSource, Rect, SOCKET, Size, SurfaceId, SurfaceKind,
-    SurfaceRole, SurfaceSpec, TERMINAL_BUNDLE, TransferItem, frame, sha256_hex, take_frame,
+    SurfaceRole, SurfaceSpec, TERMINAL_BUNDLE, TransferItem, frame, sha384_hex, take_frame,
 };
 use abi::socket::{MSG_CMSG_CLOEXEC, MSG_DONTWAIT, MSG_NOSIGNAL, SOCK_CLOEXEC, SOCK_NONBLOCK};
 #[cfg(target_os = "wasi")]
@@ -1271,12 +1271,12 @@ fn run() -> Result<(), Errno> {
         }
     });
 
-    // Read the sealed Document bundle and compute its SHA-256 digest.
+    // Read the sealed Document bundle and compute its SHA-384 digest.
     let bundle_bytes = std::fs::read(TERMINAL_BUNDLE).map_err(|e| {
         eprintln!("terminal: failed to read {TERMINAL_BUNDLE}: {e}");
         os_posix::errno_of(&e).unwrap_or(Errno::ENOENT)
     })?;
-    let expected_sha256 = sha256_hex(&bundle_bytes);
+    let expected_sha384 = sha384_hex(&bundle_bytes);
 
     let mut seat = SeatConn::connect()?;
     seat.send_blocking(&ClientReq::Hello {
@@ -1294,7 +1294,7 @@ fn run() -> Result<(), Errno> {
             role: SurfaceRole::Window,
             kind: SurfaceKind::Document(DocumentSource {
                 bundle_path: TERMINAL_BUNDLE.into(),
-                expected_sha256,
+                expected_sha384,
             }),
             title: "Terminal".into(),
             // Zero width/height asks the compositor to apply `default_app_rect("terminal")`

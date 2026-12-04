@@ -3192,7 +3192,7 @@ mod tests {
             kind: if doc {
                 SurfaceKind::Document(DocumentSource {
                     bundle_path: SAMPLE_BUNDLE.into(),
-                    expected_sha256: sha256_hex(RAW),
+                    expected_sha384: sha384_hex(RAW),
                 })
             } else {
                 SurfaceKind::Pixel
@@ -3389,7 +3389,7 @@ mod tests {
         s.hello(2);
         let mut spec = spec(true);
         if let SurfaceKind::Document(src) = &mut spec.kind {
-            src.expected_sha256 = sha256_hex(b"other");
+            src.expected_sha384 = sha384_hex(b"other");
         }
         assert_eq!(s.req(2, ClientReq::CreateSurface { spec }), Err(Errno::EIO));
         assert!(s.host.surfaces.borrow().is_empty());
@@ -4208,7 +4208,7 @@ mod tests {
                 bundle_path: builtin_window_bundle(app_id)
                     .expect("known builtin app_id")
                     .into(),
-                expected_sha256: sha256_hex(RAW),
+                expected_sha384: sha384_hex(RAW),
             }),
             title: title.into(),
             app_id: Some(app_id.into()),
@@ -5515,7 +5515,7 @@ mod tests {
                         app_id: None,
                         kind: SurfaceKind::Document(DocumentSource {
                             bundle_path: "/usr/share/gui//settings/./settings.json".into(),
-                            expected_sha256: sha256_hex(b"doc"),
+                            expected_sha384: sha384_hex(b"doc"),
                         }),
                         ..spec(true)
                     },

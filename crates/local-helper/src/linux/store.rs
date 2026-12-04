@@ -6,7 +6,7 @@ use abi::fs::{FsId, Handle, JS_SAFE, NodeId};
 use hmac::{Hmac, KeyInit, Mac};
 use os_core::permissions::Node;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha384};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
@@ -15,7 +15,7 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
 
 /// On-disk state schema version. Other versions require an explicit migration.
-pub const STATE_FORMAT_VERSION: u32 = 3;
+pub const STATE_FORMAT_VERSION: u32 = 4;
 pub const ROOT_INO: u64 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -78,7 +78,7 @@ impl PersistedState {
             || self.next_ino <= ROOT_INO
             || self.next_ino > JS_SAFE + 1
             || self.root_identity.as_ref() != Some(root)
-            || decode_key_32(&self.handle_key).is_none()
+            || decode_key_48(&self.handle_key).is_none()
             || uuid.len() != 36
             || !uuid.iter().enumerate().all(|(i, b)| {
                 if matches!(i, 8 | 13 | 18 | 23) {
@@ -220,7 +220,7 @@ pub struct StateStore {
     folders_fd: OwnedFd,
     _lock_fd: OwnedFd,
     fs_id: FsId,
-    hmac_key: [u8; 32],
+    hmac_key: [u8; 48],
     state: PersistedState,
     by_host: HashMap<HostInodeKey, u64>,
     by_hint: BTreeMap<String, BTreeSet<u64>>,
@@ -308,7 +308,7 @@ impl StateStore {
         let _ = sys::fchmod_fd(folders_fd.as_fd(), 0o700);
         drop(state_fd);
 
-        let root_hash = sys::hex_encode(&Sha256::digest(
+        let root_hash = sys::hex_encode(&Sha384::digest(
             canonical_root.as_os_str().as_encoded_bytes(),
         ));
         let lock_name = format!("{root_hash}.lock");
@@ -359,7 +359,7 @@ impl StateStore {
         // No open descriptors survive a restart.
         state.nodes.retain(|_, rec| !rec.unlinked);
 
-        let hmac_key = decode_key_32(&state.handle_key).ok_or(Errno::EIO)?;
+        let hmac_key = decode_key_48(&state.handle_key).ok_or(Errno::EIO)?;
         let fs_id = FsId(format!("helperfs:{}", state.folder_uuid));
         let mut by_host = HashMap::with_capacity(state.nodes.len());
         let mut by_hint: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
@@ -395,7 +395,7 @@ impl StateStore {
 
     fn mint_fresh_state(root_key: HostInodeKey) -> Result<PersistedState, Errno> {
         let folder_uuid = sys::new_uuid_v4()?;
-        let handle_key = sys::hex_encode(&sys::random_bytes::<32>()?);
+        let handle_key = sys::hex_encode(&sys::random_bytes::<48>()?);
         Ok(PersistedState {
             format_version: STATE_FORMAT_VERSION,
             folder_uuid,
@@ -462,7 +462,7 @@ impl StateStore {
     }
 
     pub fn verify_handle(&self, handle: &Handle) -> Result<u64, Errno> {
-        if handle.fs != self.fs_id {
+        if handle.fs != self.fs_id || handle.proof.len() != 96 {
             return Err(Errno::EACCES);
         }
         let expected = self.hmac_proof(handle.node);
@@ -480,12 +480,12 @@ impl StateStore {
 
     fn hmac_proof(&self, node: NodeId) -> String {
         let mut msg = Vec::with_capacity(self.fs_id.0.len() + 48);
-        msg.extend_from_slice(b"os-local-helper:handle:v1\0");
+        msg.extend_from_slice(b"os-local-helper:handle:v2\0");
         msg.extend_from_slice(self.fs_id.0.as_bytes());
         msg.push(0);
         msg.extend_from_slice(&node.ino.to_le_bytes());
         msg.extend_from_slice(&node.generation.to_le_bytes());
-        sys::hex_encode(&hmac_sha256(&self.hmac_key, &msg))
+        sys::hex_encode(&hmac_sha384(&self.hmac_key, &msg))
     }
 
     pub fn get(&self, ino: u64) -> Option<&StoredNode> {
@@ -976,11 +976,11 @@ fn remove_index(index: &mut BTreeMap<String, BTreeSet<u64>>, key: &str, ino: u64
     }
 }
 
-fn decode_key_32(hex: &str) -> Option<[u8; 32]> {
-    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+fn decode_key_48(hex: &str) -> Option<[u8; 48]> {
+    if hex.len() != 96 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    let mut out = [0u8; 32];
+    let mut out = [0u8; 48];
     for (i, chunk) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let s = std::str::from_utf8(chunk).ok()?;
         out[i] = u8::from_str_radix(s, 16).ok()?;
@@ -988,19 +988,21 @@ fn decode_key_32(hex: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-fn hmac_sha256(key: &[u8; 32], message: &[u8]) -> [u8; 32] {
-    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts a 32-byte key");
+fn hmac_sha384(key: &[u8; 48], message: &[u8]) -> [u8; 48] {
+    let mut mac = Hmac::<Sha384>::new_from_slice(key).expect("HMAC accepts a 48-byte key");
     mac.update(message);
     mac.finalize().into_bytes().into()
 }
 
 #[test]
-fn handle_hmac_matches_standard_sha256_vector() {
-    // RFC 4231 case 1, zero padding the 20-byte key to the handle key width.
-    let mut key = [0u8; 32];
+fn handle_hmac_matches_standard_sha384_vector() {
+    // RFC 4231 case 1, zero padding the 20-byte key to the 48-byte handle key width.
+    let mut key = [0u8; 48];
     key[..20].fill(0x0b);
     assert_eq!(
-        sys::hex_encode(&hmac_sha256(&key, b"Hi There")),
-        "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        sys::hex_encode(&hmac_sha384(&key, b"Hi There")),
+        "afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59cfaea9ea9076ede7f4af152e8b2fa9cb6"
     );
+    assert!(decode_key_48(&"aa".repeat(48)).is_some());
+    assert!(decode_key_48(&"aa".repeat(32)).is_none());
 }

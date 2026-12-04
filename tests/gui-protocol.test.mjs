@@ -8,15 +8,15 @@ import { HostPresentationAdapter, gestureRect, dragStatistics } from '../web/gui
 import { enqueueSeat } from '../web/gui/seat-queue.js';
 import { PixelSurface } from '../web/gui/pixel-surface.js';
 
-const sha = s => createHash('sha256').update(s).digest('hex');
+const sha = s => createHash('sha384').update(s).digest('hex');
 test('G-05 sealed source pins each script and the verified stylesheet', async () => {
   const bundle = { html: '<h1>Notes</h1>', css: 'h1{color:teal}', js: 'window.gui.send("ready")' };
-  const doc = { bundle, script_sha256: sha(bundle.js), style_sha256: sha(bundle.css) };
+  const doc = { bundle, script_sha384: sha(bundle.js), style_sha384: sha(bundle.css) };
   const html = await documentSource(doc, '31'.repeat(16));
   for (const rule of ["default-src 'none'", "connect-src 'none'", "form-action 'none'", "object-src 'none'", "frame-src 'none'"]) assert.ok(html.includes(rule));
   const boot = html.match(/<script>([\s\S]*?)<\/script>/)[1];
-  assert.ok(html.includes("'sha256-" + createHash('sha256').update(boot).digest('base64') + "'"));
-  assert.ok(html.includes("'sha256-" + Buffer.from(doc.script_sha256, 'hex').toString('base64') + "'"));
+  assert.ok(html.includes("'sha384-" + createHash('sha384').update(boot).digest('base64') + "'"));
+  assert.ok(html.includes("'sha384-" + Buffer.from(doc.script_sha384, 'hex').toString('base64') + "'"));
   await assert.rejects(documentSource({ ...doc, bundle: { ...bundle, js: 'changed()' } }, 'nonce'), /digest/);
 });
 test('G-06 move and all eight resize handles clamp at the viewport and size limits', () => {
@@ -40,7 +40,7 @@ test('G-05 the private port requires the exact frame, opaque origin and one-use 
   let revocations = 0, controls = [];
   const adapter = Object.create(HostPresentationAdapter.prototype);
   adapter.hostControlFocus = -Infinity;
-  const frame = await documentFrame({ bundle, script_sha256: sha(''), style_sha256: sha('') }, 'Document', { port: p => owner.push(p), revoke: () => { revocations++; owner[0].close(); }, control: data => controls.push(data), canPress: at => adapter.canPress(at), error: assert.fail }, new AbortController().signal);
+  const frame = await documentFrame({ bundle, script_sha384: sha(''), style_sha384: sha('') }, 'Document', { port: p => owner.push(p), revoke: () => { revocations++; owner[0].close(); }, control: data => controls.push(data), canPress: at => adapter.canPress(at), error: assert.fail }, new AbortController().signal);
   const nonce = frame.srcdoc.match(/\)\("([0-9a-f]{32})",/)[1];
   const ready = (source, origin, bootNonce) => parent.dispatchEvent(Object.assign(new Event('message'), {
     source, origin, data: { type: 'gui-frame-ready', bootNonce },
@@ -95,7 +95,7 @@ test('WEB-R2-P2-04 host-side control drops return accepted:false and child disca
   const surface = { id: 9, frame: { getBoundingClientRect: () => ({ left: 0, top: 0 }) } };
   const bundle = { html: '', css: '', js: '' };
   const frame = await documentFrame(
-    { bundle, script_sha256: sha(''), style_sha256: sha('') },
+    { bundle, script_sha384: sha(''), style_sha384: sha('') },
     'DropCheck',
     {
       port: p => owner.push(p),
@@ -245,7 +245,7 @@ test('delayed document iframe load does not steal focus from another focused sur
     error: assert.fail,
   });
   const bundle = { html: '', css: '', js: '' };
-  const doc = { bundle, script_sha256: sha(''), style_sha256: sha('') };
+  const doc = { bundle, script_sha384: sha(''), style_sha384: sha('') };
   const mapCmd = (surface_id, app_id) => ({
     op: 'map',
     surface_id,
@@ -380,49 +380,49 @@ test('packaged service modules expose only their own GUI entry points', async ()
   assert.equal(typeof bundle.html, 'string');
   assert.equal(typeof bundle.css, 'string');
   assert.equal(typeof bundle.js, 'string');
-  const html = await documentSource({ bundle, script_sha256: sha(bundle.js), style_sha256: sha(bundle.css) }, '42'.repeat(16));
+  const html = await documentSource({ bundle, script_sha384: sha(bundle.js), style_sha384: sha(bundle.css) }, '42'.repeat(16));
   assert.ok(html.includes('term-input'));
   const filesBundleRaw = await readFile(new URL('../dist/usr/share/gui/files/files.json', import.meta.url));
   const filesBundle = JSON.parse(filesBundleRaw.toString('utf8'));
   assert.equal(typeof filesBundle.html, 'string');
   assert.equal(typeof filesBundle.css, 'string');
   assert.equal(typeof filesBundle.js, 'string');
-  const filesHtml = await documentSource({ bundle: filesBundle, script_sha256: sha(filesBundle.js), style_sha256: sha(filesBundle.css) }, '43'.repeat(16));
+  const filesHtml = await documentSource({ bundle: filesBundle, script_sha384: sha(filesBundle.js), style_sha384: sha(filesBundle.css) }, '43'.repeat(16));
   assert.ok(filesHtml.includes('files-refresh'));
   const mountsBundleRaw = await readFile(new URL('../dist/usr/share/gui/mounts/mounts.json', import.meta.url));
   const mountsBundle = JSON.parse(mountsBundleRaw.toString('utf8'));
   assert.equal(typeof mountsBundle.html, 'string');
   assert.equal(typeof mountsBundle.css, 'string');
   assert.equal(typeof mountsBundle.js, 'string');
-  const mountsHtml = await documentSource({ bundle: mountsBundle, script_sha256: sha(mountsBundle.js), style_sha256: sha(mountsBundle.css) }, '44'.repeat(16));
+  const mountsHtml = await documentSource({ bundle: mountsBundle, script_sha384: sha(mountsBundle.js), style_sha384: sha(mountsBundle.css) }, '44'.repeat(16));
   assert.ok(mountsHtml.includes('mount-manager'));
   const settingsBundleRaw = await readFile(new URL('../dist/usr/share/gui/settings/settings.json', import.meta.url));
   const settingsBundle = JSON.parse(settingsBundleRaw.toString('utf8'));
   assert.equal(typeof settingsBundle.html, 'string');
   assert.equal(typeof settingsBundle.css, 'string');
   assert.equal(typeof settingsBundle.js, 'string');
-  const settingsHtml = await documentSource({ bundle: settingsBundle, script_sha256: sha(settingsBundle.js), style_sha256: sha(settingsBundle.css) }, '47'.repeat(16));
+  const settingsHtml = await documentSource({ bundle: settingsBundle, script_sha384: sha(settingsBundle.js), style_sha384: sha(settingsBundle.css) }, '47'.repeat(16));
   assert.ok(settingsHtml.includes('settings-app'));
   const editorBundleRaw = await readFile(new URL('../dist/usr/share/gui/editor/editor.json', import.meta.url));
   const editorBundle = JSON.parse(editorBundleRaw.toString('utf8'));
   assert.equal(typeof editorBundle.html, 'string');
   assert.equal(typeof editorBundle.css, 'string');
   assert.equal(typeof editorBundle.js, 'string');
-  const editorHtml = await documentSource({ bundle: editorBundle, script_sha256: sha(editorBundle.js), style_sha256: sha(editorBundle.css) }, '45'.repeat(16));
+  const editorHtml = await documentSource({ bundle: editorBundle, script_sha384: sha(editorBundle.js), style_sha384: sha(editorBundle.css) }, '45'.repeat(16));
   assert.ok(editorHtml.includes('editor-save'));
   const previewBundleRaw = await readFile(new URL('../dist/usr/share/gui/preview/preview.json', import.meta.url));
   const previewBundle = JSON.parse(previewBundleRaw.toString('utf8'));
   assert.equal(typeof previewBundle.html, 'string');
   assert.equal(typeof previewBundle.css, 'string');
   assert.equal(typeof previewBundle.js, 'string');
-  const previewHtml = await documentSource({ bundle: previewBundle, script_sha256: sha(previewBundle.js), style_sha256: sha(previewBundle.css) }, '46'.repeat(16));
+  const previewHtml = await documentSource({ bundle: previewBundle, script_sha384: sha(previewBundle.js), style_sha384: sha(previewBundle.css) }, '46'.repeat(16));
   assert.ok(previewHtml.includes('viewer-surface'));
   const presentBundleRaw = await readFile(new URL('../dist/usr/share/gui/present/present.json', import.meta.url));
   const presentBundle = JSON.parse(presentBundleRaw.toString('utf8'));
   assert.equal(typeof presentBundle.html, 'string');
   assert.equal(typeof presentBundle.css, 'string');
   assert.equal(typeof presentBundle.js, 'string');
-  const presentHtml = await documentSource({ bundle: presentBundle, script_sha256: sha(presentBundle.js), style_sha256: sha(presentBundle.css) }, '48'.repeat(16));
+  const presentHtml = await documentSource({ bundle: presentBundle, script_sha384: sha(presentBundle.js), style_sha384: sha(presentBundle.css) }, '48'.repeat(16));
   assert.ok(presentHtml.includes('present-app'));
 });
 
@@ -476,7 +476,7 @@ test('G-01..05, G-09..10 packaged WASI processes bind the seat, exchange private
   const stalledFd = await launch('gui-sample-doc', ['--request', JSON.stringify({
     op: 'create_surface', spec: { role: 'window', title: 'Pending fd', rect: { x: 0, y: 0, width: 100, height: 100 },
       min_size: { width: 1, height: 1 }, max_size: null, resizable: false,
-      kind: { document: { bundle_path: '/unopened', expected_sha256: '0'.repeat(64) } } },
+      kind: { document: { bundle_path: '/unopened', expected_sha384: '0'.repeat(96) } } },
   }), '--fd', bundle]);
   const pixel = await launch('gui-sample-pixel');
   const live = await display('map', c => c.owner_pid === pixel);
@@ -487,7 +487,7 @@ test('G-01..05, G-09..10 packaged WASI processes bind the seat, exchange private
   await call('test_gui_bundle', { hold: false });
   const doc = await launch('gui-sample-doc');
   const a = await display('map', c => c.owner_pid === doc), b = await display('map', c => c.owner_pid === pixel);
-  assert.equal(a.document.content_sha256, sha(await readFile(new URL('../dist/usr/share/gui/samples/doc-view.json', import.meta.url))));
+  assert.equal(a.document.content_sha384, sha(await readFile(new URL('../dist/usr/share/gui/samples/doc-view.json', import.meta.url))));
   assert.equal(b.document, null); assert.notEqual(a.surface_id, b.surface_id);
   await t.test('G-06 packaged Worker drag latency in both modes', async () => {
     const bounds = { x: 0, y: 0, width: 1280, height: 800 }, id = a.surface_id;
@@ -604,11 +604,11 @@ test('G-01..05, G-09..10 packaged WASI processes bind the seat, exchange private
   for (const expected of ['Notification sent','Notification sent','Notification sent','EAGAIN']) {
     reply = response(); command('notify'); assert.equal(await reply, expected);
   }
-  const bad = await launch('gui-sample-doc', ['--sha256', '0'.repeat(64)]);
+  const bad = await launch('gui-sample-doc', ['--sha384', '0'.repeat(96)]);
   assert.match((await until('gui-exit', v => v.pid === bad)).stderr, /EIO/);
   const req = { op: 'create_surface', spec: { role: 'window', title: 'Passed file', rect: a.rect,
     min_size: { width: 1, height: 1 }, max_size: null, resizable: false,
-    kind: { document: { bundle_path: '/unopened', expected_sha256: a.document.content_sha256 } } } };
+    kind: { document: { bundle_path: '/unopened', expected_sha384: a.document.content_sha384 } } } };
   const passed = await launch('gui-sample-doc', ['--request', JSON.stringify(req), '--fd', bundle]);
   assert.equal(JSON.parse((await until('gui-exit', v => v.pid === passed)).stdout).op, 'created');
   await t.test('G-09 an unfocused Document starts a drag and only the drop delivers its text', async () => {
@@ -639,7 +639,7 @@ test('G-01..05, G-09..10 packaged WASI processes bind the seat, exchange private
     assert.equal(termMap.app_id, 'terminal');
     assert.equal('compat_app' in termMap, false);
     assert.equal(
-      termMap.document.content_sha256,
+      termMap.document.content_sha384,
       sha(await readFile(new URL('../dist/usr/share/gui/terminal/terminal.json', import.meta.url))),
     );
     const ports = new MessageChannel();
@@ -708,7 +708,7 @@ test('G-01..05, G-09..10 packaged WASI processes bind the seat, exchange private
     const filesMap = await display('map', c => c.owner_pid === filesPid, after);
     assert.equal(filesMap.app_id, 'files');
     assert.equal(
-      filesMap.document.content_sha256,
+      filesMap.document.content_sha384,
       sha(await readFile(new URL('../dist/usr/share/gui/files/files.json', import.meta.url))),
     );
     const ports = new MessageChannel();
@@ -798,7 +798,7 @@ test('G-01..05, G-09..10 packaged WASI processes bind the seat, exchange private
     const mountsMap = await display('map', c => c.owner_pid === mountsPid, after);
     assert.equal(mountsMap.app_id, 'mounts');
     assert.equal(
-      mountsMap.document.content_sha256,
+      mountsMap.document.content_sha384,
       sha(await readFile(new URL('../dist/usr/share/gui/mounts/mounts.json', import.meta.url))),
     );
     const ports = new MessageChannel();
@@ -916,7 +916,7 @@ test('G-01..05, G-09..10 packaged WASI processes bind the seat, exchange private
     const settingsMap = await display('map', c => c.owner_pid === settingsPid, after);
     assert.equal(settingsMap.app_id, 'settings');
     assert.equal(
-      settingsMap.document.content_sha256,
+      settingsMap.document.content_sha384,
       sha(await readFile(new URL('../dist/usr/share/gui/settings/settings.json', import.meta.url))),
     );
     const ports = new MessageChannel();

@@ -517,7 +517,7 @@ mod tests {
                 let raw = br#"{"html":"Files","css":"","js":""}"#;
                 let source = DocumentSource {
                     bundle_path: FILES_BUNDLE.into(),
-                    expected_sha256: sha256_hex(raw),
+                    expected_sha384: sha384_hex(raw),
                 };
                 verify_document(&source, raw).unwrap()
             }),

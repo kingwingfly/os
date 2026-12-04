@@ -1,5 +1,5 @@
 //! Authenticated `HostAdapter v2` remote seat/PTY wire protocol, `$STATE/seat-tokens.json`
-//! (`0600`) constant-time SHA-256 token store, and `$STATE/host-ctl.sock` (`0600`) control frames.
+//! (`0600`) constant-time SHA-384 token store, and `$STATE/host-ctl.sock` (`0600`) control frames.
 
 #[cfg(test)]
 use crate::dev_backend::random_hex;
@@ -9,7 +9,7 @@ use crate::kernel_rpc::HostInspect;
 use abi::Errno;
 use abi::contract::{Boundary, HOST_ADAPTER_VERSION, Hello, negotiate};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha384};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -134,7 +134,7 @@ impl ServerFrame {
 pub struct TokenRecord {
     pub id: String,
     pub label: String,
-    pub token_sha256: String,
+    pub token_sha384: String,
     pub uid: u32,
     /// Empty means all seats permitted; otherwise explicit list of PTY seat numbers.
     #[serde(default)]
@@ -171,32 +171,41 @@ struct TokenFile {
     tokens: Vec<TokenRecord>,
 }
 
-/// Constant-time 32-byte digest comparison (no early exit).
-fn ct_eq_hex(a_hex: &str, b_bytes: &[u8; 32]) -> bool {
-    if a_hex.len() != 64 {
+/// Constant-time 48-byte SHA-384 hex digest comparison (no early exit).
+fn ct_eq_sha384_hex(a_hex: &str, b_bytes: &[u8; 48]) -> bool {
+    if a_hex.len() != 96 {
         return false;
     }
-    let mut a = [0u8; 32];
-    for i in 0..32 {
+    let mut a = [0u8; 48];
+    for i in 0..48 {
         let Ok(byte) = u8::from_str_radix(&a_hex[i * 2..i * 2 + 2], 16) else {
             return false;
         };
         a[i] = byte;
     }
     let mut diff = 0u8;
-    for i in 0..32 {
+    for i in 0..48 {
         diff |= a[i] ^ b_bytes[i];
     }
     diff == 0
 }
 
-fn sha256_bytes(input: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
+fn sha384_bytes(input: &[u8]) -> [u8; 48] {
+    let mut hasher = Sha384::new();
     hasher.update(input);
     let digest = hasher.finalize();
-    let mut out = [0u8; 32];
+    let mut out = [0u8; 48];
     out.copy_from_slice(&digest);
     out
+}
+
+/// Validate raw bearer token syntax (`osnt_` + 64 ASCII hex chars = 32 random bytes),
+/// kept distinct from 96-hex SHA-384 stored hashes.
+fn valid_bearer_token(presented: &str) -> bool {
+    let Some(secret_hex) = presented.strip_prefix(TOKEN_PREFIX) else {
+        return false;
+    };
+    secret_hex.len() == 64 && secret_hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Thread- and process-safe, `0600` file-backed seat token store at `$STATE/seat-tokens.json`.
@@ -278,7 +287,7 @@ impl TokenStore {
             Ok(raw) => raw,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(TokenFile {
-                    version: 1,
+                    version: 2,
                     revision: 0,
                     tokens: Vec::new(),
                 });
@@ -287,6 +296,13 @@ impl TokenStore {
         };
         let parsed: TokenFile = serde_json::from_slice(&raw)
             .map_err(|e| format!("parse {}: {e}", self.path.display()))?;
+        if parsed.version != 2 {
+            return Err(format!(
+                "unsupported seat token store version {} in {}",
+                parsed.version,
+                self.path.display()
+            ));
+        }
         Ok(parsed)
     }
 
@@ -310,7 +326,7 @@ impl TokenStore {
                 }
             }
         }
-        file.version = 1;
+        file.version = 2;
         file.revision = file.revision.max(on_disk.revision).saturating_add(1);
         let bytes =
             serde_json::to_vec_pretty(file).map_err(|e| format!("serialize tokens: {e}"))?;
@@ -339,11 +355,11 @@ impl TokenStore {
             "{TOKEN_PREFIX}{}",
             try_random_hex(32).map_err(|e| format!("token entropy: {e:?}"))?
         );
-        let digest = sha256_bytes(secret.as_bytes());
+        let digest = sha384_bytes(secret.as_bytes());
         let record = TokenRecord {
             id,
             label,
-            token_sha256: os_image::hex(&digest),
+            token_sha384: os_image::hex(&digest),
             uid,
             allowed_seats,
             can_exec,
@@ -352,7 +368,7 @@ impl TokenStore {
             revoked: false,
             revoked_at: None,
         };
-        file.version = 1;
+        file.version = 2;
         file.tokens.push(record.clone());
         self.save_unlocked(&mut file)?;
         Ok((record, secret))
@@ -394,18 +410,18 @@ impl TokenStore {
 
     /// Constant-time authenticate a presented bearer token against `$STATE/seat-tokens.json`.
     pub fn authenticate(&self, presented: &str) -> Result<TokenRecord, Errno> {
-        if !presented.starts_with(TOKEN_PREFIX) || presented.len() < TOKEN_PREFIX.len() + 32 {
+        if !valid_bearer_token(presented) {
             return Err(Errno::EACCES);
         }
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let _flock = self.acquire_file_lock(false).map_err(|_| Errno::EACCES)?;
         let file = self.load_unlocked().map_err(|_| Errno::EACCES)?;
-        let presented_digest = sha256_bytes(presented.as_bytes());
+        let presented_digest = sha384_bytes(presented.as_bytes());
         let now = now_secs();
 
         let mut matched: Option<TokenRecord> = None;
         for rec in &file.tokens {
-            if ct_eq_hex(&rec.token_sha256, &presented_digest) {
+            if ct_eq_sha384_hex(&rec.token_sha384, &presented_digest) {
                 matched = Some(rec.clone());
             }
         }
@@ -508,6 +524,12 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600, "seat-tokens.json must be 0600");
+        // Stored digest is 96-hex SHA-384; raw bearer token remains osnt_ + 64-hex (32B secret).
+        assert_eq!(rec.token_sha384.len(), 96);
+        assert_eq!(secret.len(), TOKEN_PREFIX.len() + 64);
+        assert!(valid_bearer_token(&secret));
+        assert!(!valid_bearer_token(&format!("{TOKEN_PREFIX}{}", "0".repeat(96))));
+        assert!(!ct_eq_sha384_hex(&"0".repeat(64), &sha384_bytes(secret.as_bytes())));
 
         let authed = store.authenticate(&secret).expect("valid token must auth");
         assert_eq!(authed.id, rec.id);
@@ -516,6 +538,12 @@ mod tests {
         assert!(!authed.permits_seat(1));
 
         assert_eq!(store.authenticate("osnt_bad").unwrap_err(), Errno::EACCES);
+        assert_eq!(
+            store
+                .authenticate(&format!("{TOKEN_PREFIX}{}", "a".repeat(96)))
+                .unwrap_err(),
+            Errno::EACCES
+        );
 
         let revoked = store.revoke_token(&rec.id).unwrap();
         assert_eq!(revoked, vec![rec.id]);

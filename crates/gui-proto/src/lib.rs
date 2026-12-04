@@ -960,11 +960,11 @@ mod tests {
         let raw = br#"{"html":"","css":"","js":""}"#;
         let source = DocumentSource {
             bundle_path: SAMPLE_BUNDLE.into(),
-            expected_sha256: sha256_hex(raw),
+            expected_sha384: sha384_hex(raw),
         };
         assert_eq!(
-            verify_document(&source, raw).unwrap().script_sha256,
-            sha256_hex(b"")
+            verify_document(&source, raw).unwrap().script_sha384,
+            sha384_hex(b"")
         );
         assert_eq!(verify_document(&source, b"changed"), Err(Errno::EIO));
         assert_eq!(

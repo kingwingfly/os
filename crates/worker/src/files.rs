@@ -542,13 +542,18 @@ impl Reader {
 }
 
 /// Stream the request's body, of `length` bytes, to the R2 object `key`.
+pub(crate) enum ChunkDigest {
+    Sha384(Vec<u8>),
+    Sha256(Vec<u8>),
+}
+
 pub(crate) async fn store(
     env: &Env,
     req: &Request,
     key: &str,
     length: u64,
     content_type: &str,
-    sha256: Option<Vec<u8>>,
+    digest: Option<ChunkDigest>,
 ) -> Result<()> {
     let body = req
         .inner()
@@ -561,29 +566,38 @@ pub(crate) async fn store(
             content_type: Some(content_type.into()),
             ..Default::default()
         });
-    if let Some(sha256) = sha256 {
-        put = put.sha256(sha256);
+    match digest {
+        Some(ChunkDigest::Sha384(bytes)) => put = put.sha384(bytes),
+        Some(ChunkDigest::Sha256(bytes)) => put = put.sha256(bytes),
+        None => {}
     }
     put.execute().await.map(|_| ())
 }
 
 /// pwrite(2) of chunk `index` through the descriptor `fd` (open, a system call): the body
-/// streams to R2, which checks it against `X-Chunk-SHA256` if given, and the kernel records it.
-/// Writing a chunk again is harmless: the copy committed first stays, so an interrupted write
-/// goes on by sending what is missing.
+/// streams to R2, which checks it against `X-Chunk-SHA384` (or `X-Chunk-SHA256`) if given, and
+/// the kernel records it. Writing a chunk again is harmless: the copy committed first stays, so
+/// an interrupted write goes on by sending what is missing.
 pub async fn pwrite(req: Request, env: &Env) -> Result<Response> {
     let fd = param(&req, "fd")?;
     let index = param(&req, "index")?;
     let Some(length) = content_length(&req)? else {
         return error_response("A write must say its length (Content-Length)", 411);
     };
+    let sha384 = req.headers().get("X-Chunk-SHA384")?;
     let sha256 = req.headers().get("X-Chunk-SHA256")?;
-    let digest = match &sha256 {
-        Some(hex) => match decode_hex(hex) {
-            Some(bytes) if bytes.len() == 32 => Some(bytes),
+    let (chunk_hash, digest) = if let Some(hex) = sha384 {
+        match decode_hex(&hex) {
+            Some(bytes) if bytes.len() == 48 => (Some(hex), Some(ChunkDigest::Sha384(bytes))),
+            _ => return error_response("X-Chunk-SHA384 must be 96 hexadecimal digits", 400),
+        }
+    } else if let Some(hex) = sha256 {
+        match decode_hex(&hex) {
+            Some(bytes) if bytes.len() == 32 => (Some(hex), Some(ChunkDigest::Sha256(bytes))),
             _ => return error_response("X-Chunk-SHA256 must be 64 hexadecimal digits", 400),
-        },
-        None => None,
+        }
+    } else {
+        (None, None)
     };
     let epoch = req.headers().get("X-Fd-Epoch")?;
     let epoch_query = epoch
@@ -624,7 +638,7 @@ pub async fn pwrite(req: Request, env: &Env) -> Result<Response> {
     if let Err(error) = store(env, &req, key, length, content_type, digest).await {
         console_error!("pwrite failed: {}", error);
         return Ok(Response::from_json(&json!({
-            "error": "The chunk did not arrive whole, or does not match its SHA-256; write it again",
+            "error": "The chunk did not arrive whole, or does not match its checksum; write it again",
             "errno": "EIO",
         }))?
         .with_status(400));
@@ -636,7 +650,7 @@ pub async fn pwrite(req: Request, env: &Env) -> Result<Response> {
         "/internal/pwrite/commit",
         Some(json!({
             "fd": fd.parse::<u32>().unwrap_or(u32::MAX), "index": index.parse::<u64>().unwrap_or(u64::MAX),
-            "key": key, "sha256": sha256, "length": length, "epoch": epoch,
+            "key": key, "sha256": chunk_hash, "length": length, "epoch": epoch,
         })),
     )
     .await

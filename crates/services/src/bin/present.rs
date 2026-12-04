@@ -20,7 +20,7 @@ use os_core::acl::Entries as AclEntries;
 use os_gui_proto::{
     ClientEvent, ClientReq, DocumentSource, MediaControlOp, MediaEventPayload, PRESENT_BUNDLE,
     PreviewJobKind, PreviewJobOutput, Rect, SOCKET, Size, SurfaceId, SurfaceKind, SurfaceRole,
-    SurfaceSpec, TransferItem, frame, sha256_hex, take_frame,
+    SurfaceSpec, TransferItem, frame, sha384_hex, take_frame,
 };
 use os_posix::process::getuid;
 use os_posix::socket::{UnixListener, UnixStream};
@@ -2318,7 +2318,7 @@ fn run() -> Result<(), String> {
 
     let bundle_bytes = std::fs::read(PRESENT_BUNDLE)
         .map_err(|e| format!("failed to read {PRESENT_BUNDLE}: {e}"))?;
-    let expected_sha256 = sha256_hex(&bundle_bytes);
+    let expected_sha384 = sha384_hex(&bundle_bytes);
 
     let mut seat = SeatConn::connect().map_err(|e| format!("connect seat: {e:?}"))?;
     seat.send_blocking(&ClientReq::Hello {
@@ -2342,7 +2342,7 @@ fn run() -> Result<(), String> {
             role: SurfaceRole::Window,
             kind: SurfaceKind::Document(DocumentSource {
                 bundle_path: PRESENT_BUNDLE.into(),
-                expected_sha256,
+                expected_sha384,
             }),
             title: "Present".into(),
             rect: Rect {

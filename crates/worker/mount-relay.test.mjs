@@ -51,11 +51,19 @@ test('publish recovers a lost configure response and only prunes authoritative i
   assert.equal((await list()).length, 1);
   const other = { ...await peer.state.storage.get('export'), owner: { id: 8 } };
   assert.equal((await peer.fetch(new Request('https://mount/internal/configure', {method:'POST',body:JSON.stringify(other)}))).ok, false);
-  peer.listener = { send() {} };
+  let listenerEvent = null;
+  peer.listener = { send(msg) { listenerEvent = JSON.parse(msg); } };
   const connect = async password => peer.fetch(request('connect/' + id, { password, write: false, execute: false }, 8));
   for (const password of ['', 'wrong']) assert.equal((await (await connect(password)).json()).errno, 'EACCES');
   const connected = await (await connect('secret')).json();
   assert.ok(connected.ticket);
+  assert.ok(listenerEvent?.admission);
+  assert.equal(peer.sessions.get(connected.session).admission.length, 96);
+  // SHA-384 admission ticket verification: wrong ticket rejected, exact admission accepted once.
+  assert.equal((await peer.fetch(request(`admit/${id}/${connected.session}`, { ticket: 'wrong' }, 7))).status, 403);
+  const admitted = await peer.fetch(request(`admit/${id}/${connected.session}`, { ticket: listenerEvent.admission }, 7));
+  assert.equal(admitted.status, 200);
+  assert.equal((await admitted.json()).session, connected.session);
   peer.closeSession(connected.session, 'done');
   status = Response.json({ active: false });
   assert.deepEqual(await list(), []);
@@ -99,11 +107,15 @@ test('global mounts require a human session and distinguish principals with the 
     assert.equal(name, `account:7:${principal_id}`);
     assert.equal(forwarded.principal_id, principal_id);
   }
-  // `auth::token_hash` produces 43-char unpadded base64url SHA-256 digests.
-  const b64urlHash = 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0U-_';
+  // `auth::token_hash` produces 64-char unpadded base64url SHA-384 digests.
+  const b64urlHash = 'ywB1P0WjXou1oD1pmsZQBycsMqsO3tFjGotgWkP_W-2AhgcroefMI1i67KE0yCWn';
   identity = { uid: 7, ns: 'session.s', principal_id: a, cred_hash: b64urlHash, instance_id: 'inst-1', read_only: false };
   assert.equal((await list()).status, 200);
   assert.equal(forwarded.cred_hash, b64urlHash);
+  // Legacy 43-char SHA-256 base64url digests and invalid hashes must be rejected.
+  const legacySha256Hash = 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0U-_';
+  identity = { uid: 7, ns: 'session.s', principal_id: a, cred_hash: legacySha256Hash, instance_id: 'inst-1', read_only: false };
+  assert.equal((await list()).status, 403);
   identity = { uid: 7, ns: 'session.s', principal_id: a, cred_hash: 'not-a-valid-hash', instance_id: 'inst-1', read_only: false };
   assert.equal((await list()).status, 403);
   const peer = new MountRelay({ storage: storage() }, {});

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use os_gui_proto::{
     AccountPortalAction, ClientEvent, ClientReq, DesktopPortalAction, DocumentSource, PortalRequest,
     PortalResponse, Rect, SETTINGS_BUNDLE, SOCKET, Size, SurfaceId, SurfaceKind, SurfaceRole,
-    SurfaceSpec, TransferItem, frame, sha256_hex, take_frame,
+    SurfaceSpec, TransferItem, frame, sha384_hex, take_frame,
 };
 use abi::socket::{MSG_DONTWAIT, MSG_NOSIGNAL, SOCK_CLOEXEC, SOCK_NONBLOCK};
 use abi::{Call, Errno, Stat};
@@ -1526,7 +1526,7 @@ fn run() -> Result<(), Errno> {
         eprintln!("settings: failed to read {SETTINGS_BUNDLE}: {e}");
         Errno::ENOENT
     })?;
-    let expected_sha256 = sha256_hex(&bundle_bytes);
+    let expected_sha384 = sha384_hex(&bundle_bytes);
 
     let mut seat = SeatConn::connect()?;
     seat.send_blocking(&ClientReq::Hello {
@@ -1550,7 +1550,7 @@ fn run() -> Result<(), Errno> {
             role: SurfaceRole::Window,
             kind: SurfaceKind::Document(DocumentSource {
                 bundle_path: SETTINGS_BUNDLE.into(),
-                expected_sha256,
+                expected_sha384,
             }),
             title: "Settings".into(),
             rect: Rect {

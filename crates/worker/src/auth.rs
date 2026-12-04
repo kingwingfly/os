@@ -2,7 +2,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, KeyInit, Mac};
 use os_core::permissions::{Identity, Session, Store, User, is_guest_id};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha384};
 use wasm_bindgen::prelude::*;
 use worker::*;
 pub const COOKIE: &str = "os_session";
@@ -86,18 +86,14 @@ pub fn cookie_token(req: &Request, name: &str) -> Option<String> {
 pub fn token_key(req: &Request) -> Option<String> {
     cookie_token(req, COOKIE).map(|token| token_hash(&token))
 }
-/// A token as stored: its SHA-256, so a store's contents cannot be replayed as a capability.
+/// A token as stored: its SHA-384 (64-char unpadded base64url, 48 bytes), so a store's
+/// contents cannot be replayed as a capability.
 pub fn token_hash(token: &str) -> String {
-    URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes()))
+    URL_SAFE_NO_PAD.encode(Sha384::digest(token.as_bytes()))
 }
 /// The key of the request's signed-out browser (`GUEST_COOKIE`), which no session's key can be.
 pub fn guest_key(req: &Request) -> Option<String> {
-    cookie_token(req, GUEST_COOKIE).map(|token| {
-        format!(
-            "guest.{}",
-            URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes()))
-        )
-    })
+    cookie_token(req, GUEST_COOKIE).map(|token| format!("guest.{}", token_hash(&token)))
 }
 /// The session a request is of, as its descriptors are kept: the signed-in one, `key`, or,
 /// signed out, the browser's own, `guest`.
@@ -220,7 +216,7 @@ pub fn issue(c: &mut impl Store, key: Option<&str>, uid: u32) -> (Value, String)
     }
     c.delete_expired_sessions(now());
     let token = random_token();
-    let key = URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes()));
+    let key = token_hash(&token);
     c.set_session(
         &key,
         &Session {
@@ -261,12 +257,21 @@ pub fn renew_or_issue(
 pub fn password_valid(password: &str) -> bool {
     password.chars().count() >= 12 && password.len() <= 512
 }
+fn pepper_password(pepper: &str, password: &str) -> String {
+    let pepper_key: [u8; 48] = pqc_common::hkdf_sha384_derive(
+        pepper.as_bytes(),
+        b"os.secret.v2",
+        &[b"os.pw.pepper.v2"],
+    );
+    let mut mac = Hmac::<Sha384>::new_from_slice(&pepper_key)
+        .expect("HMAC-SHA384 accepts a 48-byte key");
+    mac.update(password.as_bytes());
+    URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+}
 pub async fn hash(password: &str, salt: &str, env: &Env) -> Result<String> {
     // A server-side pepper is independent of per-user salts and never stored in the catalog.
     let pepper = env.secret("SESSION_SECRET")?.to_string();
-    let mut mac = Hmac::<Sha256>::new_from_slice(pepper.as_bytes()).unwrap();
-    mac.update(password.as_bytes());
-    let input = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+    let input = pepper_password(&pepper, password);
     password_kdf(&input, salt)
         .await
         .map_err(Error::from)?
@@ -439,10 +444,41 @@ mod tests {
         assert_eq!(body["home"], json!("/home/alice"));
 
         assert!(store.session("old-key").is_none());
-        let stored = store.session(&token_hash(&token)).expect("new session");
+        let hashed = token_hash(&token);
+        assert_eq!(hashed.len(), 64);
+        assert!(
+            hashed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        );
+        let stored = store.session(&hashed).expect("new session");
         assert_eq!(stored.user, 1005);
         assert_eq!(stored.sudo_until, 0);
         assert!(stored.expires > now());
+    }
+
+    #[test]
+    fn token_hash_and_pepper_password_use_sha384_and_hkdf_domain_separation() {
+        // FIPS 180-4 SHA-384("abc") encoded with unpadded base64url (48 bytes -> 64 chars).
+        assert_eq!(
+            token_hash("abc"),
+            "ywB1P0WjXou1oD1pmsZQBycsMqsO3tFjGotgWkP_W-2AhgcroefMI1i67KE0yCWn"
+        );
+        assert_eq!(token_hash("abc").len(), 64);
+
+        let peppered = pepper_password("session-secret-material", "correct-horse-battery");
+        assert_eq!(peppered.len(), 64);
+        assert_eq!(
+            peppered,
+            pepper_password("session-secret-material", "correct-horse-battery")
+        );
+        // Domain separation: MUST differ from raw un-derived HMAC-SHA384(SESSION_SECRET, password).
+        let mut raw_mac = Hmac::<Sha384>::new_from_slice(b"session-secret-material").unwrap();
+        raw_mac.update(b"correct-horse-battery");
+        assert_ne!(
+            peppered,
+            URL_SAFE_NO_PAD.encode(raw_mac.finalize().into_bytes())
+        );
     }
 
     #[test]

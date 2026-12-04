@@ -5,16 +5,19 @@ const json = (value, status = 200) => new Response(JSON.stringify(value), { stat
 const bad = (errno, message = errno) => Object.assign(new Error(message), { errno });
 const hex = bytes => [...new Uint8Array(bytes)].map(n => n.toString(16).padStart(2, '0')).join('');
 const secret = () => hex(crypto.getRandomValues(new Uint8Array(32)));
-const digest = async text => hex(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)));
+const digest = async text => hex(await crypto.subtle.digest('SHA-384', new TextEncoder().encode(text)));
 const id = value => typeof value === 'string' && /^[a-f0-9-]{36}$/.test(value);
 const sameOwner = (a, b) => a.id === b.id && a.principal_id === b.principal_id;
 const FRAME_MAX = 384 * 1024;
 async function passwordHash(password, salt) {
   const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
-  return hex(await crypto.subtle.deriveBits({ name: 'PBKDF2', salt: new TextEncoder().encode(salt), iterations: 100000, hash: 'SHA-256' }, key, 256));
+  return hex(await crypto.subtle.deriveBits({ name: 'PBKDF2', salt: new TextEncoder().encode(salt), iterations: 100000, hash: 'SHA-512' }, key, 256));
 }
-const equal = (a, b) => typeof a === 'string' && typeof b === 'string' && a.length === 64 && b.length === 64 && /^[0-9a-f]{64}$/.test(a) && /^[0-9a-f]{64}$/.test(b)
+const equalHex = (a, b, len) => typeof a === 'string' && typeof b === 'string' && a.length === len && b.length === len
+  && /^[0-9a-f]+$/.test(a) && /^[0-9a-f]+$/.test(b)
   && crypto.subtle.timingSafeEqual(new TextEncoder().encode(a), new TextEncoder().encode(b));
+const equalPasswordHash = (a, b) => equalHex(a, b, 64);
+const equalSha384Hex = (a, b) => equalHex(a, b, 96);
 const credDeadlineMs = who => Number.isSafeInteger(who?.expires_at) ? who.expires_at * 1000 : Infinity;
 const credHandle = who => (typeof who?.ns === 'string' && typeof who?.cred_hash === 'string' && typeof who?.instance_id === 'string')
   ? { ns: who.ns, cred_hash: who.cred_hash, instance_id: who.instance_id } : null;
@@ -47,7 +50,7 @@ export async function mountRoute(request, env) {
     const identity = auth.ok && await auth.json();
     if (!Number.isSafeInteger(identity?.uid) || !identity.ns?.startsWith('session.') || !/^[0-9a-f]{64}$/.test(identity.principal_id) || typeof identity.read_only !== 'boolean' || identity.read_only && !['list', 'connect'].includes(action)) return json({ errno: 'EACCES' }, 403);
     if (identity.expires_at !== undefined && (!Number.isSafeInteger(identity.expires_at) || identity.expires_at * 1000 <= Date.now())) return json({ errno: 'EACCES' }, 403);
-    if (identity.cred_hash !== undefined && !/^[A-Za-z0-9_-]{43}$/.test(identity.cred_hash)) return json({ errno: 'EACCES' }, 403);
+    if (identity.cred_hash !== undefined && !/^[A-Za-z0-9_-]{64}$/.test(identity.cred_hash)) return json({ errno: 'EACCES' }, 403);
     const forwarded = { id: identity.uid, principal_id: identity.principal_id, read_only: identity.read_only };
     if (identity.cred_hash && identity.instance_id) {
       forwarded.ns = identity.ns;
@@ -220,7 +223,7 @@ export class MountRelay {
         if (attempts.minute !== minute) { attempts.minute = minute; attempts.total = 0; attempts.users = {}; }
         if (++attempts.total > 32 || (attempts.users[identity.id] = (attempts.users[identity.id] ?? 0) + 1) > 5) { await this.state.storage.put('attempts', attempts); throw bad('EAGAIN', 'too many password attempts; try again in a minute'); }
         await this.state.storage.put('attempts', attempts);
-        if (!grant.verifier || !equal(await passwordHash(args.password, grant.verifier.salt), grant.verifier.hash)) throw bad('EACCES', 'invalid export credentials');
+        if (!grant.verifier || !equalPasswordHash(await passwordHash(args.password, grant.verifier.salt), grant.verifier.hash)) throw bad('EACCES', 'invalid export credentials');
         password = true;
       }
       const transport = args.transport ?? 'relay';
@@ -239,7 +242,7 @@ export class MountRelay {
     if (action === 'admit') {
       const args = await body(request), state = this.sessions.get(sessionId);
       if (!sameOwner(identity, grant.owner) || !state?.admission || typeof args.ticket !== 'string'
-        || !equal(await digest(args.ticket), state.admission)) throw bad('EACCES');
+        || !equalSha384Hex(await digest(args.ticket), state.admission)) throw bad('EACCES');
       if (!(await this.revalidateSession(grant, sessionId, true))) throw bad('EACCES');
       delete state.admission;
       return json(state.claim);

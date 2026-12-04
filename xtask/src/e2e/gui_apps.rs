@@ -3901,7 +3901,7 @@ fn gui_mobile_ux_seat(ctx: &SuiteContext<'_>) -> Result<()> {
     )?;
     ensure(
         g05["origin"] == "null"
-            && g05["csp"].as_str().is_some_and(|c| c.contains("connect-src 'none'") && c.contains("script-src 'sha256-"))
+            && g05["csp"].as_str().is_some_and(|c| c.contains("connect-src 'none'") && c.contains("script-src 'sha384-"))
             && g05["probes"]["cookie"] == "SecurityError"
             && g05["probes"]["local"] == "SecurityError"
             && g05["probes"]["session"] == "SecurityError"
