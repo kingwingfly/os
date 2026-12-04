@@ -17,6 +17,7 @@ pub const MAX_ISSUER_LEN: usize = 256;
 pub const MAX_SUBJECT_PATTERN_LEN: usize = 256;
 pub const MAX_JWKS_BYTES: usize = 128 * 1024;
 pub const MAX_JWKS_CANDIDATES: usize = 8;
+pub const MIN_RSA_MODULUS_BITS: usize = 2048;
 pub const MAX_SA_KEY_LABEL_LEN: usize = 128;
 pub const JWT_ALG_ML_DSA_87: &str = "ML-DSA-87";
 pub const AUDIT_DEFAULT_LIMIT: usize = 50;
@@ -400,6 +401,43 @@ pub struct UpsertOrgOidcProviderReq {
     pub allow_classical_rsa: bool,
 }
 
+fn de_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PatchOrgOidcProviderReq {
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub issuer: Option<String>,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub audience: Option<String>,
+    #[serde(default, deserialize_with = "de_double_option")]
+    pub jwks_url: Option<Option<String>>,
+    #[serde(default, deserialize_with = "de_double_option")]
+    pub static_jwks: Option<Option<Value>>,
+    #[serde(default, deserialize_with = "de_double_option")]
+    pub verified_domain: Option<Option<String>>,
+    #[serde(default)]
+    pub group_claim: Option<String>,
+    #[serde(default)]
+    pub sync_groups: Option<bool>,
+    #[serde(default)]
+    pub auto_provision: Option<bool>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub allow_classical_rsa: Option<bool>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkedOidcIdentityRecord {
     pub id: String,
@@ -467,16 +505,74 @@ pub fn jwt_alg_allowed(alg: &str, allow_classical_rsa: bool) -> bool {
     }
 }
 
-/// Private key fields forbidden in uploaded public JWKs (both RFC 9964 `AKP` and classical RSA/EC/OKP).
-pub const FORBIDDEN_JWK_PRIVATE_FIELDS: &[&str] = &["priv", "d", "p", "q", "dp", "dq", "qi", "oth"];
+/// Private/symmetric key fields forbidden in uploaded public JWKs
+/// (RFC 9964 `AKP`, classical RSA/EC/OKP, and symmetric `oct` keys).
+pub const FORBIDDEN_JWK_PRIVATE_FIELDS: &[&str] =
+    &["priv", "d", "p", "q", "dp", "dq", "qi", "oth", "k"];
 
-/// Return `true` if `jwk` is a JSON object containing any private key field (`priv`, `d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`).
+/// Return `true` if `jwk` is a JSON object containing any private/symmetric key field
+/// (`priv`, `d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`, `k`).
 pub fn jwk_has_private_fields(jwk: &Value) -> bool {
     jwk.as_object().is_some_and(|obj| {
         FORBIDDEN_JWK_PRIVATE_FIELDS
             .iter()
             .any(|field| obj.contains_key(*field))
     })
+}
+
+/// Return `true` if `jwks` (either a single JWK object or a `{ "keys": [...] }` JWKS document)
+/// contains any private/symmetric key field (`priv`, `d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`, `k`).
+pub fn jwks_has_private_fields(jwks: &Value) -> bool {
+    if jwk_has_private_fields(jwks) {
+        return true;
+    }
+    jwks.get("keys")
+        .and_then(Value::as_array)
+        .is_some_and(|keys| keys.iter().any(jwk_has_private_fields))
+}
+
+/// Validate a static public JWKS document (`{ "keys": [...] }`) or standalone public JWK object
+/// before storing it in SQLite. Rejects private/symmetric key fields (`priv`, `d`, `p`, `q`, `dp`,
+/// `dq`, `qi`, `oth`, `k`) and malformed non-object entries.
+pub fn validate_public_static_jwks(jwks: &Value) -> Result<(), String> {
+    let Some(obj) = jwks.as_object() else {
+        return Err("static_jwks must be a JSON object".into());
+    };
+    if jwk_has_private_fields(jwks) {
+        return Err(
+            "static_jwks must not contain private key fields (priv, d, p, q, dp, dq, qi, oth, k)"
+                .into(),
+        );
+    }
+    if let Some(keys_val) = obj.get("keys") {
+        let Some(keys) = keys_val.as_array() else {
+            return Err("static_jwks 'keys' field must be an array".into());
+        };
+        for key in keys {
+            if !key.is_object() {
+                return Err("static_jwks 'keys' entries must be JSON objects".into());
+            }
+            if jwk_has_private_fields(key) {
+                return Err(
+                    "static_jwks must not contain private key fields (priv, d, p, q, dp, dq, qi, oth, k)"
+                        .into(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Return the mathematical bit length of an RSA JWK's unsigned big-endian modulus (`"n"`),
+/// stripping any leading zero octets. Returns `None` if `"n"` is missing, non-string, invalid
+/// canonical unpadded base64url, or zero.
+pub fn rsa_jwk_modulus_bits(jwk: &Value) -> Option<usize> {
+    let n_b64 = jwk.get("n").and_then(Value::as_str)?;
+    let bytes = URL_SAFE_NO_PAD.decode(n_b64).ok()?;
+    let first_nz = bytes.iter().position(|&b| b != 0)?;
+    let trimmed = &bytes[first_nz..];
+    let top_bits = 8 - trimmed[0].leading_zeros() as usize;
+    Some((trimmed.len() - 1) * 8 + top_bits)
 }
 
 const MAX_STRICT_JSON_DEPTH: usize = 16;
@@ -606,6 +702,19 @@ pub fn parse_jwt_unverified(token: &str) -> Result<ParsedJwt, String> {
     };
     if hdr_obj.contains_key("crit") {
         return Err("unsupported JWS 'crit' header extension".into());
+    }
+    if let Some(b64) = hdr_obj.get("b64")
+        && b64.as_bool() != Some(true)
+    {
+        return Err(
+            "unsupported JWS 'b64' header extension (RFC 7797 unencoded payloads are rejected)"
+                .into(),
+        );
+    }
+    if let Some(kid_val) = hdr_obj.get("kid")
+        && !kid_val.is_string()
+    {
+        return Err("JWT header 'kid' must be a string when present".into());
     }
     let header: JwtHeader =
         serde_json::from_value(hdr_val).map_err(|_| "invalid fields in JWT header")?;
@@ -820,9 +929,13 @@ pub fn validate_oidc_id_token_claims(
 ///
 /// Security invariants:
 /// - Maps ONLY `ML-DSA-87` -> `AKP` and `PS384`/`RS384`/`RS256` -> `RSA` (zero classical ECC).
+/// - Requires exact `alg` (`"ML-DSA-87"`) on `AKP` keys per RFC 9964 §3.
+/// - Rejects keys whose `alg` conflicts with `alg`, whose `use` is present and != `"sig"`,
+///   or whose `key_ops` is present and does not contain `"verify"`.
+/// - Distinguishes absent `kid` from explicit `null` or non-string `kid` (rejecting non-string `kid`).
 /// - When `kid` is `Some(req_kid)`, NEVER falls back to a key without `kid`.
-/// - Rejects keys whose `alg` conflicts with `alg` or whose `use` is present and != `"sig"`.
-/// - Strips all private key components (`priv`, `d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`).
+/// - Enforces minimum 2048-bit RSA modulus (`MIN_RSA_MODULUS_BITS`) on `RSA` candidates.
+/// - Strips all private/symmetric key components (`priv`, `d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`, `k`).
 /// - Enforces bounded candidate count (`<= MAX_JWKS_CANDIDATES` = 8).
 pub fn select_jwks_candidates(jwks: &Value, kid: Option<&str>, alg: &str) -> Vec<Value> {
     let list: Vec<Value> = if let Some(keys) = jwks.get("keys").and_then(Value::as_array) {
@@ -838,20 +951,43 @@ pub fn select_jwks_candidates(jwks: &Value, kid: Option<&str>, alg: &str) -> Vec
         _ => return Vec::new(),
     };
     list.into_iter()
+        .filter(Value::is_object)
         .filter(|k| k.get("kty").and_then(Value::as_str) == Some(expected_kty))
-        .filter(|k| match k.get("alg") {
-            None => true,
-            Some(Value::String(a)) => a == alg,
-            Some(_) => false,
+        .filter(|k| {
+            if expected_kty == "AKP" {
+                k.get("alg").and_then(Value::as_str) == Some(alg)
+            } else {
+                match k.get("alg") {
+                    None => true,
+                    Some(Value::String(a)) => a == alg,
+                    Some(_) => false,
+                }
+            }
         })
         .filter(|k| match k.get("use") {
             None => true,
             Some(Value::String(u)) => u == "sig",
             Some(_) => false,
         })
-        .filter(|k| match kid {
-            Some(req_kid) => k.get("kid").and_then(Value::as_str) == Some(req_kid),
+        .filter(|k| match k.get("key_ops") {
             None => true,
+            Some(Value::Array(ops)) => {
+                ops.iter().all(Value::is_string)
+                    && ops.iter().any(|op| op.as_str() == Some("verify"))
+            }
+            Some(_) => false,
+        })
+        .filter(|k| match k.get("kid") {
+            None => kid.is_none(),
+            Some(Value::String(k_kid)) => kid.is_none_or(|req_kid| k_kid == req_kid),
+            Some(_) => false,
+        })
+        .filter(|k| {
+            if expected_kty == "RSA" {
+                rsa_jwk_modulus_bits(k).is_some_and(|bits| bits >= MIN_RSA_MODULUS_BITS)
+            } else {
+                true
+            }
         })
         .take(MAX_JWKS_CANDIDATES)
         .map(|mut k| {
@@ -1032,10 +1168,13 @@ mod tests {
     fn jwks_selection_strips_private_fields_enforces_exact_kid_and_caps_candidates() {
         assert_eq!(MAX_JWKS_BYTES, 128 * 1024);
         assert_eq!(MAX_JWKS_CANDIDATES, 8);
+        let mut rsa_2048 = vec![0x01u8; 256];
+        rsa_2048[0] = 0x80; // Exact 2048-bit modulus (MSB set in byte 0).
+        let rsa_2048_n = URL_SAFE_NO_PAD.encode(&rsa_2048);
         let jwks = json!({
             "keys": [
                 {"kty": "AKP", "alg": "ML-DSA-87", "kid": "k1", "pub": "pub1", "priv": "SECRET"},
-                {"kty": "RSA", "kid": "k2", "n": "nnn", "e": "AQAB", "d": "D", "p": "P", "q": "Q", "dp": "DP", "dq": "DQ", "qi": "QI"},
+                {"kty": "RSA", "kid": "k2", "n": rsa_2048_n, "e": "AQAB", "d": "D", "p": "P", "q": "Q", "dp": "DP", "dq": "DQ", "qi": "QI", "k": "SYM"},
                 {"kty": "OKP", "crv": "Ed25519", "kid": "k3", "x": "edpub"},
                 {"kty": "EC", "crv": "P-256", "kid": "k4", "x": "ex", "y": "ey"},
                 {"kty": "AKP", "alg": "ML-DSA-87", "pub": "nokid-pub"}
@@ -1044,6 +1183,7 @@ mod tests {
         assert!(jwk_has_private_fields(&jwks["keys"][0]));
         assert!(jwk_has_private_fields(&jwks["keys"][1]));
         assert!(!jwk_has_private_fields(&jwks["keys"][4]));
+        assert!(jwks_has_private_fields(&jwks));
 
         // Exact kid match NEVER falls back to keyless AKP entry!
         let found = select_jwks_candidates(&jwks, Some("k1"), "ML-DSA-87");
@@ -1063,7 +1203,7 @@ mod tests {
             for priv_key in FORBIDDEN_JWK_PRIVATE_FIELDS {
                 assert!(rsa[0].get(priv_key).is_none(), "RSA private field {priv_key} leaked");
             }
-            assert_eq!(rsa[0]["n"], "nnn");
+            assert_eq!(rsa[0]["n"], rsa_2048_n);
         }
 
         // Single standalone AKP JWK object (not wrapped in `{ "keys": [...] }`).
@@ -1083,6 +1223,117 @@ mod tests {
             select_jwks_candidates(&json!({"keys": many_keys}), None, "ML-DSA-87").len(),
             MAX_JWKS_CANDIDATES
         );
+    }
+
+    #[test]
+    fn m5_m6_hardening_rejects_missing_akp_alg_bad_key_ops_null_kid_b64_false_short_rsa_and_private_jwks() {
+        // RFC 7797 §7: reject `b64: false` and any non-true `b64`.
+        for bad_b64 in [json!(false), json!(null), json!("false"), json!(0)] {
+            let tok = make_jwt(
+                json!({"alg": "ML-DSA-87", "kid": "k1", "b64": bad_b64}),
+                json!({"iss": "https://a", "sub": "u", "exp": 2000u64}),
+            );
+            assert!(parse_jwt_unverified(&tok).is_err(), "b64={bad_b64} must be rejected");
+        }
+        let ok_b64 = make_jwt(
+            json!({"alg": "ML-DSA-87", "kid": "k1", "b64": true}),
+            json!({"iss": "https://a", "sub": "u", "exp": 2000u64}),
+        );
+        assert!(parse_jwt_unverified(&ok_b64).is_ok());
+
+        // Present explicit null or non-string `kid` in JWT header must be rejected (distinguished from absent).
+        for bad_kid in [json!(null), json!(123), json!(true), json!(["k1"])] {
+            let tok = make_jwt(
+                json!({"alg": "ML-DSA-87", "kid": bad_kid}),
+                json!({"iss": "https://a", "sub": "u", "exp": 2000u64}),
+            );
+            assert!(parse_jwt_unverified(&tok).is_err(), "header kid={bad_kid} must be rejected");
+        }
+        let absent_kid = make_jwt(
+            json!({"alg": "ML-DSA-87"}),
+            json!({"iss": "https://a", "sub": "u", "exp": 2000u64}),
+        );
+        assert!(parse_jwt_unverified(&absent_kid).unwrap().header.kid.is_none());
+
+        // RFC 9964 §3: AKP candidate MUST specify exact `"alg": "ML-DSA-87"`.
+        let akp_no_alg = json!({"keys": [{"kty": "AKP", "kid": "k1", "pub": "p"}]});
+        assert!(select_jwks_candidates(&akp_no_alg, Some("k1"), "ML-DSA-87").is_empty());
+        assert!(select_jwks_candidates(&akp_no_alg, None, "ML-DSA-87").is_empty());
+        let akp_wrong_alg = json!({"keys": [{"kty": "AKP", "alg": "ML-DSA-65", "kid": "k1", "pub": "p"}]});
+        assert!(select_jwks_candidates(&akp_wrong_alg, Some("k1"), "ML-DSA-87").is_empty());
+
+        // `key_ops`: when present, must be array of strings containing `"verify"`.
+        for bad_ops in [
+            json!([]),
+            json!(["sign"]),
+            json!(["encrypt", "wrapKey"]),
+            json!("verify"),
+            json!(null),
+            json!(["verify", 42]),
+        ] {
+            let jwks = json!({"keys": [{"kty": "AKP", "alg": "ML-DSA-87", "pub": "p", "key_ops": bad_ops}]});
+            assert!(
+                select_jwks_candidates(&jwks, None, "ML-DSA-87").is_empty(),
+                "key_ops={bad_ops} must be rejected"
+            );
+        }
+        let ok_ops = json!({"keys": [{"kty": "AKP", "alg": "ML-DSA-87", "pub": "p", "key_ops": ["verify"]}]});
+        assert_eq!(select_jwks_candidates(&ok_ops, None, "ML-DSA-87").len(), 1);
+
+        // Present explicit null or non-string `kid` on JWK must be rejected even when JWT omits `kid`.
+        for bad_kid in [json!(null), json!(99), json!({})] {
+            let jwks = json!({"keys": [{"kty": "AKP", "alg": "ML-DSA-87", "pub": "p", "kid": bad_kid}]});
+            assert!(
+                select_jwks_candidates(&jwks, None, "ML-DSA-87").is_empty(),
+                "JWK kid={bad_kid} must be rejected"
+            );
+        }
+
+        // RSA modulus minimum 2048 bits (including leading-zero-padded <2048-bit moduli).
+        let mut n_1024 = vec![0x01u8; 128];
+        n_1024[0] = 0x80;
+        let mut n_2047 = vec![0xffu8; 256];
+        n_2047[0] = 0x7f; // 2047 bits!
+        let mut n_2047_padded = vec![0x00u8; 257];
+        n_2047_padded[1] = 0x7f; // Leading zero byte + 2047 bits!
+        let mut n_2048 = vec![0x00u8; 256];
+        n_2048[0] = 0x80; // Exact 2048 bits!
+        let mut n_3072 = vec![0x01u8; 384];
+        n_3072[0] = 0x80; // 3072 bits!
+
+        assert_eq!(rsa_jwk_modulus_bits(&json!({"n": URL_SAFE_NO_PAD.encode(&n_1024)})), Some(1024));
+        assert_eq!(rsa_jwk_modulus_bits(&json!({"n": URL_SAFE_NO_PAD.encode(&n_2047)})), Some(2047));
+        assert_eq!(rsa_jwk_modulus_bits(&json!({"n": URL_SAFE_NO_PAD.encode(&n_2047_padded)})), Some(2047));
+        assert_eq!(rsa_jwk_modulus_bits(&json!({"n": URL_SAFE_NO_PAD.encode(&n_2048)})), Some(2048));
+        assert_eq!(rsa_jwk_modulus_bits(&json!({"n": URL_SAFE_NO_PAD.encode(&n_3072)})), Some(3072));
+
+        for weak in [&n_1024, &n_2047, &n_2047_padded] {
+            let jwks = json!({"keys": [{"kty": "RSA", "kid": "r", "n": URL_SAFE_NO_PAD.encode(weak), "e": "AQAB"}]});
+            assert!(select_jwks_candidates(&jwks, Some("r"), "RS256").is_empty());
+            assert!(select_jwks_candidates(&jwks, Some("r"), "PS384").is_empty());
+        }
+        for strong in [&n_2048, &n_3072] {
+            let jwks = json!({"keys": [{"kty": "RSA", "kid": "r", "n": URL_SAFE_NO_PAD.encode(strong), "e": "AQAB", "key_ops": ["verify"]}]});
+            assert_eq!(select_jwks_candidates(&jwks, Some("r"), "RS256").len(), 1);
+            assert_eq!(select_jwks_candidates(&jwks, Some("r"), "PS384").len(), 1);
+        }
+
+        // Static JWKS validation rejects ALL private/symmetric JWK fields (`d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`, `priv`, `k`).
+        for field in ["d", "p", "q", "dp", "dq", "qi", "oth", "priv", "k"] {
+            let mut key = json!({"kty": "AKP", "alg": "ML-DSA-87", "pub": "abc"});
+            key[field] = json!("secret");
+            assert!(jwk_has_private_fields(&key), "missing private check for {field}");
+            assert!(validate_public_static_jwks(&key).is_err(), "standalone JWK with {field} must fail");
+            assert!(
+                validate_public_static_jwks(&json!({"keys": [key]})).is_err(),
+                "JWKS entry with {field} must fail"
+            );
+        }
+        assert!(validate_public_static_jwks(&json!({"keys": [{"kty": "AKP", "alg": "ML-DSA-87", "pub": "abc"}]})).is_ok());
+        assert!(validate_public_static_jwks(&json!({"keys": []})).is_ok());
+        assert!(validate_public_static_jwks(&json!("not-an-object")).is_err());
+        assert!(validate_public_static_jwks(&json!({"keys": "not-an-array"})).is_err());
+        assert!(validate_public_static_jwks(&json!({"keys": [123]})).is_err());
     }
 
     #[test]

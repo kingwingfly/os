@@ -1340,6 +1340,35 @@ async fn fork_error(
     Ok(api::errno_reply(&error.into()))
 }
 
+pub(crate) fn cloud_pats_list_db(
+    db: &Db,
+    proc_token: Option<&str>,
+    auth_header: Option<&str>,
+    session_key: Option<&str>,
+) -> Reply {
+    crate::api::pat_list_reply(db, proc_token, auth_header, session_key)
+}
+
+pub(crate) fn cloud_pats_create_db(
+    db: &mut Db,
+    proc_token: Option<&str>,
+    auth_header: Option<&str>,
+    session_key: Option<&str>,
+    req: os_cloud_iam::identity::CreatePatReq,
+) -> Reply {
+    crate::api::pat_create_reply(db, proc_token, auth_header, session_key, req)
+}
+
+pub(crate) fn cloud_pats_revoke_db(
+    db: &mut Db,
+    proc_token: Option<&str>,
+    auth_header: Option<&str>,
+    session_key: Option<&str>,
+    pat_id: &str,
+) -> Reply {
+    crate::api::pat_revoke_reply(db, proc_token, auth_header, session_key, pat_id)
+}
+
 pub async fn handle(
     req: &mut Request,
     env: &Env,
@@ -1424,26 +1453,15 @@ pub async fn handle(
         });
     }
 
-    // GET / POST /api/cloud/pats & DELETE /api/cloud/pats/:id (Personal Access Tokens)
+    // GET / POST /api/cloud/pats & DELETE /api/cloud/pats/:id (Personal Access Tokens — B1:
+    // MUST require an interactive browser session cookie; scoped process credentials & bearer
+    // tokens are strictly rejected with HTTP 403 on create, list, and revoke).
     if segs.as_slice() == ["pats"] {
+        let auth_hdr = req.headers().get("Authorization")?;
         match method {
             Method::Get => {
                 return api::run(state, move |db| {
-                    let caller = match resolve_api_caller(
-                        db,
-                        proc_token.as_deref(),
-                        instance_id.as_deref(),
-                        key.as_deref(),
-                        guest.as_deref(),
-                    ) {
-                        Ok(Some(c)) => c,
-                        Ok(None) => return Reply::error("Sign in to Cloud first", 401),
-                        Err(r) => return r,
-                    };
-                    if caller.sa_principal.is_some() {
-                        return Reply::error("Service accounts may not manage user PATs", 403);
-                    }
-                    crate::api::list_pats_db(db, caller.uid)
+                    cloud_pats_list_db(db, proc_token.as_deref(), auth_hdr.as_deref(), key.as_deref())
                 });
             }
             Method::Post => {
@@ -1453,44 +1471,29 @@ pub async fn handle(
                     Err(r) => return Ok(r),
                 };
                 return api::run(state, move |db| {
-                    let caller = match resolve_api_caller(
+                    cloud_pats_create_db(
                         db,
                         proc_token.as_deref(),
-                        instance_id.as_deref(),
+                        auth_hdr.as_deref(),
                         key.as_deref(),
-                        guest.as_deref(),
-                    ) {
-                        Ok(Some(c)) => c,
-                        Ok(None) => return Reply::error("Sign in to Cloud first", 401),
-                        Err(r) => return r,
-                    };
-                    if caller.sa_principal.is_some() {
-                        return Reply::error("Service accounts may not create user PATs", 403);
-                    }
-                    crate::api::create_pat_db(db, caller.uid, parsed)
+                        parsed,
+                    )
                 });
             }
             _ => return Ok(Reply::error("Method not allowed", 405)),
         }
     }
     if method == Method::Delete && segs.len() == 2 && segs[0] == "pats" {
+        let auth_hdr = req.headers().get("Authorization")?;
         let pat_id = segs[1].to_owned();
         return api::run(state, move |db| {
-            let caller = match resolve_api_caller(
+            cloud_pats_revoke_db(
                 db,
                 proc_token.as_deref(),
-                instance_id.as_deref(),
+                auth_hdr.as_deref(),
                 key.as_deref(),
-                guest.as_deref(),
-            ) {
-                Ok(Some(c)) => c,
-                Ok(None) => return Reply::error("Sign in to Cloud first", 401),
-                Err(r) => return r,
-            };
-            if caller.sa_principal.is_some() {
-                return Reply::error("Service accounts may not revoke user PATs", 403);
-            }
-            crate::api::revoke_pat_db(db, caller.uid, &pat_id)
+                &pat_id,
+            )
         });
     }
 
@@ -3438,5 +3441,92 @@ mod security_tests {
         scope.org_id = None;
         iam::stamp_epoch(&db, &mut scope).unwrap();
         assert_eq!(scope.policy_epoch, None);
+    }
+
+    #[test]
+    fn cloud_pats_route_requires_interactive_session_and_rejects_scoped_process_credentials() {
+        let mut db = Db::test_authority();
+        test_sql::user(&mut db, 7, "alice");
+        // Live browser session `sid` + scoped read-only process credential `secret`.
+        let ro_scope = RemoteScope {
+            registry_pull: true,
+            registry_push: false,
+            registry_repos: vec!["org/readonly".into()],
+            ..Default::default()
+        };
+        test_sql::browser(&mut db, 7, &ro_scope);
+        assert!(creds::resolve_service_cred(&db, "secret", true, "session.sid").is_some());
+
+        // Interactive browser session (no process token, no Authorization header) succeeds.
+        let created = cloud_pats_create_db(
+            &mut db,
+            None,
+            None,
+            Some("sid"),
+            os_cloud_iam::identity::CreatePatReq {
+                label: "interactive-pat".into(),
+                ttl_secs: Some(600),
+                scope: None,
+            },
+        );
+        assert_eq!(created.status, 201);
+        let pat_id = created.body["pat"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(cloud_pats_list_db(&db, None, None, Some("sid")).status, 200);
+
+        // Scoped process credential (both with and without browser cookie) MUST be rejected with 403
+        // on create, list, AND revoke!
+        for cookie in [None, Some("sid")] {
+            for proc_tok in [Some("secret"), Some("")] {
+                let c = cloud_pats_create_db(
+                    &mut db,
+                    proc_tok,
+                    None,
+                    cookie,
+                    os_cloud_iam::identity::CreatePatReq {
+                        label: "escalated".into(),
+                        ttl_secs: None,
+                        scope: None,
+                    },
+                );
+                assert_eq!(c.status, 403);
+                assert_eq!(cloud_pats_list_db(&db, proc_tok, None, cookie).status, 403);
+                assert_eq!(
+                    cloud_pats_revoke_db(&mut db, proc_tok, None, cookie, &pat_id).status,
+                    403
+                );
+            }
+            // Authorization bearer header MUST also be rejected with 403!
+            assert_eq!(
+                cloud_pats_create_db(
+                    &mut db,
+                    None,
+                    Some("Bearer os_pat_xyz"),
+                    cookie,
+                    os_cloud_iam::identity::CreatePatReq {
+                        label: "bearer".into(),
+                        ttl_secs: None,
+                        scope: None,
+                    },
+                )
+                .status,
+                403
+            );
+            assert_eq!(
+                cloud_pats_list_db(&db, None, Some("Bearer os_pat_xyz"), cookie).status,
+                403
+            );
+            assert_eq!(
+                cloud_pats_revoke_db(&mut db, None, Some("Bearer os_pat_xyz"), cookie, &pat_id)
+                    .status,
+                403
+            );
+        }
+
+        // Unauthenticated / expired / locked user gets 401.
+        assert_eq!(cloud_pats_list_db(&db, None, None, None).status, 401);
+        assert_eq!(
+            cloud_pats_revoke_db(&mut db, None, None, Some("sid"), &pat_id).status,
+            200
+        );
     }
 }

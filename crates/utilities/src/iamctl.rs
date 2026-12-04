@@ -1027,27 +1027,63 @@ fn load_sa_private_jwk(path: &str) -> Result<(pqc_auth::SaPrivateJwk, Option<Str
     }
 }
 
-fn write_private_key_file(path: &str, contents: &[u8]) -> Result<(), String> {
+/// Atomically create a new private key file (`O_CREAT | O_EXCL`) with mode `0600` at creation
+/// time so the file is never world-readable even briefly and never clobbers an existing file
+/// (matching `cryptsetup.rs::create_new_private_image`, Codex H8).
+fn create_new_private_key_file(path: &str) -> Result<std::fs::File, String> {
     #[cfg(unix)]
     {
-        use std::io::Write as _;
         use std::os::unix::fs::OpenOptionsExt as _;
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
+        std::fs::OpenOptions::new()
+            .read(true)
             .write(true)
+            .create_new(true)
             .mode(0o600)
             .open(path)
-            .map_err(|e| format!("cannot write SA key file '{path}': {e}"))?;
-        f.write_all(contents)
-            .map_err(|e| format!("cannot write SA key file '{path}': {e}"))?;
-        Ok(())
+            .map_err(|e| format!("cannot create SA key file '{path}': {e}"))
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "wasi")]
     {
-        std::fs::write(path, contents)
-            .map_err(|e| format!("cannot write SA key file '{path}': {e}"))
+        // Restrict creation umask to `0177` around `O_CREAT | O_EXCL` so WASI `path_open`
+        // atomically creates the key file with mode `0600` (`0666 & !0177`).
+        let prev = os_posix::umask(0o177);
+        let res = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|e| format!("cannot create SA key file '{path}': {e}"));
+        os_posix::umask(prev);
+        res
     }
+    #[cfg(not(any(unix, target_os = "wasi")))]
+    {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|e| format!("cannot create SA key file '{path}': {e}"))
+    }
+}
+
+/// Build the stdout JSON payload for `iamctl sa key create`: when `--out` is provided, return
+/// ONLY public metadata and the output path — NEVER emit private key material on stdout (H8).
+fn sa_key_create_public_summary(
+    resp: &Value,
+    kp: &pqc_auth::SaGeneratedKeypair,
+    out_path: &str,
+) -> Value {
+    json!({
+        "sa_id": resp["sa_id"],
+        "sa_email": resp["sa_email"],
+        "kid": kp.kid,
+        "algorithm": "ML-DSA-87",
+        "key": resp["key"],
+        "public_jwk": kp.public_jwk,
+        "kem_public_key_b64": kp.kem_public_key_b64,
+        "out": out_path,
+    })
 }
 
 fn parse_bool_flag(raw: &str, name: &str) -> Result<bool, String> {
@@ -1315,10 +1351,34 @@ fn cmd_sa(args: &[String], as_json: bool) -> Result<(), String> {
                         other => return Err(format!("unknown option '{other}'")),
                     }
                 }
+                // Validate API path and exclusively create `--out` with mode `0600` (`O_CREAT | O_EXCL`)
+                // BEFORE sending the registration request to the server (H8).
+                let api_path = cloud_path(&["orgs", org, "service-accounts", sa, "keys"])?;
+                let mut out_file = match out_path.as_deref() {
+                    Some(p) => Some((p.to_owned(), create_new_private_key_file(p)?)),
+                    None => None,
+                };
                 // Generate RFC 9964 ML-DSA-87 + ML-KEM-1024 keypair LOCALLY; NEVER send private fields!
-                let kp = pqc_auth::generate_sa_keypair()?;
-                let pub_jwk_val =
-                    serde_json::to_value(&kp.public_jwk).map_err(|e| e.to_string())?;
+                let kp = match pqc_auth::generate_sa_keypair() {
+                    Ok(kp) => kp,
+                    Err(e) => {
+                        if let Some((p, f)) = out_file.take() {
+                            drop(f);
+                            let _ = std::fs::remove_file(&p);
+                        }
+                        return Err(e);
+                    }
+                };
+                let pub_jwk_val = match serde_json::to_value(&kp.public_jwk) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if let Some((p, f)) = out_file.take() {
+                            drop(f);
+                            let _ = std::fs::remove_file(&p);
+                        }
+                        return Err(e.to_string());
+                    }
+                };
                 let req_body = json!({
                     "public_jwk": pub_jwk_val,
                     "kem_public_key_b64": kp.kem_public_key_b64,
@@ -1326,11 +1386,17 @@ fn cmd_sa(args: &[String], as_json: bool) -> Result<(), String> {
                     "expires_at": expires_at,
                     "ttl_secs": ttl,
                 });
-                let resp = check_status(cloud_api(
-                    "POST",
-                    &cloud_path(&["orgs", org, "service-accounts", sa, "keys"])?,
-                    Some(req_body),
-                )?)?;
+                let resp = match cloud_api("POST", &api_path, Some(req_body)).and_then(check_status)
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        if let Some((p, f)) = out_file.take() {
+                            drop(f);
+                            let _ = std::fs::remove_file(&p);
+                        }
+                        return Err(e);
+                    }
+                };
                 let bundle = json!({
                     "sa_id": resp["sa_id"],
                     "sa_email": resp["sa_email"],
@@ -1342,20 +1408,37 @@ fn cmd_sa(args: &[String], as_json: bool) -> Result<(), String> {
                     "kem_public_key_b64": kp.kem_public_key_b64,
                     "kem_seed_b64": kp.kem_seed_b64,
                 });
-                if let Some(ref p) = out_path {
-                    let serialized =
-                        serde_json::to_vec_pretty(&bundle).map_err(|e| e.to_string())?;
-                    write_private_key_file(p, &serialized)?;
+                if let Some((p, mut f)) = out_file.take() {
+                    use std::io::Write as _;
+                    use zeroize::Zeroize as _;
+                    let mut serialized = match serde_json::to_vec_pretty(&bundle) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            drop(f);
+                            let _ = std::fs::remove_file(&p);
+                            return Err(e.to_string());
+                        }
+                    };
+                    let write_res = f.write_all(&serialized).and_then(|()| f.flush());
+                    serialized.zeroize();
+                    if let Err(e) = write_res {
+                        drop(f);
+                        let _ = std::fs::remove_file(&p);
+                        return Err(format!("cannot write SA key file '{p}': {e}"));
+                    }
+                    // When `--out` is passed (even with `--json`), output ONLY public metadata
+                    // and the output path on stdout — NEVER emit private key fields (H8).
+                    if as_json {
+                        let public_out = sa_key_create_public_summary(&resp, &kp, &p);
+                        return print_json(&public_out);
+                    }
+                    println!(
+                        "Registered client-generated ML-DSA-87 SA key kid={} (saved private bundle to {})",
+                        kp.kid, p
+                    );
+                    return Ok(());
                 }
-                if as_json || out_path.is_none() {
-                    return print_json(&bundle);
-                }
-                println!(
-                    "Registered client-generated ML-DSA-87 SA key kid={} (saved private bundle to {})",
-                    kp.kid,
-                    out_path.as_deref().unwrap_or("")
-                );
-                Ok(())
+                print_json(&bundle)
             }
             Some("revoke") => {
                 let org = args.get(2).ok_or("usage: iamctl sa key revoke <ORG> <SA> <KID>")?;
@@ -2076,6 +2159,7 @@ mod tests {
             "iamctl-sa-key-test-{}.json",
             std::process::id()
         ));
+        let _ = std::fs::remove_file(&out_file);
         let out_str = out_file.to_string_lossy().into_owned();
         let reqs = with_mock(
             vec![
@@ -2219,5 +2303,101 @@ mod tests {
             reqs[3].body.as_ref().unwrap()["allow_classical_rsa"],
             json!(false)
         );
+    }
+
+    #[test]
+    fn h8_sa_key_out_creates_0600_exclusively_before_rpc_cleans_up_on_error_and_hides_secrets() {
+        let base = std::env::temp_dir().join(format!(
+            "iamctl-h8-test-{}",
+            std::process::id()
+        ));
+        let existing = base.with_extension("existing.json");
+        let failed = base.with_extension("failed.json");
+        let ok_out = base.with_extension("ok.json");
+        for p in [&existing, &failed, &ok_out] {
+            let _ = std::fs::remove_file(p);
+        }
+
+        // 1. Existing file MUST fail before sending any RPC and MUST NOT be overwritten!
+        std::fs::write(&existing, b"keep-me").unwrap();
+        let existing_str = existing.to_string_lossy().into_owned();
+        let reqs_existing = with_mock(vec![], || {
+            let err = dispatch(
+                &s(&["sa", "key", "create", "acme", "bot", "--out", &existing_str]),
+                true,
+            )
+            .unwrap_err();
+            assert!(err.contains("cannot create SA key file"));
+        });
+        assert!(reqs_existing.is_empty(), "existing --out must fail BEFORE RPC");
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep-me");
+
+        // 2. Server registration failure MUST remove the newly created `--out` file!
+        let failed_str = failed.to_string_lossy().into_owned();
+        let reqs_failed = with_mock(
+            vec![Ok(CloudApiIoctlResp {
+                status: 403,
+                body: json!({ "error": "disable_sa_key_creation" }),
+            })],
+            || {
+                let err = dispatch(
+                    &s(&["sa", "key", "create", "acme", "bot", "--out", &failed_str]),
+                    true,
+                )
+                .unwrap_err();
+                assert!(err.contains("403"));
+            },
+        );
+        assert_eq!(reqs_failed.len(), 1);
+        assert!(
+            !failed.exists(),
+            "newly created --out file must be removed when registration fails"
+        );
+
+        // 3. Successful `--out --json` creates file with mode 0600 containing private bundle,
+        //    while public summary payload omits all private key fields!
+        let ok_str = ok_out.to_string_lossy().into_owned();
+        let mock_resp = json!({
+            "sa_id": "sa:acme:bot",
+            "sa_email": "bot@acme.sa.os",
+            "key": { "kid": "k1", "algorithm": "ML-DSA-87" }
+        });
+        let reqs_ok = with_mock(
+            vec![Ok(CloudApiIoctlResp {
+                status: 201,
+                body: mock_resp.clone(),
+            })],
+            || {
+                dispatch(
+                    &s(&["sa", "key", "create", "acme", "bot", "--out", &ok_str]),
+                    true,
+                )
+                .unwrap();
+            },
+        );
+        assert_eq!(reqs_ok.len(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&ok_out).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "private key file must be created with mode 0600");
+        }
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(&ok_out).unwrap()).unwrap();
+        assert!(written.get("private_jwk").is_some());
+        assert!(written.get("kem_seed_b64").is_some());
+
+        // Verify stdout JSON summary for `--out --json` NEVER includes private key fields.
+        let kp = pqc_auth::generate_sa_keypair().unwrap();
+        let summary = sa_key_create_public_summary(&mock_resp, &kp, &ok_str);
+        assert_eq!(summary["out"], json!(ok_str));
+        assert_eq!(summary["kid"], json!(kp.kid));
+        assert!(summary.get("private_jwk").is_none());
+        assert!(summary.get("kem_seed_b64").is_none());
+        assert!(summary["public_jwk"].get("priv").is_none());
+
+        for p in [&existing, &failed, &ok_out] {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }

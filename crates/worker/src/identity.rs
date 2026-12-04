@@ -19,16 +19,17 @@ use os_cloud_iam::{
         AUDIT_DEFAULT_LIMIT, AUDIT_MAX_LIMIT, AuditEventRecord, CreateSaKeyReq,
         CreateServiceAccountReq, CreateWorkloadIdentityReq, ImpersonateSaReq,
         InstanceOidcProviderConfig, JWT_ALG_ML_DSA_87, LinkedOidcIdentityRecord, MAX_JWKS_BYTES,
-        MAX_JWKS_CANDIDATES, MAX_SA_KEY_LABEL_LEN, OidcExchangeReq, OrgOidcProviderRecord,
-        OrgSecurityPolicyRecord, PatchServiceAccountReq, PublicOidcProviderInfo,
-        SA_TOKEN_DEFAULT_TTL_SECS, SA_TOKEN_MAX_TTL_SECS, SaTokenExchangeReq,
-        ServiceAccountKeyRecord, ServiceAccountRecord, UpdateOrgSecurityPolicyReq,
-        UpsertOrgOidcProviderReq, WorkloadIdentityBindingRecord, WorkloadTokenExchangeReq,
-        checked_sa_posix_uid, clamp_audit_detail, email_matches_domain, jwk_has_private_fields,
-        jwt_alg_allowed, parse_jwt_unverified, sa_email_for, sa_id_for, sa_principal_for,
-        sanitize_oidc_username, select_jwks_candidates, valid_domain, valid_issuer_url,
-        valid_subject_pattern, valid_workload_provider_kind, validate_jwt_claims,
-        validate_oidc_id_token_claims, workload_subject_matches,
+        MAX_JWKS_CANDIDATES, MAX_SA_KEY_LABEL_LEN, MIN_RSA_MODULUS_BITS, OidcExchangeReq,
+        OrgOidcProviderRecord, OrgSecurityPolicyRecord, PatchOrgOidcProviderReq,
+        PatchServiceAccountReq, PublicOidcProviderInfo, SA_TOKEN_DEFAULT_TTL_SECS,
+        SA_TOKEN_MAX_TTL_SECS, SaTokenExchangeReq, ServiceAccountKeyRecord, ServiceAccountRecord,
+        UpdateOrgSecurityPolicyReq, UpsertOrgOidcProviderReq, WorkloadIdentityBindingRecord,
+        WorkloadTokenExchangeReq, checked_sa_posix_uid, clamp_audit_detail, email_matches_domain,
+        jwk_has_private_fields, jwt_alg_allowed, parse_json_no_dup_keys, parse_jwt_unverified,
+        rsa_jwk_modulus_bits, sa_email_for, sa_id_for, sa_principal_for, sanitize_oidc_username,
+        select_jwks_candidates, valid_domain, valid_issuer_url, valid_subject_pattern,
+        valid_workload_provider_kind, validate_jwt_claims, validate_oidc_id_token_claims,
+        validate_public_static_jwks, workload_subject_matches,
     },
 };
 use os_core::permissions::{GUEST, Id, Node, Store, User, is_guest_id};
@@ -74,6 +75,9 @@ export async function verifyJwtJwk(jwkJson, alg, signingInput, sigB64Url) {
       return false;
     }
     const key = await crypto.subtle.importKey('jwk', jwk, keyAlg, false, ['verify']);
+    if (!key?.algorithm || typeof key.algorithm.modulusLength !== 'number' || key.algorithm.modulusLength < 2048) {
+      return false;
+    }
     return Boolean(await crypto.subtle.verify(verifyAlg, key, sig, data));
   } catch (_) {
     return false;
@@ -94,10 +98,21 @@ fn verify_ml_dsa_87_jwk(jwk: &Value, signing_input: &str, sig_b64: &str) -> bool
     if jwk.get("kty").and_then(Value::as_str) != Some("AKP") {
         return false;
     }
-    if let Some(kalg) = jwk.get("alg").and_then(Value::as_str)
-        && kalg != JWT_ALG_ML_DSA_87
+    if jwk.get("alg").and_then(Value::as_str) != Some(JWT_ALG_ML_DSA_87) {
+        return false;
+    }
+    if let Some(u) = jwk.get("use")
+        && u.as_str() != Some("sig")
     {
         return false;
+    }
+    if let Some(ops) = jwk.get("key_ops") {
+        let Some(arr) = ops.as_array() else {
+            return false;
+        };
+        if !arr.iter().all(Value::is_string) || !arr.iter().any(|v| v.as_str() == Some("verify")) {
+            return false;
+        }
     }
     let Some(pub_b64) = jwk.get("pub").and_then(Value::as_str) else {
         return false;
@@ -115,6 +130,9 @@ async fn verify_jwt_signature_against_jwk(
         return verify_ml_dsa_87_jwk(jwk, signing_input, sig_b64);
     }
     if !matches!(alg, "PS384" | "RS384" | "RS256") {
+        return false;
+    }
+    if rsa_jwk_modulus_bits(jwk).is_none_or(|bits| bits < MIN_RSA_MODULUS_BITS) {
         return false;
     }
     #[cfg(target_arch = "wasm32")]
@@ -176,7 +194,7 @@ async fn resolve_jwks(static_jwks: Option<&str>, jwks_url: Option<&str>) -> Opti
     use futures_util::StreamExt;
     if let Some(raw) = static_jwks.filter(|s| !s.trim().is_empty()) {
         return (raw.len() <= MAX_JWKS_BYTES)
-            .then(|| serde_json::from_str(raw).ok())
+            .then(|| parse_json_no_dup_keys(raw.as_bytes()).ok())
             .flatten();
     }
     let url = jwks_url.filter(|url| valid_issuer_url(url))?;
@@ -198,7 +216,7 @@ async fn resolve_jwks(static_jwks: Option<&str>, jwks_url: Option<&str>) -> Opti
         let chunk = chunk.ok()?;
         append_jwks_chunk(&mut bytes, &chunk)?;
     }
-    serde_json::from_slice(&bytes).ok()
+    parse_json_no_dup_keys(&bytes).ok()
 }
 
 async fn verify_jwt_with_jwks(
@@ -1851,12 +1869,15 @@ pub async fn handle_top_route(
                 sess_body["provider"] = json!(resolved.scope_label);
                 sess_body["provisioned"] = json!(provisioned);
                 sess_body["synced_groups"] = json!(synced_groups);
-                if let Some(pqc) = db.user_pqc_keys(uid) {
-                    sess_body["user_id"] = json!(pqc.user_id);
-                    sess_body["key_version"] = json!(pqc.key_version);
-                    sess_body["keyless"] = json!(pqc.keyless);
-                    sess_body["ml_kem_1024_pk_b64"] = json!(pqc.ml_kem_1024_pk_b64);
-                    sess_body["ml_dsa_87_pk_b64"] = json!(pqc.ml_dsa_87_pk_b64);
+                let pqc = crate::api::ensure_user_pqc_row(db, uid);
+                sess_body["user_id"] = json!(pqc.user_id);
+                sess_body["key_version"] = json!(pqc.key_version);
+                sess_body["keyless"] = json!(pqc.keyless);
+                sess_body["ml_kem_1024_pk_b64"] = json!(pqc.ml_kem_1024_pk_b64);
+                sess_body["ml_dsa_87_pk_b64"] = json!(pqc.ml_dsa_87_pk_b64);
+                if !pqc.keyless {
+                    sess_body["recovery_salt_b64"] =
+                        json!(crate::api::effective_recovery_salt_b64(&pqc));
                 }
                 Reply::ok(sess_body).cookie(auth::cookie(https, &session_token, auth::TTL))
             })?;
@@ -2019,6 +2040,305 @@ fn upsert_org_oidc_provider_db(
     )
 }
 
+async fn read_bounded_request_bytes(
+    req: &mut Request,
+    max_bytes: usize,
+) -> Result<std::result::Result<Vec<u8>, Reply>> {
+    if req
+        .headers()
+        .get("Content-Length")?
+        .and_then(|v| v.parse::<u64>().ok())
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Ok(Err(Reply::error(
+            "Request body exceeds 128 KiB limit",
+            413,
+        )));
+    }
+    use futures_util::StreamExt;
+    let mut out = Vec::new();
+    let Ok(mut stream) = req.stream() else {
+        return Ok(Ok(Vec::new()));
+    };
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if chunk.len() > max_bytes.saturating_sub(out.len()) {
+            return Ok(Err(Reply::error(
+                "Request body exceeds 128 KiB limit",
+                413,
+            )));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(Ok(out))
+}
+
+fn parse_strict_bounded_json<T: serde::de::DeserializeOwned>(
+    raw: &[u8],
+    max_bytes: usize,
+    invalid_msg: &str,
+) -> std::result::Result<T, Reply> {
+    if raw.len() > max_bytes {
+        return Err(Reply::error("Request body exceeds 128 KiB limit", 413));
+    }
+    let val = parse_json_no_dup_keys(raw)
+        .map_err(|e| Reply::error(&format!("{invalid_msg}: {e}"), 400))?;
+    serde_json::from_value::<T>(val).map_err(|_| Reply::error(invalid_msg, 400))
+}
+
+fn validate_and_serialize_static_jwks(
+    static_jwks: Option<&Value>,
+) -> std::result::Result<Option<String>, Reply> {
+    let Some(v) = static_jwks else {
+        return Ok(None);
+    };
+    validate_public_static_jwks(v).map_err(|e| Reply::error(&e, 400))?;
+    let s = serde_json::to_string(v)
+        .map_err(|_| Reply::error("Invalid static_jwks JSON", 400))?;
+    if s.len() > MAX_JWKS_BYTES {
+        return Err(Reply::error("static_jwks exceeds 128 KiB limit", 413));
+    }
+    Ok(Some(s))
+}
+
+fn parse_sa_key_request_bytes(raw: &[u8], now: u64) -> std::result::Result<ValidatedSaKey, Reply> {
+    let body: CreateSaKeyReq = parse_strict_bounded_json(
+        raw,
+        MAX_JWKS_BYTES,
+        "Invalid service account key registration request (client-generated public_jwk and kem_public_key_b64 are required)",
+    )?;
+    validate_create_sa_key_req(&body, now)
+}
+
+fn parse_workload_identity_request_bytes(
+    raw: &[u8],
+) -> std::result::Result<(CreateWorkloadIdentityReq, Option<String>), Reply> {
+    let body: CreateWorkloadIdentityReq = parse_strict_bounded_json(
+        raw,
+        MAX_JWKS_BYTES,
+        "Invalid workload identity binding request",
+    )?;
+    if body.audience.trim().is_empty() || !valid_workload_provider_kind(&body.provider_kind) {
+        return Err(Reply::error(
+            "provider_kind must be k8s, cf_container, or oidc",
+            400,
+        ));
+    }
+    if !valid_issuer_url(&body.issuer) {
+        return Err(Reply::error("Invalid workload identity issuer URL", 400));
+    }
+    if !valid_subject_pattern(&body.subject_pattern) {
+        return Err(Reply::error("Invalid subject_pattern", 400));
+    }
+    if let Some(ref u) = body.jwks_url
+        && (!valid_issuer_url(u) || !public_jwks_url(u))
+    {
+        return Err(Reply::error("Invalid jwks_url", 400));
+    }
+    if body.jwks_url.is_none() && body.static_jwks.is_none() {
+        return Err(Reply::error("Provide jwks_url or static_jwks", 400));
+    }
+    let static_json = validate_and_serialize_static_jwks(body.static_jwks.as_ref())?;
+    Ok((body, static_json))
+}
+
+struct ValidatedOidcProviderUpsert {
+    slug: String,
+    display_name: String,
+    issuer: String,
+    client_id: String,
+    audience: String,
+    jwks_url: Option<String>,
+    static_json: Option<String>,
+    verified_domain: Option<String>,
+    group_claim: String,
+    sync_groups: bool,
+    auto_provision: bool,
+    allow_classical_rsa: bool,
+    enabled: bool,
+}
+
+fn parse_oidc_provider_request_bytes(
+    raw: &[u8],
+) -> std::result::Result<ValidatedOidcProviderUpsert, Reply> {
+    let body: UpsertOrgOidcProviderReq =
+        parse_strict_bounded_json(raw, MAX_JWKS_BYTES, "Invalid OIDC provider request")?;
+    if !valid_slug(&body.slug) {
+        return Err(Reply::error("Invalid OIDC provider slug", 400));
+    }
+    if !valid_issuer_url(&body.issuer) {
+        return Err(Reply::error("Invalid issuer URL", 400));
+    }
+    let client_id = body.client_id.trim().to_owned();
+    if client_id.is_empty() || client_id.len() > 160 {
+        return Err(Reply::error("Invalid client_id", 400));
+    }
+    let audience = body
+        .audience
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&client_id)
+        .to_owned();
+    if let Some(ref u) = body.jwks_url
+        && (!valid_issuer_url(u) || !public_jwks_url(u))
+    {
+        return Err(Reply::error("Invalid jwks_url", 400));
+    }
+    if body.jwks_url.is_none() && body.static_jwks.is_none() {
+        return Err(Reply::error("Provide jwks_url or static_jwks", 400));
+    }
+    if let Some(ref dom) = body.verified_domain
+        && !valid_domain(dom)
+    {
+        return Err(Reply::error("Invalid verified_domain", 400));
+    }
+    let display_name = clean_display_name(&body.display_name, &body.slug)?;
+    let group_claim = body
+        .group_claim
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 64)
+        .unwrap_or("groups")
+        .to_owned();
+    let static_json = validate_and_serialize_static_jwks(body.static_jwks.as_ref())?;
+    Ok(ValidatedOidcProviderUpsert {
+        slug: body.slug,
+        display_name,
+        issuer: body.issuer,
+        client_id,
+        audience,
+        jwks_url: body.jwks_url,
+        static_json,
+        verified_domain: body.verified_domain,
+        group_claim,
+        sync_groups: body.sync_groups,
+        auto_provision: body.auto_provision,
+        allow_classical_rsa: body.allow_classical_rsa,
+        enabled: body.enabled,
+    })
+}
+
+fn parse_patch_oidc_provider_request_bytes(
+    raw: &[u8],
+) -> std::result::Result<(PatchOrgOidcProviderReq, Option<Option<String>>), Reply> {
+    let body: PatchOrgOidcProviderReq =
+        parse_strict_bounded_json(raw, MAX_JWKS_BYTES, "Invalid OIDC provider update request")?;
+    if let Some(ref issuer) = body.issuer
+        && !valid_issuer_url(issuer)
+    {
+        return Err(Reply::error("Invalid issuer URL", 400));
+    }
+    if let Some(ref cid) = body.client_id {
+        let trimmed = cid.trim();
+        if trimmed.is_empty() || trimmed.len() > 160 {
+            return Err(Reply::error("Invalid client_id", 400));
+        }
+    }
+    if let Some(Some(ref u)) = body.jwks_url
+        && (!valid_issuer_url(u) || !public_jwks_url(u))
+    {
+        return Err(Reply::error("Invalid jwks_url", 400));
+    }
+    if let Some(Some(ref dom)) = body.verified_domain
+        && !valid_domain(dom)
+    {
+        return Err(Reply::error("Invalid verified_domain", 400));
+    }
+    let static_json_patch = match &body.static_jwks {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(v)) => Some(validate_and_serialize_static_jwks(Some(v))?),
+    };
+    Ok((body, static_json_patch))
+}
+
+fn patch_org_oidc_provider_db(
+    db: &mut Db,
+    org_id: &str,
+    org_slug: &str,
+    caller_uid: u32,
+    prov_slug: &str,
+    patch: &PatchOrgOidcProviderReq,
+    static_json_patch: Option<Option<String>>,
+) -> std::result::Result<(OrgOidcProviderRecord, bool), Reply> {
+    let Some(existing) = get_org_oidc_raw(db, org_id, prov_slug) else {
+        return Err(Reply::error("Organization OIDC provider not found", 404));
+    };
+    let display_name = match patch.display_name.as_deref() {
+        Some(dn) => clean_display_name(dn, &existing.slug)?,
+        None => existing.display_name,
+    };
+    let issuer = patch.issuer.clone().unwrap_or(existing.issuer);
+    let client_id = patch
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_owned)
+        .unwrap_or(existing.client_id);
+    let audience = match patch.audience.as_deref() {
+        Some(a) => {
+            let trimmed = a.trim();
+            if trimmed.is_empty() {
+                client_id.clone()
+            } else {
+                trimmed.to_owned()
+            }
+        }
+        None => existing.audience,
+    };
+    let jwks_url = match &patch.jwks_url {
+        Some(v) => v.clone(),
+        None => existing.jwks_url,
+    };
+    let static_json = match static_json_patch {
+        Some(v) => v,
+        None => existing.static_jwks_json,
+    };
+    if jwks_url.is_none() && static_json.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        return Err(Reply::error("Provide jwks_url or static_jwks", 400));
+    }
+    let verified_domain = match &patch.verified_domain {
+        Some(v) => v.clone(),
+        None => existing.verified_domain,
+    };
+    let group_claim = match patch.group_claim.as_deref() {
+        Some(gc) => {
+            let trimmed = gc.trim();
+            if trimmed.is_empty() || trimmed.len() > 64 {
+                return Err(Reply::error("Invalid group_claim", 400));
+            }
+            trimmed.to_owned()
+        }
+        None => existing.group_claim,
+    };
+    let sync_groups = patch.sync_groups.unwrap_or(existing.sync_groups != 0);
+    let auto_provision = patch.auto_provision.unwrap_or(existing.auto_provision != 0);
+    let allow_classical_rsa = patch
+        .allow_classical_rsa
+        .unwrap_or(existing.allow_classical_rsa != 0);
+    let enabled = patch.enabled.unwrap_or(existing.enabled != 0);
+    Ok(upsert_org_oidc_provider_db(
+        db,
+        org_id,
+        org_slug,
+        caller_uid,
+        &existing.slug,
+        &display_name,
+        &issuer,
+        &client_id,
+        &audience,
+        jwks_url.as_deref(),
+        static_json.as_deref(),
+        verified_domain.as_deref(),
+        &group_claim,
+        sync_groups,
+        auto_provision,
+        allow_classical_rsa,
+        enabled,
+    ))
+}
+
 struct ValidatedSaKey {
     kid: String,
     public_jwk: Value,
@@ -2034,7 +2354,7 @@ fn validate_create_sa_key_req(
 ) -> std::result::Result<ValidatedSaKey, Reply> {
     if jwk_has_private_fields(&body.public_jwk) {
         return Err(Reply::error(
-            "public_jwk must not contain private key fields (priv, d, p, q, dp, dq, qi, oth)",
+            "public_jwk must not contain private key fields (priv, d, p, q, dp, dq, qi, oth, k)",
             400,
         ));
     }
@@ -2343,14 +2663,12 @@ pub async fn handle_org_route(
 
         (Method::Post, ["service-accounts", sa_slug, "keys"]) => {
             let sa_slug = (*sa_slug).to_owned();
-            let Ok(body) = req.json::<CreateSaKeyReq>().await else {
-                return Ok(Some(Reply::error(
-                    "Invalid service account key registration request (client-generated public_jwk and kem_public_key_b64 are required)",
-                    400,
-                )));
+            let raw = match read_bounded_request_bytes(req, MAX_JWKS_BYTES).await? {
+                Ok(b) => b,
+                Err(r) => return Ok(Some(r)),
             };
             let now = auth::now();
-            let validated = match validate_create_sa_key_req(&body, now) {
+            let validated = match parse_sa_key_request_bytes(&raw, now) {
                 Ok(v) => v,
                 Err(r) => return Ok(Some(r)),
             };
@@ -2611,42 +2929,13 @@ pub async fn handle_org_route(
 
         (Method::Post, ["service-accounts", sa_slug, "workload-identities"]) => {
             let sa_slug = (*sa_slug).to_owned();
-            let Ok(body) = req.json::<CreateWorkloadIdentityReq>().await else {
-                return Ok(Some(Reply::error(
-                    "Invalid workload identity binding request",
-                    400,
-                )));
+            let raw = match read_bounded_request_bytes(req, MAX_JWKS_BYTES).await? {
+                Ok(b) => b,
+                Err(r) => return Ok(Some(r)),
             };
-            if body.audience.trim().is_empty() || !valid_workload_provider_kind(&body.provider_kind)
-            {
-                return Ok(Some(Reply::error(
-                    "provider_kind must be k8s, cf_container, or oidc",
-                    400,
-                )));
-            }
-            if !valid_issuer_url(&body.issuer) {
-                return Ok(Some(Reply::error("Invalid workload identity issuer URL", 400)));
-            }
-            if !valid_subject_pattern(&body.subject_pattern) {
-                return Ok(Some(Reply::error("Invalid subject_pattern", 400)));
-            }
-            if let Some(ref u) = body.jwks_url
-                && (!valid_issuer_url(u) || !public_jwks_url(u))
-            {
-                return Ok(Some(Reply::error("Invalid jwks_url", 400)));
-            }
-            if body.jwks_url.is_none() && body.static_jwks.is_none() {
-                return Ok(Some(Reply::error("Provide jwks_url or static_jwks", 400)));
-            }
-            let static_json = match &body.static_jwks {
-                Some(v) => {
-                    let s = serde_json::to_string(v).unwrap_or_default();
-                    if s.len() > MAX_JWKS_BYTES {
-                        return Ok(Some(Reply::error("static_jwks exceeds 128 KiB limit", 400)));
-                    }
-                    Some(s)
-                }
-                None => None,
+            let (body, static_json) = match parse_workload_identity_request_bytes(&raw) {
+                Ok(v) => v,
+                Err(r) => return Ok(Some(r)),
             };
             api::run(state, move |db| {
                 let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
@@ -2844,59 +3133,13 @@ pub async fn handle_org_route(
         }),
 
         (Method::Post, ["oidc", "providers"]) => {
-            let Ok(body) = req.json::<UpsertOrgOidcProviderReq>().await else {
-                return Ok(Some(Reply::error("Invalid OIDC provider request", 400)));
-            };
-            if !valid_slug(&body.slug) {
-                return Ok(Some(Reply::error("Invalid OIDC provider slug", 400)));
-            }
-            if !valid_issuer_url(&body.issuer) {
-                return Ok(Some(Reply::error("Invalid issuer URL", 400)));
-            }
-            let client_id = body.client_id.trim().to_owned();
-            if client_id.is_empty() || client_id.len() > 160 {
-                return Ok(Some(Reply::error("Invalid client_id", 400)));
-            }
-            let audience = body
-                .audience
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&client_id)
-                .to_owned();
-            if let Some(ref u) = body.jwks_url
-                && (!valid_issuer_url(u) || !public_jwks_url(u))
-            {
-                return Ok(Some(Reply::error("Invalid jwks_url", 400)));
-            }
-            if body.jwks_url.is_none() && body.static_jwks.is_none() {
-                return Ok(Some(Reply::error("Provide jwks_url or static_jwks", 400)));
-            }
-            if let Some(ref dom) = body.verified_domain
-                && !valid_domain(dom)
-            {
-                return Ok(Some(Reply::error("Invalid verified_domain", 400)));
-            }
-            let display_name = match clean_display_name(&body.display_name, &body.slug) {
-                Ok(v) => v,
+            let raw = match read_bounded_request_bytes(req, MAX_JWKS_BYTES).await? {
+                Ok(b) => b,
                 Err(r) => return Ok(Some(r)),
             };
-            let group_claim = body
-                .group_claim
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && s.len() <= 64)
-                .unwrap_or("groups")
-                .to_owned();
-            let static_json = match &body.static_jwks {
-                Some(v) => {
-                    let s = serde_json::to_string(v).unwrap_or_default();
-                    if s.len() > MAX_JWKS_BYTES {
-                        return Ok(Some(Reply::error("static_jwks exceeds 128 KiB limit", 400)));
-                    }
-                    Some(s)
-                }
-                None => None,
+            let parsed = match parse_oidc_provider_request_bytes(&raw) {
+                Ok(v) => v,
+                Err(r) => return Ok(Some(r)),
             };
             api::run(state, move |db| {
                 let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
@@ -2914,19 +3157,19 @@ pub async fn handle_org_route(
                     &org.id,
                     &org.slug,
                     caller.uid,
-                    &body.slug,
-                    &display_name,
-                    &body.issuer,
-                    &client_id,
-                    &audience,
-                    body.jwks_url.as_deref(),
-                    static_json.as_deref(),
-                    body.verified_domain.as_deref(),
-                    &group_claim,
-                    body.sync_groups,
-                    body.auto_provision,
-                    body.allow_classical_rsa,
-                    body.enabled,
+                    &parsed.slug,
+                    &parsed.display_name,
+                    &parsed.issuer,
+                    &parsed.client_id,
+                    &parsed.audience,
+                    parsed.jwks_url.as_deref(),
+                    parsed.static_json.as_deref(),
+                    parsed.verified_domain.as_deref(),
+                    &parsed.group_claim,
+                    parsed.sync_groups,
+                    parsed.auto_provision,
+                    parsed.allow_classical_rsa,
+                    parsed.enabled,
                 );
                 let actor = caller_actor_principal(&caller);
                 record_audit(
@@ -2937,11 +3180,62 @@ pub async fn handle_org_route(
                     "oidc.provider.upsert",
                     &rec.id,
                     "allow",
-                    &format!("issuer={} rotated={rotated}", body.issuer),
+                    &format!("issuer={} rotated={rotated}", parsed.issuer),
                 );
                 let mut reply = Reply::ok(json!({ "provider": rec }));
                 reply.status = 201;
                 reply
+            })
+        }
+
+        (Method::Patch, ["oidc", "providers", prov_slug]) => {
+            let prov_slug = (*prov_slug).to_owned();
+            let raw = match read_bounded_request_bytes(req, MAX_JWKS_BYTES).await? {
+                Ok(b) => b,
+                Err(r) => return Ok(Some(r)),
+            };
+            let (patch, static_json_patch) = match parse_patch_oidc_provider_request_bytes(&raw) {
+                Ok(v) => v,
+                Err(r) => return Ok(Some(r)),
+            };
+            api::run(state, move |db| {
+                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
+                    Ok(c) => c,
+                    Err(r) => return r,
+                };
+                let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
+                    return Reply::error("Organization not found", 404);
+                };
+                if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, key.as_deref(), "org.members.manage", true) {
+                    return r;
+                }
+                let (rec, rotated) = match patch_org_oidc_provider_db(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    caller.uid,
+                    &prov_slug,
+                    &patch,
+                    static_json_patch,
+                ) {
+                    Ok(v) => v,
+                    Err(r) => return r,
+                };
+                let actor = caller_actor_principal(&caller);
+                record_audit(
+                    db,
+                    &org.id,
+                    caller.uid,
+                    &actor,
+                    "oidc.provider.update",
+                    &rec.id,
+                    "allow",
+                    &format!(
+                        "slug={} allow_rsa={} rotated={rotated}",
+                        rec.slug, rec.allow_classical_rsa
+                    ),
+                );
+                Reply::ok(json!({ "provider": rec }))
             })
         }
 
@@ -3509,5 +3803,164 @@ mod security_tests {
             &parsed.signing_input,
             &parsed.signature_b64,
         ));
+
+        // Direct verify_ml_dsa_87_jwk rejects AKP missing `alg` or with `key_ops` lacking `"verify"`.
+        let mut no_alg = validated.public_jwk.clone();
+        no_alg.as_object_mut().unwrap().remove("alg");
+        assert!(!verify_ml_dsa_87_jwk(
+            &no_alg,
+            &parsed.signing_input,
+            &parsed.signature_b64,
+        ));
+        let mut sign_only = validated.public_jwk.clone();
+        sign_only["key_ops"] = json!(["sign"]);
+        assert!(!verify_ml_dsa_87_jwk(
+            &sign_only,
+            &parsed.signing_input,
+            &parsed.signature_b64,
+        ));
+    }
+
+    #[test]
+    fn m6_raw_body_bounds_duplicate_members_private_static_jwks_and_m7_oidc_patch() {
+        let kp = pqc_auth::generate_sa_keypair().unwrap();
+        let now = 1_700_000_000u64;
+
+        // 1. Raw body > 128 KiB MUST be rejected with 413 BEFORE JSON parsing on ALL static JWKS & SA key endpoints.
+        let oversized = vec![b' '; MAX_JWKS_BYTES + 1];
+        assert!(matches!(parse_sa_key_request_bytes(&oversized, now), Err(r) if r.status == 413));
+        assert!(matches!(parse_workload_identity_request_bytes(&oversized), Err(r) if r.status == 413));
+        assert!(matches!(parse_oidc_provider_request_bytes(&oversized), Err(r) if r.status == 413));
+        assert!(matches!(parse_patch_oidc_provider_request_bytes(&oversized), Err(r) if r.status == 413));
+
+        // 2. Duplicate JSON object members in original raw request bytes MUST be rejected with 400!
+        let dup_sa_key = format!(
+            r#"{{"public_jwk":{{"kty":"AKP","alg":"ML-DSA-87","kid":"{}","pub":"{}","pub":"{}"}},"kem_public_key_b64":"{}"}}"#,
+            kp.public_jwk.kid, kp.public_jwk.pub_b64, kp.public_jwk.pub_b64, kp.kem_public_key_b64
+        );
+        assert!(matches!(
+            parse_sa_key_request_bytes(dup_sa_key.as_bytes(), now),
+            Err(r) if r.status == 400
+        ));
+
+        let dup_wi = br#"{"provider_kind":"oidc","issuer":"https://idp.example.com","subject_pattern":"sub:*","audience":"aud","static_jwks":{"keys":[{"kty":"AKP","alg":"ML-DSA-87","pub":"a","pub":"b"}]}}"#;
+        assert!(matches!(
+            parse_workload_identity_request_bytes(dup_wi),
+            Err(r) if r.status == 400
+        ));
+
+        let dup_oidc = br#"{"slug":"corp","issuer":"https://idp.example.com","client_id":"cid","client_id":"cid2","static_jwks":{"keys":[]}}"#;
+        assert!(matches!(
+            parse_oidc_provider_request_bytes(dup_oidc),
+            Err(r) if r.status == 400
+        ));
+
+        let dup_patch = br#"{"allow_classical_rsa":true,"allow_classical_rsa":false}"#;
+        assert!(matches!(
+            parse_patch_oidc_provider_request_bytes(dup_patch),
+            Err(r) if r.status == 400
+        ));
+
+        // 3. Private/symmetric JWK fields (`d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`, `priv`, `k`) rejected with 400 BEFORE SQLite!
+        for field in ["d", "p", "q", "dp", "dq", "qi", "oth", "priv", "k"] {
+            let mut sa_jwk = serde_json::to_value(&kp.public_jwk).unwrap();
+            sa_jwk[field] = json!("SECRET");
+            let sa_raw = serde_json::to_vec(&json!({
+                "public_jwk": sa_jwk,
+                "kem_public_key_b64": kp.kem_public_key_b64,
+            }))
+            .unwrap();
+            assert!(
+                matches!(parse_sa_key_request_bytes(&sa_raw, now), Err(r) if r.status == 400),
+                "SA key with private field {field} must return 400"
+            );
+
+            let mut jwk_entry = json!({"kty": "AKP", "alg": "ML-DSA-87", "pub": "abc"});
+            jwk_entry[field] = json!("SECRET");
+            let wi_raw = serde_json::to_vec(&json!({
+                "provider_kind": "oidc",
+                "issuer": "https://idp.example.com",
+                "subject_pattern": "sub:*",
+                "audience": "aud",
+                "static_jwks": { "keys": [jwk_entry.clone()] }
+            }))
+            .unwrap();
+            assert!(
+                matches!(parse_workload_identity_request_bytes(&wi_raw), Err(r) if r.status == 400),
+                "WI static_jwks with private field {field} must return 400"
+            );
+
+            let oidc_raw = serde_json::to_vec(&json!({
+                "slug": "corp",
+                "issuer": "https://idp.example.com",
+                "client_id": "cid",
+                "static_jwks": { "keys": [jwk_entry.clone()] }
+            }))
+            .unwrap();
+            assert!(
+                matches!(parse_oidc_provider_request_bytes(&oidc_raw), Err(r) if r.status == 400),
+                "OIDC static_jwks with private field {field} must return 400"
+            );
+
+            let patch_raw = serde_json::to_vec(&json!({
+                "static_jwks": { "keys": [jwk_entry] }
+            }))
+            .unwrap();
+            assert!(
+                matches!(parse_patch_oidc_provider_request_bytes(&patch_raw), Err(r) if r.status == 400),
+                "OIDC PATCH static_jwks with private field {field} must return 400"
+            );
+        }
+
+        // 4. M7: PATCH /oidc/providers/:slug preserves static_jwks_json & custom audience while toggling allow_classical_rsa!
+        let mut db = Db::test_authority();
+        let static_str = serde_json::to_string(&json!({
+            "keys": [{"kty": "AKP", "alg": "ML-DSA-87", "kid": "k1", "pub": "abc"}]
+        }))
+        .unwrap();
+        let (created, _) = upsert_org_oidc_provider_db(
+            &mut db,
+            "org:default",
+            "default",
+            0,
+            "corp",
+            "Corp SSO",
+            "https://sso.example.com",
+            "client-1",
+            "custom-aud-1",
+            None,
+            Some(&static_str),
+            Some("example.com"),
+            "roles",
+            true,
+            false,
+            false,
+            true,
+        );
+        let (patch_req, patch_jwks) =
+            parse_patch_oidc_provider_request_bytes(br#"{"allow_classical_rsa":true}"#)
+                .ok()
+                .unwrap();
+        let (updated, rotated) = patch_org_oidc_provider_db(
+            &mut db,
+            "org:default",
+            "default",
+            0,
+            "corp",
+            &patch_req,
+            patch_jwks,
+        )
+        .ok()
+        .unwrap();
+        assert!(rotated, "toggling allow_classical_rsa must rotate provider ID");
+        assert_ne!(updated.id, created.id);
+        assert!(updated.allow_classical_rsa);
+        assert!(updated.has_static_jwks);
+        assert_eq!(updated.audience, "custom-aud-1");
+        assert_eq!(updated.verified_domain.as_deref(), Some("example.com"));
+        assert_eq!(updated.group_claim, "roles");
+        assert!(!updated.auto_provision);
+        let stored_row = get_org_oidc_raw(&db, "org:default", "corp").unwrap();
+        assert_eq!(stored_row.static_jwks_json.as_deref(), Some(static_str.as_str()));
     }
 }
