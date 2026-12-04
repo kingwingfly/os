@@ -736,6 +736,13 @@ pub fn sign_release_v2_bundle(
         &make_sig(SIGNING_DOMAIN_KERNEL_V3, &kernel_bytes)?,
     )
     .map_err(|e| CdpError::Message(format!("write kernel sig: {e}")))?;
+    let initramfs_desc_bytes =
+        fs::read(bundle_dir.join(format!("releases/{release_id}/initramfs.json")))?;
+    crate::package::replace(
+        &bundle_dir.join(format!("releases/{release_id}/initramfs.sig")),
+        &make_sig(SIGNING_DOMAIN_KERNEL_V3, &initramfs_desc_bytes)?,
+    )
+    .map_err(|e| CdpError::Message(format!("write initramfs sig: {e}")))?;
 
     let mut trust = Trust::default();
     let (rk_id, rk_entry) = TrustKeyEntry::new(ALG_ML_DSA_87, &pub_bytes)
