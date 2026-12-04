@@ -1007,6 +1007,11 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
     page.evaluate_async("window.os.openSettings('system')")?;
     let sframe = settings_frame(page)?;
     sframe.click_selector("#settings-tab-system")?;
+    sframe.wait_for(
+        READY,
+        POLL,
+        r#"document.querySelector('#settings-tab-system')?.getAttribute('aria-selected') === 'true' && document.querySelector('[data-view="system"]')?.hidden === false"#,
+    )?;
     wait_frame_contains(&sframe, "[data-boot-cmdline]", "root=cowfs:UUID=")?;
     wait_frame_contains(&sframe, "[data-boot-timeout-badge]", "timeout: 3s")?;
     wait_frame_contains(&sframe, "[data-boot-entries-list]", "os-local.conf")?;
@@ -1081,8 +1086,23 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
     page.evaluate_async("window.os.openSettings('system')")?;
     let sframe = settings_frame(page)?;
     sframe.click_selector("#settings-tab-system")?;
+    sframe.wait_for(
+        READY,
+        POLL,
+        r#"document.querySelector('#settings-tab-system')?.getAttribute('aria-selected') === 'true' && document.querySelector('[data-view="system"]')?.hidden === false"#,
+    )?;
     wait_frame_contains(&sframe, "[data-boot-crypt-list]", "/dev/mapper/vault")?;
     wait_frame_contains(&sframe, "[data-boot-crypt-list]", "Unlocked")?;
+    sframe.wait_for(
+        READY,
+        POLL,
+        r#"(() => {
+            const e = document.querySelector('[data-boot-set-default="os-custom.conf"]');
+            if (!e) return false;
+            const r = e.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        })()"#,
+    )?;
 
     sframe.click_selector(r#"[data-boot-set-default="os-custom.conf"]"#)?;
     wait_cmd_stdout_contains(page, &["cat", "/boot/loader/loader.conf"], "default os-custom.conf")?;
@@ -1090,7 +1110,12 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
     sframe.wait_for(
         READY,
         POLL,
-        r#"Boolean(document.querySelector('[data-boot-set-default="os-local.conf"]'))"#,
+        r#"(() => {
+            const e = document.querySelector('[data-boot-set-default="os-local.conf"]');
+            if (!e) return false;
+            const r = e.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        })()"#,
     )?;
     sframe.click_selector(r#"[data-boot-set-default="os-local.conf"]"#)?;
     sframe.wait_for(
@@ -3120,19 +3145,34 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
                 )
             };
 
+            let focus_term_input = |term: &crate::cdp::OpaqueFrame<'_>| -> Result<()> {
+                let deadline = Instant::now() + READY;
+                loop {
+                    focus_surface("terminal")?;
+                    let _ = term.click_selector("#viewport");
+                    if term
+                        .evaluate("document.activeElement?.id === 'term-input'")?
+                        .as_bool()
+                        .unwrap_or(false)
+                    {
+                        return Ok(());
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(CdpError::Timeout(
+                            "timed out focusing #term-input in terminal iframe".into(),
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(120));
+                }
+            };
+
             let run_term = |cmd: &str, wait: bool| -> Result<()> {
                 let term = terminal_frame(page)?;
                 let before = term
                     .evaluate("Number(document.querySelector('#viewport')?.dataset.promptSeq || '0')")?
                     .as_u64()
                     .unwrap_or(0);
-                focus_surface("terminal")?;
-                term.click_selector("#viewport")?;
-                term.wait_for(
-                    READY,
-                    POLL,
-                    "document.activeElement?.id === 'term-input'",
-                )?;
+                focus_term_input(&term)?;
                 term.fill_input("#term-input", cmd)?;
                 page.press_key("Enter", "Enter", 13)?;
                 if wait {
@@ -3337,9 +3377,7 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
                 POLL,
                 "document.querySelector('#viewport')?.dataset.state === 'busy'",
             )?;
-            focus_surface("terminal")?;
-            tframe.click_selector("#viewport")?;
-            tframe.wait_for(READY, POLL, "document.activeElement?.id === 'term-input'")?;
+            focus_term_input(&tframe)?;
             page.press_key_chord("c", "KeyC", 67, 2)?;
             tframe.wait_for(
                 READY,

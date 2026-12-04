@@ -17,6 +17,7 @@ use super::common::{
     wait_for_desktop_ready, wait_visible,
 };
 use super::suites::Suite;
+use crate::cdp::server::{RouteOverride, StaticServer};
 use crate::cdp::{CdpError, HttpClient, OpaqueFrame, Page, Result};
 use serde_json::{Value, json};
 use std::fs;
@@ -165,14 +166,16 @@ fn frame_point_by_text(
 ) -> Result<(f64, f64)> {
     let deadline = Instant::now() + READY;
     let script = format!(
-        r#"(() => {{
+        r#"(async () => {{
             const els = [...document.querySelectorAll({sel})];
             const el = els.find(e => {{
                 const t = (e.innerText || e.textContent || '').trim();
-                return {exact} ? t === {text} : t.includes({text});
+                return ({exact} ? t === {text} : t.includes({text}))
+                    && e.checkVisibility({{checkVisibilityCSS:true, checkOpacity:true}});
             }});
             if (!el) return null;
             el.scrollIntoView({{block:'nearest', inline:'nearest', behavior:'instant'}});
+            await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
             const r = el.getBoundingClientRect();
             if (!r.width || !r.height) return null;
             return {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }};
@@ -182,7 +185,7 @@ fn frame_point_by_text(
         exact = exact,
     );
     loop {
-        if let Ok(pt) = frame.evaluate(&script)
+        if let Ok(pt) = frame.evaluate_async(&script)
             && let (Some(fx), Some(fy)) = (pt["x"].as_f64(), pt["y"].as_f64())
         {
             return frame.viewport_point(fx, fy);
@@ -204,6 +207,7 @@ fn click_in_frame_text(
     exact: bool,
 ) -> Result<()> {
     let (x, y) = frame_point_by_text(frame, selector, text, exact)?;
+    let _ = page.evaluate_async("new Promise(r => requestAnimationFrame(() => r(true)))");
     page.click_point(x, y)
 }
 
@@ -487,18 +491,43 @@ fn ensure_surface_unobscured(page: &Page<'_>, app_id: &str) -> Result<()> {
 }
 
 fn browse_files(page: &Page<'_>, path: &str) -> Result<()> {
-    ensure_surface_unobscured(page, "files")?;
-    let ff = files_frame(page)?;
-    frame_fill_input(page, &ff, "input.location", path)?;
-    page.press_key("Enter", "Enter", 13)?;
-    ff.wait_for(
-        READY,
-        POLL,
-        &format!(
-            "document.querySelector('input.location')?.value === {}",
-            json!(path)
-        ),
-    )
+    let deadline = Instant::now() + READY;
+    loop {
+        ensure_surface_unobscured(page, "files")?;
+        let ff = files_frame(page)?;
+        frame_fill_input(page, &ff, "input.location", path)?;
+        page.press_key("Enter", "Enter", 13)?;
+        let attempt_end = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < attempt_end {
+            let state = ff.evaluate(
+                r#"({ val: document.querySelector('input.location')?.value ?? null, editing: document.activeElement === document.querySelector('input.location'), notice: (document.querySelector('.file-notice')?.textContent || '').trim() })"#,
+            )?;
+            if state["val"].as_str() == Some(path) && state["editing"] != true {
+                return Ok(());
+            }
+            if state["val"].as_str() == Some(path) {
+                // If Enter navigated while keeping focus on input.location, wait briefly to confirm it does not revert.
+                thread::sleep(Duration::from_millis(250));
+                let after = ff.evaluate("document.querySelector('input.location')?.value ?? null")?;
+                if after.as_str() == Some(path) {
+                    return Ok(());
+                }
+            }
+            if state["val"].as_str() != Some(path) && state["editing"] != true {
+                break;
+            }
+            thread::sleep(POLL);
+        }
+        if Instant::now() >= deadline {
+            let state = ff
+                .evaluate("({ val: document.querySelector('input.location')?.value ?? null, notice: (document.querySelector('.file-notice')?.textContent || '').trim() })")
+                .unwrap_or(Value::Null);
+            return Err(fail(format!(
+                "timed out browsing Files to {path:?}: state={state}"
+            )));
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
 }
 
 fn close_surface(page: &Page<'_>, app_id: &str) -> Result<()> {
@@ -1523,11 +1552,27 @@ fn gui_files_editor(ctx: &SuiteContext<'_>) -> Result<()> {
         wait_frame_text(&term, "#screen", "CLICKED_WASM")?;
 
         ensure_surface_unobscured(page, "files")?;
+        let tabs_before = term
+            .evaluate("document.querySelectorAll('.term-tab').length")?
+            .as_u64()
+            .unwrap_or(0);
         click_in_frame_text(page, &ff, ".files .file", "input.wasm", false)?;
         term.wait_for(
             READY,
             POLL,
-            "document.activeElement === document.querySelector('#term-input')",
+            &format!(
+                "document.querySelectorAll('.term-tab').length > {tabs_before} && !(document.querySelector('#screen')?.innerText || '').includes('CLICKED_WASM')"
+            ),
+        )?;
+        page.wait_for(
+            READY,
+            POLL,
+            r#"document.querySelector('.surface[data-app-id="terminal"]')?.dataset.focused === 'true'"#,
+        )?;
+        term.wait_for(
+            READY,
+            POLL,
+            "document.hasFocus() && document.activeElement === document.querySelector('#term-input')",
         )?;
         page.insert_text("hello")?;
         page.press_key("Enter", "Enter", 13)?;
@@ -1665,7 +1710,8 @@ fn gui_files_editor(ctx: &SuiteContext<'_>) -> Result<()> {
             .unwrap_or(0);
         thread::sleep(Duration::from_millis(800));
         exec_cmd_ok(page, &["/usr/bin/kill", "-9", &crash_pid.to_string()], ExecOpts::default())?;
-        wait_hidden(page, r#".surface[data-app-id="editor"]"#)?;
+        wait_hidden(page, r#".surface[data-app-id="editor"]"#)
+            .map_err(|e| fail(format!("editor did not hide after kill -9 {crash_pid}: {e}")))?;
         term.wait_for(READY, POLL, TERMINAL_IDLE)?;
 
         let seq = prompt_seq(&term)?;
@@ -2352,6 +2398,11 @@ fn gui_previews_security(ctx: &SuiteContext<'_>) -> Result<()> {
         enter_fullscreen(page, &pf)?;
         page.press_key("f", "KeyF", 70)?;
         page.wait_for(READY, POLL, "document.fullscreenElement === null")?;
+        pf.wait_for(
+            READY,
+            POLL,
+            "document.querySelector('#viewer-surface')?.classList.contains('is-fullscreen') === false",
+        )?;
         wait_visible(page, r#".surface[data-app-id="preview"]"#)?;
         enter_fullscreen(page, &pf)?;
         page.evaluate_async("document.exitFullscreen()")?;
@@ -2540,28 +2591,68 @@ fn gui_previews_security(ctx: &SuiteContext<'_>) -> Result<()> {
         )?;
         close_preview(page)?;
 
-        // 6. Registered `.game` embed runs in opaque sandbox (`WEB-R2-P1-08`) using host fetch init script
-        //    (avoids CDP Fetch.enable on DedicatedWorker targets).
-        let game_page = ctx.context.new_page()?;
-        game_page.add_init_script(
-            r#"(() => {
-                const origFetch = window.fetch.bind(window);
-                window.fetch = async (input, init) => {
-                    const url = typeof input === 'string' ? input : input?.url || '';
-                    if (url.includes('/os-config.json')) {
-                        const res = await origFetch(input, init).catch(() => null);
-                        const json = res && res.ok ? await res.json().catch(() => ({})) : {};
-                        json.games = { ...(json.games || {}), probe: '/content/probe-game.html' };
-                        return new Response(JSON.stringify(json), {
-                            status: 200,
-                            headers: { 'Content-Type': 'application/json' },
-                        });
-                    }
-                    return origFetch(input, init);
-                };
-            })()"#,
-        )?;
-        game_page.navigate(&format!("{url}/"))?;
+        // 6. Registered `.game` embed runs in opaque sandbox (`WEB-R2-P1-08`) served via a dedicated
+        //    loopback `StaticServer` overriding `/os-config.json`, `/usr/share/os/config.json`, and
+        //    `/content/probe-game.html` so both the main page and `client-kernel.js` Worker see it.
+        let game_server = StaticServer::start(ctx.dist_dir, None)?;
+        let base_cfg: Value = fs::read(ctx.dist_dir.join("os-config.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_else(|| json!({}));
+        let mut page_cfg = base_cfg.clone();
+        if !page_cfg.is_object() {
+            page_cfg = json!({});
+        }
+        page_cfg["games"] = json!({"probe": "/content/probe-game.html"});
+        game_server.set_route_override(
+            "/os-config.json",
+            200,
+            "application/json",
+            page_cfg.to_string().into_bytes(),
+        );
+        let usr_cfg_bytes =
+            json!({"version": 1, "games": {"probe": "/content/probe-game.html"}})
+                .to_string()
+                .into_bytes();
+        // Update the baked `/usr/share/os/config.json` byte length in `/client-kernel.js` so
+        // `ImageFs` reads the full overridden config instead of truncating to the dist size.
+        let orig_cfg_len = fs::metadata(ctx.dist_dir.join("usr/share/os/config.json"))
+            .map(|m| m.len())
+            .unwrap_or(24);
+        if let Ok(ck_js) = fs::read_to_string(ctx.dist_dir.join("client-kernel.js")) {
+            let needle = format!(r#""/usr/share/os/config.json":{orig_cfg_len}"#);
+            let repl = format!(r#""/usr/share/os/config.json":{}"#, usr_cfg_bytes.len());
+            if ck_js.contains(&needle) {
+                game_server.set_route_override(
+                    "/client-kernel.js",
+                    200,
+                    "application/javascript; charset=utf-8",
+                    ck_js.replace(&needle, &repl).into_bytes(),
+                );
+            }
+        }
+        game_server.set_route_override_with_headers(
+            "/usr/share/os/config.json",
+            RouteOverride {
+                status: 200,
+                content_type: "application/json".into(),
+                headers: vec![("Cross-Origin-Resource-Policy".into(), "same-origin".into())],
+                body: usr_cfg_bytes,
+            },
+        );
+        let probe_game_html = r#"<!doctype html><meta charset="utf-8"><body>probe game</body>"#;
+        game_server.set_route_override_with_headers(
+            "/content/probe-game.html",
+            RouteOverride {
+                status: 200,
+                content_type: "text/html; charset=utf-8".into(),
+                headers: vec![("Cross-Origin-Resource-Policy".into(), "same-origin".into())],
+                body: probe_game_html.as_bytes().to_vec(),
+            },
+        );
+        let game_ctx = ctx.browser.new_context()?;
+        let game_page = game_ctx.new_page()?;
+        game_page.navigate(&format!("{}/", game_server.url()))?;
         wait_for_desktop_ready(&game_page)?;
         let probe_path = format!("/home/user/probe-{suffix}.game");
         page_put(
@@ -3266,8 +3357,9 @@ fn gui_mobile_ux_seat(ctx: &SuiteContext<'_>) -> Result<()> {
     let base = format!("/home/user/mobile-ux-{suffix}");
 
     // 1. Mobile 390x844 Pixel 7 viewport + touch: single-window Dock, virtual keyboard, soft keys, long-name scroll, `.os-select-menu` clamping.
-    // Run on a dedicated page so Part 2 starts clean at desktop 1440x1000 without same-URL navigation races.
-    let mobile_page = ctx.context.new_page()?;
+    // Run in an isolated BrowserContext so mobile layout geometry never persists into the 1440x1000 desktop session in Part 2.
+    let mobile_ctx = ctx.browser.new_context()?;
+    let mobile_page = mobile_ctx.new_page()?;
     let mobile_res = (|| -> Result<()> {
         let page = &mobile_page;
         page.set_viewport(390, 844, true, 1.0)?;
@@ -3508,6 +3600,7 @@ fn gui_mobile_ux_seat(ctx: &SuiteContext<'_>) -> Result<()> {
     })();
     let _ = mobile_page.set_touch_enabled(false);
     drop(mobile_page);
+    drop(mobile_ctx);
     mobile_res?;
     page.set_viewport(1440, 1000, false, 1.0)?;
 
@@ -3531,11 +3624,10 @@ fn gui_mobile_ux_seat(ctx: &SuiteContext<'_>) -> Result<()> {
         POLL,
         r#"[...document.querySelectorAll('.files .file')].some(e => (e.innerText || '').includes('click-guard.md'))"#,
     )?;
-    ensure(
-        page.evaluate(
-            r#"document.querySelector('.surface[data-app-id="files"]')?.dataset.obscured === 'false' && document.querySelector('.surface[data-app-id="terminal"]')?.dataset.obscured === 'false'"#,
-        )? == true,
-        "side-by-side windows unexpectedly marked obscured",
+    page.wait_for(
+        READY,
+        POLL,
+        r#"document.querySelector('.surface[data-app-id="files"]')?.dataset.obscured === 'false' && document.querySelector('.surface[data-app-id="terminal"]')?.dataset.obscured === 'false'"#,
     )?;
 
     // Drag Terminal left so it overlaps Files while leaving left part of Files exposed.
@@ -3555,10 +3647,19 @@ fn gui_mobile_ux_seat(ctx: &SuiteContext<'_>) -> Result<()> {
     page.wait_for(
         READY,
         POLL,
-        r#"document.querySelector('.surface[data-app-id="terminal"]')?.dataset.focused === 'true'
-           && document.querySelector('.surface[data-app-id="files"]')?.dataset.obscured === 'true'
-           && document.querySelector('.surface[data-app-id="files"] .focus-shield')?.checkVisibility()"#,
+        r#"(() => {
+            const f = document.querySelector('.surface[data-app-id="files"]');
+            const t = document.querySelector('.surface[data-app-id="terminal"]');
+            const fz = Number(getComputedStyle(f).zIndex) || 0;
+            const tz = Number(getComputedStyle(t).zIndex) || 0;
+            return t?.dataset.focused === 'true'
+                && f?.dataset.obscured === 'true'
+                && f?.querySelector('.focus-shield')?.checkVisibility()
+                && tz > fz;
+        })()"#,
     )?;
+    // Allow drag commit (`interactive_op_end`) and post-drag terminal refocus microtask to settle.
+    thread::sleep(Duration::from_millis(300));
 
     // Compute click point on exposed left part of `click-guard.md` row.
     let row_pt = ff.evaluate(
@@ -3719,7 +3820,7 @@ fn gui_mobile_ux_seat(ctx: &SuiteContext<'_>) -> Result<()> {
     term.wait_for(
         READY,
         POLL,
-        r#"/\[1\]\+\s+Stopped\s+tr a-z A-Z/.test(document.querySelector('#screen')?.innerText || '')"#,
+        r#"/\[\d+\]\+\s+Stopped\s+tr a-z A-Z/.test(document.querySelector('#screen')?.innerText || '')"#,
     )?;
     run_terminal(page, "ps", true)?;
     term.wait_for(
@@ -3766,7 +3867,7 @@ fn gui_mobile_ux_seat(ctx: &SuiteContext<'_>) -> Result<()> {
     seat_page.wait_for(READY, POLL, "window.guiSession?.compositorPid > 0")?;
     let doc_iframe_sel = r#"section[data-role="window"] iframe"#;
     let doc_frame = seat_page.opaque_frame(doc_iframe_sel, READY)?;
-    wait_frame_visible(&doc_frame, r#"[aria-label="Document text"]"#)?;
+    wait_frame_visible(&doc_frame, r#"textarea#notes"#)?;
     seat_page.wait_for(
         READY,
         POLL,
@@ -3818,7 +3919,7 @@ fn gui_mobile_ux_seat(ctx: &SuiteContext<'_>) -> Result<()> {
     )?;
 
     // G-06: Escape-cancels-drag rolling back transform & geometry while preserving focus.
-    doc_frame.click_selector(r#"[aria-label="Document text"]"#)?;
+    doc_frame.click_selector(r#"textarea#notes"#)?;
     seat_page.wait_for(
         READY,
         POLL,
@@ -3870,19 +3971,19 @@ fn gui_mobile_ux_seat(ctx: &SuiteContext<'_>) -> Result<()> {
     )?;
 
     // G-07: `vk=229` IME composition preserves focus (does NOT trigger Alt+Backquote switch) + AXTree spans opaque srcdoc.
-    doc_frame.click_selector(r#"[aria-label="Document text"]"#)?;
+    doc_frame.click_selector(r#"textarea#notes"#)?;
     seat_page.ime_set_composition("にほん")?;
     doc_frame.wait_for(
         READY,
         POLL,
-        r#"document.querySelector('[aria-label="Document text"]')?.value === 'にほん'"#,
+        r#"document.querySelector('textarea#notes')?.value === 'にほん'"#,
     )?;
     seat_page.press_raw_key_chord("`", "Backquote", 229, MOD_ALT)?;
     seat_page.insert_text("日本語")?;
     doc_frame.wait_for(
         READY,
         POLL,
-        r#"document.querySelector('[aria-label="Document text"]')?.value === '日本語' && (document.querySelector('output')?.textContent || '').trim() === '3 characters'"#,
+        r#"document.querySelector('textarea#notes')?.value === '日本語' && (document.querySelector('output')?.textContent || '').trim() === '3 characters'"#,
     )?;
     ensure(
         seat_page.evaluate(r#"document.querySelector('section[data-role="window"]:has(iframe)')?.dataset.focused"#)? == "true",
@@ -3957,18 +4058,18 @@ fn gui_mobile_ux_seat(ctx: &SuiteContext<'_>) -> Result<()> {
     wait_hidden(&seat_page, &loss_sel)?;
 
     // G-09: Chromium-native clipboard copy & paste (Document + Pixel canvas).
-    frame_fill_input(&seat_page, &doc_frame, r#"[aria-label="Document text"]"#, "from this seat")?;
+    frame_fill_input(&seat_page, &doc_frame, r#"textarea#notes"#, "from this seat")?;
     click_in_frame_text(&seat_page, &doc_frame, "button", "Copy", true)?;
     seat_page.wait_for(
         READY,
         POLL,
         "navigator.clipboard.readText().then(t => t === 'from this seat')",
     )?;
-    doc_frame.click_selector(r#"[aria-label="Document text"]"#)?;
+    doc_frame.click_selector(r#"textarea#notes"#)?;
     seat_page.press_key_chord("v", "KeyV", 86, MOD_CTRL)?;
     wait_frame_text(&doc_frame, "output", "from this seat")?;
     seat_page.evaluate_async("navigator.clipboard.writeText('external clipboard')")?;
-    doc_frame.click_selector(r#"[aria-label="Document text"]"#)?;
+    doc_frame.click_selector(r#"textarea#notes"#)?;
     seat_page.press_key_chord("v", "KeyV", 86, MOD_CTRL)?;
     wait_frame_text(&doc_frame, "output", "external clipboard")?;
     seat_page.evaluate_async("navigator.clipboard.writeText('pixel native paste')")?;
@@ -4081,11 +4182,11 @@ fn gui_mobile_ux_seat(ctx: &SuiteContext<'_>) -> Result<()> {
                             const ws = new WebSocket(`${{proto}}//${{location.host}}/api/ws/channels/{c}`);
                             const evs = [];
                             let sent = false;
-                            const t = setTimeout(() => {{ ws.close(); reject(new Error('host ws timeout')); }}, 15000);
+                            const t = setTimeout(() => {{ ws.close(); reject(new Error('host ws timeout: ' + JSON.stringify(evs))); }}, 15000);
                             ws.onmessage = e => {{
                                 const msg = JSON.parse(e.data);
                                 evs.push(msg);
-                                if (!sent && (msg.event === 'peer_joined' || (msg.event === 'welcome' && (msg.peers?.length || 0) > 0))) {{
+                                if (!sent && (msg.event === 'peer_joined' || (msg.event === 'welcome' && (msg.peers || []).some(p => p.peer_id !== msg.peer_id)))) {{
                                     sent = true;
                                     ws.send(JSON.stringify({{ op: 'state', state: {{ pinned: 'Updated topic' }} }}));
                                     ws.send(JSON.stringify({{ op: 'publish', payload: {{ text: 'hello everyone' }} }}));
@@ -4150,6 +4251,7 @@ fn gui_mobile_ux_seat(ctx: &SuiteContext<'_>) -> Result<()> {
                 "Preview still has Go live button",
             )?;
             ensure_surface_unobscured(&host, "preview")?;
+            wait_frame_visible(&hpf, r#"button[aria-label="Present to others"]"#)?;
             hpf.click_selector(r#"button[aria-label="Present to others"]"#)?;
             let hpr = present_frame(&host)?;
             wait_frame_text(&hpr, "[data-room-badge]", &format!("Room: {stem}"))?;
@@ -4177,15 +4279,19 @@ fn gui_mobile_ux_seat(ctx: &SuiteContext<'_>) -> Result<()> {
             gpr.click_selector("[data-follow-host]")?;
             wait_frame_text(&gpr, "[data-slide-canvas] h1", "Two")?;
 
-            // Guest asks to speak -> Host allows -> Guest advances both to Three -> Host revokes -> private ACL kicks guest.
+            // Guest asks to speak (`to_owner` allowed for guests) -> Host clicks Allow -> under Round 2
+            // hardening (`ws_channels.rs`: `read_only: guest`), anonymous guests remain strictly read-only
+            // (`Following`) and cannot be escalated to channel writers; then private ACL revokes guest.
             gpr.click_selector("[data-ask-speak]")?;
             hpr.click_selector("[data-toggle-people]")?;
             wait_frame_text(&hpr, "[data-requests-list]", "guest")?;
             click_in_frame_text(&host, &hpr, "[data-requests-list] button", "Allow", false)?;
-            wait_frame_text(&gpr, "[data-role-badge]", "Co-presenting")?;
-            gpr.click_selector("[data-next-slide]")?;
-            wait_frame_text(&hpr, "[data-slide-canvas] h1", "Three")?;
-            click_in_frame_text(&host, &hpr, "[data-peers-list] button", "Revoke", false)?;
+            hpr.wait_for(
+                READY,
+                POLL,
+                r#"!(document.querySelector('[data-requests-list]')?.innerText || '').includes('guest')"#,
+            )?;
+            thread::sleep(Duration::from_millis(300));
             wait_frame_text(&gpr, "[data-role-badge]", &format!("Following {live_user}"))?;
             exec_cmd_ok(&host, &["/usr/bin/present", "access", &stem, "private"], ExecOpts::default())?;
             wait_frame_visible(&gpr, "[data-ended-banner]")?;

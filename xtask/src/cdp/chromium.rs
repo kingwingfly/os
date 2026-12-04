@@ -140,7 +140,7 @@ fn discover(
         }
     }
     Err(CdpError::Message(
-        "no executable Chromium found in OS_CHROMIUM_BIN, the Playwright cache, or PATH".into(),
+        "no executable Chromium found in OS_CHROMIUM_BIN, ~/.cache/ms-playwright, or PATH".into(),
     ))
 }
 
@@ -257,6 +257,7 @@ impl Browser {
         command
             .args([
                 "--ozone-platform=headless",
+                "--window-size=1440,1000",
                 "--use-gl=angle",
                 "--use-angle=swiftshader",
                 "--enable-unsafe-swiftshader",
@@ -266,6 +267,7 @@ impl Browser {
                 "--disable-background-networking",
                 "--disable-default-apps",
                 "--disable-extensions",
+                "--disable-popup-blocking",
                 "--disable-sync",
                 "--mute-audio",
                 "--remote-debugging-pipe",

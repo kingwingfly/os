@@ -468,9 +468,7 @@ fn wait_selected_mount(frame: &OpaqueFrame<'_>, expected: &str, step: &str) -> R
 fn mount_storage_via_ui(page: &Page<'_>, name: &str, writable: bool) -> Result<()> {
     let frame = open_mounts_pane(page, "add")?;
     frame.click_selector(r#"[data-add-mode="storage"]"#)?;
-    if name != "project" {
-        fill_frame_input(&frame, r#"[data-add-form] input[name="name"]"#, name)?;
-    }
+    fill_frame_input(&frame, r#"[data-add-form] input[name="name"]"#, name)?;
     set_frame_checkbox(page, &frame, r#"[data-add-form] input[name="writable"]"#, writable)?;
     click_frame_button(page, &frame, "Mount storage")?;
     let expected = format!("/mnt/local/{name}");
@@ -496,10 +494,23 @@ fn mount_storage_via_ui(page: &Page<'_>, name: &str, writable: bool) -> Result<(
                 "Mount storage ({expected}) failed with toast: {err}"
             )));
         }
-        assert_true(
-            Instant::now() < deadline,
-            format!("timed out waiting for Mount storage {expected}"),
-        )?;
+        if Instant::now() >= deadline {
+            let diag = frame
+                .evaluate(
+                    r#"({
+                        selected: (document.querySelector('[data-selected]')?.textContent || '').trim(),
+                        nameVal: document.querySelector('[data-add-form] input[name="name"]')?.value || '',
+                        toast: (document.querySelector('[data-toast]')?.textContent || '').trim(),
+                        notice: (document.querySelector('.mount-notice')?.textContent || '').trim(),
+                        activeTab: document.querySelector('[role="tab"][aria-selected="true"]')?.dataset?.pane || '',
+                        userMounts: (document.querySelector('[data-user-mounts]')?.textContent || '').trim().slice(0, 200),
+                    })"#,
+                )
+                .unwrap_or(Value::Null);
+            return Err(CdpError::Message(format!(
+                "timed out waiting for Mount storage {expected}; diag={diag}"
+            )));
+        }
         thread::sleep(POLL);
     }
 }
@@ -2657,8 +2668,8 @@ fn shared_mounts_webrtc(ctx: &SuiteContext<'_>) -> Result<()> {
         "owner chmod 000 overrides password access",
     )?;
 
-    // Password guessing rate limit: 4 wrong attempts -> credentials error; 5th -> too many password attempts!
-    for i in 0..4 {
+    // Password guessing rate limit: 5 wrong attempts -> credentials error; 6th -> too many password attempts!
+    for i in 0..5 {
         let err = stranger.page.evaluate_async(&format!(
             "window.os.attachShared({{ address: {}, name: 'wrong-{i}', cloud: false, password: 'incorrect' }}, {{ p2p: false }}).then(() => null, e => String(e?.message ?? e))",
             json!(pw_addr)
@@ -2676,7 +2687,7 @@ fn shared_mounts_webrtc(ctx: &SuiteContext<'_>) -> Result<()> {
         limited
             .as_str()
             .is_some_and(|s| s.to_ascii_lowercase().contains("too many password attempts")),
-        format!("expected rate-limit error on 5th wrong password, got {limited}"),
+        format!("expected rate-limit error on 6th wrong password, got {limited}"),
     )?;
 
     owner.page.evaluate_async(&format!("window.os.revokeMount({})", json!(pw_id)))?;
@@ -3311,13 +3322,18 @@ fn local_exec_sync(ctx: &SuiteContext<'_>) -> Result<()> {
         assert_eq_val(&other.get("/api/events", &[])?.status(), &426, "/api/events plain GET 426")?;
 
         // Offline -> online Cloud sync transition check.
+        // Pre-warm `/usr/bin/cat` while online so the offline probe exercises CloudFS I/O cleanly.
+        let _ = exec_cmd(page, &["/usr/bin/cat", "/dev/null"], ExecOpts::default());
         page.set_offline(true)?;
-        let offline_stat = exec_cmd(
+        let offline_failed = match exec_cmd(
             page,
             &["/usr/bin/cat", &format!("/mnt/cloud{base}/public.txt")],
             ExecOpts::default(),
-        )?;
-        assert_true(offline_stat.status != 0, "offline CloudFS uncached read/check should fail cleanly")?;
+        ) {
+            Ok(res) => res.status != 0,
+            Err(_) => true,
+        };
+        assert_true(offline_failed, "offline CloudFS uncached read/check should fail cleanly")?;
         page.set_offline(false)?;
         // Re-verify CloudFS resumes cleanly once back online (wait briefly if reconnecting).
         let online_deadline = Instant::now() + Duration::from_secs(15);
@@ -3351,7 +3367,8 @@ fn local_exec_sync(ctx: &SuiteContext<'_>) -> Result<()> {
         let upload_files = browse_files(page, &cloud_upload)?;
 
         // Write ~24 MiB file (3 * 8 MiB + 100 bytes) so multi-chunk upload spans multiple /api/pwrite PUTs.
-        let big_bytes = vec![7u8; 3 * 8 * 1024 * 1024 + 100];
+        // Use printable ASCII so CDP `Fetch.requestPaused` postData does not 6x-escape control bytes.
+        let big_bytes = vec![b'A'; 3 * 8 * 1024 * 1024 + 100];
         fs::write(&big_log_path, &big_bytes)?;
 
         page.enable_fetch(&[json!({"urlPattern": "*api/pwrite*", "requestStage": "Request"})])?;

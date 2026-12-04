@@ -57,9 +57,8 @@ During `cryptsetup open`, userspace briefly holds the unlocked volume key for th
 
 ```bash
 npm test                                           # Node unit tests + full Rust workspace + os-preview --all-features
-npx playwright test --project=chromium             # Playwright browser suites
-cargo xtask e2e --url http://127.0.0.1:8787        # Chromium CDP suites against a running deployment
-cargo xtask e2e --dist dist                        # Serve a built bundle on loopback and run the same suites
+cargo xtask e2e --url http://127.0.0.1:8787        # Pure-Rust Chromium CDP browser E2E suites against a running deployment
+cargo xtask e2e --dist dist                        # Serve a built bundle on loopback and run the browser E2E suites
 ```
 
 - `cargo xtask conformance --check --recorded` checks the recorded `baseline.json`, `expected-differences.toml`, `follow-up-issues.json`, and `matrix.md` offline. It skips live probes and the ABI compile gate.

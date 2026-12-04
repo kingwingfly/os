@@ -154,8 +154,28 @@ pub fn run_terminal(page: &Page<'_>, command: &str, wait: bool) -> Result<()> {
         .evaluate("Number(document.querySelector('#viewport')?.dataset.promptSeq || '0')")?
         .as_u64()
         .unwrap_or(0);
-    terminal.fill_input("#term-input", command)?;
-    terminal.press_key("Enter", "Enter", 13)?;
+    let focus_deadline = std::time::Instant::now() + READY;
+    loop {
+        let _ = terminal.click_selector("#viewport");
+        if terminal
+            .evaluate("document.hasFocus() && document.activeElement?.id === 'term-input'")?
+            .as_bool()
+            .unwrap_or(false)
+        {
+            break;
+        }
+        if std::time::Instant::now() >= focus_deadline {
+            return Err(CdpError::Timeout(
+                "timed out focusing #term-input in Terminal".into(),
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(80));
+    }
+    terminal.evaluate("document.querySelector('#term-input').value = ''")?;
+    if !command.is_empty() {
+        page.insert_text(command)?;
+    }
+    page.press_key("Enter", "Enter", 13)?;
     if wait {
         terminal.wait_for(
             READY,
@@ -246,13 +266,13 @@ pub fn exec_cmd(page: &Page<'_>, argv: &[&str], opts: ExecOpts<'_>) -> Result<Ex
         r#"(async () => {{
             let out = '', stderr = '';
             const opts = {{
-                stdin: {stdin},
                 sudo: {sudo},
                 onOutput(fd, text) {{
                     if (fd === 2) stderr += text;
                     else if (fd === 1) out += text;
                 }},
             }};
+            if (!{tty} || {stdin}.length > 0) opts.stdin = {stdin};
             const cwd = {cwd};
             if (cwd !== null) opts.cwd = cwd;
             const env = {env};

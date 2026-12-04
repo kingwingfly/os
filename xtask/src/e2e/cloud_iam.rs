@@ -665,11 +665,26 @@ fn settings_ready<'p>(page: &'p Page<'_>) -> Result<OpaqueFrame<'p>> {
         r#"(() => {
             const s = document.querySelector('.surface[data-app-id="settings"]');
             const shield = s?.querySelector('.focus-shield');
+            const loader = s?.querySelector('.surface-loading');
             return s?.dataset.focused === 'true'
                 && s?.dataset.obscured !== 'true'
-                && (!shield || shield.hidden === true);
+                && (!shield || shield.hidden === true)
+                && !loader;
         })()"#,
     )?;
+    frame.wait_for(
+        READY,
+        POLL,
+        r#"Boolean(document.querySelector('#settings-app')) && /Local:|Cloud:/.test(document.querySelector('[data-sidebar-status]')?.textContent || '')"#,
+    )?;
+    // Flush two animation frames in both host and OOPIF so Chromium's hit-test surface tree
+    // reflects removal of `.surface-loading` and final Settings layout before clicking controls.
+    let _ = page.evaluate_async(
+        "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))",
+    );
+    let _ = frame.evaluate(
+        "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))",
+    );
     Ok(frame)
 }
 
@@ -1203,25 +1218,42 @@ fn cloud_signin_auth(ctx: &SuiteContext<'_>) -> Result<()> {
         let p2_tok = proc2["token"].as_str().ok_or_else(|| fail("missing p2 token"))?.to_owned();
 
         let sec_res = (|| -> Result<()> {
+            let fetch_file_status = |p: &Page<'_>, path: &str, tok: &str, pid: u64, inst: &str| -> Result<(u16, String)> {
+                let res = p.evaluate_async(&format!(
+                    r#"(async () => {{
+                        const r = await fetch('/api/file?path=' + encodeURIComponent({path}), {{
+                            headers: {{
+                                'X-Process-Token': {tok},
+                                'X-Process-Pid': {pid},
+                                'X-OS-Instance': {inst},
+                            }},
+                        }});
+                        return {{ status: r.status, text: await r.text() }};
+                    }})()"#,
+                    path = json!(path),
+                    tok = json!(tok),
+                    pid = json!(pid.to_string()),
+                    inst = json!(inst),
+                ))?;
+                Ok((
+                    res["status"].as_u64().unwrap_or(0) as u16,
+                    res["text"].as_str().unwrap_or_default().to_owned(),
+                ))
+            };
+
             // Live token reads `/api/file` cleanly.
-            let live_file = root_http.get(
-                &format!("/api/file?path={}", url_encode(&rev_file)),
-                &[
-                    ("X-Process-Token", &p1_tok),
-                    ("X-Process-Pid", &p1_pid.to_string()),
-                    ("X-OS-Instance", &instance_id),
-                ],
-            )?;
-            ensure_eq(live_file.status(), 200, "live /api/file status")?;
-            ensure_eq(live_file.text(), "SECRET_SIGKILL", "live /api/file body")?;
+            let (live_st, live_body) = fetch_file_status(&sec_page, &rev_file, &p1_tok, p1_pid, &instance_id)?;
+            ensure_eq(live_st, 200, "live /api/file status")?;
+            ensure_eq(live_body, "SECRET_SIGKILL", "live /api/file body")?;
 
             // SIGKILL immediately zombifies p1 AND revokes its `/api/fs` + `/api/file` token (no cache lag).
             dedicated_kernel_ok(&sec_page, &tag, "kill", json!({ "pid": p1_pid, "signal": 9 }))?;
             let polled = dedicated_kernel_ok(&sec_page, &tag, "poll", json!({ "pids": [p1_pid] }))?;
             ensure_eq(polled[0]["state"].as_str(), Some("zombie"), "p1 zombie after SIGKILL")?;
 
+            let mut proc_http = ctx.http_client()?;
             let (st, fs_rev, _) = fs_rpc(
-                &mut root_http,
+                &mut proc_http,
                 &p1_tok,
                 None,
                 json!("connect"),
@@ -1234,31 +1266,24 @@ fn cloud_signin_auth(ctx: &SuiteContext<'_>) -> Result<()> {
                 format!("unexpected revoked /api/fs errno: {fs_rev}"),
             )?;
 
-            let rev_file_resp = root_http.get(
-                &format!("/api/file?path={}", url_encode(&rev_file)),
-                &[
-                    ("X-Process-Token", &p1_tok),
-                    ("X-Process-Pid", &p1_pid.to_string()),
-                    ("X-OS-Instance", &instance_id),
-                ],
-            )?;
+            let (rev_st, _) = fetch_file_status(&sec_page, &rev_file, &p1_tok, p1_pid, &instance_id)?;
             ensure(
-                matches!(rev_file_resp.status(), 401 | 403),
-                format!("expected 401/403 after SIGKILL on /api/file, got {}", rev_file_resp.status()),
+                matches!(rev_st, 401 | 403),
+                format!("expected 401/403 after SIGKILL on /api/file, got {rev_st}"),
             )?;
 
             // `reexec` token rotation: open a CloudFS file on p2, rotate via `reexec`, verify old token revoked & new token retains open-ref!
-            let conn = fs_rpc_ok(&mut root_http, &p2_tok, None, json!("connect"), &instance_id)?;
+            let conn = fs_rpc_ok(&mut proc_http, &p2_tok, None, json!("connect"), &instance_id)?;
             let sess = conn["session"].clone();
             let guest_dir = fs_rpc_ok(
-                &mut root_http,
+                &mut proc_http,
                 &p2_tok,
                 Some(&sess),
                 json!({ "lookup": { "dir": conn["root"], "name": "guest" } }),
                 &instance_id,
             )?;
             let created = fs_rpc_ok(
-                &mut root_http,
+                &mut proc_http,
                 &p2_tok,
                 Some(&sess),
                 json!({
@@ -1295,7 +1320,7 @@ fn cloud_signin_auth(ctx: &SuiteContext<'_>) -> Result<()> {
 
             // Old token immediately fails closed on `/api/fs`.
             let (st, old_fs, _) = fs_rpc(
-                &mut root_http,
+                &mut proc_http,
                 &p2_tok,
                 Some(&sess),
                 json!({ "sync": { "open": open_ref, "data_only": false } }),
@@ -1319,11 +1344,11 @@ fn cloud_signin_auth(ctx: &SuiteContext<'_>) -> Result<()> {
                 "operation": { "write": { "at": { "offset": 0 }, "length": payload.len() } },
             })
             .to_string();
-            let wr = fs_data_raw(&mut root_http, Some(&instance_id), &hdr, payload)?;
+            let wr = fs_data_raw(&mut proc_http, Some(&instance_id), &hdr, payload)?;
             ensure(wr.ok(), format!("rotated token write failed ({}): {}", wr.status(), wr.text()))?;
 
-            fs_rpc_ok(&mut root_http, &new_tok, Some(&sess), json!({ "release": { "open": open_ref } }), &instance_id)?;
-            fs_rpc_ok(&mut root_http, &new_tok, Some(&sess), json!("disconnect"), &instance_id)?;
+            fs_rpc_ok(&mut proc_http, &new_tok, Some(&sess), json!({ "release": { "open": open_ref } }), &instance_id)?;
+            fs_rpc_ok(&mut proc_http, &new_tok, Some(&sess), json!("disconnect"), &instance_id)?;
 
             let read_back = root_http.get(&format!("/api/file?path={}", url_encode(&reexec_file)), &[])?;
             ensure(read_back.ok(), "read back reexec output")?;
@@ -3201,6 +3226,28 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
         let cli_sa_slug = format!("cli-sa-{suffix}");
         let gui_sa_slug = format!("gui-sa-{suffix}");
 
+        // Prune stale `guard-*`/`exempt-*` deny policies left in `default` org by earlier interrupted runs.
+        let mut root_api = ctx.http_client()?;
+        let (st, _, txt) = api_json(
+            &mut root_api,
+            "POST",
+            "/api/cloud-auth/login",
+            Some(&json!({ "username": "root", "password": root_pw })),
+            &[],
+        )?;
+        ensure_eq(st, 200, &format!("root login for b3-03 cleanup: {txt}"))?;
+        let (st, denies, _) = api_json(&mut root_api, "GET", "/api/cloud/orgs/default/iam/deny", None, &[])?;
+        if st == 200 {
+            for p in denies["policies"].as_array().into_iter().flatten() {
+                let name = p["display_name"].as_str().unwrap_or("");
+                if (name.starts_with("guard-") || name.starts_with("exempt-"))
+                    && let Some(id) = p["id"].as_str()
+                {
+                    let _ = api_json(&mut root_api, "DELETE", &format!("/api/cloud/orgs/default/iam/deny/{id}"), None, &[]);
+                }
+            }
+        }
+
         let page = ctx.page;
         page.navigate(&format!("{}/", ctx.base_url))?;
         wait_for_desktop_ready(page)?;
@@ -3476,9 +3523,15 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
         frame_wait_text(&frame, "[data-iam-deny-list]", &deny_name)?;
 
         frame.click_selector(r#"[data-iam-exp-preset="sysroot.roots.delete"]"#)?;
+        frame_wait_value(&frame, "[data-iam-exp-perm]", "sysroot.roots.delete")?;
         frame.click_selector("[data-iam-exp-run]")?;
         frame_wait_text(&frame, "[data-iam-explain-result]", "DENY")?;
-        frame_wait_text(&frame, "[data-iam-explain-result]", &deny_name)?;
+        if let Err(err) = frame_wait_text(&frame, "[data-iam-explain-result]", &deny_name) {
+            let actual = frame
+                .evaluate("document.querySelector('[data-iam-explain-result]')?.textContent || ''")
+                .unwrap_or(Value::Null);
+            return Err(fail(format!("{err}; explain actual={actual}")));
+        }
 
         frame_click_row_button(page, &frame, "[data-iam-deny-list]", &deny_name, None, "[data-iam-deny-del]")?;
         frame_wait_not_text(&frame, "[data-iam-deny-list]", &deny_name)?;

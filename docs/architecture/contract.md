@@ -33,7 +33,7 @@ Authoritative kernel, VFS, mount, IPC, GUI, boot, and boundary invariants for OS
 
 - **Instance**: One booted OS kernel with its own root filesystem, local `/etc/{passwd,group,shadow,sudoers}`, PID 1 `/usr/bin/init`, process table, mount namespaces, and local cgroup v2 tree.
 - **Host**: The environment providing storage, timers, networking, and presentation (`web/` in browsers; `crates/os-native` on native Linux).
-- **Evidence**: Behavioral claims are backed by automated unit/integration tests (`npm test`), Playwright (`npx playwright test --project=chromium`), Chromium CDP (`cargo xtask e2e --url http://127.0.0.1:8787` against a deployment or `cargo xtask e2e --dist dist` against built assets), and the recorded Linux vs OS conformance suite (`cargo xtask conformance --check --recorded` → [../compat/matrix.md](../compat/matrix.md)).
+- **Evidence**: Behavioral claims are backed by automated unit/integration tests (`npm test`), pure-Rust Chromium CDP browser E2E suites (`cargo xtask e2e --url http://127.0.0.1:8787` against a deployment or `cargo xtask e2e --dist dist` against built assets), and the recorded Linux vs OS conformance suite (`cargo xtask conformance --check --recorded` → [../compat/matrix.md](../compat/matrix.md)).
 
 ---
 

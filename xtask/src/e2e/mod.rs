@@ -1,4 +1,9 @@
+mod boot_storage;
+mod cloud_iam;
 pub mod common;
+mod gui_apps;
+mod hostfs_mounts;
+mod services_net;
 mod suites;
 
 use crate::cdp::{self, Browser, BrowserConfig, CdpError, server::StaticServer};
@@ -12,9 +17,19 @@ use std::time::Instant;
 
 const DEFAULT_URL: &str = "http://127.0.0.1:8787";
 const USAGE: &str = "cargo xtask e2e [--url URL | --dist DIR] [--filter PAT] [--jobs N] [--headless-shell] [--screenshot-dir DIR]
-Runs desktop-boot, stage0-menu, browser-conformance, local-isolation, system-menu-lock, and desktop-shell. PAT matches a substring of the suite name.
-The URL defaults to OS_TEST_URL or http://127.0.0.1:8787. Use --dist DIR to serve a built dist/ directory
-with the built-in COOP/COEP HTTP server. The default job count is 1.";
+Runs all Chromium CDP browser E2E suites (core, boot/storage, cloud/IAM, GUI apps, HostFS/mounts, services/net).
+PAT matches a substring of the suite name. The URL defaults to OS_TEST_URL or http://127.0.0.1:8787.
+Use --dist DIR to serve a built dist/ directory with the built-in COOP/COEP HTTP server. The default job count is 1.";
+
+fn all_suites() -> Vec<suites::Suite> {
+    let mut all = suites::ALL.to_vec();
+    all.extend(boot_storage::suites());
+    all.extend(cloud_iam::suites());
+    all.extend(gui_apps::suites());
+    all.extend(hostfs_mounts::suites());
+    all.extend(services_net::suites());
+    all
+}
 
 #[derive(Debug, PartialEq)]
 struct Options {
@@ -98,6 +113,8 @@ fn run_suite(
 ) -> cdp::Result<()> {
     let context = browser.new_context()?;
     let page = context.new_page()?;
+    let ip = format!("e2e-{}-{}", suite.name, common::unique_suffix());
+    page.set_extra_http_headers(&[("CF-Connecting-IP", &ip)])?;
     let ctx = SuiteContext {
         browser,
         context: &context,
@@ -146,7 +163,8 @@ pub fn run(args: Vec<String>) -> crate::Result<()> {
         return Ok(());
     }
     let mut options = Options::parse(args, std::env::var("OS_TEST_URL").ok())?;
-    let selected: Vec<_> = suites::ALL
+    let all = all_suites();
+    let selected: Vec<_> = all
         .iter()
         .filter(|s| s.name.contains(&options.filter))
         .collect();
@@ -292,5 +310,13 @@ mod tests {
         ])
         .unwrap_err();
         assert!(error.to_string().contains("no e2e suite matches"));
+    }
+
+    #[test]
+    fn registered_suites_are_complete_and_uniquely_named() {
+        let all = all_suites();
+        assert_eq!(all.len(), 27);
+        let names: HashSet<&str> = all.iter().map(|s| s.name).collect();
+        assert_eq!(names.len(), all.len(), "duplicate suite name registered");
     }
 }

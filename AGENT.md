@@ -39,8 +39,7 @@ npm run build                                        # Compile WASI/WASM, dash, 
 npm run build:web                                    # Fast web-only rebuild
 worker-build --release crates/worker                 # Rebuild Cloudflare Worker WASM
 npm test                                             # Node unit tests + cargo test --workspace + os-preview --all-features
-npx playwright test --project=chromium               # Playwright against the local Wrangler dev server
-cargo xtask e2e --url http://127.0.0.1:8787          # Chromium CDP tests against a running server
+cargo xtask e2e --url http://127.0.0.1:8787          # Pure-Rust Chromium CDP browser E2E suites against a running server
 cargo xtask e2e --dist dist                          # Serve a built dist/ with isolation headers for CDP tests
 ```
 
@@ -51,5 +50,5 @@ Run `npm run setup` to create local `.dev.vars` and `.local-password`. Assemble 
 - `cargo xtask conformance --report` renders `matrix.md` from the recorded baseline. Refresh the observations first with `cargo xtask conformance --target linux` and `cargo xtask conformance --target os`. The GUI rows `G-01` through `G-10` are a coverage index rendered by `scripts/conformance/report.mjs`.
 - `node scripts/conformance/check-abi.mjs` runs the separate compile gate that checks exhaustive handling of `abi::Call` against `crates/conformance/src/abi_audit.rs`.
 
-- Always use `--project=chromium` for Playwright runs unless explicitly verifying Firefox/WebKit.
+- Use `cargo xtask e2e --filter <name>` to target individual Chromium CDP suites (or `--jobs N` to run suites in parallel).
 - Keep commits clean, focused, and GPG-signed when committing to git; never commit `.dev.vars`, `.local-password`, `.wrangler/`, or scratch files.

@@ -3,6 +3,7 @@ use crate::cdp::{CdpError, OpaqueFrame, Page, Result};
 use serde_json::{Value, json};
 use std::time::Duration;
 
+#[derive(Clone, Copy)]
 pub(super) struct Suite {
     pub name: &'static str,
     pub run: fn(&SuiteContext<'_>) -> Result<()>,

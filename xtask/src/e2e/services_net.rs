@@ -13,6 +13,7 @@ use super::common::{
     self, ExecOpts, POLL, READY, SuiteContext, api_login, api_login_root, api_register_user,
     cloud_sign_in, cloud_sign_out, exec_cmd, exec_cmd_ok, exec_sh, no_exceptions, page_call,
     page_put, page_rmrf, page_sys, run_terminal, terminal_frame, unique_suffix,
+    wait_for_desktop_ready,
 };
 use super::suites::Suite;
 use crate::cdp::{
@@ -2022,6 +2023,7 @@ fn svc_kubelet_overlay(ctx: &SuiteContext<'_>) -> Result<()> {
     // 1. Fresh boot invariants: ZERO /api/cluster/*, /api/overlay/*, /api/net/*, /api/service-auth.
     page.clear_requests();
     page.navigate(&format!("{url}/"))?;
+    wait_for_desktop_ready(page)?;
     page.wait_for(
         READY,
         POLL,
@@ -2441,7 +2443,7 @@ fn svc_kubelet_overlay(ctx: &SuiteContext<'_>) -> Result<()> {
 
         // Reload tab -> kubelet.service stays enabled via /etc/services/.enabled.json.
         page.reload()?;
-        page.wait_for(READY, POLL, "Boolean(window.os?.exec)")?;
+        wait_for_desktop_ready(page)?;
         let reloaded = poll_until(READY, POLL, "kubelet status after reload", || {
             let s = run_service(page, &["status", "kubelet"], false)?;
             Ok((service_field(&s, "Unit") == Some("kubelet.service")).then_some(s))
@@ -2714,9 +2716,9 @@ fn svc_kubelet_overlay(ctx: &SuiteContext<'_>) -> Result<()> {
                 format!("tunctl hold failed with status {hold_status}"),
             )?;
             ov_page.wait_for(
-                Duration::from_secs(8),
+                Duration::from_secs(12),
                 POLL,
-                "window.os.overlayDebugState().activeCount === 0",
+                "window.os.overlayDebugState().then(s => s?.activeCount === 0)",
             )?;
             no_exceptions(&ov_page)
         })();
@@ -2761,6 +2763,7 @@ fn svc_lifecycle_policies(ctx: &SuiteContext<'_>) -> Result<()> {
     {
         let page = ctx.page;
         page.navigate(&format!("{url}/"))?;
+        wait_for_desktop_ready(page)?;
         page.wait_for(
             READY,
             POLL,
@@ -3190,7 +3193,7 @@ fn svc_lifecycle_policies(ctx: &SuiteContext<'_>) -> Result<()> {
             "Boolean(window.policyRun?.input && window.policyRun?.group?.pids?.length > 0)",
         )?;
 
-        ppage.evaluate("window.policyTarget = window.open('/?recovery=1')")?;
+        ppage.evaluate("window.policyTarget = window.open('/?recovery=1'); true;")?;
         let peer = ppage.wait_for_popup(READY)?;
         let seat_res = (|| -> Result<()> {
             peer.wait_for(READY, POLL, "Boolean(window.os?.attachConsole)")?;
@@ -3273,6 +3276,21 @@ fn svc_lifecycle_policies(ctx: &SuiteContext<'_>) -> Result<()> {
     //    `/api/pwrite` `/dev/full` ENOSPC.
     if ctx.is_wrangler {
         let mut client = ctx.http_client()?;
+        // Unauthenticated requests to non-`/srv` `/api/file` paths must be denied (403).
+        let unauth_zero = client.get(&file_url("/dev/zero"), &[])?;
+        ensure(
+            unauth_zero.status() == 403,
+            format!(
+                "unauthenticated GET /dev/zero expected 403, got {}",
+                unauth_zero.status()
+            ),
+        )?;
+        let password = admin_password(ctx)?;
+        let login = api_login_root(&mut client, &password)?;
+        ensure(
+            login.ok(),
+            format!("byte-device root login failed HTTP {}: {}", login.status(), login.text()),
+        )?;
         let check_dev_bytes = |name: &str, data: &[u8], expected_len: usize| -> Result<()> {
             ensure(
                 data.len() == expected_len,
@@ -3686,19 +3704,19 @@ fn svc_archive_sound(ctx: &SuiteContext<'_>) -> Result<()> {
                         }
                     }),
                 )?;
-                let containers_disabled = initial_poll["state"] == "failed"
-                    && initial_poll
-                        .to_string()
-                        .contains("The executor could not be started");
-
-                if containers_disabled {
+                let is_containers_unavailable = |val: &Value| -> bool {
+                    let s = val.to_string();
+                    s.contains("Containers are not available")
+                        || s.contains("The executor could not be started")
+                };
+                if is_containers_unavailable(&initial_poll) {
                     // Wrangler ran with `--enable-containers=false`: skip container-run steps cleanly.
                     return Ok(());
                 }
 
                 // Containers enabled! Wait for completion, verify idempotent retry doesn't re-write,
                 // test queue-cap EAGAIN + close cancellation, and Terminal zip/unzip/tar + Ctrl+C!
-                poll_until(
+                let job_completed = poll_until(
                     Duration::from_secs(120),
                     Duration::from_millis(300),
                     "archive create job done",
@@ -3713,8 +3731,11 @@ fn svc_archive_sound(ctx: &SuiteContext<'_>) -> Result<()> {
                                 }
                             }),
                         )?;
+                        if is_containers_unavailable(&st) {
+                            return Ok(Some(false));
+                        }
                         if st["state"] == "done" {
-                            return Ok(Some(()));
+                            return Ok(Some(true));
                         }
                         if st["state"] == "failed" || st["state"] == "cancelled" {
                             return Err(CdpError::Message(format!("create job ended {st}")));
@@ -3722,6 +3743,10 @@ fn svc_archive_sound(ctx: &SuiteContext<'_>) -> Result<()> {
                         Ok(None)
                     },
                 )?;
+                if !job_completed {
+                    // Wrangler ran with `--enable-containers=false`: skip container-run steps cleanly.
+                    return Ok(());
+                }
                 let _ = api_call(&mut root, json!({ "unlink": { "path": format!("{base}/result.zip") } }))?;
                 let retried_after = api_call(
                     &mut root,
@@ -3962,7 +3987,33 @@ fn svc_archive_sound(ctx: &SuiteContext<'_>) -> Result<()> {
                 Duration::from_secs(20),
                 POLL,
                 r#"/● \d\d:\d\d/.test(document.querySelector('#screen')?.innerText || '')"#,
-            )?;
+            )
+            .map_err(|e| {
+                let scr = term
+                    .evaluate("document.querySelector('#screen')?.innerText || ''")
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                let probe = mic_page
+                    .evaluate_async(&format!(
+                        r#"(async () => {{
+                            const cs = await window.os.cloudStatus().catch(e => String(e));
+                            const st = await fetch('/api/sys', {{
+                                method: 'POST',
+                                headers: {{ 'Content-Type': 'application/json' }},
+                                body: JSON.stringify({{ calls: [
+                                    {{ stat: {{ path: {dir} }} }},
+                                    {{ open: {{ path: {dest}, flags: 0o1 | 0o100 | 0o200 | 0o2000, mode: 0o666 }} }},
+                                ] }}),
+                            }}).then(r => r.json()).catch(e => String(e));
+                            return {{ cs, st }};
+                        }})()"#,
+                        dir = json!(format!("/mnt/cloud{home}")),
+                        dest = json!(format!("/mnt/cloud{home}/probe.weba")),
+                    ))
+                    .unwrap_or(Value::Null);
+                CdpError::Message(format!("{e}\nTerminal screen:\n{scr}\nProbe:\n{probe}"))
+            })?;
 
             poll_until(
                 Duration::from_secs(15),
@@ -4497,8 +4548,8 @@ fn svc_wasi_runtime(ctx: &SuiteContext<'_>) -> Result<()> {
                         start('srv', '/tmp/u10/srv.wasm');
                         await waitOut('srv', 'U10_READY');
 
-                        // Drop browser Cloud session & ambient local account to guest (uid 65534).
-                        await fetch('/api/cloud-auth/logout', {{ method: 'POST' }});
+                        // Drop ambient local account to guest (uid 65534, cloud_access=false)
+                        // while keeping the Cloud session alive for the already-running root sender.
                         await req('sync_account', GUEST);
 
                         start('cli', '/tmp/u10/cli.wasm');

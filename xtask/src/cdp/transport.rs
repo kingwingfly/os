@@ -17,7 +17,7 @@ pub struct Event {
 
 type Subscriber = Box<dyn Fn(&Arc<Event>) -> bool + Send>;
 
-const MAX_FRAME: usize = 16 * 1024 * 1024;
+const MAX_FRAME: usize = 64 * 1024 * 1024;
 
 fn read_frame(reader: &mut impl BufRead, frame: &mut Vec<u8>) -> io::Result<()> {
     frame.clear();

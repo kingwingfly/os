@@ -13,8 +13,7 @@ use std::time::{Duration, SystemTime};
 
 type EtagCache = Mutex<HashMap<(PathBuf, u64, SystemTime), String>>;
 
-/// Embedded test-only offline Release v2 installer & Stage 1 diagnostic harness
-/// matching `tests/offline-boot-fixture.mjs` (WEB-R2-P1-05).
+/// Embedded test-only offline Release v2 installer & Stage 1 diagnostic harness (WEB-R2-P1-05).
 pub const OFFLINE_BOOT_HTML: &str = r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>OS Offline Test Fixture (Release v2)</title><link rel="icon" href="data:,"></head>
 <body><pre id="status">Offline test fixture ready.</pre>

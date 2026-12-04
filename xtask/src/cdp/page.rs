@@ -770,6 +770,13 @@ impl<'a> Page<'a> {
                         {
                             continue;
                         }
+                        if (method == "Fetch.enable"
+                            || method == "Network.emulateNetworkConditions"
+                            || method == "Network.setExtraHTTPHeaders")
+                            && kind == TargetKind::Worker
+                        {
+                            continue;
+                        }
                         child_transport.send(Some(child), method, params, COMMAND_TIMEOUT)?;
                     }
                     if let Some(state) = observer.upgrade()
@@ -993,7 +1000,13 @@ impl<'a> Page<'a> {
             .unwrap()
             .sessions
             .iter()
-            .filter(|(_, s)| s.network_ready)
+            .filter(|(_, s)| {
+                s.network_ready
+                    && !((method == "Fetch.enable"
+                        || method == "Network.emulateNetworkConditions"
+                        || method == "Network.setExtraHTTPHeaders")
+                        && s.kind == TargetKind::Worker)
+            })
             .map(|(id, _)| id.clone())
             .collect();
         for id in sessions {
@@ -1015,6 +1028,17 @@ impl<'a> Page<'a> {
             json!({
                 "offline":offline, "latency":0, "downloadThroughput":-1, "uploadThroughput":-1
             }),
+        )
+    }
+
+    pub fn set_extra_http_headers(&self, headers: &[(&str, &str)]) -> Result<()> {
+        let mut map = serde_json::Map::new();
+        for &(k, v) in headers {
+            map.insert(k.to_owned(), json!(v));
+        }
+        self.configure_network(
+            "Network.setExtraHTTPHeaders",
+            json!({"headers": Value::Object(map)}),
         )
     }
 
@@ -1052,7 +1076,7 @@ impl<'a> Page<'a> {
             .unwrap()
             .sessions
             .iter()
-            .filter(|(_, s)| s.network_ready)
+            .filter(|(_, s)| s.network_ready && s.kind != TargetKind::Worker)
             .map(|(id, _)| id.clone())
             .collect();
         for id in sessions {
@@ -1492,8 +1516,16 @@ impl<'a> Page<'a> {
     }
 
     pub fn click_selector(&self, selector: &str) -> Result<()> {
-        let (x, y) = point_xy(&self.evaluate(&element_center(selector))?)?;
-        self.click_point(x, y)
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let info = self.evaluate(&element_center(selector))?;
+            let (x, y) = point_xy(&info)?;
+            if info["occluded"] == true && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            return self.click_point(x, y);
+        }
     }
 
     pub fn dblclick_selector(&self, selector: &str) -> Result<()> {
@@ -1734,7 +1766,34 @@ fn element_center(selector: &str) -> String {
         e.scrollIntoView({{block:'nearest', inline:'nearest', behavior:'instant'}});
         const r = e.getBoundingClientRect();
         if (!r.width || !r.height) throw new Error('empty bounds for ' + {selector});
-        return {{x:r.left + r.width/2, y:r.top + r.height/2}};
+        const x = r.left + r.width/2, y = r.top + r.height/2;
+        const hit = document.elementFromPoint(x, y);
+        const occluded = Boolean(hit && hit !== e && !e.contains(hit) && !hit.contains(e) && hit.closest?.('.toast, .toast-stack'));
+        return {{x, y, occluded}};
+    }})()"#,
+        selector = json!(selector)
+    )
+}
+
+fn element_center_settled(selector: &str) -> String {
+    format!(
+        r#"(async () => {{
+        let e = document.querySelector({selector});
+        if (!e) throw new Error('missing element ' + {selector});
+        e.scrollIntoView({{block:'nearest', inline:'nearest', behavior:'instant'}});
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+        if (!e.isConnected) {{
+            e = document.querySelector({selector});
+            if (!e) throw new Error('missing element ' + {selector});
+            e.scrollIntoView({{block:'nearest', inline:'nearest', behavior:'instant'}});
+            await new Promise(r => requestAnimationFrame(r));
+        }}
+        const r = e.getBoundingClientRect();
+        if (!r.width || !r.height) throw new Error('empty bounds for ' + {selector});
+        const x = r.left + r.width/2, y = r.top + r.height/2;
+        const hit = document.elementFromPoint(x, y);
+        const occluded = Boolean(hit && hit !== e && !e.contains(hit) && !hit.contains(e) && hit.closest?.('.toast, .toast-stack'));
+        return {{x, y, occluded}};
     }})()"#,
         selector = json!(selector)
     )
@@ -1814,8 +1873,51 @@ impl OpaqueFrame<'_> {
     }
 
     pub fn click_selector(&self, selector: &str) -> Result<()> {
-        let (x, y) = self.selector_viewport_point(selector)?;
-        self.page.click_point(x, y)
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let info = self.evaluate_async(&element_center_settled(selector))?;
+            let (fx, fy) = point_xy(&info)?;
+            if info["occluded"] == true && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            let (x, y) = self.viewport_point(fx, fy)?;
+            let host_hit = self.page.evaluate_async(&format!(
+                r#"(async () => {{
+                    await new Promise(r => requestAnimationFrame(r));
+                    const frame = document.querySelector({sel});
+                    const surface = frame?.closest?.('.surface');
+                    const hit = document.elementFromPoint({x}, {y});
+                    if (!hit) return 'none';
+                    if (hit.closest?.('.toast, .toast-stack, .surface-loading')) return 'toast';
+                    if (surface && hit.closest?.('.focus-shield') && surface.contains(hit)) return 'shield';
+                    return 'ok';
+                }})()"#,
+                sel = json!(self.selector),
+                x = x,
+                y = y,
+            ))?;
+            if host_hit == "toast" && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            if host_hit == "shield" && Instant::now() < deadline {
+                self.page.click_point(x, y)?;
+                let _ = self.page.wait_for(
+                    Duration::from_secs(3),
+                    Duration::from_millis(40),
+                    &format!(
+                        r#"(() => {{
+                            const s = document.querySelector({sel})?.closest?.('.surface');
+                            return !s?.querySelector('.focus-shield')?.checkVisibility();
+                        }})()"#,
+                        sel = json!(self.selector),
+                    ),
+                );
+                continue;
+            }
+            return self.page.click_point(x, y);
+        }
     }
 
     pub fn hover_selector(&self, selector: &str) -> Result<()> {

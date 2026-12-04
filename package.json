@@ -10,7 +10,7 @@
     "setup": "node scripts/setup.mjs",
     "seed": "node scripts/seed.mjs",
     "test": "node --test tests/*.test.mjs && cargo test --workspace && cargo test -p os-preview --all-features",
-    "test:e2e": "playwright test"
+    "test:e2e": "cargo xtask e2e"
   },
   "dependencies": {
     "@codemirror/lang-cpp": "^6.0.3",
@@ -26,7 +26,6 @@
     "codemirror": "^6.0.2"
   },
   "devDependencies": {
-    "@playwright/test": "^1.65.1",
     "binaryen": "^132.0.0",
     "esbuild": "^0.28.2",
     "wrangler": "4.166.0"
