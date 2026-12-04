@@ -21,7 +21,10 @@ kernel = { package = "os-kernel", path = "../kernel" }
 # getfattr -m patterns, with the regular expressions fd takes.
 regex = { version = "1.13", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
 hmac = "0.13"
+hkdf = "0.13"
 sha2 = "0.11"
+pqc-common = { path = "../pqc-common" }
+getrandom = { version = "0.4", features = ["wasm_js"] }
 base64 = "0.23"
 wasm-bindgen.workspace = true
 js-sys.workspace = true

@@ -21,7 +21,6 @@ abi = { package = "os-abi", path = "../abi" }
 base64 = "0.23"
 cowtree = { package = "os-cowtree", path = "../cowtree" }
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
-hmac = "0.13"
 libc = "0.2"
 os-cluster-state = { path = "../cluster-state" }
 os-core = { path = "../core" }

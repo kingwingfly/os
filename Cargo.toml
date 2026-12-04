@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/conformance", "crates/vfs", "crates/cowtree", "crates/cowfs", "crates/luks2", "crates/cluster-state", "crates/cloud-iam", "crates/sha256", "crates/oci", "crates/net-policy", "crates/gui-proto", "crates/task-sdk", "crates/local-helper", "crates/image", "xtask", "crates/abi", "crates/services", "crates/posix", "crates/utilities", "crates/kernel", "crates/userland", "crates/core", "crates/worker", "crates/frontend", "crates/preview", "crates/jobs", "crates/client-kernel", "crates/os-native", "crates/os-nbd", "crates/os-csi", "crates/os-cni", "crates/containerd-shim-os"]
+members = ["crates/conformance", "crates/vfs", "crates/cowtree", "crates/cowfs", "crates/luks2", "crates/cluster-state", "crates/cloud-iam", "crates/sha256", "crates/pqc-common", "crates/oci", "crates/net-policy", "crates/gui-proto", "crates/task-sdk", "crates/local-helper", "crates/image", "xtask", "crates/abi", "crates/services", "crates/posix", "crates/utilities", "crates/kernel", "crates/userland", "crates/core", "crates/worker", "crates/frontend", "crates/preview", "crates/jobs", "crates/client-kernel", "crates/os-native", "crates/os-nbd", "crates/os-csi", "crates/os-cni", "crates/containerd-shim-os"]
 resolver = "2"
 
 [workspace.dependencies]
@@ -24,6 +24,22 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.wasmtime]
 opt-level = 2
+
+# Keep cryptographic primitives fast in debug builds and `cargo test`.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.aes]
+opt-level = 3
+[profile.dev.package.hmac]
+opt-level = 3
+[profile.dev.package.pbkdf2]
+opt-level = 3
+[profile.dev.package.xts-mode]
+opt-level = 3
 
 # The Mermaid preview worker, the most Rust code the terminal loads: built for size, it takes a
 # third less, and still draws a diagram in milliseconds. The PDF and grammar workers are mostly
