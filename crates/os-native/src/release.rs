@@ -176,8 +176,59 @@ pub struct VerifiedReleaseBundle {
     pub kernel_descriptor_raw: Option<Vec<u8>>,
     /// Optional detached `os.kernel.v3` signature bytes (`releases/<id>/kernel.sig`).
     pub kernel_signature_raw: Option<Vec<u8>>,
+    /// Optional raw `os.wasm.initramfs` descriptor JSON bytes (`releases/<id>/initramfs.json`).
+    pub initramfs_descriptor_raw: Option<Vec<u8>>,
+    /// Optional detached `os.kernel.v3` signature bytes (`releases/<id>/initramfs.sig`).
+    pub initramfs_signature_raw: Option<Vec<u8>>,
+    /// Verified SHA-384 digest of `releases/<id>/initramfs.json` (`release.initramfs_descriptor_sha384`).
+    pub initramfs_descriptor_sha384: Option<String>,
     /// Map from raw `.wasm` SHA-384 -> verified `.wasm.rv1` sidecar entry in `Kind::Boot`.
     pub rv1_by_raw_sha384: HashMap<String, VerifiedSidecar>,
+}
+
+fn extract_release_initramfs_descriptor_sha384(release_bytes: &[u8]) -> Result<Option<String>, String> {
+    let val: serde_json::Value = os_image::parse(release_bytes)
+        .map_err(|e| format!("invalid Release v3 manifest JSON: {e}"))?;
+    let Some(raw_val) = val.get("initramfs_descriptor_sha384") else {
+        return Ok(None);
+    };
+    let s = raw_val
+        .as_str()
+        .filter(|s| abi::boot::is_lower_hex_sha384(s))
+        .ok_or_else(|| "invalid release.initramfs_descriptor_sha384".to_string())?;
+    Ok(Some(s.to_string()))
+}
+
+fn verify_initramfs_descriptor_bytes(
+    init_raw: &[u8],
+    init_sig: Option<&[u8]>,
+    trust: Option<&Trust>,
+    expected_initramfs_sha384: &str,
+    expected_descriptor_sha384: Option<&str>,
+) -> Result<String, String> {
+    if let Some(trust) = trust {
+        let sig = init_sig.ok_or_else(|| "missing initramfs descriptor signature".to_string())?;
+        trust
+            .verify(SIGNING_DOMAIN_KERNEL_V3, init_raw, sig)
+            .map_err(|e| format!("initramfs descriptor signature verification failed: {e}"))?;
+    }
+    let init_desc = abi::boot::parse_kernel_descriptor(init_raw)
+        .map_err(|e| format!("invalid initramfs descriptor: {e}"))?;
+    init_desc
+        .validate_initramfs_binding(expected_initramfs_sha384)
+        .map_err(|e| format!("initramfs descriptor binding mismatch: {e}"))?;
+    let actual_desc_sha = os_image::digest(init_raw);
+    if let Some(expected_desc) = expected_descriptor_sha384
+        && actual_desc_sha != expected_desc
+    {
+        return Err(
+            "initramfs descriptor binding mismatch: digest does not match release.initramfs_descriptor_sha384"
+                .into(),
+        );
+    }
+    Ok(expected_descriptor_sha384
+        .map(str::to_owned)
+        .unwrap_or(actual_desc_sha))
 }
 
 fn read_regular(path: &Path) -> Result<Vec<u8>, String> {
@@ -253,6 +304,8 @@ impl VerifiedReleaseBundle {
 
         let release = Release::parse(&release_bytes)
             .map_err(|e| format!("invalid Release v3 manifest: {e}"))?;
+        let release_initramfs_desc_sha =
+            extract_release_initramfs_descriptor_sha384(&release_bytes)?;
         if let Some(trust) = trust_override {
             trust
                 .check_release_seq(&release)
@@ -303,6 +356,39 @@ impl VerifiedReleaseBundle {
         } else {
             (None, None)
         };
+
+        let initramfs_desc_path = dir.join(format!("releases/{release_id}/initramfs.json"));
+        let initramfs_sig_path = dir.join(format!("releases/{release_id}/initramfs.sig"));
+        let (initramfs_descriptor_raw, initramfs_signature_raw, initramfs_descriptor_sha384) =
+            if let Some(trust) = trust_override {
+                let init_raw = read_regular(&initramfs_desc_path)?;
+                let init_sig = read_regular(&initramfs_sig_path)?;
+                let desc_sha = verify_initramfs_descriptor_bytes(
+                    &init_raw,
+                    Some(&init_sig),
+                    Some(trust),
+                    &release.initramfs,
+                    release_initramfs_desc_sha.as_deref(),
+                )?;
+                (Some(init_raw), Some(init_sig), Some(desc_sha))
+            } else if initramfs_desc_path.exists() {
+                let init_raw = read_regular(&initramfs_desc_path)?;
+                let desc_sha = verify_initramfs_descriptor_bytes(
+                    &init_raw,
+                    None,
+                    None,
+                    &release.initramfs,
+                    release_initramfs_desc_sha.as_deref(),
+                )?;
+                let init_sig = if initramfs_sig_path.exists() {
+                    Some(read_regular(&initramfs_sig_path)?)
+                } else {
+                    None
+                };
+                (Some(init_raw), init_sig, Some(desc_sha))
+            } else {
+                (None, None, release_initramfs_desc_sha)
+            };
 
         let expected_ids: Vec<&str> = release.images().collect();
         let mut parsed_images = Vec::with_capacity(expected_ids.len());
@@ -409,6 +495,9 @@ impl VerifiedReleaseBundle {
             blobs,
             kernel_descriptor_raw,
             kernel_signature_raw,
+            initramfs_descriptor_raw,
+            initramfs_signature_raw,
+            initramfs_descriptor_sha384,
             rv1_by_raw_sha384,
         })
     }
@@ -591,7 +680,12 @@ mod tests {
         ))
         .unwrap();
         let kernel_sig = sign(SIGNING_DOMAIN_KERNEL_V3, &kernel_bytes);
-        let make_release = |release_seq: Option<u64>, kernel_raw: &[u8]| {
+        let initramfs_desc_bytes = serde_json::to_vec(
+            &abi::boot::default_initramfs_descriptor_with_digest("3.0.0-os", &initramfs_id),
+        )
+        .unwrap();
+        let initramfs_desc_sig = sign(SIGNING_DOMAIN_KERNEL_V3, &initramfs_desc_bytes);
+        let make_release = |release_seq: Option<u64>, kernel_raw: &[u8], init_desc_raw: &[u8]| {
             let release = Release {
                 format: "os.release".into(),
                 version: os_image::RELEASE_VERSION,
@@ -607,6 +701,7 @@ mod tests {
                     host_adapter: range(os_image::HOST_ADAPTER),
                 },
                 kernel_descriptor_sha384: os_image::digest(kernel_raw),
+                initramfs_descriptor_sha384: os_image::digest(init_desc_raw),
                 boot: boot_id.clone(),
                 initramfs: initramfs_id.clone(),
                 root_template: root_template_id.clone(),
@@ -633,10 +728,16 @@ mod tests {
                 sign(SIGNING_DOMAIN_KERNEL_V3, kernel_raw),
             )
             .unwrap();
+            fs::write(rel_dir.join("initramfs.json"), init_desc_raw).unwrap();
+            fs::write(
+                rel_dir.join("initramfs.sig"),
+                sign(SIGNING_DOMAIN_KERNEL_V3, init_desc_raw),
+            )
+            .unwrap();
             fs::write(bundle.join("release.json"), &bytes).unwrap();
             rel_dir
         };
-        let _ = make_release(Some(1), &kernel_bytes);
+        let _ = make_release(Some(1), &kernel_bytes, &initramfs_desc_bytes);
 
         let publisher = bundle.join("publisher.json");
         let trust = Trust {
@@ -659,6 +760,12 @@ mod tests {
         assert_eq!(verified.initramfs_sha384, initramfs_id);
         assert!(verified.kernel_descriptor_raw.is_some());
         assert!(verified.kernel_signature_raw.is_some());
+        assert!(verified.initramfs_descriptor_raw.is_some());
+        assert!(verified.initramfs_signature_raw.is_some());
+        assert_eq!(
+            verified.initramfs_descriptor_sha384.as_deref(),
+            Some(os_image::digest(&initramfs_desc_bytes).as_str())
+        );
 
         // H1: Raising min_release_seq to 2 while keeping the SAME publisher key retires seq=1!
         let mut raised_trust = loaded_trust.clone();
@@ -671,14 +778,14 @@ mod tests {
         );
 
         // H1: Missing release_seq fails when min_release_seq > 0!
-        let _unseq_dir = make_release(None, &kernel_bytes);
+        let _unseq_dir = make_release(None, &kernel_bytes, &initramfs_desc_bytes);
         assert!(
             VerifiedReleaseBundle::load(&bundle, Some(&loaded_trust), false)
                 .unwrap_err()
                 .contains("release sequence policy failed")
         );
         // Restore sequenced release.json
-        let release_dir = make_release(Some(1), &kernel_bytes);
+        let release_dir = make_release(Some(1), &kernel_bytes, &initramfs_desc_bytes);
 
         // H2: Transplanting a validly signed kernel.json for a DIFFERENT initramfs MUST fail closed!
         let transplanted_kernel =
@@ -701,6 +808,48 @@ mod tests {
         );
         fs::write(release_dir.join("kernel.json"), &kernel_bytes).unwrap();
         fs::write(release_dir.join("kernel.sig"), &kernel_sig).unwrap();
+
+        // H2: Tampered initramfs.sig or transplanted signed initramfs.json MUST fail closed!
+        let mut bad_isig = initramfs_desc_sig.clone();
+        bad_isig[10] ^= 0x01;
+        fs::write(release_dir.join("initramfs.sig"), &bad_isig).unwrap();
+        assert!(
+            VerifiedReleaseBundle::load(&bundle, Some(&loaded_trust), false)
+                .unwrap_err()
+                .contains("initramfs descriptor signature")
+        );
+        let transplanted_initrd = serde_json::to_vec(
+            &abi::boot::default_initramfs_descriptor_with_digest(
+                "3.0.0-os",
+                &os_image::digest(b"other-initramfs"),
+            ),
+        )
+        .unwrap();
+        fs::write(release_dir.join("initramfs.json"), &transplanted_initrd).unwrap();
+        fs::write(
+            release_dir.join("initramfs.sig"),
+            sign(SIGNING_DOMAIN_KERNEL_V3, &transplanted_initrd),
+        )
+        .unwrap();
+        assert!(
+            VerifiedReleaseBundle::load(&bundle, Some(&loaded_trust), false)
+                .unwrap_err()
+                .contains("initramfs descriptor binding mismatch")
+        );
+        fs::write(release_dir.join("initramfs.json"), &initramfs_desc_bytes).unwrap();
+        fs::write(release_dir.join("initramfs.sig"), &initramfs_desc_sig).unwrap();
+        // Mismatched initramfs_descriptor_sha384 binding fails closed too!
+        assert!(
+            verify_initramfs_descriptor_bytes(
+                &initramfs_desc_bytes,
+                Some(&initramfs_desc_sig),
+                Some(&loaded_trust),
+                &initramfs_id,
+                Some(&os_image::digest(b"other-initramfs-desc")),
+            )
+            .unwrap_err()
+            .contains("initramfs_descriptor_sha384")
+        );
 
         // Tampered kernel.sig must fail closed.
         let mut bad_ksig = kernel_sig.clone();

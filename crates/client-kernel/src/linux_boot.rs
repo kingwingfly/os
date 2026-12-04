@@ -410,6 +410,17 @@ fn validate_kernel(raw: &[u8]) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
     Ok(kernel)
 }
 
+fn validate_initramfs(raw: &[u8]) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
+    let initrd = parse_kernel_descriptor(raw).map_err(|_| Errno::ENOEXEC)?;
+    if initrd.kind != "os.wasm.initramfs"
+        || initrd.architecture != "wasm32"
+        || initrd.wasm_path.trim().is_empty()
+    {
+        return Err(Errno::ENOEXEC);
+    }
+    Ok(initrd)
+}
+
 /// Verify a detached `os.kernel.v3` ML-DSA-87 signature over raw `WasmKernelDescriptor` bytes
 /// against `trust` before parsing and validating its SHA-384 digests.
 pub fn verify_descriptor(
@@ -423,8 +434,21 @@ pub fn verify_descriptor(
     validate_kernel(raw_bytes)
 }
 
-/// Release v3 artifact digests enforcing H2/C2 binding between a verified ESP kernel descriptor
-/// and the booted Release v3 manifest.
+/// Verify a detached `os.kernel.v3` ML-DSA-87 signature over raw `os.wasm.initramfs` descriptor
+/// bytes against `trust` before parsing and validating it.
+pub fn verify_initramfs_descriptor(
+    raw_bytes: &[u8],
+    detached_sig: &[u8],
+    trust: &image::Trust,
+) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
+    trust
+        .verify(image::SIGNING_DOMAIN_KERNEL_V3, raw_bytes, detached_sig)
+        .map_err(|_| Errno::EACCES)?;
+    validate_initramfs(raw_bytes)
+}
+
+/// Release v3 artifact digests enforcing H2/C2 binding between verified ESP kernel/initramfs
+/// descriptors, the mounted initramfs image, and an authenticated Release v3 manifest.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseKernelBinding {
     /// Expected 96-lowercase-hex SHA-384 of `client_kernel_bg.wasm` (`release.loader.client_kernel_sha384`).
@@ -434,13 +458,62 @@ pub struct ReleaseKernelBinding {
     /// Expected 96-lowercase-hex SHA-384 of the exact `releases/<id>/kernel.json` bytes
     /// (`release.kernel_descriptor_sha384`).
     pub kernel_descriptor_sha384: String,
+    /// Expected 96-lowercase-hex SHA-384 of the exact `releases/<id>/initramfs.json` bytes
+    /// (`release.initramfs_descriptor_sha384`).
+    pub initramfs_descriptor_sha384: String,
 }
 
 impl ReleaseKernelBinding {
-    /// Parse a Release v3 manifest JSON via `serde_json::Value` and extract the C2 binding digests.
-    pub fn from_release_json(raw: &[u8]) -> vfs::Result<Self> {
-        let val: serde_json::Value = serde_json::from_slice(raw).map_err(|_| Errno::EINVAL)?;
+    /// Cryptographically authenticate raw Release v3 manifest bytes against `trust`
+    /// (`os.release.v3` ML-DSA-87 signature + signed `min_release_seq` floor + duplicate-key
+    /// strict JSON parsing) BEFORE extracting H2/F1/C2 binding digests.
+    pub fn verify_authenticated_release(
+        release_bytes: &[u8],
+        release_sig: &[u8],
+        trust: &image::Trust,
+    ) -> vfs::Result<Self> {
+        trust
+            .verify(image::SIGNING_DOMAIN_RELEASE_V3, release_bytes, release_sig)
+            .map_err(|_| Errno::EACCES)?;
+        let val: serde_json::Value = image::parse(release_bytes).map_err(|_| Errno::EINVAL)?;
         let obj = val.as_object().ok_or(Errno::EINVAL)?;
+        if obj.get("format").and_then(|v| v.as_str()) != Some("os.release")
+            || obj.get("version").and_then(|v| v.as_u64()) != Some(u64::from(image::RELEASE_VERSION))
+        {
+            return Err(Errno::EINVAL);
+        }
+
+        // Enforce `release_seq` & `provenance["release_seq"]` against `trust.min_release_seq`
+        // using the exact same rules as `Release::effective_release_seq` + `Trust::check_release_seq`.
+        let mut effective_seq: Option<u64> = match obj.get("release_seq") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => Some(v.as_u64().ok_or(Errno::EINVAL)?),
+        };
+        if let Some(prov_val) = obj.get("provenance") {
+            let prov = prov_val.as_object().ok_or(Errno::EINVAL)?;
+            if let Some(raw_seq_val) = prov.get("release_seq") {
+                let raw_seq = raw_seq_val.as_str().ok_or(Errno::EINVAL)?;
+                if raw_seq.is_empty() || !raw_seq.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(Errno::EINVAL);
+                }
+                let parsed: u64 = raw_seq.parse().map_err(|_| Errno::EINVAL)?;
+                if let Some(existing) = effective_seq
+                    && existing != parsed
+                {
+                    return Err(Errno::EINVAL);
+                }
+                effective_seq = Some(parsed);
+            }
+        }
+        if trust.min_release_seq > 0 {
+            let Some(seq) = effective_seq else {
+                return Err(Errno::EACCES);
+            };
+            if seq < trust.min_release_seq {
+                return Err(Errno::EACCES);
+            }
+        }
+
         let client_kernel_sha384 = obj
             .get("loader")
             .and_then(|v| v.as_object())
@@ -461,14 +534,21 @@ impl ReleaseKernelBinding {
             .filter(|s| abi::boot::is_lower_hex_sha384(s))
             .ok_or(Errno::EINVAL)?
             .to_string();
+        let initramfs_descriptor_sha384 = obj
+            .get("initramfs_descriptor_sha384")
+            .and_then(|v| v.as_str())
+            .filter(|s| abi::boot::is_lower_hex_sha384(s))
+            .ok_or(Errno::EINVAL)?
+            .to_string();
         Ok(Self {
             client_kernel_sha384,
             initramfs_sha384,
             kernel_descriptor_sha384,
+            initramfs_descriptor_sha384,
         })
     }
 
-    /// Enforce C2 binding on raw descriptor bytes and parsed [`abi::boot::WasmKernelDescriptor`].
+    /// Enforce C2/H2 binding on raw kernel descriptor bytes and parsed [`abi::boot::WasmKernelDescriptor`].
     pub fn verify_descriptor(
         &self,
         raw_bytes: &[u8],
@@ -481,17 +561,85 @@ impl ReleaseKernelBinding {
             .map_err(|_| Errno::EACCES)?;
         Ok(())
     }
+
+    /// Enforce F1/H2 binding on raw initramfs descriptor bytes and parsed [`abi::boot::WasmKernelDescriptor`].
+    pub fn verify_initramfs_descriptor(
+        &self,
+        raw_bytes: &[u8],
+        desc: &abi::boot::WasmKernelDescriptor,
+    ) -> vfs::Result<()> {
+        if image::digest(raw_bytes) != self.initramfs_descriptor_sha384 {
+            return Err(Errno::EACCES);
+        }
+        desc.validate_initramfs_binding(&self.initramfs_sha384)
+            .map_err(|_| Errno::EACCES)?;
+        Ok(())
+    }
+
+    /// Enforce H2 binding that the raw `Kind::Initramfs` image manifest bytes being mounted
+    /// match `release.initramfs`.
+    pub fn verify_initramfs_image_bytes(&self, raw_initramfs_json: &[u8]) -> vfs::Result<()> {
+        if image::digest(raw_initramfs_json) != self.initramfs_sha384 {
+            return Err(Errno::EACCES);
+        }
+        Ok(())
+    }
 }
 
-/// Signed kernel and initramfs artifacts optionally seeded into a freshly created ESP volume.
+/// Cryptographically authenticated Release v3 default OS artifacts (`vmlinuz-os-wasm`,
+/// `vmlinuz-os-wasm.sig`, `initramfs-os.img`, `initramfs-os.img.sig`) proven against both `trust`
+/// (`os.kernel.v3`) and an authenticated [`ReleaseKernelBinding`].
+///
+/// Only constructible via [`AuthenticatedEspUpgrade::verify`], authorizing atomic upgrade of the
+/// 4 default OS files on an existing shared ESP (F3) while preserving all user-created BLS entries
+/// and custom files.
+#[derive(Clone, Copy, Debug)]
+pub struct AuthenticatedEspUpgrade<'a> {
+    kernel_raw: &'a [u8],
+    kernel_sig: &'a [u8],
+    initramfs_desc_raw: &'a [u8],
+    initramfs_sig: &'a [u8],
+}
+
+impl<'a> AuthenticatedEspUpgrade<'a> {
+    pub fn verify(
+        trust: &image::Trust,
+        binding: &ReleaseKernelBinding,
+        kernel_raw: &'a [u8],
+        kernel_sig: &'a [u8],
+        initramfs_desc_raw: &'a [u8],
+        initramfs_sig: &'a [u8],
+    ) -> vfs::Result<Self> {
+        let kdesc = verify_descriptor(kernel_raw, kernel_sig, trust)?;
+        binding.verify_descriptor(kernel_raw, &kdesc)?;
+        let idesc = verify_initramfs_descriptor(initramfs_desc_raw, initramfs_sig, trust)?;
+        binding.verify_initramfs_descriptor(initramfs_desc_raw, &idesc)?;
+        Ok(Self {
+            kernel_raw,
+            kernel_sig,
+            initramfs_desc_raw,
+            initramfs_sig,
+        })
+    }
+}
+
+/// Signed kernel and initramfs artifacts optionally seeded into a freshly created ESP volume
+/// (and atomically upgraded on existing shared ESPs when `authenticated_upgrade` is present).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EspSeedArtifacts<'a> {
     /// Signed raw `WasmKernelDescriptor` JSON bytes (`releases/<id>/kernel.json`).
     pub kernel_raw: Option<&'a [u8]>,
     /// Detached `os.kernel.v3` signature bytes (`releases/<id>/kernel.sig`).
     pub kernel_sig: Option<&'a [u8]>,
+    /// Signed raw `os.wasm.initramfs` descriptor JSON bytes (`releases/<id>/initramfs.json`).
+    pub initramfs_desc_raw: Option<&'a [u8]>,
+    /// Detached `os.kernel.v3` signature bytes (`releases/<id>/initramfs.sig`).
+    pub initramfs_sig: Option<&'a [u8]>,
     /// Full `Kind::Initramfs` image manifest SHA-384 digest (`release.initramfs`).
     pub initramfs_sha384: Option<&'a str>,
+    /// Verified F3 upgrade proof authorizing atomic replacement of the 4 default OS files on an
+    /// already-initialized ESP (`epoch >= 1`).
+    pub authenticated_upgrade: Option<AuthenticatedEspUpgrade<'a>>,
 }
 
 /// Policy controlling ESP kernel descriptor verification on Stage 1 boot paths.
@@ -756,7 +904,7 @@ pub async fn open_or_create_esp_with_kernel<H: HeadStore + 'static, P: PackStore
         EspSeedArtifacts {
             kernel_raw: signed_kernel.map(|(k, _)| k),
             kernel_sig: signed_kernel.map(|(_, s)| s),
-            initramfs_sha384: None,
+            ..EspSeedArtifacts::default()
         },
     )
     .await
@@ -825,7 +973,10 @@ pub async fn open_or_create_esp_with_seed<H: HeadStore + 'static, P: PackStore +
     // Any newly formatted ESP starts at `epoch == 0 && !modified`. If an earlier creator raced or
     // failed before `commit_tx_group()`, the next exclusive writer safely resumes seeding and
     // publishes all initial files in a single atomic CowTree commit (`epoch: 0 -> 1`).
-    // Any already-initialized or deliberately edited ESP has `epoch >= 1` and is never overwritten.
+    // For already-initialized ESPs (`epoch >= 1`), user BLS entries and custom files are never
+    // overwritten; when booting an authenticated Release v3 (`authenticated_upgrade` present) on
+    // a writable ESP, only the 4 default OS descriptor/signature files are atomically updated if
+    // missing or changed (F3).
     let needs_seed = {
         let head = fs.current_head();
         head.epoch == 0 && !head.modified
@@ -835,15 +986,25 @@ pub async fn open_or_create_esp_with_seed<H: HeadStore + 'static, P: PackStore +
             let _ = fs.abort_close().await;
             return Err(Errno::EBUSY);
         }
-        let signed_kernel = seed_artifacts.kernel_raw.zip(seed_artifacts.kernel_sig);
+        let signed_kernel = seed_artifacts
+            .authenticated_upgrade
+            .map(|u| (u.kernel_raw, u.kernel_sig))
+            .or_else(|| seed_artifacts.kernel_raw.zip(seed_artifacts.kernel_sig));
+        let signed_initramfs = seed_artifacts
+            .authenticated_upgrade
+            .map(|u| (u.initramfs_desc_raw, u.initramfs_sig))
+            .or_else(|| {
+                seed_artifacts
+                    .initramfs_desc_raw
+                    .zip(seed_artifacts.initramfs_sig)
+            });
         let initramfs_sha = seed_artifacts
             .initramfs_sha384
             .filter(|s| abi::boot::is_lower_hex_sha384(s))
             .map(str::to_owned)
             .or_else(|| {
-                seed_artifacts
-                    .kernel_raw
-                    .and_then(|raw| parse_kernel_descriptor(raw).ok())
+                signed_kernel
+                    .and_then(|(raw, _)| parse_kernel_descriptor(raw).ok())
                     .and_then(|d| d.initramfs_sha384)
             });
         let seed = async {
@@ -867,19 +1028,24 @@ pub async fn open_or_create_esp_with_seed<H: HeadStore + 'static, P: PackStore +
                 )
                 .await?;
             }
-            let initrd_desc = match initramfs_sha.as_deref() {
-                Some(init_sha) => {
-                    abi::boot::default_initramfs_descriptor_with_digest(version, init_sha)
-                }
-                None => default_initramfs_descriptor(version),
-            };
-            esp_write_file(
-                &fs,
-                &[],
-                "initramfs-os.img",
-                &serde_json::to_vec(&initrd_desc).map_err(|_| Errno::EIO)?,
-            )
-            .await?;
+            if let Some((initrd_raw, initrd_sig)) = signed_initramfs {
+                esp_write_file(&fs, &[], "initramfs-os.img", initrd_raw).await?;
+                esp_write_file(&fs, &[], "initramfs-os.img.sig", initrd_sig).await?;
+            } else {
+                let initrd_desc = match initramfs_sha.as_deref() {
+                    Some(init_sha) => {
+                        abi::boot::default_initramfs_descriptor_with_digest(version, init_sha)
+                    }
+                    None => default_initramfs_descriptor(version),
+                };
+                esp_write_file(
+                    &fs,
+                    &[],
+                    "initramfs-os.img",
+                    &serde_json::to_vec(&initrd_desc).map_err(|_| Errno::EIO)?,
+                )
+                .await?;
+            }
             let uuid =
                 default_local_uuid.filter(|u| !u.is_empty() && *u != "ephemeral" && *u != "auto");
             esp_write_file(
@@ -905,6 +1071,43 @@ pub async fn open_or_create_esp_with_seed<H: HeadStore + 'static, P: PackStore +
             return Err(e);
         }
         newly_created = true;
+    } else if let Some(upg) = seed_artifacts.authenticated_upgrade
+        && !fs.is_read_only()
+    {
+        let defaults: [(&str, &[u8]); 4] = [
+            ("vmlinuz-os-wasm", upg.kernel_raw),
+            ("vmlinuz-os-wasm.sig", upg.kernel_sig),
+            ("initramfs-os.img", upg.initramfs_desc_raw),
+            ("initramfs-os.img.sig", upg.initramfs_sig),
+        ];
+        let mut needs_upgrade = false;
+        for (name, expected) in defaults {
+            match esp_read_file(&fs, &[name]).await {
+                Ok(existing) if existing.as_slice() == expected => {}
+                Ok(_) | Err(Errno::ENOENT) => {
+                    needs_upgrade = true;
+                    break;
+                }
+                Err(e) => {
+                    let _ = fs.abort_close().await;
+                    return Err(e);
+                }
+            }
+        }
+        if needs_upgrade {
+            let upgrade: vfs::Result<()> = async {
+                for (name, bytes) in defaults {
+                    esp_write_file(&fs, &[], name, bytes).await?;
+                }
+                fs.commit_tx_group().await?;
+                Ok(())
+            }
+            .await;
+            if let Err(e) = upgrade {
+                let _ = fs.abort_close().await;
+                return Err(e);
+            }
+        }
     }
     Ok(OpenedEsp {
         read_only: fs.is_read_only(),
@@ -1126,20 +1329,58 @@ pub async fn read_esp_initramfs_descriptor<H: HeadStore + 'static, P: PackStore 
         return Err(Errno::EINVAL);
     }
     let raw = esp_read_file(esp, &parts).await?;
-    let desc = parse_kernel_descriptor(&raw).map_err(|_| Errno::ENOEXEC)?;
-    if desc.kind != "os.wasm.initramfs" || desc.architecture != "wasm32" {
-        return Err(Errno::ENOEXEC);
+    validate_initramfs(&raw)
+}
+
+/// Read and cryptographically verify (`os.kernel.v3` ML-DSA-87) an `os.wasm.initramfs` descriptor
+/// and its adjacent `<initrd_path>.sig` detached signature from the independent ESP, enforcing
+/// F1/H2 release artifact binding when `binding` is provided.
+pub async fn read_verified_esp_initramfs_descriptor_with_binding<
+    H: HeadStore + 'static,
+    P: PackStore + 'static,
+>(
+    esp: &CowFs<H, P>,
+    initrd_path: &str,
+    trust: &image::Trust,
+    binding: Option<&ReleaseKernelBinding>,
+) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
+    let rel = initrd_path
+        .strip_prefix("/boot/")
+        .or_else(|| initrd_path.strip_prefix('/'))
+        .unwrap_or(initrd_path);
+    let parts: Vec<_> = rel.split('/').collect();
+    if parts.is_empty() || parts.iter().any(|s| matches!(*s, "" | "." | "..")) {
+        return Err(Errno::EINVAL);
+    }
+    let raw = esp_read_file(esp, &parts).await?;
+    let mut sig_parts: Vec<String> = parts.iter().map(|s| (*s).to_string()).collect();
+    if let Some(last) = sig_parts.last_mut() {
+        last.push_str(".sig");
+    }
+    let sig_refs: Vec<&str> = sig_parts.iter().map(String::as_str).collect();
+    let sig = esp_read_file(esp, &sig_refs).await.map_err(|e| {
+        if e == Errno::ENOENT {
+            Errno::EACCES
+        } else {
+            e
+        }
+    })?;
+    let desc = verify_initramfs_descriptor(&raw, &sig, trust)?;
+    if let Some(b) = binding {
+        b.verify_initramfs_descriptor(&raw, &desc)?;
     }
     Ok(desc)
 }
 
-/// Fail-closed Stage 1 ESP kernel verification shared by `boot_cowfs_root`, `boot_stage1_standalone`,
-/// and `TwoStageBoot`.
+/// Fail-closed Stage 1 ESP kernel & initramfs verification shared by `boot_cowfs_root`,
+/// `boot_stage1_standalone`, and `TwoStageBoot`.
 ///
 /// - When `policy.trust` is `Some(trust)`: cryptographically verifies `<linux>` + `<linux>.sig`
-///   under `os.kernel.v3` and enforces `policy.binding` (including the ESP initramfs descriptor
-///   digest when the BLS entry specifies `initrd`). `allow_unsigned_kernel` is ignored when trust
-///   is present.
+///   under `os.kernel.v3` AND verifies ALL `entry.initrd` entries (falling back to
+///   `kernel.initramfs` when `entry.initrd` is empty) with their adjacent `<initrd>.sig` under
+///   `os.kernel.v3`, enforcing `policy.binding` (`kernel_descriptor_sha384`, `client_kernel_sha384`,
+///   `initramfs_descriptor_sha384`, and `release.initramfs`). `allow_unsigned_kernel` is ignored
+///   when trust is present.
 /// - When `policy.trust` is `None`: fails closed with `Errno::EACCES` unless
 ///   `policy.allow_unsigned_kernel == true` AND `policy.binding.is_none()`.
 pub async fn verify_esp_boot_kernel<H: HeadStore + 'static, P: PackStore + 'static>(
@@ -1156,12 +1397,31 @@ pub async fn verify_esp_boot_kernel<H: HeadStore + 'static, P: PackStore + 'stat
             policy.binding,
         )
         .await?;
-        if let Some(binding) = policy.binding
-            && let Some(initrd_path) = entry.initrd.first()
+        let mut initrd_paths: Vec<String> = entry
+            .initrd
+            .iter()
+            .map(|p| abi::boot::resolve_boot_artifact_path(p))
+            .collect();
+        if initrd_paths.is_empty()
+            && let Some(k_initrd) = desc.initramfs.as_deref()
         {
-            let initrd_desc = read_esp_initramfs_descriptor(esp, initrd_path).await?;
-            if initrd_desc.sha384 != binding.initramfs_sha384 {
-                return Err(Errno::EACCES);
+            initrd_paths.push(abi::boot::resolve_boot_artifact_path(k_initrd));
+        }
+        if (policy.binding.is_some() || desc.initramfs_sha384.is_some()) && initrd_paths.is_empty() {
+            return Err(Errno::EACCES);
+        }
+        for initrd_path in &initrd_paths {
+            let initrd_desc = read_verified_esp_initramfs_descriptor_with_binding(
+                esp,
+                initrd_path,
+                trust,
+                policy.binding,
+            )
+            .await?;
+            if let Some(expected_initrd) = desc.initramfs_sha384.as_deref() {
+                initrd_desc
+                    .validate_initramfs_binding(expected_initrd)
+                    .map_err(|_| Errno::EACCES)?;
             }
         }
         Ok(desc)
@@ -2849,11 +3109,11 @@ mod tests {
         block_on(async {
             let release_seed = [0x55u8; 32];
             let release_pk = image::mldsa87_public_key_from_seed(&release_seed);
-            let trust = image::Trust {
+            let mut trust = image::Trust {
                 format: "os.trust".to_string(),
                 version: image::TRUST_VERSION,
                 epoch: 1,
-                min_release_seq: 0,
+                min_release_seq: 1,
                 root_mldsa_keys: BTreeMap::new(),
                 root_slh_keys: BTreeMap::new(),
                 release_keys: BTreeMap::from([
@@ -2862,7 +3122,8 @@ mod tests {
                 revoked: std::collections::BTreeSet::new(),
             };
             let k_sha = image::digest(b"client-kernel-wasm-v3");
-            let init_sha = image::digest(b"full-initramfs-image-manifest-v3");
+            let init_img_raw = b"{\"kind\":\"initramfs\",\"rev\":\"v3\"}";
+            let init_sha = image::digest(init_img_raw);
             let other_sha = image::digest(b"other-artifact");
             let desc = abi::boot::default_kernel_descriptor_with_digests("3.0.0", &k_sha, &init_sha);
             let raw = serde_json::to_vec(&desc).unwrap();
@@ -2871,30 +3132,101 @@ mod tests {
                 &image::sign_mldsa87(image::SIGNING_DOMAIN_KERNEL_V3, &raw, &release_seed).unwrap(),
             )
             .unwrap();
+            let init_desc = abi::boot::default_initramfs_descriptor_with_digest("3.0.0", &init_sha);
+            let init_desc_raw = serde_json::to_vec(&init_desc).unwrap();
+            let init_desc_sha = image::digest(&init_desc_raw);
+            let init_desc_sig = serde_json::to_vec(
+                &image::sign_mldsa87(
+                    image::SIGNING_DOMAIN_KERNEL_V3,
+                    &init_desc_raw,
+                    &release_seed,
+                )
+                .unwrap(),
+            )
+            .unwrap();
 
             let release_json = serde_json::json!({
                 "format": "os.release",
                 "version": 3,
+                "release_seq": 2,
                 "initramfs": init_sha,
                 "kernel_descriptor_sha384": raw_sha,
+                "initramfs_descriptor_sha384": init_desc_sha,
                 "loader": {
                     "client_kernel_sha384": k_sha,
                 },
             });
+            let release_bytes = serde_json::to_vec(&release_json).unwrap();
+            let release_sig = serde_json::to_vec(
+                &image::sign_mldsa87(
+                    image::SIGNING_DOMAIN_RELEASE_V3,
+                    &release_bytes,
+                    &release_seed,
+                )
+                .unwrap(),
+            )
+            .unwrap();
             let binding =
-                ReleaseKernelBinding::from_release_json(&serde_json::to_vec(&release_json).unwrap())
+                ReleaseKernelBinding::verify_authenticated_release(&release_bytes, &release_sig, &trust)
                     .unwrap();
+            binding.verify_initramfs_image_bytes(init_img_raw).unwrap();
+            assert_eq!(
+                binding.verify_initramfs_image_bytes(b"tampered-initramfs"),
+                Err(Errno::EACCES)
+            );
 
-            // Missing kernel_descriptor_sha384 in release JSON is rejected with EINVAL.
-            let missing_kd = serde_json::json!({
+            // Unauthenticated / tampered release signature MUST fail closed (EACCES).
+            let mut bad_rel_sig = release_sig.clone();
+            bad_rel_sig[10] ^= 0x01;
+            assert_eq!(
+                ReleaseKernelBinding::verify_authenticated_release(
+                    &release_bytes,
+                    &bad_rel_sig,
+                    &trust,
+                )
+                .unwrap_err(),
+                Errno::EACCES
+            );
+
+            // Signed release below min_release_seq floor MUST fail closed (EACCES).
+            trust.min_release_seq = 3;
+            assert_eq!(
+                ReleaseKernelBinding::verify_authenticated_release(
+                    &release_bytes,
+                    &release_sig,
+                    &trust,
+                )
+                .unwrap_err(),
+                Errno::EACCES
+            );
+            trust.min_release_seq = 1;
+
+            // Missing initramfs_descriptor_sha384 (even if validly signed) is rejected with EINVAL.
+            let missing_id = serde_json::json!({
                 "format": "os.release",
                 "version": 3,
+                "release_seq": 2,
                 "initramfs": init_sha,
+                "kernel_descriptor_sha384": raw_sha,
                 "loader": { "client_kernel_sha384": k_sha },
             });
+            let missing_id_bytes = serde_json::to_vec(&missing_id).unwrap();
+            let missing_id_sig = serde_json::to_vec(
+                &image::sign_mldsa87(
+                    image::SIGNING_DOMAIN_RELEASE_V3,
+                    &missing_id_bytes,
+                    &release_seed,
+                )
+                .unwrap(),
+            )
+            .unwrap();
             assert_eq!(
-                ReleaseKernelBinding::from_release_json(&serde_json::to_vec(&missing_kd).unwrap())
-                    .unwrap_err(),
+                ReleaseKernelBinding::verify_authenticated_release(
+                    &missing_id_bytes,
+                    &missing_id_sig,
+                    &trust,
+                )
+                .unwrap_err(),
                 Errno::EINVAL
             );
 
@@ -2904,6 +3236,15 @@ mod tests {
                 sec: 1_700_000_000,
                 nsec: 0,
             });
+            let upg = AuthenticatedEspUpgrade::verify(
+                &trust,
+                &binding,
+                &raw,
+                &sig,
+                &init_desc_raw,
+                &init_desc_sig,
+            )
+            .unwrap();
             let opened = open_or_create_esp_with_seed(
                 Rc::clone(&head),
                 Rc::clone(&pack),
@@ -2913,23 +3254,27 @@ mod tests {
                 EspSeedArtifacts {
                     kernel_raw: Some(&raw),
                     kernel_sig: Some(&sig),
+                    initramfs_desc_raw: Some(&init_desc_raw),
+                    initramfs_sig: Some(&init_desc_sig),
                     initramfs_sha384: Some(&binding.initramfs_sha384),
+                    authenticated_upgrade: Some(upg),
                 },
             )
             .await
             .unwrap();
 
-            // ESP initramfs descriptor is seeded with release.initramfs digest (NOT EMPTY_SHA384).
+            // ESP initramfs descriptor is seeded with release.initramfs digest (NOT EMPTY_SHA384) + .sig.
             let seeded_initrd =
                 read_esp_initramfs_descriptor(&opened.fs, BOOT_DEFAULT_INITRD_PATH)
                     .await
                     .unwrap();
             assert_eq!(seeded_initrd.sha384, init_sha);
             assert_ne!(seeded_initrd.sha384, abi::boot::EMPTY_SHA384);
+            assert!(esp_read_file(&opened.fs, &["initramfs-os.img.sig"]).await.is_ok());
 
             let state = read_esp_boot_state(&opened.fs, None, false).await.unwrap();
 
-            // 1. Valid trust + matching C2 binding succeeds.
+            // 1. Valid trust + matching C2/F1 binding succeeds.
             let got = verify_esp_boot_kernel(
                 &opened.fs,
                 &state.selected,
@@ -2942,6 +3287,74 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(got, desc);
+
+            // 1b. Second BLS `initrd` entry that is unsigned or mismatched MUST fail closed (not just `.first()`!).
+            let mut multi_initrd = state.selected.clone();
+            multi_initrd.initrd.push("/initramfs-extra.img".into());
+            esp_write_file(&opened.fs, &[], "initramfs-extra.img", &init_desc_raw)
+                .await
+                .unwrap();
+            assert_eq!(
+                verify_esp_boot_kernel(
+                    &opened.fs,
+                    &multi_initrd,
+                    &KernelVerificationPolicy {
+                        trust: Some(&trust),
+                        binding: Some(&binding),
+                        allow_unsigned_kernel: false,
+                    },
+                )
+                .await
+                .unwrap_err(),
+                Errno::EACCES
+            );
+            // Adding a valid signature for the exact bound descriptor lets multi-initrd verify cleanly.
+            esp_write_file(&opened.fs, &[], "initramfs-extra.img.sig", &init_desc_sig)
+                .await
+                .unwrap();
+            assert_eq!(
+                verify_esp_boot_kernel(
+                    &opened.fs,
+                    &multi_initrd,
+                    &KernelVerificationPolicy {
+                        trust: Some(&trust),
+                        binding: Some(&binding),
+                        allow_unsigned_kernel: false,
+                    },
+                )
+                .await
+                .unwrap(),
+                desc
+            );
+            // A validly signed second initrd with a DIFFERENT digest MUST fail closed!
+            let evil_initrd =
+                abi::boot::default_initramfs_descriptor_with_digest("3.0.0", &other_sha);
+            let evil_raw = serde_json::to_vec(&evil_initrd).unwrap();
+            let evil_sig = serde_json::to_vec(
+                &image::sign_mldsa87(image::SIGNING_DOMAIN_KERNEL_V3, &evil_raw, &release_seed)
+                    .unwrap(),
+            )
+            .unwrap();
+            esp_write_file(&opened.fs, &[], "initramfs-extra.img", &evil_raw)
+                .await
+                .unwrap();
+            esp_write_file(&opened.fs, &[], "initramfs-extra.img.sig", &evil_sig)
+                .await
+                .unwrap();
+            assert_eq!(
+                verify_esp_boot_kernel(
+                    &opened.fs,
+                    &multi_initrd,
+                    &KernelVerificationPolicy {
+                        trust: Some(&trust),
+                        binding: Some(&binding),
+                        allow_unsigned_kernel: false,
+                    },
+                )
+                .await
+                .unwrap_err(),
+                Errno::EACCES
+            );
 
             // 2. Transplanted descriptor with different raw bytes / wrong kernel_descriptor_sha384 fails.
             let mut wrong_kd = binding.clone();
@@ -3041,7 +3454,27 @@ mod tests {
                 desc
             );
 
-            // 6. Tampered initramfs-os.img digest fails C2 binding check.
+            // 6. Tampered initramfs-os.img digest OR missing initramfs-os.img.sig fails closed.
+            esp_unlink_file(&opened.fs, &[], "initramfs-os.img.sig")
+                .await
+                .unwrap();
+            assert_eq!(
+                verify_esp_boot_kernel(
+                    &opened.fs,
+                    &state.selected,
+                    &KernelVerificationPolicy {
+                        trust: Some(&trust),
+                        binding: Some(&binding),
+                        allow_unsigned_kernel: false,
+                    },
+                )
+                .await
+                .unwrap_err(),
+                Errno::EACCES
+            );
+            esp_write_file(&opened.fs, &[], "initramfs-os.img.sig", &init_desc_sig)
+                .await
+                .unwrap();
             let bad_initrd =
                 abi::boot::default_initramfs_descriptor_with_digest("3.0.0", &other_sha);
             esp_write_file(
@@ -3085,6 +3518,267 @@ mod tests {
                 .unwrap_err(),
                 Errno::EACCES
             );
+        });
+    }
+
+    #[test]
+    fn esp_upgrade_atomically_updates_default_os_files_and_preserves_custom_entries() {
+        block_on(async {
+            let release_seed = [0x66u8; 32];
+            let release_pk = image::mldsa87_public_key_from_seed(&release_seed);
+            let trust = image::Trust {
+                format: "os.trust".to_string(),
+                version: image::TRUST_VERSION,
+                epoch: 1,
+                min_release_seq: 1,
+                root_mldsa_keys: BTreeMap::new(),
+                root_slh_keys: BTreeMap::new(),
+                release_keys: BTreeMap::from([
+                    image::TrustKeyEntry::new(image::ALG_ML_DSA_87, &release_pk).unwrap(),
+                ]),
+                revoked: std::collections::BTreeSet::new(),
+            };
+            let mk_release = |ver: &str, seq: u64, k_tag: &[u8], i_tag: &[u8]| {
+                let k_sha = image::digest(k_tag);
+                let i_sha = image::digest(i_tag);
+                let k_desc = abi::boot::default_kernel_descriptor_with_digests(ver, &k_sha, &i_sha);
+                let k_raw = serde_json::to_vec(&k_desc).unwrap();
+                let k_sig = serde_json::to_vec(
+                    &image::sign_mldsa87(image::SIGNING_DOMAIN_KERNEL_V3, &k_raw, &release_seed)
+                        .unwrap(),
+                )
+                .unwrap();
+                let i_desc = abi::boot::default_initramfs_descriptor_with_digest(ver, &i_sha);
+                let i_raw = serde_json::to_vec(&i_desc).unwrap();
+                let i_sig = serde_json::to_vec(
+                    &image::sign_mldsa87(image::SIGNING_DOMAIN_KERNEL_V3, &i_raw, &release_seed)
+                        .unwrap(),
+                )
+                .unwrap();
+                let rel_bytes = serde_json::to_vec(&serde_json::json!({
+                    "format": "os.release",
+                    "version": 3,
+                    "release_seq": seq,
+                    "initramfs": i_sha,
+                    "kernel_descriptor_sha384": image::digest(&k_raw),
+                    "initramfs_descriptor_sha384": image::digest(&i_raw),
+                    "loader": { "client_kernel_sha384": k_sha },
+                }))
+                .unwrap();
+                let rel_sig = serde_json::to_vec(
+                    &image::sign_mldsa87(
+                        image::SIGNING_DOMAIN_RELEASE_V3,
+                        &rel_bytes,
+                        &release_seed,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+                let binding =
+                    ReleaseKernelBinding::verify_authenticated_release(&rel_bytes, &rel_sig, &trust)
+                        .unwrap();
+                (k_desc, k_raw, k_sig, i_raw, i_sig, binding)
+            };
+
+            let (k_desc_a, k_raw_a, k_sig_a, i_raw_a, i_sig_a, bind_a) =
+                mk_release("3.0.0-a", 1, b"kernel-a", b"initramfs-a");
+            let (k_desc_b, k_raw_b, k_sig_b, i_raw_b, i_sig_b, bind_b) =
+                mk_release("3.0.0-b", 2, b"kernel-b", b"initramfs-b");
+            assert_ne!(k_raw_a, k_raw_b);
+            assert_ne!(i_raw_a, i_raw_b);
+
+            let head = Rc::new(cowtree::memory::MemoryHeadStore::new());
+            let pack = Rc::new(cowtree::memory::MemoryPackStore::new());
+            let clock: Rc<dyn Fn() -> Timespec> = Rc::new(|| Timespec {
+                sec: 1_700_000_100,
+                nsec: 0,
+            });
+
+            // 1. Seed fresh ESP with Release A and add user custom BLS entry + custom files.
+            let upg_a = AuthenticatedEspUpgrade::verify(
+                &trust, &bind_a, &k_raw_a, &k_sig_a, &i_raw_a, &i_sig_a,
+            )
+            .unwrap();
+            let esp_a = open_or_create_esp_with_seed(
+                Rc::clone(&head),
+                Rc::clone(&pack),
+                Some("vol-upgrade-01"),
+                "3.0.0-a",
+                CowFsConfig::local_browser(Rc::clone(&clock)),
+                EspSeedArtifacts {
+                    kernel_raw: Some(&k_raw_a),
+                    kernel_sig: Some(&k_sig_a),
+                    initramfs_desc_raw: Some(&i_raw_a),
+                    initramfs_sig: Some(&i_sig_a),
+                    initramfs_sha384: Some(&bind_a.initramfs_sha384),
+                    authenticated_upgrade: Some(upg_a),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(esp_a.newly_created);
+            let state_a = read_esp_boot_state(&esp_a.fs, None, false).await.unwrap();
+            assert_eq!(
+                verify_esp_boot_kernel(
+                    &esp_a.fs,
+                    &state_a.selected,
+                    &KernelVerificationPolicy {
+                        trust: Some(&trust),
+                        binding: Some(&bind_a),
+                        allow_unsigned_kernel: false,
+                    },
+                )
+                .await
+                .unwrap(),
+                k_desc_a
+            );
+            let custom_entry = BlsEntry {
+                id: "os-user-custom.conf".into(),
+                title: "User Custom Entry".into(),
+                version: Some("9.9.9".into()),
+                machine_id: None,
+                sort_key: Some("zzz".into()),
+                linux: "/vmlinuz-user-custom".into(),
+                initrd: vec!["/initramfs-user-custom.img".into()],
+                options: vec!["root=cowfs:UUID=vol-upgrade-01 rw custom=1".into()],
+                architecture: Some("wasm32".into()),
+            };
+            save_esp_entry(&esp_a.fs, &custom_entry, false).await.unwrap();
+            esp_write_file(&esp_a.fs, &[], "vmlinuz-user-custom", b"user-kernel-data")
+                .await
+                .unwrap();
+            esp_write_file(&esp_a.fs, &[], "initramfs-user-custom.img", b"user-initrd-data")
+                .await
+                .unwrap();
+            esp_a.fs.commit_tx_group().await.unwrap();
+
+            // 2. While `esp_a` holds the exclusive lock, Release B opens ESP read-only:
+            //    MUST NOT write to RO ESP, and verification MUST fail closed on mismatched Release A files!
+            let upg_b = AuthenticatedEspUpgrade::verify(
+                &trust, &bind_b, &k_raw_b, &k_sig_b, &i_raw_b, &i_sig_b,
+            )
+            .unwrap();
+            let esp_b_ro = open_or_create_esp_with_seed(
+                Rc::clone(&head),
+                Rc::clone(&pack),
+                Some("vol-upgrade-01"),
+                "3.0.0-b",
+                CowFsConfig::local_browser(Rc::clone(&clock)),
+                EspSeedArtifacts {
+                    kernel_raw: Some(&k_raw_b),
+                    kernel_sig: Some(&k_sig_b),
+                    initramfs_desc_raw: Some(&i_raw_b),
+                    initramfs_sig: Some(&i_sig_b),
+                    initramfs_sha384: Some(&bind_b.initramfs_sha384),
+                    authenticated_upgrade: Some(upg_b),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(esp_b_ro.read_only);
+            let state_ro = read_esp_boot_state(&esp_b_ro.fs, None, false).await.unwrap();
+            assert_eq!(
+                verify_esp_boot_kernel(
+                    &esp_b_ro.fs,
+                    &state_ro.selected,
+                    &KernelVerificationPolicy {
+                        trust: Some(&trust),
+                        binding: Some(&bind_b),
+                        allow_unsigned_kernel: false,
+                    },
+                )
+                .await
+                .unwrap_err(),
+                Errno::EACCES
+            );
+            esp_b_ro.fs.close_clean().await.unwrap();
+            esp_a.fs.close_clean().await.unwrap();
+            let epoch_before_upgrade = head
+                .read_head(&VolumeId(ESP_VOLUME_ID.to_string()))
+                .await
+                .unwrap()
+                .epoch;
+
+            // 3. Release exclusive lock -> boot Release B against Release A's existing ESP:
+            //    Atomically updates all 4 default OS files in ONE CowTree transaction while
+            //    preserving ALL user files!
+            let esp_b = open_or_create_esp_with_seed(
+                Rc::clone(&head),
+                Rc::clone(&pack),
+                Some("vol-upgrade-01"),
+                "3.0.0-b",
+                CowFsConfig::local_browser(Rc::clone(&clock)),
+                EspSeedArtifacts {
+                    kernel_raw: Some(&k_raw_b),
+                    kernel_sig: Some(&k_sig_b),
+                    initramfs_desc_raw: Some(&i_raw_b),
+                    initramfs_sig: Some(&i_sig_b),
+                    initramfs_sha384: Some(&bind_b.initramfs_sha384),
+                    authenticated_upgrade: Some(upg_b),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(!esp_b.newly_created);
+            assert!(!esp_b.read_only);
+            // All 4 default files updated in a single atomic transaction (+1 epoch).
+            assert_eq!(esp_b.fs.current_head().epoch, epoch_before_upgrade + 1);
+            let state_b = read_esp_boot_state(&esp_b.fs, None, false).await.unwrap();
+            assert_eq!(
+                verify_esp_boot_kernel(
+                    &esp_b.fs,
+                    &state_b.selected,
+                    &KernelVerificationPolicy {
+                        trust: Some(&trust),
+                        binding: Some(&bind_b),
+                        allow_unsigned_kernel: false,
+                    },
+                )
+                .await
+                .unwrap(),
+                k_desc_b
+            );
+            assert_eq!(esp_read_file(&esp_b.fs, &["vmlinuz-os-wasm"]).await.unwrap(), k_raw_b);
+            assert_eq!(esp_read_file(&esp_b.fs, &["vmlinuz-os-wasm.sig"]).await.unwrap(), k_sig_b);
+            assert_eq!(esp_read_file(&esp_b.fs, &["initramfs-os.img"]).await.unwrap(), i_raw_b);
+            assert_eq!(esp_read_file(&esp_b.fs, &["initramfs-os.img.sig"]).await.unwrap(), i_sig_b);
+            // User custom BLS entry & custom files preserved untouched!
+            assert!(state_b.entries.iter().any(|e| e.id == "os-user-custom.conf"));
+            assert_eq!(
+                esp_read_file(&esp_b.fs, &["vmlinuz-user-custom"]).await.unwrap(),
+                b"user-kernel-data"
+            );
+            assert_eq!(
+                esp_read_file(&esp_b.fs, &["initramfs-user-custom.img"]).await.unwrap(),
+                b"user-initrd-data"
+            );
+            esp_b.fs.close_clean().await.unwrap();
+            let epoch_before_reopen = head
+                .read_head(&VolumeId(ESP_VOLUME_ID.to_string()))
+                .await
+                .unwrap()
+                .epoch;
+
+            // 4. Re-opening with identical Release B artifacts is a no-op (epoch unchanged).
+            let esp_b2 = open_or_create_esp_with_seed(
+                Rc::clone(&head),
+                Rc::clone(&pack),
+                Some("vol-upgrade-01"),
+                "3.0.0-b",
+                CowFsConfig::local_browser(clock),
+                EspSeedArtifacts {
+                    kernel_raw: Some(&k_raw_b),
+                    kernel_sig: Some(&k_sig_b),
+                    initramfs_desc_raw: Some(&i_raw_b),
+                    initramfs_sig: Some(&i_sig_b),
+                    initramfs_sha384: Some(&bind_b.initramfs_sha384),
+                    authenticated_upgrade: Some(upg_b),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(esp_b2.fs.current_head().epoch, epoch_before_reopen);
+            esp_b2.fs.close_clean().await.unwrap();
         });
     }
 

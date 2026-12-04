@@ -37,6 +37,7 @@ if (IS_WORKER) {
   let executorMod = null;
   let store = null;
   let pager = null;
+  let workerInstaller = null;
   let lastBootArgs = null;
   let pid1Job = null;
   let pid1Promise = null;
@@ -351,6 +352,49 @@ if (IS_WORKER) {
     return wasmBindgen;
   }
 
+  function buildStandaloneBootOptsJson(baseArgs, overrides = {}) {
+    const opts = {};
+    if (typeof baseArgs.trustText === 'string' && baseArgs.trustText) opts.trustJson = baseArgs.trustText;
+    if (typeof baseArgs.releaseText === 'string' && baseArgs.releaseText) opts.releaseJson = baseArgs.releaseText;
+    if (typeof baseArgs.releaseSigText === 'string' && baseArgs.releaseSigText) opts.releaseSig = baseArgs.releaseSigText;
+    if (typeof baseArgs.kernelText === 'string' && baseArgs.kernelText) opts.kernelJson = baseArgs.kernelText;
+    if (typeof baseArgs.kernelSigText === 'string' && baseArgs.kernelSigText) opts.kernelSig = baseArgs.kernelSigText;
+    if (typeof baseArgs.initramfsDescText === 'string' && baseArgs.initramfsDescText) opts.initramfsDescJson = baseArgs.initramfsDescText;
+    if (typeof baseArgs.initramfsSigText === 'string' && baseArgs.initramfsSigText) opts.initramfsSig = baseArgs.initramfsSigText;
+    if (typeof overrides.bootEntry === 'string' && overrides.bootEntry.trim()) opts.bootEntry = overrides.bootEntry.trim();
+    if (typeof overrides.cmdlineOverride === 'string' && overrides.cmdlineOverride.trim()) opts.cmdlineOverride = overrides.cmdlineOverride.trim();
+    return Object.keys(opts).length > 0 ? JSON.stringify(opts) : null;
+  }
+
+  // H1: Reload the latest committed Trust v3 root from IndexedDB on every standalone/alternate-entry
+  // reboot and re-verify the target release against the latest signed min_release_seq floor &
+  // revocations, failing closed if the release was retired post-boot!
+  async function refreshStandaloneTrustForReboot() {
+    if (!lastBootArgs?.releaseId) return;
+    workerInstaller ??= createOfflineInstaller();
+    const verified = await workerInstaller.verifyInstalledOffline(lastBootArgs.releaseId, {
+      verifyAllBlobs: false,
+      verifyCache: false,
+    });
+    lastBootArgs.trustText = verified.trustText;
+    lastBootArgs.releaseText = verified.manifestText;
+    lastBootArgs.releaseSigText = verified.signatureText;
+    lastBootArgs.kernelText = verified.kernelText;
+    lastBootArgs.kernelSigText = verified.kernelSigText;
+    lastBootArgs.initramfsDescText = verified.initramfsDescText;
+    lastBootArgs.initramfsSigText = verified.initramfsSigText;
+    lastBootArgs.initramfsJson = verified.imagesRaw?.[1] ?? JSON.stringify(verified.images.initramfs);
+    lastBootArgs.rootTemplateJson = verified.imagesRaw?.[2] ?? JSON.stringify(verified.images.root_template);
+    lastBootArgs.baseJson = verified.imagesRaw?.[3] ?? JSON.stringify(verified.images.base);
+    lastBootArgs.extensionsJson = verified.imagesRaw
+      ? verified.imagesRaw.slice(4)
+      : [...(verified.images.sysext ?? []), ...(verified.images.confext ?? [])].map(img => JSON.stringify(img));
+    lastBootArgs.bootOptsJson = buildStandaloneBootOptsJson(lastBootArgs);
+    if (kernel && typeof kernel.set_trust === 'function') {
+      kernel.set_trust(lastBootArgs.trustText);
+    }
+  }
+
   self.onmessage = async ({ data }) => {
     const { id, cmd, args = {} } = data;
     try {
@@ -369,17 +413,8 @@ if (IS_WORKER) {
             args.clientKernelWasmBytes,
             args.expectedWasmSha384,
           );
-          const buildStandaloneBootOptsJson = (baseArgs, overrides = {}) => {
-            const opts = {};
-            if (typeof baseArgs.trustText === 'string' && baseArgs.trustText) opts.trustJson = baseArgs.trustText;
-            if (typeof baseArgs.kernelText === 'string' && baseArgs.kernelText) opts.kernelJson = baseArgs.kernelText;
-            if (typeof baseArgs.kernelSigText === 'string' && baseArgs.kernelSigText) opts.kernelSig = baseArgs.kernelSigText;
-            if (typeof baseArgs.releaseText === 'string' && baseArgs.releaseText) opts.releaseJson = baseArgs.releaseText;
-            if (typeof overrides.bootEntry === 'string' && overrides.bootEntry.trim()) opts.bootEntry = overrides.bootEntry.trim();
-            if (typeof overrides.cmdlineOverride === 'string' && overrides.cmdlineOverride.trim()) opts.cmdlineOverride = overrides.cmdlineOverride.trim();
-            return Object.keys(opts).length > 0 ? JSON.stringify(opts) : null;
-          };
           lastBootArgs = {
+            releaseId: args.releaseId ?? null,
             bootProfile: structuredClone(args.bootProfile),
             initramfsJson: args.initramfsJson,
             rootTemplateJson: args.rootTemplateJson,
@@ -389,6 +424,9 @@ if (IS_WORKER) {
             kernelText: args.kernelText ?? null,
             kernelSigText: args.kernelSigText ?? null,
             releaseText: args.releaseText ?? null,
+            releaseSigText: args.releaseSigText ?? null,
+            initramfsDescText: args.initramfsDescText ?? null,
+            initramfsSigText: args.initramfsSigText ?? null,
             bootOptsJson: args.bootOptsJson ?? null,
           };
           if (!lastBootArgs.bootOptsJson) {
@@ -410,6 +448,10 @@ if (IS_WORKER) {
               lastBootArgs.kernelText ?? undefined,
               lastBootArgs.kernelSigText ?? undefined,
               lastBootArgs.releaseText ?? undefined,
+              false,
+              lastBootArgs.releaseSigText ?? undefined,
+              lastBootArgs.initramfsDescText ?? undefined,
+              lastBootArgs.initramfsSigText ?? undefined,
             );
             result = {
               status: runtime.status(),
@@ -421,6 +463,7 @@ if (IS_WORKER) {
           break;
         }
         case 'reboot_with_profile': {
+          await refreshStandaloneTrustForReboot();
           lastBootArgs.bootProfile = structuredClone(args.bootProfile);
           if (globalThis.crossOriginIsolated) {
             result = await bootStandaloneOnKernel(args.bootProfile, lastBootArgs);
@@ -439,6 +482,10 @@ if (IS_WORKER) {
               lastBootArgs.kernelText ?? undefined,
               lastBootArgs.kernelSigText ?? undefined,
               lastBootArgs.releaseText ?? undefined,
+              false,
+              lastBootArgs.releaseSigText ?? undefined,
+              lastBootArgs.initramfsDescText ?? undefined,
+              lastBootArgs.initramfsSigText ?? undefined,
             );
             result = {
               status: runtime.status(),
@@ -455,28 +502,25 @@ if (IS_WORKER) {
           result = kernel ? JSON.parse(await kernel.boot_menu_inspect()) : await runtime.boot_menu_inspect();
           break;
         case 'reboot_with_boot_entry': {
-          const bootOpts = {};
-          if (typeof lastBootArgs.trustText === 'string' && lastBootArgs.trustText) bootOpts.trustJson = lastBootArgs.trustText;
-          if (typeof lastBootArgs.kernelText === 'string' && lastBootArgs.kernelText) bootOpts.kernelJson = lastBootArgs.kernelText;
-          if (typeof lastBootArgs.kernelSigText === 'string' && lastBootArgs.kernelSigText) bootOpts.kernelSig = lastBootArgs.kernelSigText;
-          if (typeof lastBootArgs.releaseText === 'string' && lastBootArgs.releaseText) bootOpts.releaseJson = lastBootArgs.releaseText;
-          if (typeof args.bootEntry === 'string' && args.bootEntry.trim()) bootOpts.bootEntry = args.bootEntry.trim();
-          if (typeof args.cmdlineOverride === 'string' && args.cmdlineOverride.trim()) bootOpts.cmdlineOverride = args.cmdlineOverride.trim();
-          const bootOptsJson = Object.keys(bootOpts).length > 0 ? JSON.stringify(bootOpts) : null;
+          await refreshStandaloneTrustForReboot();
+          const bootOptsJson = buildStandaloneBootOptsJson(lastBootArgs, {
+            bootEntry: args.bootEntry,
+            cmdlineOverride: args.cmdlineOverride,
+          });
           if (globalThis.crossOriginIsolated) {
             const nextArgs = { ...lastBootArgs, bootOptsJson };
             result = await bootStandaloneOnKernel(lastBootArgs.bootProfile, nextArgs);
           } else {
-            if (bootOpts.cmdlineOverride) {
+            if (typeof args.cmdlineOverride === 'string' && args.cmdlineOverride.trim()) {
               throw Object.assign(
                 new Error('Kernel cmdline override requires cross-origin isolation.'),
                 { errno: 'EOPNOTSUPP' },
               );
             }
-            if (runtime && bootOpts.bootEntry) {
+            if (runtime && typeof args.bootEntry === 'string' && args.bootEntry.trim()) {
               await runtime.write_file(
                 '/boot/loader/oneshot',
-                new TextEncoder().encode(`${bootOpts.bootEntry}\n`),
+                new TextEncoder().encode(`${args.bootEntry.trim()}\n`),
                 0o644,
                 true,
               );
@@ -495,6 +539,10 @@ if (IS_WORKER) {
               lastBootArgs.kernelText ?? undefined,
               lastBootArgs.kernelSigText ?? undefined,
               lastBootArgs.releaseText ?? undefined,
+              false,
+              lastBootArgs.releaseSigText ?? undefined,
+              lastBootArgs.initramfsDescText ?? undefined,
+              lastBootArgs.initramfsSigText ?? undefined,
             );
             result = {
               status: runtime.status(),
@@ -572,6 +620,7 @@ if (IS_WORKER) {
             : await runtime.run_cowfsck(args.volumeUuid ?? null);
           break;
         case 'rollback_snapshot':
+          await refreshStandaloneTrustForReboot();
           if (kernel) {
             const rolledUuid = await kernel.standalone_rollback_fork(store, args.snapshotName);
             const nextProfile = structuredClone(lastBootArgs.bootProfile);
@@ -585,6 +634,7 @@ if (IS_WORKER) {
           }
           break;
         case 'fork_from_recovery':
+          await refreshStandaloneTrustForReboot();
           if (kernel) {
             const nextProfile = structuredClone(lastBootArgs.bootProfile);
             nextProfile.recovery = false;
@@ -1131,13 +1181,15 @@ async function runStandaloneOfflineBoot(params) {
       throw new Error(`Stage 0 loader verification failed: client_kernel_bg.wasm digest mismatch.`);
     }
 
-    const initramfsJson = JSON.stringify(boot.images.initramfs);
-    const rootTemplateJson = JSON.stringify(boot.images.root_template);
-    const baseJson = JSON.stringify(boot.images.base);
-    const extensionsJson = [
-      ...(boot.images.sysext ?? []),
-      ...(boot.images.confext ?? []),
-    ].map(img => JSON.stringify(img));
+    const initramfsJson = boot.imagesRaw?.[1] ?? JSON.stringify(boot.images.initramfs);
+    const rootTemplateJson = boot.imagesRaw?.[2] ?? JSON.stringify(boot.images.root_template);
+    const baseJson = boot.imagesRaw?.[3] ?? JSON.stringify(boot.images.base);
+    const extensionsJson = boot.imagesRaw
+      ? boot.imagesRaw.slice(4)
+      : [
+          ...(boot.images.sysext ?? []),
+          ...(boot.images.confext ?? []),
+        ].map(img => JSON.stringify(img));
 
     transcriptLines.push('[stage1] Booting Stage 1 initramfs -> cowfsck -> os-cowfs -> switch_root...');
     render();
@@ -1150,11 +1202,17 @@ async function runStandaloneOfflineBoot(params) {
     const kernelText = typeof boot.kernelText === 'string' ? boot.kernelText : null;
     const kernelSigText = typeof boot.kernelSigText === 'string' ? boot.kernelSigText : null;
     const releaseText = typeof boot.manifestText === 'string' ? boot.manifestText : null;
+    const releaseSigText = typeof boot.signatureText === 'string' ? boot.signatureText : null;
+    const initramfsDescText = typeof boot.initramfsDescText === 'string' ? boot.initramfsDescText : null;
+    const initramfsSigText = typeof boot.initramfsSigText === 'string' ? boot.initramfsSigText : null;
     const initialBootOpts = {};
     if (trustText) initialBootOpts.trustJson = trustText;
+    if (releaseText) initialBootOpts.releaseJson = releaseText;
+    if (releaseSigText) initialBootOpts.releaseSig = releaseSigText;
     if (kernelText) initialBootOpts.kernelJson = kernelText;
     if (kernelSigText) initialBootOpts.kernelSig = kernelSigText;
-    if (releaseText) initialBootOpts.releaseJson = releaseText;
+    if (initramfsDescText) initialBootOpts.initramfsDescJson = initramfsDescText;
+    if (initramfsSigText) initialBootOpts.initramfsSig = initramfsSigText;
     if (qBootEntry) initialBootOpts.bootEntry = qBootEntry;
     if (qCmdline) initialBootOpts.cmdlineOverride = qCmdline;
     const bootOptsJson = Object.keys(initialBootOpts).length > 0 ? JSON.stringify(initialBootOpts) : null;
@@ -1164,6 +1222,7 @@ async function runStandaloneOfflineBoot(params) {
       return rpc.call(
         'boot',
         {
+          releaseId: boot.releaseId,
           cowfsDbName,
           bootProfile: profileToBoot,
           initramfsJson,
@@ -1174,6 +1233,9 @@ async function runStandaloneOfflineBoot(params) {
           kernelText,
           kernelSigText,
           releaseText,
+          releaseSigText,
+          initramfsDescText,
+          initramfsSigText,
           bootOptsJson,
           clientKernelJsBytes: jBuf,
           clientKernelWasmBytes: wBuf,

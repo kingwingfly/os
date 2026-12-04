@@ -219,10 +219,11 @@ const pqcVerifyDefine = {
   __OS_PQC_VERIFY_WASM_V__: JSON.stringify(pqcVerifyWasmV),
   __OS_PQC_VERIFY_JS_SHA384__: JSON.stringify(pqcVerifyJsSha384),
   __OS_PQC_VERIFY_WASM_SHA384__: JSON.stringify(pqcVerifyWasmSha384),
+  __OS_SW_HAS_BUNDLED_PQC_GLUE__: 'false',
 };
 // The WASI engine's process, a Worker of its own (web/wasi/process.js), and /usr/bin's binary:
 // uutils' coreutils, built for wasm32-wasip1 (rustup target add wasm32-wasip1).
-await build({ absWorkingDir: root, entryPoints: { 'wasi-process': 'web/wasi/process.js' }, bundle: true, format: 'iife', outdir: out, minify: true, define: pqcVerifyDefine });
+await build({ absWorkingDir: root, entryPoints: { 'wasi-process': 'web/wasi/process.js' }, bundle: true, format: 'iife', outdir: out, minify: true, define: { ...pqcVerifyDefine, 'import.meta.url': 'self.location.href' } });
 const wasiProcessV = await fileVersion('wasi-process.js');
 // Local-only images must never use the container compiler. Binaryen is embedded in this
 // separate Worker and loaded only for a local launch, not by the page or cloud loader.
@@ -234,15 +235,30 @@ const pqcVerifyIife = await build({
   entryPoints: [join(out, 'pqc-verify.js')],
   bundle: true,
   format: 'iife',
-  globalName: '__osPqcVerifyGlue',
+  globalName: '__OS_BUNDLED_PQC_VERIFY_GLUE',
   minify: true,
   write: false,
   define: { 'import.meta.url': 'self.location.href' },
 });
-const pqcVerifySwBanner = `${pqcVerifyIife.outputFiles[0].text}globalThis.__osPqcVerifyGlue=__osPqcVerifyGlue;\n`;
+const rawPqcVerifyIife = pqcVerifyIife.outputFiles[0].text.trim();
+const pqcIifePrefix = 'var __OS_BUNDLED_PQC_VERIFY_GLUE=';
+if (!rawPqcVerifyIife.startsWith(pqcIifePrefix)) {
+  throw new Error('Expected esbuild IIFE output for pqc-verify.js to start with var __OS_BUNDLED_PQC_VERIFY_GLUE=');
+}
+// Bind bundled PQC glue as an immutable lexical script-scope const (NEVER on mutable globalThis!).
+const pqcVerifySwBanner = `const __OS_BUNDLED_PQC_VERIFY_GLUE=Object.freeze(${rawPqcVerifyIife.slice(pqcIifePrefix.length).replace(/;$/, '')});\n`;
 await build({ absWorkingDir: root, entryPoints: { 'image-pager': 'web/kernel/image-pager.js' }, bundle: true, format: 'esm', outdir: out, minify: true, define: pqcVerifyDefine });
 await build({ absWorkingDir: root, entryPoints: { 'offline-installer': 'web/kernel/offline-installer.js' }, bundle: true, format: 'esm', outdir: out, minify: true, define: pqcVerifyDefine });
-await build({ absWorkingDir: root, entryPoints: { 'offline-sw': 'web/kernel/offline-installer.js' }, bundle: true, format: 'iife', outdir: out, minify: true, banner: { js: pqcVerifySwBanner }, define: pqcVerifyDefine });
+await build({
+  absWorkingDir: root,
+  entryPoints: { 'offline-sw': 'web/kernel/offline-installer.js' },
+  bundle: true,
+  format: 'iife',
+  outdir: out,
+  minify: true,
+  banner: { js: pqcVerifySwBanner },
+  define: { ...pqcVerifyDefine, __OS_SW_HAS_BUNDLED_PQC_GLUE__: 'true', 'import.meta.url': 'self.location.href' },
+});
 await build({ absWorkingDir: root, entryPoints: { 'sandbox-worker': 'web/kernel/sandbox-worker.js' }, external: ['node:*'], bundle: true, format: 'esm', outdir: out, minify: true });
 await build({ absWorkingDir: root, entryPoints: { 'kubelet-agent': 'web/kernel/kubelet-agent.js' }, external: ['node:*'], bundle: true, format: 'esm', outdir: out, minify: true });
 await build({ absWorkingDir: root, entryPoints: { 'netd-host': 'web/kernel/netd-host.js' }, external: ['node:*'], bundle: true, format: 'esm', outdir: out, minify: true });
@@ -358,6 +374,7 @@ await build({
     __OS_EXECUTOR_HOST_V__: JSON.stringify(executorHostV),
     __OS_WS_HOST_V__: JSON.stringify(wsHostV),
     __OS_LOGIN_SESSION_V__: JSON.stringify(loginSessionV),
+    'import.meta.url': 'self.location.href',
     ...pqcVerifyDefine,
   },
 });

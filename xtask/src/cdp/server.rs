@@ -879,6 +879,16 @@ mod tests {
         fs::write(bundle.join("releases/rel-a/manifest.json"), r#"{"id":"rel-a"}"#).unwrap();
         fs::write(bundle.join("releases/rel-a/kernel.json"), r#"{"kind":"os.wasm.kernel"}"#).unwrap();
         fs::write(bundle.join("releases/rel-a/kernel.sig"), r#"{"alg":"ml-dsa-87"}"#).unwrap();
+        fs::write(
+            bundle.join("releases/rel-a/initramfs.json"),
+            r#"{"kind":"os.wasm.initramfs"}"#,
+        )
+        .unwrap();
+        fs::write(
+            bundle.join("releases/rel-a/initramfs.sig"),
+            r#"{"alg":"ml-dsa-87","scope":"initramfs"}"#,
+        )
+        .unwrap();
         fs::write(bundle.join("images/img1.sig"), r#"{"sig":"ok"}"#).unwrap();
         fs::write(bundle.join("blobs").join(&blob_sha), b"0123456789abcdef").unwrap();
 
@@ -935,6 +945,20 @@ mod tests {
                 .unwrap()["alg"],
             "ml-dsa-87"
         );
+        let initramfs_json = http.get("/boot/releases/rel-a/initramfs.json", &[]).unwrap();
+        assert_eq!(initramfs_json.status, 200);
+        assert_eq!(
+            initramfs_json.header("Content-Type"),
+            Some("application/json; charset=utf-8")
+        );
+        assert_eq!(initramfs_json.json().unwrap()["kind"], "os.wasm.initramfs");
+        let initramfs_sig = http.get("/boot/releases/rel-a/initramfs.sig", &[]).unwrap();
+        assert_eq!(initramfs_sig.status, 200);
+        assert_eq!(
+            initramfs_sig.header("Content-Type"),
+            Some("application/json; charset=utf-8")
+        );
+        assert_eq!(initramfs_sig.json().unwrap()["scope"], "initramfs");
         assert_eq!(
             http.get("/boot/images/img1.sig", &[]).unwrap().json().unwrap()["sig"],
             "ok"

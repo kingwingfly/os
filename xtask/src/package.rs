@@ -788,6 +788,10 @@ pub fn boot(
     );
     let kernel_bytes = serde_json::to_vec(&kernel_desc)?;
     let kernel_descriptor_sha384 = digest(&kernel_bytes);
+    let initramfs_desc =
+        abi::boot::default_initramfs_descriptor_with_digest("3.0.0-os", &initramfs_id);
+    let initramfs_bytes = serde_json::to_vec(&initramfs_desc)?;
+    let initramfs_descriptor_sha384 = digest(&initramfs_bytes);
     let mut release = Release {
         format: "os.release".into(),
         version: RELEASE_VERSION,
@@ -806,6 +810,7 @@ pub fn boot(
             },
         },
         kernel_descriptor_sha384,
+        initramfs_descriptor_sha384,
         boot: write_image(out, &boot)?,
         initramfs: initramfs_id,
         root_template: write_image(out, &root_template_img)?,
@@ -853,6 +858,10 @@ pub fn boot(
         }
     }
     immutable(&out.join(format!("releases/{id}/kernel.json")), &kernel_bytes)?;
+    immutable(
+        &out.join(format!("releases/{id}/initramfs.json")),
+        &initramfs_bytes,
+    )?;
     immutable(&out.join(format!("releases/{id}/manifest.json")), &bytes)?;
     replace(&out.join("release.json"), &bytes)?;
     // No activation here. The authority must independently verify and approve this release.
@@ -976,6 +985,23 @@ pub fn verify(bundle: &Path, trust: Option<&Trust>) -> Result<String> {
             SIGNING_DOMAIN_KERNEL_V3,
             &kernel_bytes,
             &read_regular(&bundle.join(format!("releases/{id}/kernel.sig")))?,
+        )?;
+    }
+    let initramfs_desc_path = bundle.join(format!("releases/{id}/initramfs.json"));
+    let initramfs_desc_bytes = read_regular(&initramfs_desc_path)?;
+    let initramfs_desc = abi::boot::parse_kernel_descriptor(&initramfs_desc_bytes)
+        .map_err(|e| format!("invalid initramfs descriptor: {e}"))?;
+    release.verify_initramfs_descriptor_binding(
+        &initramfs_desc_bytes,
+        &initramfs_desc.kind,
+        &initramfs_desc.architecture,
+        &initramfs_desc.sha384,
+    )?;
+    if let Some(trust) = trust {
+        trust.verify(
+            SIGNING_DOMAIN_KERNEL_V3,
+            &initramfs_desc_bytes,
+            &read_regular(&bundle.join(format!("releases/{id}/initramfs.sig")))?,
         )?;
     }
     let mut images = Vec::new();

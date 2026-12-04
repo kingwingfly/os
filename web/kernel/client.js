@@ -1,6 +1,14 @@
 import { bootCloudScope, bootVolumeOptions, findBootSysroot, parseBootCmdline } from './boot-target.js';
 import { enqueueSeat } from '../gui/seat-queue.js';
-import { asset as releaseAsset, decodeBase64UrlStrict, isLegacyProfileError, releaseId, resetLegacyOfflineState } from '../release.js';
+import {
+  asset as releaseAsset,
+  authenticateOnlineReleaseV3,
+  decodeBase64UrlStrict,
+  isLegacyProfileError,
+  releaseId,
+  resetLegacyOfflineState,
+  verifyReleaseArtifactsAgainstTrust,
+} from '../release.js';
 import { imageBlobRead } from './image-pager.js';
 import { createBootProfileStore } from './boot-profile.js';
 import { createCowfsStore } from './cowfs-store.js';
@@ -792,6 +800,9 @@ async function launchLocalInit({ stage1 = false } = {}) {
             await resetNetdHostIfLoaded();
             await resetWsHostIfLoaded();
             await (await import(asset('/executor-host.js'))).resetMountHost();
+            // H1: Reload latest committed Trust v3 root from IndexedDB on warm reboot and fail
+            // closed if this release was retired or revoked post-boot!
+            await refreshAuthenticatedBootTrustForReboot();
             await kernel.boot_vfs(bootOptsCached ? JSON.stringify(bootOptsCached) : undefined);
             stage1SwitchRootVerified = false;
             const prof = bootProfileStore ? await bootProfileStore.load() : null;
@@ -1053,6 +1064,137 @@ function isLoopbackHost() {
   return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
 }
 
+const PRIVILEGED_BOOT_OPT_KEYS = [
+  'allowUnsignedKernel',
+  'trustJson',
+  'releaseJson',
+  'releaseSig',
+  'kernelJson',
+  'kernelSig',
+  'initramfsDescJson',
+  'initramfsSig',
+  'initramfs',
+  'rootTemplate',
+  'baseImage',
+  'extensionImages',
+  'executeStage1Init',
+];
+
+function mergeAuthenticatedBootOpts(callerOpts, cachedOpts) {
+  const merged = callerOpts && typeof callerOpts === 'object' && !Array.isArray(callerOpts)
+    ? { ...callerOpts }
+    : {};
+  // B2 + H2: Unconditionally strip every privileged security/artifact field supplied by a caller!
+  // ONLY the kernel worker's own authenticated `bootOptsCached` may supply them.
+  for (const key of PRIVILEGED_BOOT_OPT_KEYS) {
+    delete merged[key];
+  }
+  if (cachedOpts) {
+    for (const key of PRIVILEGED_BOOT_OPT_KEYS) {
+      if (key === 'allowUnsignedKernel') continue;
+      if (cachedOpts[key] !== undefined) {
+        merged[key] = cachedOpts[key];
+      }
+    }
+    if (cachedOpts.trustJson) {
+      merged.allowUnsignedKernel = false;
+    } else if (cachedOpts.allowUnsignedKernel === true) {
+      merged.allowUnsignedKernel = true;
+    }
+  }
+  return merged;
+}
+
+// H1: Reload the latest committed Trust v3 root from IndexedDB on reboot / alternate-entry boot
+// and re-verify the target release against the latest signed `min_release_seq` floor & revocations.
+async function refreshAuthenticatedBootTrustForReboot() {
+  if (typeof indexedDB === 'undefined') return;
+  const { createOfflineInstaller } = await import(asset('/offline-installer.js'));
+  offlineInstaller ??= createOfflineInstaller();
+  const st = await offlineInstaller.getState();
+  const targetReleaseId = bootedOfflineReleaseId ?? (releaseId !== 'legacy' ? releaseId : null);
+
+  if (targetReleaseId && st?.generations?.[targetReleaseId]) {
+    const verified = await offlineInstaller.verifyInstalledOffline(targetReleaseId, {
+      verifyAllBlobs: false,
+      verifyCache: false,
+    });
+    bootOptsCached = {
+      ...(bootOptsCached ?? {}),
+      trustJson: verified.trustText,
+      releaseJson: verified.manifestText,
+      releaseSig: verified.signatureText,
+      kernelJson: verified.kernelText,
+      kernelSig: verified.kernelSigText,
+      initramfsDescJson: verified.initramfsDescText,
+      initramfsSig: verified.initramfsSigText,
+      allowUnsignedKernel: false,
+    };
+    if (verified.images?.initramfs) {
+      bootOptsCached.initramfs = verified.imagesRaw?.[1] ?? JSON.stringify(verified.images.initramfs);
+      bootOptsCached.executeStage1Init = true;
+    }
+    if (verified.images?.root_template) {
+      bootOptsCached.rootTemplate = verified.imagesRaw?.[2] ?? JSON.stringify(verified.images.root_template);
+    }
+    if (verified.images?.base) {
+      bootOptsCached.baseImage = verified.imagesRaw?.[3] ?? JSON.stringify(verified.images.base);
+      bootOptsCached.extensionImages = verified.imagesRaw
+        ? verified.imagesRaw.slice(4)
+        : [...(verified.images.sysext ?? []), ...(verified.images.confext ?? [])].map(img => JSON.stringify(img));
+    }
+    if (kernel && typeof kernel.set_trust === 'function') {
+      kernel.set_trust(verified.trustText);
+    }
+    if (kernel && typeof kernel.set_allow_unsigned_oci_dev === 'function') {
+      kernel.set_allow_unsigned_oci_dev(false);
+    }
+    return;
+  }
+
+  if (st?.trustRoot?.rawTrustB64) {
+    const latestTrustText = new TextDecoder('utf-8', { fatal: true }).decode(
+      decodeBase64UrlStrict(st.trustRoot.rawTrustB64),
+    );
+    if (targetReleaseId && bootOptsCached?.releaseJson && bootOptsCached?.releaseSig) {
+      await verifyReleaseArtifactsAgainstTrust({
+        releaseId: targetReleaseId,
+        releaseText: bootOptsCached.releaseJson,
+        releaseSigText: bootOptsCached.releaseSig,
+        kernelText: bootOptsCached.kernelJson ?? null,
+        kernelSigText: bootOptsCached.kernelSig ?? null,
+        initramfsDescText: bootOptsCached.initramfsDescJson ?? null,
+        initramfsSigText: bootOptsCached.initramfsSig ?? null,
+        trustText: latestTrustText,
+      });
+      bootOptsCached = {
+        ...(bootOptsCached ?? {}),
+        trustJson: latestTrustText,
+        allowUnsignedKernel: false,
+      };
+      if (kernel && typeof kernel.set_trust === 'function') {
+        kernel.set_trust(latestTrustText);
+      }
+      if (kernel && typeof kernel.set_allow_unsigned_oci_dev === 'function') {
+        kernel.set_allow_unsigned_oci_dev(false);
+      }
+      return;
+    }
+    // Anchored trust root exists in IDB, so unsigned legacy/dev reboot is strictly disallowed!
+    if (bootOptsCached) {
+      bootOptsCached.trustJson = latestTrustText;
+      bootOptsCached.allowUnsignedKernel = false;
+    }
+    if (kernel && typeof kernel.set_trust === 'function') {
+      kernel.set_trust(latestTrustText);
+    }
+    if (kernel && typeof kernel.set_allow_unsigned_oci_dev === 'function') {
+      kernel.set_allow_unsigned_oci_dev(false);
+    }
+    throw new Error('Cannot reboot unverified release when an anchored publisher trust root is present.');
+  }
+}
+
 function boot(bootOverride = null) {
   if (starting) return starting;
   let pendingChoice = null;
@@ -1134,54 +1276,28 @@ function boot(bootOverride = null) {
               throw new Error('pqc-verify Wasm SHA-384 mismatch before instantiation.');
             }
             if (typeof resolved.trustText === 'string') bootOpts.trustJson = resolved.trustText;
+            if (typeof resolved.manifestText === 'string') bootOpts.releaseJson = resolved.manifestText;
+            if (typeof resolved.signatureText === 'string') bootOpts.releaseSig = resolved.signatureText;
             if (typeof resolved.kernelText === 'string') bootOpts.kernelJson = resolved.kernelText;
             if (typeof resolved.kernelSigText === 'string') bootOpts.kernelSig = resolved.kernelSigText;
-            if (typeof resolved.manifestText === 'string') bootOpts.releaseJson = resolved.manifestText;
+            if (typeof resolved.initramfsDescText === 'string') bootOpts.initramfsDescJson = resolved.initramfsDescText;
+            if (typeof resolved.initramfsSigText === 'string') bootOpts.initramfsSig = resolved.initramfsSigText;
             if (resolved.images?.initramfs) {
-              bootOpts.initramfs = JSON.stringify(resolved.images.initramfs);
+              bootOpts.initramfs = resolved.imagesRaw?.[1] ?? JSON.stringify(resolved.images.initramfs);
               bootOpts.executeStage1Init = true;
             }
             if (resolved.images?.root_template) {
-              bootOpts.rootTemplate = JSON.stringify(resolved.images.root_template);
+              bootOpts.rootTemplate = resolved.imagesRaw?.[2] ?? JSON.stringify(resolved.images.root_template);
             }
             if (resolved.images?.base) {
-              bootOpts.baseImage = JSON.stringify(resolved.images.base);
-              bootOpts.extensionImages = [
-                ...(resolved.images.sysext ?? []),
-                ...(resolved.images.confext ?? []),
-              ].map(img => JSON.stringify(img));
+              bootOpts.baseImage = resolved.imagesRaw?.[3] ?? JSON.stringify(resolved.images.base);
+              bootOpts.extensionImages = resolved.imagesRaw
+                ? resolved.imagesRaw.slice(4)
+                : [
+                    ...(resolved.images.sysext ?? []),
+                    ...(resolved.images.confext ?? []),
+                  ].map(img => JSON.stringify(img));
             }
-          } else if (releaseId !== 'legacy') {
-            const fetchText = async path => {
-              const res = await fetch(path, { cache: 'no-store' });
-              if (!res.ok) throw new Error(`Failed to fetch ${path} (HTTP ${res.status})`);
-              return await res.text();
-            };
-            const [releaseText, kernelText, kernelSigText] = await Promise.all([
-              fetchText(`/boot/releases/${releaseId}/manifest.json`),
-              fetchText(`/boot/releases/${releaseId}/kernel.json`),
-              fetchText(`/boot/releases/${releaseId}/kernel.sig`),
-            ]);
-            let trustText = null;
-            if (typeof st?.trustRoot?.rawTrustB64 === 'string' && st.trustRoot.rawTrustB64) {
-              trustText = new TextDecoder('utf-8', { fatal: true }).decode(
-                decodeBase64UrlStrict(st.trustRoot.rawTrustB64),
-              );
-            } else {
-              const entries = JSON.parse(await fetchText('/boot/entries'));
-              if (typeof entries?.trust_b64 === 'string' && entries.trust_b64) {
-                trustText = new TextDecoder('utf-8', { fatal: true }).decode(
-                  decodeBase64UrlStrict(entries.trust_b64),
-                );
-              } else if (entries?.trust && typeof entries.trust === 'object') {
-                trustText = JSON.stringify(entries.trust);
-              }
-            }
-            if (!trustText) throw new Error('Missing trust bundle for signed Release v3 boot.');
-            bootOpts.trustJson = trustText;
-            bootOpts.kernelJson = kernelText;
-            bootOpts.kernelSig = kernelSigText;
-            bootOpts.releaseJson = releaseText;
           }
         } catch (err) {
           if (isLegacyProfileError(err)) {
@@ -1194,21 +1310,52 @@ function boot(bootOverride = null) {
           }
         }
       }
+      // B2: Unsigned dev gate ONLY on legacy unanchored zero-generation loopback hosts (NEVER via testStores!).
       if (
         releaseId === 'legacy'
         && !resolvedOffline
         && !hasAnchoredTrustOrInstall
         && !legacyProfileErr
-        && (hasTestStores || isLoopbackHost())
+        && isLoopbackHost()
       ) {
         bootOpts.allowUnsignedKernel = true;
       }
     }
 
+    // B2 + F1 + F2: First online Release v3 boot — cryptographically authenticate
+    // `/boot/entries`, `manifest.json`, `signature.json`, `kernel.{json,sig}`, `initramfs.{json,sig}`,
+    // trust reconciliation (B3), signed `min_release_seq`, AND `client_kernel_bg.wasm` SHA-384
+    // via Stage 0 `pqc-verify` BEFORE calling `wasm_bindgen(...)`!
+    if (!resolvedOffline && releaseId !== 'legacy' && !legacyProfileErr) {
+      const auth = await authenticateOnlineReleaseV3(releaseId);
+      const wasmUrl = releaseAsset(auth.release.loader.client_kernel_wasm);
+      const wasmRes = await fetch(wasmUrl, { cache: 'no-store' });
+      if (!wasmRes.ok) {
+        throw new Error(`Failed to fetch ${wasmUrl} (HTTP ${wasmRes.status}).`);
+      }
+      const wasmBytes = new Uint8Array(await wasmRes.arrayBuffer());
+      const actualSha = [...new Uint8Array(await crypto.subtle.digest('SHA-384', wasmBytes))]
+        .map(b => b.toString(16).padStart(2, '0')).join('');
+      if (actualSha !== auth.release.loader.client_kernel_sha384) {
+        throw new Error('Client kernel Wasm SHA-384 mismatch before instantiation.');
+      }
+      verifiedWasmBytes = wasmBytes;
+      bootOpts.trustJson = auth.trustText;
+      bootOpts.releaseJson = auth.releaseText;
+      bootOpts.releaseSig = auth.releaseSigText;
+      bootOpts.kernelJson = auth.kernelText;
+      bootOpts.kernelSig = auth.kernelSigText;
+      bootOpts.initramfsDescJson = auth.initramfsDescText;
+      bootOpts.initramfsSig = auth.initramfsSigText;
+      delete bootOpts.allowUnsignedKernel;
+    }
+
     if (verifiedWasmBytes) {
       await wasm_bindgen({ module_or_path: verifiedWasmBytes });
-    } else {
+    } else if (releaseId === 'legacy' || legacyProfileErr) {
       await wasm_bindgen(asset('/client_kernel_bg.wasm') + CLIENT_KERNEL_WASM_V);
+    } else {
+      throw new Error('Refusing to instantiate unverified client_kernel_bg.wasm for Release v3 boot.');
     }
     self.wasm_bindgen = wasm_bindgen;
     kernel = new wasm_bindgen.Kernel('', kernelId);
@@ -1303,13 +1450,16 @@ function boot(bootOverride = null) {
           stage0BootInFlight = true;
           stage0PausedState = null;
           const effectiveOverride = pendingChoice ?? bootOverride ?? {};
+          if (pendingChoice) {
+            await refreshAuthenticatedBootTrustForReboot();
+          }
           if (pendingChoice && !pendingChoice.bootEntryOverride && typeof pendingChoice.cmdlineOverride !== 'string') {
             // The loader default, one-shot, or ESP entry may have changed while the menu was open.
             try {
               espInfo = JSON.parse(await kernel.stage0_inspect(
                 cowfsStore,
                 profile ? JSON.stringify(profile) : undefined,
-                cachedOptsJson,
+                bootOptsCached ? JSON.stringify(bootOptsCached) : undefined,
               ));
             } catch { /* retain prior espInfo */ }
           }
@@ -1367,7 +1517,7 @@ function boot(bootOverride = null) {
               espInfo = JSON.parse(await kernel.stage0_inspect(
                 cowfsStore,
                 profile ? JSON.stringify(profile) : undefined,
-                cachedOptsJson,
+                bootOptsCached ? JSON.stringify(bootOptsCached) : undefined,
               ));
             } catch { /* retain prior espInfo */ }
             if (pendingChoice?.onAttemptResult) {
@@ -3682,21 +3832,49 @@ async function dispatch(message, host, tab, internal = false) {
       };
     }
     case 'boot_menu_inspect': return JSON.parse(await kernel.boot_menu_inspect());
-    case 'boot_cowfs_root': {
-      const store = args.store ?? cowfsStore ?? createCowfsStore();
-      let mergedOpts = args.opts != null
-        ? (typeof args.opts === 'string' ? JSON.parse(args.opts) : { ...args.opts })
-        : {};
-      if (bootOptsCached?.trustJson) {
-        mergedOpts = {
-          ...mergedOpts,
-          trustJson: bootOptsCached.trustJson,
-          ...(bootOptsCached.kernelJson ? { kernelJson: bootOptsCached.kernelJson } : {}),
-          ...(bootOptsCached.kernelSig ? { kernelSig: bootOptsCached.kernelSig } : {}),
-          ...(bootOptsCached.releaseJson ? { releaseJson: bootOptsCached.releaseJson } : {}),
-          allowUnsignedKernel: false,
-        };
+    case 'set_trust': {
+      // H3 / F4: Propagate post-boot dual-signed trust rotation into the running kernel
+      // (authorizing against committed IndexedDB trust head when available).
+      let trustJson = typeof args?.trustJson === 'string' && args.trustJson ? args.trustJson : null;
+      if (typeof indexedDB !== 'undefined') {
+        const { createOfflineInstaller } = await import(asset('/offline-installer.js'));
+        offlineInstaller ??= createOfflineInstaller();
+        const st = await offlineInstaller.getState();
+        if (st?.trustRoot?.rawTrustB64) {
+          const committedTrustJson = new TextDecoder('utf-8', { fatal: true }).decode(
+            decodeBase64UrlStrict(st.trustRoot.rawTrustB64),
+          );
+          if (trustJson && trustJson !== committedTrustJson) {
+            throw { errno: 'EPERM', detail: 'set_trust rejected: trustJson does not match committed IndexedDB trust head.' };
+          }
+          trustJson = committedTrustJson;
+        } else if (bootOptsCached?.trustJson) {
+          throw { errno: 'EPERM', detail: 'set_trust rejected: no committed IndexedDB trust head to authorize trust replacement.' };
+        }
       }
+      if (!trustJson) {
+        throw { errno: 'EINVAL', detail: 'set_trust requires non-empty trustJson.' };
+      }
+      if (typeof kernel.set_trust === 'function') {
+        kernel.set_trust(trustJson);
+      }
+      if (typeof kernel.set_allow_unsigned_oci_dev === 'function') {
+        kernel.set_allow_unsigned_oci_dev(false);
+      }
+      bootOptsCached = {
+        ...(bootOptsCached ?? {}),
+        trustJson,
+        allowUnsignedKernel: false,
+      };
+      return { ok: true };
+    }
+    case 'boot_cowfs_root': {
+      await refreshAuthenticatedBootTrustForReboot();
+      const store = args.store ?? cowfsStore ?? createCowfsStore();
+      const callerOpts = args.opts != null
+        ? (typeof args.opts === 'string' ? JSON.parse(args.opts) : args.opts)
+        : {};
+      const mergedOpts = mergeAuthenticatedBootOpts(callerOpts, bootOptsCached);
       const optsJson = Object.keys(mergedOpts).length > 0 ? JSON.stringify(mergedOpts) : undefined;
       const raw = await kernel.boot_cowfs_root(
         store,
@@ -3800,6 +3978,8 @@ async function dispatch(message, host, tab, internal = false) {
       // Codex Finding #21: authorize UID 0 + active boot identity BEFORE mutating abort flags,
       // advancing run ID, or signalling PID 1 so rejected requests have ZERO side effects!
       kernel.authorize_machine_reboot(String(args.boot ?? ''));
+      // H1: Re-check latest committed IDB trust root & min_release_seq floor before rebooting!
+      await refreshAuthenticatedBootTrustForReboot();
       localInitAbort = true;
       localInitRunId++;
       // Prefer ordered PID 1 teardown (`SIGTERM`) with short grace before `SIGKILL`.

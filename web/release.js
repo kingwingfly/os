@@ -76,12 +76,13 @@ const HOST_ADAPTER_VERSION = 2;
 
 const PQC_VERIFY_JS_V = typeof __OS_PQC_VERIFY_JS_V__ === 'string' && __OS_PQC_VERIFY_JS_V__ ? `?v=${__OS_PQC_VERIFY_JS_V__}` : '';
 const PQC_VERIFY_WASM_V = typeof __OS_PQC_VERIFY_WASM_V__ === 'string' && __OS_PQC_VERIFY_WASM_V__ ? `?v=${__OS_PQC_VERIFY_WASM_V__}` : '';
-const COMPILED_PQC_VERIFY_JS_SHA384 = typeof __OS_PQC_VERIFY_JS_SHA384__ === 'string' && HEX96.test(__OS_PQC_VERIFY_JS_SHA384__)
+const PINNED_PQC_VERIFY_JS_SHA384 = typeof __OS_PQC_VERIFY_JS_SHA384__ === 'string' && HEX96.test(__OS_PQC_VERIFY_JS_SHA384__)
   ? __OS_PQC_VERIFY_JS_SHA384__
   : null;
-const COMPILED_PQC_VERIFY_WASM_SHA384 = typeof __OS_PQC_VERIFY_WASM_SHA384__ === 'string' && HEX96.test(__OS_PQC_VERIFY_WASM_SHA384__)
+const PINNED_PQC_VERIFY_WASM_SHA384 = typeof __OS_PQC_VERIFY_WASM_SHA384__ === 'string' && HEX96.test(__OS_PQC_VERIFY_WASM_SHA384__)
   ? __OS_PQC_VERIFY_WASM_SHA384__
   : null;
+const KERNEL_ABI_VERSION = 1;
 
 const B64URL_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
 const B64URL_LUT = new Int8Array(128).fill(-1);
@@ -189,7 +190,35 @@ function bytesEqual(a, b) {
 }
 
 const JSON_NUMBER_RE = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+const JSON_STRICT_INT_RE = /^-?(?:0|[1-9]\d*)$/;
 const JSON_MAX_DEPTH = 128;
+const NON_INT_JSON_KEYS = new WeakMap();
+
+function markNonIntJsonKey(obj, key) {
+  let set = NON_INT_JSON_KEYS.get(obj);
+  if (!set) {
+    set = new Set();
+    NON_INT_JSON_KEYS.set(obj, set);
+  }
+  set.add(key);
+}
+
+function isStrictJsonIntField(obj, key) {
+  if (!obj || typeof obj !== 'object') return false;
+  const val = obj[key];
+  if (typeof val !== 'number' || !Number.isSafeInteger(val) || Object.is(val, -0)) return false;
+  const bad = NON_INT_JSON_KEYS.get(obj);
+  if (bad && bad.has(key)) return false;
+  return true;
+}
+
+function isStrictU32Field(obj, key) {
+  return isStrictJsonIntField(obj, key) && obj[key] >= 0 && obj[key] <= 0xffffffff;
+}
+
+function isStrictU64Field(obj, key) {
+  return isStrictJsonIntField(obj, key) && obj[key] >= 0;
+}
 
 export function parseStrictJsonText(text, label = 'JSON') {
   if (typeof text !== 'string') throw new Error(`Invalid ${label}: expected string.`);
@@ -242,7 +271,7 @@ export function parseStrictJsonText(text, label = 'JSON') {
     throw new SyntaxError(`Invalid ${label}: unterminated string.`);
   }
 
-  function parseValue(depth) {
+  function parseValue(depth, ownerObj = null, ownerKey = null) {
     if (depth > JSON_MAX_DEPTH) throw new Error(`Invalid ${label}: JSON nesting exceeds limit.`);
     skipWs();
     if (pos >= len) throw new SyntaxError(`Invalid ${label}: unexpected end of JSON.`);
@@ -269,7 +298,7 @@ export function parseStrictJsonText(text, label = 'JSON') {
           throw new SyntaxError(`Invalid ${label}: expected ':' after object key.`);
         }
         pos++;
-        const value = parseValue(depth + 1);
+        const value = parseValue(depth + 1, obj, key);
         Object.defineProperty(obj, key, { value, enumerable: true, writable: true, configurable: true });
         skipWs();
         if (pos >= len) throw new SyntaxError(`Invalid ${label}: unterminated object.`);
@@ -315,8 +344,18 @@ export function parseStrictJsonText(text, label = 'JSON') {
     const numMatch = JSON_NUMBER_RE.exec(text);
     if (numMatch) {
       pos = JSON_NUMBER_RE.lastIndex;
-      const num = Number(numMatch[0]);
+      const rawNum = numMatch[0];
+      const num = Number(rawNum);
       if (!Number.isFinite(num)) throw new SyntaxError(`Invalid ${label}: non-finite number.`);
+      if (ownerObj !== null && ownerKey !== null) {
+        const isStrictInt = JSON_STRICT_INT_RE.test(rawNum)
+          && rawNum !== '-0'
+          && Number.isSafeInteger(num)
+          && String(num) === rawNum;
+        if (!isStrictInt) {
+          markNonIntJsonKey(ownerObj, ownerKey);
+        }
+      }
       return num;
     }
     throw new SyntaxError(`Invalid ${label}: unexpected token at offset ${pos}.`);
@@ -394,8 +433,8 @@ function assertPlainObjectWithKeys(obj, requiredKeys, optionalKeys = [], label =
 function validateVersionRange(range, currentVersion, label) {
   assertPlainObjectWithKeys(range, ['min', 'max'], [], label);
   if (
-    typeof range.min !== 'number' || !Number.isInteger(range.min) || range.min < 0 || range.min > 0xffffffff
-    || typeof range.max !== 'number' || !Number.isInteger(range.max) || range.max < 0 || range.max > 0xffffffff
+    !isStrictU32Field(range, 'min')
+    || !isStrictU32Field(range, 'max')
     || range.min > range.max
   ) {
     throw new Error(`Invalid ${label} version range.`);
@@ -447,15 +486,8 @@ function dynamicImport(specifier) {
   return import(/* @vite-ignore */ specifier);
 }
 
-function resolvePqcVerifyPins(options = {}) {
-  const override = options.testPqcVerifyPins ?? globalThis.__osTestPqcVerifyPins ?? null;
-  const rawWasm = override ? override.wasmSha384 : COMPILED_PQC_VERIFY_WASM_SHA384;
-  const rawJs = override ? override.jsSha384 : COMPILED_PQC_VERIFY_JS_SHA384;
-  return {
-    wasmSha384: typeof rawWasm === 'string' && HEX96.test(rawWasm) ? rawWasm : null,
-    jsSha384: typeof rawJs === 'string' && HEX96.test(rawJs) ? rawJs : null,
-    hasOverride: Boolean(override),
-  };
+function isNodeRuntime() {
+  return typeof process !== 'undefined' && Boolean(process.versions?.node);
 }
 
 async function readCacheBytes(hit) {
@@ -488,21 +520,15 @@ async function loadPinnedPqcArtifact({
   filename,
   mime,
   expectedSha,
-  explicitBytes = null,
   networkUrl,
   options = {},
 }) {
+  if (typeof expectedSha !== 'string' || !HEX96.test(expectedSha)) {
+    throw new Error(`Missing compile-time SHA-384 pin for ${filename}.`);
+  }
   const cryptoApi = options.cryptoApi ?? globalThis.crypto;
   const cachesApi = options.caches ?? globalThis.caches;
   const fetchFn = options.fetch ?? globalThis.fetch;
-
-  if (explicitBytes !== null && explicitBytes !== undefined) {
-    const bytes = explicitBytes instanceof Uint8Array ? explicitBytes : new Uint8Array(explicitBytes);
-    if (await sha384Hex(bytes, cryptoApi) !== expectedSha) {
-      throw new Error(`Pinned ${filename} SHA-384 mismatch.`);
-    }
-    return bytes;
-  }
 
   // 1. OPFS blob addressed directly by the compile-time SHA-384 pin (never from an unverified manifest!).
   const opfsBytes = await readOpfsPinnedBlob(expectedSha, cryptoApi);
@@ -560,9 +586,9 @@ async function loadPinnedPqcArtifact({
   return bytes;
 }
 
-async function importVerifiedJsBytes(jsBytes, options = {}) {
-  if (typeof options.importVerifiedJs === 'function') {
-    return options.importVerifiedJs(jsBytes);
+async function importVerifiedJsBytes(jsBytes) {
+  if (isNodeRuntime() && typeof Buffer !== 'undefined') {
+    return dynamicImport(`data:text/javascript;base64,${Buffer.from(jsBytes).toString('base64')}`);
   }
   if (typeof URL?.createObjectURL === 'function' && typeof Blob === 'function') {
     const blobUrl = URL.createObjectURL(new Blob([jsBytes], { type: 'application/javascript' }));
@@ -572,93 +598,69 @@ async function importVerifiedJsBytes(jsBytes, options = {}) {
       URL.revokeObjectURL(blobUrl);
     }
   }
-  throw new Error('Verified pqc-verify.js import requires Blob URL support or bundled __osPqcVerifyGlue.');
+  throw new Error('Verified pqc-verify.js import requires Blob URL support.');
 }
 
 let pqcVerifyPromise = null;
 export async function loadPqcVerify(options = {}) {
-  if (options.pqcVerify) return options.pqcVerify;
   const bypassCache = Boolean(options.noCache);
   if (!bypassCache && pqcVerifyPromise) return pqcVerifyPromise;
   const pending = (async () => {
     const cryptoApi = options.cryptoApi ?? globalThis.crypto;
-    const pins = resolvePqcVerifyPins(options);
-    const isNode = typeof process !== 'undefined' && Boolean(process.versions?.node) && !options.forceBrowserLoader;
 
-    if (globalThis.__osPqcVerifyGlue) {
-      if (!pins.wasmSha384) {
-        throw new Error('Missing compile-time SHA-384 pin for pqc_verify_bg.wasm.');
-      }
-      const glue = globalThis.__osPqcVerifyGlue;
-      const wasmBytes = await loadPinnedPqcArtifact({
-        filename: 'pqc_verify_bg.wasm',
-        mime: 'application/wasm',
-        expectedSha: pins.wasmSha384,
-        explicitBytes: options.wasmBytes ?? null,
-        networkUrl: options.wasmUrl ?? (asset('/pqc_verify_bg.wasm') + (prefix ? '' : PQC_VERIFY_WASM_V)),
-        options,
-      });
-      await glue.default({ module_or_path: wasmBytes });
-      return glue;
+    // B1: Production bundles ALWAYS embed unconditional compile-time SHA-384 pins.
+    // Verify BOTH pqc-verify.js and pqc_verify_bg.wasm against those pins BEFORE import/instantiate!
+    if (PINNED_PQC_VERIFY_JS_SHA384 && PINNED_PQC_VERIFY_WASM_SHA384) {
+      const [jsBytes, wasmBytes] = await Promise.all([
+        loadPinnedPqcArtifact({
+          filename: 'pqc-verify.js',
+          mime: 'application/javascript; charset=utf-8',
+          expectedSha: PINNED_PQC_VERIFY_JS_SHA384,
+          networkUrl: asset('/pqc-verify.js') + (prefix ? '' : PQC_VERIFY_JS_V),
+          options,
+        }),
+        loadPinnedPqcArtifact({
+          filename: 'pqc_verify_bg.wasm',
+          mime: 'application/wasm',
+          expectedSha: PINNED_PQC_VERIFY_WASM_SHA384,
+          networkUrl: asset('/pqc_verify_bg.wasm') + (prefix ? '' : PQC_VERIFY_WASM_V),
+          options,
+        }),
+      ]);
+      const mod = await importVerifiedJsBytes(jsBytes);
+      await mod.default({ module_or_path: wasmBytes });
+      return mod;
     }
 
-    if (isNode) {
-      if (pins.hasOverride && (!pins.jsSha384 || !pins.wasmSha384)) {
-        throw new Error('Invalid testPqcVerifyPins: valid 96-hex jsSha384 and wasmSha384 are required.');
-      }
+    // Node raw-source ESM tests (uncompiled source without esbuild defines):
+    // load & hash-verify directly from repo dist/ (NEVER reading mutable global pins or caller fakes!).
+    if (isNodeRuntime()) {
       const [fsMod, pathMod, urlMod] = await Promise.all([
         dynamicImport('node:' + 'fs/promises'),
         dynamicImport('node:' + 'path'),
         dynamicImport('node:' + 'url'),
       ]);
-      const distDir = options.distDir || globalThis.__osPqcVerifyDistDir || pathMod.resolve(process.cwd(), 'dist');
+      const distDir = pathMod.resolve(pathMod.dirname(urlMod.fileURLToPath(import.meta.url)), '../dist');
       const jsPath = pathMod.join(distDir, 'pqc-verify.js');
       const wasmPath = pathMod.join(distDir, 'pqc_verify_bg.wasm');
-      const jsBytes = options.jsBytes !== undefined
-        ? (options.jsBytes instanceof Uint8Array ? options.jsBytes : new Uint8Array(options.jsBytes))
-        : new Uint8Array(await fsMod.readFile(jsPath));
-      if (pins.jsSha384 && await sha384Hex(jsBytes, cryptoApi) !== pins.jsSha384) {
-        throw new Error('Pinned pqc-verify.js SHA-384 mismatch.');
+      const [jsBytes, wasmBytes] = await Promise.all([
+        fsMod.readFile(jsPath).then(b => new Uint8Array(b)),
+        fsMod.readFile(wasmPath).then(b => new Uint8Array(b)),
+      ]);
+      const [jsSha, wasmSha] = await Promise.all([
+        sha384Hex(jsBytes, cryptoApi),
+        sha384Hex(wasmBytes, cryptoApi),
+      ]);
+      if (!HEX96.test(jsSha) || !HEX96.test(wasmSha) || wasmBytes.byteLength < 4
+        || wasmBytes[0] !== 0x00 || wasmBytes[1] !== 0x61 || wasmBytes[2] !== 0x73 || wasmBytes[3] !== 0x6d) {
+        throw new Error('Invalid dist/pqc-verify artifacts.');
       }
-      const wasmBytes = options.wasmBytes !== undefined
-        ? (options.wasmBytes instanceof Uint8Array ? options.wasmBytes : new Uint8Array(options.wasmBytes))
-        : new Uint8Array(await fsMod.readFile(wasmPath));
-      if (pins.wasmSha384 && await sha384Hex(wasmBytes, cryptoApi) !== pins.wasmSha384) {
-        throw new Error('Pinned pqc_verify_bg.wasm SHA-384 mismatch.');
-      }
-      const mod = (pins.jsSha384 || options.jsBytes !== undefined)
-        ? await dynamicImport(`data:text/javascript;base64,${Buffer.from(jsBytes).toString('base64')}`)
-        : await dynamicImport(urlMod.pathToFileURL(jsPath).href);
+      const mod = await dynamicImport(`data:text/javascript;base64,${Buffer.from(jsBytes).toString('base64')}`);
       mod.initSync({ module: wasmBytes });
       return mod;
     }
 
-    // Browser path: BOTH pqc-verify.js and pqc_verify_bg.wasm MUST match compile-time SHA-384 pins
-    // BEFORE import or WebAssembly instantiation on EVERY path (OPFS, caches, network).
-    if (!pins.jsSha384 || !pins.wasmSha384) {
-      throw new Error('Missing compile-time SHA-384 pins for pqc-verify.js or pqc_verify_bg.wasm.');
-    }
-    const [jsBytes, wasmBytes] = await Promise.all([
-      loadPinnedPqcArtifact({
-        filename: 'pqc-verify.js',
-        mime: 'application/javascript; charset=utf-8',
-        expectedSha: pins.jsSha384,
-        explicitBytes: options.jsBytes ?? null,
-        networkUrl: options.jsUrl ?? (asset('/pqc-verify.js') + (prefix ? '' : PQC_VERIFY_JS_V)),
-        options,
-      }),
-      loadPinnedPqcArtifact({
-        filename: 'pqc_verify_bg.wasm',
-        mime: 'application/wasm',
-        expectedSha: pins.wasmSha384,
-        explicitBytes: options.wasmBytes ?? null,
-        networkUrl: options.wasmUrl ?? (asset('/pqc_verify_bg.wasm') + (prefix ? '' : PQC_VERIFY_WASM_V)),
-        options,
-      }),
-    ]);
-    const mod = await importVerifiedJsBytes(jsBytes, options);
-    await mod.default({ module_or_path: wasmBytes });
-    return mod;
+    throw new Error('Missing compile-time SHA-384 pins for pqc-verify.js or pqc_verify_bg.wasm.');
   })();
   if (bypassCache) return pending;
   let cached;
@@ -697,13 +699,13 @@ export function validateTrustV3(trust, pqc) {
     [],
     'os.trust v3',
   );
-  if (trust.format !== 'os.trust' || trust.version !== 3) {
+  if (trust.format !== 'os.trust' || !isStrictU32Field(trust, 'version') || trust.version !== 3) {
     throw new Error('Unsupported trust bundle format or version.');
   }
-  if (!Number.isSafeInteger(trust.epoch) || trust.epoch < 1) {
+  if (!isStrictU64Field(trust, 'epoch') || trust.epoch < 1) {
     throw new Error('Invalid trust bundle epoch.');
   }
-  if (!Number.isSafeInteger(trust.min_release_seq) || trust.min_release_seq < 0) {
+  if (!isStrictU64Field(trust, 'min_release_seq')) {
     throw new Error('Invalid trust bundle min_release_seq.');
   }
   const root_mldsa_keys = validateKeyMap(trust.root_mldsa_keys, ALG_ML_DSA_87, ML_DSA_87_PK_LEN, 'root_mldsa_keys', pqc);
@@ -753,7 +755,7 @@ function trustsEqual(a, b) {
 
 export function verifyDetachedPqcV3(domain, rawPayloadBytes, detached, keyMap, revokedList, requiredAlg, pqc) {
   assertPlainObjectWithKeys(detached, ['format', 'version', 'alg', 'key', 'signature'], [], 'os.signature v3');
-  if (detached.format !== 'os.signature' || detached.version !== 3) {
+  if (detached.format !== 'os.signature' || !isStrictU32Field(detached, 'version') || detached.version !== 3) {
     throw new Error('Unsupported signature format.');
   }
   if (detached.alg !== requiredAlg) {
@@ -836,7 +838,7 @@ export async function verifyTrustRotationV3(
       ? parseStrictJsonText(rotationSigObj, 'os.rotation-signatures v3')
       : rotationSigObj;
   assertPlainObjectWithKeys(parsedSig, ['format', 'version', 'mldsa', 'slh'], [], 'os.rotation-signatures v3');
-  if (parsedSig.format !== 'os.rotation-signatures' || parsedSig.version !== 3) {
+  if (parsedSig.format !== 'os.rotation-signatures' || !isStrictU32Field(parsedSig, 'version') || parsedSig.version !== 3) {
     throw new Error('Unsupported rotation signatures format.');
   }
   const rotBytes = rawRotationBytes instanceof Uint8Array ? rawRotationBytes : new Uint8Array(rawRotationBytes);
@@ -847,10 +849,10 @@ export async function verifyTrustRotationV3(
     [],
     'os.trust.rotation v3',
   );
-  if (payload.format !== 'os.trust.rotation' || payload.version !== 3) {
+  if (payload.format !== 'os.trust.rotation' || !isStrictU32Field(payload, 'version') || payload.version !== 3) {
     throw new Error('Unsupported trust rotation format.');
   }
-  if (!Number.isSafeInteger(payload.epoch) || payload.epoch !== validCurrent.epoch + 1) {
+  if (!isStrictU64Field(payload, 'epoch') || payload.epoch !== validCurrent.epoch + 1) {
     throw new Error(`Trust rotation epoch mismatch (expected ${validCurrent.epoch + 1}, got ${payload.epoch}).`);
   }
   if (typeof payload.previous_trust_sha384 !== 'string' || !HEX96.test(payload.previous_trust_sha384)) {
@@ -939,10 +941,10 @@ async function selectIdempotentRotationSuffix(headBytes, headTrust, rotations, c
       [],
       'os.trust.rotation v3',
     );
-    if (payload.format !== 'os.trust.rotation' || payload.version !== 3) {
+    if (payload.format !== 'os.trust.rotation' || !isStrictU32Field(payload, 'version') || payload.version !== 3) {
       throw new Error('Unsupported trust rotation format.');
     }
-    if (!Number.isSafeInteger(payload.epoch) || payload.epoch < 2) {
+    if (!isStrictU64Field(payload, 'epoch') || payload.epoch < 2) {
       throw new Error(`Invalid trust rotation epoch (${payload.epoch}).`);
     }
     if (typeof payload.previous_trust_sha384 !== 'string' || !HEX96.test(payload.previous_trust_sha384)) {
@@ -1283,7 +1285,7 @@ async function reconcileAnchoredTrustOnline(
       }
     }
     if (entries.min_release_seq !== undefined) {
-      if (!Number.isSafeInteger(entries.min_release_seq) || entries.min_release_seq < 0) {
+      if (!isStrictU64Field(entries, 'min_release_seq')) {
         throw new Error('Invalid min_release_seq in boot entries.');
       }
       if (entries.min_release_seq > headTrust.min_release_seq) {
@@ -1292,6 +1294,19 @@ async function reconcileAnchoredTrustOnline(
     }
 
     if (!rotated) {
+      // B3: Re-read committed IDB head even on no-rotation paths so we never authorize
+      // against a stale pre-await trust snapshot after a concurrent tab committed a new head!
+      if (idb) {
+        const latestRoot = (await readOfflineState(idb))?.trustRoot ?? null;
+        if (!matchesTrustSnapshot(latestRoot, expectedSnapshot)) {
+          if (!latestRoot) {
+            throw new Error('Anchored offline trust root was removed concurrently during reconciliation.');
+          }
+          currentRoot = latestRoot;
+          continue;
+        }
+        return { profileRoot: latestRoot ?? currentRoot, trust: headTrust, rawTrustB64: headB64, rotated: false };
+      }
       return { profileRoot: currentRoot, trust: headTrust, rawTrustB64: headB64, rotated: false };
     }
 
@@ -1338,6 +1353,44 @@ async function readLocalPinned(id, state) {
   }
 }
 
+function validateBootEntriesHeader(entries) {
+  if (
+    !entries
+    || typeof entries !== 'object'
+    || Array.isArray(entries)
+    || entries.format !== 'os.boot'
+    || !isStrictU32Field(entries, 'version') || entries.version !== RELEASE_VERSION
+    || !isStrictU32Field(entries, 'protocol') || entries.protocol !== PROTOCOL_VERSION
+    || !isStrictU32Field(entries, 'schema') || entries.schema !== SCHEMA_VERSION
+  ) {
+    throw new Error('The authority is incompatible with this release.');
+  }
+}
+
+function extractReleaseSeq(release) {
+  let explicitSeq = null;
+  if (release.release_seq !== undefined) {
+    if (!isStrictU64Field(release, 'release_seq')) {
+      throw new Error('Invalid release_seq in release manifest.');
+    }
+    explicitSeq = release.release_seq;
+  }
+  if (release.provenance?.release_seq !== undefined) {
+    if (typeof release.provenance.release_seq !== 'string' || !/^\d+$/.test(release.provenance.release_seq)) {
+      throw new Error('Invalid provenance.release_seq in release manifest.');
+    }
+    const parsed = Number(release.provenance.release_seq);
+    if (!Number.isSafeInteger(parsed) || parsed < 0 || String(parsed) !== release.provenance.release_seq.replace(/^0+(?=\d)/, '')) {
+      throw new Error('Out-of-range provenance.release_seq in release manifest.');
+    }
+    if (explicitSeq !== null && explicitSeq !== parsed) {
+      throw new Error('Conflicting release_seq and provenance.release_seq.');
+    }
+    explicitSeq = parsed;
+  }
+  return explicitSeq;
+}
+
 function validateReleaseMetadataV3(release) {
   try {
     assertPlainObjectWithKeys(
@@ -1345,12 +1398,12 @@ function validateReleaseMetadataV3(release) {
       [
         'format', 'version', 'name', 'loader',
         'boot', 'initramfs', 'root_template', 'base', 'sysext', 'confext',
-        'protocol', 'schema', 'kernel_descriptor_sha384', 'provenance',
+        'protocol', 'schema', 'kernel_descriptor_sha384', 'initramfs_descriptor_sha384', 'provenance',
       ],
       ['release_seq'],
       'os.release v3',
     );
-    if (release.format !== 'os.release' || release.version !== RELEASE_VERSION) {
+    if (release.format !== 'os.release' || !isStrictU32Field(release, 'version') || release.version !== RELEASE_VERSION) {
       throw new Error(`Unsupported release format/version (${release.format} v${release.version}).`);
     }
     if (typeof release.name !== 'string' || !release.name || release.name.length > 128 || release.name.includes('\0')) {
@@ -1362,6 +1415,10 @@ function validateReleaseMetadataV3(release) {
     if (typeof release.kernel_descriptor_sha384 !== 'string' || !HEX96.test(release.kernel_descriptor_sha384)) {
       throw new Error('Invalid kernel_descriptor_sha384.');
     }
+    if (typeof release.initramfs_descriptor_sha384 !== 'string' || !HEX96.test(release.initramfs_descriptor_sha384)) {
+      throw new Error('Invalid initramfs_descriptor_sha384.');
+    }
+    extractReleaseSeq(release);
     const loader = release.loader;
     assertPlainObjectWithKeys(
       loader,
@@ -1399,6 +1456,333 @@ function validateReleaseMetadataV3(release) {
   }
 }
 
+function validateWasmDescriptorCommon(desc, expectedKind, label) {
+  assertPlainObjectWithKeys(
+    desc,
+    ['abi_version', 'kind', 'name', 'version', 'architecture', 'wasm_path', 'sha384'],
+    ['initramfs', 'initramfs_sha384', 'capabilities'],
+    label,
+  );
+  if (!isStrictU32Field(desc, 'abi_version') || desc.abi_version !== KERNEL_ABI_VERSION) {
+    throw new Error(`Unsupported ${label} ABI version ${desc.abi_version} (expected ${KERNEL_ABI_VERSION}).`);
+  }
+  if (desc.kind !== expectedKind) {
+    throw new Error(`Unsupported ${label} kind '${desc.kind}' (expected '${expectedKind}').`);
+  }
+  if (typeof desc.name !== 'string' || !desc.name.trim()) {
+    throw new Error(`${label} missing name.`);
+  }
+  if (typeof desc.version !== 'string') {
+    throw new Error(`Invalid ${label} version.`);
+  }
+  if (desc.architecture !== 'wasm32') {
+    throw new Error(`Unsupported ${label} architecture '${desc.architecture}' (expected 'wasm32').`);
+  }
+  if (typeof desc.wasm_path !== 'string' || !desc.wasm_path.trim()) {
+    throw new Error(`${label} missing wasm_path.`);
+  }
+  if (typeof desc.sha384 !== 'string' || !HEX96.test(desc.sha384)) {
+    throw new Error(`${label} missing valid 96-hex sha384 digest.`);
+  }
+  if (desc.initramfs !== undefined && desc.initramfs !== null && typeof desc.initramfs !== 'string') {
+    throw new Error(`Invalid ${label} initramfs path.`);
+  }
+  if (desc.initramfs !== undefined && desc.initramfs !== null) {
+    if (typeof desc.initramfs_sha384 !== 'string' || !HEX96.test(desc.initramfs_sha384)) {
+      throw new Error(`${label} with initramfs requires valid 96-hex initramfs_sha384.`);
+    }
+  } else if (desc.initramfs_sha384 !== undefined && desc.initramfs_sha384 !== null) {
+    if (typeof desc.initramfs_sha384 !== 'string' || !HEX96.test(desc.initramfs_sha384)) {
+      throw new Error(`${label} has invalid initramfs_sha384.`);
+    }
+  }
+  if (desc.capabilities !== undefined) {
+    if (!Array.isArray(desc.capabilities) || !desc.capabilities.every(c => typeof c === 'string')) {
+      throw new Error(`Invalid ${label} capabilities.`);
+    }
+  }
+  return desc;
+}
+
+function rejectRawWasmDescriptor(bytes, label) {
+  if (
+    bytes.byteLength >= 4
+    && bytes[0] === 0x00
+    && bytes[1] === 0x61
+    && bytes[2] === 0x73
+    && bytes[3] === 0x6d
+  ) {
+    throw new Error(`Unsigned raw WASM ${label} binaries are rejected; provide a signed JSON descriptor.`);
+  }
+}
+
+async function verifyKernelDescriptorV3Bytes(kernelBytes, kernelSigBytes, release, trust, pqc, cryptoApi = globalThis.crypto) {
+  rejectRawWasmDescriptor(kernelBytes, 'kernel');
+  if (await sha384Hex(kernelBytes, cryptoApi) !== release.kernel_descriptor_sha384) {
+    throw new Error('Kernel descriptor SHA-384 digest does not match release.kernel_descriptor_sha384.');
+  }
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const kernelSigText = decoder.decode(kernelSigBytes);
+  const kernelSigObj = parseStrictJsonText(kernelSigText, 'kernel.sig');
+  verifyDetachedPqcV3(
+    SIGNING_DOMAIN_KERNEL_V3,
+    kernelBytes,
+    kernelSigObj,
+    trust.release_keys,
+    trust.revoked,
+    ALG_ML_DSA_87,
+    pqc,
+  );
+  const kernelText = decoder.decode(kernelBytes);
+  const desc = validateWasmDescriptorCommon(parseStrictJsonText(kernelText, 'kernel.json'), 'os.wasm.kernel', 'kernel descriptor');
+  if (desc.sha384 !== release.loader.client_kernel_sha384) {
+    throw new Error('Kernel descriptor sha384 does not match release.loader.client_kernel_sha384.');
+  }
+  if (typeof desc.initramfs_sha384 !== 'string' || desc.initramfs_sha384 !== release.initramfs) {
+    throw new Error('Kernel descriptor initramfs_sha384 does not match release.initramfs.');
+  }
+  return { kernelText, kernelSigText, kernelDesc: desc };
+}
+
+async function verifyInitramfsDescriptorV3Bytes(initramfsBytes, initramfsSigBytes, release, trust, pqc, cryptoApi = globalThis.crypto) {
+  rejectRawWasmDescriptor(initramfsBytes, 'initramfs');
+  if (await sha384Hex(initramfsBytes, cryptoApi) !== release.initramfs_descriptor_sha384) {
+    throw new Error('Initramfs descriptor SHA-384 digest does not match release.initramfs_descriptor_sha384.');
+  }
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const initramfsSigText = decoder.decode(initramfsSigBytes);
+  const initramfsSigObj = parseStrictJsonText(initramfsSigText, 'initramfs.sig');
+  verifyDetachedPqcV3(
+    SIGNING_DOMAIN_KERNEL_V3,
+    initramfsBytes,
+    initramfsSigObj,
+    trust.release_keys,
+    trust.revoked,
+    ALG_ML_DSA_87,
+    pqc,
+  );
+  const initramfsDescText = decoder.decode(initramfsBytes);
+  const desc = validateWasmDescriptorCommon(
+    parseStrictJsonText(initramfsDescText, 'initramfs.json'),
+    'os.wasm.initramfs',
+    'initramfs descriptor',
+  );
+  if (desc.sha384 !== release.initramfs) {
+    throw new Error('Initramfs descriptor sha384 does not match release.initramfs.');
+  }
+  return { initramfsDescText, initramfsSigText, initramfsDesc: desc };
+}
+
+/**
+ * Re-verify cached Release v3 artifacts (manifest, signature, kernel/initramfs descriptors,
+ * signed min_release_seq floor, and revocations) strictly against a freshly read committed
+ * Trust v3 JSON bundle (H1 warm-reboot check for online boots).
+ */
+export async function verifyReleaseArtifactsAgainstTrust({
+  releaseId: targetReleaseId,
+  releaseText,
+  releaseSigText,
+  kernelText = null,
+  kernelSigText = null,
+  initramfsDescText = null,
+  initramfsSigText = null,
+  trustText,
+  options = {},
+}) {
+  if (!isReleaseId(targetReleaseId)) throw new Error('Invalid Release v3 digest identifier.');
+  if (typeof trustText !== 'string' || !trustText) throw new Error('Missing committed trust bundle.');
+  if (typeof releaseText !== 'string' || !releaseText || typeof releaseSigText !== 'string' || !releaseSigText) {
+    throw new Error('Missing release manifest or signature for re-verification.');
+  }
+  const pqc = await loadPqcVerify(options);
+  const encoder = new TextEncoder();
+  const trustBytes = encoder.encode(trustText);
+  const trust = validateTrustV3(parseStrictJsonBytes(trustBytes, 'committed os.trust v3'), pqc);
+  const releaseBytes = encoder.encode(releaseText);
+  if (await sha384Hex(releaseBytes) !== targetReleaseId) {
+    throw new Error('Release digest mismatch.');
+  }
+  const sigObj = parseStrictJsonText(releaseSigText, 'release signature');
+  verifyDetachedPqcV3(
+    SIGNING_DOMAIN_RELEASE_V3,
+    releaseBytes,
+    sigObj,
+    trust.release_keys,
+    trust.revoked,
+    ALG_ML_DSA_87,
+    pqc,
+  );
+  const release = parseStrictJsonBytes(releaseBytes, 'release manifest');
+  validateReleaseMetadataV3(release);
+  const explicitSeq = extractReleaseSeq(release);
+  checkTrustMinReleaseSeq(trust, explicitSeq);
+  if (kernelText !== null || kernelSigText !== null) {
+    if (typeof kernelText !== 'string' || typeof kernelSigText !== 'string') {
+      throw new Error('Missing kernel descriptor or signature.');
+    }
+    await verifyKernelDescriptorV3Bytes(encoder.encode(kernelText), encoder.encode(kernelSigText), release, trust, pqc);
+  }
+  if (initramfsDescText !== null || initramfsSigText !== null) {
+    if (typeof initramfsDescText !== 'string' || typeof initramfsSigText !== 'string') {
+      throw new Error('Missing initramfs descriptor or signature.');
+    }
+    await verifyInitramfsDescriptorV3Bytes(
+      encoder.encode(initramfsDescText),
+      encoder.encode(initramfsSigText),
+      release,
+      trust,
+      pqc,
+    );
+  }
+  return { release, trust, explicitSeq };
+}
+
+/**
+ * B2 + B3 + F1: Stage 0 online Release v3 authentication BEFORE instantiating `client_kernel_bg.wasm`.
+ * Fetches `/boot/entries`, `manifest.json`, `signature.json`, `kernel.{json,sig}`, and
+ * `initramfs.{json,sig}` FIRST, then reconciles/CASes against the latest committed IDB trust head
+ * and verifies every signature, descriptor binding, and signed `min_release_seq` floor.
+ */
+export async function authenticateOnlineReleaseV3(targetReleaseId, options = {}) {
+  if (!isReleaseId(targetReleaseId)) {
+    throw new Error('Invalid Release v3 digest identifier.');
+  }
+  const fetchFn = options.fetch ?? globalThis.fetch;
+  const idb = options.indexedDB !== undefined ? options.indexedDB : globalThis.indexedDB;
+  const pqc = await loadPqcVerify(options);
+
+  const fetchCapped = async (path, label) => {
+    const response = await fetchFn(path, { cache: 'no-store' });
+    if (!response.ok) throw new Error(`Failed to fetch ${path} (HTTP ${response.status}).`);
+    return readResponseBytesCapped(response, MANIFEST_MAX, label);
+  };
+
+  // Fetch all online artifacts BEFORE reading/reconciling IDB trust so concurrent commits
+  // during network I/O are observed cleanly in the post-await trust verification loop!
+  const [
+    entriesBytes,
+    manifestBytes,
+    sigBytes,
+    kernelBytes,
+    kernelSigBytes,
+    initramfsDescBytes,
+    initramfsSigBytes,
+  ] = await Promise.all([
+    fetchCapped('/boot/entries', '/boot/entries'),
+    fetchCapped(`/boot/releases/${targetReleaseId}/manifest.json`, 'release manifest'),
+    fetchCapped(`/boot/releases/${targetReleaseId}/signature.json`, 'release signature'),
+    fetchCapped(`/boot/releases/${targetReleaseId}/kernel.json`, 'kernel descriptor'),
+    fetchCapped(`/boot/releases/${targetReleaseId}/kernel.sig`, 'kernel signature'),
+    fetchCapped(`/boot/releases/${targetReleaseId}/initramfs.json`, 'initramfs descriptor'),
+    fetchCapped(`/boot/releases/${targetReleaseId}/initramfs.sig`, 'initramfs signature'),
+  ]);
+
+  const entries = parseStrictJsonBytes(entriesBytes, '/boot/entries');
+  validateBootEntriesHeader(entries);
+
+  if (await sha384Hex(manifestBytes) !== targetReleaseId) {
+    throw new Error('Release digest mismatch.');
+  }
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const releaseText = decoder.decode(manifestBytes);
+  const releaseSigText = decoder.decode(sigBytes);
+  const signature = parseStrictJsonText(releaseSigText, 'release signature');
+
+  for (let attempt = 0; attempt < MAX_TRUST_CAS_RETRIES; attempt++) {
+    const latestState = idb ? await readOfflineState(idb) : null;
+    let profileRoot = latestState?.trustRoot ?? null;
+    let effectiveTrust;
+    let rawTrustB64;
+    let committedSnap;
+
+    if (profileRoot) {
+      const reconciled = await reconcileAnchoredTrustOnline(profileRoot, entries, pqc, globalThis.crypto, idb);
+      profileRoot = reconciled.profileRoot;
+      effectiveTrust = reconciled.trust;
+      rawTrustB64 = reconciled.rawTrustB64;
+      committedSnap = trustSnapshot(profileRoot);
+    } else {
+      if (!entries.trust) throw new Error('Release publisher is not trusted.');
+      if (typeof entries.trust_b64 !== 'string' || !entries.trust_b64) {
+        throw new Error('Boot entries missing required trust_b64.');
+      }
+      const rawBytes = decodeBase64UrlStrict(entries.trust_b64);
+      const parsedRaw = validateTrustV3(parseStrictJsonBytes(rawBytes, 'boot entries trust_b64'), pqc);
+      effectiveTrust = validateTrustV3(entries.trust, pqc);
+      if (!trustsEqual(parsedRaw, effectiveTrust)) {
+        throw new Error('Boot entries trust_b64 does not match trust object.');
+      }
+      rawTrustB64 = entries.trust_b64;
+      committedSnap = { absent: true, epoch: null, rawTrustB64: null };
+    }
+
+    verifyDetachedPqcV3(
+      SIGNING_DOMAIN_RELEASE_V3,
+      manifestBytes,
+      signature,
+      effectiveTrust.release_keys,
+      effectiveTrust.revoked,
+      ALG_ML_DSA_87,
+      pqc,
+    );
+    const release = parseStrictJsonText(releaseText, 'release manifest');
+    validateReleaseMetadataV3(release);
+    const explicitSeq = extractReleaseSeq(release);
+    checkTrustMinReleaseSeq(effectiveTrust, explicitSeq);
+
+    const profileFloor = Number.isSafeInteger(profileRoot?.minReleaseSeq) && profileRoot.minReleaseSeq >= 0
+      ? profileRoot.minReleaseSeq
+      : 0;
+    const requireLocalExplicitSeq = Boolean(profileRoot?.requireExplicitSeq) || profileFloor > 0;
+    if (explicitSeq !== null) {
+      if (explicitSeq < profileFloor) {
+        throw new Error(`Release downgrade refused (seq ${explicitSeq} < minReleaseSeq ${profileFloor}).`);
+      }
+    } else if (requireLocalExplicitSeq) {
+      throw new Error('Release downgrade refused: missing release_seq after sequenced release.');
+    }
+
+    const { kernelText, kernelSigText, kernelDesc } = await verifyKernelDescriptorV3Bytes(
+      kernelBytes,
+      kernelSigBytes,
+      release,
+      effectiveTrust,
+      pqc,
+    );
+    const { initramfsDescText, initramfsSigText, initramfsDesc } = await verifyInitramfsDescriptorV3Bytes(
+      initramfsDescBytes,
+      initramfsSigBytes,
+      release,
+      effectiveTrust,
+      pqc,
+    );
+
+    if (idb) {
+      const afterRoot = (await readOfflineState(idb))?.trustRoot ?? null;
+      if (!matchesTrustSnapshot(afterRoot, committedSnap)) {
+        continue;
+      }
+    }
+
+    const trustText = decoder.decode(decodeBase64UrlStrict(rawTrustB64));
+    return {
+      releaseId: targetReleaseId,
+      release,
+      trust: effectiveTrust,
+      trustText,
+      releaseText,
+      releaseSigText,
+      kernelText,
+      kernelSigText,
+      kernelDesc,
+      initramfsDescText,
+      initramfsSigText,
+      initramfsDesc,
+    };
+  }
+  throw new Error('Concurrent trust root update conflict; retry.');
+}
+
 /**
  * Explicitly apply any dual-signed `os.trust.rotation.v3` updates published by `/boot/entries`
  * AFTER Stage 2 boot when online. NEVER mutates keys, revocations, or `min_release_seq` from
@@ -1413,22 +1797,15 @@ export async function refreshOnlineTrustRoot(options = {}) {
   if (!res.ok) return null;
   const entriesBytes = await readResponseBytesCapped(res, MANIFEST_MAX, '/boot/entries');
   const liveEntries = parseStrictJsonBytes(entriesBytes, '/boot/entries');
-  if (
-    liveEntries.format !== 'os.boot'
-    || liveEntries.version !== RELEASE_VERSION
-    || liveEntries.protocol !== PROTOCOL_VERSION
-    || liveEntries.schema !== SCHEMA_VERSION
-  ) {
-    throw new Error('The authority is incompatible with this release.');
-  }
+  validateBootEntriesHeader(liveEntries);
+  const pqc = await loadPqcVerify(options);
   const state = await readOfflineState();
   if (!state?.trustRoot) return null;
-  const pqc = await loadPqcVerify(options);
   const { profileRoot } = await reconcileAnchoredTrustOnline(state.trustRoot, liveEntries, pqc);
   return profileRoot;
 }
 
-let checking;
+let checking = null;
 export function verifyRelease(options = {}) {
   if (legacyUrlMatch) {
     return Promise.reject(legacyProfileError(
@@ -1437,55 +1814,98 @@ export function verifyRelease(options = {}) {
     ));
   }
   if (releaseId === 'legacy') return Promise.resolve();
-  return checking ??= (async () => {
-    let entries = null;
-    let bytes;
-    let signature;
-    const state = await readOfflineState();
-    let profileRoot = state?.trustRoot ?? null;
-    const local = await readLocalPinned(releaseId, state);
+  if (checking) return checking;
+  let pending;
+  pending = (async () => {
+    const initialState = await readOfflineState();
+    const local = await readLocalPinned(releaseId, initialState);
 
     // B1: NEVER derive the verifier digest from an unverified manifest or mutable IDB generation metadata!
     const pqc = await loadPqcVerify(options);
 
-    let effectiveTrust;
     if (local) {
-      ({ bytes, signature } = local);
-      // Stage 0 verification of a locally installed Release v3 is strictly zero-network:
-      // verify solely against the profile-wide anchored `trustRoot`.
+      const { bytes, signature, manifest: release } = local;
+      if (await sha384Hex(bytes) !== releaseId) {
+        throw new Error('Release digest mismatch.');
+      }
+
+      // Re-read IDB after loadPqcVerify so local verification ALWAYS uses the latest committed trust head!
+      const state = (await readOfflineState()) ?? initialState;
+      const profileRoot = state?.trustRoot ?? null;
       if (!profileRoot?.trust || !profileRoot?.rawTrustB64) {
         throw new Error('Local release has no trusted publisher. Open recovery.');
       }
       const rawTrustBytes = decodeBase64UrlStrict(profileRoot.rawTrustB64);
       const parsedRawTrust = validateTrustV3(parseStrictJsonBytes(rawTrustBytes, 'stored os.trust v3'), pqc);
-      effectiveTrust = validateTrustV3(profileRoot.trust, pqc);
+      const effectiveTrust = validateTrustV3(profileRoot.trust, pqc);
       if (!trustsEqual(parsedRawTrust, effectiveTrust)) {
         throw new Error('Stored offline trust root raw bytes mismatch.');
       }
-    } else {
-      const get = async path => {
-        const response = await fetch(path, { cache: 'no-store' });
-        if (!response.ok) throw new Error('The release is unavailable. Open recovery.');
-        return response;
-      };
-      const entriesBytes = await readResponseBytesCapped(await get('/boot/entries'), MANIFEST_MAX, '/boot/entries');
-      entries = parseStrictJsonBytes(entriesBytes, '/boot/entries');
-      if (
-        entries.format !== 'os.boot'
-        || entries.version !== RELEASE_VERSION
-        || entries.protocol !== PROTOCOL_VERSION
-        || entries.schema !== SCHEMA_VERSION
-      ) {
-        throw new Error('The authority is incompatible with this release.');
+      verifyDetachedPqcV3(
+        SIGNING_DOMAIN_RELEASE_V3,
+        bytes,
+        signature,
+        effectiveTrust.release_keys,
+        effectiveTrust.revoked,
+        ALG_ML_DSA_87,
+        pqc,
+      );
+      validateReleaseMetadataV3(release);
+      const explicitSeq = extractReleaseSeq(release);
+      checkTrustMinReleaseSeq(effectiveTrust, explicitSeq);
+
+      const profileFloor = Number.isSafeInteger(profileRoot?.minReleaseSeq) && profileRoot.minReleaseSeq >= 0
+        ? profileRoot.minReleaseSeq
+        : 0;
+      const requireLocalExplicitSeq = Boolean(profileRoot?.requireExplicitSeq) || profileFloor > 0;
+      const isVerifiedLocalGeneration = Boolean(
+        state
+        && (state.active === releaseId || state.previous === releaseId)
+        && state.generations?.[releaseId]?.healthy === true,
+      );
+      if (!isVerifiedLocalGeneration) {
+        if (explicitSeq !== null) {
+          if (explicitSeq < profileFloor) {
+            throw new Error(`Release downgrade refused (seq ${explicitSeq} < minReleaseSeq ${profileFloor}).`);
+          }
+        } else if (requireLocalExplicitSeq) {
+          throw new Error('Release downgrade refused: missing release_seq after sequenced release.');
+        }
       }
-      if (!profileRoot) {
-        // Re-check IDB in case a concurrent install anchored a root while fetching /boot/entries.
-        profileRoot = (await readOfflineState())?.trustRoot ?? null;
-      }
+      return;
+    }
+
+    // Online path: perform ALL network fetches FIRST so B3 checks against the latest committed IDB
+    // trust head AFTER awaiting network I/O (never authorizing against a pre-await stale head!).
+    const get = async path => {
+      const response = await fetch(path, { cache: 'no-store' });
+      if (!response.ok) throw new Error('The release is unavailable. Open recovery.');
+      return response;
+    };
+    const entriesBytes = await readResponseBytesCapped(await get('/boot/entries'), MANIFEST_MAX, '/boot/entries');
+    const entries = parseStrictJsonBytes(entriesBytes, '/boot/entries');
+    validateBootEntriesHeader(entries);
+    const [bytes, sigBytes] = await Promise.all([
+      get(`/boot/releases/${releaseId}/manifest.json`).then(r => readResponseBytesCapped(r, MANIFEST_MAX, 'release manifest')),
+      get(`/boot/releases/${releaseId}/signature.json`).then(r => readResponseBytesCapped(r, MANIFEST_MAX, 'release signature')),
+    ]);
+    const signature = parseStrictJsonBytes(sigBytes, 'release signature');
+    if (await sha384Hex(bytes) !== releaseId) {
+      throw new Error('Release digest mismatch.');
+    }
+
+    const hasIdb = Boolean(globalThis.indexedDB);
+    for (let attempt = 0; attempt < MAX_TRUST_CAS_RETRIES; attempt++) {
+      const latestState = hasIdb ? await readOfflineState() : initialState;
+      let profileRoot = latestState?.trustRoot ?? null;
+      let effectiveTrust;
+      let committedSnap;
+
       if (profileRoot) {
         const reconciled = await reconcileAnchoredTrustOnline(profileRoot, entries, pqc);
         profileRoot = reconciled.profileRoot;
         effectiveTrust = reconciled.trust;
+        committedSnap = trustSnapshot(profileRoot);
       } else {
         if (!entries.trust) throw new Error('Release publisher is not trusted.');
         if (typeof entries.trust_b64 !== 'string' || !entries.trust_b64) {
@@ -1497,74 +1917,30 @@ export function verifyRelease(options = {}) {
         if (!trustsEqual(parsedRaw, effectiveTrust)) {
           throw new Error('Boot entries trust_b64 does not match trust object.');
         }
+        committedSnap = { absent: true, epoch: null, rawTrustB64: null };
       }
-      bytes = await readResponseBytesCapped(
-        await get(`/boot/releases/${releaseId}/manifest.json`),
-        MANIFEST_MAX,
-        'release manifest',
+
+      verifyDetachedPqcV3(
+        SIGNING_DOMAIN_RELEASE_V3,
+        bytes,
+        signature,
+        effectiveTrust.release_keys,
+        effectiveTrust.revoked,
+        ALG_ML_DSA_87,
+        pqc,
       );
-      const sigBytes = await readResponseBytesCapped(
-        await get(`/boot/releases/${releaseId}/signature.json`),
-        MANIFEST_MAX,
-        'release signature',
-      );
-      signature = parseStrictJsonBytes(sigBytes, 'release signature');
-    }
 
-    if (await sha384Hex(bytes) !== releaseId) {
-      throw new Error('Release digest mismatch.');
-    }
-    verifyDetachedPqcV3(
-      SIGNING_DOMAIN_RELEASE_V3,
-      bytes,
-      signature,
-      effectiveTrust.release_keys,
-      effectiveTrust.revoked,
-      ALG_ML_DSA_87,
-      pqc,
-    );
+      const release = parseStrictJsonBytes(bytes, 'release manifest');
+      validateReleaseMetadataV3(release);
+      const explicitSeq = extractReleaseSeq(release);
 
-    const release = local ? local.manifest : parseStrictJsonBytes(bytes, 'release manifest');
-    validateReleaseMetadataV3(release);
+      // H1: Unconditionally enforce the signed trust min_release_seq floor everywhere.
+      checkTrustMinReleaseSeq(effectiveTrust, explicitSeq);
 
-    let explicitSeq = null;
-    if (release.release_seq !== undefined) {
-      if (!Number.isSafeInteger(release.release_seq) || release.release_seq < 0) {
-        throw new Error('Invalid release_seq in release manifest.');
-      }
-      explicitSeq = release.release_seq;
-    }
-    if (release.provenance?.release_seq !== undefined) {
-      if (typeof release.provenance.release_seq !== 'string' || !/^\d+$/.test(release.provenance.release_seq)) {
-        throw new Error('Invalid provenance.release_seq in release manifest.');
-      }
-      const parsed = Number(release.provenance.release_seq);
-      if (!Number.isSafeInteger(parsed) || parsed < 0) {
-        throw new Error('Out-of-range provenance.release_seq in release manifest.');
-      }
-      if (explicitSeq !== null && explicitSeq !== parsed) {
-        throw new Error('Conflicting release_seq and provenance.release_seq.');
-      }
-      explicitSeq = parsed;
-    }
-
-    // H1: Unconditionally enforce the signed trust min_release_seq floor everywhere —
-    // NEVER exempt healthy active/previous generations from the signed floor!
-    checkTrustMinReleaseSeq(effectiveTrust, explicitSeq);
-
-    // Local profile high-water mark: authorized rollback to an already-installed healthy local
-    // generation may sit below the local high-water mark ONLY when still >= signed trust floor.
-    const profileFloor = Number.isSafeInteger(profileRoot?.minReleaseSeq) && profileRoot.minReleaseSeq >= 0
-      ? profileRoot.minReleaseSeq
-      : 0;
-    const requireLocalExplicitSeq = Boolean(profileRoot?.requireExplicitSeq) || profileFloor > 0;
-    const isVerifiedLocalGeneration = Boolean(
-      local
-      && state
-      && (state.active === releaseId || state.previous === releaseId)
-      && state.generations?.[releaseId]?.healthy === true,
-    );
-    if (!isVerifiedLocalGeneration) {
+      const profileFloor = Number.isSafeInteger(profileRoot?.minReleaseSeq) && profileRoot.minReleaseSeq >= 0
+        ? profileRoot.minReleaseSeq
+        : 0;
+      const requireLocalExplicitSeq = Boolean(profileRoot?.requireExplicitSeq) || profileFloor > 0;
       if (explicitSeq !== null) {
         if (explicitSeq < profileFloor) {
           throw new Error(`Release downgrade refused (seq ${explicitSeq} < minReleaseSeq ${profileFloor}).`);
@@ -1572,6 +1948,22 @@ export function verifyRelease(options = {}) {
       } else if (requireLocalExplicitSeq) {
         throw new Error('Release downgrade refused: missing release_seq after sequenced release.');
       }
+
+      // B3: Re-read committed IDB head after authorization to confirm no concurrent tab committed
+      // or rotated a trust head while we verified.
+      if (hasIdb) {
+        const afterRoot = (await readOfflineState())?.trustRoot ?? null;
+        if (!matchesTrustSnapshot(afterRoot, committedSnap)) {
+          continue;
+        }
+      }
+      return;
     }
-  })();
+    throw new Error('Concurrent trust root update conflict; retry.');
+  })().catch(err => {
+    if (checking === pending) checking = null;
+    throw err;
+  });
+  checking = pending;
+  return pending;
 }

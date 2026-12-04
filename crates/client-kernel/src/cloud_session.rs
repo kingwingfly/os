@@ -54,8 +54,14 @@ struct KernelBootSecurityOpts {
     kernel_json: Option<String>,
     #[serde(default, alias = "kernel_sig")]
     kernel_sig: Option<String>,
+    #[serde(default, alias = "initramfs_desc_json")]
+    initramfs_desc_json: Option<String>,
+    #[serde(default, alias = "initramfs_sig")]
+    initramfs_sig: Option<String>,
     #[serde(default, alias = "release_json")]
     release_json: Option<String>,
+    #[serde(default, alias = "release_sig")]
+    release_sig: Option<String>,
     #[serde(default, alias = "allow_unsigned_kernel")]
     allow_unsigned_kernel: bool,
 }
@@ -64,6 +70,8 @@ struct ParsedKernelBootSecurity {
     trust: Option<image::Trust>,
     kernel_raw: Option<Vec<u8>>,
     kernel_sig: Option<Vec<u8>>,
+    initramfs_desc_raw: Option<Vec<u8>>,
+    initramfs_sig: Option<Vec<u8>>,
     binding: Option<crate::linux_boot::ReleaseKernelBinding>,
     allow_unsigned_kernel: bool,
 }
@@ -82,26 +90,52 @@ impl ParsedKernelBootSecurity {
         let trust = match raw_opts
             .trust_json
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.trim().is_empty())
         {
             Some(s) => Some(image::Trust::parse(s.as_bytes()).map_err(|e| {
                 Error::because(Errno::EINVAL, format!("invalid trustJson bundle: {e}"))
             })?),
             None => None,
         };
-        let binding = match raw_opts
+        let release_raw = raw_opts
             .release_json
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(s) => Some(
-                crate::linux_boot::ReleaseKernelBinding::from_release_json(s.as_bytes()).map_err(
-                    |e| Error::because(e, "invalid releaseJson manifest for kernel binding"),
-                )?,
-            ),
-            None => None,
+            .filter(|s| !s.trim().is_empty());
+        let release_sig = raw_opts
+            .release_sig
+            .as_deref()
+            .filter(|s| !s.trim().is_empty());
+        let binding = if let Some(ref trust) = trust {
+            let Some(rel_str) = release_raw else {
+                return Err(Error::because(
+                    Errno::EACCES,
+                    "authenticated boot requires releaseJson",
+                ));
+            };
+            let Some(sig_str) = release_sig else {
+                return Err(Error::because(
+                    Errno::EACCES,
+                    "authenticated boot requires releaseSig",
+                ));
+            };
+            Some(
+                crate::linux_boot::ReleaseKernelBinding::verify_authenticated_release(
+                    rel_str.as_bytes(),
+                    sig_str.as_bytes(),
+                    trust,
+                )
+                .map_err(|e| {
+                    Error::because(e, "releaseJson authentication or floor check failed")
+                })?,
+            )
+        } else {
+            if release_raw.is_some() || release_sig.is_some() {
+                return Err(Error::because(
+                    Errno::EACCES,
+                    "releaseJson/releaseSig cannot be used without trustJson",
+                ));
+            }
+            None
         };
         let kernel_raw = raw_opts
             .kernel_json
@@ -111,13 +145,33 @@ impl ParsedKernelBootSecurity {
             .kernel_sig
             .filter(|s| !s.trim().is_empty())
             .map(String::into_bytes);
+        let initramfs_desc_raw = raw_opts
+            .initramfs_desc_json
+            .filter(|s| !s.trim().is_empty())
+            .map(String::into_bytes);
+        let initramfs_sig = raw_opts
+            .initramfs_sig
+            .filter(|s| !s.trim().is_empty())
+            .map(String::into_bytes);
         Ok(Self {
             trust,
             kernel_raw,
             kernel_sig,
+            initramfs_desc_raw,
+            initramfs_sig,
             binding,
             allow_unsigned_kernel: raw_opts.allow_unsigned_kernel,
         })
+    }
+
+    fn verify_mounted_initramfs_bytes(&self, raw: &[u8]) -> vfs::Result<()> {
+        if let Some(ref binding) = self.binding {
+            binding.verify_initramfs_image_bytes(raw)
+        } else if self.trust.is_some() {
+            Err(Errno::EACCES)
+        } else {
+            Ok(())
+        }
     }
 
     fn verify_before_esp(&self) -> vfs::Result<()> {
@@ -128,24 +182,47 @@ impl ParsedKernelBootSecurity {
             return Ok(());
         }
         let trust = self.trust.as_ref().expect("checked above");
-        match (self.kernel_raw.as_deref(), self.kernel_sig.as_deref()) {
-            (Some(raw), Some(sig)) => {
-                let desc = crate::linux_boot::verify_descriptor(raw, sig, trust)?;
-                if let Some(ref b) = self.binding {
-                    b.verify_descriptor(raw, &desc)?;
-                }
+        let Some(ref binding) = self.binding else {
+            return Err(Errno::EACCES);
+        };
+        match (
+            self.kernel_raw.as_deref(),
+            self.kernel_sig.as_deref(),
+            self.initramfs_desc_raw.as_deref(),
+            self.initramfs_sig.as_deref(),
+        ) {
+            (Some(k_raw), Some(k_sig), Some(i_raw), Some(i_sig)) => {
+                crate::linux_boot::AuthenticatedEspUpgrade::verify(
+                    trust, binding, k_raw, k_sig, i_raw, i_sig,
+                )?;
                 Ok(())
             }
-            (None, None) => Ok(()),
+            (None, None, None, None) => Ok(()),
             _ => Err(Errno::EACCES),
         }
     }
 
     fn esp_seed_artifacts(&self) -> crate::linux_boot::EspSeedArtifacts<'_> {
+        let authenticated_upgrade = match (
+            self.trust.as_ref(),
+            self.binding.as_ref(),
+            self.kernel_raw.as_deref(),
+            self.kernel_sig.as_deref(),
+            self.initramfs_desc_raw.as_deref(),
+            self.initramfs_sig.as_deref(),
+        ) {
+            (Some(t), Some(b), Some(kr), Some(ks), Some(ir), Some(is)) => {
+                crate::linux_boot::AuthenticatedEspUpgrade::verify(t, b, kr, ks, ir, is).ok()
+            }
+            _ => None,
+        };
         crate::linux_boot::EspSeedArtifacts {
             kernel_raw: self.kernel_raw.as_deref(),
             kernel_sig: self.kernel_sig.as_deref(),
+            initramfs_desc_raw: self.initramfs_desc_raw.as_deref(),
+            initramfs_sig: self.initramfs_sig.as_deref(),
             initramfs_sha384: self.binding.as_ref().map(|b| b.initramfs_sha384.as_str()),
+            authenticated_upgrade,
         }
     }
 
@@ -2044,6 +2121,14 @@ impl Kernel {
                 .filter(|s| !s.is_empty() && *s != "null")
             {
                 Some(raw) => {
+                    security
+                        .verify_mounted_initramfs_bytes(raw.as_bytes())
+                        .map_err(|_| {
+                            fail(Error::because(
+                                Errno::EACCES,
+                                "initramfs image SHA-384 does not match authenticated release.initramfs",
+                            ))
+                        })?;
                     let img = Image::parse(raw.as_bytes()).map_err(|e| {
                         fail(Error::because(
                             Errno::EINVAL,
@@ -4942,6 +5027,14 @@ impl Kernel {
         })?;
         profile.validate().map_err(|e| fail(Error::from(e)))?;
 
+        security
+            .verify_mounted_initramfs_bytes(initramfs_json.as_bytes())
+            .map_err(|_| {
+                fail(Error::because(
+                    Errno::EACCES,
+                    "initramfs image SHA-384 does not match authenticated release.initramfs",
+                ))
+            })?;
         let initramfs = Image::parse(initramfs_json.as_bytes()).map_err(|e| {
             fail(Error::because(
                 Errno::EINVAL,
@@ -7240,14 +7333,15 @@ mod stage1_validation_tests {
         .unwrap();
         assert!(dev.verify_before_esp().is_ok());
 
-        // 3. Valid trust + signed kernel + matching releaseJson passes; tampered/mismatched fails.
+        // 3. Valid trust + authenticated releaseJson/releaseSig + signed kernel/initramfs descriptors
+        //    passes; unauthenticated/tampered/mismatched/below-floor fails closed!
         let release_seed = [0x66u8; 32];
         let release_pk = image::mldsa87_public_key_from_seed(&release_seed);
         let trust = image::Trust {
             format: "os.trust".to_string(),
             version: image::TRUST_VERSION,
             epoch: 1,
-            min_release_seq: 0,
+            min_release_seq: 1,
             root_mldsa_keys: std::collections::BTreeMap::new(),
             root_slh_keys: std::collections::BTreeMap::new(),
             release_keys: std::collections::BTreeMap::from([
@@ -7257,7 +7351,8 @@ mod stage1_validation_tests {
         };
         let trust_str = serde_json::to_string(&trust).unwrap();
         let k_sha = image::digest(b"wasm-kernel-bytes");
-        let i_sha = image::digest(b"initramfs-image-bytes");
+        let init_img_raw = b"{\"format\":\"os.image\",\"kind\":\"initramfs\"}";
+        let i_sha = image::digest(init_img_raw);
         let desc = abi::boot::default_kernel_descriptor_with_digests("3.0.0", &k_sha, &i_sha);
         let kernel_str = serde_json::to_string(&desc).unwrap();
         let kernel_sha = image::digest(kernel_str.as_bytes());
@@ -7270,24 +7365,116 @@ mod stage1_validation_tests {
             .unwrap(),
         )
         .unwrap();
+        let init_desc = abi::boot::default_initramfs_descriptor_with_digest("3.0.0", &i_sha);
+        let init_desc_str = serde_json::to_string(&init_desc).unwrap();
+        let init_desc_sha = image::digest(init_desc_str.as_bytes());
+        let init_sig_str = serde_json::to_string(
+            &image::sign_mldsa87(
+                image::SIGNING_DOMAIN_KERNEL_V3,
+                init_desc_str.as_bytes(),
+                &release_seed,
+            )
+            .unwrap(),
+        )
+        .unwrap();
         let release_str = json!({
             "format": "os.release",
             "version": 3,
+            "release_seq": 1,
             "initramfs": i_sha,
             "kernel_descriptor_sha384": kernel_sha,
+            "initramfs_descriptor_sha384": init_desc_sha,
             "loader": { "client_kernel_sha384": k_sha },
         })
         .to_string();
+        let release_sig_str = serde_json::to_string(
+            &image::sign_mldsa87(
+                image::SIGNING_DOMAIN_RELEASE_V3,
+                release_str.as_bytes(),
+                &release_seed,
+            )
+            .unwrap(),
+        )
+        .unwrap();
 
         let good_opts = json!({
             "trustJson": trust_str,
             "kernelJson": kernel_str,
             "kernelSig": sig_str,
+            "initramfsDescJson": init_desc_str,
+            "initramfsSig": init_sig_str,
             "releaseJson": release_str,
+            "releaseSig": release_sig_str,
         })
         .to_string();
         let parsed = ParsedKernelBootSecurity::from_opts_json(Some(&good_opts)).unwrap();
         assert!(parsed.verify_before_esp().is_ok());
+        assert!(parsed.verify_mounted_initramfs_bytes(init_img_raw).is_ok());
+        assert_eq!(
+            parsed
+                .verify_mounted_initramfs_bytes(b"{\"format\":\"os.image\",\"kind\":\"evil\"}")
+                .unwrap_err(),
+            Errno::EACCES
+        );
+
+        // releaseJson without releaseSig under trust MUST fail closed EACCES!
+        let missing_rel_sig = json!({
+            "trustJson": trust_str,
+            "kernelJson": kernel_str,
+            "kernelSig": sig_str,
+            "initramfsDescJson": init_desc_str,
+            "initramfsSig": init_sig_str,
+            "releaseJson": release_str,
+        })
+        .to_string();
+        assert_eq!(
+            ParsedKernelBootSecurity::from_opts_json(Some(&missing_rel_sig))
+                .err()
+                .unwrap()
+                .errno,
+            Errno::EACCES
+        );
+
+        // Tampered releaseJson with valid sig of original MUST fail closed EACCES!
+        let bad_rel_opts = json!({
+            "trustJson": trust_str,
+            "kernelJson": kernel_str,
+            "kernelSig": sig_str,
+            "initramfsDescJson": init_desc_str,
+            "initramfsSig": init_sig_str,
+            "releaseJson": format!("{release_str} "),
+            "releaseSig": release_sig_str,
+        })
+        .to_string();
+        assert_eq!(
+            ParsedKernelBootSecurity::from_opts_json(Some(&bad_rel_opts))
+                .err()
+                .unwrap()
+                .errno,
+            Errno::EACCES
+        );
+
+        // Trust floor > release_seq MUST fail closed EACCES!
+        let mut high_floor_trust = trust.clone();
+        high_floor_trust.epoch = 2;
+        high_floor_trust.min_release_seq = 2;
+        let floor_opts = json!({
+            "trustJson": serde_json::to_string(&high_floor_trust).unwrap(),
+            "kernelJson": kernel_str,
+            "kernelSig": sig_str,
+            "initramfsDescJson": init_desc_str,
+            "initramfsSig": init_sig_str,
+            "releaseJson": release_str,
+            "releaseSig": release_sig_str,
+        })
+        .to_string();
+        assert_eq!(
+            ParsedKernelBootSecurity::from_opts_json(Some(&floor_opts))
+                .err()
+                .unwrap()
+                .errno,
+            Errno::EACCES
+        );
 
         // releaseJson without trustJson MUST fail closed even if allowUnsignedKernel:true!
         let no_trust_with_rel = json!({
@@ -7295,13 +7482,21 @@ mod stage1_validation_tests {
             "allowUnsignedKernel": true,
         })
         .to_string();
-        let parsed = ParsedKernelBootSecurity::from_opts_json(Some(&no_trust_with_rel)).unwrap();
-        assert_eq!(parsed.verify_before_esp().unwrap_err(), Errno::EACCES);
+        assert_eq!(
+            ParsedKernelBootSecurity::from_opts_json(Some(&no_trust_with_rel))
+                .err()
+                .unwrap()
+                .errno,
+            Errno::EACCES
+        );
 
-        // kernelJson without kernelSig under trust MUST fail closed EACCES.
+        // kernelJson without initramfsDescJson/initramfsSig under trust MUST fail closed EACCES.
         let missing_sig = json!({
             "trustJson": trust_str,
+            "releaseJson": release_str,
+            "releaseSig": release_sig_str,
             "kernelJson": kernel_str,
+            "kernelSig": sig_str,
         })
         .to_string();
         let parsed = ParsedKernelBootSecurity::from_opts_json(Some(&missing_sig)).unwrap();
@@ -7313,10 +7508,27 @@ mod stage1_validation_tests {
             "trustJson": trust_str,
             "kernelJson": tampered_kernel,
             "kernelSig": sig_str,
+            "initramfsDescJson": init_desc_str,
+            "initramfsSig": init_sig_str,
             "releaseJson": release_str,
+            "releaseSig": release_sig_str,
         })
         .to_string();
         let parsed = ParsedKernelBootSecurity::from_opts_json(Some(&bad_sig_opts)).unwrap();
+        assert_eq!(parsed.verify_before_esp().unwrap_err(), Errno::EACCES);
+
+        // Tampered initramfsDescJson under trust fails closed EACCES.
+        let bad_init_opts = json!({
+            "trustJson": trust_str,
+            "kernelJson": kernel_str,
+            "kernelSig": sig_str,
+            "initramfsDescJson": format!("{init_desc_str} "),
+            "initramfsSig": init_sig_str,
+            "releaseJson": release_str,
+            "releaseSig": release_sig_str,
+        })
+        .to_string();
+        let parsed = ParsedKernelBootSecurity::from_opts_json(Some(&bad_init_opts)).unwrap();
         assert_eq!(parsed.verify_before_esp().unwrap_err(), Errno::EACCES);
 
         // Malformed / non-ASCII BootProfile generation fails validation without panicking.

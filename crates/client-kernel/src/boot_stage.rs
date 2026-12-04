@@ -311,19 +311,27 @@ pub struct BootStatusSnapshot {
 #[derive(Clone, Debug)]
 pub struct ReleaseImages {
     pub initramfs: Image,
+    /// Optional exact raw UTF-8 JSON bytes of `initramfs` (`images/<id>.json`).
+    /// Mandatory when `trust` / `release_binding` is present so Stage 1 verifies
+    /// `SHA-384(initramfs_raw) == release.initramfs` before mounting.
+    pub initramfs_raw: Option<Vec<u8>>,
     pub root_template: Image,
     pub base: Image,
     pub extensions: Vec<Image>,
-    /// Trust v3 anchor. ESP kernel descriptors MUST verify against an adjacent `<linux>.sig`
-    /// under `os.kernel.v3` (ML-DSA-87); missing trust fails closed unless `allow_unsigned_kernel`
-    /// is explicitly set for tests/dev.
+    /// Trust v3 anchor. ESP kernel & initramfs descriptors MUST verify against adjacent `.sig`
+    /// files under `os.kernel.v3` (ML-DSA-87); missing trust fails closed unless
+    /// `allow_unsigned_kernel` is explicitly set for tests/dev.
     pub trust: Option<image::Trust>,
-    /// Optional signed raw `WasmKernelDescriptor` JSON bytes seeded into a new ESP.
+    /// Optional signed raw `WasmKernelDescriptor` JSON bytes seeded into an ESP.
     pub kernel_descriptor_raw: Option<Vec<u8>>,
     /// Optional detached `os.kernel.v3` signature bytes seeded alongside `vmlinuz-os-wasm`.
     pub kernel_signature_raw: Option<Vec<u8>>,
-    /// Optional parsed Release v3 binding digests (C2/H2) enforced against ESP kernel and
-    /// initramfs descriptors.
+    /// Optional signed raw `os.wasm.initramfs` descriptor JSON bytes seeded into an ESP.
+    pub initramfs_descriptor_raw: Option<Vec<u8>>,
+    /// Optional detached `os.kernel.v3` signature bytes seeded alongside `initramfs-os.img`.
+    pub initramfs_signature_raw: Option<Vec<u8>>,
+    /// Optional authenticated Release v3 binding digests (F1/H2/C2) enforced against mounted
+    /// initramfs bytes and ESP kernel/initramfs descriptors.
     pub release_binding: Option<crate::linux_boot::ReleaseKernelBinding>,
     /// Explicit dev/test escape hatch ONLY honored when `trust.is_none()` and
     /// `release_binding.is_none()`. Production callers must leave this `false`.
@@ -332,13 +340,42 @@ pub struct ReleaseImages {
 
 impl ReleaseImages {
     fn esp_seed_artifacts(&self) -> crate::linux_boot::EspSeedArtifacts<'_> {
+        let authenticated_upgrade = match (
+            self.trust.as_ref(),
+            self.release_binding.as_ref(),
+            self.kernel_descriptor_raw.as_deref(),
+            self.kernel_signature_raw.as_deref(),
+            self.initramfs_descriptor_raw.as_deref(),
+            self.initramfs_signature_raw.as_deref(),
+        ) {
+            (Some(t), Some(b), Some(kr), Some(ks), Some(ir), Some(is)) => {
+                crate::linux_boot::AuthenticatedEspUpgrade::verify(t, b, kr, ks, ir, is).ok()
+            }
+            _ => None,
+        };
         crate::linux_boot::EspSeedArtifacts {
             kernel_raw: self.kernel_descriptor_raw.as_deref(),
             kernel_sig: self.kernel_signature_raw.as_deref(),
+            initramfs_desc_raw: self.initramfs_descriptor_raw.as_deref(),
+            initramfs_sig: self.initramfs_signature_raw.as_deref(),
             initramfs_sha384: self
                 .release_binding
                 .as_ref()
                 .map(|b| b.initramfs_sha384.as_str()),
+            authenticated_upgrade,
+        }
+    }
+
+    fn verify_mounted_initramfs_bytes(&self) -> vfs::Result<()> {
+        if let Some(ref binding) = self.release_binding {
+            let Some(raw) = self.initramfs_raw.as_deref() else {
+                return Err(Errno::EACCES);
+            };
+            binding.verify_initramfs_image_bytes(raw)
+        } else if self.trust.is_some() {
+            Err(Errno::EACCES)
+        } else {
+            Ok(())
         }
     }
 
@@ -350,18 +387,23 @@ impl ReleaseImages {
             return Ok(());
         }
         let trust = self.trust.as_ref().expect("checked above");
+        let Some(ref binding) = self.release_binding else {
+            return Err(Errno::EACCES);
+        };
+        self.verify_mounted_initramfs_bytes()?;
         match (
             self.kernel_descriptor_raw.as_deref(),
             self.kernel_signature_raw.as_deref(),
+            self.initramfs_descriptor_raw.as_deref(),
+            self.initramfs_signature_raw.as_deref(),
         ) {
-            (Some(raw), Some(sig)) => {
-                let desc = crate::linux_boot::verify_descriptor(raw, sig, trust)?;
-                if let Some(ref binding) = self.release_binding {
-                    binding.verify_descriptor(raw, &desc)?;
-                }
+            (Some(k_raw), Some(k_sig), Some(i_raw), Some(i_sig)) => {
+                crate::linux_boot::AuthenticatedEspUpgrade::verify(
+                    trust, binding, k_raw, k_sig, i_raw, i_sig,
+                )?;
                 Ok(())
             }
-            (None, None) => Ok(()),
+            (None, None, None, None) => Ok(()),
             _ => Err(Errno::EACCES),
         }
     }
@@ -1098,6 +1140,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
         {
             return Err(Errno::EINVAL);
         }
+        release.verify_mounted_initramfs_bytes()?;
 
         let instance_id = instance_id.into();
         let boot_ts = (clock)();
@@ -3820,6 +3863,9 @@ impl OfflineBootRuntime {
         kernel_sig: Option<String>,
         release_json: Option<String>,
         allow_unsigned_kernel: Option<bool>,
+        release_sig: Option<String>,
+        initramfs_desc_json: Option<String>,
+        initramfs_sig: Option<String>,
     ) -> Result<OfflineBootRuntime, JsValue> {
         let profile: BootProfile = serde_json::from_str(&boot_profile_json)
             .map_err(|e| js_errno(Errno::EINVAL, &format!("invalid boot profile: {e}")))?;
@@ -3837,13 +3883,44 @@ impl OfflineBootRuntime {
             ),
             _ => None,
         };
-        let release_binding = match release_json {
-            Some(ref s) if !s.trim().is_empty() => Some(
-                crate::linux_boot::ReleaseKernelBinding::from_release_json(s.as_bytes()).map_err(
-                    |e| js_errno(e, "invalid release manifest JSON for kernel binding"),
-                )?,
-            ),
-            _ => None,
+        let release_raw = release_json.as_deref().filter(|s| !s.trim().is_empty());
+        let release_sig_raw = release_sig.as_deref().filter(|s| !s.trim().is_empty());
+        let release_binding = if let Some(ref trust) = trust {
+            let Some(rel_str) = release_raw else {
+                return Err(js_errno(
+                    Errno::EACCES,
+                    "authenticated offline boot requires release_json",
+                ));
+            };
+            let Some(sig_str) = release_sig_raw else {
+                return Err(js_errno(
+                    Errno::EACCES,
+                    "authenticated offline boot requires release_sig",
+                ));
+            };
+            let binding = crate::linux_boot::ReleaseKernelBinding::verify_authenticated_release(
+                rel_str.as_bytes(),
+                sig_str.as_bytes(),
+                trust,
+            )
+            .map_err(|e| js_errno(e, "release manifest authentication or floor check failed"))?;
+            binding
+                .verify_initramfs_image_bytes(initramfs_json.as_bytes())
+                .map_err(|e| {
+                    js_errno(
+                        e,
+                        "initramfs image SHA-384 does not match authenticated release.initramfs",
+                    )
+                })?;
+            Some(binding)
+        } else {
+            if release_raw.is_some() || release_sig_raw.is_some() {
+                return Err(js_errno(
+                    Errno::EACCES,
+                    "release_json/release_sig cannot be used without trust_json",
+                ));
+            }
+            None
         };
         let allow_unsigned = allow_unsigned_kernel.unwrap_or(false);
         if trust.is_none() && (!allow_unsigned || release_binding.is_some()) {
@@ -3861,6 +3938,7 @@ impl OfflineBootRuntime {
             profile,
             ReleaseImages {
                 initramfs,
+                initramfs_raw: Some(initramfs_json.into_bytes()),
                 root_template,
                 base,
                 extensions,
@@ -3869,6 +3947,12 @@ impl OfflineBootRuntime {
                     .filter(|s| !s.trim().is_empty())
                     .map(String::into_bytes),
                 kernel_signature_raw: kernel_sig
+                    .filter(|s| !s.trim().is_empty())
+                    .map(String::into_bytes),
+                initramfs_descriptor_raw: initramfs_desc_json
+                    .filter(|s| !s.trim().is_empty())
+                    .map(String::into_bytes),
+                initramfs_signature_raw: initramfs_sig
                     .filter(|s| !s.trim().is_empty())
                     .map(String::into_bytes),
                 release_binding,

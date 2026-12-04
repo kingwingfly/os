@@ -1,4 +1,4 @@
-import { verifyRelease, refreshOnlineTrustRoot } from './release.js';
+import { verifyRelease, refreshOnlineTrustRoot, decodeBase64UrlStrict } from './release.js';
 import { installSelectMenus } from './select-menu.js';
 import { inspectFaststart } from './faststart.mjs';
 import { uploadFile, Cancelled } from './upload.mjs';
@@ -327,6 +327,17 @@ function sanitizeDeviceName(raw, prefix) {
   return trimmed;
 }
 
+async function syncOnlineTrustRootToKernel(port = kernelPort()) {
+  const profileRoot = await refreshOnlineTrustRoot();
+  if (profileRoot?.rawTrustB64) {
+    const trustJson = new TextDecoder('utf-8', { fatal: true }).decode(
+      decodeBase64UrlStrict(profileRoot.rawTrustB64),
+    );
+    await port.request('set_trust', { trustJson });
+  }
+  return profileRoot;
+}
+
 function installDesktopActionBridge() {
   const port = kernelPort();
   let trustRefreshed = false;
@@ -334,8 +345,9 @@ function installDesktopActionBridge() {
     if (trustRefreshed) return;
     trustRefreshed = true;
     // Ratchet online publisher trust strictly AFTER acknowledged Stage 2 PID 1 health
-    // (Stage 0 and Stage 1 remain 0-network when locally installed).
-    void refreshOnlineTrustRoot().catch(err => {
+    // (Stage 0 and Stage 1 remain 0-network when locally installed) and propagate the
+    // updated trust anchor immediately into the running kernel for live OCI pulls/mounts (H3/F4).
+    void syncOnlineTrustRootToKernel(port).catch(err => {
       console.warn('Post-boot online trust root refresh failed:', err);
     });
   });
@@ -454,7 +466,7 @@ window.os = {
   bootStatus,
   bootMenuInspect,
   closeCleanRoot,
-  refreshTrustRoot: () => refreshOnlineTrustRoot(),
+  refreshTrustRoot: () => syncOnlineTrustRootToKernel(),
   cloudSignIn,
   cloudSignOut,
   cloudStatus,

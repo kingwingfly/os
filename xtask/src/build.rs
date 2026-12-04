@@ -320,6 +320,10 @@ fn verify_usr_manifest_transformed(
     Ok(())
 }
 
+fn is_lower_hex96(s: &str) -> bool {
+    s.len() == 96 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn verify_pqc_verify_pins(out: &Path, artifacts: &BTreeMap<String, String>) -> Result<()> {
     let Some(wasm_sha) = artifacts.get("pqc_verify_bg.wasm") else {
         return Ok(());
@@ -327,9 +331,30 @@ fn verify_pqc_verify_pins(out: &Path, artifacts: &BTreeMap<String, String>) -> R
     let Some(js_sha) = artifacts.get("pqc-verify.js") else {
         return Ok(());
     };
+    if !is_lower_hex96(wasm_sha) || !is_lower_hex96(js_sha) {
+        return Err("invalid 96-hex SHA-384 digest for pqc-verify artifacts".into());
+    }
+    const FORBIDDEN_OVERRIDES: &[&str] = &[
+        "__osTestPqcVerifyPins",
+        "testPqcVerifyPins",
+        "globalThis.__osPqcVerifyGlue",
+        "__osPqcVerifyGlue",
+    ];
+    let check_forbidden = |bundle: &str, text: &str| -> Result<()> {
+        for forbidden in FORBIDDEN_OVERRIDES {
+            if text.contains(forbidden) {
+                return Err(format!(
+                    "{bundle} contains forbidden production verifier override `{forbidden}`; rebuild"
+                )
+                .into());
+            }
+        }
+        Ok(())
+    };
     for bundle in [
         "offline-sw.js",
         "offline-installer.js",
+        "client-kernel.js",
         "console-window.js",
         "greeter.js",
         "shell-session.js",
@@ -339,6 +364,7 @@ fn verify_pqc_verify_pins(out: &Path, artifacts: &BTreeMap<String, String>) -> R
             continue;
         }
         let text = fs::read_to_string(&path)?;
+        check_forbidden(bundle, &text)?;
         if !text.contains(wasm_sha.as_str()) {
             return Err(format!(
                 "{bundle} does not embed compile-time SHA-384 pin for pqc_verify_bg.wasm ({wasm_sha}); rebuild"
@@ -351,6 +377,26 @@ fn verify_pqc_verify_pins(out: &Path, artifacts: &BTreeMap<String, String>) -> R
             )
             .into());
         }
+        if bundle == "offline-sw.js" && !text.contains("const __OS_BUNDLED_PQC_VERIFY_GLUE=") {
+            return Err(
+                "offline-sw.js must bind PQC glue via lexical script-scope `const __OS_BUNDLED_PQC_VERIFY_GLUE=`; rebuild"
+                    .into(),
+            );
+        }
+    }
+    for extra_bundle in [
+        "login-session.js",
+        "executor-host.js",
+        "wasi-process.js",
+        "gui-session.js",
+        "image-pager.js",
+    ] {
+        let path = out.join(extra_bundle);
+        if !path.exists() {
+            continue;
+        }
+        let text = fs::read_to_string(&path)?;
+        check_forbidden(extra_bundle, &text)?;
     }
     let bridge_path = out.join("bridge.js");
     if bridge_path.exists() {
@@ -364,6 +410,7 @@ fn verify_pqc_verify_pins(out: &Path, artifacts: &BTreeMap<String, String>) -> R
                 }
             }
         }
+        check_forbidden("bridge.js (and chunks)", &combined)?;
         if !combined.contains(wasm_sha.as_str()) || !combined.contains(js_sha.as_str()) {
             return Err(format!(
                 "bridge.js (and chunks) does not embed compile-time SHA-384 pins for pqc-verify ({wasm_sha}, {js_sha}); rebuild"
@@ -751,21 +798,74 @@ mod tests {
         let wasm_sha = &native.artifacts["pqc_verify_bg.wasm"];
         let js_sha = &native.artifacts["pqc-verify.js"];
 
-        // Valid pin embedded in offline-sw.js passes.
+        // Valid pin + lexical script-scope const glue in offline-sw.js passes.
         fs::write(
             dir.join("offline-sw.js"),
-            format!("const W={wasm_sha:?};const J={js_sha:?};"),
+            format!(
+                "const __OS_BUNDLED_PQC_VERIFY_GLUE=Object.freeze({{}});const W={wasm_sha:?};const J={js_sha:?};"
+            ),
         )
         .unwrap();
         let disk = files_sha384(&dir, true).unwrap();
         verify_native_inventory(&dir, native, Some(&native.producer_inputs), &disk).unwrap();
 
         // Missing or wrong pin in offline-sw.js fails closed.
-        fs::write(dir.join("offline-sw.js"), "const W=\"0\".repeat(96);").unwrap();
+        fs::write(
+            dir.join("offline-sw.js"),
+            "const __OS_BUNDLED_PQC_VERIFY_GLUE=Object.freeze({});const W=\"0\".repeat(96);",
+        )
+        .unwrap();
         let err =
             verify_native_inventory(&dir, native, Some(&native.producer_inputs), &disk).unwrap_err();
         assert!(
             err.to_string().contains("compile-time SHA-384 pin"),
+            "unexpected error: {err}"
+        );
+
+        // Missing lexical const glue binding in offline-sw.js fails closed.
+        fs::write(
+            dir.join("offline-sw.js"),
+            format!("const W={wasm_sha:?};const J={js_sha:?};"),
+        )
+        .unwrap();
+        let err =
+            verify_native_inventory(&dir, native, Some(&native.producer_inputs), &disk).unwrap_err();
+        assert!(
+            err.to_string().contains("const __OS_BUNDLED_PQC_VERIFY_GLUE="),
+            "unexpected error: {err}"
+        );
+
+        // Forbidden mutable global glue or test pin override fails closed.
+        fs::write(
+            dir.join("offline-sw.js"),
+            format!(
+                "const __OS_BUNDLED_PQC_VERIFY_GLUE={{}};globalThis.__osPqcVerifyGlue={{}};const W={wasm_sha:?};const J={js_sha:?};"
+            ),
+        )
+        .unwrap();
+        let err =
+            verify_native_inventory(&dir, native, Some(&native.producer_inputs), &disk).unwrap_err();
+        assert!(
+            err.to_string().contains("forbidden production verifier override"),
+            "unexpected error: {err}"
+        );
+
+        fs::write(
+            dir.join("offline-sw.js"),
+            format!(
+                "const __OS_BUNDLED_PQC_VERIFY_GLUE={{}};const W={wasm_sha:?};const J={js_sha:?};"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("client-kernel.js"),
+            format!("const x=globalThis.__osTestPqcVerifyPins;const W={wasm_sha:?};const J={js_sha:?};"),
+        )
+        .unwrap();
+        let err =
+            verify_native_inventory(&dir, native, Some(&native.producer_inputs), &disk).unwrap_err();
+        assert!(
+            err.to_string().contains("__osTestPqcVerifyPins"),
             "unexpected error: {err}"
         );
 

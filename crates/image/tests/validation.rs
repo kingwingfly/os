@@ -201,6 +201,7 @@ fn release_v3() -> Release {
             },
         },
         kernel_descriptor_sha384: digest(b"kernel-descriptor"),
+        initramfs_descriptor_sha384: digest(b"initramfs-descriptor"),
         boot: digest(b"boot"),
         initramfs: digest(b"initramfs"),
         root_template: digest(b"root-template"),
@@ -1157,5 +1158,75 @@ fn release_kernel_descriptor_sha384_and_binding_fail_closed() {
     assert!(
         r.verify_kernel_descriptor_binding(kernel_raw, &r.loader.client_kernel_sha384, None)
             .is_err()
+    );
+}
+
+#[test]
+fn release_initramfs_descriptor_sha384_and_binding_fail_closed() {
+    let mut r = release_v3();
+    let initramfs_raw = b"{\"kind\":\"os.wasm.initramfs\",\"architecture\":\"wasm32\"}";
+    r.initramfs_descriptor_sha384 = digest(initramfs_raw);
+    assert!(r.validate().is_ok());
+    assert!(
+        r.verify_initramfs_descriptor_binding(
+            initramfs_raw,
+            "os.wasm.initramfs",
+            "wasm32",
+            &r.initramfs,
+        )
+        .is_ok()
+    );
+
+    // Missing or malformed initramfs_descriptor_sha384 fails Release::parse/validate.
+    let mut v = serde_json::to_value(&r).unwrap();
+    v.as_object_mut()
+        .unwrap()
+        .remove("initramfs_descriptor_sha384");
+    assert!(Release::parse(&serde_json::to_vec(&v).unwrap()).is_err());
+
+    let mut bad_hex = r.clone();
+    bad_hex.initramfs_descriptor_sha384 = "a".repeat(64);
+    assert!(bad_hex.validate().is_err());
+
+    let mut upper_hex = r.clone();
+    upper_hex.initramfs_descriptor_sha384 = r.initramfs_descriptor_sha384.to_ascii_uppercase();
+    assert!(upper_hex.validate().is_err());
+
+    // Wrong raw bytes, wrong kind, wrong arch, wrong sha384 all fail closed.
+    assert!(
+        r.verify_initramfs_descriptor_binding(
+            b"different-initramfs-bytes",
+            "os.wasm.initramfs",
+            "wasm32",
+            &r.initramfs,
+        )
+        .is_err()
+    );
+    assert!(
+        r.verify_initramfs_descriptor_binding(
+            initramfs_raw,
+            "os.wasm.kernel",
+            "wasm32",
+            &r.initramfs,
+        )
+        .is_err()
+    );
+    assert!(
+        r.verify_initramfs_descriptor_binding(
+            initramfs_raw,
+            "os.wasm.initramfs",
+            "x86_64",
+            &r.initramfs,
+        )
+        .is_err()
+    );
+    assert!(
+        r.verify_initramfs_descriptor_binding(
+            initramfs_raw,
+            "os.wasm.initramfs",
+            "wasm32",
+            &digest(b"wrong-initramfs"),
+        )
+        .is_err()
     );
 }

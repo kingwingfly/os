@@ -34,7 +34,7 @@ cargo xtask boot --assets DIST --out BUNDLE [--name NAME] [--release-seq N] [--s
 cargo xtask verify --bundle BUNDLE --trust PUBLIC_TRUST_JSON\n\
 cargo xtask verify --bundle BUNDLE --unsigned-development\n\
 cargo xtask keygen --alg ml-dsa-87|slh-dsa-sha2-256s --out PRIVATE_KEY_FILE\n\
-cargo xtask sign --bundle BUNDLE --key-file RELEASE_MLDSA_SEED (--trust-in PUBLIC_TRUST_JSON | --root-mldsa-key-file FILE --root-slh-key-file FILE) [--min-release-seq N]\n\
+cargo xtask sign --bundle BUNDLE --key-file RELEASE_MLDSA_SEED (--trust-in PUBLIC_TRUST_JSON | --root-mldsa-key-file FILE --root-slh-key-file FILE [--min-release-seq N])\n\
 cargo xtask rotate --current-trust FILE --next-trust FILE --root-mldsa-key-file FILE --root-slh-key-file FILE [--bundle BUNDLE] [--out-payload FILE --out-sig FILE]\n\
 Signing is explicit and pure-PQC (CNSA 2.0): ML-DSA-87 (32-byte seed) + SLH-DSA-SHA2-256s (128-byte raw secret key).\n\
 Build/assembly do not deploy, create keys, or modify production data.";
@@ -61,6 +61,45 @@ fn ensure_rotatable_trust(trust: &Trust) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Enforce `MANIFEST_MAX` (4 MiB) on BOTH the standalone `trust-rotations.json` file AND the
+/// combined `/boot/entries` JSON envelope (`{format, version, default, protocol, schema, trust,
+/// trust_b64, trust_rotations}`) so clients and the Worker never reject a published history.
+fn check_rotation_bundle_size(
+    records: &[TrustRotationRecord],
+    next_trust: &Trust,
+    raw_next: &[u8],
+) -> Result<Vec<u8>> {
+    let rotations_bytes = serde_json::to_vec(records)?;
+    if rotations_bytes.len() > os_image::MANIFEST_MAX {
+        return Err(format!(
+            "trust-rotations.json serialized size ({} bytes) exceeds MANIFEST_MAX ({} bytes); prune obsolete history before rotating",
+            rotations_bytes.len(),
+            os_image::MANIFEST_MAX
+        )
+        .into());
+    }
+    let entries_preview = serde_json::json!({
+        "format": "os.boot",
+        "version": os_image::RELEASE_VERSION,
+        "default": "0".repeat(96),
+        "protocol": os_image::PROTOCOL,
+        "schema": os_image::SCHEMA,
+        "trust": next_trust,
+        "trust_b64": b64url_encode(raw_next),
+        "trust_rotations": records,
+    });
+    let entries_bytes = serde_json::to_vec(&entries_preview)?;
+    if entries_bytes.len() > os_image::MANIFEST_MAX {
+        return Err(format!(
+            "/boot/entries serialized size with trust-rotations.json ({} bytes) exceeds MANIFEST_MAX ({} bytes); prune obsolete history before rotating",
+            entries_bytes.len(),
+            os_image::MANIFEST_MAX
+        )
+        .into());
+    }
+    Ok(rotations_bytes)
 }
 
 struct OsUrandomRng(fs::File);
@@ -339,6 +378,16 @@ fn run() -> Result<()> {
             );
         }
         "sign" => {
+            if get("--trust-in").is_some()
+                && (get("--root-mldsa-key-file").is_some()
+                    || get("--root-slh-key-file").is_some()
+                    || get("--min-release-seq").is_some())
+            {
+                return Err(
+                    "--trust-in is strictly read-only and cannot be combined with --root-mldsa-key-file, --root-slh-key-file, or --min-release-seq (use `xtask rotate` for key or floor updates)"
+                        .into(),
+                );
+            }
             let bundle = Path::new(required("--bundle")?);
             let id = package::verify(bundle, None)?;
             let mut release_seed = load_mldsa87_seed(Path::new(required("--key-file")?))?;
@@ -347,54 +396,48 @@ fn run() -> Result<()> {
             let release = Release::parse(&release_bytes)?;
             let (rel_kid, rel_entry) = TrustKeyEntry::new(ALG_ML_DSA_87, &release_pk)?;
 
-            let requested_min_seq = get("--min-release-seq")
-                .map(|raw| raw.parse::<u64>())
-                .transpose()?;
             let (trust, trust_bytes) = if let Some(trust_in_path) = get("--trust-in") {
-                let orig_bytes = fs::read(trust_in_path)?;
-                let orig_trust = Trust::parse(&orig_bytes)?;
-                let mut trust = orig_trust.clone();
-                if let Some(seq) = requested_min_seq {
-                    if seq < trust.min_release_seq {
+                let orig_bytes = match fs::read(trust_in_path) {
+                    Ok(b) => b,
+                    Err(e) => {
                         release_seed.fill(0);
-                        return Err(format!(
-                            "--min-release-seq {seq} cannot decrease --trust-in floor {}",
-                            trust.min_release_seq
-                        )
-                        .into());
+                        return Err(e.into());
                     }
-                    trust.min_release_seq = seq;
-                }
-                if trust.revoked.contains(&rel_kid) {
+                };
+                let orig_trust = match Trust::parse(&orig_bytes) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        release_seed.fill(0);
+                        return Err(e.into());
+                    }
+                };
+                if orig_trust.revoked.contains(&rel_kid) {
                     release_seed.fill(0);
                     return Err("release signing key is revoked in --trust-in".into());
                 }
-                trust.release_keys.insert(rel_kid, rel_entry);
-                if let Some(root_mldsa_path) = get("--root-mldsa-key-file") {
-                    let mut root_seed = load_mldsa87_seed(Path::new(root_mldsa_path))?;
-                    let root_pk = mldsa87_public_key_from_seed(&root_seed);
-                    root_seed.fill(0);
-                    let (kid, entry) = TrustKeyEntry::new(ALG_ML_DSA_87, &root_pk)?;
-                    trust.root_mldsa_keys.insert(kid, entry);
+                if orig_trust.release_keys.get(&rel_kid) != Some(&rel_entry) {
+                    release_seed.fill(0);
+                    return Err(
+                        "release signing key is not provisioned in --trust-in release_keys (add keys via `xtask rotate`)"
+                            .into(),
+                    );
                 }
-                if let Some(root_slh_path) = get("--root-slh-key-file") {
-                    let mut root_sk = load_slh_dsa_sk(Path::new(root_slh_path))?;
-                    let root_pk = slh_dsa_public_key_from_secret(&root_sk)?;
-                    root_sk.fill(0);
-                    let (kid, entry) = TrustKeyEntry::new(ALG_SLH_DSA_SHA2_256S, &root_pk)?;
-                    trust.root_slh_keys.insert(kid, entry);
-                }
-                if let Err(err) = ensure_rotatable_trust(&trust) {
+                if let Err(err) = ensure_rotatable_trust(&orig_trust) {
                     release_seed.fill(0);
                     return Err(err);
                 }
-                let bytes = if trust == orig_trust {
-                    orig_bytes
-                } else {
-                    serde_json::to_vec(&trust)?
-                };
-                (trust, bytes)
+                (orig_trust, orig_bytes)
             } else {
+                let requested_min_seq = match get("--min-release-seq")
+                    .map(|raw| raw.parse::<u64>())
+                    .transpose()
+                {
+                    Ok(seq) => seq,
+                    Err(e) => {
+                        release_seed.fill(0);
+                        return Err(e.into());
+                    }
+                };
                 let Some(root_mldsa_path) = get("--root-mldsa-key-file") else {
                     release_seed.fill(0);
                     return Err(
@@ -461,6 +504,12 @@ fn run() -> Result<()> {
                 &bundle.join(format!("releases/{id}/kernel.sig")),
                 &sign_fn(SIGNING_DOMAIN_KERNEL_V3, &kernel_bytes)?,
             )?;
+            let initramfs_desc_bytes =
+                fs::read(bundle.join(format!("releases/{id}/initramfs.json")))?;
+            package::replace(
+                &bundle.join(format!("releases/{id}/initramfs.sig")),
+                &sign_fn(SIGNING_DOMAIN_KERNEL_V3, &initramfs_desc_bytes)?,
+            )?;
             release_seed.fill(0);
 
             let trust_sha384 = sha384_hex(&trust_bytes);
@@ -497,11 +546,7 @@ fn run() -> Result<()> {
             root_slh_sk.fill(0);
             let (rot_payload, rot_sig) = res?;
             let (_, verified_next) = Trust::verify_rotation(&raw_current, &rot_payload, &rot_sig)?;
-            if let (Some(payload_path), Some(sig_path)) = (out_payload, out_sig) {
-                package::replace(Path::new(payload_path), &rot_payload)?;
-                package::replace(Path::new(sig_path), &rot_sig)?;
-            }
-            if let Some(bundle_dir) = out_bundle {
+            let bundle_update = if let Some(bundle_dir) = out_bundle {
                 let rotations_path = Path::new(bundle_dir).join("trust-rotations.json");
                 let sig_obj: RotationSignatures = os_image::parse(&rot_sig)?;
                 let record = TrustRotationRecord {
@@ -509,6 +554,18 @@ fn run() -> Result<()> {
                     signature: sig_obj,
                 };
                 let mut records = if rotations_path.exists() {
+                    let meta = fs::symlink_metadata(&rotations_path)?;
+                    if !meta.file_type().is_file() {
+                        return Err("trust-rotations.json must be a regular file".into());
+                    }
+                    if meta.len() > os_image::MANIFEST_MAX as u64 {
+                        return Err(format!(
+                            "existing trust-rotations.json ({} bytes) exceeds MANIFEST_MAX ({} bytes)",
+                            meta.len(),
+                            os_image::MANIFEST_MAX
+                        )
+                        .into());
+                    }
                     parse_trust_rotations(&fs::read(&rotations_path)?)?
                 } else {
                     Vec::new()
@@ -527,7 +584,18 @@ fn run() -> Result<()> {
                 } else {
                     records.push(record);
                 }
-                package::replace(&rotations_path, &serde_json::to_vec(&records)?)?;
+                let rotations_bytes =
+                    check_rotation_bundle_size(&records, &verified_next, &raw_next)?;
+                Some((rotations_path, rotations_bytes))
+            } else {
+                None
+            };
+            if let (Some(payload_path), Some(sig_path)) = (out_payload, out_sig) {
+                package::replace(Path::new(payload_path), &rot_payload)?;
+                package::replace(Path::new(sig_path), &rot_sig)?;
+            }
+            if let Some((rotations_path, rotations_bytes)) = bundle_update {
+                package::replace(&rotations_path, &rotations_bytes)?;
             }
             println!(
                 "{}",
@@ -541,4 +609,98 @@ fn run() -> Result<()> {
         _ => unreachable!(),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_rotation_bundle_size;
+    use os_image::{
+        ALG_ML_DSA_87, ALG_SLH_DSA_SHA2_256S, Detached, MANIFEST_MAX, ML_DSA_87_SIGNATURE_LEN,
+        ROTATION_VERSION, RotationSignatures, SIGNATURE_VERSION, SLH_DSA_SHA2_256S_SIGNATURE_LEN,
+        Trust, TrustRotation, TrustRotationRecord, b64url_encode, digest,
+        mldsa87_public_key_from_seed,
+    };
+
+    fn synthetic_record(next_raw: &[u8], epoch: u64) -> TrustRotationRecord {
+        let payload = serde_json::to_vec(&TrustRotation {
+            format: "os.trust.rotation".into(),
+            version: ROTATION_VERSION,
+            epoch,
+            previous_trust_sha384: digest(b"prev-trust"),
+            trust_b64: b64url_encode(next_raw),
+        })
+        .unwrap();
+        TrustRotationRecord {
+            payload_b64: b64url_encode(&payload),
+            signature: RotationSignatures {
+                format: "os.rotation-signatures".into(),
+                version: ROTATION_VERSION,
+                mldsa: Detached {
+                    format: "os.signature".into(),
+                    version: SIGNATURE_VERSION,
+                    alg: ALG_ML_DSA_87.into(),
+                    key: digest(b"root-ml"),
+                    signature: b64url_encode(&vec![0x11u8; ML_DSA_87_SIGNATURE_LEN]),
+                },
+                slh: Detached {
+                    format: "os.signature".into(),
+                    version: SIGNATURE_VERSION,
+                    alg: ALG_SLH_DSA_SHA2_256S.into(),
+                    key: digest(b"root-slh"),
+                    signature: b64url_encode(&vec![0x22u8; SLH_DSA_SHA2_256S_SIGNATURE_LEN]),
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn check_rotation_bundle_size_rejects_oversized_history_and_entries_envelope() {
+        let mut trust = Trust {
+            epoch: 2,
+            ..Trust::default()
+        };
+        // 16 ML-DSA-87 release keys (~55 KiB raw, ~130 KiB across `trust` + `trust_b64`),
+        // guaranteeing that a history just under MANIFEST_MAX standalone still exceeds
+        // MANIFEST_MAX once wrapped in `/boot/entries`.
+        for i in 0u8..16 {
+            let pk = mldsa87_public_key_from_seed(&[i.wrapping_add(1); 32]);
+            trust.add_release_key(&pk).unwrap();
+        }
+        let raw_next = serde_json::to_vec(&trust).unwrap();
+        let rec = synthetic_record(&raw_next, 2);
+
+        // Single record fits well under MANIFEST_MAX.
+        assert!(check_rotation_bundle_size(std::slice::from_ref(&rec), &trust, &raw_next).is_ok());
+
+        let single_len = serde_json::to_vec(std::slice::from_ref(&rec)).unwrap().len();
+        let mut records: Vec<TrustRotationRecord> =
+            (0..(MANIFEST_MAX / single_len) - 1).map(|_| rec.clone()).collect();
+        while serde_json::to_vec(&records).unwrap().len() + single_len <= MANIFEST_MAX {
+            records.push(rec.clone());
+        }
+        let standalone_len = serde_json::to_vec(&records).unwrap().len();
+        assert!(
+            standalone_len <= MANIFEST_MAX,
+            "standalone len {standalone_len} should be <= {MANIFEST_MAX}"
+        );
+        // Combined `/boot/entries` envelope exceeds MANIFEST_MAX even while standalone
+        // `trust-rotations.json` is still <= MANIFEST_MAX.
+        let combined_msg = check_rotation_bundle_size(&records, &trust, &raw_next)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            combined_msg.contains("/boot/entries"),
+            "expected /boot/entries envelope cap error, got: {combined_msg}"
+        );
+
+        // Adding one more record exceeds standalone `trust-rotations.json` MANIFEST_MAX too.
+        records.push(rec);
+        let standalone_msg = check_rotation_bundle_size(&records, &trust, &raw_next)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            standalone_msg.contains("trust-rotations.json"),
+            "expected trust-rotations.json cap error, got: {standalone_msg}"
+        );
+    }
 }

@@ -66,6 +66,21 @@ const SANDBOX_HOST_LABEL: &str = crate::kernel_actor::HOST_LABEL;
 const MAX_CAPTURE_BYTES: usize = 64 * 1024;
 const MAX_SUMMARY_BYTES: usize = 4 * 1024;
 
+/// Reserved volume ID prefix for OCI-pulled image cache entries in `$STATE/kubelet-store/`
+/// (`img:<sha256_hex>`).
+pub const OCI_CACHE_VOLUME_PREFIX: &str = "img:";
+
+/// Returns `true` if `volume` targets an internal OCI cache volume (or reserved sandbox volume
+/// prefix) that MUST NOT be selected via `local:snapshot:` without OCI publisher re-authorization
+/// against current trust (H3).
+pub(crate) fn is_oci_cache_volume(volume: &str) -> bool {
+    let lower = volume.to_ascii_lowercase();
+    lower.starts_with(OCI_CACHE_VOLUME_PREFIX)
+        || lower.starts_with("oci:")
+        || lower.starts_with("sb-root-")
+        || lower.starts_with("sb-out-")
+}
+
 /// Parsed OCI / remote / local snapshot reference accepted by `os-native` sandboxes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SandboxRef {
@@ -328,6 +343,9 @@ async fn ensure_image_cached(
 ) -> Result<(VolumeId, String), Errno> {
     match parse_sandbox_ref(image_ref)? {
         SandboxRef::LocalSnapshot { volume, snapshot } => {
+            if is_oci_cache_volume(&volume) {
+                return Err(Errno::EACCES);
+            }
             let vid = VolumeId(volume);
             let _ = head_store.get_snapshot(&vid, &snapshot).await?;
             Ok((vid, snapshot))
@@ -419,6 +437,9 @@ async fn open_input_backing(
             ))
         }
         SandboxRef::LocalSnapshot { volume, snapshot } => {
+            if is_oci_cache_volume(&volume) {
+                return Err(Errno::EACCES);
+            }
             let fs = Rc::new(
                 CowFs::open(
                     Rc::clone(head_store),
@@ -1997,6 +2018,77 @@ mod tests {
                 .err(),
                 Some(Errno::EACCES)
             );
+
+            // 6. H3: Workloads MUST NOT bypass OCI publisher re-authorization by addressing the
+            //    cached `img:<hex>@base` volume directly via `local:snapshot:` (neither as image
+            //    nor as input backing)!
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cache_bypass_ref = format!("local:snapshot:{}@{}", dev_vol.0, dev_snap);
+            assert_eq!(
+                ensure_image_cached(
+                    &cache_dir,
+                    &cache_hs,
+                    &cache_ps,
+                    &cache_bypass_ref,
+                    None,
+                    &cancel,
+                    Rc::clone(&clock),
+                )
+                .await,
+                Err(Errno::EACCES)
+            );
+            assert_eq!(
+                open_input_backing(
+                    &cache_dir,
+                    &cache_bypass_ref,
+                    &cache_hs,
+                    &cache_ps,
+                    None,
+                    &cancel,
+                    Rc::clone(&clock),
+                )
+                .await
+                .err(),
+                Some(Errno::EACCES)
+            );
+            for reserved in [
+                "local:snapshot:IMG:deadbeef@base",
+                "local:snapshot:oci:team/app@base",
+                "local:snapshot:sb-root-job1-1-abcd@base",
+                "local:snapshot:sb-out-job1-1-abcd@base",
+            ] {
+                assert_eq!(
+                    ensure_image_cached(
+                        &cache_dir,
+                        &cache_hs,
+                        &cache_ps,
+                        reserved,
+                        None,
+                        &cancel,
+                        Rc::clone(&clock),
+                    )
+                    .await,
+                    Err(Errno::EACCES),
+                    "expected EACCES for image_ref {reserved}"
+                );
+                assert_eq!(
+                    open_input_backing(
+                        &cache_dir,
+                        reserved,
+                        &cache_hs,
+                        &cache_ps,
+                        None,
+                        &cancel,
+                        Rc::clone(&clock),
+                    )
+                    .await
+                    .err(),
+                    Some(Errno::EACCES),
+                    "expected EACCES for input_ref {reserved}"
+                );
+            }
+            assert!(!is_oci_cache_volume("img-test"));
+            assert!(!is_oci_cache_volume("in-test"));
         });
 
         let _ = std::fs::remove_dir_all(&base);

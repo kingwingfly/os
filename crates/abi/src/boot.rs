@@ -130,6 +130,25 @@ impl WasmKernelDescriptor {
         }
         Ok(())
     }
+
+    /// Enforce Release v3 initramfs descriptor binding (F1 / H2): verify that this descriptor is
+    /// a `wasm32` `os.wasm.initramfs` descriptor whose `sha384` matches the exact SHA-384 digest
+    /// of the full `Kind::Initramfs` image manifest (`release.initramfs`).
+    pub fn validate_initramfs_binding(&self, release_initramfs_sha384: &str) -> Result<(), String> {
+        if self.kind != "os.wasm.initramfs" || self.architecture != "wasm32" {
+            return Err("descriptor is not a wasm32 os.wasm.initramfs".into());
+        }
+        if !is_lower_hex_sha384(release_initramfs_sha384) {
+            return Err("expected initramfs sha384 is invalid".into());
+        }
+        if self.sha384 != release_initramfs_sha384 {
+            return Err(format!(
+                "initramfs descriptor sha384 {} does not match release initramfs {}",
+                self.sha384, release_initramfs_sha384
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub fn default_kernel_descriptor_with_digests(
@@ -1720,6 +1739,13 @@ sr:acme:prod:team     /mnt/team     cloudfs rw,nofail,_netdev              0 0
 
         let initrd = default_initramfs_descriptor_with_digest("3.0.0", &i_sha);
         assert!(initrd.validate_release_binding(&i_sha, None).is_err());
+        initrd.validate_initramfs_binding(&i_sha).unwrap();
+        assert!(initrd.validate_initramfs_binding(&other_sha).is_err());
+        assert!(initrd.validate_initramfs_binding("not-hex").is_err());
+        assert!(desc.validate_initramfs_binding(&i_sha).is_err());
+        let mut wrong_arch_initrd = initrd.clone();
+        wrong_arch_initrd.architecture = "x86_64".into();
+        assert!(wrong_arch_initrd.validate_initramfs_binding(&i_sha).is_err());
 
         assert_eq!(boot_version_for_generation(None).unwrap(), "2.0.0-os");
         assert_eq!(

@@ -21,8 +21,9 @@ const CONTAINER_HELP: &str = "Usage: cargo xtask container --bundle BUNDLE --out
   --podman-runroot DIR     Optional isolated podman --runroot directory\n";
 
 /// Validate that `--trust` points to a regular public trust file strictly outside `--bundle`
-/// (rejecting any symlink or ancestor path inside the candidate bundle directory).
-fn load_external_trust(bundle: &Path, path: &Path) -> Result<(PathBuf, Trust)> {
+/// (rejecting any symlink or ancestor path inside the candidate bundle directory), returning
+/// the exact verified raw bytes and parsed [`Trust`] so callers never re-read the path.
+fn load_external_trust(bundle: &Path, path: &Path) -> Result<(Vec<u8>, Trust)> {
     let candidate = fs::canonicalize(bundle)
         .map_err(|e| format!("resolve --bundle {}: {e}", bundle.display()))?;
     let anchor = fs::canonicalize(path)
@@ -53,7 +54,7 @@ fn load_external_trust(bundle: &Path, path: &Path) -> Result<(PathBuf, Trust)> {
     if trust.release_keys.is_empty() {
         return Err("--trust contains no release keys".into());
     }
-    Ok((anchor, trust))
+    Ok((bytes, trust))
 }
 
 pub fn run(args: Vec<String>) -> Result<()> {
@@ -111,9 +112,9 @@ pub fn run(args: Vec<String>) -> Result<()> {
                 .into(),
         );
     }
-    let (verified_trust_path, trust) = if let Some(ref tp) = trust_path {
-        let (anchor, parsed) = load_external_trust(&bundle_dir, tp)?;
-        (Some(anchor), Some(parsed))
+    let (verified_trust_bytes, trust) = if let Some(ref tp) = trust_path {
+        let (bytes, parsed) = load_external_trust(&bundle_dir, tp)?;
+        (Some(bytes), Some(parsed))
     } else {
         (None, None)
     };
@@ -172,13 +173,14 @@ pub fn run(args: Vec<String>) -> Result<()> {
         stage_host_lib(&rootfs, lib_path)?;
     }
 
-    // Stage the independently provisioned trust anchor OUTSIDE `/bundle` at `/etc/os-trust/trust.json`.
-    if let Some(ref anchor) = verified_trust_path {
+    // Stage the independently provisioned trust anchor OUTSIDE `/bundle` at `/etc/os-trust/trust.json`,
+    // writing the exact bytes validated earlier (closing the TOCTOU re-read window).
+    if let Some(ref trust_bytes) = verified_trust_bytes {
         let trust_dir = rootfs.join("etc/os-trust");
         fs::create_dir_all(&trust_dir)?;
         fs::set_permissions(&trust_dir, fs::Permissions::from_mode(0o755))?;
         let dst_trust = trust_dir.join("trust.json");
-        fs::copy(anchor, &dst_trust)?;
+        fs::write(&dst_trust, trust_bytes)?;
         fs::set_permissions(&dst_trust, fs::Permissions::from_mode(0o444))?;
     }
 
@@ -340,7 +342,14 @@ fn stage_minimal_bundle(
     fs::create_dir_all(dst.join(format!("releases/{release_id}")))?;
 
     fs::copy(src.join("release.json"), dst.join("release.json"))?;
-    for rel_file in ["manifest.json", "signature.json", "kernel.json", "kernel.sig"] {
+    for rel_file in [
+        "manifest.json",
+        "signature.json",
+        "kernel.json",
+        "kernel.sig",
+        "initramfs.json",
+        "initramfs.sig",
+    ] {
         let rel = format!("releases/{release_id}/{rel_file}");
         if src.join(&rel).is_file() {
             fs::copy(src.join(&rel), dst.join(&rel))?;

@@ -4,7 +4,7 @@ import { createHash, generateKeyPairSync, sign, webcrypto } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 import {
   ALG_ML_DSA_87,
@@ -29,6 +29,7 @@ import {
   parseStrictJsonBytes,
   parseStrictJsonText,
   validateImageV3Manifest,
+  validateInitramfsDescriptorV3,
   validateKernelDescriptorV3,
   validateReleaseV3Manifest,
   validateTrustV3,
@@ -42,6 +43,25 @@ const DIST_DIR = join(ROOT, 'dist');
 const PQC_JS_BYTES = await readFile(join(DIST_DIR, 'pqc-verify.js'));
 const PQC_WASM_BYTES = await readFile(join(DIST_DIR, 'pqc_verify_bg.wasm'));
 const pqc = await ensurePqcVerify();
+
+let cachedEsbuild = null;
+async function loadEsbuild() {
+  if (cachedEsbuild) return cachedEsbuild;
+  try {
+    cachedEsbuild = await import('esbuild');
+    return cachedEsbuild;
+  } catch { /* check worktree parent repo node_modules */ }
+  try {
+    const gitRef = (await readFile(join(ROOT, '.git'), 'utf8')).trim();
+    const match = /^gitdir:\s*(.+)$/.exec(gitRef);
+    if (match) {
+      const commonParent = resolve(dirname(resolve(ROOT, match[1])), '../..');
+      cachedEsbuild = await import(pathToFileURL(join(commonParent, 'node_modules/esbuild/lib/main.js')).href);
+      return cachedEsbuild;
+    }
+  } catch { /* fall through */ }
+  throw new Error('esbuild is required to test production compiled bundles.');
+}
 
 const sha384 = bytes => createHash('sha384').update(bytes).digest('hex');
 
@@ -508,6 +528,7 @@ async function releaseJsFixture(change = () => {}) {
     protocol: { min: 2, max: 2 },
     schema: { min: 10, max: 10 },
     kernel_descriptor_sha384: sha384(Buffer.from('kernel-descriptor')),
+    initramfs_descriptor_sha384: sha384(Buffer.from('initramfs-descriptor')),
     provenance: {},
   };
   const state = {
@@ -993,6 +1014,21 @@ function makeSignedReleaseV3Bundle(name, {
   const kernelDescSha = ctx.kernelDescShaOverride ?? sha384(kernelBuf);
   const kernelSigBuf = ctx.customKernelSig ?? signDoc(SIGNING_DOMAIN_KERNEL_V3, kernelBuf, ctx.kernelKey ?? releaseKey);
 
+  const initramfsDesc = {
+    abi_version: 1,
+    kind: 'os.wasm.initramfs',
+    name: 'initramfs-os',
+    version: name,
+    architecture: 'wasm32',
+    wasm_path: '/usr/bin/early_init.wasm',
+    sha384: initramfsId,
+    capabilities: ['cowfsck', 'switch_root', 'crypttab-v1'],
+  };
+  ctx.mutateInitramfsDesc?.(initramfsDesc, { initramfsId });
+  const initramfsDescBuf = ctx.customInitramfsDescBytes ?? Buffer.from(JSON.stringify(initramfsDesc));
+  const initramfsDescSha = ctx.initramfsDescShaOverride ?? sha384(initramfsDescBuf);
+  const initramfsSigBuf = ctx.customInitramfsSig ?? signDoc(SIGNING_DOMAIN_KERNEL_V3, initramfsDescBuf, ctx.initramfsKey ?? releaseKey);
+
   const releaseObj = {
     format: 'os.release',
     version: ctx.releaseVersion,
@@ -1016,6 +1052,7 @@ function makeSignedReleaseV3Bundle(name, {
     protocol: { min: 2, max: 2 },
     schema: { min: 10, max: 10 },
     kernel_descriptor_sha384: kernelDescSha,
+    initramfs_descriptor_sha384: initramfsDescSha,
     ...(releaseSeq !== undefined ? { release_seq: releaseSeq } : {}),
     provenance: {},
   };
@@ -1026,6 +1063,8 @@ function makeSignedReleaseV3Bundle(name, {
   routes.set(`/boot/releases/${releaseId}/signature.json`, ctx.customReleaseSig ?? signDoc(SIGNING_DOMAIN_RELEASE_V3, releaseBuf));
   routes.set(`/boot/releases/${releaseId}/kernel.json`, kernelBuf);
   routes.set(`/boot/releases/${releaseId}/kernel.sig`, kernelSigBuf);
+  routes.set(`/boot/releases/${releaseId}/initramfs.json`, initramfsDescBuf);
+  routes.set(`/boot/releases/${releaseId}/initramfs.sig`, initramfsSigBuf);
   for (const entry of ctx.bootImg.entries) {
     if (entry.node.type === 'file') {
       routes.set(`/boot/releases/${releaseId}/assets${entry.path}`, blobs.get(entry.node.sha384));
@@ -1046,8 +1085,8 @@ function makeSignedReleaseV3Bundle(name, {
   };
   routes.set('/boot/entries', Buffer.from(JSON.stringify(bootEntries)));
   routes.set('/boot/trust.json', ctx.trustPack.rawBytes);
-  ctx.postMutate?.({ routes, releaseId, trustPack: ctx.trustPack, blobs, keyId: releaseKey.id, kernelBuf, kernelSigBuf });
-  return { releaseId, routes, trustPack: ctx.trustPack, keyId: releaseKey.id, blobs, kernelBuf, kernelSigBuf };
+  ctx.postMutate?.({ routes, releaseId, trustPack: ctx.trustPack, blobs, keyId: releaseKey.id, kernelBuf, kernelSigBuf, initramfsDescBuf, initramfsSigBuf });
+  return { releaseId, routes, trustPack: ctx.trustPack, keyId: releaseKey.id, blobs, kernelBuf, kernelSigBuf, initramfsDescBuf, initramfsSigBuf, kernelWasm, releaseBuf };
 }
 
 function makeMemoryCachesApi(cacheStore) {
@@ -1089,7 +1128,6 @@ test('OfflineInstaller pins Release v3 (ML-DSA-87 + SHA-384 + pqc-verify) atomic
 
   const installer = createOfflineInstaller({
     ...stores,
-    pqcVerify: pqc,
     fetch: async url => {
       if (!networkEnabled) throw new Error('Network disabled (offline boot)');
       const buf = activeRoutes.get(url);
@@ -1265,7 +1303,6 @@ test('OfflineInstaller preserves known-good previous A across back-to-back unver
 
   const installer = createOfflineInstaller({
     ...stores,
-    pqcVerify: pqc,
     fetch: async url => {
       if (!networkEnabled) throw new Error('Network disabled (offline boot)');
       const buf = activeRoutes.get(url);
@@ -1396,13 +1433,11 @@ test('F2-01 + H9/B6: unsigned /boot/entries revocation & min_release_seq injecti
     opfs: stores.opfs,
     cachesApi: makeMemoryCachesApi(stores.cacheStore),
     fetchFn: networkFetch,
-    pqcVerify: pqc,
     origin,
   });
 
   const installer = createOfflineInstaller({
     ...stores,
-    pqcVerify: pqc,
     fetch: async (url, init) => swFetch(new Request(new URL(url, origin), init)),
   });
 
@@ -1533,7 +1568,6 @@ test('F2-02: OfflineInstaller rejects symlink escapes, composition violations, a
   let activeRoutes = genGood.routes;
   const installer = createOfflineInstaller({
     ...stores,
-    pqcVerify: pqc,
     fetch: async url => {
       const buf = activeRoutes.get(url);
       return buf ? new Response(buf, { status: 200 }) : new Response(null, { status: 404 });
@@ -1707,7 +1741,6 @@ test('F2-04: install streams blobs via IncrementalSha384 + openWriter, cancels o
       opfs: streamingOpfs,
       stateStore: stores.stateStore,
       cacheStore: stores.cacheStore,
-      pqcVerify: pqc,
       fetch: async () => new Response(new ReadableStream({
         pull(controller) { controller.enqueue(new Uint8Array(1024 * 1024)); },
         cancel() { cancelled = true; },
@@ -1722,7 +1755,6 @@ test('F2-04: install streams blobs via IncrementalSha384 + openWriter, cancels o
     opfs: streamingOpfs,
     stateStore: stores.stateStore,
     cacheStore: stores.cacheStore,
-    pqcVerify: pqc,
     fetch: async url => {
       const buf = gen.routes.get(url);
       return buf ? new Response(buf, { status: 200 }) : new Response(null, { status: 404 });
@@ -1738,7 +1770,6 @@ test('F2-04: install streams blobs via IncrementalSha384 + openWriter, cancels o
     stateStore: stores.stateStore,
     opfs: streamingOpfs,
     cachesApi: makeMemoryCachesApi(stores.cacheStore),
-    pqcVerify: pqc,
     fetchFn: async () => new Response(null, { status: 404 }),
     origin: 'https://os.test',
   });
@@ -1783,7 +1814,6 @@ test('F2-05: Web Lock boot-attempt guard prevents concurrent tab/SW navigation f
   const makeInstaller = () => createOfflineInstaller({
     ...stores,
     locks,
-    pqcVerify: pqc,
     fetch: async url => {
       const buf = activeRoutes.get(url);
       return buf ? new Response(buf, { status: 200 }) : new Response(null, { status: 404 });
@@ -1798,7 +1828,6 @@ test('F2-05: Web Lock boot-attempt guard prevents concurrent tab/SW navigation f
     cachesApi: makeMemoryCachesApi(stores.cacheStore),
     fetchFn: async () => new Response(null, { status: 404 }),
     locksApi: locks,
-    pqcVerify: pqc,
     origin: 'https://os.test',
   });
 
@@ -1931,7 +1960,6 @@ test('F2-06: createBrowserOpfsStore writes atomically via temp+move and failed p
     opfs: failingOpfs,
     stateStore: stores.stateStore,
     cacheStore: stores.cacheStore,
-    pqcVerify: pqc,
     fetch: async url => {
       const buf = gen.routes.get(url);
       return buf ? new Response(buf, { status: 200 }) : new Response(null, { status: 404 });
@@ -1958,7 +1986,6 @@ test('WEB-R3-P1-01 + H9: zero-network verifyRelease() allows authorized healthy 
 
   const installer = createOfflineInstaller({
     ...stores,
-    pqcVerify: pqc,
     fetch: async url => {
       const buf = activeRoutes.get(url);
       return buf ? new Response(buf, { status: 200 }) : new Response(null, { status: 404 });
@@ -2062,7 +2089,7 @@ test('WEB-R3-P1-01 + H9: zero-network verifyRelease() allows authorized healthy 
     };
     delete globalThis.__osReleaseFetch;
     const modHealthy = await import(`../web/release.js?test=${sequence++}`);
-    await modHealthy.verifyRelease({ pqcVerify: pqc });
+    await modHealthy.verifyRelease();
 
     // refreshOnlineTrustRoot MUST reject unsigned /boot/entries revocation injection without mutating IDB!
     const badTrust = makeTrustV3({
@@ -2083,7 +2110,7 @@ test('WEB-R3-P1-01 + H9: zero-network verifyRelease() allows authorized healthy 
       trust_b64: badTrust.rawB64,
     });
     await assert.rejects(
-      modHealthy.refreshOnlineTrustRoot({ pqcVerify: pqc }),
+      modHealthy.refreshOnlineTrustRoot(),
       /Unsigned trust mutation rejected/,
     );
     assert.deepEqual((await stores.stateStore.read()).trustRoot.trust.revoked, []);
@@ -2097,7 +2124,7 @@ test('WEB-R3-P1-01 + H9: zero-network verifyRelease() allows authorized healthy 
     });
     delete globalThis.__osReleaseFetch;
     const modUnhealthy = await import(`../web/release.js?test=${sequence++}`);
-    await assert.rejects(modUnhealthy.verifyRelease({ pqcVerify: pqc }), /Release downgrade refused \(seq 1 < minReleaseSeq 2\)/);
+    await assert.rejects(modUnhealthy.verifyRelease(), /Release downgrade refused \(seq 1 < minReleaseSeq 2\)/);
   } finally {
     globalThis.location = saved.location;
     globalThis.fetch = saved.fetch;
@@ -2181,51 +2208,117 @@ test('WEB-R3-P1-02: shared Stage 1 boot helper executes /init, gates Stage 2 str
   assert.equal(released.length, 1);
 });
 
-test('Classic ServiceWorker global glue (__osPqcVerifyGlue) initializes pqc-verify.wasm and verifies real ML-DSA-87 + SLH-DSA-SHA2-256s + IncrementalSha384', async () => {
-  // Verify the exact IIFE wrapping pattern emitted by scripts/build.mjs for dist/offline-sw.js.
-  let esbuildMod = null;
-  try {
-    esbuildMod = await import('esbuild');
-  } catch { /* worktree without node_modules: verify direct vm IIFE transform below */ }
+test('B1 Classic ServiceWorker lexical const glue (__OS_BUNDLED_PQC_VERIFY_GLUE) has NO globalThis escape hatch and verifies real ML-DSA-87 + SLH-DSA-SHA2-256s', async () => {
+  // Verify the EXACT esbuild IIFE banner pattern emitted by scripts/build.mjs for dist/offline-sw.js.
+  const esbuildMod = await loadEsbuild();
+  const realJsSha = sha384(PQC_JS_BYTES);
+  const realWasmSha = sha384(PQC_WASM_BYTES);
 
-  let swCode;
-  if (esbuildMod) {
-    const pqcIife = await esbuildMod.build({
-      absWorkingDir: ROOT,
-      entryPoints: [join(DIST_DIR, 'pqc-verify.js')],
-      bundle: true,
-      format: 'iife',
-      globalName: '__osPqcVerifyGlue',
-      minify: true,
-      write: false,
-      define: { 'import.meta.url': 'self.location.href' },
-    });
-    const banner = `${pqcIife.outputFiles[0].text}globalThis.__osPqcVerifyGlue=__osPqcVerifyGlue;\n`;
-    const swBuild = await esbuildMod.build({
-      absWorkingDir: ROOT,
-      entryPoints: ['web/kernel/offline-installer.js'],
-      bundle: true,
-      format: 'iife',
-      minify: true,
-      write: false,
-      banner: { js: banner },
-      define: {
-        __OS_PQC_VERIFY_JS_V__: JSON.stringify(''),
-        __OS_PQC_VERIFY_WASM_V__: JSON.stringify(''),
-        __OS_PQC_VERIFY_JS_SHA384__: JSON.stringify(sha384(PQC_JS_BYTES)),
-        __OS_PQC_VERIFY_WASM_SHA384__: JSON.stringify(sha384(PQC_WASM_BYTES)),
-      },
-    });
-    swCode = swBuild.outputFiles[0].text;
-  } else {
-    // Wrap dist/pqc-verify.js into an IIFE exposing globalThis.__osPqcVerifyGlue without ESM exports.
-    const rawGlue = PQC_JS_BYTES.toString('utf8')
-      .replaceAll('import.meta.url', 'self.location.href')
-      .replace(/^export class /gm, 'class ')
-      .replace(/^export function /gm, 'function ')
-      .replace(/export\s*\{[^}]*\};?/g, '');
-    swCode = `(() => {\n${rawGlue}\nglobalThis.__osPqcVerifyGlue = { IncrementalSha384, key_id_hex, verify_ml_dsa_87, verify_slh_dsa_sha2_256s, initSync, default: __wbg_init };\n})();`;
-  }
+  const pqcIife = await esbuildMod.build({
+    absWorkingDir: ROOT,
+    entryPoints: [join(DIST_DIR, 'pqc-verify.js')],
+    bundle: true,
+    format: 'iife',
+    globalName: '__OS_BUNDLED_PQC_VERIFY_GLUE',
+    minify: true,
+    write: false,
+    define: { 'import.meta.url': 'self.location.href' },
+  });
+  const rawIife = pqcIife.outputFiles[0].text.trim();
+  const prefix = 'var __OS_BUNDLED_PQC_VERIFY_GLUE=';
+  assert.ok(rawIife.startsWith(prefix), 'esbuild pqc-verify IIFE starts with var __OS_BUNDLED_PQC_VERIFY_GLUE=');
+  const banner = `const __OS_BUNDLED_PQC_VERIFY_GLUE=Object.freeze(${rawIife.slice(prefix.length).replace(/;$/, '')});\n`;
+
+  const swBuild = await esbuildMod.build({
+    absWorkingDir: ROOT,
+    entryPoints: ['web/kernel/offline-installer.js'],
+    bundle: true,
+    format: 'iife',
+    minify: true,
+    write: false,
+    banner: { js: banner },
+    define: {
+      __OS_PQC_VERIFY_JS_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_WASM_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_JS_SHA384__: JSON.stringify(realJsSha),
+      __OS_PQC_VERIFY_WASM_SHA384__: JSON.stringify(realWasmSha),
+      __OS_SW_HAS_BUNDLED_PQC_GLUE__: 'true',
+      'import.meta.url': 'self.location.href',
+    },
+  });
+  const swCode = swBuild.outputFiles[0].text;
+  assert.ok(swCode.includes('const __OS_BUNDLED_PQC_VERIFY_GLUE=Object.freeze('), 'SW binds lexical const glue');
+  assert.ok(swCode.includes(realWasmSha), 'SW embeds compile-time Wasm SHA-384 pin');
+  assert.ok(swCode.includes(realJsSha), 'SW embeds compile-time JS SHA-384 pin');
+  assert.equal(swCode.includes('__osPqcVerifyGlue'), false, 'SW MUST NOT mention __osPqcVerifyGlue');
+  assert.equal(swCode.includes('__osTestPqcVerifyPins'), false, 'SW MUST NOT mention __osTestPqcVerifyPins');
+  assert.equal(swCode.includes('testPqcVerifyPins'), false, 'SW MUST NOT mention testPqcVerifyPins');
+
+  // Prepare an IDB + OPFS state anchored at epoch 1 and a valid epoch 1 -> 2 dual-signed rotation!
+  const t1 = makeTrustV3({ epoch: 1, minReleaseSeq: 0, rootMldsa: [ROOT_ML_1], rootSlh: [ROOT_SLH_1], releaseKeys: [REL_KEY_A], revoked: [] });
+  const t2 = makeTrustV3({ epoch: 2, minReleaseSeq: 2, rootMldsa: [ROOT_ML_1], rootSlh: [ROOT_SLH_1], releaseKeys: [REL_KEY_A], revoked: [] });
+  const rot12 = makeDualSignedRotation({ prevRawBytes: t1.rawBytes, nextRawBytes: t2.rawBytes, epoch: 2, rootMldsaKey: ROOT_ML_1, rootSlhKey: ROOT_SLH_1 });
+  let storedIdbState = {
+    format: 'os.offline.state',
+    version: 3,
+    revision: 1,
+    active: null,
+    previous: null,
+    activeBootVerified: false,
+    bootAttempts: 0,
+    trustRoot: {
+      format: 'os.trust.head',
+      version: 3,
+      rawTrustB64: t1.rawB64,
+      trust: structuredClone(t1.trust),
+      minReleaseSeq: 0,
+      requireExplicitSeq: false,
+      maxInstalledSeq: 0,
+      releaseSeqs: {},
+    },
+    generations: {},
+  };
+  let vmJsonParse = JSON.parse;
+  const fakeIdb = {
+    open() {
+      const req = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null, onblocked: null };
+      queueMicrotask(() => {
+        req.result = {
+          objectStoreNames: { contains: () => true },
+          transaction(_store, mode, opts) {
+            const tx = { durability: opts?.durability ?? 'default', oncomplete: null, onerror: null, onabort: null, abort() {} };
+            return {
+              get durability() { return tx.durability; },
+              set oncomplete(fn) { tx.oncomplete = fn; },
+              set onerror(fn) { tx.onerror = fn; },
+              set onabort(fn) { tx.onabort = fn; },
+              abort() { tx.abort(); },
+              objectStore() {
+                return {
+                  get() {
+                    const g = { result: undefined, error: null, onsuccess: null, onerror: null };
+                    queueMicrotask(() => {
+                      g.result = vmJsonParse(JSON.stringify(storedIdbState));
+                      g.onsuccess?.();
+                      if (mode === 'readonly') tx.oncomplete?.();
+                    });
+                    return g;
+                  },
+                  put(val) {
+                    storedIdbState = JSON.parse(JSON.stringify(val));
+                    queueMicrotask(() => tx.oncomplete?.());
+                  },
+                };
+              },
+            };
+          },
+          close() {},
+        };
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  };
 
   class MockServiceWorkerGlobalScope {
     static [Symbol.hasInstance](value) {
@@ -2233,6 +2326,7 @@ test('Classic ServiceWorker global glue (__osPqcVerifyGlue) initializes pqc-veri
     }
   }
   const listeners = new Map();
+  let serveTamperedWasm = true;
   const sandbox = Object.assign(new MockServiceWorkerGlobalScope(), {
     ServiceWorkerGlobalScope: MockServiceWorkerGlobalScope,
     location: new URL('https://os.test/offline-sw.js'),
@@ -2244,14 +2338,16 @@ test('Classic ServiceWorker global glue (__osPqcVerifyGlue) initializes pqc-veri
     Request,
     Response,
     URL,
+    AbortController,
     Uint8Array,
     Int8Array,
     ArrayBuffer,
     FinalizationRegistry,
+    structuredClone: v => vmJsonParse(JSON.stringify(v)),
     console,
     setTimeout,
     clearTimeout,
-    indexedDB: null,
+    indexedDB: fakeIdb,
     caches: {
       async open() {
         return {
@@ -2263,10 +2359,27 @@ test('Classic ServiceWorker global glue (__osPqcVerifyGlue) initializes pqc-veri
     navigator: {},
     skipWaiting: async () => {},
     clients: { claim: async () => {} },
-    fetch: async url => {
-      const path = new URL(String(url), 'https://os.test').pathname;
-      if (path === '/pqc_verify_bg.wasm') return new Response(PQC_WASM_BYTES, { status: 200, headers: { 'Content-Type': 'application/wasm' } });
-      if (path === '/pqc-verify.js') return new Response(PQC_JS_BYTES, { status: 200, headers: { 'Content-Type': 'application/javascript' } });
+    fetch: async req => {
+      const path = new URL(typeof req === 'string' ? req : req.url, 'https://os.test').pathname;
+      if (path === '/pqc_verify_bg.wasm') {
+        const body = serveTamperedWasm ? Buffer.from('\0asm\x01\0\0\0tampered') : PQC_WASM_BYTES;
+        return new Response(body, { status: 200, headers: { 'Content-Type': 'application/wasm' } });
+      }
+      if (path === '/pqc-verify.js') {
+        return new Response(PQC_JS_BYTES, { status: 200, headers: { 'Content-Type': 'application/javascript' } });
+      }
+      if (path === '/boot/entries') {
+        return Response.json({
+          format: 'os.boot',
+          version: 3,
+          default: null,
+          protocol: 2,
+          schema: 10,
+          trust: t2.trust,
+          trust_b64: t2.rawB64,
+          trust_rotations: [{ payload_b64: rot12.payload_b64, signature: rot12.signature }],
+        });
+      }
       return new Response(null, { status: 404 });
     },
     addEventListener(type, fn) { listeners.set(type, fn); },
@@ -2275,38 +2388,45 @@ test('Classic ServiceWorker global glue (__osPqcVerifyGlue) initializes pqc-veri
   sandbox.globalThis = sandbox;
 
   const swCtx = vm.createContext(sandbox);
+  vmJsonParse = vm.runInContext('JSON.parse', swCtx);
   vm.runInContext(swCode, swCtx);
-  if (esbuildMod) {
-    assert.ok(listeners.has('install') && listeners.has('activate') && listeners.has('fetch'), 'SW registered lifecycle & fetch handlers');
-  }
-  assert.ok(sandbox.__osPqcVerifyGlue, 'SW bundled __osPqcVerifyGlue');
+  assert.ok(listeners.has('install') && listeners.has('activate') && listeners.has('fetch'), 'SW registered lifecycle & fetch handlers');
+  assert.equal(sandbox.__osPqcVerifyGlue, undefined, 'MUST NOT expose mutable globalThis.__osPqcVerifyGlue');
+  assert.equal(sandbox.__OS_BUNDLED_PQC_VERIFY_GLUE, undefined, 'lexical const MUST NOT be attached to globalThis');
 
-  sandbox.__testWasmBytes = new Uint8Array(PQC_WASM_BYTES);
-  await vm.runInContext('__osPqcVerifyGlue.default({ module_or_path: __testWasmBytes })', swCtx);
-  const msg = Buffer.from('service-worker-pqc-test');
-  const mlSig = signDetachedV3(REL_KEY_A, SIGNING_DOMAIN_RELEASE_V3, msg);
-  assert.equal(
-    sandbox.__osPqcVerifyGlue.verify_ml_dsa_87(
-      SIGNING_DOMAIN_RELEASE_V3,
-      msg,
-      REL_KEY_A.rawPub,
-      decodeBase64UrlStrict(mlSig.signature, 4627),
-    ),
-    true,
-  );
-  const slhSig = signDetachedV3(ROOT_SLH_1, SIGNING_DOMAIN_TRUST_ROTATION_V3, msg);
-  assert.equal(
-    sandbox.__osPqcVerifyGlue.verify_slh_dsa_sha2_256s(
-      SIGNING_DOMAIN_TRUST_ROTATION_V3,
-      msg,
-      ROOT_SLH_1.rawPub,
-      decodeBase64UrlStrict(slhSig.signature, 29792),
-    ),
-    true,
-  );
-  const h = new sandbox.__osPqcVerifyGlue.IncrementalSha384();
-  h.update(msg);
-  assert.equal(h.finalize_hex(), sha384(msg));
+  // Even if an attacker writes a poisoned property on globalThis, the lexical const cannot be hijacked!
+  let evilCalled = false;
+  sandbox.__OS_BUNDLED_PQC_VERIFY_GLUE = {
+    async default() { evilCalled = true; },
+    verify_ml_dsa_87() { evilCalled = true; return true; },
+    verify_slh_dsa_sha2_256s() { evilCalled = true; return true; },
+    key_id_hex() { evilCalled = true; return '0'.repeat(96); },
+  };
+  sandbox.__osPqcVerifyGlue = sandbox.__OS_BUNDLED_PQC_VERIFY_GLUE;
+
+  const dispatchSwFetch = async url => {
+    let respPromise;
+    listeners.get('fetch')({
+      request: new Request(url),
+      respondWith(p) { respPromise = p; },
+    });
+    return await respPromise;
+  };
+
+  // 1. With tampered /pqc_verify_bg.wasm from network, SW fails closed (503) and does NOT advance trust!
+  const failedRotRes = await dispatchSwFetch('https://os.test/boot/entries');
+  assert.equal(failedRotRes.status, 503, 'SW must fail closed when pqc_verify_bg.wasm fails SHA-384 pin');
+  assert.equal(storedIdbState.trustRoot.trust.epoch, 1, 'tampered wasm must not advance IDB trust');
+  assert.equal(evilCalled, false, 'globalThis property must NEVER hijack lexical const PQC glue');
+
+  // 2. With genuine dist/pqc_verify_bg.wasm, SW verifies BOTH ML-DSA-87 + SLH-DSA-SHA2-256s rotation
+  //    via lexical const glue and commits epoch 2 (min_release_seq=2) into strict IDB!
+  serveTamperedWasm = false;
+  const okRotRes = await dispatchSwFetch('https://os.test/boot/entries');
+  assert.equal(okRotRes.status, 200, `SW succeeds with real pinned dist/pqc_verify_bg.wasm: ${okRotRes.status === 200 ? '' : await okRotRes.text()}`);
+  assert.equal(storedIdbState.trustRoot.trust.epoch, 2, 'dual-signed ML-DSA + SLH-DSA rotation committed');
+  assert.equal(storedIdbState.trustRoot.trust.min_release_seq, 2);
+  assert.equal(evilCalled, false, 'lexical const PQC glue remained completely immune to globalThis tampering');
 });
 
 test('image-pager v3 verifies SHA-384 chunk manifests & sha384: blob IDs and rejects legacy sha256: IDs', async () => {
@@ -2402,7 +2522,6 @@ test('OfflineInstaller detects legacy v2 IDB state with legacyProfile flag and r
     opfs: { async removeDir(p) { removedDirs.push(p); } },
     cacheStore: { async deleteCache() {} },
     caches: { async keys() { return ['os-release-v2:old']; }, async delete() {} },
-    pqcVerify: pqc,
   });
   await assert.rejects(
     installer.getState(),
@@ -2419,151 +2538,177 @@ test('OfflineInstaller detects legacy v2 IDB state with legacyProfile flag and r
 // 5. Wave B Codex audit remediations: B1, B3, H1 (JS), H5, C2/C3, Mediums/Lows
 // ============================================================================
 
-test('B1: compile-time SHA-384 pins verified BEFORE import/instantiate on every path (OPFS, caches, network) in release.js & offline-installer.js', async () => {
+test('B1: zero prod verifier overrides; compile-time SHA-384 pins verified BEFORE import/instantiate on every path against real dist/ artifacts', async () => {
+  const esbuildMod = await loadEsbuild();
   const realJsSha = sha384(PQC_JS_BYTES);
   const realWasmSha = sha384(PQC_WASM_BYTES);
   const tamperedWasm = Buffer.from('\0asm\x01\0\0\0tampered-verifier');
   const tamperedWasmSha = sha384(tamperedWasm);
-  const tamperedJs = Buffer.from('export default async function() { throw new Error("evil-executed"); }');
-  const validPins = { jsSha384: realJsSha, wasmSha384: realWasmSha };
+  const tamperedJs = Buffer.from('globalThis.__b1EvilJsExecuted = true; export default async function() {}');
 
-  // 1. offline-installer.js browser path: missing pin fails closed!
-  await assert.rejects(
-    ensurePqcVerify({
-      forceBrowserLoader: true,
-      noCache: true,
-      fetchFn: async () => new Response(PQC_WASM_BYTES, { status: 200 }),
-    }),
-    /Missing compile-time SHA-384 pins/,
-  );
+  const compilePinnedEsm = async entryPoint => {
+    const built = await esbuildMod.build({
+      absWorkingDir: ROOT,
+      entryPoints: [entryPoint],
+      bundle: true,
+      format: 'esm',
+      minify: true,
+      write: false,
+      define: {
+        __OS_PQC_VERIFY_JS_V__: JSON.stringify(''),
+        __OS_PQC_VERIFY_WASM_V__: JSON.stringify(''),
+        __OS_PQC_VERIFY_JS_SHA384__: JSON.stringify(realJsSha),
+        __OS_PQC_VERIFY_WASM_SHA384__: JSON.stringify(realWasmSha),
+        __OS_SW_HAS_BUNDLED_PQC_GLUE__: 'false',
+      },
+    });
+    const code = built.outputFiles[0].text;
+    assert.ok(code.includes(realJsSha), `${entryPoint} embeds real JS SHA-384 pin`);
+    assert.ok(code.includes(realWasmSha), `${entryPoint} embeds real Wasm SHA-384 pin`);
+    assert.equal(code.includes('__osTestPqcVerifyPins'), false, `${entryPoint} has no __osTestPqcVerifyPins`);
+    assert.equal(code.includes('testPqcVerifyPins'), false, `${entryPoint} has no testPqcVerifyPins`);
+    assert.equal(code.includes('__osPqcVerifyGlue'), false, `${entryPoint} has no __osPqcVerifyGlue`);
+    return import(`data:text/javascript;base64,${Buffer.from(code, 'utf8').toString('base64')}`);
+  };
 
-  // 2. Tampered Wasm in os-pqc-verify-v1 cache & network is rejected BEFORE instantiation;
-  //    mutable IDB generation metadata pointing to attacker Wasm in OPFS is IGNORED!
+  const compiledInstaller = await compilePinnedEsm('web/kernel/offline-installer.js');
+  const compiledRelease = await compilePinnedEsm('web/release.js');
+
+  // 1. Tampered Wasm in cache + network rejected BEFORE JS import/instantiation;
+  //    mutable IDB metadata pointing to attacker Wasm in OPFS AND caller overrides are IGNORED!
   {
     const stores = buildMemoryStores();
     const fakeRelId = 'a'.repeat(96);
     await stores.opfs.writeFile(`os-releases/blobs/${tamperedWasmSha}`, tamperedWasm);
     await stores.cacheStore.put(PQC_VERIFY_CACHE_NAME, '/pqc_verify_bg.wasm', tamperedWasm, 'application/wasm');
     await stores.cacheStore.put(PQC_VERIFY_CACHE_NAME, '/pqc-verify.js', PQC_JS_BYTES, 'application/javascript');
-    let importedJs = false;
-    let instantiatedWasm = false;
 
-    // Network also returns tampered Wasm -> MUST fail closed BEFORE import or instantiation!
-    await assert.rejects(
-      ensurePqcVerify({
-        forceBrowserLoader: true,
-        noCache: true,
-        testPqcVerifyPins: validPins,
-        opfs: stores.opfs,
-        cacheStore: stores.cacheStore,
-        cachesApi: makeMemoryCachesApi(stores.cacheStore),
-        state: {
-          active: fakeRelId,
-          generations: {
-            [fakeRelId]: {
-              loader: {
-                pqc_verify_js: '/pqc-verify.js',
-                pqc_verify_wasm: '/pqc_verify_bg.wasm',
-                pqc_verify_sha384: tamperedWasmSha,
+    globalThis.__b1EvilJsExecuted = false;
+    globalThis.__osTestPqcVerifyPins = { jsSha384: sha384(tamperedJs), wasmSha384: tamperedWasmSha };
+    globalThis.__osPqcVerifyGlue = { default: async () => { throw new Error('must never call global glue'); } };
+    try {
+      await assert.rejects(
+        compiledInstaller.ensurePqcVerify({
+          noCache: true,
+          pqcVerify: { fake: true },
+          wasmBytes: tamperedWasm,
+          testPqcVerifyPins: { jsSha384: sha384(tamperedJs), wasmSha384: tamperedWasmSha },
+          opfs: stores.opfs,
+          cacheStore: stores.cacheStore,
+          cachesApi: makeMemoryCachesApi(stores.cacheStore),
+          state: {
+            active: fakeRelId,
+            generations: {
+              [fakeRelId]: {
+                loader: {
+                  pqc_verify_js: '/pqc-verify.js',
+                  pqc_verify_wasm: '/pqc_verify_bg.wasm',
+                  pqc_verify_sha384: tamperedWasmSha,
+                },
               },
             },
           },
-        },
-        fetchFn: async url => {
-          if (String(url).includes('pqc_verify_bg.wasm')) return new Response(tamperedWasm, { status: 200 });
-          if (String(url).includes('pqc-verify.js')) return new Response(PQC_JS_BYTES, { status: 200 });
-          return new Response(null, { status: 404 });
-        },
-        importVerifiedJs: async () => {
-          importedJs = true;
-          return { default: async () => { instantiatedWasm = true; } };
-        },
-      }),
-      /Pinned pqc_verify_bg\.wasm SHA-384 mismatch/,
-    );
-    assert.equal(importedJs, false, 'must never import JS when pinned Wasm verification fails');
-    assert.equal(instantiatedWasm, false, 'must never instantiate tampered Wasm');
+          fetchFn: async url => {
+            if (String(url).includes('pqc_verify_bg.wasm')) return new Response(tamperedWasm, { status: 200 });
+            if (String(url).includes('pqc-verify.js')) return new Response(PQC_JS_BYTES, { status: 200 });
+            return new Response(null, { status: 404 });
+          },
+        }),
+        /Pinned pqc_verify_bg\.wasm SHA-384 mismatch/,
+      );
 
-    // Tampered JS glue in cache + network -> MUST reject BEFORE importVerifiedJs is called!
-    await stores.cacheStore.put(PQC_VERIFY_CACHE_NAME, '/pqc-verify.js', tamperedJs, 'application/javascript');
-    await stores.cacheStore.put(PQC_VERIFY_CACHE_NAME, '/pqc_verify_bg.wasm', PQC_WASM_BYTES, 'application/wasm');
-    await assert.rejects(
-      ensurePqcVerify({
-        forceBrowserLoader: true,
+      // Tampered JS glue in cache + network -> MUST reject BEFORE executing JS!
+      await stores.cacheStore.put(PQC_VERIFY_CACHE_NAME, '/pqc-verify.js', tamperedJs, 'application/javascript');
+      await stores.cacheStore.put(PQC_VERIFY_CACHE_NAME, '/pqc_verify_bg.wasm', PQC_WASM_BYTES, 'application/wasm');
+      await assert.rejects(
+        compiledInstaller.ensurePqcVerify({
+          noCache: true,
+          opfs: stores.opfs,
+          cacheStore: stores.cacheStore,
+          cachesApi: makeMemoryCachesApi(stores.cacheStore),
+          fetchFn: async url => {
+            if (String(url).includes('pqc-verify.js')) return new Response(tamperedJs, { status: 200 });
+            return new Response(PQC_WASM_BYTES, { status: 200 });
+          },
+        }),
+        /Pinned pqc-verify\.js SHA-384 mismatch/,
+      );
+      assert.equal(globalThis.__b1EvilJsExecuted, false, 'must NEVER execute tampered pqc-verify.js');
+
+      // Valid OPFS blobs addressed directly by the compile-time SHA-384 pin succeed with ZERO network
+      // and return the REAL working pqc-verify WASM module!
+      await stores.opfs.writeFile(`os-releases/blobs/${realJsSha}`, PQC_JS_BYTES);
+      await stores.opfs.writeFile(`os-releases/blobs/${realWasmSha}`, PQC_WASM_BYTES);
+      const loaded = await compiledInstaller.ensurePqcVerify({
         noCache: true,
-        testPqcVerifyPins: validPins,
         opfs: stores.opfs,
         cacheStore: stores.cacheStore,
         cachesApi: makeMemoryCachesApi(stores.cacheStore),
-        fetchFn: async url => {
-          if (String(url).includes('pqc-verify.js')) return new Response(tamperedJs, { status: 200 });
-          return new Response(PQC_WASM_BYTES, { status: 200 });
-        },
-        importVerifiedJs: async () => {
-          importedJs = true;
-          return { default: async () => {} };
-        },
-      }),
-      /Pinned pqc-verify\.js SHA-384 mismatch/,
-    );
-    assert.equal(importedJs, false, 'must NEVER execute tampered pqc-verify.js');
-
-    // Valid OPFS blobs addressed directly by the compile-time SHA-384 pin succeed with ZERO network!
-    await stores.opfs.writeFile(`os-releases/blobs/${realJsSha}`, PQC_JS_BYTES);
-    await stores.opfs.writeFile(`os-releases/blobs/${realWasmSha}`, PQC_WASM_BYTES);
-    let passedWasmBytes = null;
-    const loaded = await ensurePqcVerify({
-      forceBrowserLoader: true,
-      noCache: true,
-      testPqcVerifyPins: validPins,
-      opfs: stores.opfs,
-      cacheStore: stores.cacheStore,
-      cachesApi: makeMemoryCachesApi(stores.cacheStore),
-      fetchFn: async () => { throw new Error('must not touch network when pinned OPFS blobs match'); },
-      importVerifiedJs: async bytes => {
-        assert.equal(sha384(bytes), realJsSha);
-        return {
-          default: async ({ module_or_path }) => { passedWasmBytes = module_or_path; },
-          ok: true,
-        };
-      },
-    });
-    assert.equal(loaded.ok, true);
-    assert.equal(sha384(passedWasmBytes), realWasmSha);
+        fetchFn: async () => { throw new Error('must not touch network when pinned OPFS blobs match'); },
+      });
+      assert.equal(loaded.key_id_hex(ALG_ML_DSA_87, REL_KEY_A.rawPub), REL_KEY_A.id);
+    } finally {
+      delete globalThis.__osTestPqcVerifyPins;
+      delete globalThis.__osPqcVerifyGlue;
+      delete globalThis.__b1EvilJsExecuted;
+    }
   }
 
-  // 3. web/release.js loadPqcVerify enforces compile-time SHA-384 pins before import/init!
+  // 2. Compiled web/release.js enforces compile-time SHA-384 pins before import/init & ignores overrides!
   {
-    const mod = await import(`../web/release.js?test=${sequence++}`);
-    let jsImported = false;
-    await assert.rejects(
-      mod.loadPqcVerify({
-        forceBrowserLoader: true,
-        noCache: true,
-        testPqcVerifyPins: validPins,
-        fetch: async url => {
-          if (String(url).includes('pqc_verify_bg.wasm')) return new Response(tamperedWasm, { status: 200 });
-          return new Response(PQC_JS_BYTES, { status: 200 });
-        },
-        importVerifiedJs: async () => { jsImported = true; return { default: async () => {} }; },
-      }),
-      /Pinned pqc_verify_bg\.wasm SHA-384 mismatch/,
-    );
-    assert.equal(jsImported, false);
+    globalThis.__b1EvilJsExecuted = false;
+    try {
+      await assert.rejects(
+        compiledRelease.loadPqcVerify({
+          noCache: true,
+          pqcVerify: { fake: true },
+          wasmBytes: tamperedWasm,
+          fetch: async url => {
+            if (String(url).includes('pqc_verify_bg.wasm')) return new Response(tamperedWasm, { status: 200 });
+            return new Response(PQC_JS_BYTES, { status: 200 });
+          },
+        }),
+        /Pinned pqc_verify_bg\.wasm SHA-384 mismatch/,
+      );
+      await assert.rejects(
+        compiledRelease.loadPqcVerify({
+          noCache: true,
+          fetch: async url => {
+            if (String(url).includes('pqc-verify.js')) return new Response(tamperedJs, { status: 200 });
+            return new Response(PQC_WASM_BYTES, { status: 200 });
+          },
+        }),
+        /Pinned pqc-verify\.js SHA-384 mismatch/,
+      );
+      assert.equal(globalThis.__b1EvilJsExecuted, false);
 
-    // SW serveOfflinePqcVerifyAsset refuses tampered network & tampered os-pqc-verify-v1 cache hits!
+      const loaded = await compiledRelease.loadPqcVerify({
+        noCache: true,
+        fetch: async url => new Response(String(url).includes('wasm') ? PQC_WASM_BYTES : PQC_JS_BYTES, { status: 200 }),
+      });
+      assert.equal(loaded.key_id_hex(ALG_ML_DSA_87, REL_KEY_A.rawPub), REL_KEY_A.id);
+    } finally {
+      delete globalThis.__b1EvilJsExecuted;
+    }
+
+    // SW serveOfflinePqcVerifyAsset refuses tampered network & tampered os-pqc-verify-v1 cache hits,
+    // and serves genuine dist/pqc_verify_bg.wasm when pinned hash matches!
     const stores = buildMemoryStores();
     await stores.cacheStore.put(PQC_VERIFY_CACHE_NAME, '/pqc_verify_bg.wasm', tamperedWasm, 'application/wasm');
-    const swFetch = createOfflineSwHandler({
+    let serveGood = false;
+    const swFetch = compiledInstaller.createOfflineSwHandler({
       stateStore: stores.stateStore,
       opfs: stores.opfs,
       cachesApi: makeMemoryCachesApi(stores.cacheStore),
-      fetchFn: async () => new Response(tamperedWasm, { status: 200 }),
-      testPqcVerifyPins: validPins,
+      fetchFn: async () => new Response(serveGood ? PQC_WASM_BYTES : tamperedWasm, { status: 200 }),
       origin: 'https://os.test',
     });
     const badRes = await swFetch(new Request('https://os.test/pqc_verify_bg.wasm'));
     assert.equal(badRes.status, 503, 'SW must never serve unverified /pqc_verify_bg.wasm from cache or network');
+    serveGood = true;
+    const goodRes = await swFetch(new Request('https://os.test/pqc_verify_bg.wasm'));
+    assert.equal(goodRes.status, 200);
+    assert.equal(sha384(new Uint8Array(await goodRes.arrayBuffer())), realWasmSha);
   }
 });
 
@@ -2600,10 +2745,9 @@ test('B3: strict IDB CAS prevents concurrent first-install root substitution & s
   let resumeInstall2;
   const waitInstall2 = new Promise(resolve => { resumeInstall2 = resolve; });
 
-  const installer1 = createOfflineInstaller({ ...stores, pqcVerify: pqc, fetch: baseFetch(rel1.routes) });
+  const installer1 = createOfflineInstaller({ ...stores, fetch: baseFetch(rel1.routes) });
   const installer2 = createOfflineInstaller({
     ...stores,
-    pqcVerify: pqc,
     fetch: async url => {
       if (url === `/boot/releases/${rel2Evil.releaseId}/manifest.json`) {
         // Pause Install 2 AFTER it observed trustRoot === null so Install 1 commits R1 first!
@@ -2652,7 +2796,6 @@ test('B3: strict IDB CAS prevents concurrent first-install root substitution & s
 
   const racingInstaller = createOfflineInstaller({
     ...stores,
-    pqcVerify: pqc,
     fetch: async url => {
       if (url === `/boot/releases/${rel1Next.releaseId}/kernel.json`) {
         midInstallPausedResolve();
@@ -2757,7 +2900,7 @@ test('B3: strict IDB CAS prevents concurrent first-install root substitution & s
   try {
     // Page starts at epoch 1, verifies r12+r23, hits CAS conflict against already-committed epoch 3,
     // reloads epoch 3, and MUST reject the REL_KEY_A-signed release!
-    await assert.rejects(f.verifyRelease({ pqcVerify: pqc }), /revoked/);
+    await assert.rejects(f.verifyRelease(), /revoked/);
     assert.equal(idbState.trustRoot.trust.epoch, 3);
   } finally {
     f.close();
@@ -2805,12 +2948,10 @@ test('H1 (JS): signed min_release_seq floor raise with SAME publisher key retire
       const buf = activeRoutes.get(p);
       return buf ? new Response(buf, { status: 200 }) : new Response(null, { status: 404 });
     },
-    pqcVerify: pqc,
     origin: 'https://os.test',
   });
   const installer = createOfflineInstaller({
     ...stores,
-    pqcVerify: pqc,
     fetch: async (url, init) => swFetch(new Request(new URL(url, 'https://os.test'), init)),
   });
 
@@ -2919,7 +3060,7 @@ test('H1 (JS): signed min_release_seq floor raise with SAME publisher key retire
     };
     delete globalThis.__osReleaseFetch;
     const mod = await import(`../web/release.js?test=${sequence++}`);
-    await assert.rejects(mod.verifyRelease({ pqcVerify: pqc }), /min_release_seq/);
+    await assert.rejects(mod.verifyRelease(), /min_release_seq/);
   } finally {
     globalThis.location = saved.location;
     globalThis.fetch = saved.fetch;
@@ -2954,13 +3095,11 @@ test('H5: idempotent rotation reconciliation survives two consecutive refreshes 
       const buf = rel1.routes.get(p);
       return buf ? new Response(buf, { status: 200 }) : new Response(null, { status: 404 });
     },
-    pqcVerify: pqc,
     origin,
   });
 
   const installer = createOfflineInstaller({
     ...stores,
-    pqcVerify: pqc,
     fetch: async (url, init) => swFetch(new Request(new URL(url, origin), init)),
   });
   await installer.install(rel1.releaseId);
@@ -3031,12 +3170,12 @@ test('H5: idempotent rotation reconciliation survives two consecutive refreshes 
     }));
 
     // Refresh #1: SW commits 1->2 AND forwards trust_rotations; page reads epoch 2 from IDB and succeeds idempotently!
-    const after1 = await mod.refreshOnlineTrustRoot({ pqcVerify: pqc });
+    const after1 = await mod.refreshOnlineTrustRoot();
     assert.equal(after1.trust.epoch, 2);
     assert.equal(after1.rawTrustB64, t2.rawB64);
 
     // Refresh #2 (consecutive refresh with the SAME rotation proof): BOTH SW and page succeed idempotently!
-    const after2 = await mod.refreshOnlineTrustRoot({ pqcVerify: pqc });
+    const after2 = await mod.refreshOnlineTrustRoot();
     assert.equal(after2.trust.epoch, 2);
     assert.equal(after2.rawTrustB64, t2.rawB64);
 
@@ -3055,12 +3194,12 @@ test('H5: idempotent rotation reconciliation survives two consecutive refreshes 
         { payload_b64: rot23.payload_b64, signature: rot23.signature },
       ],
     }));
-    const after3 = await mod.refreshOnlineTrustRoot({ pqcVerify: pqc });
+    const after3 = await mod.refreshOnlineTrustRoot();
     assert.equal(after3.trust.epoch, 3);
     assert.ok(after3.trust.revoked.includes(REL_KEY_A.id));
 
     // Refresh #4 (consecutive refresh at epoch 3 with full [rot12, rot23] history): idempotent no-op!
-    const after4 = await mod.refreshOnlineTrustRoot({ pqcVerify: pqc });
+    const after4 = await mod.refreshOnlineTrustRoot();
     assert.equal(after4.trust.epoch, 3);
   } finally {
     globalThis.location = saved.location;
@@ -3093,12 +3232,10 @@ test('C2/C3: offline-installer fetches, verifies, binds, persists, and serves ke
       const buf = activeRoutes.get(p);
       return buf ? new Response(buf, { status: 200 }) : new Response(null, { status: 404 });
     },
-    pqcVerify: pqc,
     origin: 'https://os.test',
   });
   const installer = createOfflineInstaller({
     ...stores,
-    pqcVerify: pqc,
     fetch: async url => {
       const buf = activeRoutes.get(url);
       return buf ? new Response(buf, { status: 200 }) : new Response(null, { status: 404 });
@@ -3241,6 +3378,7 @@ test('Mediums/Lows: duplicate-key JSON rejection, strict typed range checks, pre
     protocol: { min: 2, max: 2 },
     schema: { min: 10, max: 10 },
     kernel_descriptor_sha384: '7'.repeat(96),
+    initramfs_descriptor_sha384: '8'.repeat(96),
     provenance: {},
   };
   validateReleaseV3Manifest(baseRelease);
@@ -3248,6 +3386,65 @@ test('Mediums/Lows: duplicate-key JSON rejection, strict typed range checks, pre
     assert.throws(() => validateReleaseV3Manifest({ ...baseRelease, protocol: badRange }));
     assert.throws(() => validateReleaseV3Manifest({ ...baseRelease, schema: badRange }));
     assert.throws(() => validateReleaseV3Manifest({ ...baseRelease, loader: { ...baseRelease.loader, host_adapter: badRange } }));
+  }
+
+  // 3b. Strict JSON integer grammar rejects decimal/exponent/-0/precision-loss tokens across ALL integer fields!
+  {
+    const baseTrustJson = JSON.stringify(t1.trust);
+    for (const badTok of ['3.0', '3e0', '3E0']) {
+      assert.throws(() => validateTrustV3(parseStrictJsonText(baseTrustJson.replace('"version":3', `"version":${badTok}`)), pqc));
+      assert.throws(() => releaseMod.validateTrustV3(releaseMod.parseStrictJsonText(baseTrustJson.replace('"version":3', `"version":${badTok}`)), pqc));
+    }
+    for (const badTok of ['1.0', '1e0', '1E0', '9007199254740993']) {
+      assert.throws(() => validateTrustV3(parseStrictJsonText(baseTrustJson.replace('"epoch":1', `"epoch":${badTok}`)), pqc));
+      assert.throws(() => releaseMod.validateTrustV3(releaseMod.parseStrictJsonText(baseTrustJson.replace('"epoch":1', `"epoch":${badTok}`)), pqc));
+    }
+    for (const badTok of ['0.0', '0e0', '1E2', '-0', '9007199254740993']) {
+      assert.throws(() => validateTrustV3(parseStrictJsonText(baseTrustJson.replace('"min_release_seq":0', `"min_release_seq":${badTok}`)), pqc));
+      assert.throws(() => releaseMod.validateTrustV3(releaseMod.parseStrictJsonText(baseTrustJson.replace('"min_release_seq":0', `"min_release_seq":${badTok}`)), pqc));
+    }
+    const baseRelJson = JSON.stringify({ ...baseRelease, release_seq: 5 });
+    for (const [orig, bad] of [
+      ['"version":3', '"version":3.0'],
+      ['"version":3', '"version":3e0'],
+      ['"release_seq":5', '"release_seq":5.0'],
+      ['"release_seq":5', '"release_seq":5e0'],
+      ['"release_seq":5', '"release_seq":1E2'],
+      ['"protocol":{"min":2,"max":2}', '"protocol":{"min":2.0,"max":2}'],
+      ['"schema":{"min":10,"max":10}', '"schema":{"min":10,"max":1e1}'],
+      ['"host_adapter":{"min":2,"max":2}', '"host_adapter":{"min":2E0,"max":2}'],
+    ]) {
+      assert.throws(() => validateReleaseV3Manifest(parseStrictJsonText(baseRelJson.replace(orig, bad))));
+    }
+    const baseKernelJson = JSON.stringify({
+      abi_version: 1, kind: 'os.wasm.kernel', name: 'os-wasm', version: '1', architecture: 'wasm32',
+      wasm_path: '/client_kernel_bg.wasm', sha384: '1'.repeat(96),
+    });
+    for (const badTok of ['1.0', '1e0', '1E0']) {
+      assert.throws(() => validateKernelDescriptorV3(parseStrictJsonText(baseKernelJson.replace('"abi_version":1', `"abi_version":${badTok}`))));
+    }
+    const baseImgJson = JSON.stringify({
+      format: 'os.image', version: 3, kind: 'boot', name: 'boot', revision: '1', abi: 1,
+      features: ['wasi-preview1'], level: 1, provenance: {},
+      entries: [{
+        path: '/index.html', uid: 0, gid: 0, mode: 420,
+        node: { type: 'file', sha384: EMPTY_SHA384, size: 0, chunk_size: CHUNK_SIZE_MIN, chunks: [] },
+      }],
+    });
+    validateImageV3Manifest(parseStrictJsonText(baseImgJson), 'boot');
+    for (const [orig, bad] of [
+      ['"version":3', '"version":3.0'],
+      ['"abi":1', '"abi":1e0'],
+      ['"level":1', '"level":1E0'],
+      ['"uid":0', '"uid":0.0'],
+      ['"uid":0', '"uid":-0'],
+      ['"gid":0', '"gid":0e0'],
+      ['"mode":420', '"mode":420.0'],
+      ['"size":0', '"size":0e0'],
+      [`"chunk_size":${CHUNK_SIZE_MIN}`, `"chunk_size":${CHUNK_SIZE_MIN}.0`],
+    ]) {
+      assert.throws(() => validateImageV3Manifest(parseStrictJsonText(baseImgJson.replace(orig, bad)), 'boot'));
+    }
   }
 
   // 4. Object-only bootstrap without raw trust bytes is rejected (no JSON.stringify synthesis)!
@@ -3265,7 +3462,6 @@ test('Mediums/Lows: duplicate-key JSON rejection, strict typed range checks, pre
     rel.routes.delete('/boot/trust.json');
     const installer = createOfflineInstaller({
       ...stores,
-      pqcVerify: pqc,
       fetch: async url => {
         const buf = rel.routes.get(url);
         return buf ? new Response(buf, { status: 200 }) : new Response(null, { status: 404 });
@@ -3274,7 +3470,7 @@ test('Mediums/Lows: duplicate-key JSON rejection, strict typed range checks, pre
     await assert.rejects(installer.install(rel.releaseId), /exact raw trust bytes/);
   }
 
-  // 5. SW fails closed on ordinary IDB state read errors for /boot/* and top-level entry routes (never falls through to network)!
+  // 5. SW fails closed on ordinary IDB state read errors for /boot/*, root verifier URLs, and top-level entry routes!
   {
     let networkCalled = false;
     const swFetch = createOfflineSwHandler({
@@ -3282,12 +3478,19 @@ test('Mediums/Lows: duplicate-key JSON rejection, strict typed range checks, pre
       opfs: buildMemoryStores().opfs,
       cachesApi: null,
       fetchFn: async () => { networkCalled = true; return new Response('origin-ok', { status: 200 }); },
-      pqcVerify: pqc,
       origin: 'https://os.test',
     });
     const relAsset = await swFetch(new Request(`https://os.test/boot/releases/${'a'.repeat(96)}/assets/index.html`));
     assert.equal(relAsset.status, 409);
     assert.equal(networkCalled, false, 'SW must not fall back to network on IDB read error for /boot/*');
+
+    const rootJs = await swFetch(new Request('https://os.test/pqc-verify.js'));
+    assert.equal(rootJs.status, 409);
+    assert.equal(networkCalled, false, 'SW must fail closed on IDB read error for /pqc-verify.js');
+
+    const rootWasm = await swFetch(new Request('https://os.test/pqc_verify_bg.wasm'));
+    assert.equal(rootWasm.status, 409);
+    assert.equal(networkCalled, false, 'SW must fail closed on IDB read error for /pqc_verify_bg.wasm');
 
     const navHome = await swFetch({ url: 'https://os.test/', method: 'GET', mode: 'navigate', headers: new Headers() });
     assert.equal(navHome.status, 503);
@@ -3299,30 +3502,46 @@ test('Mediums/Lows: duplicate-key JSON rejection, strict typed range checks, pre
     assert.equal(networkCalled, true);
   }
 
-  // 6. Promise-cache retry fix in BOTH release.js (loadPqcVerify) AND offline-installer.js (ensurePqcVerify):
-  //    transient failure clears cached promise so subsequent retry succeeds!
+  // 6. Promise-cache retry fix in BOTH release.js (loadPqcVerify + outer verifyRelease) AND
+  //    offline-installer.js (ensurePqcVerify) using REAL esbuild-compiled bundles (zero test overrides)!
   {
-    const freshRelease = await import(`../web/release.js?test=${sequence++}`);
+    const esbuildMod = await loadEsbuild();
+    const realJsSha = sha384(PQC_JS_BYTES);
+    const realWasmSha = sha384(PQC_WASM_BYTES);
+    const compileFresh = async entry => {
+      const built = await esbuildMod.build({
+        absWorkingDir: ROOT,
+        entryPoints: [entry],
+        bundle: true,
+        format: 'esm',
+        minify: true,
+        write: false,
+        define: {
+          __OS_PQC_VERIFY_JS_V__: JSON.stringify(''),
+          __OS_PQC_VERIFY_WASM_V__: JSON.stringify(''),
+          __OS_PQC_VERIFY_JS_SHA384__: JSON.stringify(realJsSha),
+          __OS_PQC_VERIFY_WASM_SHA384__: JSON.stringify(realWasmSha),
+          __OS_SW_HAS_BUNDLED_PQC_GLUE__: 'false',
+        },
+      });
+      return import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text, 'utf8').toString('base64')}`);
+    };
+
+    const freshRelease = await compileFresh('web/release.js');
     let attemptsR = 0;
-    const pins = { jsSha384: sha384(PQC_JS_BYTES), wasmSha384: sha384(PQC_WASM_BYTES) };
     const fetchR = async url => {
       attemptsR++;
       if (attemptsR <= 2) throw new Error('transient network drop');
       return new Response(String(url).includes('wasm') ? PQC_WASM_BYTES : PQC_JS_BYTES, { status: 200 });
     };
     await assert.rejects(
-      freshRelease.loadPqcVerify({ forceBrowserLoader: true, testPqcVerifyPins: pins, fetch: fetchR }),
+      freshRelease.loadPqcVerify({ fetch: fetchR }),
       /transient network drop/,
     );
-    const recoveredR = await freshRelease.loadPqcVerify({
-      forceBrowserLoader: true,
-      testPqcVerifyPins: pins,
-      fetch: fetchR,
-      importVerifiedJs: async () => ({ default: async () => {}, retriedOk: true }),
-    });
-    assert.equal(recoveredR.retriedOk, true);
+    const recoveredR = await freshRelease.loadPqcVerify({ fetch: fetchR });
+    assert.equal(recoveredR.key_id_hex(ALG_ML_DSA_87, REL_KEY_A.rawPub), REL_KEY_A.id);
 
-    const freshInstaller = await import(`../web/kernel/offline-installer.js?test=${sequence++}`);
+    const freshInstaller = await compileFresh('web/kernel/offline-installer.js');
     let attemptsI = 0;
     const fetchI = async url => {
       attemptsI++;
@@ -3330,16 +3549,29 @@ test('Mediums/Lows: duplicate-key JSON rejection, strict typed range checks, pre
       return new Response(String(url).includes('wasm') ? PQC_WASM_BYTES : PQC_JS_BYTES, { status: 200 });
     };
     await assert.rejects(
-      freshInstaller.ensurePqcVerify({ forceBrowserLoader: true, testPqcVerifyPins: pins, fetchFn: fetchI }),
+      freshInstaller.ensurePqcVerify({ fetchFn: fetchI }),
       /transient sw network drop/,
     );
-    const recoveredI = await freshInstaller.ensurePqcVerify({
-      forceBrowserLoader: true,
-      testPqcVerifyPins: pins,
-      fetchFn: fetchI,
-      importVerifiedJs: async () => ({ default: async () => {}, retriedOk: true }),
-    });
-    assert.equal(recoveredI.retriedOk, true);
+    const recoveredI = await freshInstaller.ensurePqcVerify({ fetchFn: fetchI });
+    assert.equal(recoveredI.key_id_hex(ALG_ML_DSA_87, REL_KEY_A.rawPub), REL_KEY_A.id);
+
+    // Outer verifyRelease() clears rejected promise so subsequent retry succeeds cleanly!
+    const f = await releaseJsFixture();
+    const origFetch = globalThis.fetch;
+    let firstCall = true;
+    globalThis.fetch = async (...args) => {
+      if (firstCall) {
+        firstCall = false;
+        throw new Error('transient boot entries outage');
+      }
+      return origFetch(...args);
+    };
+    try {
+      await assert.rejects(f.verifyRelease(), /transient boot entries outage/);
+      await f.verifyRelease();
+    } finally {
+      f.close();
+    }
   }
 
   // 7. Synchronous WASI XHR (web/wasi/process.js sendSync) attaches X-OS-Release for 96-hex v3 releaseId!
@@ -3407,4 +3639,981 @@ test('Mediums/Lows: duplicate-key JSON rejection, strict typed range checks, pre
       globalThis.onmessage = savedOnMsg;
     }
   }
+});
+
+// ============================================================================
+// 6. Wave B Final Codex Audit Remediations (F1/H2, B2, B3-page, H1-reboot, H3/F4)
+// ============================================================================
+
+test('H2 / F1: offline-installer fetches, verifies, binds, persists, serves initramfs.{json,sig}, tracks initramfsSigner revocation, and exposes initramfsDescText/initramfsSigText', async () => {
+  const trust1 = makeTrustV3({
+    epoch: 1,
+    minReleaseSeq: 0,
+    rootMldsa: [ROOT_ML_1],
+    rootSlh: [ROOT_SLH_1],
+    releaseKeys: [REL_KEY_A, REL_KEY_B, REL_KEY_REVOKED],
+    revoked: [REL_KEY_REVOKED.id],
+  });
+  // Release signed by REL_KEY_A, initramfs descriptor specifically signed by REL_KEY_B so we can test
+  // revoking ONLY initramfsSigner!
+  const good = makeSignedReleaseV3Bundle('f1-good', {
+    releaseKey: REL_KEY_A,
+    trustPack: trust1,
+    releaseSeq: 1,
+    mutate: ctx => { ctx.initramfsKey = REL_KEY_B; },
+  });
+  const stores = buildMemoryStores();
+  let activeRoutes = good.routes;
+  const swFetch = createOfflineSwHandler({
+    stateStore: stores.stateStore,
+    opfs: stores.opfs,
+    cachesApi: makeMemoryCachesApi(stores.cacheStore),
+    fetchFn: async req => {
+      const p = new URL(typeof req === 'string' ? req : req.url, 'https://os.test').pathname;
+      const buf = activeRoutes.get(p);
+      return buf ? new Response(buf, { status: 200 }) : new Response(null, { status: 404 });
+    },
+    origin: 'https://os.test',
+  });
+  const installer = createOfflineInstaller({
+    ...stores,
+    fetch: async url => {
+      const buf = activeRoutes.get(url);
+      return buf ? new Response(buf, { status: 200 }) : new Response(null, { status: 404 });
+    },
+  });
+
+  await installer.install(good.releaseId);
+  const verified = await installer.verifyInstalledOffline(good.releaseId);
+  assert.equal(verified.initramfsDescText, good.initramfsDescBuf.toString('utf8'));
+  assert.equal(verified.initramfsSigText, good.initramfsSigBuf.toString('utf8'));
+
+  const booted = await installer.resolveInstalledForBoot({ generation: good.releaseId });
+  assert.equal(booted.initramfsDescText, good.initramfsDescBuf.toString('utf8'));
+  assert.equal(booted.initramfsSigText, good.initramfsSigBuf.toString('utf8'));
+
+  // Persisted in OPFS and served by SW at /boot/releases/<id>/initramfs.{json,sig}!
+  assert.ok(await stores.opfs.readFile(`os-releases/releases/${good.releaseId}/initramfs.json`));
+  assert.ok(await stores.opfs.readFile(`os-releases/releases/${good.releaseId}/initramfs.sig`));
+  const iJsonRes = await swFetch(new Request(`https://os.test/boot/releases/${good.releaseId}/initramfs.json`));
+  assert.equal(iJsonRes.status, 200);
+  assert.equal(await iJsonRes.text(), good.initramfsDescBuf.toString('utf8'));
+  const iSigRes = await swFetch(new Request(`https://os.test/boot/releases/${good.releaseId}/initramfs.sig`));
+  assert.equal(iSigRes.status, 200);
+  assert.equal(await iSigRes.text(), good.initramfsSigBuf.toString('utf8'));
+
+  // Negative F1 cases MUST ALL be rejected!
+  const badInitramfsCases = [
+    ['missing initramfs_descriptor_sha384', makeSignedReleaseV3Bundle('f1-no-field', {
+      releaseKey: REL_KEY_A, trustPack: trust1,
+      mutate: ctx => { ctx.mutateReleaseObj = r => { delete r.initramfs_descriptor_sha384; }; },
+    })],
+    ['missing initramfs.sig route', makeSignedReleaseV3Bundle('f1-no-sig', {
+      releaseKey: REL_KEY_A, trustPack: trust1,
+      mutate: ctx => { ctx.postMutate = ({ routes, releaseId }) => { routes.delete(`/boot/releases/${releaseId}/initramfs.sig`); }; },
+    })],
+    ['raw \\0asm initramfs binary', makeSignedReleaseV3Bundle('f1-raw-wasm', {
+      releaseKey: REL_KEY_A, trustPack: trust1,
+      mutate: ctx => { ctx.customInitramfsDescBytes = Buffer.from('\0asm\x01\0\0\0raw-initramfs'); },
+    })],
+    ['wrong signing domain (os.release.v3)', makeSignedReleaseV3Bundle('f1-wrong-domain', {
+      releaseKey: REL_KEY_A, trustPack: trust1,
+      mutate: ctx => {
+        ctx.postMutate = ({ routes, releaseId, initramfsDescBuf }) => {
+          routes.set(`/boot/releases/${releaseId}/initramfs.sig`, Buffer.from(JSON.stringify(signDetachedV3(REL_KEY_A, SIGNING_DOMAIN_RELEASE_V3, initramfsDescBuf))));
+        };
+      },
+    })],
+    ['revoked initramfs signer', makeSignedReleaseV3Bundle('f1-revoked-signer', {
+      releaseKey: REL_KEY_A, trustPack: trust1,
+      mutate: ctx => { ctx.initramfsKey = REL_KEY_REVOKED; },
+    })],
+    ['wrong kind (os.wasm.kernel instead of os.wasm.initramfs)', makeSignedReleaseV3Bundle('f1-wrong-kind', {
+      releaseKey: REL_KEY_A, trustPack: trust1,
+      mutate: ctx => { ctx.mutateInitramfsDesc = d => { d.kind = 'os.wasm.kernel'; }; },
+    })],
+    ['wrong architecture (x86_64)', makeSignedReleaseV3Bundle('f1-wrong-arch', {
+      releaseKey: REL_KEY_A, trustPack: trust1,
+      mutate: ctx => { ctx.mutateInitramfsDesc = d => { d.architecture = 'x86_64'; }; },
+    })],
+    ['mismatched initramfs sha384', makeSignedReleaseV3Bundle('f1-wrong-sha', {
+      releaseKey: REL_KEY_A, trustPack: trust1,
+      mutate: ctx => { ctx.mutateInitramfsDesc = d => { d.sha384 = 'c'.repeat(96); }; },
+    })],
+    ['digest mismatch between manifest.initramfs_descriptor_sha384 and initramfs.json', makeSignedReleaseV3Bundle('f1-desc-digest-mismatch', {
+      releaseKey: REL_KEY_A, trustPack: trust1,
+      mutate: ctx => { ctx.initramfsDescShaOverride = 'b'.repeat(96); },
+    })],
+  ];
+  for (const [label, bad] of badInitramfsCases) {
+    activeRoutes = bad.routes;
+    await assert.rejects(installer.install(bad.releaseId), undefined, `expected F1 rejection for ${label}`);
+  }
+
+  // Revoking ONLY REL_KEY_B (initramfsSigner) via dual-signed rotation MUST immediately revoke the generation!
+  const trust2 = makeTrustV3({
+    epoch: 2,
+    minReleaseSeq: 0,
+    rootMldsa: [ROOT_ML_1],
+    rootSlh: [ROOT_SLH_1],
+    releaseKeys: [REL_KEY_A, REL_KEY_B, REL_KEY_REVOKED],
+    revoked: [REL_KEY_REVOKED.id, REL_KEY_B.id],
+  });
+  const rot12 = makeDualSignedRotation({
+    prevRawBytes: trust1.rawBytes,
+    nextRawBytes: trust2.rawBytes,
+    epoch: 2,
+    rootMldsaKey: ROOT_ML_1,
+    rootSlhKey: ROOT_SLH_1,
+  });
+  await installer.applyTrustRotation(rot12.payloadBytes, rot12.signature);
+  await assert.rejects(installer.verifyInstalledOffline(good.releaseId), /revoked/);
+  const revokedSwRes = await swFetch(new Request(`https://os.test/boot/releases/${good.releaseId}/initramfs.json`));
+  assert.equal(revokedSwRes.status, 409, 'SW must reject generation whose initramfsSigner was revoked');
+  assert.throws(() => validateInitramfsDescriptorV3(parseStrictJsonText(JSON.stringify({
+    abi_version: 1, kind: 'os.wasm.initramfs', name: 'initramfs-os', version: '1', architecture: 'wasm32',
+    wasm_path: '/usr/bin/early_init.wasm', sha384: 'a'.repeat(96),
+  }).replace('"abi_version":1', '"abi_version":1e0'))));
+});
+
+test('B3 (page): verifyRelease() re-reads committed IDB trust AFTER awaiting network I/O (both absent->present AND concurrent epoch rotation)', async () => {
+  const trustA = makeTrustV3({
+    epoch: 1, minReleaseSeq: 0,
+    rootMldsa: [ROOT_ML_1], rootSlh: [ROOT_SLH_1],
+    releaseKeys: [REL_KEY_A], revoked: [],
+  });
+  const trustOther = makeTrustV3({
+    epoch: 1, minReleaseSeq: 0,
+    rootMldsa: [ROOT_ML_2], rootSlh: [ROOT_SLH_2],
+    releaseKeys: [REL_KEY_B], revoked: [],
+  });
+  const trustA_E2 = makeTrustV3({
+    epoch: 2, minReleaseSeq: 5,
+    rootMldsa: [ROOT_ML_1], rootSlh: [ROOT_SLH_1],
+    releaseKeys: [REL_KEY_A], revoked: [],
+  });
+
+  const makeMockIdb = getStored => ({
+    open() {
+      const req = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null, onblocked: null };
+      queueMicrotask(() => {
+        req.result = {
+          objectStoreNames: { contains: () => true },
+          transaction(_store, mode, opts) {
+            const tx = { durability: opts?.durability ?? 'strict', oncomplete: null, onerror: null, onabort: null, abort() {} };
+            return {
+              get durability() { return tx.durability; },
+              set oncomplete(fn) { tx.oncomplete = fn; },
+              set onerror(fn) { tx.onerror = fn; },
+              set onabort(fn) { tx.onabort = fn; },
+              abort() { tx.abort(); },
+              objectStore() {
+                return {
+                  get() {
+                    const g = { result: undefined, error: null, onsuccess: null, onerror: null };
+                    queueMicrotask(() => {
+                      const val = getStored();
+                      g.result = val === undefined ? undefined : structuredClone(val);
+                      g.onsuccess?.();
+                      if (mode === 'readonly') tx.oncomplete?.();
+                    });
+                    return g;
+                  },
+                  put() { queueMicrotask(() => tx.oncomplete?.()); },
+                };
+              },
+            };
+          },
+          close() {},
+        };
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  });
+
+  // Case A: IDB is initially empty when verifyRelease() starts; WHILE awaiting manifest.json,
+  // another tab commits trustOther (different root, only REL_KEY_B). verifyRelease() MUST
+  // observe trustOther post-await and REJECT REL_KEY_A's manifest (never authorize against stale empty IDB)!
+  {
+    const rel = makeSignedReleaseV3Bundle('b3-page-absent', { releaseKey: REL_KEY_A, trustPack: trustA, releaseSeq: 1 });
+    let idbState = undefined;
+    const saved = {
+      location: globalThis.location,
+      fetch: globalThis.fetch,
+      flag: globalThis.__osReleaseFetch,
+      indexedDB: globalThis.indexedDB,
+    };
+    try {
+      globalThis.indexedDB = makeMockIdb(() => idbState);
+      globalThis.location = {
+        pathname: `/boot/releases/${rel.releaseId}/assets/index.html`,
+        href: `https://os.test/boot/releases/${rel.releaseId}/assets/index.html`,
+        origin: 'https://os.test',
+      };
+      globalThis.fetch = async input => {
+        const path = new URL(input instanceof Request ? input.url : input, 'https://os.test').pathname;
+        if (path.endsWith('/manifest.json')) {
+          // Concurrent tab commits trustOther into IDB while we await manifest.json!
+          idbState = {
+            format: 'os.offline.state',
+            version: 3,
+            revision: 1,
+            active: null,
+            previous: null,
+            activeBootVerified: false,
+            bootAttempts: 0,
+            trustRoot: {
+              format: 'os.trust.head',
+              version: 3,
+              rawTrustB64: trustOther.rawB64,
+              trust: structuredClone(trustOther.trust),
+              minReleaseSeq: 0,
+              requireExplicitSeq: false,
+              maxInstalledSeq: 0,
+              releaseSeqs: {},
+            },
+            generations: {},
+          };
+        }
+        const buf = rel.routes.get(path);
+        return buf ? new Response(buf, { status: 200 }) : new Response(null, { status: 404 });
+      };
+      delete globalThis.__osReleaseFetch;
+      const mod = await import(`../web/release.js?test=${sequence++}`);
+      await assert.rejects(mod.verifyRelease(), /Unsigned trust mutation rejected|not trusted/);
+    } finally {
+      globalThis.location = saved.location;
+      globalThis.fetch = saved.fetch;
+      globalThis.__osReleaseFetch = saved.flag;
+      globalThis.indexedDB = saved.indexedDB;
+    }
+  }
+
+  // Case B: IDB initially has trustA (epoch 1, min_release_seq=0); WHILE awaiting signature.json,
+  // another tab commits trustA_E2 (epoch 2, min_release_seq=5). verifyRelease() MUST observe
+  // epoch 2 post-await and REJECT the retired seq 1 release (even when /boot/entries served epoch 1)!
+  {
+    const rel = makeSignedReleaseV3Bundle('b3-page-stale-e1', { releaseKey: REL_KEY_A, trustPack: trustA, releaseSeq: 1 });
+    let idbState = {
+      format: 'os.offline.state',
+      version: 3,
+      revision: 1,
+      active: null,
+      previous: null,
+      activeBootVerified: false,
+      bootAttempts: 0,
+      trustRoot: {
+        format: 'os.trust.head',
+        version: 3,
+        rawTrustB64: trustA.rawB64,
+        trust: structuredClone(trustA.trust),
+        minReleaseSeq: 0,
+        requireExplicitSeq: false,
+        maxInstalledSeq: 0,
+        releaseSeqs: {},
+      },
+      generations: {},
+    };
+    const saved = {
+      location: globalThis.location,
+      fetch: globalThis.fetch,
+      flag: globalThis.__osReleaseFetch,
+      indexedDB: globalThis.indexedDB,
+    };
+    try {
+      globalThis.indexedDB = makeMockIdb(() => idbState);
+      globalThis.location = {
+        pathname: `/boot/releases/${rel.releaseId}/assets/index.html`,
+        href: `https://os.test/boot/releases/${rel.releaseId}/assets/index.html`,
+        origin: 'https://os.test',
+      };
+      globalThis.fetch = async input => {
+        const path = new URL(input instanceof Request ? input.url : input, 'https://os.test').pathname;
+        if (path.endsWith('/signature.json')) {
+          // Concurrent tab rotates IDB to epoch 2 (min_release_seq=5) while we await signature.json!
+          idbState = {
+            ...idbState,
+            revision: 2,
+            trustRoot: {
+              ...idbState.trustRoot,
+              rawTrustB64: trustA_E2.rawB64,
+              trust: structuredClone(trustA_E2.trust),
+              minReleaseSeq: 5,
+              requireExplicitSeq: true,
+            },
+          };
+        }
+        const buf = rel.routes.get(path);
+        return buf ? new Response(buf, { status: 200 }) : new Response(null, { status: 404 });
+      };
+      delete globalThis.__osReleaseFetch;
+      const mod = await import(`../web/release.js?test=${sequence++}`);
+      await assert.rejects(mod.verifyRelease(), /Unsigned trust mutation rejected|min_release_seq/);
+    } finally {
+      globalThis.location = saved.location;
+      globalThis.fetch = saved.fetch;
+      globalThis.__osReleaseFetch = saved.flag;
+      globalThis.indexedDB = saved.indexedDB;
+    }
+  }
+});
+
+test('B2 + H1 + H3/F4: client.js authenticates Release v3 + client_kernel_bg.wasm BEFORE wasm_bindgen, locks unsigned dev gate to loopback, strips boot_cowfs_root caller opts, enforces post-boot IDB floor on reboot, and handles set_trust', async () => {
+  const esbuildMod = await loadEsbuild();
+  const realJsSha = sha384(PQC_JS_BYTES);
+  const realWasmSha = sha384(PQC_WASM_BYTES);
+
+  // 1. Direct authenticateOnlineReleaseV3 + verifyReleaseArtifactsAgainstTrust checks (including duplicate-key /boot/entries!).
+  {
+    const trust1 = makeTrustV3({
+      epoch: 1, minReleaseSeq: 0,
+      rootMldsa: [ROOT_ML_1], rootSlh: [ROOT_SLH_1],
+      releaseKeys: [REL_KEY_A], revoked: [],
+    });
+    const trust2 = makeTrustV3({
+      epoch: 2, minReleaseSeq: 5,
+      rootMldsa: [ROOT_ML_1], rootSlh: [ROOT_SLH_1],
+      releaseKeys: [REL_KEY_A], revoked: [],
+    });
+    const rel = makeSignedReleaseV3Bundle('b2-direct', { releaseKey: REL_KEY_A, trustPack: trust1, releaseSeq: 1 });
+    const mod = await import(`../web/release.js?test=${sequence++}`);
+    const auth = await mod.authenticateOnlineReleaseV3(rel.releaseId, {
+      indexedDB: null,
+      fetch: async url => {
+        const buf = rel.routes.get(url);
+        return buf ? new Response(buf, { status: 200 }) : new Response(null, { status: 404 });
+      },
+    });
+    assert.equal(auth.releaseId, rel.releaseId);
+    assert.equal(auth.kernelText, rel.kernelBuf.toString('utf8'));
+    assert.equal(auth.initramfsDescText, rel.initramfsDescBuf.toString('utf8'));
+    assert.equal(auth.initramfsSigText, rel.initramfsSigBuf.toString('utf8'));
+
+    // Duplicate JSON key in /boot/entries MUST be rejected (Medium client.js:1171 fix)!
+    const dupRoutes = new Map(rel.routes);
+    dupRoutes.set('/boot/entries', Buffer.from(
+      `{"format":"os.boot","version":99,"version":3,"protocol":2,"schema":10,"default":"${rel.releaseId}","trust":${trust1.rawBytes.toString('utf8')},"trust_b64":"${trust1.rawB64}"}`,
+    ));
+    await assert.rejects(
+      mod.authenticateOnlineReleaseV3(rel.releaseId, {
+        indexedDB: null,
+        fetch: async url => {
+          const buf = dupRoutes.get(url);
+          return buf ? new Response(buf, { status: 200 }) : new Response(null, { status: 404 });
+        },
+      }),
+      /Duplicate JSON key/,
+    );
+
+    // H1 warm-reboot re-verification succeeds at epoch 1, fails closed at epoch 2 (min_release_seq=5)!
+    await mod.verifyReleaseArtifactsAgainstTrust({
+      releaseId: rel.releaseId,
+      releaseText: auth.releaseText,
+      releaseSigText: auth.releaseSigText,
+      kernelText: auth.kernelText,
+      kernelSigText: auth.kernelSigText,
+      initramfsDescText: auth.initramfsDescText,
+      initramfsSigText: auth.initramfsSigText,
+      trustText: trust1.rawBytes.toString('utf8'),
+    });
+    await assert.rejects(
+      mod.verifyReleaseArtifactsAgainstTrust({
+        releaseId: rel.releaseId,
+        releaseText: auth.releaseText,
+        releaseSigText: auth.releaseSigText,
+        kernelText: auth.kernelText,
+        kernelSigText: auth.kernelSigText,
+        initramfsDescText: auth.initramfsDescText,
+        initramfsSigText: auth.initramfsSigText,
+        trustText: trust2.rawBytes.toString('utf8'),
+      }),
+      /min_release_seq/,
+    );
+  }
+
+  // 2. Compile REAL web/kernel/client.js IIFE (matching scripts/build.mjs!) and execute it in a VM worker!
+  const clientBuild = await esbuildMod.build({
+    absWorkingDir: ROOT,
+    entryPoints: ['web/kernel/client.js'],
+    bundle: true,
+    format: 'iife',
+    minify: false,
+    write: false,
+    define: {
+      __OS_BUILD_ASSET_SIZES__: JSON.stringify({}),
+      __OS_CLIENT_KERNEL_JS_V__: JSON.stringify(''),
+      __OS_CLIENT_KERNEL_WASM_V__: JSON.stringify(''),
+      __OS_EXECUTOR_HOST_V__: JSON.stringify(''),
+      __OS_WS_HOST_V__: JSON.stringify(''),
+      __OS_LOGIN_SESSION_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_JS_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_WASM_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_JS_SHA384__: JSON.stringify(realJsSha),
+      __OS_PQC_VERIFY_WASM_SHA384__: JSON.stringify(realWasmSha),
+      __OS_SW_HAS_BUNDLED_PQC_GLUE__: 'false',
+      'import.meta.url': 'self.location.href',
+    },
+  });
+  // Replace dynamic `import(asset('/offline-installer.js'))` with a VM bridge hook so our worker VM
+  // can exercise the exact real client.js code offline without hitting the filesystem URL loader.
+  const clientCode = clientBuild.outputFiles[0].text.replaceAll('import(', '__vmDynamicImport(');
+  assert.equal(clientCode.includes('__osTestPqcVerifyPins'), false, 'client-kernel.js has no __osTestPqcVerifyPins');
+  assert.equal(clientCode.includes('__osPqcVerifyGlue'), false, 'client-kernel.js has no __osPqcVerifyGlue');
+
+  const compiledInstallerBuild = await esbuildMod.build({
+    absWorkingDir: ROOT,
+    entryPoints: ['web/kernel/offline-installer.js'],
+    bundle: true,
+    format: 'esm',
+    minify: true,
+    write: false,
+    define: {
+      __OS_PQC_VERIFY_JS_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_WASM_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_JS_SHA384__: JSON.stringify(realJsSha),
+      __OS_PQC_VERIFY_WASM_SHA384__: JSON.stringify(realWasmSha),
+      __OS_SW_HAS_BUNDLED_PQC_GLUE__: 'false',
+    },
+  });
+  const compiledInstallerMod = await import(
+    `data:text/javascript;base64,${Buffer.from(compiledInstallerBuild.outputFiles[0].text, 'utf8').toString('base64')}`,
+  );
+
+  async function runClientWorkerHarness({
+    href,
+    routes,
+    getIdbState,
+    setIdbState,
+    withTestStores = false,
+  }) {
+    let wasmBindgenCalls = [];
+    let setTrustCalls = [];
+    let setAllowUnsignedCalls = [];
+    let bootCowfsRootCalls = [];
+    let onMessageHandler = null;
+    let vmJsonParse = JSON.parse;
+
+    const fakeIdb = getIdbState
+      ? {
+          open() {
+            const req = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null, onblocked: null };
+            queueMicrotask(() => {
+              req.result = {
+                objectStoreNames: { contains: () => true },
+                transaction(_store, mode, opts) {
+                  const tx = { durability: opts?.durability ?? 'strict', oncomplete: null, onerror: null, onabort: null, abort() {} };
+                  return {
+                    get durability() { return tx.durability; },
+                    set oncomplete(fn) { tx.oncomplete = fn; },
+                    set onerror(fn) { tx.onerror = fn; },
+                    set onabort(fn) { tx.onabort = fn; },
+                    abort() { tx.abort(); },
+                    objectStore() {
+                      return {
+                        get() {
+                          const g = { result: undefined, error: null, onsuccess: null, onerror: null };
+                          queueMicrotask(() => {
+                            const val = getIdbState();
+                            g.result = val === undefined ? undefined : vmJsonParse(JSON.stringify(val));
+                            g.onsuccess?.();
+                            if (mode === 'readonly') tx.oncomplete?.();
+                          });
+                          return g;
+                        },
+                        put(val) {
+                          setIdbState?.(JSON.parse(JSON.stringify(val)));
+                          queueMicrotask(() => tx.oncomplete?.());
+                        },
+                      };
+                    },
+                  };
+                },
+                close() {},
+              };
+              req.onsuccess?.();
+            });
+            return req;
+          },
+        }
+      : undefined;
+
+    class MockKernel {
+      constructor() {}
+      set_trust(json) { setTrustCalls.push(json); }
+      set_allow_unsigned_oci_dev(v) { setAllowUnsignedCalls.push(v); }
+      async boot_vfs() { return JSON.stringify({ ok: true }); }
+      async stage0_inspect() { return JSON.stringify({ should_show_menu: false, entries: [], loader: {} }); }
+      async boot_cowfs_root(_store, _prof, optsJson) {
+        const parsed = optsJson ? JSON.parse(optsJson) : {};
+        bootCowfsRootCalls.push(parsed);
+        return JSON.stringify({ stage: 'stage2', mounted_root: { volume_uuid: 'v-1' } });
+      }
+      async init() { return JSON.stringify({ ok: true }); }
+      boot_status() { return JSON.stringify({ stage: 'stage2' }); }
+      authorize_machine_reboot() {}
+      async machine_init_action() { return JSON.stringify({ boot: 'b-1', services: [] }); }
+      async login_session_action() { return JSON.stringify({ sessions: [] }); }
+      workspace_credentials() { return JSON.stringify({ uid: 0 }); }
+      cloud_status() { return JSON.stringify({ signed_in: false }); }
+    }
+    const wasmBindgenFn = async arg => {
+      wasmBindgenCalls.push(arg);
+    };
+    wasmBindgenFn.Kernel = MockKernel;
+
+    const fakeTestStores = {
+      bootProfileStore: {
+        async load() { return defaultBootProfile(); },
+        async withProvisionLock(fn) { return fn(); },
+        async claimVolumeUuid(id) { return { won: true, volumeUuid: id, profile: defaultBootProfile() }; },
+      },
+      cowfsStore: { async listVolumes() { return []; } },
+    };
+
+    const sandbox = {
+      location: new URL(href),
+      crypto: webcrypto,
+      WebAssembly,
+      TextEncoder,
+      TextDecoder,
+      Headers,
+      Request,
+      Response,
+      URL,
+      URLSearchParams,
+      AbortController,
+      Blob,
+      Uint8Array,
+      Int8Array,
+      ArrayBuffer,
+      FinalizationRegistry,
+      BroadcastChannel: undefined,
+      structuredClone: v => vmJsonParse(JSON.stringify(v)),
+      console,
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 0,
+      clearInterval() {},
+      addEventListener() {},
+      removeEventListener() {},
+      indexedDB: fakeIdb,
+      navigator: {},
+      importScripts() {},
+      wasm_bindgen: wasmBindgenFn,
+      __osTestStores: withTestStores ? fakeTestStores : undefined,
+      __vmDynamicImport: async spec => {
+        const s = String(spec);
+        if (s.includes('offline-installer.js')) {
+          return {
+            createOfflineInstaller: () => ({
+              async getState() {
+                const st = getIdbState?.();
+                return st ? vmJsonParse(JSON.stringify(st)) : { format: 'os.offline.state', version: 3, active: null, previous: null, trustRoot: null, generations: {} };
+              },
+            }),
+          };
+        }
+        if (s.startsWith('blob:')) {
+          // Verified Blob URL import in browser path -> load real pqc-verify.js from verified bytes!
+          const bytes = blobRegistry.get(s);
+          return import(`data:text/javascript;base64,${Buffer.from(bytes).toString('base64')}`);
+        }
+        if (s.includes('executor-host.js')) {
+          return { async resetMountHost() {}, async reconcile() {} };
+        }
+        if (s.includes('login-session.js')) {
+          return {
+            LoginCoordinator: class MockLoginCoordinator {
+              async reset() {}
+              async tick() {}
+              async call() { return {}; }
+              current() { return null; }
+            },
+          };
+        }
+        return compiledInstallerMod;
+      },
+      fetch: async input => {
+        const p = new URL(input instanceof Request ? input.url : String(input), href).pathname;
+        if (p.endsWith('/pqc-verify.js')) return new Response(PQC_JS_BYTES, { status: 200, headers: { 'Content-Type': 'application/javascript' } });
+        if (p.endsWith('/pqc_verify_bg.wasm')) return new Response(PQC_WASM_BYTES, { status: 200, headers: { 'Content-Type': 'application/wasm' } });
+        const buf = routes.get(p);
+        return buf ? new Response(buf, { status: 200 }) : new Response(null, { status: 404 });
+      },
+      onmessage: null,
+      postMessage(msg) {
+        if (msg && msg.id != null && responses.has(msg.id)) {
+          const { resolve, reject } = responses.get(msg.id);
+          responses.delete(msg.id);
+          if ('err' in msg) {
+            reject(Object.assign(new Error(msg.err?.detail ?? msg.err?.errno ?? 'rpc error'), msg.err));
+          } else {
+            resolve(msg.ok);
+          }
+        }
+      },
+    };
+    const responses = new Map();
+    let reqId = 1;
+    const blobRegistry = new Map();
+    let blobSeq = 1;
+    sandbox.URL = Object.assign(function (...a) { return new URL(...a); }, URL, {
+      createObjectURL(blob) {
+        const u = `blob:https://os.test/${blobSeq++}`;
+        // Capture exact bytes synchronously via our Blob wrapper below
+        blobRegistry.set(u, blob.__rawBytes);
+        return u;
+      },
+      revokeObjectURL(u) { blobRegistry.delete(u); },
+    });
+    sandbox.Blob = class MockBlob {
+      constructor(parts) {
+        const bufs = parts.map(p => (p instanceof Uint8Array ? p : Buffer.from(String(p))));
+        this.__rawBytes = Buffer.concat(bufs);
+      }
+    };
+    sandbox.self = sandbox;
+    sandbox.globalThis = sandbox;
+
+    const ctx = vm.createContext(sandbox);
+    vmJsonParse = vm.runInContext('JSON.parse', ctx);
+    vm.runInContext(clientCode, ctx);
+    onMessageHandler = sandbox.onmessage;
+
+    const rpc = (type, args = {}) => new Promise((resolve, reject) => {
+      const id = reqId++;
+      responses.set(id, { resolve, reject });
+      onMessageHandler({ data: { v: 2, id, type, args } });
+    });
+
+    return { rpc, wasmBindgenCalls, setTrustCalls, setAllowUnsignedCalls, bootCowfsRootCalls };
+  }
+
+  const trust1 = makeTrustV3({
+    epoch: 1, minReleaseSeq: 0,
+    rootMldsa: [ROOT_ML_1], rootSlh: [ROOT_SLH_1],
+    releaseKeys: [REL_KEY_A], revoked: [],
+  });
+  const trust2 = makeTrustV3({
+    epoch: 2, minReleaseSeq: 5,
+    rootMldsa: [ROOT_ML_1], rootSlh: [ROOT_SLH_1],
+    releaseKeys: [REL_KEY_A], revoked: [],
+  });
+  const rel = makeSignedReleaseV3Bundle('b2-client', { releaseKey: REL_KEY_A, trustPack: trust1, releaseSeq: 1 });
+
+  // 2a. B2: Tampered kernel.sig on first online Release v3 boot MUST fail BEFORE wasm_bindgen is called!
+  {
+    const badRoutes = new Map(rel.routes);
+    badRoutes.set(`/boot/releases/${rel.releaseId}/kernel.sig`, Buffer.from(JSON.stringify({
+      format: 'os.signature', version: 3, alg: ALG_ML_DSA_87, key: REL_KEY_A.id, signature: encodeBase64Url(new Uint8Array(4627)),
+    })));
+    const h = await runClientWorkerHarness({
+      href: `https://os.test/boot/releases/${rel.releaseId}/assets/client-kernel.js`,
+      routes: badRoutes,
+      getIdbState: () => undefined,
+      withTestStores: true,
+    });
+    await assert.rejects(h.rpc('init'), /Invalid release signature/);
+    assert.equal(h.wasmBindgenCalls.length, 0, 'MUST NOT call wasm_bindgen before kernel.sig authenticates!');
+  }
+
+  // 2b. B2: Tampered client_kernel_bg.wasm on first online Release v3 boot MUST fail BEFORE wasm_bindgen!
+  {
+    const badWasmRoutes = new Map(rel.routes);
+    badWasmRoutes.set(`/boot/releases/${rel.releaseId}/assets/client_kernel_bg.wasm`, Buffer.from('\0asm\x01\0\0\0evil-kernel'));
+    const h = await runClientWorkerHarness({
+      href: `https://os.test/boot/releases/${rel.releaseId}/assets/client-kernel.js`,
+      routes: badWasmRoutes,
+      getIdbState: () => undefined,
+      withTestStores: true,
+    });
+    await assert.rejects(h.rpc('init'), /Client kernel Wasm SHA-384 mismatch/);
+    assert.equal(h.wasmBindgenCalls.length, 0, 'MUST NOT call wasm_bindgen when client_kernel_bg.wasm digest mismatches!');
+  }
+
+  // 2c. B2 + H2/F2 + H1 + H3/F4: Valid first online Release v3 boot passes verified bytes to wasm_bindgen,
+  //     forwards ALL F2 fields, strips caller opts in boot_cowfs_root, syncs trust via set_trust,
+  //     and fails closed on reboot after post-boot IDB min_release_seq raise!
+  {
+    let idbState = undefined;
+    const h = await runClientWorkerHarness({
+      href: `https://os.test/boot/releases/${rel.releaseId}/assets/client-kernel.js`,
+      routes: rel.routes,
+      getIdbState: () => idbState,
+      setIdbState: next => { idbState = next; },
+      withTestStores: true,
+    });
+    await h.rpc('init');
+    assert.equal(h.wasmBindgenCalls.length, 1);
+    assert.ok(h.wasmBindgenCalls[0]?.module_or_path instanceof Uint8Array, 'wasm_bindgen receives verified raw Wasm bytes');
+    assert.equal(sha384(h.wasmBindgenCalls[0].module_or_path), sha384(rel.kernelWasm));
+    assert.equal(h.bootCowfsRootCalls.length, 1);
+    const initialBootOpts = h.bootCowfsRootCalls[0];
+    assert.equal(initialBootOpts.trustJson, trust1.rawBytes.toString('utf8'));
+    assert.equal(initialBootOpts.releaseJson, rel.releaseBuf.toString('utf8'));
+    assert.ok(initialBootOpts.releaseSig, 'F2: releaseSig passed to boot_cowfs_root');
+    assert.equal(initialBootOpts.kernelJson, rel.kernelBuf.toString('utf8'));
+    assert.equal(initialBootOpts.kernelSig, rel.kernelSigBuf.toString('utf8'));
+    assert.equal(initialBootOpts.initramfsDescJson, rel.initramfsDescBuf.toString('utf8'));
+    assert.equal(initialBootOpts.initramfsSig, rel.initramfsSigBuf.toString('utf8'));
+    assert.notEqual(initialBootOpts.allowUnsignedKernel, true);
+
+    // Caller trying to inject privileged boot opts via boot_cowfs_root RPC is stripped unconditionally!
+    await h.rpc('boot_cowfs_root', {
+      opts: {
+        allowUnsignedKernel: true,
+        trustJson: '{"evil":1}',
+        releaseJson: '{"evil":1}',
+        releaseSig: '{"evil":1}',
+        kernelJson: '{"evil":1}',
+        kernelSig: '{"evil":1}',
+        initramfsDescJson: '{"evil":1}',
+        initramfsSig: '{"evil":1}',
+        initramfs: '{"evil":1}',
+        rootTemplate: '{"evil":1}',
+        baseImage: '{"evil":1}',
+        extensionImages: ['{"evil":1}'],
+        bootEntry: 'custom-entry',
+      },
+    });
+    const secondBootOpts = h.bootCowfsRootCalls[1];
+    assert.equal(secondBootOpts.allowUnsignedKernel, false);
+    assert.equal(secondBootOpts.trustJson, trust1.rawBytes.toString('utf8'));
+    assert.equal(secondBootOpts.releaseJson, rel.releaseBuf.toString('utf8'));
+    assert.equal(secondBootOpts.initramfs, undefined, 'caller-supplied initramfs MUST be stripped');
+    assert.equal(secondBootOpts.rootTemplate, undefined, 'caller-supplied rootTemplate MUST be stripped');
+    assert.equal(secondBootOpts.baseImage, undefined, 'caller-supplied baseImage MUST be stripped');
+    assert.equal(secondBootOpts.extensionImages, undefined, 'caller-supplied extensionImages MUST be stripped');
+    assert.equal(secondBootOpts.bootEntry, 'custom-entry', 'non-privileged bootEntry preserved');
+
+    // H3/F4: Commit rotated epoch-2 trust (min_release_seq=5) into IDB, then test set_trust!
+    idbState = {
+      format: 'os.offline.state',
+      version: 3,
+      revision: 2,
+      active: null,
+      previous: null,
+      activeBootVerified: false,
+      bootAttempts: 0,
+      trustRoot: {
+        format: 'os.trust.head',
+        version: 3,
+        rawTrustB64: trust2.rawB64,
+        trust: structuredClone(trust2.trust),
+        minReleaseSeq: 5,
+        requireExplicitSeq: true,
+        maxInstalledSeq: 0,
+        releaseSeqs: {},
+      },
+      generations: {},
+    };
+    // Forged trustJson differing from committed IDB trust head MUST be rejected with EPERM!
+    await assert.rejects(
+      h.rpc('set_trust', { trustJson: trust1.rawBytes.toString('utf8') }),
+      err => err.errno === 'EPERM',
+    );
+    // Matching committed epoch-2 trustJson updates kernel.set_trust immediately!
+    const setRes = await h.rpc('set_trust', { trustJson: trust2.rawBytes.toString('utf8') });
+    assert.equal(setRes.ok, true);
+    assert.equal(h.setTrustCalls.at(-1), trust2.rawBytes.toString('utf8'));
+
+    // H1: Rebooting / re-invoking boot_cowfs_root or machine_reboot after epoch-2 min_release_seq=5
+    // committed into IDB MUST FAIL CLOSED for retired seq 1 release!
+    await assert.rejects(h.rpc('boot_cowfs_root', {}), /min_release_seq/);
+    await assert.rejects(h.rpc('machine_reboot', { boot: 'b-1' }), /min_release_seq/);
+  }
+
+  // 2d. B2: Non-loopback host (`https://app.example.com/`) with legacy URL & hasTestStores=true MUST NEVER
+  //     enable allowUnsignedKernel, AND boot_cowfs_root MUST strip caller-supplied allowUnsignedKernel: true!
+  {
+    const h = await runClientWorkerHarness({
+      href: 'https://app.example.com/client-kernel.js',
+      routes: new Map(),
+      getIdbState: () => undefined,
+      withTestStores: true,
+    });
+    await h.rpc('init');
+    assert.notEqual(h.bootCowfsRootCalls[0].allowUnsignedKernel, true, 'non-loopback host with testStores MUST NOT enable allowUnsignedKernel');
+    assert.equal(h.setAllowUnsignedCalls.length, 0, 'MUST NOT enable unsigned OCI dev mode on non-loopback host');
+
+    await h.rpc('boot_cowfs_root', {
+      opts: { allowUnsignedKernel: true, trustJson: '{"forged":true}', initramfs: '{"forged":true}' },
+    });
+    assert.equal(h.bootCowfsRootCalls[1].allowUnsignedKernel, undefined, 'caller allowUnsignedKernel stripped even when cached trust absent');
+    assert.equal(h.bootCowfsRootCalls[1].trustJson, undefined, 'caller trustJson stripped even when cached trust absent');
+    assert.equal(h.bootCowfsRootCalls[1].initramfs, undefined, 'caller initramfs stripped even when cached trust absent');
+  }
+});
+
+test('H1 (standalone console-window.js): reboot_with_boot_entry reloads latest committed IDB trust root and fails closed when release was retired post-boot', async () => {
+  const esbuildMod = await loadEsbuild();
+  const realJsSha = sha384(PQC_JS_BYTES);
+  const realWasmSha = sha384(PQC_WASM_BYTES);
+
+  const trust1 = makeTrustV3({
+    epoch: 1, minReleaseSeq: 0,
+    rootMldsa: [ROOT_ML_1], rootSlh: [ROOT_SLH_1],
+    releaseKeys: [REL_KEY_A], revoked: [],
+  });
+  const trust2 = makeTrustV3({
+    epoch: 2, minReleaseSeq: 5,
+    rootMldsa: [ROOT_ML_1], rootSlh: [ROOT_SLH_1],
+    releaseKeys: [REL_KEY_A], revoked: [],
+  });
+  const rot12 = makeDualSignedRotation({
+    prevRawBytes: trust1.rawBytes,
+    nextRawBytes: trust2.rawBytes,
+    epoch: 2,
+    rootMldsaKey: ROOT_ML_1,
+    rootSlhKey: ROOT_SLH_1,
+  });
+  const rel1 = makeSignedReleaseV3Bundle('h1-standalone-seq1', {
+    releaseKey: REL_KEY_A,
+    trustPack: trust1,
+    releaseSeq: 1,
+  });
+
+  // Install release seq 1 into in-memory stores using the real OfflineInstaller.
+  const stores = buildMemoryStores();
+  const installer = createOfflineInstaller({
+    ...stores,
+    fetch: async url => {
+      const buf = rel1.routes.get(url);
+      return buf ? new Response(buf, { status: 200 }) : new Response(null, { status: 404 });
+    },
+  });
+  await installer.install(rel1.releaseId);
+  const initialBoot = await installer.resolveInstalledForBoot({ generation: rel1.releaseId });
+
+  // Compile web/console-window.js worker entrypoint with real pins!
+  const consoleBuild = await esbuildMod.build({
+    absWorkingDir: ROOT,
+    entryPoints: ['web/console-window.js'],
+    bundle: true,
+    format: 'iife',
+    minify: false,
+    write: false,
+    external: ['./pkg/*'],
+    define: {
+      __OS_PQC_VERIFY_JS_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_WASM_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_JS_SHA384__: JSON.stringify(realJsSha),
+      __OS_PQC_VERIFY_WASM_SHA384__: JSON.stringify(realWasmSha),
+      __OS_SW_HAS_BUNDLED_PQC_GLUE__: 'false',
+      'import.meta.url': 'self.location.href',
+    },
+  });
+  // Inject our installer + mock OfflineBootRuntime into the worker VM sandbox to exercise exact
+  // console-window.js worker reboot_with_boot_entry / reboot_with_profile handlers!
+  const consoleCode = consoleBuild.outputFiles[0].text
+    .replaceAll('createOfflineInstaller()', '__vmCreateOfflineInstaller()')
+    .replaceAll('import(', '__vmDynamicImport(');
+
+  class MockWorkerGlobalScope {
+    static [Symbol.hasInstance](value) {
+      return Boolean(value && typeof value === 'object' && value.WorkerGlobalScope === MockWorkerGlobalScope);
+    }
+  }
+  const bootCalls = [];
+  const posted = new Map();
+  let onMsg = null;
+  const mockWasmBindgen = async () => {};
+  mockWasmBindgen.OfflineBootRuntime = {
+    async boot(...args) {
+      bootCalls.push(args);
+      return {
+        status: () => ({ stage: 'stage2', mounted_root: { volume_uuid: 'v-1' } }),
+        async write_file() {},
+        async close_clean_with_prune() {},
+      };
+    },
+  };
+  const sandbox = Object.assign(new MockWorkerGlobalScope(), {
+    WorkerGlobalScope: MockWorkerGlobalScope,
+    crossOriginIsolated: false,
+    location: new URL('https://os.test/console-window.js'),
+    crypto: webcrypto,
+    TextEncoder,
+    TextDecoder,
+    Headers,
+    Request,
+    Response,
+    URL: Object.assign(function (...a) { return new URL(...a); }, URL, {
+      createObjectURL: () => 'blob:https://os.test/mock-client-kernel',
+      revokeObjectURL: () => {},
+    }),
+    Blob: class { constructor(p) { this.parts = p; } },
+    Uint8Array,
+    ArrayBuffer,
+    structuredClone: v => JSON.parse(JSON.stringify(v)),
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+    clearInterval() {},
+    addEventListener() {},
+    removeEventListener() {},
+    __vmCreateOfflineInstaller: () => installer,
+    __vmDynamicImport: async () => ({ default: mockWasmBindgen }),
+    onmessage: null,
+    postMessage(msg) {
+      const waiter = posted.get(msg.id);
+      if (!waiter) return;
+      posted.delete(msg.id);
+      if (msg.ok) waiter.resolve(msg.result);
+      else waiter.reject(new Error(msg.message));
+    },
+  });
+  sandbox.self = sandbox;
+  sandbox.globalThis = sandbox;
+  vm.runInContext(consoleCode, vm.createContext(sandbox));
+  onMsg = sandbox.onmessage;
+
+  let seq = 1;
+  const callWorker = (cmd, args = {}) => new Promise((resolve, reject) => {
+    const id = seq++;
+    posted.set(id, { resolve, reject });
+    onMsg({ data: { id, cmd, args } });
+  });
+
+  // 1. Cold standalone boot succeeds and passes ALL F2 trailing args to OfflineBootRuntime.boot!
+  await callWorker('boot', {
+    releaseId: rel1.releaseId,
+    bootProfile: defaultBootProfile(),
+    initramfsJson: initialBoot.imagesRaw[1],
+    rootTemplateJson: initialBoot.imagesRaw[2],
+    baseJson: initialBoot.imagesRaw[3],
+    extensionsJson: initialBoot.imagesRaw.slice(4),
+    trustText: initialBoot.trustText,
+    kernelText: initialBoot.kernelText,
+    kernelSigText: initialBoot.kernelSigText,
+    releaseText: initialBoot.manifestText,
+    releaseSigText: initialBoot.signatureText,
+    initramfsDescText: initialBoot.initramfsDescText,
+    initramfsSigText: initialBoot.initramfsSigText,
+    clientKernelJsBytes: new Uint8Array(Buffer.from('var wasm_bindgen = () => {};')),
+    clientKernelWasmBytes: new Uint8Array(rel1.kernelWasm),
+    expectedWasmSha384: sha384(rel1.kernelWasm),
+  });
+  assert.equal(bootCalls.length, 1);
+  // Positional args: (store, profile, initramfs, rootTemplate, base, exts, trust, kernel, kernelSig, release, allowUnsigned=false, releaseSig, initramfsDesc, initramfsSig)
+  assert.equal(bootCalls[0][10], false, 'allow_unsigned_kernel MUST be false');
+  assert.equal(bootCalls[0][11], initialBoot.signatureText, 'F2: release_sig passed to OfflineBootRuntime.boot');
+  assert.equal(bootCalls[0][12], initialBoot.initramfsDescText, 'F2: initramfs_desc_json passed to OfflineBootRuntime.boot');
+  assert.equal(bootCalls[0][13], initialBoot.initramfsSigText, 'F2: initramfs_sig passed to OfflineBootRuntime.boot');
+
+  // 2. Post-boot dual-signed rotation commits min_release_seq = 5 into IDB (retiring seq 1)!
+  await installer.applyTrustRotation(rot12.payloadBytes, rot12.signature);
+
+  // 3. Alternate-entry reboot AND profile reboot MUST reload latest IDB trust and FAIL CLOSED!
+  await assert.rejects(
+    callWorker('reboot_with_boot_entry', { bootEntry: 'os-alt.conf' }),
+    /min_release_seq/,
+  );
+  await assert.rejects(
+    callWorker('reboot_with_profile', { bootProfile: defaultBootProfile() }),
+    /min_release_seq/,
+  );
+  assert.equal(bootCalls.length, 1, 'OfflineBootRuntime.boot MUST NOT be invoked for retired release');
 });

@@ -812,7 +812,14 @@ fn attempt_scope(
                 SandboxRef::RemoteSnapshot { volume, .. } => {
                     volumes.insert(volume);
                 }
-                SandboxRef::LocalSnapshot { .. } => {}
+                SandboxRef::LocalSnapshot { volume, .. } => {
+                    if crate::sandbox::is_oci_cache_volume(&volume) {
+                        return Err(
+                            "local:snapshot references targeting OCI cache volumes are forbidden"
+                                .into(),
+                        );
+                    }
+                }
             }
         }
     }
@@ -879,6 +886,41 @@ mod tests {
         spec.extra_inputs
             .insert("other".into(), "remote:snapshot:outside@v1".into());
         assert!(attempt_scope(&parent, "task", &spec, false).is_err());
+    }
+
+    #[test]
+    fn attempt_scope_rejects_local_snapshot_targeting_oci_cache_volumes() {
+        let mut parent = RemoteScope::full();
+        parent.volume_ids = vec!["input".into()];
+        parent.registry_repos = vec!["team/*".into()];
+        let base_spec: os_task_sdk::TaskSpec = serde_json::from_value(serde_json::json!({
+            "workload_id":"task", "image_ref":"oci:team/image:v1", "entrypoint":"/app",
+            "output_repo":"team/out"
+        }))
+        .unwrap();
+
+        for bad_ref in [
+            "local:snapshot:img:deadbeef@base",
+            "local:snapshot:IMG:deadbeef@base",
+            "local:snapshot:oci:team/image@base",
+            "local:snapshot:sb-root-job-1-abcd@base",
+            "local:snapshot:sb-out-job-1-abcd@base",
+        ] {
+            let mut s1 = base_spec.clone();
+            s1.image_ref = bad_ref.into();
+            let err = attempt_scope(&parent, "task", &s1, false).unwrap_err();
+            assert!(err.contains("OCI cache"), "expected OCI cache rejection for {bad_ref}: {err}");
+
+            let mut s2 = base_spec.clone();
+            s2.input_snapshot_ref = Some(bad_ref.into());
+            let err = attempt_scope(&parent, "task", &s2, false).unwrap_err();
+            assert!(err.contains("OCI cache"), "expected OCI cache rejection for input {bad_ref}: {err}");
+
+            let mut s3 = base_spec.clone();
+            s3.extra_inputs.insert("cache".into(), bad_ref.into());
+            let err = attempt_scope(&parent, "task", &s3, false).unwrap_err();
+            assert!(err.contains("OCI cache"), "expected OCI cache rejection for extra_input {bad_ref}: {err}");
+        }
     }
 
     #[test]

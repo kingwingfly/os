@@ -777,6 +777,7 @@ pub struct Release {
     pub name: String,
     pub loader: LoaderMeta,
     pub kernel_descriptor_sha384: String,
+    pub initramfs_descriptor_sha384: String,
     pub boot: String,
     pub initramfs: String,
     pub root_template: String,
@@ -839,6 +840,7 @@ impl Release {
         bounded(&self.name, 128)?;
         self.loader.validate()?;
         unhex::<48>(&self.kernel_descriptor_sha384)?;
+        unhex::<48>(&self.initramfs_descriptor_sha384)?;
         provenance(&self.provenance)?;
         self.effective_release_seq()?;
         require(
@@ -877,6 +879,35 @@ impl Release {
         require(
             initramfs_sha384 == Some(self.initramfs.as_str()),
             "kernel descriptor initramfs_sha384 mismatch with release.initramfs",
+        )?;
+        Ok(())
+    }
+
+    /// Verify that exact `releases/<id>/initramfs.json` bytes match
+    /// `self.initramfs_descriptor_sha384` and that its `kind`/`architecture`/`sha384` fields
+    /// bind to `"os.wasm.initramfs"`, `"wasm32"`, and `self.initramfs`.
+    pub fn verify_initramfs_descriptor_binding(
+        &self,
+        raw: &[u8],
+        kind: &str,
+        arch: &str,
+        sha384: &str,
+    ) -> Result<()> {
+        require(
+            digest(raw) == self.initramfs_descriptor_sha384,
+            "initramfs descriptor digest mismatch with release.initramfs_descriptor_sha384",
+        )?;
+        require(
+            kind == "os.wasm.initramfs",
+            "initramfs descriptor kind mismatch (expected os.wasm.initramfs)",
+        )?;
+        require(
+            arch == "wasm32",
+            "initramfs descriptor architecture mismatch (expected wasm32)",
+        )?;
+        require(
+            sha384 == self.initramfs,
+            "initramfs descriptor sha384 mismatch with release.initramfs",
         )?;
         Ok(())
     }

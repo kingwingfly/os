@@ -46,6 +46,8 @@ struct CachedBootFiles {
 struct CachedKernelSidecar {
     kernel_raw: Vec<u8>,
     kernel_sig: Vec<u8>,
+    initramfs_raw: Vec<u8>,
+    initramfs_sig: Vec<u8>,
 }
 
 thread_local! {
@@ -233,6 +235,7 @@ struct Signed {
 struct Package {
     release: Signed,
     kernel: Signed,
+    initramfs: Signed,
     images: Vec<Signed>,
 }
 struct Verified {
@@ -274,6 +277,23 @@ impl Package {
                 self.kernel.bytes.as_bytes(),
                 &kernel_desc.sha384,
                 kernel_desc.initramfs_sha384.as_deref(),
+            )
+            .map_err(invalid)?;
+        trust
+            .verify(
+                os_image::SIGNING_DOMAIN_KERNEL_V3,
+                self.initramfs.bytes.as_bytes(),
+                self.initramfs.signature.as_bytes(),
+            )
+            .map_err(invalid)?;
+        let initramfs_desc =
+            abi::boot::parse_kernel_descriptor(self.initramfs.bytes.as_bytes()).map_err(invalid)?;
+        release
+            .verify_initramfs_descriptor_binding(
+                self.initramfs.bytes.as_bytes(),
+                &initramfs_desc.kind,
+                &initramfs_desc.architecture,
+                &initramfs_desc.sha384,
             )
             .map_err(invalid)?;
         if self.images.len() != release.images().count() {
@@ -659,10 +679,15 @@ pub async fn stage(
         bytes: metadata(env, &format!("/boot/releases/{id}/kernel.json")).await?,
         signature: metadata(env, &format!("/boot/releases/{id}/kernel.sig")).await?,
     };
+    let initramfs = Signed {
+        bytes: metadata(env, &format!("/boot/releases/{id}/initramfs.json")).await?,
+        signature: metadata(env, &format!("/boot/releases/{id}/initramfs.sig")).await?,
+    };
     let parsed = Release::parse(release.bytes.as_bytes()).map_err(invalid)?;
     let mut package = Package {
         release,
         kernel,
+        initramfs,
         images: Vec::new(),
     };
     for hash in parsed.images() {
@@ -1033,8 +1058,10 @@ async fn check_content(env: &Env, plan: &Value) -> worker::Result<()> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KernelSidecarKind {
-    Descriptor,
-    Signature,
+    KernelDescriptor,
+    KernelSignature,
+    InitramfsDescriptor,
+    InitramfsSignature,
 }
 
 fn parse_kernel_sidecar_route(path: &str) -> Option<(&str, KernelSidecarKind)> {
@@ -1042,8 +1069,10 @@ fn parse_kernel_sidecar_route(path: &str) -> Option<(&str, KernelSidecarKind)> {
     let (id, file) = rest.split_once('/')?;
     os_image::unhex::<48>(id).ok()?;
     match file {
-        "kernel.json" => Some((id, KernelSidecarKind::Descriptor)),
-        "kernel.sig" => Some((id, KernelSidecarKind::Signature)),
+        "kernel.json" => Some((id, KernelSidecarKind::KernelDescriptor)),
+        "kernel.sig" => Some((id, KernelSidecarKind::KernelSignature)),
+        "initramfs.json" => Some((id, KernelSidecarKind::InitramfsDescriptor)),
+        "initramfs.sig" => Some((id, KernelSidecarKind::InitramfsSignature)),
         _ => None,
     }
 }
@@ -1151,9 +1180,9 @@ async fn legacy_asset(req: Request, env: &Env) -> worker::Result<Response> {
     env.assets("ASSETS")?.fetch_request(req).await
 }
 
-/// Serve `/boot/releases/<id>/kernel.json` and `/boot/releases/<id>/kernel.sig` only after
-/// verifying the release signature, `min_release_seq` floor, `kernel_descriptor_sha384` +
-/// `sha384`/`initramfs_sha384` binding, and `os.kernel.v3` signature against pinned `TRUST`.
+/// Serve `/boot/releases/<id>/{kernel,initramfs}.{json,sig}` only after verifying the release
+/// signature, `min_release_seq` floor, `kernel_descriptor_sha384` + `initramfs_descriptor_sha384`
+/// + artifact digest bindings, and `os.kernel.v3` signatures against pinned `TRUST`.
 async fn checked_kernel_sidecar(req: Request, env: &Env) -> worker::Result<Response> {
     let url = req.url()?;
     let path = url.path().to_string();
@@ -1209,9 +1238,34 @@ async fn checked_kernel_sidecar(req: Request, env: &Env) -> worker::Result<Respo
                     )
                 })
                 .map_err(invalid)?;
+            let initramfs_text =
+                metadata(env, &format!("/boot/releases/{id}/initramfs.json")).await?;
+            let initramfs_sig =
+                metadata(env, &format!("/boot/releases/{id}/initramfs.sig")).await?;
+            let initramfs_desc =
+                abi::boot::parse_kernel_descriptor(initramfs_text.as_bytes()).map_err(invalid)?;
+            release
+                .verify_initramfs_descriptor_binding(
+                    initramfs_text.as_bytes(),
+                    &initramfs_desc.kind,
+                    &initramfs_desc.architecture,
+                    &initramfs_desc.sha384,
+                )
+                .map_err(invalid)?;
+            TRUST
+                .with(|t| {
+                    t.borrow().trust.verify(
+                        os_image::SIGNING_DOMAIN_KERNEL_V3,
+                        initramfs_text.as_bytes(),
+                        initramfs_sig.as_bytes(),
+                    )
+                })
+                .map_err(invalid)?;
             Ok(CachedKernelSidecar {
                 kernel_raw: kernel_text.into_bytes(),
                 kernel_sig: kernel_sig.into_bytes(),
+                initramfs_raw: initramfs_text.into_bytes(),
+                initramfs_sig: initramfs_sig.into_bytes(),
             })
         }
         .await;
@@ -1229,14 +1283,16 @@ async fn checked_kernel_sidecar(req: Request, env: &Env) -> worker::Result<Respo
                 entry
             }
             Err(e) if e.errno == Errno::ENOENT => {
-                return crate::files::error_response("kernel sidecar not found", 404);
+                return crate::files::error_response("release descriptor sidecar not found", 404);
             }
             Err(e) => return crate::files::error_response(&e.to_string(), 409),
         }
     };
     let bytes = match kind {
-        KernelSidecarKind::Descriptor => sidecar.kernel_raw,
-        KernelSidecarKind::Signature => sidecar.kernel_sig,
+        KernelSidecarKind::KernelDescriptor => sidecar.kernel_raw,
+        KernelSidecarKind::KernelSignature => sidecar.kernel_sig,
+        KernelSidecarKind::InitramfsDescriptor => sidecar.initramfs_raw,
+        KernelSidecarKind::InitramfsSignature => sidecar.initramfs_sig,
     };
     let digest = os_image::digest(&bytes);
     let etag = format!("\"{digest}\"");
@@ -1455,18 +1511,34 @@ mod tests {
         let id = os_image::digest(b"release-v3");
         assert_eq!(
             parse_kernel_sidecar_route(&format!("/boot/releases/{id}/kernel.json")),
-            Some((id.as_str(), KernelSidecarKind::Descriptor))
+            Some((id.as_str(), KernelSidecarKind::KernelDescriptor))
         );
         assert_eq!(
             parse_kernel_sidecar_route(&format!("/boot/releases/{id}/kernel.sig")),
-            Some((id.as_str(), KernelSidecarKind::Signature))
+            Some((id.as_str(), KernelSidecarKind::KernelSignature))
+        );
+        assert_eq!(
+            parse_kernel_sidecar_route(&format!("/boot/releases/{id}/initramfs.json")),
+            Some((id.as_str(), KernelSidecarKind::InitramfsDescriptor))
+        );
+        assert_eq!(
+            parse_kernel_sidecar_route(&format!("/boot/releases/{id}/initramfs.sig")),
+            Some((id.as_str(), KernelSidecarKind::InitramfsSignature))
         );
         assert_eq!(
             parse_kernel_sidecar_route(&format!("/boot/releases/{id}/assets/kernel.json")),
             None
         );
         assert_eq!(
+            parse_kernel_sidecar_route(&format!("/boot/releases/{id}/assets/initramfs.json")),
+            None
+        );
+        assert_eq!(
             parse_kernel_sidecar_route(&format!("/boot/releases/{}/kernel.json", "a".repeat(64))),
+            None
+        );
+        assert_eq!(
+            parse_kernel_sidecar_route(&format!("/boot/releases/{}/initramfs.json", "a".repeat(64))),
             None
         );
         assert_eq!(
@@ -1589,6 +1661,13 @@ mod tests {
         );
         let kernel_json = serde_json::to_string(&kernel_desc).unwrap();
         let kernel_sig = sign_str(os_image::SIGNING_DOMAIN_KERNEL_V3, kernel_json.as_bytes());
+        let initramfs_desc =
+            abi::boot::default_initramfs_descriptor_with_digest("3.0.0-os", &initramfs_id);
+        let initramfs_json = serde_json::to_string(&initramfs_desc).unwrap();
+        let initramfs_sig = sign_str(
+            os_image::SIGNING_DOMAIN_KERNEL_V3,
+            initramfs_json.as_bytes(),
+        );
 
         let range = |v| os_image::Range { min: v, max: v };
         let release = Release {
@@ -1606,6 +1685,7 @@ mod tests {
                 host_adapter: range(os_image::HOST_ADAPTER),
             },
             kernel_descriptor_sha384: os_image::digest(kernel_json.as_bytes()),
+            initramfs_descriptor_sha384: os_image::digest(initramfs_json.as_bytes()),
             boot: boot_id,
             initramfs: initramfs_id,
             root_template: root_tpl_id,
@@ -1631,6 +1711,10 @@ mod tests {
             kernel: Signed {
                 bytes: kernel_json,
                 signature: kernel_sig,
+            },
+            initramfs: Signed {
+                bytes: initramfs_json,
+                signature: initramfs_sig,
             },
             images: vec![boot_signed, initramfs_signed, root_tpl_signed, base_signed],
         };
@@ -1674,6 +1758,42 @@ mod tests {
             bytes: alt_kernel,
         };
         assert!(transplanted.verify_with_trust(&id_seq1, &trust).is_err());
+
+        // F1 / H2: Transplanting a validly signed initramfs.json for a different initramfs
+        // or swapping kernel.json into initramfs.json fails closed.
+        let mut transplanted_initrd = pkg_seq1.clone();
+        let alt_initrd = serde_json::to_string(
+            &abi::boot::default_initramfs_descriptor_with_digest(
+                "3.0.0-os",
+                &os_image::digest(b"different-initramfs"),
+            ),
+        )
+        .unwrap();
+        transplanted_initrd.initramfs = Signed {
+            signature: serde_json::to_string(
+                &os_image::sign_mldsa87(
+                    os_image::SIGNING_DOMAIN_KERNEL_V3,
+                    alt_initrd.as_bytes(),
+                    &seed,
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+            bytes: alt_initrd,
+        };
+        assert!(
+            transplanted_initrd
+                .verify_with_trust(&id_seq1, &trust)
+                .is_err()
+        );
+
+        let mut swapped_kind = pkg_seq1.clone();
+        swapped_kind.initramfs = pkg_seq1.kernel.clone();
+        assert!(swapped_kind.verify_with_trust(&id_seq1, &trust).is_err());
+
+        let mut bad_initrd_sig = pkg_seq1;
+        bad_initrd_sig.initramfs.signature = "{}".into();
+        assert!(bad_initrd_sig.verify_with_trust(&id_seq1, &trust).is_err());
     }
 
     #[test]

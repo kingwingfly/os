@@ -141,7 +141,7 @@ fn link_release_assets(bundle_dir: &Path, base_id: &str, new_id: &str) -> Result
     if !link.exists() {
         std::os::unix::fs::symlink(format!("../{base_id}/assets"), &link)?;
     }
-    for kfile in ["kernel.json", "kernel.sig"] {
+    for kfile in ["kernel.json", "kernel.sig", "initramfs.json", "initramfs.sig"] {
         let src = bundle_dir.join(format!("releases/{base_id}/{kfile}"));
         let dst = new_dir.join(kfile);
         if src.is_file() && !dst.exists() {
@@ -151,8 +151,9 @@ fn link_release_assets(bundle_dir: &Path, base_id: &str, new_id: &str) -> Result
     Ok(())
 }
 
-/// Derive a second signed Release v3 generation (e.g. `release_seq = 2`) in milliseconds by
-/// reusing all content-addressed images and blobs already packaged into `bundle_dir`.
+/// Derive a second signed Release v3 generation (e.g. `release_seq = 2`) with a genuinely
+/// distinct `Kind::Initramfs` image manifest digest and updated/resigned `kernel.{json,sig}` and
+/// `initramfs.{json,sig}` descriptors so upgrades exercise real ESP descriptor replacement (F3).
 fn derive_sequenced_release(
     bundle_dir: &Path,
     base: &SignedReleaseV2,
@@ -163,12 +164,101 @@ fn derive_sequenced_release(
     let raw = fs::read(bundle_dir.join(format!("releases/{}/manifest.json", base.release_id)))?;
     let mut manifest: Value =
         serde_json::from_slice(&raw).map_err(|e| fail(format!("parse base release: {e}")))?;
+
+    // Derive a distinct signed Kind::Initramfs image (changing revision keeps all binaries valid
+    // while giving Release B a genuinely different initramfs SHA-384 from Release A).
+    let base_initramfs_id = manifest["initramfs"]
+        .as_str()
+        .ok_or_else(|| fail("base release missing initramfs image id"))?
+        .to_owned();
+    let raw_img = fs::read(bundle_dir.join(format!("images/{base_initramfs_id}.json")))?;
+    let mut img: Value = serde_json::from_slice(&raw_img)
+        .map_err(|e| fail(format!("parse base initramfs image: {e}")))?;
+    img["revision"] = json!(format!("{new_name}-seq-{release_seq}"));
+    let new_img_bytes =
+        serde_json::to_vec(&img).map_err(|e| fail(format!("encode derived initramfs: {e}")))?;
+    Image::parse(&new_img_bytes)
+        .map_err(|e| fail(format!("validate derived initramfs: {e}")))?;
+    let new_img_id = digest(&new_img_bytes);
+    check(
+        new_img_id != base_initramfs_id,
+        "derived release must have a genuinely distinct initramfs digest",
+    )?;
+    fs::write(
+        bundle_dir.join(format!("images/{new_img_id}.json")),
+        &new_img_bytes,
+    )?;
+    let new_img_sig = sign_detached(SIGNING_DOMAIN_IMAGE_V3, &new_img_bytes, key_seed)?;
+    fs::write(
+        bundle_dir.join(format!("images/{new_img_id}.sig")),
+        &new_img_sig,
+    )?;
+
     manifest["name"] = json!(new_name);
     manifest["release_seq"] = json!(release_seq);
+    manifest["initramfs"] = json!(new_img_id);
+
+    let base_kernel_path = bundle_dir.join(format!("releases/{}/kernel.json", base.release_id));
+    let new_kernel_pair = if base_kernel_path.is_file() {
+        let raw_kernel = fs::read(&base_kernel_path)?;
+        let mut kernel_val: Value = serde_json::from_slice(&raw_kernel)
+            .map_err(|e| fail(format!("parse base kernel.json: {e}")))?;
+        kernel_val["version"] = json!(new_name);
+        kernel_val["initramfs_sha384"] = json!(new_img_id);
+        let kernel_bytes = serde_json::to_vec(&kernel_val)
+            .map_err(|e| fail(format!("encode derived kernel.json: {e}")))?;
+        let kernel_sig = sign_detached(SIGNING_DOMAIN_KERNEL_V3, &kernel_bytes, key_seed)?;
+        if manifest.get("kernel_descriptor_sha384").is_some() {
+            manifest["kernel_descriptor_sha384"] = json!(digest(&kernel_bytes));
+        }
+        Some((kernel_bytes, kernel_sig))
+    } else {
+        None
+    };
+
+    let base_initramfs_desc_path =
+        bundle_dir.join(format!("releases/{}/initramfs.json", base.release_id));
+    let new_initramfs_desc_pair = if base_initramfs_desc_path.is_file() {
+        let raw_init_desc = fs::read(&base_initramfs_desc_path)?;
+        let mut init_desc_val: Value = serde_json::from_slice(&raw_init_desc)
+            .map_err(|e| fail(format!("parse base initramfs.json: {e}")))?;
+        init_desc_val["version"] = json!(new_name);
+        init_desc_val["sha384"] = json!(new_img_id);
+        let init_desc_bytes = serde_json::to_vec(&init_desc_val)
+            .map_err(|e| fail(format!("encode derived initramfs.json: {e}")))?;
+        let init_desc_sig = sign_detached(SIGNING_DOMAIN_KERNEL_V3, &init_desc_bytes, key_seed)?;
+        if manifest.get("initramfs_descriptor_sha384").is_some() {
+            manifest["initramfs_descriptor_sha384"] = json!(digest(&init_desc_bytes));
+        }
+        Some((init_desc_bytes, init_desc_sig))
+    } else {
+        None
+    };
+
     let bytes = serde_json::to_vec(&manifest).map_err(|e| fail(format!("encode release: {e}")))?;
     Release::parse(&bytes).map_err(|e| fail(format!("validate derived release: {e}")))?;
     let new_id = digest(&bytes);
     link_release_assets(bundle_dir, &base.release_id, &new_id)?;
+    if let Some((kernel_bytes, kernel_sig)) = new_kernel_pair {
+        fs::write(
+            bundle_dir.join(format!("releases/{new_id}/kernel.json")),
+            &kernel_bytes,
+        )?;
+        fs::write(
+            bundle_dir.join(format!("releases/{new_id}/kernel.sig")),
+            &kernel_sig,
+        )?;
+    }
+    if let Some((init_desc_bytes, init_desc_sig)) = new_initramfs_desc_pair {
+        fs::write(
+            bundle_dir.join(format!("releases/{new_id}/initramfs.json")),
+            &init_desc_bytes,
+        )?;
+        fs::write(
+            bundle_dir.join(format!("releases/{new_id}/initramfs.sig")),
+            &init_desc_sig,
+        )?;
+    }
     fs::write(
         bundle_dir.join(format!("releases/{new_id}/manifest.json")),
         &bytes,
@@ -265,6 +355,23 @@ fn derive_bad_stage1_init_release(
     } else {
         None
     };
+    let base_initramfs_desc_path =
+        bundle_dir.join(format!("releases/{}/initramfs.json", base.release_id));
+    let bad_initramfs_desc_pair = if base_initramfs_desc_path.is_file() {
+        let raw_init_desc = fs::read(&base_initramfs_desc_path)?;
+        let mut init_desc_val: Value = serde_json::from_slice(&raw_init_desc)
+            .map_err(|e| fail(format!("parse base initramfs.json: {e}")))?;
+        init_desc_val["sha384"] = json!(bad_img_id);
+        let init_desc_bytes = serde_json::to_vec(&init_desc_val)
+            .map_err(|e| fail(format!("encode bad initramfs.json: {e}")))?;
+        let init_desc_sig = sign_detached(SIGNING_DOMAIN_KERNEL_V3, &init_desc_bytes, key_seed)?;
+        if manifest.get("initramfs_descriptor_sha384").is_some() {
+            manifest["initramfs_descriptor_sha384"] = json!(digest(&init_desc_bytes));
+        }
+        Some((init_desc_bytes, init_desc_sig))
+    } else {
+        None
+    };
     let bad_rel_bytes =
         serde_json::to_vec(&manifest).map_err(|e| fail(format!("encode bad release: {e}")))?;
     Release::parse(&bad_rel_bytes).map_err(|e| fail(format!("validate bad release: {e}")))?;
@@ -278,6 +385,16 @@ fn derive_bad_stage1_init_release(
         fs::write(
             bundle_dir.join(format!("releases/{bad_rel_id}/kernel.sig")),
             &kernel_sig,
+        )?;
+    }
+    if let Some((init_desc_bytes, init_desc_sig)) = bad_initramfs_desc_pair {
+        fs::write(
+            bundle_dir.join(format!("releases/{bad_rel_id}/initramfs.json")),
+            &init_desc_bytes,
+        )?;
+        fs::write(
+            bundle_dir.join(format!("releases/{bad_rel_id}/initramfs.sig")),
+            &init_desc_sig,
         )?;
     }
     fs::write(
@@ -1283,20 +1400,30 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
         r#"(async () => {
             const c = window.osStandaloneConsole;
             const hasSig = await c.exec("test -f /boot/vmlinuz-os-wasm.sig");
+            const hasInitrdSig = await c.exec("test -f /boot/initramfs-os.img.sig");
             const initrdText = await c.readText('/boot/initramfs-os.img');
             // Negative B2 checks: custom kernel WITHOUT .sig and TAMPERED custom kernel with copied .sig
             const mkUnsigned = await c.exec("sudo cp /boot/vmlinuz-os-wasm /boot/vmlinuz-unsigned-wasm");
             const addUnsigned = await c.exec("sudo bootctl add os-unsigned --title 'Unsigned Kernel' --linux /vmlinuz-unsigned-wasm --version 3.1.0 --options 'root=cowfs:UUID=auto rw unsigned_kernel=1'");
             const mkTampered = await c.exec("sudo sh -c 'cp /boot/vmlinuz-os-wasm /boot/vmlinuz-tampered-wasm && printf \" \" >> /boot/vmlinuz-tampered-wasm && cp /boot/vmlinuz-os-wasm.sig /boot/vmlinuz-tampered-wasm.sig'");
             const addTampered = await c.exec("sudo bootctl add os-tampered --title 'Tampered Kernel' --linux /vmlinuz-tampered-wasm --version 3.1.0 --options 'root=cowfs:UUID=auto rw tampered_kernel=1'");
-            // Positive B2 check: copy BOTH vmlinuz-os-wasm AND its .sig sidecar for the valid alternate entry
-            const mk = await c.exec("sudo cp /boot/vmlinuz-os-wasm /boot/vmlinuz-alt-wasm && sudo cp /boot/vmlinuz-os-wasm.sig /boot/vmlinuz-alt-wasm.sig");
-            const add = await c.exec("sudo bootctl add os-alt --title 'Alt Stage0 Kernel' --linux /vmlinuz-alt-wasm --version 3.1.0 --options 'root=cowfs:UUID=auto rw alt_entry=1'");
+            // Positive B2 check: copy BOTH vmlinuz-os-wasm AND its .sig sidecar (and initramfs-os.img + .sig if copied)
+            const mk = await c.exec("sudo cp /boot/vmlinuz-os-wasm /boot/vmlinuz-alt-wasm && sudo cp /boot/vmlinuz-os-wasm.sig /boot/vmlinuz-alt-wasm.sig && sudo cp /boot/initramfs-os.img /boot/initramfs-alt.img && sudo cp /boot/initramfs-os.img.sig /boot/initramfs-alt.img.sig");
+            const add = await c.exec("sudo bootctl add os-alt --title 'Alt Stage0 Kernel' --linux /vmlinuz-alt-wasm --initrd /initramfs-alt.img --version 3.1.0 --options 'root=cowfs:UUID=auto rw alt_entry=1'");
             await c.syncFs();
-            return { hasSig, initrdText, mkUnsigned, addUnsigned, mkTampered, addTampered, mk, add };
+            return { hasSig, hasInitrdSig, initrdText, mkUnsigned, addUnsigned, mkTampered, addTampered, mk, add };
         })()"#,
     )?;
-    for key in ["hasSig", "mkUnsigned", "addUnsigned", "mkTampered", "addTampered", "mk", "add"] {
+    for key in [
+        "hasSig",
+        "hasInitrdSig",
+        "mkUnsigned",
+        "addUnsigned",
+        "mkTampered",
+        "addTampered",
+        "mk",
+        "add",
+    ] {
         check(
             prep[key]["code"] == 0,
             format!("console stage0 prep {key} failed: {prep}"),
@@ -1473,10 +1600,15 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
     )?;
     exec_cmd_ok(
         &desk_page,
+        &["test", "-f", "/boot/initramfs-os.img.sig"],
+        ExecOpts::default(),
+    )?;
+    exec_cmd_ok(
+        &desk_page,
         &[
             "sh",
             "-c",
-            "cp /boot/vmlinuz-os-wasm /boot/vmlinuz-custom-wasm && cp /boot/vmlinuz-os-wasm.sig /boot/vmlinuz-custom-wasm.sig && cp /boot/vmlinuz-os-wasm /boot/vmlinuz-unsigned-wasm",
+            "cp /boot/vmlinuz-os-wasm /boot/vmlinuz-custom-wasm && cp /boot/vmlinuz-os-wasm.sig /boot/vmlinuz-custom-wasm.sig && cp /boot/initramfs-os.img /boot/initramfs-custom.img && cp /boot/initramfs-os.img.sig /boot/initramfs-custom.img.sig && cp /boot/vmlinuz-os-wasm /boot/vmlinuz-unsigned-wasm",
         ],
         sudo.clone(),
     )?;
@@ -1490,6 +1622,8 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
             "Signed Custom Desktop Kernel",
             "--linux",
             "/vmlinuz-custom-wasm",
+            "--initrd",
+            "/initramfs-custom.img",
             "--version",
             "3.1.0",
             "--options",
@@ -1592,9 +1726,26 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
     )?;
     let bad_rel = derive_bad_stage1_init_release(&bundle_dir, &rel_a, key_seed)?;
     let rel_b = derive_sequenced_release(&bundle_dir, &rel_a, "gen-b", 2, key_seed)?;
+    let rel_c = derive_sequenced_release(&bundle_dir, &rel_b, "gen-c", 3, key_seed)?;
+    let rel_initramfs_id = |id: &str| -> Result<String> {
+        let raw = fs::read(bundle_dir.join(format!("releases/{id}/manifest.json")))?;
+        let val: Value =
+            serde_json::from_slice(&raw).map_err(|e| fail(format!("parse manifest {id}: {e}")))?;
+        val["initramfs"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| fail(format!("release {id} missing initramfs")))
+    };
+    let initramfs_a = rel_initramfs_id(&rel_a.release_id)?;
+    let initramfs_b = rel_initramfs_id(&rel_b.release_id)?;
+    let initramfs_c = rel_initramfs_id(&rel_c.release_id)?;
     check(
-        rel_a.release_id != rel_b.release_id && rel_a.release_id != bad_rel.release_id,
-        "derived releases must have distinct IDs",
+        rel_a.release_id != rel_b.release_id
+            && rel_b.release_id != rel_c.release_id
+            && rel_a.release_id != bad_rel.release_id
+            && initramfs_a != initramfs_b
+            && initramfs_b != initramfs_c,
+        "derived releases must have distinct IDs and genuinely distinct initramfs digests",
     )?;
 
     // --- Phase 1: B-01..03 & B-08 zero-network offline /console.html boot + persistence ---
@@ -1876,9 +2027,26 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
             &rel_a.root_mldsa_seed,
             &rel_a.root_slh_sk,
         )
-        .map_err(|e| fail(format!("sign_trust_rotation: {e}")))?;
+        .map_err(|e| fail(format!("sign_trust_rotation v1->v2: {e}")))?;
         let rot_sig_json: Value = serde_json::from_slice(&rot_sig_bytes)
             .map_err(|e| fail(format!("parse rot sig json: {e}")))?;
+
+        let mut trust_v3 = trust_v2.clone();
+        trust_v3.epoch = 3;
+        trust_v3.min_release_seq = 1;
+        let trust_v3_bytes = serde_json::to_vec(&trust_v3)
+            .map_err(|e| fail(format!("serialize trust_v3: {e}")))?;
+        let trust_v3_json: Value = serde_json::from_slice(&trust_v3_bytes)
+            .map_err(|e| fail(format!("trust_v3 json: {e}")))?;
+        let (rot_payload_v3_bytes, rot_sig_v3_bytes) = sign_trust_rotation(
+            &trust_v2_bytes,
+            &trust_v3_bytes,
+            &rel_a.root_mldsa_seed,
+            &rel_a.root_slh_sk,
+        )
+        .map_err(|e| fail(format!("sign_trust_rotation v2->v3: {e}")))?;
+        let rot_sig_v3_json: Value = serde_json::from_slice(&rot_sig_v3_bytes)
+            .map_err(|e| fail(format!("parse rot v3 sig json: {e}")))?;
 
         let server = StaticServer::start_release_v2(
             &dist_dir,
@@ -1944,7 +2112,20 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
         // Boot generation A via /console.html -> PID 1 writes /run/os/boot-healthy -> marks A healthy!
         let boot_a = boot_standalone_console(&page, &format!("{origin}/console.html"))?;
         let state_a = page.evaluate_async(
-            "(async () => ({ href: location.href, state: await window.osStandaloneConsole.installer.getState() }))()",
+            r#"(async () => {
+                const c = window.osStandaloneConsole;
+                const initrdA = JSON.parse(await c.readText('/boot/initramfs-os.img'));
+                const hasInitrdSigA = await c.exec("test -f /boot/initramfs-os.img.sig");
+                const addKeep = await c.exec("sudo bootctl add os-user-keep --title 'Keep User Entry' --linux /vmlinuz-os-wasm --version 1.0.0 --options 'root=cowfs:UUID=auto rw keep=1'");
+                await c.syncFs();
+                return {
+                    href: location.href,
+                    state: await c.installer.getState(),
+                    initrdA,
+                    hasInitrdSigA,
+                    addKeep,
+                };
+            })()"#,
         )?;
         check(
             boot_a["error"].is_null()
@@ -1955,13 +2136,17 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
                     .is_some_and(|h| h.contains(&format!("/boot/releases/{}/assets/console.html", rel_a.release_id)))
                 && state_a["state"]["activeBootVerified"] == true
                 && state_a["state"]["generations"][&rel_a.release_id]["healthy"] == true
-                && state_a["state"]["trustRoot"]["minReleaseSeq"] == 1,
+                && state_a["state"]["trustRoot"]["minReleaseSeq"] == 1
+                && state_a["initrdA"]["sha384"] == initramfs_a
+                && state_a["hasInitrdSigA"]["code"] == 0
+                && state_a["addKeep"]["code"] == 0,
             format!("gen-a boot failed to mark healthy: boot={boot_a} state={state_a}"),
         )?;
         let _ = close_clean_standalone(&page);
 
-        // 2. Upgrade to generation B (seq 2): dual-signed trust rotation advances epoch 1 -> 2,
-        //    ratcheting trustRoot.minReleaseSeq = 2, previous = A!
+        // 2. Upgrade to generation B (seq 2, genuinely DIFFERENT initramfs & kernel descriptors!):
+        //    dual-signed trust rotation advances epoch 1 -> 2, ratcheting minReleaseSeq = 2,
+        //    and boots cleanly against Release A's existing ESP (F3) while preserving os-user-keep.conf!
         server.set_active_release(&rel_b.release_id, trust_v2_json.clone());
         server.set_route_override(
             "/boot/entries",
@@ -1998,11 +2183,85 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
             format!("unexpected state after installing gen-b: {state_b}"),
         )?;
 
-        // 3. Sever network completely, simulate crash of B before PID 1 markBootHealthy!
+        let boot_b = boot_standalone_console(&page, &format!("{origin}/console.html"))?;
+        let state_b_live = page.evaluate_async(
+            r#"(async () => {
+                const c = window.osStandaloneConsole;
+                const initrdB = JSON.parse(await c.readText('/boot/initramfs-os.img'));
+                const hasInitrdSigB = await c.exec("test -f /boot/initramfs-os.img.sig");
+                const keptEntry = await c.readText('/boot/loader/entries/os-user-keep.conf');
+                return {
+                    state: await c.installer.getState(),
+                    initrdB,
+                    hasInitrdSigB,
+                    keptEntry,
+                };
+            })()"#,
+        )?;
+        check(
+            boot_b["error"].is_null()
+                && boot_b["releaseId"] == rel_b.release_id
+                && boot_b["status"]["stage"] == "stage2"
+                && state_b_live["state"]["active"] == rel_b.release_id
+                && state_b_live["state"]["activeBootVerified"] == true
+                && state_b_live["state"]["generations"][&rel_b.release_id]["healthy"] == true
+                && state_b_live["initrdB"]["sha384"] == initramfs_b
+                && state_b_live["hasInitrdSigB"]["code"] == 0
+                && state_b_live["keptEntry"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("Keep User Entry")),
+            format!("F3 ESP upgrade to gen-b failed: boot={boot_b} live={state_b_live}"),
+        )?;
+        let _ = close_clean_standalone(&page);
+
+        // 3. Install generation C (seq 3, distinct initramfs), sever network, simulate crash before
+        //    PID 1 markBootHealthy -> auto-rollback to healthy generation B (seq 2 < minReleaseSeq 3)!
+        server.set_active_release(&rel_c.release_id, trust_v3_json.clone());
+        server.set_route_override(
+            "/boot/entries",
+            200,
+            "application/json; charset=utf-8",
+            entries_body(
+                &rel_c.release_id,
+                &trust_v3_json,
+                &trust_v3_bytes,
+                Some(json!([
+                    {
+                        "payload_b64": b64url_encode(&rot_payload_bytes),
+                        "signature": rot_sig_json,
+                    },
+                    {
+                        "payload_b64": b64url_encode(&rot_payload_v3_bytes),
+                        "signature": rot_sig_v3_json,
+                    },
+                ])),
+            ),
+        );
+        page.navigate(&format!("{origin}/offline-boot.html"))?;
+        page.wait_for(READY, POLL, "Boolean(window.osOffline?.installer)")?;
+        let state_c = evaluate_long_async(
+            &page,
+            Duration::from_secs(120),
+            &format!(
+                r#"(async () => {{
+                    await window.osOffline.installer.install({id});
+                    return window.osOffline.installer.getState();
+                }})()"#,
+                id = json!(rel_c.release_id)
+            ),
+        )?;
+        check(
+            state_c["active"] == rel_c.release_id
+                && state_c["previous"] == rel_b.release_id
+                && state_c["activeBootVerified"] == false
+                && state_c["trustRoot"]["minReleaseSeq"] == 3,
+            format!("unexpected state after installing gen-c: {state_c}"),
+        )?;
+
         bctx.clear_cookies()?;
         drop(server);
 
-        let crashed_b = evaluate_long_async(
+        let crashed_c = evaluate_long_async(
             &page,
             Duration::from_secs(90),
             r#"(async () => {
@@ -2012,27 +2271,27 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
             })()"#,
         )?;
         check(
-            crashed_b["releaseId"] == rel_b.release_id
-                && crashed_b["state"]["activeBootVerified"] == false
-                && crashed_b["state"]["bootAttempts"].as_u64().unwrap_or(0) >= 1,
-            format!("unexpected crashed_b state: {crashed_b}"),
+            crashed_c["releaseId"] == rel_c.release_id
+                && crashed_c["state"]["activeBootVerified"] == false
+                && crashed_c["state"]["bootAttempts"].as_u64().unwrap_or(0) >= 1,
+            format!("unexpected crashed_c state: {crashed_c}"),
         )?;
 
-        // 4. Next offline navigation to /console.html auto-rolls back to healthy A (seq 1 < minReleaseSeq 2)!
+        // 4. Next offline navigation to /console.html auto-rolls back to healthy B (seq 2 < minReleaseSeq 3)!
         let rolled = boot_standalone_console(&page, &format!("{origin}/console.html"))?;
         let rolled_state = page.evaluate_async("window.osStandaloneConsole.installer.getState()")?;
         check(
             rolled["error"].is_null()
-                && rolled["releaseId"] == rel_a.release_id
+                && rolled["releaseId"] == rel_b.release_id
                 && rolled["status"]["stage"] == "stage2"
-                && rolled_state["active"] == rel_a.release_id
+                && rolled_state["active"] == rel_b.release_id
                 && rolled_state["activeBootVerified"] == true
-                && rolled_state["trustRoot"]["minReleaseSeq"] == 2,
-            format!("authorized minReleaseSeq rollback to gen-a failed: boot={rolled} state={rolled_state}"),
+                && rolled_state["trustRoot"]["minReleaseSeq"] == 3,
+            format!("authorized minReleaseSeq rollback to gen-b failed: boot={rolled} state={rolled_state}"),
         )?;
 
         // 5. Verify SW serves bounded 206 OPFS Range slice offline + F2-02 Cache Storage tamper fails 409!
-        let first_blob = rolled_state["generations"][&rel_a.release_id]["blobs"][0]
+        let first_blob = rolled_state["generations"][&rel_b.release_id]["blobs"][0]
             .as_str()
             .ok_or_else(|| fail(format!("missing blob in rolled_state: {rolled_state}")))?
             .to_owned();
@@ -2073,7 +2332,7 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
                 const swRes = await fetch('/boot/releases/' + id + '/assets/client_kernel_bg.wasm', {{ cache: 'no-store' }});
                 return swRes.status;
             }})()"#,
-            id = json!(rel_a.release_id)
+            id = json!(rel_b.release_id)
         ))?;
         check(
             tamper_status == 409,

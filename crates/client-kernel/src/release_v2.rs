@@ -316,7 +316,15 @@ fn verify_bundle_core(
         let resolved = initramfs_comp.resolve(required)?;
         initramfs_bins.push(json!({ "path": required, "resolved": resolved }));
     }
-    Ok(json!({
+    let initramfs_descriptor_sha384 = serde_json::from_slice::<serde_json::Value>(release_bytes)
+        .ok()
+        .and_then(|v| {
+            v.get("initramfs_descriptor_sha384")
+                .and_then(|s| s.as_str())
+                .filter(|s| is_lower_hex_sha384(s))
+                .map(str::to_owned)
+        });
+    let mut summary = json!({
         "id": release_id,
         "name": release.name,
         "version": release.version,
@@ -331,7 +339,11 @@ fn verify_bundle_core(
         "confext": release.confext,
         "initramfs_bins": initramfs_bins,
         "composition_entries": sys_comp.entries.len(),
-    }))
+    });
+    if let Some(desc_sha) = initramfs_descriptor_sha384 {
+        summary["initramfs_descriptor_sha384"] = json!(desc_sha);
+    }
+    Ok(summary)
 }
 
 fn js_err(msg: impl Into<String>) -> JsValue {
@@ -816,6 +828,7 @@ mod tests {
                     host_adapter: range(image::HOST_ADAPTER),
                 },
                 kernel_descriptor_sha384: digest(b"kernel-descriptor"),
+                initramfs_descriptor_sha384: digest(b"initramfs-descriptor"),
                 boot: boot_id.clone(),
                 initramfs: initramfs_id.clone(),
                 root_template: root_tpl_id.clone(),
