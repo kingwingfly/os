@@ -252,13 +252,7 @@ pub fn encode_info_block_size(min_block: u32, preferred_block: u32, max_block: u
     out
 }
 
-pub async fn read_request<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<NbdRequest>> {
-    let mut buf = [0u8; 28];
-    match r.read_exact(&mut buf).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
-    }
+fn decode_request_header(buf: &[u8; 28]) -> io::Result<NbdRequest> {
     let magic = u32::from_be_bytes(buf[0..4].try_into().unwrap());
     if magic != NBD_REQUEST_MAGIC {
         return Err(io::Error::new(
@@ -266,13 +260,42 @@ pub async fn read_request<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<
             "invalid NBD request magic",
         ));
     }
-    Ok(Some(NbdRequest {
+    Ok(NbdRequest {
         flags: u16::from_be_bytes([buf[4], buf[5]]),
         cmd: u16::from_be_bytes([buf[6], buf[7]]),
         handle: u64::from_be_bytes(buf[8..16].try_into().unwrap()),
         offset: u64::from_be_bytes(buf[16..24].try_into().unwrap()),
         length: u32::from_be_bytes(buf[24..28].try_into().unwrap()),
-    }))
+    })
+}
+
+pub async fn read_request<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<NbdRequest>> {
+    let mut buf = [0u8; 28];
+    match r.read_exact(&mut buf).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    decode_request_header(&buf).map(Some)
+}
+
+/// Wait without an inactivity timeout for the first byte of the next request, then enforce
+/// `rest_timeout` while completing the remaining 27 header bytes so healthy idle mounts stay
+/// connected while stalled partial headers still time out.
+pub async fn read_request_with_header_timeout<R: AsyncRead + Unpin>(
+    r: &mut R,
+    rest_timeout: Duration,
+) -> io::Result<Option<NbdRequest>> {
+    let mut buf = [0u8; 28];
+    let n = r.read(&mut buf[..1]).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    match tokio::time::timeout(rest_timeout, r.read_exact(&mut buf[1..])).await {
+        Ok(Ok(_)) => decode_request_header(&buf).map(Some),
+        Ok(Err(e)) => Err(e),
+        Err(elapsed) => Err(io::Error::from(elapsed)),
+    }
 }
 
 pub async fn write_request<W: AsyncWrite + Unpin>(w: &mut W, req: &NbdRequest) -> io::Result<()> {

@@ -19,7 +19,7 @@ pub fn test_bundle_dir() -> PathBuf {
                 }
             }
             let tmp = PathBuf::from("/tmp/os-native-test-bundle");
-            if tmp.join("release.json").is_file() && tmp.join("publisher.json").is_file() {
+            if tmp.join("release.json").is_file() {
                 return tmp;
             }
             panic!(
@@ -27,6 +27,13 @@ pub fn test_bundle_dir() -> PathBuf {
             );
         })
         .clone()
+}
+
+/// Provision this anchor independently when signing the test fixture.
+pub fn test_trust_path() -> PathBuf {
+    std::env::var_os("OS_NATIVE_TEST_TRUST")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp/os-native-test-trust.json"))
 }
 
 /// RAII temporary directory automatically deleted when dropped.
@@ -37,7 +44,7 @@ pub struct TempDir {
 impl TempDir {
     pub fn new(prefix: &str) -> Self {
         let mut raw = [0u8; 8];
-        let _ = os_native::dev_backend::fill_os_random(&mut raw);
+        os_native::dev_backend::fill_os_random(&mut raw).unwrap();
         let hex = os_image::hex(&raw);
         let path = std::env::temp_dir().join(format!("os-native-test-{prefix}-{hex}"));
         std::fs::create_dir_all(&path).expect("create temp test dir");
@@ -58,6 +65,7 @@ impl Drop for TempDir {
 /// Boot a fresh `NativeOsHost` against the signed Release v2 bundle in `state_dir`.
 pub fn boot_host(state_dir: &Path, spawn_console_shell: bool) -> NativeOsHost {
     let mut cfg = NativeBootConfig::new(test_bundle_dir(), state_dir.to_path_buf());
+    cfg.trust_path = Some(test_trust_path());
     cfg.spawn_console_shell = spawn_console_shell;
     cfg.boot_timeout = Duration::from_secs(30);
     NativeOsHost::boot(cfg).expect("boot NativeOsHost")

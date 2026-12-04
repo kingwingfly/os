@@ -25,7 +25,12 @@ use os_cluster_state::{
     default_cluster_name, encode_value_b64, valid_cluster_name,
 };
 use abi::overlay::{OVERLAY_DEFAULT_LEASE_TTL_SECS, OVERLAY_VERSION, OverlayAttachReply, OverlayAttachRequest, OverlayDetachRequest, OverlayRenewReply, OverlayRenewRequest, OverlayScope, TUN_MAX_MTU, TUN_MIN_MTU, valid_overlay_network_name, valid_tun_ifname};
-use os_net_policy::overlay::{IpamLeaseRecord, OverlayEndpointRecord, TenantOverlayConfig, overlay_config_key, overlay_endpoint_key, overlay_ipam_v4_key, overlay_ipam_v4_prefix, overlay_ipam_v6_key, overlay_node_endpoint_key};
+use os_net_policy::overlay::{
+    IpamLeaseRecord, OverlayEndpointRecord, TenantOverlayConfig, overlay_network_config_key,
+    overlay_network_endpoint_key, overlay_network_ipam_v4_key, overlay_network_ipam_v4_prefix,
+    overlay_network_ipam_v6_key, overlay_network_node_endpoint_key,
+    overlay_network_node_endpoint_prefix,
+};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use os_cluster_state::ClusterGrant;
 use serde::{Deserialize, Serialize};
@@ -45,7 +50,47 @@ pub(crate) struct VerifiedOverlayCred {
     #[allow(dead_code)]
     pub uid: u32,
     pub node_id: Option<String>,
+    #[serde(default)]
+    pub enrolled_cluster: Option<String>,
     pub overlay: OverlayScope,
+}
+
+fn resolve_overlay_cluster(
+    verified: &VerifiedOverlayCred,
+    asked: Option<&str>,
+) -> std::result::Result<String, OverlayErr> {
+    if let Some(req_c) = asked
+        && !valid_cluster_name(req_c)
+    {
+        return Err(OverlayErr::new(Errno::EINVAL, "invalid cluster name"));
+    }
+    if let Some(ref enrolled) = verified.enrolled_cluster {
+        if !valid_cluster_name(enrolled) {
+            return Err(OverlayErr::new(Errno::EACCES, "invalid enrolled cluster"));
+        }
+        if let Some(req_c) = asked
+            && req_c != enrolled
+        {
+            return Err(OverlayErr::new(
+                Errno::EACCES,
+                "requested cluster does not match enrolled node cluster",
+            ));
+        }
+        return Ok(enrolled.clone());
+    }
+    if verified.ns.starts_with("node.") {
+        return Err(OverlayErr::new(
+            Errno::EACCES,
+            "node credential missing enrolled cluster",
+        ));
+    }
+    let cluster = asked
+        .map(str::to_owned)
+        .unwrap_or_else(default_cluster_name);
+    if !valid_cluster_name(&cluster) {
+        return Err(OverlayErr::new(Errno::EINVAL, "invalid cluster name"));
+    }
+    Ok(cluster)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -98,6 +143,70 @@ impl OverlayErr {
             message: message.into(),
         }
     }
+}
+
+async fn used_ipv4<F, Fut>(
+    tenant: &str,
+    network: &str,
+    mut rpc: F,
+) -> std::result::Result<HashSet<Ipv4Addr>, OverlayErr>
+where
+    F: FnMut(ClusterCall) -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<ClusterReply, OverlayErr>>,
+{
+    let prefix = overlay_network_ipam_v4_prefix(tenant, network);
+    let end = os_cluster_state::prefix_range_end(&prefix)
+        .ok_or_else(|| OverlayErr::new(Errno::EINVAL, "invalid IPAM prefix"))?;
+    let mut start = prefix.clone();
+    let mut pinned = 0;
+    let mut used = HashSet::new();
+    const LIMIT: u32 = os_cluster_state::CLUSTER_RANGE_MAX_LIMIT;
+    const PAGES: usize =
+        os_cluster_state::CLUSTER_MAX_LIVE_KEYS_PER_TENANT.div_ceil(LIMIT as usize);
+    for _ in 0..PAGES {
+        let reply = rpc(ClusterCall::Range {
+            key: start.clone(),
+            range_end: RangeEnd::Key(end.clone()),
+            revision: pinned,
+            limit: Some(LIMIT),
+            keys_only: true,
+            count_only: false,
+        })
+        .await?;
+        let ClusterReply::Range {
+            revision,
+            kvs,
+            more,
+            ..
+        } = reply
+        else {
+            return Err(OverlayErr::new(Errno::EIO, "unexpected IPAM range reply"));
+        };
+        if pinned == 0 {
+            pinned = revision;
+        }
+        if more && (pinned == 0 || kvs.is_empty()) {
+            return Err(OverlayErr::new(Errno::EIO, "invalid IPAM cursor"));
+        }
+        for row in kvs {
+            let ip = row
+                .key
+                .strip_prefix(&prefix)
+                .and_then(os_net_policy::overlay::parse_ipv4_key_segment)
+                .filter(|_| row.key >= start)
+                .ok_or_else(|| OverlayErr::new(Errno::EIO, "invalid IPAM key"))?;
+            used.insert(ip);
+            start = row.key;
+            start.push('-');
+        }
+        if !more {
+            return Ok(used);
+        }
+    }
+    Err(OverlayErr::new(
+        Errno::E2BIG,
+        "IPAM range exceeds tenant key limit",
+    ))
 }
 
 fn io_err(e: worker::Error) -> OverlayErr {
@@ -180,7 +289,7 @@ async fn verify_overlay_cred(
     env: &Env,
 ) -> std::result::Result<VerifiedOverlayCred, OverlayErr> {
     let headers = Headers::new();
-    for name in ["Cookie", "X-Process-Token", "X-OS-Instance"] {
+    for name in ["Cookie", "X-Process-Token", "X-OS-Instance", "X-OS-Tenant"] {
         if let Some(v) = header(req, name)? {
             headers.set(name, &v).map_err(io_err)?;
         }
@@ -222,12 +331,15 @@ async fn verify_overlay_cred(
     resources::checked_io(
         env,
         IoRequest {
+            batch_id: None,
             ns: verified.ns.clone(),
             token: verified.cred_hash.clone(),
             token_is_hash: true,
             pid: None,
             write: false,
             bytes: 0,
+            settle_admitted: false,
+            instance_id: None,
         },
     )
     .await
@@ -298,12 +410,15 @@ pub(crate) async fn revalidate_overlay_sessions(
         let alive = resources::checked_io(
             env,
             IoRequest {
+                batch_id: None,
                 ns,
                 token: cred_hash,
                 token_is_hash: true,
                 pid: None,
                 write: false,
                 bytes: 0,
+                settle_admitted: false,
+                instance_id: None,
             },
         )
         .await
@@ -340,6 +455,7 @@ pub(crate) async fn cluster_overlay_rpc(
     call: ClusterCall,
 ) -> std::result::Result<ClusterReply, OverlayErr> {
     let cmd = ClusterDoRpc {
+        enrolled_cluster: Some(cluster.to_owned()),
         grant: overlay_ipam_grant(tenant, owner),
         cluster: cluster.to_string(),
         call,
@@ -456,7 +572,7 @@ fn decode_overlay_ticket(raw: &str) -> std::result::Result<DecodedTicket, Overla
     if !valid_cluster_name(&cluster)
         || !os_cluster_state::valid_tenant_name(&tenant)
         || !valid_overlay_network_name(&network)
-        || (!ns.starts_with("session.") && !ns.starts_with("node."))
+        || (!crate::creds::valid_gateway_namespace(&ns))
         || secret.len() != 64
         || !secret.bytes().all(|b| b.is_ascii_hexdigit())
     {
@@ -527,7 +643,7 @@ async fn ensure_tenant_config(
     owner: &str,
     network: &str,
 ) -> std::result::Result<TenantOverlayConfig, OverlayErr> {
-    let cfg_key = overlay_config_key(tenant);
+    let cfg_key = overlay_network_config_key(tenant, network);
     for _ in 0..3 {
         let reply = cluster_overlay_rpc(
             env,
@@ -639,10 +755,7 @@ async fn handle_attach(
             ),
         ));
     }
-    let cluster = ask.cluster.unwrap_or_else(default_cluster_name);
-    if !valid_cluster_name(&cluster) {
-        return Err(OverlayErr::new(Errno::EINVAL, "invalid cluster name"));
-    }
+    let cluster = resolve_overlay_cluster(&verified, ask.cluster.as_deref())?;
     let ifname = match ask.ifname {
         Some(n) if !n.is_empty() => {
             if !valid_tun_ifname(&n) {
@@ -737,39 +850,34 @@ async fn handle_attach(
     };
 
     // 2. Atomically allocate IPv4 (+ optional IPv6) + endpoint records via CAS Txn.
-    let ep_key = overlay_endpoint_key(&verified.tenant, &endpoint_id);
-    let node_ep_key = overlay_node_endpoint_key(&verified.tenant, &node_id, &endpoint_id);
+    let ep_key = overlay_network_endpoint_key(&verified.tenant, &ask.network, &endpoint_id);
+    let node_ep_key =
+        overlay_network_node_endpoint_key(&verified.tenant, &ask.network, &node_id, &endpoint_id);
     let now = auth::now();
     let mut allocated: Option<(Ipv4Addr, Option<String>)> = None;
 
     for _attempt in 0..8 {
-        let range_reply = cluster_overlay_rpc(
-            env,
-            &cluster,
-            &verified.tenant,
-            &verified.cred_hash,
-            ClusterCall::Range {
-                key: overlay_ipam_v4_prefix(&verified.tenant),
-                range_end: RangeEnd::Prefix,
-                limit: Some(512),
-                revision: 0,
-                keys_only: true,
-                count_only: false,
-            },
-        )
-        .await?;
-        let mut used: HashSet<Ipv4Addr> = HashSet::new();
-        if let ClusterReply::Range { kvs, .. } = range_reply {
-            for kv in kvs {
-                if let Some(seg) = kv.key.rsplit('/').next()
-                    && let Some(ip) = os_net_policy::overlay::parse_ipv4_key_segment(seg)
-                {
-                    used.insert(ip);
-                }
+        let used = match used_ipv4(&verified.tenant, &ask.network, |call| {
+            cluster_overlay_rpc(env, &cluster, &verified.tenant, &verified.cred_hash, call)
+        })
+        .await
+        {
+            Ok(used) => used,
+            Err(e) => {
+                let _ = cluster_overlay_rpc(
+                    env,
+                    &cluster,
+                    &verified.tenant,
+                    &verified.cred_hash,
+                    ClusterCall::LeaseRevoke { lease_id },
+                )
+                .await;
+                return Err(e);
             }
-        }
+        };
         // Enforce per-caller / per-node `max_interfaces` strictly against active node endpoints.
-        let node_ep_prefix = format!("/t/{}/overlay/node-endpoints/{node_id}/", verified.tenant);
+        let node_ep_prefix =
+            overlay_network_node_endpoint_prefix(&verified.tenant, &ask.network, &node_id);
         let node_count_reply = cluster_overlay_rpc(
             env,
             &cluster,
@@ -884,7 +992,7 @@ async fn handle_attach(
             fence_epoch: 1,
             allocated_at: now,
         };
-        let ip_key = overlay_ipam_v4_key(&verified.tenant, chosen_v4);
+        let ip_key = overlay_network_ipam_v4_key(&verified.tenant, &ask.network, chosen_v4);
         let ip_bytes = serde_json::to_vec(&ip_rec)
             .map_err(|_| OverlayErr::new(Errno::EIO, "encode ip rec"))?;
         let ep_bytes = serde_json::to_vec(&ep_rec)
@@ -921,7 +1029,7 @@ async fn handle_attach(
             let v6_bytes = serde_json::to_vec(&v6_rec)
                 .map_err(|_| OverlayErr::new(Errno::EIO, "encode v6 rec"))?;
             ops.push(TxnOp::Put {
-                key: overlay_ipam_v6_key(&verified.tenant, v6),
+                key: overlay_network_ipam_v6_key(&verified.tenant, &ask.network, v6),
                 value_b64: encode_value_b64(&v6_bytes)
                     .map_err(|e| OverlayErr::new(e.errno, e.to_string()))?,
                 lease_id,
@@ -1074,14 +1182,11 @@ async fn handle_renew(
             "overlay network not granted",
         ));
     }
-    let cluster = ask.cluster.unwrap_or_else(default_cluster_name);
-    if !valid_cluster_name(&cluster) {
-        return Err(OverlayErr::new(Errno::EINVAL, "invalid cluster name"));
-    }
+    let cluster = resolve_overlay_cluster(&verified, ask.cluster.as_deref())?;
 
     // Confirm endpoint exists in this tenant and belongs to the caller's network + node/instance.
     let expected_node = caller_node_id(&verified);
-    let ep_key = overlay_endpoint_key(&verified.tenant, &ask.endpoint_id);
+    let ep_key = overlay_network_endpoint_key(&verified.tenant, &ask.network, &ask.endpoint_id);
     let range = cluster_overlay_rpc(
         env,
         &cluster,
@@ -1192,14 +1297,11 @@ async fn handle_detach(
             "overlay network not granted",
         ));
     }
-    let cluster = ask.cluster.unwrap_or_else(default_cluster_name);
-    if !valid_cluster_name(&cluster) {
-        return Err(OverlayErr::new(Errno::EINVAL, "invalid cluster name"));
-    }
+    let cluster = resolve_overlay_cluster(&verified, ask.cluster.as_deref())?;
 
     // 1. Look up endpoint record and strictly verify ownership before any mutation or lease revoke.
     let expected_node = caller_node_id(&verified);
-    let ep_key = overlay_endpoint_key(&verified.tenant, &ask.endpoint_id);
+    let ep_key = overlay_network_endpoint_key(&verified.tenant, &ask.network, &ask.endpoint_id);
     let ep_range = cluster_overlay_rpc(
         env,
         &cluster,
@@ -1242,7 +1344,7 @@ async fn handle_detach(
 
     // CAS-delete IPv4 lease key ONLY if still owned by `endpoint_id`.
     if let Ok(ip_v4) = ep_rec.ip.parse::<Ipv4Addr>() {
-        let ip_key = overlay_ipam_v4_key(&verified.tenant, ip_v4);
+        let ip_key = overlay_network_ipam_v4_key(&verified.tenant, &ask.network, ip_v4);
         if let Ok(ClusterReply::Range { kvs: ip_kvs, .. }) = cluster_overlay_rpc(
             env,
             &cluster,
@@ -1292,7 +1394,7 @@ async fn handle_detach(
         .as_deref()
         .and_then(|s| s.parse::<Ipv6Addr>().ok())
     {
-        let ip6_key = overlay_ipam_v6_key(&verified.tenant, ip_v6);
+        let ip6_key = overlay_network_ipam_v6_key(&verified.tenant, &ask.network, ip_v6);
         if let Ok(ClusterReply::Range { kvs: ip6_kvs, .. }) = cluster_overlay_rpc(
             env,
             &cluster,
@@ -1337,8 +1439,12 @@ async fn handle_detach(
     }
 
     // CAS-delete endpoint & node-endpoint keys guarded by `CompareTarget::ModRevision`.
-    let node_ep_key =
-        overlay_node_endpoint_key(&verified.tenant, &ep_rec.node_id, &ask.endpoint_id);
+    let node_ep_key = overlay_network_node_endpoint_key(
+        &verified.tenant,
+        &ask.network,
+        &ep_rec.node_id,
+        &ask.endpoint_id,
+    );
     let node_ep_mod_rev = match cluster_overlay_rpc(
         env,
         &cluster,
@@ -1459,9 +1565,7 @@ async fn handle_connect(
                     "session overlay ticket requires matching os_session cookie",
                 ));
             }
-        } else if decoded.ns.starts_with("node.")
-            && (auth::token_key(req).is_some() || auth::guest_key(req).is_some())
-        {
+        } else if auth::token_key(req).is_some() || auth::guest_key(req).is_some() {
             return Err(OverlayErr::new(
                 Errno::EACCES,
                 "node overlay ticket cannot be used with browser cookies",
@@ -1475,7 +1579,7 @@ async fn handle_connect(
         )
     } else if header(req, "X-Process-Token")?.is_some_and(|t| !t.is_empty()) {
         let verified = verify_overlay_cred(req, env).await?;
-        if !verified.ns.starts_with("node.") {
+        if verified.ns.starts_with("session.") {
             return Err(OverlayErr::new(
                 Errno::EACCES,
                 "session overlay connect requires a single-use ticket",
@@ -1494,12 +1598,9 @@ async fn handle_connect(
                 "overlay network not granted",
             ));
         }
-        let cluster = query_param("cluster").unwrap_or_else(default_cluster_name);
-        if !valid_cluster_name(&cluster) {
-            return Err(OverlayErr::new(Errno::EINVAL, "invalid cluster name"));
-        }
+        let cluster = resolve_overlay_cluster(&verified, query_param("cluster").as_deref())?;
         // Look up the leased endpoint record in ClusterState.
-        let ep_key = overlay_endpoint_key(&verified.tenant, &endpoint_id);
+        let ep_key = overlay_network_endpoint_key(&verified.tenant, &network, &endpoint_id);
         let range = cluster_overlay_rpc(
             env,
             &cluster,
@@ -1635,4 +1736,96 @@ async fn handle_connect(
         .fetch_with_request(sub)
         .await
         .map_err(io_err)
+}
+
+#[cfg(test)]
+mod pagination_tests {
+    use super::*;
+    use futures_util::FutureExt;
+
+    #[test]
+    fn ipam_allocation_scans_past_512_at_one_revision() {
+        let mut keys = (0..513)
+            .map(|i| overlay_network_ipam_v4_key("u7", "prod", Ipv4Addr::from(i as u32)))
+            .collect::<Vec<_>>();
+        keys.sort();
+        let mut pages = 0;
+        let used = used_ipv4("u7", "prod", |call| {
+            let ClusterCall::Range {
+                key,
+                range_end,
+                revision,
+                limit,
+                keys_only,
+                ..
+            } = call
+            else {
+                panic!()
+            };
+            assert!(key.starts_with("/t/u7/overlay/networks/prod/ipam/v4/"));
+            assert_eq!(limit, Some(512));
+            assert!(keys_only && matches!(range_end, RangeEnd::Key(_)));
+            assert_eq!(revision, if pages == 0 { 0 } else { 37 });
+            pages += 1;
+            let rows: Vec<_> = keys.iter().filter(|k| **k >= key).collect();
+            let kvs = rows
+                .iter()
+                .take(512)
+                .map(|k| os_cluster_state::KeyValue {
+                    key: (**k).clone(),
+                    value_b64: String::new(),
+                    create_revision: 1,
+                    mod_revision: 1,
+                    version: 1,
+                    lease_id: 1,
+                })
+                .collect();
+            std::future::ready(Ok(ClusterReply::Range {
+                revision: 37,
+                compacted_floor: 0,
+                kvs,
+                more: rows.len() > 512,
+                count: rows.len() as u64,
+            }))
+        })
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+        assert_eq!((pages, used.len()), (2, 513));
+    }
+
+    #[test]
+    fn enrolled_node_cluster_cannot_be_overridden_by_request() {
+        let node_cred = VerifiedOverlayCred {
+            tenant: "u1".into(),
+            ns: "node.abc".into(),
+            cred_hash: "h".into(),
+            instance_id: "i".into(),
+            uid: 1,
+            node_id: Some("node-a".into()),
+            enrolled_cluster: Some("prod-east".into()),
+            overlay: OverlayScope::default_network(),
+        };
+        assert_eq!(
+            resolve_overlay_cluster(&node_cred, None).unwrap(),
+            "prod-east"
+        );
+        assert_eq!(
+            resolve_overlay_cluster(&node_cred, Some("prod-east")).unwrap(),
+            "prod-east"
+        );
+        let err = resolve_overlay_cluster(&node_cred, Some("other-cluster")).unwrap_err();
+        assert_eq!(err.errno, Errno::EACCES);
+
+        let missing_enrolled = VerifiedOverlayCred {
+            enrolled_cluster: None,
+            ..node_cred
+        };
+        assert_eq!(
+            resolve_overlay_cluster(&missing_enrolled, Some("default"))
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+    }
 }

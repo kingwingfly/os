@@ -312,7 +312,7 @@ pub(crate) async fn private_image(
             node,
         });
     }
-    let id = vfs::FsId(format!("image:private:{}", crate::random_hex(16)));
+    let id = vfs::FsId(format!("image:private:{}", crate::random_hex(16)?));
     let image = ImageFs::new(id, false, (crate::now_secs(), 0).into(), entries, blobs)?;
     Ok(Rc::new(
         vfs::MountBacking::new(Rc::new(image), vfs::FsType::Image)

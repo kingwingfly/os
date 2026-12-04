@@ -254,14 +254,12 @@ pub enum AtOp {
         name: String,
         target: Handle,
     },
-    #[serde(alias = "remove")]
     Unlink {
         name: String,
     },
     Rmdir {
         name: String,
     },
-    #[serde(alias = "removeIf", alias = "remove_if")]
     UnlinkIf {
         name: String,
         node: NodeId,
@@ -620,10 +618,17 @@ mod classification_tests {
                 );
             }
         }
+        for op in ["remove", "removeIf", "remove_if"] {
+            let mut value = serde_json::json!({"op":op,"name":"f"});
+            if op != "remove" {
+                value["node"] = serde_json::json!(base.node);
+            }
+            assert!(serde_json::from_value::<AtOp>(value).is_err());
+        }
         let ops = [
-            (serde_json::json!({"op":"remove","name":"f"}), true),
+            (serde_json::json!({"op":"unlink","name":"f"}), true),
             (
-                serde_json::json!({"op":"removeIf","name":"f","node":base.node}),
+                serde_json::json!({"op":"unlink_if","name":"f","node":base.node}),
                 true,
             ),
             (

@@ -627,29 +627,6 @@ mod tests {
     }
 
     #[test]
-    fn chunk_document_message_respects_4096_byte_limit_with_unicode_and_escapes() {
-        // Worst-case mix of escaped quotes, backslashes, and multi-byte UTF-8 characters.
-        let big = "\"\\界🚀\n".repeat(1500);
-        let chunks = chunk_document_message(7, &big);
-        assert!(chunks.len() > 2);
-        let mut reassembled = String::new();
-        for (idx, frame) in chunks.iter().enumerate() {
-            assert!(
-                frame.len() <= os_gui_proto::MAX_DOCUMENT_MESSAGE,
-                "chunk {idx} exceeded 4096 bytes: {}",
-                frame.len()
-            );
-            let parsed: Value = serde_json::from_str(frame).unwrap();
-            assert_eq!(parsed["t"], "chunk");
-            assert_eq!(parsed["id"], 7);
-            assert_eq!(parsed["i"], idx);
-            assert_eq!(parsed["n"], chunks.len());
-            reassembled.push_str(parsed["d"].as_str().unwrap());
-        }
-        assert_eq!(reassembled, big);
-    }
-
-    #[test]
     fn paste_helper_wraps_only_when_bracketed_paste_active() {
         assert_eq!(format_paste_bytes(b"ls", false), b"ls");
         assert_eq!(format_paste_bytes(b"ls", true), b"\x1b[200~ls\x1b[201~");

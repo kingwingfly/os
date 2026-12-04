@@ -32,7 +32,7 @@ extern "C" {
 const ROLLBACK: &str = "rollback";
 
 /// The version of the tables below, which local state made by an older one does not have.
-pub const SCHEMA_VERSION: &str = "10";
+pub const SCHEMA_VERSION: &str = "11";
 
 const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS execution_owners(lineage TEXT PRIMARY KEY, uid INTEGER NOT NULL)",
@@ -63,7 +63,7 @@ const SCHEMA: &[&str] = &[
     // File descriptors (fds.rs): a session's (each browser is one), by number; the content it
     // reads or writes (none once another writer took it over), where, its open(2) flags,
     // whether it made the file, and when it was last kept (its lease).
-    "CREATE TABLE IF NOT EXISTS fds(sid TEXT NOT NULL, fd INTEGER NOT NULL, file TEXT, device TEXT, path TEXT NOT NULL, flags INTEGER NOT NULL, created INTEGER NOT NULL, leased INTEGER NOT NULL, token TEXT, root INTEGER NOT NULL DEFAULT 0, proc TEXT, exec INTEGER NOT NULL DEFAULT 0, cred TEXT, ino INTEGER, generation TEXT, PRIMARY KEY(sid, fd))",
+    "CREATE TABLE IF NOT EXISTS fds(sid TEXT NOT NULL, fd INTEGER NOT NULL, file TEXT, device TEXT, path TEXT NOT NULL, flags INTEGER NOT NULL, created INTEGER NOT NULL, leased INTEGER NOT NULL, token TEXT, proc TEXT, exec INTEGER NOT NULL DEFAULT 0, cred TEXT, ino INTEGER, generation TEXT, PRIMARY KEY(sid, fd))",
     // The next descriptor number of each session: numbers are not given again, as a session's
     // pages share its descriptors, and one may go on using a number another closed.
     "CREATE TABLE IF NOT EXISTS fd_numbers(sid TEXT PRIMARY KEY, next INTEGER NOT NULL)",
@@ -104,7 +104,7 @@ const SCHEMA: &[&str] = &[
     // its browser's namespace, the process that executed, as whom it acts, and the key its
     // process's descriptors are owned by (that of the image it replaced, which it keeps). The
     // process table is each browser's own Durable Object's (machine.rs).
-    "CREATE TABLE IF NOT EXISTS credentials(token TEXT PRIMARY KEY, ns TEXT NOT NULL, pid INTEGER NOT NULL, uid INTEGER NOT NULL, gid INTEGER NOT NULL, groups TEXT NOT NULL, umask INTEGER NOT NULL, started INTEGER NOT NULL, owner TEXT, expires INTEGER NOT NULL DEFAULT 0, placement TEXT NOT NULL DEFAULT '{}', generation TEXT, cloud_access INTEGER NOT NULL DEFAULT 1)",
+    "CREATE TABLE IF NOT EXISTS credentials(token TEXT PRIMARY KEY, ns TEXT NOT NULL, pid INTEGER NOT NULL, uid INTEGER NOT NULL, gid INTEGER NOT NULL, groups TEXT NOT NULL, umask INTEGER NOT NULL, started INTEGER NOT NULL, owner TEXT NOT NULL, expires INTEGER NOT NULL, placement TEXT NOT NULL, generation TEXT, cloud_access INTEGER NOT NULL)",
     "CREATE INDEX IF NOT EXISTS credentials_ns ON credentials(ns, pid)",
 ];
 
@@ -197,11 +197,11 @@ pub fn create(sql: &SqlStorage) -> Result<()> {
     }
     let tables: Vec<Name> = sql
         .exec(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('users', 'meta')",
+            "SELECT name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' AND name NOT GLOB '_cf_*' AND name NOT GLOB '__miniflare_*'",
             None,
         )?
         .to_array()?;
-    if tables.iter().any(|t| t.name == "users") {
+    if !tables.is_empty() {
         let version: Vec<Value> = if tables.iter().any(|t| t.name == "meta") {
             sql.exec("SELECT v FROM meta WHERE k = 'schema'", None)?
                 .to_array()?
@@ -226,7 +226,11 @@ pub fn create(sql: &SqlStorage) -> Result<()> {
     crate::ws_channels::schema(sql)?;
     // Tables made just now are this version's, said at once: initialization may fail (a
     // missing ADMIN_PASSWORD), and the next start must not take them for an older version's.
-    if !tables.iter().any(|t| t.name == "users") {
+    if tables.is_empty() {
+        sql.exec(
+            "INSERT INTO meta(k,v) VALUES('bootstrap_pending','1')",
+            None,
+        )?;
         sql.exec(
             &format!("INSERT OR REPLACE INTO meta(k, v) VALUES('schema', '{SCHEMA_VERSION}')"),
             None,
@@ -257,7 +261,7 @@ pub fn transact<T: 'static>(
         STARTING.take();
         TELLING.take();
         let mut db = Db {
-            sql: sql.clone(),
+            sql: Backend::Worker(sql.clone()),
             image: None,
         };
         let (value, commit) = work(&mut db);
@@ -443,9 +447,6 @@ pub struct Fd {
     pub flags: u32,
     #[serde(deserialize_with = "flag")]
     pub created: bool,
-    /// Whether it was opened as root (or under sudo), for one made before it kept `cred`.
-    #[serde(deserialize_with = "flag", default)]
-    pub root: bool,
     /// The credentials it was opened with (JSON): what it reads and writes later, it does as
     /// its opener, as a Linux file keeps f_cred, whoever uses it then.
     #[serde(default)]
@@ -538,8 +539,14 @@ fn parent_of(path: &str) -> &str {
 
 /// The tables, read and written within one [`transact`]. A failed query reads as nothing, and
 /// fails the transaction.
+enum Backend {
+    Worker(SqlStorage),
+    #[cfg(all(test, unix))]
+    Native(crate::test_sql::Connection),
+}
+
 pub struct Db {
-    sql: SqlStorage,
+    sql: Backend,
     pub(crate) image: Option<Rc<crate::system::Mounted>>,
 }
 impl Db {
@@ -548,22 +555,65 @@ impl Db {
         query: &str,
         args: Vec<SqlStorageValue>,
     ) -> Vec<T> {
-        self.sql
-            .exec(query, args)
-            .and_then(|c| c.to_array())
-            .unwrap_or_else(|error| {
-                fail(error);
-                Vec::new()
-            })
-    }
-    pub(crate) fn run(&mut self, query: &str, args: Vec<SqlStorageValue>) {
-        if let Err(error) = self
-            .sql
-            .exec(query, args)
-            .and_then(|c| c.to_array::<IgnoredAny>())
-        {
-            fail(error);
+        match &self.sql {
+            Backend::Worker(sql) => sql
+                .exec(query, args)
+                .and_then(|c| c.to_array())
+                .unwrap_or_else(|error| {
+                    fail(error);
+                    Vec::new()
+                }),
+            #[cfg(all(test, unix))]
+            Backend::Native(sql) => sql
+                .query(query, &args)
+                .into_iter()
+                .map(|row| serde_json::from_value(row).expect("SQLite row type mismatch"))
+                .collect(),
         }
+    }
+
+    pub(crate) fn run(&mut self, query: &str, args: Vec<SqlStorageValue>) {
+        match &self.sql {
+            Backend::Worker(sql) => {
+                if let Err(error) = sql
+                    .exec(query, args)
+                    .and_then(|c| c.to_array::<IgnoredAny>())
+                {
+                    fail(error);
+                }
+            }
+            #[cfg(all(test, unix))]
+            Backend::Native(sql) => {
+                sql.query(query, &args);
+            }
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn testing(schemas: &[&[&str]]) -> Self {
+        let mut db = Self {
+            sql: Backend::Native(crate::test_sql::Connection::new()),
+            image: None,
+        };
+        for &schema in schemas {
+            for &stmt in schema {
+                db.run(stmt, vec![]);
+            }
+        }
+        db
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn test_authority() -> Self {
+        let mut db = Self::testing(&[
+            SCHEMA,
+            crate::cloudfs::SCHEMA,
+            crate::tenancy::SCHEMA,
+            crate::iam::SCHEMA,
+            crate::identity::SCHEMA,
+        ]);
+        crate::tenancy::ensure_bootstrap(&mut db);
+        db
     }
 
     /// Counter hook shared by the authority and each Machine; never records paths or tokens.
@@ -768,7 +818,7 @@ impl Db {
     /// The descriptor `fd` of the session `sid`.
     pub fn fd(&self, sid: &str, fd: u32) -> Option<Fd> {
         self.rows(
-            "SELECT fd, file, device, path, flags, created, leased, root, proc, exec, cred, ino, generation FROM fds WHERE sid = ? AND fd = ?",
+            "SELECT fd, file, device, path, flags, created, leased, proc, exec, cred, ino, generation FROM fds WHERE sid = ? AND fd = ?",
             vec![text(sid), int(fd)],
         )
         .pop()
@@ -776,14 +826,14 @@ impl Db {
     /// The descriptors of the session `sid`.
     pub fn fds_of(&self, sid: &str) -> Vec<Fd> {
         self.rows(
-            "SELECT fd, file, device, path, flags, created, leased, root, proc, exec, cred, ino, generation FROM fds WHERE sid = ? ORDER BY fd",
+            "SELECT fd, file, device, path, flags, created, leased, proc, exec, cred, ino, generation FROM fds WHERE sid = ? ORDER BY fd",
             vec![text(sid)],
         )
     }
     /// The descriptor writing `file`, if one is.
     pub fn writer(&self, file: &str) -> Option<Fd> {
         self.rows(
-            "SELECT fd, file, device, path, flags, created, leased, root, proc, exec, cred, ino, generation FROM fds WHERE file = ? AND flags & 3 != 0",
+            "SELECT fd, file, device, path, flags, created, leased, proc, exec, cred, ino, generation FROM fds WHERE file = ? AND flags & 3 != 0",
             vec![text(file)],
         )
         .pop()
@@ -962,10 +1012,9 @@ impl Db {
     /// Keep the credentials `cred` the descriptor `fd` of `sid` was opened with.
     pub fn set_fd_cred(&mut self, sid: &str, fd: u32, cred: &Identity) {
         self.run(
-            "UPDATE fds SET cred = ?, root = ? WHERE sid = ? AND fd = ?",
+            "UPDATE fds SET cred = ? WHERE sid = ? AND fd = ?",
             vec![
                 text(&serde_json::to_string(cred).unwrap_or_default()),
-                int(u32::from(cred.id == 0)),
                 text(sid),
                 int(fd),
             ],
@@ -1663,9 +1712,6 @@ impl kernel::Fs for Db {
         if crate::system::immutable_inode(ino) {
             return kernel::Times::default();
         }
-        if let Some(times) = crate::usr::times(ino) {
-            return times;
-        }
         #[derive(Deserialize)]
         struct Times {
             atime: u64,
@@ -1717,20 +1763,12 @@ impl Store for Db {
                 return None;
             }
         }
-        // Legacy sessions retain their original fixed projection.
-        if self.image.is_none() && crate::usr::is(path) {
-            return crate::usr::node(path);
-        }
         self.rows::<NodeRow>(&format!("{NODE} WHERE n.path = ?"), vec![text(path)])
             .pop()
             .map(|r| r.pair().1)
     }
     fn children(&self, path: &str) -> Vec<(String, Node)> {
-        let image = self
-            .image
-            .as_ref()
-            .map(|image| image.children(path))
-            .or_else(|| crate::usr::children(path));
+        let image = self.image.as_ref().map(|image| image.children(path));
         if !matches!(path, "/" | "/etc" | "/opt")
             && crate::system::owns(self, path)
             && let Some(image) = image
@@ -1950,6 +1988,10 @@ impl Store for Db {
             .collect()
     }
     fn set_user(&mut self, name: &str, user: &User) {
+        let new_account = !os_core::permissions::is_guest_id(user.id)
+            && self
+                .rows::<serde_json::Value>("SELECT 1 FROM users WHERE id = ?", vec![int(user.id)])
+                .is_empty();
         let groups: BTreeSet<u32> = user.groups.clone();
         self.run(
             "INSERT INTO users(id, name, gid, groups, home, locked, salt, hash) VALUES(?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, gid = excluded.gid, groups = excluded.groups, home = excluded.home, locked = excluded.locked, salt = excluded.salt, hash = excluded.hash",
@@ -1964,8 +2006,15 @@ impl Store for Db {
                 text(&user.hash),
             ],
         );
+        if new_account {
+            crate::tenancy::add_default_org_member(self, user.id);
+        }
     }
     fn delete_user(&mut self, name: &str) {
+        self.run(
+            "DELETE FROM meta WHERE k=(SELECT 'relay_principal:' || id FROM users WHERE name=?)",
+            vec![text(name)],
+        );
         self.run("DELETE FROM users WHERE name = ?", vec![text(name)]);
     }
 
@@ -2150,9 +2199,8 @@ fn delete_sessions_credentials_sql() -> String {
 
 fn delete_sessions_controlled_credentials_sql() -> String {
     format!(
-        "SELECT {} FROM credentials WHERE ns != ? AND {} IN (SELECT lineage FROM execution_owners WHERE uid = ?)",
-        crate::creds::columns(),
-        crate::creds::OWNER
+        "SELECT {} FROM credentials WHERE ns != ? AND owner IN (SELECT lineage FROM execution_owners WHERE uid = ?)",
+        crate::creds::columns()
     )
 }
 

@@ -152,9 +152,49 @@ test('recovery navigation keeps child entry points on the same fallback generati
 
 // --- OfflineInstaller atomic install, refusal, and rollback unit tests ---
 
+function createMockWebLocks() {
+  const sharedCounts = new Map();
+  const exclusiveHeld = new Set();
+  return {
+    async request(name, opts, cb) {
+      const mode = opts?.mode ?? 'exclusive';
+      const ifAvailable = Boolean(opts?.ifAvailable);
+      if (mode === 'exclusive') {
+        const busy = exclusiveHeld.has(name) || (sharedCounts.get(name) ?? 0) > 0;
+        if (busy) {
+          if (ifAvailable) return cb(null);
+          throw new Error('exclusive lock busy');
+        }
+        exclusiveHeld.add(name);
+        try {
+          return await cb({ name, mode });
+        } finally {
+          exclusiveHeld.delete(name);
+        }
+      }
+      if (exclusiveHeld.has(name)) {
+        if (ifAvailable) return cb(null);
+        throw new Error('shared lock blocked by exclusive');
+      }
+      sharedCounts.set(name, (sharedCounts.get(name) ?? 0) + 1);
+      try {
+        return await cb({ name, mode });
+      } finally {
+        const next = (sharedCounts.get(name) ?? 1) - 1;
+        if (next <= 0) sharedCounts.delete(name);
+        else sharedCounts.set(name, next);
+      }
+    },
+    isHeld(name) {
+      return exclusiveHeld.has(name) || (sharedCounts.get(name) ?? 0) > 0;
+    },
+  };
+}
+
 function buildMemoryStores() {
   const files = new Map();
   const cachesMap = new Map();
+  const locks = createMockWebLocks();
   let state = {
     format: 'os.offline.state',
     version: 2,
@@ -211,7 +251,7 @@ function buildMemoryStores() {
     },
     cachesMap,
   };
-  return { opfs, stateStore, cacheStore };
+  return { opfs, stateStore, cacheStore, locks };
 }
 
 function makeSignedReleaseBundle(name, { keyPair, extraConfext, mutate = () => {} } = {}) {
@@ -762,45 +802,6 @@ test('OfflineInstaller repairs pre-existing truncated or corrupted OPFS blob on 
 
 // --- Track F2 security, durability, streaming, and concurrency regression tests ---
 
-function createMockWebLocks() {
-  const sharedCounts = new Map();
-  const exclusiveHeld = new Set();
-  return {
-    async request(name, opts, cb) {
-      const mode = opts?.mode ?? 'exclusive';
-      const ifAvailable = Boolean(opts?.ifAvailable);
-      if (mode === 'exclusive') {
-        const busy = exclusiveHeld.has(name) || (sharedCounts.get(name) ?? 0) > 0;
-        if (busy) {
-          if (ifAvailable) return cb(null);
-          throw new Error('exclusive lock busy');
-        }
-        exclusiveHeld.add(name);
-        try {
-          return await cb({ name, mode });
-        } finally {
-          exclusiveHeld.delete(name);
-        }
-      }
-      if (exclusiveHeld.has(name)) {
-        if (ifAvailable) return cb(null);
-        throw new Error('shared lock blocked by exclusive');
-      }
-      sharedCounts.set(name, (sharedCounts.get(name) ?? 0) + 1);
-      try {
-        return await cb({ name, mode });
-      } finally {
-        const next = (sharedCounts.get(name) ?? 1) - 1;
-        if (next <= 0) sharedCounts.delete(name);
-        else sharedCounts.set(name, next);
-      }
-    },
-    isHeld(name) {
-      return exclusiveHeld.has(name) || (sharedCounts.get(name) ?? 0) > 0;
-    },
-  };
-}
-
 function makeMemoryCachesApi(cacheStore) {
   return {
     async open(name) {
@@ -1240,10 +1241,12 @@ test('F2-05: Web Lock boot-attempt guard prevents concurrent tab/SW navigation f
   assert.equal(boot1.rolledBack, false);
   assert.equal(locks.isHeld(`${BOOT_LOCK_PREFIX}${genB.releaseId}`), true);
 
-  // Concurrent SW navigation while Tab 1 is still booting MUST NOT roll back to A!
+  // Concurrent SW navigation while Tab 1 is still booting MUST NOT roll back to A,
+  // and MUST 307-redirect to the immutable pinned release URL!
   const navReq = { url: 'https://os.test/index.html', method: 'GET', mode: 'navigate', headers: new Headers() };
   const navRes = await swFetch(navReq);
-  assert.equal(navRes.status, 200);
+  assert.equal(navRes.status, 307);
+  assert.equal(navRes.headers.get('Location'), `https://os.test/boot/releases/${genB.releaseId}/assets/index.html`);
   assert.equal((await tab1.getState()).active, genB.releaseId);
 
   // Concurrent Tab 2 beginOfflineBoot() MUST ALSO NOT roll back to A!
@@ -1375,4 +1378,511 @@ test('F2-06: createBrowserOpfsStore writes atomically via temp+move with checked
     'failed promotion must clean up partial release dir',
   );
   assert.equal(stores.cacheStore.cachesMap.has(`os-release-v2:${gen.releaseId}`), false);
+});
+
+test('WEB-R2-P1-01 & P1-02: SW authenticates all cached Boot assets (including chunks), treats missing signer as recovery, 307-redirects offline nav, and exempts ?recovery=1', async () => {
+  const keyPair = generateKeyPairSync('ed25519');
+  const genA = makeSignedReleaseBundle('r2-auth-A', {
+    keyPair,
+    mutate: ctx => {
+      const chunkBytes = Buffer.from('export const ok = true;\n');
+      const chunkSha = hash(chunkBytes);
+      ctx.blobs.set(chunkSha, chunkBytes);
+      ctx.bootImg.entries.push(
+        { path: '/chunks', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+        {
+          path: '/chunks/app-chunk.js',
+          uid: 0,
+          gid: 0,
+          mode: 0o644,
+          node: { type: 'file', sha256: chunkSha, size: chunkBytes.length, chunk_size: CHUNK_SIZE_MIN, chunks: [chunkSha] },
+        },
+      );
+    },
+  });
+  const genB = makeSignedReleaseBundle('r2-auth-B', { keyPair });
+  const stores = buildMemoryStores();
+  let activeRoutes = genA.routes;
+  let recoveryFetches = 0;
+
+  const installer = createOfflineInstaller({
+    ...stores,
+    fetch: async url => {
+      const buf = activeRoutes.get(url);
+      return buf ? new Response(buf, { status: 200 }) : new Response(null, { status: 404 });
+    },
+  });
+  const swFetch = createOfflineSwHandler({
+    stateStore: stores.stateStore,
+    opfs: stores.opfs,
+    cachesApi: makeMemoryCachesApi(stores.cacheStore),
+    locksApi: stores.locks,
+    origin: 'https://os.test',
+    fetchFn: async req => {
+      const u = new URL(typeof req === 'string' ? req : req.url, 'https://os.test');
+      if (u.searchParams.get('recovery') === '1') {
+        recoveryFetches++;
+        return new Response('<!doctype html><title>Trusted Recovery</title>', { status: 200 });
+      }
+      return new Response(null, { status: 404 });
+    },
+  });
+
+  await installer.install(genA.releaseId);
+  await installer.beginOfflineBoot();
+  await installer.markBootHealthy(genA.releaseId);
+
+  // 1. Offline nav to `/` 307-redirects to immutable pinned URL preserving query string.
+  const navRes = await swFetch({ url: 'https://os.test/?boot_menu=1', method: 'GET', mode: 'navigate', headers: new Headers() });
+  assert.equal(navRes.status, 307);
+  assert.equal(navRes.headers.get('Location'), `https://os.test/boot/releases/${genA.releaseId}/assets/index.html?boot_menu=1`);
+
+  // 2. Pinned entry page and imported chunk authenticate cleanly.
+  const pinnedIndex = await swFetch({
+    url: `https://os.test/boot/releases/${genA.releaseId}/assets/index.html`,
+    method: 'GET',
+    mode: 'navigate',
+    headers: new Headers(),
+  });
+  assert.equal(pinnedIndex.status, 200);
+  const pinnedChunk = await swFetch(new Request(`https://os.test/boot/releases/${genA.releaseId}/assets/chunks/app-chunk.js`));
+  assert.equal(pinnedChunk.status, 200);
+  assert.equal(await pinnedChunk.text(), 'export const ok = true;\n');
+
+  // 3. Activating genB does NOT disturb tab 1's pinned genA assets.
+  activeRoutes = genB.routes;
+  await installer.install(genB.releaseId);
+  const navB = await swFetch({ url: 'https://os.test/', method: 'GET', mode: 'navigate', headers: new Headers() });
+  assert.equal(navB.status, 307);
+  assert.equal(navB.headers.get('Location'), `https://os.test/boot/releases/${genB.releaseId}/assets/index.html`);
+  const tab1StillA = await swFetch(new Request(`https://os.test/boot/releases/${genA.releaseId}/assets/chunks/app-chunk.js`));
+  assert.equal(tab1StillA.status, 200);
+
+  // 4. Tampering an imported chunk in Cache Storage fails BOTH SW serving (409) AND verifyInstalledOffline!
+  const cacheA = stores.cacheStore.cachesMap.get(`os-release-v2:${genA.releaseId}`);
+  const chunkKey = `/boot/releases/${genA.releaseId}/assets/chunks/app-chunk.js`;
+  const origChunk = cacheA.get(chunkKey).bytes;
+  cacheA.get(chunkKey).bytes = new TextEncoder().encode('export const ok = false;');
+  const tamperedChunkRes = await swFetch(new Request(`https://os.test${chunkKey}`));
+  assert.equal(tamperedChunkRes.status, 409);
+  await assert.rejects(installer.verifyInstalledOffline(genA.releaseId, { verifyAllBlobs: false, verifyCache: true }), /digest mismatch/);
+  cacheA.get(chunkKey).bytes = origChunk;
+
+  // 5. Tampering entry page in Cache Storage returns 503 recovery on navigate.
+  const idxKey = `/boot/releases/${genA.releaseId}/assets/index.html`;
+  cacheA.get(idxKey).bytes = new TextEncoder().encode('<!doctype html><script>evil()</script>');
+  const tamperedIdxRes = await swFetch({ url: `https://os.test${idxKey}`, method: 'GET', mode: 'navigate', headers: new Headers() });
+  assert.equal(tamperedIdxRes.status, 503);
+
+  // 6. Missing signer metadata in IDB state is treated as untrusted recovery (503/409),
+  //    while `/?recovery=1` still bypasses straight to the trusted origin recovery route!
+  await stores.stateStore.updateStrict(cur => {
+    delete cur.generations[genB.releaseId].signer;
+    return cur;
+  });
+  const missingSignerNav = await swFetch({ url: 'https://os.test/', method: 'GET', mode: 'navigate', headers: new Headers() });
+  assert.equal(missingSignerNav.status, 503);
+  const recoveryNav = await swFetch({ url: 'https://os.test/?recovery=1', method: 'GET', mode: 'navigate', headers: new Headers() });
+  assert.equal(recoveryNav.status, 200);
+  assert.equal(recoveryFetches, 1);
+});
+
+test('WEB-R2-P1-10: indeterminate or rejected Web Locks suppress auto-rollback and propagate acquire failure; strict IDB rejects undefined durability', async () => {
+  const keyPair = generateKeyPairSync('ed25519');
+  const genA = makeSignedReleaseBundle('p10-A', { keyPair });
+  const genB = makeSignedReleaseBundle('p10-B', { keyPair });
+  const stores = buildMemoryStores();
+  let activeRoutes = genA.routes;
+
+  const normalInstaller = createOfflineInstaller({
+    ...stores,
+    fetch: async url => {
+      const buf = activeRoutes.get(url);
+      return buf ? new Response(buf, { status: 200 }) : new Response(null, { status: 404 });
+    },
+  });
+  await normalInstaller.install(genA.releaseId);
+  await normalInstaller.beginOfflineBoot();
+  await normalInstaller.markBootHealthy(genA.releaseId);
+  activeRoutes = genB.routes;
+  await normalInstaller.install(genB.releaseId);
+  // Simulate 1 prior attempt on B without marking healthy.
+  await stores.stateStore.updateStrict(cur => {
+    cur.bootAttempts = 1;
+    return cur;
+  });
+
+  // Failing/rejected Web Locks API: SW MUST suppress auto-rollback (keep active=B),
+  // and beginOfflineBoot MUST NOT roll back and MUST reject lock acquisition!
+  const brokenLocks = {
+    async request() {
+      throw new Error('Web Locks manager unavailable');
+    },
+  };
+  const brokenSw = createOfflineSwHandler({
+    stateStore: stores.stateStore,
+    opfs: stores.opfs,
+    cachesApi: makeMemoryCachesApi(stores.cacheStore),
+    locksApi: brokenLocks,
+    origin: 'https://os.test',
+    fetchFn: async () => new Response(null, { status: 404 }),
+  });
+  const navRes = await brokenSw({ url: 'https://os.test/', method: 'GET', mode: 'navigate', headers: new Headers() });
+  assert.equal(navRes.status, 307);
+  assert.equal((await stores.stateStore.read()).active, genB.releaseId, 'SW must not auto-rollback on broken Web Locks');
+
+  const brokenInstaller = createOfflineInstaller({
+    ...stores,
+    locks: brokenLocks,
+    fetch: async () => new Response(null, { status: 404 }),
+  });
+  await assert.rejects(brokenInstaller.beginOfflineBoot(), /Web Locks manager unavailable/);
+  assert.equal((await stores.stateStore.read()).active, genB.releaseId, 'beginOfflineBoot must not auto-rollback on broken Web Locks');
+
+  // Strict IDB transaction helper MUST reject tx.durability === undefined.
+  const { openStrictWriteTransaction } = await import('../web/kernel/fs-store.js');
+  const fakeDb = {
+    transaction() {
+      return { aborted: false, abort() { this.aborted = true; } };
+    },
+  };
+  assert.throws(() => openStrictWriteTransaction(fakeDb, 'meta'), err => err?.errno === 'EOPNOTSUPP');
+});
+
+test('WEB-R2-P1-11: interrupted install with alternate chunk_size on shared blob never breaks healthy active generation blob reads', async () => {
+  const keyPair = generateKeyPairSync('ed25519');
+  const sharedBytes = Buffer.alloc(CHUNK_SIZE_MIN * 2 + 17, 0x42);
+  const sharedSha = hash(sharedBytes);
+  const makeWithChunkSize = (name, cs) => makeSignedReleaseBundle(name, {
+    keyPair,
+    mutate: ctx => {
+      ctx.blobs.set(sharedSha, sharedBytes);
+      const chunks = chunkDigests(sharedBytes, cs);
+      ctx.baseImg.entries.push({
+        path: '/usr/bin/shared-tool',
+        uid: 0,
+        gid: 0,
+        mode: 0o755,
+        node: { type: 'file', sha256: sharedSha, size: sharedBytes.length, chunk_size: cs, chunks },
+      });
+    },
+  });
+
+  const genA = makeWithChunkSize('chunk-A', CHUNK_SIZE_MIN);
+  const genB = makeWithChunkSize('chunk-B', CHUNK_SIZE_MIN * 2);
+  const stores = buildMemoryStores();
+  let activeRoutes = genA.routes;
+
+  const installerA = createOfflineInstaller({
+    ...stores,
+    fetch: async url => {
+      const buf = activeRoutes.get(url);
+      return buf ? new Response(buf, { status: 200 }) : new Response(null, { status: 404 });
+    },
+  });
+  await installerA.install(genA.releaseId);
+  await installerA.beginOfflineBoot();
+  await installerA.markBootHealthy(genA.releaseId);
+
+  // Install genB (same blob bytes, 2x chunk_size), but fail during IDB commit AFTER blob promotion!
+  activeRoutes = genB.routes;
+  const failingStateStore = {
+    ...stores.stateStore,
+    async updateStrict() {
+      throw new Error('simulated crash before IDB commit');
+    },
+  };
+  const installerB = createOfflineInstaller({
+    ...stores,
+    stateStore: failingStateStore,
+    fetch: async url => {
+      const buf = activeRoutes.get(url);
+      return buf ? new Response(buf, { status: 200 }) : new Response(null, { status: 404 });
+    },
+  });
+  await assert.rejects(installerB.install(genB.releaseId), /simulated crash before IDB commit/);
+
+  // Healthy active genA MUST still serve Range reads for sharedSha cleanly (206, never 409)!
+  const swFetch = createOfflineSwHandler({
+    stateStore: stores.stateStore,
+    opfs: stores.opfs,
+    cachesApi: makeMemoryCachesApi(stores.cacheStore),
+    locksApi: stores.locks,
+    origin: 'https://os.test',
+    fetchFn: async () => new Response(null, { status: 404 }),
+  });
+  const rangeRes = await swFetch(new Request(`https://os.test/boot/blobs/${sharedSha}`, {
+    headers: { Range: 'bytes=0-15', 'If-Range': `"${sharedSha}"` },
+  }));
+  assert.equal(rangeRes.status, 206);
+  assert.deepEqual(Buffer.from(await rangeRes.arrayBuffer()), sharedBytes.subarray(0, 16));
+});
+
+test('WEB-R3-P1-01: verifyRelease() permits authorized rollback of a healthy sequenced generation below minReleaseSeq and still rejects unhealthy downgrades', async () => {
+  const keyPair = generateKeyPairSync('ed25519');
+  const rawPub = keyPair.publicKey.export({ format: 'der', type: 'spki' }).subarray(-32);
+  const keyId = hash(rawPub);
+  const makeSequenced = (name, seq) => {
+    const b = makeSignedReleaseBundle(name, { keyPair });
+    const rel = JSON.parse(b.routes.get(`/boot/releases/${b.releaseId}/manifest.json`).toString('utf8'));
+    rel.release_seq = seq;
+    const relBuf = Buffer.from(JSON.stringify(rel));
+    const newId = hash(relBuf);
+    const sig = Buffer.from(JSON.stringify({
+      format: 'os.signature',
+      version: 1,
+      key: keyId,
+      signature: sign(null, Buffer.concat([Buffer.from(SIGNING_DOMAIN_RELEASE_V2 + '\0'), relBuf]), keyPair.privateKey).toString('hex'),
+    }));
+    const routes = new Map(b.routes);
+    routes.set(`/boot/releases/${newId}/manifest.json`, relBuf);
+    routes.set(`/boot/releases/${newId}/signature.json`, sig);
+    for (const [k, v] of [...b.routes.entries()]) {
+      if (k.startsWith(`/boot/releases/${b.releaseId}/assets/`)) {
+        routes.set(k.replace(b.releaseId, newId), v);
+      }
+    }
+    routes.set('/boot/entries', Buffer.from(JSON.stringify({
+      format: 'os.boot',
+      version: 2,
+      default: newId,
+      protocol: 2,
+      schema: 10,
+      min_release_seq: seq,
+      trust: b.trust,
+    })));
+    return { ...b, releaseId: newId, routes };
+  };
+
+  const rel1 = makeSequenced('rollback-seq-1', 1);
+  const rel2 = makeSequenced('rollback-seq-2', 2);
+  const stores = buildMemoryStores();
+  let activeRoutes = rel1.routes;
+
+  const installer = createOfflineInstaller({
+    ...stores,
+    fetch: async url => {
+      const buf = activeRoutes.get(url);
+      return buf ? new Response(buf, { status: 200 }) : new Response(null, { status: 404 });
+    },
+  });
+
+  // 1. Install seq 1 -> boot -> markBootHealthy (`generations[rel1].healthy === true`).
+  await installer.install(rel1.releaseId);
+  await installer.beginOfflineBoot();
+  await installer.markBootHealthy(rel1.releaseId);
+  assert.equal((await installer.getState()).generations[rel1.releaseId].healthy, true);
+
+  // 2. Install seq 2 (ratchets `trustRoot.minReleaseSeq = 2`, `previous = rel1`).
+  activeRoutes = rel2.routes;
+  await installer.install(rel2.releaseId);
+  const stAfter2 = await installer.getState();
+  assert.equal(stAfter2.active, rel2.releaseId);
+  assert.equal(stAfter2.previous, rel1.releaseId);
+  assert.equal(stAfter2.trustRoot.minReleaseSeq, 2);
+
+  // 3. Simulate crash of seq 2 before `markBootHealthy`, then auto-rollback to healthy seq 1.
+  await installer.beginOfflineBoot();
+  await installer.abortOfflineBoot(rel2.releaseId);
+  const rolled = await installer.beginOfflineBoot();
+  assert.equal(rolled.rolledBack, true);
+  assert.equal(rolled.releaseId, rel1.releaseId);
+  const stRolled = await installer.getState();
+  assert.equal(stRolled.active, rel1.releaseId);
+  assert.equal(stRolled.generations[rel1.releaseId].healthy, true);
+  assert.equal(stRolled.trustRoot.minReleaseSeq, 2);
+
+  // 4. Run real `verifyRelease()` on the rolled-back pinned URL `/boot/releases/<rel1>/assets/index.html`
+  //    using the exact IDB state + OPFS files (zero network fetches allowed).
+  const makeMockIdb = stateReader => ({
+    open() {
+      const req = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null, onblocked: null };
+      queueMicrotask(() => {
+        req.result = {
+          objectStoreNames: { contains: () => true },
+          transaction() {
+            const tx = { oncomplete: null, onerror: null, onabort: null };
+            return {
+              ...tx,
+              objectStore() {
+                return {
+                  get() {
+                    const getReq = { result: undefined, error: null, onerror: null };
+                    stateReader().then(val => {
+                      getReq.result = val;
+                      tx.oncomplete?.();
+                    }, err => {
+                      getReq.error = err;
+                      getReq.onerror?.();
+                      tx.onerror?.();
+                    });
+                    return getReq;
+                  },
+                };
+              },
+              set oncomplete(fn) { tx.oncomplete = fn; },
+              set onerror(fn) { tx.onerror = fn; },
+              set onabort(fn) { tx.onabort = fn; },
+            };
+          },
+          close() {},
+        };
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  });
+  const makeOpfsDir = prefixPath => ({
+    async getDirectoryHandle(name) {
+      const next = prefixPath ? `${prefixPath}/${name}` : name;
+      const hasAny = [...stores.opfs.files.keys()].some(k => k.startsWith(`${next}/`));
+      if (!hasAny) throw Object.assign(new Error('not found'), { name: 'NotFoundError' });
+      return makeOpfsDir(next);
+    },
+    async getFileHandle(name) {
+      const full = prefixPath ? `${prefixPath}/${name}` : name;
+      const data = stores.opfs.files.get(full);
+      if (!data) throw Object.assign(new Error('not found'), { name: 'NotFoundError' });
+      return {
+        async getFile() {
+          return {
+            async arrayBuffer() {
+              return data.slice().buffer;
+            },
+          };
+        },
+      };
+    },
+  });
+
+  const saved = {
+    location: globalThis.location,
+    fetch: globalThis.fetch,
+    flag: globalThis.__osReleaseFetch,
+    indexedDB: globalThis.indexedDB,
+    navigatorDesc: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
+  };
+  const setNavigator = value => {
+    Object.defineProperty(globalThis, 'navigator', { value, configurable: true, writable: true });
+  };
+  try {
+    globalThis.indexedDB = makeMockIdb(() => stores.stateStore.read());
+    setNavigator({ storage: { getDirectory: async () => makeOpfsDir('') } });
+    globalThis.fetch = async () => { throw new Error('verifyRelease must not touch network for local rollback'); };
+    globalThis.location = {
+      pathname: `/boot/releases/${rel1.releaseId}/assets/index.html`,
+      href: `https://os.test/boot/releases/${rel1.releaseId}/assets/index.html`,
+      origin: 'https://os.test',
+    };
+    delete globalThis.__osReleaseFetch;
+    const modHealthy = await import(`../web/release.js?test=${sequence++}`);
+    await modHealthy.verifyRelease();
+
+    // 5. Conversely, if a local generation below `minReleaseSeq` is NOT healthy (`healthy: false`),
+    //    `verifyRelease()` MUST STILL refuse the downgrade!
+    await stores.stateStore.updateStrict(cur => {
+      cur.generations[rel1.releaseId].healthy = false;
+      cur.activeBootVerified = false;
+      return cur;
+    });
+    delete globalThis.__osReleaseFetch;
+    const modUnhealthy = await import(`../web/release.js?test=${sequence++}`);
+    await assert.rejects(modUnhealthy.verifyRelease(), /Release downgrade refused \(seq 1 < minReleaseSeq 2\)/);
+  } finally {
+    globalThis.location = saved.location;
+    globalThis.fetch = saved.fetch;
+    globalThis.__osReleaseFetch = saved.flag;
+    globalThis.indexedDB = saved.indexedDB;
+    if (saved.navigatorDesc) Object.defineProperty(globalThis, 'navigator', saved.navigatorDesc);
+    else delete globalThis.navigator;
+  }
+});
+
+test('WEB-R3-P1-02: shared Stage 1 boot helper executes /init, gates Stage 2 strictly on real switch_root, and refuses healthy ack when /init exits 1', async () => {
+  const {
+    claimPid1Owner,
+    createStage1SwitchRootWaiter,
+    execPid1Boot,
+    isStage2AfterSwitchRoot,
+    releasePid1Owner,
+    waitForPid1BootHealthy,
+  } = await import('../web/kernel/stage1-boot.js');
+
+  // 1. Valid-WASM `/init` exiting 1 before switch_root NEVER transitions to stage2 or healthy.
+  let stage = 'stage1';
+  let healthyFileExists = true; // Even if `/run/os/boot-healthy` were forged pre-switch_root!
+  const released = [];
+  const fakeKernel = {
+    boot_status: () => JSON.stringify({ stage }),
+    machine_init_action: async reqJson => {
+      const req = JSON.parse(reqJson);
+      if (req.op === 'inspect') return JSON.stringify({ boot: 'b1', generation: 1 });
+      if (req.op === 'claim') return JSON.stringify({ boot: 'b1', generation: 2, owner: req.owner });
+      if (req.op === 'release') {
+        released.push(req.owner);
+        return JSON.stringify({ boot: 'b1', generation: 2 });
+      }
+      throw new Error(`unexpected op ${req.op}`);
+    },
+    proc_statat: async (_pid, _anchor, path) => {
+      if (path === '/run/os/boot-healthy' && healthyFileExists) return { mode: 0o100644 };
+      throw Object.assign(new Error('ENOENT'), { errno: 'ENOENT' });
+    },
+  };
+
+  const { owner } = await claimPid1Owner(fakeKernel, 'host-1', 'a'.repeat(64));
+  assert.equal(owner.boot, 'b1');
+  assert.equal(owner.generation, 2);
+  assert.equal(isStage2AfterSwitchRoot(fakeKernel, 1), false);
+
+  const invoked = [];
+  const waiterFail = createStage1SwitchRootWaiter(500);
+  const resFail = await execPid1Boot({
+    exec: async (stages, opts) => {
+      invoked.push(stages);
+      await opts.prepare();
+      return { status: 1 };
+    },
+    kernelRequest: async (type, args) => {
+      assert.equal(type, 'boot_init');
+      assert.equal(args.owner.generation, 2);
+      return { pid: 1, path: '/init' };
+    },
+    owner,
+    token: 'b'.repeat(64),
+    stage1: true,
+  });
+  assert.deepEqual(invoked, [[['/init']]]);
+  assert.equal(resFail.status, 1);
+  assert.equal(isStage2AfterSwitchRoot(fakeKernel, 1), false);
+  waiterFail.settle({ ok: false, stage: 'stage1_recovery', error: 'Stage 1 /init exited 1' });
+  const failOutcome = await waiterFail.promise;
+  assert.equal(failOutcome.ok, false);
+  assert.equal(failOutcome.stage, 'stage1_recovery');
+
+  // Health check MUST refuse to report healthy while stage !== 'stage2'!
+  const notHealthy = await waitForPid1BootHealthy({
+    kernel: fakeKernel,
+    timeoutMs: 80,
+    pollMs: 10,
+    requireStage2: true,
+  });
+  assert.equal(notHealthy.healthy, false);
+
+  // 2. Real switch_root flips kernel boot_status().stage to 'stage2', allowing PID 1 reexec + health ack.
+  healthyFileExists = false;
+  stage = 'stage2';
+  assert.equal(isStage2AfterSwitchRoot(fakeKernel, 2), false, 'non-PID-1 must never trigger Stage 2');
+  assert.equal(isStage2AfterSwitchRoot(fakeKernel, 1), true);
+  setTimeout(() => { healthyFileExists = true; }, 25);
+  const healthyRes = await waitForPid1BootHealthy({
+    kernel: fakeKernel,
+    timeoutMs: 500,
+    pollMs: 10,
+    requireStage2: true,
+  });
+  assert.equal(healthyRes.healthy, true);
+
+  await releasePid1Owner(fakeKernel, 'host-1', owner);
+  assert.equal(released.length, 1);
 });

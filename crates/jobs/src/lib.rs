@@ -121,10 +121,36 @@ impl Budget {
     }
 }
 
+/// Bound the decompressed stream, including tar padding, extended headers and skipped members.
+struct LimitedReader<R> {
+    inner: R,
+    left: u64,
+}
+
+impl<R: Read> Read for LimitedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let len = self.left.saturating_add(1).min(buf.len() as u64) as usize;
+        let n = self.inner.read(&mut buf[..len])?;
+        self.left = self
+            .left
+            .checked_sub(n as u64)
+            .ok_or_else(|| io::Error::other("decompressed archive exceeds byte limit"))?;
+        Ok(n)
+    }
+}
+
 /// The members of the archive at `path`, and, given `unpack`, each file member's content
 /// written there as a file named by its index. Sizes are those actually read, not those an
 /// archive claims.
 pub fn list(path: &Path, unpack: Option<&Path>) -> Result<(Format, Vec<Member>), String> {
+    list_with_limit(path, unpack, EXPANDED_MAX)
+}
+
+fn list_with_limit(
+    path: &Path,
+    unpack: Option<&Path>,
+    expanded_limit: u64,
+) -> Result<(Format, Vec<Member>), String> {
     let format = detect(path)?;
     let mut budget = Budget {
         entries: 0,
@@ -138,6 +164,9 @@ pub fn list(path: &Path, unpack: Option<&Path>) -> Result<(Format, Vec<Member>),
         Format::Zip => {
             let mut archive = zip::ZipArchive::new(BufReader::new(File::open(path).map_err(err)?))
                 .map_err(|e| format!("not a readable zip archive: {e}"))?;
+            if archive.len() > ENTRIES_MAX {
+                return Err("too many zip entries".into());
+            }
             for index in 0..archive.len() {
                 budget.entry()?;
                 let mut file = archive.by_index(index).map_err(err)?;
@@ -181,7 +210,10 @@ pub fn list(path: &Path, unpack: Option<&Path>) -> Result<(Format, Vec<Member>),
             } else {
                 Box::new(file)
             };
-            let mut archive = tar::Archive::new(reader);
+            let mut archive = tar::Archive::new(LimitedReader {
+                inner: reader,
+                left: expanded_limit,
+            });
             let entries = archive
                 .entries()
                 .map_err(|e| format!("not a readable tar archive: {e}"))?;
@@ -202,7 +234,10 @@ pub fn list(path: &Path, unpack: Option<&Path>) -> Result<(Format, Vec<Member>),
                     .link_name_bytes()
                     .map(|target| String::from_utf8_lossy(&target).into_owned())
                     .filter(|_| matches!(kind, Kind::Symlink | Kind::Hardlink));
-                let mut size = header.size().unwrap_or(0);
+                let mut size = entry.size();
+                if size > EXPANDED_MAX {
+                    return Err("tar member exceeds byte limit".into());
+                }
                 if kind == Kind::File
                     && let Some(dir) = unpack
                 {
@@ -248,6 +283,185 @@ fn dos_time(seconds: u64) -> zip::DateTime {
     .unwrap_or_default()
 }
 
+fn validate_slot(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name == "."
+        || name.contains("..")
+        || name.len() > 255
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Err("invalid input file slot".into());
+    }
+    Ok(())
+}
+
+fn open_input(dir: &Path, slot: &str) -> Result<File, String> {
+    validate_slot(slot)?;
+    let path = dir.join(slot);
+    if !fs::symlink_metadata(&path).map_err(err)?.is_file() {
+        return Err("input slot must be a regular file".into());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    // O_NOFOLLOW closes the lstat/open race. O_NONBLOCK avoids blocking on a substituted FIFO.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let file = {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::fs::OpenOptionsExt;
+        // Linux UAPI open flags differ on these architectures. Keep the directory fd
+        // across lookup so replacing the name of the input directory cannot redirect it.
+        let nofollow = if cfg!(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )) {
+            0x8000
+        } else {
+            0x20000
+        };
+        let nonblock = if cfg!(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "mips32r6",
+            target_arch = "mips64r6"
+        )) {
+            128
+        } else if cfg!(any(target_arch = "sparc", target_arch = "sparc64")) {
+            0x4000
+        } else {
+            2048
+        };
+        let cloexec = if cfg!(any(target_arch = "sparc", target_arch = "sparc64")) {
+            0x400000
+        } else {
+            0x80000
+        };
+        let parent = options
+            .custom_flags(nofollow | nonblock)
+            .open(dir)
+            .map_err(err)?;
+        if !parent.metadata().map_err(err)?.is_dir() {
+            return Err("invalid input directory".into());
+        }
+        unsafe extern "C" {
+            fn openat(
+                dirfd: std::ffi::c_int,
+                path: *const std::ffi::c_char,
+                flags: std::ffi::c_int,
+                ...
+            ) -> std::ffi::c_int;
+        }
+        let slot = std::ffi::CString::new(slot).map_err(err)?;
+        let fd = unsafe {
+            openat(
+                parent.as_raw_fd(),
+                slot.as_ptr(),
+                nofollow | nonblock | cloexec,
+            )
+        };
+        if fd < 0 {
+            return Err(err(io::Error::last_os_error()));
+        }
+        unsafe { File::from_raw_fd(fd) }
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let file = {
+        #[cfg(any(
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(0x100 | 0x4); // O_NOFOLLOW | O_NONBLOCK
+        }
+        #[cfg(all(
+            unix,
+            not(any(
+                target_vendor = "apple",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_os = "dragonfly"
+            ))
+        ))]
+        return Err("confined input open unavailable on this platform".into());
+        options.open(path).map_err(err)?
+    };
+    if !file.metadata().map_err(err)?.is_file() {
+        return Err("input slot must be a regular file".into());
+    }
+    Ok(file)
+}
+
+/// Maximum number of input slots staged for a single job.
+pub const MAX_INPUT_SLOTS: usize = ENTRIES_MAX;
+/// Maximum total staged input bytes across all slots for a single job.
+pub const MAX_JOB_STAGED_BYTES: u64 = EXPANDED_MAX;
+/// Maximum total expanded member bytes or built archive output bytes per job.
+pub const MAX_BUILD_OUTPUT_BYTES: u64 = EXPANDED_MAX;
+/// Maximum number of chunk hashes returned in one build/faststart response.
+pub const MAX_CHUNK_HASHES: usize = 65_536;
+
+/// Seekable writer enforcing a hard upper bound on the furthest written offset.
+struct LimitedSeekWriter<W> {
+    inner: W,
+    pos: u64,
+    max_written: u64,
+    limit: u64,
+}
+
+impl<W> LimitedSeekWriter<W> {
+    fn new(inner: W, limit: u64) -> Self {
+        Self {
+            inner,
+            pos: 0,
+            max_written: 0,
+            limit,
+        }
+    }
+
+    fn into_inner(self) -> W {
+        self.inner
+    }
+}
+
+impl<W: Write> Write for LimitedSeekWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let end = self
+            .pos
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| io::Error::other("archive output exceeds byte limit"))?;
+        if end > self.limit {
+            return Err(io::Error::other("archive output exceeds byte limit"));
+        }
+        let n = self.inner.write(buf)?;
+        self.pos = self.pos.saturating_add(n as u64);
+        self.max_written = self.max_written.max(self.pos);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl<W: Seek> Seek for LimitedSeekWriter<W> {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        let next = self.inner.seek(pos)?;
+        if next > self.limit {
+            return Err(io::Error::other("archive output exceeds byte limit"));
+        }
+        self.pos = next;
+        Ok(next)
+    }
+}
+
 /// Build an archive of `inputs`, read from the directory `files`, at `out`; every member is
 /// dated `mtime`. Returns its size.
 pub fn build(
@@ -257,13 +471,48 @@ pub fn build(
     files: &Path,
     out: &Path,
 ) -> Result<u64, String> {
-    let writer = BufWriter::new(File::create(out).map_err(err)?);
+    build_with_limits(
+        format,
+        mtime,
+        inputs,
+        files,
+        out,
+        EXPANDED_MAX,
+        MAX_BUILD_OUTPUT_BYTES,
+    )
+}
+
+fn build_with_limits(
+    format: Format,
+    mtime: u64,
+    inputs: &[Input],
+    files: &Path,
+    out: &Path,
+    max_expanded_bytes: u64,
+    max_output_bytes: u64,
+) -> Result<u64, String> {
+    if inputs.len() > ENTRIES_MAX {
+        return Err("too many archive inputs".into());
+    }
+    for input in inputs {
+        if let Some(slot) = &input.file {
+            validate_slot(slot)?;
+            if input.symlink.is_some() || input.hardlink.is_some() {
+                return Err("link member also specifies a content file".into());
+            }
+        }
+    }
+    let mut expanded_bytes = 0u64;
+    let writer = LimitedSeekWriter::new(
+        BufWriter::new(File::create(out).map_err(err)?),
+        max_output_bytes,
+    );
     let open = |input: &Input| -> Result<File, String> {
         let name = input
             .file
             .as_deref()
             .ok_or("a file member has no content")?;
-        File::open(files.join(name)).map_err(|e| format!("{}: {e}", input.name))
+        open_input(files, name)
     };
     match format {
         Format::Zip => {
@@ -289,63 +538,96 @@ pub fn build(
                         .compression_method(zip::CompressionMethod::Deflated)
                         .compression_level(Some(i64::from(LEVEL)))
                 };
+                let left = max_expanded_bytes.saturating_sub(expanded_bytes);
+                let file = open(input)?;
+                let declared = file.metadata().map_err(err)?.len();
+                if declared > left {
+                    return Err("archive expanded inputs exceed byte limit".into());
+                }
                 zip.start_file(input.name.as_str(), options).map_err(err)?;
-                io::copy(&mut BufReader::new(open(input)?), &mut zip).map_err(err)?;
+                let copied = io::copy(&mut BufReader::new(file).take(left + 1), &mut zip)
+                    .map_err(err)?;
+                if copied > left {
+                    return Err("archive expanded inputs exceed byte limit".into());
+                }
+                expanded_bytes = expanded_bytes
+                    .checked_add(copied)
+                    .ok_or("archive expanded inputs exceed byte limit")?;
             }
-            let mut file = zip.finish().map_err(err)?;
-            file.flush().map_err(err)?;
-            let file = file.into_inner().map_err(|e| err(e.error()))?;
+            let mut writer = zip.finish().map_err(err)?;
+            writer.flush().map_err(err)?;
+            let file = writer
+                .into_inner()
+                .into_inner()
+                .map_err(|e| err(e.error()))?;
             size_of(file)
         }
         Format::Tar | Format::Tgz => {
-            let writer: Box<dyn Write> = if format == Format::Tgz {
-                Box::new(
-                    GzBuilder::new()
-                        .mtime(mtime as u32)
-                        .operating_system(255)
-                        .write(writer, Compression::new(LEVEL)),
-                )
-            } else {
-                Box::new(writer)
-            };
-            let mut tar = tar::Builder::new(writer);
-            tar.mode(tar::HeaderMode::Complete);
-            for input in inputs {
-                let mut header = tar::Header::new_gnu();
-                header.set_mode(input.mode & 0o777);
-                header.set_mtime(mtime);
-                header.set_uid(input.uid);
-                header.set_gid(input.gid);
-                header.set_username(&input.owner).map_err(err)?;
-                header.set_groupname(&input.group).map_err(err)?;
-                if let Some((kind, target)) = input
-                    .symlink
-                    .as_ref()
-                    .map(|t| (tar::EntryType::Symlink, t))
-                    .or(input.hardlink.as_ref().map(|t| (tar::EntryType::Link, t)))
-                {
-                    header.set_entry_type(kind);
-                    header.set_size(0);
-                    tar.append_link(&mut header, &input.name, target)
-                        .map_err(err)?;
-                } else if input.file.is_none() {
-                    header.set_entry_type(tar::EntryType::Directory);
-                    header.set_size(0);
-                    let name = format!("{}/", input.name.trim_end_matches('/'));
-                    tar.append_data(&mut header, name, io::empty())
-                        .map_err(err)?;
+            let mut writer = writer;
+            {
+                let mut gzip;
+                let sink: &mut dyn Write = if format == Format::Tgz {
+                    gzip = Some(
+                        GzBuilder::new()
+                            .mtime(mtime as u32)
+                            .operating_system(255)
+                            .write(&mut writer, Compression::new(LEVEL)),
+                    );
+                    gzip.as_mut().unwrap()
                 } else {
-                    let file = open(input)?;
-                    header.set_entry_type(tar::EntryType::Regular);
-                    header.set_size(file.metadata().map_err(err)?.len());
-                    tar.append_data(&mut header, &input.name, BufReader::new(file))
-                        .map_err(err)?;
+                    gzip = None;
+                    &mut writer
+                };
+                let mut tar = tar::Builder::new(sink);
+                tar.mode(tar::HeaderMode::Complete);
+                for input in inputs {
+                    let mut header = tar::Header::new_gnu();
+                    header.set_mode(input.mode & 0o777);
+                    header.set_mtime(mtime);
+                    header.set_uid(input.uid);
+                    header.set_gid(input.gid);
+                    header.set_username(&input.owner).map_err(err)?;
+                    header.set_groupname(&input.group).map_err(err)?;
+                    if let Some((kind, target)) = input
+                        .symlink
+                        .as_ref()
+                        .map(|t| (tar::EntryType::Symlink, t))
+                        .or(input.hardlink.as_ref().map(|t| (tar::EntryType::Link, t)))
+                    {
+                        header.set_entry_type(kind);
+                        header.set_size(0);
+                        tar.append_link(&mut header, &input.name, target)
+                            .map_err(err)?;
+                    } else if input.file.is_none() {
+                        header.set_entry_type(tar::EntryType::Directory);
+                        header.set_size(0);
+                        let name = format!("{}/", input.name.trim_end_matches('/'));
+                        tar.append_data(&mut header, name, io::empty())
+                            .map_err(err)?;
+                    } else {
+                        let left = max_expanded_bytes.saturating_sub(expanded_bytes);
+                        let file = open(input)?;
+                        let len = file.metadata().map_err(err)?.len();
+                        if len > left {
+                            return Err("archive expanded inputs exceed byte limit".into());
+                        }
+                        header.set_entry_type(tar::EntryType::Regular);
+                        header.set_size(len);
+                        tar.append_data(&mut header, &input.name, BufReader::new(file).take(len))
+                            .map_err(err)?;
+                        expanded_bytes = expanded_bytes
+                            .checked_add(len)
+                            .ok_or("archive expanded inputs exceed byte limit")?;
+                    }
+                }
+                tar.finish().map_err(err)?;
+                drop(tar);
+                if let Some(encoder) = gzip {
+                    encoder.finish().map_err(err)?;
                 }
             }
-            let mut writer = tar.into_inner().map_err(err)?;
             writer.flush().map_err(err)?;
-            drop(writer);
-            size_of(File::open(out).map_err(err)?)
+            size_of(writer.into_inner().into_inner().map_err(err)?)
         }
     }
 }
@@ -353,25 +635,57 @@ fn size_of(mut file: File) -> Result<u64, String> {
     file.seek(io::SeekFrom::End(0)).map_err(err)
 }
 
+pub const MIN_CHUNK_SIZE: u64 = 4096;
+
 /// The SHA-256, in hexadecimal, of each `chunk_size` bytes of the file at `path`.
 pub fn chunk_hashes(path: &Path, chunk_size: u64) -> Result<Vec<String>, String> {
-    let mut file = BufReader::new(File::open(path).map_err(err)?);
+    chunk_hashes_with_limit(path, chunk_size, MAX_BUILD_OUTPUT_BYTES, MAX_CHUNK_HASHES)
+}
+
+fn chunk_hashes_with_limit(
+    path: &Path,
+    chunk_size: u64,
+    max_output_bytes: u64,
+    max_chunks: usize,
+) -> Result<Vec<String>, String> {
+    if chunk_size < MIN_CHUNK_SIZE {
+        return Err("chunk_size must be at least 4096".into());
+    }
+    let raw_file = File::open(path).map_err(err)?;
+    let declared_len = raw_file.metadata().map_err(err)?.len();
+    if declared_len > max_output_bytes {
+        return Err("output exceeds byte limit".into());
+    }
+    if declared_len.div_ceil(chunk_size) > max_chunks as u64 {
+        return Err(format!("output exceeds maximum chunk count ({max_chunks})"));
+    }
+    let mut file = BufReader::new(raw_file);
     let mut hashes = Vec::new();
     let mut buffer = vec![0u8; 1 << 16];
+    let mut total_read = 0u64;
     loop {
         let mut hasher = Sha256::new();
         let mut read = 0u64;
         while read < chunk_size {
-            let want = buffer.len().min((chunk_size - read) as usize);
+            let want = (buffer.len() as u64).min(chunk_size - read) as usize;
             let n = file.read(&mut buffer[..want]).map_err(err)?;
             if n == 0 {
                 break;
+            }
+            total_read = total_read
+                .checked_add(n as u64)
+                .ok_or("output exceeds byte limit")?;
+            if total_read > max_output_bytes {
+                return Err("output exceeds byte limit".into());
             }
             hasher.update(&buffer[..n]);
             read += n as u64;
         }
         if read == 0 {
             break;
+        }
+        if hashes.len() >= max_chunks {
+            return Err(format!("output exceeds maximum chunk count ({max_chunks})"));
         }
         hashes.push(
             hasher
@@ -445,6 +759,76 @@ mod tests {
                 false,
             ),
         ]
+    }
+
+    #[test]
+    fn confines_wire_input_slots_and_rejects_non_files() {
+        let s = Scratch::new("slots");
+        let inputs = inputs(&s);
+        let mut member = inputs[1].clone();
+        for name in [
+            "",
+            ".",
+            "..",
+            "../secret",
+            "/etc/passwd",
+            "a/b",
+            "a\\b",
+            "a\0b",
+            "x\ny",
+        ] {
+            member.file = Some(name.into());
+            assert!(
+                build(
+                    Format::Tar,
+                    0,
+                    &[member.clone()],
+                    &s.path("in"),
+                    &s.path("out")
+                )
+                .is_err()
+            );
+        }
+        fs::create_dir(s.path("in/dir")).unwrap();
+        assert!(open_input(&s.path("in"), "dir").is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(s.path("in/0"), s.path("in/link")).unwrap();
+            assert!(open_input(&s.path("in"), "link").is_err());
+            use std::os::unix::ffi::OsStrExt;
+            unsafe extern "C" {
+                fn mkfifo(path: *const std::ffi::c_char, mode: std::ffi::c_uint)
+                -> std::ffi::c_int;
+            }
+            let fifo = std::ffi::CString::new(s.path("in/pipe").as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { mkfifo(fifo.as_ptr(), 0o600) }, 0);
+            assert!(open_input(&s.path("in"), "pipe").is_err());
+        }
+        assert!(open_input(&s.path("in"), "0").is_ok());
+    }
+
+    #[test]
+    fn enforces_archive_and_chunk_limits() {
+        let s = Scratch::new("limits");
+        let inputs = inputs(&s);
+        assert!(chunk_hashes(&s.path("in/0"), 1).is_err());
+        assert!(
+            build(
+                Format::Tar,
+                0,
+                &vec![inputs[0].clone(); ENTRIES_MAX + 1],
+                &s.path("in"),
+                &s.path("out")
+            )
+            .is_err()
+        );
+        build(Format::Tgz, 0, &inputs, &s.path("in"), &s.path("out")).unwrap();
+        assert!(list_with_limit(&s.path("out"), None, 2048).is_err());
+        let mut limited = LimitedReader {
+            inner: &[0u8; 128][..],
+            left: 64,
+        };
+        assert!(io::copy(&mut limited, &mut io::sink()).is_err());
     }
 
     #[test]
@@ -573,8 +957,8 @@ mod tests {
                 fs::read(s.path("b")).unwrap()
             );
             assert_eq!(
-                chunk_hashes(&s.path("a"), 1000).unwrap(),
-                chunk_hashes(&s.path("b"), 1000).unwrap()
+                chunk_hashes(&s.path("a"), MIN_CHUNK_SIZE).unwrap(),
+                chunk_hashes(&s.path("b"), MIN_CHUNK_SIZE).unwrap()
             );
             // zip times count in steps of two seconds.
             build(format, 1_761_400_060, &inputs, &s.path("in"), &s.path("c")).unwrap();
@@ -618,10 +1002,63 @@ mod tests {
         assert_eq!(civil(20_386), (2025, 10, 25));
         assert_eq!(dos_time(1_761_400_000).year(), 2025);
         let s = Scratch::new("hashes");
-        fs::write(s.path("f"), vec![7u8; 2500]).unwrap();
-        let hashes = chunk_hashes(&s.path("f"), 1000).unwrap();
+        fs::write(s.path("f"), vec![7u8; 10_000]).unwrap();
+        let hashes = chunk_hashes(&s.path("f"), MIN_CHUNK_SIZE).unwrap();
         assert_eq!(hashes.len(), 3);
         fs::write(s.path("empty"), b"").unwrap();
-        assert!(chunk_hashes(&s.path("empty"), 1000).unwrap().is_empty());
+        assert!(
+            chunk_hashes(&s.path("empty"), MIN_CHUNK_SIZE)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn repeated_members_and_chunk_hashes_respect_aggregate_budgets() {
+        let s = Scratch::new("budgets");
+        // Incompressible bytes so even gzip output exceeds the small output cap below.
+        let mut payload = Vec::with_capacity(1024);
+        let mut x = 0x1234_5678u32;
+        for _ in 0..1024 {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            payload.push((x >> 24) as u8);
+        }
+        fs::write(s.path("in/0"), &payload).unwrap();
+        let make = |name: &str| Input {
+            name: name.into(),
+            file: Some("0".into()),
+            mode: 0o644,
+            owner: "alice".into(),
+            group: "team".into(),
+            uid: 1000,
+            gid: 1000,
+            store: true,
+            symlink: None,
+            hardlink: None,
+        };
+        let repeated = vec![make("a"), make("b"), make("c")];
+        for format in [Format::Zip, Format::Tar, Format::Tgz] {
+            // 3 * 1024 = 3072 > 2048 expanded limit must be rejected even though slot 0 is only 1024B.
+            assert!(
+                build_with_limits(format, 1_761_400_000, &repeated, &s.path("in"), &s.path("out"), 2048, 65_536)
+                    .is_err(),
+                "expected expanded budget rejection for {format:?}"
+            );
+            // Output byte cap must reject even when expanded input bytes are within limit.
+            assert!(
+                build_with_limits(format, 1_761_400_000, &[make("a")], &s.path("in"), &s.path("out"), 65_536, 512)
+                    .is_err(),
+                "expected output byte cap rejection for {format:?}"
+            );
+        }
+        // Chunk hash vector count cap must reject excessive chunk counts.
+        fs::write(s.path("chunks.bin"), vec![1u8; (MIN_CHUNK_SIZE * 4) as usize]).unwrap();
+        assert!(chunk_hashes_with_limit(&s.path("chunks.bin"), MIN_CHUNK_SIZE, 65_536, 3).is_err());
+        assert_eq!(
+            chunk_hashes_with_limit(&s.path("chunks.bin"), MIN_CHUNK_SIZE, 65_536, 4)
+                .unwrap()
+                .len(),
+            4
+        );
     }
 }

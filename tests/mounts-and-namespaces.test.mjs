@@ -24,7 +24,7 @@ function resolveCargoTargetDir() {
     accessSync(dir, fsConstants.W_OK);
     return dir;
   } catch {
-    return join(tmpdir(), 'os-client-kernel-target');
+    return '/home/ai/target';
   }
 }
 
@@ -136,12 +136,12 @@ function createMemoryIdb() {
               entry.stores.set(storeName, store);
               return { createIndex(idxName, kp) { store.indexes.set(idxName, { keyPath: kp }); } };
             },
-            transaction(storeNames) {
+            transaction(storeNames, _mode = 'readonly', opts = {}) {
               const names = Array.isArray(storeNames) ? storeNames : [storeNames];
               for (const n of names) {
                 if (!entry.stores.has(n)) throw new DOMException(`Missing store ${n}`, 'NotFoundError');
               }
-              const tx = { oncomplete: null, onerror: null, onabort: null, error: null };
+              const tx = { durability: opts?.durability ?? 'default', oncomplete: null, onerror: null, onabort: null, error: null };
               let pending = 0;
               let finished = false;
               const maybeComplete = () => {
@@ -492,27 +492,74 @@ function createHarness(t) {
 // Tests
 // ============================================================================
 
-test('system_mnt_ns topology, /proc/self/mountinfo escaping, /proc/mounts, sysfs -> ENODEV, and propagation flags', async t => {
+test('directory mount refuses unpersistable handles and failed identity or overlap checks', async t => {
+  installEnv();
+  const handle = createFakeFsTree('first').handle();
+  const testOptions = { allowNonCloneableHandlesForTest: true };
+  const store = await createDirectoryStore(handle, testOptions);
+  t.after(() => store.close());
+  await assert.rejects(createDirectoryStore(handle), { errno: 'EIO' });
+
+  const refused = async () => { throw new DOMException('Permission lost', 'NotAllowedError'); };
+  const other = createFakeFsTree('second').handle();
+  await assert.rejects(createDirectoryStore({ ...other, isSameEntry: refused }, testOptions), { errno: 'EACCES' });
+  await assert.rejects(createDirectoryStore({ ...other, resolve: refused }, testOptions), { errno: 'EACCES' });
+  handle.resolve = refused;
+  await assert.rejects(createDirectoryStore(other, testOptions), { errno: 'EACCES' });
+
+  const storage = navigator.storage;
+  const getDirectory = storage.getDirectory;
+  t.after(() => { storage.getDirectory = getDirectory; });
+  storage.getDirectory = async () => ({ resolve: refused });
+  await assert.rejects(createDirectoryStore(handle, testOptions), { errno: 'EACCES' });
+  storage.getDirectory = refused;
+  await assert.rejects(createDirectoryStore(handle, testOptions), { errno: 'EACCES' });
+});
+
+test('system_mnt_ns topology, /sys + /sys/fs/cgroup, /proc/self/mountinfo escaping, /proc/mounts, internal/unknown fstypes -> ENODEV, and propagation flags', async t => {
   const h = createHarness(t);
   const { k } = h;
 
   const sysListing = await k.list_mounts('');
   const byTarget = new Map(sysListing.mounts.map(m => [m.target, m]));
-  for (const target of ['/', '/usr', '/proc', '/dev', '/dev/pts', '/run', '/mnt/local', '/mnt/shared', '/opt/private']) {
+  for (const target of ['/', '/usr', '/proc', '/sys', '/sys/fs/cgroup', '/sys/kernel/security', '/sys/kernel/debug', '/dev', '/dev/pts', '/dev/shm', '/dev/mqueue', '/run', '/mnt/local', '/mnt/shared', '/opt/private']) {
     assert.ok(byTarget.has(target), `expected ${target} in system_mnt_ns`);
   }
   assert.equal(byTarget.get('/usr').fstype, 'image');
   assert.equal(byTarget.get('/usr').readOnly, true);
   assert.equal(byTarget.get('/proc').fstype, 'proc');
+  assert.equal(byTarget.get('/sys').fstype, 'sysfs');
+  assert.equal(byTarget.get('/sys/fs/cgroup').fstype, 'cgroup2');
+  assert.equal(byTarget.get('/sys/kernel/security').fstype, 'securityfs');
+  assert.equal(byTarget.get('/sys/kernel/debug').fstype, 'debugfs');
   assert.equal(byTarget.get('/dev').fstype, 'devtmpfs');
   assert.equal(byTarget.get('/dev/pts').fstype, 'devpts');
+  assert.equal(byTarget.get('/dev/shm').fstype, 'tmpfs');
+  assert.equal(byTarget.get('/dev/mqueue').fstype, 'mqueue');
   assert.equal(byTarget.get('/run').fstype, 'tmpfs');
 
   await h.spawn({ pid: 10, ppid: 1, uid: 0, gid: 0, groups: [0] });
 
-  // sysfs and unknown fstypes must fail with ENODEV (contract §5)
-  await assert.rejects(k.sys_mount(10, 'sysfs', '/sys', 'sysfs', 0n, ''), { errno: 'ENODEV' });
+  // Kernel-internal (pipefs/sockfs/nsfs) and unknown fstypes must fail with ENODEV (contract §5)
+  await assert.rejects(k.sys_mount(10, 'sockfs', '/tmp', 'sockfs', 0n, ''), { errno: 'ENODEV' });
+  await assert.rejects(k.sys_mount(10, 'pipefs', '/tmp', 'pipefs', 0n, ''), { errno: 'ENODEV' });
   await assert.rejects(k.sys_mount(10, 'none', '/tmp', 'ext99', 0n, ''), { errno: 'ENODEV' });
+
+  // Verify live /sys, /sys/fs/cgroup, /proc/filesystems, /sys/kernel/debug, and /dev/mqueue
+  assert.equal((await h.readText(10, '/sys/class/net/lo/mtu')).trim(), '65536');
+  assert.match(await h.readText(10, '/proc/filesystems'), /nodev\tsysfs/);
+  assert.match(await h.readText(10, '/proc/filesystems'), /nodev\tmqueue/);
+  assert.equal((await h.readText(10, '/proc/sys/kernel/ostype')).trim(), 'OS');
+  assert.match(await h.readText(10, '/sys/kernel/debug/kern_mounts'), /pipefs/);
+  assert.match(await h.readText(10, '/sys/fs/cgroup/cgroup.controllers'), /pids/);
+  await k.proc_mkdirat(10, OS_FD_ROOT, '/sys/fs/cgroup/user/sysfs-test', 0o755);
+  await h.writeText(10, '/sys/fs/cgroup/user/sysfs-test/pids.max', '12\n');
+  assert.equal((await h.readText(10, '/sys/fs/cgroup/user/sysfs-test/pids.max')).trim(), '12');
+  await k.proc_unlinkat(10, OS_FD_ROOT, '/sys/fs/cgroup/user/sysfs-test', true);
+  const mqFd = await k.proc_openat(10, OS_FD_ROOT, '/dev/mqueue/boot_q', O_RDWR | O_CREAT, 0o600, false);
+  await k.kfd_close(10, mqFd.kfd);
+  assert.match(await h.readText(10, '/dev/mqueue/boot_q'), /^QSIZE:0\b/);
+  await k.proc_unlinkat(10, OS_FD_ROOT, '/dev/mqueue/boot_q', false);
 
   // MS_SHARED, MS_SLAVE, MS_UNBINDABLE fail with EINVAL; MS_PRIVATE is accepted
   await assert.rejects(k.sys_mount(10, '', '/run', '', MS_SHARED, ''), { errno: 'EINVAL' });
@@ -548,7 +595,7 @@ test('session_begin derives isolated per-account namespaces and enforces user-mo
   const bobNs = await h.beginSession('sess-bob', 1002, 1002, [1002]);
   assert.notEqual(aliceNs.nsId, bobNs.nsId);
 
-  const opfsStore = await createOpfsStore(null, { writable: true, execute: true });
+  const opfsStore = await createOpfsStore(null, { writable: true, execute: true, allowNonCloneableHandlesForTest: true });
   const mounted = await k.mount_user(
     'sess-alice',
     JSON.stringify({ kind: 'opfs', name: 'work', writable: true, execute: true, cloud: false }),
@@ -728,7 +775,7 @@ test('all 4 unmount and provider ending states: EBUSY, MNT_DETACH with live open
     },
   });
   slowTree.putFile('note.txt', 'initial');
-  const dirStore = await createDirectoryStore(slowTree.handle(), { writable: true, execute: false });
+  const dirStore = await createDirectoryStore(slowTree.handle(), { writable: true, execute: false, allowNonCloneableHandlesForTest: true });
   await k.mount_user(
     'sess-alice',
     JSON.stringify({ kind: 'hostfs', name: 'lost-mnt', writable: true, execute: false, cloud: false }),
@@ -1125,7 +1172,7 @@ test('Contract 4 serviceGrant (system/isolated/session), streamed vfs_open_read,
   const { k } = h;
 
   await h.beginSession('sess-svc', 1000, 1000, [1000]);
-  const opfsStore = await createOpfsStore(null, { writable: true, execute: true });
+  const opfsStore = await createOpfsStore(null, { writable: true, execute: true, allowNonCloneableHandlesForTest: true });
   await k.mount_user('sess-svc', JSON.stringify({
     kind: 'opfs',
     name: 'proj',
@@ -1268,7 +1315,7 @@ test('Contract 1: eval_fchmod and kfd_futimens enforce caller Cred, O_PATH EBADF
   const sid = 'sess-contract1';
   await h.beginSession(sid, 1000, 1000, [1000]);
 
-  const opfsStore = await createOpfsStore(null, { writable: true, execute: false });
+  const opfsStore = await createOpfsStore(null, { writable: true, execute: false, allowNonCloneableHandlesForTest: true });
   await h.k.mount_user(
     sid,
     JSON.stringify({ kind: 'opfs', name: 'u1', writable: true, execute: false, cloud: false }),

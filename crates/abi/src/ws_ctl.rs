@@ -201,4 +201,155 @@ mod tests {
             assert!(try_decode_ws_frame(&bytes[..bytes.len() - 1]).unwrap().is_none());
         }
     }
+
+    #[test]
+    fn ws_path_channel_and_frame_bounds_reject_malformed_inputs() {
+        // Exact `/api/ws` allowed, `/api/ws2` rejected, 512B boundary, spaces/control/`..` rejected.
+        assert!(valid_ws_path("/api/ws"));
+        assert!(valid_ws_path("/api/ws/"));
+        let max_path = format!("/api/ws/{}", "a".repeat(512 - "/api/ws/".len()));
+        assert_eq!(max_path.len(), 512);
+        assert!(valid_ws_path(&max_path));
+        assert!(!valid_ws_path(&format!("{max_path}a")));
+        for bad_path in [
+            "",
+            "/api/ws2",
+            "/api/ws2/channels",
+            "/api/ws/has space",
+            "/api/ws/has\nnewline",
+            "/api/ws/has\0nul",
+            "/api/ws/channels/..",
+            "/api/ws/a..b",
+        ] {
+            assert!(!valid_ws_path(bad_path), "expected invalid path {bad_path:?}");
+        }
+
+        // Channel names: empty, 64 vs 65 chars, leading `.` / `_` / `-`.
+        assert!(valid_channel_name("a"));
+        assert!(valid_channel_name("0"));
+        let max_ch = "a".repeat(64);
+        assert!(valid_channel_name(&max_ch));
+        assert!(!valid_channel_name(&format!("{max_ch}a")));
+        for bad_ch in ["", ".dot", "_under", "-dash", "a/b", "a b", "Upper"] {
+            assert!(!valid_channel_name(bad_ch), "expected invalid channel {bad_ch:?}");
+        }
+
+        // JSON control frame bounds (`E2BIG` on encode, `EINVAL` on empty/oversized decode) and `deny_unknown_fields`.
+        let oversized_req = WsSocketReq::Connect {
+            path: "a".repeat(WS_FRAME_MAX_BYTES),
+        };
+        assert_eq!(encode_json_frame(&oversized_req).unwrap_err().errno, Errno::E2BIG);
+        assert_eq!(
+            decode_json_frame::<WsSocketReq>(&[]).unwrap_err().errno,
+            Errno::EINVAL
+        );
+        assert_eq!(
+            decode_json_frame::<WsSocketReq>(&vec![b' '; WS_FRAME_MAX_BYTES + 1])
+                .unwrap_err()
+                .errno,
+            Errno::EINVAL
+        );
+
+        assert!(
+            decode_json_frame::<WsSocketReq>(
+                br#"{"op":"connect","path":"/api/ws/channels/a","extra":1}"#
+            )
+            .is_err()
+        );
+        assert!(
+            decode_json_frame::<WsSocketResp>(br#"{"kind":"connected","extra":true}"#).is_err()
+        );
+        let http_req = WsSocketReq::Http {
+            method: "POST".into(),
+            path: "/api/ws/channels".into(),
+            body: Some(serde_json::json!({"name": "demo"})),
+        };
+        let http_bytes = encode_json_frame(&http_req).unwrap();
+        assert_eq!(
+            decode_json_frame::<WsSocketReq>(&http_bytes[4..]).unwrap(),
+            http_req
+        );
+
+        // WsFrame size bounds (`EMSGSIZE`), partial headers, unknown tags, bad UTF-8, short Close, pipelining.
+        let max_bin = encode_ws_frame(&WsFrame::Binary(vec![7u8; WS_FRAME_MAX_BYTES])).unwrap();
+        let (dec_max, used_max) = try_decode_ws_frame(&max_bin).unwrap().unwrap();
+        assert_eq!(used_max, max_bin.len());
+        assert!(matches!(dec_max, WsFrame::Binary(v) if v.len() == WS_FRAME_MAX_BYTES));
+
+        let over_bin = WsFrame::Binary(vec![0u8; WS_FRAME_MAX_BYTES + 1]);
+        assert_eq!(encode_ws_frame(&over_bin).unwrap_err().errno, Errno::EMSGSIZE);
+
+        // Partial header (0..=4 bytes) returns Ok(None).
+        for partial_len in 0..=4 {
+            assert!(try_decode_ws_frame(&max_bin[..partial_len]).unwrap().is_none());
+        }
+
+        // Declared frame length > WS_FRAME_MAX_BYTES returns EMSGSIZE immediately on 5-byte header.
+        let mut huge_hdr = vec![WS_TAG_BINARY];
+        huge_hdr.extend_from_slice(&((WS_FRAME_MAX_BYTES as u32) + 1).to_be_bytes());
+        assert_eq!(
+            try_decode_ws_frame(&huge_hdr).unwrap_err().errno,
+            Errno::EMSGSIZE
+        );
+
+        // Unknown tag -> EINVAL.
+        let unknown_tag = [0x99u8, 0, 0, 0, 0];
+        assert_eq!(
+            try_decode_ws_frame(&unknown_tag).unwrap_err().errno,
+            Errno::EINVAL
+        );
+
+        // Invalid UTF-8 in Text frame -> EINVAL.
+        let bad_utf8 = [WS_TAG_TEXT, 0, 0, 0, 2, 0xff, 0xfe];
+        assert_eq!(
+            try_decode_ws_frame(&bad_utf8).unwrap_err().errno,
+            Errno::EINVAL
+        );
+
+        // 0-byte and 1-byte Close payloads default to code 1000 and empty reason.
+        let close_0 = [WS_TAG_CLOSE, 0, 0, 0, 0];
+        assert_eq!(
+            try_decode_ws_frame(&close_0).unwrap().unwrap(),
+            (
+                WsFrame::Close {
+                    code: 1000,
+                    reason: String::new()
+                },
+                5
+            )
+        );
+        let close_1 = [WS_TAG_CLOSE, 0, 0, 0, 1, 0x03];
+        assert_eq!(
+            try_decode_ws_frame(&close_1).unwrap().unwrap(),
+            (
+                WsFrame::Close {
+                    code: 1000,
+                    reason: String::new()
+                },
+                6
+            )
+        );
+        let close_2 = [WS_TAG_CLOSE, 0, 0, 0, 2, 0x03, 0xe9]; // 1001
+        assert_eq!(
+            try_decode_ws_frame(&close_2).unwrap().unwrap(),
+            (
+                WsFrame::Close {
+                    code: 1001,
+                    reason: String::new()
+                },
+                7
+            )
+        );
+
+        // Pipelined frames decode sequentially with exact byte offsets.
+        let f1 = WsFrame::Text("one".into());
+        let f2 = WsFrame::Binary(vec![9, 8]);
+        let mut stream = encode_ws_frame(&f1).unwrap();
+        let f1_len = stream.len();
+        stream.extend_from_slice(&encode_ws_frame(&f2).unwrap());
+        let (d1, u1) = try_decode_ws_frame(&stream).unwrap().unwrap();
+        assert_eq!((d1, u1), (f1, f1_len));
+        let (d2, u2) = try_decode_ws_frame(&stream[u1..]).unwrap().unwrap();
+        assert_eq!((d2, u2), (f2, stream.len() - f1_len));
+    }
 }

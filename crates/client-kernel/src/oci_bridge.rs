@@ -22,6 +22,39 @@ extern "C" {
     ) -> std::result::Result<JsValue, JsValue>;
 }
 
+pub(crate) fn oci_registry_request_scope(
+    repo: &str,
+    write: bool,
+) -> vfs::Result<abi::auth_v2::RemoteScope> {
+    if !os_oci::valid_repo_name(repo) || repo.contains('*') {
+        return Err(Errno::EINVAL);
+    }
+    Ok(abi::auth_v2::RemoteScope {
+        registry_pull: true,
+        registry_push: write,
+        registry_repos: vec![repo.to_string()],
+        ..Default::default()
+    })
+}
+
+pub(crate) fn oci_registry_grant_matches(
+    issued: &abi::auth_v2::RemoteScope,
+    repo: &str,
+    write: bool,
+) -> bool {
+    let Ok(requested) = oci_registry_request_scope(repo, write) else {
+        return false;
+    };
+    issued.allows_registry(repo, write)
+        && issued.registry_repos.len() == 1
+        && issued.registry_repos[0] == repo
+        && (write || !issued.registry_push)
+        && issued.volume_ids.is_empty()
+        && issued.cluster_prefixes.is_empty()
+        && issued.cluster_node_id.is_none()
+        && requested.attenuate_without_net(issued) == *issued
+}
+
 /// Browser transport implementing [`OciTransport`] backed by `self.ociRegistryFetch` and an
 /// attenuated `ServiceAuth v2` registry credential revoked on drop.
 pub(crate) struct BrowserOciTransport {
@@ -38,10 +71,12 @@ impl BrowserOciTransport {
         repo: &str,
         write: bool,
     ) -> vfs::Result<Self> {
-        use abi::auth_v2::{DeriveServiceCred, RemoteScope, Request, Response};
-        if !os_oci::valid_repo_name(repo) {
-            return Err(Errno::EINVAL);
-        }
+        use abi::auth_v2::{DeriveServiceCred, Request, Response};
+        let requested_scope = oci_registry_request_scope(repo, write)?;
+        let (generation, session_gen) = {
+            let s = state.borrow();
+            (s.account_epoch, s.cloud_session_gen)
+        };
         let parent_token = match &cred.token {
             Some(token) => token.clone(),
             None => {
@@ -51,7 +86,7 @@ impl BrowserOciTransport {
                     .token
             }
         };
-        let generation = state.borrow().account_epoch;
+
         let (instance_id, host_proof) = crate::ensure_remote_attached_state(&state)
             .await
             .map_err(|e| e.errno)?;
@@ -60,18 +95,14 @@ impl BrowserOciTransport {
             instance_id: instance_id.clone(),
             host_proof,
             parent_token,
-            scope: RemoteScope {
-                registry_pull: true,
-                registry_push: write,
-                registry_repos: vec![repo.to_string()],
-                ..Default::default()
-            },
+            scope: requested_scope,
             cloud_access: false,
             cgroup,
             umask: None,
             revoke_parent: false,
             rbps: None,
             wbps: None,
+            requested_expires: None,
         });
         let Response::Cred(issued) = crate::service_auth_request(&request)
             .await
@@ -82,12 +113,13 @@ impl BrowserOciTransport {
         let valid = {
             let s = state.borrow();
             s.remote_attached
+                && s.cloud_session_gen == session_gen
                 && s.account_epoch == generation
                 && !s.pending_detach
                 && s.cloud_session
                     .as_ref()
                     .is_some_and(|cs| !cs.revoked && cs.cloud_uid == issued.uid)
-                && issued.scope.allows_registry(repo, write)
+                && oci_registry_grant_matches(&issued.scope, repo, write)
         };
         if !valid {
             crate::revoke_remote_tokens_state(&state, vec![issued.token]).await;
@@ -137,6 +169,9 @@ impl OciTransport for BrowserOciTransport {
             let reply = fetch_oci(method, url, &fields, &js_sys::Uint8Array::from(body))
                 .await
                 .map_err(|_| Errno::ENOTCONN)?;
+            if !self.state.borrow().volume_tokens.contains(&self.token) {
+                return Err(Errno::EACCES);
+            }
             let get = |key: &str| js_sys::Reflect::get(&reply, &key.into()).map_err(|_| Errno::EIO);
             let status = get("status")?.as_f64().ok_or(Errno::EIO)? as u16;
             let raw_headers = get("headers")?;
@@ -224,4 +259,59 @@ pub(crate) async fn mount_oci_cowfs(
         root,
         root_in_fs: "/".into(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use abi::auth_v2::RemoteScope;
+
+    #[test]
+    fn oci_registry_scope_derivation_rejects_wildcards_and_excess_grants() {
+        let req = oci_registry_request_scope("acme/prod/app", false).unwrap();
+        assert!(req.registry_pull);
+        assert!(!req.registry_push);
+        assert_eq!(req.registry_repos, vec!["acme/prod/app".to_string()]);
+        assert_eq!(oci_registry_request_scope("", false), Err(Errno::EINVAL));
+        assert_eq!(
+            oci_registry_request_scope("acme/*", false),
+            Err(Errno::EINVAL)
+        );
+
+        let mut exact = req.clone();
+        exact.org_id = Some("org_1".into());
+        assert!(oci_registry_grant_matches(&exact, "acme/prod/app", false));
+
+        // Empty wildcard registry_repos MUST be rejected even though allows_registry() returns true.
+        let wildcard = RemoteScope {
+            registry_pull: true,
+            registry_repos: Vec::new(),
+            ..Default::default()
+        };
+        assert!(wildcard.allows_registry("acme/prod/app", false));
+        assert!(!oci_registry_grant_matches(&wildcard, "acme/prod/app", false));
+
+        // Wildcard pattern grant MUST be rejected.
+        let glob = RemoteScope {
+            registry_pull: true,
+            registry_repos: vec!["acme/*".into()],
+            ..Default::default()
+        };
+        assert!(!oci_registry_grant_matches(&glob, "acme/prod/app", false));
+
+        // Push grant when pull-only was requested MUST be rejected.
+        let push = RemoteScope {
+            registry_pull: true,
+            registry_push: true,
+            registry_repos: vec!["acme/prod/app".into()],
+            ..Default::default()
+        };
+        assert!(!oci_registry_grant_matches(&push, "acme/prod/app", false));
+        assert!(oci_registry_grant_matches(&push, "acme/prod/app", true));
+
+        // Extra capability MUST be rejected.
+        let mut extra = req.clone();
+        extra.volumes = true;
+        assert!(!oci_registry_grant_matches(&extra, "acme/prod/app", false));
+    }
 }

@@ -230,13 +230,6 @@ impl OciSpec {
             .map(String::as_str)
     }
 
-    pub fn csi_node_state_dir(&self) -> Option<PathBuf> {
-        self.annotations
-            .get("os.csi/node-state")
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-    }
-
     /// Resolve `root.path` relative to `bundle_dir` (defaulting to `<bundle>/rootfs`).
     pub fn resolve_rootfs(&self, bundle_dir: &Path) -> Result<PathBuf, String> {
         let raw = self

@@ -29,6 +29,9 @@ pub struct NativeExportGrant {
 
 struct Published {
     daemon: u32,
+    name: String,
+    source_path: String,
+    password_protected: bool,
     manager_uid: Option<u32>,
     dirfd: u32,
     root: FileRef,
@@ -119,6 +122,52 @@ fn to_value(v: impl Serialize) -> Result<Value> {
 }
 
 impl NativeExportBridge {
+    pub fn visible_exports(&self, uid: u32) -> Vec<abi::mount_ctl::ExportSummary> {
+        let now = now_ms();
+        let caps = self.caps.borrow();
+        self.exports
+            .borrow()
+            .iter()
+            .filter_map(|(id, entry)| {
+                let owner_uid = entry.root.cred().identity.id;
+                if entry.expires_at <= now || (uid != 0 && uid != owner_uid) {
+                    return None;
+                }
+                Some(abi::mount_ctl::ExportSummary {
+                    id: id.clone(),
+                    address: export_ipc_sock(id),
+                    name: entry.name.clone(),
+                    source_path: entry.source_path.clone(),
+                    owner_uid,
+                    writable: entry.rule.writable,
+                    execute: entry.rule.execute,
+                    password_protected: entry.password_protected,
+                    expires_at: entry.expires_at,
+                    active_clients: caps
+                        .values()
+                        .filter(|s| {
+                            s.header.export_id == *id
+                                && s.admitted.get()
+                                && s.header.expires_at > now
+                        })
+                        .count() as u32,
+                    transports: entry
+                        .transports
+                        .iter()
+                        .map(|t| {
+                            match t {
+                                TransportKind::Ipc => "ipc",
+                                TransportKind::P2p => "p2p",
+                                TransportKind::Relay => "relay",
+                            }
+                            .to_owned()
+                        })
+                        .collect(),
+                })
+            })
+            .collect()
+    }
+
     async fn track_listener(
         &self,
         unit: &NativeExportGrant,
@@ -412,6 +461,7 @@ impl NativeExportBridge {
             }
             ExportDirCall::Publish {
                 id,
+                name,
                 manager_uid,
                 expires_at,
                 rule,
@@ -451,10 +501,23 @@ impl NativeExportBridge {
                 } else if transports.iter().any(|t| *t != TransportKind::Ipc) {
                     return Err(Errno::ENOTCONN);
                 }
+                let source_path = vfs
+                    .readlinkat(
+                        unit.peer.pid,
+                        vfs::StartAnchor::Root,
+                        &format!("/proc/{}/fd/{kfd}", unit.peer.pid),
+                    )
+                    .await
+                    .unwrap_or_else(|_| {
+                        format!("{}:{}", root.handle().fs.0, root.handle().node.ino)
+                    });
                 self.exports.borrow_mut().insert(
                     id,
                     Rc::new(Published {
                         daemon: unit.peer.pid,
+                        name,
+                        source_path,
+                        password_protected: password.as_ref().is_some_and(|p| !p.is_empty()),
                         manager_uid,
                         dirfd: kfd,
                         root,

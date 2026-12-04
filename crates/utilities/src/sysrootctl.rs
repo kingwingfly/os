@@ -4,11 +4,13 @@
 //! `CLOUD_ATTACH_IOCTL`), inheriting the calling process's real `ServiceAuth v2` credential.
 use abi::sysroot::{
     CLOUD_ATTACH_IOCTL, CLOUD_CTL_DEVICE, CLOUD_CTL_IOCTL, CloudApiIoctlReq, CloudApiIoctlResp,
-    CloudAttachSysrootReq, CloudAttachSysrootResp, OrgRole, SysrootBacking, SysrootRecord,
+    CloudAttachSysrootReq, CloudAttachSysrootResp, LABEL_OS_BOOTABLE, LABEL_OS_USR, OrgRole,
+    SysrootBacking, SysrootRecord,
 };
 use abi::{Call, Errno};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::path::{Component, Path};
 
 const USAGE: &str = "\
 Usage:
@@ -25,12 +27,45 @@ Usage:
   sysrootctl ns list <ORG> [--json]
   sysrootctl ns create <ORG> <SLUG> [--name <DISPLAY>] [--json]
   sysrootctl list [<ORG> <NS>] [--json]
-  sysrootctl create <ORG> <NS> <SLUG> --backing <cowfs|cloudfs|oci> [--image <REF>] [--label K=V]... [--name <DISPLAY>] [--json]
+  sysrootctl create <ORG> <NS> <SLUG> --backing <cowfs|cloudfs|oci> [--image <REF>] [--bootable] [--usr <SPEC|none>] [--no-strap] [--label K=V]... [--name <DISPLAY>] [--json]
+  sysrootctl bootstrap <ORG> <NS> <SLUG> [--usr <SPEC|none>] [--mountpoint <PATH>] [--add-boot-entry] [--set-default] [--force] [--json]
   sysrootctl fork <ORG> <NS> <SLUG> <TARGET_SLUG> [--target-ns <NS>] [--name <DISPLAY>] [--json]
   sysrootctl delete <ORG> <NS> <SLUG> [--json]
   sysrootctl attach <ORG> <NS> <SLUG> [--ro] [--mountpoint <PATH>] [--json]
   sysrootctl break-glass <disable|enable> [--json]
 ";
+
+pub(super) fn url_encode_param(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn validate_segment(segment: &str) -> Result<(), String> {
+    if matches!(segment, "" | "." | "..")
+        || segment.contains(['/', '\\'])
+        || segment.chars().any(char::is_control)
+    {
+        return Err(format!("invalid cloud path segment {segment:?}"));
+    }
+    Ok(())
+}
+
+pub(super) fn cloud_path(segments: &[&str]) -> Result<String, String> {
+    let mut path = String::from("/api/cloud");
+    for segment in segments {
+        validate_segment(segment)?;
+        path.push('/');
+        path.push_str(&url_encode_param(segment));
+    }
+    Ok(path)
+}
 
 fn batch_call(call: Call) -> Result<Value, abi::Error> {
     let reply = os_posix::batch(&[call])
@@ -62,6 +97,10 @@ fn with_cloud_ctl<T>(f: impl FnOnce(u32) -> Result<T, String>) -> Result<T, Stri
 }
 
 fn cloud_api(method: &str, path: &str, body: Option<Value>) -> Result<CloudApiIoctlResp, String> {
+    #[cfg(test)]
+    if let Some(res) = tests::mock_cloud_api(method, path, body.clone()) {
+        return res;
+    }
     with_cloud_ctl(|fd| {
         let req = CloudApiIoctlReq {
             method: method.to_owned(),
@@ -79,6 +118,10 @@ fn cloud_api(method: &str, path: &str, body: Option<Value>) -> Result<CloudApiIo
 }
 
 fn cloud_attach(req: CloudAttachSysrootReq) -> Result<CloudAttachSysrootResp, String> {
+    #[cfg(test)]
+    if let Some(res) = tests::mock_cloud_attach(req.clone()) {
+        return res;
+    }
     with_cloud_ctl(|fd| {
         let raw = batch_call(Call::Ioctl {
             fd: fd.into(),
@@ -129,6 +172,7 @@ pub fn run(args: &[String]) -> i32 {
         "ns" | "namespace" => cmd_ns(&args[1..], as_json),
         "list" => cmd_list(&args[1..], as_json),
         "create" => cmd_create(&args[1..], as_json),
+        "bootstrap" => cmd_bootstrap(&args[1..], as_json),
         "fork" => cmd_fork(&args[1..], as_json),
         "delete" => cmd_delete(&args[1..], as_json),
         "attach" => cmd_attach(&args[1..], as_json),
@@ -155,7 +199,7 @@ fn print_json(v: &Value) {
 }
 
 fn cmd_context(as_json: bool) -> Result<(), String> {
-    let body = check_status(cloud_api("GET", "/api/cloud/context", None)?)?;
+    let body = check_status(cloud_api("GET", &cloud_path(&["context"])?, None)?)?;
     if as_json {
         print_json(&body);
         return Ok(());
@@ -184,12 +228,17 @@ fn cmd_context(as_json: bool) -> Result<(), String> {
     if let Some(srs) = body["sysroots"].as_array() {
         println!("Sysroots ({}):", srs.len());
         for s in srs {
+            let bootable = s["labels"]
+                .get(LABEL_OS_BOOTABLE)
+                .and_then(Value::as_str)
+                .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
             println!(
-                "  {}/{}/{}  backing={}  id={}",
+                "  {}/{}/{}  backing={}  kind={}  id={}",
                 s["org_slug"].as_str().unwrap_or("?"),
                 s["namespace_slug"].as_str().unwrap_or("?"),
                 s["slug"].as_str().unwrap_or("?"),
                 s["backing"].as_str().unwrap_or("?"),
+                if bootable { "bootable-os" } else { "data" },
                 s["id"].as_str().unwrap_or("?"),
             );
         }
@@ -200,7 +249,7 @@ fn cmd_context(as_json: bool) -> Result<(), String> {
 fn cmd_org(args: &[String], as_json: bool) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("list") => {
-            let body = check_status(cloud_api("GET", "/api/cloud/orgs", None)?)?;
+            let body = check_status(cloud_api("GET", &cloud_path(&["orgs"])?, None)?)?;
             if as_json {
                 print_json(&body);
             } else if let Some(orgs) = body["orgs"].as_array() {
@@ -230,7 +279,7 @@ fn cmd_org(args: &[String], as_json: bool) -> Result<(), String> {
             }
             let body = check_status(cloud_api(
                 "POST",
-                "/api/cloud/orgs",
+                &cloud_path(&["orgs"])?,
                 Some(json!({ "slug": slug, "display_name": display_name })),
             )?)?;
             if as_json {
@@ -254,7 +303,7 @@ fn cmd_member(args: &[String], as_json: bool) -> Result<(), String> {
             let org = args.get(1).ok_or("usage: sysrootctl member list <ORG>")?;
             let body = check_status(cloud_api(
                 "GET",
-                &format!("/api/cloud/orgs/{org}/members"),
+                &cloud_path(&["orgs", org, "members"])?,
                 None,
             )?)?;
             if as_json {
@@ -280,7 +329,7 @@ fn cmd_member(args: &[String], as_json: bool) -> Result<(), String> {
                 .ok_or_else(|| format!("invalid role '{role_raw}' (expected owner|admin|member|viewer)"))?;
             let body = check_status(cloud_api(
                 "POST",
-                &format!("/api/cloud/orgs/{org}/members"),
+                &cloud_path(&["orgs", org, "members"])?,
                 Some(json!({ "username": user, "role": role })),
             )?)?;
             if as_json {
@@ -296,7 +345,7 @@ fn cmd_member(args: &[String], as_json: bool) -> Result<(), String> {
             };
             let body = check_status(cloud_api(
                 "DELETE",
-                &format!("/api/cloud/orgs/{org}/members/{user}"),
+                &cloud_path(&["orgs", org, "members", user])?,
                 None,
             )?)?;
             if as_json {
@@ -316,7 +365,7 @@ fn cmd_group(args: &[String], as_json: bool) -> Result<(), String> {
             let org = args.get(1).ok_or("usage: sysrootctl group list <ORG>")?;
             let body = check_status(cloud_api(
                 "GET",
-                &format!("/api/cloud/orgs/{org}/groups"),
+                &cloud_path(&["orgs", org, "groups"])?,
                 None,
             )?)?;
             if as_json {
@@ -350,7 +399,7 @@ fn cmd_group(args: &[String], as_json: bool) -> Result<(), String> {
             }
             let body = check_status(cloud_api(
                 "POST",
-                &format!("/api/cloud/orgs/{org}/groups"),
+                &cloud_path(&["orgs", org, "groups"])?,
                 Some(json!({ "slug": slug, "display_name": display_name })),
             )?)?;
             if as_json {
@@ -367,7 +416,7 @@ fn cmd_group(args: &[String], as_json: bool) -> Result<(), String> {
             };
             let body = check_status(cloud_api(
                 "POST",
-                &format!("/api/cloud/orgs/{org}/groups/{group}/members"),
+                &cloud_path(&["orgs", org, "groups", group, "members"])?,
                 Some(json!({ "username": user })),
             )?)?;
             if as_json {
@@ -384,7 +433,7 @@ fn cmd_group(args: &[String], as_json: bool) -> Result<(), String> {
             };
             let body = check_status(cloud_api(
                 "DELETE",
-                &format!("/api/cloud/orgs/{org}/groups/{group}/members/{user}"),
+                &cloud_path(&["orgs", org, "groups", group, "members", user])?,
                 None,
             )?)?;
             if as_json {
@@ -404,7 +453,7 @@ fn cmd_ns(args: &[String], as_json: bool) -> Result<(), String> {
             let org = args.get(1).ok_or("usage: sysrootctl ns list <ORG>")?;
             let body = check_status(cloud_api(
                 "GET",
-                &format!("/api/cloud/orgs/{org}/namespaces"),
+                &cloud_path(&["orgs", org, "namespaces"])?,
                 None,
             )?)?;
             if as_json {
@@ -438,7 +487,7 @@ fn cmd_ns(args: &[String], as_json: bool) -> Result<(), String> {
             }
             let body = check_status(cloud_api(
                 "POST",
-                &format!("/api/cloud/orgs/{org}/namespaces"),
+                &cloud_path(&["orgs", org, "namespaces"])?,
                 Some(json!({ "slug": slug, "display_name": display_name })),
             )?)?;
             if as_json {
@@ -454,12 +503,12 @@ fn cmd_ns(args: &[String], as_json: bool) -> Result<(), String> {
 
 fn cmd_list(args: &[String], as_json: bool) -> Result<(), String> {
     let body = if args.is_empty() {
-        let ctx = check_status(cloud_api("GET", "/api/cloud/context", None)?)?;
+        let ctx = check_status(cloud_api("GET", &cloud_path(&["context"])?, None)?)?;
         json!({ "sysroots": ctx["sysroots"] })
     } else if args.len() == 2 {
         check_status(cloud_api(
             "GET",
-            &format!("/api/cloud/orgs/{}/namespaces/{}/sysroots", args[0], args[1]),
+            &cloud_path(&["orgs", &args[0], "namespaces", &args[1], "sysroots"])?,
             None,
         )?)?
     } else {
@@ -469,12 +518,17 @@ fn cmd_list(args: &[String], as_json: bool) -> Result<(), String> {
         print_json(&body);
     } else if let Some(srs) = body["sysroots"].as_array() {
         for s in srs {
+            let bootable = s["labels"]
+                .get(LABEL_OS_BOOTABLE)
+                .and_then(Value::as_str)
+                .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
             println!(
-                "{}/{}/{}\t{}\t{}",
+                "{}/{}/{}\t{}\t{}\t{}",
                 s["org_slug"].as_str().unwrap_or(""),
                 s["namespace_slug"].as_str().unwrap_or(""),
                 s["slug"].as_str().unwrap_or(""),
                 s["backing"].as_str().unwrap_or(""),
+                if bootable { "bootable-os" } else { "data" },
                 s["id"].as_str().unwrap_or("")
             );
         }
@@ -484,12 +538,15 @@ fn cmd_list(args: &[String], as_json: bool) -> Result<(), String> {
 
 fn cmd_create(args: &[String], as_json: bool) -> Result<(), String> {
     let (Some(org), Some(ns), Some(slug)) = (args.first(), args.get(1), args.get(2)) else {
-        return Err("usage: sysrootctl create <ORG> <NS> <SLUG> --backing <cowfs|cloudfs|oci> [--image <REF>] [--label K=V]...".into());
+        return Err("usage: sysrootctl create <ORG> <NS> <SLUG> --backing <cowfs|cloudfs|oci> [--image <REF>] [--bootable] [--usr <SPEC|none>] [--no-strap] [--label K=V]...".into());
     };
     let mut backing: Option<SysrootBacking> = None;
     let mut image_ref: Option<String> = None;
     let mut display_name = String::new();
     let mut labels = BTreeMap::new();
+    let mut bootable = false;
+    let mut usr_spec: Option<String> = Some(abi::boot::OS_USR_IMAGE_CURRENT.into());
+    let mut no_strap = false;
     let mut i = 3;
     while i < args.len() {
         match args[i].as_str() {
@@ -509,12 +566,33 @@ fn cmd_create(args: &[String], as_json: bool) -> Result<(), String> {
                 i += 1;
                 display_name = args.get(i).ok_or("missing value for --name")?.clone();
             }
+            "--bootable" => {
+                bootable = true;
+            }
+            "--no-strap" => {
+                no_strap = true;
+            }
+            "--usr" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --usr")?;
+                if raw.eq_ignore_ascii_case("none") {
+                    usr_spec = None;
+                } else {
+                    crate::os_strap::validate_usr_spec(raw)?;
+                    usr_spec = Some(raw.clone());
+                }
+            }
             "--label" => {
                 i += 1;
                 let pair = args.get(i).ok_or("missing value for --label")?;
                 let (k, v) = pair
                     .split_once('=')
                     .ok_or("label must be formatted as KEY=VALUE")?;
+                if k == LABEL_OS_BOOTABLE {
+                    return Err(
+                        "the os.bootable label is managed by --bootable and bootstrap".into(),
+                    );
+                }
                 labels.insert(k.to_owned(), v.to_owned());
             }
             other => return Err(format!("unknown flag '{other}'")),
@@ -522,28 +600,225 @@ fn cmd_create(args: &[String], as_json: bool) -> Result<(), String> {
         i += 1;
     }
     let backing = backing.ok_or("missing required --backing <cowfs|cloudfs|oci>")?;
+    validate_segment(slug)?;
+    if bootable {
+        labels.insert(
+            LABEL_OS_USR.into(),
+            usr_spec.as_deref().unwrap_or("none").into(),
+        );
+    }
     let mut payload = json!({
         "slug": slug,
         "display_name": display_name,
         "backing": backing,
         "labels": labels,
+        "bootable": false,
     });
     if let Some(img) = image_ref {
         payload["image_ref"] = json!(img);
     }
-    let body = check_status(cloud_api(
+    let mut body = check_status(cloud_api(
         "POST",
-        &format!("/api/cloud/orgs/{org}/namespaces/{ns}/sysroots"),
+        &cloud_path(&["orgs", org, "namespaces", ns, "sysroots"])?,
         Some(payload),
     )?)?;
+    let sr = response_record(&body)?;
+    if sr.org_slug != *org
+        || sr.namespace_slug != *ns
+        || sr.slug != *slug
+        || sr.backing != backing
+        || sr.is_bootable()
+    {
+        return Err("cloud returned an unexpected newly created sysroot".into());
+    }
+    let strapped = bootable && !no_strap;
+    if strapped {
+        let opts = crate::os_strap::StrapOptions {
+            usr_spec,
+            ..Default::default()
+        };
+        let (updated, mountpoint, _) = bootstrap_record(&sr, None, opts)?;
+        body["sysroot"] = updated;
+        body["bootstrapped"] = json!(true);
+        body["mountpoint"] = json!(mountpoint);
+    }
     if as_json {
         print_json(&body);
     } else {
         println!(
-            "created sysroot {org}/{ns}/{slug} ({}) id={}",
+            "created sysroot {org}/{ns}/{slug} ({}{}) id={}",
             backing.as_str(),
+            if strapped {
+                ", bootable+strapped"
+            } else if bootable {
+                ", bootstrap deferred"
+            } else {
+                ""
+            },
             body["sysroot"]["id"].as_str().unwrap_or("")
         );
+    }
+    Ok(())
+}
+
+fn response_record(body: &Value) -> Result<SysrootRecord, String> {
+    let record: SysrootRecord = serde_json::from_value(body["sysroot"].clone())
+        .map_err(|e| format!("invalid sysroot response: {e}"))?;
+    if record.id.is_empty() {
+        return Err("missing sysroot id in response".into());
+    }
+    Ok(record)
+}
+
+fn bootstrap_record(
+    sr: &SysrootRecord,
+    mountpoint: Option<String>,
+    mut opts: crate::os_strap::StrapOptions,
+) -> Result<(Value, String, Vec<String>), String> {
+    let path = cloud_path(&[
+        "orgs",
+        &sr.org_slug,
+        "namespaces",
+        &sr.namespace_slug,
+        "sysroots",
+        &sr.slug,
+    ])?;
+    opts.root_spec = Some(format!(
+        "{}:sr:{}:{}:{}",
+        sr.backing.as_str(),
+        sr.org_slug,
+        sr.namespace_slug,
+        sr.slug
+    ));
+    opts.hostname = sr.slug.clone();
+    let attached = cloud_attach(CloudAttachSysrootReq {
+        sysroot_id: sr.id.clone(),
+        org_slug: sr.org_slug.clone(),
+        namespace_slug: sr.namespace_slug.clone(),
+        slug: sr.slug.clone(),
+        backing: sr.backing,
+        tenant: sr.tenant.clone(),
+        volume_id: sr.volume_id.clone(),
+        read_only: false,
+        mountpoint: mountpoint.clone(),
+    })?;
+    let dir = Path::new(&attached.mountpoint);
+    if attached.sysroot_id != sr.id
+        || attached.backing != sr.backing
+        || attached.read_only
+        || mountpoint
+            .as_deref()
+            .is_some_and(|requested| Path::new(requested) != dir)
+        || !dir.is_absolute()
+        || dir.parent().is_none()
+        || dir.components().any(|c| c == Component::ParentDir)
+    {
+        return Err("cloud attach returned an invalid writable sysroot mount".into());
+    }
+    opts.target_dir = dir.into();
+    let steps = crate::os_strap::bootstrap_bootable_sysroot(&opts)?;
+    let usr = opts.usr_spec.as_deref().unwrap_or("none");
+    let updated = check_status(cloud_api(
+        "PATCH",
+        &path,
+        Some(json!({
+            "labels": { (LABEL_OS_BOOTABLE): "true", (LABEL_OS_USR): usr }
+        })),
+    )?)?;
+    let record = response_record(&updated)?;
+    if record.id != sr.id
+        || record.slug != sr.slug
+        || record.org_slug != sr.org_slug
+        || record.namespace_slug != sr.namespace_slug
+        || record.backing != sr.backing
+        || !record.is_bootable()
+        || record.labels.get(LABEL_OS_USR).map(String::as_str) != Some(usr)
+    {
+        return Err("cloud did not confirm the verified sysroot's boot labels".into());
+    }
+    Ok((updated["sysroot"].clone(), attached.mountpoint, steps))
+}
+
+fn cmd_bootstrap(args: &[String], as_json: bool) -> Result<(), String> {
+    let (Some(org), Some(ns), Some(slug)) = (args.first(), args.get(1), args.get(2)) else {
+        return Err("usage: sysrootctl bootstrap <ORG> <NS> <SLUG> [--usr <SPEC|none>] [--mountpoint <PATH>] [--add-boot-entry] [--set-default] [--force]".into());
+    };
+    validate_segment(slug)?;
+    let mut usr_spec: Option<String> = Some(abi::boot::OS_USR_IMAGE_CURRENT.into());
+    let mut mountpoint: Option<String> = None;
+    let mut add_boot_entry = false;
+    let mut set_default = false;
+    let mut force = false;
+    let mut i = 3;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--usr" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --usr")?;
+                if raw.eq_ignore_ascii_case("none") {
+                    usr_spec = None;
+                } else {
+                    crate::os_strap::validate_usr_spec(raw)?;
+                    usr_spec = Some(raw.clone());
+                }
+            }
+            "--mountpoint" => {
+                i += 1;
+                mountpoint = Some(args.get(i).ok_or("missing value for --mountpoint")?.clone());
+            }
+            "--add-boot-entry" => add_boot_entry = true,
+            "--set-default" => {
+                add_boot_entry = true;
+                set_default = true;
+            }
+            "--force" => force = true,
+            other => return Err(format!("unknown flag '{other}'")),
+        }
+        i += 1;
+    }
+
+    let list = check_status(cloud_api(
+        "GET",
+        &cloud_path(&["orgs", org, "namespaces", ns, "sysroots"])?,
+        None,
+    )?)?;
+    let records: Vec<SysrootRecord> =
+        serde_json::from_value(list["sysroots"].clone()).map_err(|e| e.to_string())?;
+    let sr = records
+        .into_iter()
+        .find(|s| s.org_slug == *org && s.namespace_slug == *ns && s.slug == *slug)
+        .ok_or_else(|| format!("sysroot '{org}/{ns}/{slug}' not found"))?;
+
+    let boot_entry_id = if add_boot_entry {
+        Some(format!("os-cloud-{org}-{ns}-{slug}.conf"))
+    } else {
+        None
+    };
+    let strap_opts = crate::os_strap::StrapOptions {
+        usr_spec,
+        boot_entry: boot_entry_id.clone(),
+        title: Some(format!("OS Cloud ({org}/{ns}/{slug})")),
+        set_default,
+        force,
+        ..crate::os_strap::StrapOptions::default()
+    };
+    let (updated, mountpoint, steps) = bootstrap_record(&sr, mountpoint, strap_opts)?;
+
+    if as_json {
+        print_json(&json!({
+            "sysroot": updated,
+            "mountpoint": mountpoint,
+            "boot_entry": boot_entry_id,
+            "steps": steps,
+        }));
+    } else {
+        println!(
+            "bootstrapped {org}/{ns}/{slug} at {} (bootable-os)",
+            mountpoint
+        );
+        for line in steps {
+            println!("  {line}");
+        }
     }
     Ok(())
 }
@@ -580,7 +855,7 @@ fn cmd_fork(args: &[String], as_json: bool) -> Result<(), String> {
     }
     let body = check_status(cloud_api(
         "POST",
-        &format!("/api/cloud/orgs/{org}/namespaces/{ns}/sysroots/{slug}/fork"),
+        &cloud_path(&["orgs", org, "namespaces", ns, "sysroots", slug, "fork"])?,
         Some(payload),
     )?)?;
     if as_json {
@@ -600,7 +875,7 @@ fn cmd_delete(args: &[String], as_json: bool) -> Result<(), String> {
     };
     let body = check_status(cloud_api(
         "DELETE",
-        &format!("/api/cloud/orgs/{org}/namespaces/{ns}/sysroots/{slug}"),
+        &cloud_path(&["orgs", org, "namespaces", ns, "sysroots", slug])?,
         None,
     )?)?;
     if as_json {
@@ -631,14 +906,14 @@ fn cmd_attach(args: &[String], as_json: bool) -> Result<(), String> {
     }
     let list = check_status(cloud_api(
         "GET",
-        &format!("/api/cloud/orgs/{org}/namespaces/{ns}/sysroots"),
+        &cloud_path(&["orgs", org, "namespaces", ns, "sysroots"])?,
         None,
     )?)?;
     let records: Vec<SysrootRecord> =
         serde_json::from_value(list["sysroots"].clone()).map_err(|e| e.to_string())?;
     let sr = records
         .into_iter()
-        .find(|s| s.slug == *slug)
+        .find(|s| s.org_slug == *org && s.namespace_slug == *ns && s.slug == *slug)
         .ok_or_else(|| format!("sysroot '{org}/{ns}/{slug}' not found"))?;
     let resp = cloud_attach(CloudAttachSysrootReq {
         sysroot_id: sr.id,
@@ -673,7 +948,7 @@ fn cmd_break_glass(args: &[String], as_json: bool) -> Result<(), String> {
     };
     let body = check_status(cloud_api(
         "POST",
-        "/api/cloud/admin/break-glass",
+        &cloud_path(&["admin", "break-glass"])?,
         Some(json!({ "disabled": disabled })),
     )?)?;
     if as_json {
@@ -685,4 +960,487 @@ fn cmd_break_glass(args: &[String], as_json: bool) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct RecordedApi {
+        method: String,
+        path: String,
+        body: Option<Value>,
+    }
+
+    struct MockTransport {
+        apis: Vec<RecordedApi>,
+        attaches: Vec<CloudAttachSysrootReq>,
+        api_responses: VecDeque<Result<CloudApiIoctlResp, String>>,
+        attach_responses: VecDeque<Result<CloudAttachSysrootResp, String>>,
+    }
+
+    thread_local! {
+        static MOCK: RefCell<Option<MockTransport>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn mock_cloud_api(
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> Option<Result<CloudApiIoctlResp, String>> {
+        MOCK.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let mock = slot.as_mut()?;
+            mock.apis.push(RecordedApi {
+                method: method.to_owned(),
+                path: path.to_owned(),
+                body,
+            });
+            Some(mock.api_responses.pop_front().unwrap_or_else(|| {
+                Ok(CloudApiIoctlResp {
+                    status: 200,
+                    body: json!({}),
+                })
+            }))
+        })
+    }
+
+    pub(super) fn mock_cloud_attach(
+        req: CloudAttachSysrootReq,
+    ) -> Option<Result<CloudAttachSysrootResp, String>> {
+        MOCK.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let mock = slot.as_mut()?;
+            mock.attaches.push(req);
+            Some(mock.attach_responses.pop_front().unwrap_or_else(|| {
+                Err("unexpected cloud_attach call".into())
+            }))
+        })
+    }
+
+    fn with_mock<F: FnOnce()>(
+        api_responses: Vec<Result<CloudApiIoctlResp, String>>,
+        attach_responses: Vec<Result<CloudAttachSysrootResp, String>>,
+        f: F,
+    ) -> (Vec<RecordedApi>, Vec<CloudAttachSysrootReq>) {
+        MOCK.with(|cell| {
+            *cell.borrow_mut() = Some(MockTransport {
+                apis: Vec::new(),
+                attaches: Vec::new(),
+                api_responses: api_responses.into(),
+                attach_responses: attach_responses.into(),
+            });
+        });
+        f();
+        let m = MOCK.with(|cell| cell.borrow_mut().take().unwrap());
+        (m.apis, m.attaches)
+    }
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn strip_json_flag_and_check_status_helpers() {
+        let (as_json, rest) = strip_json_flag(&s(&["--json", "org", "list"]));
+        assert!(as_json);
+        assert_eq!(rest, s(&["org", "list"]));
+
+        assert!(
+            check_status(CloudApiIoctlResp {
+                status: 204,
+                body: json!(null)
+            })
+            .is_ok()
+        );
+        assert_eq!(
+            check_status(CloudApiIoctlResp {
+                status: 404,
+                body: json!({"error": "sysroot not found"})
+            })
+            .unwrap_err(),
+            "HTTP 404: sysroot not found"
+        );
+        assert_eq!(
+            check_status(CloudApiIoctlResp {
+                status: 502,
+                body: json!({})
+            })
+            .unwrap_err(),
+            "HTTP 502: cloud request failed"
+        );
+    }
+
+    #[test]
+    fn sysrootctl_create_fork_attach_member_and_break_glass_encoding() {
+        let sr_record = json!({
+            "id": "sr-1",
+            "org_id": "org-1",
+            "org_slug": "acme",
+            "namespace_id": "ns-1",
+            "namespace_slug": "prod",
+            "slug": "web",
+            "display_name": "Web",
+            "backing": "cowfs",
+            "tenant": "t-acme",
+            "volume_id": "vol-web-1",
+            "image_ref": null,
+            "do_name": null,
+            "labels": {},
+            "created_by": 1000,
+            "created_at": 100
+        });
+        let mut oci_record = sr_record.clone();
+        oci_record["backing"] = json!("oci");
+        let (apis, attaches) = with_mock(
+            vec![
+                Ok(CloudApiIoctlResp {
+                    status: 201,
+                    body: json!({"sysroot": oci_record}),
+                }),
+                Ok(CloudApiIoctlResp {
+                    status: 201,
+                    body: json!({"sysroot": {"id": "sr-2"}}),
+                }),
+                Ok(CloudApiIoctlResp {
+                    status: 200,
+                    body: json!({"sysroots": [sr_record]}),
+                }),
+                Ok(CloudApiIoctlResp {
+                    status: 200,
+                    body: json!({"ok": true}),
+                }),
+                Ok(CloudApiIoctlResp {
+                    status: 200,
+                    body: json!({"disabled": true}),
+                }),
+            ],
+            vec![Ok(CloudAttachSysrootResp {
+                sysroot_id: "sr-1".into(),
+                mountpoint: "/mnt/sysroots/web-ro".into(),
+                backing: SysrootBacking::Cowfs,
+                read_only: true,
+            })],
+            || {
+                assert_eq!(
+                    run(&s(&[
+                        "create",
+                        "acme",
+                        "prod",
+                        "web",
+                        "--backing",
+                        "oci",
+                        "--image",
+                        "ghcr.io/os/base:v1",
+                        "--label",
+                        "env=prod",
+                        "--label",
+                        "tier=frontend",
+                        "--name",
+                        "Web Root",
+                    ])),
+                    0
+                );
+                assert_eq!(
+                    run(&s(&[
+                        "fork",
+                        "acme",
+                        "prod",
+                        "web",
+                        "web-canary",
+                        "--target-ns",
+                        "staging",
+                        "--name",
+                        "Canary",
+                    ])),
+                    0
+                );
+                assert_eq!(
+                    run(&s(&[
+                        "attach",
+                        "acme",
+                        "prod",
+                        "web",
+                        "--ro",
+                        "--mountpoint",
+                        "/mnt/sysroots/web-ro",
+                        "--json",
+                    ])),
+                    0
+                );
+                assert_eq!(run(&s(&["member", "set", "acme", "alice", "admin"])), 0);
+                assert_eq!(run(&s(&["break-glass", "disable"])), 0);
+            },
+        );
+
+        assert_eq!(apis.len(), 5);
+        assert_eq!(apis[0].method, "POST");
+        assert_eq!(apis[0].path, "/api/cloud/orgs/acme/namespaces/prod/sysroots");
+        assert_eq!(
+            apis[0].body,
+            Some(json!({
+                "slug": "web",
+                "display_name": "Web Root",
+                "backing": "oci",
+                "bootable": false,
+                "labels": {"env": "prod", "tier": "frontend"},
+                "image_ref": "ghcr.io/os/base:v1",
+            }))
+        );
+
+        assert_eq!(apis[1].method, "POST");
+        assert_eq!(
+            apis[1].path,
+            "/api/cloud/orgs/acme/namespaces/prod/sysroots/web/fork"
+        );
+        assert_eq!(
+            apis[1].body,
+            Some(json!({
+                "target_slug": "web-canary",
+                "display_name": "Canary",
+                "target_namespace": "staging",
+            }))
+        );
+
+        assert_eq!(attaches.len(), 1);
+        assert_eq!(attaches[0].sysroot_id, "sr-1");
+        assert!(attaches[0].read_only);
+        assert_eq!(
+            attaches[0].mountpoint.as_deref(),
+            Some("/mnt/sysroots/web-ro")
+        );
+
+        assert_eq!(apis[3].path, "/api/cloud/orgs/acme/members");
+        assert_eq!(
+            apis[3].body,
+            Some(json!({"username": "alice", "role": "admin"}))
+        );
+
+        assert_eq!(apis[4].path, "/api/cloud/admin/break-glass");
+        assert_eq!(apis[4].body, Some(json!({"disabled": true})));
+    }
+
+    #[test]
+    fn member_routes_validate_and_encode_each_segment() {
+        let (apis, _) = with_mock(vec![], vec![], || {
+            for bad in ["", ".", "..", "a/b", "a\\b", "a\rb"] {
+                assert!(cmd_group(&s(&["remove-member", "org", bad, "user"]), true).is_err());
+            }
+            cmd_group(&s(&["remove-member", "org?", "g#1", "a%2Fb é"]), true).unwrap();
+        });
+        assert_eq!(apis.len(), 1);
+        assert_eq!(
+            apis[0].path,
+            "/api/cloud/orgs/org%3F/groups/g%231/members/a%252Fb%20%C3%A9"
+        );
+    }
+
+    #[test]
+    fn create_bootable_requires_the_created_record_attachment_and_verified_files() {
+        let tmp = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("sysrootctl-create-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir(&tmp).unwrap();
+        let sr = json!({"id":"1","slug":"dev","org_id":"o","org_slug":"org",
+            "namespace_id":"n","namespace_slug":"ns","display_name":"Dev","backing":"cowfs",
+            "created_at":1,"created_by":1});
+        let response = |body| Ok(CloudApiIoctlResp { status: 200, body });
+        let args = s(&["org", "ns", "dev", "--backing", "cowfs", "--bootable"]);
+        let attached = CloudAttachSysrootResp {
+            sysroot_id: "1".into(),
+            backing: SysrootBacking::Cowfs,
+            read_only: false,
+            mountpoint: tmp.to_str().unwrap().into(),
+        };
+        for body in [json!({}), json!({"sysroot":{"id":"1"}})] {
+            let (apis, attaches) = with_mock(vec![response(body)], vec![], || {
+                assert!(cmd_create(&args, true).is_err());
+            });
+            assert_eq!(apis.len(), 1);
+            assert_eq!(apis[0].body.as_ref().unwrap()["bootable"], false);
+            assert!(attaches.is_empty());
+        }
+        let created = json!({"sysroot":sr});
+        let (apis, _) = with_mock(
+            vec![response(created.clone())],
+            vec![Err("attach failed".into())],
+            || {
+                assert!(cmd_create(&args, true).is_err());
+            },
+        );
+        assert_eq!(apis.len(), 1);
+        // A retained fstab without a /usr declaration cannot qualify a data volume.
+        std::fs::create_dir(tmp.join("etc")).unwrap();
+        std::fs::write(tmp.join("etc/fstab"), "tmpfs /tmp tmpfs defaults 0 0\n").unwrap();
+        let (apis, _) = with_mock(
+            vec![response(created.clone())],
+            vec![Ok(attached.clone())],
+            || {
+                assert!(cmd_create(&args, true).is_err());
+            },
+        );
+        assert_eq!(apis.len(), 1);
+        std::fs::remove_file(tmp.join("etc/fstab")).unwrap();
+        for reply in [
+            Err("PATCH failed".into()),
+            response(json!({})),
+            response(created.clone()),
+        ] {
+            let (apis, _) = with_mock(
+                vec![response(created.clone()), reply],
+                vec![Ok(attached.clone())],
+                || assert!(cmd_create(&args, true).is_err()),
+            );
+            assert_eq!(apis.len(), 2);
+            assert_eq!(apis[1].method, "PATCH");
+        }
+        let mut confirmed = sr;
+        confirmed["labels"] = json!({"os.bootable":"true","os.usr":"current"});
+        let (apis, attaches) = with_mock(
+            vec![response(created), response(json!({"sysroot":confirmed}))],
+            vec![Ok(attached)],
+            || assert!(cmd_create(&args, true).is_ok()),
+        );
+        assert_eq!(attaches.len(), 1);
+        assert_eq!(apis.len(), 2);
+        assert_eq!(apis[0].body.as_ref().unwrap()["bootable"], false);
+        assert_eq!(apis[1].method, "PATCH");
+        assert_eq!(
+            apis[1].body.as_ref().unwrap()["labels"]["os.bootable"],
+            "true"
+        );
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn sysrootctl_help_and_argument_validation_errors_make_no_rpc() {
+        let (apis, attaches) = with_mock(vec![], vec![], || {
+            assert_eq!(run(&[]), 0);
+            assert_eq!(run(&s(&["--help"])), 0);
+            assert_eq!(run(&s(&["unknown-cmd"])), 2);
+            // Missing `--backing`, invalid `--backing`, malformed `--label`
+            assert_eq!(run(&s(&["create", "acme", "prod", "s1"])), 1);
+            assert_eq!(
+                run(&s(&["create", "acme", "prod", "s1", "--backing", "ext9"])),
+                1
+            );
+            assert_eq!(
+                run(&s(&[
+                    "create",
+                    "acme",
+                    "prod",
+                    "s1",
+                    "--backing",
+                    "cowfs",
+                    "--label",
+                    "no-equals",
+                ])),
+                1
+            );
+            // Invalid org role and invalid break-glass verb
+            assert_eq!(run(&s(&["member", "set", "acme", "alice", "superuser"])), 1);
+            assert_eq!(run(&s(&["break-glass", "toggle"])), 1);
+            // `list` with 1 arg is invalid (requires 0 or 2 args)
+            assert_eq!(run(&s(&["list", "acme"])), 1);
+        });
+        assert!(apis.is_empty());
+        assert!(attaches.is_empty());
+    }
+
+    #[test]
+    fn sysrootctl_create_bootable_and_bootstrap_patches_labels_and_straps_root() {
+        let tmp = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("os-sysrootctl-strap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let sr_record = json!({
+            "id": "sr-cloud-1",
+            "org_id": "org-1",
+            "org_slug": "acme",
+            "namespace_id": "ns-1",
+            "namespace_slug": "prod",
+            "slug": "dev",
+            "display_name": "Dev OS",
+            "backing": "cloudfs",
+            "tenant": "t-acme",
+            "volume_id": "sr-cloud-1",
+            "image_ref": null,
+            "do_name": "sr-cloud-1",
+            "labels": {},
+            "created_by": 1000,
+            "created_at": 100
+        });
+        let mut patched = sr_record.clone();
+        patched["labels"] = json!({"os.bootable":"true", "os.usr":"current"});
+        let (apis, attaches) = with_mock(
+            vec![
+                Ok(CloudApiIoctlResp {
+                    status: 201,
+                    body: json!({"sysroot": sr_record}),
+                }),
+                Ok(CloudApiIoctlResp {
+                    status: 200,
+                    body: json!({"sysroots": [sr_record]}),
+                }),
+                Ok(CloudApiIoctlResp {
+                    status: 200,
+                    body: json!({"sysroot": patched}),
+                }),
+            ],
+            vec![Ok(CloudAttachSysrootResp {
+                sysroot_id: "sr-cloud-1".into(),
+                mountpoint: tmp.to_string_lossy().into_owned(),
+                backing: SysrootBacking::Cloudfs,
+                read_only: false,
+            })],
+            || {
+                assert_eq!(
+                    run(&s(&[
+                        "create",
+                        "acme",
+                        "prod",
+                        "dev",
+                        "--backing",
+                        "cloudfs",
+                        "--bootable",
+                        "--no-strap",
+                    ])),
+                    0
+                );
+                assert_eq!(
+                    run(&s(&["bootstrap", "acme", "prod", "dev"])),
+                    0
+                );
+            },
+        );
+        assert_eq!(apis.len(), 3);
+        assert_eq!(apis[0].method, "POST");
+        assert_eq!(apis[0].body.as_ref().unwrap()["bootable"], json!(false));
+        assert_eq!(apis[2].method, "PATCH");
+        assert_eq!(
+            apis[2].path,
+            "/api/cloud/orgs/acme/namespaces/prod/sysroots/dev"
+        );
+        assert_eq!(
+            apis[2].body,
+            Some(json!({"labels": {"os.bootable": "true", "os.usr": "current"}}))
+        );
+        assert_eq!(attaches.len(), 1);
+        assert!(!attaches[0].read_only);
+        let fstab = std::fs::read_to_string(tmp.join("etc/fstab")).unwrap();
+        let parsed = abi::boot::parse_fstab(&fstab);
+        assert!(parsed.iter().any(|e| e.spec == "sr:acme:prod:dev" && e.file == "/" && e.vfstype == "cloudfs"));
+        assert!(parsed.iter().any(|e| e.file == "/usr" && e.vfstype == "image" && e.options.contains("os.usr=current")));
+        assert!(parsed.iter().any(|e| e.file == "/boot" && e.spec.contains(abi::boot::ESP_VOLUME_ID)));
+        assert!(tmp.join("etc/os-release").exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

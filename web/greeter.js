@@ -1,7 +1,6 @@
 import { verifyRelease } from './release.js';
 import init from './pkg/frontend.js';
 import './session-viewport.js';
-import { call } from './http.mjs';
 import { kernelCall } from './kernel/protocol.js';
 import { enterSession, sessionTarget } from './session-targets.js';
 
@@ -9,33 +8,23 @@ let target = new URLSearchParams(location.search).get('target') ?? 'desktop';
 try { sessionTarget(target); } catch { target = 'desktop'; }
 const windows = 'BroadcastChannel' in window ? new BroadcastChannel('os-session') : null;
 let expected;
-let lastWho;
 let session, boot;
 let controlsInspected = false;
 
-const DEFAULT_CLOUD_SCOPE = {
-  cloud_fs: true,
-  devices: ['archive', 'media', 'snd'],
-  containers: true,
-  relay: false,
-  volumes: false,
-  volume_ids: [],
-  volumes_ro: false,
-};
-
-function parseScope(scopeJson) {
-  if (typeof scopeJson === 'string' && scopeJson.trim()) {
-    try {
-      const parsed = JSON.parse(scopeJson);
-      if (parsed && typeof parsed === 'object') return parsed;
-    } catch { /* fall back to default scope */ }
+function parseScope(scopeJson, mode) {
+  if (mode === 'guest' && (scopeJson == null || (typeof scopeJson === 'string' && !scopeJson.trim()))) return null;
+  if (typeof scopeJson !== 'string' || !scopeJson.trim()) throw new TypeError('Choose the requested Cloud scopes.');
+  const scope = JSON.parse(scopeJson);
+  if (!scope || Object.getPrototypeOf(scope) !== Object.prototype) throw new TypeError('Cloud scope must be an object.');
+  for (const [key, value] of Object.entries(scope)) {
+    if (['cloud_fs', 'containers', 'relay', 'volumes', 'volumes_ro'].includes(key) && typeof value === 'boolean') continue;
+    if (['devices', 'volume_ids'].includes(key) && Array.isArray(value) && value.every(v => typeof v === 'string')) continue;
+    throw new TypeError(`Invalid requested Cloud scope field "${key}".`);
   }
-  return DEFAULT_CLOUD_SCOPE;
+  return scope;
 }
 
-let pendingScope = DEFAULT_CLOUD_SCOPE;
-
-function setPendingCloudAttach(payload, scope = pendingScope) {
+function setPendingCloudAttach(payload, scope) {
   try {
     if (!payload) {
       sessionStorage.removeItem('os-cloud-pending-attach');
@@ -48,15 +37,25 @@ function setPendingCloudAttach(payload, scope = pendingScope) {
       cloudUid: uid,
       cloudGid: typeof payload.gid === 'number' && Number.isInteger(payload.gid) ? payload.gid : uid,
       cloudGroups: Array.isArray(payload.groups) ? payload.groups : [],
-      scope: scope && typeof scope === 'object' ? scope : DEFAULT_CLOUD_SCOPE,
+      scope,
     }));
   } catch { /* ignore storage restrictions */ }
 }
 
-async function greeterCall(op, args) {
+async function greeterCall(op, args, scope) {
   if (op && typeof op === 'object') {
     if ('login_session' in op) return kernelCall('login_session_action', { action: op.login_session.action });
     if ('machine_init' in op) return kernelCall('machine_init_action', { action: op.machine_init.action });
+  }
+  if (op === 'getcreds') {
+    if (expected?.signed_in) {
+      const cloud = await cloudAccount();
+      if (!cloud || cloud.uid !== expected.uid) throw new Error('The Cloud account changed. Refresh to try again.');
+      setPendingCloudAttach(cloud, scope);
+      return cloud;
+    }
+    const local = await localAccount();
+    return { uid: local.uid, signed_in: false };
   }
   if (op === 'login') {
     const res = await fetch('/api/cloud-auth/login', {
@@ -71,21 +70,42 @@ async function greeterCall(op, args) {
       uid: body.uid,
       gid: body.gid,
       groups: body.groups,
-    });
+    }, scope);
     return body;
   }
   if (op === 'logout') {
     setPendingCloudAttach(null);
+    if (!expected?.signed_in || navigator.onLine === false) return;
     const res = await fetch('/api/cloud-auth/logout', { method: 'POST' });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(body.error || `Sign-out failed (${res.status})`);
     return body;
   }
-  return call(op, args);
+  throw new TypeError('Unsupported greeter operation.');
 }
 
-async function inspectControls(who) {
-  await kernelCall('sync_account', who).catch(() => {});
+async function cloudAccount() {
+  if (navigator.onLine === false) return null;
+  try {
+    const res = await fetch('/api/cloud-auth/status', { cache: 'no-store', signal: AbortSignal.timeout(3000) });
+    if (!res.ok) return null;
+    const status = await res.json();
+    if (status.signed_in === true && Number.isInteger(status.uid) && typeof status.cloud_user === 'string') {
+      return { ...status, user: status.cloud_user };
+    }
+  } catch { /* Cloud is optional when entering a local session. */ }
+  return null;
+}
+
+async function localAccount() {
+  const { account } = await kernelCall('boot_status');
+  if (!Number.isInteger(account?.uid)) throw new Error('The local account is unavailable.');
+  return account;
+}
+
+async function inspectControls() {
+  controlsInspected = true;
+  const who = await localAccount();
   const nextSession = await kernelCall('login_session_action', { action: { op: 'inspect' } });
   if (nextSession && nextSession.uid !== who.uid) {
     throw new Error('The account changed while loading. Refresh to try again.');
@@ -93,46 +113,33 @@ async function inspectControls(who) {
   const nextBoot = who.uid === 0
     ? await kernelCall('machine_init_action', { action: { op: 'inspect' } })
     : null;
-  controlsInspected = true;
   session = nextSession;
   boot = nextBoot;
-  return { session, boot };
+  return who;
 }
 
 window.osGreeter = {
   target: () => target,
   state: () => ({ session, boot }),
   identity: async () => {
-    // Keep cold guest `/login.html` completely lazy (ZERO client-kernel/executor-host/usr/bin
-    // requests before sign-in or session control action), while eagerly inspecting root
-    // Machine controls (or refreshing after lifecycle controls have been inspected).
-    const who = await call('getcreds');
-    const confirm = await call('getcreds');
-    if (confirm.uid !== who.uid || confirm.signed_in !== who.signed_in) {
-      throw new Error('The account changed while loading. Refresh to try again.');
-    }
-    lastWho = who;
-    expected = { uid: who.uid, signed_in: who.signed_in };
-    if (who.uid === 0 || controlsInspected) {
-      await inspectControls(who);
-      return {
-        user: who.user,
-        signed_in: who.signed_in,
-        can_end: !!session && !session.shutdown?.complete,
-        root: who.uid === 0,
-      };
-    }
-    session = null;
-    boot = null;
-    return { user: who.user, signed_in: who.signed_in, can_end: true, root: false };
+    const cloud = await cloudAccount();
+    // A cold greeter can offer local entry before starting the kernel.
+    const local = controlsInspected ? await inspectControls().catch(() => {
+      session = boot = null;
+      return null;
+    }) : null;
+    expected = { uid: cloud?.uid ?? local?.uid, signed_in: !!cloud };
+    return {
+      user: cloud?.user ?? local?.user ?? '',
+      signed_in: !!cloud,
+      can_end: !controlsInspected || (!!session && !session.shutdown?.complete),
+      root: local?.uid === 0,
+    };
   },
   lifecycle: async operation => {
     if (!['end', 'reboot'].includes(operation)) throw new TypeError('Unknown session operation.');
     if (operation === 'end') {
-      if (!session?.id) {
-        if (!lastWho) throw new Error('Refresh the account before ending its session.');
-        await inspectControls(lastWho);
-      }
+      if (!session?.id) await inspectControls();
       if (!session?.id) throw new Error('Refresh the account before ending its session.');
       const id = session.id;
       let view = await kernelCall('login_session_action', { action: { op: 'end', session: id } });
@@ -144,11 +151,8 @@ window.osGreeter = {
         if (view?.id !== id) throw new Error('The account or session changed. Refresh to check its status.');
       }
     } else {
-      if (!boot?.boot) {
-        if (!lastWho || lastWho.uid !== 0) throw new Error('Refresh the root account before restarting this Machine.');
-        await inspectControls(lastWho);
-      }
-      if (!boot?.boot) throw new Error('Refresh the root account before restarting this Machine.');
+      if (!boot?.boot) await inspectControls();
+      if (!boot?.boot) throw new Error('Refresh the local root account before restarting this Machine.');
       const id = boot.boot;
       let view = await kernelCall('machine_init_action', { action: { op: 'reboot', boot: id } });
       const deadline = performance.now() + 45000;
@@ -160,15 +164,15 @@ window.osGreeter = {
     }
     windows?.postMessage('changed');
   },
-  enter: (mode, target, username, password, scopeJson) => {
-    pendingScope = parseScope(scopeJson);
-    if (mode === 'current') {
-      setPendingCloudAttach(lastWho?.signed_in ? lastWho : null, pendingScope);
-    } else if (mode === 'guest') {
-      setPendingCloudAttach(null);
+  enter: async (mode, target, username, password, scopeJson) => {
+    setPendingCloudAttach(null);
+    const scope = parseScope(scopeJson, mode);
+    if (mode === 'current' && expected && !expected.signed_in && expected.uid == null) {
+      expected.uid = (await inspectControls()).uid;
     }
     return enterSession({ mode, target, username, password, expected }, {
-      call: greeterCall, changed: () => windows?.postMessage('changed'), navigate: path => location.replace(path),
+      call: (op, args) => greeterCall(op, args, scope),
+      changed: () => windows?.postMessage('changed'), navigate: path => location.replace(path),
     });
   },
 };

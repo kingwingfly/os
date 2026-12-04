@@ -128,9 +128,12 @@ export function ensureMountHost() {
 }
 
 export async function resetMountHost() {
-  const stop = await starting;
-  if (stop) await stop();
+  const pendingStart = starting;
   starting = null;
+  try {
+    const stop = await pendingStart;
+    if (stop) await stop();
+  } catch { /* host listener socket may already be closed after PID 1 exit */ }
   if (registry?.session) endMountSession(registry.session.id);
   joining = undefined;
   reached.clear();

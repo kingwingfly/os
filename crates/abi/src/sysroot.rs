@@ -15,6 +15,13 @@ pub const DEFAULT_SYSROOT_ID: &str = "sr:default:default:default";
 
 pub const MAX_SLUG_LEN: usize = 32;
 
+/// Resource label marking a sysroot as initialized with a bootable OS layout (`"true"`).
+/// Stage 1 always verifies actual files on disk (`/usr/bin/init` or declared `/usr` DDI);
+/// this label controls Stage 0 Cloud Boot Preset discovery and Settings UI presentation.
+pub const LABEL_OS_BOOTABLE: &str = "os.bootable";
+/// Resource label recording the immutable `/usr` DDI image selector (e.g., `"current"`).
+pub const LABEL_OS_USR: &str = "os.usr";
+
 /// Character device path for kernel-mediated Cloud Control Plane & Sysroot operations (`sysrootctl`, `iamctl`).
 pub const CLOUD_CTL_DEVICE: &str = "/dev/cloud-ctl";
 /// `ioctl` request on `/dev/cloud-ctl` to invoke an authenticated `/api/cloud/*` control plane endpoint.
@@ -176,6 +183,15 @@ pub struct SysrootRecord {
     pub labels: BTreeMap<String, String>,
     pub created_by: u32,
     pub created_at: u64,
+}
+
+impl SysrootRecord {
+    /// Whether this sysroot carries the `os.bootable=true` OS-preset label.
+    pub fn is_bootable(&self) -> bool {
+        self.labels
+            .get(LABEL_OS_BOOTABLE)
+            .is_some_and(|v| v == "true" || v == "1")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -121,7 +121,7 @@
         <header class="card-head">
           <div>
             <h2>Cloud Sysroots</h2>
-            <p class="card-sub">Switch organizations, attach isolated sysroots, or pin an optional Cloud Boot target.</p>
+            <p class="card-sub">Attach Cloud sysroots under <code>/mnt/sysroots/</code> or bootstrap &amp; add bootable OS sysroots to <code>/boot</code>.</p>
           </div>
           <span class="badge" data-sr-role-badge>member</span>
         </header>
@@ -146,9 +146,10 @@
         <div class="sysroot-action-bar">
           <label class="check-row"><input type="checkbox" id="cloud-sr-ro" data-sr-ro><span>Read-only</span></label>
           <div class="sysroot-action-btns">
-            <button type="button" class="btn-primary" data-sr-attach>Attach Sysroot</button>
-            <button type="button" class="btn-secondary" data-sr-pin-boot>Pin as Cloud Boot</button>
-            <button type="button" class="btn-secondary" data-sr-unpin-boot hidden>Unpin Cloud Boot</button>
+            <button type="button" class="btn-primary" data-sr-attach>Attach (/mnt/…)</button>
+            <button type="button" class="btn-secondary" data-sr-bootstrap hidden>Make Bootable (os-strap)</button>
+            <button type="button" class="btn-secondary" data-sr-add-boot hidden>Add to /boot &amp; Set Default</button>
+            <button type="button" class="btn-secondary" data-sr-reset-local-boot hidden>Restore Local Default</button>
             <button type="button" class="btn-secondary" data-sr-toggle-create>+ New Sysroot</button>
           </div>
         </div>
@@ -170,6 +171,10 @@
               </select>
             </label>
           </div>
+          <label class="check-row" for="cloud-sr-new-bootable">
+            <input type="checkbox" id="cloud-sr-new-bootable" name="sr_bootable" data-sr-new-bootable>
+            <span>Initialize as bootable OS (<code>os-strap</code> + immutable <code>/usr</code> DDI; unchecked = plain Data Volume)</span>
+          </label>
           <label class="field-stack" for="cloud-sr-new-image" data-sr-image-wrap hidden>
             <span>OCI image reference</span>
             <input id="cloud-sr-new-image" name="sr_image_ref" placeholder="oci:acme/base:latest" maxlength="256" autocomplete="off">

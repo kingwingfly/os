@@ -71,7 +71,7 @@ fn strip_internal_headers(req: Request) -> Result<Request> {
     Ok(cleaned.into())
 }
 
-/// Ask the primary `AUTHORITY("filesystem")` DO to authorize a request targeting a non-default
+/// Ask the primary `AUTHORITY("filesystem")` DO to authorize a request targeting a
 /// `cloudfs` sysroot DO (`X-OS-Sysroot`). Returns `(AuthorizedSysroot, raw_json)` on success,
 /// or an error HTTP `Response` to return immediately to the caller.
 pub(crate) async fn authorize_sysroot_edge(
@@ -110,29 +110,54 @@ pub(crate) async fn authorize_sysroot_edge(
     let raw = resp.text().await?;
     let auth: tenancy::AuthorizedSysroot = serde_json::from_str(&raw)
         .map_err(|e| Error::RustError(format!("invalid authorize-sysroot response: {e}")))?;
+    if auth.sysroot_id != sysroot_id
+        || auth.do_name != os_cloud_iam::tenancy::cloudfs_do_name(sysroot_id)
+    {
+        return Ok(Err(api::errno_reply(&abi::Errno::EACCES.into()).response()?));
+    }
     Ok(Ok((auth, raw)))
 }
 
-/// Route `POST /api/fs` to an isolated secondary `cloudfs` sysroot Durable Object after
-/// validating org membership and scope pinning on the primary `AUTHORITY("filesystem")` DO.
-async fn route_secondary_fs(mut req: Request, env: &Env, sysroot_id: &str) -> Result<Response> {
+/// The default mount follows the same authorization path as named sysroots.
+fn canonical_sysroot(value: Option<&str>) -> &str {
+    value
+        .filter(|s| !s.is_empty())
+        .unwrap_or(abi::sysroot::DEFAULT_SYSROOT_ID)
+}
+pub(crate) fn requested_sysroot(req: &Request) -> Result<String> {
+    Ok(canonical_sysroot(req.headers().get("X-OS-Sysroot")?.as_deref()).to_owned())
+}
+
+async fn route_cloudfs(mut req: Request, env: &Env) -> Result<Response> {
+    let sysroot_id = requested_sysroot(&req)?;
     if req
         .headers()
         .get("Content-Length")?
         .and_then(|v| v.parse::<u64>().ok())
-        .is_none_or(|len| len > abi::BATCH_BYTES)
+        .is_some_and(|len| len > abi::BATCH_BYTES)
     {
         return api::errno_reply(&abi::Errno::E2BIG.into()).response();
     }
-    let body_text = req.text().await?;
+    use futures_util::StreamExt;
+    let mut body = Vec::new();
+    let mut stream = req.stream()?;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if chunk.len() > abi::BATCH_BYTES as usize - body.len() {
+            return api::errno_reply(&abi::Errno::E2BIG.into()).response();
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let Ok(body_text) = String::from_utf8(body) else {
+        return api::errno_reply(&abi::Errno::EINVAL.into()).response();
+    };
     let Ok(body_val) = serde_json::from_str::<serde_json::Value>(&body_text) else {
         return api::errno_reply(&abi::Errno::EINVAL.into()).response();
     };
     let cred = body_val
         .get("credential")
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.is_empty());
-    let (auth, raw_auth) = match authorize_sysroot_edge(env, &req, sysroot_id, cred).await? {
+        .and_then(serde_json::Value::as_str);
+    let (auth, raw_auth) = match authorize_sysroot_edge(env, &req, &sysroot_id, cred).await? {
         Ok(ok) => ok,
         Err(resp) => return Ok(resp),
     };
@@ -207,14 +232,18 @@ pub async fn main(req: Request, env: Env, ctx: Context) -> Result<Response> {
         && no_cookies;
     let cookieless_cloud_exchange = no_cookies
         && (path.starts_with("/api/cloud/auth/") || path.starts_with("/api/cloud/oidc/"));
+    // CloudFS carries ServiceAuth in its filesystem protocol envelope.
+    let cookieless_fs = no_cookies
+        && req.method() == Method::Post
+        && matches!(path.as_str(), "/api/fs" | "/api/fs/data");
     if (cookieless_token
         && (path.starts_with("/api/volumes/")
+            || (path == "/api/file" && matches!(req.method(), Method::Get | Method::Head))
             || path == "/api/cloud"
             || path.starts_with("/api/cloud/")
             || path == "/api/ws"
-            || path.starts_with("/api/ws/")
-            || path == "/api/fs"
-            || path == "/api/fs/data"))
+            || path.starts_with("/api/ws/")))
+        || cookieless_fs
         || cookieless_cloud_exchange
     {
         if let Some(origin) = req.headers().get("Origin")?
@@ -224,22 +253,9 @@ pub async fn main(req: Request, env: Env, ctx: Context) -> Result<Response> {
         }
         let resp = match (req.method(), path.as_str()) {
             (_, p) if p.starts_with("/api/volumes/") => pack_gateway::gateway(req, &env).await?,
+            (Method::Get | Method::Head, "/api/file") => files::read(req, &env).await?,
             (Method::Post, "/api/fs/data") => cloud_data::gateway(req, &env).await?,
-            (Method::Post, "/api/fs") => {
-                if let Some(sr_id) = req
-                    .headers()
-                    .get("X-OS-Sysroot")?
-                    .filter(|s| !s.is_empty() && s != abi::sysroot::DEFAULT_SYSROOT_ID)
-                {
-                    route_secondary_fs(req, &env, &sr_id).await?
-                } else {
-                    env.durable_object("AUTHORITY")?
-                        .id_from_name("filesystem")?
-                        .get_stub()?
-                        .fetch_with_request(req)
-                        .await?
-                }
-            }
+            (Method::Post, "/api/fs") => route_cloudfs(req, &env).await?,
             _ => {
                 let is_upgrade = req
                     .headers()
@@ -318,21 +334,7 @@ pub async fn main(req: Request, env: Env, ctx: Context) -> Result<Response> {
             }
             (Method::Get | Method::Head, "/api/file") => files::read(req, &env).await,
             (Method::Post, "/api/fs/data") => cloud_data::gateway(req, &env).await,
-            (Method::Post, "/api/fs") => {
-                if let Some(sr_id) = req
-                    .headers()
-                    .get("X-OS-Sysroot")?
-                    .filter(|s| !s.is_empty() && s != abi::sysroot::DEFAULT_SYSROOT_ID)
-                {
-                    route_secondary_fs(req, &env, &sr_id).await
-                } else {
-                    env.durable_object("AUTHORITY")?
-                        .id_from_name("filesystem")?
-                        .get_stub()?
-                        .fetch_with_request(req)
-                        .await
-                }
-            }
+            (Method::Post, "/api/fs") => route_cloudfs(req, &env).await,
             (Method::Put, "/api/pwrite") => files::pwrite(req, &env).await,
             // Retired `X-Registry` server process registry routing fails closed (Contract §2.12).
             (Method::Post, "/api/sys") if req.headers().get("X-Registry")?.is_some() => {
@@ -413,3 +415,6 @@ fn with_guest_cookie(req: Request) -> Result<(Request, Option<String>)> {
         .map_err(|e| Error::RustError(format!("{e:?}")))?;
     Ok((req.into(), Some(token)))
 }
+
+#[cfg(all(test, unix))]
+mod test_sql;

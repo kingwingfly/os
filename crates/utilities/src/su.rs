@@ -99,7 +99,12 @@ pub trait SuBackend {
     fn prompt_password(&mut self, prompt: &str) -> Result<String, String>;
     fn login(&mut self, username: &str, password: &str, force: bool) -> Result<(), abi::Error>;
     fn chdir(&mut self, path: &str) -> io::Result<()>;
-    fn execvp(&mut self, prog: &str, argv: &[String]) -> Result<(), io::Error>;
+    fn execvp(&mut self, prog: &str, argv: &[String]) -> io::Result<()> {
+        crate::exec_trusted(prog, |path| self.execve(path, argv, &[]))
+    }
+    fn execve(&mut self, prog: &str, argv: &[String], env: &[String]) -> io::Result<()> {
+        Err(os_posix::process::execve(prog, argv, env))
+    }
 }
 
 struct OsSuBackend;
@@ -135,10 +140,6 @@ impl SuBackend for OsSuBackend {
     fn chdir(&mut self, path: &str) -> io::Result<()> {
         os_posix::chdir(Path::new(path))
     }
-
-    fn execvp(&mut self, prog: &str, argv: &[String]) -> Result<(), io::Error> {
-        Err(os_posix::execvp(prog, argv))
-    }
 }
 
 fn find_passwd_user(passwd: &str, name: &str) -> Option<LocalPasswdRecord> {
@@ -146,6 +147,25 @@ fn find_passwd_user(passwd: &str, name: &str) -> Option<LocalPasswdRecord> {
         .lines()
         .filter_map(parse_passwd_line)
         .find(|u| u.name == name)
+}
+
+fn restricted_shell(shell: &str) -> bool {
+    if matches!(
+        Path::new(shell).file_name().and_then(|s| s.to_str()),
+        Some("nologin" | "false" | "rbash" | "rksh" | "rzsh" | "rsh")
+    ) {
+        return true;
+    }
+    match std::fs::read_to_string("/etc/shells") {
+        Ok(shells) => !shells
+            .lines()
+            .any(|line| line.split('#').next().unwrap_or("").trim() == shell),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => !matches!(
+            shell,
+            "/bin/sh" | "/usr/bin/sh" | "/bin/dash" | "/usr/bin/dash"
+        ),
+        Err(_) => true,
+    }
 }
 
 pub fn run_with(
@@ -176,6 +196,16 @@ pub fn run_with(
         );
     };
 
+    if creds.uid != 0 && opts.shell.is_some() && restricted_shell(target.login_shell()) {
+        return (
+            None,
+            Some(format!(
+                "su: cannot override restricted shell '{}'",
+                target.shell
+            )),
+            1,
+        );
+    }
     let force = creds.uid == 0;
     let password = if force {
         String::new()
@@ -214,11 +244,11 @@ pub fn run_with(
 
     let shell = opts
         .shell
+        .as_deref()
         .filter(|s| !s.is_empty())
-        .or_else(|| (!target.shell.is_empty()).then_some(target.shell))
-        .unwrap_or_else(|| "/bin/sh".to_owned());
-
-    let mut argv = vec![shell.clone()];
+        .unwrap_or(target.login_shell());
+    let env = target.environment(shell, !opts.login, |key| std::env::var(key).ok());
+    let mut argv = vec![shell.to_owned()];
     if opts.login && opts.command.is_none() {
         argv.push("-l".into());
     }
@@ -227,7 +257,7 @@ pub fn run_with(
         argv.push(cmd);
     }
 
-    match backend.execvp(&shell, &argv) {
+    match crate::exec_trusted(shell, |path| backend.execve(path, &argv, &env)) {
         Ok(()) => (None, None, 0),
         Err(err) => {
             let code = if os_posix::errno_of(&err) == Some(Errno::ENOENT)
@@ -268,6 +298,7 @@ mod tests {
         prompted_password: Option<String>,
         login_err: Option<Errno>,
         steps: Vec<String>,
+        env: Vec<String>,
     }
 
     impl SuBackend for MockSu {
@@ -308,7 +339,8 @@ mod tests {
             Ok(())
         }
 
-        fn execvp(&mut self, prog: &str, argv: &[String]) -> Result<(), io::Error> {
+        fn execve(&mut self, prog: &str, argv: &[String], env: &[String]) -> io::Result<()> {
+            self.env = env.to_vec();
             self.steps.push(format!("exec:{prog}:{}", argv.join(" ")));
             Ok(())
         }
@@ -330,6 +362,7 @@ mod tests {
             prompted_password: None,
             login_err: None,
             steps: Vec::new(),
+            env: Vec::new(),
         };
         let (_, err, code) = run_with(&s(&["-", "alice"]), &mut root_mock);
         assert_eq!((err, code), (None, 0));
@@ -342,12 +375,23 @@ mod tests {
             ]
         );
 
+        for var in [
+            "HOME=/home/alice",
+            "SHELL=/bin/dash",
+            "USER=alice",
+            "LOGNAME=alice",
+            "PATH=/usr/bin:/bin",
+        ] {
+            assert!(root_mock.env.iter().any(|v| v == var));
+        }
+
         let mut user_mock = MockSu {
             uid: 1000,
             passwd,
             prompted_password: Some("secret123".into()),
             login_err: None,
             steps: Vec::new(),
+            env: Vec::new(),
         };
         let (_, err, code) = run_with(&s(&["-c", "id", "alice"]), &mut user_mock);
         assert_eq!((err, code), (None, 0));
@@ -362,6 +406,33 @@ mod tests {
     }
 
     #[test]
+    fn restricted_accounts_require_root_to_override_the_shell() {
+        for shell in [
+            "/sbin/nologin",
+            "/usr/sbin/nologin",
+            "/bin/false",
+            "/usr/bin/false",
+            "/bin/rbash",
+            "/opt/maintenance-only",
+        ] {
+            let mut mock = MockSu {
+                uid: 1000,
+                passwd: format!("svc:x:998:998::/srv:{shell}"),
+                prompted_password: Some("pw".into()),
+                login_err: None,
+                steps: vec![],
+                env: vec![],
+            };
+            let args = s(&["-", "-s", "/bin/sh", "svc"]);
+            assert_eq!(run_with(&args, &mut mock).2, 1);
+            assert!(mock.steps.is_empty());
+            mock.uid = 0;
+            assert_eq!(run_with(&args, &mut mock).2, 0);
+            assert!(mock.env.contains(&"SHELL=/bin/sh".into()));
+        }
+    }
+
+    #[test]
     fn su_rejects_unknown_user_and_bad_flags() {
         let mut mock = MockSu {
             uid: 0,
@@ -369,6 +440,7 @@ mod tests {
             prompted_password: None,
             login_err: None,
             steps: Vec::new(),
+            env: Vec::new(),
         };
         assert_eq!(run_with(&s(&["ghost"]), &mut mock).2, 1);
         assert_eq!(run_with(&s(&["--bogus"]), &mut mock).2, 2);

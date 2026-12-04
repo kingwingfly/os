@@ -649,6 +649,13 @@ async fn resolve_snapshot_metadata<T: OciTransport>(
     let val: serde_json::Value = os_image::parse(&top_bytes).map_err(|_| Errno::EIO)?;
     let obj = val.as_object().ok_or(Errno::EIO)?;
 
+    // Bounded resource caps protecting wasm32 and native callers from unbounded OCI snapshot OOM.
+    const MAX_SNAPSHOT_SHARDS: usize = 256;
+    const MAX_SNAPSHOT_NODES: usize = 250_000;
+    const MAX_SNAPSHOT_NODE_BYTES: usize = 64 * 1024 * 1024;
+    const MAX_SNAPSHOT_BLOCKS: usize = 500_000;
+    const MAX_SNAPSHOT_PACKS: usize = 65_536;
+
     let mut shard_manifests: Vec<OciImageManifest> = Vec::new();
     if obj.contains_key("manifests") {
         let index: OciImageIndex = serde_json::from_value(val).map_err(|_| Errno::EIO)?;
@@ -657,6 +664,9 @@ async fn resolve_snapshot_metadata<T: OciTransport>(
         }
         if index.manifests.is_empty() {
             return Err(Errno::EIO);
+        }
+        if index.manifests.len() > MAX_SNAPSHOT_SHARDS {
+            return Err(Errno::EFBIG);
         }
         for desc in &index.manifests {
             let (_d, _mt, raw) = client.get_manifest(repo, &desc.digest).await?;
@@ -678,6 +688,7 @@ async fn resolve_snapshot_metadata<T: OciTransport>(
     let mut root_digest: Option<Digest> = None;
     let mut volume_uuid: Option<String> = None;
     let mut nodes: HashMap<Digest, Vec<u8>> = HashMap::new();
+    let mut node_bytes_total = 0usize;
     let mut blocks: HashMap<Digest, BlockLoc> = HashMap::new();
     let mut pack_sizes: HashMap<PackId, u64> = HashMap::new();
 
@@ -708,13 +719,28 @@ async fn resolve_snapshot_metadata<T: OciTransport>(
                 COWFS_NODEPACK_LAYER_MEDIA_TYPE => {
                     let raw = client.get_blob(repo, &layer.digest).await?;
                     for (d, node_bytes) in decode_nodepack(&raw)? {
-                        nodes.insert(d, node_bytes);
+                        if !nodes.contains_key(&d) {
+                            node_bytes_total = node_bytes_total
+                                .checked_add(node_bytes.len())
+                                .ok_or(Errno::EFBIG)?;
+                            if nodes.len() >= MAX_SNAPSHOT_NODES
+                                || node_bytes_total > MAX_SNAPSHOT_NODE_BYTES
+                            {
+                                return Err(Errno::EFBIG);
+                            }
+                            nodes.insert(d, node_bytes);
+                        }
                     }
                 }
                 COWFS_BLOCKDIR_LAYER_MEDIA_TYPE => {
                     let raw = client.get_blob(repo, &layer.digest).await?;
                     for (bdig, loc) in decode_blockdir(&raw)? {
-                        blocks.insert(bdig, loc);
+                        if !blocks.contains_key(&bdig) {
+                            if blocks.len() >= MAX_SNAPSHOT_BLOCKS {
+                                return Err(Errno::EFBIG);
+                            }
+                            blocks.insert(bdig, loc);
+                        }
                     }
                 }
                 COWFS_PACK_LAYER_MEDIA_TYPE => {
@@ -723,7 +749,13 @@ async fn resolve_snapshot_metadata<T: OciTransport>(
                     if layer.size > PACK_MAX_BYTES as u64 {
                         return Err(Errno::EFBIG);
                     }
-                    pack_sizes.insert(PackId(hex.to_string()), layer.size);
+                    let pid = PackId(hex.to_string());
+                    if !pack_sizes.contains_key(&pid) {
+                        if pack_sizes.len() >= MAX_SNAPSHOT_PACKS {
+                            return Err(Errno::EFBIG);
+                        }
+                        pack_sizes.insert(pid, layer.size);
+                    }
                 }
                 _ => {}
             }

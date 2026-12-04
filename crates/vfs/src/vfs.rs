@@ -7,6 +7,10 @@ use crate::mount::{
     FsType, MountAttachment, MountBacking, MountEntry, MountFlags, MountId, MountPin, MountSlot,
     NamespaceId,
 };
+use crate::fs::anon_inodes::{AnonInodeFile, EpollFd, EventFd, PidFd, SignalFd, TimerFd};
+use crate::fs::pipefs::PipeChannel;
+use crate::fs::sockfs::SocketTransport;
+use crate::fs::KernMounts;
 use crate::namespace::MountNamespace;
 use crate::procfs::{ProcBridge, ProcCallerInfo, ProcMetaSnapshot, ProcTargetInfo};
 use crate::stat::stat as to_abi_stat;
@@ -180,6 +184,108 @@ impl FilesystemFactory for DefaultFilesystemFactory {
                         root_in_fs: "/".to_string(),
                     })
                 }
+                FsType::RamFs => {
+                    let seq = self.next_id.get();
+                    self.next_id.set(seq + 1);
+                    let fs = Rc::new(MemFs::new(
+                        crate::FsId(format!("ramfs:{seq}")),
+                        seq,
+                        cred.identity.id,
+                        cred.identity.group,
+                        0o755,
+                        self.make_clock(),
+                    ));
+                    let root = fs.root();
+                    let backing = Rc::new(MountBacking::new(fs, FsType::RamFs));
+                    Ok(MountedFs {
+                        backing,
+                        root,
+                        root_in_fs: "/".to_string(),
+                    })
+                }
+                FsType::SysFs => {
+                    let seq = self.next_id.get();
+                    self.next_id.set(seq + 1);
+                    let (sec, nsec) = (self.clock)();
+                    let fs = Rc::new(crate::fs::sysfs::new_sysfs(
+                        crate::FsId(format!("sysfs:{seq}")),
+                        crate::Timespec { sec, nsec },
+                        crate::fs::sysfs::DefaultSysFsProvider,
+                    ));
+                    let root = fs.root();
+                    let backing = Rc::new(MountBacking::new(fs, FsType::SysFs));
+                    Ok(MountedFs {
+                        backing,
+                        root,
+                        root_in_fs: "/".to_string(),
+                    })
+                }
+                FsType::Cgroup2 => {
+                    let seq = self.next_id.get();
+                    self.next_id.set(seq + 1);
+                    let (sec, nsec) = (self.clock)();
+                    let fs = Rc::new(crate::fs::cgroupfs::CgroupFs::new(
+                        crate::FsId(format!("cgroup2:{seq}")),
+                        crate::Timespec { sec, nsec },
+                        Rc::new(crate::fs::cgroupfs::InMemoryCgroupBridge::new()),
+                    ));
+                    let root = fs.root();
+                    let backing = Rc::new(MountBacking::new(fs, FsType::Cgroup2));
+                    Ok(MountedFs {
+                        backing,
+                        root,
+                        root_in_fs: "/".to_string(),
+                    })
+                }
+                FsType::Mqueue => {
+                    let seq = self.next_id.get();
+                    self.next_id.set(seq + 1);
+                    let (sec, nsec) = (self.clock)();
+                    let fs = Rc::new(crate::fs::mqueue::MqueueFs::new(
+                        crate::FsId(format!("mqueue:{seq}")),
+                        crate::Timespec { sec, nsec },
+                    ));
+                    let root = fs.root();
+                    let backing = Rc::new(MountBacking::new(fs, FsType::Mqueue));
+                    Ok(MountedFs {
+                        backing,
+                        root,
+                        root_in_fs: "/".to_string(),
+                    })
+                }
+                FsType::SecurityFs => {
+                    let seq = self.next_id.get();
+                    self.next_id.set(seq + 1);
+                    let (sec, nsec) = (self.clock)();
+                    let fs = Rc::new(crate::fs::securityfs::new_securityfs(
+                        crate::FsId(format!("securityfs:{seq}")),
+                        crate::Timespec { sec, nsec },
+                    ));
+                    let root = fs.root();
+                    let backing = Rc::new(MountBacking::new(fs, FsType::SecurityFs));
+                    Ok(MountedFs {
+                        backing,
+                        root,
+                        root_in_fs: "/".to_string(),
+                    })
+                }
+                FsType::DebugFs => {
+                    let seq = self.next_id.get();
+                    self.next_id.set(seq + 1);
+                    let (sec, nsec) = (self.clock)();
+                    let fs = Rc::new(crate::fs::debugfs::new_debugfs(
+                        crate::FsId(format!("debugfs:{seq}")),
+                        crate::Timespec { sec, nsec },
+                        None,
+                    ));
+                    let root = fs.root();
+                    let backing = Rc::new(MountBacking::new(fs, FsType::DebugFs));
+                    Ok(MountedFs {
+                        backing,
+                        root,
+                        root_in_fs: "/".to_string(),
+                    })
+                }
                 FsType::Cowfs => {
                     crate::vblk::CowfsMountOptions::parse(data)?;
                     if crate::vblk::is_non_block_tree_source(source) {
@@ -225,6 +331,7 @@ struct VfsInner {
     next_ns_id: Cell<u64>,
     active_pid: Cell<Option<u32>>,
     releases: ReleaseQueue,
+    kern_mounts: KernMounts,
     factory: Rc<dyn FilesystemFactory>,
     system_ns: Rc<RefCell<MountNamespace>>,
     namespaces: RefCell<HashMap<NamespaceId, Weak<RefCell<MountNamespace>>>>,
@@ -378,7 +485,11 @@ pub struct Vfs {
 
 #[derive(Clone)]
 struct SubmountSpec {
-    rel_segments: Vec<String>,
+    original_id: MountId,
+    parent_id: MountId,
+    mountpoint: Handle,
+    mp_parent_node: Option<NodeId>,
+    mp_name: Option<String>,
     backing: Rc<MountBacking>,
     root: Handle,
     root_open: FileRef,
@@ -460,6 +571,7 @@ impl Vfs {
         let mut namespaces = HashMap::new();
         namespaces.insert(ns_id, Rc::downgrade(&system_ns));
 
+        let kern_mounts = KernMounts::new(Rc::new(|| (0, 0)));
         Ok(Self {
             inner: Rc::new(VfsInner {
                 instance_id: instance_id.into(),
@@ -467,6 +579,7 @@ impl Vfs {
                 next_ns_id: Cell::new(2),
                 active_pid: Cell::new(None),
                 releases,
+                kern_mounts,
                 factory,
                 system_ns,
                 namespaces: RefCell::new(namespaces),
@@ -489,6 +602,181 @@ impl Vfs {
 
     pub fn releases(&self) -> &ReleaseQueue {
         &self.inner.releases
+    }
+
+    /// Kernel-internal (`kern_mount`) pseudo-filesystems (`pipefs`, `sockfs`, `nsfs`, `anon_inodefs`).
+    pub fn kern_mounts(&self) -> &KernMounts {
+        &self.inner.kern_mounts
+    }
+
+    /// Allocate a POSIX pipe pair `(read_fd, write_fd)` in `pid`'s `FdTable` backed by internal
+    /// `pipefs` (`PIPEFS_MAGIC`, shared `(st_dev, st_ino)`, `S_IFIFO`), matching Linux `pipe2(2)`.
+    pub fn pipe(&self, pid: u32, cloexec: bool, nonblock: bool) -> Result<(Fd, Fd)> {
+        self.pipe_with_channel(pid, PipeChannel::new(), cloexec, nonblock)
+    }
+
+    /// Allocate a `pipefs`-backed pipe pair `(read_fd, write_fd)` attached to a custom
+    /// [`PipeChannel`] (e.g. carrying a browser `SockArena` fast-path slot).
+    pub fn pipe_with_channel(
+        &self,
+        pid: u32,
+        channel: Rc<PipeChannel>,
+        cloexec: bool,
+        nonblock: bool,
+    ) -> Result<(Fd, Fd)> {
+        let (cred, _, _, fds) = self.snapshot_proc(pid)?;
+        let (r_file, w_file) = FileRef::new_pipe_pair(
+            Rc::clone(&self.inner.kern_mounts.pipefs),
+            channel,
+            cred,
+            nonblock,
+            &self.inner.releases,
+        );
+        let mut tbl = fds.borrow_mut();
+        let rfd = tbl.insert(r_file, cloexec)?;
+        match tbl.insert(w_file, cloexec) {
+            Ok(wfd) => Ok((rfd, wfd)),
+            Err(e) => {
+                let _ = tbl.take(rfd);
+                Err(e)
+            }
+        }
+    }
+
+    /// Allocate a socket descriptor in `pid`'s `FdTable` backed by internal `sockfs`
+    /// (`SOCKFS_MAGIC`, `S_IFSOCK`, `socket:[<ino>]`), matching Linux `sock_alloc_file`.
+    pub fn alloc_socket_fd(
+        &self,
+        pid: u32,
+        transport: SocketTransport,
+        cloexec: bool,
+        nonblock: bool,
+    ) -> Result<Fd> {
+        let (cred, _, _, fds) = self.snapshot_proc(pid)?;
+        let file = FileRef::new_socket(
+            Rc::clone(&self.inner.kern_mounts.sockfs),
+            transport,
+            cred,
+            nonblock,
+            &self.inner.releases,
+        );
+        fds.borrow_mut().insert(file, cloexec)
+    }
+
+    /// Allocate an anonymous kernel inode descriptor in `pid`'s `FdTable` backed by internal
+    /// `anon_inodefs` (`ANON_INODE_FS_MAGIC`, `anon_inode:<label>`).
+    pub fn alloc_anon_inode_fd(
+        &self,
+        pid: u32,
+        anon: AnonInodeFile,
+        access: Access,
+        cloexec: bool,
+        nonblock: bool,
+    ) -> Result<Fd> {
+        let (cred, _, _, fds) = self.snapshot_proc(pid)?;
+        let file = FileRef::new_anon_inode(
+            Rc::clone(&self.inner.kern_mounts.anon_inodefs),
+            anon,
+            access,
+            cred,
+            nonblock,
+            &self.inner.releases,
+        );
+        fds.borrow_mut().insert(file, cloexec)
+    }
+
+    /// Create an `anon_inodefs`-backed Linux `eventfd(2)` descriptor (`anon_inode:[eventfd]`).
+    pub fn eventfd(
+        &self,
+        pid: u32,
+        initval: u64,
+        semaphore: bool,
+        cloexec: bool,
+        nonblock: bool,
+    ) -> Result<(Fd, Rc<EventFd>)> {
+        let ev = EventFd::new(initval, semaphore);
+        let fd = self.alloc_anon_inode_fd(
+            pid,
+            Rc::clone(&ev).into_file(),
+            Access::ReadWrite,
+            cloexec,
+            nonblock,
+        )?;
+        Ok((fd, ev))
+    }
+
+    /// Create an `anon_inodefs`-backed Linux `timerfd_create(2)` descriptor (`anon_inode:[timerfd]`).
+    pub fn timerfd(
+        &self,
+        pid: u32,
+        clock_id: u32,
+        now_ns: Rc<dyn Fn() -> u64>,
+        cloexec: bool,
+        nonblock: bool,
+    ) -> Result<(Fd, Rc<TimerFd>)> {
+        let tfd = TimerFd::new(clock_id, now_ns);
+        let fd = self.alloc_anon_inode_fd(
+            pid,
+            Rc::clone(&tfd).into_file(),
+            Access::Read,
+            cloexec,
+            nonblock,
+        )?;
+        Ok((fd, tfd))
+    }
+
+    /// Create an `anon_inodefs`-backed Linux `signalfd(2)` descriptor (`anon_inode:[signalfd]`).
+    pub fn signalfd(
+        &self,
+        pid: u32,
+        mask: u64,
+        cloexec: bool,
+        nonblock: bool,
+    ) -> Result<(Fd, Rc<SignalFd>)> {
+        let sfd = SignalFd::new(mask);
+        let fd = self.alloc_anon_inode_fd(
+            pid,
+            Rc::clone(&sfd).into_file(),
+            Access::Read,
+            cloexec,
+            nonblock,
+        )?;
+        Ok((fd, sfd))
+    }
+
+    /// Create an `anon_inodefs`-backed Linux `epoll_create1(2)` descriptor (`anon_inode:[eventpoll]`).
+    pub fn epoll_create(&self, pid: u32, cloexec: bool) -> Result<(Fd, Rc<EpollFd>)> {
+        let ep = EpollFd::new();
+        let fd = self.alloc_anon_inode_fd(
+            pid,
+            Rc::clone(&ep).into_file(),
+            Access::ReadWrite,
+            cloexec,
+            false,
+        )?;
+        Ok((fd, ep))
+    }
+
+    /// Create an `anon_inodefs`-backed Linux `pidfd_open(2)` descriptor (`anon_inode:[pidfd]`).
+    pub fn pidfd_open(
+        &self,
+        pid: u32,
+        target_pid: u32,
+        cloexec: bool,
+        nonblock: bool,
+    ) -> Result<(Fd, Rc<PidFd>)> {
+        if target_pid == 0 {
+            return Err(Errno::EINVAL);
+        }
+        let pfd = PidFd::new(target_pid);
+        let fd = self.alloc_anon_inode_fd(
+            pid,
+            Rc::clone(&pfd).into_file(),
+            Access::Read,
+            cloexec,
+            nonblock,
+        )?;
+        Ok((fd, pfd))
     }
 
     pub fn proc_bridge(&self) -> Weak<dyn ProcBridge> {
@@ -584,6 +872,10 @@ impl Vfs {
     /// Fork `parent_pid` into `child_pid` honoring `CLONE_FS`, `CLONE_FILES`, and `CLONE_NEWNS`.
     pub fn fork_process(&self, parent_pid: u32, child_pid: u32, clone_flags: u32) -> Result<()> {
         let clean = unshare_flags::accepted_unshare(clone_flags)?;
+        if clean & unshare_flags::CLONE_NEWNS != 0 && clean & unshare_flags::CLONE_FS != 0 {
+            // Linux `clone(2)`: `CLONE_NEWNS` and `CLONE_FS` cannot be specified together.
+            return Err(Errno::EINVAL);
+        }
         let mut procs = self.inner.processes.borrow_mut();
         if procs.contains_key(&child_pid) {
             return Err(Errno::EEXIST);
@@ -593,10 +885,7 @@ impl Vfs {
             return Err(Errno::EPERM);
         }
 
-        // When `CLONE_NEWNS` is set, the child gets an unshared `FsContext` so remapping its
-        // `root`/`cwd` pins onto the new `MountNamespace` never mutates the parent's anchors.
-        let share_fs =
-            (clean & unshare_flags::CLONE_FS != 0) && (clean & unshare_flags::CLONE_NEWNS == 0);
+        let share_fs = clean & unshare_flags::CLONE_FS != 0;
         let share_files = clean & unshare_flags::CLONE_FILES != 0;
         let cred = parent.cred.clone();
         let fs_ctx = parent.fs_ctx.fork_clone(share_fs);
@@ -893,6 +1182,13 @@ impl Vfs {
         })
     }
 
+    async fn close_detached_entry(entry: MountEntry) {
+        if let Some(att) = entry.parent {
+            let _ = att.mountpoint_open.close().await;
+        }
+        let _ = entry.root_open.close().await;
+    }
+
     async fn commit_mount_entry(
         &self,
         ns: &Rc<RefCell<MountNamespace>>,
@@ -902,16 +1198,8 @@ impl Vfs {
         match res {
             Ok(id) => Ok(id),
             Err(boxed) => {
-                let (
-                    err,
-                    MountEntry {
-                        parent, root_open, ..
-                    },
-                ) = *boxed;
-                if let Some(att) = parent {
-                    let _ = att.mountpoint_open.close().await;
-                }
-                let _ = root_open.close().await;
+                let (err, entry) = *boxed;
+                Self::close_detached_entry(entry).await;
                 Err(err)
             }
         }
@@ -1282,7 +1570,7 @@ impl Vfs {
         self.with_caller(pid, async move {
             let (cred, _, fs_ctx, fds) = self.snapshot_proc(pid)?;
             let file = fds.borrow().get(fd)?;
-            if file.mount_ns().is_some() {
+            if file.is_pseudo() {
                 return Err(Errno::ENOTDIR);
             }
             let pin = file.mount_pin().ok_or(Errno::EBADF)?.clone();
@@ -1422,6 +1710,8 @@ impl Vfs {
         struct RawChild {
             id: MountId,
             mp_handle: Handle,
+            mp_parent_node: Option<NodeId>,
+            mp_name: Option<String>,
             slot: Rc<MountSlot>,
             root: Handle,
             root_open: FileRef,
@@ -1442,6 +1732,8 @@ impl Vfs {
                         map.entry(p_id).or_default().push(RawChild {
                             id: child_id,
                             mp_handle: att.mountpoint.clone(),
+                            mp_parent_node: att.mp_parent_node,
+                            mp_name: att.mp_name.clone(),
                             slot: Rc::clone(&ce.slot),
                             root: ce.root.clone(),
                             root_open: ce.root_open.clone(),
@@ -1458,7 +1750,6 @@ impl Vfs {
             cur_id: MountId,
             cur_slot: Rc<MountSlot>,
             boundary_node: NodeId,
-            base_rel: Vec<String>,
             is_initial_src: bool,
         }
 
@@ -1469,7 +1760,6 @@ impl Vfs {
             cur_id: src_pin.id(),
             cur_slot: Rc::clone(src_pin.slot()),
             boundary_node: src_entry.handle.node,
-            base_rel: Vec::new(),
             is_initial_src: true,
         });
 
@@ -1477,7 +1767,6 @@ impl Vfs {
             cur_id,
             cur_slot,
             boundary_node,
-            base_rel,
             is_initial_src,
         }) = queue.pop_front()
         {
@@ -1485,7 +1774,6 @@ impl Vfs {
                 continue;
             };
             for child in children {
-                let mut rel_tail: Vec<String> = Vec::new();
                 let mut inside = false;
                 if child.mp_handle.node == boundary_node {
                     // On `src_pin` itself, `walk(FOLLOW_LAST)` already stepped to the topmost mount
@@ -1494,13 +1782,7 @@ impl Vfs {
                         inside = true;
                     }
                 } else {
-                    if cur_slot
-                        .owner_uid
-                        .is_some_and(|owner| owner != cred.identity.id)
-                        && !cur_slot.allow_other()
-                    {
-                        continue;
-                    }
+                    cur_slot.check_owner(cred)?;
                     let mut probe = child.mp_handle.clone();
                     loop {
                         if probe.node == boundary_node {
@@ -1514,8 +1796,7 @@ impl Vfs {
                             .guard_op(cred, false, false, cur_slot.backing.fs.parent(cred, &probe))
                             .await?
                         {
-                            Some((p_entry, name)) => {
-                                rel_tail.push(name);
+                            Some((p_entry, _)) => {
                                 probe = p_entry.handle;
                             }
                             None => break,
@@ -1526,11 +1807,12 @@ impl Vfs {
                     continue;
                 }
                 child.slot.backing.provider.check_health()?;
-                rel_tail.reverse();
-                let mut full_rel = base_rel.clone();
-                full_rel.extend(rel_tail);
                 out.push(SubmountSpec {
-                    rel_segments: full_rel.clone(),
+                    original_id: child.id,
+                    parent_id: cur_id,
+                    mountpoint: child.mp_handle.clone(),
+                    mp_parent_node: child.mp_parent_node,
+                    mp_name: child.mp_name.clone(),
                     backing: Rc::clone(&child.slot.backing),
                     root: child.root.clone(),
                     root_open: child.root_open.clone(),
@@ -1551,7 +1833,6 @@ impl Vfs {
                         cur_id: child.id,
                         cur_slot: Rc::clone(&child.slot),
                         boundary_node: child.root.node,
-                        base_rel: full_rel,
                         is_initial_src: false,
                     });
                 }
@@ -1670,6 +1951,7 @@ impl Vfs {
 
             // 2. `MS_BIND` (`| MS_REC`)
             if clean & mount_flags::MS_BIND != 0 {
+                let generation = ns.borrow().generation();
                 if clean & mount_flags::MS_MOVE != 0 {
                     return Err(Errno::EINVAL);
                 }
@@ -1785,69 +2067,38 @@ impl Vfs {
                     src_pin.owner_uid(),
                 );
                 bind_slot.set_allow_other(src_pin.allow_other());
-                let bind_anchor_pin = bind_slot.pin();
-                let bind_anchor_handle = src_entry.handle.clone();
-                let bind_anchor_open = root_open.clone();
-
-                self.commit_mount_entry(
-                    &ns,
-                    MountEntry {
-                        slot: bind_slot,
-                        parent: Some(att),
-                        root: src_entry.handle.clone(),
-                        root_open,
-                        root_in_fs,
-                        source: src_source,
-                    },
-                )
-                .await?;
-
-                if !rec_submounts.is_empty() {
-                    let bind_anchor = PathAnchor {
-                        pin: bind_anchor_pin,
-                        handle: bind_anchor_handle,
-                        open: bind_anchor_open,
-                    };
+                let mut parents = HashMap::from([(src_pin.id(), bind_slot.pin())]);
+                let root_bind = MountEntry {
+                    slot: bind_slot,
+                    parent: Some(att),
+                    root: src_entry.handle.clone(),
+                    root_open,
+                    root_in_fs,
+                    source: src_source,
+                };
+                let mut staged = std::collections::VecDeque::from([root_bind]);
+                let publish = async {
+                    // Bind slots share the underlying filesystem. Its pinned mountpoint
+                    // handles identify even covered entries in a stack unambiguously.
                     for sub in rec_submounts {
-                        let rel_path = if sub.rel_segments.is_empty() {
-                            ".".to_string()
-                        } else {
-                            sub.rel_segments.join("/")
+                        let parent = parents.get(&sub.parent_id).ok_or(Errno::ESTALE)?;
+                        let mountpoint_open = self
+                            .open_path_ref(
+                                &cred,
+                                parent.backing(),
+                                parent.owner_uid(),
+                                &sub.mountpoint,
+                            )
+                            .await?;
+                        let child_att = MountAttachment {
+                            parent_pin: parent.clone(),
+                            mountpoint: sub.mountpoint,
+                            mountpoint_open,
+                            mp_parent_node: sub.mp_parent_node,
+                            mp_name: sub.mp_name,
                         };
-                        let sub_dst = walk(
-                            &cred,
-                            &ns,
-                            &ctx_snap,
-                            &fds,
-                            Some(bridge),
-                            &StartAnchor::Anchor(bind_anchor.clone()),
-                            &rel_path,
-                            WalkFlags::FOLLOW_LAST,
-                        )
-                        .await?;
-                        let WalkResult::Found {
-                            pin: sub_dst_pin,
-                            entry: sub_dst_entry,
-                            last_step: sub_last_step,
-                            ..
-                        } = sub_dst
-                        else {
-                            continue;
-                        };
-                        let sub_root_open = sub.root_open;
-                        let sub_att = match self
-                            .build_attachment(&cred, sub_dst_pin, &sub_dst_entry, sub_last_step)
-                            .await
-                        {
-                            Ok(a) => a,
-                            Err(e) => {
-                                drop(sub_root_open);
-                                return Err(e);
-                            }
-                        };
-                        let sub_id = self.inner.alloc_mount_id();
-                        let sub_slot = MountSlot::new(
-                            sub_id,
+                        let slot = MountSlot::new(
+                            self.inner.alloc_mount_id(),
                             ns_id,
                             sub.root.node,
                             sub.backing,
@@ -1855,21 +2106,43 @@ impl Vfs {
                             sub.locked_flags,
                             sub.owner_uid,
                         );
-                        sub_slot.set_allow_other(sub.allow_other);
-                        let _ = self
-                            .commit_mount_entry(
-                                &ns,
-                                MountEntry {
-                                    slot: sub_slot,
-                                    parent: Some(sub_att),
-                                    root: sub.root,
-                                    root_open: sub_root_open,
-                                    root_in_fs: sub.root_in_fs,
-                                    source: sub.source,
-                                },
-                            )
-                            .await;
+                        slot.set_allow_other(sub.allow_other);
+                        parents.insert(sub.original_id, slot.pin());
+                        staged.push_back(MountEntry {
+                            slot,
+                            parent: Some(child_att),
+                            root: sub.root,
+                            root_open: sub.root_open,
+                            root_in_fs: sub.root_in_fs,
+                            source: sub.source,
+                        });
                     }
+                    {
+                        let mut live = ns.borrow_mut();
+                        if live.generation() != generation {
+                            return Err(Errno::EAGAIN);
+                        }
+                        for entry in &staged {
+                            entry.slot.backing.provider.check_health()?;
+                        }
+                        let root = staged.pop_front().expect("the bind root was staged first");
+                        if let Err(failed) = live.try_attach(root) {
+                            let (err, entry) = *failed;
+                            staged.push_front(entry);
+                            return Err(err);
+                        }
+                        for child in staged.drain(..) {
+                            live.attach(child);
+                        }
+                    }
+                    Ok(())
+                }
+                .await;
+                if let Err(err) = publish {
+                    for entry in staged.into_iter().rev() {
+                        Self::close_detached_entry(entry).await;
+                    }
+                    return Err(err);
                 }
                 let _ = self
                     .inner
@@ -1944,6 +2217,22 @@ impl Vfs {
                 let is_ns_root_target =
                     dst_pin.id() == ns_root_id && dst_entry.handle.node == dst_pin.root_node();
                 if is_ns_root_target {
+                    // Contract §5: `MS_MOVE` onto `/` is strictly reserved for PID 1's one-time
+                    // Stage 1 `switch_root` transition off the initial tmpfs/ramfs root.
+                    if pid != 1 {
+                        return Err(Errno::EPERM);
+                    }
+                    let stage1_tmpfs_root = {
+                        let ns_ref = ns.borrow();
+                        !ns_ref.is_root_switched()
+                            && matches!(
+                                ns_ref.root_entry().slot.backing.fstype,
+                                FsType::TmpFs | FsType::RamFs
+                            )
+                    };
+                    if !stage1_tmpfs_root {
+                        return Err(Errno::EINVAL);
+                    }
                     let detached = ns.borrow_mut().switch_root_move(src_pin.id())?;
                     drop(detached);
                 } else {
@@ -2032,6 +2321,7 @@ impl Vfs {
             };
 
             let resolved_source;
+            let mut device_mount_guard: Option<Box<dyn std::any::Any>> = None;
             let device_source = if kind == FsType::Cowfs
                 && !source.starts_with("volume:")
                 && !source.starts_with("snapshot:")
@@ -2065,6 +2355,12 @@ impl Vfs {
                     format!("/dev/{tag}")
                 } else if let Some(idx) = crate::loopdev::parse_loop_rdev(rdev) {
                     format!("/dev/loop{idx}")
+                } else if let Some(name) = crate::dmcrypt::parse_dm_rdev(rdev) {
+                    let cowfs_opts = crate::vblk::CowfsMountOptions::parse(data)?;
+                    let want_writable = !mnt_flags.rdonly && !cowfs_opts.ro;
+                    device_mount_guard =
+                        pin.fs().acquire_device_mount_guard(rdev, want_writable)?;
+                    format!("/dev/mapper/{name}")
                 } else {
                     return Err(Errno::ENOTBLK);
                 };
@@ -2077,6 +2373,9 @@ impl Vfs {
                 .factory
                 .mount_fs(&cred, kind, device_source, mnt_flags, data)
                 .await?;
+            if let Some(guard) = device_mount_guard {
+                mounted.backing.add_release_guard(guard);
+            }
             let root_open = self
                 .open_path_ref(&cred, &mounted.backing, owner_uid, &mounted.root)
                 .await?;
@@ -2394,20 +2693,28 @@ impl Vfs {
             if let Some(pin) = file.mount_pin() {
                 return self.statfs_on_pin(&cred, pin).await;
             }
-            if file.mount_ns().is_some() {
-                return Ok(abi::StatFs {
-                    f_type: FsType::Proc.magic(),
-                    bsize: 4096,
-                    frsize: 4096,
+            if let Some(pseudo_ty) = file.pseudo_fstype() {
+                let raw = file.fs().statfs(&cred).await.unwrap_or(crate::StatFs {
+                    block_size: 4096,
                     blocks: 0,
-                    bfree: 0,
-                    bavail: 0,
+                    blocks_free: 0,
                     files: 0,
-                    ffree: 0,
+                    files_free: 0,
+                    name_max: abi::NAME_MAX as u64,
+                });
+                return Ok(abi::StatFs {
+                    f_type: pseudo_ty.magic(),
+                    bsize: raw.block_size,
+                    frsize: raw.block_size,
+                    blocks: raw.blocks,
+                    bfree: raw.blocks_free,
+                    bavail: raw.blocks_free,
+                    files: raw.files,
+                    ffree: raw.files_free,
                     fsid: file.fs().id().dev(),
-                    namelen: abi::NAME_MAX as u64,
+                    namelen: raw.name_max,
                     flags: 0,
-                    fstype: "proc".into(),
+                    fstype: pseudo_ty.as_str().into(),
                 });
             }
             let raw = file.fs().statfs(&cred).await?;
@@ -2565,16 +2872,16 @@ impl Vfs {
                             if access.writes() || options.is_truncate() || access == Access::Exec {
                                 return Err(Errno::EACCES);
                             }
-                            let ns_ino = ns.borrow().id().0;
+                            let file_ref = FileRef::new_ns_on_nsfs(
+                                Rc::clone(&self.inner.kern_mounts.nsfs),
+                                instance_id,
+                                ns,
+                                access,
+                                cred,
+                                &self.inner.releases,
+                            );
                             let ns_entry = Entry {
-                                handle: Handle {
-                                    fs: pin.fs().id().clone(),
-                                    node: NodeId {
-                                        ino: ns_ino,
-                                        generation: 1,
-                                    },
-                                    proof: String::new(),
-                                },
+                                handle: file_ref.handle().clone(),
                                 metadata: Metadata {
                                     file_type: FileType::File,
                                     mode: 0o444,
@@ -2589,15 +2896,6 @@ impl Vfs {
                                     acl: false,
                                 },
                             };
-                            let file_ref = FileRef::new_mount_ns(
-                                Rc::clone(pin.fs()),
-                                Some(pin),
-                                instance_id,
-                                ns,
-                                access,
-                                cred,
-                                &self.inner.releases,
-                            );
                             return Ok((file_ref, ns_entry));
                         }
                         Some(MagicResolved::OpenFile(orig))
@@ -2613,6 +2911,14 @@ impl Vfs {
                                 && (access.writes() || options.is_truncate() || is_creat)
                             {
                                 return Err(Errno::EISDIR);
+                            }
+                            if orig.is_pseudo() {
+                                if orig.socket_file().is_some() {
+                                    return Err(Errno::ENXIO);
+                                }
+                                if orig.pipe_file().is_some() || orig.anon_inode_file().is_some() {
+                                    return Err(Errno::ENXIO);
+                                }
                             }
                             if orig.is_virtual() {
                                 if access.writes()
@@ -3075,7 +3381,7 @@ impl Vfs {
             if file.access() == Access::Path {
                 return Err(Errno::EBADF);
             }
-            if file.mount_ns().is_some() {
+            if file.is_pseudo() {
                 return Err(Errno::ENOTDIR);
             }
             let meta = file.metadata_as(&cred).await?;
@@ -4388,7 +4694,7 @@ impl Vfs {
             if file.access() == Access::Path {
                 return Err(Errno::EBADF);
             }
-            if file.mount_ns().is_some() {
+            if file.is_pseudo() {
                 return Err(Errno::ENOTDIR);
             }
             let meta = file.metadata_as(&cred).await?;

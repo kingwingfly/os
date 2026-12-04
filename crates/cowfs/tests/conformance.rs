@@ -803,6 +803,10 @@ fn orphan_item_survives_crash_and_is_reaped_on_next_rw_mount() {
         let report = run(os_cowfs::verify_volume(&*hs, &*ps, &vol)).unwrap();
         assert!(report.ok, "errors: {:?}", report.errors);
         assert_eq!(report.orphan_inodes, 1);
+        assert_eq!(run(fs.reap_orphans()), Ok(0));
+        let mut still_open = [0; 4];
+        assert_eq!(run(fs.read_at(&open, &mut still_open, 0)), Ok(4));
+        assert_eq!(still_open, [0xab; 4]);
         assert_eq!(run(fs.metadata(&admin, &entry.handle)).unwrap().nlink, 0);
         // Simulate abrupt crash (drop fs without releasing `open` or calling close_clean).
     }

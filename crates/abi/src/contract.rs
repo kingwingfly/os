@@ -114,8 +114,9 @@ pub fn negotiate(ours: &Hello, theirs: &Hello) -> Option<u32> {
         .copied()
 }
 
-/// Canonical filesystem types defined by `contract.md` §2.7 and §5 (11 types in Contract v2).
-/// Unknown types (explicitly including `"sysfs"`) return `Err(Errno::ENODEV)`.
+/// Canonical filesystem types defined by `contract.md` §2.7 and §5, unified with Linux's
+/// mountable and kernel-internal (`kern_mount`) pseudo-filesystems.
+/// Unknown or kernel-internal types return `Err(Errno::ENODEV)` from [`FsType::parse`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FsType {
@@ -135,17 +136,63 @@ pub enum FsType {
     Image,
     /// Instance-local in-memory filesystem.
     TmpFs,
+    /// Instance-local unbounded RAM filesystem (`ramfs`).
+    RamFs,
     /// Instance-local process/mount virtual filesystem (`/proc`).
     Proc,
+    /// Instance-local kernel/device virtual filesystem (`/sys`).
+    SysFs,
+    /// Instance-local cgroup v2 hierarchy filesystem (`/sys/fs/cgroup`).
+    Cgroup2,
     /// Instance-local device node filesystem (`/dev`).
     DevTmpFs,
     /// Instance-local slave PTY filesystem (`/dev/pts`).
     DevPts,
+    /// Instance-local POSIX message queue filesystem (`/dev/mqueue`).
+    Mqueue,
+    /// Instance-local kernel security policy filesystem (`/sys/kernel/security`).
+    SecurityFs,
+    /// Instance-local root-only kernel diagnostics filesystem (`/sys/kernel/debug`).
+    DebugFs,
+    /// Kernel-internal (`kern_mount`) anonymous pipe filesystem backing `pipe(2)` / `pipe2(2)`.
+    PipeFs,
+    /// Kernel-internal (`kern_mount`) socket filesystem backing `socket(2)` / `socketpair(2)`.
+    SockFs,
+    /// Kernel-internal (`kern_mount`) namespace filesystem backing `/proc/<pid>/ns/*`.
+    NsFs,
+    /// Kernel-internal (`kern_mount`) anonymous inode filesystem (`epoll`/`eventfd`/`timerfd`).
+    AnonInodeFs,
 }
 
 impl FsType {
-    /// Parse a canonical contract §5 fstype string. Unknown types (explicitly including `"sysfs"`)
-    /// return `Err(Errno::ENODEV)`.
+    /// Complete catalog of registered filesystems (used to render Linux `/proc/filesystems`).
+    pub const ALL: &'static [Self] = &[
+        Self::SysFs,
+        Self::TmpFs,
+        Self::RamFs,
+        Self::Proc,
+        Self::Cgroup2,
+        Self::DevTmpFs,
+        Self::DevPts,
+        Self::Mqueue,
+        Self::SecurityFs,
+        Self::DebugFs,
+        Self::PipeFs,
+        Self::SockFs,
+        Self::NsFs,
+        Self::AnonInodeFs,
+        Self::Cowfs,
+        Self::Image,
+        Self::Cloud,
+        Self::Opfs,
+        Self::HostFs,
+        Self::HelperFs,
+        Self::ShareFs,
+    ];
+
+    /// Parse a mountable canonical contract §5 fstype string. Unknown and kernel-internal
+    /// pseudo-filesystem types (`pipefs`, `sockfs`, `nsfs`, `anon_inodefs`) return
+    /// `Err(Errno::ENODEV)`, matching Linux `mount(2)`.
     pub fn parse(name: &str) -> Result<Self, Errno> {
         match name {
             "cloud" => Ok(Self::Cloud),
@@ -156,9 +203,15 @@ impl FsType {
             "sharefs" => Ok(Self::ShareFs),
             "image" => Ok(Self::Image),
             "tmpfs" => Ok(Self::TmpFs),
+            "ramfs" => Ok(Self::RamFs),
             "proc" => Ok(Self::Proc),
+            "sysfs" => Ok(Self::SysFs),
+            "cgroup2" => Ok(Self::Cgroup2),
             "devtmpfs" => Ok(Self::DevTmpFs),
             "devpts" => Ok(Self::DevPts),
+            "mqueue" => Ok(Self::Mqueue),
+            "securityfs" => Ok(Self::SecurityFs),
+            "debugfs" => Ok(Self::DebugFs),
             _ => Err(Errno::ENODEV),
         }
     }
@@ -173,9 +226,19 @@ impl FsType {
             Self::ShareFs => "sharefs",
             Self::Image => "image",
             Self::TmpFs => "tmpfs",
+            Self::RamFs => "ramfs",
             Self::Proc => "proc",
+            Self::SysFs => "sysfs",
+            Self::Cgroup2 => "cgroup2",
             Self::DevTmpFs => "devtmpfs",
             Self::DevPts => "devpts",
+            Self::Mqueue => "mqueue",
+            Self::SecurityFs => "securityfs",
+            Self::DebugFs => "debugfs",
+            Self::PipeFs => "pipefs",
+            Self::SockFs => "sockfs",
+            Self::NsFs => "nsfs",
+            Self::AnonInodeFs => "anon_inodefs",
         }
     }
 
@@ -188,10 +251,35 @@ impl FsType {
             }
             Self::Image => fs_magic::SQUASHFS_MAGIC,
             Self::TmpFs => fs_magic::TMPFS_MAGIC,
+            Self::RamFs => fs_magic::RAMFS_MAGIC,
             Self::Proc => fs_magic::PROC_SUPER_MAGIC,
+            Self::SysFs => fs_magic::SYSFS_MAGIC,
+            Self::Cgroup2 => fs_magic::CGROUP2_SUPER_MAGIC,
             Self::DevTmpFs => fs_magic::DEVTMPFS_MAGIC,
             Self::DevPts => fs_magic::DEVPTS_SUPER_MAGIC,
+            Self::Mqueue => fs_magic::MQUEUE_MAGIC,
+            Self::SecurityFs => fs_magic::SECURITYFS_MAGIC,
+            Self::DebugFs => fs_magic::DEBUGFS_MAGIC,
+            Self::PipeFs => fs_magic::PIPEFS_MAGIC,
+            Self::SockFs => fs_magic::SOCKFS_MAGIC,
+            Self::NsFs => fs_magic::NSFS_MAGIC,
+            Self::AnonInodeFs => fs_magic::ANON_INODE_FS_MAGIC,
         }
+    }
+
+    /// Whether this filesystem requires no backing block device (rendered with `nodev\t` prefix
+    /// in Linux `/proc/filesystems`).
+    pub const fn is_nodev(self) -> bool {
+        !matches!(self, Self::Cowfs | Self::Image)
+    }
+
+    /// Whether this filesystem is a kernel-internal (`kern_mount`) pseudo-filesystem that never
+    /// appears in `/proc/mounts` and cannot be passed to userspace `mount(2)`.
+    pub const fn is_internal(self) -> bool {
+        matches!(
+            self,
+            Self::PipeFs | Self::SockFs | Self::NsFs | Self::AnonInodeFs
+        )
     }
 
     /// Whether an ordinary (non-root) local user with an explicit mount grant may invoke
@@ -491,9 +579,19 @@ pub mod statfs_flags {
 /// Linux and OS `f_type` magic numbers returned by `StatFs`.
 pub mod fs_magic {
     pub const TMPFS_MAGIC: u64 = 0x0102_1994;
+    pub const RAMFS_MAGIC: u64 = 0x8584_58f6;
     pub const PROC_SUPER_MAGIC: u64 = 0x0000_9fa0;
+    pub const SYSFS_MAGIC: u64 = 0x6265_6572;
+    pub const CGROUP2_SUPER_MAGIC: u64 = 0x6367_7270;
     pub const DEVPTS_SUPER_MAGIC: u64 = 0x0000_1cd1;
     pub const DEVTMPFS_MAGIC: u64 = 0x0102_1994;
+    pub const MQUEUE_MAGIC: u64 = 0x1980_0202;
+    pub const SECURITYFS_MAGIC: u64 = 0x7363_6673;
+    pub const DEBUGFS_MAGIC: u64 = 0x6462_6720;
+    pub const PIPEFS_MAGIC: u64 = 0x5049_5045;
+    pub const SOCKFS_MAGIC: u64 = 0x534f_434b;
+    pub const NSFS_MAGIC: u64 = 0x6e73_6673;
+    pub const ANON_INODE_FS_MAGIC: u64 = 0x0904_1934;
     pub const SQUASHFS_MAGIC: u64 = 0x7371_7368;
     pub const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
     /// `"OSCL"`: optional `FsType::Cloud` shared tree.
@@ -559,6 +657,96 @@ pub mod loop_ioctl {
     /// Query `/dev/loop-control` for the lowest unbound loop device index `0..8`, creating
     /// `/dev/loopN` on demand (root only).
     pub const LOOP_CTL_GET_FREE: u32 = 0x4C82;
+}
+
+/// Device-mapper ioctl(2) command codes and strict typed JSON payloads for `/dev/mapper/control`
+/// (`dm-crypt` / LUKS2 kernel device-mapper).
+///
+/// The command numbers mirror Linux `DM_*` ioctl type/number indices (`0xFD02`/`0xFD03`/`0xFD04`/
+/// `0xFD07`), while the request/response payloads are carried as strict typed JSON inside the
+/// frozen 74-variant `abi::Call::Ioctl` syscall (not raw binary Linux `struct dm_ioctl` buffers)
+/// with single-step mapping activation on [`DM_DEV_CREATE`].
+pub mod dm_ioctl {
+    use crate::boot::CryptMappingStatus;
+    use serde::{Deserialize, Serialize};
+    use std::fmt;
+
+    /// List all active device-mapper mappings (`DmListResponse`, any user).
+    pub const DM_LIST_DEVICES: u32 = 0xFD02;
+    /// Create and activate a `dm-crypt` mapping `/dev/mapper/<name>` (root `euid == 0` only).
+    pub const DM_DEV_CREATE: u32 = 0xFD03;
+    /// Remove an active `dm-crypt` mapping (root `euid == 0` only; `EBUSY` if open/mounted).
+    pub const DM_DEV_REMOVE: u32 = 0xFD04;
+    /// Query status of a single named mapping (`CryptMappingStatus` or `ENOENT`, any user).
+    pub const DM_DEV_STATUS: u32 = 0xFD07;
+
+    /// Request payload for [`DM_DEV_CREATE`].
+    ///
+    /// Custom [`fmt::Debug`] redacts `volume_key_b64` so key material is never printed.
+    /// `read_only` is required explicitly and unknown fields are rejected so typos cannot
+    /// silently widen a mapping to read-write mode.
+    #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct DmCreateRequest {
+        pub name: String,
+        pub backing_fd: u32,
+        pub backing_path: String,
+        pub cipher: String,
+        pub key_bits: u16,
+        pub kdf: String,
+        pub sector_size: u32,
+        pub data_offset: u64,
+        pub data_size: u64,
+        #[serde(default)]
+        pub iv_tweak: u64,
+        pub read_only: bool,
+        #[serde(default)]
+        pub uuid: String,
+        #[serde(default)]
+        pub label: String,
+        pub volume_key_b64: String,
+    }
+
+    impl fmt::Debug for DmCreateRequest {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("DmCreateRequest")
+                .field("name", &self.name)
+                .field("backing_fd", &self.backing_fd)
+                .field("backing_path", &self.backing_path)
+                .field("cipher", &self.cipher)
+                .field("key_bits", &self.key_bits)
+                .field("kdf", &self.kdf)
+                .field("sector_size", &self.sector_size)
+                .field("data_offset", &self.data_offset)
+                .field("data_size", &self.data_size)
+                .field("iv_tweak", &self.iv_tweak)
+                .field("read_only", &self.read_only)
+                .field("uuid", &self.uuid)
+                .field("label", &self.label)
+                .field("volume_key_b64", &"<redacted>")
+                .finish()
+        }
+    }
+
+    /// Request payload for [`DM_DEV_REMOVE`].
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct DmRemoveRequest {
+        pub name: String,
+    }
+
+    /// Request payload for [`DM_DEV_STATUS`].
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct DmStatusRequest {
+        pub name: String,
+    }
+
+    /// Response payload for [`DM_LIST_DEVICES`].
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct DmListResponse {
+        pub devices: Vec<CryptMappingStatus>,
+    }
 }
 
 #[cfg(test)]
@@ -627,7 +815,15 @@ mod tests {
             ("sharefs", FsType::ShareFs, fs_magic::FUSE_SUPER_MAGIC, true),
             ("image", FsType::Image, fs_magic::SQUASHFS_MAGIC, true),
             ("tmpfs", FsType::TmpFs, fs_magic::TMPFS_MAGIC, false),
+            ("ramfs", FsType::RamFs, fs_magic::RAMFS_MAGIC, false),
             ("proc", FsType::Proc, fs_magic::PROC_SUPER_MAGIC, false),
+            ("sysfs", FsType::SysFs, fs_magic::SYSFS_MAGIC, false),
+            (
+                "cgroup2",
+                FsType::Cgroup2,
+                fs_magic::CGROUP2_SUPER_MAGIC,
+                false,
+            ),
             (
                 "devtmpfs",
                 FsType::DevTmpFs,
@@ -640,13 +836,38 @@ mod tests {
                 fs_magic::DEVPTS_SUPER_MAGIC,
                 false,
             ),
+            ("mqueue", FsType::Mqueue, fs_magic::MQUEUE_MAGIC, false),
+            (
+                "securityfs",
+                FsType::SecurityFs,
+                fs_magic::SECURITYFS_MAGIC,
+                false,
+            ),
+            ("debugfs", FsType::DebugFs, fs_magic::DEBUGFS_MAGIC, false),
         ] {
             assert_eq!(FsType::parse(name), Ok(fstype));
             assert_eq!(fstype.as_str(), name);
             assert_eq!(fstype.magic(), magic);
             assert_eq!(fstype.is_user_mountable(), user_ok);
+            assert!(!fstype.is_internal());
         }
-        for bad in ["sysfs", "", "ext4", "btrfs", "overlay", "COWFS"] {
+        for (name, fstype, magic) in [
+            ("pipefs", FsType::PipeFs, fs_magic::PIPEFS_MAGIC),
+            ("sockfs", FsType::SockFs, fs_magic::SOCKFS_MAGIC),
+            ("nsfs", FsType::NsFs, fs_magic::NSFS_MAGIC),
+            (
+                "anon_inodefs",
+                FsType::AnonInodeFs,
+                fs_magic::ANON_INODE_FS_MAGIC,
+            ),
+        ] {
+            assert_eq!(FsType::parse(name), Err(Errno::ENODEV));
+            assert_eq!(fstype.as_str(), name);
+            assert_eq!(fstype.magic(), magic);
+            assert!(!fstype.is_user_mountable());
+            assert!(fstype.is_internal());
+        }
+        for bad in ["", "ext4", "btrfs", "overlay", "COWFS", "pipefs", "sockfs", "nsfs", "anon_inodefs"] {
             assert_eq!(FsType::parse(bad), Err(Errno::ENODEV), "for {bad}");
         }
 
@@ -669,25 +890,6 @@ mod tests {
             assert_eq!(serde_json::to_string(&model).unwrap(), wire);
             assert_eq!(serde_json::from_str::<WriterModel>(wire).unwrap(), model);
         }
-
-        // Legacy v1 FsCapabilities JSON without snapshots/reflink/writer_model deserializes with
-        // safe defaults (EOPNOTSUPP / Local).
-        let legacy = serde_json::json!({
-            "identity": "host-local",
-            "open_survives_unlink": "yes",
-            "open_survives_rename": "yes",
-            "hard_links": "yes",
-            "symlinks": "yes",
-            "exclusive_create": "yes",
-            "atomic_rename": "yes",
-            "rename_noreplace": "yes",
-            "durability": "host-fsync",
-            "locks": "host"
-        });
-        let parsed: FsCapabilities = serde_json::from_value(legacy).unwrap();
-        assert_eq!(parsed.snapshots, Support::Refused(Errno::EOPNOTSUPP));
-        assert_eq!(parsed.reflink, Support::Refused(Errno::EOPNOTSUPP));
-        assert_eq!(parsed.writer_model, WriterModel::Local);
 
         // ENOTBLK carries glibc's exact strerror string.
         assert_eq!(Errno::ENOTBLK.text(), "Block device required");
@@ -755,5 +957,63 @@ mod tests {
             assert_eq!(accepted_setns(CLONE_NEWNS | CLONE_FS), Err(Errno::EINVAL));
             assert_eq!(accepted_setns(0x1000_0000), Err(Errno::EINVAL));
         }
+    }
+
+    #[test]
+    fn dm_create_request_debug_redacts_volume_key() {
+        let req = dm_ioctl::DmCreateRequest {
+            name: "vault".into(),
+            backing_fd: 3,
+            backing_path: "/var/lib/vault.luks".into(),
+            cipher: "aes-xts-plain64".into(),
+            key_bits: 512,
+            kdf: "argon2id".into(),
+            sector_size: 512,
+            data_offset: 1_048_576,
+            data_size: 1_048_576,
+            iv_tweak: 0,
+            read_only: false,
+            uuid: "550e8400-e29b-41d4-a716-446655440000".into(),
+            label: "vault".into(),
+            volume_key_b64: "SUPER_SECRET_VOLUME_KEY_MATERIAL_DO_NOT_LEAK".into(),
+        };
+        let dbg = format!("{req:?}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(!dbg.contains("SUPER_SECRET_VOLUME_KEY_MATERIAL_DO_NOT_LEAK"));
+        assert_eq!(dm_ioctl::DM_LIST_DEVICES, 0xFD02);
+        assert_eq!(dm_ioctl::DM_DEV_CREATE, 0xFD03);
+        assert_eq!(dm_ioctl::DM_DEV_REMOVE, 0xFD04);
+        assert_eq!(dm_ioctl::DM_DEV_STATUS, 0xFD07);
+
+        // Round-trip valid JSON payload.
+        let mut val = serde_json::to_value(&req).unwrap();
+        assert_eq!(
+            serde_json::from_value::<dm_ioctl::DmCreateRequest>(val.clone()).unwrap(),
+            req
+        );
+
+        // Misspelled `read_only` (e.g. `readonly`) or omitting `read_only` MUST be rejected
+        // rather than silently defaulting to writable `false`.
+        val.as_object_mut().unwrap().remove("read_only");
+        assert!(serde_json::from_value::<dm_ioctl::DmCreateRequest>(val.clone()).is_err());
+        val.as_object_mut()
+            .unwrap()
+            .insert("readonly".into(), serde_json::json!(true));
+        assert!(serde_json::from_value::<dm_ioctl::DmCreateRequest>(val.clone()).is_err());
+
+        // Unknown fields on DmCreateRequest/DmRemoveRequest/DmStatusRequest MUST fail.
+        {
+            let obj = val.as_object_mut().unwrap();
+            obj.remove("readonly");
+            obj.insert("read_only".into(), serde_json::json!(true));
+            obj.insert("extra_field".into(), serde_json::json!(1));
+        }
+        assert!(serde_json::from_value::<dm_ioctl::DmCreateRequest>(val).is_err());
+        assert!(
+            serde_json::from_str::<dm_ioctl::DmRemoveRequest>(r#"{"name":"v","extra":1}"#).is_err()
+        );
+        assert!(
+            serde_json::from_str::<dm_ioctl::DmStatusRequest>(r#"{"name":"v","extra":1}"#).is_err()
+        );
     }
 }

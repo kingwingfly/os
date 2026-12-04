@@ -172,6 +172,32 @@ fn synthetic_mount_root_meta() -> Metadata {
     }
 }
 
+fn validate_walked(reply: &crate::Walked, fs: &crate::FsId, count: usize) -> Result<()> {
+    let n = reply.entries.len();
+    if n > count
+        || reply.entries.iter().any(|e| &e.handle.fs != fs)
+        || reply
+            .entries
+            .iter()
+            .take(n.saturating_sub(1))
+            .any(|e| !e.metadata.is_dir())
+    {
+        return Err(Errno::EIO);
+    }
+    let last = reply.entries.last().map(|e| e.metadata.file_type);
+    let valid = match reply.stop {
+        None => n == count,
+        Some(Stop::Missing(i)) => i == n && i < count && last.is_none_or(|t| t == FileType::Dir),
+        Some(Stop::Symlink(i)) => i.checked_add(1) == Some(n) && last == Some(FileType::Symlink),
+        Some(Stop::NotDirectory(i)) => {
+            i.checked_add(1) == Some(n)
+                && n < count
+                && last.is_some_and(|t| !matches!(t, FileType::Dir | FileType::Symlink))
+        }
+    };
+    valid.then_some(()).ok_or(Errno::EIO)
+}
+
 /// Verify `cred` has `X_OK` (`EXEC`) search permission on directory `(pin, dir_handle)`.
 pub async fn ensure_searchable(
     cred: &Cred,
@@ -181,8 +207,10 @@ pub async fn ensure_searchable(
 ) -> Result<()> {
     if !*cached {
         let probe = ["_".to_string()];
-        pin.guard_op(cred, false, false, pin.fs().walk(cred, dir_handle, &probe))
+        let reply = pin
+            .guard_op(cred, false, false, pin.fs().walk(cred, dir_handle, &probe))
             .await?;
+        validate_walked(&reply, &dir_handle.fs, probe.len())?;
         *cached = true;
     }
     Ok(())
@@ -204,7 +232,7 @@ async fn resolve_initial_anchor(
         StartAnchor::Anchor(a) => Ok((a.pin.clone(), a.handle.clone(), None)),
         StartAnchor::DirFd(fd) => {
             let file = fds.get_fd(*fd)?;
-            if file.mount_ns().is_some() {
+            if file.is_pseudo() {
                 return Err(Errno::ENOTDIR);
             }
             let pin = file.mount_pin().ok_or(Errno::EBADF)?.clone();
@@ -441,6 +469,69 @@ pub async fn walk(
         // Plain component(s): batch safely whenever names cannot hit a mountpoint or `/proc` link.
         let first = queue.pop_front().expect("checked non-empty");
         check_component(&first)?;
+
+        // Linux-VFS mountpoint fast-path for `CloudFs` root mounts (`/`): crossing a direct child
+        // mountpoint (`/usr`, `/run`, `/proc`, `/sys`, `/dev`, `/tmp`, `/boot`) resolves straight
+        // through the mount table with zero remote `/api/fs` round trips.
+        if !cur_pin.is_detached()
+            && cur_pin.fstype() == FsType::Cloud
+            && cur_handle.node == cur_pin.root_node()
+        {
+            if cur_ns.borrow().id() != cur_pin.ns_id() {
+                cur_ns = ns_for_pin(ns, proc_bridge, &cur_pin);
+            }
+            let fast_crossed = {
+                let ns_ref = cur_ns.borrow();
+                if cur_pin.id() == ns_ref.root_mount_id() {
+                    ns_ref
+                        .top_mount_at_name(cur_pin.id(), cur_handle.node, &first)
+                        .map(|(slot, root)| (slot.pin(), root))
+                } else {
+                    None
+                }
+            };
+            if let Some((top_pin, top_root)) = fast_crossed {
+                let is_last = queue.is_empty();
+                let step_info = Some((cur_pin.clone(), cur_handle.clone(), first));
+                if is_last && flags.contains(WalkFlags::UMOUNT_FINAL) {
+                    return Ok(WalkResult::Found {
+                        pin: top_pin,
+                        entry: Entry {
+                            handle: top_root,
+                            metadata: synthetic_mount_root_meta(),
+                        },
+                        magic: None,
+                        last_step: step_info,
+                    });
+                }
+                top_pin.guard_enter(cred)?;
+                let top_meta = top_pin
+                    .guard_op(cred, false, false, top_pin.fs().metadata(cred, &top_root))
+                    .await?;
+                cur_pin = top_pin;
+                cur_handle = top_root;
+                cur_meta = Some(top_meta);
+                cur_searchable = false;
+                last_step = step_info;
+                if queue.is_empty() {
+                    let meta = cur_meta.expect("populated");
+                    if (has_trailing_slash || must_be_dir) && !meta.is_dir() {
+                        return Err(Errno::ENOTDIR);
+                    }
+                    return Ok(WalkResult::Found {
+                        pin: cur_pin,
+                        entry: Entry {
+                            handle: cur_handle,
+                            metadata: meta,
+                        },
+                        magic: None,
+                        last_step,
+                    });
+                }
+                continue 'walk;
+            }
+        }
+
         let mut run = vec![first];
         {
             let ns_ref = cur_ns.borrow();
@@ -468,6 +559,7 @@ pub async fn walk(
                 cur_pin.fs().walk(cred, &cur_handle, &run),
             )
             .await?;
+        validate_walked(&walked, &cur_handle.fs, run.len())?;
         cur_searchable = true;
         let walked_len = walked.entries.len();
 
@@ -609,7 +701,7 @@ pub async fn walk(
                                 .get(Fd::from(fd))
                                 .map_err(|_| Errno::ENOENT)?;
                             if !is_last || has_trailing_slash {
-                                if file.mount_ns().is_some() {
+                                if file.is_pseudo() {
                                     return Err(Errno::ENOTDIR);
                                 }
                                 let f_meta = file.metadata_as(cred).await?;
@@ -640,6 +732,21 @@ pub async fn walk(
                                         instance_id: ns_f.instance_id.clone(),
                                         ns: Rc::clone(&ns_f.ns),
                                     }),
+                                    last_step: None,
+                                });
+                            }
+                            if file.is_pseudo() {
+                                if must_be_dir {
+                                    return Err(Errno::ENOTDIR);
+                                }
+                                let f_meta = file.metadata_as(cred).await?;
+                                return Ok(WalkResult::Found {
+                                    pin: cur_pin,
+                                    entry: Entry {
+                                        handle: file.handle().clone(),
+                                        metadata: f_meta,
+                                    },
+                                    magic: Some(MagicResolved::OpenFile(file)),
                                     last_step: None,
                                 });
                             }

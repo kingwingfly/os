@@ -69,31 +69,17 @@ fn notify_ready() {
     }
 }
 
-fn flush_layout(
-    stream: &UnixStream,
-    layout_path: &std::path::Path,
-    core: &mut DesktopShellCore,
-) -> Result<bool, Errno> {
-    let Some(layout) = core.take_dirty_layout() else {
-        return Ok(false);
-    };
-    let pending_legacy = core.take_pending_legacy_migration();
-    match save_layout_file_atomic(layout_path, &layout) {
-        Ok(()) => {
-            if let Some(seat_id) = pending_legacy {
-                match send_req(stream, &ClientReq::LegacyLayoutMigrated { seat_id }) {
-                    Ok(()) => {}
-                    Err(Errno::EPIPE | Errno::ECONNRESET) => return Ok(true),
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-        Err(err) => {
-            eprintln!("desktop-shell: failed saving layout: {err}");
-            core.restore_pending_save(pending_legacy);
+fn flush_layout(layout_path: &std::path::Path, core: &mut DesktopShellCore) {
+    if let Some(layout) = core.take_dirty_layout()
+        && let Err(err) = save_layout_file_atomic(layout_path, &layout)
+    {
+        eprintln!("desktop-shell: failed saving layout: {err}");
+        if err.kind() == std::io::ErrorKind::InvalidData {
+            core.block_saves();
+        } else {
+            core.restore_pending_save();
         }
     }
-    Ok(false)
 }
 
 fn run() -> Result<(), Errno> {
@@ -175,9 +161,7 @@ fn run() -> Result<(), Errno> {
                     for follow in core.handle_event(ev) {
                         send_req(&stream, &follow)?;
                     }
-                    if flush_layout(&stream, &layout_path, &mut core)? {
-                        return Ok(());
-                    }
+                    flush_layout(&layout_path, &mut core);
                 }
             }
         }
@@ -223,9 +207,7 @@ fn run() -> Result<(), Errno> {
             }
         }
 
-        if flush_layout(&stream, &layout_path, &mut core)? {
-            compositor_closed = true;
-        }
+        flush_layout(&layout_path, &mut core);
 
         if compositor_closed {
             // Compositor ended the graphical session: exit cleanly (code 0) so `init --user`

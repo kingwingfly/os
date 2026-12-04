@@ -3,12 +3,15 @@
 use abi::{Errno, socket::PeerCred};
 use os_gui_proto::*;
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, Errno>;
 pub const COMPACT_WIDTH: u32 = 650;
+const MAX_PENDING_HELLOS: usize = 16;
+const MAX_PENDING_PER_UID: usize = 4;
+const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_APP_ID_LEN: usize = 64;
 const MAX_SEAT_ID_LEN: usize = 64;
-const MAX_LEGACY_JSON_LEN: usize = 65_536;
 #[derive(Debug)]
 pub enum Output {
     Display(DisplayCmd),
@@ -51,14 +54,16 @@ struct PendingPortal {
 pub struct CompositorCore {
     surfaces: BTreeMap<SurfaceId, Surface>,
     z: Vec<SurfaceId>,
+    pending_hellos: BTreeMap<u32, (u32, Instant)>,
     negotiated: BTreeMap<u32, bool>,
     shell: Option<u32>,
     role_grants: BTreeMap<u32, BTreeSet<SurfaceRole>>,
+    builtin_app_grants: BTreeMap<u32, BTreeSet<String>>,
     host_kind_peers: BTreeSet<u32>,
     shell_subscribers: BTreeSet<u32>,
     seat_id: String,
     saved_layout: BTreeMap<String, SavedWindowFrame>,
-    pending_layout_init: Option<(String, Option<String>)>,
+    pending_layout_init: Option<String>,
     fullscreen: bool,
     fullscreen_surface: Option<SurfaceId>,
     pinned_assets: BTreeMap<SurfaceId, BTreeSet<u64>>,
@@ -72,6 +77,8 @@ pub struct CompositorCore {
     next: u64,
     limit: u64,
     activation: Option<(SurfaceId, u64)>,
+    tag_value_followup: Option<(SurfaceId, String, u64)>,
+    doc_chunks: BTreeMap<SurfaceId, (crate::gui_doc::DocChunkAssembler, Vec<String>)>,
     paste: Option<(SurfaceId, u64)>,
     pressed: Option<(SurfaceId, u32)>,
     clipboard: Option<TransferItem>,
@@ -91,9 +98,11 @@ impl CompositorCore {
         Self {
             surfaces: BTreeMap::new(),
             z: vec![],
+            pending_hellos: BTreeMap::new(),
             negotiated: BTreeMap::new(),
             shell: None,
             role_grants: BTreeMap::new(),
+            builtin_app_grants: BTreeMap::new(),
             host_kind_peers: BTreeSet::new(),
             shell_subscribers: BTreeSet::new(),
             seat_id: "seat0".into(),
@@ -117,6 +126,8 @@ impl CompositorCore {
             next: first,
             limit: first.saturating_add(IDS_PER_SEAT),
             activation: None,
+            tag_value_followup: None,
+            doc_chunks: BTreeMap::new(),
             paste: None,
             pressed: None,
             clipboard: None,
@@ -127,6 +138,30 @@ impl CompositorCore {
             output: vec![],
         }
     }
+    pub fn accept_peer(&mut self, peer: PeerCred, now: Instant) -> bool {
+        if self.pending_hellos.len() >= MAX_PENDING_HELLOS
+            || self.pending_hellos.contains_key(&peer.pid)
+            || self.negotiated.contains_key(&peer.pid)
+            || self
+                .pending_hellos
+                .values()
+                .filter(|(uid, _)| *uid == peer.uid)
+                .count()
+                >= MAX_PENDING_PER_UID
+        {
+            return false;
+        }
+        self.pending_hellos
+            .insert(peer.pid, (peer.uid, now + HELLO_TIMEOUT));
+        true
+    }
+
+    pub fn hello_expired(&self, pid: u32, now: Instant) -> bool {
+        self.pending_hellos
+            .get(&pid)
+            .is_some_and(|(_, deadline)| now >= *deadline)
+    }
+
     pub fn grant_peer(&mut self, peer: PeerCred, grants: PeerGrants) -> Result<()> {
         if grants.roles.is_empty() {
             self.role_grants.remove(&peer.pid);
@@ -138,6 +173,16 @@ impl CompositorCore {
             self.host_kind_peers.insert(peer.pid);
         } else {
             self.host_kind_peers.remove(&peer.pid);
+        }
+        if let Some(app_id) = grants.builtin_app {
+            if builtin_window_bundle(&app_id).is_none() {
+                return Err(Errno::EINVAL);
+            }
+            let mut set = BTreeSet::new();
+            set.insert(app_id);
+            self.builtin_app_grants.insert(peer.pid, set);
+        } else {
+            self.builtin_app_grants.remove(&peer.pid);
         }
         Ok(())
     }
@@ -403,6 +448,7 @@ impl CompositorCore {
     fn clear_gestures(&mut self, cancel_streaming: bool) {
         self.cancel();
         self.activation = None;
+        self.tag_value_followup = None;
         self.paste = None;
         self.pressed = None;
         self.end_dnd();
@@ -502,6 +548,10 @@ impl CompositorCore {
             self.display(DisplayCmd::CancelPicker {
                 request_id: pick.request_id,
             });
+        }
+        self.doc_chunks.remove(&id);
+        if self.tag_value_followup.as_ref().is_some_and(|(s, _, _)| *s == id) {
+            self.tag_value_followup = None;
         }
         self.surfaces.remove(&id);
         self.z.retain(|&i| i != id);
@@ -613,7 +663,11 @@ impl CompositorCore {
             if self.negotiated.contains_key(&pid) {
                 return Err(Errno::EPROTONOSUPPORT);
             }
+            if self.negotiated.len() >= MAX_SURFACES {
+                return Err(Errno::ENOSPC);
+            }
             let version = negotiate(&versions, &required)?;
+            self.pending_hellos.remove(&pid);
             self.negotiated
                 .insert(pid, required.iter().any(|c| c == "pixel-input"));
             return Ok(ClientEvent::Hello { version });
@@ -629,14 +683,9 @@ impl CompositorCore {
                 self.shell_subscribers.insert(pid);
                 let wl = self.window_list_event();
                 self.output.push(Output::Client(pid, wl));
-                if let Some((seat_id, legacy_json)) = self.pending_layout_init.clone() {
-                    self.output.push(Output::Client(
-                        pid,
-                        ClientEvent::SeatLayoutInit {
-                            seat_id,
-                            legacy_json,
-                        },
-                    ));
+                if let Some(seat_id) = self.pending_layout_init.clone() {
+                    self.output
+                        .push(Output::Client(pid, ClientEvent::SeatLayoutInit { seat_id }));
                 }
                 Ok(ClientEvent::Ok)
             }
@@ -762,17 +811,6 @@ impl CompositorCore {
                 self.display(DisplayCmd::ShellState { state });
                 Ok(ClientEvent::Ok)
             }
-            LegacyLayoutMigrated { seat_id } => {
-                if !self.is_panel_peer(pid) {
-                    return Err(Errno::EPERM);
-                }
-                if !valid_identifier(&seat_id, MAX_SEAT_ID_LEN) {
-                    return Err(Errno::EINVAL);
-                }
-                self.pending_layout_init = Some((seat_id.clone(), None));
-                self.display(DisplayCmd::LegacyLayoutMigrated { seat_id });
-                Ok(ClientEvent::Ok)
-            }
             CreateSurface { mut spec } => {
                 if !self.has_role(pid, spec.role) {
                     return Err(Errno::EPERM);
@@ -780,10 +818,59 @@ impl CompositorCore {
                 if self.surfaces.len() >= MAX_SURFACES {
                     return Err(Errno::ENOSPC);
                 }
-                if let Some(ref app_id) = spec.app_id
-                    && !valid_identifier(app_id, MAX_APP_ID_LEN)
+                if let Some(ref app_id) = spec.app_id {
+                    if !valid_identifier(app_id, MAX_APP_ID_LEN) {
+                        return Err(Errno::EINVAL);
+                    }
+                    // Prevent untrusted peers from spoofing built-in or reserved shell/launcher app_ids
+                    // to hijack launcher focus, dock pins, or saved layout entries.
+                    if matches!(app_id.as_str(), "manual" | "upload") {
+                        return Err(Errno::EPERM);
+                    }
+                    let expected_host_role = match app_id.as_str() {
+                        "desktop-background" => Some(SurfaceRole::Background),
+                        "desktop-panel" => Some(SurfaceRole::Panel),
+                        "greeter" => Some(SurfaceRole::Greeter),
+                        "lock" => Some(SurfaceRole::Lock),
+                        "launcher" => Some(SurfaceRole::Launcher),
+                        _ => None,
+                    };
+                    if let Some(req_role) = expected_host_role {
+                        if spec.role != req_role {
+                            return Err(Errno::EPERM);
+                        }
+                    } else if let Some(expected_bundle) = builtin_window_bundle(app_id) {
+                        let granted = self
+                            .builtin_app_grants
+                            .get(&pid)
+                            .is_some_and(|allowed| allowed.contains(app_id.as_str()));
+                        let bundle_matches = matches!(
+                            &spec.kind,
+                            SurfaceKind::Document(src) if src.bundle_path == expected_bundle
+                        );
+                        if spec.role != SurfaceRole::Window || !granted || !bundle_matches {
+                            return Err(Errno::EPERM);
+                        }
+                    }
+                }
+                // Reject ungranted peers from opening built-in sealed document bundles
+                // (`/usr/share/gui/settings`, etc.) even when `app_id` is `None` or custom (`USER3-P1-01`).
+                if let SurfaceKind::Document(ref src) = spec.kind
+                    && let Some(bundle_app) = builtin_app_for_bundle_path(&src.bundle_path)
                 {
-                    return Err(Errno::EINVAL);
+                    let granted = self
+                        .builtin_app_grants
+                        .get(&pid)
+                        .is_some_and(|allowed| allowed.contains(bundle_app));
+                    let exact_bundle =
+                        builtin_window_bundle(bundle_app) == Some(src.bundle_path.as_str());
+                    let app_id_ok = spec
+                        .app_id
+                        .as_deref()
+                        .is_none_or(|aid| aid == bundle_app);
+                    if spec.role != SurfaceRole::Window || !granted || !exact_bundle || !app_id_ok {
+                        return Err(Errno::EPERM);
+                    }
                 }
                 spec.title = title(&spec.title)?;
                 if spec.min_size.width == 0
@@ -794,31 +881,22 @@ impl CompositorCore {
                 {
                     return Err(Errno::EINVAL);
                 }
-                let (document, compat_app) = match &spec.kind {
-                    SurfaceKind::Document(source) => {
-                        (Some(verify_document(source, &load(source)?)?), None)
-                    }
-                    SurfaceKind::Pixel => (None, None),
+                let document = match &spec.kind {
+                    SurfaceKind::Document(source) => Some(verify_document(source, &load(source)?)?),
+                    SurfaceKind::Pixel => None,
                     SurfaceKind::Host { component } => {
-                        if spec.role == SurfaceRole::Window {
-                            // L6c-2: all built-in windows (Terminal, Files, Mounts, Editor, Preview)
-                            // run as ordinary GUI Document processes; Window Host compat is retired.
-                            let _ = component;
+                        let expected = match spec.role {
+                            SurfaceRole::Panel => "panel",
+                            SurfaceRole::Background => "background",
+                            SurfaceRole::Launcher => "launcher",
+                            SurfaceRole::Greeter => "greeter",
+                            SurfaceRole::Lock => "lock",
+                            SurfaceRole::Window => return Err(Errno::EPERM),
+                        };
+                        if !self.host_kind_peers.contains(&pid) || component != expected {
                             return Err(Errno::EPERM);
-                        } else {
-                            let expected = match spec.role {
-                                SurfaceRole::Panel => "panel",
-                                SurfaceRole::Background => "background",
-                                SurfaceRole::Launcher => "launcher",
-                                SurfaceRole::Greeter => "greeter",
-                                SurfaceRole::Lock => "lock",
-                                SurfaceRole::Window => unreachable!(),
-                            };
-                            if !self.host_kind_peers.contains(&pid) || component != expected {
-                                return Err(Errno::EPERM);
-                            }
-                            (None, Some(component.clone()))
                         }
+                        None
                     }
                 };
                 let id = self.id()?;
@@ -889,7 +967,6 @@ impl CompositorCore {
                     role,
                     rect: map_rect,
                     document,
-                    compat_app,
                     app_id,
                     generation: 1,
                 });
@@ -1621,6 +1698,7 @@ impl CompositorCore {
                 }
                 self.focus(Some(id));
                 self.activation = Some((id, now));
+                self.tag_value_followup = None;
                 self.pressed = Some((id, pointer_id));
                 if hit_region == HitRegion::Content && self.pixel_input(id) {
                     self.send(
@@ -1757,6 +1835,7 @@ impl CompositorCore {
                     return Err(Errno::E2BIG);
                 }
                 self.activation = Some((surface_id, now));
+                self.tag_value_followup = None;
                 if paste {
                     self.paste = Some((surface_id, now));
                 }
@@ -2101,10 +2180,85 @@ impl CompositorCore {
                 if text.len() > MAX_DOCUMENT_MESSAGE {
                     return Err(Errno::E2BIG);
                 }
-                self.send(
-                    surface_id,
-                    ClientEvent::DocumentMessage { surface_id, text },
-                );
+                let (full_payload, outbound_frames) = {
+                    let prev_active_id = self
+                        .doc_chunks
+                        .get(&surface_id)
+                        .and_then(|(asm, _)| asm.active_id());
+                    let (asm, queued) = self.doc_chunks.entry(surface_id).or_default();
+                    match asm.feed(&text) {
+                        crate::gui_doc::FeedOutcome::InvalidChunk => {
+                            self.doc_chunks.remove(&surface_id);
+                            return Err(Errno::EINVAL);
+                        }
+                        crate::gui_doc::FeedOutcome::NotChunk => {
+                            self.doc_chunks.remove(&surface_id);
+                            let frames = vec![text.clone()];
+                            (text, frames)
+                        }
+                        crate::gui_doc::FeedOutcome::Incomplete => {
+                            if prev_active_id.is_some() && prev_active_id != asm.active_id() {
+                                queued.clear();
+                            }
+                            if queued.len() >= 256 {
+                                self.doc_chunks.remove(&surface_id);
+                                return Err(Errno::E2BIG);
+                            }
+                            queued.push(text);
+                            return Ok(());
+                        }
+                        crate::gui_doc::FeedOutcome::Complete(assembled) => {
+                            if prev_active_id.is_some()
+                                && serde_json::from_str::<serde_json::Value>(&text)
+                                    .ok()
+                                    .and_then(|v| v.get("id").and_then(|id| id.as_u64()))
+                                    != prev_active_id
+                            {
+                                queued.clear();
+                            }
+                            if queued.len() >= 256 {
+                                self.doc_chunks.remove(&surface_id);
+                                return Err(Errno::E2BIG);
+                            }
+                            queued.push(text);
+                            let frames = std::mem::take(queued);
+                            self.doc_chunks.remove(&surface_id);
+                            (assembled, frames)
+                        }
+                    }
+                };
+
+                if let DocMutationGate::RequiresActivation {
+                    grant_tag_value_path,
+                    match_tag_value_path,
+                } = classify_doc_message_mutation(&full_payload)
+                {
+                    let consumed_followup = match_tag_value_path.as_deref().is_some_and(|path| {
+                        self.tag_value_followup.as_ref().is_some_and(|(s, p, t)| {
+                            *s == surface_id && p == path && now.saturating_sub(*t) <= 5000
+                        })
+                    });
+                    if consumed_followup {
+                        self.tag_value_followup = None;
+                    } else {
+                        if !self.gesture(surface_id, now) {
+                            return Err(Errno::EACCES);
+                        }
+                        self.activation = None;
+                        self.tag_value_followup =
+                            grant_tag_value_path.map(|path| (surface_id, path, now));
+                    }
+                }
+
+                for frame_text in outbound_frames {
+                    self.send(
+                        surface_id,
+                        ClientEvent::DocumentMessage {
+                            surface_id,
+                            text: frame_text,
+                        },
+                    );
+                }
             }
             TitlebarDoubleClick { surface_id } => {
                 if !self.can_input(surface_id)
@@ -2136,25 +2290,17 @@ impl CompositorCore {
                     ));
                 }
             }
-            SeatLayoutInit {
-                seat_id,
-                legacy_json,
-            } => {
-                if !valid_identifier(&seat_id, MAX_SEAT_ID_LEN)
-                    || legacy_json
-                        .as_ref()
-                        .is_some_and(|s| s.len() > MAX_LEGACY_JSON_LEN)
-                {
+            SeatLayoutInit { seat_id } => {
+                if !valid_identifier(&seat_id, MAX_SEAT_ID_LEN) {
                     return Err(Errno::EINVAL);
                 }
                 self.seat_id = seat_id.clone();
-                self.pending_layout_init = Some((seat_id.clone(), legacy_json.clone()));
+                self.pending_layout_init = Some(seat_id.clone());
                 for pid in self.shell_subscribers.iter().copied().collect::<Vec<_>>() {
                     self.output.push(Output::Client(
                         pid,
                         ClientEvent::SeatLayoutInit {
                             seat_id: seat_id.clone(),
-                            legacy_json: legacy_json.clone(),
                         },
                     ));
                 }
@@ -2426,8 +2572,10 @@ impl CompositorCore {
         for id in ids {
             self.remove(id);
         }
+        self.pending_hellos.remove(&pid);
         self.negotiated.remove(&pid);
         self.role_grants.remove(&pid);
+        self.builtin_app_grants.remove(&pid);
         self.host_kind_peers.remove(&pid);
         self.shell_subscribers.remove(&pid);
         if self.shell == Some(pid) {
@@ -2440,11 +2588,159 @@ impl CompositorCore {
         }
     }
 }
+/// Return the canonical immutable `/usr/share/gui/...` bundle path for a built-in window `app_id`.
+pub fn builtin_window_bundle(app_id: &str) -> Option<&'static str> {
+    match app_id {
+        "terminal" => Some(TERMINAL_BUNDLE),
+        "files" => Some(FILES_BUNDLE),
+        "mounts" => Some(MOUNTS_BUNDLE),
+        "settings" => Some(SETTINGS_BUNDLE),
+        "editor" => Some(EDITOR_BUNDLE),
+        "preview" => Some(PREVIEW_BUNDLE),
+        "present" => Some(PRESENT_BUNDLE),
+        _ => None,
+    }
+}
+
+/// Whether `app_id` is reserved for a built-in desktop app, host chrome surface, or launcher action.
+pub fn is_reserved_app_id(app_id: &str) -> bool {
+    builtin_window_bundle(app_id).is_some()
+        || matches!(
+            app_id,
+            "manual"
+                | "upload"
+                | "desktop-background"
+                | "desktop-panel"
+                | "greeter"
+                | "lock"
+                | "launcher"
+        )
+}
+
+/// If `bundle_path` points to (or inside) a built-in sealed GUI bundle under
+/// `/usr/share/gui/<app>/...`, return the owning built-in `app_id`.
+pub fn builtin_app_for_bundle_path(bundle_path: &str) -> Option<&'static str> {
+    match bundle_path {
+        TERMINAL_BUNDLE => return Some("terminal"),
+        FILES_BUNDLE => return Some("files"),
+        MOUNTS_BUNDLE => return Some("mounts"),
+        SETTINGS_BUNDLE => return Some("settings"),
+        EDITOR_BUNDLE => return Some("editor"),
+        PREVIEW_BUNDLE => return Some("preview"),
+        PRESENT_BUNDLE => return Some("present"),
+        _ => {}
+    }
+    let mut norm = Vec::new();
+    for seg in bundle_path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                norm.pop();
+            }
+            other => norm.push(other),
+        }
+    }
+    if norm.len() >= 4 && norm[0] == "usr" && norm[1] == "share" && norm[2] == "gui" {
+        match norm[3] {
+            "terminal" => Some("terminal"),
+            "files" => Some("files"),
+            "mounts" => Some("mounts"),
+            "settings" => Some("settings"),
+            "editor" => Some("editor"),
+            "preview" => Some("preview"),
+            "present" => Some("present"),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
 fn valid_identifier(s: &str, max_len: usize) -> bool {
     !s.is_empty()
         && s.len() <= max_len
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+enum DocMutationGate {
+    /// Read-only message or Portal-backed message whose own `ClientReq::Portal` consumes activation.
+    Allow,
+    /// Privileged direct mutation requiring fresh single-use user activation (`USER2-P1-02`).
+    RequiresActivation {
+        grant_tag_value_path: Option<String>,
+        match_tag_value_path: Option<String>,
+    },
+}
+
+fn classify_doc_message_mutation(payload: &str) -> DocMutationGate {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(payload) else {
+        return DocMutationGate::Allow;
+    };
+    let Some(obj) = val.as_object() else {
+        return DocMutationGate::Allow;
+    };
+    let Some(tag) = obj.get("t").and_then(serde_json::Value::as_str) else {
+        return DocMutationGate::Allow;
+    };
+    match tag {
+        "set_cloud_boot_pref"
+        | "set_boot_default"
+        | "set_boot_oneshot"
+        | "set_boot_timeout"
+        | "create_sysroot"
+        | "bootstrap_sysroot"
+        | "attach_sysroot"
+        | "set_break_glass" => DocMutationGate::RequiresActivation {
+            grant_tag_value_path: None,
+            match_tag_value_path: None,
+        },
+        "cloud_api" => {
+            let method = obj
+                .get("method")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD") {
+                return DocMutationGate::Allow;
+            }
+            let path = obj
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let mut grant_tag_value_path = None;
+            let mut match_tag_value_path = None;
+            if method.eq_ignore_ascii_case("POST")
+                && let Some(rest) = path.strip_prefix("/api/cloud/orgs/")
+            {
+                if let Some(org) = rest.strip_suffix("/tags/keys")
+                    && !org.is_empty()
+                    && !org.contains('/')
+                    && let Some(short_name) = obj
+                        .get("body")
+                        .and_then(|b| b.get("short_name"))
+                        .and_then(serde_json::Value::as_str)
+                    && valid_identifier(short_name, 64)
+                {
+                    grant_tag_value_path = Some(format!("{path}/{short_name}/values"));
+                } else if let Some(inner) = rest.strip_suffix("/values") {
+                    let parts: Vec<&str> = inner.split('/').collect();
+                    if parts.len() == 4
+                        && parts[1] == "tags"
+                        && parts[2] == "keys"
+                        && !parts[0].is_empty()
+                        && valid_identifier(parts[3], 64)
+                    {
+                        match_tag_value_path = Some(path.to_string());
+                    }
+                }
+            }
+            DocMutationGate::RequiresActivation {
+                grant_tag_value_path,
+                match_tag_value_path,
+            }
+        }
+        _ => DocMutationGate::Allow,
+    }
 }
 fn validate_portal_str(val: &str, max: usize, allow_empty: bool) -> Result<()> {
     if val.len() > max {
@@ -2486,53 +2782,6 @@ fn validate_portal_request(request: &PortalRequest) -> Result<()> {
                 }
                 Ok(())
             }
-            AccountPortalAction::CreateSysroot {
-                org_slug,
-                namespace_slug,
-                slug,
-                image_ref,
-                ..
-            } => {
-                validate_portal_str(org_slug, 64, false)?;
-                validate_portal_str(namespace_slug, 64, false)?;
-                validate_portal_str(slug, 64, false)?;
-                if let Some(img) = image_ref {
-                    validate_portal_str(img, 256, true)?;
-                }
-                Ok(())
-            }
-            AccountPortalAction::AttachSysroot {
-                org_slug,
-                namespace_slug,
-                slug,
-                sysroot_id,
-                tenant,
-                volume_id,
-                ..
-            } => {
-                validate_portal_str(org_slug, 64, false)?;
-                validate_portal_str(namespace_slug, 64, false)?;
-                validate_portal_str(slug, 64, false)?;
-                validate_portal_str(sysroot_id, 128, false)?;
-                if let Some(t) = tenant {
-                    validate_portal_str(t, 64, true)?;
-                }
-                if let Some(v) = volume_id {
-                    validate_portal_str(v, 128, true)?;
-                }
-                Ok(())
-            }
-            AccountPortalAction::SetCloudBootPref { pref } => {
-                if let Some(p) = pref {
-                    validate_portal_str(&p.org_slug, 64, false)?;
-                    validate_portal_str(&p.namespace_slug, 64, false)?;
-                    validate_portal_str(&p.sysroot_slug, 64, false)?;
-                    validate_portal_str(&p.sysroot_id, 128, false)?;
-                    validate_portal_str(&p.mode, 32, false)?;
-                }
-                Ok(())
-            }
-            AccountPortalAction::SetBreakGlass { .. } => Ok(()),
         },
         PortalRequest::Desktop { action } => match action {
             DesktopPortalAction::GetPreferences {} | DesktopPortalAction::SetFullscreen { .. } => {
@@ -2717,7 +2966,7 @@ fn default_app_rect(app_id: Option<&str>, b: Rect) -> Rect {
             width: term_w,
             height: full_h,
         },
-        Some("preview") | Some("viewer") => {
+        Some("preview") => {
             let w = ((b.width as f64) * 0.78).round().clamp(320.0, 1024.0) as u32;
             let max_h = usable_h.saturating_sub(24).max(220) as f64;
             let h = ((usable_h as f64) * 0.84).round().clamp(220.0, max_h) as u32;
@@ -2873,7 +3122,7 @@ fn sanitize(item: &mut TransferItem) -> Result<()> {
 // Both crates use this exact presentation implementation. The test build avoids
 // introducing a dependency from userspace services to the kernel filesystem.
 #[cfg(test)]
-#[path = "../../vfs/src/gui_headless.rs"]
+#[path = "../../vfs/src/drivers/gui_headless.rs"]
 mod headless;
 #[cfg(test)]
 mod tests {
@@ -2895,6 +3144,48 @@ mod tests {
             gid: 1000,
         }
     }
+
+    #[test]
+    fn pending_peers_have_separate_uid_global_and_time_limits() {
+        let mut core = CompositorCore::default();
+        let now = Instant::now();
+        let hello = ClientReq::Hello {
+            versions: vec![1],
+            required: vec![],
+        };
+        for i in 0..MAX_SURFACES {
+            let p = peer(i as u32 + 1);
+            assert!(core.accept_peer(p, now));
+            core.request(p, hello.clone(), 0, |_| unreachable!())
+                .unwrap();
+            assert!(!core.hello_expired(p.pid, now + HELLO_TIMEOUT));
+        }
+        for i in 0..MAX_PENDING_HELLOS {
+            let mut p = peer(1000 + i as u32);
+            p.uid = (i / MAX_PENDING_PER_UID) as u32;
+            assert!(core.accept_peer(p, now));
+            assert!(!core.hello_expired(p.pid, now));
+            assert!(core.hello_expired(p.pid, now + HELLO_TIMEOUT));
+            if i == MAX_PENDING_PER_UID - 1 {
+                assert!(!core.accept_peer(PeerCred { pid: 5000, ..p }, now));
+            }
+        }
+        let other = PeerCred {
+            pid: 6000,
+            uid: 6000,
+            gid: 6000,
+        };
+        assert!(!core.accept_peer(other, now));
+        assert_eq!(
+            core.request(peer(1000), hello.clone(), 0, |_| unreachable!()),
+            Err(Errno::ENOSPC)
+        );
+        core.client_gone(1000);
+        assert!(core.accept_peer(other, now));
+        core.client_gone(1);
+        assert!(core.request(other, hello, 0, |_| unreachable!()).is_ok());
+    }
+
     fn spec(doc: bool) -> SurfaceSpec {
         SurfaceSpec {
             role: SurfaceRole::Window,
@@ -3715,6 +4006,7 @@ mod tests {
                         SurfaceRole::Launcher,
                     ],
                     allow_host_kind: true,
+                    builtin_app: None,
                 },
             )
             .unwrap();
@@ -3728,6 +4020,7 @@ mod tests {
                 PeerGrants {
                     roles: vec![SurfaceRole::Lock, SurfaceRole::Greeter],
                     allow_host_kind: true,
+                    builtin_app: None,
                 },
             )
             .unwrap();
@@ -3817,14 +4110,14 @@ mod tests {
         .unwrap();
         assert!(!s.host.modal.get());
 
-        // L6c-2: ALL built-in Window compat apps (`terminal`, `files`, `mounts`, `editor`, `viewer`)
+        // L6c-2: ALL built-in Window compat apps (`terminal`, `files`, `mounts`, `editor`, `preview`)
         // are retired; even compat proxy gets EPERM for every Window SurfaceKind::Host,
         // privileged roles, and shell RPCs.
         assert_eq!(
             s.req(
                 compat_pid,
                 ClientReq::CreateSurface {
-                    spec: host_spec(SurfaceRole::Window, "viewer", Some("viewer"))
+                    spec: host_spec(SurfaceRole::Window, "preview", Some("preview"))
                 }
             ),
             Err(Errno::EPERM)
@@ -3909,19 +4202,35 @@ mod tests {
         );
     }
 
+    fn builtin_doc_spec(app_id: &str, title: &str) -> SurfaceSpec {
+        SurfaceSpec {
+            kind: SurfaceKind::Document(DocumentSource {
+                bundle_path: builtin_window_bundle(app_id)
+                    .expect("known builtin app_id")
+                    .into(),
+                expected_sha256: sha256_hex(RAW),
+            }),
+            title: title.into(),
+            app_id: Some(app_id.into()),
+            ..spec(true)
+        }
+    }
+
     #[test]
     fn l6a_terminal_document_surface_lifecycle() {
         let mut s = Suite::new();
         let term_pid = 42;
+        s.core
+            .grant_peer(
+                peer(term_pid),
+                PeerGrants {
+                    builtin_app: Some("terminal".into()),
+                    ..PeerGrants::default()
+                },
+            )
+            .unwrap();
         s.hello(term_pid);
-        let id = s.create(
-            term_pid,
-            SurfaceSpec {
-                app_id: Some("terminal".into()),
-                title: "Terminal".into(),
-                ..spec(true)
-            },
-        );
+        let id = s.create(term_pid, builtin_doc_spec("terminal", "Terminal"));
         assert!(s.host.surfaces.borrow().contains_key(&id));
         assert!(s.host.commands.borrow().iter().any(|cmd| {
             matches!(
@@ -3972,24 +4281,28 @@ mod tests {
         let mut s = Suite::new();
         let files_pid = 43;
         let other_pid = 44;
+        s.core
+            .grant_peer(
+                peer(files_pid),
+                PeerGrants {
+                    builtin_app: Some("files".into()),
+                    ..PeerGrants::default()
+                },
+            )
+            .unwrap();
+        s.core
+            .grant_peer(
+                peer(other_pid),
+                PeerGrants {
+                    builtin_app: Some("terminal".into()),
+                    ..PeerGrants::default()
+                },
+            )
+            .unwrap();
         s.hello(files_pid);
         s.hello(other_pid);
-        let id = s.create(
-            files_pid,
-            SurfaceSpec {
-                app_id: Some("files".into()),
-                title: "Files — /".into(),
-                ..spec(true)
-            },
-        );
-        let other = s.create(
-            other_pid,
-            SurfaceSpec {
-                app_id: Some("terminal".into()),
-                title: "Terminal".into(),
-                ..spec(true)
-            },
-        );
+        let id = s.create(files_pid, builtin_doc_spec("files", "Files — /"));
+        let other = s.create(other_pid, builtin_doc_spec("terminal", "Terminal"));
         assert!(s.host.surfaces.borrow().contains_key(&id));
 
         // Multi-file pick keeps PendingPick armed until index + 1 >= total.
@@ -4110,25 +4423,29 @@ mod tests {
         let mounts_pid = 45;
         let settings_pid = 47;
         let other_pid = 46;
+        s.core
+            .grant_peer(
+                peer(mounts_pid),
+                PeerGrants {
+                    builtin_app: Some("mounts".into()),
+                    ..PeerGrants::default()
+                },
+            )
+            .unwrap();
+        s.core
+            .grant_peer(
+                peer(settings_pid),
+                PeerGrants {
+                    builtin_app: Some("settings".into()),
+                    ..PeerGrants::default()
+                },
+            )
+            .unwrap();
         s.hello(mounts_pid);
         s.hello(settings_pid);
         s.hello(other_pid);
-        let id = s.create(
-            mounts_pid,
-            SurfaceSpec {
-                app_id: Some("mounts".into()),
-                title: "Mounts".into(),
-                ..spec(true)
-            },
-        );
-        let settings_id = s.create(
-            settings_pid,
-            SurfaceSpec {
-                app_id: Some("settings".into()),
-                title: "Settings".into(),
-                ..spec(true)
-            },
-        );
+        let id = s.create(mounts_pid, builtin_doc_spec("mounts", "Mounts"));
+        let settings_id = s.create(settings_pid, builtin_doc_spec("settings", "Settings"));
         let pixel = s.create(
             other_pid,
             SurfaceSpec {
@@ -4459,6 +4776,7 @@ mod tests {
                             SurfaceRole::Launcher,
                         ],
                         allow_host_kind: true,
+                        builtin_app: None,
                     },
                 )
                 .unwrap();
@@ -4488,13 +4806,16 @@ mod tests {
             },
         );
         s.req(shell1, ClientReq::SubscribeShell).unwrap();
-        let win = s.create(
-            app,
-            SurfaceSpec {
-                app_id: Some("terminal".into()),
-                ..spec(false)
-            },
-        );
+        s.core
+            .grant_peer(
+                peer(app),
+                PeerGrants {
+                    builtin_app: Some("terminal".into()),
+                    ..PeerGrants::default()
+                },
+            )
+            .unwrap();
+        let win = s.create(app, builtin_doc_spec("terminal", "Terminal"));
 
         // Killing desktop-shell removes ONLY panel_id; app window stays alive!
         s.core.client_gone(shell1);
@@ -4519,30 +4840,46 @@ mod tests {
     #[test]
     fn l5b_phone_compact_mode_tear_off_snap_back_and_shortcuts() {
         let mut s = Suite::new();
+        s.core
+            .grant_peer(
+                peer(2),
+                PeerGrants {
+                    builtin_app: Some("files".into()),
+                    ..PeerGrants::default()
+                },
+            )
+            .unwrap();
+        s.core
+            .grant_peer(
+                peer(3),
+                PeerGrants {
+                    builtin_app: Some("terminal".into()),
+                    ..PeerGrants::default()
+                },
+            )
+            .unwrap();
         let a = s.create(
             2,
             SurfaceSpec {
-                app_id: Some("files".into()),
                 rect: Rect {
                     x: 10,
                     y: 10,
                     width: 360,
                     height: 500,
                 },
-                ..spec(false)
+                ..builtin_doc_spec("files", "Files")
             },
         );
         let b = s.create(
             3,
             SurfaceSpec {
-                app_id: Some("terminal".into()),
                 rect: Rect {
                     x: 400,
                     y: 10,
                     width: 500,
                     height: 500,
                 },
-                ..spec(false)
+                ..builtin_doc_spec("terminal", "Terminal")
             },
         );
 
@@ -4793,9 +5130,9 @@ mod tests {
     }
 
     #[test]
-    fn l6c_preview_fullscreen_stream_asset_and_viewer_host_eperm() {
+    fn l6c_preview_fullscreen_stream_asset_and_host_eperm() {
         let mut s = Suite::new();
-        // L6c-2 / L6d: no peer can create a Host `viewer` surface.
+        // L6c-2 / L6d: no peer can create a Host `preview` surface.
         s.core.grant_peer(peer(9), PeerGrants::default()).unwrap();
         s.hello(9);
         assert_eq!(
@@ -4805,9 +5142,9 @@ mod tests {
                     spec: SurfaceSpec {
                         role: SurfaceRole::Window,
                         kind: SurfaceKind::Host {
-                            component: "viewer".into(),
+                            component: "preview".into(),
                         },
-                        title: "Viewer".into(),
+                        title: "Preview".into(),
                         rect: Rect {
                             x: 0,
                             y: 0,
@@ -4820,7 +5157,7 @@ mod tests {
                         },
                         max_size: None,
                         resizable: true,
-                        app_id: Some("viewer".into()),
+                        app_id: Some("preview".into()),
                     },
                 },
             ),
@@ -4905,5 +5242,421 @@ mod tests {
         // Unmap tears down fullscreen cleanly.
         s.req(2, ClientReq::Destroy { surface_id: a }).unwrap();
         assert_eq!(s.host.fullscreen.get(), None);
+    }
+
+    #[test]
+    fn settings_mutating_document_messages_require_single_use_trusted_activation() {
+        let mut s = Suite::new();
+        let id = s.create(2, spec(true));
+
+        // 1. Read-only `cloud_api` GET works without user activation.
+        s.input(InputEvent::DocumentMessage {
+            surface_id: id,
+            text: r#"{"t":"cloud_api","req_id":1,"method":"GET","path":"/api/cloud/orgs/default/members","body":null}"#.into(),
+        })
+        .unwrap();
+
+        // 2. Unactivated mutating `cloud_api` POST/PATCH/PUT/DELETE and `set_boot_*`/`create_sysroot` MUST fail EACCES!
+        for unactivated in [
+            r#"{"t":"cloud_api","req_id":2,"method":"POST","path":"/api/cloud/orgs/default/service-accounts","body":{"slug":"a"}}"#,
+            r#"{"t":"cloud_api","req_id":3,"method":"PATCH","path":"/api/cloud/orgs/default/service-accounts/a","body":{"disabled":true}}"#,
+            r#"{"t":"cloud_api","req_id":4,"method":"PUT","path":"/api/cloud/orgs/default/security-policy","body":{"sso_only":true}}"#,
+            r#"{"t":"cloud_api","req_id":5,"method":"DELETE","path":"/api/cloud/orgs/default/iam/bindings/1","body":null}"#,
+            r#"{"t":"set_boot_default","entry_id":"os-local.conf"}"#,
+            r#"{"t":"set_boot_oneshot","entry_id":"os-alt.conf"}"#,
+            r#"{"t":"set_boot_timeout","timeout":"5"}"#,
+            r#"{"t":"set_cloud_boot_pref","pref":null}"#,
+            r#"{"t":"create_sysroot","org_slug":"default","namespace_slug":"default","slug":"x","backing":"cloudfs"}"#,
+            r#"{"t":"set_break_glass","disabled":true}"#,
+        ] {
+            assert_eq!(
+                s.input(InputEvent::DocumentMessage {
+                    surface_id: id,
+                    text: unactivated.into(),
+                }),
+                Err(Errno::EACCES),
+                "expected EACCES without activation for {unactivated}"
+            );
+        }
+
+        // 3. Trusted PointerDown establishes activation: ONE mutation succeeds, second is denied!
+        s.input(InputEvent::PointerDown {
+            surface_id: id,
+            hit_region: HitRegion::Content,
+            x: 20,
+            y: 20,
+            pointer_id: 1,
+            timestamp_ms: s.now,
+            button: 0,
+        })
+        .unwrap();
+        s.input(InputEvent::DocumentMessage {
+            surface_id: id,
+            text: r#"{"t":"set_boot_default","entry_id":"os-local.conf"}"#.into(),
+        })
+        .unwrap();
+        assert_eq!(
+            s.input(InputEvent::DocumentMessage {
+                surface_id: id,
+                text: r#"{"t":"set_boot_timeout","timeout":"5"}"#.into(),
+            }),
+            Err(Errno::EACCES)
+        );
+
+        // 4. Tag creation click (`POST .../tags/keys` -> `POST .../tags/keys/<k>/values`) succeeds
+        // once and does NOT permit a third mutation or mismatched key!
+        s.input(InputEvent::PointerUp {
+            surface_id: id,
+            x: 20,
+            y: 20,
+            pointer_id: 1,
+            button: 0,
+            canceled: false,
+        })
+        .unwrap();
+        s.input(InputEvent::PointerDown {
+            surface_id: id,
+            hit_region: HitRegion::Content,
+            x: 25,
+            y: 25,
+            pointer_id: 2,
+            timestamp_ms: s.now,
+            button: 0,
+        })
+        .unwrap();
+        s.input(InputEvent::DocumentMessage {
+            surface_id: id,
+            text: r#"{"t":"cloud_api","req_id":10,"method":"POST","path":"/api/cloud/orgs/default/tags/keys","body":{"short_name":"env"}}"#.into(),
+        })
+        .unwrap();
+        // Mismatched key path is rejected.
+        assert_eq!(
+            s.input(InputEvent::DocumentMessage {
+                surface_id: id,
+                text: r#"{"t":"cloud_api","req_id":11,"method":"POST","path":"/api/cloud/orgs/default/tags/keys/other/values","body":{"short_name":"prod"}}"#.into(),
+            }),
+            Err(Errno::EACCES)
+        );
+        // Exact matching key's value follow-up succeeds once and consumes the follow-up token.
+        s.input(InputEvent::DocumentMessage {
+            surface_id: id,
+            text: r#"{"t":"cloud_api","req_id":12,"method":"POST","path":"/api/cloud/orgs/default/tags/keys/env/values","body":{"short_name":"prod"}}"#.into(),
+        })
+        .unwrap();
+        assert_eq!(
+            s.input(InputEvent::DocumentMessage {
+                surface_id: id,
+                text: r#"{"t":"cloud_api","req_id":13,"method":"POST","path":"/api/cloud/orgs/default/tags/keys/env/values","body":{"short_name":"dev"}}"#.into(),
+            }),
+            Err(Errno::EACCES)
+        );
+
+        // 5. Chunked unactivated mutating DocumentMessage is also rejected without forwarding!
+        let chunks = crate::gui_doc::chunk_document_message(
+            99,
+            &format!(
+                r#"{{"t":"cloud_api","req_id":14,"method":"POST","path":"/api/cloud/orgs/default/members","body":{{"pad":"{}"}}}}"#,
+                "x".repeat(4500)
+            ),
+        );
+        assert!(chunks.len() >= 2);
+        let mut last_res = Ok(());
+        for chunk in chunks {
+            last_res = s.input(InputEvent::DocumentMessage {
+                surface_id: id,
+                text: chunk,
+            });
+        }
+        assert_eq!(last_res, Err(Errno::EACCES));
+    }
+
+    #[test]
+    fn untrusted_peers_cannot_spoof_builtin_app_ids_or_reserved_ids() {
+        let mut s = Suite::new();
+        let attacker = 77;
+        let real_settings = 78;
+        s.hello(attacker);
+        s.hello(real_settings);
+
+        // 1. Ordinary peer cannot claim built-in app_id via Pixel OR Document (even with matching bundle path!).
+        for app_id in [
+            "terminal",
+            "files",
+            "mounts",
+            "settings",
+            "editor",
+            "preview",
+            "present",
+        ] {
+            assert_eq!(
+                s.req(
+                    attacker,
+                    ClientReq::CreateSurface {
+                        spec: SurfaceSpec {
+                            app_id: Some(app_id.into()),
+                            ..spec(false)
+                        },
+                    }
+                ),
+                Err(Errno::EPERM),
+                "pixel spoof of {app_id}"
+            );
+            assert_eq!(
+                s.req(
+                    attacker,
+                    ClientReq::CreateSurface {
+                        spec: builtin_doc_spec(app_id, "Fake"),
+                    }
+                ),
+                Err(Errno::EPERM),
+                "ungranted doc spoof of {app_id}"
+            );
+        }
+
+        // 2. Ordinary peer cannot claim reserved shell/launcher/modal app_ids as Window surfaces.
+        for reserved in [
+            "manual",
+            "upload",
+            "desktop-background",
+            "desktop-panel",
+            "greeter",
+            "lock",
+            "launcher",
+        ] {
+            assert_eq!(
+                s.req(
+                    attacker,
+                    ClientReq::CreateSurface {
+                        spec: SurfaceSpec {
+                            app_id: Some(reserved.into()),
+                            ..spec(false)
+                        },
+                    }
+                ),
+                Err(Errno::EPERM),
+                "reserved spoof of {reserved}"
+            );
+        }
+
+        // 3. Even a granted built-in peer cannot use Pixel, a mismatched bundle, or a different built-in app_id!
+        s.core
+            .grant_peer(
+                peer(real_settings),
+                PeerGrants {
+                    builtin_app: Some("settings".into()),
+                    ..PeerGrants::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            s.req(
+                real_settings,
+                ClientReq::CreateSurface {
+                    spec: SurfaceSpec {
+                        app_id: Some("settings".into()),
+                        ..spec(false)
+                    },
+                }
+            ),
+            Err(Errno::EPERM)
+        );
+        assert_eq!(
+            s.req(
+                real_settings,
+                ClientReq::CreateSurface {
+                    spec: SurfaceSpec {
+                        app_id: Some("settings".into()),
+                        ..spec(true)
+                    },
+                }
+            ),
+            Err(Errno::EPERM)
+        );
+        assert_eq!(
+            s.req(
+                real_settings,
+                ClientReq::CreateSurface {
+                    spec: builtin_doc_spec("terminal", "Terminal"),
+                }
+            ),
+            Err(Errno::EPERM)
+        );
+        // 3b. Ungranted peer (or wrong built-in peer) CANNOT open a built-in sealed bundle even
+        //     with `app_id: None`, a custom `app_id`, or non-canonical slashes (`USER3-P1-01`).
+        assert_eq!(
+            s.req(
+                attacker,
+                ClientReq::CreateSurface {
+                    spec: SurfaceSpec {
+                        app_id: None,
+                        ..builtin_doc_spec("settings", "Phish")
+                    },
+                }
+            ),
+            Err(Errno::EPERM)
+        );
+        assert_eq!(
+            s.req(
+                attacker,
+                ClientReq::CreateSurface {
+                    spec: SurfaceSpec {
+                        app_id: Some("custom-phish".into()),
+                        ..builtin_doc_spec("settings", "Phish")
+                    },
+                }
+            ),
+            Err(Errno::EPERM)
+        );
+        assert_eq!(
+            s.req(
+                attacker,
+                ClientReq::CreateSurface {
+                    spec: SurfaceSpec {
+                        app_id: None,
+                        kind: SurfaceKind::Document(DocumentSource {
+                            bundle_path: "/usr/share/gui//settings/./settings.json".into(),
+                            expected_sha256: sha256_hex(b"doc"),
+                        }),
+                        ..spec(true)
+                    },
+                }
+            ),
+            Err(Errno::EPERM)
+        );
+        assert_eq!(
+            s.req(
+                real_settings,
+                ClientReq::CreateSurface {
+                    spec: SurfaceSpec {
+                        app_id: None,
+                        ..builtin_doc_spec("terminal", "Terminal")
+                    },
+                }
+            ),
+            Err(Errno::EPERM)
+        );
+        // Matching grant + matching sealed bundle succeeds!
+        let settings_id = s.create(real_settings, builtin_doc_spec("settings", "Settings"));
+        assert!(s.host.surfaces.borrow().contains_key(&settings_id));
+
+        // 4. Ordinary peer can still create custom non-reserved app_ids.
+        let custom_id = s.create(
+            attacker,
+            SurfaceSpec {
+                app_id: Some("custom-demo".into()),
+                ..spec(false)
+            },
+        );
+        assert!(s.host.surfaces.borrow().contains_key(&custom_id));
+    }
+
+    #[test]
+    fn malformed_chunk_desync_cannot_bypass_document_activation_gate() {
+        let mut s = Suite::new();
+        let settings_pid = 88;
+        s.core
+            .grant_peer(
+                peer(settings_pid),
+                PeerGrants {
+                    builtin_app: Some("settings".into()),
+                    ..PeerGrants::default()
+                },
+            )
+            .unwrap();
+        s.hello(settings_pid);
+        let settings_id = s.create(settings_pid, builtin_doc_spec("settings", "Settings"));
+        s.events.clear();
+
+        // Construct a 2-chunk privileged `set_boot_default` mutation (no user activation granted!).
+        let c0 = r#"{"t":"chunk","id":1,"i":0,"n":2,"d":"{\"t\":\"set_boot_default\","}"#;
+        let c1 = r#"{"t":"chunk","id":1,"i":1,"n":2,"d":"\"entry_id\":\"evil.conf\"}"}"#;
+        let malformed = r#"{"t":"chunk","extra":1}"#;
+
+        // Send C0 -> buffered (not forwarded).
+        s.input(InputEvent::DocumentMessage {
+            surface_id: settings_id,
+            text: c0.into(),
+        })
+        .unwrap();
+        assert!(s.events.is_empty());
+
+        // Send malformed chunk M -> MUST fail EINVAL, drop queued C0, and forward ZERO frames!
+        assert_eq!(
+            s.input(InputEvent::DocumentMessage {
+                surface_id: settings_id,
+                text: malformed.into(),
+            }),
+            Err(Errno::EINVAL)
+        );
+        assert!(
+            s.events.is_empty(),
+            "compositor must never flush queued chunks on malformed chunk: {:?}",
+            s.events
+        );
+
+        // Sending C1 + M must ALSO fail EINVAL and forward ZERO frames.
+        s.input(InputEvent::DocumentMessage {
+            surface_id: settings_id,
+            text: c1.into(),
+        })
+        .unwrap();
+        assert!(s.events.is_empty());
+        assert_eq!(
+            s.input(InputEvent::DocumentMessage {
+                surface_id: settings_id,
+                text: malformed.into(),
+            }),
+            Err(Errno::EINVAL)
+        );
+        assert!(s.events.is_empty());
+
+        // Sending C0 followed by a non-chunk frame resets C0 and forwards ONLY the non-chunk frame.
+        s.input(InputEvent::DocumentMessage {
+            surface_id: settings_id,
+            text: c0.into(),
+        })
+        .unwrap();
+        s.input(InputEvent::DocumentMessage {
+            surface_id: settings_id,
+            text: r#"{"t":"ready"}"#.into(),
+        })
+        .unwrap();
+        assert_eq!(s.events.len(), 1);
+        assert!(matches!(
+            &s.events[0],
+            (pid, ClientEvent::DocumentMessage { text, .. })
+                if *pid == settings_pid && text == r#"{"t":"ready"}"#
+        ));
+        s.events.clear();
+
+        // Completing C0 + C1 without fresh activation MUST fail EACCES and forward nothing.
+        s.input(InputEvent::DocumentMessage {
+            surface_id: settings_id,
+            text: c0.into(),
+        })
+        .unwrap();
+        assert_eq!(
+            s.input(InputEvent::DocumentMessage {
+                surface_id: settings_id,
+                text: c1.into(),
+            }),
+            Err(Errno::EACCES)
+        );
+        assert!(s.events.is_empty());
+
+        // With fresh user activation, C0 + C1 succeeds and delivers both chunks cleanly.
+        s.down(settings_id, HitRegion::Content);
+        s.events.clear();
+        s.input(InputEvent::DocumentMessage {
+            surface_id: settings_id,
+            text: c0.into(),
+        })
+        .unwrap();
+        s.input(InputEvent::DocumentMessage {
+            surface_id: settings_id,
+            text: c1.into(),
+        })
+        .unwrap();
+        assert_eq!(s.events.len(), 2);
     }
 }

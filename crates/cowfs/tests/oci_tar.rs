@@ -149,6 +149,95 @@ async fn lookup_meta_by_path(
 }
 
 #[test]
+fn imports_detect_a_concurrent_commit_while_staging() {
+    for mounted in [true, false] {
+        run(async {
+            let hs = Rc::new(MemoryHeadStore::new());
+            let ps = Rc::new(MemoryPackStore::new());
+            let volume = VolumeId("target".into());
+            let clock = test_clock();
+            let now = clock();
+            let cfg = CowFsConfig::local_native(clock);
+            CowFs::format_volume(&*hs, &*ps, volume.clone(), 0, 0, 0o755, now)
+                .await
+                .unwrap();
+            let fs = Rc::new(
+                CowFs::open(
+                    hs.clone(),
+                    ps.clone(),
+                    volume.clone(),
+                    CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                    cfg.clone(),
+                )
+                .await
+                .unwrap(),
+            );
+            let committed = Rc::new(std::cell::Cell::new(None));
+            let import_cfg = CowFsConfig::local_native({
+                let fs = fs.clone();
+                let committed = committed.clone();
+                let hs = hs.clone();
+                Rc::new(move || {
+                    if committed.get().is_none() && run(hs.list_volumes()).unwrap().len() > 1 {
+                        let mut opts = OpenOptions::new();
+                        opts.write(true).create(true);
+                        let (_, fd) =
+                            run(fs.create(&root_cred(), &fs.root(), "concurrent", 0o644, &opts))
+                                .unwrap();
+                        run(fs.write_at(&fd, b"preserved", WriteAt::Offset(0))).unwrap();
+                        run(fs.release(&fd)).unwrap();
+                        committed.set(Some(run(fs.commit_tx_group()).unwrap().root));
+                        if !mounted {
+                            run(fs.close_clean()).unwrap();
+                        }
+                    }
+                    now
+                })
+            });
+            let (tar, diff) = build_tar_gz(|b| append_file(b, "from_tar", 0o644, b"import"));
+            let layers = [OciTarLayerInput {
+                bytes: &tar,
+                expected_diff_id: Some(&diff),
+            }];
+            let opts = OciTarImportOptions::default();
+            let result = if mounted {
+                os_cowfs::oci_tar::import_oci_tar_layers_into_mounted(
+                    &fs, &layers, &opts, None, import_cfg,
+                )
+                .await
+            } else {
+                import_oci_tar_layers(
+                    hs.clone(),
+                    ps.clone(),
+                    volume.clone(),
+                    &layers,
+                    &opts,
+                    None,
+                    import_cfg,
+                )
+                .await
+            };
+            assert_eq!(result.err(), Some(Errno::ESTALE));
+            assert_eq!(
+                Some(hs.read_head(&volume).await.unwrap().root),
+                committed.get()
+            );
+            let ro = CowFs::open(hs, ps, volume, CowFsOpenMode::ReadOnly, cfg)
+                .await
+                .unwrap();
+            assert_eq!(
+                read_file_by_path(&ro, "concurrent").await.unwrap(),
+                b"preserved"
+            );
+            assert_eq!(
+                lookup_meta_by_path(&ro, "from_tar").await.err(),
+                Some(Errno::ENOENT)
+            );
+        });
+    }
+}
+
+#[test]
 fn oci_06_multi_layer_overlay_whiteouts_opaque_both_orderings_hardlinks_and_symlinks() {
     run(async {
         // Layer 1: base files, directories, opaque dirs, hard link, confined relative symlink.

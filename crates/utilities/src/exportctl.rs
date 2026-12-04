@@ -5,21 +5,105 @@ use abi::{Call, Errno};
 use os_posix::socket::{MSG_NOSIGNAL, UnixStream};
 use serde::de::DeserializeOwned;
 use std::fs::File;
+use std::io::{self, Read};
 #[cfg(not(target_os = "wasi"))]
 use std::os::fd::{AsRawFd, FromRawFd};
 #[cfg(target_os = "wasi")]
 use std::os::wasi::io::{AsRawFd, FromRawFd};
 use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
-const USAGE:&str="Usage: exportctl publish [--name NAME] [--rw] [--exec] [--seconds N] [--password PASS] [--ipc-only] [--json] PATH
+/// Upper bound on share password length (matches `exportd.rs` limit).
+const MAX_SHARE_PASSWORD_BYTES: usize = 256;
+
+const USAGE: &str = "Usage: exportctl publish [--name NAME] [--rw] [--exec] [--seconds N] [--password-prompt | --password-file PATH|-] [--ipc-only] [--json] PATH
        exportctl list [--json]
        exportctl revoke ID
        exportctl status|clients [--json] ID";
-fn parse(args: &[String]) -> Result<(ExportRequest, bool), Errno> {
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PasswordSource {
+    None,
+    Prompt,
+    File(String),
+}
+
+fn read_password_stream_bounded<R: Read>(reader: R) -> Result<Zeroizing<String>, Errno> {
+    let mut raw = Zeroizing::new(Vec::new());
+    let limit = (MAX_SHARE_PASSWORD_BYTES as u64).saturating_add(3);
+    reader
+        .take(limit)
+        .read_to_end(&mut raw)
+        .map_err(|_| Errno::EIO)?;
+    // Strip at most one trailing line ending (\n or \r\n) when reading from a file or stdin.
+    if raw.last() == Some(&b'\n') {
+        raw.pop();
+        if raw.last() == Some(&b'\r') {
+            raw.pop();
+        }
+    }
+    if raw.is_empty() || raw.contains(&0) {
+        return Err(Errno::EINVAL);
+    }
+    if raw.len() > MAX_SHARE_PASSWORD_BYTES {
+        return Err(Errno::E2BIG);
+    }
+    let s = String::from_utf8(std::mem::take(&mut *raw)).map_err(|_| Errno::EINVAL)?;
+    Ok(Zeroizing::new(s))
+}
+
+fn resolve_password(
+    src: PasswordSource,
+    prompt_fn: &mut dyn FnMut(&str, usize) -> Result<Zeroizing<String>, String>,
+    stdin_reader: &mut dyn FnMut() -> Result<Zeroizing<String>, Errno>,
+) -> Result<Option<String>, Errno> {
+    match src {
+        PasswordSource::None => Ok(None),
+        PasswordSource::Prompt => {
+            let pw = prompt_fn("Share password: ", MAX_SHARE_PASSWORD_BYTES)
+                .map_err(|_| Errno::EINVAL)?;
+            if pw.is_empty() || pw.contains('\0') {
+                return Err(Errno::EINVAL);
+            }
+            if pw.len() > MAX_SHARE_PASSWORD_BYTES {
+                return Err(Errno::E2BIG);
+            }
+            Ok(Some((*pw).clone()))
+        }
+        PasswordSource::File(path) => {
+            let pw = if path == "-" {
+                stdin_reader()?
+            } else {
+                let file = File::open(&path).map_err(|e| {
+                    os_posix::errno_of(&e).unwrap_or(match e.kind() {
+                        io::ErrorKind::NotFound => Errno::ENOENT,
+                        io::ErrorKind::PermissionDenied => Errno::EACCES,
+                        _ => Errno::EIO,
+                    })
+                })?;
+                if let Ok(meta) = file.metadata()
+                    && meta.is_file()
+                    && meta.len() > (MAX_SHARE_PASSWORD_BYTES as u64).saturating_add(2)
+                {
+                    return Err(Errno::E2BIG);
+                }
+                read_password_stream_bounded(file)?
+            };
+            Ok(Some((*pw).clone()))
+        }
+    }
+}
+
+fn parse_with(
+    args: &[String],
+    prompt_fn: &mut dyn FnMut(&str, usize) -> Result<Zeroizing<String>, String>,
+    stdin_reader: &mut dyn FnMut() -> Result<Zeroizing<String>, Errno>,
+) -> Result<(ExportRequest, bool), Errno> {
     let (command, rest) = args.split_first().ok_or(Errno::EINVAL)?;
     let publish = command == "publish";
     let (mut writable, mut execute, mut json) = (false, false, false);
-    let (mut name, mut password, mut operand) = (None, None, None);
+    let (mut name, mut operand) = (None, None);
+    let mut password_src = PasswordSource::None;
     let mut transports = vec![];
     let mut seconds = default_lease_secs();
     let mut words = rest.iter();
@@ -30,7 +114,22 @@ fn parse(args: &[String]) -> Result<(ExportRequest, bool), Errno> {
             "--" => options = false,
             "--json" => json = true,
             "--name" if publish => name = Some(words.next().ok_or(Errno::EINVAL)?.clone()),
-            "--password" if publish => password = Some(words.next().ok_or(Errno::EINVAL)?.clone()),
+            "--password-prompt" if publish => {
+                if password_src != PasswordSource::None {
+                    return Err(Errno::EINVAL);
+                }
+                password_src = PasswordSource::Prompt;
+            }
+            "--password-file" if publish => {
+                if password_src != PasswordSource::None {
+                    return Err(Errno::EINVAL);
+                }
+                let path = words.next().ok_or(Errno::EINVAL)?.clone();
+                if path.is_empty() {
+                    return Err(Errno::EINVAL);
+                }
+                password_src = PasswordSource::File(path);
+            }
             "--seconds" if publish => {
                 seconds = words
                     .next()
@@ -51,6 +150,7 @@ fn parse(args: &[String]) -> Result<(ExportRequest, bool), Errno> {
     }
     let req = match (command.as_str(), operand) {
         ("publish", Some(path)) => {
+            let password = resolve_password(password_src, prompt_fn, stdin_reader)?;
             let name = name.unwrap_or_else(|| {
                 std::path::Path::new(&path)
                     .file_name()
@@ -81,6 +181,14 @@ fn parse(args: &[String]) -> Result<(ExportRequest, bool), Errno> {
         _ => return Err(Errno::EINVAL),
     };
     Ok((req, json))
+}
+
+fn parse(args: &[String]) -> Result<(ExportRequest, bool), Errno> {
+    parse_with(
+        args,
+        &mut |prompt, max| os_utilities::prompt_password_bounded(prompt, max),
+        &mut || read_password_stream_bounded(io::stdin()),
+    )
 }
 fn sys<T: DeserializeOwned>(call: Call) -> Result<T, Errno> {
     let value = os_posix::batch(&[call])
@@ -273,8 +381,86 @@ mod tests {
             vec!["publish", "--seconds"],
             vec!["revoke"],
             vec!["status", "--rw", "42"],
+            vec!["publish", "--password", "secret", "/tmp"],
+            vec!["publish", "--password-prompt", "--password-file", "-", "/tmp"],
+            vec!["publish", "--password-file", "/tmp"],
         ] {
             assert!(parse(&args.into_iter().map(str::to_owned).collect::<Vec<_>>()).is_err());
         }
+    }
+
+    #[test]
+    fn publish_password_prompt_and_password_file() {
+        // 1. `--password-prompt` uses bounded prompt callback (never argv).
+        let args = ["publish", "--password-prompt", "/srv/share"].map(str::to_owned);
+        let (req, _) = parse_with(
+            &args,
+            &mut |prompt, max| {
+                assert!(prompt.contains("password"));
+                assert_eq!(max, MAX_SHARE_PASSWORD_BYTES);
+                Ok(Zeroizing::new("prompt-secret".into()))
+            },
+            &mut || unreachable!(),
+        )
+        .unwrap();
+        assert!(matches!(
+            req,
+            ExportRequest::Publish {
+                password: Some(ref p),
+                ..
+            } if p == "prompt-secret"
+        ));
+
+        // 2. `--password-file -` reads bounded secret from stdin stream and trims single trailing CRLF.
+        let args_stdin = ["publish", "--password-file", "-", "/srv/share"].map(str::to_owned);
+        let (req, _) = parse_with(
+            &args_stdin,
+            &mut |_, _| unreachable!(),
+            &mut || read_password_stream_bounded(&b"stdin-secret\r\n"[..]),
+        )
+        .unwrap();
+        assert!(matches!(
+            req,
+            ExportRequest::Publish {
+                password: Some(ref p),
+                ..
+            } if p == "stdin-secret"
+        ));
+
+        // 3. `--password-file PATH` reads secret from disk and rejects > 256 bytes.
+        let dir = std::env::temp_dir().join(format!("os-exportctl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok_file = dir.join("ok.pw");
+        std::fs::write(&ok_file, "file-secret-42\n").unwrap();
+        let args_file = [
+            "publish".to_string(),
+            "--password-file".to_string(),
+            ok_file.to_string_lossy().into_owned(),
+            "/srv/share".to_string(),
+        ];
+        let (req, _) = parse_with(&args_file, &mut |_, _| unreachable!(), &mut || unreachable!())
+            .unwrap();
+        assert!(matches!(
+            req,
+            ExportRequest::Publish {
+                password: Some(ref p),
+                ..
+            } if p == "file-secret-42"
+        ));
+
+        let big_file = dir.join("big.pw");
+        std::fs::write(&big_file, "x".repeat(MAX_SHARE_PASSWORD_BYTES + 1)).unwrap();
+        let args_big = [
+            "publish".to_string(),
+            "--password-file".to_string(),
+            big_file.to_string_lossy().into_owned(),
+            "/srv/share".to_string(),
+        ];
+        assert_eq!(
+            parse_with(&args_big, &mut |_, _| unreachable!(), &mut || unreachable!()),
+            Err(Errno::E2BIG)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -125,7 +125,7 @@ impl AttemptRecord {
             || self.node_lease_id == 0
             || !matches!(
                 self.state.as_str(),
-                "claimed" | "running" | "succeeded" | "failed" | "aborted"
+                "claimed" | "running" | "succeeded" | "failed" | "aborted" | "canceled"
             )
         {
             return Err(ClusterError::because(

@@ -17,7 +17,10 @@ mod runtime {
     use abi::socket::{SOCK_CLOEXEC, SOCK_NONBLOCK};
     use abi::{Call, Creds, Errno, Error};
     use os_posix::socket::{UnixDatagram, UnixListener, UnixStream};
-    use os_services::netd::{ClientSession, HostConnector, MAX_CLIENTS, NetdIo};
+    use os_services::netd::{
+        ClientSession, HostConnector, MAX_PENDING_HELLOS, NetdIo, can_accept_hello,
+        service_sessions,
+    };
     use std::path::Path;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -127,15 +130,13 @@ mod runtime {
         subs.extend_from_slice(&entry);
     }
 
-    fn poll_wait(listener_fd: u32, accept_room: bool, sessions: &[ClientSession<WasiUnixStream>]) {
+    fn poll_wait(listener_fd: u32, sessions: &[ClientSession<WasiUnixStream>]) {
         let mut subs = Vec::with_capacity(48 * (2 + sessions.len() * 4));
         let mut count = 0u32;
         push_clock_sub(&mut subs, 0, POLL_TIMEOUT_NS);
         count += 1;
-        if accept_room {
-            push_fd_sub(&mut subs, 1, 1, listener_fd);
-            count += 1;
-        }
+        push_fd_sub(&mut subs, 1, 1, listener_fd);
+        count += 1;
         for (idx, sess) in sessions.iter().enumerate() {
             let interest = sess.poll_interest();
             let base = (idx as u64 + 1) << 8;
@@ -211,27 +212,24 @@ mod runtime {
         let mut sessions: Vec<ClientSession<WasiUnixStream>> = Vec::new();
 
         while STOP.load(Ordering::SeqCst) == 0 {
-            while sessions.len() < MAX_CLIENTS {
+            for _ in 0..MAX_PENDING_HELLOS {
                 match listener.accept_flags(SOCK_NONBLOCK | SOCK_CLOEXEC) {
                     Ok((socket, peer)) => {
-                        sessions.push(ClientSession::new(WasiUnixStream(socket), peer));
+                        if can_accept_hello(&sessions, peer.uid) {
+                            sessions.push(ClientSession::new(WasiUnixStream(socket), peer));
+                        }
                     }
                     Err(Errno::EAGAIN | Errno::EINTR) => break,
                     Err(e) => return Err(e.into()),
                 }
             }
 
-            let active = sessions.iter().filter(|s| s.is_active_stream()).count() as u32;
-            sessions.retain_mut(|sess| sess.step(&mut connector, active));
+            service_sessions(&mut sessions, &mut connector, std::time::Instant::now());
 
             if STOP.load(Ordering::SeqCst) != 0 {
                 break;
             }
-            poll_wait(
-                listener.as_raw_fd(),
-                sessions.len() < MAX_CLIENTS,
-                &sessions,
-            );
+            poll_wait(listener.as_raw_fd(), &sessions);
         }
 
         let _ = std::fs::remove_file(NETD_SOCK);

@@ -34,7 +34,8 @@ pub mod volume;
 pub mod ws_ctl;
 
 pub use contract::{
-    cowfs_ioctl, fs_magic, loop_ioctl, mount_flags, statfs_flags, umount_flags, unshare_flags,
+    cowfs_ioctl, dm_ioctl, fs_magic, loop_ioctl, mount_flags, statfs_flags, umount_flags,
+    unshare_flags,
 };
 pub use gui::gui_ioctl;
 pub use overlay::tun_ioctl;
@@ -66,6 +67,7 @@ pub enum Errno {
     EFBIG,
     ENOSPC,
     EROFS,
+    ESPIPE,
     EMLINK,
     EPIPE,
     ERANGE,
@@ -127,6 +129,7 @@ impl Errno {
             EFBIG => "File too large",
             ENOSPC => "No space left on device",
             EROFS => "Read-only file system",
+            ESPIPE => "Illegal seek",
             EMLINK => "Too many links",
             EPIPE => "Broken pipe",
             ERANGE => "Numerical result out of range",
@@ -203,6 +206,7 @@ pub const S_IFMT: u32 = 0o170_000;
 pub const S_IFREG: u32 = 0o100_000;
 pub const S_IFDIR: u32 = 0o040_000;
 pub const S_IFLNK: u32 = 0o120_000;
+pub const S_IFIFO: u32 = 0o010_000;
 pub const S_IFCHR: u32 = 0o020_000;
 pub const S_IFSOCK: u32 = 0o140_000;
 /// ... and its special and permission bits.
@@ -521,6 +525,9 @@ impl Stat {
     }
     pub fn is_device(&self) -> bool {
         self.kind() == S_IFCHR
+    }
+    pub fn is_fifo(&self) -> bool {
+        self.kind() == S_IFIFO
     }
     pub fn is_socket(&self) -> bool {
         self.kind() == S_IFSOCK
@@ -981,7 +988,7 @@ pub enum InitAction {
 /// A system call. Paths are absolute, as user space makes them from its working directory;
 /// the kernel resolves them, `..` and links included, as Linux does.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Call {
     /// Who the process is.
     Getcreds,
@@ -1594,6 +1601,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn call_rejects_unknown_fields() {
+        assert!(serde_json::from_str::<Call>(r#"{"stat":{"path":"/","extra":true}}"#).is_err());
+        assert!(serde_json::from_str::<Call>(r#"{"stat":{"path":"/"}}"#).is_ok());
+    }
+
+    #[test]
     fn calls_and_results_go_as_json_user_space_and_the_kernel_both_read() {
         let batch = Batch {
             calls: vec![
@@ -1742,18 +1755,6 @@ mod tests {
         }
         assert_eq!(OS_FD_ROOT, 0x7fff_fffd);
         assert_eq!(OS_FD_CWD, 0x7fff_fffe);
-
-        // Legacy 7-field StatFs payloads still deserialize cleanly with zeroed L2 metadata.
-        let legacy: StatFs = serde_json::from_str(
-            r#"{"bsize":4096,"blocks":100,"bfree":80,"bavail":80,"files":50,"ffree":40,"namelen":255}"#,
-        )
-        .unwrap();
-        assert_eq!(legacy.f_type, 0);
-        assert_eq!(legacy.frsize, 0);
-        assert_eq!(legacy.fsid, 0);
-        assert_eq!(legacy.flags, 0);
-        assert_eq!(legacy.fstype, "");
-        assert_eq!(legacy.to_raw().f_frsize, 4096);
 
         let full = StatFs {
             f_type: fs_magic::TMPFS_MAGIC,

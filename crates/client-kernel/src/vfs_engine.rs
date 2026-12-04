@@ -15,7 +15,7 @@ use crate::mounts::{Grant, errno_code};
 
 use crate::{INIT, Kernel};
 use abi::accelerator::{self, Operation, PathAt, Submit};
-use abi::contract::{cowfs_ioctl, loop_ioctl, mount_flags, umount_flags, unshare_flags};
+use abi::contract::{cowfs_ioctl, dm_ioctl, loop_ioctl, mount_flags, umount_flags, unshare_flags};
 use abi::{
     Batch, Bytes, Call, Dirent, Errno, FICLONE, FdRef, LocalExecutable, OS_FD_CWD, OS_FD_ROOT,
     Return, Time,
@@ -27,14 +27,21 @@ use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
-use vfs::devfs::{DefaultDeviceBackend, DevPtsFs, DevTmpFs, DeviceBackend};
+use std::sync::Arc;
+use vfs::cgroupfs::{CgroupBridge, CgroupDirInfo, CgroupFs};
+use vfs::debugfs::new_debugfs;
+use vfs::devfs::{DevPtsFs, DevTmpFs, DeviceBackend};
+use vfs::dmcrypt::{DmCryptDeviceBackend, DmCryptRegistry};
 use vfs::guidev::{GuiDeviceBackend, GuiDeviceRegistry};
 use vfs::imagefs::{
     BlobStore, BuildAssetSizes, ImageEntry, ImageFs, ImageNodeKind, MemoryBlobStore,
 };
 use vfs::loopdev::{LoopDeviceBackend, LoopRegistry, parse_loop_device_path, parse_loop_rdev};
 use vfs::memfs::MemFs;
+use vfs::mqueue::MqueueFs;
 use vfs::procfs::{ProcDynamicEntry, ProcFs, ProcProvider};
+use vfs::securityfs::new_securityfs;
+use vfs::sysfs::{RegistrySysFsProvider, new_sysfs};
 use vfs::tundev::{TunDeviceBackend, TunPolicy, TunRegistry};
 use vfs::vblk::{
     CowfsMountOptions, VblkDeviceBackend, VblkRegistry, is_cowfs_or_blk_ioctl,
@@ -46,7 +53,6 @@ use vfs::{
     ProviderState, RenameFlags, SeekFrom, SetAttr, StartAnchor, Timespec, Vfs, XattrFlags,
     check_component, format_mountinfo, now_or_never,
 };
-use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
 const MAX_USER_MOUNTS: usize = 16;
@@ -136,6 +142,7 @@ pub(crate) fn wasi_errno_num(errno: Errno) -> i32 {
         Errno::EPROTOTYPE => 67,
         Errno::ERANGE => 68,
         Errno::EROFS => 69,
+        Errno::ESPIPE => 70,
         Errno::ESRCH => 71,
         Errno::ESTALE => 72,
         Errno::ETIMEDOUT => 73,
@@ -220,29 +227,12 @@ fn emit_mounts_changed(session_id: &str, generation: u64) {
     }
 }
 
-/// Device backend using browser/Node WebCrypto (`crypto.getRandomValues`) when present.
 #[derive(Clone, Default)]
-pub(crate) struct JsDeviceBackend {
-    fallback: DefaultDeviceBackend,
-}
+pub(crate) struct JsDeviceBackend;
 
 impl DeviceBackend for JsDeviceBackend {
     fn fill_random(&self, buf: &mut [u8]) -> vfs::Result<()> {
-        let global = js_sys::global();
-        if let Ok(crypto) = js_sys::Reflect::get(&global, &"crypto".into())
-            && let Ok(func) = js_sys::Reflect::get(&crypto, &"getRandomValues".into())
-                .and_then(|v| v.dyn_into::<js_sys::Function>())
-        {
-            for chunk in buf.chunks_mut(65536) {
-                let arr = js_sys::Uint8Array::new_with_length(chunk.len() as u32);
-                if func.call1(&crypto, &arr).is_err() {
-                    return self.fallback.fill_random(buf);
-                }
-                arr.copy_to(chunk);
-            }
-            return Ok(());
-        }
-        self.fallback.fill_random(buf)
+        crate::fill_csprng_bytes(buf)
     }
 }
 
@@ -531,11 +521,20 @@ fn proc_is_remote_ino(ino: u64) -> bool {
 }
 
 fn proc_is_local_only_root_child(name: &str) -> bool {
-    name == "mounts"
-        || name == "self"
-        || name == "uptime"
-        || name == "cmdline"
-        || name.parse::<u32>().is_ok_and(|pid| pid.to_string() == name)
+    matches!(
+        name,
+        "mounts"
+            | "self"
+            | "uptime"
+            | "cmdline"
+            | "filesystems"
+            | "version"
+            | "meminfo"
+            | "cpuinfo"
+            | "stat"
+            | "loadavg"
+            | "sys"
+    ) || name.parse::<u32>().is_ok_and(|pid| pid.to_string() == name)
 }
 
 fn proc_is_remote_job_id(name: &str) -> bool {
@@ -551,6 +550,7 @@ fn proc_file_type_from_mode(mode: u32) -> FileType {
         abi::S_IFLNK => FileType::Symlink,
         abi::S_IFCHR => FileType::CharDevice,
         abi::S_IFSOCK => FileType::Socket,
+        abi::S_IFIFO => FileType::Fifo,
         _ => FileType::File,
     }
 }
@@ -1503,12 +1503,25 @@ pub(crate) struct BootVfsOptions {
     pub(crate) extension_images: Vec<String>,
     #[serde(default, alias = "root_template")]
     pub(crate) root_template: Option<String>,
+    /// Optional Stage 1 `Kind::Initramfs` manifest JSON for booting via real `/init` -> `switch_root` (`WEB-R3-P1-02`).
+    #[serde(default)]
+    pub(crate) initramfs: Option<String>,
+    #[serde(default, alias = "execute_stage1_init")]
+    pub(crate) execute_stage1_init: bool,
     #[serde(default, alias = "bind_mounts")]
     pub(crate) bind_mounts: Vec<ServiceBindSpec>,
     #[serde(default, alias = "boot_entry")]
     pub(crate) boot_entry: Option<String>,
     #[serde(default, alias = "cmdline_override")]
     pub(crate) cmdline_override: Option<String>,
+    /// Direct BLS entry payload (e.g., an online Cloud Boot Preset not yet saved in local ESP).
+    #[serde(default, alias = "boot_entry_override")]
+    pub(crate) boot_entry_override: Option<abi::boot::BlsEntry>,
+    /// Optional explicit Cloud volume ID / tenant hint for `cowfs:sr:...` / `oci:sr:...` boots.
+    #[serde(default, alias = "cloud_volume_id")]
+    pub(crate) cloud_volume_id: Option<String>,
+    #[serde(default, alias = "cloud_tenant")]
+    pub(crate) cloud_tenant: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1776,6 +1789,7 @@ pub(crate) struct ProcessVfsMeta {
     // A manager-spawned child may consume its grant on its next verified exec only.
     pub(crate) pending_unit: Option<bool>,
     pub(crate) unit_image: Option<&'static str>,
+    pub(crate) verified_builtin_app: Option<&'static str>,
     pub(crate) verified_mounts_image: bool,
     pub(crate) verified_settings_image: bool,
     pub(crate) verified_preview_image: bool,
@@ -1849,6 +1863,7 @@ impl ProcessVfsMeta {
             supervisor: false,
             pending_unit: None,
             unit_image: None,
+            verified_builtin_app: None,
             verified_mounts_image: false,
             verified_settings_image: false,
             verified_preview_image: false,
@@ -2092,6 +2107,13 @@ pub(crate) struct VfsRuntime {
         Rc<cowfs::CowFs<crate::cowfs_bridge::JsCowfsStore, crate::cowfs_bridge::JsCowfsStore>>,
     >,
     pub(crate) root_dirty_guard: Option<crate::cowfs_bridge::DirtyFlushGuard>,
+    pub(crate) esp_cowfs: Option<
+        Rc<cowfs::CowFs<crate::cowfs_bridge::JsCowfsStore, crate::cowfs_bridge::JsCowfsStore>>,
+    >,
+    pub(crate) esp_mount_read_only: bool,
+    pub(crate) esp_dirty_guard: Option<crate::cowfs_bridge::DirtyFlushGuard>,
+    pub(crate) active_boot_entry: Option<abi::boot::ActiveBootEntry>,
+    pub(crate) stage1_failure: Option<abi::boot::Stage1Failure>,
     pub(crate) mounted_root: Option<crate::boot_stage::MountedRootInfo>,
     pub(crate) boot_profile: crate::boot_stage::BootProfile,
     pub(crate) boot_stage: crate::boot_stage::BootStage,
@@ -2102,6 +2124,7 @@ pub(crate) struct VfsRuntime {
     pub(crate) dev_pts: Rc<DevPtsFs<JsDeviceBackend>>,
     pub(crate) vblk: Rc<VblkRegistry>,
     pub(crate) loop_reg: Rc<LoopRegistry>,
+    pub(crate) dm_reg: Arc<DmCryptRegistry>,
     pub(crate) cowfs_ctx: Rc<RefCell<CowfsMountContext>>,
     pub(crate) stage1_fs_weak: std::rc::Weak<MemFs>,
     pub(crate) stage1_reclaimed_entries: usize,
@@ -2204,7 +2227,11 @@ fn default_asset_sizes() -> BuildAssetSizes {
 }
 
 type SeatDevFs = DevTmpFs<
-    TunDeviceBackend<GuiDeviceBackend<LoopDeviceBackend<VblkDeviceBackend<JsDeviceBackend>>>>,
+    TunDeviceBackend<
+        GuiDeviceBackend<
+            DmCryptDeviceBackend<LoopDeviceBackend<VblkDeviceBackend<JsDeviceBackend>>>,
+        >,
+    >,
 >;
 
 type ConstructedVfs = (
@@ -2213,16 +2240,49 @@ type ConstructedVfs = (
     Rc<DevPtsFs<JsDeviceBackend>>,
     Rc<VblkRegistry>,
     Rc<LoopRegistry>,
+    Arc<DmCryptRegistry>,
     Rc<RefCell<CowfsMountContext>>,
     std::rc::Weak<MemFs>,
     FsId,
     HashMap<u64, String>,
 );
 
+struct DmCryptArchiveReader(std::sync::Arc<vfs::dmcrypt::DmCryptDevice>);
+
+impl cowtree::archive::ArchiveReader for DmCryptArchiveReader {
+    fn size(&self) -> vfs::BoxFuture<'_, u64> {
+        let sz = self.0.data_size();
+        Box::pin(async move { Ok(sz) })
+    }
+
+    fn read_at<'a>(&'a self, offset: u64, len: usize) -> vfs::BoxFuture<'a, Vec<u8>> {
+        Box::pin(async move {
+            if len == 0 {
+                return Ok(Vec::new());
+            }
+            let mut buf = vec![0u8; len];
+            let mut done = 0usize;
+            while done < len {
+                let n = self
+                    .0
+                    .read_at(offset.saturating_add(done as u64), &mut buf[done..])
+                    .await?;
+                if n == 0 {
+                    buf.truncate(done);
+                    break;
+                }
+                done += n;
+            }
+            Ok(buf)
+        })
+    }
+}
+
 fn register_cowfs_mounter(
     factory: &vfs::DefaultFilesystemFactory,
     vblk: Rc<VblkRegistry>,
     loop_reg: Rc<LoopRegistry>,
+    dm_reg: Arc<DmCryptRegistry>,
     cowfs_ctx: Rc<RefCell<CowfsMountContext>>,
     devfs: Rc<crate::remote_volume_bridge::BrowserDevFs>,
     state: Rc<RefCell<crate::State>>,
@@ -2231,6 +2291,7 @@ fn register_cowfs_mounter(
     factory.register_async_system_mounter(vfs::FsType::Cowfs, move |cred, source, flags, data| {
         let vblk = Rc::clone(&vblk);
         let loop_reg = Rc::clone(&loop_reg);
+        let dm_reg = Arc::clone(&dm_reg);
         let cowfs_ctx = Rc::clone(&cowfs_ctx);
         let devfs = Rc::clone(&devfs);
         let state = Rc::clone(&state);
@@ -2308,6 +2369,41 @@ fn register_cowfs_mounter(
                         .with_ceilings(true, false)
                         .with_volume_device(dev)
                         .with_on_release(move || drop(loop_guard)),
+                );
+                return Ok(vfs::MountedFs {
+                    backing,
+                    root,
+                    root_in_fs: "/".to_string(),
+                });
+            }
+
+            // 1b. Read-only `.cowpack` (`OSCOWA1`) dm-crypt archive mount (`/dev/mapper/<name>`, `BOOT-R3-P1-02`).
+            if let Some(dm_name) = vfs::dmcrypt::parse_dm_device_path(&source) {
+                if !ro {
+                    return Err(Errno::EROFS);
+                }
+                let (dm_dev, dm_guard) = dm_reg.acquire_mount(dm_name, false)?;
+                let reader = Rc::new(DmCryptArchiveReader(dm_dev));
+                let clock: cowfs::CowFsClock = Rc::new(crate::cowfs_bridge::now_timespec);
+                let cfg = cowfs::CowFsConfig::local_browser(clock)
+                    .with_arena(cowtree::ArenaConfig::fixed_32mib())
+                    .with_subvol(&opts.subvol);
+                let fs = match cowfs::open_archive_cowfs(reader, format!("dm:{dm_name}"), cfg).await
+                {
+                    Ok(f) => Rc::new(f),
+                    Err(e) => {
+                        drop(dm_guard);
+                        return Err(e);
+                    }
+                };
+                let root = fs.root();
+                let dev: Rc<dyn vfs::vblk::VolumeDevice> =
+                    Rc::new(cowfs::CowFsVolumeDevice::from_mounted(Rc::clone(&fs)));
+                let backing = Rc::new(
+                    MountBacking::new(fs as Rc<dyn Filesystem>, vfs::FsType::Cowfs)
+                        .with_ceilings(true, false)
+                        .with_volume_device(dev)
+                        .with_on_release(move || drop(dm_guard)),
                 );
                 return Ok(vfs::MountedFs {
                     backing,
@@ -2501,6 +2597,91 @@ fn register_cowfs_mounter(
     });
 }
 
+struct BrowserCgroupBridge {
+    state: Rc<RefCell<crate::State>>,
+}
+
+impl BrowserCgroupBridge {
+    fn new(state: Rc<RefCell<crate::State>>) -> Self {
+        Self { state }
+    }
+}
+
+impl CgroupBridge for BrowserCgroupBridge {
+    fn stat_cgroup(&self, path: &str) -> vfs::Result<CgroupDirInfo> {
+        let st = self.state.borrow();
+        let snap = st.table.cgroup_snapshot(path).map_err(|e| e.errno)?;
+        Ok(CgroupDirInfo {
+            path: snap.path,
+            owner_uid: snap.owner_uid,
+            controllers: snap.controllers,
+            pids_current: snap.pids_current,
+            pids_max: snap.pids_max,
+            memory_current: snap.memory_current,
+            memory_max: snap.memory_max,
+            io_max: snap.io_max,
+            cpu_max: snap.cpu_max,
+            cpu_weight: snap.cpu_weight,
+            frozen: snap.frozen,
+            devices_allow: snap.devices_allow,
+            devices_deny: snap.devices_deny,
+            direct_pids: snap.direct_pids,
+            subtree_populated: snap.subtree_populated,
+        })
+    }
+
+    fn subtree_control(&self, path: &str) -> vfs::Result<String> {
+        Ok(self
+            .state
+            .borrow()
+            .table
+            .cgroup_snapshot(path)
+            .map_err(|e| e.errno)?
+            .subtree_control)
+    }
+
+    fn list_children(&self, path: &str) -> vfs::Result<Vec<String>> {
+        self.state
+            .borrow()
+            .table
+            .cgroup_children(path)
+            .map_err(|e| e.errno)
+    }
+
+    fn create_cgroup(&self, cred: &Cred, path: &str) -> vfs::Result<()> {
+        self.state
+            .borrow_mut()
+            .table
+            .cgroup_create(&cred.identity, None, path, None, None)
+            .map_err(|e| e.errno)
+    }
+
+    fn remove_cgroup(&self, cred: &Cred, path: &str) -> vfs::Result<()> {
+        self.state
+            .borrow_mut()
+            .table
+            .cgroup_remove(&cred.identity, path)
+            .map_err(|e| e.errno)
+    }
+
+    fn set_control(&self, cred: &Cred, path: &str, key: &str, value: &str) -> vfs::Result<()> {
+        self.state
+            .borrow_mut()
+            .table
+            .cgroup_set_with_revocations(&cred.identity, path, key, value, crate::now_secs())
+            .map(|_| ())
+            .map_err(|e| e.errno)
+    }
+
+    fn attach_pid(&self, cred: &Cred, pid: u32, path: &str) -> vfs::Result<()> {
+        self.state
+            .borrow_mut()
+            .table
+            .cgroup_attach(&cred.identity, pid, path)
+            .map_err(|e| e.errno)
+    }
+}
+
 async fn construct_vfs(
     instance_id: &str,
     cloud_mount: Rc<CloudMountDriver>,
@@ -2511,6 +2692,7 @@ async fn construct_vfs(
     let factory = Rc::new(vfs::DefaultFilesystemFactory::new(Rc::new(js_now_timespec)));
     let vblk = Rc::new(VblkRegistry::new());
     let loop_reg = Rc::new(LoopRegistry::new());
+    let dm_reg = Arc::new(DmCryptRegistry::new());
     let cowfs_ctx = Rc::new(RefCell::new(CowfsMountContext::default()));
     // Stage 1 local `tmpfs` `/` seeded with FHS mountpoints, merged-`/usr` symlinks, and
     // local `/etc/{passwd,group,shadow,sudoers}` (ZERO RootCloudDriver, ZERO network RPCs!).
@@ -2712,26 +2894,189 @@ async fn construct_vfs(
         Box::new(js_now_timespec),
         TunDeviceBackend::new(
             GuiDeviceBackend::new(
-                LoopDeviceBackend::new(
-                    (*loop_reg).clone(),
-                    VblkDeviceBackend::new(JsDeviceBackend::default()),
+                DmCryptDeviceBackend::new(
+                    Arc::clone(&dm_reg),
+                    LoopDeviceBackend::new(
+                        (*loop_reg).clone(),
+                        VblkDeviceBackend::with_registry(JsDeviceBackend, Rc::clone(&vblk)),
+                    ),
                 ),
                 GuiDeviceRegistry::new(
                     Rc::new(crate::gui_bridge::BrowserGuiSink::new(gui_pinned_fds)),
                     Rc::clone(&cloud_mount.active_pid),
                 ),
             ),
-            tun_reg,
+            tun_reg.clone(),
         ),
     ));
     dev_fs.register_gui_devices()?;
     dev_fs.register_loop_devices()?;
     loop_reg.attach_devfs(Rc::clone(&dev_fs) as Rc<dyn vfs::loopdev::LoopNodeManager>);
+    dev_fs.register_dm_devices()?;
+    dm_reg.attach_devfs(Rc::clone(&dev_fs) as Rc<dyn vfs::dmcrypt::DmNodeManager>);
     dev_fs.register_tun_device()?;
+
+    // 2b. `/sys` (`SysFs` backed by live `vblk`/`loop`/`dm`/`tun` registries) and `/sys/fs/cgroup`
+    // (`CgroupFs` backed by live `LocalProcessTable` cgroup v2 hierarchy).
+    {
+        let sys_provider = RegistrySysFsProvider::new()
+            .with_vblk(Rc::clone(&vblk))
+            .with_loop((*loop_reg).clone())
+            .with_dm(Arc::clone(&dm_reg))
+            .with_tun(Rc::clone(&tun_reg));
+        let cg_bridge: Rc<dyn CgroupBridge> = Rc::new(BrowserCgroupBridge::new(Rc::clone(&state)));
+
+        let sys_provider_mounter = sys_provider.clone();
+        factory.register_system_mounter(vfs::FsType::SysFs, move |_cred, _src, _flags, _data| {
+            let fs = Rc::new(new_sysfs(
+                FsId("sysfs".to_string()),
+                Timespec::from(js_now_timespec()),
+                sys_provider_mounter.clone(),
+            ));
+            let root = fs.root();
+            Ok(vfs::MountedFs {
+                backing: Rc::new(MountBacking::new(fs, vfs::FsType::SysFs)),
+                root,
+                root_in_fs: "/".to_string(),
+            })
+        });
+        let cg_bridge_mounter = Rc::clone(&cg_bridge);
+        factory.register_system_mounter(
+            vfs::FsType::Cgroup2,
+            move |_cred, _src, _flags, _data| {
+                let fs = Rc::new(CgroupFs::new(
+                    FsId("cgroup2".to_string()),
+                    Timespec::from(js_now_timespec()),
+                    Rc::clone(&cg_bridge_mounter),
+                ));
+                let root = fs.root();
+                Ok(vfs::MountedFs {
+                    backing: Rc::new(MountBacking::new(fs, vfs::FsType::Cgroup2)),
+                    root,
+                    root_in_fs: "/".to_string(),
+                })
+            },
+        );
+        let km_mounter = vfs.kern_mounts().clone();
+        factory.register_system_mounter(vfs::FsType::DebugFs, move |_cred, _src, _flags, _data| {
+            let fs = Rc::new(new_debugfs(
+                FsId("debugfs".to_string()),
+                Timespec::from(js_now_timespec()),
+                Some(km_mounter.clone()),
+            ));
+            let root = fs.root();
+            Ok(vfs::MountedFs {
+                backing: Rc::new(MountBacking::new(fs, vfs::FsType::DebugFs)),
+                root,
+                root_in_fs: "/".to_string(),
+            })
+        });
+
+        let sys_fs = Rc::new(new_sysfs(FsId("sysfs".to_string()), mounted_at, sys_provider));
+        let sys_backing = Rc::new(MountBacking::new(
+            sys_fs as Rc<dyn Filesystem>,
+            vfs::FsType::SysFs,
+        ));
+        vfs.mount_on_namespace(
+            &sys_ns,
+            &root_cred,
+            sys_backing,
+            None,
+            "sysfs",
+            "/sys",
+            MountFlags {
+                nosuid: true,
+                nodev: true,
+                noexec: true,
+                ..MountFlags::default()
+            },
+            mount_flags::MS_NOSUID | mount_flags::MS_NODEV | mount_flags::MS_NOEXEC,
+            None,
+        )
+        .await?;
+
+        let cg_fs = Rc::new(CgroupFs::new(
+            FsId("cgroup2".to_string()),
+            mounted_at,
+            cg_bridge,
+        ));
+        let cg_backing = Rc::new(MountBacking::new(
+            cg_fs as Rc<dyn Filesystem>,
+            vfs::FsType::Cgroup2,
+        ));
+        vfs.mount_on_namespace(
+            &sys_ns,
+            &root_cred,
+            cg_backing,
+            None,
+            "cgroup2",
+            "/sys/fs/cgroup",
+            MountFlags {
+                nosuid: true,
+                nodev: true,
+                noexec: true,
+                ..MountFlags::default()
+            },
+            mount_flags::MS_NOSUID | mount_flags::MS_NODEV | mount_flags::MS_NOEXEC,
+            None,
+        )
+        .await?;
+
+        let sec_fs = Rc::new(new_securityfs(FsId("securityfs".to_string()), mounted_at));
+        let sec_backing = Rc::new(MountBacking::new(
+            sec_fs as Rc<dyn Filesystem>,
+            vfs::FsType::SecurityFs,
+        ));
+        vfs.mount_on_namespace(
+            &sys_ns,
+            &root_cred,
+            sec_backing,
+            None,
+            "securityfs",
+            "/sys/kernel/security",
+            MountFlags {
+                nosuid: true,
+                nodev: true,
+                noexec: true,
+                ..MountFlags::default()
+            },
+            mount_flags::MS_NOSUID | mount_flags::MS_NODEV | mount_flags::MS_NOEXEC,
+            None,
+        )
+        .await?;
+
+        let dbg_fs = Rc::new(new_debugfs(
+            FsId("debugfs".to_string()),
+            mounted_at,
+            Some(vfs.kern_mounts().clone()),
+        ));
+        let dbg_backing = Rc::new(MountBacking::new(
+            dbg_fs as Rc<dyn Filesystem>,
+            vfs::FsType::DebugFs,
+        ));
+        vfs.mount_on_namespace(
+            &sys_ns,
+            &root_cred,
+            dbg_backing,
+            None,
+            "debugfs",
+            "/sys/kernel/debug",
+            MountFlags {
+                nosuid: true,
+                nodev: true,
+                noexec: true,
+                ..MountFlags::default()
+            },
+            mount_flags::MS_NOSUID | mount_flags::MS_NODEV | mount_flags::MS_NOEXEC,
+            None,
+        )
+        .await?;
+    }
     register_cowfs_mounter(
         &factory,
         Rc::clone(&vblk),
         Rc::clone(&loop_reg),
+        Arc::clone(&dm_reg),
         Rc::clone(&cowfs_ctx),
         Rc::clone(&dev_fs),
         Rc::clone(&state),
@@ -2809,6 +3154,67 @@ async fn construct_vfs(
         None,
     )
     .await?;
+
+    // `/dev/shm` (`tmpfs` `01777`) & `/dev/mqueue` (`mqueue` `01777`).
+    {
+        let shm_fs = Rc::new(MemFs::new(
+            FsId("tmpfs:shm".to_string()),
+            90,
+            0,
+            0,
+            0o1777,
+            Box::new(js_now_timespec),
+        ));
+        let shm_root = shm_fs.root();
+        let _ = shm_fs
+            .setattr(
+                &root_cred,
+                &shm_root,
+                &SetAttr {
+                    mode: Some(0o1777),
+                    ..SetAttr::default()
+                },
+            )
+            .await;
+        vfs.mount_on_namespace(
+            &sys_ns,
+            &root_cred,
+            Rc::new(MountBacking::new(shm_fs, vfs::FsType::TmpFs)),
+            None,
+            "tmpfs",
+            "/dev/shm",
+            MountFlags {
+                nosuid: true,
+                nodev: true,
+                ..MountFlags::default()
+            },
+            mount_flags::MS_NOSUID | mount_flags::MS_NODEV,
+            None,
+        )
+        .await?;
+
+        let mq_fs = Rc::new(MqueueFs::new(FsId("mqueue".to_string()), mounted_at));
+        vfs.mount_on_namespace(
+            &sys_ns,
+            &root_cred,
+            Rc::new(MountBacking::new(
+                mq_fs as Rc<dyn Filesystem>,
+                vfs::FsType::Mqueue,
+            )),
+            None,
+            "mqueue",
+            "/dev/mqueue",
+            MountFlags {
+                nosuid: true,
+                nodev: true,
+                noexec: true,
+                ..MountFlags::default()
+            },
+            mount_flags::MS_NOSUID | mount_flags::MS_NODEV | mount_flags::MS_NOEXEC,
+            None,
+        )
+        .await?;
+    }
 
     // 4. Instance-local `/run`, `/tmp` (`01777` sticky tmpfs, Contract §2.1), `/mnt/local`,
     // `/mnt/shared`, `/opt/private` (`MemFs` tmpfs carriers).
@@ -2902,6 +3308,7 @@ async fn construct_vfs(
         dev_pts,
         vblk,
         loop_reg,
+        dm_reg,
         cowfs_ctx,
         stage1_fs_weak,
         usr_fs_id,
@@ -2962,6 +3369,7 @@ impl VfsRuntime {
             dev_pts,
             vblk,
             loop_reg,
+            dm_reg,
             cowfs_ctx,
             stage1_fs_weak,
             usr_fs_id,
@@ -2979,6 +3387,11 @@ impl VfsRuntime {
             extra_cloud_mounts: HashMap::new(),
             root_cowfs: None,
             root_dirty_guard: None,
+            esp_cowfs: None,
+            esp_mount_read_only: false,
+            esp_dirty_guard: None,
+            active_boot_entry: None,
+            stage1_failure: None,
             mounted_root: None,
             boot_profile: crate::boot_stage::BootProfile::default(),
             boot_stage: crate::boot_stage::BootStage::Stage1,
@@ -2989,6 +3402,7 @@ impl VfsRuntime {
             dev_pts,
             vblk,
             loop_reg,
+            dm_reg,
             cowfs_ctx,
             stage1_fs_weak,
             stage1_reclaimed_entries: 0,
@@ -3030,8 +3444,7 @@ impl VfsRuntime {
         }
         let seq = self.next_exec_ticket;
         self.next_exec_ticket = self.next_exec_ticket.wrapping_add(1).max(1);
-        let rand_bits = js_sys::Math::random().to_bits();
-        let ticket = format!("xt:{seq}:{rand_bits:016x}");
+        let ticket = format!("xt:{seq}:{}", crate::random_hex(16)?);
         self.exec_tickets.insert(ticket.clone(), entry);
         Ok(ticket)
     }
@@ -3919,6 +4332,7 @@ impl Kernel {
             dev_pts,
             vblk,
             loop_reg,
+            dm_reg,
             cowfs_ctx,
             stage1_fs_weak,
             usr_fs_id,
@@ -3941,6 +4355,7 @@ impl Kernel {
             rt.dev_pts = dev_pts;
             rt.vblk = vblk;
             rt.loop_reg = loop_reg;
+            rt.dm_reg = dm_reg;
             rt.cowfs_ctx = cowfs_ctx;
             rt.stage1_fs_weak = stage1_fs_weak;
             rt.stage1_reclaimed_entries = 0;
@@ -6213,7 +6628,7 @@ impl Kernel {
             let (target_uid, mut target_gid, mut target_groups) =
                 if let Some(ref target_user) = grant.user {
                     let acc = self
-                        .resolve_local_user_account(&vfs, target_user)
+                        .with_page_scope(false, self.resolve_local_user_account(&vfs, target_user))
                         .await
                         .map_err(map_errno)?;
                     (acc.uid, acc.gid, acc.groups)
@@ -6222,7 +6637,8 @@ impl Kernel {
                     (id.id, id.group, id.groups.iter().copied().collect())
                 };
             if let Some(ref target_group) = grant.group {
-                let resolved_gid = resolve_local_group_gid(&vfs, target_group)
+                let resolved_gid = self
+                    .with_page_scope(false, resolve_local_group_gid(&vfs, target_group))
                     .await
                     .map_err(map_errno)?;
                 target_gid = resolved_gid;
@@ -6251,7 +6667,36 @@ impl Kernel {
                     .map_err(|e| map_errno(e.errno))?
             };
             crate::revoke_remote_tokens_state(&self.state, revoked).await;
-            let _ = self.proc_set_creds(pid, target_uid, target_gid, target_groups, None, false);
+            let enable_cloud_root_access = {
+                let mut st = self.state.borrow_mut();
+                let ok = st.cloud_root_active
+                    && target_uid != os_core::permissions::GUEST
+                    && st.cloud_session.as_ref().is_some_and(|cs| {
+                        !cs.revoked
+                            && cs.scope.cloud_fs
+                            && (target_uid == cs.local_uid || target_uid == 0)
+                    });
+                if ok {
+                    let host = st
+                        .table
+                        .proc(pid)
+                        .map(|p| p.owner_host.clone())
+                        .unwrap_or_else(|| "browser".into());
+                    let ep = st.account_epoch;
+                    st.proc_account_epoch.insert(pid, ep);
+                    st.table.enable_cloud_root_service_access(&host, pid).is_ok()
+                } else {
+                    false
+                }
+            };
+            let _ = self.proc_set_creds(
+                pid,
+                target_uid,
+                target_gid,
+                target_groups,
+                None,
+                enable_cloud_root_access,
+            );
         }
         {
             let mut rt = self.vfs_rt.borrow_mut();
@@ -6302,6 +6747,7 @@ impl Kernel {
                 supervisor: false,
                 pending_unit: None,
                 unit_image: None,
+                verified_builtin_app: None,
                 verified_mounts_image: false,
                 verified_settings_image: false,
                 verified_preview_image: false,
@@ -6443,6 +6889,7 @@ impl Kernel {
                 if meta.cred.identity.id != uid {
                     meta.supervisor = false;
                     meta.unit_image = None;
+                    meta.verified_builtin_app = None;
                     meta.verified_mounts_image = false;
                     meta.verified_settings_image = false;
                     meta.verified_preview_image = false;
@@ -6596,6 +7043,8 @@ impl Kernel {
             let expected_fs = match (target.as_str(), fstype.as_deref()) {
                 ("/sysroot", Some("cowfs")) => Some(vfs::FsType::Cowfs),
                 ("/sysroot", Some("tmpfs")) => Some(vfs::FsType::TmpFs),
+                ("/sysroot", Some("cloud")) => Some(vfs::FsType::Cloud),
+                ("/sysroot/boot", Some("cowfs")) => Some(vfs::FsType::Cowfs),
                 ("/sysroot/home", Some("cowfs")) => Some(vfs::FsType::Cowfs),
                 ("/sysroot/usr", Some("image")) => Some(vfs::FsType::Image),
                 ("/sysroot/tmp", Some("tmpfs")) => Some(vfs::FsType::TmpFs),
@@ -6610,6 +7059,7 @@ impl Kernel {
                         vfs::FsType::Cowfs => sf.f_type == abi::contract::fs_magic::OS_COWFS_MAGIC,
                         vfs::FsType::Image => sf.f_type == abi::contract::fs_magic::SQUASHFS_MAGIC,
                         vfs::FsType::TmpFs => sf.f_type == abi::contract::fs_magic::TMPFS_MAGIC,
+                        vfs::FsType::Cloud => sf.f_type == abi::contract::fs_magic::OS_CLOUD_MAGIC,
                         _ => false,
                     })
                     .unwrap_or(false);
@@ -6714,6 +7164,8 @@ impl Kernel {
             return Ok(());
         }
         let remount_target = (raw_flags & mount_flags::MS_REMOUNT != 0).then(|| target.clone());
+        let move_onto_root =
+            pid == INIT && (raw_flags & mount_flags::MS_MOVE) != 0 && target == "/";
         self.with_proc_scope(pid, async move {
             vfs.mount(
                 pid,
@@ -6727,6 +7179,14 @@ impl Kernel {
         })
         .await
         .map_err(map_errno)?;
+        // `WEB-R3-P1-02`: transition `boot_stage` from `Stage1` -> `Stage2` strictly when PID 1
+        // completes the real `switch_root` root pivot (`MS_MOVE` onto `"/"`).
+        if move_onto_root {
+            let mut rt = self.vfs_rt.borrow_mut();
+            if rt.boot_stage == crate::boot_stage::BootStage::Stage1 {
+                rt.boot_stage = crate::boot_stage::BootStage::Stage2;
+            }
+        }
         if let Some(ref target) = remount_target {
             let mut rt = self.vfs_rt.borrow_mut();
             if let Some(shared) = rt.shared_user_mounts.get_mut(target) {
@@ -7440,6 +7900,7 @@ impl Kernel {
                         FileType::Symlink => "symlink",
                         FileType::CharDevice => "char",
                         FileType::Socket => "socket",
+                        FileType::Fifo => "fifo",
                         FileType::File => "file",
                     },
                 })
@@ -11434,6 +11895,52 @@ impl Kernel {
                 )
                 .await?;
             return Ok(Value::Null);
+        }
+
+        // 1a-dm. Local `/dev/mapper/control` dm-crypt ioctls (`DM_*`).
+        if matches!(
+            request,
+            dm_ioctl::DM_DEV_CREATE
+                | dm_ioctl::DM_DEV_REMOVE
+                | dm_ioctl::DM_DEV_STATUS
+                | dm_ioctl::DM_LIST_DEVICES
+        ) {
+            struct DmArgGuard(Value);
+            impl Drop for DmArgGuard {
+                fn drop(&mut self) {
+                    if let Some(obj) = self.0.as_object_mut()
+                        && let Some(Value::String(s)) = obj.get_mut("volume_key_b64")
+                    {
+                        zeroize::Zeroize::zeroize(s);
+                    }
+                }
+            }
+            let dm_reg = Arc::clone(&self.vfs_rt.borrow().dm_reg);
+            let mut arg_guard = DmArgGuard(arg);
+            if request == dm_ioctl::DM_DEV_CREATE
+                && let Some(obj) = arg_guard.0.as_object_mut()
+                && let Some(bf) = obj.get("backing_fd").cloned()
+            {
+                let backing_ref: FdRef =
+                    serde_json::from_value(bf).map_err(|_| abi::Error::from(Errno::EINVAL))?;
+                obj.insert(
+                    "backing_fd".to_string(),
+                    json!(parse_fd_ref(backing_ref, fd_refs)?),
+                );
+            }
+            let payload = zeroize::Zeroizing::new(if arg_guard.0.is_null() {
+                Vec::new()
+            } else {
+                serde_json::to_vec(&arg_guard.0).map_err(|_| abi::Error::from(Errno::EINVAL))?
+            });
+            drop(arg_guard);
+            let reply_bytes = dm_reg
+                .ioctl_fd(vfs, pid, raw_fd, request, &payload)
+                .await?;
+            drop(payload);
+            let val: Value =
+                serde_json::from_slice(&reply_bytes).map_err(|_| abi::Error::from(Errno::EIO))?;
+            return Ok(val);
         }
 
         // 1a. Local `/dev/loop-control` and `/dev/loop0..7` ioctls (`LOOP_*`).

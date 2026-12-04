@@ -117,34 +117,6 @@ pub enum AccountPortalAction {
         #[serde(default)]
         tab: Option<String>,
     },
-    CreateSysroot {
-        org_slug: String,
-        namespace_slug: String,
-        slug: String,
-        backing: abi::sysroot::SysrootBacking,
-        #[serde(default)]
-        image_ref: Option<String>,
-    },
-    AttachSysroot {
-        org_slug: String,
-        namespace_slug: String,
-        slug: String,
-        sysroot_id: String,
-        backing: abi::sysroot::SysrootBacking,
-        #[serde(default)]
-        tenant: Option<String>,
-        #[serde(default)]
-        volume_id: Option<String>,
-        #[serde(default)]
-        read_only: bool,
-    },
-    SetCloudBootPref {
-        #[serde(default)]
-        pref: Option<abi::sysroot::CloudBootPref>,
-    },
-    SetBreakGlass {
-        disabled: bool,
-    },
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]

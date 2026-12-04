@@ -2,10 +2,12 @@
 
 use abi::auth_v2::RemoteScope;
 use os_cluster_state::ClusterGrant;
-use os_cluster_state::memory::MemoryClusterStore;
+mod http;
+use http::HttpClusterStore;
 use os_csi::controller::{CsiControllerConfig, OsCsiController};
 use os_csi::grpc_unix::{CsiGrpcServerHandle, CsiServiceRouter};
 use os_csi::node::{CsiNodeConfig, OsCsiNode, StageMode};
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -14,8 +16,16 @@ struct CliArgs {
     mode: String,
     node_id: String,
     state_dir: PathBuf,
+    store_dir: PathBuf,
+    store_is_node_local: bool,
     tenant: String,
     stage_mode: StageMode,
+    fuse_allow_other: bool,
+    allow_insecure_http: bool,
+    cluster_endpoint: String,
+    cluster: String,
+    token: String,
+    instance_id: String,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -23,12 +33,35 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut mode = String::from("all");
     let mut node_id = String::from("node-0");
     let mut state_dir = PathBuf::from("/var/lib/os-csi");
-    let mut tenant = String::from("u0");
+    let mut tenant = std::env::var("OS_CSI_TENANT").unwrap_or_else(|_| "u0".into());
+    let mut store_dir = std::env::var_os("OS_CSI_STORE_DIR").map(PathBuf::from);
+    let mut cluster_endpoint = std::env::var("OS_CSI_CLUSTER_ENDPOINT").ok();
+    let mut cluster = std::env::var("OS_CSI_CLUSTER").unwrap_or_else(|_| "default".into());
+    let mut token = std::env::var("OS_CSI_TOKEN").ok();
+    let mut token_file = std::env::var("OS_CSI_TOKEN_FILE").ok();
+    let mut instance_id = std::env::var("OS_CSI_INSTANCE_ID").ok();
     let mut stage_mode = StageMode::Auto;
+    let mut fuse_allow_other = false;
+    let mut allow_insecure_http = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--store-dir" => {
+                store_dir = Some(PathBuf::from(
+                    args.next()
+                        .ok_or("missing shared backing store directory")?,
+                ))
+            }
+            "--cluster-endpoint" => {
+                cluster_endpoint = Some(args.next().ok_or("missing cluster endpoint")?)
+            }
+            "--cluster" => cluster = args.next().ok_or("missing cluster name")?,
+            "--token" | "--process-token" | "--bearer-token" => {
+                token = Some(args.next().ok_or("missing token")?)
+            }
+            "--token-file" => token_file = Some(args.next().ok_or("missing token file")?),
+            "--instance-id" => instance_id = Some(args.next().ok_or("missing instance id")?),
             "--endpoint" => endpoint = args.next().ok_or("missing --endpoint value")?,
             "--mode" => mode = args.next().ok_or("missing --mode value")?,
             "--node-id" => node_id = args.next().ok_or("missing --node-id value")?,
@@ -39,9 +72,11 @@ fn parse_args() -> Result<CliArgs, String> {
                 stage_mode =
                     StageMode::parse(&raw).ok_or_else(|| format!("invalid --stage-mode: {raw}"))?;
             }
+            "--fuse-allow-other" => fuse_allow_other = true,
+            "--allow-insecure-http" => allow_insecure_http = true,
             "--help" | "-h" => {
                 println!(
-                    "os-csi --endpoint unix://<path> --mode controller|node|all --node-id <id> --state <dir> [--tenant u0] [--stage-mode auto|fuse|host-subvol]"
+                    "os-csi --endpoint unix://<path> --mode controller|node|all --node-id <id> --state <dir> --cluster-endpoint http://127.0.0.1:<port> --cluster <name> (--token <token> | --token-file <path>) --instance-id <id> [--store-dir <shared backing dir>] [--tenant u0] [--stage-mode auto|fuse|host-subvol] [--fuse-allow-other] [--allow-insecure-http]"
                 );
                 std::process::exit(0);
             }
@@ -53,13 +88,48 @@ fn parse_args() -> Result<CliArgs, String> {
             "invalid --mode '{mode}' (expected controller|node|all)"
         ));
     }
+    let token = match (token, token_file) {
+        (Some(t), None) => t,
+        (None, Some(path)) => {
+            let mut s = String::new();
+            std::fs::File::open(path)
+                .and_then(|f| f.take(16385).read_to_string(&mut s))
+                .map_err(|e| format!("read cluster token: {e}"))?;
+            if s.len() > 16384 {
+                return Err("token file exceeds size limit".into());
+            }
+            s.trim_end_matches(['\r', '\n']).to_string()
+        }
+        _ => return Err("configure one cluster token or token file".into()),
+    };
+    let cluster_endpoint = cluster_endpoint.ok_or("missing --cluster-endpoint")?;
+    let instance_id = instance_id.ok_or("missing --instance-id")?;
+    if os_cluster_state::http_url::validate_http_endpoint(&cluster_endpoint, allow_insecure_http)
+        .is_err()
+        || !os_cluster_state::valid_cluster_name(&cluster)
+        || !os_cluster_state::valid_tenant_name(&tenant)
+        || token.trim().is_empty()
+        || instance_id.trim().is_empty()
+    {
+        return Err("invalid cluster endpoint, identity or credentials".into());
+    }
+    let store_is_node_local = store_dir.is_none();
+    let store_dir = store_dir.unwrap_or_else(|| state_dir.join("store"));
     Ok(CliArgs {
+        store_dir,
+        store_is_node_local,
+        cluster_endpoint,
+        cluster,
+        token,
+        instance_id,
         endpoint,
         mode,
         node_id,
         state_dir,
         tenant,
         stage_mode,
+        fuse_allow_other,
+        allow_insecure_http,
     })
 }
 
@@ -93,12 +163,12 @@ fn main() {
         std::process::exit(1);
     }
 
-    let store_dir = cli.state_dir.join("store");
+    let store_dir = cli.store_dir;
     let node_state = cli.state_dir.join("node");
     let grant = ClusterGrant {
         tenant: cli.tenant.clone(),
         owner: format!("csi:{}", cli.node_id),
-        admin: true,
+        admin: false,
         scope: RemoteScope {
             cluster_read: true,
             cluster_write: true,
@@ -108,11 +178,22 @@ fn main() {
         },
     };
 
-    let cluster = Arc::new(MemoryClusterStore::new("default"));
-    let ctrl = Arc::new(OsCsiController::new(
-        Arc::clone(&cluster),
-        CsiControllerConfig::new(cli.tenant.clone(), grant.clone(), store_dir.clone()),
-    ));
+    let cluster = Arc::new(
+        HttpClusterStore::new(
+            cli.cluster_endpoint,
+            cli.cluster,
+            cli.tenant.clone(),
+            cli.token,
+            cli.instance_id,
+        )
+        .with_allow_insecure_http(cli.allow_insecure_http),
+    );
+    let mut ctrl_cfg =
+        CsiControllerConfig::new(cli.tenant.clone(), grant.clone(), store_dir.clone());
+    if cli.store_is_node_local {
+        ctrl_cfg.local_node_topology = Some(cli.node_id.clone());
+    }
+    let ctrl = Arc::new(OsCsiController::new(Arc::clone(&cluster), ctrl_cfg));
     let mut node_cfg = CsiNodeConfig::new(
         cli.node_id.clone(),
         cli.tenant.clone(),
@@ -121,6 +202,7 @@ fn main() {
         store_dir,
     );
     node_cfg.stage_mode = cli.stage_mode;
+    node_cfg.fuse_allow_other = cli.fuse_allow_other;
     let node = Arc::new(OsCsiNode::new(Arc::clone(&cluster), node_cfg));
 
     let router = match cli.mode.as_str() {

@@ -491,8 +491,186 @@ pub enum DataFrame {
     Closed(StreamClosed),
 }
 
+impl HostMatch {
+    fn ip_range(&self) -> Option<crate::overlay::IpCidr> {
+        use crate::overlay::{IpCidr, Ipv4Cidr, Ipv6Cidr};
+        let (addr, prefix) = match self {
+            Self::Cidr { addr, prefix_len } => (addr.parse::<IpAddr>().ok()?, Some(*prefix_len)),
+            Self::Exact(host) => (host.parse::<IpAddr>().ok()?, None),
+            _ => return None,
+        };
+        match addr {
+            IpAddr::V4(ip) => Ipv4Cidr::new(ip, prefix.unwrap_or(32)).map(IpCidr::V4),
+            IpAddr::V6(ip) => Ipv6Cidr::new(ip, prefix.unwrap_or(128)).map(IpCidr::V6),
+        }
+    }
+
+    fn valid(&self) -> bool {
+        match self {
+            Self::AnyPublic => true,
+            Self::Cidr { .. } => self.ip_range().is_some(),
+            Self::Exact(s) if s.parse::<IpAddr>().is_ok() => true,
+            Self::Exact(s) | Self::Suffix(s) => {
+                let host = s.strip_suffix('.').unwrap_or(s);
+                let last = host.rsplit('.').next().unwrap_or("");
+                let numeric = last.bytes().all(|b| b.is_ascii_digit())
+                    || last
+                        .strip_prefix("0x")
+                        .or_else(|| last.strip_prefix("0X"))
+                        .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()));
+                !numeric
+                    && host.len() <= 253
+                    && (!matches!(self, Self::Suffix(_)) || host.contains('.'))
+                    && host.split('.').all(|label| {
+                        !label.is_empty()
+                            && label.len() <= 63
+                            && !label.starts_with('-')
+                            && !label.ends_with('-')
+                            && label
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    })
+            }
+        }
+    }
+
+    fn covers(&self, child: &Self) -> bool {
+        use crate::overlay::IpCidr;
+
+        // CIDR rules still pass through the broker's private-address filter.
+        // An explicit Exact grant for a denied IP has different authority.
+        fn public_range(inner: IpCidr) -> bool {
+            const RESERVED: &[&str] = &[
+                "0.0.0.0/8",
+                "10.0.0.0/8",
+                "100.64.0.0/10",
+                "127.0.0.0/8",
+                "169.254.0.0/16",
+                "172.16.0.0/12",
+                "192.0.0.0/24",
+                "192.0.2.0/24",
+                "192.88.99.0/24",
+                "192.168.0.0/16",
+                "198.18.0.0/15",
+                "198.51.100.0/24",
+                "203.0.113.0/24",
+                "224.0.0.0/3",
+                "::/96",
+                "::ffff:0:0/96",
+                "::ffff:0:0:0/96",
+                "64:ff9b::/96",
+                "64:ff9b:1::/48",
+                "100::/64",
+                "2001::/32",
+                "2001:2::/48",
+                "2001:10::/28",
+                "2001:20::/28",
+                "2001:db8::/32",
+                "2002::/16",
+                "fc00::/7",
+                "fe80::/10",
+                "fec0::/10",
+                "ff00::/8",
+            ];
+            !RESERVED
+                .iter()
+                .any(|r| IpCidr::parse(r).and_then(|p| p.intersect(inner)) == Some(inner))
+        }
+        let domain = |s: &str| s.trim_end_matches('.').to_ascii_lowercase();
+        let subdomain = |c: &str, p: &str| c.strip_suffix(p).is_some_and(|s| s.ends_with('.'));
+        match (self, child) {
+            (Self::AnyPublic, Self::AnyPublic) => true,
+            (Self::AnyPublic, other) => {
+                if let Some(ip) = other.ip_range() {
+                    return public_range(ip);
+                }
+                let (Self::Exact(host) | Self::Suffix(host)) = other else {
+                    return false;
+                };
+                let s = domain(host);
+                s.contains('.')
+                    && ![
+                        "localhost",
+                        "localdomain",
+                        "local",
+                        "internal",
+                        "arpa",
+                        "lan",
+                        "home",
+                        "corp",
+                        "intranet",
+                        "metadata.goog",
+                    ]
+                    .iter()
+                    .any(|p| s == *p || subdomain(&s, p))
+            }
+            (Self::Exact(p), Self::Exact(c)) => match (p.parse::<IpAddr>(), c.parse::<IpAddr>()) {
+                (Ok(a), Ok(b)) => a == b,
+                (Err(_), Err(_)) => domain(p) == domain(c),
+                _ => false,
+            },
+            (Self::Exact(_), Self::Cidr { .. }) => self
+                .ip_range()
+                .is_some_and(|ip| Some(ip) == child.ip_range()),
+            (Self::Suffix(p), Self::Exact(c)) => {
+                c.parse::<IpAddr>().is_err() && subdomain(&domain(c), &domain(p))
+            }
+            (Self::Suffix(p), Self::Suffix(c)) => {
+                domain(c) == domain(p) || subdomain(&domain(c), &domain(p))
+            }
+            (Self::Cidr { .. }, _) => child.ip_range().is_some_and(|inner| {
+                (!matches!(child, Self::Exact(_)) || public_range(inner))
+                    && self.ip_range().and_then(|outer| outer.intersect(inner)) == Some(inner)
+            }),
+            _ => false,
+        }
+    }
+}
 
 impl NetScope {
+    /// Every child destination, port and TLS mode must be granted within the parent's quotas.
+    pub fn contains(&self, child: &Self) -> bool {
+        let valid_rules = |scope: &NetScope| {
+            scope.rules.len() <= NET_MAX_RULES
+                && scope.rules.iter().all(|r| {
+                    r.host.valid()
+                        && !r.ports.is_empty()
+                        && r.ports.len() <= NET_MAX_PORT_RANGES
+                        && r.ports.iter().all(PortRange::is_valid)
+                })
+        };
+        if !valid_rules(self)
+            || !valid_rules(child)
+            || self.quota.attenuate(&child.quota).as_ref() != Some(&child.quota)
+        {
+            return false;
+        }
+        child.rules.iter().all(|rule| {
+            [TlsMode::On, TlsMode::Off]
+                .into_iter()
+                .filter(|&tls| rule.tls.allows(tls))
+                .all(|tls| {
+                    let mut ranges: Vec<_> = self
+                        .rules
+                        .iter()
+                        .filter(|p| p.tls.allows(tls) && p.host.covers(&rule.host))
+                        .flat_map(|p| p.ports.iter().copied())
+                        .collect();
+                    ranges.sort();
+                    rule.ports.iter().all(|r| {
+                        let mut next = u32::from(r.start);
+                        for p in &ranges {
+                            if u32::from(p.start) > next {
+                                break;
+                            }
+                            next = next.max(u32::from(p.end) + 1);
+                        }
+                        next > u32::from(r.end)
+                    })
+                })
+        })
+    }
+
     pub fn is_empty(&self) -> bool {
         self.rules.is_empty()
     }

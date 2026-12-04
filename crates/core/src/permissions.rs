@@ -1133,7 +1133,7 @@ mod tests {
         );
     }
     #[test]
-    fn a_home_not_made_yet_is_its_accounts_to_make() {
+    fn store_mkdir_reserves_uncreated_home_for_its_account() {
         let mut c = store();
         c.set_node("/guest", &Node::directory(0, 0, 0o1777));
         c.set_user(

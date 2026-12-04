@@ -2,7 +2,7 @@
 //! Hybrid Epoch Revocation, and OS Login POSIX NSS (`#116` Track B Phase B2).
 //!
 //! Stored in the primary `OsAuthority` (`"filesystem"`) Durable Object SQLite alongside
-//! `tenancy` tables, preserving `SCHEMA_VERSION = "10"` via idempotent `CREATE TABLE IF NOT EXISTS`.
+//! `tenancy` tables, using idempotent `CREATE TABLE IF NOT EXISTS`.
 use crate::{
     api::{self, Reply},
     auth,
@@ -15,18 +15,18 @@ use crate::{
 };
 use abi::{auth_v2::RemoteScope, sysroot::valid_slug};
 use os_cloud_iam::iam::{
-    BindTagReq, CreateCustomRoleReq, CreateIamBindingReq, CreateIamDenyPolicyReq,
-    CreateTagKeyReq, CreateTagValueReq, CustomRoleRecord, IamBindingRecord, IamCondition,
-    IamDenyPolicyRecord, IamDenyRule, IamEvalInput, IamExplainResult, MAX_DENY_PERMISSIONS,
-    MAX_DENY_PRINCIPALS, MAX_DENY_RULES_PER_POLICY, MAX_DESCRIPTION_LEN, MAX_ROLE_PERMISSIONS,
-    MAX_TITLE_LEN, NssGroupEntry, NssPasswdEntry, OSLOGIN_GROUP_GID_BASE, OsLoginNssResp,
-    OsLoginProfileRecord, ROLE_OWNER, RoleDescriptor, SysrootPosixConfig, TagBindingRecord,
-    TagKeyRecord, TagValueRecord, TestIamReq, UnbindTagReq, UpdateCustomRoleReq,
-    UpdateOsLoginReq, UpdateSysrootPosixReq, canonicalize_principal, custom_role_id_for,
-    default_oslogin_posix_uid, evaluate_iam, org_role_to_iam_role, parse_condition,
-    predefined_role_permissions, predefined_roles, resolve_effective_tags, tag_key_id_for,
-    tag_value_id_for, valid_deny_permission_pattern, valid_permission,
-    valid_resource_id_for_org, valid_role_id_for_org, valid_tag_short_name, valid_username_seg,
+    BindTagReq, CreateCustomRoleReq, CreateIamBindingReq, CreateIamDenyPolicyReq, CreateTagKeyReq,
+    CreateTagValueReq, CustomRoleRecord, IamBindingRecord, IamCondition, IamDenyPolicyRecord,
+    IamDenyRule, IamEvalInput, IamExplainResult, MAX_DENY_PERMISSIONS, MAX_DENY_PRINCIPALS,
+    MAX_DENY_RULES_PER_POLICY, MAX_DESCRIPTION_LEN, MAX_ROLE_PERMISSIONS, MAX_TITLE_LEN,
+    NssGroupEntry, NssPasswdEntry, OsLoginNssResp, OsLoginProfileRecord, ROLE_OWNER,
+    RoleDescriptor, SysrootPosixConfig, TagBindingRecord, TagKeyRecord, TagValueRecord, TestIamReq,
+    UnbindTagReq, UpdateCustomRoleReq, UpdateOsLoginReq, UpdateSysrootPosixReq,
+    canonicalize_principal, checked_oslogin_group_gid, checked_oslogin_posix_uid,
+    custom_role_id_for, evaluate_iam, org_role_to_iam_role, predefined_role_permissions,
+    predefined_roles, resolve_effective_tags, tag_key_id_for, tag_value_id_for,
+    valid_deny_permission_pattern, valid_permission, valid_resource_id_for_org,
+    valid_role_id_for_org, valid_tag_short_name, valid_username_seg,
 };
 use os_core::permissions::{Store, is_guest_id};
 use serde::Deserialize;
@@ -35,25 +35,27 @@ use std::collections::{BTreeMap, BTreeSet};
 use worker::*;
 
 /// Create Phase B2 IAM, Governed Tag, Policy Epoch, and OS Login tables idempotently
-/// (preserving `SCHEMA_VERSION = "10"`).
+/// (preserving `SCHEMA_VERSION = "11"`).
+pub(crate) const SCHEMA: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS org_policy_epochs(org_id TEXT PRIMARY KEY, epoch INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS tag_keys(id TEXT PRIMARY KEY, org_id TEXT NOT NULL, short_name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', created_by INTEGER NOT NULL, created_at INTEGER NOT NULL, UNIQUE(org_id, short_name))",
+    "CREATE INDEX IF NOT EXISTS tag_keys_org ON tag_keys(org_id)",
+    "CREATE TABLE IF NOT EXISTS tag_values(id TEXT PRIMARY KEY, org_id TEXT NOT NULL, key_id TEXT NOT NULL, short_name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', created_by INTEGER NOT NULL, created_at INTEGER NOT NULL, UNIQUE(key_id, short_name))",
+    "CREATE INDEX IF NOT EXISTS tag_values_key ON tag_values(key_id)",
+    "CREATE TABLE IF NOT EXISTS tag_bindings(resource_id TEXT NOT NULL, org_id TEXT NOT NULL, key_id TEXT NOT NULL, value_id TEXT NOT NULL, bound_by INTEGER NOT NULL, bound_at INTEGER NOT NULL, PRIMARY KEY(resource_id, key_id))",
+    "CREATE INDEX IF NOT EXISTS tag_bindings_org ON tag_bindings(org_id)",
+    "CREATE TABLE IF NOT EXISTS iam_custom_roles(id TEXT PRIMARY KEY, org_id TEXT NOT NULL, slug TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', permissions_json TEXT NOT NULL, created_by INTEGER NOT NULL, created_at INTEGER NOT NULL, UNIQUE(org_id, slug))",
+    "CREATE INDEX IF NOT EXISTS iam_custom_roles_org ON iam_custom_roles(org_id)",
+    "CREATE TABLE IF NOT EXISTS iam_bindings(id TEXT PRIMARY KEY, org_id TEXT NOT NULL, resource_id TEXT NOT NULL, role TEXT NOT NULL, principal TEXT NOT NULL, condition_json TEXT, created_by INTEGER NOT NULL, created_at INTEGER NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS iam_bindings_org ON iam_bindings(org_id, resource_id)",
+    "CREATE TABLE IF NOT EXISTS iam_deny_policies(id TEXT PRIMARY KEY, org_id TEXT NOT NULL, resource_id TEXT NOT NULL, display_name TEXT NOT NULL, rules_json TEXT NOT NULL, created_by INTEGER NOT NULL, created_at INTEGER NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS iam_deny_policies_org ON iam_deny_policies(org_id, resource_id)",
+    "CREATE TABLE IF NOT EXISTS os_login_profiles(uid INTEGER PRIMARY KEY, posix_uid INTEGER NOT NULL UNIQUE, posix_gid INTEGER NOT NULL, posix_username TEXT NOT NULL UNIQUE, home_dir TEXT NOT NULL, shell TEXT NOT NULL, updated_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS sysroot_posix_config(sysroot_id TEXT PRIMARY KEY, root_squash INTEGER NOT NULL DEFAULT 1, fs_group INTEGER)",
+];
+
 pub fn schema(sql: &SqlStorage) -> Result<()> {
-    for stmt in [
-        "CREATE TABLE IF NOT EXISTS org_policy_epochs(org_id TEXT PRIMARY KEY, epoch INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL)",
-        "CREATE TABLE IF NOT EXISTS tag_keys(id TEXT PRIMARY KEY, org_id TEXT NOT NULL, short_name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', created_by INTEGER NOT NULL, created_at INTEGER NOT NULL, UNIQUE(org_id, short_name))",
-        "CREATE INDEX IF NOT EXISTS tag_keys_org ON tag_keys(org_id)",
-        "CREATE TABLE IF NOT EXISTS tag_values(id TEXT PRIMARY KEY, org_id TEXT NOT NULL, key_id TEXT NOT NULL, short_name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', created_by INTEGER NOT NULL, created_at INTEGER NOT NULL, UNIQUE(key_id, short_name))",
-        "CREATE INDEX IF NOT EXISTS tag_values_key ON tag_values(key_id)",
-        "CREATE TABLE IF NOT EXISTS tag_bindings(resource_id TEXT NOT NULL, org_id TEXT NOT NULL, key_id TEXT NOT NULL, value_id TEXT NOT NULL, bound_by INTEGER NOT NULL, bound_at INTEGER NOT NULL, PRIMARY KEY(resource_id, key_id))",
-        "CREATE INDEX IF NOT EXISTS tag_bindings_org ON tag_bindings(org_id)",
-        "CREATE TABLE IF NOT EXISTS iam_custom_roles(id TEXT PRIMARY KEY, org_id TEXT NOT NULL, slug TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', permissions_json TEXT NOT NULL, created_by INTEGER NOT NULL, created_at INTEGER NOT NULL, UNIQUE(org_id, slug))",
-        "CREATE INDEX IF NOT EXISTS iam_custom_roles_org ON iam_custom_roles(org_id)",
-        "CREATE TABLE IF NOT EXISTS iam_bindings(id TEXT PRIMARY KEY, org_id TEXT NOT NULL, resource_id TEXT NOT NULL, role TEXT NOT NULL, principal TEXT NOT NULL, condition_json TEXT, created_by INTEGER NOT NULL, created_at INTEGER NOT NULL)",
-        "CREATE INDEX IF NOT EXISTS iam_bindings_org ON iam_bindings(org_id, resource_id)",
-        "CREATE TABLE IF NOT EXISTS iam_deny_policies(id TEXT PRIMARY KEY, org_id TEXT NOT NULL, resource_id TEXT NOT NULL, display_name TEXT NOT NULL, rules_json TEXT NOT NULL, created_by INTEGER NOT NULL, created_at INTEGER NOT NULL)",
-        "CREATE INDEX IF NOT EXISTS iam_deny_policies_org ON iam_deny_policies(org_id, resource_id)",
-        "CREATE TABLE IF NOT EXISTS os_login_profiles(uid INTEGER PRIMARY KEY, posix_uid INTEGER NOT NULL UNIQUE, posix_gid INTEGER NOT NULL, posix_username TEXT NOT NULL UNIQUE, home_dir TEXT NOT NULL, shell TEXT NOT NULL, updated_at INTEGER NOT NULL)",
-        "CREATE TABLE IF NOT EXISTS sysroot_posix_config(sysroot_id TEXT PRIMARY KEY, root_squash INTEGER NOT NULL DEFAULT 1, fs_group INTEGER)",
-    ] {
+    for &stmt in SCHEMA {
         sql.exec(stmt, None)?;
     }
     Ok(())
@@ -89,12 +91,26 @@ pub fn bump_policy_epoch(db: &mut Db, org_id: &str) -> u64 {
     next
 }
 
-/// Fail-closed check for credentials carrying a compiled `policy_epoch` pinned to an org.
+fn live_epoch(db: &Db, org_id: &str) -> Option<u64> {
+    db.rows::<EpochRow>(
+        "SELECT COALESCE(p.epoch,1) AS epoch FROM orgs o LEFT JOIN org_policy_epochs p ON p.org_id=o.id WHERE o.id=?",
+        vec![text(org_id)],
+    ).pop().map(|row| row.epoch)
+}
+
 pub fn check_scope_policy_epoch(db: &Db, scope: &RemoteScope) -> bool {
-    let (Some(org_id), Some(tok_epoch)) = (scope.org_id.as_deref(), scope.policy_epoch) else {
-        return true;
+    match scope.org_id.as_deref() {
+        Some(org) => scope.policy_epoch.is_some() && scope.policy_epoch == live_epoch(db, org),
+        None => scope.policy_epoch.is_none(),
+    }
+}
+
+pub(crate) fn stamp_epoch(db: &Db, scope: &mut RemoteScope) -> std::result::Result<(), abi::Errno> {
+    scope.policy_epoch = match scope.org_id.as_deref() {
+        Some(org) => Some(live_epoch(db, org).ok_or(abi::Errno::EACCES)?),
+        None => None,
     };
-    tok_epoch >= org_policy_epoch(db, org_id)
+    Ok(())
 }
 
 /// Actively revoke any live `ServiceAuth v2` credentials pinned to `org_id` whose compiled
@@ -413,7 +429,7 @@ struct GroupWithRowId {
 
 pub fn caller_org_group_slugs(db: &Db, org_id: &str, uid: u32) -> Vec<String> {
     db.rows::<GroupSlugRow>(
-        "SELECT g.slug FROM org_groups g \
+        "SELECT DISTINCT g.slug FROM org_groups g \
          JOIN org_group_members gm ON gm.group_id = g.id \
          WHERE g.org_id = ? AND gm.uid = ? ORDER BY g.slug",
         vec![text(org_id), int(uid)],
@@ -425,13 +441,13 @@ pub fn caller_org_group_slugs(db: &Db, org_id: &str, uid: u32) -> Vec<String> {
 
 pub fn caller_org_group_gids(db: &Db, org_id: &str, uid: u32) -> Vec<u32> {
     db.rows::<GroupRowIdRow>(
-        "SELECT g.rowid AS rowid FROM org_groups g \
+        "SELECT DISTINCT g.gid_seq AS rowid FROM org_groups g \
          JOIN org_group_members gm ON gm.group_id = g.id \
-         WHERE g.org_id = ? AND gm.uid = ? ORDER BY g.rowid",
+         WHERE g.org_id = ? AND gm.uid = ? ORDER BY g.gid_seq",
         vec![text(org_id), int(uid)],
     )
     .into_iter()
-    .map(|r| OSLOGIN_GROUP_GID_BASE.saturating_add(r.rowid as u32))
+    .filter_map(|r| checked_oslogin_group_gid(r.rowid))
     .collect()
 }
 
@@ -471,6 +487,18 @@ pub fn user_has_any_org_access(db: &Db, org_id: &str, org_slug: &str, uid: u32) 
         .any(|b| principals.contains(&b.principal))
 }
 
+pub(crate) fn actor_has_org_access(db: &Db, org_id: &str, slug: &str, caller: &ApiCaller) -> bool {
+    if caller.machine_credential() {
+        return false;
+    }
+    match caller.sa_principal.as_deref() {
+        Some(sa) => list_explicit_bindings(db, org_id)
+            .iter()
+            .any(|b| b.principal == sa || b.principal == "allUsers"),
+        None => user_has_any_org_access(db, org_id, slug, caller.uid),
+    }
+}
+
 /// Evaluate live IAM authorization for `uid` on `resource_id` inside `org_id`.
 #[allow(clippy::too_many_arguments)]
 pub fn check_permission(
@@ -497,7 +525,42 @@ pub fn check_permission(
 
 /// Evaluate live IAM authorization for either a human user (`uid`) or a Service Account (`sa_principal`).
 #[allow(clippy::too_many_arguments)]
-pub fn check_permission_actor(
+pub(crate) fn check_permission_actor(
+    db: &Db,
+    org_id: &str,
+    org_slug: &str,
+    resource_id: &str,
+    resource_kind: Option<&str>,
+    backing: Option<&str>,
+    caller: &ApiCaller,
+    permission: &str,
+) -> IamExplainResult {
+    if caller.machine_credential() {
+        return check_permission_for_principals(
+            db,
+            org_id,
+            resource_id,
+            resource_kind,
+            backing,
+            &BTreeSet::new(),
+            permission,
+        );
+    }
+    check_tenant_permission(
+        db,
+        org_id,
+        org_slug,
+        resource_id,
+        resource_kind,
+        backing,
+        caller.uid,
+        caller.sa_principal.as_deref(),
+        permission,
+    )
+}
+
+/// Intersect the enrolled service scope with the live IAM ceiling for a tenant gateway.
+pub(crate) fn check_tenant_permission(
     db: &Db,
     org_id: &str,
     org_slug: &str,
@@ -597,7 +660,8 @@ pub fn get_or_default_oslogin_profile(db: &Db, uid: u32) -> Option<OsLoginProfil
     if is_guest_id(uid) {
         return None;
     }
-    let (uname, _user) = db.user_by_id(uid)?;
+    let (uname, user) = db.user_by_id(uid)?;
+    let puid = checked_oslogin_posix_uid(uid)?;
     if let Some(row) = db
         .rows::<OsLoginRow>(
             "SELECT uid, posix_uid, posix_gid, posix_username, home_dir, shell, updated_at \
@@ -606,6 +670,9 @@ pub fn get_or_default_oslogin_profile(db: &Db, uid: u32) -> Option<OsLoginProfil
         )
         .pop()
     {
+        if row.posix_uid != puid || row.posix_gid != puid {
+            return None;
+        }
         return Some(OsLoginProfileRecord {
             uid: row.uid,
             username: uname,
@@ -617,17 +684,29 @@ pub fn get_or_default_oslogin_profile(db: &Db, uid: u32) -> Option<OsLoginProfil
             updated_at: row.updated_at,
         });
     }
-    let puid = default_oslogin_posix_uid(uid);
+
+    let home_dir = if !user.home.is_empty() && user.home.starts_with('/') {
+        user.home
+    } else {
+        format!("/home/{uname}")
+    };
     Some(OsLoginProfileRecord {
         uid,
         username: uname.clone(),
         posix_uid: puid,
         posix_gid: puid,
-        posix_username: uname.clone(),
-        home_dir: format!("/home/{uname}"),
+        posix_username: uname,
+        home_dir,
         shell: "/bin/osh".into(),
         updated_at: 0,
     })
+}
+
+fn profile_access(db: &Db, org: &str, caller: &ApiCaller, target: u32, write: bool) -> bool {
+    caller.sa_principal.is_none()
+        && member_role(db, org, target).is_some()
+        && db.user_by_id(target).is_some_and(|(_, u)| !u.locked)
+        && (!write || target == caller.uid || caller.uid == 0)
 }
 
 pub fn ensure_oslogin_profile(db: &mut Db, uid: u32) -> Option<OsLoginProfileRecord> {
@@ -714,7 +793,7 @@ pub fn build_org_nss(db: &Db, org_id: &str) -> OsLoginNssResp {
     }
 
     let raw_groups = db.rows::<GroupWithRowId>(
-        "SELECT rowid AS rowid, id, slug FROM org_groups WHERE org_id = ? ORDER BY slug",
+        "SELECT gid_seq AS rowid, id, slug FROM org_groups WHERE org_id = ? ORDER BY slug",
         vec![text(org_id)],
     );
     let full_groups = list_org_groups(db, org_id);
@@ -723,7 +802,9 @@ pub fn build_org_nss(db: &Db, org_id: &str) -> OsLoginNssResp {
         .map(|g| (g.id, g.member_uids))
         .collect();
     for g in raw_groups {
-        let gid = OSLOGIN_GROUP_GID_BASE.saturating_add(g.rowid as u32);
+        let Some(gid) = checked_oslogin_group_gid(g.rowid) else {
+            continue;
+        };
         let members = by_id
             .get(&g.id)
             .map(|uids| {
@@ -776,24 +857,37 @@ pub fn build_org_nss(db: &Db, org_id: &str) -> OsLoginNssResp {
 // Validation Helpers
 // ---------------------------------------------------------------------------
 
-fn resource_exists_in_org(db: &Db, org_id: &str, org_slug: &str, resource_id: &str) -> bool {
-    if !valid_resource_id_for_org(org_slug, resource_id) {
-        return false;
+struct IamResource {
+    kind: &'static str,
+    namespace: Option<String>,
+    sysroot: Option<abi::sysroot::SysrootRecord>,
+}
+
+fn resolve_resource(db: &Db, org_id: &str, org_slug: &str, id: &str) -> Option<IamResource> {
+    if !valid_resource_id_for_org(org_slug, id) {
+        return None;
     }
-    if resource_id == org_id {
-        return true;
+    if id == org_id {
+        return Some(IamResource {
+            kind: "org",
+            namespace: None,
+            sysroot: None,
+        });
     }
-    if let Some(rest) = resource_id.strip_prefix("ns:") {
-        let mut p = rest.split(':');
-        if let (Some(_o), Some(ns_slug), None) = (p.next(), p.next(), p.next()) {
-            return get_namespace(db, org_id, ns_slug).is_some();
-        }
-        return false;
+    if id.starts_with("ns:") {
+        let ns = get_namespace(db, org_id, id.rsplit(':').next()?)?;
+        return Some(IamResource {
+            kind: "namespace",
+            namespace: Some(ns.id),
+            sysroot: None,
+        });
     }
-    if resource_id.starts_with("sr:") {
-        return get_sysroot_by_id(db, resource_id).is_some_and(|sr| sr.org_id == org_id);
-    }
-    false
+    let sr = get_sysroot_by_id(db, id).filter(|sr| sr.org_id == org_id)?;
+    Some(IamResource {
+        kind: "sysroot",
+        namespace: Some(sr.namespace_id.clone()),
+        sysroot: Some(sr),
+    })
 }
 
 fn clean_text(raw: &str, max_len: usize, field: &str) -> std::result::Result<String, Reply> {
@@ -807,14 +901,16 @@ fn clean_text(raw: &str, max_len: usize, field: &str) -> std::result::Result<Str
     Ok(s.to_owned())
 }
 
-fn validate_condition(cond: &Option<IamCondition>) -> std::result::Result<Option<IamCondition>, Reply> {
+fn validate_condition(
+    cond: &Option<IamCondition>,
+) -> std::result::Result<Option<IamCondition>, Reply> {
     let Some(c) = cond else {
         return Ok(None);
     };
     let title = clean_text(&c.title, MAX_TITLE_LEN, "Condition title")?;
     let description = clean_text(&c.description, MAX_DESCRIPTION_LEN, "Condition description")?;
     let expression = c.expression.trim().to_owned();
-    if let Err(err) = parse_condition(&expression) {
+    if let Err(err) = os_cloud_iam::iam::checked_condition(&expression) {
         return Err(Reply::error(&format!("Invalid IAM condition: {err}"), 400));
     }
     Ok(Some(IamCondition {
@@ -864,7 +960,31 @@ fn require_caller(
     }
 }
 
-fn require_iam(
+fn scoped_resource(
+    db: &Db,
+    org_id: &str,
+    org_slug: &str,
+    resource_id: &str,
+    caller: &ApiCaller,
+) -> Option<IamResource> {
+    let resource = resolve_resource(db, org_id, org_slug, resource_id)?;
+    let sr = resource.sysroot.as_ref();
+    caller
+        .scope
+        .as_ref()
+        .is_none_or(|scope| {
+            crate::tenancy::scope_matches_resource(
+                scope,
+                org_id,
+                resource.namespace.as_deref(),
+                sr.map(|s| s.id.as_str()),
+                sr.and_then(|s| s.volume_id.as_deref()),
+            )
+        })
+        .then_some(resource)
+}
+
+pub(crate) fn require_iam(
     db: &Db,
     org_id: &str,
     org_slug: &str,
@@ -873,9 +993,18 @@ fn require_iam(
     permission: &str,
     write: bool,
 ) -> std::result::Result<IamExplainResult, Reply> {
-    if !caller.allows_org(org_id) {
-        return Err(Reply::error("Credential scope cannot access this organization", 403));
+    if caller.machine_credential() {
+        return Err(Reply::error(
+            "Machine credentials cannot exercise cloud IAM",
+            403,
+        ));
     }
+    let Some(resource) = scoped_resource(db, org_id, org_slug, resource_id, caller) else {
+        return Err(Reply::error(
+            "Credential scope cannot access this organization",
+            403,
+        ));
+    };
     if let Some(scope) = caller.scope.as_ref()
         && !check_scope_policy_epoch(db, scope)
     {
@@ -893,10 +1022,9 @@ fn require_iam(
         org_id,
         org_slug,
         resource_id,
-        None,
-        None,
-        caller.uid,
-        caller.sa_principal.as_deref(),
+        Some(resource.kind),
+        resource.sysroot.as_ref().map(|s| s.backing.as_str()),
+        caller,
         permission,
     );
     if !eval.allowed {
@@ -1488,8 +1616,17 @@ pub async fn handle_org_route(
                 let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
                     return Reply::error("Organization not found", 404);
                 };
-                if let Err(r) = require_iam(db, &org.id, &org.slug, &org.id, &caller, "iam.tags.list", false)
-                    && require_iam(db, &org.id, &org.slug, &org.id, &caller, "org.get", false).is_err()
+                let target = filter_resource.as_deref().unwrap_or(&org.id);
+                if let Err(r) = require_iam(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    target,
+                    &caller,
+                    "iam.tags.list",
+                    false,
+                ) && require_iam(db, &org.id, &org.slug, target, &caller, "org.get", false)
+                    .is_err()
                 {
                     return r;
                 }
@@ -1535,7 +1672,7 @@ pub async fn handle_org_route(
                 let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
                     return Reply::error("Organization not found", 404);
                 };
-                if !resource_exists_in_org(db, &org.id, &org.slug, &body.resource_id) {
+                if resolve_resource(db, &org.id, &org.slug, &body.resource_id).is_none() {
                     return Reply::error("Target resource not found in organization", 404);
                 }
                 if let Err(r) = require_iam(
@@ -1675,8 +1812,18 @@ pub async fn handle_org_route(
                 if !valid_resource_id_for_org(&org.slug, target_res) {
                     return Reply::error("Invalid resource_id", 400);
                 }
-                if let Err(r) = require_iam(db, &org.id, &org.slug, target_res, &caller, "iam.policies.get", false)
-                    && require_iam(db, &org.id, &org.slug, &org.id, &caller, "org.get", false).is_err()
+                if let Err(r) = require_iam(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    target_res,
+                    &caller,
+                    "iam.policies.get",
+                    false,
+                ) && require_iam(
+                    db, &org.id, &org.slug, target_res, &caller, "org.get", false,
+                )
+                .is_err()
                 {
                     return r;
                 }
@@ -1721,7 +1868,7 @@ pub async fn handle_org_route(
                 let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
                     return Reply::error("Organization not found", 404);
                 };
-                if !resource_exists_in_org(db, &org.id, &org.slug, &body.resource_id) {
+                if resolve_resource(db, &org.id, &org.slug, &body.resource_id).is_none() {
                     return Reply::error("Target resource not found in organization", 404);
                 }
                 if let Err(r) = require_iam(
@@ -1937,8 +2084,18 @@ pub async fn handle_org_route(
                 if !valid_resource_id_for_org(&org.slug, target_res) {
                     return Reply::error("Invalid resource_id", 400);
                 }
-                if let Err(r) = require_iam(db, &org.id, &org.slug, target_res, &caller, "iam.deny.get", false)
-                    && require_iam(db, &org.id, &org.slug, &org.id, &caller, "org.get", false).is_err()
+                if let Err(r) = require_iam(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    target_res,
+                    &caller,
+                    "iam.deny.get",
+                    false,
+                ) && require_iam(
+                    db, &org.id, &org.slug, target_res, &caller, "org.get", false,
+                )
+                .is_err()
                 {
                     return r;
                 }
@@ -1985,7 +2142,7 @@ pub async fn handle_org_route(
                 let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
                     return Reply::error("Organization not found", 404);
                 };
-                if !resource_exists_in_org(db, &org.id, &org.slug, &body.resource_id) {
+                if resolve_resource(db, &org.id, &org.slug, &body.resource_id).is_none() {
                     return Reply::error("Target resource not found in organization", 404);
                 }
                 if let Err(r) = require_iam(
@@ -2184,14 +2341,14 @@ pub async fn handle_org_route(
                 let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
                     return Reply::error("Organization not found", 404);
                 };
-                if !caller.allows_org(&org.id) {
+                if !caller.allows_org(db, &org.id) {
                     return Reply::error("Permission denied", 403);
                 }
                 if !valid_resource_id_for_org(&org.slug, &body.resource_id) {
                     return Reply::error("Invalid resource_id for organization", 400);
                 }
-                if caller.sa_principal.is_none()
-                    && !user_has_any_org_access(db, &org.id, &org.slug, caller.uid)
+                if scoped_resource(db, &org.id, &org.slug, &body.resource_id, &caller).is_none()
+                    || !actor_has_org_access(db, &org.id, &org.slug, &caller)
                 {
                     return Reply::error("Not a member of this organization", 403);
                 }
@@ -2271,7 +2428,7 @@ pub async fn handle_org_route(
                 let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
                     return Reply::error("Organization not found", 404);
                 };
-                if !caller.allows_org(&org.id)
+                if !caller.allows_org(db, &org.id)
                     || !user_has_any_org_access(db, &org.id, &org.slug, caller.uid)
                 {
                     return Reply::error("Not a member of this organization", 403);
@@ -2297,6 +2454,9 @@ pub async fn handle_org_route(
                 } else {
                     caller.uid
                 };
+                if !profile_access(db, &org.id, &caller, uid, false) {
+                    return Reply::error("Active organization member required", 403);
+                }
                 let Some(profile) = get_or_default_oslogin_profile(db, uid) else {
                     return Reply::error("OS Login profile unavailable", 404);
                 };
@@ -2354,7 +2514,7 @@ pub async fn handle_org_route(
                 let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
                     return Reply::error("Organization not found", 404);
                 };
-                if !caller.allows_org(&org.id) || caller.forced_ro() {
+                if !caller.allows_org(db, &org.id) || caller.forced_ro() {
                     return Reply::error("Permission denied", 403);
                 }
                 let target_uid = if let Some(ref uname) = target_user {
@@ -2381,6 +2541,12 @@ pub async fn handle_org_route(
                     }
                     caller.uid
                 };
+                if !profile_access(db, &org.id, &caller, target_uid, true) {
+                    return Reply::error(
+                        "Global profile update requires the member or platform administrator",
+                        403,
+                    );
+                }
                 let Some(mut prof) = ensure_oslogin_profile(db, target_uid) else {
                     return Reply::error("OS Login profile unavailable", 404);
                 };
@@ -2566,4 +2732,36 @@ pub async fn handle_org_route(
         _ => return Ok(None),
     }?;
     Ok(Some(reply))
+}
+
+#[cfg(all(test, unix))]
+mod profile_tests {
+    use super::*;
+
+    #[test]
+    fn global_profiles_require_org_membership_and_self_or_platform_write() {
+        let mut db = Db::test_authority();
+        for (uid, name) in [(0, "root"), (7, "owner"), (8, "member")] {
+            crate::test_sql::user(&mut db, uid, name);
+        }
+        db.run(
+            "INSERT INTO org_members VALUES('org:a',7,'owner',0),('org:a',8,'member',0)",
+            vec![],
+        );
+        let caller = ApiCaller {
+            uid: 7,
+            username: "owner".into(),
+            sa_principal: None,
+            scope: None,
+            cred: None,
+            session_key: None,
+        };
+        assert!(!profile_access(&db, "org:a", &caller, 0, false));
+        assert!(!profile_access(&db, "org:a", &caller, 0, true));
+        assert!(profile_access(&db, "org:a", &caller, 8, false));
+        assert!(!profile_access(&db, "org:a", &caller, 8, true));
+        assert!(profile_access(&db, "org:a", &caller, 7, true));
+        db.run("UPDATE users SET locked=1 WHERE id=8", vec![]);
+        assert!(!profile_access(&db, "org:a", &caller, 8, false));
+    }
 }

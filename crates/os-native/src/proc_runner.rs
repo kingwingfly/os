@@ -6,9 +6,8 @@ use crate::kernel_rpc::{
     GuestFdEntry, GuestFdKind, KernelClient, KernelCmd, LoadedImage, SpawnProcessReq,
 };
 use crate::signals::{
-    CTRL_KILLED, CTRL_STOPPED, ProcessSignals, SA_NODEFER, SA_RESETHAND, SA_RESTART, SIG_CATCH,
-    SIG_DFL, SIG_IGN, SignalControl, SignalSnapshot, bit, is_ignored_by_default,
-    is_stopped_by_default,
+    ProcessSignals, SA_NODEFER, SA_RESETHAND, SA_RESTART, SIG_CATCH, SIG_DFL, SIG_IGN,
+    SignalControl, SignalSnapshot, bit, is_ignored_by_default, is_stopped_by_default,
 };
 use abi::Errno;
 use std::collections::{BTreeMap, HashMap};
@@ -629,18 +628,7 @@ pub fn pause_and_dispatch(
                 continue;
             }
             if is_stopped_by_default(sig) {
-                store
-                    .data()
-                    .signals
-                    .ctrl
-                    .stop_cause
-                    .store(u32::from(sig), std::sync::atomic::Ordering::SeqCst);
-                store
-                    .data()
-                    .signals
-                    .ctrl
-                    .state
-                    .store(CTRL_STOPPED, std::sync::atomic::Ordering::SeqCst);
+                store.data().signals.ctrl.try_stop(sig);
                 return pause_and_dispatch(store, interruptible);
             }
             return Err(wasmtime::Error::new(GuestControlFlow::Exit {
@@ -1266,8 +1254,76 @@ pub fn spawn_and_launch(
     let sig_snap = req.signals.clone();
     let (pid, ctrl, fds, image) = kernel.call_sync(|reply| KernelCmd::PrepareSpawn {
         req: Box::new(req),
+        deadline: None,
+        cancel: None,
         reply,
     })?;
+    spawn_process_thread(
+        pid,
+        ctrl,
+        fds,
+        image,
+        umask,
+        sig_snap,
+        kernel.clone(),
+        Arc::clone(runtime),
+    );
+    Ok(pid)
+}
+
+/// Deadline- and cancellation-bounded spawn helper so callers like `exec_command_blocking` never
+/// hang indefinitely behind a stalled Kernel Actor waiting for `PrepareSpawn`.
+pub fn spawn_and_launch_with_deadline(
+    kernel: &KernelClient,
+    runtime: &Arc<WasmRuntime>,
+    req: SpawnProcessReq,
+    deadline: Instant,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<u32, Errno> {
+    let umask = req.umask;
+    let sig_snap = req.signals.clone();
+    let host_owned = req.host_owned;
+    let prepared = match kernel.try_call_sync_deadline(deadline, |reply| KernelCmd::PrepareSpawn {
+        req: Box::new(req),
+        deadline: Some(deadline),
+        cancel: cancel.clone(),
+        reply,
+    }) {
+        Ok(res) => res?,
+        Err(Errno::ETIMEDOUT) => {
+            if let Some(ref flag) = cancel {
+                flag.store(true, Ordering::Release);
+            }
+            return Err(Errno::ETIMEDOUT);
+        }
+        Err(e) => return Err(e),
+    };
+    let (pid, ctrl, fds, image) = prepared;
+    let expired = Instant::now() >= deadline
+        || cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Acquire));
+    if expired {
+        drop((ctrl, fds, image));
+        let (reply, _) = tokio::sync::oneshot::channel();
+        kernel.send_fire_and_forget(KernelCmd::ProcessExited {
+            pid,
+            code: 137,
+            signal: Some(abi::SIGKILL),
+            reply,
+        });
+        if host_owned {
+            let (reply, _) = tokio::sync::oneshot::channel();
+            kernel.send_fire_and_forget(KernelCmd::Waitpid {
+                pid: 0,
+                target: pid as i32,
+                options: 1,
+                host_reap: true,
+                reply,
+            });
+        }
+        return Err(Errno::ETIMEDOUT);
+    }
     spawn_process_thread(
         pid,
         ctrl,
@@ -1341,7 +1397,7 @@ fn run_process_thread(
     store.set_epoch_deadline(1);
     store.epoch_deadline_callback(|ctx| {
         let host = ctx.data();
-        let killed = (host.signals.ctrl.state.load(Ordering::SeqCst) & CTRL_KILLED) != 0;
+        let killed = host.signals.ctrl.killed_signal().is_some();
         let canceled = host
             .cancel_flag
             .as_ref()
@@ -1574,7 +1630,7 @@ fn write_stderr_diag(store: &Store<ProcessHost>, msg: &str) {
     if let Some(entry) = store.data().fds.get(&2) {
         match &entry.kind {
             GuestFdKind::PtySlave { pty, .. } => {
-                let _ = pty.write_from_slave(msg.as_bytes());
+                let _ = pty.write_slave(msg.as_bytes(), true, || Ok(()));
             }
             GuestFdKind::Pipe { handle, .. } if handle.is_writer => {
                 let _ = handle.buf.write(msg.as_bytes(), true, || Ok(()));

@@ -37,6 +37,7 @@ pub(crate) struct PinnedGuiFd {
 pub(crate) fn compute_peer_grants(
     live: bool,
     unit_image: Option<&str>,
+    builtin_app: Option<&str>,
     peer_uid: u32,
     session_uid: u32,
     same_login_session: bool,
@@ -44,7 +45,10 @@ pub(crate) fn compute_peer_grants(
     if !live {
         return PeerGrants::default();
     }
-    if unit_image == Some("desktop-shell") && peer_uid == session_uid && same_login_session {
+    if unit_image == Some("desktop-shell")
+        && peer_uid == session_uid
+        && (same_login_session || (peer_uid == 0 && session_uid == 0))
+    {
         return PeerGrants {
             roles: vec![
                 SurfaceRole::Panel,
@@ -52,12 +56,21 @@ pub(crate) fn compute_peer_grants(
                 SurfaceRole::Launcher,
             ],
             allow_host_kind: true,
+            builtin_app: None,
         };
     }
     if unit_image == Some("greeter") && peer_uid == 0 {
         return PeerGrants {
             roles: vec![SurfaceRole::Lock, SurfaceRole::Greeter],
             allow_host_kind: true,
+            builtin_app: None,
+        };
+    }
+    if let Some(app_id) = builtin_app {
+        return PeerGrants {
+            roles: Vec::new(),
+            allow_host_kind: false,
+            builtin_app: Some(app_id.to_string()),
         };
     }
     PeerGrants::default()
@@ -82,7 +95,10 @@ pub(crate) fn validate_gui_control_request(
     let allowed = if is_system {
         matches!(
             unit,
-            "graphical.target" | "compositor.service" | "greeter.service"
+            "graphical.target"
+                | "compositor.service"
+                | "greeter.service"
+                | "desktop-shell-root.service"
         )
     } else {
         matches!(unit, "graphical.target" | "desktop-shell.service")
@@ -112,7 +128,6 @@ pub(crate) fn validate_cloud_control_request(req_json: &str) -> Result<Value, Er
             | "cloud.mount"
             | "devattach@archive.service"
             | "devattach@media.service"
-            | "devattach@present.service"
             | "devattach@snd.service"
     );
     if !allowed {
@@ -343,7 +358,14 @@ impl Kernel {
                 let grants = if let Some(meta) = rt.proc_meta.get(&peer.pid) {
                     let same_session = meta.login_session.as_deref() == Some(&session.id)
                         && meta.login_generation == Some(session.generation());
-                    compute_peer_grants(live, meta.unit_image, peer.uid, session.uid, same_session)
+                    compute_peer_grants(
+                        live,
+                        meta.unit_image,
+                        meta.verified_builtin_app,
+                        peer.uid,
+                        session.uid,
+                        same_session,
+                    )
                 } else {
                     PeerGrants::default()
                 };
@@ -608,6 +630,10 @@ impl Kernel {
             return Err(map_errno(Errno::EACCES));
         }
         let vfs = rt.vfs.clone();
+        let cloud_root = rt
+            .mounted_root
+            .as_ref()
+            .is_some_and(|m| m.fstype == "cloudfs");
         let sess = rt
             .sessions
             .get_mut(session_id)
@@ -637,7 +663,7 @@ impl Kernel {
                 identity: identity.clone(),
                 umask: 0o022,
                 remote: None,
-                cloud_access: false,
+                cloud_access: cloud_root,
                 allowed_remote_scope: None,
             },
             "gui-session-helper",
@@ -649,6 +675,8 @@ impl Kernel {
             .spawn(spec, crate::now_secs())
             .map_err(|e| map_errno(e.errno))?
             .pid;
+        let ep = state.account_epoch;
+        state.proc_account_epoch.insert(pid, ep);
         let cred = vfs::Cred::new(identity);
         if let Err(e) = vfs.spawn_process(
             pid,
@@ -664,11 +692,43 @@ impl Kernel {
             return Err(map_errno(e));
         }
         sess.gui_session_helper = Some(pid);
-        let mut meta =
-            crate::vfs_engine::ProcessVfsMeta::with_cred(Some(session_id.into()), false, cred);
+        rt.cloud_mount.set_cloud_access(pid, cloud_root);
+        let mut meta = crate::vfs_engine::ProcessVfsMeta::with_cred(
+            Some(session_id.into()),
+            cloud_root,
+            cred,
+        );
         meta.login_generation = Some(login_gen);
         rt.proc_meta.insert(pid, meta);
         Ok(pid)
+    }
+
+    /// Ensure the per-user service manager `user-session@<uid>.service` is running on system PID 1
+    /// for the active non-zero graphical login session UID (needed when switching accounts or
+    /// booting a Cloud `/` sysroot as a non-1000 Cloud IAM user; #128).
+    pub async fn ensure_user_session_rpc(
+        &self,
+        session_id: String,
+        socket_op: Function,
+    ) -> Result<JsValue, JsValue> {
+        let uid = {
+            let st = self.state.borrow();
+            if st.login_session.shutdown.is_some() || st.login_session.id != session_id {
+                return Err(map_errno(Errno::EACCES));
+            }
+            st.login_session.uid
+        };
+        if uid == 0 {
+            return Ok(json_to_js(&json!({ "status": "ok", "uid": 0 }))?);
+        }
+        let unit = format!("user-session@{uid}.service");
+        self.send_init_control_rpc(
+            true,
+            None,
+            json!({ "op": "start", "unit": unit }),
+            socket_op,
+        )
+        .await
     }
 
     /// Whitelisted graphical unit control RPC against PID 1 (`/run/init/control.sock`) or
@@ -682,6 +742,20 @@ impl Kernel {
     ) -> Result<JsValue, JsValue> {
         let req_val = validate_gui_control_request(is_system, &req_json).map_err(map_errno)?;
         self.send_init_control_rpc(is_system, Some(&session_id), req_val, socket_op)
+            .await
+    }
+
+    /// Whitelisted seat power-control RPC (`"reboot"` or `"poweroff"`) against system PID 1
+    /// (`/run/init/control.sock`), matching `systemd-logind` local seat reboot/poweroff policy (#128).
+    pub async fn system_power_control_rpc(
+        &self,
+        op: String,
+        socket_op: Function,
+    ) -> Result<JsValue, JsValue> {
+        if op != "reboot" && op != "poweroff" {
+            return Err(map_errno(Errno::EPERM));
+        }
+        self.send_init_control_rpc(true, None, json!({ "op": op }), socket_op)
             .await
     }
 
@@ -1201,7 +1275,7 @@ mod tests {
     #[test]
     fn peer_roles_grants_follow_kernel_privilege_matrix() {
         // desktop-shell.service (matching user + login session) -> Panel/Background/Launcher + host kind
-        let shell = compute_peer_grants(true, Some("desktop-shell"), 1000, 1000, true);
+        let shell = compute_peer_grants(true, Some("desktop-shell"), None, 1000, 1000, true);
         assert_eq!(
             shell.roles,
             vec![
@@ -1211,26 +1285,44 @@ mod tests {
             ]
         );
         assert!(shell.allow_host_kind);
+        assert_eq!(shell.builtin_app, None);
 
         // Manually executed /usr/bin/desktop-shell (unit_image = None) -> ZERO grants
-        let manual = compute_peer_grants(true, None, 1000, 1000, true);
+        let manual = compute_peer_grants(true, None, None, 1000, 1000, true);
         assert_eq!(manual, PeerGrants::default());
 
         // desktop-shell from wrong session -> ZERO grants
-        let wrong_sess = compute_peer_grants(true, Some("desktop-shell"), 1000, 1000, false);
+        let wrong_sess = compute_peer_grants(true, Some("desktop-shell"), None, 1000, 1000, false);
         assert_eq!(wrong_sess, PeerGrants::default());
 
         // greeter.service as root -> Lock/Greeter + host kind
-        let greeter = compute_peer_grants(true, Some("greeter"), 0, 1000, false);
+        let greeter = compute_peer_grants(true, Some("greeter"), None, 0, 1000, false);
         assert_eq!(greeter.roles, vec![SurfaceRole::Lock, SurfaceRole::Greeter]);
         assert!(greeter.allow_host_kind);
+        assert_eq!(greeter.builtin_app, None);
 
         // greeter as non-root -> ZERO grants
-        let bad_greeter = compute_peer_grants(true, Some("greeter"), 1000, 1000, true);
+        let bad_greeter = compute_peer_grants(true, Some("greeter"), None, 1000, 1000, true);
         assert_eq!(bad_greeter, PeerGrants::default());
 
-        // Exited process -> ZERO grants
-        let dead = compute_peer_grants(false, Some("desktop-shell"), 1000, 1000, true);
+        // Digest-verified built-in window apps receive ONLY `builtin_app` (never host roles!).
+        for app in [
+            "terminal",
+            "files",
+            "editor",
+            "mounts",
+            "settings",
+            "preview",
+            "present",
+        ] {
+            let g = compute_peer_grants(true, None, Some(app), 1000, 1000, true);
+            assert!(g.roles.is_empty());
+            assert!(!g.allow_host_kind);
+            assert_eq!(g.builtin_app.as_deref(), Some(app));
+        }
+
+        // Exited process -> ZERO grants (even if verified built-in app)
+        let dead = compute_peer_grants(false, Some("desktop-shell"), Some("settings"), 1000, 1000, true);
         assert_eq!(dead, PeerGrants::default());
     }
 
@@ -1279,6 +1371,14 @@ mod tests {
         assert!(validate_cloud_control_request(r#"{"op":"stop","unit":"cloud.mount"}"#).is_ok());
         assert!(validate_cloud_control_request(r#"{"op":"start","unit":"devattach@archive.service"}"#).is_ok());
         assert!(validate_cloud_control_request(r#"{"op":"status","unit":"devattach@snd.service"}"#).is_ok());
+        assert_eq!(
+            validate_cloud_control_request(r#"{"op":"start","unit":"devattach@present.service"}"#),
+            Err(Errno::EPERM)
+        );
+        assert_eq!(
+            validate_cloud_control_request(r#"{"op":"status","unit":"devattach@present.service"}"#),
+            Err(Errno::EPERM)
+        );
         assert_eq!(
             validate_cloud_control_request(r#"{"op":"start","unit":"kubelet.service"}"#),
             Err(Errno::EPERM)

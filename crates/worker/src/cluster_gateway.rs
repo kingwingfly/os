@@ -19,15 +19,34 @@ use worker::*;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct VerifiedClusterCred {
+    pub enrolled_cluster: Option<String>,
     pub grant: ClusterGrant,
     pub ns: String,
     pub cred_hash: String,
     pub instance_id: String,
 }
 
+impl VerifiedClusterCred {
+    pub(crate) fn check_cluster(&self, cluster: &str) -> std::result::Result<(), ClusterError> {
+        if (self.ns.starts_with("node.") && self.enrolled_cluster.is_none())
+            || self
+                .enrolled_cluster
+                .as_deref()
+                .is_some_and(|bound| bound != cluster)
+        {
+            return Err(ClusterError::because(
+                Errno::EACCES,
+                "credential belongs to another cluster",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct ClusterDoRpc {
     pub grant: ClusterGrant,
+    pub enrolled_cluster: Option<String>,
     pub cluster: String,
     pub call: ClusterCall,
 }
@@ -144,12 +163,15 @@ pub(crate) async fn verify_cluster(
     resources::checked_io(
         env,
         IoRequest {
+            batch_id: None,
             ns: verified.ns.clone(),
             token: verified.cred_hash.clone(),
             token_is_hash: true,
             pid: None,
             write: false,
             bytes: 0,
+            settle_admitted: false,
+            instance_id: None,
         },
     )
     .await
@@ -222,12 +244,15 @@ pub(crate) async fn revalidate_sessions(
         let alive = resources::checked_io(
             env,
             IoRequest {
+                batch_id: None,
                 ns,
                 token: cred_hash,
                 token_is_hash: true,
                 pid: None,
                 write: false,
                 bytes: 0,
+                settle_admitted: false,
+                instance_id: None,
             },
         )
         .await
@@ -341,7 +366,9 @@ async fn handle_rpc(
     let verified = verify_cluster(req, env).await?;
     let body = read_bounded_body(req, CLUSTER_RPC_BODY_MAX_BYTES).await?;
     let rpc = ClusterRpcRequest::decode(&body)?;
+    verified.check_cluster(&rpc.cluster)?;
     let cmd = ClusterDoRpc {
+        enrolled_cluster: verified.enrolled_cluster,
         grant: verified.grant,
         cluster: rpc.cluster.clone(),
         call: rpc.call,
@@ -365,6 +392,7 @@ async fn handle_watch_ticket(
     }
     let body = read_bounded_body(req, 4096).await?;
     let ticket_req = WatchTicketRequest::decode(&body)?;
+    verified.check_cluster(&ticket_req.cluster)?;
     let cmd = ClusterIssueTicket {
         cred: verified,
         cluster: ticket_req.cluster.clone(),
@@ -419,6 +447,7 @@ async fn handle_watch_ws(
                 "cluster_watch capability required",
             ));
         }
+        verified.check_cluster(&cluster)?;
         let cmd = ClusterIssueTicket {
             cred: verified,
             cluster: cluster.clone(),
@@ -465,4 +494,33 @@ async fn handle_watch_ws(
         .fetch_with_request(sub)
         .await
         .map_err(io_err)
+}
+
+#[cfg(test)]
+mod grant_tests {
+    use super::*;
+    #[test]
+    fn node_enrollment_is_bound_to_the_requested_cluster_across_serialization() {
+        let verified = VerifiedClusterCred {
+            enrolled_cluster: Some("blue".into()),
+            grant: ClusterGrant {
+                tenant: "org-a".into(),
+                owner: "node".into(),
+                scope: Default::default(),
+                admin: false,
+            },
+            ns: "node.enrollment".into(),
+            cred_hash: "hash".into(),
+            instance_id: "instance".into(),
+        };
+        let mut verified: VerifiedClusterCred =
+            serde_json::from_value(serde_json::json!(verified)).unwrap();
+        assert!(verified.check_cluster("blue").is_ok());
+        assert_eq!(
+            verified.check_cluster("green").unwrap_err().errno,
+            Errno::EACCES
+        );
+        verified.enrolled_cluster = None;
+        assert!(verified.check_cluster("blue").is_err());
+    }
 }

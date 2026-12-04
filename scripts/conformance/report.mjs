@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { cases, filesystems, operations, observationCases, serialize, generatedFiles, rowShape, outcomes } from './common.mjs';
-const followups=JSON.parse(readFileSync(new URL('../../docs/compat/follow-up-issues.json',import.meta.url),'utf8')).issues;
+const defaultFollowups=()=>JSON.parse(readFileSync(new URL('../../docs/compat/follow-up-issues.json',import.meta.url),'utf8')).issues;
 const hash=value=>createHash('sha256').update(serialize(value)).digest('hex');
 function group(rows,required=cases) {
   if(!Array.isArray(rows))throw new Error('missing observations');
@@ -45,7 +45,7 @@ export function differences(baseline) {
 }
 // Deliberately small, strict TOML subset: array-of-tables with JSON-compatible
 // quoted strings. Reject everything else instead of silently ignoring policy.
-export function parseExpected(text,allowedIssues=followups) {
+export function parseExpected(text,allowedIssues=defaultFollowups()) {
   const entries=[];let row;
   for(const raw of text.split('\n')) {
     const line=raw.trim();if(!line||line.startsWith('#'))continue;
@@ -91,7 +91,7 @@ export function matrix(rows,expected) {
   ).join('\n')+'\n'+`
 ## GUI protocol v1
 
-The opt-in seat has its own protocol checks. Rust exercises the portable compositor and headless host. Node launches the packaged WASI processes. Playwright exercises browser presentation. [Seat and surface contract](../architecture/contract.md#29-gui-surfaces-decided)
+The opt-in seat has its own protocol checks. Rust exercises the portable compositor and headless host. Node launches the packaged WASI processes. Rust CDP (\`cargo xtask e2e\`) exercises browser presentation. [Seat and surface contract](../architecture/contract.md#29-gui-surfaces-decided)
 
 | Case | Contract exercised |
 | --- | --- |
@@ -120,8 +120,13 @@ export function checkLatency(record,native=false) {
 export async function report(out,checking=false) {
   const baseline=JSON.parse(await readFile(join(out,generatedFiles.baseline),'utf8'));
   const rows=differences(baseline);
+  let issues=[];
+  try {
+    issues=JSON.parse(await readFile(join(out,'follow-up-issues.json'),'utf8')).issues;
+    if(!Array.isArray(issues))throw new Error('follow-up-issues.json must contain an issues array');
+  } catch(e) { if(e.code!=='ENOENT')throw e; }
   let expected=[];
-  try{expected=parseExpected(await readFile(join(out,'expected-differences.toml'),'utf8'));}catch(e){if(e.code!=='ENOENT')throw e;}
+  try{expected=parseExpected(await readFile(join(out,'expected-differences.toml'),'utf8'),issues);}catch(e){if(e.code!=='ENOENT')throw e;}
   const rendered=matrix(rows,expected);
   if(checking) {
     check(rows,expected);

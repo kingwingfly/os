@@ -344,10 +344,10 @@ export async function serveMountBackend({ kernel, table, registry, pid, sockId, 
         const errno = e?.errno ?? 'EIO';
         const message = typeof e?.message === 'string' && e.message && e.message !== errno ? e.message : '';
         const hint = typeof e?.hint === 'string' ? e.hint : '';
-        reply = { Err: message || hint ? { errno, ...(message ? { message } : {}), ...(hint ? { hint } : {}) } : errno };
+        reply = { Err: { errno, ...(message ? { message } : {}), ...(hint ? { hint } : {}) } };
       }
       let bytes = encoder.encode(JSON.stringify(reply) + '\n');
-      if (bytes.length > 65536) bytes = encoder.encode('{"Err":"E2BIG"}\n');
+      if (bytes.length > 65536) bytes = encoder.encode('{"Err":{"errno":"E2BIG"}}\n');
       let sent = 0;
       while (sent < bytes.length) {
         const data = btoa(String.fromCharCode(...bytes.subarray(sent, sent + 4096)));
@@ -384,7 +384,11 @@ export async function startMountHost(context) {
   serving.catch(e => context.onError?.(e));
   return async () => {
     controller.abort();
-    try { await serving; await Promise.allSettled(pending); }
-    finally { await context.socketOp({ pid, args: { op: 'close', sockId } }); }
+    try {
+      await serving.catch(() => {});
+      await Promise.allSettled(pending);
+    } finally {
+      await context.socketOp({ pid, args: { op: 'close', sockId } }).catch(() => {});
+    }
   };
 }

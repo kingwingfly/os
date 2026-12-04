@@ -130,6 +130,7 @@ pub fn abi_to_wasi(errno: Errno) -> u32 {
         EFBIG => WASI_EFBIG,
         ENOSPC => WASI_ENOSPC,
         EROFS => WASI_EROFS,
+        ESPIPE => WASI_ESPIPE,
         EMLINK => WASI_EMLINK,
         EPIPE => WASI_EPIPE,
         ERANGE => WASI_ERANGE,

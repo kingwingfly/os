@@ -30,11 +30,12 @@ pub const ID_MAX: usize = 128;
 /// must be minted from an authenticated cloud session or explicitly attenuated from
 /// a parent remote credential.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RemoteScope {
     /// Cloud filesystem (`/api/fs`, `/api/file`, `/api/pwrite`, `/api/sys` cloud paths).
     #[serde(default)]
     pub cloud_fs: bool,
-    /// Explicitly attached remote device drivers (`archive`, `media`, `present`, `snd`).
+    /// Explicitly attached remote device drivers (`archive`, `media`, `snd`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub devices: Vec<String>,
     /// Server-hosted container jobs.
@@ -229,6 +230,99 @@ pub fn repo_pattern_covers(outer: &str, inner: &str) -> bool {
 }
 
 impl RemoteScope {
+    /// Whether the child grants only capabilities permitted by this ceiling.
+    pub fn contains(&self, child: &RemoteScope) -> bool {
+        let Self {
+            cloud_fs,
+            devices,
+            containers,
+            relay,
+            volumes,
+            volume_ids,
+            volumes_ro,
+            registry_pull,
+            registry_push,
+            registry_repos,
+            cluster_read,
+            cluster_write,
+            cluster_watch,
+            cluster_lease,
+            cluster_compact,
+            cluster_prefixes,
+            cluster_node_id,
+            net,
+            overlay,
+            org_id,
+            namespace_id,
+            sysroot_id,
+            sysroot_ro,
+            policy_epoch,
+        } = child;
+        fn covers_list(
+            parent: &[String],
+            child: &[String],
+            covers: impl Fn(&str, &str) -> bool,
+        ) -> bool {
+            parent.is_empty()
+                || (!child.is_empty() && child.iter().all(|c| parent.iter().any(|p| covers(p, c))))
+        }
+        fn retains_id(parent: &Option<String>, child: &Option<String>) -> bool {
+            child.as_deref().is_none_or(valid_cluster_record_id) && retains(parent, child)
+        }
+        fn retains<T: Eq>(parent: &Option<T>, child: &Option<T>) -> bool {
+            parent.is_none() || parent == child
+        }
+        (!cloud_fs || self.cloud_fs)
+            && devices.iter().all(|d| self.allows_device(d))
+            && (!containers || self.containers)
+            && (!relay || self.relay)
+            && (!volumes
+                || (self.volumes
+                    && (!self.volumes_ro || *volumes_ro)
+                    && covers_list(&self.volume_ids, volume_ids, |a, b| a == b)))
+            && (!registry_pull || self.registry_pull)
+            && (!registry_push || self.registry_push)
+            && (!(*registry_pull || *registry_push)
+                || covers_list(&self.registry_repos, registry_repos, repo_pattern_covers))
+            && (!cluster_read || self.cluster_read)
+            && (!cluster_write || self.cluster_write)
+            && (!cluster_watch || self.cluster_watch)
+            && (!cluster_lease || self.cluster_lease)
+            && (!cluster_compact
+                || (self.cluster_compact
+                    && self.cluster_prefixes.is_empty()
+                    && cluster_prefixes.is_empty()
+                    && self.cluster_node_id.is_none()
+                    && cluster_node_id.is_none()))
+            && (!child.has_cluster()
+                || (self.cluster_prefixes.len() <= crate::cluster_state::CLUSTER_MAX_PREFIX_GRANTS
+                    && self
+                        .cluster_prefixes
+                        .iter()
+                        .all(|p| valid_cluster_prefix_pattern(p))
+                    && cluster_prefixes.len() <= crate::cluster_state::CLUSTER_MAX_PREFIX_GRANTS
+                    && cluster_prefixes
+                        .iter()
+                        .all(|p| valid_cluster_prefix_pattern(p))
+                    && covers_list(
+                        &self.cluster_prefixes,
+                        cluster_prefixes,
+                        cluster_prefix_covers,
+                    )))
+            && retains_id(&self.cluster_node_id, cluster_node_id)
+            && net
+                .as_ref()
+                .is_none_or(|c| self.net.as_ref().is_some_and(|p| p.contains(c)))
+            && overlay
+                .as_ref()
+                .is_none_or(|c| self.overlay.as_ref().is_some_and(|p| p.contains(c)))
+            && retains_id(&self.org_id, org_id)
+            && retains_id(&self.namespace_id, namespace_id)
+            && retains_id(&self.sysroot_id, sysroot_id)
+            && (!self.sysroot_ro || *sysroot_ro)
+            && retains(&self.policy_epoch, policy_epoch)
+    }
+
     pub fn cloud_only() -> Self {
         Self {
             cloud_fs: true,
@@ -538,7 +632,10 @@ impl RemoteScope {
         let (org_id, org_ok) = narrow_opt_id(&self.org_id, &requested.org_id);
         let (namespace_id, ns_ok) = narrow_opt_id(&self.namespace_id, &requested.namespace_id);
         let (sysroot_id, sr_ok) = narrow_opt_id(&self.sysroot_id, &requested.sysroot_id);
-        let tenant_ok = org_ok && ns_ok && sr_ok;
+        let epoch_ok = self.policy_epoch.is_none()
+            || requested.policy_epoch.is_none()
+            || self.policy_epoch == requested.policy_epoch;
+        let tenant_ok = org_ok && ns_ok && sr_ok && epoch_ok;
         if !tenant_ok {
             return RemoteScope::default();
         }
@@ -600,6 +697,7 @@ impl RemoteScope {
 /// One live host per `instance_id`; presenting a mismatched or stale `host_proof`
 /// fails closed with `ESTALE` / `EACCES`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AttachInstance {
     pub instance: InstanceIdentity,
     /// Opaque secret proof generated locally by the owning host; the server stores
@@ -618,6 +716,7 @@ pub struct AttachResult {
 /// Mint a remote service credential bound to an attached `(instance_id, host_proof)`
 /// from the caller's authenticated cloud session cookie (never from local uid claims).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MintServiceCred {
     pub instance_id: String,
     pub host_proof: String,
@@ -645,6 +744,7 @@ pub struct MintServiceCred {
 /// Derive a monotonically attenuated remote credential from an existing live parent token
 /// (for re-exec attenuation or explicit privilege-drop remote identity binding).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeriveServiceCred {
     pub instance_id: String,
     pub host_proof: String,
@@ -665,6 +765,11 @@ pub struct DeriveServiceCred {
     /// Optional server-side write bytes-per-second quota installed atomically on derive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wbps: Option<u64>,
+    /// Optional caller-requested expiry ceiling (Unix epoch seconds). The authority strictly
+    /// clamps the derived credential to `min(parent_expires, now + PROCESS_TOKEN_TTL, requested_expires)`
+    /// (also bounded by lineage max lifetime) and rejects `requested_expires <= now` (`EINVAL`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_expires: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -684,6 +789,7 @@ pub struct ServiceCredIssued {
 
 /// Renew an attached instance's lease and its active remote service tokens.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RenewInstance {
     pub instance_id: String,
     pub host_proof: String,
@@ -704,6 +810,7 @@ pub struct RenewResult {
 /// Immediately revoke one or more remote service tokens when their last local process
 /// holder exits, is SIGKILLed, or drops local privilege.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RevokeTokens {
     pub instance_id: String,
     pub host_proof: String,
@@ -713,6 +820,7 @@ pub struct RevokeTokens {
 /// Detach an instance cleanly on orderly shutdown, revoking all of its remote credentials
 /// and releasing its host fence immediately.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DetachInstance {
     pub instance_id: String,
     pub host_proof: String,
@@ -722,6 +830,7 @@ pub struct DetachInstance {
 /// credential (enforced by the server on every remote storage/container/relay I/O regardless
 /// of client claims).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RemoteIoQuota {
     pub instance_id: String,
     pub host_proof: String,
@@ -741,6 +850,7 @@ pub const BOOTSTRAP_TTL_MAX_SECS: u64 = 900;
 /// Requires a live authenticated non-guest cloud session + attached instance; NEVER usable
 /// directly on `/api/cluster/*`, `/v2/*`, `/api/volumes/*`, or `/api/fs`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MintBootstrapToken {
     pub instance_id: String,
     pub host_proof: String,
@@ -758,6 +868,7 @@ pub struct MintBootstrapToken {
 /// Exchange a single-use bootstrap token (cookie-less) for an isolated `node.<enrollment_id>`
 /// host-fenced `ServiceAuth v2` credential bound to `instance` + `host_proof`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExchangeBootstrapToken {
     pub bootstrap_token: String,
     pub instance: InstanceIdentity,
@@ -767,6 +878,7 @@ pub struct ExchangeBootstrapToken {
 /// Revoke all enrolled `node.*` credentials (and active leases/watches) for `node_id`
 /// (or a specific `enrollment_id`). Requires a live authenticated cloud session + attached instance.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RevokeNode {
     pub instance_id: String,
     pub host_proof: String,
@@ -931,6 +1043,65 @@ mod tests {
     }
 
     #[test]
+    fn contains_checks_wildcards_read_only_pins_and_optional_network_grants() {
+        use crate::net_ctl::{EgressRule, HostMatch, NetScope, PortRange, TlsPolicy};
+        use crate::overlay::OverlayScope;
+        let parent = RemoteScope {
+            volumes: true,
+            volumes_ro: true,
+            volume_ids: vec!["v".into()],
+            registry_pull: true,
+            registry_repos: vec!["team/*".into()],
+            cluster_read: true,
+            cluster_prefixes: vec!["nodes/*".into()],
+            org_id: Some("org:test".into()),
+            policy_epoch: Some(3),
+            net: Some(NetScope {
+                rules: vec![EgressRule {
+                    host: HostMatch::Suffix("example.com".into()),
+                    ports: vec![PortRange { start: 80, end: 90 }],
+                    tls: TlsPolicy::Any,
+                }],
+                quota: Default::default(),
+            }),
+            overlay: Some(OverlayScope {
+                allowed_peer_cidrs: vec!["10.0.0.0/8".into()],
+                ..OverlayScope::default_network()
+            }),
+            ..Default::default()
+        };
+        let mut child = parent.clone();
+        child.registry_repos = vec!["team/app".into()];
+        child.cluster_prefixes = vec!["nodes/n1".into()];
+        let rule = &mut child.net.as_mut().unwrap().rules[0];
+        rule.host = HostMatch::Exact("app.example.com".into());
+        rule.ports = vec![PortRange { start: 82, end: 82 }];
+        rule.tls = TlsPolicy::TlsOnly;
+        child.overlay.as_mut().unwrap().allowed_peer_cidrs = vec!["10.2.3.0/24".into()];
+        assert!(parent.contains(&child));
+        assert!(!child.contains(&parent));
+        assert!(!parent.contains(&RemoteScope {
+            volumes_ro: false,
+            ..child.clone()
+        }));
+        assert!(!parent.contains(&RemoteScope {
+            volume_ids: vec![],
+            ..child.clone()
+        }));
+        assert!(!parent.contains(&RemoteScope {
+            org_id: None,
+            ..child.clone()
+        }));
+        let offline = RemoteScope {
+            net: None,
+            overlay: None,
+            ..child.clone()
+        };
+        assert!(parent.contains(&offline));
+        assert!(!offline.contains(&child));
+    }
+
+    #[test]
     fn volume_grants_only_narrow() {
         let full = RemoteScope::full();
         let a = RemoteScope {
@@ -947,10 +1118,9 @@ mod tests {
         assert!(!a.allows_volume("a", true));
         assert!(a.allows_volume("a", false));
         assert!(!a.attenuate_without_net(&b).volumes);
-        assert!(!a.attenuate_without_net(&b).attenuate_without_net(&full).volumes);
         assert!(
-            !serde_json::from_str::<RemoteScope>(r#"{"cloud_fs":true}"#)
-                .unwrap()
+            !a.attenuate_without_net(&b)
+                .attenuate_without_net(&full)
                 .volumes
         );
     }
@@ -1179,10 +1349,6 @@ mod tests {
         let overflow_inter = parent_many.attenuate_without_net(&req_many);
         assert!(!overflow_inter.has_cluster());
         assert!(overflow_inter.cluster_prefixes.is_empty());
-
-        // Legacy JSON without cluster_* fields defaults all cluster booleans to false.
-        let legacy: RemoteScope = serde_json::from_str(r#"{"cloud_fs":true}"#).unwrap();
-        assert!(!legacy.has_cluster());
     }
 
     #[test]
@@ -1352,5 +1518,98 @@ mod tests {
         });
         assert!(cross_org.is_empty());
         assert!(cross_org.org_id.is_none());
+    }
+
+    #[test]
+    fn remote_scope_and_service_auth_requests_reject_unknown_fields() {
+        // Valid minimal & scoped payloads succeed.
+        assert_eq!(
+            serde_json::from_str::<RemoteScope>("{}").unwrap(),
+            RemoteScope::default()
+        );
+        let valid_scope: RemoteScope = serde_json::from_str(
+            r#"{"volumes":true,"volume_ids":["v1"],"volumes_ro":true,"registry_pull":true,"registry_repos":["team/*"]}"#,
+        )
+        .unwrap();
+        assert_eq!(valid_scope.volume_ids, vec!["v1"]);
+        assert!(valid_scope.volumes_ro);
+
+        // Misspelled security-sensitive restriction fields MUST fail closed instead of silently
+        // widening scope (e.g. `volume_id` instead of `volume_ids` would otherwise default to
+        // empty = all tenant volumes!).
+        for bad_scope in [
+            r#"{"volumes":true,"volume_id":["v1"]}"#,
+            r#"{"volumes":true,"volume_ids":["v1"],"volumes_readonly":true}"#,
+            r#"{"registry_pull":true,"registry_repo":["team/*"]}"#,
+            r#"{"cluster_read":true,"cluster_prefix":["nodes/*"]}"#,
+            r#"{"cloud_fs":true,"sysroot_readonly":true}"#,
+            r#"{"cloud_fs":true,"org":"org:acme"}"#,
+            r#"{"unknown_flag":true}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<RemoteScope>(bad_scope).is_err(),
+                "RemoteScope must reject unknown field in {bad_scope}"
+            );
+        }
+
+        // Containing ServiceAuth v2 request structs MUST also reject unknown fields (top-level and
+        // nested inside `scope`).
+        for bad_req in [
+            r#"{"attach_instance":{"instance":{"instance":"i","host":"h"},"host_proof":"p","extra":1}}"#,
+            r#"{"mint_service_cred":{"instance_id":"i","host_proof":"p","extra":1}}"#,
+            r#"{"mint_service_cred":{"instance_id":"i","host_proof":"p","scope":{"volumes":true,"volume_id":["v1"]}}}"#,
+            r#"{"derive_service_cred":{"instance_id":"i","host_proof":"p","parent_token":"t","requested_expiry":123}}"#,
+            r#"{"derive_service_cred":{"instance_id":"i","host_proof":"p","parent_token":"t","scope":{"volumes":true,"volume_id":["v1"]}}}"#,
+            r#"{"renew_instance":{"instance_id":"i","host_proof":"p","active_tokens":[],"extra":1}}"#,
+            r#"{"revoke_tokens":{"instance_id":"i","host_proof":"p","tokens":[],"extra":1}}"#,
+            r#"{"detach_instance":{"instance_id":"i","host_proof":"p","extra":1}}"#,
+            r#"{"set_remote_io_quota":{"instance_id":"i","host_proof":"p","token":"t","cgroup":"/user","extra":1}}"#,
+            r#"{"mint_bootstrap_token":{"instance_id":"i","host_proof":"p","node_id":"n1","extra":1}}"#,
+            r#"{"mint_bootstrap_token":{"instance_id":"i","host_proof":"p","node_id":"n1","scope":{"cluster_read":true,"cluster_prefix":["nodes/*"]}}}"#,
+            r#"{"exchange_bootstrap_token":{"bootstrap_token":"osbt_1","instance":{"instance":"i","host":"h"},"host_proof":"p","extra":1}}"#,
+            r#"{"revoke_node":{"instance_id":"i","host_proof":"p","node_id":"n1","extra":1}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Request>(bad_req).is_err(),
+                "ServiceAuth Request must reject unknown field in {bad_req}"
+            );
+        }
+    }
+
+    #[test]
+    fn derive_service_cred_requested_expires_round_trip() {
+        let without = DeriveServiceCred {
+            instance_id: "inst-1".into(),
+            host_proof: "proof-1".into(),
+            parent_token: "parent-tok".into(),
+            scope: RemoteScope::cloud_only(),
+            cloud_access: true,
+            umask: None,
+            cgroup: Some("/user".into()),
+            revoke_parent: false,
+            rbps: None,
+            wbps: None,
+            requested_expires: None,
+        };
+        let raw_without = serde_json::to_string(&Request::DeriveServiceCred(without.clone())).unwrap();
+        assert!(
+            !raw_without.contains("requested_expires"),
+            "None requested_expires must be omitted on the wire: {raw_without}"
+        );
+        assert_eq!(
+            serde_json::from_str::<Request>(&raw_without).unwrap(),
+            Request::DeriveServiceCred(without.clone())
+        );
+
+        let with = DeriveServiceCred {
+            requested_expires: Some(1_700_000_120),
+            ..without
+        };
+        let raw_with = serde_json::to_string(&Request::DeriveServiceCred(with.clone())).unwrap();
+        assert!(raw_with.contains("\"requested_expires\":1700000120"));
+        assert_eq!(
+            serde_json::from_str::<Request>(&raw_with).unwrap(),
+            Request::DeriveServiceCred(with)
+        );
     }
 }

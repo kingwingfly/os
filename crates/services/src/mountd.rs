@@ -867,7 +867,20 @@ mod tests {
             matches!(request(&mut b,1000,json!({"op":"list_all"})), MountResponse::All { exports,.. } if exports.is_empty())
         );
         for kind in [
-            "cowfs", "tmpfs", "proc", "devpts", "devtmpfs", "image", "opfs", "sharefs",
+            "cowfs",
+            "tmpfs",
+            "ramfs",
+            "proc",
+            "sysfs",
+            "cgroup2",
+            "mqueue",
+            "securityfs",
+            "debugfs",
+            "devpts",
+            "devtmpfs",
+            "image",
+            "opfs",
+            "sharefs",
         ] {
             let r = request(
                 &mut b,
@@ -876,7 +889,19 @@ mod tests {
             );
             assert!(matches!(r, MountResponse::Ok {}), "{kind}: {r:?}");
         }
-        for fstype in ["tmpfs", "cowfs", "proc", "devtmpfs", "cloud"] {
+        for fstype in [
+            "tmpfs",
+            "ramfs",
+            "cowfs",
+            "proc",
+            "sysfs",
+            "cgroup2",
+            "mqueue",
+            "securityfs",
+            "debugfs",
+            "devtmpfs",
+            "cloud",
+        ] {
             assert_errno(
                 request(
                     &mut b,
@@ -886,14 +911,16 @@ mod tests {
                 Errno::EPERM,
             );
         }
-        assert_errno(
-            request(
-                &mut b,
-                0,
-                json!({"op":"attach","fstype":"sysfs","source":"","target":"/sys"}),
-            ),
-            Errno::ENODEV,
-        );
+        for unmountable in ["ext4", "pipefs", "sockfs", "nsfs", "anon_inodefs"] {
+            assert_errno(
+                request(
+                    &mut b,
+                    0,
+                    json!({"op":"attach","fstype":unmountable,"source":"","target":"/mnt/x"}),
+                ),
+                Errno::ENODEV,
+            );
+        }
         assert!(matches!(
             request(
                 &mut b,

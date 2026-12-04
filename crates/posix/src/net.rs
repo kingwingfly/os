@@ -17,6 +17,7 @@ use abi::net_ctl::{
     decode_control_payload, decode_data_frame_body, encode_control_frame, encode_unix_data_frame,
     read_control_frame,
 };
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 
@@ -67,6 +68,64 @@ pub struct NetStatus {
     pub ready: bool,
 }
 
+/// Stateful framed-write buffer preserving partial nonblocking frame offsets across
+/// `EAGAIN`/`EINTR` (`USER2-P2-12`).
+#[derive(Default)]
+struct FramedTxBuffer {
+    frame: Vec<u8>,
+    offset: usize,
+}
+
+impl FramedTxBuffer {
+    fn has_pending(&self) -> bool {
+        self.offset < self.frame.len()
+    }
+
+    fn flush_with<F>(&mut self, mut send_fn: F) -> Result<(), Errno>
+    where
+        F: FnMut(&[u8]) -> Result<usize, Errno>,
+    {
+        while self.offset < self.frame.len() {
+            match send_fn(&self.frame[self.offset..]) {
+                Ok(0) => return Err(Errno::EPIPE),
+                Ok(n) => {
+                    self.offset = self.offset.saturating_add(n).min(self.frame.len());
+                }
+                Err(Errno::EINTR) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        self.frame.clear();
+        self.offset = 0;
+        Ok(())
+    }
+
+    fn send_encoded_with<F>(&mut self, encoded: Vec<u8>, mut send_fn: F) -> Result<(), Errno>
+    where
+        F: FnMut(&[u8]) -> Result<usize, Errno>,
+    {
+        if self.has_pending() {
+            // Retrying the exact frame that previously returned `EAGAIN` resumes from its
+            // recorded offset instead of duplicating the prefix on the wire.
+            if self.frame == encoded {
+                return self.flush_with(send_fn);
+            }
+            if self.offset == 0 {
+                // Nothing from the previously queued frame reached the wire yet; safe to replace.
+                self.frame = encoded;
+                self.offset = 0;
+                return self.flush_with(send_fn);
+            }
+            // A prefix of an earlier frame is already on the wire: finish it before starting a
+            // new frame so wire framing can never be corrupted.
+            self.flush_with(&mut send_fn)?;
+        }
+        self.frame = encoded;
+        self.offset = 0;
+        self.flush_with(send_fn)
+    }
+}
+
 /// Connected outbound TCP/TLS stream mediated by `/run/netd.sock`.
 pub struct NetStream {
     sock: UnixStream,
@@ -76,6 +135,7 @@ pub struct NetStream {
     quota: NetQuota,
     mode: StreamMode,
     rx_buf: VecDeque<u8>,
+    tx_frame: RefCell<FramedTxBuffer>,
 }
 
 impl NetStream {
@@ -136,6 +196,7 @@ impl NetStream {
                 quota,
                 mode,
                 rx_buf: VecDeque::new(),
+                tx_frame: RefCell::new(FramedTxBuffer::default()),
             }),
             NetdResp::Error {
                 errno,
@@ -283,22 +344,41 @@ impl NetStream {
         self.sock.send(data, MSG_NOSIGNAL)
     }
 
-    /// Write all raw bytes (`StreamMode::Raw`), looping across partial writes.
+    /// Write all raw bytes (`StreamMode::Raw`), looping across partial writes and retrying `EINTR`.
     pub fn write_all(&self, mut data: &[u8]) -> Result<(), Errno> {
         while !data.is_empty() {
-            let n = self.sock.send(data, MSG_NOSIGNAL)?;
-            if n == 0 {
-                return Err(Errno::EPIPE);
+            match self.sock.send(data, MSG_NOSIGNAL) {
+                Ok(0) => return Err(Errno::EPIPE),
+                Ok(n) => data = &data[n..],
+                Err(Errno::EINTR) => continue,
+                Err(e) => return Err(e),
             }
-            data = &data[n..];
         }
         Ok(())
     }
 
+    /// Flush any partially sent framed message retained after a nonblocking `EAGAIN`.
+    pub fn flush_tx(&self) -> Result<(), Errno> {
+        self.tx_frame
+            .borrow_mut()
+            .flush_with(|chunk| self.sock.send(chunk, MSG_NOSIGNAL))
+    }
+
+    /// Return true if a partially sent framed message is still awaiting writable readiness.
+    pub fn has_buffered_tx(&self) -> bool {
+        self.tx_frame.borrow().has_pending()
+    }
+
     /// Send a single framed data-plane message (`StreamMode::Framed`).
+    ///
+    /// Retries `EINTR` internally and preserves the exact encoded frame + byte offset across
+    /// nonblocking `EAGAIN` partial writes so retrying `send_frame` or calling `flush_tx` once
+    /// writable never duplicates prefixes or corrupts framing.
     pub fn send_frame(&self, frame: &DataFrame) -> Result<(), Errno> {
         let encoded = encode_unix_data_frame(frame).map_err(|_| Errno::EINVAL)?;
-        self.write_all(&encoded)
+        self.tx_frame
+            .borrow_mut()
+            .send_encoded_with(encoded, |chunk| self.sock.send(chunk, MSG_NOSIGNAL))
     }
 
     /// Send framed data payload, splitting into `NET_DATA_CHUNK_MAX` chunks.
@@ -402,8 +482,16 @@ fn handshake_hello(sock: &UnixStream) -> Result<(), NetError> {
             versions: vec![NETD_VERSION],
         },
     )?;
-    match recv_resp(sock)? {
-        NetdResp::Welcome { .. } => Ok(()),
+    validate_welcome(recv_resp(sock)?)
+}
+
+fn validate_welcome(reply: NetdResp) -> Result<(), NetError> {
+    match reply {
+        NetdResp::Welcome {
+            version: NETD_VERSION,
+            max_chunk: NET_DATA_CHUNK_MAX,
+            initial_window: abi::net_ctl::NET_INITIAL_WINDOW_BYTES,
+        } => Ok(()),
         NetdResp::Error {
             errno,
             error,
@@ -595,6 +683,27 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr};
 
     #[test]
+    fn hello_requires_the_supported_version_and_frame_limits() {
+        use abi::net_ctl::NET_INITIAL_WINDOW_BYTES as WINDOW;
+        let welcome = |version, max_chunk, initial_window| NetdResp::Welcome {
+            version,
+            max_chunk,
+            initial_window,
+        };
+        assert!(validate_welcome(welcome(NETD_VERSION, NET_DATA_CHUNK_MAX, WINDOW)).is_ok());
+        for reply in [
+            welcome(NETD_VERSION + 1, NET_DATA_CHUNK_MAX, WINDOW),
+            welcome(NETD_VERSION, NET_DATA_CHUNK_MAX / 2, WINDOW),
+            welcome(NETD_VERSION, NET_DATA_CHUNK_MAX, 0),
+        ] {
+            assert_eq!(
+                validate_welcome(reply).unwrap_err().errno,
+                Errno::EPROTONOSUPPORT
+            );
+        }
+    }
+
+    #[test]
     fn net_error_display_and_kind_mapping() {
         let e = NetError::from_errno(Errno::EACCES, "denied");
         assert_eq!(e.error, NetErrorKind::PolicyDenied);
@@ -613,5 +722,92 @@ mod tests {
     fn non_wasm_wasix_tcp_returns_enosys() {
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080);
         assert_eq!(WasixTcpStream::connect(addr).err(), Some(Errno::ENOSYS));
+    }
+
+    #[test]
+    fn framed_tx_preserves_offset_across_eagain_and_retries_eintr() {
+        let mut tx = FramedTxBuffer::default();
+        let f1 = encode_unix_data_frame(&DataFrame::Data(b"hello-world".to_vec())).unwrap();
+        let f2 = encode_unix_data_frame(&DataFrame::Credit(4096)).unwrap();
+
+        let mut wire = Vec::new();
+        let mut step = 0usize;
+        // Step 0: accept 3 bytes (partial header); Step 1: EINTR (must retry); Step 2: accept 2 bytes; Step 3: EAGAIN.
+        let err = tx
+            .send_encoded_with(f1.clone(), |chunk| {
+                let cur = step;
+                step += 1;
+                match cur {
+                    0 => {
+                        wire.extend_from_slice(&chunk[..3]);
+                        Ok(3)
+                    }
+                    1 => Err(Errno::EINTR),
+                    2 => {
+                        wire.extend_from_slice(&chunk[..2]);
+                        Ok(2)
+                    }
+                    _ => Err(Errno::EAGAIN),
+                }
+            })
+            .unwrap_err();
+        assert_eq!(err, Errno::EAGAIN);
+        assert!(tx.has_pending());
+        assert_eq!(wire.len(), 5);
+
+        // Retrying the exact same frame resumes from byte 5 (no duplicate prefix!).
+        let mut resume_step = 0usize;
+        tx.send_encoded_with(f1.clone(), |chunk| {
+            let cur = resume_step;
+            resume_step += 1;
+            match cur {
+                0 => {
+                    wire.extend_from_slice(&chunk[..4]);
+                    Ok(4)
+                }
+                1 => Err(Errno::EINTR),
+                _ => {
+                    wire.extend_from_slice(chunk);
+                    Ok(chunk.len())
+                }
+            }
+        })
+        .unwrap();
+        assert!(!tx.has_pending());
+        assert_eq!(wire, f1);
+
+        // If a different frame is passed while a previous frame has bytes on the wire,
+        // the previous frame is flushed to completion first before the new frame begins.
+        let mut wire2 = Vec::new();
+        let mut first = true;
+        assert_eq!(
+            tx.send_encoded_with(f1.clone(), |chunk| {
+                if first {
+                    first = false;
+                    wire2.extend_from_slice(&chunk[..4]);
+                    Ok(4)
+                } else {
+                    Err(Errno::EAGAIN)
+                }
+            }),
+            Err(Errno::EAGAIN)
+        );
+        assert!(tx.has_pending());
+        // Still EAGAIN while flushing f1 -> f2 is not interleaved.
+        assert_eq!(
+            tx.send_encoded_with(f2.clone(), |_| Err(Errno::EAGAIN)),
+            Err(Errno::EAGAIN)
+        );
+        assert_eq!(wire2.len(), 4);
+        // Once writable, f1 completes cleanly followed by f2.
+        tx.send_encoded_with(f2.clone(), |chunk| {
+            wire2.extend_from_slice(chunk);
+            Ok(chunk.len())
+        })
+        .unwrap();
+        assert!(!tx.has_pending());
+        let mut expected = f1;
+        expected.extend_from_slice(&f2);
+        assert_eq!(wire2, expected);
     }
 }

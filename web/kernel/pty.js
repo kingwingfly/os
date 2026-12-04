@@ -87,11 +87,41 @@ export class Pty {
     // The master owns the input buffer even between slave readers. A pipeline's
     // first stage may exit before a later stage opens its controlling terminal.
     this.pipe.hold(PAGE, 'r');
-    this.line = []; this.queue = []; this.queued = 0; this.timer = null; this.closed = false;
+    this.line = []; this.lineWidths = []; this.col = 0; this.escState = 0;
+    this.queue = []; this.queued = 0; this.timer = null; this.closed = false;
   }
   get session() { return this.control.session; }
   set session(value) { this.control.session = value; }
   get transferable() { return { state: this.state.buffer, control: this.control.buffer, input: this.pipe.buffer, number: this.number }; }
+  resetLine() { this.line = []; this.lineWidths = []; }
+  trackOutput(data) {
+    const cols = Math.max(1, this.state.size.columns);
+    for (const byte of data) {
+      if (this.escState === 1) {
+        if (byte === 0x5b) { this.escState = 2; continue; } // CSI '['
+        if (byte === 0x5d) { this.escState = 3; continue; } // OSC ']'
+        this.escState = 0; continue;
+      }
+      if (this.escState === 2) {
+        if (byte >= 0x40 && byte <= 0x7e) this.escState = 0;
+        continue;
+      }
+      if (this.escState === 3) {
+        if (byte === 0x07) this.escState = 0;
+        else if (byte === 0x1b) this.escState = 4;
+        continue;
+      }
+      if (this.escState === 4) {
+        this.escState = byte === 0x5c ? 0 : 3;
+        continue;
+      }
+      if (byte === 0x1b) { this.escState = 1; continue; }
+      if (byte === 10 || byte === 13) this.col = 0;
+      else if (byte === 8) this.col = Math.max(0, this.col - 1);
+      else if (byte === 9) this.col = Math.min(cols - 1, ((this.col >> 3) + 1) << 3);
+      else if ((byte >= 0x20 && byte <= 0x7e) || (byte & 0xc0) === 0xc0) this.col = Math.min(cols, this.col + 1);
+    }
+  }
   pump() {
     this.timer = null;
     if (this.closed || this.pipe.readerGone) { this.queue = []; this.queued = 0; return; }
@@ -111,14 +141,17 @@ export class Pty {
     this.queue.push(data); this.queued += data?.length ?? 0;
     if (this.timer === null) this.pump();
   }
-  flushLine() { if (this.line.length) { this.enqueue(Uint8Array.from(this.line)); this.line = []; } }
+  flushLine() { if (this.line.length) { this.enqueue(Uint8Array.from(this.line)); this.resetLine(); } }
   erase() {
     if (!this.line.length) return;
-    // Remove one UTF-8 character, keeping a pasted Unicode line valid.
-    let at = this.line.length - 1;
-    while (at > 0 && (this.line[at] & 0xc0) === 0x80) at--;
+    // Remove one UTF-8 character, keeping a pasted Unicode line valid and erasing exact column width (including tabs).
+    const entry = this.lineWidths.pop();
+    let at = entry ? entry.start : this.line.length - 1;
+    if (!entry) while (at > 0 && (this.line[at] & 0xc0) === 0x80) at--;
     const removed = this.line.splice(at);
-    if (this.state.echo && this.state.get(LFLAG) & LF.ECHOE) this.echo('\b \b'.repeat(removed[0] < 32 ? 2 : 1));
+    const width = entry ? entry.width : (removed[0] < 32 ? 2 : 1);
+    this.col = Math.max(0, this.col - width);
+    if (this.state.echo && this.state.get(LFLAG) & LF.ECHOE && width > 0) this.echo('\b \b'.repeat(width));
   }
   write(text) {
     return this.writeBytes(encoder.encode(text));
@@ -132,8 +165,8 @@ export class Pty {
       else if (byte === 10 && input & IF.INLCR) byte = 13;
       const signal = local & LF.ISIG ? [[CC.VINTR, 2], [CC.VQUIT, 3], [CC.VSUSP, 20]].find(([cc]) => this.state.matches(cc, byte))?.[1] : null;
       if (signal) {
-        if (!(local & LF.NOFLSH)) { this.line = []; this.queue = []; this.queued = 0; this.pipe.discard(); this.flushOutput(); }
-        if (local & LF.ECHO) this.echo(`^${String.fromCharCode(byte + 64)}\r\n`);
+        if (!(local & LF.NOFLSH)) { this.resetLine(); this.queue = []; this.queued = 0; this.pipe.discard(); this.flushOutput(); }
+        if (local & LF.ECHO) { this.echo(`^${String.fromCharCode(byte + 64)}\r\n`); this.col = 0; }
         this.signal(signal); continue;
       }
       if (this.state.canonical) {
@@ -141,6 +174,24 @@ export class Pty {
         if (this.state.matches(CC.VKILL, byte)) { while (this.line.length) this.erase(); continue; }
         if (this.state.matches(CC.VEOF, byte)) { this.eof(); continue; }
         if (this.line.length >= 4095 && byte !== 10) continue;
+        if (byte !== 10 && (byte & 0xc0) !== 0x80) {
+          let width = 0;
+          if (local & LF.ECHO) {
+            if (byte === 9) {
+              const cols = Math.max(1, this.state.size.columns);
+              const nextCol = Math.min(cols - 1, ((this.col >> 3) + 1) << 3);
+              width = Math.max(0, nextCol - this.col);
+              this.col = nextCol;
+            } else if (byte < 32) {
+              width = local & LF.ECHOCTL ? 2 : 0;
+              this.col += width;
+            } else {
+              width = 1;
+              this.col += 1;
+            }
+          }
+          this.lineWidths.push({ start: this.line.length, width });
+        }
         this.line.push(byte);
       } else this.enqueue(Uint8Array.of(byte));
       if (local & LF.ECHO || byte === 10 && local & LF.ECHONL) {
@@ -148,6 +199,7 @@ export class Pty {
         this.decoder ??= new TextDecoder();
         const shown = byte === 10 ? '\r\n' : byte < 32 && byte !== 9 && local & LF.ECHOCTL ? `^${String.fromCharCode(byte + 64)}` : this.decoder.decode(Uint8Array.of(byte), { stream: true });
         if (shown) this.echo(shown);
+        if (byte === 10) this.col = 0;
       }
       if (this.state.canonical && byte === 10) this.flushLine();
     }
@@ -155,9 +207,9 @@ export class Pty {
   eof() { if (this.line.length) this.flushLine(); else this.enqueue(null); }
   configure(termios, flush = false) {
     this.state.configure(termios);
-    if (flush) { this.line = []; this.queue = []; this.queued = 0; this.pipe.discard(); }
+    if (flush) { this.resetLine(); this.queue = []; this.queued = 0; this.pipe.discard(); }
     else if (!this.state.canonical) this.flushLine();
     this.mode({ raw: !this.state.canonical, echo: this.state.echo });
   }
-  close() { this.closed = true; this.control.hungup = true; clearTimeout(this.timer); this.queue = []; this.line = []; this.pipe.release(PAGE); }
+  close() { this.closed = true; this.control.hungup = true; clearTimeout(this.timer); this.queue = []; this.resetLine(); this.pipe.release(PAGE); }
 }

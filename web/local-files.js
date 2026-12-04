@@ -2,7 +2,7 @@
 // `GET`/`HEAD` `/api/file` reads, and client-fd `PUT /api/pwrite` chunks through
 // `crates/client-kernel`'s active session `MountNamespace` so `Files`, `shell.rs`, `Mounts`,
 // and CLI processes all observe the exact same mount table.
-import { kernelCall, kernelPort } from './kernel/protocol.js';
+import { kernelCall, onKernelPort } from './kernel/protocol.js';
 import { CLIENT_PAGE_FD_BASE } from './kernel/workspace.js';
 export { localMounts } from './mount-api.js';
 
@@ -130,13 +130,11 @@ export function installLocalFiles() {
   const network = globalThis.fetch.bind(globalThis);
 
   // Propagate kernel mount-table updates to `/usr/bin/files` and `/usr/bin/mounts`.
-  if (typeof globalThis.Worker === 'function') {
-    try {
-      kernelPort().on('mounts-changed', value => {
-        globalThis.dispatchEvent?.(new CustomEvent('os:mounts-changed', { detail: value }));
-      });
-    } catch { /* headless environment without Worker */ }
-  }
+  onKernelPort(port => {
+    port.on('mounts-changed', value => {
+      globalThis.dispatchEvent?.(new CustomEvent('os:mounts-changed', { detail: value }));
+    });
+  });
 
   let cookieBootstrap = null;
   let sessionBootstrapped = false;

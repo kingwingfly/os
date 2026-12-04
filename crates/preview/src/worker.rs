@@ -104,6 +104,7 @@ pub fn serve_pdf() {
                 .get(&number(arguments, 0)?)
                 .ok_or("no such document")?;
             let page = document.render(number(arguments, 1)? as usize, number(arguments, 2)?)?;
+            crate::pdf::check_bitmap(page.width, page.height, &page.pixels)?;
             let pixels = Uint8ClampedArray::from(&page.pixels[..]);
             Ok(Reply {
                 value: Array::of3(&page.width.into(), &page.height.into(), &pixels).into(),

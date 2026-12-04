@@ -667,6 +667,35 @@ pub fn default_system_units() -> Vec<UnitSpec> {
             ..Default::default()
         },
     };
+    let desktop_shell_root = UnitSpec {
+        version: UNIT_MANIFEST_VERSION,
+        name: "desktop-shell-root.service".into(),
+        kind: UnitKind::Service,
+        description: "Root desktop shell panel, dock, launcher, and layout service (uid 0 seats)"
+            .into(),
+        after: vec!["compositor.service".into()],
+        wants: Vec::new(),
+        requires: vec!["compositor.service".into()],
+        wanted_by: Vec::new(),
+        failure_policy: FailurePolicy::Optional,
+        readiness: Readiness::NotifySocket,
+        ready_timeout_ms: DEFAULT_READY_TIMEOUT_MS,
+        stop_timeout_ms: DEFAULT_STOP_TIMEOUT_MS,
+        restart: RestartPolicy::OnFailure {
+            max_attempts: 10,
+            backoff_ms: 250,
+        },
+        exec_start: Some(vec!["/usr/bin/desktop-shell".into()]),
+        exec_stop: None,
+        cwd: Some("/root".into()),
+        environment: BTreeMap::from([("HOME".into(), "/root".into())]),
+        mount: None,
+        enabled: false,
+        grant: CapabilityGrant {
+            mount_namespace: MountNsPolicy::System,
+            ..Default::default()
+        },
+    };
     let graphical = UnitSpec {
         version: UNIT_MANIFEST_VERSION,
         name: "graphical.target".into(),
@@ -692,6 +721,7 @@ pub fn default_system_units() -> Vec<UnitSpec> {
     vec![
         compositor,
         greeter,
+        desktop_shell_root,
         graphical,
         filesystem_service("mountd", false),
         filesystem_service("exportd", false),
@@ -993,18 +1023,7 @@ mod tests {
     }
 
     #[test]
-    fn default_boot_graph_orders_and_requires_user_session_before_multi_user() {
-        let graph = default_boot_graph(1000).unwrap();
-        let order = graph.start_order();
-        let pos = |name: &str| order.iter().position(|u| u == name).unwrap();
-        assert!(pos("local-fs.target") < pos("user-session@1000.service"));
-        assert!(pos("user-session@1000.service") < pos("multi-user.target"));
-        assert!(pos("multi-user.target") < pos("cloud.mount"));
-
-        let multi = graph.unit("multi-user.target").unwrap();
-        assert!(multi.requires.contains(&"user-session@1000.service".into()));
-        assert!(multi.after.contains(&"user-session@1000.service".into()));
-
+    fn default_boot_graph_root_only_omits_user_session() {
         // Root-only boot (`default_uid == 0`) does not require `user-session@0.service`.
         let root_graph = default_boot_graph(0).unwrap();
         assert!(root_graph.unit("user-session@0.service").is_none());

@@ -13,6 +13,7 @@ registerHooks({ resolve(specifier, context, next) {
 } });
 globalThis.self = globalThis;
 globalThis.crossOriginIsolated = true;
+globalThis.__osTestStores = { allowEphemeralTestMode: true };
 globalThis.location = new URL(workerData.path ?? workerData, 'http://os.test/');
 let offline = false;
 const offlineRequests = [];

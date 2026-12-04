@@ -31,17 +31,12 @@ pub fn random_token() -> String {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(1);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let now_ns = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let mut h = Sha256::new();
-        h.update(n.to_le_bytes());
-        h.update(now_ns.to_le_bytes());
-        h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+        use std::io::Read;
+        let mut bytes = [0u8; 32];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut rng| rng.read_exact(&mut bytes))
+            .expect("system random source unavailable");
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 }
 pub fn now() -> u64 {
@@ -518,4 +513,16 @@ mod tests {
         assert!(store.session(&key_exp).is_none());
         assert_eq!(store.session(&token_hash(&rotated_tok)).unwrap().user, 1006);
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn native_tokens_are_full_length_random_hex() {
+    let tokens: std::collections::BTreeSet<_> = (0..32).map(|_| random_token()).collect();
+    assert_eq!(tokens.len(), 32);
+    assert!(
+        tokens
+            .iter()
+            .all(|token| token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()))
+    );
 }

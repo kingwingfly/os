@@ -60,6 +60,10 @@ pub(crate) enum RegistryAction {
         digest: String,
         size: u64,
         etag: String,
+        #[serde(default)]
+        pin_id: Option<String>,
+        #[serde(default)]
+        already_sealed: bool,
     },
     StartUpload {
         repo: String,
@@ -72,6 +76,7 @@ pub(crate) enum RegistryAction {
         repo: String,
         upload_id: String,
         expected_received: u64,
+        expected_revision: u64,
         new_sha_state_b64: String,
         chunks: Vec<UploadChunkMeta>,
     },
@@ -80,14 +85,25 @@ pub(crate) enum RegistryAction {
         upload_id: String,
         digest: String,
         expected_received: u64,
+        expected_revision: u64,
         extra_chunks: Vec<UploadChunkMeta>,
+        new_sha_state_b64: String,
+        #[serde(default)]
+        final_chunk_offset: Option<u64>,
+        #[serde(default)]
+        final_chunk_len: Option<u64>,
+        #[serde(default)]
+        final_chunk_sha256: Option<String>,
     },
     CompleteFinalizeUpload {
+        revision: u64,
         repo: String,
         upload_id: String,
         digest: String,
         total_size: u64,
         etag: String,
+        #[serde(default)]
+        already_sealed: bool,
     },
     AbortUpload {
         repo: String,
@@ -125,6 +141,8 @@ pub(crate) enum RegistryAction {
         last: Option<String>,
     },
     ListReferrers {
+        n: usize,
+        last: String,
         repo: String,
         subject_digest: String,
         artifact_type: Option<String>,
@@ -186,14 +204,28 @@ pub(crate) enum RegistryReply {
     MonolithicReady {
         already_sealed: bool,
         etag: Option<String>,
+        #[serde(default)]
+        pin_id: Option<String>,
     },
     Upload {
+        revision: u64,
         upload_id: String,
         received_bytes: u64,
         part_count: u32,
         sha_state_b64: String,
+        #[serde(default)]
+        state: String,
+        #[serde(default)]
+        digest: Option<String>,
+        #[serde(default)]
+        final_chunk_offset: Option<u64>,
+        #[serde(default)]
+        final_chunk_len: Option<u64>,
+        #[serde(default)]
+        final_chunk_sha256: Option<String>,
     },
     FinalizePlan {
+        revision: u64,
         already_sealed: bool,
         etag: Option<String>,
         total_size: u64,
@@ -217,6 +249,16 @@ pub(crate) enum RegistryReply {
 
 #[derive(Deserialize)]
 struct UploadRow {
+    state: String,
+    revision: u64,
+    digest: Option<String>,
+    ordered_parts: Option<String>,
+    #[serde(default)]
+    final_chunk_offset: Option<u64>,
+    #[serde(default)]
+    final_chunk_len: Option<u64>,
+    #[serde(default)]
+    final_chunk_sha256: Option<String>,
     upload_id: String,
     repo: String,
     owner: String,
@@ -273,7 +315,7 @@ fn find_sealed_blob(db: &Db, digest: &str) -> Option<BlobMetaRow> {
 fn load_upload(db: &Db, repo: &str, upload_id: &str, owner: &str) -> VResult<UploadRow> {
     let row = db
         .rows::<UploadRow>(
-            "SELECT upload_id, repo, owner, CAST(received_bytes AS TEXT) received_bytes, part_count, sha_state_b64, CAST(expires AS TEXT) expires FROM registry_uploads WHERE upload_id=?",
+            "SELECT upload_id, repo, owner, state, revision, digest, ordered_parts, final_chunk_offset, final_chunk_len, final_chunk_sha256, CAST(received_bytes AS TEXT) received_bytes, part_count, sha_state_b64, CAST(expires AS TEXT) expires FROM registry_uploads WHERE upload_id=?",
             vec![text(upload_id)],
         )
         .pop()
@@ -303,11 +345,50 @@ fn create_upload_session(db: &mut Db, repo: &str, owner: &str) -> RegistryReply 
         ],
     );
     RegistryReply::Upload {
+        revision: 0,
         upload_id,
         received_bytes: 0,
         part_count: 0,
         sha_state_b64,
+        state: "open".into(),
+        digest: None,
+        final_chunk_offset: None,
+        final_chunk_len: None,
+        final_chunk_sha256: None,
     }
+}
+
+fn pin_registry_blob(db: &mut Db, pin_id: &str, digest: &str, expires: u64) {
+    db.run(
+        "INSERT OR REPLACE INTO staging_pins(id, volume, incarnation, fence, pack_id, expires, verified) VALUES(?, '__registry__', 0, 0, ?, ?, 1)",
+        vec![text(pin_id), text(digest), int(expires)],
+    );
+}
+
+fn has_live_registry_pin(db: &Db, pin_id: &str, digest: &str, now: u64) -> bool {
+    number(
+        db,
+        "SELECT 1 n FROM staging_pins WHERE id=? AND pack_id=? AND volume='__registry__' AND expires>?",
+        vec![text(pin_id), text(digest), int(now)],
+    )
+    .is_some()
+}
+
+fn has_non_deleting_sealed_blob(db: &Db, digest: &str, expected_size: u64) -> bool {
+    if number(
+        db,
+        "SELECT 1 n FROM registry_blobs WHERE digest=? AND status='deleting'",
+        vec![text(digest)],
+    )
+    .is_some()
+    {
+        return false;
+    }
+    find_sealed_blob(db, digest).is_some_and(|b| b.size == expected_size)
+}
+
+fn unpin_registry_blob(db: &mut Db, pin_id: &str) {
+    db.run("DELETE FROM staging_pins WHERE id=?", vec![text(pin_id)]);
 }
 
 fn verify_manifest_refs(db: &Db, repo: &str, refs: &[(String, String)]) -> VResult<()> {
@@ -457,9 +538,16 @@ pub(crate) fn dispatch(
             }
             if let Some(existing) = find_sealed_blob(db, &digest) {
                 if existing.size == size {
+                    let pin_id = format!("reg-mono:{}", &auth::random_token()[..32]);
+                    db.run(
+                        "DELETE FROM gc_pending_deletes WHERE pack_id=? AND in_flight=0",
+                        vec![text(&digest)],
+                    );
+                    pin_registry_blob(db, &pin_id, &digest, auth::now().saturating_add(300));
                     return Ok(RegistryReply::MonolithicReady {
                         already_sealed: true,
                         etag: Some(existing.etag),
+                        pin_id: Some(pin_id),
                     });
                 }
                 // Do not reveal cross-repo/volume existence or size via 500 EIO.
@@ -472,19 +560,23 @@ pub(crate) fn dispatch(
                 return Ok(RegistryReply::MonolithicReady {
                     already_sealed: true,
                     etag: None,
+                    pin_id: None,
                 });
             }
             let used = used_quota_bytes(db)?;
             if used.saturating_add(size) > quota {
                 return Err(Errno::EDQUOT);
             }
+            let pin_id = format!("reg-mono:{}", &auth::random_token()[..32]);
             db.run(
                 "DELETE FROM gc_pending_deletes WHERE pack_id=? AND in_flight=0",
                 vec![text(&digest)],
             );
+            pin_registry_blob(db, &pin_id, &digest, auth::now().saturating_add(300));
             Ok(RegistryReply::MonolithicReady {
                 already_sealed: false,
                 etag: None,
+                pin_id: Some(pin_id),
             })
         }
         RegistryAction::SealBlob {
@@ -492,6 +584,8 @@ pub(crate) fn dispatch(
             digest,
             size,
             etag,
+            pin_id,
+            already_sealed,
         } => {
             digest_from_hex(&digest)?;
             if number(
@@ -503,6 +597,16 @@ pub(crate) fn dispatch(
                 return Err(Errno::EAGAIN);
             }
             let now = auth::now();
+            let Some(pin_id) = pin_id.as_deref() else {
+                return Err(Errno::EAGAIN);
+            };
+            if !has_live_registry_pin(db, pin_id, &digest, now) {
+                return Err(Errno::EAGAIN);
+            }
+            if already_sealed && !has_non_deleting_sealed_blob(db, &digest, size) {
+                unpin_registry_blob(db, pin_id);
+                return Err(Errno::EAGAIN);
+            }
             let already_counted = number(
                 db,
                 "SELECT 1 n FROM (SELECT pack_id id FROM packs WHERE pack_id=?1 AND status!='deleting' UNION SELECT digest FROM registry_blobs WHERE digest=?1 AND status!='deleting')",
@@ -525,27 +629,38 @@ pub(crate) fn dispatch(
                 "INSERT OR REPLACE INTO registry_repo_blobs(repo, digest, created_at) VALUES(?,?,?)",
                 vec![text(&repo), text(&digest), int(now)],
             );
+            unpin_registry_blob(db, pin_id);
             Ok(RegistryReply::Done)
         }
         RegistryAction::StartUpload { repo } => Ok(create_upload_session(db, &repo, &g.owner)),
         RegistryAction::GetUpload { repo, upload_id } => {
             let row = load_upload(db, &repo, &upload_id, &g.owner)?;
             Ok(RegistryReply::Upload {
+                revision: row.revision,
                 upload_id: row.upload_id,
                 received_bytes: row.received_bytes,
                 part_count: row.part_count,
                 sha_state_b64: row.sha_state_b64,
+                state: row.state,
+                digest: row.digest,
+                final_chunk_offset: row.final_chunk_offset,
+                final_chunk_len: row.final_chunk_len,
+                final_chunk_sha256: row.final_chunk_sha256,
             })
         }
         RegistryAction::AppendUploadChunks {
             repo,
             upload_id,
             expected_received,
+            expected_revision,
             new_sha_state_b64,
             chunks,
         } => {
             let row = load_upload(db, &repo, &upload_id, &g.owner)?;
-            if row.received_bytes != expected_received {
+            if row.state != "open"
+                || row.received_bytes != expected_received
+                || row.revision != expected_revision
+            {
                 return Err(Errno::ERANGE);
             }
             let added: u64 = chunks
@@ -561,6 +676,18 @@ pub(crate) fn dispatch(
                 if chunk.part_idx != next_part || chunk.offset != next_off {
                     return Err(Errno::ERANGE);
                 }
+                if number(
+                    db,
+                    "SELECT in_flight n FROM registry_pending_deletes WHERE r2_key=?",
+                    vec![text(&chunk.r2_key)],
+                ) == Some(1)
+                {
+                    return Err(Errno::ERANGE);
+                }
+                db.run(
+                    "DELETE FROM registry_pending_deletes WHERE r2_key=?",
+                    vec![text(&chunk.r2_key)],
+                );
                 db.run(
                     "INSERT INTO registry_upload_chunks(upload_id, part_idx, offset, len, r2_key) VALUES(?,?,?,?,?)",
                     vec![
@@ -576,7 +703,7 @@ pub(crate) fn dispatch(
             }
             let now = auth::now();
             db.run(
-                "UPDATE registry_uploads SET received_bytes=?, part_count=?, sha_state_b64=?, expires=? WHERE upload_id=?",
+                "UPDATE registry_uploads SET revision=revision+1, received_bytes=?, part_count=?, sha_state_b64=?, expires=? WHERE upload_id=?",
                 vec![
                     int(next_off),
                     int(next_part),
@@ -586,10 +713,16 @@ pub(crate) fn dispatch(
                 ],
             );
             Ok(RegistryReply::Upload {
+                revision: row.revision + 1,
                 upload_id,
                 received_bytes: next_off,
                 part_count: next_part,
                 sha_state_b64: new_sha_state_b64,
+                state: "open".into(),
+                digest: None,
+                final_chunk_offset: None,
+                final_chunk_len: None,
+                final_chunk_sha256: None,
             })
         }
         RegistryAction::PrepareFinalizeUpload {
@@ -597,11 +730,58 @@ pub(crate) fn dispatch(
             upload_id,
             digest,
             expected_received,
+            expected_revision,
             extra_chunks,
+            new_sha_state_b64,
+            final_chunk_offset,
+            final_chunk_len,
+            final_chunk_sha256,
         } => {
             digest_from_hex(&digest)?;
             let row = load_upload(db, &repo, &upload_id, &g.owner)?;
-            if row.received_bytes != expected_received {
+            let pin_id = format!("reg-upload:{upload_id}");
+            if row.state != "open" {
+                if row.digest.as_deref() != Some(&digest)
+                    || !extra_chunks.is_empty()
+                    || row.revision != expected_revision
+                {
+                    return Err(Errno::ERANGE);
+                }
+                if number(
+                    db,
+                    "SELECT in_flight n FROM gc_pending_deletes WHERE pack_id=?",
+                    vec![text(&digest)],
+                ) == Some(1)
+                {
+                    return Err(Errno::EAGAIN);
+                }
+                let blob = find_sealed_blob(db, &digest);
+                if let Some(ref b) = blob
+                    && b.size != row.received_bytes
+                {
+                    return Err(Errno::EIO);
+                }
+                db.run(
+                    "DELETE FROM gc_pending_deletes WHERE pack_id=? AND in_flight=0",
+                    vec![text(&digest)],
+                );
+                pin_registry_blob(
+                    db,
+                    &pin_id,
+                    &digest,
+                    auth::now().saturating_add(REGISTRY_UPLOAD_TTL_SECS),
+                );
+                let parts = serde_json::from_str(row.ordered_parts.as_deref().ok_or(Errno::EIO)?)
+                    .map_err(|_| Errno::EIO)?;
+                return Ok(RegistryReply::FinalizePlan {
+                    revision: row.revision,
+                    total_size: row.received_bytes,
+                    parts,
+                    already_sealed: blob.is_some(),
+                    etag: blob.map(|b| b.etag),
+                });
+            }
+            if row.received_bytes != expected_received || row.revision != expected_revision {
                 return Err(Errno::ERANGE);
             }
             if number(
@@ -634,6 +814,18 @@ pub(crate) fn dispatch(
                 if chunk.part_idx != next_part || chunk.offset != next_off {
                     return Err(Errno::ERANGE);
                 }
+                if number(
+                    db,
+                    "SELECT in_flight n FROM registry_pending_deletes WHERE r2_key=?",
+                    vec![text(&chunk.r2_key)],
+                ) == Some(1)
+                {
+                    return Err(Errno::ERANGE);
+                }
+                db.run(
+                    "DELETE FROM registry_pending_deletes WHERE r2_key=?",
+                    vec![text(&chunk.r2_key)],
+                );
                 db.run(
                     "INSERT INTO registry_upload_chunks(upload_id, part_idx, offset, len, r2_key) VALUES(?,?,?,?,?)",
                     vec![
@@ -647,18 +839,7 @@ pub(crate) fn dispatch(
                 next_off = next_off.checked_add(chunk.len).ok_or(Errno::EFBIG)?;
                 next_part = next_part.checked_add(1).ok_or(Errno::EFBIG)?;
             }
-            if !extra_chunks.is_empty() {
-                db.run(
-                    "UPDATE registry_uploads SET received_bytes=?, part_count=?, expires=? WHERE upload_id=?",
-                    vec![
-                        int(next_off),
-                        int(next_part),
-                        int(auth::now().saturating_add(REGISTRY_UPLOAD_TTL_SECS)),
-                        text(&upload_id),
-                    ],
-                );
-            }
-            let parts = db
+            let parts: Vec<_> = db
                 .rows::<ChunkPartRow>(
                     "SELECT r2_key, CAST(len AS TEXT) len FROM registry_upload_chunks WHERE upload_id=? ORDER BY part_idx ASC",
                     vec![text(&upload_id)],
@@ -670,7 +851,33 @@ pub(crate) fn dispatch(
                 "DELETE FROM gc_pending_deletes WHERE pack_id=? AND in_flight=0",
                 vec![text(&digest)],
             );
+            let expires = auth::now().saturating_add(REGISTRY_UPLOAD_TTL_SECS);
+            // Always durably reserve the canonical pack digest (including when already_sealed)
+            // so concurrent GC cannot sweep or delete the shared R2 object before
+            // CompleteFinalizeUpload completes.
+            pin_registry_blob(db, &pin_id, &digest, expires);
+            let revision = row.revision + 1;
+            let ordered = serde_json::to_string(&parts).map_err(|_| Errno::EIO)?;
+            let fc_off = final_chunk_offset.unwrap_or(row.received_bytes);
+            let fc_len = final_chunk_len.unwrap_or(extra_bytes);
+            db.run(
+                "UPDATE registry_uploads SET state='finalizing', revision=?, digest=?, received_bytes=?, part_count=?, sha_state_b64=?, ordered_parts=?, final_chunk_offset=?, final_chunk_len=?, final_chunk_sha256=?, expires=? WHERE upload_id=?",
+                vec![
+                    int(revision),
+                    text(&digest),
+                    int(next_off),
+                    int(next_part),
+                    text(&new_sha_state_b64),
+                    text(&ordered),
+                    int(fc_off),
+                    int(fc_len),
+                    final_chunk_sha256.as_deref().into(),
+                    int(expires),
+                    text(&upload_id),
+                ],
+            );
             Ok(RegistryReply::FinalizePlan {
+                revision,
                 already_sealed: existing.is_some(),
                 etag: existing.map(|e| e.etag),
                 total_size,
@@ -678,14 +885,30 @@ pub(crate) fn dispatch(
             })
         }
         RegistryAction::CompleteFinalizeUpload {
+            revision,
             repo,
             upload_id,
             digest,
             total_size,
             etag,
+            already_sealed,
         } => {
             digest_from_hex(&digest)?;
-            let _row = load_upload(db, &repo, &upload_id, &g.owner)?;
+            let row = load_upload(db, &repo, &upload_id, &g.owner)?;
+            let pin_id = format!("reg-upload:{upload_id}");
+            if row.revision != revision
+                || row.digest.as_deref() != Some(&digest)
+                || row.received_bytes != total_size
+            {
+                return Err(Errno::ESTALE);
+            }
+            if row.state == "complete" {
+                unpin_registry_blob(db, &pin_id);
+                return Ok(RegistryReply::CleanedKeys(Vec::new()));
+            }
+            if row.state != "finalizing" {
+                return Err(Errno::ESTALE);
+            }
             if number(
                 db,
                 "SELECT in_flight n FROM gc_pending_deletes WHERE pack_id=?",
@@ -695,6 +918,13 @@ pub(crate) fn dispatch(
                 return Err(Errno::EAGAIN);
             }
             let now = auth::now();
+            if !has_live_registry_pin(db, &pin_id, &digest, now) {
+                return Err(Errno::EAGAIN);
+            }
+            if already_sealed && !has_non_deleting_sealed_blob(db, &digest, total_size) {
+                unpin_registry_blob(db, &pin_id);
+                return Err(Errno::EAGAIN);
+            }
             let staged_keys = strings(
                 db,
                 "SELECT r2_key v FROM registry_upload_chunks WHERE upload_id=? ORDER BY part_idx ASC",
@@ -713,6 +943,7 @@ pub(crate) fn dispatch(
                 "INSERT OR REPLACE INTO registry_repo_blobs(repo, digest, created_at) VALUES(?,?,?)",
                 vec![text(&repo), text(&digest), int(now)],
             );
+            unpin_registry_blob(db, &pin_id);
             for k in &staged_keys {
                 db.run(
                     "INSERT OR IGNORE INTO registry_pending_deletes(r2_key, in_flight, delete_after) VALUES(?, 0, ?)",
@@ -724,13 +955,15 @@ pub(crate) fn dispatch(
                 vec![text(&upload_id)],
             );
             db.run(
-                "DELETE FROM registry_uploads WHERE upload_id=?",
+                "UPDATE registry_uploads SET state='complete' WHERE upload_id=?",
                 vec![text(&upload_id)],
             );
             Ok(RegistryReply::CleanedKeys(staged_keys))
         }
         RegistryAction::AbortUpload { repo, upload_id } => {
-            let _row = load_upload(db, &repo, &upload_id, &g.owner)?;
+            if load_upload(db, &repo, &upload_id, &g.owner)?.state != "open" {
+                return Err(Errno::EBUSY);
+            }
             let now = auth::now();
             let staged_keys = strings(
                 db,
@@ -743,6 +976,7 @@ pub(crate) fn dispatch(
                     vec![text(k), int(now)],
                 );
             }
+            unpin_registry_blob(db, &format!("reg-upload:{upload_id}"));
             db.run(
                 "DELETE FROM registry_upload_chunks WHERE upload_id=?",
                 vec![text(&upload_id)],
@@ -945,22 +1179,18 @@ pub(crate) fn dispatch(
             Ok(RegistryReply::Tags { tags, has_more })
         }
         RegistryAction::ListReferrers {
+            n,
+            last,
             repo,
             subject_digest,
             artifact_type,
         } => {
             digest_from_hex(&subject_digest)?;
-            let rows = if let Some(filter) = artifact_type.filter(|s| !s.is_empty()) {
-                db.rows::<ManifestRow>(
-                    "SELECT digest, media_type, artifact_type, subject_digest, CAST(size AS TEXT) size, annotations_json FROM registry_manifests WHERE repo=? AND subject_digest=? AND artifact_type=? ORDER BY digest ASC",
-                    vec![text(&repo), text(&subject_digest), text(&filter)],
-                )
-            } else {
-                db.rows::<ManifestRow>(
-                    "SELECT digest, media_type, artifact_type, subject_digest, CAST(size AS TEXT) size, annotations_json FROM registry_manifests WHERE repo=? AND subject_digest=? ORDER BY digest ASC",
-                    vec![text(&repo), text(&subject_digest)],
-                )
-            };
+            let limit = n.clamp(1, REGISTRY_TAGS_MAX_N) + 1;
+            let rows = db.rows::<ManifestRow>(
+                "SELECT digest, media_type, artifact_type, subject_digest, CAST(size AS TEXT) size, annotations_json FROM registry_manifests
+                 WHERE repo=?1 AND subject_digest=?2 AND (?3 IS NULL OR artifact_type=?3) AND digest>?4 ORDER BY digest LIMIT ?5",
+                vec![text(&repo), text(&subject_digest), artifact_type.as_deref().into(), text(&last), int(limit as u64)]);
             Ok(RegistryReply::Referrers(
                 rows.into_iter()
                     .map(|r| ReferrerMeta {
@@ -974,10 +1204,498 @@ pub(crate) fn dispatch(
             ))
         }
         RegistryAction::RunGc {} => {
-            if !g.scope.registry_repos.is_empty() {
+            if !g.admin || !g.scope.registry_push || !g.scope.registry_repos.is_empty() {
                 return Err(Errno::EACCES);
             }
             Ok(RegistryReply::Gc(crate::storage_do::collect(db, retain)?))
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod security_tests {
+    use super::*;
+    use crate::storage_do::{Grant, SCHEMA, upload_chunk_key};
+    use abi::auth_v2::RemoteScope;
+
+    fn run(db: &mut Db, action: RegistryAction) -> VResult<RegistryReply> {
+        let grant = Grant {
+            tenant: "u7".into(),
+            ns: "session.s".into(),
+            owner: "owner".into(),
+            scope: RemoteScope::full(),
+            admin: true,
+            tenant_admin: false,
+            can_read: false,
+            can_write: false,
+            volume_generation: None,
+            fork_generation: None,
+            fork_destination: None,
+        };
+        dispatch(db, RegistryCommand { grant, action }, 1000000, 60)
+    }
+
+    #[test]
+    fn competing_appends_and_final_put_keep_only_the_winning_order_and_midstate() {
+        let mut db = Db::testing(&[SCHEMA]);
+        let RegistryReply::Upload { upload_id, .. } =
+            create_upload_session(&mut db, "app", "owner")
+        else {
+            panic!()
+        };
+        let chunk = |attempt: &str, idx: u32| UploadChunkMeta {
+            part_idx: idx,
+            offset: u64::from(idx),
+            len: 1,
+            r2_key: upload_chunk_key("u7", &upload_id, attempt, idx),
+        };
+        let append = |attempt| RegistryAction::AppendUploadChunks {
+            repo: "app".into(),
+            upload_id: upload_id.clone(),
+            expected_received: 0,
+            expected_revision: 0,
+            new_sha_state_b64: "state-1".into(),
+            chunks: vec![chunk(attempt, 0)],
+        };
+        assert_ne!(chunk("winner", 0).r2_key, chunk("loser", 0).r2_key);
+        run(&mut db, append("winner")).unwrap();
+        assert_eq!(run(&mut db, append("loser")).unwrap_err(), Errno::ERANGE);
+        let digest = "ab".repeat(32);
+        let final_part = chunk("final", 1);
+        let plan = run(
+            &mut db,
+            RegistryAction::PrepareFinalizeUpload {
+                repo: "app".into(),
+                upload_id: upload_id.clone(),
+                digest: digest.clone(),
+                expected_received: 1,
+                expected_revision: 1,
+                extra_chunks: vec![final_part.clone()],
+                new_sha_state_b64: "state-2".into(),
+                final_chunk_offset: Some(1),
+                final_chunk_len: Some(1),
+                final_chunk_sha256: Some("cd".repeat(32)),
+            },
+        )
+        .unwrap();
+        // Verify durable staging_pin protects the canonical digest from GC before sealing!
+        assert_eq!(
+            number(
+                &db,
+                "SELECT COUNT(*) n FROM staging_pins WHERE pack_id=?",
+                vec![text(&digest)]
+            ),
+            Some(1)
+        );
+        // Verify GetUpload exposes saved final chunk metadata so nonempty finalize PUT retries match.
+        let RegistryReply::Upload {
+            state,
+            final_chunk_offset,
+            final_chunk_len,
+            final_chunk_sha256,
+            ..
+        } = run(
+            &mut db,
+            RegistryAction::GetUpload {
+                repo: "app".into(),
+                upload_id: upload_id.clone(),
+            },
+        )
+        .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(state, "finalizing");
+        assert_eq!(final_chunk_offset, Some(1));
+        assert_eq!(final_chunk_len, Some(1));
+        assert_eq!(final_chunk_sha256.as_deref(), Some("cd".repeat(32).as_str()));
+        let RegistryReply::FinalizePlan {
+            revision,
+            parts,
+            total_size,
+            ..
+        } = plan
+        else {
+            panic!()
+        };
+        assert_eq!((revision, total_size), (2, 2));
+        assert_eq!(
+            parts,
+            [(chunk("winner", 0).r2_key, 1), (final_part.r2_key, 1)]
+        );
+        let row = load_upload(&db, "app", &upload_id, "owner").unwrap();
+        assert_eq!(row.sha_state_b64, "state-2");
+        assert_eq!(row.state, "finalizing");
+        assert_eq!(
+            run(
+                &mut db,
+                RegistryAction::AppendUploadChunks {
+                    repo: "app".into(),
+                    upload_id: upload_id.clone(),
+                    expected_received: 2,
+                    expected_revision: 2,
+                    new_sha_state_b64: "late".into(),
+                    chunks: vec![]
+                }
+            )
+            .unwrap_err(),
+            Errno::ERANGE
+        );
+        let complete = |revision| RegistryAction::CompleteFinalizeUpload {
+            repo: "app".into(),
+            upload_id: upload_id.clone(),
+            digest: digest.clone(),
+            total_size,
+            etag: "etag".into(),
+            revision,
+            already_sealed: false,
+        };
+        assert_eq!(run(&mut db, complete(1)).unwrap_err(), Errno::ESTALE);
+        assert!(
+            matches!(run(&mut db,complete(2)).unwrap(),RegistryReply::CleanedKeys(k) if k.len()==2)
+        );
+        // Pin must be atomically cleared once sealed.
+        assert_eq!(
+            number(
+                &db,
+                "SELECT COUNT(*) n FROM staging_pins WHERE pack_id=?",
+                vec![text(&digest)]
+            ),
+            Some(0)
+        );
+        assert!(
+            matches!(run(&mut db,complete(2)).unwrap(),RegistryReply::CleanedKeys(k) if k.is_empty())
+        );
+    }
+
+    #[test]
+    fn referrers_page_by_digest_with_a_single_lookahead() {
+        let mut db = Db::testing(&[SCHEMA]);
+        let subject = "ee".repeat(32);
+        for i in [2, 4, 3, 1] {
+            db.run("INSERT INTO registry_manifests(repo,digest,media_type,size,subject_digest,annotations_json,created_at) VALUES('app',?,'application/json',1,?,'{}',0)",vec![text(&format!("{i:064x}")),text(&subject)]);
+        }
+        let page = |db: &mut Db, last| {
+            let RegistryReply::Referrers(rows) = run(
+                db,
+                RegistryAction::ListReferrers {
+                    repo: "app".into(),
+                    subject_digest: subject.clone(),
+                    artifact_type: None,
+                    n: 2,
+                    last,
+                },
+            )
+            .unwrap() else {
+                panic!()
+            };
+            rows.into_iter().map(|r| r.digest).collect::<Vec<_>>()
+        };
+        let first = page(&mut db, String::new());
+        assert_eq!(first.len(), 3);
+        assert_eq!(
+            page(&mut db, first[1].clone()),
+            [format!("{:064x}", 3), format!("{:064x}", 4)]
+        );
+    }
+
+    #[test]
+    fn already_sealed_uploads_pin_against_gc_and_never_resurrect_swept_blobs() {
+        let mut db = Db::testing(&[SCHEMA]);
+        db.run(
+            "INSERT INTO schema_meta(version,tenant,store_incarnation,checkpoint_seq,checkpoint_nonce,publication_seq) VALUES(3,'u7',1,1,'start',1)",
+            vec![],
+        );
+        let d_mono = "11".repeat(32);
+        // Old unreferenced sealed blob past GC grace window (created_at = 0).
+        db.run(
+            "INSERT INTO registry_blobs(digest,size,etag,status,created_at,retain_until) VALUES(?,128,'etag-1','sealed',0,0)",
+            vec![text(&d_mono)],
+        );
+
+        // 1. Two concurrent monolithic uploads of the same already-sealed digest get distinct pins.
+        let RegistryReply::MonolithicReady {
+            already_sealed: true,
+            etag: Some(etag1),
+            pin_id: Some(pin1),
+        } = run(
+            &mut db,
+            RegistryAction::BeginMonolithic {
+                repo: "repo-a".into(),
+                digest: d_mono.clone(),
+                size: 128,
+            },
+        )
+        .unwrap()
+        else {
+            panic!("expected MonolithicReady with pin1");
+        };
+        let RegistryReply::MonolithicReady {
+            already_sealed: true,
+            etag: Some(etag2),
+            pin_id: Some(pin2),
+        } = run(
+            &mut db,
+            RegistryAction::BeginMonolithic {
+                repo: "repo-b".into(),
+                digest: d_mono.clone(),
+                size: 128,
+            },
+        )
+        .unwrap()
+        else {
+            panic!("expected MonolithicReady with pin2");
+        };
+        assert_ne!(pin1, pin2);
+        assert_eq!(etag1, "etag-1");
+        assert_eq!(etag2, "etag-1");
+
+        // Concurrent GC MUST NOT sweep or mark deleting while pinned.
+        let gc = crate::storage_do::collect(&mut db, 60).unwrap();
+        assert!(!gc.swept_packs.contains(&d_mono));
+        assert_eq!(
+            number(
+                &db,
+                "SELECT COUNT(*) n FROM gc_pending_deletes WHERE pack_id=?",
+                vec![text(&d_mono)]
+            ),
+            Some(0)
+        );
+        assert!(find_sealed_blob(&db, &d_mono).is_some());
+
+        // Sealing upload 1 removes ONLY pin1, leaving pin2 alive against a second GC pass.
+        run(
+            &mut db,
+            RegistryAction::SealBlob {
+                repo: "repo-a".into(),
+                digest: d_mono.clone(),
+                size: 128,
+                etag: etag1,
+                pin_id: Some(pin1),
+                already_sealed: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            number(
+                &db,
+                "SELECT COUNT(*) n FROM staging_pins WHERE id=?",
+                vec![text(&pin2)]
+            ),
+            Some(1)
+        );
+        // Age the blob again and run GC: pin2 alone still protects it.
+        db.run(
+            "UPDATE registry_blobs SET created_at=0 WHERE digest=?",
+            vec![text(&d_mono)],
+        );
+        db.run(
+            "DELETE FROM registry_repo_blobs WHERE digest=?",
+            vec![text(&d_mono)],
+        );
+        let gc2 = crate::storage_do::collect(&mut db, 60).unwrap();
+        assert!(!gc2.swept_packs.contains(&d_mono));
+        run(
+            &mut db,
+            RegistryAction::SealBlob {
+                repo: "repo-b".into(),
+                digest: d_mono.clone(),
+                size: 128,
+                etag: etag2,
+                pin_id: Some(pin2),
+                already_sealed: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            number(
+                &db,
+                "SELECT COUNT(*) n FROM staging_pins WHERE pack_id=?",
+                vec![text(&d_mono)]
+            ),
+            Some(0)
+        );
+
+        // 2. If a monolithic pin expires and GC sweeps + drains the blob, SealBlob MUST fail EAGAIN
+        //    and MUST NOT resurrect a dangling registry_blobs row!
+        let d_race = "22".repeat(32);
+        db.run(
+            "INSERT INTO registry_blobs(digest,size,etag,status,created_at,retain_until) VALUES(?,64,'etag-2','sealed',0,0)",
+            vec![text(&d_race)],
+        );
+        let RegistryReply::MonolithicReady {
+            already_sealed: true,
+            etag: Some(etag_race),
+            pin_id: Some(pin_race),
+        } = run(
+            &mut db,
+            RegistryAction::BeginMonolithic {
+                repo: "repo-c".into(),
+                digest: d_race.clone(),
+                size: 64,
+            },
+        )
+        .unwrap()
+        else {
+            panic!("expected MonolithicReady");
+        };
+        // Expire pin, run GC sweep, and simulate drain completing R2 delete.
+        db.run(
+            "UPDATE staging_pins SET expires=0 WHERE id=?",
+            vec![text(&pin_race)],
+        );
+        let gc_sweep = crate::storage_do::collect(&mut db, 0).unwrap();
+        assert!(gc_sweep.swept_packs.contains(&d_race));
+        db.run(
+            "DELETE FROM registry_blobs WHERE digest=? AND status='deleting'",
+            vec![text(&d_race)],
+        );
+        db.run(
+            "DELETE FROM gc_pending_deletes WHERE pack_id=?",
+            vec![text(&d_race)],
+        );
+        assert_eq!(
+            run(
+                &mut db,
+                RegistryAction::SealBlob {
+                    repo: "repo-c".into(),
+                    digest: d_race.clone(),
+                    size: 64,
+                    etag: etag_race,
+                    pin_id: Some(pin_race),
+                    already_sealed: true,
+                },
+            )
+            .unwrap_err(),
+            Errno::EAGAIN
+        );
+        assert_eq!(
+            number(
+                &db,
+                "SELECT COUNT(*) n FROM registry_blobs WHERE digest=?",
+                vec![text(&d_race)]
+            ),
+            Some(0)
+        );
+
+        // 3. Chunked/resumable PrepareFinalizeUpload (initial & retry) pins already_sealed blobs
+        //    against GC, and CompleteFinalizeUpload refuses to resurrect if swept.
+        let d_fin = "33".repeat(32);
+        db.run(
+            "INSERT INTO registry_blobs(digest,size,etag,status,created_at,retain_until) VALUES(?,1,'etag-3','sealed',0,0)",
+            vec![text(&d_fin)],
+        );
+        let RegistryReply::Upload { upload_id, .. } =
+            create_upload_session(&mut db, "repo-d", "owner")
+        else {
+            panic!()
+        };
+        let chunk = UploadChunkMeta {
+            part_idx: 0,
+            offset: 0,
+            len: 1,
+            r2_key: upload_chunk_key("u7", &upload_id, "a1", 0),
+        };
+        let RegistryReply::FinalizePlan {
+            revision,
+            already_sealed: true,
+            etag: Some(etag_fin),
+            ..
+        } = run(
+            &mut db,
+            RegistryAction::PrepareFinalizeUpload {
+                repo: "repo-d".into(),
+                upload_id: upload_id.clone(),
+                digest: d_fin.clone(),
+                expected_received: 0,
+                expected_revision: 0,
+                extra_chunks: vec![chunk],
+                new_sha_state_b64: "s1".into(),
+                final_chunk_offset: Some(0),
+                final_chunk_len: Some(1),
+                final_chunk_sha256: Some("44".repeat(32)),
+            },
+        )
+        .unwrap()
+        else {
+            panic!("expected already_sealed FinalizePlan");
+        };
+        assert_eq!(
+            number(
+                &db,
+                "SELECT COUNT(*) n FROM staging_pins WHERE id=? AND pack_id=?",
+                vec![text(&format!("reg-upload:{upload_id}")), text(&d_fin)]
+            ),
+            Some(1)
+        );
+        let gc3 = crate::storage_do::collect(&mut db, 60).unwrap();
+        assert!(!gc3.swept_packs.contains(&d_fin));
+        assert!(find_sealed_blob(&db, &d_fin).is_some());
+
+        // Simulate retry of PrepareFinalizeUpload in state='finalizing' after pin expiry (while blob still exists): re-pins!
+        db.run(
+            "DELETE FROM staging_pins WHERE id=?",
+            vec![text(&format!("reg-upload:{upload_id}"))],
+        );
+        let RegistryReply::FinalizePlan {
+            already_sealed: true,
+            ..
+        } = run(
+            &mut db,
+            RegistryAction::PrepareFinalizeUpload {
+                repo: "repo-d".into(),
+                upload_id: upload_id.clone(),
+                digest: d_fin.clone(),
+                expected_received: 1,
+                expected_revision: revision,
+                extra_chunks: vec![],
+                new_sha_state_b64: "s1".into(),
+                final_chunk_offset: None,
+                final_chunk_len: None,
+                final_chunk_sha256: None,
+            },
+        )
+        .unwrap()
+        else {
+            panic!("expected retry FinalizePlan");
+        };
+        assert_eq!(
+            number(
+                &db,
+                "SELECT COUNT(*) n FROM staging_pins WHERE id=? AND pack_id=?",
+                vec![text(&format!("reg-upload:{upload_id}")), text(&d_fin)]
+            ),
+            Some(1)
+        );
+
+        // If blob transitions to deleting or disappears despite a pin, CompleteFinalizeUpload with already_sealed=true fails EAGAIN!
+        db.run(
+            "UPDATE registry_blobs SET status='deleting' WHERE digest=?",
+            vec![text(&d_fin)],
+        );
+        assert_eq!(
+            run(
+                &mut db,
+                RegistryAction::CompleteFinalizeUpload {
+                    revision,
+                    repo: "repo-d".into(),
+                    upload_id: upload_id.clone(),
+                    digest: d_fin.clone(),
+                    total_size: 1,
+                    etag: etag_fin.clone(),
+                    already_sealed: true,
+                },
+            )
+            .unwrap_err(),
+            Errno::EAGAIN
+        );
+        assert_eq!(
+            number(
+                &db,
+                "SELECT COUNT(*) n FROM registry_blobs WHERE digest=? AND status='sealed'",
+                vec![text(&d_fin)]
+            ),
+            Some(0)
+        );
     }
 }

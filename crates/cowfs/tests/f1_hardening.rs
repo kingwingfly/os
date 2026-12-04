@@ -1996,17 +1996,66 @@ fn f1_26_f1_27_cowtree_invariants_and_fsck_extent_bounds() {
         acl_present: false,
         default_acl_present: false,
     };
+    let file_inode = os_cowfs::inode::InodeItem {
+        file_type: abi::fs::FileType::File,
+        mode: 0o644,
+        nlink: 1,
+        uid: 0,
+        gid: 0,
+        size: 128,
+        generation: 1,
+        atime: now,
+        mtime: now,
+        ctime: now,
+        rdev: None,
+        symlink_target: None,
+        next_dir_index: 1,
+        acl_present: false,
+        default_acl_present: false,
+    };
+    let dir_item = os_cowfs::inode::DirItemValue {
+        child_ino: 2,
+        child_gen: 1,
+        file_type: abi::fs::FileType::File,
+        dir_index: 1,
+    }
+    .encode();
+    let dir_index = os_cowfs::inode::DirIndexValue {
+        child_ino: 2,
+        child_gen: 1,
+        file_type: abi::fs::FileType::File,
+        name: "oob".to_string(),
+    }
+    .encode();
+    let mut bad_entries = vec![
+        LeafEntry {
+            key: TreeKey::inode_item(1),
+            value: root_inode.encode(),
+        },
+        LeafEntry {
+            key: TreeKey::dir_item(1, "oob"),
+            value: dir_item,
+        },
+        LeafEntry {
+            key: TreeKey::dir_index(1, 1),
+            value: dir_index,
+        },
+        LeafEntry {
+            key: TreeKey::inode_item(2),
+            value: file_inode.encode(),
+        },
+        LeafEntry {
+            key: TreeKey::inode_ref(2, 1, "oob"),
+            value: Vec::new(),
+        },
+        LeafEntry {
+            key: TreeKey::new(2, KIND_EXTENT_DATA, 0u64.to_be_bytes().to_vec()),
+            value: bad_ext,
+        },
+    ];
+    bad_entries.sort_by(|a, b| a.key.cmp(&b.key));
     let bad_leaf = Node::Leaf {
-        entries: vec![
-            LeafEntry {
-                key: TreeKey::inode_item(1),
-                value: root_inode.encode(),
-            },
-            LeafEntry {
-                key: TreeKey::new(2, KIND_EXTENT_DATA, 0u64.to_be_bytes().to_vec()),
-                value: bad_ext,
-            },
-        ],
+        entries: bad_entries,
     };
     let (bl_dig, bl_bytes) = bad_leaf.encode().unwrap();
     let mut subvols = BTreeMap::new();

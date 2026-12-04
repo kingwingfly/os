@@ -7,7 +7,9 @@
 //! instance crashes after committing while the file is still open, the next `rw` mount scans
 //! `ORPHAN_ITEM`s and reaps all unreachable open-unlinked inodes cleanly.
 
-use crate::inode::ExtentDataValue;
+use crate::fs::ROOT_INO;
+use crate::inode::{ExtentDataValue, InodeItem};
+use abi::Errno;
 use cowtree::{
     CowTree, Digest, HeadStore, KIND_EXTENT_DATA, KIND_ORPHAN_ITEM, TreeKey, TreeOverlay,
 };
@@ -38,9 +40,13 @@ pub async fn collect_inode_reclaim_plan<H: HeadStore>(
     read_overlay: &TreeOverlay,
     ino: u64,
 ) -> Result<ReclaimPlan> {
+    if ino == ROOT_INO {
+        return Err(Errno::EIO);
+    }
     let mut delete_keys = Vec::new();
     let mut dropped_digests = Vec::new();
     let mut freed_extent_bytes = 0u64;
+    let mut found_dead_inode = false;
     let mut start = TreeKey::ino_start(ino);
     let end = TreeKey::ino_end(ino);
     loop {
@@ -53,6 +59,15 @@ pub async fn collect_inode_reclaim_plan<H: HeadStore>(
         let last_key = batch.last().unwrap().0.clone();
         let full = batch.len() == 512;
         for (k, v) in batch {
+            if k.kind == cowtree::KIND_INODE_ITEM {
+                if !k.tail.is_empty() || InodeItem::decode(&v)?.nlink != 0 {
+                    return Err(Errno::EIO);
+                }
+                found_dead_inode = true;
+            }
+            if k.kind == cowtree::KIND_INODE_REF {
+                return Err(Errno::EIO);
+            }
             if k.kind == KIND_EXTENT_DATA
                 && let Ok(ExtentDataValue::Extent { len, digest, .. }) = ExtentDataValue::decode(&v)
             {
@@ -67,6 +82,9 @@ pub async fn collect_inode_reclaim_plan<H: HeadStore>(
         let mut next_tail = last_key.tail;
         next_tail.push(0);
         start = TreeKey::new(last_key.ino, last_key.kind, next_tail);
+    }
+    if !found_dead_inode {
+        return Err(Errno::EIO);
     }
     Ok(ReclaimPlan {
         delete_keys,
@@ -98,6 +116,7 @@ pub async fn reap_all_orphans<H: HeadStore>(
     tree: &CowTree<'_, H>,
     base_root: &Digest,
     overlay: &mut TreeOverlay,
+    is_open: impl Fn(u64) -> bool,
 ) -> Result<(usize, u64)> {
     let mut orphan_inos = Vec::new();
     let mut start = TreeKey::kind_start(0, KIND_ORPHAN_ITEM);
@@ -109,8 +128,29 @@ pub async fn reap_all_orphans<H: HeadStore>(
         }
         let last_key = batch.last().unwrap().0.clone();
         let full = batch.len() == 256;
-        for (k, _) in batch {
-            if let Some(ino) = k.tail_u64() {
+        for (k, value) in batch {
+            let ino = k.tail_u64().ok_or(Errno::EIO)?;
+            if ino == ROOT_INO || !value.is_empty() {
+                return Err(Errno::EIO);
+            }
+            let raw = tree
+                .get(base_root, &TreeKey::inode_item(ino))
+                .await?
+                .ok_or(Errno::EIO)?;
+            if InodeItem::decode(&raw)?.nlink != 0
+                || !tree
+                    .scan_range(
+                        base_root,
+                        &TreeKey::kind_start(ino, cowtree::KIND_INODE_REF),
+                        &TreeKey::kind_end(ino, cowtree::KIND_INODE_REF),
+                        1,
+                    )
+                    .await?
+                    .is_empty()
+            {
+                return Err(Errno::EIO);
+            }
+            if !is_open(ino) {
                 orphan_inos.push(ino);
             }
         }

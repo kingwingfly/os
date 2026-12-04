@@ -10,7 +10,7 @@ use abi::{
 use os_gui_proto::*;
 use os_posix::socket::{UnixDatagram, UnixListener, UnixStream};
 use os_services::{
-    compositor::{CompositorCore, Output},
+    compositor::{CompositorCore, Output, builtin_app_for_bundle_path, is_reserved_app_id},
     exportd::now_ms,
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -25,7 +25,7 @@ use std::{
     io::Write,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 static STOP: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "wasi")]
@@ -82,6 +82,17 @@ struct BundleRead {
 impl BundleRead {
     fn begin(spec: SurfaceSpec, received: Option<File>, directory: &File) -> Result<Self> {
         let file = if let Some(fd) = received {
+            // Built-in / reserved app_ids and built-in sealed bundle paths MUST always load from
+            // immutable `/usr/share/gui/`, never from a client-supplied SCM_RIGHTS file descriptor.
+            if spec.app_id.as_deref().is_some_and(is_reserved_app_id)
+                || matches!(
+                    &spec.kind,
+                    SurfaceKind::Document(src)
+                        if builtin_app_for_bundle_path(&src.bundle_path).is_some()
+                )
+            {
+                return Err(Errno::EPERM);
+            }
             fd
         } else {
             let SurfaceKind::Document(src) = &spec.kind else {
@@ -520,12 +531,9 @@ fn run() -> Result<()> {
     let mut owners = BTreeMap::new();
     while !STOP.load(Ordering::Acquire) {
         for _ in 0..MAX_SURFACES {
-            if clients.len() >= MAX_SURFACES {
-                break;
-            }
             match listener.accept_flags(SOCK_NONBLOCK | SOCK_CLOEXEC) {
                 Ok((socket, peer)) => {
-                    if clients.contains_key(&peer.pid) {
+                    if !core.accept_peer(peer, Instant::now()) {
                         continue;
                     }
                     if let Ok(grants) =
@@ -555,7 +563,9 @@ fn run() -> Result<()> {
             }
         }
         clients.retain(|&pid, c| {
-            if c.service(&mut core, &display, &directory).is_err() {
+            if core.hello_expired(pid, Instant::now())
+                || c.service(&mut core, &display, &directory).is_err()
+            {
                 core.client_gone(pid);
                 false
             } else {

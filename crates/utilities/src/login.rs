@@ -13,7 +13,7 @@ Usage: login [-f] [-p] [USER]
 
 Begin a local OS session as USER on this terminal.
   -f                 skip password prompt when already running as root
-  -p                 preserve environment
+  -p                 preserve safe terminal and locale settings
   -h, --help         display this help and exit";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,7 +65,15 @@ pub trait LoginBackend {
     fn prompt_password(&mut self, prompt: &str) -> Result<String, String>;
     fn login(&mut self, username: &str, password: &str, force: bool) -> Result<(), abi::Error>;
     fn chdir(&mut self, path: &str) -> io::Result<()>;
-    fn execvp(&mut self, prog: &str, argv: &[String]) -> Result<(), io::Error>;
+    fn env_var(&self, name: &str) -> Option<String> {
+        std::env::var(name).ok()
+    }
+    fn execvp(&mut self, prog: &str, argv: &[String]) -> io::Result<()> {
+        crate::exec_trusted(prog, |path| self.execve(path, argv, &[]))
+    }
+    fn execve(&mut self, prog: &str, argv: &[String], env: &[String]) -> io::Result<()> {
+        Err(os_posix::process::execve(prog, argv, env))
+    }
 }
 
 struct OsLoginBackend;
@@ -116,10 +124,6 @@ impl LoginBackend for OsLoginBackend {
 
     fn chdir(&mut self, path: &str) -> io::Result<()> {
         os_posix::chdir(Path::new(path))
-    }
-
-    fn execvp(&mut self, prog: &str, argv: &[String]) -> Result<(), io::Error> {
-        Err(os_posix::execvp(prog, argv))
     }
 }
 
@@ -176,19 +180,34 @@ pub fn run_with(
         return (None, Some(format!("login: {err}")), 1);
     }
 
-    let passwd = backend.read_passwd().unwrap_or_default();
-    let (home, shell) = find_user(&passwd, &username)
-        .map(|u| (u.home, u.shell))
-        .unwrap_or_else(|| ("/".into(), "/bin/sh".into()));
-
-    let _ = backend.chdir(&home);
-    let shell = if shell.is_empty() {
-        "/bin/sh".to_owned()
-    } else {
-        shell
+    let passwd = match backend.read_passwd() {
+        Ok(passwd) => passwd,
+        Err(e) => {
+            return (
+                None,
+                Some(format!("login: cannot read /etc/passwd: {e}")),
+                1,
+            );
+        }
     };
-    let argv = vec![shell.clone(), "-l".to_owned()];
-    match backend.execvp(&shell, &argv) {
+    let Some(target) = find_user(&passwd, &username) else {
+        return (
+            None,
+            Some(format!("login: missing passwd record for '{username}'")),
+            1,
+        );
+    };
+    if let Err(e) = backend.chdir(&target.home) {
+        return (
+            None,
+            Some(format!("login: cannot enter '{}': {e}", target.home)),
+            1,
+        );
+    }
+    let shell = target.login_shell();
+    let env = target.environment(shell, opts.preserve_env, |key| backend.env_var(key));
+    let argv = vec![shell.to_owned(), "-l".to_owned()];
+    match crate::exec_trusted(shell, |path| backend.execve(path, &argv, &env)) {
         Ok(()) => (None, None, 0),
         Err(err) => (
             None,
@@ -221,9 +240,21 @@ mod tests {
         answers: VecDeque<String>,
         login_err: Option<Errno>,
         steps: Vec<String>,
+        env: Vec<String>,
     }
 
     impl LoginBackend for MockLogin {
+        fn env_var(&self, name: &str) -> Option<String> {
+            Some(
+                match name {
+                    "TERM" => "xterm",
+                    "LANG" => "en_US.UTF-8",
+                    _ => "/tmp/caller-controlled",
+                }
+                .into(),
+            )
+        }
+
         fn getcreds(&mut self) -> Result<Creds, abi::Error> {
             Ok(Creds {
                 uid: self.uid,
@@ -256,10 +287,14 @@ mod tests {
 
         fn chdir(&mut self, path: &str) -> io::Result<()> {
             self.steps.push(format!("chdir:{path}"));
+            if path == "/missing" {
+                return Err(io::ErrorKind::NotFound.into());
+            }
             Ok(())
         }
 
-        fn execvp(&mut self, prog: &str, argv: &[String]) -> Result<(), io::Error> {
+        fn execve(&mut self, prog: &str, argv: &[String], env: &[String]) -> io::Result<()> {
+            self.env = env.to_vec();
             self.steps.push(format!("exec:{prog}:{}", argv.join(" ")));
             Ok(())
         }
@@ -277,6 +312,7 @@ mod tests {
             answers: VecDeque::from(["user".into(), "pw".into()]),
             login_err: None,
             steps: Vec::new(),
+            env: Vec::new(),
         };
         assert_eq!(run_with(&s(&["-f", "root"]), &mut non_root).2, 1);
 
@@ -295,6 +331,37 @@ mod tests {
     }
 
     #[test]
+    fn login_preserves_safe_preferences_only_on_request_and_requires_home() {
+        let mut login = MockLogin {
+            uid: 0,
+            passwd: "u:x:1:1::/home/u:/bin/dash".into(),
+            answers: VecDeque::new(),
+            login_err: None,
+            steps: Vec::new(),
+            env: Vec::new(),
+        };
+        for (args, preserve) in [(s(&["-f", "u"]), false), (s(&["-f", "-p", "u"]), true)] {
+            assert_eq!(run_with(&args, &mut login).2, 0);
+            assert_eq!(login.env.contains(&"LANG=en_US.UTF-8".into()), preserve);
+            for var in [
+                "HOME=/home/u",
+                "USER=u",
+                "LOGNAME=u",
+                "PATH=/usr/bin:/bin",
+                "SHELL=/bin/dash",
+                "TERM=xterm",
+            ] {
+                assert!(login.env.iter().any(|v| v == var));
+            }
+            assert!(login.env.iter().all(|v| !v.contains("caller-controlled")));
+        }
+        login.passwd = "u:x:1:1::/missing:/bin/sh".into();
+        login.steps.clear();
+        assert_eq!(run_with(&s(&["-f", "u"]), &mut login).2, 1);
+        assert_eq!(login.steps, ["login:u::force=true", "chdir:/missing"]);
+    }
+
+    #[test]
     fn root_launched_ordinary_login_sets_force_false_and_only_dash_f_sets_force_true() {
         let passwd = "root:x:0:0:root:/root:/bin/sh\nuser:x:1000:1000:User:/home/user:/bin/sh\n";
 
@@ -305,6 +372,7 @@ mod tests {
             answers: VecDeque::from(["wrong-pw".into()]),
             login_err: Some(Errno::EACCES),
             steps: Vec::new(),
+            env: Vec::new(),
         };
         let (_, err, code) = run_with(&s(&["root"]), &mut root_ordinary);
         assert_eq!(code, 1);
@@ -321,6 +389,7 @@ mod tests {
             answers: VecDeque::new(),
             login_err: None,
             steps: Vec::new(),
+            env: Vec::new(),
         };
         let (_, err, code) = run_with(&s(&["-f", "user"]), &mut root_forced);
         assert_eq!((err, code), (None, 0));

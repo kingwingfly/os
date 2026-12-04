@@ -51,6 +51,7 @@ const INLINE = 256 * 1024, VFS_CHUNK = 512 * 1024;
 const EXPORT_DIR_IOCTL = 0x45580001;
 const FICLONE = 0x40049409, FICLONERANGE = 0x4020940d, ACCEL_SUBMIT = 0x54570101;
 const COWFS_IOC_SEND = 0x54570209, COWFS_IOC_RECEIVE = 0x5457020a, LOOP_SET_FD = 0x4c00;
+const DM_DEV_CREATE = 0xfd03;
 const COWFS_IOC_OCI_IMPORT = 0x54570222, COWFS_IOC_OCI_EXPORT = 0x54570223;
 
 class Exit { constructor(code, signal) { this.code = code; this.signal = signal; } }
@@ -84,7 +85,7 @@ function sendSync({ method, url, body, headers, binary }) {
   const xhr = new XMLHttpRequest();
   xhr.open(method, url, false);
   if (binary) xhr.responseType = 'arraybuffer';
-  xhr.setRequestHeader('X-OS-Release', releaseId);
+  if (/^[a-f0-9]{64}$/.test(releaseId)) xhr.setRequestHeader('X-OS-Release', releaseId);
   for (const [name, value] of Object.entries(headers)) xhr.setRequestHeader(name, value);
   try { xhr.send(body ?? null); } catch { throw new Errno(EIO); }
   return { status: xhr.status, text: binary ? '' : xhr.responseText, bytes: binary ? new Uint8Array(xhr.response) : null };
@@ -181,6 +182,7 @@ function normalizeAbs(path) {
 }
 
 const procFdCandidate = path => typeof path === 'string' && /(?:^|\/)(?:proc\/(?:self|[0-9]+)\/fd|dev\/fd)\/[0-9]+$/.test(path);
+const stdFdCandidate = path => typeof path === 'string' && /(?:^|\/)(?:dev\/)?(?:stdin|stdout|stderr)$/.test(path);
 function hasProcFsMount(path) {
   try {
     const sfs = vfsCall('statfs', { dirfd: OS_FD_ROOT, path: path.replace(/\/[0-9]+$/, '') });
@@ -189,28 +191,7 @@ function hasProcFsMount(path) {
     return false;
   }
 }
-function resolveProcFd(anchor, rawPath, info = false) {
-  if (typeof rawPath !== 'string' || !rawPath) return null;
-  let norm = null;
-  if (rawPath.startsWith('/')) {
-    norm = normalizeAbs(rawPath);
-  } else if (anchor === OS_FD_ROOT) {
-    norm = normalizeAbs('/' + rawPath);
-  } else if (anchor === OS_FD_CWD && (/(?:^|\/)(?:proc|dev|fd|fdinfo)\//.test(rawPath) || /^[0-9]+$/.test(rawPath))) {
-    try {
-      norm = normalizeAbs(vfsCall('getcwd', {}).cwd + '/' + rawPath);
-    } catch {
-      return null;
-    }
-  } else if (anchor >= 0 && /^[0-9]+$/.test(rawPath)) {
-    try {
-      const dirPath = vfsCall('readlinkat', { dirfd: OS_FD_ROOT, path: `/proc/self/fd/${anchor}` }).target;
-      norm = normalizeAbs(dirPath + '/' + rawPath);
-    } catch {
-      return null;
-    }
-  }
-  if (!norm) return null;
+function matchProcFdNorm(norm, info = false) {
   const pattern = info ? /^\/proc\/(self|[0-9]+)\/fdinfo\/([0-9]+)$/
     : /^\/(?:proc\/(self|[0-9]+)\/fd|dev\/fd)\/([0-9]+)$/;
   const match = pattern.exec(norm);
@@ -219,6 +200,73 @@ function resolveProcFd(anchor, rawPath, info = false) {
   if (!hasProcFsMount(norm)) return null;
   const guestFd = Number(match[2]);
   return { guestFd, found: fds.get(guestFd) ?? null, procPath: norm };
+}
+function resolveProcFdSymlink(anchor, rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath) return null;
+  let curAnchor = anchor;
+  let curPath = rawPath;
+  for (let hop = 0; hop < 8; hop++) {
+    let target;
+    try {
+      target = vfsCall('readlinkat', { dirfd: curAnchor, path: curPath }).target;
+    } catch {
+      return null;
+    }
+    if (typeof target !== 'string' || !target) return null;
+    let nextNorm;
+    if (target.startsWith('/')) {
+      nextNorm = normalizeAbs(target);
+    } else {
+      let baseAbs = null;
+      if (curPath.startsWith('/')) baseAbs = normalizeAbs(curPath);
+      else if (curAnchor === OS_FD_ROOT) baseAbs = normalizeAbs('/' + curPath);
+      else if (curAnchor === OS_FD_CWD) {
+        try { baseAbs = normalizeAbs(vfsCall('getcwd', {}).cwd + '/' + curPath); } catch { return null; }
+      } else if (curAnchor >= 0) {
+        try {
+          const dirPath = vfsCall('readlinkat', { dirfd: OS_FD_ROOT, path: `/proc/self/fd/${curAnchor}` }).target;
+          baseAbs = normalizeAbs(dirPath + '/' + curPath);
+        } catch { return null; }
+      }
+      if (!baseAbs) return null;
+      const parentDir = baseAbs.replace(/\/[^/]+$/, '') || '/';
+      nextNorm = normalizeAbs(parentDir + '/' + target);
+    }
+    const matched = matchProcFdNorm(nextNorm, false);
+    if (matched) return matched;
+    curAnchor = OS_FD_ROOT;
+    curPath = nextNorm;
+  }
+  return null;
+}
+function resolveProcFd(anchor, rawPath, info = false, followSymlinks = false) {
+  if (typeof rawPath !== 'string' || !rawPath) return null;
+  let norm = null;
+  if (rawPath.startsWith('/')) {
+    norm = normalizeAbs(rawPath);
+  } else if (anchor === OS_FD_ROOT) {
+    norm = normalizeAbs('/' + rawPath);
+  } else if (anchor === OS_FD_CWD && (/(?:^|\/)(?:proc|dev|fd|fdinfo)\//.test(rawPath) || /^(?:[0-9]+|stdin|stdout|stderr)$/.test(rawPath))) {
+    try {
+      norm = normalizeAbs(vfsCall('getcwd', {}).cwd + '/' + rawPath);
+    } catch {
+      return null;
+    }
+  } else if (anchor >= 0 && /^(?:[0-9]+|stdin|stdout|stderr)$/.test(rawPath)) {
+    try {
+      const dirPath = vfsCall('readlinkat', { dirfd: OS_FD_ROOT, path: `/proc/self/fd/${anchor}` }).target;
+      norm = normalizeAbs(dirPath + '/' + rawPath);
+    } catch {
+      return null;
+    }
+  }
+  if (!norm) return null;
+  const direct = matchProcFdNorm(norm, info);
+  if (direct) return direct;
+  if (!info && followSymlinks && /^\/dev\/(?:stdin|stdout|stderr)$/.test(norm)) {
+    return resolveProcFdSymlink(OS_FD_ROOT, norm);
+  }
+  return null;
 }
 function currentIdentity() {
   if (!identity && channel) {
@@ -716,23 +764,27 @@ function checkWritable(ptr, len) {
   return p;
 }
 
+function validatePeerCred(cred) {
+  if (!cred || ![cred.pid, cred.uid, cred.gid].every(id => Number.isInteger(id) && id >= 0 && id <= 0xffffffff)) {
+    throw new Errno(ERRNO.EIO);
+  }
+  return cred;
+}
+
 function writePeerCred(ptr, cred) {
   if (!ptr) return;
+  validatePeerCred(cred);
   const p = checkWritable(ptr, 12);
   const v = view();
-  v.setUint32(p, cred?.pid ?? 0, true);
-  v.setUint32(p + 4, cred?.uid ?? 0, true);
-  v.setUint32(p + 8, cred?.gid ?? 0, true);
+  v.setUint32(p, cred.pid, true);
+  v.setUint32(p + 4, cred.uid, true);
+  v.setUint32(p + 8, cred.gid, true);
 }
 
 function cachedPeerCred(found) {
-  if (found.peerCred) return found.peerCred;
-  try {
-    found.peerCred = sockCall('peercred', { sockId: found.sockId });
-    return found.peerCred;
-  } catch {
-    return { pid: 0, uid: 0, gid: 0 };
-  }
+  const cred = found.peerCred ?? sockCall('peercred', { sockId: found.sockId });
+  found.peerCred = validatePeerCred(cred);
+  return found.peerCred;
 }
 
 function encodeSendFd(guestFd) {
@@ -989,15 +1041,17 @@ function sockRecvStream(found, bufLen, maxFds, flags) {
           };
         }
       } else if (ring.queued > 0) {
+        const peerCred = cachedPeerCred(found);
         const data = ring.read(bufLen, undefined, { nonblock: true, peek, maxOffset: ancOff, stopAtAncillary: true });
         if (data && (data.length > 0 || bufLen === 0)) {
-          return { data, reportedLen: data.length, fds: [], peerCred: cachedPeerCred(found), outFlags: 0 };
+          return { data, reportedLen: data.length, fds: [], peerCred, outFlags: 0 };
         }
       }
     } else if (ring.queued > 0) {
+      const peerCred = cachedPeerCred(found);
       const data = ring.read(bufLen, undefined, { nonblock: true, peek, stopAtAncillary: true });
       if (data && (data.length > 0 || bufLen === 0)) {
-        return { data, reportedLen: data.length, fds: [], peerCred: cachedPeerCred(found), outFlags: 0 };
+        return { data, reportedLen: data.length, fds: [], peerCred, outFlags: 0 };
       }
       if (ring.hasAncillary) continue;
     }
@@ -1300,12 +1354,13 @@ function openPathAt(dirfd, rawPath, dirflags, oflags, base, fdflags, noctty = fa
   if (info?.data) return openProcInfo(info, (write ? O_WRONLY : 0) | extraFlags | (oflags & OFLAG_DIRECTORY ? O_DIRECTORY : 0));
   if (info) { anchor = OS_FD_ROOT; rawPath = info.path; }
 
-  // Reopening a descriptor via `/proc/self/fd/<N>`, `/proc/<pid>/fd/<N>`, or `/dev/fd/<N>`
+  // Reopening a descriptor via `/proc/self/fd/<N>`, `/proc/<pid>/fd/<N>`, `/dev/fd/<N>`,
+  // `/dev/{stdin,stdout,stderr}` (when following symlinks), or a symlink chain to one of them
   // verifies first that genuine `ProcFs` (`0x9fa0`) is mounted in this root/namespace.
-  const procEntry = resolveProcFd(anchor, rawPath);
-  if (procEntry) {
+  const follow = (dirflags & FOLLOW) !== 0;
+  const resolveProcEntry = procEntry => {
     if (!procEntry.found) throw new Errno(ENOENT);
-    if (!(dirflags & FOLLOW) && !pathOnly) throw new Errno(ERRNO.ELOOP);
+    if (!follow && !pathOnly) throw new Errno(ERRNO.ELOOP);
     const original = procEntry.found;
     if (original.kind === 'unix-sock' || original.kind === 'inet-sock') {
       throw new Errno(ERRNO.ENXIO);
@@ -1316,7 +1371,7 @@ function openPathAt(dirfd, rawPath, dirflags, oflags, base, fdflags, noctty = fa
     } else if (['out', 'pipe-in', 'pipe-out', 'arena-pipe-in', 'arena-pipe-out', 'tty'].includes(original.kind)) {
       if (oflags & OFLAG_DIRECTORY) throw new Errno(ENOTDIR);
       if ((oflags & OFLAG_CREAT) && (oflags & OFLAG_EXCL)) throw new Errno(ERRNO.EEXIST);
-      if (fdflags & ~FDFLAG_NONBLOCK) throw new Errno(ERRNO.EOPNOTSUPP);
+      if (fdflags & ~(FDFLAG_NONBLOCK | FDFLAG_APPEND)) throw new Errno(ERRNO.EOPNOTSUPP);
       const readable = ['pipe-in', 'arena-pipe-in'].includes(original.kind) || (original.kind === 'tty' && original.readable !== false);
       const writable = ['out', 'pipe-out', 'arena-pipe-out'].includes(original.kind) || (original.kind === 'tty' && original.writable !== false);
       if ((read && !readable) || (write && !writable)) throw new Errno(ERRNO.EACCES);
@@ -1333,7 +1388,7 @@ function openPathAt(dirfd, rawPath, dirflags, oflags, base, fdflags, noctty = fa
       };
       const number = lowest();
       install(number, found, false);
-      Atomics.store(new Int32Array(reopenedFlags), 0, fdflags & FDFLAG_NONBLOCK);
+      Atomics.store(new Int32Array(reopenedFlags), 0, fdflags & (FDFLAG_NONBLOCK | FDFLAG_APPEND));
       if (cloexecFlag) cloexec.add(number);
       return number;
     } else if (original.kind === 'in') {
@@ -1356,6 +1411,12 @@ function openPathAt(dirfd, rawPath, dirflags, oflags, base, fdflags, noctty = fa
       rawPath = linkTextFor(original);
       anchor = OS_FD_ROOT;
     }
+    return null;
+  };
+  const procEntry = resolveProcFd(anchor, rawPath, false, follow);
+  if (procEntry) {
+    const directFd = resolveProcEntry(procEntry);
+    if (directFd != null) return directFd;
   }
 
   const linuxFlags = (pathOnly ? O_PATH : (write ? (read ? O_RDWR : O_WRONLY) : O_RDONLY))
@@ -1364,15 +1425,37 @@ function openPathAt(dirfd, rawPath, dirflags, oflags, base, fdflags, noctty = fa
     | (oflags & OFLAG_EXCL ? O_EXCL : 0)
     | (append ? O_APPEND : 0)
     | (oflags & OFLAG_DIRECTORY ? O_DIRECTORY : 0)
-    | (dirflags & FOLLOW ? 0 : O_NOFOLLOW);
+    | (follow ? 0 : O_NOFOLLOW);
 
-  const opened = vfsCall('openat', {
-    dirfd: anchor,
-    path: rawPath,
-    oflags: linuxFlags,
-    mode,
-    cloexec: cloexecFlag,
-  });
+  let opened;
+  try {
+    opened = vfsCall('openat', {
+      dirfd: anchor,
+      path: rawPath,
+      oflags: linuxFlags,
+      mode,
+      cloexec: cloexecFlag,
+    });
+  } catch (err) {
+    if (!procEntry && follow && err instanceof Errno && (err.errno === ENOENT || err.errno === ERRNO.EROFS)) {
+      const linked = resolveProcFdSymlink(anchor, rawPath);
+      if (linked) {
+        const directFd = resolveProcEntry(linked);
+        if (directFd != null) return directFd;
+        opened = vfsCall('openat', {
+          dirfd: anchor,
+          path: rawPath,
+          oflags: linuxFlags,
+          mode,
+          cloexec: cloexecFlag,
+        });
+      } else {
+        throw err;
+      }
+    } else {
+      throw err;
+    }
+  }
 
   let found;
   const dev = opened.device;
@@ -1882,18 +1965,30 @@ const wasi = {
     const anchor = resolveAnchorForPath(fd, raw);
     const info = procInfo(anchor, raw);
     if (info) return writeFilestat(out, info.stat ?? vfsCall('statat', { dirfd: OS_FD_ROOT, path: info.path, follow: true }));
-    const procEntry = resolveProcFd(anchor, raw);
+    const follow = (flags & FOLLOW) !== 0;
+    const procEntry = resolveProcFd(anchor, raw, false, follow);
     if (procEntry) {
       if (!procEntry.found) throw new Errno(ENOENT);
-      if ((flags & FOLLOW) !== 0) return writeFilestat(out, statOf(procEntry.found));
+      if (follow) return writeFilestat(out, statOf(procEntry.found));
       if (procEntry.found.kind === 'kfd' && procEntry.found.kfd != null) {
         return writeFilestat(out, vfsCall('statat', { dirfd: OS_FD_ROOT, path: `/proc/self/fd/${procEntry.found.kfd}`, follow: false }));
       }
       const targetStr = linkTextFor(procEntry.found);
       return writeFilestat(out, { dev: 0, ino: procEntry.guestFd, filetype: SYMBOLIC_LINK, mode: 0o120700, nlink: 1, size: targetStr.length });
     }
-    const st = vfsCall('statat', { dirfd: anchor, path: raw, follow: (flags & FOLLOW) !== 0 });
-    return writeFilestat(out, st);
+    try {
+      const st = vfsCall('statat', { dirfd: anchor, path: raw, follow });
+      return writeFilestat(out, st);
+    } catch (err) {
+      if (follow && err instanceof Errno && err.errno === ENOENT) {
+        const linked = resolveProcFdSymlink(anchor, raw);
+        if (linked) {
+          if (!linked.found) throw new Errno(ENOENT);
+          return writeFilestat(out, statOf(linked.found));
+        }
+      }
+      throw err;
+    }
   }),
   path_filestat_set_times: (fd, flags, ptr, len, atim, mtim, fst) => attempt(function* () {
     const raw = string(ptr, len);
@@ -3213,6 +3308,8 @@ function translateCallFds(call) {
       args.arg.socket_fd = sockDescriptor(args.arg.socket_fd).sockId;
     } else if ((args.request === FICLONE || args.request === LOOP_SET_FD) && Number.isInteger(args.arg)) {
       args.arg = translateGuestFd(args.arg);
+    } else if (args.request === DM_DEV_CREATE && args.arg && typeof args.arg === 'object' && Number.isInteger(args.arg.backing_fd)) {
+      args.arg.backing_fd = translateGuestFd(args.arg.backing_fd);
     } else if (args.request === FICLONERANGE && args.arg && typeof args.arg === 'object' && Number.isInteger(args.arg.src_fd)) {
       args.arg.src_fd = translateGuestFd(args.arg.src_fd);
     } else if ((args.request === COWFS_IOC_SEND || args.request === COWFS_IOC_RECEIVE || args.request === COWFS_IOC_OCI_IMPORT || args.request === COWFS_IOC_OCI_EXPORT) && args.arg && typeof args.arg === 'object' && Number.isInteger(args.arg.stream_fd)) {
@@ -3280,8 +3377,8 @@ function osBatch(calls) {
     processCalls(c) || c?.getdents || c?.pread || c?.readlink_at || c?.fstat_at ||
     /(?:^|\/)fdinfo\/[0-9]+$/.test((c?.stat ?? c?.lstat ?? c?.readlink ?? c?.fstat_at)?.path ?? '') ||
     procFdCandidate(c?.readlink?.path) ||
-    procFdCandidate(c?.stat?.path) ||
-    procFdCandidate(c?.lstat?.path) || procFdCandidate(c?.chmod?.path) ||
+    procFdCandidate(c?.stat?.path) || stdFdCandidate(c?.stat?.path) ||
+    procFdCandidate(c?.lstat?.path) || procFdCandidate(c?.chmod?.path) || stdFdCandidate(c?.chmod?.path) ||
     c?.open || c?.open_at ||
     isPtyIoctl(c) || guestStorageStream(c) ||
     c?.close || c?.discard
@@ -3308,7 +3405,8 @@ function osBatch(calls) {
       args[key] = fd;
     }
     if (!args?.invalidReference && call?.ioctl && args?.arg && typeof args.arg === 'object') {
-      const nestedKey = call.ioctl.request === GUI_IOC_BIND_SURFACE ? 'socket_fd' : call.ioctl.request === FICLONERANGE
+      const nestedKey = call.ioctl.request === DM_DEV_CREATE ? 'backing_fd'
+        : call.ioctl.request === GUI_IOC_BIND_SURFACE ? 'socket_fd' : call.ioctl.request === FICLONERANGE
         ? 'src_fd'
         : (call.ioctl.request === COWFS_IOC_SEND || call.ioctl.request === COWFS_IOC_RECEIVE || call.ioctl.request === COWFS_IOC_OCI_IMPORT || call.ioctl.request === COWFS_IOC_OCI_EXPORT)
           ? 'stream_fd'
@@ -3324,7 +3422,7 @@ function osBatch(calls) {
     if (args?.invalidReference) { results.push({ err: args.invalidReference }); continue; }
     try {
       const arg = call?.chmod ?? call?.pread ?? call?.stat ?? call?.lstat ?? call?.open ?? call?.open_at ?? call?.readlink ?? call?.readlink_at ?? call?.fstat_at;
-      const virtualPath = typeof arg?.path === 'string' && (arg.path.startsWith('/') || arg.dirfd != null);
+      const virtualPath = typeof arg?.path === 'string' && (arg.path.startsWith('/') || arg.dirfd != null || procFdCandidate(arg.path) || stdFdCandidate(arg.path));
       const info = virtualPath && !call.chmod && procInfo(translateGuestFd(arg.dirfd ?? OS_FD_CWD), arg.path);
       const dir = procFdDirectory(call?.getdents?.path);
       if (dir) {
@@ -3345,7 +3443,11 @@ function osBatch(calls) {
         } else results.push({ ok: value.stat });
         continue;
       }
-      const entry = !info && virtualPath && resolveProcFd(translateGuestFd(arg.dirfd ?? OS_FD_CWD), arg.path);
+      const followProcFd = Boolean(
+        call.stat || (call.fstat_at && !arg.nofollow) || call.chmod || call.pread ||
+        ((call.open || call.open_at) && !((arg.flags ?? 0) & O_NOFOLLOW)),
+      );
+      const entry = !info && virtualPath && resolveProcFd(translateGuestFd(arg.dirfd ?? OS_FD_CWD), arg.path, false, followProcFd);
       if (entry) {
         const { guestFd, found } = entry;
         if (!found) throw new Errno(ENOENT);
@@ -3903,6 +4005,14 @@ const osApi = {
       const availFds = Math.max(0, FD_MAX - fds.size);
       const effectiveMaxFds = Math.min(cap, availFds);
       const res = sockRecvMsg(found, bLen, effectiveMaxFds, rawFlags);
+      if (outPeerPtr !== 0) {
+        try {
+          validatePeerCred(res.peerCred);
+        } catch (err) {
+          for (const spec of res.fds) disposeUninstalledFd(spec);
+          throw err;
+        }
+      }
       const installed = [];
       let resFlags = res.outFlags ?? 0;
       for (const spec of res.fds) {
@@ -3929,7 +4039,7 @@ const osApi = {
     try {
       const found = sockDescriptor(fd);
       const cred = sockCall('peercred', { sockId: found.sockId });
-      found.peerCred = cred;
+      found.peerCred = validatePeerCred(cred);
       writePeerCred(outCred, cred);
       return 0;
     } catch (err) { if (!(err instanceof Errno)) throw err; return err.errno; }

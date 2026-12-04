@@ -22,26 +22,29 @@ use os_core::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::Sha256;
-use worker::{Method, Request, SqlStorage, State};
+use worker::{Env, Method, Request, SqlStorage, State};
 type Result<T> = std::result::Result<T, Errno>;
 
+pub(crate) const SCHEMA: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS sysroot_tombstones(generation TEXT PRIMARY KEY)",
+    "CREATE TABLE IF NOT EXISTS vfs_sessions(id TEXT PRIMARY KEY, secret TEXT NOT NULL, ns TEXT NOT NULL, expires INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS vfs_opens(id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL, ino INTEGER NOT NULL, access TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0)",
+    "CREATE INDEX IF NOT EXISTS vfs_opens_inode ON vfs_opens(ino, revoked)",
+    "CREATE INDEX IF NOT EXISTS vfs_opens_session ON vfs_opens(session)",
+    "CREATE TABLE IF NOT EXISTS vfs_open_grants(open INTEGER NOT NULL, credential TEXT NOT NULL, PRIMARY KEY(open, credential))",
+    "CREATE INDEX IF NOT EXISTS vfs_open_grants_credential ON vfs_open_grants(credential)",
+    "CREATE TABLE IF NOT EXISTS vfs_calls(session TEXT NOT NULL, ticket TEXT NOT NULL, credential TEXT, request TEXT, result TEXT, open INTEGER, cancelled INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(session,ticket))",
+    "CREATE TABLE IF NOT EXISTS vfs_locks(ino INTEGER PRIMARY KEY, state TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS vfs_lock_cancels(open INTEGER NOT NULL, ticket TEXT NOT NULL, PRIMARY KEY(open, ticket))",
+    "CREATE TABLE IF NOT EXISTS vfs_extents(file TEXT NOT NULL, start INTEGER NOT NULL, length INTEGER NOT NULL, key TEXT NOT NULL, offset INTEGER NOT NULL, source TEXT, PRIMARY KEY(file, start))",
+    "CREATE INDEX IF NOT EXISTS vfs_extents_key ON vfs_extents(key)",
+    "CREATE INDEX IF NOT EXISTS vfs_extents_source ON vfs_extents(source)",
+    "CREATE TABLE IF NOT EXISTS vfs_uploads(id TEXT PRIMARY KEY, session TEXT NOT NULL, open INTEGER NOT NULL, credential TEXT NOT NULL, operation TEXT NOT NULL, expires INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS vfs_reads(id TEXT PRIMARY KEY, file TEXT NOT NULL, session TEXT NOT NULL)",
+];
+
 pub fn schema(sql: &SqlStorage) -> worker::Result<()> {
-    for statement in [
-        "CREATE TABLE IF NOT EXISTS vfs_sessions(id TEXT PRIMARY KEY, secret TEXT NOT NULL, ns TEXT NOT NULL, expires INTEGER NOT NULL)",
-        "CREATE TABLE IF NOT EXISTS vfs_opens(id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL, ino INTEGER NOT NULL, access TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0)",
-        "CREATE INDEX IF NOT EXISTS vfs_opens_inode ON vfs_opens(ino, revoked)",
-        "CREATE INDEX IF NOT EXISTS vfs_opens_session ON vfs_opens(session)",
-        "CREATE TABLE IF NOT EXISTS vfs_open_grants(open INTEGER NOT NULL, credential TEXT NOT NULL, PRIMARY KEY(open, credential))",
-        "CREATE INDEX IF NOT EXISTS vfs_open_grants_credential ON vfs_open_grants(credential)",
-        "CREATE TABLE IF NOT EXISTS vfs_calls(session TEXT NOT NULL, ticket TEXT NOT NULL, credential TEXT, request TEXT, result TEXT, open INTEGER, cancelled INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(session,ticket))",
-        "CREATE TABLE IF NOT EXISTS vfs_locks(ino INTEGER PRIMARY KEY, state TEXT NOT NULL)",
-        "CREATE TABLE IF NOT EXISTS vfs_lock_cancels(open INTEGER NOT NULL, ticket TEXT NOT NULL, PRIMARY KEY(open, ticket))",
-        "CREATE TABLE IF NOT EXISTS vfs_extents(file TEXT NOT NULL, start INTEGER NOT NULL, length INTEGER NOT NULL, key TEXT NOT NULL, offset INTEGER NOT NULL, source TEXT, PRIMARY KEY(file, start))",
-        "CREATE INDEX IF NOT EXISTS vfs_extents_key ON vfs_extents(key)",
-        "CREATE INDEX IF NOT EXISTS vfs_extents_source ON vfs_extents(source)",
-        "CREATE TABLE IF NOT EXISTS vfs_uploads(id TEXT PRIMARY KEY, session TEXT NOT NULL, open INTEGER NOT NULL, credential TEXT NOT NULL, operation TEXT NOT NULL, expires INTEGER NOT NULL)",
-        "CREATE TABLE IF NOT EXISTS vfs_reads(id TEXT PRIMARY KEY, file TEXT NOT NULL, session TEXT NOT NULL)",
-    ] {
+    for &statement in SCHEMA {
         sql.exec(statement, None)?;
     }
     // The filesystem's identity exists before any call reports it: v1 stat's `dev` and the
@@ -92,7 +95,7 @@ pub(crate) fn parse_external_auth(
     }
 }
 
-pub async fn handle(req: &mut Request, state: &State) -> worker::Result<Reply> {
+pub async fn handle(req: &mut Request, state: &State, env: &Env) -> worker::Result<Reply> {
     if req.path() == "/api/fs"
         && req
             .headers()
@@ -106,7 +109,7 @@ pub async fn handle(req: &mut Request, state: &State) -> worker::Result<Reply> {
         return Ok(api::errno_reply(&Errno::EINVAL.into()));
     }
     if req.path() != "/api/fs" {
-        return crate::cloud_data::authority(req, state).await;
+        return crate::cloud_data::authority(req, state, env).await;
     }
     // Request::json passes through JS Number; parse text to keep off_t exact.
     let body = req.text().await?;
@@ -354,14 +357,14 @@ pub(super) fn caller(
         }
         cred
     } else {
-        db.credential(token, &row.ns).ok_or(Errno::EACCES)?
+        return Err(Errno::EACCES);
     };
     credential
         .check_instance(instance_id)
         .map_err(|e| e.errno)?;
     authorize(&credential)?;
     // Secondary sysroot DOs serve pure POSIX trees without the Worker's built-in /usr overlay.
-    if ext_auth.is_none() && db.meta("sysroot_id").is_none() {
+    if db.meta("sysroot_id").is_none() {
         crate::system::select(db, credential.generation.as_deref()).map_err(|e| e.errno)?;
     }
     let (fs, key) = identity(db);
@@ -385,12 +388,15 @@ impl Caller {
         bytes: u64,
     ) -> Result<crate::resources::IoRequest> {
         Ok(crate::resources::IoRequest {
+            batch_id: None,
             ns: self.credential.ns.clone(),
             token: token.into(),
             pid,
             write,
             bytes,
             token_is_hash: false,
+            settle_admitted: false,
+            instance_id: None,
         })
     }
     fn proof(&self, node: NodeId) -> Hmac<Sha256> {
@@ -637,8 +643,12 @@ fn file_type(node: &Node) -> FileType {
     }
 }
 fn check_home(db: &Db, uid: u32, path: &str, detail: &mut Option<String>) -> Result<()> {
-    // An absent home belongs to its account (or root), even in a writable parent.
-    if uid != 0 && db.home_of(path).is_some_and(|owner| owner != uid) {
+    // An absent home belongs to its account (raw UID or mapped OS Login POSIX UID) or root.
+    if uid != 0
+        && db.home_of(path).is_some_and(|owner| {
+            owner != uid && os_cloud_iam::iam::checked_oslogin_posix_uid(owner) != Some(uid)
+        })
+    {
         *detail = Some(format!("{path} is another account's home"));
         return Err(Errno::EACCES);
     }
@@ -700,11 +710,12 @@ fn call_mutates(call: &Call) -> Result<bool> {
 fn dispatch(
     db: &mut Db,
     request: &wire::Request,
-    ns: &str,
+    _ns: &str,
     instance_id: Option<&str>,
     ext_auth: Option<&crate::tenancy::AuthorizedSysroot>,
     detail: &mut Option<String>,
 ) -> Result<Value> {
+    crate::store::current_generation(db, ext_auth)?;
     if request.version != wire::VERSION {
         return Err(Errno::EPROTONOSUPPORT);
     }
@@ -719,8 +730,7 @@ fn dispatch(
             }
             cred
         } else {
-            db.credential(&request.credential, ns)
-                .ok_or(Errno::EACCES)?
+            return Err(Errno::EACCES);
         };
         credential
             .check_instance(instance_id)
@@ -758,7 +768,7 @@ fn dispatch(
         instance_id,
         ext_auth,
     )?;
-    if ext_auth.is_some_and(|e| e.read_only) && call_mutates(&request.call)? {
+    if ext_auth.is_none_or(|e| e.read_only) && call_mutates(&request.call)? {
         return Err(Errno::EROFS);
     }
     let who = c.credential.identity();

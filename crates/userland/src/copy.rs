@@ -15,6 +15,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What cp's options ask of each copy.
+#[derive(Default)]
 struct Options {
     recursive: bool,
     /// Links below copied as links, and a file's names kept together (-d, -a).
@@ -62,8 +63,8 @@ enum Step {
 
 struct Copier {
     options: Options,
-    /// The copy made of each file with several names, by its inode (-d, -a).
-    seen: BTreeMap<u64, (String, String)>,
+    /// The copy made of each file with several names, by filesystem and inode (-d, -a).
+    seen: BTreeMap<(u64, u64), (String, String)>,
     /// Directories made, or merged into, to finish once what they hold is copied: their mode
     /// may forbid writing in them.
     dirs: Vec<(Item, bool)>,
@@ -196,7 +197,7 @@ impl Copier {
         let mut walked = BTreeSet::new();
         while let Some(at) = todo.pop() {
             let top = items[at].clone();
-            if !walked.insert(top.stat.ino) {
+            if !walked.insert((top.stat.dev, top.stat.ino)) {
                 io.fail(format!(
                     "cp: {}: directory causes a cycle",
                     quote(&top.shown_from)
@@ -288,9 +289,28 @@ impl Copier {
                 })
                 .cloned()
                 .collect();
-            self.level(sys, io, level).await;
+            // Later names of a hard-linked file depend on the first successful copy.
+            // Keep independent operations batched, and retry the next name if one fails.
+            let mut rest = level.as_slice();
+            while !rest.is_empty() {
+                let mut pending = BTreeSet::new();
+                let end = rest
+                    .iter()
+                    .position(|item| {
+                        self.hard_link_key(&item.stat).is_some_and(|key| {
+                            !self.seen.contains_key(&key) && !pending.insert(key)
+                        })
+                    })
+                    .unwrap_or(rest.len());
+                self.level(sys, io, &rest[..end]).await;
+                rest = &rest[end..];
+            }
             start = end;
         }
+    }
+
+    fn hard_link_key(&self, stat: &Stat) -> Option<(u64, u64)> {
+        (self.options.links && stat.is_file() && stat.nlink > 1).then_some((stat.dev, stat.ino))
     }
 
     /// What is done with each item of a level, given what is at its destination.
@@ -317,13 +337,10 @@ impl Copier {
                     continue;
                 }
             };
-            let first = (self.options.links && source.is_file() && source.nlink > 1)
-                .then(|| self.seen.get(&source.ino).map(|(to, _)| to.clone()))
-                .flatten();
-            if self.options.links && source.is_file() && source.nlink > 1 && first.is_none() {
-                self.seen
-                    .insert(source.ino, (item.to.clone(), item.shown_to.clone()));
-            }
+            let first = self
+                .hard_link_key(source)
+                .and_then(|key| self.seen.get(&key))
+                .map(|(to, _)| to.clone());
             let Some(existing) = existing else {
                 steps.push(match first {
                     Some(first) => Step::Link {
@@ -336,26 +353,27 @@ impl Copier {
                 });
                 continue;
             };
-            let failure = if existing.ino == source.ino && !source.is_dir() {
-                Some(format!(
-                    "cp: {} and {} are the same file",
-                    quote(&item.shown_from),
-                    quote(&item.shown_to)
-                ))
-            } else if source.is_dir() && !existing.is_dir() {
-                Some(format!(
-                    "cp: cannot overwrite non-directory {} with directory {}",
-                    quote(&item.shown_to),
-                    quote(&item.shown_from)
-                ))
-            } else if !source.is_dir() && existing.is_dir() {
-                Some(format!(
-                    "cp: cannot overwrite directory {} with non-directory",
-                    quote(&item.shown_to)
-                ))
-            } else {
-                None
-            };
+            let failure =
+                if (existing.dev, existing.ino) == (source.dev, source.ino) && !source.is_dir() {
+                    Some(format!(
+                        "cp: {} and {} are the same file",
+                        quote(&item.shown_from),
+                        quote(&item.shown_to)
+                    ))
+                } else if source.is_dir() && !existing.is_dir() {
+                    Some(format!(
+                        "cp: cannot overwrite non-directory {} with directory {}",
+                        quote(&item.shown_to),
+                        quote(&item.shown_from)
+                    ))
+                } else if !source.is_dir() && existing.is_dir() {
+                    Some(format!(
+                        "cp: cannot overwrite directory {} with non-directory",
+                        quote(&item.shown_to)
+                    ))
+                } else {
+                    None
+                };
             if let Some(failure) = failure {
                 io.fail(failure);
                 self.status = 1;
@@ -383,11 +401,24 @@ impl Copier {
             } else {
                 // A file is written through a link to one, as open(2) writes; not one leading
                 // nowhere.
-                if existing.is_link() && stat(sys, &item.to).await.is_err() {
-                    io.fail(format!(
-                        "cp: not writing through dangling symlink {}",
-                        quote(&item.shown_to)
-                    ));
+                if existing.is_link() {
+                    match stat(sys, &item.to).await {
+                        Ok(target) if (target.dev, target.ino) == (source.dev, source.ino) => {
+                            io.fail(format!(
+                                "cp: {} and {} are the same file",
+                                quote(&item.shown_from),
+                                quote(&item.shown_to)
+                            ));
+                        }
+                        Err(_) => io.fail(format!(
+                            "cp: not writing through dangling symlink {}",
+                            quote(&item.shown_to)
+                        )),
+                        Ok(_) => {
+                            steps.push(Step::File { replace: true });
+                            continue;
+                        }
+                    }
                     self.status = 1;
                     steps.push(Step::Skip);
                     continue;
@@ -423,9 +454,11 @@ impl Copier {
         self.status = 1;
     }
 
-    async fn level(&mut self, sys: &impl Sys, io: &mut Io<'_>, level: Vec<Item>) {
-        let steps = self.steps(sys, io, &level).await;
-        // Names made, and descriptors opened: a call or two an item, in one batch.
+    async fn level(&mut self, sys: &impl Sys, io: &mut Io<'_>, level: &[Item]) {
+        let steps = self.steps(sys, io, level).await;
+        // Phase 1: create dirs/symlinks and open ONLY source files (`O_RDONLY`).
+        // Never open or truncate a destination before confirming its source is readable
+        // (`USER2-P1-12`).
         let mut made: Vec<Call> = Vec::new();
         let mut spans = Vec::with_capacity(level.len());
         for (item, step) in level.iter().zip(&steps) {
@@ -449,7 +482,7 @@ impl Copier {
                     target: item.stat.link.clone().unwrap_or_default(),
                     path: item.to.clone(),
                 }),
-                Step::File { replace } => {
+                Step::File { .. } => {
                     made.push(Call::Open {
                         path: item.from.clone(),
                         flags: O_RDONLY,
@@ -458,7 +491,6 @@ impl Copier {
                         sha256: None,
                         version: None,
                     });
-                    made.push(open_writing(item, *replace));
                 }
                 _ => {}
             }
@@ -467,10 +499,8 @@ impl Copier {
         let results = calls::<Value>(sys, made).await;
         // What was copied, said in order once the level is done (-v).
         let mut copied = vec![false; level.len()];
-        // Each file's descriptors, to clone, and those to close.
-        let mut fds: Vec<Option<(u32, u32, bool)>> = vec![None; level.len()];
-        let mut closing: Vec<Call> = Vec::new();
-        let mut again: Vec<usize> = Vec::new();
+        // Readable source descriptors ready for Phase 2 destination open.
+        let mut src_opened: Vec<(usize, u32, bool)> = Vec::new();
         for (index, (item, step)) in level.iter().zip(&steps).enumerate() {
             let (begin, end) = spans[index];
             let mut results = results[begin..end].iter().cloned();
@@ -503,95 +533,96 @@ impl Copier {
                     Err(error) => self.cannot_create(io, item, &error),
                 },
                 Step::File { replace } => {
-                    let reading = value::<Opened>(results.next().unwrap_or(Err(Errno::EIO.into())));
-                    let writing = value::<Opened>(results.next().unwrap_or(Err(Errno::EIO.into())));
-                    match (reading, writing) {
-                        (Ok(reading), Ok(writing)) => {
-                            fds[index] = Some((reading.fd, writing.fd, writing.created));
-                        }
-                        (Err(error), writing) => {
+                    match value::<Opened>(results.next().unwrap_or(Err(Errno::EIO.into()))) {
+                        Ok(reading) => src_opened.push((index, reading.fd, *replace)),
+                        Err(error) => {
                             io.fail(format!(
                                 "cp: cannot open {} for reading: {error}",
                                 quote(&item.shown_from)
                             ));
                             self.status = 1;
-                            if let Ok(writing) = writing {
-                                closing.push(Call::Close {
-                                    fd: writing.fd.into(),
-                                });
-                                if writing.created {
-                                    closing.push(Call::Unlink {
-                                        path: item.to.clone(),
-                                    });
-                                }
-                            }
-                        }
-                        (Ok(reading), Err(error)) => {
-                            closing.push(Call::Close {
-                                fd: reading.fd.into(),
-                            });
-                            // -f: a file that cannot be written is removed, and made anew.
-                            if *replace
-                                && self.options.force
-                                && matches!(error.errno, Errno::EACCES | Errno::EPERM)
-                            {
-                                again.push(index);
-                            } else {
-                                self.cannot_create(io, item, &error);
-                            }
                         }
                     }
                 }
                 Step::Skip | Step::Link { .. } => {}
             }
         }
+        // Phase 2: open destinations ONLY for items whose source opened cleanly.
+        let mut fds: Vec<Option<(u32, u32, bool)>> = vec![None; level.len()];
+        let mut closing: Vec<Call> = Vec::new();
+        let mut again: Vec<(usize, u32)> = Vec::new();
+        if !src_opened.is_empty() {
+            let dst_opens: Vec<Call> = src_opened
+                .iter()
+                .map(|&(index, _, replace)| open_writing(&level[index], replace))
+                .collect();
+            let dst_results = calls::<Value>(sys, dst_opens).await;
+            for (&(index, src_fd, replace), res) in src_opened.iter().zip(dst_results) {
+                let item = &level[index];
+                match value::<Opened>(res) {
+                    Ok(writing) => {
+                        fds[index] = Some((src_fd, writing.fd, writing.created));
+                    }
+                    Err(error) => {
+                        // -f: a file that cannot be written is removed, and made anew while
+                        // keeping the already-opened source descriptor pinned.
+                        if replace
+                            && self.options.force
+                            && matches!(error.errno, Errno::EACCES | Errno::EPERM)
+                        {
+                            again.push((index, src_fd));
+                        } else {
+                            closing.push(Call::Close { fd: src_fd.into() });
+                            self.cannot_create(io, item, &error);
+                        }
+                    }
+                }
+            }
+        }
         if !closing.is_empty() {
             calls::<Value>(sys, std::mem::take(&mut closing)).await;
         }
         if !again.is_empty() {
-            let mut made = Vec::new();
-            for &index in &again {
-                made.push(Call::Unlink {
+            // Unlink read-only targets first, then open fresh destinations only for targets
+            // whose unlink succeeded, reusing the pinned `src_fd` without reopening source.
+            let unlinks: Vec<Call> = again
+                .iter()
+                .map(|&(index, _)| Call::Unlink {
                     path: level[index].to.clone(),
-                });
-                made.push(Call::Open {
-                    path: level[index].from.clone(),
-                    flags: O_RDONLY,
-                    mode: 0,
-                    size: None,
-                    sha256: None,
-                    version: None,
-                });
-                made.push(open_writing(&level[index], false));
-            }
-            let mut results = calls::<Value>(sys, made).await.into_iter();
-            for &index in &again {
+                })
+                .collect();
+            let unlink_results = calls::<Value>(sys, unlinks).await;
+            let mut unlinked: Vec<(usize, u32)> = Vec::new();
+            for (&(index, src_fd), removed) in again.iter().zip(unlink_results) {
                 let item = &level[index];
-                let removed = results.next().unwrap_or(Err(Errno::EIO.into()));
-                let reading = value::<Opened>(results.next().unwrap_or(Err(Errno::EIO.into())));
-                let writing = value::<Opened>(results.next().unwrap_or(Err(Errno::EIO.into())));
-                match (removed, reading, writing) {
-                    (_, Ok(reading), Ok(writing)) => {
-                        fds[index] = Some((reading.fd, writing.fd, writing.created));
-                    }
-                    (Err(error), reading, _) => {
+                match removed {
+                    Ok(_) => unlinked.push((index, src_fd)),
+                    Err(error) => {
                         io.fail(format!(
                             "cp: cannot remove {}: {error}",
                             quote(&item.shown_to)
                         ));
                         self.status = 1;
-                        closing.extend(reading.ok().map(|r| Call::Close { fd: r.fd.into() }));
+                        closing.push(Call::Close { fd: src_fd.into() });
                     }
-                    (_, reading, writing) => {
-                        let error = writing
-                            .as_ref()
-                            .err()
-                            .or(reading.as_ref().err())
-                            .cloned()
-                            .unwrap_or_else(|| Errno::EIO.into());
-                        self.cannot_create(io, item, &error);
-                        closing.extend(reading.ok().map(|r| Call::Close { fd: r.fd.into() }));
-                        closing.extend(writing.ok().map(|w| Call::Close { fd: w.fd.into() }));
+                }
+            }
+            if !unlinked.is_empty() {
+                let reopen_dst: Vec<Call> = unlinked
+                    .iter()
+                    .map(|&(index, _)| open_writing(&level[index], false))
+                    .collect();
+                let reopen_results = calls::<Value>(sys, reopen_dst).await;
+                for (&(index, src_fd), res) in unlinked.iter().zip(reopen_results) {
+                    let item = &level[index];
+                    match value::<Opened>(res) {
+                        Ok(writing) => {
+                            fds[index] = Some((src_fd, writing.fd, writing.created));
+                        }
+                        Err(error) => {
+                            self.cannot_create(io, item, &error);
+                            closing.push(Call::Close { fd: src_fd.into() });
+                        }
                     }
                 }
             }
@@ -659,26 +690,51 @@ impl Copier {
                 }
             }
         }
+        // Chunk recreations strictly within `BATCH_MAX` so every `FdRef::Ref` index stays
+        // batch-local and every open/close error is checked (`USER2-P2-13`).
+        let mut recreate_failed = BTreeSet::new();
         if !recreate.is_empty() {
-            let mut make_empty = Vec::with_capacity(recreate.len() * 2);
-            for &index in &recreate {
-                let item = &level[index];
-                let open_idx = make_empty.len();
-                make_empty.push(Call::Open {
-                    path: item.to.clone(),
-                    flags: O_WRONLY | O_CREAT | O_TRUNC,
-                    mode: item.stat.perm() & 0o777,
-                    size: None,
-                    sha256: None,
-                    version: None,
-                });
-                make_empty.push(Call::Close {
-                    fd: abi::FdRef::Ref { call: open_idx },
-                });
+            let per_batch = (abi::BATCH_MAX / 2).max(1);
+            for chunk in recreate.chunks(per_batch) {
+                let mut make_empty = Vec::with_capacity(chunk.len() * 2);
+                for &index in chunk {
+                    let item = &level[index];
+                    let open_idx = make_empty.len();
+                    make_empty.push(Call::Open {
+                        path: item.to.clone(),
+                        flags: O_WRONLY | O_CREAT | O_TRUNC,
+                        mode: item.stat.perm() & 0o777,
+                        size: None,
+                        sha256: None,
+                        version: None,
+                    });
+                    make_empty.push(Call::Close {
+                        fd: abi::FdRef::Ref { call: open_idx },
+                    });
+                }
+                let mut res = sys.batch(make_empty).await.into_iter();
+                for &index in chunk {
+                    let item = &level[index];
+                    let opened = res.next().unwrap_or(Err(Errno::EIO.into()));
+                    let closed = res.next().unwrap_or(Err(Errno::EIO.into()));
+                    if let Err(error) = opened {
+                        self.cannot_create(io, item, &error);
+                        recreate_failed.insert(index);
+                    } else if let Err(error) = closed {
+                        io.fail(format!(
+                            "cp: failed to close {}: {error}",
+                            quote(&item.shown_to)
+                        ));
+                        self.status = 1;
+                        recreate_failed.insert(index);
+                    }
+                }
             }
-            calls::<Value>(sys, make_empty).await;
         }
         for index in read {
+            if recreate_failed.contains(&index) {
+                continue;
+            }
             let item = &level[index];
             match self.write_read(sys, item).await {
                 Ok(()) => copied[index] = true,
@@ -693,12 +749,20 @@ impl Copier {
             }
         }
         // Other names of files copied, once those are whole.
-        for (item, step) in level.iter().zip(&steps) {
+        for ((item, step), &success) in level.iter().zip(&steps).zip(&copied) {
+            if success
+                && matches!(step, Step::File { .. })
+                && let Some(key) = self.hard_link_key(&item.stat)
+            {
+                self.seen
+                    .insert(key, (item.to.clone(), item.shown_to.clone()));
+            }
             if let Step::Link { first, .. } = step {
                 cleanup.push(Call::Link {
                     from: first.clone(),
                     to: item.to.clone(),
-                    follow: false,
+                    // The first file may have been written through a destination symlink.
+                    follow: true,
                 });
             }
         }
@@ -716,7 +780,7 @@ impl Copier {
                 Err(error) => {
                     let first = self
                         .seen
-                        .get(&item.stat.ino)
+                        .get(&(item.stat.dev, item.stat.ino))
                         .map(|(_, shown)| shown.clone())
                         .unwrap_or_default();
                     io.fail(format!(
@@ -746,7 +810,7 @@ impl Copier {
                     !item.stat.is_dir()
                         && !item.stat.is_link()
                         && matches!(step, Step::File { .. })
-                        && fds[*index].is_some()
+                        && copied[*index]
                 })
                 .map(|((item, _), _)| item.clone())
                 .collect();
@@ -903,5 +967,369 @@ fn open_writing(item: &Item, replace: bool) -> Call {
         size: Some(item.stat.size),
         sha256: None,
         version: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    #[derive(Default)]
+    struct CopyFs {
+        calls: RefCell<Vec<Call>>,
+    }
+
+    fn file(dev: u64) -> Stat {
+        Stat {
+            dev,
+            ino: 7,
+            nlink: 2,
+            mode: abi::S_IFREG | 0o644,
+            ..Stat::default()
+        }
+    }
+
+    impl Sys for CopyFs {
+        async fn batch(&self, calls: Vec<Call>) -> Vec<Result<Value, Error>> {
+            let results = calls
+                .iter()
+                .map(|call| {
+                    Ok(match call {
+                        Call::Lstat { path } if path == "/to/existing" => {
+                            serde_json::json!(file(99))
+                        }
+                        Call::Lstat { path } if path == "/to/back-to-source" => {
+                            serde_json::json!(Stat {
+                                dev: 1,
+                                ino: 600,
+                                mode: abi::S_IFLNK | 0o777,
+                                ..Default::default()
+                            })
+                        }
+                        Call::Stat { path } if path == "/to/back-to-source" => {
+                            serde_json::json!(file(1))
+                        }
+                        Call::Lstat { .. } => return Err(Errno::ENOENT.into()),
+                        Call::Open { path, .. } => serde_json::json!(Opened {
+                            fd: if path == "/to/fail" { 9 } else { 8 },
+                            created: path.starts_with("/to/"),
+                            ..Default::default()
+                        }),
+                        Call::Ioctl {
+                            fd,
+                            request: FICLONE,
+                            ..
+                        } if fd.number() == 9 => return Err(Errno::EIO.into()),
+                        Call::Ioctl {
+                            request: FICLONE, ..
+                        }
+                        | Call::Close { .. }
+                        | Call::Unlink { .. }
+                        | Call::Link { .. } => Value::Null,
+                        Call::Getdents { path, .. } if path == "/from/root" => {
+                            serde_json::json!([abi::Dirent {
+                                name: "mounted".into(),
+                                stat: Some(Stat {
+                                    mode: abi::S_IFLNK | 0o777,
+                                    ..Stat::default()
+                                })
+                            }])
+                        }
+                        Call::Stat { path } if path == "/from/root/mounted" => {
+                            serde_json::json!(Stat {
+                                mode: abi::S_IFDIR,
+                                ..file(2)
+                            })
+                        }
+                        Call::Getdents { path, .. } if path == "/from/root/mounted" => {
+                            serde_json::json!([abi::Dirent {
+                                name: "child".into(),
+                                stat: Some(file(2))
+                            }])
+                        }
+                        other => panic!("unexpected copy call {other:?}"),
+                    })
+                })
+                .collect();
+            self.calls.borrow_mut().extend(calls);
+            results
+        }
+        async fn read(&self, _: &str) -> Result<Vec<u8>, Error> {
+            unreachable!("these files support FICLONE")
+        }
+    }
+
+    fn ready<F: Future>(future: F) -> F::Output {
+        let Poll::Ready(value) = std::pin::pin!(future)
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("in-memory filesystem unexpectedly blocked")
+        };
+        value
+    }
+
+    fn copier() -> Copier {
+        Copier {
+            options: Options {
+                links: true,
+                follow_below: true,
+                ..Default::default()
+            },
+            seen: BTreeMap::new(),
+            dirs: vec![],
+            failed: BTreeSet::new(),
+            status: 0,
+        }
+    }
+
+    fn io() -> Io<'static> {
+        Io {
+            args: vec![],
+            cwd: "/".into(),
+            home: "/".into(),
+            now: 0,
+            stdin: None,
+            out: String::new(),
+            err: vec![],
+            found: vec![],
+            cancelled: &|| false,
+            ask: &|_| Box::pin(async { None }),
+        }
+    }
+
+    fn item(name: &str, dev: u64) -> Item {
+        Item {
+            from: format!("/from/{name}"),
+            to: format!("/to/{name}"),
+            stat: file(dev),
+            shown_from: name.into(),
+            shown_to: name.into(),
+            depth: 0,
+        }
+    }
+
+    #[test]
+    fn equal_inodes_on_distinct_devices_are_copied_and_walked() {
+        let fs = CopyFs::default();
+        let mut copier = copier();
+        let mut io = io();
+        ready(copier.copy(&fs, &mut io, vec![item("existing", 1), item("other", 2)]));
+        let calls = fs.calls.borrow();
+        assert_eq!(copier.status, 0, "{:?}", io.err);
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| matches!(
+                    c,
+                    Call::Ioctl {
+                        request: FICLONE,
+                        ..
+                    }
+                ))
+                .count(),
+            2
+        );
+        assert!(!calls.iter().any(|c| matches!(c, Call::Link { .. })));
+        drop(calls);
+        let mut root = item("root", 1);
+        root.stat.mode = abi::S_IFDIR;
+        let walked = ready(copier.gather(&fs, &mut io, root)).unwrap();
+        assert!(walked.iter().any(|i| i.from == "/from/root/mounted/child"));
+        assert_eq!(copier.status, 0, "{:?}", io.err);
+    }
+
+    #[test]
+    fn same_file_through_a_destination_symlink_is_never_opened_for_writing() {
+        let fs = CopyFs::default();
+        let mut copier = copier();
+        ready(copier.copy(&fs, &mut io(), vec![item("back-to-source", 1)]));
+        assert_eq!(copier.status, 1);
+        assert!(copier.seen.is_empty());
+        assert!(
+            !fs.calls
+                .borrow()
+                .iter()
+                .any(|c| matches!(c, Call::Open { .. }))
+        );
+    }
+
+    #[test]
+    fn skipped_and_failed_destinations_never_become_hard_link_sources() {
+        let fs = CopyFs::default();
+        let mut copier = copier();
+        copier.options.no_clobber = true;
+        let items = ["existing", "fail", "good", "alias"]
+            .map(|n| item(n, 1))
+            .to_vec();
+        ready(copier.copy(&fs, &mut io(), items));
+        assert_eq!(copier.status, 1);
+        assert_eq!(copier.seen[&(1, 7)].0, "/to/good");
+        let calls = fs.calls.borrow();
+        let links: Vec<_> = calls
+            .iter()
+            .filter_map(|c| match c {
+                Call::Link { from, to, .. } => Some((from.as_str(), to.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(links, [("/to/good", "/to/alias")]);
+    }
+
+    #[test]
+    fn unreadable_source_never_opens_or_truncates_existing_destination() {
+        struct UnreadableSourceFs {
+            calls: RefCell<Vec<Call>>,
+        }
+        impl Sys for UnreadableSourceFs {
+            async fn batch(&self, calls: Vec<Call>) -> Vec<Result<Value, Error>> {
+                let results = calls
+                    .iter()
+                    .map(|call| match call {
+                        Call::Lstat { path } if path == "/to/existing" => {
+                            Ok(serde_json::json!(file(99)))
+                        }
+                        Call::Open { path, .. } if path == "/from/existing" => {
+                            Err(Errno::EACCES.into())
+                        }
+                        other => panic!("unexpected call after unreadable source: {other:?}"),
+                    })
+                    .collect();
+                self.calls.borrow_mut().extend(calls);
+                results
+            }
+            async fn read(&self, _: &str) -> Result<Vec<u8>, Error> {
+                unreachable!()
+            }
+        }
+        let fs = UnreadableSourceFs {
+            calls: RefCell::new(Vec::new()),
+        };
+        let mut copier = copier();
+        let mut io = io();
+        ready(copier.copy(&fs, &mut io, vec![item("existing", 1)]));
+        assert_eq!(copier.status, 1);
+        assert!(
+            !fs.calls
+                .borrow()
+                .iter()
+                .any(|c| matches!(c, Call::Open { path, .. } if path == "/to/existing")),
+            "existing destination must never be opened or truncated when source open fails"
+        );
+    }
+
+    #[test]
+    fn recreate_fallback_past_batch_max_rebases_fd_refs_and_checks_errors() {
+        struct FallbackFs {
+            recreate_batches: RefCell<Vec<Vec<Call>>>,
+            written: RefCell<Vec<String>>,
+            next_fd: RefCell<u32>,
+        }
+        impl Sys for FallbackFs {
+            async fn batch(&self, calls: Vec<Call>) -> Vec<Result<Value, Error>> {
+                assert!(
+                    calls.len() <= abi::BATCH_MAX,
+                    "batch length {} exceeded BATCH_MAX {}",
+                    calls.len(),
+                    abi::BATCH_MAX
+                );
+                let is_recreate = calls
+                    .iter()
+                    .any(|c| matches!(c, Call::Close { fd: abi::FdRef::Ref { .. } }));
+                if is_recreate {
+                    self.recreate_batches.borrow_mut().push(calls.clone());
+                }
+                let mut out: Vec<Result<Value, Error>> = Vec::with_capacity(calls.len());
+                for (i, call) in calls.iter().enumerate() {
+                    let res = match call {
+                        Call::Lstat { .. } => Err(Errno::ENOENT.into()),
+                        Call::Open { path, .. } => {
+                            if is_recreate && path == "/to/f5" {
+                                Err(Errno::ENOSPC.into())
+                            } else {
+                                let mut fd = self.next_fd.borrow_mut();
+                                let cur = *fd;
+                                *fd += 1;
+                                Ok(serde_json::json!(Opened {
+                                    fd: cur,
+                                    created: path.starts_with("/to/"),
+                                    ..Default::default()
+                                }))
+                            }
+                        }
+                        Call::Ioctl {
+                            request: FICLONE, ..
+                        } => Err(Errno::EXDEV.into()),
+                        Call::Close {
+                            fd: abi::FdRef::Ref { call: ref_idx },
+                        } => {
+                            assert!(
+                                *ref_idx < i && *ref_idx < calls.len(),
+                                "FdRef::Ref {{ call: {ref_idx} }} out of batch bounds (pos={i}, len={})",
+                                calls.len()
+                            );
+                            if out[*ref_idx].is_err() {
+                                Err(Errno::EBADF.into())
+                            } else {
+                                Ok(Value::Null)
+                            }
+                        }
+                        Call::Close { .. } => {
+                            // Simulate rollback on 0-byte close after failed FICLONE (triggers recreate).
+                            if i > 0
+                                && matches!(
+                                    calls.get(i - 1),
+                                    Some(Call::Ioctl {
+                                        request: FICLONE, ..
+                                    })
+                                )
+                            {
+                                Err(Errno::EIO.into())
+                            } else {
+                                Ok(Value::Null)
+                            }
+                        }
+                        other => panic!("unexpected call {other:?}"),
+                    };
+                    out.push(res);
+                }
+                out
+            }
+            async fn read(&self, _: &str) -> Result<Vec<u8>, Error> {
+                Ok(b"payload".to_vec())
+            }
+            async fn write(&self, path: &str, _: &[u8]) -> Result<(), Error> {
+                self.written.borrow_mut().push(path.to_string());
+                Ok(())
+            }
+        }
+        let count = (abi::BATCH_MAX / 2) + 10;
+        let items: Vec<Item> = (0..count)
+            .map(|n| {
+                let mut it = item(&format!("f{n}"), 1);
+                it.stat.ino = 100 + n as u64;
+                it.stat.nlink = 1;
+                it
+            })
+            .collect();
+        let fs = FallbackFs {
+            recreate_batches: RefCell::new(Vec::new()),
+            written: RefCell::new(Vec::new()),
+            next_fd: RefCell::new(10),
+        };
+        let mut copier = copier();
+        let mut io = io();
+        ready(copier.copy(&fs, &mut io, items));
+        // Must have split recreate across at least 2 batches, checking errors on `/to/f5`.
+        assert!(fs.recreate_batches.borrow().len() >= 2);
+        assert_eq!(copier.status, 1);
+        assert!(
+            !fs.written.borrow().iter().any(|p| p == "/to/f5"),
+            "failed recreate must not proceed to write_read"
+        );
+        assert_eq!(fs.written.borrow().len(), count - 1);
     }
 }

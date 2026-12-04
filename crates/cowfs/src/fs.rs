@@ -209,6 +209,7 @@ fn carve(locks: &mut Vec<Lock>, owner: u64, family: LockFamily, range: LockRange
 pub(crate) struct AsyncMutex {
     held: Cell<bool>,
     next_id: Cell<u64>,
+    notified: Cell<Option<u64>>,
     waiters: RefCell<BTreeMap<u64, Waker>>,
 }
 
@@ -221,29 +222,46 @@ struct AsyncMutexWait<'a> {
 impl Drop for AsyncMutexWait<'_> {
     fn drop(&mut self) {
         self.lock.waiters.borrow_mut().remove(&self.id);
+        if self.lock.notified.get() == Some(self.id) {
+            self.lock.notified.set(None);
+            if !self.lock.held.get() {
+                self.lock.wake_next();
+            }
+        }
     }
 }
 
 impl Drop for AsyncMutexGuard<'_> {
     fn drop(&mut self) {
         self.0.held.set(false);
-        for waker in self.0.waiters.take().into_values() {
-            waker.wake();
-        }
+        self.0.wake_next();
     }
 }
 
 impl AsyncMutex {
+    fn wake_next(&self) {
+        if let Some((next_id, waker)) = self.waiters.borrow_mut().pop_first() {
+            self.notified.set(Some(next_id));
+            waker.wake();
+        } else {
+            self.notified.set(None);
+        }
+    }
+
     pub(crate) async fn lock(&self) -> AsyncMutexGuard<'_> {
         let id = self.next_id.get();
         self.next_id.set(id.wrapping_add(1));
         let _wait = AsyncMutexWait { lock: self, id };
         poll_fn(|cx| {
-            if self.held.replace(true) {
+            if !self.held.replace(true) {
+                self.waiters.borrow_mut().remove(&id);
+                if self.notified.get() == Some(id) {
+                    self.notified.set(None);
+                }
+                Poll::Ready(AsyncMutexGuard(self))
+            } else {
                 self.waiters.borrow_mut().insert(id, cx.waker().clone());
                 Poll::Pending
-            } else {
-                Poll::Ready(AsyncMutexGuard(self))
             }
         })
         .await
@@ -959,12 +977,17 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             publication_attempt: Cell::new(0),
         };
 
-        // On RW mount (unless deferred for post-open `verify_head`), reap any persisted
-        // `ORPHAN_ITEM`s left behind by an earlier crash while unlinked files were still open
-        // (contract §2.15, §3).
-        if !read_only && !defer_orphan_reap {
+        // On RW mount (unless deferred for post-open `verify_head`, or on an untouched ephemeral
+        // fork which must stay unmodified so `close_clean` can still auto-prune it, `KERNEL2-P2-14`),
+        // reap any persisted `ORPHAN_ITEM`s left behind by an earlier crash while unlinked files
+        // were still open (contract §2.15, §3).
+        let untouched_ephemeral = {
+            let st = fs.state.borrow();
+            st.head.ephemeral_if_unmodified && !st.head.modified && !st.user_modified
+        };
+        if !read_only && !defer_orphan_reap && !untouched_ephemeral {
             let reap_res = async {
-                let reaped = fs.reap_orphans_on_mount().await?;
+                let reaped = fs.reap_orphans_on_mount(false).await?;
                 if reaped > 0 {
                     fs.commit_tx_group().await?;
                 }
@@ -993,7 +1016,9 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             return Ok(0);
         }
         self.check_rw()?;
-        let reaped = self.reap_orphans_on_mount().await?;
+        // Reap against a coherent head, including any preceding unlink or last close.
+        self.commit_tx_group_with_lock_mode(true).await?;
+        let reaped = self.reap_orphans_on_mount(true).await?;
         if reaped > 0 {
             self.commit_tx_group_with_lock_mode(true).await?;
         }
@@ -2024,6 +2049,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     /// `head_store`/`pack_store`, e.g. from a staging volume) into this live RW mounted `CowFs`.
     pub async fn adopt_verified_root(
         &self,
+        base: &VolumeHead,
         new_root: Digest,
         snapshot_name: Option<&str>,
     ) -> Result<VolumeHead> {
@@ -2055,10 +2081,10 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         self.check_rw()?;
         {
             let st = self.state.borrow();
-            if st.head != head_snap
-                || st.is_dirty()
-                || !self.can_replace_trees(&st, &root_obj, &new_gens)
-            {
+            if !base.same_revision(&st.head) || st.head != head_snap || st.is_dirty() {
+                return Err(Errno::ESTALE);
+            }
+            if !self.can_replace_trees(&st, &root_obj, &new_gens) {
                 return Err(Errno::EBUSY);
             }
         }
@@ -2459,7 +2485,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         Ok(())
     }
 
-    async fn reap_orphans_on_mount(&self) -> Result<usize> {
+    async fn reap_orphans_on_mount(&self, mark_user_modified: bool) -> Result<usize> {
         let subvols: Vec<(String, Digest)> = self
             .state
             .borrow()
@@ -2474,12 +2500,23 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         for (sv_name, sv_root) in subvols {
             let mut overlay = TreeOverlay::new();
             let (reaped, freed_bytes) =
-                orphan::reap_all_orphans(&tree, &sv_root, &mut overlay).await?;
+                orphan::reap_all_orphans(&tree, &sv_root, &mut overlay, |ino| {
+                    self.state
+                        .borrow()
+                        .open_counts
+                        .get(&(sv_name.clone(), ino))
+                        .copied()
+                        .unwrap_or(0)
+                        != 0
+                })
+                .await?;
             if reaped > 0 {
                 let now = (self.clock)();
                 let transitioned = {
                     let mut st = self.state.borrow_mut();
-                    st.user_modified = true;
+                    if mark_user_modified {
+                        st.user_modified = true;
+                    }
                     let t = st.mark_dirty(now);
                     let sv_ov = st.overlay_mut(&sv_name);
                     for (k, v) in overlay.take_sorted_ops() {
@@ -3689,7 +3726,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         waker: Option<&Waker>,
     ) -> Result<Option<u64>> {
         let ino = self.lockable(ctx, open, family, Some(kind), range)?;
-        let owner = open.id;
+        let owner = vfs::locks::resolve_lock_owner(open, family);
         let sv_key = (ctx.subvol.to_string(), ino);
 
         // flock conversion drops the old lock before waiting, matching Linux.
@@ -5812,11 +5849,12 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             let ino = self.lockable(ctx, open, family, None, range)?;
+            let owner = vfs::locks::resolve_lock_owner(open, family);
             let sv_key = (ctx.subvol.to_string(), ino);
             {
                 let mut st = self.state.borrow_mut();
                 if let Some(locks) = st.locks.get_mut(&sv_key) {
-                    carve(locks, open.id, family, range);
+                    carve(locks, owner, family, range);
                 }
             }
             self.wake_lock_waiters(ctx.subvol, ino);
@@ -5833,12 +5871,13 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     ) -> BoxFuture<'a, Option<Conflict>> {
         Box::pin(async move {
             let ino = self.lockable(ctx, open, LockFamily::Posix, None, range)?;
+            let owner = vfs::locks::resolve_lock_owner(open, LockFamily::Posix);
             let st = self.state.borrow();
             Ok(Self::conflict(
                 &st,
                 ctx.subvol,
                 ino,
-                open.id,
+                owner,
                 LockFamily::Posix,
                 kind,
                 range,
@@ -6633,6 +6672,66 @@ mod tests {
     }
 
     #[test]
+    fn orphan_reaping_rejects_root_and_linked_inodes_without_deleting_items() {
+        for (mark_root, clear_link_count) in [(true, false), (false, false), (false, true)] {
+            block_on(async {
+                let hs = Rc::new(MemoryHeadStore::new());
+                let ps = Rc::new(MemoryPackStore::new());
+                let volume = VolumeId("bogus-orphan".into());
+                let now = Timespec { sec: 1, nsec: 0 };
+                CowFs::format_volume(&*hs, &*ps, volume.clone(), 0, 0, 0o755, now)
+                    .await
+                    .unwrap();
+                let fs = CowFs::open(
+                    hs.clone(),
+                    ps.clone(),
+                    volume.clone(),
+                    CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                    CowFsConfig::local_browser(Rc::new(move || now)),
+                )
+                .await
+                .unwrap();
+                let cred = Cred::root();
+                let mut opts = OpenOptions::new();
+                opts.read(true).write(true).create(true);
+                let (entry, fd) = fs
+                    .create(&cred, &fs.root(), "linked", 0o644, &opts)
+                    .await
+                    .unwrap();
+                fs.write_at(&fd, b"keep", WriteAt::Offset(0)).await.unwrap();
+                fs.release(&fd).await.unwrap();
+                let ino = if mark_root {
+                    ROOT_INO
+                } else {
+                    entry.handle.node.ino
+                };
+                if clear_link_count {
+                    let mut item = fs.load_inode(DEFAULT_SUBVOL, ino).await.unwrap().unwrap();
+                    item.nlink = 0;
+                    fs.state
+                        .borrow_mut()
+                        .overlay_mut(DEFAULT_SUBVOL)
+                        .put(TreeKey::inode_item(ino), item.encode());
+                }
+                {
+                    let mut state = fs.state.borrow_mut();
+                    state.mark_dirty(now);
+                    orphan::stage_orphan(state.overlay_mut(DEFAULT_SUBVOL), ino);
+                }
+                let before = fs.commit_tx_group().await.unwrap();
+                assert_eq!(fs.reap_orphans().await, Err(Errno::EIO));
+                assert_eq!(hs.read_head(&volume).await.unwrap(), before);
+                assert!(fs.metadata(&cred, &fs.root()).await.unwrap().nlink > 0);
+                assert_eq!(
+                    fs.lookup(&cred, &fs.root(), "linked").await.unwrap().handle,
+                    entry.handle
+                );
+                assert!(!verify_volume(&*hs, &*ps, &volume).await.unwrap().ok);
+            });
+        }
+    }
+
+    #[test]
     fn uncommitted_multiblock_extent_split_preserves_dirty_block_on_write_and_truncate() {
         let hs = Rc::new(MemoryHeadStore::new());
         let ps = Rc::new(MemoryPackStore::new());
@@ -7109,6 +7208,221 @@ mod tests {
         assert_eq!(block_on(mem.read_head(&vol)).unwrap().epoch, 2);
         assert_eq!(fs.ms_until_dirty_deadline(), None);
 
+        block_on(fs.close_clean()).unwrap();
+    }
+
+    #[test]
+    fn async_mutex_wakes_single_waiter_fifo_and_passes_baton_on_cancel() {
+        use std::future::Future;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Wake, Waker};
+
+        struct CountWake(AtomicUsize);
+        impl Wake for CountWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let mutex = AsyncMutex::default();
+        let g0 = block_on(mutex.lock());
+
+        let c1 = Arc::new(CountWake(AtomicUsize::new(0)));
+        let c2 = Arc::new(CountWake(AtomicUsize::new(0)));
+        let c3 = Arc::new(CountWake(AtomicUsize::new(0)));
+        let w1 = Waker::from(Arc::clone(&c1));
+        let w2 = Waker::from(Arc::clone(&c2));
+        let w3 = Waker::from(Arc::clone(&c3));
+        let mut cx1 = Context::from_waker(&w1);
+        let mut cx2 = Context::from_waker(&w2);
+        let mut cx3 = Context::from_waker(&w3);
+
+        let mut f1 = Box::pin(mutex.lock());
+        let mut f2 = Box::pin(mutex.lock());
+        let mut f3 = Box::pin(mutex.lock());
+        assert!(f1.as_mut().poll(&mut cx1).is_pending());
+        assert!(f2.as_mut().poll(&mut cx2).is_pending());
+        assert!(f3.as_mut().poll(&mut cx3).is_pending());
+
+        // Dropping g0 must wake ONLY waiter 1 (not 2 or 3!).
+        drop(g0);
+        assert_eq!(c1.0.load(Ordering::SeqCst), 1);
+        assert_eq!(c2.0.load(Ordering::SeqCst), 0);
+        assert_eq!(c3.0.load(Ordering::SeqCst), 0);
+
+        // Cancel waiter 1 before it polls -> baton must immediately pass to waiter 2 ONLY!
+        drop(f1);
+        assert_eq!(c2.0.load(Ordering::SeqCst), 1);
+        assert_eq!(c3.0.load(Ordering::SeqCst), 0);
+
+        let Poll::Ready(g2) = f2.as_mut().poll(&mut cx2) else {
+            panic!("waiter 2 must acquire after waiter 1 cancellation");
+        };
+        assert!(f3.as_mut().poll(&mut cx3).is_pending());
+        drop(g2);
+        assert_eq!(c3.0.load(Ordering::SeqCst), 1);
+        assert!(matches!(f3.as_mut().poll(&mut cx3), Poll::Ready(_)));
+    }
+
+    #[test]
+    fn untouched_ephemeral_fork_with_inherited_orphan_prunes_cleanly() {
+        let hs = Rc::new(MemoryHeadStore::new());
+        let ps = Rc::new(MemoryPackStore::new());
+        let base_vol = VolumeId("base-with-orphan".into());
+        let now = Timespec { sec: 500, nsec: 0 };
+        let clock: CowFsClock = Rc::new(move || now);
+        block_on(CowFs::format_volume(
+            &*hs,
+            &*ps,
+            base_vol.clone(),
+            0,
+            0,
+            0o755,
+            now,
+        ))
+        .unwrap();
+
+        // Create and unlink an open file, then commit while it is still open so an ORPHAN_ITEM
+        // is persisted in the base volume root.
+        let base = block_on(CowFs::open(
+            Rc::clone(&hs),
+            Rc::clone(&ps),
+            base_vol.clone(),
+            CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+            CowFsConfig::local_native(Rc::clone(&clock)),
+        ))
+        .unwrap();
+        let root_cred = Cred::root();
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        let (_, open) = block_on(base.create(&root_cred, &base.root(), "orphan.bin", 0o600, &opts))
+            .unwrap();
+        block_on(base.write_at(&open, b"orphan-data", WriteAt::Offset(0))).unwrap();
+        block_on(base.unlink(&root_cred, &base.root(), "orphan.bin")).unwrap();
+        block_on(base.commit_tx_group()).unwrap();
+        let base_root = block_on(hs.read_head(&base_vol)).unwrap().root;
+
+        // Fork an ephemeral copy (`ephemeral_if_unmodified = true`) from the root with the orphan.
+        let fork_vol = VolumeId("ephemeral-fork".into());
+        block_on(hs.fork_volume(&ForkRequest {
+            source_volume: base_vol.clone(),
+            source_snapshot: None,
+            source_root: base_root,
+            new_volume: fork_vol.clone(),
+            ephemeral_if_unmodified: true,
+            created_at: now,
+        }))
+        .unwrap();
+        block_on(base.release(&open)).unwrap();
+        block_on(base.close_clean()).unwrap();
+
+        // Open the ephemeral fork RW without writing anything: mount MUST NOT flip it modified!
+        let fork = block_on(CowFs::open(
+            Rc::clone(&hs),
+            Rc::clone(&ps),
+            fork_vol.clone(),
+            CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+            CowFsConfig::local_native(Rc::clone(&clock)),
+        ))
+        .unwrap();
+        let head_after_mount = block_on(hs.read_head(&fork_vol)).unwrap();
+        assert!(!head_after_mount.modified);
+        assert_eq!(head_after_mount.epoch, 0);
+
+        // Clean close MUST auto-prune the untouched ephemeral fork!
+        block_on(fork.close_clean()).unwrap();
+        assert_eq!(block_on(hs.read_head(&fork_vol)), Err(Errno::ENOENT));
+    }
+
+    #[test]
+    fn posix_locks_are_process_keyed_and_released_on_any_fd_close_while_flock_stays_ofd() {
+        let hs = Rc::new(MemoryHeadStore::new());
+        let ps = Rc::new(MemoryPackStore::new());
+        let vol = VolumeId("vol-posix-lock-owner".into());
+        let now = Timespec { sec: 1000, nsec: 0 };
+        let clock: CowFsClock = Rc::new(move || now);
+        block_on(CowFs::format_volume(&*hs, &*ps, vol.clone(), 0, 0, 0o755, now)).unwrap();
+        let fs = Rc::new(
+            block_on(CowFs::open(
+                hs,
+                ps,
+                vol,
+                CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                CowFsConfig::local_native(clock),
+            ))
+            .unwrap(),
+        );
+        let fs_dyn: Rc<dyn Filesystem> = fs.clone();
+        let root_cred = Cred::root();
+        let releases = vfs::ReleaseQueue::new();
+        let mut rw = OpenOptions::new();
+        rw.read(true).write(true).create(true);
+        let (entry, o1) = block_on(fs.create(&root_cred, &fs.root(), "lock.dat", 0o666, &rw)).unwrap();
+        let o2 = block_on(fs.open(&root_cred, &entry.handle, &rw)).unwrap();
+        let o3 = block_on(fs.open(&root_cred, &entry.handle, &rw)).unwrap();
+
+        let mut proc1 = vfs::FdTable::new();
+        let mut proc2 = vfs::FdTable::new();
+        let fd1 = proc1
+            .insert(
+                vfs::FileRef::new(fs_dyn.clone(), o1, entry.handle.clone(), root_cred.clone(), &rw, &releases),
+                false,
+            )
+            .unwrap();
+        let fd2 = proc1
+            .insert(
+                vfs::FileRef::new(fs_dyn.clone(), o2, entry.handle.clone(), root_cred.clone(), &rw, &releases),
+                false,
+            )
+            .unwrap();
+        let p2_fd = proc2
+            .insert(
+                vfs::FileRef::new(fs_dyn.clone(), o3, entry.handle.clone(), root_cred.clone(), &rw, &releases),
+                false,
+            )
+            .unwrap();
+
+        let r0 = LockRange::new(0, Some(64)).unwrap();
+        let r1 = LockRange::new(32, Some(96)).unwrap();
+
+        // Independent opens in proc1 share POSIX lock ownership (no self-conflict) while Flock conflicts!
+        block_on(proc1.get(fd1).unwrap().try_lock(LockFamily::Posix, LockKind::Exclusive, r0)).unwrap();
+        block_on(proc1.get(fd2).unwrap().try_lock(LockFamily::Posix, LockKind::Exclusive, r1)).unwrap();
+        assert_eq!(
+            block_on(proc1.get(fd2).unwrap().test_lock(LockKind::Exclusive, r0)).unwrap(),
+            None
+        );
+        block_on(proc1.get(fd1).unwrap().try_lock(LockFamily::Flock, LockKind::Exclusive, LockRange::WHOLE))
+            .unwrap();
+        assert_eq!(
+            block_on(proc1.get(fd2).unwrap().try_lock(LockFamily::Flock, LockKind::Exclusive, LockRange::WHOLE)),
+            Err(Errno::EAGAIN)
+        );
+
+        // proc2 sees the merged POSIX lock [0, 96) owned by proc1.
+        let conflict = block_on(proc2.get(p2_fd).unwrap().test_lock(LockKind::Shared, r0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(conflict.owner, proc1.posix_owner());
+        assert_eq!(conflict.range, LockRange::new(0, Some(96)).unwrap());
+        assert_eq!(
+            block_on(proc2.get(p2_fd).unwrap().try_lock(LockFamily::Posix, LockKind::Exclusive, r0)),
+            Err(Errno::EAGAIN)
+        );
+
+        // Closing `fd2` in proc1 releases ALL of proc1's POSIX locks on the inode, keeping `fd1`'s Flock!
+        block_on(proc1.close(fd2)).unwrap();
+        block_on(proc2.get(p2_fd).unwrap().try_lock(LockFamily::Posix, LockKind::Exclusive, r0)).unwrap();
+        assert_eq!(
+            block_on(proc2.get(p2_fd).unwrap().try_lock(LockFamily::Flock, LockKind::Shared, LockRange::WHOLE)),
+            Err(Errno::EAGAIN)
+        );
+
+        block_on(proc1.close_all());
+        block_on(proc2.get(p2_fd).unwrap().try_lock(LockFamily::Flock, LockKind::Exclusive, LockRange::WHOLE))
+            .unwrap();
+        block_on(proc2.close_all());
         block_on(fs.close_clean()).unwrap();
     }
 }

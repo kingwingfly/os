@@ -83,8 +83,9 @@ impl<F: Future> Future for Acted<F> {
 }
 
 /// Browser transport adapter for `CloudFs<HttpTransport<BrowserHost>>`:
-/// `self.cloudFsPost(path, headers, body)`, `cloudFsSleep(ms)`, `cloudFsTicket()`.
+/// `self.cloudFsPost(path, headers, body)`, `cloudFsSleep(ms)`.
 pub(crate) struct BrowserHost {
+    tickets: crate::LockTickets,
     pub(crate) state: Rc<RefCell<State>>,
     pub(crate) current: Rc<RefCell<Actor>>,
     pub(crate) sysroot_id: Option<String>,
@@ -159,11 +160,7 @@ impl Host for BrowserHost {
     }
 
     fn ticket(&self) -> String {
-        installed("cloudFsTicket")
-            .ok()
-            .and_then(|(global, ticket)| ticket.call0(&global).ok())
-            .and_then(|ticket| ticket.as_string())
-            .unwrap_or_default()
+        self.tickets.next()
     }
 
     fn caller(&self) -> vfs::Result<(String, Option<u32>)> {
@@ -207,6 +204,7 @@ pub(crate) struct Cloud {
 pub(crate) struct ConnectorInner {
     pub(crate) clouds: RefCell<HashMap<u32, Rc<Cloud>>>,
     latest_uid: Cell<Option<u32>>,
+    generation: Cell<u64>,
     busy: Cell<bool>,
     waiters: RefCell<Vec<Waker>>,
     sysroot_id: Option<String>,
@@ -250,6 +248,7 @@ impl Connector {
     }
 
     pub(crate) fn clear(&self) {
+        self.0.generation.set(self.0.generation.get() + 1);
         self.0.clouds.borrow_mut().clear();
         self.0.latest_uid.set(None);
     }
@@ -278,6 +277,7 @@ impl Connector {
         uid: u32,
         token: &str,
     ) -> vfs::Result<Rc<Cloud>> {
+        let generation = self.0.generation.get();
         poll_fn(|context| {
             if self.0.clouds.borrow().contains_key(&uid) || !self.0.busy.get() {
                 Poll::Ready(())
@@ -287,6 +287,9 @@ impl Connector {
             }
         })
         .await;
+        if self.0.generation.get() != generation {
+            return Err(Errno::ESTALE);
+        }
         if let Some(cloud) = self.0.clouds.borrow().get(&uid).cloned() {
             self.0.latest_uid.set(Some(uid));
             return Ok(cloud);
@@ -294,11 +297,18 @@ impl Connector {
         self.0.busy.set(true);
         let _connecting = Connecting(&self.0);
         let host = BrowserHost {
+            tickets: crate::LockTickets::new()?,
             state: state.clone(),
             current: current.clone(),
             sysroot_id: self.0.sysroot_id.clone(),
         };
         let fs = Rc::new(CloudFs::connect(HttpTransport(host), token.to_string()).await?);
+        if self.0.generation.get() != generation {
+            let mut cred = Cred::root();
+            cred.token = Some(token.to_owned());
+            let _ = fs.disconnect(&cred).await;
+            return Err(Errno::ESTALE);
+        }
         let cloud = Rc::new(Cloud {
             fs,
             live_opens: Cell::new(0),
@@ -487,14 +497,14 @@ pub(crate) struct CloudMountDriver {
     connector: Connector,
     pub(crate) active_pid: Rc<Cell<Option<u32>>>,
     pub(crate) page_sudo: Rc<Cell<bool>>,
-    denied_pids: RefCell<HashSet<u32>>,
+    denied_pids: Rc<RefCell<HashSet<u32>>>,
     opens: RefCell<HashMap<u64, CloudOpenRecord>>,
     next_open_id: Cell<u64>,
     paths: RefCell<HashMap<NodeId, String>>,
     on_lazy_mint: LazyMintSlot,
 }
 
-type LazyMintSlot = RefCell<Option<Rc<dyn Fn(u32)>>>;
+type LazyMintSlot = Rc<RefCell<Option<Rc<dyn Fn(u32)>>>>;
 
 impl CloudMountDriver {
     pub(crate) fn new(
@@ -519,11 +529,11 @@ impl CloudMountDriver {
             connector,
             active_pid,
             page_sudo,
-            denied_pids: RefCell::new(HashSet::new()),
+            denied_pids: Rc::new(RefCell::new(HashSet::new())),
             opens: RefCell::new(HashMap::new()),
             next_open_id: Cell::new(1),
             paths: RefCell::new(paths),
-            on_lazy_mint: RefCell::new(None),
+            on_lazy_mint: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -543,11 +553,11 @@ impl CloudMountDriver {
             connector: Connector::for_sysroot(sysroot_id),
             active_pid: Rc::clone(&self.active_pid),
             page_sudo: Rc::clone(&self.page_sudo),
-            denied_pids: RefCell::new(self.denied_pids.borrow().clone()),
+            denied_pids: Rc::clone(&self.denied_pids),
             opens: RefCell::new(HashMap::new()),
             next_open_id: Cell::new(1),
             paths: RefCell::new(paths),
-            on_lazy_mint: RefCell::new(self.on_lazy_mint.borrow().clone()),
+            on_lazy_mint: Rc::clone(&self.on_lazy_mint),
         })
     }
 
@@ -1591,6 +1601,9 @@ mod tests {
             account_epoch: 1,
             proc_account_epoch: HashMap::new(),
             cloud_session: None,
+            cloud_session_gen: 0,
+            attachment_lock: Default::default(),
+            cloud_root_active: false,
             sudo_timestamps: BTreeMap::new(),
             remote_attached: false,
             host_epoch: 0,
@@ -1781,5 +1794,22 @@ mod tests {
             driver.recheck_proc_cloud_access(pid, binding, &proc_token),
             Err(Errno::EACCES)
         );
+    }
+
+    #[test]
+    fn spawned_sysroot_driver_shares_live_cloud_access_state() {
+        let (_state, driver) = make_test_state_and_driver("inst-cloud-sysroot");
+        // Simulate PID 1 starting cloud-denied before Stage 1 spawns a custom CloudFS sysroot driver.
+        driver.set_cloud_access(1, false);
+        let child = driver.spawn_sysroot_driver("sr:default:default:custom".into());
+        assert!(child.is_pid_cloud_denied(1));
+
+        // Enabling cloud access on PID 1 after Stage 1 MUST unblock the spawned sysroot driver too.
+        driver.set_cloud_access(1, true);
+        assert!(!child.is_pid_cloud_denied(1));
+
+        // Revoking cloud access on another PID after spawn MUST also deny it on spawned drivers.
+        driver.set_cloud_access(42, false);
+        assert!(child.is_pid_cloud_denied(42));
     }
 }

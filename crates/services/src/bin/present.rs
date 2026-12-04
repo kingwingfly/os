@@ -760,16 +760,20 @@ fn stage_deck_in_cloudfs(room_name: &str, deck: &LoadedDeck) -> Result<String, S
     Ok(format!("/srv/present/{room_name}/{fname}"))
 }
 
-fn resolve_staged_deck_path(srv_path: &str) -> Option<String> {
+fn resolve_staged_deck_path_with(srv_path: &str, cloud_mounted: bool) -> Option<String> {
     let rel = srv_path.strip_prefix("/srv/")?;
     if rel.is_empty() || rel.contains("..") || rel.starts_with('/') {
         return None;
     }
-    if is_cloud_mounted() {
+    if cloud_mounted {
         Some(format!("/mnt/cloud/srv/{rel}"))
     } else {
         Some(format!("/mnt/public/{rel}"))
     }
+}
+
+fn resolve_staged_deck_path(srv_path: &str) -> Option<String> {
+    resolve_staged_deck_path_with(srv_path, is_cloud_mounted())
 }
 
 impl PresentApp {
@@ -2193,7 +2197,7 @@ impl PresentApp {
                     ClientEvent::DocumentMessage { surface_id, text }
                         if surface_id == self.surface_id =>
                     {
-                        if let Some(full) = self.doc_asm.feed(&text)
+                        if let Some(full) = self.doc_asm.feed(&text).into_payload(&text)
                             && let Ok(ui_msg) = serde_json::from_str::<PresentUiMsg>(&full)
                         {
                             self.handle_ui_msg(ui_msg);
@@ -2438,5 +2442,85 @@ fn main() {
     if let Err(err) = run() {
         eprintln!("present: {err}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_acl_entries_covers_public_authenticated_and_private_with_cohosts() {
+        // Public dir (755) & file (644), no extended ACL mask/entries.
+        let pub_dir = build_acl_entries(true, "public", &[2001]);
+        assert_eq!((pub_dir.user, pub_dir.group, pub_dir.other), (7, 5, 5));
+        assert_eq!(pub_dir.mask, None);
+        assert!(pub_dir.users.is_empty());
+        assert!(pub_dir.groups.is_empty());
+
+        let pub_file = build_acl_entries(false, "public", &[2001]);
+        assert_eq!((pub_file.user, pub_file.group, pub_file.other), (6, 4, 4));
+        assert_eq!(pub_file.mask, None);
+
+        // Authenticated grants `CLOUD_USERS_GID` (100) r-x on dir and r-- on file, masked accordingly.
+        let auth_dir = build_acl_entries(true, "authenticated", &[]);
+        assert_eq!((auth_dir.user, auth_dir.group, auth_dir.other), (7, 0, 0));
+        assert_eq!(auth_dir.mask, Some(5));
+        assert_eq!(auth_dir.groups.get(&CLOUD_USERS_GID), Some(&5));
+        assert!(auth_dir.users.is_empty());
+
+        let auth_file = build_acl_entries(false, "authenticated", &[]);
+        assert_eq!((auth_file.user, auth_file.group, auth_file.other), (6, 0, 0));
+        assert_eq!(auth_file.mask, Some(4));
+        assert_eq!(auth_file.groups.get(&CLOUD_USERS_GID), Some(&4));
+
+        // Private without writers has no mask and no user/group grants (owner-only 700/600).
+        let priv_empty_dir = build_acl_entries(true, "private", &[]);
+        assert_eq!(
+            (priv_empty_dir.user, priv_empty_dir.group, priv_empty_dir.other),
+            (7, 0, 0)
+        );
+        assert_eq!(priv_empty_dir.mask, None);
+        assert!(priv_empty_dir.users.is_empty());
+
+        // Private with co-host writers grants each co-host uid r-x (dir) or r-- (file).
+        let priv_cohost_dir = build_acl_entries(true, "private", &[2001, 2002]);
+        assert_eq!(priv_cohost_dir.mask, Some(5));
+        assert_eq!(priv_cohost_dir.users.get(&2001), Some(&5));
+        assert_eq!(priv_cohost_dir.users.get(&2002), Some(&5));
+        assert!(priv_cohost_dir.groups.is_empty());
+
+        let priv_cohost_file = build_acl_entries(false, "private", &[2001, 2002]);
+        assert_eq!(
+            (priv_cohost_file.user, priv_cohost_file.group, priv_cohost_file.other),
+            (6, 0, 0)
+        );
+        assert_eq!(priv_cohost_file.mask, Some(4));
+        assert_eq!(priv_cohost_file.users.get(&2001), Some(&4));
+        assert_eq!(priv_cohost_file.users.get(&2002), Some(&4));
+    }
+
+    #[test]
+    fn resolve_staged_deck_path_routes_cloud_vs_public_and_blocks_escapes() {
+        assert_eq!(
+            resolve_staged_deck_path_with("/srv/present/q4/deck.slides.md", true).as_deref(),
+            Some("/mnt/cloud/srv/present/q4/deck.slides.md")
+        );
+        assert_eq!(
+            resolve_staged_deck_path_with("/srv/present/q4/deck.pdf", false).as_deref(),
+            Some("/mnt/public/present/q4/deck.pdf")
+        );
+
+        // Rejects non-`/srv/` paths, empty relative paths, leading slashes, and `..` traversal.
+        for bad in [
+            "/etc/passwd",
+            "/srv/",
+            "/srv//present/deck.pdf",
+            "/srv/present/../secret.txt",
+            "srv/present/deck.pdf",
+        ] {
+            assert_eq!(resolve_staged_deck_path_with(bad, true), None, "bad={bad}");
+            assert_eq!(resolve_staged_deck_path_with(bad, false), None, "bad={bad}");
+        }
     }
 }

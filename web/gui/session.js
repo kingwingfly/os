@@ -22,7 +22,11 @@ function pick(cmd) {
   panel.append(choose, cancel); document.body.append(panel); choose.focus();
 }
 const adapter = new HostPresentationAdapter(document.querySelector('#seat'), {
-  input: event => call('gui_host_event', { event }),
+  input: event => {
+    const p = kernelCall('gui_host_event', { event });
+    p.catch(report);
+    return p;
+  },
   error: report,
   revoke: surface_id => call('gui_revoke_port', { surface_id }),
   port: (surface_id, port) => kernelCall('gui_surface_port', { surface_id, port }, [port]),

@@ -2,7 +2,73 @@
 //! queued waits across all inodes for POSIX deadlock detection.
 use crate::*;
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::collections::BTreeSet;
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// High tag bit separating process/fd-table POSIX lock owners (`F_SETLK`/`F_SETLKW`) from
+/// driver `OpenRef.id` values (`flock`/OFD and direct driver calls), while remaining strictly
+/// within JavaScript's `Number.MAX_SAFE_INTEGER` (`(1 << 53) - 1`).
+pub const POSIX_OWNER_BIT: u64 = 1u64 << 52;
+
+static NEXT_POSIX_LOCK_OWNER: AtomicU64 = AtomicU64::new(1);
+
+/// Allocate a fresh, process/fd-table-unique POSIX lock owner ID (`POSIX_OWNER_BIT | seq`).
+pub fn next_posix_lock_owner() -> u64 {
+    let seq = NEXT_POSIX_LOCK_OWNER.fetch_add(1, Ordering::Relaxed);
+    POSIX_OWNER_BIT | (seq & (POSIX_OWNER_BIT - 1))
+}
+
+thread_local! {
+    static ACTIVE_POSIX_LOCK_OWNER: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// Returns the active process/fd-table POSIX lock owner ID during a [`crate::FileRef`]
+/// lock/unlock/test_lock/close poll, or `None` for direct [`crate::Filesystem`] calls without
+/// a process/fd-table owner (which fall back to `open.id`).
+pub fn active_posix_lock_owner() -> Option<u64> {
+    ACTIVE_POSIX_LOCK_OWNER.with(|c| c.get())
+}
+
+/// Resolve the effective advisory lock owner ID for `(open, family)`:
+/// - `LockFamily::Flock`: always keyed by open file description `open.id`
+/// - `LockFamily::Posix`: keyed by the active process/fd-table owner when called through a
+///   process [`crate::FdTable`]/[`crate::FileRef`], falling back to `open.id` for direct
+///   driver-level calls.
+pub fn resolve_lock_owner(open: &OpenRef, family: LockFamily) -> u64 {
+    match family {
+        LockFamily::Flock => open.id,
+        LockFamily::Posix => active_posix_lock_owner().unwrap_or(open.id),
+    }
+}
+
+struct PosixLockOwnerGuard {
+    prev: Option<u64>,
+}
+
+impl PosixLockOwnerGuard {
+    fn enter(owner: Option<u64>) -> Self {
+        let prev = ACTIVE_POSIX_LOCK_OWNER.with(|c| c.replace(owner));
+        Self { prev }
+    }
+}
+
+impl Drop for PosixLockOwnerGuard {
+    fn drop(&mut self) {
+        ACTIVE_POSIX_LOCK_OWNER.with(|c| c.set(self.prev));
+    }
+}
+
+/// Poll `fut` with `ACTIVE_POSIX_LOCK_OWNER` set to `owner` on every poll.
+pub async fn with_posix_lock_owner<T>(owner: Option<u64>, fut: impl Future<Output = T>) -> T {
+    let mut fut = std::pin::pin!(fut);
+    std::future::poll_fn(|cx| {
+        let _guard = PosixLockOwnerGuard::enter(owner);
+        fut.as_mut().poll(cx)
+    })
+    .await
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Held {
     pub owner: u64,
@@ -446,6 +512,37 @@ impl Locks {
                     });
                 }
             }
+        }
+        self.wake();
+    }
+    pub fn has_owner_family(&self, owner: u64, family: LockFamily) -> bool {
+        self.held
+            .iter()
+            .any(|l| l.owner == owner && l.family == family)
+            || self
+                .waits
+                .iter()
+                .any(|w| w.lock.owner == owner && w.lock.family == family)
+            || self
+                .displaced
+                .iter()
+                .any(|d| d.lock.owner == owner && d.lock.family == family)
+    }
+    pub fn release_family(&mut self, owner: u64, family: LockFamily) {
+        self.displaced
+            .retain(|d| d.lock.owner != owner || d.lock.family != family);
+        self.waits
+            .retain(|w| w.lock.owner != owner || w.lock.family != family);
+        self.held
+            .retain(|l| l.owner != owner || l.family != family);
+        let still_any = self.held.iter().any(|l| l.owner == owner)
+            || self.waits.iter().any(|w| w.lock.owner == owner)
+            || self.displaced.iter().any(|d| d.lock.owner == owner);
+        if !still_any {
+            self.cancelled.retain(|(o, _)| *o != owner);
+            self.acknowledged.retain(|(o, _)| *o != owner);
+        } else {
+            self.prune_acknowledged(owner);
         }
         self.wake();
     }

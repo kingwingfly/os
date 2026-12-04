@@ -23,8 +23,8 @@ import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { accessSync, constants as fsConstants, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Miniflare } from 'miniflare';
@@ -37,10 +37,34 @@ const sha = bytes => createHash('sha256').update(bytes).digest();
 const OVERLAY_FRAME_L3_PACKET = 0x01;
 
 function findBin(name) {
-  const targetDir = process.env.CARGO_TARGET_DIR || join(ROOT, 'target');
-  for (const profile of ['debug', 'release']) {
-    const p = join(targetDir, profile, name);
-    if (existsSync(p)) return p;
+  const dirs = [];
+  const seen = new Set();
+  const add = dir => {
+    if (!dir) return;
+    const resolved = resolve(dir);
+    if (seen.has(resolved)) return;
+    seen.add(resolved);
+    dirs.push(resolved);
+  };
+  add(process.env.CARGO_TARGET_DIR);
+  add(join(homedir(), 'target'));
+  add('/home/ai/target');
+  add(join(ROOT, 'target'));
+  for (const targetDir of dirs) {
+    let best = null;
+    let bestMtime = -Infinity;
+    for (const profile of ['debug', 'release']) {
+      const p = join(targetDir, profile, name);
+      try {
+        accessSync(p, fsConstants.X_OK);
+        const mtime = statSync(p).mtimeMs;
+        if (mtime > bestMtime) {
+          best = p;
+          bestMtime = mtime;
+        }
+      } catch {}
+    }
+    if (best) return best;
   }
   return null;
 }

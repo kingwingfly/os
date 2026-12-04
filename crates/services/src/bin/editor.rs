@@ -573,6 +573,12 @@ impl EditorApp {
         Ok(())
     }
 
+    fn remove_writable_draft(&self) {
+        if !self.core.draft_read_only {
+            remove_draft(&self.home, &self.core.path);
+        }
+    }
+
     fn handle_save(
         &mut self,
         content: String,
@@ -628,7 +634,7 @@ impl EditorApp {
             force_overwrite,
         ) {
             Ok(new_rev) => {
-                remove_draft(&self.home, &self.core.path);
+                self.remove_writable_draft();
                 let msg = self.core.apply_save_ok(content, new_rev);
                 self.send_doc_msg(&msg)
             }
@@ -655,7 +661,7 @@ impl EditorApp {
     fn handle_reload_from_disk(&mut self) -> Result<(), Errno> {
         match load_file_with_revision(&self.core.path) {
             Ok(loaded) => {
-                remove_draft(&self.home, &self.core.path);
+                self.remove_writable_draft();
                 self.core.content = loaded.content;
                 self.core.base_rev = loaded.base_rev;
                 self.core.existing = loaded.existing;
@@ -690,7 +696,7 @@ impl EditorApp {
     }
 
     fn handle_doc_message(&mut self, raw: &str) -> Result<(), Errno> {
-        let Some(full) = self.doc_asm.feed(raw) else {
+        let Some(full) = self.doc_asm.feed(raw).into_payload(raw) else {
             return Ok(());
         };
         let Ok(msg) = serde_json::from_str::<EditorUiMsg>(&full) else {
@@ -735,7 +741,7 @@ impl EditorApp {
             EditorUiMsg::Close { force, dirty } => {
                 if self.core.request_close(force, dirty) {
                     if force {
-                        remove_draft(&self.home, &self.core.path);
+                        self.remove_writable_draft();
                     }
                     self.closing = true;
                 } else {
@@ -765,7 +771,7 @@ impl EditorApp {
                 }
             }
             EditorUiMsg::DiscardDraft {} => {
-                remove_draft(&self.home, &self.core.path);
+                self.remove_writable_draft();
                 let msg = self.core.discard_pending_draft();
                 self.send_doc_msg(&msg)?;
             }

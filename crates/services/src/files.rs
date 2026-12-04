@@ -6,7 +6,7 @@
 //! Document UI / control-socket wire messages live here so they are unit-tested on host
 //! without requiring a WASI runtime.
 
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use abi::Errno;
@@ -119,7 +119,7 @@ pub enum ConfigLoadOutcome {
     Missing,
     /// File has `version > CONFIG_VERSION`; preserve it untouched (do not overwrite).
     NewerVersion {
-        version: u32,
+        version: u64,
     },
     Invalid,
 }
@@ -134,16 +134,14 @@ pub fn load_config_file(path: &Path) -> ConfigLoadOutcome {
     if raw.len() > 16 * 1024 {
         return ConfigLoadOutcome::Invalid;
     }
+    if let Some(v) = crate::state_io::parse_json_schema_version(&raw)
+        && v > u64::from(CONFIG_VERSION)
+    {
+        return ConfigLoadOutcome::NewerVersion { version: v };
+    }
     let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw) else {
         return ConfigLoadOutcome::Invalid;
     };
-    if let Some(v) = val.get("version").and_then(|v| v.as_u64())
-        && v > u64::from(CONFIG_VERSION)
-    {
-        return ConfigLoadOutcome::NewerVersion {
-            version: v.min(u64::from(u32::MAX)) as u32,
-        };
-    }
     match serde_json::from_value::<FilesConfig>(val) {
         Ok(cfg)
             if cfg.version == CONFIG_VERSION
@@ -156,7 +154,8 @@ pub fn load_config_file(path: &Path) -> ConfigLoadOutcome {
     }
 }
 
-/// Atomically persist `~/.config/os/files.json` (mode `0600`, parent dir `0700`).
+/// Atomically persist `~/.config/os/files.json` (mode `0600`, parent dir `0700`, lock-protected
+/// on-disk schema version recheck).
 pub fn save_config_file_atomic(path: &Path, cwd: &str) -> io::Result<()> {
     if !cwd.starts_with('/') || cwd.contains('\0') {
         return Err(io::Error::new(
@@ -164,30 +163,17 @@ pub fn save_config_file_atomic(path: &Path, cwd: &str) -> io::Result<()> {
             "invalid cwd path",
         ));
     }
-    if let Some(parent_dir) = path.parent() {
-        std::fs::create_dir_all(parent_dir)?;
-        let _ = os_posix::chmod(parent_dir, 0o700);
-    }
     let payload = serde_json::to_vec(&FilesConfig {
         version: CONFIG_VERSION,
         cwd: cwd.to_owned(),
     })
     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-
-    let tmp = path.with_extension("json.tmp");
-    {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)?;
-        f.write_all(&payload)?;
-        f.flush()?;
-    }
-    let _ = os_posix::chmod(&tmp, 0o600);
-    std::fs::rename(&tmp, path)?;
-    let _ = os_posix::chmod(path, 0o600);
-    Ok(())
+    crate::state_io::atomic_write_versioned_json(
+        path,
+        &payload,
+        u64::from(CONFIG_VERSION),
+        "files.json",
+    )
 }
 
 /// Sort directory entries identically to the retired Files view: directories first,

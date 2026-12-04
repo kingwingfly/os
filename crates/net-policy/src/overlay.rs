@@ -88,37 +88,109 @@ pub fn ipv6_key_segment(ip: Ipv6Addr) -> String {
     out
 }
 
-/// Canonical `ClusterState` key builders under `/t/<tenant>/overlay/...`.
+fn overlay_network_root(tenant: &str, network: &str) -> String {
+    if network == "default" {
+        format!("/t/{tenant}/overlay")
+    } else {
+        format!("/t/{tenant}/overlay/networks/{network}")
+    }
+}
+
+/// Canonical network-aware `ClusterState` key builders under `/t/<tenant>/overlay/...`
+/// (and `/t/<tenant>/overlay/networks/<network>/...` for named networks).
+pub fn overlay_network_config_key(tenant: &str, network: &str) -> String {
+    format!("{}/config", overlay_network_root(tenant, network))
+}
+
+pub fn overlay_network_ipam_v4_prefix(tenant: &str, network: &str) -> String {
+    format!("{}/ipam/v4/", overlay_network_root(tenant, network))
+}
+
+pub fn overlay_network_ipam_v4_key(tenant: &str, network: &str, ip: Ipv4Addr) -> String {
+    format!(
+        "{}/ipam/v4/{}",
+        overlay_network_root(tenant, network),
+        ipv4_key_segment(ip)
+    )
+}
+
+pub fn overlay_network_ipam_v6_prefix(tenant: &str, network: &str) -> String {
+    format!("{}/ipam/v6/", overlay_network_root(tenant, network))
+}
+
+pub fn overlay_network_ipam_v6_key(tenant: &str, network: &str, ip: Ipv6Addr) -> String {
+    format!(
+        "{}/ipam/v6/{}",
+        overlay_network_root(tenant, network),
+        ipv6_key_segment(ip)
+    )
+}
+
+pub fn overlay_network_endpoint_prefix(tenant: &str, network: &str) -> String {
+    format!("{}/endpoints/", overlay_network_root(tenant, network))
+}
+
+pub fn overlay_network_endpoint_key(tenant: &str, network: &str, endpoint_id: &str) -> String {
+    format!(
+        "{}/endpoints/{endpoint_id}",
+        overlay_network_root(tenant, network)
+    )
+}
+
+pub fn overlay_network_node_endpoint_prefix(
+    tenant: &str,
+    network: &str,
+    node_id: &str,
+) -> String {
+    format!(
+        "{}/node-endpoints/{node_id}/",
+        overlay_network_root(tenant, network)
+    )
+}
+
+pub fn overlay_network_node_endpoint_key(
+    tenant: &str,
+    network: &str,
+    node_id: &str,
+    endpoint_id: &str,
+) -> String {
+    format!(
+        "{}/node-endpoints/{node_id}/{endpoint_id}",
+        overlay_network_root(tenant, network)
+    )
+}
+
+/// Canonical `ClusterState` key builders for the `"default"` network under `/t/<tenant>/overlay/...`.
 pub fn overlay_config_key(tenant: &str) -> String {
-    format!("/t/{tenant}/overlay/config")
+    overlay_network_config_key(tenant, "default")
 }
 
 pub fn overlay_ipam_v4_prefix(tenant: &str) -> String {
-    format!("/t/{tenant}/overlay/ipam/v4/")
+    overlay_network_ipam_v4_prefix(tenant, "default")
 }
 
 pub fn overlay_ipam_v4_key(tenant: &str, ip: Ipv4Addr) -> String {
-    format!("/t/{tenant}/overlay/ipam/v4/{}", ipv4_key_segment(ip))
+    overlay_network_ipam_v4_key(tenant, "default", ip)
 }
 
 pub fn overlay_ipam_v6_prefix(tenant: &str) -> String {
-    format!("/t/{tenant}/overlay/ipam/v6/")
+    overlay_network_ipam_v6_prefix(tenant, "default")
 }
 
 pub fn overlay_ipam_v6_key(tenant: &str, ip: Ipv6Addr) -> String {
-    format!("/t/{tenant}/overlay/ipam/v6/{}", ipv6_key_segment(ip))
+    overlay_network_ipam_v6_key(tenant, "default", ip)
 }
 
 pub fn overlay_endpoint_prefix(tenant: &str) -> String {
-    format!("/t/{tenant}/overlay/endpoints/")
+    overlay_network_endpoint_prefix(tenant, "default")
 }
 
 pub fn overlay_endpoint_key(tenant: &str, endpoint_id: &str) -> String {
-    format!("/t/{tenant}/overlay/endpoints/{endpoint_id}")
+    overlay_network_endpoint_key(tenant, "default", endpoint_id)
 }
 
 pub fn overlay_node_endpoint_key(tenant: &str, node_id: &str, endpoint_id: &str) -> String {
-    format!("/t/{tenant}/overlay/node-endpoints/{node_id}/{endpoint_id}")
+    overlay_network_node_endpoint_key(tenant, "default", node_id, endpoint_id)
 }
 
 

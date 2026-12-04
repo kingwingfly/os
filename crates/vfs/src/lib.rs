@@ -22,38 +22,55 @@
 //! - [`memfs`] is a complete in-memory driver: the reference the other drivers are tested
 //!   against, and the instance's tmpfs.
 
-pub mod cloud;
-pub mod cloud_http;
+// === Core VFS layer (Linux `fs/{open,file_table,namei,namespace,locks}.c`) ===
 pub mod context;
 pub mod descriptions;
-pub mod devfs;
 pub mod fdtable;
 pub mod file;
-pub mod gui_headless;
-pub mod guidev;
-pub mod helperfs;
-pub mod hostfs;
-pub mod imagefs;
 pub mod locks;
-pub mod loopdev;
-pub mod memfs;
 pub mod mount;
 pub mod mount_inspect;
 pub mod namespace;
-pub mod procfs;
 pub mod profiles;
-pub mod sharefs;
-pub mod sharefs_ipc;
 pub mod stat;
-pub mod tundev;
-pub mod unix_sock;
-pub mod vblk;
 pub mod vfs;
 pub mod walk;
+
+// === Linux-style subsystem trees (`fs/`, `drivers/`, `net/`) ===
+pub mod drivers;
+pub mod fs;
+pub mod net;
+
+// Backward-compatible top-level module aliases so callers may import either
+// `vfs::fs::sysfs` / `vfs::drivers::vblk` / `vfs::net::unix_sock` or legacy `vfs::*`.
+pub use drivers::{dmcrypt, gui_headless, guidev, loopdev, tundev, vblk};
+pub use fs::{
+    cgroupfs, cloud, cloud_http, debugfs, devfs, helperfs, hostfs, imagefs, memfs, mqueue, procfs,
+    securityfs, sharefs_ipc, sysfs,
+};
+pub use net::unix_sock;
 
 pub use context::{FsContext, PathAnchor, SharedFdTable, SharedFsContext};
 pub use fdtable::{FD_MAX, Fd, FdTable};
 pub use file::{File, FileRef, MountNsFile, ReleaseQueue};
+pub use fs::anon_inodes::{
+    AnonInodeFile, AnonInodeOps, EpollEntry, EpollFd, EventFd, PidFd, QueuedSignal,
+    SIGNALFD_SIGINFO_SIZE, SignalFd, TimerFd,
+};
+pub use fs::cgroupfs::{CgroupBridge, CgroupDirInfo, CgroupFs, InMemoryCgroupBridge};
+pub use fs::debugfs::{DebugFs, DebugFsOps, new_debugfs};
+pub use fs::kernfs::{Kernfs, KernfsNode, KernfsOps};
+pub use fs::libfs::PseudoFs;
+pub use fs::mqueue::{MqAttr, MqueueFs};
+pub use fs::nsfs::NsKind;
+pub use fs::pipefs::{PIPE_BUF, PIPE_CAPACITY, PIPE_MAX_CAPACITY, PipeChannel, PipeFile};
+pub use fs::securityfs::{SecurityFs, SecurityFsOps, new_securityfs};
+pub use fs::sockfs::{SocketFile, SocketTransport};
+pub use fs::sysfs::{
+    DefaultSysFsProvider, RegistrySysFsProvider, SysBlockDevice, SysDmInfo, SysFs, SysFsOps,
+    SysFsProvider, SysKernelInfo, SysNetDevice, loopback_net_device, new_sysfs,
+};
+pub use fs::{KernMounts, format_proc_filesystems};
 pub use mount::{
     AtimeMode, FsType, MountAttachment, MountBacking, MountEntry, MountFlags, MountId, MountPin,
     MountSlot, NamespaceId, ProviderHealth, ProviderState,
@@ -283,6 +300,16 @@ pub trait Filesystem {
     /// Never performs async I/O or RPCs; defaults to `false`.
     fn is_nonseekable_open(&self, _open: &OpenRef) -> bool {
         false
+    }
+    /// Acquire a mount-reference guard for a block/device-mapper node backed by this filesystem
+    /// (implemented by `DevTmpFs` for `/dev/mapper/<name>` so `DM_DEV_REMOVE` returns `EBUSY`
+    /// while mounted). Defaults to `Ok(None)`.
+    fn acquire_device_mount_guard(
+        &self,
+        _rdev: &str,
+        _want_writable: bool,
+    ) -> Result<Option<Box<dyn std::any::Any>>> {
+        Ok(None)
     }
     /// pread: read into `buf` from `offset`, and say how much was read (0 at the end).
     /// Offsets above [`FILE_MAX`] and ranges that overflow it are invalid (EINVAL), even at

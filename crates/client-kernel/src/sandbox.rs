@@ -10,6 +10,7 @@
 //! - Direct `cowfs::push_cowfs_snapshot` staging with attempt-unique manifest annotations.
 
 use crate::vfs_engine::{json_to_js, map_errno, wasi_errno_num};
+use crate::vfs_engine::JsDeviceBackend;
 use abi::Errno;
 use abi::contract::{InstanceIdentity, mount_flags};
 use abi::fs::Timespec;
@@ -36,7 +37,7 @@ use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
-use vfs::devfs::{DefaultDeviceBackend, DevTmpFs};
+use vfs::devfs::DevTmpFs;
 use vfs::memfs::MemFs;
 use vfs::procfs::{EmptyProcProvider, ProcFs, ProcMetaSnapshot};
 use vfs::{
@@ -60,6 +61,8 @@ impl RoPinGuard for EphemeralGuard {}
 #[derive(Default)]
 struct SandboxCowStoreInner {
     volumes: HashMap<VolumeId, VolumeHead>,
+    writers: HashMap<VolumeId, std::rc::Weak<dyn WriterLockGuard>>,
+    last_fence: u64,
     snapshots: HashMap<(VolumeId, String), SnapshotRecord>,
     nodes: HashMap<Digest, Vec<u8>>,
     packs: HashMap<PackId, (PackMeta, Vec<u8>)>,
@@ -215,13 +218,27 @@ impl HeadStore for SandboxCowStore {
     fn acquire_writer<'a>(
         &'a self,
         volume: &'a VolumeId,
-        _mode: WriterMode,
+        mode: WriterMode,
     ) -> BoxFuture<'a, WriterLease> {
         Box::pin(async move {
             let mut st = self.inner.borrow_mut();
+            let prev_fence = st.volumes.get(volume).ok_or(Errno::ENOENT)?.fence;
+            if st.writers.get(volume).and_then(|w| w.upgrade()).is_some()
+                && mode != WriterMode::ForceTakeover
+            {
+                return Err(Errno::EBUSY);
+            }
+            st.last_fence = st
+                .last_fence
+                .max(prev_fence)
+                .checked_add(1)
+                .ok_or(Errno::EFBIG)?;
+            let fence = st.last_fence;
             let head = st.volumes.get_mut(volume).ok_or(Errno::ENOENT)?;
-            head.fence = head.fence.saturating_add(1);
+            head.fence = fence;
             let h = head.clone();
+            let guard: Rc<dyn WriterLockGuard> = Rc::new(EphemeralGuard);
+            st.writers.insert(volume.clone(), Rc::downgrade(&guard));
             Ok(WriterLease {
                 volume: h.volume.clone(),
                 incarnation: h.incarnation,
@@ -230,7 +247,7 @@ impl HeadStore for SandboxCowStore {
                 head: h,
                 forked_from: None,
                 expires_at: None,
-                guard: Rc::new(EphemeralGuard),
+                guard,
             })
         })
     }
@@ -239,8 +256,19 @@ impl HeadStore for SandboxCowStore {
         Box::pin(async { Ok(()) })
     }
 
-    fn release_writer<'a>(&'a self, _lease: WriterLease) -> BoxFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
+    fn release_writer<'a>(&'a self, lease: WriterLease) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let mut st = self.inner.borrow_mut();
+            if st
+                .writers
+                .get(&lease.volume)
+                .and_then(|w| w.upgrade())
+                .is_some_and(|w| Rc::ptr_eq(&w, &lease.guard))
+            {
+                st.writers.remove(&lease.volume);
+            }
+            Ok(())
+        })
     }
 
     fn get_node<'a>(&'a self, digest: &'a Digest) -> BoxFuture<'a, Vec<u8>> {
@@ -261,20 +289,27 @@ impl HeadStore for SandboxCowStore {
     fn commit_head<'a>(&'a self, req: &'a CommitRequest) -> BoxFuture<'a, VolumeHead> {
         Box::pin(async move {
             let mut st = self.inner.borrow_mut();
+            let head = st.volumes.get(&req.volume).ok_or(Errno::ENOENT)?;
+            if head.incarnation != req.expected_incarnation
+                || head.fence != req.expected_fence
+                || head.epoch != req.expected_epoch
+                || st
+                    .writers
+                    .get(&req.volume)
+                    .and_then(|w| w.upgrade())
+                    .is_none()
+            {
+                return Err(Errno::ESTALE);
+            }
+            let next_epoch = head.epoch.checked_add(1).ok_or(Errno::EFBIG)?;
             for (d, raw) in &req.put_nodes {
                 st.nodes.insert(*d, raw.clone());
             }
             for (d, loc) in &req.put_blocks {
                 st.blocks.insert(*d, loc.clone());
             }
-            let head = st.volumes.get_mut(&req.volume).ok_or(Errno::ENOENT)?;
-            if head.incarnation != req.expected_incarnation
-                || head.fence != req.expected_fence
-                || head.epoch != req.expected_epoch
-            {
-                return Err(Errno::ESTALE);
-            }
-            head.epoch = head.epoch.saturating_add(1);
+            let head = st.volumes.get_mut(&req.volume).expect("validated volume");
+            head.epoch = next_epoch;
             head.root = req.new_root;
             head.modified = true;
             head.updated_at = req.committed_at;
@@ -370,6 +405,7 @@ impl HeadStore for SandboxCowStore {
         Box::pin(async move {
             let mut st = self.inner.borrow_mut();
             st.volumes.remove(volume);
+            st.writers.remove(volume);
             st.snapshots.retain(|(v, _), _| v != volume);
             Ok(())
         })
@@ -378,16 +414,30 @@ impl HeadStore for SandboxCowStore {
     fn delete_volume_with_lease<'a>(
         &'a self,
         lease: WriterLease,
-        _only_if_unmodified_ephemeral: bool,
+        only_if_unmodified_ephemeral: bool,
     ) -> BoxFuture<'a, bool> {
         Box::pin(async move {
-            let removed = self
-                .inner
-                .borrow_mut()
-                .volumes
-                .remove(&lease.volume)
-                .is_some();
-            Ok(removed)
+            let mut st = self.inner.borrow_mut();
+            let head = st.volumes.get(&lease.volume).ok_or(Errno::ENOENT)?;
+            if head.incarnation != lease.incarnation
+                || head.fence != lease.fence
+                || head.epoch != lease.epoch
+                || !st
+                    .writers
+                    .get(&lease.volume)
+                    .and_then(|w| w.upgrade())
+                    .is_some_and(|w| Rc::ptr_eq(&w, &lease.guard))
+            {
+                return Err(Errno::ESTALE);
+            }
+            if only_if_unmodified_ephemeral && (!head.ephemeral_if_unmodified || head.modified) {
+                return Ok(false);
+            }
+            st.volumes.remove(&lease.volume);
+            st.writers.remove(&lease.volume);
+            st.snapshots
+                .retain(|(volume, _), _| volume != &lease.volume);
+            Ok(true)
         })
     }
 
@@ -649,6 +699,7 @@ fn wasi_filetype(ft: FileType) -> u8 {
         FileType::Symlink => 7,
         FileType::CharDevice => 2,
         FileType::Socket => 6,
+        FileType::Fifo => 0,
     }
 }
 
@@ -1052,7 +1103,7 @@ impl SandboxKernel {
             FsId("devtmpfs:sandbox".to_string()),
             1,
             Box::new(|| (crate::now_secs(), 0)),
-            DefaultDeviceBackend,
+            JsDeviceBackend,
         ));
         {
             let dev_root = dev_fs.root();
@@ -1811,5 +1862,123 @@ impl SandboxKernel {
         }
         let _ = self.output_fs.close_clean().await;
         let _ = self.root_fs.close_clean().await;
+    }
+}
+
+#[cfg(test)]
+mod store_tests {
+    use super::*;
+
+    fn ready<F: std::future::Future>(future: F) -> F::Output {
+        vfs::now_or_never(future).expect("sandbox store operation completes synchronously")
+    }
+
+    fn volume(store: &SandboxCowStore, ephemeral: bool) -> VolumeHead {
+        let head = VolumeHead {
+            format_version: COWFS_FORMAT_VERSION,
+            volume: VolumeId("test".into()),
+            incarnation: 1,
+            fence: 0,
+            epoch: 1,
+            root: [1; 32],
+            parent_volume: None,
+            ephemeral_if_unmodified: ephemeral,
+            modified: false,
+            updated_at: (1, 0).into(),
+        };
+        ready(store.create_volume(&head, &[])).unwrap()
+    }
+
+    #[test]
+    fn rejected_commit_preserves_all_objects_and_head() {
+        let store = SandboxCowStore::default();
+        let h = volume(&store, true);
+        let lease = ready(store.acquire_writer(&h.volume, WriterMode::Exclusive)).unwrap();
+        let req = CommitRequest {
+            op_id: [0; 16],
+            volume: h.volume.clone(),
+            expected_incarnation: lease.incarnation,
+            expected_epoch: lease.epoch,
+            expected_fence: lease.fence,
+            new_root: [2; 32],
+            put_nodes: vec![([3; 32], vec![1])],
+            put_packs: vec![],
+            put_blocks: vec![(
+                [4; 32],
+                BlockLoc {
+                    pack_id: PackId("p".into()),
+                    offset: 0,
+                    len: 1,
+                    raw_len: 1,
+                    flags: 0,
+                },
+            )],
+            committed_at: (2, 0).into(),
+        };
+        for bad in [
+            CommitRequest {
+                expected_epoch: 0,
+                ..req.clone()
+            },
+            CommitRequest {
+                expected_fence: 0,
+                ..req.clone()
+            },
+            CommitRequest {
+                expected_incarnation: 2,
+                ..req.clone()
+            },
+            CommitRequest {
+                volume: VolumeId("missing".into()),
+                ..req.clone()
+            },
+        ] {
+            assert!(ready(store.commit_head(&bad)).is_err());
+        }
+        ready(store.release_writer(lease.clone())).unwrap();
+        assert_eq!(ready(store.commit_head(&req)).unwrap_err(), Errno::ESTALE);
+        let st = store.inner.borrow();
+        assert!(st.nodes.is_empty() && st.blocks.is_empty());
+        assert_eq!(st.volumes[&h.volume], lease.head);
+    }
+
+    #[test]
+    fn pruning_requires_a_current_lease_and_an_unmodified_ephemeral_volume() {
+        for (ephemeral, modified) in [(false, false), (true, true), (true, false)] {
+            let store = SandboxCowStore::default();
+            let h = volume(&store, ephemeral);
+            store
+                .inner
+                .borrow_mut()
+                .volumes
+                .get_mut(&h.volume)
+                .unwrap()
+                .modified = modified;
+            let old = ready(store.acquire_writer(&h.volume, WriterMode::Exclusive)).unwrap();
+            let current =
+                ready(store.acquire_writer(&h.volume, WriterMode::ForceTakeover)).unwrap();
+            for stale in [
+                old,
+                WriterLease {
+                    epoch: 0,
+                    ..current.clone()
+                },
+                WriterLease {
+                    incarnation: 2,
+                    ..current.clone()
+                },
+            ] {
+                assert_eq!(
+                    ready(store.delete_volume_with_lease(stale, false)),
+                    Err(Errno::ESTALE)
+                );
+            }
+            let removed = ready(store.delete_volume_with_lease(current, true)).unwrap();
+            assert_eq!(removed, ephemeral && !modified);
+            assert_eq!(
+                store.inner.borrow().volumes.contains_key(&h.volume),
+                !removed
+            );
+        }
     }
 }

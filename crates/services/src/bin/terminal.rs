@@ -81,11 +81,92 @@ fn install_signals() {
     }
 }
 
+const MAX_SEAT_QUEUE_BYTES: usize = 2 * os_gui_proto::MAX_FRAME;
+
+struct SeatMessage {
+    bytes: Vec<u8>,
+    offset: usize,
+    screen_frame: bool,
+}
+
+#[derive(Default)]
+struct SeatOutbox {
+    messages: VecDeque<SeatMessage>,
+    queued_bytes: usize,
+    force_full_frame: bool,
+}
+
+impl SeatOutbox {
+    fn push(&mut self, bytes: Vec<u8>, screen_frame: bool) -> Result<(), Errno> {
+        if bytes.len() > MAX_SEAT_QUEUE_BYTES {
+            return Err(Errno::ENOBUFS);
+        }
+        if !screen_frame && bytes.len() > MAX_SEAT_QUEUE_BYTES - self.queued_bytes {
+            self.discard_unsent_frames();
+        }
+        if bytes.len() > MAX_SEAT_QUEUE_BYTES - self.queued_bytes {
+            return Err(Errno::ENOBUFS);
+        }
+        self.queued_bytes += bytes.len();
+        self.messages.push_back(SeatMessage {
+            bytes,
+            offset: 0,
+            screen_frame,
+        });
+        Ok(())
+    }
+
+    // All DocumentReply chunks of one logical screen update share one offset. Once
+    // even its first byte is on the wire, the entire update must finish in order.
+    fn discard_unsent_frames(&mut self) {
+        self.messages.retain(|m| {
+            if m.screen_frame && m.offset == 0 {
+                self.force_full_frame = true;
+                self.queued_bytes -= m.bytes.len();
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn flush(&mut self, mut send: impl FnMut(&[u8]) -> Result<usize, Errno>) -> Result<(), Errno> {
+        while let Some(m) = self.messages.front_mut() {
+            let end = (m.offset + 8192).min(m.bytes.len());
+            match send(&m.bytes[m.offset..end]) {
+                Ok(0) => return Err(Errno::EPIPE),
+                Ok(n) => {
+                    m.offset += n;
+                    self.queued_bytes -= n;
+                    if m.offset == m.bytes.len() {
+                        self.messages.pop_front();
+                    }
+                }
+                Err(Errno::EAGAIN | Errno::EINTR) => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_screen_frame(&mut self) -> bool {
+        if self.congested() {
+            self.force_full_frame = true;
+            self.discard_unsent_frames();
+        }
+        !self.congested()
+    }
+
+    fn congested(&self) -> bool {
+        self.queued_bytes != 0
+    }
+}
+
 /// Nonblocking compositor seat connection with bounded outbound write queue.
 struct SeatConn {
     socket: UnixStream,
     in_buf: Vec<u8>,
-    out_queue: VecDeque<(Vec<u8>, usize)>,
+    out_queue: SeatOutbox,
 }
 
 impl SeatConn {
@@ -104,7 +185,7 @@ impl SeatConn {
         Ok(Self {
             socket,
             in_buf: Vec::new(),
-            out_queue: VecDeque::new(),
+            out_queue: SeatOutbox { force_full_frame: true, ..SeatOutbox::default() },
         })
     }
 
@@ -137,33 +218,32 @@ impl SeatConn {
     }
 
     fn queue(&mut self, req: &ClientReq) -> Result<(), Errno> {
-        let bytes = frame(req)?;
-        self.out_queue.push_back((bytes, 0));
+        self.out_queue.push(frame(req)?, false)?;
         self.flush()
     }
 
-    fn has_pending_writes(&self) -> bool {
-        !self.out_queue.is_empty()
+    fn queue_document(
+        &mut self,
+        surface_id: SurfaceId,
+        seq: u64,
+        payload: &str,
+        screen_frame: bool,
+    ) -> Result<(), Errno> {
+        let mut bytes = Vec::new();
+        for text in chunk_document_message(seq, payload) {
+            let chunk = frame(&ClientReq::DocumentReply { surface_id, text })?;
+            if chunk.len() > MAX_SEAT_QUEUE_BYTES - bytes.len() {
+                return Err(Errno::ENOBUFS);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        self.out_queue.push(bytes, screen_frame)?;
+        self.flush()
     }
 
     fn flush(&mut self) -> Result<(), Errno> {
-        while let Some((bytes, off)) = self.out_queue.front_mut() {
-            match self
-                .socket
-                .send(&bytes[*off..], MSG_NOSIGNAL | MSG_DONTWAIT)
-            {
-                Ok(0) => return Err(Errno::EPIPE),
-                Ok(n) => {
-                    *off += n;
-                    if *off >= bytes.len() {
-                        self.out_queue.pop_front();
-                    }
-                }
-                Err(Errno::EAGAIN | Errno::EINTR) => break,
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
+        self.out_queue
+            .flush(|bytes| self.socket.send(bytes, MSG_NOSIGNAL | MSG_DONTWAIT))
     }
 
     fn drain_events(&mut self) -> Result<Vec<ClientEvent>, Errno> {
@@ -195,6 +275,7 @@ struct LiveTab {
     model: TabModel,
     master: Option<File>,
     child_pid: Option<u32>,
+    pending_exit: Option<i32>,
     pending_write: VecDeque<u8>,
     #[cfg_attr(not(target_os = "wasi"), allow(dead_code))]
     shell_argv: Vec<String>,
@@ -214,6 +295,7 @@ impl LiveTab {
             model: TabModel::new(id, cols, rows, Some(cwd.clone())),
             master: None,
             child_pid: None,
+            pending_exit: None,
             pending_write: VecDeque::new(),
             shell_argv,
             initial_cwd: cwd,
@@ -486,6 +568,19 @@ fn poll_fds(read_fds: &[u32], write_fds: &[u32], timeout_ms: u64) {
     }
 }
 
+const MAX_CTRL_ACCEPTS_PER_TICK: usize = 4;
+const MAX_PENDING_CTRL_CLIENTS: usize = 8;
+const MAX_CTRL_LINE_BYTES: usize = 8 * 1024;
+const CTRL_CLIENT_TIMEOUT: Duration = Duration::from_millis(200);
+
+struct PendingControlClient {
+    stream: UnixStream,
+    rx: Vec<u8>,
+    tx: Option<Vec<u8>>,
+    tx_off: usize,
+    deadline: Instant,
+}
+
 struct TerminalApp {
     seat: SeatConn,
     surface_id: SurfaceId,
@@ -504,9 +599,9 @@ struct TerminalApp {
     last_title: String,
     last_frame_sent: Instant,
     tabs_dirty: bool,
-    force_full_frame: bool,
     copy_assembler: CopyAssembler,
     ctrl_listener: Option<UnixListener>,
+    ctrl_clients: Vec<PendingControlClient>,
     ctrl_path: Option<String>,
     ctrl_ino: Option<u64>,
     closing: bool,
@@ -515,13 +610,8 @@ struct TerminalApp {
 impl TerminalApp {
     fn send_doc(&mut self, payload: &str) -> Result<(), Errno> {
         self.chunk_seq = self.chunk_seq.wrapping_add(1);
-        for chunk in chunk_document_message(self.chunk_seq, payload) {
-            self.seat.queue(&ClientReq::DocumentReply {
-                surface_id: self.surface_id,
-                text: chunk,
-            })?;
-        }
-        Ok(())
+        self.seat
+            .queue_document(self.surface_id, self.chunk_seq, payload, false)
     }
 
     fn active_tab_index(&self) -> Option<usize> {
@@ -544,7 +634,7 @@ impl TerminalApp {
         self.tabs.push(tab);
         self.active_tab = id;
         self.tabs_dirty = true;
-        self.force_full_frame = true;
+        self.seat.out_queue.force_full_frame = true;
         Ok(id)
     }
 
@@ -559,7 +649,7 @@ impl TerminalApp {
             if self.active_tab == id {
                 let next_idx = pos.min(self.tabs.len() - 1);
                 self.active_tab = self.tabs[next_idx].model.id;
-                self.force_full_frame = true;
+                self.seat.out_queue.force_full_frame = true;
             }
             self.tabs_dirty = true;
         }
@@ -571,6 +661,7 @@ impl TerminalApp {
         };
         tab.master = None;
         tab.child_pid = None;
+        tab.pending_exit = None;
         let cwd = tab.initial_cwd.clone();
         tab.model.reset_for_restart(Some(cwd));
         if let Err(err) = tab.start_shell() {
@@ -579,7 +670,7 @@ impl TerminalApp {
             tab.model.exited_status = Some(127);
         }
         self.tabs_dirty = true;
-        self.force_full_frame = true;
+        self.seat.out_queue.force_full_frame = true;
     }
 
     fn sync_window_title(&mut self) -> Result<(), Errno> {
@@ -623,30 +714,25 @@ impl TerminalApp {
         let Some(idx) = self.active_tab_index() else {
             return Ok(());
         };
-        let force = self.force_full_frame;
-        if let Some(frame_json) = self.tabs[idx].model.build_frame_json(force) {
-            self.force_full_frame = false;
-            self.last_frame_sent = Instant::now();
-            self.send_doc(&frame_json)?;
-        } else {
-            self.force_full_frame = false;
+        if !self.seat.out_queue.prepare_screen_frame() {
+            return Ok(());
         }
+        let force = self.seat.out_queue.force_full_frame;
+        if let Some(frame_json) = self.tabs[idx].model.build_frame_json(force) {
+            self.last_frame_sent = Instant::now();
+            self.chunk_seq = self.chunk_seq.wrapping_add(1);
+            self.seat
+                .queue_document(self.surface_id, self.chunk_seq, &frame_json, true)?;
+        }
+        self.seat.out_queue.force_full_frame = false;
         Ok(())
     }
 
     fn reap_children(&mut self) {
         while let Ok(Some((pid, status))) = waitpid2(-1, WNOHANG) {
             if let Some(tab) = self.tabs.iter_mut().find(|t| t.child_pid == Some(pid)) {
-                // Drain any last bytes still sitting in the PTY master before marking exited.
-                let _ = tab.drain_master_bounded(1024 * 1024);
                 tab.child_pid = None;
-                tab.master = None;
-                let code = status.shell_status();
-                tab.model.exited_status = Some(code);
-                let banner = format!("\r\n[Process exited with status {code}]\r\n");
-                tab.model.feed_bytes(banner.as_bytes());
-                tab.model.dirty = true;
-                self.tabs_dirty = true;
+                tab.pending_exit = Some(status.shell_status());
             }
         }
     }
@@ -660,7 +746,7 @@ impl TerminalApp {
                 self.doc_ready = true;
                 self.resize_all(cols, rows);
                 self.tabs_dirty = true;
-                self.force_full_frame = true;
+                self.seat.out_queue.force_full_frame = true;
                 self.push_tabs_if_dirty()?;
                 self.push_active_frame()?;
                 if self.surface_focused {
@@ -688,7 +774,7 @@ impl TerminalApp {
                 if self.tabs.iter().any(|t| t.model.id == id) && self.active_tab != id {
                     self.active_tab = id;
                     self.tabs_dirty = true;
-                    self.force_full_frame = true;
+                    self.seat.out_queue.force_full_frame = true;
                 }
             }
             DocInMsg::CloseTab { id } => {
@@ -738,58 +824,139 @@ impl TerminalApp {
             tab.model.resize(cols, rows);
             tab.set_winsz(cols, rows);
         }
-        self.force_full_frame = true;
+        self.seat.out_queue.force_full_frame = true;
     }
 
     fn service_control_socket(&mut self) -> Result<(), Errno> {
-        loop {
-            let (client, cred) = {
-                let Some(listener) = self.ctrl_listener.as_ref() else {
-                    return Ok(());
-                };
+        let now = Instant::now();
+        if let Some(listener) = self.ctrl_listener.as_ref() {
+            for _ in 0..MAX_CTRL_ACCEPTS_PER_TICK {
+                if self.ctrl_clients.len() >= MAX_PENDING_CTRL_CLIENTS {
+                    break;
+                }
                 match listener.accept_flags(SOCK_NONBLOCK | SOCK_CLOEXEC) {
-                    Ok(c) => c,
+                    Ok((stream, cred)) => {
+                        if cred.uid != self.uid {
+                            continue;
+                        }
+                        self.ctrl_clients.push(PendingControlClient {
+                            stream,
+                            rx: Vec::new(),
+                            tx: None,
+                            tx_off: 0,
+                            deadline: now + CTRL_CLIENT_TIMEOUT,
+                        });
+                    }
                     Err(Errno::EAGAIN | Errno::EINTR) => break,
                     Err(_) => break,
                 }
-            };
-            if cred.uid != self.uid {
+            }
+        }
+
+        let pending = std::mem::take(&mut self.ctrl_clients);
+        let mut keep = Vec::with_capacity(pending.len());
+        let mut buf = [0u8; 4096];
+        for mut client in pending {
+            if now >= client.deadline {
                 continue;
             }
-            // Read one bounded control line (short wait up to 200ms).
-            let mut raw = Vec::new();
-            let mut buf = [0u8; 4096];
-            let deadline = Instant::now() + Duration::from_millis(200);
-            while Instant::now() < deadline && !raw.contains(&b'\n') && raw.len() < 8192 {
-                match client.recv(&mut buf, MSG_DONTWAIT) {
-                    Ok(0) => break,
-                    Ok(n) => raw.extend_from_slice(&buf[..n]),
-                    Err(Errno::EAGAIN | Errno::EINTR) => {
-                        std::thread::sleep(Duration::from_millis(5));
+            if client.tx.is_none() {
+                let mut eof = false;
+                let mut broken = false;
+                loop {
+                    match client.stream.recv(&mut buf, MSG_DONTWAIT) {
+                        Ok(0) => {
+                            eof = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            if client.rx.len() + n > MAX_CTRL_LINE_BYTES {
+                                broken = true;
+                                break;
+                            }
+                            client.rx.extend_from_slice(&buf[..n]);
+                            if client.rx.contains(&b'\n') {
+                                break;
+                            }
+                        }
+                        Err(Errno::EAGAIN) => break,
+                        Err(Errno::EINTR) => continue,
+                        Err(_) => {
+                            broken = true;
+                            break;
+                        }
                     }
-                    Err(_) => break,
+                }
+                if broken {
+                    continue;
+                }
+                if client.rx.contains(&b'\n') || eof {
+                    if client.rx.is_empty() && eof {
+                        continue;
+                    }
+                    let line = match client.rx.iter().position(|&b| b == b'\n') {
+                        Some(pos) => &client.rx[..pos],
+                        None => &client.rx[..],
+                    };
+                    let reply = match serde_json::from_slice::<ControlReq>(line) {
+                        Ok(ControlReq::OpenTab { argv, cwd }) => {
+                            match self.open_tab(argv, cwd, true) {
+                                Ok(tab) => {
+                                    if self.doc_ready {
+                                        let _ = self.send_doc(r#"{"t":"focus"}"#);
+                                    }
+                                    json!({ "ok": true, "tab": tab }).to_string() + "\n"
+                                }
+                                Err(e) => {
+                                    json!({ "ok": false, "error": e.to_string() }).to_string()
+                                        + "\n"
+                                }
+                            }
+                        }
+                        Ok(ControlReq::Focus) => {
+                            if self.doc_ready {
+                                let _ = self.send_doc(r#"{"t":"focus"}"#);
+                            }
+                            json!({ "ok": true }).to_string() + "\n"
+                        }
+                        Err(_) => {
+                            json!({ "ok": false, "error": "invalid request" }).to_string() + "\n"
+                        }
+                    };
+                    client.tx = Some(reply.into_bytes());
+                    client.tx_off = 0;
                 }
             }
-            let reply = match serde_json::from_slice::<ControlReq>(&raw) {
-                Ok(ControlReq::OpenTab { argv, cwd }) => match self.open_tab(argv, cwd, true) {
-                    Ok(tab) => {
-                        if self.doc_ready {
-                            let _ = self.send_doc(r#"{"t":"focus"}"#);
+
+            if let Some(ref tx) = client.tx {
+                let mut done = false;
+                while client.tx_off < tx.len() {
+                    match client
+                        .stream
+                        .send(&tx[client.tx_off..], MSG_DONTWAIT | MSG_NOSIGNAL)
+                    {
+                        Ok(0) => {
+                            done = true;
+                            break;
                         }
-                        json!({ "ok": true, "tab": tab }).to_string() + "\n"
+                        Ok(n) => {
+                            client.tx_off += n;
+                        }
+                        Err(Errno::EAGAIN) => break,
+                        Err(Errno::EINTR) => continue,
+                        Err(_) => {
+                            done = true;
+                            break;
+                        }
                     }
-                    Err(e) => json!({ "ok": false, "error": e.to_string() }).to_string() + "\n",
-                },
-                Ok(ControlReq::Focus) => {
-                    if self.doc_ready {
-                        let _ = self.send_doc(r#"{"t":"focus"}"#);
-                    }
-                    json!({ "ok": true }).to_string() + "\n"
                 }
-                Err(_) => json!({ "ok": false, "error": "invalid request" }).to_string() + "\n",
-            };
-            let _ = client.send(reply.as_bytes(), MSG_NOSIGNAL);
+                if done || client.tx_off >= tx.len() {
+                    continue;
+                }
+            }
+            keep.push(client);
         }
+        self.ctrl_clients = keep;
         Ok(())
     }
 
@@ -835,10 +1002,15 @@ impl TerminalApp {
 
             // 3. Drain bounded PTY master output per tick and flush pending writes so
             //    unbounded producers (e.g. `yes`) never starve `/dev/input` (Ctrl+C).
+            self.reap_children();
+            let congested = self.seat.out_queue.congested();
             let mut any_hungup = false;
             let mut any_hit_limit = false;
             for tab in &mut self.tabs {
                 tab.flush_writes();
+                if congested {
+                    continue;
+                }
                 let (meta_changed, hungup, hit_limit) = tab.drain_master_bounded(64 * 1024);
                 tab.flush_writes();
                 if meta_changed {
@@ -850,11 +1022,18 @@ impl TerminalApp {
                         tab.model.dirty = true;
                     }
                 }
+                if !hit_limit && let Some(code) = tab.pending_exit.take() {
+                    tab.master = None;
+                    tab.model.exited_status = Some(code);
+                    let banner = format!("\r\n[Process exited with status {code}]\r\n");
+                    tab.model.feed_bytes(banner.as_bytes());
+                    tab.model.dirty = true;
+                    self.tabs_dirty = true;
+                }
                 any_hit_limit |= hit_limit;
             }
 
-            // 4. Reap exited shells (without closing emulator or sibling tabs).
-            self.reap_children();
+            // 4. Handle PTY hangups without closing sibling tabs.
             if any_hungup {
                 // If master hung up before child reaped, mark exited if still no master & no pid.
                 for tab in &mut self.tabs {
@@ -871,31 +1050,43 @@ impl TerminalApp {
 
             // 5. Push tab bar updates and coalesced active-tab frames (~16ms cadence).
             self.push_tabs_if_dirty()?;
-            let active_dirty = self.force_full_frame
+            let active_dirty = self.seat.out_queue.force_full_frame
                 || self
                     .active_tab_index()
                     .is_some_and(|i| self.tabs[i].model.dirty);
             let now = Instant::now();
             let elapsed = now.saturating_duration_since(self.last_frame_sent);
-            if active_dirty && (self.force_full_frame || elapsed >= Duration::from_millis(16)) {
+            if active_dirty
+                && (self.seat.out_queue.force_full_frame || elapsed >= Duration::from_millis(16))
+            {
                 self.push_active_frame()?;
             }
             self.seat.flush()?;
 
             // 6. Wait event-driven via poll_oneoff over seat socket, PTY masters, and control socket.
             let mut read_fds = vec![self.seat.fd()];
-            if let Some(ref listener) = self.ctrl_listener {
+            if let Some(ref listener) = self.ctrl_listener
+                && self.ctrl_clients.len() < MAX_PENDING_CTRL_CLIENTS
+            {
                 read_fds.push(listener.as_raw_fd());
             }
-            if !any_hit_limit {
+            let mut write_fds = Vec::new();
+            for client in &self.ctrl_clients {
+                if client.tx.is_none() {
+                    read_fds.push(client.stream.as_raw_fd());
+                } else {
+                    write_fds.push(client.stream.as_raw_fd());
+                }
+            }
+            let congested = self.seat.out_queue.congested();
+            if !any_hit_limit && !congested {
                 for tab in &self.tabs {
                     if let Some(fd) = tab.master_fd() {
                         read_fds.push(fd);
                     }
                 }
             }
-            let mut write_fds = Vec::new();
-            if self.seat.has_pending_writes() {
+            if congested {
                 write_fds.push(self.seat.fd());
             }
             for tab in &self.tabs {
@@ -910,9 +1101,12 @@ impl TerminalApp {
                 .is_some_and(|i| self.tabs[i].model.dirty);
             let wait_ms = if any_hit_limit {
                 1
-            } else if pending_frame {
+            } else if (pending_frame || self.seat.out_queue.force_full_frame)
+                && self.doc_ready
+                && !congested
+            {
                 16u64.saturating_sub(elapsed.as_millis() as u64).max(1)
-            } else if any_hungup {
+            } else if any_hungup || !self.ctrl_clients.is_empty() {
                 10
             } else {
                 100
@@ -923,7 +1117,7 @@ impl TerminalApp {
         // Clean teardown: drop all tabs (closing PTY masters -> SIGHUP+SIGCONT), destroy surface,
         // and unlink our control socket only if it is still the inode we bound.
         self.tabs.clear();
-        let _ = self.seat.send_blocking(&ClientReq::Destroy {
+        let _ = self.seat.queue(&ClientReq::Destroy {
             surface_id: self.surface_id,
         });
         cleanup_control_socket(self.ctrl_path.take().as_deref(), self.ctrl_ino.take());
@@ -1147,9 +1341,9 @@ fn run() -> Result<(), Errno> {
         last_title: "Terminal".into(),
         last_frame_sent: Instant::now() - Duration::from_secs(1),
         tabs_dirty: true,
-        force_full_frame: true,
         copy_assembler: CopyAssembler::default(),
         ctrl_listener,
+        ctrl_clients: Vec::new(),
         ctrl_path,
         ctrl_ino,
         closing: false,
@@ -1168,5 +1362,68 @@ fn main() {
     if let Err(err) = run() {
         eprintln!("terminal: {err:?}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stalled_seat_preserves_partial_frame_and_ordered_controls() {
+        let mut out = SeatOutbox::default();
+        out.push(b"frame1".to_vec(), true).unwrap();
+        out.push(b"focus".to_vec(), false).unwrap();
+        out.push(b"stale".to_vec(), true).unwrap();
+        let mut wire = Vec::new();
+        out.flush(|bytes| {
+            if !wire.is_empty() {
+                return Err(Errno::EAGAIN);
+            }
+            wire.extend_from_slice(&bytes[..2]);
+            Ok(2)
+        })
+        .unwrap();
+        assert!(out.congested());
+        assert!(!out.prepare_screen_frame());
+        assert!(out.force_full_frame);
+        assert_eq!(out.queued_bytes, 9);
+        out.flush(|bytes| {
+            wire.extend_from_slice(bytes);
+            Ok(bytes.len())
+        })
+        .unwrap();
+        assert_eq!(wire, b"frame1focus");
+        assert!(out.prepare_screen_frame());
+        let mut tab = TabModel::new(1, 80, 24, None);
+        tab.build_frame_json(false).unwrap();
+        let restored: serde_json::Value =
+            serde_json::from_str(&tab.build_frame_json(out.force_full_frame).unwrap()).unwrap();
+        assert_eq!(restored["full"], true);
+        assert!(!out.congested());
+    }
+
+    #[test]
+    fn byte_cap_survives_eagain_and_reclaims_only_unsent_screen_frames() {
+        let mut out = SeatOutbox::default();
+        out.push(vec![1; MAX_SEAT_QUEUE_BYTES - 1], true).unwrap();
+        out.push(vec![2], false).unwrap();
+        out.flush(|_| Err(Errno::EAGAIN)).unwrap();
+        out.push(vec![3], false).unwrap();
+        assert!(out.force_full_frame);
+        assert_eq!(out.queued_bytes, 2);
+        assert_eq!(
+            out.push(vec![0; MAX_SEAT_QUEUE_BYTES], false),
+            Err(Errno::ENOBUFS)
+        );
+        assert!(out.congested());
+        let mut controls = Vec::new();
+        out.flush(|b| {
+            controls.extend_from_slice(b);
+            Ok(b.len())
+        })
+        .unwrap();
+        assert_eq!(controls, [2, 3]);
+        assert!(!out.congested());
     }
 }

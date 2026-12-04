@@ -1094,8 +1094,8 @@ mod tests {
         let mut reassembled = None;
         for c in chunks {
             assert!(c.len() <= os_gui_proto::MAX_DOCUMENT_MESSAGE);
-            if let Some(full) = asm.feed(&c) {
-                reassembled = Some(full);
+            if let Some(full) = asm.feed(&c).into_payload(&c) {
+                reassembled = Some(full.into_owned());
             }
         }
         assert_eq!(reassembled.as_deref(), Some(json.as_str()));

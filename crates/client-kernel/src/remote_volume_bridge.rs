@@ -20,8 +20,10 @@ use wasm_bindgen::{JsCast, prelude::*};
 pub(crate) type BrowserDevFs = vfs::devfs::DevTmpFs<
     vfs::tundev::TunDeviceBackend<
         vfs::guidev::GuiDeviceBackend<
-            vfs::loopdev::LoopDeviceBackend<
-                vfs::vblk::VblkDeviceBackend<crate::vfs_engine::JsDeviceBackend>,
+            vfs::dmcrypt::DmCryptDeviceBackend<
+                vfs::loopdev::LoopDeviceBackend<
+                    vfs::vblk::VblkDeviceBackend<crate::vfs_engine::JsDeviceBackend>,
+                >,
             >,
         >,
     >,
@@ -47,6 +49,39 @@ extern "C" {
     #[wasm_bindgen(js_namespace=console)]
     fn warn(msg: &str);
 }
+pub(crate) fn remote_volume_request_scope(
+    volume: &str,
+    ro: bool,
+) -> vfs::Result<abi::auth_v2::RemoteScope> {
+    if !abi::auth_v2::valid_id(volume) {
+        return Err(Errno::EINVAL);
+    }
+    Ok(abi::auth_v2::RemoteScope {
+        volumes: true,
+        volumes_ro: ro,
+        volume_ids: vec![volume.to_string()],
+        ..Default::default()
+    })
+}
+
+pub(crate) fn remote_volume_grant_matches(
+    issued: &abi::auth_v2::RemoteScope,
+    volume: &str,
+    ro: bool,
+) -> bool {
+    let Ok(requested) = remote_volume_request_scope(volume, ro) else {
+        return false;
+    };
+    issued.allows_volume(volume, !ro)
+        && issued.volume_ids.len() == 1
+        && issued.volume_ids[0] == volume
+        && (!ro || issued.volumes_ro)
+        && issued.registry_repos.is_empty()
+        && issued.cluster_prefixes.is_empty()
+        && issued.cluster_node_id.is_none()
+        && requested.attenuate_without_net(issued) == *issued
+}
+
 pub(crate) struct BrowserVolumeTransport {
     token: String,
     instance: String,
@@ -64,7 +99,12 @@ impl BrowserVolumeTransport {
         ro: bool,
         tenant: Option<String>,
     ) -> vfs::Result<Self> {
-        use abi::auth_v2::{DeriveServiceCred, RemoteScope, Request, Response};
+        use abi::auth_v2::{DeriveServiceCred, Request, Response};
+        let requested_scope = remote_volume_request_scope(volume, ro)?;
+        let (generation, session_gen) = {
+            let s = state.borrow();
+            (s.account_epoch, s.cloud_session_gen)
+        };
         let parent_token = match &cred.token {
             Some(token) => token.clone(),
             None => {
@@ -78,7 +118,7 @@ impl BrowserVolumeTransport {
                 .token
             }
         };
-        let generation = state.borrow().account_epoch;
+
         let (instance_id, host_proof) = crate::ensure_remote_attached_state(&state)
             .await
             .map_err(|e| e.errno)?;
@@ -87,17 +127,14 @@ impl BrowserVolumeTransport {
             instance_id: instance_id.clone(),
             host_proof,
             parent_token,
-            scope: RemoteScope {
-                volumes: true,
-                volumes_ro: ro,
-                ..Default::default()
-            },
+            scope: requested_scope,
             cloud_access: false,
             cgroup,
             umask: None,
             revoke_parent: false,
             rbps: None,
             wbps: None,
+            requested_expires: None,
         });
         let Response::Cred(issued) = crate::service_auth_request(&request)
             .await
@@ -108,12 +145,13 @@ impl BrowserVolumeTransport {
         let valid = {
             let s = state.borrow();
             s.remote_attached
+                && s.cloud_session_gen == session_gen
                 && s.account_epoch == generation
                 && !s.pending_detach
                 && s.cloud_session
                     .as_ref()
                     .is_some_and(|cs| !cs.revoked && cs.cloud_uid == issued.uid)
-                && issued.scope.allows_volume(volume, !ro)
+                && remote_volume_grant_matches(&issued.scope, volume, ro)
         };
         if !valid {
             crate::revoke_remote_tokens_state(&state, vec![issued.token]).await;
@@ -187,6 +225,9 @@ impl RemoteVolumeTransport for BrowserVolumeTransport {
             let r = fetch_volume(method, path, &fields, &js_sys::Uint8Array::from(body))
                 .await
                 .map_err(|_| Errno::ENOTCONN)?;
+            if !self.state.borrow().volume_tokens.contains(&self.token) {
+                return Err(Errno::EACCES);
+            }
             let get = |key: &str| js_sys::Reflect::get(&r, &key.into()).map_err(|_| Errno::EIO);
             Ok(RemoteHttpReply {
                 status: get("status")?.as_f64().ok_or(Errno::EIO)? as u16,
@@ -562,5 +603,60 @@ mod tests {
             assert!(ctx.borrow().remote_mounts.is_empty());
         })
         .unwrap();
+    }
+
+    #[test]
+    fn remote_volume_scope_derivation_rejects_wildcards_and_excess_grants() {
+        use abi::auth_v2::RemoteScope;
+        let req = remote_volume_request_scope("sr_acme_prod_web", false).unwrap();
+        assert!(req.volumes);
+        assert!(!req.volumes_ro);
+        assert_eq!(req.volume_ids, vec!["sr_acme_prod_web".to_string()]);
+        assert_eq!(remote_volume_request_scope("", false), Err(Errno::EINVAL));
+        assert_eq!(
+            remote_volume_request_scope("bad/vol*", true),
+            Err(Errno::EINVAL)
+        );
+
+        // Exact narrow grant is accepted (including server-pinned tenant metadata / sysroot_ro).
+        let mut exact = req.clone();
+        exact.org_id = Some("org_1".into());
+        exact.policy_epoch = Some(2);
+        assert!(remote_volume_grant_matches(&exact, "sr_acme_prod_web", false));
+
+        // Wildcard empty volume_ids MUST be rejected even though allows_volume() returns true.
+        let wildcard = RemoteScope {
+            volumes: true,
+            volumes_ro: false,
+            volume_ids: Vec::new(),
+            ..Default::default()
+        };
+        assert!(wildcard.allows_volume("sr_acme_prod_web", true));
+        assert!(!remote_volume_grant_matches(
+            &wildcard,
+            "sr_acme_prod_web",
+            false
+        ));
+
+        // Multi-volume grant MUST be rejected.
+        let multi = RemoteScope {
+            volumes: true,
+            volumes_ro: true,
+            volume_ids: vec!["sr_acme_prod_web".into(), "sr_acme_prod_other".into()],
+            ..Default::default()
+        };
+        assert!(!remote_volume_grant_matches(&multi, "sr_acme_prod_web", true));
+
+        // Writable grant when read-only was requested MUST be rejected.
+        assert!(!remote_volume_grant_matches(&req, "sr_acme_prod_web", true));
+
+        // Extra unrelated capability (e.g. cloud_fs or registry_pull) MUST be rejected.
+        let mut extra = req.clone();
+        extra.cloud_fs = true;
+        assert!(!remote_volume_grant_matches(
+            &extra,
+            "sr_acme_prod_web",
+            false
+        ));
     }
 }

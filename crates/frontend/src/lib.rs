@@ -749,13 +749,37 @@ fn App() -> impl IntoView {
                                     type="button"
                                     role="menuitem"
                                     class="sys-menu-item"
-                                    disabled=move || desktop.restarting.get()
+                                    disabled=move || desktop.power_pending.get().is_some()
                                     on:click=move |_| {
                                         sys_menu_open.set(false);
-                                        desktop.restart_graphical();
+                                        desktop.reboot_system(false);
                                     }
                                 >
-                                    <span>"Restart Graphical Session"</span>
+                                    <span>"Reboot…"</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    role="menuitem"
+                                    class="sys-menu-item"
+                                    disabled=move || desktop.power_pending.get().is_some()
+                                    on:click=move |_| {
+                                        sys_menu_open.set(false);
+                                        desktop.reboot_system(true);
+                                    }
+                                >
+                                    <span>"Reboot to Boot Menu"</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    role="menuitem"
+                                    class="sys-menu-item"
+                                    disabled=move || desktop.power_pending.get().is_some()
+                                    on:click=move |_| {
+                                        sys_menu_open.set(false);
+                                        desktop.poweroff_system();
+                                    }
+                                >
+                                    <span>"Power Off"</span>
                                 </button>
                             </div>
                         </Show>
@@ -1061,6 +1085,42 @@ fn App() -> impl IntoView {
                         <a href="/shell.html">"Open terminal shell"</a>
                     </div>
                 </aside>
+            </Show>
+
+            <Show when=move || desktop.powered_off.get()>
+                <section class="system-poweroff-overlay" role="dialog" aria-modal="true" aria-label="System powered off">
+                    <div class="system-poweroff-card">
+                        <span class="signal" aria-hidden="true"></span>
+                        <h2>"System powered off"</h2>
+                        <p>"All services stopped and filesystems were cleanly unmounted."</p>
+                        <div class="system-poweroff-actions">
+                            <button
+                                type="button"
+                                class="primary"
+                                on:click=move |_| {
+                                    if let Some(w) = web_sys::window() {
+                                        let _ = w.location().reload();
+                                    }
+                                }
+                            >
+                                "Power On"
+                            </button>
+                            <button
+                                type="button"
+                                on:click=move |_| {
+                                    if let Some(w) = web_sys::window() {
+                                        if let Ok(Some(ss)) = w.session_storage() {
+                                            let _ = ss.set_item("os-open-boot-menu", "1");
+                                        }
+                                        let _ = w.location().reload();
+                                    }
+                                }
+                            >
+                                "Power On to Boot Menu"
+                            </button>
+                        </div>
+                    </div>
+                </section>
             </Show>
 
             <div class="desktop-area">

@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{TempDir, boot_host, exec_sh, test_bundle_dir};
+use common::{TempDir, boot_host, exec_sh, test_bundle_dir, test_trust_path};
 use os_native::{NativeBootConfig, NativeOsHost};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -24,28 +24,38 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
 }
 
 #[test]
+fn cli_rejects_trust_path_inside_candidate() {
+    let temp = TempDir::new("trust-cli");
+    let bundle = temp.path().join("candidate");
+    std::fs::create_dir(&bundle).unwrap();
+    let publisher = bundle.join("publisher.json");
+    std::fs::write(&publisher, b"{}").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_os-native"))
+        .args(["run", "--bundle"])
+        .arg(&bundle)
+        .arg("--state")
+        .arg(temp.path().join("state"))
+        .arg("--trust")
+        .arg(&publisher)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("outside the candidate bundle"));
+}
+
+#[test]
 #[ignore = "requires signed Release v2 bundle; run with OS_NATIVE_TEST_BUNDLE=<dir> cargo test -p os-native -- --ignored --test-threads=1"]
 fn nat01_signature_fail_closed_and_full_offline_boot() {
     let bundle = test_bundle_dir();
 
-    // 1. Missing `publisher.json` must fail closed (unless `--allow-unsigned-dev` is explicit).
+    // A signed bundle with its own publisher.json still needs independent host trust.
     {
-        let unsigned_bundle = TempDir::new("nat01-no-pub");
-        copy_dir_recursive(&bundle, unsigned_bundle.path());
-        std::fs::remove_file(unsigned_bundle.path().join("publisher.json"))
-            .expect("remove publisher.json");
-        let state = TempDir::new("nat01-no-pub-state");
-        let cfg = NativeBootConfig::new(
-            unsigned_bundle.path().to_path_buf(),
-            state.path().to_path_buf(),
-        );
-        let err = NativeOsHost::boot(cfg)
-            .err()
-            .expect("boot without publisher.json must fail closed");
-        assert!(
-            err.contains("publisher") || err.contains("trust"),
-            "unexpected error for missing publisher.json: {err}"
-        );
+        let state = TempDir::new("nat01-self-signed");
+        let mut cfg = NativeBootConfig::new(bundle.clone(), state.path().to_path_buf());
+        let err = NativeOsHost::boot(cfg.clone()).err().unwrap();
+        assert!(err.contains("external trust anchor"));
+        cfg.trust_path = Some(bundle.join("publisher.json"));
+        assert!(NativeOsHost::boot(cfg).err().unwrap().contains("outside"));
     }
 
     // 2. Tampered release signature must fail closed.
@@ -70,10 +80,11 @@ fn nat01_signature_fail_closed_and_full_offline_boot() {
         std::fs::write(&sig_path, serde_json::to_string_pretty(&sig_json).unwrap()).unwrap();
 
         let state = TempDir::new("nat01-bad-rel-sig-state");
-        let cfg = NativeBootConfig::new(
+        let mut cfg = NativeBootConfig::new(
             bad_sig_bundle.path().to_path_buf(),
             state.path().to_path_buf(),
         );
+        cfg.trust_path = Some(test_trust_path());
         let err = NativeOsHost::boot(cfg)
             .err()
             .expect("boot with tampered release signature must fail closed");
@@ -98,10 +109,11 @@ fn nat01_signature_fail_closed_and_full_offline_boot() {
         std::fs::write(sig_entry.path(), raw).unwrap();
 
         let state = TempDir::new("nat01-bad-img-sig-state");
-        let cfg = NativeBootConfig::new(
+        let mut cfg = NativeBootConfig::new(
             bad_img_bundle.path().to_path_buf(),
             state.path().to_path_buf(),
         );
+        cfg.trust_path = Some(test_trust_path());
         let err = NativeOsHost::boot(cfg)
             .err()
             .expect("boot with tampered image signature must fail closed");
@@ -267,6 +279,8 @@ cat /etc/native-test.conf
             test_bundle_dir().to_str().unwrap(),
             "--state",
             state.path().to_str().unwrap(),
+            "--trust",
+            test_trust_path().to_str().unwrap(),
             "--no-console-shell",
             "--ready-file",
             ready_file.to_str().unwrap(),
@@ -438,6 +452,7 @@ chown 1000:1000 /home/user/precious.txt
         let mut cfg = NativeBootConfig::new(test_bundle_dir(), state.path().to_path_buf());
         cfg.spawn_console_shell = false;
         cfg.boot_timeout = Duration::from_secs(15);
+        cfg.trust_path = Some(test_trust_path());
         let err = NativeOsHost::boot(cfg)
             .err()
             .expect("boot with unsupported format_version=99 must fail");
@@ -452,11 +467,51 @@ chown 1000:1000 /home/user/precious.txt
 
     // 4. Restore format_version = 1 and confirm user data is 100% intact.
     {
-        let store = os_cowfs::native_sqlite::NativeSqliteHeadStore::open(state.path())
-            .expect("re-open NativeSqliteHeadStore");
-        store
-            .set_stored_format_version(1)
-            .expect("restore format_version to 1");
+        use std::ffi::{CString, c_char, c_int, c_void};
+        use std::ptr;
+
+        type Callback =
+            unsafe extern "C" fn(*mut c_void, c_int, *mut *mut c_char, *mut *mut c_char) -> c_int;
+        #[link(name = "sqlite3")]
+        unsafe extern "C" {
+            fn sqlite3_open_v2(
+                filename: *const c_char,
+                db: *mut *mut c_void,
+                flags: c_int,
+                vfs: *const c_char,
+            ) -> c_int;
+            fn sqlite3_exec(
+                db: *mut c_void,
+                sql: *const c_char,
+                callback: Option<Callback>,
+                arg: *mut c_void,
+                errmsg: *mut *mut c_char,
+            ) -> c_int;
+            fn sqlite3_close_v2(db: *mut c_void) -> c_int;
+        }
+
+        const SQLITE_OPEN_READWRITE: c_int = 2;
+        let path = state.path().join("cowfs.sqlite");
+        let filename = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        let sql = c"INSERT OR REPLACE INTO meta (key, value) VALUES ('format_version', '1')";
+        let mut db = ptr::null_mut();
+        // SAFETY: the filename and SQL live through their calls. SQLite owns the handle until close.
+        unsafe {
+            let opened = sqlite3_open_v2(
+                filename.as_ptr(),
+                &mut db,
+                SQLITE_OPEN_READWRITE,
+                ptr::null(),
+            );
+            if opened != 0 {
+                sqlite3_close_v2(db);
+                panic!("opening cowfs.sqlite failed with SQLite status {opened}");
+            }
+            let restored = sqlite3_exec(db, sql.as_ptr(), None, ptr::null_mut(), ptr::null_mut());
+            let closed = sqlite3_close_v2(db);
+            assert_eq!(restored, 0, "restore format_version to 1");
+            assert_eq!(closed, 0, "close cowfs.sqlite");
+        }
     }
 
     {

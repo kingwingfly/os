@@ -704,6 +704,7 @@ fn synthetic_release() -> (ReleaseImages, MemoryBlobStore) {
         ("/proc", 0, 0, 0o755),
         ("/root", 0, 0, 0o700),
         ("/run", 0, 0, 0o755),
+        ("/sys", 0, 0, 0o555),
         ("/tmp", 0, 0, 0o1777),
         ("/usr", 0, 0, 0o755),
         ("/var", 0, 0, 0o755),
@@ -956,6 +957,7 @@ fn b02_first_boot_seeds_root_template_and_persists_across_cold_reboot() {
         default_user: "user".to_string(),
         generation: None,
         recovery: false,
+        pending_provision: false,
     };
     let mut boot2 = vfs::now_or_never(TwoStageBoot::new_cowfs_root(
         "inst-2",
@@ -1083,6 +1085,38 @@ fn b03_switch_root_preserves_pid1_reclaims_stage1_tmpfs_and_detaches_stage1_usr(
         !mountinfo.contains("initramfs-usr"),
         "Stage 1 /usr leaked: {mountinfo}"
     );
+    // 4b. Unified Linux pseudo-filesystems (`/sys`, `/sys/fs/cgroup`, `/sys/kernel/security`,
+    //     `/sys/kernel/debug`, `/dev/mqueue`, `/proc/filesystems`) survived `switch_root` intact!
+    assert!(mountinfo.contains(" /sys "), "missing /sys: {mountinfo}");
+    assert!(
+        mountinfo.contains(" /sys/fs/cgroup "),
+        "missing /sys/fs/cgroup: {mountinfo}"
+    );
+    assert!(
+        mountinfo.contains(" /sys/kernel/security "),
+        "missing /sys/kernel/security: {mountinfo}"
+    );
+    assert!(
+        mountinfo.contains(" /sys/kernel/debug "),
+        "missing /sys/kernel/debug: {mountinfo}"
+    );
+    assert!(
+        mountinfo.contains(" /dev/mqueue "),
+        "missing /dev/mqueue: {mountinfo}"
+    );
+    let filesystems = String::from_utf8(
+        vfs::now_or_never(boot.read_file("/proc/filesystems"))
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        filesystems.contains("nodev\tsysfs\n")
+            && filesystems.contains("nodev\tcgroup2\n")
+            && filesystems.contains("nodev\tpipefs\n")
+            && filesystems.contains("nodev\tsockfs\n"),
+        "unexpected /proc/filesystems: {filesystems}"
+    );
     assert!(mountinfo.contains(" / ") && mountinfo.contains(" - cowfs "));
     assert!(mountinfo.contains(" /usr ") && mountinfo.contains(" - image usr"));
 
@@ -1125,6 +1159,7 @@ fn b04_and_b05_fork_on_busy_prunes_unmodified_and_retains_modified_isolated_fork
         default_user: "user".to_string(),
         generation: None,
         recovery: false,
+        pending_provision: false,
     };
 
     // B-04: Tab 2 opens while Tab 1 holds the writer lock -> O(1) persistent fork (`ephemeral_if_unmodified = true`).
@@ -1221,6 +1256,7 @@ fn b04_and_b05_fork_on_busy_prunes_unmodified_and_retains_modified_isolated_fork
             default_user: "user".to_string(),
             generation: None,
             recovery: false,
+            pending_provision: false,
         },
         release,
         Rc::clone(&head),
@@ -1287,6 +1323,7 @@ fn b06_incompatible_format_version_fails_eprotonosupport_and_never_wipes_user_da
         default_user: "user".to_string(),
         generation: None,
         recovery: false,
+        pending_provision: false,
     };
 
     // 3. Boot -> MUST enter Stage1Recovery with `IncompatibleFormat { found_version: Some(99) }`
@@ -1387,6 +1424,7 @@ fn b07_corrupt_cowfsck_enters_recovery_with_rollback_and_exclusive_busy_fails_eb
         default_user: "user".to_string(),
         generation: None,
         recovery: false,
+        pending_provision: false,
     };
     let mut boot_busy = vfs::now_or_never(TwoStageBoot::new_cowfs_root(
         "inst-b07-busy",
@@ -1444,6 +1482,7 @@ fn b07_corrupt_cowfsck_enters_recovery_with_rollback_and_exclusive_busy_fails_eb
             default_user: "user".to_string(),
             generation: None,
             recovery: false,
+            pending_provision: false,
         },
         release,
         Rc::clone(&head),
@@ -1619,6 +1658,7 @@ fn codex_24_and_32_ephemeral_snapshot_roots_and_missing_default_user_fail_closed
             default_user: "user".to_string(),
             generation: None,
             recovery: false,
+            pending_provision: false,
         },
         release.clone(),
         Rc::clone(&head),
@@ -1701,6 +1741,7 @@ fn codex_24_and_32_ephemeral_snapshot_roots_and_missing_default_user_fail_closed
             default_user: "user".to_string(),
             generation: None,
             recovery: false,
+            pending_provision: false,
         },
         release.clone(),
         Rc::clone(&head),
@@ -1731,6 +1772,7 @@ fn codex_24_and_32_ephemeral_snapshot_roots_and_missing_default_user_fail_closed
             default_user: "user".to_string(),
             generation: None,
             recovery: false,
+            pending_provision: false,
         },
         release,
         Rc::clone(&head),
@@ -1799,6 +1841,7 @@ fn codex_32_rw_home_subvol_mounts_at_home_and_persists_separately() {
         default_user: "user".to_string(),
         generation: None,
         recovery: false,
+        pending_provision: false,
     };
     let mut boot2 = vfs::now_or_never(TwoStageBoot::new_cowfs_root(
         "inst-subvol-2",
@@ -1865,6 +1908,200 @@ fn codex_32_rw_home_subvol_mounts_at_home_and_persists_separately() {
         b"subvol-home-persisted\n"
     );
     let _ = vfs::now_or_never(boot3.close_clean_with_prune())
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn boot_r3_p1_03_two_stage_boot_uses_independent_esp_bls_and_fails_closed_on_ro_oneshot() {
+    let (release, blobs) = synthetic_release();
+    let head = Rc::new(TestHeadStore::new());
+    let pack = Rc::new(TestPackStore::new());
+    let (_tick, clk) = fixed_clock(1_735_008_000);
+
+    // 1. Seed primary volume and alternate self-contained volume with custom `/sbin/custom-init`.
+    let mut primary = vfs::now_or_never(TwoStageBoot::new_cowfs_root(
+        "inst-esp-primary",
+        BootProfile::default(),
+        release.clone(),
+        Rc::clone(&head),
+        Rc::clone(&pack),
+        blobs.clone(),
+        Rc::clone(&clk),
+        || "vol-esp-primary".to_string(),
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(primary.stage(), BootStage::Stage2);
+    // Independent ESP MUST be mounted at `/boot` on a distinct device from `/`.
+    let root_st = vfs::now_or_never(primary.stat("/", false))
+        .unwrap()
+        .unwrap();
+    let boot_st = vfs::now_or_never(primary.stat("/boot", false))
+        .unwrap()
+        .unwrap();
+    assert_ne!(
+        root_st.dev, boot_st.dev,
+        "/boot must be mounted from independent ESP os-esp-boot-v1"
+    );
+    let mounts = String::from_utf8(
+        vfs::now_or_never(primary.read_file("/proc/mounts"))
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        mounts.contains("cowfs:os-esp-boot-v1 /boot cowfs"),
+        "expected independent ESP mounted at /boot in /proc/mounts, got:\n{mounts}"
+    );
+    let _ = vfs::now_or_never(primary.close_clean_with_prune())
+        .unwrap()
+        .unwrap();
+    drop(primary);
+
+    // Seed an alternate self-contained volume with its own `/opt/custom-init` WASM binary.
+    let mut alt = vfs::now_or_never(TwoStageBoot::new_cowfs_root(
+        "inst-esp-alt",
+        BootProfile::default(),
+        release.clone(),
+        Rc::clone(&head),
+        Rc::clone(&pack),
+        blobs.clone(),
+        Rc::clone(&clk),
+        || "vol-esp-alt".to_string(),
+    ))
+    .unwrap()
+    .unwrap();
+    vfs::now_or_never(alt.mkdir_sudo("/opt", 0o755))
+        .unwrap()
+        .unwrap();
+    vfs::now_or_never(alt.write_file_sudo("/opt/custom-init", b"\0asm\x01\x00\x00\x00", 0o755))
+        .unwrap()
+        .unwrap();
+    vfs::now_or_never(alt.write_file_sudo("/etc/alt-marker", b"alt-root\n", 0o644))
+        .unwrap()
+        .unwrap();
+    vfs::now_or_never(alt.sync_fs()).unwrap().unwrap();
+    // Write a custom BLS entry on the independent `/boot` ESP selecting `vol-esp-alt` RO,
+    // `os.usr=none`, and `init=/opt/custom-init`, plus set `/boot/loader/oneshot`.
+    let custom_entry = concat!(
+        "title Alt Self-Contained Root\n",
+        "version 2.0.0-os\n",
+        "linux /boot/vmlinuz-os-wasm\n",
+        "options root=cowfs:UUID=vol-esp-alt ro os.usr=none init=/opt/custom-init quiet\n",
+    );
+    vfs::now_or_never(alt.write_file_sudo(
+        "/boot/loader/entries/alt-custom.conf",
+        custom_entry.as_bytes(),
+        0o644,
+    ))
+    .unwrap()
+    .unwrap();
+    vfs::now_or_never(alt.write_file_sudo(
+        "/boot/loader/oneshot",
+        b"alt-custom.conf\n",
+        0o644,
+    ))
+    .unwrap()
+    .unwrap();
+    vfs::now_or_never(alt.esp_cowfs().unwrap().commit_tx_group())
+        .unwrap()
+        .unwrap();
+
+    // 2. While `alt` holds the exclusive ESP lock, a concurrent boot sees RO ESP and MUST FAIL
+    //    CLOSED (`Stage1Recovery` with `EROFS`) instead of booting with an unconsumed oneshot!
+    let ro_oneshot_boot = vfs::now_or_never(TwoStageBoot::new_cowfs_root(
+        "inst-ro-oneshot",
+        BootProfile {
+            version: BOOT_PROFILE_VERSION,
+            root: RootSpec::CowFs {
+                volume_uuid: Some("vol-esp-primary".to_string()),
+                writer_mode: BootWriterMode::ForkOnBusy,
+            },
+            default_user: "user".to_string(),
+            generation: None,
+            recovery: false,
+            pending_provision: false,
+        },
+        release.clone(),
+        Rc::clone(&head),
+        Rc::clone(&pack),
+        blobs.clone(),
+        Rc::clone(&clk),
+        || panic!("must not format on RO oneshot failure"),
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(ro_oneshot_boot.stage(), BootStage::Stage1Recovery);
+    match &ro_oneshot_boot.recovery().unwrap().reason {
+        RecoveryReason::IoError { errno, .. } => assert_eq!(errno, "EROFS"),
+        other => panic!("expected IoError(EROFS) on RO oneshot consumption, got {other:?}"),
+    }
+    drop(ro_oneshot_boot);
+
+    // Release the exclusive ESP lock from `alt`.
+    let _ = vfs::now_or_never(alt.close_clean_with_prune())
+        .unwrap()
+        .unwrap();
+    drop(alt);
+
+    // 3. Now rebooting with `BootProfile` still pointing at `vol-esp-primary` MUST honor the ESP
+    //    oneshot entry `alt-custom.conf`: boots `vol-esp-alt` RO, skips `/usr` DDI (`os.usr=none`),
+    //    execs `/sbin/custom-init` as PID 1, and consumes `/boot/loader/oneshot`!
+    let mut custom_boot = vfs::now_or_never(TwoStageBoot::new_cowfs_root(
+        "inst-custom-oneshot",
+        BootProfile {
+            version: BOOT_PROFILE_VERSION,
+            root: RootSpec::CowFs {
+                volume_uuid: Some("vol-esp-primary".to_string()),
+                writer_mode: BootWriterMode::ForkOnBusy,
+            },
+            default_user: "user".to_string(),
+            generation: None,
+            recovery: false,
+            pending_provision: false,
+        },
+        release,
+        Rc::clone(&head),
+        Rc::clone(&pack),
+        blobs,
+        clk,
+        || panic!("must not format"),
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(custom_boot.stage(), BootStage::Stage2);
+    assert_eq!(custom_boot.pid1_snapshot().path, "/opt/custom-init");
+    assert_eq!(
+        custom_boot.active_boot_entry().unwrap().entry_id,
+        "alt-custom.conf"
+    );
+    assert!(custom_boot.active_boot_entry().unwrap().oneshot_used);
+    assert_eq!(
+        vfs::now_or_never(custom_boot.read_file("/etc/alt-marker"))
+            .unwrap()
+            .unwrap(),
+        b"alt-root\n"
+    );
+    assert_eq!(
+        vfs::now_or_never(custom_boot.write_file("/home/user/ro-deny", b"x", 0o644)).unwrap(),
+        Err(Errno::EROFS)
+    );
+    let custom_mounts = String::from_utf8(
+        vfs::now_or_never(custom_boot.read_file("/proc/mounts"))
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !custom_mounts.contains(" /usr image "),
+        "os.usr=none must skip mounting Release v2 /usr DDI, got:\n{custom_mounts}"
+    );
+    assert_eq!(
+        vfs::now_or_never(custom_boot.stat("/boot/loader/oneshot", false)).unwrap(),
+        Err(Errno::ENOENT)
+    );
+    let _ = vfs::now_or_never(custom_boot.close_clean_with_prune())
         .unwrap()
         .unwrap();
 }

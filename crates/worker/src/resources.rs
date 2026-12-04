@@ -11,6 +11,8 @@ type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct IoRequest {
+    #[serde(default)]
+    pub batch_id: Option<String>,
     pub ns: String,
     pub token: String,
     #[serde(default)]
@@ -19,6 +21,13 @@ pub struct IoRequest {
     pub pid: Option<u32>,
     pub write: bool,
     pub bytes: u64,
+    /// True when settling bytes that were already admitted and delivered (e.g., overlay relay
+    /// teardown/retry). Settlement must succeed durably and idempotently even if the credential
+    /// or instance lease expired after admission.
+    #[serde(default)]
+    pub settle_admitted: bool,
+    #[serde(default)]
+    pub instance_id: Option<String>,
 }
 
 pub async fn io(
@@ -38,12 +47,15 @@ pub async fn io(
     checked_io(
         env,
         IoRequest {
+            batch_id: None,
             ns,
             token,
             token_is_hash: false,
             pid,
             write,
             bytes,
+            settle_admitted: false,
+            instance_id: None,
         },
     )
     .await

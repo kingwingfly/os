@@ -114,6 +114,9 @@ const WRITING: &[&str] = &[
     "mount",
     "umount",
     "bootctl",
+    "os-strap",
+    "reboot",
+    "poweroff",
     "cryptsetup",
     "chroot",
     "switch_root",
@@ -184,6 +187,10 @@ pub const UTILITIES: &[&str] = &[
     "findmnt",
     "mountctl",
     "bootctl",
+    "os-strap",
+    "genfstab",
+    "reboot",
+    "poweroff",
     "cryptsetup",
     "chroot",
     "switch_root",
@@ -232,75 +239,49 @@ pub fn image(name: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use regex::Regex;
+    use std::collections::BTreeSet;
+
     #[test]
-    fn the_list_is_the_binary_s() {
-        let main = include_str!("../../coreutils/src/main.rs");
-        let listed = main
-            .split("pub const UTILITIES: &[&str] = &[")
-            .nth(1)
-            .and_then(|rest| rest.split("];").next())
+    fn release_multicall_links_match_the_built_applets() {
+        let coreutils = include_str!("../../coreutils/src/main.rs");
+        let (_, table) = coreutils
+            .split_once("pub const UTILITIES: &[&str] = &[")
             .unwrap();
-        let built: Vec<&str> = listed
-            .split(',')
-            .map(|name| name.trim().trim_matches('"'))
-            .filter(|name| !name.is_empty())
+        let (table, _) = table.split_once("];").unwrap();
+        let quoted = Regex::new(r#""([a-z0-9_.-]+)""#).unwrap();
+        let built: Vec<_> = quoted
+            .captures_iter(table)
+            .map(|c| c.get(1).unwrap().as_str())
             .collect();
-        assert_eq!(built, super::PROGRAMS);
-        assert_eq!(super::program("cut"), Some("cut"));
-        assert_eq!(super::program("zip"), None);
-    }
+        assert_eq!(built, PROGRAMS);
 
-    #[test]
-    fn mount_and_chroot_utilities_are_registered_and_classified() {
-        for util in ["mount", "umount", "findmnt", "chroot"] {
-            assert!(super::UTILITIES.contains(&util), "missing {util}");
-            assert_eq!(super::image(util), Some("utilities"));
-        }
-        assert!(super::writes("mount"));
-        assert!(super::writes("umount"));
-        assert!(super::writes("chroot"));
-        assert!(!super::writes("findmnt"));
-    }
-
-    #[test]
-    fn stage1_boot_utilities_are_registered() {
-        for util in ["switch_root", "cowfsck", "mkfs.cowfs", "cowfs", "losetup"] {
-            assert!(super::UTILITIES.contains(&util), "missing {util}");
-            assert_eq!(super::image(util), Some("utilities"));
-        }
-        assert!(super::writes("switch_root"));
-        assert!(super::writes("mkfs.cowfs"));
-        assert!(super::writes("cowfs"));
-        assert!(!super::writes("cowfsck"));
-        assert!(!super::writes("losetup"));
-        assert_eq!(super::image("early_init"), Some("early_init"));
-    }
-
-    #[test]
-    fn local_account_and_service_utilities_are_registered() {
-        for util in ["su", "sudo", "passwd", "login", "newgrp", "service"] {
-            assert!(super::UTILITIES.contains(&util), "missing {util}");
-            assert_eq!(super::image(util), Some("utilities"));
-        }
-        assert!(super::writes("passwd"));
-        assert!(super::writes("service"));
-        assert!(super::writes("useradd"));
-        assert!(!super::writes("su"));
-        assert!(!super::writes("sudo"));
-    }
-
-    #[test]
-    fn service_daemon_images_are_registered() {
-        for daemon in [
-            "init",
-            "early_init",
-            "supervise",
-            "mountd",
-            "exportd",
-            "kubelet",
-            "netd",
+        // Release packaging links every entry in UTILITIES. Compare it with the names
+        // dispatched by the two multicall entry points, including grouped match arms.
+        let main = include_str!("../../utilities/src/main.rs");
+        let userland = include_str!("../../userland/src/lib.rs");
+        let mut dispatched = BTreeSet::new();
+        for (source, pattern) in [
+            (main, r#"if args\[0\] == ("[^"]+")"#),
+            (
+                main,
+                r#"matches!\(\s*args\[0\]\.as_str\(\),\s*((?:"[^"]+"(?:\s*\|\s*)?)+)"#,
+            ),
+            (userland, r#"(?m)^\s*("[^"]+") => [a-z]+::"#),
         ] {
-            assert_eq!(super::image(daemon), Some(daemon), "missing {daemon}");
+            for arm in Regex::new(pattern).unwrap().captures_iter(source) {
+                dispatched.extend(
+                    quoted
+                        .captures_iter(arm.get(1).unwrap().as_str())
+                        .map(|c| c.get(1).unwrap().as_str()),
+                );
+            }
+        }
+        assert_eq!(dispatched, UTILITIES.iter().copied().collect());
+        assert_eq!(dispatched.len(), UTILITIES.len(), "duplicate release link");
+        for name in dispatched {
+            assert_eq!(image(name), Some("utilities"), "release link for {name}");
         }
     }
 }

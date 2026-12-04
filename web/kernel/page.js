@@ -155,7 +155,10 @@ function createOverlayWebRtcPeer(role) {
 }
 globalThis.addEventListener('os:signal', ({ detail }) => { void kernelCall('deliver_signal', detail).catch(() => {}); });
 globalThis.addEventListener('os:changed', () => { void kernelCall('reconcile').catch(() => {}); });
-globalThis.addEventListener('os:login-changed', () => { void kernelCall('login_refresh').catch(() => {}); });
+globalThis.addEventListener('os:login-changed', event => {
+  if (event?.detail?.skipKernelRefresh) return;
+  void kernelCall('login_refresh').catch(() => {});
+});
 globalThis.addEventListener('pagehide', event => {
   // Preserve the mounted `os-cowfs` root across bfcache suspension (Codex Finding #16):
   // flush dirty writes without releasing the writer lock or closing the filesystem when

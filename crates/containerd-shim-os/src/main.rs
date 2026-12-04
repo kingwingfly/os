@@ -1,7 +1,7 @@
 //! `containerd-shim-os-v1` CLI implementing containerd's shim v2 bootstrap (`start` / `delete` /
 //! `-version` / `-info`) and TTRPC `Task` v2/v3 server daemon.
 
-use containerd_shim_os::shim::{OsShimService, ShimConfig};
+use containerd_shim_os::shim::{OsShimService, ShimConfig, unwind_all_work_root_mounts};
 use containerd_shim_os::task_proto::{DeleteResponse, Timestamp};
 use containerd_shim_os::ttrpc::{
     ensure_private_shim_runtime_dir, serve_ttrpc_unix, validate_safe_socket_path,
@@ -9,7 +9,6 @@ use containerd_shim_os::ttrpc::{
 use containerd_shim_os::{RUNTIME_NAME, SHIM_VERSION};
 use sha2::{Digest, Sha256};
 use std::io::Write;
-use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -22,6 +21,8 @@ struct CliArgs {
     bundle: Option<PathBuf>,
     socket: Option<PathBuf>,
     csi_state: Option<PathBuf>,
+    address: Option<String>,
+    publish_binary: Option<PathBuf>,
     serve: bool,
     version: bool,
     info: bool,
@@ -35,6 +36,8 @@ fn parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, S
         bundle: None,
         socket: None,
         csi_state: std::env::var_os("OS_CSI_NODE_STATE").map(PathBuf::from),
+        address: None,
+        publish_binary: None,
         serve: false,
         version: false,
         info: false,
@@ -65,10 +68,11 @@ fn parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, S
             "-id" | "--id" => {
                 args.id = take_val("-id")?;
             }
-            "-address" | "--address" | "-publish-binary" | "--publish-binary" => {
-                if inline_val.is_none() {
-                    let _ = it.next();
-                }
+            "-address" | "--address" => {
+                args.address = Some(take_val("-address")?);
+            }
+            "-publish-binary" | "--publish-binary" => {
+                args.publish_binary = Some(PathBuf::from(take_val("-publish-binary")?));
             }
             "-bundle" | "--bundle" => {
                 args.bundle = Some(PathBuf::from(take_val("-bundle")?));
@@ -178,6 +182,7 @@ fn run_start(args: &CliArgs) -> Result<(), String> {
     }
     validate_safe_socket_path(&sock_path)
         .map_err(|e| format!("invalid socket path {}: {e}", sock_path.display()))?;
+    drop(os_csi::grpc_unix::SocketOwner::acquire(&sock_path).map_err(|e| e.to_string())?);
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let mut cmd = Command::new(exe);
     cmd.arg("-serve")
@@ -194,6 +199,12 @@ fn run_start(args: &CliArgs) -> Result<(), String> {
     if let Some(st) = &args.csi_state {
         cmd.arg("-csi-state").arg(st);
     }
+    if let Some(addr) = &args.address {
+        cmd.arg("-address").arg(addr);
+    }
+    if let Some(pb) = &args.publish_binary {
+        cmd.arg("-publish-binary").arg(pb);
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -206,8 +217,31 @@ fn run_start(args: &CliArgs) -> Result<(), String> {
         if let Ok(Some(status)) = child.try_wait() {
             return Err(format!("shim daemon exited prematurely with {status}"));
         }
-        if std::os::unix::net::UnixStream::connect(&sock_path).is_ok() {
-            break;
+        if let Ok(stream) = std::os::unix::net::UnixStream::connect(&sock_path) {
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+                let mut peer = std::mem::MaybeUninit::<libc::ucred>::uninit();
+                let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+                if unsafe {
+                    libc::getsockopt(
+                        stream.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_PEERCRED,
+                        peer.as_mut_ptr().cast(),
+                        &mut len,
+                    )
+                } == 0
+                    && unsafe { peer.assume_init() }.pid as u32 == child.id()
+                {
+                    break;
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                drop(stream);
+                break;
+            }
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
@@ -233,11 +267,9 @@ fn run_delete(args: &CliArgs) -> Result<(), String> {
     };
     validate_safe_socket_path(&sock_path)
         .map_err(|e| format!("refusing unsafe socket path {}: {e}", sock_path.display()))?;
-    if let Ok(meta) = std::fs::symlink_metadata(&sock_path)
-        && meta.file_type().is_socket()
-    {
-        let _ = std::fs::remove_file(&sock_path);
-    }
+    let mut owner =
+        os_csi::grpc_unix::SocketOwner::acquire(&sock_path).map_err(|e| e.to_string())?;
+    owner.remove_if_owned().map_err(|e| e.to_string())?;
     let work_root = derive_work_root(
         &args.namespace,
         &args.id,
@@ -248,7 +280,9 @@ fn run_delete(args: &CliArgs) -> Result<(), String> {
         && !meta.file_type().is_symlink()
         && meta.file_type().is_dir()
     {
-        let _ = std::fs::remove_dir_all(&work_root);
+        // CLOUD2-P1-17: Unwind any persisted snapshotter rootfs mounts before removing work_root.
+        unwind_all_work_root_mounts(&work_root)?;
+        std::fs::remove_dir_all(&work_root).map_err(|e| format!("remove work directory: {e}"))?;
     }
 
     let now_ns = SystemTime::now()
@@ -294,23 +328,28 @@ fn run_serve(args: &CliArgs) -> Result<(), String> {
     let local = tokio::task::LocalSet::new();
     let res = local.block_on(&rt, async move {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let sig_tx = shutdown_tx.clone();
-        tokio::task::spawn_local(async move {
-            let _ = tokio::signal::ctrl_c().await;
-            let _ = sig_tx.send(true);
-        });
         let svc = Arc::new(OsShimService::new(
             ShimConfig {
                 namespace: args.namespace.clone(),
                 csi_node_state_dir: args.csi_state.clone(),
                 cni_state_dir: std::env::var_os("OS_CNI_STATE").map(PathBuf::from),
+                cni_tenant: std::env::var("OS_CNI_TENANT").ok(),
                 work_root: work_root.clone(),
+                containerd_address: args.address.clone(),
+                publish_binary: args.publish_binary.clone(),
+                event_publisher: None,
             },
             shutdown_tx,
         ));
-        let serve_res = serve_ttrpc_unix(sock_path, svc, shutdown_rx).await;
-        let _ = std::fs::remove_dir_all(&work_root);
-        serve_res
+        let signals = svc.clone();
+        tokio::task::spawn_local(async move {
+            if tokio::signal::ctrl_c().await.is_ok()
+                && let Err(e) = signals.shutdown().await
+            {
+                eprintln!("shim shutdown failed: {e}");
+            }
+        });
+        serve_ttrpc_unix(sock_path, svc, shutdown_rx).await
     });
     res.map_err(|e| format!("ttrpc server: {e}"))
 }
@@ -361,6 +400,7 @@ mod tests {
             "--socket=unix:///tmp/test.sock".to_string(),
             "-csi-state=/var/lib/csi".to_string(),
             "-address=/run/containerd/containerd.sock".to_string(),
+            "-publish-binary=/usr/bin/containerd".to_string(),
             "start".to_string(),
         ])
         .unwrap();
@@ -369,6 +409,14 @@ mod tests {
         assert_eq!(parsed.bundle, Some(PathBuf::from("/var/run/bundle")));
         assert_eq!(parsed.socket, Some(PathBuf::from("/tmp/test.sock")));
         assert_eq!(parsed.csi_state, Some(PathBuf::from("/var/lib/csi")));
+        assert_eq!(
+            parsed.address.as_deref(),
+            Some("/run/containerd/containerd.sock")
+        );
+        assert_eq!(
+            parsed.publish_binary,
+            Some(PathBuf::from("/usr/bin/containerd"))
+        );
         assert_eq!(parsed.subcommand.as_deref(), Some("start"));
     }
 }

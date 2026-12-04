@@ -1,16 +1,16 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { rm, mkdir, readFile, writeFile, readdir, stat, realpath } from 'node:fs/promises';
-import { resolve, dirname, join, relative, isAbsolute } from 'node:path';
+import { resolve, dirname, join, relative, isAbsolute, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import binaryen from 'binaryen';
 import { build } from 'esbuild';
 import { LOCAL_FORMAT, transformImage } from '../web/kernel/transform.js';
 const { values } = parseArgs({ options: { content: { type: 'string' }, 'out-dir': { type: 'string' }, 'web-only': { type: 'boolean' } } });
 const caller = process.cwd();
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const out = resolve(caller, values['out-dir'] || join(root, 'dist'));
+const webOnly = values['web-only'] === true;
 const configPath = values.content && resolve(caller, values.content);
 process.chdir(root);
 const config = configPath ? JSON.parse(await readFile(configPath, 'utf8')) : {};
@@ -18,10 +18,13 @@ const branding = { name: 'OS', subtitle: '', heading: 'Your OS, in the browser.'
 for (const value of Object.values(branding)) if (typeof value !== 'string') throw new Error('Branding values must be strings');
 const games = {};
 let assets;
+function containsPath(directory, path) {
+  const rel = relative(directory, path);
+  return rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel);
+}
 if (config.assets) {
   assets = await realpath(resolve(dirname(configPath), config.assets));
-  const overlap = relative(assets, out);
-  if (!overlap.startsWith('..') && !isAbsolute(overlap)) throw new Error('Output directory cannot be inside the content assets directory');
+  if (containsPath(assets, out)) throw new Error('Output directory cannot be inside the content assets directory');
 }
 for (const [entry, path] of Object.entries(config.games || {})) {
   if (!assets || typeof path !== 'string' || !/^[a-zA-Z0-9_./-]+\.html$/.test(path) || path.startsWith('/') || path.split('/').includes('..')) throw new Error('Game entries must be relative HTML paths inside content assets');
@@ -31,7 +34,6 @@ for (const [entry, path] of Object.entries(config.games || {})) {
   Object.defineProperty(games, entry, { value: '/content/' + path, enumerable: true });
 }
 const run = (command, args) => execFileSync(command, args, { stdio: 'inherit' });
-const target = JSON.parse(execFileSync('cargo', ['metadata', '--format-version', '1', '--no-deps'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] })).target_directory;
 const copy = async (from, to) => writeFile(to, await readFile(from));
 const fileVersion = async relPath => createHash('sha256').update(await readFile(join(out, relPath))).digest('hex').slice(0, 16);
 async function copyTree(from, to) {
@@ -42,37 +44,158 @@ async function copyTree(from, to) {
     else await copy(join(from, item.name), join(to, item.name));
   }
 }
-await mkdir(join(out, 'pkg'), { recursive: true });
-run('cargo', ['build', '--locked', '-p', 'os-ui', '--target', 'wasm32-unknown-unknown', '--release']);
-run('wasm-bindgen', ['--target', 'web', '--out-dir', join(out, 'pkg'), '--out-name', 'frontend', join(target, 'wasm32-unknown-unknown/release/os_ui.wasm')]);
-// Pin frontend.js -> frontend_bg.wasm by content hash so a browser or proxy cache can never
-// pair a freshly fetched JS glue file with a stale cached Wasm binary (WebAssembly.LinkError).
-const frontendWasmV = await fileVersion('pkg/frontend_bg.wasm');
-const frontendJsPath = join(out, 'pkg/frontend.js');
-const frontendJsSrc = await readFile(frontendJsPath, 'utf8');
-const patchedFrontendJs = frontendJsSrc.replace(
-  "new URL('frontend_bg.wasm', import.meta.url)",
-  `new URL('frontend_bg.wasm?v=${frontendWasmV}', import.meta.url)`,
-);
-if (patchedFrontendJs === frontendJsSrc) {
-  throw new Error('Expected frontend.js to reference frontend_bg.wasm via import.meta.url');
-}
-await writeFile(frontendJsPath, patchedFrontendJs);
-const frontendJsV = await fileVersion('pkg/frontend.js');
-// The preview workers, started by the page when a preview first needs one: PDF pages, archive
-// listings, Mermaid diagrams, and code highlighted in four groups of languages, as
-// crates/preview/src/lib.rs names their loaders. Each feature set builds on its own, so a worker
-// links only its own engine.
-for (const [feature, profile, bins] of [
+const serviceBins = ['supervise', 'init', 'early_init', 'mountd', 'exportd', 'kubelet', 'netd', 'compositor', 'desktop-shell', 'greeter', 'gui-sample-doc', 'gui-sample-pixel', 'osh', 'terminal', 'files', 'mounts', 'settings', 'editor', 'preview', 'present-app'];
+const systemAssets = ['coreutils', 'utilities', 'dash', ...serviceBins.filter(name => name !== 'early_init')]
+  .map(name => `/usr/bin/${name}.wasm`);
+const previews = [
   ['pdf', 'release', ['preview_pdf']],
   ['archive', 'release', ['preview_archive']],
   ['diagram', 'size', ['preview_diagram']],
   ['code', 'release', ['preview_code_web', 'preview_code_systems', 'preview_code_apps', 'preview_code_scripts']],
-]) {
-  run('cargo', ['build', '--locked', '-p', 'os-preview', '--target', 'wasm32-unknown-unknown', '--profile', profile, '--features', feature + ',worker', ...bins.flatMap(bin => ['--bin', bin])]);
+];
+
+async function collectRelFiles(base, current = base, outList = []) {
+  for (const item of await readdir(current, { withFileTypes: true })) {
+    const full = join(current, item.name);
+    const rel = relative(base, full).split(sep).join('/');
+    if (current === base && (item.name === 'boot' || item.name === 'build-provenance.json')) continue;
+    if (item.isSymbolicLink()) throw new Error(`Refusing to modify symlink in output directory: ${rel}`);
+    if (item.isDirectory()) await collectRelFiles(base, full, outList);
+    else if (item.isFile()) outList.push(rel);
+    else throw new Error(`Refusing to modify special file in output directory: ${rel}`);
+  }
+  return outList;
+}
+async function pruneEmptyDirs(base, current = base) {
+  for (const item of await readdir(current, { withFileTypes: true })) {
+    if (current === base && item.name === 'boot') continue;
+    if (!item.isDirectory() || item.isSymbolicLink()) continue;
+    const full = join(current, item.name);
+    await pruneEmptyDirs(base, full);
+    const left = await readdir(full);
+    if (left.length === 0) await rm(full, { recursive: true, force: true });
+  }
+}
+async function cleanOwnedOutput(dir, keepSet = new Set()) {
+  const entries = await readdir(dir, { withFileTypes: true });
+  const nonBoot = entries.filter(e => e.name !== 'boot');
+  if (nonBoot.length === 0) return;
+  const provPath = join(dir, 'build-provenance.json');
+  let record;
+  try {
+    const info = await stat(provPath);
+    if (!info.isFile()) throw new Error('not a regular file');
+    record = JSON.parse(await readFile(provPath, 'utf8'));
+  } catch {
+    throw new Error(`Refusing to overwrite non-empty output directory without valid build-provenance.json: ${dir}`);
+  }
+  if (!record || record.format !== 'os.build' || record.version !== 1 || !record.files || typeof record.files !== 'object' || Array.isArray(record.files)) {
+    throw new Error(`Refusing to overwrite non-empty output directory with invalid build-provenance.json: ${dir}`);
+  }
+  const existing = await collectRelFiles(dir);
+  for (const rel of existing) {
+    if (!Object.hasOwn(record.files, rel)) {
+      throw new Error(`Refusing to delete unowned file in output directory: ${rel}`);
+    }
+  }
+  await rm(provPath, { force: true });
+  for (const rel of existing) {
+    if (keepSet.has(rel)) continue;
+    await rm(join(dir, rel), { force: true });
+  }
+  await pruneEmptyDirs(dir);
+}
+
+if (webOnly) {
+  const required = [
+    'pkg/frontend.js', 'pkg/frontend_bg.wasm', 'client_kernel.js', 'client_kernel_bg.wasm',
+    'usr/bin/early_init.wasm', ...systemAssets.flatMap(asset => [asset.slice(1), asset.slice(1) + '.rv1']),
+    ...previews.flatMap(([, , bins]) => bins.flatMap(bin => [bin + '.js', bin + '_bg.wasm'])),
+  ];
+  for (const asset of required) {
+    const info = await stat(join(out, asset)).catch(err => {
+      if (err.code !== 'ENOENT') throw err;
+      return null;
+    });
+    if (!info?.isFile() || !info.size) {
+      throw new Error(`Missing prebuilt artifact ${asset} in ${out}. Run a full build before --web-only.`);
+    }
+  }
+  const destination = await realpath(out);
+  for (const dir of ['chunks', 'content']) {
+    const path = join(destination, dir);
+    if ([assets, configPath].some(input => input && containsPath(path, input))) {
+      throw new Error('Build output would overwrite content inputs');
+    }
+  }
+  const hasProv = await stat(join(out, 'build-provenance.json')).then(s => s.isFile()).catch(() => false);
+  if (hasProv) {
+    await cleanOwnedOutput(out, new Set(required));
+  } else {
+    for (const dir of ['chunks', 'content']) await rm(join(out, dir), { recursive: true, force: true });
+  }
+} else {
+  await mkdir(out, { recursive: true });
+  const destination = await realpath(out);
+  for (const input of [root, assets, configPath].filter(Boolean)) {
+    if (containsPath(destination, await realpath(input))) {
+      throw new Error('Build output would overwrite source inputs');
+    }
+  }
+  if (containsPath(root, destination) && await stat(join(root, '.git')).catch(() => null)) {
+    const repoPath = relative(root, destination);
+    if (containsPath(join(root, '.git'), destination) || execFileSync('git', ['ls-files', '--', repoPath]).length) {
+      throw new Error('Build output would overwrite version-controlled sources');
+    }
+  }
+  await cleanOwnedOutput(out);
+  const target = JSON.parse(execFileSync('cargo', ['metadata', '--format-version', '1', '--no-deps'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] })).target_directory;
+  await mkdir(join(out, 'pkg'), { recursive: true });
+  run('cargo', ['build', '--locked', '-p', 'os-ui', '--target', 'wasm32-unknown-unknown', '--release']);
+  run('wasm-bindgen', ['--target', 'web', '--out-dir', join(out, 'pkg'), '--out-name', 'frontend', join(target, 'wasm32-unknown-unknown/release/os_ui.wasm')]);
+  // Pin frontend.js -> frontend_bg.wasm by content hash so a browser or proxy cache can never
+  // pair a freshly fetched JS glue file with a stale cached Wasm binary (WebAssembly.LinkError).
+  const frontendWasmV = await fileVersion('pkg/frontend_bg.wasm');
+  const frontendJsPath = join(out, 'pkg/frontend.js');
+  const frontendJsSrc = await readFile(frontendJsPath, 'utf8');
+  const patchedFrontendJs = frontendJsSrc.replace(
+    "new URL('frontend_bg.wasm', import.meta.url)",
+    `new URL('frontend_bg.wasm?v=${frontendWasmV}', import.meta.url)`,
+  );
+  if (patchedFrontendJs === frontendJsSrc) {
+    throw new Error('Expected frontend.js to reference frontend_bg.wasm via import.meta.url');
+  }
+  await writeFile(frontendJsPath, patchedFrontendJs);
+
+  for (const [feature, profile, bins] of previews) {
+    run('cargo', ['build', '--locked', '-p', 'os-preview', '--target', 'wasm32-unknown-unknown', '--profile', profile, '--features', feature + ',worker', ...bins.flatMap(bin => ['--bin', bin])]);
+    for (const bin of bins) {
+      run('wasm-bindgen', ['--target', 'no-modules', '--no-typescript', '--out-dir', out, '--out-name', bin, join(target, 'wasm32-unknown-unknown', profile, bin + '.wasm')]);
+    }
+  }
+  run('cargo', ['build', '--locked', '--release', '--target', 'wasm32-wasip1', '--manifest-path', 'crates/coreutils/Cargo.toml', '--target-dir', join(target, 'coreutils')]);
+  await mkdir(join(out, 'usr/bin'), { recursive: true });
+  await copy(join(target, 'coreutils/wasm32-wasip1/release/coreutils.wasm'), join(out, 'usr/bin/coreutils.wasm'));
+  run('cargo', ['build', '--locked', '--release', '--target', 'wasm32-wasip1', '-p', 'os-utilities']);
+  await copy(join(target, 'wasm32-wasip1/release/utilities.wasm'), join(out, 'usr/bin/utilities.wasm'));
+  run('cargo', ['build', '--locked', '--release', '--target', 'wasm32-wasip1', '-p', 'os-services']);
+  for (const name of serviceBins) {
+    await copy(join(target, `wasm32-wasip1/release/${name}.wasm`), join(out, `usr/bin/${name}.wasm`));
+  }
+  run(process.execPath, ['scripts/build-shell.mjs', '--out-dir', out]);
+  run('cargo', ['build', '--locked', '-p', 'os-client-kernel', '--target', 'wasm32-unknown-unknown', '--release']);
+  run('wasm-bindgen', ['--target', 'no-modules', '--no-typescript', '--out-dir', out, '--out-name', 'client_kernel', join(target, 'wasm32-unknown-unknown/release/os_client_kernel.wasm')]);
+
+  const { default: binaryen } = await import('binaryen');
+  for (const asset of systemAssets) {
+    const raw = new Uint8Array(await readFile(join(out, asset)));
+    const rv1 = await transformImage(binaryen, raw, 'resources-v1');
+    await writeFile(join(out, asset + '.rv1'), rv1);
+  }
+}
+const frontendJsV = await fileVersion('pkg/frontend.js');
+for (const [, , bins] of previews) {
   for (const bin of bins) {
-    run('wasm-bindgen', ['--target', 'no-modules', '--no-typescript', '--out-dir', out, '--out-name', bin, join(target, 'wasm32-unknown-unknown', profile, bin + '.wasm')]);
-    // A worker whose code cannot load or start says so, as the failure of its being ready.
     await writeFile(join(out, bin + '_loader.js'), `importScripts('./${bin}.js');wasm_bindgen('./${bin}_bg.wasm').catch(e=>postMessage([0,false,String(e&&e.message||e)]));\n`);
   }
 }
@@ -94,30 +217,10 @@ await build({ absWorkingDir: root, entryPoints: { 'netd-host': 'web/kernel/netd-
 await build({ absWorkingDir: root, entryPoints: { 'ws-host': 'web/kernel/ws-host.js' }, external: ['node:*'], bundle: true, format: 'esm', outdir: out, minify: true });
 const wsHostV = await fileVersion('ws-host.js');
 await build({ absWorkingDir: root, entryPoints: { 'overlay-transport': 'web/kernel/overlay-transport.js' }, external: ['node:*'], bundle: true, format: 'esm', outdir: out, minify: true });
-// Remove obsolete pre-overhaul compiler and server-lease init artifacts.
-for (const name of ['wasi-asyncify.js', 'binaryen.js', 'init-owner.js']) await rm(join(out, name), { force: true });
-// Build /usr/bin/*.wasm binaries first so their exact sizes and pre-transformed `.rv1` sidecars
-// can be embedded into `client-kernel.js`, `executor-host.js`, and `usr/manifest.json`.
-run('cargo', ['build', '--locked', '--release', '--target', 'wasm32-wasip1', '--manifest-path', 'crates/coreutils/Cargo.toml', '--target-dir', join(target, 'coreutils')]);
-await mkdir(join(out, 'usr/bin'), { recursive: true });
-await copy(join(target, 'coreutils/wasm32-wasip1/release/coreutils.wasm'), join(out, 'usr/bin/coreutils.wasm'));
-run('cargo', ['build', '--locked', '--release', '--target', 'wasm32-wasip1', '-p', 'os-utilities']);
-await copy(join(target, 'wasm32-wasip1/release/utilities.wasm'), join(out, 'usr/bin/utilities.wasm'));
-run('cargo', ['build', '--locked', '--release', '--target', 'wasm32-wasip1', '-p', 'os-services']);
-for (const name of ['supervise', 'init', 'early_init', 'mountd', 'exportd', 'kubelet', 'netd', 'compositor', 'desktop-shell', 'greeter', 'gui-sample-doc', 'gui-sample-pixel', 'osh', 'terminal', 'files', 'mounts', 'settings', 'editor', 'preview', 'present-app']) {
-  await copy(join(target, `wasm32-wasip1/release/${name}.wasm`), join(out, `usr/bin/${name}.wasm`));
-}
-run(process.execPath, ['scripts/build-shell.mjs', '--out-dir', out]);
-// Emit pre-transformed static `.rv1` sidecars alongside raw `/usr/bin/*.wasm` binaries so cold
-// browser contexts compile system tools directly without running Binaryen in-browser. Raw `.wasm`
-// binaries remain untouched for `/api/file`, inspection, and Release v2 packaging.
+// Digest the actual sidecars in both full and web-only builds.
 const transformedDigests = {};
-const systemAssets = ['coreutils', 'utilities', 'dash', 'supervise', 'init', 'mountd', 'exportd', 'kubelet', 'netd', 'compositor', 'desktop-shell', 'greeter', 'gui-sample-doc', 'gui-sample-pixel', 'osh', 'terminal', 'files', 'mounts', 'settings', 'editor', 'preview', 'present-app'].map(name => `/usr/bin/${name}.wasm`);
 for (const asset of systemAssets) {
-  const raw = new Uint8Array(await readFile(join(out, asset)));
-  const rv1 = await transformImage(binaryen, raw, 'resources-v1');
-  await writeFile(join(out, asset + '.rv1'), rv1);
-  transformedDigests[asset] = createHash('sha256').update(rv1).digest('hex');
+  transformedDigests[asset] = createHash('sha256').update(await readFile(join(out, asset + '.rv1'))).digest('hex');
 }
 const docAsset = '/usr/share/gui/samples/doc-view.json';
 await mkdir(dirname(join(out, docAsset)), { recursive: true });
@@ -206,8 +309,6 @@ await build({
 const executorHostV = await fileVersion('executor-host.js');
 // The client kernel (crates/client-kernel), a classic dedicated Worker: no-modules wasm-bindgen,
 // imported by web/kernel/client.js, with the page's protocol module bundled into the bridge.
-run('cargo', ['build', '--locked', '-p', 'os-client-kernel', '--target', 'wasm32-unknown-unknown', '--release']);
-run('wasm-bindgen', ['--target', 'no-modules', '--no-typescript', '--out-dir', out, '--out-name', 'client_kernel', join(target, 'wasm32-unknown-unknown/release/os_client_kernel.wasm')]);
 const clientKernelJsV = await fileVersion('client_kernel.js');
 const clientKernelWasmV = await fileVersion('client_kernel_bg.wasm');
 await build({
@@ -258,83 +359,7 @@ for (const name of ['index.html', 'console.html', 'login.html', 'shell.html', 'g
   }
   await writeFile(join(out, name), html);
 }
-await writeFile(join(out, 'offline-boot.html'), `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>OS Offline Boot (Release v2)</title><link rel="icon" href="data:,"></head>
-<body><pre id="status">Booting offline Release v2…</pre>
-<script src="./client_kernel.js"></script>
-<script type="module">
-import { createOfflineInstaller, registerOfflineServiceWorker } from './offline-installer.js';
-import { createImagePager } from './image-pager.js';
-const installer = createOfflineInstaller();
-const pager = createImagePager();
-globalThis.imageBlobRead = pager.imageBlobRead;
-globalThis.osOffline = { installer, pager, registerOfflineServiceWorker };
-const params = new URLSearchParams(location.search);
-function hexOf(buf) {
-  const bytes = new Uint8Array(buf);
-  let out = '';
-  for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, '0');
-  return out;
-}
-async function bootStage1() {
-  const statusEl = document.getElementById('status');
-  const state = await installer.getState();
-  if (!state.active) {
-    statusEl.textContent = 'No offline Release v2 installed.';
-    globalThis.__osOfflineBoot = { status: 'not-installed', state };
-    return;
-  }
-  const boot = await installer.beginOfflineBoot({ verifyAllBlobs: true });
-  const wasmUrl = '/boot/releases/' + boot.releaseId + '/assets' + boot.release.loader.client_kernel_wasm;
-  const wasmRes = await fetch(wasmUrl, { cache: 'no-store' });
-  if (!wasmRes.ok) {
-    await installer.abortOfflineBoot(boot.releaseId).catch(() => {});
-    throw new Error('Failed to load client kernel Wasm (HTTP ' + wasmRes.status + ')');
-  }
-  const wasmBytes = new Uint8Array(await wasmRes.arrayBuffer());
-  const actualWasmSha = hexOf(await crypto.subtle.digest('SHA-256', wasmBytes));
-  if (actualWasmSha !== boot.release.loader.client_kernel_sha256) {
-    await installer.abortOfflineBoot(boot.releaseId).catch(() => {});
-    throw new Error('Client kernel Wasm SHA-256 mismatch before instantiation.');
-  }
-  await wasm_bindgen({ module_or_path: wasmBytes });
-  const bundleSummary = wasm_bindgen.verify_release_v2_bundle(
-    boot.manifestText,
-    boot.signatureText,
-    boot.trustText,
-    boot.imagesRaw,
-    boot.sigsRaw,
-  );
-  if (params.get('simulate_crash') === '1') {
-    await installer.abortOfflineBoot(boot.releaseId);
-    const err = new Error('Simulated crash before markBootHealthy');
-    globalThis.__osOfflineBoot = { status: 'crashed', releaseId: boot.releaseId, rolledBack: boot.rolledBack, error: err.message };
-    statusEl.textContent = 'Boot crashed before markBootHealthy: ' + boot.releaseId;
-    return;
-  }
-  const stage1 = await wasm_bindgen.boot_stage1_initramfs(boot.imagesRaw[1]);
-  const healthyState = await installer.markBootHealthy(boot.releaseId);
-  globalThis.__osOfflineBoot = {
-    status: 'ready',
-    releaseId: boot.releaseId,
-    rolledBack: boot.rolledBack,
-    rolledBackFrom: boot.rolledBackFrom,
-    bundleSummary,
-    stage1,
-    pagerStats: pager.stats(),
-    state: healthyState,
-  };
-  statusEl.textContent = 'Stage 1 offline boot healthy: ' + boot.releaseId;
-}
-bootStage1().catch(err => {
-  globalThis.__osOfflineBoot = { status: 'error', error: String(err?.message ?? err) };
-  document.getElementById('status').textContent = 'Offline boot failed: ' + String(err?.message ?? err);
-  console.error(err);
-});
-</script></body></html>
-`);
 if (assets) await copyTree(assets, join(out, 'content'));
 await writeFile(join(out, 'os-config.json'), JSON.stringify({ branding, games }));
-await rm(join(out, 'terminal-config.json'), { force: true });
 console.log('OS built: ' + out);
 

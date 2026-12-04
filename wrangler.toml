@@ -14,7 +14,13 @@ class_name = "MountRelay"
 [build]
 command = "worker-build --release"
 cwd = "crates/worker"
-watch_dir = ["crates/worker/src", "crates/core/src"]
+watch_dir = [
+  "crates/abi/src", "crates/cloud-iam/src", "crates/cluster-state/src",
+  "crates/core/src", "crates/cowtree/src", "crates/gui-proto/src",
+  "crates/image/src", "crates/kernel/src", "crates/luks2/src",
+  "crates/net-policy/src", "crates/oci/src", "crates/sha256/src",
+  "crates/vfs/src", "crates/worker/src",
+]
 
 [assets]
 directory = "./dist"
@@ -52,7 +58,7 @@ class_name = "OsAuthority"
 tag = "v1-users-permissions"
 new_sqlite_classes = ["OsAuthority"]
 
-# Narrowed `Machine` Durable Object (machine.rs / procs.rs, MACHINE_SCHEMA_VERSION = 4):
+# Narrowed `Machine` Durable Object (machine.rs / procs.rs, MACHINE_SCHEMA_VERSION = 5):
 # `ServiceAuth v2` instance leases and scoped credentials, remote `io.max` accounting, and
 # `netd` outbound stream tickets/quotas (local process tables live in each instance's kernel).
 [[durable_objects.bindings]]

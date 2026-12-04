@@ -1,9 +1,16 @@
-import { verifyRelease, resolveOfflineInstalledRelease } from './release.js';
+import { asset, verifyRelease, resolveOfflineInstalledRelease } from './release.js';
 import { attachConsole, dimensions } from './kernel/page.js';
 import { createBootProfileStore } from './kernel/boot-profile.js';
 import { createCowfsStore } from './kernel/cowfs-store.js';
 import { createImagePager } from './kernel/image-pager.js';
 import { createOfflineInstaller, registerOfflineServiceWorker } from './kernel/offline-installer.js';
+import {
+  claimPid1Owner,
+  execPid1Boot,
+  isStage2AfterSwitchRoot,
+  releasePid1Owner,
+  waitForPid1BootHealthy,
+} from './kernel/stage1-boot.js';
 
 const IS_WORKER = typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScope;
 
@@ -36,6 +43,7 @@ if (IS_WORKER) {
   let pid1Owner = null;
   let pid1Ended = false;
   let pid1Error = '';
+  let pid1SwitchedToStage2 = false;
   let standaloneSessionId = '';
   const kernelId = self.crypto?.randomUUID?.() ?? `standalone-${Date.now()}-${Math.random()}`;
 
@@ -85,7 +93,10 @@ if (IS_WORKER) {
         }
         case 'reexec': {
           const image = JSON.parse(await kernel.reexec(args.pid, JSON.stringify(args.local ?? null), args.path, JSON.stringify(args.argv ?? []), JSON.stringify(args.env ?? []), args.cwd ?? '/', '', host));
-          if (args.pid === 1 && kernel.is_service_image(1, 'init')) await kernel.standalone_prepare_login();
+          if (args.pid === 1 && (isStage2AfterSwitchRoot(kernel, args.pid) || kernel.is_service_image(1, 'init'))) {
+            pid1SwitchedToStage2 = true;
+            if (kernel.is_service_image(1, 'init')) await kernel.standalone_prepare_login();
+          }
           if (kernel.is_service_image(args.pid, 'mountd')) await executorMod.ensureMountHost();
           return image;
         }
@@ -217,16 +228,20 @@ if (IS_WORKER) {
     pid1Job = null;
     pid1Promise = null;
     if (pid1Owner && kernel) {
-      try {
-        await kernel.machine_init_action(JSON.stringify({ op: 'release', owner: pid1Owner }), kernelId);
-      } catch { /* ignore */ }
+      await releasePid1Owner(kernel, kernelId, pid1Owner);
     }
     pid1Owner = null;
   }
 
   async function bootStandaloneOnKernel(bootProfile, bootArgs) {
     await stopStandalonePid1();
-    if (executorMod) await executorMod.resetMountHost();
+    if (executorMod) {
+      if (standaloneSessionId) {
+        await executorMod.endWorkspace(standaloneSessionId).catch(() => {});
+      }
+      await executorMod.resetMountHost();
+      await executorMod.reconcile().catch(() => {});
+    }
     if (kernel) {
       try { await kernel.close_clean_root(); } catch {}
     }
@@ -239,6 +254,7 @@ if (IS_WORKER) {
     pid1Owner = null;
     pid1Ended = false;
     pid1Error = '';
+    pid1SwitchedToStage2 = false;
     standaloneSessionId = '';
 
     const stage1Status = JSON.parse(await kernel.boot_stage1_standalone(
@@ -254,23 +270,21 @@ if (IS_WORKER) {
       return { status: stage1Status, bootHealthy: false, pagerStats: pager.stats() };
     }
 
-    // Codex Findings #2 & #10: execute real packaged Stage 1 `/init` (`early_init.wasm`) ->
-    // `/bin/switch_root` -> Stage 2 `/usr/bin/init` (`init.wasm`) as PID 1 through the executor
-    // preserving PID 1 & start time, and wait for PID 1 to write `/run/os/boot-healthy`!
-    const execUrl = new URL('/executor-host.js', self.location.href).href;
+    // Execute real packaged Stage 1 `/init` (`early_init.wasm`) -> `/bin/switch_root` ->
+    // Stage 2 `/usr/bin/init` (`init.wasm`) as PID 1 through the shared boot path, preserving
+    // PID 1 & start time, and wait for real Stage 2 PID 1 to write `/run/os/boot-healthy`!
+    const execUrl = new URL(asset('/executor-host.js'), self.location.href).href;
     executorMod ??= await import(/* @vite-ignore */ execUrl);
     const proof = randomHex32();
-    const inspected = JSON.parse(await kernel.machine_init_action(JSON.stringify({ op: 'inspect' }), kernelId));
-    const claimed = JSON.parse(await kernel.machine_init_action(
-      JSON.stringify({ op: 'claim', owner: { boot: inspected.boot, host: kernelId, proof, generation: inspected.generation } }),
-      kernelId,
-    ));
-    const owner = { boot: claimed.boot, host: kernelId, proof, generation: claimed.generation };
+    const { owner } = await claimPid1Owner(kernel, kernelId, proof);
     pid1Owner = owner;
     const token = randomHex32();
-    pid1Promise = executorMod.exec([['/init']], {
-      stdin: '',
-      prepare: async () => [{ ok: await self.kernelRequest('boot_init', { owner, token }) }],
+    pid1Promise = execPid1Boot({
+      exec: executorMod.exec,
+      kernelRequest: self.kernelRequest,
+      owner,
+      token,
+      stage1: true,
       onJob: job => { pid1Job = job; },
       onOutput: (fd, text) => {
         if (fd === 2) pid1Error = (pid1Error + text).slice(-4096);
@@ -284,21 +298,18 @@ if (IS_WORKER) {
       return { status: 1 };
     });
 
-    const deadline = Date.now() + 30_000;
-    let healthy = false;
-    while (Date.now() < deadline) {
-      if (pid1Ended) {
-        throw new Error(`PID 1 init exited prematurely before boot-healthy: ${pid1Error.trim() || 'exit'}`);
-      }
-      try {
-        await kernel.proc_statat(1, 0x7ffffffd, '/run/os/boot-healthy', true);
-        healthy = true;
-        break;
-      } catch {
-        await new Promise(r => setTimeout(r, 40));
-      }
+    const health = await waitForPid1BootHealthy({
+      kernel,
+      timeoutMs: 30_000,
+      pollMs: 40,
+      shouldStop: () => pid1Ended,
+      requireStage2: true,
+      isStage2Verified: () => pid1SwitchedToStage2,
+    });
+    if (pid1Ended) {
+      throw new Error(`PID 1 init exited prematurely before boot-healthy: ${pid1Error.trim() || 'exit'}`);
     }
-    if (!healthy) {
+    if (!health.healthy) {
       throw new Error(`Timed out waiting for PID 1 /usr/bin/init boot-healthy (${pid1Error.trim() || 'no stderr'})`);
     }
 
@@ -424,18 +435,22 @@ if (IS_WORKER) {
             const nextArgs = { ...lastBootArgs, bootOptsJson };
             result = await bootStandaloneOnKernel(lastBootArgs.bootProfile, nextArgs);
           } else {
+            if (bootOpts.cmdlineOverride) {
+              throw Object.assign(
+                new Error('Kernel cmdline override requires cross-origin isolation.'),
+                { errno: 'EOPNOTSUPP' },
+              );
+            }
             if (runtime && bootOpts.bootEntry) {
-              try {
-                await runtime.write_file(
-                  '/boot/loader/oneshot',
-                  new TextEncoder().encode(`${bootOpts.bootEntry}\n`),
-                  0o644,
-                  true,
-                );
-              } catch { /* best-effort */ }
+              await runtime.write_file(
+                '/boot/loader/oneshot',
+                new TextEncoder().encode(`${bootOpts.bootEntry}\n`),
+                0o644,
+                true,
+              );
             }
             if (runtime) {
-              try { await runtime.close_clean_with_prune(); } catch {}
+              await runtime.close_clean_with_prune();
             }
             runtime = await wasmBindgenCached.OfflineBootRuntime.boot(
               store,
@@ -733,7 +748,7 @@ async function runStandaloneOfflineBoot(params) {
     return typeof entry.options === 'string' ? entry.options.trim() : '';
   }
 
-  async function refreshBootMenu() {
+  async function refreshBootMenu({ autoOpen = true } = {}) {
     try {
       bootMenuData = await api.bootMenuInspect();
       const entries = bootMenuData?.entries ?? [];
@@ -741,7 +756,7 @@ async function runStandaloneOfflineBoot(params) {
       const idx = entries.findIndex(e => e.id === activeId);
       bootMenuSelectedIdx = idx >= 0 ? idx : 0;
       bootMenuCmdlineDraft = entryOptionsText(entries[bootMenuSelectedIdx]) || bootMenuData?.cmdline || '';
-      if (bootMenuData?.loader?.timeout === 'menu_force' || bootMenuData?.loader?.timeout === 'menu-force') {
+      if (autoOpen && (bootMenuData?.loader?.timeout === 'menu_force' || bootMenuData?.loader?.timeout === 'menu-force')) {
         bootMenuVisible = true;
       }
     } catch {
@@ -844,18 +859,21 @@ async function runStandaloneOfflineBoot(params) {
     }
 
     const actions = el('div', { className: 'standalone-actions' });
-    if (stage === 'stage2' && !closed) {
+    if (!closed && (stage === 'stage2' || bootMenuData)) {
       actions.append(el('button', {
         className: 'standalone-btn',
         type: 'button',
         'data-action': 'boot-menu',
         onClick: async () => {
-          if (!bootMenuVisible) await refreshBootMenu();
-          bootMenuVisible = !bootMenuVisible;
+          const nextVisible = !bootMenuVisible;
+          if (nextVisible) await refreshBootMenu({ autoOpen: false });
+          bootMenuVisible = nextVisible;
           bootMenuEditing = false;
           render();
         },
       }, bootMenuVisible ? 'Hide Boot Menu' : 'Boot Menu'));
+    }
+    if (stage === 'stage2' && !closed) {
       actions.append(el('button', {
         className: 'standalone-btn',
         type: 'button',
@@ -876,7 +894,7 @@ async function runStandaloneOfflineBoot(params) {
       }
     }
 
-    if (stage === 'stage2' && !closed && bootMenuVisible) {
+    if (!closed && bootMenuVisible && bootMenuData) {
       const entries = bootMenuData?.entries ?? [];
       const selected = entries[bootMenuSelectedIdx] ?? null;
       const menuBox = el('div', {
@@ -1155,8 +1173,8 @@ async function runStandaloneOfflineBoot(params) {
       await installer.markBootHealthy(boot.releaseId).catch(() => {});
     }
 
+    await refreshBootMenu();
     if (currentStatus.stage === 'stage2') {
-      await refreshBootMenu();
       transcriptLines.push(
         `[stage2] Ready on os-cowfs volume ${currentStatus.mounted_root.volume_uuid} (PID 1 = ${currentStatus.pid1.path}, started=${currentStatus.pid1.started})`,
       );

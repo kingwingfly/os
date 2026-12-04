@@ -63,7 +63,7 @@ pub fn org_tenant_name(org_slug: &str) -> String {
 
 /// Canonical `StorageVolume` volume ID for a `cowfs`-backed cloud sysroot.
 pub fn cowfs_volume_id_for(org_slug: &str, ns_slug: &str, sr_slug: &str) -> String {
-    format!("sr-{org_slug}-{ns_slug}-{sr_slug}")
+    format!("sr_{org_slug}_{ns_slug}_{sr_slug}")
 }
 
 /// Canonical `OsAuthority` Durable Object shard name for a `cloudfs`-backed cloud sysroot.
@@ -140,6 +140,16 @@ pub struct CreateSysrootReq {
     pub image_ref: Option<String>,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    /// Mark and prepare this sysroot as a bootable OS root (sets `os.bootable=true` & `os.usr=current`).
+    #[serde(default)]
+    pub bootable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateSysrootLabelsReq {
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,7 +211,18 @@ mod tests {
         assert_eq!(namespace_id_for("acme", "prod"), "ns:acme:prod");
         assert_eq!(sysroot_id_for("acme", "prod", "web"), "sr:acme:prod:web");
         assert_eq!(org_tenant_name("acme"), "org-acme");
-        assert_eq!(cowfs_volume_id_for("acme", "prod", "web"), "sr-acme-prod-web");
+        assert_eq!(
+            cowfs_volume_id_for("acme", "prod", "web"),
+            "sr_acme_prod_web"
+        );
+        assert_ne!(
+            cowfs_volume_id_for("a-b", "c", "d"),
+            cowfs_volume_id_for("a", "b-c", "d")
+        );
+        let max = "z".repeat(abi::sysroot::MAX_SLUG_LEN);
+        assert!(abi::auth_v2::valid_id(&cowfs_volume_id_for(
+            &max, &max, &max
+        )));
         assert_eq!(cloudfs_do_name(DEFAULT_SYSROOT_ID), "filesystem");
         assert_eq!(
             cloudfs_do_name("sr:acme:prod:shared"),

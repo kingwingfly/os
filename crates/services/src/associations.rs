@@ -50,8 +50,8 @@ pub struct ResolvedAssociation {
 pub enum AssociationsLoadOutcome {
     Loaded(AssociationsConfig),
     Missing,
-    ResetOlder(u32),
-    RefusedNewer(u32),
+    ResetOlder(u64),
+    RefusedNewer(u64),
 }
 
 /// Built-in default system association table (also written to `/usr/share/desktop/associations.json`).
@@ -123,20 +123,13 @@ pub fn parse_associations(bytes: &[u8]) -> AssociationsLoadOutcome {
     if bytes.len() > MAX_ASSOCIATIONS_BYTES {
         return AssociationsLoadOutcome::ResetOlder(0);
     }
-    let Ok(raw) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+    let Some(version) = crate::state_io::parse_json_schema_version(bytes) else {
         return AssociationsLoadOutcome::ResetOlder(0);
     };
-    let Some(version) = raw
-        .get("version")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok())
-    else {
-        return AssociationsLoadOutcome::ResetOlder(0);
-    };
-    if version > ASSOCIATIONS_VERSION {
+    if version > u64::from(ASSOCIATIONS_VERSION) {
         return AssociationsLoadOutcome::RefusedNewer(version);
     }
-    if version < ASSOCIATIONS_VERSION {
+    if version < u64::from(ASSOCIATIONS_VERSION) {
         return AssociationsLoadOutcome::ResetOlder(version);
     }
     match serde_json::from_slice::<AssociationsConfig>(bytes) {

@@ -259,6 +259,7 @@ fn encode_file_type(ft: FileType) -> u8 {
         FileType::Symlink => 3,
         FileType::CharDevice => 4,
         FileType::Socket => 5,
+        FileType::Fifo => 6,
     }
 }
 
@@ -269,6 +270,7 @@ fn decode_file_type(tag: u8) -> Result<FileType> {
         3 => Ok(FileType::Symlink),
         4 => Ok(FileType::CharDevice),
         5 => Ok(FileType::Socket),
+        6 => Ok(FileType::Fifo),
         _ => Err(Errno::EIO),
     }
 }

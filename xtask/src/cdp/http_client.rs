@@ -1,0 +1,1570 @@
+//! Zero-dependency HTTP/1.1 client (with cookie jar and streaming/aborted PUT),
+//! RFC 6455 WebSocket client, and Ed25519 JWT/JWK helpers over `std::net::TcpStream`.
+use super::{CdpError, Result};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
+use ed25519_dalek::{Signer, SigningKey};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::time::{Duration, Instant};
+
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedUrl {
+    scheme: String,
+    host: String,
+    port: u16,
+    path_and_query: String,
+}
+
+impl ParsedUrl {
+    fn parse(raw: &str) -> Result<Self> {
+        let (scheme, rest) = raw
+            .split_once("://")
+            .ok_or_else(|| CdpError::Message(format!("invalid URL (missing scheme): {raw}")))?;
+        let scheme = scheme.to_ascii_lowercase();
+        let default_port = match scheme.as_str() {
+            "http" | "ws" => 80,
+            "https" | "wss" => 443,
+            _ => {
+                return Err(CdpError::Message(format!(
+                    "unsupported URL scheme {scheme:?} in {raw}"
+                )));
+            }
+        };
+        let (authority, path_and_query) = match rest.find(['/', '?']) {
+            Some(idx) => {
+                let (auth, tail) = rest.split_at(idx);
+                let tail = tail.split('#').next().unwrap_or(tail);
+                if tail.starts_with('?') {
+                    (auth, format!("/{tail}"))
+                } else {
+                    (auth, tail.to_owned())
+                }
+            }
+            None => (rest.split('#').next().unwrap_or(rest), "/".to_owned()),
+        };
+        if authority.is_empty() {
+            return Err(CdpError::Message(format!("missing host in URL: {raw}")));
+        }
+        let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+            let (v6, tail) = after_open
+                .split_once(']')
+                .ok_or_else(|| CdpError::Message(format!("unclosed IPv6 host in {raw}")))?;
+            let port = if let Some(p) = tail.strip_prefix(':') {
+                p.parse::<u16>()
+                    .map_err(|_| CdpError::Message(format!("invalid port in {raw}")))?
+            } else if tail.is_empty() {
+                default_port
+            } else {
+                return Err(CdpError::Message(format!("invalid authority in {raw}")));
+            };
+            (format!("[{v6}]"), port)
+        } else if let Some((h, p)) = authority.rsplit_once(':') {
+            let port = p
+                .parse::<u16>()
+                .map_err(|_| CdpError::Message(format!("invalid port in {raw}")))?;
+            (h.to_owned(), port)
+        } else {
+            (authority.to_owned(), default_port)
+        };
+        Ok(Self {
+            scheme,
+            host,
+            port,
+            path_and_query,
+        })
+    }
+
+    fn host_header(&self) -> String {
+        let is_default = matches!(
+            (self.scheme.as_str(), self.port),
+            ("http" | "ws", 80) | ("https" | "wss", 443)
+        );
+        if is_default {
+            self.host.clone()
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+
+    fn connect_host(&self) -> &str {
+        self.host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(&self.host)
+    }
+
+    fn origin(&self) -> String {
+        let origin_scheme = match self.scheme.as_str() {
+            "ws" => "http",
+            "wss" => "https",
+            other => other,
+        };
+        format!("{origin_scheme}://{}", self.host_header())
+    }
+}
+
+fn connect_tcp(parsed: &ParsedUrl, timeout: Duration) -> Result<TcpStream> {
+    if matches!(parsed.scheme.as_str(), "https" | "wss") {
+        return Err(CdpError::Message(format!(
+            "pure-Rust TcpStream client only supports plain http/ws, got {}",
+            parsed.scheme
+        )));
+    }
+    let addrs: Vec<_> = (parsed.connect_host(), parsed.port)
+        .to_socket_addrs()
+        .map_err(|e| {
+            CdpError::Message(format!(
+                "resolve {}:{}: {e}",
+                parsed.connect_host(),
+                parsed.port
+            ))
+        })?
+        .collect();
+    if addrs.is_empty() {
+        return Err(CdpError::Message(format!(
+            "no addresses resolved for {}:{}",
+            parsed.connect_host(),
+            parsed.port
+        )));
+    }
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => {
+                stream.set_read_timeout(Some(timeout))?;
+                stream.set_write_timeout(Some(timeout))?;
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(CdpError::Io(last_err.unwrap_or_else(|| {
+        io::Error::new(io::ErrorKind::NotConnected, "failed to connect")
+    })))
+}
+
+#[derive(Debug, Clone)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub reason: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    pub fn ok(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
+    pub fn status(&self) -> u16 {
+        self.status
+    }
+
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn headers_all(&self, name: &str) -> Vec<&str> {
+        self.headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+            .collect()
+    }
+
+    pub fn body_bytes(&self) -> &[u8] {
+        &self.body
+    }
+
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    pub fn text_strict(&self) -> Result<String> {
+        String::from_utf8(self.body.clone())
+            .map_err(|e| CdpError::Message(format!("invalid UTF-8 response body: {e}")))
+    }
+
+    pub fn json(&self) -> Result<Value> {
+        serde_json::from_slice(&self.body).map_err(|e| {
+            CdpError::Message(format!(
+                "invalid JSON response (status {}): {e}: {}",
+                self.status,
+                self.text()
+            ))
+        })
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct CookieJar {
+    cookies: BTreeMap<String, String>,
+}
+
+impl CookieJar {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set(&mut self, name: impl Into<String>, value: impl Into<String>) {
+        self.cookies.insert(name.into(), value.into());
+    }
+
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.cookies.get(name).map(String::as_str)
+    }
+
+    pub fn remove(&mut self, name: &str) {
+        self.cookies.remove(name);
+    }
+
+    pub fn clear(&mut self) {
+        self.cookies.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cookies.is_empty()
+    }
+
+    pub fn entries(&self) -> &BTreeMap<String, String> {
+        &self.cookies
+    }
+
+    pub fn header_value(&self) -> Option<String> {
+        if self.cookies.is_empty() {
+            return None;
+        }
+        Some(
+            self.cookies
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
+    }
+
+    pub fn apply_set_cookie(&mut self, header: &str) {
+        let mut parts = header.split(';');
+        let Some(first) = parts.next() else {
+            return;
+        };
+        let Some((raw_name, raw_value)) = first.split_once('=') else {
+            return;
+        };
+        let name = raw_name.trim();
+        let value = raw_value.trim();
+        if name.is_empty() {
+            return;
+        }
+        let mut expired = value.is_empty();
+        for attr in parts {
+            let attr = attr.trim();
+            if let Some((k, v)) = attr.split_once('=') {
+                let key = k.trim();
+                let val = v.trim();
+                if (key.eq_ignore_ascii_case("max-age") && val.parse::<i64>().is_ok_and(|n| n <= 0))
+                    || (key.eq_ignore_ascii_case("expires")
+                        && (val.contains("1970") || val.contains("1969")))
+                {
+                    expired = true;
+                }
+            }
+        }
+        if expired {
+            self.cookies.remove(name);
+        } else {
+            self.cookies.insert(name.to_owned(), value.to_owned());
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HttpClient {
+    base_url: String,
+    base: ParsedUrl,
+    cookies: CookieJar,
+    default_headers: Vec<(String, String)>,
+    timeout: Duration,
+}
+
+impl HttpClient {
+    pub fn new(base_url: &str) -> Result<Self> {
+        let trimmed = base_url.trim_end_matches('/').to_owned();
+        let base = ParsedUrl::parse(&trimmed)?;
+        Ok(Self {
+            base_url: trimmed,
+            base,
+            cookies: CookieJar::new(),
+            default_headers: Vec::new(),
+            timeout: DEFAULT_TIMEOUT,
+        })
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    pub fn with_default_header(
+        mut self,
+        name: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        self.set_default_header(name, value);
+        self
+    }
+
+    pub fn set_default_header(&mut self, name: impl Into<String>, value: impl Into<String>) {
+        let name = name.into();
+        let value = value.into();
+        self.default_headers
+            .retain(|(k, _)| !k.eq_ignore_ascii_case(&name));
+        self.default_headers.push((name, value));
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn origin(&self) -> String {
+        self.base.origin()
+    }
+
+    pub fn cookies(&self) -> &CookieJar {
+        &self.cookies
+    }
+
+    pub fn cookies_mut(&mut self) -> &mut CookieJar {
+        &mut self.cookies
+    }
+
+    pub fn cookie_header(&self) -> Option<String> {
+        self.cookies.header_value()
+    }
+
+    pub fn clear_cookies(&mut self) {
+        self.cookies.clear();
+    }
+
+    fn resolve_url(&self, url_or_path: &str) -> Result<ParsedUrl> {
+        if url_or_path.contains("://") {
+            ParsedUrl::parse(url_or_path)
+        } else if url_or_path.starts_with('/') {
+            ParsedUrl::parse(&format!("{}{}", self.base_url, url_or_path))
+        } else {
+            ParsedUrl::parse(&format!("{}/{}", self.base_url, url_or_path))
+        }
+    }
+
+    fn build_request_head(
+        &self,
+        method: &str,
+        parsed: &ParsedUrl,
+        headers: &[(&str, &str)],
+        content_length: Option<usize>,
+    ) -> Vec<u8> {
+        let mut merged: Vec<(String, String)> = Vec::new();
+        let has_header = |list: &[(String, String)], name: &str| {
+            list.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
+        };
+        let has_explicit = |name: &str| headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
+
+        // Caller-supplied headers take precedence over defaults.
+        for (k, v) in &self.default_headers {
+            if !has_explicit(k) {
+                merged.push((k.clone(), v.clone()));
+            }
+        }
+        for (k, v) in headers {
+            merged.push(((*k).to_owned(), (*v).to_owned()));
+        }
+
+        let mut head = String::new();
+        head.push_str(&format!(
+            "{} {} HTTP/1.1\r\n",
+            method.to_ascii_uppercase(),
+            parsed.path_and_query
+        ));
+        if !has_header(&merged, "Host") {
+            head.push_str(&format!("Host: {}\r\n", parsed.host_header()));
+        }
+        if !has_header(&merged, "Connection") {
+            head.push_str("Connection: close\r\n");
+        }
+        if !has_header(&merged, "Accept-Encoding") {
+            head.push_str("Accept-Encoding: identity\r\n");
+        }
+        if !has_header(&merged, "Cookie")
+            && let Some(cookie) = self.cookies.header_value()
+        {
+            head.push_str(&format!("Cookie: {cookie}\r\n"));
+        }
+        if let Some(len) = content_length
+            && !has_header(&merged, "Content-Length")
+        {
+            head.push_str(&format!("Content-Length: {len}\r\n"));
+        }
+        for (k, v) in merged {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        head.push_str("\r\n");
+        head.into_bytes()
+    }
+
+    pub fn request(
+        &mut self,
+        method: &str,
+        url_or_path: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> Result<HttpResponse> {
+        self.request_with_timeout(method, url_or_path, headers, body, self.timeout)
+    }
+
+    pub fn request_with_timeout(
+        &mut self,
+        method: &str,
+        url_or_path: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        timeout: Duration,
+    ) -> Result<HttpResponse> {
+        let parsed = self.resolve_url(url_or_path)?;
+        let mut stream = connect_tcp(&parsed, timeout)?;
+        let content_length = match body {
+            Some(bytes) => Some(bytes.len()),
+            None if matches!(
+                method.to_ascii_uppercase().as_str(),
+                "POST" | "PUT" | "PATCH"
+            ) =>
+            {
+                Some(0)
+            }
+            None => None,
+        };
+        let head = self.build_request_head(method, &parsed, headers, content_length);
+        stream.write_all(&head)?;
+        if let Some(bytes) = body
+            && !bytes.is_empty()
+        {
+            stream.write_all(bytes)?;
+        }
+        stream.flush()?;
+        let response = read_http_response(&mut stream, method.eq_ignore_ascii_case("HEAD"))?;
+        for cookie in response.headers_all("Set-Cookie") {
+            self.cookies.apply_set_cookie(cookie);
+        }
+        Ok(response)
+    }
+
+    pub fn get(&mut self, url_or_path: &str, headers: &[(&str, &str)]) -> Result<HttpResponse> {
+        self.request("GET", url_or_path, headers, None)
+    }
+
+    pub fn head(&mut self, url_or_path: &str, headers: &[(&str, &str)]) -> Result<HttpResponse> {
+        self.request("HEAD", url_or_path, headers, None)
+    }
+
+    pub fn delete(&mut self, url_or_path: &str, headers: &[(&str, &str)]) -> Result<HttpResponse> {
+        self.request("DELETE", url_or_path, headers, None)
+    }
+
+    pub fn post_bytes(
+        &mut self,
+        url_or_path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Result<HttpResponse> {
+        self.request("POST", url_or_path, headers, Some(body))
+    }
+
+    pub fn post_json(
+        &mut self,
+        url_or_path: &str,
+        headers: &[(&str, &str)],
+        body: &Value,
+    ) -> Result<HttpResponse> {
+        let bytes = serde_json::to_vec(body)
+            .map_err(|e| CdpError::Message(format!("serialize JSON body: {e}")))?;
+        let mut with_ct: Vec<(&str, &str)> = headers.to_vec();
+        if !with_ct
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("Content-Type"))
+        {
+            with_ct.push(("Content-Type", "application/json"));
+        }
+        self.request("POST", url_or_path, &with_ct, Some(&bytes))
+    }
+
+    pub fn put_bytes(
+        &mut self,
+        url_or_path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Result<HttpResponse> {
+        self.request("PUT", url_or_path, headers, Some(body))
+    }
+
+    pub fn put_json(
+        &mut self,
+        url_or_path: &str,
+        headers: &[(&str, &str)],
+        body: &Value,
+    ) -> Result<HttpResponse> {
+        let bytes = serde_json::to_vec(body)
+            .map_err(|e| CdpError::Message(format!("serialize JSON body: {e}")))?;
+        let mut with_ct: Vec<(&str, &str)> = headers.to_vec();
+        if !with_ct
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("Content-Type"))
+        {
+            with_ct.push(("Content-Type", "application/json"));
+        }
+        self.request("PUT", url_or_path, &with_ct, Some(&bytes))
+    }
+
+    pub fn patch_bytes(
+        &mut self,
+        url_or_path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Result<HttpResponse> {
+        self.request("PATCH", url_or_path, headers, Some(body))
+    }
+
+    pub fn patch_json(
+        &mut self,
+        url_or_path: &str,
+        headers: &[(&str, &str)],
+        body: &Value,
+    ) -> Result<HttpResponse> {
+        let bytes = serde_json::to_vec(body)
+            .map_err(|e| CdpError::Message(format!("serialize JSON body: {e}")))?;
+        let mut with_ct: Vec<(&str, &str)> = headers.to_vec();
+        if !with_ct
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("Content-Type"))
+        {
+            with_ct.push(("Content-Type", "application/json"));
+        }
+        self.request("PATCH", url_or_path, &with_ct, Some(&bytes))
+    }
+
+    /// Open a streaming HTTP request (e.g., slow or intentionally aborted `PUT /api/pwrite`),
+    /// sending the request headers with an explicit `Content-Length` and leaving the socket open
+    /// for incremental writes via [`StreamingRequest::write_chunk`], [`StreamingRequest::finish`],
+    /// or [`StreamingRequest::abort`].
+    pub fn start_streaming_request(
+        &self,
+        method: &str,
+        url_or_path: &str,
+        headers: &[(&str, &str)],
+        content_length: usize,
+    ) -> Result<StreamingRequest> {
+        let parsed = self.resolve_url(url_or_path)?;
+        let mut stream = connect_tcp(&parsed, self.timeout)?;
+        let head = self.build_request_head(method, &parsed, headers, Some(content_length));
+        stream.write_all(&head)?;
+        stream.flush()?;
+        Ok(StreamingRequest {
+            stream,
+            is_head: method.eq_ignore_ascii_case("HEAD"),
+        })
+    }
+
+    pub fn start_streaming_put(
+        &self,
+        url_or_path: &str,
+        headers: &[(&str, &str)],
+        content_length: usize,
+    ) -> Result<StreamingRequest> {
+        self.start_streaming_request("PUT", url_or_path, headers, content_length)
+    }
+
+    /// Convenience helper for slow streaming PUT tests: sends each chunk separated by `delay`.
+    pub fn put_stream_slow(
+        &mut self,
+        url_or_path: &str,
+        headers: &[(&str, &str)],
+        chunks: &[&[u8]],
+        delay: Duration,
+    ) -> Result<HttpResponse> {
+        let total: usize = chunks.iter().map(|c| c.len()).sum();
+        let mut req = self.start_streaming_put(url_or_path, headers, total)?;
+        for (idx, chunk) in chunks.iter().enumerate() {
+            req.write_chunk(chunk)?;
+            if idx + 1 < chunks.len() && !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+        }
+        let response = req.finish(self.timeout)?;
+        for cookie in response.headers_all("Set-Cookie") {
+            self.cookies.apply_set_cookie(cookie);
+        }
+        Ok(response)
+    }
+
+    /// Convenience helper for interrupted PUT tests: declares `declared_len`, writes `partial`,
+    /// optionally lingers, and abruptly drops the TCP connection without finishing the body.
+    pub fn put_stream_abort(
+        &self,
+        url_or_path: &str,
+        headers: &[(&str, &str)],
+        declared_len: usize,
+        partial: &[u8],
+        linger: Duration,
+    ) -> Result<()> {
+        let mut req = self.start_streaming_put(url_or_path, headers, declared_len)?;
+        if !partial.is_empty() {
+            req.write_chunk(partial)?;
+        }
+        if !linger.is_zero() {
+            std::thread::sleep(linger);
+        }
+        req.abort();
+        Ok(())
+    }
+}
+
+pub struct StreamingRequest {
+    stream: TcpStream,
+    is_head: bool,
+}
+
+impl StreamingRequest {
+    pub fn write_chunk(&mut self, data: &[u8]) -> Result<()> {
+        self.stream.write_all(data)?;
+        self.stream.flush()?;
+        Ok(())
+    }
+
+    pub fn finish(mut self, timeout: Duration) -> Result<HttpResponse> {
+        self.stream.set_read_timeout(Some(timeout))?;
+        self.stream.flush()?;
+        read_http_response(&mut self.stream, self.is_head)
+    }
+
+    pub fn abort(self) {
+        let _ = self.stream.shutdown(Shutdown::Both);
+        drop(self.stream);
+    }
+}
+
+fn read_http_line(reader: &mut impl BufRead) -> Result<String> {
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).map_err(map_io_timeout)?;
+    if n == 0 {
+        return Err(CdpError::Io(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "unexpected EOF while reading HTTP header line",
+        )));
+    }
+    Ok(line)
+}
+
+fn map_io_timeout(err: io::Error) -> CdpError {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    ) {
+        CdpError::Timeout(err.to_string())
+    } else {
+        CdpError::Io(err)
+    }
+}
+
+type HttpHead = (u16, String, Vec<(String, String)>);
+
+fn read_http_head(reader: &mut impl BufRead) -> Result<HttpHead> {
+    // Skip any 100-Continue interim responses.
+    loop {
+        let status_line = read_http_line(reader)?;
+        let trimmed = status_line.trim_end_matches(['\r', '\n']);
+        let mut parts = trimmed.splitn(3, ' ');
+        let version = parts.next().unwrap_or("");
+        let status_str = parts.next().unwrap_or("");
+        let reason = parts.next().unwrap_or("").to_owned();
+        if !version.starts_with("HTTP/1.") {
+            return Err(CdpError::Message(format!(
+                "invalid HTTP status line: {trimmed:?}"
+            )));
+        }
+        let status: u16 = status_str
+            .parse()
+            .map_err(|_| CdpError::Message(format!("invalid HTTP status code: {trimmed:?}")))?;
+        let mut headers = Vec::new();
+        loop {
+            let line = read_http_line(reader)?;
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+            let line = line.trim_end_matches(['\r', '\n']);
+            if let Some((name, value)) = line.split_once(':') {
+                headers.push((name.trim().to_owned(), value.trim().to_owned()));
+            }
+        }
+        if status == 100 {
+            continue;
+        }
+        return Ok((status, reason, headers));
+    }
+}
+
+fn read_chunked_body(reader: &mut impl BufRead) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let size_line = read_http_line(reader)?;
+        let size_hex = size_line
+            .trim()
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| CdpError::Message(format!("invalid chunk size line: {size_line:?}")))?;
+        if size == 0 {
+            // Consume optional trailer headers until blank line.
+            loop {
+                let trailer = read_http_line(reader)?;
+                if trailer == "\r\n" || trailer == "\n" {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+        let start = out.len();
+        out.resize(start + size, 0);
+        reader
+            .read_exact(&mut out[start..])
+            .map_err(map_io_timeout)?;
+        // Trailing CRLF after chunk payload.
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf).map_err(map_io_timeout)?;
+        if &crlf != b"\r\n" {
+            return Err(CdpError::Message("expected CRLF after chunk payload".into()));
+        }
+    }
+}
+
+fn read_http_response(stream: &mut TcpStream, is_head: bool) -> Result<HttpResponse> {
+    let mut reader = BufReader::new(stream);
+    let (status, reason, headers) = read_http_head(&mut reader)?;
+    let no_body = is_head || (100..200).contains(&status) || status == 204 || status == 304;
+    let body = if no_body {
+        Vec::new()
+    } else if headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("Transfer-Encoding")
+            && v.to_ascii_lowercase().contains("chunked")
+    }) {
+        read_chunked_body(&mut reader)?
+    } else if let Some((_, len_str)) = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
+    {
+        let len: usize = len_str
+            .parse()
+            .map_err(|_| CdpError::Message(format!("invalid Content-Length: {len_str:?}")))?;
+        let mut buf = vec![0u8; len];
+        reader.read_exact(&mut buf).map_err(map_io_timeout)?;
+        buf
+    } else {
+        let mut buf = Vec::new();
+        reader.read_to_end(&mut buf).map_err(map_io_timeout)?;
+        buf
+    };
+    Ok(HttpResponse {
+        status,
+        reason,
+        headers,
+        body,
+    })
+}
+
+/// Minimal pure-Rust SHA-1 (RFC 3174) used solely for RFC 6455 `Sec-WebSocket-Accept` verification.
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(data.len() + 72);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 80];
+    for chunk in msg.as_chunks::<64>().0 {
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDCu32),
+                _ => (b ^ c ^ d, 0xCA62_C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    for (i, word) in [h0, h1, h2, h3, h4].iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+pub fn ws_accept_key(client_key: &str) -> String {
+    let mut input = Vec::with_capacity(client_key.len() + WS_GUID.len());
+    input.extend_from_slice(client_key.as_bytes());
+    input.extend_from_slice(WS_GUID.as_bytes());
+    STANDARD.encode(sha1(&input))
+}
+
+fn fill_random(buf: &mut [u8]) -> Result<()> {
+    let mut f = File::open("/dev/urandom")?;
+    f.read_exact(buf)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WsFrame {
+    Text(String),
+    Binary(Vec<u8>),
+    Ping(Vec<u8>),
+    Pong(Vec<u8>),
+    Close { code: Option<u16>, reason: String },
+}
+
+pub struct WsClient {
+    reader: BufReader<TcpStream>,
+    writer: TcpStream,
+}
+
+impl WsClient {
+    pub fn connect(url: &str, headers: &[(&str, &str)]) -> Result<Self> {
+        Self::connect_with_timeout(url, headers, DEFAULT_TIMEOUT)
+    }
+
+    pub fn connect_with_timeout(
+        url: &str,
+        headers: &[(&str, &str)],
+        timeout: Duration,
+    ) -> Result<Self> {
+        let parsed = ParsedUrl::parse(url)?;
+        let mut stream = connect_tcp(&parsed, timeout)?;
+        let mut nonce = [0u8; 16];
+        fill_random(&mut nonce)?;
+        let key = STANDARD.encode(nonce);
+
+        let has_header = |name: &str| headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
+        let mut req = String::new();
+        req.push_str(&format!("GET {} HTTP/1.1\r\n", parsed.path_and_query));
+        if !has_header("Host") {
+            req.push_str(&format!("Host: {}\r\n", parsed.host_header()));
+        }
+        req.push_str("Upgrade: websocket\r\n");
+        req.push_str("Connection: Upgrade\r\n");
+        req.push_str(&format!("Sec-WebSocket-Key: {key}\r\n"));
+        req.push_str("Sec-WebSocket-Version: 13\r\n");
+        for (k, v) in headers {
+            if !k.eq_ignore_ascii_case("Upgrade")
+                && !k.eq_ignore_ascii_case("Connection")
+                && !k.eq_ignore_ascii_case("Sec-WebSocket-Key")
+                && !k.eq_ignore_ascii_case("Sec-WebSocket-Version")
+            {
+                req.push_str(&format!("{k}: {v}\r\n"));
+            }
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes())?;
+        stream.flush()?;
+
+        let writer = stream.try_clone()?;
+        let mut reader = BufReader::new(stream);
+        let (status, reason, resp_headers) = read_http_head(&mut reader)?;
+        if status != 101 {
+            return Err(CdpError::Message(format!(
+                "WebSocket upgrade rejected with HTTP {status} {reason}"
+            )));
+        }
+        let expected_accept = ws_accept_key(&key);
+        let actual_accept = resp_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("Sec-WebSocket-Accept"))
+            .map(|(_, v)| v.as_str());
+        if actual_accept != Some(expected_accept.as_str()) {
+            return Err(CdpError::Message(format!(
+                "invalid Sec-WebSocket-Accept: expected {expected_accept:?}, got {actual_accept:?}"
+            )));
+        }
+        Ok(Self { reader, writer })
+    }
+
+    fn send_raw(&mut self, opcode: u8, payload: &[u8]) -> Result<()> {
+        let mut mask = [0u8; 4];
+        fill_random(&mut mask)?;
+        let mut frame = Vec::with_capacity(14 + payload.len());
+        frame.push(0x80 | (opcode & 0x0F));
+        let len = payload.len();
+        if len < 126 {
+            frame.push(0x80 | (len as u8));
+        } else if len <= u16::MAX as usize {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(len as u16).to_be_bytes());
+        } else {
+            frame.push(0x80 | 127);
+            frame.extend_from_slice(&(len as u64).to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        for (i, &b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+        self.writer.write_all(&frame)?;
+        self.writer.flush()?;
+        Ok(())
+    }
+
+    pub fn send_text(&mut self, text: &str) -> Result<()> {
+        self.send_raw(0x1, text.as_bytes())
+    }
+
+    pub fn send_binary(&mut self, data: &[u8]) -> Result<()> {
+        self.send_raw(0x2, data)
+    }
+
+    pub fn send_ping(&mut self, payload: &[u8]) -> Result<()> {
+        self.send_raw(0x9, payload)
+    }
+
+    pub fn send_pong(&mut self, payload: &[u8]) -> Result<()> {
+        self.send_raw(0xA, payload)
+    }
+
+    pub fn close(&mut self) -> Result<()> {
+        self.close_with_code(1000, "")
+    }
+
+    pub fn close_with_code(&mut self, code: u16, reason: &str) -> Result<()> {
+        let mut payload = Vec::with_capacity(2 + reason.len());
+        payload.extend_from_slice(&code.to_be_bytes());
+        payload.extend_from_slice(reason.as_bytes());
+        let res = self.send_raw(0x8, &payload);
+        let _ = self.writer.shutdown(Shutdown::Write);
+        res
+    }
+
+    fn read_exact_deadline(&mut self, buf: &mut [u8], deadline: Instant) -> Result<()> {
+        let mut filled = 0;
+        while filled < buf.len() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(CdpError::Timeout("reading WebSocket frame".into()));
+            }
+            self.reader
+                .get_ref()
+                .set_read_timeout(Some(remaining))?;
+            match self.reader.read(&mut buf[filled..]) {
+                Ok(0) => {
+                    return Err(CdpError::Io(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "WebSocket peer closed connection",
+                    )));
+                }
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    return Err(CdpError::Timeout("reading WebSocket frame".into()));
+                }
+                Err(e) => return Err(CdpError::Io(e)),
+            }
+        }
+        Ok(())
+    }
+
+    fn read_single_frame(&mut self, deadline: Instant) -> Result<(bool, u8, Vec<u8>)> {
+        let mut hdr = [0u8; 2];
+        self.read_exact_deadline(&mut hdr, deadline)?;
+        let fin = (hdr[0] & 0x80) != 0;
+        let opcode = hdr[0] & 0x0F;
+        let masked = (hdr[1] & 0x80) != 0;
+        let len_code = hdr[1] & 0x7F;
+        let payload_len = match len_code {
+            0..=125 => usize::from(len_code),
+            126 => {
+                let mut ext = [0u8; 2];
+                self.read_exact_deadline(&mut ext, deadline)?;
+                usize::from(u16::from_be_bytes(ext))
+            }
+            127 => {
+                let mut ext = [0u8; 8];
+                self.read_exact_deadline(&mut ext, deadline)?;
+                usize::try_from(u64::from_be_bytes(ext))
+                    .map_err(|_| CdpError::Message("WebSocket frame length overflow".into()))?
+            }
+            _ => unreachable!(),
+        };
+        if payload_len > 64 * 1024 * 1024 {
+            return Err(CdpError::Message(format!(
+                "WebSocket frame too large: {payload_len} bytes"
+            )));
+        }
+        let mask = if masked {
+            let mut m = [0u8; 4];
+            self.read_exact_deadline(&mut m, deadline)?;
+            Some(m)
+        } else {
+            None
+        };
+        let mut payload = vec![0u8; payload_len];
+        if payload_len > 0 {
+            self.read_exact_deadline(&mut payload, deadline)?;
+        }
+        if let Some(m) = mask {
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= m[i % 4];
+            }
+        }
+        Ok((fin, opcode, payload))
+    }
+
+    /// Receive the next complete WebSocket message (reassembling fragmented Text/Binary frames).
+    /// Incoming Ping frames are automatically answered with Pong; control frames are returned if
+    /// standalone (`Close`, `Ping`, `Pong` via [`recv_raw_frame`]), while `recv_frame` auto-pongs
+    /// Pings and skips Pongs so callers receive application `Text`, `Binary`, or `Close` frames.
+    pub fn recv_frame(&mut self, timeout: Duration) -> Result<WsFrame> {
+        let deadline = Instant::now() + timeout;
+        let mut frag_opcode: Option<u8> = None;
+        let mut frag_buf = Vec::new();
+        loop {
+            let (fin, opcode, payload) = self.read_single_frame(deadline)?;
+            match opcode {
+                0x8 => {
+                    let (code, reason) = if payload.len() >= 2 {
+                        let code = u16::from_be_bytes([payload[0], payload[1]]);
+                        let reason = String::from_utf8_lossy(&payload[2..]).into_owned();
+                        (Some(code), reason)
+                    } else {
+                        (None, String::new())
+                    };
+                    return Ok(WsFrame::Close { code, reason });
+                }
+                0x9 => {
+                    let _ = self.send_pong(&payload);
+                    continue;
+                }
+                0xA => continue,
+                0x1 | 0x2 => {
+                    if fin {
+                        return decode_data_frame(opcode, payload);
+                    }
+                    frag_opcode = Some(opcode);
+                    frag_buf = payload;
+                }
+                0x0 => {
+                    let Some(op) = frag_opcode else {
+                        return Err(CdpError::Message(
+                            "unexpected WebSocket continuation frame".into(),
+                        ));
+                    };
+                    frag_buf.extend_from_slice(&payload);
+                    if fin {
+                        let full = std::mem::take(&mut frag_buf);
+                        return decode_data_frame(op, full);
+                    }
+                }
+                other => {
+                    return Err(CdpError::Message(format!(
+                        "unsupported WebSocket opcode {other:#x}"
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Receive a single WebSocket frame including control frames (`Ping`/`Pong`/`Close`).
+    pub fn recv_raw_frame(&mut self, timeout: Duration) -> Result<WsFrame> {
+        let deadline = Instant::now() + timeout;
+        let (_fin, opcode, payload) = self.read_single_frame(deadline)?;
+        match opcode {
+            0x1 => decode_data_frame(0x1, payload),
+            0x2 => Ok(WsFrame::Binary(payload)),
+            0x8 => {
+                let (code, reason) = if payload.len() >= 2 {
+                    let code = u16::from_be_bytes([payload[0], payload[1]]);
+                    let reason = String::from_utf8_lossy(&payload[2..]).into_owned();
+                    (Some(code), reason)
+                } else {
+                    (None, String::new())
+                };
+                Ok(WsFrame::Close { code, reason })
+            }
+            0x9 => Ok(WsFrame::Ping(payload)),
+            0xA => Ok(WsFrame::Pong(payload)),
+            other => Err(CdpError::Message(format!(
+                "unsupported WebSocket opcode {other:#x}"
+            ))),
+        }
+    }
+}
+
+fn decode_data_frame(opcode: u8, payload: Vec<u8>) -> Result<WsFrame> {
+    if opcode == 0x1 {
+        let text = String::from_utf8(payload)
+            .map_err(|e| CdpError::Message(format!("invalid UTF-8 in WebSocket text frame: {e}")))?;
+        Ok(WsFrame::Text(text))
+    } else {
+        Ok(WsFrame::Binary(payload))
+    }
+}
+
+/// Sign an EdDSA (Ed25519) compact JWS (`<b64url(header)>.<b64url(claims)>.<b64url(sig)>`).
+pub fn sign_ed25519_jwt(
+    secret_key_bytes: &[u8; 32],
+    header_json: &Value,
+    claims_json: &Value,
+) -> String {
+    let header_bytes = serde_json::to_vec(header_json).expect("serializable JWT header JSON");
+    let claims_bytes = serde_json::to_vec(claims_json).expect("serializable JWT claims JSON");
+    let signing_input = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(&header_bytes),
+        URL_SAFE_NO_PAD.encode(&claims_bytes)
+    );
+    let signing_key = SigningKey::from_bytes(secret_key_bytes);
+    let sig = signing_key.sign(signing_input.as_bytes());
+    format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
+}
+
+/// Extract the 32-byte Ed25519 seed (`d`) from a private OKP JWK and sign a JWT.
+pub fn sign_ed25519_jwt_from_jwk(
+    private_jwk: &Value,
+    header_json: &Value,
+    claims_json: &Value,
+) -> Result<String> {
+    let d = private_jwk["d"]
+        .as_str()
+        .ok_or_else(|| CdpError::Message("private JWK missing 'd' field".into()))?;
+    let raw = URL_SAFE_NO_PAD
+        .decode(d)
+        .map_err(|e| CdpError::Message(format!("invalid base64url in JWK 'd': {e}")))?;
+    let seed: [u8; 32] = raw.try_into().map_err(|v: Vec<u8>| {
+        CdpError::Message(format!("expected 32-byte Ed25519 seed, got {}", v.len()))
+    })?;
+    Ok(sign_ed25519_jwt(&seed, header_json, claims_json))
+}
+
+/// Build an OKP/Ed25519 public JWK matching WebCrypto / Worker OIDC & Service Account JWKS format.
+pub fn ed25519_public_jwk(secret_key_bytes: &[u8; 32], kid: &str) -> Value {
+    let signing_key = SigningKey::from_bytes(secret_key_bytes);
+    let pub_bytes = signing_key.verifying_key().to_bytes();
+    json!({
+        "kty": "OKP",
+        "crv": "Ed25519",
+        "x": URL_SAFE_NO_PAD.encode(pub_bytes),
+        "kid": kid,
+        "alg": "EdDSA",
+        "use": "sig",
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    #[test]
+    fn sha1_matches_rfc6455_test_vector() {
+        assert_eq!(
+            ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+    }
+
+    #[test]
+    fn ed25519_jwt_and_public_jwk_verify_roundtrip() {
+        let seed = [0x42u8; 32];
+        let jwk = ed25519_public_jwk(&seed, "key-1");
+        assert_eq!(jwk["kty"], "OKP");
+        assert_eq!(jwk["crv"], "Ed25519");
+        assert_eq!(jwk["kid"], "key-1");
+        assert_eq!(jwk["alg"], "EdDSA");
+        assert_eq!(jwk["use"], "sig");
+        let x_bytes: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(jwk["x"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let vk = VerifyingKey::from_bytes(&x_bytes).unwrap();
+
+        let header = json!({"alg": "EdDSA", "typ": "JWT", "kid": "key-1"});
+        let claims = json!({"iss": "sa:org:bot", "sub": "sa:org:bot", "aud": "os-cloud", "exp": 2_000_000_000u64});
+        let jwt = sign_ed25519_jwt(&seed, &header, &claims);
+        let parts: Vec<_> = jwt.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        let signing_input = format!("{}.{}", parts[0], parts[1]);
+        let sig_bytes: [u8; 64] = URL_SAFE_NO_PAD
+            .decode(parts[2])
+            .unwrap()
+            .try_into()
+            .unwrap();
+        vk.verify(signing_input.as_bytes(), &Signature::from_bytes(&sig_bytes))
+            .unwrap();
+
+        let priv_jwk = json!({
+            "kty": "OKP",
+            "crv": "Ed25519",
+            "x": jwk["x"],
+            "d": URL_SAFE_NO_PAD.encode(seed),
+            "kid": "key-1",
+            "alg": "EdDSA"
+        });
+        assert_eq!(
+            sign_ed25519_jwt_from_jwk(&priv_jwk, &header, &claims).unwrap(),
+            jwt
+        );
+    }
+
+    #[test]
+    fn http_client_handles_cookies_chunked_head_multivalue_headers_and_streaming_abort() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let aborted_bytes = Arc::new(Mutex::new(0usize));
+        let aborted_seen = Arc::clone(&aborted_bytes);
+
+        let server = thread::spawn(move || {
+            for idx in 0..6 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let mut req_headers = Vec::new();
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line == "\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.trim_end().split_once(':') {
+                        if k.eq_ignore_ascii_case("Content-Length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                        req_headers.push((k.trim().to_ascii_lowercase(), v.trim().to_owned()));
+                    }
+                }
+                let header_val = |name: &str| {
+                    req_headers
+                        .iter()
+                        .find(|(k, _)| k == name)
+                        .map(|(_, v)| v.clone())
+                };
+                match idx {
+                    0 => {
+                        // POST /login -> sets two cookies + multi-value X-Tag
+                        let mut body = vec![0u8; content_len];
+                        reader.read_exact(&mut body).unwrap();
+                        assert!(req_line.starts_with("POST /login "));
+                        assert_eq!(header_val("x-custom").as_deref(), Some("hello"));
+                        let resp_body = format!(r#"{{"received":{}}}"#, String::from_utf8(body).unwrap());
+                        write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\n\
+                             Content-Type: application/json\r\n\
+                             Set-Cookie: os_session=tok123; HttpOnly; Path=/\r\n\
+                             Set-Cookie: theme=dark; Path=/\r\n\
+                             X-Tag: alpha\r\n\
+                             X-Tag: beta\r\n\
+                             Content-Length: {}\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        )
+                        .unwrap();
+                    }
+                    1 => {
+                        // GET /chunked -> checks Cookie jar and replies with chunked encoding
+                        assert!(req_line.starts_with("GET /chunked?a=1 "));
+                        let cookie = header_val("cookie").unwrap();
+                        assert!(cookie.contains("os_session=tok123"), "{cookie}");
+                        assert!(cookie.contains("theme=dark"), "{cookie}");
+                        write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\n\
+                             Transfer-Encoding: chunked\r\n\
+                             Set-Cookie: theme=; Max-Age=0; Path=/\r\n\r\n\
+                             5;ext=1\r\nhello\r\n\
+                             6\r\n world\r\n\
+                             0\r\n\r\n"
+                        )
+                        .unwrap();
+                    }
+                    2 => {
+                        // HEAD /file -> verifies expired cookie removed & returns Content-Length with empty body
+                        assert!(req_line.starts_with("HEAD /file "));
+                        assert_eq!(header_val("cookie").as_deref(), Some("os_session=tok123"));
+                        write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: 99999\r\nX-Upload-State: uploading\r\n\r\n"
+                        )
+                        .unwrap();
+                    }
+                    3 => {
+                        // Slow streaming PUT
+                        assert!(req_line.starts_with("PUT /slow "));
+                        let mut body = vec![0u8; content_len];
+                        reader.read_exact(&mut body).unwrap();
+                        assert_eq!(body, b"part1-part2");
+                        write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").unwrap();
+                    }
+                    4 => {
+                        // Aborted streaming PUT
+                        assert!(req_line.starts_with("PUT /abort "));
+                        assert_eq!(content_len, 100_000);
+                        let mut partial = Vec::new();
+                        let _ = reader.read_to_end(&mut partial);
+                        *aborted_seen.lock().unwrap() = partial.len();
+                    }
+                    5 => {
+                        // PATCH + DELETE
+                        assert!(req_line.starts_with("PATCH /item "));
+                        let mut body = vec![0u8; content_len];
+                        reader.read_exact(&mut body).unwrap();
+                        write!(
+                            stream,
+                            "HTTP/1.1 204 No Content\r\nX-Len: {}\r\n\r\n",
+                            body.len()
+                        )
+                        .unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        });
+
+        let mut client = HttpClient::new(&format!("http://{addr}"))
+            .unwrap()
+            .with_default_header("Origin", format!("http://{addr}"));
+        let r0 = client
+            .post_json("/login", &[("X-Custom", "hello")], &json!({"user": "root"}))
+            .unwrap();
+        assert!(r0.ok());
+        assert_eq!(r0.headers_all("X-Tag"), vec!["alpha", "beta"]);
+        assert_eq!(r0.json().unwrap()["received"]["user"], "root");
+        assert_eq!(client.cookies().get("os_session"), Some("tok123"));
+        assert_eq!(client.cookies().get("theme"), Some("dark"));
+
+        let r1 = client.get("/chunked?a=1", &[]).unwrap();
+        assert_eq!(r1.text(), "hello world");
+        assert_eq!(client.cookies().get("theme"), None);
+
+        let r2 = client.head("/file", &[]).unwrap();
+        assert_eq!(r2.header("Content-Length"), Some("99999"));
+        assert_eq!(r2.header("X-Upload-State"), Some("uploading"));
+        assert!(r2.body_bytes().is_empty());
+
+        let r3 = client
+            .put_stream_slow("/slow", &[], &[b"part1-", b"part2"], Duration::from_millis(5))
+            .unwrap();
+        assert_eq!(r3.status, 200);
+        assert_eq!(r3.text(), "ok");
+
+        client
+            .put_stream_abort("/abort", &[], 100_000, b"partial-data", Duration::from_millis(5))
+            .unwrap();
+
+        let r5 = client.patch_json("/item", &[], &json!({"ok": true})).unwrap();
+        assert_eq!(r5.status, 204);
+        assert!(r5.body_bytes().is_empty());
+
+        server.join().unwrap();
+        assert_eq!(*aborted_bytes.lock().unwrap(), b"partial-data".len());
+    }
+
+    #[test]
+    fn ws_client_upgrade_headers_masked_frames_fragmentation_and_auto_pong() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        fn read_client_frame(reader: &mut impl Read) -> (u8, Vec<u8>) {
+            let mut hdr = [0u8; 2];
+            reader.read_exact(&mut hdr).unwrap();
+            assert_ne!(hdr[1] & 0x80, 0, "client frames must be masked");
+            let opcode = hdr[0] & 0x0F;
+            let len = match hdr[1] & 0x7F {
+                126 => {
+                    let mut b = [0u8; 2];
+                    reader.read_exact(&mut b).unwrap();
+                    usize::from(u16::from_be_bytes(b))
+                }
+                n => usize::from(n),
+            };
+            let mut mask = [0u8; 4];
+            reader.read_exact(&mut mask).unwrap();
+            let mut data = vec![0u8; len];
+            reader.read_exact(&mut data).unwrap();
+            for (i, b) in data.iter_mut().enumerate() {
+                *b ^= mask[i % 4];
+            }
+            (opcode, data)
+        }
+
+        fn write_server_frame(writer: &mut impl Write, fin: bool, opcode: u8, data: &[u8]) {
+            let first = if fin { 0x80 } else { 0x00 } | (opcode & 0x0F);
+            writer.write_all(&[first]).unwrap();
+            if data.len() < 126 {
+                writer.write_all(&[data.len() as u8]).unwrap();
+            } else {
+                writer.write_all(&[126]).unwrap();
+                writer
+                    .write_all(&(data.len() as u16).to_be_bytes())
+                    .unwrap();
+            }
+            writer.write_all(data).unwrap();
+            writer.flush().unwrap();
+        }
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut key = String::new();
+            let mut seen_headers = Vec::new();
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with("GET /api/overlay/ws?net=default HTTP/1.1"));
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.trim_end().split_once(':') {
+                    if k.eq_ignore_ascii_case("Sec-WebSocket-Key") {
+                        key = v.trim().to_owned();
+                    }
+                    seen_headers.push((k.trim().to_ascii_lowercase(), v.trim().to_owned()));
+                }
+            }
+            assert!(seen_headers.iter().any(|(k, v)| k == "cookie" && v == "os_session=abc"));
+            assert!(seen_headers.iter().any(|(k, v)| k == "x-os-instance" && v == "inst-1"));
+            assert!(seen_headers.iter().any(|(k, v)| k == "x-process-token" && v == "tok-9"));
+            let accept = ws_accept_key(&key);
+            write!(
+                stream,
+                "HTTP/1.1 101 Switching Protocols\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Accept: {accept}\r\n\r\n"
+            )
+            .unwrap();
+            // Send an immediate ping + fragmented text frame right after 101.
+            write_server_frame(&mut stream, true, 0x9, b"hb");
+            write_server_frame(&mut stream, false, 0x1, b"{\"kind\":");
+            write_server_frame(&mut stream, true, 0x0, b"\"welcome\"}");
+
+            // Expect auto-pong + text + binary (200 bytes -> 16-bit extended len) + close.
+            let mut seen_pong = false;
+            let mut seen_text = false;
+            let mut seen_bin = false;
+            loop {
+                let (op, data) = read_client_frame(&mut reader);
+                match op {
+                    0xA => {
+                        assert_eq!(data, b"hb");
+                        seen_pong = true;
+                    }
+                    0x1 => {
+                        assert_eq!(data, b"hello-ws");
+                        seen_text = true;
+                        let bin_reply = vec![0x01u8; 300];
+                        write_server_frame(&mut stream, true, 0x2, &bin_reply);
+                    }
+                    0x2 => {
+                        assert_eq!(data.len(), 200);
+                        seen_bin = true;
+                    }
+                    0x8 => {
+                        write_server_frame(&mut stream, true, 0x8, &[0x03, 0xE8, b'o', b'k']);
+                        break;
+                    }
+                    other => panic!("unexpected client opcode {other}"),
+                }
+            }
+            assert!(seen_pong && seen_text && seen_bin);
+        });
+
+        let mut ws = WsClient::connect(
+            &format!("ws://{addr}/api/overlay/ws?net=default"),
+            &[
+                ("Origin", &format!("http://{addr}")),
+                ("Cookie", "os_session=abc"),
+                ("X-OS-Instance", "inst-1"),
+                ("X-Process-Token", "tok-9"),
+            ],
+        )
+        .unwrap();
+        let welcome = ws.recv_frame(Duration::from_secs(3)).unwrap();
+        assert_eq!(welcome, WsFrame::Text(r#"{"kind":"welcome"}"#.into()));
+
+        ws.send_text("hello-ws").unwrap();
+        let bin = ws.recv_frame(Duration::from_secs(3)).unwrap();
+        assert_eq!(bin, WsFrame::Binary(vec![0x01u8; 300]));
+
+        ws.send_binary(&[0xABu8; 200]).unwrap();
+        ws.close().unwrap();
+        let closed = ws.recv_frame(Duration::from_secs(3)).unwrap();
+        assert_eq!(
+            closed,
+            WsFrame::Close {
+                code: Some(1000),
+                reason: "ok".into(),
+            }
+        );
+        server.join().unwrap();
+    }
+}

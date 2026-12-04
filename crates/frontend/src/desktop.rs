@@ -3,7 +3,7 @@
 //! supervised `compositor` and `desktop-shell` WASI processes over `/run/gui/seat0.sock`.
 //! All desktop applications (`terminal`, `files`, `mounts`, `editor`, `preview`) run as ordinary
 //! unprivileged GUI client processes (`#64` `L6c`).
-use os_gui_proto::{DockEntry, LauncherEntry, ShellAction, ShellStateView};
+use os_gui_proto::{ShellAction, ShellStateView};
 use leptos::prelude::*;
 use wasm_bindgen::{JsCast, closure::Closure, prelude::*};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
@@ -16,6 +16,10 @@ extern "C" {
     fn bridge_shell_input(action: &JsValue);
     #[wasm_bindgen(js_namespace = osDesktop, js_name = restartGraphical)]
     fn bridge_restart_graphical() -> js_sys::Promise;
+    #[wasm_bindgen(js_namespace = osDesktop, js_name = rebootSystem)]
+    fn bridge_reboot_system(open_boot_menu: bool) -> js_sys::Promise;
+    #[wasm_bindgen(js_namespace = osDesktop, js_name = poweroffSystem)]
+    fn bridge_poweroff_system() -> js_sys::Promise;
     #[wasm_bindgen(js_namespace = osDesktop, js_name = greeterStatus)]
     pub fn bridge_greeter_status() -> js_sys::Promise;
     #[wasm_bindgen(js_namespace = osDesktop, js_name = startGreeter)]
@@ -28,68 +32,6 @@ extern "C" {
     fn bridge_open_settings(section: &str) -> js_sys::Promise;
 }
 
-fn initial_shell_state() -> ShellStateView {
-    ShellStateView {
-        dock: vec![
-            DockEntry {
-                app_id: "terminal".into(),
-                label: "Terminal".into(),
-                surface_id: None,
-                open: true,
-                minimized: false,
-                focused: true,
-                pinned: true,
-            },
-            DockEntry {
-                app_id: "files".into(),
-                label: "Files".into(),
-                surface_id: None,
-                open: true,
-                minimized: false,
-                focused: false,
-                pinned: true,
-            },
-        ],
-        launcher_open: false,
-        launcher_items: vec![
-            LauncherEntry {
-                app_id: "terminal".into(),
-                label: "Terminal".into(),
-                description: "Interactive shell".into(),
-            },
-            LauncherEntry {
-                app_id: "files".into(),
-                label: "Files".into(),
-                description: "Browse local and mounted files".into(),
-            },
-            LauncherEntry {
-                app_id: "mounts".into(),
-                label: "Mounts".into(),
-                description: "Manage local and remote mounts".into(),
-            },
-            LauncherEntry {
-                app_id: "settings".into(),
-                label: "Settings".into(),
-                description: "Accounts, cloud credentials, and appearance".into(),
-            },
-            LauncherEntry {
-                app_id: "manual".into(),
-                label: "Manual".into(),
-                description: "Read the system manual".into(),
-            },
-            LauncherEntry {
-                app_id: "upload".into(),
-                label: "Upload files".into(),
-                description: "Upload files from this device".into(),
-            },
-        ],
-        compact: false,
-        fullscreen: false,
-        focused_title: Some("Terminal".into()),
-        seat_id: "seat0".into(),
-    }
-}
-
 #[derive(Clone, Copy)]
 pub struct Desktop {
     pub shell_state: RwSignal<ShellStateView>,
@@ -98,6 +40,8 @@ pub struct Desktop {
     pub greeter_modal: RwSignal<bool>,
     pub greeter_switch_mode: RwSignal<bool>,
     pub restarting: RwSignal<bool>,
+    pub powered_off: RwSignal<bool>,
+    pub power_pending: RwSignal<Option<&'static str>>,
     pub loading_label: RwSignal<Option<String>>,
     pub launching_apps: RwSignal<Vec<String>>,
 }
@@ -130,12 +74,14 @@ pub fn open_settings(section: &str) {
 impl Desktop {
     pub fn new() -> Self {
         let desktop = Self {
-            shell_state: RwSignal::new(initial_shell_state()),
-            focused: RwSignal::new(Some("terminal")),
+            shell_state: RwSignal::new(ShellStateView::default()),
+            focused: RwSignal::new(None),
             graphical_ended: RwSignal::new(false),
             greeter_modal: RwSignal::new(false),
             greeter_switch_mode: RwSignal::new(false),
             restarting: RwSignal::new(false),
+            powered_off: RwSignal::new(false),
+            power_pending: RwSignal::new(None),
             loading_label: RwSignal::new(None),
             launching_apps: RwSignal::new(Vec::new()),
         };
@@ -183,6 +129,35 @@ impl Desktop {
             self.restarting.set(false);
             if res.is_ok() {
                 self.graphical_ended.set(false);
+            }
+        });
+    }
+
+    pub fn reboot_system(self, open_boot_menu: bool) {
+        if self.power_pending.get_untracked().is_some() {
+            return;
+        }
+        self.power_pending.set(Some(if open_boot_menu {
+            "Rebooting to Boot Menu…"
+        } else {
+            "Rebooting…"
+        }));
+        spawn_local(async move {
+            let _ = JsFuture::from(bridge_reboot_system(open_boot_menu)).await;
+            self.power_pending.set(None);
+        });
+    }
+
+    pub fn poweroff_system(self) {
+        if self.power_pending.get_untracked().is_some() {
+            return;
+        }
+        self.power_pending.set(Some("Powering off…"));
+        spawn_local(async move {
+            let res = JsFuture::from(bridge_poweroff_system()).await;
+            self.power_pending.set(None);
+            if res.is_ok() {
+                self.powered_off.set(true);
             }
         });
     }
@@ -287,6 +262,17 @@ pub fn run(desktop: Desktop) {
         on_loading.as_ref().unchecked_ref(),
     );
     on_loading.forget();
+
+    let on_system_poweroff = Closure::<dyn FnMut(bool)>::new(move |off: bool| {
+        desktop.powered_off.set(off);
+        desktop.power_pending.set(None);
+    });
+    let _ = js_sys::Reflect::set(
+        &cbs,
+        &"onSystemPoweroff".into(),
+        on_system_poweroff.as_ref().unchecked_ref(),
+    );
+    on_system_poweroff.forget();
 
     bridge_start(cbs.as_ref());
 }

@@ -3,6 +3,7 @@
 //!
 //! Communicates with the kernel-mediated `/dev/cloud-ctl` device (`CLOUD_CTL_IOCTL`),
 //! inheriting the calling process's real `ServiceAuth v2` credential.
+use crate::sysrootctl::{cloud_path, url_encode_param};
 use abi::sysroot::{CLOUD_CTL_DEVICE, CLOUD_CTL_IOCTL, CloudApiIoctlReq, CloudApiIoctlResp};
 use abi::{Call, Errno};
 use os_cloud_iam::iam::{IamExplainResult, OsLoginNssResp};
@@ -75,6 +76,10 @@ fn with_cloud_ctl<T>(f: impl FnOnce(u32) -> Result<T, String>) -> Result<T, Stri
 }
 
 fn cloud_api(method: &str, path: &str, body: Option<Value>) -> Result<CloudApiIoctlResp, String> {
+    #[cfg(test)]
+    if let Some(res) = tests::mock_cloud_api(method, path, body.clone()) {
+        return res;
+    }
     with_cloud_ctl(|fd| {
         let req = CloudApiIoctlReq {
             method: method.to_owned(),
@@ -114,18 +119,6 @@ fn strip_json_flag(args: &[String]) -> (bool, Vec<String>) {
         }
     }
     (as_json, rest)
-}
-
-fn url_encode_param(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for b in raw.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{:02X}", b));
-        }
-    }
-    out
 }
 
 pub fn run(args: &[String]) -> i32 {
@@ -174,7 +167,11 @@ fn cmd_role(args: &[String], as_json: bool) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("list") => {
             let org = args.get(1).ok_or("usage: iamctl role list <ORG>")?;
-            let body = check_status(cloud_api("GET", &format!("/api/cloud/orgs/{org}/iam/roles"), None)?)?;
+            let body = check_status(cloud_api(
+                "GET",
+                &cloud_path(&["orgs", org, "iam", "roles"])?,
+                None,
+            )?)?;
             if as_json {
                 return print_json(&body);
             }
@@ -228,7 +225,7 @@ fn cmd_role(args: &[String], as_json: bool) -> Result<(), String> {
             let (method, path, payload) = if action == "create" {
                 (
                     "POST",
-                    format!("/api/cloud/orgs/{org}/iam/roles"),
+                    cloud_path(&["orgs", org, "iam", "roles"])?,
                     json!({
                         "slug": slug,
                         "title": title.unwrap_or_default(),
@@ -239,7 +236,7 @@ fn cmd_role(args: &[String], as_json: bool) -> Result<(), String> {
             } else {
                 (
                     "PUT",
-                    format!("/api/cloud/orgs/{org}/iam/roles/{slug}"),
+                    cloud_path(&["orgs", org, "iam", "roles", slug])?,
                     json!({
                         "title": title,
                         "description": desc,
@@ -264,7 +261,7 @@ fn cmd_role(args: &[String], as_json: bool) -> Result<(), String> {
             let slug = args.get(2).ok_or("usage: iamctl role delete <ORG> <SLUG>")?;
             let body = check_status(cloud_api(
                 "DELETE",
-                &format!("/api/cloud/orgs/{org}/iam/roles/{slug}"),
+                &cloud_path(&["orgs", org, "iam", "roles", slug])?,
                 None,
             )?)?;
             if as_json {
@@ -284,7 +281,7 @@ fn cmd_tag(args: &[String], as_json: bool) -> Result<(), String> {
                 let org = args.get(2).ok_or("usage: iamctl tag key list <ORG>")?;
                 let body = check_status(cloud_api(
                     "GET",
-                    &format!("/api/cloud/orgs/{org}/tags/keys"),
+                    &cloud_path(&["orgs", org, "tags", "keys"])?,
                     None,
                 )?)?;
                 if as_json {
@@ -318,7 +315,7 @@ fn cmd_tag(args: &[String], as_json: bool) -> Result<(), String> {
                 }
                 let body = check_status(cloud_api(
                     "POST",
-                    &format!("/api/cloud/orgs/{org}/tags/keys"),
+                    &cloud_path(&["orgs", org, "tags", "keys"])?,
                     Some(json!({ "short_name": key, "description": desc })),
                 )?)?;
                 if as_json {
@@ -332,7 +329,7 @@ fn cmd_tag(args: &[String], as_json: bool) -> Result<(), String> {
                 let key = args.get(3).ok_or("usage: iamctl tag key delete <ORG> <KEY>")?;
                 let body = check_status(cloud_api(
                     "DELETE",
-                    &format!("/api/cloud/orgs/{org}/tags/keys/{key}"),
+                    &cloud_path(&["orgs", org, "tags", "keys", key])?,
                     None,
                 )?)?;
                 if as_json {
@@ -360,7 +357,7 @@ fn cmd_tag(args: &[String], as_json: bool) -> Result<(), String> {
                 }
                 let body = check_status(cloud_api(
                     "POST",
-                    &format!("/api/cloud/orgs/{org}/tags/keys/{key}/values"),
+                    &cloud_path(&["orgs", org, "tags", "keys", key, "values"])?,
                     Some(json!({ "short_name": val, "description": desc })),
                 )?)?;
                 if as_json {
@@ -378,7 +375,7 @@ fn cmd_tag(args: &[String], as_json: bool) -> Result<(), String> {
                 let val = args.get(4).ok_or("usage: iamctl tag value delete <ORG> <KEY> <VALUE>")?;
                 let body = check_status(cloud_api(
                     "DELETE",
-                    &format!("/api/cloud/orgs/{org}/tags/keys/{key}/values/{val}"),
+                    &cloud_path(&["orgs", org, "tags", "keys", key, "values", val])?,
                     None,
                 )?)?;
                 if as_json {
@@ -399,7 +396,7 @@ fn cmd_tag(args: &[String], as_json: bool) -> Result<(), String> {
             let (k, v) = kv.split_once('=').ok_or("tag must be formatted as KEY=VALUE")?;
             let body = check_status(cloud_api(
                 "POST",
-                &format!("/api/cloud/orgs/{org}/tags/bindings"),
+                &cloud_path(&["orgs", org, "tags", "bindings"])?,
                 Some(json!({ "resource_id": res, "key": k, "value": v })),
             )?)?;
             if as_json {
@@ -409,11 +406,18 @@ fn cmd_tag(args: &[String], as_json: bool) -> Result<(), String> {
             Ok(())
         }
         Some("unbind") => {
-            let org = args.get(1).ok_or("usage: iamctl tag unbind <ORG> <RESOURCE_ID> <KEY>")?;
-            let res = args.get(2).ok_or("usage: iamctl tag unbind <ORG> <RESOURCE_ID> <KEY>")?;
-            let key = args.get(3).ok_or("usage: iamctl tag unbind <ORG> <RESOURCE_ID> <KEY>")?;
+            let org = args
+                .get(1)
+                .ok_or("usage: iamctl tag unbind <ORG> <RESOURCE_ID> <KEY>")?;
+            let res = args
+                .get(2)
+                .ok_or("usage: iamctl tag unbind <ORG> <RESOURCE_ID> <KEY>")?;
+            let key = args
+                .get(3)
+                .ok_or("usage: iamctl tag unbind <ORG> <RESOURCE_ID> <KEY>")?;
             let path = format!(
-                "/api/cloud/orgs/{org}/tags/bindings?resource={}&key={}",
+                "{}?resource={}&key={}",
+                cloud_path(&["orgs", org, "tags", "bindings"])?,
                 url_encode_param(res),
                 url_encode_param(key),
             );
@@ -438,10 +442,11 @@ fn cmd_tag(args: &[String], as_json: bool) -> Result<(), String> {
             }
             let path = match res {
                 Some(ref r) => format!(
-                    "/api/cloud/orgs/{org}/tags/bindings?resource={}",
+                    "{}?resource={}",
+                    cloud_path(&["orgs", org, "tags", "bindings"])?,
                     url_encode_param(r)
                 ),
-                None => format!("/api/cloud/orgs/{org}/tags/bindings"),
+                None => cloud_path(&["orgs", org, "tags", "bindings"])?,
             };
             let body = check_status(cloud_api("GET", &path, None)?)?;
             if as_json {
@@ -507,7 +512,7 @@ fn cmd_bind(args: &[String], as_json: bool) -> Result<(), String> {
     let condition = cond_expr.map(|expression| json!({ "title": title, "expression": expression }));
     let body = check_status(cloud_api(
         "POST",
-        &format!("/api/cloud/orgs/{org}/iam/bindings"),
+        &cloud_path(&["orgs", org, "iam", "bindings"])?,
         Some(json!({
             "resource_id": resource_id,
             "principal": principal,
@@ -533,7 +538,7 @@ fn cmd_unbind(args: &[String], as_json: bool) -> Result<(), String> {
     let id = args.get(1).ok_or("usage: iamctl unbind <ORG> <BINDING_ID>")?;
     let body = check_status(cloud_api(
         "DELETE",
-        &format!("/api/cloud/orgs/{org}/iam/bindings/{id}"),
+        &cloud_path(&["orgs", org, "iam", "bindings", id])?,
         None,
     )?)?;
     if as_json {
@@ -569,9 +574,13 @@ fn cmd_policy(args: &[String], as_json: bool) -> Result<(), String> {
         q.push("include_synthetic=0".into());
     }
     let path = if q.is_empty() {
-        format!("/api/cloud/orgs/{org}/iam/bindings")
+        cloud_path(&["orgs", org, "iam", "bindings"])?
     } else {
-        format!("/api/cloud/orgs/{org}/iam/bindings?{}", q.join("&"))
+        format!(
+            "{}?{}",
+            cloud_path(&["orgs", org, "iam", "bindings"])?,
+            q.join("&")
+        )
     };
     let body = check_status(cloud_api("GET", &path, None)?)?;
     if as_json {
@@ -607,10 +616,11 @@ fn cmd_deny(args: &[String], as_json: bool) -> Result<(), String> {
             }
             let path = match resource {
                 Some(ref r) => format!(
-                    "/api/cloud/orgs/{org}/iam/deny?resource={}",
+                    "{}?resource={}",
+                    cloud_path(&["orgs", org, "iam", "deny"])?,
                     url_encode_param(r)
                 ),
-                None => format!("/api/cloud/orgs/{org}/iam/deny"),
+                None => cloud_path(&["orgs", org, "iam", "deny"])?,
             };
             let body = check_status(cloud_api("GET", &path, None)?)?;
             if as_json {
@@ -675,7 +685,7 @@ fn cmd_deny(args: &[String], as_json: bool) -> Result<(), String> {
             let cond_val = condition.map(|expression| json!({ "expression": expression }));
             let body = check_status(cloud_api(
                 "POST",
-                &format!("/api/cloud/orgs/{org}/iam/deny"),
+                &cloud_path(&["orgs", org, "iam", "deny"])?,
                 Some(json!({
                     "resource_id": resource_id,
                     "display_name": display_name,
@@ -703,7 +713,7 @@ fn cmd_deny(args: &[String], as_json: bool) -> Result<(), String> {
             let id = args.get(2).ok_or("usage: iamctl deny delete <ORG> <POLICY_ID>")?;
             let body = check_status(cloud_api(
                 "DELETE",
-                &format!("/api/cloud/orgs/{org}/iam/deny/{id}"),
+                &cloud_path(&["orgs", org, "iam", "deny", id])?,
                 None,
             )?)?;
             if as_json {
@@ -744,7 +754,7 @@ fn cmd_explain(args: &[String], as_json: bool) -> Result<(), String> {
     }
     let body = check_status(cloud_api(
         "POST",
-        &format!("/api/cloud/orgs/{org}/iam/test"),
+        &cloud_path(&["orgs", org, "iam", "test"])?,
         Some(json!({
             "resource_id": resource_id,
             "permission": permission,
@@ -809,10 +819,11 @@ fn cmd_oslogin(args: &[String], as_json: bool) -> Result<(), String> {
             }
             let path = match user {
                 Some(ref u) => format!(
-                    "/api/cloud/orgs/{org}/oslogin/profile?username={}",
+                    "{}?username={}",
+                    cloud_path(&["orgs", org, "oslogin", "profile"])?,
                     url_encode_param(u)
                 ),
-                None => format!("/api/cloud/orgs/{org}/oslogin/profile"),
+                None => cloud_path(&["orgs", org, "oslogin", "profile"])?,
             };
             let body = check_status(cloud_api("GET", &path, None)?)?;
             if as_json {
@@ -860,10 +871,11 @@ fn cmd_oslogin(args: &[String], as_json: bool) -> Result<(), String> {
             }
             let path = match user {
                 Some(ref u) => format!(
-                    "/api/cloud/orgs/{org}/oslogin/profile?username={}",
+                    "{}?username={}",
+                    cloud_path(&["orgs", org, "oslogin", "profile"])?,
                     url_encode_param(u)
                 ),
-                None => format!("/api/cloud/orgs/{org}/oslogin/profile"),
+                None => cloud_path(&["orgs", org, "oslogin", "profile"])?,
             };
             let body = check_status(cloud_api(
                 "PUT",
@@ -887,7 +899,7 @@ fn cmd_oslogin(args: &[String], as_json: bool) -> Result<(), String> {
             let org = args.get(1).ok_or("usage: iamctl oslogin passwd|group <ORG>")?;
             let body = check_status(cloud_api(
                 "GET",
-                &format!("/api/cloud/orgs/{org}/oslogin/nss"),
+                &cloud_path(&["orgs", org, "oslogin", "nss"])?,
                 None,
             )?)?;
             if as_json {
@@ -917,7 +929,7 @@ fn cmd_posix(args: &[String], as_json: bool) -> Result<(), String> {
             let sr = args.get(3).ok_or("usage: iamctl posix get <ORG> <NS> <SYSROOT>")?;
             let body = check_status(cloud_api(
                 "GET",
-                &format!("/api/cloud/orgs/{org}/namespaces/{ns}/sysroots/{sr}/posix"),
+                &cloud_path(&["orgs", org, "namespaces", ns, "sysroots", sr, "posix"])?,
                 None,
             )?)?;
             if as_json {
@@ -963,7 +975,7 @@ fn cmd_posix(args: &[String], as_json: bool) -> Result<(), String> {
             }
             let body = check_status(cloud_api(
                 "PUT",
-                &format!("/api/cloud/orgs/{org}/namespaces/{ns}/sysroots/{sr}/posix"),
+                &cloud_path(&["orgs", org, "namespaces", ns, "sysroots", sr, "posix"])?,
                 Some(json!({
                     "root_squash": root_squash,
                     "fs_group": fs_group,
@@ -998,7 +1010,7 @@ fn cmd_sa(args: &[String], as_json: bool) -> Result<(), String> {
             let org = args.get(1).ok_or("usage: iamctl sa list <ORG>")?;
             let body = check_status(cloud_api(
                 "GET",
-                &format!("/api/cloud/orgs/{org}/service-accounts"),
+                &cloud_path(&["orgs", org, "service-accounts"])?,
                 None,
             )?)?;
             if as_json {
@@ -1042,7 +1054,7 @@ fn cmd_sa(args: &[String], as_json: bool) -> Result<(), String> {
             }
             let body = check_status(cloud_api(
                 "POST",
-                &format!("/api/cloud/orgs/{org}/service-accounts"),
+                &cloud_path(&["orgs", org, "service-accounts"])?,
                 Some(json!({
                     "slug": slug,
                     "display_name": display_name,
@@ -1065,7 +1077,7 @@ fn cmd_sa(args: &[String], as_json: bool) -> Result<(), String> {
             let disabled = act == "disable";
             let body = check_status(cloud_api(
                 "PATCH",
-                &format!("/api/cloud/orgs/{org}/service-accounts/{slug}"),
+                &cloud_path(&["orgs", org, "service-accounts", slug])?,
                 Some(json!({ "disabled": disabled })),
             )?)?;
             if as_json {
@@ -1083,7 +1095,7 @@ fn cmd_sa(args: &[String], as_json: bool) -> Result<(), String> {
             let slug = args.get(2).ok_or("usage: iamctl sa delete <ORG> <SLUG>")?;
             let body = check_status(cloud_api(
                 "DELETE",
-                &format!("/api/cloud/orgs/{org}/service-accounts/{slug}"),
+                &cloud_path(&["orgs", org, "service-accounts", slug])?,
                 None,
             )?)?;
             if as_json {
@@ -1118,7 +1130,7 @@ fn cmd_sa(args: &[String], as_json: bool) -> Result<(), String> {
             }
             let body = check_status(cloud_api(
                 "POST",
-                &format!("/api/cloud/orgs/{org}/service-accounts/{sa}/token"),
+                &cloud_path(&["orgs", org, "service-accounts", sa, "token"])?,
                 Some(json!({ "ttl_secs": ttl, "instance_id": inst })),
             )?)?;
             if as_json {
@@ -1136,7 +1148,7 @@ fn cmd_sa(args: &[String], as_json: bool) -> Result<(), String> {
                 let sa = args.get(3).ok_or("usage: iamctl sa key list <ORG> <SA>")?;
                 let body = check_status(cloud_api(
                     "GET",
-                    &format!("/api/cloud/orgs/{org}/service-accounts/{sa}/keys"),
+                    &cloud_path(&["orgs", org, "service-accounts", sa, "keys"])?,
                     None,
                 )?)?;
                 if as_json {
@@ -1172,7 +1184,7 @@ fn cmd_sa(args: &[String], as_json: bool) -> Result<(), String> {
                 }
                 let body = check_status(cloud_api(
                     "POST",
-                    &format!("/api/cloud/orgs/{org}/service-accounts/{sa}/keys"),
+                    &cloud_path(&["orgs", org, "service-accounts", sa, "keys"])?,
                     Some(json!({ "ttl_secs": ttl })),
                 )?)?;
                 print_json(&body)
@@ -1183,7 +1195,7 @@ fn cmd_sa(args: &[String], as_json: bool) -> Result<(), String> {
                 let kid = args.get(4).ok_or("usage: iamctl sa key revoke <ORG> <SA> <KID>")?;
                 let body = check_status(cloud_api(
                     "DELETE",
-                    &format!("/api/cloud/orgs/{org}/service-accounts/{sa}/keys/{kid}"),
+                    &cloud_path(&["orgs", org, "service-accounts", sa, "keys", kid])?,
                     None,
                 )?)?;
                 if as_json {
@@ -1200,7 +1212,7 @@ fn cmd_sa(args: &[String], as_json: bool) -> Result<(), String> {
                 let sa = args.get(3).ok_or("usage: iamctl sa wi list <ORG> <SA>")?;
                 let body = check_status(cloud_api(
                     "GET",
-                    &format!("/api/cloud/orgs/{org}/service-accounts/{sa}/workload-identities"),
+                    &cloud_path(&["orgs", org, "service-accounts", sa, "workload-identities"])?,
                     None,
                 )?)?;
                 if as_json {
@@ -1254,7 +1266,7 @@ fn cmd_sa(args: &[String], as_json: bool) -> Result<(), String> {
                 }
                 let body = check_status(cloud_api(
                     "POST",
-                    &format!("/api/cloud/orgs/{org}/service-accounts/{sa}/workload-identities"),
+                    &cloud_path(&["orgs", org, "service-accounts", sa, "workload-identities"])?,
                     Some(json!({
                         "provider_kind": kind,
                         "issuer": issuer,
@@ -1278,7 +1290,14 @@ fn cmd_sa(args: &[String], as_json: bool) -> Result<(), String> {
                 let id = args.get(4).ok_or("usage: iamctl sa wi unbind <ORG> <SA> <ID>")?;
                 let body = check_status(cloud_api(
                     "DELETE",
-                    &format!("/api/cloud/orgs/{org}/service-accounts/{sa}/workload-identities/{id}"),
+                    &cloud_path(&[
+                        "orgs",
+                        org,
+                        "service-accounts",
+                        sa,
+                        "workload-identities",
+                        id,
+                    ])?,
                     None,
                 )?)?;
                 if as_json {
@@ -1299,7 +1318,7 @@ fn cmd_oidc(args: &[String], as_json: bool) -> Result<(), String> {
             let org = args.get(1).ok_or("usage: iamctl oidc list <ORG>")?;
             let body = check_status(cloud_api(
                 "GET",
-                &format!("/api/cloud/orgs/{org}/oidc/providers"),
+                &cloud_path(&["orgs", org, "oidc", "providers"])?,
                 None,
             )?)?;
             if as_json {
@@ -1322,7 +1341,7 @@ fn cmd_oidc(args: &[String], as_json: bool) -> Result<(), String> {
             let slug = args.get(2).ok_or("usage: iamctl oidc delete <ORG> <SLUG>")?;
             let body = check_status(cloud_api(
                 "DELETE",
-                &format!("/api/cloud/orgs/{org}/oidc/providers/{slug}"),
+                &cloud_path(&["orgs", org, "oidc", "providers", slug])?,
                 None,
             )?)?;
             if as_json {
@@ -1341,7 +1360,7 @@ fn cmd_secpolicy(args: &[String], as_json: bool) -> Result<(), String> {
             let org = args.get(1).ok_or("usage: iamctl secpolicy get <ORG>")?;
             let body = check_status(cloud_api(
                 "GET",
-                &format!("/api/cloud/orgs/{org}/security-policy"),
+                &cloud_path(&["orgs", org, "security-policy"])?,
                 None,
             )?)?;
             if as_json {
@@ -1378,7 +1397,7 @@ fn cmd_secpolicy(args: &[String], as_json: bool) -> Result<(), String> {
             }
             let body = check_status(cloud_api(
                 "PUT",
-                &format!("/api/cloud/orgs/{org}/security-policy"),
+                &cloud_path(&["orgs", org, "security-policy"])?,
                 Some(json!({
                     "disable_sa_key_creation": disable_sa_keys,
                     "sso_only": sso_only,
@@ -1430,9 +1449,9 @@ fn cmd_audit(args: &[String], as_json: bool) -> Result<(), String> {
         q.push(format!("action={}", url_encode_param(a)));
     }
     let path = if q.is_empty() {
-        format!("/api/cloud/orgs/{org}/audit")
+        cloud_path(&["orgs", org, "audit"])?
     } else {
-        format!("/api/cloud/orgs/{org}/audit?{}", q.join("&"))
+        format!("{}?{}", cloud_path(&["orgs", org, "audit"])?, q.join("&"))
     };
     let body = check_status(cloud_api("GET", &path, None)?)?;
     if as_json {
@@ -1451,4 +1470,318 @@ fn cmd_audit(args: &[String], as_json: bool) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct RecordedReq {
+        method: String,
+        path: String,
+        body: Option<Value>,
+    }
+
+    struct MockTransport {
+        requests: Vec<RecordedReq>,
+        responses: VecDeque<Result<CloudApiIoctlResp, String>>,
+    }
+
+    thread_local! {
+        static MOCK: RefCell<Option<MockTransport>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn mock_cloud_api(
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> Option<Result<CloudApiIoctlResp, String>> {
+        MOCK.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let mock = slot.as_mut()?;
+            mock.requests.push(RecordedReq {
+                method: method.to_owned(),
+                path: path.to_owned(),
+                body,
+            });
+            Some(mock.responses.pop_front().unwrap_or_else(|| {
+                Ok(CloudApiIoctlResp {
+                    status: 200,
+                    body: json!({}),
+                })
+            }))
+        })
+    }
+
+    fn with_mock<F: FnOnce()>(
+        responses: Vec<Result<CloudApiIoctlResp, String>>,
+        f: F,
+    ) -> Vec<RecordedReq> {
+        MOCK.with(|cell| {
+            *cell.borrow_mut() = Some(MockTransport {
+                requests: Vec::new(),
+                responses: responses.into(),
+            });
+        });
+        f();
+        MOCK.with(|cell| cell.borrow_mut().take().unwrap().requests)
+    }
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn pure_helpers_strip_json_url_encode_parse_bool_and_check_status() {
+        let (as_json, rest) = strip_json_flag(&s(&["role", "--json", "list", "acme"]));
+        assert!(as_json);
+        assert_eq!(rest, s(&["role", "list", "acme"]));
+
+        let (as_json, rest) = strip_json_flag(&s(&["policy", "acme"]));
+        assert!(!as_json);
+        assert_eq!(rest, s(&["policy", "acme"]));
+
+        assert_eq!(
+            url_encode_param("ns:acme/prod?x=1&y=a b"),
+            "ns%3Aacme%2Fprod%3Fx%3D1%26y%3Da%20b"
+        );
+        assert_eq!(url_encode_param("Az09-_.~"), "Az09-_.~");
+
+        for t in ["true", "1", "on", "yes"] {
+            assert_eq!(parse_bool_flag(t, "--flag").unwrap(), true);
+        }
+        for f in ["false", "0", "off", "no"] {
+            assert_eq!(parse_bool_flag(f, "--flag").unwrap(), false);
+        }
+        assert!(parse_bool_flag("maybe", "--sso-only").unwrap_err().contains("--sso-only"));
+
+        let ok = check_status(CloudApiIoctlResp {
+            status: 201,
+            body: json!({"ok": true}),
+        })
+        .unwrap();
+        assert_eq!(ok["ok"], true);
+
+        let err_with_msg = check_status(CloudApiIoctlResp {
+            status: 403,
+            body: json!({"error": "forbidden by deny policy"}),
+        })
+        .unwrap_err();
+        assert_eq!(err_with_msg, "HTTP 403: forbidden by deny policy");
+
+        let err_default = check_status(CloudApiIoctlResp {
+            status: 500,
+            body: json!({}),
+        })
+        .unwrap_err();
+        assert_eq!(err_default, "HTTP 500: cloud IAM request failed");
+    }
+
+    #[test]
+    fn iamctl_role_policy_bind_deny_secpolicy_and_audit_encoding() {
+        let reqs = with_mock(
+            vec![
+                Ok(CloudApiIoctlResp {
+                    status: 200,
+                    body: json!({"role": {"id": "roles/acme.deployer"}, "policy_epoch": 3}),
+                }),
+                Ok(CloudApiIoctlResp {
+                    status: 200,
+                    body: json!({"bindings": []}),
+                }),
+                Ok(CloudApiIoctlResp {
+                    status: 200,
+                    body: json!({"binding": {"id": "b-1"}}),
+                }),
+                Ok(CloudApiIoctlResp {
+                    status: 200,
+                    body: json!({"policy": {"id": "dp-1"}, "policy_epoch": 4}),
+                }),
+                Ok(CloudApiIoctlResp {
+                    status: 200,
+                    body: json!({"security_policy": {"disable_sa_key_creation": true, "sso_only": false}}),
+                }),
+                Ok(CloudApiIoctlResp {
+                    status: 200,
+                    body: json!({"events": []}),
+                }),
+            ],
+            || {
+                // `role create` splits comma-separated `--perm` values and encodes payload.
+                assert_eq!(
+                    run(&s(&[
+                        "role",
+                        "create",
+                        "acme",
+                        "deployer",
+                        "--perm",
+                        "sysroot.read,sysroot.write",
+                        "--perm",
+                        "sysroot.exec",
+                        "--title",
+                        "Deployer",
+                        "--desc",
+                        "CI role",
+                        "--json",
+                    ])),
+                    0
+                );
+                // `policy` encodes `--resource` query param and `--explicit` (`include_synthetic=0`).
+                assert_eq!(
+                    run(&s(&[
+                        "policy",
+                        "acme",
+                        "--resource",
+                        "ns:acme/prod",
+                        "--explicit",
+                    ])),
+                    0
+                );
+                // `bind` encodes optional CEL `--condition` + `--title`.
+                assert_eq!(
+                    run(&s(&[
+                        "bind",
+                        "acme",
+                        "org:acme",
+                        "user:alice",
+                        "roles/viewer",
+                        "--condition",
+                        "resource.hasTag('env','prod')",
+                        "--title",
+                        "Prod only",
+                    ])),
+                    0
+                );
+                // `deny create` encodes principals, exceptions, split perms, condition.
+                assert_eq!(
+                    run(&s(&[
+                        "deny",
+                        "create",
+                        "acme",
+                        "org:acme",
+                        "--principal",
+                        "allOrgMembers",
+                        "--except",
+                        "user:root",
+                        "--perm",
+                        "iam.roles.*,sysroot.delete",
+                        "--name",
+                        "Guardrail",
+                    ])),
+                    0
+                );
+                // `secpolicy set` parses boolean flags.
+                assert_eq!(
+                    run(&s(&[
+                        "secpolicy",
+                        "set",
+                        "acme",
+                        "--disable-sa-keys",
+                        "yes",
+                        "--sso-only",
+                        "0",
+                    ])),
+                    0
+                );
+                // `audit` URL-encodes `--action` and passes `--limit`.
+                assert_eq!(
+                    run(&s(&[
+                        "audit",
+                        "acme",
+                        "--limit",
+                        "25",
+                        "--action",
+                        "iam.deny/create",
+                    ])),
+                    0
+                );
+            },
+        );
+
+        assert_eq!(reqs.len(), 6);
+        assert_eq!(reqs[0].method, "POST");
+        assert_eq!(reqs[0].path, "/api/cloud/orgs/acme/iam/roles");
+        assert_eq!(
+            reqs[0].body.as_ref().unwrap()["permissions"],
+            json!(["sysroot.read", "sysroot.write", "sysroot.exec"])
+        );
+
+        assert_eq!(reqs[1].method, "GET");
+        assert_eq!(
+            reqs[1].path,
+            "/api/cloud/orgs/acme/iam/bindings?resource=ns%3Aacme%2Fprod&include_synthetic=0"
+        );
+
+        assert_eq!(reqs[2].method, "POST");
+        assert_eq!(
+            reqs[2].body.as_ref().unwrap()["condition"],
+            json!({"title": "Prod only", "expression": "resource.hasTag('env','prod')"})
+        );
+
+        assert_eq!(reqs[3].method, "POST");
+        assert_eq!(
+            reqs[3].body.as_ref().unwrap()["rules"][0]["denied_permissions"],
+            json!(["iam.roles.*", "sysroot.delete"])
+        );
+        assert_eq!(
+            reqs[3].body.as_ref().unwrap()["rules"][0]["exception_principals"],
+            json!(["user:root"])
+        );
+
+        assert_eq!(reqs[4].method, "PUT");
+        assert_eq!(
+            reqs[4].body,
+            Some(json!({"disable_sa_key_creation": true, "sso_only": false}))
+        );
+
+        assert_eq!(reqs[5].method, "GET");
+        assert_eq!(
+            reqs[5].path,
+            "/api/cloud/orgs/acme/audit?limit=25&action=iam.deny%2Fcreate"
+        );
+    }
+
+    #[test]
+    fn dynamic_route_segments_cannot_change_the_endpoint() {
+        let requests = with_mock(vec![], || {
+            for bad in ["", ".", "..", "a/b", "a\\b", "a\nb", "a\0b"] {
+                assert!(dispatch(&s(&["sa", "key", "revoke", "org", "bot", bad]), true).is_err());
+                assert!(dispatch(&s(&["role", "list", bad]), true).is_err());
+                assert!(dispatch(&s(&["posix", "get", "org", bad, "sr"]), true).is_err());
+            }
+            dispatch(
+                &s(&["tag", "value", "delete", "org?", "k#", "v %2Fé"]),
+                true,
+            )
+            .unwrap();
+            dispatch(&s(&["audit", "org#1", "--action", "a/b"]), true).unwrap();
+        });
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0].path,
+            "/api/cloud/orgs/org%3F/tags/keys/k%23/values/v%20%252F%C3%A9"
+        );
+        assert_eq!(
+            requests[1].path,
+            "/api/cloud/orgs/org%231/audit?action=a%2Fb"
+        );
+    }
+
+    #[test]
+    fn iamctl_help_and_argument_validation_errors_make_no_rpc() {
+        let reqs = with_mock(vec![], || {
+            assert_eq!(run(&[]), 0);
+            assert_eq!(run(&s(&["--help"])), 0);
+            assert!(dispatch(&s(&["nonexistent"]), false).unwrap_err().contains("unknown subcommand"));
+            assert!(dispatch(&s(&["role", "list"]), false).is_err());
+            assert!(dispatch(&s(&["role", "create", "acme", "s", "--bogus"]), false).is_err());
+            assert!(dispatch(&s(&["bind", "acme", "org:acme"]), false).is_err());
+            assert!(dispatch(&s(&["secpolicy", "set", "acme", "--sso-only", "bogus"]), false).is_err());
+            assert!(dispatch(&s(&["audit", "acme", "--limit", "nan"]), false).is_err());
+        });
+        assert!(reqs.is_empty(), "validation failures must not issue RPCs");
+    }
 }

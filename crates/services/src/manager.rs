@@ -59,6 +59,7 @@ pub struct UnitRuntime {
     pub status_text: Option<String>,
     pub last_error: Option<String>,
     pub killed: bool,
+    pub sigterm_sent: bool,
     pub enabled: bool,
     pub mounted: bool,
     pub desired_gen: u64,
@@ -77,6 +78,7 @@ impl UnitRuntime {
             status_text: None,
             last_error: None,
             killed: false,
+            sigterm_sent: false,
             enabled,
             mounted: false,
             desired_gen: 0,
@@ -108,6 +110,12 @@ pub enum ManagerAction {
         unit: String,
         pid: u32,
         signal: u8,
+    },
+    /// Execute a unit's configured `exec_stop` command before falling back to `SIGTERM`/`SIGKILL`.
+    ExecStop {
+        unit: String,
+        spec: Box<UnitSpec>,
+        pid: u32,
     },
     /// Emitted once when `multi-user.target` reaches `Active`, confirming Release v2 boot health.
     MarkBootHealthy,
@@ -456,6 +464,7 @@ impl ServiceManager {
                     rt.state = UnitState::Stopping;
                     rt.deadline_ms = Some(now_ms.saturating_add(spec.stop_timeout_ms));
                     rt.killed = false;
+                    rt.sigterm_sent = true;
                     actions.push(ManagerAction::SignalUnit {
                         unit: name.clone(),
                         pid,
@@ -494,11 +503,21 @@ impl ServiceManager {
                                 rt.state = UnitState::Stopping;
                                 rt.deadline_ms = Some(now_ms.saturating_add(spec.stop_timeout_ms));
                                 rt.killed = false;
-                                actions.push(ManagerAction::SignalUnit {
-                                    unit: name.clone(),
-                                    pid,
-                                    signal: SIGTERM,
-                                });
+                                if spec.exec_stop.is_some() {
+                                    rt.sigterm_sent = false;
+                                    actions.push(ManagerAction::ExecStop {
+                                        unit: name.clone(),
+                                        spec: Box::new(spec.clone()),
+                                        pid,
+                                    });
+                                } else {
+                                    rt.sigterm_sent = true;
+                                    actions.push(ManagerAction::SignalUnit {
+                                        unit: name.clone(),
+                                        pid,
+                                        signal: SIGTERM,
+                                    });
+                                }
                             } else {
                                 rt.state = UnitState::Inactive;
                                 rt.deadline_ms = None;
@@ -626,6 +645,7 @@ impl ServiceManager {
                     rt.state = UnitState::Starting;
                     rt.deadline_ms = Some(now_ms.saturating_add(spec.ready_timeout_ms));
                     rt.killed = false;
+                    rt.sigterm_sent = false;
                     rt.was_active = false;
                     rt.last_error = None;
                     rt.launching_gen = rt.desired_gen;
@@ -718,11 +738,21 @@ impl ServiceManager {
                             rt.state = UnitState::Stopping;
                             rt.deadline_ms = Some(now_ms.saturating_add(spec.stop_timeout_ms));
                             rt.killed = false;
-                            actions.push(ManagerAction::SignalUnit {
-                                unit: name.clone(),
-                                pid,
-                                signal: SIGTERM,
-                            });
+                            if spec.exec_stop.is_some() {
+                                rt.sigterm_sent = false;
+                                actions.push(ManagerAction::ExecStop {
+                                    unit: name.clone(),
+                                    spec: Box::new(spec.clone()),
+                                    pid,
+                                });
+                            } else {
+                                rt.sigterm_sent = true;
+                                actions.push(ManagerAction::SignalUnit {
+                                    unit: name.clone(),
+                                    pid,
+                                    signal: SIGTERM,
+                                });
+                            }
                         } else {
                             rt.state = UnitState::Inactive;
                             rt.deadline_ms = None;
@@ -956,6 +986,40 @@ impl ServiceManager {
             rt.killed = false;
         }
         Ok(unit_name)
+    }
+
+    /// Handle completion (or spawn failure) of a unit's `exec_stop` helper command.
+    /// If the supervised main process is still alive in `Stopping`, sends `SIGTERM` as fallback
+    /// (with `stop_timeout_ms` escalating to `SIGKILL` on subsequent ticks).
+    pub fn on_exec_stop_finished(
+        &mut self,
+        unit: &str,
+        exit_code: i32,
+        _now_ms: u64,
+    ) -> Vec<ManagerAction> {
+        let mut actions = Vec::new();
+        let Some(rt) = self.units.get_mut(unit) else {
+            return actions;
+        };
+        if rt.state == UnitState::Stopping
+            && !rt.sigterm_sent
+            && !rt.killed
+            && let Some(pid) = rt.pid
+        {
+            rt.sigterm_sent = true;
+            if exit_code != 0 {
+                actions.push(ManagerAction::Log {
+                    unit: unit.to_owned(),
+                    message: format!("exec_stop exited with code {exit_code}; sending SIGTERM"),
+                });
+            }
+            actions.push(ManagerAction::SignalUnit {
+                unit: unit.to_owned(),
+                pid,
+                signal: SIGTERM,
+            });
+        }
+        actions
     }
 
     /// Handle process exit for a supervised `pid`.
@@ -2047,6 +2111,120 @@ mod tests {
         );
         assert_eq!(
             mgr.unit_state("devattach@snd.service"),
+            Some(UnitState::Inactive)
+        );
+    }
+
+    #[test]
+    fn exec_stop_runs_before_sigterm_and_escalates_on_timeout() {
+        let mut custom = UnitSpec {
+            version: crate::unit::UNIT_MANIFEST_VERSION,
+            name: "graceful.service".into(),
+            kind: UnitKind::Service,
+            description: "Graceful stop service".into(),
+            exec_start: Some(vec!["/usr/bin/graceful".into()]),
+            exec_stop: Some(vec!["/usr/bin/graceful".into(), "--stop".into()]),
+            cwd: None,
+            environment: Default::default(),
+            readiness: Readiness::Immediate,
+            ready_timeout_ms: 5_000,
+            stop_timeout_ms: 1_000,
+            restart: RestartPolicy::Never,
+            failure_policy: FailurePolicy::Optional,
+            after: vec![],
+            requires: vec![],
+            wants: vec![],
+            wanted_by: vec![],
+            enabled: true,
+            grant: Default::default(),
+            mount: None,
+        };
+        let graph = UnitGraph::build(vec![custom.clone()]).unwrap();
+        let mut mgr = ServiceManager::new_system(graph).unwrap();
+
+        // Start service -> Active with PID 90.
+        let (_, actions) = mgr.handle_control(
+            root_cred(),
+            ControlRequest::Start {
+                unit: "graceful.service".into(),
+            },
+            10,
+        );
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, ManagerAction::SpawnService { unit, .. } if unit == "graceful.service")));
+        mgr.on_spawned("graceful.service", 90, 10).unwrap();
+        assert_eq!(mgr.unit_state("graceful.service"), Some(UnitState::Active));
+
+        // Explicit Stop emits ExecStop FIRST (NOT SIGTERM!).
+        let (_, actions) = mgr.handle_control(
+            root_cred(),
+            ControlRequest::Stop {
+                unit: "graceful.service".into(),
+            },
+            100,
+        );
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            ManagerAction::ExecStop { unit, pid: 90, spec }
+                if unit == "graceful.service"
+                && spec.exec_stop.as_deref() == Some(&["/usr/bin/graceful".to_string(), "--stop".to_string()][..])
+        )));
+        assert!(!actions
+            .iter()
+            .any(|a| matches!(a, ManagerAction::SignalUnit { .. })));
+
+        // When exec_stop completes while PID 90 is still running, fallback sends SIGTERM.
+        let fallback = mgr.on_exec_stop_finished("graceful.service", 0, 200);
+        assert_eq!(
+            fallback,
+            vec![ManagerAction::SignalUnit {
+                unit: "graceful.service".into(),
+                pid: 90,
+                signal: SIGTERM,
+            }]
+        );
+        // Re-invoking on_exec_stop_finished is idempotent (no duplicate SIGTERM).
+        assert!(mgr.on_exec_stop_finished("graceful.service", 0, 250).is_empty());
+
+        // Reaching stop_timeout_ms escalates to SIGKILL.
+        let kill_actions = mgr.tick(1_100);
+        assert_eq!(
+            kill_actions,
+            vec![ManagerAction::SignalUnit {
+                unit: "graceful.service".into(),
+                pid: 90,
+                signal: SIGKILL,
+            }]
+        );
+        let _ = mgr.on_exited(90, 137, 1_110);
+        assert_eq!(
+            mgr.unit_state("graceful.service"),
+            Some(UnitState::Inactive)
+        );
+
+        // Shutdown path also invokes ExecStop first.
+        custom.stop_timeout_ms = 500;
+        let graph2 = UnitGraph::build(vec![custom]).unwrap();
+        let mut mgr2 = ServiceManager::new_system(graph2).unwrap();
+        let (_, _) = mgr2.handle_control(
+            root_cred(),
+            ControlRequest::Start {
+                unit: "graceful.service".into(),
+            },
+            10,
+        );
+        mgr2.on_spawned("graceful.service", 91, 10).unwrap();
+        let sd_actions = mgr2.begin_local_shutdown(50);
+        assert!(sd_actions.iter().any(|a| matches!(
+            a,
+            ManagerAction::ExecStop { unit, pid: 91, .. } if unit == "graceful.service"
+        )));
+        // If exec_stop cleanly stops PID 91 before exec_stop finishes, unit reaches Inactive without SIGTERM.
+        let _ = mgr2.on_exited(91, 0, 80);
+        assert!(mgr2.on_exec_stop_finished("graceful.service", 0, 90).is_empty());
+        assert_eq!(
+            mgr2.unit_state("graceful.service"),
             Some(UnitState::Inactive)
         );
     }

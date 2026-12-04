@@ -434,6 +434,52 @@ pub fn run(args: &[String]) -> i32 {
     code
 }
 
+pub fn run_reboot(args: &[String]) -> i32 {
+    let mut boot_menu = false;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "Usage: reboot [--boot-menu | --firmware-setup]\n\n\
+                     Request an ordered reverse shutdown, clean root unmount, and reboot via PID 1.\n\
+                     Requires root (uid 0). Use --boot-menu to pause in the Stage 0 Boot Menu."
+                );
+                return 0;
+            }
+            "--boot-menu" | "--firmware-setup" => boot_menu = true,
+            other => {
+                eprintln!("reboot: unknown option '{other}'");
+                return 2;
+            }
+        }
+    }
+    if boot_menu {
+        let _ = std::fs::create_dir_all("/run/os");
+        let _ = std::fs::write("/run/os/reboot-menu", "1\n");
+    }
+    run(&["reboot".to_string()])
+}
+
+pub fn run_poweroff(args: &[String]) -> i32 {
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "Usage: poweroff\n\n\
+                     Request an ordered reverse shutdown, clean root unmount, and poweroff via PID 1.\n\
+                     Requires root (uid 0)."
+                );
+                return 0;
+            }
+            other => {
+                eprintln!("poweroff: unknown option '{other}'");
+                return 2;
+            }
+        }
+    }
+    run(&["poweroff".to_string()])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

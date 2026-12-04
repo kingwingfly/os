@@ -33,30 +33,15 @@ pub(crate) async fn sleep_ms(millis: u32) -> Result<(), JsValue> {
     JsFuture::from(promise).await.map(|_| ())
 }
 
-fn random_ticket(seq: &Cell<u64>) -> String {
-    let global = js_sys::global();
-    if let Ok(crypto) = Reflect::get(&global, &JsValue::from_str("crypto"))
-        && let Ok(uuid_fn) = Reflect::get(&crypto, &JsValue::from_str("randomUUID"))
-        && let Ok(func) = uuid_fn.dyn_into::<Function>()
-        && let Ok(val) = func.call0(&crypto)
-        && let Some(s) = val.as_string()
-    {
-        return s;
-    }
-    let next = seq.get().wrapping_add(1);
-    seq.set(next);
-    format!("helper-ticket-{next}")
-}
-
-fn read_client_id(transport: &JsValue, seq: &Cell<u64>) -> String {
+fn read_client_id(transport: &JsValue) -> vfs::Result<String> {
     if let Ok(cid_fn) = Reflect::get(transport, &JsValue::from_str("clientId"))
         && let Ok(func) = cid_fn.dyn_into::<Function>()
         && let Ok(val) = func.call0(transport)
         && let Some(s) = val.as_string()
     {
-        return s;
+        return Ok(s);
     }
-    random_ticket(seq)
+    crate::random_hex(16)
 }
 
 fn close_js_transport(transport: &JsValue) {
@@ -81,7 +66,7 @@ fn js_transport_errno(err: &JsValue) -> Errno {
 
 struct JsHelperHost {
     transport: JsValue,
-    ticket_seq: Cell<u64>,
+    tickets: crate::LockTickets,
 }
 
 impl HelperHttpHost for JsHelperHost {
@@ -123,7 +108,7 @@ impl HelperHttpHost for JsHelperHost {
     }
 
     fn ticket(&self) -> String {
-        random_ticket(&self.ticket_seq)
+        self.tickets.next()
     }
 }
 
@@ -153,9 +138,9 @@ pub async fn connect_helper_mount(
 
     let host = JsHelperHost {
         transport: transport.clone(),
-        ticket_seq: Cell::new(0),
+        tickets: crate::LockTickets::new().map_err(format_errno)?,
     };
-    let client_id = read_client_id(&transport, &host.ticket_seq);
+    let client_id = read_client_id(&transport).map_err(format_errno)?;
     let fs = HelperFs::connect(HttpHelperTransport(host), client_id, &cred, requested)
         .await
         .map_err(format_errno)?;

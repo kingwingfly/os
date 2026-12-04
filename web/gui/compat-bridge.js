@@ -9,7 +9,6 @@ import { inspectFaststart } from '../faststart.mjs';
 import { uploadFile, Cancelled } from '../upload.mjs';
 import { savedSourceStore } from '../kernel/source-registry.js';
 
-const LEGACY_KEY = 'os-desktop';
 const FILES_SAVED_KEY = 'os-files';
 const SEAT_ID = 'seat0';
 
@@ -69,6 +68,8 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
   const nativeAppToSurface = new Map();
   const nativeSurfaceToApp = new Map();
   let sessionEpoch = 0;
+  let bootSeq = 0;
+  let restartingGraphical = false;
   const bootPendingApps = new Set();
   const pendingAppLaunches = new Map();
   const optimisticLaunchingApps = new Map(); // appId -> { label, timer }
@@ -140,8 +141,11 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
   }
 
   const sendHostInput = event => {
-    if (!port || !desktopActive) return Promise.resolve();
-    return port.request('gui_host_event', { event }).catch(() => {});
+    const p = port && desktopActive
+      ? port.request('gui_host_event', { event })
+      : Promise.reject(new Error('Desktop input is unavailable'));
+    p.catch(() => {});
+    return p;
   };
 
   function areaBounds() {
@@ -366,8 +370,8 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
     }
     const nativeId = nativeAppToSurface.get('mounts') ?? await waitForNativeSurface('mounts', 5000);
     if (nativeId != null) {
-      await sendHostInput({ op: 'shell_input', action: { action: 'focus', surface_id: nativeId } });
-      await sendHostInput({ op: 'focus_request', surface_id: nativeId });
+      await sendHostInput({ op: 'shell_input', action: { action: 'focus', surface_id: nativeId } }).catch(() => {});
+      await sendHostInput({ op: 'focus_request', surface_id: nativeId }).catch(() => {});
       focusNativeSurface(nativeId);
     }
     return res;
@@ -402,8 +406,8 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
     const res = await port.request('gui_preview_open', { req, speaker });
     const nativeId = nativeAppToSurface.get('preview') ?? await waitForNativeSurface('preview', 5000);
     if (nativeId != null) {
-      await sendHostInput({ op: 'shell_input', action: { action: 'focus', surface_id: nativeId } });
-      await sendHostInput({ op: 'focus_request', surface_id: nativeId });
+      await sendHostInput({ op: 'shell_input', action: { action: 'focus', surface_id: nativeId } }).catch(() => {});
+      await sendHostInput({ op: 'focus_request', surface_id: nativeId }).catch(() => {});
       focusNativeSurface(nativeId);
     }
     return res;
@@ -495,8 +499,8 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
     }
     const nativeId = nativeAppToSurface.get('settings') ?? await waitForNativeSurface('settings', 5000);
     if (nativeId != null) {
-      await sendHostInput({ op: 'shell_input', action: { action: 'focus', surface_id: nativeId } });
-      await sendHostInput({ op: 'focus_request', surface_id: nativeId });
+      await sendHostInput({ op: 'shell_input', action: { action: 'focus', surface_id: nativeId } }).catch(() => {});
+      await sendHostInput({ op: 'focus_request', surface_id: nativeId }).catch(() => {});
       focusNativeSurface(nativeId);
     }
     return res;
@@ -594,32 +598,7 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
         }
       } catch { /* offline or unavailable */ }
     }
-    let bootPref = null;
-    try {
-      const rawPref = localStorage.getItem('os-cloud-boot');
-      if (rawPref) {
-        const p = JSON.parse(rawPref);
-        if (
-          p && typeof p === 'object'
-          && typeof p.org_slug === 'string'
-          && typeof p.namespace_slug === 'string'
-          && typeof p.sysroot_slug === 'string'
-          && typeof p.sysroot_id === 'string'
-          && (p.backing === 'cowfs' || p.backing === 'cloudfs' || p.backing === 'oci')
-        ) {
-          bootPref = {
-            org_slug: p.org_slug,
-            namespace_slug: p.namespace_slug,
-            sysroot_slug: p.sysroot_slug,
-            sysroot_id: p.sysroot_id,
-            backing: p.backing,
-            mode: typeof p.mode === 'string' ? p.mode : 'attach',
-            read_only: Boolean(p.read_only),
-            pin_default: Boolean(p.pin_default),
-          };
-        }
-      }
-    } catch { /* ignore storage errors */ }
+    const bootPref = null;
     const cloud = {
       signed_in: signedIn,
       cloud_user: typeof cloudRaw?.cloud_user === 'string' && cloudRaw.cloud_user ? cloudRaw.cloud_user : null,
@@ -903,127 +882,6 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
         await sendOutcome({ status: 'action_done', notice: null });
         return;
       }
-      if (action.action === 'create_sysroot') {
-        try {
-          const payload = {
-            slug: action.slug,
-            backing: action.backing,
-            ...(action.image_ref ? { image_ref: action.image_ref } : {}),
-          };
-          const res = await fetch(
-            `/api/cloud/orgs/${encodeURIComponent(action.org_slug)}/namespaces/${encodeURIComponent(action.namespace_slug)}/sysroots`,
-            {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(payload),
-            },
-          );
-          const data = await res.json().catch(() => ({}));
-          if (!res.ok) {
-            await sendOutcome({
-              status: 'error',
-              errno: res.status === 403 ? 'EACCES' : res.status === 409 ? 'EEXIST' : 'EINVAL',
-              detail: String(data?.error || `HTTP ${res.status}`),
-            });
-            return;
-          }
-          const { local, cloud } = await gatherAccountPortalState();
-          await sendOutcome({
-            status: 'state',
-            local,
-            cloud,
-            notice: `Created ${action.backing} sysroot "${action.org_slug}/${action.namespace_slug}/${action.slug}".`,
-          });
-        } catch (err) {
-          await sendOutcome({ status: 'error', errno: normalizeErrno(err?.errno), detail: String(err?.message ?? err) });
-        }
-        return;
-      }
-      if (action.action === 'attach_sysroot') {
-        try {
-          const resp = await kernelCall('attach_cloud_sysroot', {
-            sysroot_id: action.sysroot_id,
-            org_slug: action.org_slug,
-            namespace_slug: action.namespace_slug,
-            slug: action.slug,
-            backing: action.backing,
-            tenant: action.tenant ?? null,
-            volume_id: action.volume_id ?? null,
-            read_only: Boolean(action.read_only),
-            mountpoint: null,
-          });
-          if (sessionStale()) {
-            await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
-            return;
-          }
-          const { local, cloud } = await gatherAccountPortalState();
-          onChanged?.();
-          await sendOutcome({
-            status: 'state',
-            local,
-            cloud,
-            notice: `Attached ${action.org_slug}/${action.namespace_slug}/${action.slug} at ${resp.mountpoint}${resp.read_only ? ' (ro)' : ''}.`,
-          });
-        } catch (err) {
-          await sendOutcome({
-            status: 'error',
-            errno: normalizeErrno(err?.errno),
-            detail: String(err?.message ?? err?.detail ?? err),
-          });
-        }
-        return;
-      }
-      if (action.action === 'set_cloud_boot_pref') {
-        try {
-          if (action.pref) {
-            localStorage.setItem('os-cloud-boot', JSON.stringify(action.pref));
-          } else {
-            localStorage.removeItem('os-cloud-boot');
-          }
-          const { local, cloud } = await gatherAccountPortalState();
-          await sendOutcome({
-            status: 'state',
-            local,
-            cloud,
-            notice: action.pref?.pin_default
-              ? `Pinned "${action.pref.org_slug}/${action.pref.namespace_slug}/${action.pref.sysroot_slug}" as default Cloud Boot target.`
-              : 'Cleared pinned Cloud Boot target (local-first default restored).',
-          });
-        } catch (err) {
-          await sendOutcome({ status: 'error', errno: 'EIO', detail: String(err?.message ?? err) });
-        }
-        return;
-      }
-      if (action.action === 'set_break_glass') {
-        try {
-          const res = await fetch('/api/cloud/admin/break-glass', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ disabled: Boolean(action.disabled) }),
-          });
-          const data = await res.json().catch(() => ({}));
-          if (!res.ok) {
-            await sendOutcome({
-              status: 'error',
-              errno: res.status === 403 ? 'EACCES' : res.status === 409 ? 'EBUSY' : 'EINVAL',
-              detail: String(data?.error || `HTTP ${res.status}`),
-            });
-            return;
-          }
-          const { local, cloud } = await gatherAccountPortalState();
-          await sendOutcome({
-            status: 'state',
-            local,
-            cloud,
-            notice: action.disabled
-              ? 'Break-glass root cloud sign-in disabled.'
-              : 'Break-glass root cloud sign-in re-enabled.',
-          });
-        } catch (err) {
-          await sendOutcome({ status: 'error', errno: normalizeErrno(err?.errno), detail: String(err?.message ?? err) });
-        }
-        return;
-      }
       await sendOutcome({ status: 'error', errno: 'EOPNOTSUPP', detail: 'Unsupported account portal action.' });
       return;
     }
@@ -1081,8 +939,8 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
         });
     const nativeId = nativeAppToSurface.get('files') ?? await waitForNativeSurface('files', 4000);
     if (nativeId != null) {
-      await sendHostInput({ op: 'shell_input', action: { action: 'focus', surface_id: nativeId } });
-      await sendHostInput({ op: 'focus_request', surface_id: nativeId });
+      await sendHostInput({ op: 'shell_input', action: { action: 'focus', surface_id: nativeId } }).catch(() => {});
+      await sendHostInput({ op: 'focus_request', surface_id: nativeId }).catch(() => {});
       focusNativeSurface(nativeId);
     }
     return res;
@@ -1117,7 +975,7 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
       nativeId = await waitForNativeSurface('files', 5000);
     }
     if (nativeId == null) return;
-    await sendHostInput({ op: 'shell_input', action: { action: 'focus', surface_id: nativeId } });
+    await sendHostInput({ op: 'shell_input', action: { action: 'focus', surface_id: nativeId } }).catch(() => {});
     focusNativeSurface(nativeId);
     await sendHostInput({
       op: 'pointer_down',
@@ -1128,7 +986,7 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
       pointer_id: 0,
       button: 0,
       timestamp_ms: Date.now(),
-    });
+    }).catch(() => {});
     await sendHostInput({
       op: 'pointer_up',
       surface_id: nativeId,
@@ -1137,7 +995,7 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
       x: 0,
       y: 0,
       canceled: false,
-    });
+    }).catch(() => {});
     await port.request('gui_files_trigger_upload').catch(() => {});
   }
 
@@ -1257,8 +1115,8 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
     if (!initialTerminalMapped || !initialFilesMapped) preferredBootFocusApp = appId;
     const nativeId = nativeAppToSurface.get(appId);
     if (nativeId != null) {
-      await sendHostInput({ op: 'shell_input', action: { action: 'focus', surface_id: nativeId } });
-      await sendHostInput({ op: 'focus_request', surface_id: nativeId });
+      await sendHostInput({ op: 'shell_input', action: { action: 'focus', surface_id: nativeId } }).catch(() => {});
+      await sendHostInput({ op: 'focus_request', surface_id: nativeId }).catch(() => {});
       focusNativeSurface(nativeId);
       return;
     }
@@ -1296,7 +1154,7 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
         callbacks.onGreeterModal?.(false);
       }
       adapter?.display(cmd);
-      if (wasActive) callbacks.onGraphicalEnded?.(true);
+      if (wasActive && !restartingGraphical) callbacks.onGraphicalEnded?.(true);
       return;
     }
     if (cmd.op === 'shell_state') {
@@ -1320,10 +1178,6 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
       }
       return;
     }
-    if (cmd.op === 'legacy_layout_migrated') {
-      try { localStorage.removeItem(LEGACY_KEY); } catch {}
-      return;
-    }
     if (cmd.op === 'layout_ready') {
       if (layoutReadyResolve) {
         const resolve = layoutReadyResolve;
@@ -1339,6 +1193,8 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
         callbacks.onGreeterModal?.(true);
         return;
       }
+      // The page already renders the desktop shell's wallpaper and dock.
+      if (!cmd.document && (cmd.role === 'background' || cmd.role === 'panel') && cmd.app_id === `desktop-${cmd.role}`) return;
       if (cmd.app_id) {
         clearPendingAppLaunch(cmd.app_id);
         clearOptimisticLaunch(cmd.app_id);
@@ -1518,26 +1374,30 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
       applyStaticFallback();
       return { supported: false };
     }
-    const epoch = ++sessionEpoch;
+    const seq = ++bootSeq;
+    let activeEpoch = ++sessionEpoch;
+    if (restart) restartingGraphical = true;
     clearAllPendingAppLaunches();
     bootPendingApps.add('files');
     bootPendingApps.add('terminal');
     try {
       supported = true;
       const res = await port.request(restart ? 'gui_restart_desktop' : 'gui_start_desktop');
+      if (restart && seq === bootSeq) restartingGraphical = false;
       if (res?.supported === false) {
         supported = false;
         applyStaticFallback();
         return res;
       }
-      if (epoch !== sessionEpoch) return res;
+      if (seq !== bootSeq) return res;
+      // Capture a fresh epoch AFTER `gui_restart_desktop` resolves so the `seat_reset` emitted
+      // while tearing down the previous compositor does NOT abort the replacement seat (#128).
+      activeEpoch = ++sessionEpoch;
       desktopActive = true;
       callbacks.onGraphicalEnded?.(false);
       sendViewport();
       void loadUserSettingsFromDisk();
 
-      let legacyJson = null;
-      try { legacyJson = localStorage.getItem(LEGACY_KEY); } catch {}
       const layoutReady = new Promise(resolve => {
         layoutReadyResolve = resolve;
         setTimeout(resolve, 1500);
@@ -1545,10 +1405,9 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
       await sendHostInput({
         op: 'seat_layout_init',
         seat_id: SEAT_ID,
-        legacy_json: legacyJson,
-      });
+      }).catch(() => {});
       await layoutReady;
-      if (epoch !== sessionEpoch || !desktopActive) return res;
+      if (seq !== bootSeq || activeEpoch !== sessionEpoch || !desktopActive) return res;
 
       // Spawn ordinary `/usr/bin/files` and `/usr/bin/terminal` GUI processes concurrently.
       // Default initial boot focus to `terminal` (or `preview` if `?speaker=` popup).
@@ -1568,14 +1427,15 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
       if (initialLaunches.length) {
         await Promise.all(initialLaunches);
       }
-      if (epoch !== sessionEpoch || !desktopActive) return res;
+      if (seq !== bootSeq || activeEpoch !== sessionEpoch || !desktopActive) return res;
       if (speakerDeck) {
         document.title = 'Speaker view · ' + speakerDeck.split('/').pop();
         void openSpeaker(speakerDeck).catch(err => console.warn('speaker popup launch failed:', err));
       }
       return res;
     } finally {
-      if (epoch === sessionEpoch) bootPendingApps.clear();
+      if (restart && seq === bootSeq) restartingGraphical = false;
+      if (seq === bootSeq && activeEpoch === sessionEpoch) bootPendingApps.clear();
     }
   }
 
@@ -1653,6 +1513,17 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
         });
       }
       port.on('gui-display', handleDisplayCmd);
+      port.on('system-reboot', info => {
+        if (info?.bootMenu) {
+          try { sessionStorage.setItem('os-open-boot-menu', '1'); } catch {}
+        }
+        window.location.reload();
+      });
+      port.on('system-poweroff', () => {
+        desktopActive = false;
+        callbacks.onGraphicalEnded?.(false);
+        callbacks.onSystemPoweroff?.(true);
+      });
       port.on('gui-loading', info => {
         kernelLoadingItems = Array.isArray(info?.items) ? info.items : [];
         emitLoadingState();
@@ -1669,15 +1540,32 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
         void (async () => {
           if (uidChanged) {
             try { sessionStorage.removeItem(FILES_SAVED_KEY); } catch {}
-            window.dispatchEvent(new Event('os:login-changed'));
-            // `login_refresh` has already terminated the prior UID's `files` (and `terminal`
-            // on explicit desktop account switch); relaunch them under the new UID concurrently.
-            const launches = [];
-            if (hadFiles) launches.push(launchFiles([], null, { force: true }));
-            if (hadTerminal) launches.push(launchTerminal([], null, { force: true }));
-            if (launches.length) await Promise.all(launches);
+            // `gui_greeter_switch_user` / `login_refresh` has already rotated the kernel login
+            // session before emitting `gui-session-rebind`; notify page UI listeners without
+            // firing a duplicate concurrent `login_refresh` mid-relaunch.
+            window.dispatchEvent(new CustomEvent('os:login-changed', { detail: { skipKernelRefresh: true } }));
+            // Relaunch `terminal` before `files` when both were active so `terminal` maps first
+            // and cannot arrive asynchronously after `files` is ready and steal keyboard focus
+            // while the user is typing in `files`.
+            if (hadTerminal) {
+              const prevTermId = nativeAppToSurface.get('terminal');
+              await launchTerminal([], null, { force: true });
+              if (hadFiles) {
+                const deadline = Date.now() + 4000;
+                while (Date.now() < deadline) {
+                  const curTermId = nativeAppToSurface.get('terminal');
+                  if (curTermId != null && curTermId !== prevTermId) break;
+                  await new Promise(r => setTimeout(r, 25));
+                }
+              }
+            }
+            if (hadFiles) {
+              await launchFiles([], null, { force: true });
+            }
           }
-        })();
+        })().catch(err => {
+          console.warn('gui-session-rebind failed:', err);
+        });
       });
       bootPromise = bootDesktopSession(false).catch(err => {
         console.warn('desktop-shell startup failed:', err);
@@ -1723,6 +1611,30 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
         bootPromise = null;
       });
       return bootPromise;
+    },
+    async rebootSystem(openBootMenu = false) {
+      if (!port) {
+        throw new Error('Kernel connection is unavailable for ordered reboot.');
+      }
+      const res = await port.request('system_power_action', {
+        action: 'reboot',
+        bootMenu: Boolean(openBootMenu),
+      });
+      if (!res?.ok || res?.clean === false) {
+        throw new Error(res?.detail || 'Ordered reboot did not complete cleanly.');
+      }
+      if (openBootMenu) {
+        try { sessionStorage.setItem('os-open-boot-menu', '1'); } catch {}
+      }
+      window.location.reload();
+    },
+    async poweroffSystem() {
+      if (port) {
+        await port.request('system_power_action', { action: 'poweroff' });
+      }
+      desktopActive = false;
+      callbacks.onGraphicalEnded?.(false);
+      callbacks.onSystemPoweroff?.(true);
     },
     async greeterStatus() {
       if (!port) return { username: 'user', uid: 1000, has_password: false, accounts: [] };

@@ -5,14 +5,16 @@
 //! Zero DOM / zero `wasm-bindgen` dependencies so browser `client-kernel` and `os-native` share
 //! identical enforcement logic (`docs/architecture/contract.md` §2.1, §2.4).
 use crate::registry::{
-    CONTROLLERS, DEVICE_RULES_MAX, controllers, in_subtree, may_attach, may_create, may_write,
+    CONTROLLERS, DEVICE_RULES_MAX, in_subtree, may_attach, may_create, may_write,
 };
-use crate::resource::IoLimit;
+use crate::resource::{
+    DEFAULT_IO_DEVICE, IoLimit, IoMaxUpdate, format_io_max, parse_io_device_key,
+};
 use abi::{CgroupLifetime, Errno, Error};
 use os_core::permissions::Identity;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Built-in top-level cgroups seeded for every instance.
 pub const ROOT_CGROUPS: [&str; 4] = ["/init", "/user", "/system", "/cluster"];
@@ -39,12 +41,19 @@ pub const RESOURCE_CONTRACT: &str = "resources-v1";
 pub struct LocalCgroup {
     pub path: String,
     pub owner: u32,
+    /// Available controllers (`cgroup.controllers`, inherited from parent's `subtree_control`).
     pub controllers: String,
+    /// Enabled child-subtree controllers (`cgroup.subtree_control`, mutated via `+`/`-` deltas).
+    #[serde(default)]
+    pub subtree_control: String,
     pub cpu_max: Option<String>,
     pub cpu_weight: u32,
     pub memory_max: Option<u64>,
     pub pids_max: Option<u32>,
     pub io_max: Option<String>,
+    /// Per-device (`MAJ:MIN`) `io.max` byte-rate limits.
+    #[serde(default)]
+    pub io_limits: BTreeMap<String, IoLimit>,
     pub io_read_bps: Option<u64>,
     pub io_write_bps: Option<u64>,
     pub frozen: bool,
@@ -60,6 +69,7 @@ impl LocalCgroup {
         path: String,
         owner: u32,
         controllers: String,
+        subtree_control: String,
         lifetime: Option<CgroupLifetime>,
         lifetime_owner: Option<u32>,
     ) -> Self {
@@ -67,11 +77,13 @@ impl LocalCgroup {
             path,
             owner,
             controllers,
+            subtree_control,
             cpu_max: None,
             cpu_weight: 100,
             memory_max: None,
             pids_max: None,
             io_max: None,
+            io_limits: BTreeMap::new(),
             io_read_bps: None,
             io_write_bps: None,
             frozen: false,
@@ -89,6 +101,112 @@ impl LocalCgroup {
             write: self.io_write_bps,
         }
     }
+
+    /// Look up the configured `io.max` limit for a specific `"MAJ:MIN"` device key.
+    pub fn io_limit_for_device(&self, device: &str) -> IoLimit {
+        let canonical = parse_io_device_key(device)
+            .map(|(maj, min)| format!("{maj}:{min}"))
+            .unwrap_or_else(|| device.to_string());
+        self.io_limits.get(&canonical).copied().unwrap_or_default()
+    }
+
+    fn sync_io_summary(&mut self) {
+        self.io_max = format_io_max(&self.io_limits);
+        let mut min_read: Option<u64> = None;
+        let mut min_write: Option<u64> = None;
+        for lim in self.io_limits.values() {
+            if let Some(r) = lim.read {
+                min_read = Some(min_read.map_or(r, |cur| cur.min(r)));
+            }
+            if let Some(w) = lim.write {
+                min_write = Some(min_write.map_or(w, |cur| cur.min(w)));
+            }
+        }
+        self.io_read_bps = min_read;
+        self.io_write_bps = min_write;
+    }
+}
+
+fn known_controller(name: &str) -> Option<&'static str> {
+    CONTROLLERS.iter().copied().find(|&c| c == name)
+}
+
+fn parse_controller_set(spec: &str) -> BTreeSet<&'static str> {
+    spec.split_whitespace()
+        .filter_map(known_controller)
+        .collect()
+}
+
+fn format_controller_set(set: &BTreeSet<&'static str>) -> String {
+    let mut out = Vec::new();
+    for &ctrl in &CONTROLLERS {
+        if set.contains(ctrl) {
+            out.push(ctrl);
+        }
+    }
+    out.join(" ")
+}
+
+fn apply_subtree_control_delta(
+    available: &str,
+    current: &str,
+    delta_spec: &str,
+) -> Result<(String, Vec<&'static str>), Error> {
+    let avail = parse_controller_set(available);
+    let mut next = parse_controller_set(current);
+    let mut to_enable: BTreeSet<&'static str> = BTreeSet::new();
+    let mut to_disable: BTreeSet<&'static str> = BTreeSet::new();
+
+    for word in delta_spec.split_whitespace() {
+        if let Some(name) = word.strip_prefix('+') {
+            let ctrl = known_controller(name).ok_or_else(|| {
+                Error::because(
+                    Errno::EINVAL,
+                    format!("{name} is not a controller (cpu, io, memory, pids, devices)"),
+                )
+            })?;
+            to_enable.insert(ctrl);
+        } else if let Some(name) = word.strip_prefix('-') {
+            let ctrl = known_controller(name).ok_or_else(|| {
+                Error::because(
+                    Errno::EINVAL,
+                    format!("{name} is not a controller (cpu, io, memory, pids, devices)"),
+                )
+            })?;
+            to_disable.insert(ctrl);
+        } else {
+            return Err(Error::because(
+                Errno::EINVAL,
+                format!("cgroup.subtree_control requires +/- prefix on '{word}'"),
+            ));
+        }
+    }
+
+    if to_enable.intersection(&to_disable).next().is_some() {
+        return Err(Error::because(
+            Errno::EINVAL,
+            "cannot both enable and disable the same controller in one write",
+        ));
+    }
+
+    for &ctrl in &to_enable {
+        if !avail.contains(ctrl) {
+            return Err(Error::because(
+                Errno::ENOENT,
+                format!("controller {ctrl} is not available in cgroup.controllers"),
+            ));
+        }
+        next.insert(ctrl);
+    }
+
+    let mut disabled = Vec::new();
+    for &ctrl in &to_disable {
+        if next.remove(ctrl) {
+            disabled.push(ctrl);
+        }
+    }
+
+    Ok((format_controller_set(&next), disabled))
 }
 
 /// Side effect requested by a `cgroup.set` mutation.
@@ -208,12 +326,12 @@ impl CgroupTable {
         let all = CONTROLLERS.join(" ");
         groups.insert(
             "/".into(),
-            LocalCgroup::new("/".into(), 0, all.clone(), None, None),
+            LocalCgroup::new("/".into(), 0, all.clone(), all.clone(), None, None),
         );
         for root in ROOT_CGROUPS {
             groups.insert(
                 root.into(),
-                LocalCgroup::new(root.into(), 0, all.clone(), None, None),
+                LocalCgroup::new(root.into(), 0, all.clone(), all.clone(), None, None),
             );
         }
         Self { groups }
@@ -269,13 +387,41 @@ impl CgroupTable {
                 Some(pid)
             }
         };
-        let enabled = match ctrl_spec {
-            Some(spec) => controllers(spec)?,
-            None => parent.controllers.clone(),
+        let available = parent.subtree_control.clone();
+        let subtree_control = match ctrl_spec {
+            Some(spec) => {
+                let avail_set = parse_controller_set(&available);
+                let mut enabled = BTreeSet::new();
+                for word in spec.split_whitespace() {
+                    let name = word.strip_prefix('+').unwrap_or(word);
+                    let ctrl = known_controller(name).ok_or_else(|| {
+                        Error::because(
+                            Errno::EINVAL,
+                            format!("{name} is not a controller (cpu, io, memory, pids, devices)"),
+                        )
+                    })?;
+                    if !avail_set.contains(ctrl) {
+                        return Err(Error::because(
+                            Errno::ENOENT,
+                            format!("controller {ctrl} is not available in parent cgroup"),
+                        ));
+                    }
+                    enabled.insert(ctrl);
+                }
+                format_controller_set(&enabled)
+            }
+            None => String::new(),
         };
         self.groups.insert(
             path.clone(),
-            LocalCgroup::new(path, cred.id, enabled, lifetime, lifetime_owner),
+            LocalCgroup::new(
+                path,
+                cred.id,
+                available,
+                subtree_control,
+                lifetime,
+                lifetime_owner,
+            ),
         );
         Ok(())
     }
@@ -337,8 +483,41 @@ impl CgroupTable {
         let trimmed = value.trim();
         match key {
             "cgroup.subtree_control" => {
-                let next = controllers(trimmed)?;
-                self.groups.get_mut(&path).unwrap().controllers = next;
+                let (available, current) = {
+                    let g = self.groups.get(&path).unwrap();
+                    (g.controllers.clone(), g.subtree_control.clone())
+                };
+                let (next, disabled) = apply_subtree_control_delta(&available, &current, trimmed)?;
+                if !disabled.is_empty() {
+                    for (child_path, child) in &self.groups {
+                        if parent_cgroup(child_path).as_deref() == Some(path.as_str()) {
+                            let child_sub = parse_controller_set(&child.subtree_control);
+                            for &ctrl in &disabled {
+                                if child_sub.contains(ctrl) {
+                                    return Err(Error::because(
+                                        Errno::EBUSY,
+                                        format!(
+                                            "cannot disable {ctrl}: enabled in child {child_path}"
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                self.groups.get_mut(&path).unwrap().subtree_control = next.clone();
+                // Propagate updated `subtree_control` to every direct child's `cgroup.controllers`.
+                let direct_children: Vec<String> = self
+                    .groups
+                    .keys()
+                    .filter(|p| parent_cgroup(p).as_deref() == Some(path.as_str()))
+                    .cloned()
+                    .collect();
+                for child_path in direct_children {
+                    if let Some(child) = self.groups.get_mut(&child_path) {
+                        child.controllers = next.clone();
+                    }
+                }
                 Ok(CgroupSetEffect::None)
             }
             "pids.max" => {
@@ -373,24 +552,28 @@ impl CgroupTable {
                 Ok(CgroupSetEffect::None)
             }
             "io.max" => {
-                let parsed = IoLimit::parse(trimmed)?;
+                let upd = IoMaxUpdate::parse(trimmed)?;
                 let group = self.groups.get_mut(&path).unwrap();
-                group.io_read_bps = parsed.read;
-                group.io_write_bps = parsed.write;
-                group.io_max = if parsed.read.is_none() && parsed.write.is_none() {
-                    None
+                if upd.clear_all {
+                    group.io_limits.clear();
                 } else {
-                    Some(format!(
-                        "rbps={} wbps={}",
-                        parsed.read.map_or_else(|| "max".into(), |v| v.to_string()),
-                        parsed.write.map_or_else(|| "max".into(), |v| v.to_string())
-                    ))
-                };
-                Ok(CgroupSetEffect::IoPolicyChanged {
-                    path,
-                    rbps: parsed.read,
-                    wbps: parsed.write,
-                })
+                    let mut cur = group.io_limits.get(&upd.device).copied().unwrap_or_default();
+                    if let Some(next_r) = upd.read {
+                        cur.read = next_r;
+                    }
+                    if let Some(next_w) = upd.write {
+                        cur.write = next_w;
+                    }
+                    if cur.read.is_none() && cur.write.is_none() {
+                        group.io_limits.remove(&upd.device);
+                    } else {
+                        group.io_limits.insert(upd.device, cur);
+                    }
+                }
+                group.sync_io_summary();
+                let rbps = group.io_read_bps;
+                let wbps = group.io_write_bps;
+                Ok(CgroupSetEffect::IoPolicyChanged { path, rbps, wbps })
             }
             "cpu.max" => {
                 if trimmed == "max" {
@@ -505,6 +688,30 @@ impl CgroupTable {
         Ok(path)
     }
 
+    pub fn authorize_migration(
+        &self,
+        cred: &Identity,
+        uid: u32,
+        source: &str,
+        destination: &str,
+    ) -> Result<String, Error> {
+        let dest = self.authorize_attach(cred, uid, destination)?;
+        let source_group = self.groups.get(source).ok_or(Errno::ENOENT)?;
+        let mut common = source_group.path.as_str();
+        while !in_subtree(&dest, common) {
+            common = match common.rsplit_once('/') {
+                Some(("", _)) | None => "/",
+                Some((parent, _)) => parent,
+            };
+        }
+        for path in [source, &dest, common] {
+            if !may_write(cred, self.groups.get(path).ok_or(Errno::ENOENT)?.owner) {
+                return Err(Errno::EACCES.into());
+            }
+        }
+        Ok(dest)
+    }
+
     pub fn any_ancestor_retired(&self, path: &str) -> bool {
         ancestors(path)
             .into_iter()
@@ -530,6 +737,31 @@ impl CgroupTable {
                 }
                 if let Some(w) = g.io_write_bps {
                     write = Some(write.map_or(w, |cur| cur.min(w)));
+                }
+            }
+        }
+        IoLimit { read, write }
+    }
+
+    /// Effective minimum `(rbps, wbps)` across all ancestors of `path` for a specific `"MAJ:MIN"`
+    /// block device (applying both exact-device limits and wildcard `"0:0"` limits).
+    pub fn effective_io_limit_for_device(&self, path: &str, device: &str) -> IoLimit {
+        let canonical = parse_io_device_key(device)
+            .map(|(maj, min)| format!("{maj}:{min}"))
+            .unwrap_or_else(|| device.to_string());
+        let mut read: Option<u64> = None;
+        let mut write: Option<u64> = None;
+        for anc in ancestors(path) {
+            if let Some(g) = self.groups.get(&anc) {
+                for key in [canonical.as_str(), DEFAULT_IO_DEVICE] {
+                    if let Some(lim) = g.io_limits.get(key) {
+                        if let Some(r) = lim.read {
+                            read = Some(read.map_or(r, |cur| cur.min(r)));
+                        }
+                        if let Some(w) = lim.write {
+                            write = Some(write.map_or(w, |cur| cur.min(w)));
+                        }
+                    }
                 }
             }
         }
@@ -696,6 +928,7 @@ impl CgroupTable {
             "parent": parent_cgroup(&path).unwrap_or_default(),
             "owner": group.owner,
             "controllers": group.controllers,
+            "cgroup.subtree_control": group.subtree_control,
             "pids.current": subtree_procs.len(),
             "pids.max": pids_max,
             "memory.current": subtree_memory,
@@ -988,5 +1221,217 @@ mod tests {
                 .errno,
             Errno::EINVAL
         );
+    }
+
+    #[test]
+    fn subtree_control_deltas_are_parent_checked_and_separate_from_controllers() {
+        let mut table = CgroupTable::new();
+        let ann = user(1000);
+
+        table
+            .create(&ann, Some(2), "/user/parent", None, None)
+            .unwrap();
+        // Available `cgroup.controllers` comes from `/user`'s `subtree_control`; newly created
+        // cgroup starts with empty `cgroup.subtree_control`!
+        let p = table.get("/user/parent").unwrap();
+        assert_eq!(p.controllers, "cpu io memory pids devices");
+        assert_eq!(p.subtree_control, "");
+
+        // Bare tokens (without +/-) and unknown/conflicting ops fail EINVAL without mutating.
+        for bad in ["pids", "memory io", "+bogus", "-bogus", "+pids -pids", "+"] {
+            assert_eq!(
+                table
+                    .set(&ann, "/user/parent", "cgroup.subtree_control", bad)
+                    .unwrap_err()
+                    .errno,
+                Errno::EINVAL,
+                "must reject invalid delta {bad:?}"
+            );
+        }
+        assert_eq!(table.get("/user/parent").unwrap().subtree_control, "");
+
+        // Incremental `+` deltas ADD rather than overwrite!
+        table
+            .set(&ann, "/user/parent", "cgroup.subtree_control", "+pids")
+            .unwrap();
+        assert_eq!(table.get("/user/parent").unwrap().subtree_control, "pids");
+        table
+            .set(
+                &ann,
+                "/user/parent",
+                "cgroup.subtree_control",
+                "+memory +io",
+            )
+            .unwrap();
+        assert_eq!(
+            table.get("/user/parent").unwrap().subtree_control,
+            "io memory pids"
+        );
+        // `cgroup.controllers` on `/user/parent` stays unchanged (available from `/user`).
+        assert_eq!(
+            table.get("/user/parent").unwrap().controllers,
+            "cpu io memory pids devices"
+        );
+
+        // Child inherits ONLY parent's enabled `subtree_control` into its `cgroup.controllers`.
+        table
+            .create(&ann, Some(2), "/user/parent/child", None, None)
+            .unwrap();
+        let c = table.get("/user/parent/child").unwrap();
+        assert_eq!(c.controllers, "io memory pids");
+        assert_eq!(c.subtree_control, "");
+
+        // Enabling a controller NOT enabled in parent's `subtree_control` (`+cpu`) fails ENOENT!
+        assert_eq!(
+            table
+                .set(&ann, "/user/parent/child", "cgroup.subtree_control", "+cpu")
+                .unwrap_err()
+                .errno,
+            Errno::ENOENT
+        );
+        // Enabling an available controller (`+pids`) succeeds!
+        table
+            .set(&ann, "/user/parent/child", "cgroup.subtree_control", "+pids")
+            .unwrap();
+        assert_eq!(
+            table.get("/user/parent/child").unwrap().subtree_control,
+            "pids"
+        );
+
+        // Parent cannot disable `-pids` while child still has `pids` in its `subtree_control` (`EBUSY`).
+        assert_eq!(
+            table
+                .set(&ann, "/user/parent", "cgroup.subtree_control", "-pids")
+                .unwrap_err()
+                .errno,
+            Errno::EBUSY
+        );
+        // Disabling `-io` (not enabled in child's `subtree_control`) succeeds and updates child's `cgroup.controllers`!
+        table
+            .set(&ann, "/user/parent", "cgroup.subtree_control", "-io")
+            .unwrap();
+        assert_eq!(
+            table.get("/user/parent").unwrap().subtree_control,
+            "memory pids"
+        );
+        assert_eq!(
+            table.get("/user/parent/child").unwrap().controllers,
+            "memory pids"
+        );
+
+        // Once child disables `-pids`, parent can disable `-pids` too!
+        table
+            .set(&ann, "/user/parent/child", "cgroup.subtree_control", "-pids")
+            .unwrap();
+        table
+            .set(&ann, "/user/parent", "cgroup.subtree_control", "-pids")
+            .unwrap();
+        assert_eq!(table.get("/user/parent").unwrap().subtree_control, "memory");
+        assert_eq!(
+            table.get("/user/parent/child").unwrap().controllers,
+            "memory"
+        );
+    }
+
+    #[test]
+    fn io_max_supports_per_maj_min_devices_and_partial_direction_updates() {
+        let mut table = CgroupTable::new();
+        let ann = user(1000);
+        table.create(&ann, Some(2), "/user/io", None, None).unwrap();
+
+        // Set rbps on 8:0, then partial-update wbps on 8:0 without wiping rbps!
+        table
+            .set(&ann, "/user/io", "io.max", "8:0 rbps=4096")
+            .unwrap();
+        assert_eq!(
+            table.get("/user/io").unwrap().io_limit_for_device("8:0"),
+            IoLimit {
+                read: Some(4096),
+                write: None,
+            }
+        );
+        table
+            .set(&ann, "/user/io", "io.max", "8:0 wbps=8192")
+            .unwrap();
+        assert_eq!(
+            table.get("/user/io").unwrap().io_limit_for_device("8:0"),
+            IoLimit {
+                read: Some(4096),
+                write: Some(8192),
+            }
+        );
+
+        // Add a second device 259:0 independently; 8:0 remains intact!
+        table
+            .set(&ann, "/user/io", "io.max", "259:0 rbps=1024")
+            .unwrap();
+        assert_eq!(
+            table.get("/user/io").unwrap().io_max.as_deref(),
+            Some("8:0 rbps=4096 wbps=8192\n259:0 rbps=1024 wbps=max")
+        );
+        assert_eq!(
+            table.effective_io_limit_for_device("/user/io", "8:0"),
+            IoLimit {
+                read: Some(4096),
+                write: Some(8192),
+            }
+        );
+        assert_eq!(
+            table.effective_io_limit_for_device("/user/io", "259:0"),
+            IoLimit {
+                read: Some(1024),
+                write: None,
+            }
+        );
+
+        // Partial clear `rbps=max` on 8:0 preserves `wbps=8192`!
+        table
+            .set(&ann, "/user/io", "io.max", "8:0 rbps=max")
+            .unwrap();
+        assert_eq!(
+            table.get("/user/io").unwrap().io_limit_for_device("8:0"),
+            IoLimit {
+                read: None,
+                write: Some(8192),
+            }
+        );
+        // Clearing remaining `wbps=max` removes 8:0 while keeping 259:0!
+        table
+            .set(&ann, "/user/io", "io.max", "8:0 wbps=max")
+            .unwrap();
+        assert_eq!(
+            table.get("/user/io").unwrap().io_max.as_deref(),
+            Some("259:0 rbps=1024 wbps=max")
+        );
+
+        // Legacy device-less partial updates preserve sibling direction too.
+        table.set(&ann, "/user/io", "io.max", "rbps=2048").unwrap();
+        table.set(&ann, "/user/io", "io.max", "wbps=512").unwrap();
+        assert_eq!(
+            table.get("/user/io").unwrap().io_limit_for_device("0:0"),
+            IoLimit {
+                read: Some(2048),
+                write: Some(512),
+            }
+        );
+        // Bare `"max"` clears all device limits.
+        table.set(&ann, "/user/io", "io.max", "max").unwrap();
+        assert_eq!(table.get("/user/io").unwrap().io_max, None);
+        assert_eq!(
+            table.effective_io_limit("/user/io"),
+            IoLimit {
+                read: None,
+                write: None,
+            }
+        );
+
+        // Malformed MAJ:MIN keys rejected with EINVAL.
+        for bad in ["8:0", "8: rbps=1", ":0 rbps=1", "8:0:1 rbps=1", "x:0 rbps=1"] {
+            assert_eq!(
+                table.set(&ann, "/user/io", "io.max", bad).unwrap_err().errno,
+                Errno::EINVAL,
+                "must reject bad io.max {bad:?}"
+            );
+        }
     }
 }

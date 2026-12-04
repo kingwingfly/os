@@ -561,6 +561,12 @@ button:disabled {
   border: 1px solid var(--line);
   color: var(--ink-muted);
 }
+.chip-ok {
+  background: rgba(34, 197, 94, 0.14);
+  border-color: rgba(34, 197, 94, 0.35);
+  color: var(--ok, #16a34a);
+  font-weight: 600;
+}
 
 .muted-note {
   margin: 10px 0 0;

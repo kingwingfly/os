@@ -6,10 +6,10 @@
 use abi::Errno;
 use abi::contract::{fs_magic, mount_flags, statfs_flags, umount_flags, unshare_flags};
 use os_vfs::devfs::{DefaultDeviceBackend, DevPtsFs, DevTmpFs};
+use os_vfs::fs::sharefs::{LoopbackShareTransport, ShareError, ShareFs};
 use os_vfs::imagefs::{BuildAssetSizes, ImageEntry, ImageFs, ImageNodeKind, MemoryBlobStore};
 use os_vfs::memfs::{MemFs, TmpfsOptions};
 use os_vfs::procfs::{ProcDynamicEntry, ProcFs, ProcProvider};
-use os_vfs::sharefs::{LoopbackShareTransport, ShareError, ShareFs};
 use os_vfs::{
     BoxFuture, Conflict, Cred, DefaultFilesystemFactory, DirEntry, Entry, FileRef, FileType,
     Filesystem, FsId, FsType, Handle, Identity, LockFamily, LockKind, LockRange, Metadata,
@@ -44,21 +44,25 @@ struct TestEnv {
 }
 
 fn boot_env() -> TestEnv {
+    boot_env_with_root(FsType::Cloud, "cloud")
+}
+
+fn boot_env_with_root(root_fstype: FsType, root_source: &str) -> TestEnv {
     let clock: Rc<dyn Fn() -> (u64, u32)> = Rc::new(|| (1_700_000_000, 0));
     let factory = Rc::new(DefaultFilesystemFactory::new(Rc::clone(&clock)));
     let root_fs = Rc::new(MemFs::new(
-        FsId("cloud:root".into()),
+        FsId(format!("{root_source}:root")),
         1,
         0,
         0,
         0o755,
         Box::new(|| (1_700_000_000, 0)),
     ));
-    let root_backing = Rc::new(MountBacking::new(root_fs, FsType::Cloud));
+    let root_backing = Rc::new(MountBacking::new(root_fs, root_fstype));
     let vfs = run(Vfs::boot(
         "inst-l2-test",
         root_backing,
-        "cloud",
+        root_source,
         factory.clone(),
     ))
     .unwrap();
@@ -218,7 +222,18 @@ fn fs_types_mount_flags_propagation_and_tmpfs_options() {
         ("sharefs", FsType::ShareFs, fs_magic::FUSE_SUPER_MAGIC, true),
         ("image", FsType::Image, fs_magic::SQUASHFS_MAGIC, true),
         ("tmpfs", FsType::TmpFs, fs_magic::TMPFS_MAGIC, false),
+        ("ramfs", FsType::RamFs, fs_magic::RAMFS_MAGIC, false),
         ("proc", FsType::Proc, fs_magic::PROC_SUPER_MAGIC, false),
+        ("sysfs", FsType::SysFs, fs_magic::SYSFS_MAGIC, false),
+        ("cgroup2", FsType::Cgroup2, fs_magic::CGROUP2_SUPER_MAGIC, false),
+        ("mqueue", FsType::Mqueue, fs_magic::MQUEUE_MAGIC, false),
+        (
+            "securityfs",
+            FsType::SecurityFs,
+            fs_magic::SECURITYFS_MAGIC,
+            false,
+        ),
+        ("debugfs", FsType::DebugFs, fs_magic::DEBUGFS_MAGIC, false),
         (
             "devtmpfs",
             FsType::DevTmpFs,
@@ -239,16 +254,31 @@ fn fs_types_mount_flags_propagation_and_tmpfs_options() {
         assert_eq!(parsed.is_user_mountable(), user_ok);
     }
 
-    for bad in ["sysfs", "", "ext4", "overlay", "TMPFS"] {
+    for bad in [
+        "",
+        "ext4",
+        "overlay",
+        "TMPFS",
+        "pipefs",
+        "sockfs",
+        "nsfs",
+        "anon_inodefs",
+    ] {
         assert_eq!(FsType::parse(bad), Err(Errno::ENODEV), "for {bad}");
     }
 
     let env = boot_env();
     run(env.vfs.mkdirat(1, StartAnchor::Root, "/mnt/t", 0o755)).unwrap();
 
-    // Unknown fstypes including "sysfs" -> ENODEV; missing fstype -> EINVAL.
+    // Unknown and kernel-internal fstypes -> ENODEV; missing fstype -> EINVAL.
     assert_eq!(
-        run(env.vfs.mount(1, "sysfs", "/mnt/t", Some("sysfs"), 0, None)),
+        run(env.vfs.mount(1, "ext4", "/mnt/t", Some("ext4"), 0, None)),
+        Err(Errno::ENODEV)
+    );
+    assert_eq!(
+        run(env
+            .vfs
+            .mount(1, "sockfs", "/mnt/t", Some("sockfs"), 0, None)),
         Err(Errno::ENODEV)
     );
     assert_eq!(
@@ -552,7 +582,7 @@ fn bind_mounts_file_bind_self_descendant_rbind_and_exdev() {
 
 #[test]
 fn ms_move_and_switch_root_sequence() {
-    let env = boot_env();
+    let env = boot_env_with_root(FsType::TmpFs, "initramfs");
     run(env.vfs.mkdirat(1, StartAnchor::Root, "/mnt/a", 0o755)).unwrap();
     run(env.vfs.mkdirat(1, StartAnchor::Root, "/mnt/b", 0o755)).unwrap();
     run(env
@@ -664,6 +694,47 @@ fn ms_move_and_switch_root_sequence() {
     ))
     .unwrap();
     run(env.vfs.close(1, old_root_fd)).unwrap();
+
+    // 5. Post-boot root-switch preconditions (`KERNEL2-P2-06`):
+    //    - A second `MS_MOVE` onto `/` by PID 1 after switching fails with `EINVAL`.
+    //    - Any non-PID-1 root caller (`uid == 0`) calling `MS_MOVE` onto `/` fails with `EPERM`.
+    run(env.vfs.mkdirat(1, StartAnchor::Root, "/again", 0o755)).unwrap();
+    run(env
+        .vfs
+        .mount(1, "again", "/again", Some("tmpfs"), 0, None))
+    .unwrap();
+    assert_eq!(
+        run(env
+            .vfs
+            .mount(1, "/again", "/", None, mount_flags::MS_MOVE, None)),
+        Err(Errno::EINVAL)
+    );
+    let env2 = boot_env_with_root(FsType::TmpFs, "initramfs");
+    run(env2.vfs.mkdirat(1, StartAnchor::Root, "/sysroot", 0o755)).unwrap();
+    run(env2
+        .vfs
+        .mount(1, "newroot", "/sysroot", Some("tmpfs"), 0, None))
+    .unwrap();
+    env2.vfs.fork_process(1, 2, 0).unwrap();
+    assert_eq!(
+        run(env2
+            .vfs
+            .mount(2, "/sysroot", "/", None, mount_flags::MS_MOVE, None)),
+        Err(Errno::EPERM)
+    );
+    // Non-tmpfs root rejects `MS_MOVE` onto `/` even for PID 1 (`EINVAL`).
+    let env3 = boot_env();
+    run(env3.vfs.mkdirat(1, StartAnchor::Root, "/sysroot", 0o755)).unwrap();
+    run(env3
+        .vfs
+        .mount(1, "newroot", "/sysroot", Some("tmpfs"), 0, None))
+    .unwrap();
+    assert_eq!(
+        run(env3
+            .vfs
+            .mount(1, "/sysroot", "/", None, mount_flags::MS_MOVE, None)),
+        Err(Errno::EINVAL)
+    );
 }
 
 // -----------------------------------------------------------------------------
@@ -937,6 +1008,8 @@ fn remount_flags_enforcement_sticky_links_and_maxsymlinks() {
 
 struct PendingFs {
     inner: Rc<MemFs>,
+    fail_open_ino: Cell<Option<u64>>,
+    walk_reply: RefCell<Option<Walked>>,
     block_reads: Cell<bool>,
     block_writes: Cell<bool>,
     block_opens: Cell<bool>,
@@ -958,6 +1031,8 @@ impl PendingFs {
                 0o777,
                 Box::new(|| (1_700_000_000, 0)),
             )),
+            fail_open_ino: Cell::new(None),
+            walk_reply: RefCell::new(None),
             block_reads: Cell::new(false),
             block_writes: Cell::new(false),
             block_opens: Cell::new(false),
@@ -974,6 +1049,120 @@ impl PendingFs {
         for w in wakers {
             w.wake();
         }
+    }
+}
+
+#[test]
+fn recursive_bind_discards_staging_on_child_failure_or_namespace_change() {
+    let env = boot_env();
+    let ns = env.vfs.system_namespace();
+    let fs = Rc::new(PendingFs::new("failed-child"));
+    run(env.vfs.mount_on_namespace(
+        &ns,
+        &Cred::root(),
+        Rc::new(MountBacking::new(fs.clone(), FsType::TmpFs)),
+        None,
+        "source",
+        "/opt",
+        MountFlags::default(),
+        0,
+        None,
+    ))
+    .unwrap();
+    let child = run(fs.mkdir(&Cred::root(), &fs.root(), "child", 0o755)).unwrap();
+    run(env
+        .vfs
+        .mount(1, "child", "/opt/child", Some("tmpfs"), 0, None))
+    .unwrap();
+    let count = ns.borrow().len();
+    let generation = ns.borrow().generation();
+    let opens = fs.active_opens.get();
+    fs.fail_open_ino.set(Some(child.handle.node.ino));
+    assert_eq!(
+        run(env.vfs.mount(
+            1,
+            "/opt",
+            "/mnt",
+            None,
+            mount_flags::MS_BIND | mount_flags::MS_REC,
+            None
+        )),
+        Err(Errno::EIO)
+    );
+    assert_eq!(
+        (ns.borrow().len(), ns.borrow().generation()),
+        (count, generation)
+    );
+    assert_eq!(fs.active_opens.get(), opens);
+    assert_eq!(
+        run(env.vfs.statat(1, StartAnchor::Root, "/mnt/child", true)).err(),
+        Some(Errno::ENOENT)
+    );
+
+    fs.fail_open_ino.set(None);
+    fs.block_opens.set(true);
+    let mut binding = std::pin::pin!(env.vfs.mount(
+        1,
+        "/opt",
+        "/mnt",
+        None,
+        mount_flags::MS_BIND | mount_flags::MS_REC,
+        None
+    ));
+    assert!(poll_once(&mut binding).is_pending());
+    run(env
+        .vfs
+        .mount(1, "replacement", "/mnt", Some("tmpfs"), 0, None))
+    .unwrap();
+    fs.block_opens.set(false);
+    fs.wake_all();
+    assert_eq!(poll_once(&mut binding), Poll::Ready(Err(Errno::EAGAIN)));
+    assert_eq!(ns.borrow().len(), count + 1);
+    assert_eq!(fs.active_opens.get(), opens);
+    assert_eq!(
+        run(env.vfs.statat(1, StartAnchor::Root, "/mnt/child", true)).err(),
+        Some(Errno::ENOENT)
+    );
+}
+
+#[test]
+fn malformed_provider_walk_results_fail_without_resolving_an_ancestor() {
+    use abi::fs::Stop;
+    let env = boot_env();
+    let fs = Rc::new(PendingFs::new("bad-walk"));
+    run(env.vfs.mount_on_namespace(
+        &env.vfs.system_namespace(),
+        &Cred::root(),
+        Rc::new(MountBacking::new(fs.clone(), FsType::TmpFs)),
+        None,
+        "bad-walk",
+        "/opt",
+        MountFlags::default(),
+        0,
+        None,
+    ))
+    .unwrap();
+    let dir = run(fs.mkdir(&Cred::root(), &fs.root(), "one", 0o755)).unwrap();
+    let mut foreign = dir.clone();
+    foreign.handle.fs = FsId("other".into());
+    let mut file = dir.clone();
+    file.metadata.file_type = FileType::File;
+    for (entries, stop) in [
+        (vec![dir.clone(); 3], None),
+        (vec![dir.clone()], None),
+        (vec![dir.clone(), foreign], None),
+        (vec![file, dir.clone()], None),
+        (vec![dir.clone()], Some(Stop::Missing(0))),
+        (vec![dir.clone()], Some(Stop::NotDirectory(0))),
+        (vec![dir.clone()], Some(Stop::Symlink(0))),
+        (vec![], Some(Stop::Symlink(usize::MAX))),
+    ] {
+        fs.walk_reply.replace(Some(Walked { entries, stop }));
+        assert_eq!(
+            run(env.vfs.statat(1, StartAnchor::Root, "/opt/one/two", true)).err(),
+            Some(Errno::EIO)
+        );
+        assert!(fs.walk_reply.borrow().is_none());
     }
 }
 
@@ -1018,6 +1207,9 @@ impl Filesystem for PendingFs {
         dir: &'a Handle,
         names: &'a [String],
     ) -> BoxFuture<'a, Walked> {
+        if let Some(reply) = self.walk_reply.borrow_mut().take() {
+            return Box::pin(async { Ok(reply) });
+        }
         self.inner.walk(cred, dir, names)
     }
     fn parent<'a>(
@@ -1161,6 +1353,9 @@ impl Filesystem for PendingFs {
                 wakers: &self.wakers,
             }
             .await;
+            if self.fail_open_ino.get() == Some(handle.node.ino) {
+                return Err(Errno::EIO);
+            }
             let open = self.inner.open(cred, handle, options).await?;
             self.active_opens.set(self.active_opens.get() + 1);
             Ok(open)
@@ -2077,9 +2272,8 @@ fn unshare_setns_clone_sharing_mountinfo_escaping_and_all_drivers() {
 
     // Foreign-instance `MountNs` `FileRef` MUST be rejected with `EINVAL`!
     let foreign_ns = env.vfs.system_namespace();
-    let foreign_file = FileRef::new_mount_ns(
-        proc_fs.clone(),
-        None,
+    let foreign_file = FileRef::new_ns_on_nsfs(
+        Rc::clone(&env.vfs.kern_mounts().nsfs),
         "foreign-instance-id".into(),
         foreign_ns,
         os_vfs::Access::Read,
@@ -2277,12 +2471,25 @@ fn unshare_setns_clone_sharing_mountinfo_escaping_and_all_drivers() {
     );
 
     let mut ext_blobs = MemoryBlobStore::new();
-    let sha = "a".repeat(64);
-    ext_blobs.insert(&sha, b"ext-payload".to_vec());
+    let payload = b"ext-payload";
+    let sha = os_gui_proto::sha256_hex(payload);
+    ext_blobs.insert(&sha, payload.to_vec());
     let comp_json = serde_json::json!({
         "entries": {
             "/": { "path": "/", "uid": 1001, "gid": 1001, "mode": 0o755, "node": { "type": "directory" } },
-            "/tool.txt": { "path": "/tool.txt", "uid": 1001, "gid": 1001, "mode": 0o644, "node": { "type": "file", "sha256": sha, "size": 11 } }
+            "/tool.txt": {
+                "path": "/tool.txt",
+                "uid": 1001,
+                "gid": 1001,
+                "mode": 0o644,
+                "node": {
+                    "type": "file",
+                    "sha256": sha,
+                    "size": payload.len(),
+                    "chunk_size": 65536,
+                    "chunks": [sha]
+                }
+            }
         }
     })
     .to_string();
@@ -3541,11 +3748,17 @@ fn p2_and_p3_mountinfo_rbind_rename_slashes_setns_atime_chardev_and_misc() {
         "chroot into subdir must emit containing mount at / with /subjail root:\n{subjail_mi}"
     );
 
-    // 3. `M-P2-05` & `M-P3-01.3`: Chrooted `setns` -> `EINVAL` (no chroot escape!), and `setns`
-    //    checks `EBADF` / `O_PATH` (`EBADF`) before `nstype` (`EINVAL`)!
+    // 3. `M-P2-05` & `M-P3-01.3`: Chrooted `setns` -> `EINVAL` (no chroot escape!), `setns`
+    //    checks `EBADF` / `O_PATH` (`EBADF`) before `nstype` (`EINVAL`), and Linux `clone(2)`
+    //    rejects `CLONE_NEWNS | CLONE_FS` with `EINVAL` (while `CLONE_NEWNS` alone succeeds).
+    assert_eq!(
+        env.vfs
+            .fork_process(1, 131, unshare_flags::CLONE_NEWNS | unshare_flags::CLONE_FS),
+        Err(Errno::EINVAL)
+    );
     env.vfs
-        .fork_process(1, 131, unshare_flags::CLONE_NEWNS | unshare_flags::CLONE_FS)
-        .unwrap(); // `M-P3-02.1`: `CLONE_NEWNS | CLONE_FS` allowed!
+        .fork_process(1, 131, unshare_flags::CLONE_NEWNS)
+        .unwrap();
     let ns131_fd = run(env
         .vfs
         .openat(1, StartAnchor::Root, "/proc/131/ns/mnt", abi::O_RDONLY, 0))

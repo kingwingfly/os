@@ -308,6 +308,9 @@ pub fn statx_fd(fd: BorrowedFd<'_>) -> Result<HostStat, Errno> {
     if rc != 0 {
         return Err(last_errno());
     }
+    if stx.stx_mask & libc::STATX_NLINK == 0 {
+        return Err(Errno::EIO);
+    }
     let kind = match u32::from(stx.stx_mode) & libc::S_IFMT {
         libc::S_IFDIR => HostKind::Dir,
         libc::S_IFREG => HostKind::File,

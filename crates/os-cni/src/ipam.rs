@@ -5,14 +5,18 @@ use crate::spec::{
     CniAttachmentDescriptor, CniError,
 };
 use abi::Errno;
+use abi::overlay::Ipv4Cidr;
+use os_cluster_state::fencing::{decode_record, encode_record};
 use os_cluster_state::{
     ClusterCall, ClusterError, ClusterReply, Compare, CompareOp, CompareTarget, KeyValue, RangeEnd,
     TxnOp,
 };
-use abi::overlay::{Ipv4Cidr};
-use os_net_policy::overlay::{IpamLeaseRecord, OVERLAY_V4_SUPERNET, OverlayEndpointRecord, TenantOverlayConfig, overlay_config_key, overlay_endpoint_key, overlay_ipam_v4_key, overlay_ipam_v4_prefix, overlay_node_endpoint_key};
-use os_cluster_state::fencing::{decode_record, encode_record};
 use os_cluster_state::{ClusterGrant, ClusterStore};
+use os_net_policy::overlay::{
+    IpamLeaseRecord, OVERLAY_V4_SUPERNET, OverlayEndpointRecord, TenantOverlayConfig,
+    overlay_network_config_key, overlay_network_endpoint_key, overlay_network_ipam_v4_key,
+    overlay_network_ipam_v4_prefix, overlay_network_node_endpoint_key,
+};
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -112,29 +116,25 @@ async fn list_prefix<C: ClusterStore>(
     prefix: &str,
     now_secs: u64,
 ) -> Result<(u64, Vec<KeyValue>), CniError> {
-    let reply = store
-        .rpc(
-            grant,
-            ClusterCall::Range {
-                key: prefix.to_string(),
-                range_end: RangeEnd::Prefix,
-                limit: Some(512),
-                revision: 0,
-                keys_only: false,
-                count_only: false,
-            },
-            now_secs,
-        )
+    os_cluster_state::range::scan_prefix(store, grant, prefix, 256, now_secs)
         .await
-        .map_err(|e| map_cluster_err(e, "range prefix"))?;
-    match reply {
-        ClusterReply::Range { revision, kvs, .. } => Ok((revision, kvs)),
-        _ => Err(CniError::new(
-            CNI_ERR_INTERNAL,
-            "unexpected ClusterState reply",
-            "expected Range prefix reply",
-        )),
+        .map_err(|e| map_cluster_err(e, "range prefix"))
+}
+
+fn endpoint_id(container: &str, ifname: &str) -> String {
+    if ifname == "eth0" {
+        container.to_owned()
+    } else {
+        format!("{container}/{ifname}")
     }
+}
+
+fn endpoint_key(tenant: &str, network: &str, container: &str, ifname: &str) -> String {
+    overlay_network_endpoint_key(tenant, network, &endpoint_id(container, ifname))
+}
+
+fn ip_key(tenant: &str, network: &str, ip: Ipv4Addr) -> String {
+    overlay_network_ipam_v4_key(tenant, network, ip)
 }
 
 async fn ensure_tenant_config<C: ClusterStore>(
@@ -146,7 +146,7 @@ async fn ensure_tenant_config<C: ClusterStore>(
     mtu: u16,
     now_secs: u64,
 ) -> Result<TenantOverlayConfig, CniError> {
-    let key = overlay_config_key(tenant);
+    let key = overlay_network_config_key(tenant, network);
     if let (_, Some(kv)) = get_single_kv(store, grant, &key, now_secs).await? {
         return decode_record::<TenantOverlayConfig>(&kv)
             .map_err(|e| map_cluster_err(e, "decode TenantOverlayConfig"));
@@ -287,6 +287,79 @@ async fn lease_is_alive<C: ClusterStore>(
     }
 }
 
+async fn existing_allocation<C: ClusterStore>(
+    store: &C,
+    grant: &ClusterGrant,
+    req: &IpamAllocRequest,
+    key: &str,
+    now: u64,
+) -> Result<Option<AllocatedIpam>, CniError> {
+    let Some(kv) = get_single_kv(store, grant, key, now).await?.1 else {
+        return Ok(None);
+    };
+    let ep: OverlayEndpointRecord =
+        decode_record(&kv).map_err(|e| map_cluster_err(e, "decode endpoint"))?;
+    let invalid = || {
+        CniError::new(
+            CNI_ERR_INVALID_CONFIG,
+            "incompatible existing IPAM attachment",
+            key,
+        )
+    };
+    if ep.tenant != req.tenant
+        || ep.network != req.network
+        || ep.endpoint_id != req.endpoint_id
+        || ep.ifname != req.ifname
+        || ep.node_id != req.node_id
+        || ep.lease_id != kv.lease_id
+        || ep.fence_epoch == 0
+    {
+        return Err(invalid());
+    }
+    if !lease_is_alive(store, grant, ep.lease_id, now).await? {
+        return Err(invalid());
+    }
+    let ip = ep.ip.parse().map_err(|_| invalid())?;
+    if req.static_ip.is_some_and(|wanted| wanted != ip) {
+        return Err(invalid());
+    }
+    let address_key = ip_key(&req.tenant, &req.network, ip);
+    let address = get_single_kv(store, grant, &address_key, now)
+        .await?
+        .1
+        .ok_or_else(invalid)?;
+    let rec: IpamLeaseRecord =
+        decode_record(&address).map_err(|e| map_cluster_err(e, "decode IPAM lease"))?;
+    if address.lease_id != ep.lease_id
+        || rec.lease_id != ep.lease_id
+        || rec.fence_epoch != ep.fence_epoch
+        || rec.tenant != ep.tenant
+        || rec.network != ep.network
+        || rec.ifname != ep.ifname
+        || rec.node_id != ep.node_id
+        || rec.endpoint_id != ep.endpoint_id
+        || rec.ip != ep.ip
+    {
+        return Err(invalid());
+    }
+    Ok(Some(AllocatedIpam {
+        ip,
+        prefix_len: ep.prefix_len,
+        gateway: ep.gateway.parse().map_err(|_| invalid())?,
+        cidr: Ipv4Cidr::parse(&ep.cidr).ok_or_else(invalid)?,
+        tenant: ep.tenant,
+        network: ep.network,
+        endpoint_id: ep.endpoint_id,
+        node_id: ep.node_id,
+        ifname: ep.ifname,
+        ipv6: ep.ipv6,
+        mtu: ep.mtu,
+        lease_id: ep.lease_id,
+        fence_epoch: ep.fence_epoch,
+        allocated_at: ep.allocated_at,
+    }))
+}
+
 /// Atomically allocate (or idempotently return existing live) lease-backed IP in `ClusterState`.
 pub async fn allocate_ipam<C: ClusterStore>(
     store: &C,
@@ -319,45 +392,16 @@ pub async fn allocate_ipam<C: ClusterStore>(
         .ok_or_else(|| {
             CniError::new(CNI_ERR_INTERNAL, "no gateway in CIDR", cfg.cidr_v4.clone())
         })?;
-    let ep_key = overlay_endpoint_key(&req.tenant, &req.endpoint_id);
-    let node_ep_key = overlay_node_endpoint_key(&req.tenant, &req.node_id, &req.endpoint_id);
+    let ep_key = endpoint_key(&req.tenant, &req.network, &req.endpoint_id, &req.ifname);
+    let node_ep_key = overlay_network_node_endpoint_key(
+        &req.tenant,
+        &req.network,
+        &req.node_id,
+        &endpoint_id(&req.endpoint_id, &req.ifname),
+    );
 
-    // Idempotent ADD retry: if endpoint already has a live lease, return it directly
-    // (rejecting a conflicting explicit staticIp request).
-    if let (_, Some(ep_kv)) = get_single_kv(store, grant, &ep_key, now_secs).await?
-        && let Ok(existing) = decode_record::<OverlayEndpointRecord>(&ep_kv)
-        && existing.endpoint_id == req.endpoint_id
-        && lease_is_alive(store, grant, existing.lease_id, now_secs).await?
-        && let Ok(ip) = existing.ip.parse::<Ipv4Addr>()
-    {
-        if let Some(want) = req.static_ip
-            && want != ip
-        {
-            return Err(CniError::new(
-                CNI_ERR_INVALID_CONFIG,
-                "conflicting staticIp for existing endpoint",
-                format!(
-                    "endpoint '{}' already holds live IP {ip}, cannot reassign to {want}",
-                    req.endpoint_id
-                ),
-            ));
-        }
-        return Ok(AllocatedIpam {
-            tenant: existing.tenant,
-            network: existing.network,
-            endpoint_id: existing.endpoint_id,
-            node_id: existing.node_id,
-            ifname: existing.ifname,
-            ip,
-            prefix_len: cidr.prefix_len,
-            gateway,
-            cidr,
-            ipv6: existing.ipv6,
-            mtu: existing.mtu,
-            lease_id: existing.lease_id,
-            fence_epoch: existing.fence_epoch,
-            allocated_at: now_secs,
-        });
+    if let Some(alloc) = existing_allocation(store, grant, req, &ep_key, now_secs).await? {
+        return Ok(alloc);
     }
 
     if let Some(static_ip) = req.static_ip
@@ -371,7 +415,7 @@ pub async fn allocate_ipam<C: ClusterStore>(
     }
 
     let lease_id = grant_lease(store, grant, req.lease_ttl_secs, &req.node_id, now_secs).await?;
-    let prefix = overlay_ipam_v4_prefix(&req.tenant);
+    let prefix = overlay_network_ipam_v4_prefix(&req.tenant, &req.network);
 
     for _attempt in 0..16 {
         let (rev, kvs) = match list_prefix(store, grant, &prefix, now_secs).await {
@@ -435,7 +479,7 @@ pub async fn allocate_ipam<C: ClusterStore>(
         };
 
         let fence_epoch = rev.saturating_add(1);
-        let ip_key = overlay_ipam_v4_key(&req.tenant, chosen_ip);
+        let ip_key = ip_key(&req.tenant, &req.network, chosen_ip);
         let ip_rec = IpamLeaseRecord {
             tenant: req.tenant.clone(),
             network: req.network.clone(),
@@ -538,43 +582,18 @@ pub async fn allocate_ipam<C: ClusterStore>(
             Ok(ClusterReply::Txn {
                 succeeded: false, ..
             }) => {
-                if let (_, Some(ep_kv)) = get_single_kv(store, grant, &ep_key, now_secs).await?
-                    && let Ok(existing) = decode_record::<OverlayEndpointRecord>(&ep_kv)
-                    && existing.endpoint_id == req.endpoint_id
-                    && lease_is_alive(store, grant, existing.lease_id, now_secs).await?
-                    && let Ok(ip) = existing.ip.parse::<Ipv4Addr>()
-                {
-                    let _ = store
-                        .rpc(grant, ClusterCall::LeaseRevoke { lease_id }, now_secs)
-                        .await;
-                    if let Some(want) = req.static_ip
-                        && want != ip
-                    {
-                        return Err(CniError::new(
-                            CNI_ERR_INVALID_CONFIG,
-                            "conflicting staticIp for existing endpoint",
-                            format!(
-                                "endpoint '{}' already holds live IP {ip}, cannot reassign to {want}",
-                                req.endpoint_id
-                            ),
-                        ));
+                match existing_allocation(store, grant, req, &ep_key, now_secs).await {
+                    Ok(None) => {}
+                    existing => {
+                        let _ = store
+                            .rpc(grant, ClusterCall::LeaseRevoke { lease_id }, now_secs)
+                            .await;
+                        return existing.and_then(|v| {
+                            v.ok_or_else(|| {
+                                CniError::new(CNI_ERR_INTERNAL, "missing allocation", "")
+                            })
+                        });
                     }
-                    return Ok(AllocatedIpam {
-                        tenant: existing.tenant,
-                        network: existing.network,
-                        endpoint_id: existing.endpoint_id,
-                        node_id: existing.node_id,
-                        ifname: existing.ifname,
-                        ip,
-                        prefix_len: cidr.prefix_len,
-                        gateway,
-                        cidr,
-                        ipv6: existing.ipv6,
-                        mtu: existing.mtu,
-                        lease_id: existing.lease_id,
-                        fence_epoch: existing.fence_epoch,
-                        allocated_at: now_secs,
-                    });
                 }
                 continue;
             }
@@ -625,7 +644,12 @@ pub async fn check_ipam<C: ClusterStore>(
         ));
     }
 
-    let ep_key = overlay_endpoint_key(&desc.tenant, &desc.container_id);
+    let ep_key = endpoint_key(
+        &desc.tenant,
+        &desc.network,
+        &desc.container_id,
+        &desc.ifname,
+    );
     let (_, ep_kv) = get_single_kv(store, grant, &ep_key, now_secs).await?;
     let ep_kv = ep_kv.ok_or_else(|| {
         CniError::new(
@@ -636,7 +660,13 @@ pub async fn check_ipam<C: ClusterStore>(
     })?;
     let ep_rec: OverlayEndpointRecord =
         decode_record(&ep_kv).map_err(|e| map_cluster_err(e, "decode endpoint record"))?;
-    if ep_rec.ip != desc.ip
+    if ep_rec.tenant != desc.tenant
+        || ep_rec.network != desc.network
+        || ep_rec.node_id != desc.node_id
+        || ep_rec.endpoint_id != desc.container_id
+        || ep_kv.lease_id != desc.lease_id
+        || desc.fence_epoch == 0
+        || ep_rec.ip != desc.ip
         || ep_rec.lease_id != desc.lease_id
         || ep_rec.fence_epoch != desc.fence_epoch
         || ep_rec.ifname != desc.ifname
@@ -663,7 +693,7 @@ pub async fn check_ipam<C: ClusterStore>(
             desc.ip.clone(),
         )
     })?;
-    let ip_key = overlay_ipam_v4_key(&desc.tenant, ip);
+    let ip_key = ip_key(&desc.tenant, &desc.network, ip);
     let (_, ip_kv) = get_single_kv(store, grant, &ip_key, now_secs).await?;
     let ip_kv = ip_kv.ok_or_else(|| {
         CniError::new(
@@ -674,7 +704,13 @@ pub async fn check_ipam<C: ClusterStore>(
     })?;
     let ip_rec: IpamLeaseRecord =
         decode_record(&ip_kv).map_err(|e| map_cluster_err(e, "decode IPAM record"))?;
-    if ip_rec.endpoint_id != desc.container_id
+    if ip_rec.network != desc.network
+        || ip_rec.ifname != desc.ifname
+        || ip_rec.node_id != desc.node_id
+        || ip_rec.tenant != desc.tenant
+        || ip_rec.ip != desc.ip
+        || ip_kv.lease_id != desc.lease_id
+        || ip_rec.endpoint_id != desc.container_id
         || ip_rec.lease_id != desc.lease_id
         || ip_rec.fence_epoch != desc.fence_epoch
     {
@@ -691,12 +727,71 @@ pub async fn check_ipam<C: ClusterStore>(
     Ok(())
 }
 
-/// Strictly idempotent, host-loss-resilient, CAS-guarded IPAM release (`CNI DEL`).
-///
-/// - Recovers `(ip, lease_id, node_id)` from `ClusterState` if local `$stateDir` was wiped.
-/// - Ignores `ENOENT` on `LeaseRevoke` (already expired on host loss).
-/// - Deletes `ip_key` ONLY IF stored `endpoint_id == container_id` via CAS `ModRevision` check,
-///   so a delayed `DEL` never frees an IP that another pod legitimately reallocated after expiry!
+/// Resolve the exact live generation before removing any interface. All three IPAM
+/// indexes are attached to this unique lease and are removed atomically by LeaseRevoke.
+pub(crate) async fn teardown_lease<C: ClusterStore>(
+    store: &C,
+    grant: &ClusterGrant,
+    cfg: &crate::spec::CniNetConfig,
+    env: &crate::spec::CniEnv,
+    local: Option<&CniAttachmentDescriptor>,
+    now: u64,
+) -> Result<Option<u64>, CniError> {
+    attachment_lease(
+        store,
+        grant,
+        &cfg.tenant,
+        &cfg.name,
+        &env.container_id,
+        &env.ifname,
+        &cfg.node_id,
+        local,
+        now,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn attachment_lease<C: ClusterStore>(
+    store: &C,
+    grant: &ClusterGrant,
+    tenant: &str,
+    network: &str,
+    container: &str,
+    ifname: &str,
+    node: &str,
+    local: Option<&CniAttachmentDescriptor>,
+    now: u64,
+) -> Result<Option<u64>, CniError> {
+    let key = endpoint_key(tenant, network, container, ifname);
+    let Some(kv) = get_single_kv(store, grant, &key, now).await?.1 else {
+        return Ok(None);
+    };
+    let ep: OverlayEndpointRecord =
+        decode_record(&kv).map_err(|e| map_cluster_err(e, "decode endpoint"))?;
+    if ep.tenant != tenant
+        || ep.network != network
+        || ep.ifname != ifname
+        || ep.node_id != node
+        || ep.endpoint_id != container
+        || ep.fence_epoch == 0
+        || kv.lease_id == 0
+        || kv.lease_id != ep.lease_id
+        || local.is_some_and(|d| {
+            d.lease_id != ep.lease_id || d.fence_epoch != ep.fence_epoch || d.ip != ep.ip
+        })
+    {
+        return Err(CniError::new(
+            CNI_ERR_INVALID_CONFIG,
+            "attachment generation or owner changed",
+            key,
+        ));
+    }
+    Ok(Some(ep.lease_id))
+}
+
+/// Release IPAM after successful interface teardown. Single-interface callers without
+/// a local descriptor address the primary network and interface.
 pub async fn release_ipam<C: ClusterStore>(
     store: &C,
     grant: &ClusterGrant,
@@ -706,138 +801,55 @@ pub async fn release_ipam<C: ClusterStore>(
     local_hint: Option<&CniAttachmentDescriptor>,
     now_secs: u64,
 ) -> Result<(), CniError> {
-    let ep_key = overlay_endpoint_key(tenant, container_id);
-    let remote_ep_kv = get_single_kv(store, grant, &ep_key, now_secs).await?.1;
-    let remote_ep: Option<OverlayEndpointRecord> =
-        remote_ep_kv.as_ref().and_then(|kv| decode_record(kv).ok());
-
-    let mut candidate_leases = BTreeSet::new();
-    let mut candidate_ips = BTreeSet::new();
-    let mut candidate_nodes = BTreeSet::new();
-
-    if !node_id_hint.is_empty() {
-        candidate_nodes.insert(node_id_hint.to_string());
+    if local_hint.is_some_and(|d| {
+        d.tenant != tenant
+            || d.container_id != container_id
+            || (!node_id_hint.is_empty() && d.node_id != node_id_hint)
+    }) {
+        return Err(CniError::new(
+            CNI_ERR_INVALID_CONFIG,
+            "attachment identity mismatch",
+            container_id,
+        ));
     }
-    if let Some(hint) = local_hint {
-        if hint.lease_id != 0 {
-            candidate_leases.insert(hint.lease_id);
-        }
-        if let Ok(ip) = hint.ip.parse::<Ipv4Addr>() {
-            candidate_ips.insert(ip);
-        }
-        if !hint.node_id.is_empty() {
-            candidate_nodes.insert(hint.node_id.clone());
-        }
-    }
-    if let Some(ref ep) = remote_ep {
-        if ep.lease_id != 0 {
-            candidate_leases.insert(ep.lease_id);
-        }
-        if let Ok(ip) = ep.ip.parse::<Ipv4Addr>() {
-            candidate_ips.insert(ip);
-        }
-        if !ep.node_id.is_empty() {
-            candidate_nodes.insert(ep.node_id.clone());
-        }
-    }
-
-    // 1. Revoke lease(s) (monotonically unique LeaseIds; ignore ENOENT if already expired).
-    for lease_id in candidate_leases {
-        match store
-            .rpc(grant, ClusterCall::LeaseRevoke { lease_id }, now_secs)
-            .await
-        {
-            Ok(_) => {}
-            Err(e) if e.errno == Errno::ENOENT => {}
-            Err(e) => return Err(map_cluster_err(e, "lease_revoke")),
-        }
-    }
-
-    // 2. CAS-guarded conditional delete of IPAM record(s): ONLY delete if `endpoint_id == container_id`.
-    for ip in candidate_ips {
-        let ip_key = overlay_ipam_v4_key(tenant, ip);
-        if let (_, Some(kv)) = get_single_kv(store, grant, &ip_key, now_secs).await?
-            && let Ok(rec) = decode_record::<IpamLeaseRecord>(&kv)
-            && rec.endpoint_id == container_id
-        {
-            let _ = store
-                .rpc(
-                    grant,
-                    ClusterCall::Txn {
-                        compare: vec![Compare {
-                            key: ip_key.clone(),
-                            op: CompareOp::Equal,
-                            target: CompareTarget::ModRevision(kv.mod_revision),
-                        }],
-                        success: vec![TxnOp::DeleteRange {
-                            key: ip_key,
-                            range_end: RangeEnd::Exact,
-                            prev_kv: false,
-                        }],
-                        failure: vec![],
-                    },
-                    now_secs,
-                )
-                .await
-                .map_err(|e| map_cluster_err(e, "cas delete ip_key"))?;
-        }
-    }
-
-    // 3. CAS-guarded conditional delete of endpoint reverse index.
-    if let (_, Some(kv)) = get_single_kv(store, grant, &ep_key, now_secs).await?
-        && let Ok(rec) = decode_record::<OverlayEndpointRecord>(&kv)
-        && rec.endpoint_id == container_id
+    let (network, ifname, node) = local_hint
+        .map(|d| (d.network.as_str(), d.ifname.as_str(), d.node_id.as_str()))
+        .unwrap_or(("default", "eth0", node_id_hint));
+    if let Some(lease) = attachment_lease(
+        store,
+        grant,
+        tenant,
+        network,
+        container_id,
+        ifname,
+        node,
+        local_hint,
+        now_secs,
+    )
+    .await?
     {
-        let _ = store
-            .rpc(
-                grant,
-                ClusterCall::Txn {
-                    compare: vec![Compare {
-                        key: ep_key.clone(),
-                        op: CompareOp::Equal,
-                        target: CompareTarget::ModRevision(kv.mod_revision),
-                    }],
-                    success: vec![TxnOp::DeleteRange {
-                        key: ep_key,
-                        range_end: RangeEnd::Exact,
-                        prev_kv: false,
-                    }],
-                    failure: vec![],
-                },
-                now_secs,
-            )
-            .await
-            .map_err(|e| map_cluster_err(e, "cas delete ep_key"))?;
+        revoke(store, grant, lease, now_secs).await?;
     }
-
-    // 4. CAS-guarded conditional delete of node-endpoint index(es).
-    for nid in candidate_nodes {
-        let node_ep_key = overlay_node_endpoint_key(tenant, &nid, container_id);
-        if let Ok((_, Some(kv))) = get_single_kv(store, grant, &node_ep_key, now_secs).await
-            && let Ok(rec) = decode_record::<OverlayEndpointRecord>(&kv)
-            && rec.endpoint_id == container_id
-        {
-            let _ = store
-                .rpc(
-                    grant,
-                    ClusterCall::Txn {
-                        compare: vec![Compare {
-                            key: node_ep_key.clone(),
-                            op: CompareOp::Equal,
-                            target: CompareTarget::ModRevision(kv.mod_revision),
-                        }],
-                        success: vec![TxnOp::DeleteRange {
-                            key: node_ep_key,
-                            range_end: RangeEnd::Exact,
-                            prev_kv: false,
-                        }],
-                        failure: vec![],
-                    },
-                    now_secs,
-                )
-                .await;
-        }
-    }
-
     Ok(())
+}
+
+pub(crate) async fn revoke<C: ClusterStore>(
+    store: &C,
+    grant: &ClusterGrant,
+    lease_id: u64,
+    now: u64,
+) -> Result<(), CniError> {
+    match store
+        .rpc(grant, ClusterCall::LeaseRevoke { lease_id }, now)
+        .await
+    {
+        Ok(ClusterReply::LeaseRevoked { .. }) => Ok(()),
+        Err(e) if e.errno == Errno::ENOENT => Ok(()),
+        Err(e) => Err(map_cluster_err(e, "revoke attachment lease")),
+        _ => Err(CniError::new(
+            CNI_ERR_INTERNAL,
+            "unexpected lease revoke reply",
+            "",
+        )),
+    }
 }

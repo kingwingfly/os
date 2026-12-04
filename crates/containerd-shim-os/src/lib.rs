@@ -5,6 +5,7 @@
 //! and raw `/dev/vdN` volume mounts, enforces Wasmtime 51 epoch preemption on `Kill(SIGKILL)`,
 //! and explicitly rejects Linux ELF (`\x7fELF`) binaries with `ENOEXEC`.
 
+pub mod events;
 pub mod oci_spec;
 pub mod shim;
 pub mod task_proto;

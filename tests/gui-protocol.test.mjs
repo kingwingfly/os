@@ -52,25 +52,240 @@ test('G-05 the private port requires the exact frame, opaque origin and one-use 
   assert.equal(owner.length, 1); assert.equal(channel.length, 2);
   const received = new Promise(resolve => owner[0].once('message', resolve));
   channel[0].postMessage('private endpoint'); assert.equal(await received, 'private endpoint');
-  const control = async (serial, data = { op: 'focus_request' }) => {
+  const control = async (serial, data = { op: 'focus_request' }, expectedAccepted = true) => {
     const ack = new Promise(resolve => channel[1].once('message', resolve));
     channel[1].postMessage({ serial, data });
-    assert.equal(await ack, serial);
+    assert.deepEqual(await ack, { type: 'control-result', serial, accepted: expectedAccepted });
   };
-  await control(1); assert.deepEqual(controls, []);
-  document.activeElement = frame; await control(2);
+  await control(1, { op: 'focus_request' }, false); assert.deepEqual(controls, []);
+  document.activeElement = frame; await control(2, { op: 'focus_request' }, true);
   assert.deepEqual(controls, [{ op: 'focus_request' }]);
   const press = { op: 'pointer_down', pressedAt: 12 };
   adapter.hostControlFocus = 13;
   document.activeElement = { closest: () => ({}) }; // Host toolbar or chooser.
-  await control(3, press);
+  await control(3, press, false);
   document.activeElement = frame;
-  await control(4, press);
+  await control(4, press, false);
   assert.equal(controls.length, 1);
   document.activeElement = { closest: () => null }; // A different surface.
-  await control(5, { ...press, pressedAt: 14 });
+  await control(5, { ...press, pressedAt: 14 }, true);
   assert.equal(controls.at(-1).op, 'pointer_down');
+  // A fresher trusted OOPIF press succeeds even if parent activeElement is still on a non-modal
+  // chrome control (e.g. clicking a titlebar Close button on a dirty Editor, then Discard changes),
+  // whereas an open modal picker/popover still blocks presses.
+  document.activeElement = { closest: sel => (sel.includes('.titlebar button') ? {} : null) };
+  await control(6, { ...press, pressedAt: 15 }, true);
+  document.activeElement = { closest: sel => (sel.includes('.picker') ? {} : null) };
+  await control(7, { ...press, pressedAt: 16 }, false);
   frame.dispatchEvent(new Event('load')); assert.equal(revocations, 1);
+});
+test('WEB-R2-P2-04 host-side control drops return accepted:false and child discards queued app actions', async t => {
+  const parent = new EventTarget(), channel = [], owner = [];
+  const child = { postMessage: (_, target, ports) => channel.push(...ports) };
+  globalThis.window = parent;
+  globalThis.document = { createElement: () => Object.assign(new EventTarget(), { contentWindow: child, setAttribute() {} }) };
+  t.after(() => { delete globalThis.window; delete globalThis.document; for (const port of [...channel, ...owner]) port.close(); });
+  const inputs = [];
+  const adapter = Object.create(HostPresentationAdapter.prototype);
+  adapter.hostControlFocus = -Infinity;
+  adapter.drag = { pointer: 1 };
+  adapter.press = null;
+  adapter.tracking = null;
+  adapter.input = e => { inputs.push(e); return Promise.resolve(); };
+  const surface = { id: 9, frame: { getBoundingClientRect: () => ({ left: 0, top: 0 }) } };
+  const bundle = { html: '', css: '', js: '' };
+  const frame = await documentFrame(
+    { bundle, script_sha256: sha(''), style_sha256: sha('') },
+    'DropCheck',
+    {
+      port: p => owner.push(p),
+      revoke: () => owner[0]?.close(),
+      control: data => adapter.control(surface, data),
+      canPress: at => adapter.canPress(at),
+      error: assert.fail,
+    },
+    new AbortController().signal,
+  );
+  const nonce = frame.srcdoc.match(/\)\("([0-9a-f]{32})",/)[1];
+  parent.dispatchEvent(Object.assign(new Event('message'), { source: child, origin: 'null', data: { type: 'gui-frame-ready', bootNonce: nonce } }));
+  frame.dispatchEvent(new Event('load'));
+  await new Promise(resolve => setImmediate(resolve));
+  document.activeElement = frame;
+  // 1. Host drag drops non-pointer_up control -> explicit accepted: false.
+  const sendCtrl = async (serial, data) => {
+    const ack = new Promise(resolve => channel[1].once('message', resolve));
+    channel[1].postMessage({ serial, data });
+    return await ack;
+  };
+  assert.deepEqual(
+    await sendCtrl(1, { op: 'pointer_down', pointer_id: 2, button: 0, pressedAt: 100 }),
+    { type: 'control-result', serial: 1, accepted: false },
+  );
+  assert.equal(inputs.length, 0);
+  // 2. End drag, accept pointer_down for pointer 2, then reject conflicting pointer 3.
+  adapter.drag = null;
+  assert.deepEqual(
+    await sendCtrl(2, { op: 'pointer_down', pointer_id: 2, button: 0, pressedAt: 101 }),
+    { type: 'control-result', serial: 2, accepted: true },
+  );
+  assert.equal(inputs.length, 1);
+  assert.deepEqual(
+    await sendCtrl(3, { op: 'pointer_down', pointer_id: 3, button: 0, pressedAt: 102 }),
+    { type: 'control-result', serial: 3, accepted: false },
+  );
+  assert.equal(inputs.length, 1);
+  // 3. Verify child bootstrap discards queued app-port messages on rejected serials
+  //    and forwards only messages belonging to accepted serials.
+  const bootMatch = frame.srcdoc.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(bootMatch, 'bootstrap script present');
+  assert.match(bootMatch[1], /payload\.type !== 'control-result'/);
+  assert.match(bootMatch[1], /accepted && head\.serial === ack/);
+});
+test('WEB-R2-P1-08 registered game embeds use opaque sandbox and postMessage disposal', async t => {
+  const attrs = new Map();
+  const posted = [];
+  let removed = false;
+  const fakeIframe = {
+    className: '',
+    src: '',
+    title: '',
+    allow: '',
+    credentialless: false,
+    contentWindow: {
+      postMessage: (msg, origin) => posted.push({ msg, origin }),
+      signal: { dispose: () => assert.fail('must never directly invoke contentWindow.signal.dispose') },
+    },
+    setAttribute: (k, v) => attrs.set(k, v),
+    focus() {},
+    remove() { removed = true; },
+  };
+  globalThis.window = { addEventListener() {}, dispatchEvent() {} };
+  globalThis.document = {
+    createElement: tag => tag === 'iframe' ? fakeIframe : { setAttribute() {}, className: '' },
+  };
+  t.after(() => { delete globalThis.window; delete globalThis.document; });
+  const adapter = new HostPresentationAdapter(
+    { append() {} },
+    { input() {}, resolveGameUrl: entry => entry === 'demo' ? '/content/demo.html' : null },
+  );
+  const appended = [];
+  const surface = { id: 1, content: { append: el => appended.push(el) }, gameFrame: null };
+  adapter.surfaces.set(1, surface);
+  await adapter.display({ op: 'set_game_embed', surface_id: 1, entry: 'demo', title: 'Demo Game' });
+  assert.equal(appended.length, 1);
+  assert.equal(attrs.get('sandbox'), 'allow-scripts');
+  assert.equal(attrs.get('referrerpolicy'), 'no-referrer');
+  assert.equal(fakeIframe.credentialless, true);
+  assert.equal(fakeIframe.src, '/content/demo.html');
+  adapter.unmountGame(surface);
+  assert.equal(removed, true);
+  assert.deepEqual(posted, [{ msg: { type: 'os-game-dispose' }, origin: '*' }]);
+});
+test('delayed document iframe load does not steal focus from another focused surface', async t => {
+  const parent = new EventTarget();
+  const makeEl = tag => {
+    const el = Object.assign(new EventTarget(), {
+      tagName: tag.toUpperCase(),
+      className: '',
+      style: {},
+      dataset: {},
+      hidden: false,
+      inert: false,
+      children: [],
+      setAttribute(k, v) { this[k] = v; },
+      append(...nodes) {
+        for (const n of nodes) {
+          if (n && typeof n === 'object') n.parentElement = this;
+          this.children.push(n);
+        }
+      },
+      prepend(...nodes) {
+        for (const n of nodes) {
+          if (n && typeof n === 'object') n.parentElement = this;
+        }
+        this.children.unshift(...nodes);
+      },
+      contains(node) {
+        let cur = node;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur.parentElement ?? null;
+        }
+        return false;
+      },
+      classList: { add() {}, remove() {}, toggle() {} },
+      remove() {},
+      closest(sel) {
+        let cur = this;
+        while (cur) {
+          if (sel === '.surface' && cur.dataset?.surfaceId) return cur;
+          cur = cur.parentElement ?? null;
+        }
+        return null;
+      },
+      focus() { document.activeElement = this; this.focusCount = (this.focusCount || 0) + 1; },
+      contentWindow: { focus() { this.focusCount = (this.focusCount || 0) + 1; }, postMessage() {} },
+    });
+    return el;
+  };
+  const body = makeEl('body');
+  globalThis.window = parent;
+  globalThis.document = {
+    body,
+    activeElement: body,
+    documentElement: { dataset: { theme: 'light' } },
+    createElement: makeEl,
+  };
+  t.after(() => { delete globalThis.window; delete globalThis.document; });
+  const root = makeEl('div');
+  const adapter = new HostPresentationAdapter(root, {
+    input() {},
+    port() {},
+    revoke() {},
+    error: assert.fail,
+  });
+  const bundle = { html: '', css: '', js: '' };
+  const doc = { bundle, script_sha256: sha(''), style_sha256: sha('') };
+  const mapCmd = (surface_id, app_id) => ({
+    op: 'map',
+    surface_id,
+    app_id,
+    role: 'window',
+    title: app_id,
+    rect: { x: 0, y: 0, width: 400, height: 300 },
+    state: 'normal',
+    visible: true,
+    document: doc,
+  });
+
+  // Map surface 2 (files) first and focus its frame.
+  await adapter.display(mapCmd(2, 'files'));
+  const filesSurf = adapter.surfaces.get(2);
+  filesSurf.frame.focus();
+  assert.equal(document.activeElement, filesSurf.frame);
+
+  // Map surface 1 (terminal) with active=1, simulating terminal finishing load while user is in files.
+  adapter.active = 1;
+  await adapter.display(mapCmd(1, 'terminal'));
+  const termSurf = adapter.surfaces.get(1);
+  // Post-await auto-focus must NOT steal focus from filesSurf.frame.
+  assert.equal(document.activeElement, filesSurf.frame);
+  assert.equal(termSurf.frame.focusCount ?? 0, 0);
+
+  // Delayed `load` event on terminal iframe must ALSO NOT steal focus from filesSurf.frame.
+  termSurf.frame.dispatchEvent(new Event('load'));
+  assert.equal(document.activeElement, filesSurf.frame);
+  assert.equal(termSurf.frame.focusCount ?? 0, 0);
+
+  // When focus is back on document.body (unclaimed), delayed load DOES focus the active surface.
+  document.activeElement = body;
+  await adapter.display(mapCmd(3, 'editor'));
+  adapter.active = 3;
+  const editorSurf = adapter.surfaces.get(3);
+  editorSurf.frame.dispatchEvent(new Event('load'));
+  assert.equal(document.activeElement, editorSurf.frame);
+
+  for (const id of [...adapter.surfaces.keys()]) adapter.remove(id);
 });
 test('mandatory seat transitions retry queue pressure and stop on a retired seat', async () => {
   let attempts = 0, wakes = 0, delivered = 0;
@@ -422,7 +637,7 @@ test('G-01..05, G-09..10 packaged WASI processes bind the seat, exchange private
     const termPid = await launch('terminal');
     const termMap = await display('map', c => c.owner_pid === termPid, after);
     assert.equal(termMap.app_id, 'terminal');
-    assert.equal(termMap.compat_app, null);
+    assert.equal('compat_app' in termMap, false);
     assert.equal(
       termMap.document.content_sha256,
       sha(await readFile(new URL('../dist/usr/share/gui/terminal/terminal.json', import.meta.url))),
@@ -492,7 +707,6 @@ test('G-01..05, G-09..10 packaged WASI processes bind the seat, exchange private
     st.after(async () => { await kill(filesPid).catch(() => {}); });
     const filesMap = await display('map', c => c.owner_pid === filesPid, after);
     assert.equal(filesMap.app_id, 'files');
-    assert.equal(filesMap.compat_app, null);
     assert.equal(
       filesMap.document.content_sha256,
       sha(await readFile(new URL('../dist/usr/share/gui/files/files.json', import.meta.url))),
@@ -583,7 +797,6 @@ test('G-01..05, G-09..10 packaged WASI processes bind the seat, exchange private
     st.after(async () => { await kill(mountsPid).catch(() => {}); });
     const mountsMap = await display('map', c => c.owner_pid === mountsPid, after);
     assert.equal(mountsMap.app_id, 'mounts');
-    assert.equal(mountsMap.compat_app, null);
     assert.equal(
       mountsMap.document.content_sha256,
       sha(await readFile(new URL('../dist/usr/share/gui/mounts/mounts.json', import.meta.url))),
@@ -702,7 +915,6 @@ test('G-01..05, G-09..10 packaged WASI processes bind the seat, exchange private
     st.after(async () => { await kill(settingsPid).catch(() => {}); });
     const settingsMap = await display('map', c => c.owner_pid === settingsPid, after);
     assert.equal(settingsMap.app_id, 'settings');
-    assert.equal(settingsMap.compat_app, null);
     assert.equal(
       settingsMap.document.content_sha256,
       sha(await readFile(new URL('../dist/usr/share/gui/settings/settings.json', import.meta.url))),
@@ -837,7 +1049,6 @@ test('G-01..05, G-09..10 packaged WASI processes bind the seat, exchange private
     st.after(async () => { await kill(editorPid).catch(() => {}); });
     const editorMap = await display('map', c => c.owner_pid === editorPid, beforeStart);
     assert.equal(editorMap.app_id, 'editor');
-    assert.equal(editorMap.compat_app, null);
     assert.equal(editorMap.role, 'window');
     assert.ok(editorMap.document && editorMap.document.bundle?.js);
     await documentSource(editorMap.document, 'l6c-editor-nonce');
@@ -925,7 +1136,6 @@ test('G-01..05, G-09..10 packaged WASI processes bind the seat, exchange private
     st.after(async () => { await kill(previewPid).catch(() => {}); });
     const previewMap = await display('map', c => c.owner_pid === previewPid, beforeStart);
     assert.equal(previewMap.app_id, 'preview');
-    assert.equal(previewMap.compat_app, null);
     assert.equal(previewMap.role, 'window');
     assert.ok(previewMap.document && previewMap.document.bundle?.js);
     await documentSource(previewMap.document, 'l6c-preview-nonce');

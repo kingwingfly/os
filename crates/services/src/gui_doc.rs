@@ -82,6 +82,34 @@ struct ChunkEnvelope {
     d: String,
 }
 
+/// Explicit classification returned by [`DocChunkAssembler::feed`] so both the
+/// compositor activation gate and Document applications stay strictly in sync on
+/// partial, non-chunk, and malformed chunk frames (`USER3-P1-02`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FeedOutcome {
+    /// All chunks for the message arrived; contains the complete reassembled payload.
+    Complete(String),
+    /// Valid chunk accepted; waiting for remaining chunks of this message.
+    Incomplete,
+    /// Frame is not a `"t":"chunk"` envelope (any buffered chunk state was reset).
+    NotChunk,
+    /// Frame claimed `"t":"chunk"` but violated the strict envelope schema, bounds,
+    /// or duplicate-index / byte-cap invariants (any buffered chunk state was reset).
+    InvalidChunk,
+}
+
+impl FeedOutcome {
+    /// Return the deliverable message payload for Document applications (`Some` for
+    /// `Complete` or `NotChunk`, `None` for `Incomplete` or `InvalidChunk`).
+    pub fn into_payload<'a>(self, raw: &'a str) -> Option<std::borrow::Cow<'a, str>> {
+        match self {
+            Self::Complete(full) => Some(std::borrow::Cow::Owned(full)),
+            Self::NotChunk => Some(std::borrow::Cow::Borrowed(raw)),
+            Self::Incomplete | Self::InvalidChunk => None,
+        }
+    }
+}
+
 /// Bounded assembler for `{"t":"chunk","id":u64,"i":u32,"n":u32,"d":"..."}` frames
 /// with configurable payload and chunk limits (defaults to `256 KiB` / `256` chunks).
 #[derive(Clone, Debug)]
@@ -113,6 +141,11 @@ impl DocChunkAssembler {
         }
     }
 
+    /// Return the active in-flight chunk sequence ID, if any chunks are currently buffered.
+    pub fn active_id(&self) -> Option<u64> {
+        (self.total > 0).then_some(self.id)
+    }
+
     /// Reset all partially received chunk state.
     pub fn reset(&mut self) {
         self.id = 0;
@@ -123,23 +156,38 @@ impl DocChunkAssembler {
 
     /// Push one chunk; returns the complete reassembled string once all `n` parts arrive.
     pub fn push(&mut self, id: u64, idx: u32, total: u32, data: String) -> Option<String> {
-        let total = usize::try_from(total).ok()?;
-        let idx = usize::try_from(idx).ok()?;
-        if total == 0 || total > self.max_chunks || idx >= total {
-            return None;
+        match self.push_outcome(id, idx, total, data) {
+            FeedOutcome::Complete(full) => Some(full),
+            FeedOutcome::Incomplete | FeedOutcome::InvalidChunk | FeedOutcome::NotChunk => None,
         }
-        if self.id != id || self.total != total {
+    }
+
+    fn push_outcome(&mut self, id: u64, idx: u32, total: u32, data: String) -> FeedOutcome {
+        let Ok(total) = usize::try_from(total) else {
+            self.reset();
+            return FeedOutcome::InvalidChunk;
+        };
+        let Ok(idx) = usize::try_from(idx) else {
+            self.reset();
+            return FeedOutcome::InvalidChunk;
+        };
+        if total == 0 || total > self.max_chunks || idx >= total {
+            self.reset();
+            return FeedOutcome::InvalidChunk;
+        }
+        if self.total == 0 || self.id != id || self.total != total {
             self.id = id;
             self.total = total;
             self.parts = vec![None; total];
             self.received_bytes = 0;
         }
         if self.parts[idx].is_some() {
-            return None;
+            self.reset();
+            return FeedOutcome::InvalidChunk;
         }
         if self.received_bytes.saturating_add(data.len()) > self.max_bytes {
             self.reset();
-            return None;
+            return FeedOutcome::InvalidChunk;
         }
         self.received_bytes += data.len();
         self.parts[idx] = Some(data);
@@ -148,22 +196,37 @@ impl DocChunkAssembler {
             for part in self.parts.drain(..).flatten() {
                 out.push_str(&part);
             }
-            self.total = 0;
-            self.received_bytes = 0;
-            return Some(out);
+            self.reset();
+            return FeedOutcome::Complete(out);
         }
-        None
+        FeedOutcome::Incomplete
     }
 
-    /// Feed a raw Document JSON frame: reassembles `{"t":"chunk",...}` envelopes and
-    /// passes non-chunk frames through unchanged.
-    pub fn feed(&mut self, raw: &str) -> Option<String> {
-        if let Ok(env) = serde_json::from_str::<ChunkEnvelope>(raw)
-            && env.t == "chunk"
-        {
-            return self.push(env.id, env.i, env.n, env.d);
+    /// Feed a raw Document JSON frame, resetting partial chunk state whenever a non-chunk
+    /// or malformed chunk envelope is observed so senders cannot desync chunk reassembly.
+    pub fn feed(&mut self, raw: &str) -> FeedOutcome {
+        let is_chunk_tag = serde_json::from_str::<serde_json::Value>(raw)
+            .ok()
+            .and_then(|v| {
+                v.as_object()
+                    .and_then(|o| o.get("t"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(|s| s == "chunk")
+            })
+            .unwrap_or(false);
+        if !is_chunk_tag {
+            self.reset();
+            return FeedOutcome::NotChunk;
         }
-        Some(raw.to_owned())
+        let Ok(env) = serde_json::from_str::<ChunkEnvelope>(raw) else {
+            self.reset();
+            return FeedOutcome::InvalidChunk;
+        };
+        if env.t != "chunk" {
+            self.reset();
+            return FeedOutcome::InvalidChunk;
+        }
+        self.push_outcome(env.id, env.i, env.n, env.d)
     }
 }
 
@@ -192,27 +255,51 @@ mod tests {
             assert_eq!(parsed["n"], chunks.len());
             let next = asm.feed(frame);
             if idx + 1 < chunks.len() {
-                assert!(next.is_none());
+                assert_eq!(next, FeedOutcome::Incomplete);
             } else {
-                completed = next;
+                completed = match next {
+                    FeedOutcome::Complete(s) => Some(s),
+                    other => panic!("expected Complete on last chunk, got {other:?}"),
+                };
             }
         }
         assert_eq!(completed.as_deref(), Some(big.as_str()));
     }
 
     #[test]
-    fn assembler_passes_non_chunks_and_enforces_256kib_cap() {
+    fn assembler_passes_non_chunks_resets_on_invalid_and_enforces_256kib_cap() {
         let mut asm = DocChunkAssembler::default();
+        assert_eq!(asm.feed(r#"{"t":"ready"}"#), FeedOutcome::NotChunk);
         assert_eq!(
-            asm.feed(r#"{"t":"ready"}"#).as_deref(),
-            Some(r#"{"t":"ready"}"#)
+            asm.feed(r#"{"t":"chunk","id":1,"i":0,"n":2,"d":"hello "}"#),
+            FeedOutcome::Incomplete
         );
+        // Malformed chunk with unknown field MUST return InvalidChunk AND reset buffered chunk 0!
+        assert_eq!(
+            asm.feed(r#"{"t":"chunk","extra":1}"#),
+            FeedOutcome::InvalidChunk
+        );
+        assert_eq!(asm.active_id(), None);
+        // Sending chunk 1 after reset must NOT complete the earlier chunk 0!
+        assert_eq!(
+            asm.feed(r#"{"t":"chunk","id":1,"i":1,"n":2,"d":"world"}"#),
+            FeedOutcome::Incomplete
+        );
+        // Non-chunk frame MUST also reset partial buffered state!
+        assert_eq!(asm.feed(r#"{"t":"ping"}"#), FeedOutcome::NotChunk);
+        assert_eq!(asm.active_id(), None);
+
+        // Normal 2-part assembly and duplicate rejection.
         assert_eq!(asm.push(1, 1, 2, "world".into()), None);
-        assert_eq!(asm.push(1, 1, 2, "dup".into()), None);
+        assert_eq!(asm.push(1, 0, 2, "hello ".into()).as_deref(), Some("hello world"));
+        assert_eq!(asm.push(1, 1, 2, "world".into()), None);
+        // Duplicate index resets and fails.
         assert_eq!(
-            asm.push(1, 0, 2, "hello ".into()).as_deref(),
-            Some("hello world")
+            asm.feed(r#"{"t":"chunk","id":1,"i":1,"n":2,"d":"dup"}"#),
+            FeedOutcome::InvalidChunk
         );
+        assert_eq!(asm.active_id(), None);
+
         let huge = "x".repeat(MAX_ASSEMBLED_DOCUMENT_BYTES + 1);
         assert_eq!(asm.push(2, 0, 1, huge), None);
         assert_eq!(asm.push(3, 0, 0, "bad".into()), None);

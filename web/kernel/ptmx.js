@@ -119,7 +119,7 @@ export class PtyDevices {
       const isSigByte = b => tty.state.matches(CC.VINTR, b) || tty.state.matches(CC.VQUIT, b) || tty.state.matches(CC.VSUSP, b);
       const firstSigIdx = (lflag & LF.ISIG) ? data.findIndex(isSigByte) : -1;
       const flushesOnSig = firstSigIdx >= 0 && !(lflag & LF.NOFLSH);
-      const echoReserve = tty.state.echo ? Math.min(32768, tty.line.length * 6 + data.length * 4 + 16) : 0;
+      const echoReserve = tty.state.echo ? Math.min(32768, tty.line.length * 24 + data.length * 24 + 16) : 0;
       if (flushesOnSig) {
         // When an ISIG byte without NOFLSH is present, POSIX flushes both input and output queues.
         // If buffers are saturated so preceding non-signal bytes would throw EAGAIN on echo/enqueue,
@@ -130,7 +130,7 @@ export class PtyDevices {
         if (saturated) {
           pair.head = 0;
           pair.queued = 0;
-          tty.line = [];
+          tty.resetLine();
           tty.queue = [];
           tty.queued = 0;
           tty.pipe.discard();
@@ -146,6 +146,7 @@ export class PtyDevices {
     } else {
       const output = pair.terminal.state.output(data);
       if (pair.queued + output.length > LIMIT) return { wait: true, nonblock };
+      pair.terminal.trackOutput(output);
       this.output(pair, output);
     }
     return { count: data.length };

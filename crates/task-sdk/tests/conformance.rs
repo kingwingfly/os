@@ -43,8 +43,7 @@ impl ClusterStore for SharedMemStore {
         grant: &'a ClusterGrant,
         call: os_cluster_state::ClusterCall,
         now_secs: u64,
-    ) -> BoxFuture<'a, Result<os_cluster_state::ClusterReply, os_cluster_state::ClusterError>>
-    {
+    ) -> BoxFuture<'a, Result<os_cluster_state::ClusterReply, os_cluster_state::ClusterError>> {
         self.0.rpc(grant, call, now_secs)
     }
 
@@ -79,6 +78,7 @@ fn node_grant(node_id: &str) -> ClusterGrant {
 
 #[derive(Default)]
 struct MockRunner {
+    fail_run: bool,
     cleaned: Mutex<Vec<(String, u64)>>,
 }
 
@@ -88,6 +88,9 @@ impl SandboxRunner for MockRunner {
         req: &'a SandboxRunRequest,
     ) -> BoxFuture<'a, Result<SandboxRunOutcome, os_cluster_state::ClusterError>> {
         Box::pin(async move {
+            if self.fail_run {
+                return Err(os_cluster_state::ClusterError::new(abi::Errno::EIO));
+            }
             Ok(SandboxRunOutcome {
                 exit_code: 0,
                 summary: Some(format!("ran {} on {}", req.workload_id, req.node_id)),
@@ -113,6 +116,8 @@ impl SandboxRunner for MockRunner {
 
 #[derive(Default)]
 struct MockStager {
+    fail_stage: bool,
+    fail_promotion: std::sync::atomic::AtomicBool,
     promoted: Mutex<Vec<String>>,
     cleaned_staged: Mutex<Vec<String>>,
 }
@@ -124,6 +129,9 @@ impl ArtifactStager for MockStager {
         outcome: &'a SandboxRunOutcome,
     ) -> BoxFuture<'a, Result<Option<StagedArtifact>, os_cluster_state::ClusterError>> {
         Box::pin(async move {
+            if self.fail_stage {
+                return Err(os_cluster_state::ClusterError::new(abi::Errno::EIO));
+            }
             let Some(_) = outcome.output_handle else {
                 return Ok(None);
             };
@@ -151,6 +159,12 @@ impl ArtifactStager for MockStager {
     ) -> BoxFuture<'a, Result<String, os_cluster_state::ClusterError>> {
         let out_ref = staged.output_ref.clone();
         Box::pin(async move {
+            if self
+                .fail_promotion
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(os_cluster_state::ClusterError::new(abi::Errno::EIO));
+            }
             self.promoted.lock().unwrap().push(out_ref.clone());
             Ok(out_ref)
         })
@@ -488,8 +502,7 @@ fn kb01_live_post_execution_self_fence_aborts_before_staging() {
             &'a self,
             _req: &'a SandboxRunRequest,
             _outcome: &'a SandboxRunOutcome,
-        ) -> BoxFuture<'a, Result<Option<StagedArtifact>, os_cluster_state::ClusterError>>
-        {
+        ) -> BoxFuture<'a, Result<Option<StagedArtifact>, os_cluster_state::ClusterError>> {
             self.stage_calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Ok(None) })
         }
@@ -542,4 +555,456 @@ fn kb01_live_post_execution_self_fence_aborts_before_staging() {
         *runner.cleaned.lock().unwrap(),
         vec![("wl-fence-live".to_string(), 1)]
     );
+}
+
+#[derive(Clone)]
+struct LostPublishReply {
+    inner: SharedMemStore,
+    commit: bool,
+}
+
+impl ClusterStore for LostPublishReply {
+    fn rpc<'a>(
+        &'a self,
+        grant: &'a ClusterGrant,
+        call: os_cluster_state::ClusterCall,
+        now: u64,
+    ) -> BoxFuture<'a, Result<os_cluster_state::ClusterReply, os_cluster_state::ClusterError>> {
+        use os_cluster_state::{ClusterCall, ClusterError, TxnOp};
+        Box::pin(async move {
+            let publish = matches!(&call, ClusterCall::Txn { success, .. } if success.iter().any(
+                |op| matches!(op, TxnOp::Put { key, .. } if key.starts_with("/t/u0/results/"))));
+            if publish {
+                if self.commit {
+                    self.inner.rpc(grant, call, now).await?;
+                }
+                return Err(ClusterError::new(abi::Errno::EIO));
+            }
+            self.inner.rpc(grant, call, now).await
+        })
+    }
+    fn poll_watch<'a>(
+        &'a self,
+        grant: &'a ClusterGrant,
+        cursor: &'a mut os_cluster_state::WatchCursor,
+        limit: u32,
+        now: u64,
+    ) -> BoxFuture<'a, Result<os_cluster_state::WatchBatch, os_cluster_state::ClusterError>> {
+        self.inner.poll_watch(grant, cursor, limit, now)
+    }
+}
+
+fn exercise_lost_reply(commit: bool, fail_promotion: bool, referenced: bool) {
+    use os_cluster_state::{ClusterCall, ClusterReply, RangeEnd};
+    let inner = SharedMemStore(Arc::new(MemoryClusterStore::new("test")));
+    let store = LostPublishReply {
+        inner: inner.clone(),
+        commit,
+    };
+    let config = KubeletConfig {
+        node_id: "node-a".into(),
+        instance_id: "i".into(),
+        host_kind: "os-native".into(),
+        labels: BTreeMap::new(),
+        capabilities: vec![],
+        lease_ttl_secs: 60,
+    };
+    let spec: TaskSpec = serde_json::from_value(serde_json::json!({
+        "workload_id":"ambiguous", "image_ref":"oci:tasks/work@sha256:00",
+        "entrypoint":"/usr/bin/work.wasm", "output_repo":"tasks/out"
+    }))
+    .unwrap();
+    let submitter = TaskSubmitter::new(inner.clone(), admin_grant(), Arc::new(|| 100));
+    let runner = MockRunner::default();
+    let stager = MockStager::default();
+    stager
+        .fail_promotion
+        .store(fail_promotion, std::sync::atomic::Ordering::SeqCst);
+    let mut engine =
+        KubeletEngine::new(store.clone(), node_grant("node-a"), config.clone()).unwrap();
+    block_on(engine.register(100, 1000)).unwrap();
+    block_on(submitter.submit_task(&spec)).unwrap();
+    if referenced {
+        let prior = os_cluster_state::ResultRecord {
+            workload_id: "prior".into(),
+            attempt_generation: 1,
+            node_id: "node-a".into(),
+            node_generation: 1,
+            exit_code: 0,
+            output_ref: Some(format!("oci:tasks/out@sha256:{:064x}", 257)),
+            summary: None,
+            published_at: 100,
+        };
+        let value = os_cluster_state::fencing::encode_record(&prior).unwrap();
+        block_on(inner.rpc(
+            &admin_grant(),
+            ClusterCall::Txn {
+                compare: vec![],
+                success: vec![os_cluster_state::TxnOp::Put {
+                    key: "/t/u0/results/prior".into(),
+                    value_b64: value,
+                    lease_id: 0,
+                    prev_kv: false,
+                }],
+                failure: vec![],
+            },
+            100,
+        ))
+        .unwrap();
+    }
+    let result = block_on(engine.poll_and_execute_one(&runner, &stager, 101, 2000));
+    let count = |prefix: &str| match block_on(inner.rpc(
+        &admin_grant(),
+        ClusterCall::Range {
+            key: prefix.into(),
+            range_end: RangeEnd::Prefix,
+            keys_only: true,
+            count_only: false,
+            revision: 0,
+            limit: None,
+        },
+        101,
+    ))
+    .unwrap()
+    {
+        ClusterReply::Range { kvs, .. } => kvs.len(),
+        _ => panic!(),
+    };
+    assert_eq!(runner.cleaned.lock().unwrap().len(), 1);
+    assert_eq!(result.is_ok(), commit && !fail_promotion);
+    assert_eq!(
+        count("/t/u0/results/"),
+        usize::from(commit) + usize::from(referenced)
+    );
+    assert_eq!(
+        stager.cleaned_staged.lock().unwrap().len(),
+        usize::from(!commit && !referenced)
+    );
+    assert_eq!(
+        count("/t/u0/outbox/promotions/"),
+        usize::from(commit && fail_promotion)
+    );
+    drop(engine);
+    if fail_promotion {
+        let mut restarted = KubeletEngine::new(store, node_grant("node-a"), config).unwrap();
+        block_on(restarted.register(102, 3000)).unwrap();
+        assert!(
+            block_on(restarted.poll_and_execute_one(&runner, &stager, 103, 4000))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(count("/t/u0/outbox/promotions/"), 0);
+    }
+    assert_eq!(stager.promoted.lock().unwrap().len(), usize::from(commit));
+}
+
+#[test]
+fn ambiguous_publish_committed_preserves_artifact() {
+    exercise_lost_reply(true, false, false);
+}
+
+#[test]
+fn ambiguous_publish_uncommitted_cleans_only_after_reconciliation() {
+    exercise_lost_reply(false, false, false);
+}
+
+#[test]
+fn durable_pending_promotion_retries_after_restart() {
+    exercise_lost_reply(true, true, false);
+}
+
+#[test]
+fn workload_and_node_scans_reach_past_first_page() {
+    use os_cluster_state::fencing::{encode_record, node_key, workload_key};
+    use os_cluster_state::{ClusterCall, NodeRecord, TxnOp};
+    let store = SharedMemStore(Arc::new(MemoryClusterStore::new("default")));
+    let submitter = TaskSubmitter::new(store.clone(), admin_grant(), Arc::new(|| 100));
+    let mut engine = KubeletEngine::new(
+        store.clone(),
+        node_grant("z"),
+        KubeletConfig {
+            node_id: "z".into(),
+            instance_id: "i".into(),
+            host_kind: "os-native".into(),
+            labels: BTreeMap::new(),
+            capabilities: vec![],
+            lease_ttl_secs: 60,
+        },
+    )
+    .unwrap();
+    block_on(engine.register(99, 0)).unwrap();
+    let mut spec: TaskSpec =
+        serde_json::from_value(serde_json::json!({"workload_id":"a","entrypoint":"/z.wasm",
+        "image_ref":"oci:tasks/work@sha256:00","output_repo":"tasks/out", "required_node":"other"}))
+        .unwrap();
+    for i in 0..257 {
+        let id = format!("a-{i:03}");
+        spec.workload_id = id.clone();
+        let node = NodeRecord {
+            node_id: id.clone(),
+            node_generation: 1,
+            instance_id: "i".into(),
+            lease_id: 1,
+            status: "ready".into(),
+            heartbeat_at: 100,
+        };
+        let rows = [
+            (node_key("u0", &id).unwrap(), encode_record(&node).unwrap()),
+            (
+                workload_key("u0", &id).unwrap(),
+                encode_record(&spec.to_workload_record(100).unwrap()).unwrap(),
+            ),
+        ];
+        block_on(
+            store.rpc(
+                &admin_grant(),
+                ClusterCall::Txn {
+                    compare: vec![],
+                    failure: vec![],
+                    success: rows
+                        .into_iter()
+                        .map(|(key, value_b64)| TxnOp::Put {
+                            key,
+                            value_b64,
+                            lease_id: 0,
+                            prev_kv: false,
+                        })
+                        .collect(),
+                },
+                100,
+            ),
+        )
+        .unwrap();
+    }
+    spec.workload_id = "z-eligible".into();
+    spec.required_node = None;
+    block_on(submitter.submit_task(&spec)).unwrap();
+    let nodes = block_on(submitter.list_nodes()).unwrap();
+    assert_eq!(nodes.len(), 258);
+    assert_eq!(nodes.last().unwrap().0.node_id, "z");
+    assert_eq!(
+        block_on(engine.try_claim_next(101, 1000))
+            .unwrap()
+            .unwrap()
+            .spec
+            .workload_id,
+        "z-eligible"
+    );
+}
+
+#[test]
+fn uncommitted_shared_artifact_is_retained() {
+    exercise_lost_reply(false, false, true);
+}
+
+#[test]
+fn runner_and_staging_failures_are_reclaimable_under_the_same_live_lease() {
+    use os_cluster_state::fencing::{attempt_key, decode_record};
+    use os_cluster_state::{ClusterCall, ClusterReply, RangeEnd};
+    for fail_run in [true, false] {
+        let store = SharedMemStore(Arc::new(MemoryClusterStore::new("default")));
+        let submitter = TaskSubmitter::new(store.clone(), admin_grant(), Arc::new(|| 100));
+        let mut engine = KubeletEngine::new(
+            store.clone(),
+            node_grant("a"),
+            KubeletConfig {
+                node_id: "a".into(),
+                host_kind: "os-native".into(),
+                instance_id: "inst".into(),
+                labels: BTreeMap::new(),
+                capabilities: vec![],
+                lease_ttl_secs: 60,
+            },
+        )
+        .unwrap();
+        let lease = block_on(engine.register(99, 0)).unwrap();
+        let spec = serde_json::from_value(serde_json::json!({"workload_id":"retry","entrypoint":"/job.wasm","image_ref":"oci:tasks/work@sha256:00","output_repo":"tasks/out"})).unwrap();
+        block_on(submitter.submit_task(&spec)).unwrap();
+        let runner = MockRunner {
+            fail_run,
+            ..Default::default()
+        };
+        let stager = MockStager {
+            fail_stage: !fail_run,
+            ..Default::default()
+        };
+        let first = block_on(engine.try_claim_next(100, 1000)).unwrap().unwrap();
+        let delayed = first.clone();
+        assert!(matches!(
+            block_on(engine.execute_claimed(first, &runner, &stager, 101, 2000)).unwrap(),
+            AttemptExecutionReport::AbortedBeforePublish {
+                attempt_generation: 1,
+                errno: abi::Errno::EIO,
+                ..
+            }
+        ));
+        let key = attempt_key("u0", "retry", 1).unwrap();
+        let ClusterReply::Range { kvs, .. } = block_on(store.rpc(
+            &admin_grant(),
+            ClusterCall::Range {
+                key,
+                revision: 0,
+                range_end: RangeEnd::Exact,
+                limit: Some(1),
+                keys_only: false,
+                count_only: false,
+            },
+            101,
+        ))
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            decode_record::<os_cluster_state::AttemptRecord>(&kvs[0])
+                .unwrap()
+                .state,
+            "aborted"
+        );
+        let retry = block_on(engine.try_claim_next(102, 3000)).unwrap().unwrap();
+        assert_eq!(
+            (retry.attempt.attempt_generation, retry.node_lease_id),
+            (2, lease.lease_id)
+        );
+        assert!(matches!(
+            block_on(engine.execute_claimed(delayed, &runner, &stager, 102, 3000)).unwrap(),
+            AttemptExecutionReport::Rejected { .. }
+        ));
+        assert!(matches!(
+            block_on(engine.execute_claimed(
+                retry,
+                &MockRunner::default(),
+                &MockStager::default(),
+                103,
+                4000
+            ))
+            .unwrap(),
+            AttemptExecutionReport::Published {
+                attempt_generation: 2,
+                ..
+            }
+        ));
+    }
+}
+
+#[test]
+fn failed_promotion_outbox_backs_off_and_does_not_halt_tenant_scheduling() {
+    struct AlwaysFailFirstWlStager {
+        outbox_calls: Mutex<Vec<String>>,
+    }
+    impl ArtifactStager for AlwaysFailFirstWlStager {
+        fn stage_output<'a>(
+            &'a self,
+            req: &'a SandboxRunRequest,
+            outcome: &'a SandboxRunOutcome,
+        ) -> BoxFuture<'a, Result<Option<StagedArtifact>, os_cluster_state::ClusterError>> {
+            Box::pin(async move {
+                let Some(_) = outcome.output_handle else {
+                    return Ok(None);
+                };
+                let digest = format!("sha256:{:064x}", req.attempt_generation);
+                Ok(Some(StagedArtifact {
+                    repo: req.spec.output_repo.clone(),
+                    staging_tag: format!("staging-{}-{}", req.workload_id, req.attempt_generation),
+                    manifest_digest: digest.clone(),
+                    media_type: os_oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE.into(),
+                    output_ref: format!("oci:{}@{digest}", req.spec.output_repo),
+                }))
+            })
+        }
+        fn promote_staged<'a>(
+            &'a self,
+            req: &'a SandboxRunRequest,
+            staged: &'a StagedArtifact,
+        ) -> BoxFuture<'a, Result<String, os_cluster_state::ClusterError>> {
+            let wid = req.workload_id.clone();
+            let out_ref = staged.output_ref.clone();
+            Box::pin(async move {
+                if wid == "wl-broken-promo" {
+                    return Err(os_cluster_state::ClusterError::new(abi::Errno::EACCES));
+                }
+                Ok(out_ref)
+            })
+        }
+        fn promote_outbox<'a>(
+            &'a self,
+            req: &'a SandboxRunRequest,
+            staged: &'a StagedArtifact,
+            op_id: &'a str,
+        ) -> BoxFuture<'a, Result<String, os_cluster_state::ClusterError>> {
+            let wid = req.workload_id.clone();
+            let op = op_id.to_string();
+            let out_ref = staged.output_ref.clone();
+            Box::pin(async move {
+                self.outbox_calls.lock().unwrap().push(format!("{wid}:{op}"));
+                if wid == "wl-broken-promo" {
+                    return Err(os_cluster_state::ClusterError::new(abi::Errno::EACCES));
+                }
+                Ok(out_ref)
+            })
+        }
+        fn cleanup_staged<'a>(
+            &'a self,
+            _req: &'a SandboxRunRequest,
+            _staged: &'a StagedArtifact,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    let store = SharedMemStore(Arc::new(MemoryClusterStore::new("default")));
+    let submitter = TaskSubmitter::new(store.clone(), admin_grant(), Arc::new(|| 100));
+    let mut engine = KubeletEngine::new(
+        store.clone(),
+        node_grant("node-a"),
+        KubeletConfig {
+            node_id: "node-a".into(),
+            host_kind: "os-native".into(),
+            instance_id: "inst".into(),
+            labels: BTreeMap::new(),
+            capabilities: vec![],
+            lease_ttl_secs: 60,
+        },
+    )
+    .unwrap();
+    block_on(engine.register(100, 0)).unwrap();
+
+    let broken_spec: TaskSpec = serde_json::from_value(serde_json::json!({
+        "workload_id": "wl-broken-promo",
+        "entrypoint": "/job.wasm",
+        "image_ref": "oci:tasks/work@sha256:00",
+        "output_repo": "tasks/out"
+    }))
+    .unwrap();
+    let healthy_spec: TaskSpec = serde_json::from_value(serde_json::json!({
+        "workload_id": "wl-healthy",
+        "entrypoint": "/job.wasm",
+        "image_ref": "oci:tasks/work@sha256:00",
+        "output_repo": "tasks/out"
+    }))
+    .unwrap();
+    block_on(submitter.submit_task(&broken_spec)).unwrap();
+    let runner = MockRunner::default();
+    let stager = AlwaysFailFirstWlStager {
+        outbox_calls: Mutex::new(Vec::new()),
+    };
+    // First workload publishes but fails immediate promotion, leaving an outbox entry.
+    assert!(block_on(engine.poll_and_execute_one(&runner, &stager, 101, 1000)).is_err());
+
+    // Submit a second healthy workload: the failed promotion outbox MUST NOT block claiming or
+    // completing it!
+    block_on(submitter.submit_task(&healthy_spec)).unwrap();
+    let report = block_on(engine.poll_and_execute_one(&runner, &stager, 105, 5000))
+        .unwrap()
+        .expect("healthy workload must be claimed despite broken outbox entry");
+    assert!(matches!(
+        report,
+        AttemptExecutionReport::Published { ref workload_id, .. } if workload_id == "wl-healthy"
+    ));
+    // Verify the outbox retry used `promote_outbox` with the committed operation_id.
+    assert_eq!(stager.outbox_calls.lock().unwrap().len(), 1);
+    assert!(stager.outbox_calls.lock().unwrap()[0].starts_with("wl-broken-promo:pub-"));
+    // Immediate subsequent sweep respects per-entry backoff (`deferred == 1`, no extra call).
+    let summary = block_on(engine.retry_pending_promotions(&stager, 105)).unwrap();
+    assert_eq!(summary.deferred, 1);
+    assert_eq!(stager.outbox_calls.lock().unwrap().len(), 1);
 }

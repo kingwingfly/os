@@ -758,9 +758,12 @@ impl FilesApp {
         Ok(())
     }
 
-    fn persist_cwd(&self) {
-        if !self.core.config_read_only {
-            let _ = save_config_file_atomic(&self.config_path, &self.core.cwd);
+    fn persist_cwd(&mut self) {
+        if !self.core.config_read_only
+            && let Err(err) = save_config_file_atomic(&self.config_path, &self.core.cwd)
+            && err.kind() == std::io::ErrorKind::InvalidData
+        {
+            self.core.config_read_only = true;
         }
     }
 
@@ -1197,7 +1200,7 @@ impl FilesApp {
     }
 
     fn handle_doc_message(&mut self, raw: &str) -> Result<(), Errno> {
-        let Some(full) = self.doc_asm.feed(raw) else {
+        let Some(full) = self.doc_asm.feed(raw).into_payload(raw) else {
             return Ok(());
         };
         let Ok(msg) = serde_json::from_str::<FilesUiMsg>(&full) else {

@@ -7,6 +7,7 @@ import { ShellSession } from './shell-session-controller.js';
 import { executionSupport } from './kernel/capabilities.js';
 
 async function boot() {
+  await verifyRelease();
   installLocalFiles();
   const { exec, closeConsole, loginSession, endLoginSession, restartLoginSession, bootStatus, cloudStatus, cloudSignInKernel } = await import('./kernel/page.js');
   window.os = { ...(window.os ?? {}), exec, loginSession, endLoginSession, restartLoginSession, bootStatus, cloudStatus };
@@ -20,17 +21,26 @@ async function boot() {
     let pending;
     try { pending = JSON.parse(raw); } catch { return; }
     if (!pending || typeof pending.cloudUid !== 'number' || !Number.isInteger(pending.cloudUid) || pending.cloudUid < 0) return;
+    if (!pending.scope || typeof pending.scope !== 'object' || Array.isArray(pending.scope)
+      || Object.getPrototypeOf(pending.scope) !== Object.prototype) {
+      console.warn('Ignoring greeter Cloud handoff with missing or invalid scope.');
+      return;
+    }
+    if (pending.scope.volumes === true && (!Array.isArray(pending.scope.volume_ids) || pending.scope.volume_ids.length === 0)) {
+      console.warn('Ignoring greeter Cloud handoff with wildcard volume scope.');
+      return;
+    }
+    if ((pending.scope.registry_pull === true || pending.scope.registry_push === true)
+      && (!Array.isArray(pending.scope.registry_repos) || pending.scope.registry_repos.length === 0)) {
+      console.warn('Ignoring greeter Cloud handoff with wildcard registry scope.');
+      return;
+    }
     await cloudSignInKernel({
       cloudUser: String(pending.cloudUser || 'root'),
       cloudUid: pending.cloudUid,
       cloudGid: typeof pending.cloudGid === 'number' && Number.isInteger(pending.cloudGid) ? pending.cloudGid : pending.cloudUid,
       cloudGroups: Array.isArray(pending.cloudGroups) ? pending.cloudGroups : [],
-      scope: pending.scope && typeof pending.scope === 'object' ? pending.scope : {
-        cloud_fs: true,
-        devices: ['archive', 'media', 'snd'],
-        containers: true,
-        relay: false,
-      },
+      scope: pending.scope,
     });
   };
   let listener;
@@ -64,16 +74,14 @@ async function boot() {
     detach: () => session.stop(), restart: () => { void session.start(); },
   };
   window.addEventListener('pagehide', () => session.stop());
-  await verifyRelease();
   await init();
   void session.start();
   void attachPendingCloudFromGreeter().catch(() => {});
 }
 const support = executionSupport();
-const legacyManaged = new URLSearchParams(location.search).get('managed') === '1';
-if (!support.supported || legacyManaged) {
+if (!support.supported) {
   const root = document.getElementById('app');
-  root.textContent = legacyManaged ? 'This managed shell link is no longer supported. ' : support.reason + ' ';
+  root.textContent = support.reason + ' ';
   const link = document.createElement('a'); link.href = '/'; link.textContent = 'Open the desktop'; root.append(link);
 } else {
   boot().catch(() => { document.getElementById('app').textContent = 'The shell could not load. Refresh to try again.'; });

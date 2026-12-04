@@ -12,7 +12,7 @@
 //! - Guaranteed cleanup of ephemeral root/output volumes and remote pins on exit or abort.
 
 use crate::cluster_http::{NativeOciTransport, NativeVolumeTransport};
-use crate::dev_backend::{build_native_dev_backend, new_uuid_v4, random_hex};
+use crate::dev_backend::{build_native_dev_backend, try_new_uuid_v4, try_random_hex};
 use crate::export_host::NativeExportBridge;
 use crate::kernel_actor::{KernelActor, NativeBootProfile, now_timespec};
 use crate::kernel_rpc::{GuestFdEntry, GuestFdKind, KernelClient, KernelCmd, WakeBus};
@@ -26,10 +26,6 @@ use crate::pty::PtyTable;
 use crate::signals::SignalControl;
 use abi::Errno;
 use abi::contract::{InstanceIdentity, mount_flags};
-use os_oci::{
-    COWFS_SNAPSHOT_ARTIFACT_TYPE, COWFS_SNAPSHOT_CONFIG_MEDIA_TYPE, OciImageConfig,
-    OciImageManifest, OciReference, parse_sha256_digest,
-};
 use cowtree::{ForkRequest, HeadStore, VolumeId, WriterMode};
 use os_core::permissions::Identity;
 use os_cowfs::native_sqlite::{NativePackStore, NativeSqliteHeadStore};
@@ -40,6 +36,10 @@ use os_cowfs::{
 };
 use os_kernel::accounts::LocalAccountStore;
 use os_kernel::proc_table::{LocalProcessTable, ReexecSpec};
+use os_oci::{
+    COWFS_SNAPSHOT_ARTIFACT_TYPE, COWFS_SNAPSHOT_CONFIG_MEDIA_TYPE, OciImageConfig,
+    OciImageManifest, OciReference, parse_sha256_digest,
+};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -110,6 +110,7 @@ pub struct SandboxRemoteAuth {
     pub base_url: String,
     pub storage_token: String,
     pub instance_id: String,
+    pub attempt_deadline: Option<Instant>,
 }
 
 /// Complete specification for running a single sandboxed task attempt on `os-native`.
@@ -180,6 +181,7 @@ async fn ensure_image_cached(
     pack_store: &Rc<NativePackStore>,
     image_ref: &str,
     remote_auth: Option<&SandboxRemoteAuth>,
+    cancel_flag: &Arc<AtomicBool>,
     clock: Rc<dyn Fn() -> Timespec>,
 ) -> Result<(VolumeId, String), Errno> {
     match parse_sandbox_ref(image_ref)? {
@@ -191,11 +193,12 @@ async fn ensure_image_cached(
         SandboxRef::RemoteSnapshot { .. } => Err(Errno::EINVAL),
         SandboxRef::Oci { repo, reference } => {
             let auth = remote_auth.ok_or(Errno::EACCES)?;
-            let transport = Rc::new(NativeOciTransport::new(
-                &auth.base_url,
-                &auth.storage_token,
-                &auth.instance_id,
-            ));
+            let mut transport =
+                NativeOciTransport::new(&auth.base_url, &auth.storage_token, &auth.instance_id);
+            if let Some(deadline) = auth.attempt_deadline {
+                transport = transport.with_attempt_guard(Arc::clone(cancel_flag), deadline);
+            }
+            let transport = Rc::new(transport);
             let client = OciClient::new(&auth.base_url, transport);
             let (digest, _mt, raw_manifest) = client.get_manifest(&repo, &reference).await?;
             let hex = parse_sha256_digest(&digest).ok_or(Errno::EIO)?;
@@ -280,16 +283,18 @@ async fn open_input_backing(
     head_store: &Rc<NativeSqliteHeadStore>,
     pack_store: &Rc<NativePackStore>,
     remote_auth: Option<&SandboxRemoteAuth>,
+    cancel_flag: &Arc<AtomicBool>,
     clock: Rc<dyn Fn() -> Timespec>,
 ) -> Result<Rc<MountBacking>, Errno> {
     match parse_sandbox_ref(raw_ref)? {
         SandboxRef::Oci { repo, reference } => {
             let auth = remote_auth.ok_or(Errno::EACCES)?;
-            let transport = Rc::new(NativeOciTransport::new(
-                &auth.base_url,
-                &auth.storage_token,
-                &auth.instance_id,
-            ));
+            let mut transport =
+                NativeOciTransport::new(&auth.base_url, &auth.storage_token, &auth.instance_id);
+            if let Some(deadline) = auth.attempt_deadline {
+                transport = transport.with_attempt_guard(Arc::clone(cancel_flag), deadline);
+            }
+            let transport = Rc::new(transport);
             let client = OciClient::new(&auth.base_url, transport);
             let fs = Rc::new(
                 open_oci_snapshot_cowfs(
@@ -307,8 +312,11 @@ async fn open_input_backing(
         }
         SandboxRef::RemoteSnapshot { volume, snapshot } => {
             let auth = remote_auth.ok_or(Errno::EACCES)?;
-            let transport =
+            let mut transport =
                 NativeVolumeTransport::new(&auth.base_url, &auth.storage_token, &auth.instance_id);
+            if let Some(deadline) = auth.attempt_deadline {
+                transport = transport.with_attempt_guard(Arc::clone(cancel_flag), deadline);
+            }
             let vid = VolumeId(volume);
             let store = Rc::new(RemoteVolumeStore::new(vid.clone(), transport));
             let fs = Rc::new(
@@ -404,7 +412,7 @@ pub fn run_sandbox_attempt_blocking(spec: SandboxRunSpec) -> Result<SandboxExecO
                             output_vol.0.clone(),
                         )));
                         // Run event loop until `Shutdown`.
-                        actor.run_sandbox_loop(cmd_rx).await;
+                        let shutdown_reply = actor.run_sandbox_loop(cmd_rx).await;
 
                         // Read optional summary directly from `output_fs` (PID 1 has already exited
                         // its VFS process slot) & commit output volume before closing cleanly.
@@ -433,7 +441,16 @@ pub fn run_sandbox_attempt_blocking(spec: SandboxRunSpec) -> Result<SandboxExecO
                         }
                         let commit_res = output_fs.commit_tx_group().await;
                         let hs = Rc::clone(&actor.head_store);
-                        let _ = actor.close_all_cowfs_clean_pub().await;
+                        let closed = actor.close_all_cowfs_clean_pub().await;
+                        if let Some(reply) = shutdown_reply {
+                            let _ = reply.send(
+                                commit_res
+                                    .as_ref()
+                                    .map_err(|e| format!("commit output: {e:?}"))
+                                    .and(closed.clone()),
+                            );
+                        }
+                        let commit_res = commit_res.and(closed.map_err(|_| Errno::EIO));
                         drop(output_fs);
                         drop(actor);
                         // Always delete ephemeral root fork volume!
@@ -645,10 +662,7 @@ pub fn run_sandbox_attempt_blocking(spec: SandboxRunSpec) -> Result<SandboxExecO
     let stdout = stdout_thread.join().unwrap_or_default();
     let stderr = stderr_thread.join().unwrap_or_default();
 
-    let (summary, committed_out_vol) = match done_rx.recv() {
-        Ok(Ok(pair)) => pair,
-        Ok(Err(_)) | Err(_) => (None, None),
-    };
+    let (summary, committed_out_vol) = done_rx.recv().map_err(|_| Errno::EIO)??;
 
     let keep_output = exit_code == 0 && !canceled && !timed_out;
     let output_volume = if keep_output {
@@ -700,11 +714,12 @@ async fn boot_sandbox_actor(
         &pack_store,
         &spec.image_ref,
         spec.remote_auth.as_ref(),
+        &spec.cancel_flag,
         Rc::clone(&clock),
     )
     .await?;
 
-    let suffix = random_hex(4);
+    let suffix = try_random_hex(4)?;
     let root_fork_vol = VolumeId(format!(
         "sb-root-{}-{}-{suffix}",
         spec.workload_id, spec.attempt_generation
@@ -797,7 +812,7 @@ async fn boot_sandbox_actor(
         ),
         Errno,
     > = async {
-        let sandbox_instance_id = new_uuid_v4();
+        let sandbox_instance_id = try_new_uuid_v4()?;
 
         // 2. Isolated `LocalProcessTable` with `memory.max` & `pids.max` enforced on `/`.
         let proc_table = Rc::new(RefCell::new(LocalProcessTable::new(
@@ -1101,6 +1116,7 @@ async fn boot_sandbox_actor(
                     &head_store,
                     &pack_store,
                     spec.remote_auth.as_ref(),
+                    &spec.cancel_flag,
                     Rc::clone(&clock),
                 )
                 .await?
@@ -1187,6 +1203,7 @@ async fn boot_sandbox_actor(
                     &head_store,
                     &pack_store,
                     spec.remote_auth.as_ref(),
+                    &spec.cancel_flag,
                     Rc::clone(&clock),
                 )
                 .await?;
@@ -1209,6 +1226,7 @@ async fn boot_sandbox_actor(
                     &head_store,
                     &pack_store,
                     spec.remote_auth.as_ref(),
+                    &spec.cancel_flag,
                     Rc::clone(&clock),
                 )
                 .await?;
@@ -1295,6 +1313,9 @@ async fn boot_sandbox_actor(
             kubelet_sha256: None,
             netd_pids: HashSet::new(),
             netd_sha256: None,
+            trusted_gui_digests: HashMap::new(),
+            verified_gui_images: HashMap::new(),
+            gui_unit_images: HashMap::new(),
             sig_ctrls,
             rights_side_table: HashMap::new(),
             next_rights_handle: 1,

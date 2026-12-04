@@ -2,9 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile, mkdtemp, writeFile, mkdir, rm, chmod, symlink, stat, readdir } from 'node:fs/promises';
 import { createServer } from 'node:net';
+import { PassThrough } from 'node:stream';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { conformanceConfig, replaceExactly, compilerConfig, compilerImage, isSleep, sameSleep, withCleanup, helperConnection, recordReattach, putFile, mountOutcome, startHeld, resumeHeld, heldState, heldRows, heldProbe } from '../scripts/conformance/fixtures.mjs';
+import { dirname, join } from 'node:path';
+import { discoverChromium, writeDirectoryPermissionsPrefs, CdpTransport } from '../scripts/conformance/cdp.mjs';
+import { conformanceConfig, replaceExactly, compilerConfig, compilerImage, isSleep, sameSleep, withCleanup, directoryProfile, mountHandle, helperConnection, recordReattach, putFile, mountOutcome, startHeld, resumeHeld, heldState, heldRows, heldProbe } from '../scripts/conformance/fixtures.mjs';
 import { saveRun } from '../scripts/conformance/results.mjs';
 import { run, revision, ports, generatedFiles, requireProbeSuccess } from '../scripts/conformance/common.mjs';
 import { imageStore } from '../scripts/conformance/storage.mjs';
@@ -114,7 +116,7 @@ test('browser detach errors retain errno across a serialization boundary',async(
   globalThis.window={os:{unmountLocal:()=>{throw {errno:'EBUSY',message:'busy mount'};}}};
   try {
     // Only plain returned data crosses the browser boundary; throwing would
-    // lose errno and surface as a generic Playwright Error instead.
+    // lose errno and surface as a generic CDP exception Error instead.
     assert.deepEqual(JSON.parse(JSON.stringify(await mountOutcome({operation:'detach',path:'/mount'}))),{errno:'EBUSY'});
   } finally {if(original===undefined)delete globalThis.window;else globalThis.window=original;}
 });
@@ -352,4 +354,110 @@ test('the gate workspace is the repository workspace with only its members chang
   assert(out.includes('tool = { path = "/repo/crates/tool" }'));assert(out.includes('opt-level = "s"'));assert(out.includes('serde = { version = "1" }'));
   assert.throws(()=>workspaceManifest('[workspace]\nresolver = "2"','/repo',['abi']),/no members list/);
   assert.throws(()=>workspaceManifest(root+'\ndefault-members = ["xtask"]','/repo',['abi']),/default-members/);
+});
+
+test('discoverChromium prefers explicit binary, newest cached revision, then working PATH launcher',async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'conformance-cdp-discover-'));
+  const makeBin=async(path,content,mode=0o700)=>{await mkdir(dirname(path),{recursive:true});await writeFile(path,content);await chmod(path,mode);return path;};
+  try {
+    const bin=join(dir,'bin');
+    await mkdir(bin,{recursive:true});
+    await symlink('missing',join(bin,'chromium'));
+    await makeBin(join(bin,'chromium-browser'),'#!/bin/sh\nexec /nonexistent/os-chromium-test "$@"\n');
+    const pathChrome=await makeBin(join(bin,'google-chrome-stable'),'#!/bin/sh\necho "Google Chrome 159.0"\n');
+    await makeBin(join(bin,'google-chrome'),'binary');
+    assert.equal(discoverChromium({explicit:undefined,home:dir,pathEnv:bin}),pathChrome);
+
+    const cache=rev=>join(dir,'.cache/ms-playwright',`chromium-${rev}`,'chrome-linux64/chrome');
+    await makeBin(cache('9'),'older');
+    const newest=await makeBin(cache('100'),'newer');
+    await makeBin(cache('999'),'non-exec',0o600);
+    await makeBin(cache('tip'),'non-numeric');
+    assert.equal(discoverChromium({explicit:undefined,home:dir,pathEnv:bin}),newest);
+    assert.equal(discoverChromium({explicit:cache('999'),home:dir,pathEnv:bin}),newest);
+    assert.equal(discoverChromium({explicit:pathChrome,home:dir,pathEnv:bin}),pathChrome);
+    assert.throws(()=>discoverChromium({explicit:undefined,home:join(dir,'empty'),pathEnv:''}),/no executable Chromium/);
+  } finally {await rm(dir,{recursive:true,force:true});}
+});
+
+test('writeDirectoryPermissionsPrefs and directoryProfile grant hostfs read/write guards',async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'conformance-cdp-prefs-'));
+  try {
+    const profile=await directoryProfile(join(dir,'profile'));
+    const prefs=JSON.parse(await readFile(join(profile,'Default/Preferences'),'utf8'));
+    assert.deepEqual(prefs,{profile:{default_content_setting_values:{file_system_read_guard:1,file_system_write_guard:1}}});
+    const second=await writeDirectoryPermissionsPrefs(join(dir,'direct'));
+    assert.deepEqual(JSON.parse(await readFile(join(second,'Default/Preferences'),'utf8')),prefs);
+  } finally {await rm(dir,{recursive:true,force:true});}
+});
+
+test('CdpTransport handles split frames, out-of-order replies, events, timeouts and EOF',async()=>{
+  const reader=new PassThrough(),writer=new PassThrough();
+  const sent=[];
+  let outbound='';
+  writer.on('data',chunk=>{
+    outbound+=chunk.toString('utf8');
+    while(outbound.includes('\0')) {
+      const idx=outbound.indexOf('\0');
+      sent.push(JSON.parse(outbound.slice(0,idx)));
+      outbound=outbound.slice(idx+1);
+    }
+  });
+  const transport=new CdpTransport(reader,writer,{maxFrameBytes:256});
+  const events=[];
+  transport.onEvent(e=>events.push(e));
+
+  const first=transport.send('s1','Runtime.evaluate',{expression:'1+1'},1000);
+  const second=transport.send(null,'Bad.method',{},1000);
+  await new Promise(r=>setImmediate(r));
+  assert.equal(sent.length,2);
+  assert.equal(sent[0].sessionId,'s1');
+  assert.equal(sent[1].sessionId,undefined);
+
+  // Split an event across chunks and deliver replies in reverse order in one chunk.
+  reader.write(Buffer.from('{"method":"Page.lifecycle'));
+  reader.write(Buffer.from('Event","sessionId":"s1","params":{"name":"load"}}\0'));
+  reader.write(Buffer.from(
+    JSON.stringify({id:sent[1].id,error:{code:-32601,message:'unknown method'}})+'\0'+
+    JSON.stringify({id:sent[0].id,result:{value:2}})+'\0',
+  ));
+  assert.deepEqual(await first,{value:2});
+  await assert.rejects(second,err=>err.cdpCode===-32601&&/unknown method/.test(err.message));
+  assert.deepEqual(events,[{sessionId:'s1',method:'Page.lifecycleEvent',params:{name:'load'}}]);
+
+  // Timeout removes the pending request and ignores its late reply.
+  const slow=transport.send(null,'Slow.call',{},20);
+  await assert.rejects(slow,err=>err.name==='TimeoutError');
+  const slowId=sent.at(-1).id;
+  reader.write(Buffer.from(JSON.stringify({id:slowId,result:{late:true}})+'\0'));
+
+  // EOF rejects in-flight and subsequent calls.
+  const inflight=transport.send(null,'Pending.call',{},1000);
+  reader.end();
+  await assert.rejects(inflight,/closed/);
+  await assert.rejects(transport.send(null,'After.eof',{},1000),/closed/);
+});
+
+test('mountHandle dispatches CDP drag/click and removes shield even on denied permission',async()=>{
+  const calls=[];
+  const fakeCdpPage={
+    evaluate:async(fn,_arg,opts)=>{
+      const src=fn.toString();
+      if(src.includes('addEventListener')) {calls.push(['installCapture']);return;}
+      if(src.includes('os-conformance-drop-shield')&&src.includes('?.remove')) {calls.push(['removeShield']);return;}
+      if(src.includes('requestPermission')) {calls.push(['requestPermission',opts]);return 'denied';}
+      calls.push(['awaitHandle']);
+    },
+    dispatchDragFiles:async(x,y,paths)=>{calls.push(['drag',x,y,paths]);},
+    clickPoint:async(x,y)=>{calls.push(['click',x,y]);},
+  };
+  await assert.rejects(mountHandle(fakeCdpPage,'/host/dir'),/host directory write grant unavailable: denied/);
+  assert.deepEqual(calls,[
+    ['installCapture'],
+    ['drag',500,300,['/host/dir']],
+    ['awaitHandle'],
+    ['click',500,300],
+    ['requestPermission',{userGesture:true}],
+    ['removeShield'],
+  ]);
 });

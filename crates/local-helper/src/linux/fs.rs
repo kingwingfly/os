@@ -1,6 +1,11 @@
 //! Filesystem engine for `os-local-helper`: sessions, ceiling grants, durable metadata store,
 //! confined `openat2` handle resolution, `renameat2(RENAME_NOREPLACE)`, `fsync`/`fdatasync`, and
 //! real host locking.
+//!
+//! Virtual UID, ACL and sticky-bit checks require exclusive host write access to the exported
+//! directory tree. Host processes with write access can replace directory entries between the
+//! authorization check and unlinkat/renameat2, which operate on names. The store lock serializes
+//! helper instances using the same state but cannot serialize independent host writers.
 
 use super::locks::LockManager;
 use super::store::{HostInodeKey, ROOT_INO, StateStore, StoredNode};
@@ -136,6 +141,19 @@ fn probe_entry_identity(dir_fd: BorrowedFd<'_>, name: &str) -> Option<EntryIdent
         btime: stx.btime,
         kind: stx.kind,
     })
+}
+
+fn confirmed_last_link(post: Result<HostStat, Errno>) -> bool {
+    post.is_ok_and(|stat| stat.nlink == 0)
+}
+
+fn recheck_entry(dir: BorrowedFd<'_>, name: &str, expected: &HostStat) -> Result<(), Errno> {
+    let fd = sys::open_beneath(dir, name, libc::O_PATH | libc::O_NOFOLLOW, 0)?;
+    let actual = sys::statx_fd(fd.as_fd())?;
+    if (actual.dev, actual.ino, actual.kind) != (expected.dev, expected.ino, expected.kind) {
+        return Err(Errno::ESTALE);
+    }
+    Ok(())
 }
 
 pub struct HelperEngine {
@@ -625,7 +643,7 @@ impl HelperEngine {
                     .map(|o| o.id);
                 if let Some(open_id) = fd_and_id {
                     let fd = &self.sessions[session_id].opens[&open_id].fd;
-                    self.locks.cancel_lock(open_id, Some(fd.as_fd()), &ticket)?;
+                    self.locks.cancel_lock(open_id, fd.as_fd(), &ticket)?;
                 }
                 Ok(json!({}))
             }
@@ -1190,6 +1208,7 @@ impl HelperEngine {
                 return Err(Errno::ESTALE);
             }
             sys::clear_nonblock(wfd.as_fd())?;
+            self.clear_privs_durably_before_mutation(res.ino, identity)?;
             sys::ftruncate_fd(wfd.as_fd(), size)?;
             inode::remove_privs(identity, &mut meta);
         }
@@ -1361,24 +1380,24 @@ impl HelperEngine {
                     }
                     inode::may_open(identity, &existing_meta, mask)?;
                     self.verify_dir_confined(&dir_res)?;
-                    let fd = match self.open_existing_host_file(
+                    let (fd, trunc_wfd) = match self.open_existing_host_file(
                         &existing_rel,
                         access,
                         options.is_truncate(),
                         &existing_stx,
                         &existing_key,
                     ) {
-                        Ok(fd) => fd,
+                        Ok(pair) => pair,
                         Err(Errno::ENOENT) if !options.is_create_new() && attempt < 7 => continue,
                         Err(e) => return Err(e),
                     };
                     if options.is_truncate() {
-                        if let Some(rec) = self.store.get_mut(existing_ino) {
-                            inode::remove_privs(identity, &mut rec.node);
-                            rec.meta_ctime = Some(sys::now_timespec());
-                        }
-                        self.store.flush()?;
+                        // Durably clear virtual set-ID bits BEFORE truncating host content (`BOOT-R2-P1-19`).
+                        self.clear_privs_durably_before_mutation(existing_ino, identity)?;
+                        let target_fd = trunc_wfd.as_ref().unwrap_or(&fd);
+                        sys::ftruncate_fd(target_fd.as_fd(), 0)?;
                     }
+                    drop(trunc_wfd);
                     let live_stx = sys::statx_fd(fd.as_fd())?;
                     let entry = self.entry_for(existing_ino, &live_stx);
                     let open = self.register_open(
@@ -1695,11 +1714,9 @@ impl HelperEngine {
         }
         let (live_dir_rel, fresh_dir_fd) = self.reopen_confined_dir(&dir_res)?;
         let victim_rel = join_rel(&live_dir_rel, name);
+        recheck_entry(fresh_dir_fd.as_fd(), name, &victim_stx)?;
         sys::unlinkat_fd(fresh_dir_fd.as_fd(), name, directory)?;
-        let post_nlink = sys::statx_fd(victim_fd.as_fd())
-            .map(|s| s.nlink)
-            .unwrap_or(0);
-        let confirmed_last_link = directory || post_nlink == 0;
+        let confirmed_last_link = confirmed_last_link(sys::statx_fd(victim_fd.as_fd()));
         let open_inos = self.open_ino_set();
         self.store
             .remove_hint(&victim_rel, confirmed_last_link, &|id| {
@@ -1801,23 +1818,19 @@ impl HelperEngine {
         {
             return Err(Errno::EINVAL);
         }
+        recheck_entry(fresh_from_fd.as_fd(), from, &src_stx)?;
+        if let Some((_, target_stx, _)) = &existing {
+            recheck_entry(fresh_to_fd.as_fd(), to, target_stx)?;
+        }
         sys::renameat2_fd(
             fresh_from_fd.as_fd(),
             from,
             fresh_to_fd.as_fd(),
             to,
-            noreplace,
+            noreplace || existing.is_none(),
         )?;
-        let target_confirmed_last_link = match existing {
-            Some((_, target_stx, target_fd)) => {
-                target_stx.kind == HostKind::Dir
-                    || sys::statx_fd(target_fd.as_fd())
-                        .map(|s| s.nlink)
-                        .unwrap_or(0)
-                        == 0
-            }
-            None => false,
-        };
+        let target_confirmed_last_link =
+            existing.is_some_and(|(_, _, fd)| confirmed_last_link(sys::statx_fd(fd.as_fd())));
         let open_inos = self.open_ino_set();
         self.store.apply_rename(
             &src_live_rel,
@@ -1974,7 +1987,7 @@ impl HelperEngine {
         } else if res.stat.kind == HostKind::Dir {
             sys::upgrade_dir_fd(res.fd.as_fd())?
         } else {
-            let fd = if !res.relpath.is_empty() {
+            let (fd, trunc_wfd) = if !res.relpath.is_empty() {
                 self.open_existing_host_file(
                     &res.relpath,
                     access,
@@ -2001,25 +2014,23 @@ impl HelperEngine {
                     return Err(Errno::ESTALE);
                 }
                 sys::clear_nonblock(fd.as_fd())?;
-                if options.is_truncate() {
-                    if access.writes() {
-                        sys::ftruncate_fd(fd.as_fd(), 0)?;
-                    } else {
-                        let wfd =
-                            sys::open_proc_fd(res.fd.as_fd(), libc::O_WRONLY | libc::O_NONBLOCK)?;
-                        sys::clear_nonblock(wfd.as_fd())?;
-                        sys::ftruncate_fd(wfd.as_fd(), 0)?;
-                    }
-                }
-                fd
+                let trunc_wfd = if options.is_truncate() && !access.writes() {
+                    let wfd =
+                        sys::open_proc_fd(res.fd.as_fd(), libc::O_WRONLY | libc::O_NONBLOCK)?;
+                    sys::clear_nonblock(wfd.as_fd())?;
+                    Some(wfd)
+                } else {
+                    None
+                };
+                (fd, trunc_wfd)
             };
             if options.is_truncate() {
-                if let Some(rec) = self.store.get_mut(res.ino) {
-                    inode::remove_privs(identity, &mut rec.node);
-                    rec.meta_ctime = Some(sys::now_timespec());
-                }
-                self.store.flush()?;
+                // Durably clear virtual set-ID bits BEFORE truncating host content (`BOOT-R2-P1-19`).
+                self.clear_privs_durably_before_mutation(res.ino, identity)?;
+                let target_fd = trunc_wfd.as_ref().unwrap_or(&fd);
+                sys::ftruncate_fd(target_fd.as_fd(), 0)?;
             }
+            drop(trunc_wfd);
             fd
         };
 
@@ -2048,10 +2059,10 @@ impl HelperEngine {
         &self,
         rel: &str,
         access: Access,
-        truncate: bool,
+        prepare_truncate: bool,
         expected: &HostStat,
         expected_key: &HostInodeKey,
-    ) -> Result<OwnedFd, Errno> {
+    ) -> Result<(OwnedFd, Option<OwnedFd>), Errno> {
         sys::verify_fd_inside_root(self.root_fd.as_fd(), self.root_fd.as_fd())?;
         let flags = open_access_flags(access)? | libc::O_NOFOLLOW | libc::O_NONBLOCK;
         let fd = match sys::open_beneath(self.root_fd.as_fd(), rel, flags, 0) {
@@ -2090,34 +2101,32 @@ impl HelperEngine {
             return Err(Errno::ESTALE);
         }
         sys::clear_nonblock(fd.as_fd())?;
-        if truncate {
-            if access.writes() {
-                sys::ftruncate_fd(fd.as_fd(), 0)?;
-            } else {
-                let wfd = sys::open_beneath(
-                    self.root_fd.as_fd(),
-                    rel,
-                    libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-                    0,
-                )?;
-                let wstx = sys::statx_fd(wfd.as_fd())?;
-                if wstx.kind != HostKind::File {
-                    return Err(Errno::ESTALE);
-                }
-                let wgen = sys::capture_gen_from_fd(wfd.as_fd(), &wstx)?;
-                if wstx.ino != expected.ino
-                    || wstx.dev != expected.dev
-                    || wstx.mnt_id != expected.mnt_id
-                    || wstx.subvol != expected.subvol
-                    || wgen != expected_key.host_gen
-                {
-                    return Err(Errno::ESTALE);
-                }
-                sys::clear_nonblock(wfd.as_fd())?;
-                sys::ftruncate_fd(wfd.as_fd(), 0)?;
+        let trunc_wfd = if prepare_truncate && !access.writes() {
+            let wfd = sys::open_beneath(
+                self.root_fd.as_fd(),
+                rel,
+                libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+                0,
+            )?;
+            let wstx = sys::statx_fd(wfd.as_fd())?;
+            if wstx.kind != HostKind::File {
+                return Err(Errno::ESTALE);
             }
-        }
-        Ok(fd)
+            let wgen = sys::capture_gen_from_fd(wfd.as_fd(), &wstx)?;
+            if wstx.ino != expected.ino
+                || wstx.dev != expected.dev
+                || wstx.mnt_id != expected.mnt_id
+                || wstx.subvol != expected.subvol
+                || wgen != expected_key.host_gen
+            {
+                return Err(Errno::ESTALE);
+            }
+            sys::clear_nonblock(wfd.as_fd())?;
+            Some(wfd)
+        } else {
+            None
+        };
+        Ok((fd, trunc_wfd))
     }
 
     fn record_open_ticket(&mut self, session_id: &str, ticket: &str, state: OpenTicketState) {
@@ -2233,6 +2242,36 @@ impl HelperEngine {
         Ok(buf)
     }
 
+    /// Durably clear applicable virtual set-ID privilege bits BEFORE permitting host content
+    /// mutation so a crash or metadata-flush failure can NEVER persist modified content paired
+    /// with stale set-ID bits (`BOOT-R2-P1-19`).
+    fn clear_privs_durably_before_mutation(
+        &mut self,
+        ino: u64,
+        identity: &Identity,
+    ) -> Result<(), Errno> {
+        let Some(prev) = self.store.get(ino).map(|r| (r.node.clone(), r.meta_ctime)) else {
+            return Ok(());
+        };
+        let mut next = prev.0.clone();
+        inode::remove_privs(identity, &mut next);
+        if next.mode == prev.0.mode {
+            return Ok(());
+        }
+        if let Some(rec) = self.store.get_mut(ino) {
+            rec.node = next;
+            rec.meta_ctime = Some(sys::now_timespec());
+        }
+        if let Err(e) = self.store.flush() {
+            if let Some(rec) = self.store.get_mut(ino) {
+                rec.node = prev.0;
+                rec.meta_ctime = prev.1;
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
     fn do_write_at(
         &mut self,
         session_id: &str,
@@ -2245,7 +2284,7 @@ impl HelperEngine {
         if !grant.write {
             return Err(Errno::EROFS);
         }
-        let (ino, access, kind, raw_ok) = {
+        let ino = {
             let handle = self.check_open(session_id, open)?;
             if !handle.access.writes() {
                 return Err(Errno::EBADF);
@@ -2258,9 +2297,11 @@ impl HelperEngine {
             if data.len() as u64 > DATA_MAX {
                 return Err(Errno::EINVAL);
             }
-            (handle.node_id.ino, handle.access, handle.kind, true)
+            handle.node_id.ino
         };
-        let _ = (access, kind, raw_ok);
+
+        // Durably clear virtual set-ID bits BEFORE writing host content (`BOOT-R2-P1-19`).
+        self.clear_privs_durably_before_mutation(ino, identity)?;
 
         let (offset, written) = {
             let fd = self.sessions[session_id].opens[&open.id].fd.as_fd();
@@ -2273,14 +2314,6 @@ impl HelperEngine {
             }
         };
 
-        if let Some(rec) = self.store.get_mut(ino) {
-            let prev_mode = rec.node.mode;
-            inode::remove_privs(identity, &mut rec.node);
-            if rec.node.mode != prev_mode {
-                rec.meta_ctime = Some(sys::now_timespec());
-                self.store.flush()?;
-            }
-        }
         Ok(Written {
             offset,
             len: written,
@@ -2309,17 +2342,14 @@ impl HelperEngine {
             if size > FILE_MAX {
                 return Err(Errno::EFBIG);
             }
-            sys::ftruncate_fd(handle.fd.as_fd(), size)?;
             handle.node_id.ino
         };
-        if let Some(rec) = self.store.get_mut(ino) {
-            let prev_mode = rec.node.mode;
-            inode::remove_privs(identity, &mut rec.node);
-            if rec.node.mode != prev_mode {
-                rec.meta_ctime = Some(sys::now_timespec());
-                self.store.flush()?;
-            }
-        }
+
+        // Durably clear virtual set-ID bits BEFORE truncating host content (`BOOT-R2-P1-19`).
+        self.clear_privs_durably_before_mutation(ino, identity)?;
+
+        let fd = self.sessions[session_id].opens[&open.id].fd.as_fd();
+        sys::ftruncate_fd(fd, size)?;
         Ok(())
     }
 
@@ -2467,4 +2497,40 @@ fn entry_exists(dir_fd: BorrowedFd<'_>, name: &str) -> Result<bool, Errno> {
         Err(Errno::ENOENT) => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+#[test]
+fn unknown_post_unlink_link_count_preserves_live_inode_metadata() {
+    use std::fs;
+    let base = std::env::temp_dir().join(sys::new_uuid_v4().unwrap());
+    let root = base.join("root");
+    fs::create_dir_all(&root).unwrap();
+    let root_file = fs::File::open(&root).unwrap();
+    let root_stat = sys::statx_fd(root_file.as_fd()).unwrap();
+    let key = HostInodeKey::from_root(root_file.as_fd(), &root_stat).unwrap();
+    let mut store = StateStore::open(&root, &base.join("state"), key.clone()).unwrap();
+    store.ensure_root_node(&key, 0, 0).unwrap();
+    fs::write(root.join("name"), b"live").unwrap();
+    fs::hard_link(root.join("name"), root.join("alias")).unwrap();
+    let fd = fs::File::open(root.join("name")).unwrap();
+    let mut file_key = key;
+    file_key.host_ino = sys::statx_fd(fd.as_fd()).unwrap().ino;
+    file_key.kind = HostKind::File;
+    let ino = store
+        .insert_created(
+            "name",
+            file_key,
+            Node::file(123, 456, 0o600, String::new(), 0),
+            &|_| false,
+        )
+        .unwrap();
+    fs::remove_file(root.join("name")).unwrap();
+    store
+        .remove_hint("name", confirmed_last_link(Err(Errno::EIO)), &|_| false)
+        .unwrap();
+    let record = store.get(ino).unwrap();
+    assert!(!record.unlinked);
+    assert_eq!(record.node.owner, 123);
+    drop(store);
+    fs::remove_dir_all(base).unwrap();
 }

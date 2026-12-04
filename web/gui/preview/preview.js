@@ -366,17 +366,114 @@
   let viewCleanup = null;
   let activeController = null; // { onPdfReady, onPdfError, onArchiveReady, onArchiveError, onPresentUpdate, onAudienceUpdate, onLiveBar, onNotice, onEscape }
 
-  function saveCurrentScrollAndMediaPlace() {
-    if (!currentShow || !currentShow.path || currentShow.path === '/') return;
-    if (currentShow.view === 'slides' || currentShow.view === 'pdf' || currentShow.view === 'game') return;
-    const patch = { scroll: contentEl.scrollTop };
+  const SCROLL_SAVE_DEBOUNCE_MS = 150;
+  let scrollSaveTimer = null;
+  let scrollSaveDirty = false;
+  let lastScrollSaveAt = -Infinity;
+  let lastSavedPlaceKey = null;
+  let lastSavedScroll = null;
+  let restoringScroll = false;
+
+  function clearPendingScrollSave() {
+    if (scrollSaveTimer !== null) {
+      clearTimeout(scrollSaveTimer);
+      scrollSaveTimer = null;
+    }
+    scrollSaveDirty = false;
+  }
+
+  function isScrollPlaceTracked() {
+    if (!currentShow || !currentShow.path || currentShow.path === '/') return false;
+    if (
+      currentShow.view === 'slides' ||
+      currentShow.view === 'pdf' ||
+      currentShow.view === 'game' ||
+      currentShow.view === 'loading' ||
+      currentShow.view === 'error' ||
+      currentShow.view === 'no_preview' ||
+      surfaceEl.classList.contains('slides-view')
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  function saveCurrentScrollAndMediaPlace(force = false) {
+    if (restoringScroll || !isScrollPlaceTracked()) return;
+    const scroll = Math.round(contentEl.scrollTop);
     const media = contentEl.querySelector('video,audio');
-    if (media && media.currentTime > 1) patch.time = media.currentTime;
+    const hasMediaTime = Boolean(media && media.currentTime > 1);
+    const key = `${currentVersion}:${currentShow.path}`;
+    if (!force && !hasMediaTime && lastSavedPlaceKey === key && lastSavedScroll === scroll) {
+      return;
+    }
+    const patch = { scroll };
+    if (hasMediaTime) patch.time = media.currentTime;
+    lastSavedPlaceKey = key;
+    lastSavedScroll = scroll;
+    lastScrollSaveAt = performance.now();
     sendMsg({ t: 'save_place', path: currentShow.path, patch });
   }
 
+  function flushScrollSave() {
+    clearPendingScrollSave();
+    saveCurrentScrollAndMediaPlace(false);
+  }
+
+  function scheduleScrollSave() {
+    if (restoringScroll || !isScrollPlaceTracked()) return;
+    const scroll = Math.round(contentEl.scrollTop);
+    const key = `${currentVersion}:${currentShow.path}`;
+    if (lastSavedPlaceKey === key && lastSavedScroll === scroll) return;
+    const elapsed = performance.now() - lastScrollSaveAt;
+    if (scrollSaveTimer === null && elapsed >= SCROLL_SAVE_DEBOUNCE_MS) {
+      saveCurrentScrollAndMediaPlace(false);
+      scrollSaveTimer = setTimeout(() => {
+        scrollSaveTimer = null;
+        if (scrollSaveDirty) {
+          scrollSaveDirty = false;
+          saveCurrentScrollAndMediaPlace(false);
+        }
+      }, SCROLL_SAVE_DEBOUNCE_MS);
+    } else {
+      scrollSaveDirty = true;
+      if (scrollSaveTimer === null) {
+        scrollSaveTimer = setTimeout(() => {
+          scrollSaveTimer = null;
+          if (scrollSaveDirty) {
+            scrollSaveDirty = false;
+            saveCurrentScrollAndMediaPlace(false);
+          }
+        }, Math.max(0, SCROLL_SAVE_DEBOUNCE_MS - elapsed));
+      }
+    }
+  }
+
+  function restoreScrollPlace(scroll, version) {
+    const target = Number(scroll) || 0;
+    if (!target) return;
+    restoringScroll = true;
+    requestAnimationFrame(() => {
+      if (version !== currentVersion) return;
+      if (!surfaceEl.classList.contains('slides-view')) {
+        contentEl.scrollTop = target;
+        lastSavedScroll = Math.round(contentEl.scrollTop);
+      }
+      restoringScroll = false;
+    });
+  }
+
+  contentEl.addEventListener('scroll', scheduleScrollSave, { passive: true });
+  contentEl.addEventListener('scrollend', flushScrollSave, { passive: true });
+  window.addEventListener('pagehide', flushScrollSave);
+  window.addEventListener('beforeunload', flushScrollSave);
+
   function cleanupView(keepAssetId = null) {
-    saveCurrentScrollAndMediaPlace();
+    flushScrollSave();
+    restoringScroll = false;
+    currentShow = null;
+    lastSavedPlaceKey = null;
+    lastSavedScroll = null;
     if (viewCleanup) {
       try { viewCleanup(); } catch {}
       viewCleanup = null;
@@ -391,6 +488,7 @@
     clearAsyncWaiters();
     revokeAllAssets(keepAssetId);
     contentEl.replaceChildren();
+    contentEl.scrollTop = 0;
     contentEl.classList.remove('viewer-error');
     surfaceEl.classList.remove('slides-view', 'game-view');
     fsErrorEl.hidden = true;
@@ -2079,6 +2177,9 @@
     cleanupView(msg?.view === 'media' ? msg.asset_id : null);
     currentShow = msg;
     currentVersion = msg.version;
+    lastSavedPlaceKey = `${currentVersion}:${msg.path || ''}`;
+    lastSavedScroll = Number.isFinite(Number(msg.place?.scroll)) ? Math.round(Number(msg.place.scroll)) : 0;
+    lastScrollSaveAt = -Infinity;
     if (msg.slide_theme) currentSlideTheme = msg.slide_theme;
     if (msg.notes_size) currentNotesSize = msg.notes_size;
 
@@ -2187,12 +2288,11 @@
           contentEl.append(search.fragment);
           activeController = { onEscape: search.handleEscape };
           innerCleanup = search.cleanup;
-          if (msg.place?.scroll) {
-            requestAnimationFrame(() => { contentEl.scrollTop = Number(msg.place.scroll) || 0; });
-          }
+          restoreScrollPlace(msg.place?.scroll, version);
         }
       }
       modeBtn.onclick = () => {
+        if (!asSlides) flushScrollSave();
         asSlides = !asSlides;
         sendMsg({ t: 'save_place', path: msg.path, patch: { slides: asSlides } });
         renderMarkdownBody();
@@ -2217,9 +2317,7 @@
       contentEl.append(search.fragment);
       activeController = { onEscape: search.handleEscape };
       viewCleanup = search.cleanup;
-      if (msg.place?.scroll) {
-        requestAnimationFrame(() => { contentEl.scrollTop = Number(msg.place.scroll) || 0; });
-      }
+      restoreScrollPlace(msg.place?.scroll, version);
       return;
     }
     if (msg.view === 'diff') {
@@ -2235,9 +2333,7 @@
       contentEl.append(search.fragment);
       activeController = { onEscape: search.handleEscape };
       viewCleanup = search.cleanup;
-      if (msg.place?.scroll) {
-        requestAnimationFrame(() => { contentEl.scrollTop = Number(msg.place.scroll) || 0; });
-      }
+      restoreScrollPlace(msg.place?.scroll, version);
       return;
     }
     if (msg.view === 'table') {
@@ -2433,7 +2529,7 @@
       return;
     }
     e.preventDefault();
-    saveCurrentScrollAndMediaPlace();
+    flushScrollSave();
     sendMsg({ t: 'close' });
   });
 

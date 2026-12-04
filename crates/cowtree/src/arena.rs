@@ -219,6 +219,16 @@ impl Arena {
         self.update_total_peak();
     }
 
+    /// Current dirty slab byte usage.
+    pub fn dirty_bytes(&self) -> usize {
+        self.dirty_bytes
+    }
+
+    /// Configured dirty slab byte cap.
+    pub fn dirty_budget(&self) -> usize {
+        self.config.dirty_bytes
+    }
+
     /// Returns `true` when accepting `additional_bytes` of dirty mutations or dirty data blocks
     /// would exceed the dirty slab budget and requires a transaction-group flush first.
     pub fn needs_backpressure_flush(&self, additional_bytes: usize) -> bool {

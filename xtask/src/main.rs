@@ -1,6 +1,10 @@
 mod build;
+#[cfg(target_os = "linux")]
+pub mod cdp;
 mod conformance;
 mod container;
+#[cfg(target_os = "linux")]
+mod e2e;
 mod oci;
 mod package;
 use ed25519_dalek::{Signer, SigningKey};
@@ -17,10 +21,11 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELP: &str = "cargo xtask conformance --target linux|os [--out DIR] | --check [--recorded] [--out DIR] | --report [--out DIR]\n\
 cargo xtask build [build.mjs options]\n\
+cargo xtask e2e [--url URL | --dist DIR] [--filter PAT] [--jobs N] [--headless-shell] [--screenshot-dir DIR]\n\
 cargo xtask container --bundle BUNDLE --out STAGE_DIR [--bin BIN] [--tag TAG] [--build]\n\
 cargo xtask oci <push-snapshot|pull-snapshot|import-tar|export-tar|push-tar|sign|verify|mirror> ...\n\
 cargo xtask image --root TREE --kind initramfs|root-template|base|sysext|confext|workload --out PACKAGE [--name NAME] [--revision REV]\n\
-cargo xtask boot --assets DIST --out BUNDLE [--name NAME] [--sysext PACKAGE] [--confext PACKAGE]\n\
+cargo xtask boot --assets DIST --out BUNDLE [--name NAME] [--release-seq N] [--sysext PACKAGE] [--confext PACKAGE]\n\
 cargo xtask verify --bundle BUNDLE --trust PUBLIC_TRUST_JSON\n\
 cargo xtask verify --bundle BUNDLE --unsigned-development\n\
 cargo xtask sign --bundle BUNDLE --key-file PRIVATE_SEED_FILE\n\
@@ -49,6 +54,12 @@ fn run() -> Result<()> {
     if command == "build" {
         return build::run(args.collect());
     }
+    if command == "e2e" {
+        #[cfg(target_os = "linux")]
+        return e2e::run(args.collect());
+        #[cfg(not(target_os = "linux"))]
+        return Err("xtask e2e requires Linux Chromium".into());
+    }
     if command == "container" {
         return container::run(args.collect());
     }
@@ -71,7 +82,14 @@ fn run() -> Result<()> {
     }
     let allowed: &[&str] = match command.as_str() {
         "image" => &["--root", "--kind", "--out", "--name", "--revision"],
-        "boot" => &["--assets", "--out", "--name", "--sysext", "--confext"],
+        "boot" => &[
+            "--assets",
+            "--out",
+            "--name",
+            "--release-seq",
+            "--sysext",
+            "--confext",
+        ],
         "verify" => &["--bundle", "--trust", "--unsigned-development"],
         "sign" => &["--bundle", "--key-file"],
         _ => return Err(format!("unknown command {command}\n{HELP}").into()),
@@ -115,12 +133,24 @@ fn run() -> Result<()> {
                     .map(PathBuf::from)
                     .collect::<Vec<_>>()
             };
+            let release_seq = get("--release-seq")
+                .map(|raw| -> Result<u64> {
+                    let seq: u64 = raw
+                        .parse()
+                        .map_err(|_| format!("invalid --release-seq value: {raw}"))?;
+                    if seq > 9_007_199_254_740_991 {
+                        return Err(format!("--release-seq out of JS safe integer range: {seq}").into());
+                    }
+                    Ok(seq)
+                })
+                .transpose()?;
             let id = package::boot(
                 Path::new(required("--assets")?),
                 Path::new(required("--out")?),
                 get("--name").unwrap_or("local"),
                 &paths("--sysext"),
                 &paths("--confext"),
+                release_seq,
             )?;
             println!("{id}");
         }

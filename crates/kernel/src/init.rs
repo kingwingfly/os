@@ -308,10 +308,8 @@ mod tests {
         assert!(!init.active(132));
     }
     #[test]
-    fn old_records_load_without_execution_and_finish_cannot_revive_a_proof() {
-        let mut value = serde_json::to_value(Init::new("boot".into(), 100)).unwrap();
-        value.as_object_mut().unwrap().remove("execution");
-        let mut init: Init = serde_json::from_value(value).unwrap();
+    fn finishing_execution_cannot_revive_a_proof() {
+        let mut init = Init::new("boot".into(), 100);
         assert!(!init.active(100));
         init.apply(
             &InitAction::Claim {

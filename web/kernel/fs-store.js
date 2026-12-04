@@ -73,7 +73,11 @@ async function sameEntry(a, b) {
   if (!a || !b) return false;
   if (a === b) return true;
   if (typeof a.isSameEntry === 'function') {
-    return Boolean(await a.isSameEntry(b).catch(() => false));
+    try {
+      return Boolean(await a.isSameEntry(b));
+    } catch (err) {
+      throw refusal(err);
+    }
   }
   return false;
 }
@@ -113,17 +117,27 @@ function txDone(tx) {
   return tx[TX_DONE];
 }
 
-function openTransaction(db, stores, mode, strict = false) {
+export function openStrictWriteTransaction(db, stores) {
   let tx;
-  if (strict && mode === 'readwrite') {
-    try {
-      tx = db.transaction(stores, mode, { durability: 'strict' });
-    } catch {
-      tx = db.transaction(stores, mode);
+  try {
+    tx = db.transaction(stores, 'readwrite', { durability: 'strict' });
+  } catch (err) {
+    if (err?.name === 'TypeError' || err?.name === 'NotSupportedError') {
+      throw error('EOPNOTSUPP', 'IndexedDB strict durability transactions are unsupported');
     }
-  } else {
-    tx = db.transaction(stores, mode);
+    throw refusal(err);
   }
+  if (tx.durability !== 'strict') {
+    try { tx.abort(); } catch {}
+    throw error('EOPNOTSUPP', 'IndexedDB strict durability transactions are unsupported');
+  }
+  return tx;
+}
+
+function openTransaction(db, stores, mode, strict = false) {
+  const tx = strict && mode === 'readwrite'
+    ? openStrictWriteTransaction(db, stores)
+    : db.transaction(stores, mode);
   const done = new Promise((resolve, reject) => {
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(refusal(tx.error));
@@ -188,17 +202,16 @@ async function acquireExclusiveLock(locks, name, fn) {
 }
 
 async function handlesOverlap(a, b) {
-  if (typeof a?.resolve === 'function' && (await a.resolve(b).catch(() => null)) !== null) {
-    return true;
+  try {
+    return (typeof a?.resolve === 'function' && await a.resolve(b) !== null)
+      || (typeof b?.resolve === 'function' && await b.resolve(a) !== null);
+  } catch (err) {
+    throw refusal(err);
   }
-  if (typeof b?.resolve === 'function' && (await b.resolve(a).catch(() => null)) !== null) {
-    return true;
-  }
-  return false;
 }
 
-async function resolveDirectoryUuid(handle, { idb, locks }) {
-  const fallback = fallbackRegistryFor(idb);
+async function resolveDirectoryUuid(handle, { idb, locks, allowNonCloneableHandlesForTest }) {
+  const fallback = allowNonCloneableHandlesForTest === true ? fallbackRegistryFor(idb) : null;
   return acquireExclusiveLock(locks, 'os-fs-mint', async () => {
     const db = await openHandleRegistryDb(idb);
     try {
@@ -208,12 +221,15 @@ async function resolveDirectoryUuid(handle, { idb, locks }) {
         reqPromise(rtx.objectStore('handles').getAll()),
         txDone(rtx),
       ]);
-      if (storedVersion !== undefined && storedVersion !== null && storedVersion > STORE_FORMAT_VERSION) {
-        throw error('EPROTONOSUPPORT', 'directory handle registry belongs to a newer OS release');
+      const populated = Boolean(existing.length || fallback?.rows.length);
+      const hasVersion = storedVersion !== undefined && storedVersion !== null;
+      if ((hasVersion && storedVersion !== STORE_FORMAT_VERSION) || (!hasVersion && populated)) {
+        throw error('EPROTONOSUPPORT', 'unsupported directory handle registry version');
       }
+      const initializeVersion = !hasVersion;
 
       const registered = [
-        ...fallback.rows,
+        ...(fallback?.rows ?? []),
         ...(existing ?? []).filter(row => row?.handle && typeof row.uuid === 'string'),
       ];
       let matchedUuid = null;
@@ -229,33 +245,27 @@ async function resolveDirectoryUuid(handle, { idb, locks }) {
         }
       }
 
-      if (matchedUuid !== null) {
-        if (storedVersion !== STORE_FORMAT_VERSION) {
-          const wtx = openTransaction(db, ['meta'], 'readwrite', true);
-          wtx.objectStore('meta').put(STORE_FORMAT_VERSION, 'version');
-          await txDone(wtx);
-        }
-        return matchedUuid;
-      }
+      if (matchedUuid !== null) return matchedUuid;
 
       const uuid = crypto.randomUUID();
+      const wtx = openTransaction(db, ['meta', 'handles'], 'readwrite', true);
       try {
-        const wtx = openTransaction(db, ['meta', 'handles'], 'readwrite', true);
-        wtx.objectStore('meta').put(STORE_FORMAT_VERSION, 'version');
-        await Promise.all([
-          reqPromise(wtx.objectStore('handles').put({ uuid, handle })),
-          txDone(wtx),
-        ]);
+        wtx.objectStore('handles').put({ uuid, handle });
+        if (initializeVersion) wtx.objectStore('meta').put(STORE_FORMAT_VERSION, 'version');
+        await txDone(wtx);
       } catch (err) {
+        try { wtx.abort(); } catch {}
         // Plain JS mock handles in unit tests have method functions and cannot be structured-cloned;
         // retain them in the per-IDB fallback table without failing mount admission.
-        if (err?.name === 'DataCloneError' || /clone/i.test(err?.message ?? '')) {
+        if (fallback && (err?.name === 'DataCloneError' || /clone/i.test(err?.message ?? ''))) {
+          if (initializeVersion) {
+            const vtx = openTransaction(db, ['meta'], 'readwrite', true);
+            vtx.objectStore('meta').put(STORE_FORMAT_VERSION, 'version');
+            await txDone(vtx);
+          }
           fallback.rows.push({ uuid, handle });
-          const vtx = openTransaction(db, ['meta'], 'readwrite', true);
-          vtx.objectStore('meta').put(STORE_FORMAT_VERSION, 'version');
-          await txDone(vtx);
         } else {
-          throw err;
+          throw refusal(err);
         }
       }
       return uuid;
@@ -275,6 +285,7 @@ function buildStore({
   dbName,
   fixedUuid,
   locksOption,
+  allowNonCloneableHandlesForTest,
 }) {
   let closed = false;
   let onRevoke = null;
@@ -284,6 +295,7 @@ function buildStore({
   const dirtyFiles = new Set();
 
   function fallbackEntryMap(create = false) {
+    if (allowNonCloneableHandlesForTest !== true) return;
     let map = nonCloneableEntryHandles.get(storeKey);
     if (!map && create) {
       map = new Map();
@@ -301,10 +313,10 @@ function buildStore({
       await txDone(tx);
       fallbackEntryMap(false)?.delete(keyStr);
     } catch (err) {
-      if (err?.name === 'DataCloneError' || /clone/i.test(err?.message ?? '')) {
+      if (allowNonCloneableHandlesForTest === true && (err?.name === 'DataCloneError' || /clone/i.test(err?.message ?? ''))) {
         fallbackEntryMap(true).set(keyStr, handle);
       } else {
-        throw err;
+        throw refusal(err);
       }
     }
   }
@@ -1285,7 +1297,7 @@ function buildStore({
   };
 }
 
-export async function createOpfsStore(handle, { execute = false, writable = true, indexedDB: idbOpt, locks: locksOpt } = {}) {
+export async function createOpfsStore(handle, { execute = false, writable = true, indexedDB: idbOpt, locks: locksOpt, allowNonCloneableHandlesForTest = false } = {}) {
   if (typeof execute !== 'boolean' || typeof writable !== 'boolean') {
     throw error('EINVAL', 'invalid browser storage mount options');
   }
@@ -1330,10 +1342,11 @@ export async function createOpfsStore(handle, { execute = false, writable = true
     dbName,
     fixedUuid: null,
     locksOption: locksOpt,
+    allowNonCloneableHandlesForTest,
   });
 }
 
-export async function createDirectoryStore(handle, { execute = false, writable = false, indexedDB: idbOpt, locks: locksOpt } = {}) {
+export async function createDirectoryStore(handle, { execute = false, writable = false, indexedDB: idbOpt, locks: locksOpt, allowNonCloneableHandlesForTest = false } = {}) {
   if (typeof execute !== 'boolean' || typeof writable !== 'boolean') {
     throw error('EINVAL', 'invalid local mount options');
   }
@@ -1347,9 +1360,13 @@ export async function createDirectoryStore(handle, { execute = false, writable =
     throw error('ENOTSUP', 'directory permissions cannot be checked');
   }
   if (globalThis.navigator?.storage?.getDirectory) {
-    const opfsRoot = await navigator.storage.getDirectory().catch(() => null);
-    if (opfsRoot && (await opfsRoot.resolve(handle).catch(() => null)) !== null) {
-      throw error('EACCES', 'browser storage handles must use browser storage mount');
+    try {
+      const opfsRoot = await navigator.storage.getDirectory();
+      if (await opfsRoot.resolve(handle) !== null) {
+        throw error('EACCES', 'browser storage handles must use browser storage mount');
+      }
+    } catch (err) {
+      throw refusal(err);
     }
   }
 
@@ -1365,7 +1382,7 @@ export async function createDirectoryStore(handle, { execute = false, writable =
 
   const idb = getIdb(idbOpt);
   const locks = getWebLocks(locksOpt, 'os-fs-mint');
-  const uuid = await resolveDirectoryUuid(handle, { idb, locks });
+  const uuid = await resolveDirectoryUuid(handle, { idb, locks, allowNonCloneableHandlesForTest });
   const dbName = `os-fs-dir:${uuid}`;
   const db = await openMetaDb(idb, dbName);
 
@@ -1379,5 +1396,6 @@ export async function createDirectoryStore(handle, { execute = false, writable =
     dbName,
     fixedUuid: uuid,
     locksOption: locksOpt,
+    allowNonCloneableHandlesForTest,
   });
 }

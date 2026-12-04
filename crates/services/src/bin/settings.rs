@@ -16,7 +16,7 @@ use os_gui_proto::{
     PortalResponse, Rect, SETTINGS_BUNDLE, SOCKET, Size, SurfaceId, SurfaceKind, SurfaceRole,
     SurfaceSpec, TransferItem, frame, sha256_hex, take_frame,
 };
-use abi::socket::{MSG_DONTWAIT, MSG_NOSIGNAL};
+use abi::socket::{MSG_DONTWAIT, MSG_NOSIGNAL, SOCK_CLOEXEC, SOCK_NONBLOCK};
 use abi::{Call, Errno, Stat};
 use os_posix::process::getuid;
 use os_posix::socket::{UnixListener, UnixStream};
@@ -24,7 +24,6 @@ use os_services::gui_doc::{DocChunkAssembler, chunk_document_message};
 use os_services::settings::{
     SETTINGS_REL_PATH, SettingsControlReply, SettingsControlReq, SettingsCore, SettingsHostMsg,
     SettingsSection, SettingsUiMsg, load_settings_file, normalize_theme, read_system_boot_summary,
-    save_settings_file_atomic,
 };
 use serde_json::{Value, json};
 
@@ -330,9 +329,21 @@ enum PendingSeatReq {
     Other,
 }
 
+const MAX_CTRL_ACCEPTS_PER_TICK: usize = 4;
+const MAX_PENDING_CTRL_CLIENTS: usize = 8;
+const MAX_CTRL_LINE_BYTES: usize = 8 * 1024;
+const CTRL_CLIENT_TIMEOUT: Duration = Duration::from_millis(500);
+
+struct PendingControlClient {
+    stream: UnixStream,
+    rx: Vec<u8>,
+    tx: Option<Vec<u8>>,
+    tx_off: usize,
+    deadline: Instant,
+}
+
 struct SettingsApp {
     uid: u32,
-    settings_path: PathBuf,
     seat: SeatConn,
     surface_id: SurfaceId,
     core: SettingsCore,
@@ -345,6 +356,7 @@ struct SettingsApp {
     pending_refresh: bool,
     pending_reqs: VecDeque<PendingSeatReq>,
     ctrl_listener: Option<UnixListener>,
+    ctrl_clients: Vec<PendingControlClient>,
     ctrl_path: Option<String>,
     ctrl_ino: Option<u64>,
     pending_events: VecDeque<ClientEvent>,
@@ -514,16 +526,61 @@ impl SettingsApp {
                 slug,
                 backing,
                 image_ref,
+                bootable,
             } => {
-                self.send_mutating_portal(PortalRequest::Account {
-                    action: AccountPortalAction::CreateSysroot {
-                        org_slug,
-                        namespace_slug,
-                        slug,
-                        backing,
-                        image_ref,
-                    },
-                })?;
+                match create_sysroot_via_cloud_ctl(
+                    &org_slug,
+                    &namespace_slug,
+                    &slug,
+                    backing,
+                    image_ref.as_deref(),
+                    bootable,
+                ) {
+                    Ok(notice) => {
+                        self.core.error = None;
+                        self.core.notice = Some(notice);
+                        self.push_snapshot()?;
+                        self.request_account_status()?;
+                    }
+                    Err(err) => {
+                        self.core.notice = None;
+                        self.core.error = Some(err);
+                        self.push_snapshot()?;
+                    }
+                }
+            }
+            SettingsUiMsg::BootstrapSysroot {
+                org_slug,
+                namespace_slug,
+                slug,
+                sysroot_id,
+                backing,
+                tenant,
+                volume_id,
+            } => {
+                match bootstrap_sysroot_via_cloud_ctl(
+                    &org_slug,
+                    &namespace_slug,
+                    &slug,
+                    &sysroot_id,
+                    backing,
+                    tenant,
+                    volume_id,
+                ) {
+                    Ok(mountpoint) => {
+                        self.core.error = None;
+                        self.core.notice = Some(format!(
+                            "Bootstrapped \"{org_slug}/{namespace_slug}/{slug}\" at {mountpoint} as a Bootable OS."
+                        ));
+                        self.push_snapshot()?;
+                        self.request_account_status()?;
+                    }
+                    Err(err) => {
+                        self.core.notice = None;
+                        self.core.error = Some(err);
+                        self.push_snapshot()?;
+                    }
+                }
             }
             SettingsUiMsg::AttachSysroot {
                 org_slug,
@@ -535,23 +592,37 @@ impl SettingsApp {
                 volume_id,
                 read_only,
             } => {
-                self.send_mutating_portal(PortalRequest::Account {
-                    action: AccountPortalAction::AttachSysroot {
-                        org_slug,
-                        namespace_slug,
-                        slug,
-                        sysroot_id,
-                        backing,
-                        tenant,
-                        volume_id,
-                        read_only,
-                    },
-                })?;
+                match attach_sysroot_via_cloud_ctl(
+                    &org_slug,
+                    &namespace_slug,
+                    &slug,
+                    &sysroot_id,
+                    backing,
+                    tenant,
+                    volume_id,
+                    read_only,
+                ) {
+                    Ok(resp) => {
+                        self.core.error = None;
+                        self.core.notice = Some(format!(
+                            "Attached {org_slug}/{namespace_slug}/{slug} at {}{}.",
+                            resp.mountpoint,
+                            if resp.read_only { " (ro)" } else { "" }
+                        ));
+                        self.push_snapshot()?;
+                        self.request_account_status()?;
+                    }
+                    Err(err) => {
+                        self.core.notice = None;
+                        self.core.error = Some(err);
+                        self.push_snapshot()?;
+                    }
+                }
             }
             SettingsUiMsg::SetCloudBootPref { pref } => {
-                // Mirror Cloud Boot pin directly into real `/boot/loader/entries/*.conf` &
-                // `/boot/loader/loader.conf` via `bootctl` (#125)!
-                if let Some(ref p) = pref
+                // Write a real BLS Type #1 entry into the independent `/boot` ESP and set
+                // `default` in `/boot/loader/loader.conf` via `bootctl` (#128).
+                let boot_res = if let Some(ref p) = pref
                     && p.pin_default
                 {
                     let bls = abi::boot::cloud_sysroot_bls_entry(
@@ -562,7 +633,7 @@ impl SettingsApp {
                         p.read_only,
                         "2.0.0-os",
                     );
-                    let _ = run_bootctl_cmd(
+                    run_bootctl_cmd(
                         self.uid,
                         &[
                             "add".into(),
@@ -580,42 +651,71 @@ impl SettingsApp {
                             "--options".into(),
                             bls.cmdline(),
                         ],
-                    );
-                    let _ = run_bootctl_cmd(self.uid, &["set-default".into(), bls.id]);
+                    )
+                    .and_then(|()| run_bootctl_cmd(self.uid, &["set-default".into(), bls.id]))
                 } else {
-                    let _ = run_bootctl_cmd(
+                    run_bootctl_cmd(
                         self.uid,
                         &[
                             "set-default".into(),
                             abi::boot::BOOT_DEFAULT_ENTRY_ID.into(),
                         ],
-                    );
+                    )
+                };
+                self.core.boot = read_system_boot_summary();
+                if let Err(err) = boot_res {
+                    self.core.error = Some(format!("Failed updating /boot ESP: {err}"));
+                    return self.push_snapshot();
                 }
-                self.send_mutating_portal(PortalRequest::Account {
-                    action: AccountPortalAction::SetCloudBootPref { pref },
-                })?;
+                self.core.error = None;
+                self.core.notice = Some(if let Some(p) = pref.filter(|p| p.pin_default) {
+                    format!(
+                        "Added \"{}/{}/{}\" to /boot ESP and set as default (reboot to switch /).",
+                        p.org_slug, p.namespace_slug, p.sysroot_slug
+                    )
+                } else {
+                    "Restored os-local.conf as the default boot entry in /boot ESP.".into()
+                });
+                return self.push_snapshot();
             }
             SettingsUiMsg::SetBreakGlass { disabled } => {
-                self.send_mutating_portal(PortalRequest::Account {
-                    action: AccountPortalAction::SetBreakGlass { disabled },
-                })?;
+                let (status, resp_body) = invoke_cloud_ctl(
+                    "POST",
+                    "/api/cloud/admin/break-glass",
+                    Some(json!({ "disabled": disabled })),
+                );
+                if (200..300).contains(&status) {
+                    self.core.error = None;
+                    self.core.notice = Some(if disabled {
+                        "Break-glass root cloud sign-in disabled.".into()
+                    } else {
+                        "Break-glass root cloud sign-in re-enabled.".into()
+                    });
+                    self.push_snapshot()?;
+                    self.request_account_status()?;
+                } else {
+                    self.core.notice = None;
+                    self.core.error = Some(
+                        resp_body
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("HTTP {status}")),
+                    );
+                    self.push_snapshot()?;
+                }
             }
             SettingsUiMsg::SetPreferences {
                 theme,
                 dock_autohide,
             } => {
-                let normalized = normalize_theme(&theme);
-                self.core.theme = normalized.clone();
-                self.core.dock_autohide = dock_autohide;
-                self.core.has_disk_prefs = true;
-                if let Err(err) =
-                    save_settings_file_atomic(&self.settings_path, &self.core.disk_settings())
-                {
+                if let Err(err) = self.core.save_preferences(&theme, dock_autohide) {
                     self.core.error = Some(format!("Failed saving {}: {err}", self.core.settings_path));
+                    return self.push_snapshot();
                 }
                 self.send_mutating_portal(PortalRequest::Desktop {
                     action: DesktopPortalAction::ApplyPreferences {
-                        theme: normalized,
+                        theme: self.core.theme.clone(),
                         dock_autohide,
                     },
                 })?;
@@ -643,7 +743,20 @@ impl SettingsApp {
                 path,
                 body,
             } => {
-                let (status, resp_body) = invoke_cloud_ctl(&method, &path, body);
+                let method_upper = method.to_ascii_uppercase();
+                let (status, resp_body) = if !matches!(
+                    method_upper.as_str(),
+                    "GET" | "HEAD" | "POST" | "PATCH" | "PUT" | "DELETE"
+                ) || !(path == "/api/cloud" || path.starts_with("/api/cloud/"))
+                    || path.contains("..")
+                {
+                    (
+                        400,
+                        json!({ "error": "invalid Cloud API method or path" }),
+                    )
+                } else {
+                    invoke_cloud_ctl(&method_upper, &path, body)
+                };
                 self.send_doc_msg(&SettingsHostMsg::CloudApiReply {
                     req_id,
                     status,
@@ -651,49 +764,88 @@ impl SettingsApp {
                 })?;
             }
             SettingsUiMsg::SetBootDefault { entry_id } => {
-                match run_bootctl_cmd(self.uid, &["set-default".into(), entry_id.clone()]) {
-                    Ok(()) => {
-                        self.core.error = None;
-                        self.core.notice = Some(format!("Default boot entry set to {entry_id}"));
-                    }
-                    Err(e) => {
-                        self.core.notice = None;
-                        self.core.error = Some(e);
+                let trimmed = entry_id.trim();
+                if trimmed.is_empty()
+                    || trimmed.starts_with('-')
+                    || !abi::boot::valid_bls_entry_id(trimmed)
+                {
+                    self.core.notice = None;
+                    self.core.error = Some(format!("Invalid boot entry ID: {entry_id}"));
+                } else {
+                    match run_bootctl_cmd(
+                        self.uid,
+                        &["set-default".into(), "--".into(), trimmed.to_string()],
+                    ) {
+                        Ok(()) => {
+                            self.core.error = None;
+                            self.core.notice =
+                                Some(format!("Default boot entry set to {trimmed}"));
+                        }
+                        Err(e) => {
+                            self.core.notice = None;
+                            self.core.error = Some(e);
+                        }
                     }
                 }
                 self.push_snapshot()?;
             }
             SettingsUiMsg::SetBootOneshot { entry_id } => {
-                let args = if entry_id.trim().is_empty() {
-                    vec!["set-oneshot".into()]
+                let trimmed = entry_id.trim();
+                if !trimmed.is_empty()
+                    && (trimmed.starts_with('-') || !abi::boot::valid_bls_entry_id(trimmed))
+                {
+                    self.core.notice = None;
+                    self.core.error = Some(format!("Invalid one-shot boot entry ID: {entry_id}"));
                 } else {
-                    vec!["set-oneshot".into(), entry_id.clone()]
-                };
-                match run_bootctl_cmd(self.uid, &args) {
-                    Ok(()) => {
-                        self.core.error = None;
-                        self.core.notice = Some(if entry_id.trim().is_empty() {
-                            "Cleared one-shot boot entry".into()
-                        } else {
-                            format!("Scheduled one-shot boot into {entry_id}")
-                        });
-                    }
-                    Err(e) => {
-                        self.core.notice = None;
-                        self.core.error = Some(e);
+                    let args = if trimmed.is_empty() {
+                        vec!["set-oneshot".into()]
+                    } else {
+                        vec!["set-oneshot".into(), "--".into(), trimmed.to_string()]
+                    };
+                    match run_bootctl_cmd(self.uid, &args) {
+                        Ok(()) => {
+                            self.core.error = None;
+                            self.core.notice = Some(if trimmed.is_empty() {
+                                "Cleared one-shot boot entry".into()
+                            } else {
+                                format!("Scheduled one-shot boot into {trimmed}")
+                            });
+                        }
+                        Err(e) => {
+                            self.core.notice = None;
+                            self.core.error = Some(e);
+                        }
                     }
                 }
                 self.push_snapshot()?;
             }
             SettingsUiMsg::SetBootTimeout { timeout } => {
-                match run_bootctl_cmd(self.uid, &["set-timeout".into(), timeout.clone()]) {
-                    Ok(()) => {
-                        self.core.error = None;
-                        self.core.notice = Some(format!("Boot menu timeout set to {timeout}"));
-                    }
-                    Err(e) => {
-                        self.core.notice = None;
-                        self.core.error = Some(e);
+                let trimmed = timeout.trim();
+                let valid_timeout = !trimmed.is_empty()
+                    && !trimmed.starts_with('-')
+                    && (matches!(trimmed, "menu-force" | "menu-hidden")
+                        || trimmed
+                            .strip_suffix('s')
+                            .unwrap_or(trimmed)
+                            .parse::<u32>()
+                            .is_ok());
+                if !valid_timeout {
+                    self.core.notice = None;
+                    self.core.error = Some(format!("Invalid boot menu timeout: {timeout}"));
+                } else {
+                    match run_bootctl_cmd(
+                        self.uid,
+                        &["set-timeout".into(), "--".into(), trimmed.to_string()],
+                    ) {
+                        Ok(()) => {
+                            self.core.error = None;
+                            self.core.notice =
+                                Some(format!("Boot menu timeout set to {trimmed}"));
+                        }
+                        Err(e) => {
+                            self.core.notice = None;
+                            self.core.error = Some(e);
+                        }
                     }
                 }
                 self.push_snapshot()?;
@@ -703,75 +855,169 @@ impl SettingsApp {
     }
 
     fn poll_control_socket(&mut self) -> Result<(), Errno> {
-        let mut accepted = Vec::new();
+        let now = Instant::now();
         if let Some(listener) = self.ctrl_listener.as_ref() {
-            loop {
-                match listener.accept() {
-                    Ok((stream, peer)) => accepted.push((stream, peer)),
+            for _ in 0..MAX_CTRL_ACCEPTS_PER_TICK {
+                if self.ctrl_clients.len() >= MAX_PENDING_CTRL_CLIENTS {
+                    break;
+                }
+                match listener.accept_flags(SOCK_NONBLOCK | SOCK_CLOEXEC) {
+                    Ok((stream, peer)) => {
+                        if peer.uid != self.uid {
+                            continue;
+                        }
+                        self.ctrl_clients.push(PendingControlClient {
+                            stream,
+                            rx: Vec::new(),
+                            tx: None,
+                            tx_off: 0,
+                            deadline: now + CTRL_CLIENT_TIMEOUT,
+                        });
+                    }
                     Err(Errno::EAGAIN | Errno::EINTR) => break,
                     Err(_) => break,
                 }
             }
         }
-        for (stream, peer) in accepted {
-            if peer.uid != self.uid {
+
+        let pending = std::mem::take(&mut self.ctrl_clients);
+        let mut keep = Vec::with_capacity(pending.len());
+        let mut buf = [0u8; 4096];
+        for mut client in pending {
+            if now >= client.deadline {
                 continue;
             }
-            let reply = match read_json_line(&stream, 500)
-                .and_then(|val| serde_json::from_value::<SettingsControlReq>(val).map_err(|_| Errno::EINVAL))
-            {
-                Ok(SettingsControlReq::Focus { section }) => {
-                    if let Some(sec) = section {
-                        self.core.section = SettingsSection::parse(&sec);
-                    }
-                    self.push_snapshot()?;
-                    self.request_account_status()?;
-                    SettingsControlReply {
-                        ok: true,
-                        section: Some(self.core.section.as_str().into()),
-                        error: None,
-                    }
-                }
-                Ok(SettingsControlReq::Refresh {}) => {
-                    self.request_account_status()?;
-                    SettingsControlReply {
-                        ok: true,
-                        section: Some(self.core.section.as_str().into()),
-                        error: None,
-                    }
-                }
-                Ok(SettingsControlReq::SyncPreferences {
-                    theme,
-                    dock_autohide,
-                    fullscreen,
-                }) => {
-                    self.core.theme = normalize_theme(&theme);
-                    self.core.dock_autohide = dock_autohide;
-                    self.core.fullscreen = fullscreen;
-                    self.core.prefs_loaded = true;
-                    self.push_snapshot()?;
-                    SettingsControlReply {
-                        ok: true,
-                        section: Some(self.core.section.as_str().into()),
-                        error: None,
+            if client.tx.is_none() {
+                let mut eof = false;
+                let mut broken = false;
+                loop {
+                    match client.stream.recv(&mut buf, MSG_DONTWAIT) {
+                        Ok(0) => {
+                            eof = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            if client.rx.len() + n > MAX_CTRL_LINE_BYTES {
+                                broken = true;
+                                break;
+                            }
+                            client.rx.extend_from_slice(&buf[..n]);
+                            if client.rx.contains(&b'\n') {
+                                break;
+                            }
+                        }
+                        Err(Errno::EAGAIN) => break,
+                        Err(Errno::EINTR) => continue,
+                        Err(_) => {
+                            broken = true;
+                            break;
+                        }
                     }
                 }
-                Ok(SettingsControlReq::Status {}) => SettingsControlReply {
-                    ok: true,
-                    section: Some(self.core.section.as_str().into()),
-                    error: None,
-                },
-                Err(e) => SettingsControlReply {
-                    ok: false,
-                    section: None,
-                    error: Some(e.text().into()),
-                },
-            };
-            if let Ok(mut out) = serde_json::to_vec(&reply) {
-                out.push(b'\n');
-                let _ = send_all(&stream, &out);
+                if broken {
+                    continue;
+                }
+                if client.rx.contains(&b'\n') || eof {
+                    if client.rx.is_empty() && eof {
+                        continue;
+                    }
+                    let line = match client.rx.iter().position(|&b| b == b'\n') {
+                        Some(pos) => &client.rx[..pos],
+                        None => &client.rx[..],
+                    };
+                    let parsed = serde_json::from_slice::<Value>(line)
+                        .map_err(|_| Errno::EINVAL)
+                        .and_then(|val| {
+                            serde_json::from_value::<SettingsControlReq>(val)
+                                .map_err(|_| Errno::EINVAL)
+                        });
+                    let reply = match parsed {
+                        Ok(SettingsControlReq::Focus { section }) => {
+                            if let Some(sec) = section {
+                                self.core.section = SettingsSection::parse(&sec);
+                            }
+                            self.push_snapshot()?;
+                            self.request_account_status()?;
+                            SettingsControlReply {
+                                ok: true,
+                                section: Some(self.core.section.as_str().into()),
+                                error: None,
+                            }
+                        }
+                        Ok(SettingsControlReq::Refresh {}) => {
+                            self.request_account_status()?;
+                            SettingsControlReply {
+                                ok: true,
+                                section: Some(self.core.section.as_str().into()),
+                                error: None,
+                            }
+                        }
+                        Ok(SettingsControlReq::SyncPreferences {
+                            theme,
+                            dock_autohide,
+                            fullscreen,
+                        }) => {
+                            self.core.theme = normalize_theme(&theme);
+                            self.core.dock_autohide = dock_autohide;
+                            self.core.fullscreen = fullscreen;
+                            self.core.prefs_loaded = true;
+                            self.push_snapshot()?;
+                            SettingsControlReply {
+                                ok: true,
+                                section: Some(self.core.section.as_str().into()),
+                                error: None,
+                            }
+                        }
+                        Ok(SettingsControlReq::Status {}) => SettingsControlReply {
+                            ok: true,
+                            section: Some(self.core.section.as_str().into()),
+                            error: None,
+                        },
+                        Err(e) => SettingsControlReply {
+                            ok: false,
+                            section: None,
+                            error: Some(e.text().into()),
+                        },
+                    };
+                    if let Ok(mut out) = serde_json::to_vec(&reply) {
+                        out.push(b'\n');
+                        client.tx = Some(out);
+                        client.tx_off = 0;
+                    } else {
+                        continue;
+                    }
+                }
             }
+
+            if let Some(ref tx) = client.tx {
+                let mut done = false;
+                while client.tx_off < tx.len() {
+                    match client
+                        .stream
+                        .send(&tx[client.tx_off..], MSG_DONTWAIT | MSG_NOSIGNAL)
+                    {
+                        Ok(0) => {
+                            done = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            client.tx_off += n;
+                        }
+                        Err(Errno::EAGAIN) => break,
+                        Err(Errno::EINTR) => continue,
+                        Err(_) => {
+                            done = true;
+                            break;
+                        }
+                    }
+                }
+                if done || client.tx_off >= tx.len() {
+                    continue;
+                }
+            }
+            keep.push(client);
         }
+        self.ctrl_clients = keep;
         Ok(())
     }
 
@@ -795,7 +1041,7 @@ impl SettingsApp {
                     ClientEvent::DocumentMessage { surface_id, text }
                         if surface_id == self.surface_id =>
                     {
-                        if let Some(full) = self.doc_asm.feed(&text)
+                        if let Some(full) = self.doc_asm.feed(&text).into_payload(&text)
                             && let Ok(msg) = serde_json::from_str::<SettingsUiMsg>(&full)
                         {
                             self.handle_ui_msg(msg)?;
@@ -958,6 +1204,257 @@ fn invoke_cloud_ctl(method: &str, path: &str, body: Option<Value>) -> (u16, Valu
     }
 }
 
+fn invoke_cloud_attach(
+    req: &abi::sysroot::CloudAttachSysrootReq,
+) -> Result<abi::sysroot::CloudAttachSysrootResp, String> {
+    use abi::sysroot::{CLOUD_ATTACH_IOCTL, CLOUD_CTL_DEVICE, CloudAttachSysrootResp};
+    let open_reply = os_posix::batch(&[abi::Call::Open {
+        path: CLOUD_CTL_DEVICE.into(),
+        flags: abi::O_RDWR,
+        mode: 0,
+        size: None,
+        sha256: None,
+        version: None,
+    }])
+    .map_err(|e| format!("cloud-ctl open failed: {e}"))?;
+    let opened = open_reply
+        .results
+        .into_iter()
+        .next()
+        .ok_or_else(|| abi::Error::from(Errno::EIO))
+        .and_then(|r| r.into_result())
+        .map_err(|e| format!("cloud-ctl open failed: {e}"))?;
+    let fd = opened["fd"]
+        .as_u64()
+        .ok_or_else(|| "cloud-ctl returned no fd".to_owned())? as u32;
+    let res = serde_json::to_value(req)
+        .map_err(|e| e.to_string())
+        .and_then(|arg| {
+            os_posix::batch(&[abi::Call::Ioctl {
+                fd: fd.into(),
+                request: CLOUD_ATTACH_IOCTL,
+                arg,
+            }])
+            .map_err(|e| e.to_string())
+        })
+        .and_then(|rep| {
+            rep.results
+                .into_iter()
+                .next()
+                .ok_or_else(|| "empty ioctl reply".to_owned())?
+                .into_result()
+                .map_err(|e| e.to_string())
+        })
+        .and_then(|raw| serde_json::from_value::<CloudAttachSysrootResp>(raw).map_err(|e| e.to_string()));
+    let _ = os_posix::batch(&[abi::Call::Close { fd: fd.into() }]);
+    res
+}
+
+fn validate_sysroot_coords(
+    org_slug: &str,
+    namespace_slug: &str,
+    slug: &str,
+) -> Result<(), String> {
+    if abi::sysroot::valid_slug(org_slug)
+        && abi::sysroot::valid_slug(namespace_slug)
+        && abi::sysroot::valid_slug(slug)
+    {
+        Ok(())
+    } else {
+        Err("Invalid org/namespace/sysroot slug.".into())
+    }
+}
+
+fn attach_sysroot_via_cloud_ctl(
+    org_slug: &str,
+    namespace_slug: &str,
+    slug: &str,
+    sysroot_id: &str,
+    backing: abi::sysroot::SysrootBacking,
+    tenant: Option<String>,
+    volume_id: Option<String>,
+    read_only: bool,
+) -> Result<abi::sysroot::CloudAttachSysrootResp, String> {
+    validate_sysroot_coords(org_slug, namespace_slug, slug)?;
+    invoke_cloud_attach(&abi::sysroot::CloudAttachSysrootReq {
+        sysroot_id: sysroot_id.to_owned(),
+        org_slug: org_slug.to_owned(),
+        namespace_slug: namespace_slug.to_owned(),
+        slug: slug.to_owned(),
+        backing,
+        tenant,
+        volume_id,
+        read_only,
+        mountpoint: None,
+    })
+}
+
+fn bootstrap_sysroot_via_cloud_ctl(
+    org_slug: &str,
+    namespace_slug: &str,
+    slug: &str,
+    sysroot_id: &str,
+    backing: abi::sysroot::SysrootBacking,
+    tenant: Option<String>,
+    volume_id: Option<String>,
+) -> Result<String, String> {
+    use abi::sysroot::{DEFAULT_SYSROOT_ID, LABEL_OS_BOOTABLE, LABEL_OS_USR, SysrootBacking};
+    validate_sysroot_coords(org_slug, namespace_slug, slug)?;
+    if matches!(backing, SysrootBacking::Oci) {
+        return Err("Cannot run os-strap on an immutable OCI sysroot.".into());
+    }
+    let attached = attach_sysroot_via_cloud_ctl(
+        org_slug,
+        namespace_slug,
+        slug,
+        sysroot_id,
+        backing,
+        tenant,
+        volume_id,
+        false,
+    )?;
+    let expected_mp = if sysroot_id == DEFAULT_SYSROOT_ID {
+        "/mnt/cloud".to_owned()
+    } else {
+        format!("/mnt/sysroots/{org_slug}/{namespace_slug}/{slug}")
+    };
+    if attached.mountpoint != expected_mp || attached.read_only {
+        return Err(format!("Expected a writable sysroot at {expected_mp}."));
+    }
+    let root_spec = format!(
+        "{}:sr:{org_slug}:{namespace_slug}:{slug}",
+        backing.as_str()
+    );
+    let argv = vec![
+        "/usr/bin/os-strap".to_owned(),
+        expected_mp.clone(),
+        "--root".to_owned(),
+        root_spec,
+        "--hostname".to_owned(),
+        slug.to_owned(),
+        "--verify-bootable".to_owned(),
+    ];
+    let child = os_posix::process::spawn(&argv, os_posix::process::Stdin::Null)
+        .map_err(|e| format!("failed to launch os-strap: {e}"))?;
+    let status = child
+        .wait()
+        .map_err(|e| format!("os-strap wait failed: {e}"))?;
+    if status.code() != Some(0) {
+        return Err(format!(
+            "os-strap --verify-bootable failed (status {})",
+            status.code().unwrap_or(1)
+        ));
+    }
+    let patch_path = format!("/api/cloud/orgs/{org_slug}/namespaces/{namespace_slug}/sysroots/{slug}");
+    let (http_status, patch_body) = invoke_cloud_ctl(
+        "PATCH",
+        &patch_path,
+        Some(json!({
+            "labels": {
+                LABEL_OS_BOOTABLE: "true",
+                LABEL_OS_USR: abi::boot::OS_USR_IMAGE_CURRENT,
+            }
+        })),
+    );
+    let confirmed = (200..300).contains(&http_status)
+        && patch_body
+            .get("sysroot")
+            .and_then(|s| s.get("labels"))
+            .and_then(|l| l.get(LABEL_OS_BOOTABLE))
+            .and_then(Value::as_str)
+            == Some("true");
+    if !confirmed {
+        let msg = patch_body
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("Bootable label was not confirmed (HTTP {http_status})."));
+        return Err(msg);
+    }
+    Ok(expected_mp)
+}
+
+fn create_sysroot_via_cloud_ctl(
+    org_slug: &str,
+    namespace_slug: &str,
+    slug: &str,
+    backing: abi::sysroot::SysrootBacking,
+    image_ref: Option<&str>,
+    bootable: bool,
+) -> Result<String, String> {
+    use abi::sysroot::LABEL_OS_BOOTABLE;
+    validate_sysroot_coords(org_slug, namespace_slug, slug)?;
+    let mut payload = json!({
+        "slug": slug,
+        "backing": backing,
+        "bootable": false,
+    });
+    if let Some(img) = image_ref
+        && !img.trim().is_empty()
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("image_ref".into(), Value::String(img.trim().to_owned()));
+    }
+    let post_path = format!("/api/cloud/orgs/{org_slug}/namespaces/{namespace_slug}/sysroots");
+    let (status, data) = invoke_cloud_ctl("POST", &post_path, Some(payload));
+    if !(200..300).contains(&status) {
+        let msg = data
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        return Err(msg);
+    }
+    let sr = data
+        .get("sysroot")
+        .ok_or_else(|| "Cloud returned a missing sysroot record.".to_owned())?;
+    let expected_id = format!("sr:{org_slug}:{namespace_slug}:{slug}");
+    if sr.get("id").and_then(Value::as_str) != Some(expected_id.as_str())
+        || sr.get("org_slug").and_then(Value::as_str) != Some(org_slug)
+        || sr.get("namespace_slug").and_then(Value::as_str) != Some(namespace_slug)
+        || sr.get("slug").and_then(Value::as_str) != Some(slug)
+        || sr.get("backing").and_then(Value::as_str) != Some(backing.as_str())
+    {
+        return Err("Cloud returned a different or invalid sysroot.".into());
+    }
+    let bootable_label = sr
+        .get("labels")
+        .and_then(|l| l.get(LABEL_OS_BOOTABLE))
+        .and_then(Value::as_str);
+    if !matches!(bootable_label, None | Some("false") | Some("0"))
+        || sr.get("bootable").and_then(Value::as_bool) == Some(true)
+    {
+        return Err("Cloud did not confirm creation of a non-bootable sysroot.".into());
+    }
+    let strapped_note = if bootable {
+        let tenant = sr
+            .get("tenant")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let volume_id = sr
+            .get("volume_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let mp = bootstrap_sysroot_via_cloud_ctl(
+            org_slug,
+            namespace_slug,
+            slug,
+            &expected_id,
+            backing,
+            tenant,
+            volume_id,
+        )?;
+        format!(" and bootstrapped OS layout at {mp}")
+    } else {
+        String::new()
+    };
+    Ok(format!(
+        "Created {}{} sysroot \"{org_slug}/{namespace_slug}/{slug}\"{strapped_note}.",
+        if bootable { "bootable OS " } else { "" },
+        backing.as_str(),
+    ))
+}
+
 fn resolve_user_home(uid: u32) -> String {
     if let Ok(text) = std::fs::read_to_string("/etc/passwd") {
         for line in text.lines() {
@@ -1086,7 +1583,6 @@ fn run() -> Result<(), Errno> {
 
     let app = SettingsApp {
         uid,
-        settings_path,
         seat,
         surface_id,
         core,
@@ -1099,6 +1595,7 @@ fn run() -> Result<(), Errno> {
         pending_refresh: false,
         pending_reqs: VecDeque::new(),
         ctrl_listener,
+        ctrl_clients: Vec::new(),
         ctrl_path,
         ctrl_ino,
         pending_events,

@@ -93,7 +93,30 @@ impl PipeBuf {
     }
 
     pub fn room(&self) -> usize {
-        PIPE_CAPACITY.saturating_sub(self.inner.lock().unwrap().buf.len())
+        let g = self.inner.lock().unwrap();
+        PIPE_CAPACITY.saturating_sub(g.buf.len() + g.eof_marks.len())
+    }
+
+    pub(crate) fn wait_for_room(
+        &self,
+        need: usize,
+        nonblock: bool,
+        check: &mut impl FnMut() -> Result<(), Errno>,
+    ) -> Result<(), Errno> {
+        loop {
+            check()?;
+            let g = self.inner.lock().unwrap();
+            if g.readers == 0 {
+                return Err(Errno::EIO);
+            }
+            if need <= PIPE_CAPACITY.saturating_sub(g.buf.len() + g.eof_marks.len()) {
+                return Ok(());
+            }
+            if nonblock || g.write_nonblock {
+                return Err(Errno::EAGAIN);
+            }
+            drop(self.cv.wait_timeout(g, Duration::from_millis(20)).unwrap());
+        }
     }
 
     pub fn reader_gone(&self) -> bool {
@@ -169,6 +192,7 @@ impl PipeBuf {
         loop {
             if let Some(&0) = g.eof_marks.front() {
                 g.eof_marks.pop_front();
+                self.cv.notify_all();
                 return Ok(0);
             }
             if !g.buf.is_empty() {
@@ -196,10 +220,15 @@ impl PipeBuf {
             if nonblock_override || g.read_nonblock {
                 return Err(Errno::EAGAIN);
             }
+            let observed = g.version;
             drop(g);
             check_interrupt()?;
             g = self.inner.lock().unwrap();
-            if g.buf.is_empty() && g.eof_marks.front().copied() != Some(0) && g.writers > 0 {
+            if g.version == observed
+                && g.buf.is_empty()
+                && g.eof_marks.front().copied() != Some(0)
+                && g.writers > 0
+            {
                 let (next_g, _) = self.cv.wait_timeout(g, Duration::from_millis(20)).unwrap();
                 g = next_g;
             }
@@ -261,13 +290,17 @@ impl PipeBuf {
                     Err(Errno::EAGAIN)
                 };
             }
+            let observed = g.version;
             drop(g);
             if let Err(err) = check_interrupt() {
                 return if written > 0 { Ok(written) } else { Err(err) };
             }
             g = self.inner.lock().unwrap();
             let room_now = PIPE_CAPACITY.saturating_sub(g.buf.len());
-            if g.readers > 0 && ((atomic && room_now < data.len()) || (!atomic && room_now == 0)) {
+            if g.version == observed
+                && g.readers > 0
+                && ((atomic && room_now < data.len()) || (!atomic && room_now == 0))
+            {
                 let (next_g, _) = self.cv.wait_timeout(g, Duration::from_millis(20)).unwrap();
                 g = next_g;
             }
@@ -275,6 +308,8 @@ impl PipeBuf {
     }
 
     pub fn notify_all(&self) {
+        let mut state = self.inner.lock().unwrap();
+        state.version = state.version.wrapping_add(1);
         self.cv.notify_all();
     }
 }
@@ -359,4 +394,33 @@ mod tests {
         drop(r);
         assert_eq!(w.buf.write(b"x", false, || Ok(())), Err(Errno::EPIPE));
     }
+}
+
+#[test]
+fn cancellation_wakes_blocked_read_and_write() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let empty = PipeBuf::new(1, 1);
+    let full = PipeBuf::new(1, 1);
+    full.try_put(&vec![0; PIPE_CAPACITY]);
+    let cancel = AtomicBool::new(false);
+    let (ready, started) = std::sync::mpsc::channel();
+    let check = || {
+        ready.send(()).unwrap();
+        if cancel.load(Ordering::Acquire) {
+            Err(Errno::EINTR)
+        } else {
+            Ok(())
+        }
+    };
+    std::thread::scope(|s| {
+        let reader = s.spawn(|| empty.read(&mut [0], false, check));
+        let writer = s.spawn(|| full.write(b"x", false, check));
+        started.recv().unwrap();
+        started.recv().unwrap();
+        cancel.store(true, Ordering::Release);
+        empty.notify_all();
+        full.notify_all();
+        assert_eq!(reader.join().unwrap(), Err(Errno::EINTR));
+        assert_eq!(writer.join().unwrap(), Err(Errno::EINTR));
+    });
 }

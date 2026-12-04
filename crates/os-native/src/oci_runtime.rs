@@ -18,7 +18,7 @@
 //! - Wasmtime 51 `EpochTickerGuard` preemption (`< 200 ms` on `Kill(SIGKILL)`)
 //! - Safe `O_NOFOLLOW` host FIFO/regular-file stdio pumping with non-blocking `poll` teardown.
 
-use crate::dev_backend::{build_native_dev_backend_with_vblk, new_uuid_v4, random_hex};
+use crate::dev_backend::{build_native_dev_backend_with_vblk, try_new_uuid_v4, try_random_hex};
 use crate::export_host::NativeExportBridge;
 use crate::kernel_actor::{KernelActor, NativeBootProfile, now_timespec};
 use crate::kernel_rpc::{
@@ -54,8 +54,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::io::FromRawFd;
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
@@ -108,25 +109,8 @@ struct DiskFenceState {
 impl OciCsiFenceCheck {
     pub fn verify(&self) -> Result<(), Errno> {
         const MAX_FENCE_FILE_BYTES: u64 = 64 * 1024;
-        validate_host_path_no_symlinks(&self.fence_file, false)?;
-        let cpath =
-            CString::new(self.fence_file.as_os_str().as_bytes()).map_err(|_| Errno::ESTALE)?;
-        let fd = unsafe {
-            libc::open(
-                cpath.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(Errno::ESTALE);
-        }
-        let file = unsafe { std::fs::File::from_raw_fd(fd) };
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(fd, &mut st) } != 0
-            || (st.st_mode & libc::S_IFMT) != libc::S_IFREG
-            || st.st_size < 0
-            || (st.st_size as u64) > MAX_FENCE_FILE_BYTES
-        {
+        let file = open_regular(&self.fence_file, libc::O_RDONLY).map_err(|_| Errno::ESTALE)?;
+        if file.metadata().map_err(|_| Errno::ESTALE)?.len() > MAX_FENCE_FILE_BYTES {
             return Err(Errno::ESTALE);
         }
         let mut bytes = Vec::new();
@@ -272,87 +256,157 @@ impl Drop for OwnedFd {
     }
 }
 
-fn validate_host_path_no_symlinks(path: &Path, must_exist: bool) -> Result<(), Errno> {
-    if path.as_os_str().is_empty() || path.as_os_str().as_bytes().contains(&0) {
+fn open_beneath(dir: &std::fs::File, path: &Path, flags: i32) -> Result<std::fs::File, Errno> {
+    if flags & libc::O_TRUNC != 0 {
         return Err(Errno::EINVAL);
     }
-    let mut cur = PathBuf::new();
-    for comp in path.components() {
-        if matches!(comp, Component::ParentDir) {
-            return Err(Errno::EPERM);
-        }
-        cur.push(comp);
-        if matches!(comp, Component::RootDir) {
-            continue;
-        }
-        match std::fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(Errno::EPERM);
-                }
-            }
-            Err(_) if !must_exist && cur == path => {
-                // Final component may not exist yet (e.g., regular log file to be created).
-            }
-            Err(_) => return Err(Errno::ENOENT),
-        }
+    let name = CString::new(path.as_os_str().as_bytes()).map_err(|_| Errno::EINVAL)?;
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (flags | libc::O_CLOEXEC | libc::O_NOFOLLOW) as u64;
+    if flags & libc::O_PATH == 0 {
+        how.flags |= libc::O_NONBLOCK as u64;
+    };
+    how.mode = if flags & libc::O_CREAT != 0 { 0o600 } else { 0 };
+    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS;
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            &how,
+            std::mem::size_of_val(&how),
+        )
+    };
+    if fd < 0 {
+        return Err(crate::errno::io_err_to_abi(&std::io::Error::last_os_error()));
     }
-    Ok(())
+    let file = unsafe { std::fs::File::from_raw_fd(fd as i32) };
+    // O_PATH | O_NOFOLLOW can return a descriptor to the leaf symlink itself.
+    if file
+        .metadata()
+        .map_err(|e| crate::errno::io_err_to_abi(&e))?
+        .is_symlink()
+    {
+        return Err(Errno::ELOOP);
+    }
+    Ok(file)
 }
 
-/// Validate a host stdio path (`stdin`, `stdout`, `stderr`): must be absolute, contain no `..` or
-/// NUL, have no symlinked ancestor or target, and if existing must be `S_IFIFO` or `S_IFREG`.
+fn open_host(path: &Path, flags: i32) -> Result<std::fs::File, Errno> {
+    if path.as_os_str().is_empty() || path.components().any(|c| c == Component::ParentDir) {
+        return Err(Errno::EPERM);
+    }
+    let (anchor, relative) = if let Ok(relative) = path.strip_prefix("/") {
+        ("/", relative)
+    } else {
+        (".", path)
+    };
+    let dir = std::fs::File::open(anchor).map_err(|e| crate::errno::io_err_to_abi(&e))?;
+    open_beneath(
+        &dir,
+        if relative.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            relative
+        },
+        flags,
+    )
+}
+
+fn open_regular(path: &Path, flags: i32) -> Result<std::fs::File, Errno> {
+    let file = open_host(path, flags & !libc::O_TRUNC)?;
+    if !file
+        .metadata()
+        .map_err(|e| crate::errno::io_err_to_abi(&e))?
+        .is_file()
+    {
+        return Err(Errno::EPERM);
+    }
+    if flags & libc::O_TRUNC != 0 {
+        file.set_len(0)
+            .map_err(|e| crate::errno::io_err_to_abi(&e))?;
+    }
+    Ok(file)
+}
+
+fn socket_pin(path: &Path) -> Result<(std::fs::File, PathBuf), Errno> {
+    let file = open_host(path, libc::O_PATH)?;
+    if !file
+        .metadata()
+        .map_err(|_| Errno::EIO)?
+        .file_type()
+        .is_socket()
+    {
+        return Err(Errno::ENOTSOCK);
+    }
+    let pinned = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+    Ok((file, pinned))
+}
+
 pub fn validate_stdio_path(path: &Path, is_input: bool) -> Result<(), Errno> {
     if !path.is_absolute() {
         return Err(Errno::EPERM);
     }
-    validate_host_path_no_symlinks(path, is_input)?;
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        let mode = std::os::unix::fs::MetadataExt::mode(&meta) & libc::S_IFMT;
-        if mode != libc::S_IFIFO && mode != libc::S_IFREG {
-            return Err(Errno::EPERM);
+    match open_host(path, libc::O_PATH) {
+        Ok(file) => {
+            let ty = file.metadata().map_err(|_| Errno::EIO)?.file_type();
+            if !ty.is_fifo() && !ty.is_file() {
+                return Err(Errno::EPERM);
+            }
         }
+        Err(Errno::ENOENT) if !is_input => {
+            open_dir_nofollow(path.parent().ok_or(Errno::EINVAL)?)?;
+        }
+        Err(Errno::ELOOP) => return Err(Errno::EPERM),
+        Err(e) => return Err(e),
     }
     Ok(())
 }
 
 fn open_dir_nofollow(path: &Path) -> Result<OwnedFd, Errno> {
-    validate_host_path_no_symlinks(path, true)?;
-    let cpath = CString::new(path.as_os_str().as_bytes()).map_err(|_| Errno::EINVAL)?;
-    let fd = unsafe {
-        libc::open(
-            cpath.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(Errno::ENOENT);
+    Ok(OwnedFd(
+        open_host(path, libc::O_RDONLY | libc::O_DIRECTORY)?.into_raw_fd(),
+    ))
+}
+
+fn lock_parent(path: &Path) -> Result<std::fs::File, Errno> {
+    match open_host(path, libc::O_DIRECTORY | libc::O_RDONLY) {
+        Err(Errno::ENOENT) => {
+            let parent = path.parent().ok_or(Errno::EINVAL)?;
+            let dir = lock_parent(if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            })?;
+            let name = path.file_name().ok_or(Errno::EINVAL)?;
+            let c = CString::new(name.as_bytes()).map_err(|_| Errno::EINVAL)?;
+            if unsafe { libc::mkdirat(dir.as_raw_fd(), c.as_ptr(), 0o700) } != 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(crate::errno::io_err_to_abi(&e));
+                }
+            }
+            open_beneath(&dir, Path::new(name), libc::O_DIRECTORY | libc::O_RDONLY)
+        }
+        result => result,
     }
-    Ok(OwnedFd(fd))
 }
 
 fn acquire_volume_flock(lock_file: &Path) -> Result<OwnedFd, Errno> {
-    if let Some(parent) = lock_file.parent() {
-        std::fs::create_dir_all(parent).map_err(|_| Errno::EIO)?;
-    }
-    validate_host_path_no_symlinks(lock_file, false)?;
-    let cpath = CString::new(lock_file.as_os_str().as_bytes()).map_err(|_| Errno::EINVAL)?;
-    let fd = unsafe {
-        libc::open(
-            cpath.as_ptr(),
-            libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600 as libc::c_uint,
-        )
-    };
-    if fd < 0 {
+    let parent = lock_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let dir = lock_parent(parent)?;
+    let file = open_beneath(
+        &dir,
+        Path::new(lock_file.file_name().ok_or(Errno::EINVAL)?),
+        libc::O_CREAT | libc::O_RDWR,
+    )?;
+    if !file.metadata().map_err(|_| Errno::EIO)?.is_file() {
         return Err(Errno::EPERM);
     }
-    let guard = OwnedFd(fd);
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(guard.0, &mut st) } != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFREG
-    {
-        return Err(Errno::EPERM);
-    }
+    let guard = OwnedFd(file.into_raw_fd());
     let rc = unsafe { libc::flock(guard.0, libc::LOCK_EX | libc::LOCK_NB) };
     if rc != 0 {
         return Err(Errno::EBUSY);
@@ -361,7 +415,7 @@ fn acquire_volume_flock(lock_file: &Path) -> Result<OwnedFd, Errno> {
 }
 
 fn handoff_rpc(sock: &Path, verb: &str) -> Result<(), Errno> {
-    validate_host_path_no_symlinks(sock, true)?;
+    let (_pin, sock) = socket_pin(sock)?;
     let mut stream = StdUnixStream::connect(sock).map_err(|_| Errno::EIO)?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -518,7 +572,7 @@ async fn import_host_fd_into_fs<F: Filesystem>(
                     libc::openat(
                         dir_fd,
                         cname.as_ptr(),
-                        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
                     )
                 };
                 if f_fd < 0 {
@@ -629,11 +683,11 @@ impl NbdVolumeDevice {
         readonly: bool,
         csi_fence: Option<OciCsiFenceCheck>,
     ) -> Result<Self, Errno> {
-        validate_host_path_no_symlinks(nbd_socket, true)?;
+        let (_pin, nbd_socket) = socket_pin(nbd_socket)?;
         if let Some(ref f) = csi_fence {
             f.verify()?;
         }
-        let mut client = NbdClient::connect_unix(nbd_socket)
+        let mut client = NbdClient::connect_unix(&nbd_socket)
             .await
             .map_err(|_| Errno::EIO)?;
         let info = client.go(export_name).await.map_err(|_| Errno::EIO)?;
@@ -1435,25 +1489,10 @@ impl StdioHandles {
 }
 
 fn pump_host_stdin(path: PathBuf, stdin_w: PipeHandle, stop: Arc<AtomicBool>) {
-    if validate_stdio_path(&path, true).is_err() {
-        drop(stdin_w);
-        return;
-    }
-    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
-        drop(stdin_w);
+    let Ok(file) = open_host(&path, libc::O_RDONLY) else {
         return;
     };
-    let fd = unsafe {
-        libc::open(
-            cpath.as_ptr(),
-            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        drop(stdin_w);
-        return;
-    }
-    let guard = OwnedFd(fd);
+    let guard = OwnedFd(file.into_raw_fd());
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(guard.0, &mut st) } != 0 {
         drop(stdin_w);
@@ -1467,7 +1506,6 @@ fn pump_host_stdin(path: PathBuf, stdin_w: PipeHandle, stop: Arc<AtomicBool>) {
 
     let mut buf = [0u8; 4096];
     if ftype == libc::S_IFIFO {
-        let mut saw_writer = false;
         while !stop.load(Ordering::SeqCst) && !stdin_w.buf.reader_gone() {
             let mut pfd = libc::pollfd {
                 fd: guard.0,
@@ -1476,6 +1514,10 @@ fn pump_host_stdin(path: PathBuf, stdin_w: PipeHandle, stop: Arc<AtomicBool>) {
             };
             let prc = unsafe { libc::poll(&mut pfd, 1, 20) };
             if prc < 0 {
+                let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if err == libc::EINTR {
+                    continue;
+                }
                 break;
             }
             if prc == 0 {
@@ -1484,7 +1526,6 @@ fn pump_host_stdin(path: PathBuf, stdin_w: PipeHandle, stop: Arc<AtomicBool>) {
             if (pfd.revents & libc::POLLIN) != 0 {
                 let n = unsafe { libc::read(guard.0, buf.as_mut_ptr().cast(), buf.len()) };
                 if n > 0 {
-                    saw_writer = true;
                     let mut off = 0usize;
                     let len = n as usize;
                     while off < len && !stop.load(Ordering::SeqCst) {
@@ -1499,18 +1540,21 @@ fn pump_host_stdin(path: PathBuf, stdin_w: PipeHandle, stop: Arc<AtomicBool>) {
                             Ok(w) => off += w,
                         }
                     }
+                    continue;
                 } else if n == 0 {
-                    if saw_writer || (pfd.revents & libc::POLLHUP) != 0 {
-                        break;
+                    break;
+                } else {
+                    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    if err == libc::EINTR || err == libc::EAGAIN {
+                        if (pfd.revents & libc::POLLHUP) != 0 {
+                            break;
+                        }
+                        continue;
                     }
-                    std::thread::sleep(Duration::from_millis(10));
+                    break;
                 }
-            } else if (pfd.revents & libc::POLLHUP) != 0 && !saw_writer {
-                // No writer has opened the FIFO yet: sleep to avoid 100% CPU busy-spin (P1-5).
-                std::thread::sleep(Duration::from_millis(10));
-            } else if ((pfd.revents & libc::POLLHUP) != 0 && saw_writer)
-                || (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0
-            {
+            }
+            if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
                 break;
             }
         }
@@ -1545,64 +1589,37 @@ struct OpenedOutput {
 }
 
 fn open_host_output_fd(path: &Path, stop: &AtomicBool) -> Option<OpenedOutput> {
-    if validate_stdio_path(path, false).is_err() {
+    if !path.is_absolute() {
         return None;
     }
-    let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
-    let existing_mode = std::fs::symlink_metadata(path)
-        .ok()
-        .map(|m| std::os::unix::fs::MetadataExt::mode(&m) & libc::S_IFMT);
-
-    if existing_mode == Some(libc::S_IFIFO) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let fd = unsafe {
-                libc::open(
-                    cpath.as_ptr(),
-                    libc::O_WRONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                )
-            };
-            if fd >= 0 {
-                let owned = OwnedFd(fd);
-                let mut st: libc::stat = unsafe { std::mem::zeroed() };
-                if unsafe { libc::fstat(owned.0, &mut st) } == 0
-                    && (st.st_mode & libc::S_IFMT) == libc::S_IFIFO
-                {
-                    // Keep O_NONBLOCK enabled so stalled readers never deadlock Wait/Delete (P1-5).
-                    return Some(OpenedOutput {
-                        fd: owned,
-                        is_fifo: true,
-                    });
-                }
-                return None;
-            }
-            if stop.load(Ordering::SeqCst) || std::time::Instant::now() >= deadline {
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    } else {
-        let fd = unsafe {
-            libc::open(
-                cpath.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600 as libc::c_uint,
-            )
-        };
-        if fd < 0 {
-            return None;
-        }
-        let owned = OwnedFd(fd);
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(owned.0, &mut st) } != 0
-            || (st.st_mode & libc::S_IFMT) != libc::S_IFREG
-        {
-            return None;
-        }
-        Some(OpenedOutput {
-            fd: owned,
+    let fifo = match open_host(path, libc::O_PATH) {
+        Ok(file) => file.metadata().ok()?.file_type().is_fifo(),
+        Err(Errno::ENOENT) => false,
+        Err(_) => return None,
+    };
+    if !fifo {
+        let file = open_regular(path, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC).ok()?;
+        return Some(OpenedOutput {
+            fd: OwnedFd(file.into_raw_fd()),
             is_fifo: false,
-        })
+        });
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match open_host(path, libc::O_WRONLY) {
+            Ok(file) if file.metadata().ok()?.file_type().is_fifo() => {
+                return Some(OpenedOutput {
+                    fd: OwnedFd(file.into_raw_fd()),
+                    is_fifo: true,
+                });
+            }
+            Err(Errno::ENXIO)
+                if !stop.load(Ordering::SeqCst) && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            _ => return None,
+        }
     }
 }
 
@@ -1680,6 +1697,32 @@ struct PendingPid1 {
     stderr_path: Option<PathBuf>,
 }
 
+fn launch_reaper(
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>>,
+    reap: impl FnOnce() + Send + 'static,
+    cancel: impl FnOnce(),
+) -> Result<std::thread::JoinHandle<()>, Errno> {
+    let work = Arc::new(Mutex::new(Some(reap)));
+    let worker = Arc::clone(&work);
+    spawn(Box::new(move || {
+        let reap = worker.lock().unwrap().take().unwrap();
+        reap();
+    }))
+    .map_err(|err| {
+        cancel();
+        let reap = work.lock().unwrap().take().unwrap();
+        reap();
+        crate::errno::io_err_to_abi(&err)
+    })
+}
+
+fn finish_reaping(lifecycle: &(Mutex<LifecycleState>, Condvar), status: OciExitStatus) {
+    let mut state = lifecycle.0.lock().unwrap();
+    state.state = OciContainerState::Stopped;
+    state.exit_status = Some(status);
+    lifecycle.1.notify_all();
+}
+
 struct RunningPid1 {
     _epoch_ticker: Option<EpochTickerGuard>,
     reaper_thread: Option<std::thread::JoinHandle<()>>,
@@ -1729,7 +1772,7 @@ impl OciExecHandle {
         let ticker = EpochTickerGuard::start(self.runtime.engine.clone());
         let proc_h = spawn_process_thread_with_exit(
             pid,
-            pending.sig_ctrl,
+            Arc::clone(&pending.sig_ctrl),
             pending.fds,
             pending.image,
             0o022,
@@ -1745,24 +1788,30 @@ impl OciExecHandle {
         let stdio_stop = Arc::clone(&pending.stdio_stop);
         let stdio_threads = pending.stdio_threads;
 
-        let reaper = std::thread::Builder::new()
-            .name(format!("os-oci-exec-reap-{pid}"))
-            .spawn(move || {
+        let reaper = launch_reaper(
+            |job| {
+                std::thread::Builder::new()
+                    .name(format!("os-oci-exec-reap-{pid}"))
+                    .spawn(job)
+            },
+            move || {
                 let status = wait_and_reap_pid(pid, proc_h, &kernel, &runtime, &cancel);
                 stdio_stop.store(true, Ordering::SeqCst);
                 for th in stdio_threads {
                     let _ = th.join();
                 }
-                let mut g = lifecycle.0.lock().unwrap();
-                g.state = OciContainerState::Stopped;
-                g.exit_status = Some(status);
-                lifecycle.1.notify_all();
-            })
-            .ok();
+                finish_reaping(&lifecycle, status);
+            },
+            || {
+                pending.stdio_stop.store(true, Ordering::SeqCst);
+                pending.sig_ctrl.deliver(abi::SIGKILL);
+                let _ = self.kill(9);
+            },
+        )?;
 
         *self.running.lock().unwrap() = Some(RunningPid1 {
             _epoch_ticker: Some(ticker),
-            reaper_thread: reaper,
+            reaper_thread: Some(reaper),
             stdio_stop: Some(pending.stdio_stop),
         });
         Ok(pid)
@@ -1917,7 +1966,7 @@ impl OciContainerHandle {
                     match boot_oci_actor(&actor_spec, actor_wake, actor_ptys).await {
                         Ok(mut booted) => {
                             let _ = ready_tx.send(Ok((booted.pid1_sig, booted.pid1_img)));
-                            booted.actor.run_sandbox_loop(cmd_rx).await;
+                            let shutdown_reply = booted.actor.run_sandbox_loop(cmd_rx).await;
 
                             // Flush & fence-verify ALL writable CSI CowFs, RawBlock, and NBD mounts!
                             let mut flush_err: Option<Errno> = None;
@@ -1976,10 +2025,21 @@ impl OciContainerHandle {
 
                             // Cleanly release all volumes, then hand off back to CSI node, then release flocks.
                             for csi_raw in &booted.csi_raw {
-                                let _ = csi_raw.vol.close_clean().await;
+                                if let Err(e) = csi_raw.vol.close_clean().await {
+                                    flush_err.get_or_insert(e);
+                                }
                             }
                             let work_hs = Rc::clone(&booted.actor.head_store);
-                            let _ = booted.actor.close_all_cowfs_clean_pub().await;
+                            let closed = booted.actor.close_all_cowfs_clean_pub().await;
+                            if let Some(reply) = shutdown_reply {
+                                let _ = reply.send(match &flush_err {
+                                    Some(e) => Err(format!("flush OCI volume: {e:?}")),
+                                    None => closed.clone(),
+                                });
+                            }
+                            if closed.is_err() {
+                                flush_err.get_or_insert(Errno::EIO);
+                            }
                             let handoff_sockets: Vec<PathBuf> = booted
                                 .csi_cowfs
                                 .iter()
@@ -2079,7 +2139,7 @@ impl OciContainerHandle {
         let ticker = EpochTickerGuard::start(self.runtime.engine.clone());
         let proc_h = spawn_process_thread_with_exit(
             1,
-            pending.sig_ctrl,
+            Arc::clone(&pending.sig_ctrl),
             fds,
             image,
             pending.umask,
@@ -2095,24 +2155,30 @@ impl OciContainerHandle {
         let lifecycle = Arc::clone(&self.lifecycle);
         let reaper_stop = Arc::clone(&stdio_stop);
 
-        let reaper = std::thread::Builder::new()
-            .name("os-oci-reap-pid1".into())
-            .spawn(move || {
+        let reaper = launch_reaper(
+            |job| {
+                std::thread::Builder::new()
+                    .name("os-oci-reap-pid1".into())
+                    .spawn(job)
+            },
+            move || {
                 let status = wait_and_reap_pid(1, proc_h, &kernel, &runtime, &cancel);
                 reaper_stop.store(true, Ordering::SeqCst);
                 for th in stdio_threads {
                     let _ = th.join();
                 }
-                let mut g = lifecycle.0.lock().unwrap();
-                g.state = OciContainerState::Stopped;
-                g.exit_status = Some(status);
-                lifecycle.1.notify_all();
-            })
-            .ok();
+                finish_reaping(&lifecycle, status);
+            },
+            || {
+                stdio_stop.store(true, Ordering::SeqCst);
+                pending.sig_ctrl.deliver(abi::SIGKILL);
+                let _ = self.kill(9, true);
+            },
+        )?;
 
         *self.running.lock().unwrap() = Some(RunningPid1 {
             _epoch_ticker: Some(ticker),
-            reaper_thread: reaper,
+            reaper_thread: Some(reaper),
             stdio_stop: Some(stdio_stop),
         });
         Ok(1)
@@ -2187,6 +2253,8 @@ impl OciContainerHandle {
                 host_owned: true,
                 host_uid: spec.uid,
             }),
+            deadline: None,
+            cancel: None,
             reply,
         });
 
@@ -2464,7 +2532,7 @@ async fn boot_oci_actor(
     let boot_ts = (clock)();
 
     // 1. Format fresh ephemeral rootfs CowFs volume & safely import OCI rootfs.
-    let suffix = random_hex(4);
+    let suffix = try_random_hex(4)?;
     let root_vol = VolumeId(format!("oci-root-{suffix}"));
     CowFs::format_volume(
         &*work_head_store,
@@ -2515,7 +2583,7 @@ async fn boot_oci_actor(
         }
 
         // 2. Isolated `LocalProcessTable` + cgroup `memory.max` & `pids.max` on `/`.
-        let container_instance_id = new_uuid_v4();
+        let container_instance_id = try_new_uuid_v4()?;
         let proc_table = Rc::new(RefCell::new(LocalProcessTable::new(
             InstanceIdentity {
                 instance: container_instance_id.clone(),
@@ -3132,6 +3200,9 @@ async fn boot_oci_actor(
             kubelet_sha256: None,
             netd_pids: HashSet::new(),
             netd_sha256: None,
+            trusted_gui_digests: HashMap::new(),
+            verified_gui_images: HashMap::new(),
+            gui_unit_images: HashMap::new(),
             sig_ctrls,
             rights_side_table: HashMap::new(),
             next_rights_handle: 1,
@@ -3196,4 +3267,119 @@ async fn boot_oci_actor(
             Err(e)
         }
     }
+}
+
+#[test]
+fn host_file_open_rejects_symlinks_and_nonregular_truncation() {
+    use std::os::unix::fs::symlink;
+    let dir = std::env::temp_dir().join(crate::dev_backend::new_uuid_v4());
+    let real = dir.join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    std::fs::write(real.join("file"), b"intact").unwrap();
+    symlink(&real, dir.join("parent")).unwrap();
+    symlink(real.join("file"), dir.join("leaf")).unwrap();
+    let fifo = dir.join("fifo");
+    let c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    for path in [
+        dir.join("parent/file"),
+        dir.join("leaf"),
+        real.clone(),
+        fifo,
+    ] {
+        assert!(open_regular(&path, libc::O_RDWR | libc::O_TRUNC).is_err());
+    }
+    assert_eq!(std::fs::read(real.join("file")).unwrap(), b"intact");
+    open_regular(&real.join("file"), libc::O_WRONLY | libc::O_TRUNC).unwrap();
+    assert!(std::fs::read(real.join("file")).unwrap().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn reaper_launch_failure_cancels_reaps_and_wakes_waiter() {
+    let state = Arc::new((
+        Mutex::new(LifecycleState {
+            state: OciContainerState::Running,
+            pid: 1,
+            exit_status: None,
+            deleted: false,
+        }),
+        Condvar::new(),
+    ));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let worker = state.clone();
+    let flag = cancelled.clone();
+    let (ready, entered) = std::sync::mpsc::channel();
+    let waiting = state.clone();
+    let waiter = std::thread::spawn(move || {
+        let g = waiting.0.lock().unwrap();
+        ready.send(()).unwrap();
+        let (g, timeout) = waiting
+            .1
+            .wait_timeout_while(g, Duration::from_secs(2), |s| {
+                s.state != OciContainerState::Stopped
+            })
+            .unwrap();
+        assert!(!timeout.timed_out());
+        assert_eq!(g.exit_status.unwrap().signal, Some(9));
+    });
+    entered.recv().unwrap();
+    let result = launch_reaper(
+        |_| Err(std::io::Error::from_raw_os_error(libc::EAGAIN)),
+        move || {
+            assert!(flag.load(Ordering::Acquire));
+            finish_reaping(
+                &worker,
+                OciExitStatus {
+                    exit_code: 137,
+                    signal: Some(9),
+                    exited_at_ns: now_unix_nanos(),
+                },
+            );
+        },
+        || cancelled.store(true, Ordering::Release),
+    );
+    assert_eq!(result.unwrap_err(), Errno::EAGAIN);
+    waiter.join().unwrap();
+}
+
+#[test]
+fn empty_stdin_fifo_delivers_eof_promptly_without_hanging() {
+    let dir = std::env::temp_dir().join(crate::dev_backend::new_uuid_v4());
+    std::fs::create_dir_all(&dir).unwrap();
+    let fifo = dir.join("stdin.fifo");
+    let c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+
+    let (stdin_r, stdin_w) = PipeHandle::pair();
+    let stop = Arc::new(AtomicBool::new(false));
+    let fifo_for_pump = fifo.clone();
+    let stop_for_pump = Arc::clone(&stop);
+    let pump = std::thread::spawn(move || {
+        pump_host_stdin(fifo_for_pump, stdin_w, stop_for_pump);
+    });
+
+    // Wait briefly so pump_host_stdin has opened the FIFO reader end, then open & close
+    // the writer end with 0 bytes!
+    std::thread::sleep(Duration::from_millis(30));
+    {
+        let _writer = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+    }
+
+    // Guest reader MUST observe clean EOF (0 bytes) promptly!
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let reader_th = std::thread::spawn(move || {
+        let mut out = [0u8; 64];
+        let n = stdin_r.buf.read(&mut out, false, || Ok(())).unwrap();
+        let _ = done_tx.send(n);
+    });
+    let n = done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("empty OCI stdin FIFO hung instead of delivering EOF");
+    assert_eq!(n, 0);
+
+    stop.store(true, Ordering::SeqCst);
+    pump.join().unwrap();
+    reader_th.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }

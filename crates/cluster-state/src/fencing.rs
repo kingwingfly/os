@@ -261,16 +261,58 @@ pub fn build_claim_attempt_txn(
     })
 }
 
-/// Atomically reclaim a workload whose previous attempt belonged to a dead or rotated node.
-/// Guards ALL preconditions of [`build_claim_attempt_txn`] PLUS:
-/// - `results/<wid>` is still absent (`Version == 0`),
-/// - `attempts/<wid>/<prev_gen>` still has `ModRevision == expected_prev_attempt_mod_rev`,
-/// - `nodes/<prev_node_id>` no longer holds `prev_attempt.node_lease_id`
-///   (`CompareOp::NotEqual`, `CompareTarget::Lease(prev_attempt.node_lease_id)`), atomically
-///   proving the prior node's lease expired or rotated so a live node's attempt can never be stolen.
-///
-/// Marks the stale previous attempt `"aborted"` and writes the new attempt (`prev_gen + 1`) +
-/// updated workload in the same single-winner transaction.
+/// Relinquish exactly the claimed generation. A delayed failure cannot change a newer
+/// claimant's attempt or a published workload.
+pub fn build_abort_attempt_txn(
+    tenant: &str,
+    workload_revision: u64,
+    attempt_revision: u64,
+    attempt: &AttemptRecord,
+    finished_at: u64,
+    canceled: bool,
+) -> Result<ClusterCall, ClusterError> {
+    attempt.validate()?;
+    if workload_revision == 0
+        || attempt_revision == 0
+        || !matches!(attempt.state.as_str(), "claimed" | "running")
+    {
+        return Err(ClusterError::new(Errno::EINVAL));
+    }
+    let key = attempt_key(tenant, &attempt.workload_id, attempt.attempt_generation)?;
+    let mut terminal = attempt.clone();
+    terminal.state = if canceled { "canceled" } else { "aborted" }.into();
+    terminal.finished_at = Some(finished_at);
+    Ok(ClusterCall::Txn {
+        compare: vec![
+            Compare {
+                key: workload_key(tenant, &attempt.workload_id)?,
+                op: CompareOp::Equal,
+                target: CompareTarget::ModRevision(workload_revision),
+            },
+            Compare {
+                key: key.clone(),
+                op: CompareOp::Equal,
+                target: CompareTarget::ModRevision(attempt_revision),
+            },
+            Compare {
+                key: result_key(tenant, &attempt.workload_id)?,
+                op: CompareOp::Equal,
+                target: CompareTarget::Version(0),
+            },
+        ],
+        success: vec![TxnOp::Put {
+            key,
+            value_b64: encode_record(&terminal)?,
+            lease_id: 0,
+            prev_kv: false,
+        }],
+        failure: vec![],
+    })
+}
+
+/// Claim the next generation after the previous attempt was relinquished or its node lease
+/// expired or rotated. The workload, both attempts, the new node lease, absence of a result
+/// and the previous owner's release or lease change are checked in one transaction.
 #[allow(clippy::too_many_arguments)]
 pub fn build_reclaim_attempt_txn(
     tenant: &str,
@@ -289,6 +331,10 @@ pub fn build_reclaim_attempt_txn(
         || expected_prev_attempt_mod_rev == 0
         || expected_node_mod_rev == 0
         || expected_node_lease_id == 0
+        || !matches!(
+            prev_attempt.state.as_str(),
+            "claimed" | "running" | "aborted"
+        )
         || prev_attempt.workload_id != new_attempt.workload_id
         || updated_workload.workload_id != new_attempt.workload_id
         || new_attempt.attempt_generation != prev_attempt.attempt_generation.saturating_add(1)
@@ -318,51 +364,63 @@ pub fn build_reclaim_attempt_txn(
 
     let mut aborted_prev = prev_attempt.clone();
     aborted_prev.state = "aborted".into();
-    aborted_prev.finished_at = Some(new_attempt.claimed_at);
+    aborted_prev
+        .finished_at
+        .get_or_insert(new_attempt.claimed_at);
 
+    let mut compare = vec![
+        Compare {
+            key: cancel_k.clone(),
+            op: CompareOp::Equal,
+            target: CompareTarget::Version(0),
+        },
+        Compare {
+            key: res_k.clone(),
+            op: CompareOp::Equal,
+            target: CompareTarget::Version(0),
+        },
+        Compare {
+            key: wl_k.clone(),
+            op: CompareOp::Equal,
+            target: CompareTarget::ModRevision(expected_workload_mod_rev),
+        },
+        Compare {
+            key: prev_att_k.clone(),
+            op: CompareOp::Equal,
+            target: CompareTarget::ModRevision(expected_prev_attempt_mod_rev),
+        },
+        Compare {
+            key: node_k.clone(),
+            op: CompareOp::Equal,
+            target: CompareTarget::ModRevision(expected_node_mod_rev),
+        },
+        Compare {
+            key: node_k.clone(),
+            op: CompareOp::Equal,
+            target: CompareTarget::Lease(expected_node_lease_id),
+        },
+        Compare {
+            key: att_k.clone(),
+            op: CompareOp::Equal,
+            target: CompareTarget::Version(0),
+        },
+    ];
+    if prev_attempt.state == "aborted" {
+        // Authenticate the observed state as well as its revision before skipping the lease fence.
+        compare.push(Compare {
+            key: prev_att_k.clone(),
+            op: CompareOp::Equal,
+            target: CompareTarget::Value(encode_record(prev_attempt)?),
+        });
+    } else {
+        compare.push(Compare {
+            key: prev_node_k.clone(),
+            op: CompareOp::NotEqual,
+            target: CompareTarget::Lease(prev_attempt.node_lease_id),
+        });
+    }
     Ok(ClusterCall::Txn {
-        compare: vec![
-            Compare {
-                key: cancel_k.clone(),
-                op: CompareOp::Equal,
-                target: CompareTarget::Version(0),
-            },
-            Compare {
-                key: res_k.clone(),
-                op: CompareOp::Equal,
-                target: CompareTarget::Version(0),
-            },
-            Compare {
-                key: wl_k.clone(),
-                op: CompareOp::Equal,
-                target: CompareTarget::ModRevision(expected_workload_mod_rev),
-            },
-            Compare {
-                key: prev_att_k.clone(),
-                op: CompareOp::Equal,
-                target: CompareTarget::ModRevision(expected_prev_attempt_mod_rev),
-            },
-            Compare {
-                key: prev_node_k.clone(),
-                op: CompareOp::NotEqual,
-                target: CompareTarget::Lease(prev_attempt.node_lease_id),
-            },
-            Compare {
-                key: node_k.clone(),
-                op: CompareOp::Equal,
-                target: CompareTarget::ModRevision(expected_node_mod_rev),
-            },
-            Compare {
-                key: node_k.clone(),
-                op: CompareOp::Equal,
-                target: CompareTarget::Lease(expected_node_lease_id),
-            },
-            Compare {
-                key: att_k.clone(),
-                op: CompareOp::Equal,
-                target: CompareTarget::Version(0),
-            },
-        ],
+        compare,
         success: vec![
             TxnOp::Put {
                 key: prev_att_k,

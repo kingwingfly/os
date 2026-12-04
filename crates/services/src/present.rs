@@ -325,4 +325,118 @@ mod tests {
         assert_eq!(normalize_access(Some("private")).unwrap(), "private");
         assert!(normalize_access(Some("secret")).is_err());
     }
+
+    #[test]
+    fn parse_room_summary_handles_full_payload_fallbacks_and_missing_name() {
+        assert!(parse_room_summary(&serde_json::json!({"owner": "alice"})).is_none());
+
+        let full = parse_room_summary(&serde_json::json!({
+            "name": "q4-review",
+            "owner": "alice",
+            "access": "authenticated",
+            "peers": 4,
+            "is_owner": true,
+            "writable": true,
+            "meta": {
+                "title": "Q4 Review",
+                "path": "/srv/present/q4-review/deck.slides.md"
+            }
+        }))
+        .expect("full summary");
+        assert_eq!(full.name, "q4-review");
+        assert_eq!(full.owner, "alice");
+        assert_eq!(full.access, "authenticated");
+        assert_eq!(full.title, "Q4 Review");
+        assert_eq!(full.path, "/srv/present/q4-review/deck.slides.md");
+        assert_eq!(full.peers, 4);
+        assert!(full.is_owner);
+        assert!(full.writable);
+
+        // Empty title falls back to `meta.path` basename; absent `meta.path` falls back to `name`.
+        let path_fallback = parse_room_summary(&serde_json::json!({
+            "name": "room-a",
+            "meta": { "title": "", "path": "/srv/present/room-a/deck.pdf" }
+        }))
+        .expect("path fallback");
+        assert_eq!(path_fallback.owner, "unknown");
+        assert_eq!(path_fallback.access, "public");
+        assert_eq!(path_fallback.title, "deck.pdf");
+        assert_eq!(path_fallback.peers, 0);
+        assert!(!path_fallback.is_owner);
+        assert!(!path_fallback.writable);
+
+        let name_fallback = parse_room_summary(&serde_json::json!({ "name": "bare-room" }))
+            .expect("name fallback");
+        assert_eq!(name_fallback.title, "bare-room");
+        assert_eq!(name_fallback.path, "");
+    }
+
+    #[test]
+    fn clamp_slide_pos_handles_empty_and_ragged_2d_decks() {
+        let slide = |id: &str| Slide {
+            html: format!("<p>{id}</p>"),
+            notes: String::new(),
+            image_only: false,
+        };
+
+        // Empty deck -> (0, 0).
+        assert_eq!(clamp_slide_pos(&[], 0, 0), (0, 0));
+        assert_eq!(clamp_slide_pos(&[], 5, 9), (0, 0));
+
+        // Ragged 2D deck: col 0 has 3 slides, col 1 has 1, col 2 is empty, col 3 has 2.
+        let ragged = vec![
+            vec![slide("0.0"), slide("0.1"), slide("0.2")],
+            vec![slide("1.0")],
+            vec![],
+            vec![slide("3.0"), slide("3.1")],
+        ];
+        assert_eq!(clamp_slide_pos(&ragged, 0, 2), (0, 2));
+        assert_eq!(clamp_slide_pos(&ragged, 0, 99), (0, 2));
+        assert_eq!(clamp_slide_pos(&ragged, 1, 5), (1, 0));
+        assert_eq!(clamp_slide_pos(&ragged, 2, 3), (2, 0));
+        assert_eq!(clamp_slide_pos(&ragged, 10, 10), (3, 1));
+        assert_eq!(clamp_slide_pos(&ragged, 3, 0), (3, 0));
+    }
+
+    #[test]
+    fn present_wire_messages_enforce_strict_serde_and_deny_unknown_fields() {
+        let host_req: PresentControlReq = serde_json::from_str(
+            r#"{"op":"host","path":"/home/alice/talk.slides.md","room":"talk","access":"private"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            host_req,
+            PresentControlReq::Host {
+                path: "/home/alice/talk.slides.md".into(),
+                room: Some("talk".into()),
+                access: Some("private".into()),
+            }
+        );
+        assert!(
+            serde_json::from_str::<PresentControlReq>(r#"{"op":"join","room":"a","extra":true}"#)
+                .is_err()
+        );
+
+        let ui_msg: PresentUiMsg =
+            serde_json::from_str(r#"{"t":"go_slide","column":2,"row":1}"#).unwrap();
+        assert_eq!(ui_msg, PresentUiMsg::GoSlide { column: 2, row: 1 });
+        let rt = serde_json::to_string(&ui_msg).unwrap();
+        assert_eq!(serde_json::from_str::<PresentUiMsg>(&rt).unwrap(), ui_msg);
+        assert!(
+            serde_json::from_str::<PresentUiMsg>(r#"{"t":"set_access","access":"public","bogus":1}"#)
+                .is_err()
+        );
+
+        let host_msg = PresentHostMsg::PdfRendered {
+            doc_id: 3,
+            page: 2,
+            width: 1280,
+            height: 720,
+        };
+        let encoded = serde_json::to_string(&host_msg).unwrap();
+        assert_eq!(
+            serde_json::from_str::<PresentHostMsg>(&encoded).unwrap(),
+            host_msg
+        );
+    }
 }

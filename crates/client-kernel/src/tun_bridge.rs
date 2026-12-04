@@ -111,12 +111,84 @@ pub(crate) async fn flush_overlay_detaches_js() {
     }
 }
 
+fn parse_peer_cidrs(cidrs: &[String]) -> vfs::Result<Vec<IpCidr>> {
+    cidrs
+        .iter()
+        .map(|s| IpCidr::parse(s).ok_or(Errno::EINVAL))
+        .collect()
+}
+
+#[derive(Default)]
+pub(crate) struct TunReservations {
+    epoch: std::cell::Cell<u64>,
+    pending: std::cell::Cell<usize>,
+}
+
+struct TunReservation<'a> {
+    slots: &'a TunReservations,
+    epoch: u64,
+    session_gen: u64,
+}
+
+impl TunReservations {
+    fn invalidate(&self) {
+        self.epoch.set(self.epoch.get() + 1);
+        self.pending.set(0);
+    }
+
+    fn reserve(
+        &self,
+        session_gen: u64,
+        active: usize,
+        limit: usize,
+    ) -> vfs::Result<TunReservation<'_>> {
+        if active.saturating_add(self.pending.get()) >= limit {
+            return Err(Errno::ENOSPC);
+        }
+        self.pending.set(self.pending.get() + 1);
+        Ok(TunReservation {
+            slots: self,
+            epoch: self.epoch.get(),
+            session_gen,
+        })
+    }
+}
+
+impl TunReservation<'_> {
+    fn check(&self, generation: u64) -> vfs::Result<()> {
+        if self.session_gen == generation && self.slots.epoch.get() == self.epoch {
+            Ok(())
+        } else {
+            Err(Errno::ESTALE)
+        }
+    }
+}
+
+impl Drop for TunReservation<'_> {
+    fn drop(&mut self) {
+        if self.slots.epoch.get() == self.epoch {
+            self.slots.pending.set(self.slots.pending.get() - 1);
+        }
+    }
+}
+
+struct AttachedEndpoint(Option<String>);
+
+impl Drop for AttachedEndpoint {
+    fn drop(&mut self) {
+        if let Some(id) = &self.0 {
+            BrowserTunSink.on_close(0, id);
+        }
+    }
+}
+
 impl Kernel {
     pub(crate) fn tun_registry(&self) -> Rc<TunRegistry> {
         Rc::clone(&self.vfs_rt.borrow().dev_fs.backend().registry)
     }
 
     pub(crate) fn hangup_all_tuns(&self, errno: Errno) {
+        self.tun_pending.invalidate();
         self.tun_registry().mark_all_hungup(errno);
         if let Some((host, func)) = overlay_host_fn("detachAll") {
             let _ = func.call0(&host);
@@ -160,6 +232,7 @@ impl Kernel {
             let prepared = tun_reg.prepare_set_iff(file.open_ref(), &payload)?;
 
             // Enforce authenticated, non-revoked ServiceAuth v2 credential with `RemoteScope.overlay`.
+            let generation = self.state.borrow().cloud_session_gen;
             let rem = mint_for_service(&self.state, pid, ServiceMintKind::Overlay).await?;
             let overlay_scope = rem
                 .scope
@@ -175,9 +248,15 @@ impl Kernel {
                     ),
                 ));
             }
-            if tun_reg.bound_count() >= usize::from(overlay_scope.max_interfaces) {
-                return Err(Errno::ENOSPC.into());
+            let allowed_peer_cidrs = parse_peer_cidrs(&overlay_scope.allowed_peer_cidrs)?;
+            if self.state.borrow().cloud_session_gen != generation {
+                return Err(Errno::ESTALE.into());
             }
+            let reservation = self.tun_pending.reserve(
+                generation,
+                tun_reg.bound_count(),
+                usize::from(overlay_scope.max_interfaces),
+            )?;
 
             let req_mtu = prepared
                 .requested_mtu
@@ -210,6 +289,12 @@ impl Kernel {
             } else {
                 call_res
             };
+            let mut endpoint = AttachedEndpoint(
+                Reflect::get(&resolved, &"endpoint_id".into())
+                    .ok()
+                    .and_then(|v| v.as_string()),
+            );
+            reservation.check(self.state.borrow().cloud_session_gen)?;
             let text: String = js_sys::JSON::stringify(&resolved)
                 .map_err(|_| abi::Error::from(Errno::EIO))?
                 .into();
@@ -224,11 +309,6 @@ impl Kernel {
                 .ok()
                 .or_else(|| cidr_v4.gateway_addr())
                 .ok_or(Errno::EIO)?;
-            let allowed_peer_cidrs: Vec<IpCidr> = overlay_scope
-                .allowed_peer_cidrs
-                .iter()
-                .filter_map(|s| IpCidr::parse(s))
-                .collect();
             let eff_mtu = reply
                 .mtu
                 .min(overlay_scope.max_mtu)
@@ -253,20 +333,9 @@ impl Kernel {
                 allowed_peer_cidrs,
             };
 
-            let (tun_id, resp) =
-                match tun_reg.commit_set_iff(file.open_ref(), prepared.name, binding) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if let Some((h, f)) = overlay_host_fn("onClose") {
-                            let _ = f.call2(
-                                &h,
-                                &JsValue::from_f64(0.0),
-                                &JsValue::from_str(&reply.endpoint_id),
-                            );
-                        }
-                        return Err(e.into());
-                    }
-                };
+            reservation.check(self.state.borrow().cloud_session_gen)?;
+            let (tun_id, resp) = tun_reg.commit_set_iff(file.open_ref(), prepared.name, binding)?;
+            endpoint.0 = None;
 
             if let Some((h, f)) = overlay_host_fn("bindTunId") {
                 let _ = f.call2(
@@ -332,5 +401,34 @@ impl Kernel {
         } else if let Some(r) = parse_drop_reason(reason) {
             self.tun_registry().record_tx_drop(u64::from(tun_id), r);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_cidr_rejects_the_entire_allowlist() {
+        assert_eq!(
+            parse_peer_cidrs(&["10.0.0.0/8".into(), "invalid".into()]),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(parse_peer_cidrs(&["invalid".into()]), Err(Errno::EINVAL));
+    }
+
+    #[test]
+    fn quota_counts_inflight_attach_and_fences_previous_sessions() {
+        let slots = TunReservations::default();
+        let first = slots.reserve(1, 1, 2).unwrap();
+        assert_eq!(slots.reserve(1, 1, 2).err(), Some(Errno::ENOSPC));
+        assert_eq!(first.check(2), Err(Errno::ESTALE));
+        slots.invalidate();
+        let second = slots.reserve(2, 0, 1).unwrap();
+        assert_eq!(first.check(1), Err(Errno::ESTALE));
+        drop(first);
+        assert_eq!(slots.reserve(2, 0, 1).err(), Some(Errno::ENOSPC));
+        drop(second);
+        assert!(slots.reserve(2, 0, 1).is_ok());
     }
 }

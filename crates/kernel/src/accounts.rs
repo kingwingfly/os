@@ -12,11 +12,12 @@
 use abi::{Creds, Errno, Error};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
-use hmac::{Hmac, KeyInit, Mac};
 use os_core::permissions::Identity;
+use pbkdf2::pbkdf2_hmac;
 use sha2::Sha256;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+use subtle::ConstantTimeEq;
 
 pub const PASSWD_PATH: &str = "/etc/passwd";
 pub const GROUP_PATH: &str = "/etc/group";
@@ -116,9 +117,7 @@ pub trait AccountFs {
     /// - must be a real directory (not a symlink or other file type),
     /// - must be owned by `expected_uid`,
     /// - must reside on the same filesystem (`st_dev`) as its parent (not a mountpoint).
-    fn validate_removable_home(&self, _path: &str, _expected_uid: u32) -> Result<()> {
-        Ok(())
-    }
+    fn validate_removable_home(&self, path: &str, expected_uid: u32) -> Result<()>;
 }
 
 /// Seed the default local `/etc/{passwd,group,shadow,sudoers}` files and standard home directories
@@ -139,42 +138,16 @@ pub fn seed_default_etc(fs: &mut dyn AccountFs) -> Result<()> {
     Ok(())
 }
 
-/// Constant-time byte-slice equality comparison.
+/// Constant-time byte-slice equality comparison backed by `subtle`.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    std::hint::black_box(diff) == 0
+    a.ct_eq(b).into()
 }
 
-/// Pure-Rust RFC 2898 PBKDF2-HMAC-SHA256 key derivation (`out.len() > 0`, `iterations > 0`).
+/// Pure-Rust RFC 2898 PBKDF2-HMAC-SHA256 key derivation backed by `pbkdf2`
+/// (`out.len() > 0`, `iterations > 0`).
 pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32, out: &mut [u8]) {
     assert!(iterations > 0, "PBKDF2 iteration count must be >= 1");
-    let base_mac = Hmac::<Sha256>::new_from_slice(password)
-        .expect("HMAC-SHA256 accepts keys of arbitrary length");
-    for (chunk_idx, chunk) in out.chunks_mut(PBKDF2_DK_LEN).enumerate() {
-        let block_num = (chunk_idx as u32)
-            .checked_add(1)
-            .expect("PBKDF2 output length overflow");
-        let mut mac = base_mac.clone();
-        mac.update(salt);
-        mac.update(&block_num.to_be_bytes());
-        let mut u = mac.finalize().into_bytes();
-        let mut t = u;
-        for _ in 1..iterations {
-            let mut next = base_mac.clone();
-            next.update(&u);
-            u = next.finalize().into_bytes();
-            for (acc, byte) in t.iter_mut().zip(u.iter()) {
-                *acc ^= *byte;
-            }
-        }
-        chunk.copy_from_slice(&t[..chunk.len()]);
-    }
+    pbkdf2_hmac::<Sha256>(password, salt, iterations, out);
 }
 
 /// Hash a password using RFC 2898 PBKDF2-HMAC-SHA256 with `PBKDF2_ITERATIONS` (`100_000`) rounds:
@@ -264,6 +237,101 @@ pub struct GroupEntry {
     pub members: Vec<String>,
 }
 
+/// Parsed Linux `shadow(5)` day-based password aging and account expiration fields.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShadowAging {
+    /// Days since 1970-01-01 of last password change (`sp_lstchg`; `Some(0)` flags change-required).
+    pub last_change: Option<u64>,
+    /// Minimum days between password changes (`sp_min`).
+    pub min_days: Option<u64>,
+    /// Maximum days a password remains valid (`sp_max`).
+    pub max_days: Option<u64>,
+    /// Days before expiry to warn the user (`sp_warn`).
+    pub warn_days: Option<u64>,
+    /// Days after password expiry until the account is permanently disabled (`sp_inact`).
+    pub inactive_days: Option<u64>,
+    /// Days since 1970-01-01 when the account is disabled (`sp_expire`; `0` or `<= today` = expired).
+    pub expire_days: Option<u64>,
+}
+
+impl ShadowAging {
+    pub fn parse(extra_fields: &str) -> Self {
+        let mut parts = extra_fields.split(':');
+        let parse_opt = |s: Option<&str>| -> Option<u64> {
+            let trimmed = s?.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                trimmed.parse::<u64>().ok()
+            }
+        };
+        Self {
+            last_change: parse_opt(parts.next()),
+            min_days: parse_opt(parts.next()),
+            max_days: parse_opt(parts.next()),
+            warn_days: parse_opt(parts.next()),
+            inactive_days: parse_opt(parts.next()),
+            expire_days: parse_opt(parts.next()),
+        }
+    }
+
+    /// Returns `true` if the account has expired at `today_days` (days since 1970-01-01),
+    /// per Linux `shadow(5)`: `sp_expire == 0` or `today_days >= sp_expire`, or password
+    /// inactivity period `sp_lstchg + sp_max + sp_inact` has elapsed.
+    pub const fn is_account_expired(&self, today_days: u64) -> bool {
+        if let Some(exp) = self.expire_days
+            && (exp == 0 || today_days >= exp)
+        {
+            return true;
+        }
+        if let (Some(last), Some(max), Some(inact)) =
+            (self.last_change, self.max_days, self.inactive_days)
+            && last > 0
+            && max > 0
+            && today_days >= last.saturating_add(max).saturating_add(inact)
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Returns `true` if the password's maximum age (`sp_lstchg + sp_max`) has elapsed.
+    pub const fn is_password_expired(&self, today_days: u64) -> bool {
+        if let (Some(last), Some(max)) = (self.last_change, self.max_days)
+            && last > 0
+            && max > 0
+            && today_days > last.saturating_add(max)
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Returns `true` if `sp_lstchg == 0` (password change requested at next login, tracked
+    /// separately from hard account expiration).
+    pub const fn password_change_required(&self) -> bool {
+        matches!(self.last_change, Some(0))
+    }
+
+    /// Returns `true` if this entry configures positive day-based account or password expiry
+    /// (`sp_expire > 0`, or `sp_lstchg > 0 && sp_max > 0`) that requires a live non-zero wall
+    /// clock to enforce safely.
+    pub const fn has_day_based_expiry(&self) -> bool {
+        if let Some(exp) = self.expire_days
+            && exp > 0
+        {
+            return true;
+        }
+        if let (Some(last), Some(max)) = (self.last_change, self.max_days)
+            && last > 0
+            && max > 0
+        {
+            return true;
+        }
+        false
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShadowEntry {
     pub name: String,
@@ -272,6 +340,53 @@ pub struct ShadowEntry {
     /// Verbatim remaining colon-delimited aging/expiry fields (`fields[2..].join(":")`),
     /// preserved across rewrites (`passwd`, `usermod`, `useradd`, `userdel`).
     pub extra_fields: String,
+}
+
+impl ShadowEntry {
+    /// Parse the day-based Linux `shadow(5)` aging and expiration fields from `extra_fields`.
+    pub fn aging(&self) -> ShadowAging {
+        ShadowAging::parse(&self.extra_fields)
+    }
+}
+
+fn current_unix_secs() -> Result<u64> {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .map_err(|_| {
+                Error::because(
+                    Errno::EACCES,
+                    "system wall clock is before UNIX_EPOCH; call authenticate_at with a trusted clock",
+                )
+            })
+    }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        Err(Error::because(
+            Errno::ENOSYS,
+            "wall clock unavailable on wasm32-unknown-unknown; call authenticate_at with an explicit Unix timestamp",
+        ))
+    }
+}
+
+fn verify_shadow_account_active(shadow: &ShadowEntry, now_secs: u64) -> Result<()> {
+    let aging = shadow.aging();
+    if now_secs == 0 && aging.has_day_based_expiry() {
+        return Err(Error::because(
+            Errno::EACCES,
+            "cannot verify shadow account/password expiry without a valid wall clock",
+        ));
+    }
+    let today_days = now_secs / 86_400;
+    if aging.is_account_expired(today_days) {
+        return Err(Error::because(Errno::EACCES, "account has expired"));
+    }
+    if aging.is_password_expired(today_days) {
+        return Err(Error::because(Errno::EACCES, "password has expired"));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -629,61 +744,100 @@ enum SudoSubject {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SudoRule {
     subject: SudoSubject,
+    pub allow: bool,
     nopasswd: bool,
+    host: String,
+    runas_root: bool,
+    all_commands: bool,
 }
 
-fn parse_sudoers(text: &str) -> Vec<SudoRule> {
+fn valid_sudo_host(host: &str) -> bool {
+    host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn parse_sudoers(text: &str) -> Option<Vec<SudoRule>> {
     let mut rules = Vec::new();
     for raw in text.lines() {
-        let line = raw.split('#').next().unwrap_or("").trim();
+        let trimmed = raw.trim_start();
+        // Numeric subjects and include directives also start with '#'.
+        if trimmed.starts_with("#include")
+            || trimmed
+                .strip_prefix('#')
+                .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+        {
+            return None;
+        }
+        let line = raw.split('#').next()?.trim();
         if line.is_empty() {
             continue;
         }
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        if tokens.len() < 3 {
-            continue;
-        }
-        let subject_tok = tokens[0];
-        if subject_tok.eq_ignore_ascii_case("Defaults") {
-            continue;
-        }
-        let subject = if let Some(group) = subject_tok.strip_prefix('%') {
-            if group.is_empty() {
-                continue;
+        let mut fields = line.split_whitespace();
+        let who = fields.next()?;
+        if who == "Defaults" {
+            // Only directives which leave the local authentication policy unchanged.
+            match fields.next()? {
+                "env_reset" | "use_pty" if fields.next().is_none() => continue,
+                _ => return None,
             }
-            SudoSubject::Group(group.to_owned())
+        }
+        let subject = if let Some(group) = who.strip_prefix('%') {
+            valid_account_name(group).then(|| SudoSubject::Group(group.to_owned()))?
         } else {
-            SudoSubject::User(subject_tok.to_owned())
+            (who == "ALL" || valid_account_name(who)).then(|| SudoSubject::User(who.to_owned()))?
         };
-        // Allow ONLY explicit root-granting RunAs targets (`ALL` or `root`). Non-root RunAs rules
-        // such as `alice ALL=(nobody) ALL` or `alice ALL=(bob:bob) NOPASSWD: ALL` MUST NOT grant
-        // local root (`uid 0`) sudo!
-        let host_runas = tokens[1];
-        if !matches!(
-            host_runas,
-            "ALL=(ALL:ALL)"
-                | "ALL=(ALL)"
-                | "ALL=(root)"
-                | "ALL=(root:root)"
-                | "ALL=(ALL:root)"
-                | "ALL=(root:ALL)"
-        ) {
-            continue;
+        let (host, runas) = fields.next()?.split_once("=(")?;
+        if !valid_sudo_host(host) {
+            return None;
         }
-        // Only full `ALL` command rules grant general local root sudo; command-restricted rules
-        // such as `alice ALL=(ALL:ALL) /bin/ls` fail closed.
-        let tail = &tokens[2..];
-        let (nopasswd, grants_all) = match tail {
-            ["ALL"] => (false, true),
-            ["NOPASSWD:", "ALL"] | ["NOPASSWD:ALL"] => (true, true),
-            ["PASSWD:", "ALL"] | ["PASSWD:ALL"] => (false, true),
-            _ => (false, false),
-        };
-        if grants_all {
-            rules.push(SudoRule { subject, nopasswd });
+        let runas = runas.strip_suffix(')')?;
+        let (user, group) = runas.split_once(':').unwrap_or((runas, "ALL"));
+        if ![user, group]
+            .iter()
+            .all(|&n| n == "ALL" || valid_account_name(n))
+        {
+            return None;
         }
+        let mut command = fields.next()?;
+        let mut nopasswd = false;
+        for tag in ["NOPASSWD:", "PASSWD:"] {
+            if let Some(rest) = command.strip_prefix(tag) {
+                nopasswd = tag == "NOPASSWD:";
+                command = if rest.is_empty() {
+                    fields.next()?
+                } else {
+                    rest
+                };
+                break;
+            }
+        }
+        let (allow, command) = command
+            .strip_prefix('!')
+            .map_or((true, command), |c| (false, c));
+        if fields.next().is_some()
+            || (command != "ALL"
+                && (!command.starts_with('/') || command.contains([',', '!', '\0'])))
+        {
+            return None;
+        }
+        rules.push(SudoRule {
+            subject,
+            allow,
+            nopasswd,
+            host: host.to_owned(),
+            runas_root: matches!(user, "ALL" | "root") && matches!(group, "ALL" | "root"),
+            all_commands: command == "ALL",
+        });
     }
-    rules
+    Some(rules)
 }
 
 fn read_text(fs: &dyn AccountFs, path: &str) -> Result<String> {
@@ -701,6 +855,46 @@ fn atomic_write_etc(fs: &mut dyn AccountFs, target: &str, data: &[u8], mode: u16
         return Err(err);
     }
     Ok(())
+}
+
+/// Prepare both the replacements and rollback copies before publishing any rename.
+fn update_account_files(
+    fs: &mut dyn AccountFs,
+    updates: &[(&str, Option<&str>, u16)],
+) -> Result<()> {
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut staged = Vec::new();
+    let mut committed = 0;
+    let result = (|| {
+        for &(target, data, mode) in updates {
+            let Some(data) = data else { continue };
+            let old = fs.read_file(target)?;
+            let new = format!("{target}.tmp.{seq:016x}");
+            let backup = format!("{target}.bak.{seq:016x}");
+            staged.push((target, new.clone(), backup.clone()));
+            fs.write_file(&backup, &old, mode, 0, 0)?;
+            fs.write_file(&new, data.as_bytes(), mode, 0, 0)?;
+        }
+        for (target, new, _) in &staged {
+            fs.rename(new, target)?;
+            committed += 1;
+        }
+        Ok(())
+    })();
+    let mut restore_error = None;
+    for (i, (target, new, backup)) in staged.into_iter().enumerate().rev() {
+        if i >= committed {
+            let _ = fs.remove_file(&new);
+        }
+        if result.is_err() && i < committed {
+            if let Err(e) = fs.rename(&backup, target) {
+                restore_error = Some(e);
+            }
+        } else {
+            let _ = fs.remove_file(&backup);
+        }
+    }
+    restore_error.map_or(result, Err)
 }
 
 fn next_free_id(used: &BTreeSet<u32>) -> Result<u32> {
@@ -827,15 +1021,17 @@ impl LocalAccountStore {
         now: u64,
         timestamps: &BTreeMap<(u32, u32), u64>,
     ) -> Result<SudoCheck> {
-        if uid == 0 {
-            return Ok(SudoCheck::AllowedNoPassword);
-        }
         let sudoers_text = match read_text(fs, SUDOERS_PATH) {
             Ok(text) => text,
             Err(err) if err.errno == Errno::ENOENT => return Ok(SudoCheck::Denied),
             Err(err) => return Err(err),
         };
-        let rules = parse_sudoers(&sudoers_text);
+        let Some(rules) = parse_sudoers(&sudoers_text) else {
+            return Ok(SudoCheck::Denied);
+        };
+        if uid == 0 {
+            return Ok(SudoCheck::AllowedNoPassword);
+        }
         let user_entry = match self.resolve_uid(fs, uid) {
             Ok(u) => u,
             Err(err) if err.errno == Errno::ENOENT => return Ok(SudoCheck::Denied),
@@ -848,15 +1044,39 @@ impl LocalAccountStore {
                 active_group_names.insert(g.name.as_str());
             }
         }
+        let is_local = |host: &str| host == "ALL" || host.eq_ignore_ascii_case("localhost");
+        let hostname = if rules.iter().any(|r| !is_local(&r.host)) {
+            match read_text(fs, "/etc/hostname") {
+                Ok(name) => valid_sudo_host(name.trim()).then_some(name),
+                Err(e) if e.errno == Errno::ENOENT => None,
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
         // Standard sudoers semantics: last matching rule wins.
         let mut matched: Option<bool> = None;
         for rule in &rules {
             let matches_subject = match &rule.subject {
-                SudoSubject::User(name) => name == &user_entry.name,
+                SudoSubject::User(name) => name == "ALL" || name == &user_entry.name,
                 SudoSubject::Group(group) => active_group_names.contains(group.as_str()),
             };
-            if matches_subject {
-                matched = Some(rule.nopasswd);
+            // Without a known hostname a host-specific deny must still constrain a grant.
+            let matches_host = is_local(&rule.host)
+                || hostname.as_deref().map_or(!rule.allow, |name| {
+                    let name = name.trim();
+                    name.eq_ignore_ascii_case(&rule.host)
+                        || name
+                            .split_once('.')
+                            .is_some_and(|(short, _)| short.eq_ignore_ascii_case(&rule.host))
+                });
+            // An unrestricted root shell could execute any excluded command.
+            if matches_subject
+                && matches_host
+                && rule.runas_root
+                && (rule.all_commands || !rule.allow)
+            {
+                matched = rule.allow.then_some(rule.nopasswd);
             }
         }
         match matched {
@@ -876,12 +1096,31 @@ impl LocalAccountStore {
     }
 
     /// Authenticate `username` with `password` against local `/etc/shadow` (constant-time
-    /// PBKDF2-HMAC-SHA256). Locked accounts (`"!"` / `"*"`) always fail with `EACCES`.
+    /// PBKDF2-HMAC-SHA256) at host wall-clock time. Locked or expired accounts always fail with
+    /// `EACCES`.
+    ///
+    /// Prefer [`Self::authenticate_at`] with an explicit trusted Unix timestamp. On
+    /// `wasm32-unknown-unknown` (where `std::time::SystemTime` is unavailable), this fails closed
+    /// with `ENOSYS` instead of falling back to timestamp `0`.
+    #[deprecated(note = "use authenticate_at with an explicit wall clock")]
     pub fn authenticate(
         &self,
         fs: &dyn AccountFs,
         username: &str,
         password: &str,
+    ) -> Result<Identity> {
+        let now_secs = current_unix_secs()?;
+        self.authenticate_at(fs, username, password, now_secs)
+    }
+
+    /// Authenticate `username` with `password` against local `/etc/shadow` at trusted Unix
+    /// timestamp `now_secs`, enforcing lock status and Linux `shadow(5)` account/password expiry.
+    pub fn authenticate_at(
+        &self,
+        fs: &dyn AccountFs,
+        username: &str,
+        password: &str,
+        now_secs: u64,
     ) -> Result<Identity> {
         let users = self.list_users(fs)?;
         let Some(entry) = users.iter().find(|u| u.name == username) else {
@@ -894,13 +1133,15 @@ impl LocalAccountStore {
         if shadow.locked || !verify_password(password, &shadow.password_hash) {
             return Err(Error::because(Errno::EACCES, "authentication failed"));
         }
+        verify_shadow_account_active(shadow, now_secs)?;
         let groups = self.list_groups(fs)?;
         Ok(identity_for(entry, &groups))
     }
 
     /// Authenticate a local `sudo` elevation request for `(caller, sid)`.
     /// Honors `NOPASSWD` rules (including locked default `user` in `wheel`), verifies local
-    /// `/etc/shadow` password when required, and records a 5-minute `(uid, sid)` timestamp.
+    /// `/etc/shadow` password and account expiry when required, and records a 5-minute
+    /// `(uid, sid)` timestamp.
     pub fn sudo_authenticate(
         &mut self,
         fs: &dyn AccountFs,
@@ -934,6 +1175,7 @@ impl LocalAccountStore {
                 if shadow.locked || !verify_password(pw, &shadow.password_hash) {
                     return Err(Error::because(Errno::EACCES, "authentication failed"));
                 }
+                verify_shadow_account_active(shadow, now)?;
                 self.sudo_timestamps.insert(
                     (caller.id, sid),
                     now.saturating_add(SUDO_TIMESTAMP_TTL_SECS),
@@ -1168,11 +1410,14 @@ impl LocalAccountStore {
         let passwd_text = format_passwd(&users)?;
         let shadow_text = format_shadow(&shadows)?;
 
-        if let Some(gt) = group_text {
-            atomic_write_etc(fs, GROUP_PATH, gt.as_bytes(), GROUP_MODE)?;
-        }
-        atomic_write_etc(fs, PASSWD_PATH, passwd_text.as_bytes(), PASSWD_MODE)?;
-        atomic_write_etc(fs, SHADOW_PATH, shadow_text.as_bytes(), SHADOW_MODE)?;
+        update_account_files(
+            fs,
+            &[
+                (GROUP_PATH, group_text.as_deref(), GROUP_MODE),
+                (PASSWD_PATH, Some(&passwd_text), PASSWD_MODE),
+                (SHADOW_PATH, Some(&shadow_text), SHADOW_MODE),
+            ],
+        )?;
 
         if req.create_home {
             fs.mkdir_p(&home, 0o750, uid, primary_gid)?;
@@ -1350,17 +1595,6 @@ impl LocalAccountStore {
         }
 
         if let Some(ref dest_home) = new_home {
-            if req.move_home && dest_home != &old_home {
-                if fs.exists(dest_home) {
-                    return Err(Error::because(
-                        Errno::EEXIST,
-                        format!("destination home '{dest_home}' already exists"),
-                    ));
-                }
-                if fs.exists(&old_home) {
-                    fs.rename(&old_home, dest_home)?;
-                }
-            }
             users[idx].home = dest_home.clone();
         }
         users[idx].name = new_name;
@@ -1374,10 +1608,34 @@ impl LocalAccountStore {
             None
         };
 
-        atomic_write_etc(fs, GROUP_PATH, group_text.as_bytes(), GROUP_MODE)?;
-        atomic_write_etc(fs, PASSWD_PATH, passwd_text.as_bytes(), PASSWD_MODE)?;
-        if let Some(st) = shadow_text {
-            atomic_write_etc(fs, SHADOW_PATH, st.as_bytes(), SHADOW_MODE)?;
+        let mut moved_home = None;
+        if let Some(dest) = new_home
+            .as_deref()
+            .filter(|&d| req.move_home && d != old_home)
+        {
+            if fs.exists(dest) {
+                return Err(Error::because(
+                    Errno::EEXIST,
+                    format!("destination home '{dest}' already exists"),
+                ));
+            }
+            if fs.exists(&old_home) {
+                fs.rename(&old_home, dest)?;
+                moved_home = Some(dest);
+            }
+        }
+        if let Err(e) = update_account_files(
+            fs,
+            &[
+                (GROUP_PATH, Some(&group_text), GROUP_MODE),
+                (PASSWD_PATH, Some(&passwd_text), PASSWD_MODE),
+                (SHADOW_PATH, shadow_text.as_deref(), SHADOW_MODE),
+            ],
+        ) {
+            if let Some(dest) = moved_home {
+                fs.rename(dest, &old_home)?;
+            }
+            return Err(e);
         }
         if req.lock {
             self.sudo_revoke_all_for_uid(target_uid);
@@ -1463,9 +1721,14 @@ impl LocalAccountStore {
         let group_text = format_group(&groups)?;
         let shadow_text = format_shadow(&shadows)?;
 
-        atomic_write_etc(fs, PASSWD_PATH, passwd_text.as_bytes(), PASSWD_MODE)?;
-        atomic_write_etc(fs, SHADOW_PATH, shadow_text.as_bytes(), SHADOW_MODE)?;
-        atomic_write_etc(fs, GROUP_PATH, group_text.as_bytes(), GROUP_MODE)?;
+        update_account_files(
+            fs,
+            &[
+                (PASSWD_PATH, Some(&passwd_text), PASSWD_MODE),
+                (SHADOW_PATH, Some(&shadow_text), SHADOW_MODE),
+                (GROUP_PATH, Some(&group_text), GROUP_MODE),
+            ],
+        )?;
         self.sudo_revoke_all_for_uid(removed.uid);
 
         if should_remove_home {
@@ -1771,6 +2034,7 @@ mod tests {
         inner: MemoryAccountFs,
         fail_path: String,
         fail_errno: Errno,
+        fail_rename_to: Option<&'static str>,
     }
 
     impl AccountFs for FailingReadFs {
@@ -1793,6 +2057,10 @@ mod tests {
         }
 
         fn rename(&mut self, from: &str, to: &str) -> Result<()> {
+            if self.fail_rename_to == Some(to) {
+                self.fail_rename_to = None;
+                return Err(Errno::EIO.into());
+            }
             self.inner.rename(from, to)
         }
 
@@ -1818,6 +2086,111 @@ mod tests {
     }
 
     #[test]
+    fn account_edits_restore_all_files_on_a_late_rename_error() {
+        let mut store = LocalAccountStore::new();
+        let root = Identity::root();
+        let mut fs = FailingReadFs {
+            inner: MemoryAccountFs::seeded(),
+            fail_path: String::new(),
+            fail_errno: Errno::EIO,
+            fail_rename_to: None,
+        };
+        for op in ["add", "modify", "delete"] {
+            let initial = fs.inner.files.clone();
+            let err = match op {
+                "add" => {
+                    fs.fail_rename_to = Some(SHADOW_PATH);
+                    store
+                        .useradd(
+                            &mut fs,
+                            &root,
+                            UseraddReq {
+                                name: "alice".into(),
+                                ..Default::default()
+                            },
+                            [0; 16],
+                        )
+                        .unwrap_err()
+                }
+                "modify" => {
+                    fs.fail_rename_to = Some(SHADOW_PATH);
+                    store
+                        .usermod(
+                            &mut fs,
+                            &root,
+                            UsermodReq {
+                                name: "user".into(),
+                                rename: Some("alice".into()),
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap_err()
+                }
+                _ => {
+                    fs.fail_rename_to = Some(GROUP_PATH);
+                    store.userdel(&mut fs, &root, "user", false).unwrap_err()
+                }
+            };
+            assert_eq!(err.errno, Errno::EIO);
+            assert_eq!(fs.inner.files, initial, "{op}");
+        }
+    }
+
+    #[test]
+    fn sudo_denials_override_a_group_grant_and_malformed_policy_denies() {
+        let mut fs = MemoryAccountFs::seeded();
+        let store = LocalAccountStore::new();
+        let user = store
+            .useradd(
+                &mut fs,
+                &Identity::root(),
+                UseraddReq {
+                    name: "alice".into(),
+                    groups: vec!["wheel".into()],
+                    ..Default::default()
+                },
+                [0; 16],
+            )
+            .unwrap();
+        fs.write_file("/etc/hostname", b"station.example\n", 0o644, 0, 0)
+            .unwrap();
+        for (last, expected) in [
+            ("alice ALL=(ALL:ALL) !ALL", SudoCheck::Denied),
+            ("alice ALL=(root) !/bin/sh", SudoCheck::Denied),
+            ("malformed", SudoCheck::Denied),
+            ("#1001 ALL=(ALL) !ALL", SudoCheck::Denied),
+            ("alice -..=(root) ALL", SudoCheck::Denied),
+            ("bob ALL=(bad", SudoCheck::Denied),
+            ("alice ALL=(nobody) !ALL", SudoCheck::AllowedNoPassword),
+            ("alice STATION=(root) !ALL", SudoCheck::Denied),
+            ("alice elsewhere=(root) !ALL", SudoCheck::AllowedNoPassword),
+            ("Defaults env_reset", SudoCheck::AllowedNoPassword),
+        ] {
+            let policy = format!("%wheel ALL=(ALL:ALL) NOPASSWD: ALL\n{last}\n");
+            fs.write_file(SUDOERS_PATH, policy.as_bytes(), SUDOERS_MODE, 0, 0)
+                .unwrap();
+            assert_eq!(
+                store.check_sudo(&fs, user.uid, &[10], 1, 0).unwrap(),
+                expected,
+                "{last}"
+            );
+        }
+        fs.remove_file("/etc/hostname").unwrap();
+        fs.write_file(
+            SUDOERS_PATH,
+            b"%wheel ALL=(ALL) NOPASSWD: ALL\nalice station=(root) !ALL\n",
+            SUDOERS_MODE,
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            store.check_sudo(&fs, user.uid, &[10], 1, 0).unwrap(),
+            SudoCheck::Denied
+        );
+    }
+
+    #[test]
     fn transient_read_errors_propagate_without_seeding_or_overwriting_etc() {
         let mut inner = MemoryAccountFs::seeded();
         inner
@@ -1837,6 +2210,7 @@ mod tests {
             inner,
             fail_path: PASSWD_PATH.to_owned(),
             fail_errno: Errno::EIO,
+            fail_rename_to: None,
         };
         let mut store = LocalAccountStore::new();
         let root = Identity::root();
@@ -2224,5 +2598,190 @@ nobody:*:18000:1:365:30:10:25000:\n";
         assert_eq!(after_del[0].extra_fields, "19001:0:99999:7:::");
         assert_eq!(after_del[1].extra_fields, "19123:5:90:14:7:20500:reserved1");
         assert_eq!(after_del[2].extra_fields, "18000:1:365:30:10:25000:");
+    }
+
+    #[test]
+    fn expired_shadow_account_and_password_denied_at_expiry_boundary() {
+        let mut fs = MemoryAccountFs::seeded();
+        let mut store = LocalAccountStore::new();
+        let root = Identity::root();
+
+        // Create account `bob` with a valid password and sudo requiring password.
+        store
+            .useradd(
+                &mut fs,
+                &root,
+                UseraddReq {
+                    name: "bob".into(),
+                    password: Some("bob-strong-passphrase".into()),
+                    ..Default::default()
+                },
+                [0x77; 16],
+            )
+            .unwrap();
+        fs.write_file(
+            SUDOERS_PATH,
+            b"root ALL=(ALL:ALL) ALL\nbob ALL=(ALL:ALL) ALL\n",
+            0o440,
+            0,
+            0,
+        )
+        .unwrap();
+
+        // Set `bob`'s shadow aging: last_change=19000, min=0, max=90, warn=7, inact=10, expire=20000.
+        let mut shadows =
+            parse_shadow(&String::from_utf8(fs.read_file(SHADOW_PATH).unwrap()).unwrap()).unwrap();
+        let bob_shadow = shadows.iter_mut().find(|s| s.name == "bob").unwrap();
+        bob_shadow.extra_fields = "19000:0:90:7:10:20000:".into();
+        assert!(!bob_shadow.aging().password_change_required());
+        fs.write_file(
+            SHADOW_PATH,
+            format_shadow(&shadows).unwrap().as_bytes(),
+            SHADOW_MODE,
+            0,
+            0,
+        )
+        .unwrap();
+
+        // Day 19090 (exactly last_change + max = 19090, before expire 20000): allowed!
+        let day_19090 = 19_090u64 * 86_400;
+        let bob_id = store
+            .authenticate_at(&fs, "bob", "bob-strong-passphrase", day_19090)
+            .unwrap();
+        store
+            .sudo_authenticate(&mut fs, &bob_id, 1, Some("bob-strong-passphrase"), day_19090)
+            .unwrap();
+        store.sudo_revoke(bob_id.id, 1);
+
+        // Day 19091 (past max password age 19000 + 90): password expired -> EACCES!
+        let day_19091 = 19_091u64 * 86_400;
+        assert_eq!(
+            store
+                .authenticate_at(&fs, "bob", "bob-strong-passphrase", day_19091)
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+        assert_eq!(
+            store
+                .sudo_authenticate(&mut fs, &bob_id, 1, Some("bob-strong-passphrase"), day_19091)
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+
+        // Now test pure account `expire=20000` (unlimited password max age):
+        let mut shadows =
+            parse_shadow(&String::from_utf8(fs.read_file(SHADOW_PATH).unwrap()).unwrap()).unwrap();
+        shadows
+            .iter_mut()
+            .find(|s| s.name == "bob")
+            .unwrap()
+            .extra_fields = "19000:0::7::20000:".into();
+        fs.write_file(
+            SHADOW_PATH,
+            format_shadow(&shadows).unwrap().as_bytes(),
+            SHADOW_MODE,
+            0,
+            0,
+        )
+        .unwrap();
+
+        // Day 19999 (last day before expire=20000): allowed!
+        let day_19999 = 19_999u64 * 86_400 + 86_399;
+        assert!(
+            store
+                .authenticate_at(&fs, "bob", "bob-strong-passphrase", day_19999)
+                .is_ok()
+        );
+        // Day 20000 (exact expiry boundary): denied for both login and sudo!
+        let day_20000 = 20_000u64 * 86_400;
+        assert_eq!(
+            store
+                .authenticate_at(&fs, "bob", "bob-strong-passphrase", day_20000)
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+        assert_eq!(
+            store
+                .sudo_authenticate(&mut fs, &bob_id, 2, Some("bob-strong-passphrase"), day_20000)
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+
+        // `expire = 0` is always expired even at timestamp 0.
+        let mut shadows =
+            parse_shadow(&String::from_utf8(fs.read_file(SHADOW_PATH).unwrap()).unwrap()).unwrap();
+        shadows
+            .iter_mut()
+            .find(|s| s.name == "bob")
+            .unwrap()
+            .extra_fields = "0:0:99999:7::0:".into();
+        fs.write_file(
+            SHADOW_PATH,
+            format_shadow(&shadows).unwrap().as_bytes(),
+            SHADOW_MODE,
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            store
+                .authenticate_at(&fs, "bob", "bob-strong-passphrase", 0)
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+
+        // KERNEL3-P2-01: positive day-based expiry (`sp_expire > 0` or `sp_lstchg > 0 && sp_max > 0`)
+        // MUST fail closed when given timestamp `0` (broken/missing wall clock) instead of
+        // silently bypassing expiry!
+        let mut shadows =
+            parse_shadow(&String::from_utf8(fs.read_file(SHADOW_PATH).unwrap()).unwrap()).unwrap();
+        shadows
+            .iter_mut()
+            .find(|s| s.name == "bob")
+            .unwrap()
+            .extra_fields = "19000:0::7::20000:".into();
+        fs.write_file(
+            SHADOW_PATH,
+            format_shadow(&shadows).unwrap().as_bytes(),
+            SHADOW_MODE,
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            store
+                .authenticate_at(&fs, "bob", "bob-strong-passphrase", 0)
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+
+        let mut shadows =
+            parse_shadow(&String::from_utf8(fs.read_file(SHADOW_PATH).unwrap()).unwrap()).unwrap();
+        shadows
+            .iter_mut()
+            .find(|s| s.name == "bob")
+            .unwrap()
+            .extra_fields = "19000:0:90:7:10::".into();
+        fs.write_file(
+            SHADOW_PATH,
+            format_shadow(&shadows).unwrap().as_bytes(),
+            SHADOW_MODE,
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            store
+                .authenticate_at(&fs, "bob", "bob-strong-passphrase", 0)
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
     }
 }

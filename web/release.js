@@ -3,6 +3,7 @@
 const match = globalThis.location?.pathname?.match(/^\/boot\/releases\/([a-f0-9]{64})\/assets(?:\/|$)/);
 export const releaseId = match?.[1] ?? 'legacy';
 const prefix = match ? `/boot/releases/${releaseId}/assets` : '';
+const HEX64 = /^[a-f0-9]{64}$/;
 export function asset(path) {
   if (!prefix || typeof path !== 'string' || !path.startsWith('/') || path.startsWith('//') || path.startsWith('/api/') || path.startsWith('/boot/')) return path;
   return prefix + (path === '/' ? '/index.html' : path);
@@ -25,7 +26,7 @@ if (globalThis.location && globalThis.fetch && !globalThis.__osReleaseFetch) {
   globalThis.fetch = (input, init) => {
     const requested = new URL(input instanceof Request ? input.url : input, location.href);
     if (requested.origin !== location.origin) return original(input, init);
-    if (requested.pathname.startsWith('/api/')) {
+    if (requested.pathname.startsWith('/api/') && HEX64.test(releaseId)) {
       const request = new Request(input, init);
       const headers = new Headers(request.headers);
       if (!headers.has('X-OS-Release')) headers.set('X-OS-Release', releaseId);
@@ -41,7 +42,6 @@ if (globalThis.location && globalThis.fetch && !globalThis.__osReleaseFetch) {
   globalThis.__osReleaseFetch = true;
 }
 
-const HEX64 = /^[a-f0-9]{64}$/;
 const hex = bytes => [...new Uint8Array(bytes)].map(v => v.toString(16).padStart(2, '0')).join('');
 const unhex = value => {
   if (typeof value !== 'string' || value.length % 2 || !/^[a-f0-9]+$/.test(value)) throw new Error('Invalid release signature encoding.');
@@ -55,44 +55,66 @@ const OFFLINE_STATE_KEY = 'generations';
 
 function openOfflineDb() {
   const idb = globalThis.indexedDB;
-  if (!idb) return Promise.resolve(null);
-  return new Promise(resolve => {
-    try {
-      const req = idb.open(OFFLINE_DB_NAME, OFFLINE_DB_VERSION);
-      req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(OFFLINE_STORE)) {
-          db.createObjectStore(OFFLINE_STORE);
-        }
-      };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
-    } catch {
-      resolve(null);
-    }
+  if (!idb) {
+    if (typeof window === 'undefined' && typeof WorkerGlobalScope === 'undefined') return Promise.resolve(null);
+    return Promise.reject(new Error('IndexedDB is unavailable.'));
+  }
+  return new Promise((resolve, reject) => {
+    const req = idb.open(OFFLINE_DB_NAME, OFFLINE_DB_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(OFFLINE_STORE)) db.createObjectStore(OFFLINE_STORE);
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+    req.onblocked = () => {
+      req.onsuccess = () => req.result.close();
+      reject(new Error('Opening the offline release database was blocked.'));
+    };
   });
 }
 
-async function readOfflineState() {
-  const db = await openOfflineDb();
-  if (!db) return null;
-  try {
-    return await new Promise((resolve, reject) => {
-      const tx = db.transaction(OFFLINE_STORE, 'readonly');
-      const req = tx.objectStore(OFFLINE_STORE).get(OFFLINE_STATE_KEY);
-      req.onsuccess = () => resolve(req.result ?? null);
-      req.onerror = () => reject(req.error);
-    });
-  } catch {
-    return null;
-  } finally {
-    db.close();
-  }
+function localReadError(cause) {
+  return Object.assign(new Error(`Local release storage failed (${cause?.message ?? cause}). Open recovery.`, { cause }), { errno: cause?.errno ?? 'EIO' });
 }
 
-async function readProfileTrustRoot() {
-  const state = await readOfflineState();
-  return state?.trustRoot ?? null;
+function validateOfflineState(cur) {
+  if (cur !== undefined && (cur?.format !== 'os.offline.state' || cur.version !== 2)) {
+    throw Object.assign(new Error('Unsupported offline release state format or version.'), { errno: 'EPROTONOSUPPORT' });
+  }
+  if (cur !== undefined) {
+    const hasGenerations = Boolean(cur.active || cur.previous || Object.keys(cur.generations ?? {}).length);
+    if (cur.trustRoot === null && !hasGenerations) {
+      return cur;
+    }
+    if (!cur.trustRoot?.keys || typeof cur.trustRoot.keys !== 'object'
+      || Array.isArray(cur.trustRoot.keys) || !Object.keys(cur.trustRoot.keys).length
+      || (cur.trustRoot.revoked !== undefined && !Array.isArray(cur.trustRoot.revoked))) {
+      throw new Error('Invalid or missing offline trust root');
+    }
+  }
+  return cur;
+}
+
+async function readOfflineState() {
+  let db;
+  try {
+    db = await openOfflineDb();
+    if (!db) return null;
+    const record = await new Promise((resolve, reject) => {
+      const tx = db.transaction(OFFLINE_STORE, 'readonly');
+      const req = tx.objectStore(OFFLINE_STORE).get(OFFLINE_STATE_KEY);
+      req.onerror = () => reject(req.error);
+      tx.onerror = () => reject(tx.error ?? new Error('Failed to read offline release state'));
+      tx.onabort = () => reject(tx.error ?? new Error('Offline release read aborted'));
+      tx.oncomplete = () => resolve(req.result);
+    });
+    return validateOfflineState(record) ?? null;
+  } catch (err) {
+    throw localReadError(err);
+  } finally {
+    db?.close();
+  }
 }
 
 /**
@@ -103,9 +125,10 @@ async function readProfileTrustRoot() {
 export async function resolveOfflineInstalledRelease(preferredGeneration = null) {
   const state = await readOfflineState();
   const targetId = preferredGeneration || state?.active || null;
-  if (!targetId || !HEX64.test(targetId) || !state?.trustRoot) return null;
-  const local = await readLocalPinned(targetId);
+  if (!targetId || !HEX64.test(targetId)) return null;
+  const local = await readLocalPinned(targetId, state);
   if (!local) return null;
+  if (!state?.trustRoot) throw new Error('Local release has no trusted publisher. Open recovery.');
   return {
     releaseId: targetId,
     manifestBytes: local.bytes,
@@ -120,22 +143,28 @@ export async function resolveOfflineInstalledRelease(preferredGeneration = null)
 
 async function ratchetProfileTrust(incomingTrust, incomingMinSeq) {
   if (!incomingTrust || typeof incomingTrust !== 'object') return null;
-  const db = await openOfflineDb();
-  if (!db) return null;
+  let db;
   try {
+    db = await openOfflineDb();
+    if (!db) return null;
     return await new Promise((resolve, reject) => {
       let tx;
       try {
         tx = db.transaction(OFFLINE_STORE, 'readwrite', { durability: 'strict' });
-      } catch {
-        tx = db.transaction(OFFLINE_STORE, 'readwrite');
+      } catch (err) {
+        if (err?.name !== 'TypeError' && err?.name !== 'NotSupportedError') throw err;
+        throw Object.assign(new Error('IndexedDB strict durability transactions are unsupported'), { errno: 'EOPNOTSUPP' });
+      }
+      if (tx.durability !== 'strict') {
+        try { tx.abort(); } catch {}
+        throw Object.assign(new Error('IndexedDB strict durability transactions are unsupported'), { errno: 'EOPNOTSUPP' });
       }
       const store = tx.objectStore(OFFLINE_STORE);
       let updatedRoot = null;
       const getReq = store.get(OFFLINE_STATE_KEY);
       getReq.onsuccess = () => {
         try {
-          const cur = getReq.result;
+          const cur = validateOfflineState(getReq.result);
           if (!cur?.trustRoot) {
             updatedRoot = null;
             return;
@@ -159,11 +188,12 @@ async function ratchetProfileTrust(incomingTrust, incomingMinSeq) {
           updatedRoot = root;
           if (changed) {
             cur.trustRoot = root;
+            cur.revision = (cur.revision || 0) + 1;
             store.put(cur, OFFLINE_STATE_KEY);
           }
         } catch (err) {
-          try { tx.abort(); } catch {}
           reject(err);
+          try { tx.abort(); } catch {}
         }
       };
       getReq.onerror = () => reject(getReq.error);
@@ -171,10 +201,10 @@ async function ratchetProfileTrust(incomingTrust, incomingMinSeq) {
       tx.onerror = () => reject(tx.error ?? new Error('Failed to ratchet profile trust.'));
       tx.onabort = () => reject(tx.error ?? new Error('Profile trust update aborted.'));
     });
-  } catch {
-    return null;
+  } catch (err) {
+    throw localReadError(err);
   } finally {
-    db.close();
+    db?.close();
   }
 }
 
@@ -199,17 +229,30 @@ function mergeMonotonicTrust(profileRoot, incomingTrust) {
   return { keys, revoked: [...revoked].sort() };
 }
 
-async function readLocalPinned(id) {
+async function readLocalPinned(id, state) {
   try {
-    const root = await globalThis.navigator?.storage?.getDirectory?.();
-    if (!root) return null;
-    const relDir = await (await (await root.getDirectoryHandle('os-releases')).getDirectoryHandle('releases')).getDirectoryHandle(id);
+    const storage = globalThis.navigator?.storage;
+    let relDir;
+    if (storage?.getDirectory) {
+      const root = await storage.getDirectory();
+      try {
+        relDir = await (await (await root.getDirectoryHandle('os-releases')).getDirectoryHandle('releases')).getDirectoryHandle(id);
+      } catch (err) {
+        if (err.name !== 'NotFoundError') throw err;
+      }
+    }
+    if (!relDir) {
+      if (state?.active === id || state?.previous === id || Object.hasOwn(state?.generations ?? {}, id)) {
+        throw new Error('Installed release files are missing');
+      }
+      return null;
+    }
     const read = async name => new Uint8Array(await (await (await relDir.getFileHandle(name)).getFile()).arrayBuffer());
     const [bytes, sigBytes] = await Promise.all([read('manifest.json'), read('signature.json')]);
-    const signature = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(sigBytes));
-    return { bytes, signature };
-  } catch {
-    return null;
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    return { bytes, manifest: JSON.parse(decoder.decode(bytes)), signature: JSON.parse(decoder.decode(sigBytes)) };
+  } catch (err) {
+    throw localReadError(err);
   }
 }
 
@@ -232,6 +275,7 @@ export async function refreshOnlineTrustRoot() {
     }
     return await ratchetProfileTrust(liveEntries.trust, liveEntries.min_release_seq);
   } catch (err) {
+    if (err?.errno === 'EPROTONOSUPPORT' || err?.errno === 'EOPNOTSUPP') throw err;
     if (err?.message === 'Release publisher is not trusted.' || err?.message === 'The authority is incompatible with this release.' || err?.message === 'Publisher key identifier mismatch.') {
       throw err;
     }
@@ -246,8 +290,9 @@ export function verifyRelease(options = {}) {
     let entries = null;
     let bytes;
     let signature;
-    let profileRoot = await readProfileTrustRoot();
-    const local = await readLocalPinned(releaseId);
+    const state = await readOfflineState();
+    let profileRoot = state?.trustRoot;
+    const local = await readLocalPinned(releaseId, state);
 
     if (local) {
       ({ bytes, signature } = local);
@@ -255,7 +300,7 @@ export function verifyRelease(options = {}) {
       // (Codex Finding #7): verify solely against the profile-wide monotonic `trustRoot`.
       // Online trust refresh runs explicitly post-boot via `refreshOnlineTrustRoot()`.
       if (!profileRoot) {
-        throw new Error('Release publisher is not trusted.');
+        throw new Error('Local release has no trusted publisher. Open recovery.');
       }
       entries = {
         format: 'os.boot',
@@ -283,16 +328,19 @@ export function verifyRelease(options = {}) {
       throw new Error('The authority is incompatible with this release.');
     }
     if (hex(await crypto.subtle.digest('SHA-256', bytes)) !== releaseId) throw new Error('Release digest mismatch.');
-    const trusted = entries.trust?.keys?.[signature.key];
+    const keys = entries.trust?.keys;
+    const trusted = signature && typeof signature === 'object' && typeof signature.key === 'string' && keys && typeof keys === 'object' && Object.hasOwn(keys, signature.key)
+      ? keys[signature.key]
+      : null;
     const revoked = Array.isArray(entries.trust?.revoked) ? entries.trust.revoked : [];
-    if (signature.format !== 'os.signature' || signature.version !== 1 || !trusted || revoked.includes(signature.key)) throw new Error('Release publisher is not trusted.');
+    if (!signature || typeof signature !== 'object' || signature.format !== 'os.signature' || signature.version !== 1 || !trusted || revoked.includes(signature.key)) throw new Error('Release publisher is not trusted.');
     const publicKey = unhex(trusted);
     if (hex(await crypto.subtle.digest('SHA-256', publicKey)) !== signature.key) throw new Error('Publisher key identifier mismatch.');
     const key = await crypto.subtle.importKey('raw', publicKey, 'Ed25519', false, ['verify']);
     const domain = new TextEncoder().encode('os.release.v2\0');
     const message = new Uint8Array(domain.length + bytes.length); message.set(domain); message.set(bytes, domain.length);
     if (!await crypto.subtle.verify('Ed25519', key, unhex(signature.signature), message)) throw new Error('Invalid release signature.');
-    const release = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+    const release = local ? local.manifest : JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
     if (
       release.format !== 'os.release'
       || release.version !== 2
@@ -305,6 +353,52 @@ export function verifyRelease(options = {}) {
       || !HEX64.test(release.base ?? '')
     ) {
       throw new Error('Incompatible release metadata.');
+    }
+    let explicitSeq = null;
+    if (release.release_seq !== undefined) {
+      if (!Number.isSafeInteger(release.release_seq) || release.release_seq < 0) {
+        throw new Error('Invalid release_seq in release manifest.');
+      }
+      explicitSeq = release.release_seq;
+    }
+    if (release.provenance?.release_seq !== undefined) {
+      if (typeof release.provenance.release_seq !== 'string' || !/^\d+$/.test(release.provenance.release_seq)) {
+        throw new Error('Invalid provenance.release_seq in release manifest.');
+      }
+      const parsed = Number(release.provenance.release_seq);
+      if (!Number.isSafeInteger(parsed) || parsed < 0) {
+        throw new Error('Out-of-range provenance.release_seq in release manifest.');
+      }
+      if (explicitSeq !== null && explicitSeq !== parsed) {
+        throw new Error('Conflicting release_seq and provenance.release_seq.');
+      }
+      explicitSeq = parsed;
+    }
+    const entriesFloor = entries?.min_release_seq !== undefined ? entries.min_release_seq : 0;
+    if (!Number.isSafeInteger(entriesFloor) || entriesFloor < 0) {
+      throw new Error('Invalid min_release_seq in boot entries.');
+    }
+    const profileFloor = Number.isSafeInteger(profileRoot?.minReleaseSeq) && profileRoot.minReleaseSeq >= 0
+      ? profileRoot.minReleaseSeq
+      : 0;
+    const seqFloor = Math.max(profileFloor, entriesFloor);
+    const requireExplicitSeq = Boolean(profileRoot?.requireExplicitSeq) || seqFloor > 0;
+    // Authorized rollback to an already-installed, previously verified local generation stays explicit;
+    // online boot and unverified generations MUST satisfy the monotonic release_seq floor.
+    const isVerifiedLocalGeneration = Boolean(
+      local
+      && state
+      && (state.active === releaseId || state.previous === releaseId)
+      && state.generations?.[releaseId]?.healthy === true,
+    );
+    if (!isVerifiedLocalGeneration) {
+      if (explicitSeq !== null) {
+        if (explicitSeq < seqFloor) {
+          throw new Error(`Release downgrade refused (seq ${explicitSeq} < minReleaseSeq ${seqFloor}).`);
+        }
+      } else if (requireExplicitSeq) {
+        throw new Error('Release downgrade refused: missing release_seq after sequenced release.');
+      }
     }
   })();
 }

@@ -3,6 +3,7 @@
 use super::sys::{self, HostGen, HostKind, HostStat};
 use abi::Errno;
 use abi::fs::{FsId, Handle, JS_SAFE, NodeId};
+use hmac::{Hmac, KeyInit, Mac};
 use os_core::permissions::Node;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -13,8 +14,7 @@ use std::io::{Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
 
-/// On-disk state schema version (contract §2.12). Older versions reset metadata once without
-/// touching host files; newer versions are refused with `EPROTONOSUPPORT`.
+/// On-disk state schema version. Other versions require an explicit migration.
 pub const STATE_FORMAT_VERSION: u32 = 3;
 pub const ROOT_INO: u64 = 1;
 
@@ -69,6 +69,49 @@ struct PersistedState {
     next_ino: u64,
     next_generation: u64,
     nodes: BTreeMap<u64, StoredNode>,
+}
+
+impl PersistedState {
+    fn validate(&self, root: &HostInodeKey) -> Result<(), Errno> {
+        let uuid = self.folder_uuid.as_bytes();
+        if self.next_generation == 0
+            || self.next_ino <= ROOT_INO
+            || self.next_ino > JS_SAFE + 1
+            || self.root_identity.as_ref() != Some(root)
+            || decode_key_32(&self.handle_key).is_none()
+            || uuid.len() != 36
+            || !uuid.iter().enumerate().all(|(i, b)| {
+                if matches!(i, 8 | 13 | 18 | 23) {
+                    *b == b'-'
+                } else {
+                    b.is_ascii_hexdigit()
+                }
+            })
+        {
+            return Err(Errno::EIO);
+        }
+        let mut live_hosts = BTreeSet::new();
+        let mut live_paths = BTreeSet::new();
+        for (&ino, rec) in &self.nodes {
+            if ino < ROOT_INO
+                || ino >= self.next_ino
+                || rec.minted_ino != ino
+                || rec.generation == 0
+                || rec.generation > self.next_generation
+                || (ino == ROOT_INO && (&rec.host != root || rec.unlinked))
+                || (ino != ROOT_INO && rec.node.ino != ino)
+                || (!rec.unlinked
+                    && (!live_hosts.insert(&rec.host)
+                        || !rec.path_hints.iter().all(|p| live_paths.insert(p))))
+            {
+                return Err(Errno::EIO);
+            }
+        }
+        if !self.nodes.is_empty() && !self.nodes.contains_key(&ROOT_INO) {
+            return Err(Errno::EIO);
+        }
+        Ok(())
+    }
 }
 
 /// Resolve the default helper state directory (`$XDG_STATE_HOME/os-local-helper` or
@@ -282,52 +325,39 @@ impl StateStore {
         #[cfg(test)]
         let state_file = folders_dir.join(&state_name);
 
-        let (mut state, mut need_flush) =
-            match sys::openat_nofollow(folders_fd.as_fd(), &state_name, libc::O_RDONLY, 0) {
-                Ok(fd) => {
-                    let mut bytes = Vec::new();
-                    File::from(fd)
-                        .read_to_end(&mut bytes)
-                        .map_err(|e| sys::io_to_errno(&e))?;
-                    let header: PersistedHeader =
-                        serde_json::from_slice(&bytes).map_err(|_| Errno::EIO)?;
-                    if header.format_version > STATE_FORMAT_VERSION {
-                        return Err(Errno::EPROTONOSUPPORT);
-                    }
-                    if header.format_version < STATE_FORMAT_VERSION {
-                        // Older state version: reset metadata once without touching host files.
-                        (Self::mint_fresh_state(root_key)?, true)
-                    } else {
-                        let mut loaded: PersistedState =
-                            serde_json::from_slice(&bytes).map_err(|_| Errno::EIO)?;
-                        if loaded.next_generation == 0
-                            || loaded.root_identity.as_ref() != Some(&root_key)
-                            || decode_key_32(&loaded.handle_key).is_none()
-                        {
-                            // Host root directory itself changed identity; never inherit stale grants.
-                            (Self::mint_fresh_state(root_key)?, true)
-                        } else {
-                            // Advance generation epoch once per store open and flush before
-                            // serving requests so unpersisted pre-crash discovery handles fail
-                            // ESTALE even if the same next_ino is reused after crash/restart.
-                            loaded.next_generation =
-                                loaded.next_generation.checked_add(1).ok_or(Errno::ENOSPC)?;
-                            (loaded, true)
-                        }
-                    }
+        let mut state = match sys::openat_nofollow(
+            folders_fd.as_fd(),
+            &state_name,
+            libc::O_RDONLY | libc::O_NONBLOCK,
+            0,
+        ) {
+            Ok(fd) => {
+                let mut file = File::from(fd);
+                if !file.metadata().map_err(|e| sys::io_to_errno(&e))?.is_file() {
+                    return Err(Errno::EIO);
                 }
-                Err(Errno::ENOENT) => (Self::mint_fresh_state(root_key)?, true),
-                Err(e) => return Err(e),
-            };
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)
+                    .map_err(|e| sys::io_to_errno(&e))?;
+                let header: PersistedHeader =
+                    serde_json::from_slice(&bytes).map_err(|_| Errno::EIO)?;
+                if header.format_version != STATE_FORMAT_VERSION {
+                    return Err(Errno::EPROTONOSUPPORT);
+                }
+                let mut loaded: PersistedState =
+                    serde_json::from_slice(&bytes).map_err(|_| Errno::EIO)?;
+                loaded.validate(&root_key)?;
+                // Advance the discovery epoch before serving any handles.
+                loaded.next_generation =
+                    loaded.next_generation.checked_add(1).ok_or(Errno::ENOSPC)?;
+                loaded
+            }
+            Err(Errno::ENOENT) => Self::mint_fresh_state(root_key)?,
+            Err(e) => return Err(e),
+        };
 
-        // Sweep crash-persisted unlinked nodes on startup when no descriptors remain open.
-        let before_sweep = state.nodes.len();
-        state
-            .nodes
-            .retain(|&ino, rec| ino == ROOT_INO || !rec.unlinked);
-        if state.nodes.len() != before_sweep {
-            need_flush = true;
-        }
+        // No open descriptors survive a restart.
+        state.nodes.retain(|_, rec| !rec.unlinked);
 
         let hmac_key = decode_key_32(&state.handle_key).ok_or(Errno::EIO)?;
         let fs_id = FsId(format!("helperfs:{}", state.folder_uuid));
@@ -357,11 +387,9 @@ impl StateStore {
             by_host,
             by_hint,
             by_subfs,
-            dirty: Cell::new(need_flush),
+            dirty: Cell::new(true),
         };
-        if need_flush {
-            store.flush()?;
-        }
+        store.flush()?;
         Ok(store)
     }
 
@@ -949,7 +977,7 @@ fn remove_index(index: &mut BTreeMap<String, BTreeSet<u64>>, key: &str, ino: u64
 }
 
 fn decode_key_32(hex: &str) -> Option<[u8; 32]> {
-    if hex.len() != 64 {
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let mut out = [0u8; 32];
@@ -961,19 +989,18 @@ fn decode_key_32(hex: &str) -> Option<[u8; 32]> {
 }
 
 fn hmac_sha256(key: &[u8; 32], message: &[u8]) -> [u8; 32] {
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for (i, &b) in key.iter().enumerate() {
-        ipad[i] ^= b;
-        opad[i] ^= b;
-    }
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(message);
-    let inner_digest = inner.finalize();
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts a 32-byte key");
+    mac.update(message);
+    mac.finalize().into_bytes().into()
+}
 
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_digest);
-    outer.finalize().into()
+#[test]
+fn handle_hmac_matches_standard_sha256_vector() {
+    // RFC 4231 case 1, zero padding the 20-byte key to the handle key width.
+    let mut key = [0u8; 32];
+    key[..20].fill(0x0b);
+    assert_eq!(
+        sys::hex_encode(&hmac_sha256(&key, b"Hi There")),
+        "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+    );
 }

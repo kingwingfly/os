@@ -63,42 +63,6 @@ fn b64_encode(input: &[u8]) -> String {
     out
 }
 
-fn b64_val(b: u8) -> Option<u8> {
-    match b {
-        b'A'..=b'Z' => Some(b - b'A'),
-        b'a'..=b'z' => Some(b - b'a' + 26),
-        b'0'..=b'9' => Some(b - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
-}
-
-fn b64_decode(input: &str) -> Result<Vec<u8>, Errno> {
-    let bytes = input.as_bytes();
-    let (chunks, rem) = bytes.as_chunks::<4>();
-    if !rem.is_empty() {
-        return Err(Errno::EINVAL);
-    }
-    let mut out = Vec::with_capacity(chunks.len() * 3);
-    for chunk in chunks {
-        let a = b64_val(chunk[0]).ok_or(Errno::EINVAL)?;
-        let b = b64_val(chunk[1]).ok_or(Errno::EINVAL)?;
-        out.push((a << 2) | (b >> 4));
-        if chunk[2] != b'=' {
-            let c = b64_val(chunk[2]).ok_or(Errno::EINVAL)?;
-            out.push((b << 4) | (c >> 2));
-            if chunk[3] != b'=' {
-                let d = b64_val(chunk[3]).ok_or(Errno::EINVAL)?;
-                out.push((c << 6) | d);
-            }
-        } else if chunk[3] != b'=' {
-            return Err(Errno::EINVAL);
-        }
-    }
-    Ok(out)
-}
-
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum SendFdSpec {
@@ -160,7 +124,7 @@ fn default_true() -> bool {
 #[derive(Deserialize)]
 struct SendMsgReq {
     #[serde(default)]
-    data: String,
+    data: abi::Bytes,
     #[serde(default)]
     fds: Vec<SendFdSpec>,
     #[serde(default)]
@@ -662,11 +626,7 @@ impl Kernel {
     ) -> Result<JsValue, JsValue> {
         let req: SendMsgReq =
             serde_json::from_str(&req_json).map_err(|_| map_errno(Errno::EINVAL))?;
-        let data = if req.data.is_empty() {
-            Vec::new()
-        } else {
-            b64_decode(&req.data).map_err(map_errno)?
-        };
+        let data = req.data.0;
         let cred = self.kernel_peer_cred(pid).map_err(map_errno)?;
         let sender_remote_token = self
             .state
@@ -1328,6 +1288,20 @@ impl Kernel {
         match code {
             "EADDRINUSE" => Err(vfs_js_err(Errno::EADDRINUSE, "")),
             _ => json_to_js(&json!({ "ok": true })),
+        }
+    }
+}
+
+#[cfg(test)]
+mod sendmsg_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_noncanonical_payloads() {
+        for data in ["YQ==YQ==", "YR==", "YWJ="] {
+            let result = serde_json::from_value::<SendMsgReq>(json!({ "data": data }))
+                .map_err(|_| Errno::EINVAL);
+            assert_eq!(result.err(), Some(Errno::EINVAL));
         }
     }
 }

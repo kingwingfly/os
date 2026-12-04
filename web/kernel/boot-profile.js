@@ -4,6 +4,8 @@
 // in IndexedDB (`{ durability: "strict" }`), injected read-only (`0444`) into Stage 1 initramfs
 // at `/run/os/boot-profile.json`.
 
+import { openStrictWriteTransaction } from './fs-store.js';
+
 export const BOOT_PROFILE_DB_NAME = 'os-boot-profile-v1';
 export const BOOT_PROFILE_DB_VERSION = 1;
 export const BOOT_PROFILE_STORE = 'profile';
@@ -43,7 +45,7 @@ export function validateBootProfile(input) {
   }
   const version = input.version ?? BOOT_PROFILE_VERSION;
   if (version !== BOOT_PROFILE_VERSION) {
-    throw new Error(`Unsupported boot profile version: ${version}`);
+    throw Object.assign(new Error(`Unsupported boot profile version: ${version}`), { errno: 'EPROTONOSUPPORT' });
   }
   const rawRoot = input.root;
   let root;
@@ -128,6 +130,14 @@ export function validateBootProfile(input) {
   };
 }
 
+function storedBootProfile(raw) {
+  if (raw === undefined) return defaultBootProfile();
+  if (raw?.version !== BOOT_PROFILE_VERSION) {
+    throw Object.assign(new Error(`Unsupported boot profile version: ${raw?.version}`), { errno: 'EPROTONOSUPPORT' });
+  }
+  return validateBootProfile(raw);
+}
+
 function openProfileDb(idbFactory, dbName) {
   if (!idbFactory || typeof idbFactory.open !== 'function') {
     throw new Error('IndexedDB is unavailable for boot profile storage.');
@@ -146,14 +156,6 @@ function openProfileDb(idbFactory, dbName) {
   });
 }
 
-function openStrictWriteTx(db) {
-  try {
-    return db.transaction(BOOT_PROFILE_STORE, 'readwrite', { durability: 'strict' });
-  } catch {
-    return db.transaction(BOOT_PROFILE_STORE, 'readwrite');
-  }
-}
-
 /**
  * Creates a zero-network persisted Boot Profile store backed by `os-boot-profile-v1` IndexedDB.
  *
@@ -168,14 +170,19 @@ export function createBootProfileStore(options = {}) {
   async function load() {
     const db = await openProfileDb(idbFactory, dbName);
     try {
-      const raw = await new Promise((resolve, reject) => {
+      return await new Promise((resolve, reject) => {
         const tx = db.transaction(BOOT_PROFILE_STORE, 'readonly');
         const req = tx.objectStore(BOOT_PROFILE_STORE).get(BOOT_PROFILE_KEY);
-        req.onsuccess = () => resolve(req.result ?? null);
+        req.onsuccess = () => {
+          try {
+            resolve(storedBootProfile(req.result));
+          } catch (err) {
+            reject(err);
+            try { tx.abort(); } catch {}
+          }
+        };
         req.onerror = () => reject(req.error ?? new Error('Failed to read boot profile.'));
       });
-      if (!raw) return defaultBootProfile();
-      return validateBootProfile(raw);
     } finally {
       db.close();
     }
@@ -183,19 +190,7 @@ export function createBootProfileStore(options = {}) {
 
   async function save(profile) {
     const normalized = validateBootProfile(profile);
-    const db = await openProfileDb(idbFactory, dbName);
-    try {
-      await new Promise((resolve, reject) => {
-        const tx = openStrictWriteTx(db);
-        tx.objectStore(BOOT_PROFILE_STORE).put(normalized, BOOT_PROFILE_KEY);
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => reject(tx.error ?? new Error('Failed to persist boot profile.'));
-        tx.onabort = () => reject(tx.error ?? new Error('Boot profile write aborted.'));
-      });
-      return normalized;
-    } finally {
-      db.close();
-    }
+    return update(() => normalized);
   }
 
   async function update(mutator) {
@@ -203,17 +198,17 @@ export function createBootProfileStore(options = {}) {
     try {
       let next;
       await new Promise((resolve, reject) => {
-        const tx = openStrictWriteTx(db);
+        const tx = openStrictWriteTransaction(db, BOOT_PROFILE_STORE);
         const store = tx.objectStore(BOOT_PROFILE_STORE);
         const getReq = store.get(BOOT_PROFILE_KEY);
         getReq.onsuccess = () => {
           try {
-            const current = getReq.result ? validateBootProfile(getReq.result) : defaultBootProfile();
+            const current = storedBootProfile(getReq.result);
             next = validateBootProfile(mutator(structuredClone(current)));
             store.put(next, BOOT_PROFILE_KEY);
           } catch (err) {
-            try { tx.abort(); } catch {}
             reject(err);
+            try { tx.abort(); } catch {}
           }
         };
         getReq.onerror = () => reject(getReq.error ?? new Error('Failed to read boot profile for update.'));
@@ -255,12 +250,12 @@ export function createBootProfileStore(options = {}) {
         let resolvedUuid = candidateUuid;
         let resolvedProfile = null;
         await new Promise((resolve, reject) => {
-          const tx = openStrictWriteTx(db);
+          const tx = openStrictWriteTransaction(db, BOOT_PROFILE_STORE);
           const store = tx.objectStore(BOOT_PROFILE_STORE);
           const getReq = store.get(BOOT_PROFILE_KEY);
           getReq.onsuccess = () => {
             try {
-              const current = getReq.result ? validateBootProfile(getReq.result) : defaultBootProfile();
+              const current = storedBootProfile(getReq.result);
               const existing = current.root?.cow_fs?.volume_uuid ?? null;
               if (existing) {
                 won = existing === candidateUuid;
@@ -279,8 +274,8 @@ export function createBootProfileStore(options = {}) {
               won = true;
               store.put(resolvedProfile, BOOT_PROFILE_KEY);
             } catch (err) {
-              try { tx.abort(); } catch {}
               reject(err);
+              try { tx.abort(); } catch {}
             }
           };
           getReq.onerror = () => reject(getReq.error ?? new Error('Failed to read boot profile for claim.'));

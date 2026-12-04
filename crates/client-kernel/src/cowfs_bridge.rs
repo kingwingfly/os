@@ -6,6 +6,7 @@
 //! reachability GC, `cowfsck`, and `/dev/vdN` ioctl authorization run in portable Rust.
 
 use crate::mounts::{extract_js_errno, js_errno, map_vfs_err, parse_identity};
+use crate::vfs_engine::JsDeviceBackend;
 use abi::Errno;
 use abi::contract::mount_flags;
 use abi::fs::{
@@ -25,7 +26,7 @@ use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
-use vfs::devfs::{DefaultDeviceBackend, DevTmpFs};
+use vfs::devfs::DevTmpFs;
 use vfs::vblk::{VblkDeviceBackend, VblkRegistry};
 use vfs::{
     BoxFuture, Cred, DefaultFilesystemFactory, Filesystem, FsType, MountBacking, MountFlags,
@@ -1673,6 +1674,7 @@ pub struct BootOpenResult<H: HeadStore + 'static, P: PackStore + 'static> {
     pub base_epoch: u64,
     pub ephemeral_if_unmodified: bool,
     pub first_boot_seeded: bool,
+    pub newly_created: bool,
     pub fsck_report: Option<cowfs::FsckReport>,
 }
 
@@ -1865,10 +1867,12 @@ pub async fn open_for_boot_stores_detailed<
     pack_store: Rc<P>,
     volume_uuid: Option<String>,
     writer_mode: WriterMode,
+    read_only: bool,
+    pending_provision: bool,
     template: Option<&image::Image>,
     blobs: Option<&B>,
     config: CowFsConfig,
-    new_volume_uuid: impl FnOnce() -> String,
+    new_volume_uuid: impl FnOnce() -> vfs::Result<String>,
 ) -> std::result::Result<BootOpenResult<H, P>, BootOpenError> {
     // 1. Check store-wide format version FIRST — NEVER format or wipe an incompatible store!
     if let Some(ver) = head_store
@@ -1880,99 +1884,121 @@ pub async fn open_for_boot_stores_detailed<
         return Err(BootOpenError::Errno(Errno::EPROTONOSUPPORT));
     }
 
-    match volume_uuid {
-        None => {
-            let uuid = new_volume_uuid();
-            let vol_id = VolumeId(uuid.clone());
-            let now = (config.clock)();
-            CowFs::format_volume(&*head_store, &*pack_store, vol_id.clone(), 0, 0, 0o755, now)
-                .await
-                .map_err(BootOpenError::Errno)?;
-            let fs = Rc::new(
-                CowFs::open(
-                    Rc::clone(&head_store),
-                    Rc::clone(&pack_store),
-                    vol_id,
-                    CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
-                    config,
-                )
-                .await
-                .map_err(BootOpenError::Errno)?,
-            );
-            let mut seeded = false;
-            if let (Some(tpl), Some(blob_store)) = (template, blobs) {
-                if let Err(e) = seed_root_template_fs(&fs, tpl, blob_store).await {
-                    let _ = fs.close_clean().await;
-                    return Err(BootOpenError::Errno(e));
-                }
-                seeded = true;
+    // A pre-minted UUID may be formatted only while provisioning is pending and its
+    // head is absent. An existing head, including a corrupt one, is always opened.
+    let provision = match volume_uuid.as_ref() {
+        None => true,
+        Some(uuid) if pending_provision && !read_only => {
+            match head_store.read_head(&VolumeId(uuid.clone())).await {
+                Ok(_) => false,
+                Err(Errno::ENOENT) => true,
+                Err(e) => return Err(BootOpenError::Errno(e)),
             }
-            let head = fs.current_head();
-            Ok(BootOpenResult {
-                fs,
-                volume_uuid: uuid,
-                forked_from: None,
-                base_epoch: head.epoch,
-                ephemeral_if_unmodified: false,
-                first_boot_seeded: seeded,
-                fsck_report: None,
-            })
         }
-        Some(uuid) => {
-            let vol_id = VolumeId(uuid);
-            // 2. Acquire writer lease / create `ForkOnBusy` fork FIRST (without mutating via
-            //    orphan reap yet), so the exact head to be mounted is pinned against both
-            //    concurrent writers and GC before Merkle verification runs.
-            let open_cfg = config.with_defer_orphan_reap(true);
-            let fs = Rc::new(
-                CowFs::open(
-                    Rc::clone(&head_store),
-                    Rc::clone(&pack_store),
-                    vol_id,
-                    CowFsOpenMode::ReadWrite(writer_mode),
-                    open_cfg,
-                )
-                .await
-                .map_err(BootOpenError::Errno)?,
-            );
-
-            // 3. Verify THAT EXACT acquired/forked head while holding the live writer lease
-            //    (and shared GC lock inside `verify_head`) BEFORE exposing `fs` or reaping.
-            let mounted_head = fs.current_head();
-            let report =
-                match cowfs::fsck::verify_head(&*head_store, &*pack_store, &mounted_head).await {
-                    Ok(rep) => rep,
-                    Err(e) => {
-                        let _ = fs.close_clean().await;
-                        return Err(BootOpenError::Errno(e));
-                    }
-                };
-            if !report.ok {
-                // Releases the writer lease AND prunes an unmodified `ForkOnBusy` fork while
-                // leaving the parent volume completely untouched!
-                let _ = fs.close_clean().await;
-                return Err(BootOpenError::Corrupt {
-                    volume: mounted_head.volume.0,
-                    report: Box::new(report),
-                });
+        Some(_) => false,
+    };
+    if provision {
+        if read_only {
+            return Err(BootOpenError::Errno(Errno::EROFS));
+        }
+        let uuid = match volume_uuid {
+            Some(id) => id,
+            None => new_volume_uuid().map_err(BootOpenError::Errno)?,
+        };
+        let vol_id = VolumeId(uuid.clone());
+        let now = (config.clock)();
+        CowFs::format_volume(&*head_store, &*pack_store, vol_id.clone(), 0, 0, 0o755, now)
+            .await
+            .map_err(BootOpenError::Errno)?;
+        let fs = Rc::new(
+            CowFs::open(
+                Rc::clone(&head_store),
+                Rc::clone(&pack_store),
+                vol_id,
+                CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                config,
+            )
+            .await
+            .map_err(BootOpenError::Errno)?,
+        );
+        let mut seeded = false;
+        if let (Some(tpl), Some(blob_store)) = (template, blobs) {
+            if let Err(e) = seed_root_template_fs(&fs, tpl, blob_store).await {
+                fs.abort_close().await.map_err(BootOpenError::Errno)?;
+                return Err(BootOpenError::Errno(e));
             }
+            seeded = true;
+        }
+        let head = fs.current_head();
+        Ok(BootOpenResult {
+            fs,
+            volume_uuid: uuid,
+            forked_from: None,
+            base_epoch: head.epoch,
+            ephemeral_if_unmodified: false,
+            first_boot_seeded: seeded,
+            newly_created: true,
+            fsck_report: None,
+        })
+    } else {
+        let vol_id = VolumeId(volume_uuid.ok_or(BootOpenError::Errno(Errno::ENOENT))?);
+        // 2. Acquire writer lease / create `ForkOnBusy` fork FIRST (without mutating via
+        //    orphan reap yet), so the exact head to be mounted is pinned against both
+        //    concurrent writers and GC before Merkle verification runs.
+        let open_cfg = config.with_defer_orphan_reap(true);
+        let fs = Rc::new(
+            CowFs::open(
+                Rc::clone(&head_store),
+                Rc::clone(&pack_store),
+                vol_id,
+                if read_only {
+                    CowFsOpenMode::ReadOnly
+                } else {
+                    CowFsOpenMode::ReadWrite(writer_mode)
+                },
+                open_cfg,
+            )
+            .await
+            .map_err(BootOpenError::Errno)?,
+        );
 
-            // 4. Head verified clean: reap any persisted crash orphans now.
-            if let Err(e) = fs.reap_orphans().await {
+        // 3. Verify THAT EXACT acquired/forked head while holding the live writer lease
+        //    (and shared GC lock inside `verify_head`) BEFORE exposing `fs` or reaping.
+        let mounted_head = fs.current_head();
+        let report = match cowfs::fsck::verify_head(&*head_store, &*pack_store, &mounted_head).await
+        {
+            Ok(rep) => rep,
+            Err(e) => {
                 let _ = fs.close_clean().await;
                 return Err(BootOpenError::Errno(e));
             }
-            let head = fs.current_head();
-            Ok(BootOpenResult {
-                volume_uuid: fs.volume_id().0.clone(),
-                forked_from: fs.forked_from().map(|v| v.0),
-                base_epoch: head.epoch,
-                ephemeral_if_unmodified: head.ephemeral_if_unmodified,
-                first_boot_seeded: false,
-                fsck_report: Some(report),
-                fs,
-            })
+        };
+        if !report.ok {
+            // Releases the writer lease AND prunes an unmodified `ForkOnBusy` fork while
+            // leaving the parent volume completely untouched!
+            let _ = fs.close_clean().await;
+            return Err(BootOpenError::Corrupt {
+                volume: mounted_head.volume.0,
+                report: Box::new(report),
+            });
         }
+
+        // 4. Head verified clean: reap any persisted crash orphans now.
+        if !read_only && let Err(e) = fs.reap_orphans().await {
+            let _ = fs.close_clean().await;
+            return Err(BootOpenError::Errno(e));
+        }
+        let head = fs.current_head();
+        Ok(BootOpenResult {
+            volume_uuid: fs.volume_id().0.clone(),
+            forked_from: fs.forked_from().map(|v| v.0),
+            base_epoch: head.epoch,
+            ephemeral_if_unmodified: head.ephemeral_if_unmodified,
+            first_boot_seeded: false,
+            newly_created: false,
+            fsck_report: Some(report),
+            fs,
+        })
     }
 }
 
@@ -1993,16 +2019,19 @@ pub async fn open_for_boot_stores<
     pack_store: Rc<P>,
     volume_uuid: Option<String>,
     writer_mode: WriterMode,
+    read_only: bool,
     template: Option<&image::Image>,
     blobs: Option<&B>,
     config: CowFsConfig,
-    new_volume_uuid: impl FnOnce() -> String,
+    new_volume_uuid: impl FnOnce() -> vfs::Result<String>,
 ) -> vfs::Result<BootOpenResult<H, P>> {
     open_for_boot_stores_detailed(
         head_store,
         pack_store,
         volume_uuid,
         writer_mode,
+        read_only,
+        false,
         template,
         blobs,
         config,
@@ -2196,7 +2225,7 @@ impl CowFsVolume {
                 let ts = now_timespec();
                 (ts.sec, ts.nsec)
             }),
-            VblkDeviceBackend::new(DefaultDeviceBackend),
+            VblkDeviceBackend::new(JsDeviceBackend),
         ));
         vblk.register_node(&dev_fs, &vd_name, 0o660)
             .map_err(map_vfs_err)?;
@@ -3370,6 +3399,90 @@ mod tests {
     }
 
     #[test]
+    fn readonly_boot_pins_the_original_head_while_a_writer_is_active() {
+        block_on(async {
+            let head = Rc::new(cowtree::memory::MemoryHeadStore::new());
+            let pack = Rc::new(cowtree::memory::MemoryPackStore::new());
+            let id = VolumeId("shared-root".into());
+            let config = || CowFsConfig::local_browser(fixed_clock());
+            CowFs::format_volume(&*head, &*pack, id.clone(), 0, 0, 0o755, fixed_clock()())
+                .await
+                .unwrap();
+            let writer = CowFs::open(
+                head.clone(),
+                pack.clone(),
+                id.clone(),
+                CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                config(),
+            )
+            .await
+            .unwrap();
+            let before = head.read_head(&id).await.unwrap();
+            let reader = open_for_boot_stores_detailed(
+                head.clone(),
+                pack.clone(),
+                Some(id.0.clone()),
+                WriterMode::ForkOnBusy,
+                true,
+                false,
+                None,
+                None::<&vfs::imagefs::MemoryBlobStore>,
+                config(),
+                || panic!("read-only boot must not allocate a volume"),
+            )
+            .await
+            .unwrap();
+            assert!(reader.fs.is_read_only());
+            assert!(reader.fsck_report.unwrap().ok);
+            assert_eq!(reader.fs.current_head(), before);
+            assert!(reader.forked_from.is_none());
+            reader.fs.close_clean().await.unwrap();
+            assert_eq!(head.read_head(&id).await.unwrap(), before);
+            assert_eq!(
+                head.acquire_writer(&id, WriterMode::Exclusive).await.err(),
+                Some(Errno::EBUSY)
+            );
+            writer.close_clean().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn only_pending_uuid_can_be_created_on_boot() {
+        block_on(async {
+            let head = Rc::new(cowtree::memory::MemoryHeadStore::new());
+            let pack = Rc::new(cowtree::memory::MemoryPackStore::new());
+            let id = VolumeId("pre-minted".into());
+            let open = |pending, ro| {
+                open_for_boot_stores_detailed(
+                    head.clone(),
+                    pack.clone(),
+                    Some(id.0.clone()),
+                    WriterMode::Exclusive,
+                    ro,
+                    pending,
+                    None,
+                    None::<&vfs::imagefs::MemoryBlobStore>,
+                    CowFsConfig::local_browser(fixed_clock()),
+                    || panic!("must use the provided UUID"),
+                )
+            };
+            for (pending, ro) in [(false, false), (true, true)] {
+                assert_eq!(
+                    open(pending, ro).await.err().unwrap().errno(),
+                    Errno::ENOENT
+                );
+                assert_eq!(head.read_head(&id).await, Err(Errno::ENOENT));
+            }
+            let boot = open(true, false).await.unwrap();
+            assert!(boot.newly_created);
+            boot.fs.close_clean().await.unwrap();
+            let next = open(true, false).await.unwrap();
+            assert!(!next.newly_created);
+            next.fs.close_clean().await.unwrap();
+        });
+    }
+
+    #[test]
     fn codex_13_open_for_boot_verifies_exact_head_and_prunes_corrupt_fork_without_leaks() {
         let hs = Rc::new(TestHeadStore::new());
         let ps = Rc::new(TestPackStore::new());
@@ -3422,10 +3535,12 @@ mod tests {
             Rc::clone(&ps),
             Some(vol.0.clone()),
             WriterMode::ForkOnBusy,
+            false,
+            false,
             None,
             None::<&vfs::imagefs::MemoryBlobStore>,
             CowFsConfig::local_browser(fixed_clock()),
-            || "unused".into(),
+            || Ok("unused".into()),
         ));
         match res {
             Err(BootOpenError::Corrupt { volume, report }) => {
@@ -3456,10 +3571,11 @@ mod tests {
             Rc::clone(&ps),
             Some(vol.0.clone()),
             WriterMode::Exclusive,
+            false,
             None,
             None::<&vfs::imagefs::MemoryBlobStore>,
             CowFsConfig::local_browser(fixed_clock()),
-            || "unused".into(),
+            || Ok("unused".into()),
         ))
         .err()
         .expect("corrupt exclusive boot must fail");

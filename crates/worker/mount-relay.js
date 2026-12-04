@@ -7,12 +7,18 @@ const hex = bytes => [...new Uint8Array(bytes)].map(n => n.toString(16).padStart
 const secret = () => hex(crypto.getRandomValues(new Uint8Array(32)));
 const digest = async text => hex(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)));
 const id = value => typeof value === 'string' && /^[a-f0-9-]{36}$/.test(value);
+const sameOwner = (a, b) => a.id === b.id && a.principal_id === b.principal_id;
 const FRAME_MAX = 384 * 1024;
 async function passwordHash(password, salt) {
   const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
   return hex(await crypto.subtle.deriveBits({ name: 'PBKDF2', salt: new TextEncoder().encode(salt), iterations: 100000, hash: 'SHA-256' }, key, 256));
 }
-const equal = (a, b) => { let diff = a.length ^ b.length; for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ (b.charCodeAt(i) || 0); return diff === 0; };
+const equal = (a, b) => typeof a === 'string' && typeof b === 'string' && a.length === 64 && b.length === 64 && /^[0-9a-f]{64}$/.test(a) && /^[0-9a-f]{64}$/.test(b)
+  && crypto.subtle.timingSafeEqual(new TextEncoder().encode(a), new TextEncoder().encode(b));
+const credDeadlineMs = who => Number.isSafeInteger(who?.expires_at) ? who.expires_at * 1000 : Infinity;
+const credHandle = who => (typeof who?.ns === 'string' && typeof who?.cred_hash === 'string' && typeof who?.instance_id === 'string')
+  ? { ns: who.ns, cred_hash: who.cred_hash, instance_id: who.instance_id } : null;
+const REVALIDATE_INTERVAL_MS = 2000;
 async function body(request) {
   if (request.method !== 'POST') throw bad('EINVAL');
   const reader = request.body?.getReader(); let text = '', size = 0; const decoder = new TextDecoder();
@@ -36,20 +42,84 @@ export async function mountRoute(request, env) {
     if (!token || !instance || request.method !== 'POST') return json({ errno: 'EACCES' }, 403);
     const authority = env.AUTHORITY.get(env.AUTHORITY.idFromName('filesystem'));
     const auth = await authority.fetch(new Request('https://authority/internal/relay-identity', {
-      method: 'POST', headers: { 'X-Process-Token': token, 'X-OS-Instance': instance },
+      method: 'POST', headers: { 'X-Process-Token': token, 'X-OS-Instance': instance, Cookie: request.headers.get('Cookie') ?? '' },
     }));
     const identity = auth.ok && await auth.json();
-    if (!Number.isInteger(identity?.uid)) return json({ errno: 'EACCES' }, 403);
-    headers.set('X-OS-Mount-Identity', JSON.stringify({ id: identity.uid }));
-    if (account) name = 'account:' + identity.uid;
+    if (!Number.isSafeInteger(identity?.uid) || !identity.ns?.startsWith('session.') || !/^[0-9a-f]{64}$/.test(identity.principal_id) || typeof identity.read_only !== 'boolean' || identity.read_only && !['list', 'connect'].includes(action)) return json({ errno: 'EACCES' }, 403);
+    if (identity.expires_at !== undefined && (!Number.isSafeInteger(identity.expires_at) || identity.expires_at * 1000 <= Date.now())) return json({ errno: 'EACCES' }, 403);
+    if (identity.cred_hash !== undefined && !/^[A-Za-z0-9_-]{43}$/.test(identity.cred_hash)) return json({ errno: 'EACCES' }, 403);
+    const forwarded = { id: identity.uid, principal_id: identity.principal_id, read_only: identity.read_only };
+    if (identity.cred_hash && identity.instance_id) {
+      forwarded.ns = identity.ns;
+      forwarded.cred_hash = identity.cred_hash;
+      forwarded.instance_id = identity.instance_id;
+    }
+    if (Number.isSafeInteger(identity.expires_at)) forwarded.expires_at = identity.expires_at;
+    headers.set('X-OS-Mount-Identity', JSON.stringify(forwarded));
+    if (account) name = `account:${identity.uid}:${identity.principal_id}`;
   }
   headers.delete('X-Process-Token');
   headers.delete('X-OS-Instance');
   return env.MOUNTS.get(env.MOUNTS.idFromName(name)).fetch(new Request(request, { headers }));
 }
 export class MountRelay {
-  constructor(state, env) { this.state = state; this.env = env; this.sessions = new Map(); this.tickets = new Map(); this.serial = Promise.resolve(); this.attempts = new Map(); }
+  constructor(state, env) { this.state = state; this.env = env; this.sessions = new Map(); this.tickets = new Map(); this.serial = Promise.resolve(); this.attempts = new Map(); this.lastCheck = 0; }
   relay(id) { return this.env.MOUNTS.get(this.env.MOUNTS.idFromName('export:' + id)); }
+  async checkRevocations(items) {
+    const handles = items.map(credHandle).filter(Boolean);
+    if (!handles.length || !this.env?.AUTHORITY) return new Set();
+    const authority = this.env.AUTHORITY.get(this.env.AUTHORITY.idFromName('filesystem'));
+    const resp = await authority.fetch(new Request('https://authority/internal/relay-check', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ items: handles }),
+    }));
+    if (!resp.ok) return new Set(handles.map(h => h.cred_hash));
+    const data = await resp.json();
+    return new Set(Array.isArray(data?.revoked) ? data.revoked : []);
+  }
+  async revalidateSession(grant, sessionId, force = false) {
+    const state = this.sessions.get(sessionId);
+    if (!state) return false;
+    const now = Date.now();
+    if (now >= state.expires || now >= grant.expires || now >= credDeadlineMs(grant.owner) || now >= credDeadlineMs(state.peer)) {
+      this.closeSession(sessionId, 'ESTALE');
+      return false;
+    }
+    if (state.revalidating) return await state.revalidating;
+    if (!force && now - (state.lastCheck ?? 0) < REVALIDATE_INTERVAL_MS) return true;
+    const check = (async () => {
+      try {
+        const revoked = await this.checkRevocations([grant.owner, state.peer]);
+        if (this.sessions.get(sessionId) !== state) return false;
+        const after = Date.now();
+        if (after >= state.expires || after >= grant.expires || after >= credDeadlineMs(grant.owner) || after >= credDeadlineMs(state.peer)) {
+          this.closeSession(sessionId, 'ESTALE');
+          return false;
+        }
+        if (grant.owner?.cred_hash && revoked.has(grant.owner.cred_hash)) {
+          await this.finish('EACCES');
+          return false;
+        }
+        if (state.peer?.cred_hash && revoked.has(state.peer.cred_hash)) {
+          this.closeSession(sessionId, 'EACCES');
+          return false;
+        }
+        state.lastCheck = after;
+        return true;
+      } catch {
+        this.closeSession(sessionId, 'EIO');
+        return false;
+      } finally {
+        if (state.revalidating === check) state.revalidating = null;
+      }
+    })();
+    state.revalidating = check;
+    return await check;
+  }
+  async scheduleNextAlarm(grant) {
+    let next = Math.min(grant.expires, credDeadlineMs(grant.owner));
+    for (const s of this.sessions.values()) next = Math.min(next, s.expires);
+    if (Number.isFinite(next)) await this.state.storage.setAlarm(Math.max(next, Date.now() + 100));
+  }
   async fetch(request) {
     const work = this.serial.then(() => this.route(request)); this.serial = work.catch(() => {});
     try { return await work; } catch (error) { return json({ errno: error.errno ?? 'EIO', error: error.message ?? 'mount request failed' }, error.errno === 'ENOENT' ? 404 : 403); }
@@ -57,52 +127,95 @@ export class MountRelay {
   async route(request) {
     const url = new URL(request.url);
     if (url.pathname === '/internal/status') {
-      const grant = await this.state.storage.get('export'); return json({ active: grant?.version === 3 && !grant.closed && grant.expires > Date.now() });
+      const grant = await this.state.storage.get('export'); return json({ active: grant?.version === 3 && !grant.closed && grant.expires > Date.now() && credDeadlineMs(grant.owner) > Date.now() });
     }
     if (url.pathname === '/internal/configure') {
-      if (await this.state.storage.get('export')) throw bad('EEXIST');
-      const grant = await request.json(); await this.state.storage.put('export', grant); await this.state.storage.setAlarm(grant.expires);
-      const ticket = await this.ticket('listen', grant.owner.id); return json({ ticket });
+      const asked = await request.json();
+      const stored = await this.state.storage.get('export');
+      if (stored && (stored.id !== asked.id || stored.op !== asked.op || !sameOwner(stored.owner, asked.owner))) throw bad('EEXIST');
+      const grant = stored ?? asked;
+      grant.expires = Math.min(grant.expires, credDeadlineMs(grant.owner));
+      if (grant.closed || grant.expires <= Date.now()) throw bad('ESTALE');
+      if (!stored) await this.state.storage.put('export', grant);
+      await this.scheduleNextAlarm(grant);
+      const ticket = await this.ticket('listen', grant.owner.id, undefined, grant.expires); return json({ ticket });
     }
     const identity = JSON.parse(request.headers.get('X-OS-Mount-Identity') ?? 'null');
     const [action, exportId, sessionId] = url.pathname.slice('/api/mounts/'.length).split('/');
     if (!['listen', 'channel'].includes(action) && !Number.isSafeInteger(identity?.id)) throw bad('EACCES');
     if (action === 'publish' || action === 'list') {
       const args = await body(request), exports = await this.state.storage.get('exports-v3') ?? {};
-      for (const [key, g] of Object.entries(exports)) {
-        if (g.expires <= Date.now() || !(await (await this.relay(key).fetch('https://mount/internal/status')).json()).active) delete exports[key];
+      // Persist the intent before contacting the export DO. A later list or publish
+      // completes an interrupted configure with exactly the same operation and owner.
+      const configure = async (key, entry) => {
+        if (!sameOwner(identity, entry.grant.owner)) throw bad('EACCES');
+        const response = await this.relay(key).fetch(new Request('https://mount/internal/configure', {
+          method: 'POST', body: JSON.stringify({ ...entry.grant, verifier: entry.verifier, op: entry.op }),
+        }));
+        if (!response.ok) throw bad((await response.json()).errno ?? 'EIO');
+        const { ticket } = await response.json();
+        exports[key] = { grant: entry.grant, op: entry.op };
+        await this.state.storage.put('exports-v3', exports);
+        return ticket;
+      };
+      for (const [key, entry] of Object.entries(exports)) {
+        if (!sameOwner(identity, entry.grant.owner)) continue;
+        if (entry.pending && entry.grant.expires > Date.now()) {
+          try { await configure(key, entry); } catch { continue; }
+        }
+        try {
+          const status = await this.relay(key).fetch('https://mount/internal/status');
+          if (status.status === 200 && (await status.json()).active === false) delete exports[key];
+        } catch { /* Keep the entry for the next authoritative status check. */ }
       }
+      await this.state.storage.put('exports-v3', exports);
       if (action === 'list') {
-        await this.state.storage.put('exports-v3', exports); return json({ uid: identity.id, exports: Object.values(exports) });
+        return json({ uid: identity.id, exports: Object.values(exports).filter(e => !e.pending && sameOwner(identity, e.grant.owner)).map(e => e.grant) });
       }
-      if (Object.keys(exports).length >= 32) throw bad('ENOSPC');
       if (typeof args.name !== 'string' || !args.name || args.name.length > 80 || !Number.isInteger(args.seconds) || args.seconds < 1 || args.seconds > 3600 || typeof args.write !== 'boolean' || typeof args.execute !== 'boolean' || typeof args.password !== 'string' || args.password.length > 256) throw bad('EINVAL');
       if (args.id !== undefined && !id(args.id)) throw bad('EINVAL');
+      const key = args.id ?? args.op_id ?? crypto.randomUUID();
+      if (!id(key)) throw bad('EINVAL');
+      if (exports[key]) {
+        const entry = exports[key];
+        const ticket = await configure(key, entry);
+        return json({ ...entry.grant, ticket, uid: identity.id });
+      }
+      if (Object.keys(exports).length >= 32) throw bad('ENOSPC');
       const transports = args.transports ?? ['p2p', 'relay'];
       if (!Array.isArray(transports) || transports.some(t => !['ipc', 'p2p', 'relay'].includes(t))) throw bad('EINVAL');
-      const grant = { version: 3, transports, id: args.id ?? crypto.randomUUID(), owner: identity, name: args.name, write: args.write, execute: args.execute, expires: Date.now() + args.seconds * 1000, password: !!args.password };
+      const expires = Math.min(Date.now() + args.seconds * 1000, credDeadlineMs(identity));
+      if (expires <= Date.now()) throw bad('ESTALE');
+      const grant = { version: 3, transports, id: key, owner: identity, name: args.name, write: args.write, execute: args.execute, expires, password: !!args.password };
       const salt = secret(), verifier = args.password ? { salt, hash: await passwordHash(args.password, salt) } : null;
-      const configured = await this.relay(grant.id).fetch(new Request('https://mount/internal/configure', { method: 'POST', body: JSON.stringify({ ...grant, verifier }) }));
-      if (!configured.ok) throw bad('EIO');
-      exports[grant.id] = grant; await this.state.storage.put('exports-v3', exports);
-      return json({ ...grant, ...(await configured.json()), uid: identity.id });
+      const entry = { grant, verifier, pending: true, op: crypto.randomUUID() };
+      exports[key] = entry;
+      await this.state.storage.put('exports-v3', exports);
+      const ticket = await configure(key, entry);
+      return json({ ...grant, ticket, uid: identity.id });
     }
     const grant = await this.state.storage.get('export');
     if (grant?.version !== 3 || grant.id !== exportId) throw bad('ESTALE');
     if (action === 'revoke') {
       const { reason = 'EACCES' } = await body(request);
-      if (identity.id !== grant.owner.id) throw bad('EACCES');
+      if (!sameOwner(identity, grant.owner)) throw bad('EACCES');
       if (!['EACCES', 'ESTALE', 'ENOTCONN'].includes(reason)) throw bad('EINVAL');
       await this.finish(reason); return json({ uid: identity.id, revoked: true });
     }
-    if (grant.closed || grant.expires <= Date.now()) throw bad('ESTALE');
+    if (grant.closed || grant.expires <= Date.now() || credDeadlineMs(grant.owner) <= Date.now()) throw bad('ESTALE');
     if (action === 'connect') {
       const args = await body(request);
       if (!this.listener) throw bad('ENODEV', 'the publishing host is offline');
       if (this.sessions.size >= 16) throw bad('EBUSY');
       if (typeof args.password !== 'string' || args.password.length > 256 || typeof args.write !== 'boolean' || typeof args.execute !== 'boolean') throw bad('EINVAL');
+      const ownerRevoked = await this.checkRevocations([grant.owner]);
+      if (grant.owner?.cred_hash && ownerRevoked.has(grant.owner.cred_hash)) {
+        await this.finish('EACCES');
+        throw bad('EACCES');
+      }
       let password = false;
-      if (args.password) {
+      if (identity.read_only && args.write) throw bad('EACCES');
+      if (grant.password === true || args.password) {
         const minute = Math.floor(Date.now() / 60000), attempts = await this.state.storage.get('attempts') ?? { minute, total: 0, users: {} };
         if (attempts.minute !== minute) { attempts.minute = minute; attempts.total = 0; attempts.users = {}; }
         if (++attempts.total > 32 || (attempts.users[identity.id] = (attempts.users[identity.id] ?? 0) + 1) > 5) { await this.state.storage.put('attempts', attempts); throw bad('EAGAIN', 'too many password attempts; try again in a minute'); }
@@ -112,37 +225,52 @@ export class MountRelay {
       }
       const transport = args.transport ?? 'relay';
       if (!['p2p', 'relay'].includes(transport) || !(grant.transports ?? ['p2p', 'relay']).includes(transport)) throw bad('EPROTONOSUPPORT');
+      const sessionExpires = Math.min(grant.expires, credDeadlineMs(grant.owner), credDeadlineMs(identity));
+      if (sessionExpires <= Date.now()) throw bad('ESTALE');
       const session = crypto.randomUUID(), admission = secret();
       const peer_identity = { uid: identity.id, gid: identity.id, groups: [] };
-      const value = { sockets: new Map(), admission: await digest(admission), claim: { export_id: grant.id, session, transport, publisher_account: grant.owner.id, peer_identity, password_auth: password, expires_at: grant.expires, rule: { writable: args.write, execute: args.execute } } };
+      const value = { sockets: new Map(), peer: identity, expires: sessionExpires, lastCheck: Date.now(), admission: await digest(admission), claim: { export_id: grant.id, session, transport, publisher_account: grant.owner.id, peer_identity, password_auth: password, expires_at: sessionExpires, rule: { writable: args.write, execute: args.execute } } };
       this.sessions.set(session, value); value.timer = setTimeout(() => this.closeSession(session, 'ETIMEDOUT'), 15000);
-      const ownerTicket = await this.ticket('owner', grant.owner.id, session), targetTicket = await this.ticket('target', identity.id, session);
+      await this.scheduleNextAlarm(grant);
+      const ownerTicket = await this.ticket('owner', grant.owner.id, session, sessionExpires), targetTicket = await this.ticket('target', identity.id, session, sessionExpires);
       this.listener.send(JSON.stringify({ type: 'client', session, transport, ticket: ownerTicket, admission, peer_identity, password_auth: password, identity, password, write: args.write, execute: args.execute }));
-      return json({ id: grant.id, name: grant.name, expires: grant.expires, transport, session, ticket: targetTicket, write: args.write, execute: args.execute, uid: identity.id });
+      return json({ id: grant.id, name: grant.name, expires: sessionExpires, transport, session, ticket: targetTicket, write: args.write, execute: args.execute, uid: identity.id });
     }
     if (action === 'admit') {
       const args = await body(request), state = this.sessions.get(sessionId);
-      if (identity.id !== grant.owner.id || !state?.admission || typeof args.ticket !== 'string'
+      if (!sameOwner(identity, grant.owner) || !state?.admission || typeof args.ticket !== 'string'
         || !equal(await digest(args.ticket), state.admission)) throw bad('EACCES');
+      if (!(await this.revalidateSession(grant, sessionId, true))) throw bad('EACCES');
       delete state.admission;
       return json(state.claim);
     }
     if (!['listen', 'channel'].includes(action) || request.method !== 'GET' || request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') throw bad('EINVAL');
     const hash = await digest(url.searchParams.get('ticket') ?? ''), ticket = this.tickets.get(hash); this.tickets.delete(hash);
     if (!ticket || ticket.expires <= Date.now() || (action === 'listen' ? ticket.role !== 'listen' : (!['owner', 'target'].includes(ticket.role) || ticket.session !== sessionId))) throw bad('EACCES');
-    if (action === 'listen') return this.listen(grant);
+    if (action === 'listen') {
+      const revoked = await this.checkRevocations([grant.owner]);
+      if (grant.owner?.cred_hash && revoked.has(grant.owner.cred_hash)) {
+        await this.finish('EACCES');
+        throw bad('EACCES');
+      }
+      return this.listen(grant);
+    }
+    if (!ticket.closed && !(await this.revalidateSession(grant, sessionId, true))) throw bad('EACCES');
     return this.socket(grant, sessionId, ticket.role, ticket.closed);
   }
-  async ticket(role, uid, session) {
+  async ticket(role, uid, session, maxExpires = Infinity) {
     for (const [key, ticket] of this.tickets) if (ticket.expires <= Date.now()) this.tickets.delete(key);
     if (this.tickets.size >= 64) throw bad('EAGAIN');
-    const value = secret(); this.tickets.set(await digest(value), { role, uid, session, expires: Date.now() + 30000 }); return value;
+    const expires = Math.min(Date.now() + 30000, maxExpires);
+    if (expires <= Date.now()) throw bad('ESTALE');
+    const value = secret(); this.tickets.set(await digest(value), { role, uid, session, expires }); return value;
   }
   listen(grant) {
     if (this.listener) throw bad('EBUSY');
     const [client, server] = Object.values(new WebSocketPair()); server.accept(); this.listener = server;
     server.addEventListener('message', event => {
       try {
+        if (Date.now() >= Math.min(grant.expires, credDeadlineMs(grant.owner))) { void this.finish('ESTALE'); return; }
         if (typeof event.data !== 'string' || event.data.length > 1024) throw bad('E2BIG');
         const message = JSON.parse(event.data);
         if (message.type !== 'reject' || !id(message.session)) throw bad('EINVAL');
@@ -166,28 +294,35 @@ export class MountRelay {
     server.binaryType = 'arraybuffer';
     server.accept(); state.sockets.set(role, server);
     let signals = 0, window = Date.now();
+    let queue = Promise.resolve();
     server.addEventListener('message', event => {
-      try {
-        if (Date.now() >= grant.expires) throw bad('ESTALE');
-        const other = state.sockets.get(role === 'owner' ? 'target' : 'owner');
-        if (event.data instanceof ArrayBuffer) {
-          if (!other || event.data.byteLength > FRAME_MAX + 4) throw bad('EIO');
-          other.send(event.data); return;
-        }
-        if (typeof event.data !== 'string' || event.data.length > FRAME_MAX) throw bad('E2BIG');
-        const message = JSON.parse(event.data);
-        if (!other) throw bad('ENODEV');
-        if (message.type === 'signal') {
-          if (Date.now() - window > 60000) { signals = 0; window = Date.now(); }
-          if (event.data.length > 32768 || ++signals > 128) throw bad('E2BIG');
-        } else if (!((role === 'target' && message.type === 'request') || (role === 'owner' && message.type === 'reply'))) throw bad('EACCES');
-        other.send(event.data);
-      } catch { this.closeSession(session, 'EIO'); }
+      const data = event.data;
+      queue = queue.then(async () => {
+        try {
+          if (this.sessions.get(session) !== state) return;
+          if (Date.now() >= Math.min(grant.expires, state.expires)) { this.closeSession(session, 'ESTALE'); return; }
+          if (!(await this.revalidateSession(grant, session, false))) return;
+          if (this.sessions.get(session) !== state) return;
+          const other = state.sockets.get(role === 'owner' ? 'target' : 'owner');
+          if (data instanceof ArrayBuffer) {
+            if (!other || data.byteLength > FRAME_MAX + 4) throw bad('EIO');
+            other.send(data); return;
+          }
+          if (typeof data !== 'string' || data.length > FRAME_MAX) throw bad('E2BIG');
+          const message = JSON.parse(data);
+          if (!other) throw bad('ENODEV');
+          if (message.type === 'signal') {
+            if (Date.now() - window > 60000) { signals = 0; window = Date.now(); }
+            if (data.length > 32768 || ++signals > 128) throw bad('E2BIG');
+          } else if (!((role === 'target' && message.type === 'request') || (role === 'owner' && message.type === 'reply'))) throw bad('EACCES');
+          other.send(data);
+        } catch { this.closeSession(session, 'EIO'); }
+      });
     });
     server.addEventListener('close', () => this.closeSession(session, 'ENODEV')); server.addEventListener('error', () => this.closeSession(session, 'ENODEV'));
     if (state.sockets.size === 2) {
       clearTimeout(state.timer);
-      for (const [peerRole, socket] of state.sockets) socket.send(JSON.stringify({ type: 'ready', role: peerRole, expires: grant.expires }));
+      for (const [peerRole, socket] of state.sockets) socket.send(JSON.stringify({ type: 'ready', role: peerRole, expires: state.expires }));
       for (const socket of state.sockets.values()) socket.send(JSON.stringify({ type: 'peer' }));
     }
     return new Response(null, { status: 101, webSocket: client });
@@ -204,5 +339,16 @@ export class MountRelay {
     try { listener?.send(JSON.stringify({ type: 'closed', errno })); listener?.close(1000, errno); } catch {}
     const grant = await this.state.storage.get('export'); if (grant && !grant.closed) await this.state.storage.put('export', { ...grant, closed: true });
   }
-  async alarm() { await this.finish('ESTALE'); }
+  async alarm() {
+    const grant = await this.state.storage.get('export');
+    if (!grant || grant.closed || Date.now() >= Math.min(grant.expires, credDeadlineMs(grant.owner))) {
+      await this.finish('ESTALE');
+      return;
+    }
+    for (const sessionId of [...this.sessions.keys()]) {
+      await this.revalidateSession(grant, sessionId, true);
+    }
+    const latest = await this.state.storage.get('export');
+    if (latest && !latest.closed) await this.scheduleNextAlarm(latest);
+  }
 }

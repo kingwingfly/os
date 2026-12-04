@@ -5,12 +5,20 @@
 //! and performs ZERO network calls at boot or until a process explicitly calls `TUNSETIFF`
 //! while an uplink URL is configured.
 
-use crate::dev_backend::new_uuid_v4;
+use crate::dev_backend::try_new_uuid_v4;
 use crate::http_client::{HttpClient, WsClientConn, WsClientMessage};
 use crate::kernel_rpc::WakeBus;
 use abi::Errno;
-use abi::overlay::{DropReason, IpCidr, Ipv4Cidr, Ipv6Cidr, OVERLAY_VERSION, OverlayAttachReply, OverlayAttachRequest, OverlayClientFrame, OverlayDetachRequest, OverlayRenewRequest, OverlayServerFrame, TUN_DEFAULT_MTU, TUN_MAX_MTU, TUN_MIN_MTU, decode_overlay_l3_frame, encode_overlay_l3_frame, valid_overlay_network_name};
-use os_net_policy::overlay::{OVERLAY_V4_SUPERNET, OverlayEndpointPolicy, OverlayFirewall, derive_tenant_v4_cidr, derive_tenant_v6_cidr, parse_l3_packet};
+use abi::overlay::{
+    DropReason, IpCidr, Ipv4Cidr, Ipv6Cidr, OVERLAY_VERSION, OverlayAttachReply,
+    OverlayAttachRequest, OverlayClientFrame, OverlayDetachRequest, OverlayRenewRequest,
+    OverlayServerFrame, TUN_DEFAULT_MTU, TUN_MAX_MTU, TUN_MIN_MTU, decode_overlay_l3_frame,
+    encode_overlay_l3_frame, valid_overlay_network_name,
+};
+use os_net_policy::overlay::{
+    OVERLAY_V4_SUPERNET, OverlayEndpointPolicy, OverlayFirewall, derive_tenant_v4_cidr,
+    derive_tenant_v6_cidr, parse_l3_packet,
+};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -679,12 +687,7 @@ impl NativeOverlayRuntime {
             .requested_mtu
             .unwrap_or(TUN_DEFAULT_MTU)
             .clamp(TUN_MIN_MTU, TUN_MAX_MTU);
-        let allowed_cidrs: Vec<IpCidr> = self
-            .cfg
-            .allowed_peer_cidrs
-            .iter()
-            .filter_map(|s| IpCidr::parse(s))
-            .collect();
+        let allowed_cidrs = parse_allowed_cidrs(&self.cfg.allowed_peer_cidrs)?;
 
         // 1. Remote Worker `OverlayRelay` uplink (explicit opt-in via `--overlay-url`).
         if let Some(ref base_url) = self.cfg.overlay_url {
@@ -720,7 +723,7 @@ impl NativeOverlayRuntime {
             let cidr_v6 = ipv6.map(|_| derive_tenant_v6_cidr(&cni.tenant));
             let eff_mtu = mtu.min(cni.mtu).clamp(TUN_MIN_MTU, TUN_MAX_MTU);
             let ep_id = if cni.container_id.is_empty() {
-                format!("cni-{}", new_uuid_v4())
+                format!("cni-{}", try_new_uuid_v4()?)
             } else {
                 cni.container_id.clone()
             };
@@ -770,7 +773,7 @@ impl NativeOverlayRuntime {
         } else {
             self.switch.alloc_local_ip(&tenant, &network, cidr_v4)?
         };
-        let ep_id = format!("local-{}", new_uuid_v4());
+        let ep_id = format!("local-{}", try_new_uuid_v4()?);
         let host_tun_file = maybe_open_host_tun(
             self.cfg.host_driver,
             &prepared.name,
@@ -966,6 +969,9 @@ impl NativeOverlayRuntime {
             let renew_actor_tx = self.actor_tx.clone();
             let renew_wake = Arc::clone(&self.wake);
             let renew_task = tokio::spawn(async move {
+                let Ok(_) = validate_overlay_base_origin(&renew_base) else {
+                    return;
+                };
                 let client = HttpClient {
                     timeout: Duration::from_secs(10),
                     ..HttpClient::default()
@@ -1071,12 +1077,12 @@ impl NativeOverlayRuntime {
         mtu: u16,
         allowed_cidrs: Vec<IpCidr>,
     ) -> Result<PendingNativeAttach, Errno> {
+        let _base_origin = validate_overlay_base_origin(base_url)?;
         let token = self.cfg.token.clone().ok_or(Errno::EACCES)?;
-        let instance_id = self
-            .cfg
-            .instance_id
-            .clone()
-            .unwrap_or_else(|| format!("native-{}", new_uuid_v4()));
+        let instance_id = match &self.cfg.instance_id {
+            Some(id) => id.clone(),
+            None => format!("native-{}", try_new_uuid_v4()?),
+        };
         let network = if prepared.network.is_empty() {
             self.cfg.network.clone()
         } else {
@@ -1152,11 +1158,13 @@ impl NativeOverlayRuntime {
             }
         };
 
-        let ws_http_url = HttpClient::resolve_url(base_url, &attached.ws_url);
-        let ws_url = ws_http_url
-            .strip_prefix("http://")
-            .map(|r| format!("ws://{r}"))
-            .unwrap_or(ws_http_url);
+        let ws_url = match resolve_validated_overlay_ws_url(base_url, &attached.ws_url) {
+            Ok(u) => u,
+            Err(e) => {
+                spawn_detach_request(detach);
+                return Err(e);
+            }
+        };
         let ws_headers = vec![
             ("X-Process-Token".to_string(), token),
             ("X-OS-Instance".to_string(), instance_id),
@@ -1297,7 +1305,47 @@ impl TunHostSink for NativeTunSink {
     }
 }
 
+fn validate_overlay_base_origin(base_url: &str) -> Result<String, Errno> {
+    crate::cluster_http::canonical_origin(base_url).map_err(|_| Errno::EACCES)
+}
+
+fn resolve_validated_overlay_ws_url(base_url: &str, ws_url: &str) -> Result<String, Errno> {
+    let base_origin = validate_overlay_base_origin(base_url)?;
+    let trimmed = ws_url.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b == b' ' || b == b'\\')
+        || trimmed.contains('#')
+    {
+        return Err(Errno::EACCES);
+    }
+    let candidate_http = if let Some(rest) = trimmed.strip_prefix("ws://") {
+        format!("http://{rest}")
+    } else if trimmed.starts_with("wss://") || trimmed.starts_with("https://") {
+        return Err(Errno::EACCES);
+    } else if trimmed.starts_with("http://") {
+        trimmed.to_string()
+    } else if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+        HttpClient::resolve_url(base_url, trimmed)
+    } else {
+        return Err(Errno::EACCES);
+    };
+    let ws_origin =
+        crate::cluster_http::canonical_origin(&candidate_http).map_err(|_| Errno::EACCES)?;
+    if ws_origin != base_origin {
+        return Err(Errno::EACCES);
+    }
+    candidate_http
+        .strip_prefix("http://")
+        .map(|rest| format!("ws://{rest}"))
+        .ok_or(Errno::EACCES)
+}
+
 fn spawn_detach_request(info: RemoteDetachInfo) {
+    if validate_overlay_base_origin(&info.base_url).is_err() {
+        return;
+    }
     tokio::spawn(async move {
         let client = HttpClient {
             timeout: Duration::from_secs(5),
@@ -1430,4 +1478,69 @@ fn open_linux_host_tun(
     }
     // SAFETY: `fd` is a live owned file descriptor.
     Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+fn parse_allowed_cidrs(entries: &[String]) -> Result<Vec<IpCidr>, Errno> {
+    entries
+        .iter()
+        .map(|s| IpCidr::parse(s).ok_or(Errno::EINVAL))
+        .collect()
+}
+
+#[test]
+fn invalid_allowlist_entries_fail_closed() {
+    for entries in [
+        vec!["invalid".into()],
+        vec!["10.0.0.0/8".into(), "bad".into()],
+    ] {
+        assert_eq!(parse_allowed_cidrs(&entries), Err(Errno::EINVAL));
+    }
+}
+
+#[test]
+fn overlay_rejects_non_loopback_base_and_cross_origin_ws_url() {
+    // Non-loopback base_url must fail closed before transmitting X-Process-Token.
+    assert_eq!(
+        validate_overlay_base_origin("http://192.0.2.10:8787"),
+        Err(Errno::EACCES)
+    );
+    assert_eq!(
+        validate_overlay_base_origin("http://evil.example.com:8787"),
+        Err(Errno::EACCES)
+    );
+    assert_eq!(
+        validate_overlay_base_origin("https://127.0.0.1:8787"),
+        Err(Errno::EACCES)
+    );
+
+    // Loopback base_url + relative or exact same-origin ws_url succeeds.
+    assert_eq!(
+        resolve_validated_overlay_ws_url("http://127.0.0.1:8787", "/api/overlay/ws?lease=1"),
+        Ok("ws://127.0.0.1:8787/api/overlay/ws?lease=1".to_string())
+    );
+    assert_eq!(
+        resolve_validated_overlay_ws_url(
+            "http://127.0.0.1:8787",
+            "ws://127.0.0.1:8787/api/overlay/ws"
+        ),
+        Ok("ws://127.0.0.1:8787/api/overlay/ws".to_string())
+    );
+
+    // Cross-origin, different-port, protocol-relative, or CRLF-injected ws_url MUST fail closed!
+    for bad in [
+        "ws://evil.example.com:8787/ws",
+        "http://evil.example.com:8787/ws",
+        "ws://127.0.0.1:9999/ws",
+        "ws://localhost:8787/ws",
+        "//evil.example.com/ws",
+        "wss://127.0.0.1:8787/ws",
+        "/api/overlay/ws\r\nX-Evil: 1",
+        "relative-no-slash",
+    ] {
+        assert_eq!(
+            resolve_validated_overlay_ws_url("http://127.0.0.1:8787", bad),
+            Err(Errno::EACCES),
+            "expected ws_url={bad:?} to be rejected"
+        );
+    }
 }

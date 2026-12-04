@@ -885,7 +885,7 @@ fn shim_csi_nbd_full_e2e_lifecycle_preemption_elf_rejection_and_fencing() {
         })
         .await
         .unwrap();
-        csi.node_publish_volume(&NodePublishVolumeRequest {
+        csi.publish_for_shim(&NodePublishVolumeRequest {
             volume_id: restored_fs_vol.clone(),
             publish_context: pub_fs.publish_context,
             staging_target_path: fs_stage.to_string_lossy().into_owned(),
@@ -941,7 +941,7 @@ fn shim_csi_nbd_full_e2e_lifecycle_preemption_elf_rejection_and_fencing() {
         })
         .await
         .unwrap();
-        csi.node_publish_volume(&NodePublishVolumeRequest {
+        csi.publish_for_shim(&NodePublishVolumeRequest {
             volume_id: blk_vol.clone(),
             publish_context: pub_blk.publish_context.clone(),
             staging_target_path: blk_stage.to_string_lossy().into_owned(),
@@ -975,8 +975,7 @@ fn shim_csi_nbd_full_e2e_lifecycle_preemption_elf_rejection_and_fencing() {
                 "process": { "args": ["/pause"], "cwd": "/" },
                 "annotations": {
                     "io.kubernetes.cri.container-type": "sandbox",
-                    "io.kubernetes.cri.sandbox-id": "pod-e2e-1",
-                    "os.csi/node-state": node_state.to_string_lossy()
+                    "io.kubernetes.cri.sandbox-id": "pod-e2e-1"
                 }
             }),
         );
@@ -1138,8 +1137,7 @@ fn shim_csi_nbd_full_e2e_lifecycle_preemption_elf_rejection_and_fencing() {
                 },
                 "annotations": {
                     "io.kubernetes.cri.container-type": "container",
-                    "io.kubernetes.cri.sandbox-id": "pod-e2e-1",
-                    "os.csi/node-state": node_state.to_string_lossy()
+                    "io.kubernetes.cri.sandbox-id": "pod-e2e-1"
                 }
             }),
         );
@@ -1649,9 +1647,7 @@ fn shim_csi_nbd_full_e2e_lifecycle_preemption_elf_rejection_and_fencing() {
                         "options": ["rbind", "rw"]
                     }
                 ],
-                "annotations": {
-                    "os.csi/node-state": node_state.to_string_lossy()
-                }
+                "annotations": {}
             }),
         );
         let fenced_path = fence_bundle.join("rootfs/fenced.wasm");
@@ -2199,7 +2195,7 @@ fn shim_csi_lease_fencing_and_non_root_oci_user_e2e() {
         })
         .await
         .unwrap();
-        csi.node_publish_volume(&NodePublishVolumeRequest {
+        csi.publish_for_shim(&NodePublishVolumeRequest {
             volume_id: vol_id.clone(),
             publish_context: pub_res.publish_context,
             staging_target_path: stage_path.to_string_lossy().into_owned(),
@@ -2819,7 +2815,7 @@ fn shim_nbd_force_takeover_and_midrun_cowfs_fencing_e2e() {
         })
         .await
         .unwrap();
-        csi.node_publish_volume(&NodePublishVolumeRequest {
+        csi.publish_for_shim(&NodePublishVolumeRequest {
             volume_id: blk_vol.clone(),
             publish_context: pub_blk.publish_context,
             staging_target_path: blk_stage.to_string_lossy().into_owned(),
@@ -2867,7 +2863,7 @@ fn shim_nbd_force_takeover_and_midrun_cowfs_fencing_e2e() {
         })
         .await
         .unwrap();
-        csi.node_publish_volume(&NodePublishVolumeRequest {
+        csi.publish_for_shim(&NodePublishVolumeRequest {
             volume_id: fs_vol.clone(),
             publish_context: pub_fs.publish_context,
             staging_target_path: fs_stage.to_string_lossy().into_owned(),

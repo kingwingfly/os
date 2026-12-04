@@ -122,6 +122,11 @@ const IN_PARENT: u8 = 1;
 const FRAMED: u8 = 2;
 const REFERENCED: u8 = 4;
 
+/// Bounded per-receive stream quotas preventing unbounded memory/storage DoS.
+pub const MAX_RECEIVE_STREAM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+pub const MAX_RECEIVE_NODES: u64 = 1_000_000;
+pub const MAX_RECEIVE_BLOCKS: u64 = 1_000_000;
+
 struct ReceiveLedger<'a, H> {
     store: &'a H,
     now: Timespec,
@@ -673,8 +678,7 @@ pub(crate) async fn prepare_receive<H: HeadStore, P: PackStore, S: StreamSource 
         return Err(Errno::EPROTONOSUPPORT);
     }
 
-    let gc = head_store.acquire_gc_lock(false).await?;
-    // Pre-check snapshot name collision before doing heavy stream I/O.
+    // Pre-check snapshot name collision before doing heavy stream I/O or taking the GC lock.
     if let Some(snap) = snapshot_name
         && expected_lease.is_some()
         && head_store.get_snapshot(volume, snap).await.is_ok()
@@ -682,6 +686,10 @@ pub(crate) async fn prepare_receive<H: HeadStore, P: PackStore, S: StreamSource 
         return Err(Errno::EEXIST);
     }
 
+    // Acquire the shared GC lock lazily only AFTER the stream header (and any incremental
+    // parent ownership check) succeeds and right before staging unreferenced objects into the
+    // store, so empty/invalid/slow-start streams do not block global GC.
+    let mut gc: Option<Box<dyn GcLockGuard>> = None;
     let mut stream_hash = None;
     let mut decoder = StreamDecoder::new();
     let mut chunk_buf = vec![0u8; STREAM_CHUNK_BYTES];
@@ -699,6 +707,9 @@ pub(crate) async fn prepare_receive<H: HeadStore, P: PackStore, S: StreamSource 
             break;
         }
         decoder.feed(chunk_buf.get(..n).ok_or(Errno::EIO)?)?;
+        if decoder.bytes_read() > MAX_RECEIVE_STREAM_BYTES {
+            return Err(Errno::EFBIG);
+        }
         while let Some(ev) = decoder.next_event() {
             match ev {
                 StreamEvent::Header(hdr) => {
@@ -718,6 +729,9 @@ pub(crate) async fn prepare_receive<H: HeadStore, P: PackStore, S: StreamSource 
                         if !has_parent {
                             return Err(Errno::ENOENT);
                         }
+                        if gc.is_none() {
+                            gc = Some(head_store.acquire_gc_lock(false).await?);
+                        }
                         // Also confirm the parent root node itself is readable.
                         ledger.index_parent(parent_root).await?;
                     }
@@ -725,6 +739,12 @@ pub(crate) async fn prepare_receive<H: HeadStore, P: PackStore, S: StreamSource 
                 }
                 StreamEvent::Block { digest, bytes } => {
                     blocks_received = blocks_received.saturating_add(1);
+                    if blocks_received > MAX_RECEIVE_BLOCKS {
+                        return Err(Errno::EFBIG);
+                    }
+                    if gc.is_none() {
+                        gc = Some(head_store.acquire_gc_lock(false).await?);
+                    }
                     if ledger.mark(BLOCK_OBJECT, &digest, FRAMED).await? {
                         if head_store.lookup_block(&digest).await?.is_some() {
                             continue;
@@ -736,7 +756,18 @@ pub(crate) async fn prepare_receive<H: HeadStore, P: PackStore, S: StreamSource 
                     }
                 }
                 StreamEvent::Node { digest, bytes } => {
-                    nodes_received += 1;
+                    nodes_received = nodes_received.saturating_add(1);
+                    if nodes_received > MAX_RECEIVE_NODES {
+                        return Err(Errno::EFBIG);
+                    }
+                    if gc.is_none() {
+                        gc = Some(head_store.acquire_gc_lock(false).await?);
+                    }
+                    // Skip re-decoding and re-staging duplicate node frames already accepted
+                    // in this stream (StreamDecoder already verified sha256(bytes) == digest).
+                    if !ledger.mark(NODE_OBJECT, &digest, FRAMED).await? {
+                        continue;
+                    }
                     let target = header.as_ref().ok_or(Errno::EIO)?.target_root;
                     if digest == target {
                         let root = RootObject::decode_verified(&digest, &bytes)?;
@@ -762,7 +793,6 @@ pub(crate) async fn prepare_receive<H: HeadStore, P: PackStore, S: StreamSource 
                             }
                         }
                     }
-                    ledger.mark(NODE_OBJECT, &digest, FRAMED).await?;
                     batch_bytes += bytes.len();
                     batch.push((digest, bytes));
                     if batch_bytes >= 256 * 1024 {
@@ -778,6 +808,10 @@ pub(crate) async fn prepare_receive<H: HeadStore, P: PackStore, S: StreamSource 
 
     decoder.finish()?;
     let hdr = header.ok_or(Errno::EIO)?;
+    let gc = match gc {
+        Some(g) => g,
+        None => head_store.acquire_gc_lock(false).await?,
+    };
 
     ledger
         .mark(NODE_OBJECT, &hdr.target_root, REFERENCED)

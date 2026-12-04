@@ -63,12 +63,15 @@ impl LiveBearer {
         let ns = self.claims.ns.as_ref().filter(|s| !s.is_empty())?;
         let hash = self.claims.cred_hash.as_ref().filter(|s| !s.is_empty())?;
         Some(IoRequest {
+            batch_id: None,
             ns: ns.clone(),
             token: hash.clone(),
             token_is_hash: true,
             pid: None,
             write,
             bytes,
+            settle_admitted: false,
+            instance_id: None,
         })
     }
 }
@@ -260,12 +263,15 @@ async fn verify_bearer_live(
         resources::checked_io(
             env,
             IoRequest {
+                batch_id: None,
                 ns: ns.clone(),
                 token: hash.clone(),
                 token_is_hash: true,
                 pid: None,
                 write: false,
                 bytes: 0,
+                settle_admitted: false,
+                instance_id: None,
             },
         )
         .await
@@ -729,12 +735,15 @@ async fn handle_token(req: &Request, url: &Url, env: &Env) -> RResult<Response> 
         resources::checked_io(
             env,
             IoRequest {
+                batch_id: None,
                 ns,
                 token: raw_token,
                 token_is_hash: false,
                 pid: None,
                 write: false,
                 bytes: 0,
+                settle_admitted: false,
+                instance_id: None,
             },
         )
         .await
@@ -1113,10 +1122,12 @@ async fn handle_monolithic_upload(
         let RegistryReply::MonolithicReady {
             already_sealed,
             etag: existing_etag,
+            pin_id,
         } = ready
         else {
             return Err(oci_err(500, "UNKNOWN", "unexpected begin reply"));
         };
+        let skipped_put = already_sealed && existing_etag.is_some();
         let hash = Rc::new(RefCell::new(Sha256::new()));
         let etag = if size == 0 {
             let actual: [u8; 32] = Sha256::new().finalize().into();
@@ -1201,6 +1212,8 @@ async fn handle_monolithic_upload(
                 digest: hex.into(),
                 size,
                 etag,
+                pin_id,
+                already_sealed: skipped_put,
             },
         )
         .await?;
@@ -1211,7 +1224,7 @@ async fn handle_monolithic_upload(
     let tmp_id = auth::random_token()[..32].to_string();
     let mut sha = ResumableSha256::new();
     let streamed =
-        stream_body_to_parts(req, env, live, &bucket, &tmp_id, 0, 0, max_blob, &mut sha).await;
+        stream_body_to_parts(req, env, live, &bucket, &tmp_id, 0, 0, max_blob, &mut sha, None).await;
     let (parts, added) = match streamed {
         Ok(v) => v,
         Err((e, partial_keys)) => {
@@ -1252,6 +1265,7 @@ async fn handle_monolithic_upload(
     let RegistryReply::MonolithicReady {
         already_sealed,
         etag: existing_etag,
+        pin_id,
     } = ready
     else {
         if !part_keys.is_empty() {
@@ -1259,6 +1273,13 @@ async fn handle_monolithic_upload(
         }
         return Err(oci_err(500, "UNKNOWN", "unexpected begin reply"));
     };
+    if already_sealed && existing_etag.is_none() {
+        if !part_keys.is_empty() {
+            let _ = bucket.delete_multiple(part_keys).await;
+        }
+        return Err(oci_err(400, "DIGEST_INVALID", "digest mismatch"));
+    }
+    let skipped_put = already_sealed && existing_etag.is_some();
     let etag = if let Some(et) = existing_etag.filter(|_| already_sealed) {
         et
     } else if added == 0 {
@@ -1301,6 +1322,8 @@ async fn handle_monolithic_upload(
             digest: hex.into(),
             size: added,
             etag,
+            pin_id,
+            already_sealed: skipped_put,
         },
     )
     .await?;
@@ -1336,11 +1359,13 @@ async fn stream_body_to_parts(
     start_part_idx: u32,
     max_total_bytes: u64,
     sha: &mut ResumableSha256,
+    mut chunk_sha: Option<&mut ResumableSha256>,
 ) -> std::result::Result<(Vec<UploadChunkMeta>, u64), (RegErr, Vec<String>)> {
     let mut parts: Vec<UploadChunkMeta> = Vec::new();
     let mut created_keys: Vec<String> = Vec::new();
     let mut total_added = 0u64;
     let mut next_offset = start_offset;
+    let attempt = crate::auth::random_token();
     let mut next_part = start_part_idx;
     let mut buf: Vec<u8> = Vec::new();
 
@@ -1377,6 +1402,9 @@ async fn stream_body_to_parts(
             return Err((RegErr::Errno(e), created_keys));
         }
         sha.update(&chunk);
+        if let Some(csha) = chunk_sha.as_deref_mut() {
+            csha.update(&chunk);
+        }
         total_added += n;
 
         let mut slice = chunk.as_slice();
@@ -1388,7 +1416,7 @@ async fn stream_body_to_parts(
             if buf.len() == UPLOAD_PART_MAX_BYTES {
                 let flushed = std::mem::take(&mut buf);
                 let len = flushed.len() as u64;
-                let r2_key = upload_chunk_key(&live.grant.tenant, upload_id, next_part);
+                let r2_key = upload_chunk_key(&live.grant.tenant, upload_id, &attempt, next_part);
                 if let Err(e) = bucket.put(&r2_key, flushed).execute().await {
                     return Err((io_err(e), created_keys));
                 }
@@ -1406,7 +1434,7 @@ async fn stream_body_to_parts(
     }
     if !buf.is_empty() {
         let len = buf.len() as u64;
-        let r2_key = upload_chunk_key(&live.grant.tenant, upload_id, next_part);
+        let r2_key = upload_chunk_key(&live.grant.tenant, upload_id, &attempt, next_part);
         if let Err(e) = bucket.put(&r2_key, buf).execute().await {
             return Err((io_err(e), created_keys));
         }
@@ -1489,6 +1517,7 @@ async fn handle_upload_patch(
         other => other,
     })?;
     let RegistryReply::Upload {
+        revision,
         received_bytes,
         part_count,
         sha_state_b64,
@@ -1542,6 +1571,7 @@ async fn handle_upload_patch(
         part_count,
         max_blob,
         &mut sha,
+        None,
     )
     .await
     {
@@ -1575,6 +1605,7 @@ async fn handle_upload_patch(
             repo: repo.into(),
             upload_id: uuid.into(),
             expected_received: received_bytes,
+            expected_revision: revision,
             new_sha_state_b64: sha.to_base64(),
             chunks: parts,
         },
@@ -1583,7 +1614,7 @@ async fn handle_upload_patch(
     {
         Ok(r) => r,
         Err(e) => {
-            if !created_keys.is_empty() {
+            if matches!(e, RegErr::Errno(Errno::ERANGE)) && !created_keys.is_empty() {
                 let _ = bucket.delete_multiple(created_keys).await;
             }
             return Err(match e {
@@ -1639,104 +1670,199 @@ async fn handle_upload_finalize(
         other => other,
     })?;
     let RegistryReply::Upload {
+        revision,
         received_bytes,
         part_count,
         sha_state_b64,
+        state: upload_state,
+        digest: upload_digest,
+        final_chunk_offset,
+        final_chunk_len,
+        final_chunk_sha256,
         ..
     } = status_reply
     else {
         return Err(oci_err(500, "UNKNOWN", "unexpected upload status"));
     };
 
-    let expected_range_len = if let Some(cr) = header(req, "Content-Range")? {
-        let Some((start, end)) = parse_upload_content_range(&cr) else {
-            return Err(oci_err(416, "RANGE_INVALID", "invalid Content-Range"));
-        };
-        if start != received_bytes {
+    let bucket = env.bucket("FILES").map_err(io_err)?;
+    let (extra_parts, extra_keys, sha_state, fc_offset, fc_len, fc_sha256) = if upload_state != "open"
+    {
+        // Idempotent retry of a finalizing PUT (with empty body OR identical final chunk).
+        if upload_digest.as_deref() != Some(hex) {
             return Err(oci_err(
-                416,
-                "RANGE_INVALID",
-                "final chunk start does not match current upload offset",
+                400,
+                "DIGEST_INVALID",
+                "upload is finalizing under a different digest",
             ));
         }
-        let range_len = end
-            .checked_sub(start)
-            .and_then(|d| d.checked_add(1))
-            .ok_or_else(|| oci_err(416, "RANGE_INVALID", "invalid Content-Range span"))?;
-        if let Some(cl_hdr) = header(req, "Content-Length")?
-            && let Ok(cl) = cl_hdr.parse::<u64>()
-            && cl != range_len
+        let mut expected_retry_len = None;
+        if let Some(cr) = header(req, "Content-Range")? {
+            let Some((start, end)) = parse_upload_content_range(&cr) else {
+                return Err(oci_err(416, "RANGE_INVALID", "invalid Content-Range"));
+            };
+            let range_len = end
+                .checked_sub(start)
+                .and_then(|d| d.checked_add(1))
+                .ok_or_else(|| oci_err(416, "RANGE_INVALID", "invalid Content-Range span"))?;
+            if let Some(cl_hdr) = header(req, "Content-Length")?
+                && let Ok(cl) = cl_hdr.parse::<u64>()
+                && cl != range_len
+            {
+                return Err(oci_err(
+                    416,
+                    "RANGE_INVALID",
+                    "Content-Length does not match Content-Range",
+                ));
+            }
+            if Some(start) != final_chunk_offset || Some(range_len) != final_chunk_len {
+                return Err(oci_err(
+                    416,
+                    "RANGE_INVALID",
+                    "retry Content-Range does not match saved finalizing chunk",
+                ));
+            }
+            expected_retry_len = Some(range_len);
+        }
+        let max_retry = final_chunk_len.unwrap_or(0);
+        let mut retry_sha = ResumableSha256::new();
+        let mut retry_len = 0u64;
+        if let Ok(mut stream) = req.stream() {
+            while let Some(item) = stream.next().await {
+                let chunk = item.map_err(io_err)?;
+                if chunk.is_empty() {
+                    continue;
+                }
+                retry_len = retry_len
+                    .checked_add(chunk.len() as u64)
+                    .ok_or_else(|| oci_err(416, "RANGE_INVALID", "retry chunk overflow"))?;
+                if retry_len > max_retry {
+                    return Err(oci_err(
+                        416,
+                        "RANGE_INVALID",
+                        "retry chunk exceeds saved finalizing chunk",
+                    ));
+                }
+                retry_sha.update(&chunk);
+            }
+        }
+        if let Some(exp_len) = expected_retry_len
+            && retry_len != exp_len
         {
             return Err(oci_err(
                 416,
                 "RANGE_INVALID",
-                "Content-Length does not match Content-Range",
+                "received bytes did not match Content-Range",
             ));
         }
-        Some(range_len)
-    } else {
-        None
-    };
-
-    let mut sha = ResumableSha256::from_base64(&sha_state_b64)
-        .ok_or_else(|| oci_err(500, "UNKNOWN", "corrupt upload hash state"))?;
-    let max_blob = max_blob_bytes(env);
-    let bucket = env.bucket("FILES").map_err(io_err)?;
-    let (extra_parts, added) = match stream_body_to_parts(
-        req,
-        env,
-        &live,
-        &bucket,
-        uuid,
-        received_bytes,
-        part_count,
-        max_blob,
-        &mut sha,
-    )
-    .await
-    {
-        Ok(v) => v,
-        Err((e, keys)) => {
-            if !keys.is_empty() {
-                let _ = bucket.delete_multiple(keys).await;
+        if retry_len > 0 {
+            let retry_hex = retry_sha.finalize_hex();
+            if Some(retry_len) != final_chunk_len
+                || final_chunk_sha256.as_deref() != Some(retry_hex.as_str())
+            {
+                return Err(oci_err(
+                    400,
+                    "DIGEST_INVALID",
+                    "retry final chunk did not match original finalizing chunk",
+                ));
             }
-            return Err(e);
         }
-    };
-    let extra_keys: Vec<String> = extra_parts.iter().map(|p| p.r2_key.clone()).collect();
-    if let Some(exp_len) = expected_range_len
-        && added != exp_len
-    {
-        if !extra_keys.is_empty() {
-            let _ = bucket.delete_multiple(extra_keys).await;
-        }
-        return Err(oci_err(
-            416,
-            "RANGE_INVALID",
-            "received bytes did not match Content-Range",
-        ));
-    }
-    let actual_hex = sha.finalize_hex();
-    if actual_hex != hex {
-        if !extra_keys.is_empty() {
-            let _ = bucket.delete_multiple(extra_keys).await;
-        }
-        if let Ok(RegistryReply::CleanedKeys(keys)) = storage_call(
+        (
+            Vec::new(),
+            Vec::new(),
+            sha_state_b64,
+            final_chunk_offset,
+            final_chunk_len,
+            final_chunk_sha256,
+        )
+    } else {
+        let expected_range_len = if let Some(cr) = header(req, "Content-Range")? {
+            let Some((start, end)) = parse_upload_content_range(&cr) else {
+                return Err(oci_err(416, "RANGE_INVALID", "invalid Content-Range"));
+            };
+            if start != received_bytes {
+                return Err(oci_err(
+                    416,
+                    "RANGE_INVALID",
+                    "final chunk start does not match current upload offset",
+                ));
+            }
+            let range_len = end
+                .checked_sub(start)
+                .and_then(|d| d.checked_add(1))
+                .ok_or_else(|| oci_err(416, "RANGE_INVALID", "invalid Content-Range span"))?;
+            if let Some(cl_hdr) = header(req, "Content-Length")?
+                && let Ok(cl) = cl_hdr.parse::<u64>()
+                && cl != range_len
+            {
+                return Err(oci_err(
+                    416,
+                    "RANGE_INVALID",
+                    "Content-Length does not match Content-Range",
+                ));
+            }
+            Some(range_len)
+        } else {
+            None
+        };
+
+        let mut sha = ResumableSha256::from_base64(&sha_state_b64)
+            .ok_or_else(|| oci_err(500, "UNKNOWN", "corrupt upload hash state"))?;
+        let mut final_chunk_sha = ResumableSha256::new();
+        let max_blob = max_blob_bytes(env);
+        let (extra_parts, added) = match stream_body_to_parts(
             req,
             env,
-            &live.grant,
-            RegistryAction::AbortUpload {
-                repo: repo.into(),
-                upload_id: uuid.into(),
-            },
+            &live,
+            &bucket,
+            uuid,
+            received_bytes,
+            part_count,
+            max_blob,
+            &mut sha,
+            Some(&mut final_chunk_sha),
         )
         .await
-            && !keys.is_empty()
         {
-            let _ = bucket.delete_multiple(keys).await;
+            Ok(v) => v,
+            Err((e, keys)) => {
+                if !keys.is_empty() {
+                    let _ = bucket.delete_multiple(keys).await;
+                }
+                return Err(e);
+            }
+        };
+        let extra_keys: Vec<String> = extra_parts.iter().map(|p| p.r2_key.clone()).collect();
+        if let Some(exp_len) = expected_range_len
+            && added != exp_len
+        {
+            if !extra_keys.is_empty() {
+                let _ = bucket.delete_multiple(extra_keys).await;
+            }
+            return Err(oci_err(
+                416,
+                "RANGE_INVALID",
+                "received bytes did not match Content-Range",
+            ));
         }
-        return Err(oci_err(400, "DIGEST_INVALID", "blob digest mismatch"));
-    }
+        let sha_state = sha.to_base64();
+        let actual_hex = sha.finalize_hex();
+        if actual_hex != hex {
+            if !extra_keys.is_empty() {
+                let _ = bucket.delete_multiple(extra_keys).await;
+            }
+            return Err(oci_err(400, "DIGEST_INVALID", "blob digest mismatch"));
+        }
+        let fc_hex = (added > 0).then(|| final_chunk_sha.finalize_hex());
+        (
+            extra_parts,
+            extra_keys,
+            sha_state,
+            Some(received_bytes),
+            Some(added),
+            fc_hex,
+        )
+    };
 
     let plan = match storage_call(
         req,
@@ -1747,20 +1873,26 @@ async fn handle_upload_finalize(
             upload_id: uuid.into(),
             digest: hex.into(),
             expected_received: received_bytes,
+            expected_revision: revision,
             extra_chunks: extra_parts,
+            new_sha_state_b64: sha_state,
+            final_chunk_offset: fc_offset,
+            final_chunk_len: fc_len,
+            final_chunk_sha256: fc_sha256,
         },
     )
     .await
     {
         Ok(r) => r,
         Err(e) => {
-            if !extra_keys.is_empty() {
+            if matches!(e, RegErr::Errno(Errno::ERANGE)) && !extra_keys.is_empty() {
                 let _ = bucket.delete_multiple(extra_keys).await;
             }
             return Err(e);
         }
     };
     let RegistryReply::FinalizePlan {
+        revision,
         already_sealed,
         etag: existing_etag,
         total_size,
@@ -1771,6 +1903,7 @@ async fn handle_upload_finalize(
     };
 
     let key = pack_key(&live.grant.tenant, &PackId(hex.to_string()));
+    let skipped_put = already_sealed && existing_etag.is_some();
     let etag = if let Some(et) = existing_etag.filter(|_| already_sealed) {
         et
     } else if total_size == 0 {
@@ -1799,11 +1932,13 @@ async fn handle_upload_finalize(
         env,
         &live.grant,
         RegistryAction::CompleteFinalizeUpload {
+            revision,
             repo: repo.into(),
             upload_id: uuid.into(),
             digest: hex.into(),
             total_size,
             etag,
+            already_sealed: skipped_put,
         },
     )
     .await?;
@@ -2249,6 +2384,19 @@ async fn handle_referrers(
     let Some(hex) = parse_sha256_digest(digest) else {
         return Err(oci_err(400, "DIGEST_INVALID", "invalid sha256 digest"));
     };
+    let n = url
+        .query_pairs()
+        .find(|(k, _)| k == "n")
+        .map(|(_, v)| v.parse::<usize>())
+        .transpose()
+        .map_err(|_| oci_err(400, "UNSUPPORTED", "invalid n"))?
+        .unwrap_or(REGISTRY_TAGS_DEFAULT_N)
+        .clamp(1, REGISTRY_TAGS_MAX_N);
+    let last = url
+        .query_pairs()
+        .find(|(k, _)| k == "last")
+        .map(|(_, v)| v.into_owned())
+        .unwrap_or_default();
     let artifact_type_filter = url
         .query_pairs()
         .find(|(k, _)| k == "artifactType")
@@ -2260,15 +2408,20 @@ async fn handle_referrers(
         env,
         &live.grant,
         RegistryAction::ListReferrers {
+            n,
+            last,
             repo: repo.into(),
             subject_digest: hex.into(),
             artifact_type: artifact_type_filter.clone(),
         },
     )
     .await?;
-    let RegistryReply::Referrers(rows) = reply else {
+    let RegistryReply::Referrers(mut rows) = reply else {
         return Err(oci_err(500, "UNKNOWN", "unexpected referrers reply"));
     };
+    let has_more = rows.len() > n;
+    rows.truncate(n);
+    let cursor = rows.last().map(|r| r.digest.clone());
     let manifests: Vec<OciDescriptor> = rows
         .into_iter()
         .map(|r| {
@@ -2296,6 +2449,29 @@ async fn handle_referrers(
     };
     let bytes = serde_json::to_vec(&index).map_err(|_| oci_err(500, "UNKNOWN", "encode"))?;
     let headers = Headers::new();
+    if has_more && let Some(last) = cursor {
+        let mut next = url.clone();
+        let mut pairs = next.query_pairs_mut();
+        pairs
+            .clear()
+            .append_pair("n", &n.to_string())
+            .append_pair("last", &last);
+        if let Some(filter) = artifact_type_filter.as_deref() {
+            pairs.append_pair("artifactType", filter);
+        }
+        drop(pairs);
+        headers
+            .set(
+                "Link",
+                &format!(
+                    "<{}?{}>; rel=\"next\"",
+                    next.path(),
+                    next.query().unwrap_or("")
+                ),
+            )
+            .map_err(io_err)?;
+    }
+
     headers
         .set("Content-Type", OCI_IMAGE_INDEX_MEDIA_TYPE)
         .map_err(io_err)?;

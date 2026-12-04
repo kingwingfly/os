@@ -119,7 +119,7 @@ function openTx(db, stores, mode, strict = false) {
       }
       throw mapDomError(err);
     }
-    if (tx.durability !== undefined && tx.durability !== 'strict') {
+    if (tx.durability !== 'strict') {
       try { tx.abort(); } catch {}
       throw errnoError(
         'EOPNOTSUPP',

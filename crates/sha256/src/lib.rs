@@ -188,8 +188,16 @@ impl ResumableSha256 {
         if total_len % 64 != u64::from(buf_len) {
             return None;
         }
-        let mut buf = [0u8; 64];
+        // Before the first full 64-byte block has been compressed, chaining state MUST equal IV.
+        if total_len < 64 && h != IV {
+            return None;
+        }
         let bl = usize::from(buf_len);
+        // Trailing bytes past `buf_len` must be canonical zeros.
+        if !raw[41 + bl..].iter().all(|&b| b == 0) {
+            return None;
+        }
+        let mut buf = [0u8; 64];
         buf[..bl].copy_from_slice(&raw[41..41 + bl]);
         Some(Self {
             h,
@@ -277,5 +285,26 @@ mod tests {
         let mut bad = [0u8; RESUMABLE_SHA256_STATE_BYTES];
         bad[40] = 64;
         assert!(ResumableSha256::from_bytes(&bad).is_none());
+
+        // Reject arbitrary chaining state `h != IV` when `total_len < 64` (no block compressed).
+        let mut forged_iv = ResumableSha256::new();
+        forged_iv.update(b"abc");
+        let mut forged = forged_iv.to_bytes();
+        forged[0] ^= 0x01;
+        assert!(ResumableSha256::from_bytes(&forged).is_none());
+
+        // Reject `total_len == 0` with non-IV chaining state.
+        let zero_all = [0u8; RESUMABLE_SHA256_STATE_BYTES];
+        assert!(ResumableSha256::from_bytes(&zero_all).is_none());
+
+        // Reject non-zero trailing bytes past `buf_len`.
+        let mut non_canonical = forged_iv.to_bytes();
+        non_canonical[41 + 3] = 0xff;
+        assert!(ResumableSha256::from_bytes(&non_canonical).is_none());
+
+        // Reject `total_len % 64 != buf_len`.
+        let mut bad_mod = forged_iv.to_bytes();
+        bad_mod[40] = 4;
+        assert!(ResumableSha256::from_bytes(&bad_mod).is_none());
     }
 }

@@ -6,13 +6,64 @@
 //! cancellation, and host-loss teardown is exhaustively unit-tested natively.
 
 use abi::Errno;
-use abi::net_ctl::{DataFrame, HostNetReq, HostNetResp, NET_CONTROL_MAX_BYTES, NET_DATA_CHUNK_MAX, NET_INITIAL_WINDOW_BYTES, NETD_VERSION, NetErrorKind, NetdReq, NetdResp, StreamClosed, StreamMode, decode_control_payload, encode_control_frame, encode_unix_data_frame, try_decode_unix_data_frame};
-use os_net_policy::egress::{prevalidate_connect_target};
+use abi::net_ctl::{
+    DataFrame, HostNetReq, HostNetResp, NET_CONTROL_MAX_BYTES, NET_DATA_CHUNK_MAX,
+    NET_INITIAL_WINDOW_BYTES, NETD_VERSION, NetErrorKind, NetdReq, NetdResp, StreamClosed,
+    StreamMode, decode_control_payload, encode_control_frame, encode_unix_data_frame,
+    try_decode_unix_data_frame,
+};
 use abi::socket::{MSG_DONTWAIT, MSG_NOSIGNAL, MSG_PEEK, PeerCred, SHUT_WR};
-use std::collections::VecDeque;
+use os_net_policy::egress::prevalidate_connect_target;
+use std::collections::{BTreeMap, VecDeque};
+use std::time::{Duration, Instant};
 
 /// Maximum concurrent client sessions served by `/usr/bin/netd`.
 pub const MAX_CLIENTS: usize = 16;
+/// Maximum concurrent negotiated sessions allowed for a single UID so one user cannot exhaust all slots.
+pub const MAX_CLIENTS_PER_UID: usize = 8;
+pub const MAX_PENDING_HELLOS: usize = 16;
+const MAX_PENDING_PER_UID: usize = 4;
+const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum idle duration for a negotiated session parked in `Phase::Control` without starting a stream.
+pub const CONTROL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Pending peers consume a separate allowance until a valid Hello is accepted.
+pub fn can_accept_hello<S: NetdIo>(sessions: &[ClientSession<S>], uid: u32) -> bool {
+    let pending = sessions.iter().filter(|s| s.hello_deadline.is_some());
+    pending.clone().count() < MAX_PENDING_HELLOS
+        && pending.filter(|s| s.peer.uid == uid).count() < MAX_PENDING_PER_UID
+}
+
+pub fn service_sessions<S: NetdIo>(
+    sessions: &mut Vec<ClientSession<S>>,
+    connector: &mut impl HostConnector<S>,
+    now: Instant,
+) {
+    let active = sessions.iter().filter(|s| s.is_active_stream()).count() as u32;
+    let mut negotiated = 0usize;
+    let mut negotiated_by_uid: BTreeMap<u32, usize> = BTreeMap::new();
+    for s in sessions.iter().filter(|s| s.hello_deadline.is_none()) {
+        negotiated += 1;
+        *negotiated_by_uid.entry(s.peer.uid).or_insert(0) += 1;
+    }
+    sessions.retain_mut(|session| {
+        let uid = session.peer.uid;
+        let pending = session.hello_deadline.is_some();
+        let uid_count = negotiated_by_uid.get(&uid).copied().unwrap_or(0);
+        let can_negotiate = negotiated < MAX_CLIENTS && uid_count < MAX_CLIENTS_PER_UID;
+        let keep = session.step_at(connector, active, now, can_negotiate);
+        if pending && keep && session.hello_deadline.is_none() {
+            negotiated += 1;
+            *negotiated_by_uid.entry(uid).or_insert(0) += 1;
+        } else if !pending && !keep {
+            negotiated = negotiated.saturating_sub(1);
+            if let Some(c) = negotiated_by_uid.get_mut(&uid) {
+                *c = c.saturating_sub(1);
+            }
+        }
+        keep
+    });
+}
 
 /// Credit batching threshold for `Raw` mode (return credit to host once client consumes >= 8 KiB
 /// or drains the buffer completely).
@@ -45,7 +96,7 @@ pub struct SessionPollInterest {
 
 enum Phase<S: NetdIo> {
     /// Waiting for `Hello` and subsequent `Status` / `Resolve` / `Connect` control frames.
-    Control { negotiated: bool },
+    Control,
     /// Waiting for `HostNetResp::Resolved` from `/run/net/host.sock`.
     Resolving {
         host: S,
@@ -115,6 +166,8 @@ enum Phase<S: NetdIo> {
 /// One client session accepted on `/run/netd.sock`.
 pub struct ClientSession<S: NetdIo> {
     pub peer: PeerCred,
+    hello_deadline: Option<Instant>,
+    control_idle_deadline: Option<Instant>,
     client: S,
     client_rx: Vec<u8>,
     client_tx: VecDeque<u8>,
@@ -128,7 +181,9 @@ impl<S: NetdIo> ClientSession<S> {
             client,
             client_rx: Vec::new(),
             client_tx: VecDeque::new(),
-            phase: Phase::Control { negotiated: false },
+            phase: Phase::Control,
+            hello_deadline: Some(Instant::now() + HELLO_TIMEOUT),
+            control_idle_deadline: None,
         }
     }
 
@@ -141,7 +196,7 @@ impl<S: NetdIo> ClientSession<S> {
         let client_fd = self.client.raw_fd();
         let client_write = !self.client_tx.is_empty();
         match &self.phase {
-            Phase::Control { .. } => SessionPollInterest {
+            Phase::Control => SessionPollInterest {
                 client_fd,
                 client_read: self.client_tx.is_empty(),
                 client_write,
@@ -341,6 +396,24 @@ impl<S: NetdIo> ClientSession<S> {
 
     /// Drive this session forward. Returns `true` if the session remains live, `false` to drop it.
     pub fn step(&mut self, connector: &mut impl HostConnector<S>, active_streams: u32) -> bool {
+        self.step_at(connector, active_streams, Instant::now(), true)
+    }
+
+    fn step_at(
+        &mut self,
+        connector: &mut impl HostConnector<S>,
+        active_streams: u32,
+        now: Instant,
+        can_negotiate: bool,
+    ) -> bool {
+        if self.hello_deadline.is_some_and(|deadline| now >= deadline) {
+            return false;
+        }
+        if matches!(self.phase, Phase::Control)
+            && self.control_idle_deadline.is_some_and(|deadline| now >= deadline)
+        {
+            return false;
+        }
         // Always drain any pending `client_tx` first.
         let flushed = match self.flush_client_tx() {
             Ok(n) => n,
@@ -363,15 +436,21 @@ impl<S: NetdIo> ClientSession<S> {
 
         match &mut self.phase {
             Phase::DrainingClient => !self.client_tx.is_empty(),
-            Phase::Control { .. } => self.step_control(connector, active_streams),
-            Phase::Resolving { .. } => self.step_resolving(),
-            Phase::QueryingStatus { .. } => self.step_querying_status(active_streams),
+            Phase::Control => self.step_control(connector, active_streams, now, can_negotiate),
+            Phase::Resolving { .. } => self.step_resolving(now),
+            Phase::QueryingStatus { .. } => self.step_querying_status(active_streams, now),
             Phase::Opening { .. } => self.step_opening(),
             Phase::Streaming { .. } => self.step_streaming(),
         }
     }
 
-    fn step_control(&mut self, connector: &mut impl HostConnector<S>, active_streams: u32) -> bool {
+    fn step_control(
+        &mut self,
+        connector: &mut impl HostConnector<S>,
+        active_streams: u32,
+        now: Instant,
+        can_negotiate: bool,
+    ) -> bool {
         if !self.client_tx.is_empty() {
             return true;
         }
@@ -435,10 +514,7 @@ impl<S: NetdIo> ClientSession<S> {
             }
         };
 
-        let negotiated = match self.phase {
-            Phase::Control { negotiated } => negotiated,
-            _ => false,
-        };
+        let negotiated = self.hello_deadline.is_none();
 
         match req {
             NetdReq::Hello { versions } => {
@@ -449,8 +525,16 @@ impl<S: NetdIo> ClientSession<S> {
                         format!("netd v{NETD_VERSION} required"),
                     );
                     self.phase = Phase::DrainingClient;
+                } else if !negotiated && !can_negotiate {
+                    self.enqueue_client_error(
+                        Errno::ENOSPC,
+                        NetErrorKind::QuotaExceeded,
+                        "netd session limit reached",
+                    );
+                    self.phase = Phase::DrainingClient;
                 } else {
-                    self.phase = Phase::Control { negotiated: true };
+                    self.hello_deadline = None;
+                    self.control_idle_deadline = Some(now + CONTROL_IDLE_TIMEOUT);
                     self.enqueue_client_resp(&NetdResp::Welcome {
                         version: NETD_VERSION,
                         max_chunk: NET_DATA_CHUNK_MAX,
@@ -458,7 +542,7 @@ impl<S: NetdIo> ClientSession<S> {
                     });
                 }
                 let _ = self.flush_client_tx();
-                true
+                !matches!(self.phase, Phase::DrainingClient) || !self.client_tx.is_empty()
             }
             NetdReq::Status {} => {
                 if !negotiated {
@@ -471,6 +555,7 @@ impl<S: NetdIo> ClientSession<S> {
                     let _ = self.flush_client_tx();
                     return !self.client_tx.is_empty();
                 }
+                self.control_idle_deadline = None;
                 match connector.connect_host() {
                     Ok(host) => match encode_control_frame(&HostNetReq::Status {}) {
                         Ok(host_tx) => {
@@ -480,7 +565,7 @@ impl<S: NetdIo> ClientSession<S> {
                                 host_tx,
                                 host_tx_pos: 0,
                             };
-                            self.step_querying_status(active_streams)
+                            self.step_querying_status(active_streams, now)
                         }
                         Err(e) => {
                             self.enqueue_client_error(
@@ -494,6 +579,7 @@ impl<S: NetdIo> ClientSession<S> {
                         }
                     },
                     Err(_) => {
+                        self.control_idle_deadline = Some(now + CONTROL_IDLE_TIMEOUT);
                         self.enqueue_client_resp(&NetdResp::Status {
                             version: NETD_VERSION,
                             host_kind: "unavailable".into(),
@@ -524,6 +610,7 @@ impl<S: NetdIo> ClientSession<S> {
                     let _ = self.flush_client_tx();
                     return !self.client_tx.is_empty();
                 }
+                self.control_idle_deadline = None;
                 match connector.connect_host() {
                     Ok(host_sock) => {
                         match encode_control_frame(&HostNetReq::Resolve { host, port }) {
@@ -535,7 +622,7 @@ impl<S: NetdIo> ClientSession<S> {
                                     host_tx_pos: 0,
                                     pending_rights: Some(self.client.raw_fd()),
                                 };
-                                self.step_resolving()
+                                self.step_resolving(now)
                             }
                             Err(e) => {
                                 self.enqueue_client_error(
@@ -589,6 +676,7 @@ impl<S: NetdIo> ClientSession<S> {
                     let _ = self.flush_client_tx();
                     return !self.client_tx.is_empty();
                 }
+                self.control_idle_deadline = None;
                 match connector.connect_host() {
                     Ok(host_sock) => {
                         match encode_control_frame(&HostNetReq::Open {
@@ -743,7 +831,7 @@ impl<S: NetdIo> ClientSession<S> {
         Ok(Some(resp))
     }
 
-    fn step_querying_status(&mut self, active_streams: u32) -> bool {
+    fn step_querying_status(&mut self, active_streams: u32, now: Instant) -> bool {
         if self.client_disconnected() {
             return false;
         }
@@ -767,7 +855,8 @@ impl<S: NetdIo> ClientSession<S> {
                 active_streams: host_active,
                 ready,
             })) => {
-                self.phase = Phase::Control { negotiated: true };
+                self.phase = Phase::Control;
+                self.control_idle_deadline = Some(now + CONTROL_IDLE_TIMEOUT);
                 self.enqueue_client_resp(&NetdResp::Status {
                     version,
                     host_kind,
@@ -782,13 +871,15 @@ impl<S: NetdIo> ClientSession<S> {
                 error,
                 message,
             })) => {
-                self.phase = Phase::Control { negotiated: true };
+                self.phase = Phase::Control;
+                self.control_idle_deadline = Some(now + CONTROL_IDLE_TIMEOUT);
                 self.enqueue_client_error(errno, error, message);
                 let _ = self.flush_client_tx();
                 true
             }
             Ok(Some(_)) | Err(_) => {
-                self.phase = Phase::Control { negotiated: true };
+                self.phase = Phase::Control;
+                self.control_idle_deadline = Some(now + CONTROL_IDLE_TIMEOUT);
                 self.enqueue_client_resp(&NetdResp::Status {
                     version: NETD_VERSION,
                     host_kind: "unavailable".into(),
@@ -801,7 +892,7 @@ impl<S: NetdIo> ClientSession<S> {
         }
     }
 
-    fn step_resolving(&mut self) -> bool {
+    fn step_resolving(&mut self, now: Instant) -> bool {
         if self.client_disconnected() {
             return false;
         }
@@ -818,7 +909,8 @@ impl<S: NetdIo> ClientSession<S> {
         match rpc_res {
             Ok(None) => true,
             Ok(Some(HostNetResp::Resolved { addrs })) => {
-                self.phase = Phase::Control { negotiated: true };
+                self.phase = Phase::Control;
+                self.control_idle_deadline = Some(now + CONTROL_IDLE_TIMEOUT);
                 self.enqueue_client_resp(&NetdResp::Resolved { addrs });
                 let _ = self.flush_client_tx();
                 true
@@ -1616,6 +1708,113 @@ mod tests {
         let mut body = vec![0u8; len];
         assert_eq!(sock.recv(&mut body, 0).unwrap(), len);
         decode_control_payload(&body).unwrap()
+    }
+
+    #[test]
+    fn pending_hello_limits_expiry_and_promotion() {
+        let mut sessions = Vec::new();
+        let mut connector = MockConnector { next: None };
+        let hello = encode_control_frame(&NetdReq::Hello {
+            versions: vec![NETD_VERSION],
+        })
+        .unwrap();
+        for i in 0..MAX_PENDING_HELLOS {
+            let uid = (i / MAX_PENDING_PER_UID) as u32;
+            assert!(can_accept_hello(&sessions, uid));
+            let (client, server) = MockPair::pair(1, 2, 4096);
+            client.send(&hello[..1], 0).unwrap();
+            sessions.push(ClientSession::new(
+                server,
+                PeerCred {
+                    pid: i as u32,
+                    uid,
+                    gid: uid,
+                },
+            ));
+            if i == MAX_PENDING_PER_UID - 1 {
+                assert!(!can_accept_hello(&sessions, uid));
+                assert!(can_accept_hello(&sessions, uid + 1));
+            }
+        }
+        assert!(!can_accept_hello(&sessions, 1000));
+        service_sessions(&mut sessions, &mut connector, Instant::now());
+        assert_eq!(sessions.len(), MAX_PENDING_HELLOS);
+        service_sessions(
+            &mut sessions,
+            &mut connector,
+            Instant::now() + HELLO_TIMEOUT,
+        );
+        assert!(sessions.is_empty());
+
+        // 1. A single UID cannot exhaust all MAX_CLIENTS slots: capped at MAX_CLIENTS_PER_UID.
+        let t0 = Instant::now();
+        for i in 0..=MAX_CLIENTS_PER_UID {
+            assert!(can_accept_hello(&sessions, 1000));
+            let (client, server) = MockPair::pair(1, 2, 4096);
+            client.send(&hello, 0).unwrap();
+            sessions.push(ClientSession::new(
+                server,
+                PeerCred {
+                    pid: i as u32,
+                    uid: 1000,
+                    gid: 1000,
+                },
+            ));
+            service_sessions(&mut sessions, &mut connector, t0);
+            assert_eq!(sessions.len(), (i + 1).min(MAX_CLIENTS_PER_UID));
+            let resp = read_resp(&client);
+            if i == MAX_CLIENTS_PER_UID {
+                assert!(matches!(
+                    resp,
+                    NetdResp::Error {
+                        error: NetErrorKind::QuotaExceeded,
+                        ..
+                    }
+                ));
+            } else {
+                assert!(matches!(resp, NetdResp::Welcome { .. }));
+            }
+        }
+
+        // 2. A second UID can still connect and occupy the remaining slots up to MAX_CLIENTS!
+        let remaining = MAX_CLIENTS - MAX_CLIENTS_PER_UID;
+        for i in 0..=remaining {
+            let uid = 2000 + (i / MAX_CLIENTS_PER_UID) as u32;
+            assert!(can_accept_hello(&sessions, uid));
+            let (client, server) = MockPair::pair(3, 4, 4096);
+            client.send(&hello, 0).unwrap();
+            sessions.push(ClientSession::new(
+                server,
+                PeerCred {
+                    pid: 100 + i as u32,
+                    uid,
+                    gid: uid,
+                },
+            ));
+            service_sessions(&mut sessions, &mut connector, t0);
+            let resp = read_resp(&client);
+            if i == remaining {
+                assert!(matches!(
+                    resp,
+                    NetdResp::Error {
+                        error: NetErrorKind::QuotaExceeded,
+                        ..
+                    }
+                ));
+            } else {
+                assert!(matches!(resp, NetdResp::Welcome { .. }));
+            }
+        }
+        assert_eq!(sessions.len(), MAX_CLIENTS);
+
+        // 3. Negotiated sessions survive HELLO_TIMEOUT, but idle control sessions expire at CONTROL_IDLE_TIMEOUT!
+        service_sessions(&mut sessions, &mut connector, t0 + HELLO_TIMEOUT);
+        assert_eq!(sessions.len(), MAX_CLIENTS);
+        service_sessions(&mut sessions, &mut connector, t0 + CONTROL_IDLE_TIMEOUT);
+        assert!(
+            sessions.is_empty(),
+            "idle negotiated control sessions must expire after CONTROL_IDLE_TIMEOUT"
+        );
     }
 
     #[test]

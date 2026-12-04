@@ -46,6 +46,7 @@ function rectsOverlap(a, b) {
 const make = (tag, cls) => { const el = document.createElement(tag); if (cls) el.className = cls; return el; };
 const controls = [['close', 'Close', '×'], ['minimize', 'Minimize', '−'], ['maximize', 'Maximize', '+']];
 const hostControl = el => el?.closest?.('nav, .picker, .titlebar button, .topbar, .sys-menu-popover, .cc-popover, .nc-popover, .cloud-panel-popover');
+const modalHostControl = el => el?.closest?.('.picker, .sys-menu-popover, .cc-popover, .nc-popover, .cloud-panel-popover');
 const utf8 = new TextEncoder();
 export class HostPresentationAdapter {
   constructor(root, transport) {
@@ -75,7 +76,7 @@ export class HostPresentationAdapter {
       }
     });
     window.addEventListener('message', e => {
-      if (e.origin !== location.origin || e.data !== 'close-game') return;
+      if (e.origin !== 'null' || e.data !== 'close-game') return;
       for (const s of this.surfaces.values()) {
         if (s.gameFrame?.contentWindow === e.source) {
           this.input({ op: 'chrome_action', surface_id: s.id, state: null });
@@ -163,7 +164,7 @@ export class HostPresentationAdapter {
       }
     });
   }
-  canPress(pressedAt) { return pressedAt > this.hostControlFocus && !hostControl(document.activeElement); }
+  canPress(pressedAt) { return pressedAt > this.hostControlFocus && !modalHostControl(document.activeElement); }
   surfaceOf(el) { return this.surfaces.get(Number(el?.closest?.('.surface')?.dataset.surfaceId)); }
   local(s, e) {
     const box = s.content.getBoundingClientRect();
@@ -177,7 +178,7 @@ export class HostPresentationAdapter {
   }
   release(e, canceled) {
     const p = this.press;
-    if (!p || p.pointer !== e.pointerId) return;
+    if (!p || p.pointer !== e.pointerId) return false;
     this.press = null;
     if (!canceled && this.tracking === e.pointerId) this.dropTarget(e, true);
     return this.input({ op: 'pointer_up', surface_id: p.s.id, pointer_id: e.pointerId, button: 0, canceled, ...this.local(p.s, e) });
@@ -187,23 +188,26 @@ export class HostPresentationAdapter {
     if (data.op === 'shortcut' && data.key === 'cancel' && this.drag) return this.end({ pointerId: this.drag.pointer }, true);
     if (data.op === 'shortcut' && data.key === 'lock') {
       window.dispatchEvent(new CustomEvent('os:lock-screen'));
-      return;
+      return true;
     }
     // Ignore stale async iframe pointer/focus messages while a host window drag is active so
     // an in-flight MessageChannel event cannot steal focus and cancel the drag lease.
-    if (this.drag && data.op !== 'pointer_up') return;
+    if (this.drag && data.op !== 'pointer_up') return false;
     if (data.op === 'pointer_down') {
-      if (this.press && this.press.pointer !== data.pointer_id) return;
+      if (this.press && this.press.pointer !== data.pointer_id) return false;
       this.press = { s, pointer: data.pointer_id };
       return this.input({ op: 'pointer_down', pointer_id: data.pointer_id, button: data.button, surface_id, hit_region: 'content', x: 0, y: 0, timestamp_ms: Date.now() });
     }
     if (data.op === 'pointer_move' || data.op === 'pointer_up') {
-      if (data.op === 'pointer_up' && data.lost && this.tracking === data.pointer_id) return;
+      if (data.op === 'pointer_up' && data.lost && this.tracking === data.pointer_id) return false;
       const box = s.frame.getBoundingClientRect();
       const e = { pointerId: data.pointer_id, clientX: box.left + data.x, clientY: box.top + data.y };
-      return data.op === 'pointer_up' ? this.release(e, data.canceled) : this.dropTarget(e, false);
+      if (data.op === 'pointer_up') return this.release(e, data.canceled);
+      if (this.tracking !== data.pointer_id && (!this.press || this.press.pointer !== data.pointer_id)) return false;
+      return this.dropTarget(e, false);
     }
     if (['key','paste','shortcut','focus_request'].includes(data.op)) return this.input({ ...data, surface_id });
+    return false;
   }
   input(event) { return this.transport.input(event); }
   focus(s) {
@@ -244,7 +248,11 @@ export class HostPresentationAdapter {
     for (const [key, label, glyph] of controls) {
       const button = make('button', 'tl tl-' + key); button.type = 'button'; button.textContent = glyph; button.setAttribute('aria-label', label);
       button.title = label; s.buttons.set(key, button);
-      button.onclick = () => this.input({ op: 'chrome_action', surface_id: id, state: key === 'close' ? null : key === 'minimize' ? 'minimized' : s.state === 'maximized' ? 'normal' : 'maximized' });
+      button.addEventListener('mousedown', e => { if (e.isTrusted && e.button === 0) e.preventDefault(); });
+      button.onclick = () => {
+        if (document.activeElement === button) button.blur();
+        this.input({ op: 'chrome_action', surface_id: id, state: key === 'close' ? null : key === 'minimize' ? 'minimized' : s.state === 'maximized' ? 'normal' : 'maximized' });
+      };
       lights.append(button);
     }
     const spacer = make('span', 'titlebar-spacer');
@@ -264,7 +272,6 @@ export class HostPresentationAdapter {
     for (const edge of ['n','s','e','w','ne','nw','se','sw']) { const handle = make('div', 'resize'); handle.dataset.edge = edge; s.element.append(handle); }
   }
   async map(cmd) {
-    if (cmd.compat_app != null) return;
     const id = cmd.surface_id, modal = ['lock','greeter'].includes(cmd.role);
     const element = make('section', 'surface'), content = make('div', 'content'), live = make('div', 'sr-only');
     element.dataset.surfaceId = id; element.dataset.role = cmd.role; element.dataset.pid = cmd.owner_pid;
@@ -361,10 +368,15 @@ export class HostPresentationAdapter {
       }
       if (s.controller.signal.aborted) { loader.remove(); return; }
       s.frame.title = s.titleText || 'Document'; content.append(s.frame);
-      if (this.active === id) this.focus(s);
+      const autoFocusIfUnclaimed = () => {
+        if (this.active !== id || s.controller.signal.aborted) return;
+        const activeSurf = this.surfaceOf(document.activeElement);
+        if (!activeSurf || activeSurf === s) this.focus(s);
+      };
+      autoFocusIfUnclaimed();
       s.frame.addEventListener('load', () => {
         loader.remove();
-        if (this.active === id && !s.controller.signal.aborted) this.focus(s);
+        autoFocusIfUnclaimed();
       }, { once: true, signal: s.controller.signal });
     } else this.canvas(s, cmd.generation, null);
   }
@@ -431,7 +443,7 @@ export class HostPresentationAdapter {
     if (!s?.gameFrame) return;
     const frame = s.gameFrame;
     s.gameFrame = null;
-    try { void frame.contentWindow?.signal?.dispose?.(); } catch {}
+    try { frame.contentWindow?.postMessage({ type: 'os-game-dispose' }, '*'); } catch {}
     frame.remove();
   }
   syncFilledState() {
@@ -600,6 +612,9 @@ export class HostPresentationAdapter {
         if (!url) return;
         const gf = document.createElement('iframe');
         gf.className = 'game-embed-frame';
+        gf.setAttribute('sandbox', 'allow-scripts');
+        gf.setAttribute('referrerpolicy', 'no-referrer');
+        gf.credentialless = true;
         gf.src = url;
         gf.title = cmd.title || cmd.entry;
         gf.allow = 'autoplay; fullscreen';

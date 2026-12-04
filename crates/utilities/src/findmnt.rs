@@ -860,4 +860,112 @@ cloud-public /mnt/public sharefs ro,nofail,_netdev 0 0
         assert_eq!(parsed["filesystems"][0]["source"], "UUID=abc-123");
         assert_eq!(parsed["filesystems"][0]["children"].as_array().unwrap().len(), 2);
     }
+
+    #[test]
+    fn findmnt_tab_file_type_filters_mountpoint_and_escaped_spaces() {
+        let fstab_with_spaces = "\
+UUID=root-1 / cowfs rw,relatime 0 1
+tmpfs /mnt/my\\040space tmpfs rw,nosuid 0 0
+tmpfs /mnt/my\\040space/sub overlay ro 0 0
+cloud-public /mnt/public sharefs ro,_netdev 0 0
+";
+        // `-F <file>` mode with escaped spaces + `-M` exact mountpoint + `-o TARGET,FSTYPE`.
+        let (out, code) = execute_with_mountinfo(
+            &s(&[
+                "-F",
+                "/etc/fstab.custom",
+                "-l",
+                "-n",
+                "-M",
+                "/mnt/my space",
+                "-o",
+                "TARGET,FSTYPE",
+            ]),
+            fstab_with_spaces,
+            Some("/"),
+            |_| None,
+        )
+        .expect("findmnt -F -M");
+        assert_eq!(code, 0);
+        assert_eq!(out, "/mnt/my space tmpfs\n");
+
+        // `-F` with `-r` (raw) escapes spaces as `\x20`!
+        let (raw, code) = execute_with_mountinfo(
+            &s(&[
+                "-F",
+                "/etc/fstab.custom",
+                "-r",
+                "-n",
+                "-t",
+                "tmpfs,overlay",
+                "-o",
+                "TARGET,FSTYPE",
+            ]),
+            fstab_with_spaces,
+            Some("/"),
+            |_| None,
+        )
+        .expect("findmnt -F -r -t");
+        assert_eq!(code, 0);
+        assert_eq!(
+            raw,
+            "/mnt/my\\x20space tmpfs\n/mnt/my\\x20space/sub overlay\n"
+        );
+
+        // Negative `-t` filter (`notmpfs,nooverlay`) excludes both types.
+        let (neg, code) = execute_with_mountinfo(
+            &s(&[
+                "-F",
+                "/etc/fstab.custom",
+                "-l",
+                "-n",
+                "-t",
+                "notmpfs,nooverlay",
+                "-o",
+                "FSTYPE",
+            ]),
+            fstab_with_spaces,
+            Some("/"),
+            |_| None,
+        )
+        .expect("findmnt negative -t");
+        assert_eq!(code, 0);
+        assert_eq!(neg, "cowfs\nsharefs\n");
+
+        // `-M` on stacked mounts returns the topmost visible mount.
+        let stacked_mi = "\
+1 1 0:1 / / rw - cowfs root rw
+2 1 0:2 / /srv ro - tmpfs lower ro
+3 2 0:3 / /srv rw - overlay upper rw
+";
+        let (top, code) = execute_with_mountinfo(
+            &s(&["-l", "-n", "-M", "/srv", "-o", "SOURCE,FSTYPE"]),
+            stacked_mi,
+            Some("/"),
+            |_| None,
+        )
+        .expect("stacked -M");
+        assert_eq!(code, 0);
+        assert_eq!(top, "upper overlay\n");
+
+        // Missing `-t` filter match exits 1.
+        let (empty, code) = execute_with_mountinfo(
+            &s(&["-F", "/etc/fstab.custom", "-t", "ext4"]),
+            fstab_with_spaces,
+            Some("/"),
+            |_| None,
+        )
+        .expect("miss -t");
+        assert_eq!(code, 1);
+        assert!(empty.is_empty());
+
+        // Real filesystem `-F <path>` through `run()` reads the specified file cleanly.
+        let tmp_fstab =
+            std::env::temp_dir().join(format!("os-findmnt-test-{}.fstab", std::process::id()));
+        std::fs::write(&tmp_fstab, fstab_with_spaces).unwrap();
+        let path_str = tmp_fstab.to_string_lossy().into_owned();
+        assert_eq!(run(&s(&["-F", &path_str, "-M", "/mnt/my space", "-n"])), 0);
+        assert_eq!(run(&s(&["-F", &path_str, "-M", "/mnt/does-not-exist", "-n"])), 1);
+        let _ = std::fs::remove_file(&tmp_fstab);
+    }
 }

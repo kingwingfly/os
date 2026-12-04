@@ -446,6 +446,13 @@ async function sockRequest(process, args) {
   if (!k) throw { errno: 'ENOSYS' };
   const { op } = args;
   const hostOwner = (HOST_LOCK_BIT | process.pid) | 0;
+  const peerCred = () => {
+    const cred = k.sock_peercred(process.pid, args.sockId);
+    if (!cred || typeof cred !== 'object' || ![cred.pid, cred.uid, cred.gid].every(id => Number.isSafeInteger(id) && id >= 0 && id <= 0xffffffff)) {
+      throw { errno: 'EIO', detail: 'Invalid socket peer credentials' };
+    }
+    return cred;
+  };
   const releaseInflightPipe = p => {
     const entry = arenaPipes.get(p.slot);
     if (entry && entry.gen === p.gen) {
@@ -692,23 +699,20 @@ async function sockRequest(process, args) {
           const ring = new ArenaRing(sockArena, rxSlot.slot, rxSlot.gen, hostOwner, sockNotify);
           if (!ring.lock(HDR_RD_LOCK)) return { wouldBlock: true, lockBusy: true };
           try {
-            const safePeerCred = () => {
-              try { return k.sock_peercred(process.pid, args.sockId); } catch { return { pid: 0, uid: 0, gid: 0 }; }
-            };
             if (!ring.alive || ring.rdClosed) {
-              return { data: '', reportedLen: 0, fds: [], peerCred: safePeerCred(), flags: 0 };
+              return { data: '', reportedLen: 0, fds: [], peerCred: peerCred(), flags: 0 };
             }
             const tail = ring.tailOffset;
             const queued = ring.queued;
             if (queued === 0) {
               if (ring.wrClosed) {
-                return { data: '', reportedLen: 0, fds: [], peerCred: safePeerCred(), flags: 0 };
+                return { data: '', reportedLen: 0, fds: [], peerCred: peerCred(), flags: 0 };
               }
               return { wouldBlock: true };
             }
             const bufLen = args.bufLen ?? 0;
             if (bufLen === 0) {
-              return { data: '', reportedLen: 0, fds: [], peerCred: safePeerCred(), flags: 0 };
+              return { data: '', reportedLen: 0, fds: [], peerCred: peerCred(), flags: 0 };
             }
             const res = await k.sock_recvmsg(process.pid, args.sockId, JSON.stringify({
               bufLen,
@@ -749,7 +753,7 @@ async function sockRequest(process, args) {
       return res;
     }
     case 'peercred':
-      return k.sock_peercred(process.pid, args.sockId);
+      return peerCred();
     case 'getsockname':
       return { path: k.sock_getsockname(process.pid, args.sockId) };
     case 'getpeername':

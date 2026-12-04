@@ -23,9 +23,9 @@ use cowtree::archive::ArchiveReader;
 use cowtree::stream::STREAM_CHUNK_BYTES;
 use cowtree::{
     COWFS_FORMAT_VERSION, Digest, EXTENT_MAX_BYTES, HeadStore, KIND_DIR_INDEX, KIND_DIR_ITEM,
-    KIND_EXTENT_DATA, KIND_INODE_ITEM, KIND_ORPHAN_ITEM, KIND_RAW_BLOCK_META, Node, PackId,
-    PackStore, RAW_BLOCK_INO, ROOT_FEATURE_RAW_BLOCK, RawVolumeMeta, RootObject, TreeKey,
-    digest_to_hex, verify_block_digest,
+    KIND_EXTENT_DATA, KIND_INODE_ITEM, KIND_INODE_REF, KIND_ORPHAN_ITEM, KIND_RAW_BLOCK_META,
+    KIND_XATTR_ITEM, Node, PackId, PackStore, RAW_BLOCK_INO, ROOT_FEATURE_RAW_BLOCK, RawVolumeMeta,
+    RootObject, TreeKey, digest_to_hex, verify_block_digest,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -439,6 +439,10 @@ async fn verify_tree_structure<H: HeadStore>(
                 entries.last().map(|e| &e.key),
             ),
         };
+        // The allocator's exclusive upper bound cannot represent an inode after u64::MAX.
+        if last.is_some_and(|key| key.ino == u64::MAX) {
+            return Err(Errno::EIO);
+        }
         if lo.as_ref().is_some_and(|bound| Some(bound) != first)
             || hi
                 .as_ref()
@@ -647,6 +651,29 @@ async fn verify_subvol<H: HeadStore, P: PackStore>(
     if inode(ROOT_INO).await?.file_type != FileType::Dir {
         return Err(Errno::EIO);
     }
+    // Keys for each inode are contiguous, including across scan pages. Keep
+    // only that inode's counters while checking both directions of each link,
+    // plus every live directory's unique parent link for root-reachability / cycle detection.
+    let mut current: Option<(u64, InodeItem)> = None;
+    let mut refs = 0u32;
+    let mut subdirs = 0u32;
+    let mut extent_end = 0u64;
+    let mut live_dirs: HashSet<u64> = HashSet::new();
+    let mut dir_parent: HashMap<u64, u64> = HashMap::new();
+    let check_links = |ino: u64, item: &InodeItem, refs: u32, subdirs: u32| -> Result<()> {
+        let expected = if item.file_type == FileType::Dir && item.nlink != 0 {
+            if refs != u32::from(ino != ROOT_INO) {
+                return Err(Errno::EIO);
+            }
+            subdirs.checked_add(2).ok_or(Errno::EIO)?
+        } else {
+            refs
+        };
+        if item.nlink != expected {
+            return Err(Errno::EIO);
+        }
+        Ok(())
+    };
     let mut start = TreeKey::ino_start(0);
     let end = TreeKey::new(u64::MAX, u8::MAX, vec![]);
     loop {
@@ -655,12 +682,57 @@ async fn verify_subvol<H: HeadStore, P: PackStore>(
         start = last.clone();
         start.tail.push(0);
         for (key, value) in page {
+            if key.ino != 0 && current.as_ref().is_none_or(|(ino, _)| *ino != key.ino) {
+                if let Some((ino, prev)) = current.take() {
+                    check_links(ino, &prev, refs, subdirs)?;
+                }
+                if key.kind != KIND_INODE_ITEM {
+                    return Err(Errno::EIO);
+                }
+                let item = InodeItem::decode(&value)?;
+                if item.nlink == 0
+                    && tree
+                        .get(&root_digest, &TreeKey::orphan_item(key.ino))
+                        .await?
+                        .is_none()
+                {
+                    return Err(Errno::EIO);
+                }
+                if item.file_type == FileType::Dir && item.nlink != 0 {
+                    live_dirs.insert(key.ino);
+                }
+                current = Some((key.ino, item));
+                refs = 0;
+                subdirs = 0;
+                extent_end = 0;
+            }
+            if key.ino == 0 && key.kind != KIND_ORPHAN_ITEM {
+                return Err(Errno::EIO);
+            }
             match key.kind {
                 KIND_INODE_ITEM => {
-                    InodeItem::decode(&value)?;
                     if !key.tail.is_empty() || key.ino >= next_ino {
                         return Err(Errno::EIO);
                     }
+                }
+                KIND_INODE_REF => {
+                    let (parent, name) = key.tail_inode_ref().ok_or(Errno::EIO)?;
+                    let raw = tree
+                        .get(&root_digest, &TreeKey::dir_item(parent, name))
+                        .await?
+                        .ok_or(Errno::EIO)?;
+                    if !value.is_empty() || DirItemValue::decode(&raw)?.child_ino != key.ino {
+                        return Err(Errno::EIO);
+                    }
+                    if let Some((cur_ino, ref cur_item)) = current
+                        && cur_ino == key.ino
+                        && cur_item.file_type == FileType::Dir
+                        && cur_item.nlink != 0
+                        && dir_parent.insert(key.ino, parent).is_some()
+                    {
+                        return Err(Errno::EIO);
+                    }
+                    refs = refs.checked_add(1).ok_or(Errno::EIO)?;
                 }
                 KIND_DIR_ITEM => {
                     let item = DirItemValue::decode(&value)?;
@@ -670,6 +742,25 @@ async fn verify_subvol<H: HeadStore, P: PackStore>(
                         .ok_or(Errno::EIO)?;
                     let idx = DirIndexValue::decode(&index)?;
                     let child = inode(item.child_ino).await?;
+                    let parent = &current.as_ref().ok_or(Errno::EIO)?.1;
+                    if parent.file_type != FileType::Dir
+                        || parent.nlink == 0
+                        || item.child_ino == ROOT_INO
+                        || item.child_ino == key.ino
+                        || vfs::check_component(&idx.name).is_err()
+                        || tree
+                            .get(
+                                &root_digest,
+                                &TreeKey::inode_ref(item.child_ino, key.ino, &idx.name),
+                            )
+                            .await?
+                            .is_none()
+                    {
+                        return Err(Errno::EIO);
+                    }
+                    if child.file_type == FileType::Dir {
+                        subdirs = subdirs.checked_add(1).ok_or(Errno::EIO)?;
+                    }
                     if idx.name.as_bytes() != key.tail
                         || idx.child_ino != item.child_ino
                         || idx.child_gen != item.child_gen
@@ -712,11 +803,22 @@ async fn verify_subvol<H: HeadStore, P: PackStore>(
                     report.orphan_inodes += 1;
                 }
                 KIND_EXTENT_DATA => {
+                    let owner = &current.as_ref().ok_or(Errno::EIO)?.1;
+                    let off = key.tail_u64().ok_or(Errno::EIO)?;
+                    let extent = ExtentDataValue::decode(&value)?;
+                    if owner.file_type != FileType::File
+                        || off < extent_end
+                        || extent.byte_len() == 0
+                    {
+                        return Err(Errno::EIO);
+                    }
+                    extent_end = off.checked_add(extent.byte_len()).ok_or(Errno::EIO)?;
+                    // Out-of-line extents cover allocated blocks, including padding past EOF.
                     if let ExtentDataValue::Extent {
                         len,
                         digest,
                         block_offset,
-                    } = ExtentDataValue::decode(&value)?
+                    } = extent
                     {
                         let backing_len = if let Some(&cached) = verified_blocks.get(&digest) {
                             cached
@@ -744,11 +846,50 @@ async fn verify_subvol<H: HeadStore, P: PackStore>(
                     }
                     report.extents_verified += 1;
                 }
-                _ => {}
+                KIND_XATTR_ITEM => {}
+                _ => return Err(Errno::EIO),
             }
             if report.errors.len() >= 32 {
                 return Ok(());
             }
+        }
+    }
+    if let Some((ino, item)) = current {
+        check_links(ino, &item, refs, subdirs)?;
+    }
+    // Verify every live non-orphan directory reaches `ROOT_INO` (rejects disconnected
+    // directory cycles of any length, `KERNEL2-P2-11`).
+    if !live_dirs.contains(&ROOT_INO) {
+        return Err(Errno::EIO);
+    }
+    let mut reach_state: HashMap<u64, u8> = HashMap::with_capacity(live_dirs.len());
+    reach_state.insert(ROOT_INO, 2);
+    let mut path = Vec::new();
+    for &start_ino in &live_dirs {
+        if reach_state.get(&start_ino).copied() == Some(2) {
+            continue;
+        }
+        path.clear();
+        let mut cur = start_ino;
+        loop {
+            match reach_state.get(&cur).copied() {
+                Some(2) => break,
+                Some(1) => return Err(Errno::EIO), // Disconnected cycle detected!
+                _ => {
+                    reach_state.insert(cur, 1);
+                    path.push(cur);
+                    let Some(&parent) = dir_parent.get(&cur) else {
+                        return Err(Errno::EIO);
+                    };
+                    if !live_dirs.contains(&parent) {
+                        return Err(Errno::EIO);
+                    }
+                    cur = parent;
+                }
+            }
+        }
+        for node in &path {
+            reach_state.insert(*node, 2);
         }
     }
     Ok(())
@@ -824,5 +965,110 @@ async fn verify_extent_block<H: HeadStore, P: PackStore>(
             ));
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use abi::fs::Timespec;
+    use cowtree::memory::{MemoryHeadStore, MemoryPackStore};
+    use cowtree::{Arena, ArenaConfig, CowTree, TreeOverlay};
+
+    #[test]
+    fn fsck_rejects_disconnected_directory_cycle() {
+        vfs::now_or_never(async {
+            let hs = MemoryHeadStore::new();
+            let ps = MemoryPackStore::new();
+            let now = Timespec { sec: 10, nsec: 0 };
+
+            // Build a valid root inode (1) plus a detached 2-directory cycle (10 <-> 11)
+            // whose local nlink (3), DIR_ITEM, DIR_INDEX, and INODE_REF invariants all pass!
+            let mut ov = TreeOverlay::new();
+            let mk_dir = |nlink: u32| {
+                InodeItem {
+                    file_type: FileType::Dir,
+                    mode: 0o755,
+                    nlink,
+                    uid: 0,
+                    gid: 0,
+                    size: 4096,
+                    generation: 1,
+                    rdev: None,
+                    symlink_target: None,
+                    atime: now,
+                    mtime: now,
+                    ctime: now,
+                    next_dir_index: 2,
+                    acl_present: false,
+                    default_acl_present: false,
+                }
+                .encode()
+            };
+            ov.put(TreeKey::inode_item(ROOT_INO), mk_dir(2));
+            ov.put(TreeKey::inode_item(10), mk_dir(3));
+            ov.put(TreeKey::inode_item(11), mk_dir(3));
+
+            let add_edge = |ov: &mut TreeOverlay, parent: u64, child: u64, name: &str| {
+                ov.put(
+                    TreeKey::dir_item(parent, name),
+                    DirItemValue {
+                        child_ino: child,
+                        child_gen: 1,
+                        file_type: FileType::Dir,
+                        dir_index: 1,
+                    }
+                    .encode(),
+                );
+                ov.put(
+                    TreeKey::dir_index(parent, 1),
+                    DirIndexValue {
+                        child_ino: child,
+                        child_gen: 1,
+                        file_type: FileType::Dir,
+                        name: name.into(),
+                    }
+                    .encode(),
+                );
+                ov.put(TreeKey::inode_ref(child, parent, name), Vec::new());
+            };
+            add_edge(&mut ov, 10, 11, "b");
+            add_edge(&mut ov, 11, 10, "a");
+
+            let (empty_digest, empty_bytes) = Node::Leaf { entries: Vec::new() }.encode().unwrap();
+            hs.stage_objects(&[(empty_digest, empty_bytes)], &[], &[], now)
+                .await
+                .unwrap();
+
+            let arena = std::cell::RefCell::new(Arena::new(ArenaConfig::fixed_32mib()));
+            let tree = CowTree::new(&hs, &arena);
+            let ops = ov.take_sorted_ops();
+            let (sv_root, mut new_nodes) = tree.apply_batch(&empty_digest, &ops).await.unwrap();
+            let mut subvols = std::collections::BTreeMap::new();
+            subvols.insert("default".to_string(), sv_root);
+            let root_obj = RootObject {
+                format_version: cowtree::COWFS_FORMAT_VERSION,
+                features: 0,
+                volume_uuid: "cycle-vol".into(),
+                subvols,
+                next_ino: 12,
+                generation: 1,
+                parent_root: None,
+                allocated_bytes: 0,
+                inode_count: 3,
+            };
+            let (root_digest, root_bytes) = root_obj.encode().unwrap();
+            new_nodes.push((root_digest, root_bytes));
+            hs.stage_objects(&new_nodes, &[], &[], now).await.unwrap();
+
+            let report = verify_root_reachable(&hs, &ps, "cycle-vol", 1, root_digest)
+                .await
+                .unwrap();
+            assert!(
+                !report.ok,
+                "disconnected directory cycle must fail fsck: {report:?}"
+            );
+        })
+        .unwrap();
     }
 }

@@ -25,7 +25,7 @@ struct GrantedTicket {
     range: LockRange,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct InodeLocks {
     held: Vec<Held>,
     waits: Vec<WaitEntry>,
@@ -363,7 +363,7 @@ impl LockManager {
                     .any(|h| h.owner == open_id && h.family == LockFamily::Flock && h.kind != kind)
             })
         {
-            let _ = sys::flock_fd(fd, libc::LOCK_UN);
+            sys::flock_fd(fd, libc::LOCK_UN)?;
             if let Some(il) = self.inodes.get_mut(&ino) {
                 il.carve(open_id, LockFamily::Flock, LockRange::WHOLE);
             }
@@ -486,7 +486,7 @@ impl LockManager {
                     .cloned()
             })
         {
-            let _ = sys::flock_fd(fd, libc::LOCK_UN);
+            sys::flock_fd(fd, libc::LOCK_UN)?;
             let il = self.inodes.get_mut(&ino).expect("inode");
             il.cut_held(open_id, LockFamily::Flock, LockRange::WHOLE);
             il.displaced.push(Displaced {
@@ -610,15 +610,13 @@ impl LockManager {
     pub fn cancel_lock(
         &mut self,
         open_id: u64,
-        fd: Option<BorrowedFd<'_>>,
+        fd: BorrowedFd<'_>,
         ticket: &str,
     ) -> Result<(), Errno> {
         if ticket.is_empty() || ticket.len() > 128 {
             return Err(Errno::EINVAL);
         }
         let key = (open_id, ticket.to_owned());
-        self.cancelled.insert(key);
-
         let target_inos: Vec<u64> = self
             .inodes
             .iter()
@@ -647,14 +645,11 @@ impl LockManager {
             let Some(il) = self.inodes.get_mut(&ino) else {
                 continue;
             };
-            il.granted
-                .retain(|g| !(g.owner == open_id && g.ticket == ticket));
             let wait_pos = il
                 .waits
                 .iter()
                 .position(|w| w.lock.owner == open_id && w.ticket == ticket);
-            let wait_family = wait_pos.map(|pos| il.waits.remove(pos).lock.family);
-
+            let wait_family = wait_pos.map(|idx| il.waits[idx].lock.family);
             let active_family = il
                 .held
                 .iter()
@@ -666,25 +661,36 @@ impl LockManager {
                 .find(|d| d.lock.owner == open_id && d.ticket == ticket)
                 .map(|d| d.lock.family);
             let Some(family) = active_family.or(displaced_family).or(wait_family) else {
+                il.granted
+                    .retain(|g| !(g.owner == open_id && g.ticket == ticket));
                 self.cleanup_empty_inode(ino);
                 continue;
             };
+            // Always compute the desired cancellation state on a staged clone for BOTH Flock and
+            // POSIX locks so fallible host syscalls can NEVER leave in-memory held ranges or
+            // tickets out of sync with the host kernel (`BOOT-R2-P1-18`).
+            let mut planned = il.clone();
+            planned
+                .granted
+                .retain(|g| !(g.owner == open_id && g.ticket == ticket));
+            if let Some(pos) = wait_pos {
+                planned.waits.remove(pos);
+            }
+            let before = owner_family_locks(&planned.held, open_id, family);
 
-            let before = owner_family_locks(&il.held, open_id, family);
-
-            let (active, keep_held): (Vec<_>, Vec<_>) = std::mem::take(&mut il.held)
+            let (active, keep_held): (Vec<_>, Vec<_>) = std::mem::take(&mut planned.held)
                 .into_iter()
                 .partition(|l| l.owner == open_id && l.ticket.as_deref() == Some(ticket));
-            il.held = keep_held;
+            planned.held = keep_held;
 
             let (own_displaced, other_displaced): (Vec<_>, Vec<_>) =
-                std::mem::take(&mut il.displaced)
+                std::mem::take(&mut planned.displaced)
                     .into_iter()
                     .partition(|d| d.lock.owner == open_id && d.ticket == ticket);
 
             // Splice this cancelled ticket out of any later ticket's displacement chain so
             // cancelling tickets in any order converges cleanly.
-            il.displaced = other_displaced
+            planned.displaced = other_displaced
                 .into_iter()
                 .flat_map(|d| {
                     if d.lock.owner == open_id && d.lock.ticket.as_deref() == Some(ticket) {
@@ -721,7 +727,7 @@ impl LockManager {
                             ..prior.lock.clone()
                         };
                         let mut uncontested = vec![overlap];
-                        for other in &il.held {
+                        for other in &planned.held {
                             if other.conflicts(&candidate) {
                                 uncontested = uncontested
                                     .into_iter()
@@ -731,13 +737,13 @@ impl LockManager {
                         }
                         let contested = subtract_ranges(&[overlap], &uncontested);
                         for range in uncontested {
-                            il.insert_held(Held {
+                            planned.insert_held(Held {
                                 range,
                                 ..prior.lock.clone()
                             });
                         }
                         for range in contested {
-                            il.insert_held(Held {
+                            planned.insert_held(Held {
                                 range,
                                 ticket: prior.lock.ticket.clone(),
                                 ..granted.clone()
@@ -747,25 +753,49 @@ impl LockManager {
                 }
             } else if family == LockFamily::Flock
                 && wait_family == Some(LockFamily::Flock)
-                && !il
+                && !planned
                     .held
                     .iter()
                     .any(|h| h.owner == open_id && h.family == LockFamily::Flock)
             {
-                // A pending `flock(2)` conversion dropped the descriptor's prior flock before
-                // waiting; cancelling it restores the displaced flock if uncontended.
+                // Let the host confirm whether the displaced flock can actually be restored.
                 for prior in &own_displaced {
-                    if !il.held.iter().any(|h| h.conflicts(&prior.lock)) {
-                        il.insert_held(prior.lock.clone());
-                    }
+                    planned.insert_held(prior.lock.clone());
                 }
             }
 
-            if let Some(fd) = fd {
-                sync_host_diff(fd, il, open_id, family, &before)?;
+            if family == LockFamily::Flock {
+                let mut lost = false;
+                let result = reconcile_flock(
+                    &mut planned,
+                    open_id,
+                    before.first().map(|(k, _)| *k),
+                    |op| sys::flock_fd(fd, op),
+                    &mut lost,
+                );
+                if result.is_ok() || lost {
+                    *il = planned;
+                }
+                if lost && result.is_err() {
+                    self.cancelled.insert(key);
+                    self.cleanup_empty_inode(ino);
+                    return result;
+                }
+                result?;
+            } else {
+                reconcile_posix_diff(
+                    il,
+                    &mut planned,
+                    open_id,
+                    &before,
+                    |kind, seg| sys::ofd_setlk(fd, kind, seg),
+                    |kind, seg| sys::ofd_getlk(fd, kind, seg),
+                )?;
+                *il = planned;
             }
             self.cleanup_empty_inode(ino);
         }
+        self.cancelled.insert(key);
         Ok(())
     }
 
@@ -835,118 +865,180 @@ impl LockManager {
     }
 }
 
-fn sync_host_diff(
-    fd: BorrowedFd<'_>,
+fn reconcile_flock(
     il: &mut InodeLocks,
-    open_id: u64,
-    family: LockFamily,
-    before: &[(LockKind, LockRange)],
+    owner: u64,
+    before: Option<LockKind>,
+    mut flock: impl FnMut(i32) -> Result<(), Errno>,
+    lost: &mut bool,
 ) -> Result<(), Errno> {
-    let after = owner_family_locks(&il.held, open_id, family);
-    match family {
-        LockFamily::Flock => {
-            let before_kind = before.first().map(|(k, _)| *k);
-            let after_kind = after.first().map(|(k, _)| *k);
-            if before_kind == after_kind {
-                return Ok(());
-            }
-            let Some(target) = after_kind else {
-                return sys::flock_fd(fd, libc::LOCK_UN);
-            };
-            match sys::flock_fd(fd, flock_op(target) | libc::LOCK_NB) {
-                Ok(()) => Ok(()),
-                Err(Errno::EAGAIN) => {
-                    // Linux flock drops any existing flock on the open description before checking
-                    // LOCK_NB; if restoring an Exclusive lock over a Shared downgrade hits an
-                    // external reader, re-acquire Shared rather than dropping all protection.
-                    il.held
-                        .retain(|h| !(h.owner == open_id && h.family == LockFamily::Flock));
-                    if before_kind == Some(LockKind::Shared)
-                        && target == LockKind::Exclusive
-                        && sys::flock_fd(fd, libc::LOCK_SH | libc::LOCK_NB).is_ok()
-                    {
-                        il.insert_held(Held {
-                            owner: open_id,
-                            family: LockFamily::Flock,
-                            kind: LockKind::Shared,
-                            range: LockRange::WHOLE,
-                            ticket: None,
-                        });
-                    }
-                    Ok(())
-                }
-                Err(other) => Err(other),
+    let after = il
+        .held
+        .iter()
+        .find(|h| h.owner == owner && h.family == LockFamily::Flock)
+        .map(|h| h.kind);
+    if before == after {
+        return Ok(());
+    }
+    let Some(target) = after else {
+        return flock(libc::LOCK_UN);
+    };
+    match flock(flock_op(target) | libc::LOCK_NB) {
+        Err(Errno::EAGAIN) => {
+            // A conflicting kernel conversion has already released the old lock.
+            il.carve(owner, LockFamily::Flock, LockRange::WHOLE);
+            *lost = true;
+            if before == Some(LockKind::Shared) && target == LockKind::Exclusive {
+                flock(libc::LOCK_SH | libc::LOCK_NB)?;
+                il.insert_held(Held {
+                    owner,
+                    family: LockFamily::Flock,
+                    kind: LockKind::Shared,
+                    range: LockRange::WHOLE,
+                    ticket: None,
+                });
+                Ok(())
+            } else {
+                Err(Errno::EAGAIN)
             }
         }
-        LockFamily::Posix => {
-            let before_ranges: Vec<LockRange> = before.iter().map(|(_, r)| *r).collect();
-            let after_ranges: Vec<LockRange> = after.iter().map(|(_, r)| *r).collect();
+        result => result,
+    }
+}
 
-            for unlock_seg in subtract_ranges(&before_ranges, &after_ranges) {
-                sys::ofd_setlk(fd, None, unlock_seg)?;
-            }
+/// Apply POSIX OFD diff from `before` (`live`) toward `planned`, committing ONLY each
+/// host-confirmed kernel transition onto `live` immediately so partial non-contention errors
+/// leave `live` accurately reflecting the host kernel's real OFD locks and keep the unapplied
+/// ranges and cancellation ticket retryable (`BOOT-R2-P1-18`).
+fn reconcile_posix_diff(
+    live: &mut InodeLocks,
+    planned: &mut InodeLocks,
+    open_id: u64,
+    before: &[(LockKind, LockRange)],
+    mut setlk: impl FnMut(Option<LockKind>, LockRange) -> Result<(), Errno>,
+    mut getlk: impl FnMut(LockKind, LockRange) -> Result<Option<(LockKind, LockRange, i32)>, Errno>,
+) -> Result<(), Errno> {
+    let after = owner_family_locks(&planned.held, open_id, LockFamily::Posix);
+    let before_ranges: Vec<LockRange> = before.iter().map(|(_, r)| *r).collect();
+    let after_ranges: Vec<LockRange> = after.iter().map(|(_, r)| *r).collect();
 
-            for (ak, ar) in &after {
-                let already_same: Vec<LockRange> = before
-                    .iter()
-                    .filter(|(bk, _)| bk == ak)
-                    .map(|(_, br)| *br)
-                    .collect();
-                for seg in subtract_ranges(&[*ar], &already_same) {
-                    apply_posix_segment_checked(fd, il, open_id, before, *ak, seg, 0)?;
-                }
-            }
-            Ok(())
+    for unlock_seg in subtract_ranges(&before_ranges, &after_ranges) {
+        setlk(None, unlock_seg)?;
+        live.cut_held(open_id, LockFamily::Posix, unlock_seg);
+    }
+
+    for (ak, ar) in &after {
+        let already_same: Vec<LockRange> = before
+            .iter()
+            .filter(|(bk, _)| bk == ak)
+            .map(|(_, br)| *br)
+            .collect();
+        for seg in subtract_ranges(&[*ar], &already_same) {
+            apply_posix_segment_staged(
+                &mut setlk,
+                &mut getlk,
+                live,
+                planned,
+                open_id,
+                before,
+                *ak,
+                seg,
+                0,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn commit_confirmed_posix_range(
+    live: &mut InodeLocks,
+    planned: &InodeLocks,
+    open_id: u64,
+    target_kind: LockKind,
+    seg: LockRange,
+) {
+    live.cut_held(open_id, LockFamily::Posix, seg);
+    let restored: Vec<Held> = planned
+        .held
+        .iter()
+        .filter(|h| h.owner == open_id && h.family == LockFamily::Posix && h.kind == target_kind)
+        .filter_map(|h| {
+            intersection(h.range, seg).map(|range| Held {
+                range,
+                ..h.clone()
+            })
+        })
+        .collect();
+    if restored.is_empty() {
+        live.insert_held(Held {
+            owner: open_id,
+            family: LockFamily::Posix,
+            kind: target_kind,
+            range: seg,
+            ticket: None,
+        });
+    } else {
+        for h in restored {
+            live.insert_held(h);
         }
     }
 }
 
-fn apply_posix_segment_checked(
-    fd: BorrowedFd<'_>,
-    il: &mut InodeLocks,
+#[allow(clippy::too_many_arguments)]
+fn apply_posix_segment_staged(
+    setlk: &mut impl FnMut(Option<LockKind>, LockRange) -> Result<(), Errno>,
+    getlk: &mut impl FnMut(LockKind, LockRange) -> Result<Option<(LockKind, LockRange, i32)>, Errno>,
+    live: &mut InodeLocks,
+    planned: &mut InodeLocks,
     open_id: u64,
     before: &[(LockKind, LockRange)],
     target_kind: LockKind,
     seg: LockRange,
     depth: usize,
 ) -> Result<(), Errno> {
-    match sys::ofd_setlk(fd, Some(target_kind), seg) {
-        Ok(()) => Ok(()),
-        Err(Errno::EAGAIN) if depth < 64 => {
-            match sys::ofd_getlk(fd, target_kind, seg)? {
-                None => match sys::ofd_setlk(fd, Some(target_kind), seg) {
-                    Ok(()) => Ok(()),
-                    Err(Errno::EAGAIN) => {
-                        reconcile_posix_conflict_to_before(il, open_id, before, seg);
-                        Ok(())
-                    }
-                    Err(other) => Err(other),
-                },
-                Some((_ckind, crange, _lpid)) => {
-                    let Some(hit) = intersection(seg, crange) else {
-                        reconcile_posix_conflict_to_before(il, open_id, before, seg);
-                        return Ok(());
-                    };
-                    for rem in seg.minus(hit).into_iter().flatten() {
-                        apply_posix_segment_checked(
-                            fd,
-                            il,
-                            open_id,
-                            before,
-                            target_kind,
-                            rem,
-                            depth + 1,
-                        )?;
-                    }
-                    // Linux F_OFD_SETLK preserves the prior lock atomically on conflict; reflect
-                    // the unupgraded `before` state on `hit` rather than claiming `target_kind`.
-                    reconcile_posix_conflict_to_before(il, open_id, before, hit);
+    match setlk(Some(target_kind), seg) {
+        Ok(()) => {
+            commit_confirmed_posix_range(live, planned, open_id, target_kind, seg);
+            Ok(())
+        }
+        Err(Errno::EAGAIN) if depth < 64 => match getlk(target_kind, seg)? {
+            None => match setlk(Some(target_kind), seg) {
+                Ok(()) => {
+                    commit_confirmed_posix_range(live, planned, open_id, target_kind, seg);
                     Ok(())
                 }
+                Err(Errno::EAGAIN) => {
+                    reconcile_posix_conflict_to_before(planned, open_id, before, seg);
+                    Ok(())
+                }
+                Err(other) => Err(other),
+            },
+            Some((_ckind, crange, _lpid)) => {
+                let Some(hit) = intersection(seg, crange) else {
+                    reconcile_posix_conflict_to_before(planned, open_id, before, seg);
+                    return Ok(());
+                };
+                for rem in seg.minus(hit).into_iter().flatten() {
+                    apply_posix_segment_staged(
+                        setlk,
+                        getlk,
+                        live,
+                        planned,
+                        open_id,
+                        before,
+                        target_kind,
+                        rem,
+                        depth + 1,
+                    )?;
+                }
+                // Linux F_OFD_SETLK preserves the prior lock atomically on conflict; reflect
+                // the unupgraded `before` state on `hit` rather than claiming `target_kind`.
+                reconcile_posix_conflict_to_before(planned, open_id, before, hit);
+                Ok(())
             }
-        }
+        },
         Err(Errno::EAGAIN) => {
-            reconcile_posix_conflict_to_before(il, open_id, before, seg);
+            reconcile_posix_conflict_to_before(planned, open_id, before, seg);
             Ok(())
         }
         Err(other) => Err(other),
@@ -989,5 +1081,167 @@ fn host_unlock(fd: BorrowedFd<'_>, family: LockFamily, range: LockRange) -> Resu
     match family {
         LockFamily::Flock => sys::flock_fd(fd, libc::LOCK_UN),
         LockFamily::Posix => sys::ofd_setlk(fd, None, range),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    #[test]
+    fn failed_host_unlock_keeps_held_flock_and_ticket() {
+        let fd = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH)
+            .open("/")
+            .unwrap();
+        let mut manager = LockManager::new();
+        manager.inodes.entry(1).or_default().held.push(Held {
+            owner: 7,
+            family: LockFamily::Flock,
+            range: LockRange::WHOLE,
+            kind: LockKind::Shared,
+            ticket: Some("t".into()),
+        });
+        let spec = LockSpec {
+            family: LockFamily::Flock,
+            kind: LockKind::Exclusive,
+            range: LockRange::WHOLE,
+        };
+        assert!(
+            manager
+                .try_lock(1, 7, Access::ReadWrite, fd.as_fd(), spec)
+                .is_err()
+        );
+        assert!(manager.cancel_lock(7, fd.as_fd(), "t").is_err());
+        assert_eq!(manager.inodes[&1].held[0].ticket.as_deref(), Some("t"));
+        assert!(!manager.cancelled.contains(&(7, "t".into())));
+    }
+
+    #[test]
+    fn failed_shared_reacquisition_reports_loss() {
+        let mut planned = InodeLocks::default();
+        planned.held.push(Held {
+            owner: 1,
+            family: LockFamily::Flock,
+            kind: LockKind::Exclusive,
+            range: LockRange::WHOLE,
+            ticket: None,
+        });
+        let mut lost = false;
+        let result = reconcile_flock(
+            &mut planned,
+            1,
+            Some(LockKind::Shared),
+            |op| {
+                if op & libc::LOCK_SH != 0 {
+                    Err(Errno::EIO)
+                } else {
+                    Err(Errno::EAGAIN)
+                }
+            },
+            &mut lost,
+        );
+        assert_eq!(result, Err(Errno::EIO));
+        assert!(lost && planned.held.is_empty());
+    }
+
+    #[test]
+    fn failed_posix_cancel_keeps_unapplied_ranges_and_ticket_retryable() {
+        // 1. O_PATH fd fails F_OFD_SETLK with EBADF -> live POSIX state and ticket stay intact!
+        let fd = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH)
+            .open("/")
+            .unwrap();
+        let mut manager = LockManager::new();
+        let r1 = LockRange::new(0, Some(10)).unwrap();
+        let r2 = LockRange::new(20, Some(30)).unwrap();
+        {
+            let il = manager.inodes.entry(1).or_default();
+            il.held.push(Held {
+                owner: 7,
+                family: LockFamily::Posix,
+                range: r1,
+                kind: LockKind::Exclusive,
+                ticket: Some("t-posix".into()),
+            });
+            il.held.push(Held {
+                owner: 7,
+                family: LockFamily::Posix,
+                range: r2,
+                kind: LockKind::Shared,
+                ticket: Some("t-posix".into()),
+            });
+            il.displaced.push(Displaced {
+                ticket: "t-posix".into(),
+                lock: Held {
+                    owner: 7,
+                    family: LockFamily::Posix,
+                    range: r2,
+                    kind: LockKind::Exclusive,
+                    ticket: Some("t-prior".into()),
+                },
+            });
+        }
+        assert!(manager.cancel_lock(7, fd.as_fd(), "t-posix").is_err());
+        assert!(!manager.cancelled.contains(&(7, "t-posix".into())));
+        assert_eq!(manager.inodes[&1].held.len(), 2);
+        assert_eq!(manager.inodes[&1].displaced.len(), 1);
+
+        // 2. Partial OFD failure: unlock of r1 succeeds, restore of r2 fails EIO ->
+        //    live state commits the confirmed r1 unlock while retaining r2 & ticket for retry!
+        let mut live = manager.inodes[&1].clone();
+        let mut planned = InodeLocks::default();
+        planned.held.push(Held {
+            owner: 7,
+            family: LockFamily::Posix,
+            range: r2,
+            kind: LockKind::Exclusive,
+            ticket: Some("t-prior".into()),
+        });
+        let before = owner_family_locks(&live.held, 7, LockFamily::Posix);
+        let err = reconcile_posix_diff(
+            &mut live,
+            &mut planned,
+            7,
+            &before,
+            |kind, _seg| match kind {
+                None => Ok(()),
+                Some(LockKind::Exclusive) => Err(Errno::EIO),
+                Some(LockKind::Shared) => Ok(()),
+            },
+            |_kind, _seg| Ok(None),
+        );
+        assert_eq!(err, Err(Errno::EIO));
+        // Confirmed unlock of r1 IS committed to live; unapplied r2 remains Shared under "t-posix"!
+        assert_eq!(live.held.len(), 1);
+        assert_eq!(live.held[0].range, r2);
+        assert_eq!(live.held[0].kind, LockKind::Shared);
+        assert_eq!(live.held[0].ticket.as_deref(), Some("t-posix"));
+        assert_eq!(live.displaced.len(), 1);
+
+        // Retry completes ONLY the remaining r2 restore and succeeds cleanly!
+        let before2 = owner_family_locks(&live.held, 7, LockFamily::Posix);
+        let mut ops = Vec::new();
+        reconcile_posix_diff(
+            &mut live,
+            &mut planned,
+            7,
+            &before2,
+            |kind, seg| {
+                ops.push((kind, seg));
+                Ok(())
+            },
+            |_kind, _seg| Ok(None),
+        )
+        .unwrap();
+        assert_eq!(ops, vec![(Some(LockKind::Exclusive), r2)]);
+        live = planned;
+        assert_eq!(live.held.len(), 1);
+        assert_eq!(live.held[0].kind, LockKind::Exclusive);
+        assert_eq!(live.held[0].ticket.as_deref(), Some("t-prior"));
     }
 }

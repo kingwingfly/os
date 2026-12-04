@@ -1,6 +1,9 @@
 //! Zero-dependency bounded HTTP/1.1 `ClusterStore` client talking to Worker `/api/cluster/rpc`.
 
 use abi::Errno;
+use os_cluster_state::http_url::{
+    validate_http_endpoint, validate_http_header_value,
+};
 use os_cluster_state::{
     CLUSTER_STATE_PROTOCOL, ClusterCall, ClusterError, ClusterReply, ClusterRpcRequest,
 };
@@ -21,6 +24,7 @@ pub struct HttpClusterStore {
     instance_id: Option<String>,
     tenant: String,
     timeout: Duration,
+    allow_insecure_http: bool,
 }
 
 impl HttpClusterStore {
@@ -38,7 +42,13 @@ impl HttpClusterStore {
             instance_id,
             tenant: tenant.into(),
             timeout: Duration::from_secs(15),
+            allow_insecure_http: false,
         }
+    }
+
+    pub fn with_allow_insecure_http(mut self, allow: bool) -> Self {
+        self.allow_insecure_http = allow;
+        self
     }
 
     async fn post_rpc(&self, call: ClusterCall) -> Result<ClusterReply, ClusterError> {
@@ -48,10 +58,9 @@ impl HttpClusterStore {
         } else {
             format!("{trimmed_base}/api/cluster/rpc")
         };
+        let parsed = validate_http_endpoint(&endpoint, self.allow_insecure_http)?;
         let (host, port, path, host_header) =
-            parse_http_url(&endpoint).map_err(|msg| ClusterError::because(Errno::EINVAL, msg))?;
-        validate_req_target(&path)?;
-        validate_req_target(&host_header)?;
+            (parsed.host, parsed.port, parsed.path, parsed.host_header);
         let req_body = serde_json::to_vec(&ClusterRpcRequest {
             version: CLUSTER_STATE_PROTOCOL,
             cluster: self.cluster.clone(),
@@ -76,14 +85,14 @@ impl HttpClusterStore {
                 req_body.len()
             ));
             if let Some(ref tok) = self.token {
-                validate_hdr(tok)?;
+                validate_http_header_value(tok)?;
                 head.push_str(&format!("X-Process-Token: {tok}\r\n"));
             }
             if let Some(ref inst) = self.instance_id {
-                validate_hdr(inst)?;
+                validate_http_header_value(inst)?;
                 head.push_str(&format!("X-OS-Instance: {inst}\r\n"));
             }
-            validate_hdr(&self.tenant)?;
+            validate_http_header_value(&self.tenant)?;
             head.push_str(&format!("X-OS-Tenant: {}\r\n", self.tenant));
             head.push_str("\r\n");
 
@@ -233,29 +242,6 @@ impl ClusterStore for HttpClusterStore {
     }
 }
 
-fn validate_hdr(val: &str) -> Result<(), ClusterError> {
-    if val
-        .bytes()
-        .any(|b| b == b'\r' || b == b'\n' || b == 0 || (b < 0x20 && b != b'\t') || b == 0x7f)
-    {
-        return Err(ClusterError::because(
-            Errno::EINVAL,
-            "invalid control character in HTTP header",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_req_target(val: &str) -> Result<(), ClusterError> {
-    if val.is_empty() || val.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-        return Err(ClusterError::because(
-            Errno::EINVAL,
-            "invalid character in HTTP request target or host",
-        ));
-    }
-    Ok(())
-}
-
 async fn read_line_bounded<R: AsyncBufReadExt + Unpin>(
     reader: &mut R,
     max_bytes: usize,
@@ -298,61 +284,6 @@ async fn read_line_bounded<R: AsyncBufReadExt + Unpin>(
         buf.extend_from_slice(available);
         reader.consume(avail_len);
     }
-}
-
-fn parse_http_url(raw: &str) -> Result<(String, u16, String, String), String> {
-    let rest = raw
-        .strip_prefix("http://")
-        .ok_or_else(|| format!("unsupported URL '{raw}' (expected http://)"))?;
-    let (authority, path) = match rest.find(['/', '?']) {
-        Some(idx) => {
-            let p = &rest[idx..];
-            let p = if p.starts_with('/') {
-                p.to_string()
-            } else {
-                format!("/{p}")
-            };
-            (&rest[..idx], p)
-        }
-        None => (rest, "/".to_string()),
-    };
-    if authority.is_empty() {
-        return Err(format!("missing host in URL '{raw}'"));
-    }
-    let (host, port, host_header) = if let Some(after_lbr) = authority.strip_prefix('[') {
-        let close = after_lbr
-            .find(']')
-            .ok_or_else(|| format!("unterminated IPv6 host in '{raw}'"))?;
-        let ip = &after_lbr[..close];
-        let tail = &after_lbr[close + 1..];
-        let port = if let Some(p) = tail.strip_prefix(':') {
-            p.parse::<u16>()
-                .map_err(|_| format!("invalid port in '{raw}'"))?
-        } else if tail.is_empty() {
-            80
-        } else {
-            return Err(format!("invalid authority in '{raw}'"));
-        };
-        let hh = if port == 80 {
-            format!("[{ip}]")
-        } else {
-            format!("[{ip}]:{port}")
-        };
-        (ip.to_string(), port, hh)
-    } else if let Some((h, p)) = authority.rsplit_once(':') {
-        let port = p
-            .parse::<u16>()
-            .map_err(|_| format!("invalid port in '{raw}'"))?;
-        let hh = if port == 80 {
-            h.to_string()
-        } else {
-            format!("{h}:{port}")
-        };
-        (h.to_string(), port, hh)
-    } else {
-        (authority.to_string(), 80, authority.to_string())
-    };
-    Ok((host, port, path, host_header))
 }
 
 async fn read_chunked<R: AsyncBufReadExt + AsyncReadExt + Unpin>(

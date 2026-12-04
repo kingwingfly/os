@@ -502,6 +502,28 @@ impl OverlayScope {
         Ok(out)
     }
 
+    pub fn contains(&self, child: &Self) -> bool {
+        self.validate().is_ok()
+            && child.validate().is_ok()
+            && child.networks.iter().all(|n| self.networks.contains(n))
+            && child.max_interfaces <= self.max_interfaces
+            && child.max_mtu <= self.max_mtu
+            && self
+                .max_bytes_per_sec
+                .is_none_or(|max| child.max_bytes_per_sec.is_some_and(|n| n <= max))
+            && (!child.cni_ipam || self.cni_ipam)
+            && (self.allowed_peer_cidrs.is_empty()
+                || (!child.allowed_peer_cidrs.is_empty()
+                    && child.allowed_peer_cidrs.iter().all(|c| {
+                        IpCidr::parse(c).is_some_and(|inner| {
+                            self.allowed_peer_cidrs.iter().any(|p| {
+                                IpCidr::parse(p).and_then(|outer| outer.intersect(inner))
+                                    == Some(inner)
+                            })
+                        })
+                    })))
+    }
+
     /// Monotonic attenuation: derived scope can NEVER exceed `self` or server ceilings.
     pub fn attenuate(&self, requested: &OverlayScope) -> Option<OverlayScope> {
         let parent = self.clamped().ok()?;

@@ -176,13 +176,14 @@ fn default_true() -> bool {
 fn default_window_state() -> WindowState {
     WindowState::Normal
 }
-record!(
-    #[derive(Default)]
-    PeerGrants {
-        roles: Vec<SurfaceRole>,
-        allow_host_kind: bool
-    }
-);
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerGrants {
+    pub roles: Vec<SurfaceRole>,
+    pub allow_host_kind: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builtin_app: Option<String>,
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DragLease {
@@ -398,9 +399,6 @@ pub enum ClientReq {
     PublishShellState {
         state: ShellStateView,
     },
-    LegacyLayoutMigrated {
-        seat_id: String,
-    },
     Portal {
         surface_id: SurfaceId,
         request: PortalRequest,
@@ -551,7 +549,6 @@ pub enum ClientEvent {
     },
     SeatLayoutInit {
         seat_id: String,
-        legacy_json: Option<String>,
     },
     PortalResult {
         surface_id: SurfaceId,
@@ -699,7 +696,6 @@ pub enum InputEvent {
     },
     SeatLayoutInit {
         seat_id: String,
-        legacy_json: Option<String>,
     },
     FullscreenChanged {
         #[serde(default)]
@@ -762,8 +758,6 @@ pub enum DisplayCmd {
         role: SurfaceRole,
         rect: Rect,
         document: Option<VerifiedDocument>,
-        #[serde(default)]
-        compat_app: Option<String>,
         #[serde(default)]
         app_id: Option<String>,
         generation: u32,
@@ -857,9 +851,6 @@ pub enum DisplayCmd {
     },
     LaunchApp {
         app_id: String,
-    },
-    LegacyLayoutMigrated {
-        seat_id: String,
     },
     LayoutReady {
         seat_id: String,
@@ -1052,7 +1043,8 @@ mod tests {
         assert!(matches!(
             map,
             DisplayCmd::Map {
-                compat_app: None,
+                document: None,
+                app_id: None,
                 ..
             }
         ));
@@ -1064,9 +1056,21 @@ mod tests {
                 SurfaceRole::Launcher,
             ],
             allow_host_kind: true,
+            builtin_app: None,
         };
         let mut raw = frame(&grants).unwrap();
         assert_eq!(take_frame::<PeerGrants>(&mut raw).unwrap(), Some(grants));
+
+        let app_grants = PeerGrants {
+            roles: vec![],
+            allow_host_kind: false,
+            builtin_app: Some("settings".into()),
+        };
+        let mut app_raw = frame(&app_grants).unwrap();
+        assert_eq!(
+            take_frame::<PeerGrants>(&mut app_raw).unwrap(),
+            Some(app_grants)
+        );
 
         assert!(
             serde_json::from_str::<ClientReq>(

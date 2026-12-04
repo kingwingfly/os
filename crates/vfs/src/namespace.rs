@@ -23,6 +23,8 @@ pub struct MountNamespace {
     /// enabling safe 1-RTT `Filesystem::walk` batching when names cannot cross a mountpoint.
     mp_names_by_parent: HashMap<MountId, HashMap<String, usize>>,
     generation: u64,
+    /// Set once Stage 1 `switch_root_move` transitions this namespace off its initial tmpfs root.
+    root_switched: bool,
 }
 
 impl MountNamespace {
@@ -38,7 +40,12 @@ impl MountNamespace {
             children: HashMap::new(),
             mp_names_by_parent: HashMap::new(),
             generation: 1,
+            root_switched: false,
         }
+    }
+
+    pub fn is_root_switched(&self) -> bool {
+        self.root_switched
     }
 
     pub fn id(&self) -> NamespaceId {
@@ -155,6 +162,32 @@ impl MountNamespace {
         })
     }
 
+    /// Resolve a direct child mount attached at `(parent_mount, dir_node, name)` to the topmost
+    /// visible mount `(slot, root_handle)` without querying the underlying filesystem.
+    pub fn top_mount_at_name(
+        &self,
+        parent_mount: MountId,
+        dir_node: NodeId,
+        name: &str,
+    ) -> Option<(Rc<MountSlot>, Handle)> {
+        if !self.may_be_mountpoint_name(parent_mount, name) {
+            return None;
+        }
+        let mp_node = self.mounts.values().find_map(|entry| {
+            entry.parent.as_ref().and_then(|att| {
+                if att.parent_pin.id() == parent_mount
+                    && att.mp_parent_node == Some(dir_node)
+                    && att.mp_name.as_deref() == Some(name)
+                {
+                    Some(att.mountpoint.node)
+                } else {
+                    None
+                }
+            })
+        })?;
+        self.top_mount_at(parent_mount, mp_node)
+    }
+
     fn register_attachment_indices(&mut self, child_id: MountId, att: &MountAttachment) {
         let parent_id = att.parent_pin.id();
         self.children
@@ -243,14 +276,16 @@ impl MountNamespace {
 
     /// Direct child mount IDs attached anywhere on `parent_mount` (in stack order per mountpoint).
     pub fn direct_children_of(&self, parent_mount: MountId) -> Vec<MountId> {
-        let mut out = Vec::new();
-        for ((p_id, _), stack) in &self.children {
-            if *p_id == parent_mount {
-                out.extend(stack.iter().copied());
-            }
-        }
-        out.sort_by_key(|id| id.0);
-        out
+        let mut stacks: Vec<_> = self
+            .children
+            .iter()
+            .filter(|((parent, _), _)| *parent == parent_mount)
+            .collect();
+        stacks.sort_by_key(|((_, node), _)| (node.ino, node.generation));
+        stacks
+            .into_iter()
+            .flat_map(|(_, stack)| stack.iter().copied())
+            .collect()
     }
 
     /// Collect `root_id` and all descendant submounts in post-order (children before parents).
@@ -405,6 +440,7 @@ impl MountNamespace {
             self.unregister_attachment_indices(mount_id, &att);
         }
         self.root_mount = mount_id;
+        self.root_switched = true;
 
         // Every mount still in `self.mounts` that does NOT descend from the new `root_mount`
         // belonged to the superseded initial root and is detached in post-order.
@@ -547,6 +583,7 @@ impl MountNamespace {
             children: new_children,
             mp_names_by_parent: new_mp_names,
             generation: 1,
+            root_switched: self.root_switched,
         };
         (ns, old_to_new)
     }

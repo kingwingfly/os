@@ -49,7 +49,8 @@ fn prune_stale_srv_present(db: &mut db::Db, now: u64) {
         // Keep active rooms untouched; only reap orphaned staged trees whose channel is gone.
         #[derive(serde::Deserialize)]
         struct Row {
-            name: String,
+            #[serde(rename = "name")]
+            _name: String,
         }
         let active = !db
             .rows::<Row>(
@@ -67,6 +68,124 @@ fn prune_stale_srv_present(db: &mut db::Db, now: u64) {
         }
         db.delete_node(&dir_path);
     }
+}
+
+fn initialize_secondary_tree(db: &mut db::Db) {
+    if db.persisted_node("/").is_none() {
+        let writers = crate::tenancy::ORG_WRITER_GID;
+        for (path, gid, mode) in [
+            ("/", writers, 0o775),
+            ("/home", writers, 0o775),
+            ("/workspace", writers, 0o775),
+            ("/tmp", 0, 0o1777),
+            ("/etc", 0, 0o755),
+            ("/var", 0, 0o755),
+        ] {
+            db.set_node(path, &Node::directory(0, gid, mode));
+        }
+    }
+}
+
+fn fence_secondary(
+    db: &mut db::Db,
+    id: &str,
+    generation: &str,
+    deleting: bool,
+) -> std::result::Result<(), abi::Errno> {
+    if id == abi::sysroot::DEFAULT_SYSROOT_ID
+        || db.meta("sysroot_id").as_deref() != Some(id)
+        || !crate::tenancy::valid_generation(generation)
+    {
+        return Err(abi::Errno::ESTALE);
+    }
+    if !db
+        .rows::<serde_json::Value>(
+            "SELECT 1 FROM sysroot_tombstones WHERE generation=?",
+            vec![db::text(generation)],
+        )
+        .is_empty()
+    {
+        return if deleting {
+            Ok(())
+        } else {
+            Err(abi::Errno::ESTALE)
+        };
+    }
+    let previous = db.meta("sysroot_generation");
+    if previous.as_deref() == Some(generation) && !deleting {
+        return Ok(());
+    }
+    if deleting && previous.as_deref().is_some_and(|p| p != generation) {
+        return Err(abi::Errno::ESTALE);
+    }
+    if deleting || previous.is_some() || !generation.starts_with("legacy-") {
+        // A secondary authority has its own SQLite database. Keep only the GC queue,
+        // retired generations and SQLite's monotonic row-id allocator.
+        db.run(
+            "INSERT OR IGNORE INTO garbage SELECT key FROM vfs_extents",
+            vec![],
+        );
+        db.run(
+            "INSERT OR IGNORE INTO garbage SELECT key FROM chunks",
+            vec![],
+        );
+        let tables = crate::storage_do::strings(
+            db,
+            "SELECT name v FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*' AND name NOT GLOB '_cf_*' AND name NOT GLOB '__miniflare_*' AND name NOT IN ('garbage','sysroot_tombstones')",
+            vec![],
+        );
+        for table in tables {
+            db.run(
+                &format!("DELETE FROM \"{}\"", table.replace('"', "\"\"")),
+                vec![],
+            );
+        }
+        db.set_meta("schema", db::SCHEMA_VERSION);
+        db.set_meta("sysroot_id", id);
+        db.set_meta(crate::cloudfs::FS_ID_KEY, &auth::random_token());
+    }
+    if let Some(retired) = previous.as_deref().or(deleting.then_some(generation)) {
+        db.run(
+            "INSERT OR IGNORE INTO sysroot_tombstones VALUES(?)",
+            vec![db::text(retired)],
+        );
+        db.discard(&format!("vfs/{id}/{retired}/"));
+    }
+    if !deleting {
+        db.set_meta("sysroot_generation", generation);
+        initialize_secondary_tree(db);
+    }
+    Ok(())
+}
+
+fn queue_purge_page(db: &mut db::Db, prefix: &str, keys: &[String]) {
+    let live = db
+        .meta("sysroot_generation")
+        .map(|g| format!("{prefix}{g}/"));
+    for key in keys {
+        if key != prefix
+            && key.starts_with(prefix)
+            && !live.as_ref().is_some_and(|p| key.starts_with(p))
+        {
+            db.discard(key);
+        }
+    }
+}
+
+/// Check again inside the filesystem transaction, after request-body or network awaits.
+pub(crate) fn current_generation(
+    db: &db::Db,
+    grant: Option<&crate::tenancy::AuthorizedSysroot>,
+) -> std::result::Result<(), abi::Errno> {
+    if let Some(id) = db.meta("sysroot_id")
+        && !grant.is_some_and(|g| {
+            g.sysroot_id == id
+                && Some(g.generation.as_str()) == db.meta("sysroot_generation").as_deref()
+        })
+    {
+        return Err(abi::Errno::ESTALE);
+    }
+    Ok(())
 }
 
 /// The one authority over accounts, sessions and the filesystem tree. Every decision is a
@@ -90,8 +209,97 @@ impl DurableObject for OsAuthority {
         let secondary_sysroot = req
             .headers()
             .get(crate::tenancy::HDR_INTERNAL_SYSROOT)?
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty() && s != abi::sysroot::DEFAULT_SYSROOT_ID);
+        if let Some(id) = &secondary_sysroot
+            && self
+                .env
+                .durable_object("AUTHORITY")?
+                .id_from_name(&os_cloud_iam::tenancy::cloudfs_do_name(id))?
+                != self.state.id()
+        {
+            return api::errno_reply(&abi::Errno::EACCES.into()).response();
+        }
         self.ready(secondary_sysroot.as_deref()).await?;
+        if let Some(id) = secondary_sysroot {
+            let deleting = req.path() == "/internal/sysroot-purge" && req.method() == Method::Post;
+            let generation = if deleting {
+                let plan: crate::tenancy::CatalogDelete = req.json().await?;
+                if plan.id != id {
+                    return api::errno_reply(&abi::Errno::EACCES.into()).response();
+                }
+                plan.generation
+            } else {
+                let Some(grant) =
+                    crate::cloudfs::parse_external_auth(&req)?.filter(|g| g.sysroot_id == id)
+                else {
+                    return api::errno_reply(&abi::Errno::EACCES.into()).response();
+                };
+                grant.generation
+            };
+            let prefix = format!("vfs/{id}/");
+            let upload_cleanup = matches!(
+                req.path().as_str(),
+                "/internal/fs/abandon" | "/internal/fs/commit"
+            );
+            let (result, cleanup) = transact(&self.state, move |db| {
+                let result = fence_secondary(db, &id, &generation, deleting);
+                // An already authorized R2 PUT can finish after the purge alarm drained its prefix.
+                let cleanup = upload_cleanup
+                    && result == Err(abi::Errno::ESTALE)
+                    && !db
+                        .rows::<serde_json::Value>(
+                            "SELECT 1 FROM sysroot_tombstones WHERE generation=?",
+                            vec![db::text(&generation)],
+                        )
+                        .is_empty();
+                if cleanup {
+                    db.discard(&format!("vfs/{id}/{generation}/"));
+                }
+                let commit = cleanup || result.is_ok();
+                ((result, cleanup), commit)
+            })?;
+            if cleanup {
+                self.state.storage().set_alarm(1000).await?;
+            }
+            if let Err(e) = result {
+                return api::errno_reply(&e.into()).response();
+            }
+            if deleting {
+                // Queue legacy flat objects and generation subtrees. An overlapping retry
+                // can observe a recreated sysroot, so recheck its live prefix on each page.
+                let bucket = self.env.bucket("FILES")?;
+                let mut cursor = None;
+                loop {
+                    let mut list = bucket.list().prefix(&prefix).delimiter("/").limit(512);
+                    if let Some(c) = cursor {
+                        list = list.cursor(c);
+                    }
+                    let page = list.execute().await?;
+                    let keys: Vec<_> = page
+                        .objects()
+                        .iter()
+                        .map(|obj| obj.key())
+                        .chain(page.delimited_prefixes())
+                        .collect();
+                    if !keys.is_empty() {
+                        let prefix = prefix.clone();
+                        transact(&self.state, move |db| {
+                            queue_purge_page(db, &prefix, &keys);
+                            ((), true)
+                        })?;
+                    }
+                    if !page.truncated() {
+                        break;
+                    }
+                    cursor = Some(
+                        page.cursor()
+                            .ok_or_else(|| Error::RustError("Missing R2 list cursor".into()))?,
+                    );
+                }
+                self.state.storage().set_alarm(1000).await?;
+                return Response::ok("");
+            }
+        }
         if req.path() == "/api/events" {
             return self.listen(&req);
         }
@@ -211,14 +419,17 @@ impl DurableObject for OsAuthority {
                 }
                 doomed.extend(listed.objects().iter().map(|o| o.key()));
             }
-            if !doomed.is_empty() {
-                bucket.delete_multiple(doomed).await?;
+            doomed.sort_unstable();
+            doomed.dedup();
+            for batch in doomed.chunks(1000) {
+                bucket.delete_multiple(batch.to_vec()).await?;
             }
             transact(&self.state, move |db| {
                 db.forget_garbage(&keys);
                 ((), true)
             })?;
         }
+        crate::ws_channels::expire_peers(&self.state);
         // Uploads it let expire leave their directories.
         self.broadcast();
         db::take_alarm();
@@ -464,28 +675,18 @@ impl OsAuthority {
             if let Some(sr_id) = secondary_sysroot {
                 let sr_id = sr_id.to_owned();
                 transact(&self.state, move |db| {
-                    if db.persisted_node("/").is_none() {
-                        let writer_gid = crate::tenancy::ORG_WRITER_GID;
-                        for (path, group, mode) in [
-                            ("/", writer_gid, 0o775),
-                            ("/home", writer_gid, 0o775),
-                            ("/workspace", writer_gid, 0o775),
-                            ("/tmp", 0, 0o1777),
-                            ("/etc", 0, 0o755),
-                            ("/var", 0, 0o755),
-                        ] {
-                            db.set_node(path, &Node::directory(0, group, mode));
-                        }
-                        db.set_meta("schema", db::SCHEMA_VERSION);
-                        db.set_meta("sysroot_id", &sr_id);
-                    }
+                    db.set_meta("schema", db::SCHEMA_VERSION);
+                    db.set_meta("sysroot_id", &sr_id);
+                    db.run("DELETE FROM meta WHERE k='bootstrap_pending'", vec![]);
                     ((), true)
                 })?;
             }
             self.ready.set(true);
             return Ok(());
         }
-        if transact(&self.state, |db| (db.is_empty(), false))? {
+        if transact(&self.state, |db| {
+            (db.meta("bootstrap_pending").is_some(), false)
+        })? {
             self.initialize().await?;
         }
         // /dev and /srv/present are there from the start, for storage made before they were too.
@@ -493,7 +694,6 @@ impl OsAuthority {
             dev::ensure(db);
             ensure_srv_and_groups(db);
             crate::sys::ensure(db);
-            crate::tenancy::ensure_bootstrap(db);
             ((), true)
         })?;
         // /usr is the build's: its binaries' sizes, as its manifest says.
@@ -543,9 +743,10 @@ impl OsAuthority {
         let salt = auth::random_token();
         let hash = auth::hash(&password, &salt, &self.env).await?;
         transact(&self.state, move |db| {
-            if !db.is_empty() {
+            if db.meta("bootstrap_pending").is_none() || !db.is_empty() {
                 return ((), false);
             }
+            crate::tenancy::ensure_bootstrap(db);
             db.set_user(
                 "root",
                 &User {
@@ -558,6 +759,7 @@ impl OsAuthority {
                     hash,
                 },
             );
+            db.run("DELETE FROM meta WHERE k = 'bootstrap_pending'", vec![]);
             // Who is signed out is guest, a real account that cannot sign in, as nobody is on
             // Linux; the accounts guests make are in its group, with homes in /guest, which
             // is shared, sticky as /tmp is.
@@ -625,17 +827,66 @@ impl Line {
         ws.deserialize_attachment::<Line>()
             .ok()
             .flatten()
-            // A line opened before lines kept more than their session.
-            .or_else(|| {
-                let session = ws.deserialize_attachment::<Option<String>>().ok()??;
-                Some(Line {
-                    session,
-                    ..Line::default()
-                })
-            })
             .unwrap_or_default()
     }
     fn keep(&self, ws: &WebSocket) {
         let _ = ws.serialize_attachment(self);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod generation_tests {
+    use super::*;
+    #[test]
+    fn purged_cloudfs_generation_cannot_reopen_or_replace_its_successor() {
+        let mut db = db::Db::test_authority();
+        let id = "sr:test:ns:root";
+        let old = "1".repeat(32);
+        let new = "2".repeat(32);
+        db.set_meta("sysroot_id", id);
+        fence_secondary(&mut db, id, &old, false).unwrap();
+        let fs = db.meta(crate::cloudfs::FS_ID_KEY).unwrap();
+        db.set_node("/secret", &Node::directory(7, 7, 0o700));
+        db.run(
+            "INSERT INTO vfs_sessions VALUES('session','secret','ns',1000)",
+            vec![],
+        );
+        fence_secondary(&mut db, id, &old, true).unwrap();
+        assert_ne!(db.meta(crate::cloudfs::FS_ID_KEY).as_ref(), Some(&fs));
+        assert!(db.node("/secret").is_none());
+        assert!(
+            db.rows::<serde_json::Value>("SELECT id FROM vfs_sessions", vec![])
+                .is_empty()
+        );
+        assert!(db.garbage(10).contains(&format!("vfs/{id}/{old}/")));
+        assert_eq!(
+            fence_secondary(&mut db, id, &old, false),
+            Err(abi::Errno::ESTALE)
+        );
+        fence_secondary(&mut db, id, &new, false).unwrap();
+        db.set_node("/new", &Node::directory(7, 7, 0o700));
+        fence_secondary(&mut db, id, &old, true).unwrap();
+        assert!(db.node("/new").is_some() && db.node("/secret").is_none());
+        assert_eq!(
+            fence_secondary(&mut db, id, &old, false),
+            Err(abi::Errno::ESTALE)
+        );
+        let prefix = format!("vfs/{id}/");
+        let keys = [
+            format!("{prefix}legacy-upload"),
+            format!("{prefix}{old}/"),
+            format!("{prefix}{new}/"),
+        ];
+        queue_purge_page(&mut db, &prefix, &keys);
+        let garbage = db.garbage(10);
+        assert!(garbage.contains(&keys[0]) && garbage.contains(&keys[1]));
+        assert!(!garbage.contains(&keys[2]));
+        let successor = "3".repeat(32);
+        fence_secondary(&mut db, id, &successor, false).unwrap();
+        assert!(db.node("/new").is_none());
+        assert_eq!(
+            fence_secondary(&mut db, id, &new, false),
+            Err(abi::Errno::ESTALE)
+        );
     }
 }

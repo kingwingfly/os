@@ -62,7 +62,11 @@ fn errno_io(errno: Errno, detail: &str) -> io::Error {
     )
 }
 
-fn call_one(call: abi::Call) -> io::Result<serde_json::Value> {
+pub(super) fn call_one(call: abi::Call) -> io::Result<serde_json::Value> {
+    #[cfg(test)]
+    if let Some(reply) = tests::device_call(&call) {
+        return reply;
+    }
     let mut reply = os_posix::batch(&[call])?;
     reply
         .results
@@ -71,7 +75,7 @@ fn call_one(call: abi::Call) -> io::Result<serde_json::Value> {
         .map_err(|e| errno_io(e.errno, e.detail.as_deref().unwrap_or("")))
 }
 
-fn open_fd(path: &str, flags: u32, mode: u16) -> io::Result<u32> {
+pub(super) fn open_fd(path: &str, flags: u32, mode: u16) -> io::Result<u32> {
     let val = call_one(abi::Call::Open {
         path: path.to_string(),
         flags,
@@ -86,8 +90,8 @@ fn open_fd(path: &str, flags: u32, mode: u16) -> io::Result<u32> {
         .ok_or_else(|| errno_io(Errno::EIO, "open returned invalid descriptor"))
 }
 
-fn close_fd(fd: u32) {
-    let _ = os_posix::batch(&[abi::Call::Close { fd: fd.into() }]);
+pub(super) fn close_fd(fd: u32) {
+    let _ = call_one(abi::Call::Close { fd: fd.into() });
 }
 
 fn current_uid() -> io::Result<u32> {
@@ -1704,7 +1708,7 @@ pub fn run(args: &[String]) -> i32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn s(items: &[&str]) -> Vec<String> {
@@ -1712,7 +1716,7 @@ mod tests {
     }
 
     #[test]
-    fn prefers_live_writer_and_limits_local_receive_to_tree_commit() {
+    fn prefers_live_writer_over_standby() {
         let lease = |held, fenced| {
             Some(BlkLeaseResp {
                 volume: "disk".into(),
@@ -1736,9 +1740,6 @@ mod tests {
             assert!(active > writer_rank(false, standby));
         }
         assert!(active > writer_rank(true, lease(true, false)));
-        let visible = [Durability::FencedCommit, Durability::TreeCommit];
-        assert_eq!(visible.iter().position(|&d| d == backend(false)), Some(1));
-        assert_eq!(visible[..1].iter().position(|&d| d == backend(false)), None);
     }
 
     #[test]
@@ -1758,11 +1759,119 @@ mod tests {
         assert!(parse_target_and_name(&s(&[])).is_err());
     }
 
+    thread_local! {
+        static DEVICE_CALLS: std::cell::RefCell<Option<Vec<abi::Call>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(crate) fn trace_devices<T>(operation: impl FnOnce() -> T) -> (T, Vec<abi::Call>) {
+        DEVICE_CALLS.set(Some(Vec::new()));
+        let result = operation();
+        (result, DEVICE_CALLS.take().unwrap())
+    }
+
+    pub(super) fn device_call(call: &abi::Call) -> Option<io::Result<serde_json::Value>> {
+        use abi::Call;
+        use serde_json::json;
+        DEVICE_CALLS.with_borrow_mut(|calls| {
+            calls.as_mut()?.push(call.clone());
+            Some(Ok(match call {
+                Call::Getcreds => json!(abi::Creds::default()),
+                Call::Getdents { path, .. } if path == "/dev" => {
+                    let stat = abi::Stat { mode: abi::S_IFCHR, rdev: Some("vblk:test".into()), ..Default::default() };
+                    json!([{"name":"vd7", "stat":stat}, {"name":"vd8", "stat":stat}])
+                }
+                Call::Lstat { path } if matches!(path.as_str(), "/dev/vd7" | "/dev/vd8") =>
+                    json!(abi::Stat { mode: abi::S_IFCHR, rdev: Some("vblk:test".into()), ..Default::default() }),
+                Call::Lstat { .. } => return Some(Err(io::ErrorKind::NotFound.into())),
+                Call::Ioctl { fd, request: cowfs_ioctl::COWFS_IOC_INFO, .. } => json!({
+                    "volume": if fd.number() == 7 { "data" } else { "other" },
+                    "format_version":abi::contract::COWFS_FORMAT_VERSION, "root":"aa", "epoch":1,
+                    "incarnation":1, "fence":1, "writer_model":"local", "durability":"tree-commit", "read_only":false
+                }),
+                Call::Ioctl { request: cowfs_ioctl::COWFS_IOC_FSCK, arg, .. } =>
+                    json!(abi::volume::CowfsFsckResp { ok:true, volume:arg["volume"].as_str().unwrap().into(),
+                        format_version:abi::contract::COWFS_FORMAT_VERSION, ..Default::default() }),
+                Call::Open { path, .. } if path == "/dev/vd7" => json!({"fd":7}),
+                Call::Open { path, .. } if path == "/dev/vd8" => json!({"fd":8}),
+                Call::Close { .. } => json!(null),
+                Call::Ioctl { fd, request: cowfs_ioctl::BLK_INFO, .. } => json!({
+                    "device":"test", "volume":"data", "size":4096, "sector":512,
+                    "writer_model": abi::contract::WriterModel::Local,
+                    "durability": if fd.number() == 7 { Durability::FencedCommit } else { Durability::TreeCommit },
+                    "read_only":false, "formatted":true
+                }),
+                Call::Ioctl { request: cowfs_ioctl::COWFS_IOC_FORK, .. } =>
+                    json!({"volume":"new", "parent_volume":"data", "root":"aa", "epoch":0}),
+                Call::Ioctl { request: cowfs_ioctl::COWFS_IOC_RECEIVE, .. } =>
+                    json!({"volume":"data", "root":"aa", "epoch":1, "nodes_received":1, "blocks_received":1, "bytes_read":20}),
+                Call::Ioctl { request: cowfs_ioctl::COWFS_IOC_SEND, .. } =>
+                    json!({"volume":"data", "snapshot":"s", "root":"aa", "bytes_written":20, "nodes_sent":1, "blocks_sent":1, "subtrees_skipped":0}),
+                other => panic!("unexpected device call: {other:?}"),
+            }))
+        })
+    }
+
     #[test]
-    fn usage_documents_ephemeral_name_and_verbose_flags() {
-        assert!(USAGE.contains("--ephemeral"));
-        assert!(USAGE.contains("--name"));
-        assert!(USAGE.contains("-v"));
+    fn local_receive_selects_tree_commit_and_closes_rejected_devices() {
+        DEVICE_CALLS.set(Some(Vec::new()));
+        assert_eq!(local_receive_device().unwrap(), 8);
+        let calls = DEVICE_CALLS.take().unwrap();
+        let closed: Vec<_> = calls
+            .iter()
+            .filter_map(|call| match call {
+                abi::Call::Close { fd } => Some(fd.number()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(closed, [7]);
+    }
+
+    #[test]
+    fn dispatch_sends_fork_receive_and_send_options_to_the_device() {
+        use serde_json::json;
+        DEVICE_CALLS.set(Some(Vec::new()));
+        assert_eq!(
+            run(&s(&[
+                "fork",
+                "--ephemeral",
+                "-s",
+                "base",
+                "/dev/vd7",
+                "new"
+            ])),
+            0
+        );
+        assert_eq!(run(&s(&["recv", "--name", "backup", "/dev/vd7"])), 0);
+        assert_eq!(run(&s(&["send", "-v", "--archive", "/dev/vd7", "s"])), 0);
+        let requests: Vec<_> = DEVICE_CALLS
+            .take()
+            .unwrap()
+            .into_iter()
+            .filter_map(|c| match c {
+                abi::Call::Ioctl { fd, request, arg } => Some((fd.number(), request, arg)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            requests,
+            [
+                (
+                    7,
+                    cowfs_ioctl::COWFS_IOC_FORK,
+                    json!({"snapshot":"base","new_volume":"new","ephemeral_if_unmodified":true})
+                ),
+                (
+                    7,
+                    cowfs_ioctl::COWFS_IOC_RECEIVE,
+                    json!({"snapshot_name":"backup","stream_fd":0})
+                ),
+                (
+                    7,
+                    cowfs_ioctl::COWFS_IOC_SEND,
+                    json!({"snapshot":"s","stream_fd":1,"archive":true})
+                ),
+            ]
+        );
     }
 
     #[test]

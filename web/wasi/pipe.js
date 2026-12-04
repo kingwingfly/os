@@ -19,11 +19,13 @@ export const PIPE_BUF = 65536;
 export const PIPE_ATOMIC = 4096;
 // Its state, as 32-bit words before the bytes: where reading and writing are (counts that wrap),
 // whether each end is gone, ends of file pending (Ctrl+D), a count of changes to wait on, the
-// writers' and the readers' locks (the pid holding each), then each holder's pid and how many
+// writers' and the readers' locks (the pid holding each), pending flushes and their write
+// cursor, then each holder's pid and how many
 // references it holds to the reading and the writing end: as many holders as a namespace has
 // processes (abi::PROC_MAX), and the page; one is never held uncounted.
 const READ = 0, WRITE = 1, WRITER_GONE = 2, READER_GONE = 3, EOF = 4, CHANGES = 5, WRITING = 6, READING = 7;
-const HOLDERS = 8, HOLDER = 3, HOLDERS_MAX = 65, WORDS = HOLDERS + HOLDERS_MAX * HOLDER;
+const FLUSH_PENDING = 8, FLUSH_TO = 9;
+const HOLDERS = 10, HOLDER = 3, HOLDERS_MAX = 65, WORDS = HOLDERS + HOLDERS_MAX * HOLDER;
 // The ends, as a holder's words count them.
 const ENDS = { r: 1, w: 2 };
 // The page, as a holder of the ends it writes (the terminal's input).
@@ -40,8 +42,19 @@ export class Pipe {
     this.data = new Uint8Array(buffer, WORDS * 4);
   }
   // What is there to read, and what room to write.
-  get queued() { return (Atomics.load(this.state, WRITE) - Atomics.load(this.state, READ)) >>> 0; }
-  get room() { return this.data.length - this.queued; }
+  get queued() {
+    let read = Atomics.load(this.state, READ);
+    if (Atomics.load(this.state, FLUSH_PENDING)) {
+      const to = Atomics.load(this.state, FLUSH_TO);
+      if (((to - read) | 0) > 0) read = to;
+    }
+    return (Atomics.load(this.state, WRITE) - read) >>> 0;
+  }
+  // A reader may still be copying flushed bytes. Reuse their slots only after it advances READ.
+  get room() {
+    const read = Atomics.load(this.state, READ);
+    return this.data.length - ((Atomics.load(this.state, WRITE) - read) >>> 0);
+  }
   get readerGone() { return Atomics.load(this.state, READER_GONE) === 1; }
   get writerGone() { return Atomics.load(this.state, WRITER_GONE) === 1; }
   changed() { Atomics.add(this.state, CHANGES, 1); Atomics.notify(this.state, CHANGES); }
@@ -93,7 +106,10 @@ export class Pipe {
   // by its host's, for one it killed.
   release(pid) {
     for (const word of [WRITING, READING]) {
-      if (Atomics.compareExchange(this.state, word, pid, 0) === pid) this.changed();
+      if (Atomics.compareExchange(this.state, word, pid, 0) === pid) {
+        if (word === READING) this.flushIfIdle();
+        this.changed();
+      }
     }
     const at = this.slot(pid, false);
     if (at < 0) return;
@@ -117,14 +133,23 @@ export class Pipe {
 
   // ---- Reading ----
 
+  consumeEof() {
+    for (;;) {
+      const cur = Atomics.load(this.state, EOF);
+      if (cur <= 0) return false;
+      if (Atomics.compareExchange(this.state, EOF, cur, cur - 1) === cur) return true;
+    }
+  }
+
   // Read at most `count` bytes, waiting for some: none at the end, or where Ctrl+D ended a read.
   // `meanwhile`, if given, is called now and then as it waits (a stop to heed).
   read(count, meanwhile, line = false, nonblock = false) {
     for (;;) {
       const seen = Atomics.load(this.state, CHANGES), queued = this.queued;
-      if (queued > 0 && this.lock(READING)) {
+      if ((queued > 0 || this.ending || Atomics.load(this.state, FLUSH_PENDING)) && this.lock(READING)) {
         try {
-          const now = this.queued;
+          const now = (Atomics.load(this.state, WRITE) - Atomics.load(this.state, READ)) >>> 0;
+          if (Atomics.load(this.state, FLUSH_PENDING)) continue;
           if (now > 0) {
             let length = Math.min(count, now);
             if (line) {
@@ -133,10 +158,10 @@ export class Pipe {
             }
             return this.take(length);
           }
+          if (this.consumeEof()) return new Uint8Array(0);
         } finally { this.unlock(READING); }
         continue;
       }
-      if (queued === 0 && this.ending) { Atomics.sub(this.state, EOF, 1); return new Uint8Array(0); }
       if (queued === 0 && this.writerGone) return new Uint8Array(0);
       if (nonblock) return null;
       if (Atomics.wait(this.state, CHANGES, seen, meanwhile ? 200 : Infinity) === 'timed-out') meanwhile?.();
@@ -207,20 +232,43 @@ export class Pipe {
     this.changed();
     return count;
   }
-  lock(word) { return Atomics.compareExchange(this.state, word, 0, this.owner) === 0; }
-  unlock(word) { Atomics.store(this.state, word, 0); this.changed(); }
+  lock(word) {
+    if (Atomics.compareExchange(this.state, word, 0, this.owner) !== 0) return false;
+    if (word === READING) {
+      for (;;) {
+        const pending = Atomics.load(this.state, FLUSH_PENDING);
+        if (!pending) break;
+        const to = Atomics.load(this.state, FLUSH_TO);
+        // An in-flight read may have passed the saved cursor, including across u32 wrap.
+        if (((to - Atomics.load(this.state, READ)) | 0) > 0) Atomics.store(this.state, READ, to);
+        if (Atomics.compareExchange(this.state, FLUSH_PENDING, pending, 0) === pending) break;
+      }
+    }
+    return true;
+  }
+  flushIfIdle() {
+    while (Atomics.load(this.state, FLUSH_PENDING) && this.lock(READING)) {
+      Atomics.store(this.state, READING, 0);
+    }
+  }
+  unlock(word) {
+    Atomics.store(this.state, word, 0);
+    if (word === READING) this.flushIfIdle();
+    this.changed();
+  }
 
   // Ctrl+D: the read waiting, or the next, ends with nothing.
   endOfFile() { Atomics.add(this.state, EOF, 1); this.changed(); }
   discard() {
-    // The kernel flushes input while a reader may hold the read lock. Retry at the caller
-    // rather than moving the cursor under a concurrent read.
-    if (!this.lock(READING)) return false;
-    try { Atomics.store(this.state, READ, Atomics.load(this.state, WRITE)); Atomics.store(this.state, EOF, 0); }
-    finally { this.unlock(READING); }
+    // Capture the boundary here so later writes and Ctrl+D survive a contended flush.
+    Atomics.store(this.state, FLUSH_TO, Atomics.load(this.state, WRITE));
+    Atomics.store(this.state, EOF, 0);
+    Atomics.add(this.state, FLUSH_PENDING, 1);
+    this.flushIfIdle();
+    this.changed();
     return true;
   }
-// An end gone at once, whoever holds it: one its process never started to hold.
+  // An end gone at once, whoever holds it: one its process never started to hold.
   closeWriter() { Atomics.store(this.state, WRITER_GONE, 1); this.changed(); }
   closeReader() { Atomics.store(this.state, READER_GONE, 1); this.changed(); }
 }

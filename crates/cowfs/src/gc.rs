@@ -52,7 +52,12 @@ pub async fn collect_garbage_with_grace<H: HeadStore, P: PackStore>(
             live_nodes: report.live_nodes,
             live_blocks: report.live_blocks,
             live_packs: report.live_packs,
-            swept_packs: report.swept_packs.into_iter().map(PackId).collect(),
+            swept_packs: report
+                .swept_packs
+                .into_iter()
+                .map(PackId::parse)
+                .collect::<Result<_>>()
+                .map_err(|_| Errno::EIO)?,
         });
     }
     let _gc_guard = head_store.acquire_gc_lock(true).await?;
@@ -94,11 +99,19 @@ pub async fn collect_garbage_with_grace<H: HeadStore, P: PackStore>(
         }
     }
 
+    // Release `keep_blocks` and `all_roots` immediately after mark traversal so sweep/pack
+    // listing does not overlap with the full live block digest set in wasm32 memory.
+    let live_blocks = keep_blocks.len();
+    drop(keep_blocks);
+    drop(all_roots);
+
     let mut swept_set: HashSet<PackId> = head_store
         .sweep_metadata(&keep_nodes, &keep_packs, now, grace_window_secs)
         .await?
         .into_iter()
         .collect();
+    let live_nodes = keep_nodes.len();
+    drop(keep_nodes);
 
     // Unlink any genuine unindexed crash-orphan packs in `PackStore` (packs written just before
     // a crash prior to `commit_head`). Confirm orphan status authoritatively against `HeadStore`'s
@@ -117,6 +130,9 @@ pub async fn collect_garbage_with_grace<H: HeadStore, P: PackStore>(
     }
 
     let mut swept_packs: Vec<PackId> = swept_set.into_iter().collect();
+    for id in &swept_packs {
+        id.validate().map_err(|_| Errno::EIO)?;
+    }
     swept_packs.sort();
     for pack_id in &swept_packs {
         pack_store.delete_pack(pack_id).await?;
@@ -124,8 +140,8 @@ pub async fn collect_garbage_with_grace<H: HeadStore, P: PackStore>(
 
     Ok(GcReport {
         live_roots,
-        live_nodes: keep_nodes.len(),
-        live_blocks: keep_blocks.len(),
+        live_nodes,
+        live_blocks,
         live_packs: keep_packs.len(),
         swept_packs,
     })
@@ -174,4 +190,38 @@ async fn mark_tree<H: HeadStore>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cowtree::memory::{MemoryHeadStore, MemoryPackStore};
+
+    #[test]
+    fn sweep_rejects_invalid_pack_ids_before_deleting_any_files() {
+        vfs::now_or_never(async {
+            let now = Timespec { sec: 5, nsec: 0 };
+            for invalid in ["../escape", "a/b", "a\0b", &"AB".repeat(32)] {
+                let hs = MemoryHeadStore::new();
+                let ps = MemoryPackStore::new();
+                let mut pack = cowtree::PackBuilder::new();
+                pack.push(cowtree::sha256(b"data"), b"data").unwrap();
+                let valid = pack.finish().unwrap().pop().unwrap();
+                ps.write_pack(&valid.pack_id, &valid.bytes).await.unwrap();
+                let malformed = cowtree::PackMeta {
+                    pack_id: PackId(invalid.to_owned()),
+                    size: 1,
+                    entry_count: 1,
+                    created_at: now,
+                };
+                hs.stage_objects(&[], &[malformed], &[], now).await.unwrap();
+                assert_eq!(
+                    collect_garbage_with_grace(&hs, &ps, now, 0).await,
+                    Err(Errno::EIO)
+                );
+                assert!(ps.stat_pack(&valid.pack_id).await.unwrap().is_some());
+            }
+        })
+        .unwrap();
+    }
 }

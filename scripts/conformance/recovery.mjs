@@ -81,7 +81,7 @@ export async function recoverInterrupted({dir=tmpdir(),env=process.env,kill=proc
       try {kill(-group.pid,0);unverified.push(group.name);}catch {}
     }
     // Anything else of the run that names its state directory, such as the browser, which
-    // Playwright starts in a process group of its own.
+    // runs in a process group of its own.
     const others=stateProcesses(state);
     const remaining=others.length?await stopProcesses(others,kill,timeout):0;
     const processes={stopped:others.length-remaining,remaining};

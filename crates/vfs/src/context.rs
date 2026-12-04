@@ -126,6 +126,10 @@ impl SharedFdTable {
         Rc::ptr_eq(&self.0, &other.0)
     }
 
+    pub fn posix_owner(&self) -> u64 {
+        self.0.borrow().posix_owner()
+    }
+
     pub fn fork_clone(&self, share: bool) -> Self {
         if share {
             Self(Rc::clone(&self.0))

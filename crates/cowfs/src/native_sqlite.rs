@@ -51,6 +51,7 @@ const SQLITE_ROW: c_int = 100;
 const SQLITE_DONE: c_int = 101;
 const SQLITE_NULL: c_int = 5;
 
+const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
 const SQLITE_OPEN_READWRITE: c_int = 0x0000_0002;
 const SQLITE_OPEN_CREATE: c_int = 0x0000_0004;
 
@@ -147,17 +148,10 @@ impl Drop for Stmt {
 }
 
 impl Db {
-    fn open(path: &Path) -> Result<Self> {
+    fn open(path: &Path, flags: c_int) -> Result<Self> {
         let c_path = CString::new(path.to_string_lossy().as_bytes()).map_err(|_| Errno::EINVAL)?;
         let mut raw: *mut Sqlite3 = ptr::null_mut();
-        let rc = unsafe {
-            sqlite3_open_v2(
-                c_path.as_ptr(),
-                &mut raw,
-                SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
-                ptr::null(),
-            )
-        };
+        let rc = unsafe { sqlite3_open_v2(c_path.as_ptr(), &mut raw, flags, ptr::null()) };
         if rc != SQLITE_OK || raw.is_null() {
             if !raw.is_null() {
                 unsafe {
@@ -171,6 +165,44 @@ impl Db {
             sqlite3_busy_timeout(db.raw, 5000);
         }
         Ok(db)
+    }
+
+    fn read_stored_format_version(&self) -> Result<Option<u32>> {
+        let stmt = self.prepare("SELECT value FROM meta WHERE key = 'format_version'")?;
+        if !stmt.step_row()? {
+            return Ok(None);
+        }
+        let s = stmt.col_str(0)?;
+        s.parse::<u32>().map(Some).map_err(|_| Errno::EIO)
+    }
+
+    fn validate_schema_version(&self) -> Result<()> {
+        // A fresh schema may have no version until mkfs. Only an empty database
+        // or one with our metadata table can be initialized here.
+        let schema = self.prepare("SELECT type, name FROM sqlite_master")?;
+        let mut any = false;
+        let mut meta = false;
+        let mut heads = false;
+        while schema.step_row()? {
+            any = true;
+            match (schema.col_str(0)?.as_str(), schema.col_str(1)?.as_str()) {
+                ("table", "meta") => meta = true,
+                ("table", "heads") => heads = true,
+                _ => {}
+            }
+        }
+        drop(schema);
+        if !any {
+            return Ok(());
+        }
+        if !meta {
+            return Err(Errno::EPROTONOSUPPORT);
+        }
+        match self.read_stored_format_version()? {
+            Some(COWFS_FORMAT_VERSION) => Ok(()),
+            None if heads && !self.prepare("SELECT 1 FROM heads LIMIT 1")?.step_row()? => Ok(()),
+            _ => Err(Errno::EPROTONOSUPPORT),
+        }
     }
 
     fn exec(&self, sql: &str) -> Result<()> {
@@ -243,6 +275,11 @@ impl Stmt {
         Ok(())
     }
 
+    fn bind_pack_id(&self, idx: c_int, id: &PackId) -> Result<()> {
+        id.validate()?;
+        self.bind_str(idx, &id.0)
+    }
+
     fn bind_opt_str(&self, idx: c_int, val: Option<&str>) -> Result<()> {
         match val {
             Some(s) => self.bind_str(idx, s),
@@ -309,6 +346,10 @@ impl Stmt {
             .map_err(|_| Errno::EIO)
     }
 
+    fn col_pack_id(&self, col: c_int) -> Result<PackId> {
+        PackId::parse(self.col_str(col)?).map_err(|_| Errno::EIO)
+    }
+
     fn col_opt_str(&self, col: c_int) -> Result<Option<String>> {
         if unsafe { sqlite3_column_type(self.raw, col) } == SQLITE_NULL {
             return Ok(None);
@@ -348,23 +389,31 @@ fn ts_expired(created_at: Timespec, now: Timespec, grace_window_secs: u64) -> bo
     exp_sec < now.sec || (exp_sec == now.sec && created_at.nsec <= now.nsec)
 }
 
-fn random_hex_16() -> String {
+fn random_hex_16() -> Result<String> {
     let mut bytes = [0u8; 16];
-    let ok = File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .is_ok();
-    if !ok {
-        let seq = FORK_SEQ.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let mut seed = Vec::with_capacity(28);
-        seed.extend_from_slice(&pid.to_be_bytes());
-        seed.extend_from_slice(&seq.to_be_bytes());
-        seed.extend_from_slice(&nanos.to_be_bytes());
-        let h = sha256(&seed);
-        bytes.copy_from_slice(&h[..16]);
+    let remaining = bytes.as_mut_slice();
+    #[cfg(target_os = "linux")]
+    let mut remaining = remaining;
+    #[cfg(target_os = "linux")]
+    while !remaining.is_empty() {
+        // SAFETY: getrandom writes at most remaining.len() bytes into this slice.
+        let n = unsafe { libc::getrandom(remaining.as_mut_ptr().cast(), remaining.len(), 0) };
+        if n > 0 {
+            remaining = &mut remaining[n as usize..];
+        } else if n == -1 {
+            match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::ENOSYS) => break,
+                _ => return Err(Errno::EIO),
+            }
+        } else {
+            return Err(Errno::EIO);
+        }
+    }
+    if !remaining.is_empty() {
+        File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(remaining))
+            .map_err(|_| Errno::EIO)?;
     }
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(32);
@@ -372,7 +421,7 @@ fn random_hex_16() -> String {
         out.push(HEX[(b >> 4) as usize] as char);
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
-    out
+    Ok(out)
 }
 
 struct FlockWriterGuard {
@@ -498,7 +547,6 @@ fn sync_dir(dir: &Path) -> Result<()> {
 // NativeSqliteHeadStore
 // -----------------------------------------------------------------------------
 
-static FORK_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Native SQLite (`WAL` + `synchronous=FULL`) + `flock` implementation of [`HeadStore`].
 pub struct NativeSqliteHeadStore {
@@ -595,17 +643,27 @@ impl NativeSqliteHeadStore {
     pub fn open(state_dir: impl AsRef<Path>) -> Result<Self> {
         let state_dir = state_dir.as_ref().to_path_buf();
         let locks_dir = state_dir.join("locks");
-        fs::create_dir_all(&locks_dir).map_err(map_io_err)?;
+        fs::create_dir_all(&state_dir).map_err(map_io_err)?;
         let db_path = state_dir.join("cowfs.sqlite");
-        let db = Rc::new(Db::open(&db_path)?);
-        db.exec(INIT_SCHEMA_SQL)?;
-        Ok(Self {
+        if db_path.try_exists().map_err(map_io_err)? {
+            Db::open(&db_path, SQLITE_OPEN_READONLY)?.validate_schema_version()?;
+        }
+        let db = Rc::new(Db::open(
+            &db_path,
+            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+        )?);
+        // Recheck the actual writable connection if another opener raced initialization.
+        db.validate_schema_version()?;
+        let store = Self {
             state_dir,
             locks_dir,
             db,
             fail_next_commit: Cell::new(None),
             grace_window_secs: Cell::new(600),
-        })
+        };
+        fs::create_dir_all(&store.locks_dir).map_err(map_io_err)?;
+        store.db.exec(INIT_SCHEMA_SQL)?;
+        Ok(store)
     }
 
     pub fn state_dir(&self) -> &Path {
@@ -654,19 +712,8 @@ impl NativeSqliteHeadStore {
         Ok(true)
     }
 
-    fn read_stored_format_version(&self) -> Result<Option<u32>> {
-        let stmt = self
-            .db
-            .prepare("SELECT value FROM meta WHERE key = 'format_version'")?;
-        if !stmt.step_row()? {
-            return Ok(None);
-        }
-        let s = stmt.col_str(0)?;
-        s.parse::<u32>().map(Some).map_err(|_| Errno::EIO)
-    }
-
     fn ensure_format_compatible(&self) -> Result<()> {
-        if let Some(v) = self.read_stored_format_version()?
+        if let Some(v) = self.db.read_stored_format_version()?
             && v != COWFS_FORMAT_VERSION
         {
             return Err(Errno::EPROTONOSUPPORT);
@@ -746,7 +793,7 @@ impl NativeSqliteHeadStore {
                         "INSERT OR IGNORE INTO packs (pack_id, size, entry_count, created_sec, created_nsec) \
                          VALUES (?1, ?2, ?3, ?4, ?5)",
                     )?;
-            s.bind_str(1, &pm.pack_id.0)?;
+            s.bind_pack_id(1, &pm.pack_id)?;
             s.bind_u64(2, u64::from(pm.size))?;
             s.bind_u64(3, u64::from(pm.entry_count))?;
             s.bind_u64(4, now.sec)?;
@@ -759,7 +806,7 @@ impl NativeSqliteHeadStore {
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
             s.bind_blob(1, digest)?;
-            s.bind_str(2, &loc.pack_id.0)?;
+            s.bind_pack_id(2, &loc.pack_id)?;
             s.bind_u64(3, u64::from(loc.offset))?;
             s.bind_u64(4, u64::from(loc.len))?;
             s.bind_u64(5, u64::from(loc.raw_len))?;
@@ -835,22 +882,31 @@ impl NativeSqliteHeadStore {
 
     fn with_txn<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         self.db.exec("BEGIN IMMEDIATE")?;
-        match f() {
-            Ok(v) => {
-                self.db.exec("COMMIT")?;
-                Ok(v)
-            }
-            Err(e) => {
-                let _ = self.db.exec("ROLLBACK");
-                Err(e)
+        struct Transaction<'a> {
+            db: &'a Db,
+            committed: bool,
+        }
+        impl Drop for Transaction<'_> {
+            fn drop(&mut self) {
+                if !self.committed {
+                    let _ = self.db.exec("ROLLBACK");
+                }
             }
         }
+        let mut txn = Transaction {
+            db: &self.db,
+            committed: false,
+        };
+        let value = f()?;
+        txn.db.exec("COMMIT")?;
+        txn.committed = true;
+        Ok(value)
     }
 }
 
 impl HeadStore for NativeSqliteHeadStore {
     fn format_version(&self) -> BoxFuture<'_, Option<u32>> {
-        Box::pin(async move { self.read_stored_format_version() })
+        Box::pin(async move { self.db.read_stored_format_version() })
     }
 
     fn grace_window_secs(&self) -> u64 {
@@ -1121,7 +1177,7 @@ impl HeadStore for NativeSqliteHeadStore {
         Box::pin(async move {
             self.ensure_format_compatible()?;
             let _gc = acquire_flock_gc(&self.gc_lock_path(), false)?;
-            let pin_id = random_hex_16();
+            let pin_id = random_hex_16()?;
             let lock_path = self.ro_pin_lock_path(&pin_id);
             let pin_lock = try_flock_exclusive(&lock_path)?;
             let pinned_head = self.with_txn(|| {
@@ -1228,7 +1284,7 @@ impl HeadStore for NativeSqliteHeadStore {
                         let _gc = acquire_flock_gc(&self.gc_lock_path(), false)?;
                         for _ in 0..16 {
                             let fork_vol =
-                                VolumeId(format!("{}-fork-{}", volume.0, random_hex_16()));
+                                VolumeId(format!("{}-fork-{}", volume.0, random_hex_16()?));
                             let fork_lock =
                                 match try_flock_exclusive(&self.lock_path(&fork_vol, 1, 1)) {
                                     Ok(f) => f,
@@ -1378,7 +1434,7 @@ impl HeadStore for NativeSqliteHeadStore {
                 return Ok(None);
             }
             Ok(Some(BlockLoc {
-                pack_id: PackId(stmt.col_str(0)?),
+                pack_id: stmt.col_pack_id(0)?,
                 offset: stmt.col_u32(1),
                 len: stmt.col_u32(2),
                 raw_len: stmt.col_u32(3),
@@ -1437,7 +1493,7 @@ impl HeadStore for NativeSqliteHeadStore {
                         "INSERT OR IGNORE INTO packs (pack_id, size, entry_count, created_sec, created_nsec) \
                          VALUES (?1, ?2, ?3, ?4, ?5)",
                     )?;
-                    s.bind_str(1, &pm.pack_id.0)?;
+                    s.bind_pack_id(1, &pm.pack_id)?;
                     s.bind_u64(2, u64::from(pm.size))?;
                     s.bind_u64(3, u64::from(pm.entry_count))?;
                     s.bind_u64(4, req.committed_at.sec)?;
@@ -1450,7 +1506,7 @@ impl HeadStore for NativeSqliteHeadStore {
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     )?;
                     s.bind_blob(1, digest)?;
-                    s.bind_str(2, &loc.pack_id.0)?;
+                    s.bind_pack_id(2, &loc.pack_id)?;
                     s.bind_u64(3, u64::from(loc.offset))?;
                     s.bind_u64(4, u64::from(loc.len))?;
                     s.bind_u64(5, u64::from(loc.raw_len))?;
@@ -1880,11 +1936,11 @@ impl HeadStore for NativeSqliteHeadStore {
             let mut out = HashSet::new();
             let s1 = self.db.prepare("SELECT pack_id FROM packs")?;
             while s1.step_row()? {
-                out.insert(PackId(s1.col_str(0)?));
+                out.insert(s1.col_pack_id(0)?);
             }
             let s2 = self.db.prepare("SELECT DISTINCT pack_id FROM blocks")?;
             while s2.step_row()? {
-                out.insert(PackId(s2.col_str(0)?));
+                out.insert(s2.col_pack_id(0)?);
             }
             Ok(out)
         })
@@ -1991,7 +2047,7 @@ impl HeadStore for NativeSqliteHeadStore {
                     .db
                     .prepare("SELECT pack_id, created_sec, created_nsec FROM packs")?;
                 while sp.step_row()? {
-                    let pid = PackId(sp.col_str(0)?);
+                    let pid = sp.col_pack_id(0)?;
                     let ts = Timespec {
                         sec: sp.col_u64(1),
                         nsec: sp.col_u32(2),
@@ -2061,8 +2117,10 @@ pub struct NativePackStore {
     packs_dir: PathBuf,
     bytes_written: Cell<u64>,
     pack_writes: Cell<u64>,
+    sync_dir_calls: Cell<u64>,
     quota_bytes: Cell<Option<u64>>,
     fail_next_write: Cell<Option<Errno>>,
+    fail_next_sync_dir: Cell<Option<Errno>>,
 }
 
 impl NativePackStore {
@@ -2073,8 +2131,10 @@ impl NativePackStore {
             packs_dir,
             bytes_written: Cell::new(0),
             pack_writes: Cell::new(0),
+            sync_dir_calls: Cell::new(0),
             quota_bytes: Cell::new(None),
             fail_next_write: Cell::new(None),
+            fail_next_sync_dir: Cell::new(None),
         })
     }
 
@@ -2082,8 +2142,9 @@ impl NativePackStore {
         &self.packs_dir
     }
 
-    pub fn pack_path(&self, pack_id: &PackId) -> PathBuf {
-        self.packs_dir.join(format!("{}.pack", pack_id.0))
+    pub fn pack_path(&self, pack_id: &PackId) -> Result<PathBuf> {
+        pack_id.validate().map_err(|_| Errno::EIO)?;
+        Ok(self.packs_dir.join(format!("{}.pack", pack_id.0)))
     }
 
     pub fn set_quota_bytes(&self, quota: Option<u64>) {
@@ -2092,6 +2153,23 @@ impl NativePackStore {
 
     pub fn fail_next_write(&self, err: Errno) {
         self.fail_next_write.set(Some(err));
+    }
+
+    pub fn fail_next_sync_dir(&self, err: Errno) {
+        self.fail_next_sync_dir.set(Some(err));
+    }
+
+    pub fn sync_dir_calls(&self) -> u64 {
+        self.sync_dir_calls.get()
+    }
+
+    fn sync_packs_dir(&self) -> Result<()> {
+        if let Some(err) = self.fail_next_sync_dir.take() {
+            return Err(err);
+        }
+        sync_dir(&self.packs_dir)?;
+        self.sync_dir_calls.set(self.sync_dir_calls.get() + 1);
+        Ok(())
     }
 
     pub fn reset_counters(&self) {
@@ -2109,7 +2187,7 @@ impl NativePackStore {
 
     /// Bit-flip one byte on disk in a pack file (for corruption `EIO` tests).
     pub fn corrupt_pack_byte(&self, pack_id: &PackId, offset: u64) -> Result<bool> {
-        let path = self.pack_path(pack_id);
+        let path = self.pack_path(pack_id)?;
         let mut data = fs::read(&path).map_err(map_io_err)?;
         let idx = offset as usize;
         if idx >= data.len() {
@@ -2148,7 +2226,7 @@ impl PackStore for NativePackStore {
                 return Err(Errno::EINVAL);
             }
             let trailer = decode_pack_trailer(bytes)?;
-            let final_path = self.pack_path(pack_id);
+            let final_path = self.pack_path(pack_id)?;
             let meta = PackMeta {
                 pack_id: pack_id.clone(),
                 size: bytes.len() as u32,
@@ -2156,11 +2234,14 @@ impl PackStore for NativePackStore {
                 created_at: Timespec { sec: 0, nsec: 0 },
             };
             // Verify full length + SHA-256 before reusing an existing file on disk so a corrupt or
-            // truncated file is atomically replaced rather than indexed.
+            // truncated file is atomically replaced rather than indexed. Always complete the
+            // pack-directory durability barrier on reuse so a retry after a post-rename `sync_dir`
+            // failure cannot acknowledge an unsynced directory entry (`KERNEL2-P2-12`).
             if let Ok(existing) = fs::read(&final_path)
                 && existing.len() == bytes.len()
                 && digest_to_hex(&sha256(&existing)) == pack_id.0
             {
+                self.sync_packs_dir()?;
                 return Ok(meta);
             }
             if let Some(quota) = self.quota_bytes.get()
@@ -2184,7 +2265,7 @@ impl PackStore for NativePackStore {
                 f.sync_all().map_err(map_io_err)?;
                 drop(f);
                 fs::rename(&tmp_path, &final_path).map_err(map_io_err)?;
-                sync_dir(&self.packs_dir)?;
+                self.sync_packs_dir()?;
                 Ok(())
             })();
             if let Err(e) = write_res {
@@ -2209,7 +2290,7 @@ impl PackStore for NativePackStore {
             if end > PACK_MAX_BYTES as u64 {
                 return Err(Errno::EIO);
             }
-            let file = File::open(self.pack_path(pack_id)).map_err(map_io_err)?;
+            let file = File::open(self.pack_path(pack_id)?).map_err(map_io_err)?;
             if end > file.metadata().map_err(map_io_err)?.len() {
                 return Err(Errno::EIO);
             }
@@ -2230,7 +2311,7 @@ impl PackStore for NativePackStore {
 
     fn read_pack_trailer<'a>(&'a self, pack_id: &'a PackId) -> BoxFuture<'a, PackTrailer> {
         Box::pin(async move {
-            let file = File::open(self.pack_path(pack_id)).map_err(map_io_err)?;
+            let file = File::open(self.pack_path(pack_id)?).map_err(map_io_err)?;
             let file_len = file.metadata().map_err(map_io_err)?.len();
             if file_len < PACK_FOOTER_BYTES as u64 || file_len > PACK_MAX_BYTES as u64 {
                 return Err(Errno::EIO);
@@ -2251,7 +2332,7 @@ impl PackStore for NativePackStore {
 
     fn stat_pack<'a>(&'a self, pack_id: &'a PackId) -> BoxFuture<'a, Option<u64>> {
         Box::pin(async move {
-            match fs::metadata(self.pack_path(pack_id)) {
+            match fs::metadata(self.pack_path(pack_id)?) {
                 Ok(m) => Ok(Some(m.len())),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
                 Err(e) => Err(map_io_err(e)),
@@ -2269,7 +2350,7 @@ impl PackStore for NativePackStore {
                 if let Some(stem) = s.strip_suffix(".pack")
                     && !stem.starts_with('.')
                 {
-                    out.push(PackId(stem.to_string()));
+                    out.push(PackId::parse(stem.to_string()).map_err(|_| Errno::EIO)?);
                 }
             }
             out.sort();
@@ -2279,7 +2360,7 @@ impl PackStore for NativePackStore {
 
     fn delete_pack<'a>(&'a self, pack_id: &'a PackId) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            match fs::remove_file(self.pack_path(pack_id)) {
+            match fs::remove_file(self.pack_path(pack_id)?) {
                 Ok(()) => Ok(()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 Err(e) => Err(map_io_err(e)),
@@ -2290,3 +2371,134 @@ impl PackStore for NativePackStore {
 
 #[allow(dead_code)]
 fn _cstr_unused(_: &CStr) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct StateDir(PathBuf);
+    impl StateDir {
+        fn new() -> Self {
+            let path =
+                std::env::temp_dir().join(format!("cowfs-sqlite-{}", random_hex_16().unwrap()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for StateDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn incompatible_database_is_unchanged_before_wal_or_schema_initialization() {
+        let tmp = StateDir::new();
+        let path = tmp.0.join("cowfs.sqlite");
+        {
+            let db = Db::open(&path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE).unwrap();
+            db.exec(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+                     INSERT INTO meta VALUES ('format_version', '999');",
+            )
+            .unwrap();
+        }
+        let before = fs::read(&path).unwrap();
+        assert_eq!(
+            NativeSqliteHeadStore::open(&tmp.0).err(),
+            Some(Errno::EPROTONOSUPPORT)
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn failed_deferred_commit_and_unwind_both_roll_back() {
+        let tmp = StateDir::new();
+        let hs = NativeSqliteHeadStore::open(&tmp.0).unwrap();
+        hs.db
+            .exec(
+                "CREATE TABLE parent (id INTEGER PRIMARY KEY);
+            CREATE TABLE child (id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);",
+            )
+            .unwrap();
+        assert!(
+            hs.with_txn(|| hs.db.exec("INSERT INTO child VALUES (1)"))
+                .is_err()
+        );
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _: Result<()> = hs.with_txn(|| {
+                hs.db.exec("INSERT INTO parent VALUES (1)")?;
+                panic!("abort before commit")
+            });
+        }));
+        assert!(panic.is_err());
+        hs.with_txn(|| hs.db.exec("INSERT INTO parent VALUES (1)"))
+            .unwrap();
+        let rows = hs.db.prepare("SELECT count(*) FROM child").unwrap();
+        assert!(rows.step_row().unwrap());
+        assert_eq!(rows.col_u64(0), 0);
+    }
+
+    #[test]
+    fn pack_paths_and_stored_pack_ids_reject_malformed_text() {
+        let tmp = StateDir::new();
+        let hs = NativeSqliteHeadStore::open(&tmp.0).unwrap();
+        let ps = NativePackStore::open(&tmp.0).unwrap();
+        for invalid in ["../escape", "a/b", "a\0b", &"AA".repeat(32)] {
+            assert_eq!(ps.pack_path(&PackId(invalid.to_owned())), Err(Errno::EIO));
+            hs.db.exec("DELETE FROM blocks; DELETE FROM packs").unwrap();
+            for sql in [
+                "INSERT INTO blocks VALUES(zeroblob(32),CAST(?1 AS TEXT),0,1,1,0)",
+                "INSERT INTO packs VALUES(CAST(?1 AS TEXT),1,1,0,0)",
+            ] {
+                let stmt = hs.db.prepare(sql).unwrap();
+                stmt.bind_blob(1, invalid.as_bytes()).unwrap();
+                stmt.step_done().unwrap();
+            }
+            assert_eq!(
+                vfs::now_or_never(hs.lookup_block(&[0; 32])).unwrap(),
+                Err(Errno::EIO)
+            );
+            assert_eq!(
+                vfs::now_or_never(hs.list_indexed_packs()).unwrap(),
+                Err(Errno::EIO)
+            );
+        }
+    }
+
+    #[test]
+    fn write_pack_retry_completes_sync_dir_after_post_rename_sync_failure() {
+        let tmp = StateDir::new();
+        let ps = NativePackStore::open(&tmp.0).unwrap();
+        let mut builder = cowtree::PackBuilder::new();
+        builder
+            .push(cowtree::sha256(b"durable-retry-payload"), b"durable-retry-payload")
+            .unwrap();
+        let pack = builder.finish().unwrap().pop().unwrap();
+
+        // Fail the directory fsync AFTER atomic rename leaves the final pack file on disk.
+        ps.fail_next_sync_dir(Errno::EIO);
+        assert_eq!(
+            vfs::now_or_never(ps.write_pack(&pack.pack_id, &pack.bytes)).unwrap(),
+            Err(Errno::EIO)
+        );
+        assert!(ps.pack_path(&pack.pack_id).unwrap().exists());
+        assert_eq!(ps.sync_dir_calls(), 0);
+
+        // Retry hits the verified-existing-file path and MUST execute `sync_dir` before Ok!
+        ps.fail_next_sync_dir(Errno::EIO);
+        assert_eq!(
+            vfs::now_or_never(ps.write_pack(&pack.pack_id, &pack.bytes)).unwrap(),
+            Err(Errno::EIO)
+        );
+        assert_eq!(ps.sync_dir_calls(), 0);
+
+        // Once directory sync succeeds, retry returns Ok and increments sync_dir_calls.
+        let meta = vfs::now_or_never(ps.write_pack(&pack.pack_id, &pack.bytes))
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.pack_id, pack.pack_id);
+        assert_eq!(ps.sync_dir_calls(), 1);
+    }
+}

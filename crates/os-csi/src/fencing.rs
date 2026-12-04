@@ -11,11 +11,11 @@
 
 use crate::spec::{CsiError, CsiResult, CsiStatusCode};
 use abi::Errno;
+use os_cluster_state::fencing::{decode_record, encode_record};
 use os_cluster_state::{
     ClusterCall, ClusterError, ClusterReply, Compare, CompareOp, CompareTarget, KeyValue, RangeEnd,
     TxnOp, TxnOpReply, valid_key_segment, valid_tenant_name,
 };
-use os_cluster_state::fencing::{decode_record, encode_record};
 use os_cluster_state::{ClusterGrant, ClusterStore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -44,9 +44,24 @@ impl CsiVolumeKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumeState {
+    Provisioning,
+    #[default]
+    Ready,
+    Deleting,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CsiVolumeRecord {
+    #[serde(default)]
+    pub state: VolumeState,
+    #[serde(default)]
+    pub spec_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topology_node: Option<String>,
     pub volume_id: String,
     pub name: String,
     pub name_hash: String,
@@ -63,6 +78,10 @@ pub struct CsiVolumeRecord {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CsiSnapshotRecord {
+    #[serde(default)]
+    pub state: VolumeState,
+    #[serde(default)]
+    pub block_size: Option<u32>,
     pub snapshot_id: String,
     pub name: String,
     pub name_hash: String,
@@ -202,13 +221,23 @@ pub async fn get_exact_kv<C: ClusterStore>(
     key: String,
     now_secs: u64,
 ) -> CsiResult<Option<KeyValue>> {
+    get_exact_kv_at(store, grant, key, 0, now_secs).await
+}
+
+pub(crate) async fn get_exact_kv_at<C: ClusterStore>(
+    store: &C,
+    grant: &ClusterGrant,
+    key: String,
+    revision: u64,
+    now_secs: u64,
+) -> CsiResult<Option<KeyValue>> {
     let reply = store
         .rpc(
             grant,
             ClusterCall::Range {
                 key,
                 range_end: RangeEnd::Exact,
-                revision: 0,
+                revision,
                 limit: Some(1),
                 keys_only: false,
                 count_only: false,
@@ -230,25 +259,10 @@ pub async fn list_prefix_kvs<C: ClusterStore>(
     limit: Option<u32>,
     now_secs: u64,
 ) -> CsiResult<Vec<KeyValue>> {
-    let reply = store
-        .rpc(
-            grant,
-            ClusterCall::Range {
-                key: prefix,
-                range_end: RangeEnd::Prefix,
-                revision: 0,
-                limit,
-                keys_only: false,
-                count_only: false,
-            },
-            now_secs,
-        )
+    os_cluster_state::range::scan_prefix(store, grant, &prefix, limit.unwrap_or(256), now_secs)
         .await
-        .map_err(map_cluster_err)?;
-    match reply {
-        ClusterReply::Range { kvs, .. } => Ok(kvs),
-        _ => Err(CsiError::internal("unexpected ClusterState reply")),
-    }
+        .map(|(_, rows)| rows)
+        .map_err(map_cluster_err)
 }
 
 /// Atomically acquire a fenced publish lease for `(volume_id, node_id)` in `ClusterState`.
@@ -275,18 +289,20 @@ pub async fn acquire_volume_publish_lease<C: ClusterStore>(
     let rw_k = csi_attachment_key(tenant, volume_id)?;
     let ro_k = csi_ro_attachment_key(tenant, volume_id, node_id)?;
 
-    // Ensure the volume exists.
-    if get_exact_kv(store, grant, vol_k.clone(), now_secs)
-        .await?
-        .is_none()
-    {
-        return Err(CsiError::not_found(format!(
-            "volume {volume_id} does not exist"
-        )));
-    }
-
     // Retry bounded CAS loop on concurrent fence counter updates.
     for _ in 0..8 {
+        // Re-check volume existence, Ready state, and fresh ModRevision on every attempt so a
+        // concurrent transition to Deleting aborts publish immediately (CLOUD2-P1-21).
+        let vol = get_exact_kv(store, grant, vol_k.clone(), now_secs)
+            .await?
+            .ok_or_else(|| CsiError::not_found("volume does not exist"))?;
+        if decode_record::<CsiVolumeRecord>(&vol)
+            .map_err(map_cluster_err)?
+            .state
+            != VolumeState::Ready
+        {
+            return Err(CsiError::failed_precondition("volume is not ready"));
+        }
         let rw_kv = get_exact_kv(store, grant, rw_k.clone(), now_secs).await?;
         let fence_kv = get_exact_kv(store, grant, fence_k.clone(), now_secs).await?;
 
@@ -442,8 +458,8 @@ pub async fn acquire_volume_publish_lease<C: ClusterStore>(
         let mut compares = vec![
             Compare {
                 key: vol_k.clone(),
-                op: CompareOp::Greater,
-                target: CompareTarget::Version(0),
+                op: CompareOp::Equal,
+                target: CompareTarget::ModRevision(vol.mod_revision),
             },
             fence_cmp,
         ];
@@ -546,10 +562,18 @@ pub async fn acquire_volume_publish_lease<C: ClusterStore>(
     ))
 }
 
+/// Verified publish fencing record together with authoritative `remaining_ttl_secs`
+/// reported by `ClusterState::LeaseTimeToLive`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedVolumeFence {
+    pub attachment: VolumeAttachmentRecord,
+    pub remaining_ttl_secs: u64,
+}
+
 /// Authoritatively verify a node's publish fencing token (`fence_epoch`, `lease_id`, `node_id`)
-/// against `ClusterState`. Returns `FailedPrecondition` (`ESTALE`) on any mismatch or expired lease.
+/// against `ClusterState`, returning both the attachment record and `remaining_ttl_secs`.
 #[allow(clippy::too_many_arguments)]
-pub async fn verify_volume_fence<C: ClusterStore>(
+pub async fn verify_volume_fence_with_ttl<C: ClusterStore>(
     store: &C,
     grant: &ClusterGrant,
     tenant: &str,
@@ -559,7 +583,7 @@ pub async fn verify_volume_fence<C: ClusterStore>(
     expected_lease_id: u64,
     readonly: bool,
     now_secs: u64,
-) -> CsiResult<VolumeAttachmentRecord> {
+) -> CsiResult<VerifiedVolumeFence> {
     let key = if readonly {
         csi_ro_attachment_key(tenant, volume_id, node_id)?
     } else {
@@ -608,15 +632,177 @@ pub async fn verify_volume_fence<C: ClusterStore>(
     match ttl {
         ClusterReply::LeaseTtl {
             remaining_ttl_secs, ..
-        } if remaining_ttl_secs > 0 => Ok(att),
+        } if remaining_ttl_secs > 0 => Ok(VerifiedVolumeFence {
+            attachment: att,
+            remaining_ttl_secs,
+        }),
         _ => Err(CsiError::failed_precondition(
             "ESTALE: publish lease expired",
         )),
     }
 }
 
+/// Authoritatively verify a node's publish fencing token (`fence_epoch`, `lease_id`, `node_id`)
+/// against `ClusterState`. Returns `FailedPrecondition` (`ESTALE`) on any mismatch or expired lease.
+#[allow(clippy::too_many_arguments)]
+pub async fn verify_volume_fence<C: ClusterStore>(
+    store: &C,
+    grant: &ClusterGrant,
+    tenant: &str,
+    volume_id: &str,
+    node_id: &str,
+    expected_fence_epoch: u64,
+    expected_lease_id: u64,
+    readonly: bool,
+    now_secs: u64,
+) -> CsiResult<VolumeAttachmentRecord> {
+    verify_volume_fence_with_ttl(
+        store,
+        grant,
+        tenant,
+        volume_id,
+        node_id,
+        expected_fence_epoch,
+        expected_lease_id,
+        readonly,
+        now_secs,
+    )
+    .await
+    .map(|v| v.attachment)
+}
+
+async fn release_single_attachment<C: ClusterStore>(
+    store: &C,
+    grant: &ClusterGrant,
+    key: String,
+    kv: &KeyValue,
+    att: &VolumeAttachmentRecord,
+    now_secs: u64,
+) -> CsiResult<()> {
+    let del_res = store
+        .rpc(
+            grant,
+            ClusterCall::Txn {
+                compare: vec![Compare {
+                    key: key.clone(),
+                    op: CompareOp::Equal,
+                    target: CompareTarget::ModRevision(kv.mod_revision),
+                }],
+                success: vec![TxnOp::DeleteRange {
+                    key: key.clone(),
+                    range_end: RangeEnd::Exact,
+                    prev_kv: false,
+                }],
+                failure: vec![],
+            },
+            now_secs,
+        )
+        .await;
+    match del_res {
+        Ok(ClusterReply::Txn {
+            succeeded: true, ..
+        }) => {}
+        Ok(ClusterReply::Txn {
+            succeeded: false, ..
+        }) => {
+            // Re-read to confirm whether this exact attachment generation is still present.
+            if let Some(cur) = get_exact_kv(store, grant, key.clone(), now_secs).await? {
+                let cur_att: VolumeAttachmentRecord =
+                    decode_record(&cur).map_err(map_cluster_err)?;
+                if cur_att.node_id == att.node_id
+                    && cur_att.lease_id == att.lease_id
+                    && cur_att.fence_epoch == att.fence_epoch
+                {
+                    return Err(CsiError::new(
+                        CsiStatusCode::Aborted,
+                        "concurrent attachment update during unpublish; retry",
+                    ));
+                }
+            }
+        }
+        Ok(_) => {
+            return Err(CsiError::unavailable(
+                "unexpected ClusterState reply while deleting attachment",
+            ));
+        }
+        Err(e) => {
+            // Re-read on ambiguous store error: only proceed if the exact generation is already gone.
+            match get_exact_kv(store, grant, key.clone(), now_secs).await {
+                Ok(None) => {}
+                Ok(Some(cur)) => {
+                    let same = decode_record::<VolumeAttachmentRecord>(&cur).ok().is_some_and(
+                        |cur_att| {
+                            cur_att.node_id == att.node_id
+                                && cur_att.lease_id == att.lease_id
+                                && cur_att.fence_epoch == att.fence_epoch
+                        },
+                    );
+                    if same {
+                        return Err(CsiError::unavailable(format!(
+                            "failed to delete attachment {key}: {e}"
+                        )));
+                    }
+                }
+                Err(_) => {
+                    return Err(CsiError::unavailable(format!(
+                        "uncertain attachment release for {key}: {e}"
+                    )));
+                }
+            }
+        }
+    }
+
+    if att.lease_id != 0 {
+        match store
+            .rpc(
+                grant,
+                ClusterCall::LeaseRevoke {
+                    lease_id: att.lease_id,
+                },
+                now_secs,
+            )
+            .await
+        {
+            Ok(ClusterReply::LeaseRevoked { .. }) => {}
+            Err(e) if e.errno == Errno::ENOENT => {}
+            Ok(_) => {
+                return Err(CsiError::unavailable(
+                    "unexpected ClusterState reply while revoking publish lease",
+                ));
+            }
+            Err(e) => {
+                // Re-check lease TTL on ambiguous error: if still alive or unreachable, fail retryably.
+                match store
+                    .rpc(
+                        grant,
+                        ClusterCall::LeaseTimeToLive {
+                            lease_id: att.lease_id,
+                            keys: false,
+                        },
+                        now_secs,
+                    )
+                    .await
+                {
+                    Err(e2) if e2.errno == Errno::ENOENT => {}
+                    Ok(ClusterReply::LeaseTtl {
+                        remaining_ttl_secs: 0,
+                        ..
+                    }) => {}
+                    _ => {
+                        return Err(CsiError::unavailable(format!(
+                            "uncertain publish lease revoke for lease {}: {e}",
+                            att.lease_id
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Release a node's publish attachment (RW or RO) and revoke its `ClusterState` lease.
-/// Idempotent when already unpublished.
+/// Idempotent when already unpublished; returns retryable errors if release state is uncertain.
 pub async fn release_volume_publish_lease<C: ClusterStore>(
     store: &C,
     grant: &ClusterGrant,
@@ -630,34 +816,7 @@ pub async fn release_volume_publish_lease<C: ClusterStore>(
     if let Some(kv) = get_exact_kv(store, grant, rw_k.clone(), now_secs).await? {
         let att: VolumeAttachmentRecord = decode_record(&kv).map_err(map_cluster_err)?;
         if node_id.is_empty() || att.node_id == node_id {
-            let _ = store
-                .rpc(
-                    grant,
-                    ClusterCall::Txn {
-                        compare: vec![Compare {
-                            key: rw_k.clone(),
-                            op: CompareOp::Equal,
-                            target: CompareTarget::ModRevision(kv.mod_revision),
-                        }],
-                        success: vec![TxnOp::DeleteRange {
-                            key: rw_k,
-                            range_end: RangeEnd::Exact,
-                            prev_kv: false,
-                        }],
-                        failure: vec![],
-                    },
-                    now_secs,
-                )
-                .await;
-            let _ = store
-                .rpc(
-                    grant,
-                    ClusterCall::LeaseRevoke {
-                        lease_id: att.lease_id,
-                    },
-                    now_secs,
-                )
-                .await;
+            release_single_attachment(store, grant, rw_k, &kv, &att, now_secs).await?;
         }
     }
 
@@ -666,71 +825,14 @@ pub async fn release_volume_publish_lease<C: ClusterStore>(
         let ro_k = csi_ro_attachment_key(tenant, volume_id, node_id)?;
         if let Some(kv) = get_exact_kv(store, grant, ro_k.clone(), now_secs).await? {
             let att: VolumeAttachmentRecord = decode_record(&kv).map_err(map_cluster_err)?;
-            let _ = store
-                .rpc(
-                    grant,
-                    ClusterCall::Txn {
-                        compare: vec![Compare {
-                            key: ro_k.clone(),
-                            op: CompareOp::Equal,
-                            target: CompareTarget::ModRevision(kv.mod_revision),
-                        }],
-                        success: vec![TxnOp::DeleteRange {
-                            key: ro_k,
-                            range_end: RangeEnd::Exact,
-                            prev_kv: false,
-                        }],
-                        failure: vec![],
-                    },
-                    now_secs,
-                )
-                .await;
-            let _ = store
-                .rpc(
-                    grant,
-                    ClusterCall::LeaseRevoke {
-                        lease_id: att.lease_id,
-                    },
-                    now_secs,
-                )
-                .await;
+            release_single_attachment(store, grant, ro_k, &kv, &att, now_secs).await?;
         }
     } else {
         let ro_prefix = csi_ro_attachments_prefix(tenant, volume_id)?;
         let ro_kvs = list_prefix_kvs(store, grant, ro_prefix, Some(256), now_secs).await?;
         for kv in ro_kvs {
-            let att: VolumeAttachmentRecord = match decode_record(&kv) {
-                Ok(a) => a,
-                Err(_) => continue,
-            };
-            let _ = store
-                .rpc(
-                    grant,
-                    ClusterCall::Txn {
-                        compare: vec![Compare {
-                            key: kv.key.clone(),
-                            op: CompareOp::Equal,
-                            target: CompareTarget::ModRevision(kv.mod_revision),
-                        }],
-                        success: vec![TxnOp::DeleteRange {
-                            key: kv.key,
-                            range_end: RangeEnd::Exact,
-                            prev_kv: false,
-                        }],
-                        failure: vec![],
-                    },
-                    now_secs,
-                )
-                .await;
-            let _ = store
-                .rpc(
-                    grant,
-                    ClusterCall::LeaseRevoke {
-                        lease_id: att.lease_id,
-                    },
-                    now_secs,
-                )
-                .await;
+            let att: VolumeAttachmentRecord = decode_record(&kv).map_err(map_cluster_err)?;
+            release_single_attachment(store, grant, kv.key.clone(), &kv, &att, now_secs).await?;
         }
     }
     Ok(())

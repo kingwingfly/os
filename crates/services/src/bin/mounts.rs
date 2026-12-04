@@ -1385,7 +1385,7 @@ impl MountsApp {
                     ClientEvent::DocumentMessage { surface_id, text }
                         if surface_id == self.surface_id =>
                     {
-                        if let Some(full) = self.doc_asm.feed(&text)
+                        if let Some(full) = self.doc_asm.feed(&text).into_payload(&text)
                             && let Ok(msg) = serde_json::from_str::<MountsUiMsg>(&full)
                         {
                             self.handle_ui_msg(msg)?;

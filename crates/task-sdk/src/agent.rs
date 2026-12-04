@@ -3,16 +3,16 @@
 //! publication, and guaranteed cleanup on `ESTALE`/`ECANCELED`/`EEXIST` (`Phase 9.1b #84`).
 use crate::{TaskSpec, matches_node};
 use abi::Errno;
+use os_cluster_state::fencing::{
+    FencedPublishFailure, FencedPublishOutcome, attempt_key, build_abort_attempt_txn,
+    build_claim_attempt_txn, build_publish_result_txn, build_reclaim_attempt_txn,
+    build_register_node_txn, classify_fenced_publish_result, decode_record, encode_record,
+    node_key, node_meta_key, outbox_key, result_key, workload_canceled_key,
+};
 use os_cluster_state::{
     AttemptRecord, CLUSTER_LEASE_MAX_TTL_SECS, CLUSTER_LEASE_MIN_TTL_SECS, ClusterCall,
-    ClusterError, ClusterReply, NodeMetaRecord, NodeRecord, OutboxRecord, RangeEnd, ResultRecord,
-    TxnOp, WorkloadRecord,
-};
-use os_cluster_state::fencing::{
-    FencedPublishFailure, FencedPublishOutcome, attempt_key, build_claim_attempt_txn,
-    build_publish_result_txn, build_reclaim_attempt_txn, build_register_node_txn,
-    classify_fenced_publish_result, decode_record, encode_record, node_key, node_meta_key,
-    result_key, workload_canceled_key,
+    ClusterError, ClusterReply, Compare, CompareOp, CompareTarget, NodeMetaRecord, NodeRecord,
+    OutboxRecord, RangeEnd, ResultRecord, TxnOp, TxnOpReply, WorkloadRecord,
 };
 use os_cluster_state::{BoxFuture, ClusterGrant, ClusterStore};
 use serde::{Deserialize, Serialize};
@@ -60,7 +60,7 @@ pub fn compute_self_fence_deadline_ms(send_mono_ms: u64, ttl_secs: u64) -> u64 {
 }
 
 /// Request handed to a host [`SandboxRunner`] after an attempt is atomically claimed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxRunRequest {
     pub workload_id: String,
     pub attempt_generation: u64,
@@ -79,7 +79,7 @@ pub struct SandboxRunOutcome {
 }
 
 /// Reference to a staged output snapshot uploaded before the fenced commit transaction.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StagedArtifact {
     pub repo: String,
     pub staging_tag: String,
@@ -87,6 +87,65 @@ pub struct StagedArtifact {
     pub media_type: String,
     /// Canonical immutable reference (`oci:<repo>@<manifest_digest>`).
     pub output_ref: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PendingPromotion {
+    request: SandboxRunRequest,
+    artifact: StagedArtifact,
+    #[serde(default)]
+    operation_id: String,
+    #[serde(default)]
+    attempts: u32,
+    #[serde(default)]
+    next_retry_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claimed_by: Option<String>,
+    #[serde(default)]
+    claim_until: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_error: Option<String>,
+}
+
+/// Result summary of one independent outbox promotion retry sweep.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PromotionRetrySummary {
+    pub promoted: usize,
+    pub deferred: usize,
+    pub failed: usize,
+}
+
+fn promotion_backoff_secs(attempts: u32) -> u64 {
+    let shift = attempts.saturating_sub(1).min(6);
+    (1u64 << shift).min(60)
+}
+
+fn operation_id(req: &SandboxRunRequest, claim_revision: u64) -> String {
+    // attempt_generation is unique within its workload, including after a node takeover.
+    let id = format!("pub-{}-{}", req.workload_id, req.attempt_generation);
+    if abi::auth_v2::valid_cluster_record_id(&id) {
+        id
+    } else {
+        // A claim is one workload per transaction. Its cluster revision is unique.
+        format!("pub:{claim_revision}")
+    }
+}
+
+fn pending_key(tenant: &str, req: &SandboxRunRequest) -> String {
+    format!(
+        "/t/{tenant}/outbox/promotions/{}/{}",
+        req.workload_id, req.attempt_generation
+    )
+}
+
+fn exact(key: String) -> TxnOp {
+    TxnOp::Range {
+        key,
+        range_end: RangeEnd::Exact,
+        limit: Some(1),
+        keys_only: false,
+        count_only: false,
+    }
 }
 
 /// Host sandbox runner abstraction (implemented by `os-native` `SandboxInstance`,
@@ -117,6 +176,18 @@ pub trait ArtifactStager {
         req: &'a SandboxRunRequest,
         staged: &'a StagedArtifact,
     ) -> BoxFuture<'a, Result<String, ClusterError>>;
+
+    /// Idempotent outbox promotion authorized from the committed publish operation (independent of
+    /// ephemeral per-attempt credentials that may already have been revoked during attempt cleanup).
+    /// Defaults to `promote_staged` for stagers whose credentials are already independent of attempts.
+    fn promote_outbox<'a>(
+        &'a self,
+        req: &'a SandboxRunRequest,
+        staged: &'a StagedArtifact,
+        _operation_id: &'a str,
+    ) -> BoxFuture<'a, Result<String, ClusterError>> {
+        self.promote_staged(req, staged)
+    }
 
     fn cleanup_staged<'a>(
         &'a self,
@@ -508,6 +579,9 @@ impl<S: ClusterStore> KubeletEngine<S> {
         if self.draining || self.is_self_fenced(pre_mono) {
             return Ok(None);
         }
+        // Best-effort independent outbox sweep: one failing promotion entry backs off per entry
+        // and MUST NOT block workload claiming across the tenant.
+        let _ = self.retry_pending_promotions(stager, wall_secs()).await;
         let Some(claimed) = self.try_claim_next(wall_secs(), pre_mono).await? else {
             return Ok(None);
         };
@@ -524,8 +598,319 @@ impl<S: ClusterStore> KubeletEngine<S> {
         Ok(Some(report))
     }
 
+    async fn finish_promotion<T: ArtifactStager>(
+        &self,
+        stager: &T,
+        pending: &PendingPromotion,
+        revision: u64,
+        now: u64,
+        from_outbox: bool,
+    ) -> Result<String, ClusterError> {
+        let promo_res = if from_outbox {
+            stager
+                .promote_outbox(&pending.request, &pending.artifact, &pending.operation_id)
+                .await
+        } else {
+            stager
+                .promote_staged(&pending.request, &pending.artifact)
+                .await
+        };
+        let output = match promo_res {
+            Ok(out) => out,
+            Err(err) => {
+                let mut failed = pending.clone();
+                failed.attempts = failed.attempts.saturating_add(1);
+                failed.next_retry_at = now.saturating_add(promotion_backoff_secs(failed.attempts));
+                failed.claimed_by = None;
+                failed.claim_until = 0;
+                failed.last_error = Some(err.to_string());
+                let key = pending_key(&self.grant.tenant, &pending.request);
+                if let Ok(value_b64) = encode_record(&failed) {
+                    let _ = self
+                        .store
+                        .rpc(
+                            &self.grant,
+                            ClusterCall::Txn {
+                                compare: vec![Compare {
+                                    key: key.clone(),
+                                    op: CompareOp::Equal,
+                                    target: CompareTarget::ModRevision(revision),
+                                }],
+                                success: vec![TxnOp::Put {
+                                    key,
+                                    value_b64,
+                                    lease_id: 0,
+                                    prev_kv: false,
+                                }],
+                                failure: vec![],
+                            },
+                            now,
+                        )
+                        .await;
+                }
+                return Err(err);
+            }
+        };
+        let key = pending_key(&self.grant.tenant, &pending.request);
+        let reply = self
+            .store
+            .rpc(
+                &self.grant,
+                ClusterCall::Txn {
+                    compare: vec![Compare {
+                        key: key.clone(),
+                        op: CompareOp::Equal,
+                        target: CompareTarget::ModRevision(revision),
+                    }],
+                    success: vec![TxnOp::DeleteRange {
+                        key,
+                        range_end: RangeEnd::Exact,
+                        prev_kv: false,
+                    }],
+                    failure: vec![exact(pending_key(&self.grant.tenant, &pending.request))],
+                },
+                now,
+            )
+            .await?;
+        match reply {
+            ClusterReply::Txn {
+                succeeded: true, ..
+            } => {}
+            ClusterReply::Txn { responses, .. }
+                if matches!(responses.first(), Some(TxnOpReply::Range { kvs, .. }) if kvs.is_empty()) =>
+                {}
+            _ => {
+                return Err(ClusterError::because(
+                    Errno::EIO,
+                    "promotion outbox generation changed",
+                ));
+            }
+        }
+        Ok(output)
+    }
+
+    /// Claim and retry eligible outbox promotion entries independently with per-entry backoff.
+    /// Individual promotion errors update that entry's backoff without halting sibling entries
+    /// or blocking workload scheduling.
+    pub async fn retry_pending_promotions<T: ArtifactStager>(
+        &self,
+        stager: &T,
+        now: u64,
+    ) -> Result<PromotionRetrySummary, ClusterError> {
+        let prefix = format!("/t/{}/outbox/promotions/", self.grant.tenant);
+        let (_, rows) =
+            os_cluster_state::range::scan_prefix(&self.store, &self.grant, &prefix, 256, now)
+                .await?;
+        let claim_lease = (self.config.lease_ttl_secs / 2).clamp(5, 30);
+        let mut summary = PromotionRetrySummary::default();
+        for kv in rows {
+            let Ok(pending) = decode_record::<PendingPromotion>(&kv) else {
+                summary.failed = summary.failed.saturating_add(1);
+                continue;
+            };
+            if pending_key(&self.grant.tenant, &pending.request) != kv.key {
+                summary.failed = summary.failed.saturating_add(1);
+                continue;
+            }
+            if pending.next_retry_at > now {
+                summary.deferred = summary.deferred.saturating_add(1);
+                continue;
+            }
+            if pending.claim_until > now
+                && pending.claimed_by.as_deref() != Some(self.config.node_id.as_str())
+            {
+                summary.deferred = summary.deferred.saturating_add(1);
+                continue;
+            }
+            // CAS-claim this outbox entry before running promotion so concurrent nodes do not race.
+            let mut claimed = pending;
+            claimed.claimed_by = Some(self.config.node_id.clone());
+            claimed.claim_until = now.saturating_add(claim_lease);
+            let Ok(value_b64) = encode_record(&claimed) else {
+                summary.failed = summary.failed.saturating_add(1);
+                continue;
+            };
+            let claim_reply = self
+                .store
+                .rpc(
+                    &self.grant,
+                    ClusterCall::Txn {
+                        compare: vec![Compare {
+                            key: kv.key.clone(),
+                            op: CompareOp::Equal,
+                            target: CompareTarget::ModRevision(kv.mod_revision),
+                        }],
+                        success: vec![TxnOp::Put {
+                            key: kv.key.clone(),
+                            value_b64,
+                            lease_id: 0,
+                            prev_kv: false,
+                        }],
+                        failure: vec![],
+                    },
+                    now,
+                )
+                .await;
+            let claimed_rev = match claim_reply {
+                Ok(ClusterReply::Txn {
+                    succeeded: true,
+                    revision,
+                    ..
+                }) => revision,
+                Ok(ClusterReply::Txn {
+                    succeeded: false, ..
+                }) => {
+                    summary.deferred = summary.deferred.saturating_add(1);
+                    continue;
+                }
+                Ok(_) | Err(_) => {
+                    summary.failed = summary.failed.saturating_add(1);
+                    continue;
+                }
+            };
+            match self
+                .finish_promotion(stager, &claimed, claimed_rev, now, true)
+                .await
+            {
+                Ok(_) => summary.promoted = summary.promoted.saturating_add(1),
+                Err(_) => summary.failed = summary.failed.saturating_add(1),
+            }
+        }
+        Ok(summary)
+    }
+
+    /// Compete atomically with an in-flight publish for the same durable operation ID.
+    /// A plain read of an absent result cannot rule out the original request arriving later.
+    async fn reconcile_publish<T: ArtifactStager>(
+        &self,
+        req: &SandboxRunRequest,
+        claim_revision: u64,
+        staged: Option<&StagedArtifact>,
+        stager: &T,
+        now: u64,
+    ) -> Result<Option<u64>, ClusterError> {
+        let tenant = &self.grant.tenant;
+        let id = operation_id(req, claim_revision);
+        let key = outbox_key(tenant, &id)?;
+        let result = result_key(tenant, &req.workload_id)?;
+        let aborted = OutboxRecord {
+            outbox_id: id.clone(),
+            workload_id: req.workload_id.clone(),
+            attempt_generation: req.attempt_generation,
+            created_at: now,
+            kind: "publish_aborted".into(),
+        };
+        let reply = self
+            .store
+            .rpc(
+                &self.grant,
+                ClusterCall::Txn {
+                    compare: vec![Compare {
+                        key: key.clone(),
+                        op: CompareOp::Equal,
+                        target: CompareTarget::Version(0),
+                    }],
+                    success: vec![
+                        TxnOp::Put {
+                            key: key.clone(),
+                            value_b64: encode_record(&aborted)?,
+                            lease_id: 0,
+                            prev_kv: false,
+                        },
+                        exact(result.clone()),
+                    ],
+                    failure: vec![exact(key), exact(result)],
+                },
+                now,
+            )
+            .await?;
+        let ClusterReply::Txn {
+            succeeded,
+            responses,
+            ..
+        } = reply
+        else {
+            return Err(ClusterError::new(Errno::EIO));
+        };
+        let Some(TxnOpReply::Range { kvs: results, .. }) = responses.get(1) else {
+            return Err(ClusterError::new(Errno::EIO));
+        };
+        if !succeeded {
+            let Some(TxnOpReply::Range { kvs, .. }) = responses.first() else {
+                return Err(ClusterError::new(Errno::EIO));
+            };
+            let operation: OutboxRecord =
+                decode_record(kvs.first().ok_or_else(|| ClusterError::new(Errno::EIO))?)?;
+            if operation.workload_id != req.workload_id
+                || operation.attempt_generation != req.attempt_generation
+                || operation.outbox_id != id
+            {
+                return Err(ClusterError::because(
+                    Errno::EIO,
+                    "conflicting publish operation identity",
+                ));
+            }
+            if operation.kind == "result_published" {
+                let kv = results
+                    .first()
+                    .ok_or_else(|| ClusterError::new(Errno::EIO))?;
+                let r: ResultRecord = decode_record(kv)?;
+                if r.node_id != req.node_id
+                    || r.node_generation != req.node_generation
+                    || r.attempt_generation != req.attempt_generation
+                    || r.output_ref.as_ref() != staged.map(|a| &a.output_ref)
+                {
+                    return Err(ClusterError::because(
+                        Errno::ESTALE,
+                        "published result belongs to another operation",
+                    ));
+                }
+                return Ok(Some(kv.mod_revision));
+            }
+            if operation.kind != "publish_aborted" {
+                return Err(ClusterError::new(Errno::EIO));
+            }
+        }
+        if let Some(artifact) = staged {
+            // Pending promotions are created atomically with durable results. A digest may
+            // also be referenced by a different workload in this tenant.
+            let (_, rows) = os_cluster_state::range::scan_prefix(
+                &self.store,
+                &self.grant,
+                &format!("/t/{tenant}/results/"),
+                256,
+                now,
+            )
+            .await?;
+            for kv in rows {
+                if decode_record::<ResultRecord>(&kv)?.output_ref.as_ref()
+                    == Some(&artifact.output_ref)
+                {
+                    return Ok(None);
+                }
+            }
+            let (_, pending) = os_cluster_state::range::scan_prefix(
+                &self.store,
+                &self.grant,
+                &format!("/t/{tenant}/outbox/promotions/"),
+                256,
+                now,
+            )
+            .await?;
+            for kv in pending {
+                if decode_record::<PendingPromotion>(&kv)?.artifact.output_ref
+                    == artifact.output_ref
+                {
+                    return Ok(None);
+                }
+            }
+            stager.cleanup_staged(req, artifact).await;
+        }
+        Ok(None)
+    }
+
     /// Scan `/t/<tenant>/workloads/` and atomically claim one pending workload or reclaim one
-    /// orphaned running workload whose prior node lease has expired/rotated.
+    /// running workload whose attempt was relinquished or whose prior node lease has expired/rotated.
     pub async fn try_claim_next(
         &self,
         now_secs: u64,
@@ -539,24 +924,14 @@ impl<S: ClusterStore> KubeletEngine<S> {
         };
         let tenant = &self.grant.tenant;
         let wl_prefix = format!("/t/{tenant}/workloads/");
-        let reply = self
-            .store
-            .rpc(
-                &self.grant,
-                ClusterCall::Range {
-                    key: wl_prefix.clone(),
-                    range_end: RangeEnd::Prefix,
-                    revision: 0,
-                    limit: Some(256),
-                    keys_only: false,
-                    count_only: false,
-                },
-                now_secs,
-            )
-            .await?;
-        let ClusterReply::Range { kvs, .. } = reply else {
-            return Err(ClusterError::new(Errno::EIO));
-        };
+        let (_, kvs) = os_cluster_state::range::scan_prefix(
+            &self.store,
+            &self.grant,
+            &wl_prefix,
+            256,
+            now_secs,
+        )
+        .await?;
 
         let mut canceled_ids = std::collections::BTreeSet::new();
         for kv in &kvs {
@@ -669,31 +1044,39 @@ impl<S: ClusterStore> KubeletEngine<S> {
                 let Ok(prev_attempt) = decode_record::<AttemptRecord>(&prev_att_kv) else {
                     continue;
                 };
-                // Check whether prior node's lease expired or rotated before sending reclaim Txn.
-                let prev_node_k = node_key(tenant, &prev_attempt.node_id)?;
-                let prev_node_alive_same_lease = match self
-                    .store
-                    .rpc(
-                        &self.grant,
-                        ClusterCall::Range {
-                            key: prev_node_k,
-                            range_end: RangeEnd::Exact,
-                            revision: 0,
-                            limit: Some(1),
-                            keys_only: true,
-                            count_only: false,
-                        },
-                        now_secs,
-                    )
-                    .await?
-                {
-                    ClusterReply::Range { kvs: nkvs, .. } => nkvs
-                        .first()
-                        .is_some_and(|nkv| nkv.lease_id == prev_attempt.node_lease_id),
-                    _ => true,
-                };
-                if prev_node_alive_same_lease {
+                if !matches!(
+                    prev_attempt.state.as_str(),
+                    "claimed" | "running" | "aborted"
+                ) {
                     continue;
+                }
+                if prev_attempt.state != "aborted" {
+                    // Check whether prior node's lease expired or rotated before sending reclaim Txn.
+                    let prev_node_k = node_key(tenant, &prev_attempt.node_id)?;
+                    let prev_node_alive_same_lease = match self
+                        .store
+                        .rpc(
+                            &self.grant,
+                            ClusterCall::Range {
+                                key: prev_node_k,
+                                range_end: RangeEnd::Exact,
+                                revision: 0,
+                                limit: Some(1),
+                                keys_only: true,
+                                count_only: false,
+                            },
+                            now_secs,
+                        )
+                        .await?
+                    {
+                        ClusterReply::Range { kvs: nkvs, .. } => nkvs
+                            .first()
+                            .is_some_and(|nkv| nkv.lease_id == prev_attempt.node_lease_id),
+                        _ => true,
+                    };
+                    if prev_node_alive_same_lease {
+                        continue;
+                    }
                 }
                 let next_gen = wl.current_attempt.saturating_add(1);
                 let mut updated = wl.clone();
@@ -761,6 +1144,42 @@ impl<S: ClusterStore> KubeletEngine<S> {
         .await
     }
 
+    async fn abort_claim(
+        &self,
+        claimed: &ClaimedAttempt,
+        errno: Errno,
+        now: u64,
+        workload_canceled: bool,
+    ) -> Result<AttemptExecutionReport, ClusterError> {
+        let txn = build_abort_attempt_txn(
+            &self.grant.tenant,
+            claimed.workload_mod_revision,
+            claimed.attempt_mod_revision,
+            &claimed.attempt,
+            now,
+            workload_canceled,
+        )?;
+        let ClusterReply::Txn { succeeded, .. } = self.store.rpc(&self.grant, txn, now).await?
+        else {
+            return Err(ClusterError::new(Errno::EIO));
+        };
+        let workload_id = claimed.attempt.workload_id.clone();
+        let attempt_generation = claimed.attempt.attempt_generation;
+        if succeeded {
+            Ok(AttemptExecutionReport::AbortedBeforePublish {
+                workload_id,
+                attempt_generation,
+                errno,
+            })
+        } else {
+            Ok(AttemptExecutionReport::Rejected {
+                workload_id,
+                attempt_generation,
+                failure: FencedPublishFailure::AttemptStale,
+            })
+        }
+    }
+
     /// Execute an already-claimed attempt using live wall/monotonic clocks and an optional live
     /// self-fence deadline reader sampled AFTER `run_attempt` finishes (before staging/publish).
     pub async fn execute_claimed_live<R, T, FWall, FMono, FDeadline>(
@@ -793,11 +1212,9 @@ impl<S: ClusterStore> KubeletEngine<S> {
                 runner
                     .cleanup_attempt(&req.workload_id, req.attempt_generation)
                     .await;
-                return Ok(AttemptExecutionReport::AbortedBeforePublish {
-                    workload_id: req.workload_id,
-                    attempt_generation: req.attempt_generation,
-                    errno: err.errno,
-                });
+                return self
+                    .abort_claim(&claimed, err.errno, wall_secs(), false)
+                    .await;
             }
         };
 
@@ -813,11 +1230,9 @@ impl<S: ClusterStore> KubeletEngine<S> {
             runner
                 .cleanup_attempt(&req.workload_id, req.attempt_generation)
                 .await;
-            return Ok(AttemptExecutionReport::AbortedBeforePublish {
-                workload_id: req.workload_id,
-                attempt_generation: req.attempt_generation,
-                errno: Errno::ESTALE,
-            });
+            return self
+                .abort_claim(&claimed, Errno::ESTALE, wall_secs(), false)
+                .await;
         }
         let cancel_k = workload_canceled_key(&self.grant.tenant, &req.workload_id)?;
         if let Ok(ClusterReply::Range { kvs, .. }) = self
@@ -840,11 +1255,9 @@ impl<S: ClusterStore> KubeletEngine<S> {
             runner
                 .cleanup_attempt(&req.workload_id, req.attempt_generation)
                 .await;
-            return Ok(AttemptExecutionReport::AbortedBeforePublish {
-                workload_id: req.workload_id,
-                attempt_generation: req.attempt_generation,
-                errno: Errno::ECANCELED,
-            });
+            return self
+                .abort_claim(&claimed, Errno::ECANCELED, wall_secs(), true)
+                .await;
         }
 
         let staged = if outcome.exit_code == 0 {
@@ -854,11 +1267,9 @@ impl<S: ClusterStore> KubeletEngine<S> {
                     runner
                         .cleanup_attempt(&req.workload_id, req.attempt_generation)
                         .await;
-                    return Ok(AttemptExecutionReport::AbortedBeforePublish {
-                        workload_id: req.workload_id,
-                        attempt_generation: req.attempt_generation,
-                        errno: err.errno,
-                    });
+                    return self
+                        .abort_claim(&claimed, err.errno, wall_secs(), false)
+                        .await;
                 }
             }
         } else {
@@ -871,121 +1282,164 @@ impl<S: ClusterStore> KubeletEngine<S> {
         }
         let pub_wall_secs = wall_secs();
         if self.is_self_fenced(mono_ms()) {
-            if let Some(ref s) = staged {
-                stager.cleanup_staged(&req, s).await;
-            }
+            let reconciled = self
+                .reconcile_publish(
+                    &req,
+                    claimed.attempt_mod_revision,
+                    staged.as_ref(),
+                    stager,
+                    pub_wall_secs,
+                )
+                .await;
             runner
                 .cleanup_attempt(&req.workload_id, req.attempt_generation)
                 .await;
-            return Ok(AttemptExecutionReport::AbortedBeforePublish {
-                workload_id: req.workload_id,
-                attempt_generation: req.attempt_generation,
-                errno: Errno::ESTALE,
-            });
+            reconciled?;
+            return self
+                .abort_claim(&claimed, Errno::ESTALE, wall_secs(), false)
+                .await;
         }
 
-        let terminal_state = if outcome.exit_code == 0 {
-            "succeeded"
-        } else {
-            "failed"
-        };
-        let mut finished_wl = claimed.workload.clone();
-        finished_wl.desired_state = terminal_state.into();
-        let mut finished_att = claimed.attempt.clone();
-        finished_att.state = terminal_state.into();
-        finished_att.finished_at = Some(pub_wall_secs);
+        let result = async {
+            let terminal_state = if outcome.exit_code == 0 {
+                "succeeded"
+            } else {
+                "failed"
+            };
+            let mut finished_wl = claimed.workload.clone();
+            finished_wl.desired_state = terminal_state.into();
+            let mut finished_att = claimed.attempt.clone();
+            finished_att.state = terminal_state.into();
+            finished_att.finished_at = Some(pub_wall_secs);
 
-        let result_rec = ResultRecord {
-            workload_id: req.workload_id.clone(),
-            attempt_generation: req.attempt_generation,
-            node_id: req.node_id.clone(),
-            node_generation: req.node_generation,
-            exit_code: outcome.exit_code,
-            output_ref: staged.as_ref().map(|s| s.output_ref.clone()),
-            summary: outcome
-                .summary
-                .as_ref()
-                .map(|s| s.chars().take(1024).collect()),
-            published_at: pub_wall_secs,
-        };
-        let outbox = OutboxRecord {
-            outbox_id: format!("pub-{}-{}", req.workload_id, req.attempt_generation),
-            workload_id: req.workload_id.clone(),
-            attempt_generation: req.attempt_generation,
-            kind: "result_published".into(),
-            created_at: pub_wall_secs,
-        };
+            let result_rec = ResultRecord {
+                workload_id: req.workload_id.clone(),
+                attempt_generation: req.attempt_generation,
+                node_id: req.node_id.clone(),
+                node_generation: req.node_generation,
+                exit_code: outcome.exit_code,
+                output_ref: staged.as_ref().map(|s| s.output_ref.clone()),
+                summary: outcome
+                    .summary
+                    .as_ref()
+                    .map(|s| s.chars().take(1024).collect()),
+                published_at: pub_wall_secs,
+            };
+            let outbox = OutboxRecord {
+                outbox_id: operation_id(&req, claimed.attempt_mod_revision),
+                workload_id: req.workload_id.clone(),
+                attempt_generation: req.attempt_generation,
+                kind: "result_published".into(),
+                created_at: pub_wall_secs,
+            };
 
-        let pub_call = build_publish_result_txn(
-            &self.grant.tenant,
-            claimed.workload_mod_revision,
-            claimed.node_mod_revision,
-            claimed.node_lease_id,
-            claimed.attempt_mod_revision,
-            &finished_wl,
-            &finished_att,
-            &result_rec,
-            Some(&outbox),
-        )?;
-        let pub_reply = match self.store.rpc(&self.grant, pub_call, pub_wall_secs).await {
-            Ok(r) => r,
-            Err(err) => {
-                if let Some(ref s) = staged {
-                    stager.cleanup_staged(&req, s).await;
+            let mut pub_call = build_publish_result_txn(
+                &self.grant.tenant,
+                claimed.workload_mod_revision,
+                claimed.node_mod_revision,
+                claimed.node_lease_id,
+                claimed.attempt_mod_revision,
+                &finished_wl,
+                &finished_att,
+                &result_rec,
+                Some(&outbox),
+            )?;
+            let pending = staged.as_ref().map(|artifact| PendingPromotion {
+                request: req.clone(),
+                artifact: artifact.clone(),
+                operation_id: outbox.outbox_id.clone(),
+                attempts: 0,
+                next_retry_at: 0,
+                claimed_by: None,
+                claim_until: 0,
+                last_error: None,
+            });
+            if let ClusterCall::Txn {
+                compare, success, ..
+            } = &mut pub_call
+            {
+                compare.push(Compare {
+                    key: outbox_key(&self.grant.tenant, &outbox.outbox_id)?,
+                    op: CompareOp::Equal,
+                    target: CompareTarget::Version(0),
+                });
+                if let Some(p) = &pending {
+                    success.push(TxnOp::Put {
+                        key: pending_key(&self.grant.tenant, &req),
+                        value_b64: encode_record(p)?,
+                        lease_id: 0,
+                        prev_kv: false,
+                    });
                 }
-                runner
-                    .cleanup_attempt(&req.workload_id, req.attempt_generation)
-                    .await;
-                return Err(err);
             }
-        };
-
-        let classified = classify_fenced_publish_result(
-            &pub_reply,
-            claimed.workload_mod_revision,
-            claimed.node_mod_revision,
-            claimed.node_lease_id,
-            claimed.attempt_mod_revision,
-        )?;
-
-        match classified {
-            FencedPublishOutcome::Published { revision } => {
-                let final_ref = if let Some(ref s) = staged {
-                    Some(
-                        stager
-                            .promote_staged(&req, s)
-                            .await
-                            .unwrap_or_else(|_| s.output_ref.clone()),
+            let publish = self
+                .store
+                .rpc(&self.grant, pub_call, pub_wall_secs)
+                .await
+                .and_then(|reply| {
+                    classify_fenced_publish_result(
+                        &reply,
+                        claimed.workload_mod_revision,
+                        claimed.node_mod_revision,
+                        claimed.node_lease_id,
+                        claimed.attempt_mod_revision,
                     )
-                } else {
-                    None
-                };
-                runner
-                    .cleanup_attempt(&req.workload_id, req.attempt_generation)
-                    .await;
-                self.completed_attempts = self.completed_attempts.saturating_add(1);
-                Ok(AttemptExecutionReport::Published {
-                    workload_id: req.workload_id,
-                    attempt_generation: req.attempt_generation,
-                    revision,
-                    exit_code: outcome.exit_code,
-                    output_ref: final_ref,
-                })
-            }
-            FencedPublishOutcome::Rejected(failure) => {
-                if let Some(ref s) = staged {
-                    stager.cleanup_staged(&req, s).await;
+                });
+            let classified = match publish {
+                Ok(ok @ FencedPublishOutcome::Published { .. }) => ok,
+                other => match self
+                    .reconcile_publish(
+                        &req,
+                        claimed.attempt_mod_revision,
+                        staged.as_ref(),
+                        stager,
+                        pub_wall_secs,
+                    )
+                    .await?
+                {
+                    Some(revision) => FencedPublishOutcome::Published { revision },
+                    None => other?,
+                },
+            };
+            match classified {
+                FencedPublishOutcome::Published { revision } => {
+                    let final_ref = match pending {
+                        Some(p) => Some(
+                            self.finish_promotion(stager, &p, revision, pub_wall_secs, false)
+                                .await?,
+                        ),
+                        None => None,
+                    };
+                    self.completed_attempts = self.completed_attempts.saturating_add(1);
+                    Ok(AttemptExecutionReport::Published {
+                        workload_id: req.workload_id.clone(),
+                        attempt_generation: req.attempt_generation,
+                        revision,
+                        exit_code: outcome.exit_code,
+                        output_ref: final_ref,
+                    })
                 }
-                runner
-                    .cleanup_attempt(&req.workload_id, req.attempt_generation)
-                    .await;
-                Ok(AttemptExecutionReport::Rejected {
-                    workload_id: req.workload_id,
+                FencedPublishOutcome::Rejected(FencedPublishFailure::Canceled) => {
+                    self.abort_claim(&claimed, Errno::ECANCELED, pub_wall_secs, true)
+                        .await?;
+                    Ok(AttemptExecutionReport::Rejected {
+                        workload_id: req.workload_id.clone(),
+                        attempt_generation: req.attempt_generation,
+                        failure: FencedPublishFailure::Canceled,
+                    })
+                }
+                FencedPublishOutcome::Rejected(failure) => Ok(AttemptExecutionReport::Rejected {
+                    workload_id: req.workload_id.clone(),
                     attempt_generation: req.attempt_generation,
                     failure,
-                })
+                }),
             }
         }
+        .await;
+        runner
+            .cleanup_attempt(&req.workload_id, req.attempt_generation)
+            .await;
+        result
     }
 }
 
