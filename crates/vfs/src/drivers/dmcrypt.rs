@@ -21,7 +21,7 @@ use abi::contract::dm_ioctl::{
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use os_luks2::UnlockedVolume;
-use os_luks2::cipher::{XtsCipher, plain64_iv_sector, plain64_iv_step};
+use os_luks2::cipher::{XTS_AES256_KEY_LEN, XtsCipher, plain64_iv_sector, plain64_iv_step};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -570,9 +570,7 @@ impl DmCryptRegistry {
         if !params.data_offset.is_multiple_of(sector_sz) {
             return Err(Errno::EINVAL);
         }
-        if !matches!(params.key_bits, 256 | 512)
-            || key_bytes.len() * 8 != usize::from(params.key_bits)
-        {
+        if params.key_bits != 512 || key_bytes.len() != XTS_AES256_KEY_LEN {
             return Err(Errno::EINVAL);
         }
 
@@ -1353,7 +1351,7 @@ mod tests {
             key_bits,
             sector_size,
             kdf: KdfParams::Pbkdf2 {
-                hash: "sha256".into(),
+                hash: "sha512".into(),
                 iterations: 1000,
             },
             digest_iterations: 1000,
@@ -1563,16 +1561,16 @@ mod tests {
     }
 
     #[test]
-    fn dmcrypt_enforces_root_eperm_and_4096_sector_aes128_and_bad_backing_rejection() {
+    fn dmcrypt_enforces_root_eperm_and_4096_sector_aes256_and_bad_backing_and_aes128_rejection() {
         run(async {
             let (vfs, dm_reg) = setup_vfs().await;
-            let img = make_luks2_image(2 * 1024 * 1024, 4096, 256, b"pass4k");
+            let img = make_luks2_image(2 * 1024 * 1024, 4096, 512, b"pass4k");
             write_all_vfs(&vfs, "/var/v4k.luks", &img).await;
 
             let unlocked =
                 open_from_reader(&mut Cursor::new(&img), b"pass4k", &KdfLimits::default()).unwrap();
             assert_eq!(unlocked.info.sector_size, 4096);
-            assert_eq!(unlocked.info.key_bits, 256);
+            assert_eq!(unlocked.info.key_bits, 512);
 
             // Spawn unprivileged user process (uid 1000).
             vfs.fork_process(1, 2, 0).unwrap();
@@ -1608,7 +1606,7 @@ mod tests {
                 backing_fd: user_dir,
                 backing_path: "/var".into(),
                 cipher: "aes-xts-plain64".into(),
-                key_bits: 256,
+                key_bits: 512,
                 kdf: "pbkdf2".into(),
                 sector_size: 4096,
                 data_offset: 1024 * 1024,
@@ -1677,17 +1675,66 @@ mod tests {
                 Errno::EINVAL
             );
 
-            // Valid 4096-byte sector AES-128-XTS mapping + O_CREAT shell-redirection style write!
+            // AES-128-XTS (32-byte / 256-bit key) MUST be rejected with EINVAL!
             let bfd = vfs
                 .openat(1, StartAnchor::Root, "/var/v4k.luks", abi::O_RDWR, 0)
                 .await
                 .unwrap();
+            let aes128_req = DmCreateRequest {
+                name: "v4k-aes128".into(),
+                backing_fd: bfd,
+                backing_path: "/var/v4k.luks".into(),
+                cipher: "aes-xts-plain64".into(),
+                key_bits: 256,
+                kdf: "pbkdf2".into(),
+                sector_size: 4096,
+                data_offset: unlocked.info.data_offset,
+                data_size: 0,
+                iv_tweak: 0,
+                read_only: false,
+                uuid: unlocked.info.uuid.clone(),
+                label: unlocked.info.label.clone(),
+                volume_key_b64: BASE64.encode([0x42u8; 32]),
+            };
+            assert_eq!(
+                dm_reg
+                    .ioctl_fd(
+                        &vfs,
+                        1,
+                        root_ctl,
+                        dm_ioctl::DM_DEV_CREATE,
+                        &serde_json::to_vec(&aes128_req).unwrap(),
+                    )
+                    .await
+                    .unwrap_err(),
+                Errno::EINVAL
+            );
+            // Mismatched 32-byte key with key_bits=512 MUST also be rejected with EINVAL!
+            let bad_keylen_req = DmCreateRequest {
+                key_bits: 512,
+                ..aes128_req
+            };
+            assert_eq!(
+                dm_reg
+                    .ioctl_fd(
+                        &vfs,
+                        1,
+                        root_ctl,
+                        dm_ioctl::DM_DEV_CREATE,
+                        &serde_json::to_vec(&bad_keylen_req).unwrap(),
+                    )
+                    .await
+                    .unwrap_err(),
+                Errno::EINVAL
+            );
+
+            // Valid 4096-byte sector AES-256-XTS mapping + O_CREAT shell-redirection style write!
             let good_req = DmCreateRequest {
                 name: "v4k".into(),
                 backing_fd: bfd,
                 backing_path: "/var/v4k.luks".into(),
                 cipher: "aes-xts-plain64".into(),
-                key_bits: 256,
+                key_bits: 512,
                 kdf: "pbkdf2".into(),
                 sector_size: 4096,
                 data_offset: unlocked.info.data_offset,
@@ -1742,7 +1789,7 @@ mod tests {
                 .unwrap();
             let st: CryptMappingStatus = serde_json::from_slice(&st_bytes).unwrap();
             assert_eq!(st.sector_size, 4096);
-            assert_eq!(st.key_bits, 256);
+            assert_eq!(st.key_bits, 512);
 
             vfs.close(2, user_dir).await.unwrap();
             vfs.close(2, user_ctl).await.unwrap();

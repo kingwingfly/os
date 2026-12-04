@@ -1,10 +1,10 @@
 //! LUKS1/LUKS2 Anti-Forensic (AF) Information Splitter.
 //!
 //! Implements the exact LUKS AF-split / AF-merge diffusion algorithm (TKS1 / LUKS1 / LUKS2 spec)
-//! using [`sha2::Sha256`] and [`sha2::Sha512`], with [`Zeroizing`] on all sensitive buffers.
+//! using [`sha2::Sha512`] exclusively, with [`Zeroizing`] on all sensitive buffers.
 
 use crate::Luks2Error;
-use sha2::{Digest, Sha256, Sha512};
+use sha2::{Digest, Sha512};
 use zeroize::Zeroizing;
 
 /// Standard LUKS1/LUKS2 stripe count (`4000`).
@@ -13,21 +13,19 @@ pub const DEFAULT_AF_STRIPES: u32 = 4000;
 /// Maximum permitted stripe count on unlock (protects against OOM/CPU DoS).
 pub const MAX_AF_STRIPES: u32 = 8000;
 
-/// Supported hash algorithms for the LUKS1 AF-splitter.
+/// Supported hash algorithms for the LUKS1 AF-splitter (`sha512` only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AfHash {
-    Sha256,
     Sha512,
 }
 
 impl AfHash {
-    /// Parse a LUKS2 JSON `af.hash` string.
+    /// Parse a LUKS2 JSON `af.hash` string (strictly requires `"sha512"`).
     pub fn parse(name: &str) -> Result<Self, Luks2Error> {
         match name {
-            "sha256" => Ok(Self::Sha256),
             "sha512" => Ok(Self::Sha512),
             other => Err(Luks2Error::Unsupported(format!(
-                "unsupported AF hash '{other}' (expected 'sha256' or 'sha512')"
+                "unsupported AF hash '{other}' (only 'sha512' is supported)"
             ))),
         }
     }
@@ -35,14 +33,12 @@ impl AfHash {
     /// Canonical LUKS2 JSON name.
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Sha256 => "sha256",
             Self::Sha512 => "sha512",
         }
     }
 
     const fn digest_len(self) -> usize {
         match self {
-            Self::Sha256 => 32,
             Self::Sha512 => 64,
         }
     }
@@ -94,13 +90,6 @@ fn diffuse(src: &[u8], dst: &mut [u8], hash: AfHash) {
 fn hash_block(iv: u32, input: &[u8], out: &mut [u8], hash: AfHash) {
     let iv_be = iv.to_be_bytes();
     match hash {
-        AfHash::Sha256 => {
-            let mut hasher = Sha256::new();
-            hasher.update(iv_be);
-            hasher.update(input);
-            let digest = Zeroizing::new(<[u8; 32]>::from(hasher.finalize()));
-            out.copy_from_slice(&digest[..]);
-        }
         AfHash::Sha512 => {
             let mut hasher = Sha512::new();
             hasher.update(iv_be);
@@ -212,32 +201,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn af_split_merge_roundtrip_sha256_and_sha512() {
-        for hash in [AfHash::Sha256, AfHash::Sha512] {
-            for key_len in [32usize, 64usize, 48usize] {
-                let key: Vec<u8> = (0..key_len).map(|i| (i as u8).wrapping_mul(7).wrapping_add(3)).collect();
-                let split = af_split(&key, 4000, hash).unwrap();
-                assert_eq!(split.len(), key_len * 4000);
-                let merged = af_merge(&split, key_len, 4000, hash).unwrap();
-                assert_eq!(&merged[..], &key[..]);
-            }
+    fn af_split_merge_roundtrip_sha512() {
+        for key_len in [64usize, 48usize, 96usize] {
+            let key: Vec<u8> = (0..key_len)
+                .map(|i| (i as u8).wrapping_mul(7).wrapping_add(3))
+                .collect();
+            let split = af_split(&key, 4000, AfHash::Sha512).unwrap();
+            assert_eq!(split.len(), key_len * 4000);
+            let merged = af_merge(&split, key_len, 4000, AfHash::Sha512).unwrap();
+            assert_eq!(&merged[..], &key[..]);
         }
+    }
+
+    #[test]
+    fn af_hash_parse_strictly_requires_sha512() {
+        assert_eq!(AfHash::parse("sha512").unwrap(), AfHash::Sha512);
+        assert!(matches!(
+            AfHash::parse("sha256"),
+            Err(Luks2Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            AfHash::parse("sha1"),
+            Err(Luks2Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            AfHash::parse("sha384"),
+            Err(Luks2Error::Unsupported(_))
+        ));
     }
 
     #[test]
     fn af_single_bit_flip_corrupts_recovered_key() {
         let key = [0x5a_u8; 64];
-        let mut split = af_split(&key, 64, AfHash::Sha256).unwrap();
+        let mut split = af_split(&key, 64, AfHash::Sha512).unwrap();
         split[17] ^= 0x01;
-        let merged = af_merge(&split, 64, 64, AfHash::Sha256).unwrap();
+        let merged = af_merge(&split, 64, 64, AfHash::Sha512).unwrap();
         assert_ne!(&merged[..], &key[..]);
     }
 
     #[test]
     fn af_rejects_invalid_stripes() {
-        assert!(af_split(&[1u8; 32], 0, AfHash::Sha256).is_err());
-        assert!(af_split(&[1u8; 32], MAX_AF_STRIPES + 1, AfHash::Sha256).is_err());
-        assert!(af_merge(&[0u8; 32], 32, 0, AfHash::Sha256).is_err());
-        assert!(af_merge(&[0u8; 31], 32, 1, AfHash::Sha256).is_err());
+        assert!(af_split(&[1u8; 64], 0, AfHash::Sha512).is_err());
+        assert!(af_split(&[1u8; 64], MAX_AF_STRIPES + 1, AfHash::Sha512).is_err());
+        assert!(af_merge(&[0u8; 64], 64, 0, AfHash::Sha512).is_err());
+        assert!(af_merge(&[0u8; 63], 64, 1, AfHash::Sha512).is_err());
     }
 }

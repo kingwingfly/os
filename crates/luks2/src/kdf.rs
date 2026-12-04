@@ -7,7 +7,7 @@ use crate::Luks2Error;
 use argon2::{Algorithm, Argon2, Params, Version};
 use hmac::Hmac;
 use serde::{Deserialize, Serialize};
-use sha2::{Sha256, Sha512};
+use sha2::Sha512;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
@@ -27,8 +27,8 @@ pub const DEFAULT_DIGEST_ITERATIONS: u32 = 1000;
 /// Default KDF and digest salt length in bytes (`32` bytes, matching Linux `cryptsetup`).
 pub const DEFAULT_SALT_LEN: usize = 32;
 
-/// Default SHA-256 digest length in bytes.
-pub const SHA256_DIGEST_LEN: usize = 32;
+/// Default SHA-512 digest length in bytes (`64` bytes, matching Linux `cryptsetup --hash sha512`).
+pub const SHA512_DIGEST_LEN: usize = 64;
 
 /// Key derivation parameters for formatting or inspecting a LUKS2 keyslot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,10 +62,10 @@ impl KdfParams {
         }
     }
 
-    /// Standard PBKDF2-HMAC-SHA256 format parameters (`100_000` iterations).
+    /// Standard PBKDF2-HMAC-SHA512 format parameters (`100_000` iterations).
     pub fn default_pbkdf2() -> Self {
         Self::Pbkdf2 {
-            hash: "sha256".to_string(),
+            hash: "sha512".to_string(),
             iterations: DEFAULT_PBKDF2_ITERATIONS,
         }
     }
@@ -308,9 +308,9 @@ impl KdfLimits {
 
 pub(crate) fn validate_pbkdf2_hash(hash: &str) -> Result<(), Luks2Error> {
     match hash {
-        "sha256" | "sha512" => Ok(()),
+        "sha512" => Ok(()),
         other => Err(Luks2Error::Unsupported(format!(
-            "unsupported PBKDF2 hash '{other}' (expected 'sha256' or 'sha512')"
+            "unsupported PBKDF2 hash '{other}' (only 'sha512' is supported)"
         ))),
     }
 }
@@ -408,12 +408,10 @@ fn derive_pbkdf2(
     out: &mut [u8],
 ) -> Result<(), Luks2Error> {
     match hash {
-        "sha256" => pbkdf2::pbkdf2::<Hmac<Sha256>>(password, salt, iterations, out)
-            .map_err(|e| Luks2Error::Kdf(format!("PBKDF2-HMAC-SHA256 failed: {e}"))),
         "sha512" => pbkdf2::pbkdf2::<Hmac<Sha512>>(password, salt, iterations, out)
             .map_err(|e| Luks2Error::Kdf(format!("PBKDF2-HMAC-SHA512 failed: {e}"))),
         other => Err(Luks2Error::Unsupported(format!(
-            "unsupported PBKDF2 hash '{other}'"
+            "unsupported PBKDF2 hash '{other}' (only 'sha512' is supported)"
         ))),
     }
 }
@@ -531,7 +529,7 @@ mod tests {
             b"pass",
             &salt,
             &KdfParams::Pbkdf2 {
-                hash: "sha256".into(),
+                hash: "sha512".into(),
                 iterations: 10_001,
             },
             64,
@@ -544,13 +542,40 @@ mod tests {
         let err = verify_pbkdf2_digest(
             &[1u8; 64],
             &salt,
-            "sha256",
+            "sha512",
             10_001,
-            &[0u8; 32],
+            &[0u8; 64],
             &limits,
         )
         .unwrap_err();
         assert!(matches!(err, Luks2Error::KdfLimitExceeded(_)));
+    }
+
+    #[test]
+    fn pbkdf2_strictly_rejects_sha256_on_derive_and_digest() {
+        let limits = KdfLimits::default();
+        let salt = [0x42u8; 32];
+        assert!(matches!(
+            derive_key(
+                b"pass",
+                &salt,
+                &KdfParams::Pbkdf2 {
+                    hash: "sha256".into(),
+                    iterations: 1000,
+                },
+                64,
+                &limits,
+            ),
+            Err(Luks2Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            compute_pbkdf2_digest(&[1u8; 64], &salt, "sha256", 1000, 32, &limits),
+            Err(Luks2Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            verify_pbkdf2_digest(&[1u8; 64], &salt, "sha256", 1000, &[0u8; 32], &limits),
+            Err(Luks2Error::Unsupported(_))
+        ));
     }
 
     #[test]
@@ -559,15 +584,17 @@ mod tests {
         let vk = [0x7eu8; 64];
         let salt = [0x19u8; 32];
         let digest =
-            compute_pbkdf2_digest(&vk, &salt, "sha256", 1000, 32, &limits).unwrap();
+            compute_pbkdf2_digest(&vk, &salt, "sha512", 1000, SHA512_DIGEST_LEN, &limits)
+                .unwrap();
+        assert_eq!(digest.len(), 64);
         assert!(
-            verify_pbkdf2_digest(&vk, &salt, "sha256", 1000, &digest, &limits).unwrap()
+            verify_pbkdf2_digest(&vk, &salt, "sha512", 1000, &digest, &limits).unwrap()
         );
 
         let mut wrong_vk = vk;
         wrong_vk[0] ^= 1;
         assert!(
-            !verify_pbkdf2_digest(&wrong_vk, &salt, "sha256", 1000, &digest, &limits).unwrap()
+            !verify_pbkdf2_digest(&wrong_vk, &salt, "sha512", 1000, &digest, &limits).unwrap()
         );
     }
 

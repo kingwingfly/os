@@ -1,15 +1,17 @@
 //! Bidirectional interoperability tests against host Linux `/usr/bin/cryptsetup` (LUKS2).
 //!
-//! Verifies both directions:
-//! 1. Images formatted by host `cryptsetup luksFormat --type luks2` (`argon2id`, `argon2i`, and
-//!    `pbkdf2`; 512-bit and 256-bit `aes-xts-plain64`; 512 B and 4096 B sectors; compact 1 MiB and
-//!    standard 16 MiB headers; deterministic `--volume-key-file`) are inspected, unlocked to the
-//!    EXACT volume key, and sector-decrypted by `os-luks2`.
+//! Verifies both directions for hardened AES-256-XTS (`--key-size 512`) + SHA-512 (`--hash sha512`):
+//! 1. Images formatted by host `cryptsetup luksFormat --type luks2 --hash sha512 --key-size 512`
+//!    (`argon2id`, `argon2i`, and `pbkdf2`; 512-bit `aes-xts-plain64`; 512 B and 4096 B sectors;
+//!    compact 1 MiB and standard 16 MiB headers; deterministic `--volume-key-file`) are inspected,
+//!    unlocked to the EXACT volume key, and sector-decrypted by `os-luks2`.
 //! 2. Images formatted by `os-luks2::format_to_writer` (`argon2id` and `pbkdf2`; compact 1 MiB and
-//!    standard 16 MiB headers; 512-bit and 256-bit keys; 512 B and 4096 B sectors) pass host
+//!    standard 16 MiB headers; 512-bit keys; 512 B and 4096 B sectors) pass host
 //!    `cryptsetup isLuks`, `cryptsetup luksDump --dump-json-metadata`, and
 //!    `cryptsetup open --test-passphrase` (and reject wrong passphrases, and recover when the
 //!    primary header is corrupted).
+//! 3. Weak/legacy host containers (`--key-size 256` AES-128-XTS or `--hash sha256` AF/PBKDF2) are
+//!    strictly rejected with `Luks2Error::Unsupported`.
 
 use os_luks2::cipher::{XtsCipher, plain64_iv_sector};
 use os_luks2::header::{COMPACT_DATA_OFFSET, KeyslotPriority, STANDARD_DATA_OFFSET};
@@ -182,6 +184,8 @@ fn host_cryptsetup_argon2id_512bit_compact_opened_by_os_luks2() {
             "aes-xts-plain64",
             "--key-size",
             "512",
+            "--hash",
+            "sha512",
             "--sector-size",
             "512",
             "--pbkdf",
@@ -255,15 +259,15 @@ fn host_cryptsetup_argon2id_512bit_compact_opened_by_os_luks2() {
 }
 
 #[test]
-fn host_cryptsetup_pbkdf2_256bit_4k_standard_16mib_opened_by_os_luks2() {
+fn host_cryptsetup_pbkdf2_512bit_4k_standard_16mib_opened_by_os_luks2() {
     let img = TempPath::new("host-pbkdf2-16m", "img");
     let vk_file = TempPath::new("host-pbkdf2-vk", "bin");
     create_zero_image(img.path(), 18 * 1024 * 1024);
 
-    let expected_vk: Vec<u8> = (0u8..32).map(|i| i.wrapping_mul(17).wrapping_add(9)).collect();
+    let expected_vk: Vec<u8> = (0u8..64).map(|i| i.wrapping_mul(17).wrapping_add(9)).collect();
     fs::write(vk_file.path(), &expected_vk).unwrap();
 
-    let passphrase = b"pbkdf2-256-4k-pass";
+    let passphrase = b"pbkdf2-512-4k-pass";
     let out = run_cryptsetup(
         &[
             "luksFormat",
@@ -273,7 +277,9 @@ fn host_cryptsetup_pbkdf2_256bit_4k_standard_16mib_opened_by_os_luks2() {
             "--cipher",
             "aes-xts-plain64",
             "--key-size",
-            "256",
+            "512",
+            "--hash",
+            "sha512",
             "--sector-size",
             "4096",
             "--pbkdf",
@@ -287,7 +293,7 @@ fn host_cryptsetup_pbkdf2_256bit_4k_standard_16mib_opened_by_os_luks2() {
         ],
         Some(passphrase),
     );
-    assert_cmd_ok(&out, "host cryptsetup luksFormat pbkdf2 256-bit 4k");
+    assert_cmd_ok(&out, "host cryptsetup luksFormat pbkdf2 512-bit 4k");
 
     let mut f = File::open(img.path()).unwrap();
     assert!(is_luks2(&mut f).unwrap());
@@ -295,7 +301,7 @@ fn host_cryptsetup_pbkdf2_256bit_4k_standard_16mib_opened_by_os_luks2() {
     let info = inspect_from_reader(&mut f).unwrap();
     assert_eq!(info.data_offset, STANDARD_DATA_OFFSET);
     assert_eq!(info.sector_size, 4096);
-    assert_eq!(info.key_bits, 256);
+    assert_eq!(info.key_bits, 512);
     assert_eq!(info.kdf, "pbkdf2");
 
     // Keyslot area must decrypt using 512-byte sectors even though data segment uses 4096-byte sectors.
@@ -303,10 +309,10 @@ fn host_cryptsetup_pbkdf2_256bit_4k_standard_16mib_opened_by_os_luks2() {
     assert_eq!(unlocked.volume_key.as_bytes(), expected_vk.as_slice());
 
     let cipher = unlocked.cipher().unwrap();
-    assert_eq!(cipher.key_bits(), 256);
+    assert_eq!(cipher.key_bits(), 512);
 
     // Real multi-sector 4 KiB ciphertext verification against independent host OpenSSL
-    // AES-128-XTS using Linux `dm-crypt` plain64 512-byte IV units:
+    // AES-256-XTS using Linux `dm-crypt` plain64 512-byte IV units:
     // byte offsets 0, 4096, 8192, 49152 -> plain64 IVs 0, 8, 16, 96 (NOT 0, 1, 2, 12!).
     let multi_plain: Vec<u8> = (0..3 * 4096)
         .map(|i| ((i * 29 + 7) & 0xff) as u8)
@@ -370,6 +376,8 @@ fn host_cryptsetup_argon2i_opened_by_os_luks2() {
             "aes-xts-plain64",
             "--key-size",
             "512",
+            "--hash",
+            "sha512",
             "--pbkdf",
             "argon2i",
             "--pbkdf-memory",
@@ -443,6 +451,10 @@ fn os_luks2_argon2id_compact_1mib_verified_by_host_cryptsetup() {
     assert_eq!(dumped["keyslots"]["0"]["kdf"]["memory"], 32768);
     assert_eq!(dumped["keyslots"]["0"]["kdf"]["time"], 4);
     assert_eq!(dumped["keyslots"]["0"]["kdf"]["cpus"], 1);
+    assert_eq!(dumped["keyslots"]["0"]["key_size"], 64);
+    assert_eq!(dumped["keyslots"]["0"]["area"]["key_size"], 64);
+    assert_eq!(dumped["keyslots"]["0"]["af"]["hash"], "sha512");
+    assert_eq!(dumped["digests"]["0"]["hash"], "sha512");
 
     // 3. cryptsetup luksDump human-readable header metadata check
     let out = run_cryptsetup(&["luksDump", img.path().to_str().unwrap()], None);
@@ -482,17 +494,17 @@ fn os_luks2_argon2id_compact_1mib_verified_by_host_cryptsetup() {
 }
 
 #[test]
-fn os_luks2_pbkdf2_standard_16mib_256bit_4k_verified_by_host_cryptsetup() {
+fn os_luks2_pbkdf2_standard_16mib_512bit_4k_verified_by_host_cryptsetup() {
     let img = TempPath::new("os-pbkdf2-16m", "img");
     create_zero_image(img.path(), 18 * 1024 * 1024);
 
     let passphrase = b"os-luks2-pbkdf2-16mib-pass";
     let opts = FormatOptions {
         label: "os-std-16m".into(),
-        key_bits: 256,
+        key_bits: 512,
         sector_size: 4096,
         kdf: KdfParams::Pbkdf2 {
-            hash: "sha256".into(),
+            hash: "sha512".into(),
             iterations: 1000,
         },
         // Explicit None device_size selects standard Linux 16 MiB data offset.
@@ -509,7 +521,7 @@ fn os_luks2_pbkdf2_standard_16mib_256bit_4k_verified_by_host_cryptsetup() {
         format_to_writer(&mut f, passphrase, &opts).unwrap()
     };
     assert_eq!(formatted.info.data_offset, STANDARD_DATA_OFFSET);
-    assert_eq!(formatted.info.key_bits, 256);
+    assert_eq!(formatted.info.key_bits, 512);
     assert_eq!(formatted.info.sector_size, 4096);
 
     let out = run_cryptsetup(&["isLuks", img.path().to_str().unwrap()], None);
@@ -529,9 +541,13 @@ fn os_luks2_pbkdf2_standard_16mib_256bit_4k_verified_by_host_cryptsetup() {
     assert_eq!(dumped["config"]["keyslots_size"], "16744448");
     assert_eq!(dumped["segments"]["0"]["offset"], "16777216");
     assert_eq!(dumped["segments"]["0"]["sector_size"], 4096);
-    assert_eq!(dumped["keyslots"]["0"]["key_size"], 32);
-    assert_eq!(dumped["keyslots"]["0"]["area"]["size"], "131072");
+    assert_eq!(dumped["keyslots"]["0"]["key_size"], 64);
+    assert_eq!(dumped["keyslots"]["0"]["area"]["key_size"], 64);
+    assert_eq!(dumped["keyslots"]["0"]["area"]["size"], "258048");
+    assert_eq!(dumped["keyslots"]["0"]["af"]["hash"], "sha512");
     assert_eq!(dumped["keyslots"]["0"]["kdf"]["type"], "pbkdf2");
+    assert_eq!(dumped["keyslots"]["0"]["kdf"]["hash"], "sha512");
+    assert_eq!(dumped["digests"]["0"]["hash"], "sha512");
 
     let out = run_cryptsetup(
         &[
@@ -545,7 +561,7 @@ fn os_luks2_pbkdf2_standard_16mib_256bit_4k_verified_by_host_cryptsetup() {
     );
     assert_cmd_ok(
         &out,
-        "cryptsetup open --test-passphrase on standard 16 MiB 256-bit 4k image",
+        "cryptsetup open --test-passphrase on standard 16 MiB 512-bit 4k image",
     );
 }
 
@@ -557,7 +573,7 @@ fn os_luks2_corrupt_primary_header_recovers_in_both_os_luks2_and_host_cryptsetup
     let passphrase = b"recovery-passphrase";
     let opts = FormatOptions {
         kdf: KdfParams::Pbkdf2 {
-            hash: "sha256".into(),
+            hash: "sha512".into(),
             iterations: 1000,
         },
         device_size: Some(2 * 1024 * 1024),
@@ -636,6 +652,8 @@ fn host_cryptsetup_explicit_keyslot_priorities_and_aes256_4k_openssl_parity() {
             "aes-xts-plain64",
             "--key-size",
             "512",
+            "--hash",
+            "sha512",
             "--sector-size",
             "4096",
             "--pbkdf",
@@ -657,6 +675,8 @@ fn host_cryptsetup_explicit_keyslot_priorities_and_aes256_4k_openssl_parity() {
         &[
             "luksAddKey",
             "--batch-mode",
+            "--hash",
+            "sha512",
             "--pbkdf",
             "pbkdf2",
             "--pbkdf-force-iterations",
@@ -776,7 +796,9 @@ fn host_cryptsetup_bidirectional_4k_multi_sector_ciphertext_parity() {
             "--cipher",
             "aes-xts-plain64",
             "--key-size",
-            "256",
+            "512",
+            "--hash",
+            "sha512",
             "--sector-size",
             "4096",
             "--pbkdf",
@@ -784,7 +806,7 @@ fn host_cryptsetup_bidirectional_4k_multi_sector_ciphertext_parity() {
             "--pbkdf-force-iterations",
             "1000",
             "--luks2-keyslots-size",
-            "480k",
+            "992k",
             "--reduce-device-size",
             "1M",
             "--key-file",
@@ -801,7 +823,7 @@ fn host_cryptsetup_bidirectional_4k_multi_sector_ciphertext_parity() {
             open_from_reader(&mut f, b"reencrypt-4k-bidirectional-secret", &KdfLimits::default())
                 .unwrap();
         assert_eq!(unlocked.info.sector_size, 4096);
-        assert_eq!(unlocked.info.key_bits, 256);
+        assert_eq!(unlocked.info.key_bits, 512);
 
         let mut ct = vec![0u8; plain.len()];
         f.seek(SeekFrom::Start(unlocked.info.data_offset)).unwrap();
@@ -849,7 +871,7 @@ fn host_cryptsetup_bidirectional_4k_multi_sector_ciphertext_parity() {
         key_bits: 512,
         sector_size: 4096,
         kdf: KdfParams::Pbkdf2 {
-            hash: "sha256".into(),
+            hash: "sha512".into(),
             iterations: 1000,
         },
         device_size: Some(2 * 1024 * 1024),
@@ -906,6 +928,8 @@ fn host_cryptsetup_bidirectional_4k_multi_sector_ciphertext_parity() {
             "aes-xts-plain64",
             "--key-size",
             "512",
+            "--hash",
+            "sha512",
             "--sector-size",
             "4096",
             "--offset",
@@ -950,4 +974,136 @@ fn host_cryptsetup_bidirectional_4k_multi_sector_ciphertext_parity() {
         decrypted_on_disk, plain,
         "host Linux cryptsetup 4 KiB multi-sector decryption must match os-luks2 plaintext byte-for-byte"
     );
+}
+
+#[test]
+fn rejects_host_cryptsetup_aes128_256bit_and_sha256_af_pbkdf2_headers() {
+    let passphrase = b"reject-weak-luks2-pass";
+
+    // 1. Host AES-128-XTS (--key-size 256, even with --hash sha512) MUST be rejected.
+    let img_aes128 = TempPath::new("host-reject-aes128", "img");
+    create_zero_image(img_aes128.path(), 2 * 1024 * 1024);
+    let out = run_cryptsetup(
+        &[
+            "luksFormat",
+            "--type",
+            "luks2",
+            "--batch-mode",
+            "--cipher",
+            "aes-xts-plain64",
+            "--key-size",
+            "256",
+            "--hash",
+            "sha512",
+            "--pbkdf",
+            "pbkdf2",
+            "--pbkdf-force-iterations",
+            "1000",
+            "--luks2-keyslots-size",
+            "992k",
+            img_aes128.path().to_str().unwrap(),
+            "-",
+        ],
+        Some(passphrase),
+    );
+    assert_cmd_ok(&out, "host cryptsetup luksFormat AES-128-XTS negative fixture");
+
+    let mut f = File::open(img_aes128.path()).unwrap();
+    assert!(matches!(is_luks2(&mut f), Err(Luks2Error::Unsupported(_))));
+    assert!(matches!(
+        inspect_from_reader(&mut f),
+        Err(Luks2Error::Unsupported(_))
+    ));
+    assert!(matches!(
+        open_from_reader(&mut f, passphrase, &KdfLimits::default()),
+        Err(Luks2Error::Unsupported(_))
+    ));
+
+    // 2. Host SHA-256 AF + digest with Argon2id (--key-size 512 --hash sha256) MUST be rejected.
+    let img_sha256_argon = TempPath::new("host-reject-sha256-argon", "img");
+    create_zero_image(img_sha256_argon.path(), 2 * 1024 * 1024);
+    let out = run_cryptsetup(
+        &[
+            "luksFormat",
+            "--type",
+            "luks2",
+            "--batch-mode",
+            "--cipher",
+            "aes-xts-plain64",
+            "--key-size",
+            "512",
+            "--hash",
+            "sha256",
+            "--pbkdf",
+            "argon2id",
+            "--pbkdf-memory",
+            "16384",
+            "--pbkdf-force-iterations",
+            "4",
+            "--pbkdf-parallel",
+            "1",
+            "--luks2-keyslots-size",
+            "992k",
+            img_sha256_argon.path().to_str().unwrap(),
+            "-",
+        ],
+        Some(passphrase),
+    );
+    assert_cmd_ok(
+        &out,
+        "host cryptsetup luksFormat SHA-256 Argon2id negative fixture",
+    );
+
+    let mut f = File::open(img_sha256_argon.path()).unwrap();
+    assert!(matches!(is_luks2(&mut f), Err(Luks2Error::Unsupported(_))));
+    assert!(matches!(
+        inspect_from_reader(&mut f),
+        Err(Luks2Error::Unsupported(_))
+    ));
+    assert!(matches!(
+        open_from_reader(&mut f, passphrase, &KdfLimits::default()),
+        Err(Luks2Error::Unsupported(_))
+    ));
+
+    // 3. Host SHA-256 PBKDF2 + AF + digest (--key-size 512 --hash sha256 --pbkdf pbkdf2) MUST be rejected.
+    let img_sha256_pbkdf2 = TempPath::new("host-reject-sha256-pbkdf2", "img");
+    create_zero_image(img_sha256_pbkdf2.path(), 2 * 1024 * 1024);
+    let out = run_cryptsetup(
+        &[
+            "luksFormat",
+            "--type",
+            "luks2",
+            "--batch-mode",
+            "--cipher",
+            "aes-xts-plain64",
+            "--key-size",
+            "512",
+            "--hash",
+            "sha256",
+            "--pbkdf",
+            "pbkdf2",
+            "--pbkdf-force-iterations",
+            "1000",
+            "--luks2-keyslots-size",
+            "992k",
+            img_sha256_pbkdf2.path().to_str().unwrap(),
+            "-",
+        ],
+        Some(passphrase),
+    );
+    assert_cmd_ok(
+        &out,
+        "host cryptsetup luksFormat SHA-256 PBKDF2 negative fixture",
+    );
+
+    let mut f = File::open(img_sha256_pbkdf2.path()).unwrap();
+    assert!(matches!(is_luks2(&mut f), Err(Luks2Error::Unsupported(_))));
+    assert!(matches!(
+        inspect_from_reader(&mut f),
+        Err(Luks2Error::Unsupported(_))
+    ));
+    assert!(matches!(
+        open_from_reader(&mut f, passphrase, &KdfLimits::default()),
+        Err(Luks2Error::Unsupported(_))
+    ));
 }
