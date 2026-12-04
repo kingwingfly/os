@@ -2782,6 +2782,53 @@ fn validate_portal_request(request: &PortalRequest) -> Result<()> {
                 }
                 Ok(())
             }
+            AccountPortalAction::CreateSaKey {
+                org_slug,
+                sa_id,
+                label,
+                ..
+            } => {
+                validate_portal_str(org_slug, 64, false)?;
+                validate_portal_str(sa_id, 128, false)?;
+                if let Some(l) = label {
+                    validate_portal_str(l, 128, true)?;
+                }
+                Ok(())
+            }
+            AccountPortalAction::VaultAction {
+                op,
+                password,
+                new_password,
+                recovery_key,
+                username,
+                ..
+            } => {
+                if !matches!(
+                    op.as_str(),
+                    "unlock"
+                        | "lock"
+                        | "set_strict_volatile"
+                        | "enroll_vault"
+                        | "change_password"
+                        | "recover"
+                        | "rotate_identity"
+                ) {
+                    return Err(Errno::EINVAL);
+                }
+                if let Some(p) = password {
+                    validate_portal_str(p, 512, true)?;
+                }
+                if let Some(np) = new_password {
+                    validate_portal_str(np, 512, true)?;
+                }
+                if let Some(rk) = recovery_key {
+                    validate_portal_str(rk, 512, true)?;
+                }
+                if let Some(u) = username {
+                    validate_portal_str(u, 128, true)?;
+                }
+                Ok(())
+            }
         },
         PortalRequest::Desktop { action } => match action {
             DesktopPortalAction::GetPreferences {} | DesktopPortalAction::SetFullscreen { .. } => {
@@ -2816,6 +2863,9 @@ fn validate_portal_response(response: &PortalResponse) -> Result<()> {
                 }
                 if let Some(u) = cloud.cloud_user.as_deref() {
                     validate_portal_str(u, 128, true)?;
+                }
+                if let Some(uid) = cloud.user_id.as_deref() {
+                    validate_portal_str(uid, 128, true)?;
                 }
                 if cloud.attached_devices.len() > 32 {
                     return Err(Errno::E2BIG);

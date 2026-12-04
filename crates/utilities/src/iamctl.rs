@@ -38,10 +38,10 @@ Usage:
   iamctl posix get <ORG> <NS> <SYSROOT> [--json]
   iamctl posix set <ORG> <NS> <SYSROOT> [--root-squash <true|false>] [--fs-group <GID>] [--json]
   iamctl sa list|create|disable|enable|delete <ORG> [<SLUG>] [--name <DISPLAY>] [--desc <DESC>] [--json]
-  iamctl sa key list|create|revoke <ORG> <SA> [<KID>] [--ttl <SECS>] [--json]
-  iamctl sa token <ORG> <SA> [--ttl <SECS>] [--instance <ID>] [--json]
-  iamctl sa wi list|bind|unbind <ORG> <SA> [...] [--json]
-  iamctl oidc list|create|delete <ORG> [...] [--json]
+  iamctl sa key list|create|revoke <ORG> <SA> [<KID>] [--ttl <SECS>] [--expires-at <TS>] [--label <LABEL>] [--out <PATH>] [--json]
+  iamctl sa token <ORG> <SA> [--key-file <PATH> --aud <AUD>] [--iss <ISS>] [--ttl <SECS>] [--instance <ID>] [--json]
+  iamctl sa wi list|bind|unbind <ORG> <SA> [...] [--allow-classical-rsa <true|false>] [--json]
+  iamctl oidc list|create|delete <ORG> [...] [--allow-classical-rsa <true|false>] [--json]
   iamctl secpolicy get|set <ORG> [--disable-sa-keys <true|false>] [--sso-only <true|false>] [--json]
   iamctl audit <ORG> [--limit <N>] [--action <ACTION>] [--json]
 ";
@@ -996,6 +996,60 @@ fn cmd_posix(args: &[String], as_json: bool) -> Result<(), String> {
     }
 }
 
+fn random_jti() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|e| format!("random bytes failed: {e}"))?;
+    let mut hex = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(format!("jti-{hex}"))
+}
+
+fn load_sa_private_jwk(path: &str) -> Result<(pqc_auth::SaPrivateJwk, Option<String>), String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read SA key file '{path}': {e}"))?;
+    let val: Value =
+        serde_json::from_str(&raw).map_err(|e| format!("invalid SA key JSON in '{path}': {e}"))?;
+    if let Some(inner) = val.get("private_jwk") {
+        let priv_jwk: pqc_auth::SaPrivateJwk = serde_json::from_value(inner.clone())
+            .map_err(|e| format!("invalid private_jwk in '{path}': {e}"))?;
+        let email = val
+            .get("sa_email")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        Ok((priv_jwk, email))
+    } else {
+        let priv_jwk: pqc_auth::SaPrivateJwk = serde_json::from_value(val)
+            .map_err(|e| format!("invalid RFC 9964 SA private JWK in '{path}': {e}"))?;
+        Ok((priv_jwk, None))
+    }
+}
+
+fn write_private_key_file(path: &str, contents: &[u8]) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| format!("cannot write SA key file '{path}': {e}"))?;
+        f.write_all(contents)
+            .map_err(|e| format!("cannot write SA key file '{path}': {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, contents)
+            .map_err(|e| format!("cannot write SA key file '{path}': {e}"))
+    }
+}
+
 fn parse_bool_flag(raw: &str, name: &str) -> Result<bool, String> {
     match raw {
         "true" | "1" | "on" | "yes" => Ok(true),
@@ -1105,10 +1159,13 @@ fn cmd_sa(args: &[String], as_json: bool) -> Result<(), String> {
             Ok(())
         }
         Some("token") => {
-            let org = args.get(1).ok_or("usage: iamctl sa token <ORG> <SA> [--ttl <SECS>]")?;
+            let org = args.get(1).ok_or("usage: iamctl sa token <ORG> <SA> [--key-file <PATH> --aud <AUD>] [--ttl <SECS>]")?;
             let sa = args.get(2).ok_or("usage: iamctl sa token <ORG> <SA>")?;
             let mut ttl: Option<u64> = None;
             let mut inst: Option<String> = None;
+            let mut key_file: Option<String> = None;
+            let mut aud: Option<String> = None;
+            let mut iss_override: Option<String> = None;
             let mut i = 3usize;
             while i < args.len() {
                 match args[i].as_str() {
@@ -1125,14 +1182,60 @@ fn cmd_sa(args: &[String], as_json: bool) -> Result<(), String> {
                         inst = Some(args.get(i + 1).ok_or("--instance requires an ID")?.clone());
                         i += 2;
                     }
+                    "--key-file" => {
+                        key_file = Some(args.get(i + 1).ok_or("--key-file requires a path")?.clone());
+                        i += 2;
+                    }
+                    "--aud" => {
+                        aud = Some(args.get(i + 1).ok_or("--aud requires an audience")?.clone());
+                        i += 2;
+                    }
+                    "--iss" => {
+                        iss_override = Some(args.get(i + 1).ok_or("--iss requires a value")?.clone());
+                        i += 2;
+                    }
                     other => return Err(format!("unknown option '{other}'")),
                 }
             }
-            let body = check_status(cloud_api(
-                "POST",
-                &cloud_path(&["orgs", org, "service-accounts", sa, "token"])?,
-                Some(json!({ "ttl_secs": ttl, "instance_id": inst })),
-            )?)?;
+            let body = if let Some(ref kf) = key_file {
+                let audience = aud
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("--aud <AUD> is required when using --key-file")?;
+                let (priv_jwk, file_email) = load_sa_private_jwk(kf)?;
+                let iss = iss_override
+                    .or(file_email)
+                    .unwrap_or_else(|| os_cloud_iam::identity::sa_email_for(org, sa));
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let exp = now.saturating_add(ttl.unwrap_or(300).clamp(60, 3600));
+                let jti = random_jti()?;
+                let claims = json!({
+                    "iss": iss,
+                    "sub": iss,
+                    "aud": audience,
+                    "iat": now,
+                    "exp": exp,
+                    "jti": jti,
+                });
+                let assertion = pqc_auth::sign_sa_jwt(&priv_jwk, &claims.to_string())?;
+                check_status(cloud_api(
+                    "POST",
+                    "/api/cloud/auth/sa-token",
+                    Some(json!({
+                        "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+                        "assertion": assertion,
+                        "instance_id": inst,
+                    })),
+                )?)?
+            } else {
+                check_status(cloud_api(
+                    "POST",
+                    &cloud_path(&["orgs", org, "service-accounts", sa, "token"])?,
+                    Some(json!({ "ttl_secs": ttl, "instance_id": inst })),
+                )?)?
+            };
             if as_json {
                 return print_json(&body);
             }
@@ -1142,7 +1245,7 @@ fn cmd_sa(args: &[String], as_json: bool) -> Result<(), String> {
             println!("Token:       {}", body["access_token"].as_str().unwrap_or(""));
             Ok(())
         }
-        Some("key") => match args.get(1).map(String::as_str) {
+        Some("key" | "keys") => match args.get(1).map(String::as_str) {
             Some("list") => {
                 let org = args.get(2).ok_or("usage: iamctl sa key list <ORG> <SA>")?;
                 let sa = args.get(3).ok_or("usage: iamctl sa key list <ORG> <SA>")?;
@@ -1154,40 +1257,105 @@ fn cmd_sa(args: &[String], as_json: bool) -> Result<(), String> {
                 if as_json {
                     return print_json(&body);
                 }
-                println!("{:<22} {:<8} {}", "KID", "ALG", "STATUS");
+                println!("{:<22} {:<10} {:<10} {}", "KID", "ALG", "STATUS", "LABEL");
                 for k in body["keys"].as_array().into_iter().flatten() {
                     let st = if k["revoked"].as_bool().unwrap_or(false) {
                         "revoked"
                     } else {
                         "active"
                     };
+                    let kid = k["kid"].as_str().unwrap_or("");
+                    let short_kid = if kid.len() > 20 { &kid[..20] } else { kid };
                     println!(
-                        "{:<22} {:<8} {}",
-                        k["kid"].as_str().unwrap_or(""),
+                        "{:<22} {:<10} {:<10} {}",
+                        short_kid,
                         k["algorithm"].as_str().unwrap_or(""),
                         st,
+                        k["label"].as_str().unwrap_or("-"),
                     );
                 }
                 Ok(())
             }
             Some("create") => {
-                let org = args.get(2).ok_or("usage: iamctl sa key create <ORG> <SA> [--ttl <SECS>]")?;
+                let org = args.get(2).ok_or("usage: iamctl sa key create <ORG> <SA> [--ttl <SECS>] [--expires-at <TS>] [--label <LABEL>] [--out <PATH>]")?;
                 let sa = args.get(3).ok_or("usage: iamctl sa key create <ORG> <SA>")?;
                 let mut ttl: Option<u64> = None;
-                if args.get(4).map(String::as_str) == Some("--ttl") {
-                    ttl = Some(
-                        args.get(5)
-                            .ok_or("--ttl requires seconds")?
-                            .parse::<u64>()
-                            .map_err(|_| "invalid numeric --ttl")?,
-                    );
+                let mut expires_at: Option<u64> = None;
+                let mut label: Option<String> = None;
+                let mut out_path: Option<String> = None;
+                let mut i = 4usize;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--ttl" => {
+                            ttl = Some(
+                                args.get(i + 1)
+                                    .ok_or("--ttl requires seconds")?
+                                    .parse::<u64>()
+                                    .map_err(|_| "invalid numeric --ttl")?,
+                            );
+                            i += 2;
+                        }
+                        "--expires-at" => {
+                            expires_at = Some(
+                                args.get(i + 1)
+                                    .ok_or("--expires-at requires unix timestamp")?
+                                    .parse::<u64>()
+                                    .map_err(|_| "invalid numeric --expires-at")?,
+                            );
+                            i += 2;
+                        }
+                        "--label" => {
+                            label = Some(args.get(i + 1).ok_or("--label requires a value")?.clone());
+                            i += 2;
+                        }
+                        "--out" => {
+                            out_path = Some(args.get(i + 1).ok_or("--out requires a path")?.clone());
+                            i += 2;
+                        }
+                        other => return Err(format!("unknown option '{other}'")),
+                    }
                 }
-                let body = check_status(cloud_api(
+                // Generate RFC 9964 ML-DSA-87 + ML-KEM-1024 keypair LOCALLY; NEVER send private fields!
+                let kp = pqc_auth::generate_sa_keypair()?;
+                let pub_jwk_val =
+                    serde_json::to_value(&kp.public_jwk).map_err(|e| e.to_string())?;
+                let req_body = json!({
+                    "public_jwk": pub_jwk_val,
+                    "kem_public_key_b64": kp.kem_public_key_b64,
+                    "label": label,
+                    "expires_at": expires_at,
+                    "ttl_secs": ttl,
+                });
+                let resp = check_status(cloud_api(
                     "POST",
                     &cloud_path(&["orgs", org, "service-accounts", sa, "keys"])?,
-                    Some(json!({ "ttl_secs": ttl })),
+                    Some(req_body),
                 )?)?;
-                print_json(&body)
+                let bundle = json!({
+                    "sa_id": resp["sa_id"],
+                    "sa_email": resp["sa_email"],
+                    "kid": kp.kid,
+                    "algorithm": "ML-DSA-87",
+                    "key": resp["key"],
+                    "public_jwk": kp.public_jwk,
+                    "private_jwk": kp.private_jwk,
+                    "kem_public_key_b64": kp.kem_public_key_b64,
+                    "kem_seed_b64": kp.kem_seed_b64,
+                });
+                if let Some(ref p) = out_path {
+                    let serialized =
+                        serde_json::to_vec_pretty(&bundle).map_err(|e| e.to_string())?;
+                    write_private_key_file(p, &serialized)?;
+                }
+                if as_json || out_path.is_none() {
+                    return print_json(&bundle);
+                }
+                println!(
+                    "Registered client-generated ML-DSA-87 SA key kid={} (saved private bundle to {})",
+                    kp.kid,
+                    out_path.as_deref().unwrap_or("")
+                );
+                Ok(())
             }
             Some("revoke") => {
                 let org = args.get(2).ok_or("usage: iamctl sa key revoke <ORG> <SA> <KID>")?;
@@ -1218,12 +1386,13 @@ fn cmd_sa(args: &[String], as_json: bool) -> Result<(), String> {
                 if as_json {
                     return print_json(&body);
                 }
-                println!("{:<20} {:<14} {:<30} {}", "ID", "KIND", "ISSUER", "SUBJECT");
+                println!("{:<20} {:<14} {:<10} {:<28} {}", "ID", "KIND", "ALLOW_RSA", "ISSUER", "SUBJECT");
                 for w in body["workload_identities"].as_array().into_iter().flatten() {
                     println!(
-                        "{:<20} {:<14} {:<30} {}",
+                        "{:<20} {:<14} {:<10} {:<28} {}",
                         w["id"].as_str().unwrap_or(""),
                         w["provider_kind"].as_str().unwrap_or(""),
+                        w["allow_classical_rsa"].as_bool().unwrap_or(false),
                         w["issuer"].as_str().unwrap_or(""),
                         w["subject_pattern"].as_str().unwrap_or(""),
                     );
@@ -1231,13 +1400,14 @@ fn cmd_sa(args: &[String], as_json: bool) -> Result<(), String> {
                 Ok(())
             }
             Some("bind") => {
-                let org = args.get(2).ok_or("usage: iamctl sa wi bind <ORG> <SA> --kind <k8s|cf_container|oidc> --issuer <URL> --subject <PAT> [--aud <AUD>] [--jwks-url <URL>]")?;
+                let org = args.get(2).ok_or("usage: iamctl sa wi bind <ORG> <SA> --kind <k8s|cf_container|oidc> --issuer <URL> --subject <PAT> [--aud <AUD>] [--jwks-url <URL>] [--allow-classical-rsa <bool>]")?;
                 let sa = args.get(3).ok_or("missing SA slug")?;
                 let mut kind = String::new();
                 let mut issuer = String::new();
                 let mut subject = String::new();
                 let mut audience = String::new();
                 let mut jwks_url: Option<String> = None;
+                let mut allow_classical_rsa = false;
                 let mut i = 4usize;
                 while i < args.len() {
                     match args[i].as_str() {
@@ -1261,6 +1431,13 @@ fn cmd_sa(args: &[String], as_json: bool) -> Result<(), String> {
                             jwks_url = Some(args.get(i + 1).ok_or("--jwks-url requires a value")?.clone());
                             i += 2;
                         }
+                        "--allow-classical-rsa" => {
+                            let raw = args
+                                .get(i + 1)
+                                .ok_or("--allow-classical-rsa requires true|false")?;
+                            allow_classical_rsa = parse_bool_flag(raw, "--allow-classical-rsa")?;
+                            i += 2;
+                        }
                         other => return Err(format!("unknown option '{other}'")),
                     }
                 }
@@ -1273,6 +1450,7 @@ fn cmd_sa(args: &[String], as_json: bool) -> Result<(), String> {
                         "subject_pattern": subject,
                         "audience": audience,
                         "jwks_url": jwks_url,
+                        "allow_classical_rsa": allow_classical_rsa,
                     })),
                 )?)?;
                 if as_json {
@@ -1324,16 +1502,123 @@ fn cmd_oidc(args: &[String], as_json: bool) -> Result<(), String> {
             if as_json {
                 return print_json(&body);
             }
-            println!("{:<18} {:<30} {:<20} {}", "SLUG", "ISSUER", "DOMAIN", "SYNC_GROUPS");
+            println!(
+                "{:<18} {:<28} {:<18} {:<11} {}",
+                "SLUG", "ISSUER", "DOMAIN", "SYNC_GROUPS", "ALLOW_RSA"
+            );
             for p in body["providers"].as_array().into_iter().flatten() {
                 println!(
-                    "{:<18} {:<30} {:<20} {}",
+                    "{:<18} {:<28} {:<18} {:<11} {}",
                     p["slug"].as_str().unwrap_or(""),
                     p["issuer"].as_str().unwrap_or(""),
                     p["verified_domain"].as_str().unwrap_or("-"),
                     p["sync_groups"].as_bool().unwrap_or(false),
+                    p["allow_classical_rsa"].as_bool().unwrap_or(false),
                 );
             }
+            Ok(())
+        }
+        Some("create") => {
+            let org = args.get(1).ok_or("usage: iamctl oidc create <ORG> <SLUG> --issuer <URL> --client-id <ID> [--aud <AUD>] [--jwks-url <URL>] [--verified-domain <DOM>] [--group-claim <CLAIM>] [--sync-groups <bool>] [--auto-provision <bool>] [--allow-classical-rsa <bool>] [--name <DISPLAY>]")?;
+            let slug = args.get(2).ok_or("missing OIDC provider slug")?;
+            let mut display_name = String::new();
+            let mut issuer = String::new();
+            let mut client_id = String::new();
+            let mut audience: Option<String> = None;
+            let mut jwks_url: Option<String> = None;
+            let mut verified_domain: Option<String> = None;
+            let mut group_claim: Option<String> = None;
+            let mut sync_groups = true;
+            let mut auto_provision = true;
+            let mut allow_classical_rsa = false;
+            let mut enabled = true;
+            let mut i = 3usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--name" => {
+                        display_name = args.get(i + 1).ok_or("--name requires a value")?.clone();
+                        i += 2;
+                    }
+                    "--issuer" => {
+                        issuer = args.get(i + 1).ok_or("--issuer requires a value")?.clone();
+                        i += 2;
+                    }
+                    "--client-id" => {
+                        client_id = args.get(i + 1).ok_or("--client-id requires a value")?.clone();
+                        i += 2;
+                    }
+                    "--aud" => {
+                        audience = Some(args.get(i + 1).ok_or("--aud requires a value")?.clone());
+                        i += 2;
+                    }
+                    "--jwks-url" => {
+                        jwks_url = Some(args.get(i + 1).ok_or("--jwks-url requires a value")?.clone());
+                        i += 2;
+                    }
+                    "--verified-domain" => {
+                        verified_domain =
+                            Some(args.get(i + 1).ok_or("--verified-domain requires a value")?.clone());
+                        i += 2;
+                    }
+                    "--group-claim" => {
+                        group_claim =
+                            Some(args.get(i + 1).ok_or("--group-claim requires a value")?.clone());
+                        i += 2;
+                    }
+                    "--sync-groups" => {
+                        let raw = args.get(i + 1).ok_or("--sync-groups requires true|false")?;
+                        sync_groups = parse_bool_flag(raw, "--sync-groups")?;
+                        i += 2;
+                    }
+                    "--auto-provision" => {
+                        let raw = args.get(i + 1).ok_or("--auto-provision requires true|false")?;
+                        auto_provision = parse_bool_flag(raw, "--auto-provision")?;
+                        i += 2;
+                    }
+                    "--allow-classical-rsa" => {
+                        let raw = args
+                            .get(i + 1)
+                            .ok_or("--allow-classical-rsa requires true|false")?;
+                        allow_classical_rsa = parse_bool_flag(raw, "--allow-classical-rsa")?;
+                        i += 2;
+                    }
+                    "--enabled" => {
+                        let raw = args.get(i + 1).ok_or("--enabled requires true|false")?;
+                        enabled = parse_bool_flag(raw, "--enabled")?;
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown option '{other}'")),
+                }
+            }
+            if issuer.is_empty() || client_id.is_empty() {
+                return Err("--issuer and --client-id are required".into());
+            }
+            let body = check_status(cloud_api(
+                "POST",
+                &cloud_path(&["orgs", org, "oidc", "providers"])?,
+                Some(json!({
+                    "slug": slug,
+                    "display_name": display_name,
+                    "issuer": issuer,
+                    "client_id": client_id,
+                    "audience": audience,
+                    "jwks_url": jwks_url,
+                    "verified_domain": verified_domain,
+                    "group_claim": group_claim,
+                    "sync_groups": sync_groups,
+                    "auto_provision": auto_provision,
+                    "allow_classical_rsa": allow_classical_rsa,
+                    "enabled": enabled,
+                })),
+            )?)?;
+            if as_json {
+                return print_json(&body);
+            }
+            println!(
+                "Created OIDC provider {} (allow_classical_rsa={})",
+                body["provider"]["slug"].as_str().unwrap_or(slug),
+                body["provider"]["allow_classical_rsa"].as_bool().unwrap_or(allow_classical_rsa),
+            );
             Ok(())
         }
         Some("delete") => {
@@ -1350,7 +1635,7 @@ fn cmd_oidc(args: &[String], as_json: bool) -> Result<(), String> {
             println!("Deleted OIDC provider {}", body["deleted"].as_str().unwrap_or(slug));
             Ok(())
         }
-        _ => Err("usage: iamctl oidc <list|delete> <ORG> ...".into()),
+        _ => Err("usage: iamctl oidc <list|create|delete> <ORG> ...".into()),
     }
 }
 
@@ -1783,5 +2068,156 @@ mod tests {
             assert!(dispatch(&s(&["audit", "acme", "--limit", "nan"]), false).is_err());
         });
         assert!(reqs.is_empty(), "validation failures must not issue RPCs");
+    }
+
+    #[test]
+    fn sa_key_create_is_client_generated_and_sa_token_signs_rfc9964_ml_dsa_87() {
+        let out_file = std::env::temp_dir().join(format!(
+            "iamctl-sa-key-test-{}.json",
+            std::process::id()
+        ));
+        let out_str = out_file.to_string_lossy().into_owned();
+        let reqs = with_mock(
+            vec![
+                Ok(CloudApiIoctlResp {
+                    status: 201,
+                    body: json!({
+                        "sa_id": "sa:acme:bot",
+                        "sa_email": "bot@acme.sa.os",
+                        "key": { "kid": "placeholder", "algorithm": "ML-DSA-87" }
+                    }),
+                }),
+                Ok(CloudApiIoctlResp {
+                    status: 200,
+                    body: json!({
+                        "access_token": "ossa_test123",
+                        "principal": "serviceAccount:bot@acme.sa.os",
+                        "instance_id": "sa-inst",
+                        "expires_in": 300
+                    }),
+                }),
+                Ok(CloudApiIoctlResp {
+                    status: 201,
+                    body: json!({ "workload_identity": { "id": "wi-1" } }),
+                }),
+                Ok(CloudApiIoctlResp {
+                    status: 201,
+                    body: json!({ "provider": { "slug": "corp", "allow_classical_rsa": false } }),
+                }),
+            ],
+            || {
+                assert_eq!(
+                    run(&s(&[
+                        "sa",
+                        "keys",
+                        "create",
+                        "acme",
+                        "bot",
+                        "--label",
+                        "ci-signer",
+                        "--ttl",
+                        "86400",
+                        "--out",
+                        &out_str,
+                    ])),
+                    0
+                );
+                assert_eq!(
+                    run(&s(&[
+                        "sa",
+                        "token",
+                        "acme",
+                        "bot",
+                        "--key-file",
+                        &out_str,
+                        "--aud",
+                        "https://os.example.test",
+                        "--ttl",
+                        "300",
+                    ])),
+                    0
+                );
+                assert_eq!(
+                    run(&s(&[
+                        "sa",
+                        "wi",
+                        "bind",
+                        "acme",
+                        "bot",
+                        "--kind",
+                        "oidc",
+                        "--issuer",
+                        "https://idp.example.com",
+                        "--subject",
+                        "repo:org/app:*",
+                        "--aud",
+                        "https://os.example.test",
+                        "--jwks-url",
+                        "https://idp.example.com/.well-known/jwks.json",
+                        "--allow-classical-rsa",
+                        "true",
+                    ])),
+                    0
+                );
+                assert_eq!(
+                    run(&s(&[
+                        "oidc",
+                        "create",
+                        "acme",
+                        "corp",
+                        "--issuer",
+                        "https://sso.example.com",
+                        "--client-id",
+                        "cid-1",
+                        "--jwks-url",
+                        "https://sso.example.com/jwks.json",
+                        "--allow-classical-rsa",
+                        "false",
+                    ])),
+                    0
+                );
+            },
+        );
+        let _ = std::fs::remove_file(&out_file);
+
+        assert_eq!(reqs.len(), 4);
+        // 1. sa key create uploaded ONLY public fields (NO priv, NO kem_seed_b64)
+        assert_eq!(reqs[0].method, "POST");
+        assert_eq!(reqs[0].path, "/api/cloud/orgs/acme/service-accounts/bot/keys");
+        let create_body = reqs[0].body.as_ref().unwrap();
+        assert!(create_body.get("private_jwk").is_none());
+        assert!(create_body.get("kem_seed_b64").is_none());
+        assert!(create_body["public_jwk"].get("priv").is_none());
+        let pub_jwk: pqc_auth::SaPublicJwk =
+            serde_json::from_value(create_body["public_jwk"].clone()).unwrap();
+        pqc_auth::validate_sa_public_jwk(&pub_jwk).unwrap();
+        assert_eq!(create_body["label"], json!("ci-signer"));
+
+        // 2. sa token --key-file signed a real RFC 9964 ML-DSA-87 JWS verifiable with the uploaded public JWK!
+        assert_eq!(reqs[1].method, "POST");
+        assert_eq!(reqs[1].path, "/api/cloud/auth/sa-token");
+        let tok_body = reqs[1].body.as_ref().unwrap();
+        let assertion = tok_body["assertion"].as_str().unwrap();
+        let parsed = os_cloud_iam::identity::parse_jwt_unverified(assertion).unwrap();
+        assert_eq!(parsed.header.alg, "ML-DSA-87");
+        assert_eq!(parsed.header.kid.as_deref(), Some(pub_jwk.kid.as_str()));
+        assert_eq!(parsed.claims["iss"], json!("bot@acme.sa.os"));
+        assert_eq!(parsed.claims["aud"], json!("https://os.example.test"));
+        assert!(pqc_auth::verify_jws_ml_dsa_87(
+            &pub_jwk.pub_b64,
+            &parsed.signing_input,
+            &parsed.signature_b64,
+        ));
+
+        // 3. sa wi bind forwarded allow_classical_rsa=true
+        assert_eq!(
+            reqs[2].body.as_ref().unwrap()["allow_classical_rsa"],
+            json!(true)
+        );
+        // 4. oidc create forwarded allow_classical_rsa=false
+        assert_eq!(
+            reqs[3].body.as_ref().unwrap()["allow_classical_rsa"],
+            json!(false)
+        );
     }
 }

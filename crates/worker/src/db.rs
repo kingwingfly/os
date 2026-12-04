@@ -40,8 +40,13 @@ const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS observations(name TEXT PRIMARY KEY, value INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, gid INTEGER NOT NULL, groups TEXT NOT NULL, home TEXT NOT NULL, locked INTEGER NOT NULL, salt TEXT NOT NULL, hash TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS user_pqc_keys(uid INTEGER PRIMARY KEY, user_id TEXT NOT NULL UNIQUE, key_version INTEGER NOT NULL DEFAULT 1, kdf_json TEXT, recovery_salt_b64 TEXT, auth_pk_b64 TEXT, recovery_pk_b64 TEXT, ml_kem_1024_pk_b64 TEXT, ml_dsa_87_pk_b64 TEXT, pw_wrapped_at_rest TEXT, recovery_wrapped_at_rest TEXT, keyless INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS auth_challenges(challenge_id TEXT PRIMARY KEY, username TEXT NOT NULL, user_id TEXT NOT NULL, purpose TEXT NOT NULL, action TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL, nonce_b64 TEXT NOT NULL, expires_at INTEGER NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS auth_challenges_exp ON auth_challenges(expires_at)",
+    "CREATE TABLE IF NOT EXISTS personal_access_tokens(id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, uid INTEGER NOT NULL, label TEXT NOT NULL DEFAULT '', scope_json TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER, revoked INTEGER NOT NULL DEFAULT 0)",
+    "CREATE INDEX IF NOT EXISTS pat_uid ON personal_access_tokens(uid)",
     "CREATE TABLE IF NOT EXISTS unix_groups(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)",
-    "CREATE TABLE IF NOT EXISTS sessions(key TEXT PRIMARY KEY, uid INTEGER NOT NULL, expires INTEGER NOT NULL, sudo_until INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS sessions(key TEXT PRIMARY KEY, uid INTEGER NOT NULL, expires INTEGER NOT NULL, sudo_until INTEGER NOT NULL, unlock_share TEXT)",
     // Names, and the inodes they name: hard links are names of one inode. The root's parent is
     // the empty string, so that it is nobody's child.
     "CREATE TABLE IF NOT EXISTS nodes(path TEXT PRIMARY KEY, parent TEXT NOT NULL, ino INTEGER NOT NULL)",
@@ -188,6 +193,21 @@ fn fail(error: Error) {
     });
 }
 
+/// Idempotently add `column` (`decl`) to `table` if it does not already exist.
+pub(crate) fn ensure_column(sql: &SqlStorage, table: &str, column: &str, decl: &str) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Col {
+        name: String,
+    }
+    let cols: Vec<Col> = sql
+        .exec(&format!("PRAGMA table_info({table})"), None)?
+        .to_array()?;
+    if !cols.iter().any(|c| c.name == column) {
+        sql.exec(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"), None)?;
+    }
+    Ok(())
+}
+
 /// Create the tables, if they do not exist yet; refuse tables an older version made, which
 /// nothing migrates, as nothing is deployed.
 pub fn create(sql: &SqlStorage) -> Result<()> {
@@ -217,6 +237,8 @@ pub fn create(sql: &SqlStorage) -> Result<()> {
     for &statement in SCHEMA {
         sql.exec(statement, None)?;
     }
+    ensure_column(sql, "sessions", "unlock_share", "TEXT")?;
+    ensure_column(sql, "user_pqc_keys", "recovery_salt_b64", "TEXT")?;
     crate::provider_policy::create(sql)?;
     crate::cloudfs::schema(sql)?;
     crate::system::schema(sql)?;
@@ -2015,6 +2037,14 @@ impl Store for Db {
             "DELETE FROM meta WHERE k=(SELECT 'relay_principal:' || id FROM users WHERE name=?)",
             vec![text(name)],
         );
+        self.run(
+            "DELETE FROM user_pqc_keys WHERE uid=(SELECT id FROM users WHERE name=?)",
+            vec![text(name)],
+        );
+        self.run(
+            "DELETE FROM personal_access_tokens WHERE uid=(SELECT id FROM users WHERE name=?)",
+            vec![text(name)],
+        );
         self.run("DELETE FROM users WHERE name = ?", vec![text(name)]);
     }
 
@@ -2112,6 +2142,260 @@ impl Store for Db {
             .unwrap_or(1000);
         self.set_meta(key, &(next + 1).to_string());
         next
+    }
+}
+
+/// Per-user post-quantum authentication & zero-knowledge key-vault custody record.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct UserPqcKeys {
+    pub uid: u32,
+    pub user_id: String,
+    pub key_version: u32,
+    pub kdf_json: Option<String>,
+    pub recovery_salt_b64: Option<String>,
+    pub auth_pk_b64: Option<String>,
+    pub recovery_pk_b64: Option<String>,
+    pub ml_kem_1024_pk_b64: Option<String>,
+    pub ml_dsa_87_pk_b64: Option<String>,
+    pub pw_wrapped_at_rest: Option<String>,
+    pub recovery_wrapped_at_rest: Option<String>,
+    #[serde(deserialize_with = "flag")]
+    pub keyless: bool,
+    pub updated_at: u64,
+}
+
+/// Single-use ML-DSA-87 authentication / reauth / recovery challenge stored in SQLite.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct AuthChallenge {
+    pub challenge_id: String,
+    pub username: String,
+    pub user_id: String,
+    pub purpose: String,
+    pub action: String,
+    pub origin: String,
+    pub nonce_b64: String,
+    pub expires_at: u64,
+}
+
+/// Personal Access Token (`os_pat_*`) row stored hashed by SHA-384 in SQLite.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct PatRow {
+    pub id: String,
+    pub token_hash: String,
+    pub uid: u32,
+    pub label: String,
+    pub scope_json: String,
+    pub created_at: u64,
+    pub expires_at: Option<u64>,
+    #[serde(deserialize_with = "flag")]
+    pub revoked: bool,
+}
+
+const USER_PQC_COLS: &str = "uid, user_id, key_version, kdf_json, recovery_salt_b64, auth_pk_b64, recovery_pk_b64, ml_kem_1024_pk_b64, ml_dsa_87_pk_b64, pw_wrapped_at_rest, recovery_wrapped_at_rest, keyless, updated_at";
+
+impl Db {
+    pub fn user_pqc_keys(&self, uid: u32) -> Option<UserPqcKeys> {
+        self.rows::<UserPqcKeys>(
+            &format!("SELECT {USER_PQC_COLS} FROM user_pqc_keys WHERE uid = ?"),
+            vec![int(uid)],
+        )
+        .pop()
+    }
+
+    pub fn user_pqc_keys_by_user_id(&self, user_id: &str) -> Option<UserPqcKeys> {
+        self.rows::<UserPqcKeys>(
+            &format!("SELECT {USER_PQC_COLS} FROM user_pqc_keys WHERE user_id = ?"),
+            vec![text(user_id)],
+        )
+        .pop()
+    }
+
+    pub fn set_user_pqc_keys(&mut self, k: &UserPqcKeys) {
+        self.run(
+            "INSERT INTO user_pqc_keys(uid, user_id, key_version, kdf_json, recovery_salt_b64, auth_pk_b64, recovery_pk_b64, ml_kem_1024_pk_b64, ml_dsa_87_pk_b64, pw_wrapped_at_rest, recovery_wrapped_at_rest, keyless, updated_at) \
+             VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(uid) DO UPDATE SET \
+               user_id = excluded.user_id, \
+               key_version = excluded.key_version, \
+               kdf_json = excluded.kdf_json, \
+               recovery_salt_b64 = excluded.recovery_salt_b64, \
+               auth_pk_b64 = excluded.auth_pk_b64, \
+               recovery_pk_b64 = excluded.recovery_pk_b64, \
+               ml_kem_1024_pk_b64 = excluded.ml_kem_1024_pk_b64, \
+               ml_dsa_87_pk_b64 = excluded.ml_dsa_87_pk_b64, \
+               pw_wrapped_at_rest = excluded.pw_wrapped_at_rest, \
+               recovery_wrapped_at_rest = excluded.recovery_wrapped_at_rest, \
+               keyless = excluded.keyless, \
+               updated_at = excluded.updated_at",
+            vec![
+                int(k.uid),
+                text(&k.user_id),
+                int(k.key_version),
+                k.kdf_json.as_deref().into(),
+                k.recovery_salt_b64.as_deref().into(),
+                k.auth_pk_b64.as_deref().into(),
+                k.recovery_pk_b64.as_deref().into(),
+                k.ml_kem_1024_pk_b64.as_deref().into(),
+                k.ml_dsa_87_pk_b64.as_deref().into(),
+                k.pw_wrapped_at_rest.as_deref().into(),
+                k.recovery_wrapped_at_rest.as_deref().into(),
+                int(u8::from(k.keyless)),
+                int(k.updated_at),
+            ],
+        );
+    }
+
+    pub fn init_keyless_pqc_user(&mut self, uid: u32, user_id: &str, now: u64) {
+        self.set_user_pqc_keys(&UserPqcKeys {
+            uid,
+            user_id: user_id.to_owned(),
+            key_version: 1,
+            kdf_json: None,
+            recovery_salt_b64: None,
+            auth_pk_b64: None,
+            recovery_pk_b64: None,
+            ml_kem_1024_pk_b64: None,
+            ml_dsa_87_pk_b64: None,
+            pw_wrapped_at_rest: None,
+            recovery_wrapped_at_rest: None,
+            keyless: true,
+            updated_at: now,
+        });
+    }
+
+    pub fn is_root_bootstrapped(&self) -> bool {
+        self.user_pqc_keys(0).is_some_and(|k| {
+            !k.keyless
+                && k.auth_pk_b64
+                    .as_deref()
+                    .is_some_and(|pk| !pk.is_empty())
+        })
+    }
+
+    pub fn prune_expired_challenges(&mut self, now: u64) {
+        self.run(
+            "DELETE FROM auth_challenges WHERE expires_at <= ?",
+            vec![int(now)],
+        );
+    }
+
+    pub fn create_auth_challenge(&mut self, ch: &AuthChallenge, now: u64) {
+        self.prune_expired_challenges(now);
+        self.run(
+            "INSERT INTO auth_challenges(challenge_id, username, user_id, purpose, action, origin, nonce_b64, expires_at) \
+             VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+            vec![
+                text(&ch.challenge_id),
+                text(&ch.username),
+                text(&ch.user_id),
+                text(&ch.purpose),
+                text(&ch.action),
+                text(&ch.origin),
+                text(&ch.nonce_b64),
+                int(ch.expires_at),
+            ],
+        );
+    }
+
+    /// Atomically prune expired challenges and consume `challenge_id` (single-use).
+    pub fn consume_auth_challenge(&mut self, challenge_id: &str, now: u64) -> Option<AuthChallenge> {
+        self.prune_expired_challenges(now);
+        self.rows::<AuthChallenge>(
+            "DELETE FROM auth_challenges WHERE challenge_id = ? \
+             RETURNING challenge_id, username, user_id, purpose, action, origin, nonce_b64, expires_at",
+            vec![text(challenge_id)],
+        )
+        .pop()
+    }
+
+    pub fn session_unlock_share(&self, key: &str, now: u64) -> Option<String> {
+        #[derive(Deserialize)]
+        struct ShareRow {
+            unlock_share: Option<String>,
+        }
+        self.rows::<ShareRow>(
+            "SELECT unlock_share FROM sessions WHERE key = ? AND expires > ?",
+            vec![text(key), int(now)],
+        )
+        .pop()
+        .and_then(|r| r.unlock_share)
+        .filter(|s| !s.is_empty())
+    }
+
+    pub fn set_session_unlock_share(&mut self, key: &str, share: Option<&str>) {
+        self.run(
+            "UPDATE sessions SET unlock_share = ? WHERE key = ?",
+            vec![share.into(), text(key)],
+        );
+    }
+
+    pub fn ensure_session_unlock_share(&mut self, key: &str, now: u64) -> Option<String> {
+        if self.session(key).is_none_or(|s| s.expires <= now) {
+            return None;
+        }
+        if let Some(existing) = self.session_unlock_share(key, now) {
+            return Some(existing);
+        }
+        let fresh = crate::auth::random_b64url_32();
+        self.set_session_unlock_share(key, Some(&fresh));
+        Some(fresh)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_pat(
+        &mut self,
+        id: &str,
+        token_hash: &str,
+        uid: u32,
+        label: &str,
+        scope_json: &str,
+        created_at: u64,
+        expires_at: Option<u64>,
+    ) {
+        self.run(
+            "INSERT INTO personal_access_tokens(id, token_hash, uid, label, scope_json, created_at, expires_at, revoked) \
+             VALUES(?, ?, ?, ?, ?, ?, ?, 0)",
+            vec![
+                text(id),
+                text(token_hash),
+                int(uid),
+                text(label),
+                text(scope_json),
+                int(created_at),
+                expires_at.map(int).unwrap_or(SqlStorageValue::Null),
+            ],
+        );
+    }
+
+    pub fn list_pats(&self, uid: u32) -> Vec<PatRow> {
+        self.rows::<PatRow>(
+            "SELECT id, token_hash, uid, label, scope_json, created_at, expires_at, revoked \
+             FROM personal_access_tokens WHERE uid = ? ORDER BY created_at DESC",
+            vec![int(uid)],
+        )
+    }
+
+    pub fn pat_by_hash(&self, token_hash: &str) -> Option<PatRow> {
+        self.rows::<PatRow>(
+            "SELECT id, token_hash, uid, label, scope_json, created_at, expires_at, revoked \
+             FROM personal_access_tokens WHERE token_hash = ?",
+            vec![text(token_hash)],
+        )
+        .pop()
+    }
+
+    pub fn revoke_pat(&mut self, id: &str, uid: u32) -> bool {
+        #[derive(Deserialize)]
+        struct Rev {
+            #[allow(dead_code)]
+            id: String,
+        }
+        !self
+            .rows::<Rev>(
+                "UPDATE personal_access_tokens SET revoked = 1 WHERE id = ? AND uid = ? RETURNING id",
+                vec![text(id), int(uid)],
+            )
+            .is_empty()
     }
 }
 

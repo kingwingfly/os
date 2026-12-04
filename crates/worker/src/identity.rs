@@ -1,6 +1,6 @@
-//! Service Accounts (Ed25519 JWT exchange + `actAs` impersonation), Workload Identity
-//! (`k8s` / Cloudflare Containers / OIDC), Two-Layer OIDC/SSO, Org Security Policies,
-//! and Immutable Append-Only IAM Audit Log (`#116` Track B Phase B3).
+//! Service Accounts (RFC 9964 ML-DSA-87 JWT exchange + `actAs` impersonation), Workload Identity
+//! (`k8s` / Cloudflare Containers / OIDC), PQC-first Two-Layer OIDC/SSO, Org Security Policies,
+//! and Immutable Append-Only IAM Audit Log (`#116` Track B Phase B3 + Wave C1 CNSA 2.0).
 use crate::{
     api::{self, Reply},
     auth,
@@ -18,16 +18,17 @@ use os_cloud_iam::{
     identity::{
         AUDIT_DEFAULT_LIMIT, AUDIT_MAX_LIMIT, AuditEventRecord, CreateSaKeyReq,
         CreateServiceAccountReq, CreateWorkloadIdentityReq, ImpersonateSaReq,
-        InstanceOidcProviderConfig, LinkedOidcIdentityRecord, MAX_JWKS_BYTES, OidcExchangeReq,
-        OrgOidcProviderRecord, OrgSecurityPolicyRecord, PatchServiceAccountReq,
-        PublicOidcProviderInfo, SA_TOKEN_DEFAULT_TTL_SECS, SA_TOKEN_MAX_TTL_SECS,
-        SaTokenExchangeReq, ServiceAccountKeyRecord, ServiceAccountRecord,
-        UpdateOrgSecurityPolicyReq, UpsertOrgOidcProviderReq, WorkloadIdentityBindingRecord,
-        WorkloadTokenExchangeReq, checked_sa_posix_uid, clamp_audit_detail, email_matches_domain,
-        parse_jwt_unverified, sa_email_for, sa_id_for, sa_principal_for, sanitize_oidc_username,
-        select_jwks_candidates, valid_domain, valid_issuer_url, valid_subject_pattern,
-        valid_workload_provider_kind, validate_jwt_claims, validate_oidc_id_token_claims,
-        workload_subject_matches,
+        InstanceOidcProviderConfig, JWT_ALG_ML_DSA_87, LinkedOidcIdentityRecord, MAX_JWKS_BYTES,
+        MAX_JWKS_CANDIDATES, MAX_SA_KEY_LABEL_LEN, OidcExchangeReq, OrgOidcProviderRecord,
+        OrgSecurityPolicyRecord, PatchServiceAccountReq, PublicOidcProviderInfo,
+        SA_TOKEN_DEFAULT_TTL_SECS, SA_TOKEN_MAX_TTL_SECS, SaTokenExchangeReq,
+        ServiceAccountKeyRecord, ServiceAccountRecord, UpdateOrgSecurityPolicyReq,
+        UpsertOrgOidcProviderReq, WorkloadIdentityBindingRecord, WorkloadTokenExchangeReq,
+        checked_sa_posix_uid, clamp_audit_detail, email_matches_domain, jwk_has_private_fields,
+        jwt_alg_allowed, parse_jwt_unverified, sa_email_for, sa_id_for, sa_principal_for,
+        sanitize_oidc_username, select_jwks_candidates, valid_domain, valid_issuer_url,
+        valid_subject_pattern, valid_workload_provider_kind, validate_jwt_claims,
+        validate_oidc_id_token_claims, workload_subject_matches,
     },
 };
 use os_core::permissions::{GUEST, Id, Node, Store, User, is_guest_id};
@@ -39,20 +40,20 @@ use wasm_bindgen::prelude::*;
 use worker::*;
 
 // ---------------------------------------------------------------------------
-// Native WebCrypto Ed25519 / ES256 / RS256 Helpers
+// PQC-First ML-DSA-87 (RFC 9964) & Opt-In Classical RSA WebCrypto Verifier
 // ---------------------------------------------------------------------------
 
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen(inline_js = "
-export async function generateEd25519Keypair() {
-  const kp = await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']);
-  const pubJwk = await crypto.subtle.exportKey('jwk', kp.publicKey);
-  const privJwk = await crypto.subtle.exportKey('jwk', kp.privateKey);
-  return JSON.stringify({ public_jwk: pubJwk, private_jwk: privJwk });
-}
 export async function verifyJwtJwk(jwkJson, alg, signingInput, sigB64Url) {
   try {
+    if (!/^[A-Za-z0-9_-]+$/.test(sigB64Url) || (sigB64Url.length % 4) === 1) {
+      return false;
+    }
     const jwk = JSON.parse(jwkJson);
+    if (!jwk || jwk.kty !== 'RSA') {
+      return false;
+    }
     const b64 = sigB64Url.replace(/-/g, '+').replace(/_/g, '/');
     const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
     const bin = atob(b64 + pad);
@@ -60,12 +61,12 @@ export async function verifyJwtJwk(jwkJson, alg, signingInput, sigB64Url) {
     for (let i = 0; i < bin.length; i++) sig[i] = bin.charCodeAt(i);
     const data = new TextEncoder().encode(signingInput);
     let keyAlg, verifyAlg;
-    if (alg === 'EdDSA') {
-      keyAlg = { name: 'Ed25519' };
-      verifyAlg = { name: 'Ed25519' };
-    } else if (alg === 'ES256') {
-      keyAlg = { name: 'ECDSA', namedCurve: 'P-256' };
-      verifyAlg = { name: 'ECDSA', hash: 'SHA-256' };
+    if (alg === 'PS384') {
+      keyAlg = { name: 'RSA-PSS', hash: 'SHA-384' };
+      verifyAlg = { name: 'RSA-PSS', saltLength: 48 };
+    } else if (alg === 'RS384') {
+      keyAlg = { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-384' };
+      verifyAlg = { name: 'RSASSA-PKCS1-v1_5' };
     } else if (alg === 'RS256') {
       keyAlg = { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' };
       verifyAlg = { name: 'RSASSA-PKCS1-v1_5' };
@@ -80,9 +81,6 @@ export async function verifyJwtJwk(jwkJson, alg, signingInput, sigB64Url) {
 }
 ")]
 extern "C" {
-    #[wasm_bindgen(catch, js_name = generateEd25519Keypair)]
-    async fn generate_ed25519_keypair_js() -> std::result::Result<JsValue, JsValue>;
-
     #[wasm_bindgen(catch, js_name = verifyJwtJwk)]
     async fn verify_jwt_jwk_js(
         jwk_json: &str,
@@ -92,31 +90,19 @@ extern "C" {
     ) -> std::result::Result<JsValue, JsValue>;
 }
 
-async fn generate_ed25519_keypair() -> std::result::Result<(Value, Value), Reply> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let js = generate_ed25519_keypair_js()
-            .await
-            .map_err(|_| Reply::error("Ed25519 key generation failed", 500))?;
-        let raw = js
-            .as_string()
-            .ok_or_else(|| Reply::error("Invalid WebCrypto keypair output", 500))?;
-        let parsed: Value =
-            serde_json::from_str(&raw).map_err(|_| Reply::error("Malformed keypair JSON", 500))?;
-        let pub_jwk = parsed
-            .get("public_jwk")
-            .cloned()
-            .ok_or_else(|| Reply::error("Missing public_jwk", 500))?;
-        let priv_jwk = parsed
-            .get("private_jwk")
-            .cloned()
-            .ok_or_else(|| Reply::error("Missing private_jwk", 500))?;
-        Ok((pub_jwk, priv_jwk))
+fn verify_ml_dsa_87_jwk(jwk: &Value, signing_input: &str, sig_b64: &str) -> bool {
+    if jwk.get("kty").and_then(Value::as_str) != Some("AKP") {
+        return false;
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(kalg) = jwk.get("alg").and_then(Value::as_str)
+        && kalg != JWT_ALG_ML_DSA_87
     {
-        Err(Reply::error("WebCrypto Ed25519 unavailable on native target", 500))
+        return false;
     }
+    let Some(pub_b64) = jwk.get("pub").and_then(Value::as_str) else {
+        return false;
+    };
+    pqc_auth::verify_jws_ml_dsa_87(pub_b64, signing_input, sig_b64)
 }
 
 async fn verify_jwt_signature_against_jwk(
@@ -125,6 +111,12 @@ async fn verify_jwt_signature_against_jwk(
     signing_input: &str,
     sig_b64: &str,
 ) -> bool {
+    if alg == JWT_ALG_ML_DSA_87 {
+        return verify_ml_dsa_87_jwk(jwk, signing_input, sig_b64);
+    }
+    if !matches!(alg, "PS384" | "RS384" | "RS256") {
+        return false;
+    }
     #[cfg(target_arch = "wasm32")]
     {
         let Ok(jwk_json) = serde_json::to_string(jwk) else {
@@ -138,7 +130,7 @@ async fn verify_jwt_signature_against_jwk(
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (jwk, alg, signing_input, sig_b64);
+        let _ = (jwk, signing_input, sig_b64);
         false
     }
 }
@@ -212,9 +204,13 @@ async fn resolve_jwks(static_jwks: Option<&str>, jwks_url: Option<&str>) -> Opti
 async fn verify_jwt_with_jwks(
     jwks: &Value,
     parsed: &os_cloud_iam::identity::ParsedJwt,
+    allow_classical_rsa: bool,
 ) -> bool {
+    if !jwt_alg_allowed(&parsed.header.alg, allow_classical_rsa) {
+        return false;
+    }
     let candidates = select_jwks_candidates(jwks, parsed.header.kid.as_deref(), &parsed.header.alg);
-    for jwk in candidates.iter().take(16) {
+    for jwk in candidates.iter().take(MAX_JWKS_CANDIDATES) {
         if verify_jwt_signature_against_jwk(
             jwk,
             &parsed.header.alg,
@@ -237,12 +233,12 @@ pub(crate) const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS service_accounts(id TEXT PRIMARY KEY, org_id TEXT NOT NULL, slug TEXT NOT NULL, display_name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', posix_uid INTEGER NOT NULL UNIQUE CHECK(posix_uid >= 200000 AND posix_uid < 1000000), disabled INTEGER NOT NULL DEFAULT 0, created_by INTEGER NOT NULL, created_at INTEGER NOT NULL, UNIQUE(org_id, slug))",
     "INSERT INTO meta(k,v) SELECT 'sa_posix_uid_hwm',MAX(200000,COALESCE(MAX(posix_uid),0)) FROM service_accounts WHERE true ON CONFLICT(k) DO UPDATE SET v=MAX(CAST(meta.v AS INTEGER),CAST(excluded.v AS INTEGER))",
     "CREATE INDEX IF NOT EXISTS service_accounts_org ON service_accounts(org_id)",
-    "CREATE TABLE IF NOT EXISTS service_account_keys(kid TEXT PRIMARY KEY, sa_id TEXT NOT NULL, org_id TEXT NOT NULL, algorithm TEXT NOT NULL, public_jwk TEXT NOT NULL, created_by INTEGER NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER, revoked INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS service_account_keys(kid TEXT PRIMARY KEY, sa_id TEXT NOT NULL, org_id TEXT NOT NULL, algorithm TEXT NOT NULL, public_jwk TEXT NOT NULL, kem_public_key_b64 TEXT NOT NULL DEFAULT '', label TEXT, created_by INTEGER NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER, revoked INTEGER NOT NULL DEFAULT 0)",
     "CREATE INDEX IF NOT EXISTS service_account_keys_sa ON service_account_keys(sa_id)",
-    "CREATE TABLE IF NOT EXISTS workload_identity_bindings(id TEXT PRIMARY KEY, org_id TEXT NOT NULL, sa_id TEXT NOT NULL, provider_kind TEXT NOT NULL, issuer TEXT NOT NULL, subject_pattern TEXT NOT NULL, audience TEXT NOT NULL DEFAULT '', jwks_url TEXT, static_jwks_json TEXT, created_by INTEGER NOT NULL, created_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS workload_identity_bindings(id TEXT PRIMARY KEY, org_id TEXT NOT NULL, sa_id TEXT NOT NULL, provider_kind TEXT NOT NULL, issuer TEXT NOT NULL, subject_pattern TEXT NOT NULL, audience TEXT NOT NULL DEFAULT '', jwks_url TEXT, static_jwks_json TEXT, allow_classical_rsa INTEGER NOT NULL DEFAULT 0, created_by INTEGER NOT NULL, created_at INTEGER NOT NULL)",
     "CREATE INDEX IF NOT EXISTS wi_bindings_sa ON workload_identity_bindings(sa_id)",
     "CREATE TABLE IF NOT EXISTS org_security_policies(org_id TEXT PRIMARY KEY, disable_sa_key_creation INTEGER NOT NULL DEFAULT 0, sso_only INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS org_oidc_providers(id TEXT PRIMARY KEY, org_id TEXT NOT NULL, slug TEXT NOT NULL, display_name TEXT NOT NULL, issuer TEXT NOT NULL, client_id TEXT NOT NULL, audience TEXT NOT NULL, jwks_url TEXT, static_jwks_json TEXT, verified_domain TEXT, group_claim TEXT NOT NULL DEFAULT 'groups', sync_groups INTEGER NOT NULL DEFAULT 1, auto_provision INTEGER NOT NULL DEFAULT 1, enabled INTEGER NOT NULL DEFAULT 1, created_by INTEGER NOT NULL, created_at INTEGER NOT NULL, UNIQUE(org_id, slug))",
+    "CREATE TABLE IF NOT EXISTS org_oidc_providers(id TEXT PRIMARY KEY, org_id TEXT NOT NULL, slug TEXT NOT NULL, display_name TEXT NOT NULL, issuer TEXT NOT NULL, client_id TEXT NOT NULL, audience TEXT NOT NULL, jwks_url TEXT, static_jwks_json TEXT, verified_domain TEXT, group_claim TEXT NOT NULL DEFAULT 'groups', sync_groups INTEGER NOT NULL DEFAULT 1, auto_provision INTEGER NOT NULL DEFAULT 1, allow_classical_rsa INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1, created_by INTEGER NOT NULL, created_at INTEGER NOT NULL, UNIQUE(org_id, slug))",
     "CREATE INDEX IF NOT EXISTS org_oidc_providers_org ON org_oidc_providers(org_id)",
     "CREATE TABLE IF NOT EXISTS user_oidc_links(id TEXT PRIMARY KEY, uid INTEGER NOT NULL, provider_scope TEXT NOT NULL, issuer TEXT NOT NULL, subject TEXT NOT NULL, email TEXT, linked_at INTEGER NOT NULL, UNIQUE(provider_scope, issuer, subject))",
     "CREATE INDEX IF NOT EXISTS user_oidc_links_uid ON user_oidc_links(uid)",
@@ -256,6 +252,25 @@ pub fn schema(sql: &SqlStorage) -> Result<()> {
     for &stmt in SCHEMA {
         sql.exec(stmt, None)?;
     }
+    crate::db::ensure_column(
+        sql,
+        "service_account_keys",
+        "kem_public_key_b64",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    crate::db::ensure_column(sql, "service_account_keys", "label", "TEXT")?;
+    crate::db::ensure_column(
+        sql,
+        "workload_identity_bindings",
+        "allow_classical_rsa",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    crate::db::ensure_column(
+        sql,
+        "org_oidc_providers",
+        "allow_classical_rsa",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
     Ok(())
 }
 
@@ -446,6 +461,8 @@ struct SaKeyRow {
     org_id: String,
     algorithm: String,
     public_jwk: String,
+    kem_public_key_b64: String,
+    label: Option<String>,
     created_by: u32,
     created_at: u64,
     expires_at: Option<u64>,
@@ -461,6 +478,8 @@ impl From<SaKeyRow> for ServiceAccountKeyRecord {
             org_id: r.org_id,
             algorithm: r.algorithm,
             public_jwk,
+            kem_public_key_b64: r.kem_public_key_b64,
+            label: r.label,
             created_by: r.created_by,
             created_at: r.created_at,
             expires_at: r.expires_at,
@@ -471,7 +490,7 @@ impl From<SaKeyRow> for ServiceAccountKeyRecord {
 
 fn list_sa_keys(db: &Db, sa_id: &str) -> Vec<ServiceAccountKeyRecord> {
     db.rows::<SaKeyRow>(
-        "SELECT kid, sa_id, org_id, algorithm, public_jwk, created_by, created_at, expires_at, revoked \
+        "SELECT kid, sa_id, org_id, algorithm, public_jwk, kem_public_key_b64, label, created_by, created_at, expires_at, revoked \
          FROM service_account_keys WHERE sa_id = ? ORDER BY created_at DESC",
         vec![text(sa_id)],
     )
@@ -482,7 +501,7 @@ fn list_sa_keys(db: &Db, sa_id: &str) -> Vec<ServiceAccountKeyRecord> {
 
 fn get_sa_key_by_kid(db: &Db, kid: &str) -> Option<ServiceAccountKeyRecord> {
     db.rows::<SaKeyRow>(
-        "SELECT kid, sa_id, org_id, algorithm, public_jwk, created_by, created_at, expires_at, revoked \
+        "SELECT kid, sa_id, org_id, algorithm, public_jwk, kem_public_key_b64, label, created_by, created_at, expires_at, revoked \
          FROM service_account_keys WHERE kid = ?",
         vec![text(kid)],
     )
@@ -501,6 +520,7 @@ struct WiRow {
     audience: String,
     jwks_url: Option<String>,
     static_jwks_json: Option<String>,
+    allow_classical_rsa: u8,
     created_by: u32,
     created_at: u64,
 }
@@ -521,6 +541,7 @@ impl WiRow {
             audience: self.audience,
             jwks_url: self.jwks_url,
             has_static_jwks,
+            allow_classical_rsa: self.allow_classical_rsa != 0,
             created_by: self.created_by,
             created_at: self.created_at,
         }
@@ -529,7 +550,7 @@ impl WiRow {
 
 fn list_wi_bindings_raw(db: &Db, sa_id: &str) -> Vec<WiRow> {
     db.rows::<WiRow>(
-        "SELECT id, org_id, sa_id, provider_kind, issuer, subject_pattern, audience, jwks_url, static_jwks_json, created_by, created_at \
+        "SELECT id, org_id, sa_id, provider_kind, issuer, subject_pattern, audience, jwks_url, static_jwks_json, allow_classical_rsa, created_by, created_at \
          FROM workload_identity_bindings WHERE sa_id = ? ORDER BY created_at",
         vec![text(sa_id)],
     )
@@ -944,6 +965,7 @@ struct OrgOidcRow {
     group_claim: String,
     sync_groups: u8,
     auto_provision: u8,
+    allow_classical_rsa: u8,
     enabled: u8,
     created_by: u32,
     created_at: u64,
@@ -970,6 +992,7 @@ impl OrgOidcRow {
             group_claim: self.group_claim,
             sync_groups: self.sync_groups != 0,
             auto_provision: self.auto_provision != 0,
+            allow_classical_rsa: self.allow_classical_rsa != 0,
             enabled: self.enabled != 0,
             created_by: self.created_by,
             created_at: self.created_at,
@@ -981,7 +1004,7 @@ fn list_org_oidc_raw(db: &Db, org_id: &str) -> Vec<OrgOidcRow> {
     db.rows::<OrgOidcRow>(
         "SELECT p.id, p.org_id, o.slug AS org_slug, p.slug, p.display_name, p.issuer, p.client_id, \
          p.audience, p.jwks_url, p.static_jwks_json, p.verified_domain, p.group_claim, \
-         p.sync_groups, p.auto_provision, p.enabled, p.created_by, p.created_at \
+         p.sync_groups, p.auto_provision, p.allow_classical_rsa, p.enabled, p.created_by, p.created_at \
          FROM org_oidc_providers p JOIN orgs o ON o.id = p.org_id \
          WHERE p.org_id = ? ORDER BY p.slug",
         vec![text(org_id)],
@@ -992,7 +1015,7 @@ fn get_org_oidc_raw(db: &Db, org_id: &str, slug: &str) -> Option<OrgOidcRow> {
     db.rows::<OrgOidcRow>(
         "SELECT p.id, p.org_id, o.slug AS org_slug, p.slug, p.display_name, p.issuer, p.client_id, \
          p.audience, p.jwks_url, p.static_jwks_json, p.verified_domain, p.group_claim, \
-         p.sync_groups, p.auto_provision, p.enabled, p.created_by, p.created_at \
+         p.sync_groups, p.auto_provision, p.allow_classical_rsa, p.enabled, p.created_by, p.created_at \
          FROM org_oidc_providers p JOIN orgs o ON o.id = p.org_id \
          WHERE p.org_id = ? AND p.slug = ?",
         vec![text(org_id), text(slug)],
@@ -1098,7 +1121,7 @@ pub async fn handle_top_route(
     let https = url.scheme() == "https";
 
     match (method, segs) {
-        // POST /api/cloud/auth/sa-token — Ed25519 JWT assertion -> short-lived ServiceAuth v2 token
+        // POST /api/cloud/auth/sa-token — RFC 9964 ML-DSA-87 JWT assertion -> short-lived ServiceAuth v2 token
         (Method::Post, ["auth", "sa-token"]) => {
             let Ok(body) = req.json::<SaTokenExchangeReq>().await else {
                 return Ok(Some(Reply::error("Invalid service account token exchange request", 400)));
@@ -1110,8 +1133,11 @@ pub async fn handle_top_route(
                 Ok(p) => p,
                 Err(e) => return Ok(Some(Reply::error(&e, 400))),
             };
-            if parsed.header.alg != "EdDSA" {
-                return Ok(Some(Reply::error("Service account assertions must use EdDSA (Ed25519)", 400)));
+            if parsed.header.alg != JWT_ALG_ML_DSA_87 {
+                return Ok(Some(Reply::error(
+                    "Service account assertions must use ML-DSA-87 (RFC 9964)",
+                    400,
+                )));
             }
             let Some(kid) = parsed.header.kid.clone().filter(|s| !s.is_empty()) else {
                 return Ok(Some(Reply::error("JWT header missing 'kid'", 400)));
@@ -1145,6 +1171,12 @@ pub async fn handle_top_route(
                     let Some(krec) = get_sa_key_by_kid(db, &kid) else {
                         return (Err(Reply::error("Unknown service account key", 401)), false);
                     };
+                    if krec.algorithm != JWT_ALG_ML_DSA_87 {
+                        return (
+                            Err(Reply::error("Service account key is not ML-DSA-87", 401)),
+                            false,
+                        );
+                    }
                     if krec.revoked {
                         return (Err(Reply::error("Service account key has been revoked", 401)), false);
                     }
@@ -1174,16 +1206,14 @@ pub async fn handle_top_route(
                 Err(r) => return Ok(Some(r)),
             };
 
-            // Step 2: Verify Ed25519 signature via WebCrypto (async, outside SQLite txn).
-            let sig_ok = verify_jwt_signature_against_jwk(
+            // Step 2: Verify RFC 9964 ML-DSA-87 JWS signature (empty context b"").
+            let sig_ok = verify_ml_dsa_87_jwk(
                 &verified_key.public_jwk,
-                "EdDSA",
                 &parsed.signing_input,
                 &parsed.signature_b64,
-            )
-            .await;
+            );
             if !sig_ok {
-                return Ok(Some(Reply::error("Invalid Ed25519 JWT signature", 401)));
+                return Ok(Some(Reply::error("Invalid ML-DSA-87 JWT signature", 401)));
             }
 
             // Step 3: Enforce JTI replay protection, mint ServiceAuth v2 token, record audit log.
@@ -1283,6 +1313,10 @@ pub async fn handle_top_route(
 
             let mut verified_binding = None;
             for b in bindings {
+                let allow_rsa = b.allow_classical_rsa != 0;
+                if !jwt_alg_allowed(&parsed.header.alg, allow_rsa) {
+                    continue;
+                }
                 if b.audience.is_empty()
                     || validate_jwt_claims(
                         &parsed.claims,
@@ -1297,7 +1331,7 @@ pub async fn handle_top_route(
                 }
                 if let Some(jwks) =
                     resolve_jwks(b.static_jwks_json.as_deref(), b.jwks_url.as_deref()).await
-                    && verify_jwt_with_jwks(&jwks, &parsed).await
+                    && verify_jwt_with_jwks(&jwks, &parsed, allow_rsa).await
                 {
                     verified_binding = Some(b);
                     break;
@@ -1379,6 +1413,7 @@ pub async fn handle_top_route(
                         issuer: p.issuer,
                         client_id: p.client_id,
                         verified_domain: None,
+                        allow_classical_rsa: p.allow_classical_rsa,
                     })
                     .collect();
                 if let Some(ref oslug) = org_filter
@@ -1395,6 +1430,7 @@ pub async fn handle_top_route(
                                 issuer: p.issuer,
                                 client_id: p.client_id,
                                 verified_domain: p.verified_domain,
+                                allow_classical_rsa: p.allow_classical_rsa != 0,
                             });
                         }
                     }
@@ -1491,6 +1527,7 @@ pub async fn handle_top_route(
                 group_claim: Option<String>,
                 sync_groups: bool,
                 auto_provision: bool,
+                allow_classical_rsa: bool,
             }
 
             let resolved = if let Some(ref oslug) = body.org_slug {
@@ -1529,6 +1566,7 @@ pub async fn handle_top_route(
                             group_claim: Some(p.group_claim),
                             sync_groups: p.sync_groups != 0,
                             auto_provision: p.auto_provision != 0,
+                            allow_classical_rsa: p.allow_classical_rsa != 0,
                         }),
                         false,
                     )
@@ -1567,8 +1605,16 @@ pub async fn handle_top_route(
                     group_claim: None,
                     sync_groups: false,
                     auto_provision: inst_p.auto_provision,
+                    allow_classical_rsa: inst_p.allow_classical_rsa,
                 }
             };
+
+            if !jwt_alg_allowed(&parsed.header.alg, resolved.allow_classical_rsa) {
+                return Ok(Some(Reply::error(
+                    "OIDC provider requires ML-DSA-87 tokens (enable allow_classical_rsa for PS384/RS384/RS256 fallback)",
+                    401,
+                )));
+            }
 
             let now = auth::now();
             let extra_aud_refs: Vec<&str> =
@@ -1601,7 +1647,7 @@ pub async fn handle_top_route(
             else {
                 return Ok(Some(Reply::error("Unable to load OIDC provider JWKS", 502)));
             };
-            if !verify_jwt_with_jwks(&jwks, &parsed).await {
+            if !verify_jwt_with_jwks(&jwks, &parsed, resolved.allow_classical_rsa).await {
                 return Ok(Some(Reply::error("OIDC ID token signature verification failed", 401)));
             }
 
@@ -1711,9 +1757,8 @@ pub async fn handle_top_route(
                     let gid = db.next_id(Id::Group);
                     db.set_group(&chosen, gid);
                     let new_uid = db.next_id(Id::User);
-                    // Unusable random password hash (SSO-only provisioned account until user sets password).
-                    let salt = auth::random_token();
-                    let hash = format!("!oidc:{}", auth::random_token());
+                    // OIDC auto-provisioned accounts start in explicit `keyless = true` state with
+                    // an immutable `user_id` until enrolled via `POST /api/cloud-auth/enroll-vault`.
                     db.set_user(
                         &chosen,
                         &User {
@@ -1722,10 +1767,11 @@ pub async fn handle_top_route(
                             groups: [GUEST].into(),
                             home: home.clone(),
                             locked: false,
-                            salt,
-                            hash,
+                            salt: String::new(),
+                            hash: String::new(),
                         },
                     );
+                    db.init_keyless_pqc_user(new_uid, &auth::new_user_id(), auth::now());
                     let profile = crate::iam::ensure_oslogin_profile(db, new_uid);
                     let (home_uid, home_gid) = profile
                         .as_ref()
@@ -1805,6 +1851,13 @@ pub async fn handle_top_route(
                 sess_body["provider"] = json!(resolved.scope_label);
                 sess_body["provisioned"] = json!(provisioned);
                 sess_body["synced_groups"] = json!(synced_groups);
+                if let Some(pqc) = db.user_pqc_keys(uid) {
+                    sess_body["user_id"] = json!(pqc.user_id);
+                    sess_body["key_version"] = json!(pqc.key_version);
+                    sess_body["keyless"] = json!(pqc.keyless);
+                    sess_body["ml_kem_1024_pk_b64"] = json!(pqc.ml_kem_1024_pk_b64);
+                    sess_body["ml_dsa_87_pk_b64"] = json!(pqc.ml_dsa_87_pk_b64);
+                }
                 Reply::ok(sess_body).cookie(auth::cookie(https, &session_token, auth::TTL))
             })?;
             Ok(Some(reply))
@@ -1847,6 +1900,7 @@ fn upsert_org_oidc_provider_db(
     group_claim: &str,
     sync_groups: bool,
     auto_provision: bool,
+    allow_classical_rsa: bool,
     enabled: bool,
 ) -> (OrgOidcProviderRecord, bool) {
     let now = auth::now();
@@ -1858,6 +1912,7 @@ fn upsert_org_oidc_provider_db(
             || old.jwks_url.as_deref() != jwks_url
             || old.static_jwks_json.as_deref() != static_json
             || old.verified_domain.as_deref() != verified_domain
+            || (old.allow_classical_rsa != 0) != allow_classical_rsa
     });
     let group_policy_changed = trust_changed
         || existing.as_ref().is_some_and(|old| {
@@ -1908,9 +1963,9 @@ fn upsert_org_oidc_provider_db(
     };
 
     db.run(
-        "INSERT INTO org_oidc_providers(id, org_id, slug, display_name, issuer, client_id, audience, jwks_url, static_jwks_json, verified_domain, group_claim, sync_groups, auto_provision, enabled, created_by, created_at) \
-         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-         ON CONFLICT(org_id, slug) DO UPDATE SET display_name=excluded.display_name, issuer=excluded.issuer, client_id=excluded.client_id, audience=excluded.audience, jwks_url=excluded.jwks_url, static_jwks_json=excluded.static_jwks_json, verified_domain=excluded.verified_domain, group_claim=excluded.group_claim, sync_groups=excluded.sync_groups, auto_provision=excluded.auto_provision, enabled=excluded.enabled",
+        "INSERT INTO org_oidc_providers(id, org_id, slug, display_name, issuer, client_id, audience, jwks_url, static_jwks_json, verified_domain, group_claim, sync_groups, auto_provision, allow_classical_rsa, enabled, created_by, created_at) \
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT(org_id, slug) DO UPDATE SET display_name=excluded.display_name, issuer=excluded.issuer, client_id=excluded.client_id, audience=excluded.audience, jwks_url=excluded.jwks_url, static_jwks_json=excluded.static_jwks_json, verified_domain=excluded.verified_domain, group_claim=excluded.group_claim, sync_groups=excluded.sync_groups, auto_provision=excluded.auto_provision, allow_classical_rsa=excluded.allow_classical_rsa, enabled=excluded.enabled",
         vec![
             text(&id),
             text(org_id),
@@ -1925,6 +1980,7 @@ fn upsert_org_oidc_provider_db(
             text(group_claim),
             int(u8::from(sync_groups)),
             int(u8::from(auto_provision)),
+            int(u8::from(allow_classical_rsa)),
             int(u8::from(enabled)),
             int(caller_uid),
             int(now),
@@ -1954,12 +2010,79 @@ fn upsert_org_oidc_provider_db(
             group_claim: group_claim.to_owned(),
             sync_groups,
             auto_provision,
+            allow_classical_rsa,
             enabled,
             created_by: caller_uid,
             created_at: now,
         },
         trust_changed,
     )
+}
+
+struct ValidatedSaKey {
+    kid: String,
+    public_jwk: Value,
+    public_jwk_str: String,
+    kem_public_key_b64: String,
+    label: Option<String>,
+    expires_at: Option<u64>,
+}
+
+fn validate_create_sa_key_req(
+    body: &CreateSaKeyReq,
+    now: u64,
+) -> std::result::Result<ValidatedSaKey, Reply> {
+    if jwk_has_private_fields(&body.public_jwk) {
+        return Err(Reply::error(
+            "public_jwk must not contain private key fields (priv, d, p, q, dp, dq, qi, oth)",
+            400,
+        ));
+    }
+    let jwk: pqc_auth::SaPublicJwk = serde_json::from_value(body.public_jwk.clone()).map_err(
+        |_| {
+            Reply::error(
+                "public_jwk must be a canonical RFC 9964 AKP ML-DSA-87 public JWK ({kty, alg, kid, pub})",
+                400,
+            )
+        },
+    )?;
+    pqc_auth::validate_sa_public_jwk(&jwk).map_err(|e| Reply::error(&e, 400))?;
+    auth::decode_b64url_exact::<{ pqc_auth::ML_KEM_1024_PUBLIC_KEY_LEN }>(
+        &body.kem_public_key_b64,
+        "kem_public_key_b64",
+    )
+    .map_err(|e| Reply::error(&e, 400))?;
+    let label = match body.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(l) if l.len() > MAX_SA_KEY_LABEL_LEN || l.chars().any(|c| c.is_control()) => {
+            return Err(Reply::error("Invalid service account key label", 400));
+        }
+        Some(l) => Some(l.to_owned()),
+        None => None,
+    };
+    let expires_at = if let Some(ts) = body.expires_at {
+        if ts <= now || ts > now.saturating_add(365 * 86_400) {
+            return Err(Reply::error(
+                "expires_at must be in the future and within 365 days",
+                400,
+            ));
+        }
+        Some(ts)
+    } else {
+        body.ttl_secs
+            .map(|t| now.saturating_add(t.clamp(60, 365 * 86_400)))
+    };
+    let public_jwk = serde_json::to_value(&jwk)
+        .map_err(|_| Reply::error("Failed to serialize canonical public_jwk", 500))?;
+    let public_jwk_str = serde_json::to_string(&public_jwk)
+        .map_err(|_| Reply::error("Failed to serialize canonical public_jwk", 500))?;
+    Ok(ValidatedSaKey {
+        kid: jwk.kid,
+        public_jwk,
+        public_jwk_str,
+        kem_public_key_b64: body.kem_public_key_b64.clone(),
+        label,
+        expires_at,
+    })
 }
 
 async fn fetch_parent_io_quota(
@@ -2196,7 +2319,7 @@ pub async fn handle_org_route(
         }
 
         // -------------------------------------------------------------------
-        // Service Account Ed25519 Keys
+        // Service Account RFC 9964 ML-DSA-87 Keys (Client-Generated Only)
         // -------------------------------------------------------------------
         (Method::Get, ["service-accounts", sa_slug, "keys"]) => {
             let sa_slug = (*sa_slug).to_owned();
@@ -2220,80 +2343,18 @@ pub async fn handle_org_route(
 
         (Method::Post, ["service-accounts", sa_slug, "keys"]) => {
             let sa_slug = (*sa_slug).to_owned();
-            let body = req
-                .json::<CreateSaKeyReq>()
-                .await
-                .unwrap_or(CreateSaKeyReq { ttl_secs: None });
-            // Pre-check permissions & org policy before async WebCrypto keygen!
-            let pre = crate::db::transact(state, {
-                let org_slug_owned = org_slug_owned.clone();
-                let sa_slug = sa_slug.clone();
-                let proc_token = proc_token.clone();
-                let instance_id = instance_id.clone();
-                let key = key.clone();
-                let guest = guest.clone();
-                move |db| {
-                    let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
-                        Ok(c) => c,
-                        Err(r) => return (Err(r), false),
-                    };
-                    let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
-                        return (Err(Reply::error("Organization not found", 404)), false);
-                    };
-                    if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, key.as_deref(), "iam.serviceAccounts.manage", true) {
-                        return (Err(r), false);
-                    }
-                    let sec = get_org_security_policy(db, &org.id);
-                    if sec.disable_sa_key_creation {
-                        return (
-                            Err(Reply::error(
-                                "Organization policy prohibits creating static Service Account keys; use actAs impersonation or Workload Identity",
-                                403,
-                            )),
-                            false,
-                        );
-                    }
-                    let Some(sa) = get_service_account(db, &org.id, &sa_slug) else {
-                        return (Err(Reply::error("Service account not found", 404)), false);
-                    };
-                    if sa.disabled {
-                        return (Err(Reply::error("Service account is disabled", 403)), false);
-                    }
-                    (
-                        Ok((
-                            caller.uid,
-                            caller_actor_principal(&caller),
-                            org_policy_epoch(db, &org.id),
-                            org.id,
-                            sa,
-                        )),
-                        false,
-                    )
-                }
-            })?;
-            let (caller_uid, actor, epoch, org_id, sa) = match pre {
+            let Ok(body) = req.json::<CreateSaKeyReq>().await else {
+                return Ok(Some(Reply::error(
+                    "Invalid service account key registration request (client-generated public_jwk and kem_public_key_b64 are required)",
+                    400,
+                )));
+            };
+            let now = auth::now();
+            let validated = match validate_create_sa_key_req(&body, now) {
                 Ok(v) => v,
                 Err(r) => return Ok(Some(r)),
             };
-
-            let (mut pub_jwk, mut priv_jwk) = match generate_ed25519_keypair().await {
-                Ok(v) => v,
-                Err(r) => return Ok(Some(r)),
-            };
-            let kid = format!("sak-{}", &auth::random_token()[..16]);
-            if let Some(obj) = pub_jwk.as_object_mut() {
-                obj.insert("kid".into(), json!(kid));
-                obj.insert("alg".into(), json!("EdDSA"));
-                obj.insert("use".into(), json!("sig"));
-            }
-            if let Some(obj) = priv_jwk.as_object_mut() {
-                obj.insert("kid".into(), json!(kid));
-                obj.insert("alg".into(), json!("EdDSA"));
-                obj.insert("use".into(), json!("sig"));
-            }
-
             api::run(state, move |db| {
-                let now = auth::now();
                 let caller = match require_caller(
                     db,
                     proc_token.as_deref(),
@@ -2304,19 +2365,14 @@ pub async fn handle_org_route(
                     Ok(c) => c,
                     Err(r) => return r,
                 };
-                if caller.uid != caller_uid
-                    || caller_actor_principal(&caller) != actor
-                    || org_policy_epoch(db, &org_id) != epoch
-                    || get_org_security_policy(db, &org_id).disable_sa_key_creation
-                    || get_service_account_by_id(db, &sa.id).as_ref() != Some(&sa)
-                {
-                    return Reply::error("Service account key creation policy changed", 403);
-                }
+                let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
+                    return Reply::error("Organization not found", 404);
+                };
                 if let Err(r) = require_perm(
                     db,
-                    &org_id,
-                    &sa.org_slug,
-                    &org_id,
+                    &org.id,
+                    &org.slug,
+                    &org.id,
                     &caller,
                     key.as_deref(),
                     "iam.serviceAccounts.manage",
@@ -2324,41 +2380,66 @@ pub async fn handle_org_route(
                 ) {
                     return r;
                 }
-                let expires_at = body
-                    .ttl_secs
-                    .map(|t| now.saturating_add(t.clamp(60, 365 * 86_400)));
-                let pub_str = serde_json::to_string(&pub_jwk).unwrap_or_else(|_| "{}".into());
+                if get_org_security_policy(db, &org.id).disable_sa_key_creation {
+                    return Reply::error(
+                        "Organization policy prohibits creating static Service Account keys; use actAs impersonation or Workload Identity",
+                        403,
+                    );
+                }
+                let Some(sa) = get_service_account(db, &org.id, &sa_slug) else {
+                    return Reply::error("Service account not found", 404);
+                };
+                if sa.disabled {
+                    return Reply::error("Service account is disabled", 403);
+                }
+                if get_sa_key_by_kid(db, &validated.kid).is_some() {
+                    return Reply::error("Service account key with this kid already exists", 409);
+                }
+                let now = auth::now();
+                let actor = caller_actor_principal(&caller);
                 db.run(
-                    "INSERT INTO service_account_keys(kid, sa_id, org_id, algorithm, public_jwk, created_by, created_at, expires_at, revoked) \
-                     VALUES(?, ?, ?, 'EdDSA', ?, ?, ?, ?, 0)",
+                    "INSERT INTO service_account_keys(kid, sa_id, org_id, algorithm, public_jwk, kem_public_key_b64, label, created_by, created_at, expires_at, revoked) \
+                     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
                     vec![
-                        text(&kid),
+                        text(&validated.kid),
                         text(&sa.id),
-                        text(&org_id),
-                        text(&pub_str),
-                        int(caller_uid),
+                        text(&org.id),
+                        text(JWT_ALG_ML_DSA_87),
+                        text(&validated.public_jwk_str),
+                        text(&validated.kem_public_key_b64),
+                        validated.label.as_deref().into(),
+                        int(caller.uid),
                         int(now),
-                        expires_at.map(int).unwrap_or(SqlStorageValue::Null),
+                        validated.expires_at.map(int).unwrap_or(SqlStorageValue::Null),
                     ],
                 );
-                record_audit(db, &org_id, caller_uid, &actor, "sa.key.create", &sa.id, "allow", &format!("kid={kid}"));
+                record_audit(
+                    db,
+                    &org.id,
+                    caller.uid,
+                    &actor,
+                    "sa.key.create",
+                    &sa.id,
+                    "allow",
+                    &format!("kid={}", validated.kid),
+                );
                 let rec = ServiceAccountKeyRecord {
-                    kid: kid.clone(),
+                    kid: validated.kid,
                     sa_id: sa.id.clone(),
-                    org_id,
-                    algorithm: "EdDSA".into(),
-                    public_jwk: pub_jwk,
-                    created_by: caller_uid,
+                    org_id: org.id,
+                    algorithm: JWT_ALG_ML_DSA_87.into(),
+                    public_jwk: validated.public_jwk,
+                    kem_public_key_b64: validated.kem_public_key_b64,
+                    label: validated.label,
+                    created_by: caller.uid,
                     created_at: now,
-                    expires_at,
+                    expires_at: validated.expires_at,
                     revoked: false,
                 };
                 let mut reply = Reply::ok(json!({
                     "key": rec,
-                    "private_jwk": priv_jwk,
                     "sa_email": sa.email,
                     "sa_id": sa.id,
-                    "note": "Save private_jwk now; it is never stored on the server and cannot be retrieved again.",
                 }));
                 reply.status = 201;
                 reply
@@ -2561,7 +2642,7 @@ pub async fn handle_org_route(
                 Some(v) => {
                     let s = serde_json::to_string(v).unwrap_or_default();
                     if s.len() > MAX_JWKS_BYTES {
-                        return Ok(Some(Reply::error("static_jwks exceeds 32 KiB limit", 400)));
+                        return Ok(Some(Reply::error("static_jwks exceeds 128 KiB limit", 400)));
                     }
                     Some(s)
                 }
@@ -2584,8 +2665,8 @@ pub async fn handle_org_route(
                 let id = format!("wi-{}", &auth::random_token()[..16]);
                 let now = auth::now();
                 db.run(
-                    "INSERT INTO workload_identity_bindings(id, org_id, sa_id, provider_kind, issuer, subject_pattern, audience, jwks_url, static_jwks_json, created_by, created_at) \
-                     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO workload_identity_bindings(id, org_id, sa_id, provider_kind, issuer, subject_pattern, audience, jwks_url, static_jwks_json, allow_classical_rsa, created_by, created_at) \
+                     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     vec![
                         text(&id),
                         text(&org.id),
@@ -2596,6 +2677,7 @@ pub async fn handle_org_route(
                         text(&body.audience),
                         body.jwks_url.as_deref().into(),
                         static_json.as_deref().into(),
+                        int(u8::from(body.allow_classical_rsa)),
                         int(caller.uid),
                         int(now),
                     ],
@@ -2609,7 +2691,10 @@ pub async fn handle_org_route(
                     "sa.workload_identity.bind",
                     &sa.id,
                     "allow",
-                    &format!("kind={} sub={}", body.provider_kind, body.subject_pattern),
+                    &format!(
+                        "kind={} sub={} allow_rsa={}",
+                        body.provider_kind, body.subject_pattern, body.allow_classical_rsa
+                    ),
                 );
                 let rec = WorkloadIdentityBindingRecord {
                     id,
@@ -2621,6 +2706,7 @@ pub async fn handle_org_route(
                     audience: body.audience,
                     jwks_url: body.jwks_url,
                     has_static_jwks: static_json.is_some(),
+                    allow_classical_rsa: body.allow_classical_rsa,
                     created_by: caller.uid,
                     created_at: now,
                 };
@@ -2806,7 +2892,7 @@ pub async fn handle_org_route(
                 Some(v) => {
                     let s = serde_json::to_string(v).unwrap_or_default();
                     if s.len() > MAX_JWKS_BYTES {
-                        return Ok(Some(Reply::error("static_jwks exceeds 32 KiB limit", 400)));
+                        return Ok(Some(Reply::error("static_jwks exceeds 128 KiB limit", 400)));
                     }
                     Some(s)
                 }
@@ -2839,6 +2925,7 @@ pub async fn handle_org_route(
                     &group_claim,
                     body.sync_groups,
                     body.auto_provision,
+                    body.allow_classical_rsa,
                     body.enabled,
                 );
                 let actor = caller_actor_principal(&caller);
@@ -3147,7 +3234,7 @@ mod security_tests {
     fn exchange_rechecks_live_key_account_and_policy_and_sa_revocation() {
         let mut db = Db::test_authority();
         db.run("INSERT INTO service_accounts(id,org_id,slug,display_name,posix_uid,created_by,created_at) VALUES('sa-ci','org:default','ci','ci',200001,0,0)",vec![]);
-        db.run("INSERT INTO service_account_keys(kid,sa_id,org_id,algorithm,public_jwk,created_by,created_at,expires_at) VALUES('k','sa-ci','org:default','EdDSA','{}',0,0,300)",vec![]);
+        db.run("INSERT INTO service_account_keys(kid,sa_id,org_id,algorithm,public_jwk,created_by,created_at,expires_at) VALUES('k','sa-ci','org:default','ML-DSA-87','{}',0,0,300)",vec![]);
         let sa = get_service_account_by_id(&db, "sa-ci").unwrap();
         let key = get_sa_key_by_kid(&db, "k").unwrap();
         assert!(key_is_current(&db, &key, 200));
@@ -3249,6 +3336,7 @@ mod security_tests {
             "groups",
             true,
             true,
+            false,
             true,
         );
         assert!(!rotated1);
@@ -3273,11 +3361,12 @@ mod security_tests {
             "client-1",
             "client-1",
             None,
-            Some("{\"keys\":[{\"kty\":\"OKP\"}]}"),
+            Some("{\"keys\":[{\"kty\":\"AKP\"}]}"),
             None,
             "groups",
             true,
             true,
+            false,
             true,
         );
         assert!(rotated2);
@@ -3294,5 +3383,131 @@ mod security_tests {
         assert!(
             crate::iam::caller_org_group_slugs(&db, "org:default", 7).is_empty()
         );
+
+        // Changing allow_classical_rsa also counts as a trust policy change and rotates the provider ID.
+        let (p3, rotated3) = upsert_org_oidc_provider_db(
+            &mut db,
+            "org:default",
+            "default",
+            0,
+            "corp",
+            "Corp SSO",
+            "https://idp-1.example.com",
+            "client-1",
+            "client-1",
+            None,
+            Some("{\"keys\":[{\"kty\":\"AKP\"}]}"),
+            None,
+            "groups",
+            true,
+            true,
+            true,
+            true,
+        );
+        assert!(rotated3);
+        assert_ne!(p2.id, p3.id);
+        assert!(p3.allow_classical_rsa);
+    }
+
+    #[test]
+    fn client_generated_sa_key_validation_rejects_private_material_and_verifies_ml_dsa_87_jws() {
+        let kp = pqc_auth::generate_sa_keypair().unwrap();
+        let pub_val = serde_json::to_value(&kp.public_jwk).unwrap();
+        let now = 1_700_000_000u64;
+
+        // Valid client-generated RFC 9964 public JWK + ML-KEM-1024 PK succeeds.
+        let valid_req = CreateSaKeyReq {
+            public_jwk: pub_val.clone(),
+            kem_public_key_b64: kp.kem_public_key_b64.clone(),
+            label: Some("deploy-bot".into()),
+            expires_at: Some(now + 3600),
+            ttl_secs: None,
+        };
+        let validated = validate_create_sa_key_req(&valid_req, now)
+            .ok()
+            .expect("valid RFC 9964 SA key");
+        assert_eq!(validated.kid, kp.public_jwk.kid);
+        assert_eq!(validated.label.as_deref(), Some("deploy-bot"));
+
+        // Uploading private_jwk (`priv` field) MUST be rejected with 400!
+        let priv_req = CreateSaKeyReq {
+            public_jwk: serde_json::to_value(&kp.private_jwk).unwrap(),
+            kem_public_key_b64: kp.kem_public_key_b64.clone(),
+            label: None,
+            expires_at: None,
+            ttl_secs: None,
+        };
+        assert!(matches!(validate_create_sa_key_req(&priv_req, now), Err(r) if r.status == 400));
+
+        // Classical private field `d` MUST be rejected with 400!
+        let mut with_d = pub_val.clone();
+        with_d["d"] = json!("secret");
+        let d_req = CreateSaKeyReq {
+            public_jwk: with_d,
+            kem_public_key_b64: kp.kem_public_key_b64.clone(),
+            label: None,
+            expires_at: None,
+            ttl_secs: None,
+        };
+        assert!(matches!(validate_create_sa_key_req(&d_req, now), Err(r) if r.status == 400));
+
+        // Mismatched kid MUST be rejected with 400!
+        let mut bad_kid = pub_val.clone();
+        bad_kid["kid"] = json!("0".repeat(96));
+        let bad_kid_req = CreateSaKeyReq {
+            public_jwk: bad_kid,
+            kem_public_key_b64: kp.kem_public_key_b64.clone(),
+            label: None,
+            expires_at: None,
+            ttl_secs: None,
+        };
+        assert!(matches!(validate_create_sa_key_req(&bad_kid_req, now), Err(r) if r.status == 400));
+
+        // Wrong ML-KEM-1024 PK length MUST be rejected with 400!
+        let bad_kem_req = CreateSaKeyReq {
+            public_jwk: pub_val.clone(),
+            kem_public_key_b64: "AAAA".into(),
+            label: None,
+            expires_at: None,
+            ttl_secs: None,
+        };
+        assert!(matches!(validate_create_sa_key_req(&bad_kem_req, now), Err(r) if r.status == 400));
+
+        // Sign a real RFC 9964 ML-DSA-87 JWS and verify end-to-end!
+        let payload = json!({
+            "iss": "ci@default.sa.os",
+            "sub": "ci@default.sa.os",
+            "aud": "https://os.example.test",
+            "iat": now,
+            "exp": now + 300,
+            "jti": "jti-ml-dsa-1",
+        });
+        let jwt = pqc_auth::sign_sa_jwt(&kp.private_jwk, &payload.to_string()).unwrap();
+        let parsed = parse_jwt_unverified(&jwt).unwrap();
+        assert_eq!(parsed.header.alg, JWT_ALG_ML_DSA_87);
+        assert_eq!(parsed.header.kid.as_deref(), Some(kp.public_jwk.kid.as_str()));
+        assert!(verify_ml_dsa_87_jwk(
+            &validated.public_jwk,
+            &parsed.signing_input,
+            &parsed.signature_b64,
+        ));
+
+        // Tampered signing input must fail verification.
+        assert!(!verify_ml_dsa_87_jwk(
+            &validated.public_jwk,
+            &format!("{}x", parsed.signing_input),
+            &parsed.signature_b64,
+        ));
+
+        // JWKS candidate selection + ML-DSA-87 verification matches exact kid only.
+        let jwks = json!({ "keys": [validated.public_jwk.clone()] });
+        let candidates =
+            select_jwks_candidates(&jwks, parsed.header.kid.as_deref(), &parsed.header.alg);
+        assert_eq!(candidates.len(), 1);
+        assert!(verify_ml_dsa_87_jwk(
+            &candidates[0],
+            &parsed.signing_input,
+            &parsed.signature_b64,
+        ));
     }
 }

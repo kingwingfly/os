@@ -1,8 +1,11 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, KeyInit, Mac};
-use os_core::permissions::{Identity, Session, Store, User, is_guest_id};
+use os_core::permissions::{Identity, Session, Store, is_guest_id};
+#[cfg(test)]
+use os_core::permissions::User;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha384};
+#[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
 use worker::*;
 pub const COOKIE: &str = "os_session";
@@ -17,12 +20,158 @@ extern "C" {
     #[wasm_bindgen(js_name=randomToken)]
     fn random_token_js() -> String;
 }
-#[wasm_bindgen(inline_js = "
-export async function passwordKdf(password,salt) { const e=new TextEncoder(); const key=await crypto.subtle.importKey('raw',e.encode(password),'PBKDF2',false,['deriveBits']); const hash=await crypto.subtle.deriveBits({name:'PBKDF2',salt:e.encode(salt),iterations:100000,hash:'SHA-256'},key,256); return Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,'0')).join(''); }
-")]
-extern "C" {
-    #[wasm_bindgen(catch,js_name=passwordKdf)]
-    async fn password_kdf(password: &str, salt: &str) -> std::result::Result<JsValue, JsValue>;
+
+/// Fixed immutable `user_id` reserved for the `root` account (`uid = 0`).
+pub const ROOT_USER_ID: &str = "u-root-0000000000000000000000000000";
+/// Single-use ML-DSA-87 challenge lifetime in seconds.
+pub const AUTH_CHALLENGE_TTL_SECS: u64 = 120;
+/// Sudo reauthentication cache lifetime in seconds.
+pub const SUDO_TTL_SECS: u64 = 5 * 60;
+
+pub fn random_bytes_32() -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).expect("CSPRNG unavailable");
+    bytes
+}
+
+pub fn random_b64url_32() -> String {
+    URL_SAFE_NO_PAD.encode(random_bytes_32())
+}
+
+pub fn new_user_id() -> String {
+    format!("u-{}", &random_token()[..32])
+}
+
+pub fn new_challenge_id() -> String {
+    format!("ch-{}", &random_token()[..32])
+}
+
+pub fn valid_standard_user_id(id: &str) -> bool {
+    id.len() == 34
+        && id.starts_with("u-")
+        && id[2..]
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[cfg(test)]
+pub fn valid_user_id(id: &str) -> bool {
+    id == ROOT_USER_ID || valid_standard_user_id(id)
+}
+
+/// Constant-time secret equality using HMAC-SHA-384 (`subtle::ConstantTimeEq` inside `verify_slice`)
+/// to avoid both byte-position and length timing oracles.
+pub fn ct_eq_secret(provided: &[u8], expected: &[u8]) -> bool {
+    let mut mac_exp = Hmac::<Sha384>::new_from_slice(b"os.secret-compare.v3")
+        .expect("HMAC-SHA384 accepts any key size");
+    mac_exp.update(expected);
+    let expected_tag = mac_exp.finalize().into_bytes();
+
+    let mut mac_got = Hmac::<Sha384>::new_from_slice(b"os.secret-compare.v3")
+        .expect("HMAC-SHA384 accepts any key size");
+    mac_got.update(provided);
+    mac_got.verify_slice(&expected_tag).is_ok() && provided == expected
+}
+
+/// Derive the 32-byte key used to synthesize anti-enumeration challenges for unknown / keyless users.
+pub fn derive_fake_salt_secret(fake_salt_env: Option<&str>, session_secret: &str) -> [u8; 32] {
+    let ikm = fake_salt_env
+        .filter(|s| !s.is_empty())
+        .unwrap_or(session_secret);
+    pqc_common::hkdf_sha384_derive::<32>(
+        ikm.as_bytes(),
+        b"os.secret.v3",
+        &[b"os.fake-salt-secret.v3"],
+    )
+}
+
+pub fn fake_salt_secret_from_env(env: &Env) -> Result<[u8; 32]> {
+    let fake_env = env
+        .secret("FAKE_SALT_SECRET")
+        .ok()
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty());
+    let session_secret = env.secret("SESSION_SECRET")?.to_string();
+    Ok(derive_fake_salt_secret(
+        fake_env.as_deref(),
+        &session_secret,
+    ))
+}
+
+/// Synthesize deterministic anti-enumeration `(user_id, KdfParams)` for an unknown or keyless username.
+pub fn synthetic_challenge_params(secret: &[u8; 32], username: &str) -> (String, pqc_auth::KdfParams) {
+    let uid_bytes: [u8; 16] =
+        pqc_common::hkdf_sha384_derive(secret, b"os.fake-user-id.v3", &[username.as_bytes()]);
+    let salt_bytes: [u8; pqc_auth::KDF_SALT_LEN] =
+        pqc_common::hkdf_sha384_derive(secret, b"os.fake-kdf-salt.v3", &[username.as_bytes()]);
+    let mut uid_hex = String::with_capacity(34);
+    uid_hex.push_str("u-");
+    for b in uid_bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut uid_hex, "{b:02x}");
+    }
+    (uid_hex, pqc_auth::default_kdf_params(salt_bytes))
+}
+
+pub fn decode_b64url_exact<const N: usize>(
+    b64: &str,
+    label: &str,
+) -> std::result::Result<[u8; N], String> {
+    let raw = URL_SAFE_NO_PAD
+        .decode(b64)
+        .map_err(|_| format!("invalid canonical unpadded base64url for {label}"))?;
+    if raw.len() != N {
+        return Err(format!(
+            "invalid {label} length: expected {N} bytes, got {}",
+            raw.len()
+        ));
+    }
+    let mut out = [0u8; N];
+    out.copy_from_slice(&raw);
+    Ok(out)
+}
+
+pub fn decode_ml_dsa_sig_b64(b64: &str) -> std::result::Result<Vec<u8>, String> {
+    let raw = URL_SAFE_NO_PAD
+        .decode(b64)
+        .map_err(|_| "invalid canonical unpadded base64url signature".to_string())?;
+    if raw.len() != pqc_auth::ML_DSA_87_SIGNATURE_LEN {
+        return Err(format!(
+            "invalid ML-DSA-87 signature length: expected {}, got {}",
+            pqc_auth::ML_DSA_87_SIGNATURE_LEN,
+            raw.len()
+        ));
+    }
+    Ok(raw)
+}
+
+pub fn password_change_payload_sha384(
+    new_auth_pk: &[u8],
+    new_pw_wrapped: &pqc_auth::WrappedKeySlot,
+) -> std::result::Result<[u8; pqc_auth::SHA384_LEN], String> {
+    let slot_hash = pqc_auth::hash_wrapped_key_slot(new_pw_wrapped)?;
+    Ok(pqc_auth::sha384(&pqc_common::encode_fields(&[
+        new_auth_pk,
+        &slot_hash,
+    ])))
+}
+
+pub fn rotate_identity_payload_sha384(
+    new_key_version: u32,
+    ml_kem_1024_pk: &[u8],
+    ml_dsa_87_pk: &[u8],
+    pw_wrapped: &pqc_auth::WrappedKeySlot,
+    recovery_wrapped: &pqc_auth::WrappedKeySlot,
+) -> std::result::Result<[u8; pqc_auth::SHA384_LEN], String> {
+    let pw_hash = pqc_auth::hash_wrapped_key_slot(pw_wrapped)?;
+    let rec_hash = pqc_auth::hash_wrapped_key_slot(recovery_wrapped)?;
+    Ok(pqc_auth::sha384(&pqc_common::encode_fields(&[
+        &new_key_version.to_be_bytes(),
+        ml_kem_1024_pk,
+        ml_dsa_87_pk,
+        &pw_hash,
+        &rec_hash,
+    ])))
 }
 pub fn random_token() -> String {
     #[cfg(target_arch = "wasm32")]
@@ -254,43 +403,6 @@ pub fn renew_or_issue(
     }
     issue(c, key, uid)
 }
-pub fn password_valid(password: &str) -> bool {
-    password.chars().count() >= 12 && password.len() <= 512
-}
-fn pepper_password(pepper: &str, password: &str) -> String {
-    let pepper_key: [u8; 48] = pqc_common::hkdf_sha384_derive(
-        pepper.as_bytes(),
-        b"os.secret.v2",
-        &[b"os.pw.pepper.v2"],
-    );
-    let mut mac = Hmac::<Sha384>::new_from_slice(&pepper_key)
-        .expect("HMAC-SHA384 accepts a 48-byte key");
-    mac.update(password.as_bytes());
-    URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
-}
-pub async fn hash(password: &str, salt: &str, env: &Env) -> Result<String> {
-    // A server-side pepper is independent of per-user salts and never stored in the catalog.
-    let pepper = env.secret("SESSION_SECRET")?.to_string();
-    let input = pepper_password(&pepper, password);
-    password_kdf(&input, salt)
-        .await
-        .map_err(Error::from)?
-        .as_string()
-        .ok_or_else(|| Error::RustError("KDF returned no string".into()))
-}
-pub async fn verify(password: &str, user: &User, env: &Env) -> Result<bool> {
-    if password.len() > 512 {
-        return Ok(false);
-    }
-    let actual = hash(password, &user.salt, env).await?;
-    Ok(!user.hash.is_empty()
-        && actual.len() == user.hash.len()
-        && actual
-            .bytes()
-            .zip(user.hash.bytes())
-            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-            == 0)
-}
 pub async fn limited(req: &Request, env: &Env, action: &str) -> Result<bool> {
     limited_by(req, env, "LOGIN_LIMIT", action).await
 }
@@ -458,7 +570,7 @@ mod tests {
     }
 
     #[test]
-    fn token_hash_and_pepper_password_use_sha384_and_hkdf_domain_separation() {
+    fn token_hash_fake_salt_anti_enumeration_and_ct_eq() {
         // FIPS 180-4 SHA-384("abc") encoded with unpadded base64url (48 bytes -> 64 chars).
         assert_eq!(
             token_hash("abc"),
@@ -466,19 +578,31 @@ mod tests {
         );
         assert_eq!(token_hash("abc").len(), 64);
 
-        let peppered = pepper_password("session-secret-material", "correct-horse-battery");
-        assert_eq!(peppered.len(), 64);
-        assert_eq!(
-            peppered,
-            pepper_password("session-secret-material", "correct-horse-battery")
-        );
-        // Domain separation: MUST differ from raw un-derived HMAC-SHA384(SESSION_SECRET, password).
-        let mut raw_mac = Hmac::<Sha384>::new_from_slice(b"session-secret-material").unwrap();
-        raw_mac.update(b"correct-horse-battery");
-        assert_ne!(
-            peppered,
-            URL_SAFE_NO_PAD.encode(raw_mac.finalize().into_bytes())
-        );
+        // Constant-time secret check handles matching, mismatched, and different-length inputs.
+        assert!(ct_eq_secret(b"bootstrap-secret-123", b"bootstrap-secret-123"));
+        assert!(!ct_eq_secret(b"bootstrap-secret-124", b"bootstrap-secret-123"));
+        assert!(!ct_eq_secret(b"short", b"bootstrap-secret-123"));
+        assert!(!ct_eq_secret(b"", b"nonempty"));
+
+        // Anti-enumeration synthetic challenge params are deterministic per (secret, username),
+        // distinct across usernames and secrets, and satisfy production Argon2id defaults.
+        let s1 = derive_fake_salt_secret(Some("dedicated-fake-secret"), "session-secret");
+        let s2 = derive_fake_salt_secret(None, "session-secret");
+        assert_ne!(s1, s2);
+        let (u1, k1) = synthetic_challenge_params(&s1, "ghost");
+        let (u1_again, k1_again) = synthetic_challenge_params(&s1, "ghost");
+        let (u2, k2) = synthetic_challenge_params(&s1, "other");
+        assert_eq!(u1, u1_again);
+        assert_eq!(k1, k1_again);
+        assert_ne!(u1, u2);
+        assert_ne!(k1.salt_b64, k2.salt_b64);
+        assert!(valid_standard_user_id(&u1));
+        assert_eq!(k1.m_kib, pqc_auth::DEFAULT_M_KIB);
+        assert_eq!(k1.t, pqc_auth::DEFAULT_T);
+        assert_eq!(k1.p, pqc_auth::DEFAULT_P);
+        assert!(pqc_auth::validate_kdf_params(&k1).is_ok());
+        assert!(valid_user_id(ROOT_USER_ID));
+        assert!(!valid_standard_user_id(ROOT_USER_ID));
     }
 
     #[test]

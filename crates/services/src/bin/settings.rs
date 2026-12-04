@@ -520,6 +520,60 @@ impl SettingsApp {
                     action: AccountPortalAction::OpenMounts { tab },
                 })?;
             }
+            SettingsUiMsg::CreateSaKey {
+                org_slug,
+                sa_id,
+                label,
+                expires_at,
+            } => {
+                let org_slug = org_slug.trim().to_owned();
+                let sa_id = sa_id.trim().to_owned();
+                if org_slug.is_empty() || sa_id.is_empty() {
+                    self.core.error = Some("Organization and service account are required.".into());
+                    return self.push_snapshot();
+                }
+                self.send_mutating_portal(PortalRequest::Account {
+                    action: AccountPortalAction::CreateSaKey {
+                        org_slug,
+                        sa_id,
+                        label,
+                        expires_at,
+                    },
+                })?;
+            }
+            SettingsUiMsg::VaultAction {
+                op,
+                enabled,
+                password,
+                new_password,
+                recovery_key,
+                username,
+            } => {
+                let op = op.trim().to_owned();
+                if !matches!(
+                    op.as_str(),
+                    "unlock"
+                        | "lock"
+                        | "set_strict_volatile"
+                        | "enroll_vault"
+                        | "change_password"
+                        | "recover"
+                        | "rotate_identity"
+                ) {
+                    self.core.error = Some(format!("Unsupported vault action: {op}"));
+                    return self.push_snapshot();
+                }
+                self.send_mutating_portal(PortalRequest::Account {
+                    action: AccountPortalAction::VaultAction {
+                        op,
+                        enabled,
+                        password,
+                        new_password,
+                        recovery_key,
+                        username,
+                    },
+                })?;
+            }
             SettingsUiMsg::CreateSysroot {
                 org_slug,
                 namespace_slug,

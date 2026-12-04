@@ -1424,6 +1424,76 @@ pub async fn handle(
         });
     }
 
+    // GET / POST /api/cloud/pats & DELETE /api/cloud/pats/:id (Personal Access Tokens)
+    if segs.as_slice() == ["pats"] {
+        match method {
+            Method::Get => {
+                return api::run(state, move |db| {
+                    let caller = match resolve_api_caller(
+                        db,
+                        proc_token.as_deref(),
+                        instance_id.as_deref(),
+                        key.as_deref(),
+                        guest.as_deref(),
+                    ) {
+                        Ok(Some(c)) => c,
+                        Ok(None) => return Reply::error("Sign in to Cloud first", 401),
+                        Err(r) => return r,
+                    };
+                    if caller.sa_principal.is_some() {
+                        return Reply::error("Service accounts may not manage user PATs", 403);
+                    }
+                    crate::api::list_pats_db(db, caller.uid)
+                });
+            }
+            Method::Post => {
+                let bytes = req.bytes().await.unwrap_or_default();
+                let parsed = match crate::api::parse_create_pat_req(&bytes) {
+                    Ok(v) => v,
+                    Err(r) => return Ok(r),
+                };
+                return api::run(state, move |db| {
+                    let caller = match resolve_api_caller(
+                        db,
+                        proc_token.as_deref(),
+                        instance_id.as_deref(),
+                        key.as_deref(),
+                        guest.as_deref(),
+                    ) {
+                        Ok(Some(c)) => c,
+                        Ok(None) => return Reply::error("Sign in to Cloud first", 401),
+                        Err(r) => return r,
+                    };
+                    if caller.sa_principal.is_some() {
+                        return Reply::error("Service accounts may not create user PATs", 403);
+                    }
+                    crate::api::create_pat_db(db, caller.uid, parsed)
+                });
+            }
+            _ => return Ok(Reply::error("Method not allowed", 405)),
+        }
+    }
+    if method == Method::Delete && segs.len() == 2 && segs[0] == "pats" {
+        let pat_id = segs[1].to_owned();
+        return api::run(state, move |db| {
+            let caller = match resolve_api_caller(
+                db,
+                proc_token.as_deref(),
+                instance_id.as_deref(),
+                key.as_deref(),
+                guest.as_deref(),
+            ) {
+                Ok(Some(c)) => c,
+                Ok(None) => return Reply::error("Sign in to Cloud first", 401),
+                Err(r) => return r,
+            };
+            if caller.sa_principal.is_some() {
+                return Reply::error("Service accounts may not revoke user PATs", 403);
+            }
+            crate::api::revoke_pat_db(db, caller.uid, &pat_id)
+        });
+    }
+
     // POST /api/cloud/admin/break-glass
     if method == Method::Post && segs.as_slice() == ["admin", "break-glass"] {
         let Ok(body) = req.json::<BreakGlassReq>().await else {

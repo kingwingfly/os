@@ -1314,6 +1314,11 @@ mod tests {
                         attached_devices: vec![],
                         context: None,
                         boot_pref: None,
+                        user_id: Some("u-0123456789abcdef0123456789abcdef".into()),
+                        key_version: Some(1),
+                        keyless: false,
+                        vault_unlocked: true,
+                        strict_volatile: false,
                     },
                     notice: None,
                 },
@@ -1336,6 +1341,32 @@ mod tests {
         assert!(
             serde_json::from_str::<AccountPortalAction>(r#"{"action":"status","extra":1}"#)
                 .is_err()
+        );
+        let sa_act: AccountPortalAction = serde_json::from_str(
+            r#"{"action":"create_sa_key","org_slug":"default","sa_id":"ci","label":"deploy"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            sa_act,
+            AccountPortalAction::CreateSaKey {
+                org_slug: "default".into(),
+                sa_id: "ci".into(),
+                label: Some("deploy".into()),
+                expires_at: None,
+            }
+        );
+        let vault_act: AccountPortalAction =
+            serde_json::from_str(r#"{"action":"vault_action","op":"lock"}"#).unwrap();
+        assert_eq!(
+            vault_act,
+            AccountPortalAction::VaultAction {
+                op: "lock".into(),
+                enabled: None,
+                password: None,
+                new_password: None,
+                recovery_key: None,
+                username: None,
+            }
         );
         assert!(
             serde_json::from_str::<DesktopPortalAction>(

@@ -268,6 +268,7 @@ async fn verify_bearer_live(
     let grant: Grant = resp.json().await.map_err(io_err)?;
     if let (Some(ns), Some(hash)) = (&claims.ns, &claims.cred_hash)
         && !ns.is_empty()
+        && ns != "pat"
         && !hash.is_empty()
     {
         resources::checked_io(
@@ -653,11 +654,32 @@ async fn handle_token(req: &Request, url: &Url, env: &Env) -> RResult<Response> 
 
     let auth_hdr = header(req, "Authorization")?;
     let proc_tok = header(req, "X-Process-Token")?;
-    let grant: AuthGrantReply = if let Some(ref raw_auth) = auth_hdr
+    let basic_or_token_creds: Option<(String, String)> = if let Some(ref raw_auth) = auth_hdr
         && raw_auth.len() > 6
         && raw_auth[..6].eq_ignore_ascii_case("basic ")
     {
-        // Rate-limit HTTP Basic logins whenever `LOGIN_LIMIT` is bound.
+        let decoded = STANDARD
+            .decode(raw_auth[6..].trim())
+            .map_err(|_| RegErr::Unauthorized { scope: None })?;
+        let text = String::from_utf8(decoded).map_err(|_| RegErr::Unauthorized { scope: None })?;
+        let Some((username, password)) = text.split_once(':') else {
+            return Err(RegErr::Unauthorized { scope: None });
+        };
+        Some((username.to_owned(), password.to_owned()))
+    } else if let Some(ref raw_auth) = auth_hdr
+        && raw_auth.len() > 7
+        && raw_auth[..7].eq_ignore_ascii_case("bearer ")
+        && {
+            let tok = raw_auth[7..].trim();
+            tok.starts_with("ossa_") || tok.starts_with("os_pat_")
+        }
+    {
+        Some(("_token".to_owned(), raw_auth[7..].trim().to_owned()))
+    } else {
+        None
+    };
+    let grant: AuthGrantReply = if let Some((username, password)) = basic_or_token_creds {
+        // Rate-limit HTTP Basic / PAT / SA token exchanges whenever `LOGIN_LIMIT` is bound.
         if let Ok(limiter) = env.rate_limiter("LOGIN_LIMIT") {
             let ip = header(req, "CF-Connecting-IP")?.unwrap_or_else(|| "local".into());
             let allowed = limiter
@@ -673,13 +695,6 @@ async fn handle_token(req: &Request, url: &Url, env: &Env) -> RResult<Response> 
                 ));
             }
         }
-        let decoded = STANDARD
-            .decode(raw_auth[6..].trim())
-            .map_err(|_| RegErr::Unauthorized { scope: None })?;
-        let text = String::from_utf8(decoded).map_err(|_| RegErr::Unauthorized { scope: None })?;
-        let Some((username, password)) = text.split_once(':') else {
-            return Err(RegErr::Unauthorized { scope: None });
-        };
         let asked_tenant = header(req, "X-OS-Tenant")?;
         let body = json!({
             "username": username,

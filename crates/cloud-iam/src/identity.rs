@@ -15,7 +15,10 @@ pub const SA_TOKEN_DEFAULT_TTL_SECS: u64 = 600;
 pub const SA_TOKEN_MAX_TTL_SECS: u64 = 3600;
 pub const MAX_ISSUER_LEN: usize = 256;
 pub const MAX_SUBJECT_PATTERN_LEN: usize = 256;
-pub const MAX_JWKS_BYTES: usize = 32 * 1024;
+pub const MAX_JWKS_BYTES: usize = 128 * 1024;
+pub const MAX_JWKS_CANDIDATES: usize = 8;
+pub const MAX_SA_KEY_LABEL_LEN: usize = 128;
+pub const JWT_ALG_ML_DSA_87: &str = "ML-DSA-87";
 pub const AUDIT_DEFAULT_LIMIT: usize = 50;
 pub const AUDIT_MAX_LIMIT: usize = 200;
 
@@ -132,6 +135,10 @@ pub struct ServiceAccountKeyRecord {
     pub org_id: String,
     pub algorithm: String,
     pub public_jwk: Value,
+    #[serde(default)]
+    pub kem_public_key_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub created_by: u32,
     pub created_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -163,7 +170,18 @@ pub struct PatchServiceAccountReq {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateSaKeyReq {
-    /// Optional lifetime in seconds (capped at 365 days; `None` = non-expiring until revoked).
+    /// Client-generated RFC 9964 public JWK (`kty: "AKP"`, `alg: "ML-DSA-87"`, `kid`, `pub`).
+    /// Server NEVER generates or accepts private key fields (`priv`, `d`, etc.).
+    pub public_jwk: Value,
+    /// Client-generated 1568-byte ML-KEM-1024 public key as canonical unpadded base64url.
+    pub kem_public_key_b64: String,
+    /// Optional human-readable label.
+    #[serde(default)]
+    pub label: Option<String>,
+    /// Optional explicit UNIX expiration timestamp in seconds (capped at 365 days from now).
+    #[serde(default)]
+    pub expires_at: Option<u64>,
+    /// Optional lifetime in seconds (capped at 365 days; used when `expires_at` is omitted).
     #[serde(default)]
     pub ttl_secs: Option<u64>,
 }
@@ -185,7 +203,7 @@ pub struct SaTokenExchangeReq {
     /// RFC 7523 grant type (`"urn:ietf:params:oauth:grant-type:jwt-bearer"`).
     #[serde(default = "default_jwt_bearer_grant")]
     pub grant_type: String,
-    /// Compact Ed25519-signed JWT (`alg: "EdDSA"`, `kid`, `iss` = SA email/id, `sub` = SA email/id, `aud`, `exp`, `iat`, `jti`).
+    /// Compact RFC 9964 ML-DSA-87 JWS (`alg: "ML-DSA-87"`, `kid`, `iss` = SA email/id, `sub` = SA email/id, `aud`, `exp`, `iat`, `jti`).
     pub assertion: String,
     #[serde(default)]
     pub instance_id: Option<String>,
@@ -209,6 +227,8 @@ pub struct WorkloadIdentityBindingRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jwks_url: Option<String>,
     pub has_static_jwks: bool,
+    #[serde(default)]
+    pub allow_classical_rsa: bool,
     pub created_by: u32,
     pub created_at: u64,
 }
@@ -225,6 +245,8 @@ pub struct CreateWorkloadIdentityReq {
     pub jwks_url: Option<String>,
     #[serde(default)]
     pub static_jwks: Option<Value>,
+    #[serde(default)]
+    pub allow_classical_rsa: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,6 +257,32 @@ pub struct WorkloadTokenExchangeReq {
     pub subject_token: String,
     #[serde(default)]
     pub instance_id: Option<String>,
+    #[serde(default)]
+    pub scope: Option<RemoteScope>,
+}
+
+// ---------------------------------------------------------------------------
+// Personal Access Tokens (PATs — `os_pat_*`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonalAccessTokenRecord {
+    pub id: String,
+    pub label: String,
+    pub scope: RemoteScope,
+    pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    pub revoked: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreatePatReq {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
     #[serde(default)]
     pub scope: Option<RemoteScope>,
 }
@@ -275,6 +323,8 @@ pub struct InstanceOidcProviderConfig {
     pub static_jwks: Option<Value>,
     #[serde(default = "default_true")]
     pub auto_provision: bool,
+    #[serde(default)]
+    pub allow_classical_rsa: bool,
 }
 
 fn default_true() -> bool {
@@ -292,6 +342,8 @@ pub struct PublicOidcProviderInfo {
     pub client_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_domain: Option<String>,
+    #[serde(default)]
+    pub allow_classical_rsa: bool,
 }
 
 /// Layer-2 org-level custom OIDC IdP record.
@@ -314,6 +366,8 @@ pub struct OrgOidcProviderRecord {
     pub sync_groups: bool,
     pub auto_provision: bool,
     pub enabled: bool,
+    #[serde(default)]
+    pub allow_classical_rsa: bool,
     pub created_by: u32,
     pub created_at: u64,
 }
@@ -342,6 +396,8 @@ pub struct UpsertOrgOidcProviderReq {
     pub auto_provision: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub allow_classical_rsa: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -399,6 +455,111 @@ pub fn clamp_audit_detail(raw: &str) -> String {
 // Pure JWT Parser & Claim Validator (Zero Regex, Fails Closed)
 // ---------------------------------------------------------------------------
 
+/// Whether a JWS `alg` is permitted under the PQC-first CNSA 2.0 policy:
+/// - Default (`allow_classical_rsa == false`): `ML-DSA-87` ONLY.
+/// - Explicit per-provider opt-in (`allow_classical_rsa == true`): also allows `PS384`, `RS384`, `RS256`.
+/// - ALL classical ECC (`EdDSA`, `ES256`, `ES384`, `ES512`) and symmetric/none algorithms are permanently forbidden.
+pub fn jwt_alg_allowed(alg: &str, allow_classical_rsa: bool) -> bool {
+    match alg {
+        JWT_ALG_ML_DSA_87 => true,
+        "PS384" | "RS384" | "RS256" => allow_classical_rsa,
+        _ => false,
+    }
+}
+
+/// Private key fields forbidden in uploaded public JWKs (both RFC 9964 `AKP` and classical RSA/EC/OKP).
+pub const FORBIDDEN_JWK_PRIVATE_FIELDS: &[&str] = &["priv", "d", "p", "q", "dp", "dq", "qi", "oth"];
+
+/// Return `true` if `jwk` is a JSON object containing any private key field (`priv`, `d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`).
+pub fn jwk_has_private_fields(jwk: &Value) -> bool {
+    jwk.as_object().is_some_and(|obj| {
+        FORBIDDEN_JWK_PRIVATE_FIELDS
+            .iter()
+            .any(|field| obj.contains_key(*field))
+    })
+}
+
+const MAX_STRICT_JSON_DEPTH: usize = 16;
+
+/// Strictly deserialize a JSON payload rejecting duplicate object keys at every nesting depth.
+pub fn parse_json_no_dup_keys(bytes: &[u8]) -> Result<Value, String> {
+    use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+    use std::fmt;
+
+    struct DepthSeed(usize);
+
+    struct DepthVisitor(usize);
+
+    impl<'de> DeserializeSeed<'de> for DepthSeed {
+        type Value = Value;
+        fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+            if self.0 > MAX_STRICT_JSON_DEPTH {
+                return Err(de::Error::custom("JSON nesting depth exceeded"));
+            }
+            deserializer.deserialize_any(DepthVisitor(self.0))
+        }
+    }
+
+    impl<'de> Visitor<'de> for DepthVisitor {
+        type Value = Value;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a valid JSON value without duplicate object keys")
+        }
+        fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+            Ok(Value::Bool(v))
+        }
+        fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+            Ok(Value::Number(v.into()))
+        }
+        fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+            Ok(Value::Number(v.into()))
+        }
+        fn visit_f64<E: de::Error>(self, v: f64) -> Result<Value, E> {
+            serde_json::Number::from_f64(v)
+                .map(Value::Number)
+                .ok_or_else(|| de::Error::custom("non-finite JSON number"))
+        }
+        fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+            Ok(Value::String(v.to_owned()))
+        }
+        fn visit_string<E>(self, v: String) -> Result<Value, E> {
+            Ok(Value::String(v))
+        }
+        fn visit_none<E>(self) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+        fn visit_unit<E>(self) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(elem) = seq.next_element_seed(DepthSeed(self.0 + 1))? {
+                out.push(elem);
+            }
+            Ok(Value::Array(out))
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+            let mut out = serde_json::Map::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if out.contains_key(&key) {
+                    return Err(de::Error::custom(format!("duplicate JSON key '{key}'")));
+                }
+                let val = map.next_value_seed(DepthSeed(self.0 + 1))?;
+                out.insert(key, val);
+            }
+            Ok(Value::Object(out))
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let value = DepthSeed(0)
+        .deserialize(&mut de)
+        .map_err(|e| format!("invalid strict JSON: {e}"))?;
+    de.end()
+        .map_err(|_| "trailing characters after JSON value".to_string())?;
+    Ok(value)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct JwtHeader {
     pub alg: String,
@@ -417,8 +578,8 @@ pub struct ParsedJwt {
 }
 
 pub fn parse_jwt_unverified(token: &str) -> Result<ParsedJwt, String> {
-    if token.is_empty() || token.len() > MAX_JWT_BYTES {
-        return Err("JWT missing or exceeds maximum size".into());
+    if token.is_empty() || token.len() > MAX_JWT_BYTES || !token.is_ascii() {
+        return Err("JWT missing, non-ASCII, or exceeds maximum size".into());
     }
     let mut parts = token.split('.');
     let (Some(hdr_b64), Some(pay_b64), Some(sig_b64), None) =
@@ -431,20 +592,31 @@ pub fn parse_jwt_unverified(token: &str) -> Result<ParsedJwt, String> {
     }
     let hdr_bytes = URL_SAFE_NO_PAD
         .decode(hdr_b64)
-        .map_err(|_| "invalid base64url JWT header")?;
+        .map_err(|_| "invalid canonical base64url JWT header")?;
     let pay_bytes = URL_SAFE_NO_PAD
         .decode(pay_b64)
-        .map_err(|_| "invalid base64url JWT payload")?;
+        .map_err(|_| "invalid canonical base64url JWT payload")?;
+    let _ = URL_SAFE_NO_PAD
+        .decode(sig_b64)
+        .map_err(|_| "invalid canonical base64url JWT signature")?;
+    let hdr_val = parse_json_no_dup_keys(&hdr_bytes)
+        .map_err(|e| format!("invalid JSON in JWT header: {e}"))?;
+    let Some(hdr_obj) = hdr_val.as_object() else {
+        return Err("JWT header must be a JSON object".into());
+    };
+    if hdr_obj.contains_key("crit") {
+        return Err("unsupported JWS 'crit' header extension".into());
+    }
     let header: JwtHeader =
-        serde_json::from_slice(&hdr_bytes).map_err(|_| "invalid JSON in JWT header")?;
-    if !matches!(header.alg.as_str(), "EdDSA" | "ES256" | "RS256") {
+        serde_json::from_value(hdr_val).map_err(|_| "invalid fields in JWT header")?;
+    if !jwt_alg_allowed(&header.alg, true) {
         return Err(format!(
-            "unsupported or insecure JWT algorithm '{}' (allowed: EdDSA, ES256, RS256)",
+            "unsupported or insecure JWT algorithm '{}' (allowed: ML-DSA-87; or PS384, RS384, RS256 when allow_classical_rsa is enabled)",
             header.alg
         ));
     }
-    let claims: Value =
-        serde_json::from_slice(&pay_bytes).map_err(|_| "invalid JSON in JWT payload")?;
+    let claims = parse_json_no_dup_keys(&pay_bytes)
+        .map_err(|e| format!("invalid JSON in JWT payload: {e}"))?;
     if !claims.is_object() {
         return Err("JWT payload must be a JSON object".into());
     }
@@ -645,6 +817,13 @@ pub fn validate_oidc_id_token_claims(
 }
 
 /// Select matching public JWK(s) from a JWKS document (`{ "keys": [...] }`) or single JWK object.
+///
+/// Security invariants:
+/// - Maps ONLY `ML-DSA-87` -> `AKP` and `PS384`/`RS384`/`RS256` -> `RSA` (zero classical ECC).
+/// - When `kid` is `Some(req_kid)`, NEVER falls back to a key without `kid`.
+/// - Rejects keys whose `alg` conflicts with `alg` or whose `use` is present and != `"sig"`.
+/// - Strips all private key components (`priv`, `d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`).
+/// - Enforces bounded candidate count (`<= MAX_JWKS_CANDIDATES` = 8).
 pub fn select_jwks_candidates(jwks: &Value, kid: Option<&str>, alg: &str) -> Vec<Value> {
     let list: Vec<Value> = if let Some(keys) = jwks.get("keys").and_then(Value::as_array) {
         keys.clone()
@@ -654,27 +833,32 @@ pub fn select_jwks_candidates(jwks: &Value, kid: Option<&str>, alg: &str) -> Vec
         return Vec::new();
     };
     let expected_kty = match alg {
-        "EdDSA" => "OKP",
-        "ES256" => "EC",
-        "RS256" => "RSA",
+        JWT_ALG_ML_DSA_87 => "AKP",
+        "PS384" | "RS384" | "RS256" => "RSA",
         _ => return Vec::new(),
     };
     list.into_iter()
         .filter(|k| k.get("kty").and_then(Value::as_str) == Some(expected_kty))
-        .filter(|k| {
-            // Never allow private key material to sneak into public key selection as required; strip `d`.
-            kid.is_none()
-                || k.get("kid").and_then(Value::as_str).is_none()
-                || k.get("kid").and_then(Value::as_str) == kid
+        .filter(|k| match k.get("alg") {
+            None => true,
+            Some(Value::String(a)) => a == alg,
+            Some(_) => false,
         })
+        .filter(|k| match k.get("use") {
+            None => true,
+            Some(Value::String(u)) => u == "sig",
+            Some(_) => false,
+        })
+        .filter(|k| match kid {
+            Some(req_kid) => k.get("kid").and_then(Value::as_str) == Some(req_kid),
+            None => true,
+        })
+        .take(MAX_JWKS_CANDIDATES)
         .map(|mut k| {
             if let Some(obj) = k.as_object_mut() {
-                obj.remove("d");
-                obj.remove("p");
-                obj.remove("q");
-                obj.remove("dp");
-                obj.remove("dq");
-                obj.remove("qi");
+                for field in FORBIDDEN_JWK_PRIVATE_FIELDS {
+                    obj.remove(*field);
+                }
             }
             k
         })
@@ -742,12 +926,44 @@ mod tests {
     }
 
     #[test]
-    fn jwt_parser_rejects_none_and_validates_claims() {
+    fn jwt_parser_rejects_none_ecc_dups_crit_and_validates_claims() {
         let bad = make_jwt(json!({"alg":"none"}), json!({"iss":"a","sub":"b","exp":9999999999u64}));
         assert!(parse_jwt_unverified(&bad).is_err());
 
+        // ALL classical ECC algorithms are permanently rejected.
+        for forbidden in ["EdDSA", "ES256", "ES384", "ES512", "HS256", "HS384"] {
+            let tok = make_jwt(
+                json!({"alg": forbidden, "kid": "k1"}),
+                json!({"iss":"a","sub":"b","exp":9999999999u64}),
+            );
+            assert!(parse_jwt_unverified(&tok).is_err(), "{forbidden} must be rejected");
+            assert!(!jwt_alg_allowed(forbidden, false));
+            assert!(!jwt_alg_allowed(forbidden, true));
+        }
+
+        // Duplicate JSON keys in protected header or payload must be rejected!
+        let dup_hdr = format!(
+            "{}.{}.c2ln",
+            URL_SAFE_NO_PAD.encode(br#"{"alg":"ML-DSA-87","alg":"RS256","kid":"k1"}"#),
+            URL_SAFE_NO_PAD.encode(br#"{"iss":"https://a","sub":"u","exp":2000}"#)
+        );
+        assert!(parse_jwt_unverified(&dup_hdr).is_err());
+        let dup_pay = format!(
+            "{}.{}.c2ln",
+            URL_SAFE_NO_PAD.encode(br#"{"alg":"ML-DSA-87","kid":"k1"}"#),
+            URL_SAFE_NO_PAD.encode(br#"{"iss":"https://a","sub":"user","sub":"admin","exp":2000}"#)
+        );
+        assert!(parse_jwt_unverified(&dup_pay).is_err());
+
+        // Unsupported `crit` header extension must be rejected!
+        let crit_hdr = make_jwt(
+            json!({"alg":"ML-DSA-87","kid":"k1","crit":["exp"]}),
+            json!({"iss":"https://a","sub":"u","exp":2000u64}),
+        );
+        assert!(parse_jwt_unverified(&crit_hdr).is_err());
+
         let good = make_jwt(
-            json!({"alg":"EdDSA","kid":"k1"}),
+            json!({"alg":"ML-DSA-87","kid":"k1"}),
             json!({
                 "iss": "https://idp.example.com",
                 "sub": "user-42",
@@ -759,8 +975,15 @@ mod tests {
             }),
         );
         let parsed = parse_jwt_unverified(&good).unwrap();
-        assert_eq!(parsed.header.alg, "EdDSA");
+        assert_eq!(parsed.header.alg, "ML-DSA-87");
         assert_eq!(parsed.header.kid.as_deref(), Some("k1"));
+        assert!(jwt_alg_allowed("ML-DSA-87", false));
+        assert!(!jwt_alg_allowed("PS384", false));
+        assert!(!jwt_alg_allowed("RS384", false));
+        assert!(!jwt_alg_allowed("RS256", false));
+        assert!(jwt_alg_allowed("PS384", true));
+        assert!(jwt_alg_allowed("RS384", true));
+        assert!(jwt_alg_allowed("RS256", true));
 
         let claims = validate_jwt_claims(
             &parsed.claims,
@@ -806,43 +1029,60 @@ mod tests {
     }
 
     #[test]
-    fn jwks_selection_strips_private_fields_and_filters_by_kid_and_kty() {
+    fn jwks_selection_strips_private_fields_enforces_exact_kid_and_caps_candidates() {
+        assert_eq!(MAX_JWKS_BYTES, 128 * 1024);
+        assert_eq!(MAX_JWKS_CANDIDATES, 8);
         let jwks = json!({
             "keys": [
-                {"kty": "OKP", "crv": "Ed25519", "kid": "k1", "x": "pub1", "d": "SECRET"},
+                {"kty": "AKP", "alg": "ML-DSA-87", "kid": "k1", "pub": "pub1", "priv": "SECRET"},
                 {"kty": "RSA", "kid": "k2", "n": "nnn", "e": "AQAB", "d": "D", "p": "P", "q": "Q", "dp": "DP", "dq": "DQ", "qi": "QI"},
-                {"kty": "EC", "crv": "P-256", "kid": "k3", "x": "ex", "y": "ey", "d": "EC_SECRET"},
-                {"kty": "OKP", "crv": "Ed25519", "x": "nokid-pub"}
+                {"kty": "OKP", "crv": "Ed25519", "kid": "k3", "x": "edpub"},
+                {"kty": "EC", "crv": "P-256", "kid": "k4", "x": "ex", "y": "ey"},
+                {"kty": "AKP", "alg": "ML-DSA-87", "pub": "nokid-pub"}
             ]
         });
-        let found = select_jwks_candidates(&jwks, Some("k1"), "EdDSA");
-        assert_eq!(found.len(), 2); // k1 + keyless OKP fallback
-        assert!(found[0].get("d").is_none());
-        assert_eq!(found[0]["x"], "pub1");
-        assert_eq!(select_jwks_candidates(&jwks, Some("k2"), "EdDSA").len(), 1); // only keyless OKP matches
+        assert!(jwk_has_private_fields(&jwks["keys"][0]));
+        assert!(jwk_has_private_fields(&jwks["keys"][1]));
+        assert!(!jwk_has_private_fields(&jwks["keys"][4]));
 
-        // RS256 selects RSA and strips all private components (d, p, q, dp, dq, qi).
-        let rsa = select_jwks_candidates(&jwks, Some("k2"), "RS256");
-        assert_eq!(rsa.len(), 1);
-        for priv_key in ["d", "p", "q", "dp", "dq", "qi"] {
-            assert!(rsa[0].get(priv_key).is_none(), "RSA private field {priv_key} leaked");
+        // Exact kid match NEVER falls back to keyless AKP entry!
+        let found = select_jwks_candidates(&jwks, Some("k1"), "ML-DSA-87");
+        assert_eq!(found.len(), 1);
+        assert!(found[0].get("priv").is_none());
+        assert_eq!(found[0]["pub"], "pub1");
+        assert!(select_jwks_candidates(&jwks, Some("missing"), "ML-DSA-87").is_empty());
+
+        // Classical ECC algorithms yield zero candidates.
+        assert!(select_jwks_candidates(&jwks, Some("k3"), "EdDSA").is_empty());
+        assert!(select_jwks_candidates(&jwks, Some("k4"), "ES256").is_empty());
+
+        // RS256 / RS384 / PS384 select RSA and strip all private components.
+        for alg in ["PS384", "RS384", "RS256"] {
+            let rsa = select_jwks_candidates(&jwks, Some("k2"), alg);
+            assert_eq!(rsa.len(), 1);
+            for priv_key in FORBIDDEN_JWK_PRIVATE_FIELDS {
+                assert!(rsa[0].get(priv_key).is_none(), "RSA private field {priv_key} leaked");
+            }
+            assert_eq!(rsa[0]["n"], "nnn");
         }
-        assert_eq!(rsa[0]["n"], "nnn");
 
-        // ES256 selects EC and strips `d`.
-        let ec = select_jwks_candidates(&jwks, Some("k3"), "ES256");
-        assert_eq!(ec.len(), 1);
-        assert!(ec[0].get("d").is_none());
-        assert_eq!(ec[0]["x"], "ex");
-
-        // Single standalone JWK object (not wrapped in `{ "keys": [...] }`).
-        let single = json!({"kty": "EC", "crv": "P-256", "x": "sx", "y": "sy", "d": "PRIV"});
-        let single_found = select_jwks_candidates(&single, None, "ES256");
+        // Single standalone AKP JWK object (not wrapped in `{ "keys": [...] }`).
+        let single = json!({"kty": "AKP", "alg": "ML-DSA-87", "pub": "spub", "priv": "PRIV"});
+        let single_found = select_jwks_candidates(&single, None, "ML-DSA-87");
         assert_eq!(single_found.len(), 1);
-        assert!(single_found[0].get("d").is_none());
+        assert!(single_found[0].get("priv").is_none());
         assert!(select_jwks_candidates(&single, None, "RS256").is_empty());
         assert!(select_jwks_candidates(&single, None, "HS256").is_empty());
-        assert!(select_jwks_candidates(&json!({}), None, "EdDSA").is_empty());
+        assert!(select_jwks_candidates(&json!({}), None, "ML-DSA-87").is_empty());
+
+        // Candidate cap <= 8 enforced!
+        let many_keys: Vec<Value> = (0..20)
+            .map(|i| json!({"kty": "AKP", "alg": "ML-DSA-87", "pub": format!("p{i}")}))
+            .collect();
+        assert_eq!(
+            select_jwks_candidates(&json!({"keys": many_keys}), None, "ML-DSA-87").len(),
+            MAX_JWKS_CANDIDATES
+        );
     }
 
     #[test]
@@ -967,7 +1207,7 @@ mod tests {
         assert!(parse_jwt_unverified("a..c").is_err());
         assert!(parse_jwt_unverified("!!!.bbb.ccc").is_err());
 
-        let non_obj_pay = make_jwt(json!({"alg": "ES256"}), json!([1, 2, 3]));
+        let non_obj_pay = make_jwt(json!({"alg": "ML-DSA-87"}), json!([1, 2, 3]));
         assert!(parse_jwt_unverified(&non_obj_pay).is_err());
 
         let hs256 = make_jwt(
@@ -976,7 +1216,7 @@ mod tests {
         );
         assert!(parse_jwt_unverified(&hs256).is_err());
 
-        for alg in ["EdDSA", "ES256", "RS256"] {
+        for alg in ["ML-DSA-87", "PS384", "RS384", "RS256"] {
             let tok = make_jwt(
                 json!({"alg": alg, "kid": "k"}),
                 json!({"iss": "https://a", "sub": "u", "exp": 2000u64}),

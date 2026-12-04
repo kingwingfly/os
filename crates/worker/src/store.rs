@@ -739,9 +739,9 @@ impl OsAuthority {
         if bucket.head(MARKER).await?.is_some() {
             return Err(Error::RustError("Permission catalog is missing for an initialized bucket; restore Durable Object storage instead of starting over".into()));
         }
-        let password = self.env.secret("ADMIN_PASSWORD")?.to_string();
-        let salt = auth::random_token();
-        let hash = auth::hash(&password, &salt, &self.env).await?;
+        // Require ADMIN_PASSWORD secret to be configured for one-time /api/cloud-auth/bootstrap-root.
+        let _ = self.env.secret("ADMIN_PASSWORD")?.to_string();
+        let now = auth::now();
         transact(&self.state, move |db| {
             if db.meta("bootstrap_pending").is_none() || !db.is_empty() {
                 return ((), false);
@@ -755,10 +755,13 @@ impl OsAuthority {
                     groups: BTreeSet::from([0]),
                     home: "/root".into(),
                     locked: false,
-                    salt,
-                    hash,
+                    salt: String::new(),
+                    hash: String::new(),
                 },
             );
+            // Root starts in un-bootstrapped keyless state until client-side
+            // POST /api/cloud-auth/bootstrap-root enrolls its ML-DSA-87 / ML-KEM-1024 keys.
+            db.init_keyless_pqc_user(0, auth::ROOT_USER_ID, now);
             db.run("DELETE FROM meta WHERE k = 'bootstrap_pending'", vec![]);
             // Who is signed out is guest, a real account that cannot sign in, as nobody is on
             // Linux; the accounts guests make are in its group, with homes in /guest, which

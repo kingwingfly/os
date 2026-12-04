@@ -1,6 +1,7 @@
 //! The authority's requests: each decides and writes in one synchronous transaction, after any
 //! awaiting (reading the body, hashing a password) is done. It never touches file bytes; the
 //! Worker asks it whether it may, and tells it what it wrote.
+use base64::Engine;
 use crate::db::{Db, File, transact};
 use crate::{auth, commands, jobs};
 use os_core::{mime, permissions::*, resolve};
@@ -150,9 +151,6 @@ pub fn run(state: &State, work: impl FnOnce(&mut Db) -> Reply + 'static) -> Resu
         let commit = reply.commit;
         (reply, commit)
     })
-}
-fn read<T: 'static>(state: &State, work: impl FnOnce(&mut Db) -> T + 'static) -> Result<T> {
-    transact(state, move |db| (work(db), false))
 }
 
 macro_rules! acl {
@@ -456,28 +454,37 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
                 }
             })
         }
-        // Explicit Cloud / Cluster Sign-In endpoints (`#57` L3d, Contract v2 §2.1 & §2.12).
-        // Local OS accounts live exclusively in browser `os-cowfs` `/etc/*`; these endpoints
-        // authenticate only the optional remote cloud session paired with `ServiceAuth v2`.
+        // Explicit Cloud / Cluster Sign-In & PQC Key Custody endpoints (Wave C, CNSA 2.0).
+        // Zero raw passwords on the wire — all authentication uses ML-DSA-87 challenges.
+        (Method::Post, "/api/cloud-auth/challenge") => {
+            if auth::limited(req, env, "challenge").await? {
+                return Ok(Reply::error(
+                    "Too many attempts; please try again later",
+                    429,
+                ));
+            }
+            let origin = match request_origin(req, &url)? {
+                Ok(o) => o,
+                Err(r) => return Ok(r),
+            };
+            let Ok(body) = req.json::<Value>().await else {
+                return Ok(Reply::error("Invalid cloud challenge request", 400));
+            };
+            let fake_secret = auth::fake_salt_secret_from_env(env)?;
+            run(state, move |db| {
+                cloud_auth_challenge_db(db, key.as_deref(), &origin, &fake_secret, body)
+            })
+        }
         (Method::Post, "/api/cloud-auth/login") => {
             let https = url.scheme() == "https";
+            let origin = match request_origin(req, &url)? {
+                Ok(o) => o,
+                Err(r) => return Ok(r),
+            };
             let Ok(body) = req.json::<Value>().await else {
                 return Ok(Reply::error("Invalid cloud login request", 400));
             };
-            let mut reply = login(req, env, state, key, https, body).await?;
-            if reply.status == 200
-                && let Some(obj) = reply.body.as_object_mut()
-            {
-                let cloud_user = obj
-                    .get("username")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                obj.insert("signed_in".into(), json!(true));
-                if let Some(cu) = cloud_user {
-                    obj.insert("cloud_user".into(), json!(cu));
-                }
-            }
-            Ok(reply)
+            login(req, env, state, key, https, &origin, body).await
         }
         (Method::Post, "/api/cloud-auth/logout") => {
             let https = url.scheme() == "https";
@@ -489,42 +496,209 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
                     .cookie(auth::cookie(https, "", 0))
             })
         }
-        (Method::Get, "/api/cloud-auth/status") => run(state, move |db| {
-            let signed_in = auth::signed_in(db, key.as_deref());
-            let who = auth::identity(db, key.as_deref());
-            let cloud_user = signed_in.then(|| db.username(who.id));
-            let home = db
-                .user_by_id(who.id)
-                .map(|(_, u)| u.home)
-                .unwrap_or_else(|| "/".into());
-            Reply::ok(json!({
-                "signed_in": signed_in,
-                "cloud_user": cloud_user,
-                "uid": who.id,
-                "gid": who.group,
-                "groups": who.groups,
-                "home": home,
-            }))
-        }),
+        (Method::Get, "/api/cloud-auth/status") => {
+            let session_secret = env.secret("SESSION_SECRET")?.to_string();
+            run(state, move |db| {
+                cloud_auth_status_db(db, key.as_deref(), &session_secret)
+            })
+        }
         (Method::Post, "/api/cloud-auth/register") => {
             let https = url.scheme() == "https";
             let Ok(body) = req.json::<Value>().await else {
                 return Ok(Reply::error("Invalid cloud registration request", 400));
             };
-            let mut reply = register(req, env, state, key, https, body).await?;
-            if matches!(reply.status, 200 | 201)
-                && let Some(obj) = reply.body.as_object_mut()
-            {
-                let cloud_user = obj
-                    .get("username")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                obj.insert("signed_in".into(), json!(true));
-                if let Some(cu) = cloud_user {
-                    obj.insert("cloud_user".into(), json!(cu));
-                }
+            register(req, env, state, key, https, body).await
+        }
+        (Method::Post, "/api/cloud-auth/bootstrap-root") => {
+            if auth::limited(req, env, "bootstrap-root").await? {
+                return Ok(Reply::error(
+                    "Too many attempts; please try again later",
+                    429,
+                ));
             }
-            Ok(reply)
+            let https = url.scheme() == "https";
+            let Ok(body) = req.json::<Value>().await else {
+                return Ok(Reply::error("Invalid root bootstrap request", 400));
+            };
+            let admin_password = env.secret("ADMIN_PASSWORD")?.to_string();
+            let session_secret = env.secret("SESSION_SECRET")?.to_string();
+            run(state, move |db| {
+                cloud_auth_bootstrap_root_db(
+                    db,
+                    key.as_deref(),
+                    &admin_password,
+                    &session_secret,
+                    https,
+                    body,
+                )
+            })
+        }
+        (Method::Post, "/api/cloud-auth/enroll-vault") => {
+            let Ok(body) = req.json::<Value>().await else {
+                return Ok(Reply::error("Invalid vault enrollment request", 400));
+            };
+            let session_secret = env.secret("SESSION_SECRET")?.to_string();
+            run(state, move |db| {
+                cloud_auth_enroll_vault_db(db, key.as_deref(), &session_secret, body)
+            })
+        }
+        (Method::Post, "/api/cloud-auth/unlock-share") => {
+            let raw = req.bytes().await.unwrap_or_default();
+            let create = if raw.iter().all(u8::is_ascii_whitespace) {
+                false
+            } else {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct UnlockShareReq {
+                    #[serde(default)]
+                    create: bool,
+                }
+                match serde_json::from_slice::<UnlockShareReq>(&raw) {
+                    Ok(r) => r.create,
+                    Err(_) => return Ok(Reply::error("Invalid unlock-share request", 400)),
+                }
+            };
+            let session_secret = env.secret("SESSION_SECRET")?.to_string();
+            run(state, move |db| {
+                cloud_auth_unlock_share_post_db(db, key.as_deref(), &session_secret, create)
+            })
+        }
+        (Method::Delete, "/api/cloud-auth/unlock-share") => {
+            run(state, move |db| cloud_auth_unlock_share_delete_db(db, key.as_deref()))
+        }
+        (Method::Post, "/api/cloud-auth/recover/unlock") => {
+            if auth::limited(req, env, "recover").await? {
+                return Ok(Reply::error(
+                    "Too many attempts; please try again later",
+                    429,
+                ));
+            }
+            let origin = match request_origin(req, &url)? {
+                Ok(o) => o,
+                Err(r) => return Ok(r),
+            };
+            let Ok(body) = req.json::<Value>().await else {
+                return Ok(Reply::error("Invalid recovery unlock request", 400));
+            };
+            let session_secret = env.secret("SESSION_SECRET")?.to_string();
+            run(state, move |db| {
+                cloud_auth_recover_unlock_db(db, &origin, &session_secret, body)
+            })
+        }
+        (Method::Post, "/api/cloud-auth/recover/commit") => {
+            if auth::limited(req, env, "recover").await? {
+                return Ok(Reply::error(
+                    "Too many attempts; please try again later",
+                    429,
+                ));
+            }
+            let origin = match request_origin(req, &url)? {
+                Ok(o) => o,
+                Err(r) => return Ok(r),
+            };
+            let Ok(body) = req.json::<Value>().await else {
+                return Ok(Reply::error("Invalid recovery commit request", 400));
+            };
+            let session_secret = env.secret("SESSION_SECRET")?.to_string();
+            run(state, move |db| {
+                cloud_auth_recover_commit_db(db, &origin, &session_secret, body)
+            })
+        }
+        (Method::Post, "/api/cloud-auth/password") => {
+            if auth::limited(req, env, "password").await? {
+                return Ok(Reply::error(
+                    "Too many attempts; please try again later",
+                    429,
+                ));
+            }
+            let https = url.scheme() == "https";
+            let origin = match request_origin(req, &url)? {
+                Ok(o) => o,
+                Err(r) => return Ok(r),
+            };
+            let Ok(body) = req.json::<Value>().await else {
+                return Ok(Reply::error("Invalid password change request", 400));
+            };
+            let session_secret = env.secret("SESSION_SECRET")?.to_string();
+            run(state, move |db| {
+                cloud_auth_password_db(db, key.as_deref(), &origin, &session_secret, https, body)
+            })
+        }
+        (Method::Post, "/api/cloud-auth/rotate-identity") => {
+            if auth::limited(req, env, "rotate-identity").await? {
+                return Ok(Reply::error(
+                    "Too many attempts; please try again later",
+                    429,
+                ));
+            }
+            let https = url.scheme() == "https";
+            let origin = match request_origin(req, &url)? {
+                Ok(o) => o,
+                Err(r) => return Ok(r),
+            };
+            let Ok(body) = req.json::<Value>().await else {
+                return Ok(Reply::error("Invalid identity rotation request", 400));
+            };
+            let session_secret = env.secret("SESSION_SECRET")?.to_string();
+            run(state, move |db| {
+                cloud_auth_rotate_identity_db(
+                    db,
+                    key.as_deref(),
+                    &origin,
+                    &session_secret,
+                    https,
+                    body,
+                )
+            })
+        }
+        (Method::Post, "/api/cloud-auth/sudo") => {
+            if auth::limited(req, env, "sudo").await? {
+                return Ok(Reply::error(
+                    "Too many attempts; please try again later",
+                    429,
+                ));
+            }
+            let origin = match request_origin(req, &url)? {
+                Ok(o) => o,
+                Err(r) => return Ok(r),
+            };
+            let Ok(body) = req.json::<Value>().await else {
+                return Ok(Reply::error("Invalid sudo request", 400));
+            };
+            run(state, move |db| {
+                cloud_auth_sudo_db(db, key.as_deref(), &origin, body)
+            })
+        }
+        (Method::Get, "/api/cloud-auth/pats") => run(state, move |db| {
+            let who = auth::identity(db, key.as_deref());
+            if is_guest_id(who.id) {
+                return Reply::error("Sign in to Cloud first", 401);
+            }
+            list_pats_db(db, who.id)
+        }),
+        (Method::Post, "/api/cloud-auth/pats") => {
+            let raw = req.bytes().await.unwrap_or_default();
+            let req_body = match parse_create_pat_req(&raw) {
+                Ok(v) => v,
+                Err(r) => return Ok(r),
+            };
+            run(state, move |db| {
+                let who = auth::identity(db, key.as_deref());
+                if is_guest_id(who.id) {
+                    return Reply::error("Sign in to Cloud first", 401);
+                }
+                create_pat_db(db, who.id, req_body)
+            })
+        }
+        (Method::Delete, ep) if ep.starts_with("/api/cloud-auth/pats/") => {
+            let pat_id = ep["/api/cloud-auth/pats/".len()..].to_owned();
+            run(state, move |db| {
+                let who = auth::identity(db, key.as_deref());
+                if is_guest_id(who.id) {
+                    return Reply::error("Sign in to Cloud first", 401);
+                }
+                revoke_pat_db(db, who.id, &pat_id)
+            })
         }
         // What `Machine` DO asks of `OsAuthority` (creds.rs): never routed from a browser.
         (
@@ -934,26 +1108,349 @@ pub fn cancel(db: &mut Db, file: &File) {
     }
 }
 
-pub async fn login(
-    req: &Request,
-    env: &Env,
-    state: &State,
-    key: Option<String>,
-    https: bool,
-    body: Value,
-) -> Result<Reply> {
-    if auth::limited(req, env, "login").await? {
-        return Ok(Reply::error(
-            "Too many attempts; please try again later",
-            429,
+fn request_origin(req: &Request, url: &Url) -> Result<std::result::Result<String, Reply>> {
+    let url_origin = url.origin().ascii_serialization();
+    if let Some(hdr) = req.headers().get("Origin")?
+        && hdr != url_origin
+    {
+        return Ok(Err(Reply::error(
+            "Request Origin does not match target origin",
+            403,
+        )));
+    }
+    Ok(Ok(url_origin))
+}
+
+fn reject_raw_password_field(body: &Value) -> std::result::Result<(), Reply> {
+    if body.get("password").is_some() {
+        return Err(Reply::error(
+            "Raw password authentication has been removed; use ML-DSA-87 challenge-response",
+            400,
         ));
     }
+    Ok(())
+}
+
+fn valid_reauth_action(action: &str) -> bool {
+    !action.is_empty()
+        && action.len() <= 64
+        && action
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
+struct SealedEnrollment {
+    kdf_json: String,
+    recovery_salt_b64: String,
+    pw_wrapped_at_rest: String,
+    recovery_wrapped_at_rest: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_and_seal_enrollment(
+    session_secret: &str,
+    user_id: &str,
+    expected_key_version: u32,
+    kdf: &pqc_auth::KdfParams,
+    auth_pk_b64: &str,
+    recovery_pk_b64: &str,
+    ml_kem_1024_pk_b64: &str,
+    ml_dsa_87_pk_b64: &str,
+    pw_wrapped_keys: &pqc_auth::WrappedKeySlot,
+    recovery_wrapped_keys: &pqc_auth::WrappedKeySlot,
+) -> std::result::Result<SealedEnrollment, Reply> {
+    pqc_auth::validate_kdf_params(kdf).map_err(|e| Reply::error(&e, 400))?;
+    auth::decode_b64url_exact::<{ pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN }>(auth_pk_b64, "auth_pk")
+        .map_err(|e| Reply::error(&e, 400))?;
+    auth::decode_b64url_exact::<{ pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN }>(
+        recovery_pk_b64,
+        "recovery_pk",
+    )
+    .map_err(|e| Reply::error(&e, 400))?;
+    auth::decode_b64url_exact::<{ pqc_auth::ML_KEM_1024_PUBLIC_KEY_LEN }>(
+        ml_kem_1024_pk_b64,
+        "ml_kem_1024_pk",
+    )
+    .map_err(|e| Reply::error(&e, 400))?;
+    auth::decode_b64url_exact::<{ pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN }>(
+        ml_dsa_87_pk_b64,
+        "ml_dsa_87_pk",
+    )
+    .map_err(|e| Reply::error(&e, 400))?;
+    if auth_pk_b64 == recovery_pk_b64 {
+        return Err(Reply::error(
+            "auth_pk_b64 and recovery_pk_b64 must be distinct keys",
+            400,
+        ));
+    }
+    pqc_auth::validate_wrapped_key_slot(pw_wrapped_keys).map_err(|e| Reply::error(&e, 400))?;
+    pqc_auth::validate_wrapped_key_slot(recovery_wrapped_keys)
+        .map_err(|e| Reply::error(&e, 400))?;
+    if pw_wrapped_keys.key_version != expected_key_version
+        || recovery_wrapped_keys.key_version != expected_key_version
+    {
+        return Err(Reply::error(
+            "wrapped key slot key_version does not match expected key_version",
+            400,
+        ));
+    }
+    let kdf_json = serde_json::to_string(kdf)
+        .map_err(|_| Reply::error("Failed to serialize KDF parameters", 500))?;
+    let pw_json = serde_json::to_vec(pw_wrapped_keys)
+        .map_err(|_| Reply::error("Failed to serialize password key slot", 500))?;
+    let rec_json = serde_json::to_vec(recovery_wrapped_keys)
+        .map_err(|_| Reply::error("Failed to serialize recovery key slot", 500))?;
+    let pw_wrapped_at_rest =
+        pqc_auth::seal_at_rest(session_secret.as_bytes(), user_id, pqc_auth::SLOT_PASSWORD, &pw_json)
+            .map_err(|e| Reply::error(&e, 500))?;
+    let recovery_wrapped_at_rest = pqc_auth::seal_at_rest(
+        session_secret.as_bytes(),
+        user_id,
+        pqc_auth::SLOT_RECOVERY,
+        &rec_json,
+    )
+    .map_err(|e| Reply::error(&e, 500))?;
+    Ok(SealedEnrollment {
+        kdf_json,
+        recovery_salt_b64: kdf.salt_b64.clone(),
+        pw_wrapped_at_rest,
+        recovery_wrapped_at_rest,
+    })
+}
+
+fn open_wrapped_slot(
+    session_secret: &str,
+    user_id: &str,
+    slot: &str,
+    sealed: Option<&str>,
+) -> std::result::Result<pqc_auth::WrappedKeySlot, Reply> {
+    let sealed = sealed.ok_or_else(|| Reply::error("Missing sealed user key slot", 500))?;
+    let plaintext = pqc_auth::open_at_rest(session_secret.as_bytes(), user_id, slot, sealed)
+        .map_err(|_| Reply::error("Failed to unseal stored key slot", 500))?;
+    let wrapped: pqc_auth::WrappedKeySlot = serde_json::from_slice(&plaintext)
+        .map_err(|_| Reply::error("Corrupt stored key slot JSON", 500))?;
+    pqc_auth::validate_wrapped_key_slot(&wrapped)
+        .map_err(|_| Reply::error("Corrupt stored key slot structure", 500))?;
+    Ok(wrapped)
+}
+
+pub(crate) fn cloud_auth_status_db(db: &Db, key: Option<&str>, session_secret: &str) -> Reply {
+    let signed_in = auth::signed_in(db, key);
+    let who = auth::identity(db, key);
+    let cloud_user = signed_in.then(|| db.username(who.id));
+    let home = db
+        .user_by_id(who.id)
+        .map(|(_, u)| u.home)
+        .unwrap_or_else(|| "/".into());
+    let root_bootstrapped = db.is_root_bootstrapped();
+    let pqc = signed_in.then(|| db.user_pqc_keys(who.id)).flatten();
+    let (user_id, key_version, keyless, ml_kem_1024_pk_b64, ml_dsa_87_pk_b64, pw_wrapped_keys) =
+        if let Some(ref k) = pqc {
+            let pw_slot = if !k.keyless {
+                open_wrapped_slot(
+                    session_secret,
+                    &k.user_id,
+                    pqc_auth::SLOT_PASSWORD,
+                    k.pw_wrapped_at_rest.as_deref(),
+                )
+                .ok()
+            } else {
+                None
+            };
+            (
+                Some(k.user_id.clone()),
+                Some(k.key_version),
+                k.keyless,
+                k.ml_kem_1024_pk_b64.clone(),
+                k.ml_dsa_87_pk_b64.clone(),
+                pw_slot,
+            )
+        } else {
+            (None, None, false, None, None, None)
+        };
+    Reply::ok(json!({
+        "signed_in": signed_in,
+        "cloud_user": cloud_user,
+        "uid": who.id,
+        "gid": who.group,
+        "groups": who.groups,
+        "home": home,
+        "root_bootstrapped": root_bootstrapped,
+        "user_id": user_id,
+        "key_version": key_version,
+        "keyless": keyless,
+        "ml_kem_1024_pk_b64": ml_kem_1024_pk_b64,
+        "ml_dsa_87_pk_b64": ml_dsa_87_pk_b64,
+        "pw_wrapped_keys": pw_wrapped_keys,
+    }))
+}
+
+pub(crate) fn cloud_auth_challenge_db(
+    db: &mut Db,
+    key: Option<&str>,
+    origin: &str,
+    fake_salt_secret: &[u8; 32],
+    body: Value,
+) -> Reply {
     #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ChallengeReq {
+        #[serde(default)]
+        username: String,
+        #[serde(default = "default_login_purpose")]
+        purpose: String,
+        #[serde(default)]
+        action: String,
+    }
+    fn default_login_purpose() -> String {
+        "login".into()
+    }
+    let Ok(req) = serde_json::from_value::<ChallengeReq>(body) else {
+        return Reply::error("Invalid challenge request", 400);
+    };
+    if !matches!(req.purpose.as_str(), "login" | "reauth" | "recovery") {
+        return Reply::error(
+            "Invalid challenge purpose (expected login, reauth, or recovery)",
+            400,
+        );
+    }
+    let now = auth::now();
+    let expires_at = now.saturating_add(auth::AUTH_CHALLENGE_TTL_SECS);
+    let challenge_id = auth::new_challenge_id();
+    let nonce_b64 = auth::random_b64url_32();
+
+    if req.purpose == "reauth" {
+        let who = auth::identity(db, key);
+        if is_guest_id(who.id) {
+            return Reply::error("Sign in to Cloud first", 401);
+        }
+        let caller_name = db.username(who.id);
+        if !req.username.is_empty() && req.username != caller_name {
+            return Reply::error("Reauth challenge username must match signed-in account", 403);
+        }
+        if !valid_reauth_action(&req.action) {
+            return Reply::error("Invalid or missing reauth action", 400);
+        }
+        let Some(pqc) = db.user_pqc_keys(who.id) else {
+            return Reply::error("Account has no enrolled PQC vault keys", 409);
+        };
+        if pqc.keyless || pqc.auth_pk_b64.is_none() || pqc.kdf_json.is_none() {
+            return Reply::error("Account is keyless; enroll vault keys first", 409);
+        }
+        let Ok(kdf) = serde_json::from_str::<pqc_auth::KdfParams>(
+            pqc.kdf_json.as_deref().unwrap_or_default(),
+        ) else {
+            return Reply::error("Stored KDF parameters are corrupt", 500);
+        };
+        db.create_auth_challenge(
+            &crate::db::AuthChallenge {
+                challenge_id: challenge_id.clone(),
+                username: caller_name,
+                user_id: pqc.user_id.clone(),
+                purpose: "reauth".into(),
+                action: req.action,
+                origin: origin.to_owned(),
+                nonce_b64: nonce_b64.clone(),
+                expires_at,
+            },
+            now,
+        );
+        return Reply::ok(json!({
+            "user_id": pqc.user_id,
+            "key_version": pqc.key_version,
+            "kdf": kdf,
+            "challenge_id": challenge_id,
+            "nonce_b64": nonce_b64,
+            "expires_at": expires_at,
+            "keyless": false,
+        }));
+    }
+
+    // `login` or `recovery` — strictly anti-enumerating!
+    let username = req.username.trim().to_owned();
+    if username.is_empty() || username.len() > 64 {
+        return Reply::error("Username is required", 400);
+    }
+    let stored_action = if req.purpose == "recovery" {
+        "recover_unlock"
+    } else {
+        ""
+    };
+    if let Some(u) = db.user(&username)
+        && !u.locked
+        && let Some(pqc) = db.user_pqc_keys(u.id)
+        && !pqc.keyless
+        && pqc.auth_pk_b64.is_some()
+        && let Some(ref kdf_raw) = pqc.kdf_json
+        && let Ok(mut kdf) = serde_json::from_str::<pqc_auth::KdfParams>(kdf_raw)
+    {
+        if req.purpose == "recovery"
+            && let Some(ref rec_salt) = pqc.recovery_salt_b64
+            && !rec_salt.is_empty()
+        {
+            kdf.salt_b64 = rec_salt.clone();
+        }
+        db.create_auth_challenge(
+            &crate::db::AuthChallenge {
+                challenge_id: challenge_id.clone(),
+                username,
+                user_id: pqc.user_id.clone(),
+                purpose: req.purpose,
+                action: stored_action.to_owned(),
+                origin: origin.to_owned(),
+                nonce_b64: nonce_b64.clone(),
+                expires_at,
+            },
+            now,
+        );
+        return Reply::ok(json!({
+            "user_id": pqc.user_id,
+            "key_version": pqc.key_version,
+            "kdf": kdf,
+            "challenge_id": challenge_id,
+            "nonce_b64": nonce_b64,
+            "expires_at": expires_at,
+            "keyless": false,
+        }));
+    }
+
+    // Anti-enumeration synthetic challenge for unknown, locked, or keyless accounts.
+    // Prune expired rows without inserting synthetic rows into `auth_challenges`.
+    db.prune_expired_challenges(now);
+    let (user_id, kdf) = auth::synthetic_challenge_params(fake_salt_secret, &username);
+    Reply::ok(json!({
+        "user_id": user_id,
+        "key_version": 1u32,
+        "kdf": kdf,
+        "challenge_id": challenge_id,
+        "nonce_b64": nonce_b64,
+        "expires_at": expires_at,
+        "keyless": false,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cloud_auth_login_db(
+    db: &mut Db,
+    key: Option<&str>,
+    existing_token: Option<&str>,
+    origin: &str,
+    session_secret: &str,
+    https: bool,
+    body: Value,
+) -> Reply {
+    if let Err(r) = reject_raw_password_field(&body) {
+        return r;
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct Login {
         #[serde(default = "root_user")]
         username: String,
         #[serde(default)]
-        password: String,
+        challenge_id: Option<String>,
+        #[serde(default)]
+        signature_b64: Option<String>,
         #[serde(default)]
         switch: bool,
         #[serde(default)]
@@ -963,75 +1460,333 @@ pub async fn login(
         "root".into()
     }
     let Ok(login) = serde_json::from_value::<Login>(body) else {
-        return Ok(Reply::error("Invalid login request", 400));
+        return Reply::error("Invalid login request", 400);
     };
-    let (who, user, root, sudo) = read(state, {
-        let key = key.clone();
-        let name = login.username.clone();
-        let sudo = login.sudo;
-        move |db| {
-            let sudo = if sudo {
-                auth::elevated(db, key.as_deref(), true).map(|_| ())
-            } else {
-                Ok(())
-            };
-            (
-                auth::identity(db, key.as_deref()),
-                db.user(&name),
-                db.user("root"),
-                sudo,
-            )
-        }
-    })?;
-    // Explicit sudo -u switches only after the caller has authorized sudo.
-    if let Err(message) = sudo {
-        return Ok(denied(&message, &who));
-    }
-    // Run the same KDF for nonexistent users to avoid a username timing oracle.
-    let verified = if login.sudo || login.switch && who.id == 0 {
-        true
-    } else {
-        let Some(account) = user.as_ref().or(root.as_ref()) else {
-            return Ok(Reply::error("Root account is missing", 500));
-        };
-        auth::verify(&login.password, account, env).await?
-    };
-    let Some(user) = user.filter(|u| (!u.locked || who.id == 0 && login.switch) && verified) else {
-        return Ok(Reply::error(
-            "Incorrect username or password, or the account is locked",
-            401,
-        ));
-    };
-    if user.locked {
-        return Ok(Reply::error(
-            "Account is locked; use usermod -U to unlock it first",
-            403,
-        ));
-    }
-    let existing_token = auth::cookie_token(req, auth::COOKIE);
-    run(state, move |db| {
-        // The password verified above must still be the account's, and the account unlocked:
-        // a session issued after a lock would come back when the account is unlocked.
-        if db
-            .user_by_id(user.id)
-            .is_none_or(|(_, u)| u.hash != user.hash || u.locked)
+    let now = auth::now();
+    let who = auth::identity(db, key);
+
+    if login.sudo {
+        if let (Some(ch_id), Some(sig_b64)) =
+            (login.challenge_id.as_deref(), login.signature_b64.as_deref())
         {
-            return Reply::error("Account changed during sign-in; please try again", 409);
+            let sudo_res = cloud_auth_sudo_db(
+                db,
+                key,
+                origin,
+                json!({ "challenge_id": ch_id, "signature_b64": sig_b64 }),
+            );
+            if sudo_res.status != 200 {
+                return sudo_res;
+            }
+        } else if let Err(message) = auth::elevated(db, key, true) {
+            return denied(&message, &who);
         }
-        if user.id == 0 && !login.sudo && crate::tenancy::break_glass_disabled(db) {
+    }
+
+    let bypass_challenge = login.sudo || (login.switch && who.id == 0);
+    if !bypass_challenge {
+        let Some(ch_id) = login.challenge_id.as_deref().filter(|s| !s.is_empty()) else {
+            return Reply::error("challenge_id is required", 400);
+        };
+        let Some(sig_b64) = login.signature_b64.as_deref().filter(|s| !s.is_empty()) else {
+            return Reply::error("signature_b64 is required", 400);
+        };
+        // Atomically consume single-use challenge FIRST; always `.keep()` after consuming
+        // so failed signature / origin / lock checks cannot allow challenge replay.
+        let Some(ch) = db.consume_auth_challenge(ch_id, now) else {
+            return Reply::error("Invalid credentials or expired challenge", 401).keep();
+        };
+        if ch.expires_at <= now
+            || ch.username != login.username
+            || ch.purpose != "login"
+            || ch.origin != origin
+        {
+            return Reply::error("Invalid credentials or expired challenge", 401).keep();
+        }
+        let Ok(sig_bytes) = auth::decode_ml_dsa_sig_b64(sig_b64) else {
+            return Reply::error("Invalid credentials or expired challenge", 401).keep();
+        };
+        let Ok(nonce_bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&ch.nonce_b64)
+        else {
+            return Reply::error("Invalid credentials or expired challenge", 401).keep();
+        };
+        let Some(user) = db.user(&login.username) else {
+            return Reply::error("Invalid credentials or account is locked", 401).keep();
+        };
+        if user.locked {
+            return Reply::error("Invalid credentials or account is locked", 401).keep();
+        }
+        let Some(pqc) = db.user_pqc_keys(user.id) else {
+            return Reply::error("Invalid credentials or account is locked", 401).keep();
+        };
+        if pqc.keyless || pqc.user_id != ch.user_id {
+            return Reply::error("Invalid credentials or account is locked", 401).keep();
+        }
+        let Some(auth_pk_b64) = pqc.auth_pk_b64.as_deref() else {
+            return Reply::error("Invalid credentials or account is locked", 401).keep();
+        };
+        let Ok(auth_pk) =
+            auth::decode_b64url_exact::<{ pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN }>(auth_pk_b64, "auth_pk")
+        else {
+            return Reply::error("Stored auth public key is corrupt", 500).keep();
+        };
+        if !pqc_auth::verify_login_challenge(
+            &auth_pk,
+            origin,
+            &pqc.user_id,
+            &ch.challenge_id,
+            &nonce_bytes,
+            &sig_bytes,
+        ) {
+            return Reply::error("Invalid credentials or account is locked", 401).keep();
+        }
+        if user.id == 0 && crate::tenancy::break_glass_disabled(db) {
             return Reply::error(
                 "Break-glass root cloud sign-in is disabled; sign in with an organization account",
                 403,
-            );
+            )
+            .keep();
         }
-        let (body, token) =
-            auth::renew_or_issue(db, existing_token.as_deref(), key.as_deref(), user.id);
-        Reply::ok(body).cookie(auth::cookie(https, &token, auth::TTL))
+        let pw_wrapped_keys = match open_wrapped_slot(
+            session_secret,
+            &pqc.user_id,
+            pqc_auth::SLOT_PASSWORD,
+            pqc.pw_wrapped_at_rest.as_deref(),
+        ) {
+            Ok(w) => w,
+            Err(r) => return r.keep(),
+        };
+        let (mut reply_body, token) = auth::renew_or_issue(db, existing_token, key, user.id);
+        let sess_key = auth::token_hash(&token);
+        let _ = db.ensure_session_unlock_share(&sess_key, now);
+        if let Some(obj) = reply_body.as_object_mut() {
+            obj.insert("signed_in".into(), json!(true));
+            obj.insert("cloud_user".into(), json!(login.username));
+            obj.insert("user_id".into(), json!(pqc.user_id));
+            obj.insert("key_version".into(), json!(pqc.key_version));
+            obj.insert("keyless".into(), json!(false));
+            obj.insert("ml_kem_1024_pk_b64".into(), json!(pqc.ml_kem_1024_pk_b64));
+            obj.insert("ml_dsa_87_pk_b64".into(), json!(pqc.ml_dsa_87_pk_b64));
+            obj.insert("pw_wrapped_keys".into(), json!(pw_wrapped_keys));
+        }
+        return Reply::ok(reply_body).cookie(auth::cookie(https, &token, auth::TTL));
+    }
+
+    // Elevated sudo or root switch path.
+    let Some(user) = db.user(&login.username) else {
+        return Reply::error("Account does not exist", 404);
+    };
+    if user.locked {
+        return Reply::error(
+            "Account is locked; use usermod -U to unlock it first",
+            403,
+        );
+    }
+    if user.id == 0 && !login.sudo && crate::tenancy::break_glass_disabled(db) {
+        return Reply::error(
+            "Break-glass root cloud sign-in is disabled; sign in with an organization account",
+            403,
+        );
+    }
+    let (mut reply_body, token) = auth::renew_or_issue(db, existing_token, key, user.id);
+    let sess_key = auth::token_hash(&token);
+    let _ = db.ensure_session_unlock_share(&sess_key, now);
+    let pqc = db.user_pqc_keys(user.id);
+    if let Some(obj) = reply_body.as_object_mut() {
+        obj.insert("signed_in".into(), json!(true));
+        obj.insert("cloud_user".into(), json!(login.username));
+        if let Some(k) = pqc {
+            obj.insert("user_id".into(), json!(k.user_id));
+            obj.insert("key_version".into(), json!(k.key_version));
+            obj.insert("keyless".into(), json!(k.keyless));
+            obj.insert("ml_kem_1024_pk_b64".into(), json!(k.ml_kem_1024_pk_b64));
+            obj.insert("ml_dsa_87_pk_b64".into(), json!(k.ml_dsa_87_pk_b64));
+        }
+    }
+    Reply::ok(reply_body).cookie(auth::cookie(https, &token, auth::TTL))
+}
+
+pub async fn login(
+    req: &Request,
+    env: &Env,
+    state: &State,
+    key: Option<String>,
+    https: bool,
+    origin: &str,
+    body: Value,
+) -> Result<Reply> {
+    if auth::limited(req, env, "login").await? {
+        return Ok(Reply::error(
+            "Too many attempts; please try again later",
+            429,
+        ));
+    }
+    let existing_token = auth::cookie_token(req, auth::COOKIE);
+    let session_secret = env.secret("SESSION_SECRET")?.to_string();
+    let origin = origin.to_owned();
+    run(state, move |db| {
+        cloud_auth_login_db(
+            db,
+            key.as_deref(),
+            existing_token.as_deref(),
+            &origin,
+            &session_secret,
+            https,
+            body,
+        )
     })
 }
 
 /// The most cloud accounts guests may self-register, all told.
 const REGISTERED_MAX: usize = 1000;
+
+pub(crate) fn cloud_auth_register_db(
+    db: &mut Db,
+    key: Option<&str>,
+    session_secret: &str,
+    https: bool,
+    body: Value,
+) -> Reply {
+    if let Err(r) = reject_raw_password_field(&body) {
+        return r;
+    }
+    if !is_guest_id(auth::identity(db, key).id) {
+        return Reply::error(
+            "Registration requires a signed-out guest session",
+            409,
+        );
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Register {
+        username: String,
+        user_id: String,
+        kdf: pqc_auth::KdfParams,
+        auth_pk_b64: String,
+        recovery_pk_b64: String,
+        ml_kem_1024_pk_b64: String,
+        ml_dsa_87_pk_b64: String,
+        pw_wrapped_keys: pqc_auth::WrappedKeySlot,
+        recovery_wrapped_keys: pqc_auth::WrappedKeySlot,
+        #[serde(default)]
+        create_home: bool,
+    }
+    let Ok(wanted) = serde_json::from_value::<Register>(body) else {
+        return Reply::error("Invalid account registration request", 400);
+    };
+    let name = wanted.username;
+    if !valid_name(&name) {
+        return Reply::error(
+            "Username is invalid (start with a lowercase letter; up to 32 lowercase letters, digits, underscores, or hyphens)",
+            400,
+        );
+    }
+    if !auth::valid_standard_user_id(&wanted.user_id) {
+        return Reply::error(
+            "Invalid user_id format (expected u-<32 lowercase hex>)",
+            400,
+        );
+    }
+    let sealed = match validate_and_seal_enrollment(
+        session_secret,
+        &wanted.user_id,
+        1,
+        &wanted.kdf,
+        &wanted.auth_pk_b64,
+        &wanted.recovery_pk_b64,
+        &wanted.ml_kem_1024_pk_b64,
+        &wanted.ml_dsa_87_pk_b64,
+        &wanted.pw_wrapped_keys,
+        &wanted.recovery_wrapped_keys,
+    ) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+
+    if db.user(&name).is_some() || db.group(&name).is_some() {
+        return Reply::error("Username already exists", 409);
+    }
+    if db.user_pqc_keys_by_user_id(&wanted.user_id).is_some() {
+        return Reply::error("user_id is already registered", 409);
+    }
+    if db.node(GUEST_HOME).is_none_or(|n| !n.directory) {
+        return Reply::error(
+            "There is no /guest for homes; ask root to make it",
+            503,
+        );
+    }
+    if db
+        .users()
+        .iter()
+        .filter(|(_, u)| u.home.starts_with(&format!("{GUEST_HOME}/")))
+        .count()
+        >= REGISTERED_MAX
+    {
+        return Reply::error("Guests have made as many accounts as they may", 503);
+    }
+    if db.node(&format!("{GUEST_HOME}/{name}")).is_some() {
+        return Reply::error("Something with that name is already in /guest", 409);
+    }
+
+    let now = auth::now();
+    let home = format!("{GUEST_HOME}/{name}");
+    let gid = db.next_id(Id::Group);
+    db.set_group(&name, gid);
+    let uid = db.next_id(Id::User);
+    db.set_user(
+        &name,
+        &User {
+            id: uid,
+            group: gid,
+            groups: [GUEST].into(),
+            home: home.clone(),
+            locked: false,
+            salt: String::new(),
+            hash: String::new(),
+        },
+    );
+    db.set_user_pqc_keys(&crate::db::UserPqcKeys {
+        uid,
+        user_id: wanted.user_id.clone(),
+        key_version: 1,
+        kdf_json: Some(sealed.kdf_json),
+        recovery_salt_b64: Some(sealed.recovery_salt_b64),
+        auth_pk_b64: Some(wanted.auth_pk_b64),
+        recovery_pk_b64: Some(wanted.recovery_pk_b64),
+        ml_kem_1024_pk_b64: Some(wanted.ml_kem_1024_pk_b64.clone()),
+        ml_dsa_87_pk_b64: Some(wanted.ml_dsa_87_pk_b64.clone()),
+        pw_wrapped_at_rest: Some(sealed.pw_wrapped_at_rest),
+        recovery_wrapped_at_rest: Some(sealed.recovery_wrapped_at_rest),
+        keyless: false,
+        updated_at: now,
+    });
+    let profile = crate::iam::ensure_oslogin_profile(db, uid);
+    let (home_uid, home_gid) = profile
+        .as_ref()
+        .map(|p| (p.posix_uid, p.posix_gid))
+        .unwrap_or((uid, gid));
+    if wanted.create_home {
+        db.set_node(&home, &Node::directory(home_uid, home_gid, 0o700));
+    }
+    let (mut reply_body, token) = auth::issue(db, key, uid);
+    let sess_key = auth::token_hash(&token);
+    let _ = db.ensure_session_unlock_share(&sess_key, now);
+    if let Some(obj) = reply_body.as_object_mut() {
+        obj.insert("signed_in".into(), json!(true));
+        obj.insert("cloud_user".into(), json!(name));
+        obj.insert("home".into(), json!(home));
+        obj.insert("created_home".into(), json!(wanted.create_home));
+        obj.insert("user_id".into(), json!(wanted.user_id));
+        obj.insert("key_version".into(), json!(1u32));
+        obj.insert("keyless".into(), json!(false));
+        obj.insert("ml_kem_1024_pk_b64".into(), json!(wanted.ml_kem_1024_pk_b64));
+        obj.insert("ml_dsa_87_pk_b64".into(), json!(wanted.ml_dsa_87_pk_b64));
+        obj.insert("pw_wrapped_keys".into(), json!(wanted.pw_wrapped_keys));
+    }
+    Reply::ok(reply_body)
+        .status(201)
+        .cookie(auth::cookie(https, &token, auth::TTL))
+}
 
 /// Cloud account self-registration (`/api/cloud-auth/register`).
 pub async fn register(
@@ -1042,129 +1797,971 @@ pub async fn register(
     https: bool,
     body: Value,
 ) -> Result<Reply> {
-    let who = read(state, {
-        let key = key.clone();
-        move |db| auth::identity(db, key.as_deref())
-    })?;
-    if !is_guest_id(who.id) {
-        return Ok(Reply::error(
-            "useradd NAME makes an account for one who is signed out; signed in, use sudo useradd",
-            409,
-        ));
-    }
     if auth::limited(req, env, "register").await? {
         return Ok(Reply::error(
             "Too many attempts; please try again later",
             429,
         ));
     }
-    #[derive(Deserialize)]
-    struct Register {
-        username: String,
-        password: String,
-        /// One shorter than 12 characters is meant (useradd --short-password).
-        #[serde(default)]
-        short_password: bool,
-        /// Its home, /guest/NAME, is made too (useradd -m).
-        #[serde(default)]
-        create_home: bool,
-    }
-    let Ok(wanted) = serde_json::from_value::<Register>(body) else {
-        return Ok(Reply::error("Invalid account request", 400));
-    };
-    let name = wanted.username;
-    if !valid_name(&name) {
-        return Ok(Reply::error(
-            "Username is invalid (start with a lowercase letter; up to 32 lowercase letters, digits, underscores, or hyphens)",
-            400,
-        ));
-    }
-    if wanted.password.is_empty() || wanted.password.len() > 512 {
-        return Ok(Reply::error(
-            "The password cannot be empty and must not exceed 512 bytes",
-            400,
-        ));
-    }
-    if !wanted.short_password && !auth::password_valid(&wanted.password) {
-        return Ok(Reply::error(
-            "Use at least 12 characters; useradd --short-password allows a short password",
-            400,
-        ));
-    }
-    let create_home = wanted.create_home;
-    // Refused before the slow hash, and again in the transaction that makes it.
-    let taken = |db: &Db, name: &str| {
-        if db.user(name).is_some() || db.group(name).is_some() {
-            Some(Reply::error("Username already exists", 409))
-        } else if db.node(GUEST_HOME).is_none_or(|n| !n.directory) {
-            Some(Reply::error(
-                "There is no /guest for homes; ask root to make it",
-                503,
-            ))
-        } else if db
-            .users()
-            .iter()
-            .filter(|(_, u)| u.home.starts_with(&format!("{GUEST_HOME}/")))
-            .count()
-            >= REGISTERED_MAX
-        {
-            Some(Reply::error(
-                "Guests have made as many accounts as they may",
-                503,
-            ))
-        } else {
-            db.node(&format!("{GUEST_HOME}/{name}"))
-                .map(|_| Reply::error("Something with that name is already in /guest", 409))
-        }
-    };
-    if let Some(reply) = read(state, {
-        let name = name.clone();
-        move |db| taken(db, &name)
-    })? {
-        return Ok(reply);
-    }
-    let salt = auth::random_token();
-    let hash = auth::hash(&wanted.password, &salt, env).await?;
+    let session_secret = env.secret("SESSION_SECRET")?.to_string();
     run(state, move |db| {
-        if !is_guest_id(auth::identity(db, key.as_deref()).id) {
-            return Reply::error("Signed in meanwhile; please try again", 409);
-        }
-        if let Some(reply) = taken(db, &name) {
-            return reply;
-        }
-        let home = format!("{GUEST_HOME}/{name}");
-        let gid = db.next_id(Id::Group);
-        db.set_group(&name, gid);
-        let uid = db.next_id(Id::User);
-        db.set_user(
-            &name,
-            &User {
-                id: uid,
-                group: gid,
-                groups: [GUEST].into(),
-                home: home.clone(),
-                locked: false,
-                salt,
-                hash,
-            },
-        );
-        // Provision OS Login profile and create home owned by the canonical OS Login POSIX UID/GID
-        // so CloudFS mounts (`authorize_sysroot`) can immediately access the new user's home.
-        let profile = crate::iam::ensure_oslogin_profile(db, uid);
-        let (home_uid, home_gid) = profile
-            .as_ref()
-            .map(|p| (p.posix_uid, p.posix_gid))
-            .unwrap_or((uid, gid));
-        if create_home {
-            db.set_node(&home, &Node::directory(home_uid, home_gid, 0o700));
-        }
-        let (mut body, token) = auth::issue(db, key.as_deref(), uid);
-        body["home"] = json!(home);
-        body["created_home"] = json!(create_home);
-        Reply::ok(body)
-            .status(201)
-            .cookie(auth::cookie(https, &token, auth::TTL))
+        cloud_auth_register_db(db, key.as_deref(), &session_secret, https, body)
     })
+}
+
+pub(crate) fn cloud_auth_bootstrap_root_db(
+    db: &mut Db,
+    key: Option<&str>,
+    admin_password: &str,
+    session_secret: &str,
+    https: bool,
+    body: Value,
+) -> Reply {
+    if let Err(r) = reject_raw_password_field(&body) {
+        return r;
+    }
+    if db.is_root_bootstrapped() {
+        return Reply::error("Root account is already bootstrapped", 409);
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct BootstrapRootReq {
+        bootstrap_secret: String,
+        user_id: String,
+        kdf: pqc_auth::KdfParams,
+        auth_pk_b64: String,
+        recovery_pk_b64: String,
+        ml_kem_1024_pk_b64: String,
+        ml_dsa_87_pk_b64: String,
+        pw_wrapped_keys: pqc_auth::WrappedKeySlot,
+        recovery_wrapped_keys: pqc_auth::WrappedKeySlot,
+    }
+    let Ok(req) = serde_json::from_value::<BootstrapRootReq>(body) else {
+        return Reply::error("Invalid root bootstrap request", 400);
+    };
+    if admin_password.is_empty()
+        || !auth::ct_eq_secret(req.bootstrap_secret.as_bytes(), admin_password.as_bytes())
+    {
+        return Reply::error("Invalid bootstrap_secret", 401);
+    }
+    if req.user_id != auth::ROOT_USER_ID {
+        return Reply::error(
+            "Root bootstrap requires user_id = u-root-0000000000000000000000000000",
+            400,
+        );
+    }
+    let Some(root_user) = db.user("root") else {
+        return Reply::error("Root account is missing", 500);
+    };
+    if root_user.id != 0 || root_user.locked {
+        return Reply::error("Root account is locked or unavailable", 403);
+    }
+    let sealed = match validate_and_seal_enrollment(
+        session_secret,
+        auth::ROOT_USER_ID,
+        1,
+        &req.kdf,
+        &req.auth_pk_b64,
+        &req.recovery_pk_b64,
+        &req.ml_kem_1024_pk_b64,
+        &req.ml_dsa_87_pk_b64,
+        &req.pw_wrapped_keys,
+        &req.recovery_wrapped_keys,
+    ) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let now = auth::now();
+    db.set_user_pqc_keys(&crate::db::UserPqcKeys {
+        uid: 0,
+        user_id: auth::ROOT_USER_ID.to_owned(),
+        key_version: 1,
+        kdf_json: Some(sealed.kdf_json),
+        recovery_salt_b64: Some(sealed.recovery_salt_b64),
+        auth_pk_b64: Some(req.auth_pk_b64),
+        recovery_pk_b64: Some(req.recovery_pk_b64),
+        ml_kem_1024_pk_b64: Some(req.ml_kem_1024_pk_b64.clone()),
+        ml_dsa_87_pk_b64: Some(req.ml_dsa_87_pk_b64.clone()),
+        pw_wrapped_at_rest: Some(sealed.pw_wrapped_at_rest),
+        recovery_wrapped_at_rest: Some(sealed.recovery_wrapped_at_rest),
+        keyless: false,
+        updated_at: now,
+    });
+    let (mut reply_body, token) = auth::issue(db, key, 0);
+    let sess_key = auth::token_hash(&token);
+    let _ = db.ensure_session_unlock_share(&sess_key, now);
+    if let Some(obj) = reply_body.as_object_mut() {
+        obj.insert("signed_in".into(), json!(true));
+        obj.insert("cloud_user".into(), json!("root"));
+        obj.insert("root_bootstrapped".into(), json!(true));
+        obj.insert("user_id".into(), json!(auth::ROOT_USER_ID));
+        obj.insert("key_version".into(), json!(1u32));
+        obj.insert("keyless".into(), json!(false));
+        obj.insert("ml_kem_1024_pk_b64".into(), json!(req.ml_kem_1024_pk_b64));
+        obj.insert("ml_dsa_87_pk_b64".into(), json!(req.ml_dsa_87_pk_b64));
+        obj.insert("pw_wrapped_keys".into(), json!(req.pw_wrapped_keys));
+    }
+    Reply::ok(reply_body).cookie(auth::cookie(https, &token, auth::TTL))
+}
+
+pub(crate) fn cloud_auth_enroll_vault_db(
+    db: &mut Db,
+    key: Option<&str>,
+    session_secret: &str,
+    body: Value,
+) -> Reply {
+    if let Err(r) = reject_raw_password_field(&body) {
+        return r;
+    }
+    let Some(sess_key) = key.filter(|k| auth::signed_in(db, Some(k))) else {
+        return Reply::error("Sign in to Cloud first", 401);
+    };
+    let who = auth::identity(db, Some(sess_key));
+    if is_guest_id(who.id) {
+        return Reply::error("Sign in to Cloud first", 401);
+    }
+    let now = auth::now();
+    let existing = db.user_pqc_keys(who.id);
+    if existing.as_ref().is_some_and(|k| !k.keyless) {
+        return Reply::error("Vault keys are already enrolled for this account", 409);
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct EnrollVaultReq {
+        #[serde(default)]
+        user_id: Option<String>,
+        kdf: pqc_auth::KdfParams,
+        auth_pk_b64: String,
+        recovery_pk_b64: String,
+        ml_kem_1024_pk_b64: String,
+        ml_dsa_87_pk_b64: String,
+        pw_wrapped_keys: pqc_auth::WrappedKeySlot,
+        recovery_wrapped_keys: pqc_auth::WrappedKeySlot,
+    }
+    let Ok(req) = serde_json::from_value::<EnrollVaultReq>(body) else {
+        return Reply::error("Invalid vault enrollment request", 400);
+    };
+    let assigned_user_id = existing
+        .map(|k| k.user_id)
+        .unwrap_or_else(|| {
+            if who.id == 0 {
+                auth::ROOT_USER_ID.to_owned()
+            } else {
+                auth::new_user_id()
+            }
+        });
+    if let Some(ref sent_uid) = req.user_id
+        && sent_uid != &assigned_user_id
+    {
+        return Reply::error("user_id does not match assigned immutable user_id", 400);
+    }
+    let sealed = match validate_and_seal_enrollment(
+        session_secret,
+        &assigned_user_id,
+        1,
+        &req.kdf,
+        &req.auth_pk_b64,
+        &req.recovery_pk_b64,
+        &req.ml_kem_1024_pk_b64,
+        &req.ml_dsa_87_pk_b64,
+        &req.pw_wrapped_keys,
+        &req.recovery_wrapped_keys,
+    ) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    db.set_user_pqc_keys(&crate::db::UserPqcKeys {
+        uid: who.id,
+        user_id: assigned_user_id.clone(),
+        key_version: 1,
+        kdf_json: Some(sealed.kdf_json),
+        recovery_salt_b64: Some(sealed.recovery_salt_b64),
+        auth_pk_b64: Some(req.auth_pk_b64),
+        recovery_pk_b64: Some(req.recovery_pk_b64),
+        ml_kem_1024_pk_b64: Some(req.ml_kem_1024_pk_b64.clone()),
+        ml_dsa_87_pk_b64: Some(req.ml_dsa_87_pk_b64.clone()),
+        pw_wrapped_at_rest: Some(sealed.pw_wrapped_at_rest),
+        recovery_wrapped_at_rest: Some(sealed.recovery_wrapped_at_rest),
+        keyless: false,
+        updated_at: now,
+    });
+    let _ = db.ensure_session_unlock_share(sess_key, now);
+    Reply::ok(json!({
+        "ok": true,
+        "user_id": assigned_user_id,
+        "key_version": 1u32,
+        "keyless": false,
+        "ml_kem_1024_pk_b64": req.ml_kem_1024_pk_b64,
+        "ml_dsa_87_pk_b64": req.ml_dsa_87_pk_b64,
+        "pw_wrapped_keys": req.pw_wrapped_keys,
+    }))
+}
+
+pub(crate) fn cloud_auth_unlock_share_post_db(
+    db: &mut Db,
+    key: Option<&str>,
+    session_secret: &str,
+    create: bool,
+) -> Reply {
+    let now = auth::now();
+    let Some(sess_key) = key.filter(|k| auth::signed_in(db, Some(k))) else {
+        return Reply::error("Sign in to Cloud first", 401);
+    };
+    let who = auth::identity(db, Some(sess_key));
+    if is_guest_id(who.id) {
+        return Reply::error("Sign in to Cloud first", 401);
+    }
+    let Some(pqc) = db.user_pqc_keys(who.id) else {
+        return Reply::error("Account has no enrolled PQC vault keys", 409);
+    };
+    if pqc.keyless {
+        return Reply::error("Account is keyless; enroll vault keys first", 409);
+    }
+    let unlock_share_b64 = match db.session_unlock_share(sess_key, now) {
+        Some(share) => share,
+        None if create => {
+            let fresh = auth::random_b64url_32();
+            db.set_session_unlock_share(sess_key, Some(&fresh));
+            fresh
+        }
+        None => {
+            return Reply::error("Unlock share cleared for this session", 404);
+        }
+    };
+    let pw_wrapped_keys = match open_wrapped_slot(
+        session_secret,
+        &pqc.user_id,
+        pqc_auth::SLOT_PASSWORD,
+        pqc.pw_wrapped_at_rest.as_deref(),
+    ) {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    Reply::ok(json!({
+        "unlock_share_b64": unlock_share_b64,
+        "session_id": sess_key,
+        "user_id": pqc.user_id,
+        "key_version": pqc.key_version,
+        "ml_kem_1024_pk_b64": pqc.ml_kem_1024_pk_b64,
+        "ml_dsa_87_pk_b64": pqc.ml_dsa_87_pk_b64,
+        "pw_wrapped_keys": pw_wrapped_keys,
+    }))
+}
+
+pub(crate) fn cloud_auth_unlock_share_delete_db(db: &mut Db, key: Option<&str>) -> Reply {
+    let Some(sess_key) = key.filter(|k| auth::signed_in(db, Some(k))) else {
+        return Reply::error("Sign in to Cloud first", 401);
+    };
+    let who = auth::identity(db, Some(sess_key));
+    if is_guest_id(who.id) {
+        return Reply::error("Sign in to Cloud first", 401);
+    }
+    db.set_session_unlock_share(sess_key, None);
+    Reply::ok(json!({ "ok": true, "cleared": true }))
+}
+
+pub(crate) fn cloud_auth_recover_unlock_db(
+    db: &mut Db,
+    origin: &str,
+    session_secret: &str,
+    body: Value,
+) -> Reply {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RecoverUnlockReq {
+        username: String,
+        challenge_id: String,
+        signature_b64: String,
+    }
+    let Ok(req) = serde_json::from_value::<RecoverUnlockReq>(body) else {
+        return Reply::error("Invalid recovery unlock request", 400);
+    };
+    let now = auth::now();
+    let Some(ch) = db.consume_auth_challenge(&req.challenge_id, now) else {
+        return Reply::error("Invalid or expired recovery challenge", 401).keep();
+    };
+    if ch.expires_at <= now
+        || ch.username != req.username
+        || ch.purpose != "recovery"
+        || ch.action != "recover_unlock"
+        || ch.origin != origin
+    {
+        return Reply::error("Invalid or expired recovery challenge", 401).keep();
+    }
+    let Ok(sig_bytes) = auth::decode_ml_dsa_sig_b64(&req.signature_b64) else {
+        return Reply::error("Invalid recovery signature", 401).keep();
+    };
+    let Ok(nonce_bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&ch.nonce_b64)
+    else {
+        return Reply::error("Invalid recovery challenge nonce", 401).keep();
+    };
+    let Some(user) = db.user(&req.username) else {
+        return Reply::error("Invalid or expired recovery challenge", 401).keep();
+    };
+    if user.locked {
+        return Reply::error("Account is locked", 403).keep();
+    }
+    let Some(pqc) = db.user_pqc_keys(user.id) else {
+        return Reply::error("Invalid or expired recovery challenge", 401).keep();
+    };
+    if pqc.keyless || pqc.user_id != ch.user_id {
+        return Reply::error("Invalid or expired recovery challenge", 401).keep();
+    }
+    let Some(rec_pk_b64) = pqc.recovery_pk_b64.as_deref() else {
+        return Reply::error("Invalid or expired recovery challenge", 401).keep();
+    };
+    let Ok(rec_pk) =
+        auth::decode_b64url_exact::<{ pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN }>(rec_pk_b64, "recovery_pk")
+    else {
+        return Reply::error("Stored recovery public key is corrupt", 500).keep();
+    };
+    let empty_hash = pqc_auth::sha384(b"");
+    if !pqc_auth::verify_reauth_challenge(
+        &rec_pk,
+        origin,
+        &pqc.user_id,
+        "recover_unlock",
+        &ch.challenge_id,
+        &nonce_bytes,
+        &empty_hash,
+        &sig_bytes,
+    ) {
+        return Reply::error("Invalid recovery signature", 401).keep();
+    }
+    let recovery_wrapped_keys = match open_wrapped_slot(
+        session_secret,
+        &pqc.user_id,
+        pqc_auth::SLOT_RECOVERY,
+        pqc.recovery_wrapped_at_rest.as_deref(),
+    ) {
+        Ok(w) => w,
+        Err(r) => return r.keep(),
+    };
+    let next_challenge_id = auth::new_challenge_id();
+    let next_nonce_b64 = auth::random_b64url_32();
+    let expires_at = now.saturating_add(auth::AUTH_CHALLENGE_TTL_SECS);
+    db.create_auth_challenge(
+        &crate::db::AuthChallenge {
+            challenge_id: next_challenge_id.clone(),
+            username: req.username,
+            user_id: pqc.user_id,
+            purpose: "recovery_commit".into(),
+            action: "recover_commit".into(),
+            origin: origin.to_owned(),
+            nonce_b64: next_nonce_b64.clone(),
+            expires_at,
+        },
+        now,
+    );
+    Reply::ok(json!({
+        "recovery_wrapped_keys": recovery_wrapped_keys,
+        "ml_kem_1024_pk_b64": pqc.ml_kem_1024_pk_b64,
+        "ml_dsa_87_pk_b64": pqc.ml_dsa_87_pk_b64,
+        "key_version": pqc.key_version,
+        "next_challenge_id": next_challenge_id,
+        "next_nonce_b64": next_nonce_b64,
+        "expires_at": expires_at,
+    }))
+}
+
+pub(crate) fn cloud_auth_recover_commit_db(
+    db: &mut Db,
+    origin: &str,
+    session_secret: &str,
+    body: Value,
+) -> Reply {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RecoverCommitReq {
+        username: String,
+        challenge_id: String,
+        signature_b64: String,
+        new_kdf: pqc_auth::KdfParams,
+        new_auth_pk_b64: String,
+        new_pw_wrapped_keys: pqc_auth::WrappedKeySlot,
+    }
+    let Ok(req) = serde_json::from_value::<RecoverCommitReq>(body) else {
+        return Reply::error("Invalid recovery commit request", 400);
+    };
+    if let Err(e) = pqc_auth::validate_kdf_params(&req.new_kdf) {
+        return Reply::error(&e, 400);
+    }
+    let new_auth_pk = match auth::decode_b64url_exact::<{ pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN }>(
+        &req.new_auth_pk_b64,
+        "new_auth_pk",
+    ) {
+        Ok(pk) => pk,
+        Err(e) => return Reply::error(&e, 400),
+    };
+    let new_auth_pk_sha384 = match pqc_auth::hash_auth_pk(&new_auth_pk) {
+        Ok(h) => h,
+        Err(e) => return Reply::error(&e, 400),
+    };
+    let new_pw_wrapped_sha384 = match pqc_auth::hash_wrapped_key_slot(&req.new_pw_wrapped_keys) {
+        Ok(h) => h,
+        Err(e) => return Reply::error(&e, 400),
+    };
+
+    let now = auth::now();
+    let Some(ch) = db.consume_auth_challenge(&req.challenge_id, now) else {
+        return Reply::error("Invalid or expired recovery commit challenge", 401).keep();
+    };
+    if ch.expires_at <= now
+        || ch.username != req.username
+        || ch.purpose != "recovery_commit"
+        || ch.origin != origin
+    {
+        return Reply::error("Invalid or expired recovery commit challenge", 401).keep();
+    }
+    let Ok(sig_bytes) = auth::decode_ml_dsa_sig_b64(&req.signature_b64) else {
+        return Reply::error("Invalid recovery commit signature", 401).keep();
+    };
+    let Ok(nonce_bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&ch.nonce_b64)
+    else {
+        return Reply::error("Invalid recovery commit nonce", 401).keep();
+    };
+    let Some(user) = db.user(&req.username) else {
+        return Reply::error("Invalid or expired recovery commit challenge", 401).keep();
+    };
+    if user.locked {
+        return Reply::error("Account is locked", 403).keep();
+    }
+    let Some(mut pqc) = db.user_pqc_keys(user.id) else {
+        return Reply::error("Invalid or expired recovery commit challenge", 401).keep();
+    };
+    if pqc.keyless || pqc.user_id != ch.user_id {
+        return Reply::error("Invalid or expired recovery commit challenge", 401).keep();
+    }
+    if req.new_pw_wrapped_keys.key_version != pqc.key_version {
+        return Reply::error("new_pw_wrapped_keys.key_version mismatch", 400).keep();
+    }
+    if pqc.recovery_pk_b64.as_deref() == Some(req.new_auth_pk_b64.as_str()) {
+        return Reply::error("new_auth_pk_b64 must differ from recovery_pk_b64", 400).keep();
+    }
+    let Some(rec_pk_b64) = pqc.recovery_pk_b64.as_deref() else {
+        return Reply::error("Invalid or expired recovery commit challenge", 401).keep();
+    };
+    let Ok(rec_pk) =
+        auth::decode_b64url_exact::<{ pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN }>(rec_pk_b64, "recovery_pk")
+    else {
+        return Reply::error("Stored recovery public key is corrupt", 500).keep();
+    };
+    if !pqc_auth::verify_recovery_challenge(
+        &rec_pk,
+        origin,
+        &pqc.user_id,
+        &ch.challenge_id,
+        &nonce_bytes,
+        &new_auth_pk_sha384,
+        &new_pw_wrapped_sha384,
+        &sig_bytes,
+    ) {
+        return Reply::error("Invalid recovery commit signature", 401).keep();
+    }
+    let Ok(new_kdf_json) = serde_json::to_string(&req.new_kdf) else {
+        return Reply::error("Failed to serialize KDF params", 500).keep();
+    };
+    let Ok(new_pw_json) = serde_json::to_vec(&req.new_pw_wrapped_keys) else {
+        return Reply::error("Failed to serialize wrapped slot", 500).keep();
+    };
+    let Ok(new_pw_sealed) = pqc_auth::seal_at_rest(
+        session_secret.as_bytes(),
+        &pqc.user_id,
+        pqc_auth::SLOT_PASSWORD,
+        &new_pw_json,
+    ) else {
+        return Reply::error("Failed to seal new password key slot", 500).keep();
+    };
+    // Preserve `recovery_salt_b64` so the user's recovery key continues working across resets!
+    if pqc.recovery_salt_b64.is_none() {
+        pqc.recovery_salt_b64 = pqc
+            .kdf_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<pqc_auth::KdfParams>(s).ok())
+            .map(|k| k.salt_b64);
+    }
+    pqc.kdf_json = Some(new_kdf_json);
+    pqc.auth_pk_b64 = Some(req.new_auth_pk_b64);
+    pqc.pw_wrapped_at_rest = Some(new_pw_sealed);
+    pqc.updated_at = now;
+    db.set_user_pqc_keys(&pqc);
+    // Invalidate ALL sessions, unlock shares, and active credentials for this user!
+    db.delete_sessions(user.id);
+    Reply::ok(json!({ "ok": true }))
+}
+
+pub(crate) fn cloud_auth_password_db(
+    db: &mut Db,
+    key: Option<&str>,
+    origin: &str,
+    session_secret: &str,
+    https: bool,
+    body: Value,
+) -> Reply {
+    if let Err(r) = reject_raw_password_field(&body) {
+        return r;
+    }
+    let Some(sess_key) = key.filter(|k| auth::signed_in(db, Some(k))) else {
+        return Reply::error("Sign in to Cloud first", 401);
+    };
+    let who = auth::identity(db, Some(sess_key));
+    if is_guest_id(who.id) {
+        return Reply::error("Sign in to Cloud first", 401);
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ChangePasswordReq {
+        challenge_id: String,
+        signature_b64: String,
+        new_kdf: pqc_auth::KdfParams,
+        new_auth_pk_b64: String,
+        new_pw_wrapped_keys: pqc_auth::WrappedKeySlot,
+    }
+    let Ok(req) = serde_json::from_value::<ChangePasswordReq>(body) else {
+        return Reply::error("Invalid password change request", 400);
+    };
+    if let Err(e) = pqc_auth::validate_kdf_params(&req.new_kdf) {
+        return Reply::error(&e, 400);
+    }
+    let new_auth_pk = match auth::decode_b64url_exact::<{ pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN }>(
+        &req.new_auth_pk_b64,
+        "new_auth_pk",
+    ) {
+        Ok(pk) => pk,
+        Err(e) => return Reply::error(&e, 400),
+    };
+    let payload_sha384 = match auth::password_change_payload_sha384(&new_auth_pk, &req.new_pw_wrapped_keys) {
+        Ok(h) => h,
+        Err(e) => return Reply::error(&e, 400),
+    };
+
+    let now = auth::now();
+    let Some(ch) = db.consume_auth_challenge(&req.challenge_id, now) else {
+        return Reply::error("Invalid or expired reauth challenge", 401).keep();
+    };
+    let caller_name = db.username(who.id);
+    if ch.expires_at <= now
+        || ch.username != caller_name
+        || ch.purpose != "reauth"
+        || ch.action != "change_password"
+        || ch.origin != origin
+    {
+        return Reply::error("Invalid or expired reauth challenge", 401).keep();
+    }
+    let Ok(sig_bytes) = auth::decode_ml_dsa_sig_b64(&req.signature_b64) else {
+        return Reply::error("Invalid reauth signature", 401).keep();
+    };
+    let Ok(nonce_bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&ch.nonce_b64)
+    else {
+        return Reply::error("Invalid reauth nonce", 401).keep();
+    };
+    let Some(mut pqc) = db.user_pqc_keys(who.id) else {
+        return Reply::error("Account has no enrolled PQC vault keys", 409).keep();
+    };
+    if pqc.keyless || pqc.user_id != ch.user_id {
+        return Reply::error("Account has no enrolled PQC vault keys", 409).keep();
+    }
+    if req.new_pw_wrapped_keys.key_version != pqc.key_version {
+        return Reply::error("new_pw_wrapped_keys.key_version mismatch", 400).keep();
+    }
+    if pqc.recovery_pk_b64.as_deref() == Some(req.new_auth_pk_b64.as_str()) {
+        return Reply::error("new_auth_pk_b64 must differ from recovery_pk_b64", 400).keep();
+    }
+    let Some(cur_auth_pk_b64) = pqc.auth_pk_b64.as_deref() else {
+        return Reply::error("Account has no enrolled auth key", 409).keep();
+    };
+    let Ok(cur_auth_pk) = auth::decode_b64url_exact::<{ pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN }>(
+        cur_auth_pk_b64,
+        "auth_pk",
+    ) else {
+        return Reply::error("Stored auth public key is corrupt", 500).keep();
+    };
+    if !pqc_auth::verify_reauth_challenge(
+        &cur_auth_pk,
+        origin,
+        &pqc.user_id,
+        "change_password",
+        &ch.challenge_id,
+        &nonce_bytes,
+        &payload_sha384,
+        &sig_bytes,
+    ) {
+        return Reply::error("Invalid reauth signature", 401).keep();
+    }
+    let Ok(new_kdf_json) = serde_json::to_string(&req.new_kdf) else {
+        return Reply::error("Failed to serialize KDF params", 500).keep();
+    };
+    let Ok(new_pw_json) = serde_json::to_vec(&req.new_pw_wrapped_keys) else {
+        return Reply::error("Failed to serialize wrapped slot", 500).keep();
+    };
+    let Ok(new_pw_sealed) = pqc_auth::seal_at_rest(
+        session_secret.as_bytes(),
+        &pqc.user_id,
+        pqc_auth::SLOT_PASSWORD,
+        &new_pw_json,
+    ) else {
+        return Reply::error("Failed to seal password key slot", 500).keep();
+    };
+    if pqc.recovery_salt_b64.is_none() {
+        pqc.recovery_salt_b64 = pqc
+            .kdf_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<pqc_auth::KdfParams>(s).ok())
+            .map(|k| k.salt_b64);
+    }
+    pqc.kdf_json = Some(new_kdf_json);
+    pqc.auth_pk_b64 = Some(req.new_auth_pk_b64);
+    pqc.pw_wrapped_at_rest = Some(new_pw_sealed);
+    pqc.updated_at = now;
+    db.set_user_pqc_keys(&pqc);
+    // Revoke all previous sessions & unlock shares, and issue a fresh rotated session for caller.
+    db.delete_sessions(who.id);
+    let (_, token) = auth::issue(db, None, who.id);
+    let new_key = auth::token_hash(&token);
+    let _ = db.ensure_session_unlock_share(&new_key, now);
+    Reply::ok(json!({
+        "ok": true,
+        "user_id": pqc.user_id,
+        "key_version": pqc.key_version,
+        "pw_wrapped_keys": req.new_pw_wrapped_keys,
+    }))
+    .cookie(auth::cookie(https, &token, auth::TTL))
+}
+
+pub(crate) fn cloud_auth_rotate_identity_db(
+    db: &mut Db,
+    key: Option<&str>,
+    origin: &str,
+    session_secret: &str,
+    https: bool,
+    body: Value,
+) -> Reply {
+    let Some(sess_key) = key.filter(|k| auth::signed_in(db, Some(k))) else {
+        return Reply::error("Sign in to Cloud first", 401);
+    };
+    let who = auth::identity(db, Some(sess_key));
+    if is_guest_id(who.id) {
+        return Reply::error("Sign in to Cloud first", 401);
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RotateIdentityReq {
+        challenge_id: String,
+        signature_b64: String,
+        new_key_version: u32,
+        ml_kem_1024_pk_b64: String,
+        ml_dsa_87_pk_b64: String,
+        pw_wrapped_keys: pqc_auth::WrappedKeySlot,
+        recovery_wrapped_keys: pqc_auth::WrappedKeySlot,
+    }
+    let Ok(req) = serde_json::from_value::<RotateIdentityReq>(body) else {
+        return Reply::error("Invalid identity rotation request", 400);
+    };
+    let new_kem_pk = match auth::decode_b64url_exact::<{ pqc_auth::ML_KEM_1024_PUBLIC_KEY_LEN }>(
+        &req.ml_kem_1024_pk_b64,
+        "ml_kem_1024_pk",
+    ) {
+        Ok(pk) => pk,
+        Err(e) => return Reply::error(&e, 400),
+    };
+    let new_dsa_pk = match auth::decode_b64url_exact::<{ pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN }>(
+        &req.ml_dsa_87_pk_b64,
+        "ml_dsa_87_pk",
+    ) {
+        Ok(pk) => pk,
+        Err(e) => return Reply::error(&e, 400),
+    };
+    if let Err(e) = pqc_auth::validate_wrapped_key_slot(&req.pw_wrapped_keys) {
+        return Reply::error(&e, 400);
+    }
+    if let Err(e) = pqc_auth::validate_wrapped_key_slot(&req.recovery_wrapped_keys) {
+        return Reply::error(&e, 400);
+    }
+    let payload_sha384 = match auth::rotate_identity_payload_sha384(
+        req.new_key_version,
+        &new_kem_pk,
+        &new_dsa_pk,
+        &req.pw_wrapped_keys,
+        &req.recovery_wrapped_keys,
+    ) {
+        Ok(h) => h,
+        Err(e) => return Reply::error(&e, 400),
+    };
+
+    let now = auth::now();
+    let Some(ch) = db.consume_auth_challenge(&req.challenge_id, now) else {
+        return Reply::error("Invalid or expired reauth challenge", 401).keep();
+    };
+    let caller_name = db.username(who.id);
+    if ch.expires_at <= now
+        || ch.username != caller_name
+        || ch.purpose != "reauth"
+        || ch.action != "rotate_identity"
+        || ch.origin != origin
+    {
+        return Reply::error("Invalid or expired reauth challenge", 401).keep();
+    }
+    let Ok(sig_bytes) = auth::decode_ml_dsa_sig_b64(&req.signature_b64) else {
+        return Reply::error("Invalid reauth signature", 401).keep();
+    };
+    let Ok(nonce_bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&ch.nonce_b64)
+    else {
+        return Reply::error("Invalid reauth nonce", 401).keep();
+    };
+    let Some(mut pqc) = db.user_pqc_keys(who.id) else {
+        return Reply::error("Account has no enrolled PQC vault keys", 409).keep();
+    };
+    if pqc.keyless || pqc.user_id != ch.user_id {
+        return Reply::error("Account has no enrolled PQC vault keys", 409).keep();
+    }
+    let Some(expected_next_ver) = pqc.key_version.checked_add(1) else {
+        return Reply::error("key_version overflow", 409).keep();
+    };
+    if req.new_key_version != expected_next_ver
+        || req.pw_wrapped_keys.key_version != expected_next_ver
+        || req.recovery_wrapped_keys.key_version != expected_next_ver
+    {
+        return Reply::error(
+            "new_key_version and wrapped slots must increment current key_version by 1",
+            409,
+        )
+        .keep();
+    }
+    let Some(cur_auth_pk_b64) = pqc.auth_pk_b64.as_deref() else {
+        return Reply::error("Account has no enrolled auth key", 409).keep();
+    };
+    let Ok(cur_auth_pk) = auth::decode_b64url_exact::<{ pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN }>(
+        cur_auth_pk_b64,
+        "auth_pk",
+    ) else {
+        return Reply::error("Stored auth public key is corrupt", 500).keep();
+    };
+    if !pqc_auth::verify_reauth_challenge(
+        &cur_auth_pk,
+        origin,
+        &pqc.user_id,
+        "rotate_identity",
+        &ch.challenge_id,
+        &nonce_bytes,
+        &payload_sha384,
+        &sig_bytes,
+    ) {
+        return Reply::error("Invalid reauth signature", 401).keep();
+    }
+    let Ok(pw_json) = serde_json::to_vec(&req.pw_wrapped_keys) else {
+        return Reply::error("Failed to serialize password slot", 500).keep();
+    };
+    let Ok(rec_json) = serde_json::to_vec(&req.recovery_wrapped_keys) else {
+        return Reply::error("Failed to serialize recovery slot", 500).keep();
+    };
+    let Ok(pw_sealed) = pqc_auth::seal_at_rest(
+        session_secret.as_bytes(),
+        &pqc.user_id,
+        pqc_auth::SLOT_PASSWORD,
+        &pw_json,
+    ) else {
+        return Reply::error("Failed to seal password key slot", 500).keep();
+    };
+    let Ok(rec_sealed) = pqc_auth::seal_at_rest(
+        session_secret.as_bytes(),
+        &pqc.user_id,
+        pqc_auth::SLOT_RECOVERY,
+        &rec_json,
+    ) else {
+        return Reply::error("Failed to seal recovery key slot", 500).keep();
+    };
+    pqc.key_version = expected_next_ver;
+    pqc.ml_kem_1024_pk_b64 = Some(req.ml_kem_1024_pk_b64.clone());
+    pqc.ml_dsa_87_pk_b64 = Some(req.ml_dsa_87_pk_b64.clone());
+    pqc.pw_wrapped_at_rest = Some(pw_sealed);
+    pqc.recovery_wrapped_at_rest = Some(rec_sealed);
+    pqc.updated_at = now;
+    db.set_user_pqc_keys(&pqc);
+    db.delete_sessions(who.id);
+    let (_, token) = auth::issue(db, None, who.id);
+    let new_key = auth::token_hash(&token);
+    let _ = db.ensure_session_unlock_share(&new_key, now);
+    Reply::ok(json!({
+        "ok": true,
+        "user_id": pqc.user_id,
+        "key_version": expected_next_ver,
+        "ml_kem_1024_pk_b64": req.ml_kem_1024_pk_b64,
+        "ml_dsa_87_pk_b64": req.ml_dsa_87_pk_b64,
+        "pw_wrapped_keys": req.pw_wrapped_keys,
+    }))
+    .cookie(auth::cookie(https, &token, auth::TTL))
+}
+
+pub(crate) fn cloud_auth_sudo_db(
+    db: &mut Db,
+    key: Option<&str>,
+    origin: &str,
+    body: Value,
+) -> Reply {
+    if let Err(r) = reject_raw_password_field(&body) {
+        return r;
+    }
+    let Some(sess_key) = key.filter(|k| auth::signed_in(db, Some(k))) else {
+        return Reply::error("Sign in to Cloud first", 401);
+    };
+    let who = auth::identity(db, Some(sess_key));
+    if is_guest_id(who.id) {
+        return Reply::error("Sign in to Cloud first", 401);
+    }
+    if !db.can_sudo(&who) {
+        return Reply::error("Current account is not in the wheel group", 403);
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SudoReq {
+        challenge_id: String,
+        signature_b64: String,
+    }
+    let Ok(req) = serde_json::from_value::<SudoReq>(body) else {
+        return Reply::error("Invalid sudo reauthentication request", 400);
+    };
+    let now = auth::now();
+    let Some(ch) = db.consume_auth_challenge(&req.challenge_id, now) else {
+        return Reply::error("Invalid or expired sudo challenge", 401).keep();
+    };
+    let caller_name = db.username(who.id);
+    if ch.expires_at <= now
+        || ch.username != caller_name
+        || ch.purpose != "reauth"
+        || ch.action != "sudo"
+        || ch.origin != origin
+    {
+        return Reply::error("Invalid or expired sudo challenge", 401).keep();
+    }
+    let Ok(sig_bytes) = auth::decode_ml_dsa_sig_b64(&req.signature_b64) else {
+        return Reply::error("Invalid sudo signature", 401).keep();
+    };
+    let Ok(nonce_bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&ch.nonce_b64)
+    else {
+        return Reply::error("Invalid sudo nonce", 401).keep();
+    };
+    let Some(pqc) = db.user_pqc_keys(who.id) else {
+        return Reply::error("Account has no enrolled PQC vault keys", 409).keep();
+    };
+    if pqc.keyless || pqc.user_id != ch.user_id {
+        return Reply::error("Account has no enrolled PQC vault keys", 409).keep();
+    }
+    let Some(auth_pk_b64) = pqc.auth_pk_b64.as_deref() else {
+        return Reply::error("Account has no enrolled auth key", 409).keep();
+    };
+    let Ok(auth_pk) =
+        auth::decode_b64url_exact::<{ pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN }>(auth_pk_b64, "auth_pk")
+    else {
+        return Reply::error("Stored auth public key is corrupt", 500).keep();
+    };
+    let empty_hash = pqc_auth::sha384(b"");
+    if !pqc_auth::verify_reauth_challenge(
+        &auth_pk,
+        origin,
+        &pqc.user_id,
+        "sudo",
+        &ch.challenge_id,
+        &nonce_bytes,
+        &empty_hash,
+        &sig_bytes,
+    ) {
+        return Reply::error("Invalid sudo signature", 401).keep();
+    }
+    let Some(mut sess) = db.session(sess_key) else {
+        return Reply::error("Session expired", 401).keep();
+    };
+    sess.sudo_until = now.saturating_add(auth::SUDO_TTL_SECS);
+    db.set_session(sess_key, &sess);
+    Reply::ok(json!({
+        "ok": true,
+        "sudo_active": true,
+        "sudo_until": sess.sudo_until,
+    }))
+}
+
+pub(crate) fn parse_create_pat_req(
+    bytes: &[u8],
+) -> std::result::Result<os_cloud_iam::identity::CreatePatReq, Reply> {
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(os_cloud_iam::identity::CreatePatReq {
+            label: String::new(),
+            ttl_secs: None,
+            scope: None,
+        });
+    }
+    serde_json::from_slice::<os_cloud_iam::identity::CreatePatReq>(bytes)
+        .map_err(|_| Reply::error("Invalid personal access token request", 400))
+}
+
+pub(crate) fn list_pats_db(db: &Db, uid: u32) -> Reply {
+    let pats: Vec<os_cloud_iam::identity::PersonalAccessTokenRecord> = db
+        .list_pats(uid)
+        .into_iter()
+        .map(|row| os_cloud_iam::identity::PersonalAccessTokenRecord {
+            id: row.id,
+            label: row.label,
+            scope: serde_json::from_str(&row.scope_json).unwrap_or_default(),
+            created_at: row.created_at,
+            expires_at: row.expires_at,
+            revoked: row.revoked,
+        })
+        .collect();
+    Reply::ok(json!({ "pats": pats }))
+}
+
+pub(crate) fn create_pat_db(
+    db: &mut Db,
+    uid: u32,
+    req: os_cloud_iam::identity::CreatePatReq,
+) -> Reply {
+    if is_guest_id(uid) {
+        return Reply::error("Sign in to Cloud first", 401);
+    }
+    let label = req.label.trim().to_owned();
+    if label.len() > os_cloud_iam::identity::MAX_SA_KEY_LABEL_LEN
+        || label.chars().any(|c| c.is_control())
+    {
+        return Reply::error("Invalid PAT label", 400);
+    }
+    let scope = req.scope.unwrap_or_else(|| abi::auth_v2::RemoteScope {
+        registry_pull: true,
+        registry_push: true,
+        ..Default::default()
+    });
+    let Ok(scope_json) = serde_json::to_string(&scope) else {
+        return Reply::error("Invalid PAT scope", 400);
+    };
+    let now = auth::now();
+    let expires_at = req
+        .ttl_secs
+        .map(|t| now.saturating_add(t.clamp(60, 365 * 86_400)));
+    let id = format!("pat-{}", &auth::random_token()[..16]);
+    let raw_token = format!("os_pat_{}", auth::random_token());
+    let hash = auth::token_hash(&raw_token);
+    db.create_pat(&id, &hash, uid, &label, &scope_json, now, expires_at);
+    let rec = os_cloud_iam::identity::PersonalAccessTokenRecord {
+        id,
+        label,
+        scope,
+        created_at: now,
+        expires_at,
+        revoked: false,
+    };
+    Reply::ok(json!({
+        "pat": rec,
+        "token": raw_token,
+    }))
+    .status(201)
+}
+
+pub(crate) fn revoke_pat_db(db: &mut Db, uid: u32, pat_id: &str) -> Reply {
+    if pat_id.is_empty() || pat_id.len() > 64 {
+        return Reply::error("Invalid PAT id", 400);
+    }
+    if !db.revoke_pat(pat_id, uid) {
+        return Reply::error("Personal access token not found", 404);
+    }
+    Reply::ok(json!({ "revoked": pat_id }))
 }
 
 #[cfg(all(test, unix))]
@@ -1293,5 +2890,684 @@ mod path_read_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod cloud_auth_pqc_tests {
+    use super::*;
+    use crate::test_sql;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+    const ORIGIN: &str = "https://os.example.test";
+    const SESSION_SECRET: &str = "test-session-secret-wave-c1-0123456789abcdef";
+    const ADMIN_PASSWORD: &str = "bootstrap-admin-secret-0123456789";
+
+    fn test_kdf(salt: [u8; pqc_auth::KDF_SALT_LEN]) -> pqc_auth::KdfParams {
+        pqc_auth::KdfParams {
+            alg: pqc_auth::KDF_ALG_ARGON2ID.to_string(),
+            m_kib: pqc_auth::MIN_M_KIB,
+            t: pqc_auth::MIN_T,
+            p: pqc_auth::MIN_P,
+            salt_b64: URL_SAFE_NO_PAD.encode(salt),
+        }
+    }
+
+    fn cookie_key_from_reply(reply: &Reply) -> String {
+        let cookie = reply.cookie.as_deref().expect("Set-Cookie header");
+        let after = cookie
+            .strip_prefix(&format!("{}=", auth::COOKIE))
+            .expect("os_session cookie prefix");
+        let raw_token = after.split(';').next().expect("cookie value");
+        auth::token_hash(raw_token)
+    }
+
+    fn setup_db() -> Db {
+        let mut db = Db::test_authority();
+        test_sql::user(&mut db, 0, "root");
+        db.set_node("/", &Node::directory(0, 0, 0o755));
+        db.set_node(GUEST_HOME, &Node::directory(0, 0, 0o755));
+        db.init_keyless_pqc_user(0, auth::ROOT_USER_ID, auth::now());
+        db
+    }
+
+    #[test]
+    fn bootstrap_root_one_time_lock_and_status() {
+        let mut db = setup_db();
+        let st0 = cloud_auth_status_db(&db, None, SESSION_SECRET);
+        assert_eq!(st0.status, 200);
+        assert_eq!(st0.body["root_bootstrapped"], json!(false));
+
+        let enroll = pqc_auth::generate_enrollment_with_params(
+            auth::ROOT_USER_ID,
+            "root-passphrase-1",
+            test_kdf([0x11; 32]),
+        )
+        .unwrap();
+
+        let body = json!({
+            "bootstrap_secret": "wrong-secret",
+            "user_id": auth::ROOT_USER_ID,
+            "kdf": enroll.kdf_params,
+            "auth_pk_b64": enroll.auth_pk_b64,
+            "recovery_pk_b64": enroll.recovery_pk_b64,
+            "ml_kem_1024_pk_b64": enroll.ml_kem_1024_pk_b64,
+            "ml_dsa_87_pk_b64": enroll.ml_dsa_87_pk_b64,
+            "pw_wrapped_keys": enroll.pw_wrapped_keys,
+            "recovery_wrapped_keys": enroll.recovery_wrapped_keys,
+        });
+        assert_eq!(
+            cloud_auth_bootstrap_root_db(&mut db, None, ADMIN_PASSWORD, SESSION_SECRET, true, body)
+                .status,
+            401
+        );
+
+        let good_body = json!({
+            "bootstrap_secret": ADMIN_PASSWORD,
+            "user_id": auth::ROOT_USER_ID,
+            "kdf": enroll.kdf_params,
+            "auth_pk_b64": enroll.auth_pk_b64,
+            "recovery_pk_b64": enroll.recovery_pk_b64,
+            "ml_kem_1024_pk_b64": enroll.ml_kem_1024_pk_b64,
+            "ml_dsa_87_pk_b64": enroll.ml_dsa_87_pk_b64,
+            "pw_wrapped_keys": enroll.pw_wrapped_keys,
+            "recovery_wrapped_keys": enroll.recovery_wrapped_keys,
+        });
+        let ok = cloud_auth_bootstrap_root_db(
+            &mut db,
+            None,
+            ADMIN_PASSWORD,
+            SESSION_SECRET,
+            true,
+            good_body.clone(),
+        );
+        assert_eq!(ok.status, 200);
+        assert_eq!(ok.body["root_bootstrapped"], json!(true));
+        assert_eq!(ok.body["user_id"], json!(auth::ROOT_USER_ID));
+        assert_eq!(ok.body["pw_wrapped_keys"], json!(enroll.pw_wrapped_keys));
+
+        // Second attempt must fail with 409 Conflict (one-time lock).
+        let second = cloud_auth_bootstrap_root_db(
+            &mut db,
+            None,
+            ADMIN_PASSWORD,
+            SESSION_SECRET,
+            true,
+            good_body,
+        );
+        assert_eq!(second.status, 409);
+
+        // Status returns root_bootstrapped=true and unsealed pw_wrapped_keys for signed-in root.
+        let sess_key = cookie_key_from_reply(&ok);
+        let st1 = cloud_auth_status_db(&db, Some(&sess_key), SESSION_SECRET);
+        assert_eq!(st1.status, 200);
+        assert_eq!(st1.body["root_bootstrapped"], json!(true));
+        assert_eq!(st1.body["signed_in"], json!(true));
+        assert_eq!(st1.body["keyless"], json!(false));
+        assert_eq!(st1.body["pw_wrapped_keys"], json!(enroll.pw_wrapped_keys));
+
+        // Verify at-rest AEAD envelope in SQLite does NOT store raw wrapped slot JSON in plaintext.
+        let stored = db.user_pqc_keys(0).unwrap();
+        let at_rest = stored.pw_wrapped_at_rest.as_deref().unwrap();
+        assert!(!at_rest.contains(&enroll.pw_wrapped_keys.ct_b64));
+    }
+
+    #[test]
+    fn register_login_anti_enumeration_replay_origin_and_unlock_share() {
+        let mut db = setup_db();
+        let fake_secret = auth::derive_fake_salt_secret(None, SESSION_SECRET);
+
+        // Anti-enumeration: unknown user gets deterministic synthetic user_id and salt_b64.
+        let syn1 = cloud_auth_challenge_db(
+            &mut db,
+            None,
+            ORIGIN,
+            &fake_secret,
+            json!({ "username": "ghost-user" }),
+        );
+        let syn2 = cloud_auth_challenge_db(
+            &mut db,
+            None,
+            ORIGIN,
+            &fake_secret,
+            json!({ "username": "ghost-user" }),
+        );
+        assert_eq!(syn1.status, 200);
+        assert_eq!(syn1.body["user_id"], syn2.body["user_id"]);
+        assert_eq!(syn1.body["kdf"]["salt_b64"], syn2.body["kdf"]["salt_b64"]);
+        assert_eq!(syn1.body["kdf"]["m_kib"], json!(pqc_auth::DEFAULT_M_KIB));
+        assert_ne!(syn1.body["challenge_id"], syn2.body["challenge_id"]);
+
+        // Raw password field is strictly rejected with 400.
+        let raw_pw = cloud_auth_login_db(
+            &mut db,
+            None,
+            None,
+            ORIGIN,
+            SESSION_SECRET,
+            true,
+            json!({ "username": "alice", "password": "secret" }),
+        );
+        assert_eq!(raw_pw.status, 400);
+
+        let user_id = auth::new_user_id();
+        let enroll = pqc_auth::generate_enrollment_with_params(
+            &user_id,
+            "alice-pw-1",
+            test_kdf([0x22; 32]),
+        )
+        .unwrap();
+
+        // KDF downgrade below 48 MiB floor must be rejected with 400.
+        let mut weak_kdf = enroll.kdf_params.clone();
+        weak_kdf.m_kib = 16 * 1024;
+        let weak_reg = cloud_auth_register_db(
+            &mut db,
+            None,
+            SESSION_SECRET,
+            true,
+            json!({
+                "username": "alice",
+                "user_id": user_id,
+                "kdf": weak_kdf,
+                "auth_pk_b64": enroll.auth_pk_b64,
+                "recovery_pk_b64": enroll.recovery_pk_b64,
+                "ml_kem_1024_pk_b64": enroll.ml_kem_1024_pk_b64,
+                "ml_dsa_87_pk_b64": enroll.ml_dsa_87_pk_b64,
+                "pw_wrapped_keys": enroll.pw_wrapped_keys,
+                "recovery_wrapped_keys": enroll.recovery_wrapped_keys,
+            }),
+        );
+        assert_eq!(weak_reg.status, 400);
+
+        // Register valid account.
+        let reg = cloud_auth_register_db(
+            &mut db,
+            None,
+            SESSION_SECRET,
+            true,
+            json!({
+                "username": "alice",
+                "user_id": user_id,
+                "kdf": enroll.kdf_params,
+                "auth_pk_b64": enroll.auth_pk_b64,
+                "recovery_pk_b64": enroll.recovery_pk_b64,
+                "ml_kem_1024_pk_b64": enroll.ml_kem_1024_pk_b64,
+                "ml_dsa_87_pk_b64": enroll.ml_dsa_87_pk_b64,
+                "pw_wrapped_keys": enroll.pw_wrapped_keys,
+                "recovery_wrapped_keys": enroll.recovery_wrapped_keys,
+            }),
+        );
+        assert_eq!(reg.status, 201);
+        assert_eq!(reg.body["user_id"], json!(user_id));
+
+        // Login challenge -> sign -> login.
+        let ch = cloud_auth_challenge_db(
+            &mut db,
+            None,
+            ORIGIN,
+            &fake_secret,
+            json!({ "username": "alice" }),
+        );
+        assert_eq!(ch.status, 200);
+        assert_eq!(ch.body["user_id"], json!(user_id));
+        let ch_id = ch.body["challenge_id"].as_str().unwrap().to_owned();
+        let nonce_b64 = ch.body["nonce_b64"].as_str().unwrap();
+        let nonce = URL_SAFE_NO_PAD.decode(nonce_b64).unwrap();
+        let kdf: pqc_auth::KdfParams = serde_json::from_value(ch.body["kdf"].clone()).unwrap();
+        let pw_keys = pqc_auth::derive_password_keys("alice-pw-1", &user_id, &kdf).unwrap();
+        let sig = pqc_auth::sign_login_challenge(
+            &pw_keys.auth_sign_seed,
+            ORIGIN,
+            &user_id,
+            &ch_id,
+            &nonce,
+        )
+        .unwrap();
+        let sig_b64 = URL_SAFE_NO_PAD.encode(&sig);
+
+        // Origin mismatch must fail AND burn the single-use challenge (commit=true).
+        let bad_origin = cloud_auth_login_db(
+            &mut db,
+            None,
+            None,
+            "https://evil.example",
+            SESSION_SECRET,
+            true,
+            json!({ "username": "alice", "challenge_id": ch_id, "signature_b64": sig_b64 }),
+        );
+        assert_eq!(bad_origin.status, 401);
+        assert!(bad_origin.commit);
+
+        // Replaying the burned challenge on the right origin must also fail.
+        let replay_burned = cloud_auth_login_db(
+            &mut db,
+            None,
+            None,
+            ORIGIN,
+            SESSION_SECRET,
+            true,
+            json!({ "username": "alice", "challenge_id": ch_id, "signature_b64": sig_b64 }),
+        );
+        assert_eq!(replay_burned.status, 401);
+
+        // Fresh challenge succeeds and returns unsealed pw_wrapped_keys.
+        let ch2 = cloud_auth_challenge_db(
+            &mut db,
+            None,
+            ORIGIN,
+            &fake_secret,
+            json!({ "username": "alice" }),
+        );
+        let ch2_id = ch2.body["challenge_id"].as_str().unwrap().to_owned();
+        let nonce2 = URL_SAFE_NO_PAD
+            .decode(ch2.body["nonce_b64"].as_str().unwrap())
+            .unwrap();
+        let sig2 = pqc_auth::sign_login_challenge(
+            &pw_keys.auth_sign_seed,
+            ORIGIN,
+            &user_id,
+            &ch2_id,
+            &nonce2,
+        )
+        .unwrap();
+        let sig2_b64 = URL_SAFE_NO_PAD.encode(&sig2);
+        let login = cloud_auth_login_db(
+            &mut db,
+            None,
+            None,
+            ORIGIN,
+            SESSION_SECRET,
+            true,
+            json!({ "username": "alice", "challenge_id": ch2_id, "signature_b64": sig2_b64 }),
+        );
+        assert_eq!(login.status, 200);
+        assert_eq!(login.body["pw_wrapped_keys"], json!(enroll.pw_wrapped_keys));
+
+        // Replaying a successful challenge must fail.
+        let replay = cloud_auth_login_db(
+            &mut db,
+            None,
+            None,
+            ORIGIN,
+            SESSION_SECRET,
+            true,
+            json!({ "username": "alice", "challenge_id": ch2_id, "signature_b64": sig2_b64 }),
+        );
+        assert_eq!(replay.status, 401);
+
+        // Unlock share: pre-minted on login, deleted on DELETE, 404 when create=false, re-minted when create=true.
+        let sess_key = cookie_key_from_reply(&login);
+        let us1 = cloud_auth_unlock_share_post_db(&mut db, Some(&sess_key), SESSION_SECRET, false);
+        assert_eq!(us1.status, 200);
+        let share1 = us1.body["unlock_share_b64"].as_str().unwrap().to_owned();
+        assert!(!share1.is_empty());
+
+        let del = cloud_auth_unlock_share_delete_db(&mut db, Some(&sess_key));
+        assert_eq!(del.status, 200);
+        let us_cleared =
+            cloud_auth_unlock_share_post_db(&mut db, Some(&sess_key), SESSION_SECRET, false);
+        assert_eq!(us_cleared.status, 404);
+        let us_recreated =
+            cloud_auth_unlock_share_post_db(&mut db, Some(&sess_key), SESSION_SECRET, true);
+        assert_eq!(us_recreated.status, 200);
+        assert_ne!(
+            us_recreated.body["unlock_share_b64"].as_str().unwrap(),
+            share1
+        );
+    }
+
+    #[test]
+    fn password_change_recovery_rotate_identity_sudo_enroll_vault_and_pats() {
+        let mut db = setup_db();
+        let fake_secret = auth::derive_fake_salt_secret(None, SESSION_SECRET);
+
+        // Keyless OIDC-like user -> enroll-vault -> 409 on second enroll.
+        test_sql::user(&mut db, 10, "oidcuser");
+        let oidc_uid_str = auth::new_user_id();
+        db.init_keyless_pqc_user(10, &oidc_uid_str, auth::now());
+        // Add user to wheel group to test sudo reauth too.
+        db.set_group("wheel", 27);
+        let mut u10 = db.user("oidcuser").unwrap();
+        u10.groups.insert(27);
+        db.set_user("oidcuser", &u10);
+        let (_, raw_tok) = auth::issue(&mut db, None, 10);
+        let sess_key = auth::token_hash(&raw_tok);
+
+        let enroll = pqc_auth::generate_enrollment_with_params(
+            &oidc_uid_str,
+            "initial-pw",
+            test_kdf([0x33; 32]),
+        )
+        .unwrap();
+        let ev = cloud_auth_enroll_vault_db(
+            &mut db,
+            Some(&sess_key),
+            SESSION_SECRET,
+            json!({
+                "user_id": oidc_uid_str,
+                "kdf": enroll.kdf_params,
+                "auth_pk_b64": enroll.auth_pk_b64,
+                "recovery_pk_b64": enroll.recovery_pk_b64,
+                "ml_kem_1024_pk_b64": enroll.ml_kem_1024_pk_b64,
+                "ml_dsa_87_pk_b64": enroll.ml_dsa_87_pk_b64,
+                "pw_wrapped_keys": enroll.pw_wrapped_keys,
+                "recovery_wrapped_keys": enroll.recovery_wrapped_keys,
+            }),
+        );
+        assert_eq!(ev.status, 200);
+        assert_eq!(ev.body["keyless"], json!(false));
+
+        // Second enroll_vault fails with 409.
+        let ev2 = cloud_auth_enroll_vault_db(
+            &mut db,
+            Some(&sess_key),
+            SESSION_SECRET,
+            json!({
+                "kdf": enroll.kdf_params,
+                "auth_pk_b64": enroll.auth_pk_b64,
+                "recovery_pk_b64": enroll.recovery_pk_b64,
+                "ml_kem_1024_pk_b64": enroll.ml_kem_1024_pk_b64,
+                "ml_dsa_87_pk_b64": enroll.ml_dsa_87_pk_b64,
+                "pw_wrapped_keys": enroll.pw_wrapped_keys,
+                "recovery_wrapped_keys": enroll.recovery_wrapped_keys,
+            }),
+        );
+        assert_eq!(ev2.status, 409);
+
+        // Sudo via CTX_REAUTH ("sudo").
+        let pw1 = pqc_auth::derive_password_keys("initial-pw", &oidc_uid_str, &enroll.kdf_params)
+            .unwrap();
+        let sudo_ch = cloud_auth_challenge_db(
+            &mut db,
+            Some(&sess_key),
+            ORIGIN,
+            &fake_secret,
+            json!({ "purpose": "reauth", "action": "sudo" }),
+        );
+        assert_eq!(sudo_ch.status, 200);
+        let sudo_ch_id = sudo_ch.body["challenge_id"].as_str().unwrap();
+        let sudo_nonce = URL_SAFE_NO_PAD
+            .decode(sudo_ch.body["nonce_b64"].as_str().unwrap())
+            .unwrap();
+        let sudo_sig = pqc_auth::sign_reauth_challenge(
+            &pw1.auth_sign_seed,
+            ORIGIN,
+            &oidc_uid_str,
+            "sudo",
+            sudo_ch_id,
+            &sudo_nonce,
+            &pqc_auth::sha384(b""),
+        )
+        .unwrap();
+        let sudo_ok = cloud_auth_sudo_db(
+            &mut db,
+            Some(&sess_key),
+            ORIGIN,
+            json!({ "challenge_id": sudo_ch_id, "signature_b64": URL_SAFE_NO_PAD.encode(&sudo_sig) }),
+        );
+        assert_eq!(sudo_ok.status, 200);
+        assert_eq!(sudo_ok.body["sudo_active"], json!(true));
+
+        // Password change via CTX_REAUTH ("change_password").
+        let bundle = pqc_auth::unwrap_and_verify_user_bundle(
+            &pw1.key_wrap_key,
+            &oidc_uid_str,
+            pqc_auth::SLOT_PASSWORD,
+            1,
+            &enroll.pw_wrapped_keys,
+            &enroll.ml_kem_1024_pk_b64,
+            &enroll.ml_dsa_87_pk_b64,
+        )
+        .unwrap();
+        let pw_change_kdf = test_kdf([0x44; 32]);
+        let rewrapped = pqc_auth::rewrap_bundle_for_new_password(
+            &oidc_uid_str,
+            1,
+            &bundle,
+            "second-pw",
+            pw_change_kdf,
+        )
+        .unwrap();
+        let new_auth_pk = URL_SAFE_NO_PAD.decode(&rewrapped.new_auth_pk_b64).unwrap();
+        let payload_hash =
+            auth::password_change_payload_sha384(&new_auth_pk, &rewrapped.new_pw_wrapped_keys)
+                .unwrap();
+        let cp_ch = cloud_auth_challenge_db(
+            &mut db,
+            Some(&sess_key),
+            ORIGIN,
+            &fake_secret,
+            json!({ "purpose": "reauth", "action": "change_password" }),
+        );
+        let cp_ch_id = cp_ch.body["challenge_id"].as_str().unwrap();
+        let cp_nonce = URL_SAFE_NO_PAD
+            .decode(cp_ch.body["nonce_b64"].as_str().unwrap())
+            .unwrap();
+        let cp_sig = pqc_auth::sign_reauth_challenge(
+            &pw1.auth_sign_seed,
+            ORIGIN,
+            &oidc_uid_str,
+            "change_password",
+            cp_ch_id,
+            &cp_nonce,
+            &payload_hash,
+        )
+        .unwrap();
+        let cp_ok = cloud_auth_password_db(
+            &mut db,
+            Some(&sess_key),
+            ORIGIN,
+            SESSION_SECRET,
+            true,
+            json!({
+                "challenge_id": cp_ch_id,
+                "signature_b64": URL_SAFE_NO_PAD.encode(&cp_sig),
+                "new_kdf": rewrapped.new_kdf_params,
+                "new_auth_pk_b64": rewrapped.new_auth_pk_b64,
+                "new_pw_wrapped_keys": rewrapped.new_pw_wrapped_keys,
+            }),
+        );
+        assert_eq!(cp_ok.status, 200);
+        // Old session revoked, new session issued.
+        assert!(!auth::signed_in(&db, Some(&sess_key)));
+        let sess_key2 = cookie_key_from_reply(&cp_ok);
+
+        // Rotate identity (key_version 1 -> 2).
+        let pw2 = pqc_auth::derive_password_keys(
+            "second-pw",
+            &oidc_uid_str,
+            &rewrapped.new_kdf_params,
+        )
+        .unwrap();
+        let bundle2 = pqc_auth::UserSecretBundle::generate().unwrap();
+        let new_kem_pk = bundle2.ml_kem_1024_public_key();
+        let new_dsa_pk = bundle2.ml_dsa_87_public_key();
+        let rot_pw_slot = pqc_auth::wrap_user_bundle(
+            &pw2.key_wrap_key,
+            &oidc_uid_str,
+            pqc_auth::SLOT_PASSWORD,
+            2,
+            &bundle2,
+        )
+        .unwrap();
+        let rec_key = pqc_auth::parse_recovery_key(&enroll.recovery_key_display).unwrap();
+        let (_, rot_rec_slot) =
+            pqc_auth::rewrap_recovery_slot(&rec_key, &oidc_uid_str, &[0x33; 32], 2, &bundle2)
+                .unwrap();
+        let rot_hash = auth::rotate_identity_payload_sha384(
+            2,
+            &new_kem_pk,
+            &new_dsa_pk,
+            &rot_pw_slot,
+            &rot_rec_slot,
+        )
+        .unwrap();
+        let rot_ch = cloud_auth_challenge_db(
+            &mut db,
+            Some(&sess_key2),
+            ORIGIN,
+            &fake_secret,
+            json!({ "purpose": "reauth", "action": "rotate_identity" }),
+        );
+        let rot_ch_id = rot_ch.body["challenge_id"].as_str().unwrap();
+        let rot_nonce = URL_SAFE_NO_PAD
+            .decode(rot_ch.body["nonce_b64"].as_str().unwrap())
+            .unwrap();
+        let rot_sig = pqc_auth::sign_reauth_challenge(
+            &pw2.auth_sign_seed,
+            ORIGIN,
+            &oidc_uid_str,
+            "rotate_identity",
+            rot_ch_id,
+            &rot_nonce,
+            &rot_hash,
+        )
+        .unwrap();
+        let rot_ok = cloud_auth_rotate_identity_db(
+            &mut db,
+            Some(&sess_key2),
+            ORIGIN,
+            SESSION_SECRET,
+            true,
+            json!({
+                "challenge_id": rot_ch_id,
+                "signature_b64": URL_SAFE_NO_PAD.encode(&rot_sig),
+                "new_key_version": 2u32,
+                "ml_kem_1024_pk_b64": URL_SAFE_NO_PAD.encode(&new_kem_pk),
+                "ml_dsa_87_pk_b64": URL_SAFE_NO_PAD.encode(&new_dsa_pk),
+                "pw_wrapped_keys": rot_pw_slot,
+                "recovery_wrapped_keys": rot_rec_slot,
+            }),
+        );
+        assert_eq!(rot_ok.status, 200);
+        assert_eq!(rot_ok.body["key_version"], json!(2u32));
+        let sess_key3 = cookie_key_from_reply(&rot_ok);
+
+        // 2-step signed recovery AFTER password change & key rotation (verifies recovery_salt_b64 preserved!).
+        let rec_ch = cloud_auth_challenge_db(
+            &mut db,
+            None,
+            ORIGIN,
+            &fake_secret,
+            json!({ "username": "oidcuser", "purpose": "recovery" }),
+        );
+        assert_eq!(rec_ch.status, 200);
+        assert_eq!(
+            rec_ch.body["kdf"]["salt_b64"],
+            json!(enroll.kdf_params.salt_b64)
+        );
+        let rec_salt: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(rec_ch.body["kdf"]["salt_b64"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let rk_keys = pqc_auth::derive_recovery_keys(&rec_key, &oidc_uid_str, &rec_salt);
+        let rec_ch_id = rec_ch.body["challenge_id"].as_str().unwrap();
+        let rec_nonce = URL_SAFE_NO_PAD
+            .decode(rec_ch.body["nonce_b64"].as_str().unwrap())
+            .unwrap();
+        let rec_unlock_sig = pqc_auth::sign_reauth_challenge(
+            &rk_keys.recovery_sign_seed,
+            ORIGIN,
+            &oidc_uid_str,
+            "recover_unlock",
+            rec_ch_id,
+            &rec_nonce,
+            &pqc_auth::sha384(b""),
+        )
+        .unwrap();
+        let unlocked = cloud_auth_recover_unlock_db(
+            &mut db,
+            ORIGIN,
+            SESSION_SECRET,
+            json!({
+                "username": "oidcuser",
+                "challenge_id": rec_ch_id,
+                "signature_b64": URL_SAFE_NO_PAD.encode(&rec_unlock_sig),
+            }),
+        );
+        assert_eq!(unlocked.status, 200);
+        assert_eq!(unlocked.body["key_version"], json!(2u32));
+        let recovered_slot: pqc_auth::WrappedKeySlot =
+            serde_json::from_value(unlocked.body["recovery_wrapped_keys"].clone()).unwrap();
+        let new_kem_pk_b64 = URL_SAFE_NO_PAD.encode(&new_kem_pk);
+        let new_dsa_pk_b64 = URL_SAFE_NO_PAD.encode(&new_dsa_pk);
+        let recovered_bundle = pqc_auth::unwrap_and_verify_user_bundle(
+            &rk_keys.rk_wrap_key,
+            &oidc_uid_str,
+            pqc_auth::SLOT_RECOVERY,
+            2,
+            &recovered_slot,
+            &new_kem_pk_b64,
+            &new_dsa_pk_b64,
+        )
+        .unwrap();
+
+        let rec_rewrap = pqc_auth::rewrap_bundle_for_new_password(
+            &oidc_uid_str,
+            2,
+            &recovered_bundle,
+            "recovered-pw-3",
+            test_kdf([0x55; 32]),
+        )
+        .unwrap();
+        let next_ch_id = unlocked.body["next_challenge_id"].as_str().unwrap();
+        let next_nonce = URL_SAFE_NO_PAD
+            .decode(unlocked.body["next_nonce_b64"].as_str().unwrap())
+            .unwrap();
+        let new_pk_hash =
+            pqc_auth::hash_auth_pk(&URL_SAFE_NO_PAD.decode(&rec_rewrap.new_auth_pk_b64).unwrap())
+                .unwrap();
+        let new_slot_hash =
+            pqc_auth::hash_wrapped_key_slot(&rec_rewrap.new_pw_wrapped_keys).unwrap();
+        let commit_sig = pqc_auth::sign_recovery_challenge(
+            &rk_keys.recovery_sign_seed,
+            ORIGIN,
+            &oidc_uid_str,
+            next_ch_id,
+            &next_nonce,
+            &new_pk_hash,
+            &new_slot_hash,
+        )
+        .unwrap();
+        let committed = cloud_auth_recover_commit_db(
+            &mut db,
+            ORIGIN,
+            SESSION_SECRET,
+            json!({
+                "username": "oidcuser",
+                "challenge_id": next_ch_id,
+                "signature_b64": URL_SAFE_NO_PAD.encode(&commit_sig),
+                "new_kdf": rec_rewrap.new_kdf_params,
+                "new_auth_pk_b64": rec_rewrap.new_auth_pk_b64,
+                "new_pw_wrapped_keys": rec_rewrap.new_pw_wrapped_keys,
+            }),
+        );
+        assert_eq!(committed.status, 200);
+        // Recovery commit must invalidate ALL active sessions & unlock shares!
+        assert!(!auth::signed_in(&db, Some(&sess_key3)));
+        assert!(db.session_unlock_share(&sess_key3, auth::now()).is_none());
+
+        // PAT lifecycle: create, list, revoke.
+        let pat_created = create_pat_db(
+            &mut db,
+            10,
+            os_cloud_iam::identity::CreatePatReq {
+                label: "ci-registry".into(),
+                ttl_secs: Some(3600),
+                scope: None,
+            },
+        );
+        assert_eq!(pat_created.status, 201);
+        let raw_pat = pat_created.body["token"].as_str().unwrap();
+        let pat_id = pat_created.body["pat"]["id"].as_str().unwrap().to_owned();
+        assert!(raw_pat.starts_with("os_pat_"));
+        let listed = list_pats_db(&db, 10);
+        assert_eq!(listed.status, 200);
+        assert_eq!(listed.body["pats"].as_array().unwrap().len(), 1);
+        let revoked = revoke_pat_db(&mut db, 10, &pat_id);
+        assert_eq!(revoked.status, 200);
+        assert!(db.pat_by_hash(&auth::token_hash(raw_pat)).unwrap().revoked);
     }
 }

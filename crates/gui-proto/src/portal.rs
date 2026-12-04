@@ -101,6 +101,16 @@ pub struct CloudAccountSummary {
     pub context: Option<abi::sysroot::CloudContextResponse>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_pref: Option<abi::sysroot::CloudBootPref>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_version: Option<u32>,
+    #[serde(default)]
+    pub keyless: bool,
+    #[serde(default)]
+    pub vault_unlocked: bool,
+    #[serde(default)]
+    pub strict_volatile: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -116,6 +126,27 @@ pub enum AccountPortalAction {
     OpenMounts {
         #[serde(default)]
         tab: Option<String>,
+    },
+    CreateSaKey {
+        org_slug: String,
+        sa_id: String,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        expires_at: Option<u64>,
+    },
+    VaultAction {
+        op: String,
+        #[serde(default)]
+        enabled: Option<bool>,
+        #[serde(default)]
+        password: Option<String>,
+        #[serde(default)]
+        new_password: Option<String>,
+        #[serde(default)]
+        recovery_key: Option<String>,
+        #[serde(default)]
+        username: Option<String>,
     },
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -335,6 +335,27 @@ pub enum SettingsUiMsg {
     SetBootTimeout {
         timeout: String,
     },
+    CreateSaKey {
+        org_slug: String,
+        sa_id: String,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        expires_at: Option<u64>,
+    },
+    VaultAction {
+        op: String,
+        #[serde(default)]
+        enabled: Option<bool>,
+        #[serde(default)]
+        password: Option<String>,
+        #[serde(default)]
+        new_password: Option<String>,
+        #[serde(default)]
+        recovery_key: Option<String>,
+        #[serde(default)]
+        username: Option<String>,
+    },
 }
 
 /// Control request accepted on `/run/user/<uid>/settings.sock`.
@@ -636,6 +657,11 @@ mod tests {
                 attached_devices: vec!["archive".into()],
                 context: None,
                 boot_pref: None,
+                user_id: None,
+                key_version: None,
+                keyless: false,
+                vault_unlocked: false,
+                strict_volatile: false,
             },
             notice: Some("Cloud credentials active.".into()),
         });
@@ -685,6 +711,34 @@ mod tests {
             to,
             SettingsUiMsg::SetBootTimeout {
                 timeout: "menu-force".into()
+            }
+        );
+        let sa_key: SettingsUiMsg = serde_json::from_str(
+            r#"{"t":"create_sa_key","org_slug":"acme","sa_id":"bot","label":"ci"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            sa_key,
+            SettingsUiMsg::CreateSaKey {
+                org_slug: "acme".into(),
+                sa_id: "bot".into(),
+                label: Some("ci".into()),
+                expires_at: None,
+            }
+        );
+        let vault: SettingsUiMsg = serde_json::from_str(
+            r#"{"t":"vault_action","op":"set_strict_volatile","enabled":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            vault,
+            SettingsUiMsg::VaultAction {
+                op: "set_strict_volatile".into(),
+                enabled: Some(true),
+                password: None,
+                new_password: None,
+                recovery_key: None,
+                username: None,
             }
         );
 
