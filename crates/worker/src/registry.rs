@@ -1,12 +1,13 @@
-//! OCI Distribution v1.1 Edge Router (`Boundary::Registry`, version 1) over the shared
-//! per-tenant R2 pack store (`t/{tenant}/packs/{sha256}`) and `StorageVolume` DO SQLite v2.
+//! OCI Distribution v1.1 Edge Router (`Boundary::Registry`, version 1) over the dedicated
+//! per-tenant R2 OCI blob namespace (`t/{tenant}/oci/sha256/{sha256}`) and `StorageVolume` DO
+//! SQLite v4.
 
 use crate::{
     auth,
     pack_gateway::{charge_slices, paced_stream_io},
     registry_do::{RegistryAction, RegistryCommand, RegistryReply, UploadChunkMeta},
     resources::{self, IoRequest},
-    storage_do::{Grant, manifest_key, pack_key, upload_chunk_key},
+    storage_do::{Grant, manifest_key, oci_blob_key_hex, upload_chunk_key},
     streams,
 };
 use abi::{Errno, auth_v2::RemoteScope};
@@ -21,12 +22,12 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use cowtree::{PackId, digest_from_hex, digest_to_hex, sha256};
+use cowtree::{OciSha256, oci_sha256, oci_sha256_from_hex, oci_sha256_to_hex};
 use futures_util::{StreamExt, TryStreamExt};
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
+use sha2::{Digest as _, Sha256, Sha384};
 use std::collections::BTreeMap;
 use std::{cell::RefCell, rc::Rc};
 use worker::*;
@@ -34,7 +35,8 @@ use worker::*;
 /// Maximum buffered sub-part size flushed to R2 during streaming/chunked uploads (4 MiB).
 const UPLOAD_PART_MAX_BYTES: usize = 4 * 1024 * 1024;
 const JWT_ISSUER: &str = "os-registry";
-const JWT_HEADER_B64: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
+/// Base64url(`{"alg":"HS384","typ":"JWT"}`).
+const JWT_HEADER_B64: &str = "eyJhbGciOiJIUzM4NCIsInR5cCI6IkpXVCJ9";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct RegistryJwtClaims {
@@ -120,28 +122,27 @@ fn req_host(url: &Url) -> String {
     }
 }
 
-fn jwt_signing_key(env: &Env) -> RResult<[u8; 32]> {
-    let secret = env.secret("SESSION_SECRET").map_err(io_err)?.to_string();
-    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes())
-        .map_err(|_| oci_err(500, "UNKNOWN", "invalid signing key"))?;
-    mac.update(b"os.registry.bearer.v1");
-    let out: [u8; 32] = mac.finalize().into_bytes().into();
-    Ok(out)
+fn derive_jwt_signing_key(secret: &str) -> [u8; 48] {
+    pqc_common::hkdf_sha384_derive::<48>(
+        secret.as_bytes(),
+        b"os.secret.v2",
+        &[b"os.registry.bearer.v2"],
+    )
 }
 
-fn sign_jwt(env: &Env, claims: &RegistryJwtClaims) -> RResult<String> {
-    let key = jwt_signing_key(env)?;
+fn sign_jwt_with_secret(secret: &str, claims: &RegistryJwtClaims) -> RResult<String> {
+    let key = derive_jwt_signing_key(secret);
     let payload_json = serde_json::to_vec(claims).map_err(|_| oci_err(500, "UNKNOWN", "encode"))?;
     let payload_b64 = URL_SAFE_NO_PAD.encode(payload_json);
     let signing_input = format!("{JWT_HEADER_B64}.{payload_b64}");
     let mut mac =
-        Hmac::<Sha256>::new_from_slice(&key).map_err(|_| oci_err(500, "UNKNOWN", "hmac init"))?;
+        Hmac::<Sha384>::new_from_slice(&key).map_err(|_| oci_err(500, "UNKNOWN", "hmac init"))?;
     mac.update(signing_input.as_bytes());
     let sig_b64 = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
     Ok(format!("{signing_input}.{sig_b64}"))
 }
 
-fn verify_jwt(env: &Env, token: &str) -> RResult<RegistryJwtClaims> {
+fn verify_jwt_with_secret(secret: &str, token: &str, now: u64) -> RResult<RegistryJwtClaims> {
     let mut parts = token.split('.');
     let (Some(hdr), Some(payload), Some(sig), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
@@ -154,9 +155,9 @@ fn verify_jwt(env: &Env, token: &str) -> RResult<RegistryJwtClaims> {
     let sig_bytes = URL_SAFE_NO_PAD
         .decode(sig)
         .map_err(|_| RegErr::Unauthorized { scope: None })?;
-    let key = jwt_signing_key(env)?;
+    let key = derive_jwt_signing_key(secret);
     let mut mac =
-        Hmac::<Sha256>::new_from_slice(&key).map_err(|_| oci_err(500, "UNKNOWN", "hmac init"))?;
+        Hmac::<Sha384>::new_from_slice(&key).map_err(|_| oci_err(500, "UNKNOWN", "hmac init"))?;
     mac.update(hdr.as_bytes());
     mac.update(b".");
     mac.update(payload.as_bytes());
@@ -167,11 +168,20 @@ fn verify_jwt(env: &Env, token: &str) -> RResult<RegistryJwtClaims> {
         .map_err(|_| RegErr::Unauthorized { scope: None })?;
     let claims: RegistryJwtClaims =
         serde_json::from_slice(&payload_bytes).map_err(|_| RegErr::Unauthorized { scope: None })?;
-    let now = auth::now();
     if claims.iss != JWT_ISSUER || claims.exp <= now || claims.iat > now.saturating_add(30) {
         return Err(RegErr::Unauthorized { scope: None });
     }
     Ok(claims)
+}
+
+fn sign_jwt(env: &Env, claims: &RegistryJwtClaims) -> RResult<String> {
+    let secret = env.secret("SESSION_SECRET").map_err(io_err)?.to_string();
+    sign_jwt_with_secret(&secret, claims)
+}
+
+fn verify_jwt(env: &Env, token: &str) -> RResult<RegistryJwtClaims> {
+    let secret = env.secret("SESSION_SECRET").map_err(io_err)?.to_string();
+    verify_jwt_with_secret(&secret, token, auth::now())
 }
 
 fn extract_bearer(req: &Request) -> RResult<Option<String>> {
@@ -915,7 +925,7 @@ async fn handle_blob_get(req: &Request, env: &Env, repo: &str, digest: &str) -> 
     }
 
     let bucket = env.bucket("FILES").map_err(io_err)?;
-    let key = pack_key(&live.grant.tenant, &PackId(hex.to_string()));
+    let key = oci_blob_key_hex(&live.grant.tenant, hex);
     let obj = bucket
         .get(&key)
         .range(Range::OffsetWithLength {
@@ -1089,7 +1099,8 @@ async fn handle_monolithic_upload(
     let Some(hex) = parse_sha256_digest(expected_digest) else {
         return Err(oci_err(400, "DIGEST_INVALID", "invalid sha256 digest"));
     };
-    let expected = digest_from_hex(hex).map_err(|_| oci_err(400, "DIGEST_INVALID", "bad hex"))?;
+    let expected =
+        oci_sha256_from_hex(hex).map_err(|_| oci_err(400, "DIGEST_INVALID", "bad hex"))?;
     let max_blob = max_blob_bytes(env);
     let content_len = header(req, "Content-Length")?
         .map(|s| {
@@ -1104,7 +1115,7 @@ async fn handle_monolithic_upload(
     }
 
     let bucket = env.bucket("FILES").map_err(io_err)?;
-    let key = pack_key(&live.grant.tenant, &PackId(hex.to_string()));
+    let key = oci_blob_key_hex(&live.grant.tenant, hex);
 
     // Fast streaming path when Content-Length is known.
     if let Some(size) = content_len {
@@ -1131,7 +1142,7 @@ async fn handle_monolithic_upload(
         let hash = Rc::new(RefCell::new(Sha256::new()));
         let etag = if size == 0 {
             let actual: [u8; 32] = Sha256::new().finalize().into();
-            if actual != expected {
+            if OciSha256(actual) != expected {
                 return Err(oci_err(400, "DIGEST_INVALID", "digest mismatch"));
             }
             if let Some(et) = existing_etag.filter(|_| already_sealed) {
@@ -1139,7 +1150,7 @@ async fn handle_monolithic_upload(
             } else {
                 bucket
                     .put(&key, Vec::<u8>::new())
-                    .sha256(expected.to_vec())
+                    .sha256(expected.0.to_vec())
                     .execute()
                     .await
                     .map_err(io_err)?
@@ -1168,7 +1179,7 @@ async fn handle_monolithic_upload(
                 return Err(oci_err(400, "SIZE_INVALID", "truncated body"));
             }
             let actual: [u8; 32] = hash.take().finalize().into();
-            if actual != expected {
+            if OciSha256(actual) != expected {
                 return Err(oci_err(400, "DIGEST_INVALID", "digest mismatch"));
             }
             existing_etag.ok_or_else(|| oci_err(400, "DIGEST_INVALID", "digest mismatch"))?
@@ -1182,19 +1193,19 @@ async fn handle_monolithic_upload(
                     .inspect_ok(move |chunk| update.borrow_mut().update(chunk));
                 bucket
                     .put(&key, FixedLengthStream::wrap(paced, size))
-                    .sha256(expected.to_vec())
+                    .sha256(expected.0.to_vec())
                     .execute()
                     .await
             } else {
                 let counted = input.inspect_ok(move |chunk| update.borrow_mut().update(chunk));
                 bucket
                     .put(&key, FixedLengthStream::wrap(counted, size))
-                    .sha256(expected.to_vec())
+                    .sha256(expected.0.to_vec())
                     .execute()
                     .await
             };
             let actual: [u8; 32] = hash.take().finalize().into();
-            if actual != expected {
+            if OciSha256(actual) != expected {
                 return Err(oci_err(400, "DIGEST_INVALID", "digest mismatch"));
             }
             put_res
@@ -1285,7 +1296,7 @@ async fn handle_monolithic_upload(
     } else if added == 0 {
         bucket
             .put(&key, Vec::<u8>::new())
-            .sha256(expected.to_vec())
+            .sha256(expected.0.to_vec())
             .execute()
             .await
             .map_err(io_err)?
@@ -1297,7 +1308,7 @@ async fn handle_monolithic_upload(
         let concat_stream = streams::objects(env.bucket("FILES").map_err(io_err)?, obj_parts);
         let put_res = bucket
             .put(&key, Data::ReadableStream(concat_stream))
-            .sha256(expected.to_vec())
+            .sha256(expected.0.to_vec())
             .execute()
             .await;
         match put_res {
@@ -1653,7 +1664,8 @@ async fn handle_upload_finalize(
     let Some(hex) = parse_sha256_digest(&digest_param) else {
         return Err(oci_err(400, "DIGEST_INVALID", "invalid sha256 digest"));
     };
-    let expected = digest_from_hex(hex).map_err(|_| oci_err(400, "DIGEST_INVALID", "bad hex"))?;
+    let expected =
+        oci_sha256_from_hex(hex).map_err(|_| oci_err(400, "DIGEST_INVALID", "bad hex"))?;
 
     let status_reply = storage_call(
         req,
@@ -1902,14 +1914,14 @@ async fn handle_upload_finalize(
         return Err(oci_err(500, "UNKNOWN", "unexpected finalize plan"));
     };
 
-    let key = pack_key(&live.grant.tenant, &PackId(hex.to_string()));
+    let key = oci_blob_key_hex(&live.grant.tenant, hex);
     let skipped_put = already_sealed && existing_etag.is_some();
     let etag = if let Some(et) = existing_etag.filter(|_| already_sealed) {
         et
     } else if total_size == 0 {
         bucket
             .put(&key, Vec::<u8>::new())
-            .sha256(expected.to_vec())
+            .sha256(expected.0.to_vec())
             .execute()
             .await
             .map_err(io_err)?
@@ -1919,7 +1931,7 @@ async fn handle_upload_finalize(
         let concat_stream = streams::objects(env.bucket("FILES").map_err(io_err)?, parts);
         bucket
             .put(&key, Data::ReadableStream(concat_stream))
-            .sha256(expected.to_vec())
+            .sha256(expected.0.to_vec())
             .execute()
             .await
             .map_err(io_err)?
@@ -2111,8 +2123,8 @@ async fn handle_manifest_put(
             .map_err(RegErr::Errno)?;
     }
 
-    let actual_digest_bytes = sha256(&body);
-    let actual_hex = digest_to_hex(&actual_digest_bytes);
+    let actual_digest_bytes = oci_sha256(&body);
+    let actual_hex = oci_sha256_to_hex(&actual_digest_bytes);
     if let Some(ref exp) = expected_digest
         && exp != &actual_hex
     {
@@ -2241,7 +2253,7 @@ async fn handle_manifest_put(
     let mkey = manifest_key(&live.grant.tenant, &actual_hex);
     bucket
         .put(&mkey, body)
-        .sha256(actual_digest_bytes.to_vec())
+        .sha256(actual_digest_bytes.0.to_vec())
         .execute()
         .await
         .map_err(io_err)?;
@@ -2545,5 +2557,76 @@ mod tests {
     fn rfc3339_formatting_matches_known_timestamps() {
         assert_eq!(format_rfc3339(0), "1970-01-01T00:00:00Z");
         assert_eq!(format_rfc3339(1_700_000_000), "2023-11-14T22:13:20Z");
+    }
+
+    #[test]
+    fn bearer_jwt_uses_hs384_and_hkdf_sha384_and_rejects_hs256_and_tamper() {
+        assert_eq!(
+            URL_SAFE_NO_PAD.encode(br#"{"alg":"HS384","typ":"JWT"}"#),
+            JWT_HEADER_B64
+        );
+        let secret = "test-session-secret-0123456789abcdef";
+        let expected_key = pqc_common::hkdf_sha384_derive::<48>(
+            secret.as_bytes(),
+            b"os.secret.v2",
+            &[b"os.registry.bearer.v2"],
+        );
+        assert_eq!(derive_jwt_signing_key(secret), expected_key);
+
+        let claims = RegistryJwtClaims {
+            iss: JWT_ISSUER.into(),
+            sub: "u1000".into(),
+            aud: "registry.local".into(),
+            uid: 1000,
+            iat: 1_700_000_000,
+            exp: 1_700_000_900,
+            jti: "jti-1".into(),
+            access: vec![OciAccessEntry {
+                kind: "repository".into(),
+                name: "org/app".into(),
+                actions: vec!["pull".into(), "push".into()],
+            }],
+            ns: Some("session.1".into()),
+            cred_hash: Some("ab".repeat(48)),
+        };
+
+        let token = sign_jwt_with_secret(secret, &claims).unwrap();
+        let parts: Vec<&str> = token.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0], JWT_HEADER_B64);
+        assert_eq!(URL_SAFE_NO_PAD.decode(parts[2]).unwrap().len(), 48);
+
+        let parsed = verify_jwt_with_secret(secret, &token, 1_700_000_100).unwrap();
+        assert_eq!(parsed.sub, "u1000");
+        assert_eq!(parsed.uid, 1000);
+        assert!(jwt_grants_action(&parsed, "org/app", true));
+
+        // Wrong secret rejected.
+        assert!(verify_jwt_with_secret("wrong-secret", &token, 1_700_000_100).is_err());
+        // Expired token rejected.
+        assert!(verify_jwt_with_secret(secret, &token, 1_700_000_900).is_err());
+        // Future iat (> now + 30s) rejected.
+        assert!(verify_jwt_with_secret(secret, &token, 1_699_999_900).is_err());
+        // Tampered signature rejected.
+        let mut tampered_sig = parts[2].as_bytes().to_vec();
+        tampered_sig[0] = if tampered_sig[0] == b'A' { b'B' } else { b'A' };
+        let bad_sig_tok = format!(
+            "{}.{}.{}",
+            parts[0],
+            parts[1],
+            String::from_utf8(tampered_sig).unwrap()
+        );
+        assert!(verify_jwt_with_secret(secret, &bad_sig_tok, 1_700_000_100).is_err());
+
+        // Legacy HS256 JWT (even signed with v1 or v2 key!) is strictly rejected.
+        let hs256_hdr = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
+        let legacy_input = format!("{hs256_hdr}.{}", parts[1]);
+        let mut mac256 = Hmac::<Sha256>::new_from_slice(&expected_key).unwrap();
+        mac256.update(legacy_input.as_bytes());
+        let legacy_tok = format!(
+            "{legacy_input}.{}",
+            URL_SAFE_NO_PAD.encode(mac256.finalize().into_bytes())
+        );
+        assert!(verify_jwt_with_secret(secret, &legacy_tok, 1_700_000_100).is_err());
     }
 }

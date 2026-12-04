@@ -1,11 +1,13 @@
-//! Native `cowfs` Snapshot Artifact v1 (`application/vnd.os.cowfs.snapshot.v1`) over the shared
-//! immutable `COWP` pack store (`docs/architecture/contract.md` §2.15; #81).
+//! Native `cowfs` Snapshot Artifact v2 (`application/vnd.os.cowfs.snapshot.v1`) over the immutable
+//! `COWP` v2 pack store (`docs/architecture/contract.md` §2.15; #81).
 //!
-//! - Zero byte-format conversion: `COWP` packs are pushed and pulled verbatim as OCI blobs whose
-//!   digest `sha256:<pack_id>` equals their `cowfs` `PackId`.
-//! - Deterministic binary `NodePack` (`COWNP1\0\0`) and `BlockDir` (`COWBD1\0\0`) enable lazy
+//! - Zero byte-format conversion: `COWP` v2 packs (addressed internally by 48-byte SHA-384
+//!   `CasDigest` / `PackId`) are pushed and pulled verbatim as OCI blobs addressed by their real
+//!   `OciSha256` (`sha256:<64-hex>`), with an explicit manifest-authenticated
+//!   `org.os.cowfs.pack_id` annotation binding each `(CasDigest <-> OciSha256)` pair.
+//! - Deterministic binary `NodePack` (`COWNP2\0\0`) and `BlockDir` (`COWBD2\0\0`) enable lazy
 //!   read-only mounting with **zero `COWP` data packs fetched at mount** and bounded `<= 1 MiB`
-//!   SHA-256-verified HTTP `Range` reads.
+//!   SHA-384-verified HTTP `Range` reads.
 //! - Large volumes shard automatically into an OCI Image Index (`application/vnd.oci.image.index.v1+json`)
 //!   of self-contained shard manifests with zero origin hostnames or external URLs.
 
@@ -16,34 +18,39 @@ use abi::Errno;
 use abi::contract::{Durability, WriterModel};
 use abi::fs::Timespec;
 use abi::registry::{CowfsOciPullResp, CowfsOciPushResp};
-use os_oci::{
-    COWFS_BLOCKDIR_LAYER_MEDIA_TYPE, COWFS_NODEPACK_LAYER_MEDIA_TYPE, COWFS_PACK_LAYER_MEDIA_TYPE,
-    COWFS_SNAPSHOT_ARTIFACT_TYPE, COWFS_SNAPSHOT_CONFIG_MEDIA_TYPE,
-    COWFS_SNAPSHOT_SHARD_ARTIFACT_TYPE, CowfsSnapshotConfig, OCI_IMAGE_INDEX_MEDIA_TYPE,
-    OCI_IMAGE_MANIFEST_MEDIA_TYPE, OciDescriptor, OciImageIndex, OciImageManifest,
-    parse_sha256_digest,
-};
 use cowtree::pack::{
     PACK_FOOTER_BYTES, decode_pack_footer, decode_pack_trailer, decode_pack_trailer_bytes,
     verify_block_digest,
 };
 use cowtree::{
-    BlockLoc, COWFS_FORMAT_VERSION, CommitRequest, Digest, EXTENT_MAX_BYTES, ForkRequest,
-    GcLockGuard, GcRoot, HeadStore, KIND_EXTENT_DATA, NODE_MAX_BYTES, Node, PACK_MAX_BYTES, PackId,
-    PackMeta, PackStore, PackTrailer, ReceiveCommitRequest, RoPinGuard, RootObject, SnapshotRecord,
-    VolumeHead, VolumeId, WriterLease, WriterMode, digest_from_hex, digest_to_hex, sha256,
+    BlockLoc, COWFS_FORMAT_VERSION, CasDigest, CommitRequest, Digest, EXTENT_MAX_BYTES,
+    ForkRequest, GcLockGuard, GcRoot, HeadStore, KIND_EXTENT_DATA, NODE_MAX_BYTES, Node, OciSha256,
+    PACK_MAX_BYTES, PackId, PackMeta, PackStore, PackTrailer, ReceiveCommitRequest, RoPinGuard,
+    RootObject, SnapshotRecord, VolumeHead, VolumeId, WriterLease, WriterMode, digest_from_hex,
+    digest_to_hex, oci_sha256, oci_sha256_from_prefixed, sha384,
+};
+use os_oci::{
+    COWFS_BLOCKDIR_LAYER_MEDIA_TYPE, COWFS_NODEPACK_LAYER_MEDIA_TYPE, COWFS_PACK_LAYER_MEDIA_TYPE,
+    COWFS_SNAPSHOT_ARTIFACT_TYPE, COWFS_SNAPSHOT_CONFIG_MEDIA_TYPE,
+    COWFS_SNAPSHOT_SHARD_ARTIFACT_TYPE, CowfsSnapshotConfig, OCI_IMAGE_INDEX_MEDIA_TYPE,
+    OCI_IMAGE_MANIFEST_MEDIA_TYPE, OciDescriptor, OciImageIndex, OciImageManifest,
 };
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use vfs::{BoxFuture, Result};
 
-/// Magic header for `NodePack` blobs (`application/vnd.os.cowfs.nodepack.v1`).
-pub const NODEPACK_MAGIC: [u8; 8] = *b"COWNP1\0\0";
-/// Magic header for `BlockDir` blobs (`application/vnd.os.cowfs.blockdir.v1`).
-pub const BLOCKDIR_MAGIC: [u8; 8] = *b"COWBD1\0\0";
+/// Magic header for `NodePack` blobs (`COWNP2\0\0`, SHA-384 `CasDigest` entries).
+pub const NODEPACK_MAGIC: [u8; 8] = *b"COWNP2\0\0";
+/// Magic header for `BlockDir` blobs (`COWBD2\0\0`, SHA-384 `CasDigest` entries).
+pub const BLOCKDIR_MAGIC: [u8; 8] = *b"COWBD2\0\0";
+/// Manifest descriptor annotation binding an OCI `COWP` pack layer's `OciSha256` to its
+/// CowFS SHA-384 `CasDigest` (`PackId`).
+pub const COWFS_PACK_ID_ANNOTATION: &str = "org.os.cowfs.pack_id";
 pub const SNAPSHOT_ARTIFACT_FORMAT: &str = "os.cowfs.snapshot";
-pub const SNAPSHOT_ARTIFACT_VERSION: u32 = 1;
+pub const SNAPSHOT_ARTIFACT_VERSION: u32 = 2;
+const NODEPACK_VERSION: u16 = 2;
+const BLOCKDIR_VERSION: u16 = 2;
 const NODEPACK_MAX_SHARD_BYTES: usize = 4 * 1024 * 1024;
 const BLOCKDIR_MAX_SHARD_BYTES: usize = 4 * 1024 * 1024;
 
@@ -69,7 +76,7 @@ impl Default for OciPushOptions {
     }
 }
 
-/// Encode `(digest, raw_node_bytes)` pairs into one or more deterministic `<= 4 MiB` `COWNP1\0\0`
+/// Encode `(digest, raw_node_bytes)` pairs into one or more deterministic `<= 4 MiB` `COWNP2\0\0`
 /// `NodePack` shards with entries sorted strictly ascending by digest.
 pub fn encode_nodepacks(mut nodes: Vec<(Digest, Vec<u8>)>) -> Result<Vec<Vec<u8>>> {
     nodes.sort_by_key(|a| a.0);
@@ -81,7 +88,7 @@ pub fn encode_nodepacks(mut nodes: Vec<(Digest, Vec<u8>)>) -> Result<Vec<Vec<u8>
         if bytes.len() > NODE_MAX_BYTES {
             return Err(Errno::EFBIG);
         }
-        let entry_len = 32 + 4 + bytes.len();
+        let entry_len = CasDigest::LEN + 4 + bytes.len();
         if !batch.is_empty() && cur_len + entry_len > NODEPACK_MAX_SHARD_BYTES {
             shards.push(encode_single_nodepack(&batch)?);
             batch.clear();
@@ -99,25 +106,25 @@ pub fn encode_nodepacks(mut nodes: Vec<(Digest, Vec<u8>)>) -> Result<Vec<Vec<u8>
 fn encode_single_nodepack(entries: &[(Digest, Vec<u8>)]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     out.extend_from_slice(&NODEPACK_MAGIC);
-    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&NODEPACK_VERSION.to_be_bytes());
     let count = u32::try_from(entries.len()).map_err(|_| Errno::EFBIG)?;
     out.extend_from_slice(&count.to_be_bytes());
     for (digest, bytes) in entries {
         let len = u32::try_from(bytes.len()).map_err(|_| Errno::EFBIG)?;
-        out.extend_from_slice(digest);
+        out.extend_from_slice(digest.as_slice());
         out.extend_from_slice(&len.to_be_bytes());
         out.extend_from_slice(bytes);
     }
     Ok(out)
 }
 
-/// Decode and SHA-256-verify a `COWNP1\0\0` `NodePack` blob.
+/// Decode and SHA-384-verify a `COWNP2\0\0` `NodePack` blob.
 pub fn decode_nodepack(bytes: &[u8]) -> Result<Vec<(Digest, Vec<u8>)>> {
     if bytes.len() < 14 || bytes[0..8] != NODEPACK_MAGIC {
         return Err(Errno::EIO);
     }
     let version = u16::from_be_bytes([bytes[8], bytes[9]]);
-    if version != 1 {
+    if version != NODEPACK_VERSION {
         return Err(Errno::EPROTONOSUPPORT);
     }
     let count = u32::from_be_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]) as usize;
@@ -125,13 +132,13 @@ pub fn decode_nodepack(bytes: &[u8]) -> Result<Vec<(Digest, Vec<u8>)>> {
     let mut out = Vec::with_capacity(count.min(4096));
     let mut prev: Option<Digest> = None;
     for _ in 0..count {
-        let entry_hdr_end = cursor.checked_add(36).ok_or(Errno::EIO)?;
+        let entry_hdr_end = cursor.checked_add(CasDigest::LEN + 4).ok_or(Errno::EIO)?;
         if entry_hdr_end > bytes.len() {
             return Err(Errno::EIO);
         }
-        let mut digest = [0u8; 32];
-        digest.copy_from_slice(&bytes[cursor..cursor + 32]);
-        cursor += 32;
+        let digest =
+            CasDigest::from_slice(&bytes[cursor..cursor + CasDigest::LEN]).map_err(|_| Errno::EIO)?;
+        cursor += CasDigest::LEN;
         if let Some(p) = prev
             && digest <= p
         {
@@ -146,7 +153,7 @@ pub fn decode_nodepack(bytes: &[u8]) -> Result<Vec<(Digest, Vec<u8>)>> {
         }
         let raw = bytes[cursor..data_end].to_vec();
         cursor = data_end;
-        if sha256(&raw) != digest {
+        if sha384(&raw) != digest {
             return Err(Errno::EIO);
         }
         out.push((digest, raw));
@@ -157,7 +164,7 @@ pub fn decode_nodepack(bytes: &[u8]) -> Result<Vec<(Digest, Vec<u8>)>> {
     Ok(out)
 }
 
-/// Encode `(block_digest, BlockLoc)` entries into one or more deterministic `<= 4 MiB` `COWBD1\0\0`
+/// Encode `(block_digest, BlockLoc)` entries into one or more deterministic `<= 4 MiB` `COWBD2\0\0`
 /// `BlockDir` shards with entries sorted strictly ascending by `block_digest`.
 pub fn encode_blockdirs(
     pack_ids: &[Digest],
@@ -165,11 +172,12 @@ pub fn encode_blockdirs(
 ) -> Result<Vec<Vec<u8>>> {
     entries.sort_by_key(|a| a.0);
     entries.dedup_by(|a, b| a.0 == b.0);
-    let header_len = 8 + 2 + 4 + pack_ids.len() * 32 + 4;
+    let header_len = 8 + 2 + 4 + pack_ids.len() * CasDigest::LEN + 4;
     if header_len >= BLOCKDIR_MAX_SHARD_BYTES {
         return Err(Errno::EFBIG);
     }
-    let max_entries_per_shard = ((BLOCKDIR_MAX_SHARD_BYTES - header_len) / 44).max(1);
+    const ENTRY_BYTES: usize = CasDigest::LEN + 12; // 60
+    let max_entries_per_shard = ((BLOCKDIR_MAX_SHARD_BYTES - header_len) / ENTRY_BYTES).max(1);
     if entries.is_empty() {
         return Ok(vec![encode_single_blockdir(pack_ids, &[])?]);
     }
@@ -184,18 +192,20 @@ fn encode_single_blockdir(
     pack_ids: &[Digest],
     entries: &[(Digest, u32, u32, u32)],
 ) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(18 + pack_ids.len() * 32 + entries.len() * 44);
+    let mut out = Vec::with_capacity(
+        18 + pack_ids.len() * CasDigest::LEN + entries.len() * (CasDigest::LEN + 12),
+    );
     out.extend_from_slice(&BLOCKDIR_MAGIC);
-    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&BLOCKDIR_VERSION.to_be_bytes());
     let pcount = u32::try_from(pack_ids.len()).map_err(|_| Errno::EFBIG)?;
     out.extend_from_slice(&pcount.to_be_bytes());
     for pid in pack_ids {
-        out.extend_from_slice(pid);
+        out.extend_from_slice(pid.as_slice());
     }
     let ecount = u32::try_from(entries.len()).map_err(|_| Errno::EFBIG)?;
     out.extend_from_slice(&ecount.to_be_bytes());
     for (bdig, pack_idx, offset, len) in entries {
-        out.extend_from_slice(bdig);
+        out.extend_from_slice(bdig.as_slice());
         out.extend_from_slice(&pack_idx.to_be_bytes());
         out.extend_from_slice(&offset.to_be_bytes());
         out.extend_from_slice(&len.to_be_bytes());
@@ -203,18 +213,18 @@ fn encode_single_blockdir(
     Ok(out)
 }
 
-/// Decode a `COWBD1\0\0` `BlockDir` blob into `(block_digest, BlockLoc)` mappings.
+/// Decode a `COWBD2\0\0` `BlockDir` blob into `(block_digest, BlockLoc)` mappings.
 pub fn decode_blockdir(bytes: &[u8]) -> Result<Vec<(Digest, BlockLoc)>> {
     if bytes.len() < 18 || bytes[0..8] != BLOCKDIR_MAGIC {
         return Err(Errno::EIO);
     }
     let version = u16::from_be_bytes([bytes[8], bytes[9]]);
-    if version != 1 {
+    if version != BLOCKDIR_VERSION {
         return Err(Errno::EPROTONOSUPPORT);
     }
     let pack_count = u32::from_be_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]) as usize;
     let mut cursor = 14usize;
-    let packs_bytes = pack_count.checked_mul(32).ok_or(Errno::EIO)?;
+    let packs_bytes = pack_count.checked_mul(CasDigest::LEN).ok_or(Errno::EIO)?;
     let packs_end = cursor
         .checked_add(packs_bytes)
         .and_then(|v| v.checked_add(4))
@@ -224,23 +234,25 @@ pub fn decode_blockdir(bytes: &[u8]) -> Result<Vec<(Digest, BlockLoc)>> {
     }
     let mut pack_ids = Vec::with_capacity(pack_count);
     for _ in 0..pack_count {
-        let mut d = [0u8; 32];
-        d.copy_from_slice(&bytes[cursor..cursor + 32]);
-        cursor += 32;
+        let d =
+            CasDigest::from_slice(&bytes[cursor..cursor + CasDigest::LEN]).map_err(|_| Errno::EIO)?;
+        cursor += CasDigest::LEN;
         pack_ids.push(PackId(digest_to_hex(&d)));
     }
     let entry_count = u32::from_be_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
     cursor += 4;
-    let entries_bytes = entry_count.checked_mul(44).ok_or(Errno::EIO)?;
+    let entries_bytes = entry_count
+        .checked_mul(CasDigest::LEN + 12)
+        .ok_or(Errno::EIO)?;
     if cursor.checked_add(entries_bytes) != Some(bytes.len()) {
         return Err(Errno::EIO);
     }
     let mut out = Vec::with_capacity(entry_count.min(4096));
     let mut prev: Option<Digest> = None;
     for _ in 0..entry_count {
-        let mut bdig = [0u8; 32];
-        bdig.copy_from_slice(&bytes[cursor..cursor + 32]);
-        cursor += 32;
+        let bdig =
+            CasDigest::from_slice(&bytes[cursor..cursor + CasDigest::LEN]).map_err(|_| Errno::EIO)?;
+        cursor += CasDigest::LEN;
         if let Some(p) = prev
             && bdig <= p
         {
@@ -261,7 +273,7 @@ pub fn decode_blockdir(bytes: &[u8]) -> Result<Vec<(Digest, BlockLoc)>> {
             raw_len: len,
             flags: 0,
         };
-        loc.validate_v1()?;
+        loc.validate()?;
         out.push((bdig, loc));
     }
     Ok(out)
@@ -272,7 +284,7 @@ async fn upload_blob_if_missing<T: OciTransport>(
     repo: &str,
     bytes: &[u8],
 ) -> Result<(String, u64, bool)> {
-    let digest = format!("sha256:{}", digest_to_hex(&sha256(bytes)));
+    let digest = oci_sha256(bytes).to_prefixed();
     let size = bytes.len() as u64;
     if client.head_blob(repo, &digest).await?.is_some() {
         return Ok((digest, size, false));
@@ -380,7 +392,7 @@ async fn push_pinned_snapshot<H: HeadStore, P: PackStore, T: OciTransport>(
                             && seen_blocks.insert(bdig)
                         {
                             let loc = head_store.lookup_block(&bdig).await?.ok_or(Errno::EIO)?;
-                            loc.validate_v1()?;
+                            loc.validate()?;
                             blocks_by_pack
                                 .entry(loc.pack_id.clone())
                                 .or_default()
@@ -473,38 +485,42 @@ async fn push_pinned_snapshot<H: HeadStore, P: PackStore, T: OciTransport>(
             });
         }
 
-        // Push raw immutable COWP packs directly (ZERO byte-format conversion!).
+        // Push raw immutable COWP v2 packs directly (ZERO byte-format conversion!), computing the
+        // real OCI SHA-256 blob digest and binding it to the CowFS SHA-384 PackId in manifest
+        // annotations (`org.os.cowfs.pack_id`).
         for pid in *chunk {
-            let expected_digest = format!("sha256:{}", pid.0);
             let pack_len = pack_store.stat_pack(pid).await?.ok_or(Errno::EIO)?;
             if pack_len > PACK_MAX_BYTES as u64 {
                 return Err(Errno::EFBIG);
             }
-            let size = if let Some(remote_len) = client.head_blob(repo, &expected_digest).await? {
+            let raw_pack = pack_store.read_pack_range(pid, 0, pack_len as u32).await?;
+            if raw_pack.len() as u64 != pack_len || digest_to_hex(&sha384(&raw_pack)) != pid.0 {
+                return Err(Errno::EIO);
+            }
+            let _ = decode_pack_trailer(&raw_pack)?;
+            let oci_digest = oci_sha256(&raw_pack).to_prefixed();
+            let size = if let Some(remote_len) = client.head_blob(repo, &oci_digest).await? {
                 if remote_len != pack_len {
                     return Err(Errno::EIO);
                 }
                 remote_len
             } else {
-                let raw_pack = pack_store.read_pack_range(pid, 0, pack_len as u32).await?;
-                if digest_to_hex(&sha256(&raw_pack)) != pid.0 {
-                    return Err(Errno::EIO);
-                }
-                let _ = decode_pack_trailer(&raw_pack)?;
                 client
-                    .put_blob_monolithic(repo, &expected_digest, &raw_pack)
+                    .put_blob_monolithic(repo, &oci_digest, &raw_pack)
                     .await?;
                 packs_pushed = packs_pushed.saturating_add(1);
                 bytes_pushed = bytes_pushed.saturating_add(raw_pack.len() as u64);
                 raw_pack.len() as u64
             };
             shard_bytes = shard_bytes.saturating_add(size);
+            let mut pack_ann = BTreeMap::new();
+            pack_ann.insert(COWFS_PACK_ID_ANNOTATION.into(), pid.0.clone());
             layers.push(OciDescriptor {
                 media_type: COWFS_PACK_LAYER_MEDIA_TYPE.into(),
-                digest: expected_digest,
+                digest: oci_digest,
                 size,
                 urls: None,
-                annotations: None,
+                annotations: Some(pack_ann),
                 artifact_type: None,
                 platform: None,
                 data: None,
@@ -559,7 +575,7 @@ async fn push_pinned_snapshot<H: HeadStore, P: PackStore, T: OciTransport>(
         };
         let manifest_bytes = serde_json::to_vec(&manifest).map_err(|_| Errno::EIO)?;
         if use_index {
-            let shard_digest = format!("sha256:{}", digest_to_hex(&sha256(&manifest_bytes)));
+            let shard_digest = oci_sha256(&manifest_bytes).to_prefixed();
             let (pushed, _) = client
                 .put_manifest(
                     repo,
@@ -637,7 +653,8 @@ struct ResolvedSnapshot {
     volume_uuid: String,
     nodes: HashMap<Digest, Vec<u8>>,
     blocks: HashMap<Digest, BlockLoc>,
-    pack_sizes: HashMap<PackId, u64>,
+    /// Explicit manifest-authenticated `(CasDigest PackId -> (OciSha256, pack_size))` mapping.
+    packs: HashMap<PackId, (OciSha256, u64)>,
 }
 
 async fn resolve_snapshot_metadata<T: OciTransport>(
@@ -690,7 +707,8 @@ async fn resolve_snapshot_metadata<T: OciTransport>(
     let mut nodes: HashMap<Digest, Vec<u8>> = HashMap::new();
     let mut node_bytes_total = 0usize;
     let mut blocks: HashMap<Digest, BlockLoc> = HashMap::new();
-    let mut pack_sizes: HashMap<PackId, u64> = HashMap::new();
+    let mut packs: HashMap<PackId, (OciSha256, u64)> = HashMap::new();
+    let mut oci_to_pack: HashMap<OciSha256, PackId> = HashMap::new();
 
     for manifest in &shard_manifests {
         if manifest.config.media_type != COWFS_SNAPSHOT_CONFIG_MEDIA_TYPE {
@@ -745,16 +763,32 @@ async fn resolve_snapshot_metadata<T: OciTransport>(
                 }
                 COWFS_PACK_LAYER_MEDIA_TYPE => {
                     // Metadata only! ZERO COWP data packs downloaded here!
-                    let hex = parse_sha256_digest(&layer.digest).ok_or(Errno::EIO)?;
+                    let oci_digest =
+                        oci_sha256_from_prefixed(&layer.digest).map_err(|_| Errno::EIO)?;
                     if layer.size > PACK_MAX_BYTES as u64 {
                         return Err(Errno::EFBIG);
                     }
-                    let pid = PackId(hex.to_string());
-                    if !pack_sizes.contains_key(&pid) {
-                        if pack_sizes.len() >= MAX_SNAPSHOT_PACKS {
+                    let raw_pid = layer
+                        .annotations
+                        .as_ref()
+                        .and_then(|a| a.get(COWFS_PACK_ID_ANNOTATION))
+                        .ok_or(Errno::EIO)?;
+                    let pid = PackId::parse(raw_pid.clone()).map_err(|_| Errno::EIO)?;
+                    if let Some(&(prev_oci, prev_size)) = packs.get(&pid) {
+                        if prev_oci != oci_digest || prev_size != layer.size {
+                            return Err(Errno::EIO);
+                        }
+                    } else {
+                        if packs.len() >= MAX_SNAPSHOT_PACKS {
                             return Err(Errno::EFBIG);
                         }
-                        pack_sizes.insert(pid, layer.size);
+                        if let Some(prev_pid) = oci_to_pack.get(&oci_digest)
+                            && prev_pid != &pid
+                        {
+                            return Err(Errno::EIO);
+                        }
+                        oci_to_pack.insert(oci_digest, pid.clone());
+                        packs.insert(pid, (oci_digest, layer.size));
                     }
                 }
                 _ => {}
@@ -767,7 +801,7 @@ async fn resolve_snapshot_metadata<T: OciTransport>(
     let _root_obj = RootObject::decode_verified(&root_digest, root_raw)?;
     // Verify every block location references a pack declared in the artifact.
     for loc in blocks.values() {
-        let Some(&psize) = pack_sizes.get(&loc.pack_id) else {
+        let Some(&(_, psize)) = packs.get(&loc.pack_id) else {
             return Err(Errno::EIO);
         };
         if u64::from(loc.offset).saturating_add(u64::from(loc.len)) > psize {
@@ -781,7 +815,7 @@ async fn resolve_snapshot_metadata<T: OciTransport>(
         volume_uuid: volume_uuid.unwrap_or_else(|| format!("oci-{repo}")),
         nodes,
         blocks,
-        pack_sizes,
+        packs,
     })
 }
 
@@ -839,11 +873,15 @@ pub async fn pull_cowfs_snapshot<T: OciTransport, H: HeadStore, P: PackStore>(
         let mut put_packs: Vec<PackMeta> = Vec::new();
         let mut put_blocks: Vec<(Digest, BlockLoc)> = Vec::new();
 
-        for (pack_id, expected_size) in &resolved.pack_sizes {
+        for (pack_id, &(oci_digest, expected_size)) in &resolved.packs {
             if dest_pack_store.stat_pack(pack_id).await?.is_none() {
-                let blob_digest = format!("sha256:{}", pack_id.0);
+                let blob_digest = oci_digest.to_prefixed();
                 let raw_pack = client.get_blob(repo, &blob_digest).await?;
-                if raw_pack.len() as u64 != *expected_size {
+                // Verify exact size AND BOTH digests (OCI SHA-256 + CowFS SHA-384 CasDigest).
+                if raw_pack.len() as u64 != expected_size
+                    || oci_sha256(&raw_pack) != oci_digest
+                    || digest_to_hex(&sha384(&raw_pack)) != pack_id.0
+                {
                     return Err(Errno::EIO);
                 }
                 let trailer = decode_pack_trailer(&raw_pack)?;
@@ -881,16 +919,26 @@ pub async fn pull_cowfs_snapshot<T: OciTransport, H: HeadStore, P: PackStore>(
                 put_blocks.extend(locs);
                 packs_pulled = packs_pulled.saturating_add(1);
             } else {
-                // Pack already exists locally; verify its length and derive canonical BlockLocs
-                // directly from its verified local trailer (never trusting raw BlockDir offsets).
+                // Pack already exists locally; verify its length AND both digests (CasDigest +
+                // OciSha256) and derive canonical BlockLocs directly from its verified local
+                // trailer (never trusting raw BlockDir offsets).
                 let existing_len = dest_pack_store
                     .stat_pack(pack_id)
                     .await?
                     .ok_or(Errno::EIO)?;
-                if existing_len != *expected_size {
+                if existing_len != expected_size {
                     return Err(Errno::EIO);
                 }
-                let trailer = dest_pack_store.read_pack_trailer(pack_id).await?;
+                let raw_pack = dest_pack_store
+                    .read_pack_range(pack_id, 0, existing_len as u32)
+                    .await?;
+                if raw_pack.len() as u64 != expected_size
+                    || oci_sha256(&raw_pack) != oci_digest
+                    || digest_to_hex(&sha384(&raw_pack)) != pack_id.0
+                {
+                    return Err(Errno::EIO);
+                }
+                let trailer = decode_pack_trailer(&raw_pack)?;
                 let locs: Vec<(Digest, BlockLoc)> = trailer
                     .entries
                     .iter()
@@ -931,8 +979,8 @@ pub async fn pull_cowfs_snapshot<T: OciTransport, H: HeadStore, P: PackStore>(
             return Err(Errno::EIO);
         }
 
-        let mut op_seed = Vec::with_capacity(96);
-        op_seed.extend_from_slice(&resolved.root_digest);
+        let mut op_seed = Vec::with_capacity(112);
+        op_seed.extend_from_slice(resolved.root_digest.as_slice());
         op_seed.extend_from_slice(dest_volume.0.as_bytes());
         op_seed.push(0);
         if let Some((inc, fence, ep)) = expected_lease {
@@ -945,7 +993,7 @@ pub async fn pull_cowfs_snapshot<T: OciTransport, H: HeadStore, P: PackStore>(
         }
         op_seed.extend_from_slice(&now.sec.to_be_bytes());
         op_seed.extend_from_slice(&now.nsec.to_be_bytes());
-        let op_hash = sha256(&op_seed);
+        let op_hash = sha384(&op_seed);
         let mut op_id = [0u8; 16];
         op_id.copy_from_slice(&op_hash[..16]);
         let req = ReceiveCommitRequest {
@@ -1003,7 +1051,7 @@ pub struct OciSnapshotHeadStore<T: OciTransport> {
 pub struct OciSnapshotPackStore<T: OciTransport> {
     client: OciClient<T>,
     repo: String,
-    pack_sizes: HashMap<PackId, u64>,
+    packs: HashMap<PackId, (OciSha256, u64)>,
     reads: [AsyncMutex; 4],
     next_read: Cell<usize>,
 }
@@ -1114,7 +1162,7 @@ impl<T: OciTransport> HeadStore for OciSnapshotHeadStore<T> {
     fn get_node<'a>(&'a self, digest: &'a Digest) -> BoxFuture<'a, Vec<u8>> {
         Box::pin(async move {
             let raw = self.nodes.get(digest).ok_or(Errno::ENOENT)?;
-            if sha256(raw) != *digest {
+            if sha384(raw) != *digest {
                 return Err(Errno::EIO);
             }
             Ok(raw.clone())
@@ -1244,7 +1292,7 @@ impl<T: OciTransport> PackStore for OciSnapshotPackStore<T> {
             if len > EXTENT_MAX_BYTES {
                 return Err(Errno::EFBIG);
             }
-            let &pack_size = self.pack_sizes.get(pack_id).ok_or(Errno::ENOENT)?;
+            let &(oci_digest, pack_size) = self.packs.get(pack_id).ok_or(Errno::ENOENT)?;
             let end = u64::from(offset)
                 .checked_add(u64::from(len))
                 .ok_or(Errno::EIO)?;
@@ -1254,7 +1302,7 @@ impl<T: OciTransport> PackStore for OciSnapshotPackStore<T> {
             let slot = self.next_read.get() % self.reads.len();
             self.next_read.set(slot.wrapping_add(1));
             let _guard = self.reads[slot].lock().await;
-            let blob_digest = format!("sha256:{}", pack_id.0);
+            let blob_digest = oci_digest.to_prefixed();
             self.client
                 .get_blob_range(&self.repo, &blob_digest, u64::from(offset), u64::from(len))
                 .await
@@ -1263,7 +1311,7 @@ impl<T: OciTransport> PackStore for OciSnapshotPackStore<T> {
 
     fn read_pack_trailer<'a>(&'a self, pack_id: &'a PackId) -> BoxFuture<'a, PackTrailer> {
         Box::pin(async move {
-            let &pack_size = self.pack_sizes.get(pack_id).ok_or(Errno::ENOENT)?;
+            let &(_, pack_size) = self.packs.get(pack_id).ok_or(Errno::ENOENT)?;
             let pack_len = u32::try_from(pack_size).map_err(|_| Errno::EIO)?;
             if (pack_len as usize) < PACK_FOOTER_BYTES || (pack_len as usize) > PACK_MAX_BYTES {
                 return Err(Errno::EIO);
@@ -1282,12 +1330,12 @@ impl<T: OciTransport> PackStore for OciSnapshotPackStore<T> {
     }
 
     fn stat_pack<'a>(&'a self, pack_id: &'a PackId) -> BoxFuture<'a, Option<u64>> {
-        Box::pin(async move { Ok(self.pack_sizes.get(pack_id).copied()) })
+        Box::pin(async move { Ok(self.packs.get(pack_id).map(|&(_, size)| size)) })
     }
 
     fn list_packs(&self) -> BoxFuture<'_, Vec<PackId>> {
         Box::pin(async move {
-            let mut ids: Vec<PackId> = self.pack_sizes.keys().cloned().collect();
+            let mut ids: Vec<PackId> = self.packs.keys().cloned().collect();
             ids.sort();
             Ok(ids)
         })
@@ -1301,7 +1349,7 @@ impl<T: OciTransport> PackStore for OciSnapshotPackStore<T> {
 /// Mount an OCI `cowfs` snapshot artifact lazily read-only (`WriterModel::Immutable`).
 /// Downloads ONLY manifest(s) + config + `NodePack`(s) + `BlockDir`(s) at mount time (**ZERO `COWP`
 /// data packs fetched at mount**); file data is fetched lazily via bounded `<= 1 MiB` HTTP `Range`
-/// requests and SHA-256 verified against Merkle extent digests on every read.
+/// requests and SHA-384 verified against Merkle extent digests on every read.
 pub async fn open_oci_snapshot_cowfs<T: OciTransport>(
     client: OciClient<T>,
     repo: &str,
@@ -1310,7 +1358,7 @@ pub async fn open_oci_snapshot_cowfs<T: OciTransport>(
 ) -> Result<CowFs<OciSnapshotHeadStore<T>, OciSnapshotPackStore<T>>> {
     let resolved = resolve_snapshot_metadata(&client, repo, reference).await?;
     let volume = VolumeId(resolved.volume_uuid);
-    let pack_ids: HashSet<PackId> = resolved.pack_sizes.keys().cloned().collect();
+    let pack_ids: HashSet<PackId> = resolved.packs.keys().cloned().collect();
 
     let head_store = Rc::new(OciSnapshotHeadStore {
         volume: volume.clone(),
@@ -1325,7 +1373,7 @@ pub async fn open_oci_snapshot_cowfs<T: OciTransport>(
     let pack_store = Rc::new(OciSnapshotPackStore {
         client,
         repo: repo.to_string(),
-        pack_sizes: resolved.pack_sizes,
+        packs: resolved.packs,
         reads: Default::default(),
         next_read: Cell::new(0),
     });

@@ -8,8 +8,10 @@ use std::{collections::HashSet, rc::Rc};
 use vfs::BoxFuture;
 
 pub use abi::remote_volume::{
-    BlockLoc, CommitRequest, Digest, ForkRequest, PackId, PackIndexEntry, PackMeta, PackTrailer,
-    SnapshotRecord, VolumeHead, VolumeId, WriterMode,
+    BlockLoc, CasDigest, CommitRequest, Digest, ForkRequest, OciSha256, PACK_ENC_OVERHEAD_BYTES,
+    PACK_FLAG_COMPRESSED, PACK_FLAG_ENC_AES256GCM, PACK_KNOWN_FLAGS, PackId, PackIndexEntry,
+    PackMeta, PackTrailer, SnapshotRecord, VolumeHead, VolumeId, WriterMode, digest_from_hex,
+    digest_to_hex, oci_sha256_from_hex, oci_sha256_from_prefixed, oci_sha256_to_hex,
 };
 
 /// RAII guard holding the profile Web Lock (`os-vol:<uuid>`) or native exclusive `flock`.

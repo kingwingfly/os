@@ -21,7 +21,7 @@ use os_oci::{
     OCI_LAYER_TAR_MEDIA_TYPE, OciDescriptor, OciImageConfig, OciImageManifest, OciRootFs,
     OciRuntimeConfig, parse_sha256_digest,
 };
-use cowtree::{HeadStore, PackStore, VolumeId, WriterMode, digest_to_hex};
+use cowtree::{HeadStore, OciSha256, PackStore, VolumeId, WriterMode, digest_to_hex, oci_sha256};
 use flate2::read::MultiGzDecoder;
 use flate2::{Compression, GzBuilder};
 use sha2::{Digest as _, Sha256};
@@ -173,11 +173,8 @@ impl<R: Read> BudgetReader<R> {
                 Err(_) => return Err(Errno::EIO),
             }
         }
-        let digest: [u8; 32] = self.hasher.finalize().into();
-        Ok((
-            format!("sha256:{}", digest_to_hex(&digest)),
-            self.layer_read,
-        ))
+        let digest = OciSha256(self.hasher.finalize().into());
+        Ok((digest.to_prefixed(), self.layer_read))
     }
 }
 
@@ -858,7 +855,7 @@ fn make_staging_volume_id(volume: &VolumeId, now: Timespec, salt: usize) -> Volu
     seed.extend_from_slice(&now.sec.to_be_bytes());
     seed.extend_from_slice(&now.nsec.to_be_bytes());
     seed.extend_from_slice(&(salt as u64).to_be_bytes());
-    let h = cowtree::sha256(&seed);
+    let h = cowtree::sha384(&seed);
     VolumeId(format!("oci-stage-{}", &digest_to_hex(&h)[..16]))
 }
 
@@ -1039,14 +1036,14 @@ pub async fn import_oci_tar_layers<H: HeadStore + 'static, P: PackStore + 'stati
             seed.extend_from_slice(&fence.to_be_bytes());
             seed.extend_from_slice(&epoch.to_be_bytes());
         }
-        seed.extend_from_slice(&stage_root);
+        seed.extend_from_slice(stage_root.as_slice());
         seed.extend_from_slice(volume.0.as_bytes());
         seed.extend_from_slice(&now.sec.to_be_bytes());
         seed.extend_from_slice(&now.nsec.to_be_bytes());
         if let Some(s) = snapshot_name {
             seed.extend_from_slice(s.as_bytes());
         }
-        let op_hash = cowtree::sha256(&seed);
+        let op_hash = cowtree::sha384(&seed);
         let mut op_id = [0u8; 16];
         op_id.copy_from_slice(&op_hash[..16]);
         let req = cowtree::ReceiveCommitRequest {
@@ -1093,12 +1090,8 @@ impl<W: Write> HashingWriter<W> {
     }
 
     fn finish(self) -> (W, String, u64) {
-        let digest: [u8; 32] = self.hasher.finalize().into();
-        (
-            self.inner,
-            format!("sha256:{}", digest_to_hex(&digest)),
-            self.written,
-        )
+        let digest = OciSha256(self.hasher.finalize().into());
+        (self.inner, digest.to_prefixed(), self.written)
     }
 }
 
@@ -1464,7 +1457,7 @@ pub fn build_oci_image_config(
         },
     };
     let bytes = serde_json::to_vec(&cfg).map_err(|_| Errno::EIO)?;
-    let digest = format!("sha256:{}", digest_to_hex(&cowtree::sha256(&bytes)));
+    let digest = oci_sha256(&bytes).to_prefixed();
     let desc = OciDescriptor {
         media_type: OCI_IMAGE_CONFIG_MEDIA_TYPE.into(),
         digest,
@@ -1494,7 +1487,7 @@ pub fn build_oci_image_manifest(
         annotations,
     };
     let bytes = serde_json::to_vec(&manifest).map_err(|_| Errno::EIO)?;
-    let digest = format!("sha256:{}", digest_to_hex(&cowtree::sha256(&bytes)));
+    let digest = oci_sha256(&bytes).to_prefixed();
     Ok((manifest, bytes, digest))
 }
 

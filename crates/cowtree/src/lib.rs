@@ -14,8 +14,7 @@ pub mod pack;
 pub mod store;
 pub mod stream;
 
-use abi::Errno;
-use sha2::{Digest as _, Sha256};
+use sha2::{Digest as _, Sha256, Sha384};
 
 pub use archive::{
     ARCHIVE_FOOTER_BYTES, ARCHIVE_FOOTER_MAGIC, ARCHIVE_HEADER_BYTES, ARCHIVE_HEADER_MAGIC,
@@ -34,11 +33,17 @@ pub use node::{
     RAW_VOLUME_MIN_BLOCK_SIZE, ROOT_FEATURE_ACCOUNTING, ROOT_FEATURE_RAW_BLOCK, RawVolumeMeta,
     RootObject,
 };
-pub use pack::{BuiltPack, PackBuilder, decode_pack_trailer, encode_pack, verify_block_digest};
+pub use pack::{
+    BuiltPack, PackBuilder, decode_pack_trailer, encode_pack, validate_v2_pack_entry,
+    verify_block_digest,
+};
 pub use store::{
-    BlockLoc, CommitRequest, Digest, ForkRequest, GcLockGuard, GcRoot, HeadStore, PackId,
-    PackIndexEntry, PackMeta, PackStore, PackTrailer, ReceiveCommitRequest, RoPinGuard,
-    SnapshotRecord, VolumeHead, VolumeId, WriterLease, WriterLockGuard, WriterMode,
+    BlockLoc, CasDigest, CommitRequest, Digest, ForkRequest, GcLockGuard, GcRoot, HeadStore,
+    OciSha256, PACK_ENC_OVERHEAD_BYTES, PACK_FLAG_COMPRESSED, PACK_FLAG_ENC_AES256GCM,
+    PACK_KNOWN_FLAGS, PackId, PackIndexEntry, PackMeta, PackStore, PackTrailer,
+    ReceiveCommitRequest, RoPinGuard, SnapshotRecord, VolumeHead, VolumeId, WriterLease,
+    WriterLockGuard, WriterMode, digest_from_hex, digest_to_hex, oci_sha256_from_hex,
+    oci_sha256_from_prefixed, oci_sha256_to_hex,
 };
 pub use stream::{
     FRAME_BLOCK, FRAME_END, FRAME_NODE, STREAM_CHUNK_BYTES, STREAM_FLAG_INCREMENTAL, STREAM_MAGIC,
@@ -47,8 +52,8 @@ pub use stream::{
 
 /// On-disk / IndexedDB format version (`contract.md` §2.15, §6).
 pub const COWFS_FORMAT_VERSION: u32 = abi::contract::COWFS_FORMAT_VERSION;
-/// Root object magic (`OSCOWFS1`, `contract.md` §2.15).
-pub const COWFS_ROOT_MAGIC: [u8; 8] = *b"OSCOWFS1";
+/// Root object magic (`OSCOWFS2`, `contract.md` §2.15).
+pub const COWFS_ROOT_MAGIC: [u8; 8] = *b"OSCOWFS2";
 /// Maximum serialized CoW B+tree node size (`16 KiB`).
 pub const NODE_MAX_BYTES: usize = 16 * 1024;
 /// Fixed aligned logical data block size (`64 KiB`).
@@ -63,54 +68,31 @@ pub const INLINE_MAX_BYTES: usize = 2 * 1024;
 pub const PACK_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// Pack trailer & footer magic (`COWP`).
 pub const PACK_MAGIC: [u8; 4] = *b"COWP";
-/// Pack trailer format version.
-pub const PACK_VERSION: u16 = 1;
+/// Pack trailer format version (`COWP` v2).
+pub const PACK_VERSION: u16 = 2;
 
 // Fixed wasm32 slab arena budgets (32 MiB total; R7, #77).
 pub const ARENA_TREE_LRU_BYTES: usize = 8 * 1024 * 1024;
 pub const ARENA_CLEAN_DATA_BYTES: usize = 16 * 1024 * 1024;
 pub const ARENA_DIRTY_BYTES: usize = 8 * 1024 * 1024;
 
-/// Compute SHA-256 content address over raw bytes.
-pub fn sha256(bytes: &[u8]) -> Digest {
+/// Compute SHA-384 content address over raw CowTree/CowFS bytes.
+pub fn sha384(bytes: &[u8]) -> CasDigest {
+    let mut hasher = Sha384::new();
+    hasher.update(bytes);
+    let out = hasher.finalize();
+    let mut digest = [0u8; 48];
+    digest.copy_from_slice(&out);
+    CasDigest(digest)
+}
+
+/// Compute SHA-256 digest strictly for OCI Distribution Specification artifacts (blobs,
+/// manifests, configs, layers). Never use for CowTree/CowFS CAS addressing.
+pub fn oci_sha256(bytes: &[u8]) -> OciSha256 {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     let out = hasher.finalize();
     let mut digest = [0u8; 32];
     digest.copy_from_slice(&out);
-    digest
-}
-
-/// Format a 32-byte digest as 64 lowercase hex characters.
-pub fn digest_to_hex(digest: &Digest) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for &b in digest {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
-/// Parse a 64-char lowercase hex string into a 32-byte digest.
-pub fn digest_from_hex(hex: &str) -> vfs::Result<Digest> {
-    if hex.len() != 64 || !hex.is_ascii() {
-        return Err(Errno::EINVAL);
-    }
-    let bytes = hex.as_bytes();
-    let mut out = [0u8; 32];
-    for i in 0..32 {
-        let hi = hex_nibble(bytes[i * 2]).ok_or(Errno::EINVAL)?;
-        let lo = hex_nibble(bytes[i * 2 + 1]).ok_or(Errno::EINVAL)?;
-        out[i] = (hi << 4) | lo;
-    }
-    Ok(out)
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
-    }
+    OciSha256(digest)
 }

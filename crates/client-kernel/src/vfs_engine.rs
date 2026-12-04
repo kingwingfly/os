@@ -2340,11 +2340,11 @@ fn register_cowfs_mounter(
                 return Err(Errno::EINVAL);
             }
 
-            // 1. Read-only `.cowpack` (`OSCOWA1`) loop archive mount (`/dev/loopN`).
+            // 1. Read-only `.cowpack` (`OSCOWA2`) loop archive mount (`/dev/loopN`).
             if let Some(loop_idx) = parse_loop_device_path(&source) {
                 let (backing_file, _binding_ro, archive_format, loop_guard) =
                     loop_reg.acquire_mount(loop_idx, !ro)?;
-                if archive_format != "cowpack-v1" {
+                if archive_format != "cowpack-v2" {
                     drop(loop_guard);
                     return Err(Errno::EINVAL);
                 }

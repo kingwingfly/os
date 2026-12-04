@@ -28,7 +28,7 @@ use cowtree::{
     RootObject, TreeKey, digest_to_hex, verify_block_digest,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
+use sha2::{Digest as _, Sha384};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use vfs::Result;
@@ -270,14 +270,14 @@ async fn verify_archive_contents<R: ArchiveReader + 'static>(
     let root_digest = hs.footer().root_digest;
     let mut report = verify_root_reachable(&hs, &ps, label, 0, root_digest).await?;
 
-    // Stream-verify every indexed pack's full SHA-256 in bounded `64 KiB` chunks so any bit-flip
+    // Stream-verify every indexed pack's full SHA-384 in bounded `64 KiB` chunks so any bit-flip
     // anywhere inside a pack (even in padding or unreferenced regions) is detected.
     for idx in 0..hs.index().packs.len() {
         let pack_entry = hs.index().pack_at(&**hs.reader(), idx).await?;
         if report.errors.len() >= 32 {
             break;
         }
-        let mut hasher = Sha256::new();
+        let mut hasher = Sha384::new();
         let mut rem = pack_entry.len as usize;
         let mut off = pack_entry.offset;
         let mut io_failed = false;
@@ -307,9 +307,9 @@ async fn verify_archive_contents<R: ArchiveReader + 'static>(
         }
         if !io_failed {
             let actual = hasher.finalize();
-            if actual.as_slice() != pack_entry.digest {
+            if actual.as_slice() != pack_entry.digest.as_slice() {
                 report.errors.push(format!(
-                    "archive pack #{idx} ({}): SHA-256 mismatch",
+                    "archive pack #{idx} ({}): SHA-384 mismatch",
                     digest_to_hex(&pack_entry.digest)
                 ));
             }
@@ -918,7 +918,7 @@ async fn verify_extent_block<H: HeadStore, P: PackStore>(
             return None;
         }
     };
-    if loc.validate_v1().is_err() {
+    if loc.validate().is_err() {
         report.errors.push(format!(
             "subvol {subvol_name}: invalid v1 block index entry in pack {}",
             loc.pack_id.0

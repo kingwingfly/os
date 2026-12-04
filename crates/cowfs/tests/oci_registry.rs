@@ -18,10 +18,10 @@ use cowtree::memory::{MemoryHeadStore, MemoryPackStore};
 use cowtree::{PackId, WriterMode};
 use ed25519_dalek::{Signer, SigningKey};
 use os_cowfs::{
-    CowFs, CowFsConfig, CowFsOpenMode, CowFsVolumeDevice, OciClient, OciHttpReply, OciPushOptions,
-    OciTransport, PackStore, VolumeId, attach_ed25519_signature, digest_to_hex,
-    mirror_oci_artifact, open_oci_snapshot_cowfs, pull_cowfs_snapshot, push_cowfs_snapshot, sha256,
-    verify_ed25519_referrers, verify_volume, verify_volume_strict,
+    COWFS_PACK_ID_ANNOTATION, CowFs, CowFsConfig, CowFsOpenMode, CowFsVolumeDevice, OciClient,
+    OciHttpReply, OciPushOptions, OciTransport, PackStore, VolumeId, attach_ed25519_signature,
+    mirror_oci_artifact, oci_sha256, open_oci_snapshot_cowfs, pull_cowfs_snapshot,
+    push_cowfs_snapshot, verify_ed25519_referrers, verify_volume, verify_volume_strict,
 };
 use os_image::{Detached, SIGNING_DOMAIN_OCI_ARTIFACT_V1, Trust, digest, hex, signing_message};
 use std::cell::{Cell, RefCell};
@@ -214,7 +214,7 @@ impl OciTransport for RegTransport {
                 && method == "POST"
             {
                 let expected = parse_query_param(query, "digest").ok_or(Errno::EINVAL)?;
-                let actual = format!("sha256:{}", digest_to_hex(&sha256(body)));
+                let actual = oci_sha256(body).to_prefixed();
                 if actual != expected {
                     return Ok(reply(400, vec![], b"digest mismatch".to_vec()));
                 }
@@ -353,7 +353,7 @@ impl OciTransport for RegTransport {
             // Manifests HEAD/GET/PUT /v2/<repo>/manifests/<ref>
             if let Some((repo, reference)) = rest.rsplit_once("/manifests/") {
                 if method == "PUT" {
-                    let digest = format!("sha256:{}", digest_to_hex(&sha256(body)));
+                    let digest = oci_sha256(body).to_prefixed();
                     if reference.starts_with("sha256:") && reference != digest {
                         return Ok(reply(400, vec![], b"digest mismatch".to_vec()));
                     }
@@ -675,15 +675,18 @@ fn oci_05_sharded_cowfs_snapshot_mirror_offline_lazy_mount_corruption_and_fork()
             pushed.shards
         );
 
-        // Verify ZERO byte-format conversion: pack blobs stored in Registry A equal exact raw COWP packs!
+        // Verify ZERO byte-format conversion: pack blobs stored in Registry A equal exact raw COWP
+        // v2 packs addressed by their real OCI SHA-256 digest (distinct from 96-hex CasDigest)!
         let sample_pid: &PackId = &local_packs[0];
+        assert_eq!(sample_pid.0.len(), 96);
         let local_pack_len = packs.stat_pack(sample_pid).await.unwrap().unwrap();
         let local_pack_bytes = packs
             .read_pack_range(sample_pid, 0, local_pack_len as u32)
             .await
             .unwrap();
+        let sample_oci_digest = oci_sha256(&local_pack_bytes).to_prefixed();
         let remote_pack_bytes = client_a
-            .get_blob("team/snap", &format!("sha256:{}", sample_pid.0))
+            .get_blob("team/snap", &sample_oci_digest)
             .await
             .unwrap();
         assert_eq!(
@@ -739,10 +742,12 @@ fn oci_05_sharded_cowfs_snapshot_mirror_offline_lazy_mount_corruption_and_fork()
 
         // Reset Mirror B blob-get telemetry and open lazy RO mount from Mirror B ONLY.
         reg_b.blob_gets.borrow_mut().clear();
-        let pack_digest_set: HashSet<String> = local_packs
-            .iter()
-            .map(|p| format!("sha256:{}", p.0))
-            .collect();
+        let mut pack_digest_set: HashSet<String> = HashSet::new();
+        for p in &local_packs {
+            let plen = packs.stat_pack(p).await.unwrap().unwrap();
+            let raw = packs.read_pack_range(p, 0, plen as u32).await.unwrap();
+            pack_digest_set.insert(oci_sha256(&raw).to_prefixed());
+        }
 
         let mounted = open_oci_snapshot_cowfs(
             reg_b.client("mirror-b"),
@@ -1079,5 +1084,153 @@ fn oci_08_volume_device_ioctls_work_without_new_syscalls_and_reject_unknown_fiel
         .await
         .unwrap_err();
         assert_eq!(err, Errno::EPERM);
+    });
+}
+
+#[test]
+fn oci_snapshot_cas_pack_id_to_oci_sha256_mapping_and_tamper_rejection() {
+    run(async {
+        let head = Rc::new(MemoryHeadStore::new());
+        let packs = Rc::new(MemoryPackStore::new());
+        let vol = VolumeId("vol-cas-oci-map".into());
+        CowFs::format_volume(&*head, &*packs, vol.clone(), 0, 0, 0o755, (test_clock())())
+            .await
+            .unwrap();
+        let fs = CowFs::open(
+            Rc::clone(&head),
+            Rc::clone(&packs),
+            vol.clone(),
+            CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+            CowFsConfig::local_native(test_clock()),
+        )
+        .await
+        .unwrap();
+        let big = vec![0x5cu8; 96 * 1024];
+        write_new_file(&fs, "blob.bin", &big).await;
+        fs.commit_tx_group().await.unwrap();
+        fs.close_clean().await.unwrap();
+
+        let reg = MockRegistry::new();
+        let client = reg.client("map-test");
+        let pushed = push_cowfs_snapshot(
+            &*head,
+            &*packs,
+            &vol,
+            None,
+            &client,
+            "org/map",
+            "v2",
+            OciPushOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        // Inspect manifest: every COWP pack layer must carry real OciSha256 + 96-hex CasDigest annotation.
+        let (_mdig, _mt, mbytes) = client.get_manifest("org/map", "v2").await.unwrap();
+        let mut manifest: OciImageManifest = serde_json::from_slice(&mbytes).unwrap();
+        let pack_layers: Vec<_> = manifest
+            .layers
+            .iter()
+            .filter(|l| l.media_type == COWFS_PACK_LAYER_MEDIA_TYPE)
+            .collect();
+        assert!(!pack_layers.is_empty());
+        for layer in &pack_layers {
+            assert!(parse_sha256_digest(&layer.digest).is_some());
+            let pid = layer
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get(COWFS_PACK_ID_ANNOTATION))
+                .expect("COWP layer must carry org.os.cowfs.pack_id");
+            assert_eq!(pid.len(), 96);
+            assert_ne!(layer.digest, format!("sha256:{pid}"));
+        }
+
+        // Valid pull verifies both OciSha256 and CasDigest (SHA-384).
+        let dst_head = Rc::new(MemoryHeadStore::new());
+        let dst_packs = Rc::new(MemoryPackStore::new());
+        let pulled = pull_cowfs_snapshot(
+            &client,
+            "org/map",
+            &pushed.manifest_digest,
+            &*dst_head,
+            &*dst_packs,
+            &VolumeId("vol-pulled-ok".into()),
+            None,
+            test_clock()(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(pulled.packs_pulled, pack_layers.len() as u64);
+
+        // Tamper 1: missing `org.os.cowfs.pack_id` annotation -> EIO.
+        let mut missing_ann = manifest.clone();
+        for layer in &mut missing_ann.layers {
+            if layer.media_type == COWFS_PACK_LAYER_MEDIA_TYPE {
+                layer.annotations = None;
+            }
+        }
+        let missing_bytes = serde_json::to_vec(&missing_ann).unwrap();
+        client
+            .put_manifest(
+                "org/map",
+                "missing-ann",
+                "application/vnd.oci.image.manifest.v1+json",
+                &missing_bytes,
+            )
+            .await
+            .unwrap();
+        let err = pull_cowfs_snapshot(
+            &client,
+            "org/map",
+            "missing-ann",
+            &*Rc::new(MemoryHeadStore::new()),
+            &*Rc::new(MemoryPackStore::new()),
+            &VolumeId("vol-missing-ann".into()),
+            None,
+            test_clock()(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, Errno::EIO);
+
+        // Tamper 2: point a valid pack_id to a DIFFERENT valid OCI blob (mismatched CasDigest vs OciSha256) -> EIO!
+        let decoy = b"valid-oci-blob-but-wrong-cowp-sha384".to_vec();
+        let decoy_digest = oci_sha256(&decoy).to_prefixed();
+        client
+            .put_blob_monolithic("org/map", &decoy_digest, &decoy)
+            .await
+            .unwrap();
+        for layer in &mut manifest.layers {
+            if layer.media_type == COWFS_PACK_LAYER_MEDIA_TYPE {
+                layer.digest = decoy_digest.clone();
+                layer.size = decoy.len() as u64;
+            }
+        }
+        let bad_bytes = serde_json::to_vec(&manifest).unwrap();
+        client
+            .put_manifest(
+                "org/map",
+                "mismatch-cas",
+                "application/vnd.oci.image.manifest.v1+json",
+                &bad_bytes,
+            )
+            .await
+            .unwrap();
+        let err2 = pull_cowfs_snapshot(
+            &client,
+            "org/map",
+            "mismatch-cas",
+            &*Rc::new(MemoryHeadStore::new()),
+            &*Rc::new(MemoryPackStore::new()),
+            &VolumeId("vol-mismatch".into()),
+            None,
+            test_clock()(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err2, Errno::EIO);
     });
 }

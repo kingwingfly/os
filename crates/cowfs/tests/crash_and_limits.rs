@@ -516,7 +516,7 @@ fn quota_enospc_bitflip_eio_and_format_version_mismatch_never_wipes_volume() {
     assert!(run(verify_volume(&*hs, &*ps, &vol)).unwrap().ok);
 
     // (b1) Bit-flip 1 byte inside `precious.bin`'s pack file -> read fails closed with EIO BEFORE exposing bytes!
-    let precious_loc = run(hs.lookup_block(&cowtree::sha256(&precious)))
+    let precious_loc = run(hs.lookup_block(&cowtree::sha384(&precious)))
         .unwrap()
         .expect("precious.bin block indexed");
     ps.corrupt_pack_byte(&precious_loc.pack_id, 12).unwrap();

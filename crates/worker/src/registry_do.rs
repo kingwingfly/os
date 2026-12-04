@@ -9,7 +9,7 @@ use crate::{
 use abi::{Errno, volume::CowfsGcResp};
 use os_core::sha256::ResumableSha256;
 use os_oci::{REGISTRY_TAGS_MAX_N, REGISTRY_UPLOAD_TTL_SECS, valid_repo_name, valid_tag};
-use cowtree::digest_from_hex;
+use cowtree::oci_sha256_from_hex;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -296,17 +296,8 @@ struct ManifestRow {
 }
 
 fn find_sealed_blob(db: &Db, digest: &str) -> Option<BlobMetaRow> {
-    if let Some(row) = db
-        .rows::<BlobMetaRow>(
-            "SELECT CAST(size AS TEXT) size, etag FROM registry_blobs WHERE digest=? AND status='sealed'",
-            vec![text(digest)],
-        )
-        .pop()
-    {
-        return Some(row);
-    }
     db.rows::<BlobMetaRow>(
-        "SELECT CAST(size AS TEXT) size, etag FROM packs WHERE pack_id=? AND status='sealed' AND etag IS NOT NULL AND etag != ''",
+        "SELECT CAST(size AS TEXT) size, etag FROM registry_blobs WHERE digest=? AND status='sealed'",
         vec![text(digest)],
     )
     .pop()
@@ -393,7 +384,7 @@ fn unpin_registry_blob(db: &mut Db, pin_id: &str) {
 
 fn verify_manifest_refs(db: &Db, repo: &str, refs: &[(String, String)]) -> VResult<()> {
     for (kind, digest) in refs {
-        digest_from_hex(digest)?;
+        oci_sha256_from_hex(digest)?;
         match kind.as_str() {
             "blob" => {
                 let exists = number(
@@ -450,7 +441,7 @@ pub(crate) fn dispatch(
 
     match action {
         RegistryAction::StatBlob { repo, digest } => {
-            digest_from_hex(&digest)?;
+            oci_sha256_from_hex(&digest)?;
             let row = db
                 .rows::<BlobMetaRow>(
                     "SELECT CAST(b.size AS TEXT) size, b.etag FROM registry_repo_blobs rb JOIN registry_blobs b ON b.digest=rb.digest WHERE rb.repo=? AND rb.digest=? AND b.status='sealed'",
@@ -464,7 +455,7 @@ pub(crate) fn dispatch(
             })
         }
         RegistryAction::DeleteBlob { repo, digest } => {
-            digest_from_hex(&digest)?;
+            oci_sha256_from_hex(&digest)?;
             let exists = number(
                 db,
                 "SELECT 1 n FROM registry_repo_blobs WHERE repo=? AND digest=?",
@@ -494,7 +485,7 @@ pub(crate) fn dispatch(
             from_repo,
             digest,
         } => {
-            digest_from_hex(&digest)?;
+            oci_sha256_from_hex(&digest)?;
             let exists_in_src = number(
                 db,
                 "SELECT 1 n FROM registry_repo_blobs rb JOIN registry_blobs b ON b.digest=rb.digest WHERE rb.repo=? AND rb.digest=? AND b.status='sealed'",
@@ -527,10 +518,10 @@ pub(crate) fn dispatch(
             digest,
             size,
         } => {
-            digest_from_hex(&digest)?;
+            oci_sha256_from_hex(&digest)?;
             if number(
                 db,
-                "SELECT in_flight n FROM gc_pending_deletes WHERE pack_id=?",
+                "SELECT in_flight n FROM gc_pending_deletes WHERE namespace='oci' AND pack_id=?",
                 vec![text(&digest)],
             ) == Some(1)
             {
@@ -540,7 +531,7 @@ pub(crate) fn dispatch(
                 if existing.size == size {
                     let pin_id = format!("reg-mono:{}", &auth::random_token()[..32]);
                     db.run(
-                        "DELETE FROM gc_pending_deletes WHERE pack_id=? AND in_flight=0",
+                        "DELETE FROM gc_pending_deletes WHERE namespace='oci' AND pack_id=? AND in_flight=0",
                         vec![text(&digest)],
                     );
                     pin_registry_blob(db, &pin_id, &digest, auth::now().saturating_add(300));
@@ -569,7 +560,7 @@ pub(crate) fn dispatch(
             }
             let pin_id = format!("reg-mono:{}", &auth::random_token()[..32]);
             db.run(
-                "DELETE FROM gc_pending_deletes WHERE pack_id=? AND in_flight=0",
+                "DELETE FROM gc_pending_deletes WHERE namespace='oci' AND pack_id=? AND in_flight=0",
                 vec![text(&digest)],
             );
             pin_registry_blob(db, &pin_id, &digest, auth::now().saturating_add(300));
@@ -587,10 +578,10 @@ pub(crate) fn dispatch(
             pin_id,
             already_sealed,
         } => {
-            digest_from_hex(&digest)?;
+            oci_sha256_from_hex(&digest)?;
             if number(
                 db,
-                "SELECT in_flight n FROM gc_pending_deletes WHERE pack_id=?",
+                "SELECT in_flight n FROM gc_pending_deletes WHERE namespace='oci' AND pack_id=?",
                 vec![text(&digest)],
             ) == Some(1)
             {
@@ -609,7 +600,7 @@ pub(crate) fn dispatch(
             }
             let already_counted = number(
                 db,
-                "SELECT 1 n FROM (SELECT pack_id id FROM packs WHERE pack_id=?1 AND status!='deleting' UNION SELECT digest FROM registry_blobs WHERE digest=?1 AND status!='deleting')",
+                "SELECT 1 n FROM registry_blobs WHERE digest=?1 AND status!='deleting'",
                 vec![text(&digest)],
             )
             .is_some();
@@ -617,7 +608,7 @@ pub(crate) fn dispatch(
                 return Err(Errno::EDQUOT);
             }
             db.run(
-                "DELETE FROM gc_pending_deletes WHERE pack_id=? AND in_flight=0",
+                "DELETE FROM gc_pending_deletes WHERE namespace='oci' AND pack_id=? AND in_flight=0",
                 vec![text(&digest)],
             );
             db.run(
@@ -737,7 +728,7 @@ pub(crate) fn dispatch(
             final_chunk_len,
             final_chunk_sha256,
         } => {
-            digest_from_hex(&digest)?;
+            oci_sha256_from_hex(&digest)?;
             let row = load_upload(db, &repo, &upload_id, &g.owner)?;
             let pin_id = format!("reg-upload:{upload_id}");
             if row.state != "open" {
@@ -749,7 +740,7 @@ pub(crate) fn dispatch(
                 }
                 if number(
                     db,
-                    "SELECT in_flight n FROM gc_pending_deletes WHERE pack_id=?",
+                    "SELECT in_flight n FROM gc_pending_deletes WHERE namespace='oci' AND pack_id=?",
                     vec![text(&digest)],
                 ) == Some(1)
                 {
@@ -762,7 +753,7 @@ pub(crate) fn dispatch(
                     return Err(Errno::EIO);
                 }
                 db.run(
-                    "DELETE FROM gc_pending_deletes WHERE pack_id=? AND in_flight=0",
+                    "DELETE FROM gc_pending_deletes WHERE namespace='oci' AND pack_id=? AND in_flight=0",
                     vec![text(&digest)],
                 );
                 pin_registry_blob(
@@ -786,7 +777,7 @@ pub(crate) fn dispatch(
             }
             if number(
                 db,
-                "SELECT in_flight n FROM gc_pending_deletes WHERE pack_id=?",
+                "SELECT in_flight n FROM gc_pending_deletes WHERE namespace='oci' AND pack_id=?",
                 vec![text(&digest)],
             ) == Some(1)
             {
@@ -848,7 +839,7 @@ pub(crate) fn dispatch(
                 .map(|r| (r.r2_key, r.len))
                 .collect();
             db.run(
-                "DELETE FROM gc_pending_deletes WHERE pack_id=? AND in_flight=0",
+                "DELETE FROM gc_pending_deletes WHERE namespace='oci' AND pack_id=? AND in_flight=0",
                 vec![text(&digest)],
             );
             let expires = auth::now().saturating_add(REGISTRY_UPLOAD_TTL_SECS);
@@ -893,7 +884,7 @@ pub(crate) fn dispatch(
             etag,
             already_sealed,
         } => {
-            digest_from_hex(&digest)?;
+            oci_sha256_from_hex(&digest)?;
             let row = load_upload(db, &repo, &upload_id, &g.owner)?;
             let pin_id = format!("reg-upload:{upload_id}");
             if row.revision != revision
@@ -911,7 +902,7 @@ pub(crate) fn dispatch(
             }
             if number(
                 db,
-                "SELECT in_flight n FROM gc_pending_deletes WHERE pack_id=?",
+                "SELECT in_flight n FROM gc_pending_deletes WHERE namespace='oci' AND pack_id=?",
                 vec![text(&digest)],
             ) == Some(1)
             {
@@ -931,7 +922,7 @@ pub(crate) fn dispatch(
                 vec![text(&upload_id)],
             );
             db.run(
-                "DELETE FROM gc_pending_deletes WHERE pack_id=? AND in_flight=0",
+                "DELETE FROM gc_pending_deletes WHERE namespace='oci' AND pack_id=? AND in_flight=0",
                 vec![text(&digest)],
             );
             db.run(
@@ -992,7 +983,7 @@ pub(crate) fn dispatch(
             manifest_digest,
             refs,
         } => {
-            digest_from_hex(&manifest_digest)?;
+            oci_sha256_from_hex(&manifest_digest)?;
             let mkey = manifest_key(&g.tenant, &manifest_digest);
             if number(
                 db,
@@ -1016,14 +1007,14 @@ pub(crate) fn dispatch(
             annotations_json,
             refs,
         } => {
-            digest_from_hex(&digest)?;
+            oci_sha256_from_hex(&digest)?;
             if let Some(ref t) = tag
                 && !valid_tag(t)
             {
                 return Err(Errno::EINVAL);
             }
             if let Some(ref s) = subject_digest {
-                digest_from_hex(s)?;
+                oci_sha256_from_hex(s)?;
             }
             verify_manifest_refs(db, &repo, &refs)?;
             let now = auth::now();
@@ -1077,7 +1068,7 @@ pub(crate) fn dispatch(
             is_digest,
         } => {
             let digest = if is_digest {
-                digest_from_hex(&reference)?;
+                oci_sha256_from_hex(&reference)?;
                 reference
             } else {
                 if !valid_tag(&reference) {
@@ -1124,7 +1115,7 @@ pub(crate) fn dispatch(
                 }
                 return Ok(RegistryReply::Done);
             }
-            digest_from_hex(&reference)?;
+            oci_sha256_from_hex(&reference)?;
             let deleted = number(
                 db,
                 "DELETE FROM registry_manifests WHERE repo=? AND digest=? RETURNING 1 n",
@@ -1185,7 +1176,7 @@ pub(crate) fn dispatch(
             subject_digest,
             artifact_type,
         } => {
-            digest_from_hex(&subject_digest)?;
+            oci_sha256_from_hex(&subject_digest)?;
             let limit = n.clamp(1, REGISTRY_TAGS_MAX_N) + 1;
             let rows = db.rows::<ManifestRow>(
                 "SELECT digest, media_type, artifact_type, subject_digest, CAST(size AS TEXT) size, annotations_json FROM registry_manifests
@@ -1403,7 +1394,7 @@ mod security_tests {
     fn already_sealed_uploads_pin_against_gc_and_never_resurrect_swept_blobs() {
         let mut db = Db::testing(&[SCHEMA]);
         db.run(
-            "INSERT INTO schema_meta(version,tenant,store_incarnation,checkpoint_seq,checkpoint_nonce,publication_seq) VALUES(3,'u7',1,1,'start',1)",
+            "INSERT INTO schema_meta(version,tenant,store_incarnation,checkpoint_seq,checkpoint_nonce,publication_seq) VALUES(4,'u7',1,1,'start',1)",
             vec![],
         );
         let d_mono = "11".repeat(32);
@@ -1456,7 +1447,7 @@ mod security_tests {
         assert_eq!(
             number(
                 &db,
-                "SELECT COUNT(*) n FROM gc_pending_deletes WHERE pack_id=?",
+                "SELECT COUNT(*) n FROM gc_pending_deletes WHERE namespace='oci' AND pack_id=?",
                 vec![text(&d_mono)]
             ),
             Some(0)
@@ -1551,7 +1542,7 @@ mod security_tests {
             vec![text(&d_race)],
         );
         db.run(
-            "DELETE FROM gc_pending_deletes WHERE pack_id=?",
+            "DELETE FROM gc_pending_deletes WHERE namespace='oci' AND pack_id=?",
             vec![text(&d_race)],
         );
         assert_eq!(

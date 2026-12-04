@@ -80,8 +80,8 @@ pub const DEVICE_TASK_VERSION: u32 = 1;
 pub const RELEASE_VERSION: u32 = 2;
 /// Negotiated seat and surface protocol implemented by the compositor and host adapters (§2.9).
 pub const GUI_VERSION: u32 = 1;
-/// Fenced remote `cowfs` volume protocol (`incarnation`, `fence`, `epoch`, R2 pack gateway; #80).
-pub const VOLUME_VERSION: u32 = 1;
+/// Fenced remote `cowfs` volume protocol (`incarnation`, `fence`, `epoch`, R2 pack gateway; v2 SHA-384 / COWP v2).
+pub const VOLUME_VERSION: u32 = 2;
 /// OCI Distribution v1.1 subset + `cowfs` snapshot artifact v1 (#81).
 pub const REGISTRY_VERSION: u32 = 1;
 /// Active v1 protocol for the Phase 9.1a `ClusterState` Durable Object store (#83).
@@ -90,9 +90,9 @@ pub const CLUSTER_STATE_VERSION: u32 = 1;
 /// L3 tenant overlay (#87).
 pub const NETWORK_VERSION: u32 = 1;
 
-/// Stored on-disk/IndexedDB format version for `os-cowfs` v1 (`OSCOWFS1`; contract §2.15, §6).
+/// Stored on-disk/IndexedDB format version for `os-cowfs` v2 (`OSCOWFS2`, SHA-384; contract §2.15, §6).
 /// Incompatible formats are refused with `EPROTONOSUPPORT` without silently resetting user data.
-pub const COWFS_FORMAT_VERSION: u32 = 1;
+pub const COWFS_FORMAT_VERSION: u32 = 2;
 
 /// The first message on a connection: the boundary, and the versions this side speaks.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -782,7 +782,7 @@ mod tests {
             (Boundary::DeviceTask, 1, "\"device-task\""),
             (Boundary::Release, 2, "\"release\""),
             (Boundary::Gui, 1, "\"gui\""),
-            (Boundary::Volume, 1, "\"volume\""),
+            (Boundary::Volume, 2, "\"volume\""),
             (Boundary::Registry, 1, "\"registry\""),
             (Boundary::ClusterState, 1, "\"cluster-state\""),
             (Boundary::Network, 1, "\"network\""),
@@ -792,7 +792,7 @@ mod tests {
             assert_eq!(serde_json::to_string(&boundary).unwrap(), wire);
             assert_eq!(serde_json::from_str::<Boundary>(wire).unwrap(), boundary);
         }
-        assert_eq!(COWFS_FORMAT_VERSION, 1);
+        assert_eq!(COWFS_FORMAT_VERSION, 2);
         assert_eq!(
             serde_json::to_string(&Support::Stale(Errno::ESTALE)).unwrap(),
             "{\"stale\":\"ESTALE\"}"

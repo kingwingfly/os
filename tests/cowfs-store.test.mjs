@@ -620,7 +620,9 @@ test('QuotaExceededError -> ENOSPC keeps prior head intact; bit-flip -> EIO; for
   await expectErrno(() => ro.read_file('/base.bin', null), 'EIO');
   // Un-flip pack, then flip 1 byte in root B+tree node -> open fails with EIO!
   await env2._corruptPackByteForTest(packs[0], 10);
-  const rootHex = h1.root.map(b => b.toString(16).padStart(2, '0')).join('');
+  assert.equal(typeof h1.root, 'string');
+  assert.equal(h1.root.length, 96);
+  const rootHex = h1.root;
   await env2._corruptNodeByteForTest(rootHex, 12);
   await expectErrno(() => wasm.CowFsVolume.open_ro(env2, 'vol-refuse'), 'EIO');
 });
@@ -738,11 +740,17 @@ test('F1-03: multi-dbName stores sharing one OPFS origin isolate pack directorie
   await roB.close_clean();
 });
 
-test('F1-14: atomic writePack verifies SHA-256 and replaces corrupt/torn existing pack file', async () => {
+test('F1-14: atomic writePack verifies SHA-384 and replaces corrupt/torn existing pack file', async () => {
   const env = makeEnv();
   const payload = new Uint8Array(128).fill(0x5c);
-  const digestBuf = await crypto.subtle.digest('SHA-256', payload);
+  const digestBuf = await crypto.subtle.digest('SHA-384', payload);
   const packId = [...new Uint8Array(digestBuf)].map(b => b.toString(16).padStart(2, '0')).join('');
+  assert.equal(packId.length, 96);
+
+  // Legacy 64-hex SHA-256 pack IDs are rejected with EINVAL.
+  const sha256Buf = await crypto.subtle.digest('SHA-256', payload);
+  const legacyPackId = [...new Uint8Array(sha256Buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+  await expectErrno(() => env.store.writePack(legacyPackId, payload), 'EINVAL');
 
   // Pre-seed a torn/corrupt pack file at the exact pack path inside OPFS.
   await env.store.writePack(packId, payload);
@@ -750,7 +758,7 @@ test('F1-14: atomic writePack verifies SHA-256 and replaces corrupt/torn existin
   const corrupt = await env.store.readPackRange(packId, 0, payload.length);
   assert.notDeepEqual(corrupt, payload);
 
-  // Re-writing the valid pack MUST detect SHA-256 mismatch and atomically replace the corrupt file!
+  // Re-writing the valid pack MUST detect SHA-384 mismatch and atomically replace the corrupt file!
   await env.store.writePack(packId, payload);
   const repaired = await env.store.readPackRange(packId, 0, payload.length);
   assert.deepEqual(repaired, payload);
@@ -864,7 +872,9 @@ test('L2.5c: listVolumeHeads and atomic commitReceivedRoot (new volume, incremen
   const env = makeEnv();
   await wasm.cowfs_format_volume(env.store, 'vol-src', 0o755);
   const srcHead = await env.store.readHead('vol-src');
-  const rootHex = srcHead.root.map(b => b.toString(16).padStart(2, '0')).join('');
+  assert.equal(typeof srcHead.root, 'string');
+  assert.equal(srcHead.root.length, 96);
+  const rootHex = srcHead.root;
   const rootBytes = await env.store.getNode(rootHex);
   assert.ok(rootBytes && rootBytes.length > 0);
 

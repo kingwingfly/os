@@ -13,7 +13,7 @@ use cowtree::{
     BlockLoc, COWFS_FORMAT_VERSION, CommitRequest, Digest, ForkRequest, GcLockGuard, GcRoot,
     HeadStore, PACK_MAX_BYTES, PackId, PackMeta, PackStore, PackTrailer, ReceiveCommitRequest,
     RoPinGuard, SnapshotRecord, VolumeHead, VolumeId, WriterLease, WriterLockGuard, WriterMode,
-    digest_to_hex, sha256,
+    digest_to_hex, sha384,
 };
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -293,7 +293,8 @@ impl Stmt {
         }
     }
 
-    fn bind_blob(&self, idx: c_int, bytes: &[u8]) -> Result<()> {
+    fn bind_blob(&self, idx: c_int, bytes: impl AsRef<[u8]>) -> Result<()> {
+        let bytes = bytes.as_ref();
         let ptr = if bytes.is_empty() {
             ptr::null()
         } else {
@@ -371,12 +372,7 @@ impl Stmt {
 
     fn col_digest(&self, col: c_int) -> Result<Digest> {
         let blob = self.col_blob(col);
-        if blob.len() != 32 {
-            return Err(Errno::EIO);
-        }
-        let mut d = [0u8; 32];
-        d.copy_from_slice(&blob);
-        Ok(d)
+        cowtree::CasDigest::from_slice(&blob).map_err(|_| Errno::EIO)
     }
 }
 
@@ -722,7 +718,7 @@ impl NativeSqliteHeadStore {
     }
 
     fn lock_path(&self, volume: &VolumeId, incarnation: u64, fence: u64) -> PathBuf {
-        let vol_hash = digest_to_hex(&sha256(volume.0.as_bytes()));
+        let vol_hash = digest_to_hex(&sha384(volume.0.as_bytes()));
         self.locks_dir.join(format!(
             "vol-{}-{}-i{incarnation}-f{fence}.lock",
             sanitize_name(&volume.0),
@@ -2222,7 +2218,7 @@ impl PackStore for NativePackStore {
             if let Some(err) = self.fail_next_write.take() {
                 return Err(err);
             }
-            if digest_to_hex(&sha256(bytes)) != pack_id.0 {
+            if digest_to_hex(&sha384(bytes)) != pack_id.0 {
                 return Err(Errno::EINVAL);
             }
             let trailer = decode_pack_trailer(bytes)?;
@@ -2233,13 +2229,13 @@ impl PackStore for NativePackStore {
                 entry_count: trailer.entries.len() as u32,
                 created_at: Timespec { sec: 0, nsec: 0 },
             };
-            // Verify full length + SHA-256 before reusing an existing file on disk so a corrupt or
+            // Verify full length + SHA-384 before reusing an existing file on disk so a corrupt or
             // truncated file is atomically replaced rather than indexed. Always complete the
             // pack-directory durability barrier on reuse so a retry after a post-rename `sync_dir`
             // failure cannot acknowledge an unsynced directory entry (`KERNEL2-P2-12`).
             if let Ok(existing) = fs::read(&final_path)
                 && existing.len() == bytes.len()
-                && digest_to_hex(&sha256(&existing)) == pack_id.0
+                && digest_to_hex(&sha384(&existing)) == pack_id.0
             {
                 self.sync_packs_dir()?;
                 return Ok(meta);
@@ -2445,11 +2441,11 @@ mod tests {
         let tmp = StateDir::new();
         let hs = NativeSqliteHeadStore::open(&tmp.0).unwrap();
         let ps = NativePackStore::open(&tmp.0).unwrap();
-        for invalid in ["../escape", "a/b", "a\0b", &"AA".repeat(32)] {
+        for invalid in ["../escape", "a/b", "a\0b", &"AA".repeat(48), &"aa".repeat(32)] {
             assert_eq!(ps.pack_path(&PackId(invalid.to_owned())), Err(Errno::EIO));
             hs.db.exec("DELETE FROM blocks; DELETE FROM packs").unwrap();
             for sql in [
-                "INSERT INTO blocks VALUES(zeroblob(32),CAST(?1 AS TEXT),0,1,1,0)",
+                "INSERT INTO blocks VALUES(zeroblob(48),CAST(?1 AS TEXT),0,1,1,0)",
                 "INSERT INTO packs VALUES(CAST(?1 AS TEXT),1,1,0,0)",
             ] {
                 let stmt = hs.db.prepare(sql).unwrap();
@@ -2457,7 +2453,7 @@ mod tests {
                 stmt.step_done().unwrap();
             }
             assert_eq!(
-                vfs::now_or_never(hs.lookup_block(&[0; 32])).unwrap(),
+                vfs::now_or_never(hs.lookup_block(&cowtree::CasDigest::ZERO)).unwrap(),
                 Err(Errno::EIO)
             );
             assert_eq!(
@@ -2473,7 +2469,7 @@ mod tests {
         let ps = NativePackStore::open(&tmp.0).unwrap();
         let mut builder = cowtree::PackBuilder::new();
         builder
-            .push(cowtree::sha256(b"durable-retry-payload"), b"durable-retry-payload")
+            .push(cowtree::sha384(b"durable-retry-payload"), b"durable-retry-payload")
             .unwrap();
         let pack = builder.finish().unwrap().pop().unwrap();
 

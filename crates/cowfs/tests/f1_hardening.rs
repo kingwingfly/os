@@ -10,7 +10,7 @@ use cowtree::{
     ForkRequest, GcLockGuard, GcRoot, HeadStore, KEY_TAIL_MAX_BYTES, KIND_EXTENT_DATA, LeafEntry,
     Node, PackId, PackIndexEntry, PackStore, RoPinGuard, RootObject, SnapshotRecord, TreeKey,
     TreeOverlay, VolumeHead, VolumeId, WriterLease, WriterMode, decode_pack_trailer, encode_pack,
-    sha256,
+    sha384,
 };
 use os_core::acl::Entries;
 use os_core::permissions::Identity;
@@ -1146,7 +1146,7 @@ fn f1_12_gc_aborts_on_missing_block_index_and_preserves_indexed_pack_on_corrupt_
     run(fs.commit_tx_group()).unwrap();
     run(fs.close_clean()).unwrap();
 
-    assert!(hs.remove_block_index(&sha256(&data)).is_some());
+    assert!(hs.remove_block_index(&sha384(&data)).is_some());
     clock.advance(3_600);
     assert_eq!(
         run(collect_garbage(&*hs, &*ps, clock.now())).unwrap_err(),
@@ -1267,7 +1267,7 @@ fn f1_13_f1_14_f1_15_native_force_takeover_flock_write_pack_sha256_and_abandoned
 
     // F1-14: NativePackStore::write_pack verifies SHA-256 and replaces corrupt pre-existing file!
     let payload = vec![0x42u8; 4096];
-    let built = encode_pack(&[(sha256(&payload), payload)]).unwrap();
+    let built = encode_pack(&[(sha384(&payload), payload)]).unwrap();
     run(ps.write_pack(&built.pack_id, &built.bytes)).unwrap();
     ps.corrupt_pack_byte(&built.pack_id, 8).unwrap();
     assert_ne!(
@@ -1795,7 +1795,7 @@ fn f1_25_setattr_failed_resize_does_not_dirty_acl_or_mode() {
     run(fs.commit_tx_group()).unwrap();
 
     // Corrupt backing pack so `resize_file` to 100 bytes fails with `EIO` reading straddling block.
-    let loc = run(hs.lookup_block(&sha256(&blk))).unwrap().unwrap();
+    let loc = run(hs.lookup_block(&sha384(&blk))).unwrap().unwrap();
     fs.drop_clean_caches();
     ps.corrupt_pack_byte(&loc.pack_id, 16).unwrap();
 
@@ -1893,19 +1893,19 @@ fn f1_26_f1_27_cowtree_invariants_and_fsck_extent_bounds() {
     // 3. `encode_pack` rejects > 1 MiB block; `decode_pack_trailer` rejects flags != 0 & raw_len != len.
     let too_big = vec![0u8; EXTENT_MAX_BYTES as usize + 1];
     assert_eq!(
-        encode_pack(&[(sha256(&too_big), too_big)]).unwrap_err(),
+        encode_pack(&[(sha384(&too_big), too_big)]).unwrap_err(),
         Errno::EFBIG
     );
     let small = vec![0x12u8; 64];
-    let mut bad_pack = encode_pack(&[(sha256(&small), small)]).unwrap().bytes;
-    // Flip flags field inside trailer entry (last 2 bytes before the 40-byte footer) and recompute footer sha.
+    let mut bad_pack = encode_pack(&[(sha384(&small), small)]).unwrap().bytes;
+    // Flip flags field inside trailer entry (last 2 bytes before the 56-byte footer) and recompute footer sha.
     let footer_start = bad_pack.len() - cowtree::pack::PACK_FOOTER_BYTES;
     let trailer_len =
         u32::from_be_bytes(bad_pack[footer_start..footer_start + 4].try_into().unwrap()) as usize;
     let trailer_start = footer_start - trailer_len;
-    bad_pack[footer_start - 1] = 1; // flags = 1 != 0
-    let new_sha = sha256(&bad_pack[trailer_start..footer_start]);
-    bad_pack[footer_start + 4..footer_start + 36].copy_from_slice(&new_sha);
+    bad_pack[footer_start - 1] = 1; // flags = 1 (reserved compressed) != 0
+    let new_sha = sha384(&bad_pack[trailer_start..footer_start]);
+    bad_pack[footer_start + 4..footer_start + 52].copy_from_slice(new_sha.as_slice());
     assert_eq!(decode_pack_trailer(&bad_pack).unwrap_err(), Errno::EIO);
 
     // 4. `Arena::put_node` charges realistic heap bytes (>= encoded bytes).
@@ -1969,7 +1969,7 @@ fn f1_26_f1_27_cowtree_invariants_and_fsck_extent_bounds() {
     // 6. F1-27: `fsck` rejects out-of-bounds `block_offset + len > backing_block.len` extent!
     let vol_oob = VolumeId("vol-f1-27-oob".into());
     let payload = vec![0xAAu8; 64 * 1024];
-    let dig = sha256(&payload);
+    let dig = sha384(&payload);
     let built = encode_pack(&[(dig, payload)]).unwrap();
     let meta = run(ps.write_pack(&built.pack_id, &built.bytes)).unwrap();
     let bad_ext = ExtentDataValue::Extent {
@@ -2293,7 +2293,7 @@ fn codex_12_cowfs_ioc_fsck_verifies_exact_volume_and_rollback_fork() {
     // 3. Requesting `vol_b` explicitly via `/dev/vd0` verifies `vol_b` (not `vol_a`!).
     //    Corrupt `vol_b`'s pack and confirm `COWFS_IOC_FSCK { volume: Some(vol_b) }` reports
     //    `ok == false`, while `vol_a` remains `ok == true`!
-    let b_block_dig = cowtree::sha256(&vec![0x22u8; 64 * 1024]);
+    let b_block_dig = cowtree::sha384(&vec![0x22u8; 64 * 1024]);
     let b_pack = run(hs.lookup_block(&b_block_dig)).unwrap().unwrap().pack_id;
     ps.corrupt_pack_byte(&b_pack, 24);
 
@@ -2360,7 +2360,7 @@ fn codex_12_cowfs_ioc_fsck_verifies_exact_volume_and_rollback_fork() {
 
     // Corrupt `vol_a`'s pack (shared by snapshot `good` / rollback fork) -> rollback fork fsck
     // MUST fail with `ok == false`!
-    let a_block_dig = cowtree::sha256(&vec![0x11u8; 64 * 1024]);
+    let a_block_dig = cowtree::sha384(&vec![0x11u8; 64 * 1024]);
     let a_pack = run(hs.lookup_block(&a_block_dig)).unwrap().unwrap().pack_id;
     ps.corrupt_pack_byte(&a_pack, 24);
     let raw_rb_bad = run(vblk.ioctl_rdev(
@@ -2436,7 +2436,7 @@ fn codex_13_verify_head_checks_exact_head_and_corrupt_fork_open_does_not_leak() 
     let head_epoch2 = run(fs.commit_tx_group()).unwrap();
     assert_eq!(head_epoch2.epoch, 2);
 
-    let v2_pack = run(hs.lookup_block(&cowtree::sha256(&vec![0x32u8; 64 * 1024])))
+    let v2_pack = run(hs.lookup_block(&cowtree::sha384(&vec![0x32u8; 64 * 1024])))
         .unwrap()
         .unwrap()
         .pack_id;

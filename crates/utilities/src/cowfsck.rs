@@ -248,10 +248,8 @@ impl CowfsckBackend for OsCowfsckBackend {
     }
 }
 
-fn is_valid_hex64(s: &str) -> bool {
-    s.len() == 64
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+fn is_valid_cas_root_hex(s: &str) -> bool {
+    abi::remote_volume::digest_from_hex(s).is_ok()
 }
 
 #[derive(Default)]
@@ -335,7 +333,7 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
 fn summary_from_resp(resp: CowfsFsckResp, rolled_back_to: Option<String>) -> FsckSummary {
     let mut errors = resp.errors;
     let mut ok = resp.ok && errors.is_empty();
-    if !is_valid_hex64(&resp.root) {
+    if !is_valid_cas_root_hex(&resp.root) {
         ok = false;
         errors.push(format!("invalid root digest encoding: {}", resp.root));
     }
@@ -573,7 +571,7 @@ mod tests {
             volume: volume.to_string(),
             format_version: COWFS_FORMAT_VERSION,
             epoch,
-            root: "a".repeat(64),
+            root: "a".repeat(96),
             subvols_checked: 1,
             nodes_verified: 12,
             extents_verified: 4,
@@ -608,7 +606,7 @@ mod tests {
                 fork_resp: Some(CowfsForkResp {
                     volume: "vol-root-1-rollback-good".into(),
                     parent_volume: "vol-root-1".into(),
-                    root: "b".repeat(64),
+                    root: "b".repeat(96),
                     epoch: 0,
                 }),
                 fork_requests: Vec::new(),
@@ -718,7 +716,7 @@ mod tests {
 
     #[test]
     fn cowfsck_fails_exit_4_on_corrupt_volume_without_stored_report() {
-        // Even with valid 64-hex root digest and NO stored `/run/os/cowfsck.json` report,
+        // Even with valid 96-hex SHA-384 root digest and NO stored `/run/os/cowfsck.json` report,
         // Merkle verification errors MUST fail with exit 4 (and 0-node fake ok also fails exit 4).
         let mut mock = MockCowfsck::clean();
         let mut corrupt = clean_resp("vol-root-1", 3);
@@ -730,6 +728,19 @@ mod tests {
         assert_eq!(code, 4);
         assert!(errs.iter().any(|l| l.contains("CORRUPTION DETECTED")));
         assert!(errs.iter().any(|l| l.contains("block digest mismatch")));
+
+        // Legacy 64-hex SHA-256 root digest must fail with exit 4.
+        let mut legacy_root = clean_resp("vol-root-1", 3);
+        legacy_root.root = "a".repeat(64);
+        mock.responses
+            .insert("/dev/vd0".to_string(), Ok(legacy_root));
+        let (_, errs_legacy, code_legacy) = run_with(&s(&["/dev/vd0"]), &mut mock);
+        assert_eq!(code_legacy, 4);
+        assert!(
+            errs_legacy
+                .iter()
+                .any(|l| l.contains("invalid root digest encoding"))
+        );
 
         // Zero verified nodes with ok=true must NEVER exit 0.
         let mut unverified = clean_resp("vol-root-1", 3);

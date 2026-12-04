@@ -276,7 +276,7 @@ impl Arena {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sha256;
+    use crate::sha384;
 
     #[test]
     fn arena_evicts_clean_pools_within_strict_32mib_bounds() {
@@ -284,7 +284,7 @@ mod tests {
         for i in 0u32..400 {
             let mut block = vec![0u8; 64 * 1024];
             block[0..4].copy_from_slice(&i.to_le_bytes());
-            let d = sha256(&block);
+            let d = sha384(&block);
             arena.put_data(d, Rc::new(block));
         }
         let st = arena.stats();

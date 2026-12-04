@@ -19,7 +19,7 @@ use cowtree::{
     KIND_EXTENT_DATA, KIND_INODE_ITEM, KIND_INODE_REF, KIND_XATTR_ITEM, Node, PackBuilder,
     PackMeta, PackStore, ROOT_FEATURE_ACCOUNTING, ROOT_FEATURE_RAW_BLOCK, RoPinGuard, RootObject,
     SnapshotRecord, TreeKey, TreeOverlay, VolumeHead, VolumeId, WriterLease, WriterMode,
-    digest_to_hex, sha256, verify_block_digest,
+    digest_to_hex, sha384, verify_block_digest,
 };
 use os_core::acl::Entries;
 use os_core::inode;
@@ -1146,7 +1146,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         op_seed.extend_from_slice(&head_snap.incarnation.to_be_bytes());
         op_seed.extend_from_slice(&head_snap.fence.to_be_bytes());
         op_seed.extend_from_slice(&head_snap.epoch.to_be_bytes());
-        op_seed.extend_from_slice(&new_root_digest);
+        op_seed.extend_from_slice(new_root_digest.as_slice());
         let op_id = self.next_publication_id(op_seed)?;
 
         nodes.push((new_root_digest, root_bytes));
@@ -2169,7 +2169,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         self.publication_attempt.set(attempt);
         seed.extend_from_slice(&attempt.to_be_bytes());
         let mut id = [0; 16];
-        id.copy_from_slice(&sha256(&seed)[..16]);
+        id.copy_from_slice(&sha384(&seed)[..16]);
         Ok(id)
     }
 
@@ -2227,7 +2227,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         op_seed.extend_from_slice(&head_snap.incarnation.to_be_bytes());
         op_seed.extend_from_slice(&head_snap.fence.to_be_bytes());
         op_seed.extend_from_slice(&head_snap.epoch.to_be_bytes());
-        op_seed.extend_from_slice(&new_root_digest);
+        op_seed.extend_from_slice(new_root_digest.as_slice());
         let op_id = self.next_publication_id(op_seed)?;
 
         let mut commit_req = CommitRequest {
@@ -3254,7 +3254,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
                                 let copy_len = keep_in_blk.min(avail);
                                 new_blk[..copy_len]
                                     .copy_from_slice(&block_bytes[src_off..src_off + copy_len]);
-                                let new_dig = sha256(&new_blk);
+                                let new_dig = sha384(&new_blk);
                                 let val = ExtentDataValue::Extent {
                                     len: BLOCK_SIZE,
                                     digest: new_dig,
@@ -3397,7 +3397,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         self.maybe_backpressure_flush(BLOCK_SIZE as usize).await?;
         let mut blk = vec![0u8; BLOCK_SIZE as usize];
         blk[..inline_bytes.len()].copy_from_slice(&inline_bytes);
-        let digest = sha256(&blk);
+        let digest = sha384(&blk);
         let enc = ExtentDataValue::Extent {
             len: BLOCK_SIZE,
             digest,
@@ -3618,7 +3618,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             }
 
             blk[within..within + chunk].copy_from_slice(&data[done..done + chunk]);
-            let new_digest = sha256(&blk);
+            let new_digest = sha384(&blk);
             let enc = ExtentDataValue::Extent {
                 len: BLOCK_SIZE,
                 digest: new_digest,
@@ -5454,7 +5454,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
                     bytes.truncate(item.size.max(end) as usize);
                     ExtentDataValue::Inline(bytes)
                 } else {
-                    let digest = sha256(&bytes);
+                    let digest = sha384(&bytes);
                     if self.head_store.lookup_block(&digest).await?.is_none() {
                         packs.push(digest, &bytes)?;
                         for built in packs.drain_finished() {
@@ -6769,7 +6769,7 @@ mod tests {
         multi_w[0..BLOCK_SIZE as usize].fill(0x11);
         multi_w[BLOCK_SIZE as usize..2 * BLOCK_SIZE as usize].fill(0x22);
         multi_w[2 * BLOCK_SIZE as usize..3 * BLOCK_SIZE as usize].fill(0x33);
-        let dig_w = sha256(&multi_w);
+        let dig_w = sha384(&multi_w);
         let ext_w = ExtentDataValue::Extent {
             len: 3 * BLOCK_SIZE,
             digest: dig_w,
@@ -6807,7 +6807,7 @@ mod tests {
         multi_t[0..BLOCK_SIZE as usize].fill(0x44);
         multi_t[BLOCK_SIZE as usize..2 * BLOCK_SIZE as usize].fill(0x55);
         multi_t[2 * BLOCK_SIZE as usize..3 * BLOCK_SIZE as usize].fill(0x66);
-        let dig_t = sha256(&multi_t);
+        let dig_t = sha384(&multi_t);
         let ext_t = ExtentDataValue::Extent {
             len: 3 * BLOCK_SIZE,
             digest: dig_t,

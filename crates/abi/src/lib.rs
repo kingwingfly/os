@@ -39,6 +39,7 @@ pub use contract::{
 };
 pub use gui::gui_ioctl;
 pub use overlay::tun_ioctl;
+pub use remote_volume::{CasDigest, OciSha256};
 
 /// Why a call failed, as Linux's errno says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -6,12 +6,12 @@ use crate::{
 };
 use abi::{Errno, remote_volume as w};
 use cowtree::{
-    PackId, PackIndexEntry, VolumeId, digest_from_hex,
+    CasDigest, PackId, PackIndexEntry, VolumeId, digest_from_hex,
     pack::{PACK_FOOTER_BYTES, decode_pack_footer, decode_pack_trailer_bytes},
 };
 use futures_util::{StreamExt, TryStreamExt};
 use serde::de::DeserializeOwned;
-use sha2::{Digest as _, Sha256};
+use sha2::{Digest as _, Sha384};
 use std::{cell::RefCell, rc::Rc};
 use worker::*;
 
@@ -341,7 +341,7 @@ async fn upload(
         let bucket = env.bucket("FILES").map_err(io)?;
         let key = pack_key(&g.tenant, p);
         let expected = digest_from_hex(&p.0)?;
-        let hash = Rc::new(RefCell::new(Sha256::new()));
+        let hash = Rc::new(RefCell::new(Sha384::new()));
         let update = hash.clone();
         let input = req.stream().map_err(io)?;
         let stream = paced_stream(req, env, g, true, input, size)
@@ -349,12 +349,12 @@ async fn upload(
             .inspect_ok(move |chunk| update.borrow_mut().update(chunk));
         let object = bucket
             .put(&key, FixedLengthStream::wrap(stream, size))
-            .sha256(expected.to_vec())
+            .sha384(expected.0.to_vec())
             .execute()
             .await
             .map_err(io)?;
-        let actual: [u8; 32] = hash.take().finalize().into();
-        if actual != expected {
+        let actual: [u8; 48] = hash.take().finalize().into();
+        if CasDigest(actual) != expected {
             return Err(Errno::EIO);
         }
         let entries = verified_entries(&bucket, &key, size as u32).await?;
@@ -375,6 +375,10 @@ async fn upload(
     }
     .await;
     if result.is_err() {
+        // SAFETY: Never call `bucket.delete(&key)` directly on the canonical `t/{t}/cas/{pack_id}`
+        // key on upload error — another live writer or committed head may reference the same
+        // immutable pack. Only release our reservation via `Action::Abandon` so DO-owned
+        // reference-counted GC removes truly unreferenced objects safely.
         let _ = storage(
             req,
             env,
@@ -441,7 +445,7 @@ async fn verified_entries(bucket: &Bucket, key: &str, size: u32) -> VResult<Vec<
     if payload > 0 {
         let obj = range(bucket, key, 0, payload).await?;
         let mut stream = obj.body().ok_or(Errno::EIO)?.stream().map_err(io)?;
-        let (mut index, mut seen, mut block) = (0, 0usize, Sha256::new());
+        let (mut index, mut seen, mut block) = (0, 0usize, Sha384::new());
         while let Some(bytes) = stream.next().await {
             let bytes = bytes.map_err(io)?;
             let mut input = bytes.as_slice();
@@ -452,8 +456,8 @@ async fn verified_entries(bucket: &Bucket, key: &str, size: u32) -> VResult<Vec<
                 seen += n;
                 input = &input[n..];
                 if seen == e.len as usize {
-                    let actual: [u8; 32] = std::mem::take(&mut block).finalize().into();
-                    if actual != e.digest {
+                    let actual: [u8; 48] = std::mem::take(&mut block).finalize().into();
+                    if CasDigest(actual) != e.digest {
                         return Err(Errno::EIO);
                     }
                     index += 1;

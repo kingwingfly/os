@@ -18,7 +18,7 @@ use cowtree::{
     BlockLoc, COWFS_FORMAT_VERSION, CommitRequest, Digest, ForkRequest, GcLockGuard, GcRoot,
     HeadStore, KIND_EXTENT_DATA, Node, PACK_MAX_BYTES, PackBuilder, PackId, PackMeta, PackStore,
     PackTrailer, ReceiveCommitRequest, RoPinGuard, RootObject, SnapshotRecord, VolumeHead,
-    VolumeId, WriterLease, WriterMode, digest_to_hex, sha256,
+    VolumeId, WriterLease, WriterMode, digest_to_hex, sha384,
 };
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -331,7 +331,7 @@ impl<R: ArchiveReader + 'static> HeadStore for ArchiveHeadStore<R> {
                 .reader
                 .read_at(entry.offset, entry.len as usize)
                 .await?;
-            if sha256(&bytes) != *digest {
+            if sha384(&bytes) != *digest {
                 return Err(Errno::EIO);
             }
             Ok(bytes)
@@ -540,7 +540,7 @@ pub async fn export_archive_pack<H: HeadStore, P: PackStore, S: StreamSink + ?Si
                             && !pack_builder.contains(&bdig)
                         {
                             let loc = head_store.lookup_block(&bdig).await?.ok_or(Errno::EIO)?;
-                            loc.validate_v1()?;
+                            loc.validate()?;
                             let block_bytes = pack_store
                                 .read_pack_range(&loc.pack_id, loc.offset, loc.len)
                                 .await?;

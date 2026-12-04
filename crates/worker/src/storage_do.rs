@@ -13,8 +13,9 @@ use abi::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cowtree::{
-    BlockLoc, Digest, Node, PackId, PackIndexEntry, PackMeta, RootObject, SnapshotRecord,
-    VolumeHead, VolumeId, WriterMode, digest_from_hex, digest_to_hex as hex, sha256,
+    BlockLoc, CasDigest, Digest, Node, OciSha256, PackId, PackIndexEntry, PackMeta, RootObject,
+    SnapshotRecord, VolumeHead, VolumeId, WriterMode, digest_from_hex, digest_to_hex as hex,
+    oci_sha256_from_hex, sha384,
 };
 use futures_util::lock::Mutex;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -22,7 +23,7 @@ use std::{cell::Cell, collections::HashSet};
 use worker::*;
 
 pub(crate) type VResult<T> = std::result::Result<T, Errno>;
-const STORAGE_SCHEMA_VERSION: u32 = 3;
+const STORAGE_SCHEMA_VERSION: u32 = 4;
 const GENERATIONS: &str = "CREATE TABLE IF NOT EXISTS volume_generations(volume TEXT NOT NULL,generation TEXT NOT NULL,retired INTEGER NOT NULL,PRIMARY KEY(volume,generation))";
 pub(crate) const SCHEMA: &[&str] = &[
     GENERATIONS,
@@ -54,7 +55,7 @@ pub(crate) const SCHEMA: &[&str] = &[
     "CREATE TABLE volume_nodes(volume TEXT NOT NULL,digest TEXT NOT NULL,refs INTEGER NOT NULL,PRIMARY KEY(volume,digest))",
     "CREATE TABLE volume_blocks(volume TEXT NOT NULL,digest TEXT NOT NULL,refs INTEGER NOT NULL,PRIMARY KEY(volume,digest))",
     "CREATE TABLE gc_state(singleton INTEGER PRIMARY KEY, last_mark INTEGER NOT NULL)",
-    "CREATE TABLE gc_pending_deletes(pack_id TEXT PRIMARY KEY,in_flight INTEGER NOT NULL,delete_after INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE gc_pending_deletes(namespace TEXT NOT NULL DEFAULT 'cas',pack_id TEXT NOT NULL,in_flight INTEGER NOT NULL,delete_after INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(namespace,pack_id))",
     "CREATE TABLE quarantined_volumes(volume TEXT PRIMARY KEY)",
     "CREATE TABLE registry_blobs(digest TEXT PRIMARY KEY,size INTEGER NOT NULL,etag TEXT NOT NULL,status TEXT NOT NULL,created_at INTEGER NOT NULL,retain_until INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE registry_repo_blobs(repo TEXT NOT NULL,digest TEXT NOT NULL,created_at INTEGER NOT NULL,PRIMARY KEY(repo,digest))",
@@ -184,7 +185,14 @@ fn next(n: u64) -> VResult<u64> {
         .ok_or(Errno::ENOSPC)
 }
 pub(crate) fn pack_key(tenant: &str, id: &PackId) -> String {
-    format!("t/{tenant}/packs/{}", id.0)
+    format!("t/{tenant}/cas/{}", id.0)
+}
+#[allow(dead_code)]
+pub(crate) fn oci_blob_key(tenant: &str, digest: &OciSha256) -> String {
+    format!("t/{tenant}/oci/sha256/{}", digest.to_hex())
+}
+pub(crate) fn oci_blob_key_hex(tenant: &str, digest_hex: &str) -> String {
+    format!("t/{tenant}/oci/sha256/{digest_hex}")
 }
 pub(crate) fn manifest_key(tenant: &str, digest_hex: &str) -> String {
     format!("t/{tenant}/manifests/{digest_hex}")
@@ -197,18 +205,19 @@ pub(crate) fn upload_chunk_key(
 ) -> String {
     format!("t/{tenant}/uploads/{upload_id}/{attempt}/{part_idx:06}")
 }
-/// Total tenant bytes counted against shared `VOLUME_QUOTA_BYTES` across `Boundary::Volume` packs
-/// and `Boundary::Registry` blobs (deduplicated by content digest) plus active upload chunks.
+/// Total tenant bytes counted against shared `VOLUME_QUOTA_BYTES` across physically separate
+/// `Boundary::Volume` CAS packs (`t/{tenant}/cas/{sha384}`) and `Boundary::Registry` OCI blobs
+/// (`t/{tenant}/oci/sha256/{sha256}`), plus active upload chunks.
 pub(crate) fn used_quota_bytes(db: &Db) -> VResult<u64> {
     number(
         db,
         "SELECT CAST(
            COALESCE((SELECT SUM(sz) FROM (
-             SELECT id, MAX(sz) AS sz FROM (
-               SELECT pack_id AS id, size AS sz FROM packs WHERE status != 'deleting'
+             SELECT ns, id, MAX(sz) AS sz FROM (
+               SELECT 'cas' AS ns, pack_id AS id, size AS sz FROM packs WHERE status != 'deleting'
                UNION ALL
-               SELECT digest AS id, size AS sz FROM registry_blobs WHERE status != 'deleting'
-             ) GROUP BY id
+               SELECT 'oci' AS ns, digest AS id, size AS sz FROM registry_blobs WHERE status != 'deleting'
+             ) GROUP BY ns, id
            )), 0)
            + COALESCE((SELECT SUM(len) FROM registry_upload_chunks), 0)
          AS TEXT) n",
@@ -760,7 +769,7 @@ impl StorageVolume {
             })?;
             for b in reg_blobs {
                 let object = bucket
-                    .head(pack_key(tenant, &PackId(b.digest.clone())))
+                    .head(oci_blob_key_hex(tenant, &b.digest))
                     .await
                     .map_err(|_| Errno::EIO)?;
                 if object.is_some_and(|o| o.size() == b.size && o.etag() == b.etag) {
@@ -815,57 +824,50 @@ impl StorageVolume {
             Ok(())
         })
     }
-    /// Reconcile a bounded page on each alarm. A PUT can finish after the gateway and its
+    /// Reconcile bounded pages across all four tenant R2 prefixes on each alarm (`cas`,
+    /// `oci/sha256`, `manifests`, `uploads`). A PUT can finish after the gateway and its
     /// SQLite reservation have disappeared, including after a restore or an earlier sweep.
     async fn inventory(&self, tenant: &str, retain: u64) -> Result<()> {
-        let cursor = tx(&self.state, |db| {
-            Ok(string(
-                db,
-                "SELECT inventory_cursor v FROM schema_meta WHERE inventory_cursor IS NOT NULL",
-                vec![],
-            ))
-        })
-        .map_err(|_| Error::RustError("pack inventory cursor".into()))?;
-        let bucket = self.env.bucket("FILES")?;
-        let prefix = format!("t/{tenant}/packs/");
-        let mut listing = bucket.list().prefix(&prefix).limit(100);
-        if let Some(cursor) = cursor {
-            listing = listing.cursor(cursor);
-        }
-        let page = listing.execute().await?;
-        let next = page.cursor();
-        let ids: Vec<String> = page
-            .objects()
-            .into_iter()
-            .filter_map(|obj| obj.key().strip_prefix(&prefix).map(str::to_owned))
-            .collect();
-        tx(&self.state, move |db| {
-            let now = auth::now();
-            for id in ids {
-                if digest_from_hex(&id).is_ok() {
-                    db.run(
-                        "INSERT OR IGNORE INTO gc_pending_deletes SELECT ?1,0,?2
-                         WHERE NOT EXISTS(SELECT 1 FROM packs WHERE pack_id=?1)
-                           AND NOT EXISTS(SELECT 1 FROM registry_blobs WHERE digest=?1)
-                           AND NOT EXISTS(SELECT 1 FROM staging_pins WHERE pack_id=?1 AND expires>?3)",
-                        vec![text(&id), int(now.saturating_add(retain)), int(now)],
-                    );
-                }
-            }
-            db.run("UPDATE schema_meta SET inventory_cursor=?",vec![next.as_deref().into()]);
-            Ok(())
-        }).map_err(|_| Error::RustError("pack inventory".into()))?;
-        // Reconcile bounded pages of orphaned manifest and upload-staging R2 objects.
-        let mprefix = format!("t/{tenant}/manifests/");
         let cursors = tx(&self.state, |db| {
             Ok((
+                inventory_cursor(db, "cas"),
+                inventory_cursor(db, "oci_blobs"),
                 inventory_cursor(db, "manifests"),
                 inventory_cursor(db, "uploads"),
             ))
         })
-        .map_err(|_| Error::RustError("registry inventory cursor".into()))?;
-        let mut listing = bucket.list().prefix(&mprefix).limit(100);
+        .map_err(|_| Error::RustError("inventory cursor".into()))?;
+        let bucket = self.env.bucket("FILES")?;
+
+        let cas_prefix = format!("t/{tenant}/cas/");
+        let mut listing = bucket.list().prefix(&cas_prefix).limit(100);
         if let Some(c) = cursors.0 {
+            listing = listing.cursor(c);
+        }
+        let cas_page = listing.execute().await?;
+        let cas_next = cas_page.cursor();
+        let cas_ids: Vec<String> = cas_page
+            .objects()
+            .into_iter()
+            .filter_map(|obj| obj.key().strip_prefix(&cas_prefix).map(str::to_owned))
+            .collect();
+
+        let oci_prefix = format!("t/{tenant}/oci/sha256/");
+        let mut listing = bucket.list().prefix(&oci_prefix).limit(100);
+        if let Some(c) = cursors.1 {
+            listing = listing.cursor(c);
+        }
+        let oci_page = listing.execute().await?;
+        let oci_next = oci_page.cursor();
+        let oci_ids: Vec<String> = oci_page
+            .objects()
+            .into_iter()
+            .filter_map(|obj| obj.key().strip_prefix(&oci_prefix).map(str::to_owned))
+            .collect();
+
+        let mprefix = format!("t/{tenant}/manifests/");
+        let mut listing = bucket.list().prefix(&mprefix).limit(100);
+        if let Some(c) = cursors.2 {
             listing = listing.cursor(c);
         }
         let mpage = listing.execute().await?;
@@ -879,21 +881,51 @@ impl StorageVolume {
                 Some((key, dig))
             })
             .collect();
+
         let uprefix = format!("t/{tenant}/uploads/");
         let mut listing = bucket.list().prefix(&uprefix).limit(100);
-        if let Some(c) = cursors.1 {
+        if let Some(c) = cursors.3 {
             listing = listing.cursor(c);
         }
         let upage = listing.execute().await?;
         let unext = upage.cursor();
         let ukeys: Vec<String> = upage.objects().into_iter().map(|obj| obj.key()).collect();
+
         tx(&self.state, move |db| {
-            for (prefix, cursor) in [("manifests", mnext), ("uploads", unext)] {
+            for (prefix, cursor) in [
+                ("cas", cas_next),
+                ("oci_blobs", oci_next),
+                ("manifests", mnext),
+                ("uploads", unext),
+            ] {
                 save_inventory_cursor(db, prefix, cursor.as_deref());
             }
-            let delete_at = auth::now().saturating_add(retain);
+            let now = auth::now();
+            let delete_at = now.saturating_add(retain);
+            for id in cas_ids {
+                if digest_from_hex(&id).is_ok() {
+                    db.run(
+                        "INSERT OR IGNORE INTO gc_pending_deletes(namespace, pack_id, in_flight, delete_after)
+                         SELECT 'cas', ?1, 0, ?2
+                         WHERE NOT EXISTS(SELECT 1 FROM packs WHERE pack_id=?1)
+                           AND NOT EXISTS(SELECT 1 FROM staging_pins WHERE volume!='__registry__' AND pack_id=?1 AND expires>?3)",
+                        vec![text(&id), int(delete_at), int(now)],
+                    );
+                }
+            }
+            for id in oci_ids {
+                if oci_sha256_from_hex(&id).is_ok() {
+                    db.run(
+                        "INSERT OR IGNORE INTO gc_pending_deletes(namespace, pack_id, in_flight, delete_after)
+                         SELECT 'oci', ?1, 0, ?2
+                         WHERE NOT EXISTS(SELECT 1 FROM registry_blobs WHERE digest=?1)
+                           AND NOT EXISTS(SELECT 1 FROM staging_pins WHERE volume='__registry__' AND pack_id=?1 AND expires>?3)",
+                        vec![text(&id), int(delete_at), int(now)],
+                    );
+                }
+            }
             for (key, dig) in mkeys {
-                if digest_from_hex(&dig).is_ok() {
+                if oci_sha256_from_hex(&dig).is_ok() {
                     db.run(
                         "INSERT OR IGNORE INTO registry_pending_deletes(r2_key, in_flight, delete_after)
                          SELECT ?1, 0, ?2 WHERE NOT EXISTS(SELECT 1 FROM registry_manifests WHERE digest=?3)",
@@ -910,7 +942,7 @@ impl StorageVolume {
             }
             Ok(())
         })
-        .map_err(|_| Error::RustError("registry inventory".into()))
+        .map_err(|_| Error::RustError("inventory".into()))
     }
     async fn drain(&self, tenant: &str) -> Result<()> {
         if self.draining.replace(true) {
@@ -918,23 +950,34 @@ impl StorageVolume {
         }
         let result = async {
             loop {
+                #[derive(Deserialize)]
+                struct PendingDelete {
+                    namespace: String,
+                    pack_id: String,
+                }
                 let batch = tx(&self.state, |db| {
-                    let ids = strings(
-                        db,
-                        "SELECT d.pack_id v FROM gc_pending_deletes d
-                         WHERE d.delete_after<=?1 AND NOT EXISTS(SELECT 1 FROM staging_pins s WHERE s.pack_id=d.pack_id AND s.expires>?1)
-                           AND NOT EXISTS(SELECT 1 FROM packs p WHERE p.pack_id=d.pack_id AND p.status!='deleting')
-                           AND NOT EXISTS(SELECT 1 FROM registry_blobs rb WHERE rb.digest=d.pack_id AND rb.status!='deleting')
-                         ORDER BY d.pack_id LIMIT 100",
+                    let items = db.rows::<PendingDelete>(
+                        "SELECT d.namespace, d.pack_id FROM gc_pending_deletes d
+                         WHERE d.delete_after<=?1
+                           AND (
+                             (d.namespace='cas'
+                               AND NOT EXISTS(SELECT 1 FROM staging_pins s WHERE s.volume!='__registry__' AND s.pack_id=d.pack_id AND s.expires>?1)
+                               AND NOT EXISTS(SELECT 1 FROM packs p WHERE p.pack_id=d.pack_id AND p.status!='deleting'))
+                             OR
+                             (d.namespace='oci'
+                               AND NOT EXISTS(SELECT 1 FROM staging_pins s WHERE s.volume='__registry__' AND s.pack_id=d.pack_id AND s.expires>?1)
+                               AND NOT EXISTS(SELECT 1 FROM registry_blobs rb WHERE rb.digest=d.pack_id AND rb.status!='deleting'))
+                           )
+                         ORDER BY d.namespace, d.pack_id LIMIT 100",
                         vec![int(auth::now())],
                     );
-                    for id in &ids {
+                    for item in &items {
                         db.run(
-                            "UPDATE gc_pending_deletes SET in_flight=1 WHERE pack_id=?",
-                            vec![text(id)],
+                            "UPDATE gc_pending_deletes SET in_flight=1 WHERE namespace=? AND pack_id=?",
+                            vec![text(&item.namespace), text(&item.pack_id)],
                         );
                     }
-                    Ok(ids)
+                    Ok(items)
                 })
                 .map_err(|_| Error::RustError("GC reservation".into()))?;
                 if batch.is_empty() {
@@ -942,23 +985,35 @@ impl StorageVolume {
                 }
                 let keys = batch
                     .iter()
-                    .map(|id| pack_key(tenant, &PackId(id.clone())))
+                    .map(|item| match item.namespace.as_str() {
+                        "oci" => oci_blob_key_hex(tenant, &item.pack_id),
+                        _ => pack_key(tenant, &PackId(item.pack_id.clone())),
+                    })
                     .collect();
                 self.env.bucket("FILES")?.delete_multiple(keys).await?;
                 tx(&self.state, move |db| {
-                    for id in batch {
-                        db.run("DELETE FROM pack_entries WHERE pack_id=?", vec![text(&id)]);
+                    for item in batch {
+                        match item.namespace.as_str() {
+                            "oci" => {
+                                db.run(
+                                    "DELETE FROM registry_blobs WHERE digest=? AND status='deleting'",
+                                    vec![text(&item.pack_id)],
+                                );
+                            }
+                            _ => {
+                                db.run(
+                                    "DELETE FROM pack_entries WHERE pack_id=?",
+                                    vec![text(&item.pack_id)],
+                                );
+                                db.run(
+                                    "DELETE FROM packs WHERE pack_id=? AND status='deleting'",
+                                    vec![text(&item.pack_id)],
+                                );
+                            }
+                        }
                         db.run(
-                            "DELETE FROM packs WHERE pack_id=? AND status='deleting'",
-                            vec![text(&id)],
-                        );
-                        db.run(
-                            "DELETE FROM registry_blobs WHERE digest=? AND status='deleting'",
-                            vec![text(&id)],
-                        );
-                        db.run(
-                            "DELETE FROM gc_pending_deletes WHERE pack_id=? AND in_flight=1",
-                            vec![text(&id)],
+                            "DELETE FROM gc_pending_deletes WHERE namespace=? AND pack_id=? AND in_flight=1",
+                            vec![text(&item.namespace), text(&item.pack_id)],
                         );
                     }
                     Ok(())
@@ -1234,7 +1289,7 @@ fn writer_head(db: &Db, v: &VolumeId, g: &Grant) -> VResult<VolumeHead> {
     match head(db, v) {
         Err(Errno::ENOENT) => {
             let incarnation = number(db, "SELECT CAST(incarnation AS TEXT) n FROM writer_leases WHERE volume=? AND owner=? AND expires>?", vec![text(&v.0), text(&g.owner),int(auth::now())]).ok_or(Errno::ENOENT)?;
-            let mut h = empty_head(v, [0; 32], incarnation);
+            let mut h = empty_head(v, CasDigest::ZERO, incarnation);
             h.fence = 1;
             Ok(h)
         }
@@ -1659,7 +1714,7 @@ fn rpc(db: &mut Db, g: &Grant, v: &VolumeId, op: Op) -> VResult<Reply> {
             Ok(grant_writer(db, g, h, forked_from))
         }
         Op::BeginReceive {} => {
-            let mut h = fresh(db, v, [0; 32])?;
+            let mut h = fresh(db, v, CasDigest::ZERO)?;
             h.fence = 1;
             Ok(grant_writer(db, g, h, None))
         }
@@ -2419,7 +2474,7 @@ fn publication_hash(r: &w::CommitRequest, snapshot: Option<&str>) -> VResult<Dig
         Some(name) => json(&(r, name))?,
         None => json(r)?,
     };
-    Ok(sha256(bytes.as_bytes()))
+    Ok(sha384(bytes.as_bytes()))
 }
 fn commit(
     db: &mut Db,
@@ -2506,7 +2561,7 @@ fn commit(
         consumed.extend(pins);
     }
     for (d, loc) in &r.put_blocks {
-        loc.validate_v1()?;
+        loc.validate()?;
         let key = hex(d);
         let existing = block(db, &key)?;
         let authorized = existing.as_ref() == Some(loc) && scope.allows(db, &key, visible_block);
@@ -2555,7 +2610,7 @@ fn commit(
         db.run("DELETE FROM staging_pins WHERE id=?", vec![text(&pin)]);
     }
     let old_root = h.root;
-    if h.root != [0; 32] {
+    if h.root != CasDigest::ZERO {
         grace(db, &h);
     }
     h.root = r.new_root;
@@ -2604,14 +2659,14 @@ fn begin(
     }
     if number(
         db,
-        "SELECT in_flight n FROM gc_pending_deletes WHERE pack_id=?",
+        "SELECT in_flight n FROM gc_pending_deletes WHERE namespace='cas' AND pack_id=?",
         vec![text(&p.0)],
     ) == Some(1)
     {
         return Err(Errno::EAGAIN);
     }
     db.run(
-        "DELETE FROM gc_pending_deletes WHERE pack_id=?",
+        "DELETE FROM gc_pending_deletes WHERE namespace='cas' AND pack_id=?",
         vec![text(&p.0)],
     );
     db.run(
@@ -2627,17 +2682,9 @@ fn begin(
             return Err(Errno::EIO);
         }
     } else {
-        let already_in_reg = number(
-            db,
-            "SELECT 1 n FROM registry_blobs WHERE digest=? AND status!='deleting'",
-            vec![text(&p.0)],
-        )
-        .is_some();
-        if !already_in_reg {
-            let used = used_quota_bytes(db)?;
-            if used.saturating_add(size.into()) > quota {
-                return Err(Errno::EDQUOT);
-            }
+        let used = used_quota_bytes(db)?;
+        if used.saturating_add(size.into()) > quota {
+            return Err(Errno::EDQUOT);
         }
         db.run(
             "INSERT INTO packs(pack_id,size,entry_count,status,created_at) VALUES(?,?,0,'staged',?)",
@@ -2695,7 +2742,7 @@ fn seal(
             raw_len: e.raw_len,
             flags: e.flags,
         };
-        loc.validate_v1()?;
+        loc.validate()?;
         db.run(
             "INSERT OR IGNORE INTO pack_entries VALUES(?,?,?,?)",
             vec![
@@ -2736,14 +2783,15 @@ fn abandon(db: &mut Db, v: &VolumeId, p: &PackId, id: &str) {
         vec![text(id), text(&p.0), text(&v.0)],
     );
     db.run("DELETE FROM staged_pack_entries WHERE pin=? AND NOT EXISTS(SELECT 1 FROM staging_pins WHERE id=?)",vec![text(id),text(id)]);
-    // A very slow stream can finish after its reservation was already swept. Queue the key
-    // even if its old row is gone. Any other live uploader or committed head keeps it safe.
-    let enqueue = "INSERT OR IGNORE INTO gc_pending_deletes SELECT ?1,0,COALESCE((SELECT retain_until FROM packs WHERE pack_id=?1),0)
+    // A very slow stream can finish after its reservation was already swept. Queue the canonical
+    // `cas` key for DO-owned reference-counted GC even if its old row is gone. Any other live
+    // uploader or committed head keeps it safe — the gateway NEVER deletes canonical R2 keys directly.
+    let enqueue = "INSERT OR IGNORE INTO gc_pending_deletes(namespace, pack_id, in_flight, delete_after)
+                   SELECT 'cas', ?1, 0, COALESCE((SELECT retain_until FROM packs WHERE pack_id=?1), 0)
                    WHERE NOT EXISTS(SELECT 1 FROM packs WHERE pack_id=?1 AND status='sealed')
-                     AND NOT EXISTS(SELECT 1 FROM registry_blobs WHERE digest=?1 AND status='sealed')
-                     AND NOT EXISTS(SELECT 1 FROM staging_pins WHERE pack_id=?1)";
+                     AND NOT EXISTS(SELECT 1 FROM staging_pins WHERE volume!='__registry__' AND pack_id=?1)";
     db.run(enqueue, vec![text(&p.0)]);
-    let mark = "UPDATE packs SET status='deleting' WHERE pack_id=? AND pack_id IN(SELECT pack_id FROM gc_pending_deletes)";
+    let mark = "UPDATE packs SET status='deleting' WHERE pack_id=? AND EXISTS(SELECT 1 FROM gc_pending_deletes WHERE namespace='cas' AND pack_id=packs.pack_id)";
     db.run(mark, vec![text(&p.0)]);
 }
 pub(crate) fn collect(db: &mut Db, retain: u64) -> VResult<CowfsGcResp> {
@@ -2765,7 +2813,14 @@ pub(crate) fn collect(db: &mut Db, retain: u64) -> VResult<CowfsGcResp> {
         "DELETE FROM registry_uploads WHERE expires <= ?",
         vec![int(time)],
     );
-    db.run("INSERT OR IGNORE INTO gc_pending_deletes SELECT DISTINCT s.pack_id,0,MAX(p.retain_until,?1) FROM staging_pins s JOIN packs p USING(pack_id) WHERE s.verified=0 AND s.expires<=?1 AND p.status='staged' AND NOT EXISTS(SELECT 1 FROM staging_pins live WHERE live.pack_id=s.pack_id AND live.expires>?1) AND NOT EXISTS(SELECT 1 FROM registry_blobs rb WHERE rb.digest=s.pack_id AND rb.status!='deleting')", vec![int(time)]);
+    db.run(
+        "INSERT OR IGNORE INTO gc_pending_deletes(namespace, pack_id, in_flight, delete_after)
+         SELECT DISTINCT 'cas', s.pack_id, 0, MAX(p.retain_until, ?1)
+         FROM staging_pins s JOIN packs p USING(pack_id)
+         WHERE s.volume != '__registry__' AND s.verified=0 AND s.expires<=?1 AND p.status='staged'
+           AND NOT EXISTS(SELECT 1 FROM staging_pins live WHERE live.volume!='__registry__' AND live.pack_id=s.pack_id AND live.expires>?1)",
+        vec![int(time)],
+    );
     #[derive(Deserialize)]
     struct TimedRoot {
         volume: VolumeId,
@@ -2819,12 +2874,15 @@ pub(crate) fn collect(db: &mut Db, retain: u64) -> VResult<CowfsGcResp> {
         vec![int(old)],
     ));
     let mut m = mark(db, live)?;
-    m.packs
-        .extend(strings(db, "SELECT pack_id v FROM staging_pins", vec![]));
-    let vol_live_packs = m.packs.clone();
-    // Cross-boundary GC safety: live OCI registry manifest refs, grace-window repo/blob rows,
-    // and active registry staging pins protect shared `t/{tenant}/packs/{hex}` objects and
-    // `registry_blobs` metadata against concurrent GC.
+    m.packs.extend(strings(
+        db,
+        "SELECT pack_id v FROM staging_pins WHERE volume != '__registry__'",
+        vec![],
+    ));
+    let vol_live_packs = m.packs;
+    // Physically separate R2 namespaces (`t/{t}/cas/{sha384}` vs `t/{t}/oci/sha256/{sha256}`):
+    // volume GC and OCI registry GC track their live sets and pending deletes independently with
+    // zero cross-namespace collision.
     let reg_live_blobs: HashSet<String> = strings(
         db,
         "SELECT ref_digest v FROM registry_manifest_refs WHERE ref_kind='blob'
@@ -2835,7 +2893,6 @@ pub(crate) fn collect(db: &mut Db, retain: u64) -> VResult<CowfsGcResp> {
     )
     .into_iter()
     .collect();
-    m.packs.extend(reg_live_blobs.iter().cloned());
 
     for n in strings(
         db,
@@ -2854,7 +2911,7 @@ pub(crate) fn collect(db: &mut Db, retain: u64) -> VResult<CowfsGcResp> {
         "SELECT pack_id v FROM packs WHERE status!='deleting' AND (created_at<=? OR status='staged') ORDER BY pack_id",
         vec![int(old)],
     ) {
-        if !m.packs.contains(&p) {
+        if !vol_live_packs.contains(&p) {
             let sealed = number(
                 db,
                 "SELECT 1 n FROM packs WHERE pack_id=? AND status='sealed'",
@@ -2867,13 +2924,15 @@ pub(crate) fn collect(db: &mut Db, retain: u64) -> VResult<CowfsGcResp> {
                 vec![int(if sealed {time + retain} else {time}),text(&p)],
             );
             db.run(
-                "INSERT INTO gc_pending_deletes(pack_id,in_flight,delete_after) SELECT pack_id,0,retain_until FROM packs WHERE pack_id=? ON CONFLICT(pack_id) DO UPDATE SET delete_after=MAX(gc_pending_deletes.delete_after, excluded.delete_after)",
+                "INSERT INTO gc_pending_deletes(namespace,pack_id,in_flight,delete_after)
+                 SELECT 'cas',pack_id,0,retain_until FROM packs WHERE pack_id=?
+                 ON CONFLICT(namespace,pack_id) DO UPDATE SET delete_after=MAX(gc_pending_deletes.delete_after, excluded.delete_after)",
                 vec![text(&p)],
             );
             swept.push(p);
         }
     }
-    // Sweep dead registry blobs; enqueue R2 pack deletion ONLY if not live in any volume.
+    // Sweep dead OCI registry blobs into the dedicated `'oci'` namespace.
     for d in strings(
         db,
         "SELECT digest v FROM registry_blobs WHERE status!='deleting' AND created_at<=? ORDER BY digest",
@@ -2884,22 +2943,18 @@ pub(crate) fn collect(db: &mut Db, retain: u64) -> VResult<CowfsGcResp> {
                 "DELETE FROM registry_repo_blobs WHERE digest=?",
                 vec![text(&d)],
             );
-            if vol_live_packs.contains(&d) {
-                db.run("DELETE FROM registry_blobs WHERE digest=?", vec![text(&d)]);
-            } else {
-                let delete_at = time.saturating_add(retain);
-                db.run(
-                    "UPDATE registry_blobs SET status='deleting', retain_until=MAX(retain_until, ?) WHERE digest=?",
-                    vec![int(delete_at), text(&d)],
-                );
-                db.run(
-                    "INSERT INTO gc_pending_deletes(pack_id,in_flight,delete_after) SELECT digest,0,retain_until FROM registry_blobs WHERE digest=? ON CONFLICT(pack_id) DO UPDATE SET delete_after=MAX(gc_pending_deletes.delete_after, excluded.delete_after)",
-                    vec![text(&d)],
-                );
-                if !swept.contains(&d) {
-                    swept.push(d);
-                }
-            }
+            let delete_at = time.saturating_add(retain);
+            db.run(
+                "UPDATE registry_blobs SET status='deleting', retain_until=MAX(retain_until, ?) WHERE digest=?",
+                vec![int(delete_at), text(&d)],
+            );
+            db.run(
+                "INSERT INTO gc_pending_deletes(namespace,pack_id,in_flight,delete_after)
+                 SELECT 'oci',digest,0,retain_until FROM registry_blobs WHERE digest=?
+                 ON CONFLICT(namespace,pack_id) DO UPDATE SET delete_after=MAX(gc_pending_deletes.delete_after, excluded.delete_after)",
+                vec![text(&d)],
+            );
+            swept.push(d);
         }
     }
     for d in strings(
@@ -2919,7 +2974,7 @@ pub(crate) fn collect(db: &mut Db, retain: u64) -> VResult<CowfsGcResp> {
         live_roots,
         live_nodes: m.nodes.len(),
         live_blocks: m.blocks.len(),
-        live_packs: m.packs.len(),
+        live_packs: vol_live_packs.len() + reg_live_blobs.len(),
         swept_packs: swept,
     })
 }
@@ -2931,12 +2986,12 @@ mod security_tests {
     #[test]
     fn catalog_delete_retires_volume_and_removes_all_private_references() {
         let mut db = Db::testing(&[SCHEMA]);
-        db.run("INSERT INTO schema_meta(version,tenant,store_incarnation,checkpoint_seq,checkpoint_nonce,publication_seq) VALUES(3,'org-a',1,1,'start',1)",vec![]);
+        db.run("INSERT INTO schema_meta(version,tenant,store_incarnation,checkpoint_seq,checkpoint_nonce,publication_seq) VALUES(4,'org-a',1,1,'start',1)",vec![]);
         let v = VolumeId("sr_a_b_c".into());
         let old = "1".repeat(32);
         let new = "2".repeat(32);
         fence_volume_generation(&mut db, &v, Some(&old), false).unwrap();
-        let original = fresh(&mut db, &v, [0; 32]).unwrap();
+        let original = fresh(&mut db, &v, CasDigest::ZERO).unwrap();
         save(&mut db, &original);
         db.run(
             "INSERT INTO snapshots VALUES(?,'old','digest',1,0)",
@@ -2972,7 +3027,7 @@ mod security_tests {
         }
         fence_volume_generation(&mut db, &v, Some(&new), false).unwrap();
         assert_eq!(head(&db, &v), Err(Errno::ENOENT));
-        let h = fresh(&mut db, &v, [0; 32]).unwrap();
+        let h = fresh(&mut db, &v, CasDigest::ZERO).unwrap();
         assert_ne!(h.incarnation, original.incarnation);
         save(&mut db, &h);
         assert_eq!(
@@ -3028,7 +3083,7 @@ mod security_tests {
                     request: w::ForkRequest {
                         source_volume: v.clone(),
                         source_snapshot: None,
-                        source_root: [0; 32],
+                        source_root: CasDigest::ZERO,
                         new_volume: VolumeId("other".into()),
                         ephemeral_if_unmodified: false,
                         created_at: now(),
@@ -3066,7 +3121,7 @@ mod security_tests {
     #[test]
     fn catalog_fork_checks_revision_and_records_empty_and_materialized_retries() {
         let mut db = Db::testing(&[SCHEMA]);
-        db.run("INSERT INTO schema_meta(version,tenant,store_incarnation,checkpoint_seq,checkpoint_nonce,publication_seq) VALUES(3,'org-a',1,1,'start',1)",vec![]);
+        db.run("INSERT INTO schema_meta(version,tenant,store_incarnation,checkpoint_seq,checkpoint_nonce,publication_seq) VALUES(4,'org-a',1,1,'start',1)",vec![]);
         let source = VolumeId("src".into());
         let cmd = |op: &str, target: &str, source_head| CatalogFork {
             tenant: "org-a".into(),
@@ -3083,7 +3138,7 @@ mod security_tests {
             apply_catalog_fork(&mut db, cmd("empty", "empty-target", None)).unwrap(),
             None
         );
-        let original = fresh(&mut db, &source, [0; 32]).unwrap();
+        let original = fresh(&mut db, &source, CasDigest::ZERO).unwrap();
         save(&mut db, &original);
         assert_eq!(
             apply_catalog_fork(&mut db, cmd("empty", "empty-target", None)).unwrap(),
@@ -3112,8 +3167,15 @@ mod security_tests {
     #[test]
     fn inventory_cursors_advance_and_wrap_independently() {
         let mut db = Db::testing(&[SCHEMA]);
+        save_inventory_cursor(&mut db, "cas", Some("r2-cas-1"));
+        save_inventory_cursor(&mut db, "oci_blobs", Some("r2-oci-2"));
         save_inventory_cursor(&mut db, "uploads", Some("r2-page-100"));
         save_inventory_cursor(&mut db, "manifests", Some("r2-page-200"));
+        assert_eq!(inventory_cursor(&db, "cas").as_deref(), Some("r2-cas-1"));
+        assert_eq!(
+            inventory_cursor(&db, "oci_blobs").as_deref(),
+            Some("r2-oci-2")
+        );
         assert_eq!(
             inventory_cursor(&db, "uploads").as_deref(),
             Some("r2-page-100")
@@ -3123,6 +3185,103 @@ mod security_tests {
         assert_eq!(
             inventory_cursor(&db, "manifests").as_deref(),
             Some("r2-page-200")
+        );
+    }
+
+    #[test]
+    fn separate_r2_namespaces_quota_gc_and_abandon_safety() {
+        let cas_id = PackId("aa".repeat(48));
+        let oci_dig = OciSha256([0xbb; 32]);
+        assert_eq!(
+            pack_key("t1", &cas_id),
+            format!("t/t1/cas/{}", "aa".repeat(48))
+        );
+        assert_eq!(
+            oci_blob_key("t1", &oci_dig),
+            format!("t/t1/oci/sha256/{}", "bb".repeat(32))
+        );
+        assert_eq!(
+            oci_blob_key_hex("t1", &oci_dig.to_hex()),
+            oci_blob_key("t1", &oci_dig)
+        );
+
+        let mut db = Db::testing(&[SCHEMA]);
+        db.run(
+            "INSERT INTO schema_meta(version,tenant,store_incarnation,checkpoint_seq,checkpoint_nonce,publication_seq) VALUES(4,'t1',1,1,'start',1)",
+            vec![],
+        );
+
+        // Insert a dead CAS pack (96-hex) and a dead OCI blob (64-hex) + an active upload chunk.
+        db.run(
+            "INSERT INTO packs(pack_id,size,entry_count,status,etag,created_at,retain_until) VALUES(?,1000,1,'sealed','e-cas',0,0)",
+            vec![text(&cas_id.0)],
+        );
+        db.run(
+            "INSERT INTO registry_blobs(digest,size,etag,status,created_at,retain_until) VALUES(?,500,'e-oci','sealed',0,0)",
+            vec![text(&oci_dig.to_hex())],
+        );
+        db.run(
+            "INSERT INTO registry_upload_chunks(upload_id,part_idx,offset,len,r2_key) VALUES('u1',0,0,250,'t/t1/uploads/u1/a/000000')",
+            vec![],
+        );
+        assert_eq!(used_quota_bytes(&db).unwrap(), 1750);
+
+        // Sweeping marks both into separate ('cas', cas_id) and ('oci', oci_dig) GC pending rows.
+        let gc = collect(&mut db, 60).unwrap();
+        assert!(gc.swept_packs.contains(&cas_id.0));
+        assert!(gc.swept_packs.contains(&oci_dig.to_hex()));
+        assert_eq!(
+            number(
+                &db,
+                "SELECT COUNT(*) n FROM gc_pending_deletes WHERE namespace='cas' AND pack_id=?",
+                vec![text(&cas_id.0)]
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            number(
+                &db,
+                "SELECT COUNT(*) n FROM gc_pending_deletes WHERE namespace='oci' AND pack_id=?",
+                vec![text(&oci_dig.to_hex())]
+            ),
+            Some(1)
+        );
+        // Deleting rows no longer count toward quota.
+        assert_eq!(used_quota_bytes(&db).unwrap(), 250);
+
+        // Concurrent upload abandon safety: if two writers pin the same CAS pack and one abandons,
+        // the canonical pack MUST NOT be queued for deletion while the other pin remains!
+        let shared_pack = PackId("cc".repeat(48));
+        db.run(
+            "INSERT INTO packs(pack_id,size,entry_count,status,etag,created_at,retain_until) VALUES(?,4096,1,'staged',NULL,9999999999,0)",
+            vec![text(&shared_pack.0)],
+        );
+        db.run(
+            "INSERT INTO staging_pins VALUES('pin-1','vol-a',1,1,?,9999999999,0)",
+            vec![text(&shared_pack.0)],
+        );
+        db.run(
+            "INSERT INTO staging_pins VALUES('pin-2','vol-b',1,1,?,9999999999,0)",
+            vec![text(&shared_pack.0)],
+        );
+        abandon(&mut db, &VolumeId("vol-a".into()), &shared_pack, "pin-1");
+        assert_eq!(
+            number(
+                &db,
+                "SELECT COUNT(*) n FROM gc_pending_deletes WHERE namespace='cas' AND pack_id=?",
+                vec![text(&shared_pack.0)]
+            ),
+            Some(0)
+        );
+        // Once the last writer also abandons, DO-owned GC queues ('cas', shared_pack) cleanly.
+        abandon(&mut db, &VolumeId("vol-b".into()), &shared_pack, "pin-2");
+        assert_eq!(
+            number(
+                &db,
+                "SELECT COUNT(*) n FROM gc_pending_deletes WHERE namespace='cas' AND pack_id=?",
+                vec![text(&shared_pack.0)]
+            ),
+            Some(1)
         );
     }
 }

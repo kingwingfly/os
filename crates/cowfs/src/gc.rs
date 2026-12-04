@@ -205,7 +205,7 @@ mod tests {
                 let hs = MemoryHeadStore::new();
                 let ps = MemoryPackStore::new();
                 let mut pack = cowtree::PackBuilder::new();
-                pack.push(cowtree::sha256(b"data"), b"data").unwrap();
+                pack.push(cowtree::sha384(b"data"), b"data").unwrap();
                 let valid = pack.finish().unwrap().pop().unwrap();
                 ps.write_pack(&valid.pack_id, &valid.bytes).await.unwrap();
                 let malformed = cowtree::PackMeta {

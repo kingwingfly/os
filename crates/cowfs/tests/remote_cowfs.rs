@@ -184,7 +184,7 @@ fn self_fence_is_relative_to_renewal_send_and_prevents_every_put() {
         fs.renew_lease().await.unwrap();
         let mut builder = PackBuilder::new();
         let bytes = vec![42u8; 65536];
-        builder.push(cowtree::sha256(&bytes), &bytes).unwrap();
+        builder.push(cowtree::sha384(&bytes), &bytes).unwrap();
         let pack = builder.finish().unwrap().pop().unwrap();
         p.time.set(69);
         fs.pack_store_rc()
@@ -658,7 +658,7 @@ fn rejected_upload_and_staging_immediately_clear_writer_lease() {
                 .await;
             let result = if volume == "put" {
                 let mut builder = PackBuilder::new();
-                builder.push(cowtree::sha256(b"bytes"), b"bytes").unwrap();
+                builder.push(cowtree::sha384(b"bytes"), b"bytes").unwrap();
                 let pack = builder.finish().unwrap().pop().unwrap();
                 fs.pack_store_rc()
                     .write_pack(&pack.pack_id, &pack.bytes)

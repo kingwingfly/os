@@ -27,11 +27,11 @@ pub const LOOP_RDEV_PREFIX: &str = "loop:";
 /// Number of pre-created `/dev/loop0..7` device slots.
 pub const LOOP_COUNT: usize = 8;
 
-const ARCHIVE_HEADER_MAGIC: [u8; 8] = *b"OSCOWA1\0";
-const ARCHIVE_FOOTER_MAGIC: [u8; 8] = *b"OSCOWA1F";
-const ARCHIVE_VERSION: u16 = 1;
+const ARCHIVE_HEADER_MAGIC: [u8; 8] = *b"OSCOWA2\0";
+const ARCHIVE_FOOTER_MAGIC: [u8; 8] = *b"OSCOWA2F";
+const ARCHIVE_VERSION: u16 = 2;
 const ARCHIVE_HEADER_BYTES: usize = 16;
-const ARCHIVE_FOOTER_BYTES: usize = 96;
+const ARCHIVE_FOOTER_BYTES: usize = 128;
 
 /// Format the `rdev` tag for `/dev/loopN` (`"loop:loop0"`).
 pub fn loop_rdev(name: &str) -> String {
@@ -602,8 +602,8 @@ async fn probe_cowpack_header_footer(
     if hdr_ver != ARCHIVE_VERSION || ftr_ver != ARCHIVE_VERSION {
         return Err(Errno::EPROTONOSUPPORT);
     }
-    let root_hex = hex_digest(&footer[32..64]);
-    Ok(("cowpack-v1".to_string(), Some(root_hex), true))
+    let root_hex = hex_digest(&footer[32..80]);
+    Ok(("cowpack-v2".to_string(), Some(root_hex), true))
 }
 
 /// `DeviceBackend` decorator handling `/dev/loop0..7` raw `read_at`/`write_at` proxied directly to

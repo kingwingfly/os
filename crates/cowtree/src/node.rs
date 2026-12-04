@@ -1,16 +1,16 @@
-//! Deterministic binary encoding and SHA-256 verification for `<= 16 KiB` CoW B+tree nodes and
-//! `OSCOWFS1` volume root objects.
+//! Deterministic binary encoding and SHA-384 verification for `<= 16 KiB` CoW B+tree nodes and
+//! `OSCOWFS2` volume root objects.
 
 use crate::key::TreeKey;
-use crate::store::Digest;
-use crate::{COWFS_FORMAT_VERSION, COWFS_ROOT_MAGIC, NODE_MAX_BYTES, sha256};
+use crate::store::{CasDigest, Digest};
+use crate::{COWFS_FORMAT_VERSION, COWFS_ROOT_MAGIC, NODE_MAX_BYTES, sha384};
 use crate::{EXTENT_MAX_BYTES, INLINE_MAX_BYTES};
 use abi::Errno;
 use std::collections::BTreeMap;
 use vfs::Result;
 
 pub const NODE_MAGIC: [u8; 4] = *b"COWN";
-pub const NODE_VERSION: u16 = 1;
+pub const NODE_VERSION: u16 = 2;
 pub const NODE_HEADER_BYTES: usize = 12;
 /// Maximum key tail length (bytes). Guarantees >= 3 internal separators always fit in one
 /// `NODE_MAX_BYTES` (16 KiB) internal node so B+tree root-split passes strictly shrink.
@@ -73,7 +73,7 @@ impl Node {
     }
 
     pub fn internal_entry_encoded_size(key: &TreeKey) -> usize {
-        8 + 1 + 2 + key.tail.len() + 32
+        8 + 1 + 2 + key.tail.len() + CasDigest::LEN
     }
 
     pub fn encoded_size(&self) -> usize {
@@ -166,21 +166,21 @@ impl Node {
                     buf.push(entry.key.kind);
                     buf.extend_from_slice(&tail_len.to_be_bytes());
                     buf.extend_from_slice(&entry.key.tail);
-                    buf.extend_from_slice(&entry.child);
+                    buf.extend_from_slice(entry.child.as_slice());
                 }
             }
         }
         debug_assert_eq!(buf.len(), size);
-        let digest = sha256(&buf);
+        let digest = sha384(&buf);
         Ok((digest, buf))
     }
 
-    /// Verify `sha256(bytes) == expected` BEFORE decoding any field (`EIO` on bit-flip).
+    /// Verify `sha384(bytes) == expected` BEFORE decoding any field (`EIO` on bit-flip).
     pub fn decode_verified(expected: &Digest, bytes: &[u8]) -> Result<Self> {
         if bytes.len() > NODE_MAX_BYTES || bytes.len() < NODE_HEADER_BYTES {
             return Err(Errno::EIO);
         }
-        if &sha256(bytes) != expected {
+        if &sha384(bytes) != expected {
             return Err(Errno::EIO);
         }
         Self::decode_unverified(bytes)
@@ -231,7 +231,7 @@ impl Node {
             if count == 0 {
                 return Err(Errno::EIO);
             }
-            let max_possible = (bytes.len() - NODE_HEADER_BYTES) / 43;
+            let max_possible = (bytes.len() - NODE_HEADER_BYTES) / (11 + CasDigest::LEN);
             if count > max_possible {
                 return Err(Errno::EIO);
             }
@@ -239,9 +239,8 @@ impl Node {
             let mut prev: Option<&TreeKey> = None;
             for _ in 0..count {
                 let key = read_key(bytes, &mut cursor)?;
-                let child_slice = read_slice(bytes, &mut cursor, 32)?;
-                let mut child = [0u8; 32];
-                child.copy_from_slice(child_slice);
+                let child_slice = read_slice(bytes, &mut cursor, CasDigest::LEN)?;
+                let child = CasDigest::from_slice(child_slice).map_err(|_| Errno::EIO)?;
                 if let Some(p) = prev
                     && key <= *p
                 {
@@ -296,7 +295,7 @@ impl RootObject {
         match &self.parent_root {
             Some(parent) => {
                 buf.push(1);
-                buf.extend_from_slice(parent);
+                buf.extend_from_slice(parent.as_slice());
             }
             None => buf.push(0),
         }
@@ -307,7 +306,7 @@ impl RootObject {
             let nlen = u16::try_from(nb.len()).map_err(|_| Errno::EINVAL)?;
             buf.extend_from_slice(&nlen.to_be_bytes());
             buf.extend_from_slice(nb);
-            buf.extend_from_slice(digest);
+            buf.extend_from_slice(digest.as_slice());
         }
         if include_accounting {
             buf.extend_from_slice(&self.allocated_bytes.to_be_bytes());
@@ -316,17 +315,17 @@ impl RootObject {
         if buf.len() > NODE_MAX_BYTES {
             return Err(Errno::ENOSPC);
         }
-        let digest = sha256(&buf);
+        let digest = sha384(&buf);
         Ok((digest, buf))
     }
 
-    /// Verify `sha256(bytes) == expected` BEFORE decoding (`EIO` on bit-flip,
+    /// Verify `sha384(bytes) == expected` BEFORE decoding (`EIO` on bit-flip,
     /// `EPROTONOSUPPORT` on incompatible `format_version`).
     pub fn decode_verified(expected: &Digest, bytes: &[u8]) -> Result<Self> {
         if bytes.len() > NODE_MAX_BYTES || bytes.len() < 8 + 4 + 8 + 2 {
             return Err(Errno::EIO);
         }
-        if &sha256(bytes) != expected {
+        if &sha384(bytes) != expected {
             return Err(Errno::EIO);
         }
         if bytes[0..8] != COWFS_ROOT_MAGIC {
@@ -352,10 +351,8 @@ impl RootObject {
         let parent_root = match has_parent {
             0 => None,
             1 => {
-                let slice = read_slice(bytes, &mut cursor, 32)?;
-                let mut d = [0u8; 32];
-                d.copy_from_slice(slice);
-                Some(d)
+                let slice = read_slice(bytes, &mut cursor, CasDigest::LEN)?;
+                Some(CasDigest::from_slice(slice).map_err(|_| Errno::EIO)?)
             }
             _ => return Err(Errno::EIO),
         };
@@ -366,9 +363,8 @@ impl RootObject {
             let name = std::str::from_utf8(read_slice(bytes, &mut cursor, nlen)?)
                 .map_err(|_| Errno::EIO)?
                 .to_string();
-            let dslice = read_slice(bytes, &mut cursor, 32)?;
-            let mut d = [0u8; 32];
-            d.copy_from_slice(dslice);
+            let dslice = read_slice(bytes, &mut cursor, CasDigest::LEN)?;
+            let d = CasDigest::from_slice(dslice).map_err(|_| Errno::EIO)?;
             if subvols.insert(name, d).is_some() {
                 return Err(Errno::EIO);
             }
@@ -441,10 +437,10 @@ impl ExtentDataValue {
                 if *len == 0 || *len > EXTENT_MAX_BYTES {
                     return Err(Errno::EIO);
                 }
-                let mut out = Vec::with_capacity(41);
+                let mut out = Vec::with_capacity(1 + 4 + CasDigest::LEN + 4);
                 out.push(EXTENT_TAG_OUTLINE);
                 out.extend_from_slice(&len.to_be_bytes());
-                out.extend_from_slice(digest);
+                out.extend_from_slice(digest.as_slice());
                 out.extend_from_slice(&block_offset.to_be_bytes());
                 Ok(out)
             }
@@ -468,8 +464,8 @@ impl ExtentDataValue {
             }
             EXTENT_TAG_OUTLINE => {
                 let len = read_u32(bytes, &mut c)?;
-                let mut digest = [0u8; 32];
-                digest.copy_from_slice(read_slice(bytes, &mut c, 32)?);
+                let digest = CasDigest::from_slice(read_slice(bytes, &mut c, CasDigest::LEN)?)
+                    .map_err(|_| Errno::EIO)?;
                 let block_offset = read_u32(bytes, &mut c)?;
                 if c != bytes.len() || len == 0 || len > EXTENT_MAX_BYTES {
                     return Err(Errno::EIO);
@@ -655,7 +651,7 @@ mod tests {
         assert_eq!(Node::decode_verified(&digest, &bytes).unwrap(), leaf);
         bytes[7] = 1;
         assert_eq!(
-            Node::decode_verified(&sha256(&bytes), &bytes),
+            Node::decode_verified(&sha384(&bytes), &bytes),
             Err(Errno::EPROTONOSUPPORT)
         );
         bytes[7] = 0;
@@ -666,7 +662,7 @@ mod tests {
     #[test]
     fn root_object_roundtrip_and_version_refusal() {
         let mut subvols = BTreeMap::new();
-        subvols.insert("@".into(), [0xab; 32]);
+        subvols.insert("@".into(), CasDigest([0xab; 48]));
         let root = RootObject {
             format_version: COWFS_FORMAT_VERSION,
             features: 0,
@@ -694,7 +690,7 @@ mod tests {
         let mut unsupported = bytes.clone();
         unsupported[12] |= 0x80;
         assert_eq!(
-            RootObject::decode_verified(&sha256(&unsupported), &unsupported),
+            RootObject::decode_verified(&sha384(&unsupported), &unsupported),
             Err(Errno::EPROTONOSUPPORT)
         );
 

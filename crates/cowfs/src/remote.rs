@@ -200,7 +200,7 @@ impl<T: RemoteVolumeTransport> RemoteVolumeStore<T> {
         };
         if receipt.op_id != r.op_id
             || receipt.head.volume != r.volume
-            || !payload.is_ok_and(|p| sha256(&p) == receipt.payload_hash)
+            || !payload.is_ok_and(|p| sha384(&p) == receipt.payload_hash)
         {
             return CommitOutcome::Aborted(Errno::EINVAL);
         }
@@ -590,7 +590,7 @@ impl<T: RemoteVolumeTransport> HeadStore for RemoteVolumeStore<T> {
                 Reply::Node(b) => Ok(b),
                 _ => Err(Errno::EIO),
             }?;
-            if bytes.len() > NODE_MAX_BYTES || sha256(&bytes) != *d {
+            if bytes.len() > NODE_MAX_BYTES || sha384(&bytes) != *d {
                 return Err(Errno::EIO);
             }
             Ok(bytes)
@@ -606,7 +606,7 @@ impl<T: RemoteVolumeTransport> HeadStore for RemoteVolumeStore<T> {
                 _ => Err(Errno::EIO),
             }?;
             if let Some(l) = &loc {
-                l.validate_v1()?;
+                l.validate()?;
             }
             Ok(loc)
         })
@@ -930,7 +930,7 @@ impl<T: RemoteVolumeTransport> PackStore for RemoteVolumeStore<T> {
             if bytes.len() > PACK_MAX_BYTES {
                 return Err(Errno::EFBIG);
             }
-            if digest_to_hex(&sha256(bytes)) != id.0 {
+            if digest_to_hex(&sha384(bytes)) != id.0 {
                 return Err(Errno::EIO);
             }
             let headers = vec![

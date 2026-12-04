@@ -147,7 +147,7 @@ fn boot_test_vfs(
                 let idx = parse_loop_device_path(&source).ok_or(Errno::ENODEV)?;
                 let (backing_file, _binding_ro, archive_format, loop_guard) =
                     loop_m.acquire_mount(idx, !ro)?;
-                if archive_format != "cowpack-v1" {
+                if archive_format != "cowpack-v2" {
                     drop(loop_guard);
                     return Err(Errno::EINVAL);
                 }
@@ -993,10 +993,10 @@ fn c07_c08_c09_cowpack_loop_device_mount_lifecycle_and_corruption_detection() {
 
     // Save raw bytes for C-09 corruption testing.
     let archive_bytes = read_all_vfs(&vfs, 1, "/tmp/pkg.cowpack").unwrap();
-    assert_eq!(&archive_bytes[..8], b"OSCOWA1\0");
+    assert_eq!(&archive_bytes[..8], b"OSCOWA2\0");
     assert_eq!(
-        &archive_bytes[archive_bytes.len() - 96..archive_bytes.len() - 88],
-        b"OSCOWA1F"
+        &archive_bytes[archive_bytes.len() - cowtree::ARCHIVE_FOOTER_BYTES..archive_bytes.len() - cowtree::ARCHIVE_FOOTER_BYTES + 8],
+        b"OSCOWA2F"
     );
 
     // Verify intact archive via `verify_archive_file`.
@@ -1069,7 +1069,7 @@ fn c07_c08_c09_cowpack_loop_device_mount_lifecycle_and_corruption_detection() {
     .unwrap();
     assert!(status.bound);
     assert!(status.read_only);
-    assert_eq!(status.archive_format, "cowpack-v1");
+    assert_eq!(status.archive_format, "cowpack-v2");
     assert_eq!(status.root_digest.as_deref(), Some(send_resp.root.as_str()));
 
     // Binding already-bound `/dev/loop0` again -> EBUSY!
@@ -1981,7 +1981,7 @@ fn verified_restore_repairs_existing_node_and_equal_root_send_skips_node_io() {
 
 #[test]
 fn exporters_reject_oversized_block_locations_before_pack_io() {
-    use cowtree::{PackId, PackStore, RootObject, sha256};
+    use cowtree::{PackId, PackStore, RootObject, sha384};
 
     let f = StorageFixture::new("block-bounds");
     let bytes = vec![0xed; 65536];
@@ -2001,7 +2001,7 @@ fn exporters_reject_oversized_block_locations_before_pack_io() {
         ],
     ))
     .unwrap();
-    let digest = sha256(&bytes);
+    let digest = sha384(&bytes);
     let mut loc = run(f.hs.lookup_block(&digest)).unwrap().unwrap();
     loc.len = u32::MAX;
     loc.raw_len = loc.len;
@@ -2107,10 +2107,10 @@ fn archive_pages_are_bounded_and_provider_failures_are_operational() {
     }
     let mut writer = ArchiveWriter::new();
     let mut data = writer.header_bytes().to_vec();
-    let mut last = [0; 32];
+    let mut last = cowtree::CasDigest::ZERO;
     for n in 0..16_384u32 {
         let payload = n.to_be_bytes();
-        last = cowtree::sha256(&payload);
+        last = cowtree::sha384(&payload);
         data.extend(writer.record_node(last, &payload).unwrap().unwrap());
         data.extend(payload);
     }
@@ -2231,7 +2231,7 @@ fn loop_binding_checks_archive_magic_capacity_and_positional_append_backing() {
     let f = StorageFixture::new("loop");
     let (vfs, _, reg) = f.vfs();
     let open = |p, flags| run(vfs.openat(1, StartAnchor::Root, p, flags, 0)).unwrap();
-    write_all_vfs(&vfs, 1, "/tmp/image", b"OSCOWA1\0");
+    write_all_vfs(&vfs, 1, "/tmp/image", b"OSCOWA2\0");
     let fd = open("/tmp/image", abi::O_RDWR);
     assert_eq!(run(reg.set_fd(&vfs, 1, 0, fd)).unwrap_err(), Errno::EIO);
     run(vfs.close(1, fd)).unwrap();

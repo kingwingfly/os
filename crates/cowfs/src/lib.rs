@@ -29,16 +29,19 @@ pub use archive_pack::{
     export_archive_pack, open_archive_cowfs,
 };
 pub use cowtree::store::{
-    BlockLoc, CommitRequest, Digest, ForkRequest, GcLockGuard, GcRoot, HeadStore, PackId,
-    PackIndexEntry, PackMeta, PackStore, PackTrailer, ReceiveCommitRequest, RoPinGuard,
-    SnapshotRecord, VolumeHead, VolumeId, WriterLease, WriterLockGuard, WriterMode,
+    BlockLoc, CasDigest, CommitRequest, Digest, ForkRequest, GcLockGuard, GcRoot, HeadStore,
+    OciSha256, PACK_ENC_OVERHEAD_BYTES, PACK_FLAG_COMPRESSED, PACK_FLAG_ENC_AES256GCM,
+    PACK_KNOWN_FLAGS, PackId, PackIndexEntry, PackMeta, PackStore, PackTrailer,
+    ReceiveCommitRequest, RoPinGuard, SnapshotRecord, VolumeHead, VolumeId, WriterLease,
+    WriterLockGuard, WriterMode,
 };
 pub use cowtree::{
     ARENA_CLEAN_DATA_BYTES, ARENA_DIRTY_BYTES, ARENA_TREE_LRU_BYTES, ArenaConfig, ArenaStats,
     BLOCK_SIZE, COWFS_FORMAT_VERSION, COWFS_ROOT_MAGIC, EXTENT_MAX_BLOCKS, EXTENT_MAX_BYTES,
     INLINE_MAX_BYTES, KEY_TAIL_MAX_BYTES, KIND_RAW_BLOCK_META, NODE_MAX_BYTES, PACK_MAGIC,
     PACK_MAX_BYTES, PACK_VERSION, RAW_BLOCK_INO, ROOT_FEATURE_ACCOUNTING, ROOT_FEATURE_RAW_BLOCK,
-    RawVolumeMeta, digest_from_hex, digest_to_hex, sha256,
+    RawVolumeMeta, digest_from_hex, digest_to_hex, oci_sha256, oci_sha256_from_hex,
+    oci_sha256_from_prefixed, oci_sha256_to_hex, sha384,
 };
 pub use fs::{
     CowFs, CowFsClock, CowFsConfig, CowFsOpenMode, DEFAULT_SUBVOL, DIRTY_COMMIT_DEADLINE_SECS,
@@ -55,9 +58,9 @@ pub use oci_client::{
     mirror_oci_artifact, parse_www_authenticate, verify_ed25519_referrers,
 };
 pub use oci_snapshot::{
-    BLOCKDIR_MAGIC, NODEPACK_MAGIC, OciPushOptions, OciSnapshotHeadStore, OciSnapshotPackStore,
-    decode_blockdir, decode_nodepack, encode_blockdirs, encode_nodepacks, open_oci_snapshot_cowfs,
-    pull_cowfs_snapshot, push_cowfs_snapshot,
+    BLOCKDIR_MAGIC, COWFS_PACK_ID_ANNOTATION, NODEPACK_MAGIC, OciPushOptions,
+    OciSnapshotHeadStore, OciSnapshotPackStore, decode_blockdir, decode_nodepack, encode_blockdirs,
+    encode_nodepacks, open_oci_snapshot_cowfs, pull_cowfs_snapshot, push_cowfs_snapshot,
 };
 pub use oci_tar::{
     OciExportedLayer, OciExportedLayerMeta, OciImportReport, OciTarExportOptions,
