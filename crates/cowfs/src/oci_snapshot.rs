@@ -13,7 +13,7 @@
 
 use crate::fs::{AsyncMutex, CowFs, CowFsConfig, CowFsOpenMode};
 use crate::inode::ExtentDataValue;
-use crate::oci_client::{OciClient, OciTransport, verify_ed25519_referrers};
+use crate::oci_client::{OciClient, OciTransport, verify_pqc_referrers};
 use abi::Errno;
 use abi::contract::{Durability, WriterModel};
 use abi::fs::Timespec;
@@ -822,6 +822,9 @@ async fn resolve_snapshot_metadata<T: OciTransport>(
 /// Pull a `cowfs` snapshot artifact from an OCI registry into a destination local or remote
 /// `HeadStore`/`PackStore` with zero byte-format conversion, full Merkle verification, and
 /// atomic head/snapshot publication.
+///
+/// Requires a `trust` anchor (verifying an ML-DSA-87 `os.oci.artifact.v3` referrer signature and
+/// pinning the resolved subject digest) unless `allow_unsigned_dev` is explicitly `true`.
 #[allow(clippy::too_many_arguments)]
 pub async fn pull_cowfs_snapshot<T: OciTransport, H: HeadStore, P: PackStore>(
     client: &OciClient<T>,
@@ -833,6 +836,7 @@ pub async fn pull_cowfs_snapshot<T: OciTransport, H: HeadStore, P: PackStore>(
     snapshot_name: Option<&str>,
     now: Timespec,
     trust: Option<&os_image::Trust>,
+    allow_unsigned_dev: bool,
 ) -> Result<CowfsOciPullResp> {
     if let Some(ver) = dest_head_store.format_version().await?
         && ver != COWFS_FORMAT_VERSION
@@ -840,10 +844,12 @@ pub async fn pull_cowfs_snapshot<T: OciTransport, H: HeadStore, P: PackStore>(
         return Err(Errno::EPROTONOSUPPORT);
     }
     let (pinned_ref, verified_key) = if let Some(t) = trust {
-        let (digest, key_id) = verify_ed25519_referrers(client, repo, reference, t).await?;
+        let (digest, key_id) = verify_pqc_referrers(client, repo, reference, t).await?;
         (digest, Some(key_id))
-    } else {
+    } else if allow_unsigned_dev {
         (reference.to_string(), None)
+    } else {
+        return Err(Errno::EACCES);
     };
 
     let resolved = resolve_snapshot_metadata(client, repo, &pinned_ref).await?;

@@ -48,9 +48,13 @@ pub struct CowfsOciPullReq {
     /// Optional target volume UUID (default: the device's volume).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_volume: Option<String>,
-    /// Optional raw JSON of `os_image::Trust` requiring a verified Ed25519 referrer signature.
+    /// Raw JSON of `os_image::Trust` (v3) requiring a verified ML-DSA-87 referrer signature
+    /// (`os.oci.artifact.v3`). Mandatory on production pulls unless `allow_unsigned_dev` is true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_json: Option<String>,
+    /// Explicit opt-in ONLY for unsigned local development / test OCI pulls.
+    #[serde(default)]
+    pub allow_unsigned_dev: bool,
 }
 
 /// Response for `COWFS_IOC_OCI_PULL`.

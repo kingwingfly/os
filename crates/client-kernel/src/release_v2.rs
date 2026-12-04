@@ -1,20 +1,20 @@
-//! Release v2 chunk-verified [`BlobStore`] and offline Stage 0 / Stage 1 verification bindings
-//! (`#78` L2.5b, Blueprint §2.4).
+//! Release v3 chunk-verified [`BlobStore`] and offline Stage 0 / Stage 1 verification bindings
+//! (`#78` L2.5b, Blueprint §2.4, CNSA 2.0 / PQC v3).
 //!
 //! `VerifiedAssetBlobStore` never buffers whole image blobs in `wasm32` linear memory: every read
 //! passes the file's [`ChunkManifest`] directly to `self.imageBlobRead(blobId, offset, len, manifest)`
 //! (backed by `web/kernel/image-pager.js`: OPFS-first local read with zero network when installed,
 //! or bounded `<= 1 MiB` streaming range fetch with `Range` + strong `If-Range`, max 4 concurrent
-//! fetches, in-flight coalescing, and per-chunk SHA-256 verification before exposing any byte).
+//! fetches, in-flight coalescing, and per-chunk SHA-384 verification before exposing any byte).
 
 use crate::cloudfs::installed;
 use abi::Errno;
 use image::{
-    Composition, Image, Kind, Node, ReleaseV2, SIGNING_DOMAIN_IMAGE_V2, SIGNING_DOMAIN_RELEASE_V2,
+    Composition, Image, Kind, Node, Release, SIGNING_DOMAIN_IMAGE_V3, SIGNING_DOMAIN_RELEASE_V3,
     Trust,
 };
 use serde_json::json;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha384};
 use vfs::imagefs::{BlobStore, ChunkManifest, ImageEntry, ImageFs, ImageNodeKind};
 use vfs::{BoxFuture, Cred, Filesystem, FsId, OpenOptions, Timespec};
 use wasm_bindgen::JsCast;
@@ -52,7 +52,7 @@ fn manifest_to_js(manifest: &ChunkManifest) -> vfs::Result<JsValue> {
     for (i, c) in manifest.chunks.iter().enumerate() {
         chunks.set(i as u32, JsValue::from_str(c));
     }
-    js_sys::Reflect::set(&obj, &"sha256".into(), &JsValue::from_str(&manifest.sha256))
+    js_sys::Reflect::set(&obj, &"sha384".into(), &JsValue::from_str(&manifest.sha384))
         .map_err(|_| Errno::EIO)?;
     js_sys::Reflect::set(
         &obj,
@@ -70,8 +70,8 @@ fn manifest_to_js(manifest: &ChunkManifest) -> vfs::Result<JsValue> {
     Ok(obj.into())
 }
 
-fn is_lower_hex_sha256(s: &str) -> bool {
-    s.len() == 64
+fn is_lower_hex_sha384(s: &str) -> bool {
+    s.len() == 96
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
@@ -168,8 +168,8 @@ impl BlobStore for VerifiedAssetBlobStore {
             }
             if let Ok((global, reader)) = installed("imageBlobRead") {
                 if let Some(m) = manifest {
-                    let effective_id = if is_lower_hex_sha256(blob_id) {
-                        format!("sha256:{blob_id}")
+                    let effective_id = if is_lower_hex_sha384(blob_id) {
+                        format!("sha384:{blob_id}")
                     } else {
                         blob_id.to_string()
                     };
@@ -261,7 +261,7 @@ pub fn verify_chunk_bytes(
     if bytes.len() != expected_len {
         return Err(Errno::EIO);
     }
-    let actual = image::hex(&Sha256::digest(bytes));
+    let actual = image::hex(&Sha384::digest(bytes));
     if actual != *expected_digest {
         return Err(Errno::EIO);
     }
@@ -274,10 +274,10 @@ fn verify_bundle_core(
     trust_bytes: &[u8],
     images: &[(Vec<u8>, Vec<u8>)],
 ) -> std::result::Result<serde_json::Value, image::Error> {
-    let trust: Trust = image::parse(trust_bytes)?;
+    let trust = Trust::parse(trust_bytes)?;
     let release_id = image::digest(release_bytes);
-    let signer = trust.verify(SIGNING_DOMAIN_RELEASE_V2, release_bytes, release_sig)?;
-    let release = ReleaseV2::parse(release_bytes)?;
+    let signer = trust.verify(SIGNING_DOMAIN_RELEASE_V3, release_bytes, release_sig)?;
+    let release = Release::parse(release_bytes)?;
     let expected_ids: Vec<&str> = release.images().collect();
     if images.len() != expected_ids.len() {
         return Err(image::Error("release image count mismatch".into()));
@@ -289,7 +289,7 @@ fn verify_bundle_core(
         if image::digest(img_bytes) != *expected_id {
             return Err(image::Error("image manifest digest mismatch".into()));
         }
-        trust.verify(SIGNING_DOMAIN_IMAGE_V2, img_bytes, img_sig)?;
+        trust.verify(SIGNING_DOMAIN_IMAGE_V3, img_bytes, img_sig)?;
         let img = Image::parse(img_bytes)?;
         let expected_kind = match idx {
             0 => Kind::Boot,
@@ -310,7 +310,7 @@ fn verify_bundle_core(
     let sys_comp = Composition::new(&parsed_images[3], &parsed_images[4..])?;
 
     let mut initramfs_bins = Vec::new();
-    for required in ReleaseV2::REQUIRED_INITRAMFS_BINS {
+    for required in Release::REQUIRED_INITRAMFS_BINS {
         let resolved = initramfs_comp.resolve(required)?;
         initramfs_bins.push(json!({ "path": required, "resolved": resolved }));
     }
@@ -350,9 +350,9 @@ fn read_string_array(val: &JsValue, label: &str) -> std::result::Result<Vec<Vec<
     Ok(out)
 }
 
-/// Offline Stage 0 Release v2 cryptographic & structural verifier executed inside `client_kernel_bg.wasm`.
+/// Offline Stage 0 Release v3 cryptographic & structural verifier executed inside `client_kernel_bg.wasm`.
 #[wasm_bindgen]
-pub fn verify_release_v2_bundle(
+pub fn verify_release_v3_bundle(
     release_json: &str,
     release_sig: &str,
     trust_json: &str,
@@ -388,12 +388,12 @@ pub fn image_to_vfs_entries(img: &Image) -> Vec<ImageEntry> {
             node: match &e.node {
                 Node::Directory => ImageNodeKind::Directory,
                 Node::File {
-                    sha256,
+                    sha384,
                     size,
                     chunk_size,
                     chunks,
                 } => ImageNodeKind::File {
-                    blob_id: sha256.clone(),
+                    blob_id: sha384.clone(),
                     size: *size,
                     chunk_size: Some(*chunk_size),
                     chunks: chunks.clone(),
@@ -424,12 +424,12 @@ pub fn compose_system_image_entries(
             node: match &e.node {
                 Node::Directory => ImageNodeKind::Directory,
                 Node::File {
-                    sha256,
+                    sha384,
                     size,
                     chunk_size,
                     chunks,
                 } => ImageNodeKind::File {
-                    blob_id: sha256.clone(),
+                    blob_id: sha384.clone(),
                     size: *size,
                     chunk_size: Some(*chunk_size),
                     chunks: chunks.clone(),
@@ -446,13 +446,13 @@ pub fn compose_system_image_entries(
 /// and verify its exact total byte length before returning.
 pub async fn read_verified_image_file<B: BlobStore>(
     blobs: &B,
-    sha256: &str,
+    sha384: &str,
     size: u64,
     chunk_size: u32,
     chunks: &[String],
 ) -> vfs::Result<Vec<u8>> {
     let manifest = ChunkManifest {
-        sha256: sha256.to_string(),
+        sha384: sha384.to_string(),
         size,
         chunk_size,
         chunks: chunks.to_vec(),
@@ -467,7 +467,7 @@ pub async fn read_verified_image_file<B: BlobStore>(
         let step = (total - offset).min(chunk_size as usize);
         let n = blobs
             .read_verified_at(
-                sha256,
+                sha384,
                 Some(&manifest),
                 offset as u64,
                 &mut out[offset..offset + step],
@@ -504,7 +504,7 @@ pub async fn boot_stage1_initramfs(
     .map_err(|e| js_err(format!("initramfs mount failed: {e:?}")))?;
     let cred = Cred::root();
     let mut verified_bins = Vec::new();
-    for required in ReleaseV2::REQUIRED_INITRAMFS_BINS {
+    for required in Release::REQUIRED_INITRAMFS_BINS {
         let resolved = comp
             .resolve(required)
             .map_err(|e| js_err(format!("resolve {required}: {e}")))?;
@@ -536,7 +536,7 @@ pub async fn boot_stage1_initramfs(
             "path": required,
             "resolved": resolved,
             "size": manifest.size,
-            "sha256": manifest.sha256,
+            "sha384": manifest.sha384,
             "chunk_size": manifest.chunk_size,
             "chunks": manifest.chunks.len(),
             "wasm": true,
@@ -563,7 +563,7 @@ mod tests {
             *b = (i % 251) as u8;
         }
         let manifest = ChunkManifest {
-            sha256: digest(&payload),
+            sha384: digest(&payload),
             size: payload.len() as u64,
             chunk_size: CHUNK_SIZE_MIN,
             chunks: chunk_digests(&payload, CHUNK_SIZE_MIN).unwrap(),
@@ -600,7 +600,7 @@ mod tests {
             *b = ((i * 19 + 3) & 0xff) as u8;
         }
         let manifest = ChunkManifest {
-            sha256: digest(&payload),
+            sha384: digest(&payload),
             size: payload.len() as u64,
             chunk_size: CHUNK_SIZE_MIN,
             chunks: chunk_digests(&payload, CHUNK_SIZE_MIN).unwrap(),

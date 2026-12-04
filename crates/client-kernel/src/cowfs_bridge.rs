@@ -1733,14 +1733,14 @@ pub async fn seed_root_template_fs<
                 handles.insert(entry.path.clone(), created.handle);
             }
             image::Node::File {
-                sha256,
+                sha384,
                 size,
                 chunk_size,
                 chunks,
             } => {
                 let bytes = crate::release_v2::read_verified_image_file(
                     blobs,
-                    sha256,
+                    sha384,
                     *size,
                     *chunk_size,
                     chunks,

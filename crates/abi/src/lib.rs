@@ -388,7 +388,7 @@ impl LocalExecutable {
     pub fn valid(&self) -> bool {
         self.size >= 8
             && self.size <= EXEC_MAX
-            && self.digest.len() == 64
+            && self.digest.len() == 96
             && self
                 .digest
                 .bytes()

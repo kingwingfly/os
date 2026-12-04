@@ -10,14 +10,14 @@ use cowfs::native_sqlite::{NativePackStore, NativeSqliteHeadStore};
 use cowfs::{
     CowFs, CowFsConfig, CowFsOpenMode, OciClient, OciHttpReply, OciPushOptions,
     OciTarExportOptions, OciTarImportOptions, OciTarLayerInput, OciTransport, SetuidPolicy,
-    attach_ed25519_signature, export_and_push_oci_image, export_cowfs_oci_tar_layer,
+    attach_pqc_signature, export_and_push_oci_image, export_cowfs_oci_tar_layer,
     import_oci_tar_layers, mirror_oci_artifact, pull_cowfs_snapshot, push_cowfs_snapshot,
-    verify_ed25519_referrers,
+    verify_pqc_referrers,
 };
 use cowtree::{VolumeId, WriterMode};
-use ed25519_dalek::{Signer, SigningKey};
 use os_image::{
-    Detached, SIGNING_DOMAIN_OCI_ARTIFACT_V1, Trust, digest, hex, signing_message, unhex,
+    ALG_ML_DSA_87, ML_DSA_87_SEED_LEN, SIGNING_DOMAIN_OCI_ARTIFACT_V3, Trust, key_id_hex,
+    mldsa87_public_key_from_seed, sign_mldsa87, unhex,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -32,7 +32,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const OCI_HELP: &str = "\
 cargo xtask oci push-snapshot --store DIR --volume VOL [--snapshot SNAP] --registry URL --ref REPO:TAG [--shard-max N] [AUTH]\n\
-cargo xtask oci pull-snapshot --store DIR --volume VOL [--snapshot NAME] --registry URL --ref REPO:TAG [--trust FILE] [AUTH]\n\
+cargo xtask oci pull-snapshot --store DIR --volume VOL [--snapshot NAME] --registry URL --ref REPO:TAG (--trust FILE | --allow-unsigned-dev) [AUTH]\n\
 cargo xtask oci import-tar --store DIR --volume VOL [--snapshot NAME] [--strip-setuid] --tar FILE [--tar FILE ...] [--diff-id SHA256]\n\
 cargo xtask oci export-tar --store DIR --volume VOL [--snapshot SNAP] --out FILE [--uncompressed]\n\
 cargo xtask oci push-tar (--store DIR --volume VOL [--snapshot SNAP] | --root DIR) --registry URL --ref REPO:TAG [--arch ARCH] [--os OS] [--uncompressed] [AUTH]\n\
@@ -308,17 +308,15 @@ fn open_native_stores(dir: &Path) -> Result<(Rc<NativeSqliteHeadStore>, Rc<Nativ
     Ok((head, packs))
 }
 
-fn load_signing_key(path: &Path) -> Result<SigningKey> {
+fn load_mldsa87_seed(path: &Path) -> Result<[u8; ML_DSA_87_SEED_LEN]> {
     let mut bytes = fs::read(path)?;
-    let mut seed: [u8; 32] = if bytes.len() == 32 {
+    let seed: [u8; ML_DSA_87_SEED_LEN] = if bytes.len() == ML_DSA_87_SEED_LEN {
         bytes.as_slice().try_into()?
     } else {
         unhex(std::str::from_utf8(&bytes)?.trim())?
     };
-    let key = SigningKey::from_bytes(&seed);
-    seed.fill(0);
     bytes.fill(0);
-    Ok(key)
+    Ok(seed)
 }
 
 fn populate_cowfs_from_host_dir(
@@ -390,7 +388,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
     let mut iter = rest.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--strip-setuid" | "--uncompressed" | "--referrers" => {
+            "--strip-setuid" | "--uncompressed" | "--referrers" | "--allow-unsigned-dev" => {
                 opts.entry(arg.clone()).or_default().push("true".into());
             }
             k if k.starts_with("--") => {
@@ -452,9 +450,16 @@ pub fn run(args: Vec<String>) -> Result<()> {
             let vol = VolumeId(req("--volume")?.to_string());
             let registry = req("--registry")?;
             let oci_ref = OciReference::parse(req("--ref")?).ok_or("invalid --ref")?;
+            let allow_unsigned_dev = get("--allow-unsigned-dev").is_some();
             let trust: Option<Trust> = get("--trust")
-                .map(|p| -> Result<Trust> { Ok(os_image::parse(&fs::read(p)?)?) })
+                .map(|p| -> Result<Trust> { Ok(Trust::parse(&fs::read(p)?)?) })
                 .transpose()?;
+            if trust.is_none() && !allow_unsigned_dev {
+                return Err(
+                    "pull-snapshot requires --trust FILE (or explicit --allow-unsigned-dev for development)"
+                        .into(),
+                );
+            }
             let client = OciClient::new(
                 registry,
                 Rc::new(NativeOciTransport::new(registry, auth_for(""))?),
@@ -469,6 +474,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
                 get("--snapshot"),
                 now_timespec(),
                 trust.as_ref(),
+                allow_unsigned_dev,
             ))?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
@@ -630,25 +636,20 @@ pub fn run(args: Vec<String>) -> Result<()> {
         "sign" => {
             let registry = req("--registry")?;
             let oci_ref = OciReference::parse(req("--ref")?).ok_or("invalid --ref")?;
-            let key = load_signing_key(Path::new(req("--key-file")?))?;
+            let mut seed = load_mldsa87_seed(Path::new(req("--key-file")?))?;
             let client = OciClient::new(
                 registry,
                 Rc::new(NativeOciTransport::new(registry, auth_for(""))?),
             );
             let (subject_digest, subject_mt, subject_bytes) =
                 run_sync(client.get_manifest(&oci_ref.repo, &oci_ref.reference))?;
-            let sig_payload = serde_json::to_vec(&Detached {
-                format: "os.signature".into(),
-                version: 1,
-                key: digest(key.verifying_key().as_bytes()),
-                signature: hex(&key
-                    .sign(&signing_message(
-                        SIGNING_DOMAIN_OCI_ARTIFACT_V1,
-                        &subject_bytes,
-                    )?)
-                    .to_bytes()),
-            })?;
-            let ref_digest = run_sync(attach_ed25519_signature(
+            let det = sign_mldsa87(SIGNING_DOMAIN_OCI_ARTIFACT_V3, &subject_bytes, &seed);
+            let pk = mldsa87_public_key_from_seed(&seed);
+            seed.fill(0);
+            let det = det?;
+            let key_id = key_id_hex(ALG_ML_DSA_87, &pk);
+            let sig_payload = serde_json::to_vec(&det)?;
+            let ref_digest = run_sync(attach_pqc_signature(
                 &client,
                 &oci_ref.repo,
                 &subject_digest,
@@ -661,19 +662,20 @@ pub fn run(args: Vec<String>) -> Result<()> {
                 serde_json::to_string_pretty(&serde_json::json!({
                     "subject_digest": subject_digest,
                     "referrer_digest": ref_digest,
-                    "key": digest(key.verifying_key().as_bytes()),
+                    "alg": ALG_ML_DSA_87,
+                    "key": key_id,
                 }))?
             );
         }
         "verify" => {
             let registry = req("--registry")?;
             let oci_ref = OciReference::parse(req("--ref")?).ok_or("invalid --ref")?;
-            let trust: Trust = os_image::parse(&fs::read(req("--trust")?)?)?;
+            let trust = Trust::parse(&fs::read(req("--trust")?)?)?;
             let client = OciClient::new(
                 registry,
                 Rc::new(NativeOciTransport::new(registry, auth_for(""))?),
             );
-            let (subject_digest, key_id) = run_sync(verify_ed25519_referrers(
+            let (subject_digest, key_id) = run_sync(verify_pqc_referrers(
                 &client,
                 &oci_ref.repo,
                 &oci_ref.reference,
@@ -684,6 +686,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
                 serde_json::to_string_pretty(&serde_json::json!({
                     "verified": true,
                     "subject_digest": subject_digest,
+                    "alg": ALG_ML_DSA_87,
                     "key": key_id,
                 }))?
             );

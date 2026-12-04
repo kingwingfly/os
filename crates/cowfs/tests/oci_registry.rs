@@ -16,14 +16,15 @@ use os_oci::{
 };
 use cowtree::memory::{MemoryHeadStore, MemoryPackStore};
 use cowtree::{PackId, WriterMode};
-use ed25519_dalek::{Signer, SigningKey};
 use os_cowfs::{
     COWFS_PACK_ID_ANNOTATION, CowFs, CowFsConfig, CowFsOpenMode, CowFsVolumeDevice, OciClient,
-    OciHttpReply, OciPushOptions, OciTransport, PackStore, VolumeId, attach_ed25519_signature,
+    OciHttpReply, OciPushOptions, OciTransport, PackStore, VolumeId, attach_pqc_signature,
     mirror_oci_artifact, oci_sha256, open_oci_snapshot_cowfs, pull_cowfs_snapshot,
-    push_cowfs_snapshot, verify_ed25519_referrers, verify_volume, verify_volume_strict,
+    push_cowfs_snapshot, verify_pqc_referrers, verify_volume, verify_volume_strict,
 };
-use os_image::{Detached, SIGNING_DOMAIN_OCI_ARTIFACT_V1, Trust, digest, hex, signing_message};
+use os_image::{
+    SIGNING_DOMAIN_OCI_ARTIFACT_V3, Trust, mldsa87_public_key_from_seed, sign_mldsa87,
+};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -440,21 +441,13 @@ impl OciTransport for RegTransport {
     }
 }
 
-fn sign_bytes(key: &SigningKey, subject_bytes: &[u8]) -> (Vec<u8>, Trust, String) {
-    let key_id = digest(key.verifying_key().as_bytes());
-    let sig_json = serde_json::to_vec(&Detached {
-        format: "os.signature".into(),
-        version: 1,
-        key: key_id.clone(),
-        signature: hex(&key
-            .sign(&signing_message(SIGNING_DOMAIN_OCI_ARTIFACT_V1, subject_bytes).unwrap())
-            .to_bytes()),
-    })
-    .unwrap();
+fn sign_bytes(seed: &[u8; 32], subject_bytes: &[u8]) -> (Vec<u8>, Trust, String) {
+    let pk = mldsa87_public_key_from_seed(seed);
+    let sig_json =
+        serde_json::to_vec(&sign_mldsa87(SIGNING_DOMAIN_OCI_ARTIFACT_V3, subject_bytes, seed).unwrap())
+            .unwrap();
     let mut trust = Trust::default();
-    trust
-        .keys
-        .insert(key_id.clone(), hex(key.verifying_key().as_bytes()));
+    let key_id = trust.add_release_key(&pk).unwrap();
     (sig_json, trust, key_id)
 }
 
@@ -499,7 +492,7 @@ async fn write_new_file<H: cowtree::HeadStore + 'static, P: PackStore + 'static>
 }
 
 #[test]
-fn oci_03_ed25519_referrer_sign_verify_tamper_and_revoke() {
+fn oci_03_pqc_mldsa87_referrer_sign_verify_tamper_and_revoke() {
     run(async {
         let reg = MockRegistry::new();
         let client = reg.client("origin");
@@ -538,9 +531,9 @@ fn oci_03_ed25519_referrer_sign_verify_tamper_and_revoke() {
         let (sub_dig, sub_mt, sub_bytes) = client.get_manifest("org/app", "v1").await.unwrap();
         assert_eq!(sub_dig, pushed.manifest_digest);
 
-        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let key = [7u8; 32];
         let (sig_json, mut trust, key_id) = sign_bytes(&key, &sub_bytes);
-        attach_ed25519_signature(
+        attach_pqc_signature(
             &client,
             "org/app",
             &sub_dig,
@@ -551,19 +544,38 @@ fn oci_03_ed25519_referrer_sign_verify_tamper_and_revoke() {
         .await
         .unwrap();
 
-        // Trusted verification succeeds.
+        // Trusted ML-DSA-87 verification succeeds.
         let (verified_digest, verified_key) =
-            verify_ed25519_referrers(&client, "org/app", "v1", &trust)
+            verify_pqc_referrers(&client, "org/app", "v1", &trust)
                 .await
                 .unwrap();
         assert_eq!(verified_digest, sub_dig);
         assert_eq!(verified_key, key_id);
 
+        // Production pull without trust or explicit allow_unsigned_dev fails closed (EACCES).
+        assert_eq!(
+            pull_cowfs_snapshot(
+                &client,
+                "org/app",
+                "v1",
+                &*Rc::new(MemoryHeadStore::new()),
+                &*Rc::new(MemoryPackStore::new()),
+                &VolumeId("untrusted-pull".into()),
+                None,
+                (test_clock())(),
+                None,
+                false,
+            )
+            .await
+            .unwrap_err(),
+            Errno::EACCES
+        );
+
         // Untrusted key set fails closed.
-        let other_key = SigningKey::from_bytes(&[9u8; 32]);
+        let other_key = [9u8; 32];
         let (_, other_trust, _) = sign_bytes(&other_key, &sub_bytes);
         assert!(
-            verify_ed25519_referrers(&client, "org/app", "v1", &other_trust)
+            verify_pqc_referrers(&client, "org/app", "v1", &other_trust)
                 .await
                 .is_err()
         );
@@ -571,7 +583,7 @@ fn oci_03_ed25519_referrer_sign_verify_tamper_and_revoke() {
         // Revoked key fails closed.
         trust.revoked.insert(key_id.clone());
         assert!(
-            verify_ed25519_referrers(&client, "org/app", "v1", &trust)
+            verify_pqc_referrers(&client, "org/app", "v1", &trust)
                 .await
                 .is_err()
         );
@@ -592,7 +604,7 @@ fn oci_03_ed25519_referrer_sign_verify_tamper_and_revoke() {
         .await
         .unwrap();
         let (bad_sig, clean_trust, _) = sign_bytes(&key, b"different-manifest-bytes");
-        attach_ed25519_signature(
+        attach_pqc_signature(
             &client_t,
             "org/app",
             &sub_dig,
@@ -603,7 +615,7 @@ fn oci_03_ed25519_referrer_sign_verify_tamper_and_revoke() {
         .await
         .unwrap();
         assert!(
-            verify_ed25519_referrers(&client_t, "org/app", "v1", &clean_trust)
+            verify_pqc_referrers(&client_t, "org/app", "v1", &clean_trust)
                 .await
                 .is_err()
         );
@@ -696,9 +708,9 @@ fn oci_05_sharded_cowfs_snapshot_mirror_offline_lazy_mount_corruption_and_fork()
 
         // Sign the sharded OCI Image Index on Origin A.
         let (idx_dig, idx_mt, idx_bytes) = client_a.get_manifest("team/snap", "v1").await.unwrap();
-        let key = SigningKey::from_bytes(&[42u8; 32]);
+        let key = [42u8; 32];
         let (sig_json, trust, key_id) = sign_bytes(&key, &idx_bytes);
-        attach_ed25519_signature(
+        attach_pqc_signature(
             &client_a,
             "team/snap",
             &idx_dig,
@@ -732,9 +744,9 @@ fn oci_05_sharded_cowfs_snapshot_mirror_offline_lazy_mount_corruption_and_fork()
             Errno::ENOTCONN
         );
 
-        // Verify Ed25519 referrer signature directly on Mirror B while Origin A is offline!
+        // Verify ML-DSA-87 referrer signature directly on Mirror B while Origin A is offline!
         let (ver_dig, ver_key) =
-            verify_ed25519_referrers(&client_b, "mirror/snap", "mirrored", &trust)
+            verify_pqc_referrers(&client_b, "mirror/snap", "mirrored", &trust)
                 .await
                 .unwrap();
         assert_eq!(ver_dig, idx_dig);
@@ -825,7 +837,7 @@ fn oci_05_sharded_cowfs_snapshot_mirror_offline_lazy_mount_corruption_and_fork()
             .unwrap();
         assert!(fsck.ok, "fsck errors: {:?}", fsck.errors);
 
-        // Pull into a fresh local cowfs store with Ed25519 trust verification -> O(1) fork -> mutate!
+        // Pull into a fresh local cowfs store with ML-DSA-87 trust verification -> O(1) fork -> mutate!
         let local_head = Rc::new(MemoryHeadStore::new());
         let local_packs_store = Rc::new(MemoryPackStore::new());
         let pulled_vol = VolumeId("pulled-local".into());
@@ -839,6 +851,7 @@ fn oci_05_sharded_cowfs_snapshot_mirror_offline_lazy_mount_corruption_and_fork()
             Some("base"),
             (test_clock())(),
             Some(&trust),
+            false,
         )
         .await
         .expect("verified pull from mirror succeeds");
@@ -1043,11 +1056,27 @@ fn oci_08_volume_device_ioctls_work_without_new_syscalls_and_reject_unknown_fiel
             Durability::TreeCommit,
             test_clock(),
         );
+        // Unsigned pull without allow_unsigned_dev fails closed with EACCES.
+        let denied_req = CowfsOciPullReq {
+            reference: "ioctl/test:v1".into(),
+            snapshot_name: Some("pulled".into()),
+            target_volume: None,
+            trust_json: None,
+            allow_unsigned_dev: false,
+        };
+        assert_eq!(
+            vfs::vblk::VolumeDevice::cowfs_oci_pull(&pull_dev, &denied_req, reg.transport("reg"))
+                .await
+                .unwrap_err(),
+            Errno::EACCES
+        );
+
         let pull_req = CowfsOciPullReq {
             reference: "ioctl/test:v1".into(),
             snapshot_name: Some("pulled".into()),
             target_volume: None,
             trust_json: None,
+            allow_unsigned_dev: true,
         };
         let pull_resp: CowfsOciPullResp =
             vfs::vblk::VolumeDevice::cowfs_oci_pull(&pull_dev, &pull_req, reg.transport("reg"))
@@ -1158,6 +1187,7 @@ fn oci_snapshot_cas_pack_id_to_oci_sha256_mapping_and_tamper_rejection() {
             None,
             test_clock()(),
             None,
+            true,
         )
         .await
         .unwrap();
@@ -1190,6 +1220,7 @@ fn oci_snapshot_cas_pack_id_to_oci_sha256_mapping_and_tamper_rejection() {
             None,
             test_clock()(),
             None,
+            true,
         )
         .await
         .unwrap_err();
@@ -1228,6 +1259,7 @@ fn oci_snapshot_cas_pack_id_to_oci_sha256_mapping_and_tamper_rejection() {
             None,
             test_clock()(),
             None,
+            true,
         )
         .await
         .unwrap_err();

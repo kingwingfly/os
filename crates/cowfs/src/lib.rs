@@ -54,8 +54,8 @@ pub use fsck::{
 pub use gc::{GcReport, collect_garbage, collect_garbage_with_grace};
 pub use ioctl::{CowFsVolumeDevice, cowfs_ioctl_mounted};
 pub use oci_client::{
-    BearerChallenge, OciClient, OciHttpReply, OciTransport, attach_ed25519_signature,
-    mirror_oci_artifact, parse_www_authenticate, verify_ed25519_referrers,
+    BearerChallenge, OciClient, OciHttpReply, OciTransport, attach_pqc_signature,
+    mirror_oci_artifact, parse_www_authenticate, verify_pqc_referrers,
 };
 pub use oci_snapshot::{
     BLOCKDIR_MAGIC, COWFS_PACK_ID_ANNOTATION, NODEPACK_MAGIC, OciPushOptions,

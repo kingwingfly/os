@@ -20,7 +20,6 @@ os-oci = { path = "../oci" }
 abi = { package = "os-abi", path = "../abi" }
 base64 = "0.23"
 cowtree = { package = "os-cowtree", path = "../cowtree" }
-ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
 libc = "0.2"
 ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize"] }
 os-cluster-state = { path = "../cluster-state" }

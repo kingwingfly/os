@@ -194,7 +194,7 @@ impl BootProfile {
             _ => {}
         }
         if let Some(generation) = &self.generation
-            && (generation.len() != 64 || !generation.bytes().all(|b| b.is_ascii_hexdigit()))
+            && (generation.len() != 96 || !generation.bytes().all(|b| b.is_ascii_hexdigit()))
         {
             return Err(Errno::EINVAL);
         }
@@ -307,13 +307,20 @@ pub struct BootStatusSnapshot {
     pub stage1_tmpfs_dropped: bool,
 }
 
-/// Parsed Release v2 images required for a standalone offline boot.
+/// Parsed Release v3 images required for a standalone offline boot.
 #[derive(Clone, Debug)]
 pub struct ReleaseImages {
     pub initramfs: Image,
     pub root_template: Image,
     pub base: Image,
     pub extensions: Vec<Image>,
+    /// Optional Trust v3 anchor. When present, ESP kernel descriptors MUST verify
+    /// against an adjacent `<linux>.sig` under `os.kernel.v3` (ML-DSA-87).
+    pub trust: Option<image::Trust>,
+    /// Optional signed raw `WasmKernelDescriptor` JSON bytes seeded into a new ESP.
+    pub kernel_descriptor_raw: Option<Vec<u8>>,
+    /// Optional detached `os.kernel.v3` signature bytes seeded alongside `vmlinuz-os-wasm`.
+    pub kernel_signature_raw: Option<Vec<u8>>,
 }
 
 /// Portable two-stage standalone offline boot runtime.
@@ -822,13 +829,13 @@ async fn populate_stage1_tmpfs<B: BlobStore>(
                 handles.insert(entry.path.clone(), created.handle);
             }
             Node::File {
-                sha256,
+                sha384,
                 size,
                 chunk_size,
                 chunks,
             } => {
                 let data =
-                    read_verified_image_file(blobs, sha256, *size, *chunk_size, chunks).await?;
+                    read_verified_image_file(blobs, sha384, *size, *chunk_size, chunks).await?;
                 let mut opts = OpenOptions::new();
                 opts.write(true).create(true).truncate(true);
                 let (created, open) = fs
@@ -1665,12 +1672,18 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             CowFsConfig::local_browser(Rc::clone(&self.clock_fn))
                 .with_arena(ArenaConfig::fixed_32mib()),
         );
-        let esp = match crate::linux_boot::open_or_create_esp(
+        let signed_kernel = self
+            .release
+            .kernel_descriptor_raw
+            .as_deref()
+            .zip(self.release.kernel_signature_raw.as_deref());
+        let esp = match crate::linux_boot::open_or_create_esp_with_kernel(
             Rc::clone(&self.head_store),
             Rc::clone(&self.pack_store),
             default_local_uuid_hint,
             &version,
             esp_cfg,
+            signed_kernel,
         )
         .await
         {
@@ -1715,12 +1728,21 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
                     .await);
             }
         };
-        let kernel_desc = match crate::linux_boot::read_esp_kernel_descriptor(
-            &esp.fs,
-            &esp_state.selected.kernel_path(),
-        )
-        .await
-        {
+        let kernel_res = if let Some(ref trust) = self.release.trust {
+            crate::linux_boot::read_verified_esp_kernel_descriptor(
+                &esp.fs,
+                &esp_state.selected.kernel_path(),
+                trust,
+            )
+            .await
+        } else {
+            crate::linux_boot::read_esp_kernel_descriptor(
+                &esp.fs,
+                &esp_state.selected.kernel_path(),
+            )
+            .await
+        };
+        let kernel_desc = match kernel_res {
             Ok(k) => k,
             Err(e) => {
                 drop(esp_dirty_guard);
@@ -3744,6 +3766,7 @@ impl OfflineBootRuntime {
     /// Execute a full standalone offline boot (`Stage 0 -> Stage 1 -> cowfsck -> os-cowfs ->
     /// switch_root -> Stage 2`) or pause in `Stage1Recovery` when `EPROTONOSUPPORT`, corruption,
     /// `EBUSY`, or `boot_profile.recovery` occurs.
+    #[allow(clippy::too_many_arguments)]
     pub async fn boot(
         store: JsValue,
         boot_profile_json: String,
@@ -3751,6 +3774,9 @@ impl OfflineBootRuntime {
         root_template_json: String,
         base_json: String,
         extensions_json: JsValue,
+        trust_json: Option<String>,
+        kernel_json: Option<String>,
+        kernel_sig: Option<String>,
     ) -> Result<OfflineBootRuntime, JsValue> {
         let profile: BootProfile = serde_json::from_str(&boot_profile_json)
             .map_err(|e| js_errno(Errno::EINVAL, &format!("invalid boot profile: {e}")))?;
@@ -3761,6 +3787,13 @@ impl OfflineBootRuntime {
         let base = Image::parse(base_json.as_bytes())
             .map_err(|e| js_errno(Errno::EINVAL, &format!("invalid base image: {e}")))?;
         let extensions = parse_extensions_array(&extensions_json)?;
+        let trust = match trust_json {
+            Some(ref s) if !s.trim().is_empty() => Some(
+                image::Trust::parse(s.as_bytes())
+                    .map_err(|e| js_errno(Errno::EINVAL, &format!("invalid trust bundle: {e}")))?,
+            ),
+            _ => None,
+        };
 
         let adapter = Rc::new(JsCowfsStore { obj: store });
         let instance_id = format!("os-{}", crate::random_hex(12).map_err(map_vfs_err)?);
@@ -3773,6 +3806,9 @@ impl OfflineBootRuntime {
                 root_template,
                 base,
                 extensions,
+                trust,
+                kernel_descriptor_raw: kernel_json.map(String::into_bytes),
+                kernel_signature_raw: kernel_sig.map(String::into_bytes),
             },
             Rc::clone(&adapter),
             adapter,

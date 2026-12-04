@@ -2,7 +2,7 @@
 //! (`cargo xtask container --bundle <BUNDLE> --out <STAGE_DIR> [--bin <BIN>] [--tag <TAG>] [--build]`).
 
 use crate::{Result, package};
-use os_image::{ReleaseV2, Trust};
+use os_image::{Release, Trust};
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -80,13 +80,13 @@ pub fn run(args: Vec<String>) -> Result<()> {
                 tp.display()
             )
         })?;
-        Some(os_image::parse(&bytes)?)
+        Some(Trust::parse(&bytes)?)
     } else {
         None
     };
     let release_id = package::verify(&bundle_dir, trust.as_ref())?;
     let release_bytes = fs::read(bundle_dir.join("release.json"))?;
-    let release = ReleaseV2::parse(&release_bytes)?;
+    let release = Release::parse(&release_bytes)?;
 
     // 2. Locate or build the release `os-native` binary.
     let binary = match bin_path {
@@ -283,7 +283,7 @@ fn stage_minimal_bundle(
     src: &Path,
     dst: &Path,
     release_id: &str,
-    release: &ReleaseV2,
+    release: &Release,
     trust_src: Option<&Path>,
 ) -> Result<()> {
     fs::create_dir_all(dst.join("images"))?;
@@ -296,13 +296,11 @@ fn stage_minimal_bundle(
     } else if src.join("publisher.json").is_file() {
         fs::copy(src.join("publisher.json"), dst.join("publisher.json"))?;
     }
-    let rel_manifest = format!("releases/{release_id}/manifest.json");
-    if src.join(&rel_manifest).is_file() {
-        fs::copy(src.join(&rel_manifest), dst.join(&rel_manifest))?;
-    }
-    let rel_sig = format!("releases/{release_id}/signature.json");
-    if src.join(&rel_sig).is_file() {
-        fs::copy(src.join(&rel_sig), dst.join(&rel_sig))?;
+    for rel_file in ["manifest.json", "signature.json", "kernel.json", "kernel.sig"] {
+        let rel = format!("releases/{release_id}/{rel_file}");
+        if src.join(&rel).is_file() {
+            fs::copy(src.join(&rel), dst.join(&rel))?;
+        }
     }
 
     let mut needed_blobs: BTreeSet<String> = BTreeSet::new();
@@ -316,8 +314,8 @@ fn stage_minimal_bundle(
         }
         let img = os_image::Image::parse(&raw)?;
         for entry in img.entries {
-            if let os_image::Node::File { sha256, .. } = entry.node {
-                needed_blobs.insert(sha256);
+            if let os_image::Node::File { sha384, .. } = entry.node {
+                needed_blobs.insert(sha384);
             }
         }
     }

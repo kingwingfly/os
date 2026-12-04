@@ -177,13 +177,13 @@ async fn populate_ephemeral_memfs(fs: &MemFs, root_template: Option<&Image>) -> 
                 handles.insert(entry.path.clone(), created.handle);
             }
             Node::File {
-                sha256,
+                sha384,
                 size,
                 chunk_size,
                 chunks,
             } => {
                 let data =
-                    read_verified_image_file(&blobs, sha256, *size, *chunk_size, chunks).await?;
+                    read_verified_image_file(&blobs, sha384, *size, *chunk_size, chunks).await?;
                 let mut opts = OpenOptions::new();
                 opts.write(true).create(true).truncate(true);
                 let (created, open) = fs
@@ -396,14 +396,14 @@ async fn populate_stage1_initramfs_on_vfs(
                 let _ = ensure_dir_vfs(vfs, &entry.path, entry.mode).await;
             }
             Node::File {
-                sha256,
+                sha384,
                 size,
                 chunk_size,
                 chunks,
             } => {
                 let data = read_verified_image_file(
                     &VerifiedAssetBlobStore,
-                    sha256,
+                    sha384,
                     *size,
                     *chunk_size,
                     chunks,
@@ -552,9 +552,9 @@ fn extract_service_digests_from_image(img: &Image) -> HashMap<String, String> {
     let mut out = HashMap::new();
     for entry in &img.entries {
         if let Some((canonical_path, _)) = crate::canonical_verified_service_path(&entry.path)
-            && let Node::File { sha256, .. } = &entry.node
+            && let Node::File { sha384, .. } = &entry.node
         {
-            out.insert(canonical_path.to_string(), sha256.clone());
+            out.insert(canonical_path.to_string(), sha384.clone());
         }
     }
     out
@@ -573,10 +573,10 @@ fn extract_service_digests_from_composition(json_text: &str) -> HashMap<String, 
         let Some((canonical_path, _)) = crate::canonical_verified_service_path(path) else {
             return;
         };
-        let sha = entry.get("sha256").and_then(|v| v.as_str()).or_else(|| {
+        let sha = entry.get("sha384").and_then(|v| v.as_str()).or_else(|| {
             entry
                 .get("node")
-                .and_then(|n| n.get("sha256"))
+                .and_then(|n| n.get("sha384"))
                 .and_then(|v| v.as_str())
         });
         if let Some(s) = sha {

@@ -89,7 +89,7 @@ pub struct NativeOsHost {
 
 impl NativeOsHost {
     /// Boot an `os-native` instance completely offline:
-    /// 1. Stage 0: load & Ed25519-verify Release v2 bundle from `cfg.bundle_dir`.
+    /// 1. Stage 0: load & ML-DSA-87-verify Release v3 bundle from `cfg.bundle_dir`.
     /// 2. Stage 1: bootstrap `initramfs` VFS, `/dev`, `/proc`, `/run`, `NativeSqliteHeadStore`,
     ///    `NativePackStore`, and spawn PID 1 (`/init` -> `early_init.wasm`).
     /// 3. Stage 2: wait for `switch_root` -> `/usr/bin/init` -> `/run/os/boot-healthy`.

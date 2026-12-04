@@ -25,10 +25,9 @@ use crate::cdp::{
     CdpError, HttpClient, HttpResponse, OpaqueFrame, Page, Result, server::StaticServer,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use ed25519_dalek::{Signer, SigningKey};
 use os_image::{
-    CHUNK_SIZE_DEFAULT, Detached, Image, Release, SIGNING_DOMAIN_IMAGE_V2,
-    SIGNING_DOMAIN_RELEASE_V2, digest, hex, signing_message,
+    CHUNK_SIZE_DEFAULT, Image, Release, SIGNING_DOMAIN_IMAGE_V3, SIGNING_DOMAIN_RELEASE_V3, Trust,
+    b64url_encode, digest, sign_mldsa87, sign_trust_rotation,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha384};
@@ -130,15 +129,8 @@ fn resolve_dist_dir(ctx: &SuiteContext<'_>) -> Result<PathBuf> {
 }
 
 fn sign_detached(domain: &str, data: &[u8], key_seed: [u8; 32]) -> Result<Vec<u8>> {
-    let key = SigningKey::from_bytes(&key_seed);
-    let key_id = digest(key.verifying_key().as_bytes());
-    let msg = signing_message(domain, data).map_err(|e| fail(format!("signing_message: {e}")))?;
-    let det = Detached {
-        format: "os.signature".into(),
-        version: 1,
-        key: key_id,
-        signature: hex(&key.sign(&msg).to_bytes()),
-    };
+    let det = sign_mldsa87(domain, data, &key_seed)
+        .map_err(|e| fail(format!("sign_mldsa87: {e}")))?;
     serde_json::to_vec(&det).map_err(|e| fail(format!("serialize detached sig: {e}")))
 }
 
@@ -149,10 +141,17 @@ fn link_release_assets(bundle_dir: &Path, base_id: &str, new_id: &str) -> Result
     if !link.exists() {
         std::os::unix::fs::symlink(format!("../{base_id}/assets"), &link)?;
     }
+    for kfile in ["kernel.json", "kernel.sig"] {
+        let src = bundle_dir.join(format!("releases/{base_id}/{kfile}"));
+        let dst = new_dir.join(kfile);
+        if src.is_file() && !dst.exists() {
+            fs::copy(&src, &dst)?;
+        }
+    }
     Ok(())
 }
 
-/// Derive a second signed Release v2 generation (e.g. `release_seq = 2`) in milliseconds by
+/// Derive a second signed Release v3 generation (e.g. `release_seq = 2`) in milliseconds by
 /// reusing all content-addressed images and blobs already packaged into `bundle_dir`.
 fn derive_sequenced_release(
     bundle_dir: &Path,
@@ -174,7 +173,7 @@ fn derive_sequenced_release(
         bundle_dir.join(format!("releases/{new_id}/manifest.json")),
         &bytes,
     )?;
-    let sig = sign_detached(SIGNING_DOMAIN_RELEASE_V2, &bytes, key_seed)?;
+    let sig = sign_detached(SIGNING_DOMAIN_RELEASE_V3, &bytes, key_seed)?;
     fs::write(
         bundle_dir.join(format!("releases/{new_id}/signature.json")),
         &sig,
@@ -183,10 +182,13 @@ fn derive_sequenced_release(
         release_id: new_id,
         key_id: base.key_id.clone(),
         trust_json: base.trust_json.clone(),
+        raw_trust_bytes: base.raw_trust_bytes.clone(),
+        root_mldsa_seed: base.root_mldsa_seed,
+        root_slh_sk: base.root_slh_sk,
     })
 }
 
-/// Derive a signed Release v2 bundle whose Stage 1 initramfs `/init` is replaced with a minimal
+/// Derive a signed Release v3 bundle whose Stage 1 initramfs `/init` is replaced with a minimal
 /// valid-WASM binary that calls `proc_exit(1)` (WEB-R3-P1-02), while Stage 2 `/usr/bin/init` stays valid.
 fn derive_bad_stage1_init_release(
     bundle_dir: &Path,
@@ -220,7 +222,7 @@ fn derive_bad_stage1_init_release(
         if entry["path"] == "/init" {
             entry["node"] = json!({
                 "type": "file",
-                "sha256": bad_sha,
+                "sha384": bad_sha,
                 "size": bad_wasm.len(),
                 "chunk_size": CHUNK_SIZE_DEFAULT,
                 "chunks": [bad_sha],
@@ -239,7 +241,7 @@ fn derive_bad_stage1_init_release(
         bundle_dir.join(format!("images/{bad_img_id}.json")),
         &bad_img_bytes,
     )?;
-    let img_sig = sign_detached(SIGNING_DOMAIN_IMAGE_V2, &bad_img_bytes, key_seed)?;
+    let img_sig = sign_detached(SIGNING_DOMAIN_IMAGE_V3, &bad_img_bytes, key_seed)?;
     fs::write(bundle_dir.join(format!("images/{bad_img_id}.sig")), &img_sig)?;
 
     manifest["name"] = json!("bad-stage1-init");
@@ -256,7 +258,7 @@ fn derive_bad_stage1_init_release(
         bundle_dir.join(format!("releases/{bad_rel_id}/manifest.json")),
         &bad_rel_bytes,
     )?;
-    let rel_sig = sign_detached(SIGNING_DOMAIN_RELEASE_V2, &bad_rel_bytes, key_seed)?;
+    let rel_sig = sign_detached(SIGNING_DOMAIN_RELEASE_V3, &bad_rel_bytes, key_seed)?;
     fs::write(
         bundle_dir.join(format!("releases/{bad_rel_id}/signature.json")),
         &rel_sig,
@@ -266,6 +268,9 @@ fn derive_bad_stage1_init_release(
         release_id: bad_rel_id,
         key_id: base.key_id.clone(),
         trust_json: base.trust_json.clone(),
+        raw_trust_bytes: base.raw_trust_bytes.clone(),
+        root_mldsa_seed: base.root_mldsa_seed,
+        root_slh_sk: base.root_slh_sk,
     })
 }
 
@@ -1213,7 +1218,7 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
     let prep = kbd_page.evaluate_async(
         r#"(async () => {
             const c = window.osStandaloneConsole;
-            const mk = await c.exec("sudo sh -c \"printf '\\000asm\\001\\000\\000\\000' > /boot/vmlinuz-alt-wasm\"");
+            const mk = await c.exec("sudo cp /boot/vmlinuz-os-wasm /boot/vmlinuz-alt-wasm");
             const add = await c.exec("sudo bootctl add os-alt --title 'Alt Stage0 Kernel' --linux /vmlinuz-alt-wasm --version 3.1.0 --options 'root=cowfs:UUID=auto rw alt_entry=1'");
             const to = await c.exec('sudo bootctl set-timeout menu-force');
             await c.syncFs();
@@ -1614,32 +1619,64 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
         drop(bad_srv);
     }
 
-    // --- Phase 3: Release v2 upgrade + crash-before-healthy auto-rollback + authorized minReleaseSeq ---
+    // --- Phase 3: Release v3 upgrade + crash-before-healthy auto-rollback + dual-signed trust rotation ---
     {
+        let mut trust_v1 = Trust::parse(&rel_a.raw_trust_bytes)
+            .map_err(|e| fail(format!("parse trust_v1: {e}")))?;
+        trust_v1.epoch = 1;
+        trust_v1.min_release_seq = 1;
+        let trust_v1_bytes = serde_json::to_vec(&trust_v1)
+            .map_err(|e| fail(format!("serialize trust_v1: {e}")))?;
+        let trust_v1_json: Value = serde_json::from_slice(&trust_v1_bytes)
+            .map_err(|e| fail(format!("trust_v1 json: {e}")))?;
+
+        let mut trust_v2 = trust_v1.clone();
+        trust_v2.epoch = 2;
+        trust_v2.min_release_seq = 2;
+        let trust_v2_bytes = serde_json::to_vec(&trust_v2)
+            .map_err(|e| fail(format!("serialize trust_v2: {e}")))?;
+        let trust_v2_json: Value = serde_json::from_slice(&trust_v2_bytes)
+            .map_err(|e| fail(format!("trust_v2 json: {e}")))?;
+        let (rot_payload_bytes, rot_sig_bytes) = sign_trust_rotation(
+            &trust_v1_bytes,
+            &trust_v2_bytes,
+            &rel_a.root_mldsa_seed,
+            &rel_a.root_slh_sk,
+        )
+        .map_err(|e| fail(format!("sign_trust_rotation: {e}")))?;
+        let rot_sig_json: Value = serde_json::from_slice(&rot_sig_bytes)
+            .map_err(|e| fail(format!("parse rot sig json: {e}")))?;
+
         let server = StaticServer::start_release_v2(
             &dist_dir,
             &bundle_dir,
             &rel_a.release_id,
-            rel_a.trust_json.clone(),
+            trust_v1_json.clone(),
         )?;
-        let entries_body = |default_id: &str, min_seq: u64, trust: &Value| -> Vec<u8> {
-            json!({
+        let entries_body = |default_id: &str,
+                            trust: &Value,
+                            trust_raw: &[u8],
+                            rotations: Option<Value>|
+         -> Vec<u8> {
+            let mut obj = json!({
                 "format": "os.boot",
-                "version": 2,
+                "version": 3,
                 "default": default_id,
                 "protocol": 2,
                 "schema": 10,
-                "min_release_seq": min_seq,
                 "trust": trust,
-            })
-            .to_string()
-            .into_bytes()
+                "trust_b64": b64url_encode(trust_raw),
+            });
+            if let Some(rots) = rotations {
+                obj["trust_rotations"] = rots;
+            }
+            obj.to_string().into_bytes()
         };
         server.set_route_override(
             "/boot/entries",
             200,
             "application/json; charset=utf-8",
-            entries_body(&rel_a.release_id, 1, &rel_a.trust_json),
+            entries_body(&rel_a.release_id, &trust_v1_json, &trust_v1_bytes, None),
         );
         let origin = server.url();
 
@@ -1690,13 +1727,22 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
         )?;
         let _ = close_clean_standalone(&page);
 
-        // 2. Upgrade to generation B (seq 2): ratchets trustRoot.minReleaseSeq = 2, previous = A!
-        server.set_active_release(&rel_b.release_id, rel_b.trust_json.clone());
+        // 2. Upgrade to generation B (seq 2): dual-signed trust rotation advances epoch 1 -> 2,
+        //    ratcheting trustRoot.minReleaseSeq = 2, previous = A!
+        server.set_active_release(&rel_b.release_id, trust_v2_json.clone());
         server.set_route_override(
             "/boot/entries",
             200,
             "application/json; charset=utf-8",
-            entries_body(&rel_b.release_id, 2, &rel_b.trust_json),
+            entries_body(
+                &rel_b.release_id,
+                &trust_v2_json,
+                &trust_v2_bytes,
+                Some(json!([{
+                    "payload_b64": b64url_encode(&rot_payload_bytes),
+                    "signature": rot_sig_json,
+                }])),
+            ),
         );
         page.navigate(&format!("{origin}/offline-boot.html"))?;
         page.wait_for(READY, POLL, "Boolean(window.osOffline?.installer)")?;
@@ -1780,7 +1826,7 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
         let tamper_status = page.evaluate_async(&format!(
             r#"(async () => {{
                 const id = {id};
-                const cache = await caches.open('os-release-v2:' + id);
+                const cache = await caches.open('os-release-v3:' + id);
                 const bad = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0xff]);
                 await cache.put('/boot/releases/' + id + '/assets/client_kernel_bg.wasm', new Response(bad, {{
                     status: 200,

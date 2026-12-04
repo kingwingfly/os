@@ -42,31 +42,49 @@ pub const PROC_CMDLINE_PATH: &str = "/proc/cmdline";
 
 pub const KERNEL_ABI_VERSION: u32 = 1;
 
+/// FIPS 180-4 SHA-384 of the empty byte slice `b""`.
+pub const EMPTY_SHA384: &str =
+    "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b";
+
+pub fn is_lower_hex_sha384(s: &str) -> bool {
+    s.len() == 96
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 // ============================================================================
-// Multi-Kernel WASM Boot Contract v1
+// Multi-Kernel WASM Boot Contract v1 (Pure-PQC SHA-384 + os.kernel.v3)
 // ============================================================================
 
 /// Verifiable kernel artifact descriptor stored at `/boot/vmlinuz-<name>` so Stage 0 can
-/// inspect, verify, and boot alternative WASM kernel implementations (foundation for `pacman`
-/// and `pacstrap` multi-kernel installations).
+/// inspect, verify (`os.kernel.v3` ML-DSA-87 signature + SHA-384 kernel/initramfs digests), and
+/// boot alternative WASM kernel implementations.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WasmKernelDescriptor {
     pub abi_version: u32,
     pub kind: String,
     pub name: String,
     pub version: String,
     pub architecture: String,
-    /// Boot-stage WASM binary path or asset URI (e.g. `"/client-kernel.wasm"` or `"/boot/..."`).
+    /// Boot-stage WASM binary path or asset URI (e.g. `"/client_kernel_bg.wasm"` or `"/boot/..."`).
     pub wasm_path: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sha256: Option<String>,
+    /// Mandatory lowercase 96-hex SHA-384 digest of the WASM binary.
+    pub sha384: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initramfs: Option<String>,
+    /// Lowercase 96-hex SHA-384 digest of the initramfs image (mandatory when `initramfs` is set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initramfs_sha384: Option<String>,
     #[serde(default)]
     pub capabilities: Vec<String>,
 }
 
-pub fn default_kernel_descriptor(version: &str) -> WasmKernelDescriptor {
+pub fn default_kernel_descriptor_with_digests(
+    version: &str,
+    kernel_sha384: &str,
+    initramfs_sha384: &str,
+) -> WasmKernelDescriptor {
     WasmKernelDescriptor {
         abi_version: KERNEL_ABI_VERSION,
         kind: "os.wasm.kernel".into(),
@@ -74,8 +92,9 @@ pub fn default_kernel_descriptor(version: &str) -> WasmKernelDescriptor {
         version: version.into(),
         architecture: "wasm32".into(),
         wasm_path: "/pkg/client_kernel_bg.wasm".into(),
-        sha256: None,
+        sha384: kernel_sha384.into(),
         initramfs: Some(BOOT_DEFAULT_INITRD_PATH.into()),
+        initramfs_sha384: Some(initramfs_sha384.into()),
         capabilities: vec![
             "bls-v1".into(),
             "fstab-v1".into(),
@@ -90,7 +109,14 @@ pub fn default_kernel_descriptor(version: &str) -> WasmKernelDescriptor {
     }
 }
 
-pub fn default_initramfs_descriptor(version: &str) -> WasmKernelDescriptor {
+pub fn default_kernel_descriptor(version: &str) -> WasmKernelDescriptor {
+    default_kernel_descriptor_with_digests(version, EMPTY_SHA384, EMPTY_SHA384)
+}
+
+pub fn default_initramfs_descriptor_with_digest(
+    version: &str,
+    initramfs_sha384: &str,
+) -> WasmKernelDescriptor {
     WasmKernelDescriptor {
         abi_version: KERNEL_ABI_VERSION,
         kind: "os.wasm.initramfs".into(),
@@ -98,27 +124,27 @@ pub fn default_initramfs_descriptor(version: &str) -> WasmKernelDescriptor {
         version: version.into(),
         architecture: "wasm32".into(),
         wasm_path: "/usr/bin/early_init.wasm".into(),
-        sha256: None,
+        sha384: initramfs_sha384.into(),
         initramfs: None,
+        initramfs_sha384: None,
         capabilities: vec!["cowfsck".into(), "switch_root".into(), "crypttab-v1".into()],
     }
 }
 
+pub fn default_initramfs_descriptor(version: &str) -> WasmKernelDescriptor {
+    default_initramfs_descriptor_with_digest(version, EMPTY_SHA384)
+}
+
+/// Strictly parse and validate a JSON [`WasmKernelDescriptor`].
+///
+/// Rejects raw `\0asm` binaries unconditionally (production paths require a signed JSON
+/// descriptor with explicit SHA-384 kernel and initramfs digests verified under `os.kernel.v3`).
 pub fn parse_kernel_descriptor(raw: &[u8]) -> Result<WasmKernelDescriptor, String> {
-    // Support either JSON kernel descriptors (default) or raw WASM binaries (`\0asm` magic)
-    // dropped directly into `/boot/vmlinuz-*` by a future `pacstrap` / `pacman` package!
     if raw.len() >= 4 && &raw[..4] == b"\0asm" {
-        return Ok(WasmKernelDescriptor {
-            abi_version: KERNEL_ABI_VERSION,
-            kind: "os.wasm.kernel".into(),
-            name: "custom-wasm".into(),
-            version: "0.0.0".into(),
-            architecture: "wasm32".into(),
-            wasm_path: String::new(),
-            sha256: Some(os_sha256::sha256_hex(raw)),
-            initramfs: None,
-            capabilities: vec!["raw-wasm".into()],
-        });
+        return Err(
+            "unsigned raw WASM kernel binaries are rejected; provide a signed WasmKernelDescriptor JSON"
+                .into(),
+        );
     }
     let desc: WasmKernelDescriptor =
         serde_json::from_slice(raw).map_err(|e| format!("invalid kernel descriptor: {e}"))?;
@@ -130,6 +156,25 @@ pub fn parse_kernel_descriptor(raw: &[u8]) -> Result<WasmKernelDescriptor, Strin
     }
     if desc.name.trim().is_empty() {
         return Err("kernel descriptor missing name".into());
+    }
+    if desc.wasm_path.trim().is_empty() {
+        return Err("kernel descriptor missing wasm_path".into());
+    }
+    if !is_lower_hex_sha384(&desc.sha384) {
+        return Err("kernel descriptor missing valid 96-hex sha384 digest".into());
+    }
+    if desc.initramfs.is_some() {
+        if !desc
+            .initramfs_sha384
+            .as_deref()
+            .is_some_and(is_lower_hex_sha384)
+        {
+            return Err("kernel descriptor with initramfs requires valid 96-hex initramfs_sha384 digest".into());
+        }
+    } else if let Some(ref init_sha) = desc.initramfs_sha384
+        && !is_lower_hex_sha384(init_sha)
+    {
+        return Err("kernel descriptor has invalid initramfs_sha384 digest".into());
     }
     Ok(desc)
 }
@@ -1565,12 +1610,14 @@ sr:acme:prod:team     /mnt/team     cloudfs rw,nofail,_netdev              0 0
     }
 
     #[test]
-    fn kernel_descriptor_parses_json_and_raw_wasm_and_rejects_invalid() {
-        let def = default_kernel_descriptor("2.3.0");
+    fn kernel_descriptor_requires_sha384_and_rejects_raw_wasm_and_invalid() {
+        let k_sha = os_sha256::sha384_hex(b"kernel-wasm");
+        let i_sha = os_sha256::sha384_hex(b"initramfs-wasm");
+        let def = default_kernel_descriptor_with_digests("2.3.0", &k_sha, &i_sha);
         let raw_json = serde_json::to_vec(&def).unwrap();
         assert_eq!(parse_kernel_descriptor(&raw_json).unwrap(), def);
 
-        let initrd = default_initramfs_descriptor("2.3.0");
+        let initrd = default_initramfs_descriptor_with_digest("2.3.0", &i_sha);
         let initrd_json = serde_json::to_vec(&initrd).unwrap();
         assert_eq!(parse_kernel_descriptor(&initrd_json).unwrap(), initrd);
 
@@ -1581,21 +1628,30 @@ sr:acme:prod:team     /mnt/team     cloudfs rw,nofail,_netdev              0 0
         assert!(err.contains("ABI version"), "unexpected error: {err}");
 
         // Empty/whitespace name rejected.
-        let mut empty_name = def;
+        let mut empty_name = def.clone();
         empty_name.name = "   ".into();
         let err = parse_kernel_descriptor(&serde_json::to_vec(&empty_name).unwrap()).unwrap_err();
         assert!(err.contains("missing name"), "unexpected error: {err}");
 
+        // Legacy 64-hex SHA-256 digest rejected.
+        let mut bad_sha = def.clone();
+        bad_sha.sha384 = "a".repeat(64);
+        assert!(parse_kernel_descriptor(&serde_json::to_vec(&bad_sha).unwrap()).is_err());
+
+        // Missing initramfs_sha384 when initramfs is present rejected.
+        let mut missing_init_sha = def;
+        missing_init_sha.initramfs_sha384 = None;
+        assert!(
+            parse_kernel_descriptor(&serde_json::to_vec(&missing_init_sha).unwrap()).is_err()
+        );
+
         // Malformed JSON rejected.
         assert!(parse_kernel_descriptor(b"not-json").is_err());
 
-        // Raw `\0asm` binary accepted with computed SHA-256 and `raw-wasm` capability.
+        // Unsigned raw `\0asm` binary is REJECTED unconditionally in production parser.
         let wasm = b"\0asm\x01\x00\x00\x00extra-section";
-        let raw_desc = parse_kernel_descriptor(wasm).unwrap();
-        assert_eq!(raw_desc.abi_version, KERNEL_ABI_VERSION);
-        assert_eq!(raw_desc.name, "custom-wasm");
-        assert_eq!(raw_desc.sha256.as_deref(), Some(os_sha256::sha256_hex(wasm).as_str()));
-        assert_eq!(raw_desc.capabilities, vec!["raw-wasm".to_string()]);
+        let err = parse_kernel_descriptor(wasm).unwrap_err();
+        assert!(err.contains("raw WASM"), "unexpected error: {err}");
     }
 
     #[test]

@@ -33,8 +33,8 @@ pub const COWFS_PACK_LAYER_MEDIA_TYPE: &str = "application/vnd.os.cowfs.pack.v1"
 pub const COWFS_NODEPACK_LAYER_MEDIA_TYPE: &str = "application/vnd.os.cowfs.nodepack.v1";
 pub const COWFS_BLOCKDIR_LAYER_MEDIA_TYPE: &str = "application/vnd.os.cowfs.blockdir.v1";
 
-/// Detached Ed25519 signature referrer media / artifact type (`os_image::Detached`).
-pub const OS_SIGNATURE_ARTIFACT_TYPE: &str = "application/vnd.os.signature.v1+json";
+/// Detached ML-DSA-87 signature referrer media / artifact type (`os_image::Detached` v3).
+pub const OS_SIGNATURE_ARTIFACT_TYPE: &str = "application/vnd.os.signature.v3+json";
 
 /// Canonical OCI empty config payload (`"{}"`) and its SHA-256 digest.
 pub const OCI_EMPTY_JSON_BYTES: &[u8] = b"{}";

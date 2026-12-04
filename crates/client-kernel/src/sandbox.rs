@@ -744,6 +744,7 @@ async fn pull_image_into_sandbox(
             Some(&snap),
             now,
             None,
+            true,
         )
         .await?;
     } else {

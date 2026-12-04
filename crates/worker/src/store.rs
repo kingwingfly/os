@@ -667,7 +667,7 @@ impl OsAuthority {
         if self.ready.get() {
             return Ok(());
         }
-        crate::system::configure(&self.env)?;
+        crate::system::configure(&self.env).await?;
         db::create(&self.state.storage().sql())?;
         let is_secondary = secondary_sysroot.is_some()
             || transact(&self.state, |db| (db.meta("sysroot_id").is_some(), false))?;

@@ -5361,10 +5361,10 @@ impl Kernel {
 
         // Verify all referenced blobs are present when loaded via `spec.manifests`.
         for entry in composition.entries.values() {
-            if let image::Node::File { sha256, size, .. } = &entry.node {
+            if let image::Node::File { sha384, size, .. } = &entry.node {
                 let mut probe = [0u8; 1];
                 if *size > 0
-                    && now_or_never(blob_store.read_at(sha256, 0, &mut probe)) != Some(Ok(1))
+                    && now_or_never(blob_store.read_at(sha384, 0, &mut probe)) != Some(Ok(1))
                 {
                     return Err(vfs_js_err(Errno::EIO, "missing private package blob"));
                 }
@@ -5387,12 +5387,12 @@ impl Kernel {
                 node: match e.node {
                     image::Node::Directory => ImageNodeKind::Directory,
                     image::Node::File {
-                        sha256,
+                        sha384,
                         size,
                         chunk_size,
                         chunks,
                     } => ImageNodeKind::File {
-                        blob_id: sha256,
+                        blob_id: sha384,
                         size,
                         chunk_size: Some(chunk_size),
                         chunks,

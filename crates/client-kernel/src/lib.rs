@@ -1105,7 +1105,7 @@ fn validate_local_exec(local: &LocalExecutable) -> std::result::Result<(), Error
             "invalid local executable size",
         ));
     }
-    if local.digest.len() != 64 || !local.digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if local.digest.len() != 96 || !local.digest.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(Error::because(
             Errno::EINVAL,
             "invalid local executable digest",

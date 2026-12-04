@@ -1,5 +1,5 @@
 use crate::{
-    Entry, Error, Image, Kind, Node, ReleaseV2, Result, parent, protected, require, valid_path,
+    Entry, Error, Image, Kind, Node, Release, Result, parent, protected, require, valid_path,
 };
 use std::collections::BTreeMap;
 
@@ -60,7 +60,7 @@ impl Composition {
         }
         match image.kind {
             Kind::Initramfs => {
-                for required in ReleaseV2::REQUIRED_INITRAMFS_BINS {
+                for required in Release::REQUIRED_INITRAMFS_BINS {
                     let resolved = composition.resolve(required).map_err(|_| {
                         Error(format!("required initramfs binary missing: {required}"))
                     })?;

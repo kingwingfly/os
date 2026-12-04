@@ -6,12 +6,15 @@ use crate::cdp::{
     Browser, BrowserContext, CdpError, HttpClient, HttpResponse, OpaqueFrame, Page, Result,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use ed25519_dalek::{Signer, SigningKey};
 use os_image::{
-    Detached, Image, Release, SIGNING_DOMAIN_IMAGE_V2, SIGNING_DOMAIN_RELEASE_V2, Trust, digest,
-    hex, signing_message,
+    ALG_ML_DSA_87, ALG_SLH_DSA_SHA2_256S, Image, Release, SIGNING_DOMAIN_IMAGE_V3,
+    SIGNING_DOMAIN_KERNEL_V3, SIGNING_DOMAIN_RELEASE_V3, SLH_DSA_SHA2_256S_SECRET_KEY_LEN, Trust,
+    TrustKeyEntry, key_id_hex, mldsa87_public_key_from_seed, sign_mldsa87, slh_dsa_keygen,
+    slh_dsa_public_key_from_secret,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha384};
+use slh_dsa::signature::rand_core::{Infallible, TryCryptoRng, TryRng};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -585,15 +588,79 @@ pub fn root_password(repo_root: &Path) -> Result<String> {
     ))
 }
 
+/// Deterministic SHA-384 counter DRBG for repeatable E2E-only root SLH-DSA-SHA2-256s keygen.
+struct E2eDrbg {
+    seed: [u8; 32],
+    counter: u64,
+    buf: [u8; 48],
+    pos: usize,
+}
+
+impl E2eDrbg {
+    fn new(seed: [u8; 32]) -> Self {
+        Self {
+            seed,
+            counter: 0,
+            buf: [0u8; 48],
+            pos: 48,
+        }
+    }
+
+    fn refill(&mut self) {
+        let mut h = Sha384::new();
+        h.update(b"os-xtask-e2e-slh-drbg-v1");
+        h.update(self.seed);
+        h.update(self.counter.to_be_bytes());
+        self.counter += 1;
+        self.buf.copy_from_slice(&h.finalize());
+        self.pos = 0;
+    }
+}
+
+impl TryRng for E2eDrbg {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> std::result::Result<u32, Self::Error> {
+        let mut b = [0u8; 4];
+        self.try_fill_bytes(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
+
+    fn try_next_u64(&mut self) -> std::result::Result<u64, Self::Error> {
+        let mut b = [0u8; 8];
+        self.try_fill_bytes(&mut b)?;
+        Ok(u64::from_le_bytes(b))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> std::result::Result<(), Self::Error> {
+        let mut off = 0;
+        while off < dst.len() {
+            if self.pos >= self.buf.len() {
+                self.refill();
+            }
+            let take = (dst.len() - off).min(self.buf.len() - self.pos);
+            dst[off..off + take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+            self.pos += take;
+            off += take;
+        }
+        Ok(())
+    }
+}
+
+impl TryCryptoRng for E2eDrbg {}
+
 #[derive(Clone, Debug)]
 pub struct SignedReleaseV2 {
     pub release_id: String,
     pub key_id: String,
     pub trust_json: Value,
+    pub raw_trust_bytes: Vec<u8>,
+    pub root_mldsa_seed: [u8; 32],
+    pub root_slh_sk: [u8; SLH_DSA_SHA2_256S_SECRET_KEY_LEN],
 }
 
-/// Build and sign a complete Release v2 bundle directly in-process using `crate::package`
-/// and `ed25519-dalek` (zero subprocess invocations).
+/// Build and sign a complete pure-PQC Release v3 bundle directly in-process using `crate::package`
+/// and `os_image` ML-DSA-87 + SLH-DSA-SHA2-256s root keys (zero subprocess invocations).
 pub fn build_signed_release_v2(
     dist_dir: &Path,
     out_dir: &Path,
@@ -618,15 +685,24 @@ pub fn build_signed_release_v2_with_options(
     sign_release_v2_bundle(out_dir, &release_id, key_seed)
 }
 
-/// Sign an already-packaged Release v2 bundle directory in-process and verify its signatures.
+/// Sign an already-packaged Release v3 bundle directory in-process and verify its signatures.
 pub fn sign_release_v2_bundle(
     bundle_dir: &Path,
     release_id: &str,
     key_seed: [u8; 32],
 ) -> Result<SignedReleaseV2> {
-    let key = SigningKey::from_bytes(&key_seed);
-    let pub_bytes = key.verifying_key().to_bytes();
-    let key_id = digest(&pub_bytes);
+    let pub_bytes = mldsa87_public_key_from_seed(&key_seed);
+    let key_id = key_id_hex(ALG_ML_DSA_87, &pub_bytes);
+
+    let mut root_mldsa_seed = key_seed;
+    root_mldsa_seed[0] ^= 0xa5;
+    let root_mldsa_pk = mldsa87_public_key_from_seed(&root_mldsa_seed);
+    let mut slh_seed = key_seed;
+    slh_seed[0] ^= 0x5a;
+    let mut drbg = E2eDrbg::new(slh_seed);
+    let root_slh_sk = slh_dsa_keygen(&mut drbg);
+    let root_slh_pk = slh_dsa_public_key_from_secret(&root_slh_sk)
+        .map_err(|e| CdpError::Message(format!("derive root slh pk: {e}")))?;
 
     let release_path = bundle_dir.join(format!("releases/{release_id}/manifest.json"));
     let release_bytes = fs::read(&release_path)?;
@@ -634,14 +710,8 @@ pub fn sign_release_v2_bundle(
         .map_err(|e| CdpError::Message(format!("parse release manifest: {e}")))?;
 
     let make_sig = |domain: &str, data: &[u8]| -> Result<Vec<u8>> {
-        let msg = signing_message(domain, data)
-            .map_err(|e| CdpError::Message(format!("signing_message: {e}")))?;
-        let det = Detached {
-            format: "os.signature".into(),
-            version: 1,
-            key: key_id.clone(),
-            signature: hex(&key.sign(&msg).to_bytes()),
-        };
+        let det = sign_mldsa87(domain, data, &key_seed)
+            .map_err(|e| CdpError::Message(format!("sign_mldsa87: {e}")))?;
         serde_json::to_vec(&det).map_err(|e| CdpError::Message(format!("serialize sig: {e}")))
     };
 
@@ -651,18 +721,33 @@ pub fn sign_release_v2_bundle(
             .map_err(|e| CdpError::Message(format!("parse image {image}: {e}")))?;
         crate::package::replace(
             &bundle_dir.join(format!("images/{image}.sig")),
-            &make_sig(SIGNING_DOMAIN_IMAGE_V2, &img_bytes)?,
+            &make_sig(SIGNING_DOMAIN_IMAGE_V3, &img_bytes)?,
         )
         .map_err(|e| CdpError::Message(format!("write image sig: {e}")))?;
     }
     crate::package::replace(
         &bundle_dir.join(format!("releases/{release_id}/signature.json")),
-        &make_sig(SIGNING_DOMAIN_RELEASE_V2, &release_bytes)?,
+        &make_sig(SIGNING_DOMAIN_RELEASE_V3, &release_bytes)?,
     )
     .map_err(|e| CdpError::Message(format!("write release sig: {e}")))?;
+    let kernel_bytes = fs::read(bundle_dir.join(format!("releases/{release_id}/kernel.json")))?;
+    crate::package::replace(
+        &bundle_dir.join(format!("releases/{release_id}/kernel.sig")),
+        &make_sig(SIGNING_DOMAIN_KERNEL_V3, &kernel_bytes)?,
+    )
+    .map_err(|e| CdpError::Message(format!("write kernel sig: {e}")))?;
 
     let mut trust = Trust::default();
-    trust.keys.insert(key_id.clone(), hex(&pub_bytes));
+    let (rk_id, rk_entry) = TrustKeyEntry::new(ALG_ML_DSA_87, &pub_bytes)
+        .map_err(|e| CdpError::Message(format!("release trust key: {e}")))?;
+    trust.release_keys.insert(rk_id, rk_entry);
+    let (rm_id, rm_entry) = TrustKeyEntry::new(ALG_ML_DSA_87, &root_mldsa_pk)
+        .map_err(|e| CdpError::Message(format!("root mldsa trust key: {e}")))?;
+    trust.root_mldsa_keys.insert(rm_id, rm_entry);
+    let (rs_id, rs_entry) = TrustKeyEntry::new(ALG_SLH_DSA_SHA2_256S, &root_slh_pk)
+        .map_err(|e| CdpError::Message(format!("root slh trust key: {e}")))?;
+    trust.root_slh_keys.insert(rs_id, rs_entry);
+
     let publisher_bytes = serde_json::to_vec(&trust)
         .map_err(|e| CdpError::Message(format!("serialize publisher trust: {e}")))?;
     crate::package::replace(&bundle_dir.join("publisher.json"), &publisher_bytes)
@@ -674,14 +759,15 @@ pub fn sign_release_v2_bundle(
     crate::package::verify(bundle_dir, Some(&trust))
         .map_err(|e| CdpError::Message(format!("verify signed bundle: {e}")))?;
 
-    let trust_json = json!({
-        "keys": trust.keys,
-        "revoked": [],
-    });
+    let trust_json: Value = serde_json::from_slice(&publisher_bytes)
+        .map_err(|e| CdpError::Message(format!("parse publisher trust json: {e}")))?;
     Ok(SignedReleaseV2 {
         release_id: release_id.to_owned(),
         key_id,
         trust_json,
+        raw_trust_bytes: publisher_bytes,
+        root_mldsa_seed,
+        root_slh_sk,
     })
 }
 

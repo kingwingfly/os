@@ -2472,7 +2472,7 @@ fn unshare_setns_clone_sharing_mountinfo_escaping_and_all_drivers() {
 
     let mut ext_blobs = MemoryBlobStore::new();
     let payload = b"ext-payload";
-    let sha = os_gui_proto::sha256_hex(payload);
+    let sha = os_gui_proto::sha384_hex(payload);
     ext_blobs.insert(&sha, payload.to_vec());
     let comp_json = serde_json::json!({
         "entries": {
@@ -2484,7 +2484,7 @@ fn unshare_setns_clone_sharing_mountinfo_escaping_and_all_drivers() {
                 "mode": 0o644,
                 "node": {
                     "type": "file",
-                    "sha256": sha,
+                    "sha384": sha,
                     "size": payload.len(),
                     "chunk_size": 65536,
                     "chunks": [sha]

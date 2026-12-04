@@ -27,24 +27,24 @@ const CHUNK_SIZE_MIN: u32 = 64 * 1024;
 const CHUNK_SIZE_MAX: u32 = 1024 * 1024;
 const MANIFEST_MAX: usize = 4 * 1024 * 1024;
 const ENTRIES_MAX: usize = 16_384;
-const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+const EMPTY_SHA384: &str = "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b";
 
-/// Per-file chunk verification manifest carried by Release v2 [`ImageFs`] nodes (Blueprint §2.4).
+/// Per-file chunk verification manifest carried by Release v3 [`ImageFs`] nodes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChunkManifest {
-    pub sha256: String,
+    pub sha384: String,
     pub size: u64,
     pub chunk_size: u32,
     pub chunks: Vec<String>,
 }
 
-fn is_lower_hex_sha256(s: &str) -> bool {
-    s.len() == 64
+fn is_lower_hex_sha384(s: &str) -> bool {
+    s.len() == 96
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-use os_gui_proto::sha256_hex;
+use os_gui_proto::sha384_hex;
 
 fn validate_chunk_manifest(
     blob_id: &str,
@@ -68,21 +68,21 @@ fn validate_chunk_manifest(
             } else {
                 usize::try_from(size.div_ceil(u64::from(cs))).map_err(|_| Errno::EINVAL)?
             };
-            if chunks.len() != expected || !chunks.iter().all(|c| is_lower_hex_sha256(c)) {
+            if chunks.len() != expected || !chunks.iter().all(|c| is_lower_hex_sha384(c)) {
                 return Err(Errno::EINVAL);
             }
-            let sha = blob_id.strip_prefix("sha256:").unwrap_or(blob_id);
-            if !is_lower_hex_sha256(sha) {
+            let sha = blob_id.strip_prefix("sha384:").unwrap_or(blob_id);
+            if !is_lower_hex_sha384(sha) {
                 return Err(Errno::EINVAL);
             }
-            if size == 0 && (sha != EMPTY_SHA256 || !chunks.is_empty()) {
+            if size == 0 && (sha != EMPTY_SHA384 || !chunks.is_empty()) {
                 return Err(Errno::EINVAL);
             }
             if chunks.len() == 1 && chunks[0] != sha {
                 return Err(Errno::EINVAL);
             }
             Ok(Some(ChunkManifest {
-                sha256: sha.to_string(),
+                sha384: sha.to_string(),
                 size,
                 chunk_size: cs,
                 chunks: chunks.to_vec(),
@@ -162,7 +162,7 @@ pub trait BlobStore {
                     }
                 }
                 let expected_digest = manifest.chunks.get(idx).ok_or(Errno::EINVAL)?;
-                if sha256_hex(&chunk_buf) != *expected_digest {
+                if sha384_hex(&chunk_buf) != *expected_digest {
                     buf[..dst].fill(0);
                     return Err(Errno::EIO);
                 }
@@ -230,7 +230,7 @@ pub struct ImageEntry {
 pub enum ImageNodeKind {
     Directory,
     File {
-        #[serde(alias = "sha256")]
+        #[serde(alias = "sha384")]
         blob_id: String,
         size: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -395,7 +395,7 @@ struct StrictCompositionEntry {
 enum StrictCompositionNode {
     Directory,
     File {
-        sha256: String,
+        sha384: String,
         size: u64,
         chunk_size: u32,
         chunks: Vec<String>,
@@ -683,16 +683,16 @@ impl<B: BlobStore> ImageFs<B> {
             let node = match entry.node {
                 StrictCompositionNode::Directory => ImageNodeKind::Directory,
                 StrictCompositionNode::File {
-                    sha256,
+                    sha384,
                     size,
                     chunk_size,
                     chunks,
                 } => {
-                    if !is_lower_hex_sha256(&sha256) {
+                    if !is_lower_hex_sha384(&sha384) {
                         return Err(Errno::EINVAL);
                     }
                     ImageNodeKind::File {
-                        blob_id: sha256,
+                        blob_id: sha384,
                         size,
                         chunk_size: Some(chunk_size),
                         chunks,
@@ -1900,9 +1900,9 @@ mod tests {
 
     #[test]
     fn imagefs_parses_chunk_manifest_and_dispatches_read_verified_at() {
-        let sha = "a".repeat(64);
-        let c0 = "b".repeat(64);
-        let c1 = "c".repeat(64);
+        let sha = "a".repeat(96);
+        let c0 = "b".repeat(96);
+        let c1 = "c".repeat(96);
         let size = (64 * 1024 + 17) as u64;
         let json = serde_json::json!({
             "entries": {
@@ -1914,7 +1914,7 @@ mod tests {
                     "mode": 0o644,
                     "node": {
                         "type": "file",
-                        "sha256": sha,
+                        "sha384": sha,
                         "size": size,
                         "chunk_size": 65536,
                         "chunks": [c0, c1]
@@ -1927,7 +1927,7 @@ mod tests {
         let mut store = SpyBlobStore::default();
         store.blobs.insert(sha.clone(), vec![0x42u8; size as usize]);
         let fs = ImageFs::from_composition_json(
-            FsId("image:v2".into()),
+            FsId("image:v3".into()),
             true,
             Timespec::default(),
             &json,
@@ -1936,7 +1936,7 @@ mod tests {
         .unwrap();
 
         let manifest = fs.chunk_manifest_at("/blob").unwrap().clone();
-        assert_eq!(manifest.sha256, sha);
+        assert_eq!(manifest.sha384, sha);
         assert_eq!(manifest.chunk_size, 65536);
         assert_eq!(manifest.chunks, vec![c0, c1]);
 
@@ -1961,7 +1961,7 @@ mod tests {
 
     #[test]
     fn imagefs_rejects_invalid_chunk_manifests() {
-        let sha = "a".repeat(64);
+        let sha = "a".repeat(96);
         let bad_cases = [
             // Non-power-of-two chunk_size
             (10u64, Some(96 * 1024u32), vec![sha.clone()]),
@@ -1974,7 +1974,9 @@ mod tests {
             // Chunks without chunk_size
             (10, None, vec![sha.clone()]),
             // Single-chunk digest mismatch
-            (10, Some(64 * 1024), vec!["b".repeat(64)]),
+            (10, Some(64 * 1024), vec!["b".repeat(96)]),
+            // Legacy 64-hex SHA-256 rejected
+            (10, Some(64 * 1024), vec!["a".repeat(64)]),
         ];
         for (size, chunk_size, chunks) in bad_cases {
             let res = ImageFs::new(
@@ -2005,9 +2007,9 @@ mod tests {
         for (i, b) in data.iter_mut().enumerate() {
             *b = ((i * 29 + 7) & 0xff) as u8;
         }
-        let sha = sha256_hex(&data);
-        let c0 = sha256_hex(&data[..65536]);
-        let c1 = sha256_hex(&data[65536..]);
+        let sha = sha384_hex(&data);
+        let c0 = sha384_hex(&data[..65536]);
+        let c1 = sha384_hex(&data[65536..]);
 
         let make_fs = |blob_bytes: Vec<u8>| {
             let mut store = MemoryBlobStore::new();
@@ -2149,7 +2151,7 @@ mod tests {
     #[test]
     fn from_composition_json_validates_strictly_and_read_verified_at_fails_closed() {
         let payload = b"verified-composition-file";
-        let sha = sha256_hex(payload);
+        let sha = sha384_hex(payload);
 
         // Rejects non-canonical bare array, bare map, unknown fields, mismatched key,
         // missing chunk manifest, missing ancestor directory, and dangling symlink.
@@ -2184,7 +2186,7 @@ mod tests {
             serde_json::json!({
                 "entries": {
                     "/": { "path": "/", "uid": 0, "gid": 0, "mode": 0o755, "node": { "type": "directory" } },
-                    "/f": { "path": "/f", "uid": 0, "gid": 0, "mode": 0o644, "node": { "type": "file", "sha256": sha, "size": payload.len() } }
+                    "/f": { "path": "/f", "uid": 0, "gid": 0, "mode": 0o644, "node": { "type": "file", "sha384": sha, "size": payload.len() } }
                 }
             })
             .to_string(),
@@ -2192,7 +2194,7 @@ mod tests {
             serde_json::json!({
                 "entries": {
                     "/": { "path": "/", "uid": 0, "gid": 0, "mode": 0o755, "node": { "type": "directory" } },
-                    "/sub/f": { "path": "/sub/f", "uid": 0, "gid": 0, "mode": 0o644, "node": { "type": "file", "sha256": sha, "size": payload.len(), "chunk_size": 65536, "chunks": [sha] } }
+                    "/sub/f": { "path": "/sub/f", "uid": 0, "gid": 0, "mode": 0o644, "node": { "type": "file", "sha384": sha, "size": payload.len(), "chunk_size": 65536, "chunks": [sha] } }
                 }
             })
             .to_string(),

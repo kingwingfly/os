@@ -19,4 +19,7 @@ sha2 = "0.11"
 ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize"] }
 pqc-common = { path = "../crates/pqc-common" }
 slh-dsa = { version = "0.2.0", features = ["zeroize"] }
+# Temporary Wave B -> Wave C bridge: used ONLY by `xtask/src/cdp/http_client.rs` for
+# `cloud-track-b3-sa-oidc` E2E against `crates/worker/src/identity.rs` until Wave C migrates
+# SA/OIDC JWTs to ML-DSA-87. Zero release/image/OCI/kernel signing paths use `ed25519-dalek`.
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }

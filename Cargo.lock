@@ -3119,7 +3119,6 @@ name = "os-cowfs"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
- "ed25519-dalek",
  "flate2",
  "libc",
  "ml-dsa",
@@ -3182,7 +3181,6 @@ name = "os-image"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
- "ed25519-dalek",
  "ml-dsa",
  "pqc-common",
  "serde",
@@ -3259,7 +3257,6 @@ name = "os-native"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
- "ed25519-dalek",
  "libc",
  "ml-dsa",
  "os-abi",

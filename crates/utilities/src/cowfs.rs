@@ -1315,6 +1315,7 @@ fn run_oci_pull(args: &[String]) -> i32 {
     let mut snapshot_name: Option<String> = None;
     let mut target_volume: Option<String> = None;
     let mut trust_path: Option<String> = None;
+    let mut allow_unsigned_dev = false;
     let mut json_out = false;
     let mut pos: Vec<String> = Vec::new();
     let mut iter = args.iter();
@@ -1355,6 +1356,7 @@ fn run_oci_pull(args: &[String]) -> i32 {
             s if s.starts_with("--trust=") => {
                 trust_path = Some(s["--trust=".len()..].to_string());
             }
+            "--allow-unsigned-dev" => allow_unsigned_dev = true,
             s if s.starts_with('-') => {
                 eprintln!("cowfs pull: unsupported option '{s}'");
                 return 2;
@@ -1407,6 +1409,7 @@ fn run_oci_pull(args: &[String]) -> i32 {
         snapshot_name,
         target_volume: target_volume.or(vol_from_target),
         trust_json,
+        allow_unsigned_dev,
     };
     let arg = serde_json::to_value(&req).unwrap_or(serde_json::Value::Null);
     let res = send_ioctl_on_fd(fd, cowfs_ioctl::COWFS_IOC_OCI_PULL, arg);

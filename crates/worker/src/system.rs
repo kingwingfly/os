@@ -25,14 +25,86 @@ fn io(e: impl std::fmt::Display) -> Error {
     Error::because(Errno::EIO, e.to_string())
 }
 
-thread_local! { static TRUST: RefCell<Trust> = RefCell::new(Trust::default()); }
-pub fn configure(env: &Env) -> worker::Result<()> {
-    let trust = match env.var("OS_IMAGE_TRUST") {
-        Ok(value) => os_image::parse(value.to_string().as_bytes())
-            .map_err(|e| worker::Error::RustError(e.to_string()))?,
-        Err(_) => Trust::default(),
+#[derive(Clone, Default)]
+struct LoadedTrust {
+    pin: Option<String>,
+    raw_bytes: Vec<u8>,
+    trust: Trust,
+}
+
+thread_local! { static TRUST: RefCell<LoadedTrust> = RefCell::new(LoadedTrust::default()); }
+
+/// Verify raw `os.trust` v3 bytes against a pinned 96-hex SHA-384 digest BEFORE parsing JSON.
+pub(crate) fn verify_trust_bytes_against_pin(
+    raw_bytes: &[u8],
+    expected_sha384: &str,
+) -> std::result::Result<Trust, os_image::Error> {
+    os_image::unhex::<48>(expected_sha384)?;
+    if raw_bytes.len() > os_image::MANIFEST_MAX {
+        return Err(os_image::Error("trust bundle too large".into()));
+    }
+    if os_image::sha384_hex(raw_bytes) != expected_sha384 {
+        return Err(os_image::Error(
+            "pinned OS_IMAGE_TRUST_SHA384 digest mismatch".into(),
+        ));
+    }
+    Trust::parse(raw_bytes)
+}
+
+async fn fetch_trust_bytes(env: &Env) -> worker::Result<Vec<u8>> {
+    if let Ok(assets) = env.assets("ASSETS")
+        && let Ok(req) = Request::new("https://assets/boot/trust.json", Method::Get)
+        && let Ok(mut resp) = assets.fetch_request(req).await
+        && resp.status_code() == 200
+    {
+        return resp.bytes().await;
+    }
+    if let Ok(bucket) = env.bucket("FILES")
+        && let Ok(Some(obj)) = bucket.get("boot/trust.json").execute().await
+        && let Some(body) = obj.body()
+    {
+        return body.bytes().await;
+    }
+    Err(worker::Error::RustError(
+        "pinned /boot/trust.json unavailable in ASSETS or FILES bucket".into(),
+    ))
+}
+
+/// Configure the pure-PQC `os.trust` v3 anchor from compact 96-hex `OS_IMAGE_TRUST_SHA384` env var
+/// (avoiding Cloudflare's 5 KB env var cap by fetching `/boot/trust.json` from `ASSETS` or R2
+/// `FILES` and verifying its exact SHA-384 digest BEFORE parsing).
+pub async fn configure(env: &Env) -> worker::Result<()> {
+    let expected = match env.var("OS_IMAGE_TRUST_SHA384") {
+        Ok(value) => {
+            let trimmed = value.to_string().trim().to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }
+        Err(_) => None,
     };
-    TRUST.with(|v| *v.borrow_mut() = trust);
+    let Some(expected_sha384) = expected else {
+        TRUST.with(|v| *v.borrow_mut() = LoadedTrust::default());
+        return Ok(());
+    };
+    os_image::unhex::<48>(&expected_sha384)
+        .map_err(|e| worker::Error::RustError(format!("invalid OS_IMAGE_TRUST_SHA384: {e}")))?;
+    let cached = TRUST.with(|v| v.borrow().pin.as_deref() == Some(expected_sha384.as_str()));
+    if cached {
+        return Ok(());
+    }
+    let raw_bytes = fetch_trust_bytes(env).await?;
+    let trust = verify_trust_bytes_against_pin(&raw_bytes, &expected_sha384)
+        .map_err(|e| worker::Error::RustError(e.to_string()))?;
+    TRUST.with(|v| {
+        *v.borrow_mut() = LoadedTrust {
+            pin: Some(expected_sha384),
+            raw_bytes,
+            trust,
+        };
+    });
     Ok(())
 }
 pub fn schema(sql: &worker::SqlStorage) -> worker::Result<()> {
@@ -63,8 +135,8 @@ impl Package {
         let release = Release::parse(self.release.bytes.as_bytes()).map_err(invalid)?;
         TRUST
             .with(|t| {
-                t.borrow().verify(
-                    os_image::SIGNING_DOMAIN_RELEASE_V2,
+                t.borrow().trust.verify(
+                    os_image::SIGNING_DOMAIN_RELEASE_V3,
                     self.release.bytes.as_bytes(),
                     self.release.signature.as_bytes(),
                 )
@@ -80,8 +152,8 @@ impl Package {
             }
             TRUST
                 .with(|t| {
-                    t.borrow().verify(
-                        os_image::SIGNING_DOMAIN_IMAGE_V2,
+                    t.borrow().trust.verify(
+                        os_image::SIGNING_DOMAIN_IMAGE_V3,
                         signed.bytes.as_bytes(),
                         signed.signature.as_bytes(),
                     )
@@ -112,6 +184,8 @@ impl Package {
             "/index.html",
             "/client-kernel.js",
             "/client_kernel_bg.wasm",
+            "/pqc-verify.js",
+            "/pqc_verify_bg.wasm",
             "/wasi-process.js",
             "/pkg/frontend.js",
             "/pkg/frontend_bg.wasm",
@@ -169,7 +243,7 @@ pub fn select(db: &mut Db, id: Option<&str>) -> Result<()> {
     if db.image.as_ref().is_some_and(|v| v.id == id) {
         return Ok(());
     }
-    os_image::unhex::<32>(id).map_err(invalid)?;
+    os_image::unhex::<48>(id).map_err(invalid)?;
     let row = stored(db, id)
         .filter(|row| row.state == "verified" && row.approved != 0)
         .ok_or(Errno::ESTALE)?;
@@ -179,11 +253,11 @@ pub fn select(db: &mut Db, id: Option<&str>) -> Result<()> {
         let node = match &entry.node {
             os_image::Node::Directory => Node::directory(entry.uid, entry.gid, entry.mode),
             os_image::Node::Symlink { target } => Node::symlink(entry.uid, entry.gid, target),
-            os_image::Node::File { sha256, size, .. } => Node::file(
+            os_image::Node::File { sha384, size, .. } => Node::file(
                 entry.uid,
                 entry.gid,
                 entry.mode,
-                format!("image:{sha256}:{size}"),
+                format!("image:{sha384}:{size}"),
                 *size,
             ),
         };
@@ -265,7 +339,7 @@ pub fn asset(content: &str) -> Option<String> {
         .strip_prefix("image:")
         .and_then(|s| s.split_once(':'))
     {
-        os_image::unhex::<32>(hash).ok()?;
+        os_image::unhex::<48>(hash).ok()?;
         return Some(format!("/boot/blobs/{hash}"));
     }
     crate::usr::asset(content).map(str::to_string)
@@ -349,7 +423,7 @@ fn asset_path(encoded: &str) -> Result<String> {
 #[serde(deny_unknown_fields)]
 struct Content {
     path: String,
-    sha256: String,
+    sha384: String,
     size: u64,
     chunk_size: u32,
     chunks: Vec<String>,
@@ -363,7 +437,7 @@ pub async fn stage(
     arg: Value,
 ) -> Result<Value> {
     let id = arg["id"].as_str().ok_or(Errno::EINVAL)?.to_string();
-    os_image::unhex::<32>(&id).map_err(invalid)?;
+    os_image::unhex::<48>(&id).map_err(invalid)?;
     let checking = session.clone();
     transact(state, move |db| (authorize(db, &checking, fd), false)).map_err(io)??;
     let release = Signed {
@@ -391,19 +465,19 @@ pub async fn stage(
     for image in &verified_package.images {
         for entry in &image.entries {
             if let os_image::Node::File {
-                sha256,
+                sha384,
                 size,
                 chunk_size,
                 chunks,
             } = &entry.node
             {
-                let path = format!("/boot/blobs/{sha256}");
+                let path = format!("/boot/blobs/{sha384}");
                 let wasm = entry.path.ends_with(".wasm")
                     || (matches!(image.kind, Kind::Base | Kind::Initramfs)
                         && entry.mode & 0o111 != 0);
                 content.entry(path.clone()).or_insert(Content {
                     path,
-                    sha256: sha256.clone(),
+                    sha384: sha384.clone(),
                     size: *size,
                     chunk_size: *chunk_size,
                     chunks: chunks.clone(),
@@ -415,7 +489,7 @@ pub async fn stage(
                         path.clone(),
                         Content {
                             path,
-                            sha256: sha256.clone(),
+                            sha384: sha384.clone(),
                             size: *size,
                             chunk_size: *chunk_size,
                             chunks: chunks.clone(),
@@ -552,8 +626,17 @@ pub async fn internal(req: &mut Request, state: &State) -> worker::Result<Reply>
                     let row = stored(db, &id).ok_or(Errno::ESTALE)?;
                     verified(&row)?;
                 }
+                let (trust, trust_b64) = TRUST.with(|t| {
+                    let guard = t.borrow();
+                    let raw = if guard.raw_bytes.is_empty() {
+                        serde_json::to_vec(&guard.trust).unwrap_or_default()
+                    } else {
+                        guard.raw_bytes.clone()
+                    };
+                    (guard.trust.clone(), os_image::b64url_encode(&raw))
+                });
                 Ok::<_, Error>(
-                    json!({"format":"os.boot","version":2,"default":db.meta("system.active"),"protocol":os_image::PROTOCOL,"schema":os_image::SCHEMA,"trust":TRUST.with(|t| t.borrow().clone())}),
+                    json!({"format":"os.boot","version":3,"default":db.meta("system.active"),"protocol":os_image::PROTOCOL,"schema":os_image::SCHEMA,"trust":trust,"trust_b64":trust_b64}),
                 )
             })();
             (
@@ -670,7 +753,7 @@ pub async fn finish_preparation(env: &Env, mut response: Response) -> worker::Re
 }
 async fn check_content(env: &Env, plan: &Value) -> worker::Result<()> {
     use futures_util::StreamExt;
-    use sha2::{Digest, Sha256};
+    use sha2::{Digest, Sha384};
     let entries: Vec<Content> = serde_json::from_value(plan["content"].clone())?;
     for entry in entries {
         if !os_image::valid_chunk_size(entry.chunk_size) {
@@ -686,8 +769,8 @@ async fn check_content(env: &Env, plan: &Value) -> worker::Result<()> {
             ));
         }
         let mut stream = response.stream()?;
-        let mut hash = Sha256::new();
-        let mut chunk_hash = Sha256::new();
+        let mut hash = Sha384::new();
+        let mut chunk_hash = Sha384::new();
         let mut chunk_filled = 0usize;
         let mut chunk_index = 0usize;
         let chunk_size = entry.chunk_size as usize;
@@ -741,7 +824,7 @@ async fn check_content(env: &Env, plan: &Value) -> worker::Result<()> {
         }
         if size != entry.size
             || chunk_index != entry.chunks.len()
-            || os_image::hex(&hash.finalize()) != entry.sha256
+            || os_image::hex(&hash.finalize()) != entry.sha384
             || (entry.wasm && prefix != b"\0asm\x01\0\0\0")
         {
             return Err(worker::Error::RustError(
@@ -846,15 +929,15 @@ pub async fn checked_asset(req: Request, env: &Env) -> worker::Result<Response> 
     let url = req.url()?;
     let path = url.path();
     let expected = if let Some(hash) = path.strip_prefix("/boot/blobs/") {
-        os_image::unhex::<32>(hash).map_err(|e| worker::Error::RustError(e.to_string()))?;
+        os_image::unhex::<48>(hash).map_err(|e| worker::Error::RustError(e.to_string()))?;
         hash.to_string()
     } else {
-        configure(env)?;
+        configure(env).await?;
         let (id, file) = path
             .strip_prefix("/boot/releases/")
             .and_then(|s| s.split_once("/assets"))
             .ok_or_else(|| worker::Error::RustError("invalid boot asset path".into()))?;
-        os_image::unhex::<32>(id).map_err(|e| worker::Error::RustError(e.to_string()))?;
+        os_image::unhex::<48>(id).map_err(|e| worker::Error::RustError(e.to_string()))?;
         let checked = async {
             let file = asset_path(file)?;
             let release = metadata(env, &format!("/boot/releases/{id}/manifest.json")).await?;
@@ -864,8 +947,8 @@ pub async fn checked_asset(req: Request, env: &Env) -> worker::Result<Response> 
             }
             TRUST
                 .with(|t| {
-                    t.borrow().verify(
-                        os_image::SIGNING_DOMAIN_RELEASE_V2,
+                    t.borrow().trust.verify(
+                        os_image::SIGNING_DOMAIN_RELEASE_V3,
                         release.as_bytes(),
                         signature.as_bytes(),
                     )
@@ -879,8 +962,8 @@ pub async fn checked_asset(req: Request, env: &Env) -> worker::Result<Response> 
             }
             TRUST
                 .with(|t| {
-                    t.borrow().verify(
-                        os_image::SIGNING_DOMAIN_IMAGE_V2,
+                    t.borrow().trust.verify(
+                        os_image::SIGNING_DOMAIN_IMAGE_V3,
                         image.as_bytes(),
                         signature.as_bytes(),
                     )
@@ -895,8 +978,8 @@ pub async fn checked_asset(req: Request, env: &Env) -> worker::Result<Response> 
                 .into_iter()
                 .find_map(|e| {
                     if e.path == file {
-                        if let os_image::Node::File { sha256, .. } = e.node {
-                            return Some(sha256);
+                        if let os_image::Node::File { sha384, .. } = e.node {
+                            return Some(sha384);
                         }
                         None
                     } else {
@@ -962,4 +1045,46 @@ pub async fn checked_asset(req: Request, env: &Env) -> worker::Result<Response> 
         Response::from_bytes(bytes[start..end].to_vec())?
     };
     Ok(body.with_status(status).with_headers(headers))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_trust_bytes_against_pin_enforces_sha384_before_parse() {
+        let seed = [0x11u8; 32];
+        let pk = os_image::mldsa87_public_key_from_seed(&seed);
+        let trust = Trust {
+            format: "os.trust".into(),
+            version: os_image::TRUST_VERSION,
+            epoch: 1,
+            min_release_seq: 0,
+            root_mldsa_keys: BTreeMap::new(),
+            root_slh_keys: BTreeMap::new(),
+            release_keys: BTreeMap::from([
+                os_image::TrustKeyEntry::new(os_image::ALG_ML_DSA_87, &pk).unwrap(),
+            ]),
+            revoked: std::collections::BTreeSet::new(),
+        };
+        let raw = serde_json::to_vec(&trust).unwrap();
+        let pin = os_image::sha384_hex(&raw);
+
+        // Matching 96-hex SHA-384 pin succeeds.
+        let parsed = verify_trust_bytes_against_pin(&raw, &pin).unwrap();
+        assert_eq!(parsed, trust);
+
+        // Mismatched pin fails BEFORE JSON parsing even on non-JSON input.
+        let err = verify_trust_bytes_against_pin(b"not-json-at-all", &pin).unwrap_err();
+        assert!(err.0.contains("digest mismatch"), "got: {err}");
+
+        // Legacy 64-hex pin is rejected.
+        let err64 = verify_trust_bytes_against_pin(&raw, &"a".repeat(64)).unwrap_err();
+        assert!(err64.0.contains("hex"), "got: {err64}");
+
+        // Valid SHA-384 pin over invalid Trust v3 JSON fails strict Trust parse.
+        let bad_bytes = br#"{"format":"os.trust","version":2}"#;
+        let bad_pin = os_image::sha384_hex(bad_bytes);
+        assert!(verify_trust_bytes_against_pin(bad_bytes, &bad_pin).is_err());
+    }
 }

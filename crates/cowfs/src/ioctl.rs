@@ -951,7 +951,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
             let trust: Option<os_image::Trust> = req
                 .trust_json
                 .as_deref()
-                .map(|raw| os_image::parse(raw.as_bytes()).map_err(|_| Errno::EINVAL))
+                .map(|raw| os_image::Trust::parse(raw.as_bytes()).map_err(|_| Errno::EINVAL))
                 .transpose()?;
             let client = OciClient::new("", Rc::new(transport));
             let now = (self.clock)();
@@ -966,6 +966,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
                     req.snapshot_name.as_deref(),
                     now,
                     trust.as_ref(),
+                    req.allow_unsigned_dev,
                 )
                 .await;
             }
@@ -979,6 +980,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
                 req.snapshot_name.as_deref(),
                 now,
                 trust.as_ref(),
+                req.allow_unsigned_dev,
             )
             .await
         })

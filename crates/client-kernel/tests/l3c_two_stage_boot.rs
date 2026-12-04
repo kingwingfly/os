@@ -589,7 +589,7 @@ fn add_file(
         gid,
         mode,
         node: Node::File {
-            sha256: sha,
+            sha384: sha,
             size: bytes.len() as u64,
             chunk_size: CHUNK_SIZE_DEFAULT,
             chunks,
@@ -800,6 +800,9 @@ fn synthetic_release() -> (ReleaseImages, MemoryBlobStore) {
             root_template,
             base,
             extensions: Vec::new(),
+            trust: None,
+            kernel_descriptor_raw: None,
+            kernel_signature_raw: None,
         },
         store,
     )

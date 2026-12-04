@@ -258,10 +258,10 @@ pub(crate) async fn private_image(
         let mut blob_dir = None;
         let mut seen = BTreeSet::new();
         for file in &img.entries {
-            let image::Node::File { sha256, size, .. } = &file.node else {
+            let image::Node::File { sha384, size, .. } = &file.node else {
                 continue;
             };
-            if !seen.insert(sha256) {
+            if !seen.insert(sha384) {
                 continue;
             }
             total = total.checked_add(*size).ok_or(Errno::EFBIG)?;
@@ -271,11 +271,11 @@ pub(crate) async fn private_image(
             if blob_dir.is_none() {
                 blob_dir = Some(package_dir(vfs, pid, dir, "blobs").await?);
             }
-            let bytes = package_file(vfs, pid, blob_dir.as_ref().unwrap(), sha256, *size).await?;
-            if bytes.len() as u64 != *size || image::digest(&bytes) != *sha256 {
+            let bytes = package_file(vfs, pid, blob_dir.as_ref().unwrap(), sha384, *size).await?;
+            if bytes.len() as u64 != *size || image::digest(&bytes) != *sha384 {
                 return Err(Errno::EIO);
             }
-            blobs.insert(sha256.clone(), bytes);
+            blobs.insert(sha384.clone(), bytes);
         }
         images.push(img);
     }
@@ -293,12 +293,12 @@ pub(crate) async fn private_image(
                 },
             },
             image::Node::File {
-                sha256,
+                sha384,
                 size,
                 chunk_size,
                 chunks,
             } => ImageNodeKind::File {
-                blob_id: sha256,
+                blob_id: sha384,
                 size,
                 chunk_size: Some(chunk_size),
                 chunks,
@@ -1303,9 +1303,9 @@ mod tests {
         let root = vfs.system_namespace().borrow().root_anchor();
         let hash = image::digest(b"hello");
         let directory = |path: &str| json!({"path":path,"uid":0,"gid":0,"mode":0o755,"node":{"type":"directory"}});
-        let manifest = json!({"format":"os.image","version":2,"kind":"sysext","name":"tools","revision":"local","abi":1,"level":1,"features":[],"provenance":{},
+        let manifest = json!({"format":"os.image","version":3,"kind":"sysext","name":"tools","revision":"local","abi":1,"level":1,"features":[],"provenance":{},
             "entries":[directory("/"),directory("/usr"),{"path":"/usr/tool","uid":0,"gid":0,"mode":0o755,
-                "node":{"type":"file","sha256":hash,"size":5,"chunk_size":262144,"chunks":[hash]}}]});
+                "node":{"type":"file","sha384":hash,"size":5,"chunk_size":262144,"chunks":[hash]}}]});
         let write = |path: &str, data: &[u8]| {
             let fd = now_or_never(vfs.openat(
                 1,

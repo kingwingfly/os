@@ -376,7 +376,7 @@ fn select_entry(
     ))
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(test, target_arch = "wasm32"))]
 fn validate_wasm_module(raw: &[u8]) -> vfs::Result<()> {
     if js_sys::WebAssembly::validate(&js_sys::Uint8Array::from(raw).into()).unwrap_or(false) {
         Ok(())
@@ -387,7 +387,7 @@ fn validate_wasm_module(raw: &[u8]) -> vfs::Result<()> {
 
 /// Full pure-Rust WebAssembly binary validation (sections, types, instructions, function bodies,
 /// and references) via `wasmparser::Validator` matching browser `WebAssembly.validate` (`BOOT-R3-P2-03`).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 fn validate_wasm_module(raw: &[u8]) -> vfs::Result<()> {
     let mut validator = wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::default());
     validator
@@ -397,17 +397,27 @@ fn validate_wasm_module(raw: &[u8]) -> vfs::Result<()> {
 }
 
 fn validate_kernel(raw: &[u8]) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
-    if raw.starts_with(b"\0asm") {
-        validate_wasm_module(raw)?;
-    }
     let kernel = parse_kernel_descriptor(raw).map_err(|_| Errno::ENOEXEC)?;
     if kernel.kind != "os.wasm.kernel"
         || kernel.architecture != "wasm32"
-        || (!raw.starts_with(b"\0asm") && kernel.wasm_path.trim().is_empty())
+        || kernel.wasm_path.trim().is_empty()
     {
         return Err(Errno::ENOEXEC);
     }
     Ok(kernel)
+}
+
+/// Verify a detached `os.kernel.v3` ML-DSA-87 signature over raw `WasmKernelDescriptor` bytes
+/// against `trust` before parsing and validating its SHA-384 digests.
+pub fn verify_descriptor(
+    raw_bytes: &[u8],
+    detached_sig: &[u8],
+    trust: &image::Trust,
+) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
+    trust
+        .verify(image::SIGNING_DOMAIN_KERNEL_V3, raw_bytes, detached_sig)
+        .map_err(|_| Errno::EACCES)?;
+    validate_kernel(raw_bytes)
 }
 
 /// Publish the resolved [`ActiveBootEntry`] to `/run/os/boot-entry.json`, update `/proc/cmdline`,
@@ -640,6 +650,20 @@ pub async fn open_or_create_esp<H: HeadStore + 'static, P: PackStore + 'static>(
     version: &str,
     cfg: CowFsConfig,
 ) -> vfs::Result<OpenedEsp<H, P>> {
+    open_or_create_esp_with_kernel(head_store, pack_store, default_local_uuid, version, cfg, None)
+        .await
+}
+
+/// Open (or create & seed) the dedicated local `/boot` ESP volume (`os-esp-boot-v1`), optionally
+/// seeding a signed `(vmlinuz-os-wasm, vmlinuz-os-wasm.sig)` kernel descriptor pair on first seed.
+pub async fn open_or_create_esp_with_kernel<H: HeadStore + 'static, P: PackStore + 'static>(
+    head_store: Rc<H>,
+    pack_store: Rc<P>,
+    default_local_uuid: Option<&str>,
+    version: &str,
+    cfg: CowFsConfig,
+    signed_kernel: Option<(&[u8], &[u8])>,
+) -> vfs::Result<OpenedEsp<H, P>> {
     let vol_id = VolumeId(ESP_VOLUME_ID.to_string());
     let open = |mode| {
         CowFs::open(
@@ -703,18 +727,27 @@ pub async fn open_or_create_esp<H: HeadStore + 'static, P: PackStore + 'static>(
             return Err(Errno::EBUSY);
         }
         let seed = async {
-            for (name, descriptor) in [
-                ("vmlinuz-os-wasm", default_kernel_descriptor(version)),
-                ("initramfs-os.img", default_initramfs_descriptor(version)),
-            ] {
+            if let Some((kernel_raw, kernel_sig)) = signed_kernel {
+                esp_write_file(&fs, &[], "vmlinuz-os-wasm", kernel_raw).await?;
+                esp_write_file(&fs, &[], "vmlinuz-os-wasm.sig", kernel_sig).await?;
+            } else {
                 esp_write_file(
                     &fs,
                     &[],
-                    name,
-                    &serde_json::to_vec(&descriptor).map_err(|_| Errno::EIO)?,
+                    "vmlinuz-os-wasm",
+                    &serde_json::to_vec(&default_kernel_descriptor(version))
+                        .map_err(|_| Errno::EIO)?,
                 )
                 .await?;
             }
+            esp_write_file(
+                &fs,
+                &[],
+                "initramfs-os.img",
+                &serde_json::to_vec(&default_initramfs_descriptor(version))
+                    .map_err(|_| Errno::EIO)?,
+            )
+            .await?;
             let uuid =
                 default_local_uuid.filter(|u| !u.is_empty() && *u != "ephemeral" && *u != "auto");
             esp_write_file(
@@ -895,6 +928,37 @@ pub async fn read_esp_kernel_descriptor<H: HeadStore + 'static, P: PackStore + '
         return Err(Errno::EINVAL);
     }
     validate_kernel(&esp_read_file(esp, &parts).await?)
+}
+
+/// Read and cryptographically verify (`os.kernel.v3` ML-DSA-87) a kernel descriptor and its
+/// adjacent `<linux_path>.sig` detached signature from the independent ESP.
+pub async fn read_verified_esp_kernel_descriptor<H: HeadStore + 'static, P: PackStore + 'static>(
+    esp: &CowFs<H, P>,
+    linux_path: &str,
+    trust: &image::Trust,
+) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
+    let rel = linux_path
+        .strip_prefix("/boot/")
+        .or_else(|| linux_path.strip_prefix('/'))
+        .unwrap_or(linux_path);
+    let parts: Vec<_> = rel.split('/').collect();
+    if parts.is_empty() || parts.iter().any(|s| matches!(*s, "" | "." | "..")) {
+        return Err(Errno::EINVAL);
+    }
+    let raw = esp_read_file(esp, &parts).await?;
+    let mut sig_parts: Vec<String> = parts.iter().map(|s| (*s).to_string()).collect();
+    if let Some(last) = sig_parts.last_mut() {
+        last.push_str(".sig");
+    }
+    let sig_refs: Vec<&str> = sig_parts.iter().map(String::as_str).collect();
+    let sig = esp_read_file(esp, &sig_refs).await.map_err(|e| {
+        if e == Errno::ENOENT {
+            Errno::EACCES
+        } else {
+            e
+        }
+    })?;
+    verify_descriptor(&raw, &sig, trust)
 }
 
 // The ABI parsers serve inspection callers and skip malformed lines. At boot each
@@ -2408,11 +2472,11 @@ mod tests {
     }
 
     #[test]
-    fn prepare_linux_boot_parses_json_and_raw_wasm_kernel_descriptors() {
+    fn prepare_linux_boot_parses_json_and_rejects_unsigned_raw_wasm_kernels() {
         block_on(async {
             let (vfs, dm_reg) = boot_test_vfs().await;
 
-            // Default JSON kernel descriptor.
+            // Default JSON kernel descriptor carries mandatory 96-hex SHA-384 digests.
             let json_boot = prepare_linux_boot_at_prefix(
                 &vfs,
                 &dm_reg,
@@ -2428,8 +2492,10 @@ mod tests {
             let k_json = json_boot.kernel.expect("JSON kernel descriptor");
             assert_eq!(k_json.abi_version, abi::boot::KERNEL_ABI_VERSION);
             assert!(!k_json.name.is_empty());
+            assert_eq!(k_json.sha384.len(), 96);
+            assert_eq!(k_json.initramfs_sha384.as_deref().unwrap().len(), 96);
 
-            // Raw `\0asm` WebAssembly binary kernel.
+            // Unsigned raw `\0asm` WebAssembly binaries are rejected (no production fallback).
             let raw_wasm = b"\0asm\x01\x00\x00\x00";
             write_file(&vfs, "/boot/vmlinuz-raw.wasm", raw_wasm, 0o644)
                 .await
@@ -2454,16 +2520,8 @@ mod tests {
                 None,
             )
             .await
-            .unwrap();
-            let k_raw = raw_boot.kernel.expect("raw wasm kernel descriptor");
-            assert_eq!(k_raw.abi_version, abi::boot::KERNEL_ABI_VERSION);
-            assert_eq!(k_raw.sha256.as_deref().expect("sha256").len(), 64);
-
-            // A valid magic and version cannot hide an invalid type section.
-            assert_eq!(
-                validate_kernel(b"\0asm\x01\0\0\0\x01\x02\x01\xff").unwrap_err(),
-                Errno::ENOEXEC
-            );
+            .unwrap_err();
+            assert_eq!(raw_boot.errno, Errno::ENOEXEC);
 
             // Corrupt kernels abort the selected entry.
             write_file(&vfs, "/boot/vmlinuz-bad", b"not-json-not-wasm", 0o644)
@@ -2491,6 +2549,87 @@ mod tests {
             .await
             .unwrap_err();
             assert_eq!(bad_boot.errno, Errno::ENOEXEC);
+        });
+    }
+
+    #[test]
+    fn verify_descriptor_enforces_pqc_kernel_v3_signature_and_esp_sig_check() {
+        block_on(async {
+            let release_seed = [0x42u8; 32];
+            let release_pk = image::mldsa87_public_key_from_seed(&release_seed);
+            let trust = image::Trust {
+                format: "os.trust".to_string(),
+                version: image::TRUST_VERSION,
+                epoch: 1,
+                min_release_seq: 0,
+                root_mldsa_keys: BTreeMap::new(),
+                root_slh_keys: BTreeMap::new(),
+                release_keys: BTreeMap::from([
+                    image::TrustKeyEntry::new(image::ALG_ML_DSA_87, &release_pk).unwrap(),
+                ]),
+                revoked: std::collections::BTreeSet::new(),
+            };
+
+            let desc = default_kernel_descriptor("3.0.0-os");
+            let raw = serde_json::to_vec(&desc).unwrap();
+            let sig = serde_json::to_vec(
+                &image::sign_mldsa87(image::SIGNING_DOMAIN_KERNEL_V3, &raw, &release_seed).unwrap(),
+            )
+            .unwrap();
+
+            // Valid os.kernel.v3 signature succeeds.
+            let verified = verify_descriptor(&raw, &sig, &trust).unwrap();
+            assert_eq!(verified, desc);
+
+            // Wrong domain signature (os.release.v3) is rejected with EACCES.
+            let wrong_domain_sig = serde_json::to_vec(
+                &image::sign_mldsa87(image::SIGNING_DOMAIN_RELEASE_V3, &raw, &release_seed).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                verify_descriptor(&raw, &wrong_domain_sig, &trust).unwrap_err(),
+                Errno::EACCES
+            );
+
+            // Tampered descriptor bytes are rejected with EACCES.
+            let mut tampered = raw.clone();
+            tampered.push(b' ');
+            assert_eq!(
+                verify_descriptor(&tampered, &sig, &trust).unwrap_err(),
+                Errno::EACCES
+            );
+
+            // ESP with signed kernel descriptor + .sig passes; missing .sig fails closed EACCES.
+            let head = Rc::new(cowtree::memory::MemoryHeadStore::new());
+            let pack = Rc::new(cowtree::memory::MemoryPackStore::new());
+            let clock: Rc<dyn Fn() -> Timespec> = Rc::new(|| Timespec {
+                sec: 1_700_000_000,
+                nsec: 0,
+            });
+            let opened = open_or_create_esp_with_kernel(
+                Rc::clone(&head),
+                Rc::clone(&pack),
+                Some("vol-signed"),
+                "3.0.0-os",
+                CowFsConfig::local_browser(clock),
+                Some((&raw, &sig)),
+            )
+            .await
+            .unwrap();
+            let got = read_verified_esp_kernel_descriptor(&opened.fs, "/boot/vmlinuz-os-wasm", &trust)
+                .await
+                .unwrap();
+            assert_eq!(got, desc);
+
+            esp_unlink_file(&opened.fs, &[], "vmlinuz-os-wasm.sig")
+                .await
+                .unwrap();
+            assert_eq!(
+                read_verified_esp_kernel_descriptor(&opened.fs, "/boot/vmlinuz-os-wasm", &trust)
+                    .await
+                    .unwrap_err(),
+                Errno::EACCES
+            );
         });
     }
 

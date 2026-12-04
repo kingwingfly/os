@@ -1,12 +1,12 @@
-//! Stage 0 verified Release v2 offline bundle loader and zero-whole-blob-buffering
-//! `LocalFileBlobStore` (`pread(2)` + per-chunk SHA-256 verification before exposing any byte).
+//! Stage 0 verified Release v3 (pure-PQC CNSA 2.0) offline bundle loader and zero-whole-blob-buffering
+//! `LocalFileBlobStore` (`pread(2)` + per-chunk SHA-384 verification before exposing any byte).
 
 use abi::Errno;
 use os_image::{
-    Composition, Image, Kind, Node, ReleaseV2, SIGNING_DOMAIN_IMAGE_V2, SIGNING_DOMAIN_RELEASE_V2,
-    Trust,
+    Composition, Image, Kind, Node, Release, SIGNING_DOMAIN_IMAGE_V3, SIGNING_DOMAIN_KERNEL_V3,
+    SIGNING_DOMAIN_RELEASE_V3, Trust,
 };
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha384};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::os::unix::fs::FileExt;
@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use vfs::BoxFuture;
 use vfs::imagefs::{BlobStore, ChunkManifest, ImageEntry, ImageNodeKind};
 
-/// On-disk Release v2 blob store backed by `pread(2)` with per-chunk SHA-256 verification.
+/// On-disk Release v3 blob store backed by `pread(2)` with per-chunk SHA-384 verification.
 #[derive(Clone, Debug)]
 pub struct LocalFileBlobStore {
     blobs_dir: PathBuf,
@@ -27,39 +27,39 @@ impl LocalFileBlobStore {
         }
     }
 
-    pub fn blob_path(&self, sha256: &str) -> Result<PathBuf, Errno> {
-        if sha256.len() != 64
-            || !sha256
+    pub fn blob_path(&self, sha384: &str) -> Result<PathBuf, Errno> {
+        if sha384.len() != 96
+            || !sha384
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         {
             return Err(Errno::EINVAL);
         }
-        Ok(self.blobs_dir.join(sha256))
+        Ok(self.blobs_dir.join(sha384))
     }
 
     /// Synchronously read and chunk-verify a complete blob from disk against its manifest.
     pub fn read_verified_whole(
         &self,
-        sha256: &str,
+        sha384: &str,
         size: u64,
         chunk_size: u32,
         chunks: &[String],
     ) -> Result<Vec<u8>, Errno> {
         if size == 0 {
-            if sha256 != os_image::EMPTY_SHA256 || !chunks.is_empty() {
+            if sha384 != os_image::EMPTY_SHA384 || !chunks.is_empty() {
                 return Err(Errno::EIO);
             }
             return Ok(Vec::new());
         }
         let manifest = ChunkManifest {
-            sha256: sha256.to_string(),
+            sha384: sha384.to_string(),
             size,
             chunk_size,
             chunks: chunks.to_vec(),
         };
         let mut out = vec![0u8; usize::try_from(size).map_err(|_| Errno::EFBIG)?];
-        let got = self.read_verified_sync(sha256, &manifest, 0, &mut out)?;
+        let got = self.read_verified_sync(sha384, &manifest, 0, &mut out)?;
         if got != out.len() {
             return Err(Errno::EIO);
         }
@@ -105,7 +105,7 @@ impl LocalFileBlobStore {
                 buf[..dst].fill(0);
                 return Err(crate::errno::io_err_to_abi(&err));
             }
-            let actual = os_image::hex(&Sha256::digest(&chunk_buf));
+            let actual = os_image::hex(&Sha384::digest(&chunk_buf));
             if actual != manifest.chunks[idx] {
                 buf[..dst].fill(0);
                 return Err(Errno::EIO);
@@ -139,7 +139,7 @@ impl BlobStore for LocalFileBlobStore {
     ) -> BoxFuture<'a, usize> {
         Box::pin(async move {
             let Some(m) = manifest else {
-                // Fail closed: Release v2 reads MUST always carry a verified ChunkManifest.
+                // Fail closed: Release v3 reads MUST always carry a verified ChunkManifest.
                 return Err(Errno::EIO);
             };
             self.read_verified_sync(blob_id, m, offset, buf)
@@ -147,30 +147,35 @@ impl BlobStore for LocalFileBlobStore {
     }
 }
 
-/// Verified `.rv1` sidecar manifest entry indexed by raw `.wasm` SHA-256 digest.
+/// Verified `.rv1` sidecar manifest entry indexed by raw `.wasm` SHA-384 digest.
 #[derive(Clone, Debug)]
 pub struct VerifiedSidecar {
     pub path: String,
-    pub sha256: String,
+    pub sha384: String,
     pub size: u64,
     pub chunk_size: u32,
     pub chunks: Vec<String>,
 }
 
-/// Cryptographically verified Release v2 offline bundle ready for Stage 0 -> Stage 1 -> Stage 2.
+/// Cryptographically verified Release v3 offline bundle ready for Stage 0 -> Stage 1 -> Stage 2.
 #[derive(Clone, Debug)]
 pub struct VerifiedReleaseBundle {
     pub release_id: String,
     pub signer_key: Option<String>,
-    pub release: ReleaseV2,
+    pub trust: Option<Trust>,
+    pub release: Release,
     pub boot: Image,
     pub initramfs: Image,
     pub root_template: Image,
     pub base: Image,
     pub extensions: Vec<Image>,
     pub blobs: LocalFileBlobStore,
-    /// Map from raw `.wasm` SHA-256 -> verified `.wasm.rv1` sidecar entry in `Kind::Boot`.
-    pub rv1_by_raw_sha256: HashMap<String, VerifiedSidecar>,
+    /// Optional raw `WasmKernelDescriptor` JSON bytes (`releases/<id>/kernel.json`).
+    pub kernel_descriptor_raw: Option<Vec<u8>>,
+    /// Optional detached `os.kernel.v3` signature bytes (`releases/<id>/kernel.sig`).
+    pub kernel_signature_raw: Option<Vec<u8>>,
+    /// Map from raw `.wasm` SHA-384 -> verified `.wasm.rv1` sidecar entry in `Kind::Boot`.
+    pub rv1_by_raw_sha384: HashMap<String, VerifiedSidecar>,
 }
 
 fn read_regular(path: &Path) -> Result<Vec<u8>, String> {
@@ -205,16 +210,15 @@ pub fn load_external_trust(bundle: &Path, path: &Path) -> Result<Trust, String> 
             );
         }
     }
-    let trust: Trust =
-        os_image::parse(&read_regular(&anchor)?).map_err(|e| format!("parse --trust: {e}"))?;
-    if trust.keys.is_empty() {
-        return Err("--trust contains no keys".into());
+    let trust = Trust::parse(&read_regular(&anchor)?).map_err(|e| format!("parse --trust: {e}"))?;
+    if trust.release_keys.is_empty() {
+        return Err("--trust contains no release keys".into());
     }
     Ok(trust)
 }
 
 impl VerifiedReleaseBundle {
-    /// Load and cryptographically verify a local Release v2 bundle directory completely offline.
+    /// Load and cryptographically verify a local Release v3 bundle directory completely offline.
     ///
     /// Signed releases require trust supplied independently of the candidate directory.
     pub fn load(
@@ -238,15 +242,40 @@ impl VerifiedReleaseBundle {
             let sig_bytes =
                 read_regular(&dir.join(format!("releases/{release_id}/signature.json")))?;
             let signer = trust
-                .verify(SIGNING_DOMAIN_RELEASE_V2, &release_bytes, &sig_bytes)
+                .verify(SIGNING_DOMAIN_RELEASE_V3, &release_bytes, &sig_bytes)
                 .map_err(|e| format!("release signature verification failed: {e}"))?;
             Some(signer)
         } else {
             None
         };
 
-        let release = ReleaseV2::parse(&release_bytes)
-            .map_err(|e| format!("invalid Release v2 manifest: {e}"))?;
+        let release = Release::parse(&release_bytes)
+            .map_err(|e| format!("invalid Release v3 manifest: {e}"))?;
+
+        let kernel_path = dir.join(format!("releases/{release_id}/kernel.json"));
+        let kernel_sig_path = dir.join(format!("releases/{release_id}/kernel.sig"));
+        let (kernel_descriptor_raw, kernel_signature_raw) = if let Some(trust) = trust_override {
+            let kernel_raw = read_regular(&kernel_path)?;
+            let kernel_sig = read_regular(&kernel_sig_path)?;
+            trust
+                .verify(SIGNING_DOMAIN_KERNEL_V3, &kernel_raw, &kernel_sig)
+                .map_err(|e| format!("kernel descriptor signature verification failed: {e}"))?;
+            abi::boot::parse_kernel_descriptor(&kernel_raw)
+                .map_err(|e| format!("invalid kernel descriptor: {e}"))?;
+            (Some(kernel_raw), Some(kernel_sig))
+        } else if kernel_path.exists() {
+            let kernel_raw = read_regular(&kernel_path)?;
+            abi::boot::parse_kernel_descriptor(&kernel_raw)
+                .map_err(|e| format!("invalid kernel descriptor: {e}"))?;
+            let kernel_sig = if kernel_sig_path.exists() {
+                Some(read_regular(&kernel_sig_path)?)
+            } else {
+                None
+            };
+            (Some(kernel_raw), kernel_sig)
+        } else {
+            (None, None)
+        };
 
         let expected_ids: Vec<&str> = release.images().collect();
         let mut parsed_images = Vec::with_capacity(expected_ids.len());
@@ -258,7 +287,7 @@ impl VerifiedReleaseBundle {
             if let Some(trust) = trust_override {
                 let img_sig = read_regular(&dir.join(format!("images/{expected_id}.sig")))?;
                 trust
-                    .verify(SIGNING_DOMAIN_IMAGE_V2, &img_bytes, &img_sig)
+                    .verify(SIGNING_DOMAIN_IMAGE_V3, &img_bytes, &img_sig)
                     .map_err(|e| {
                         format!("image signature verification failed ({expected_id}): {e}")
                     })?;
@@ -301,11 +330,11 @@ impl VerifiedReleaseBundle {
 
         let blobs = LocalFileBlobStore::new(dir);
 
-        // Index verified `.wasm.rv1` sidecars shipped in `Kind::Boot` by the raw `.wasm` SHA-256.
+        // Index verified `.wasm.rv1` sidecars shipped in `Kind::Boot` by the raw `.wasm` SHA-384.
         let mut boot_files: HashMap<&str, (&str, u64, u32, &[String])> = HashMap::new();
         for entry in &boot.entries {
             if let Node::File {
-                sha256,
+                sha384,
                 size,
                 chunk_size,
                 chunks,
@@ -313,22 +342,22 @@ impl VerifiedReleaseBundle {
             {
                 boot_files.insert(
                     entry.path.as_str(),
-                    (sha256.as_str(), *size, *chunk_size, chunks.as_slice()),
+                    (sha384.as_str(), *size, *chunk_size, chunks.as_slice()),
                 );
             }
         }
-        let mut rv1_by_raw_sha256 = HashMap::new();
+        let mut rv1_by_raw_sha384 = HashMap::new();
         for (&path, &(raw_sha, _, _, _)) in &boot_files {
             if path.ends_with(".wasm") {
                 let rv1_path = format!("{path}.rv1");
                 if let Some(&(rv1_sha, rv1_size, rv1_cs, rv1_chunks)) =
                     boot_files.get(rv1_path.as_str())
                 {
-                    rv1_by_raw_sha256.insert(
+                    rv1_by_raw_sha384.insert(
                         raw_sha.to_string(),
                         VerifiedSidecar {
                             path: rv1_path,
-                            sha256: rv1_sha.to_string(),
+                            sha384: rv1_sha.to_string(),
                             size: rv1_size,
                             chunk_size: rv1_cs,
                             chunks: rv1_chunks.to_vec(),
@@ -341,6 +370,7 @@ impl VerifiedReleaseBundle {
         Ok(Self {
             release_id,
             signer_key,
+            trust: trust_override.cloned(),
             release,
             boot,
             initramfs,
@@ -348,17 +378,19 @@ impl VerifiedReleaseBundle {
             base,
             extensions,
             blobs,
-            rv1_by_raw_sha256,
+            kernel_descriptor_raw,
+            kernel_signature_raw,
+            rv1_by_raw_sha384,
         })
     }
 
-    pub fn load_rv1_for_raw_sha256(&self, raw_sha256: &str) -> Result<Option<Vec<u8>>, Errno> {
-        let Some(sc) = self.rv1_by_raw_sha256.get(raw_sha256) else {
+    pub fn load_rv1_for_raw_sha384(&self, raw_sha384: &str) -> Result<Option<Vec<u8>>, Errno> {
+        let Some(sc) = self.rv1_by_raw_sha384.get(raw_sha384) else {
             return Ok(None);
         };
         let bytes =
             self.blobs
-                .read_verified_whole(&sc.sha256, sc.size, sc.chunk_size, &sc.chunks)?;
+                .read_verified_whole(&sc.sha384, sc.size, sc.chunk_size, &sc.chunks)?;
         Ok(Some(bytes))
     }
 }
@@ -371,12 +403,12 @@ pub fn image_to_vfs_entries(img: &Image) -> Vec<ImageEntry> {
             let node = match &entry.node {
                 Node::Directory => ImageNodeKind::Directory,
                 Node::File {
-                    sha256,
+                    sha384,
                     size,
                     chunk_size,
                     chunks,
                 } => ImageNodeKind::File {
-                    blob_id: sha256.clone(),
+                    blob_id: sha384.clone(),
                     size: *size,
                     chunk_size: Some(*chunk_size),
                     chunks: chunks.clone(),
@@ -409,12 +441,12 @@ pub fn compose_system_image_entries(
             let node = match entry.node {
                 Node::Directory => ImageNodeKind::Directory,
                 Node::File {
-                    sha256,
+                    sha384,
                     size,
                     chunk_size,
                     chunks,
                 } => ImageNodeKind::File {
-                    blob_id: sha256,
+                    blob_id: sha384,
                     size,
                     chunk_size: Some(chunk_size),
                     chunks,
@@ -436,29 +468,20 @@ pub fn compose_system_image_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::{Signer, SigningKey};
-    use os_image::{Detached, Entry, LoaderMeta, Range};
-    use std::collections::BTreeMap;
+    use os_image::{Entry, LoaderMeta, Range, TrustKeyEntry};
+    use std::collections::{BTreeMap, BTreeSet};
 
     #[test]
-    fn signed_bundle_requires_independent_publisher_trust() {
+    fn signed_bundle_requires_independent_publisher_trust_and_signed_kernel() {
         let dir = std::env::temp_dir().join(crate::dev_backend::new_uuid_v4());
         let bundle = dir.join("candidate");
         fs::create_dir_all(bundle.join("images")).unwrap();
-        let key = SigningKey::from_bytes(&[7; 32]);
-        let public = key.verifying_key();
-        let key_id = os_image::digest(public.as_bytes());
+        let release_seed = [7u8; 32];
+        let release_pk = os_image::mldsa87_public_key_from_seed(&release_seed);
+        let (key_id, key_entry) = TrustKeyEntry::new(os_image::ALG_ML_DSA_87, &release_pk).unwrap();
         let sign = |domain, bytes: &[u8]| {
-            serde_json::to_vec(&Detached {
-                format: "os.signature".into(),
-                version: 1,
-                key: key_id.clone(),
-                signature: os_image::hex(
-                    &key.sign(&os_image::signing_message(domain, bytes).unwrap())
-                        .to_bytes(),
-                ),
-            })
-            .unwrap()
+            serde_json::to_vec(&os_image::sign_mldsa87(domain, bytes, &release_seed).unwrap())
+                .unwrap()
         };
         let image = |kind, dirs: &[&str], files: &[&str]| {
             let mut entries: Vec<_> = dirs
@@ -468,7 +491,7 @@ mod tests {
                     (
                         *path,
                         Node::File {
-                            sha256: os_image::EMPTY_SHA256.into(),
+                            sha384: os_image::EMPTY_SHA384.into(),
                             size: 0,
                             chunk_size: os_image::CHUNK_SIZE_DEFAULT,
                             chunks: vec![],
@@ -501,7 +524,7 @@ mod tests {
             fs::write(bundle.join(format!("images/{id}.json")), &bytes).unwrap();
             fs::write(
                 bundle.join(format!("images/{id}.sig")),
-                sign(SIGNING_DOMAIN_IMAGE_V2, &bytes),
+                sign(SIGNING_DOMAIN_IMAGE_V3, &bytes),
             )
             .unwrap();
             id
@@ -510,7 +533,7 @@ mod tests {
             min: value,
             max: value,
         };
-        let release = ReleaseV2 {
+        let release = Release {
             format: "os.release".into(),
             version: os_image::RELEASE_VERSION,
             name: "candidate".into(),
@@ -518,18 +541,27 @@ mod tests {
                 entry: "/index.html".into(),
                 client_kernel_js: "/client-kernel.js".into(),
                 client_kernel_wasm: "/client_kernel_bg.wasm".into(),
-                client_kernel_sha256: os_image::EMPTY_SHA256.into(),
+                client_kernel_sha384: os_image::EMPTY_SHA384.into(),
+                pqc_verify_js: "/pqc-verify.js".into(),
+                pqc_verify_wasm: "/pqc_verify_bg.wasm".into(),
+                pqc_verify_sha384: os_image::EMPTY_SHA384.into(),
                 host_adapter: range(os_image::HOST_ADAPTER),
             },
             boot: image(
                 Kind::Boot,
                 &["/"],
-                &["/index.html", "/client-kernel.js", "/client_kernel_bg.wasm"],
+                &[
+                    "/index.html",
+                    "/client-kernel.js",
+                    "/client_kernel_bg.wasm",
+                    "/pqc-verify.js",
+                    "/pqc_verify_bg.wasm",
+                ],
             ),
             initramfs: image(
                 Kind::Initramfs,
                 &["/", "/bin"],
-                ReleaseV2::REQUIRED_INITRAMFS_BINS,
+                Release::REQUIRED_INITRAMFS_BINS,
             ),
             root_template: image(
                 Kind::RootTemplate,
@@ -551,27 +583,47 @@ mod tests {
         fs::create_dir_all(&release_dir).unwrap();
         fs::write(
             release_dir.join("signature.json"),
-            sign(SIGNING_DOMAIN_RELEASE_V2, &release_bytes),
+            sign(SIGNING_DOMAIN_RELEASE_V3, &release_bytes),
         )
         .unwrap();
+        let kernel_bytes = serde_json::to_vec(&abi::boot::default_kernel_descriptor("3.0.0-os")).unwrap();
+        let kernel_sig = sign(SIGNING_DOMAIN_KERNEL_V3, &kernel_bytes);
+        fs::write(release_dir.join("kernel.json"), &kernel_bytes).unwrap();
+        fs::write(release_dir.join("kernel.sig"), &kernel_sig).unwrap();
         fs::write(bundle.join("release.json"), release_bytes).unwrap();
 
         let publisher = bundle.join("publisher.json");
         let trust = Trust {
-            keys: BTreeMap::from([(key_id.clone(), os_image::hex(public.as_bytes()))]),
-            ..Trust::default()
+            format: "os.trust".into(),
+            version: os_image::TRUST_VERSION,
+            epoch: 1,
+            min_release_seq: 0,
+            root_mldsa_keys: BTreeMap::new(),
+            root_slh_keys: BTreeMap::new(),
+            release_keys: BTreeMap::from([(key_id.clone(), key_entry)]),
+            revoked: BTreeSet::new(),
         };
         let bytes = serde_json::to_vec(&trust).unwrap();
         fs::write(&publisher, &bytes).unwrap();
         let external = dir.join("trust.json");
         fs::write(&external, &bytes).unwrap();
-        let verified = VerifiedReleaseBundle::load(
-            &bundle,
-            Some(&load_external_trust(&bundle, &external).unwrap()),
-            false,
-        )
-        .unwrap();
+        let loaded_trust = load_external_trust(&bundle, &external).unwrap();
+        let verified = VerifiedReleaseBundle::load(&bundle, Some(&loaded_trust), false).unwrap();
         assert_eq!(verified.signer_key.as_ref(), Some(&key_id));
+        assert!(verified.kernel_descriptor_raw.is_some());
+        assert!(verified.kernel_signature_raw.is_some());
+
+        // Tampered kernel.sig must fail closed.
+        let mut bad_ksig = kernel_sig.clone();
+        bad_ksig[10] ^= 0x01;
+        fs::write(release_dir.join("kernel.sig"), &bad_ksig).unwrap();
+        assert!(
+            VerifiedReleaseBundle::load(&bundle, Some(&loaded_trust), false)
+                .unwrap_err()
+                .contains("kernel descriptor signature")
+        );
+        fs::write(release_dir.join("kernel.sig"), &kernel_sig).unwrap();
+
         assert!(
             VerifiedReleaseBundle::load(&bundle, None, false)
                 .unwrap_err()

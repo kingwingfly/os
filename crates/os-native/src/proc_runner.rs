@@ -975,9 +975,9 @@ fn instantiate_image(
     fork_snap: Option<&ForkSnapshot>,
 ) -> Result<Instance, String> {
     let cache_key = if image.is_rv1 {
-        format!("{}:rv1", image.raw_sha256)
+        format!("{}:rv1", image.raw_sha384)
     } else {
-        image.raw_sha256.clone()
+        image.raw_sha384.clone()
     };
     let module = runtime.compile_cached(&cache_key, &image.wasm_bytes)?;
 

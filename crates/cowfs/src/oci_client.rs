@@ -1231,10 +1231,10 @@ fn mirror_manifest_recursive<'a, S: OciTransport, D: OciTransport>(
     })
 }
 
-/// Publish a detached Ed25519 signature (`os_image::Detached` JSON bytes signed over
-/// `os_image::SIGNING_DOMAIN_OCI_ARTIFACT_V1`) as an OCI 1.1 referrer manifest targeting
+/// Publish a detached ML-DSA-87 signature (`os_image::Detached` v3 JSON bytes signed over
+/// `os_image::SIGNING_DOMAIN_OCI_ARTIFACT_V3`) as an OCI 1.1 referrer manifest targeting
 /// `subject_digest`.
-pub async fn attach_ed25519_signature<T: OciTransport>(
+pub async fn attach_pqc_signature<T: OciTransport>(
     client: &OciClient<T>,
     repo: &str,
     subject_digest: &str,
@@ -1244,7 +1244,11 @@ pub async fn attach_ed25519_signature<T: OciTransport>(
 ) -> Result<(String, Option<String>)> {
     let parsed: os_image::Detached =
         os_image::parse(detached_signature_json).map_err(|_| Errno::EINVAL)?;
-    if parsed.format != "os.signature" || parsed.version != 1 {
+    if parsed.format != "os.signature"
+        || parsed.version != os_image::SIGNATURE_VERSION
+        || parsed.alg != os_image::ALG_ML_DSA_87
+        || os_image::unhex::<48>(&parsed.key).is_err()
+    {
         return Err(Errno::EINVAL);
     }
     if parse_sha256_digest(subject_digest).is_none() {
@@ -1268,6 +1272,7 @@ pub async fn attach_ed25519_signature<T: OciTransport>(
     }
 
     let mut annotations = BTreeMap::new();
+    annotations.insert("org.os.signature.alg".into(), parsed.alg);
     annotations.insert("org.os.signature.key".into(), parsed.key);
     let referrer_manifest = OciImageManifest {
         schema_version: 2,
@@ -1317,10 +1322,10 @@ pub async fn attach_ed25519_signature<T: OciTransport>(
         .await
 }
 
-/// Verify at least one trusted, non-revoked Ed25519 referrer signature (`os.oci.artifact.v1`)
+/// Verify at least one trusted, non-revoked ML-DSA-87 referrer signature (`os.oci.artifact.v3`)
 /// for the exact subject manifest bytes resolved at `repo`/`reference`. Fails closed (`EACCES`)
 /// if no valid signature exists or all signatures are tampered/untrusted/revoked.
-pub async fn verify_ed25519_referrers<T: OciTransport>(
+pub async fn verify_pqc_referrers<T: OciTransport>(
     client: &OciClient<T>,
     repo: &str,
     reference: &str,
@@ -1349,7 +1354,7 @@ pub async fn verify_ed25519_referrers<T: OciTransport>(
                 continue;
             };
             if let Ok(key_id) = trust.verify(
-                os_image::SIGNING_DOMAIN_OCI_ARTIFACT_V1,
+                os_image::SIGNING_DOMAIN_OCI_ARTIFACT_V3,
                 &subject_bytes,
                 &sig_bytes,
             ) {
