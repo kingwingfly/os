@@ -1554,7 +1554,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
         .await?;
 
         // 6. Stage 1 `/usr` (`ro,nodev` `ImageFs` from verified `Kind::Initramfs`).
-        let stage1_usr_entries = image_to_vfs_entries(&release.initramfs);
+        let stage1_usr_entries = image_to_vfs_entries(&verified_initramfs);
         let stage1_usr_fs = ImageFs::new(
             FsId("image:stage1-usr".to_string()),
             true,

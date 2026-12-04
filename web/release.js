@@ -490,12 +490,30 @@ function isNodeRuntime() {
   return typeof process !== 'undefined' && Boolean(process.versions?.node);
 }
 
+function cloneOwnedBytes(bytes) {
+  if (!bytes) return null;
+  if (bytes instanceof Uint8Array) {
+    // B1: Copy into a fresh private ArrayBuffer-backed Uint8Array BEFORE SHA-384 hashing
+    // so caller-supplied caches/OPFS/ArrayBuffers cannot mutate bytes between check and import.
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    return copy;
+  }
+  if (bytes instanceof ArrayBuffer || (typeof SharedArrayBuffer !== 'undefined' && bytes instanceof SharedArrayBuffer)) {
+    const view = new Uint8Array(bytes);
+    const copy = new Uint8Array(view.byteLength);
+    copy.set(view);
+    return copy;
+  }
+  return null;
+}
+
 async function readCacheBytes(hit) {
   if (!hit) return null;
-  if (hit instanceof Uint8Array) return hit;
-  if (hit.bytes instanceof Uint8Array) return hit.bytes;
+  if (hit instanceof Uint8Array) return cloneOwnedBytes(hit);
+  if (hit.bytes instanceof Uint8Array) return cloneOwnedBytes(hit.bytes);
   if (typeof hit.arrayBuffer === 'function') {
-    return new Uint8Array(await hit.arrayBuffer());
+    return cloneOwnedBytes(await hit.arrayBuffer());
   }
   return null;
 }
@@ -508,8 +526,8 @@ async function readOpfsPinnedBlob(expectedSha, cryptoApi = globalThis.crypto) {
     const root = await storage.getDirectory();
     const blobsDir = await (await root.getDirectoryHandle('os-releases')).getDirectoryHandle('blobs');
     const fh = await blobsDir.getFileHandle(expectedSha);
-    const bytes = new Uint8Array(await (await fh.getFile()).arrayBuffer());
-    if (await sha384Hex(bytes, cryptoApi) !== expectedSha) return null;
+    const bytes = cloneOwnedBytes(await (await fh.getFile()).arrayBuffer());
+    if (!bytes || await sha384Hex(bytes, cryptoApi) !== expectedSha) return null;
     return bytes;
   } catch {
     return null;
@@ -565,8 +583,8 @@ async function loadPinnedPqcArtifact({
   if (!res.ok) {
     throw new Error(`Failed to fetch ${filename} (HTTP ${res.status}).`);
   }
-  const bytes = await readResponseBytesCapped(res, PQC_VERIFY_ASSET_MAX, filename);
-  if (await sha384Hex(bytes, cryptoApi) !== expectedSha) {
+  const bytes = cloneOwnedBytes(await readResponseBytesCapped(res, PQC_VERIFY_ASSET_MAX, filename));
+  if (!bytes || await sha384Hex(bytes, cryptoApi) !== expectedSha) {
     throw new Error(`Pinned ${filename} SHA-384 mismatch.`);
   }
   if (cachesApi?.open) {
@@ -580,8 +598,8 @@ async function loadPinnedPqcArtifact({
         'Cache-Control': 'no-cache',
         ETag: `"${expectedSha}"`,
       });
-      await cache.put(`/${filename}?sha384=${expectedSha}`, new Response(bytes, { status: 200, headers }));
-      await cache.put(`/${filename}`, new Response(bytes, { status: 200, headers }));
+      await cache.put(`/${filename}?sha384=${expectedSha}`, new Response(bytes.slice(), { status: 200, headers }));
+      await cache.put(`/${filename}`, new Response(bytes.slice(), { status: 200, headers }));
     } catch { /* best-effort cache */ }
   }
   return bytes;

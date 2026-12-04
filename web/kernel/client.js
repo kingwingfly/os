@@ -1098,94 +1098,251 @@ function mergeAuthenticatedBootOpts(callerOpts, cachedOpts) {
   return merged;
 }
 
+// H3: Cross-tab trust-rotation sync state. Subscribed BEFORE `wasm_bindgen` initialization so
+// early broadcasts during Wasm download/init are buffered and applied immediately once `kernel`
+// exists; any IDB reread failure fails closed via `kernel.clear_trust()` with a bounded retry.
+let trustSyncPending = false;
+let trustSyncInFlight = null;
+let trustSyncRetryTimer = null;
+
+async function syncCommittedTrustFromIdb() {
+  if (typeof indexedDB === 'undefined') return null;
+  if (!kernel) {
+    trustSyncPending = true;
+    return null;
+  }
+  if (trustSyncInFlight) {
+    trustSyncPending = true;
+    return trustSyncInFlight;
+  }
+  const failClosedKernelTrust = () => {
+    if (kernel && typeof kernel.clear_trust === 'function') {
+      kernel.clear_trust();
+    } else if (kernel && typeof kernel.set_allow_unsigned_oci_dev === 'function') {
+      kernel.set_allow_unsigned_oci_dev(false);
+    }
+    if (bootOptsCached) {
+      bootOptsCached = {
+        ...bootOptsCached,
+        trustJson: undefined,
+        allowUnsignedKernel: false,
+      };
+    }
+  };
+  let latestSyncedTrustJson = null;
+  const run = (async () => {
+    do {
+      trustSyncPending = false;
+      if (trustSyncRetryTimer !== null) {
+        clearTimeout(trustSyncRetryTimer);
+        trustSyncRetryTimer = null;
+      }
+      try {
+        const { createOfflineInstaller } = await import(asset('/offline-installer.js'));
+        offlineInstaller ??= createOfflineInstaller();
+        const st = await offlineInstaller.getState();
+        if (!st?.trustRoot?.rawTrustB64) {
+          failClosedKernelTrust();
+          latestSyncedTrustJson = null;
+          continue;
+        }
+        const committedTrustJson = new TextDecoder('utf-8', { fatal: true }).decode(
+          decodeBase64UrlStrict(st.trustRoot.rawTrustB64),
+        );
+        if (kernel && typeof kernel.set_trust === 'function') {
+          kernel.set_trust(committedTrustJson);
+        }
+        if (kernel && typeof kernel.set_allow_unsigned_oci_dev === 'function') {
+          kernel.set_allow_unsigned_oci_dev(false);
+        }
+        if (bootOptsCached) {
+          bootOptsCached = {
+            ...bootOptsCached,
+            trustJson: committedTrustJson,
+            allowUnsignedKernel: false,
+          };
+        }
+        latestSyncedTrustJson = committedTrustJson;
+      } catch {
+        // H3: Never leave a potentially revoked OCI signer authorized on IDB reread error.
+        failClosedKernelTrust();
+        latestSyncedTrustJson = null;
+        trustSyncPending = true;
+        if (typeof setTimeout === 'function' && trustSyncRetryTimer === null) {
+          trustSyncRetryTimer = setTimeout(() => {
+            trustSyncRetryTimer = null;
+            if (trustSyncPending && kernel) {
+              void syncCommittedTrustFromIdb();
+            }
+          }, 1000);
+          trustSyncRetryTimer?.unref?.();
+        }
+        break;
+      }
+    } while (trustSyncPending);
+    return latestSyncedTrustJson;
+  })();
+  trustSyncInFlight = run;
+  try {
+    return await run;
+  } finally {
+    if (trustSyncInFlight === run) trustSyncInFlight = null;
+  }
+}
+
+function ensureTrustSyncSubscription() {
+  if (typeof BroadcastChannel !== 'function' || self.__osTrustSyncChannel) return;
+  try {
+    const trustCh = new BroadcastChannel('os-trust-sync');
+    trustCh.onmessage = ({ data: msg }) => {
+      if (msg?.type !== 'trust-updated') return;
+      trustSyncPending = true;
+      if (kernel) {
+        void syncCommittedTrustFromIdb();
+      }
+    };
+    self.__osTrustSyncChannel = trustCh;
+  } catch { /* BroadcastChannel unavailable */ }
+}
+
 // H1: Reload the latest committed Trust v3 root from IndexedDB on reboot / alternate-entry boot
 // and re-verify the target release against the latest signed `min_release_seq` floor & revocations.
 async function refreshAuthenticatedBootTrustForReboot() {
   if (typeof indexedDB === 'undefined') return;
   const { createOfflineInstaller } = await import(asset('/offline-installer.js'));
   offlineInstaller ??= createOfflineInstaller();
-  const st = await offlineInstaller.getState();
   const targetReleaseId = bootedOfflineReleaseId ?? (releaseId !== 'legacy' ? releaseId : null);
+  const decodeRawTrust = rawB64 => new TextDecoder('utf-8', { fatal: true }).decode(
+    decodeBase64UrlStrict(rawB64),
+  );
 
-  if (targetReleaseId && st?.generations?.[targetReleaseId]) {
-    const verified = await offlineInstaller.verifyInstalledOffline(targetReleaseId, {
-      verifyAllBlobs: false,
-      verifyCache: false,
-    });
-    bootOptsCached = {
-      ...(bootOptsCached ?? {}),
-      trustJson: verified.trustText,
-      releaseJson: verified.manifestText,
-      releaseSig: verified.signatureText,
-      kernelJson: verified.kernelText,
-      kernelSig: verified.kernelSigText,
-      initramfsDescJson: verified.initramfsDescText,
-      initramfsSig: verified.initramfsSigText,
-      allowUnsignedKernel: false,
-    };
-    if (verified.images?.initramfs) {
-      bootOptsCached.initramfs = verified.imagesRaw?.[1] ?? JSON.stringify(verified.images.initramfs);
-      bootOptsCached.executeStage1Init = true;
-    }
-    if (verified.images?.root_template) {
-      bootOptsCached.rootTemplate = verified.imagesRaw?.[2] ?? JSON.stringify(verified.images.root_template);
-    }
-    if (verified.images?.base) {
-      bootOptsCached.baseImage = verified.imagesRaw?.[3] ?? JSON.stringify(verified.images.base);
-      bootOptsCached.extensionImages = verified.imagesRaw
-        ? verified.imagesRaw.slice(4)
-        : [...(verified.images.sysext ?? []), ...(verified.images.confext ?? [])].map(img => JSON.stringify(img));
-    }
-    if (kernel && typeof kernel.set_trust === 'function') {
-      kernel.set_trust(verified.trustText);
-    }
-    if (kernel && typeof kernel.set_allow_unsigned_oci_dev === 'function') {
-      kernel.set_allow_unsigned_oci_dev(false);
-    }
-    return;
-  }
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const st = await offlineInstaller.getState();
 
-  if (st?.trustRoot?.rawTrustB64) {
-    const latestTrustText = new TextDecoder('utf-8', { fatal: true }).decode(
-      decodeBase64UrlStrict(st.trustRoot.rawTrustB64),
-    );
-    if (targetReleaseId && bootOptsCached?.releaseJson && bootOptsCached?.releaseSig) {
-      await verifyReleaseArtifactsAgainstTrust({
-        releaseId: targetReleaseId,
-        releaseText: bootOptsCached.releaseJson,
-        releaseSigText: bootOptsCached.releaseSig,
-        kernelText: bootOptsCached.kernelJson ?? null,
-        kernelSigText: bootOptsCached.kernelSig ?? null,
-        initramfsDescText: bootOptsCached.initramfsDescJson ?? null,
-        initramfsSigText: bootOptsCached.initramfsSig ?? null,
-        trustText: latestTrustText,
+    if (targetReleaseId && st?.generations?.[targetReleaseId]) {
+      const beforeRawB64 = st?.trustRoot?.rawTrustB64 ?? null;
+      const verified = await offlineInstaller.verifyInstalledOffline(targetReleaseId, {
+        verifyAllBlobs: false,
+        verifyCache: false,
       });
+      // B3/H1: Re-read committed IDB trust head AFTER async verification so we NEVER overwrite
+      // a newer committed IDB trust head/floor with an older trust!
+      const afterSt = await offlineInstaller.getState();
+      const afterRawB64 = afterSt?.trustRoot?.rawTrustB64 ?? null;
+      if (!afterRawB64) {
+        throw new Error('Committed publisher trust root disappeared during reboot verification.');
+      }
+      if (
+        afterRawB64 !== beforeRawB64
+        || (afterSt?.trustRoot?.minReleaseSeq ?? 0) !== (st?.trustRoot?.minReleaseSeq ?? 0)
+        || Boolean(afterSt?.trustRoot?.requireExplicitSeq) !== Boolean(st?.trustRoot?.requireExplicitSeq)
+        || decodeRawTrust(afterRawB64) !== verified.trustText
+      ) {
+        continue;
+      }
       bootOptsCached = {
         ...(bootOptsCached ?? {}),
-        trustJson: latestTrustText,
+        trustJson: verified.trustText,
+        releaseJson: verified.manifestText,
+        releaseSig: verified.signatureText,
+        kernelJson: verified.kernelText,
+        kernelSig: verified.kernelSigText,
+        initramfsDescJson: verified.initramfsDescText,
+        initramfsSig: verified.initramfsSigText,
         allowUnsignedKernel: false,
       };
+      if (verified.images?.initramfs) {
+        bootOptsCached.initramfs = verified.imagesRaw?.[1] ?? JSON.stringify(verified.images.initramfs);
+        bootOptsCached.executeStage1Init = true;
+      }
+      if (verified.images?.root_template) {
+        bootOptsCached.rootTemplate = verified.imagesRaw?.[2] ?? JSON.stringify(verified.images.root_template);
+      }
+      if (verified.images?.base) {
+        bootOptsCached.baseImage = verified.imagesRaw?.[3] ?? JSON.stringify(verified.images.base);
+        bootOptsCached.extensionImages = verified.imagesRaw
+          ? verified.imagesRaw.slice(4)
+          : [...(verified.images.sysext ?? []), ...(verified.images.confext ?? [])].map(img => JSON.stringify(img));
+      }
       if (kernel && typeof kernel.set_trust === 'function') {
-        kernel.set_trust(latestTrustText);
+        kernel.set_trust(verified.trustText);
       }
       if (kernel && typeof kernel.set_allow_unsigned_oci_dev === 'function') {
         kernel.set_allow_unsigned_oci_dev(false);
       }
       return;
     }
-    // Anchored trust root exists in IDB, so unsigned legacy/dev reboot is strictly disallowed!
-    if (bootOptsCached) {
-      bootOptsCached.trustJson = latestTrustText;
-      bootOptsCached.allowUnsignedKernel = false;
+
+    if (st?.trustRoot?.rawTrustB64) {
+      const beforeRawB64 = st.trustRoot.rawTrustB64;
+      const latestTrustText = decodeRawTrust(beforeRawB64);
+      if (targetReleaseId && bootOptsCached?.releaseJson && bootOptsCached?.releaseSig) {
+        const verified = await verifyReleaseArtifactsAgainstTrust({
+          releaseId: targetReleaseId,
+          releaseText: bootOptsCached.releaseJson,
+          releaseSigText: bootOptsCached.releaseSig,
+          kernelText: bootOptsCached.kernelJson ?? null,
+          kernelSigText: bootOptsCached.kernelSig ?? null,
+          initramfsDescText: bootOptsCached.initramfsDescJson ?? null,
+          initramfsSigText: bootOptsCached.initramfsSig ?? null,
+          trustText: latestTrustText,
+        });
+        const profileFloor = Number.isSafeInteger(st.trustRoot.minReleaseSeq) && st.trustRoot.minReleaseSeq >= 0
+          ? st.trustRoot.minReleaseSeq
+          : 0;
+        const requireExplicitSeq = Boolean(st.trustRoot.requireExplicitSeq) || profileFloor > 0;
+        if (verified.explicitSeq !== null) {
+          if (verified.explicitSeq < profileFloor) {
+            throw new Error(`Release downgrade refused (seq ${verified.explicitSeq} < minReleaseSeq ${profileFloor}).`);
+          }
+        } else if (requireExplicitSeq) {
+          throw new Error('Release downgrade refused: missing release_seq after sequenced release.');
+        }
+        // B3/H1: Re-read committed IDB trust head AFTER async verification — NEVER overwrite a
+        // newer committed IDB trust head/floor with an older trust from before the await!
+        const afterSt = await offlineInstaller.getState();
+        const afterRawB64 = afterSt?.trustRoot?.rawTrustB64 ?? null;
+        if (!afterRawB64) {
+          throw new Error('Committed publisher trust root disappeared during reboot verification.');
+        }
+        if (
+          afterRawB64 !== beforeRawB64
+          || (afterSt?.trustRoot?.minReleaseSeq ?? 0) !== (st?.trustRoot?.minReleaseSeq ?? 0)
+          || Boolean(afterSt?.trustRoot?.requireExplicitSeq) !== Boolean(st?.trustRoot?.requireExplicitSeq)
+        ) {
+          continue;
+        }
+        bootOptsCached = {
+          ...(bootOptsCached ?? {}),
+          trustJson: latestTrustText,
+          allowUnsignedKernel: false,
+        };
+        if (kernel && typeof kernel.set_trust === 'function') {
+          kernel.set_trust(latestTrustText);
+        }
+        if (kernel && typeof kernel.set_allow_unsigned_oci_dev === 'function') {
+          kernel.set_allow_unsigned_oci_dev(false);
+        }
+        return;
+      }
+      // Anchored trust root exists in IDB, so unsigned legacy/dev reboot is strictly disallowed!
+      if (bootOptsCached) {
+        bootOptsCached.trustJson = latestTrustText;
+        bootOptsCached.allowUnsignedKernel = false;
+      }
+      if (kernel && typeof kernel.set_trust === 'function') {
+        kernel.set_trust(latestTrustText);
+      }
+      if (kernel && typeof kernel.set_allow_unsigned_oci_dev === 'function') {
+        kernel.set_allow_unsigned_oci_dev(false);
+      }
+      throw new Error('Cannot reboot unverified release when an anchored publisher trust root is present.');
     }
-    if (kernel && typeof kernel.set_trust === 'function') {
-      kernel.set_trust(latestTrustText);
-    }
-    if (kernel && typeof kernel.set_allow_unsigned_oci_dev === 'function') {
-      kernel.set_allow_unsigned_oci_dev(false);
-    }
-    throw new Error('Cannot reboot unverified release when an anchored publisher trust root is present.');
+
+    return;
   }
+
+  throw new Error('Committed publisher trust root changed concurrently during reboot verification.');
 }
 
 function boot(bootOverride = null) {
@@ -1195,6 +1352,9 @@ function boot(bootOverride = null) {
   lastBootRes = null;
   stage0CachedProfile = null;
   starting = Promise.resolve().then(async () => {
+    // H3: Subscribe to cross-tab trust-rotation broadcasts BEFORE reading trust or initializing
+    // `wasm_bindgen` so no concurrent revocation broadcast during cold boot can be missed!
+    ensureTrustSyncSubscription();
     const bootOpts = { ...(buildAssetSizesOption() ?? {}) };
     const testStores = bootOverride?.testStores ?? self.__osTestStores;
     const hasTestStores = Boolean(testStores?.bootProfileStore && testStores?.cowfsStore);
@@ -1238,7 +1398,7 @@ function boot(bootOverride = null) {
             st && (st.trustRoot || st.active || st.previous || Object.keys(st.generations ?? {}).length > 0),
           );
           if (st && (st.active || st.previous || st.generations?.[profile?.generation ?? releaseId])) {
-            const resolved = await offlineInstaller.resolveInstalledForBoot({
+            let resolved = await offlineInstaller.resolveInstalledForBoot({
               generation: profile?.generation ?? (releaseId !== 'legacy' ? releaseId : null),
               trackActiveBoot: !profile?.generation,
               verifyAllBlobs: false,
@@ -1250,23 +1410,64 @@ function boot(bootOverride = null) {
             }
             bootedOfflinePinned = Boolean(resolved.pinnedGeneration);
             resolvedOffline = resolved;
-            verifiedWasmBytes = await offlineInstaller.readVerifiedBootAsset(
+            verifiedWasmBytes = new Uint8Array(await offlineInstaller.readVerifiedBootAsset(
               resolved,
               resolved.release.loader.client_kernel_wasm,
-            );
+            ));
             const actualSha = [...new Uint8Array(await crypto.subtle.digest('SHA-384', verifiedWasmBytes))]
               .map(b => b.toString(16).padStart(2, '0')).join('');
             if (actualSha !== resolved.release.loader.client_kernel_sha384) {
               throw new Error('Client kernel Wasm SHA-384 mismatch before instantiation.');
             }
-            const verifiedPqcBytes = await offlineInstaller.readVerifiedBootAsset(
+            const verifiedPqcBytes = new Uint8Array(await offlineInstaller.readVerifiedBootAsset(
               resolved,
               resolved.release.loader.pqc_verify_wasm,
-            );
+            ));
             const actualPqcSha = [...new Uint8Array(await crypto.subtle.digest('SHA-384', verifiedPqcBytes))]
               .map(b => b.toString(16).padStart(2, '0')).join('');
             if (actualPqcSha !== resolved.release.loader.pqc_verify_sha384) {
               throw new Error('pqc-verify Wasm SHA-384 mismatch before instantiation.');
+            }
+            // B3/H1: Re-read committed IDB trust head RIGHT AFTER reading `client_kernel_bg.wasm`
+            // (and `pqc_verify_bg.wasm`), immediately before `wasm_bindgen`, so any concurrent
+            // trust rotation, key revocation, or signed floor increase during asset reads is enforced!
+            let seenLocalFloor = st?.trustRoot?.minReleaseSeq ?? 0;
+            let seenRequireExplicitSeq = Boolean(st?.trustRoot?.requireExplicitSeq);
+            for (let trustAttempt = 0; trustAttempt < 3; trustAttempt += 1) {
+              const postReadState = await offlineInstaller.getState();
+              const committedRawB64 = postReadState?.trustRoot?.rawTrustB64 ?? null;
+              if (!committedRawB64) {
+                throw new Error('Committed publisher trust root disappeared before Wasm instantiation.');
+              }
+              const committedTrustText = new TextDecoder('utf-8', { fatal: true }).decode(
+                decodeBase64UrlStrict(committedRawB64),
+              );
+              const postFloor = postReadState?.trustRoot?.minReleaseSeq ?? 0;
+              const postRequireExplicitSeq = Boolean(postReadState?.trustRoot?.requireExplicitSeq);
+              if (
+                committedTrustText === resolved.trustText
+                && postFloor === seenLocalFloor
+                && postRequireExplicitSeq === seenRequireExplicitSeq
+              ) {
+                break;
+              }
+              if (trustAttempt === 2) {
+                throw new Error('Committed publisher trust root changed concurrently before Wasm instantiation.');
+              }
+              resolved = await offlineInstaller.verifyInstalledOffline(resolved.releaseId, {
+                verifyAllBlobs: false,
+                verifyCache: true,
+                allowAuthorizedRollback: Boolean(resolved.rolledBack),
+              });
+              if (actualSha !== resolved.release.loader.client_kernel_sha384) {
+                throw new Error('Client kernel Wasm SHA-384 mismatch after trust refresh.');
+              }
+              if (actualPqcSha !== resolved.release.loader.pqc_verify_sha384) {
+                throw new Error('pqc-verify Wasm SHA-384 mismatch after trust refresh.');
+              }
+              seenLocalFloor = postFloor;
+              seenRequireExplicitSeq = postRequireExplicitSeq;
+              resolvedOffline = resolved;
             }
             if (typeof resolved.trustText === 'string') bootOpts.trustJson = resolved.trustText;
             if (typeof resolved.manifestText === 'string') bootOpts.releaseJson = resolved.manifestText;
@@ -1393,38 +1594,16 @@ function boot(bootOverride = null) {
     } else if (bootOpts.allowUnsignedKernel && typeof kernel.set_allow_unsigned_oci_dev === 'function') {
       kernel.set_allow_unsigned_oci_dev(true);
     }
-    // H3: Subscribe to cross-tab trust-rotation broadcasts so ALL open tabs immediately reload
-    // the committed IDB trust head and push revocations into their dedicated kernel workers.
-    if (typeof BroadcastChannel === 'function' && !self.__osTrustSyncChannel) {
-      try {
-        const trustCh = new BroadcastChannel('os-trust-sync');
-        trustCh.onmessage = async ({ data: msg }) => {
-          if (msg?.type !== 'trust-updated' || typeof indexedDB === 'undefined') return;
-          try {
-            const { createOfflineInstaller } = await import(asset('/offline-installer.js'));
-            offlineInstaller ??= createOfflineInstaller();
-            const st = await offlineInstaller.getState();
-            if (!st?.trustRoot?.rawTrustB64) return;
-            const committedTrustJson = new TextDecoder('utf-8', { fatal: true }).decode(
-              decodeBase64UrlStrict(st.trustRoot.rawTrustB64),
-            );
-            if (kernel && typeof kernel.set_trust === 'function') {
-              kernel.set_trust(committedTrustJson);
-            }
-            if (kernel && typeof kernel.set_allow_unsigned_oci_dev === 'function') {
-              kernel.set_allow_unsigned_oci_dev(false);
-            }
-            if (bootOptsCached) {
-              bootOptsCached = {
-                ...bootOptsCached,
-                trustJson: committedTrustJson,
-                allowUnsignedKernel: false,
-              };
-            }
-          } catch { /* keep prior verified trust on transient read error */ }
-        };
-        self.__osTrustSyncChannel = trustCh;
-      } catch { /* BroadcastChannel unavailable */ }
+    // H3: Apply any cross-tab trust-rotation broadcast received while `wasm_bindgen` was initializing.
+    if (trustSyncPending) {
+      const syncedTrustJson = await syncCommittedTrustFromIdb();
+      if (typeof syncedTrustJson === 'string') {
+        bootOpts.trustJson = syncedTrustJson;
+        delete bootOpts.allowUnsignedKernel;
+      } else {
+        delete bootOpts.trustJson;
+        delete bootOpts.allowUnsignedKernel;
+      }
     }
     self.kernel = kernel;
     if (!self.kernelRequest) {
@@ -4281,13 +4460,54 @@ async function dispatch(message, host, tab, internal = false) {
     case 'cgroup_list': return JSON.parse(await kernel.cgroup_list(args.path ?? '/'));
     case 'cloud_renew': await kernel.cloud_renew(); return null;
     case 'boot_vfs': {
-      // B2: Forbid caller-supplied security/composition options on authenticated or non-legacy boots.
+      // B2: Re-check committed IDB trust/install state LIVE on every `boot_vfs` RPC — NEVER
+      // rely on a stale cached dev boolean after another tab anchors a trust root or installs a release!
+      let hasCommittedTrustOrInstall = false;
+      if (typeof indexedDB !== 'undefined') {
+        const { createOfflineInstaller } = await import(asset('/offline-installer.js'));
+        offlineInstaller ??= createOfflineInstaller();
+        const liveState = await offlineInstaller.getState();
+        hasCommittedTrustOrInstall = Boolean(
+          liveState && (
+            liveState.trustRoot
+            || liveState.active
+            || liveState.previous
+            || Object.keys(liveState.generations ?? {}).length > 0
+          ),
+        );
+        if (hasCommittedTrustOrInstall) {
+          if (liveState?.trustRoot?.rawTrustB64) {
+            const liveTrustJson = new TextDecoder('utf-8', { fatal: true }).decode(
+              decodeBase64UrlStrict(liveState.trustRoot.rawTrustB64),
+            );
+            if (kernel && typeof kernel.set_trust === 'function') {
+              kernel.set_trust(liveTrustJson);
+            }
+            if (kernel && typeof kernel.set_allow_unsigned_oci_dev === 'function') {
+              kernel.set_allow_unsigned_oci_dev(false);
+            }
+            if (bootOptsCached) {
+              bootOptsCached = {
+                ...bootOptsCached,
+                trustJson: liveTrustJson,
+                allowUnsignedKernel: false,
+              };
+            }
+          } else if (bootOptsCached) {
+            bootOptsCached = { ...bootOptsCached, allowUnsignedKernel: false };
+          }
+        }
+      }
       const isLegacyUnanchoredDev = releaseId === 'legacy'
+        && !hasCommittedTrustOrInstall
         && !bootOptsCached?.trustJson
         && bootOptsCached?.allowUnsignedKernel === true
         && isLoopbackHost();
       if (!isLegacyUnanchoredDev && args.opts != null) {
         throw { errno: 'EPERM', detail: 'boot_vfs options are forbidden on authenticated or non-loopback boots.' };
+      }
+      if (!isLegacyUnanchoredDev) {
+        await refreshAuthenticatedBootTrustForReboot();
       }
       await resetKubeletHostIfLoaded();
       await resetNetdHostIfLoaded();

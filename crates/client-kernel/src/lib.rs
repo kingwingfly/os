@@ -1333,6 +1333,19 @@ impl Kernel {
         Ok(())
     }
 
+    /// Invalidate active OCI trust state for this kernel instance and the worker's boot
+    /// trust slot (fail-closed when a trust-rotation sync cannot reread committed IDB).
+    pub fn clear_trust(&self) {
+        let instance_id = self.state.borrow().instance_id.clone();
+        INSTANCE_OCI_TRUST.with(|map| {
+            let mut m = map.borrow_mut();
+            let entry = m.entry(instance_id).or_default();
+            entry.trust = None;
+            entry.allow_unsigned_dev = false;
+        });
+        set_boot_trust_slot(None);
+    }
+
     /// Explicitly opt this kernel instance into unsigned OCI development/test mode.
     /// Production boots MUST leave this `false` (the default).
     pub fn set_allow_unsigned_oci_dev(&self, allow: bool) {
