@@ -7,8 +7,9 @@ pub mod transport;
 
 pub use chromium::{Browser, BrowserConfig, write_directory_permissions_prefs};
 pub use http_client::{
-    CookieJar, HttpClient, HttpResponse, StreamingRequest, WsClient, WsFrame, ed25519_public_jwk,
-    sign_ed25519_jwt, sign_ed25519_jwt_from_jwk,
+    CookieJar, HttpClient, HttpResponse, StreamingRequest, WsClient, WsFrame,
+    generate_ml_dsa_87_sa_keypair, ml_dsa_87_public_jwk, rsa_test_public_jwk, sign_ml_dsa_87_jwt,
+    sign_ml_dsa_87_jwt_from_jwk, sign_rs256_test_jwt,
 };
 pub use page::{
     BrowserContext, ConsoleEntry, DownloadEvent, FileChooserEvent, NetworkFailure,

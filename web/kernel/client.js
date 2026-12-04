@@ -927,6 +927,83 @@ const STAGE0_RPCS = new Set([
   'stage0_reset_legacy_profile',
 ]);
 
+// Wave C Decision 3: volatile post-quantum UserSecretBundle custody (96 bytes:
+// 64B FIPS 203 ML-KEM-1024 (d, z) seed || 32B FIPS 204 ML-DSA-87 seed).
+// Kept strictly inside this dedicated client-kernel Worker realm; NEVER returned over RPC
+// and zeroized immediately on `vault_lock`, `cloud_sign_out`, `revoke_cloud_tokens_only`,
+// or `system_power_action`.
+const VAULT_BUNDLE_BYTES = 96;
+const VAULT_RPCS = new Set(['vault_set_bundle', 'vault_status', 'vault_lock']);
+let vaultCustody = null;
+
+function zeroizeVaultCustody() {
+  if (vaultCustody?.bundleBytes instanceof Uint8Array) {
+    vaultCustody.bundleBytes.fill(0);
+  }
+  vaultCustody = null;
+}
+
+function publicVaultStatus() {
+  if (!vaultCustody) {
+    return {
+      unlocked: false,
+      userId: null,
+      keyVersion: null,
+      mlKem1024PkB64: null,
+      mlDsa87PkB64: null,
+      unlockedAt: null,
+    };
+  }
+  return {
+    unlocked: true,
+    userId: vaultCustody.userId,
+    keyVersion: vaultCustody.keyVersion,
+    mlKem1024PkB64: vaultCustody.mlKem1024PkB64,
+    mlDsa87PkB64: vaultCustody.mlDsa87PkB64,
+    unlockedAt: vaultCustody.unlockedAt,
+  };
+}
+
+function handleVaultRpc(type, args = {}) {
+  if (type === 'vault_status') {
+    return publicVaultStatus();
+  }
+  if (type === 'vault_lock') {
+    zeroizeVaultCustody();
+    return { ...publicVaultStatus(), locked: true };
+  }
+  if (type === 'vault_set_bundle') {
+    const userId = typeof args.userId === 'string' ? args.userId.trim() : '';
+    const keyVersion = Number(args.keyVersion);
+    const mlKem1024PkB64 = typeof args.mlKem1024PkB64 === 'string' ? args.mlKem1024PkB64 : '';
+    const mlDsa87PkB64 = typeof args.mlDsa87PkB64 === 'string' ? args.mlDsa87PkB64 : '';
+    const raw = args.bundleBytes instanceof Uint8Array
+      ? args.bundleBytes
+      : (args.bundleBytes instanceof ArrayBuffer ? new Uint8Array(args.bundleBytes) : null);
+    if (!userId || !Number.isInteger(keyVersion) || keyVersion < 1 || !raw || raw.byteLength !== VAULT_BUNDLE_BYTES) {
+      if (raw instanceof Uint8Array) raw.fill(0);
+      throw Object.assign(
+        new Error('vault_set_bundle requires userId, keyVersion >= 1, and a 96-byte UserSecretBundle.'),
+        { errno: 'EINVAL' },
+      );
+    }
+    const owned = new Uint8Array(VAULT_BUNDLE_BYTES);
+    owned.set(raw);
+    raw.fill(0);
+    zeroizeVaultCustody();
+    vaultCustody = {
+      userId,
+      keyVersion,
+      mlKem1024PkB64,
+      mlDsa87PkB64,
+      bundleBytes: owned,
+      unlockedAt: Date.now(),
+    };
+    return publicVaultStatus();
+  }
+  throw Object.assign(new Error(`Unsupported vault RPC: ${type}`), { errno: 'ENOSYS' });
+}
+
 function stage0CloudStatus() {
   try { return JSON.parse(kernel.cloud_status()); } catch { return null; }
 }
@@ -4165,6 +4242,7 @@ async function dispatch(message, host, tab, internal = false) {
         throw { errno: 'EIO', detail: 'Root volume did not close cleanly.' };
       }
       if (action === 'poweroff') {
+        zeroizeVaultCustody();
         desktopActive = false;
         broadcast({ v: VERSION, type: 'event', event: 'system-poweroff', value: { clean: true } });
       }
@@ -4188,12 +4266,17 @@ async function dispatch(message, host, tab, internal = false) {
       return res;
     }
     case 'cloud_sign_out': {
+      // Zeroize any unlocked PQC secret bundle immediately on cloud logout.
+      zeroizeVaultCustody();
       // Codex Finding #27: drive `cloud-online.target` teardown through PID 1, then immediately
       // clear local kernel authority & queue/flush remote revocations.
       await driveCloudOnlineTarget('stop');
       return JSON.parse(await kernel.cloud_sign_out());
     }
-    case 'revoke_cloud_tokens_only': return JSON.parse(await kernel.revoke_cloud_tokens_only());
+    case 'revoke_cloud_tokens_only': {
+      zeroizeVaultCustody();
+      return JSON.parse(await kernel.revoke_cloud_tokens_only());
+    }
     case 'attach_cloud_sysroot': {
       const payload = typeof args === 'string' ? args : JSON.stringify(args ?? {});
       return JSON.parse(await kernel.attach_cloud_sysroot(payload));
@@ -4693,6 +4776,11 @@ async function handle(port, message) {
         throw Object.assign(new Error(refused.detail ?? refused.errno), refused);
       });
     };
+    if (VAULT_RPCS.has(message.type)) {
+      const value = handleVaultRpc(message.type, message.args ?? {});
+      port.postMessage({ v: VERSION, id: message.id, ok: value });
+      return;
+    }
     if (STAGE0_RPCS.has(message.type)) {
       if (!starting) void boot(message.bootOverride ?? null).catch(() => {});
       await stage0Ready;

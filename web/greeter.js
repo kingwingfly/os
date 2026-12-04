@@ -1,8 +1,15 @@
 import { verifyRelease } from './release.js';
 import init from './pkg/frontend.js';
 import './session-viewport.js';
-import { kernelCall } from './kernel/protocol.js';
+import { kernelCall, kernelPort } from './kernel/protocol.js';
 import { enterSession, sessionTarget } from './session-targets.js';
+import {
+  pqcCloudLogin,
+  pqcBootstrapRoot,
+  pqcEnrollVault,
+  pqcWipeVaultOnLogout,
+  pqcCloudStatus,
+} from './pqc-auth-client.js';
 
 let target = new URLSearchParams(location.search).get('target') ?? 'desktop';
 try { sessionTarget(target); } catch { target = 'desktop'; }
@@ -58,15 +65,32 @@ async function greeterCall(op, args, scope) {
     return { uid: local.uid, signed_in: false };
   }
   if (op === 'login') {
-    const res = await fetch('/api/cloud-auth/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: args?.username ?? 'root', password: args?.password ?? '' }),
-    });
-    const body = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(body.error || `Sign-in failed (${res.status})`);
+    const username = args?.username ?? 'root';
+    const password = args?.password ?? '';
+    let body;
+    const status = username === 'root'
+      ? await pqcCloudStatus({ origin: location.origin }).catch(() => null)
+      : null;
+    if (username === 'root' && status?.root_bootstrapped === false) {
+      body = await pqcBootstrapRoot(password, {
+        origin: location.origin,
+        kernelPort: kernelPort(),
+      });
+    } else {
+      body = await pqcCloudLogin(username, password, {
+        origin: location.origin,
+        kernelPort: kernelPort(),
+        autoBootstrapRoot: false,
+      });
+    }
+    if (body?.keyless === true && args?.enrollPassphrase) {
+      await pqcEnrollVault(body.user_id, args.enrollPassphrase, {
+        origin: location.origin,
+        kernelPort: kernelPort(),
+      });
+    }
     setPendingCloudAttach({
-      username: body.username ?? body.user ?? args?.username ?? 'root',
+      username: body.username ?? body.user ?? username,
       uid: body.uid,
       gid: body.gid,
       groups: body.groups,
@@ -75,6 +99,7 @@ async function greeterCall(op, args, scope) {
   }
   if (op === 'logout') {
     setPendingCloudAttach(null);
+    await pqcWipeVaultOnLogout({ origin: location.origin, kernelPort: kernelPort() }).catch(() => {});
     if (!expected?.signed_in || navigator.onLine === false) return;
     const res = await fetch('/api/cloud-auth/logout', { method: 'POST' });
     const body = await res.json().catch(() => ({}));
@@ -121,6 +146,9 @@ async function inspectControls() {
 window.osGreeter = {
   target: () => target,
   state: () => ({ session, boot }),
+  pqcCloudLogin: (username, password, opts = {}) => pqcCloudLogin(username, password, { origin: location.origin, ...opts }),
+  pqcBootstrapRoot: (secret, opts = {}) => pqcBootstrapRoot(secret, { origin: location.origin, ...opts }),
+  pqcEnrollVault: (userId, passphrase, opts = {}) => pqcEnrollVault(userId, passphrase, { origin: location.origin, ...opts }),
   identity: async () => {
     const cloud = await cloudAccount();
     // A cold greeter can offer local entry before starting the kernel.

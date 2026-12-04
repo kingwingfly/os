@@ -111,6 +111,7 @@ if (webOnly) {
   const required = [
     'pkg/frontend.js', 'pkg/frontend_bg.wasm', 'client_kernel.js', 'client_kernel_bg.wasm',
     'pqc-verify.js', 'pqc_verify_bg.wasm',
+    'pqc-auth.js', 'pqc_auth_bg.wasm',
     'usr/bin/early_init.wasm', ...systemAssets.flatMap(asset => [asset.slice(1), asset.slice(1) + '.rv1']),
     ...previews.flatMap(([, , bins]) => bins.flatMap(bin => [bin + '.js', bin + '_bg.wasm'])),
   ];
@@ -196,6 +197,15 @@ if (webOnly) {
     throw new Error(`wasm-opt failed on pqc_verify_bg.wasm (status ${wasmOpt.status})`);
   }
   await rename(join(out, 'pqc_verify.js'), join(out, 'pqc-verify.js'));
+  run('cargo', ['build', '--locked', '-p', 'pqc-auth', '--target', 'wasm32-unknown-unknown', '--profile', 'size']);
+  run('wasm-bindgen', ['--target', 'web', '--no-typescript', '--out-dir', out, '--out-name', 'pqc_auth', join(target, 'wasm32-unknown-unknown/size/pqc_auth.wasm')]);
+  const pqcAuthWasmPath = join(out, 'pqc_auth_bg.wasm');
+  const pqcAuthWasmOpt = spawnSync('wasm-opt', ['-Oz', '-o', pqcAuthWasmPath, pqcAuthWasmPath], { stdio: 'inherit' });
+  if (pqcAuthWasmOpt.error && pqcAuthWasmOpt.error.code !== 'ENOENT') throw pqcAuthWasmOpt.error;
+  if (!pqcAuthWasmOpt.error && pqcAuthWasmOpt.status !== 0) {
+    throw new Error(`wasm-opt failed on pqc_auth_bg.wasm (status ${pqcAuthWasmOpt.status})`);
+  }
+  await rename(join(out, 'pqc_auth.js'), join(out, 'pqc-auth.js'));
 
   const { default: binaryen } = await import('binaryen');
   for (const asset of systemAssets) {
@@ -220,6 +230,16 @@ const pqcVerifyDefine = {
   __OS_PQC_VERIFY_JS_SHA384__: JSON.stringify(pqcVerifyJsSha384),
   __OS_PQC_VERIFY_WASM_SHA384__: JSON.stringify(pqcVerifyWasmSha384),
   __OS_SW_HAS_BUNDLED_PQC_GLUE__: 'false',
+};
+const pqcAuthJsSha384 = await fileSha384('pqc-auth.js');
+const pqcAuthWasmSha384 = await fileSha384('pqc_auth_bg.wasm');
+const pqcAuthJsV = pqcAuthJsSha384.slice(0, 16);
+const pqcAuthWasmV = pqcAuthWasmSha384.slice(0, 16);
+const pqcAuthDefine = {
+  __OS_PQC_AUTH_JS_V__: JSON.stringify(pqcAuthJsV),
+  __OS_PQC_AUTH_WASM_V__: JSON.stringify(pqcAuthWasmV),
+  __OS_PQC_AUTH_JS_SHA384__: JSON.stringify(pqcAuthJsSha384),
+  __OS_PQC_AUTH_WASM_SHA384__: JSON.stringify(pqcAuthWasmSha384),
 };
 // The WASI engine's process, a Worker of its own (web/wasi/process.js), and /usr/bin's binary:
 // uutils' coreutils, built for wasm32-wasip1 (rustup target add wasm32-wasip1).
@@ -379,7 +399,7 @@ await build({
   },
 });
 const clientKernelWorkerV = await fileVersion('client-kernel.js');
-const pageWorkerDefine = { __OS_CLIENT_KERNEL_WORKER_V__: JSON.stringify(clientKernelWorkerV), ...pqcVerifyDefine };
+const pageWorkerDefine = { __OS_CLIENT_KERNEL_WORKER_V__: JSON.stringify(clientKernelWorkerV), ...pqcVerifyDefine, ...pqcAuthDefine };
 await build({ absWorkingDir: root, entryPoints: { bridge: 'web/app.js' },
   splitting: true,
   chunkNames: 'chunks/[name]-[hash]', bundle: true, format: 'esm', outdir: out, minify: true, define: pageWorkerDefine });

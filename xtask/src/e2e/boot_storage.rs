@@ -16,9 +16,10 @@
 
 use super::common::{
     ExecOpts, POLL, READY, SignedReleaseV2, SuiteContext, api_login, api_login_root,
-    api_register_user, build_signed_release_v2_with_options, build_valid_wasi_exit1_wasm,
-    cloud_sign_in, exec_cmd, exec_cmd_ok, files_frame, no_exceptions, page_call, page_put,
-    settings_frame, terminal_frame, unique_suffix, wait_for_desktop_ready, wait_visible,
+    api_register_user, browser_cloud_login, build_signed_release_v2_with_options,
+    build_valid_wasi_exit1_wasm, cloud_sign_in, exec_cmd, exec_cmd_ok, files_frame, no_exceptions,
+    page_call, page_put, settings_frame, terminal_frame, unique_suffix, wait_for_desktop_ready,
+    wait_visible,
 };
 use super::suites::Suite;
 use crate::cdp::{
@@ -3988,6 +3989,7 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
             let io_page = io_ctx.new_page()?;
             io_page.navigate(&format!("{}/login", ctx.base_url))?;
             io_page.wait_for(READY, POLL, "document.readyState === 'complete'")?;
+            browser_cloud_login(&io_page, "root", &root_pw)?;
 
             let outcome = evaluate_long_async(
                 &io_page,
@@ -3995,12 +3997,6 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
                 &format!(
                     r#"(async () => {{
                     const origin = location.origin;
-                    const loginRes = await fetch('/api/cloud-auth/login', {{
-                        method: 'POST',
-                        headers: {{ 'Content-Type': 'application/json', Origin: origin }},
-                        body: JSON.stringify({{ username: 'root', password: {pw} }}),
-                    }});
-                    if (!loginRes.ok) throw new Error('login failed: ' + loginRes.status);
 
                     const worker = new Worker('/client-kernel.js?io-e2e-' + Date.now());
                     const pending = new Map();
@@ -4161,7 +4157,6 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
                         worker.terminate();
                     }}
                 }})()"#,
-                pw = json!(root_pw),
                 tag = json!(tag),
                 io_file = json!(io_file),
                 io_out = json!(io_out),

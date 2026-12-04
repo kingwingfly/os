@@ -5,7 +5,10 @@
 use crate::cdp::{
     Browser, BrowserContext, CdpError, HttpClient, HttpResponse, OpaqueFrame, Page, Result,
 };
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
 use os_image::{
     ALG_ML_DSA_87, ALG_SLH_DSA_SHA2_256S, Image, Release, SIGNING_DOMAIN_IMAGE_V3,
     SIGNING_DOMAIN_KERNEL_V3, SIGNING_DOMAIN_RELEASE_V3, SLH_DSA_SHA2_256S_SECRET_KEY_LEN, Trust,
@@ -508,22 +511,137 @@ pub fn cloud_status(page: &Page<'_>) -> Result<Value> {
     page.evaluate_async("window.os.cloudStatus()")
 }
 
+pub const ROOT_USER_ID: &str = "u-root-0000000000000000000000000000";
+
+pub fn random_user_id() -> Result<String> {
+    let rand = pqc_auth::UserSecretBundle::generate()
+        .map_err(|e| CdpError::Message(format!("generate random user_id: {e}")))?;
+    let mut out = String::with_capacity(34);
+    out.push_str("u-");
+    for byte in &rand.ml_dsa_87_seed[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    Ok(out)
+}
+
+pub fn api_bootstrap_root(client: &mut HttpClient, password: &str) -> Result<HttpResponse> {
+    let origin = client.origin();
+    let enrolled = pqc_auth::generate_enrollment(ROOT_USER_ID, password)
+        .map_err(|e| CdpError::Message(format!("pqc_auth root enrollment failed: {e}")))?;
+    client.post_json(
+        "/api/cloud-auth/bootstrap-root",
+        &[("Origin", &origin)],
+        &json!({
+            "bootstrap_secret": password,
+            "user_id": ROOT_USER_ID,
+            "kdf": enrolled.kdf_params,
+            "auth_pk_b64": enrolled.auth_pk_b64,
+            "recovery_pk_b64": enrolled.recovery_pk_b64,
+            "ml_kem_1024_pk_b64": enrolled.ml_kem_1024_pk_b64,
+            "ml_dsa_87_pk_b64": enrolled.ml_dsa_87_pk_b64,
+            "pw_wrapped_keys": enrolled.pw_wrapped_keys,
+            "recovery_wrapped_keys": enrolled.recovery_wrapped_keys,
+        }),
+    )
+}
+
+pub fn api_register_user_with_enrollment(
+    client: &mut HttpClient,
+    username: &str,
+    password: &str,
+    create_home: bool,
+) -> Result<(HttpResponse, pqc_auth::EnrollmentOutput)> {
+    let origin = client.origin();
+    let user_id = random_user_id()?;
+    let enrolled = pqc_auth::generate_enrollment(&user_id, password)
+        .map_err(|e| CdpError::Message(format!("pqc_auth enrollment failed: {e}")))?;
+    let resp = client.post_json(
+        "/api/cloud-auth/register",
+        &[("Origin", &origin)],
+        &json!({
+            "username": username,
+            "user_id": user_id,
+            "kdf": enrolled.kdf_params,
+            "auth_pk_b64": enrolled.auth_pk_b64,
+            "recovery_pk_b64": enrolled.recovery_pk_b64,
+            "ml_kem_1024_pk_b64": enrolled.ml_kem_1024_pk_b64,
+            "ml_dsa_87_pk_b64": enrolled.ml_dsa_87_pk_b64,
+            "pw_wrapped_keys": enrolled.pw_wrapped_keys,
+            "recovery_wrapped_keys": enrolled.recovery_wrapped_keys,
+            "create_home": create_home,
+        }),
+    )?;
+    Ok((resp, enrolled))
+}
+
 pub fn api_register_user(
     client: &mut HttpClient,
     username: &str,
     password: &str,
     create_home: bool,
 ) -> Result<HttpResponse> {
+    Ok(api_register_user_with_enrollment(client, username, password, create_home)?.0)
+}
+
+pub fn api_login_with_opts(
+    client: &mut HttpClient,
+    username: &str,
+    password: &str,
+    sudo: bool,
+    switch: bool,
+) -> Result<HttpResponse> {
     let origin = client.origin();
-    client.post_json(
-        "/api/cloud-auth/register",
+    let challenge_resp = client.post_json(
+        "/api/cloud-auth/challenge",
         &[("Origin", &origin)],
         &json!({
             "username": username,
-            "password": password,
-            "create_home": create_home,
+            "purpose": "login",
         }),
+    )?;
+    if !challenge_resp.ok() {
+        return Ok(challenge_resp);
+    }
+    let ch: Value = challenge_resp.json()?;
+    let user_id = ch["user_id"]
+        .as_str()
+        .ok_or_else(|| CdpError::Message(format!("challenge missing user_id: {ch}")))?;
+    let challenge_id = ch["challenge_id"]
+        .as_str()
+        .ok_or_else(|| CdpError::Message(format!("challenge missing challenge_id: {ch}")))?;
+    let nonce_b64 = ch["nonce_b64"]
+        .as_str()
+        .ok_or_else(|| CdpError::Message(format!("challenge missing nonce_b64: {ch}")))?;
+    let kdf: pqc_auth::KdfParams = serde_json::from_value(ch["kdf"].clone())
+        .map_err(|e| CdpError::Message(format!("challenge invalid kdf: {e} ({ch})")))?;
+    let nonce = URL_SAFE_NO_PAD
+        .decode(nonce_b64)
+        .map_err(|e| CdpError::Message(format!("challenge invalid nonce_b64: {e}")))?;
+
+    let keys = pqc_auth::derive_password_keys(password, user_id, &kdf)
+        .map_err(|e| CdpError::Message(format!("pqc_auth derive_password_keys failed: {e}")))?;
+    let sig = pqc_auth::sign_login_challenge(
+        &keys.auth_sign_seed,
+        &origin,
+        user_id,
+        challenge_id,
+        &nonce,
     )
+    .map_err(|e| CdpError::Message(format!("pqc_auth sign_login_challenge failed: {e}")))?;
+
+    let mut payload = json!({
+        "username": username,
+        "challenge_id": challenge_id,
+        "signature_b64": URL_SAFE_NO_PAD.encode(&sig),
+    });
+    if sudo {
+        payload["sudo"] = json!(true);
+    }
+    if switch {
+        payload["switch"] = json!(true);
+    }
+    client.post_json("/api/cloud-auth/login", &[("Origin", &origin)], &payload)
 }
 
 pub fn api_login(
@@ -531,19 +649,53 @@ pub fn api_login(
     username: &str,
     password: &str,
 ) -> Result<HttpResponse> {
-    let origin = client.origin();
-    client.post_json(
-        "/api/cloud-auth/login",
-        &[("Origin", &origin)],
-        &json!({
-            "username": username,
-            "password": password,
-        }),
-    )
+    api_login_with_opts(client, username, password, false, false)
 }
 
 pub fn api_login_root(client: &mut HttpClient, password: &str) -> Result<HttpResponse> {
+    if let Ok(status_resp) = client.get("/api/cloud-auth/status", &[])
+        && status_resp.ok()
+        && let Ok(status_json) = status_resp.json()
+        && status_json["root_bootstrapped"].as_bool() == Some(false)
+    {
+        let boot_resp = api_bootstrap_root(client, password)?;
+        if boot_resp.status() != 409 {
+            return Ok(boot_resp);
+        }
+    }
     api_login(client, "root", password)
+}
+
+/// Perform PQC challenge-response login inside a browser page (`/` or `/login`)
+/// using `window.os.pqcCloudLogin` or `window.osGreeter.pqcCloudLogin` (auto-bootstrapping
+/// root if needed; never posts raw passwords to `/api/cloud-auth/login`).
+pub fn browser_cloud_login(page: &Page<'_>, username: &str, password: &str) -> Result<Value> {
+    page.wait_for(
+        READY,
+        POLL,
+        "Boolean(window.os?.pqcCloudLogin || window.osGreeter?.pqcCloudLogin)",
+    )?;
+    let ip = format!("e2e-browser-{}", unique_suffix());
+    page.evaluate_async(&format!(
+        r#"(async () => {{
+            const fn = window.os?.pqcCloudLogin || window.osGreeter?.pqcCloudLogin;
+            if (typeof fn !== 'function') {{
+                throw new Error('pqcCloudLogin helper unavailable on page');
+            }}
+            const res = await fn({username}, {password}, {{
+                headers: {{ 'CF-Connecting-IP': {ip} }},
+            }});
+            return {{
+                ok: true,
+                user_id: res?.user_id ?? null,
+                username: res?.username ?? res?.cloud_user ?? {username},
+                bootstrapped: Boolean(res?.bootstrapped),
+            }};
+        }})()"#,
+        username = json!(username),
+        password = json!(password),
+        ip = json!(ip),
+    ))
 }
 
 pub fn unique_suffix() -> String {

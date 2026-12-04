@@ -11,9 +11,9 @@
 
 use super::common::{
     self, ExecOpts, POLL, READY, SuiteContext, api_login, api_login_root, api_register_user,
-    cloud_sign_in, cloud_sign_out, exec_cmd, exec_cmd_ok, exec_sh, no_exceptions, page_call,
-    page_put, page_rmrf, page_sys, run_terminal, terminal_frame, unique_suffix,
-    wait_for_desktop_ready,
+    browser_cloud_login, cloud_sign_in, cloud_sign_out, exec_cmd, exec_cmd_ok, exec_sh,
+    no_exceptions, page_call, page_put, page_rmrf, page_sys, run_terminal, terminal_frame,
+    unique_suffix, wait_for_desktop_ready,
 };
 use super::suites::Suite;
 use crate::cdp::{
@@ -1733,16 +1733,7 @@ impl OverlayPeer {
         let mut client = ctx.http_client()?;
         let origin = client.origin();
         if register {
-            let reg = client.post_json(
-                "/api/cloud-auth/register",
-                &[("Origin", &origin)],
-                &json!({
-                    "username": username,
-                    "password": password,
-                    "short_password": true,
-                    "create_home": false,
-                }),
-            )?;
+            let reg = api_register_user(&mut client, username, password, false)?;
             ensure(
                 reg.ok(),
                 format!(
@@ -2194,8 +2185,48 @@ fn svc_kubelet_overlay(ctx: &SuiteContext<'_>) -> Result<()> {
             .to_owned();
 
         // Push minimal WASI pod OCI tar image to /v2/tasks/kb08:v1
+        // Verify raw user password Basic auth is rejected (401), then mint a PAT for registry Basic auth.
         let mut oci = ctx.http_client()?;
-        let basic = format!("Basic {}", STANDARD.encode(format!("root:{password}")));
+        let raw_pw_basic = format!("Basic {}", STANDARD.encode(format!("root:{password}")));
+        let raw_pw_resp = oci.get(
+            &format!(
+                "/v2/token?service=os-registry&scope={}",
+                url_encode("repository:tasks/kb08:pull,push")
+            ),
+            &[("Origin", &origin), ("Authorization", &raw_pw_basic)],
+        )?;
+        ensure(
+            raw_pw_resp.status() == 401,
+            format!(
+                "OCI /v2/token must reject raw password Basic auth with 401, got HTTP {}: {}",
+                raw_pw_resp.status(),
+                raw_pw_resp.text()
+            ),
+        )?;
+
+        let pat_resp = admin.post_json(
+            "/api/cloud/pats",
+            &[("Origin", &origin)],
+            &json!({
+                "label": format!("kb08-oci-{}", unique_suffix()),
+                "ttl_secs": 300,
+                "scope": {
+                    "registry_pull": true,
+                    "registry_push": true,
+                },
+            }),
+        )?;
+        ensure(
+            pat_resp.status() == 201,
+            format!("PAT mint HTTP {}: {}", pat_resp.status(), pat_resp.text()),
+        )?;
+        let pat_token = pat_resp.json()?["token"]
+            .as_str()
+            .filter(|t| t.starts_with("os_pat_"))
+            .ok_or_else(|| CdpError::Message("PAT mint missing os_pat_ token field".into()))?
+            .to_owned();
+
+        let basic = format!("Basic {}", STANDARD.encode(format!("root:{pat_token}")));
         let tok_resp = oci.get(
             &format!(
                 "/v2/token?service=os-registry&scope={}",
@@ -2851,20 +2882,12 @@ fn svc_lifecycle_policies(ctx: &SuiteContext<'_>) -> Result<()> {
         let opage = orphan_ctx.new_page()?;
         opage.navigate(&format!("{url}/login"))?;
         opage.wait_for(READY, POLL, "document.readyState === 'complete'")?;
-        // Sign in inside browser context so os_session cookie is held by client-kernel.js.
-        let login_ok = opage.evaluate_async(&format!(
-            r#"(async () => {{
-                const r = await fetch('/api/cloud-auth/login', {{
-                    method: 'POST',
-                    headers: {{ 'Content-Type': 'application/json', 'CF-Connecting-IP': {ip} }},
-                    body: JSON.stringify({{ username: 'root', password: {pw} }}),
-                }});
-                return r.ok;
-            }})()"#,
-            ip = json!(format!("e2e-orphan-{}", unique_suffix())),
-            pw = json!(password)
-        ))?;
-        ensure(login_ok == true, "orphan test cloud-auth login failed")?;
+        // Sign in inside browser context via PQC challenge auth so os_session cookie is held by client-kernel.js.
+        let login_res = browser_cloud_login(&opage, "root", &password)?;
+        ensure(
+            login_res["ok"] == true,
+            "orphan test cloud-auth login failed",
+        )?;
 
         // Attach a dedicated client-kernel worker and run setsid + reexec + scope-end revocation.
         let result = opage.evaluate_async(
@@ -2978,21 +3001,10 @@ fn svc_lifecycle_policies(ctx: &SuiteContext<'_>) -> Result<()> {
             "Restart Machine must not be shown to non-root local user",
         )?;
 
-        // Sign in to Cloud as root and reload /login -> Continue with Cloud (root) enabled,
+        // Sign in to Cloud as root via PQC challenge auth and reload /login -> Continue with Cloud (root) enabled,
         // yet Restart Machine stays absent because Cloud root alone is NOT local root!
-        let cloud_ok = lpage.evaluate_async(&format!(
-            r#"(async () => {{
-                const r = await fetch('/api/cloud-auth/login', {{
-                    method: 'POST',
-                    headers: {{ 'Content-Type': 'application/json', 'CF-Connecting-IP': {ip} }},
-                    body: JSON.stringify({{ username: 'root', password: {pw} }}),
-                }});
-                return r.ok;
-            }})()"#,
-            ip = json!(format!("e2e-login-{}", unique_suffix())),
-            pw = json!(password)
-        ))?;
-        ensure(cloud_ok == true, "/login cloud root sign-in failed")?;
+        let cloud_res = browser_cloud_login(&lpage, "root", &password)?;
+        ensure(cloud_res["ok"] == true, "/login cloud root sign-in failed")?;
         lpage.reload()?;
         lpage.wait_for(READY, POLL, &has_btn("Continue with Cloud (root)"))?;
         ensure(
@@ -4450,20 +4462,9 @@ fn svc_wasi_runtime(ctx: &SuiteContext<'_>) -> Result<()> {
             upage.navigate(&format!("{url}/login"))?;
             upage.wait_for(READY, POLL, "document.readyState === 'complete'")?;
 
-            // Authenticate browser context as Cloud root so client-kernel mounts CloudFs for sender.
-            let ok_login = upage.evaluate_async(&format!(
-                r#"(async () => {{
-                    const r = await fetch('/api/cloud-auth/login', {{
-                        method: 'POST',
-                        headers: {{ 'Content-Type': 'application/json', 'CF-Connecting-IP': {ip} }},
-                        body: JSON.stringify({{ username: 'root', password: {pw} }}),
-                    }});
-                    return r.ok;
-                }})()"#,
-                ip = json!(format!("e2e-u10-{}", unique_suffix())),
-                pw = json!(password)
-            ))?;
-            ensure(ok_login == true, "U-10 page cloud login failed")?;
+            // Authenticate browser context as Cloud root via PQC challenge auth so client-kernel mounts CloudFs for sender.
+            let ok_login = browser_cloud_login(&upage, "root", &password)?;
+            ensure(ok_login["ok"] == true, "U-10 page cloud login failed")?;
 
             let sock_path = format!("/run/u10-{}.sock", unique_suffix());
             let srv_b64 = STANDARD.encode(build_u10_sender_wasm(&secret1_mnt, &sock_path));

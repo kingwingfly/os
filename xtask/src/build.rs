@@ -57,6 +57,8 @@ const EXTRA_NATIVE_ARTIFACTS: &[&str] = &[
     "client_kernel_bg.wasm",
     "pqc-verify.js",
     "pqc_verify_bg.wasm",
+    "pqc-auth.js",
+    "pqc_auth_bg.wasm",
     "usr/bin/early_init.wasm",
 ];
 

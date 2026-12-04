@@ -1,12 +1,13 @@
 //! Zero-dependency HTTP/1.1 client (with cookie jar and streaming/aborted PUT),
-//! RFC 6455 WebSocket client, and Ed25519 JWT/JWK helpers over `std::net::TcpStream`.
+//! RFC 6455 WebSocket client, and RFC 9964 ML-DSA-87 (+ RS256 test fixture) JWT/JWK helpers
+//! over `std::net::TcpStream`.
 use super::{CdpError, Result};
 use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -1161,60 +1162,256 @@ fn decode_data_frame(opcode: u8, payload: Vec<u8>) -> Result<WsFrame> {
     }
 }
 
-/// Sign an EdDSA (Ed25519) compact JWS (`<b64url(header)>.<b64url(claims)>.<b64url(sig)>`).
-pub fn sign_ed25519_jwt(
-    secret_key_bytes: &[u8; 32],
+/// Generate a fresh client-side RFC 9964 Service Account PQC keypair (`ML-DSA-87` + `ML-KEM-1024`).
+pub fn generate_ml_dsa_87_sa_keypair() -> Result<pqc_auth::SaGeneratedKeypair> {
+    pqc_auth::generate_sa_keypair().map_err(CdpError::Message)
+}
+
+/// Build an RFC 9964 `AKP` / `ML-DSA-87` public JWK from a 32-byte ML-DSA-87 seed.
+///
+/// When `kid_override` is `None`, computes the canonical 96-hex SHA-384 `kid` via
+/// `pqc_auth::sa_key_id_hex`.
+pub fn ml_dsa_87_public_jwk(seed: &[u8; 32], kid_override: Option<&str>) -> Value {
+    let pub_bytes = pqc_auth::ml_dsa_87_public_from_seed(seed);
+    let kid = kid_override
+        .map(str::to_owned)
+        .unwrap_or_else(|| pqc_auth::sa_key_id_hex(&pub_bytes));
+    json!({
+        "kty": pqc_auth::SA_JWK_KTY,
+        "alg": pqc_auth::SA_JWK_ALG,
+        "kid": kid,
+        "pub": URL_SAFE_NO_PAD.encode(pub_bytes),
+    })
+}
+
+/// Sign an RFC 9964 ML-DSA-87 compact JWS (`<b64url(header)>.<b64url(claims)>.<b64url(sig)>`)
+/// using **EMPTY FIPS 204 context `b""`**.
+pub fn sign_ml_dsa_87_jwt(
+    seed: &[u8; 32],
     header_json: &Value,
     claims_json: &Value,
-) -> String {
-    let header_bytes = serde_json::to_vec(header_json).expect("serializable JWT header JSON");
-    let claims_bytes = serde_json::to_vec(claims_json).expect("serializable JWT claims JSON");
+) -> Result<String> {
+    let header_bytes = serde_json::to_vec(header_json)
+        .map_err(|e| CdpError::Message(format!("serialize JWT header JSON: {e}")))?;
+    let claims_bytes = serde_json::to_vec(claims_json)
+        .map_err(|e| CdpError::Message(format!("serialize JWT claims JSON: {e}")))?;
+    let protected_b64 = URL_SAFE_NO_PAD.encode(&header_bytes);
+    let payload_b64 = URL_SAFE_NO_PAD.encode(&claims_bytes);
+    let priv_b64 = URL_SAFE_NO_PAD.encode(seed);
+    let sig_b64 = pqc_auth::sign_jws_ml_dsa_87(&priv_b64, &protected_b64, &payload_b64)
+        .map_err(CdpError::Message)?;
+    Ok(format!("{protected_b64}.{payload_b64}.{sig_b64}"))
+}
+
+/// Sign an RFC 9964 compact ML-DSA-87 JWT directly from a client-generated [`pqc_auth::SaPrivateJwk`].
+pub fn sign_ml_dsa_87_jwt_from_jwk(
+    private_jwk: &pqc_auth::SaPrivateJwk,
+    claims_json: &Value,
+) -> Result<String> {
+    let payload_str = serde_json::to_string(claims_json)
+        .map_err(|e| CdpError::Message(format!("serialize JWT claims JSON: {e}")))?;
+    pqc_auth::sign_sa_jwt(private_jwk, &payload_str).map_err(CdpError::Message)
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic E2E-Only RSA-2048 (RS256) OIDC Test Fixture (Zero Extra Crates)
+// Used strictly to verify Worker OIDC `allow_classical_rsa: false` rejection vs
+// explicit `allow_classical_rsa: true` opt-in. Never used in production paths.
+// ---------------------------------------------------------------------------
+
+const TEST_RSA_2048_N_B64: &str = "q-QiTP03sWaocjFeglsL6dv3a7HRcVqMHdUQGEwaCyufYrLTo4tYXB1k0NMBbbZ6C3xPyhHhQ6Yl3F0llUMfdG5Y_hfZidjcSRDDjIgwmHFvcos6vOJq0Yw3E7H2pjzYUqYoAkruqWcpy5CqdVjwCSfKghm_zi40BxWPBKSUnNyhCFiQsLrmVIM7OCi2yT8IM9pO0Vufimzbf8WTyPuBj1-Mkiq8ZHgTudi5YYB_4_qWN1m8EAgKQjWH0ILjzGEJW2skq1Uf7LE3_X1YtizuyE0CBSGfwfxeN4AhgZCRfhFEtdLw71Y5Cu3QzL4FKBSknC7JR60hdQXKyeY0gs9Ajw";
+const TEST_RSA_2048_E_B64: &str = "AQAB";
+const TEST_RSA_2048_D_B64: &str = "NSNdhzdwlCMMR-EDOoEy-aTKpDxgZw566m4Hf7tnAbUGnNhznMdjFXbwx62zb1tN92cCs5E7dlJSugEBsVcCzleeo050La0gzGWmTjd77mSC84IfMm08YHNcQ3ZsrY95wHMlQzAu_6eowAmE6KoJ6oqmi_mx1edqphYAFItcdfEsekcxZL7V_OtLF7VrLM7KiBqbKCdqTMF9JiJwJWbMfgqku-g8-PMYdnEuHYCVtXpF3GM5mc5ATPSXIHtyqD5XV3iw3h1bj7Pst8uZsBmBNUZa6xDtV1YNHxY6dHHPsRzZ91CFz0N2QBmBxsCoCaMj4WWQW0eRmfrNl_YMGactgQ";
+
+type U2048 = [u64; 32];
+
+fn u2048_from_be_bytes(bytes: &[u8]) -> Result<U2048> {
+    if bytes.len() > 256 {
+        return Err(CdpError::Message(format!(
+            "RSA integer exceeds 2048 bits ({} bytes)",
+            bytes.len()
+        )));
+    }
+    let mut padded = [0u8; 256];
+    padded[256 - bytes.len()..].copy_from_slice(bytes);
+    let mut limbs = [0u64; 32];
+    for (i, chunk) in padded.as_chunks::<8>().0.iter().rev().enumerate() {
+        limbs[i] = u64::from_be_bytes(*chunk);
+    }
+    Ok(limbs)
+}
+
+fn u2048_to_be_bytes(a: &U2048) -> [u8; 256] {
+    let mut out = [0u8; 256];
+    for (i, &limb) in a.iter().rev().enumerate() {
+        out[i * 8..(i + 1) * 8].copy_from_slice(&limb.to_be_bytes());
+    }
+    out
+}
+
+fn u2048_gte(a: &U2048, b: &U2048) -> bool {
+    for i in (0..32).rev() {
+        if a[i] != b[i] {
+            return a[i] > b[i];
+        }
+    }
+    true
+}
+
+fn u2048_sub_assign(a: &mut U2048, b: &U2048) {
+    let mut borrow = 0u128;
+    for i in 0..32 {
+        let rhs = (b[i] as u128) + borrow;
+        if (a[i] as u128) >= rhs {
+            a[i] = ((a[i] as u128) - rhs) as u64;
+            borrow = 0;
+        } else {
+            a[i] = (((a[i] as u128) + (1u128 << 64)) - rhs) as u64;
+            borrow = 1;
+        }
+    }
+}
+
+fn u2048_double_mod(a: &mut U2048, m: &U2048) {
+    let mut carry = 0u64;
+    for limb in a.iter_mut() {
+        let next_carry = *limb >> 63;
+        *limb = (*limb << 1) | carry;
+        carry = next_carry;
+    }
+    if carry != 0 || u2048_gte(a, m) {
+        u2048_sub_assign(a, m);
+    }
+}
+
+fn u2048_mont_n0_prime(m0: u64) -> u64 {
+    let mut inv = 1u64;
+    for _ in 0..6 {
+        inv = inv.wrapping_mul(2u64.wrapping_sub(m0.wrapping_mul(inv)));
+    }
+    inv.wrapping_neg()
+}
+
+fn u2048_mont_mul(a: &U2048, b: &U2048, m: &U2048, n0_prime: u64) -> U2048 {
+    let mut t = [0u64; 34];
+    for &ai_u64 in a.iter() {
+        let ai = ai_u64 as u128;
+        let mut carry = 0u128;
+        for j in 0..32 {
+            let prod = (t[j] as u128) + ai * (b[j] as u128) + carry;
+            t[j] = prod as u64;
+            carry = prod >> 64;
+        }
+        let sum = (t[32] as u128) + carry;
+        t[32] = sum as u64;
+        t[33] = (sum >> 64) as u64;
+
+        let q = t[0].wrapping_mul(n0_prime) as u128;
+        let mut carry = ((t[0] as u128) + q * (m[0] as u128)) >> 64;
+        for j in 1..32 {
+            let prod = (t[j] as u128) + q * (m[j] as u128) + carry;
+            t[j - 1] = prod as u64;
+            carry = prod >> 64;
+        }
+        let sum = (t[32] as u128) + carry;
+        t[31] = sum as u64;
+        t[32] = t[33] + ((sum >> 64) as u64);
+        t[33] = 0;
+    }
+    let mut res = [0u64; 32];
+    res.copy_from_slice(&t[..32]);
+    if t[32] != 0 || u2048_gte(&res, m) {
+        u2048_sub_assign(&mut res, m);
+    }
+    res
+}
+
+fn u2048_modpow(base: &U2048, exp: &U2048, m: &U2048) -> U2048 {
+    let n0_prime = u2048_mont_n0_prime(m[0]);
+    let mut r2 = [0u64; 32];
+    r2[0] = 1;
+    for _ in 0..4096 {
+        u2048_double_mod(&mut r2, m);
+    }
+    let mut one = [0u64; 32];
+    one[0] = 1;
+    let mut acc = u2048_mont_mul(&one, &r2, m, n0_prime);
+    let mut cur = u2048_mont_mul(base, &r2, m, n0_prime);
+    for &limb in exp.iter() {
+        for bit in 0..64 {
+            if ((limb >> bit) & 1) == 1 {
+                acc = u2048_mont_mul(&acc, &cur, m, n0_prime);
+            }
+            cur = u2048_mont_mul(&cur, &cur, m, n0_prime);
+        }
+    }
+    u2048_mont_mul(&acc, &one, m, n0_prime)
+}
+
+/// Build the static RSA-2048 public JWK test fixture for OIDC `allow_classical_rsa` E2E tests.
+pub fn rsa_test_public_jwk(kid: &str) -> Value {
+    json!({
+        "kty": "RSA",
+        "alg": "RS256",
+        "use": "sig",
+        "kid": kid,
+        "n": TEST_RSA_2048_N_B64,
+        "e": TEST_RSA_2048_E_B64,
+    })
+}
+
+/// Sign an `RS256` (RSASSA-PKCS1-v1_5 + SHA-256) compact JWT using the deterministic
+/// E2E-only RSA-2048 test key fixture.
+pub fn sign_rs256_test_jwt(kid: &str, claims_json: &Value) -> Result<String> {
+    let header_bytes = serde_json::to_vec(&json!({
+        "alg": "RS256",
+        "typ": "JWT",
+        "kid": kid,
+    }))
+    .map_err(|e| CdpError::Message(format!("serialize RS256 header: {e}")))?;
+    let claims_bytes = serde_json::to_vec(claims_json)
+        .map_err(|e| CdpError::Message(format!("serialize RS256 claims: {e}")))?;
     let signing_input = format!(
         "{}.{}",
         URL_SAFE_NO_PAD.encode(&header_bytes),
         URL_SAFE_NO_PAD.encode(&claims_bytes)
     );
-    let signing_key = SigningKey::from_bytes(secret_key_bytes);
-    let sig = signing_key.sign(signing_input.as_bytes());
-    format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
-}
+    let digest = Sha256::digest(signing_input.as_bytes());
+    // RFC 8017 §9.2 DigestInfo prefix for SHA-256 (19 bytes)
+    const SHA256_PREFIX: [u8; 19] = [
+        0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+        0x01, 0x05, 0x00, 0x04, 0x20,
+    ];
+    let mut em = [0xffu8; 256];
+    em[0] = 0x00;
+    em[1] = 0x01;
+    let t_start = 256 - (SHA256_PREFIX.len() + digest.len());
+    em[t_start - 1] = 0x00;
+    em[t_start..t_start + SHA256_PREFIX.len()].copy_from_slice(&SHA256_PREFIX);
+    em[t_start + SHA256_PREFIX.len()..].copy_from_slice(&digest);
 
-/// Extract the 32-byte Ed25519 seed (`d`) from a private OKP JWK and sign a JWT.
-pub fn sign_ed25519_jwt_from_jwk(
-    private_jwk: &Value,
-    header_json: &Value,
-    claims_json: &Value,
-) -> Result<String> {
-    let d = private_jwk["d"]
-        .as_str()
-        .ok_or_else(|| CdpError::Message("private JWK missing 'd' field".into()))?;
-    let raw = URL_SAFE_NO_PAD
-        .decode(d)
-        .map_err(|e| CdpError::Message(format!("invalid base64url in JWK 'd': {e}")))?;
-    let seed: [u8; 32] = raw.try_into().map_err(|v: Vec<u8>| {
-        CdpError::Message(format!("expected 32-byte Ed25519 seed, got {}", v.len()))
-    })?;
-    Ok(sign_ed25519_jwt(&seed, header_json, claims_json))
-}
-
-/// Build an OKP/Ed25519 public JWK matching WebCrypto / Worker OIDC & Service Account JWKS format.
-pub fn ed25519_public_jwk(secret_key_bytes: &[u8; 32], kid: &str) -> Value {
-    let signing_key = SigningKey::from_bytes(secret_key_bytes);
-    let pub_bytes = signing_key.verifying_key().to_bytes();
-    json!({
-        "kty": "OKP",
-        "crv": "Ed25519",
-        "x": URL_SAFE_NO_PAD.encode(pub_bytes),
-        "kid": kid,
-        "alg": "EdDSA",
-        "use": "sig",
-    })
+    let n = u2048_from_be_bytes(
+        &URL_SAFE_NO_PAD
+            .decode(TEST_RSA_2048_N_B64)
+            .map_err(|e| CdpError::Message(format!("decode test RSA n: {e}")))?,
+    )?;
+    let d = u2048_from_be_bytes(
+        &URL_SAFE_NO_PAD
+            .decode(TEST_RSA_2048_D_B64)
+            .map_err(|e| CdpError::Message(format!("decode test RSA d: {e}")))?,
+    )?;
+    let m = u2048_from_be_bytes(&em)?;
+    let s = u2048_modpow(&m, &d, &n);
+    let sig_bytes = u2048_to_be_bytes(&s);
+    Ok(format!(
+        "{signing_input}.{}",
+        URL_SAFE_NO_PAD.encode(sig_bytes)
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -1228,47 +1425,64 @@ mod tests {
     }
 
     #[test]
-    fn ed25519_jwt_and_public_jwk_verify_roundtrip() {
-        let seed = [0x42u8; 32];
-        let jwk = ed25519_public_jwk(&seed, "key-1");
-        assert_eq!(jwk["kty"], "OKP");
-        assert_eq!(jwk["crv"], "Ed25519");
-        assert_eq!(jwk["kid"], "key-1");
-        assert_eq!(jwk["alg"], "EdDSA");
-        assert_eq!(jwk["use"], "sig");
-        let x_bytes: [u8; 32] = URL_SAFE_NO_PAD
-            .decode(jwk["x"].as_str().unwrap())
-            .unwrap()
-            .try_into()
-            .unwrap();
-        let vk = VerifyingKey::from_bytes(&x_bytes).unwrap();
+    fn ml_dsa_87_rfc9964_jwt_and_public_jwk_verify_roundtrip() {
+        let kp = generate_ml_dsa_87_sa_keypair().unwrap();
+        assert_eq!(kp.public_jwk.kty, "AKP");
+        assert_eq!(kp.public_jwk.alg, "ML-DSA-87");
+        assert_eq!(kp.kid.len(), 96);
 
-        let header = json!({"alg": "EdDSA", "typ": "JWT", "kid": "key-1"});
-        let claims = json!({"iss": "sa:org:bot", "sub": "sa:org:bot", "aud": "os-cloud", "exp": 2_000_000_000u64});
-        let jwt = sign_ed25519_jwt(&seed, &header, &claims);
+        let claims = json!({
+            "iss": "ci@org.sa.os",
+            "sub": "ci@org.sa.os",
+            "aud": "os-cloud",
+            "exp": 2_000_000_000u64,
+        });
+        let jwt = sign_ml_dsa_87_jwt_from_jwk(&kp.private_jwk, &claims).unwrap();
         let parts: Vec<_> = jwt.split('.').collect();
         assert_eq!(parts.len(), 3);
         let signing_input = format!("{}.{}", parts[0], parts[1]);
-        let sig_bytes: [u8; 64] = URL_SAFE_NO_PAD
-            .decode(parts[2])
-            .unwrap()
-            .try_into()
-            .unwrap();
-        vk.verify(signing_input.as_bytes(), &Signature::from_bytes(&sig_bytes))
-            .unwrap();
+        assert!(pqc_auth::verify_jws_ml_dsa_87(
+            &kp.public_jwk.pub_b64,
+            &signing_input,
+            parts[2]
+        ));
 
-        let priv_jwk = json!({
-            "kty": "OKP",
-            "crv": "Ed25519",
-            "x": jwk["x"],
-            "d": URL_SAFE_NO_PAD.encode(seed),
-            "kid": "key-1",
-            "alg": "EdDSA"
-        });
-        assert_eq!(
-            sign_ed25519_jwt_from_jwk(&priv_jwk, &header, &claims).unwrap(),
-            jwt
-        );
+        let seed = [0x42u8; 32];
+        let jwk = ml_dsa_87_public_jwk(&seed, Some("idp-k1"));
+        assert_eq!(jwk["kty"], "AKP");
+        assert_eq!(jwk["alg"], "ML-DSA-87");
+        assert_eq!(jwk["kid"], "idp-k1");
+        let header = json!({ "alg": "ML-DSA-87", "typ": "JWT", "kid": "idp-k1" });
+        let jwt2 = sign_ml_dsa_87_jwt(&seed, &header, &claims).unwrap();
+        let parts2: Vec<_> = jwt2.split('.').collect();
+        assert!(pqc_auth::verify_jws_ml_dsa_87(
+            jwk["pub"].as_str().unwrap(),
+            &format!("{}.{}", parts2[0], parts2[1]),
+            parts2[2]
+        ));
+    }
+
+    #[test]
+    fn rs256_test_fixture_roundtrips_under_public_exponent() {
+        let jwk = rsa_test_public_jwk("rsa-test-1");
+        assert_eq!(jwk["kty"], "RSA");
+        assert_eq!(jwk["alg"], "RS256");
+        let claims = json!({ "iss": "https://rsa.example", "sub": "u1", "exp": 2_000_000_000u64 });
+        let jwt = sign_rs256_test_jwt("rsa-test-1", &claims).unwrap();
+        let parts: Vec<_> = jwt.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        let sig_bytes = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
+        assert_eq!(sig_bytes.len(), 256);
+
+        let n = u2048_from_be_bytes(&URL_SAFE_NO_PAD.decode(TEST_RSA_2048_N_B64).unwrap()).unwrap();
+        let e = u2048_from_be_bytes(&URL_SAFE_NO_PAD.decode(TEST_RSA_2048_E_B64).unwrap()).unwrap();
+        let s = u2048_from_be_bytes(&sig_bytes).unwrap();
+        let recovered = u2048_to_be_bytes(&u2048_modpow(&s, &e, &n));
+        let signing_input = format!("{}.{}", parts[0], parts[1]);
+        let digest = Sha256::digest(signing_input.as_bytes());
+        assert_eq!(recovered[0], 0x00);
+        assert_eq!(recovered[1], 0x01);
+        assert_eq!(&recovered[256 - 32..], digest.as_slice());
     }
 
     #[test]

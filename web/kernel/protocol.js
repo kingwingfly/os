@@ -191,3 +191,36 @@ export async function hostAdapterHello(versions = [VERSION], boundary = 'host-ad
 export async function kernelCall(type, args, transfer) {
   return kernelPort().request(type, args, transfer);
 }
+
+// Vault custody RPCs: keep the unwrapped 96-byte UserSecretBundle strictly inside the
+// dedicated client-kernel Worker realm (main thread buffer is transferred/neutered on send).
+export async function vaultSetBundle(
+  { userId, keyVersion, mlKem1024PkB64, mlDsa87PkB64, bundleBytes },
+  port = kernelPort(),
+) {
+  if (!(bundleBytes instanceof Uint8Array) || bundleBytes.byteLength !== 96) {
+    throw new TypeError('vaultSetBundle requires a 96-byte Uint8Array UserSecretBundle.');
+  }
+  const owned = new Uint8Array(96);
+  owned.set(bundleBytes);
+  bundleBytes.fill(0);
+  return port.request(
+    'vault_set_bundle',
+    {
+      userId: String(userId ?? ''),
+      keyVersion: Number(keyVersion ?? 1),
+      mlKem1024PkB64: String(mlKem1024PkB64 ?? ''),
+      mlDsa87PkB64: String(mlDsa87PkB64 ?? ''),
+      bundleBytes: owned,
+    },
+    [owned.buffer],
+  );
+}
+
+export async function vaultStatus(port = kernelPort()) {
+  return port.request('vault_status', {});
+}
+
+export async function vaultLock(port = kernelPort()) {
+  return port.request('vault_lock', {});
+}

@@ -8,6 +8,7 @@ import { createHostMediaBroker } from './media-broker.js';
 import { inspectFaststart } from '../faststart.mjs';
 import { uploadFile, Cancelled } from '../upload.mjs';
 import { savedSourceStore } from '../kernel/source-registry.js';
+import { isStrictVolatileMode } from '../pqc-auth-client.js';
 
 const FILES_SAVED_KEY = 'os-files';
 const SEAT_ID = 'seat0';
@@ -49,7 +50,14 @@ async function faststartWarning(file) {
 
 const $ = id => document.getElementById(id);
 
-export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudSignIn, onCloudSignOut } = {}) {
+export function installDesktopCompatBridge({
+  onSessionEnded,
+  onChanged,
+  onCloudSignIn,
+  onCloudSignOut,
+  onCreateSaKey,
+  onVaultAction,
+} = {}) {
   let callbacks = {};
   let port = null;
   let adapter = null;
@@ -567,9 +575,10 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
   }
 
   async function gatherAccountPortalState(cloudOverride = null) {
-    const [boot, cloudRaw] = await Promise.all([
+    const [boot, cloudRaw, vaultRaw] = await Promise.all([
       kernelCall('boot_status').catch(() => null),
       cloudOverride ? Promise.resolve(cloudOverride) : kernelCall('cloud_status').catch(() => null),
+      kernelCall('vault_status').catch(() => null),
     ]);
     const acct = boot?.account ?? {};
     const root = boot?.mounted_root ?? {};
@@ -587,16 +596,25 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
     const rawScope = cloudRaw?.scope ?? {};
     const signedIn = Boolean(cloudRaw?.signed_in);
     let context = null;
+    let authStatus = null;
     if (signedIn) {
-      try {
-        const res = await fetch('/api/cloud/context');
-        if (res.ok) {
-          const parsed = await res.json();
+      const [ctxRes, authRes] = await Promise.all([
+        fetch('/api/cloud/context').catch(() => null),
+        fetch('/api/cloud-auth/status', { cache: 'no-store' }).catch(() => null),
+      ]);
+      if (ctxRes?.ok) {
+        try {
+          const parsed = await ctxRes.json();
           if (parsed && typeof parsed === 'object' && parsed.signed_in) {
             context = parsed;
           }
-        }
-      } catch { /* offline or unavailable */ }
+        } catch { /* ignore */ }
+      }
+      if (authRes?.ok) {
+        try {
+          authStatus = await authRes.json();
+        } catch { /* ignore */ }
+      }
     }
     const bootPref = null;
     const cloud = {
@@ -629,6 +647,11 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
       },
       cloud_mount_active: Boolean(cloudRaw?.cloud_mounted),
       attached_devices: Array.isArray(cloudRaw?.attached_devices) ? cloudRaw.attached_devices.map(String) : [],
+      ...(typeof authStatus?.user_id === 'string' ? { user_id: authStatus.user_id } : {}),
+      ...(typeof authStatus?.key_version === 'number' ? { key_version: authStatus.key_version } : {}),
+      keyless: Boolean(authStatus?.keyless),
+      vault_unlocked: Boolean(vaultRaw?.unlocked),
+      strict_volatile: isStrictVolatileMode(),
       ...(context ? { context } : {}),
       ...(bootPref ? { boot_pref: bootPref } : {}),
     };
@@ -880,6 +903,57 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
       if (action.action === 'open_mounts') {
         void openMounts(action.tab || 'mounted');
         await sendOutcome({ status: 'action_done', notice: null });
+        return;
+      }
+      if (action.action === 'create_sa_key') {
+        if (typeof onCreateSaKey !== 'function') {
+          await sendOutcome({ status: 'error', errno: 'ENOSYS', detail: 'PQC Service Account key generation is unavailable.' });
+          return;
+        }
+        try {
+          const result = await onCreateSaKey(action);
+          if (sessionStale()) {
+            await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
+            return;
+          }
+          await sendOutcome({
+            status: 'action_done',
+            notice: result?.notice ?? 'Generated ML-DSA-87 + ML-KEM-1024 Service Account key.',
+          });
+        } catch (err) {
+          await sendOutcome({
+            status: 'error',
+            errno: normalizeErrno(err?.errno),
+            detail: String(err?.message ?? err?.detail ?? err),
+          });
+        }
+        return;
+      }
+      if (action.action === 'vault_action') {
+        if (typeof onVaultAction !== 'function') {
+          await sendOutcome({ status: 'error', errno: 'ENOSYS', detail: 'PQC vault custody actions are unavailable.' });
+          return;
+        }
+        try {
+          const result = await onVaultAction(action);
+          if (sessionStale()) {
+            await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
+            return;
+          }
+          const { local, cloud } = await gatherAccountPortalState();
+          await sendOutcome({
+            status: 'state',
+            local,
+            cloud,
+            notice: result?.notice ?? 'Vault custody updated.',
+          });
+        } catch (err) {
+          await sendOutcome({
+            status: 'error',
+            errno: normalizeErrno(err?.errno),
+            detail: String(err?.message ?? err?.detail ?? err),
+          });
+        }
         return;
       }
       await sendOutcome({ status: 'error', errno: 'EOPNOTSUPP', detail: 'Unsupported account portal action.' });

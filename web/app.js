@@ -3,7 +3,25 @@ import { installSelectMenus } from './select-menu.js';
 import { inspectFaststart } from './faststart.mjs';
 import { uploadFile, Cancelled } from './upload.mjs';
 import { exec, closeConsole, grantConsole, revokeConsole, attachConsole, loginSession, configureSeatSharing, configureLoginServices, startLoginServices, signalLoginServices, endLoginSession, restartLoginSession, rebootMachine, machineInit, seatStatus, setSeatActive, bootStatus, bootMenuInspect, closeCleanRoot, cloudStatus, cloudSignInKernel, cloudSignOutKernel, revokeCloudTokensOnly, attachCloudSysroot, overlayDebugState } from './kernel/page.js';
-import { kernelCall, kernelPort } from './kernel/protocol.js';
+import { kernelCall, kernelPort, vaultStatus, vaultLock } from './kernel/protocol.js';
+import {
+  pqcCloudStatus,
+  pqcCloudLogin,
+  pqcCloudRegister,
+  pqcBootstrapRoot,
+  pqcEnrollVault,
+  pqcUnlockVault,
+  pqcLockVault,
+  pqcWipeVaultOnLogout,
+  pqcRecoverPassword,
+  pqcChangePassword,
+  pqcRotateIdentity,
+  pqcGenerateSaKeypair,
+  pqcSignSaJwt,
+  restoreVaultOnReload,
+  setStrictVolatileMode,
+  isStrictVolatileMode,
+} from './pqc-auth-client.js';
 import { installConsoleSharing } from './console-sharing.js';
 import { executionSupport } from './kernel/capabilities.js';
 import { installLocalFiles } from './local-files.js';
@@ -21,6 +39,8 @@ const desktopBridge = installDesktopCompatBridge({
   onChanged: () => changed(),
   onCloudSignIn: (username, password, scope) => cloudSignIn(username, password, scope),
   onCloudSignOut: () => cloudSignOut(),
+  onCreateSaKey: action => handleCreateSaKey(action),
+  onVaultAction: action => handleVaultAction(action),
 });
 
 const DEFAULT_CONFIG = {
@@ -112,19 +132,170 @@ function validateExplicitCloudScope(scope) {
   return scope;
 }
 
+function showOneTimeSecretDialog({ kind, title, subtitle, secretText, filename }) {
+  if (typeof document === 'undefined' || !document.body) return;
+  document.querySelector('[data-pqc-secret-modal]')?.remove();
+  const overlay = document.createElement('dialog');
+  overlay.dataset.pqcSecretModal = kind;
+  overlay.setAttribute('aria-label', title);
+  overlay.style.cssText = 'position:fixed;inset:auto 20px 20px auto;z-index:2147483000;max-width:560px;width:calc(100vw - 40px);padding:16px 18px;border:1px solid #444;border-radius:10px;background:#181a1f;color:#f3f4f6;box-shadow:0 16px 40px rgba(0,0,0,0.45);font-family:system-ui,sans-serif;';
+  const heading = document.createElement('h3');
+  heading.textContent = title;
+  heading.style.cssText = 'margin:0 0 6px;font-size:15px;';
+  const desc = document.createElement('p');
+  desc.textContent = subtitle;
+  desc.style.cssText = 'margin:0 0 10px;font-size:12px;color:#b8c0cc;';
+  const pre = document.createElement('pre');
+  pre.dataset.pqcSecretValue = '1';
+  pre.textContent = secretText;
+  pre.style.cssText = 'margin:0 0 12px;padding:10px;max-height:220px;overflow:auto;background:#0e1014;color:#e5e7eb;border-radius:6px;font-size:11px;white-space:pre-wrap;word-break:break-all;';
+  const bar = document.createElement('div');
+  bar.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;';
+  const copyBtn = document.createElement('button');
+  copyBtn.type = 'button';
+  copyBtn.dataset.pqcSecretCopy = '1';
+  copyBtn.textContent = 'Copy';
+  copyBtn.onclick = () => {
+    void navigator.clipboard?.writeText?.(secretText).then(() => { copyBtn.textContent = 'Copied'; }).catch(() => {});
+  };
+  const dlBtn = document.createElement('button');
+  dlBtn.type = 'button';
+  dlBtn.dataset.pqcSecretDownload = '1';
+  dlBtn.textContent = 'Download';
+  dlBtn.onclick = () => {
+    const blob = new Blob([secretText + '\n'], { type: filename.endsWith('.json') ? 'application/json' : 'text/plain' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.dataset.pqcSecretClose = '1';
+  closeBtn.textContent = 'I Saved This — Dismiss';
+  closeBtn.onclick = () => {
+    pre.textContent = '';
+    overlay.remove();
+  };
+  bar.append(copyBtn, dlBtn, closeBtn);
+  overlay.append(heading, desc, pre, bar);
+  document.body.appendChild(overlay);
+  overlay.show();
+}
+
+async function handleCreateSaKey(action) {
+  const orgSlug = String(action?.org_slug || '').trim();
+  const saId = String(action?.sa_id || '').trim();
+  if (!orgSlug || !saId) throw new Error('Organization and service account slug are required.');
+  const kp = await pqcGenerateSaKeypair();
+  const reqBody = {
+    public_jwk: kp.public_jwk,
+    kem_public_key_b64: kp.kem_public_key_b64,
+    ...(action?.label ? { label: String(action.label) } : {}),
+    ...(action?.expires_at != null ? { expires_at: Number(action.expires_at) } : {}),
+  };
+  const resp = await api(
+    `/api/cloud/orgs/${encodeURIComponent(orgSlug)}/service-accounts/${encodeURIComponent(saId)}/keys`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(reqBody),
+    },
+  );
+  const created = await resp.json().catch(() => ({}));
+  const clientSecretDoc = JSON.stringify({
+    org_slug: orgSlug,
+    service_account: saId,
+    kid: kp.kid,
+    private_jwk: kp.private_jwk,
+    kem_public_key_b64: kp.kem_public_key_b64,
+    kem_seed_b64: kp.kem_seed_b64,
+  }, null, 2);
+  showOneTimeSecretDialog({
+    kind: 'sa-key',
+    title: `Service Account PQC Key (${saId})`,
+    subtitle: 'Generated locally in your browser (ML-DSA-87 + ML-KEM-1024). Only public keys were uploaded. Save this private key bundle now — it will not be shown again.',
+    secretText: clientSecretDoc,
+    filename: `${orgSlug}-${saId}-${kp.kid.slice(0, 12)}.pqc-sa-key.json`,
+  });
+  return {
+    key: created?.key ?? { kid: kp.kid },
+    notice: `Created ML-DSA-87 + ML-KEM-1024 key ${kp.kid.slice(0, 16)}… for ${saId} (save private key from dialog).`,
+  };
+}
+
+async function handleVaultAction(action) {
+  const op = String(action?.op || '').trim();
+  const port = kernelPort();
+  const origin = location.origin;
+  if (op === 'lock') {
+    await pqcLockVault({ origin, kernelPort: port, clearServerShare: true });
+    return { notice: 'Vault locked and secret bundle zeroized from kernel memory.' };
+  }
+  if (op === 'set_strict_volatile') {
+    const res = await setStrictVolatileMode(Boolean(action?.enabled), { origin });
+    return {
+      notice: res.strict_volatile
+        ? 'Strict volatile-only mode enabled (server unlock share cleared & IDB wiped).'
+        : 'Reload split-share custody enabled (applies on next vault unlock).',
+    };
+  }
+  if (op === 'unlock') {
+    await pqcUnlockVault(action?.username, action?.password, { origin, kernelPort: port });
+    return { notice: 'Vault unlocked in dedicated kernel Worker memory.' };
+  }
+  if (op === 'enroll_vault') {
+    const enrolled = await pqcEnrollVault(null, action?.password, { origin, kernelPort: port });
+    if (enrolled?.recovery_key_display) {
+      showOneTimeSecretDialog({
+        kind: 'recovery-key',
+        title: 'Save Your Account Recovery Key',
+        subtitle: 'Your zero-knowledge PQC vault is now enrolled. Store this 256-bit recovery key offline — it is shown only once and is required to recover your vault if you forget your passphrase.',
+        secretText: enrolled.recovery_key_display,
+        filename: `os-recovery-key-${enrolled.user_id || 'account'}.txt`,
+      });
+    }
+    return { notice: 'Vault enrolled (ML-KEM-1024 + ML-DSA-87). Save the Recovery Key shown in the dialog.' };
+  }
+  if (op === 'change_password') {
+    await pqcChangePassword(action?.username, action?.password, action?.new_password, { origin, kernelPort: port });
+    return { notice: 'Cloud password updated and user secret bundle re-wrapped.' };
+  }
+  if (op === 'recover') {
+    await pqcRecoverPassword(action?.username, action?.recovery_key, action?.new_password, { origin, kernelPort: port });
+    return { notice: 'Account recovered with new password. Sign in with your new password.' };
+  }
+  if (op === 'rotate_identity') {
+    const res = await pqcRotateIdentity(action?.username, action?.password, action?.recovery_key, { origin, kernelPort: port });
+    return { notice: `Identity keys rotated to key version ${res.new_key_version}.` };
+  }
+  throw new Error(`Unsupported vault action: ${op}`);
+}
+
 async function cloudSignIn(username, password, scope) {
   const checkedScope = validateExplicitCloudScope(scope);
   if (pendingCloudLogout) {
     await flushPendingCloudSignOut().catch(() => {});
   }
-  const response = await api('/api/cloud-auth/login', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username, password }),
-  });
-  const payload = await response.json();
+  const statusBefore = username === 'root'
+    ? await pqcCloudStatus({ origin: location.origin }).catch(() => null)
+    : null;
+  const payload = (username === 'root' && statusBefore?.root_bootstrapped === false)
+    ? await pqcBootstrapRoot(password, { origin: location.origin, kernelPort: kernelPort() })
+    : await pqcCloudLogin(username, password, {
+        origin: location.origin,
+        kernelPort: kernelPort(),
+        autoBootstrapRoot: false,
+      });
   if (typeof payload?.uid !== 'number' || !Number.isInteger(payload.uid) || payload.uid < 0) {
     throw new Error('Cloud login response omitted authenticated numeric uid.');
+  }
+  if (payload?.bootstrapped && payload?.recovery_key_display) {
+    window.dispatchEvent(new CustomEvent('os:pqc-recovery-key', {
+      detail: { user_id: payload.user_id, recovery_key_display: payload.recovery_key_display },
+    }));
   }
   const status = await cloudSignInKernel({
     cloudUser: payload.username ?? payload.user ?? username,
@@ -144,6 +315,7 @@ async function cloudSignIn(username, password, scope) {
 async function cloudSignOut() {
   cloudSignedIn = false;
   desktopBridge.mediaBroker.setCloudSignedIn(false);
+  await pqcWipeVaultOnLogout({ origin: location.origin, kernelPort: kernelPort() }).catch(() => {});
   const status = await cloudSignOutKernel();
   pendingCloudLogout = true;
   try {
@@ -205,6 +377,11 @@ async function syncBootedCloudStatus() {
       cloudSignedIn = true;
       desktopBridge.mediaBroker.setCloudSignedIn(true);
       window.dispatchEvent(new CustomEvent('os:cloud-changed', { detail: st }));
+    }
+    // Attempt silent split-share reload vault unlock into dedicated kernel Worker if session is active.
+    const authSt = await pqcCloudStatus({ origin: location.origin }).catch(() => null);
+    if (authSt?.signed_in && authSt.keyless !== true) {
+      await restoreVaultOnReload({ origin: location.origin, kernelPort: kernelPort() }).catch(() => {});
     }
   } catch { /* ignore */ }
 }
@@ -481,6 +658,22 @@ window.os = {
   cloudSignIn,
   cloudSignOut,
   cloudStatus,
+  pqcCloudLogin: (u, p, opts = {}) => pqcCloudLogin(u, p, { origin: location.origin, kernelPort: kernelPort(), ...opts }),
+  pqcCloudRegister: (u, p, opts = {}) => pqcCloudRegister(u, p, { origin: location.origin, kernelPort: kernelPort(), ...opts }),
+  pqcBootstrapRoot: (s, opts = {}) => pqcBootstrapRoot(s, { origin: location.origin, kernelPort: kernelPort(), ...opts }),
+  pqcEnrollVault: (uid, pw, opts = {}) => pqcEnrollVault(uid, pw, { origin: location.origin, kernelPort: kernelPort(), ...opts }),
+  pqcUnlockVault: (u, pw, opts = {}) => pqcUnlockVault(u, pw, { origin: location.origin, kernelPort: kernelPort(), ...opts }),
+  pqcLockVault: (opts = {}) => pqcLockVault({ origin: location.origin, kernelPort: kernelPort(), ...opts }),
+  pqcRecoverPassword: (u, rk, np, opts = {}) => pqcRecoverPassword(u, rk, np, { origin: location.origin, kernelPort: kernelPort(), ...opts }),
+  pqcChangePassword: (u, op, np, opts = {}) => pqcChangePassword(u, op, np, { origin: location.origin, kernelPort: kernelPort(), ...opts }),
+  pqcRotateIdentity: (u, pw, rk, opts = {}) => pqcRotateIdentity(u, pw, rk, { origin: location.origin, kernelPort: kernelPort(), ...opts }),
+  pqcGenerateSaKeypair,
+  pqcSignSaJwt,
+  restoreVaultOnReload: (opts = {}) => restoreVaultOnReload({ origin: location.origin, kernelPort: kernelPort(), ...opts }),
+  setStrictVolatileMode: (enabled, opts = {}) => setStrictVolatileMode(enabled, { origin: location.origin, ...opts }),
+  isStrictVolatileMode,
+  vaultStatus,
+  vaultLock,
   revokeCloudTokensOnly,
   overlayDebugState,
   shareMount,

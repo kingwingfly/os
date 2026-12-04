@@ -9,6 +9,7 @@
 // Signed-in users and those who load Cloud presets can also boot them or save them to the ESP.
 
 import { onKernelPort, kernelPort } from './kernel/protocol.js';
+import { pqcCloudLogin, pqcBootstrapRoot, pqcCloudStatus } from './pqc-auth-client.js';
 
 import { bootCloudScope, bootVolumeOptions, findBootSysroot, parseBootCmdline } from './kernel/boot-target.js';
 export { bootCloudScope, findBootSysroot, parseBootCmdline };
@@ -316,15 +317,16 @@ export function installStage0BootMenu() {
     statusNote = 'Signing in to Cloud…';
     render();
     try {
-      const res = await fetch('/api/cloud-auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username, password }),
-      });
-      const payload = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(payload?.error || `Cloud sign-in failed (HTTP ${res.status})`);
-      }
+      const status = username === 'root'
+        ? await pqcCloudStatus({ origin: location.origin }).catch(() => null)
+        : null;
+      const payload = (username === 'root' && status?.root_bootstrapped === false)
+        ? await pqcBootstrapRoot(password, { origin: location.origin, kernelPort: kernelPort() })
+        : await pqcCloudLogin(username, password, {
+            origin: location.origin,
+            kernelPort: kernelPort(),
+            autoBootstrapRoot: false,
+          });
       const selectedId = combinedEntries()[selectedIdx]?.id;
       const ctx = await fetchOnlineCloudPresets();
       const entry = combinedEntries()[selectedIdx];
