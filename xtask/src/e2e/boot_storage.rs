@@ -22,7 +22,8 @@ use super::common::{
 };
 use super::suites::Suite;
 use crate::cdp::{
-    CdpError, HttpClient, HttpResponse, OpaqueFrame, Page, Result, server::StaticServer,
+    Browser, BrowserConfig, CdpError, HttpClient, HttpResponse, OpaqueFrame, Page, Result,
+    server::StaticServer,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use os_image::{
@@ -1759,8 +1760,9 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
         )?;
         let origin = server.url();
 
-        let bctx = ctx.browser.new_context()?;
-        let page = bctx.new_page()?;
+        // Dedicated disk-backed profile avoids Chromium's RAM-capped incognito quota.
+        let browser = Browser::launch(BrowserConfig::default())?;
+        let page = browser.new_default_page()?;
         let inst = install_release_v2(&page, &origin, &rel.release_id)?;
         check(
             inst["releaseId"] == rel.release_id
@@ -1771,7 +1773,7 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
 
         // Sever network completely: clear cookies and shut down the loopback HTTP server so
         // outbound network access is physically impossible (ECONNREFUSED on any uncached fetch).
-        bctx.clear_cookies()?;
+        page.clear_cookies()?;
         drop(server);
 
         let boot1 = boot_standalone_console(&page, &format!("{origin}/console.html"))?;
@@ -1973,8 +1975,8 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
         )?;
         let bad_origin = bad_srv.url();
 
-        let bctx = ctx.browser.new_context()?;
-        let page = bctx.new_page()?;
+        let browser = Browser::launch(BrowserConfig::default())?;
+        let page = browser.new_default_page()?;
         install_release_v2(&page, &bad_origin, &bad_rel.release_id)?;
 
         page.navigate(&format!("{bad_origin}/"))?;
@@ -2081,8 +2083,11 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
         );
         let origin = server.url();
 
-        let bctx = ctx.browser.new_context()?;
-        let page = bctx.new_page()?;
+        // Use a dedicated non-incognito disk-backed Chromium profile for multi-generation
+        // upgrades so CacheStorage + OPFS for >= 2 releases stay well within origin quota
+        // (Chromium incognito contexts cap storage in RAM).
+        let browser_a = Browser::launch(BrowserConfig::default())?;
+        let page = browser_a.new_default_page()?;
 
         // 1. Install generation A (seq 1) + verify Stage 1 check alone does NOT mark healthy.
         let inst_a = install_release_v2(&page, &origin, &rel_a.release_id)?;
@@ -2215,21 +2220,21 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
         let _ = close_clean_standalone(&page);
         no_sw_page_exceptions(&page)?;
         drop(page);
-        drop(bctx);
+        drop(browser_a);
 
-        // 3. Fresh incognito context (<= 2 generations per context to stay well within Chromium
-        //    incognito quota): boot healthy generation B (seq 2, trust epoch 2), install
-        //    generation C (seq 3, distinct initramfs) via chained `[v1->v2, v2->v3]` rotation
-        //    (also exercising H5 intermediate-head suffix resumption), sever network, simulate
-        //    crash before PID 1 markBootHealthy -> auto-rollback to healthy generation B!
+        // 3. Fresh non-incognito disk-backed profile: boot healthy generation B (seq 2, trust
+        //    epoch 2), install generation C (seq 3, distinct initramfs) via chained
+        //    `[v1->v2, v2->v3]` rotation (also exercising H5 intermediate-head suffix
+        //    resumption), sever network, simulate crash before PID 1 markBootHealthy ->
+        //    auto-rollback to healthy generation B!
         server.set_route_override(
             "/boot/entries",
             200,
             "application/json; charset=utf-8",
             entries_body(&rel_b.release_id, &trust_v2_json, &trust_v2_bytes, None),
         );
-        let bctx = ctx.browser.new_context()?;
-        let page = bctx.new_page()?;
+        let browser_b = Browser::launch(BrowserConfig::default())?;
+        let page = browser_b.new_default_page()?;
         let inst_b2 = install_release_v2(&page, &origin, &rel_b.release_id)?;
         check(
             inst_b2["active"] == rel_b.release_id && inst_b2["activeBootVerified"] == false,
@@ -2286,7 +2291,7 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
             format!("unexpected state after installing gen-c: {state_c}"),
         )?;
 
-        bctx.clear_cookies()?;
+        page.clear_cookies()?;
         drop(server);
 
         let crashed_c = evaluate_long_async(
