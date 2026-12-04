@@ -52,6 +52,22 @@ pub fn is_lower_hex_sha384(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// Format a BLS/kernel boot version string from an optional 96-lowercase-hex Release v3 digest,
+/// validating the digest before slicing so malformed or non-ASCII values never panic.
+pub fn boot_version_for_generation(generation: Option<&str>) -> Result<String, String> {
+    match generation {
+        None => Ok("2.0.0-os".to_string()),
+        Some(g) => {
+            if !is_lower_hex_sha384(g) {
+                return Err(
+                    "generation must be a 96-character lowercase hex SHA-384 digest".into(),
+                );
+            }
+            Ok(format!("2.0.0-os+{}", &g[..12]))
+        }
+    }
+}
+
 // ============================================================================
 // Multi-Kernel WASM Boot Contract v1 (Pure-PQC SHA-384 + os.kernel.v3)
 // ============================================================================
@@ -78,6 +94,42 @@ pub struct WasmKernelDescriptor {
     pub initramfs_sha384: Option<String>,
     #[serde(default)]
     pub capabilities: Vec<String>,
+}
+
+impl WasmKernelDescriptor {
+    /// Enforce Release v3 artifact binding (H2 / C2): verify that this kernel descriptor binds to
+    /// the exact SHA-384 digest of `client_kernel_bg.wasm` and (when expected) the exact SHA-384
+    /// digest of the full `Kind::Initramfs` image manifest.
+    pub fn validate_release_binding(
+        &self,
+        expected_kernel_sha384: &str,
+        expected_initramfs_sha384: Option<&str>,
+    ) -> Result<(), String> {
+        if self.kind != "os.wasm.kernel" || self.architecture != "wasm32" {
+            return Err("descriptor is not a wasm32 os.wasm.kernel".into());
+        }
+        if !is_lower_hex_sha384(expected_kernel_sha384) {
+            return Err("expected kernel sha384 is invalid".into());
+        }
+        if self.sha384 != expected_kernel_sha384 {
+            return Err(format!(
+                "kernel descriptor sha384 {} does not match release client_kernel_sha384 {}",
+                self.sha384, expected_kernel_sha384
+            ));
+        }
+        if let Some(expected_init) = expected_initramfs_sha384 {
+            if !is_lower_hex_sha384(expected_init) {
+                return Err("expected initramfs sha384 is invalid".into());
+            }
+            if self.initramfs_sha384.as_deref() != Some(expected_init) {
+                return Err(format!(
+                    "kernel descriptor initramfs_sha384 {:?} does not match release initramfs {}",
+                    self.initramfs_sha384, expected_init
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 pub fn default_kernel_descriptor_with_digests(
@@ -1652,6 +1704,41 @@ sr:acme:prod:team     /mnt/team     cloudfs rw,nofail,_netdev              0 0
         let wasm = b"\0asm\x01\x00\x00\x00extra-section";
         let err = parse_kernel_descriptor(wasm).unwrap_err();
         assert!(err.contains("raw WASM"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn kernel_descriptor_release_binding_and_generation_validation() {
+        let k_sha = os_sha256::sha384_hex(b"kernel-wasm");
+        let i_sha = os_sha256::sha384_hex(b"initramfs-img");
+        let other_sha = os_sha256::sha384_hex(b"other-artifact");
+        let desc = default_kernel_descriptor_with_digests("3.0.0", &k_sha, &i_sha);
+
+        desc.validate_release_binding(&k_sha, Some(&i_sha)).unwrap();
+        assert!(desc.validate_release_binding(&other_sha, Some(&i_sha)).is_err());
+        assert!(desc.validate_release_binding(&k_sha, Some(&other_sha)).is_err());
+        assert!(desc.validate_release_binding("not-hex", Some(&i_sha)).is_err());
+
+        let initrd = default_initramfs_descriptor_with_digest("3.0.0", &i_sha);
+        assert!(initrd.validate_release_binding(&i_sha, None).is_err());
+
+        assert_eq!(boot_version_for_generation(None).unwrap(), "2.0.0-os");
+        assert_eq!(
+            boot_version_for_generation(Some(&k_sha)).unwrap(),
+            format!("2.0.0-os+{}", &k_sha[..12])
+        );
+        // Rejects non-ASCII (potential UTF-8 slice panic), uppercase hex, short SHA-256, empty.
+        for bad in [
+            "",
+            &"a".repeat(64),
+            &"A".repeat(96),
+            "éééééééééééééééééééééééééééééééééééééééééééééééé",
+            "0123456789aé",
+        ] {
+            assert!(
+                boot_version_for_generation(Some(bad)).is_err(),
+                "expected error for generation {bad:?}"
+            );
+        }
     }
 
     #[test]

@@ -320,6 +320,60 @@ fn verify_usr_manifest_transformed(
     Ok(())
 }
 
+fn verify_pqc_verify_pins(out: &Path, artifacts: &BTreeMap<String, String>) -> Result<()> {
+    let Some(wasm_sha) = artifacts.get("pqc_verify_bg.wasm") else {
+        return Ok(());
+    };
+    let Some(js_sha) = artifacts.get("pqc-verify.js") else {
+        return Ok(());
+    };
+    for bundle in [
+        "offline-sw.js",
+        "offline-installer.js",
+        "console-window.js",
+        "greeter.js",
+        "shell-session.js",
+    ] {
+        let path = out.join(bundle);
+        if !path.exists() {
+            continue;
+        }
+        let text = fs::read_to_string(&path)?;
+        if !text.contains(wasm_sha.as_str()) {
+            return Err(format!(
+                "{bundle} does not embed compile-time SHA-384 pin for pqc_verify_bg.wasm ({wasm_sha}); rebuild"
+            )
+            .into());
+        }
+        if !text.contains(js_sha.as_str()) {
+            return Err(format!(
+                "{bundle} does not embed compile-time SHA-384 pin for pqc-verify.js ({js_sha}); rebuild"
+            )
+            .into());
+        }
+    }
+    let bridge_path = out.join("bridge.js");
+    if bridge_path.exists() {
+        let mut combined = fs::read_to_string(&bridge_path)?;
+        let chunks_dir = out.join("chunks");
+        if chunks_dir.is_dir() {
+            for entry in fs::read_dir(&chunks_dir)? {
+                let p = entry?.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("js") {
+                    combined.push_str(&fs::read_to_string(&p)?);
+                }
+            }
+        }
+        if !combined.contains(wasm_sha.as_str()) || !combined.contains(js_sha.as_str()) {
+            return Err(format!(
+                "bridge.js (and chunks) does not embed compile-time SHA-384 pins for pqc-verify ({wasm_sha}, {js_sha}); rebuild"
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
 fn verify_native_inventory(
     out: &Path,
     native: &NativeInventory,
@@ -381,6 +435,7 @@ fn verify_native_inventory(
         }
     }
     verify_usr_manifest_transformed(out, &native.transformed_pairs)?;
+    verify_pqc_verify_pins(out, &native.artifacts)?;
     Ok(())
 }
 
@@ -684,6 +739,35 @@ mod tests {
 
         // Verify `verify_build` also rejects tampered files.
         assert!(verify_build(&dir).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b1_rejects_missing_or_mismatched_pqc_verify_compile_time_pins() {
+        let dir = temp_dir("b1-pqc-pins");
+        let record = seed_synthetic_full_build(&dir);
+        let native = record.native.as_ref().unwrap();
+        let wasm_sha = &native.artifacts["pqc_verify_bg.wasm"];
+        let js_sha = &native.artifacts["pqc-verify.js"];
+
+        // Valid pin embedded in offline-sw.js passes.
+        fs::write(
+            dir.join("offline-sw.js"),
+            format!("const W={wasm_sha:?};const J={js_sha:?};"),
+        )
+        .unwrap();
+        let disk = files_sha384(&dir, true).unwrap();
+        verify_native_inventory(&dir, native, Some(&native.producer_inputs), &disk).unwrap();
+
+        // Missing or wrong pin in offline-sw.js fails closed.
+        fs::write(dir.join("offline-sw.js"), "const W=\"0\".repeat(96);").unwrap();
+        let err =
+            verify_native_inventory(&dir, native, Some(&native.producer_inputs), &disk).unwrap_err();
+        assert!(
+            err.to_string().contains("compile-time SHA-384 pin"),
+            "unexpected error: {err}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

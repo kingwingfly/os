@@ -1082,7 +1082,7 @@ test('mounted receive installs without a post-commit read and deletion excludes 
   const k = new wasm.Kernel('cowfs-tools', 'publication');
   const pid = 1;
   const root = 0x7ffffffd;
-  await k.boot_cowfs_root(backend);
+  await k.boot_cowfs_root(backend, undefined, JSON.stringify({ allowUnsignedKernel: true }));
   await wasm.cowfs_format_volume(store, 'staged', 0o755);
   for (const path of ['/tmp/staged', '/tmp/view']) await k.proc_mkdirat(pid, root, path, 0o755);
   await k.sys_mount(pid, 'volume:staged', '/tmp/staged', 'cowfs', 0n, '');
@@ -1142,7 +1142,7 @@ test('kernel pipe transfer, pinned mounts and secondary close retries preserve d
   const k = new wasm.Kernel('cowfs-tools', 'storage-test');
   const pid = 1;
   const rootFd = 0x7ffffffd;
-  const {mounted_root} = JSON.parse(await k.boot_cowfs_root(store));
+  const {mounted_root} = JSON.parse(await k.boot_cowfs_root(store, undefined, JSON.stringify({ allowUnsignedKernel: true })));
   await wasm.cowfs_format_volume(store, 'secondary', 0o755);
   for (const path of ['/tmp/secondary', '/tmp/other', '/tmp/pinned']) {
     await k.proc_mkdirat(pid, rootFd, path, 0o755);

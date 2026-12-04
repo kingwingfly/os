@@ -776,6 +776,7 @@ pub struct Release {
     pub version: u32,
     pub name: String,
     pub loader: LoaderMeta,
+    pub kernel_descriptor_sha384: String,
     pub boot: String,
     pub initramfs: String,
     pub root_template: String,
@@ -806,6 +807,30 @@ impl Release {
         Ok(release)
     }
 
+    /// Extract the effective monotonic release sequence from `self.release_seq` and/or
+    /// `self.provenance["release_seq"]` (strict unsigned decimal). Rejects malformed or
+    /// conflicting values.
+    pub fn effective_release_seq(&self) -> Result<Option<u64>> {
+        let mut seq = self.release_seq;
+        if let Some(raw) = self.provenance.get("release_seq") {
+            require(
+                !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()),
+                "invalid provenance.release_seq",
+            )?;
+            let parsed: u64 = raw
+                .parse()
+                .map_err(|_| Error("out-of-range provenance.release_seq".into()))?;
+            if let Some(existing) = seq {
+                require(
+                    existing == parsed,
+                    "conflicting release_seq and provenance.release_seq",
+                )?;
+            }
+            seq = Some(parsed);
+        }
+        Ok(seq)
+    }
+
     pub fn validate(&self) -> Result<()> {
         require(
             self.format == "os.release" && self.version == RELEASE_VERSION,
@@ -813,7 +838,9 @@ impl Release {
         )?;
         bounded(&self.name, 128)?;
         self.loader.validate()?;
+        unhex::<48>(&self.kernel_descriptor_sha384)?;
         provenance(&self.provenance)?;
+        self.effective_release_seq()?;
         require(
             self.protocol.contains(PROTOCOL) && self.schema.contains(SCHEMA),
             "incompatible authority protocol or state schema",
@@ -827,6 +854,30 @@ impl Release {
             unhex::<48>(id)?;
             require(seen.insert(id), "duplicate release image")?;
         }
+        Ok(())
+    }
+
+    /// Verify that exact `releases/<id>/kernel.json` bytes match `self.kernel_descriptor_sha384`
+    /// and that its `sha384` / `initramfs_sha384` fields bind to `self.loader.client_kernel_sha384`
+    /// and `self.initramfs` (the complete initramfs image manifest digest).
+    pub fn verify_kernel_descriptor_binding(
+        &self,
+        kernel_raw: &[u8],
+        kernel_sha384: &str,
+        initramfs_sha384: Option<&str>,
+    ) -> Result<()> {
+        require(
+            digest(kernel_raw) == self.kernel_descriptor_sha384,
+            "kernel descriptor digest mismatch with release.kernel_descriptor_sha384",
+        )?;
+        require(
+            kernel_sha384 == self.loader.client_kernel_sha384,
+            "kernel descriptor sha384 mismatch with release.loader.client_kernel_sha384",
+        )?;
+        require(
+            initramfs_sha384 == Some(self.initramfs.as_str()),
+            "kernel descriptor initramfs_sha384 mismatch with release.initramfs",
+        )?;
         Ok(())
     }
 
@@ -960,6 +1011,72 @@ pub struct RotationSignatures {
     pub slh: Detached,
 }
 
+/// Wire entry stored in `/boot/trust-rotations.json` and emitted in `/boot/entries`
+/// under `trust_rotations`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TrustRotationRecord {
+    pub payload_b64: String,
+    pub signature: RotationSignatures,
+}
+
+impl TrustRotationRecord {
+    /// Validate structural integrity of a rotation record and return `(raw_payload_bytes, parsed_rotation, next_raw_trust_bytes)`.
+    pub fn validate_and_decode(&self) -> Result<(Vec<u8>, TrustRotation, Vec<u8>)> {
+        let raw_payload = b64url_decode_strict(&self.payload_b64)?;
+        require(
+            raw_payload.len() <= MANIFEST_MAX,
+            "rotation payload too large",
+        )?;
+        let rotation: TrustRotation = parse(&raw_payload)?;
+        require(
+            rotation.format == "os.trust.rotation" && rotation.version == ROTATION_VERSION,
+            "unsupported trust rotation format/version",
+        )?;
+        unhex::<48>(&rotation.previous_trust_sha384)?;
+        require(rotation.epoch >= 2, "rotation epoch must be >= 2")?;
+        require(
+            self.signature.format == "os.rotation-signatures"
+                && self.signature.version == ROTATION_VERSION,
+            "unsupported rotation signatures format/version",
+        )?;
+        require(
+            self.signature.mldsa.format == "os.signature"
+                && self.signature.mldsa.version == SIGNATURE_VERSION
+                && self.signature.mldsa.alg == ALG_ML_DSA_87,
+            "invalid rotation mldsa signature header",
+        )?;
+        unhex::<48>(&self.signature.mldsa.key)?;
+        b64url_decode_exact(&self.signature.mldsa.signature, ML_DSA_87_SIGNATURE_LEN)?;
+        require(
+            self.signature.slh.format == "os.signature"
+                && self.signature.slh.version == SIGNATURE_VERSION
+                && self.signature.slh.alg == ALG_SLH_DSA_SHA2_256S,
+            "invalid rotation slh signature header",
+        )?;
+        unhex::<48>(&self.signature.slh.key)?;
+        b64url_decode_exact(&self.signature.slh.signature, SLH_DSA_SHA2_256S_SIGNATURE_LEN)?;
+
+        let next_raw = b64url_decode_strict(&rotation.trust_b64)?;
+        require(next_raw.len() <= MANIFEST_MAX, "next trust bundle too large")?;
+        let next_trust = Trust::parse(&next_raw)?;
+        require(
+            next_trust.epoch == rotation.epoch,
+            "next trust epoch mismatch",
+        )?;
+        Ok((raw_payload, rotation, next_raw))
+    }
+}
+
+/// Strictly parse and structurally validate a `/boot/trust-rotations.json` array.
+pub fn parse_trust_rotations(bytes: &[u8]) -> Result<Vec<TrustRotationRecord>> {
+    let records: Vec<TrustRotationRecord> = parse(bytes)?;
+    for record in &records {
+        record.validate_and_decode()?;
+    }
+    Ok(records)
+}
+
 fn validate_key_map(
     map: &BTreeMap<String, TrustKeyEntry>,
     required_alg: &str,
@@ -1071,6 +1188,32 @@ impl Trust {
         let (id, entry) = TrustKeyEntry::new(ALG_SLH_DSA_SHA2_256S, pk)?;
         self.root_slh_keys.insert(id.clone(), entry);
         Ok(id)
+    }
+
+    /// Enforce the signed `min_release_seq` floor against `release`.
+    ///
+    /// Computes the effective sequence from `release.release_seq` and/or
+    /// `release.provenance["release_seq"]` (rejecting malformed or conflicting values).
+    /// When `self.min_release_seq > 0`, the release MUST carry an effective sequence
+    /// `>= self.min_release_seq`.
+    pub fn check_release_seq(&self, release: &Release) -> Result<()> {
+        let seq = release.effective_release_seq()?;
+        if self.min_release_seq > 0 {
+            let seq = seq.ok_or_else(|| {
+                Error(format!(
+                    "release missing release_seq (min_release_seq floor is {})",
+                    self.min_release_seq
+                ))
+            })?;
+            require(
+                seq >= self.min_release_seq,
+                &format!(
+                    "release_seq {seq} is below signed min_release_seq floor {}",
+                    self.min_release_seq
+                ),
+            )?;
+        }
+        Ok(())
     }
 
     /// Verify a detached ML-DSA-87 (`os.signature` v3) signature under a single-signature v3 domain

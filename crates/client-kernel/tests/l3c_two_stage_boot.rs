@@ -803,6 +803,8 @@ fn synthetic_release() -> (ReleaseImages, MemoryBlobStore) {
             trust: None,
             kernel_descriptor_raw: None,
             kernel_signature_raw: None,
+            release_binding: None,
+            allow_unsigned_kernel: true,
         },
         store,
     )
@@ -2107,4 +2109,239 @@ fn boot_r3_p1_03_two_stage_boot_uses_independent_esp_bls_and_fails_closed_on_ro_
     let _ = vfs::now_or_never(custom_boot.close_clean_with_prune())
         .unwrap()
         .unwrap();
+}
+
+#[test]
+fn b2_unsigned_boot_without_trust_fails_closed_into_recovery() {
+    let (mut release, blobs) = synthetic_release();
+    release.allow_unsigned_kernel = false;
+    let head = Rc::new(TestHeadStore::new());
+    let pack = Rc::new(TestPackStore::new());
+    let (_tick, clk) = fixed_clock(1_735_000_000);
+
+    let boot = vfs::now_or_never(TwoStageBoot::new_cowfs_root(
+        "inst-unsigned-denied",
+        BootProfile::default(),
+        release,
+        Rc::clone(&head),
+        Rc::clone(&pack),
+        blobs,
+        clk,
+        || "vol-unsigned-denied".to_string(),
+    ))
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(boot.stage(), BootStage::Stage1Recovery);
+    match &boot.status().recovery.as_ref().unwrap().reason {
+        RecoveryReason::IoError { errno, .. } => assert_eq!(errno, "EACCES"),
+        other => panic!("expected EACCES recovery without trust, got {other:?}"),
+    }
+}
+
+#[test]
+fn b2_signed_kernel_descriptor_enforces_c2_binding_and_rejects_unsigned_alt_entry() {
+    let (mut release, blobs) = synthetic_release();
+    let release_seed = [0x77u8; 32];
+    let release_pk = image::mldsa87_public_key_from_seed(&release_seed);
+    let trust = image::Trust {
+        format: "os.trust".to_string(),
+        version: image::TRUST_VERSION,
+        epoch: 1,
+        min_release_seq: 0,
+        root_mldsa_keys: BTreeMap::new(),
+        root_slh_keys: BTreeMap::new(),
+        release_keys: BTreeMap::from([
+            image::TrustKeyEntry::new(image::ALG_ML_DSA_87, &release_pk).unwrap(),
+        ]),
+        revoked: std::collections::BTreeSet::new(),
+    };
+    let kernel_wasm_sha = image::digest(b"signed-client-kernel-wasm-v3");
+    let initramfs_sha = image::digest(b"signed-initramfs-image-manifest-v3");
+    let desc =
+        abi::boot::default_kernel_descriptor_with_digests("3.0.0", &kernel_wasm_sha, &initramfs_sha);
+    let kernel_raw = serde_json::to_vec(&desc).unwrap();
+    let kernel_desc_sha = image::digest(&kernel_raw);
+    let kernel_sig = serde_json::to_vec(
+        &image::sign_mldsa87(
+            image::SIGNING_DOMAIN_KERNEL_V3,
+            &kernel_raw,
+            &release_seed,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let release_json = serde_json::json!({
+        "format": "os.release",
+        "version": 3,
+        "initramfs": initramfs_sha,
+        "kernel_descriptor_sha384": kernel_desc_sha,
+        "loader": { "client_kernel_sha384": kernel_wasm_sha },
+    });
+    let binding = os_client_kernel::linux_boot::ReleaseKernelBinding::from_release_json(
+        &serde_json::to_vec(&release_json).unwrap(),
+    )
+    .unwrap();
+
+    release.trust = Some(trust);
+    release.kernel_descriptor_raw = Some(kernel_raw.clone());
+    release.kernel_signature_raw = Some(kernel_sig.clone());
+    release.release_binding = Some(binding.clone());
+    release.allow_unsigned_kernel = false;
+
+    let head = Rc::new(TestHeadStore::new());
+    let pack = Rc::new(TestPackStore::new());
+    let (_tick, clk) = fixed_clock(1_735_000_000);
+
+    // 1. Valid signed descriptor + C2 release binding boots cleanly to Stage 2 and seeds .sig + initramfs digest.
+    let mut boot1 = vfs::now_or_never(TwoStageBoot::new_cowfs_root(
+        "inst-signed-1",
+        BootProfile::default(),
+        release.clone(),
+        Rc::clone(&head),
+        Rc::clone(&pack),
+        blobs.clone(),
+        Rc::clone(&clk),
+        || "vol-signed-0001".to_string(),
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(boot1.stage(), BootStage::Stage2);
+    assert!(
+        vfs::now_or_never(boot1.stat("/boot/vmlinuz-os-wasm.sig", false))
+            .unwrap()
+            .is_ok()
+    );
+    let initrd_bytes = vfs::now_or_never(boot1.read_file("/boot/initramfs-os.img"))
+        .unwrap()
+        .unwrap();
+    let initrd_desc = abi::boot::parse_kernel_descriptor(&initrd_bytes).unwrap();
+    assert_eq!(initrd_desc.sha384, initramfs_sha);
+    assert_ne!(initrd_desc.sha384, abi::boot::EMPTY_SHA384);
+
+    // 2. Stage an alternate BLS entry pointing at an UNSIGNED copy (no .sig!) + oneshot, reboot -> Stage1Recovery (EACCES).
+    vfs::now_or_never(boot1.write_file_sudo("/boot/vmlinuz-unsigned", &kernel_raw, 0o644))
+        .unwrap()
+        .unwrap();
+    let unsigned_entry =
+        "title Unsigned Custom\nlinux /vmlinuz-unsigned\ninitrd /initramfs-os.img\noptions root=cowfs:UUID=vol-signed-0001 rw\n";
+    vfs::now_or_never(boot1.write_file_sudo(
+        "/boot/loader/entries/os-unsigned.conf",
+        unsigned_entry.as_bytes(),
+        0o644,
+    ))
+    .unwrap()
+    .unwrap();
+    vfs::now_or_never(boot1.write_file_sudo(
+        "/boot/loader/oneshot",
+        b"os-unsigned.conf\n",
+        0o644,
+    ))
+    .unwrap()
+    .unwrap();
+    vfs::now_or_never(boot1.close_clean_with_prune())
+        .unwrap()
+        .unwrap();
+
+    let profile = BootProfile {
+        root: RootSpec::CowFs {
+            volume_uuid: Some("vol-signed-0001".to_string()),
+            writer_mode: BootWriterMode::ForkOnBusy,
+        },
+        ..BootProfile::default()
+    };
+    let rejected = vfs::now_or_never(TwoStageBoot::new_cowfs_root(
+        "inst-signed-reject-unsigned",
+        profile.clone(),
+        release.clone(),
+        Rc::clone(&head),
+        Rc::clone(&pack),
+        blobs.clone(),
+        Rc::clone(&clk),
+        || panic!("must not format"),
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(rejected.stage(), BootStage::Stage1Recovery);
+    match &rejected.status().recovery.as_ref().unwrap().reason {
+        RecoveryReason::IoError { errno, .. } => assert_eq!(errno, "EACCES"),
+        other => panic!("expected EACCES for missing .sig, got {other:?}"),
+    }
+
+    // 3. Re-add matching .sig for the alternate kernel + boot -> Stage 2 succeeds on os-unsigned.conf!
+    // (Wait: oneshot was NOT consumed when verification failed, so adding .sig directly allows the oneshot to boot.)
+    {
+        use vfs::Filesystem as _;
+        let esp = vfs::now_or_never(os_client_kernel::linux_boot::open_or_create_esp(
+            Rc::clone(&head),
+            Rc::clone(&pack),
+            Some("vol-signed-0001"),
+            "3.0.0",
+            cowfs::CowFsConfig::local_browser(Rc::clone(&clk)),
+        ))
+        .unwrap()
+        .unwrap();
+        let cred = vfs::Cred::root();
+        let mut opts = vfs::OpenOptions::new();
+        opts.write(true).create(true);
+        let (_, open) = vfs::now_or_never(esp.fs.create(
+            &cred,
+            &esp.fs.root(),
+            "vmlinuz-unsigned.sig",
+            0o644,
+            &opts,
+        ))
+        .unwrap()
+        .unwrap();
+        vfs::now_or_never(esp.fs.write_at(&open, &kernel_sig, vfs::WriteAt::Offset(0)))
+            .unwrap()
+            .unwrap();
+        vfs::now_or_never(esp.fs.release(&open)).unwrap().unwrap();
+        vfs::now_or_never(esp.fs.commit_tx_group()).unwrap().unwrap();
+        vfs::now_or_never(esp.fs.close_clean()).unwrap().unwrap();
+    }
+
+    let mut boot_alt = vfs::now_or_never(TwoStageBoot::new_cowfs_root(
+        "inst-signed-alt-ok",
+        profile.clone(),
+        release.clone(),
+        Rc::clone(&head),
+        Rc::clone(&pack),
+        blobs.clone(),
+        Rc::clone(&clk),
+        || panic!("must not format"),
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(boot_alt.stage(), BootStage::Stage2);
+    assert_eq!(
+        boot_alt.active_boot_entry().unwrap().entry_id,
+        "os-unsigned.conf"
+    );
+    vfs::now_or_never(boot_alt.close_clean_with_prune())
+        .unwrap()
+        .unwrap();
+
+    // 4. C2 binding mismatch (valid ML-DSA-87 signature, wrong release kernel_descriptor_sha384) fails closed!
+    let mut wrong_binding_release = release;
+    let mut bad_binding = binding;
+    bad_binding.kernel_descriptor_sha384 = image::digest(b"different-release-kernel-json");
+    wrong_binding_release.release_binding = Some(bad_binding);
+    let rejected_c2 = vfs::now_or_never(TwoStageBoot::new_cowfs_root(
+        "inst-signed-c2-mismatch",
+        profile,
+        wrong_binding_release,
+        Rc::clone(&head),
+        Rc::clone(&pack),
+        blobs,
+        clk,
+        || panic!("must not format"),
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(rejected_c2.stage(), BootStage::Stage1Recovery);
+    match &rejected_c2.status().recovery.as_ref().unwrap().reason {
+        RecoveryReason::IoError { errno, .. } => assert_eq!(errno, "EACCES"),
+        other => panic!("expected EACCES for C2 mismatch, got {other:?}"),
+    }
 }

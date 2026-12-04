@@ -792,6 +792,13 @@ async fn native_cowfs_unlink_file(
     fs.unlink(&cred, &dir, name).await
 }
 
+#[derive(Clone, Copy)]
+struct NativeEspReleaseBinding<'a> {
+    kernel_descriptor_sha384: &'a str,
+    client_kernel_sha384: &'a str,
+    initramfs_sha384: &'a str,
+}
+
 async fn open_or_create_native_esp(
     head_store: Rc<NativeSqliteHeadStore>,
     pack_store: Rc<NativePackStore>,
@@ -799,6 +806,7 @@ async fn open_or_create_native_esp(
     version: &str,
     clock: Rc<dyn Fn() -> Timespec>,
     signed_kernel: Option<(&[u8], &[u8])>,
+    release_binding: Option<NativeEspReleaseBinding<'_>>,
 ) -> vfs::Result<(NativeCowFs, bool)> {
     let vol_id = VolumeId(abi::boot::ESP_VOLUME_ID.to_string());
     let cfg = CowFsConfig::local_native(Rc::clone(&clock));
@@ -855,16 +863,33 @@ async fn open_or_create_native_esp(
             return Err(Errno::EBUSY);
         }
         let seed: vfs::Result<()> = async {
+            let seed_initramfs_sha384 = release_binding
+                .map(|b| b.initramfs_sha384.to_string())
+                .or_else(|| {
+                    signed_kernel.and_then(|(kraw, _)| {
+                        abi::boot::parse_kernel_descriptor(kraw)
+                            .ok()
+                            .and_then(|d| d.initramfs_sha384)
+                    })
+                })
+                .unwrap_or_else(|| abi::boot::EMPTY_SHA384.to_string());
             if let Some((kernel_raw, kernel_sig)) = signed_kernel {
                 native_cowfs_write_file(&fs, &[], "vmlinuz-os-wasm", kernel_raw, 0o644).await?;
                 native_cowfs_write_file(&fs, &[], "vmlinuz-os-wasm.sig", kernel_sig, 0o644).await?;
             } else {
+                let kernel_desc = match release_binding {
+                    Some(b) => abi::boot::default_kernel_descriptor_with_digests(
+                        version,
+                        b.client_kernel_sha384,
+                        b.initramfs_sha384,
+                    ),
+                    None => abi::boot::default_kernel_descriptor(version),
+                };
                 native_cowfs_write_file(
                     &fs,
                     &[],
                     "vmlinuz-os-wasm",
-                    &serde_json::to_vec(&abi::boot::default_kernel_descriptor(version))
-                        .map_err(|_| Errno::EIO)?,
+                    &serde_json::to_vec(&kernel_desc).map_err(|_| Errno::EIO)?,
                     0o644,
                 )
                 .await?;
@@ -873,8 +898,11 @@ async fn open_or_create_native_esp(
                 &fs,
                 &[],
                 "initramfs-os.img",
-                &serde_json::to_vec(&abi::boot::default_initramfs_descriptor(version))
-                    .map_err(|_| Errno::EIO)?,
+                &serde_json::to_vec(&abi::boot::default_initramfs_descriptor_with_digest(
+                    version,
+                    &seed_initramfs_sha384,
+                ))
+                .map_err(|_| Errno::EIO)?,
                 0o644,
             )
             .await?;
@@ -921,6 +949,17 @@ fn validate_native_esp_kernel(raw: &[u8]) -> vfs::Result<abi::boot::WasmKernelDe
     Ok(kernel)
 }
 
+fn validate_native_esp_initramfs(raw: &[u8]) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
+    let initrd = abi::boot::parse_kernel_descriptor(raw).map_err(|_| Errno::ENOEXEC)?;
+    if initrd.kind != "os.wasm.initramfs"
+        || initrd.architecture != "wasm32"
+        || initrd.wasm_path.trim().is_empty()
+    {
+        return Err(Errno::ENOEXEC);
+    }
+    Ok(initrd)
+}
+
 fn verify_native_esp_kernel(
     raw: &[u8],
     sig: &[u8],
@@ -934,8 +973,9 @@ fn verify_native_esp_kernel(
 
 /// Open/seed the independent native ESP (`os-esp-boot-v1`), resolve the single BLS entry +
 /// cmdline (`root=`, `os.usr=`, `init=`), validate (and when `trust` is present, cryptographically
-/// verify under `os.kernel.v3`) its kernel descriptor, and fail closed if a selected one-shot
-/// entry cannot be consumed because the ESP is read-only (`BOOT-R3-P1-03`).
+/// verify under `os.kernel.v3`) its kernel and initramfs descriptors against the selected release,
+/// and fail closed if a selected one-shot entry cannot be consumed because the ESP is read-only
+/// (`BOOT-R3-P1-03`).
 async fn resolve_native_stage1_esp(
     head_store: Rc<NativeSqliteHeadStore>,
     pack_store: Rc<NativePackStore>,
@@ -943,6 +983,7 @@ async fn resolve_native_stage1_esp(
     clock: Rc<dyn Fn() -> Timespec>,
     trust: Option<&os_image::Trust>,
     signed_kernel: Option<(&[u8], &[u8])>,
+    release_binding: Option<NativeEspReleaseBinding<'_>>,
 ) -> Result<(NativeCowFs, bool, abi::boot::ActiveBootEntry, String), String> {
     let version = boot_profile
         .generation
@@ -961,6 +1002,7 @@ async fn resolve_native_stage1_esp(
         &version,
         clock,
         signed_kernel,
+        release_binding,
     )
     .await
     .map_err(|e| format!("open independent ESP {}: {e:?}", abi::boot::ESP_VOLUME_ID))?;
@@ -1041,6 +1083,76 @@ async fn resolve_native_stage1_esp(
             validate_native_esp_kernel(&kernel_raw)
                 .map_err(|e| format!("invalid kernel {kpath}: {e:?}"))?
         };
+        if let Some(binding) = release_binding {
+            if trust.is_some() && os_image::digest(&kernel_raw) != binding.kernel_descriptor_sha384
+            {
+                return Err(format!(
+                    "ESP kernel descriptor {kpath} digest does not match selected release"
+                ));
+            }
+            if kernel.sha384 != binding.client_kernel_sha384 {
+                return Err(format!(
+                    "ESP kernel descriptor {kpath} sha384 does not match selected release"
+                ));
+            }
+            if kernel.initramfs_sha384.as_deref() != Some(binding.initramfs_sha384) {
+                return Err(format!(
+                    "ESP kernel descriptor {kpath} initramfs_sha384 does not match selected release initramfs"
+                ));
+            }
+        }
+        if selected.initrd.len() > 1 {
+            return Err("multiple BLS initrd entries are unsupported".into());
+        }
+        let bls_initrd = selected
+            .initrd
+            .first()
+            .map(|p| abi::boot::resolve_boot_artifact_path(p));
+        let kernel_initrd = kernel
+            .initramfs
+            .as_deref()
+            .map(abi::boot::resolve_boot_artifact_path);
+        if let (Some(b), Some(k)) = (bls_initrd.as_deref(), kernel_initrd.as_deref())
+            && b != k
+        {
+            return Err(format!(
+                "BLS initrd path {b:?} does not match kernel descriptor initramfs path {k:?}"
+            ));
+        }
+        let initrd_path = bls_initrd.or(kernel_initrd);
+        if release_binding.is_some() || initrd_path.is_some() || kernel.initramfs_sha384.is_some() {
+            let ipath = initrd_path.as_deref().ok_or_else(|| {
+                "selected BLS entry / kernel descriptor missing required initramfs descriptor path"
+                    .to_string()
+            })?;
+            let irel = ipath
+                .strip_prefix("/boot/")
+                .or_else(|| ipath.strip_prefix('/'))
+                .unwrap_or(ipath);
+            let iparts: Vec<&str> = irel.split('/').collect();
+            if iparts.iter().any(|s| matches!(*s, "" | "." | "..")) {
+                return Err(format!("invalid initramfs path {ipath:?}"));
+            }
+            let initrd_raw = native_cowfs_read_file(&esp, &iparts)
+                .await
+                .map_err(|e| format!("read initramfs descriptor {ipath}: {e:?}"))?;
+            let initrd = validate_native_esp_initramfs(&initrd_raw)
+                .map_err(|e| format!("invalid initramfs descriptor {ipath}: {e:?}"))?;
+            if let Some(expected_initrd) = kernel.initramfs_sha384.as_deref()
+                && initrd.sha384 != expected_initrd
+            {
+                return Err(format!(
+                    "ESP initramfs descriptor {ipath} sha384 does not match kernel descriptor initramfs_sha384"
+                ));
+            }
+            if let Some(binding) = release_binding
+                && initrd.sha384 != binding.initramfs_sha384
+            {
+                return Err(format!(
+                    "ESP initramfs descriptor {ipath} sha384 does not match mounted initramfs image"
+                ));
+            }
+        }
 
         let mut cmdline = selected.full_proc_cmdline();
         let parsed_target = abi::boot::parse_root_target_from_cmdline(&cmdline)
@@ -2277,10 +2389,21 @@ impl KernelActor {
         //     consumption, mount ESP at Stage 1 `/boot`, write `/run/os/boot-entry.json`, and
         //     set `/proc/cmdline` (`BOOT-R3-P1-03`).
         if !boot_profile.recovery {
+            if release.initramfs_sha384 != release.release.initramfs {
+                return Err(
+                    "mounted initramfs image digest does not match selected release.initramfs"
+                        .into(),
+                );
+            }
             let signed_kernel = release
                 .kernel_descriptor_raw
                 .as_deref()
                 .zip(release.kernel_signature_raw.as_deref());
+            let release_binding = NativeEspReleaseBinding {
+                kernel_descriptor_sha384: &release.release.kernel_descriptor_sha384,
+                client_kernel_sha384: &release.release.loader.client_kernel_sha384,
+                initramfs_sha384: &release.initramfs_sha384,
+            };
             let (esp_fs, esp_ro, active_entry, effective_cmdline) = resolve_native_stage1_esp(
                 Rc::clone(&head_store),
                 Rc::clone(&pack_store),
@@ -2288,6 +2411,7 @@ impl KernelActor {
                 Rc::clone(&clock),
                 release.trust.as_ref(),
                 signed_kernel,
+                Some(release_binding),
             )
             .await?;
             let esp_backing = Rc::new(
@@ -6678,6 +6802,7 @@ async fn native_stage1_esp_resolves_single_bls_entry_and_fails_closed_on_ro_ones
                 Rc::clone(&clk),
                 None,
                 None,
+                None,
             )
             .await
             .expect("seed and resolve native ESP");
@@ -6722,6 +6847,7 @@ async fn native_stage1_esp_resolves_single_bls_entry_and_fails_closed_on_ro_ones
                 Rc::clone(&clk),
                 None,
                 None,
+                None,
             )
             .await
             {
@@ -6742,6 +6868,7 @@ async fn native_stage1_esp_resolves_single_bls_entry_and_fails_closed_on_ro_ones
                 Rc::clone(&ps),
                 &profile,
                 Rc::clone(&clk),
+                None,
                 None,
                 None,
             )
@@ -6794,13 +6921,25 @@ async fn native_stage1_esp_enforces_pqc_kernel_v3_signature_and_rejects_raw_wasm
                 ]),
                 revoked: std::collections::BTreeSet::new(),
             };
-            let kernel_raw =
-                serde_json::to_vec(&abi::boot::default_kernel_descriptor("3.0.0-os")).unwrap();
+            let client_kernel_sha = os_image::digest(b"\0asm\x01\0\0\0client-kernel");
+            let initramfs_img_sha = os_image::digest(b"initramfs-image-manifest");
+            let kernel_raw = serde_json::to_vec(&abi::boot::default_kernel_descriptor_with_digests(
+                "3.0.0-os",
+                &client_kernel_sha,
+                &initramfs_img_sha,
+            ))
+            .unwrap();
             let kernel_sig = serde_json::to_vec(
                 &os_image::sign_mldsa87(os_image::SIGNING_DOMAIN_KERNEL_V3, &kernel_raw, &seed)
                     .unwrap(),
             )
             .unwrap();
+            let kernel_desc_sha = os_image::digest(&kernel_raw);
+            let binding = NativeEspReleaseBinding {
+                kernel_descriptor_sha384: &kernel_desc_sha,
+                client_kernel_sha384: &client_kernel_sha,
+                initramfs_sha384: &initramfs_img_sha,
+            };
 
             let (esp, _, active, _) = resolve_native_stage1_esp(
                 Rc::clone(&hs),
@@ -6809,12 +6948,126 @@ async fn native_stage1_esp_enforces_pqc_kernel_v3_signature_and_rejects_raw_wasm
                 Rc::clone(&clk),
                 Some(&trust),
                 Some((&kernel_raw, &kernel_sig)),
+                Some(binding),
             )
             .await
-            .expect("signed ESP kernel must verify");
+            .expect("signed ESP kernel and initramfs binding must verify");
             assert!(active.kernel.is_some());
 
+            // H2: Seeded ESP initramfs descriptor carries release.initramfs (NEVER EMPTY_SHA384!).
+            let seeded_initrd_raw = native_cowfs_read_file(&esp, &["initramfs-os.img"])
+                .await
+                .unwrap();
+            let seeded_initrd = abi::boot::parse_kernel_descriptor(&seeded_initrd_raw).unwrap();
+            assert_eq!(seeded_initrd.kind, "os.wasm.initramfs");
+            assert_eq!(seeded_initrd.sha384, initramfs_img_sha);
+            assert_ne!(seeded_initrd.sha384, abi::boot::EMPTY_SHA384);
+
+            // H2: Tampering ESP initramfs-os.img (e.g. EMPTY_SHA384 or wrong digest) MUST fail closed!
+            let bad_initrd =
+                serde_json::to_vec(&abi::boot::default_initramfs_descriptor("3.0.0-os")).unwrap();
+            native_cowfs_write_file(&esp, &[], "initramfs-os.img", &bad_initrd, 0o644)
+                .await
+                .unwrap();
+            esp.commit_tx_group().await.unwrap();
+            esp.close_clean().await.unwrap();
+            drop(esp);
+
+            let initrd_err = match resolve_native_stage1_esp(
+                Rc::clone(&hs),
+                Rc::clone(&ps),
+                &profile,
+                Rc::clone(&clk),
+                Some(&trust),
+                None,
+                Some(binding),
+            )
+            .await
+            {
+                Ok(_) => panic!("mismatched ESP initramfs descriptor must fail closed"),
+                Err(e) => e,
+            };
+            assert!(
+                initrd_err.contains("initramfs descriptor") && initrd_err.contains("sha384"),
+                "unexpected initrd error: {initrd_err}"
+            );
+
+            // Restore valid initramfs-os.img, then transplant a VALIDLY SIGNED kernel descriptor from
+            // a DIFFERENT release -> MUST fail closed because of release binding check!
+            let (esp, _) = open_or_create_native_esp(
+                Rc::clone(&hs),
+                Rc::clone(&ps),
+                None,
+                "3.0.0-os",
+                Rc::clone(&clk),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            native_cowfs_write_file(&esp, &[], "initramfs-os.img", &seeded_initrd_raw, 0o644)
+                .await
+                .unwrap();
+            let transplanted_raw =
+                serde_json::to_vec(&abi::boot::default_kernel_descriptor_with_digests(
+                    "3.0.0-os",
+                    &os_image::digest(b"different-kernel"),
+                    &initramfs_img_sha,
+                ))
+                .unwrap();
+            let transplanted_sig = serde_json::to_vec(
+                &os_image::sign_mldsa87(
+                    os_image::SIGNING_DOMAIN_KERNEL_V3,
+                    &transplanted_raw,
+                    &seed,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            native_cowfs_write_file(&esp, &[], "vmlinuz-os-wasm", &transplanted_raw, 0o644)
+                .await
+                .unwrap();
+            native_cowfs_write_file(&esp, &[], "vmlinuz-os-wasm.sig", &transplanted_sig, 0o644)
+                .await
+                .unwrap();
+            esp.commit_tx_group().await.unwrap();
+            esp.close_clean().await.unwrap();
+            drop(esp);
+
+            let transplant_err = match resolve_native_stage1_esp(
+                Rc::clone(&hs),
+                Rc::clone(&ps),
+                &profile,
+                Rc::clone(&clk),
+                Some(&trust),
+                None,
+                Some(binding),
+            )
+            .await
+            {
+                Ok(_) => panic!("transplanted kernel descriptor must fail closed"),
+                Err(e) => e,
+            };
+            assert!(
+                transplant_err.contains("does not match selected release"),
+                "unexpected transplant error: {transplant_err}"
+            );
+
             // Corrupt `.sig` on ESP -> signed Stage 1 boot MUST fail closed.
+            let (esp, _) = open_or_create_native_esp(
+                Rc::clone(&hs),
+                Rc::clone(&ps),
+                None,
+                "3.0.0-os",
+                Rc::clone(&clk),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            native_cowfs_write_file(&esp, &[], "vmlinuz-os-wasm", &kernel_raw, 0o644)
+                .await
+                .unwrap();
             native_cowfs_write_file(&esp, &[], "vmlinuz-os-wasm.sig", b"{}", 0o644)
                 .await
                 .unwrap();
@@ -6829,6 +7082,7 @@ async fn native_stage1_esp_enforces_pqc_kernel_v3_signature_and_rejects_raw_wasm
                 Rc::clone(&clk),
                 Some(&trust),
                 None,
+                Some(binding),
             )
             .await
             {

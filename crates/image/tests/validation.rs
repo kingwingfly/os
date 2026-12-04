@@ -200,6 +200,7 @@ fn release_v3() -> Release {
                 max: HOST_ADAPTER,
             },
         },
+        kernel_descriptor_sha384: digest(b"kernel-descriptor"),
         boot: digest(b"boot"),
         initramfs: digest(b"initramfs"),
         root_template: digest(b"root-template"),
@@ -999,6 +1000,162 @@ fn verify_content_checks_multi_chunk_sha384_digests_and_rejects_mismatch() {
                     Ok(std::io::Cursor::new(&[][..]))
                 }
             })
+            .is_err()
+    );
+}
+
+#[test]
+fn trust_check_release_seq_enforces_signed_floor_and_provenance_consistency() {
+    let rel_seed = [0x61u8; 32];
+    let root_ml = [0x62u8; 32];
+    let root_slh = test_slh_key(0x63);
+
+    let mut trust_ep1 = Trust {
+        epoch: 1,
+        min_release_seq: 0,
+        ..Trust::default()
+    };
+    trust_ep1
+        .add_release_key(&mldsa87_public_key_from_seed(&rel_seed))
+        .unwrap();
+    trust_ep1
+        .add_root_mldsa_key(&mldsa87_public_key_from_seed(&root_ml))
+        .unwrap();
+    trust_ep1
+        .add_root_slh_key(&slh_dsa_public_key_from_secret(&root_slh).unwrap())
+        .unwrap();
+
+    // Floor 0 allows unsequenced and sequenced releases, but still rejects malformed/conflicting provenance seq.
+    let mut r_unseq = release_v3();
+    assert!(trust_ep1.check_release_seq(&r_unseq).is_ok());
+    r_unseq.provenance.insert("release_seq".into(), "7".into());
+    assert_eq!(r_unseq.effective_release_seq().unwrap(), Some(7));
+    assert!(trust_ep1.check_release_seq(&r_unseq).is_ok());
+
+    for bad in ["", "-1", "+1", " 1", "1a", "99999999999999999999999999"] {
+        let mut r_bad = release_v3();
+        r_bad.provenance.insert("release_seq".into(), bad.into());
+        assert!(trust_ep1.check_release_seq(&r_bad).is_err(), "accepted {bad:?}");
+        assert!(r_bad.validate().is_err(), "validate accepted {bad:?}");
+    }
+
+    let mut r_conflict = release_v3();
+    r_conflict.release_seq = Some(5);
+    r_conflict
+        .provenance
+        .insert("release_seq".into(), "6".into());
+    assert!(trust_ep1.check_release_seq(&r_conflict).is_err());
+    assert!(r_conflict.validate().is_err());
+
+    // Matching release_seq + provenance["release_seq"] succeeds.
+    r_conflict
+        .provenance
+        .insert("release_seq".into(), "5".into());
+    assert_eq!(r_conflict.effective_release_seq().unwrap(), Some(5));
+    assert!(trust_ep1.check_release_seq(&r_conflict).is_ok());
+
+    // Floor > 0 rejects missing sequence and below-floor sequence, even with the SAME publisher key!
+    let mut r_seq1 = release_v3();
+    r_seq1.release_seq = Some(1);
+    let r_seq1_bytes = serde_json::to_vec(&r_seq1).unwrap();
+    let r_seq1_sig = signed_mldsa(&r_seq1_bytes, SIGNING_DOMAIN_RELEASE_V3, &rel_seed);
+
+    let mut trust_floor1 = trust_ep1.clone();
+    trust_floor1.min_release_seq = 1;
+    let raw_t1 = serde_json::to_vec(&trust_floor1).unwrap();
+
+    // Under floor 1: seq=1 verifies, unsequenced fails.
+    assert!(
+        trust_floor1
+            .verify(SIGNING_DOMAIN_RELEASE_V3, &r_seq1_bytes, &r_seq1_sig)
+            .is_ok()
+    );
+    assert!(trust_floor1.check_release_seq(&r_seq1).is_ok());
+    assert!(trust_floor1.check_release_seq(&release_v3()).is_err());
+
+    // Raise floor to 2 via dual-signed rotation while keeping the EXACT SAME release key!
+    let mut trust_floor2 = trust_floor1.clone();
+    trust_floor2.epoch = 2;
+    trust_floor2.min_release_seq = 2;
+    let raw_t2 = serde_json::to_vec(&trust_floor2).unwrap();
+    let (rot_payload, rot_sig) =
+        sign_trust_rotation(&raw_t1, &raw_t2, &root_ml, &root_slh).unwrap();
+    let (_, verified_t2) = Trust::verify_rotation(&raw_t1, &rot_payload, &rot_sig).unwrap();
+
+    // Signature still matches the same release key, but check_release_seq retires seq=1 and unsequenced!
+    assert!(
+        verified_t2
+            .verify(SIGNING_DOMAIN_RELEASE_V3, &r_seq1_bytes, &r_seq1_sig)
+            .is_ok()
+    );
+    assert!(verified_t2.check_release_seq(&r_seq1).is_err());
+    assert!(verified_t2.check_release_seq(&release_v3()).is_err());
+
+    let mut r_seq2 = release_v3();
+    r_seq2.release_seq = Some(2);
+    assert!(verified_t2.check_release_seq(&r_seq2).is_ok());
+
+    // TrustRotationRecord structural roundtrip.
+    let record = TrustRotationRecord {
+        payload_b64: b64url_encode(&rot_payload),
+        signature: parse(&rot_sig).unwrap(),
+    };
+    let arr_bytes = serde_json::to_vec(&vec![record.clone()]).unwrap();
+    let parsed_records = parse_trust_rotations(&arr_bytes).unwrap();
+    assert_eq!(parsed_records, vec![record]);
+}
+
+#[test]
+fn release_kernel_descriptor_sha384_and_binding_fail_closed() {
+    let mut r = release_v3();
+    let kernel_raw = b"{\"kind\":\"os.wasm.kernel\",\"sha384\":\"...\"}";
+    r.kernel_descriptor_sha384 = digest(kernel_raw);
+    assert!(r.validate().is_ok());
+    assert!(
+        r.verify_kernel_descriptor_binding(
+            kernel_raw,
+            &r.loader.client_kernel_sha384,
+            Some(&r.initramfs)
+        )
+        .is_ok()
+    );
+
+    // Missing or malformed kernel_descriptor_sha384 fails Release::parse/validate.
+    let mut v = serde_json::to_value(&r).unwrap();
+    v.as_object_mut().unwrap().remove("kernel_descriptor_sha384");
+    assert!(Release::parse(&serde_json::to_vec(&v).unwrap()).is_err());
+
+    let mut bad_hex = r.clone();
+    bad_hex.kernel_descriptor_sha384 = "a".repeat(64);
+    assert!(bad_hex.validate().is_err());
+
+    // Wrong kernel.json bytes, wrong sha384, wrong or missing initramfs_sha384 all fail closed.
+    assert!(
+        r.verify_kernel_descriptor_binding(
+            b"different-kernel-bytes",
+            &r.loader.client_kernel_sha384,
+            Some(&r.initramfs)
+        )
+        .is_err()
+    );
+    assert!(
+        r.verify_kernel_descriptor_binding(
+            kernel_raw,
+            &digest(b"wrong-kernel-wasm"),
+            Some(&r.initramfs)
+        )
+        .is_err()
+    );
+    assert!(
+        r.verify_kernel_descriptor_binding(
+            kernel_raw,
+            &r.loader.client_kernel_sha384,
+            Some(&digest(b"wrong-initramfs"))
+        )
+        .is_err()
+    );
+    assert!(
+        r.verify_kernel_descriptor_binding(kernel_raw, &r.loader.client_kernel_sha384, None)
             .is_err()
     );
 }

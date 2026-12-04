@@ -246,6 +246,9 @@ if (IS_WORKER) {
       try { await kernel.close_clean_root(); } catch {}
     }
     kernel = new wasmBindgenCached.Kernel('', kernelId);
+    if (bootArgs.trustText && typeof kernel.set_trust === 'function') {
+      kernel.set_trust(bootArgs.trustText);
+    }
     self.kernel = kernel;
     self.wasm_bindgen = wasmBindgenCached;
     self.kernelRequest = dispatchStandaloneKernel;
@@ -366,14 +369,31 @@ if (IS_WORKER) {
             args.clientKernelWasmBytes,
             args.expectedWasmSha384,
           );
+          const buildStandaloneBootOptsJson = (baseArgs, overrides = {}) => {
+            const opts = {};
+            if (typeof baseArgs.trustText === 'string' && baseArgs.trustText) opts.trustJson = baseArgs.trustText;
+            if (typeof baseArgs.kernelText === 'string' && baseArgs.kernelText) opts.kernelJson = baseArgs.kernelText;
+            if (typeof baseArgs.kernelSigText === 'string' && baseArgs.kernelSigText) opts.kernelSig = baseArgs.kernelSigText;
+            if (typeof baseArgs.releaseText === 'string' && baseArgs.releaseText) opts.releaseJson = baseArgs.releaseText;
+            if (typeof overrides.bootEntry === 'string' && overrides.bootEntry.trim()) opts.bootEntry = overrides.bootEntry.trim();
+            if (typeof overrides.cmdlineOverride === 'string' && overrides.cmdlineOverride.trim()) opts.cmdlineOverride = overrides.cmdlineOverride.trim();
+            return Object.keys(opts).length > 0 ? JSON.stringify(opts) : null;
+          };
           lastBootArgs = {
             bootProfile: structuredClone(args.bootProfile),
             initramfsJson: args.initramfsJson,
             rootTemplateJson: args.rootTemplateJson,
             baseJson: args.baseJson,
             extensionsJson: args.extensionsJson ?? [],
+            trustText: args.trustText ?? null,
+            kernelText: args.kernelText ?? null,
+            kernelSigText: args.kernelSigText ?? null,
+            releaseText: args.releaseText ?? null,
             bootOptsJson: args.bootOptsJson ?? null,
           };
+          if (!lastBootArgs.bootOptsJson) {
+            lastBootArgs.bootOptsJson = buildStandaloneBootOptsJson(lastBootArgs);
+          }
           if (globalThis.crossOriginIsolated) {
             runtime = null;
             result = await bootStandaloneOnKernel(args.bootProfile, lastBootArgs);
@@ -386,6 +406,10 @@ if (IS_WORKER) {
               args.rootTemplateJson,
               args.baseJson,
               args.extensionsJson ?? [],
+              lastBootArgs.trustText ?? undefined,
+              lastBootArgs.kernelText ?? undefined,
+              lastBootArgs.kernelSigText ?? undefined,
+              lastBootArgs.releaseText ?? undefined,
             );
             result = {
               status: runtime.status(),
@@ -411,6 +435,10 @@ if (IS_WORKER) {
               lastBootArgs.rootTemplateJson,
               lastBootArgs.baseJson,
               lastBootArgs.extensionsJson ?? [],
+              lastBootArgs.trustText ?? undefined,
+              lastBootArgs.kernelText ?? undefined,
+              lastBootArgs.kernelSigText ?? undefined,
+              lastBootArgs.releaseText ?? undefined,
             );
             result = {
               status: runtime.status(),
@@ -428,6 +456,10 @@ if (IS_WORKER) {
           break;
         case 'reboot_with_boot_entry': {
           const bootOpts = {};
+          if (typeof lastBootArgs.trustText === 'string' && lastBootArgs.trustText) bootOpts.trustJson = lastBootArgs.trustText;
+          if (typeof lastBootArgs.kernelText === 'string' && lastBootArgs.kernelText) bootOpts.kernelJson = lastBootArgs.kernelText;
+          if (typeof lastBootArgs.kernelSigText === 'string' && lastBootArgs.kernelSigText) bootOpts.kernelSig = lastBootArgs.kernelSigText;
+          if (typeof lastBootArgs.releaseText === 'string' && lastBootArgs.releaseText) bootOpts.releaseJson = lastBootArgs.releaseText;
           if (typeof args.bootEntry === 'string' && args.bootEntry.trim()) bootOpts.bootEntry = args.bootEntry.trim();
           if (typeof args.cmdlineOverride === 'string' && args.cmdlineOverride.trim()) bootOpts.cmdlineOverride = args.cmdlineOverride.trim();
           const bootOptsJson = Object.keys(bootOpts).length > 0 ? JSON.stringify(bootOpts) : null;
@@ -459,6 +491,10 @@ if (IS_WORKER) {
               lastBootArgs.rootTemplateJson,
               lastBootArgs.baseJson,
               lastBootArgs.extensionsJson ?? [],
+              lastBootArgs.trustText ?? undefined,
+              lastBootArgs.kernelText ?? undefined,
+              lastBootArgs.kernelSigText ?? undefined,
+              lastBootArgs.releaseText ?? undefined,
             );
             result = {
               status: runtime.status(),
@@ -1110,7 +1146,15 @@ async function runStandaloneOfflineBoot(params) {
     const wasmCopy = new Uint8Array(clientKernelWasmBytes);
     const qBootEntry = params.get('boot_entry')?.trim() || null;
     const qCmdline = params.get('cmdline')?.trim() || null;
+    const trustText = typeof boot.trustText === 'string' ? boot.trustText : null;
+    const kernelText = typeof boot.kernelText === 'string' ? boot.kernelText : null;
+    const kernelSigText = typeof boot.kernelSigText === 'string' ? boot.kernelSigText : null;
+    const releaseText = typeof boot.manifestText === 'string' ? boot.manifestText : null;
     const initialBootOpts = {};
+    if (trustText) initialBootOpts.trustJson = trustText;
+    if (kernelText) initialBootOpts.kernelJson = kernelText;
+    if (kernelSigText) initialBootOpts.kernelSig = kernelSigText;
+    if (releaseText) initialBootOpts.releaseJson = releaseText;
     if (qBootEntry) initialBootOpts.bootEntry = qBootEntry;
     if (qCmdline) initialBootOpts.cmdlineOverride = qCmdline;
     const bootOptsJson = Object.keys(initialBootOpts).length > 0 ? JSON.stringify(initialBootOpts) : null;
@@ -1126,6 +1170,10 @@ async function runStandaloneOfflineBoot(params) {
           rootTemplateJson,
           baseJson,
           extensionsJson,
+          trustText,
+          kernelText,
+          kernelSigText,
+          releaseText,
           bootOptsJson,
           clientKernelJsBytes: jBuf,
           clientKernelWasmBytes: wBuf,

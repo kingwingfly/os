@@ -166,6 +166,8 @@ pub struct VerifiedReleaseBundle {
     pub release: Release,
     pub boot: Image,
     pub initramfs: Image,
+    /// Verified SHA-384 manifest digest of `self.initramfs` (matches `self.release.initramfs`).
+    pub initramfs_sha384: String,
     pub root_template: Image,
     pub base: Image,
     pub extensions: Vec<Image>,
@@ -251,6 +253,11 @@ impl VerifiedReleaseBundle {
 
         let release = Release::parse(&release_bytes)
             .map_err(|e| format!("invalid Release v3 manifest: {e}"))?;
+        if let Some(trust) = trust_override {
+            trust
+                .check_release_seq(&release)
+                .map_err(|e| format!("release sequence policy failed: {e}"))?;
+        }
 
         let kernel_path = dir.join(format!("releases/{release_id}/kernel.json"));
         let kernel_sig_path = dir.join(format!("releases/{release_id}/kernel.sig"));
@@ -260,13 +267,33 @@ impl VerifiedReleaseBundle {
             trust
                 .verify(SIGNING_DOMAIN_KERNEL_V3, &kernel_raw, &kernel_sig)
                 .map_err(|e| format!("kernel descriptor signature verification failed: {e}"))?;
-            abi::boot::parse_kernel_descriptor(&kernel_raw)
+            let kernel_desc = abi::boot::parse_kernel_descriptor(&kernel_raw)
                 .map_err(|e| format!("invalid kernel descriptor: {e}"))?;
+            if kernel_desc.kind != "os.wasm.kernel" || kernel_desc.architecture != "wasm32" {
+                return Err("kernel descriptor kind/architecture mismatch".into());
+            }
+            release
+                .verify_kernel_descriptor_binding(
+                    &kernel_raw,
+                    &kernel_desc.sha384,
+                    kernel_desc.initramfs_sha384.as_deref(),
+                )
+                .map_err(|e| format!("kernel descriptor binding mismatch: {e}"))?;
             (Some(kernel_raw), Some(kernel_sig))
         } else if kernel_path.exists() {
             let kernel_raw = read_regular(&kernel_path)?;
-            abi::boot::parse_kernel_descriptor(&kernel_raw)
+            let kernel_desc = abi::boot::parse_kernel_descriptor(&kernel_raw)
                 .map_err(|e| format!("invalid kernel descriptor: {e}"))?;
+            if kernel_desc.kind != "os.wasm.kernel" || kernel_desc.architecture != "wasm32" {
+                return Err("kernel descriptor kind/architecture mismatch".into());
+            }
+            release
+                .verify_kernel_descriptor_binding(
+                    &kernel_raw,
+                    &kernel_desc.sha384,
+                    kernel_desc.initramfs_sha384.as_deref(),
+                )
+                .map_err(|e| format!("kernel descriptor binding mismatch: {e}"))?;
             let kernel_sig = if kernel_sig_path.exists() {
                 Some(read_regular(&kernel_sig_path)?)
             } else {
@@ -367,6 +394,7 @@ impl VerifiedReleaseBundle {
             }
         }
 
+        let initramfs_sha384 = release.initramfs.clone();
         Ok(Self {
             release_id,
             signer_key,
@@ -374,6 +402,7 @@ impl VerifiedReleaseBundle {
             release,
             boot,
             initramfs,
+            initramfs_sha384,
             root_template,
             base,
             extensions,
@@ -533,71 +562,88 @@ mod tests {
             min: value,
             max: value,
         };
-        let release = Release {
-            format: "os.release".into(),
-            version: os_image::RELEASE_VERSION,
-            name: "candidate".into(),
-            loader: LoaderMeta {
-                entry: "/index.html".into(),
-                client_kernel_js: "/client-kernel.js".into(),
-                client_kernel_wasm: "/client_kernel_bg.wasm".into(),
-                client_kernel_sha384: os_image::EMPTY_SHA384.into(),
-                pqc_verify_js: "/pqc-verify.js".into(),
-                pqc_verify_wasm: "/pqc_verify_bg.wasm".into(),
-                pqc_verify_sha384: os_image::EMPTY_SHA384.into(),
-                host_adapter: range(os_image::HOST_ADAPTER),
-            },
-            boot: image(
-                Kind::Boot,
-                &["/"],
-                &[
-                    "/index.html",
-                    "/client-kernel.js",
-                    "/client_kernel_bg.wasm",
-                    "/pqc-verify.js",
-                    "/pqc_verify_bg.wasm",
-                ],
-            ),
-            initramfs: image(
-                Kind::Initramfs,
-                &["/", "/bin"],
-                Release::REQUIRED_INITRAMFS_BINS,
-            ),
-            root_template: image(
-                Kind::RootTemplate,
-                &["/", "/etc", "/var", "/root"],
-                &["/etc/passwd", "/etc/group"],
-            ),
-            base: image(Kind::Base, &["/"], &[]),
-            sysext: vec![],
-            confext: vec![],
-            protocol: range(os_image::PROTOCOL),
-            schema: range(os_image::SCHEMA),
-            release_seq: None,
-            provenance: BTreeMap::new(),
-        };
-        let release_bytes = serde_json::to_vec(&release).unwrap();
-        let release_dir = bundle
-            .join("releases")
-            .join(os_image::digest(&release_bytes));
-        fs::create_dir_all(&release_dir).unwrap();
-        fs::write(
-            release_dir.join("signature.json"),
-            sign(SIGNING_DOMAIN_RELEASE_V3, &release_bytes),
-        )
+        let boot_id = image(
+            Kind::Boot,
+            &["/"],
+            &[
+                "/index.html",
+                "/client-kernel.js",
+                "/client_kernel_bg.wasm",
+                "/pqc-verify.js",
+                "/pqc_verify_bg.wasm",
+            ],
+        );
+        let initramfs_id = image(
+            Kind::Initramfs,
+            &["/", "/bin"],
+            Release::REQUIRED_INITRAMFS_BINS,
+        );
+        let root_template_id = image(
+            Kind::RootTemplate,
+            &["/", "/etc", "/var", "/root"],
+            &["/etc/passwd", "/etc/group"],
+        );
+        let base_id = image(Kind::Base, &["/"], &[]);
+        let kernel_bytes = serde_json::to_vec(&abi::boot::default_kernel_descriptor_with_digests(
+            "3.0.0-os",
+            os_image::EMPTY_SHA384,
+            &initramfs_id,
+        ))
         .unwrap();
-        let kernel_bytes = serde_json::to_vec(&abi::boot::default_kernel_descriptor("3.0.0-os")).unwrap();
         let kernel_sig = sign(SIGNING_DOMAIN_KERNEL_V3, &kernel_bytes);
-        fs::write(release_dir.join("kernel.json"), &kernel_bytes).unwrap();
-        fs::write(release_dir.join("kernel.sig"), &kernel_sig).unwrap();
-        fs::write(bundle.join("release.json"), release_bytes).unwrap();
+        let make_release = |release_seq: Option<u64>, kernel_raw: &[u8]| {
+            let release = Release {
+                format: "os.release".into(),
+                version: os_image::RELEASE_VERSION,
+                name: "candidate".into(),
+                loader: LoaderMeta {
+                    entry: "/index.html".into(),
+                    client_kernel_js: "/client-kernel.js".into(),
+                    client_kernel_wasm: "/client_kernel_bg.wasm".into(),
+                    client_kernel_sha384: os_image::EMPTY_SHA384.into(),
+                    pqc_verify_js: "/pqc-verify.js".into(),
+                    pqc_verify_wasm: "/pqc_verify_bg.wasm".into(),
+                    pqc_verify_sha384: os_image::EMPTY_SHA384.into(),
+                    host_adapter: range(os_image::HOST_ADAPTER),
+                },
+                kernel_descriptor_sha384: os_image::digest(kernel_raw),
+                boot: boot_id.clone(),
+                initramfs: initramfs_id.clone(),
+                root_template: root_template_id.clone(),
+                base: base_id.clone(),
+                sysext: vec![],
+                confext: vec![],
+                protocol: range(os_image::PROTOCOL),
+                schema: range(os_image::SCHEMA),
+                release_seq,
+                provenance: BTreeMap::new(),
+            };
+            let bytes = serde_json::to_vec(&release).unwrap();
+            let id = os_image::digest(&bytes);
+            let rel_dir = bundle.join("releases").join(&id);
+            fs::create_dir_all(&rel_dir).unwrap();
+            fs::write(
+                rel_dir.join("signature.json"),
+                sign(SIGNING_DOMAIN_RELEASE_V3, &bytes),
+            )
+            .unwrap();
+            fs::write(rel_dir.join("kernel.json"), kernel_raw).unwrap();
+            fs::write(
+                rel_dir.join("kernel.sig"),
+                sign(SIGNING_DOMAIN_KERNEL_V3, kernel_raw),
+            )
+            .unwrap();
+            fs::write(bundle.join("release.json"), &bytes).unwrap();
+            rel_dir
+        };
+        let _ = make_release(Some(1), &kernel_bytes);
 
         let publisher = bundle.join("publisher.json");
         let trust = Trust {
             format: "os.trust".into(),
             version: os_image::TRUST_VERSION,
             epoch: 1,
-            min_release_seq: 0,
+            min_release_seq: 1,
             root_mldsa_keys: BTreeMap::new(),
             root_slh_keys: BTreeMap::new(),
             release_keys: BTreeMap::from([(key_id.clone(), key_entry)]),
@@ -610,8 +656,51 @@ mod tests {
         let loaded_trust = load_external_trust(&bundle, &external).unwrap();
         let verified = VerifiedReleaseBundle::load(&bundle, Some(&loaded_trust), false).unwrap();
         assert_eq!(verified.signer_key.as_ref(), Some(&key_id));
+        assert_eq!(verified.initramfs_sha384, initramfs_id);
         assert!(verified.kernel_descriptor_raw.is_some());
         assert!(verified.kernel_signature_raw.is_some());
+
+        // H1: Raising min_release_seq to 2 while keeping the SAME publisher key retires seq=1!
+        let mut raised_trust = loaded_trust.clone();
+        raised_trust.epoch = 2;
+        raised_trust.min_release_seq = 2;
+        assert!(
+            VerifiedReleaseBundle::load(&bundle, Some(&raised_trust), false)
+                .unwrap_err()
+                .contains("release sequence policy failed")
+        );
+
+        // H1: Missing release_seq fails when min_release_seq > 0!
+        let _unseq_dir = make_release(None, &kernel_bytes);
+        assert!(
+            VerifiedReleaseBundle::load(&bundle, Some(&loaded_trust), false)
+                .unwrap_err()
+                .contains("release sequence policy failed")
+        );
+        // Restore sequenced release.json
+        let release_dir = make_release(Some(1), &kernel_bytes);
+
+        // H2: Transplanting a validly signed kernel.json for a DIFFERENT initramfs MUST fail closed!
+        let transplanted_kernel =
+            serde_json::to_vec(&abi::boot::default_kernel_descriptor_with_digests(
+                "3.0.0-os",
+                os_image::EMPTY_SHA384,
+                &os_image::digest(b"other-initramfs"),
+            ))
+            .unwrap();
+        fs::write(release_dir.join("kernel.json"), &transplanted_kernel).unwrap();
+        fs::write(
+            release_dir.join("kernel.sig"),
+            sign(SIGNING_DOMAIN_KERNEL_V3, &transplanted_kernel),
+        )
+        .unwrap();
+        assert!(
+            VerifiedReleaseBundle::load(&bundle, Some(&loaded_trust), false)
+                .unwrap_err()
+                .contains("kernel descriptor binding mismatch")
+        );
+        fs::write(release_dir.join("kernel.json"), &kernel_bytes).unwrap();
+        fs::write(release_dir.join("kernel.sig"), &kernel_sig).unwrap();
 
         // Tampered kernel.sig must fail closed.
         let mut bad_ksig = kernel_sig.clone();

@@ -9,16 +9,52 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const CONTAINER_HELP: &str = "Usage: cargo xtask container --bundle BUNDLE --out STAGE_DIR [OPTIONS]\n\
-  --bundle DIR             Verified Release v2 bundle directory (required)\n\
+const CONTAINER_HELP: &str = "Usage: cargo xtask container --bundle BUNDLE --out STAGE_DIR (--trust EXTERNAL_TRUST_JSON | --unsigned-development) [OPTIONS]\n\
+  --bundle DIR             Verified Release v3 bundle directory (required)\n\
   --out DIR                Output build-context directory (required)\n\
   --bin PATH               Prebuilt os-native binary (default: cargo build --release --locked --offline -p os-native)\n\
-  --trust FILE             Public trust JSON to verify bundle (default: <BUNDLE>/publisher.json)\n\
+  --trust FILE             External public trust JSON outside --bundle (required unless --unsigned-development)\n\
   --unsigned-development   Allow unsigned development bundle verification\n\
   --tag NAME               OCI image tag when invoking --build (default: localhost/os-native:dev)\n\
   --build                  Build the FROM scratch image offline via `podman build --network=none`\n\
   --podman-root DIR        Optional isolated podman --root directory\n\
   --podman-runroot DIR     Optional isolated podman --runroot directory\n";
+
+/// Validate that `--trust` points to a regular public trust file strictly outside `--bundle`
+/// (rejecting any symlink or ancestor path inside the candidate bundle directory).
+fn load_external_trust(bundle: &Path, path: &Path) -> Result<(PathBuf, Trust)> {
+    let candidate = fs::canonicalize(bundle)
+        .map_err(|e| format!("resolve --bundle {}: {e}", bundle.display()))?;
+    let anchor = fs::canonicalize(path)
+        .map_err(|e| format!("resolve --trust {}: {e}", path.display()))?;
+    for component in path.ancestors() {
+        let component = if component.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            component
+        };
+        if fs::canonicalize(component)
+            .map_err(|e| format!("resolve --trust path: {e}"))?
+            .starts_with(&candidate)
+        {
+            return Err(
+                "--trust must point to an external trust anchor outside the candidate bundle"
+                    .into(),
+            );
+        }
+    }
+    let meta = fs::symlink_metadata(&anchor)
+        .map_err(|e| format!("stat --trust {}: {e}", anchor.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("--trust must be a regular file: {}", anchor.display()).into());
+    }
+    let bytes = fs::read(&anchor)?;
+    let trust = Trust::parse(&bytes)?;
+    if trust.release_keys.is_empty() {
+        return Err("--trust contains no release keys".into());
+    }
+    Ok((anchor, trust))
+}
 
 pub fn run(args: Vec<String>) -> Result<()> {
     if args.is_empty() || args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
@@ -67,22 +103,19 @@ pub fn run(args: Vec<String>) -> Result<()> {
         .ok_or("missing workspace root")?
         .to_path_buf();
 
-    // 1. Verify the Release v2 bundle BEFORE staging anything into the container context.
-    let explicit_trust_path = if unsigned_dev {
-        None
+    // 1. Require an explicit external trust anchor outside the candidate bundle (never fall back
+    //    to candidate `<BUNDLE>/publisher.json`), or explicit `--unsigned-development`.
+    if trust_path.is_some() == unsigned_dev {
+        return Err(
+            "choose an external --trust anchor outside the candidate bundle, or explicit --unsigned-development"
+                .into(),
+        );
+    }
+    let (verified_trust_path, trust) = if let Some(ref tp) = trust_path {
+        let (anchor, parsed) = load_external_trust(&bundle_dir, tp)?;
+        (Some(anchor), Some(parsed))
     } else {
-        Some(trust_path.unwrap_or_else(|| bundle_dir.join("publisher.json")))
-    };
-    let trust: Option<Trust> = if let Some(ref tp) = explicit_trust_path {
-        let bytes = fs::read(tp).map_err(|e| {
-            format!(
-                "read trust {}: {e} (or pass --unsigned-development)",
-                tp.display()
-            )
-        })?;
-        Some(Trust::parse(&bytes)?)
-    } else {
-        None
+        (None, None)
     };
     let release_id = package::verify(&bundle_dir, trust.as_ref())?;
     let release_bytes = fs::read(bundle_dir.join("release.json"))?;
@@ -139,17 +172,34 @@ pub fn run(args: Vec<String>) -> Result<()> {
         stage_host_lib(&rootfs, lib_path)?;
     }
 
-    // Copy minimal verified Release v2 bundle (omitting browser `releases/<id>/assets/` duplicates).
-    stage_minimal_bundle(
-        &bundle_dir,
-        &stage_bundle,
-        &release_id,
-        &release,
-        explicit_trust_path.as_deref(),
-    )?;
+    // Stage the independently provisioned trust anchor OUTSIDE `/bundle` at `/etc/os-trust/trust.json`.
+    if let Some(ref anchor) = verified_trust_path {
+        let trust_dir = rootfs.join("etc/os-trust");
+        fs::create_dir_all(&trust_dir)?;
+        fs::set_permissions(&trust_dir, fs::Permissions::from_mode(0o755))?;
+        let dst_trust = trust_dir.join("trust.json");
+        fs::copy(anchor, &dst_trust)?;
+        fs::set_permissions(&dst_trust, fs::Permissions::from_mode(0o444))?;
+    }
+
+    // Copy minimal verified Release v3 bundle (omitting browser `releases/<id>/assets/` duplicates
+    // and never copying candidate `publisher.json`).
+    stage_minimal_bundle(&bundle_dir, &stage_bundle, &release_id, &release)?;
 
     let containerfile_src = repo_root.join("containers/os-native/Containerfile");
-    fs::copy(&containerfile_src, out_dir.join("Containerfile"))?;
+    if unsigned_dev {
+        let template = fs::read_to_string(&containerfile_src)?;
+        let dev_cf = template.replace(
+            "\"--trust\", \"/etc/os-trust/trust.json\"",
+            "\"--allow-unsigned-dev\"",
+        );
+        if !dev_cf.contains("\"--allow-unsigned-dev\"") {
+            return Err("Containerfile template missing --trust entrypoint anchor".into());
+        }
+        fs::write(out_dir.join("Containerfile"), dev_cf)?;
+    } else {
+        fs::copy(&containerfile_src, out_dir.join("Containerfile"))?;
+    }
 
     println!(
         "staged os-native container context at {} (release={}, libs={})",
@@ -284,18 +334,12 @@ fn stage_minimal_bundle(
     dst: &Path,
     release_id: &str,
     release: &Release,
-    trust_src: Option<&Path>,
 ) -> Result<()> {
     fs::create_dir_all(dst.join("images"))?;
     fs::create_dir_all(dst.join("blobs"))?;
     fs::create_dir_all(dst.join(format!("releases/{release_id}")))?;
 
     fs::copy(src.join("release.json"), dst.join("release.json"))?;
-    if let Some(tp) = trust_src {
-        fs::copy(tp, dst.join("publisher.json"))?;
-    } else if src.join("publisher.json").is_file() {
-        fs::copy(src.join("publisher.json"), dst.join("publisher.json"))?;
-    }
     for rel_file in ["manifest.json", "signature.json", "kernel.json", "kernel.sig"] {
         let rel = format!("releases/{release_id}/{rel_file}");
         if src.join(&rel).is_file() {

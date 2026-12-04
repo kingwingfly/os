@@ -668,6 +668,24 @@ struct SandboxBootConfig {
     memory_max_bytes: u64,
     #[serde(default = "default_pids_max")]
     pids_max: u32,
+    #[serde(default)]
+    trust_json: Option<String>,
+    #[serde(default)]
+    allow_unsigned_dev: bool,
+}
+
+fn resolve_sandbox_trust(cfg: &SandboxBootConfig) -> Result<(Option<image::Trust>, bool), Errno> {
+    if let Some(raw) = cfg.trust_json.as_deref() {
+        let trust = image::Trust::parse(raw.as_bytes()).map_err(|_| Errno::EINVAL)?;
+        return Ok((Some(trust), false));
+    }
+    if let Some(trust) = crate::current_boot_trust() {
+        return Ok((Some(trust), false));
+    }
+    if cfg.allow_unsigned_dev {
+        return Ok((None, true));
+    }
+    Err(Errno::EACCES)
 }
 
 fn default_mem_max() -> u64 {
@@ -703,13 +721,29 @@ fn wasi_filetype(ft: FileType) -> u8 {
     }
 }
 
-async fn pull_image_into_sandbox(
+async fn pull_image_into_sandbox<T: OciTransport>(
     store: &Rc<SandboxCowStore>,
-    client: &OciClient<SandboxOciTransport>,
+    client: &OciClient<T>,
     image_ref: &str,
+    trust: Option<&image::Trust>,
+    allow_unsigned_dev: bool,
 ) -> Result<(VolumeId, String), Errno> {
     let parsed = OciReference::parse(image_ref).ok_or(Errno::EINVAL)?;
-    let (digest, _mt, raw_manifest) = client.get_manifest(&parsed.repo, &parsed.reference).await?;
+    let (digest, raw_manifest) = if let Some(t) = trust {
+        let (verified_digest, _key_id) =
+            cowfs::verify_pqc_referrers(client, &parsed.repo, &parsed.reference, t).await?;
+        let (fetched_digest, _mt, raw) =
+            client.get_manifest(&parsed.repo, &verified_digest).await?;
+        if fetched_digest != verified_digest {
+            return Err(Errno::EIO);
+        }
+        (verified_digest, raw)
+    } else if allow_unsigned_dev {
+        let (digest, _mt, raw) = client.get_manifest(&parsed.repo, &parsed.reference).await?;
+        (digest, raw)
+    } else {
+        return Err(Errno::EACCES);
+    };
     let hex = parse_sha256_digest(&digest).ok_or(Errno::EIO)?;
     let vol = VolumeId(format!("img:{hex}"));
     let snap = "base".to_string();
@@ -743,8 +777,8 @@ async fn pull_image_into_sandbox(
             &vol,
             Some(&snap),
             now,
-            None,
-            true,
+            trust,
+            allow_unsigned_dev,
         )
         .await?;
     } else {
@@ -779,14 +813,23 @@ async fn pull_image_into_sandbox(
     Ok((vol, snap))
 }
 
-async fn mount_oci_ro_input(
-    client: OciClient<SandboxOciTransport>,
+async fn mount_oci_ro_input<T: OciTransport + 'static>(
+    client: OciClient<T>,
     raw_ref: &str,
+    trust: Option<&image::Trust>,
+    allow_unsigned_dev: bool,
 ) -> Result<Rc<MountBacking>, Errno> {
     let parsed = OciReference::parse(raw_ref).ok_or(Errno::EINVAL)?;
     let fs = Rc::new(
-        open_oci_snapshot_cowfs(client, &parsed.repo, &parsed.reference, sandbox_cowfs_cfg())
-            .await?,
+        open_oci_snapshot_cowfs(
+            client,
+            &parsed.repo,
+            &parsed.reference,
+            sandbox_cowfs_cfg(),
+            trust,
+            allow_unsigned_dev,
+        )
+        .await?,
     );
     Ok(Rc::new(
         MountBacking::new(fs as Rc<dyn Filesystem>, FsType::Cowfs).with_ceilings(true, true),
@@ -849,6 +892,8 @@ impl SandboxKernel {
         {
             return Err(map_errno(Errno::EINVAL));
         }
+        let (oci_trust, allow_unsigned_dev) =
+            resolve_sandbox_trust(&cfg).map_err(map_errno)?;
         let boot_ts = Timespec {
             sec: crate::now_secs(),
             nsec: 0,
@@ -862,9 +907,15 @@ impl SandboxKernel {
         let oci_client = OciClient::new(&cfg.base_url, transport);
 
         // 1. Pull OCI image (cowfs snapshot OR standard OCI tar) & O(1) fork ephemeral rootfs.
-        let (img_vol, img_snap) = pull_image_into_sandbox(&store, &oci_client, &cfg.image_ref)
-            .await
-            .map_err(map_errno)?;
+        let (img_vol, img_snap) = pull_image_into_sandbox(
+            &store,
+            &oci_client,
+            &cfg.image_ref,
+            oci_trust.as_ref(),
+            allow_unsigned_dev,
+        )
+        .await
+        .map_err(map_errno)?;
         let snap_rec = store
             .get_snapshot(&img_vol, &img_snap)
             .await
@@ -1180,9 +1231,14 @@ impl SandboxKernel {
             | mount_flags::MS_NOEXEC;
         if cfg.extra_inputs.is_empty() {
             let backing = if let Some(ref inp) = cfg.input_ref {
-                mount_oci_ro_input(oci_client.clone(), inp)
-                    .await
-                    .map_err(map_errno)?
+                mount_oci_ro_input(
+                    oci_client.clone(),
+                    inp,
+                    oci_trust.as_ref(),
+                    allow_unsigned_dev,
+                )
+                .await
+                .map_err(map_errno)?
             } else {
                 let empty = Rc::new(MemFs::new(
                     FsId("tmpfs:sandbox-input-empty".to_string()),
@@ -1252,9 +1308,14 @@ impl SandboxKernel {
             .await
             .map_err(map_errno)?;
             if let Some(ref inp) = cfg.input_ref {
-                let b = mount_oci_ro_input(oci_client.clone(), inp)
-                    .await
-                    .map_err(map_errno)?;
+                let b = mount_oci_ro_input(
+                    oci_client.clone(),
+                    inp,
+                    oci_trust.as_ref(),
+                    allow_unsigned_dev,
+                )
+                .await
+                .map_err(map_errno)?;
                 vfs.mount_on_namespace(
                     &sys_ns,
                     &root_cred,
@@ -1270,9 +1331,14 @@ impl SandboxKernel {
                 .map_err(map_errno)?;
             }
             for (name, extra_ref) in &cfg.extra_inputs {
-                let b = mount_oci_ro_input(oci_client.clone(), extra_ref)
-                    .await
-                    .map_err(map_errno)?;
+                let b = mount_oci_ro_input(
+                    oci_client.clone(),
+                    extra_ref,
+                    oci_trust.as_ref(),
+                    allow_unsigned_dev,
+                )
+                .await
+                .map_err(map_errno)?;
                 vfs.mount_on_namespace(
                     &sys_ns,
                     &root_cred,
@@ -1981,5 +2047,481 @@ mod store_tests {
                 !removed
             );
         }
+    }
+
+    #[derive(Clone)]
+    struct MockManifest {
+        media_type: String,
+        artifact_type: Option<String>,
+        subject_digest: Option<String>,
+        annotations: Option<BTreeMap<String, String>>,
+        bytes: Vec<u8>,
+    }
+
+    #[derive(Default)]
+    struct MockOciReg {
+        blobs: RefCell<HashMap<String, Vec<u8>>>,
+        manifests: RefCell<HashMap<(String, String), MockManifest>>,
+        tags: RefCell<HashMap<(String, String), String>>,
+    }
+
+    impl OciTransport for MockOciReg {
+        fn request<'a>(
+            &'a self,
+            method: &'a str,
+            url: &'a str,
+            headers: &'a [(String, String)],
+            body: &'a [u8],
+        ) -> BoxFuture<'a, OciHttpReply> {
+            Box::pin(async move {
+                let path_and_q = url.strip_prefix("http://mock.invalid").unwrap_or(url);
+                let (path, query) = path_and_q.split_once('?').unwrap_or((path_and_q, ""));
+                let reply = |status: u16, hdrs: Vec<(&str, String)>, body: Vec<u8>| OciHttpReply {
+                    status,
+                    headers: hdrs.into_iter().map(|(k, v)| (k.into(), v)).collect(),
+                    body,
+                };
+                if path == "/v2" || path == "/v2/" {
+                    return Ok(reply(200, vec![], b"{}".to_vec()));
+                }
+                let rest = path.strip_prefix("/v2/").ok_or(Errno::ENOENT)?;
+                if let Some(repo) = rest
+                    .strip_suffix("/blobs/uploads/")
+                    .or_else(|| rest.strip_suffix("/blobs/uploads"))
+                    && method == "POST"
+                {
+                    let digest = query
+                        .split('&')
+                        .find_map(|kv| kv.strip_prefix("digest="))
+                        .ok_or(Errno::EINVAL)?
+                        .replace("%3A", ":")
+                        .replace("%3a", ":");
+                    self.blobs.borrow_mut().insert(digest.clone(), body.to_vec());
+                    return Ok(reply(
+                        201,
+                        vec![
+                            ("Location", format!("/v2/{repo}/blobs/{digest}")),
+                            ("Docker-Content-Digest", digest),
+                        ],
+                        Vec::new(),
+                    ));
+                }
+                if let Some((_repo, digest)) = rest.rsplit_once("/blobs/") {
+                    let blobs = self.blobs.borrow();
+                    let Some(blob) = blobs.get(digest) else {
+                        return Ok(reply(404, vec![], b"{}".to_vec()));
+                    };
+                    if method == "HEAD" {
+                        return Ok(reply(
+                            200,
+                            vec![
+                                ("Content-Length", blob.len().to_string()),
+                                ("Docker-Content-Digest", digest.into()),
+                            ],
+                            Vec::new(),
+                        ));
+                    }
+                    if method == "GET" {
+                        if let Some((_, range)) = headers
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("range"))
+                        {
+                            let spec = range.strip_prefix("bytes=").ok_or(Errno::EINVAL)?;
+                            let (s, e) = spec.split_once('-').ok_or(Errno::EINVAL)?;
+                            let start: usize = s.parse().map_err(|_| Errno::EINVAL)?;
+                            let end: usize = e.parse().map_err(|_| Errno::EINVAL)?;
+                            let slice = blob[start..=end].to_vec();
+                            return Ok(reply(
+                                206,
+                                vec![
+                                    ("Content-Length", slice.len().to_string()),
+                                    (
+                                        "Content-Range",
+                                        format!("bytes {start}-{end}/{}", blob.len()),
+                                    ),
+                                    ("Docker-Content-Digest", digest.into()),
+                                ],
+                                slice,
+                            ));
+                        }
+                        return Ok(reply(
+                            200,
+                            vec![
+                                ("Content-Length", blob.len().to_string()),
+                                ("Docker-Content-Digest", digest.into()),
+                            ],
+                            blob.clone(),
+                        ));
+                    }
+                }
+                if let Some((repo, subject_digest)) = rest.rsplit_once("/referrers/")
+                    && method == "GET"
+                {
+                    let filter_at = query
+                        .split('&')
+                        .find_map(|kv| kv.strip_prefix("artifactType="))
+                        .map(|v| v.replace("%2B", "+").replace("%2F", "/").replace("%2f", "/"));
+                    let manifests = self.manifests.borrow();
+                    let mut descs = Vec::new();
+                    for ((r, d), m) in manifests.iter() {
+                        if r == repo && m.subject_digest.as_deref() == Some(subject_digest) {
+                            if let Some(ref want) = filter_at
+                                && m.artifact_type.as_deref() != Some(want.as_str())
+                            {
+                                continue;
+                            }
+                            descs.push(os_oci::OciDescriptor {
+                                media_type: m.media_type.clone(),
+                                digest: d.clone(),
+                                size: m.bytes.len() as u64,
+                                urls: None,
+                                annotations: m.annotations.clone(),
+                                artifact_type: m.artifact_type.clone(),
+                                platform: None,
+                                data: None,
+                            });
+                        }
+                    }
+                    let idx = os_oci::OciImageIndex {
+                        schema_version: 2,
+                        media_type: Some(os_oci::OCI_IMAGE_INDEX_MEDIA_TYPE.into()),
+                        artifact_type: None,
+                        manifests: descs,
+                        subject: None,
+                        annotations: None,
+                    };
+                    return Ok(reply(
+                        200,
+                        vec![("Content-Type", os_oci::OCI_IMAGE_INDEX_MEDIA_TYPE.into())],
+                        serde_json::to_vec(&idx).unwrap(),
+                    ));
+                }
+                if let Some((repo, reference)) = rest.rsplit_once("/manifests/") {
+                    if method == "PUT" {
+                        let digest = cowfs::oci_sha256(body).to_prefixed();
+                        let mt = headers
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                            .map(|(_, v)| v.clone())
+                            .unwrap_or_else(|| os_oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE.into());
+                        let val: Value = image::parse(body).map_err(|_| Errno::EINVAL)?;
+                        let (artifact_type, subject_digest, annotations) =
+                            if val.get("manifests").is_some() {
+                                let idx: os_oci::OciImageIndex =
+                                    serde_json::from_value(val).map_err(|_| Errno::EINVAL)?;
+                                (
+                                    idx.artifact_type,
+                                    idx.subject.map(|s| s.digest),
+                                    idx.annotations,
+                                )
+                            } else {
+                                let m: OciImageManifest =
+                                    serde_json::from_value(val).map_err(|_| Errno::EINVAL)?;
+                                (
+                                    m.effective_artifact_type().map(str::to_owned),
+                                    m.subject.map(|s| s.digest),
+                                    m.annotations,
+                                )
+                            };
+                        self.manifests.borrow_mut().insert(
+                            (repo.into(), digest.clone()),
+                            MockManifest {
+                                media_type: mt,
+                                artifact_type,
+                                subject_digest,
+                                annotations,
+                                bytes: body.to_vec(),
+                            },
+                        );
+                        if !reference.starts_with("sha256:") {
+                            self.tags
+                                .borrow_mut()
+                                .insert((repo.into(), reference.into()), digest.clone());
+                        }
+                        return Ok(reply(201, vec![("Docker-Content-Digest", digest)], Vec::new()));
+                    }
+                    if method == "GET" {
+                        let digest = if reference.starts_with("sha256:") {
+                            reference.to_string()
+                        } else {
+                            let Some(d) = self
+                                .tags
+                                .borrow()
+                                .get(&(repo.into(), reference.into()))
+                                .cloned()
+                            else {
+                                return Ok(reply(404, vec![], b"{}".to_vec()));
+                            };
+                            d
+                        };
+                        let manifests = self.manifests.borrow();
+                        let Some(m) = manifests.get(&(repo.into(), digest.clone())) else {
+                            return Ok(reply(404, vec![], b"{}".to_vec()));
+                        };
+                        return Ok(reply(
+                            200,
+                            vec![
+                                ("Content-Type", m.media_type.clone()),
+                                ("Docker-Content-Digest", digest),
+                            ],
+                            m.bytes.clone(),
+                        ));
+                    }
+                }
+                Ok(reply(404, vec![], b"{}".to_vec()))
+            })
+        }
+    }
+
+    fn make_trust_and_sig(seed: &[u8; 32], subject_bytes: &[u8]) -> (image::Trust, String, Vec<u8>) {
+        let pk = image::mldsa87_public_key_from_seed(seed);
+        let mut trust = image::Trust::default();
+        let key_id = trust.add_release_key(&pk).unwrap();
+        let sig = image::sign_mldsa87(image::SIGNING_DOMAIN_OCI_ARTIFACT_V3, subject_bytes, seed)
+            .unwrap();
+        let sig_json = serde_json::to_vec(&sig).unwrap();
+        (trust, key_id, sig_json)
+    }
+
+    fn sample_boot_cfg(trust_json: Option<String>, allow_unsigned_dev: bool) -> SandboxBootConfig {
+        SandboxBootConfig {
+            workload_id: "wl-1".into(),
+            attempt_generation: 1,
+            node_generation: 1,
+            node_id: "node-1".into(),
+            image_ref: "oci:org/app:v1".into(),
+            entrypoint: "/usr/bin/app.wasm".into(),
+            args: vec![],
+            env: BTreeMap::new(),
+            input_ref: None,
+            extra_inputs: BTreeMap::new(),
+            base_url: "http://mock.invalid".into(),
+            storage_token: "tok".into(),
+            instance_id: "inst-1".into(),
+            memory_max_bytes: default_mem_max(),
+            pids_max: default_pids_max(),
+            trust_json,
+            allow_unsigned_dev,
+        }
+    }
+
+    #[test]
+    fn sandbox_trust_plumbing_fails_closed_inherits_boot_trust_and_honors_dev_flag() {
+        crate::set_boot_trust_slot(None);
+
+        // 1. Production default: no trust + allow_unsigned_dev=false -> EACCES.
+        let prod_default = sample_boot_cfg(None, false);
+        assert_eq!(resolve_sandbox_trust(&prod_default), Err(Errno::EACCES));
+
+        // 2. Invalid trust_json -> EINVAL (never silently falls back to unsigned!).
+        let bad_trust = sample_boot_cfg(Some("{not-valid-trust}".into()), true);
+        assert_eq!(resolve_sandbox_trust(&bad_trust), Err(Errno::EINVAL));
+
+        // 3. Explicit allow_unsigned_dev=true with no trust anchor -> unsigned dev mode.
+        let dev_cfg = sample_boot_cfg(None, true);
+        assert_eq!(resolve_sandbox_trust(&dev_cfg), Ok((None, true)));
+
+        // 4. Worker boot trust slot (plumbed via Kernel::set_trust / set_boot_trust) is inherited.
+        let (trust, _, _) = make_trust_and_sig(&[0x51u8; 32], b"probe");
+        crate::set_boot_trust_slot(Some(trust.clone()));
+        assert_eq!(
+            resolve_sandbox_trust(&sample_boot_cfg(None, false)),
+            Ok((Some(trust.clone()), false))
+        );
+        // Even with allow_unsigned_dev=true, configured boot trust is enforced.
+        assert_eq!(
+            resolve_sandbox_trust(&sample_boot_cfg(None, true)),
+            Ok((Some(trust.clone()), false))
+        );
+
+        // 5. Explicit per-attempt trust_json overrides boot trust slot.
+        let (other_trust, _, _) = make_trust_and_sig(&[0x52u8; 32], b"probe");
+        let other_json = serde_json::to_string(&other_trust).unwrap();
+        assert_eq!(
+            resolve_sandbox_trust(&sample_boot_cfg(Some(other_json), false)),
+            Ok((Some(other_trust), false))
+        );
+
+        // 6. Kernel instance OCI trust lookup inherits boot trust & isolates per-instance dev opt-in.
+        let cfg_a = crate::oci_trust_for_instance("inst-a");
+        assert_eq!(cfg_a.trust, Some(trust.clone()));
+        assert!(!cfg_a.allow_unsigned_dev);
+        crate::set_boot_trust_slot(None);
+        crate::set_instance_oci_trust("inst-dev", None, true);
+        let cfg_dev = crate::oci_trust_for_instance("inst-dev");
+        assert!(cfg_dev.trust.is_none() && cfg_dev.allow_unsigned_dev);
+        let cfg_prod = crate::oci_trust_for_instance("inst-prod");
+        assert!(cfg_prod.trust.is_none() && !cfg_prod.allow_unsigned_dev);
+    }
+
+    #[test]
+    fn sandbox_oci_pull_and_ro_input_reject_unsigned_and_revoked_allow_signed_and_dev() {
+        let src_store = Rc::new(SandboxCowStore::default());
+        let src_vol = VolumeId("src-sb".into());
+        let ts = Timespec {
+            sec: 1_700_000_000,
+            nsec: 0,
+        };
+        ready(CowFs::format_volume(
+            &*src_store,
+            &*src_store,
+            src_vol.clone(),
+            0,
+            0,
+            0o755,
+            ts,
+        ))
+        .unwrap();
+        let src_fs = ready(CowFs::open(
+            Rc::clone(&src_store),
+            Rc::clone(&src_store),
+            src_vol.clone(),
+            CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+            sandbox_cowfs_cfg(),
+        ))
+        .unwrap();
+        let mut cred = Cred::root();
+        cred.umask = 0;
+        let mut opts = vfs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        let (_, fh) = ready(src_fs.create(&cred, &src_fs.root(), "data.txt", 0o644, &opts)).unwrap();
+        ready(src_fs.write_at(&fh, b"verified-sandbox-payload", vfs::WriteAt::Offset(0))).unwrap();
+        ready(src_fs.release(&fh)).unwrap();
+        ready(src_fs.commit_tx_group()).unwrap();
+        ready(src_fs.close_clean()).unwrap();
+
+        let reg = Rc::new(MockOciReg::default());
+        let client = OciClient::new("http://mock.invalid", Rc::clone(&reg));
+        ready(push_cowfs_snapshot(
+            &*src_store,
+            &*src_store,
+            &src_vol,
+            None,
+            &client,
+            "org/sb",
+            "v1",
+            OciPushOptions::default(),
+        ))
+        .unwrap();
+        let (sub_dig, sub_mt, sub_bytes) = ready(client.get_manifest("org/sb", "v1")).unwrap();
+        let (mut trust, key_id, sig_json) = make_trust_and_sig(&[0x61u8; 32], &sub_bytes);
+
+        // 1. Unsigned snapshot rejected in prod mode (both pull and lazy RO input mount).
+        let dst_store = Rc::new(SandboxCowStore::default());
+        assert_eq!(
+            ready(pull_image_into_sandbox(
+                &dst_store,
+                &client,
+                "oci:org/sb:v1",
+                Some(&trust),
+                false,
+            )),
+            Err(Errno::EACCES)
+        );
+        assert_eq!(
+            ready(pull_image_into_sandbox(
+                &dst_store,
+                &client,
+                "oci:org/sb:v1",
+                None,
+                false,
+            )),
+            Err(Errno::EACCES)
+        );
+        assert_eq!(
+            ready(mount_oci_ro_input(
+                client.clone(),
+                "oci:org/sb:v1",
+                Some(&trust),
+                false,
+            ))
+            .err(),
+            Some(Errno::EACCES)
+        );
+        assert_eq!(
+            ready(mount_oci_ro_input(
+                client.clone(),
+                "oci:org/sb:v1",
+                None,
+                false,
+            ))
+            .err(),
+            Some(Errno::EACCES)
+        );
+
+        // 2. Explicit dev flag allows unsigned pull and lazy RO mount.
+        let dev_store = Rc::new(SandboxCowStore::default());
+        let (dev_vol, dev_snap) = ready(pull_image_into_sandbox(
+            &dev_store,
+            &client,
+            "oci:org/sb:v1",
+            None,
+            true,
+        ))
+        .expect("dev flag allows unsigned pull");
+        assert!(ready(dev_store.get_snapshot(&dev_vol, &dev_snap)).is_ok());
+        assert!(
+            ready(mount_oci_ro_input(
+                client.clone(),
+                "oci:org/sb:v1",
+                None,
+                true,
+            ))
+            .is_ok()
+        );
+
+        // 3. Attach ML-DSA-87 referrer -> prod mode succeeds!
+        ready(cowfs::attach_pqc_signature(
+            &client,
+            "org/sb",
+            &sub_dig,
+            &sub_mt,
+            sub_bytes.len() as u64,
+            &sig_json,
+        ))
+        .unwrap();
+        let prod_store = Rc::new(SandboxCowStore::default());
+        let (prod_vol, prod_snap) = ready(pull_image_into_sandbox(
+            &prod_store,
+            &client,
+            "oci:org/sb:v1",
+            Some(&trust),
+            false,
+        ))
+        .expect("signed snapshot pull succeeds");
+        assert!(ready(prod_store.get_snapshot(&prod_vol, &prod_snap)).is_ok());
+        assert!(
+            ready(mount_oci_ro_input(
+                client.clone(),
+                "oci:org/sb:v1",
+                Some(&trust),
+                false,
+            ))
+            .is_ok()
+        );
+
+        // 4. Revoked key rejects both pull and lazy RO mount!
+        trust.revoked.insert(key_id);
+        let rev_store = Rc::new(SandboxCowStore::default());
+        assert_eq!(
+            ready(pull_image_into_sandbox(
+                &rev_store,
+                &client,
+                "oci:org/sb:v1",
+                Some(&trust),
+                false,
+            )),
+            Err(Errno::EACCES)
+        );
+        assert_eq!(
+            ready(mount_oci_ro_input(
+                client,
+                "oci:org/sb:v1",
+                Some(&trust),
+                false,
+            ))
+            .err(),
+            Some(Errno::EACCES)
+        );
     }
 }

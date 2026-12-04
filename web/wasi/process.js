@@ -1,5 +1,5 @@
 import { PixelSurface } from '../gui/pixel-surface.js';
-import { releaseId } from '../release.js';
+import { isReleaseId, releaseId } from '../release.js';
 // A process: a program built for wasm32-wasip1, or for WASIX, run in a Worker of its own.
 // All filesystem resolution, mount namespaces, `chroot`, handle-backed `cwd`, and open file
 // descriptions are owned by `os_vfs::Vfs` inside `crates/client-kernel`, reached over the
@@ -81,11 +81,11 @@ const forget = () => {};
 function* request(method, url, body, headers = {}, binary = false) {
   return yield { method, url: new URL(url, self.location.origin).href, body, headers, binary };
 }
-function sendSync({ method, url, body, headers, binary }) {
+export function sendSync({ method, url, body, headers = {}, binary = false }) {
   const xhr = new XMLHttpRequest();
   xhr.open(method, url, false);
   if (binary) xhr.responseType = 'arraybuffer';
-  if (/^[a-f0-9]{64}$/.test(releaseId)) xhr.setRequestHeader('X-OS-Release', releaseId);
+  if (isReleaseId(releaseId)) xhr.setRequestHeader('X-OS-Release', releaseId);
   for (const [name, value] of Object.entries(headers)) xhr.setRequestHeader(name, value);
   try { xhr.send(body ?? null); } catch { throw new Errno(EIO); }
   return { status: xhr.status, text: binary ? '' : xhr.responseText, bytes: binary ? new Uint8Array(xhr.response) : null };
@@ -4095,7 +4095,7 @@ const osApi = {
 };
 
 let started = false;
-onmessage = ({ data }) => {
+globalThis.onmessage = ({ data }) => {
   if (started && data.guiDisposeCanvas) { pixelSurfaces.dispose(data.guiDisposeCanvas); return; }
   if (started && data.guiCanvas) { void pixelSurfaces.bind(data.guiCanvas); return; }
   if (started) { received(data); return; }

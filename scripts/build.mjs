@@ -35,7 +35,8 @@ for (const [entry, path] of Object.entries(config.games || {})) {
 }
 const run = (command, args) => execFileSync(command, args, { stdio: 'inherit' });
 const copy = async (from, to) => writeFile(to, await readFile(from));
-const fileVersion = async relPath => createHash('sha384').update(await readFile(join(out, relPath))).digest('hex').slice(0, 16);
+const fileSha384 = async relPath => createHash('sha384').update(await readFile(join(out, relPath))).digest('hex');
+const fileVersion = async relPath => (await fileSha384(relPath)).slice(0, 16);
 async function copyTree(from, to) {
   await mkdir(to, { recursive: true });
   for (const item of await readdir(from, { withFileTypes: true })) {
@@ -209,21 +210,25 @@ for (const [, , bins] of previews) {
     await writeFile(join(out, bin + '_loader.js'), `importScripts('./${bin}.js');wasm_bindgen('./${bin}_bg.wasm').catch(e=>postMessage([0,false,String(e&&e.message||e)]));\n`);
   }
 }
+const pqcVerifyJsSha384 = await fileSha384('pqc-verify.js');
+const pqcVerifyWasmSha384 = await fileSha384('pqc_verify_bg.wasm');
+const pqcVerifyJsV = pqcVerifyJsSha384.slice(0, 16);
+const pqcVerifyWasmV = pqcVerifyWasmSha384.slice(0, 16);
+const pqcVerifyDefine = {
+  __OS_PQC_VERIFY_JS_V__: JSON.stringify(pqcVerifyJsV),
+  __OS_PQC_VERIFY_WASM_V__: JSON.stringify(pqcVerifyWasmV),
+  __OS_PQC_VERIFY_JS_SHA384__: JSON.stringify(pqcVerifyJsSha384),
+  __OS_PQC_VERIFY_WASM_SHA384__: JSON.stringify(pqcVerifyWasmSha384),
+};
 // The WASI engine's process, a Worker of its own (web/wasi/process.js), and /usr/bin's binary:
 // uutils' coreutils, built for wasm32-wasip1 (rustup target add wasm32-wasip1).
-await build({ absWorkingDir: root, entryPoints: { 'wasi-process': 'web/wasi/process.js' }, bundle: true, format: 'iife', outdir: out, minify: true });
+await build({ absWorkingDir: root, entryPoints: { 'wasi-process': 'web/wasi/process.js' }, bundle: true, format: 'iife', outdir: out, minify: true, define: pqcVerifyDefine });
 const wasiProcessV = await fileVersion('wasi-process.js');
 // Local-only images must never use the container compiler. Binaryen is embedded in this
 // separate Worker and loaded only for a local launch, not by the page or cloud loader.
 await build({ absWorkingDir: root, entryPoints: { 'local-compiler': 'web/kernel/local-compiler.js' }, external: ['node:*'], bundle: true, format: 'esm', outdir: out, minify: true });
-await build({ absWorkingDir: root, entryPoints: { 'login-session': 'web/kernel/login.js' }, bundle: true, format: 'esm', outdir: out, minify: true });
+await build({ absWorkingDir: root, entryPoints: { 'login-session': 'web/kernel/login.js' }, bundle: true, format: 'esm', outdir: out, minify: true, define: pqcVerifyDefine });
 const loginSessionV = await fileVersion('login-session.js');
-const pqcVerifyJsV = await fileVersion('pqc-verify.js');
-const pqcVerifyWasmV = await fileVersion('pqc_verify_bg.wasm');
-const pqcVerifyDefine = {
-  __OS_PQC_VERIFY_JS_V__: JSON.stringify(pqcVerifyJsV),
-  __OS_PQC_VERIFY_WASM_V__: JSON.stringify(pqcVerifyWasmV),
-};
 const pqcVerifyIife = await build({
   absWorkingDir: root,
   entryPoints: [join(out, 'pqc-verify.js')],
@@ -331,6 +336,7 @@ await build({
   define: {
     __OS_BUILD_TRANSFORMED__: JSON.stringify(transformed),
     __OS_WASI_PROCESS_V__: JSON.stringify(wasiProcessV),
+    ...pqcVerifyDefine,
   },
 });
 const executorHostV = await fileVersion('executor-host.js');

@@ -766,9 +766,15 @@ fn oci_05_sharded_cowfs_snapshot_mirror_offline_lazy_mount_corruption_and_fork()
             "mirror/snap",
             "mirrored",
             CowFsConfig::local_native(test_clock()),
+            Some(&trust),
+            false,
         )
         .await
         .expect("lazy mount from independent mirror succeeds while origin is offline");
+        assert_eq!(
+            mounted.head_store_rc().verified_key(),
+            Some(key_id.as_str())
+        );
 
         // ZERO COWP data packs downloaded at mount time!
         let pack_fetches_at_mount = reg_b
@@ -1264,5 +1270,206 @@ fn oci_snapshot_cas_pack_id_to_oci_sha256_mapping_and_tamper_rejection() {
         .await
         .unwrap_err();
         assert_eq!(err2, Errno::EIO);
+    });
+}
+
+#[test]
+fn oci_06_lazy_mount_and_pull_enforce_trust_revocation_and_explicit_dev_flag() {
+    run(async {
+        let head = Rc::new(MemoryHeadStore::new());
+        let packs = Rc::new(MemoryPackStore::new());
+        let vol = VolumeId("trust-mount-vol".into());
+        CowFs::format_volume(&*head, &*packs, vol.clone(), 0, 0, 0o755, (test_clock())())
+            .await
+            .unwrap();
+        let fs = CowFs::open(
+            Rc::clone(&head),
+            Rc::clone(&packs),
+            vol.clone(),
+            CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+            CowFsConfig::local_native(test_clock()),
+        )
+        .await
+        .unwrap();
+        write_new_file(&fs, "hello.txt", b"signed-lazy-mount").await;
+        fs.commit_tx_group().await.unwrap();
+        fs.close_clean().await.unwrap();
+
+        let reg = MockRegistry::new();
+        let client = reg.client("origin");
+        let pushed = push_cowfs_snapshot(
+            &*head,
+            &*packs,
+            &vol,
+            None,
+            &client,
+            "org/sysroot",
+            "v1",
+            OciPushOptions::default(),
+        )
+        .await
+        .unwrap();
+        let (sub_dig, sub_mt, sub_bytes) = client.get_manifest("org/sysroot", "v1").await.unwrap();
+        assert_eq!(sub_dig, pushed.manifest_digest);
+
+        let key = [0x33u8; 32];
+        let (sig_json, mut trust, key_id) = sign_bytes(&key, &sub_bytes);
+
+        // 1. Unsigned snapshot (no referrer attached) MUST fail closed in prod mode
+        //    both when a trust anchor is supplied AND when trust is None with allow_unsigned_dev=false.
+        assert_eq!(
+            open_oci_snapshot_cowfs(
+                reg.client("origin"),
+                "org/sysroot",
+                "v1",
+                CowFsConfig::local_native(test_clock()),
+                Some(&trust),
+                false,
+            )
+            .await
+            .err(),
+            Some(Errno::EACCES)
+        );
+        assert_eq!(
+            open_oci_snapshot_cowfs(
+                reg.client("origin"),
+                "org/sysroot",
+                "v1",
+                CowFsConfig::local_native(test_clock()),
+                None,
+                false,
+            )
+            .await
+            .err(),
+            Some(Errno::EACCES)
+        );
+        assert_eq!(
+            pull_cowfs_snapshot(
+                &client,
+                "org/sysroot",
+                "v1",
+                &*Rc::new(MemoryHeadStore::new()),
+                &*Rc::new(MemoryPackStore::new()),
+                &VolumeId("unsigned-prod".into()),
+                None,
+                (test_clock())(),
+                Some(&trust),
+                false,
+            )
+            .await
+            .unwrap_err(),
+            Errno::EACCES
+        );
+
+        // 2. Explicit dev flag (trust=None, allow_unsigned_dev=true) still permits unsigned mount & pull.
+        let dev_mounted = open_oci_snapshot_cowfs(
+            reg.client("origin"),
+            "org/sysroot",
+            "v1",
+            CowFsConfig::local_native(test_clock()),
+            None,
+            true,
+        )
+        .await
+        .expect("explicit dev flag allows unsigned lazy mount");
+        assert_eq!(dev_mounted.head_store_rc().verified_key(), None);
+        assert_eq!(
+            read_file_from_fs(&dev_mounted, "hello.txt").await.unwrap(),
+            b"signed-lazy-mount"
+        );
+        let dev_pull = pull_cowfs_snapshot(
+            &client,
+            "org/sysroot",
+            "v1",
+            &*Rc::new(MemoryHeadStore::new()),
+            &*Rc::new(MemoryPackStore::new()),
+            &VolumeId("unsigned-dev".into()),
+            None,
+            (test_clock())(),
+            None,
+            true,
+        )
+        .await
+        .expect("explicit dev flag allows unsigned pull");
+        assert_eq!(dev_pull.verified_key, None);
+
+        // 3. Attach ML-DSA-87 referrer signature -> verified lazy mount succeeds.
+        attach_pqc_signature(
+            &client,
+            "org/sysroot",
+            &sub_dig,
+            &sub_mt,
+            sub_bytes.len() as u64,
+            &sig_json,
+        )
+        .await
+        .unwrap();
+        let prod_mounted = open_oci_snapshot_cowfs(
+            reg.client("origin"),
+            "org/sysroot",
+            "v1",
+            CowFsConfig::local_native(test_clock()),
+            Some(&trust),
+            false,
+        )
+        .await
+        .expect("signed lazy mount succeeds with matching trust");
+        assert_eq!(
+            prod_mounted.head_store_rc().verified_key(),
+            Some(key_id.as_str())
+        );
+        assert_eq!(
+            read_file_from_fs(&prod_mounted, "hello.txt").await.unwrap(),
+            b"signed-lazy-mount"
+        );
+
+        // 4. Untrusted anchor rejects even if allow_unsigned_dev=true (trust anchor always enforced).
+        let (_, other_trust, _) = sign_bytes(&[0x99u8; 32], &sub_bytes);
+        assert_eq!(
+            open_oci_snapshot_cowfs(
+                reg.client("origin"),
+                "org/sysroot",
+                "v1",
+                CowFsConfig::local_native(test_clock()),
+                Some(&other_trust),
+                true,
+            )
+            .await
+            .err(),
+            Some(Errno::EACCES)
+        );
+
+        // 5. Revoking the signing key immediately rejects both lazy mount and pull.
+        trust.revoked.insert(key_id);
+        assert_eq!(
+            open_oci_snapshot_cowfs(
+                reg.client("origin"),
+                "org/sysroot",
+                "v1",
+                CowFsConfig::local_native(test_clock()),
+                Some(&trust),
+                false,
+            )
+            .await
+            .err(),
+            Some(Errno::EACCES)
+        );
+        assert_eq!(
+            pull_cowfs_snapshot(
+                &client,
+                "org/sysroot",
+                "v1",
+                &*Rc::new(MemoryHeadStore::new()),
+                &*Rc::new(MemoryPackStore::new()),
+                &VolumeId("revoked-pull".into()),
+                None,
+                (test_clock())(),
+                Some(&trust),
+                false,
+            )
+            .await
+            .unwrap_err(),
+            Errno::EACCES
+        );
     });
 }

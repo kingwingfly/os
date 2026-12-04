@@ -1,6 +1,6 @@
 import { bootCloudScope, bootVolumeOptions, findBootSysroot, parseBootCmdline } from './boot-target.js';
 import { enqueueSeat } from '../gui/seat-queue.js';
-import { asset as releaseAsset, isLegacyProfileError, releaseId, resetLegacyOfflineState } from '../release.js';
+import { asset as releaseAsset, decodeBase64UrlStrict, isLegacyProfileError, releaseId, resetLegacyOfflineState } from '../release.js';
 import { imageBlobRead } from './image-pager.js';
 import { createBootProfileStore } from './boot-profile.js';
 import { createCowfsStore } from './cowfs-store.js';
@@ -1048,6 +1048,11 @@ async function prepareCloudForCmdline(cmdline, choice) {
   return volume;
 }
 
+function isLoopbackHost() {
+  const host = globalThis.location?.hostname ?? '';
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+}
+
 function boot(bootOverride = null) {
   if (starting) return starting;
   let pendingChoice = null;
@@ -1069,6 +1074,7 @@ function boot(bootOverride = null) {
     let legacyProfileErr = null;
     let verifiedWasmBytes = null;
     let resolvedOffline = null;
+    let hasAnchoredTrustOrInstall = false;
     bootedOfflineReleaseId = null;
     bootedOfflinePinned = false;
     bootHealthMarked = false;
@@ -1093,6 +1099,9 @@ function boot(bootOverride = null) {
           const { createOfflineInstaller } = await import(asset('/offline-installer.js'));
           offlineInstaller ??= createOfflineInstaller();
           const st = await offlineInstaller.getState();
+          hasAnchoredTrustOrInstall = Boolean(
+            st && (st.trustRoot || st.active || st.previous || Object.keys(st.generations ?? {}).length > 0),
+          );
           if (st && (st.active || st.previous || st.generations?.[profile?.generation ?? releaseId])) {
             const resolved = await offlineInstaller.resolveInstalledForBoot({
               generation: profile?.generation ?? (releaseId !== 'legacy' ? releaseId : null),
@@ -1124,6 +1133,10 @@ function boot(bootOverride = null) {
             if (actualPqcSha !== resolved.release.loader.pqc_verify_sha384) {
               throw new Error('pqc-verify Wasm SHA-384 mismatch before instantiation.');
             }
+            if (typeof resolved.trustText === 'string') bootOpts.trustJson = resolved.trustText;
+            if (typeof resolved.kernelText === 'string') bootOpts.kernelJson = resolved.kernelText;
+            if (typeof resolved.kernelSigText === 'string') bootOpts.kernelSig = resolved.kernelSigText;
+            if (typeof resolved.manifestText === 'string') bootOpts.releaseJson = resolved.manifestText;
             if (resolved.images?.initramfs) {
               bootOpts.initramfs = JSON.stringify(resolved.images.initramfs);
               bootOpts.executeStage1Init = true;
@@ -1138,6 +1151,37 @@ function boot(bootOverride = null) {
                 ...(resolved.images.confext ?? []),
               ].map(img => JSON.stringify(img));
             }
+          } else if (releaseId !== 'legacy') {
+            const fetchText = async path => {
+              const res = await fetch(path, { cache: 'no-store' });
+              if (!res.ok) throw new Error(`Failed to fetch ${path} (HTTP ${res.status})`);
+              return await res.text();
+            };
+            const [releaseText, kernelText, kernelSigText] = await Promise.all([
+              fetchText(`/boot/releases/${releaseId}/manifest.json`),
+              fetchText(`/boot/releases/${releaseId}/kernel.json`),
+              fetchText(`/boot/releases/${releaseId}/kernel.sig`),
+            ]);
+            let trustText = null;
+            if (typeof st?.trustRoot?.rawTrustB64 === 'string' && st.trustRoot.rawTrustB64) {
+              trustText = new TextDecoder('utf-8', { fatal: true }).decode(
+                decodeBase64UrlStrict(st.trustRoot.rawTrustB64),
+              );
+            } else {
+              const entries = JSON.parse(await fetchText('/boot/entries'));
+              if (typeof entries?.trust_b64 === 'string' && entries.trust_b64) {
+                trustText = new TextDecoder('utf-8', { fatal: true }).decode(
+                  decodeBase64UrlStrict(entries.trust_b64),
+                );
+              } else if (entries?.trust && typeof entries.trust === 'object') {
+                trustText = JSON.stringify(entries.trust);
+              }
+            }
+            if (!trustText) throw new Error('Missing trust bundle for signed Release v3 boot.');
+            bootOpts.trustJson = trustText;
+            bootOpts.kernelJson = kernelText;
+            bootOpts.kernelSig = kernelSigText;
+            bootOpts.releaseJson = releaseText;
           }
         } catch (err) {
           if (isLegacyProfileError(err)) {
@@ -1150,6 +1194,15 @@ function boot(bootOverride = null) {
           }
         }
       }
+      if (
+        releaseId === 'legacy'
+        && !resolvedOffline
+        && !hasAnchoredTrustOrInstall
+        && !legacyProfileErr
+        && (hasTestStores || isLoopbackHost())
+      ) {
+        bootOpts.allowUnsignedKernel = true;
+      }
     }
 
     if (verifiedWasmBytes) {
@@ -1159,6 +1212,11 @@ function boot(bootOverride = null) {
     }
     self.wasm_bindgen = wasm_bindgen;
     kernel = new wasm_bindgen.Kernel('', kernelId);
+    if (bootOpts.trustJson && typeof kernel.set_trust === 'function') {
+      kernel.set_trust(bootOpts.trustJson);
+    } else if (bootOpts.allowUnsignedKernel && typeof kernel.set_allow_unsigned_oci_dev === 'function') {
+      kernel.set_allow_unsigned_oci_dev(true);
+    }
     self.kernel = kernel;
     if (!self.kernelRequest) {
       self.kernelRequest = async (type, args) => {
@@ -1187,11 +1245,13 @@ function boot(bootOverride = null) {
 
         // Stage 0: inspect the independent local `/boot` ESP (`os-esp-boot-v1`) BEFORE touching
         // any root volume (#128). 0 network RPCs offline!
+        const cachedOptsJson = bootOptsCached ? JSON.stringify(bootOptsCached) : undefined;
         let espInfo = null;
         try {
           espInfo = JSON.parse(await kernel.stage0_inspect(
             cowfsStore,
             profile ? JSON.stringify(profile) : undefined,
+            cachedOptsJson,
           ));
         } catch {
           espInfo = null;
@@ -1246,7 +1306,11 @@ function boot(bootOverride = null) {
           if (pendingChoice && !pendingChoice.bootEntryOverride && typeof pendingChoice.cmdlineOverride !== 'string') {
             // The loader default, one-shot, or ESP entry may have changed while the menu was open.
             try {
-              espInfo = JSON.parse(await kernel.stage0_inspect(cowfsStore, profile ? JSON.stringify(profile) : undefined));
+              espInfo = JSON.parse(await kernel.stage0_inspect(
+                cowfsStore,
+                profile ? JSON.stringify(profile) : undefined,
+                cachedOptsJson,
+              ));
             } catch { /* retain prior espInfo */ }
           }
           const entryCmdline = extractEntryCmdline(espInfo, effectiveOverride);
@@ -1303,6 +1367,7 @@ function boot(bootOverride = null) {
               espInfo = JSON.parse(await kernel.stage0_inspect(
                 cowfsStore,
                 profile ? JSON.stringify(profile) : undefined,
+                cachedOptsJson,
               ));
             } catch { /* retain prior espInfo */ }
             if (pendingChoice?.onAttemptResult) {
@@ -3619,10 +3684,24 @@ async function dispatch(message, host, tab, internal = false) {
     case 'boot_menu_inspect': return JSON.parse(await kernel.boot_menu_inspect());
     case 'boot_cowfs_root': {
       const store = args.store ?? cowfsStore ?? createCowfsStore();
+      let mergedOpts = args.opts != null
+        ? (typeof args.opts === 'string' ? JSON.parse(args.opts) : { ...args.opts })
+        : {};
+      if (bootOptsCached?.trustJson) {
+        mergedOpts = {
+          ...mergedOpts,
+          trustJson: bootOptsCached.trustJson,
+          ...(bootOptsCached.kernelJson ? { kernelJson: bootOptsCached.kernelJson } : {}),
+          ...(bootOptsCached.kernelSig ? { kernelSig: bootOptsCached.kernelSig } : {}),
+          ...(bootOptsCached.releaseJson ? { releaseJson: bootOptsCached.releaseJson } : {}),
+          allowUnsignedKernel: false,
+        };
+      }
+      const optsJson = Object.keys(mergedOpts).length > 0 ? JSON.stringify(mergedOpts) : undefined;
       const raw = await kernel.boot_cowfs_root(
         store,
         args.profile != null ? (typeof args.profile === 'string' ? args.profile : JSON.stringify(args.profile)) : undefined,
-        args.opts != null ? (typeof args.opts === 'string' ? args.opts : JSON.stringify(args.opts)) : undefined,
+        optsJson,
       );
       lastBootRes = JSON.parse(raw);
       currentBootStage = lastBootRes.stage;

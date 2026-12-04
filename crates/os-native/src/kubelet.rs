@@ -293,6 +293,12 @@ pub struct NativeKubeletRunOptions {
     pub capabilities: Vec<String>,
     pub ready_file: Option<PathBuf>,
     pub drain_flag: Option<Arc<AtomicBool>>,
+    /// External Trust v3 anchor file used to verify OCI sandbox images and lazy inputs.
+    pub trust_path: Option<PathBuf>,
+    /// Optional pre-loaded Trust v3 anchor (e.g. inherited from an in-process boot).
+    pub trust: Option<os_image::Trust>,
+    /// Explicit dev/test opt-in allowing unsigned OCI artifacts when no trust anchor is set.
+    pub allow_unsigned_dev: bool,
 }
 
 impl NativeKubeletRunOptions {
@@ -304,6 +310,9 @@ impl NativeKubeletRunOptions {
             capabilities: vec!["wasix".into(), "cowfs".into(), "oci".into()],
             ready_file: None,
             drain_flag: None,
+            trust_path: None,
+            trust: None,
+            allow_unsigned_dev: false,
         }
     }
 }
@@ -329,6 +338,9 @@ struct NativeSandboxRunner {
     store_dir: PathBuf,
     active: ActiveAttempts,
     revocations: Arc<PendingRevocations>,
+    trust: Option<os_image::Trust>,
+    trust_path: Option<PathBuf>,
+    allow_unsigned_dev: bool,
 }
 
 impl SandboxRunner for NativeSandboxRunner {
@@ -475,6 +487,9 @@ impl SandboxRunner for NativeSandboxRunner {
                     storage_token: read.cred.token,
                     instance_id: self.enroll.instance_id.clone(),
                     attempt_deadline: Some(monotonic_deadline),
+                    trust: self.trust.clone(),
+                    trust_path: self.trust_path.clone(),
+                    allow_unsigned_dev: self.allow_unsigned_dev,
                 }),
                 memory_max_bytes: req.spec.memory_max_bytes,
                 pids_max: req.spec.pids_max,
@@ -808,6 +823,9 @@ pub async fn run_native_kubelet_loop(
     let store_dir = kubelet_store_dir(&opts.state_dir);
     std::fs::create_dir_all(&store_dir)
         .map_err(|e| format!("create {}: {e}", store_dir.display()))?;
+    if let Some(ref trust_path) = opts.trust_path {
+        let _ = crate::release::load_external_trust(&store_dir, trust_path)?;
+    }
 
     let cluster_client = HttpClusterClient::from_enrollment(&enroll)?;
     let auth_client = NativeServiceAuthClient::new(&enroll.base_url);
@@ -1133,6 +1151,9 @@ pub async fn run_native_kubelet_loop(
         store_dir: store_dir.clone(),
         active: Arc::clone(&active),
         revocations: Arc::clone(&revocations),
+        trust: opts.trust.clone(),
+        trust_path: opts.trust_path.clone(),
+        allow_unsigned_dev: opts.allow_unsigned_dev,
     };
     let stager = NativeArtifactStager {
         enroll: enroll.clone(),
@@ -1814,6 +1835,9 @@ async fn attempt_credentials_expiry_and_cleanup_are_keyed_by_workload_and_genera
         auth_client: NativeServiceAuthClient::new("http://127.0.0.1:9999"),
         enroll: enroll.clone(),
         revocations: Arc::clone(&revocations),
+        trust: None,
+        trust_path: None,
+        allow_unsigned_dev: false,
     };
     let stager = NativeArtifactStager {
         active: active.clone(),

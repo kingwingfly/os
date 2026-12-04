@@ -194,7 +194,7 @@ impl BootProfile {
             _ => {}
         }
         if let Some(generation) = &self.generation
-            && (generation.len() != 96 || !generation.bytes().all(|b| b.is_ascii_hexdigit()))
+            && !abi::boot::is_lower_hex_sha384(generation)
         {
             return Err(Errno::EINVAL);
         }
@@ -314,13 +314,57 @@ pub struct ReleaseImages {
     pub root_template: Image,
     pub base: Image,
     pub extensions: Vec<Image>,
-    /// Optional Trust v3 anchor. When present, ESP kernel descriptors MUST verify
-    /// against an adjacent `<linux>.sig` under `os.kernel.v3` (ML-DSA-87).
+    /// Trust v3 anchor. ESP kernel descriptors MUST verify against an adjacent `<linux>.sig`
+    /// under `os.kernel.v3` (ML-DSA-87); missing trust fails closed unless `allow_unsigned_kernel`
+    /// is explicitly set for tests/dev.
     pub trust: Option<image::Trust>,
     /// Optional signed raw `WasmKernelDescriptor` JSON bytes seeded into a new ESP.
     pub kernel_descriptor_raw: Option<Vec<u8>>,
     /// Optional detached `os.kernel.v3` signature bytes seeded alongside `vmlinuz-os-wasm`.
     pub kernel_signature_raw: Option<Vec<u8>>,
+    /// Optional parsed Release v3 binding digests (C2/H2) enforced against ESP kernel and
+    /// initramfs descriptors.
+    pub release_binding: Option<crate::linux_boot::ReleaseKernelBinding>,
+    /// Explicit dev/test escape hatch ONLY honored when `trust.is_none()` and
+    /// `release_binding.is_none()`. Production callers must leave this `false`.
+    pub allow_unsigned_kernel: bool,
+}
+
+impl ReleaseImages {
+    fn esp_seed_artifacts(&self) -> crate::linux_boot::EspSeedArtifacts<'_> {
+        crate::linux_boot::EspSeedArtifacts {
+            kernel_raw: self.kernel_descriptor_raw.as_deref(),
+            kernel_sig: self.kernel_signature_raw.as_deref(),
+            initramfs_sha384: self
+                .release_binding
+                .as_ref()
+                .map(|b| b.initramfs_sha384.as_str()),
+        }
+    }
+
+    fn verify_seed_kernel_before_esp(&self) -> vfs::Result<()> {
+        if self.trust.is_none() {
+            if !self.allow_unsigned_kernel || self.release_binding.is_some() {
+                return Err(Errno::EACCES);
+            }
+            return Ok(());
+        }
+        let trust = self.trust.as_ref().expect("checked above");
+        match (
+            self.kernel_descriptor_raw.as_deref(),
+            self.kernel_signature_raw.as_deref(),
+        ) {
+            (Some(raw), Some(sig)) => {
+                let desc = crate::linux_boot::verify_descriptor(raw, sig, trust)?;
+                if let Some(ref binding) = self.release_binding {
+                    binding.verify_descriptor(raw, &desc)?;
+                }
+                Ok(())
+            }
+            (None, None) => Ok(()),
+            _ => Err(Errno::EACCES),
+        }
+    }
 }
 
 /// Portable two-stage standalone offline boot runtime.
@@ -1655,15 +1699,25 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
 
         // 2. Open the independent local `/boot` ESP (`os-esp-boot-v1`) FIRST before selecting
         //    or mounting `/sysroot`, resolve the single BLS entry + cmdline (`root=`, `os.usr=`,
-        //    `init=`), validate its kernel descriptor, and fail closed on RO oneshot consumption
-        //    (`BOOT-R3-P1-03`).
-        let version = self
-            .boot_profile
-            .generation
-            .as_deref()
-            .filter(|g| !g.is_empty())
-            .map(|g| format!("2.0.0-os+{}", &g[..g.len().min(12)]))
-            .unwrap_or_else(|| "2.0.0-os".to_string());
+        //    `init=`), verify its kernel descriptor (`os.kernel.v3` + C2 release binding), and fail
+        //    closed on RO oneshot consumption (`BOOT-R3-P1-03`).
+        let version = abi::boot::boot_version_for_generation(self.boot_profile.generation.as_deref())
+            .map_err(|_| Errno::EINVAL)?;
+        if let Err(e) = self.release.verify_seed_kernel_before_esp() {
+            return Ok(self
+                .enter_recovery(
+                    RecoveryReason::IoError {
+                        errno: errno_name(e),
+                        detail: format!(
+                            "kernel signature verification policy rejected boot before ESP open ({e:?})"
+                        ),
+                    },
+                    profile_vol_hint,
+                    Vec::new(),
+                    format!("Cannot verify kernel signature ({e:?})."),
+                )
+                .await);
+        }
         let default_local_uuid_hint = match &self.boot_profile.root {
             RootSpec::CowFs { volume_uuid, .. } => volume_uuid.as_deref(),
             _ => None,
@@ -1672,18 +1726,13 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             CowFsConfig::local_browser(Rc::clone(&self.clock_fn))
                 .with_arena(ArenaConfig::fixed_32mib()),
         );
-        let signed_kernel = self
-            .release
-            .kernel_descriptor_raw
-            .as_deref()
-            .zip(self.release.kernel_signature_raw.as_deref());
-        let esp = match crate::linux_boot::open_or_create_esp_with_kernel(
+        let esp = match crate::linux_boot::open_or_create_esp_with_seed(
             Rc::clone(&self.head_store),
             Rc::clone(&self.pack_store),
             default_local_uuid_hint,
             &version,
             esp_cfg,
-            signed_kernel,
+            self.release.esp_seed_artifacts(),
         )
         .await
         {
@@ -1728,20 +1777,16 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
                     .await);
             }
         };
-        let kernel_res = if let Some(ref trust) = self.release.trust {
-            crate::linux_boot::read_verified_esp_kernel_descriptor(
-                &esp.fs,
-                &esp_state.selected.kernel_path(),
-                trust,
-            )
-            .await
-        } else {
-            crate::linux_boot::read_esp_kernel_descriptor(
-                &esp.fs,
-                &esp_state.selected.kernel_path(),
-            )
-            .await
-        };
+        let kernel_res = crate::linux_boot::verify_esp_boot_kernel(
+            &esp.fs,
+            &esp_state.selected,
+            &crate::linux_boot::KernelVerificationPolicy {
+                trust: self.release.trust.as_ref(),
+                binding: self.release.release_binding.as_ref(),
+                allow_unsigned_kernel: self.release.allow_unsigned_kernel,
+            },
+        )
+        .await;
         let kernel_desc = match kernel_res {
             Ok(k) => k,
             Err(e) => {
@@ -3150,20 +3195,16 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
 
         // Update the default ESP BLS entry if writable so rolling back from a corrupt volume
         // also points `os-local.conf` to the rolled-back volume UUID.
-        let version = self
-            .boot_profile
-            .generation
-            .as_deref()
-            .filter(|g| !g.is_empty())
-            .map(|g| format!("2.0.0-os+{}", &g[..g.len().min(12)]))
-            .unwrap_or_else(|| "2.0.0-os".to_string());
-        if let Ok(esp) = crate::linux_boot::open_or_create_esp(
+        let version = abi::boot::boot_version_for_generation(self.boot_profile.generation.as_deref())
+            .map_err(|_| Errno::EINVAL)?;
+        if let Ok(esp) = crate::linux_boot::open_or_create_esp_with_seed(
             Rc::clone(&self.head_store),
             Rc::clone(&self.pack_store),
             Some(rolled_uuid.as_str()),
             &version,
             CowFsConfig::local_browser(Rc::clone(&self.clock_fn))
                 .with_arena(ArenaConfig::fixed_32mib()),
+            self.release.esp_seed_artifacts(),
         )
         .await
         {
@@ -3777,6 +3818,8 @@ impl OfflineBootRuntime {
         trust_json: Option<String>,
         kernel_json: Option<String>,
         kernel_sig: Option<String>,
+        release_json: Option<String>,
+        allow_unsigned_kernel: Option<bool>,
     ) -> Result<OfflineBootRuntime, JsValue> {
         let profile: BootProfile = serde_json::from_str(&boot_profile_json)
             .map_err(|e| js_errno(Errno::EINVAL, &format!("invalid boot profile: {e}")))?;
@@ -3794,6 +3837,21 @@ impl OfflineBootRuntime {
             ),
             _ => None,
         };
+        let release_binding = match release_json {
+            Some(ref s) if !s.trim().is_empty() => Some(
+                crate::linux_boot::ReleaseKernelBinding::from_release_json(s.as_bytes()).map_err(
+                    |e| js_errno(e, "invalid release manifest JSON for kernel binding"),
+                )?,
+            ),
+            _ => None,
+        };
+        let allow_unsigned = allow_unsigned_kernel.unwrap_or(false);
+        if trust.is_none() && (!allow_unsigned || release_binding.is_some()) {
+            return Err(js_errno(
+                Errno::EACCES,
+                "signed kernel verification requires trust_json unless allow_unsigned_kernel is explicitly enabled",
+            ));
+        }
 
         let adapter = Rc::new(JsCowfsStore { obj: store });
         let instance_id = format!("os-{}", crate::random_hex(12).map_err(map_vfs_err)?);
@@ -3807,8 +3865,14 @@ impl OfflineBootRuntime {
                 base,
                 extensions,
                 trust,
-                kernel_descriptor_raw: kernel_json.map(String::into_bytes),
-                kernel_signature_raw: kernel_sig.map(String::into_bytes),
+                kernel_descriptor_raw: kernel_json
+                    .filter(|s| !s.trim().is_empty())
+                    .map(String::into_bytes),
+                kernel_signature_raw: kernel_sig
+                    .filter(|s| !s.trim().is_empty())
+                    .map(String::into_bytes),
+                release_binding,
+                allow_unsigned_kernel: allow_unsigned,
             },
             Rc::clone(&adapter),
             adapter,

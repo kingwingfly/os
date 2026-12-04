@@ -32,6 +32,7 @@ use abi::{Errno, Error, S_IFDIR, S_IFREG};
 use cowfs::{CowFs, CowFsConfig, CowFsVolumeDevice};
 use cowtree::{ArenaConfig, COWFS_FORMAT_VERSION, HeadStore, RootObject, VolumeId};
 use image::{Image, Kind, Node};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -43,6 +44,119 @@ use vfs::{
     Vfs, WriteAt,
 };
 use wasm_bindgen::prelude::*;
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct KernelBootSecurityOpts {
+    #[serde(default, alias = "trust_json")]
+    trust_json: Option<String>,
+    #[serde(default, alias = "kernel_json")]
+    kernel_json: Option<String>,
+    #[serde(default, alias = "kernel_sig")]
+    kernel_sig: Option<String>,
+    #[serde(default, alias = "release_json")]
+    release_json: Option<String>,
+    #[serde(default, alias = "allow_unsigned_kernel")]
+    allow_unsigned_kernel: bool,
+}
+
+struct ParsedKernelBootSecurity {
+    trust: Option<image::Trust>,
+    kernel_raw: Option<Vec<u8>>,
+    kernel_sig: Option<Vec<u8>>,
+    binding: Option<crate::linux_boot::ReleaseKernelBinding>,
+    allow_unsigned_kernel: bool,
+}
+
+impl ParsedKernelBootSecurity {
+    fn from_opts_json(opts_json: Option<&str>) -> Result<Self, Error> {
+        let raw_opts: KernelBootSecurityOpts = match opts_json
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "null")
+        {
+            Some(s) => serde_json::from_str(s).map_err(|e| {
+                Error::because(Errno::EINVAL, format!("invalid boot security opts: {e}"))
+            })?,
+            None => KernelBootSecurityOpts::default(),
+        };
+        let trust = match raw_opts
+            .trust_json
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(s) => Some(image::Trust::parse(s.as_bytes()).map_err(|e| {
+                Error::because(Errno::EINVAL, format!("invalid trustJson bundle: {e}"))
+            })?),
+            None => None,
+        };
+        let binding = match raw_opts
+            .release_json
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(s) => Some(
+                crate::linux_boot::ReleaseKernelBinding::from_release_json(s.as_bytes()).map_err(
+                    |e| Error::because(e, "invalid releaseJson manifest for kernel binding"),
+                )?,
+            ),
+            None => None,
+        };
+        let kernel_raw = raw_opts
+            .kernel_json
+            .filter(|s| !s.trim().is_empty())
+            .map(String::into_bytes);
+        let kernel_sig = raw_opts
+            .kernel_sig
+            .filter(|s| !s.trim().is_empty())
+            .map(String::into_bytes);
+        Ok(Self {
+            trust,
+            kernel_raw,
+            kernel_sig,
+            binding,
+            allow_unsigned_kernel: raw_opts.allow_unsigned_kernel,
+        })
+    }
+
+    fn verify_before_esp(&self) -> vfs::Result<()> {
+        if self.trust.is_none() {
+            if !self.allow_unsigned_kernel || self.binding.is_some() {
+                return Err(Errno::EACCES);
+            }
+            return Ok(());
+        }
+        let trust = self.trust.as_ref().expect("checked above");
+        match (self.kernel_raw.as_deref(), self.kernel_sig.as_deref()) {
+            (Some(raw), Some(sig)) => {
+                let desc = crate::linux_boot::verify_descriptor(raw, sig, trust)?;
+                if let Some(ref b) = self.binding {
+                    b.verify_descriptor(raw, &desc)?;
+                }
+                Ok(())
+            }
+            (None, None) => Ok(()),
+            _ => Err(Errno::EACCES),
+        }
+    }
+
+    fn esp_seed_artifacts(&self) -> crate::linux_boot::EspSeedArtifacts<'_> {
+        crate::linux_boot::EspSeedArtifacts {
+            kernel_raw: self.kernel_raw.as_deref(),
+            kernel_sig: self.kernel_sig.as_deref(),
+            initramfs_sha384: self.binding.as_ref().map(|b| b.initramfs_sha384.as_str()),
+        }
+    }
+
+    fn policy(&self) -> crate::linux_boot::KernelVerificationPolicy<'_> {
+        crate::linux_boot::KernelVerificationPolicy {
+            trust: self.trust.as_ref(),
+            binding: self.binding.as_ref(),
+            allow_unsigned_kernel: self.allow_unsigned_kernel,
+        }
+    }
+}
 
 pub(crate) fn parse_cmdline_root_read_only(cmdline: &str) -> bool {
     let mut read_only = false;
@@ -1655,6 +1769,7 @@ impl Kernel {
         &self,
         store: JsValue,
         boot_profile_json: Option<String>,
+        opts_json: Option<String>,
     ) -> Result<String, JsValue> {
         let _guard = self.esp_lock.lock().await;
         let profile: BootProfile = match boot_profile_json.as_deref() {
@@ -1662,25 +1777,30 @@ impl Kernel {
                 .map_err(|e| fail(Error::because(Errno::EINVAL, e.to_string())))?,
             _ => BootProfile::default(),
         };
+        profile.validate().map_err(|e| fail(Error::from(e)))?;
+        let security =
+            ParsedKernelBootSecurity::from_opts_json(opts_json.as_deref()).map_err(fail)?;
+        if security.trust.is_some() {
+            security
+                .verify_before_esp()
+                .map_err(|e| fail(Error::from(e)))?;
+        }
         let default_local_uuid = match &profile.root {
             RootSpec::CowFs { volume_uuid, .. } => volume_uuid.as_deref(),
             _ => None,
         };
-        let version = profile
-            .generation
-            .as_deref()
-            .filter(|g| !g.is_empty())
-            .map(|g| format!("2.0.0-os+{}", &g[..g.len().min(12)]))
-            .unwrap_or_else(|| "2.0.0-os".to_string());
+        let version = abi::boot::boot_version_for_generation(profile.generation.as_deref())
+            .map_err(|e| fail(Error::because(Errno::EINVAL, e)))?;
         let js_store = Rc::new(JsCowfsStore { obj: store });
         let clock: Rc<dyn Fn() -> abi::fs::Timespec> = Rc::new(now_timespec);
 
-        let opened = crate::linux_boot::open_or_create_esp(
+        let opened = crate::linux_boot::open_or_create_esp_with_seed(
             Rc::clone(&js_store),
             Rc::clone(&js_store),
             default_local_uuid,
             &version,
             CowFsConfig::local_browser(clock).with_arena(ArenaConfig::fixed_32mib()),
+            security.esp_seed_artifacts(),
         )
         .await
         .map_err(|e| fail(Error::from(e)))?;
@@ -1868,6 +1988,8 @@ impl Kernel {
                     .map_err(|e| fail(Error::because(Errno::EINVAL, e.to_string())))
             })
             .transpose()?;
+        let security =
+            ParsedKernelBootSecurity::from_opts_json(opts_json.as_deref()).map_err(fail)?;
 
         let js_store = Rc::new(JsCowfsStore { obj: store });
         let vfs = self.vfs_rt.borrow().vfs.clone();
@@ -1959,12 +2081,8 @@ impl Kernel {
             rt.recovery = None;
         }
 
-        let version = profile
-            .generation
-            .as_deref()
-            .filter(|g| !g.is_empty())
-            .map(|g| format!("2.0.0-os+{}", &g[..g.len().min(12)]))
-            .unwrap_or_else(|| "2.0.0-os".to_string());
+        let version = abi::boot::boot_version_for_generation(profile.generation.as_deref())
+            .map_err(|e| fail(Error::because(Errno::EINVAL, e)))?;
 
         let default_local_uuid_hint = match &profile.root {
             RootSpec::CowFs { volume_uuid, .. } => volume_uuid.as_deref(),
@@ -2013,15 +2131,25 @@ impl Kernel {
                 p.id.clone(),
             ));
         }
+        if let Err(e) = security.verify_before_esp() {
+            return Ok(fail_to_stage0(
+                abi::boot::Stage1FailureKind::NotBootable,
+                format!("Kernel signature verification failed ({e:?})."),
+                Some(format!("{e:?}")),
+                None,
+                requested_label.unwrap_or_default().into(),
+            ));
+        }
         let (esp_cfg, binder) = bind_dirty_flush_timer(
             CowFsConfig::local_browser(clock.clone()).with_arena(ArenaConfig::fixed_32mib()),
         );
-        let esp = match crate::linux_boot::open_or_create_esp(
+        let esp = match crate::linux_boot::open_or_create_esp_with_seed(
             js_store.clone(),
             js_store.clone(),
             default_local_uuid_hint,
             &version,
             esp_cfg,
+            security.esp_seed_artifacts(),
         )
         .await
         {
@@ -2080,9 +2208,10 @@ impl Kernel {
                 ));
             }
         };
-        let kernel_desc = match crate::linux_boot::read_esp_kernel_descriptor(
+        let kernel_desc = match crate::linux_boot::verify_esp_boot_kernel(
             &esp.fs,
-            &chosen_bls_entry.kernel_path(),
+            chosen_bls_entry,
+            &security.policy(),
         )
         .await
         {
@@ -4803,6 +4932,8 @@ impl Kernel {
                     format!("invalid boot_opts_json: {e}"),
                 ))
             })?;
+        let security =
+            ParsedKernelBootSecurity::from_opts_json(boot_opts_json.as_deref()).map_err(fail)?;
         let mut profile: BootProfile = serde_json::from_str(&boot_profile_json).map_err(|e| {
             fail(Error::because(
                 Errno::EINVAL,
@@ -4990,14 +5121,23 @@ impl Kernel {
 
         // Open the independent local `/boot` ESP (`os-esp-boot-v1`) FIRST before selecting
         // or mounting `/sysroot`, resolve the single BLS entry + cmdline (`root=`, `os.usr=`,
-        // `init=`), validate its kernel descriptor, and fail closed on RO oneshot consumption
-        // (`BOOT-R3-P1-03`).
-        let version = profile
-            .generation
-            .as_deref()
-            .filter(|g| !g.is_empty())
-            .map(|g| format!("2.0.0-os+{}", &g[..g.len().min(12)]))
-            .unwrap_or_else(|| "2.0.0-os".to_string());
+        // `init=`), verify its kernel descriptor (`os.kernel.v3` + C2 release binding), and fail
+        // closed on RO oneshot consumption (`BOOT-R3-P1-03`).
+        let version = abi::boot::boot_version_for_generation(profile.generation.as_deref())
+            .map_err(|e| fail(Error::because(Errno::EINVAL, e)))?;
+        if let Err(e) = security.verify_before_esp() {
+            return Ok(enter_recovery(
+                &profile,
+                RecoveryReason::IoError {
+                    errno: format!("{e:?}"),
+                    detail: format!("kernel signature verification failed: {e:?}"),
+                },
+                profile_vol_hint,
+                Vec::new(),
+                format!("Cannot verify kernel signature ({e:?})."),
+                None,
+            ));
+        }
         let default_local_uuid_hint = match &profile.root {
             RootSpec::CowFs { volume_uuid, .. } => volume_uuid.as_deref(),
             _ => None,
@@ -5017,12 +5157,13 @@ impl Kernel {
         let (esp_cfg, esp_binder) = bind_dirty_flush_timer(
             CowFsConfig::local_browser(clock.clone()).with_arena(ArenaConfig::fixed_32mib()),
         );
-        let esp = match crate::linux_boot::open_or_create_esp(
+        let esp = match crate::linux_boot::open_or_create_esp_with_seed(
             js_store.clone(),
             js_store.clone(),
             default_local_uuid_hint,
             &version,
             esp_cfg,
+            security.esp_seed_artifacts(),
         )
         .await
         {
@@ -5073,9 +5214,10 @@ impl Kernel {
         };
         let chosen_bls_entry = preset.unwrap_or(&esp_state.selected).clone();
         let chosen_oneshot_used = preset.is_none() && esp_state.oneshot_used;
-        let kernel_desc = match crate::linux_boot::read_esp_kernel_descriptor(
+        let kernel_desc = match crate::linux_boot::verify_esp_boot_kernel(
             &esp.fs,
-            &chosen_bls_entry.kernel_path(),
+            &chosen_bls_entry,
+            &security.policy(),
         )
         .await
         {
@@ -7083,5 +7225,113 @@ mod stage1_validation_tests {
 
         // Interactive Stage 2 cloud sign-in may still request full/wildcard session scopes.
         assert!(validate_boot_cloud_scope(BootStage::Stage2, &RemoteScope::full()).is_ok());
+    }
+
+    #[test]
+    fn kernel_boot_security_opts_fail_closed_and_enforce_c2_binding() {
+        // 1. Default / omitted opts -> fails closed EACCES.
+        let empty = ParsedKernelBootSecurity::from_opts_json(None).unwrap();
+        assert_eq!(empty.verify_before_esp().unwrap_err(), Errno::EACCES);
+
+        // 2. Explicit allowUnsignedKernel:true without trust or releaseJson succeeds.
+        let dev = ParsedKernelBootSecurity::from_opts_json(Some(
+            r#"{"allowUnsignedKernel":true}"#,
+        ))
+        .unwrap();
+        assert!(dev.verify_before_esp().is_ok());
+
+        // 3. Valid trust + signed kernel + matching releaseJson passes; tampered/mismatched fails.
+        let release_seed = [0x66u8; 32];
+        let release_pk = image::mldsa87_public_key_from_seed(&release_seed);
+        let trust = image::Trust {
+            format: "os.trust".to_string(),
+            version: image::TRUST_VERSION,
+            epoch: 1,
+            min_release_seq: 0,
+            root_mldsa_keys: std::collections::BTreeMap::new(),
+            root_slh_keys: std::collections::BTreeMap::new(),
+            release_keys: std::collections::BTreeMap::from([
+                image::TrustKeyEntry::new(image::ALG_ML_DSA_87, &release_pk).unwrap(),
+            ]),
+            revoked: std::collections::BTreeSet::new(),
+        };
+        let trust_str = serde_json::to_string(&trust).unwrap();
+        let k_sha = image::digest(b"wasm-kernel-bytes");
+        let i_sha = image::digest(b"initramfs-image-bytes");
+        let desc = abi::boot::default_kernel_descriptor_with_digests("3.0.0", &k_sha, &i_sha);
+        let kernel_str = serde_json::to_string(&desc).unwrap();
+        let kernel_sha = image::digest(kernel_str.as_bytes());
+        let sig_str = serde_json::to_string(
+            &image::sign_mldsa87(
+                image::SIGNING_DOMAIN_KERNEL_V3,
+                kernel_str.as_bytes(),
+                &release_seed,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let release_str = json!({
+            "format": "os.release",
+            "version": 3,
+            "initramfs": i_sha,
+            "kernel_descriptor_sha384": kernel_sha,
+            "loader": { "client_kernel_sha384": k_sha },
+        })
+        .to_string();
+
+        let good_opts = json!({
+            "trustJson": trust_str,
+            "kernelJson": kernel_str,
+            "kernelSig": sig_str,
+            "releaseJson": release_str,
+        })
+        .to_string();
+        let parsed = ParsedKernelBootSecurity::from_opts_json(Some(&good_opts)).unwrap();
+        assert!(parsed.verify_before_esp().is_ok());
+
+        // releaseJson without trustJson MUST fail closed even if allowUnsignedKernel:true!
+        let no_trust_with_rel = json!({
+            "releaseJson": release_str,
+            "allowUnsignedKernel": true,
+        })
+        .to_string();
+        let parsed = ParsedKernelBootSecurity::from_opts_json(Some(&no_trust_with_rel)).unwrap();
+        assert_eq!(parsed.verify_before_esp().unwrap_err(), Errno::EACCES);
+
+        // kernelJson without kernelSig under trust MUST fail closed EACCES.
+        let missing_sig = json!({
+            "trustJson": trust_str,
+            "kernelJson": kernel_str,
+        })
+        .to_string();
+        let parsed = ParsedKernelBootSecurity::from_opts_json(Some(&missing_sig)).unwrap();
+        assert_eq!(parsed.verify_before_esp().unwrap_err(), Errno::EACCES);
+
+        // Tampered kernelJson under trust fails closed EACCES.
+        let tampered_kernel = format!("{kernel_str} ");
+        let bad_sig_opts = json!({
+            "trustJson": trust_str,
+            "kernelJson": tampered_kernel,
+            "kernelSig": sig_str,
+            "releaseJson": release_str,
+        })
+        .to_string();
+        let parsed = ParsedKernelBootSecurity::from_opts_json(Some(&bad_sig_opts)).unwrap();
+        assert_eq!(parsed.verify_before_esp().unwrap_err(), Errno::EACCES);
+
+        // Malformed / non-ASCII BootProfile generation fails validation without panicking.
+        for bad_gen in [
+            "éééééééééééé",
+            &"A".repeat(96),
+            &"a".repeat(64),
+            "",
+        ] {
+            let prof = BootProfile {
+                generation: Some(bad_gen.to_string()),
+                ..BootProfile::default()
+            };
+            assert_eq!(prof.validate().unwrap_err(), Errno::EINVAL);
+            assert!(abi::boot::boot_version_for_generation(prof.generation.as_deref()).is_err());
+        }
     }
 }

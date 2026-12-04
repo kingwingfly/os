@@ -28,7 +28,7 @@ fn usage() -> &'static str {
        os-native token revoke --state <DIR> <ID_OR_PREFIX> [--json]\n\
        os-native inspect --state <DIR> [--json]\n\
        os-native kubelet enroll --state <DIR> --url <URL> (--bootstrap-token <TOK> | --bootstrap-token-file <FILE>) [--json]\n\
-       os-native kubelet run --state <DIR> [--lease-ttl <SECS>] [--label <K=V>]... [--ready-file <PATH>]\n\
+       os-native kubelet run --state <DIR> [--trust <EXTERNAL_FILE> | --allow-unsigned-dev] [--lease-ttl <SECS>] [--label <K=V>]... [--ready-file <PATH>]\n\
        os-native kubelet submit --url <URL> --token <TOK> --instance <ID> --tenant <TENANT> [--cluster <NAME>] --spec <FILE> [--wait] [--json]\n\
        os-native kubelet cancel --url <URL> --token <TOK> --instance <ID> --tenant <TENANT> [--cluster <NAME>] <WORKLOAD_ID> [--json]\n\
        os-native kubelet status --state <DIR> [--json]\n\
@@ -721,6 +721,8 @@ async fn cmd_kubelet(args: &[String]) -> Result<i32, String> {
         }
         "run" => {
             let mut state_dir: Option<PathBuf> = None;
+            let mut trust_path: Option<PathBuf> = None;
+            let mut allow_unsigned_dev = false;
             let mut lease_ttl_secs = 15u64;
             let mut labels: BTreeMap<String, String> = BTreeMap::new();
             let mut ready_file: Option<PathBuf> = None;
@@ -731,6 +733,10 @@ async fn cmd_kubelet(args: &[String]) -> Result<i32, String> {
                     "--state" => {
                         state_dir = Some(PathBuf::from(next_arg(rest, &mut i, "--state")?));
                     }
+                    "--trust" => {
+                        trust_path = Some(PathBuf::from(next_arg(rest, &mut i, "--trust")?));
+                    }
+                    "--allow-unsigned-dev" => allow_unsigned_dev = true,
                     "--url" => url_override = Some(next_arg(rest, &mut i, "--url")?),
                     "--lease-ttl" => {
                         let v = next_arg(rest, &mut i, "--lease-ttl")?;
@@ -758,6 +764,8 @@ async fn cmd_kubelet(args: &[String]) -> Result<i32, String> {
                 enroll.set_endpoint(&u)?;
             }
             let mut opts = NativeKubeletRunOptions::new(state_dir);
+            opts.trust_path = trust_path;
+            opts.allow_unsigned_dev = allow_unsigned_dev;
             opts.lease_ttl_secs = lease_ttl_secs;
             opts.labels = labels;
             opts.ready_file = ready_file;

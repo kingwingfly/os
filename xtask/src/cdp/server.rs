@@ -612,7 +612,7 @@ fn serve(
                     serde_json::to_vec(&rv2.trust_json).unwrap_or_else(|_| b"{}".to_vec())
                 });
             let trust_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&raw_trust_bytes);
-            let body = json!({
+            let mut body_val = json!({
                 "format": "os.boot",
                 "version": 3,
                 "default": rv2.release_id,
@@ -620,9 +620,14 @@ fn serve(
                 "schema": 10,
                 "trust": rv2.trust_json,
                 "trust_b64": trust_b64,
-            })
-            .to_string()
-            .into_bytes();
+            });
+            if let Ok(rots_raw) = fs::read(rv2.bundle_dir.join("trust-rotations.json"))
+                && let Ok(rots_val) = serde_json::from_slice::<Value>(&rots_raw)
+                && rots_val.is_array()
+            {
+                body_val["trust_rotations"] = rots_val;
+            }
+            let body = body_val.to_string().into_bytes();
             let headers =
                 "Content-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\n";
             response_headers(&mut writer, "200 OK", headers, body.len() as u64)?;
@@ -872,6 +877,8 @@ mod tests {
         fs::write(dist.join("pqc-verify.js"), "export function verify_ml_dsa_87(){}").unwrap();
         fs::write(dist.join("pqc_verify_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
         fs::write(bundle.join("releases/rel-a/manifest.json"), r#"{"id":"rel-a"}"#).unwrap();
+        fs::write(bundle.join("releases/rel-a/kernel.json"), r#"{"kind":"os.wasm.kernel"}"#).unwrap();
+        fs::write(bundle.join("releases/rel-a/kernel.sig"), r#"{"alg":"ml-dsa-87"}"#).unwrap();
         fs::write(bundle.join("images/img1.sig"), r#"{"sig":"ok"}"#).unwrap();
         fs::write(bundle.join("blobs").join(&blob_sha), b"0123456789abcdef").unwrap();
 
@@ -906,13 +913,27 @@ mod tests {
         assert_eq!(entries["trust"]["epoch"], 1);
         assert!(entries["trust_b64"].as_str().is_some_and(|s| !s.is_empty()));
 
-        // /boot/releases, /boot/images, and /boot/blobs Range + If-Range
+        // /boot/releases (manifest + kernel.json + kernel.sig), /boot/images, and /boot/blobs Range + If-Range
         assert_eq!(
             http.get("/boot/releases/rel-a/manifest.json", &[])
                 .unwrap()
                 .json()
                 .unwrap()["id"],
             "rel-a"
+        );
+        assert_eq!(
+            http.get("/boot/releases/rel-a/kernel.json", &[])
+                .unwrap()
+                .json()
+                .unwrap()["kind"],
+            "os.wasm.kernel"
+        );
+        assert_eq!(
+            http.get("/boot/releases/rel-a/kernel.sig", &[])
+                .unwrap()
+                .json()
+                .unwrap()["alg"],
+            "ml-dsa-87"
         );
         assert_eq!(
             http.get("/boot/images/img1.sig", &[]).unwrap().json().unwrap()["sig"],

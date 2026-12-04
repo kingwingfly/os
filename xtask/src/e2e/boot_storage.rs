@@ -26,8 +26,8 @@ use crate::cdp::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use os_image::{
-    CHUNK_SIZE_DEFAULT, Image, Release, SIGNING_DOMAIN_IMAGE_V3, SIGNING_DOMAIN_RELEASE_V3, Trust,
-    b64url_encode, digest, sign_mldsa87, sign_trust_rotation,
+    CHUNK_SIZE_DEFAULT, Image, Release, SIGNING_DOMAIN_IMAGE_V3, SIGNING_DOMAIN_KERNEL_V3,
+    SIGNING_DOMAIN_RELEASE_V3, Trust, b64url_encode, digest, sign_mldsa87, sign_trust_rotation,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha384};
@@ -249,11 +249,37 @@ fn derive_bad_stage1_init_release(
     if let Some(obj) = manifest.as_object_mut() {
         obj.remove("release_seq");
     }
+    let base_kernel_path = bundle_dir.join(format!("releases/{}/kernel.json", base.release_id));
+    let bad_kernel_pair = if base_kernel_path.is_file() {
+        let raw_kernel = fs::read(&base_kernel_path)?;
+        let mut kernel_val: Value = serde_json::from_slice(&raw_kernel)
+            .map_err(|e| fail(format!("parse base kernel.json: {e}")))?;
+        kernel_val["initramfs_sha384"] = json!(bad_img_id);
+        let kernel_bytes = serde_json::to_vec(&kernel_val)
+            .map_err(|e| fail(format!("encode bad kernel.json: {e}")))?;
+        let kernel_sig = sign_detached(SIGNING_DOMAIN_KERNEL_V3, &kernel_bytes, key_seed)?;
+        if manifest.get("kernel_descriptor_sha384").is_some() {
+            manifest["kernel_descriptor_sha384"] = json!(digest(&kernel_bytes));
+        }
+        Some((kernel_bytes, kernel_sig))
+    } else {
+        None
+    };
     let bad_rel_bytes =
         serde_json::to_vec(&manifest).map_err(|e| fail(format!("encode bad release: {e}")))?;
     Release::parse(&bad_rel_bytes).map_err(|e| fail(format!("validate bad release: {e}")))?;
     let bad_rel_id = digest(&bad_rel_bytes);
     link_release_assets(bundle_dir, &base.release_id, &bad_rel_id)?;
+    if let Some((kernel_bytes, kernel_sig)) = bad_kernel_pair {
+        fs::write(
+            bundle_dir.join(format!("releases/{bad_rel_id}/kernel.json")),
+            &kernel_bytes,
+        )?;
+        fs::write(
+            bundle_dir.join(format!("releases/{bad_rel_id}/kernel.sig")),
+            &kernel_sig,
+        )?;
+    }
     fs::write(
         bundle_dir.join(format!("releases/{bad_rel_id}/manifest.json")),
         &bad_rel_bytes,
@@ -1256,17 +1282,75 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
     let prep = kbd_page.evaluate_async(
         r#"(async () => {
             const c = window.osStandaloneConsole;
-            const mk = await c.exec("sudo cp /boot/vmlinuz-os-wasm /boot/vmlinuz-alt-wasm");
+            const hasSig = await c.exec("test -f /boot/vmlinuz-os-wasm.sig");
+            const initrdText = await c.readText('/boot/initramfs-os.img');
+            // Negative B2 checks: custom kernel WITHOUT .sig and TAMPERED custom kernel with copied .sig
+            const mkUnsigned = await c.exec("sudo cp /boot/vmlinuz-os-wasm /boot/vmlinuz-unsigned-wasm");
+            const addUnsigned = await c.exec("sudo bootctl add os-unsigned --title 'Unsigned Kernel' --linux /vmlinuz-unsigned-wasm --version 3.1.0 --options 'root=cowfs:UUID=auto rw unsigned_kernel=1'");
+            const mkTampered = await c.exec("sudo sh -c 'cp /boot/vmlinuz-os-wasm /boot/vmlinuz-tampered-wasm && printf \" \" >> /boot/vmlinuz-tampered-wasm && cp /boot/vmlinuz-os-wasm.sig /boot/vmlinuz-tampered-wasm.sig'");
+            const addTampered = await c.exec("sudo bootctl add os-tampered --title 'Tampered Kernel' --linux /vmlinuz-tampered-wasm --version 3.1.0 --options 'root=cowfs:UUID=auto rw tampered_kernel=1'");
+            // Positive B2 check: copy BOTH vmlinuz-os-wasm AND its .sig sidecar for the valid alternate entry
+            const mk = await c.exec("sudo cp /boot/vmlinuz-os-wasm /boot/vmlinuz-alt-wasm && sudo cp /boot/vmlinuz-os-wasm.sig /boot/vmlinuz-alt-wasm.sig");
             const add = await c.exec("sudo bootctl add os-alt --title 'Alt Stage0 Kernel' --linux /vmlinuz-alt-wasm --version 3.1.0 --options 'root=cowfs:UUID=auto rw alt_entry=1'");
-            const to = await c.exec('sudo bootctl set-timeout menu-force');
             await c.syncFs();
-            return { mk, add, to };
+            return { hasSig, initrdText, mkUnsigned, addUnsigned, mkTampered, addTampered, mk, add };
         })()"#,
     )?;
-    for key in ["mk", "add", "to"] {
+    for key in ["hasSig", "mkUnsigned", "addUnsigned", "mkTampered", "addTampered", "mk", "add"] {
         check(
             prep[key]["code"] == 0,
             format!("console stage0 prep {key} failed: {prep}"),
+        )?;
+    }
+    let initrd_desc: Value = parse_json(
+        prep["initrdText"].as_str().unwrap_or_default(),
+        "ESP initramfs-os.img descriptor",
+    )?;
+    check(
+        initrd_desc["kind"] == "os.wasm.initramfs"
+            && initrd_desc["sha384"]
+                .as_str()
+                .is_some_and(|s| s.len() == 96 && s != abi::boot::EMPTY_SHA384),
+        format!("ESP initramfs-os.img must carry real release.initramfs digest: {initrd_desc}"),
+    )?;
+
+    // Negative B2 checks on standalone boot: unsigned & tampered kernel descriptors MUST fail closed into stage1_recovery!
+    let neg_unsigned = kbd_page.evaluate_async(
+        "window.osStandaloneConsole.rebootWithBootEntry('os-unsigned.conf')",
+    )?;
+    check(
+        neg_unsigned["status"]["stage"] == "stage1_recovery",
+        format!("unsigned custom kernel descriptor MUST NOT boot (expected stage1_recovery): {neg_unsigned}"),
+    )?;
+    let neg_tampered = kbd_page.evaluate_async(
+        "window.osStandaloneConsole.rebootWithBootEntry('os-tampered.conf')",
+    )?;
+    check(
+        neg_tampered["status"]["stage"] == "stage1_recovery",
+        format!("tampered custom kernel descriptor MUST NOT boot (expected stage1_recovery): {neg_tampered}"),
+    )?;
+    // Recover back to valid signed default entry, clean up negative entries so keyboard index order is deterministic, and set menu-force.
+    let recovered_local = kbd_page.evaluate_async(
+        "window.osStandaloneConsole.rebootWithBootEntry('os-local.conf')",
+    )?;
+    check(
+        recovered_local["status"]["stage"] == "stage2",
+        format!("recovery reboot into signed os-local.conf failed: {recovered_local}"),
+    )?;
+    let prep_menu = kbd_page.evaluate_async(
+        r#"(async () => {
+            const c = window.osStandaloneConsole;
+            const rm1 = await c.exec("sudo bootctl remove os-unsigned");
+            const rm2 = await c.exec("sudo bootctl remove os-tampered");
+            const to = await c.exec('sudo bootctl set-timeout menu-force');
+            await c.syncFs();
+            return { rm1, rm2, to };
+        })()"#,
+    )?;
+    for key in ["rm1", "rm2", "to"] {
+        check(
+            prep_menu[key]["code"] == 0,
+            format!("console stage0 prep_menu {key} failed: {prep_menu}"),
         )?;
     }
 
@@ -1373,6 +1457,117 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
 
     let _ = close_clean_standalone(&kbd_page);
     no_sw_page_exceptions(&kbd_page)?;
+
+    // 10. Normal desktop (`boot_cowfs_root`) B2 check under signed Release v3:
+    //     valid custom descriptor + `.sig` boots via oneshot; unsigned custom descriptor (no `.sig`)
+    //     fails closed into Stage 0 menu (`not_bootable`) and recovers to signed `os-local.conf`.
+    let desk_ctx = ctx.browser.new_context()?;
+    let desk_page = desk_ctx.new_page()?;
+    install_release_v2(&desk_page, &s0_origin, &rel.release_id)?;
+    desk_page.navigate(&format!("{s0_origin}/"))?;
+    wait_for_desktop_ready(&desk_page)?;
+    exec_cmd_ok(
+        &desk_page,
+        &["test", "-f", "/boot/vmlinuz-os-wasm.sig"],
+        ExecOpts::default(),
+    )?;
+    exec_cmd_ok(
+        &desk_page,
+        &[
+            "sh",
+            "-c",
+            "cp /boot/vmlinuz-os-wasm /boot/vmlinuz-custom-wasm && cp /boot/vmlinuz-os-wasm.sig /boot/vmlinuz-custom-wasm.sig && cp /boot/vmlinuz-os-wasm /boot/vmlinuz-unsigned-wasm",
+        ],
+        sudo.clone(),
+    )?;
+    exec_cmd_ok(
+        &desk_page,
+        &[
+            "bootctl",
+            "add",
+            "os-custom",
+            "--title",
+            "Signed Custom Desktop Kernel",
+            "--linux",
+            "/vmlinuz-custom-wasm",
+            "--version",
+            "3.1.0",
+            "--options",
+            "root=cowfs:UUID=auto rw signed_custom=1",
+        ],
+        sudo.clone(),
+    )?;
+    exec_cmd_ok(
+        &desk_page,
+        &[
+            "bootctl",
+            "add",
+            "os-unsigned",
+            "--title",
+            "Unsigned Desktop Kernel",
+            "--linux",
+            "/vmlinuz-unsigned-wasm",
+            "--version",
+            "3.1.0",
+            "--options",
+            "root=cowfs:UUID=auto rw unsigned_custom=1",
+        ],
+        sudo.clone(),
+    )?;
+    // Positive: signed custom entry + .sig boots to Stage 2 desktop.
+    exec_cmd_ok(
+        &desk_page,
+        &["bootctl", "set-oneshot", "os-custom.conf"],
+        sudo.clone(),
+    )?;
+    desk_page.evaluate_async("window.os.closeCleanRoot()")?;
+    desk_page.reload()?;
+    wait_for_desktop_ready(&desk_page)?;
+    let signed_desk_status = parse_json(
+        &exec_cmd_ok(
+            &desk_page,
+            &["bootctl", "status", "--json"],
+            ExecOpts::default(),
+        )?
+        .stdout,
+        "signed desktop post-oneshot status",
+    )?;
+    check(
+        signed_desk_status["active"]["entry_id"] == "os-custom.conf"
+            && signed_desk_status["active"]["linux"] == "/boot/vmlinuz-custom-wasm",
+        format!("signed custom desktop kernel did not boot: {signed_desk_status}"),
+    )?;
+    // Negative: unsigned custom descriptor (NO .sig) MUST NOT boot; falls to Stage 0 menu and recovers via default os-local.conf.
+    exec_cmd_ok(
+        &desk_page,
+        &["bootctl", "set-oneshot", "os-unsigned.conf"],
+        sudo.clone(),
+    )?;
+    desk_page.evaluate_async("window.os.closeCleanRoot()")?;
+    desk_page.reload()?;
+    wait_visible(&desk_page, "[data-stage0-menu]")?;
+    wait_visible(&desk_page, r#"[data-stage0-failure="not_bootable"]"#)?;
+    desk_page.click_selector("[data-stage0-boot-local]")?;
+    desk_page.wait_for(
+        READY,
+        POLL,
+        "document.querySelector('[data-stage0-menu]') === null",
+    )?;
+    wait_for_desktop_ready(&desk_page)?;
+    let recovered_desk_status = parse_json(
+        &exec_cmd_ok(
+            &desk_page,
+            &["bootctl", "status", "--json"],
+            ExecOpts::default(),
+        )?
+        .stdout,
+        "recovered signed desktop status",
+    )?;
+    check(
+        recovered_desk_status["active"]["entry_id"] == "os-local.conf",
+        format!("expected recovery to os-local.conf after unsigned kernel rejection: {recovered_desk_status}"),
+    )?;
+    no_sw_page_exceptions(&desk_page)?;
     drop(server);
     Ok(())
 }
@@ -1670,7 +1865,7 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
 
         let mut trust_v2 = trust_v1.clone();
         trust_v2.epoch = 2;
-        trust_v2.min_release_seq = 2;
+        trust_v2.min_release_seq = 1;
         let trust_v2_bytes = serde_json::to_vec(&trust_v2)
             .map_err(|e| fail(format!("serialize trust_v2: {e}")))?;
         let trust_v2_json: Value = serde_json::from_slice(&trust_v2_bytes)

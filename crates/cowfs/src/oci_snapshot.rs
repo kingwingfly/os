@@ -686,6 +686,9 @@ async fn resolve_snapshot_metadata<T: OciTransport>(
             return Err(Errno::EFBIG);
         }
         for desc in &index.manifests {
+            if os_oci::parse_sha256_digest(&desc.digest).is_none() {
+                return Err(Errno::EIO);
+            }
             let (_d, _mt, raw) = client.get_manifest(repo, &desc.digest).await?;
             let m: OciImageManifest = os_image::parse(&raw).map_err(|_| Errno::EIO)?;
             shard_manifests.push(m);
@@ -1046,6 +1049,7 @@ pub struct OciSnapshotHeadStore<T: OciTransport> {
     repo: String,
     manifest_digest: String,
     root_digest: Digest,
+    verified_key: Option<String>,
     nodes: HashMap<Digest, Vec<u8>>,
     blocks: HashMap<Digest, BlockLoc>,
     pack_ids: HashSet<PackId>,
@@ -1065,6 +1069,10 @@ pub struct OciSnapshotPackStore<T: OciTransport> {
 impl<T: OciTransport> OciSnapshotHeadStore<T> {
     pub fn manifest_digest(&self) -> &str {
         &self.manifest_digest
+    }
+
+    pub fn verified_key(&self) -> Option<&str> {
+        self.verified_key.as_deref()
     }
 
     pub fn repo(&self) -> &str {
@@ -1356,13 +1364,26 @@ impl<T: OciTransport> PackStore for OciSnapshotPackStore<T> {
 /// Downloads ONLY manifest(s) + config + `NodePack`(s) + `BlockDir`(s) at mount time (**ZERO `COWP`
 /// data packs fetched at mount**); file data is fetched lazily via bounded `<= 1 MiB` HTTP `Range`
 /// requests and SHA-384 verified against Merkle extent digests on every read.
+///
+/// Requires a `trust` anchor (verifying an ML-DSA-87 `os.oci.artifact.v3` referrer signature and
+/// pinning the resolved subject digest) unless `allow_unsigned_dev` is explicitly `true`.
 pub async fn open_oci_snapshot_cowfs<T: OciTransport>(
     client: OciClient<T>,
     repo: &str,
     reference: &str,
     mut config: CowFsConfig,
+    trust: Option<&os_image::Trust>,
+    allow_unsigned_dev: bool,
 ) -> Result<CowFs<OciSnapshotHeadStore<T>, OciSnapshotPackStore<T>>> {
-    let resolved = resolve_snapshot_metadata(&client, repo, reference).await?;
+    let (pinned_ref, verified_key) = if let Some(t) = trust {
+        let (digest, key_id) = verify_pqc_referrers(&client, repo, reference, t).await?;
+        (digest, Some(key_id))
+    } else if allow_unsigned_dev {
+        (reference.to_string(), None)
+    } else {
+        return Err(Errno::EACCES);
+    };
+    let resolved = resolve_snapshot_metadata(&client, repo, &pinned_ref).await?;
     let volume = VolumeId(resolved.volume_uuid);
     let pack_ids: HashSet<PackId> = resolved.packs.keys().cloned().collect();
 
@@ -1371,6 +1392,7 @@ pub async fn open_oci_snapshot_cowfs<T: OciTransport>(
         repo: repo.to_string(),
         manifest_digest: resolved.manifest_digest,
         root_digest: resolved.root_digest,
+        verified_key,
         nodes: resolved.nodes,
         blocks: resolved.blocks,
         pack_ids,

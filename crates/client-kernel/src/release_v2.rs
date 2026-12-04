@@ -278,6 +278,8 @@ fn verify_bundle_core(
     let release_id = image::digest(release_bytes);
     let signer = trust.verify(SIGNING_DOMAIN_RELEASE_V3, release_bytes, release_sig)?;
     let release = Release::parse(release_bytes)?;
+    trust.check_release_seq(&release)?;
+    let effective_seq = release.effective_release_seq()?;
     let expected_ids: Vec<&str> = release.images().collect();
     if images.len() != expected_ids.len() {
         return Err(image::Error("release image count mismatch".into()));
@@ -319,6 +321,8 @@ fn verify_bundle_core(
         "name": release.name,
         "version": release.version,
         "signer": signer,
+        "kernel_descriptor_sha384": release.kernel_descriptor_sha384,
+        "release_seq": effective_seq,
         "boot": release.boot,
         "initramfs": release.initramfs,
         "root_template": release.root_template,
@@ -695,5 +699,160 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(res_short, Err(Errno::EIO));
+    }
+
+    #[test]
+    fn verify_bundle_core_enforces_min_release_seq_floor_with_same_publisher_key() {
+        use std::collections::BTreeMap;
+
+        let seed = [0x77u8; 32];
+        let pk = image::mldsa87_public_key_from_seed(&seed);
+        let mut trust_floor1 = Trust {
+            epoch: 1,
+            min_release_seq: 1,
+            ..Trust::default()
+        };
+        trust_floor1.add_release_key(&pk).unwrap();
+
+        let sign = |domain: &str, bytes: &[u8]| {
+            serde_json::to_vec(&image::sign_mldsa87(domain, bytes, &seed).unwrap()).unwrap()
+        };
+        let mk_entry = |path: &str, mode: u16, node: Node| image::Entry {
+            path: path.into(),
+            uid: 0,
+            gid: 0,
+            mode,
+            node,
+        };
+        let mk_file = |path: &str, mode: u16, bytes: &[u8]| {
+            mk_entry(
+                path,
+                mode,
+                Node::File {
+                    sha384: digest(bytes),
+                    size: bytes.len() as u64,
+                    chunk_size: image::CHUNK_SIZE_DEFAULT,
+                    chunks: chunk_digests(bytes, image::CHUNK_SIZE_DEFAULT).unwrap(),
+                },
+            )
+        };
+        let mk_img = |kind: Kind, mut entries: Vec<image::Entry>| -> (String, (Vec<u8>, Vec<u8>)) {
+            entries.sort_by(|a, b| a.path.cmp(&b.path));
+            let img = Image {
+                format: "os.image".into(),
+                version: image::IMAGE_VERSION,
+                kind,
+                name: "ck-test".into(),
+                revision: "1".into(),
+                abi: image::ABI,
+                features: vec![],
+                level: image::LEVEL,
+                provenance: BTreeMap::new(),
+                entries,
+            };
+            let raw = serde_json::to_vec(&img).unwrap();
+            let id = digest(&raw);
+            let sig = sign(SIGNING_DOMAIN_IMAGE_V3, &raw);
+            (id, (raw, sig))
+        };
+
+        let kernel_wasm = b"\0asm\x01\0\0\0kernel";
+        let pqc_wasm = b"\0asm\x01\0\0\0pqc";
+        let (boot_id, boot_pair) = mk_img(
+            Kind::Boot,
+            vec![
+                mk_entry("/", 0o755, Node::Directory),
+                mk_file("/index.html", 0o644, b"<html></html>"),
+                mk_file("/client-kernel.js", 0o644, b"// ck"),
+                mk_file("/client_kernel_bg.wasm", 0o644, kernel_wasm),
+                mk_file("/pqc-verify.js", 0o644, b"// pqc"),
+                mk_file("/pqc_verify_bg.wasm", 0o644, pqc_wasm),
+            ],
+        );
+        let (initramfs_id, initramfs_pair) = mk_img(
+            Kind::Initramfs,
+            vec![
+                mk_entry("/", 0o755, Node::Directory),
+                mk_entry("/bin", 0o755, Node::Directory),
+                mk_file("/init", 0o755, b"\0asm\x01\0\0\0init"),
+                mk_file("/bin/mount", 0o755, b"\0asm\x01\0\0\0m"),
+                mk_file("/bin/switch_root", 0o755, b"\0asm\x01\0\0\0sr"),
+                mk_file("/bin/cowfsck", 0o755, b"\0asm\x01\0\0\0fsck"),
+                mk_file("/bin/sh", 0o755, b"\0asm\x01\0\0\0sh"),
+            ],
+        );
+        let (root_tpl_id, root_tpl_pair) = mk_img(
+            Kind::RootTemplate,
+            vec![
+                mk_entry("/", 0o755, Node::Directory),
+                mk_entry("/etc", 0o755, Node::Directory),
+                mk_entry("/var", 0o755, Node::Directory),
+                mk_entry("/root", 0o700, Node::Directory),
+                mk_file("/etc/passwd", 0o644, b"root:x:0:0:root:/root:/bin/sh\n"),
+                mk_file("/etc/group", 0o644, b"root:x:0:\n"),
+            ],
+        );
+        let (base_id, base_pair) = mk_img(Kind::Base, vec![mk_entry("/", 0o755, Node::Directory)]);
+        let images = vec![boot_pair, initramfs_pair, root_tpl_pair, base_pair];
+        let range = |v| image::Range { min: v, max: v };
+
+        let make_rel = |release_seq: Option<u64>, prov_seq: Option<&str>| {
+            let mut provenance = BTreeMap::new();
+            if let Some(s) = prov_seq {
+                provenance.insert("release_seq".into(), s.into());
+            }
+            let rel = Release {
+                format: "os.release".into(),
+                version: image::RELEASE_VERSION,
+                name: "ck-test".into(),
+                loader: image::LoaderMeta {
+                    entry: "/index.html".into(),
+                    client_kernel_js: "/client-kernel.js".into(),
+                    client_kernel_wasm: "/client_kernel_bg.wasm".into(),
+                    client_kernel_sha384: digest(kernel_wasm),
+                    pqc_verify_js: "/pqc-verify.js".into(),
+                    pqc_verify_wasm: "/pqc_verify_bg.wasm".into(),
+                    pqc_verify_sha384: digest(pqc_wasm),
+                    host_adapter: range(image::HOST_ADAPTER),
+                },
+                kernel_descriptor_sha384: digest(b"kernel-descriptor"),
+                boot: boot_id.clone(),
+                initramfs: initramfs_id.clone(),
+                root_template: root_tpl_id.clone(),
+                base: base_id.clone(),
+                sysext: vec![],
+                confext: vec![],
+                protocol: range(image::PROTOCOL),
+                schema: range(image::SCHEMA),
+                release_seq,
+                provenance,
+            };
+            let raw = serde_json::to_vec(&rel).unwrap();
+            let sig = sign(SIGNING_DOMAIN_RELEASE_V3, &raw);
+            (raw, sig)
+        };
+
+        let trust1_bytes = serde_json::to_vec(&trust_floor1).unwrap();
+        let (rel1_bytes, rel1_sig) = make_rel(Some(1), None);
+        let ok = verify_bundle_core(&rel1_bytes, &rel1_sig, &trust1_bytes, &images).unwrap();
+        assert_eq!(ok["release_seq"], 1);
+        assert_eq!(ok["kernel_descriptor_sha384"], digest(b"kernel-descriptor"));
+
+        // Raising floor to 2 while keeping the SAME publisher key retires seq=1!
+        let mut trust_floor2 = trust_floor1.clone();
+        trust_floor2.epoch = 2;
+        trust_floor2.min_release_seq = 2;
+        let trust2_bytes = serde_json::to_vec(&trust_floor2).unwrap();
+        assert!(verify_bundle_core(&rel1_bytes, &rel1_sig, &trust2_bytes, &images).is_err());
+
+        // Missing sequence fails when floor > 0!
+        let (rel_unseq, rel_unseq_sig) = make_rel(None, None);
+        assert!(verify_bundle_core(&rel_unseq, &rel_unseq_sig, &trust1_bytes, &images).is_err());
+
+        // Conflicting release_seq and provenance["release_seq"] fails!
+        let (rel_conflict, rel_conflict_sig) = make_rel(Some(2), Some("3"));
+        assert!(
+            verify_bundle_core(&rel_conflict, &rel_conflict_sig, &trust1_bytes, &images).is_err()
+        );
     }
 }

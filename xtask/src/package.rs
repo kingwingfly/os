@@ -768,23 +768,26 @@ pub fn boot(
         .ok_or("boot assets missing required /pqc_verify_bg.wasm")?;
     let mut initramfs_img = initramfs(assets, out, name)?;
     initramfs_img.provenance = p.clone();
-    let early_init_sha384 = initramfs_img
+    if !initramfs_img
         .entries
         .iter()
-        .find_map(|entry| {
-            if entry.path == "/init"
-                && let Node::File { sha384, .. } = &entry.node
-            {
-                return Some(sha384.clone());
-            }
-            None
-        })
-        .ok_or("initramfs image missing required /init")?;
+        .any(|entry| entry.path == "/init" && matches!(entry.node, Node::File { .. }))
+    {
+        return Err("initramfs image missing required /init".into());
+    }
+    let initramfs_id = write_image(out, &initramfs_img)?;
     let mut root_template_img =
-        root_template_with_digests(out, name, &client_kernel_sha384, &early_init_sha384)?;
+        root_template_with_digests(out, name, &client_kernel_sha384, &initramfs_id)?;
     root_template_img.provenance = p.clone();
     let mut base = installed(assets, out, name)?;
     base.provenance = p.clone();
+    let kernel_desc = abi::boot::default_kernel_descriptor_with_digests(
+        "3.0.0-os",
+        &client_kernel_sha384,
+        &initramfs_id,
+    );
+    let kernel_bytes = serde_json::to_vec(&kernel_desc)?;
+    let kernel_descriptor_sha384 = digest(&kernel_bytes);
     let mut release = Release {
         format: "os.release".into(),
         version: RELEASE_VERSION,
@@ -802,8 +805,9 @@ pub fn boot(
                 max: HOST_ADAPTER,
             },
         },
+        kernel_descriptor_sha384,
         boot: write_image(out, &boot)?,
-        initramfs: write_image(out, &initramfs_img)?,
+        initramfs: initramfs_id,
         root_template: write_image(out, &root_template_img)?,
         base: write_image(out, &base)?,
         sysext: vec![],
@@ -848,12 +852,6 @@ pub fn boot(
             Node::Symlink { .. } => return Err("boot assets cannot contain symlinks".into()),
         }
     }
-    let kernel_desc = abi::boot::default_kernel_descriptor_with_digests(
-        "3.0.0-os",
-        &client_kernel_sha384,
-        &early_init_sha384,
-    );
-    let kernel_bytes = serde_json::to_vec(&kernel_desc)?;
     immutable(&out.join(format!("releases/{id}/kernel.json")), &kernel_bytes)?;
     immutable(&out.join(format!("releases/{id}/manifest.json")), &bytes)?;
     replace(&out.join("release.json"), &bytes)?;
@@ -959,11 +957,20 @@ pub fn verify(bundle: &Path, trust: Option<&Trust>) -> Result<String> {
             &bytes,
             &read_regular(&bundle.join(format!("releases/{id}/signature.json")))?,
         )?;
+        trust.check_release_seq(&release)?;
     }
     let kernel_path = bundle.join(format!("releases/{id}/kernel.json"));
     let kernel_bytes = read_regular(&kernel_path)?;
-    abi::boot::parse_kernel_descriptor(&kernel_bytes)
+    let kernel_desc = abi::boot::parse_kernel_descriptor(&kernel_bytes)
         .map_err(|e| format!("invalid kernel descriptor: {e}"))?;
+    if kernel_desc.kind != "os.wasm.kernel" || kernel_desc.architecture != "wasm32" {
+        return Err("kernel descriptor kind/architecture mismatch".into());
+    }
+    release.verify_kernel_descriptor_binding(
+        &kernel_bytes,
+        &kernel_desc.sha384,
+        kernel_desc.initramfs_sha384.as_deref(),
+    )?;
     if let Some(trust) = trust {
         trust.verify(
             SIGNING_DOMAIN_KERNEL_V3,
