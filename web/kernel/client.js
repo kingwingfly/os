@@ -4460,59 +4460,70 @@ async function dispatch(message, host, tab, internal = false) {
     case 'cgroup_list': return JSON.parse(await kernel.cgroup_list(args.path ?? '/'));
     case 'cloud_renew': await kernel.cloud_renew(); return null;
     case 'boot_vfs': {
-      // B2: Re-check committed IDB trust/install state LIVE on every `boot_vfs` RPC — NEVER
-      // rely on a stale cached dev boolean after another tab anchors a trust root or installs a release!
-      let hasCommittedTrustOrInstall = false;
-      if (typeof indexedDB !== 'undefined') {
-        const { createOfflineInstaller } = await import(asset('/offline-installer.js'));
-        offlineInstaller ??= createOfflineInstaller();
-        const liveState = await offlineInstaller.getState();
-        hasCommittedTrustOrInstall = Boolean(
-          liveState && (
-            liveState.trustRoot
-            || liveState.active
-            || liveState.previous
-            || Object.keys(liveState.generations ?? {}).length > 0
-          ),
-        );
-        if (hasCommittedTrustOrInstall) {
-          if (liveState?.trustRoot?.rawTrustB64) {
-            const liveTrustJson = new TextDecoder('utf-8', { fatal: true }).decode(
-              decodeBase64UrlStrict(liveState.trustRoot.rawTrustB64),
-            );
-            if (kernel && typeof kernel.set_trust === 'function') {
-              kernel.set_trust(liveTrustJson);
+      // B2: Check committed IDB trust/install state LIVE both BEFORE and AFTER async host resets
+      // so unauthorized callers fail fast without tearing down hosts, and another tab anchoring
+      // trust during the async resets can never slip caller `args.opts` into `kernel.boot_vfs`.
+      const inspectLiveBootVfsGate = async () => {
+        let hasCommittedTrustOrInstall = false;
+        if (typeof indexedDB !== 'undefined') {
+          const { createOfflineInstaller } = await import(asset('/offline-installer.js'));
+          offlineInstaller ??= createOfflineInstaller();
+          const liveState = await offlineInstaller.getState();
+          hasCommittedTrustOrInstall = Boolean(
+            liveState && (
+              liveState.trustRoot
+              || liveState.active
+              || liveState.previous
+              || Object.keys(liveState.generations ?? {}).length > 0
+            ),
+          );
+          if (hasCommittedTrustOrInstall) {
+            if (liveState?.trustRoot?.rawTrustB64) {
+              const liveTrustJson = new TextDecoder('utf-8', { fatal: true }).decode(
+                decodeBase64UrlStrict(liveState.trustRoot.rawTrustB64),
+              );
+              if (kernel && typeof kernel.set_trust === 'function') {
+                kernel.set_trust(liveTrustJson);
+              }
+              if (kernel && typeof kernel.set_allow_unsigned_oci_dev === 'function') {
+                kernel.set_allow_unsigned_oci_dev(false);
+              }
+              if (bootOptsCached) {
+                bootOptsCached = {
+                  ...bootOptsCached,
+                  trustJson: liveTrustJson,
+                  allowUnsignedKernel: false,
+                };
+              }
+            } else if (bootOptsCached) {
+              bootOptsCached = { ...bootOptsCached, allowUnsignedKernel: false };
             }
-            if (kernel && typeof kernel.set_allow_unsigned_oci_dev === 'function') {
-              kernel.set_allow_unsigned_oci_dev(false);
-            }
-            if (bootOptsCached) {
-              bootOptsCached = {
-                ...bootOptsCached,
-                trustJson: liveTrustJson,
-                allowUnsignedKernel: false,
-              };
-            }
-          } else if (bootOptsCached) {
-            bootOptsCached = { ...bootOptsCached, allowUnsignedKernel: false };
           }
         }
-      }
-      const isLegacyUnanchoredDev = releaseId === 'legacy'
-        && !hasCommittedTrustOrInstall
-        && !bootOptsCached?.trustJson
-        && bootOptsCached?.allowUnsignedKernel === true
-        && isLoopbackHost();
-      if (!isLegacyUnanchoredDev && args.opts != null) {
-        throw { errno: 'EPERM', detail: 'boot_vfs options are forbidden on authenticated or non-loopback boots.' };
-      }
-      if (!isLegacyUnanchoredDev) {
+        const isLegacyUnanchoredDev = releaseId === 'legacy'
+          && !hasCommittedTrustOrInstall
+          && !bootOptsCached?.trustJson
+          && bootOptsCached?.allowUnsignedKernel === true
+          && isLoopbackHost();
+        if (!isLegacyUnanchoredDev && args.opts != null) {
+          throw { errno: 'EPERM', detail: 'boot_vfs options are forbidden on authenticated or non-loopback boots.' };
+        }
+        return isLegacyUnanchoredDev;
+      };
+
+      const preResetDev = await inspectLiveBootVfsGate();
+      if (!preResetDev) {
         await refreshAuthenticatedBootTrustForReboot();
       }
       await resetKubeletHostIfLoaded();
       await resetNetdHostIfLoaded();
       await resetWsHostIfLoaded();
       await (await import(asset('/executor-host.js'))).resetMountHost();
+      // Re-verify immediately before forwarding to `kernel.boot_vfs` (post-reset TOCTOU closure).
+      const isLegacyUnanchoredDev = await inspectLiveBootVfsGate();
+      if (!isLegacyUnanchoredDev) {
+        await refreshAuthenticatedBootTrustForReboot();
+      }
       const bootVfsOptsJson = isLegacyUnanchoredDev
         ? (args.opts != null ? (typeof args.opts === 'string' ? args.opts : JSON.stringify(args.opts)) : undefined)
         : (bootOptsCached ? JSON.stringify(bootOptsCached) : undefined);
