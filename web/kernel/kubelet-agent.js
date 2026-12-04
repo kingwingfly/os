@@ -396,6 +396,12 @@ export class KubeletAgent {
     this.WebSocketImpl = opts.WebSocketImpl || globalThis.WebSocket;
     this.storage = opts.storage || createIndexedDbStorage();
     this.getSandboxKernel = opts.getSandboxKernel || (() => globalThis.wasm_bindgen?.SandboxKernel);
+    this.getTrustPolicy = typeof opts.getTrustPolicy === 'function'
+      ? opts.getTrustPolicy
+      : () => ({
+          trustJson: typeof opts.trustJson === 'string' ? opts.trustJson : null,
+          allowUnsignedDev: opts.allowUnsignedDev === true,
+        });
     this.createSandboxWorker = opts.createSandboxWorker || (() => {
       const workerUrl = opts.sandboxWorkerUrl || '/sandbox-worker.js';
       return new Worker(workerUrl, { type: 'module' });
@@ -1120,6 +1126,11 @@ export class KubeletAgent {
     let publishedCommitted = false;
     let activeOciToken = readToken;
     try {
+      const trustPolicy = this.getTrustPolicy() || {};
+      const trustJson = typeof trustPolicy.trustJson === 'string' && trustPolicy.trustJson.length > 0
+        ? trustPolicy.trustJson
+        : null;
+      const allowUnsignedDev = !trustJson && trustPolicy.allowUnsignedDev === true;
       const bootCfg = {
         workload_id: wid,
         attempt_generation: attemptGen,
@@ -1136,6 +1147,8 @@ export class KubeletAgent {
         instance_id: en.instance_id,
         memory_max_bytes: spec.memory_max_bytes,
         pids_max: spec.pids_max,
+        ...(trustJson ? { trust_json: trustJson } : {}),
+        allow_unsigned_dev: allowUnsignedDev,
       };
       const ociFetch = defaultOciFetch(this.fetchImpl, this.baseUrl, () => activeOciToken);
       let exitCode = 0;
@@ -1692,12 +1705,13 @@ async function sendKubeletFrame(socketOp, sockId, payloadStr) {
   }
 }
 
-export async function ensureKubeletHost({ kernel, asset, socketOp }) {
+export async function ensureKubeletHost({ kernel, asset, socketOp, getTrustPolicy }) {
   if (activeHost) return activeHost;
   const listenerId = await kernel.bind_kubelet_host_socket();
   const agent = new KubeletAgent({
     hostKind: 'browser',
     sandboxWorkerUrl: asset('/sandbox-worker.js'),
+    getTrustPolicy,
   });
   let closed = false;
 

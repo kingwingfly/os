@@ -193,6 +193,8 @@ test('WEB-R3-P2-01: _executeClaimed derives separate read & output tokens, uses 
   assert.equal(derivedRequests[1].scope.volumes, false);
   assert.deepEqual(derivedRequests[1].scope.registry_repos, ['team/outputs']);
   assert.equal(bootCfgSeen.storage_token, 'tok-1-ro', 'SandboxKernel.boot must receive only the read-only token');
+  assert.equal(bootCfgSeen.allow_unsigned_dev, false, 'unconfigured kubelet agent must fail closed');
+  assert.equal('trust_json' in bootCfgSeen, false);
   assert.deepEqual(ociTokenExchanges, [
     { scope: 'repository:team/base:pull', token: 'tok-1-ro' },
     { scope: 'repository:team/outputs:pull,push', token: 'tok-2-out' },
@@ -281,4 +283,66 @@ test('kubelet host control wire status matches strict abi::kubelet_ctl::KubeletS
   // JS-side diagnostic snapshot still preserves node_limits and unschedulable.
   assert.equal(agent.status().unschedulable['wl-big'], 'memory exceeds node limit');
   assert.ok(agent.status().node_limits);
+});
+
+test('H3: KubeletAgent forwards trust_json with allow_unsigned_dev=false and only sets allow_unsigned_dev when unanchored', async () => {
+  const seen = [];
+  let policy = { trustJson: '{"version":3}', allowUnsignedDev: true };
+  const agent = new KubeletAgent({
+    baseUrl: 'https://cluster.test',
+    fetchImpl: async (url, init = {}) => {
+      const u = new URL(url);
+      if (u.pathname === '/api/service-auth') {
+        const body = JSON.parse(init.body);
+        if (body.derive_service_cred) {
+          return new Response(JSON.stringify({ cred: { token: 'tok' } }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ revoked: 1 }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ succeeded: true, revision: 9 }), { status: 200 });
+    },
+    storage: { load: async () => null, save: async () => {}, clear: async () => {} },
+    getTrustPolicy: () => policy,
+    getSandboxKernel: () => ({
+      async boot(cfgJson) {
+        seen.push(JSON.parse(cfgJson));
+        throw Object.assign(new Error('stop-after-capture'), { errno: 'EACCES' });
+      },
+    }),
+  });
+  agent.enrollment = {
+    node_id: 'node-1', cluster: 'c1', tenant: 't1', enrollment_id: 'en-1',
+    instance_id: 'inst-1', host_proof: 'p'.repeat(64), token: 'parent-token',
+  };
+  agent.leaseId = 1;
+  agent.selfFenceDeadlineMs = Date.now() + 60_000;
+  agent.nodeModRevision = 5;
+  const spec = {
+    workload_id: 'wl-trust', image_ref: 'oci:team/base:v1', entrypoint: '/app',
+    args: [], env: {}, input_snapshot_ref: null, extra_inputs: {}, output_repo: 'team/out',
+    timeout_secs: 60, memory_max_bytes: 16 * 1024 * 1024, pids_max: 4,
+  };
+  const claimed = {
+    workload: { workload_id: 'wl-trust', desired_state: 'running', current_attempt: 1 },
+    workloadModRev: 4,
+    attempt: { workload_id: 'wl-trust', attempt_generation: 1, node_generation: 1, node_id: 'node-1' },
+    attemptModRev: 4,
+  };
+
+  // 1. Anchored trust_json ALWAYS forces allow_unsigned_dev: false even if allowUnsignedDev was true.
+  await agent._executeClaimed(spec, claimed);
+  assert.equal(seen[0].trust_json, '{"version":3}');
+  assert.equal(seen[0].allow_unsigned_dev, false);
+
+  // 2. Unanchored dev loopback explicitly forwards allow_unsigned_dev: true without trust_json.
+  policy = { trustJson: null, allowUnsignedDev: true };
+  await agent._executeClaimed(spec, claimed);
+  assert.equal('trust_json' in seen[1], false);
+  assert.equal(seen[1].allow_unsigned_dev, true);
+
+  // 3. Fail-closed after trust-sync clear.
+  policy = { trustJson: null, allowUnsignedDev: false };
+  await agent._executeClaimed(spec, claimed);
+  assert.equal('trust_json' in seen[2], false);
+  assert.equal(seen[2].allow_unsigned_dev, false);
 });

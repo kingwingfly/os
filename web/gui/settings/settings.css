@@ -1143,11 +1143,13 @@ button:disabled {
   color: var(--danger);
 }
 
-.iam-catalog-details {
+.iam-catalog-details,
+.vault-details {
   width: 100%;
 }
 
-.iam-catalog-summary {
+.iam-catalog-summary,
+.vault-summary {
   display: flex;
   align-items: center;
   justify-content: space-between;

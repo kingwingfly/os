@@ -1271,9 +1271,9 @@
     card.append(prefList);
 
     // Change Password form (signed-in, non-keyless)
-    const pwDetails = el('details', 'iam-catalog-details');
+    const pwDetails = el('details', 'vault-details');
     pwDetails.dataset.vaultPwSection = '1';
-    const pwSummary = el('summary', 'iam-catalog-summary');
+    const pwSummary = el('summary', 'vault-summary');
     pwSummary.append(el('span', null, 'Change Cloud Password (Signed Re-Auth)'));
     pwDetails.append(pwSummary);
     const pwForm = el('div', 'iam-inline-form');
@@ -1295,9 +1295,9 @@
     card.append(pwDetails);
 
     // 2-Step Signed Recovery form (available signed-in or signed-out)
-    const recDetails = el('details', 'iam-catalog-details');
+    const recDetails = el('details', 'vault-details');
     recDetails.dataset.vaultRecSection = '1';
-    const recSummary = el('summary', 'iam-catalog-summary');
+    const recSummary = el('summary', 'vault-summary');
     recSummary.append(el('span', null, 'Recover Account with Recovery Key'));
     recDetails.append(recSummary);
     const recForm = el('div', 'iam-inline-form');
@@ -1324,9 +1324,9 @@
     card.append(recDetails);
 
     // Identity Key Rotation form
-    const rotDetails = el('details', 'iam-catalog-details');
+    const rotDetails = el('details', 'vault-details');
     rotDetails.dataset.vaultRotSection = '1';
-    const rotSummary = el('summary', 'iam-catalog-summary');
+    const rotSummary = el('summary', 'vault-summary');
     rotSummary.append(el('span', null, 'Rotate Identity Keys (ML-KEM-1024 + ML-DSA-87)'));
     rotDetails.append(rotSummary);
     const rotForm = el('div', 'iam-inline-form');

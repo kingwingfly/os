@@ -85,6 +85,14 @@ async function ensureKubeletHostIfNeeded() {
     kernel,
     asset,
     socketOp: args => executor.mountSocketOp({ pid: 1, args }),
+    getTrustPolicy: () => ({
+      trustJson: typeof bootOptsCached?.trustJson === 'string' ? bootOptsCached.trustJson : null,
+      allowUnsignedDev:
+        releaseId === 'legacy'
+        && isLoopbackHost()
+        && !bootOptsCached?.trustJson
+        && bootOptsCached?.allowUnsignedKernel === true,
+    }),
   });
 }
 
