@@ -18,6 +18,7 @@ serde_json.workspace = true
 sha2 = "0.11"
 ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize"] }
 pqc-common = { path = "../crates/pqc-common" }
+pqc-auth = { path = "../crates/pqc-auth", default-features = false }
 slh-dsa = { version = "0.2.0", features = ["zeroize"] }
 # Temporary Wave B -> Wave C bridge: used ONLY by `xtask/src/cdp/http_client.rs` for
 # `cloud-track-b3-sa-oidc` E2E against `crates/worker/src/identity.rs` until Wave C migrates

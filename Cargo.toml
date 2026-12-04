@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/conformance", "crates/vfs", "crates/cowtree", "crates/cowfs", "crates/luks2", "crates/cluster-state", "crates/cloud-iam", "crates/sha256", "crates/pqc-common", "crates/pqc-verify", "crates/oci", "crates/net-policy", "crates/gui-proto", "crates/task-sdk", "crates/local-helper", "crates/image", "xtask", "crates/abi", "crates/services", "crates/posix", "crates/utilities", "crates/kernel", "crates/userland", "crates/core", "crates/worker", "crates/frontend", "crates/preview", "crates/jobs", "crates/client-kernel", "crates/os-native", "crates/os-nbd", "crates/os-csi", "crates/os-cni", "crates/containerd-shim-os"]
+members = ["crates/conformance", "crates/vfs", "crates/cowtree", "crates/cowfs", "crates/luks2", "crates/cluster-state", "crates/cloud-iam", "crates/sha256", "crates/pqc-common", "crates/pqc-verify", "crates/pqc-auth", "crates/oci", "crates/net-policy", "crates/gui-proto", "crates/task-sdk", "crates/local-helper", "crates/image", "xtask", "crates/abi", "crates/services", "crates/posix", "crates/utilities", "crates/kernel", "crates/userland", "crates/core", "crates/worker", "crates/frontend", "crates/preview", "crates/jobs", "crates/client-kernel", "crates/os-native", "crates/os-nbd", "crates/os-csi", "crates/os-cni", "crates/containerd-shim-os"]
 resolver = "2"
 
 [workspace.dependencies]
@@ -41,6 +41,18 @@ opt-level = 3
 [profile.dev.package.xts-mode]
 opt-level = 3
 [profile.dev.package.ml-dsa]
+opt-level = 3
+[profile.dev.package.ml-kem]
+opt-level = 3
+[profile.dev.package.aes-gcm]
+opt-level = 3
+[profile.dev.package.ghash]
+opt-level = 3
+[profile.dev.package.polyval]
+opt-level = 3
+[profile.dev.package.ctr]
+opt-level = 3
+[profile.dev.package.sha3]
 opt-level = 3
 [profile.dev.package.slh-dsa]
 opt-level = 3
