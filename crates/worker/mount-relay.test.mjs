@@ -99,6 +99,13 @@ test('global mounts require a human session and distinguish principals with the 
     assert.equal(name, `account:7:${principal_id}`);
     assert.equal(forwarded.principal_id, principal_id);
   }
+  // `auth::token_hash` produces 43-char unpadded base64url SHA-256 digests.
+  const b64urlHash = 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0U-_';
+  identity = { uid: 7, ns: 'session.s', principal_id: a, cred_hash: b64urlHash, instance_id: 'inst-1', read_only: false };
+  assert.equal((await list()).status, 200);
+  assert.equal(forwarded.cred_hash, b64urlHash);
+  identity = { uid: 7, ns: 'session.s', principal_id: a, cred_hash: 'not-a-valid-hash', instance_id: 'inst-1', read_only: false };
+  assert.equal((await list()).status, 403);
   const peer = new MountRelay({ storage: storage() }, {});
   const id = crypto.randomUUID();
   await peer.state.storage.put('export', { version: 3, id, owner: { id: 7, principal_id: a }, expires: Date.now() + 60000 });

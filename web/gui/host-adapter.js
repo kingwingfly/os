@@ -46,6 +46,7 @@ function rectsOverlap(a, b) {
 const make = (tag, cls) => { const el = document.createElement(tag); if (cls) el.className = cls; return el; };
 const controls = [['close', 'Close', '×'], ['minimize', 'Minimize', '−'], ['maximize', 'Maximize', '+']];
 const hostControl = el => el?.closest?.('nav, .picker, .titlebar button, .topbar, .sys-menu-popover, .cc-popover, .nc-popover, .cloud-panel-popover');
+const modalHostControl = el => el?.closest?.('.picker, .sys-menu-popover, .cc-popover, .nc-popover, .cloud-panel-popover');
 const utf8 = new TextEncoder();
 export class HostPresentationAdapter {
   constructor(root, transport) {
@@ -163,7 +164,7 @@ export class HostPresentationAdapter {
       }
     });
   }
-  canPress(pressedAt) { return pressedAt > this.hostControlFocus && !hostControl(document.activeElement); }
+  canPress(pressedAt) { return pressedAt > this.hostControlFocus && !modalHostControl(document.activeElement); }
   surfaceOf(el) { return this.surfaces.get(Number(el?.closest?.('.surface')?.dataset.surfaceId)); }
   local(s, e) {
     const box = s.content.getBoundingClientRect();
@@ -247,7 +248,11 @@ export class HostPresentationAdapter {
     for (const [key, label, glyph] of controls) {
       const button = make('button', 'tl tl-' + key); button.type = 'button'; button.textContent = glyph; button.setAttribute('aria-label', label);
       button.title = label; s.buttons.set(key, button);
-      button.onclick = () => this.input({ op: 'chrome_action', surface_id: id, state: key === 'close' ? null : key === 'minimize' ? 'minimized' : s.state === 'maximized' ? 'normal' : 'maximized' });
+      button.addEventListener('mousedown', e => { if (e.isTrusted && e.button === 0) e.preventDefault(); });
+      button.onclick = () => {
+        if (document.activeElement === button) button.blur();
+        this.input({ op: 'chrome_action', surface_id: id, state: key === 'close' ? null : key === 'minimize' ? 'minimized' : s.state === 'maximized' ? 'normal' : 'maximized' });
+      };
       lights.append(button);
     }
     const spacer = make('span', 'titlebar-spacer');

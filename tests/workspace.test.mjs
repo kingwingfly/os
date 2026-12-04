@@ -1354,8 +1354,8 @@ test('atomic O_EXCL, RENAME_NOREPLACE, fsync durability/errors, EDQUOT and store
   hostTree.state.quotaExceeded = false;
   await tab1.closeFd(fOpen.ok.fd, tab1.page);
 
-  // Store format versioning (§2.12):
-  // 1) Older version (0) resets metadata once to private defaults WITHOUT deleting user files!
+  // Store format versioning (§2.12 + R1 fail-closed hardening):
+  // 1) Older version (0) is left untouched and fails attachment closed with EPROTONOSUPPORT (no silent wipe).
   await tab1.calls([{ chmod: { path: '/mnt/local/opfs/other', mode: 0o644 } }], tab1.page, cloud);
   await tab1.write((await tab1.open('/mnt/local/opfs/other', 2, tab1.page)).fd, encoder.encode('keep-my-bytes'), 0, tab1.page);
   tab1.close();
@@ -1364,13 +1364,13 @@ test('atomic O_EXCL, RENAME_NOREPLACE, fsync durability/errors, EDQUOT and store
   const opfsDb = env.idb.databases.get('os-fs-opfs:os-workspace');
   opfsDb.stores.get('meta').records.set('version', 0);
 
-  const tabReset = new Workspace({ id: 'reset', uid: 12 });
-  await tabReset.mount({ name: 'opfs', storage: true, writable: true, execute: false, cloud: false });
-  const afterReset = await tabReset.stat('/mnt/local/opfs/other');
-  assert.equal(afterReset.mode & 0o7777, 0o600);
-  const [preservedRead] = await tabReset.calls([{ pread: { path: '/mnt/local/opfs/other', count: 32 } }], tabReset.page, cloud);
-  assert.equal(atob(preservedRead.ok.data), 'keep-my-bytes');
-  tabReset.close();
+  const tabOlder = new Workspace({ id: 'older', uid: 12 });
+  await assert.rejects(
+    tabOlder.mount({ name: 'opfs', storage: true, writable: true, execute: false, cloud: false }),
+    { errno: 'EPROTONOSUPPORT' },
+  );
+  assert.equal(opfsDb.stores.get('meta').records.get('version'), 0);
+  tabOlder.close();
 
   // 2) Newer version (99) is left untouched and fails attachment with EPROTONOSUPPORT!
   opfsDb.stores.get('meta').records.set('version', 99);
@@ -1432,8 +1432,9 @@ test('multi-tab flock and fcntl byte-range locks enforce EAGAIN, blocking wakeup
   await tab2.unlock(b1, 'posix', 20, 30, tab2.page);
   await tab1Wait;
 
-  // Simulated tab-1 crash: releasing its `os-fs-open:` Web Locks immediately frees its persisted locks!
+  // Simulated tab-1 crash: releasing its `os-fs-open:` and `os-fs-posix:` Web Locks immediately frees its persisted locks!
   env.locks.forceReleaseByPrefix('os-fs-open:');
+  env.locks.forceReleaseByPrefix('os-fs-posix:');
   await tab2.tryLock(b1, 'posix', 'exclusive', 0, 10, tab2.page);
   await tab2.unlock(b1, 'posix', 0, 10, tab2.page);
 

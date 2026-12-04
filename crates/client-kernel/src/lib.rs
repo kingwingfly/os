@@ -54,7 +54,7 @@ use kernel::init::Init;
 use kernel::local_cgroups::normalize_cgroup_path;
 use kernel::login::Session as LoginSession;
 use kernel::proc_table::{
-    LocalCred, LocalProcessTable, ReexecSpec, RemoteCredRef, SpawnSpec, WaitOutcome,
+    LocalCred, LocalProcessTable, ReexecSpec, RemoteCredRef, SpawnSpec, WaitOutcome, WaitOwner,
 };
 use kernel::registry::in_subtree;
 use kernel::startup::{Profile as StartupProfile, Startup};
@@ -2181,9 +2181,11 @@ impl Kernel {
                 .exit(host, pid, status, signal, now_secs())
                 .map_err(fail)?;
             if out.host_reap {
+                // Hold off PID 1 wildcard reaping while async cloud exit/revocation I/O is
+                // in flight, then tighten back to the normal post-return grace window below.
                 state
                     .table
-                    .set_host_wait_grace(pid, now_ms().saturating_add(350));
+                    .set_host_wait_grace(pid, now_ms().saturating_add(5_000));
             }
             if state
                 .login_session
@@ -2207,6 +2209,18 @@ impl Kernel {
             }
         }
         revoke_remote_tokens_state(&self.state, outcome.revoked_tokens).await;
+        if outcome.host_reap {
+            let mut state = self.state.borrow_mut();
+            if state
+                .table
+                .proc(pid)
+                .is_some_and(|p| p.wait_owner == WaitOwner::Host && p.state == ProcState::Zombie)
+            {
+                state
+                    .table
+                    .set_host_wait_grace(pid, now_ms().saturating_add(350));
+            }
+        }
         Ok(json!({ "ppid": outcome.ppid, "host_reap": outcome.host_reap }).to_string())
     }
 
@@ -2275,7 +2289,7 @@ impl Kernel {
         let sig = signal.unwrap_or(SIGTERM);
         let target_str = pid.to_string();
         let target = Target::of(&target_str);
-        let (deliveries, revoked) = {
+        let (deliveries, revoked, host_killed) = {
             let mut state = self.state.borrow_mut();
             let caller_cred = if let Some(from_pid) = from {
                 state
@@ -2294,10 +2308,26 @@ impl Kernel {
             } else {
                 state.account.identity()
             };
-            state
+            let (deliveries, revoked) = state
                 .table
                 .kill_with_revocations(&caller_cred, from, target, sig, now_secs())
-                .map_err(fail)?
+                .map_err(fail)?;
+            let mut host_killed = Vec::new();
+            for d in &deliveries {
+                if d.killed
+                    && state.table.proc(d.pid).is_some_and(|p| {
+                        p.wait_owner == WaitOwner::Host && p.state == ProcState::Zombie
+                    })
+                {
+                    // Protect host-owned zombies from premature PID 1 wildcard reaping while
+                    // async cloud revocation I/O is in flight.
+                    state
+                        .table
+                        .set_host_wait_grace(d.pid, now_ms().saturating_add(5_000));
+                    host_killed.push(d.pid);
+                }
+            }
+            (deliveries, revoked, host_killed)
         };
         for d in deliveries {
             if d.killed {
@@ -2319,6 +2349,17 @@ impl Kernel {
             }
         }
         revoke_remote_tokens_state(&self.state, revoked).await;
+        if !host_killed.is_empty() {
+            let mut state = self.state.borrow_mut();
+            let grace = now_ms().saturating_add(350);
+            for pid in host_killed {
+                if state.table.proc(pid).is_some_and(|p| {
+                    p.wait_owner == WaitOwner::Host && p.state == ProcState::Zombie
+                }) {
+                    state.table.set_host_wait_grace(pid, grace);
+                }
+            }
+        }
         Ok("null".into())
     }
 

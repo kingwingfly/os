@@ -1153,6 +1153,7 @@ function boot(bootOverride = null) {
         stage0BootInFlight = true;
         bootOptsCached = Object.keys(bootOpts).length > 0 ? bootOpts : null;
         if (bootOptsCached) await kernel.boot_vfs(JSON.stringify(bootOptsCached));
+        currentBootStage = 'stage2';
       } else {
         bootOptsCached = Object.keys(bootOpts).length > 0 ? { ...bootOpts } : null;
 
@@ -1777,7 +1778,8 @@ async function startOrRestartDesktop(restart) {
   })();
   if (!restart) {
     desktopStarting = task;
-    task.finally(() => { if (desktopStarting === task) desktopStarting = null; });
+    const clear = () => { if (desktopStarting === task) desktopStarting = null; };
+    task.then(clear, clear);
   }
   return task;
 }

@@ -47,7 +47,7 @@ export async function mountRoute(request, env) {
     const identity = auth.ok && await auth.json();
     if (!Number.isSafeInteger(identity?.uid) || !identity.ns?.startsWith('session.') || !/^[0-9a-f]{64}$/.test(identity.principal_id) || typeof identity.read_only !== 'boolean' || identity.read_only && !['list', 'connect'].includes(action)) return json({ errno: 'EACCES' }, 403);
     if (identity.expires_at !== undefined && (!Number.isSafeInteger(identity.expires_at) || identity.expires_at * 1000 <= Date.now())) return json({ errno: 'EACCES' }, 403);
-    if (identity.cred_hash !== undefined && !/^[0-9a-f]{64}$/.test(identity.cred_hash)) return json({ errno: 'EACCES' }, 403);
+    if (identity.cred_hash !== undefined && !/^[A-Za-z0-9_-]{43}$/.test(identity.cred_hash)) return json({ errno: 'EACCES' }, 403);
     const forwarded = { id: identity.uid, principal_id: identity.principal_id, read_only: identity.read_only };
     if (identity.cred_hash && identity.instance_id) {
       forwarded.ns = identity.ns;

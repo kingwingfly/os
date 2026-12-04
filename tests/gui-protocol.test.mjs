@@ -70,6 +70,13 @@ test('G-05 the private port requires the exact frame, opaque origin and one-use 
   document.activeElement = { closest: () => null }; // A different surface.
   await control(5, { ...press, pressedAt: 14 }, true);
   assert.equal(controls.at(-1).op, 'pointer_down');
+  // A fresher trusted OOPIF press succeeds even if parent activeElement is still on a non-modal
+  // chrome control (e.g. clicking a titlebar Close button on a dirty Editor, then Discard changes),
+  // whereas an open modal picker/popover still blocks presses.
+  document.activeElement = { closest: sel => (sel.includes('.titlebar button') ? {} : null) };
+  await control(6, { ...press, pressedAt: 15 }, true);
+  document.activeElement = { closest: sel => (sel.includes('.picker') ? {} : null) };
+  await control(7, { ...press, pressedAt: 16 }, false);
   frame.dispatchEvent(new Event('load')); assert.equal(revocations, 1);
 });
 test('WEB-R2-P2-04 host-side control drops return accepted:false and child discards queued app actions', async t => {

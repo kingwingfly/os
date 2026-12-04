@@ -392,6 +392,7 @@ pub struct Acting {
     pub process: Process,
     pub sid: Option<String>,
     pub credential: Option<Credential>,
+    pub read_only: bool,
 }
 impl Acting {
     /// The key a process's own descriptors answer to (fds::owned): its line's; none for a page.
@@ -414,7 +415,7 @@ impl Session {
     /// account (root under sudo, if it may). A token that names no process is EPERM, never
     /// taken for the page's.
     pub(crate) fn of(&self, db: &mut Db) -> std::result::Result<Acting, Error> {
-        let (process, credential) = match self.token.as_deref() {
+        let (process, credential, read_only) = match self.token.as_deref() {
             Some(token) => {
                 let credential = db
                     .credential(token, &self.namespace())
@@ -429,18 +430,41 @@ impl Session {
                         umask: self.umask.unwrap_or(credential.umask),
                     },
                     Some(credential),
+                    false,
                 )
             }
-            None => (
-                process(
+            None => {
+                let mut proc = process(
                     db,
                     self.key.as_deref(),
                     self.guest.as_deref(),
                     self.sudo,
                     self.umask.unwrap_or(0o022),
-                )?,
-                None,
-            ),
+                )?;
+                let mut read_only = false;
+                // CloudFS-delegated page batches (`X-Fs-Target`, used for streaming recordings
+                // and chunked uploads on `/mnt/cloud`) target the default CloudFS sysroot where
+                // user homes and files are owned by canonical OS Login POSIX UIDs/GIDs.
+                // Resolve the caller's sysroot POSIX identity so `kernel::namei` and `fds::open`
+                // enforce the exact same OS Login ownership and RBAC as `/api/fs` and `/api/file`.
+                if self.page_target.is_some() && !self.sudo {
+                    let grant = crate::tenancy::authorize_sysroot(
+                        db,
+                        abi::sysroot::DEFAULT_SYSROOT_ID,
+                        None,
+                        self.instance_id.as_deref(),
+                        self.key.as_deref(),
+                        self.guest.as_deref(),
+                    )?;
+                    proc.cred = Identity {
+                        id: grant.uid,
+                        group: grant.gid,
+                        groups: grant.groups.into_iter().collect(),
+                    };
+                    read_only = grant.read_only;
+                }
+                (proc, None, read_only)
+            }
         };
         let release = credential
             .as_ref()
@@ -460,6 +484,7 @@ impl Session {
             process,
             sid,
             credential,
+            read_only,
         })
     }
 }
@@ -913,6 +938,9 @@ fn run(
             Errno::ENOSYS,
             "OS accounts are local; use /api/cloud-auth for cloud sign-in",
         ));
+    }
+    if acting.read_only && changes(&call) {
+        return Err(Errno::EROFS.into());
     }
     // Compare inside the same authority transaction as the open, before it creates or truncates.
     if let Some(expected) = session.page_target {
@@ -1708,5 +1736,55 @@ mod tests {
         );
         assert_eq!(watch_sid(None, Some("proc lineage-3")), Some("proc lineage-3"));
         assert_eq!(watch_sid(None, None), None);
+    }
+
+    #[test]
+    fn page_target_session_resolves_oslogin_posix_uid_for_delegated_cloud_writes() {
+        let mut db = Db::test_authority();
+        crate::test_sql::user(&mut db, 1077, "voiceuser");
+        let profile = crate::iam::ensure_oslogin_profile(&mut db, 1077).expect("oslogin profile");
+        assert_eq!(profile.posix_uid, 101_077);
+        db.set_node("/", &Node::directory(0, 0, 0o755));
+        db.set_node("/guest", &Node::directory(0, 0, 0o755));
+        db.set_node(
+            "/guest/voiceuser",
+            &Node::directory(profile.posix_uid, profile.posix_gid, 0o700),
+        );
+        let (_, token) = auth::issue(&mut db, None, 1077);
+        let home_ino = db.node("/guest/voiceuser").expect("home dir").ino;
+        let session = Session {
+            page_target: Some(os_vfs::cloud_http::PageTarget::MissingIn(home_ino)),
+            fd_epoch: None,
+            key: Some(auth::token_hash(&token)),
+            guest: None,
+            sudo: false,
+            umask: Some(0o022),
+            pid: None,
+            token: None,
+            instance_id: None,
+            release: None,
+            fs_session: None,
+            fs_secret: None,
+        };
+        let acting = session.of(&mut db).expect("authorized page_target session");
+        assert_eq!(acting.process.cred.id, profile.posix_uid);
+        assert_eq!(acting.process.cred.group, profile.posix_gid);
+        assert!(!acting.read_only);
+        // Delegated streaming open (e.g. `stream talk.weba`) succeeds against 0700 OS Login home.
+        let opened = run(
+            &mut db,
+            &session,
+            &acting,
+            Call::Open {
+                path: "/guest/voiceuser/talk.weba".into(),
+                flags: abi::O_WRONLY | abi::O_CREAT | abi::O_EXCL | abi::O_APPEND,
+                mode: 0o666,
+                size: None,
+                sha256: None,
+                version: None,
+            },
+        )
+        .expect("delegated recording open in OS Login home");
+        assert!(opened["fd"].as_u64().is_some());
     }
 }

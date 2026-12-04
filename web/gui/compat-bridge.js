@@ -1563,7 +1563,9 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
               await launchFiles([], null, { force: true });
             }
           }
-        })();
+        })().catch(err => {
+          console.warn('gui-session-rebind failed:', err);
+        });
       });
       bootPromise = bootDesktopSession(false).catch(err => {
         console.warn('desktop-shell startup failed:', err);
