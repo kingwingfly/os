@@ -676,7 +676,8 @@ export async function ensurePqcVerify(options = {}) {
   const bypassCache = Boolean(options.noCache);
   if (!bypassCache && cachedPqcVerifyPromise) return cachedPqcVerifyPromise;
   const pending = (async () => {
-    const cryptoApi = options.cryptoApi ?? globalThis.crypto;
+    // B1: Always use native `globalThis.crypto` for compile-time verifier pin verification.
+    const cryptoApi = globalThis.crypto;
 
     // B1: Production bundles ALWAYS embed unconditional compile-time SHA-384 pins!
     if (PINNED_PQC_VERIFY_JS_SHA384 && PINNED_PQC_VERIFY_WASM_SHA384) {
@@ -2839,6 +2840,17 @@ export function createOfflineInstaller(options = {}) {
       committed = true;
       return advanceRevision(cur);
     });
+    if (committed && state?.trustRoot?.rawTrustB64 && typeof BroadcastChannel === 'function') {
+      try {
+        const ch = new BroadcastChannel('os-trust-sync');
+        ch.postMessage({
+          type: 'trust-updated',
+          epoch: state.trustRoot.trust?.epoch ?? null,
+          rawTrustB64: state.trustRoot.rawTrustB64,
+        });
+        ch.close();
+      } catch { /* best-effort cross-tab broadcast */ }
+    }
     return { committed, state };
   }
 
@@ -3340,103 +3352,117 @@ export function createOfflineInstaller(options = {}) {
    * - Streaming bounded full + per-chunk SHA-384 verification of every pinned OPFS blob.
    */
   async function verifyInstalledOffline(releaseId, { verifyAllBlobs = true, verifyCache = true } = {}) {
-    const state = await stateStore.read();
-    const pqc = await getPqc(state);
-    const { trust, rawTrustBytes } = await reconcileTrustRoot(state?.trustRoot ?? null, null, {
-      pinnedTrust,
-      allowBootstrap: false,
-      pqc,
-      cryptoApi,
-    });
-    const {
-      release,
-      manifestText,
-      signatureText,
-      kernelText,
-      kernelSigText,
-      initramfsDescText,
-      initramfsSigText,
-      imagesRaw,
-      sigsRaw,
-      parsedImages,
-      bootMap,
-    } = await verifyInstalledManifests(opfs, releaseId, trust, pqc, cryptoApi);
-    if (verifyAllBlobs) {
-      const checkedBlobs = new Set();
-      for (const parsed of parsedImages) {
-        for (const entry of parsed.entries) {
-          if (entry.node.type !== 'file') continue;
-          const cacheKey = `${entry.node.sha384}:${entry.node.chunk_size}:${entry.node.chunks.length}`;
-          if (checkedBlobs.has(cacheKey)) continue;
-          await verifyOpfsBlobStreaming(opfs, `os-releases/blobs/${entry.node.sha384}`, entry.node, pqc, cryptoApi);
-          checkedBlobs.add(cacheKey);
+    for (let attempt = 0; attempt < MAX_TRUST_CAS_RETRIES; attempt++) {
+      const state = await stateStore.read();
+      const initialSnapshot = trustSnapshot(state?.trustRoot ?? null);
+      const pqc = await getPqc(state);
+      const { trust, rawTrustBytes } = await reconcileTrustRoot(state?.trustRoot ?? null, null, {
+        pinnedTrust,
+        allowBootstrap: false,
+        pqc,
+        cryptoApi,
+      });
+      const {
+        release,
+        manifestText,
+        signatureText,
+        kernelText,
+        kernelSigText,
+        initramfsDescText,
+        initramfsSigText,
+        imagesRaw,
+        sigsRaw,
+        parsedImages,
+        bootMap,
+      } = await verifyInstalledManifests(opfs, releaseId, trust, pqc, cryptoApi);
+      if (verifyAllBlobs) {
+        const checkedBlobs = new Set();
+        for (const parsed of parsedImages) {
+          for (const entry of parsed.entries) {
+            if (entry.node.type !== 'file') continue;
+            const cacheKey = `${entry.node.sha384}:${entry.node.chunk_size}:${entry.node.chunks.length}`;
+            if (checkedBlobs.has(cacheKey)) continue;
+            await verifyOpfsBlobStreaming(opfs, `os-releases/blobs/${entry.node.sha384}`, entry.node, pqc, cryptoApi);
+            checkedBlobs.add(cacheKey);
+          }
         }
       }
-    }
 
-    // Verify ALL Cache Storage Boot assets (entry pages, workers, imported chunks, Wasm, pqc-verify)
-    // and cached kernel/initramfs descriptor sidecars against the cryptographically verified manifests.
-    if (verifyCache && cacheStore && typeof cacheStore.match === 'function') {
-      const cacheName = `${CACHE_PREFIX}${releaseId}`;
-      const encoder = new TextEncoder();
-      const kernelHit = await cacheStore.match(cacheName, `/boot/releases/${releaseId}/kernel.json`);
-      const cachedKernelBytes = await readCacheHitBytes(kernelHit);
-      if (cachedKernelBytes && await sha384Hex(cachedKernelBytes, cryptoApi) !== release.kernel_descriptor_sha384) {
-        throw new Error(`Cached kernel descriptor digest mismatch: /boot/releases/${releaseId}/kernel.json`);
-      }
-      const kernelSigHit = await cacheStore.match(cacheName, `/boot/releases/${releaseId}/kernel.sig`);
-      const cachedKernelSigBytes = await readCacheHitBytes(kernelSigHit);
-      if (cachedKernelSigBytes && !bytesEqual(cachedKernelSigBytes, encoder.encode(kernelSigText))) {
-        throw new Error(`Cached kernel signature mismatch: /boot/releases/${releaseId}/kernel.sig`);
-      }
-      const initramfsHit = await cacheStore.match(cacheName, `/boot/releases/${releaseId}/initramfs.json`);
-      const cachedInitramfsBytes = await readCacheHitBytes(initramfsHit);
-      if (cachedInitramfsBytes && await sha384Hex(cachedInitramfsBytes, cryptoApi) !== release.initramfs_descriptor_sha384) {
-        throw new Error(`Cached initramfs descriptor digest mismatch: /boot/releases/${releaseId}/initramfs.json`);
-      }
-      const initramfsSigHit = await cacheStore.match(cacheName, `/boot/releases/${releaseId}/initramfs.sig`);
-      const cachedInitramfsSigBytes = await readCacheHitBytes(initramfsSigHit);
-      if (cachedInitramfsSigBytes && !bytesEqual(cachedInitramfsSigBytes, encoder.encode(initramfsSigText))) {
-        throw new Error(`Cached initramfs signature mismatch: /boot/releases/${releaseId}/initramfs.sig`);
-      }
-      for (const [assetPath, entry] of bootMap.entries()) {
-        if (entry.node?.type !== 'file') continue;
-        const expectedSha = entry.node.sha384;
-        const pinnedUrl = `/boot/releases/${releaseId}/assets${encodeAssetPath(assetPath)}`;
-        const hit = await cacheStore.match(cacheName, pinnedUrl);
-        const cachedBytes = await readCacheHitBytes(hit);
-        if (!cachedBytes) {
-          throw new Error(`Cached loader asset missing: ${pinnedUrl}`);
+      // Verify ALL Cache Storage Boot assets (entry pages, workers, imported chunks, Wasm, pqc-verify)
+      // and cached kernel/initramfs descriptor sidecars against the cryptographically verified manifests.
+      if (verifyCache && cacheStore && typeof cacheStore.match === 'function') {
+        const cacheName = `${CACHE_PREFIX}${releaseId}`;
+        const encoder = new TextEncoder();
+        const kernelHit = await cacheStore.match(cacheName, `/boot/releases/${releaseId}/kernel.json`);
+        const cachedKernelBytes = await readCacheHitBytes(kernelHit);
+        if (cachedKernelBytes && await sha384Hex(cachedKernelBytes, cryptoApi) !== release.kernel_descriptor_sha384) {
+          throw new Error(`Cached kernel descriptor digest mismatch: /boot/releases/${releaseId}/kernel.json`);
         }
-        if (cachedBytes.byteLength !== entry.node.size || await sha384Hex(cachedBytes, cryptoApi) !== expectedSha) {
-          throw new Error(`Cached loader asset digest mismatch: ${pinnedUrl}`);
+        const kernelSigHit = await cacheStore.match(cacheName, `/boot/releases/${releaseId}/kernel.sig`);
+        const cachedKernelSigBytes = await readCacheHitBytes(kernelSigHit);
+        if (cachedKernelSigBytes && !bytesEqual(cachedKernelSigBytes, encoder.encode(kernelSigText))) {
+          throw new Error(`Cached kernel signature mismatch: /boot/releases/${releaseId}/kernel.sig`);
+        }
+        const initramfsHit = await cacheStore.match(cacheName, `/boot/releases/${releaseId}/initramfs.json`);
+        const cachedInitramfsBytes = await readCacheHitBytes(initramfsHit);
+        if (cachedInitramfsBytes && await sha384Hex(cachedInitramfsBytes, cryptoApi) !== release.initramfs_descriptor_sha384) {
+          throw new Error(`Cached initramfs descriptor digest mismatch: /boot/releases/${releaseId}/initramfs.json`);
+        }
+        const initramfsSigHit = await cacheStore.match(cacheName, `/boot/releases/${releaseId}/initramfs.sig`);
+        const cachedInitramfsSigBytes = await readCacheHitBytes(initramfsSigHit);
+        if (cachedInitramfsSigBytes && !bytesEqual(cachedInitramfsSigBytes, encoder.encode(initramfsSigText))) {
+          throw new Error(`Cached initramfs signature mismatch: /boot/releases/${releaseId}/initramfs.sig`);
+        }
+        for (const [assetPath, entry] of bootMap.entries()) {
+          if (entry.node?.type !== 'file') continue;
+          const expectedSha = entry.node.sha384;
+          const pinnedUrl = `/boot/releases/${releaseId}/assets${encodeAssetPath(assetPath)}`;
+          const hit = await cacheStore.match(cacheName, pinnedUrl);
+          const cachedBytes = await readCacheHitBytes(hit);
+          if (!cachedBytes) {
+            throw new Error(`Cached loader asset missing: ${pinnedUrl}`);
+          }
+          if (cachedBytes.byteLength !== entry.node.size || await sha384Hex(cachedBytes, cryptoApi) !== expectedSha) {
+            throw new Error(`Cached loader asset digest mismatch: ${pinnedUrl}`);
+          }
         }
       }
-    }
 
-    const trustText = new TextDecoder('utf-8', { fatal: true }).decode(rawTrustBytes);
-    return {
-      releaseId,
-      release,
-      trust,
-      manifestText,
-      signatureText,
-      trustText,
-      kernelText,
-      kernelSigText,
-      initramfsDescText,
-      initramfsSigText,
-      imagesRaw,
-      sigsRaw,
-      images: {
-        boot: parsedImages[0],
-        initramfs: parsedImages[1],
-        root_template: parsedImages[2],
-        base: parsedImages[3],
-        sysext: parsedImages.slice(4, 4 + release.sysext.length),
-        confext: parsedImages.slice(4 + release.sysext.length),
-      },
-    };
+      // B3/H1: Re-read committed IDB trust head AFTER async verification so a concurrent
+      // rotation, revocation, or min_release_seq increase is never missed!
+      const latestState = await stateStore.read();
+      if (!matchesTrustSnapshot(latestState?.trustRoot ?? null, initialSnapshot)) {
+        if (!latestState?.trustRoot) {
+          throw new Error('Anchored trust root disappeared during offline verification.');
+        }
+        continue;
+      }
+
+      const trustText = new TextDecoder('utf-8', { fatal: true }).decode(rawTrustBytes);
+      return {
+        releaseId,
+        release,
+        trust,
+        manifestText,
+        signatureText,
+        trustText,
+        kernelText,
+        kernelSigText,
+        initramfsDescText,
+        initramfsSigText,
+        imagesRaw,
+        sigsRaw,
+        images: {
+          boot: parsedImages[0],
+          initramfs: parsedImages[1],
+          root_template: parsedImages[2],
+          base: parsedImages[3],
+          sysext: parsedImages.slice(4, 4 + release.sysext.length),
+          confext: parsedImages.slice(4 + release.sysext.length),
+        },
+      };
+    }
+    throw new Error('Concurrent trust root updates exceeded retry limit during offline verification.');
   }
 
   function matchesRollbackState(cur, expectedRev, failedId, prevId) {
@@ -4438,6 +4464,14 @@ export function createOfflineSwHandler({
       && isStrictU32Field(entries, 'version') && entries.version === RELEASE_VERSION
       && entries.trust
     ) {
+      if (
+        !isStrictU32Field(entries, 'protocol') || entries.protocol !== PROTOCOL_VERSION
+        || !isStrictU32Field(entries, 'schema') || entries.schema !== SCHEMA_VERSION
+      ) {
+        const headers = isolatedHeaders('text/plain; charset=utf-8');
+        headers.set('Cache-Control', 'no-store');
+        return new Response('Incompatible /boot/entries protocol or schema.', { status: 503, headers });
+      }
       let curState;
       try {
         curState = await stateStore.read();
@@ -4498,6 +4532,17 @@ export function createOfflineSwHandler({
             });
             if (casCommitted) {
               committedTrustRoot = nextState.trustRoot;
+              if (typeof BroadcastChannel === 'function') {
+                try {
+                  const ch = new BroadcastChannel('os-trust-sync');
+                  ch.postMessage({
+                    type: 'trust-updated',
+                    epoch: committedTrustRoot?.trust?.epoch ?? null,
+                    rawTrustB64: committedTrustRoot?.rawTrustB64 ?? null,
+                  });
+                  ch.close();
+                } catch { /* best-effort cross-tab broadcast */ }
+              }
               break;
             }
             // B3: CAS conflict — reload committed root and re-verify entries against it!
@@ -4533,8 +4578,14 @@ export function createOfflineSwHandler({
     const url = new URL(request.url, origin);
     if (url.origin !== origin) return null;
     // Explicit recovery bypasses the installed release so a revoked or broken active
-    // generation can never obstruct its own recovery route.
-    if (!url.pathname.startsWith('/boot/') && url.searchParams.get('recovery') === '1') {
+    // generation can never obstruct its own recovery route, EXCEPT root verifier URLs
+    // (`/pqc-verify.js`, `/pqc_verify_bg.wasm`) which must never bypass the IDB/pin guard!
+    if (
+      !url.pathname.startsWith('/boot/')
+      && url.pathname !== '/pqc-verify.js'
+      && url.pathname !== '/pqc_verify_bg.wasm'
+      && url.searchParams.get('recovery') === '1'
+    ) {
       try {
         return await fetchFn(request);
       } catch {

@@ -334,6 +334,17 @@ async function syncOnlineTrustRootToKernel(port = kernelPort()) {
       decodeBase64UrlStrict(profileRoot.rawTrustB64),
     );
     await port.request('set_trust', { trustJson });
+    if (typeof BroadcastChannel === 'function') {
+      try {
+        const ch = new BroadcastChannel('os-trust-sync');
+        ch.postMessage({
+          type: 'trust-updated',
+          epoch: profileRoot.trust?.epoch ?? null,
+          rawTrustB64: profileRoot.rawTrustB64,
+        });
+        ch.close();
+      } catch { /* best-effort cross-tab broadcast */ }
+    }
   }
   return profileRoot;
 }

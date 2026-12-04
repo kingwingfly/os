@@ -1008,6 +1008,7 @@ pub async fn open_or_create_esp_with_seed<H: HeadStore + 'static, P: PackStore +
                     .and_then(|d| d.initramfs_sha384)
             });
         let seed = async {
+            let _defer = fs.defer_auto_commit();
             if let Some((kernel_raw, kernel_sig)) = signed_kernel {
                 esp_write_file(&fs, &[], "vmlinuz-os-wasm", kernel_raw).await?;
                 esp_write_file(&fs, &[], "vmlinuz-os-wasm.sig", kernel_sig).await?;
@@ -1096,6 +1097,7 @@ pub async fn open_or_create_esp_with_seed<H: HeadStore + 'static, P: PackStore +
         }
         if needs_upgrade {
             let upgrade: vfs::Result<()> = async {
+                let _defer = fs.defer_auto_commit();
                 for (name, bytes) in defaults {
                     esp_write_file(&fs, &[], name, bytes).await?;
                 }
@@ -3589,9 +3591,13 @@ mod tests {
 
             let head = Rc::new(cowtree::memory::MemoryHeadStore::new());
             let pack = Rc::new(cowtree::memory::MemoryPackStore::new());
-            let clock: Rc<dyn Fn() -> Timespec> = Rc::new(|| Timespec {
-                sec: 1_700_000_100,
-                nsec: 0,
+            // Advance clock by 10 seconds on every call (> 5s dirty commit deadline) so any
+            // unguarded multi-file write/rename would auto-commit mid-upgrade and fail atomicity!
+            let clock_sec = std::cell::Cell::new(1_700_000_100u64);
+            let clock: Rc<dyn Fn() -> Timespec> = Rc::new(move || {
+                let next = clock_sec.get().saturating_add(10);
+                clock_sec.set(next);
+                Timespec { sec: next, nsec: 0 }
             });
 
             // 1. Seed fresh ESP with Release A and add user custom BLS entry + custom files.

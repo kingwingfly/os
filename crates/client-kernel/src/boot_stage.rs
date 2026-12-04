@@ -366,17 +366,32 @@ impl ReleaseImages {
         }
     }
 
-    fn verify_mounted_initramfs_bytes(&self) -> vfs::Result<()> {
+    fn resolve_verified_initramfs(&self) -> vfs::Result<Image> {
         if let Some(ref binding) = self.release_binding {
             let Some(raw) = self.initramfs_raw.as_deref() else {
                 return Err(Errno::EACCES);
             };
-            binding.verify_initramfs_image_bytes(raw)
+            binding.verify_initramfs_image_bytes(raw)?;
+            let parsed = Image::parse(raw).map_err(|_| Errno::EINVAL)?;
+            if parsed.kind != image::Kind::Initramfs {
+                return Err(Errno::EINVAL);
+            }
+            Ok(parsed)
         } else if self.trust.is_some() {
             Err(Errno::EACCES)
+        } else if let Some(raw) = self.initramfs_raw.as_deref() {
+            let parsed = Image::parse(raw).map_err(|_| Errno::EINVAL)?;
+            if parsed.kind != image::Kind::Initramfs {
+                return Err(Errno::EINVAL);
+            }
+            Ok(parsed)
         } else {
-            Ok(())
+            Ok(self.initramfs.clone())
         }
+    }
+
+    fn verify_mounted_initramfs_bytes(&self) -> vfs::Result<()> {
+        self.resolve_verified_initramfs().map(|_| ())
     }
 
     fn verify_seed_kernel_before_esp(&self) -> vfs::Result<()> {
@@ -1187,7 +1202,8 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             0o755,
             timespec_pair(&clock),
         ));
-        populate_stage1_tmpfs(&stage1_fs, &release.initramfs, &blobs).await?;
+        let verified_initramfs = release.resolve_verified_initramfs()?;
+        populate_stage1_tmpfs(&stage1_fs, &verified_initramfs, &blobs).await?;
         {
             let mut rc = Cred::root();
             rc.umask = 0;

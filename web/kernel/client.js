@@ -1064,41 +1064,34 @@ function isLoopbackHost() {
   return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
 }
 
-const PRIVILEGED_BOOT_OPT_KEYS = [
-  'allowUnsignedKernel',
-  'trustJson',
-  'releaseJson',
-  'releaseSig',
-  'kernelJson',
-  'kernelSig',
-  'initramfsDescJson',
-  'initramfsSig',
-  'initramfs',
-  'rootTemplate',
-  'baseImage',
-  'extensionImages',
-  'executeStage1Init',
-];
+// B2 + H2: Explicit allowlist of safe non-security caller options for `boot_cowfs_root` RPC.
+// Every privileged security/artifact/composition field (camelCase OR snake_case Rust aliases)
+// is excluded by default and may ONLY come from the worker's own authenticated `bootOptsCached`.
+const ALLOWED_CALLER_BOOT_OPT_KEYS = new Set([
+  'bootEntry',
+  'bootEntryOverride',
+  'cmdlineOverride',
+  'cloudVolumeId',
+  'cloudTenant',
+]);
 
 function mergeAuthenticatedBootOpts(callerOpts, cachedOpts) {
-  const merged = callerOpts && typeof callerOpts === 'object' && !Array.isArray(callerOpts)
-    ? { ...callerOpts }
-    : {};
-  // B2 + H2: Unconditionally strip every privileged security/artifact field supplied by a caller!
-  // ONLY the kernel worker's own authenticated `bootOptsCached` may supply them.
-  for (const key of PRIVILEGED_BOOT_OPT_KEYS) {
-    delete merged[key];
-  }
-  if (cachedOpts) {
-    for (const key of PRIVILEGED_BOOT_OPT_KEYS) {
-      if (key === 'allowUnsignedKernel') continue;
-      if (cachedOpts[key] !== undefined) {
-        merged[key] = cachedOpts[key];
+  const merged = {};
+  if (callerOpts && typeof callerOpts === 'object' && !Array.isArray(callerOpts)) {
+    for (const key of ALLOWED_CALLER_BOOT_OPT_KEYS) {
+      if (Object.hasOwn(callerOpts, key) && callerOpts[key] !== undefined) {
+        merged[key] = callerOpts[key];
       }
+    }
+  }
+  if (cachedOpts && typeof cachedOpts === 'object') {
+    for (const [key, value] of Object.entries(cachedOpts)) {
+      if (key === 'allowUnsignedKernel' || value === undefined) continue;
+      merged[key] = value;
     }
     if (cachedOpts.trustJson) {
       merged.allowUnsignedKernel = false;
-    } else if (cachedOpts.allowUnsignedKernel === true) {
+    } else if (cachedOpts.allowUnsignedKernel === true && releaseId === 'legacy' && isLoopbackHost()) {
       merged.allowUnsignedKernel = true;
     }
   }
@@ -1322,12 +1315,33 @@ function boot(bootOverride = null) {
       }
     }
 
+    // B2: On a pinned Release v3 URL with a legacy pre-PQC profile, NEVER instantiate unverified
+    // `client_kernel_bg.wasm`! Pause directly in Stage 0 recovery / legacy reset menu until the
+    // user resets the legacy profile, then proceed to full online authentication before WASM init.
+    let preWasmLegacyChoice = null;
+    if (legacyProfileErr && releaseId !== 'legacy') {
+      stage0ReadyResolve();
+      preWasmLegacyChoice = await waitForStage0Choice({
+        paused: true,
+        esp: null,
+        failure: {
+          kind: 'legacy_profile',
+          message: 'Pre-PQC legacy release profile detected.',
+          detail: legacyProfileErr.message,
+        },
+        timeout: { seconds: 0 },
+        forced: true,
+      });
+      if (!profile && stage0CachedProfile) profile = stage0CachedProfile;
+      legacyProfileErr = null;
+    }
+
     // B2 + F1 + F2: First online Release v3 boot — cryptographically authenticate
     // `/boot/entries`, `manifest.json`, `signature.json`, `kernel.{json,sig}`, `initramfs.{json,sig}`,
     // trust reconciliation (B3), signed `min_release_seq`, AND `client_kernel_bg.wasm` SHA-384
     // via Stage 0 `pqc-verify` BEFORE calling `wasm_bindgen(...)`!
-    if (!resolvedOffline && releaseId !== 'legacy' && !legacyProfileErr) {
-      const auth = await authenticateOnlineReleaseV3(releaseId);
+    if (!resolvedOffline && releaseId !== 'legacy') {
+      let auth = await authenticateOnlineReleaseV3(releaseId);
       const wasmUrl = releaseAsset(auth.release.loader.client_kernel_wasm);
       const wasmRes = await fetch(wasmUrl, { cache: 'no-store' });
       if (!wasmRes.ok) {
@@ -1338,6 +1352,21 @@ function boot(bootOverride = null) {
         .map(b => b.toString(16).padStart(2, '0')).join('');
       if (actualSha !== auth.release.loader.client_kernel_sha384) {
         throw new Error('Client kernel Wasm SHA-384 mismatch before instantiation.');
+      }
+      // B3/H1: Re-read & re-verify committed IDB trust head RIGHT AFTER downloading
+      // `client_kernel_bg.wasm` (immediately before `wasm_bindgen`) so any concurrent rotation,
+      // revocation, or signed floor increase during the download is enforced!
+      if (typeof indexedDB !== 'undefined') {
+        const { createOfflineInstaller } = await import(asset('/offline-installer.js'));
+        offlineInstaller ??= createOfflineInstaller();
+        const postDownloadState = await offlineInstaller.getState();
+        const committedRawB64 = postDownloadState?.trustRoot?.rawTrustB64 ?? null;
+        if (committedRawB64 !== (auth.committedTrustRawB64 ?? null)) {
+          auth = await authenticateOnlineReleaseV3(releaseId);
+          if (actualSha !== auth.release.loader.client_kernel_sha384) {
+            throw new Error('Client kernel Wasm SHA-384 mismatch after trust refresh.');
+          }
+        }
       }
       verifiedWasmBytes = wasmBytes;
       bootOpts.trustJson = auth.trustText;
@@ -1352,7 +1381,7 @@ function boot(bootOverride = null) {
 
     if (verifiedWasmBytes) {
       await wasm_bindgen({ module_or_path: verifiedWasmBytes });
-    } else if (releaseId === 'legacy' || legacyProfileErr) {
+    } else if (releaseId === 'legacy') {
       await wasm_bindgen(asset('/client_kernel_bg.wasm') + CLIENT_KERNEL_WASM_V);
     } else {
       throw new Error('Refusing to instantiate unverified client_kernel_bg.wasm for Release v3 boot.');
@@ -1363,6 +1392,39 @@ function boot(bootOverride = null) {
       kernel.set_trust(bootOpts.trustJson);
     } else if (bootOpts.allowUnsignedKernel && typeof kernel.set_allow_unsigned_oci_dev === 'function') {
       kernel.set_allow_unsigned_oci_dev(true);
+    }
+    // H3: Subscribe to cross-tab trust-rotation broadcasts so ALL open tabs immediately reload
+    // the committed IDB trust head and push revocations into their dedicated kernel workers.
+    if (typeof BroadcastChannel === 'function' && !self.__osTrustSyncChannel) {
+      try {
+        const trustCh = new BroadcastChannel('os-trust-sync');
+        trustCh.onmessage = async ({ data: msg }) => {
+          if (msg?.type !== 'trust-updated' || typeof indexedDB === 'undefined') return;
+          try {
+            const { createOfflineInstaller } = await import(asset('/offline-installer.js'));
+            offlineInstaller ??= createOfflineInstaller();
+            const st = await offlineInstaller.getState();
+            if (!st?.trustRoot?.rawTrustB64) return;
+            const committedTrustJson = new TextDecoder('utf-8', { fatal: true }).decode(
+              decodeBase64UrlStrict(st.trustRoot.rawTrustB64),
+            );
+            if (kernel && typeof kernel.set_trust === 'function') {
+              kernel.set_trust(committedTrustJson);
+            }
+            if (kernel && typeof kernel.set_allow_unsigned_oci_dev === 'function') {
+              kernel.set_allow_unsigned_oci_dev(false);
+            }
+            if (bootOptsCached) {
+              bootOptsCached = {
+                ...bootOptsCached,
+                trustJson: committedTrustJson,
+                allowUnsignedKernel: false,
+              };
+            }
+          } catch { /* keep prior verified trust on transient read error */ }
+        };
+        self.__osTrustSyncChannel = trustCh;
+      } catch { /* BroadcastChannel unavailable */ }
     }
     self.kernel = kernel;
     if (!self.kernelRequest) {
@@ -1421,7 +1483,9 @@ function boot(bootOverride = null) {
         const shouldPauseFirst = forceMenu
           || (Boolean(bootOverride?.supportsStage0Menu) && !hasExplicitOverride && Boolean(espInfo?.should_show_menu));
 
-        if (legacyProfileErr) {
+        if (preWasmLegacyChoice) {
+          pendingChoice = preWasmLegacyChoice;
+        } else if (legacyProfileErr) {
           pendingChoice = await waitForStage0Choice({
             paused: true,
             esp: espInfo,
@@ -3812,7 +3876,13 @@ async function dispatch(message, host, tab, internal = false) {
       await restoreSeatPolicyForAccount();
       return value;
     }
-    case 'machine_init_action': return JSON.parse(await kernel.machine_init_action(JSON.stringify(args.action ?? args), host));
+    case 'machine_init_action': {
+      const action = args.action ?? args;
+      if (action?.op === 'reboot') {
+        await refreshAuthenticatedBootTrustForReboot();
+      }
+      return JSON.parse(await kernel.machine_init_action(JSON.stringify(action), host));
+    }
     case 'login_session_action': {
       const action = args.action ?? args;
       const value = JSON.parse(await kernel.login_session_action(JSON.stringify(action), host));
@@ -4210,7 +4280,25 @@ async function dispatch(message, host, tab, internal = false) {
     case 'cgroup_stat': return JSON.parse(await kernel.cgroup_stat(args.path));
     case 'cgroup_list': return JSON.parse(await kernel.cgroup_list(args.path ?? '/'));
     case 'cloud_renew': await kernel.cloud_renew(); return null;
-    case 'boot_vfs': await resetKubeletHostIfLoaded(); await resetNetdHostIfLoaded(); await resetWsHostIfLoaded(); await (await import(asset('/executor-host.js'))).resetMountHost(); await kernel.boot_vfs(args.opts != null ? (typeof args.opts === 'string' ? args.opts : JSON.stringify(args.opts)) : undefined); return null;
+    case 'boot_vfs': {
+      // B2: Forbid caller-supplied security/composition options on authenticated or non-legacy boots.
+      const isLegacyUnanchoredDev = releaseId === 'legacy'
+        && !bootOptsCached?.trustJson
+        && bootOptsCached?.allowUnsignedKernel === true
+        && isLoopbackHost();
+      if (!isLegacyUnanchoredDev && args.opts != null) {
+        throw { errno: 'EPERM', detail: 'boot_vfs options are forbidden on authenticated or non-loopback boots.' };
+      }
+      await resetKubeletHostIfLoaded();
+      await resetNetdHostIfLoaded();
+      await resetWsHostIfLoaded();
+      await (await import(asset('/executor-host.js'))).resetMountHost();
+      const bootVfsOptsJson = isLegacyUnanchoredDev
+        ? (args.opts != null ? (typeof args.opts === 'string' ? args.opts : JSON.stringify(args.opts)) : undefined)
+        : (bootOptsCached ? JSON.stringify(bootOptsCached) : undefined);
+      await kernel.boot_vfs(bootVfsOptsJson);
+      return null;
+    }
     case 'session_begin': return await kernel.session_begin(args.sessionId, args.uid, args.gid ?? args.uid, new Uint32Array(args.groups ?? []));
     case 'set_active_session': kernel.set_active_session(args.sessionId ?? undefined); return null;
     case 'session_end': await kernel.session_end(args.sessionId); return null;

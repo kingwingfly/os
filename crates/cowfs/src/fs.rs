@@ -319,6 +319,9 @@ struct CowFsState {
     user_modified: bool,
     /// Timestamp when the live overlay first became dirty (drives the 5s dirty commit deadline).
     first_dirty_at: Option<Timespec>,
+    /// Nesting counter suppressing automatic backpressure/deadline commits during multi-file
+    /// atomic transactions (e.g., ESP default kernel+initramfs upgrades).
+    defer_auto_commit: u32,
     /// Live uncommitted B+tree mutations keyed by subvolume name (e.g., `"@"`, `"@home"`).
     overlays: BTreeMap<String, TreeOverlay>,
     /// Uncommitted data blocks keyed by SHA-256 digest: `(bytes, refcount)`.
@@ -519,6 +522,24 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> Drop for CommitRollbackGuar
             if restored_dirty {
                 self.fs.notify_dirty();
             }
+        }
+    }
+}
+
+/// RAII guard that suppresses automatic backpressure and dirty-deadline commits while held.
+pub struct DeferredAutoCommitGuard<'a, H: HeadStore + 'static, P: PackStore + 'static> {
+    fs: &'a CowFs<H, P>,
+}
+
+impl<H: HeadStore + 'static, P: PackStore + 'static> Drop for DeferredAutoCommitGuard<'_, H, P> {
+    fn drop(&mut self) {
+        let resumed = {
+            let mut st = self.fs.state.borrow_mut();
+            st.defer_auto_commit = st.defer_auto_commit.saturating_sub(1);
+            st.defer_auto_commit == 0
+        };
+        if resumed {
+            self.fs.notify_dirty();
         }
     }
 }
@@ -957,6 +978,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
                 closed: false,
                 user_modified: initial_modified,
                 first_dirty_at: None,
+                defer_auto_commit: 0,
                 overlays: BTreeMap::new(),
                 dirty_blocks: HashMap::new(),
                 dirty_block_bytes: 0,
@@ -1557,11 +1579,20 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
 
     /// Commit dirty state if the 5-second dirty commit deadline has elapsed.
     pub async fn flush_if_dirty_deadline_elapsed(&self) -> Result<bool> {
-        if !self.dirty_deadline_elapsed() {
+        if self.state.borrow().defer_auto_commit > 0 || !self.dirty_deadline_elapsed() {
             return Ok(false);
         }
         self.commit_tx_group().await?;
         Ok(true)
+    }
+
+    /// Suppress automatic backpressure and 5-second dirty-deadline commits until the returned
+    /// guard drops, so callers can stage multiple file writes/renames and publish them atomically
+    /// with a single explicit [`Self::commit_tx_group`] call.
+    pub fn defer_auto_commit(&self) -> DeferredAutoCommitGuard<'_, H, P> {
+        let mut st = self.state.borrow_mut();
+        st.defer_auto_commit = st.defer_auto_commit.saturating_add(1);
+        DeferredAutoCommitGuard { fs: self }
     }
 
     pub fn head_store_rc(&self) -> Rc<H> {
@@ -2455,6 +2486,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         let should_notify = {
             let st = self.state.borrow();
             !self.read_only
+                && st.defer_auto_commit == 0
                 && !st.closed
                 && !st.fenced
                 && st.lease.is_some()
@@ -2472,7 +2504,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     /// Flush when arena dirty budget is approached OR when the 5-second dirty commit deadline has
     /// elapsed. Caller MUST already hold `op_lock`.
     async fn maybe_backpressure_flush(&self, incoming_bytes: usize) -> Result<()> {
-        if self.read_only {
+        if self.read_only || self.state.borrow().defer_auto_commit > 0 {
             return Ok(());
         }
         let bp = self.arena.borrow().needs_backpressure_flush(incoming_bytes);
@@ -3531,7 +3563,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
                 .arena
                 .borrow()
                 .needs_backpressure_flush(BLOCK_SIZE as usize + 256);
-            if bp || self.dirty_deadline_elapsed() {
+            if self.state.borrow().defer_auto_commit == 0 && (bp || self.dirty_deadline_elapsed()) {
                 if done > 0 {
                     inode_item.mode = stripped_mode;
                     inode_item.mtime = now;

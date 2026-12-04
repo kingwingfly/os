@@ -151,6 +151,7 @@ window.osGreeter = {
         if (view?.id !== id) throw new Error('The account or session changed. Refresh to check its status.');
       }
     } else {
+      await verifyRelease();
       if (!boot?.boot) await inspectControls();
       if (!boot?.boot) throw new Error('Refresh the local root account before restarting this Machine.');
       const id = boot.boot;

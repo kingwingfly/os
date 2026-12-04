@@ -2213,9 +2213,37 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
             format!("F3 ESP upgrade to gen-b failed: boot={boot_b} live={state_b_live}"),
         )?;
         let _ = close_clean_standalone(&page);
+        no_sw_page_exceptions(&page)?;
+        drop(page);
+        drop(bctx);
 
-        // 3. Install generation C (seq 3, distinct initramfs), sever network, simulate crash before
-        //    PID 1 markBootHealthy -> auto-rollback to healthy generation B (seq 2 < minReleaseSeq 3)!
+        // 3. Fresh incognito context (<= 2 generations per context to stay well within Chromium
+        //    incognito quota): boot healthy generation B (seq 2, trust epoch 2), install
+        //    generation C (seq 3, distinct initramfs) via chained `[v1->v2, v2->v3]` rotation
+        //    (also exercising H5 intermediate-head suffix resumption), sever network, simulate
+        //    crash before PID 1 markBootHealthy -> auto-rollback to healthy generation B!
+        server.set_route_override(
+            "/boot/entries",
+            200,
+            "application/json; charset=utf-8",
+            entries_body(&rel_b.release_id, &trust_v2_json, &trust_v2_bytes, None),
+        );
+        let bctx = ctx.browser.new_context()?;
+        let page = bctx.new_page()?;
+        let inst_b2 = install_release_v2(&page, &origin, &rel_b.release_id)?;
+        check(
+            inst_b2["active"] == rel_b.release_id && inst_b2["activeBootVerified"] == false,
+            format!("unexpected gen-b fresh install: {inst_b2}"),
+        )?;
+        let boot_b2 = boot_standalone_console(&page, &format!("{origin}/console.html"))?;
+        check(
+            boot_b2["error"].is_null()
+                && boot_b2["releaseId"] == rel_b.release_id
+                && boot_b2["status"]["stage"] == "stage2",
+            format!("gen-b fresh boot failed to mark healthy: {boot_b2}"),
+        )?;
+        let _ = close_clean_standalone(&page);
+
         server.set_active_release(&rel_c.release_id, trust_v3_json.clone());
         server.set_route_override(
             "/boot/entries",

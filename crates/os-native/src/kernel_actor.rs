@@ -896,6 +896,7 @@ async fn open_or_create_native_esp(
             .map(|u| (u.initramfs_raw, u.initramfs_sig))
             .or(seed.signed_initramfs);
         let seed_op: vfs::Result<()> = async {
+            let _defer = fs.defer_auto_commit();
             let seed_initramfs_sha384 = release_binding
                 .map(|b| b.initramfs_sha384.to_string())
                 .or_else(|| {
@@ -997,6 +998,7 @@ async fn open_or_create_native_esp(
         }
         if needs_upgrade {
             let upgrade: vfs::Result<()> = async {
+                let _defer = fs.defer_auto_commit();
                 for (name, bytes) in defaults {
                     native_cowfs_write_file(&fs, &[], name, bytes, 0o644).await?;
                 }

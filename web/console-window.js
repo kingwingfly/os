@@ -48,6 +48,32 @@ if (IS_WORKER) {
   let standaloneSessionId = '';
   const kernelId = self.crypto?.randomUUID?.() ?? `standalone-${Date.now()}-${Math.random()}`;
 
+  // H3: Subscribe to cross-tab trust-rotation broadcasts so standalone workers also pick up
+  // committed revocations immediately for live OCI pulls/mounts.
+  if (typeof BroadcastChannel === 'function') {
+    try {
+      const trustCh = new BroadcastChannel('os-trust-sync');
+      trustCh.onmessage = async ({ data: msg }) => {
+        if (msg?.type !== 'trust-updated' || typeof indexedDB === 'undefined') return;
+        try {
+          workerInstaller ??= createOfflineInstaller();
+          const st = await workerInstaller.getState();
+          if (!st?.trustRoot?.rawTrustB64) return;
+          const b64 = st.trustRoot.rawTrustB64.replace(/-/g, '+').replace(/_/g, '/');
+          const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+          const raw = Uint8Array.from(atob(padded), c => c.charCodeAt(0));
+          const committedTrustJson = new TextDecoder('utf-8', { fatal: true }).decode(raw);
+          if (kernel && typeof kernel.set_trust === 'function') {
+            kernel.set_trust(committedTrustJson);
+          }
+          if (lastBootArgs) {
+            lastBootArgs.trustText = committedTrustJson;
+          }
+        } catch { /* keep prior verified trust on transient error */ }
+      };
+    } catch { /* BroadcastChannel unavailable */ }
+  }
+
   function randomHex32() {
     return bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
   }

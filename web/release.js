@@ -526,7 +526,8 @@ async function loadPinnedPqcArtifact({
   if (typeof expectedSha !== 'string' || !HEX96.test(expectedSha)) {
     throw new Error(`Missing compile-time SHA-384 pin for ${filename}.`);
   }
-  const cryptoApi = options.cryptoApi ?? globalThis.crypto;
+  // B1: Always use native `globalThis.crypto` for compile-time pin verification (never caller cryptoApi).
+  const cryptoApi = globalThis.crypto;
   const cachesApi = options.caches ?? globalThis.caches;
   const fetchFn = options.fetch ?? globalThis.fetch;
 
@@ -606,7 +607,7 @@ export async function loadPqcVerify(options = {}) {
   const bypassCache = Boolean(options.noCache);
   if (!bypassCache && pqcVerifyPromise) return pqcVerifyPromise;
   const pending = (async () => {
-    const cryptoApi = options.cryptoApi ?? globalThis.crypto;
+    const cryptoApi = globalThis.crypto;
 
     // B1: Production bundles ALWAYS embed unconditional compile-time SHA-384 pins.
     // Verify BOTH pqc-verify.js and pqc_verify_bg.wasm against those pins BEFORE import/instantiate!
@@ -1219,7 +1220,20 @@ async function persistRotatedTrustHead(expectedSnapshot, nextHead, idb = globalT
         }
       };
       getReq.onerror = () => reject(getReq.error);
-      tx.oncomplete = () => resolve(result);
+      tx.oncomplete = () => {
+        if (result.committed && result.trustRoot?.rawTrustB64 && typeof BroadcastChannel === 'function') {
+          try {
+            const ch = new BroadcastChannel('os-trust-sync');
+            ch.postMessage({
+              type: 'trust-updated',
+              epoch: result.trustRoot.trust?.epoch ?? null,
+              rawTrustB64: result.trustRoot.rawTrustB64,
+            });
+            ch.close();
+          } catch { /* best-effort cross-tab broadcast */ }
+        }
+        resolve(result);
+      };
       tx.onerror = () => reject(tx.error ?? new Error('Failed to persist rotated trust head.'));
       tx.onabort = () => reject(tx.error ?? new Error('Trust rotation persistence aborted.'));
     });
@@ -1757,11 +1771,13 @@ export async function authenticateOnlineReleaseV3(targetReleaseId, options = {})
       pqc,
     );
 
+    let committedTrustRawB64 = null;
     if (idb) {
       const afterRoot = (await readOfflineState(idb))?.trustRoot ?? null;
       if (!matchesTrustSnapshot(afterRoot, committedSnap)) {
         continue;
       }
+      committedTrustRawB64 = afterRoot?.rawTrustB64 ?? null;
     }
 
     const trustText = decoder.decode(decodeBase64UrlStrict(rawTrustB64));
@@ -1770,6 +1786,7 @@ export async function authenticateOnlineReleaseV3(targetReleaseId, options = {})
       release,
       trust: effectiveTrust,
       trustText,
+      committedTrustRawB64,
       releaseText,
       releaseSigText,
       kernelText,
@@ -1829,8 +1846,9 @@ export function verifyRelease(options = {}) {
         throw new Error('Release digest mismatch.');
       }
 
-      // Re-read IDB after loadPqcVerify so local verification ALWAYS uses the latest committed trust head!
-      const state = (await readOfflineState()) ?? initialState;
+      // B3: Re-read IDB after loadPqcVerify so local verification ALWAYS uses the latest
+      // committed trust head; if the committed IDB record disappeared, fail closed!
+      const state = await readOfflineState();
       const profileRoot = state?.trustRoot ?? null;
       if (!profileRoot?.trust || !profileRoot?.rawTrustB64) {
         throw new Error('Local release has no trusted publisher. Open recovery.');
