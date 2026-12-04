@@ -321,6 +321,7 @@ record!(BindSurface {
     socket_fd: u32
 });
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ClientReq {
@@ -447,6 +448,7 @@ pub enum ClientReq {
         control: SessionEventOp,
     },
 }
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ClientEvent {
@@ -576,6 +578,7 @@ pub enum ClientEvent {
         event_json: String,
     },
 }
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum InputEvent {
@@ -742,6 +745,7 @@ pub enum DisplayEvent {
         height: u32,
     },
 }
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum SeatEvent {
@@ -749,6 +753,7 @@ pub enum SeatEvent {
     Display(DisplayEvent),
     ClientGone { pid: u32 },
 }
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DisplayCmd {

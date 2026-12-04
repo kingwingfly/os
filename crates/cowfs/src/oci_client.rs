@@ -1,5 +1,5 @@
 //! Portable OCI Distribution v1.1 HTTP client, generic recursive artifact mirror, and
-//! Ed25519 detached signature referrer publisher/verifier (`docs/architecture/contract.md` §2.15,
+//! ML-DSA-87 / SLH-DSA-SHA2-256s detached signature referrer publisher/verifier (`docs/architecture/contract.md` §2.15,
 //! §6; #81).
 //!
 //! Zero DOM, `web-sys`, or `wasm-bindgen` types: runs identically in browser kernel Workers,

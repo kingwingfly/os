@@ -1409,14 +1409,6 @@
   }
 
   function ensureOidcCreateForm() {
-    // Update legacy subtitle in SA panel to PQC wording.
-    const saPanel = root.querySelector('[data-iam-panel="sa"]');
-    if (saPanel) {
-      const firstSub = saPanel.querySelector('.card-sub');
-      if (firstSub && firstSub.textContent.includes('Ed25519')) {
-        firstSub.textContent = 'Non-human workload identities (POSIX UID 200,000+) with client-generated ML-DSA-87 + ML-KEM-1024 keys (RFC 9964), actAs impersonation, and Workload Identity.';
-      }
-    }
     const oidcList = root.querySelector('[data-iam-oidc-list]');
     if (!oidcList || root.querySelector('[data-iam-oidc-form]')) return;
     const form = el('div', 'iam-grant-panel iam-inline-form');

@@ -112,6 +112,7 @@ pub struct CloudAccountSummary {
     #[serde(default)]
     pub strict_volatile: bool,
 }
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AccountPortalAction {
@@ -149,6 +150,7 @@ pub enum AccountPortalAction {
         username: Option<String>,
     },
 }
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AccountPortalOutcome {
@@ -204,6 +206,7 @@ pub enum PortalKind {
     Account,
     Desktop,
 }
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "portal", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PortalRequest {
@@ -232,6 +235,7 @@ impl PortalRequest {
         )
     }
 }
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "portal", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PortalResponse {

@@ -209,10 +209,11 @@ export async function loadPqcAuth(options = {}) {
   if (!pqcAuthPromise) {
     pqcAuthPromise = (async () => {
       if (isNodeRuntime()) {
+        const nodeMod = (name) => `node:${name}`;
         const [{ readFile }, pathMod, urlMod] = await Promise.all([
-          import('node:fs/promises'),
-          import('node:path'),
-          import('node:url'),
+          import(nodeMod('fs/promises')),
+          import(nodeMod('path')),
+          import(nodeMod('url')),
         ]);
         const here = pathMod.dirname(urlMod.fileURLToPath(import.meta.url));
         const distDir = options.distDir

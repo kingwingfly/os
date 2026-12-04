@@ -1,4 +1,4 @@
-//! Conformance tests for OCI-03 (Ed25519 signature referrers), OCI-05 (sharded `cowfs` snapshot
+//! Conformance tests for OCI-03 (PQC signature referrers), OCI-05 (sharded `cowfs` snapshot
 //! artifact v1, zero byte-format conversion, generic mirror to an independent registry, offline
 //! origin shutdown + lazy RO range-verified mount + corruption detection + pull/fork/mutate), and
 //! OCI-08 (zero new `abi::Call` variants; `COWFS_IOC_OCI_*` ioctl round-trip) (`contract.md` §2.15; #81).
