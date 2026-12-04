@@ -3910,7 +3910,7 @@ fn svc_archive_sound(ctx: &SuiteContext<'_>) -> Result<()> {
                 run_terminal(page, "zip -rq many.zip docs/many", true)?;
                 let seq = terminal_prompt_seq(&term)?;
                 run_terminal(page, "unzip many.zip -d stopped", false)?;
-                wait_terminal_contains(&term, "inflating: docs/many/", Duration::from_secs(120))?;
+                wait_terminal_contains(&term, "stopped/docs/many/", Duration::from_secs(120))?;
                 terminal_ctrl_c(&term)?;
                 wait_terminal_idle_after(&term, seq, Duration::from_secs(120))?;
                 let extracted = api_listing_names(&mut root, &format!("{base}/stopped/docs/many"))?;

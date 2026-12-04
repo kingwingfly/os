@@ -62,7 +62,11 @@ struct LiveBearer {
 
 impl LiveBearer {
     fn io_req(&self, write: bool, bytes: u64) -> Option<IoRequest> {
-        let ns = self.claims.ns.as_ref().filter(|s| !s.is_empty())?;
+        let ns = self
+            .claims
+            .ns
+            .as_ref()
+            .filter(|s| !s.is_empty() && *s != "pat")?;
         let hash = self.claims.cred_hash.as_ref().filter(|s| !s.is_empty())?;
         Some(IoRequest {
             batch_id: None,
@@ -757,22 +761,24 @@ async fn handle_token(req: &Request, url: &Url, env: &Env) -> RResult<Response> 
         }
         let g: AuthGrantReply = resp.json().await.map_err(io_err)?;
         let ns = g.ns.clone().ok_or(RegErr::Unauthorized { scope: None })?;
-        resources::checked_io(
-            env,
-            IoRequest {
-                batch_id: None,
-                ns,
-                token: raw_token,
-                token_is_hash: false,
-                pid: None,
-                write: false,
-                bytes: 0,
-                settle_admitted: false,
-                instance_id: None,
-            },
-        )
-        .await
-        .map_err(|_| RegErr::Unauthorized { scope: None })?;
+        if ns != "pat" {
+            resources::checked_io(
+                env,
+                IoRequest {
+                    batch_id: None,
+                    ns,
+                    token: raw_token,
+                    token_is_hash: false,
+                    pid: None,
+                    write: false,
+                    bytes: 0,
+                    settle_admitted: false,
+                    instance_id: None,
+                },
+            )
+            .await
+            .map_err(|_| RegErr::Unauthorized { scope: None })?;
+        }
         g
     } else {
         // NEVER mint a registry token from bare browser cookies alone (CSRF protection).
@@ -2643,5 +2649,43 @@ mod tests {
             URL_SAFE_NO_PAD.encode(mac256.finalize().into_bytes())
         );
         assert!(verify_jwt_with_secret(secret, &legacy_tok, 1_700_000_100).is_err());
+    }
+
+    #[test]
+    fn live_bearer_io_req_skips_pat_namespace_for_machine_do() {
+        let mk = |ns: Option<&str>| LiveBearer {
+            claims: RegistryJwtClaims {
+                iss: "os-registry".into(),
+                sub: "u1000".into(),
+                aud: "os-registry".into(),
+                uid: 1000,
+                iat: 1_700_000_000,
+                exp: 1_700_000_300,
+                jti: "jti-pat".into(),
+                access: vec![],
+                ns: ns.map(str::to_owned),
+                cred_hash: Some("ab".repeat(48)),
+            },
+            grant: Grant {
+                tenant: "default".into(),
+                ns: ns.unwrap_or("").into(),
+                owner: "u1000".into(),
+                scope: abi::auth_v2::RemoteScope::full(),
+                admin: false,
+                tenant_admin: false,
+                can_read: true,
+                can_write: true,
+                volume_generation: None,
+                fork_generation: None,
+                fork_destination: None,
+            },
+        };
+        assert!(mk(Some("pat")).io_req(true, 1024).is_none());
+        assert!(mk(Some("")).io_req(true, 1024).is_none());
+        assert!(mk(None).io_req(true, 1024).is_none());
+        let sess = mk(Some("session.1")).io_req(true, 1024).unwrap();
+        assert_eq!(sess.ns, "session.1");
+        assert!(sess.write);
+        assert_eq!(sess.bytes, 1024);
     }
 }

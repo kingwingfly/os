@@ -1131,12 +1131,12 @@ pub async fn handle_top_route(
             }
             let parsed = match parse_jwt_unverified(&body.assertion) {
                 Ok(p) => p,
-                Err(e) => return Ok(Some(Reply::error(&e, 400))),
+                Err(e) => return Ok(Some(Reply::error(&e, 401))),
             };
             if parsed.header.alg != JWT_ALG_ML_DSA_87 {
                 return Ok(Some(Reply::error(
                     "Service account assertions must use ML-DSA-87 (RFC 9964)",
-                    400,
+                    401,
                 )));
             }
             let Some(kid) = parsed.header.kid.clone().filter(|s| !s.is_empty()) else {
@@ -1267,7 +1267,7 @@ pub async fn handle_top_route(
             }
             let parsed = match parse_jwt_unverified(&body.subject_token) {
                 Ok(p) => p,
-                Err(e) => return Ok(Some(Reply::error(&e, 400))),
+                Err(e) => return Ok(Some(Reply::error(&e, 401))),
             };
             let now = auth::now();
             let claims = match validate_jwt_claims(&parsed.claims, None, None, None, now) {
@@ -1510,7 +1510,7 @@ pub async fn handle_top_route(
             }
             let parsed = match parse_jwt_unverified(&body.id_token) {
                 Ok(p) => p,
-                Err(e) => return Ok(Some(Reply::error(&e, 400))),
+                Err(e) => return Ok(Some(Reply::error(&e, 401))),
             };
 
             struct ResolvedProvider {
