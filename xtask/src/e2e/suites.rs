@@ -93,6 +93,87 @@ fn desktop_boot(ctx: &SuiteContext<'_>) -> Result<()> {
             "echo ok did not produce an ok output line in the Terminal: {screen}"
         )));
     }
+
+    // Verify /dev/{stdin,stdout,stderr} work in both osh and dash while preserving devtmpfs symlinks,
+    // and verify canonical PTY Tab+Backspace recovery in interactive dash.
+    let link_ls = command(page, &["ls", "-l", "/dev/stdout"])?;
+    if link_ls["status"] != 0
+        || !link_ls["stdout"]
+            .as_str()
+            .is_some_and(|s| s.contains("/dev/stdout -> /proc/self/fd/1"))
+    {
+        return Err(CdpError::Message(format!(
+            "ls -l /dev/stdout lost symlink metadata: {link_ls}"
+        )));
+    }
+    for (argv, expect_out, expect_err) in [
+        (&["osh", "-c", r#"echo "hello-osh" > /dev/stdout"#][..], "hello-osh\n", ""),
+        (&["osh", "-c", r#"echo "append-osh" >> /dev/stdout"#][..], "append-osh\n", ""),
+        (&["osh", "-c", r#"echo "err-osh" > /dev/stderr"#][..], "", "err-osh\n"),
+        (&["dash", "-c", r#"echo "hello-dash" > /dev/stdout"#][..], "hello-dash\n", ""),
+        (&["dash", "-c", r#"echo "append-dash" >> /dev/stdout"#][..], "append-dash\n", ""),
+        (
+            &[
+                "dash",
+                "-c",
+                r#"ln -sf /proc/self/fd/1 /tmp/my-out && echo "link-dash" > /tmp/my-out"#,
+            ][..],
+            "link-dash\n",
+            "",
+        ),
+    ] {
+        let res = command(page, argv)?;
+        if res["status"] != 0
+            || res["stdout"].as_str() != Some(expect_out)
+            || res["stderr"].as_str() != Some(expect_err)
+        {
+            return Err(CdpError::Message(format!(
+                "unexpected /dev/std* result for {argv:?}: {res}"
+            )));
+        }
+    }
+
+    // Interactive PTY check in Terminal: osh > /dev/stdout, then dash with Tab+Backspace -> /dev/stdout.
+    let seq2 = terminal
+        .evaluate("Number(document.querySelector('#viewport').dataset.promptSeq)")?
+        .as_u64()
+        .unwrap_or(seq);
+    terminal.fill_input("#term-input", r#"echo "pty-osh-stdout" > /dev/stdout"#)?;
+    terminal.press_key("Enter", "Enter", 13)?;
+    terminal.wait_for(
+        READY,
+        POLL,
+        &format!("{IDLE} && Number(document.querySelector('#viewport').dataset.promptSeq) > {seq2}"),
+    )?;
+    terminal.fill_input("#term-input", "dash")?;
+    terminal.press_key("Enter", "Enter", 13)?;
+    terminal.wait_for(
+        READY,
+        POLL,
+        "(document.querySelector('#screen')?.innerText || '').split('\\n').some(l => l.trim() === '$')",
+    )?;
+    terminal.fill_input("#term-input", r#"echo "pty-dash-stdout" > /dev/std"#)?;
+    terminal.press_key("Tab", "Tab", 9)?;
+    terminal.press_key("Backspace", "Backspace", 8)?;
+    terminal.fill_input("#term-input", "out")?;
+    terminal.press_key("Enter", "Enter", 13)?;
+    terminal.wait_for(
+        READY,
+        POLL,
+        "(document.querySelector('#screen')?.innerText || '').split('\\n').some(l => l.trim() === 'pty-dash-stdout')",
+    )?;
+    terminal.fill_input("#term-input", "exit")?;
+    terminal.press_key("Enter", "Enter", 13)?;
+    terminal.wait_for(READY, POLL, IDLE)?;
+    let pty_screen = terminal.evaluate("document.querySelector('#screen').innerText")?;
+    let pty_text = pty_screen.as_str().unwrap_or("");
+    if !pty_text.lines().any(|l| l.trim() == "pty-osh-stdout")
+        || !pty_text.lines().any(|l| l.trim() == "pty-dash-stdout")
+    {
+        return Err(CdpError::Message(format!(
+            "interactive PTY /dev/stdout regression failed: {pty_text}"
+        )));
+    }
     no_exceptions(page)
 }
 

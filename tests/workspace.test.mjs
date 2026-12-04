@@ -2803,3 +2803,238 @@ test('PR #74 Track C / #57 L3d: local-files.js routes local account calls locall
     globalThis.Worker = prevWorker;
   }
 });
+
+test('WASI process.js resolves /dev/{stdin,stdout,stderr} and symlinks to /proc/self/fd without breaking lstat/readlink or colliding with kfd 1', async () => {
+  const { Worker } = await import('node:worker_threads');
+  installBrowserEnv();
+
+  const uleb = n => { const o = []; do { let b = n & 0x7f; n >>>= 7; if (n) b |= 0x80; o.push(b); } while (n); return o; };
+  const sleb = n => { const o = []; let more = true; while (more) { let b = n & 0x7f; n >>= 7; if ((n === 0 && !(b & 0x40)) || (n === -1 && (b & 0x40))) more = false; else b |= 0x80; o.push(b); } return o; };
+  const wstr = s => { const b = encoder.encode(s); return [...uleb(b.length), ...b]; };
+  const sec = (id, body) => [id, ...uleb(body.length), ...body];
+  const i32c = v => [0x41, ...sleb(v)];
+  const i64c = v => [0x42, ...sleb(v)];
+
+  const sFileA = 'mnt/local/proj/a';
+  const sFileB = 'mnt/local/proj/b';
+  const sDevStdout = 'dev/stdout';
+  const sDevStderr = 'dev/stderr';
+  const sDevStdin = 'dev/stdin';
+  const sUserLink = 'mnt/local/proj/my-out';
+  const sMsgOut = 'via-dev-stdout\n';
+  const sMsgApp = 'via-append\n';
+  const sMsgErr = 'via-stderr\n';
+  const sMsgLink = 'via-user-link\n';
+
+  // Type indices:
+  // 0: path_open (9 -> i32)
+  // 1: fd_write / fd_read (4 -> i32)
+  // 2: path_readlink (6 -> i32)
+  // 3: path_filestat_get (5 -> i32)
+  // 4: fd_close (1 -> i32)
+  // 5: proc_exit (1 -> void)
+  // 6: _start (0 -> void)
+  const types = [7,
+    0x60, 9, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7e, 0x7e, 0x7f, 0x7f, 1, 0x7f,
+    0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f,
+    0x60, 6, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f,
+    0x60, 5, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f,
+    0x60, 1, 0x7f, 1, 0x7f,
+    0x60, 1, 0x7f, 0,
+    0x60, 0, 0,
+  ];
+  const imports = [7,
+    ...wstr('wasi_snapshot_preview1'), ...wstr('path_open'), 0x00, 0x00,
+    ...wstr('wasi_snapshot_preview1'), ...wstr('fd_write'), 0x00, 0x01,
+    ...wstr('wasi_snapshot_preview1'), ...wstr('fd_read'), 0x00, 0x01,
+    ...wstr('wasi_snapshot_preview1'), ...wstr('path_readlink'), 0x00, 0x02,
+    ...wstr('wasi_snapshot_preview1'), ...wstr('path_filestat_get'), 0x00, 0x03,
+    ...wstr('wasi_snapshot_preview1'), ...wstr('fd_close'), 0x00, 0x04,
+    ...wstr('wasi_snapshot_preview1'), ...wstr('proc_exit'), 0x00, 0x05,
+  ];
+  const bailIfNe = (expect, code) => [
+    0x21, 0x00, 0x20, 0x00, ...i32c(expect), 0x47,
+    0x04, 0x40, ...i32c(code), 0x20, 0x00, 0x6a, 0x10, 0x06, 0x0b,
+  ];
+  const writeMsg = (fdLocal, ptr, len, code) => [
+    ...i32c(600), ...i32c(ptr), 0x36, 0x02, 0x00,
+    ...i32c(604), ...i32c(len), 0x36, 0x02, 0x00,
+    0x20, fdLocal, ...i32c(600), ...i32c(1), ...i32c(608), 0x10, 0x01,
+    ...bailIfNe(0, code),
+  ];
+  const body = [
+    1, 2, 0x7f, // local $rc (0), local $fd (1)
+    // Open two regular files so kernel kfd 0 and kfd 1 both exist (must NEVER collide with /dev/stdout -> guest fd 1!)
+    ...i32c(3), ...i32c(1), ...i32c(100), ...i32c(sFileA.length), ...i32c(0), ...i64c(66), ...i64c(66), ...i32c(0), ...i32c(500), 0x10, 0x00,
+    ...bailIfNe(0, 10),
+    ...i32c(3), ...i32c(1), ...i32c(130), ...i32c(sFileB.length), ...i32c(0), ...i64c(66), ...i64c(66), ...i32c(0), ...i32c(504), 0x10, 0x00,
+    ...bailIfNe(0, 15),
+    // 1. path_readlink(/dev/stdout) -> "/proc/self/fd/1" (15 bytes)
+    ...i32c(3), ...i32c(160), ...i32c(sDevStdout.length), ...i32c(700), ...i32c(64), ...i32c(512), 0x10, 0x03,
+    ...bailIfNe(0, 20),
+    ...i32c(512), 0x28, 0x02, 0x00, ...i32c(15), 0x47,
+    0x04, 0x40, ...i32c(25), 0x10, 0x06, 0x0b,
+    // 2. path_filestat_get(!FOLLOW, /dev/stdout) -> SYMBOLIC_LINK (7)
+    ...i32c(3), ...i32c(0), ...i32c(160), ...i32c(sDevStdout.length), ...i32c(800), 0x10, 0x04,
+    ...bailIfNe(0, 30),
+    ...i32c(800), 0x2d, 0x00, 0x10, ...i32c(7), 0x47,
+    0x04, 0x40, ...i32c(35), 0x10, 0x06, 0x0b,
+    // 3. path_open(!FOLLOW, /dev/stdout) -> ELOOP (32)
+    ...i32c(3), ...i32c(0), ...i32c(160), ...i32c(sDevStdout.length), ...i32c(0), ...i64c(64), ...i64c(64), ...i32c(0), ...i32c(520), 0x10, 0x00,
+    ...bailIfNe(32, 40),
+    // 4. path_open(FOLLOW, /dev/stdout, OFLAG_CREAT|OFLAG_TRUNC=9, RIGHT_WRITE=64) & write
+    ...i32c(3), ...i32c(1), ...i32c(160), ...i32c(sDevStdout.length), ...i32c(9), ...i64c(64), ...i64c(64), ...i32c(0), ...i32c(520), 0x10, 0x00,
+    ...bailIfNe(0, 50),
+    ...i32c(520), 0x28, 0x02, 0x00, 0x21, 0x01,
+    ...writeMsg(1, 300, sMsgOut.length, 55),
+    0x20, 0x01, 0x10, 0x05, ...bailIfNe(0, 58),
+    // 5. path_open(FOLLOW, /dev/stdout, OFLAG_CREAT=1, RIGHT_WRITE=64, FDFLAG_APPEND=1) & write
+    ...i32c(3), ...i32c(1), ...i32c(160), ...i32c(sDevStdout.length), ...i32c(1), ...i64c(64), ...i64c(64), ...i32c(1), ...i32c(520), 0x10, 0x00,
+    ...bailIfNe(0, 60),
+    ...i32c(520), 0x28, 0x02, 0x00, 0x21, 0x01,
+    ...writeMsg(1, 330, sMsgApp.length, 65),
+    0x20, 0x01, 0x10, 0x05, ...bailIfNe(0, 68),
+    // 6. path_open(FOLLOW, /dev/stderr, OFLAG_CREAT|OFLAG_TRUNC=9, RIGHT_WRITE=64) & write
+    ...i32c(3), ...i32c(1), ...i32c(180), ...i32c(sDevStderr.length), ...i32c(9), ...i64c(64), ...i64c(64), ...i32c(0), ...i32c(520), 0x10, 0x00,
+    ...bailIfNe(0, 70),
+    ...i32c(520), 0x28, 0x02, 0x00, 0x21, 0x01,
+    ...writeMsg(1, 360, sMsgErr.length, 75),
+    0x20, 0x01, 0x10, 0x05, ...bailIfNe(0, 78),
+    // 7. path_open(FOLLOW, /dev/stdin, 0, RIGHT_READ=2) & read -> 9 bytes ("stdin-ok\n")
+    ...i32c(3), ...i32c(1), ...i32c(200), ...i32c(sDevStdin.length), ...i32c(0), ...i64c(2), ...i64c(2), ...i32c(0), ...i32c(520), 0x10, 0x00,
+    ...bailIfNe(0, 80),
+    ...i32c(520), 0x28, 0x02, 0x00, 0x21, 0x01,
+    ...i32c(600), ...i32c(900), 0x36, 0x02, 0x00,
+    ...i32c(604), ...i32c(32), 0x36, 0x02, 0x00,
+    0x20, 0x01, ...i32c(600), ...i32c(1), ...i32c(612), 0x10, 0x02,
+    ...bailIfNe(0, 85),
+    ...i32c(612), 0x28, 0x02, 0x00, ...i32c(9), 0x47,
+    0x04, 0x40, ...i32c(87), 0x10, 0x06, 0x0b,
+    0x20, 0x01, 0x10, 0x05, ...bailIfNe(0, 88),
+    // 8. User symlink /mnt/local/proj/my-out -> /proc/self/fd/1 (when kfd 1 is closed!)
+    ...i32c(504), 0x28, 0x02, 0x00, 0x10, 0x05, ...bailIfNe(0, 89),
+    ...i32c(3), ...i32c(1), ...i32c(220), ...i32c(sUserLink.length), ...i32c(9), ...i64c(64), ...i64c(64), ...i32c(0), ...i32c(520), 0x10, 0x00,
+    ...bailIfNe(0, 90),
+    ...i32c(520), 0x28, 0x02, 0x00, 0x21, 0x01,
+    ...writeMsg(1, 390, sMsgLink.length, 95),
+    0x20, 0x01, 0x10, 0x05, ...bailIfNe(0, 98),
+    ...i32c(0), 0x10, 0x06, 0x0b,
+  ];
+  const dSegs = [
+    [100, sFileA], [130, sFileB], [160, sDevStdout], [180, sDevStderr],
+    [200, sDevStdin], [220, sUserLink],
+    [300, sMsgOut], [330, sMsgApp], [360, sMsgErr], [390, sMsgLink],
+  ];
+  const dataSec = [dSegs.length, ...dSegs.flatMap(([off, str]) => {
+    const b = encoder.encode(str);
+    return [0x00, ...i32c(off), 0x0b, ...uleb(b.length), ...b];
+  })];
+  const wasmBytes = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...sec(1, types), ...sec(2, imports),
+    ...sec(3, [1, 0x06]), ...sec(5, [1, 0x00, 0x01]),
+    ...sec(7, [2, ...wstr('memory'), 0x02, 0x00, ...wstr('_start'), 0x00, 0x07]),
+    ...sec(10, [1, ...uleb(body.length), ...body]),
+    ...sec(11, dataSec),
+  ]);
+
+  const ws = new Workspace({ id: 'wasi-dev-std', uid: 20, gid: 20, groups: [20] });
+  await ws.mount({ name: 'proj', storage: true, writable: true, execute: false, cloud: false });
+  await ws.calls([
+    { open: { path: '/mnt/local/proj/a', flags: 0o1102, mode: 0o644 } },
+    { pwrite: { fd: { ref: 0 }, index: 0, data: btoa('keep-a') } },
+    { close: { fd: { ref: 0 } } },
+    { open: { path: '/mnt/local/proj/b', flags: 0o1102, mode: 0o644 } },
+    { pwrite: { fd: { ref: 3 }, index: 0, data: btoa('keep-b') } },
+    { close: { fd: { ref: 3 } } },
+    { symlink: { target: '/proc/self/fd/1', path: '/mnt/local/proj/my-out' } },
+  ], ws.page, cloud);
+
+  const processUrl = new URL('../web/wasi/process.js', import.meta.url).href;
+  const workerCode = `
+    import { parentPort, workerData } from 'node:worker_threads';
+    const pending = [];
+    let handler = null;
+    Object.defineProperty(globalThis, 'onmessage', {
+      configurable: true,
+      get() { return handler; },
+      set(fn) {
+        handler = fn;
+        while (pending.length && handler) handler(pending.shift());
+      },
+    });
+    globalThis.postMessage = msg => parentPort.postMessage(msg);
+    parentPort.on('message', data => {
+      const ev = { data };
+      if (handler) handler(ev);
+      else pending.push(ev);
+    });
+    await import(workerData.processUrl);
+  `;
+
+  const module = await WebAssembly.compile(wasmBytes);
+  const channelBuf = new SharedArrayBuffer(1 << 20);
+  const channelState = new Int32Array(channelBuf, 0, 2);
+  const channelData = new Uint8Array(channelBuf, 8);
+  const worker = new Worker(workerCode, { eval: true, workerData: { processUrl } });
+  const dec = new TextDecoder();
+  let stdout = '', stderr = '';
+  try {
+    const exitResult = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('worker timed out')), 5000);
+      const finish = fn => val => { clearTimeout(timer); fn(val); };
+      worker.on('error', finish(reject));
+      worker.on('exit', code => finish(reject)(new Error(`worker exited unexpectedly with code ${code}`)));
+      worker.on('message', async msg => {
+        if (msg?.out) {
+          const text = dec.decode(msg.out);
+          if (msg.fd === 2) stderr += text;
+          else stdout += text;
+        } else if (msg?.host?.type === 'vfs') {
+          const { op, ...vargs } = msg.host.args;
+          let reply;
+          try {
+            await ws._ready;
+            if (op === 'openat') reply = await ws.kernel.proc_openat(ws.page, vargs.dirfd, vargs.path, vargs.oflags ?? 0, vargs.mode ?? 0, !!vargs.cloexec);
+            else if (op === 'close') { await ws.kernel.kfd_close(ws.page, vargs.kfd); reply = {}; }
+            else if (op === 'fstat') reply = await ws.kernel.kfd_fstat(ws.page, vargs.kfd);
+            else if (op === 'statat') reply = await ws.kernel.proc_statat(ws.page, vargs.dirfd, vargs.path, vargs.follow !== false);
+            else if (op === 'statfs') reply = await ws.kernel.sys_statfs(ws.page, vargs.dirfd, vargs.path);
+            else if (op === 'readlinkat') reply = { target: await ws.kernel.proc_readlinkat(ws.page, vargs.dirfd, vargs.path) };
+            else reply = {};
+          } catch (err) {
+            reply = { errno: err.errno ?? 'EIO' };
+          }
+          const bytes = encoder.encode(JSON.stringify(reply));
+          channelData.set(bytes, 0);
+          Atomics.store(channelState, 1, bytes.length);
+          Atomics.store(channelState, 0, 1);
+          Atomics.notify(channelState, 0);
+        } else if (msg?.exit !== undefined) {
+          finish(resolve)(msg);
+        }
+      });
+      worker.postMessage({
+        module,
+        argv: ['probe-dev-std'],
+        env: [],
+        cwd: '/',
+        stdin: { data: encoder.encode('stdin-ok\n') },
+        pid: ws.page,
+        ppid: 1,
+        umask: 0o022,
+        sudo: false,
+        channel: channelBuf,
+      });
+    });
+    assert.equal(exitResult.exit, 0, `unexpected exit code ${exitResult.exit}`);
+    assert.equal(stdout, 'via-dev-stdout\nvia-append\nvia-user-link\n');
+    assert.equal(stderr, 'via-stderr\n');
+    // Verify file b (which occupied kernel kfd 1) was NEVER truncated or overwritten!
+    const [bRead] = await ws.calls([{ pread: { path: '/mnt/local/proj/b', offset: 0, count: 64 } }], ws.page, cloud);
+    assert.equal(atob(bRead.ok.data), 'keep-b');
+  } finally {
+    await worker.terminate();
+    ws.close();
+  }
+});

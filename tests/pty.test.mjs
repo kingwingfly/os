@@ -73,3 +73,16 @@ test('slave termios/winsize remain shared, and output processing honors OPOST', 
   assert.throws(() => original.configure({ ...settings, iflag: 0x8000 }), /EOPNOTSUPP/);
   assert.throws(() => original.configure({ ...settings, cflag: 0 }), /EOPNOTSUPP/);
 });
+test('canonical PTY tracks prompt column and erases full tab-stop width on Backspace', () => {
+  let echo = '';
+  const tty = new Pty({ echo: text => { echo += text; } });
+  try {
+    // Prompt "$ " puts cursor at col 2; typing 23 chars lands at col 25.
+    // Tab advances 7 columns (25 -> 32); a single Backspace must erase all 7 columns so
+    // cursor returns to col 25 without visually desyncing from the canonical line buffer.
+    tty.trackOutput(new TextEncoder().encode('$ '));
+    tty.write('echo "hello" > /dev/std\t\x7fout\r');
+    assert.equal(decode(tty.pipe.read(200, null, true)), 'echo "hello" > /dev/stdout\n');
+    assert.equal(echo, 'echo "hello" > /dev/std\t' + '\b \b'.repeat(7) + 'out\r\n');
+  } finally { tty.close(); }
+});

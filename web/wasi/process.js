@@ -182,6 +182,7 @@ function normalizeAbs(path) {
 }
 
 const procFdCandidate = path => typeof path === 'string' && /(?:^|\/)(?:proc\/(?:self|[0-9]+)\/fd|dev\/fd)\/[0-9]+$/.test(path);
+const stdFdCandidate = path => typeof path === 'string' && /(?:^|\/)(?:dev\/)?(?:stdin|stdout|stderr)$/.test(path);
 function hasProcFsMount(path) {
   try {
     const sfs = vfsCall('statfs', { dirfd: OS_FD_ROOT, path: path.replace(/\/[0-9]+$/, '') });
@@ -190,28 +191,7 @@ function hasProcFsMount(path) {
     return false;
   }
 }
-function resolveProcFd(anchor, rawPath, info = false) {
-  if (typeof rawPath !== 'string' || !rawPath) return null;
-  let norm = null;
-  if (rawPath.startsWith('/')) {
-    norm = normalizeAbs(rawPath);
-  } else if (anchor === OS_FD_ROOT) {
-    norm = normalizeAbs('/' + rawPath);
-  } else if (anchor === OS_FD_CWD && (/(?:^|\/)(?:proc|dev|fd|fdinfo)\//.test(rawPath) || /^[0-9]+$/.test(rawPath))) {
-    try {
-      norm = normalizeAbs(vfsCall('getcwd', {}).cwd + '/' + rawPath);
-    } catch {
-      return null;
-    }
-  } else if (anchor >= 0 && /^[0-9]+$/.test(rawPath)) {
-    try {
-      const dirPath = vfsCall('readlinkat', { dirfd: OS_FD_ROOT, path: `/proc/self/fd/${anchor}` }).target;
-      norm = normalizeAbs(dirPath + '/' + rawPath);
-    } catch {
-      return null;
-    }
-  }
-  if (!norm) return null;
+function matchProcFdNorm(norm, info = false) {
   const pattern = info ? /^\/proc\/(self|[0-9]+)\/fdinfo\/([0-9]+)$/
     : /^\/(?:proc\/(self|[0-9]+)\/fd|dev\/fd)\/([0-9]+)$/;
   const match = pattern.exec(norm);
@@ -220,6 +200,73 @@ function resolveProcFd(anchor, rawPath, info = false) {
   if (!hasProcFsMount(norm)) return null;
   const guestFd = Number(match[2]);
   return { guestFd, found: fds.get(guestFd) ?? null, procPath: norm };
+}
+function resolveProcFdSymlink(anchor, rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath) return null;
+  let curAnchor = anchor;
+  let curPath = rawPath;
+  for (let hop = 0; hop < 8; hop++) {
+    let target;
+    try {
+      target = vfsCall('readlinkat', { dirfd: curAnchor, path: curPath }).target;
+    } catch {
+      return null;
+    }
+    if (typeof target !== 'string' || !target) return null;
+    let nextNorm;
+    if (target.startsWith('/')) {
+      nextNorm = normalizeAbs(target);
+    } else {
+      let baseAbs = null;
+      if (curPath.startsWith('/')) baseAbs = normalizeAbs(curPath);
+      else if (curAnchor === OS_FD_ROOT) baseAbs = normalizeAbs('/' + curPath);
+      else if (curAnchor === OS_FD_CWD) {
+        try { baseAbs = normalizeAbs(vfsCall('getcwd', {}).cwd + '/' + curPath); } catch { return null; }
+      } else if (curAnchor >= 0) {
+        try {
+          const dirPath = vfsCall('readlinkat', { dirfd: OS_FD_ROOT, path: `/proc/self/fd/${curAnchor}` }).target;
+          baseAbs = normalizeAbs(dirPath + '/' + curPath);
+        } catch { return null; }
+      }
+      if (!baseAbs) return null;
+      const parentDir = baseAbs.replace(/\/[^/]+$/, '') || '/';
+      nextNorm = normalizeAbs(parentDir + '/' + target);
+    }
+    const matched = matchProcFdNorm(nextNorm, false);
+    if (matched) return matched;
+    curAnchor = OS_FD_ROOT;
+    curPath = nextNorm;
+  }
+  return null;
+}
+function resolveProcFd(anchor, rawPath, info = false, followSymlinks = false) {
+  if (typeof rawPath !== 'string' || !rawPath) return null;
+  let norm = null;
+  if (rawPath.startsWith('/')) {
+    norm = normalizeAbs(rawPath);
+  } else if (anchor === OS_FD_ROOT) {
+    norm = normalizeAbs('/' + rawPath);
+  } else if (anchor === OS_FD_CWD && (/(?:^|\/)(?:proc|dev|fd|fdinfo)\//.test(rawPath) || /^(?:[0-9]+|stdin|stdout|stderr)$/.test(rawPath))) {
+    try {
+      norm = normalizeAbs(vfsCall('getcwd', {}).cwd + '/' + rawPath);
+    } catch {
+      return null;
+    }
+  } else if (anchor >= 0 && /^(?:[0-9]+|stdin|stdout|stderr)$/.test(rawPath)) {
+    try {
+      const dirPath = vfsCall('readlinkat', { dirfd: OS_FD_ROOT, path: `/proc/self/fd/${anchor}` }).target;
+      norm = normalizeAbs(dirPath + '/' + rawPath);
+    } catch {
+      return null;
+    }
+  }
+  if (!norm) return null;
+  const direct = matchProcFdNorm(norm, info);
+  if (direct) return direct;
+  if (!info && followSymlinks && /^\/dev\/(?:stdin|stdout|stderr)$/.test(norm)) {
+    return resolveProcFdSymlink(OS_FD_ROOT, norm);
+  }
+  return null;
 }
 function currentIdentity() {
   if (!identity && channel) {
@@ -1307,12 +1354,13 @@ function openPathAt(dirfd, rawPath, dirflags, oflags, base, fdflags, noctty = fa
   if (info?.data) return openProcInfo(info, (write ? O_WRONLY : 0) | extraFlags | (oflags & OFLAG_DIRECTORY ? O_DIRECTORY : 0));
   if (info) { anchor = OS_FD_ROOT; rawPath = info.path; }
 
-  // Reopening a descriptor via `/proc/self/fd/<N>`, `/proc/<pid>/fd/<N>`, or `/dev/fd/<N>`
+  // Reopening a descriptor via `/proc/self/fd/<N>`, `/proc/<pid>/fd/<N>`, `/dev/fd/<N>`,
+  // `/dev/{stdin,stdout,stderr}` (when following symlinks), or a symlink chain to one of them
   // verifies first that genuine `ProcFs` (`0x9fa0`) is mounted in this root/namespace.
-  const procEntry = resolveProcFd(anchor, rawPath);
-  if (procEntry) {
+  const follow = (dirflags & FOLLOW) !== 0;
+  const resolveProcEntry = procEntry => {
     if (!procEntry.found) throw new Errno(ENOENT);
-    if (!(dirflags & FOLLOW) && !pathOnly) throw new Errno(ERRNO.ELOOP);
+    if (!follow && !pathOnly) throw new Errno(ERRNO.ELOOP);
     const original = procEntry.found;
     if (original.kind === 'unix-sock' || original.kind === 'inet-sock') {
       throw new Errno(ERRNO.ENXIO);
@@ -1323,7 +1371,7 @@ function openPathAt(dirfd, rawPath, dirflags, oflags, base, fdflags, noctty = fa
     } else if (['out', 'pipe-in', 'pipe-out', 'arena-pipe-in', 'arena-pipe-out', 'tty'].includes(original.kind)) {
       if (oflags & OFLAG_DIRECTORY) throw new Errno(ENOTDIR);
       if ((oflags & OFLAG_CREAT) && (oflags & OFLAG_EXCL)) throw new Errno(ERRNO.EEXIST);
-      if (fdflags & ~FDFLAG_NONBLOCK) throw new Errno(ERRNO.EOPNOTSUPP);
+      if (fdflags & ~(FDFLAG_NONBLOCK | FDFLAG_APPEND)) throw new Errno(ERRNO.EOPNOTSUPP);
       const readable = ['pipe-in', 'arena-pipe-in'].includes(original.kind) || (original.kind === 'tty' && original.readable !== false);
       const writable = ['out', 'pipe-out', 'arena-pipe-out'].includes(original.kind) || (original.kind === 'tty' && original.writable !== false);
       if ((read && !readable) || (write && !writable)) throw new Errno(ERRNO.EACCES);
@@ -1340,7 +1388,7 @@ function openPathAt(dirfd, rawPath, dirflags, oflags, base, fdflags, noctty = fa
       };
       const number = lowest();
       install(number, found, false);
-      Atomics.store(new Int32Array(reopenedFlags), 0, fdflags & FDFLAG_NONBLOCK);
+      Atomics.store(new Int32Array(reopenedFlags), 0, fdflags & (FDFLAG_NONBLOCK | FDFLAG_APPEND));
       if (cloexecFlag) cloexec.add(number);
       return number;
     } else if (original.kind === 'in') {
@@ -1363,6 +1411,12 @@ function openPathAt(dirfd, rawPath, dirflags, oflags, base, fdflags, noctty = fa
       rawPath = linkTextFor(original);
       anchor = OS_FD_ROOT;
     }
+    return null;
+  };
+  const procEntry = resolveProcFd(anchor, rawPath, false, follow);
+  if (procEntry) {
+    const directFd = resolveProcEntry(procEntry);
+    if (directFd != null) return directFd;
   }
 
   const linuxFlags = (pathOnly ? O_PATH : (write ? (read ? O_RDWR : O_WRONLY) : O_RDONLY))
@@ -1371,15 +1425,37 @@ function openPathAt(dirfd, rawPath, dirflags, oflags, base, fdflags, noctty = fa
     | (oflags & OFLAG_EXCL ? O_EXCL : 0)
     | (append ? O_APPEND : 0)
     | (oflags & OFLAG_DIRECTORY ? O_DIRECTORY : 0)
-    | (dirflags & FOLLOW ? 0 : O_NOFOLLOW);
+    | (follow ? 0 : O_NOFOLLOW);
 
-  const opened = vfsCall('openat', {
-    dirfd: anchor,
-    path: rawPath,
-    oflags: linuxFlags,
-    mode,
-    cloexec: cloexecFlag,
-  });
+  let opened;
+  try {
+    opened = vfsCall('openat', {
+      dirfd: anchor,
+      path: rawPath,
+      oflags: linuxFlags,
+      mode,
+      cloexec: cloexecFlag,
+    });
+  } catch (err) {
+    if (!procEntry && follow && err instanceof Errno && (err.errno === ENOENT || err.errno === ERRNO.EROFS)) {
+      const linked = resolveProcFdSymlink(anchor, rawPath);
+      if (linked) {
+        const directFd = resolveProcEntry(linked);
+        if (directFd != null) return directFd;
+        opened = vfsCall('openat', {
+          dirfd: anchor,
+          path: rawPath,
+          oflags: linuxFlags,
+          mode,
+          cloexec: cloexecFlag,
+        });
+      } else {
+        throw err;
+      }
+    } else {
+      throw err;
+    }
+  }
 
   let found;
   const dev = opened.device;
@@ -1889,18 +1965,30 @@ const wasi = {
     const anchor = resolveAnchorForPath(fd, raw);
     const info = procInfo(anchor, raw);
     if (info) return writeFilestat(out, info.stat ?? vfsCall('statat', { dirfd: OS_FD_ROOT, path: info.path, follow: true }));
-    const procEntry = resolveProcFd(anchor, raw);
+    const follow = (flags & FOLLOW) !== 0;
+    const procEntry = resolveProcFd(anchor, raw, false, follow);
     if (procEntry) {
       if (!procEntry.found) throw new Errno(ENOENT);
-      if ((flags & FOLLOW) !== 0) return writeFilestat(out, statOf(procEntry.found));
+      if (follow) return writeFilestat(out, statOf(procEntry.found));
       if (procEntry.found.kind === 'kfd' && procEntry.found.kfd != null) {
         return writeFilestat(out, vfsCall('statat', { dirfd: OS_FD_ROOT, path: `/proc/self/fd/${procEntry.found.kfd}`, follow: false }));
       }
       const targetStr = linkTextFor(procEntry.found);
       return writeFilestat(out, { dev: 0, ino: procEntry.guestFd, filetype: SYMBOLIC_LINK, mode: 0o120700, nlink: 1, size: targetStr.length });
     }
-    const st = vfsCall('statat', { dirfd: anchor, path: raw, follow: (flags & FOLLOW) !== 0 });
-    return writeFilestat(out, st);
+    try {
+      const st = vfsCall('statat', { dirfd: anchor, path: raw, follow });
+      return writeFilestat(out, st);
+    } catch (err) {
+      if (follow && err instanceof Errno && err.errno === ENOENT) {
+        const linked = resolveProcFdSymlink(anchor, raw);
+        if (linked) {
+          if (!linked.found) throw new Errno(ENOENT);
+          return writeFilestat(out, statOf(linked.found));
+        }
+      }
+      throw err;
+    }
   }),
   path_filestat_set_times: (fd, flags, ptr, len, atim, mtim, fst) => attempt(function* () {
     const raw = string(ptr, len);
@@ -3289,8 +3377,8 @@ function osBatch(calls) {
     processCalls(c) || c?.getdents || c?.pread || c?.readlink_at || c?.fstat_at ||
     /(?:^|\/)fdinfo\/[0-9]+$/.test((c?.stat ?? c?.lstat ?? c?.readlink ?? c?.fstat_at)?.path ?? '') ||
     procFdCandidate(c?.readlink?.path) ||
-    procFdCandidate(c?.stat?.path) ||
-    procFdCandidate(c?.lstat?.path) || procFdCandidate(c?.chmod?.path) ||
+    procFdCandidate(c?.stat?.path) || stdFdCandidate(c?.stat?.path) ||
+    procFdCandidate(c?.lstat?.path) || procFdCandidate(c?.chmod?.path) || stdFdCandidate(c?.chmod?.path) ||
     c?.open || c?.open_at ||
     isPtyIoctl(c) || guestStorageStream(c) ||
     c?.close || c?.discard
@@ -3334,7 +3422,7 @@ function osBatch(calls) {
     if (args?.invalidReference) { results.push({ err: args.invalidReference }); continue; }
     try {
       const arg = call?.chmod ?? call?.pread ?? call?.stat ?? call?.lstat ?? call?.open ?? call?.open_at ?? call?.readlink ?? call?.readlink_at ?? call?.fstat_at;
-      const virtualPath = typeof arg?.path === 'string' && (arg.path.startsWith('/') || arg.dirfd != null);
+      const virtualPath = typeof arg?.path === 'string' && (arg.path.startsWith('/') || arg.dirfd != null || procFdCandidate(arg.path) || stdFdCandidate(arg.path));
       const info = virtualPath && !call.chmod && procInfo(translateGuestFd(arg.dirfd ?? OS_FD_CWD), arg.path);
       const dir = procFdDirectory(call?.getdents?.path);
       if (dir) {
@@ -3355,7 +3443,11 @@ function osBatch(calls) {
         } else results.push({ ok: value.stat });
         continue;
       }
-      const entry = !info && virtualPath && resolveProcFd(translateGuestFd(arg.dirfd ?? OS_FD_CWD), arg.path);
+      const followProcFd = Boolean(
+        call.stat || (call.fstat_at && !arg.nofollow) || call.chmod || call.pread ||
+        ((call.open || call.open_at) && !((arg.flags ?? 0) & O_NOFOLLOW)),
+      );
+      const entry = !info && virtualPath && resolveProcFd(translateGuestFd(arg.dirfd ?? OS_FD_CWD), arg.path, false, followProcFd);
       if (entry) {
         const { guestFd, found } = entry;
         if (!found) throw new Errno(ENOENT);
