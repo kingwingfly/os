@@ -27,7 +27,7 @@ const hex = bytes => [...new Uint8Array(bytes)].map(value => value.toString(16).
 export async function pinImage(source, check) {
   await check();
   if (!(source instanceof Uint8Array) || source.length > IMAGE_MAX || typeof check !== 'function') throw error('EINVAL', 'invalid image snapshot');
-  const bytes = source.slice(), digest = hex(await crypto.subtle.digest('SHA-256', bytes));
+  const bytes = source.slice(), digest = hex(await crypto.subtle.digest('SHA-384', bytes));
   await check();
   const pin = Object.freeze({ source: 'local', digest, size: bytes.length });
   pins.set(pin, { bytes, check }); return pin;

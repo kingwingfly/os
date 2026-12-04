@@ -20,8 +20,8 @@ function bytesToHex(bytes) {
   return out;
 }
 
-async function sha256Hex(bytes) {
-  const digest = await crypto.subtle.digest('SHA-256', bytes);
+async function sha384Hex(bytes) {
+  const digest = await crypto.subtle.digest('SHA-384', bytes);
   return bytesToHex(new Uint8Array(digest));
 }
 
@@ -326,10 +326,10 @@ if (IS_WORKER) {
     };
   }
 
-  async function loadVerifiedWasmBindgen(jsBytes, wasmBytes, expectedWasmSha256) {
-    const actualSha = await sha256Hex(wasmBytes);
-    if (expectedWasmSha256 && actualSha !== expectedWasmSha256) {
-      throw new Error(`client_kernel_bg.wasm SHA-256 mismatch (got ${actualSha}, expected ${expectedWasmSha256})`);
+  async function loadVerifiedWasmBindgen(jsBytes, wasmBytes, expectedWasmSha384) {
+    const actualSha = await sha384Hex(wasmBytes);
+    if (expectedWasmSha384 && actualSha !== expectedWasmSha384) {
+      throw new Error(`client_kernel_bg.wasm SHA-384 mismatch (got ${actualSha}, expected ${expectedWasmSha384})`);
     }
     const jsText = new TextDecoder('utf-8', { fatal: true }).decode(jsBytes);
     const moduleSrc = `${jsText}\nexport default (typeof wasm_bindgen !== 'undefined' ? wasm_bindgen : globalThis.wasm_bindgen);\n`;
@@ -364,7 +364,7 @@ if (IS_WORKER) {
           wasmBindgenCached ??= await loadVerifiedWasmBindgen(
             args.clientKernelJsBytes,
             args.clientKernelWasmBytes,
-            args.expectedWasmSha256,
+            args.expectedWasmSha384,
           );
           lastBootArgs = {
             bootProfile: structuredClone(args.bootProfile),
@@ -1074,7 +1074,7 @@ async function runStandaloneOfflineBoot(params) {
     const overrideRecovery = params.get('recovery') === '1';
     if (overrideRecovery) bootProfile.recovery = true;
 
-    transcriptLines.push('[stage0] Verifying installed Release v2 offline (zero network)...');
+    transcriptLines.push('[stage0] Verifying installed Release v3 offline (zero network)...');
     render();
     const boot = await installer.resolveInstalledForBoot({
       generation: bootProfile.generation,
@@ -1084,13 +1084,13 @@ async function runStandaloneOfflineBoot(params) {
     bootMeta = { releaseId: boot.releaseId, rolledBack: Boolean(boot.rolledBack) };
 
     const wasmPath = boot.release.loader.client_kernel_wasm;
-    const expectedWasmSha = boot.release.loader.client_kernel_sha256;
+    const expectedWasmSha = boot.release.loader.client_kernel_sha384;
     const [clientKernelJsBytes, clientKernelWasmBytes] = await Promise.all([
       installer.readVerifiedBootAsset(boot, '/client_kernel.js'),
       installer.readVerifiedBootAsset(boot, wasmPath),
     ]);
 
-    const actualWasmSha = await sha256Hex(clientKernelWasmBytes);
+    const actualWasmSha = await sha384Hex(clientKernelWasmBytes);
     if (actualWasmSha !== expectedWasmSha) {
       throw new Error(`Stage 0 loader verification failed: client_kernel_bg.wasm digest mismatch.`);
     }
@@ -1129,7 +1129,7 @@ async function runStandaloneOfflineBoot(params) {
           bootOptsJson,
           clientKernelJsBytes: jBuf,
           clientKernelWasmBytes: wBuf,
-          expectedWasmSha256: expectedWasmSha,
+          expectedWasmSha384: expectedWasmSha,
         },
         [jBuf.buffer, wBuf.buffer],
       );

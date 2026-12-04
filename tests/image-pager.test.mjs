@@ -9,7 +9,7 @@ import {
   createImagePager,
 } from '../web/kernel/image-pager.js';
 
-const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+const sha384 = bytes => createHash('sha384').update(bytes).digest('hex');
 
 function makeBlob(size, chunkSize = CHUNK_SIZE_DEFAULT) {
   const data = new Uint8Array(size);
@@ -18,10 +18,10 @@ function makeBlob(size, chunkSize = CHUNK_SIZE_DEFAULT) {
   }
   const chunks = [];
   for (let off = 0; off < size; off += chunkSize) {
-    chunks.push(sha256(data.subarray(off, Math.min(size, off + chunkSize))));
+    chunks.push(sha384(data.subarray(off, Math.min(size, off + chunkSize))));
   }
   const manifest = {
-    sha256: sha256(data),
+    sha384: sha384(data),
     size,
     chunk_size: chunkSize,
     chunks,
@@ -75,7 +75,7 @@ test('4 KiB slice at offset 7 MiB of an 8 MiB blob issues 1 Range+If-Range reque
           headers: {
             'Content-Range': `bytes ${start}-${end}/${SIZE}`,
             'Content-Length': String(slice.byteLength),
-            ETag: `"${manifest.sha256}"`,
+            ETag: `"${manifest.sha384}"`,
           },
         });
       },
@@ -83,11 +83,11 @@ test('4 KiB slice at offset 7 MiB of an 8 MiB blob issues 1 Range+If-Range reque
 
     const offset = 7 * 1024 * 1024;
     const len = 4096;
-    const got = await pager.imageBlobRead(`sha256:${manifest.sha256}`, offset, len, manifest);
+    const got = await pager.imageBlobRead(`sha384:${manifest.sha384}`, offset, len, manifest);
     assert.deepEqual(got, data.subarray(offset, offset + len));
     assert.equal(requests.length, 1);
-    assert.equal(requests[0].url, `/boot/blobs/${manifest.sha256}`);
-    assert.equal(requests[0].ifRange, `"${manifest.sha256}"`);
+    assert.equal(requests[0].url, `/boot/blobs/${manifest.sha384}`);
+    assert.equal(requests[0].ifRange, `"${manifest.sha384}"`);
     const stats = pager.stats();
     assert.equal(stats.totalNetworkFetches, 1);
     assert.ok(stats.peakBufferedBytes <= CHUNK_SIZE_MAX, `peakBufferedBytes=${stats.peakBufferedBytes} exceeded 1 MiB`);
@@ -117,7 +117,7 @@ test('cross-chunk read splices multiple verified chunks accurately', async () =>
 
   const offset = CHUNK_SIZE_MIN - 1024;
   const len = 4096;
-  const got = await pager.imageBlobRead(`sha256:${manifest.sha256}`, offset, len, manifest);
+  const got = await pager.imageBlobRead(`sha384:${manifest.sha384}`, offset, len, manifest);
   assert.deepEqual(got, data.subarray(offset, offset + len));
   assert.equal(pager.stats().totalNetworkFetches, 2);
 });
@@ -155,7 +155,7 @@ test('16 parallel reads enforce <= 4 concurrency and duplicate chunk reads coale
   // 16 distinct chunks in parallel -> concurrency strictly <= 4.
   const distinctResults = await Promise.all(
     Array.from({ length: CHUNK_COUNT }, (_, idx) =>
-      pager.imageBlobRead(`sha256:${manifest.sha256}`, idx * CHUNK_SIZE_MIN + 7, 128, manifest),
+      pager.imageBlobRead(`sha384:${manifest.sha384}`, idx * CHUNK_SIZE_MIN + 7, 128, manifest),
     ),
   );
   for (let idx = 0; idx < CHUNK_COUNT; idx++) {
@@ -170,7 +170,7 @@ test('16 parallel reads enforce <= 4 concurrency and duplicate chunk reads coale
   const beforeFetches = pager.stats().totalNetworkFetches;
   const dupResults = await Promise.all(
     Array.from({ length: 12 }, (_, i) =>
-      pager.imageBlobRead(`sha256:${manifest.sha256}`, 3 * CHUNK_SIZE_MIN + i * 16, 64, manifest),
+      pager.imageBlobRead(`sha384:${manifest.sha384}`, 3 * CHUNK_SIZE_MIN + i * 16, 64, manifest),
     ),
   );
   for (let i = 0; i < 12; i++) {
@@ -189,7 +189,7 @@ test('OPFS-first local read succeeds with zero network requests and rejects tamp
   const pager = createImagePager({
     maxCacheBytes: 0,
     readLocalRange: async (sha, start, endExclusive) => {
-      assert.equal(sha, manifest.sha256);
+      assert.equal(sha, manifest.sha384);
       const copy = data.slice(start, endExclusive);
       if (corruptLocal) copy[10] ^= 0xff;
       return copy;
@@ -200,14 +200,14 @@ test('OPFS-first local read succeeds with zero network requests and rejects tamp
     },
   });
 
-  const got = await pager.imageBlobRead(`sha256:${manifest.sha256}`, CHUNK_SIZE_MIN + 32, 256, manifest);
+  const got = await pager.imageBlobRead(`sha384:${manifest.sha384}`, CHUNK_SIZE_MIN + 32, 256, manifest);
   assert.deepEqual(got, data.subarray(CHUNK_SIZE_MIN + 32, CHUNK_SIZE_MIN + 288));
   assert.equal(networkCalls, 0);
   assert.equal(pager.stats().localOpfsHits, 1);
 
   corruptLocal = true;
   await assert.rejects(
-    pager.imageBlobRead(`sha256:${manifest.sha256}`, CHUNK_SIZE_MIN + 32, 256, manifest),
+    pager.imageBlobRead(`sha384:${manifest.sha384}`, CHUNK_SIZE_MIN + 32, 256, manifest),
     err => err.errno === 'EIO',
   );
   assert.equal(networkCalls, 0);
@@ -242,7 +242,7 @@ test('hostile streams (oversized, wrong Content-Range, unexpected 200, truncated
       },
     });
     await assert.rejects(
-      pager.imageBlobRead(`sha256:${manifest.sha256}`, 0, 1024, manifest),
+      pager.imageBlobRead(`sha384:${manifest.sha384}`, 0, 1024, manifest),
       err => err.errno === 'EIO',
     );
     assert.equal(cancelled, true, 'oversized stream must be cancelled mid-flight');
@@ -269,7 +269,7 @@ test('hostile streams (oversized, wrong Content-Range, unexpected 200, truncated
       ),
     });
     await assert.rejects(
-      pager.imageBlobRead(`sha256:${manifest.sha256}`, 0, 512, manifest),
+      pager.imageBlobRead(`sha384:${manifest.sha384}`, 0, 512, manifest),
       err => err.errno === 'EIO',
     );
     assert.equal(cancelled, true, `stream for bad Content-Range "${badRange}" must be cancelled`);
@@ -286,7 +286,7 @@ test('hostile streams (oversized, wrong Content-Range, unexpected 200, truncated
       ),
     });
     await assert.rejects(
-      pager.imageBlobRead(`sha256:${manifest.sha256}`, 0, 512, manifest),
+      pager.imageBlobRead(`sha384:${manifest.sha384}`, 0, 512, manifest),
       err => err.errno === 'EIO',
     );
     assert.equal(cancelled, true, 'unexpected 200 full-body response must be cancelled');
@@ -305,7 +305,7 @@ test('hostile streams (oversized, wrong Content-Range, unexpected 200, truncated
       ),
     });
     await assert.rejects(
-      pager.imageBlobRead(`sha256:${manifest.sha256}`, 0, 512, manifest),
+      pager.imageBlobRead(`sha384:${manifest.sha384}`, 0, 512, manifest),
       err => err.errno === 'EIO',
     );
   }
@@ -328,7 +328,7 @@ test('hostile streams (oversized, wrong Content-Range, unexpected 200, truncated
       ),
     });
     await assert.rejects(
-      pager.imageBlobRead(`sha256:${manifest.sha256}`, 0, 16, manifest),
+      pager.imageBlobRead(`sha384:${manifest.sha384}`, 0, 16, manifest),
       err => err.errno === 'EIO',
     );
   }
@@ -340,13 +340,13 @@ test('hostile streams (oversized, wrong Content-Range, unexpected 200, truncated
       fetch: async () => new Response(null, { status: 404 }),
     });
     await assert.rejects(
-      pager.imageBlobRead(`sha256:${manifest.sha256}`, 0, 16, manifest),
+      pager.imageBlobRead(`sha384:${manifest.sha384}`, 0, 16, manifest),
       err => err.errno === 'ENOENT',
     );
   }
 });
 
-test('single-chunk blob accepts 200 OK after verifying exact length and SHA-256', async () => {
+test('single-chunk blob accepts 200 OK after verifying exact length and SHA-384', async () => {
   const { data, manifest } = makeBlob(4096, CHUNK_SIZE_DEFAULT);
   const pager = createImagePager({
     readLocalRange: async () => null,
@@ -355,20 +355,20 @@ test('single-chunk blob accepts 200 OK after verifying exact length and SHA-256'
       headers: { 'Content-Length': String(data.byteLength) },
     }),
   });
-  const got = await pager.imageBlobRead(`sha256:${manifest.sha256}`, 100, 200, manifest);
+  const got = await pager.imageBlobRead(`sha384:${manifest.sha384}`, 100, 200, manifest);
   assert.deepEqual(got, data.subarray(100, 300));
 });
 
-test('two manifests sharing one blob sha256 with different chunk_size never cross-contaminate cache', async () => {
+test('two manifests sharing one blob sha384 with different chunk_size never cross-contaminate cache', async () => {
   const SIZE = CHUNK_SIZE_DEFAULT * 2 + 1024;
   const { data, manifest: manifest64k } = makeBlob(SIZE, CHUNK_SIZE_MIN);
   // Build second manifest for the exact same blob bytes using 256 KiB chunk_size.
   const chunks256k = [];
   for (let off = 0; off < SIZE; off += CHUNK_SIZE_DEFAULT) {
-    chunks256k.push(sha256(data.subarray(off, Math.min(SIZE, off + CHUNK_SIZE_DEFAULT))));
+    chunks256k.push(sha384(data.subarray(off, Math.min(SIZE, off + CHUNK_SIZE_DEFAULT))));
   }
   const manifest256k = {
-    sha256: manifest64k.sha256,
+    sha384: manifest64k.sha384,
     size: SIZE,
     chunk_size: CHUNK_SIZE_DEFAULT,
     chunks: chunks256k,
@@ -393,25 +393,25 @@ test('two manifests sharing one blob sha256 with different chunk_size never cros
   });
 
   // Populate cache with chunk index 1 of 64 KiB manifest (file offset 64 KiB).
-  const slice64k = await pager.imageBlobRead(`sha256:${manifest64k.sha256}`, CHUNK_SIZE_MIN + 16, 64, manifest64k);
+  const slice64k = await pager.imageBlobRead(`sha384:${manifest64k.sha384}`, CHUNK_SIZE_MIN + 16, 64, manifest64k);
   assert.deepEqual(slice64k, data.subarray(CHUNK_SIZE_MIN + 16, CHUNK_SIZE_MIN + 80));
 
   // Now read chunk index 1 of 256 KiB manifest (file offset 256 KiB) -> MUST NOT return 64 KiB cached bytes!
-  const slice256k = await pager.imageBlobRead(`sha256:${manifest256k.sha256}`, CHUNK_SIZE_DEFAULT + 16, 64, manifest256k);
+  const slice256k = await pager.imageBlobRead(`sha384:${manifest256k.sha384}`, CHUNK_SIZE_DEFAULT + 16, 64, manifest256k);
   assert.deepEqual(slice256k, data.subarray(CHUNK_SIZE_DEFAULT + 16, CHUNK_SIZE_DEFAULT + 80));
   assert.equal(pager.stats().totalNetworkFetches, 2);
 
   // Reading the same chunk again under manifest256k hits cache cleanly.
-  const cachedAgain = await pager.imageBlobRead(`sha256:${manifest256k.sha256}`, CHUNK_SIZE_DEFAULT + 32, 64, manifest256k);
+  const cachedAgain = await pager.imageBlobRead(`sha384:${manifest256k.sha384}`, CHUNK_SIZE_DEFAULT + 32, 64, manifest256k);
   assert.deepEqual(cachedAgain, data.subarray(CHUNK_SIZE_DEFAULT + 32, CHUNK_SIZE_DEFAULT + 96));
   assert.equal(pager.stats().totalNetworkFetches, 2);
   assert.equal(pager.stats().cacheHits, 1);
 });
 
-test('unmanifested sha256 reads are refused (EINVAL) and unmanifested asset 206 validates Content-Range strictly', async () => {
+test('unmanifested sha384 reads are refused (EINVAL) and unmanifested asset 206 validates Content-Range strictly', async () => {
   const { data, manifest } = makeBlob(CHUNK_SIZE_MIN, CHUNK_SIZE_MIN);
 
-  // 1. Unmanifested content-addressed sha256 read fails closed even when OPFS has bytes.
+  // 1. Unmanifested content-addressed sha384 read fails closed even when OPFS has bytes.
   {
     let localCalls = 0;
     const pager = createImagePager({
@@ -421,7 +421,7 @@ test('unmanifested sha256 reads are refused (EINVAL) and unmanifested asset 206 
       },
       fetch: async () => { throw new Error('must not fetch'); },
     });
-    for (const id of [`sha256:${manifest.sha256}`, manifest.sha256]) {
+    for (const id of [`sha384:${manifest.sha384}`, manifest.sha384, `sha256:${'a'.repeat(64)}`]) {
       await assert.rejects(
         pager.imageBlobRead(id, 0, 16, null),
         err => err.errno === 'EINVAL',

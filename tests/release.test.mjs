@@ -2196,7 +2196,11 @@ test('Classic ServiceWorker global glue (__osPqcVerifyGlue) initializes pqc-veri
     swCode = `(() => {\n${rawGlue}\nglobalThis.__osPqcVerifyGlue = { IncrementalSha384, key_id_hex, verify_ml_dsa_87, verify_slh_dsa_sha2_256s, initSync, default: __wbg_init };\n})();`;
   }
 
-  class MockServiceWorkerGlobalScope {}
+  class MockServiceWorkerGlobalScope {
+    static [Symbol.hasInstance](value) {
+      return Boolean(value && typeof value === 'object' && value.ServiceWorkerGlobalScope === MockServiceWorkerGlobalScope);
+    }
+  }
   const listeners = new Map();
   const sandbox = Object.assign(new MockServiceWorkerGlobalScope(), {
     ServiceWorkerGlobalScope: MockServiceWorkerGlobalScope,

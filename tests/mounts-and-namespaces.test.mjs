@@ -653,11 +653,11 @@ test('ImageFs mounts validated private extensions at /opt/private/<name>, enforc
   await h.spawn({ pid: 201, ppid: 1, sessionId: 'sess-alice', uid: 1001, gid: 1001, groups: [1001] });
   await h.spawn({ pid: 202, ppid: 1, sessionId: 'sess-alice', uid: 0, gid: 0, groups: [0] });
 
-  const hash = createHash('sha256').update(WASM_HEADER).digest('hex');
+  const hash = createHash('sha384').update(WASM_HEADER).digest('hex');
   const dirEntry = path => ({ path, uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } });
   const validManifest = {
     format: 'os.image',
-    version: 2,
+    version: 3,
     kind: 'sysext',
     name: 'devtools',
     revision: '1',
@@ -669,7 +669,7 @@ test('ImageFs mounts validated private extensions at /opt/private/<name>, enforc
       dirEntry('/'),
       dirEntry('/usr'),
       dirEntry('/usr/bin'),
-      { path: '/usr/bin/probe', uid: 0, gid: 0, mode: 0o755, node: { type: 'file', sha256: hash, size: WASM_HEADER.length, chunk_size: 262144, chunks: [hash] } },
+      { path: '/usr/bin/probe', uid: 0, gid: 0, mode: 0o755, node: { type: 'file', sha384: hash, size: WASM_HEADER.length, chunk_size: 262144, chunks: [hash] } },
       { path: '/usr/bin/probe-link', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: '/usr/bin/probe' } },
     ],
   };

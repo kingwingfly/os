@@ -1963,12 +1963,12 @@ test('private image inode identity uses UTF-8 and NativeMount accepts an explici
     // 4. P2-5: fnv53 uses UTF-8 bytes so /opt/private/pkg/I and /opt/private/pkg/汉 never collide.
     const blobBytesI = encoder.encode('I-file');
     const blobBytesHan = encoder.encode('han-file');
-    const shaHex = async bytes => [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map(b => b.toString(16).padStart(2, '0')).join('');
+    const shaHex = async bytes => [...new Uint8Array(await crypto.subtle.digest('SHA-384', bytes))].map(b => b.toString(16).padStart(2, '0')).join('');
     const shaI = await shaHex(blobBytesI);
     const shaHan = await shaHex(blobBytesHan);
     const manifest = JSON.stringify({
       format: 'os.image',
-      version: 2,
+      version: 3,
       kind: 'sysext',
       name: 'unicode-pkg',
       revision: '1',
@@ -1979,8 +1979,8 @@ test('private image inode identity uses UTF-8 and NativeMount accepts an explici
       entries: [
         { path: '/', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
         { path: '/usr', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
-        { path: '/usr/I', uid: 0, gid: 0, mode: 0o644, node: { type: 'file', sha256: shaI, size: blobBytesI.length, chunk_size: 262144, chunks: [shaI] } },
-        { path: '/usr/汉', uid: 0, gid: 0, mode: 0o644, node: { type: 'file', sha256: shaHan, size: blobBytesHan.length, chunk_size: 262144, chunks: [shaHan] } },
+        { path: '/usr/I', uid: 0, gid: 0, mode: 0o644, node: { type: 'file', sha384: shaI, size: blobBytesI.length, chunk_size: 262144, chunks: [shaI] } },
+        { path: '/usr/汉', uid: 0, gid: 0, mode: 0o644, node: { type: 'file', sha384: shaHan, size: blobBytesHan.length, chunk_size: 262144, chunks: [shaHan] } },
       ],
     });
     await owner.calls([
