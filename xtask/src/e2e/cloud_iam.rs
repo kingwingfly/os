@@ -3919,6 +3919,12 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
             .try_into()
             .map_err(|_| fail("new_pw_wrapped_sha384 must be 48 bytes"))?;
 
+        let new_kdf_sha384: [u8; 48] = URL_SAFE_NO_PAD
+            .decode(&rewrapped.new_kdf_sha384_b64)
+            .map_err(|e| fail(format!("decode new_kdf_sha384: {e}")))?
+            .try_into()
+            .map_err(|_| fail("new_kdf_sha384 must be 48 bytes"))?;
+
         let commit_sig = pqc_auth::sign_recovery_challenge(
             &rk_keys.recovery_sign_seed,
             &origin,
@@ -3927,6 +3933,7 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
             &next_nonce,
             &new_auth_pk_sha384,
             &new_pw_wrapped_sha384,
+            &new_kdf_sha384,
         )
         .map_err(|e| fail(format!("sign recovery commit: {e}")))?;
 

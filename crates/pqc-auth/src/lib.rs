@@ -122,6 +122,9 @@ pub const CTX_REAUTH: &[u8] = b"os.cloud.reauth.v3";
 pub const CTX_RECOVERY: &[u8] = b"os.cloud.recovery.v3";
 /// Canonical re-auth action for 2-step signed recovery unlock (`POST /api/cloud-auth/recover/unlock`).
 pub const ACTION_RECOVER_UNLOCK: &str = "recover_unlock";
+/// Canonical re-auth action for recovery-key proof-of-possession during identity rotation
+/// (`POST /api/cloud-auth/rotate-identity`, Codex H2).
+pub const ACTION_ROTATE_IDENTITY_RECOVERY: &str = "rotate_identity_recovery";
 
 /// HKDF-SHA-384 salt for server at-rest AEAD key derivation.
 pub const AT_REST_HKDF_SALT: &[u8] = b"os.secret.v3";
@@ -700,6 +703,78 @@ pub fn hash_wrapped_key_slot(wrapped: &WrappedKeySlot) -> Result<[u8; SHA384_LEN
     Ok(sha384(&encoded))
 }
 
+/// Compute canonical SHA-384 digest of validated [`KdfParams`] independent of JSON formatting.
+///
+/// Binds `(alg, m_kib, t, p, decoded_salt_bytes)` into password-change and recovery commit
+/// transcripts (Codex M2).
+pub fn hash_kdf_params(kdf: &KdfParams) -> Result<[u8; SHA384_LEN], String> {
+    let salt_bytes = validate_kdf_params(kdf)?;
+    let encoded = pqc_common::encode_fields(&[
+        kdf.alg.as_bytes(),
+        &kdf.m_kib.to_be_bytes(),
+        &kdf.t.to_be_bytes(),
+        &kdf.p.to_be_bytes(),
+        &salt_bytes,
+    ]);
+    Ok(sha384(&encoded))
+}
+
+/// Compute canonical SHA-384 payload digest for password change re-authentication
+/// (`POST /api/cloud-auth/password`), binding `new_auth_pk`, canonical `new_kdf`, and
+/// canonical `new_pw_wrapped` (Codex M2).
+pub fn password_change_payload_sha384(
+    new_auth_pk: &[u8],
+    new_kdf: &KdfParams,
+    new_pw_wrapped: &WrappedKeySlot,
+) -> Result<[u8; SHA384_LEN], String> {
+    if new_auth_pk.len() != ML_DSA_87_PUBLIC_KEY_LEN {
+        return Err(format!(
+            "invalid new_auth_pk length: expected {ML_DSA_87_PUBLIC_KEY_LEN} bytes, got {}",
+            new_auth_pk.len()
+        ));
+    }
+    let kdf_hash = hash_kdf_params(new_kdf)?;
+    let slot_hash = hash_wrapped_key_slot(new_pw_wrapped)?;
+    let encoded = pqc_common::encode_fields(&[new_auth_pk, &kdf_hash, &slot_hash]);
+    Ok(sha384(&encoded))
+}
+
+/// Compute canonical SHA-384 payload digest for identity rotation re-authentication
+/// (`POST /api/cloud-auth/rotate-identity`), shared between browser WASM and Worker Rust.
+pub fn rotate_identity_payload_sha384(
+    new_key_version: u32,
+    ml_kem_1024_pk: &[u8],
+    ml_dsa_87_pk: &[u8],
+    pw_wrapped: &WrappedKeySlot,
+    recovery_wrapped: &WrappedKeySlot,
+) -> Result<[u8; SHA384_LEN], String> {
+    if new_key_version < 2 {
+        return Err("new_key_version must be >= 2 for identity rotation".to_string());
+    }
+    if ml_kem_1024_pk.len() != ML_KEM_1024_PUBLIC_KEY_LEN {
+        return Err(format!(
+            "invalid ml_kem_1024_pk length: expected {ML_KEM_1024_PUBLIC_KEY_LEN} bytes, got {}",
+            ml_kem_1024_pk.len()
+        ));
+    }
+    if ml_dsa_87_pk.len() != ML_DSA_87_PUBLIC_KEY_LEN {
+        return Err(format!(
+            "invalid ml_dsa_87_pk length: expected {ML_DSA_87_PUBLIC_KEY_LEN} bytes, got {}",
+            ml_dsa_87_pk.len()
+        ));
+    }
+    let pw_hash = hash_wrapped_key_slot(pw_wrapped)?;
+    let rec_hash = hash_wrapped_key_slot(recovery_wrapped)?;
+    let encoded = pqc_common::encode_fields(&[
+        &new_key_version.to_be_bytes(),
+        ml_kem_1024_pk,
+        ml_dsa_87_pk,
+        &pw_hash,
+        &rec_hash,
+    ]);
+    Ok(sha384(&encoded))
+}
+
 /// Compute canonical SHA-384 digest of a 2592-byte ML-DSA-87 `auth_pk`.
 pub fn hash_auth_pk(auth_pk: &[u8]) -> Result<[u8; SHA384_LEN], String> {
     if auth_pk.len() != ML_DSA_87_PUBLIC_KEY_LEN {
@@ -802,7 +877,6 @@ pub fn unwrap_and_verify_user_bundle(
     let bundle = UserSecretBundle::from_bytes(&plaintext)?;
     let derived_kem_pk = bundle.ml_kem_1024_public_key();
     let derived_dsa_pk = bundle.ml_dsa_87_public_key();
-
     let kem_ok = bool::from(derived_kem_pk.as_slice().ct_eq(&expected_kem_pk));
     let dsa_ok = bool::from(derived_dsa_pk.as_slice().ct_eq(&expected_dsa_pk));
     if !kem_ok || !dsa_ok {
@@ -813,6 +887,51 @@ pub fn unwrap_and_verify_user_bundle(
     }
 
     Ok(bundle)
+}
+
+/// Verify in constant time that a [`UserSecretBundle`] derives exact expected
+/// ML-KEM-1024 and ML-DSA-87 public keys.
+pub fn verify_bundle_against_public_keys(
+    bundle: &UserSecretBundle,
+    expected_kem_pk_b64: &str,
+    expected_dsa_pk_b64: &str,
+) -> Result<bool, String> {
+    let expected_kem_pk = decode_b64url_exact::<ML_KEM_1024_PUBLIC_KEY_LEN>(
+        expected_kem_pk_b64,
+        "expected ML-KEM-1024 public key",
+    )?;
+    let expected_dsa_pk = decode_b64url_exact::<ML_DSA_87_PUBLIC_KEY_LEN>(
+        expected_dsa_pk_b64,
+        "expected ML-DSA-87 public key",
+    )?;
+    let derived_kem_pk = bundle.ml_kem_1024_public_key();
+    let derived_dsa_pk = bundle.ml_dsa_87_public_key();
+    let kem_ok = bool::from(derived_kem_pk.as_slice().ct_eq(&expected_kem_pk));
+    let dsa_ok = bool::from(derived_dsa_pk.as_slice().ct_eq(&expected_dsa_pk));
+    Ok(kem_ok && dsa_ok)
+}
+
+/// Verify in constant time that raw 96-byte `[ml_kem_seed(64) || ml_dsa_seed(32)]`
+/// bundle bytes derive exact expected ML-KEM-1024 and ML-DSA-87 public keys (Codex H4).
+pub fn verify_bundle_bytes_against_public_keys(
+    bundle_bytes: &[u8],
+    expected_kem_pk_b64: &str,
+    expected_dsa_pk_b64: &str,
+) -> Result<bool, String> {
+    let bundle = UserSecretBundle::from_bytes(bundle_bytes)?;
+    verify_bundle_against_public_keys(&bundle, expected_kem_pk_b64, expected_dsa_pk_b64)
+}
+
+/// Derive canonical base64url `(ml_kem_1024_pk_b64, ml_dsa_87_pk_b64)` from raw 96-byte
+/// `[ml_kem_seed(64) || ml_dsa_seed(32)]` bundle bytes without exposing seed strings (Codex H4).
+pub fn derive_public_keys_from_bundle_bytes(
+    bundle_bytes: &[u8],
+) -> Result<(String, String), String> {
+    let bundle = UserSecretBundle::from_bytes(bundle_bytes)?;
+    Ok((
+        encode_b64url(&bundle.ml_kem_1024_public_key()),
+        encode_b64url(&bundle.ml_dsa_87_public_key()),
+    ))
 }
 
 /// Complete client-side enrollment output.
@@ -863,12 +982,13 @@ impl fmt::Debug for EnrollmentOutput {
     }
 }
 
-/// Generate a complete user enrollment using caller-supplied validated [`KdfParams`].
-pub fn generate_enrollment_with_params(
+/// Generate a complete user enrollment using caller-supplied validated [`KdfParams`],
+/// returning both the public/wrapped [`EnrollmentOutput`] and the raw [`UserSecretBundle`].
+pub fn generate_enrollment_with_params_and_bundle(
     user_id: &str,
     password: &str,
     kdf_params: KdfParams,
-) -> Result<EnrollmentOutput, String> {
+) -> Result<(EnrollmentOutput, UserSecretBundle), String> {
     if user_id.is_empty() {
         return Err("user_id must not be empty".to_string());
     }
@@ -903,28 +1023,49 @@ pub fn generate_enrollment_with_params(
     let recovery_key_b64 = encode_b64url(recovery_key.as_slice());
     let recovery_key_display = format_recovery_key(&recovery_key);
 
-    Ok(EnrollmentOutput {
-        user_id: user_id.to_string(),
-        key_version,
-        kdf_params,
-        auth_pk_b64: pw_keys.auth_pk_b64(),
-        recovery_pk_b64: rk_keys.recovery_pk_b64(),
-        ml_kem_1024_pk_b64,
-        ml_dsa_87_pk_b64,
-        pw_wrapped_keys,
-        recovery_wrapped_keys,
-        recovery_key_b64,
-        recovery_key_display,
-    })
+    Ok((
+        EnrollmentOutput {
+            user_id: user_id.to_string(),
+            key_version,
+            kdf_params,
+            auth_pk_b64: pw_keys.auth_pk_b64(),
+            recovery_pk_b64: rk_keys.recovery_pk_b64(),
+            ml_kem_1024_pk_b64,
+            ml_dsa_87_pk_b64,
+            pw_wrapped_keys,
+            recovery_wrapped_keys,
+            recovery_key_b64,
+            recovery_key_display,
+        },
+        bundle,
+    ))
+}
+
+/// Generate a complete user enrollment using caller-supplied validated [`KdfParams`].
+pub fn generate_enrollment_with_params(
+    user_id: &str,
+    password: &str,
+    kdf_params: KdfParams,
+) -> Result<EnrollmentOutput, String> {
+    generate_enrollment_with_params_and_bundle(user_id, password, kdf_params).map(|(out, _)| out)
+}
+
+/// Generate a complete user enrollment with fresh random 32-byte salt and production
+/// Argon2id parameters (`64 MiB`, `t=3`, `p=1`), returning `(EnrollmentOutput, UserSecretBundle)`.
+pub fn generate_enrollment_with_bundle(
+    user_id: &str,
+    password: &str,
+) -> Result<(EnrollmentOutput, UserSecretBundle), String> {
+    let mut salt = [0u8; KDF_SALT_LEN];
+    fill_random(&mut salt)?;
+    let params = default_kdf_params(salt);
+    generate_enrollment_with_params_and_bundle(user_id, password, params)
 }
 
 /// Generate a complete user enrollment with fresh random 32-byte salt and production
 /// Argon2id parameters (`64 MiB`, `t=3`, `p=1`).
 pub fn generate_enrollment(user_id: &str, password: &str) -> Result<EnrollmentOutput, String> {
-    let mut salt = [0u8; KDF_SALT_LEN];
-    fill_random(&mut salt)?;
-    let params = default_kdf_params(salt);
-    generate_enrollment_with_params(user_id, password, params)
+    generate_enrollment_with_bundle(user_id, password).map(|(out, _)| out)
 }
 
 /// Output of re-wrapping an existing verified [`UserSecretBundle`] under a new password.
@@ -936,6 +1077,8 @@ pub struct PasswordChangeRewrapOutput {
     pub new_pw_wrapped_keys: WrappedKeySlot,
     pub new_auth_pk_sha384_b64: String,
     pub new_pw_wrapped_sha384_b64: String,
+    pub new_kdf_sha384_b64: String,
+    pub password_change_payload_sha384_b64: String,
 }
 
 /// Re-wrap an already verified [`UserSecretBundle`] under a new password with `new_kdf_params`.
@@ -956,6 +1099,9 @@ pub fn rewrap_bundle_for_new_password(
     )?;
     let new_auth_pk_sha384 = hash_auth_pk(&new_pw_keys.auth_pk)?;
     let new_pw_wrapped_sha384 = hash_wrapped_key_slot(&new_pw_wrapped_keys)?;
+    let new_kdf_sha384 = hash_kdf_params(&new_kdf_params)?;
+    let payload_sha384 =
+        password_change_payload_sha384(&new_pw_keys.auth_pk, &new_kdf_params, &new_pw_wrapped_keys)?;
 
     Ok(PasswordChangeRewrapOutput {
         key_version,
@@ -964,6 +1110,8 @@ pub fn rewrap_bundle_for_new_password(
         new_pw_wrapped_keys,
         new_auth_pk_sha384_b64: encode_b64url(&new_auth_pk_sha384),
         new_pw_wrapped_sha384_b64: encode_b64url(&new_pw_wrapped_sha384),
+        new_kdf_sha384_b64: encode_b64url(&new_kdf_sha384),
+        password_change_payload_sha384_b64: encode_b64url(&payload_sha384),
     })
 }
 
@@ -1121,7 +1269,8 @@ pub fn verify_reauth_challenge(
     verify_ml_dsa_87(auth_pk, &msg, CTX_REAUTH, sig)
 }
 
-/// Build canonical account recovery challenge transcript bytes.
+/// Build canonical account recovery challenge transcript bytes, binding
+/// `new_auth_pk_sha384`, `new_pw_wrapped_sha384`, and `new_kdf_sha384` (Codex M2).
 pub fn recovery_challenge_message(
     origin: &str,
     user_id: &str,
@@ -1129,6 +1278,7 @@ pub fn recovery_challenge_message(
     nonce_bytes: &[u8],
     new_auth_pk_sha384: &[u8; SHA384_LEN],
     new_pw_wrapped_sha384: &[u8; SHA384_LEN],
+    new_kdf_sha384: &[u8; SHA384_LEN],
 ) -> Vec<u8> {
     pqc_common::encode_fields(&[
         CTX_RECOVERY,
@@ -1138,10 +1288,12 @@ pub fn recovery_challenge_message(
         nonce_bytes,
         new_auth_pk_sha384,
         new_pw_wrapped_sha384,
+        new_kdf_sha384,
     ])
 }
 
 /// Sign an account recovery challenge with `recovery_sign_seed` under context `b"os.cloud.recovery.v3"`.
+#[allow(clippy::too_many_arguments)]
 pub fn sign_recovery_challenge(
     recovery_sign_seed: &[u8; ML_DSA_87_SEED_LEN],
     origin: &str,
@@ -1150,6 +1302,7 @@ pub fn sign_recovery_challenge(
     nonce_bytes: &[u8],
     new_auth_pk_sha384: &[u8; SHA384_LEN],
     new_pw_wrapped_sha384: &[u8; SHA384_LEN],
+    new_kdf_sha384: &[u8; SHA384_LEN],
 ) -> Result<Vec<u8>, String> {
     if origin.is_empty() || user_id.is_empty() || challenge_id.is_empty() || nonce_bytes.is_empty()
     {
@@ -1162,6 +1315,7 @@ pub fn sign_recovery_challenge(
         nonce_bytes,
         new_auth_pk_sha384,
         new_pw_wrapped_sha384,
+        new_kdf_sha384,
     );
     sign_ml_dsa_87(recovery_sign_seed, &msg, CTX_RECOVERY)
 }
@@ -1176,6 +1330,7 @@ pub fn verify_recovery_challenge(
     nonce_bytes: &[u8],
     new_auth_pk_sha384: &[u8; SHA384_LEN],
     new_pw_wrapped_sha384: &[u8; SHA384_LEN],
+    new_kdf_sha384: &[u8; SHA384_LEN],
     sig: &[u8],
 ) -> bool {
     if origin.is_empty() || user_id.is_empty() || challenge_id.is_empty() || nonce_bytes.is_empty()
@@ -1189,8 +1344,62 @@ pub fn verify_recovery_challenge(
         nonce_bytes,
         new_auth_pk_sha384,
         new_pw_wrapped_sha384,
+        new_kdf_sha384,
     );
     verify_ml_dsa_87(recovery_pk, &msg, CTX_RECOVERY, sig)
+}
+
+/// Sign recovery-key proof-of-possession for identity rotation (`POST /api/cloud-auth/rotate-identity`,
+/// Codex H2) using `CTX_REAUTH` with `action = "rotate_identity_recovery"` and `payload_sha384`.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_rotate_identity_recovery_proof(
+    recovery_key: &str,
+    user_id: &str,
+    recovery_salt_b64: &str,
+    origin: &str,
+    challenge_id: &str,
+    nonce_bytes: &[u8],
+    payload_sha384: &[u8; SHA384_LEN],
+) -> Result<Vec<u8>, String> {
+    if recovery_salt_b64.is_empty() {
+        return Err("recovery_salt_b64 is required for identity rotation".to_string());
+    }
+    let rk_salt = decode_b64url_exact::<KDF_SALT_LEN>(recovery_salt_b64, "recovery salt")?;
+    let rk = parse_recovery_key(recovery_key)?;
+    let rk_keys = derive_recovery_keys(&rk, user_id, &rk_salt);
+    sign_reauth_challenge(
+        &rk_keys.recovery_sign_seed,
+        origin,
+        user_id,
+        ACTION_ROTATE_IDENTITY_RECOVERY,
+        challenge_id,
+        nonce_bytes,
+        payload_sha384,
+    )
+}
+
+/// Verify recovery-key proof-of-possession for identity rotation (`POST /api/cloud-auth/rotate-identity`,
+/// Codex H2) under `CTX_REAUTH` with `action = "rotate_identity_recovery"`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_rotate_identity_recovery_proof(
+    recovery_pk: &[u8],
+    origin: &str,
+    user_id: &str,
+    challenge_id: &str,
+    nonce_bytes: &[u8],
+    payload_sha384: &[u8; SHA384_LEN],
+    sig: &[u8],
+) -> bool {
+    verify_reauth_challenge(
+        recovery_pk,
+        origin,
+        user_id,
+        ACTION_ROTATE_IDENTITY_RECOVERY,
+        challenge_id,
+        nonce_bytes,
+        payload_sha384,
+        sig,
+    )
 }
 
 /// Sign Step 2 of 2-step signed account recovery (`POST /api/cloud-auth/recover/unlock`)
@@ -1249,38 +1458,40 @@ pub struct RotatedIdentityOutput {
     pub recovery_wrapped_keys: WrappedKeySlot,
     pub pw_wrapped_sha384_b64: String,
     pub recovery_wrapped_sha384_b64: String,
+    pub payload_sha384_b64: String,
 }
 
 /// Generate a fresh [`UserSecretBundle`] for identity key rotation (`new_key_version >= 2`)
 /// wrapped into both password and recovery slots under the user's existing KDF parameters
-/// and original enrollment `recovery_salt_b64` (empty string falls back to `kdf_params.salt_b64`).
-pub fn generate_rotated_identity(
+/// and persisted `recovery_salt_b64` (Codex H2 — empty `recovery_salt_b64` is rejected!).
+pub fn generate_rotated_identity_with_bundle(
     user_id: &str,
     password: &str,
     recovery_key: &str,
     kdf_params: &KdfParams,
     recovery_salt_b64: &str,
     new_key_version: u32,
-) -> Result<RotatedIdentityOutput, String> {
+) -> Result<(RotatedIdentityOutput, UserSecretBundle), String> {
     if user_id.is_empty() {
         return Err("user_id must not be empty".to_string());
     }
     if new_key_version < 2 {
         return Err("new_key_version must be >= 2 for identity rotation".to_string());
     }
-    let pw_salt = validate_kdf_params(kdf_params)?;
-    let rk_salt = if recovery_salt_b64.is_empty() {
-        pw_salt
-    } else {
-        decode_b64url_exact::<KDF_SALT_LEN>(recovery_salt_b64, "recovery salt")?
-    };
+    if recovery_salt_b64.is_empty() {
+        return Err("recovery_salt_b64 is required for identity rotation".to_string());
+    }
+    let _pw_salt = validate_kdf_params(kdf_params)?;
+    let rk_salt = decode_b64url_exact::<KDF_SALT_LEN>(recovery_salt_b64, "recovery salt")?;
     let pw_keys = derive_password_keys(password, user_id, kdf_params)?;
     let rk = parse_recovery_key(recovery_key)?;
     let rk_keys = derive_recovery_keys(&rk, user_id, &rk_salt);
 
     let bundle = UserSecretBundle::generate()?;
-    let ml_kem_1024_pk_b64 = encode_b64url(&bundle.ml_kem_1024_public_key());
-    let ml_dsa_87_pk_b64 = encode_b64url(&bundle.ml_dsa_87_public_key());
+    let ml_kem_1024_pk = bundle.ml_kem_1024_public_key();
+    let ml_dsa_87_pk = bundle.ml_dsa_87_public_key();
+    let ml_kem_1024_pk_b64 = encode_b64url(&ml_kem_1024_pk);
+    let ml_dsa_87_pk_b64 = encode_b64url(&ml_dsa_87_pk);
 
     let pw_wrapped_keys = wrap_user_bundle(
         &pw_keys.key_wrap_key,
@@ -1298,17 +1509,49 @@ pub fn generate_rotated_identity(
     )?;
     let pw_wrapped_sha384 = hash_wrapped_key_slot(&pw_wrapped_keys)?;
     let recovery_wrapped_sha384 = hash_wrapped_key_slot(&recovery_wrapped_keys)?;
-
-    Ok(RotatedIdentityOutput {
-        user_id: user_id.to_string(),
+    let payload_sha384 = rotate_identity_payload_sha384(
         new_key_version,
-        ml_kem_1024_pk_b64,
-        ml_dsa_87_pk_b64,
-        pw_wrapped_keys,
-        recovery_wrapped_keys,
-        pw_wrapped_sha384_b64: encode_b64url(&pw_wrapped_sha384),
-        recovery_wrapped_sha384_b64: encode_b64url(&recovery_wrapped_sha384),
-    })
+        &ml_kem_1024_pk,
+        &ml_dsa_87_pk,
+        &pw_wrapped_keys,
+        &recovery_wrapped_keys,
+    )?;
+
+    Ok((
+        RotatedIdentityOutput {
+            user_id: user_id.to_string(),
+            new_key_version,
+            ml_kem_1024_pk_b64,
+            ml_dsa_87_pk_b64,
+            pw_wrapped_keys,
+            recovery_wrapped_keys,
+            pw_wrapped_sha384_b64: encode_b64url(&pw_wrapped_sha384),
+            recovery_wrapped_sha384_b64: encode_b64url(&recovery_wrapped_sha384),
+            payload_sha384_b64: encode_b64url(&payload_sha384),
+        },
+        bundle,
+    ))
+}
+
+/// Generate a fresh [`UserSecretBundle`] for identity key rotation (`new_key_version >= 2`),
+/// returning only the public/wrapped [`RotatedIdentityOutput`].
+pub fn generate_rotated_identity(
+    user_id: &str,
+    password: &str,
+    recovery_key: &str,
+    kdf_params: &KdfParams,
+    recovery_salt_b64: &str,
+    new_key_version: u32,
+) -> Result<RotatedIdentityOutput, String> {
+    generate_rotated_identity_with_bundle(
+        user_id,
+        password,
+        recovery_key,
+        kdf_params,
+        recovery_salt_b64,
+        new_key_version,
+    )
+    .map(|(out, _)| out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1679,6 +1922,7 @@ pub struct SignedRecoveryOutput {
     pub recovery_pk_b64: String,
     pub new_auth_pk_sha384_b64: String,
     pub new_pw_wrapped_sha384_b64: String,
+    pub new_kdf_sha384_b64: String,
 }
 
 /// JSON response payload for [`wasm_sign_recovery_unlock_challenge`].
@@ -1688,7 +1932,17 @@ pub struct SignedRecoveryUnlockOutput {
     pub recovery_pk_b64: String,
 }
 
-/// JSON response payload for [`wasm_unwrap_user_keys`] (client-only secrets).
+/// JSON response payload for [`wasm_sign_rotate_identity_recovery_proof`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedRotateIdentityRecoveryProofOutput {
+    pub signature_b64: String,
+    pub recovery_pk_b64: String,
+    pub payload_sha384_b64: String,
+}
+
+/// Test-only JSON response payload for verifying unwrapped seed round-trips in Rust unit tests.
+/// Never exposed via WASM exports (Codex H4 — vault seeds cross WASM only as raw `Uint8Array(96)`).
+#[cfg(test)]
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, ZeroizeOnDrop)]
 pub struct UnwrappedUserKeysOutput {
     pub ml_kem_1024_seed_b64: String,
@@ -1699,6 +1953,7 @@ pub struct UnwrappedUserKeysOutput {
     pub ml_dsa_87_pk_b64: String,
 }
 
+#[cfg(test)]
 impl fmt::Debug for UnwrappedUserKeysOutput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UnwrappedUserKeysOutput")
@@ -1789,7 +2044,7 @@ fn sign_login_challenge_json(
     serde_json::to_string(&out).map_err(|e| format!("serialization failed: {e}"))
 }
 
-#[cfg(any(feature = "wasm", test))]
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn unwrap_user_keys_json(
     secret: &str,
@@ -1822,6 +2077,39 @@ fn unwrap_user_keys_json(
 
 #[cfg(any(feature = "wasm", test))]
 #[allow(clippy::too_many_arguments)]
+fn sign_reauth_challenge_digest_json(
+    password: &str,
+    user_id: &str,
+    kdf_params_json: &str,
+    origin: &str,
+    action: &str,
+    challenge_id: &str,
+    nonce_b64: &str,
+    payload_sha384: &[u8; SHA384_LEN],
+) -> Result<String, String> {
+    let params: KdfParams = serde_json::from_str(kdf_params_json)
+        .map_err(|e| format!("invalid kdf_params_json: {e}"))?;
+    let nonce_bytes = decode_b64url_vec(nonce_b64, "challenge nonce")?;
+    let derived = derive_password_keys(password, user_id, &params)?;
+    let sig = sign_reauth_challenge(
+        &derived.auth_sign_seed,
+        origin,
+        user_id,
+        action,
+        challenge_id,
+        &nonce_bytes,
+        payload_sha384,
+    )?;
+    let out = SignedReauthOutput {
+        signature_b64: encode_b64url(&sig),
+        auth_pk_b64: derived.auth_pk_b64(),
+        payload_sha384_b64: encode_b64url(payload_sha384),
+    };
+    serde_json::to_string(&out).map_err(|e| format!("serialization failed: {e}"))
+}
+
+#[cfg(any(feature = "wasm", test))]
+#[allow(clippy::too_many_arguments)]
 fn sign_reauth_challenge_json(
     password: &str,
     user_id: &str,
@@ -1832,26 +2120,17 @@ fn sign_reauth_challenge_json(
     nonce_b64: &str,
     payload_bytes: &[u8],
 ) -> Result<String, String> {
-    let params: KdfParams = serde_json::from_str(kdf_params_json)
-        .map_err(|e| format!("invalid kdf_params_json: {e}"))?;
-    let nonce_bytes = decode_b64url_vec(nonce_b64, "challenge nonce")?;
     let payload_sha384 = sha384(payload_bytes);
-    let derived = derive_password_keys(password, user_id, &params)?;
-    let sig = sign_reauth_challenge(
-        &derived.auth_sign_seed,
-        origin,
+    sign_reauth_challenge_digest_json(
+        password,
         user_id,
+        kdf_params_json,
+        origin,
         action,
         challenge_id,
-        &nonce_bytes,
+        nonce_b64,
         &payload_sha384,
-    )?;
-    let out = SignedReauthOutput {
-        signature_b64: encode_b64url(&sig),
-        auth_pk_b64: derived.auth_pk_b64(),
-        payload_sha384_b64: encode_b64url(&payload_sha384),
-    };
-    serde_json::to_string(&out).map_err(|e| format!("serialization failed: {e}"))
+    )
 }
 
 #[cfg(any(feature = "wasm", test))]
@@ -1865,6 +2144,7 @@ fn sign_recovery_challenge_json(
     nonce_b64: &str,
     new_auth_pk_b64: &str,
     new_pw_wrapped_json: &str,
+    new_kdf_params_json: &str,
 ) -> Result<String, String> {
     let rk = parse_recovery_key(recovery_key)?;
     let salt = decode_b64url_exact::<KDF_SALT_LEN>(salt_b64, "recovery salt")?;
@@ -1873,9 +2153,12 @@ fn sign_recovery_challenge_json(
         decode_b64url_exact::<ML_DSA_87_PUBLIC_KEY_LEN>(new_auth_pk_b64, "new auth_pk")?;
     let new_pw_wrapped: WrappedKeySlot = serde_json::from_str(new_pw_wrapped_json)
         .map_err(|e| format!("invalid new_pw_wrapped_json: {e}"))?;
+    let new_kdf: KdfParams = serde_json::from_str(new_kdf_params_json)
+        .map_err(|e| format!("invalid new_kdf_params_json: {e}"))?;
 
     let new_auth_pk_sha384 = hash_auth_pk(&new_auth_pk)?;
     let new_pw_wrapped_sha384 = hash_wrapped_key_slot(&new_pw_wrapped)?;
+    let new_kdf_sha384 = hash_kdf_params(&new_kdf)?;
     let rk_keys = derive_recovery_keys(&rk, user_id, &salt);
     let sig = sign_recovery_challenge(
         &rk_keys.recovery_sign_seed,
@@ -1885,12 +2168,51 @@ fn sign_recovery_challenge_json(
         &nonce_bytes,
         &new_auth_pk_sha384,
         &new_pw_wrapped_sha384,
+        &new_kdf_sha384,
     )?;
     let out = SignedRecoveryOutput {
         signature_b64: encode_b64url(&sig),
         recovery_pk_b64: rk_keys.recovery_pk_b64(),
         new_auth_pk_sha384_b64: encode_b64url(&new_auth_pk_sha384),
         new_pw_wrapped_sha384_b64: encode_b64url(&new_pw_wrapped_sha384),
+        new_kdf_sha384_b64: encode_b64url(&new_kdf_sha384),
+    };
+    serde_json::to_string(&out).map_err(|e| format!("serialization failed: {e}"))
+}
+
+#[cfg(any(feature = "wasm", test))]
+#[allow(clippy::too_many_arguments)]
+fn sign_rotate_identity_recovery_proof_json(
+    recovery_key: &str,
+    user_id: &str,
+    recovery_salt_b64: &str,
+    origin: &str,
+    challenge_id: &str,
+    nonce_b64: &str,
+    payload_sha384_b64: &str,
+) -> Result<String, String> {
+    if recovery_salt_b64.is_empty() {
+        return Err("recovery_salt_b64 is required for identity rotation".to_string());
+    }
+    let rk_salt = decode_b64url_exact::<KDF_SALT_LEN>(recovery_salt_b64, "recovery salt")?;
+    let rk = parse_recovery_key(recovery_key)?;
+    let nonce_bytes = decode_b64url_vec(nonce_b64, "challenge nonce")?;
+    let payload_sha384 =
+        decode_b64url_exact::<SHA384_LEN>(payload_sha384_b64, "payload_sha384")?;
+    let rk_keys = derive_recovery_keys(&rk, user_id, &rk_salt);
+    let sig = sign_reauth_challenge(
+        &rk_keys.recovery_sign_seed,
+        origin,
+        user_id,
+        ACTION_ROTATE_IDENTITY_RECOVERY,
+        challenge_id,
+        &nonce_bytes,
+        &payload_sha384,
+    )?;
+    let out = SignedRotateIdentityRecoveryProofOutput {
+        signature_b64: encode_b64url(&sig),
+        recovery_pk_b64: rk_keys.recovery_pk_b64(),
+        payload_sha384_b64: encode_b64url(&payload_sha384),
     };
     serde_json::to_string(&out).map_err(|e| format!("serialization failed: {e}"))
 }
@@ -1962,14 +2284,51 @@ fn to_js_err(err: String) -> JsValue {
     JsValue::from_str(&err)
 }
 
+#[cfg(feature = "wasm")]
+fn bundle_to_js_uint8_array(bundle: &UserSecretBundle) -> js_sys::Uint8Array {
+    let raw = bundle.to_bytes();
+    js_sys::Uint8Array::from(raw.as_slice())
+}
+
+#[cfg(feature = "wasm")]
+fn public_and_bundle_to_js(
+    public_json: String,
+    bundle: &UserSecretBundle,
+) -> Result<JsValue, JsValue> {
+    let obj = js_sys::Object::new();
+    js_sys::Reflect::set(
+        &obj,
+        &JsValue::from_str("public_json"),
+        &JsValue::from_str(&public_json),
+    )?;
+    let arr = bundle_to_js_uint8_array(bundle);
+    js_sys::Reflect::set(&obj, &JsValue::from_str("bundle_bytes"), &arr.into())?;
+    Ok(obj.into())
+}
+
 /// Generate a fresh enrollment bundle using production Argon2id defaults (`64 MiB`, `t=3`, `p=1`).
 ///
-/// Returns JSON of [`EnrollmentOutput`].
+/// Returns JSON of [`EnrollmentOutput`] (public keys, wrapped slots, recovery key, KDF params —
+/// never plaintext vault seed strings).
 #[cfg(feature = "wasm")]
 #[wasm_bindgen]
 pub fn wasm_generate_enrollment(user_id: &str, password: &str) -> Result<String, JsValue> {
     let out = generate_enrollment(user_id, password).map_err(to_js_err)?;
     serde_json::to_string(&out).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Generate a fresh enrollment bundle inside the dedicated kernel Worker (Codex H4),
+/// returning `{ public_json: string, bundle_bytes: Uint8Array(96) }` where `public_json`
+/// contains ONLY public keys, wrapped slots, recovery key, and KDF params (never seed strings).
+#[cfg(feature = "wasm")]
+#[wasm_bindgen]
+pub fn wasm_generate_user_enrollment_with_bundle_bytes(
+    user_id: &str,
+    password: &str,
+) -> Result<JsValue, JsValue> {
+    let (out, bundle) = generate_enrollment_with_bundle(user_id, password).map_err(to_js_err)?;
+    let public_json = serde_json::to_string(&out).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    public_and_bundle_to_js(public_json, &bundle)
 }
 
 /// Derive password auth key (enforcing Argon2id floor) and sign a login challenge.
@@ -1996,37 +2355,174 @@ pub fn wasm_sign_login_challenge(
     .map_err(to_js_err)
 }
 
-/// Unwrap a `"password"` or `"recovery"` key slot AND verify its derived ML-KEM-1024
-/// and ML-DSA-87 public keys match server-returned public keys (Opus X4).
-///
-/// Returns JSON of [`UnwrappedUserKeysOutput`].
+/// Unwrap a `"password"` key slot AND verify its derived ML-KEM-1024 and ML-DSA-87 public
+/// keys in constant time (Opus X4 + Codex H4), returning raw 96-byte `[ml_kem_seed(64) || ml_dsa_seed(32)]`
+/// directly as `Uint8Array` (zeroizing Rust buffers before returning; never creating JS seed strings).
 #[cfg(feature = "wasm")]
 #[wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
-pub fn wasm_unwrap_user_keys(
-    secret: &str,
+pub fn wasm_unwrap_and_verify_user_bundle_bytes(
+    password: &str,
     user_id: &str,
     kdf_params_json: &str,
-    wrapped_slot_json: &str,
-    slot: &str,
+    pw_wrapped_json: &str,
     key_version: u32,
-    expected_kem_pk_b64: &str,
-    expected_dsa_pk_b64: &str,
-) -> Result<String, JsValue> {
-    unwrap_user_keys_json(
-        secret,
+    expected_ml_kem_pk_b64: &str,
+    expected_ml_dsa_pk_b64: &str,
+) -> Result<js_sys::Uint8Array, JsValue> {
+    let bundle = unwrap_slot_from_json(
+        password,
         user_id,
         kdf_params_json,
-        wrapped_slot_json,
-        slot,
+        pw_wrapped_json,
+        SLOT_PASSWORD,
         key_version,
-        expected_kem_pk_b64,
-        expected_dsa_pk_b64,
+        expected_ml_kem_pk_b64,
+        expected_ml_dsa_pk_b64,
+    )
+    .map_err(to_js_err)?;
+    Ok(bundle_to_js_uint8_array(&bundle))
+}
+
+/// Unwrap a `"recovery"` key slot AND verify its derived ML-KEM-1024 and ML-DSA-87 public
+/// keys in constant time (Opus X4 + Codex H4), returning raw 96-byte `[ml_kem_seed(64) || ml_dsa_seed(32)]`
+/// directly as `Uint8Array` (zeroizing Rust buffers before returning; never creating JS seed strings).
+#[cfg(feature = "wasm")]
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn wasm_unwrap_and_verify_recovery_bundle_bytes(
+    recovery_key: &str,
+    user_id: &str,
+    recovery_salt_b64: &str,
+    recovery_wrapped_json: &str,
+    key_version: u32,
+    expected_ml_kem_pk_b64: &str,
+    expected_ml_dsa_pk_b64: &str,
+) -> Result<js_sys::Uint8Array, JsValue> {
+    if recovery_salt_b64.is_empty() {
+        return Err(JsValue::from_str("recovery_salt_b64 must not be empty"));
+    }
+    let bundle = unwrap_slot_from_json(
+        recovery_key,
+        user_id,
+        recovery_salt_b64,
+        recovery_wrapped_json,
+        SLOT_RECOVERY,
+        key_version,
+        expected_ml_kem_pk_b64,
+        expected_ml_dsa_pk_b64,
+    )
+    .map_err(to_js_err)?;
+    Ok(bundle_to_js_uint8_array(&bundle))
+}
+
+/// Verify raw 96-byte `[ml_kem_seed(64) || ml_dsa_seed(32)]` bundle bytes against server-verified
+/// ML-KEM-1024 and ML-DSA-87 public keys in constant time without creating JS seed strings (Codex H4).
+#[cfg(feature = "wasm")]
+#[wasm_bindgen]
+pub fn wasm_verify_bundle_bytes_against_public_keys(
+    bundle_bytes: &[u8],
+    expected_ml_kem_pk_b64: &str,
+    expected_ml_dsa_pk_b64: &str,
+) -> Result<bool, JsValue> {
+    verify_bundle_bytes_against_public_keys(
+        bundle_bytes,
+        expected_ml_kem_pk_b64,
+        expected_ml_dsa_pk_b64,
     )
     .map_err(to_js_err)
 }
 
-/// Derive password auth key (enforcing Argon2id floor) and sign a sensitive-action reauth challenge.
+/// Derive `{ ml_kem_1024_pk_b64, ml_dsa_87_pk_b64 }` from raw 96-byte bundle bytes without
+/// creating JS seed strings (Codex H4).
+#[cfg(feature = "wasm")]
+#[wasm_bindgen]
+pub fn wasm_derive_public_keys_from_bundle_bytes(bundle_bytes: &[u8]) -> Result<JsValue, JsValue> {
+    let (kem_pk_b64, dsa_pk_b64) =
+        derive_public_keys_from_bundle_bytes(bundle_bytes).map_err(to_js_err)?;
+    let obj = js_sys::Object::new();
+    js_sys::Reflect::set(
+        &obj,
+        &JsValue::from_str("ml_kem_1024_pk_b64"),
+        &JsValue::from_str(&kem_pk_b64),
+    )?;
+    js_sys::Reflect::set(
+        &obj,
+        &JsValue::from_str("ml_dsa_87_pk_b64"),
+        &JsValue::from_str(&dsa_pk_b64),
+    )?;
+    Ok(obj.into())
+}
+
+/// Compute canonical SHA-384 digest (unpadded base64url) of validated `KdfParams` JSON (Codex M2).
+#[cfg(feature = "wasm")]
+#[wasm_bindgen]
+pub fn wasm_hash_kdf_params_b64(kdf_params_json: &str) -> Result<String, JsValue> {
+    let kdf: KdfParams = serde_json::from_str(kdf_params_json)
+        .map_err(|e| JsValue::from_str(&format!("invalid kdf_params_json: {e}")))?;
+    let digest = hash_kdf_params(&kdf).map_err(to_js_err)?;
+    Ok(encode_b64url(&digest))
+}
+
+/// Compute canonical SHA-384 payload digest (unpadded base64url) for password change reauth (Codex M2).
+#[cfg(feature = "wasm")]
+#[wasm_bindgen]
+pub fn wasm_password_change_payload_sha384_b64(
+    new_auth_pk_b64: &str,
+    new_kdf_params_json: &str,
+    new_pw_wrapped_json: &str,
+) -> Result<String, JsValue> {
+    let new_auth_pk = decode_b64url_exact::<ML_DSA_87_PUBLIC_KEY_LEN>(
+        new_auth_pk_b64,
+        "new_auth_pk",
+    )
+    .map_err(to_js_err)?;
+    let new_kdf: KdfParams = serde_json::from_str(new_kdf_params_json)
+        .map_err(|e| JsValue::from_str(&format!("invalid new_kdf_params_json: {e}")))?;
+    let new_pw_wrapped: WrappedKeySlot = serde_json::from_str(new_pw_wrapped_json)
+        .map_err(|e| JsValue::from_str(&format!("invalid new_pw_wrapped_json: {e}")))?;
+    let digest = password_change_payload_sha384(&new_auth_pk, &new_kdf, &new_pw_wrapped)
+        .map_err(to_js_err)?;
+    Ok(encode_b64url(&digest))
+}
+
+/// Compute canonical SHA-384 payload digest (unpadded base64url) for identity rotation reauth (Codex H2).
+#[cfg(feature = "wasm")]
+#[wasm_bindgen]
+pub fn wasm_rotate_identity_payload_sha384_b64(
+    new_key_version: u32,
+    ml_kem_1024_pk_b64: &str,
+    ml_dsa_87_pk_b64: &str,
+    pw_wrapped_json: &str,
+    recovery_wrapped_json: &str,
+) -> Result<String, JsValue> {
+    let kem_pk = decode_b64url_exact::<ML_KEM_1024_PUBLIC_KEY_LEN>(
+        ml_kem_1024_pk_b64,
+        "ml_kem_1024_pk",
+    )
+    .map_err(to_js_err)?;
+    let dsa_pk = decode_b64url_exact::<ML_DSA_87_PUBLIC_KEY_LEN>(
+        ml_dsa_87_pk_b64,
+        "ml_dsa_87_pk",
+    )
+    .map_err(to_js_err)?;
+    let pw_wrapped: WrappedKeySlot = serde_json::from_str(pw_wrapped_json)
+        .map_err(|e| JsValue::from_str(&format!("invalid pw_wrapped_json: {e}")))?;
+    let recovery_wrapped: WrappedKeySlot = serde_json::from_str(recovery_wrapped_json)
+        .map_err(|e| JsValue::from_str(&format!("invalid recovery_wrapped_json: {e}")))?;
+    let digest = rotate_identity_payload_sha384(
+        new_key_version,
+        &kem_pk,
+        &dsa_pk,
+        &pw_wrapped,
+        &recovery_wrapped,
+    )
+    .map_err(to_js_err)?;
+    Ok(encode_b64url(&digest))
+}
+
+/// Derive password auth key (enforcing Argon2id floor) and sign a sensitive-action reauth challenge
+/// over `sha384(payload_bytes)`.
 ///
 /// Returns JSON of [`SignedReauthOutput`].
 #[cfg(feature = "wasm")]
@@ -2055,8 +2551,41 @@ pub fn wasm_sign_reauth_challenge(
     .map_err(to_js_err)
 }
 
+/// Derive password auth key (enforcing Argon2id floor) and sign a sensitive-action reauth challenge
+/// over a precomputed 48-byte canonical SHA-384 digest (`payload_sha384_b64`).
+///
+/// Returns JSON of [`SignedReauthOutput`].
+#[cfg(feature = "wasm")]
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn wasm_sign_reauth_challenge_digest(
+    password: &str,
+    user_id: &str,
+    kdf_params_json: &str,
+    origin: &str,
+    action: &str,
+    challenge_id: &str,
+    nonce_b64: &str,
+    payload_sha384_b64: &str,
+) -> Result<String, JsValue> {
+    let payload_sha384 = decode_b64url_exact::<SHA384_LEN>(payload_sha384_b64, "payload_sha384")
+        .map_err(to_js_err)?;
+    sign_reauth_challenge_digest_json(
+        password,
+        user_id,
+        kdf_params_json,
+        origin,
+        action,
+        challenge_id,
+        nonce_b64,
+        &payload_sha384,
+    )
+    .map_err(to_js_err)
+}
+
 /// Derive recovery signing key and sign an account recovery challenge bound to
-/// `hash_auth_pk(new_auth_pk)` and `hash_wrapped_key_slot(new_pw_wrapped)`.
+/// `hash_auth_pk(new_auth_pk)`, `hash_wrapped_key_slot(new_pw_wrapped)`, and
+/// `hash_kdf_params(new_kdf)` (Codex M2).
 ///
 /// Returns JSON of [`SignedRecoveryOutput`].
 #[cfg(feature = "wasm")]
@@ -2071,6 +2600,7 @@ pub fn wasm_sign_recovery_challenge(
     nonce_b64: &str,
     new_auth_pk_b64: &str,
     new_pw_wrapped_json: &str,
+    new_kdf_params_json: &str,
 ) -> Result<String, JsValue> {
     sign_recovery_challenge_json(
         recovery_key,
@@ -2081,6 +2611,7 @@ pub fn wasm_sign_recovery_challenge(
         nonce_b64,
         new_auth_pk_b64,
         new_pw_wrapped_json,
+        new_kdf_params_json,
     )
     .map_err(to_js_err)
 }
@@ -2111,8 +2642,37 @@ pub fn wasm_sign_recovery_unlock_challenge(
     .map_err(to_js_err)
 }
 
+/// Derive recovery signing key (requiring persisted non-empty `recovery_salt_b64`) and sign
+/// identity-rotation proof-of-possession (`CTX_REAUTH`, `action = "rotate_identity_recovery"`,
+/// `payload_sha384_b64`, Codex H2).
+///
+/// Returns JSON of [`SignedRotateIdentityRecoveryProofOutput`].
+#[cfg(feature = "wasm")]
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn wasm_sign_rotate_identity_recovery_proof(
+    recovery_key: &str,
+    user_id: &str,
+    recovery_salt_b64: &str,
+    origin: &str,
+    challenge_id: &str,
+    nonce_b64: &str,
+    payload_sha384_b64: &str,
+) -> Result<String, JsValue> {
+    sign_rotate_identity_recovery_proof_json(
+        recovery_key,
+        user_id,
+        recovery_salt_b64,
+        origin,
+        challenge_id,
+        nonce_b64,
+        payload_sha384_b64,
+    )
+    .map_err(to_js_err)
+}
+
 /// Generate a fresh rotated user identity bundle (`new_key_version >= 2`) wrapped into
-/// both password and recovery slots under the user's existing `kdf_params_json`.
+/// both password and recovery slots under `kdf_params_json` and required `recovery_salt_b64` (Codex H2).
 ///
 /// Returns JSON of [`RotatedIdentityOutput`].
 #[cfg(feature = "wasm")]
@@ -2137,6 +2697,33 @@ pub fn wasm_generate_rotated_identity(
     )
     .map_err(to_js_err)?;
     serde_json::to_string(&out).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Generate a fresh rotated user identity bundle inside the dedicated kernel Worker (Codex H2 + H4),
+/// returning `{ public_json: string, bundle_bytes: Uint8Array(96) }` without ever exposing seed strings.
+#[cfg(feature = "wasm")]
+#[wasm_bindgen]
+pub fn wasm_generate_rotated_identity_with_bundle_bytes(
+    user_id: &str,
+    password: &str,
+    recovery_key: &str,
+    kdf_params_json: &str,
+    recovery_salt_b64: &str,
+    new_key_version: u32,
+) -> Result<JsValue, JsValue> {
+    let kdf_params: KdfParams = serde_json::from_str(kdf_params_json)
+        .map_err(|e| JsValue::from_str(&format!("invalid kdf_params_json: {e}")))?;
+    let (out, bundle) = generate_rotated_identity_with_bundle(
+        user_id,
+        password,
+        recovery_key,
+        &kdf_params,
+        recovery_salt_b64,
+        new_key_version,
+    )
+    .map_err(to_js_err)?;
+    let public_json = serde_json::to_string(&out).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    public_and_bundle_to_js(public_json, &bundle)
 }
 
 /// Verify a login challenge signature (unpadded base64url `auth_pk_b64`, `nonce_b64`, `signature_b64`).
@@ -2206,6 +2793,76 @@ pub fn wasm_rewrap_for_password_change(
     .map_err(to_js_err)
 }
 
+/// Unwrap & verify an existing `"password"` or `"recovery"` key slot and re-wrap under
+/// `new_password`, returning `{ public_json: string, bundle_bytes: Uint8Array(96) }` so the
+/// dedicated Worker can keep/install the verified bundle without creating seed strings (Codex H4).
+#[cfg(feature = "wasm")]
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn wasm_rewrap_for_password_change_with_bundle_bytes(
+    old_secret: &str,
+    old_slot: &str,
+    user_id: &str,
+    old_kdf_params_json: &str,
+    old_wrapped_slot_json: &str,
+    key_version: u32,
+    expected_kem_pk_b64: &str,
+    expected_dsa_pk_b64: &str,
+    new_password: &str,
+) -> Result<JsValue, JsValue> {
+    let bundle = unwrap_slot_from_json(
+        old_secret,
+        user_id,
+        old_kdf_params_json,
+        old_wrapped_slot_json,
+        old_slot,
+        key_version,
+        expected_kem_pk_b64,
+        expected_dsa_pk_b64,
+    )
+    .map_err(to_js_err)?;
+    let mut new_salt = [0u8; KDF_SALT_LEN];
+    fill_random(&mut new_salt).map_err(to_js_err)?;
+    let new_kdf_params = default_kdf_params(new_salt);
+    let out = rewrap_bundle_for_new_password(
+        user_id,
+        key_version,
+        &bundle,
+        new_password,
+        new_kdf_params,
+    )
+    .map_err(to_js_err)?;
+    let public_json = serde_json::to_string(&out).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    public_and_bundle_to_js(public_json, &bundle)
+}
+
+/// Re-wrap an already-verified 96-byte bundle held in dedicated Worker custody under `new_password`
+/// with a fresh 32-byte salt and production Argon2id defaults (`64 MiB`, `t=3`, `p=1`).
+///
+/// Returns JSON of [`PasswordChangeRewrapOutput`].
+#[cfg(feature = "wasm")]
+#[wasm_bindgen]
+pub fn wasm_rewrap_bundle_bytes_for_new_password(
+    user_id: &str,
+    key_version: u32,
+    bundle_bytes: &[u8],
+    new_password: &str,
+) -> Result<String, JsValue> {
+    let bundle = UserSecretBundle::from_bytes(bundle_bytes).map_err(to_js_err)?;
+    let mut new_salt = [0u8; KDF_SALT_LEN];
+    fill_random(&mut new_salt).map_err(to_js_err)?;
+    let new_kdf_params = default_kdf_params(new_salt);
+    let out = rewrap_bundle_for_new_password(
+        user_id,
+        key_version,
+        &bundle,
+        new_password,
+        new_kdf_params,
+    )
+    .map_err(to_js_err)?;
+    serde_json::to_string(&out).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
 /// Generate a fresh client-side RFC 9964 Service Account keypair (`ML-DSA-87` + `ML-KEM-1024`).
 ///
 /// Returns JSON of [`SaGeneratedKeypair`].
@@ -2226,30 +2883,6 @@ pub fn wasm_sign_sa_jwt(private_jwk_json: &str, payload_json: &str) -> Result<St
     let private_jwk: SaPrivateJwk = serde_json::from_str(private_jwk_json)
         .map_err(|e| JsValue::from_str(&format!("invalid private_jwk_json: {e}")))?;
     sign_sa_jwt(&private_jwk, payload_json).map_err(to_js_err)
-}
-
-/// Deterministically derive the 1568-byte ML-KEM-1024 public key (unpadded base64url)
-/// from a 64-byte `(d, z)` seed (unpadded base64url).
-#[cfg(feature = "wasm")]
-#[wasm_bindgen]
-pub fn wasm_ml_kem_1024_public_from_seed(seed_b64: &str) -> Result<String, JsValue> {
-    let seed = Zeroizing::new(
-        decode_b64url_exact::<ML_KEM_1024_SEED_LEN>(seed_b64, "ML-KEM-1024 seed")
-            .map_err(to_js_err)?,
-    );
-    Ok(encode_b64url(&ml_kem_1024_public_from_seed(&seed)))
-}
-
-/// Deterministically derive the 2592-byte ML-DSA-87 public key (unpadded base64url)
-/// from a 32-byte seed (unpadded base64url).
-#[cfg(feature = "wasm")]
-#[wasm_bindgen]
-pub fn wasm_ml_dsa_87_public_from_seed(seed_b64: &str) -> Result<String, JsValue> {
-    let seed = Zeroizing::new(
-        decode_b64url_exact::<ML_DSA_87_SEED_LEN>(seed_b64, "ML-DSA-87 seed")
-            .map_err(to_js_err)?,
-    );
-    Ok(encode_b64url(&ml_dsa_87_public_from_seed(&seed)))
 }
 
 // ---------------------------------------------------------------------------
@@ -2669,9 +3302,10 @@ mod tests {
             &login_sig
         ));
 
-        // 3. Recovery challenge
+        // 3. Recovery challenge (bound to new_auth_pk, new_pw_wrapped, AND canonical new_kdf!)
         let new_auth_pk_hash = hash_auth_pk(&pw_keys.auth_pk).unwrap();
         let new_pw_wrapped_hash = sha384(b"wrapped-slot-canonical");
+        let new_kdf_hash = hash_kdf_params(&params).unwrap();
         let rec_sig = sign_recovery_challenge(
             &rk_keys.recovery_sign_seed,
             origin,
@@ -2680,6 +3314,7 @@ mod tests {
             &nonce,
             &new_auth_pk_hash,
             &new_pw_wrapped_hash,
+            &new_kdf_hash,
         )
         .expect("sign recovery");
         assert!(verify_recovery_challenge(
@@ -2690,6 +3325,7 @@ mod tests {
             &nonce,
             &new_auth_pk_hash,
             &new_pw_wrapped_hash,
+            &new_kdf_hash,
             &rec_sig
         ));
         assert!(!verify_recovery_challenge(
@@ -2700,6 +3336,7 @@ mod tests {
             &nonce,
             &sha384(b"wrong-pk"),
             &new_pw_wrapped_hash,
+            &new_kdf_hash,
             &rec_sig
         ));
         assert!(!verify_recovery_challenge(
@@ -2710,6 +3347,23 @@ mod tests {
             &nonce,
             &new_auth_pk_hash,
             &sha384(b"wrong-wrapped"),
+            &new_kdf_hash,
+            &rec_sig
+        ));
+        // Codex M2: mutating new_kdf_sha384 MUST invalidate the recovery signature!
+        let mut alt_kdf = params.clone();
+        alt_kdf.t += 1;
+        let alt_kdf_hash = hash_kdf_params(&alt_kdf).unwrap();
+        assert_ne!(alt_kdf_hash, new_kdf_hash);
+        assert!(!verify_recovery_challenge(
+            &rk_keys.recovery_pk,
+            origin,
+            "usr_ch",
+            challenge_id,
+            &nonce,
+            &new_auth_pk_hash,
+            &new_pw_wrapped_hash,
+            &alt_kdf_hash,
             &rec_sig
         ));
     }
@@ -2791,6 +3445,7 @@ mod tests {
             rewrapped.new_pw_wrapped_keys.alg,
             rewrapped.new_pw_wrapped_keys.v
         );
+        let kdf2_json = serde_json::to_string(&rewrapped.new_kdf_params).unwrap();
         let rec_out_json = sign_recovery_challenge_json(
             &enrolled.recovery_key_display,
             "usr_rec",
@@ -2800,6 +3455,7 @@ mod tests {
             &nonce_b64,
             &rewrapped.new_auth_pk_b64,
             &reordered_wrapped_json,
+            &kdf2_json,
         )
         .expect("json recovery sign");
         let rec_out: SignedRecoveryOutput = serde_json::from_str(&rec_out_json).unwrap();
@@ -2807,6 +3463,7 @@ mod tests {
             rec_out.new_pw_wrapped_sha384_b64,
             rewrapped.new_pw_wrapped_sha384_b64
         );
+        assert_eq!(rec_out.new_kdf_sha384_b64, rewrapped.new_kdf_sha384_b64);
 
         let rec_pk = decode_b64url_vec(&enrolled.recovery_pk_b64, "rec_pk").unwrap();
         let rec_sig = decode_b64url_vec(&rec_out.signature_b64, "rec_sig").unwrap();
@@ -2819,11 +3476,34 @@ mod tests {
             &nonce,
             &hash_auth_pk(&new_auth_pk_bytes).unwrap(),
             &hash_wrapped_key_slot(&rewrapped.new_pw_wrapped_keys).unwrap(),
+            &hash_kdf_params(&rewrapped.new_kdf_params).unwrap(),
             &rec_sig
         ));
 
+        // Codex M2: password_change_payload_sha384 commits to new_kdf!
+        let pw_change_digest = password_change_payload_sha384(
+            &new_auth_pk_bytes,
+            &rewrapped.new_kdf_params,
+            &rewrapped.new_pw_wrapped_keys,
+        )
+        .unwrap();
+        assert_eq!(
+            encode_b64url(&pw_change_digest),
+            rewrapped.password_change_payload_sha384_b64
+        );
+        let mut tampered_kdf = rewrapped.new_kdf_params.clone();
+        tampered_kdf.salt_b64 = encode_b64url(&test_salt(0x83));
+        assert_ne!(
+            password_change_payload_sha384(
+                &new_auth_pk_bytes,
+                &tampered_kdf,
+                &rewrapped.new_pw_wrapped_keys,
+            )
+            .unwrap(),
+            pw_change_digest
+        );
+
         // New password unwraps to IDENTICAL underlying ML-KEM-1024 & ML-DSA-87 seeds!
-        let kdf2_json = serde_json::to_string(&rewrapped.new_kdf_params).unwrap();
         let pw_slot2_json = serde_json::to_string(&rewrapped.new_pw_wrapped_keys).unwrap();
         let unwrapped2_json = unwrap_user_keys_json(
             "brand-new-password",
@@ -3190,7 +3870,17 @@ mod tests {
             1
         )
         .is_err());
-        let rotated = generate_rotated_identity(
+        // Codex H2: empty recovery_salt_b64 MUST be rejected (never silently fall back to pw_salt)!
+        assert!(generate_rotated_identity(
+            "usr_rot",
+            "rot-pass-1",
+            &enrolled.recovery_key_display,
+            &enrolled.kdf_params,
+            "",
+            2
+        )
+        .is_err());
+        let (rotated, rotated_bundle) = generate_rotated_identity_with_bundle(
             "usr_rot",
             "rot-pass-1",
             &enrolled.recovery_key_display,
@@ -3202,6 +3892,109 @@ mod tests {
         assert_eq!(rotated.new_key_version, 2);
         assert_ne!(rotated.ml_kem_1024_pk_b64, enrolled.ml_kem_1024_pk_b64);
         assert_ne!(rotated.ml_dsa_87_pk_b64, enrolled.ml_dsa_87_pk_b64);
+
+        // Codex H4: raw 96-byte bundle verification and PK derivation without seed strings.
+        let raw_bundle = rotated_bundle.to_bytes();
+        assert!(verify_bundle_bytes_against_public_keys(
+            raw_bundle.as_slice(),
+            &rotated.ml_kem_1024_pk_b64,
+            &rotated.ml_dsa_87_pk_b64,
+        )
+        .unwrap());
+        assert!(!verify_bundle_bytes_against_public_keys(
+            raw_bundle.as_slice(),
+            &enrolled.ml_kem_1024_pk_b64,
+            &rotated.ml_dsa_87_pk_b64,
+        )
+        .unwrap());
+        assert_eq!(
+            derive_public_keys_from_bundle_bytes(raw_bundle.as_slice()).unwrap(),
+            (
+                rotated.ml_kem_1024_pk_b64.clone(),
+                rotated.ml_dsa_87_pk_b64.clone()
+            )
+        );
+
+        // Codex H2: rotate_identity recovery-key proof-of-possession round-trip & mismatch checks.
+        let payload_sha384 =
+            decode_b64url_exact::<SHA384_LEN>(&rotated.payload_sha384_b64, "payload_sha384")
+                .unwrap();
+        assert_eq!(
+            payload_sha384,
+            rotate_identity_payload_sha384(
+                2,
+                &decode_b64url_vec(&rotated.ml_kem_1024_pk_b64, "kem").unwrap(),
+                &decode_b64url_vec(&rotated.ml_dsa_87_pk_b64, "dsa").unwrap(),
+                &rotated.pw_wrapped_keys,
+                &rotated.recovery_wrapped_keys,
+            )
+            .unwrap()
+        );
+        let rot_rk_sig = sign_rotate_identity_recovery_proof(
+            &enrolled.recovery_key_display,
+            "usr_rot",
+            &enrolled.kdf_params.salt_b64,
+            "https://os.local",
+            "ch_rot_1",
+            &nonce,
+            &payload_sha384,
+        )
+        .expect("sign rotate recovery proof");
+        assert!(verify_rotate_identity_recovery_proof(
+            &rk_pk,
+            "https://os.local",
+            "usr_rot",
+            "ch_rot_1",
+            &nonce,
+            &payload_sha384,
+            &rot_rk_sig,
+        ));
+        assert!(!verify_rotate_identity_recovery_proof(
+            &auth_pk,
+            "https://os.local",
+            "usr_rot",
+            "ch_rot_1",
+            &nonce,
+            &payload_sha384,
+            &rot_rk_sig,
+        ));
+        assert!(!verify_rotate_identity_recovery_proof(
+            &rk_pk,
+            "https://os.local",
+            "usr_rot",
+            "ch_rot_1",
+            &nonce,
+            &sha384(b"tampered-rot"),
+            &rot_rk_sig,
+        ));
+        assert!(sign_rotate_identity_recovery_proof(
+            &enrolled.recovery_key_display,
+            "usr_rot",
+            "",
+            "https://os.local",
+            "ch_rot_1",
+            &nonce,
+            &payload_sha384,
+        )
+        .is_err());
+        let rot_rk_json = sign_rotate_identity_recovery_proof_json(
+            &enrolled.recovery_key_display,
+            "usr_rot",
+            &enrolled.kdf_params.salt_b64,
+            "https://os.local",
+            "ch_rot_1",
+            &nonce_b64,
+            &rotated.payload_sha384_b64,
+        )
+        .unwrap();
+        let parsed_rot_rk: SignedRotateIdentityRecoveryProofOutput =
+            serde_json::from_str(&rot_rk_json).unwrap();
+        assert_eq!(parsed_rot_rk.recovery_pk_b64, enrolled.recovery_pk_b64);
+        assert_eq!(
+            decode_b64url_vec(&parsed_rot_rk.signature_b64, "sig").unwrap(),
+            rot_rk_sig
+        );
+
         let pw_keys =
             derive_password_keys("rot-pass-1", "usr_rot", &enrolled.kdf_params).unwrap();
         let rk = parse_recovery_key(&enrolled.recovery_key_display).unwrap();
@@ -3227,5 +4020,6 @@ mod tests {
         )
         .expect("unwrap rotated rk");
         assert_eq!(b_pw, b_rk);
+        assert_eq!(b_pw, rotated_bundle);
     }
 }

@@ -147,13 +147,10 @@ pub fn decode_ml_dsa_sig_b64(b64: &str) -> std::result::Result<Vec<u8>, String> 
 
 pub fn password_change_payload_sha384(
     new_auth_pk: &[u8],
+    new_kdf: &pqc_auth::KdfParams,
     new_pw_wrapped: &pqc_auth::WrappedKeySlot,
 ) -> std::result::Result<[u8; pqc_auth::SHA384_LEN], String> {
-    let slot_hash = pqc_auth::hash_wrapped_key_slot(new_pw_wrapped)?;
-    Ok(pqc_auth::sha384(&pqc_common::encode_fields(&[
-        new_auth_pk,
-        &slot_hash,
-    ])))
+    pqc_auth::password_change_payload_sha384(new_auth_pk, new_kdf, new_pw_wrapped)
 }
 
 pub fn rotate_identity_payload_sha384(
@@ -163,15 +160,13 @@ pub fn rotate_identity_payload_sha384(
     pw_wrapped: &pqc_auth::WrappedKeySlot,
     recovery_wrapped: &pqc_auth::WrappedKeySlot,
 ) -> std::result::Result<[u8; pqc_auth::SHA384_LEN], String> {
-    let pw_hash = pqc_auth::hash_wrapped_key_slot(pw_wrapped)?;
-    let rec_hash = pqc_auth::hash_wrapped_key_slot(recovery_wrapped)?;
-    Ok(pqc_auth::sha384(&pqc_common::encode_fields(&[
-        &new_key_version.to_be_bytes(),
+    pqc_auth::rotate_identity_payload_sha384(
+        new_key_version,
         ml_kem_1024_pk,
         ml_dsa_87_pk,
-        &pw_hash,
-        &rec_hash,
-    ])))
+        pw_wrapped,
+        recovery_wrapped,
+    )
 }
 pub fn random_token() -> String {
     #[cfg(target_arch = "wasm32")]

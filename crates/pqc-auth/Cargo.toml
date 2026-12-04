@@ -10,7 +10,7 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = ["wasm"]
-wasm = ["dep:wasm-bindgen"]
+wasm = ["dep:wasm-bindgen", "dep:js-sys"]
 fast-test-kdf = []
 
 [dependencies]
@@ -25,6 +25,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.11"
 subtle = "2.6"
+js-sys = { workspace = true, optional = true }
 wasm-bindgen = { workspace = true, optional = true }
 zeroize = { version = "1.9", features = ["derive"] }
 

@@ -2183,9 +2183,10 @@ pub(crate) fn cloud_auth_recover_commit_db(
     let Ok(req) = serde_json::from_value::<RecoverCommitReq>(body) else {
         return Reply::error("Invalid recovery commit request", 400);
     };
-    if let Err(e) = pqc_auth::validate_kdf_params(&req.new_kdf) {
-        return Reply::error(&e, 400);
-    }
+    let new_kdf_sha384 = match pqc_auth::hash_kdf_params(&req.new_kdf) {
+        Ok(h) => h,
+        Err(e) => return Reply::error(&e, 400),
+    };
     let new_auth_pk = match auth::decode_b64url_exact::<{ pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN }>(
         &req.new_auth_pk_b64,
         "new_auth_pk",
@@ -2254,6 +2255,7 @@ pub(crate) fn cloud_auth_recover_commit_db(
         &nonce_bytes,
         &new_auth_pk_sha384,
         &new_pw_wrapped_sha384,
+        &new_kdf_sha384,
         &sig_bytes,
     ) {
         return Reply::error("Invalid recovery commit signature", 401).keep();
@@ -2330,7 +2332,8 @@ pub(crate) fn cloud_auth_password_db(
         Ok(pk) => pk,
         Err(e) => return Reply::error(&e, 400),
     };
-    let payload_sha384 = match auth::password_change_payload_sha384(&new_auth_pk, &req.new_pw_wrapped_keys) {
+    let payload_sha384 =
+        match auth::password_change_payload_sha384(&new_auth_pk, &req.new_kdf, &req.new_pw_wrapped_keys) {
         Ok(h) => h,
         Err(e) => return Reply::error(&e, 400),
     };
@@ -3330,9 +3333,12 @@ mod cloud_auth_pqc_tests {
         )
         .unwrap();
         let new_auth_pk = URL_SAFE_NO_PAD.decode(&rewrapped.new_auth_pk_b64).unwrap();
-        let payload_hash =
-            auth::password_change_payload_sha384(&new_auth_pk, &rewrapped.new_pw_wrapped_keys)
-                .unwrap();
+        let payload_hash = auth::password_change_payload_sha384(
+            &new_auth_pk,
+            &rewrapped.new_kdf_params,
+            &rewrapped.new_pw_wrapped_keys,
+        )
+        .unwrap();
         let cp_ch = cloud_auth_challenge_db(
             &mut db,
             Some(&sess_key),
@@ -3521,6 +3527,7 @@ mod cloud_auth_pqc_tests {
                 .unwrap();
         let new_slot_hash =
             pqc_auth::hash_wrapped_key_slot(&rec_rewrap.new_pw_wrapped_keys).unwrap();
+        let new_kdf_hash = pqc_auth::hash_kdf_params(&rec_rewrap.new_kdf_params).unwrap();
         let commit_sig = pqc_auth::sign_recovery_challenge(
             &rk_keys.recovery_sign_seed,
             ORIGIN,
@@ -3529,6 +3536,7 @@ mod cloud_auth_pqc_tests {
             &next_nonce,
             &new_pk_hash,
             &new_slot_hash,
+            &new_kdf_hash,
         )
         .unwrap();
         let committed = cloud_auth_recover_commit_db(

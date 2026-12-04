@@ -3851,6 +3851,7 @@ dependencies = [
  "argon2",
  "base64 0.23.1",
  "getrandom",
+ "js-sys",
  "ml-dsa",
  "ml-kem",
  "pqc-common",
