@@ -112,6 +112,7 @@ if (webOnly) {
     'pkg/frontend.js', 'pkg/frontend_bg.wasm', 'client_kernel.js', 'client_kernel_bg.wasm',
     'pqc-verify.js', 'pqc_verify_bg.wasm',
     'pqc-auth.js', 'pqc_auth_bg.wasm',
+    'pqc-tunnel.js', 'pqc_tunnel_bg.wasm',
     'usr/bin/early_init.wasm', ...systemAssets.flatMap(asset => [asset.slice(1), asset.slice(1) + '.rv1']),
     ...previews.flatMap(([, , bins]) => bins.flatMap(bin => [bin + '.js', bin + '_bg.wasm'])),
   ];
@@ -206,6 +207,15 @@ if (webOnly) {
     throw new Error(`wasm-opt failed on pqc_auth_bg.wasm (status ${pqcAuthWasmOpt.status})`);
   }
   await rename(join(out, 'pqc_auth.js'), join(out, 'pqc-auth.js'));
+  run('cargo', ['build', '--locked', '-p', 'pqc-tunnel', '--target', 'wasm32-unknown-unknown', '--profile', 'size', '--features', 'wasm']);
+  run('wasm-bindgen', ['--target', 'web', '--no-typescript', '--out-dir', out, '--out-name', 'pqc_tunnel', join(target, 'wasm32-unknown-unknown/size/pqc_tunnel.wasm')]);
+  const pqcTunnelWasmPath = join(out, 'pqc_tunnel_bg.wasm');
+  const pqcTunnelWasmOpt = spawnSync('wasm-opt', ['-Oz', '-o', pqcTunnelWasmPath, pqcTunnelWasmPath], { stdio: 'inherit' });
+  if (pqcTunnelWasmOpt.error && pqcTunnelWasmOpt.error.code !== 'ENOENT') throw pqcTunnelWasmOpt.error;
+  if (!pqcTunnelWasmOpt.error && pqcTunnelWasmOpt.status !== 0) {
+    throw new Error(`wasm-opt failed on pqc_tunnel_bg.wasm (status ${pqcTunnelWasmOpt.status})`);
+  }
+  await rename(join(out, 'pqc_tunnel.js'), join(out, 'pqc-tunnel.js'));
 
   const { default: binaryen } = await import('binaryen');
   for (const asset of systemAssets) {
@@ -240,6 +250,16 @@ const pqcAuthDefine = {
   __OS_PQC_AUTH_WASM_V__: JSON.stringify(pqcAuthWasmV),
   __OS_PQC_AUTH_JS_SHA384__: JSON.stringify(pqcAuthJsSha384),
   __OS_PQC_AUTH_WASM_SHA384__: JSON.stringify(pqcAuthWasmSha384),
+};
+const pqcTunnelJsSha384 = await fileSha384('pqc-tunnel.js');
+const pqcTunnelWasmSha384 = await fileSha384('pqc_tunnel_bg.wasm');
+const pqcTunnelJsV = pqcTunnelJsSha384.slice(0, 16);
+const pqcTunnelWasmV = pqcTunnelWasmSha384.slice(0, 16);
+const pqcTunnelDefine = {
+  __OS_PQC_TUNNEL_JS_V__: JSON.stringify(pqcTunnelJsV),
+  __OS_PQC_TUNNEL_WASM_V__: JSON.stringify(pqcTunnelWasmV),
+  __OS_PQC_TUNNEL_JS_SHA384__: JSON.stringify(pqcTunnelJsSha384),
+  __OS_PQC_TUNNEL_WASM_SHA384__: JSON.stringify(pqcTunnelWasmSha384),
 };
 // The WASI engine's process, a Worker of its own (web/wasi/process.js), and /usr/bin's binary:
 // uutils' coreutils, built for wasm32-wasip1 (rustup target add wasm32-wasip1).
@@ -284,7 +304,7 @@ await build({ absWorkingDir: root, entryPoints: { 'kubelet-agent': 'web/kernel/k
 await build({ absWorkingDir: root, entryPoints: { 'netd-host': 'web/kernel/netd-host.js' }, external: ['node:*'], bundle: true, format: 'esm', outdir: out, minify: true });
 await build({ absWorkingDir: root, entryPoints: { 'ws-host': 'web/kernel/ws-host.js' }, external: ['node:*'], bundle: true, format: 'esm', outdir: out, minify: true });
 const wsHostV = await fileVersion('ws-host.js');
-await build({ absWorkingDir: root, entryPoints: { 'overlay-transport': 'web/kernel/overlay-transport.js' }, external: ['node:*'], bundle: true, format: 'esm', outdir: out, minify: true });
+await build({ absWorkingDir: root, entryPoints: { 'overlay-transport': 'web/kernel/overlay-transport.js' }, external: ['node:*'], bundle: true, format: 'esm', outdir: out, minify: true, define: pqcTunnelDefine });
 // Digest the actual sidecars in both full and web-only builds.
 const transformedDigests = {};
 for (const asset of systemAssets) {
@@ -373,6 +393,7 @@ await build({
     __OS_BUILD_TRANSFORMED__: JSON.stringify(transformed),
     __OS_WASI_PROCESS_V__: JSON.stringify(wasiProcessV),
     ...pqcVerifyDefine,
+    ...pqcTunnelDefine,
   },
 });
 const executorHostV = await fileVersion('executor-host.js');
@@ -397,6 +418,7 @@ await build({
     'import.meta.url': 'self.location.href',
     ...pqcVerifyDefine,
     ...pqcAuthDefine,
+    ...pqcTunnelDefine,
   },
 });
 await build({
@@ -418,6 +440,7 @@ const pageWorkerDefine = {
   __OS_VAULT_WORKER_V__: JSON.stringify(vaultWorkerV),
   ...pqcVerifyDefine,
   ...pqcAuthDefine,
+  ...pqcTunnelDefine,
 };
 await build({ absWorkingDir: root, entryPoints: { bridge: 'web/app.js' },
   splitting: true,

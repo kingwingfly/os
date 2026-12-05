@@ -19,7 +19,7 @@ watch_dir = [
   "crates/core/src", "crates/cowtree/src", "crates/gui-proto/src",
   "crates/image/src", "crates/kernel/src", "crates/luks2/src",
   "crates/net-policy/src", "crates/oci/src", "crates/pqc-auth/src",
-  "crates/pqc-common/src", "crates/pqc-verify/src", "crates/sha256/src",
+  "crates/pqc-common/src", "crates/pqc-tunnel/src", "crates/pqc-verify/src", "crates/sha256/src",
   "crates/vfs/src", "crates/worker/src",
 ]
 

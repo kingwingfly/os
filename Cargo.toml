@@ -1,8 +1,9 @@
 [workspace]
-members = ["crates/conformance", "crates/vfs", "crates/cowtree", "crates/cowfs", "crates/luks2", "crates/cluster-state", "crates/cloud-iam", "crates/sha256", "crates/pqc-common", "crates/pqc-verify", "crates/pqc-auth", "crates/oci", "crates/net-policy", "crates/gui-proto", "crates/task-sdk", "crates/local-helper", "crates/image", "xtask", "crates/abi", "crates/services", "crates/posix", "crates/utilities", "crates/kernel", "crates/userland", "crates/core", "crates/worker", "crates/frontend", "crates/preview", "crates/jobs", "crates/client-kernel", "crates/os-native", "crates/os-nbd", "crates/os-csi", "crates/os-cni", "crates/containerd-shim-os"]
+members = ["crates/conformance", "crates/vfs", "crates/cowtree", "crates/cowfs", "crates/luks2", "crates/cluster-state", "crates/cloud-iam", "crates/sha256", "crates/pqc-common", "crates/pqc-verify", "crates/pqc-auth", "crates/pqc-tunnel", "crates/oci", "crates/net-policy", "crates/gui-proto", "crates/task-sdk", "crates/local-helper", "crates/image", "xtask", "crates/abi", "crates/services", "crates/posix", "crates/utilities", "crates/kernel", "crates/userland", "crates/core", "crates/worker", "crates/frontend", "crates/preview", "crates/jobs", "crates/client-kernel", "crates/os-native", "crates/os-nbd", "crates/os-csi", "crates/os-cni", "crates/containerd-shim-os"]
 resolver = "2"
 
 [workspace.dependencies]
+pqc-tunnel = { path = "crates/pqc-tunnel" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 wasm-bindgen = "=0.2.130"
@@ -61,6 +62,8 @@ opt-level = 3
 [profile.dev.package.shake]
 opt-level = 3
 [profile.dev.package.keccak]
+opt-level = 3
+[profile.dev.package.pqc-tunnel]
 opt-level = 3
 
 # The Mermaid preview worker, the most Rust code the terminal loads: built for size, it takes a

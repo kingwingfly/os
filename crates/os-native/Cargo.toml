@@ -30,6 +30,7 @@ os-kernel = { path = "../kernel" }
 os-nbd = { path = "../os-nbd" }
 os-task-sdk = { path = "../task-sdk" }
 pqc-common = { path = "../pqc-common" }
+pqc-tunnel.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11"

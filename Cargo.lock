@@ -3291,6 +3291,7 @@ dependencies = [
  "os-task-sdk",
  "os-vfs",
  "pqc-common",
+ "pqc-tunnel",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -3869,6 +3870,25 @@ version = "0.1.0"
 dependencies = [
  "hkdf",
  "sha2 0.11.1",
+]
+
+[[package]]
+name = "pqc-tunnel"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "argon2",
+ "base64 0.23.1",
+ "getrandom",
+ "hmac",
+ "js-sys",
+ "ml-dsa",
+ "ml-kem",
+ "pqc-common",
+ "sha2 0.11.1",
+ "subtle",
+ "wasm-bindgen",
+ "zeroize",
 ]
 
 [[package]]
