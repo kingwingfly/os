@@ -1465,8 +1465,8 @@ pub async fn handle(
                 });
             }
             Method::Post => {
-                let bytes = req.bytes().await.unwrap_or_default();
-                let parsed = match crate::api::parse_create_pat_req(&bytes) {
+                let raw = req.text().await;
+                let parsed = match crate::api::parse_create_pat_body_result(raw) {
                     Ok(v) => v,
                     Err(r) => return Ok(r),
                 };

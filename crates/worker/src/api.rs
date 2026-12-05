@@ -549,8 +549,8 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
             })
         }
         (Method::Post, "/api/cloud-auth/unlock-share") => {
-            let raw = req.bytes().await.unwrap_or_default();
-            let create = match parse_unlock_share_post_req(&raw) {
+            let raw = req.text().await;
+            let create = match parse_unlock_share_body_result(raw) {
                 Ok(c) => c,
                 Err(r) => return Ok(r),
             };
@@ -675,8 +675,8 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
         (Method::Post, "/api/cloud-auth/pats") => {
             let proc_token = req.headers().get("X-Process-Token")?;
             let auth_hdr = req.headers().get("Authorization")?;
-            let raw = req.bytes().await.unwrap_or_default();
-            let req_body = match parse_create_pat_req(&raw) {
+            let raw = req.text().await;
+            let req_body = match parse_create_pat_body_result(raw) {
                 Ok(v) => v,
                 Err(r) => return Ok(r),
             };
@@ -1269,20 +1269,13 @@ pub(crate) fn ensure_user_pqc_row(db: &mut Db, uid: u32) -> crate::db::UserPqcKe
         .expect("newly initialized keyless user_pqc_keys row must exist")
 }
 
-/// Persisted recovery salt for an enrolled user (returns `None` for keyless accounts).
+/// Persisted recovery salt for an enrolled user (returns `None` for keyless accounts or
+/// when no explicit `recovery_salt_b64` is persisted — NEVER falls back to password KDF salt, H2).
 pub(crate) fn effective_recovery_salt_b64(pqc: &crate::db::UserPqcKeys) -> Option<String> {
     if pqc.keyless {
         return None;
     }
-    pqc.recovery_salt_b64
-        .clone()
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            pqc.kdf_json
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<pqc_auth::KdfParams>(s).ok())
-                .map(|k| k.salt_b64)
-        })
+    pqc.recovery_salt_b64.clone().filter(|s| !s.is_empty())
 }
 
 fn open_wrapped_slot(
@@ -1484,12 +1477,13 @@ pub(crate) fn cloud_auth_challenge_db(
         && pqc.auth_pk_b64.is_some()
         && let Some(ref kdf_raw) = pqc.kdf_json
         && let Ok(mut kdf) = serde_json::from_str::<pqc_auth::KdfParams>(kdf_raw)
+        && (req.purpose != "recovery"
+            || (pqc.recovery_pk_b64.is_some() && effective_recovery_salt_b64(&pqc).is_some()))
     {
         if req.purpose == "recovery"
-            && let Some(ref rec_salt) = pqc.recovery_salt_b64
-            && !rec_salt.is_empty()
+            && let Some(rec_salt) = effective_recovery_salt_b64(&pqc)
         {
-            kdf.salt_b64 = rec_salt.clone();
+            kdf.salt_b64 = rec_salt;
         }
         db.create_auth_challenge(
             &crate::db::AuthChallenge {
@@ -1518,7 +1512,7 @@ pub(crate) fn cloud_auth_challenge_db(
     // Anti-enumeration synthetic challenge for unknown, locked, or keyless accounts.
     // Prune expired rows without inserting synthetic rows into `auth_challenges`.
     db.prune_expired_challenges(now);
-    let (user_id, kdf) = auth::synthetic_challenge_params(fake_salt_secret, &username);
+    let (user_id, kdf) = auth::synthetic_challenge_params(fake_salt_secret, &username, &req.purpose);
     Reply::ok(json!({
         "user_id": user_id,
         "kdf": kdf,
@@ -1649,7 +1643,8 @@ pub(crate) fn cloud_auth_login_db(
         let Ok(auth_pk) =
             auth::decode_b64url_exact::<{ pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN }>(auth_pk_b64, "auth_pk")
         else {
-            return Reply::error("Stored auth public key is corrupt", 500).keep();
+            // Never distinguish corrupt stored verification key before proof succeeds (M8).
+            return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
         };
         if !pqc_auth::verify_login_challenge(
             &auth_pk,
@@ -1677,7 +1672,9 @@ pub(crate) fn cloud_auth_login_db(
             Ok(w) => w,
             Err(r) => return r.keep(),
         };
-        let recovery_salt_b64 = effective_recovery_salt_b64(&pqc);
+        let Some(recovery_salt_b64) = effective_recovery_salt_b64(&pqc) else {
+            return storage_integrity_error("missing persisted recovery_salt_b64").keep();
+        };
         let (mut reply_body, token) = auth::renew_or_issue(db, existing_token, key, user.id);
         // Do NOT auto-mint a server unlock_share during login (H6).
         if let Some(obj) = reply_body.as_object_mut() {
@@ -1694,13 +1691,29 @@ pub(crate) fn cloud_auth_login_db(
         return Reply::ok(reply_body).cookie(auth::cookie(https, &token, auth::TTL));
     }
 
-    // Elevated sudo or root switch path. If a sudo challenge was consumed above, persist its
-    // consumption independently of switch failure while reverting any temporary sudo_until bump (M1).
+    // Elevated sudo or privileged root switch path (M1): if a `challenge_id` was submitted
+    // on the root switch bypass path (and not already consumed by sudo above), ALWAYS burn it
+    // persistently so submitted signed challenges can never remain valid until expiry.
+    let mut consumed_bypass_challenge = consumed_sudo_challenge;
+    if !consumed_sudo_challenge
+        && let Some(ch_id) = login
+            .challenge_id
+            .as_deref()
+            .filter(|s| !s.is_empty() && s.len() <= 96)
+        && db.consume_auth_challenge(ch_id, now).is_some()
+    {
+        consumed_bypass_challenge = true;
+    }
+
+    // If any challenge was consumed above, persist its consumption independently of switch
+    // failure while reverting any temporary sudo_until bump (M1).
     let fail_switch = |db: &mut Db, msg: &str, status: u16| -> Reply {
         if consumed_sudo_challenge {
             if let (Some(k), Some(prev)) = (key, &prev_sess) {
                 db.set_session(k, prev);
             }
+            Reply::error(msg, status).keep()
+        } else if consumed_bypass_challenge {
             Reply::error(msg, status).keep()
         } else {
             Reply::error(msg, status)
@@ -2138,22 +2151,37 @@ pub(crate) fn cloud_auth_enroll_vault_db(
     }))
 }
 
+pub(crate) fn parse_unlock_share_body_result<E>(
+    raw: std::result::Result<String, E>,
+) -> std::result::Result<bool, Reply> {
+    let Ok(body) = raw else {
+        return Err(Reply::error(
+            "Failed to read unlock-share request body",
+            400,
+        ));
+    };
+    parse_unlock_share_post_req(body.as_bytes())
+}
+
 pub(crate) fn parse_unlock_share_post_req(raw: &[u8]) -> std::result::Result<bool, Reply> {
-    if raw.iter().all(u8::is_ascii_whitespace) {
-        return Ok(true);
-    }
-    fn default_true() -> bool {
-        true
-    }
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct UnlockShareReq {
-        #[serde(default = "default_true")]
         create: bool,
     }
-    serde_json::from_slice::<UnlockShareReq>(raw)
-        .map(|r| r.create)
-        .map_err(|_| Reply::error("Invalid unlock-share request", 400))
+    let parsed = serde_json::from_slice::<UnlockShareReq>(raw).map_err(|_| {
+        Reply::error(
+            "Invalid unlock-share request (expected JSON {\"create\": true})",
+            400,
+        )
+    })?;
+    if !parsed.create {
+        return Err(Reply::error(
+            "Unlock-share POST requires explicit {\"create\": true}",
+            400,
+        ));
+    }
+    Ok(true)
 }
 
 pub(crate) fn cloud_auth_unlock_share_get_db(
@@ -2286,7 +2314,8 @@ pub(crate) fn cloud_auth_recover_unlock_db(
     let Ok(rec_pk) =
         auth::decode_b64url_exact::<{ pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN }>(rec_pk_b64, "recovery_pk")
     else {
-        return Reply::error("Stored recovery public key is corrupt", 500).keep();
+        // Never distinguish corrupt stored verification key before proof succeeds (M8).
+        return Reply::error(AUTH_RECOVER_UNLOCK_FAILED_MSG, 401).keep();
     };
     let empty_hash = pqc_auth::sha384(b"");
     if !pqc_auth::verify_reauth_challenge(
@@ -2424,7 +2453,8 @@ pub(crate) fn cloud_auth_recover_commit_db(
     let Ok(rec_pk) =
         auth::decode_b64url_exact::<{ pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN }>(rec_pk_b64, "recovery_pk")
     else {
-        return Reply::error("Stored recovery public key is corrupt", 500).keep();
+        // Never distinguish corrupt stored verification key before proof succeeds (M8).
+        return Reply::error(AUTH_RECOVER_COMMIT_FAILED_MSG, 401).keep();
     };
     if !pqc_auth::verify_recovery_challenge(
         &rec_pk,
@@ -2438,6 +2468,10 @@ pub(crate) fn cloud_auth_recover_commit_db(
         &sig_bytes,
     ) {
         return Reply::error(AUTH_RECOVER_COMMIT_FAILED_MSG, 401).keep();
+    }
+    // Require explicit persisted `recovery_salt_b64` — NEVER infer from `kdf_json` (H2).
+    if effective_recovery_salt_b64(&pqc).is_none() {
+        return storage_integrity_error("missing persisted recovery_salt_b64").keep();
     }
     let Ok(new_kdf_json) = serde_json::to_string(&req.new_kdf) else {
         return Reply::error("Failed to serialize KDF params", 500).keep();
@@ -2453,14 +2487,6 @@ pub(crate) fn cloud_auth_recover_commit_db(
     ) else {
         return Reply::error("Failed to seal new password key slot", 500).keep();
     };
-    // Preserve `recovery_salt_b64` so the user's recovery key continues working across resets!
-    if pqc.recovery_salt_b64.is_none() {
-        pqc.recovery_salt_b64 = pqc
-            .kdf_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<pqc_auth::KdfParams>(s).ok())
-            .map(|k| k.salt_b64);
-    }
     pqc.kdf_json = Some(new_kdf_json);
     pqc.auth_pk_b64 = Some(req.new_auth_pk_b64);
     pqc.pw_wrapped_at_rest = Some(new_pw_sealed);
@@ -2577,6 +2603,10 @@ pub(crate) fn cloud_auth_password_db(
     ) {
         return Reply::error("Invalid reauth signature", 401).keep();
     }
+    // Require explicit persisted `recovery_salt_b64` — NEVER infer from `kdf_json` (H2).
+    let Some(recovery_salt_b64) = effective_recovery_salt_b64(&pqc) else {
+        return storage_integrity_error("missing persisted recovery_salt_b64").keep();
+    };
     let Ok(new_kdf_json) = serde_json::to_string(&req.new_kdf) else {
         return Reply::error("Failed to serialize KDF params", 500).keep();
     };
@@ -2591,14 +2621,6 @@ pub(crate) fn cloud_auth_password_db(
     ) else {
         return Reply::error("Failed to seal password key slot", 500).keep();
     };
-    if pqc.recovery_salt_b64.is_none() {
-        pqc.recovery_salt_b64 = pqc
-            .kdf_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<pqc_auth::KdfParams>(s).ok())
-            .map(|k| k.salt_b64);
-    }
-    let recovery_salt_b64 = effective_recovery_salt_b64(&pqc);
     pqc.kdf_json = Some(new_kdf_json);
     pqc.auth_pk_b64 = Some(req.new_auth_pk_b64);
     pqc.pw_wrapped_at_rest = Some(new_pw_sealed);
@@ -2772,6 +2794,10 @@ pub(crate) fn cloud_auth_rotate_identity_db(
     ) {
         return Reply::error("Invalid recovery proof signature", 401).keep();
     }
+    // Require explicit persisted `recovery_salt_b64` — fail closed and NEVER infer from `kdf_json` (H2).
+    let Some(recovery_salt_b64) = effective_recovery_salt_b64(&pqc) else {
+        return storage_integrity_error("missing persisted recovery_salt_b64").keep();
+    };
     let Ok(pw_json) = serde_json::to_vec(&req.pw_wrapped_keys) else {
         return Reply::error("Failed to serialize password slot", 500).keep();
     };
@@ -2794,10 +2820,6 @@ pub(crate) fn cloud_auth_rotate_identity_db(
     ) else {
         return Reply::error("Failed to seal recovery key slot", 500).keep();
     };
-    if pqc.recovery_salt_b64.is_none() {
-        pqc.recovery_salt_b64 = effective_recovery_salt_b64(&pqc);
-    }
-    let recovery_salt_b64 = effective_recovery_salt_b64(&pqc);
     pqc.key_version = expected_next_ver;
     pqc.ml_kem_1024_pk_b64 = Some(req.ml_kem_1024_pk_b64.clone());
     pqc.ml_dsa_87_pk_b64 = Some(req.ml_dsa_87_pk_b64.clone());
@@ -2975,15 +2997,26 @@ pub(crate) fn pat_revoke_reply(
     }
 }
 
+pub(crate) fn parse_create_pat_body_result<E>(
+    raw: std::result::Result<String, E>,
+) -> std::result::Result<os_cloud_iam::identity::CreatePatReq, Reply> {
+    let Ok(body) = raw else {
+        return Err(Reply::error(
+            "Failed to read personal access token request body",
+            400,
+        ));
+    };
+    parse_create_pat_req(body.as_bytes())
+}
+
 pub(crate) fn parse_create_pat_req(
     bytes: &[u8],
 ) -> std::result::Result<os_cloud_iam::identity::CreatePatReq, Reply> {
     if bytes.iter().all(u8::is_ascii_whitespace) {
-        return Ok(os_cloud_iam::identity::CreatePatReq {
-            label: String::new(),
-            ttl_secs: None,
-            scope: None,
-        });
+        return Err(Reply::error(
+            "Invalid personal access token request (JSON body required)",
+            400,
+        ));
     }
     serde_json::from_slice::<os_cloud_iam::identity::CreatePatReq>(bytes)
         .map_err(|_| Reply::error("Invalid personal access token request", 400))
@@ -3512,11 +3545,24 @@ mod cloud_auth_pqc_tests {
         assert_eq!(us_before.status, 404);
         assert!(db.session_unlock_share(&sess_key, auth::now()).is_none());
 
-        assert_eq!(parse_unlock_share_post_req(b"").ok(), Some(true));
-        assert_eq!(parse_unlock_share_post_req(b"{}").ok(), Some(true));
+        assert!(matches!(parse_unlock_share_post_req(b""), Err(r) if r.status == 400));
+        assert!(matches!(parse_unlock_share_post_req(b"{}"), Err(r) if r.status == 400));
+        assert!(matches!(parse_unlock_share_post_req(br#"{"create":false}"#), Err(r) if r.status == 400));
         assert_eq!(parse_unlock_share_post_req(br#"{"create":true}"#).ok(), Some(true));
-        assert_eq!(parse_unlock_share_post_req(br#"{"create":false}"#).ok(), Some(false));
         assert!(matches!(parse_unlock_share_post_req(br#"{"bogus":1}"#), Err(r) if r.status == 400));
+        assert!(matches!(
+            parse_unlock_share_body_result::<&str>(Err("stream read error")),
+            Err(r) if r.status == 400
+        ));
+        assert!(matches!(
+            parse_create_pat_body_result::<&str>(Err("stream read error")),
+            Err(r) if r.status == 400
+        ));
+        assert!(matches!(
+            parse_create_pat_body_result::<&str>(Ok(String::new())),
+            Err(r) if r.status == 400
+        ));
+        assert!(parse_create_pat_body_result::<&str>(Ok(r#"{"label":"ci"}"#.into())).is_ok());
 
         let us1 = cloud_auth_unlock_share_post_db(&mut db, Some(&sess_key), SESSION_SECRET, true);
         assert_eq!(us1.status, 200);
@@ -4755,5 +4801,343 @@ mod cloud_auth_pqc_tests {
         let st_wrong_secret = cloud_auth_status_db(&mut db, Some(&sess_key), "wrong-server-secret");
         assert_eq!(st_wrong_secret.status, 500);
         assert_eq!(st_wrong_secret.body["code"], json!("vault_storage_integrity_error"));
+    }
+
+    #[test]
+    fn h2_m1_m8_rereview_strict_recovery_salt_root_switch_burn_and_uniform_corrupt_key_401() {
+        let mut db = setup_db();
+        let fake_secret = auth::derive_fake_salt_secret(None, SESSION_SECRET);
+
+        // 1. H2: register & bootstrap-root MUST persist explicit non-empty `recovery_salt_b64` in SQLite.
+        let root_enroll = pqc_auth::generate_enrollment_with_params(
+            auth::ROOT_USER_ID,
+            "root-pass-h2",
+            test_kdf([0xA1; 32]),
+        )
+        .unwrap();
+        let boot = cloud_auth_bootstrap_root_db(
+            &mut db,
+            None,
+            ADMIN_PASSWORD,
+            SESSION_SECRET,
+            true,
+            json!({
+                "bootstrap_secret": ADMIN_PASSWORD,
+                "user_id": auth::ROOT_USER_ID,
+                "kdf": root_enroll.kdf_params,
+                "auth_pk_b64": root_enroll.auth_pk_b64,
+                "recovery_pk_b64": root_enroll.recovery_pk_b64,
+                "ml_kem_1024_pk_b64": root_enroll.ml_kem_1024_pk_b64,
+                "ml_dsa_87_pk_b64": root_enroll.ml_dsa_87_pk_b64,
+                "pw_wrapped_keys": root_enroll.pw_wrapped_keys,
+                "recovery_wrapped_keys": root_enroll.recovery_wrapped_keys,
+            }),
+        );
+        assert_eq!(boot.status, 200);
+        let root_sess = cookie_key_from_reply(&boot);
+        assert_eq!(
+            db.user_pqc_keys(0).unwrap().recovery_salt_b64.as_deref(),
+            Some(root_enroll.kdf_params.salt_b64.as_str())
+        );
+
+        let alice_uid = auth::new_user_id();
+        let alice_enroll = pqc_auth::generate_enrollment_with_params(
+            &alice_uid,
+            "alice-pass-h2",
+            test_kdf([0xA2; 32]),
+        )
+        .unwrap();
+        let reg = cloud_auth_register_db(
+            &mut db,
+            None,
+            SESSION_SECRET,
+            true,
+            json!({
+                "username": "aliceh2",
+                "user_id": alice_uid,
+                "kdf": alice_enroll.kdf_params,
+                "auth_pk_b64": alice_enroll.auth_pk_b64,
+                "recovery_pk_b64": alice_enroll.recovery_pk_b64,
+                "ml_kem_1024_pk_b64": alice_enroll.ml_kem_1024_pk_b64,
+                "ml_dsa_87_pk_b64": alice_enroll.ml_dsa_87_pk_b64,
+                "pw_wrapped_keys": alice_enroll.pw_wrapped_keys,
+                "recovery_wrapped_keys": alice_enroll.recovery_wrapped_keys,
+            }),
+        );
+        assert_eq!(reg.status, 201);
+        let alice_sess = cookie_key_from_reply(&reg);
+        let alice_posix = reg.body["uid"].as_u64().unwrap() as u32;
+        assert_eq!(
+            db.user_pqc_keys(alice_posix).unwrap().recovery_salt_b64.as_deref(),
+            Some(alice_enroll.kdf_params.salt_b64.as_str())
+        );
+
+        // 2. H2: Strip `recovery_salt_b64` from SQLite -> `effective_recovery_salt_b64` MUST return
+        //    `None` (never fall back to `kdf.salt_b64`), `/status` MUST fail closed with 500, and
+        //    `rotate-identity` MUST fail closed with 500 without writing an inferred salt back!
+        let orig_alice_pqc = db.user_pqc_keys(alice_posix).unwrap();
+        let mut missing_salt_pqc = orig_alice_pqc.clone();
+        missing_salt_pqc.recovery_salt_b64 = None;
+        db.set_user_pqc_keys(&missing_salt_pqc);
+        assert!(effective_recovery_salt_b64(&missing_salt_pqc).is_none());
+
+        let st_missing = cloud_auth_status_db(&mut db, Some(&alice_sess), SESSION_SECRET);
+        assert_eq!(st_missing.status, 500);
+        assert_eq!(st_missing.body["code"], json!("vault_storage_integrity_error"));
+
+        let rot_ch = cloud_auth_challenge_db(
+            &mut db,
+            Some(&alice_sess),
+            ORIGIN,
+            &fake_secret,
+            json!({ "purpose": "reauth", "action": "rotate_identity" }),
+        );
+        assert_eq!(rot_ch.status, 200);
+        assert_eq!(rot_ch.body["recovery_salt_b64"], Value::Null);
+        let rot_ch_id = rot_ch.body["challenge_id"].as_str().unwrap().to_owned();
+        let rot_nonce = URL_SAFE_NO_PAD
+            .decode(rot_ch.body["nonce_b64"].as_str().unwrap())
+            .unwrap();
+        let rotated = pqc_auth::generate_rotated_identity(
+            &alice_uid,
+            "alice-pass-h2",
+            &alice_enroll.recovery_key_display,
+            &alice_enroll.kdf_params,
+            &alice_enroll.kdf_params.salt_b64,
+            2,
+        )
+        .unwrap();
+        let payload_sha384: [u8; pqc_auth::SHA384_LEN] = URL_SAFE_NO_PAD
+            .decode(&rotated.payload_sha384_b64)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let alice_pw =
+            pqc_auth::derive_password_keys("alice-pass-h2", &alice_uid, &alice_enroll.kdf_params)
+                .unwrap();
+        let auth_sig = pqc_auth::sign_reauth_challenge(
+            &alice_pw.auth_sign_seed,
+            ORIGIN,
+            &alice_uid,
+            "rotate_identity",
+            &rot_ch_id,
+            &rot_nonce,
+            &payload_sha384,
+        )
+        .unwrap();
+        let rec_sig = pqc_auth::sign_rotate_identity_recovery_proof(
+            &alice_enroll.recovery_key_display,
+            &alice_uid,
+            &alice_enroll.kdf_params.salt_b64,
+            ORIGIN,
+            &rot_ch_id,
+            &rot_nonce,
+            &payload_sha384,
+        )
+        .unwrap();
+        let rot_fail = cloud_auth_rotate_identity_db(
+            &mut db,
+            Some(&alice_sess),
+            ORIGIN,
+            SESSION_SECRET,
+            true,
+            json!({
+                "challenge_id": rot_ch_id,
+                "signature_b64": URL_SAFE_NO_PAD.encode(&auth_sig),
+                "recovery_sig_b64": URL_SAFE_NO_PAD.encode(&rec_sig),
+                "new_key_version": 2u32,
+                "ml_kem_1024_pk_b64": rotated.ml_kem_1024_pk_b64,
+                "ml_dsa_87_pk_b64": rotated.ml_dsa_87_pk_b64,
+                "pw_wrapped_keys": rotated.pw_wrapped_keys,
+                "recovery_wrapped_keys": rotated.recovery_wrapped_keys,
+            }),
+        );
+        assert_eq!(rot_fail.status, 500);
+        assert_eq!(rot_fail.body["code"], json!("vault_storage_integrity_error"));
+        assert!(rot_fail.commit, "consumed rotation challenge must stay burned");
+        let after_rot_pqc = db.user_pqc_keys(alice_posix).unwrap();
+        assert_eq!(after_rot_pqc.key_version, 1, "failed rotation must not mutate key_version");
+        assert!(
+            after_rot_pqc.recovery_salt_b64.is_none(),
+            "failed rotation must NEVER write an inferred recovery_salt_b64 back to SQLite"
+        );
+        db.set_user_pqc_keys(&orig_alice_pqc);
+
+        // 3. M1: Privileged root switch path MUST ALWAYS burn any submitted `challenge_id`
+        //    persistently (both on successful switch AND on failed target switch)!
+        let ch_ok = cloud_auth_challenge_db(
+            &mut db,
+            None,
+            ORIGIN,
+            &fake_secret,
+            json!({ "username": "aliceh2" }),
+        );
+        let ch_ok_id = ch_ok.body["challenge_id"].as_str().unwrap().to_owned();
+        let ch_ok_nonce = URL_SAFE_NO_PAD
+            .decode(ch_ok.body["nonce_b64"].as_str().unwrap())
+            .unwrap();
+        let ch_ok_sig = pqc_auth::sign_login_challenge(
+            &alice_pw.auth_sign_seed,
+            ORIGIN,
+            &alice_uid,
+            &ch_ok_id,
+            &ch_ok_nonce,
+        )
+        .unwrap();
+        let ch_ok_sig_b64 = URL_SAFE_NO_PAD.encode(&ch_ok_sig);
+        let sw_ok = cloud_auth_login_db(
+            &mut db,
+            Some(&root_sess),
+            None,
+            ORIGIN,
+            SESSION_SECRET,
+            true,
+            json!({
+                "username": "aliceh2",
+                "switch": true,
+                "challenge_id": ch_ok_id,
+                "signature_b64": ch_ok_sig_b64,
+            }),
+        );
+        assert_eq!(sw_ok.status, 200);
+        assert!(sw_ok.commit);
+        // Replaying the submitted login challenge after root switch MUST fail 401!
+        let replay_after_sw = cloud_auth_login_db(
+            &mut db,
+            None,
+            None,
+            ORIGIN,
+            SESSION_SECRET,
+            true,
+            json!({
+                "username": "aliceh2",
+                "challenge_id": ch_ok_id,
+                "signature_b64": ch_ok_sig_b64,
+            }),
+        );
+        assert_eq!(replay_after_sw.status, 401);
+
+        // Failed privileged root switch (missing target) with submitted `challenge_id` ALSO burns persistently!
+        let (_, fresh_root_tok) = auth::issue(&mut db, None, 0);
+        let fresh_root_sess = auth::token_hash(&fresh_root_tok);
+        let ch_fail = cloud_auth_challenge_db(
+            &mut db,
+            None,
+            ORIGIN,
+            &fake_secret,
+            json!({ "username": "aliceh2" }),
+        );
+        let ch_fail_id = ch_fail.body["challenge_id"].as_str().unwrap().to_owned();
+        let sw_fail = cloud_auth_login_db(
+            &mut db,
+            Some(&fresh_root_sess),
+            None,
+            ORIGIN,
+            SESSION_SECRET,
+            true,
+            json!({
+                "username": "missing-target-user",
+                "switch": true,
+                "challenge_id": ch_fail_id,
+            }),
+        );
+        assert_eq!(sw_fail.status, 404);
+        assert!(sw_fail.commit, "burned challenge on failed root switch must commit");
+        assert!(db.consume_auth_challenge(&ch_fail_id, auth::now()).is_none());
+
+        // 4. M8: Synthetic login vs recovery challenges use distinct salts, and corrupt stored
+        //    `auth_pk_b64` / `recovery_pk_b64` returns uniform 401 (NEVER 500) pre-proof!
+        let synth_login = cloud_auth_challenge_db(
+            &mut db,
+            None,
+            ORIGIN,
+            &fake_secret,
+            json!({ "username": "nonexistent-m8", "purpose": "login" }),
+        );
+        let synth_rec = cloud_auth_challenge_db(
+            &mut db,
+            None,
+            ORIGIN,
+            &fake_secret,
+            json!({ "username": "nonexistent-m8", "purpose": "recovery" }),
+        );
+        assert_eq!(synth_login.body["user_id"], synth_rec.body["user_id"]);
+        assert_ne!(
+            synth_login.body["kdf"]["salt_b64"],
+            synth_rec.body["kdf"]["salt_b64"],
+            "synthetic login and recovery challenges must use distinct salts"
+        );
+
+        let mut corrupt_keys_pqc = orig_alice_pqc.clone();
+        corrupt_keys_pqc.auth_pk_b64 = Some("corrupt-not-2592-bytes".into());
+        corrupt_keys_pqc.recovery_pk_b64 = Some("corrupt-not-2592-bytes".into());
+        db.set_user_pqc_keys(&corrupt_keys_pqc);
+
+        let dummy_sig = URL_SAFE_NO_PAD.encode(vec![0xCDu8; pqc_auth::ML_DSA_87_SIGNATURE_LEN]);
+        let ch_corrupt_login = cloud_auth_challenge_db(
+            &mut db,
+            None,
+            ORIGIN,
+            &fake_secret,
+            json!({ "username": "aliceh2", "purpose": "login" }),
+        );
+        let corrupt_login_res = cloud_auth_login_db(
+            &mut db,
+            None,
+            None,
+            ORIGIN,
+            SESSION_SECRET,
+            true,
+            json!({
+                "username": "aliceh2",
+                "challenge_id": ch_corrupt_login.body["challenge_id"],
+                "signature_b64": dummy_sig,
+            }),
+        );
+        let unknown_login_res = cloud_auth_login_db(
+            &mut db,
+            None,
+            None,
+            ORIGIN,
+            SESSION_SECRET,
+            true,
+            json!({
+                "username": "nonexistent-m8",
+                "challenge_id": synth_login.body["challenge_id"],
+                "signature_b64": dummy_sig,
+            }),
+        );
+        assert_eq!(corrupt_login_res.status, 401);
+        assert_eq!(corrupt_login_res.body, unknown_login_res.body);
+
+        let ch_corrupt_rec = cloud_auth_challenge_db(
+            &mut db,
+            None,
+            ORIGIN,
+            &fake_secret,
+            json!({ "username": "aliceh2", "purpose": "recovery" }),
+        );
+        let corrupt_rec_res = cloud_auth_recover_unlock_db(
+            &mut db,
+            ORIGIN,
+            SESSION_SECRET,
+            json!({
+                "username": "aliceh2",
+                "challenge_id": ch_corrupt_rec.body["challenge_id"],
+                "signature_b64": dummy_sig,
+            }),
+        );
+        let unknown_rec_res = cloud_auth_recover_unlock_db(
+            &mut db,
+            ORIGIN,
+            SESSION_SECRET,
+            json!({
+                "username": "nonexistent-m8",
+                "challenge_id": synth_rec.body["challenge_id"],
+                "signature_b64": dummy_sig,
+            }),
+        );
+        assert_eq!(corrupt_rec_res.status, 401);
+        assert_eq!(corrupt_rec_res.body, unknown_rec_res.body);
     }
 }

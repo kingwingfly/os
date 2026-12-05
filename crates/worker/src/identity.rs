@@ -27,9 +27,10 @@ use os_cloud_iam::{
         WorkloadTokenExchangeReq, checked_sa_posix_uid, clamp_audit_detail, email_matches_domain,
         jwk_has_private_fields, jwt_alg_allowed, parse_json_no_dup_keys, parse_jwt_unverified,
         rsa_jwk_modulus_bits, sa_email_for, sa_id_for, sa_principal_for, sanitize_oidc_username,
-        select_jwks_candidates, valid_domain, valid_issuer_url, valid_subject_pattern,
-        valid_workload_provider_kind, validate_jwt_claims, validate_oidc_id_token_claims,
-        validate_public_static_jwks, workload_subject_matches,
+        select_jwks_candidates, valid_akp_ml_dsa_87_pub, valid_domain, valid_issuer_url,
+        valid_jwk_key_ops, valid_subject_pattern, valid_workload_provider_kind,
+        validate_jwt_claims, validate_oidc_id_token_claims, validate_public_static_jwks,
+        workload_subject_matches,
     },
 };
 use os_core::permissions::{GUEST, Id, Node, Store, User, is_guest_id};
@@ -106,13 +107,13 @@ fn verify_ml_dsa_87_jwk(jwk: &Value, signing_input: &str, sig_b64: &str) -> bool
     {
         return false;
     }
-    if let Some(ops) = jwk.get("key_ops") {
-        let Some(arr) = ops.as_array() else {
-            return false;
-        };
-        if !arr.iter().all(Value::is_string) || !arr.iter().any(|v| v.as_str() == Some("verify")) {
-            return false;
-        }
+    if let Some(ops) = jwk.get("key_ops")
+        && !valid_jwk_key_ops(ops, true)
+    {
+        return false;
+    }
+    if !valid_akp_ml_dsa_87_pub(jwk) {
+        return false;
     }
     let Some(pub_b64) = jwk.get("pub").and_then(Value::as_str) else {
         return false;
@@ -1904,6 +1905,36 @@ fn parse_impersonate_sa_req(bytes: &[u8]) -> std::result::Result<ImpersonateSaRe
         .map_err(|_| Reply::error("Invalid service account impersonation request", 400))
 }
 
+/// Revoke ALL browser sessions (including `sessions` rows, `unlock_share`, expiries, fds,
+/// session-scoped credentials, and `session_auth_meta`) bound to an OIDC provider ID inside the
+/// active DB transaction so revoked OIDC cookies immediately fail on ALL endpoints (PAT management,
+/// ordinary session lookup, unlock-share, etc.).
+fn revoke_oidc_provider_sessions(db: &mut Db, provider_id: &str) {
+    #[derive(Deserialize)]
+    struct SessionKeyRow {
+        session_key: String,
+    }
+    let session_keys = db.rows::<SessionKeyRow>(
+        "SELECT session_key FROM session_auth_meta WHERE provider = ?",
+        vec![text(provider_id)],
+    );
+    for row in &session_keys {
+        let session_ns = format!("session.{}", row.session_key);
+        let creds = db.rows::<Credential>(
+            "SELECT * FROM credentials WHERE ns = ?",
+            vec![text(&session_ns)],
+        );
+        for cred in creds {
+            db.revoke(&cred.ns, &cred.token);
+        }
+        db.delete_session(&row.session_key);
+    }
+    db.run(
+        "DELETE FROM session_auth_meta WHERE provider = ?",
+        vec![text(provider_id)],
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn upsert_org_oidc_provider_db(
     db: &mut Db,
@@ -1945,16 +1976,13 @@ fn upsert_org_oidc_provider_db(
 
     let id = if let Some(ref old) = existing {
         if trust_changed {
-            // Rotate provider ID so old user_oidc_links, SSO sessions, and synced group
-            // memberships can never survive a trust-domain / JWKS replacement.
+            // Rotate provider ID so old user_oidc_links, SSO sessions (including `sessions` rows),
+            // and synced group memberships can never survive a trust-domain / JWKS / RSA change.
             db.run(
                 "DELETE FROM user_oidc_links WHERE provider_scope = ?",
                 vec![text(&old.id)],
             );
-            db.run(
-                "DELETE FROM session_auth_meta WHERE provider = ?",
-                vec![text(&old.id)],
-            );
+            revoke_oidc_provider_sessions(db, &old.id);
             db.run(
                 "DELETE FROM org_group_members WHERE source_kind = 'oidc' AND provider_id = ?",
                 vec![text(&old.id)],
@@ -1972,10 +2000,7 @@ fn upsert_org_oidc_provider_db(
                 );
             }
             if enabled_changed && !enabled {
-                db.run(
-                    "DELETE FROM session_auth_meta WHERE provider = ?",
-                    vec![text(&old.id)],
-                );
+                revoke_oidc_provider_sessions(db, &old.id);
             }
             old.id.clone()
         }
@@ -2293,7 +2318,20 @@ fn patch_org_oidc_provider_db(
     };
     let static_json = match static_json_patch {
         Some(v) => v,
-        None => existing.static_jwks_json,
+        None => match existing.static_jwks_json {
+            Some(ref raw) if !raw.trim().is_empty() => {
+                // M6: Revalidate any preserved legacy `static_jwks_json` through the strict
+                // duplicate-free parser and public static JWKS validator before saving!
+                let parsed = parse_json_no_dup_keys(raw.as_bytes()).map_err(|e| {
+                    Reply::error(
+                        &format!("Stored static_jwks is invalid and must be replaced: {e}"),
+                        400,
+                    )
+                })?;
+                validate_and_serialize_static_jwks(Some(&parsed))?
+            }
+            _ => None,
+        },
     };
     if jwks_url.is_none() && static_json.as_deref().is_none_or(|s| s.trim().is_empty()) {
         return Err(Reply::error("Provide jwks_url or static_jwks", 400));
@@ -2798,7 +2836,12 @@ pub async fn handle_org_route(
         // -------------------------------------------------------------------
         (Method::Post, ["service-accounts", sa_slug, "token"]) => {
             let sa_slug = (*sa_slug).to_owned();
-            let raw_body = req.bytes().await.unwrap_or_default();
+            let Ok(raw_body) = req.bytes().await else {
+                return Ok(Some(Reply::error(
+                    "Failed to read service account impersonation request body",
+                    400,
+                )));
+            };
             let body = match parse_impersonate_sa_req(&raw_body) {
                 Ok(b) => b,
                 Err(r) => return Ok(Some(r)),
@@ -3264,10 +3307,7 @@ pub async fn handle_org_route(
                     "DELETE FROM user_oidc_links WHERE provider_scope=?",
                     vec![text(&id)],
                 );
-                db.run(
-                    "DELETE FROM session_auth_meta WHERE provider=?",
-                    vec![text(&id)],
-                );
+                revoke_oidc_provider_sessions(db, &id);
                 db.run("DELETE FROM org_oidc_providers WHERE id=?", vec![text(&id)]);
                 let epoch = bump_policy_epoch(db, &org.id);
                 revoke_stale_org_credentials(db, &org.id, epoch, None);
@@ -3819,12 +3859,21 @@ mod security_tests {
             &parsed.signing_input,
             &parsed.signature_b64,
         ));
+        // Low-1: Duplicate `key_ops` values MUST be rejected per RFC 7517 §4.3.
+        let mut dup_ops = validated.public_jwk.clone();
+        dup_ops["key_ops"] = json!(["verify", "verify"]);
+        assert!(!verify_ml_dsa_87_jwk(
+            &dup_ops,
+            &parsed.signing_input,
+            &parsed.signature_b64,
+        ));
     }
 
     #[test]
     fn m6_raw_body_bounds_duplicate_members_private_static_jwks_and_m7_oidc_patch() {
         let kp = pqc_auth::generate_sa_keypair().unwrap();
         let now = 1_700_000_000u64;
+        let valid_pub = kp.public_jwk.pub_b64.clone();
 
         // 1. Raw body > 128 KiB MUST be rejected with 413 BEFORE JSON parsing on ALL static JWKS & SA key endpoints.
         let oversized = vec![b' '; MAX_JWKS_BYTES + 1];
@@ -3843,9 +3892,11 @@ mod security_tests {
             Err(r) if r.status == 400
         ));
 
-        let dup_wi = br#"{"provider_kind":"oidc","issuer":"https://idp.example.com","subject_pattern":"sub:*","audience":"aud","static_jwks":{"keys":[{"kty":"AKP","alg":"ML-DSA-87","pub":"a","pub":"b"}]}}"#;
+        let dup_wi = format!(
+            r#"{{"provider_kind":"oidc","issuer":"https://idp.example.com","subject_pattern":"sub:*","audience":"aud","static_jwks":{{"keys":[{{"kty":"AKP","alg":"ML-DSA-87","pub":"{valid_pub}","pub":"{valid_pub}"}}]}}}}"#
+        );
         assert!(matches!(
-            parse_workload_identity_request_bytes(dup_wi),
+            parse_workload_identity_request_bytes(dup_wi.as_bytes()),
             Err(r) if r.status == 400
         ));
 
@@ -3861,8 +3912,26 @@ mod security_tests {
             Err(r) if r.status == 400
         ));
 
-        // 3. Private/symmetric JWK fields (`d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`, `priv`, `k`) rejected with 400 BEFORE SQLite!
-        for field in ["d", "p", "q", "dp", "dq", "qi", "oth", "priv", "k"] {
+        // 3. Private/secret JWK fields rejected recursively with 400 BEFORE SQLite, including OS SA export bundles!
+        for field in [
+            "d",
+            "p",
+            "q",
+            "dp",
+            "dq",
+            "qi",
+            "oth",
+            "priv",
+            "k",
+            "private_jwk",
+            "kem_seed_b64",
+            "ml_kem_1024_seed_b64",
+            "ml_dsa_87_seed_b64",
+            "ml_dsa_87_seed",
+            "ml_kem_1024_seed",
+            "seed",
+            "private_key",
+        ] {
             let mut sa_jwk = serde_json::to_value(&kp.public_jwk).unwrap();
             sa_jwk[field] = json!("SECRET");
             let sa_raw = serde_json::to_vec(&json!({
@@ -3875,7 +3944,7 @@ mod security_tests {
                 "SA key with private field {field} must return 400"
             );
 
-            let mut jwk_entry = json!({"kty": "AKP", "alg": "ML-DSA-87", "pub": "abc"});
+            let mut jwk_entry = json!({"kty": "AKP", "alg": "ML-DSA-87", "pub": valid_pub});
             jwk_entry[field] = json!("SECRET");
             let wi_raw = serde_json::to_vec(&json!({
                 "provider_kind": "oidc",
@@ -3912,10 +3981,33 @@ mod security_tests {
             );
         }
 
-        // 4. M7: PATCH /oidc/providers/:slug preserves static_jwks_json & custom audience while toggling allow_classical_rsa!
+        // Uploading an SA private-key export bundle (`private_jwk` + `kem_seed_b64`) or extra
+        // top-level wrapper fields as static_jwks MUST be rejected with 400!
+        let sa_export_bundle = json!({
+            "sa_id": "sa:default:bot",
+            "sa_email": "bot@default.sa.os",
+            "kid": kp.kid,
+            "public_jwk": kp.public_jwk,
+            "private_jwk": kp.private_jwk,
+            "kem_public_key_b64": kp.kem_public_key_b64,
+            "kem_seed_b64": kp.kem_seed_b64,
+        });
+        let export_oidc_raw = serde_json::to_vec(&json!({
+            "slug": "corp",
+            "issuer": "https://idp.example.com",
+            "client_id": "cid",
+            "static_jwks": sa_export_bundle,
+        }))
+        .unwrap();
+        assert!(matches!(
+            parse_oidc_provider_request_bytes(&export_oidc_raw),
+            Err(r) if r.status == 400
+        ));
+
+        // 4. M7: PATCH /oidc/providers/:slug preserves valid static_jwks_json & custom audience while toggling allow_classical_rsa!
         let mut db = Db::test_authority();
         let static_str = serde_json::to_string(&json!({
-            "keys": [{"kty": "AKP", "alg": "ML-DSA-87", "kid": "k1", "pub": "abc"}]
+            "keys": [{"kty": "AKP", "alg": "ML-DSA-87", "kid": "k1", "pub": valid_pub}]
         }))
         .unwrap();
         let (created, _) = upsert_org_oidc_provider_db(
@@ -3962,5 +4054,203 @@ mod security_tests {
         assert!(!updated.auto_provision);
         let stored_row = get_org_oidc_raw(&db, "org:default", "corp").unwrap();
         assert_eq!(stored_row.static_jwks_json.as_deref(), Some(static_str.as_str()));
+
+        // 5. M6: PATCH preserving an unvalidated legacy `static_jwks_json` containing private/wrapper
+        //    fields MUST fail closed with 400 instead of rewriting legacy JSON!
+        let legacy_bad = serde_json::to_string(&sa_export_bundle).unwrap();
+        db.run(
+            "UPDATE org_oidc_providers SET static_jwks_json = ? WHERE org_id = 'org:default' AND slug = 'corp'",
+            vec![text(&legacy_bad)],
+        );
+        let (patch_name, patch_none) =
+            parse_patch_oidc_provider_request_bytes(br#"{"display_name":"Renamed"}"#)
+                .ok()
+                .unwrap();
+        assert!(matches!(
+            patch_org_oidc_provider_db(
+                &mut db,
+                "org:default",
+                "default",
+                0,
+                "corp",
+                &patch_name,
+                patch_none,
+            ),
+            Err(r) if r.status == 400
+        ));
+    }
+
+    #[test]
+    fn oidc_trust_change_and_disable_immediately_revoke_browser_sessions_and_pat_access() {
+        let mut db = Db::test_authority();
+        let kp = pqc_auth::generate_sa_keypair().unwrap();
+        let static_str = serde_json::to_string(&json!({
+            "keys": [{"kty": "AKP", "alg": "ML-DSA-87", "kid": kp.kid, "pub": kp.public_jwk.pub_b64}]
+        }))
+        .unwrap();
+
+        // Create a non-guest OIDC user (uid 42).
+        db.set_group("ssoalice", 42);
+        db.set_user(
+            "ssoalice",
+            &User {
+                id: 42,
+                group: 42,
+                groups: BTreeSet::new(),
+                home: "/home/ssoalice".into(),
+                locked: false,
+                salt: String::new(),
+                hash: String::new(),
+            },
+        );
+
+        let (prov1, _) = upsert_org_oidc_provider_db(
+            &mut db,
+            "org:default",
+            "default",
+            0,
+            "corp-sso",
+            "Corp SSO",
+            "https://sso.example.com",
+            "client-1",
+            "client-1",
+            None,
+            Some(&static_str),
+            None,
+            "groups",
+            false,
+            true,
+            false,
+            true,
+        );
+
+        // Issue a real OIDC browser session (`sessions` + `unlock_share` + `session_auth_meta`).
+        let (_, tok1) = auth::issue(&mut db, None, 42);
+        let key1 = auth::token_hash(&tok1);
+        let now = auth::now();
+        assert!(db.ensure_session_unlock_share(&key1, now).is_some());
+        record_session_auth_meta(&mut db, &key1, "oidc", Some(&prov1.id), Some("org:default"));
+
+        // Before revocation: `auth::identity` resolves uid 42 and `/api/cloud-auth/pats` works!
+        assert_eq!(auth::identity(&db, Some(&key1)).id, 42);
+        assert!(db.session_unlock_share(&key1, now).is_some());
+        let pat_ok = crate::api::pat_create_reply(
+            &mut db,
+            None,
+            None,
+            Some(&key1),
+            os_cloud_iam::identity::CreatePatReq {
+                label: "before-revoke".into(),
+                ttl_secs: Some(300),
+                scope: None,
+            },
+        );
+        assert_eq!(pat_ok.status, 201);
+
+        // Case A: Disabling the OIDC provider via PATCH MUST immediately delete `sessions` +
+        // `unlock_share` + `session_auth_meta`, rejecting `auth::identity` and `/api/cloud-auth/pats`!
+        let (disable_patch, no_jwks) =
+            parse_patch_oidc_provider_request_bytes(br#"{"enabled":false}"#)
+                .ok()
+                .unwrap();
+        let (prov_disabled, _) = patch_org_oidc_provider_db(
+            &mut db,
+            "org:default",
+            "default",
+            0,
+            "corp-sso",
+            &disable_patch,
+            no_jwks,
+        )
+        .ok()
+        .unwrap();
+        assert!(!prov_disabled.enabled);
+        assert!(db.session(&key1).is_none());
+        assert!(db.session_unlock_share(&key1, now).is_none());
+        assert_eq!(auth::identity(&db, Some(&key1)).id, GUEST);
+        let pat_after_disable = crate::api::pat_create_reply(
+            &mut db,
+            None,
+            None,
+            Some(&key1),
+            os_cloud_iam::identity::CreatePatReq {
+                label: "after-disable".into(),
+                ttl_secs: Some(300),
+                scope: None,
+            },
+        );
+        assert_eq!(pat_after_disable.status, 401);
+        assert_eq!(
+            crate::api::pat_list_reply(&db, None, None, Some(&key1)).status,
+            401
+        );
+
+        // Re-enable provider and issue a second OIDC browser session.
+        let (enable_patch, no_jwks2) =
+            parse_patch_oidc_provider_request_bytes(br#"{"enabled":true}"#)
+                .ok()
+                .unwrap();
+        let (prov2, _) = patch_org_oidc_provider_db(
+            &mut db,
+            "org:default",
+            "default",
+            0,
+            "corp-sso",
+            &enable_patch,
+            no_jwks2,
+        )
+        .ok()
+        .unwrap();
+        let (_, tok2) = auth::issue(&mut db, None, 42);
+        let key2 = auth::token_hash(&tok2);
+        assert!(db.ensure_session_unlock_share(&key2, now).is_some());
+        record_session_auth_meta(&mut db, &key2, "oidc", Some(&prov2.id), Some("org:default"));
+        assert_eq!(auth::identity(&db, Some(&key2)).id, 42);
+        assert_eq!(
+            crate::api::pat_list_reply(&db, None, None, Some(&key2)).status,
+            200
+        );
+
+        // Case B: Trust change (`PATCH {"allow_classical_rsa": true}`) MUST immediately delete
+        // `sessions` + `unlock_share` + `session_auth_meta`, rejecting `auth::identity` and PAT endpoints!
+        let (rsa_patch, no_jwks3) =
+            parse_patch_oidc_provider_request_bytes(br#"{"allow_classical_rsa":true}"#)
+                .ok()
+                .unwrap();
+        let (prov3, rotated) = patch_org_oidc_provider_db(
+            &mut db,
+            "org:default",
+            "default",
+            0,
+            "corp-sso",
+            &rsa_patch,
+            no_jwks3,
+        )
+        .ok()
+        .unwrap();
+        assert!(rotated);
+        assert_ne!(prov3.id, prov2.id);
+        assert!(db.session(&key2).is_none());
+        assert!(db.session_unlock_share(&key2, now).is_none());
+        assert_eq!(auth::identity(&db, Some(&key2)).id, GUEST);
+        assert_eq!(
+            crate::api::pat_create_reply(
+                &mut db,
+                None,
+                None,
+                Some(&key2),
+                os_cloud_iam::identity::CreatePatReq {
+                    label: "after-rsa-toggle".into(),
+                    ttl_secs: Some(300),
+                    scope: None,
+                },
+            )
+            .status,
+            401
+        );
+        assert_eq!(
+            crate::api::pat_list_reply(&db, None, None, Some(&key2)).status,
+            401
+        );
     }
 }

@@ -569,14 +569,13 @@ impl fmt::Debug for UserSecretBundle {
 impl UserSecretBundle {
     /// Generate a fresh random [`UserSecretBundle`] using the platform CSPRNG.
     pub fn generate() -> Result<Self, String> {
-        let mut ml_kem_1024_seed = [0u8; ML_KEM_1024_SEED_LEN];
-        let mut ml_dsa_87_seed = [0u8; ML_DSA_87_SEED_LEN];
-        fill_random(&mut ml_kem_1024_seed)?;
-        fill_random(&mut ml_dsa_87_seed)?;
-        Ok(Self {
-            ml_kem_1024_seed,
-            ml_dsa_87_seed,
-        })
+        let mut bundle = Self {
+            ml_kem_1024_seed: [0u8; ML_KEM_1024_SEED_LEN],
+            ml_dsa_87_seed: [0u8; ML_DSA_87_SEED_LEN],
+        };
+        fill_random(&mut bundle.ml_kem_1024_seed)?;
+        fill_random(&mut bundle.ml_dsa_87_seed)?;
+        Ok(bundle)
     }
 
     /// Serialize into canonical 96-byte plaintext (`ml_kem_1024_seed || ml_dsa_87_seed`).
@@ -595,14 +594,17 @@ impl UserSecretBundle {
                 bytes.len()
             ));
         }
-        let mut ml_kem_1024_seed = [0u8; ML_KEM_1024_SEED_LEN];
-        let mut ml_dsa_87_seed = [0u8; ML_DSA_87_SEED_LEN];
-        ml_kem_1024_seed.copy_from_slice(&bytes[..ML_KEM_1024_SEED_LEN]);
-        ml_dsa_87_seed.copy_from_slice(&bytes[ML_KEM_1024_SEED_LEN..]);
-        Ok(Self {
-            ml_kem_1024_seed,
-            ml_dsa_87_seed,
-        })
+        let mut bundle = Self {
+            ml_kem_1024_seed: [0u8; ML_KEM_1024_SEED_LEN],
+            ml_dsa_87_seed: [0u8; ML_DSA_87_SEED_LEN],
+        };
+        bundle
+            .ml_kem_1024_seed
+            .copy_from_slice(&bytes[..ML_KEM_1024_SEED_LEN]);
+        bundle
+            .ml_dsa_87_seed
+            .copy_from_slice(&bytes[ML_KEM_1024_SEED_LEN..]);
+        Ok(bundle)
     }
 
     /// Derive the 1568-byte ML-KEM-1024 encapsulation (public) key.
@@ -922,6 +924,22 @@ pub fn verify_bundle_bytes_against_public_keys(
     verify_bundle_against_public_keys(&bundle, expected_kem_pk_b64, expected_dsa_pk_b64)
 }
 
+/// Owned-buffer variant of [`verify_bundle_bytes_against_public_keys`] that immediately wraps
+/// `bundle_bytes` in [`Zeroizing`] so the caller/WASM linear-memory allocation is wiped before
+/// returning on every path.
+pub fn verify_owned_bundle_bytes_against_public_keys(
+    bundle_bytes: Vec<u8>,
+    expected_kem_pk_b64: &str,
+    expected_dsa_pk_b64: &str,
+) -> Result<bool, String> {
+    let bundle_bytes = Zeroizing::new(bundle_bytes);
+    verify_bundle_bytes_against_public_keys(
+        bundle_bytes.as_slice(),
+        expected_kem_pk_b64,
+        expected_dsa_pk_b64,
+    )
+}
+
 /// Derive canonical base64url `(ml_kem_1024_pk_b64, ml_dsa_87_pk_b64)` from raw 96-byte
 /// `[ml_kem_seed(64) || ml_dsa_seed(32)]` bundle bytes without exposing seed strings (Codex H4).
 pub fn derive_public_keys_from_bundle_bytes(
@@ -932,6 +950,30 @@ pub fn derive_public_keys_from_bundle_bytes(
         encode_b64url(&bundle.ml_kem_1024_public_key()),
         encode_b64url(&bundle.ml_dsa_87_public_key()),
     ))
+}
+
+/// Owned-buffer variant of [`derive_public_keys_from_bundle_bytes`] that immediately wraps
+/// `bundle_bytes` in [`Zeroizing`] so the caller/WASM linear-memory allocation is wiped before
+/// returning on every path.
+pub fn derive_public_keys_from_owned_bundle_bytes(
+    bundle_bytes: Vec<u8>,
+) -> Result<(String, String), String> {
+    let bundle_bytes = Zeroizing::new(bundle_bytes);
+    derive_public_keys_from_bundle_bytes(bundle_bytes.as_slice())
+}
+
+/// Owned-buffer password re-wrap helper that immediately wraps `bundle_bytes` in [`Zeroizing`]
+/// and wipes both the owned input allocation and the parsed [`UserSecretBundle`] before returning.
+pub fn rewrap_owned_bundle_bytes_for_new_password(
+    user_id: &str,
+    key_version: u32,
+    bundle_bytes: Vec<u8>,
+    new_password: &str,
+    new_kdf_params: KdfParams,
+) -> Result<PasswordChangeRewrapOutput, String> {
+    let bundle_bytes = Zeroizing::new(bundle_bytes);
+    let bundle = UserSecretBundle::from_bytes(bundle_bytes.as_slice())?;
+    rewrap_bundle_for_new_password(user_id, key_version, &bundle, new_password, new_kdf_params)
 }
 
 /// Complete client-side enrollment output.
@@ -2418,15 +2460,19 @@ pub fn wasm_unwrap_and_verify_recovery_bundle_bytes(
 
 /// Verify raw 96-byte `[ml_kem_seed(64) || ml_dsa_seed(32)]` bundle bytes against server-verified
 /// ML-KEM-1024 and ML-DSA-87 public keys in constant time without creating JS seed strings (Codex H4).
+///
+/// Accepts an owned `Vec<u8>` so `wasm-bindgen` transfers ownership of its linear-memory input
+/// buffer to Rust, which immediately wraps it in [`Zeroizing`] and wipes it before deallocation.
 #[cfg(feature = "wasm")]
 #[wasm_bindgen]
 pub fn wasm_verify_bundle_bytes_against_public_keys(
-    bundle_bytes: &[u8],
+    bundle_bytes: Vec<u8>,
     expected_ml_kem_pk_b64: &str,
     expected_ml_dsa_pk_b64: &str,
 ) -> Result<bool, JsValue> {
+    let bundle_bytes = Zeroizing::new(bundle_bytes);
     verify_bundle_bytes_against_public_keys(
-        bundle_bytes,
+        bundle_bytes.as_slice(),
         expected_ml_kem_pk_b64,
         expected_ml_dsa_pk_b64,
     )
@@ -2435,11 +2481,17 @@ pub fn wasm_verify_bundle_bytes_against_public_keys(
 
 /// Derive `{ ml_kem_1024_pk_b64, ml_dsa_87_pk_b64 }` from raw 96-byte bundle bytes without
 /// creating JS seed strings (Codex H4).
+///
+/// Accepts an owned `Vec<u8>` so `wasm-bindgen` transfers ownership of its linear-memory input
+/// buffer to Rust, which immediately wraps it in [`Zeroizing`] and wipes it before deallocation.
 #[cfg(feature = "wasm")]
 #[wasm_bindgen]
-pub fn wasm_derive_public_keys_from_bundle_bytes(bundle_bytes: &[u8]) -> Result<JsValue, JsValue> {
+pub fn wasm_derive_public_keys_from_bundle_bytes(
+    bundle_bytes: Vec<u8>,
+) -> Result<JsValue, JsValue> {
+    let bundle_bytes = Zeroizing::new(bundle_bytes);
     let (kem_pk_b64, dsa_pk_b64) =
-        derive_public_keys_from_bundle_bytes(bundle_bytes).map_err(to_js_err)?;
+        derive_public_keys_from_bundle_bytes(bundle_bytes.as_slice()).map_err(to_js_err)?;
     let obj = js_sys::Object::new();
     js_sys::Reflect::set(
         &obj,
@@ -2839,16 +2891,20 @@ pub fn wasm_rewrap_for_password_change_with_bundle_bytes(
 /// Re-wrap an already-verified 96-byte bundle held in dedicated Worker custody under `new_password`
 /// with a fresh 32-byte salt and production Argon2id defaults (`64 MiB`, `t=3`, `p=1`).
 ///
+/// Accepts an owned `Vec<u8>` so `wasm-bindgen` transfers ownership of its linear-memory input
+/// buffer to Rust, which immediately wraps it in [`Zeroizing`] and wipes it before deallocation.
+///
 /// Returns JSON of [`PasswordChangeRewrapOutput`].
 #[cfg(feature = "wasm")]
 #[wasm_bindgen]
 pub fn wasm_rewrap_bundle_bytes_for_new_password(
     user_id: &str,
     key_version: u32,
-    bundle_bytes: &[u8],
+    bundle_bytes: Vec<u8>,
     new_password: &str,
 ) -> Result<String, JsValue> {
-    let bundle = UserSecretBundle::from_bytes(bundle_bytes).map_err(to_js_err)?;
+    let bundle_bytes = Zeroizing::new(bundle_bytes);
+    let bundle = UserSecretBundle::from_bytes(bundle_bytes.as_slice()).map_err(to_js_err)?;
     let mut new_salt = [0u8; KDF_SALT_LEN];
     fill_random(&mut new_salt).map_err(to_js_err)?;
     let new_kdf_params = default_kdf_params(new_salt);
@@ -4021,5 +4077,68 @@ mod tests {
         .expect("unwrap rotated rk");
         assert_eq!(b_pw, b_rk);
         assert_eq!(b_pw, rotated_bundle);
+    }
+
+    #[test]
+    fn owned_raw_bundle_bytes_apis_verify_derive_rewrap_and_zeroize() {
+        let bundle = UserSecretBundle::generate().unwrap();
+        let raw = bundle.to_bytes();
+        let kem_pk_b64 = encode_b64url(&bundle.ml_kem_1024_public_key());
+        let dsa_pk_b64 = encode_b64url(&bundle.ml_dsa_87_public_key());
+
+        assert!(
+            verify_owned_bundle_bytes_against_public_keys(
+                raw.to_vec(),
+                &kem_pk_b64,
+                &dsa_pk_b64,
+            )
+            .unwrap()
+        );
+        let mut wrong_raw = raw.to_vec();
+        wrong_raw[0] ^= 0xff;
+        assert!(
+            !verify_owned_bundle_bytes_against_public_keys(
+                wrong_raw,
+                &kem_pk_b64,
+                &dsa_pk_b64,
+            )
+            .unwrap()
+        );
+        assert!(
+            verify_owned_bundle_bytes_against_public_keys(
+                vec![0xAA; 16],
+                &kem_pk_b64,
+                &dsa_pk_b64,
+            )
+            .is_err()
+        );
+
+        let (derived_kem, derived_dsa) =
+            derive_public_keys_from_owned_bundle_bytes(raw.to_vec()).unwrap();
+        assert_eq!(derived_kem, kem_pk_b64);
+        assert_eq!(derived_dsa, dsa_pk_b64);
+        assert!(derive_public_keys_from_owned_bundle_bytes(vec![0xBB; 10]).is_err());
+
+        let new_kdf = default_test_kdf_params(test_salt(0x55));
+        let rewrapped = rewrap_owned_bundle_bytes_for_new_password(
+            "usr_owned_zeroize",
+            1,
+            raw.to_vec(),
+            "new-secret-pw",
+            new_kdf.clone(),
+        )
+        .unwrap();
+        let pw_keys = derive_password_keys("new-secret-pw", "usr_owned_zeroize", &new_kdf).unwrap();
+        let unwrapped = unwrap_and_verify_user_bundle(
+            &pw_keys.key_wrap_key,
+            "usr_owned_zeroize",
+            SLOT_PASSWORD,
+            1,
+            &rewrapped.new_pw_wrapped_keys,
+            &kem_pk_b64,
+            &dsa_pk_b64,
+        )
+        .unwrap();
+        assert_eq!(unwrapped, bundle);
     }
 }

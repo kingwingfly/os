@@ -1067,6 +1067,50 @@ fn create_new_private_key_file(path: &str) -> Result<std::fs::File, String> {
     }
 }
 
+/// Write a serialized SA private key bundle JSON into an already-created `0600` file,
+/// rewinding, flushing, `sync_all()`-ing to durable storage, and zeroizing the serialized
+/// secret buffer before returning on every path.
+fn write_and_sync_sa_key_file(
+    file: &mut std::fs::File,
+    path: &str,
+    bundle: &Value,
+    #[allow(unused_variables)] post_registration: bool,
+) -> Result<(), String> {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+    use zeroize::Zeroize as _;
+
+    #[cfg(test)]
+    if let Some(err) = test_injected_sa_key_write_error(post_registration) {
+        return Err(format!("cannot write SA key file '{path}': {err}"));
+    }
+
+    let mut serialized =
+        serde_json::to_vec_pretty(bundle).map_err(|e| format!("serialize SA key bundle: {e}"))?;
+    let write_res = file
+        .seek(SeekFrom::Start(0))
+        .and_then(|_| file.write_all(&serialized))
+        .and_then(|()| file.set_len(serialized.len() as u64))
+        .and_then(|()| file.flush())
+        .and_then(|()| file.sync_all());
+    serialized.zeroize();
+    write_res.map_err(|e| format!("cannot write SA key file '{path}': {e}"))
+}
+
+#[cfg(test)]
+fn test_injected_sa_key_write_error(post_registration: bool) -> Option<String> {
+    if post_registration {
+        TEST_FAIL_POST_WRITE.with(|cell| cell.borrow_mut().take())
+    } else {
+        TEST_FAIL_PRE_WRITE.with(|cell| cell.borrow_mut().take())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_FAIL_PRE_WRITE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    static TEST_FAIL_POST_WRITE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Build the stdout JSON payload for `iamctl sa key create`: when `--out` is provided, return
 /// ONLY public metadata and the output path — NEVER emit private key material on stdout (H8).
 fn sa_key_create_public_summary(
@@ -1369,6 +1413,45 @@ fn cmd_sa(args: &[String], as_json: bool) -> Result<(), String> {
                         return Err(e);
                     }
                 };
+                let revoke_path = match cloud_path(&[
+                    "orgs",
+                    org,
+                    "service-accounts",
+                    sa,
+                    "keys",
+                    &kp.kid,
+                ]) {
+                    Ok(path) => path,
+                    Err(e) => {
+                        if let Some((p, f)) = out_file.take() {
+                            drop(f);
+                            let _ = std::fs::remove_file(&p);
+                        }
+                        return Err(e);
+                    }
+                };
+                // Phase 1 (before remote registration): write & `sync_all()` a complete usable
+                // private key bundle into the `0600` file so filesystem/quota failures abort
+                // BEFORE registering any remote key, and secret material is safely flushed first.
+                if let Some((ref p, ref mut f)) = out_file {
+                    let pre_bundle = json!({
+                        "sa_id": os_cloud_iam::identity::sa_id_for(org, sa),
+                        "sa_email": os_cloud_iam::identity::sa_email_for(org, sa),
+                        "kid": kp.kid,
+                        "algorithm": "ML-DSA-87",
+                        "public_jwk": kp.public_jwk,
+                        "private_jwk": kp.private_jwk,
+                        "kem_public_key_b64": kp.kem_public_key_b64,
+                        "kem_seed_b64": kp.kem_seed_b64,
+                    });
+                    if let Err(e) = write_and_sync_sa_key_file(f, p, &pre_bundle, false) {
+                        if let Some((p, f)) = out_file.take() {
+                            drop(f);
+                            let _ = std::fs::remove_file(&p);
+                        }
+                        return Err(e);
+                    }
+                }
                 let pub_jwk_val = match serde_json::to_value(&kp.public_jwk) {
                     Ok(v) => v,
                     Err(e) => {
@@ -1409,22 +1492,23 @@ fn cmd_sa(args: &[String], as_json: bool) -> Result<(), String> {
                     "kem_seed_b64": kp.kem_seed_b64,
                 });
                 if let Some((p, mut f)) = out_file.take() {
-                    use std::io::Write as _;
-                    use zeroize::Zeroize as _;
-                    let mut serialized = match serde_json::to_vec_pretty(&bundle) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            drop(f);
-                            let _ = std::fs::remove_file(&p);
-                            return Err(e.to_string());
-                        }
-                    };
-                    let write_res = f.write_all(&serialized).and_then(|()| f.flush());
-                    serialized.zeroize();
-                    if let Err(e) = write_res {
+                    if let Err(e) = write_and_sync_sa_key_file(&mut f, &p, &bundle, true) {
+                        // Compensating remote revoke so a post-registration write/flush failure
+                        // NEVER strands an active remote SA key without a local key file.
+                        let revoke_res =
+                            cloud_api("DELETE", &revoke_path, None).and_then(check_status);
                         drop(f);
                         let _ = std::fs::remove_file(&p);
-                        return Err(format!("cannot write SA key file '{p}': {e}"));
+                        return match revoke_res {
+                            Ok(_) => Err(format!(
+                                "{e} (revoked newly registered remote SA key {})",
+                                kp.kid
+                            )),
+                            Err(revoke_err) => Err(format!(
+                                "{e} (compensating revoke of remote SA key {} failed: {revoke_err})",
+                                kp.kid
+                            )),
+                        };
                     }
                     // When `--out` is passed (even with `--json`), output ONLY public metadata
                     // and the output path on stdout — NEVER emit private key fields (H8).
@@ -2399,5 +2483,88 @@ mod tests {
         for p in [&existing, &failed, &ok_out] {
             let _ = std::fs::remove_file(p);
         }
+    }
+
+    #[test]
+    fn sa_key_create_write_failure_aborts_before_post_or_revokes_remote_key() {
+        let base = std::env::temp_dir().join(format!(
+            "iamctl-write-fail-test-{}",
+            std::process::id()
+        ));
+        let pre_fail = base.with_extension("pre-fail.json");
+        let post_fail = base.with_extension("post-fail.json");
+        for p in [&pre_fail, &post_fail] {
+            let _ = std::fs::remove_file(p);
+        }
+
+        // 1. Pre-registration write/fsync failure MUST abort BEFORE sending any remote RPC
+        //    and MUST remove the newly created local file!
+        let pre_str = pre_fail.to_string_lossy().into_owned();
+        TEST_FAIL_PRE_WRITE.with(|cell| *cell.borrow_mut() = Some("simulated ENOSPC".into()));
+        let reqs_pre = with_mock(vec![], || {
+            let err = dispatch(
+                &s(&["sa", "key", "create", "acme", "bot", "--out", &pre_str]),
+                true,
+            )
+            .unwrap_err();
+            assert!(err.contains("simulated ENOSPC"));
+        });
+        assert!(
+            reqs_pre.is_empty(),
+            "pre-write failure must not send remote registration POST"
+        );
+        assert!(
+            !pre_fail.exists(),
+            "pre-write failure must remove the local key file"
+        );
+
+        // 2. Post-registration write/flush/fsync failure MUST immediately send a compensating
+        //    DELETE for the exact newly registered `kid` BEFORE removing the local file!
+        let post_str = post_fail.to_string_lossy().into_owned();
+        TEST_FAIL_POST_WRITE.with(|cell| *cell.borrow_mut() = Some("simulated EIO".into()));
+        let reqs_post = with_mock(
+            vec![
+                Ok(CloudApiIoctlResp {
+                    status: 201,
+                    body: json!({
+                        "sa_id": "sa:acme:bot",
+                        "sa_email": "bot@acme.sa.os",
+                        "key": { "kid": "server-echo", "algorithm": "ML-DSA-87" }
+                    }),
+                }),
+                Ok(CloudApiIoctlResp {
+                    status: 200,
+                    body: json!({ "revoked_kid": "revoked" }),
+                }),
+            ],
+            || {
+                let err = dispatch(
+                    &s(&["sa", "key", "create", "acme", "bot", "--out", &post_str]),
+                    true,
+                )
+                .unwrap_err();
+                assert!(err.contains("simulated EIO"));
+                assert!(err.contains("revoked newly registered remote SA key"));
+            },
+        );
+        assert_eq!(
+            reqs_post.len(),
+            2,
+            "post-write failure must issue compensating remote DELETE after POST"
+        );
+        assert_eq!(reqs_post[0].method, "POST");
+        assert_eq!(reqs_post[0].path, "/api/cloud/orgs/acme/service-accounts/bot/keys");
+        let registered_kid = reqs_post[0].body.as_ref().unwrap()["public_jwk"]["kid"]
+            .as_str()
+            .expect("registered kid");
+        assert_eq!(reqs_post[1].method, "DELETE");
+        assert_eq!(
+            reqs_post[1].path,
+            format!("/api/cloud/orgs/acme/service-accounts/bot/keys/{registered_kid}")
+        );
+        assert!(
+            !post_fail.exists(),
+            "post-write failure must clean up the local key file after compensating revoke"
+        );
     }
 }

@@ -99,11 +99,24 @@ pub fn fake_salt_secret_from_env(env: &Env) -> Result<[u8; 32]> {
 }
 
 /// Synthesize deterministic anti-enumeration `(user_id, KdfParams)` for an unknown or keyless username.
-pub fn synthetic_challenge_params(secret: &[u8; 32], username: &str) -> (String, pqc_auth::KdfParams) {
+///
+/// Uses distinct domain-separated HKDF labels for `"recovery"` (`b"os.fake-recovery-salt.v3"`) vs
+/// `"login"` (`b"os.fake-kdf-salt.v3"`) so synthetic challenges mirror real accounts whose password
+/// and recovery salts diverge after password changes (M8).
+pub fn synthetic_challenge_params(
+    secret: &[u8; 32],
+    username: &str,
+    purpose: &str,
+) -> (String, pqc_auth::KdfParams) {
     let uid_bytes: [u8; 16] =
         pqc_common::hkdf_sha384_derive(secret, b"os.fake-user-id.v3", &[username.as_bytes()]);
+    let salt_domain: &[u8] = if purpose == "recovery" {
+        b"os.fake-recovery-salt.v3"
+    } else {
+        b"os.fake-kdf-salt.v3"
+    };
     let salt_bytes: [u8; pqc_auth::KDF_SALT_LEN] =
-        pqc_common::hkdf_sha384_derive(secret, b"os.fake-kdf-salt.v3", &[username.as_bytes()]);
+        pqc_common::hkdf_sha384_derive(secret, salt_domain, &[username.as_bytes()]);
     let mut uid_hex = String::with_capacity(34);
     uid_hex.push_str("u-");
     for b in uid_bytes {
@@ -584,11 +597,17 @@ mod tests {
         let s1 = derive_fake_salt_secret(Some("dedicated-fake-secret"), "session-secret");
         let s2 = derive_fake_salt_secret(None, "session-secret");
         assert_ne!(s1, s2);
-        let (u1, k1) = synthetic_challenge_params(&s1, "ghost");
-        let (u1_again, k1_again) = synthetic_challenge_params(&s1, "ghost");
-        let (u2, k2) = synthetic_challenge_params(&s1, "other");
+        let (u1, k1) = synthetic_challenge_params(&s1, "ghost", "login");
+        let (u1_again, k1_again) = synthetic_challenge_params(&s1, "ghost", "login");
+        let (u1_rec, k1_rec) = synthetic_challenge_params(&s1, "ghost", "recovery");
+        let (u2, k2) = synthetic_challenge_params(&s1, "other", "login");
         assert_eq!(u1, u1_again);
         assert_eq!(k1, k1_again);
+        assert_eq!(u1, u1_rec, "synthetic login and recovery must share user_id");
+        assert_ne!(
+            k1.salt_b64, k1_rec.salt_b64,
+            "synthetic login and recovery must use distinct salts (M8)"
+        );
         assert_ne!(u1, u2);
         assert_ne!(k1.salt_b64, k2.salt_b64);
         assert!(valid_standard_user_id(&u1));
