@@ -1293,6 +1293,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
 
         // 4. Local `/dev` (`DevTmpFs` + `DmCryptDeviceBackend` + `VblkDeviceBackend`, ZERO remote devices) and `/dev/pts`.
         let vblk = Rc::new(VblkRegistry::new());
+        #[allow(clippy::arc_with_non_send_sync)]
         let dm_reg = Arc::new(DmCryptRegistry::new());
         // 3b. `/sys` (`SysFs` backed by live `vblk` + `dm_reg`) and `/sys/fs/cgroup` (`CgroupFs` backed by
         // `LocalProcessTable`).

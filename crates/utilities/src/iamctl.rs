@@ -175,7 +175,7 @@ fn cmd_role(args: &[String], as_json: bool) -> Result<(), String> {
             if as_json {
                 return print_json(&body);
             }
-            println!("{:<32} {:<10} {}", "ROLE", "KIND", "TITLE");
+            println!("{:<32} {:<10} TITLE", "ROLE", "KIND");
             for r in body["roles"].as_array().into_iter().flatten() {
                 let kind = if r["predefined"].as_bool().unwrap_or(false) {
                     "predefined"
@@ -287,7 +287,7 @@ fn cmd_tag(args: &[String], as_json: bool) -> Result<(), String> {
                 if as_json {
                     return print_json(&body);
                 }
-                println!("{:<20} {}", "KEY", "VALUES");
+                println!("{:<20} VALUES", "KEY");
                 let values = body["values"].as_array().cloned().unwrap_or_default();
                 for k in body["keys"].as_array().into_iter().flatten() {
                     let kname = k["short_name"].as_str().unwrap_or("");
@@ -453,7 +453,7 @@ fn cmd_tag(args: &[String], as_json: bool) -> Result<(), String> {
                 return print_json(&body);
             }
             if let Some(eff) = body.get("effective").and_then(Value::as_object) {
-                println!("{:<18} {:<18} {:<10} {}", "KEY", "VALUE", "INHERITED", "SOURCE");
+                println!("{:<18} {:<18} {:<10} SOURCE", "KEY", "VALUE", "INHERITED");
                 for (k, entry) in eff {
                     println!(
                         "{:<18} {:<18} {:<10} {}",
@@ -464,7 +464,7 @@ fn cmd_tag(args: &[String], as_json: bool) -> Result<(), String> {
                     );
                 }
             } else {
-                println!("{:<32} {:<18} {}", "RESOURCE", "KEY", "VALUE");
+                println!("{:<32} {:<18} VALUE", "RESOURCE", "KEY");
                 for b in body["bindings"].as_array().into_iter().flatten() {
                     println!(
                         "{:<32} {:<18} {}",
@@ -586,7 +586,7 @@ fn cmd_policy(args: &[String], as_json: bool) -> Result<(), String> {
     if as_json {
         return print_json(&body);
     }
-    println!("{:<22} {:<26} {:<24} {:<24} {}", "ID", "RESOURCE", "PRINCIPAL", "ROLE", "CONDITION");
+    println!("{:<22} {:<26} {:<24} {:<24} CONDITION", "ID", "RESOURCE", "PRINCIPAL", "ROLE");
     for b in body["bindings"].as_array().into_iter().flatten() {
         println!(
             "{:<22} {:<26} {:<24} {:<24} {}",
@@ -626,7 +626,7 @@ fn cmd_deny(args: &[String], as_json: bool) -> Result<(), String> {
             if as_json {
                 return print_json(&body);
             }
-            println!("{:<22} {:<28} {:<20} {}", "ID", "RESOURCE", "NAME", "RULES");
+            println!("{:<22} {:<28} {:<20} RULES", "ID", "RESOURCE", "NAME");
             for p in body["policies"].as_array().into_iter().flatten() {
                 let count = p["rules"].as_array().map(|a| a.len()).unwrap_or(0);
                 println!(
@@ -1175,7 +1175,7 @@ fn cmd_sa(args: &[String], as_json: bool) -> Result<(), String> {
             if as_json {
                 return print_json(&body);
             }
-            println!("{:<20} {:<10} {:<10} {}", "SLUG", "POSIX_UID", "STATE", "EMAIL");
+            println!("{:<20} {:<10} {:<10} EMAIL", "SLUG", "POSIX_UID", "STATE");
             for s in body["service_accounts"].as_array().into_iter().flatten() {
                 let st = if s["disabled"].as_bool().unwrap_or(false) {
                     "disabled"
@@ -1362,7 +1362,7 @@ fn cmd_sa(args: &[String], as_json: bool) -> Result<(), String> {
                 if as_json {
                     return print_json(&body);
                 }
-                println!("{:<22} {:<10} {:<10} {}", "KID", "ALG", "STATUS", "LABEL");
+                println!("{:<22} {:<10} {:<10} LABEL", "KID", "ALG", "STATUS");
                 for k in body["keys"].as_array().into_iter().flatten() {
                     let st = if k["revoked"].as_bool().unwrap_or(false) {
                         "revoked"
@@ -1637,7 +1637,7 @@ fn cmd_sa(args: &[String], as_json: bool) -> Result<(), String> {
                 if as_json {
                     return print_json(&body);
                 }
-                println!("{:<20} {:<14} {:<10} {:<28} {}", "ID", "KIND", "ALLOW_RSA", "ISSUER", "SUBJECT");
+                println!("{:<20} {:<14} {:<10} {:<28} SUBJECT", "ID", "KIND", "ALLOW_RSA", "ISSUER");
                 for w in body["workload_identities"].as_array().into_iter().flatten() {
                     println!(
                         "{:<20} {:<14} {:<10} {:<28} {}",
@@ -1754,8 +1754,8 @@ fn cmd_oidc(args: &[String], as_json: bool) -> Result<(), String> {
                 return print_json(&body);
             }
             println!(
-                "{:<18} {:<28} {:<18} {:<11} {}",
-                "SLUG", "ISSUER", "DOMAIN", "SYNC_GROUPS", "ALLOW_RSA"
+                "{:<18} {:<28} {:<18} {:<11} ALLOW_RSA",
+                "SLUG", "ISSUER", "DOMAIN", "SYNC_GROUPS"
             );
             for p in body["providers"].as_array().into_iter().flatten() {
                 println!(
@@ -1993,7 +1993,7 @@ fn cmd_audit(args: &[String], as_json: bool) -> Result<(), String> {
     if as_json {
         return print_json(&body);
     }
-    println!("{:<6} {:<24} {:<26} {:<24} {:<7} {}", "SEQ", "ACTOR", "ACTION", "RESOURCE", "RESULT", "DETAIL");
+    println!("{:<6} {:<24} {:<26} {:<24} {:<7} DETAIL", "SEQ", "ACTOR", "ACTION", "RESOURCE", "RESULT");
     for ev in body["events"].as_array().into_iter().flatten() {
         println!(
             "{:<6} {:<24} {:<26} {:<24} {:<7} {}",
@@ -2087,10 +2087,10 @@ mod tests {
         assert_eq!(url_encode_param("Az09-_.~"), "Az09-_.~");
 
         for t in ["true", "1", "on", "yes"] {
-            assert_eq!(parse_bool_flag(t, "--flag").unwrap(), true);
+            assert!(parse_bool_flag(t, "--flag").unwrap());
         }
         for f in ["false", "0", "off", "no"] {
-            assert_eq!(parse_bool_flag(f, "--flag").unwrap(), false);
+            assert!(!parse_bool_flag(f, "--flag").unwrap());
         }
         assert!(parse_bool_flag("maybe", "--sso-only").unwrap_err().contains("--sso-only"));
 

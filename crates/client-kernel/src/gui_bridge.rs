@@ -719,7 +719,7 @@ impl Kernel {
             st.login_session.uid
         };
         if uid == 0 {
-            return Ok(json_to_js(&json!({ "status": "ok", "uid": 0 }))?);
+            return json_to_js(&json!({ "status": "ok", "uid": 0 }));
         }
         let unit = format!("user-session@{uid}.service");
         self.send_init_control_rpc(

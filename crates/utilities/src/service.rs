@@ -461,7 +461,7 @@ pub fn run_reboot(args: &[String]) -> i32 {
 }
 
 pub fn run_poweroff(args: &[String]) -> i32 {
-    for arg in args {
+    if let Some(arg) = args.first() {
         match arg.as_str() {
             "-h" | "--help" => {
                 println!(

@@ -364,7 +364,7 @@ function createMockCloudAuthServer(wasmMod, {
         key_version: 1,
         keyless: false,
         kdf: parsedBody.kdf,
-        recovery_salt_b64: parsedBody.kdf.salt_b64,
+        recovery_salt_b64: parsedBody.recovery_salt_b64 || parsedBody.kdf.salt_b64,
         auth_pk_b64: parsedBody.auth_pk_b64,
         recovery_pk_b64: parsedBody.recovery_pk_b64,
         ml_kem_1024_pk_b64: parsedBody.ml_kem_1024_pk_b64,
@@ -407,7 +407,7 @@ function createMockCloudAuthServer(wasmMod, {
         key_version: 1,
         keyless: false,
         kdf: parsedBody.kdf,
-        recovery_salt_b64: parsedBody.kdf.salt_b64,
+        recovery_salt_b64: parsedBody.recovery_salt_b64 || parsedBody.kdf.salt_b64,
         auth_pk_b64: parsedBody.auth_pk_b64,
         recovery_pk_b64: parsedBody.recovery_pk_b64,
         ml_kem_1024_pk_b64: parsedBody.ml_kem_1024_pk_b64,
@@ -442,7 +442,7 @@ function createMockCloudAuthServer(wasmMod, {
       user.keyless = false;
       user.key_version = 1;
       user.kdf = parsedBody.kdf;
-      user.recovery_salt_b64 = parsedBody.kdf.salt_b64;
+      user.recovery_salt_b64 = parsedBody.recovery_salt_b64 || parsedBody.kdf.salt_b64;
       user.auth_pk_b64 = parsedBody.auth_pk_b64;
       user.recovery_pk_b64 = parsedBody.recovery_pk_b64;
       user.ml_kem_1024_pk_b64 = parsedBody.ml_kem_1024_pk_b64;

@@ -52,9 +52,11 @@ fn read_password_stream_bounded<R: Read>(reader: R) -> Result<Zeroizing<String>,
     Ok(Zeroizing::new(s))
 }
 
+type PasswordPromptFn<'a> = &'a mut dyn FnMut(&str, usize) -> Result<Zeroizing<String>, String>;
+
 fn resolve_password(
     src: PasswordSource,
-    prompt_fn: &mut dyn FnMut(&str, usize) -> Result<Zeroizing<String>, String>,
+    prompt_fn: PasswordPromptFn<'_>,
     stdin_reader: &mut dyn FnMut() -> Result<Zeroizing<String>, Errno>,
 ) -> Result<Option<String>, Errno> {
     match src {
@@ -96,7 +98,7 @@ fn resolve_password(
 
 fn parse_with(
     args: &[String],
-    prompt_fn: &mut dyn FnMut(&str, usize) -> Result<Zeroizing<String>, String>,
+    prompt_fn: PasswordPromptFn<'_>,
     stdin_reader: &mut dyn FnMut() -> Result<Zeroizing<String>, Errno>,
 ) -> Result<(ExportRequest, bool), Errno> {
     let (command, rest) = args.split_first().ok_or(Errno::EINVAL)?;

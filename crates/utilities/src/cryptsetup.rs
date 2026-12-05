@@ -891,17 +891,16 @@ pub(crate) fn run_with_backend(
                         Err(e) if e.kind() == io::ErrorKind::NotFound => {
                             if let Some(parent) = dev_path.parent()
                                 && !parent.as_os_str().is_empty()
+                                && let Err(mk_err) = fs::create_dir_all(parent)
                             {
-                                if let Err(mk_err) = fs::create_dir_all(parent) {
-                                    return (
-                                        String::new(),
-                                        vec![format!(
-                                            "cryptsetup: mkdir {}: {mk_err}",
-                                            parent.display()
-                                        )],
-                                        1,
-                                    );
-                                }
+                                return (
+                                    String::new(),
+                                    vec![format!(
+                                        "cryptsetup: mkdir {}: {mk_err}",
+                                        parent.display()
+                                    )],
+                                    1,
+                                );
                             }
                             create_new_private_image(dev_path)
                         }
@@ -2140,14 +2139,14 @@ okvol {dev_str} {key_str} luks,readonly
         }
 
         // 6. Keyfile reads are capped at MAX_KEYFILE_BYTES (8 MiB) on stream, luksFormat, open, unlock-all.
-        let exact = vec![b'k'; 64];
+        let exact = [b'k'; 64];
         assert_eq!(
             read_stream_capped(&exact[..], 64, "test stream")
                 .unwrap()
                 .len(),
             64
         );
-        let too_big = vec![b'k'; 65];
+        let too_big = [b'k'; 65];
         assert!(
             read_stream_capped(&too_big[..], 64, "test stream")
                 .unwrap_err()

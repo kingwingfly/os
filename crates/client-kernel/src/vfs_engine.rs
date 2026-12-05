@@ -2278,6 +2278,7 @@ impl cowtree::archive::ArchiveReader for DmCryptArchiveReader {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn register_cowfs_mounter(
     factory: &vfs::DefaultFilesystemFactory,
     vblk: Rc<VblkRegistry>,
@@ -2692,6 +2693,7 @@ async fn construct_vfs(
     let factory = Rc::new(vfs::DefaultFilesystemFactory::new(Rc::new(js_now_timespec)));
     let vblk = Rc::new(VblkRegistry::new());
     let loop_reg = Rc::new(LoopRegistry::new());
+    #[allow(clippy::arc_with_non_send_sync)]
     let dm_reg = Arc::new(DmCryptRegistry::new());
     let cowfs_ctx = Rc::new(RefCell::new(CowfsMountContext::default()));
     // Stage 1 local `tmpfs` `/` seeded with FHS mountpoints, merged-`/usr` symlinks, and
@@ -3132,7 +3134,7 @@ async fn construct_vfs(
         FsId("devpts".to_string()),
         1,
         Box::new(js_now_timespec),
-        JsDeviceBackend::default(),
+        JsDeviceBackend,
     ));
     let pts_backing = Rc::new(MountBacking::new(
         Rc::clone(&dev_pts) as Rc<dyn Filesystem>,

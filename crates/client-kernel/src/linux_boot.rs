@@ -2198,6 +2198,7 @@ mod tests {
             ensure_dir(&vfs, dir, 0o755).await.expect("mkdir base dir");
         }
 
+        #[allow(clippy::arc_with_non_send_sync)]
         let dm_reg = Arc::new(DmCryptRegistry::new());
         let dev_fs = Rc::new(DevTmpFs::new(
             FsId("devtmpfs".into()),
@@ -4328,6 +4329,7 @@ secondvol /var/crypt/missing.img /etc/cryptsetup-keys.d/first.key luks
                 ensure_dir(&vfs, dir, 0o755).await.unwrap();
             }
 
+            #[allow(clippy::arc_with_non_send_sync)]
             let dm_reg = Arc::new(DmCryptRegistry::new());
             let loop_reg = LoopRegistry::new();
             let dev_fs = Rc::new(DevTmpFs::new(
