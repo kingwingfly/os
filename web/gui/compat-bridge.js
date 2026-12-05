@@ -598,10 +598,12 @@ export function installDesktopCompatBridge({
     const signedIn = Boolean(cloudRaw?.signed_in);
     let context = null;
     let authStatus = null;
+    let vaultStatusError = null;
+    let vaultStatusCode = null;
     if (signedIn) {
       const [ctxRes, authRes] = await Promise.all([
         fetch('/api/cloud/context').catch(() => null),
-        fetch('/api/cloud-auth/status', { cache: 'no-store' }).catch(() => null),
+        fetch('/api/cloud-auth/status', { cache: 'no-store' }).catch(err => ({ _networkError: err })),
       ]);
       if (ctxRes?.ok) {
         try {
@@ -611,10 +613,28 @@ export function installDesktopCompatBridge({
           }
         } catch { /* ignore */ }
       }
-      if (authRes?.ok) {
+      // Codex L1: Propagate non-2xx `/api/cloud-auth/status` errors (especially HTTP 500
+      // `vault_storage_integrity_error`) so Settings renders an explicit storage-integrity error
+      // banner instead of silently claiming "Unlocked in Kernel".
+      if (authRes && authRes._networkError) {
+        vaultStatusCode = 'vault_status_unreachable';
+        vaultStatusError = String(authRes._networkError?.message ?? authRes._networkError ?? 'Unable to reach /api/cloud-auth/status.');
+      } else if (authRes?.ok) {
         try {
           authStatus = await authRes.json();
-        } catch { /* ignore */ }
+        } catch {
+          vaultStatusCode = 'vault_status_malformed';
+          vaultStatusError = 'Malformed JSON response from /api/cloud-auth/status.';
+        }
+      } else if (authRes) {
+        let errBody = null;
+        try { errBody = await authRes.json(); } catch {}
+        vaultStatusCode = typeof errBody?.code === 'string' && errBody.code
+          ? errBody.code
+          : (authRes.status >= 500 ? 'vault_storage_integrity_error' : `http_${authRes.status}`);
+        vaultStatusError = typeof errBody?.error === 'string' && errBody.error
+          ? errBody.error
+          : `Cloud vault status check failed (HTTP ${authRes.status}).`;
       }
     }
     const bootPref = null;
@@ -653,6 +673,8 @@ export function installDesktopCompatBridge({
       keyless: Boolean(authStatus?.keyless),
       vault_unlocked: Boolean(vaultRaw?.unlocked),
       strict_volatile: isStrictVolatileMode(),
+      ...(vaultStatusError ? { vault_status_error: vaultStatusError } : {}),
+      ...(vaultStatusCode ? { vault_status_code: vaultStatusCode } : {}),
       ...(context ? { context } : {}),
       ...(bootPref ? { boot_pref: bootPref } : {}),
     };

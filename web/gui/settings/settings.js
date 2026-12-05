@@ -1207,6 +1207,12 @@
     head.append(titleWrap, badge);
     card.append(head);
 
+    const statusErrBanner = el('div', 'banner banner-error');
+    statusErrBanner.setAttribute('role', 'alert');
+    statusErrBanner.dataset.vaultStatusError = '1';
+    statusErrBanner.hidden = true;
+    card.append(statusErrBanner);
+
     const meta = el('dl', 'meta-grid');
     meta.dataset.vaultMeta = '1';
     card.append(meta);
@@ -1359,12 +1365,35 @@
     const keyless = Boolean(cloud?.keyless);
     const unlocked = Boolean(cloud?.vault_unlocked);
     const strictVolatile = Boolean(cloud?.strict_volatile);
+    const statusError = typeof cloud?.vault_status_error === 'string' && cloud.vault_status_error.trim()
+      ? cloud.vault_status_error.trim()
+      : '';
+    const statusCode = typeof cloud?.vault_status_code === 'string' ? cloud.vault_status_code.trim() : '';
+    const isIntegrityError = statusCode === 'vault_storage_integrity_error';
+
+    // Codex L1: Surface non-2xx `/api/cloud-auth/status` errors (especially HTTP 500
+    // `vault_storage_integrity_error`) explicitly instead of silently claiming "Unlocked in Kernel"!
+    const statusErrBanner = card.querySelector('[data-vault-status-error]');
+    if (statusErrBanner) {
+      if (signedIn && statusError) {
+        statusErrBanner.hidden = false;
+        statusErrBanner.textContent = isIntegrityError
+          ? `Vault storage integrity error (${statusCode}): ${statusError}`
+          : `Vault status error${statusCode ? ` (${statusCode})` : ''}: ${statusError}`;
+      } else {
+        statusErrBanner.hidden = true;
+        statusErrBanner.textContent = '';
+      }
+    }
 
     const badge = card.querySelector('[data-vault-badge]');
     if (badge) {
       if (!signedIn) {
         badge.textContent = 'Signed out';
         badge.className = 'badge';
+      } else if (statusError) {
+        badge.textContent = isIntegrityError ? 'Storage Integrity Error' : 'Vault Status Error';
+        badge.className = 'badge badge-danger';
       } else if (keyless) {
         badge.textContent = 'Keyless — Enroll Required';
         badge.className = 'badge badge-accent';
@@ -1384,6 +1413,12 @@
         ['Key Version', cloud?.key_version ? `v${cloud.key_version}` : '—'],
         ['Reload Custody', strictVolatile ? 'Strict volatile-only (re-enter passphrase on reload)' : 'Split-share IDB wrap (30 min idle auto-lock)'],
       ];
+      if (signedIn && statusError) {
+        rows.push(['Server Vault Status', statusCode || 'error']);
+        if (unlocked) {
+          rows.push(['Kernel Worker Custody', 'Unlocked in RAM (server vault status check failed)']);
+        }
+      }
       renderMeta(meta, rows);
     }
 
@@ -1430,9 +1465,14 @@
     cidInp.dataset.iamOidcClientId = '1';
     const jwksInp = document.createElement('input');
     jwksInp.type = 'text';
-    jwksInp.placeholder = 'JWKS URL (optional)';
+    jwksInp.placeholder = 'JWKS URL (provide JWKS URL or Static JWKS JSON below)';
     jwksInp.autocomplete = 'off';
     jwksInp.dataset.iamOidcJwksUri = '1';
+    const staticJwksInp = document.createElement('textarea');
+    staticJwksInp.rows = 3;
+    staticJwksInp.spellcheck = false;
+    staticJwksInp.placeholder = 'Static JWKS JSON (e.g. {"keys":[...]} — required if JWKS URL is blank)';
+    staticJwksInp.dataset.iamOidcStaticJwks = '1';
     const rsaLabel = el('label', 'check-row');
     const rsaChk = document.createElement('input');
     rsaChk.type = 'checkbox';
@@ -1442,7 +1482,7 @@
     const saveBtn = el('button', 'btn-primary', '+ Save OIDC Provider');
     saveBtn.type = 'button';
     saveBtn.dataset.iamOidcSave = '1';
-    form.append(slugInp, issInp, cidInp, jwksInp, rsaLabel, saveBtn);
+    form.append(slugInp, issInp, cidInp, jwksInp, staticJwksInp, rsaLabel, saveBtn);
     oidcList.parentNode.insertBefore(form, oidcList);
   }
 
@@ -1802,7 +1842,13 @@
       const password = inp?.value || '';
       if (!password) { showToast('error', 'Enter a vault passphrase to enroll.'); return; }
       if (inp) inp.value = '';
-      send({ t: 'vault_action', op: 'enroll_vault', password });
+      send({
+        t: 'vault_action',
+        op: 'enroll_vault',
+        password,
+        username: state?.cloud?.cloud_user || undefined,
+        user_id: state?.cloud?.user_id || undefined,
+      });
       return;
     }
     if (e.target.closest('[data-vault-unlock-btn]')) {
@@ -2164,16 +2210,36 @@
       const issuer = root.querySelector('[data-iam-oidc-issuer]')?.value?.trim();
       const client_id = root.querySelector('[data-iam-oidc-client-id]')?.value?.trim();
       const jwks_url = root.querySelector('[data-iam-oidc-jwks-uri]')?.value?.trim() || null;
+      const staticJwksRaw = root.querySelector('[data-iam-oidc-static-jwks]')?.value?.trim() || '';
       const allow_classical_rsa = Boolean(root.querySelector('[data-iam-oidc-allow-rsa]')?.checked);
       if (!slug || !issuer || !client_id) {
         showToast('error', 'Enter OIDC provider slug, issuer, and client ID.');
         return;
+      }
+      if (!jwks_url && !staticJwksRaw) {
+        showToast('error', 'Provide either a JWKS URL or Static JWKS JSON.');
+        return;
+      }
+      let static_jwks = null;
+      if (staticJwksRaw) {
+        try {
+          const parsed = JSON.parse(staticJwksRaw);
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Array.isArray(parsed.keys)) {
+            showToast('error', 'Static JWKS JSON must be a JSON object with a "keys" array.');
+            return;
+          }
+          static_jwks = parsed;
+        } catch {
+          showToast('error', 'Static JWKS must be valid JSON (e.g. {"keys":[...]}).');
+          return;
+        }
       }
       const resp = await cloudApiCall('POST', `/api/cloud/orgs/${encodeURIComponent(iamOrgSlug)}/oidc/providers`, {
         slug,
         issuer,
         client_id,
         ...(jwks_url ? { jwks_url } : {}),
+        ...(static_jwks ? { static_jwks } : {}),
         allow_classical_rsa,
       });
       if (resp.status >= 200 && resp.status < 300) {

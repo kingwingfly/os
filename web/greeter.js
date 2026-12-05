@@ -115,6 +115,9 @@ async function greeterCall(op, args, scope) {
       const enrolled = await pqcEnrollVault(body.user_id, args.enrollPassphrase, {
         origin: location.origin,
         kernelPort: kernelPort(),
+        expectedUserId: body.user_id,
+        expectedUsername: body.username ?? body.user ?? username,
+        expectedUid: typeof body.uid === 'number' ? body.uid : undefined,
       });
       if (enrolled?.recovery_key_display && !args?.skipRecoveryModal) {
         await showOneTimeSecretDialog({

@@ -2814,6 +2814,7 @@ fn validate_portal_request(request: &PortalRequest) -> Result<()> {
                 new_password,
                 recovery_key,
                 username,
+                user_id,
                 ..
             } => {
                 if !matches!(
@@ -2839,6 +2840,9 @@ fn validate_portal_request(request: &PortalRequest) -> Result<()> {
                 }
                 if let Some(u) = username {
                     validate_portal_str(u, 128, true)?;
+                }
+                if let Some(uid) = user_id {
+                    validate_portal_str(uid, 128, true)?;
                 }
                 Ok(())
             }
@@ -2879,6 +2883,12 @@ fn validate_portal_response(response: &PortalResponse) -> Result<()> {
                 }
                 if let Some(uid) = cloud.user_id.as_deref() {
                     validate_portal_str(uid, 128, true)?;
+                }
+                if let Some(err) = cloud.vault_status_error.as_deref() {
+                    validate_portal_str(err, 512, true)?;
+                }
+                if let Some(code) = cloud.vault_status_code.as_deref() {
+                    validate_portal_str(code, 128, true)?;
                 }
                 if cloud.attached_devices.len() > 32 {
                     return Err(Errno::E2BIG);

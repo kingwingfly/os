@@ -948,6 +948,26 @@ const vaultHost = createVaultHost({
   getKernelCloudIdentity: () => {
     try { return kernel ? JSON.parse(kernel.cloud_status()) : null; } catch { return null; }
   },
+  onRemoteSync: msg => {
+    // Codex M4 + Additional High 3: When a sibling tab rotates, replaces, or logs out the browser
+    // Cloud session, immediately detach THIS tab's kernel Cloud credentials and notify the page!
+    if (
+      msg.type === 'vault-session-rotated'
+      || msg.type === 'vault-session-replaced'
+      || msg.type === 'vault-logout'
+    ) {
+      void (async () => {
+        try { await driveCloudOnlineTarget('stop'); } catch {}
+        try { await kernel?.cloud_sign_out?.(); } catch {}
+        broadcast({
+          v: VERSION,
+          type: 'event',
+          event: 'vault-session-invalidated',
+          value: { type: msg.type, user_id: msg.user_id ?? msg.userId ?? null },
+        });
+      })();
+    }
+  },
 });
 
 function zeroizeVaultCustody(opts = undefined) {
@@ -3651,6 +3671,9 @@ async function guiRequest(type, args) {
     const username = typeof args?.username === 'string' ? args.username.trim() : '';
     const password = typeof args?.password === 'string' ? args.password : '';
     if (!username) throw { errno: 'EINVAL', message: 'Select a local account.' };
+    // Codex Additional High 3: Explicitly wipe Worker vault custody BEFORE switching local UID
+    // or refreshing the login session so a previous user's vault can never survive user switch!
+    await vaultHost.handleRpc('vault_lock', { reason: 'lock', wipeIdb: true, broadcast: true });
     const switched = await kernel.gui_local_switch_user(username, password);
     // Tear down the prior UID's apps while `greeter.service` still masks the screen,
     // then stop `greeter.service` and wait for its modal surface to unmap BEFORE

@@ -1,5 +1,28 @@
 // Shared blocking modals for one-time Root Bootstrap (Codex B2) and
-// reliable one-time Recovery Key / SA Private Key handoff (Codex M3).
+// reliable one-time Recovery Key / SA Private Key handoff (Codex M3 + H1).
+
+// Active one-time secret dialogs & download object URLs tracked so account switches,
+// lock, logout, and poweroff IMMEDIATELY close/clear every displayed secret (Codex H1).
+const activeSecretDialogs = new Set();
+
+export function dismissOneTimeSecretDialogs({ kinds = null } = {}) {
+  const allowed = Array.isArray(kinds) && kinds.length > 0 ? new Set(kinds) : null;
+  for (const entry of [...activeSecretDialogs]) {
+    if (allowed && !allowed.has(entry.kind)) continue;
+    try { entry.forceClose(); } catch {}
+  }
+  if (typeof document !== 'undefined') {
+    for (const el of document.querySelectorAll('[data-pqc-secret-modal]')) {
+      const k = el.dataset?.pqcSecretModal || '';
+      if (allowed && !allowed.has(k)) continue;
+      for (const pre of el.querySelectorAll('[data-pqc-secret-value]')) {
+        pre.textContent = '';
+      }
+      try { el.close?.(); } catch {}
+      el.remove();
+    }
+  }
+}
 
 /**
  * Prompt the user in a blocking modal dialog to enter BOTH the one-time deployment
@@ -173,9 +196,19 @@ export function showOneTimeSecretDialog({
   if (typeof document === 'undefined' || !document.body) {
     return Promise.resolve();
   }
-  document.querySelector('[data-pqc-secret-modal]')?.remove();
+  dismissOneTimeSecretDialogs();
 
   return new Promise(resolve => {
+    let secretValue = String(secretText ?? '');
+    const activeBlobUrls = new Map();
+    const revokeAllBlobs = () => {
+      for (const [url, timer] of activeBlobUrls) {
+        if (timer != null) clearTimeout(timer);
+        try { URL.revokeObjectURL(url); } catch {}
+      }
+      activeBlobUrls.clear();
+    };
+
     const overlay = document.createElement('dialog');
     overlay.dataset.pqcSecretModal = kind;
     overlay.setAttribute('aria-label', title);
@@ -193,7 +226,7 @@ export function showOneTimeSecretDialog({
 
     const pre = document.createElement('pre');
     pre.dataset.pqcSecretValue = '1';
-    pre.textContent = secretText;
+    pre.textContent = secretValue;
     pre.style.cssText = 'margin:0 0 12px;padding:10px;max-height:220px;overflow:auto;background:#0e1014;color:#e5e7eb;border-radius:6px;font-size:11px;white-space:pre-wrap;word-break:break-all;';
 
     let ackCheckbox = null;
@@ -219,7 +252,8 @@ export function showOneTimeSecretDialog({
     copyBtn.textContent = 'Copy';
     copyBtn.style.cssText = 'padding:7px 12px;border-radius:6px;border:1px solid #4b5563;background:#262932;color:#e5e7eb;cursor:pointer;';
     copyBtn.onclick = () => {
-      void navigator.clipboard?.writeText?.(secretText).then(() => { copyBtn.textContent = 'Copied'; }).catch(() => {});
+      if (!secretValue) return;
+      void navigator.clipboard?.writeText?.(secretValue).then(() => { copyBtn.textContent = 'Copied'; }).catch(() => {});
     };
 
     const dlBtn = document.createElement('button');
@@ -228,13 +262,18 @@ export function showOneTimeSecretDialog({
     dlBtn.textContent = 'Download';
     dlBtn.style.cssText = 'padding:7px 12px;border-radius:6px;border:1px solid #4b5563;background:#262932;color:#e5e7eb;cursor:pointer;';
     dlBtn.onclick = () => {
-      const blob = new Blob([secretText + '\n'], { type: filename.endsWith('.json') ? 'application/json' : 'text/plain' });
+      if (!secretValue) return;
+      const blob = new Blob([secretValue + '\n'], { type: filename.endsWith('.json') ? 'application/json' : 'text/plain' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
       a.download = filename;
       a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      const t = setTimeout(() => {
+        activeBlobUrls.delete(url);
+        try { URL.revokeObjectURL(url); } catch {}
+      }, 1000);
+      activeBlobUrls.set(url, t);
     };
 
     const closeBtn = document.createElement('button');
@@ -251,14 +290,31 @@ export function showOneTimeSecretDialog({
     }
 
     let settled = false;
+    let dialogEntry = null;
+    const teardownDom = () => {
+      if (dialogEntry) activeSecretDialogs.delete(dialogEntry);
+      secretValue = '';
+      revokeAllBlobs();
+      pre.textContent = '';
+      try { overlay.close?.(); } catch {}
+      overlay.remove();
+    };
     const finish = () => {
       if (settled) return;
       if (requireAck && !ackCheckbox?.checked) return;
       settled = true;
-      pre.textContent = '';
-      overlay.remove();
+      teardownDom();
       resolve();
     };
+    const forceClose = () => {
+      teardownDom();
+      if (!settled) {
+        settled = true;
+        resolve();
+      }
+    };
+    dialogEntry = { kind, forceClose };
+    activeSecretDialogs.add(dialogEntry);
     closeBtn.onclick = finish;
     overlay.addEventListener('cancel', ev => {
       if (requireAck) {

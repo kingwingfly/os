@@ -20,7 +20,7 @@ use sha2::{Digest, Sha384};
 use slh_dsa::signature::rand_core::{Infallible, TryCryptoRng, TryRng};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{OnceLock, atomic::{AtomicU64, Ordering}};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const READY: Duration = Duration::from_secs(60);
@@ -834,26 +834,61 @@ pub fn bootstrap_secret(repo_root: &Path) -> Result<String> {
     ))
 }
 
-fn derive_e2e_root_password_from_bootstrap(bs: &str) -> String {
-    let mut h = Sha384::new();
-    h.update(b"os.e2e.independent-root-passphrase.v1\0");
-    h.update(bs.as_bytes());
-    let digest = h.finalize();
-    let mut derived = String::from("pqc-root-");
-    for byte in &digest[..16] {
-        use std::fmt::Write as _;
-        let _ = write!(&mut derived, "{byte:02x}");
+static EPHEMERAL_E2E_ROOT_PASSWORD: OnceLock<String> = OnceLock::new();
+
+/// Generate a cryptographically random 256-bit CSPRNG root passphrase for fresh ephemeral E2E
+/// stores (Codex B2: NEVER deterministically derived from `bootstrap_secret`).
+pub fn generate_random_root_password() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    #[cfg(unix)]
+    {
+        use std::io::Read as _;
+        let mut f = fs::File::open("/dev/urandom").map_err(|e| {
+            CdpError::Message(format!(
+                "failed to open /dev/urandom for E2E root password: {e}"
+            ))
+        })?;
+        f.read_exact(&mut bytes).map_err(|e| {
+            CdpError::Message(format!(
+                "failed to read CSPRNG bytes for E2E root password: {e}"
+            ))
+        })?;
     }
-    derived
+    #[cfg(not(unix))]
+    {
+        return Err(CdpError::Message(
+            "OS_E2E_ROOT_PASSWORD, ROOT_PASSWORD, or .local-password is required on non-Unix hosts"
+                .into(),
+        ));
+    }
+    Ok(format!("pqc-e2e-{}", URL_SAFE_NO_PAD.encode(bytes)))
 }
 
-/// Resolve the independent root passphrase (Codex B2: ALWAYS distinct from `bootstrap_secret`).
+/// Resolve the independent root passphrase (Codex B2: ALWAYS distinct from `bootstrap_secret`,
+/// NEVER deterministically derived from `bootstrap_secret`).
+///
+/// Order:
+/// 1. Explicit env (`OS_E2E_ROOT_PASSWORD`, `OS_TEST_ROOT_PASSWORD`, `ROOT_PASSWORD`, `OS_PASSWORD`) —
+///    REJECTED if equal to `bootstrap_secret`.
+/// 2. `.local-password` in the repo/main worktree root — REJECTED if equal to `bootstrap_secret`.
+/// 3. For freshly initialized ephemeral stores with no `.local-password`, generate a process-local
+///    256-bit CSPRNG passphrase (completely independent of `bootstrap_secret`).
 pub fn root_password(repo_root: &Path) -> Result<String> {
     let bs = bootstrap_secret(repo_root).ok();
-    for key in ["OS_TEST_ROOT_PASSWORD", "ROOT_PASSWORD", "OS_PASSWORD"] {
+    for key in [
+        "OS_E2E_ROOT_PASSWORD",
+        "OS_TEST_ROOT_PASSWORD",
+        "ROOT_PASSWORD",
+        "OS_PASSWORD",
+    ] {
         if let Ok(val) = std::env::var(key) {
             let trimmed = val.trim();
-            if !trimmed.is_empty() && bs.as_deref() != Some(trimmed) {
+            if !trimmed.is_empty() {
+                if bs.as_deref() == Some(trimmed) {
+                    return Err(CdpError::Message(format!(
+                        "Codex B2: {key} MUST differ from deployment bootstrap secret (ADMIN_PASSWORD)"
+                    )));
+                }
                 return Ok(trimmed.to_owned());
             }
         }
@@ -862,17 +897,31 @@ pub fn root_password(repo_root: &Path) -> Result<String> {
         let local_pw = root.join(".local-password");
         if let Ok(text) = fs::read_to_string(&local_pw) {
             let val = text.trim();
-            if !val.is_empty() && bs.as_deref() != Some(val) {
+            if !val.is_empty() {
+                if bs.as_deref() == Some(val) {
+                    return Err(CdpError::Message(format!(
+                        "Codex B2: {} MUST differ from deployment bootstrap secret (ADMIN_PASSWORD)",
+                        local_pw.display()
+                    )));
+                }
                 return Ok(val.to_owned());
             }
         }
     }
-    if let Some(bs_val) = bs {
-        return Ok(derive_e2e_root_password_from_bootstrap(&bs_val));
+    // Fresh ephemeral store with no `.local-password`: use a CSPRNG random passphrase cached for
+    // this E2E process (never derived from `bootstrap_secret`).
+    let generated = if let Some(existing) = EPHEMERAL_E2E_ROOT_PASSWORD.get() {
+        existing.clone()
+    } else {
+        let fresh = generate_random_root_password()?;
+        EPHEMERAL_E2E_ROOT_PASSWORD.get_or_init(|| fresh).clone()
+    };
+    if bs.as_deref() == Some(generated.as_str()) {
+        return Err(CdpError::Message(
+            "Codex B2: generated root password collided with bootstrap_secret".into(),
+        ));
     }
-    Err(CdpError::Message(
-        "could not determine independent root password from OS_TEST_ROOT_PASSWORD, ROOT_PASSWORD, OS_PASSWORD, .local-password, or .dev.vars".into(),
-    ))
+    Ok(generated)
 }
 
 /// Deterministic SHA-384 counter DRBG for repeatable E2E-only root SLH-DSA-SHA2-256s keygen.
@@ -1139,8 +1188,9 @@ mod tests {
     fn root_password_reads_dev_vars_and_local_password() {
         let tmp = std::env::temp_dir().join(format!("os-e2e-pw-{}", unique_suffix()));
         fs::create_dir_all(&tmp).unwrap();
-        // Only exercise file fallback when env vars aren't overriding.
-        if std::env::var("OS_TEST_BOOTSTRAP_SECRET").is_err()
+        // Only exercise file/CSPRNG fallback when env vars aren't overriding.
+        if std::env::var("OS_E2E_ROOT_PASSWORD").is_err()
+            && std::env::var("OS_TEST_BOOTSTRAP_SECRET").is_err()
             && std::env::var("BOOTSTRAP_SECRET").is_err()
             && std::env::var("OS_TEST_ADMIN_PASSWORD").is_err()
             && std::env::var("OS_TEST_ROOT_PASSWORD").is_err()
@@ -1154,11 +1204,29 @@ mod tests {
             // Distinct .local-password is preserved as root_password.
             assert_eq!(root_password(&tmp).unwrap(), "local-secret");
             assert_ne!(root_password(&tmp).unwrap(), bootstrap_secret(&tmp).unwrap());
-            // When .local-password mistakenly equals ADMIN_PASSWORD, root_password derives a distinct secret.
+            // Codex B2: When .local-password equals ADMIN_PASSWORD, MUST reject (never silently derive!).
             fs::write(tmp.join(".local-password"), "dev-secret\n").unwrap();
-            let derived = root_password(&tmp).unwrap();
-            assert_ne!(derived, "dev-secret");
-            assert!(derived.starts_with("pqc-root-"));
+            let err = root_password(&tmp).unwrap_err().to_string();
+            assert!(
+                err.contains("MUST differ from deployment bootstrap secret"),
+                "expected B2 rejection when .local-password equals ADMIN_PASSWORD, got: {err}"
+            );
+            // Fresh ephemeral store with no .local-password uses a CSPRNG random passphrase
+            // completely independent of ADMIN_PASSWORD.
+            fs::remove_file(tmp.join(".local-password")).unwrap();
+            let ephemeral1 = root_password(&tmp).unwrap();
+            assert!(ephemeral1.starts_with("pqc-e2e-"));
+            assert_ne!(ephemeral1, "dev-secret");
+            fs::write(tmp.join(".dev.vars"), "ADMIN_PASSWORD=another-secret\n").unwrap();
+            let ephemeral2 = root_password(&tmp).unwrap();
+            assert_eq!(
+                ephemeral1, ephemeral2,
+                "process-local ephemeral CSPRNG passphrase must not depend on ADMIN_PASSWORD"
+            );
+            let r1 = generate_random_root_password().unwrap();
+            let r2 = generate_random_root_password().unwrap();
+            assert_ne!(r1, r2, "CSPRNG generator must produce fresh random passphrases");
+            assert!(r1.starts_with("pqc-e2e-") && r1.len() >= 48);
         }
         let _ = fs::remove_dir_all(&tmp);
     }

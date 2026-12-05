@@ -111,6 +111,10 @@ pub struct CloudAccountSummary {
     pub vault_unlocked: bool,
     #[serde(default)]
     pub strict_volatile: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_status_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_status_code: Option<String>,
 }
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +159,8 @@ pub enum AccountPortalAction {
         recovery_key: Option<String>,
         #[serde(default)]
         username: Option<String>,
+        #[serde(default)]
+        user_id: Option<String>,
     },
 }
 #[allow(clippy::large_enum_variant)]

@@ -56,8 +56,12 @@ export async function seedAuthenticate({
   bootstrapSecret,
   rootPassword,
   recoveryOut = '',
+  allowStdoutRecoveryKey = false,
+  env = process.env,
   fetchFn,
   log = console.log,
+  openFile = open,
+  unlinkFile = unlink,
 } = {}) {
   const status = await pqcCloudStatus({ origin, fetchFn }).catch(() => null);
   let auth;
@@ -71,15 +75,30 @@ export async function seedAuthenticate({
     if (rootPassword === bootstrapSecret) {
       throw new Error('Root passphrase MUST be distinct from the deployment bootstrap secret (ADMIN_PASSWORD).');
     }
-    // Pre-open `--recovery-out` exclusively (`0o600`, O_CREAT|O_EXCL) before bootstrapping so a
-    // colliding or unwritable output path fails cleanly before root is enrolled.
+    const resolvedRecoveryOut = String(recoveryOut || env?.OS_RECOVERY_OUT || '').trim();
+    // Codex M3: NEVER execute first-time root bootstrap without a durable recovery-key handoff!
+    // Require `--recovery-out <path>` / `OS_RECOVERY_OUT` (or explicit `--allow-stdout-recovery-key`
+    // for interactive local dev) BEFORE calling `/api/cloud-auth/bootstrap-root`.
+    if (!resolvedRecoveryOut && !allowStdoutRecoveryKey) {
+      throw new Error(
+        'First-time root bootstrap requires --recovery-out <path> (or OS_RECOVERY_OUT) to durably save the one-time recovery key with 0600 permissions, or pass --allow-stdout-recovery-key for interactive local dev.',
+      );
+    }
+
+    // Codex M3: Pre-open `--recovery-out` exclusively (`0o600`, O_CREAT|O_EXCL), write AND fsync
+    // the locally generated recovery key BEFORE sending `POST /api/cloud-auth/bootstrap-root`,
+    // and remove the file ONLY if writing fails or the HTTP POST itself fails (NEVER delete it
+    // after the server has already committed root enrollment!).
     let preOpenedFh = null;
-    if (recoveryOut) {
-      preOpenedFh = await open(
-        recoveryOut,
+    let fileCreated = false;
+    let bootstrapCommitted = false;
+    if (resolvedRecoveryOut) {
+      preOpenedFh = await openFile(
+        resolvedRecoveryOut,
         fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY,
         0o600,
       );
+      fileCreated = true;
       await preOpenedFh.chmod(0o600).catch(() => {});
     }
     try {
@@ -87,22 +106,36 @@ export async function seedAuthenticate({
         origin,
         persistReload: false,
         fetchFn,
+        onBeforeCommit: preOpenedFh
+          ? async ({ recovery_key_display }) => {
+              const keyText = String(recovery_key_display || '').trim();
+              if (!keyText) {
+                throw new Error('Enrollment did not produce a usable root recovery key.');
+              }
+              await preOpenedFh.writeFile(`${keyText}\n`, 'utf8');
+              await preOpenedFh.sync();
+              await preOpenedFh.close();
+              preOpenedFh = null;
+            }
+          : undefined,
       });
-      if (preOpenedFh) {
-        await preOpenedFh.writeFile(`${String(auth.recovery_key_display || '').trim()}\n`, 'utf8');
-        await preOpenedFh.sync().catch(() => {});
-        await preOpenedFh.close();
-        preOpenedFh = null;
-        log(`Bootstrapped root PQC vault (${auth.user_id}). Recovery key written exclusively (0600) to ${recoveryOut} [redacted from stdout].`);
-      } else if (auth.recovery_key_display) {
-        log(`Bootstrapped root PQC vault (${auth.user_id}). Recovery key masked on stdout: ${maskRecoveryKey(auth.recovery_key_display)} (pass --recovery-out <path> to save securely with 0600 permissions).`);
-      }
+      bootstrapCommitted = true;
     } catch (err) {
       if (preOpenedFh) {
         await preOpenedFh.close().catch(() => {});
-        await unlink(recoveryOut).catch(() => {});
+        preOpenedFh = null;
+      }
+      // Remove the recovery file ONLY if the server has NOT committed root enrollment!
+      if (fileCreated && !bootstrapCommitted && err?.bootstrapHttpCommitted !== true) {
+        await unlinkFile(resolvedRecoveryOut).catch(() => {});
       }
       throw err;
+    }
+
+    if (resolvedRecoveryOut) {
+      log(`Bootstrapped root PQC vault (${auth.user_id}). Recovery key written & fsynced exclusively (0600) to ${resolvedRecoveryOut} [redacted from stdout].`);
+    } else if (auth.recovery_key_display) {
+      log(`Bootstrapped root PQC vault (${auth.user_id}). One-time root recovery key (--allow-stdout-recovery-key): ${auth.recovery_key_display}`);
     }
   } else {
     if (!rootPassword) {
@@ -125,6 +158,7 @@ async function main() {
       'bootstrap-secret': { type: 'string' },
       'root-password': { type: 'string' },
       'recovery-out': { type: 'string' },
+      'allow-stdout-recovery-key': { type: 'boolean', default: false },
     },
     strict: true,
     allowPositionals: false,
@@ -150,7 +184,8 @@ async function main() {
     origin,
     bootstrapSecret,
     rootPassword,
-    recoveryOut: values['recovery-out'] || '',
+    recoveryOut: values['recovery-out'] || process.env.OS_RECOVERY_OUT || '',
+    allowStdoutRecoveryKey: Boolean(values['allow-stdout-recovery-key']),
   });
 
   const cookie = auth.response.headers.getSetCookie().map(set => set.split(';')[0]).find(set => set.startsWith('os_session='));

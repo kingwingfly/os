@@ -335,6 +335,12 @@ struct PendingSaKey {
     sa_id: String,
     label: Option<String>,
     expires_at: Option<u64>,
+    binding: os_services::settings::PendingSaKeyBinding,
+}
+
+fn probe_cloud_ctl_identity() -> Result<os_services::settings::CloudCtlIdentity, String> {
+    let (status, body) = invoke_cloud_ctl("GET", "/api/cloud/context", None);
+    os_services::settings::parse_cloud_ctl_identity(status, &body)
 }
 
 fn valid_sa_path_segment(val: &str) -> bool {
@@ -575,11 +581,26 @@ impl SettingsApp {
                     self.core.error = Some("Another settings action is already in progress.".into());
                     return self.push_snapshot();
                 }
+                // Codex H1: Capture initiating Cloud identity + generation (both from Settings state
+                // AND live `/dev/cloud-ctl`) BEFORE requesting SA keypair generation.
+                let binding = match os_services::settings::capture_sa_key_binding(
+                    self.core.cloud_identity_gen,
+                    &self.core.cloud,
+                    probe_cloud_ctl_identity(),
+                ) {
+                    Ok(b) => b,
+                    Err(msg) => {
+                        self.core.notice = None;
+                        self.core.error = Some(msg);
+                        return self.push_snapshot();
+                    }
+                };
                 self.pending_sa_key = Some(PendingSaKey {
                     org_slug: org_slug.clone(),
                     sa_id: sa_id.clone(),
                     label: label.clone(),
                     expires_at,
+                    binding,
                 });
                 self.send_mutating_portal(PortalRequest::Account {
                     action: AccountPortalAction::CreateSaKey {
@@ -597,6 +618,7 @@ impl SettingsApp {
                 new_password,
                 recovery_key,
                 username,
+                user_id,
             } => {
                 let op = op.trim().to_owned();
                 if !matches!(
@@ -620,6 +642,7 @@ impl SettingsApp {
                         new_password,
                         recovery_key,
                         username,
+                        user_id,
                     },
                 })?;
             }
@@ -1172,45 +1195,62 @@ impl SettingsApp {
                                         false,
                                         Some("No pending Service Account key request matched.".into()),
                                     ),
-                                    Some(p) => match serde_json::from_str::<Value>(&public_jwk_json) {
-                                        Err(_) => (
-                                            false,
-                                            Some("Generated Service Account public JWK was malformed.".into()),
-                                        ),
-                                        Ok(public_jwk) => {
-                                            let mut req_body = json!({
-                                                "public_jwk": public_jwk,
-                                                "kem_public_key_b64": kem_public_key_b64,
-                                            });
-                                            if let Some(lbl) = p
-                                                .label
-                                                .as_deref()
-                                                .map(str::trim)
-                                                .filter(|s| !s.is_empty())
-                                            {
-                                                req_body["label"] = Value::String(lbl.to_owned());
-                                            }
-                                            if let Some(exp) = p.expires_at {
-                                                req_body["expires_at"] = Value::Number(exp.into());
-                                            }
-                                            let path = format!(
-                                                "/api/cloud/orgs/{}/service-accounts/{}/keys",
-                                                p.org_slug, p.sa_id
-                                            );
-                                            let (status, resp_body) =
-                                                invoke_cloud_ctl("POST", &path, Some(req_body));
-                                            if (200..300).contains(&status) {
-                                                (true, None)
-                                            } else {
-                                                let detail = resp_body
-                                                    .get("error")
-                                                    .and_then(Value::as_str)
-                                                    .map(str::to_owned)
-                                                    .unwrap_or_else(|| format!("HTTP {status}"));
-                                                (false, Some(detail))
+                                    Some(p) => {
+                                        // Codex H1: Re-verify initiating Cloud account + generation
+                                        // AND live `/dev/cloud-ctl` identity BEFORE submitting the
+                                        // registration POST. Abort & tell browser to discard pending
+                                        // private key if changed!
+                                        if let Err(mismatch_err) =
+                                            os_services::settings::verify_sa_key_commit_binding(
+                                                &p.binding,
+                                                self.core.cloud_identity_gen,
+                                                &self.core.cloud,
+                                                probe_cloud_ctl_identity(),
+                                            )
+                                        {
+                                            (false, Some(mismatch_err))
+                                        } else {
+                                            match serde_json::from_str::<Value>(&public_jwk_json) {
+                                                Err(_) => (
+                                                    false,
+                                                    Some("Generated Service Account public JWK was malformed.".into()),
+                                                ),
+                                                Ok(public_jwk) => {
+                                                    let mut req_body = json!({
+                                                        "public_jwk": public_jwk,
+                                                        "kem_public_key_b64": kem_public_key_b64,
+                                                    });
+                                                    if let Some(lbl) = p
+                                                        .label
+                                                        .as_deref()
+                                                        .map(str::trim)
+                                                        .filter(|s| !s.is_empty())
+                                                    {
+                                                        req_body["label"] = Value::String(lbl.to_owned());
+                                                    }
+                                                    if let Some(exp) = p.expires_at {
+                                                        req_body["expires_at"] = Value::Number(exp.into());
+                                                    }
+                                                    let path = format!(
+                                                        "/api/cloud/orgs/{}/service-accounts/{}/keys",
+                                                        p.org_slug, p.sa_id
+                                                    );
+                                                    let (status, resp_body) =
+                                                        invoke_cloud_ctl("POST", &path, Some(req_body));
+                                                    if (200..300).contains(&status) {
+                                                        (true, None)
+                                                    } else {
+                                                        let detail = resp_body
+                                                            .get("error")
+                                                            .and_then(Value::as_str)
+                                                            .map(str::to_owned)
+                                                            .unwrap_or_else(|| format!("HTTP {status}"));
+                                                        (false, Some(detail))
+                                                    }
+                                                }
                                             }
                                         }
-                                    },
+                                    }
                                 };
                                 self.core.busy = true;
                                 self.send_or_queue_finalize_sa_key(

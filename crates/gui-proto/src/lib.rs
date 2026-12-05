@@ -1324,6 +1324,8 @@ mod tests {
                         keyless: false,
                         vault_unlocked: true,
                         strict_volatile: false,
+                        vault_status_error: Some("stored key slot corrupted".into()),
+                        vault_status_code: Some("vault_storage_integrity_error".into()),
                     },
                     notice: None,
                 },
@@ -1399,6 +1401,7 @@ mod tests {
                 new_password: None,
                 recovery_key: None,
                 username: None,
+                user_id: None,
             }
         );
         assert!(
