@@ -4,6 +4,8 @@
 .wrangler
 .dev.vars
 .local-password
+.local-recovery-key
+.local-recovery-key*
 node_modules
 dist
 target

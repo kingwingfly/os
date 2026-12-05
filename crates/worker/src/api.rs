@@ -1150,6 +1150,30 @@ struct SealedEnrollment {
     recovery_wrapped_at_rest: String,
 }
 
+/// Enforce canonical server default Argon2id work factors so real login challenges NEVER disclose
+/// account existence or state via non-default KDF costs compared to `synthetic_challenge_params` (M8).
+fn validate_canonical_kdf_params(kdf: &pqc_auth::KdfParams) -> std::result::Result<(), Reply> {
+    pqc_auth::validate_kdf_params(kdf).map_err(|e| Reply::error(&e, 400))?;
+    if kdf.m_kib != pqc_auth::DEFAULT_M_KIB
+        || kdf.t != pqc_auth::DEFAULT_T
+        || kdf.p != pqc_auth::DEFAULT_P
+    {
+        return Err(Reply::error(
+            "KDF work factors must match server canonical defaults",
+            400,
+        ));
+    }
+    Ok(())
+}
+
+/// Explicitly attribute non-OIDC PQC browser sessions in `session_auth_meta` so OIDC provider
+/// revocation can fail closed on unattributed legacy cookies without ever affecting valid PQC
+/// sessions (Additional High 4).
+fn record_pqc_session_meta(db: &mut Db, raw_token: &str) {
+    let sess_key = auth::token_hash(raw_token);
+    crate::identity::record_session_auth_meta(db, &sess_key, "pqc", None, None);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_and_seal_enrollment(
     session_secret: &str,
@@ -1164,24 +1188,28 @@ fn validate_and_seal_enrollment(
     pw_wrapped_keys: &pqc_auth::WrappedKeySlot,
     recovery_wrapped_keys: &pqc_auth::WrappedKeySlot,
 ) -> std::result::Result<SealedEnrollment, Reply> {
-    pqc_auth::validate_kdf_params(kdf).map_err(|e| Reply::error(&e, 400))?;
-    let recovery_salt_b64 = match recovery_salt_b64 {
-        Some(raw) => {
-            let decoded = auth::decode_b64url_exact::<{ pqc_auth::KDF_SALT_LEN }>(
-                raw,
-                "recovery_salt_b64",
-            )
-            .map_err(|e| Reply::error(&e, 400))?;
-            if base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(decoded) != raw {
-                return Err(Reply::error(
-                    "recovery_salt_b64 must be canonical unpadded base64url",
-                    400,
-                ));
-            }
-            raw.to_owned()
-        }
-        None => kdf.salt_b64.clone(),
+    validate_canonical_kdf_params(kdf)?;
+    let Some(raw_recovery_salt) = recovery_salt_b64 else {
+        return Err(Reply::error("recovery_salt_b64 is required", 400));
     };
+    let decoded = auth::decode_b64url_exact::<{ pqc_auth::KDF_SALT_LEN }>(
+        raw_recovery_salt,
+        "recovery_salt_b64",
+    )
+    .map_err(|e| Reply::error(&e, 400))?;
+    if base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(decoded) != raw_recovery_salt {
+        return Err(Reply::error(
+            "recovery_salt_b64 must be canonical unpadded base64url",
+            400,
+        ));
+    }
+    if raw_recovery_salt == kdf.salt_b64 {
+        return Err(Reply::error(
+            "recovery_salt_b64 must differ from kdf.salt_b64",
+            400,
+        ));
+    }
+    let recovery_salt_b64 = raw_recovery_salt.to_owned();
     auth::decode_b64url_exact::<{ pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN }>(auth_pk_b64, "auth_pk")
         .map_err(|e| Reply::error(&e, 400))?;
     auth::decode_b64url_exact::<{ pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN }>(
@@ -1699,6 +1727,7 @@ pub(crate) fn cloud_auth_login_db(
             return storage_integrity_error("missing persisted recovery_salt_b64").keep();
         };
         let (mut reply_body, token) = auth::renew_or_issue(db, existing_token, key, user.id);
+        record_pqc_session_meta(db, &token);
         // Do NOT auto-mint a server unlock_share during login (H6).
         if let Some(obj) = reply_body.as_object_mut() {
             obj.insert("signed_in".into(), json!(true));
@@ -1760,6 +1789,7 @@ pub(crate) fn cloud_auth_login_db(
         );
     }
     let (mut reply_body, token) = auth::renew_or_issue(db, existing_token, key, user.id);
+    record_pqc_session_meta(db, &token);
     // Do NOT auto-mint a server unlock_share during login/switch (H6).
     let pqc = (!is_guest_id(user.id)).then(|| ensure_user_pqc_row(db, user.id));
     if let Some(obj) = reply_body.as_object_mut() {
@@ -1946,6 +1976,7 @@ pub(crate) fn cloud_auth_register_db(
     }
     // Do NOT auto-mint a server unlock_share during registration (H6).
     let (mut reply_body, token) = auth::issue(db, key, uid);
+    record_pqc_session_meta(db, &token);
     if let Some(obj) = reply_body.as_object_mut() {
         obj.insert("signed_in".into(), json!(true));
         obj.insert("cloud_user".into(), json!(name));
@@ -2077,6 +2108,7 @@ pub(crate) fn cloud_auth_bootstrap_root_db(
     });
     // Do NOT auto-mint a server unlock_share during bootstrap (H6).
     let (mut reply_body, token) = auth::issue(db, key, 0);
+    record_pqc_session_meta(db, &token);
     if let Some(obj) = reply_body.as_object_mut() {
         obj.insert("signed_in".into(), json!(true));
         obj.insert("cloud_user".into(), json!("root"));
@@ -2435,6 +2467,9 @@ pub(crate) fn cloud_auth_recover_commit_db(
     {
         return Reply::error(AUTH_RECOVER_COMMIT_FAILED_MSG, 401).keep();
     }
+    if let Err(r) = validate_canonical_kdf_params(&req.new_kdf) {
+        return r.keep();
+    }
     let new_kdf_sha384 = match pqc_auth::hash_kdf_params(&req.new_kdf) {
         Ok(h) => h,
         Err(e) => return Reply::error(&e, 400).keep(),
@@ -2577,8 +2612,8 @@ pub(crate) fn cloud_auth_password_db(
     {
         return Reply::error("Invalid or expired reauth challenge", 401).keep();
     }
-    if let Err(e) = pqc_auth::validate_kdf_params(&req.new_kdf) {
-        return Reply::error(&e, 400).keep();
+    if let Err(r) = validate_canonical_kdf_params(&req.new_kdf) {
+        return r.keep();
     }
     let new_auth_pk = match auth::decode_b64url_exact::<{ pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN }>(
         &req.new_auth_pk_b64,
@@ -2662,6 +2697,7 @@ pub(crate) fn cloud_auth_password_db(
     // Do NOT auto-mint a server unlock_share during password change (H6).
     db.delete_sessions(who.id);
     let (_, token) = auth::issue(db, None, who.id);
+    record_pqc_session_meta(db, &token);
     Reply::ok(json!({
         "ok": true,
         "user_id": pqc.user_id,
@@ -2862,6 +2898,7 @@ pub(crate) fn cloud_auth_rotate_identity_db(
     // Revoke previous sessions & unlock shares; do NOT auto-mint a server unlock_share (H6).
     db.delete_sessions(who.id);
     let (_, token) = auth::issue(db, None, who.id);
+    record_pqc_session_meta(db, &token);
     Reply::ok(json!({
         "ok": true,
         "user_id": pqc.user_id,
@@ -3265,13 +3302,7 @@ mod cloud_auth_pqc_tests {
     const ADMIN_PASSWORD: &str = "bootstrap-admin-secret-0123456789";
 
     fn test_kdf(salt: [u8; pqc_auth::KDF_SALT_LEN]) -> pqc_auth::KdfParams {
-        pqc_auth::KdfParams {
-            alg: pqc_auth::KDF_ALG_ARGON2ID.to_string(),
-            m_kib: pqc_auth::MIN_M_KIB,
-            t: pqc_auth::MIN_T,
-            p: pqc_auth::MIN_P,
-            salt_b64: URL_SAFE_NO_PAD.encode(salt),
-        }
+        pqc_auth::default_kdf_params(salt)
     }
 
     fn cookie_key_from_reply(reply: &Reply) -> String {
@@ -4635,7 +4666,11 @@ mod cloud_auth_pqc_tests {
                     "new_pw_wrapped_keys": rewrapped.new_pw_wrapped_keys,
                 }),
             );
-            assert_eq!(res.status, 401, "mutated KDF (mutate_salt={mutate_salt}) must fail");
+            let expected_status = if mutate_salt { 401 } else { 400 };
+            assert_eq!(
+                res.status, expected_status,
+                "mutated KDF (mutate_salt={mutate_salt}) must fail with {expected_status}"
+            );
             assert!(res.commit);
         }
 
@@ -4744,7 +4779,11 @@ mod cloud_auth_pqc_tests {
                     "new_pw_wrapped_keys": rewrapped.new_pw_wrapped_keys,
                 }),
             );
-            assert_eq!(res.status, 401, "recovery commit mutated KDF (mutate_salt={mutate_salt}) must fail");
+            let expected_status = if mutate_salt { 401 } else { 400 };
+            assert_eq!(
+                res.status, expected_status,
+                "recovery commit mutated KDF (mutate_salt={mutate_salt}) must fail with {expected_status}"
+            );
             assert!(res.commit);
         }
     }
@@ -5256,5 +5295,155 @@ mod cloud_auth_pqc_tests {
         );
         assert_eq!(corrupt_rec_res.status, 401);
         assert_eq!(corrupt_rec_res.body, unknown_rec_res.body);
+    }
+
+    #[test]
+    fn m8_r4_require_distinct_recovery_salt_and_canonical_kdf_work_factors() {
+        let mut db = setup_db();
+        let fake_secret = auth::derive_fake_salt_secret(None, SESSION_SECRET);
+        let enroll = pqc_auth::generate_enrollment_with_params(
+            auth::ROOT_USER_ID,
+            "Root-M8-Pass-1!",
+            test_kdf([0xC1; 32]),
+        )
+        .unwrap();
+
+        // 1. Omitted `recovery_salt_b64` MUST be rejected with 400 on bootstrap-root and register!
+        let boot_no_salt = cloud_auth_bootstrap_root_db(
+            &mut db,
+            None,
+            ADMIN_PASSWORD,
+            SESSION_SECRET,
+            true,
+            json!({
+                "bootstrap_secret": ADMIN_PASSWORD,
+                "user_id": auth::ROOT_USER_ID,
+                "kdf": enroll.kdf_params,
+                "auth_pk_b64": enroll.auth_pk_b64,
+                "recovery_pk_b64": enroll.recovery_pk_b64,
+                "ml_kem_1024_pk_b64": enroll.ml_kem_1024_pk_b64,
+                "ml_dsa_87_pk_b64": enroll.ml_dsa_87_pk_b64,
+                "pw_wrapped_keys": enroll.pw_wrapped_keys,
+                "recovery_wrapped_keys": enroll.recovery_wrapped_keys,
+            }),
+        );
+        assert_eq!(boot_no_salt.status, 400, "M8: bootstrap-root omitting recovery_salt_b64 must fail 400");
+
+        // 2. Reusing `kdf.salt_b64` as `recovery_salt_b64` MUST be rejected with 400!
+        let boot_same_salt = cloud_auth_bootstrap_root_db(
+            &mut db,
+            None,
+            ADMIN_PASSWORD,
+            SESSION_SECRET,
+            true,
+            json!({
+                "bootstrap_secret": ADMIN_PASSWORD,
+                "user_id": auth::ROOT_USER_ID,
+                "kdf": enroll.kdf_params,
+                "recovery_salt_b64": enroll.kdf_params.salt_b64,
+                "auth_pk_b64": enroll.auth_pk_b64,
+                "recovery_pk_b64": enroll.recovery_pk_b64,
+                "ml_kem_1024_pk_b64": enroll.ml_kem_1024_pk_b64,
+                "ml_dsa_87_pk_b64": enroll.ml_dsa_87_pk_b64,
+                "pw_wrapped_keys": enroll.pw_wrapped_keys,
+                "recovery_wrapped_keys": enroll.recovery_wrapped_keys,
+            }),
+        );
+        assert_eq!(boot_same_salt.status, 400, "M8: recovery_salt_b64 equal to kdf.salt_b64 must fail 400");
+
+        // 3. Non-default KDF work factors (even within pqc-auth valid range!) MUST be rejected 400!
+        let mut nondefault_m = enroll.kdf_params.clone();
+        nondefault_m.m_kib = pqc_auth::MIN_M_KIB; // 49152 != DEFAULT_M_KIB (65536)
+        let mut nondefault_t = enroll.kdf_params.clone();
+        nondefault_t.t = pqc_auth::DEFAULT_T + 1;
+        let mut nondefault_p = enroll.kdf_params.clone();
+        nondefault_p.p = pqc_auth::DEFAULT_P + 1;
+        for (label, bad_kdf) in [
+            ("nondefault_m_kib", nondefault_m),
+            ("nondefault_t", nondefault_t),
+            ("nondefault_p", nondefault_p),
+        ] {
+            let uid = auth::new_user_id();
+            let bad_reg = cloud_auth_register_db(
+                &mut db,
+                None,
+                SESSION_SECRET,
+                true,
+                json!({
+                    "username": "m8bad",
+                    "user_id": uid,
+                    "kdf": bad_kdf,
+                    "recovery_salt_b64": enroll.recovery_salt_b64,
+                    "auth_pk_b64": enroll.auth_pk_b64,
+                    "recovery_pk_b64": enroll.recovery_pk_b64,
+                    "ml_kem_1024_pk_b64": enroll.ml_kem_1024_pk_b64,
+                    "ml_dsa_87_pk_b64": enroll.ml_dsa_87_pk_b64,
+                    "pw_wrapped_keys": enroll.pw_wrapped_keys,
+                    "recovery_wrapped_keys": enroll.recovery_wrapped_keys,
+                }),
+            );
+            assert_eq!(bad_reg.status, 400, "M8: register with {label} must fail 400");
+        }
+
+        // 4. Valid registration with canonical defaults + distinct recovery_salt_b64 succeeds,
+        //    records `auth_method = 'pqc'`, and login challenge work factors match synthetic exactly!
+        let uid = auth::new_user_id();
+        let good_enroll = pqc_auth::generate_enrollment_with_params(
+            &uid,
+            "M8-Good-Pass-1!",
+            test_kdf([0xC2; 32]),
+        )
+        .unwrap();
+        let good_reg = cloud_auth_register_db(
+            &mut db,
+            None,
+            SESSION_SECRET,
+            true,
+            json!({
+                "username": "m8good",
+                "user_id": uid,
+                "kdf": good_enroll.kdf_params,
+                "recovery_salt_b64": good_enroll.recovery_salt_b64,
+                "auth_pk_b64": good_enroll.auth_pk_b64,
+                "recovery_pk_b64": good_enroll.recovery_pk_b64,
+                "ml_kem_1024_pk_b64": good_enroll.ml_kem_1024_pk_b64,
+                "ml_dsa_87_pk_b64": good_enroll.ml_dsa_87_pk_b64,
+                "pw_wrapped_keys": good_enroll.pw_wrapped_keys,
+                "recovery_wrapped_keys": good_enroll.recovery_wrapped_keys,
+            }),
+        );
+        assert_eq!(good_reg.status, 201);
+        let reg_sess_key = cookie_key_from_reply(&good_reg);
+        #[derive(Deserialize)]
+        struct MethodRow {
+            auth_method: String,
+        }
+        let meta = db
+            .rows::<MethodRow>(
+                "SELECT auth_method FROM session_auth_meta WHERE session_key = ?",
+                vec![crate::db::text(&reg_sess_key)],
+            )
+            .pop()
+            .expect("PQC register must record session_auth_meta");
+        assert_eq!(meta.auth_method, "pqc");
+
+        let real_ch = cloud_auth_challenge_db(
+            &mut db,
+            None,
+            ORIGIN,
+            &fake_secret,
+            json!({ "username": "m8good", "purpose": "login" }),
+        );
+        let synth_ch = cloud_auth_challenge_db(
+            &mut db,
+            None,
+            ORIGIN,
+            &fake_secret,
+            json!({ "username": "m8nonexistent", "purpose": "login" }),
+        );
+        assert_eq!(real_ch.body["kdf"]["alg"], synth_ch.body["kdf"]["alg"]);
+        assert_eq!(real_ch.body["kdf"]["m_kib"], synth_ch.body["kdf"]["m_kib"]);
+        assert_eq!(real_ch.body["kdf"]["t"], synth_ch.body["kdf"]["t"]);
+        assert_eq!(real_ch.body["kdf"]["p"], synth_ch.body["kdf"]["p"]);
     }
 }

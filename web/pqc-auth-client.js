@@ -178,20 +178,32 @@ async function withVaultWorkerPort(options, fn, { allowNodeFallback = true } = {
   return fn(null, { ephemeral: false });
 }
 
-async function notifySessionSync(port, eventType, userId, options = {}) {
-  const uid = typeof userId === 'string' && userId ? userId : null;
+async function notifySessionSync(port, eventType, userId, options = {}, meta = {}) {
+  const uidStr = typeof userId === 'string' && userId ? userId : null;
+  const numericUid = typeof meta?.uid === 'number' && Number.isInteger(meta.uid) && meta.uid >= 0 ? meta.uid : null;
+  const cloudUser = typeof (meta?.cloud_user ?? meta?.cloudUser) === 'string'
+    ? String(meta.cloud_user ?? meta.cloudUser).trim()
+    : '';
+  const sessionPreserved = typeof meta?.sessionPreserved === 'boolean' ? meta.sessionPreserved : undefined;
+  const extra = {
+    ...(numericUid !== null ? { uid: numericUid } : {}),
+    ...(cloudUser ? { cloud_user: cloudUser, cloudUser } : {}),
+    ...(sessionPreserved !== undefined ? { sessionPreserved } : {}),
+  };
   if (port) {
     try {
       const res = await port.request('vault_notify_session_event', {
         type: eventType,
-        ...(uid ? { userId: uid, user_id: uid } : {}),
+        ...(uidStr ? { userId: uidStr, user_id: uidStr } : {}),
+        ...extra,
       });
       if (res?.broadcasted === true) return true;
     } catch { /* fall through to page BroadcastChannel */ }
   }
   broadcastVaultSync({
     type: eventType,
-    ...(uid ? { user_id: uid, userId: uid } : { user_id: null, userId: null }),
+    ...(uidStr ? { user_id: uidStr, userId: uidStr } : { user_id: null, userId: null }),
+    ...extra,
   }, options);
   return true;
 }
@@ -661,10 +673,13 @@ function armIdleLockIfUnlocked(vaultResult, options, resolvedOrigin) {
   }
 }
 
-async function queryWorkerEpoch(kernelPort) {
-  if (!kernelPort) return null;
+async function queryWorkerEpochs(kernelPort) {
+  if (!kernelPort) return { epoch: null, lockEpoch: null };
   const st = await kernelPort.request('vault_status', {});
-  return typeof st?.epoch === 'number' ? st.epoch : null;
+  return {
+    epoch: typeof st?.epoch === 'number' ? st.epoch : null,
+    lockEpoch: typeof st?.lockEpoch === 'number' ? st.lockEpoch : null,
+  };
 }
 
 function normalizeExpectedIdentity(options = {}) {
@@ -724,7 +739,7 @@ export async function restoreVaultOnReload(options = {}) {
 
   const resolvedOrigin = resolveOrigin(options.origin);
   const startClientEpoch = clientCustodyEpoch;
-  const workerEpoch = await queryWorkerEpoch(options.kernelPort);
+  const workerEpochs = await queryWorkerEpochs(options.kernelPort);
   if (clientCustodyEpoch !== startClientEpoch) {
     return { unlocked: false, workerAck: false, reason: 'stale_epoch' };
   }
@@ -734,7 +749,8 @@ export async function restoreVaultOnReload(options = {}) {
     expectedUserId: expectedIdentity.userId,
     expectedCloudUser: expectedIdentity.cloudUser,
     expectedUid: expectedIdentity.uid,
-    expectedEpoch: workerEpoch ?? undefined,
+    expectedEpoch: workerEpochs.epoch ?? undefined,
+    expectedLockEpoch: workerEpochs.lockEpoch ?? undefined,
     strictVolatile: strict,
     origin: resolvedOrigin,
     headers: plainHeadersObject(options.headers),
@@ -883,12 +899,21 @@ export async function pqcLockVault(options = {}) {
   let idbCleared = false;
   let idbError = null;
 
+  const syncMeta = {
+    ...(typeof options.userId === 'string' && options.userId ? { userId: options.userId, user_id: options.userId } : {}),
+    ...(typeof options.uid === 'number' && Number.isInteger(options.uid) && options.uid >= 0 ? { uid: options.uid } : {}),
+    ...(typeof (options.cloud_user ?? options.cloudUser) === 'string' && String(options.cloud_user ?? options.cloudUser).trim()
+      ? { cloud_user: String(options.cloud_user ?? options.cloudUser).trim(), cloudUser: String(options.cloud_user ?? options.cloudUser).trim() }
+      : {}),
+    ...(typeof options.sessionPreserved === 'boolean' ? { sessionPreserved: options.sessionPreserved } : {}),
+  };
+
   // Step 1 (H5): Erase Worker custody FIRST and await explicit acknowledgement.
   if (hasKernelPort) {
     try {
       kernelStatus = await options.kernelPort.request('vault_lock', {
         reason,
-        ...(typeof options.userId === 'string' && options.userId ? { userId: options.userId } : {}),
+        ...syncMeta,
         wipeIdb: true,
         broadcast: true,
       });
@@ -921,7 +946,7 @@ export async function pqcLockVault(options = {}) {
         : 'vault-locked';
     broadcastVaultSync({
       type: syncType,
-      ...(typeof options.userId === 'string' && options.userId ? { userId: options.userId, user_id: options.userId } : {}),
+      ...syncMeta,
     }, options);
   }
 
@@ -1020,6 +1045,7 @@ export async function pqcBootstrapRoot(bootstrapSecret, rootPassword, options = 
     let enrolled;
     let stageId = null;
     let stagedEpoch = null;
+    let stagedLockEpoch = null;
     if (port) {
       const prep = await port.request('vault_prepare_enrollment', {
         userId: ROOT_USER_ID,
@@ -1028,6 +1054,7 @@ export async function pqcBootstrapRoot(bootstrapSecret, rootPassword, options = 
       enrolled = prep.enrollment;
       stageId = prep.stageId;
       stagedEpoch = prep.epoch;
+      stagedLockEpoch = typeof prep.lockEpoch === 'number' ? prep.lockEpoch : null;
     } else {
       const mod = await loadPqcAuth(options);
       enrolled = JSON.parse(mod.wasm_generate_enrollment(ROOT_USER_ID, rootPassword));
@@ -1083,8 +1110,66 @@ export async function pqcBootstrapRoot(bootstrapSecret, rootPassword, options = 
       throw err;
     }
 
-    // Server committed the new root session (HTTP 200): invalidate sibling tabs immediately!
-    await notifySessionSync(port, 'vault-session-replaced', ROOT_USER_ID, options);
+    // Codex Additional High 3: Server committed the new root session (HTTP 200).
+    // IMMEDIATELY wipe THIS tab's prior live Worker custody (preserving only `stageId` if unexpired
+    // and unlocked by a real lock) AND broadcast `vault-session-replaced` to sibling tabs BEFORE echo
+    // verification or `vault_commit_staged`!
+    const rootSyncMeta = {
+      userId: ROOT_USER_ID,
+      user_id: ROOT_USER_ID,
+      uid: 0,
+      cloud_user: 'root',
+      cloudUser: 'root',
+      sessionPreserved: false,
+    };
+    let lockedDuringBootstrap = false;
+    if (port) {
+      let wipedSelf = false;
+      try {
+        const replaceRes = await port.request('vault_lock', {
+          reason: 'session_replaced',
+          ...rootSyncMeta,
+          ...(stageId ? { preserveStageId: stageId } : {}),
+          wipeIdb: true,
+          broadcast: true,
+        });
+        wipedSelf = Boolean(replaceRes?.workerAck === true);
+        if (stagedLockEpoch !== null && typeof replaceRes?.lockEpoch === 'number' && replaceRes.lockEpoch !== stagedLockEpoch) {
+          lockedDuringBootstrap = true;
+        } else if (typeof replaceRes?.epoch === 'number') {
+          stagedEpoch = replaceRes.epoch;
+        }
+      } catch { /* fall back to broadcast below */ }
+      if (!wipedSelf) {
+        broadcastVaultSync({ type: 'vault-session-replaced', ...rootSyncMeta }, options);
+      }
+    } else {
+      broadcastVaultSync({ type: 'vault-session-replaced', ...rootSyncMeta }, options);
+    }
+
+    // Codex M3: Server enrollment is now PERMANENTLY committed (bootstrap secret disabled).
+    // Hand off the one-time root recovery key IMMEDIATELY — BEFORE fallible echo check or
+    // Worker commit — so browser callers ALWAYS display and acknowledge it!
+    if (typeof options.onRecoveryKeyCommitted === 'function') {
+      try {
+        await options.onRecoveryKeyCommitted({
+          user_id: ROOT_USER_ID,
+          recovery_key_display: enrolled.recovery_key_display,
+          recovery_key_b64: enrolled.recovery_key_b64,
+          response: res,
+          body,
+        });
+      } catch (err) {
+        err.bootstrapHttpCommitted = true;
+        err.user_id = ROOT_USER_ID;
+        err.recovery_key_display = enrolled.recovery_key_display;
+        err.recovery_key_b64 = enrolled.recovery_key_b64;
+        if (port && stageId) {
+          await port.request('vault_discard_staged', { stageId }).catch(() => {});
+        }
+        throw err;
+      }
+    }
 
     // Codex H3: Verify server echo against locally generated enrollment values.
     const expectedMeta = {
@@ -1098,6 +1183,9 @@ export async function pqcBootstrapRoot(bootstrapSecret, rootPassword, options = 
       assertServerEchoMatchesLocal(body, expectedMeta);
     } catch (err) {
       err.bootstrapHttpCommitted = true;
+      err.user_id = ROOT_USER_ID;
+      err.recovery_key_display = enrolled.recovery_key_display;
+      err.recovery_key_b64 = enrolled.recovery_key_b64;
       if (port && stageId) {
         await port.request('vault_discard_staged', { stageId }).catch(() => {});
       }
@@ -1106,37 +1194,50 @@ export async function pqcBootstrapRoot(bootstrapSecret, rootPassword, options = 
 
     let vault = { unlocked: false, workerAck: false, reason: 'no_kernel_port', reload_persisted: false };
     if (port && stageId) {
-      if (clientCustodyEpoch !== startClientEpoch) {
+      if (lockedDuringBootstrap || clientCustodyEpoch !== startClientEpoch) {
         await port.request('vault_discard_staged', { stageId }).catch(() => {});
         vault = { unlocked: false, workerAck: false, reason: 'stale_epoch', reload_persisted: false };
       } else {
-        const committed = await port.request('vault_commit_staged', {
-          stageId,
-          expectedEpoch: stagedEpoch,
-          serverEcho: body,
-          persistReload: options.persistReload !== false,
-          strictVolatile: strict,
-          origin: resolvedOrigin,
-          headers: plainHeadersObject(options.headers),
-          broadcastSessionReplaced: false,
-        });
-        const committedOk = Boolean(committed?.unlocked === true && committed?.workerAck === true);
-        if (ephemeral) {
+        // Codex M3: Catch fallible Worker commit errors after HTTP 200 so `recovery_key_display`
+        // is ALWAYS returned to the caller instead of being lost to an uncaught Worker rejection!
+        try {
+          const committed = await port.request('vault_commit_staged', {
+            stageId,
+            expectedEpoch: stagedEpoch,
+            ...(stagedLockEpoch !== null ? { expectedLockEpoch: stagedLockEpoch } : {}),
+            serverEcho: body,
+            persistReload: options.persistReload !== false,
+            strictVolatile: strict,
+            origin: resolvedOrigin,
+            headers: plainHeadersObject(options.headers),
+            broadcastSessionReplaced: false,
+          });
+          const committedOk = Boolean(committed?.unlocked === true && committed?.workerAck === true);
+          if (ephemeral) {
+            vault = {
+              unlocked: false,
+              workerAck: false,
+              reason: committedOk ? 'ephemeral_vault_worker_terminated' : (committed?.reason ?? 'worker_ack_missing'),
+              reload_persisted: Boolean(committed?.reload_persisted),
+            };
+          } else {
+            vault = {
+              unlocked: committedOk,
+              workerAck: committedOk,
+              reload_persisted: Boolean(committed?.reload_persisted),
+              kernel_status: committed,
+              ...(!committedOk && committed?.reason ? { reason: committed.reason } : {}),
+            };
+            armIdleLockIfUnlocked(vault, options, resolvedOrigin);
+          }
+        } catch (commitErr) {
           vault = {
             unlocked: false,
             workerAck: false,
-            reason: committedOk ? 'ephemeral_vault_worker_terminated' : (committed?.reason ?? 'worker_ack_missing'),
-            reload_persisted: Boolean(committed?.reload_persisted),
+            reason: commitErr?.code || 'worker_commit_failed',
+            error: String(commitErr?.message ?? commitErr),
+            reload_persisted: false,
           };
-        } else {
-          vault = {
-            unlocked: committedOk,
-            workerAck: committedOk,
-            reload_persisted: Boolean(committed?.reload_persisted),
-            kernel_status: committed,
-            ...(!committedOk && committed?.reason ? { reason: committed.reason } : {}),
-          };
-          armIdleLockIfUnlocked(vault, options, resolvedOrigin);
         }
       }
     }
@@ -1165,6 +1266,7 @@ export async function pqcCloudRegister(username, password, options = {}) {
     let enrolled;
     let stageId = null;
     let stagedEpoch = null;
+    let stagedLockEpoch = null;
     if (port) {
       const prep = await port.request('vault_prepare_enrollment', {
         userId,
@@ -1173,6 +1275,7 @@ export async function pqcCloudRegister(username, password, options = {}) {
       enrolled = prep.enrollment;
       stageId = prep.stageId;
       stagedEpoch = prep.epoch;
+      stagedLockEpoch = typeof prep.lockEpoch === 'number' ? prep.lockEpoch : null;
     } else {
       const mod = await loadPqcAuth(options);
       enrolled = JSON.parse(mod.wasm_generate_enrollment(userId, password));
@@ -1211,7 +1314,45 @@ export async function pqcCloudRegister(username, password, options = {}) {
       throw err;
     }
 
-    await notifySessionSync(port, 'vault-session-replaced', userId, options);
+    // Codex Additional High 3: Server committed the new registered session (HTTP 201).
+    // IMMEDIATELY wipe THIS tab's prior live Worker custody (preserving only `stageId` if unexpired
+    // and unlocked by a real lock) AND broadcast `vault-session-replaced` to sibling tabs BEFORE echo
+    // verification or `vault_commit_staged`!
+    const regUid = typeof body?.uid === 'number' && Number.isInteger(body.uid) && body.uid >= 0 ? body.uid : null;
+    const regCloudUser = typeof (body?.cloud_user ?? body?.username ?? username) === 'string'
+      ? String(body?.cloud_user ?? body?.username ?? username).trim()
+      : '';
+    const regSyncMeta = {
+      userId,
+      user_id: userId,
+      ...(regUid !== null ? { uid: regUid } : {}),
+      ...(regCloudUser ? { cloud_user: regCloudUser, cloudUser: regCloudUser } : {}),
+      sessionPreserved: false,
+    };
+    let lockedDuringRegister = false;
+    if (port) {
+      let wipedSelf = false;
+      try {
+        const replaceRes = await port.request('vault_lock', {
+          reason: 'session_replaced',
+          ...regSyncMeta,
+          ...(stageId ? { preserveStageId: stageId } : {}),
+          wipeIdb: true,
+          broadcast: true,
+        });
+        wipedSelf = Boolean(replaceRes?.workerAck === true);
+        if (stagedLockEpoch !== null && typeof replaceRes?.lockEpoch === 'number' && replaceRes.lockEpoch !== stagedLockEpoch) {
+          lockedDuringRegister = true;
+        } else if (typeof replaceRes?.epoch === 'number') {
+          stagedEpoch = replaceRes.epoch;
+        }
+      } catch { /* fall back to broadcast below */ }
+      if (!wipedSelf) {
+        broadcastVaultSync({ type: 'vault-session-replaced', ...regSyncMeta }, options);
+      }
+    } else {
+      broadcastVaultSync({ type: 'vault-session-replaced', ...regSyncMeta }, options);
+    }
 
     const expectedMeta = {
       userId,
@@ -1231,13 +1372,14 @@ export async function pqcCloudRegister(username, password, options = {}) {
 
     let vault = { unlocked: false, workerAck: false, reason: 'no_kernel_port', reload_persisted: false };
     if (port && stageId) {
-      if (clientCustodyEpoch !== startClientEpoch) {
+      if (lockedDuringRegister || clientCustodyEpoch !== startClientEpoch) {
         await port.request('vault_discard_staged', { stageId }).catch(() => {});
         vault = { unlocked: false, workerAck: false, reason: 'stale_epoch', reload_persisted: false };
       } else {
         const committed = await port.request('vault_commit_staged', {
           stageId,
           expectedEpoch: stagedEpoch,
+          ...(stagedLockEpoch !== null ? { expectedLockEpoch: stagedLockEpoch } : {}),
           serverEcho: body,
           persistReload: options.persistReload !== false,
           strictVolatile: strict,
@@ -1357,6 +1499,10 @@ export async function pqcCloudLogin(username, password, options = {}) {
         headers: options.headers,
       });
       const targetUid = typeof body?.user_id === 'string' ? body.user_id : undefined;
+      const targetNumericUid = typeof body?.uid === 'number' && Number.isInteger(body.uid) && body.uid >= 0 ? body.uid : undefined;
+      const targetCloudUser = typeof (body?.cloud_user ?? body?.username ?? user) === 'string'
+        ? String(body?.cloud_user ?? body?.username ?? user).trim()
+        : undefined;
       if (options.kernelPort) {
         await pqcLockVault({
           origin: resolvedOrigin,
@@ -1366,9 +1512,19 @@ export async function pqcCloudLogin(username, password, options = {}) {
           clearServerShare: false,
           reason: 'session_replaced',
           userId: targetUid,
+          uid: targetNumericUid,
+          cloud_user: targetCloudUser,
+          sessionPreserved: false,
         }).catch(() => {});
       } else {
-        broadcastVaultSync({ type: 'vault-session-replaced', user_id: targetUid ?? null, userId: targetUid ?? null }, options);
+        broadcastVaultSync({
+          type: 'vault-session-replaced',
+          user_id: targetUid ?? null,
+          userId: targetUid ?? null,
+          ...(targetNumericUid !== undefined ? { uid: targetNumericUid } : {}),
+          ...(targetCloudUser ? { cloud_user: targetCloudUser, cloudUser: targetCloudUser } : {}),
+          sessionPreserved: false,
+        }, options);
       }
       return {
         ...body,
@@ -1450,6 +1606,10 @@ export async function pqcCloudLogin(username, password, options = {}) {
     // Switching accounts via sudo replaces the session and does not carry target's vault passphrase ->
     // wipe previous vault and broadcast `vault-session-replaced` to sibling tabs!
     const targetUid = typeof body?.user_id === 'string' ? body.user_id : undefined;
+    const targetNumericUid = typeof body?.uid === 'number' && Number.isInteger(body.uid) && body.uid >= 0 ? body.uid : undefined;
+    const targetCloudUser = typeof (body?.cloud_user ?? body?.username ?? user) === 'string'
+      ? String(body?.cloud_user ?? body?.username ?? user).trim()
+      : undefined;
     if (options.kernelPort) {
       await pqcLockVault({
         origin: resolvedOrigin,
@@ -1459,9 +1619,19 @@ export async function pqcCloudLogin(username, password, options = {}) {
         clearServerShare: false,
         reason: 'session_replaced',
         userId: targetUid,
+        uid: targetNumericUid,
+        cloud_user: targetCloudUser,
+        sessionPreserved: false,
       }).catch(() => {});
     } else {
-      broadcastVaultSync({ type: 'vault-session-replaced', user_id: targetUid ?? null, userId: targetUid ?? null }, options);
+      broadcastVaultSync({
+        type: 'vault-session-replaced',
+        user_id: targetUid ?? null,
+        userId: targetUid ?? null,
+        ...(targetNumericUid !== undefined ? { uid: targetNumericUid } : {}),
+        ...(targetCloudUser ? { cloud_user: targetCloudUser, cloudUser: targetCloudUser } : {}),
+        sessionPreserved: false,
+      }, options);
     }
     return {
       ...body,
@@ -1470,7 +1640,8 @@ export async function pqcCloudLogin(username, password, options = {}) {
     };
   }
 
-  const workerEpoch = options.kernelPort ? await queryWorkerEpoch(options.kernelPort) : null;
+  const startEpochs = options.kernelPort ? await queryWorkerEpochs(options.kernelPort) : { epoch: null, lockEpoch: null };
+  const startLockEpoch = startEpochs.lockEpoch;
   const { body: challenge } = await fetchJson('/api/cloud-auth/challenge', {
     method: 'POST',
     body: { username: user, purpose: 'login' },
@@ -1506,38 +1677,53 @@ export async function pqcCloudLogin(username, password, options = {}) {
     headers: options.headers,
   });
 
-  // Codex Additional High 3: IMMEDIATELY after `POST /api/cloud-auth/login` commits the new
-  // browser session (HTTP 200), wipe any prior Worker custody in THIS tab AND broadcast
-  // `vault-session-replaced` to all sibling tabs BEFORE awaiting Worker unwrap! Even if Worker
-  // unwrap throws (or key_version / unlock-share is rejected), prior custody is ALREADY erased.
+  // Codex Additional High 3 + H5 + Phase C: IMMEDIATELY after `POST /api/cloud-auth/login` commits
+  // the new browser session (HTTP 200), wipe any prior Worker custody in THIS tab AND broadcast
+  // `vault-session-replaced` (with numeric `uid`, `cloud_user`, and `sessionPreserved: true` since
+  // `auth::renew_or_issue` preserves the cookie for same-account multi-tab sign-ins) BEFORE awaiting
+  // Worker unwrap! Never overwrite `startLockEpoch`: if a real sibling/local lock bumped `lockEpoch`
+  // while this login was in flight, refuse to reinstall custody (`stale_epoch`)!
   const authUserId = body?.user_id ?? challenge.user_id;
-  let postReplaceEpoch = workerEpoch;
+  const authUid = typeof body?.uid === 'number' && Number.isInteger(body.uid) && body.uid >= 0 ? body.uid : null;
+  const authCloudUser = typeof (body?.cloud_user ?? body?.username ?? user) === 'string'
+    ? String(body?.cloud_user ?? body?.username ?? user).trim()
+    : '';
+  const loginSyncMeta = {
+    userId: authUserId ?? null,
+    user_id: authUserId ?? null,
+    ...(authUid !== null ? { uid: authUid } : {}),
+    ...(authCloudUser ? { cloud_user: authCloudUser, cloudUser: authCloudUser } : {}),
+    sessionPreserved: true,
+  };
+  let postReplaceEpoch = startEpochs.epoch;
+  let lockedDuringLogin = false;
   if (options.kernelPort) {
     let lockedOnReplace = false;
     try {
       const lockRes = await options.kernelPort.request('vault_lock', {
         reason: 'session_replaced',
-        userId: authUserId,
+        ...loginSyncMeta,
         wipeIdb: true,
         broadcast: true,
       });
       if (typeof lockRes?.epoch === 'number') {
         postReplaceEpoch = lockRes.epoch;
       }
+      if (startLockEpoch !== null && typeof lockRes?.lockEpoch === 'number' && lockRes.lockEpoch !== startLockEpoch) {
+        lockedDuringLogin = true;
+      }
       lockedOnReplace = Boolean(lockRes?.workerAck === true);
     } catch { /* fall back to direct BroadcastChannel below */ }
     if (!lockedOnReplace) {
       broadcastVaultSync({
         type: 'vault-session-replaced',
-        user_id: authUserId ?? null,
-        userId: authUserId ?? null,
+        ...loginSyncMeta,
       }, options);
     }
   } else {
     broadcastVaultSync({
       type: 'vault-session-replaced',
-      user_id: authUserId ?? null,
-      userId: authUserId ?? null,
+      ...loginSyncMeta,
     }, options);
   }
 
@@ -1555,7 +1741,7 @@ export async function pqcCloudLogin(username, password, options = {}) {
       throw new Error('Authenticated login response omitted valid key_version.');
     }
     if (options.kernelPort) {
-      if (clientCustodyEpoch !== startClientEpoch) {
+      if (lockedDuringLogin || clientCustodyEpoch !== startClientEpoch) {
         vault = { unlocked: false, workerAck: false, reason: 'stale_epoch', reload_persisted: false };
       } else {
         const installed = await options.kernelPort.request('vault_unwrap_and_install', {
@@ -1567,6 +1753,7 @@ export async function pqcCloudLogin(username, password, options = {}) {
           expectedKemPkB64: body.ml_kem_1024_pk_b64,
           expectedDsaPkB64: body.ml_dsa_87_pk_b64,
           expectedEpoch: postReplaceEpoch ?? undefined,
+          ...(startLockEpoch !== null ? { expectedLockEpoch: startLockEpoch } : {}),
           persistReload: options.persistReload !== false,
           strictVolatile: strict,
           origin: resolvedOrigin,
@@ -1687,6 +1874,7 @@ export async function pqcEnrollVault(userId, passphrase, options = {}) {
     let enrolled;
     let stageId = null;
     let stagedEpoch = null;
+    let stagedLockEpoch = null;
     if (port) {
       const prep = await port.request('vault_prepare_enrollment', {
         userId: targetUserId,
@@ -1695,6 +1883,7 @@ export async function pqcEnrollVault(userId, passphrase, options = {}) {
       enrolled = prep.enrollment;
       stageId = prep.stageId;
       stagedEpoch = prep.epoch;
+      stagedLockEpoch = typeof prep.lockEpoch === 'number' ? prep.lockEpoch : null;
     } else {
       const mod = await loadPqcAuth(options);
       enrolled = JSON.parse(mod.wasm_generate_enrollment(targetUserId, passphrase));
@@ -1757,6 +1946,7 @@ export async function pqcEnrollVault(userId, passphrase, options = {}) {
         const committed = await port.request('vault_commit_staged', {
           stageId,
           expectedEpoch: stagedEpoch,
+          ...(stagedLockEpoch !== null ? { expectedLockEpoch: stagedLockEpoch } : {}),
           serverEcho: body,
           persistReload: options.persistReload !== false,
           strictVolatile: strict,
@@ -1805,33 +1995,63 @@ export async function pqcUnlockVault(username, passphrase, options = {}) {
   const resolvedOrigin = resolveOrigin(options.origin);
   const strict = isStrictVolatileMode(options.storage);
   const startClientEpoch = clientCustodyEpoch;
-  const workerEpoch = await queryWorkerEpoch(options.kernelPort);
+  const workerEpochs = await queryWorkerEpochs(options.kernelPort);
 
-  const status = await pqcCloudStatus({ ...options, origin: resolvedOrigin });
+  const wipeWorkerOnRejectedUnlock = async () => {
+    // Codex Additional High 1: Never leave an already-unlocked Worker resident when `/status` or
+    // `/challenge` rejects unlock (signed-out, keyless, non-2xx, or malformed status)!
+    await options.kernelPort.request('vault_lock', {
+      reason: 'lock',
+      wipeIdb: true,
+      broadcast: false,
+    }).catch(() => {});
+  };
+
+  let status;
+  try {
+    status = await pqcCloudStatus({ ...options, origin: resolvedOrigin });
+  } catch (err) {
+    await wipeWorkerOnRejectedUnlock();
+    throw err;
+  }
   if (!status?.signed_in) {
+    await wipeWorkerOnRejectedUnlock();
     throw new Error('Sign in to Cloud before unlocking the vault.');
   }
   if (status.keyless === true) {
+    await wipeWorkerOnRejectedUnlock();
     throw new Error('Account has no vault keys enrolled yet. Enroll a vault passphrase first.');
   }
   const user = (typeof username === 'string' && username.trim()) || status.cloud_user;
-  if (!user) throw new Error('Cloud username is unavailable.');
+  if (!user) {
+    await wipeWorkerOnRejectedUnlock();
+    throw new Error('Cloud username is unavailable.');
+  }
   if (!status.user_id || !status.pw_wrapped_keys || !status.ml_kem_1024_pk_b64 || !status.ml_dsa_87_pk_b64) {
+    await wipeWorkerOnRejectedUnlock();
     throw new Error('Server status omitted wrapped vault keys.');
   }
   const keyVersion = Number(status.key_version);
   if (!Number.isInteger(keyVersion) || keyVersion < 1) {
+    await wipeWorkerOnRejectedUnlock();
     throw new Error('Server status omitted valid key_version.');
   }
 
-  const { body: challenge } = await fetchJson('/api/cloud-auth/challenge', {
-    method: 'POST',
-    body: { username: user, purpose: 'login' },
-    origin: resolvedOrigin,
-    fetchFn: options.fetchFn,
-    headers: options.headers,
-  });
+  let challenge;
+  try {
+    ({ body: challenge } = await fetchJson('/api/cloud-auth/challenge', {
+      method: 'POST',
+      body: { username: user, purpose: 'login' },
+      origin: resolvedOrigin,
+      fetchFn: options.fetchFn,
+      headers: options.headers,
+    }));
+  } catch (err) {
+    await wipeWorkerOnRejectedUnlock();
+    throw err;
+  }
   if (!challenge?.kdf) {
+    await wipeWorkerOnRejectedUnlock();
     throw new Error('Challenge response omitted KDF parameters.');
   }
 
@@ -1847,7 +2067,8 @@ export async function pqcUnlockVault(username, passphrase, options = {}) {
     keyVersion,
     expectedKemPkB64: status.ml_kem_1024_pk_b64,
     expectedDsaPkB64: status.ml_dsa_87_pk_b64,
-    expectedEpoch: workerEpoch ?? undefined,
+    expectedEpoch: workerEpochs.epoch ?? undefined,
+    expectedLockEpoch: workerEpochs.lockEpoch ?? undefined,
     persistReload: options.persistReload !== false,
     strictVolatile: strict,
     origin: resolvedOrigin,

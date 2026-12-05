@@ -4,4 +4,6 @@
 /.wrangler/
 /.dev.vars
 /.local-password
+/.local-recovery-key
+/.local-recovery-key*
 /crates/worker/build/

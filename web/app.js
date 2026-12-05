@@ -208,7 +208,10 @@ async function handleCreateSaKey(action, ctx = {}) {
     initiatingUserId: typeof authStatus.user_id === 'string' ? authStatus.user_id : null,
     initiatingCloudUid: typeof kernelCloud.cloud_uid === 'number' ? kernelCloud.cloud_uid : authStatus.uid,
     initiatingCloudUser: String(kernelCloud.cloud_user || authStatus.cloud_user || ''),
-    initiatingLoginEpoch: typeof ctx.loginEpoch === 'number' ? ctx.loginEpoch : null,
+    initiatingLocalUid: typeof kernelCloud.local_uid === 'number' ? kernelCloud.local_uid : null,
+    initiatingLoginEpoch: typeof (typeof ctx.getLoginEpoch === 'function' ? ctx.getLoginEpoch() : ctx.loginEpoch) === 'number'
+      ? (typeof ctx.getLoginEpoch === 'function' ? ctx.getLoginEpoch() : ctx.loginEpoch)
+      : null,
     timer: null,
   };
   entry.timer = setTimeout(() => {
@@ -250,10 +253,13 @@ async function handleFinalizeSaKey(action, ctx = {}) {
         detail: 'Pending Service Account key expired or mismatched; private key was discarded.',
       };
     }
+    const readLoginEpoch = () => (
+      typeof ctx.getLoginEpoch === 'function' ? ctx.getLoginEpoch() : ctx.loginEpoch
+    );
     if (typeof ctx.sessionStale === 'function' && ctx.sessionStale()) {
       return { status: 'canceled', errno: 'ECANCELED' };
     }
-    if (stashed.initiatingLoginEpoch !== null && ctx.loginEpoch !== stashed.initiatingLoginEpoch) {
+    if (stashed.initiatingLoginEpoch !== null && readLoginEpoch() !== stashed.initiatingLoginEpoch) {
       return { status: 'canceled', errno: 'ECANCELED' };
     }
 
@@ -262,10 +268,20 @@ async function handleFinalizeSaKey(action, ctx = {}) {
       cloudStatus().catch(() => null),
       pqcCloudStatus({ origin: location.origin }).catch(() => null),
     ]);
+    // Codex H1: Re-check BOTH `sessionStale()` AND live `loginEpoch` AFTER the async status
+    // awaits and immediately BEFORE rendering the private key dialog, so a local UID switch
+    // during those awaits can NEVER leak the private key onto the next desktop!
+    if (typeof ctx.sessionStale === 'function' && ctx.sessionStale()) {
+      return { status: 'canceled', errno: 'ECANCELED' };
+    }
+    if (stashed.initiatingLoginEpoch !== null && readLoginEpoch() !== stashed.initiatingLoginEpoch) {
+      return { status: 'canceled', errno: 'ECANCELED' };
+    }
     const sameKernel = Boolean(
       kernelCloud?.signed_in
       && kernelCloud.cloud_uid === stashed.initiatingCloudUid
-      && String(kernelCloud.cloud_user || '') === stashed.initiatingCloudUser,
+      && String(kernelCloud.cloud_user || '') === stashed.initiatingCloudUser
+      && (stashed.initiatingLocalUid === null || kernelCloud.local_uid === stashed.initiatingLocalUid),
     );
     const sameAuth = Boolean(
       authStatus?.signed_in
@@ -502,24 +518,34 @@ async function cloudSignIn(username, password, scope, extraOpts = {}) {
       bootstrapSecret = creds.bootstrapSecret;
       rootPassword = creds.rootPassword;
     }
-    payload = await pqcBootstrapRoot(bootstrapSecret, rootPassword, {
-      origin: location.origin,
-      kernelPort: kernelPort(),
-    });
-    if (payload?.recovery_key_display) {
+    let recoveryModalShown = false;
+    const presentRootRecoveryKey = async ({ user_id, recovery_key_display }) => {
+      if (recoveryModalShown || !recovery_key_display) return;
+      recoveryModalShown = true;
       window.dispatchEvent(new CustomEvent('os:pqc-recovery-key', {
-        detail: { user_id: payload.user_id, recovery_key_display: payload.recovery_key_display },
+        detail: { user_id, recovery_key_display },
       }));
       if (extraOpts?.skipRecoveryModal !== true) {
         await showOneTimeSecretDialog({
           kind: 'recovery-key',
           title: 'Save Your One-Time Root Recovery Key',
           subtitle: 'Root PQC vault bootstrap succeeded with your independent root passphrase. Save this 256-bit recovery key offline before continuing — it will NOT be shown again, and the deployment bootstrap secret is now permanently disabled.',
-          secretText: payload.recovery_key_display,
-          filename: `os-root-recovery-key-${payload.user_id || 'root'}.txt`,
+          secretText: recovery_key_display,
+          filename: `os-root-recovery-key-${user_id || 'root'}.txt`,
           requireAck: true,
         });
       }
+    };
+    payload = await pqcBootstrapRoot(bootstrapSecret, rootPassword, {
+      origin: location.origin,
+      kernelPort: kernelPort(),
+      onRecoveryKeyCommitted: presentRootRecoveryKey,
+    });
+    if (payload?.recovery_key_display && !recoveryModalShown) {
+      await presentRootRecoveryKey({
+        user_id: payload.user_id,
+        recovery_key_display: payload.recovery_key_display,
+      });
     }
   } else {
     payload = await pqcCloudLogin(username, password, {

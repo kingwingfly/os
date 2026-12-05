@@ -333,21 +333,28 @@ export function installStage0BootMenu() {
         });
         statusNote = 'Bootstrapping root account (ML-KEM-1024 + ML-DSA-87)…';
         render();
-        payload = await pqcBootstrapRoot(creds.bootstrapSecret, creds.rootPassword, {
-          origin: location.origin,
-          kernelPort: kernelPort(),
-        });
-        if (payload?.recovery_key_display) {
+        let recoveryModalShown = false;
+        const presentRootRecoveryKey = async ({ recovery_key_display }) => {
+          if (recoveryModalShown || !recovery_key_display) return;
+          recoveryModalShown = true;
           statusNote = 'Root account bootstrapped. Save and acknowledge your one-time Recovery Key to continue.';
           render();
           await showOneTimeSecretDialog({
             kind: 'root-recovery-key',
             title: 'Save Your One-Time Root Recovery Key',
             subtitle: 'Your root account is now bootstrapped with CNSA 2.0 keys. Store this 256-bit recovery key offline before continuing — it will NOT be shown again and is required if you lose your root passphrase.',
-            secretText: payload.recovery_key_display,
+            secretText: recovery_key_display,
             filename: 'os-root-recovery-key.txt',
             requireAck: true,
           });
+        };
+        payload = await pqcBootstrapRoot(creds.bootstrapSecret, creds.rootPassword, {
+          origin: location.origin,
+          kernelPort: kernelPort(),
+          onRecoveryKeyCommitted: presentRootRecoveryKey,
+        });
+        if (payload?.recovery_key_display && !recoveryModalShown) {
+          await presentRootRecoveryKey({ recovery_key_display: payload.recovery_key_display });
         }
       } else {
         payload = await pqcCloudLogin(username, password, {

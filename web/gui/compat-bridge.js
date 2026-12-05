@@ -938,12 +938,13 @@ export function installDesktopCompatBridge({
         try {
           // Codex H1: Generate keypair purely locally and return ONLY public material so
           // `/usr/bin/settings` registers via its scoped `/dev/cloud-ctl` handle.
-          const result = await onCreateSaKey(action, { loginEpoch: beforeEpoch, sessionStale });
+          const getLoginEpoch = () => loginChangeEpoch;
+          const result = await onCreateSaKey(action, { loginEpoch: beforeEpoch, getLoginEpoch, sessionStale });
           if (sessionStale()) {
             if (result?.key_request_id && typeof onFinalizeSaKey === 'function') {
               await onFinalizeSaKey(
                 { key_request_id: result.key_request_id, committed: false, kid: String(result?.kid || '') },
-                { loginEpoch: beforeEpoch, sessionStale },
+                { loginEpoch: beforeEpoch, getLoginEpoch, sessionStale },
               ).catch(() => {});
             }
             await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
@@ -971,7 +972,11 @@ export function installDesktopCompatBridge({
           return;
         }
         try {
-          const outcome = await onFinalizeSaKey(action, { loginEpoch: beforeEpoch, sessionStale });
+          const outcome = await onFinalizeSaKey(action, {
+            loginEpoch: beforeEpoch,
+            getLoginEpoch: () => loginChangeEpoch,
+            sessionStale,
+          });
           await sendOutcome(outcome ?? { status: 'action_done', notice: null });
         } catch (err) {
           await sendOutcome({

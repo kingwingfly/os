@@ -4988,7 +4988,7 @@ impl Kernel {
     ///   server (Codex Finding #27 — never drops pending revocations before network ack!).
     /// - NEVER kills, signals, or logs out any local process or local account!
     pub async fn cloud_sign_out(&self) -> Result<String, JsValue> {
-        if self
+        let is_cloud_root = self
             .vfs_rt
             .borrow()
             .vfs
@@ -4998,19 +4998,17 @@ impl Kernel {
             .slot
             .backing
             .fstype
-            == FsType::Cloud
-        {
-            return Err(fail(Error::because(
-                Errno::EBUSY,
-                "Switch root or reboot before signing out of a CloudFS root.",
-            )));
-        }
+            == FsType::Cloud;
         let (local_uid, generation) = {
             let mut st = self.state.borrow_mut();
             st.cloud_session_gen += 1;
             st.pending_detach |= st.remote_attached || st.attachment_lock.try_lock().is_none();
             (st.account.uid, st.cloud_session_gen)
         };
+        // Codex M4: Even when root is `FsType::Cloud`, ALWAYS invalidate local cloud session
+        // authority, drop active remote tokens, unlink `/run/user/<uid>/cloud-creds.json`, and
+        // flush pending revocations BEFORE returning `EBUSY` so a CloudFS root tab can never
+        // retain stale/revoked credentials after rotation or logout!
         self.invalidate_cloud_session();
         let _transition = self.cloud_transition.lock().await;
         if self.state.borrow().cloud_session_gen != generation {
@@ -5027,6 +5025,12 @@ impl Kernel {
             .await;
 
         let _ = self.flush_pending_cloud_revocations_internal().await;
+        if is_cloud_root {
+            return Err(fail(Error::because(
+                Errno::EBUSY,
+                "Switch root or reboot before signing out of a CloudFS root.",
+            )));
+        }
         Ok(self.cloud_status_json().to_string())
     }
 

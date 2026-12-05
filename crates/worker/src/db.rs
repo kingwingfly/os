@@ -2336,7 +2336,12 @@ impl Db {
     /// Fail closed on any OIDC browser session whose org provider was disabled, rotated, or
     /// deleted — including legacy/existing stores where an earlier revocation removed
     /// `session_auth_meta` (or both `session_auth_meta` and `user_oidc_links`) while leaving an
-    /// orphaned `sessions` row for a keyless OIDC user (Additional High 4).
+    /// unattributed `sessions` row (`oidc_provider_id IS NULL`, no `session_auth_meta`) for EITHER
+    /// a vault-enrolled user OR a keyless user with another enabled OIDC link (Additional High 4).
+    ///
+    /// Current sessions always carry explicit `session_auth_meta` (`"pqc"` for password/challenge
+    /// logins, `"oidc"` + `provider` for OIDC exchanges) and `sessions.oidc_provider_id`, so valid
+    /// non-OIDC sessions and live sessions from other enabled providers are never falsely revoked.
     fn oidc_session_revoked(&self, key: &str, uid: u32, oidc_provider_id: Option<&str>) -> bool {
         #[derive(Deserialize)]
         struct AuthMetaRow {
@@ -2378,54 +2383,81 @@ impl Db {
             return false;
         }
 
+        // Explicitly attributed to a still-enabled OIDC provider (verified above) even if
+        // `session_auth_meta` was absent.
+        if oidc_provider_id.is_some() {
+            return false;
+        }
+
+        // Unattributed legacy session (`oidc_provider_id IS NULL` AND no `session_auth_meta`):
+        // 1. Fail closed for BOTH vault-enrolled and keyless users if `uid` has ANY link to a
+        //    disabled or missing org OIDC provider — even if `uid` ALSO has another enabled link!
+        let has_revoked_user_link = !self
+            .rows::<One>(
+                "SELECT 1 AS one FROM user_oidc_links l \
+                 WHERE l.uid = ? \
+                   AND l.provider_scope NOT LIKE 'instance:%' \
+                   AND NOT EXISTS ( \
+                     SELECT 1 FROM org_oidc_providers p \
+                     WHERE p.id = l.provider_scope AND p.enabled = 1 \
+                   ) \
+                 LIMIT 1",
+                vec![int(uid)],
+            )
+            .is_empty();
+        if has_revoked_user_link {
+            return true;
+        }
+
+        // 2. Fail closed on unattributed legacy cookies whenever ANY org OIDC provider has been
+        //    disabled, rotated, or deleted in this store (covers vault-enrolled and multi-provider
+        //    users even after provider deletion/rotation removed `user_oidc_links`!). Current
+        //    PQC sessions carry `auth_method = 'pqc'` and current OIDC sessions carry `provider`,
+        //    so neither reaches this legacy fallback.
+        let has_oidc_revocation_history = !self
+            .rows::<One>(
+                "SELECT 1 AS one FROM org_oidc_providers WHERE enabled = 0 LIMIT 1",
+                vec![],
+            )
+            .is_empty()
+            || !self
+                .rows::<One>(
+                    "SELECT 1 AS one FROM iam_audit_events \
+                     WHERE action IN ('oidc.provider.update', 'oidc.provider.delete') LIMIT 1",
+                    vec![],
+                )
+                .is_empty();
+        if has_oidc_revocation_history {
+            return true;
+        }
+
+        // 3. Keyless fallback when a provider row was deleted without an audit record.
         let pqc_row = self
             .rows::<KeylessRow>(
                 "SELECT keyless FROM user_pqc_keys WHERE uid = ?",
                 vec![int(uid)],
             )
             .pop();
-        let is_keyless = pqc_row.as_ref().is_none_or(|r| r.keyless != 0);
-        if !is_keyless {
-            return false;
-        }
-
-        let has_any_oidc_link = !self
-            .rows::<One>(
-                "SELECT 1 AS one FROM user_oidc_links WHERE uid = ? LIMIT 1",
-                vec![int(uid)],
-            )
-            .is_empty();
-        if has_any_oidc_link {
-            let has_enabled_org_link = !self
+        if pqc_row.is_some_and(|r| r.keyless != 0) {
+            let has_enabled_link = !self
                 .rows::<One>(
                     "SELECT 1 AS one FROM user_oidc_links l \
                      JOIN org_oidc_providers p ON p.id = l.provider_scope \
                      WHERE l.uid = ? AND p.enabled = 1 LIMIT 1",
                     vec![int(uid)],
                 )
-                .is_empty();
-            let has_instance_link = !self
-                .rows::<One>(
-                    "SELECT 1 AS one FROM user_oidc_links \
-                     WHERE uid = ? AND provider_scope LIKE 'instance:%' LIMIT 1",
-                    vec![int(uid)],
-                )
-                .is_empty();
-            return !has_enabled_org_link && !has_instance_link;
-        }
-
-        if pqc_row.is_some_and(|r| r.keyless != 0) {
-            let has_oidc_history = !self
-                .rows::<One>("SELECT 1 AS one FROM org_oidc_providers LIMIT 1", vec![])
                 .is_empty()
                 || !self
                     .rows::<One>(
-                        "SELECT 1 AS one FROM iam_audit_events \
-                         WHERE action IN ('oidc.provider.update', 'oidc.provider.delete') LIMIT 1",
-                        vec![],
+                        "SELECT 1 AS one FROM user_oidc_links \
+                         WHERE uid = ? AND provider_scope LIKE 'instance:%' LIMIT 1",
+                        vec![int(uid)],
                     )
                     .is_empty();
-            if has_oidc_history {
+            let has_any_org_provider = !self
+                .rows::<One>("SELECT 1 AS one FROM org_oidc_providers LIMIT 1", vec![])
+                .is_empty();
+            if !has_enabled_link && has_any_org_provider {
                 return true;
             }
         }

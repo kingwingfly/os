@@ -1155,6 +1155,40 @@ fn sa_key_create_public_summary(
     })
 }
 
+/// Build the stderr recovery warning + full generated private key bundle JSON for stdout mode
+/// (`--out` omitted) when registration fails ambiguously (`408`/`5xx` or transport error) after
+/// sending `POST`, so the operator never loses the private key if the server committed it
+/// (Codex Additional Medium 2).
+fn format_ambiguous_stdout_sa_key_recovery(
+    err_msg: &str,
+    org: &str,
+    sa: &str,
+    kp: &pqc_auth::SaGeneratedKeypair,
+) -> (String, String) {
+    let recovery_bundle = json!({
+        "sa_id": os_cloud_iam::identity::sa_id_for(org, sa),
+        "sa_email": os_cloud_iam::identity::sa_email_for(org, sa),
+        "kid": kp.kid,
+        "algorithm": "ML-DSA-87",
+        "public_jwk": kp.public_jwk,
+        "private_jwk": kp.private_jwk,
+        "kem_public_key_b64": kp.kem_public_key_b64,
+        "kem_seed_b64": kp.kem_seed_b64,
+    });
+    let bundle_json =
+        serde_json::to_string_pretty(&recovery_bundle).unwrap_or_else(|_| recovery_bundle.to_string());
+    let stderr_notice = format!(
+        "iamctl: WARNING — ambiguous SA key registration failure ({err_msg}) for kid={}. \
+The server may have committed this key; save the generated private key bundle below or revoke kid={} once connectivity recovers:\n{bundle_json}",
+        kp.kid, kp.kid
+    );
+    let err_summary = format!(
+        "{err_msg} (registration status is ambiguous; printed generated private key bundle for kid={} to stderr)",
+        kp.kid
+    );
+    (stderr_notice, err_summary)
+}
+
 fn parse_bool_flag(raw: &str, name: &str) -> Result<bool, String> {
     match raw {
         "true" | "1" | "on" | "yes" => Ok(true),
@@ -1510,7 +1544,8 @@ fn cmd_sa(args: &[String], as_json: bool) -> Result<(), String> {
                     Ok(raw_resp) => {
                         // Ambiguous HTTP 408/5xx failure: server may have committed the key before
                         // returning the error. KEEP the already-fsynced `0600` private key file
-                        // intact on disk and report its path clearly on stderr!
+                        // intact on disk (in `--out` mode) OR emit the generated private key bundle
+                        // to stderr (in stdout mode) so an active remote key is NEVER stranded!
                         let err = check_status(raw_resp).unwrap_err();
                         if let Some((p, f)) = out_file.take() {
                             drop(f);
@@ -1523,12 +1558,17 @@ fn cmd_sa(args: &[String], as_json: bool) -> Result<(), String> {
                                 kp.kid
                             ));
                         }
-                        return Err(err);
+                        let (stderr_notice, err_summary) =
+                            format_ambiguous_stdout_sa_key_recovery(&err, org, sa, &kp);
+                        eprintln!("{stderr_notice}");
+                        return Err(err_summary);
                     }
                     Err(transport_err) => {
                         // Ambiguous transport/network/timeout failure: response may have been lost
                         // after the server registered the key. KEEP the already-fsynced `0600`
-                        // private key file intact on disk and report its path clearly on stderr!
+                        // private key file intact on disk (in `--out` mode) OR emit the generated
+                        // private key bundle to stderr (in stdout mode) so the private key is NEVER
+                        // stranded!
                         if let Some((p, f)) = out_file.take() {
                             drop(f);
                             eprintln!(
@@ -1540,7 +1580,10 @@ fn cmd_sa(args: &[String], as_json: bool) -> Result<(), String> {
                                 kp.kid
                             ));
                         }
-                        return Err(transport_err);
+                        let (stderr_notice, err_summary) =
+                            format_ambiguous_stdout_sa_key_recovery(&transport_err, org, sa, &kp);
+                        eprintln!("{stderr_notice}");
+                        return Err(err_summary);
                     }
                 };
                 let bundle = json!({
@@ -2802,5 +2845,57 @@ mod tests {
         for p in [&transport_out, &server500_out, &revoke_fail_out, &revoke_404_out] {
             let _ = std::fs::remove_file(p);
         }
+    }
+
+    #[test]
+    fn m2_r4_ambiguous_stdout_sa_key_failure_emits_recovery_bundle_to_stderr() {
+        let kp = pqc_auth::generate_sa_keypair().unwrap();
+        let (stderr_notice, err_summary) =
+            format_ambiguous_stdout_sa_key_recovery("HTTP 503", "acme", "bot", &kp);
+        assert!(stderr_notice.contains(&kp.kid));
+        assert!(stderr_notice.contains("WARNING"));
+        assert!(err_summary.contains(&kp.kid));
+        assert!(err_summary.contains("to stderr"));
+        let json_start = stderr_notice.find('{').expect("recovery notice must contain JSON bundle");
+        let parsed: Value = serde_json::from_str(&stderr_notice[json_start..]).unwrap();
+        assert_eq!(parsed["kid"], json!(kp.kid));
+        assert_eq!(parsed["sa_id"], json!("sa:acme:bot"));
+        assert_eq!(parsed["private_jwk"]["priv"], json!(kp.private_jwk.priv_b64));
+        assert_eq!(parsed["kem_seed_b64"], json!(kp.kem_seed_b64));
+
+        // Stdout mode (`--out` omitted): ambiguous HTTP 503 and transport failure both emit recovery
+        // notice to stderr and include `to stderr` in returned error; explicit 403 does NOT!
+        let _ = with_mock(
+            vec![Ok(CloudApiIoctlResp {
+                status: 503,
+                body: json!({ "error": "upstream timeout" }),
+            })],
+            || {
+                let err = dispatch(&s(&["sa", "key", "create", "acme", "bot"]), true).unwrap_err();
+                assert!(err.contains("503"));
+                assert!(err.contains("printed generated private key bundle"));
+                assert!(err.contains("to stderr"));
+            },
+        );
+        let _ = with_mock(vec![Err("connection reset by peer".into())], || {
+            let err = dispatch(&s(&["sa", "key", "create", "acme", "bot"]), true).unwrap_err();
+            assert!(err.contains("connection reset by peer"));
+            assert!(err.contains("printed generated private key bundle"));
+            assert!(err.contains("to stderr"));
+        });
+        let _ = with_mock(
+            vec![Ok(CloudApiIoctlResp {
+                status: 403,
+                body: json!({ "error": "forbidden" }),
+            })],
+            || {
+                let err = dispatch(&s(&["sa", "key", "create", "acme", "bot"]), true).unwrap_err();
+                assert!(err.contains("403"));
+                assert!(
+                    !err.contains("printed generated private key bundle"),
+                    "explicit 4xx rejection proves key was not committed and must not emit recovery bundle"
+                );
+            },
+        );
     }
 }
