@@ -4740,5 +4740,73 @@ mod security_tests {
             stored_b.static_jwks_json.is_some(),
             "valid canonical static_jwks_json should remain preserved when disabling a valid provider"
         );
+
+        // Additional High 4 (Round 5): `oidc.provider.upsert` trust-rotation audit record in a
+        // clean store MUST ALSO cause unattributed legacy metadata-less cookies to fail closed on
+        // `db.session()` while explicit PQC and live OIDC sessions remain valid!
+        let mut upsert_db = Db::test_authority();
+        upsert_db.set_group("upsert_user", 52);
+        upsert_db.set_user(
+            "upsert_user",
+            &User {
+                id: 52,
+                group: 52,
+                groups: BTreeSet::new(),
+                home: "/guest/upsert_user".into(),
+                locked: false,
+                salt: String::new(),
+                hash: String::new(),
+            },
+        );
+        upsert_db.init_keyless_pqc_user(52, &auth::new_user_id(), now);
+        let (prov_u, _) = upsert_org_oidc_provider_db(
+            &mut upsert_db,
+            "org:default",
+            "default",
+            0,
+            "upsert-idp",
+            "Upsert IdP",
+            "https://upsert.example.com",
+            "cid-u",
+            "cid-u",
+            None,
+            Some(&valid_jwks),
+            None,
+            "groups",
+            false,
+            true,
+            false,
+            true,
+        );
+        record_audit(
+            &mut upsert_db,
+            "org:default",
+            0,
+            "user:root",
+            "oidc.provider.upsert",
+            &prov_u.id,
+            "allow",
+            "issuer=https://upsert.example.com rotated=true",
+        );
+        let (_, legacy_u_tok) = auth::issue(&mut upsert_db, None, 52);
+        let legacy_u_key = auth::token_hash(&legacy_u_tok);
+        assert!(
+            upsert_db.session(&legacy_u_key).is_none(),
+            "db.rs:2425: unattributed legacy cookie MUST fail closed after oidc.provider.upsert rotation"
+        );
+        let (_, explicit_oidc_tok) = auth::issue(&mut upsert_db, None, 52);
+        let explicit_oidc_key = auth::token_hash(&explicit_oidc_tok);
+        record_session_auth_meta(
+            &mut upsert_db,
+            &explicit_oidc_key,
+            "oidc",
+            Some(&prov_u.id),
+            Some("org:default"),
+        );
+        assert_eq!(auth::identity(&upsert_db, Some(&explicit_oidc_key)).id, 52);
+        let (_, explicit_pqc_tok) = auth::issue(&mut upsert_db, None, 52);
+        let explicit_pqc_key = auth::token_hash(&explicit_pqc_tok);
+        record_session_auth_meta(&mut upsert_db, &explicit_pqc_key, "pqc", None, None);
+        assert_eq!(auth::identity(&upsert_db, Some(&explicit_pqc_key)).id, 52);
     }
 }

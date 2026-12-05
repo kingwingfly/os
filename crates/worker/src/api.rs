@@ -550,17 +550,34 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
         }
         (Method::Post, "/api/cloud-auth/unlock-share") => {
             let raw = req.text().await;
-            let create = match parse_unlock_share_body_result(raw) {
-                Ok(c) => c,
+            let opts = match parse_unlock_share_body_result(raw) {
+                Ok(o) => o,
                 Err(r) => return Ok(r),
             };
             let session_secret = env.secret("SESSION_SECRET")?.to_string();
             run(state, move |db| {
-                cloud_auth_unlock_share_post_db(db, key.as_deref(), &session_secret, create)
+                cloud_auth_unlock_share_post_opts_db(
+                    db,
+                    key.as_deref(),
+                    &session_secret,
+                    opts.create,
+                    opts.clear_strict_volatile,
+                )
             })
         }
         (Method::Delete, "/api/cloud-auth/unlock-share") => {
-            run(state, move |db| cloud_auth_unlock_share_delete_db(db, key.as_deref()))
+            let query_strict = url
+                .query_pairs()
+                .find(|(k, _)| k == "strict")
+                .map(|(_, v)| v.into_owned());
+            let raw = req.text().await;
+            let strict_mode = match parse_unlock_share_delete_opts_result(query_strict.as_deref(), raw) {
+                Ok(v) => v,
+                Err(r) => return Ok(r),
+            };
+            run(state, move |db| {
+                cloud_auth_unlock_share_delete_opts_db(db, key.as_deref(), strict_mode)
+            })
         }
         (Method::Post, "/api/cloud-auth/recover/unlock") => {
             if auth::limited(req, env, "recover").await? {
@@ -1523,6 +1540,7 @@ pub(crate) fn cloud_auth_challenge_db(
         && pqc.auth_pk_b64.is_some()
         && let Some(ref kdf_raw) = pqc.kdf_json
         && let Ok(mut kdf) = serde_json::from_str::<pqc_auth::KdfParams>(kdf_raw)
+        && (req.purpose == "recovery" || validate_canonical_kdf_params(&kdf).is_ok())
         && (req.purpose != "recovery"
             || (pqc.recovery_pk_b64.is_some() && effective_recovery_salt_b64(&pqc).is_some()))
     {
@@ -1726,11 +1744,23 @@ pub(crate) fn cloud_auth_login_db(
         let Some(recovery_salt_b64) = effective_recovery_salt_b64(&pqc) else {
             return storage_integrity_error("missing persisted recovery_salt_b64").keep();
         };
-        let (mut reply_body, token) = auth::renew_or_issue(db, existing_token, key, user.id);
+        // NEVER reuse an OIDC or unattributed legacy session cookie on PQC password login:
+        // always revoke it and mint a brand-new PQC session so OIDC bearers cannot be relabeled
+        // as PQC to survive provider revocation! Report `session_preserved` accurately.
+        let can_reuse_pqc = key.is_some_and(|k| db.session_is_pqc_reusable(k));
+        let (mut reply_body, token, session_preserved) = if can_reuse_pqc {
+            let (body, tok) = auth::renew_or_issue(db, existing_token, key, user.id);
+            let preserved = existing_token.is_some_and(|prev| prev == tok);
+            (body, tok, preserved)
+        } else {
+            let (body, tok) = auth::issue(db, key, user.id);
+            (body, tok, false)
+        };
         record_pqc_session_meta(db, &token);
         // Do NOT auto-mint a server unlock_share during login (H6).
         if let Some(obj) = reply_body.as_object_mut() {
             obj.insert("signed_in".into(), json!(true));
+            obj.insert("session_preserved".into(), json!(session_preserved));
             obj.insert("cloud_user".into(), json!(login.username));
             obj.insert("user_id".into(), json!(pqc.user_id));
             obj.insert("key_version".into(), json!(pqc.key_version));
@@ -1788,12 +1818,21 @@ pub(crate) fn cloud_auth_login_db(
             403,
         );
     }
-    let (mut reply_body, token) = auth::renew_or_issue(db, existing_token, key, user.id);
+    let can_reuse_pqc = key.is_some_and(|k| db.session_is_pqc_reusable(k));
+    let (mut reply_body, token, session_preserved) = if can_reuse_pqc {
+        let (body, tok) = auth::renew_or_issue(db, existing_token, key, user.id);
+        let preserved = existing_token.is_some_and(|prev| prev == tok);
+        (body, tok, preserved)
+    } else {
+        let (body, tok) = auth::issue(db, key, user.id);
+        (body, tok, false)
+    };
     record_pqc_session_meta(db, &token);
     // Do NOT auto-mint a server unlock_share during login/switch (H6).
     let pqc = (!is_guest_id(user.id)).then(|| ensure_user_pqc_row(db, user.id));
     if let Some(obj) = reply_body.as_object_mut() {
         obj.insert("signed_in".into(), json!(true));
+        obj.insert("session_preserved".into(), json!(session_preserved));
         obj.insert("cloud_user".into(), json!(login.username));
         if let Some(k) = pqc {
             let rec_salt = effective_recovery_salt_b64(&k);
@@ -2215,9 +2254,15 @@ pub(crate) fn cloud_auth_enroll_vault_db(
     }))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UnlockSharePostOpts {
+    pub(crate) create: bool,
+    pub(crate) clear_strict_volatile: bool,
+}
+
 pub(crate) fn parse_unlock_share_body_result<E>(
     raw: std::result::Result<String, E>,
-) -> std::result::Result<bool, Reply> {
+) -> std::result::Result<UnlockSharePostOpts, Reply> {
     let Ok(body) = raw else {
         return Err(Reply::error(
             "Failed to read unlock-share request body",
@@ -2227,11 +2272,15 @@ pub(crate) fn parse_unlock_share_body_result<E>(
     parse_unlock_share_post_req(body.as_bytes())
 }
 
-pub(crate) fn parse_unlock_share_post_req(raw: &[u8]) -> std::result::Result<bool, Reply> {
+pub(crate) fn parse_unlock_share_post_req(
+    raw: &[u8],
+) -> std::result::Result<UnlockSharePostOpts, Reply> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct UnlockShareReq {
         create: bool,
+        #[serde(default)]
+        clear_strict_volatile: bool,
     }
     let parsed = serde_json::from_slice::<UnlockShareReq>(raw).map_err(|_| {
         Reply::error(
@@ -2245,7 +2294,70 @@ pub(crate) fn parse_unlock_share_post_req(raw: &[u8]) -> std::result::Result<boo
             400,
         ));
     }
-    Ok(true)
+    Ok(UnlockSharePostOpts {
+        create: true,
+        clear_strict_volatile: parsed.clear_strict_volatile,
+    })
+}
+
+pub(crate) fn parse_unlock_share_delete_opts_result<E>(
+    query_strict: Option<&str>,
+    raw: std::result::Result<String, E>,
+) -> std::result::Result<Option<bool>, Reply> {
+    let Ok(body) = raw else {
+        return Err(Reply::error(
+            "Failed to read unlock-share delete body",
+            400,
+        ));
+    };
+    parse_unlock_share_delete_opts(query_strict, body.as_bytes())
+}
+
+pub(crate) fn parse_unlock_share_delete_opts(
+    query_strict: Option<&str>,
+    raw: &[u8],
+) -> std::result::Result<Option<bool>, Reply> {
+    let from_query = match query_strict {
+        Some("1") | Some("true") => Some(true),
+        Some("0") | Some("false") => Some(false),
+        Some(_) => {
+            return Err(Reply::error(
+                "Invalid strict query parameter (expected 0, 1, true, or false)",
+                400,
+            ));
+        }
+        None => None,
+    };
+    let trimmed = raw
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map(|start| &raw[start..]);
+    let from_body = if let Some(slice) = trimmed {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct DeleteUnlockShareReq {
+            #[serde(default)]
+            strict_volatile: Option<bool>,
+        }
+        let parsed = serde_json::from_slice::<DeleteUnlockShareReq>(slice).map_err(|_| {
+            Reply::error(
+                "Invalid unlock-share delete request (expected optional {\"strict_volatile\": bool})",
+                400,
+            )
+        })?;
+        parsed.strict_volatile
+    } else {
+        None
+    };
+    if let (Some(q), Some(b)) = (from_query, from_body)
+        && q != b
+    {
+        return Err(Reply::error(
+            "Conflicting strict_volatile values in query and body",
+            400,
+        ));
+    }
+    Ok(from_body.or(from_query))
 }
 
 pub(crate) fn cloud_auth_unlock_share_get_db(
@@ -2254,14 +2366,25 @@ pub(crate) fn cloud_auth_unlock_share_get_db(
     session_secret: &str,
 ) -> Reply {
     // Strictly read-only: NEVER mints a share on GET (H6).
-    cloud_auth_unlock_share_post_db(db, key, session_secret, false)
+    cloud_auth_unlock_share_post_opts_db(db, key, session_secret, false, false)
 }
 
+#[cfg(test)]
 pub(crate) fn cloud_auth_unlock_share_post_db(
     db: &mut Db,
     key: Option<&str>,
     session_secret: &str,
     create: bool,
+) -> Reply {
+    cloud_auth_unlock_share_post_opts_db(db, key, session_secret, create, false)
+}
+
+pub(crate) fn cloud_auth_unlock_share_post_opts_db(
+    db: &mut Db,
+    key: Option<&str>,
+    session_secret: &str,
+    create: bool,
+    clear_strict_volatile: bool,
 ) -> Reply {
     let now = auth::now();
     let Some(sess_key) = key.filter(|k| auth::signed_in(db, Some(k))) else {
@@ -2276,6 +2399,22 @@ pub(crate) fn cloud_auth_unlock_share_post_db(
     };
     if pqc.keyless {
         return Reply::error("Account is keyless; enroll vault keys first", 409);
+    }
+    // Codex H6: Server-side session-level `strict_volatile` fence! Once strict volatile mode is
+    // enabled on this session, ANY ordinary/sibling `POST /unlock-share` (`{"create": true}`)
+    // returns `409 Conflict` WITHOUT minting a share unless the user explicitly opted back out
+    // (`clear_strict_volatile: true`)!
+    if create && db.session_strict_volatile(sess_key) {
+        if clear_strict_volatile {
+            db.set_session_strict_volatile(sess_key, false);
+        } else {
+            return Reply::ok(json!({
+                "error": "Strict volatile-only mode is enabled for this session",
+                "code": "strict_volatile_enabled",
+                "strict_volatile": true,
+            }))
+            .status(409);
+        }
     }
     let unlock_share_b64 = match db.session_unlock_share(sess_key, now) {
         Some(share) => share,
@@ -2309,7 +2448,16 @@ pub(crate) fn cloud_auth_unlock_share_post_db(
     }))
 }
 
+#[cfg(test)]
 pub(crate) fn cloud_auth_unlock_share_delete_db(db: &mut Db, key: Option<&str>) -> Reply {
+    cloud_auth_unlock_share_delete_opts_db(db, key, None)
+}
+
+pub(crate) fn cloud_auth_unlock_share_delete_opts_db(
+    db: &mut Db,
+    key: Option<&str>,
+    strict_volatile: Option<bool>,
+) -> Reply {
     let Some(sess_key) = key.filter(|k| auth::signed_in(db, Some(k))) else {
         return Reply::error("Sign in to Cloud first", 401);
     };
@@ -2317,8 +2465,25 @@ pub(crate) fn cloud_auth_unlock_share_delete_db(db: &mut Db, key: Option<&str>) 
     if is_guest_id(who.id) {
         return Reply::error("Sign in to Cloud first", 401);
     }
-    db.set_session_unlock_share(sess_key, None);
-    Reply::ok(json!({ "ok": true, "cleared": true }))
+    match strict_volatile {
+        Some(true) => {
+            db.set_session_unlock_share(sess_key, None);
+            db.set_session_strict_volatile(sess_key, true);
+            Reply::ok(json!({ "ok": true, "cleared": true, "strict_volatile": true }))
+        }
+        Some(false) => {
+            db.set_session_strict_volatile(sess_key, false);
+            Reply::ok(json!({ "ok": true, "cleared": false, "strict_volatile": false }))
+        }
+        None => {
+            db.set_session_unlock_share(sess_key, None);
+            Reply::ok(json!({
+                "ok": true,
+                "cleared": true,
+                "strict_volatile": db.session_strict_volatile(sess_key),
+            }))
+        }
+    }
 }
 
 pub(crate) fn cloud_auth_recover_unlock_db(
@@ -3641,7 +3806,20 @@ mod cloud_auth_pqc_tests {
         assert!(matches!(parse_unlock_share_post_req(b""), Err(r) if r.status == 400));
         assert!(matches!(parse_unlock_share_post_req(b"{}"), Err(r) if r.status == 400));
         assert!(matches!(parse_unlock_share_post_req(br#"{"create":false}"#), Err(r) if r.status == 400));
-        assert_eq!(parse_unlock_share_post_req(br#"{"create":true}"#).ok(), Some(true));
+        assert_eq!(
+            parse_unlock_share_post_req(br#"{"create":true}"#).ok(),
+            Some(UnlockSharePostOpts {
+                create: true,
+                clear_strict_volatile: false,
+            })
+        );
+        assert_eq!(
+            parse_unlock_share_post_req(br#"{"create":true,"clear_strict_volatile":true}"#).ok(),
+            Some(UnlockSharePostOpts {
+                create: true,
+                clear_strict_volatile: true,
+            })
+        );
         assert!(matches!(parse_unlock_share_post_req(br#"{"bogus":1}"#), Err(r) if r.status == 400));
         assert!(matches!(
             parse_unlock_share_body_result::<&str>(Err("stream read error")),
@@ -5445,5 +5623,231 @@ mod cloud_auth_pqc_tests {
         assert_eq!(real_ch.body["kdf"]["m_kib"], synth_ch.body["kdf"]["m_kib"]);
         assert_eq!(real_ch.body["kdf"]["t"], synth_ch.body["kdf"]["t"]);
         assert_eq!(real_ch.body["kdf"]["p"], synth_ch.body["kdf"]["p"]);
+
+        // 5. Round-5 M8: Even if an existing DB row has non-default `m_kib` (e.g. legacy 49152),
+        //    unauthenticated `login` challenges still return canonical defaults (65536/3/1) matching
+        //    synthetic challenges identically, while `recovery` still works!
+        let m8_uid = db.user("m8good").unwrap().id;
+        let orig_pqc = db.user_pqc_keys(m8_uid).unwrap();
+        let mut legacy_nondefault = orig_pqc.clone();
+        let mut legacy_kdf = good_enroll.kdf_params.clone();
+        legacy_kdf.m_kib = pqc_auth::MIN_M_KIB;
+        legacy_nondefault.kdf_json = Some(serde_json::to_string(&legacy_kdf).unwrap());
+        db.set_user_pqc_keys(&legacy_nondefault);
+        let legacy_login_ch = cloud_auth_challenge_db(
+            &mut db,
+            None,
+            ORIGIN,
+            &fake_secret,
+            json!({ "username": "m8good", "purpose": "login" }),
+        );
+        assert_eq!(legacy_login_ch.body["kdf"]["m_kib"], json!(pqc_auth::DEFAULT_M_KIB));
+        assert_eq!(legacy_login_ch.body["kdf"]["t"], json!(pqc_auth::DEFAULT_T));
+        assert_eq!(legacy_login_ch.body["kdf"]["p"], json!(pqc_auth::DEFAULT_P));
+        let legacy_rec_ch = cloud_auth_challenge_db(
+            &mut db,
+            None,
+            ORIGIN,
+            &fake_secret,
+            json!({ "username": "m8good", "purpose": "recovery" }),
+        );
+        assert_eq!(legacy_rec_ch.body["kdf"]["salt_b64"], json!(good_enroll.recovery_salt_b64));
+        assert_eq!(legacy_rec_ch.body["kdf"]["m_kib"], json!(pqc_auth::DEFAULT_M_KIB));
+        db.set_user_pqc_keys(&orig_pqc);
+    }
+
+    #[test]
+    fn r5_oidc_bearer_not_reused_on_pqc_login_session_preserved_accuracy_and_server_strict_volatile() {
+        let mut db = setup_db();
+        let fake_secret = auth::derive_fake_salt_secret(None, SESSION_SECRET);
+        let uid_str = auth::new_user_id();
+        let enroll = pqc_auth::generate_enrollment_with_params(
+            &uid_str,
+            "R5-Alice-Pass-1!",
+            test_kdf([0xD1; 32]),
+        )
+        .unwrap();
+        let reg = cloud_auth_register_db(
+            &mut db,
+            None,
+            SESSION_SECRET,
+            true,
+            json!({
+                "username": "r5alice",
+                "user_id": uid_str,
+                "kdf": enroll.kdf_params,
+                "recovery_salt_b64": enroll.recovery_salt_b64,
+                "auth_pk_b64": enroll.auth_pk_b64,
+                "recovery_pk_b64": enroll.recovery_pk_b64,
+                "ml_kem_1024_pk_b64": enroll.ml_kem_1024_pk_b64,
+                "ml_dsa_87_pk_b64": enroll.ml_dsa_87_pk_b64,
+                "pw_wrapped_keys": enroll.pw_wrapped_keys,
+                "recovery_wrapped_keys": enroll.recovery_wrapped_keys,
+            }),
+        );
+        assert_eq!(reg.status, 201);
+        let alice_uid = db.user("r5alice").unwrap().id;
+        let pqc_cookie = reg
+            .cookie
+            .as_deref()
+            .unwrap()
+            .strip_prefix(&format!("{}=", auth::COOKIE))
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let pqc_key = auth::token_hash(&pqc_cookie);
+
+        let sign_login = |db: &mut Db| -> (String, String) {
+            let ch = cloud_auth_challenge_db(
+                db,
+                None,
+                ORIGIN,
+                &fake_secret,
+                json!({ "username": "r5alice", "purpose": "login" }),
+            );
+            let cid = ch.body["challenge_id"].as_str().unwrap().to_owned();
+            let nonce = URL_SAFE_NO_PAD
+                .decode(ch.body["nonce_b64"].as_str().unwrap())
+                .unwrap();
+            let pw = pqc_auth::derive_password_keys("R5-Alice-Pass-1!", &uid_str, &enroll.kdf_params)
+                .unwrap();
+            let sig = pqc_auth::sign_login_challenge(&pw.auth_sign_seed, ORIGIN, &uid_str, &cid, &nonce)
+                .unwrap();
+            (cid, URL_SAFE_NO_PAD.encode(sig))
+        };
+
+        // 1. Same-user PQC login carrying an active PQC cookie preserves the cookie (`session_preserved: true`)!
+        let (cid1, sig1) = sign_login(&mut db);
+        let login_same_pqc = cloud_auth_login_db(
+            &mut db,
+            Some(&pqc_key),
+            Some(&pqc_cookie),
+            ORIGIN,
+            SESSION_SECRET,
+            true,
+            json!({ "username": "r5alice", "challenge_id": cid1, "signature_b64": sig1 }),
+        );
+        assert_eq!(login_same_pqc.status, 200);
+        assert_eq!(login_same_pqc.body["session_preserved"], json!(true));
+        assert_eq!(cookie_key_from_reply(&login_same_pqc), pqc_key);
+
+        // 2. Same-user PQC login with NO / expired cookie mints a fresh session (`session_preserved: false`)!
+        let (cid2, sig2) = sign_login(&mut db);
+        let login_fresh = cloud_auth_login_db(
+            &mut db,
+            None,
+            None,
+            ORIGIN,
+            SESSION_SECRET,
+            true,
+            json!({ "username": "r5alice", "challenge_id": cid2, "signature_b64": sig2 }),
+        );
+        assert_eq!(login_fresh.status, 200);
+        assert_eq!(login_fresh.body["session_preserved"], json!(false));
+        let fresh_key = cookie_key_from_reply(&login_fresh);
+        assert_ne!(fresh_key, pqc_key);
+
+        // 3. Same-user PQC login carrying an OIDC session cookie MUST NEVER reuse the OIDC bearer:
+        //    it MUST revoke the old OIDC session, mint a brand-new PQC cookie, and report `session_preserved: false`!
+        let (_, oidc_tok) = auth::issue(&mut db, None, alice_uid);
+        let oidc_key = auth::token_hash(&oidc_tok);
+        crate::identity::record_session_auth_meta(
+            &mut db,
+            &oidc_key,
+            "oidc",
+            Some("instance:corp"),
+            None,
+        );
+        assert!(!db.session_is_pqc_reusable(&oidc_key));
+        let (cid3, sig3) = sign_login(&mut db);
+        let login_over_oidc = cloud_auth_login_db(
+            &mut db,
+            Some(&oidc_key),
+            Some(&oidc_tok),
+            ORIGIN,
+            SESSION_SECRET,
+            true,
+            json!({ "username": "r5alice", "challenge_id": cid3, "signature_b64": sig3 }),
+        );
+        assert_eq!(login_over_oidc.status, 200);
+        assert_eq!(
+            login_over_oidc.body["session_preserved"],
+            json!(false),
+            "PQC login over an OIDC cookie MUST NOT preserve the OIDC bearer"
+        );
+        let rotated_pqc_key = cookie_key_from_reply(&login_over_oidc);
+        assert_ne!(rotated_pqc_key, oidc_key, "must mint a brand-new session token");
+        assert!(
+            db.session(&oidc_key).is_none(),
+            "old OIDC session bearer must be revoked immediately"
+        );
+
+        // 4. H6 server-side strict_volatile enforcement:
+        //    DELETE with `strict_volatile: Some(true)` clears share AND blocks any sibling
+        //    ordinary `POST { create: true }` with HTTP 409 `strict_volatile_enabled` without minting!
+        let minted = cloud_auth_unlock_share_post_opts_db(
+            &mut db,
+            Some(&rotated_pqc_key),
+            SESSION_SECRET,
+            true,
+            false,
+        );
+        assert_eq!(minted.status, 200);
+        assert!(db.session_unlock_share(&rotated_pqc_key, auth::now()).is_some());
+
+        let strict_on = cloud_auth_unlock_share_delete_opts_db(
+            &mut db,
+            Some(&rotated_pqc_key),
+            Some(true),
+        );
+        assert_eq!(strict_on.status, 200);
+        assert_eq!(strict_on.body["strict_volatile"], json!(true));
+        assert!(db.session_strict_volatile(&rotated_pqc_key));
+        assert!(db.session_unlock_share(&rotated_pqc_key, auth::now()).is_none());
+
+        // Sibling in-flight `POST { create: true }` MUST be rejected 409 WITHOUT minting a share!
+        let sibling_post = cloud_auth_unlock_share_post_opts_db(
+            &mut db,
+            Some(&rotated_pqc_key),
+            SESSION_SECRET,
+            true,
+            false,
+        );
+        assert_eq!(sibling_post.status, 409);
+        assert_eq!(sibling_post.body["code"], json!("strict_volatile_enabled"));
+        assert!(
+            db.session_unlock_share(&rotated_pqc_key, auth::now()).is_none(),
+            "H6: rejected sibling POST must NEVER mint a server unlock share"
+        );
+
+        // Explicit `POST { create: true, clear_strict_volatile: true }` clears strict mode and mints!
+        let clear_post = cloud_auth_unlock_share_post_opts_db(
+            &mut db,
+            Some(&rotated_pqc_key),
+            SESSION_SECRET,
+            true,
+            true,
+        );
+        assert_eq!(clear_post.status, 200);
+        assert!(!db.session_strict_volatile(&rotated_pqc_key));
+        assert!(db.session_unlock_share(&rotated_pqc_key, auth::now()).is_some());
+
+        // Also test `DELETE` query/body parser!
+        assert_eq!(parse_unlock_share_delete_opts(None, b"").ok(), Some(None));
+        assert_eq!(parse_unlock_share_delete_opts(Some("1"), b"").ok(), Some(Some(true)));
+        assert_eq!(
+            parse_unlock_share_delete_opts(Some("1"), br#"{"strict_volatile":true}"#).ok(),
+            Some(Some(true))
+        );
+        assert_eq!(
+            parse_unlock_share_delete_opts(Some("0"), br#"{"strict_volatile":false}"#).ok(),
+            Some(Some(false))
+        );
+        assert!(matches!(
+            parse_unlock_share_delete_opts(Some("1"), br#"{"strict_volatile":false}"#),
+            Err(r) if r.status == 400
+        ));
     }
 }

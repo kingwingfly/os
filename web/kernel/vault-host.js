@@ -68,11 +68,11 @@ export function createKernelRemoteSyncHandler({
     ) {
       return Promise.resolve({ detached: false });
     }
-    const readCloudStatus = () => {
+    const readCloudStatusSafe = () => {
       try {
-        return getCloudStatus?.() ?? null;
-      } catch {
-        return null;
+        return { ok: true, status: getCloudStatus?.() ?? null, error: null };
+      } catch (err) {
+        return { ok: false, status: null, error: String(err?.message ?? err) };
       }
     };
     const msgUid = typeof msg.uid === 'number' && Number.isInteger(msg.uid) && msg.uid >= 0
@@ -86,7 +86,7 @@ export function createKernelRemoteSyncHandler({
     // (`sessionPreserved === false`), `vault-session-rotated`, or `vault-logout`!
     const isSameAccountPreserved = st => Boolean(
       msg.type === 'vault-session-replaced'
-      && msg.sessionPreserved !== false
+      && msg.sessionPreserved === true
       && st?.signed_in === true
       && msgUid !== null
       && msgCloudUser
@@ -94,11 +94,11 @@ export function createKernelRemoteSyncHandler({
       && st.cloud_user === msgCloudUser,
     );
     const userId = msg.user_id ?? msg.userId ?? null;
-    const initialStatus = readCloudStatus();
-    if (isSameAccountPreserved(initialStatus)) {
+    const initial = readCloudStatusSafe();
+    if (initial.ok && isSameAccountPreserved(initial.status)) {
       return Promise.resolve({ detached: false, sameAccount: true });
     }
-    if (initialStatus?.signed_in !== true) {
+    if (initial.ok && initial.status?.signed_in !== true) {
       notifyPage({
         type: msg.type,
         user_id: userId,
@@ -115,12 +115,16 @@ export function createKernelRemoteSyncHandler({
       let result = { detached: false };
       try {
         result = await serially(async () => {
-          const cur = readCloudStatus();
-          if (isSameAccountPreserved(cur)) {
+          const cur = readCloudStatusSafe();
+          if (cur.ok && isSameAccountPreserved(cur.status)) {
             sameAccount = true;
             return { detached: false, sameAccount: true };
           }
-          if (cur?.signed_in !== true) {
+          // Codex M4: ONLY treat the kernel as already detached when `getCloudStatus()`
+          // succeeded AND explicitly reported `signed_in === false`. If `getCloudStatus()`
+          // threw, defensively proceed to `cloudSignOut()` (never report `kernelDetached: true`
+          // without actually confirming sign-out)!
+          if (cur.ok && cur.status?.signed_in === false) {
             detached = true;
             return { detached: false };
           }
@@ -858,7 +862,7 @@ export function createVaultHost(options = {}) {
     }
   }
 
-  async function persistReloadWrap(bundleSnapshot, meta, opCustodyEpoch, opPersistEpoch, { origin, headers, callerStrict } = {}) {
+  async function persistReloadWrap(bundleSnapshot, meta, opCustodyEpoch, opPersistEpoch, { origin, headers, callerStrict, clearStrictVolatile = false } = {}) {
     const runOp = (async () => {
       if (strictVolatile || Boolean(callerStrict)) {
         const wipe = await wipeIdbResult();
@@ -878,16 +882,29 @@ export function createVaultHost(options = {}) {
       }
 
       // H6 + Additional High 1: Explicitly mint a session-bound unlock_share ONLY when `!strictVolatile`.
-      // Classify authoritative HTTP 4xx rejections explicitly as `share_auth_rejected` so unlock aborts!
+      // If the server enforces session-level strict volatile mode (`409` + `code: 'strict_volatile_enabled'`),
+      // sync `strictVolatile = true`, wipe IDB, and keep the volatile RAM unlock without minting a share.
+      // Classify all other authoritative HTTP 4xx rejections explicitly as `share_auth_rejected` so unlock aborts!
       let shareResp;
       try {
         shareResp = await workerFetchJson('/api/cloud-auth/unlock-share', {
           method: 'POST',
-          body: { create: true },
+          body: clearStrictVolatile ? { create: true, clear_strict_volatile: true } : { create: true },
           origin,
           headers,
         });
       } catch (err) {
+        if (err?.status === 409 && err?.body?.code === 'strict_volatile_enabled') {
+          strictVolatile = true;
+          persistEpoch += 1;
+          const wipe = await wipeIdbResult();
+          return {
+            persisted: false,
+            reason: 'strict_volatile',
+            localCleared: wipe.localCleared,
+            ...(wipe.localError ? { localError: wipe.localError } : {}),
+          };
+        }
         if (typeof err?.status === 'number' && [401, 403, 404, 409, 422].includes(err.status)) {
           throw makeVaultError(
             'share_auth_rejected',
@@ -1564,6 +1581,8 @@ export function createVaultHost(options = {}) {
           verifyServerEchoAgainstBundle(mod, entry.bundleBytes, entry, args.serverEcho);
         } catch (err) {
           zeroizeEntry(entry);
+          zeroizeCustody({ bumpEpoch: true, broadcastType: null });
+          await wipeIdbSerialized().catch(() => {});
           throw err;
         }
 
@@ -1600,6 +1619,7 @@ export function createVaultHost(options = {}) {
                 origin: args.origin,
                 headers: args.headers,
                 callerStrict: args.strictVolatile,
+                clearStrictVolatile: Boolean(args.clearStrictVolatile),
               });
               wrapMeta = wrapRes;
               reloadPersisted = Boolean(wrapRes?.persisted);
@@ -1671,19 +1691,30 @@ export function createVaultHost(options = {}) {
         }
 
         const mod = await loadPqcAuth();
-        const raw = mod.wasm_unwrap_and_verify_user_bundle_bytes(
-          password,
-          userId,
-          kdfParamsJson,
-          pwWrappedJson,
-          keyVersion,
-          expectedKemPkB64,
-          expectedDsaPkB64,
-        );
+        let raw;
+        try {
+          raw = mod.wasm_unwrap_and_verify_user_bundle_bytes(
+            password,
+            userId,
+            kdfParamsJson,
+            pwWrappedJson,
+            keyVersion,
+            expectedKemPkB64,
+            expectedDsaPkB64,
+          );
+        } catch (err) {
+          // Codex Additional High 1: Never leave previously installed custody resident in Worker
+          // memory when WASM unwrap or public-key verification throws!
+          zeroizeCustody({ bumpEpoch: true, broadcastType: null });
+          await wipeIdbSerialized().catch(() => {});
+          throw err;
+        }
         const owned = raw instanceof Uint8Array ? trackTransientBuffer(new Uint8Array(raw)) : null;
         if (raw instanceof Uint8Array) raw.fill(0);
         if (!owned || owned.byteLength !== VAULT_BUNDLE_BYTES) {
           releaseTransientBuffer(owned);
+          zeroizeCustody({ bumpEpoch: true, broadcastType: null });
+          await wipeIdbSerialized().catch(() => {});
           throw new Error('WASM unwrap did not return a 96-byte UserSecretBundle.');
         }
 
@@ -1712,6 +1743,7 @@ export function createVaultHost(options = {}) {
                 origin: args.origin,
                 headers: args.headers,
                 callerStrict: args.strictVolatile,
+                clearStrictVolatile: Boolean(args.clearStrictVolatile),
               });
               wrapMeta = wrapRes;
               reloadPersisted = Boolean(wrapRes?.persisted);

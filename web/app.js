@@ -236,23 +236,35 @@ async function handleCreateSaKey(action, ctx = {}) {
 async function handleFinalizeSaKey(action, ctx = {}) {
   const keyRequestId = String(action?.key_request_id || '').trim();
   const stashed = pendingSaKeys.get(keyRequestId) ?? null;
-  if (stashed) pendingSaKeys.delete(keyRequestId);
+
+  if (!action?.committed) {
+    if (stashed) {
+      pendingSaKeys.delete(keyRequestId);
+      zeroizeStashedSaKey(stashed);
+    }
+    return {
+      status: 'error',
+      errno: 'EACCES',
+      detail: String(action?.error || 'Service account key registration failed.'),
+    };
+  }
+  if (!stashed || stashed.kid !== action?.kid || stashed.finalizing) {
+    if (stashed && !stashed.finalizing) {
+      pendingSaKeys.delete(keyRequestId);
+      zeroizeStashedSaKey(stashed);
+    }
+    return {
+      status: 'error',
+      errno: 'ESTALE',
+      detail: 'Pending Service Account key expired or mismatched; private key was discarded.',
+    };
+  }
+  // Codex H1: Keep `stashed` INSIDE the purgeable `pendingSaKeys` map across the async status
+  // awaits (guarded against duplicate calls by `stashed.finalizing`), so a vault lock / sign-out
+  // during the awaits purges & zeroizes it and prevents the private-key dialog from rendering!
+  stashed.finalizing = true;
 
   try {
-    if (!action?.committed) {
-      return {
-        status: 'error',
-        errno: 'EACCES',
-        detail: String(action?.error || 'Service account key registration failed.'),
-      };
-    }
-    if (!stashed || stashed.kid !== action?.kid) {
-      return {
-        status: 'error',
-        errno: 'ESTALE',
-        detail: 'Pending Service Account key expired or mismatched; private key was discarded.',
-      };
-    }
     const readLoginEpoch = () => (
       typeof ctx.getLoginEpoch === 'function' ? ctx.getLoginEpoch() : ctx.loginEpoch
     );
@@ -268,9 +280,12 @@ async function handleFinalizeSaKey(action, ctx = {}) {
       cloudStatus().catch(() => null),
       pqcCloudStatus({ origin: location.origin }).catch(() => null),
     ]);
-    // Codex H1: Re-check BOTH `sessionStale()` AND live `loginEpoch` AFTER the async status
-    // awaits and immediately BEFORE rendering the private key dialog, so a local UID switch
-    // during those awaits can NEVER leak the private key onto the next desktop!
+    // Codex H1: Re-check that `stashed` is STILL present in `pendingSaKeys` (was NOT purged by a
+    // vault lock, logout, or TTL timeout during the status awaits!), AND re-check BOTH
+    // `sessionStale()` AND live `loginEpoch` immediately BEFORE removing it and showing the dialog!
+    if (pendingSaKeys.get(keyRequestId) !== stashed) {
+      return { status: 'canceled', errno: 'ECANCELED' };
+    }
     if (typeof ctx.sessionStale === 'function' && ctx.sessionStale()) {
       return { status: 'canceled', errno: 'ECANCELED' };
     }
@@ -292,6 +307,7 @@ async function handleFinalizeSaKey(action, ctx = {}) {
       return { status: 'canceled', errno: 'ECANCELED' };
     }
 
+    pendingSaKeys.delete(keyRequestId);
     const clientSecretDoc = JSON.stringify({
       org_slug: stashed.org_slug,
       service_account: stashed.sa_id,
@@ -313,6 +329,9 @@ async function handleFinalizeSaKey(action, ctx = {}) {
       notice: `Created ML-DSA-87 + ML-KEM-1024 key ${stashed.kid.slice(0, 16)}… for ${stashed.sa_id} (save private key from dialog).`,
     };
   } finally {
+    if (pendingSaKeys.get(keyRequestId) === stashed) {
+      pendingSaKeys.delete(keyRequestId);
+    }
     zeroizeStashedSaKey(stashed);
   }
 }

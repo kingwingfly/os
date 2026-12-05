@@ -46,7 +46,7 @@ const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS personal_access_tokens(id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, uid INTEGER NOT NULL, label TEXT NOT NULL DEFAULT '', scope_json TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER, revoked INTEGER NOT NULL DEFAULT 0)",
     "CREATE INDEX IF NOT EXISTS pat_uid ON personal_access_tokens(uid)",
     "CREATE TABLE IF NOT EXISTS unix_groups(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)",
-    "CREATE TABLE IF NOT EXISTS sessions(key TEXT PRIMARY KEY, uid INTEGER NOT NULL, expires INTEGER NOT NULL, sudo_until INTEGER NOT NULL, unlock_share TEXT, oidc_provider_id TEXT)",
+    "CREATE TABLE IF NOT EXISTS sessions(key TEXT PRIMARY KEY, uid INTEGER NOT NULL, expires INTEGER NOT NULL, sudo_until INTEGER NOT NULL, unlock_share TEXT, oidc_provider_id TEXT, strict_volatile INTEGER NOT NULL DEFAULT 0)",
     // Names, and the inodes they name: hard links are names of one inode. The root's parent is
     // the empty string, so that it is nobody's child.
     "CREATE TABLE IF NOT EXISTS nodes(path TEXT PRIMARY KEY, parent TEXT NOT NULL, ino INTEGER NOT NULL)",
@@ -239,6 +239,7 @@ pub fn create(sql: &SqlStorage) -> Result<()> {
     }
     ensure_column(sql, "sessions", "unlock_share", "TEXT")?;
     ensure_column(sql, "sessions", "oidc_provider_id", "TEXT")?;
+    ensure_column(sql, "sessions", "strict_volatile", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column(sql, "user_pqc_keys", "recovery_salt_b64", "TEXT")?;
     crate::provider_policy::create(sql)?;
     crate::cloudfs::schema(sql)?;
@@ -2423,7 +2424,7 @@ impl Db {
             || !self
                 .rows::<One>(
                     "SELECT 1 AS one FROM iam_audit_events \
-                     WHERE action IN ('oidc.provider.update', 'oidc.provider.delete') LIMIT 1",
+                     WHERE action LIKE 'oidc.provider.%' LIMIT 1",
                     vec![],
                 )
                 .is_empty();
@@ -2468,6 +2469,51 @@ impl Db {
         self.run(
             "UPDATE sessions SET oidc_provider_id = ? WHERE key = ?",
             vec![provider_id.into(), text(key)],
+        );
+    }
+
+    /// Whether an existing session row was explicitly issued via non-OIDC PQC authentication
+    /// (`sessions.oidc_provider_id IS NULL` and `session_auth_meta.auth_method == "pqc"`).
+    /// OIDC and unattributed legacy sessions MUST NEVER be reused on PQC password login so an
+    /// OIDC bearer can never be relabeled as PQC and survive provider revocation.
+    pub fn session_is_pqc_reusable(&self, key: &str) -> bool {
+        #[derive(Deserialize)]
+        struct One {
+            #[allow(dead_code)]
+            one: u8,
+        }
+        !self
+            .rows::<One>(
+                "SELECT 1 AS one \
+                 FROM sessions s \
+                 JOIN session_auth_meta m ON m.session_key = s.key \
+                 WHERE s.key = ? \
+                   AND s.oidc_provider_id IS NULL \
+                   AND m.auth_method = 'pqc' \
+                   AND m.provider IS NULL \
+                 LIMIT 1",
+                vec![text(key)],
+            )
+            .is_empty()
+    }
+
+    pub fn session_strict_volatile(&self, key: &str) -> bool {
+        #[derive(Deserialize)]
+        struct FlagRow {
+            strict_volatile: u8,
+        }
+        self.rows::<FlagRow>(
+            "SELECT strict_volatile FROM sessions WHERE key = ?",
+            vec![text(key)],
+        )
+        .pop()
+        .is_some_and(|r| r.strict_volatile != 0)
+    }
+
+    pub fn set_session_strict_volatile(&mut self, key: &str, strict: bool) {
+        self.run(
+            "UPDATE sessions SET strict_volatile = ? WHERE key = ?",
+            vec![int(u8::from(strict)), text(key)],
         );
     }
 
