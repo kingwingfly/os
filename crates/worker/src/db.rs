@@ -46,7 +46,7 @@ const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS personal_access_tokens(id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, uid INTEGER NOT NULL, label TEXT NOT NULL DEFAULT '', scope_json TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER, revoked INTEGER NOT NULL DEFAULT 0)",
     "CREATE INDEX IF NOT EXISTS pat_uid ON personal_access_tokens(uid)",
     "CREATE TABLE IF NOT EXISTS unix_groups(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)",
-    "CREATE TABLE IF NOT EXISTS sessions(key TEXT PRIMARY KEY, uid INTEGER NOT NULL, expires INTEGER NOT NULL, sudo_until INTEGER NOT NULL, unlock_share TEXT)",
+    "CREATE TABLE IF NOT EXISTS sessions(key TEXT PRIMARY KEY, uid INTEGER NOT NULL, expires INTEGER NOT NULL, sudo_until INTEGER NOT NULL, unlock_share TEXT, oidc_provider_id TEXT)",
     // Names, and the inodes they name: hard links are names of one inode. The root's parent is
     // the empty string, so that it is nobody's child.
     "CREATE TABLE IF NOT EXISTS nodes(path TEXT PRIMARY KEY, parent TEXT NOT NULL, ino INTEGER NOT NULL)",
@@ -238,6 +238,7 @@ pub fn create(sql: &SqlStorage) -> Result<()> {
         sql.exec(statement, None)?;
     }
     ensure_column(sql, "sessions", "unlock_share", "TEXT")?;
+    ensure_column(sql, "sessions", "oidc_provider_id", "TEXT")?;
     ensure_column(sql, "user_pqc_keys", "recovery_salt_b64", "TEXT")?;
     crate::provider_policy::create(sql)?;
     crate::cloudfs::schema(sql)?;
@@ -392,6 +393,8 @@ struct SessionRow {
     uid: u32,
     expires: u64,
     sudo_until: u64,
+    #[serde(default)]
+    oidc_provider_id: Option<String>,
 }
 #[derive(Deserialize)]
 struct Value {
@@ -1158,6 +1161,10 @@ impl Db {
             args,
         );
         for session in &ended {
+            self.run(
+                "DELETE FROM session_auth_meta WHERE session_key = ?",
+                vec![text(&session.key)],
+            );
             self.clear_expiry("session", &session.key);
             for fd in self.fds_of(&session.key) {
                 self.close_fd(&session.key, fd.fd);
@@ -2081,12 +2088,16 @@ impl Store for Db {
     }
 
     fn session(&self, key: &str) -> Option<Session> {
-        self.rows::<SessionRow>(
-            "SELECT uid, expires, sudo_until FROM sessions WHERE key = ?",
-            vec![text(key)],
-        )
-        .pop()
-        .map(|s| Session {
+        let s = self
+            .rows::<SessionRow>(
+                "SELECT uid, expires, sudo_until, oidc_provider_id FROM sessions WHERE key = ?",
+                vec![text(key)],
+            )
+            .pop()?;
+        if self.oidc_session_revoked(key, s.uid, s.oidc_provider_id.as_deref()) {
+            return None;
+        }
+        Some(Session {
             user: s.uid,
             expires: s.expires,
             sudo_until: s.sudo_until,
@@ -2308,7 +2319,130 @@ impl Db {
         .pop()
     }
 
+    fn org_oidc_provider_enabled(&self, provider_id: &str) -> bool {
+        #[derive(Deserialize)]
+        struct One {
+            #[allow(dead_code)]
+            one: u8,
+        }
+        !self
+            .rows::<One>(
+                "SELECT 1 AS one FROM org_oidc_providers WHERE id = ? AND enabled = 1 LIMIT 1",
+                vec![text(provider_id)],
+            )
+            .is_empty()
+    }
+
+    /// Fail closed on any OIDC browser session whose org provider was disabled, rotated, or
+    /// deleted — including legacy/existing stores where an earlier revocation removed
+    /// `session_auth_meta` (or both `session_auth_meta` and `user_oidc_links`) while leaving an
+    /// orphaned `sessions` row for a keyless OIDC user (Additional High 4).
+    fn oidc_session_revoked(&self, key: &str, uid: u32, oidc_provider_id: Option<&str>) -> bool {
+        #[derive(Deserialize)]
+        struct AuthMetaRow {
+            auth_method: String,
+            provider: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct KeylessRow {
+            keyless: u8,
+        }
+        #[derive(Deserialize)]
+        struct One {
+            #[allow(dead_code)]
+            one: u8,
+        }
+
+        if let Some(prov) = oidc_provider_id
+            && !prov.starts_with("instance:")
+            && !self.org_oidc_provider_enabled(prov)
+        {
+            return true;
+        }
+
+        if let Some(meta) = self
+            .rows::<AuthMetaRow>(
+                "SELECT auth_method, provider FROM session_auth_meta WHERE session_key = ?",
+                vec![text(key)],
+            )
+            .pop()
+        {
+            if meta.auth_method == "oidc" {
+                let Some(prov) = meta.provider.as_deref() else {
+                    return true;
+                };
+                if !prov.starts_with("instance:") && !self.org_oidc_provider_enabled(prov) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        let pqc_row = self
+            .rows::<KeylessRow>(
+                "SELECT keyless FROM user_pqc_keys WHERE uid = ?",
+                vec![int(uid)],
+            )
+            .pop();
+        let is_keyless = pqc_row.as_ref().is_none_or(|r| r.keyless != 0);
+        if !is_keyless {
+            return false;
+        }
+
+        let has_any_oidc_link = !self
+            .rows::<One>(
+                "SELECT 1 AS one FROM user_oidc_links WHERE uid = ? LIMIT 1",
+                vec![int(uid)],
+            )
+            .is_empty();
+        if has_any_oidc_link {
+            let has_enabled_org_link = !self
+                .rows::<One>(
+                    "SELECT 1 AS one FROM user_oidc_links l \
+                     JOIN org_oidc_providers p ON p.id = l.provider_scope \
+                     WHERE l.uid = ? AND p.enabled = 1 LIMIT 1",
+                    vec![int(uid)],
+                )
+                .is_empty();
+            let has_instance_link = !self
+                .rows::<One>(
+                    "SELECT 1 AS one FROM user_oidc_links \
+                     WHERE uid = ? AND provider_scope LIKE 'instance:%' LIMIT 1",
+                    vec![int(uid)],
+                )
+                .is_empty();
+            return !has_enabled_org_link && !has_instance_link;
+        }
+
+        if pqc_row.is_some_and(|r| r.keyless != 0) {
+            let has_oidc_history = !self
+                .rows::<One>("SELECT 1 AS one FROM org_oidc_providers LIMIT 1", vec![])
+                .is_empty()
+                || !self
+                    .rows::<One>(
+                        "SELECT 1 AS one FROM iam_audit_events \
+                         WHERE action IN ('oidc.provider.update', 'oidc.provider.delete') LIMIT 1",
+                        vec![],
+                    )
+                    .is_empty();
+            if has_oidc_history {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn set_session_oidc_provider(&mut self, key: &str, provider_id: Option<&str>) {
+        self.run(
+            "UPDATE sessions SET oidc_provider_id = ? WHERE key = ?",
+            vec![provider_id.into(), text(key)],
+        );
+    }
+
     pub fn session_unlock_share(&self, key: &str, now: u64) -> Option<String> {
+        if self.session(key).is_none_or(|s| s.expires <= now) {
+            return None;
+        }
         #[derive(Deserialize)]
         struct ShareRow {
             unlock_share: Option<String>,

@@ -1068,9 +1068,11 @@ pub fn validate_oidc_id_token_claims(
     Ok(validated)
 }
 
-/// Select matching public JWK(s) from a JWKS document (`{ "keys": [...] }`) or single JWK object.
+/// Select matching public JWK(s) from a canonical JWKS document (`{ "keys": [...] }`).
 ///
 /// Security invariants:
+/// - Requires a canonical JWKS object containing ONLY `"keys": [...]` (rejects standalone JWK
+///   objects and non-JWKS wrapper documents at verification time).
 /// - Maps ONLY `ML-DSA-87` -> `AKP` and `PS384`/`RS384`/`RS256` -> `RSA` (zero classical ECC).
 /// - Requires exact `alg` (`"ML-DSA-87"`) on `AKP` keys per RFC 9964 §3.
 /// - Rejects keys whose `alg` conflicts with `alg`, whose `use` is present and != `"sig"`,
@@ -1081,13 +1083,16 @@ pub fn validate_oidc_id_token_claims(
 /// - Strips all private/symmetric key components (`priv`, `d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`, `k`).
 /// - Enforces bounded candidate count (`<= MAX_JWKS_CANDIDATES` = 8).
 pub fn select_jwks_candidates(jwks: &Value, kid: Option<&str>, alg: &str) -> Vec<Value> {
-    let list: Vec<Value> = if let Some(keys) = jwks.get("keys").and_then(Value::as_array) {
-        keys.clone()
-    } else if jwks.is_object() && jwks.get("kty").is_some() {
-        vec![jwks.clone()]
-    } else {
+    let Some(obj) = jwks.as_object() else {
         return Vec::new();
     };
+    if obj.len() != 1 || !obj.contains_key("keys") {
+        return Vec::new();
+    }
+    let Some(keys) = obj.get("keys").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let list: Vec<Value> = keys.clone();
     let expected_kty = match alg {
         JWT_ALG_ML_DSA_87 => "AKP",
         "PS384" | "RS384" | "RS256" => "RSA",
@@ -1354,13 +1359,19 @@ mod tests {
             assert_eq!(rsa[0]["n"], rsa_2048_n);
         }
 
-        // Single standalone AKP JWK object (not wrapped in `{ "keys": [...] }`).
+        // High-4: Standalone JWK objects (not wrapped in canonical `{ "keys": [...] }`) and
+        // non-canonical wrapper documents MUST be rejected at token verification time!
         let single = json!({"kty": "AKP", "alg": "ML-DSA-87", "pub": spub, "priv": "PRIV"});
-        let single_found = select_jwks_candidates(&single, None, "ML-DSA-87");
-        assert_eq!(single_found.len(), 1);
-        assert!(single_found[0].get("priv").is_none());
+        assert!(select_jwks_candidates(&single, None, "ML-DSA-87").is_empty());
         assert!(select_jwks_candidates(&single, None, "RS256").is_empty());
         assert!(select_jwks_candidates(&single, None, "HS256").is_empty());
+        let non_canonical = json!({"keys": [single.clone()], "extra": true});
+        assert!(select_jwks_candidates(&non_canonical, None, "ML-DSA-87").is_empty());
+        // Canonical `{ "keys": [...] }` selects the key and strips private fields.
+        let canonical = json!({"keys": [single]});
+        let single_found = select_jwks_candidates(&canonical, None, "ML-DSA-87");
+        assert_eq!(single_found.len(), 1);
+        assert!(single_found[0].get("priv").is_none());
         assert!(select_jwks_candidates(&json!({}), None, "ML-DSA-87").is_empty());
 
         // Candidate cap <= 8 enforced!

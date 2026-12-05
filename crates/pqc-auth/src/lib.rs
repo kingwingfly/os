@@ -988,6 +988,9 @@ pub struct EnrollmentOutput {
     pub key_version: u32,
     #[zeroize(skip)]
     pub kdf_params: KdfParams,
+    /// Fresh random 32-byte recovery salt as unpadded base64url (distinct from `kdf_params.salt_b64`).
+    #[zeroize(skip)]
+    pub recovery_salt_b64: String,
     #[zeroize(skip)]
     pub auth_pk_b64: String,
     #[zeroize(skip)]
@@ -1012,6 +1015,7 @@ impl fmt::Debug for EnrollmentOutput {
             .field("user_id", &self.user_id)
             .field("key_version", &self.key_version)
             .field("kdf_params", &self.kdf_params)
+            .field("recovery_salt_b64", &self.recovery_salt_b64)
             .field("auth_pk_b64_len", &self.auth_pk_b64.len())
             .field("recovery_pk_b64_len", &self.recovery_pk_b64.len())
             .field("ml_kem_1024_pk_b64_len", &self.ml_kem_1024_pk_b64.len())
@@ -1041,7 +1045,15 @@ pub fn generate_enrollment_with_params_and_bundle(
 
     let mut recovery_key = Zeroizing::new([0u8; RECOVERY_KEY_LEN]);
     fill_random(recovery_key.as_mut())?;
-    let rk_keys = derive_recovery_keys(&recovery_key, user_id, &salt);
+    let mut recovery_salt = [0u8; KDF_SALT_LEN];
+    loop {
+        fill_random(&mut recovery_salt)?;
+        if recovery_salt != salt {
+            break;
+        }
+    }
+    let recovery_salt_b64 = encode_b64url(&recovery_salt);
+    let rk_keys = derive_recovery_keys(&recovery_key, user_id, &recovery_salt);
 
     let bundle = UserSecretBundle::generate()?;
     let ml_kem_1024_pk_b64 = encode_b64url(&bundle.ml_kem_1024_public_key());
@@ -1070,6 +1082,7 @@ pub fn generate_enrollment_with_params_and_bundle(
             user_id: user_id.to_string(),
             key_version,
             kdf_params,
+            recovery_salt_b64,
             auth_pk_b64: pw_keys.auth_pk_b64(),
             recovery_pk_b64: rk_keys.recovery_pk_b64(),
             ml_kem_1024_pk_b64,
@@ -3094,6 +3107,16 @@ mod tests {
         assert_eq!(enrolled.kdf_params.p, DEFAULT_P);
 
         let salt = validate_kdf_params(&enrolled.kdf_params).expect("valid salt");
+        let rec_salt = decode_b64url_exact::<KDF_SALT_LEN>(
+            &enrolled.recovery_salt_b64,
+            "recovery_salt_b64",
+        )
+        .expect("valid recovery salt");
+        assert_ne!(
+            enrolled.recovery_salt_b64, enrolled.kdf_params.salt_b64,
+            "M8: fresh enrollment recovery_salt_b64 must be distinct from login salt"
+        );
+        assert_ne!(rec_salt, salt);
         let pw_keys =
             derive_password_keys("S3cur3-PQC-P@ssphrase!", "usr_prod_1", &enrolled.kdf_params)
                 .expect("derive pw keys");
@@ -3116,8 +3139,12 @@ mod tests {
             parse_recovery_key(&enrolled.recovery_key_b64).expect("parse b64 recovery key");
         assert_eq!(*rk_from_display, *rk_from_b64);
 
-        let rk_keys = derive_recovery_keys(&rk_from_display, "usr_prod_1", &salt);
+        let rk_keys = derive_recovery_keys(&rk_from_display, "usr_prod_1", &rec_salt);
         assert_eq!(rk_keys.recovery_pk_b64(), enrolled.recovery_pk_b64);
+        assert_ne!(
+            derive_recovery_keys(&rk_from_display, "usr_prod_1", &salt).recovery_pk_b64(),
+            enrolled.recovery_pk_b64
+        );
 
         let bundle_from_rk = unwrap_and_verify_user_bundle(
             &rk_keys.rk_wrap_key,
@@ -3480,7 +3507,7 @@ mod tests {
             &enrolled.recovery_key_display,
             SLOT_RECOVERY,
             "usr_rec",
-            &enrolled.kdf_params.salt_b64,
+            &enrolled.recovery_salt_b64,
             &rk_slot1_json,
             1,
             &enrolled.ml_kem_1024_pk_b64,
@@ -3505,7 +3532,7 @@ mod tests {
         let rec_out_json = sign_recovery_challenge_json(
             &enrolled.recovery_key_display,
             "usr_rec",
-            &enrolled.kdf_params.salt_b64,
+            &enrolled.recovery_salt_b64,
             "https://os.local",
             "ch_rec_1",
             &nonce_b64,
@@ -3849,7 +3876,10 @@ mod tests {
         let params = default_test_kdf_params(salt);
         let enrolled =
             generate_enrollment_with_params("usr_rot", "rot-pass-1", params).expect("enroll");
-        let kdf_json = serde_json::to_string(&enrolled.kdf_params).unwrap();
+        assert_ne!(enrolled.recovery_salt_b64, enrolled.kdf_params.salt_b64);
+        let mut rec_kdf = enrolled.kdf_params.clone();
+        rec_kdf.salt_b64 = enrolled.recovery_salt_b64.clone();
+        let rec_kdf_json = serde_json::to_string(&rec_kdf).unwrap();
         let nonce = [0x5eu8; 32];
         let nonce_b64 = encode_b64url(&nonce);
 
@@ -3857,7 +3887,7 @@ mod tests {
         let unlock_from_salt = sign_recovery_unlock_challenge_json(
             &enrolled.recovery_key_display,
             "usr_rot",
-            &enrolled.kdf_params.salt_b64,
+            &enrolled.recovery_salt_b64,
             "https://os.local",
             "ch_unlock_1",
             &nonce_b64,
@@ -3866,7 +3896,7 @@ mod tests {
         let unlock_from_kdf = sign_recovery_unlock_challenge_json(
             &enrolled.recovery_key_b64,
             "usr_rot",
-            &kdf_json,
+            &rec_kdf_json,
             "https://os.local",
             "ch_unlock_1",
             &nonce_b64,
@@ -3922,7 +3952,7 @@ mod tests {
             "rot-pass-1",
             &enrolled.recovery_key_display,
             &enrolled.kdf_params,
-            &enrolled.kdf_params.salt_b64,
+            &enrolled.recovery_salt_b64,
             1
         )
         .is_err());
@@ -3941,7 +3971,7 @@ mod tests {
             "rot-pass-1",
             &enrolled.recovery_key_display,
             &enrolled.kdf_params,
-            &enrolled.kdf_params.salt_b64,
+            &enrolled.recovery_salt_b64,
             2,
         )
         .expect("rotate identity");
@@ -3989,7 +4019,7 @@ mod tests {
         let rot_rk_sig = sign_rotate_identity_recovery_proof(
             &enrolled.recovery_key_display,
             "usr_rot",
-            &enrolled.kdf_params.salt_b64,
+            &enrolled.recovery_salt_b64,
             "https://os.local",
             "ch_rot_1",
             &nonce,
@@ -4036,7 +4066,7 @@ mod tests {
         let rot_rk_json = sign_rotate_identity_recovery_proof_json(
             &enrolled.recovery_key_display,
             "usr_rot",
-            &enrolled.kdf_params.salt_b64,
+            &enrolled.recovery_salt_b64,
             "https://os.local",
             "ch_rot_1",
             &nonce_b64,
@@ -4054,7 +4084,9 @@ mod tests {
         let pw_keys =
             derive_password_keys("rot-pass-1", "usr_rot", &enrolled.kdf_params).unwrap();
         let rk = parse_recovery_key(&enrolled.recovery_key_display).unwrap();
-        let rk_keys = derive_recovery_keys(&rk, "usr_rot", &salt);
+        let rec_salt =
+            decode_b64url_exact::<KDF_SALT_LEN>(&enrolled.recovery_salt_b64, "rec_salt").unwrap();
+        let rk_keys = derive_recovery_keys(&rk, "usr_rot", &rec_salt);
         let b_pw = unwrap_and_verify_user_bundle(
             &pw_keys.key_wrap_key,
             "usr_rot",

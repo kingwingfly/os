@@ -1156,6 +1156,7 @@ fn validate_and_seal_enrollment(
     user_id: &str,
     expected_key_version: u32,
     kdf: &pqc_auth::KdfParams,
+    recovery_salt_b64: Option<&str>,
     auth_pk_b64: &str,
     recovery_pk_b64: &str,
     ml_kem_1024_pk_b64: &str,
@@ -1164,6 +1165,23 @@ fn validate_and_seal_enrollment(
     recovery_wrapped_keys: &pqc_auth::WrappedKeySlot,
 ) -> std::result::Result<SealedEnrollment, Reply> {
     pqc_auth::validate_kdf_params(kdf).map_err(|e| Reply::error(&e, 400))?;
+    let recovery_salt_b64 = match recovery_salt_b64 {
+        Some(raw) => {
+            let decoded = auth::decode_b64url_exact::<{ pqc_auth::KDF_SALT_LEN }>(
+                raw,
+                "recovery_salt_b64",
+            )
+            .map_err(|e| Reply::error(&e, 400))?;
+            if base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(decoded) != raw {
+                return Err(Reply::error(
+                    "recovery_salt_b64 must be canonical unpadded base64url",
+                    400,
+                ));
+            }
+            raw.to_owned()
+        }
+        None => kdf.salt_b64.clone(),
+    };
     auth::decode_b64url_exact::<{ pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN }>(auth_pk_b64, "auth_pk")
         .map_err(|e| Reply::error(&e, 400))?;
     auth::decode_b64url_exact::<{ pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN }>(
@@ -1216,7 +1234,7 @@ fn validate_and_seal_enrollment(
     .map_err(|e| Reply::error(&e, 500))?;
     Ok(SealedEnrollment {
         kdf_json,
-        recovery_salt_b64: kdf.salt_b64.clone(),
+        recovery_salt_b64,
         pw_wrapped_at_rest,
         recovery_wrapped_at_rest,
     })
@@ -1484,6 +1502,11 @@ pub(crate) fn cloud_auth_challenge_db(
             && let Some(rec_salt) = effective_recovery_salt_b64(&pqc)
         {
             kdf.salt_b64 = rec_salt;
+            // Recovery uses HKDF-SHA-384 (never Argon2id), so normalize work factors to defaults
+            // just like synthetic challenges (M8).
+            kdf.m_kib = pqc_auth::DEFAULT_M_KIB;
+            kdf.t = pqc_auth::DEFAULT_T;
+            kdf.p = pqc_auth::DEFAULT_P;
         }
         db.create_auth_challenge(
             &crate::db::AuthChallenge {
@@ -1811,6 +1834,8 @@ pub(crate) fn cloud_auth_register_db(
         username: String,
         user_id: String,
         kdf: pqc_auth::KdfParams,
+        #[serde(default)]
+        recovery_salt_b64: Option<String>,
         auth_pk_b64: String,
         recovery_pk_b64: String,
         ml_kem_1024_pk_b64: String,
@@ -1841,6 +1866,7 @@ pub(crate) fn cloud_auth_register_db(
         &wanted.user_id,
         1,
         &wanted.kdf,
+        wanted.recovery_salt_b64.as_deref(),
         &wanted.auth_pk_b64,
         &wanted.recovery_pk_b64,
         &wanted.ml_kem_1024_pk_b64,
@@ -1979,6 +2005,8 @@ pub(crate) fn cloud_auth_bootstrap_root_db(
         bootstrap_secret: String,
         user_id: String,
         kdf: pqc_auth::KdfParams,
+        #[serde(default)]
+        recovery_salt_b64: Option<String>,
         auth_pk_b64: String,
         recovery_pk_b64: String,
         ml_kem_1024_pk_b64: String,
@@ -2019,6 +2047,7 @@ pub(crate) fn cloud_auth_bootstrap_root_db(
         auth::ROOT_USER_ID,
         1,
         &req.kdf,
+        req.recovery_salt_b64.as_deref(),
         &req.auth_pk_b64,
         &req.recovery_pk_b64,
         &req.ml_kem_1024_pk_b64,
@@ -2089,6 +2118,8 @@ pub(crate) fn cloud_auth_enroll_vault_db(
     struct EnrollVaultReq {
         user_id: String,
         kdf: pqc_auth::KdfParams,
+        #[serde(default)]
+        recovery_salt_b64: Option<String>,
         auth_pk_b64: String,
         recovery_pk_b64: String,
         ml_kem_1024_pk_b64: String,
@@ -2112,6 +2143,7 @@ pub(crate) fn cloud_auth_enroll_vault_db(
         &assigned_user_id,
         1,
         &req.kdf,
+        req.recovery_salt_b64.as_deref(),
         &req.auth_pk_b64,
         &req.recovery_pk_b64,
         &req.ml_kem_1024_pk_b64,
@@ -3295,6 +3327,7 @@ mod cloud_auth_pqc_tests {
             "bootstrap_secret": ADMIN_PASSWORD,
             "user_id": auth::ROOT_USER_ID,
             "kdf": enroll.kdf_params,
+            "recovery_salt_b64": enroll.recovery_salt_b64,
             "auth_pk_b64": enroll.auth_pk_b64,
             "recovery_pk_b64": enroll.recovery_pk_b64,
             "ml_kem_1024_pk_b64": enroll.ml_kem_1024_pk_b64,
@@ -3302,6 +3335,10 @@ mod cloud_auth_pqc_tests {
             "pw_wrapped_keys": enroll.pw_wrapped_keys,
             "recovery_wrapped_keys": enroll.recovery_wrapped_keys,
         });
+        assert_ne!(
+            enroll.recovery_salt_b64, enroll.kdf_params.salt_b64,
+            "M8: fresh enrollment must draw a distinct recovery_salt_b64"
+        );
         let ok = cloud_auth_bootstrap_root_db(
             &mut db,
             None,
@@ -3317,7 +3354,7 @@ mod cloud_auth_pqc_tests {
         assert_eq!(ok.body["pw_wrapped_keys"], json!(enroll.pw_wrapped_keys));
         assert_eq!(ok.body["ml_kem_1024_pk_b64"], json!(enroll.ml_kem_1024_pk_b64));
         assert_eq!(ok.body["ml_dsa_87_pk_b64"], json!(enroll.ml_dsa_87_pk_b64));
-        assert_eq!(ok.body["recovery_salt_b64"], json!(enroll.kdf_params.salt_b64));
+        assert_eq!(ok.body["recovery_salt_b64"], json!(enroll.recovery_salt_b64));
 
         // Second attempt must fail with 409 Conflict (one-time lock).
         let second = cloud_auth_bootstrap_root_db(
@@ -3340,7 +3377,7 @@ mod cloud_auth_pqc_tests {
         assert_eq!(st1.body["signed_in"], json!(true));
         assert_eq!(st1.body["keyless"], json!(false));
         assert_eq!(st1.body["pw_wrapped_keys"], json!(enroll.pw_wrapped_keys));
-        assert_eq!(st1.body["recovery_salt_b64"], json!(enroll.kdf_params.salt_b64));
+        assert_eq!(st1.body["recovery_salt_b64"], json!(enroll.recovery_salt_b64));
 
         // Verify at-rest AEAD envelope in SQLite does NOT store raw wrapped slot JSON in plaintext.
         let stored = db.user_pqc_keys(0).unwrap();
@@ -3417,7 +3454,30 @@ mod cloud_auth_pqc_tests {
         );
         assert_eq!(weak_reg.status, 400);
 
-        // Register valid account.
+        // Malformed recovery_salt_b64 must be rejected with 400 (M8).
+        for bad_rec_salt in ["", "not-32-bytes", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="] {
+            let bad_reg = cloud_auth_register_db(
+                &mut db,
+                None,
+                SESSION_SECRET,
+                true,
+                json!({
+                    "username": "alice",
+                    "user_id": user_id,
+                    "kdf": enroll.kdf_params,
+                    "recovery_salt_b64": bad_rec_salt,
+                    "auth_pk_b64": enroll.auth_pk_b64,
+                    "recovery_pk_b64": enroll.recovery_pk_b64,
+                    "ml_kem_1024_pk_b64": enroll.ml_kem_1024_pk_b64,
+                    "ml_dsa_87_pk_b64": enroll.ml_dsa_87_pk_b64,
+                    "pw_wrapped_keys": enroll.pw_wrapped_keys,
+                    "recovery_wrapped_keys": enroll.recovery_wrapped_keys,
+                }),
+            );
+            assert_eq!(bad_reg.status, 400, "bad recovery_salt_b64 {bad_rec_salt:?} must fail 400");
+        }
+
+        // Register valid account with distinct recovery_salt_b64.
         let reg = cloud_auth_register_db(
             &mut db,
             None,
@@ -3427,6 +3487,7 @@ mod cloud_auth_pqc_tests {
                 "username": "alice",
                 "user_id": user_id,
                 "kdf": enroll.kdf_params,
+                "recovery_salt_b64": enroll.recovery_salt_b64,
                 "auth_pk_b64": enroll.auth_pk_b64,
                 "recovery_pk_b64": enroll.recovery_pk_b64,
                 "ml_kem_1024_pk_b64": enroll.ml_kem_1024_pk_b64,
@@ -3437,7 +3498,8 @@ mod cloud_auth_pqc_tests {
         );
         assert_eq!(reg.status, 201);
         assert_eq!(reg.body["user_id"], json!(user_id));
-        assert_eq!(reg.body["recovery_salt_b64"], json!(enroll.kdf_params.salt_b64));
+        assert_eq!(reg.body["recovery_salt_b64"], json!(enroll.recovery_salt_b64));
+        assert_ne!(reg.body["recovery_salt_b64"], json!(enroll.kdf_params.salt_b64));
         // H6: registration MUST NOT pre-mint a server unlock_share.
         assert!(db.session_unlock_share(&cookie_key_from_reply(&reg), auth::now()).is_none());
 
@@ -3524,7 +3586,7 @@ mod cloud_auth_pqc_tests {
         );
         assert_eq!(login.status, 200);
         assert_eq!(login.body["pw_wrapped_keys"], json!(enroll.pw_wrapped_keys));
-        assert_eq!(login.body["recovery_salt_b64"], json!(enroll.kdf_params.salt_b64));
+        assert_eq!(login.body["recovery_salt_b64"], json!(enroll.recovery_salt_b64));
 
         // Replaying a successful challenge must fail.
         let replay = cloud_auth_login_db(
@@ -3622,6 +3684,7 @@ mod cloud_auth_pqc_tests {
             json!({
                 "user_id": oidc_uid_str,
                 "kdf": enroll.kdf_params,
+                "recovery_salt_b64": enroll.recovery_salt_b64,
                 "auth_pk_b64": enroll.auth_pk_b64,
                 "recovery_pk_b64": enroll.recovery_pk_b64,
                 "ml_kem_1024_pk_b64": enroll.ml_kem_1024_pk_b64,
@@ -3632,7 +3695,8 @@ mod cloud_auth_pqc_tests {
         );
         assert_eq!(ev.status, 200);
         assert_eq!(ev.body["keyless"], json!(false));
-        assert_eq!(ev.body["recovery_salt_b64"], json!(enroll.kdf_params.salt_b64));
+        assert_eq!(ev.body["recovery_salt_b64"], json!(enroll.recovery_salt_b64));
+        assert_ne!(ev.body["recovery_salt_b64"], json!(enroll.kdf_params.salt_b64));
         // H6: enrollment MUST NOT pre-mint a server unlock_share.
         assert!(db.session_unlock_share(&sess_key, auth::now()).is_none());
 
@@ -3751,7 +3815,7 @@ mod cloud_auth_pqc_tests {
             }),
         );
         assert_eq!(cp_ok.status, 200);
-        assert_eq!(cp_ok.body["recovery_salt_b64"], json!(enroll.kdf_params.salt_b64));
+        assert_eq!(cp_ok.body["recovery_salt_b64"], json!(enroll.recovery_salt_b64));
         assert_eq!(cp_ok.body["ml_kem_1024_pk_b64"], json!(enroll.ml_kem_1024_pk_b64));
         assert_eq!(cp_ok.body["ml_dsa_87_pk_b64"], json!(enroll.ml_dsa_87_pk_b64));
         // Old session revoked, new session issued, NO unlock_share pre-minted (H6).
@@ -3762,7 +3826,7 @@ mod cloud_auth_pqc_tests {
         // GET /status and reauth challenge both return persisted recovery_salt_b64 (NOT new password salt!) (H2).
         let st_after_pw = cloud_auth_status_db(&mut db, Some(&sess_key2), SESSION_SECRET);
         assert_eq!(st_after_pw.status, 200);
-        assert_eq!(st_after_pw.body["recovery_salt_b64"], json!(enroll.kdf_params.salt_b64));
+        assert_eq!(st_after_pw.body["recovery_salt_b64"], json!(enroll.recovery_salt_b64));
         assert_ne!(st_after_pw.body["recovery_salt_b64"], json!(rewrapped.new_kdf_params.salt_b64));
 
         // Rotate identity (key_version 1 -> 2) with H2 recovery-key proof-of-possession.
@@ -3784,9 +3848,19 @@ mod cloud_auth_pqc_tests {
         )
         .unwrap();
         let rec_key = pqc_auth::parse_recovery_key(&enroll.recovery_key_display).unwrap();
-        let (_, rot_rec_slot) =
-            pqc_auth::rewrap_recovery_slot(&rec_key, &oidc_uid_str, &[0x33; 32], 2, &bundle2)
-                .unwrap();
+        let enroll_rec_salt: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(&enroll.recovery_salt_b64)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let (_, rot_rec_slot) = pqc_auth::rewrap_recovery_slot(
+            &rec_key,
+            &oidc_uid_str,
+            &enroll_rec_salt,
+            2,
+            &bundle2,
+        )
+        .unwrap();
         let rot_hash = auth::rotate_identity_payload_sha384(
             2,
             &new_kem_pk,
@@ -3802,7 +3876,7 @@ mod cloud_auth_pqc_tests {
             &fake_secret,
             json!({ "purpose": "reauth", "action": "rotate_identity" }),
         );
-        assert_eq!(rot_ch.body["recovery_salt_b64"], json!(enroll.kdf_params.salt_b64));
+        assert_eq!(rot_ch.body["recovery_salt_b64"], json!(enroll.recovery_salt_b64));
         let rot_ch_id = rot_ch.body["challenge_id"].as_str().unwrap();
         let rot_nonce = URL_SAFE_NO_PAD
             .decode(rot_ch.body["nonce_b64"].as_str().unwrap())
@@ -3820,7 +3894,7 @@ mod cloud_auth_pqc_tests {
         let rot_rec_sig = pqc_auth::sign_rotate_identity_recovery_proof(
             &enroll.recovery_key_display,
             &oidc_uid_str,
-            &enroll.kdf_params.salt_b64,
+            &enroll.recovery_salt_b64,
             ORIGIN,
             rot_ch_id,
             &rot_nonce,
@@ -3846,7 +3920,7 @@ mod cloud_auth_pqc_tests {
         );
         assert_eq!(rot_ok.status, 200);
         assert_eq!(rot_ok.body["key_version"], json!(2u32));
-        assert_eq!(rot_ok.body["recovery_salt_b64"], json!(enroll.kdf_params.salt_b64));
+        assert_eq!(rot_ok.body["recovery_salt_b64"], json!(enroll.recovery_salt_b64));
         let sess_key3 = cookie_key_from_reply(&rot_ok);
         assert!(db.session_unlock_share(&sess_key3, auth::now()).is_none());
 
@@ -3861,8 +3935,11 @@ mod cloud_auth_pqc_tests {
         assert_eq!(rec_ch.status, 200);
         assert_eq!(
             rec_ch.body["kdf"]["salt_b64"],
-            json!(enroll.kdf_params.salt_b64)
+            json!(enroll.recovery_salt_b64)
         );
+        assert_eq!(rec_ch.body["kdf"]["m_kib"], json!(pqc_auth::DEFAULT_M_KIB));
+        assert_eq!(rec_ch.body["kdf"]["t"], json!(pqc_auth::DEFAULT_T));
+        assert_eq!(rec_ch.body["kdf"]["p"], json!(pqc_auth::DEFAULT_P));
         let rec_salt: [u8; 32] = URL_SAFE_NO_PAD
             .decode(rec_ch.body["kdf"]["salt_b64"].as_str().unwrap())
             .unwrap()
@@ -4078,6 +4155,7 @@ mod cloud_auth_pqc_tests {
                 "username": "rotator",
                 "user_id": user_id,
                 "kdf": enroll.kdf_params,
+                "recovery_salt_b64": enroll.recovery_salt_b64,
                 "auth_pk_b64": enroll.auth_pk_b64,
                 "recovery_pk_b64": enroll.recovery_pk_b64,
                 "ml_kem_1024_pk_b64": enroll.ml_kem_1024_pk_b64,
@@ -4163,7 +4241,7 @@ mod cloud_auth_pqc_tests {
         let real_rec_sig_for_ch1 = pqc_auth::sign_rotate_identity_recovery_proof(
             &enroll.recovery_key_display,
             &user_id,
-            &enroll.kdf_params.salt_b64,
+            &enroll.recovery_salt_b64,
             ORIGIN,
             &ch1_id,
             &n1,
@@ -4212,7 +4290,7 @@ mod cloud_auth_pqc_tests {
         let wrong_rec_sig = pqc_auth::sign_rotate_identity_recovery_proof(
             &wrong_rk_display,
             &user_id,
-            &enroll.kdf_params.salt_b64,
+            &enroll.recovery_salt_b64,
             ORIGIN,
             &ch2_id,
             &n2,
@@ -4322,6 +4400,7 @@ mod cloud_auth_pqc_tests {
             json!({
                 "user_id": provisioned_uid,
                 "kdf": enroll.kdf_params,
+                "recovery_salt_b64": enroll.recovery_salt_b64,
                 "auth_pk_b64": enroll.auth_pk_b64,
                 "recovery_pk_b64": enroll.recovery_pk_b64,
                 "ml_kem_1024_pk_b64": enroll.ml_kem_1024_pk_b64,
@@ -4336,7 +4415,7 @@ mod cloud_auth_pqc_tests {
         assert_eq!(ok.body["pw_wrapped_keys"], json!(enroll.pw_wrapped_keys));
         assert_eq!(ok.body["ml_kem_1024_pk_b64"], json!(enroll.ml_kem_1024_pk_b64));
         assert_eq!(ok.body["ml_dsa_87_pk_b64"], json!(enroll.ml_dsa_87_pk_b64));
-        assert_eq!(ok.body["recovery_salt_b64"], json!(enroll.kdf_params.salt_b64));
+        assert_eq!(ok.body["recovery_salt_b64"], json!(enroll.recovery_salt_b64));
     }
 
     #[test]
@@ -4394,6 +4473,7 @@ mod cloud_auth_pqc_tests {
                 "username": "wheeluser",
                 "user_id": user_id,
                 "kdf": enroll.kdf_params,
+                "recovery_salt_b64": enroll.recovery_salt_b64,
                 "auth_pk_b64": enroll.auth_pk_b64,
                 "recovery_pk_b64": enroll.recovery_pk_b64,
                 "ml_kem_1024_pk_b64": enroll.ml_kem_1024_pk_b64,
@@ -4561,7 +4641,12 @@ mod cloud_auth_pqc_tests {
 
         // 4. M1 + M2: Recovery commit explicitly checks stored `action == "recover_commit"` AND rejects mutated `new_kdf`!
         let rec_key = pqc_auth::parse_recovery_key(&enroll.recovery_key_display).unwrap();
-        let rk_keys = pqc_auth::derive_recovery_keys(&rec_key, &user_id, &[0x61; 32]);
+        let enroll_rec_salt: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(&enroll.recovery_salt_b64)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let rk_keys = pqc_auth::derive_recovery_keys(&rec_key, &user_id, &enroll_rec_salt);
         let new_pk_hash = pqc_auth::hash_auth_pk(&new_auth_pk).unwrap();
         let new_slot_hash =
             pqc_auth::hash_wrapped_key_slot(&rewrapped.new_pw_wrapped_keys).unwrap();
@@ -4686,6 +4771,7 @@ mod cloud_auth_pqc_tests {
                 "username": "enrolled",
                 "user_id": enrolled_uid,
                 "kdf": enroll.kdf_params,
+                "recovery_salt_b64": enroll.recovery_salt_b64,
                 "auth_pk_b64": enroll.auth_pk_b64,
                 "recovery_pk_b64": enroll.recovery_pk_b64,
                 "ml_kem_1024_pk_b64": enroll.ml_kem_1024_pk_b64,
@@ -4710,6 +4796,31 @@ mod cloud_auth_pqc_tests {
         let mut lu = db.user("lockedacc").unwrap();
         lu.locked = true;
         db.set_user("lockedacc", &lu);
+
+        // M8: Unauthenticated login vs recovery challenges MUST have distinct salts for ALL
+        // accounts (both synthetic AND freshly enrolled real accounts)!
+        for uname in ["ghost-unknown", "keylessacc", "lockedacc", "enrolled"] {
+            let lch = cloud_auth_challenge_db(
+                &mut db,
+                None,
+                ORIGIN,
+                &fake_secret,
+                json!({ "username": uname }),
+            );
+            let rch = cloud_auth_challenge_db(
+                &mut db,
+                None,
+                ORIGIN,
+                &fake_secret,
+                json!({ "username": uname, "purpose": "recovery" }),
+            );
+            assert_eq!(lch.status, 200);
+            assert_eq!(rch.status, 200);
+            assert_ne!(
+                lch.body["kdf"]["salt_b64"], rch.body["kdf"]["salt_b64"],
+                "login and recovery challenge salts must be distinct for {uname}"
+            );
+        }
 
         // M8: Unauthenticated login challenge MUST omit `key_version` for ALL account states,
         // and login failure MUST return the EXACT same 401 status & body for unknown, keyless,
@@ -4825,6 +4936,7 @@ mod cloud_auth_pqc_tests {
                 "bootstrap_secret": ADMIN_PASSWORD,
                 "user_id": auth::ROOT_USER_ID,
                 "kdf": root_enroll.kdf_params,
+                "recovery_salt_b64": root_enroll.recovery_salt_b64,
                 "auth_pk_b64": root_enroll.auth_pk_b64,
                 "recovery_pk_b64": root_enroll.recovery_pk_b64,
                 "ml_kem_1024_pk_b64": root_enroll.ml_kem_1024_pk_b64,
@@ -4837,7 +4949,11 @@ mod cloud_auth_pqc_tests {
         let root_sess = cookie_key_from_reply(&boot);
         assert_eq!(
             db.user_pqc_keys(0).unwrap().recovery_salt_b64.as_deref(),
-            Some(root_enroll.kdf_params.salt_b64.as_str())
+            Some(root_enroll.recovery_salt_b64.as_str())
+        );
+        assert_ne!(
+            root_enroll.recovery_salt_b64,
+            root_enroll.kdf_params.salt_b64
         );
 
         let alice_uid = auth::new_user_id();
@@ -4856,6 +4972,7 @@ mod cloud_auth_pqc_tests {
                 "username": "aliceh2",
                 "user_id": alice_uid,
                 "kdf": alice_enroll.kdf_params,
+                "recovery_salt_b64": alice_enroll.recovery_salt_b64,
                 "auth_pk_b64": alice_enroll.auth_pk_b64,
                 "recovery_pk_b64": alice_enroll.recovery_pk_b64,
                 "ml_kem_1024_pk_b64": alice_enroll.ml_kem_1024_pk_b64,
@@ -4869,7 +4986,7 @@ mod cloud_auth_pqc_tests {
         let alice_posix = reg.body["uid"].as_u64().unwrap() as u32;
         assert_eq!(
             db.user_pqc_keys(alice_posix).unwrap().recovery_salt_b64.as_deref(),
-            Some(alice_enroll.kdf_params.salt_b64.as_str())
+            Some(alice_enroll.recovery_salt_b64.as_str())
         );
 
         // 2. H2: Strip `recovery_salt_b64` from SQLite -> `effective_recovery_salt_b64` MUST return
@@ -4903,7 +5020,7 @@ mod cloud_auth_pqc_tests {
             "alice-pass-h2",
             &alice_enroll.recovery_key_display,
             &alice_enroll.kdf_params,
-            &alice_enroll.kdf_params.salt_b64,
+            &alice_enroll.recovery_salt_b64,
             2,
         )
         .unwrap();
@@ -4928,7 +5045,7 @@ mod cloud_auth_pqc_tests {
         let rec_sig = pqc_auth::sign_rotate_identity_recovery_proof(
             &alice_enroll.recovery_key_display,
             &alice_uid,
-            &alice_enroll.kdf_params.salt_b64,
+            &alice_enroll.recovery_salt_b64,
             ORIGIN,
             &rot_ch_id,
             &rot_nonce,

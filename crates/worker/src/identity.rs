@@ -878,6 +878,11 @@ pub fn record_session_auth_meta(
             int(auth::now()),
         ],
     );
+    if auth_method == "oidc" {
+        db.set_session_oidc_provider(session_key, provider);
+    } else {
+        db.set_session_oidc_provider(session_key, None);
+    }
 }
 
 fn interactive_link_uid(
@@ -1909,14 +1914,52 @@ fn parse_impersonate_sa_req(bytes: &[u8]) -> std::result::Result<ImpersonateSaRe
 /// session-scoped credentials, and `session_auth_meta`) bound to an OIDC provider ID inside the
 /// active DB transaction so revoked OIDC cookies immediately fail on ALL endpoints (PAT management,
 /// ordinary session lookup, unlock-share, etc.).
+///
+/// Also sweeps orphaned keyless OIDC sessions whose `session_auth_meta` was removed by an earlier
+/// revocation (both users still linked in `user_oidc_links` to `provider_id` AND keyless users
+/// with no remaining enabled OIDC provider links) so legacy stores can never retain live OIDC
+/// cookies (Additional High 4).
 fn revoke_oidc_provider_sessions(db: &mut Db, provider_id: &str) {
     #[derive(Deserialize)]
     struct SessionKeyRow {
         session_key: String,
     }
     let session_keys = db.rows::<SessionKeyRow>(
-        "SELECT session_key FROM session_auth_meta WHERE provider = ?",
-        vec![text(provider_id)],
+        "SELECT session_key FROM session_auth_meta WHERE provider = ? \
+         UNION \
+         SELECT key AS session_key FROM sessions WHERE oidc_provider_id = ? \
+         UNION \
+         SELECT s.key AS session_key \
+         FROM sessions s \
+         JOIN user_oidc_links l ON l.uid = s.uid \
+         LEFT JOIN user_pqc_keys k ON k.uid = s.uid \
+         LEFT JOIN session_auth_meta m ON m.session_key = s.key \
+         WHERE l.provider_scope = ? \
+           AND (k.uid IS NULL OR k.keyless = 1) \
+           AND (m.session_key IS NULL OR m.auth_method = 'oidc') \
+         UNION \
+         SELECT s.key AS session_key \
+         FROM sessions s \
+         JOIN user_pqc_keys k ON k.uid = s.uid \
+         LEFT JOIN session_auth_meta m ON m.session_key = s.key \
+         WHERE k.keyless = 1 \
+           AND s.oidc_provider_id IS NULL \
+           AND m.session_key IS NULL \
+           AND NOT EXISTS ( \
+             SELECT 1 FROM user_oidc_links l \
+             JOIN org_oidc_providers p ON p.id = l.provider_scope \
+             WHERE l.uid = s.uid AND p.enabled = 1 AND p.id != ? \
+           ) \
+           AND NOT EXISTS ( \
+             SELECT 1 FROM user_oidc_links l \
+             WHERE l.uid = s.uid AND l.provider_scope LIKE 'instance:%' \
+           )",
+        vec![
+            text(provider_id),
+            text(provider_id),
+            text(provider_id),
+            text(provider_id),
+        ],
     );
     for row in &session_keys {
         let session_ns = format!("session.{}", row.session_key);
@@ -1976,13 +2019,15 @@ fn upsert_org_oidc_provider_db(
 
     let id = if let Some(ref old) = existing {
         if trust_changed {
-            // Rotate provider ID so old user_oidc_links, SSO sessions (including `sessions` rows),
-            // and synced group memberships can never survive a trust-domain / JWKS / RSA change.
+            // Rotate provider ID so old user_oidc_links, SSO sessions (including `sessions` rows
+            // and orphaned keyless OIDC sessions), and synced group memberships can never survive
+            // a trust-domain / JWKS / RSA change. Revoke sessions BEFORE deleting `user_oidc_links`
+            // so orphaned keyless sessions linked to `old.id` are discovered and deleted too!
+            revoke_oidc_provider_sessions(db, &old.id);
             db.run(
                 "DELETE FROM user_oidc_links WHERE provider_scope = ?",
                 vec![text(&old.id)],
             );
-            revoke_oidc_provider_sessions(db, &old.id);
             db.run(
                 "DELETE FROM org_group_members WHERE source_kind = 'oidc' AND provider_id = ?",
                 vec![text(&old.id)],
@@ -2316,24 +2361,33 @@ fn patch_org_oidc_provider_db(
         Some(v) => v.clone(),
         None => existing.jwks_url,
     };
+    let enabled = patch.enabled.unwrap_or(existing.enabled != 0);
     let static_json = match static_json_patch {
         Some(v) => v,
         None => match existing.static_jwks_json {
             Some(ref raw) if !raw.trim().is_empty() => {
-                // M6: Revalidate any preserved legacy `static_jwks_json` through the strict
-                // duplicate-free parser and public static JWKS validator before saving!
-                let parsed = parse_json_no_dup_keys(raw.as_bytes()).map_err(|e| {
-                    Reply::error(
-                        &format!("Stored static_jwks is invalid and must be replaced: {e}"),
-                        400,
-                    )
-                })?;
-                validate_and_serialize_static_jwks(Some(&parsed))?
+                if enabled {
+                    // M6: Revalidate any preserved legacy `static_jwks_json` through the strict
+                    // duplicate-free parser and public static JWKS validator whenever the resulting
+                    // provider is enabled!
+                    let parsed = parse_json_no_dup_keys(raw.as_bytes()).map_err(|e| {
+                        Reply::error(
+                            &format!("Stored static_jwks is invalid and must be replaced: {e}"),
+                            400,
+                        )
+                    })?;
+                    validate_and_serialize_static_jwks(Some(&parsed))?
+                } else {
+                    // Additional High 4: Disabling a provider without supplying `static_jwks` must
+                    // NEVER fail due to inherited legacy/malformed `static_jwks_json`, so admins
+                    // can always disable and revoke legacy providers cleanly!
+                    Some(raw.clone())
+                }
             }
             _ => None,
         },
     };
-    if jwks_url.is_none() && static_json.as_deref().is_none_or(|s| s.trim().is_empty()) {
+    if enabled && jwks_url.is_none() && static_json.as_deref().is_none_or(|s| s.trim().is_empty()) {
         return Err(Reply::error("Provide jwks_url or static_jwks", 400));
     }
     let verified_domain = match &patch.verified_domain {
@@ -2355,7 +2409,6 @@ fn patch_org_oidc_provider_db(
     let allow_classical_rsa = patch
         .allow_classical_rsa
         .unwrap_or(existing.allow_classical_rsa != 0);
-    let enabled = patch.enabled.unwrap_or(existing.enabled != 0);
     Ok(upsert_org_oidc_provider_db(
         db,
         org_id,
@@ -3299,6 +3352,7 @@ pub async fn handle_org_route(
                     return Reply::error("Organization OIDC provider not found", 404);
                 };
                 let id = provider.id;
+                revoke_oidc_provider_sessions(db, &id);
                 db.run(
                     "DELETE FROM org_group_members WHERE source_kind='oidc' AND provider_id=?",
                     vec![text(&id)],
@@ -3307,7 +3361,6 @@ pub async fn handle_org_route(
                     "DELETE FROM user_oidc_links WHERE provider_scope=?",
                     vec![text(&id)],
                 );
-                revoke_oidc_provider_sessions(db, &id);
                 db.run("DELETE FROM org_oidc_providers WHERE id=?", vec![text(&id)]);
                 let epoch = bump_policy_epoch(db, &org.id);
                 revoke_stale_org_credentials(db, &org.id, epoch, None);
@@ -4252,5 +4305,189 @@ mod security_tests {
             crate::api::pat_list_reply(&db, None, None, Some(&key2)).status,
             401
         );
+    }
+
+    #[test]
+    fn high4_orphaned_keyless_oidc_sessions_revoked_and_legacy_malformed_jwks_can_be_disabled() {
+        let mut db = Db::test_authority();
+        let kp = pqc_auth::generate_sa_keypair().unwrap();
+        let now = auth::now();
+
+        // Create keyless OIDC-provisioned user (uid 43).
+        db.set_group("legacyoidc", 43);
+        db.set_user(
+            "legacyoidc",
+            &User {
+                id: 43,
+                group: 43,
+                groups: BTreeSet::new(),
+                home: "/guest/legacyoidc".into(),
+                locked: false,
+                salt: String::new(),
+                hash: String::new(),
+            },
+        );
+        db.init_keyless_pqc_user(43, &auth::new_user_id(), now);
+
+        // Insert a provider with an inherited standalone JWK (not canonical `{"keys":[...]}`)!
+        let standalone_jwk_str = serde_json::to_string(&kp.public_jwk).unwrap();
+        let (prov, _) = upsert_org_oidc_provider_db(
+            &mut db,
+            "org:default",
+            "default",
+            0,
+            "legacy-idp",
+            "Legacy IdP",
+            "https://legacy.example.com",
+            "cid-legacy",
+            "cid-legacy",
+            None,
+            Some(&standalone_jwk_str),
+            None,
+            "groups",
+            false,
+            true,
+            false,
+            true,
+        );
+        // Standalone JWK MUST NOT verify tokens (`select_jwks_candidates` returns empty).
+        let standalone_val: Value = serde_json::from_str(&standalone_jwk_str).unwrap();
+        assert!(
+            select_jwks_candidates(&standalone_val, Some(&kp.kid), "ML-DSA-87").is_empty(),
+            "inherited standalone JWK must never produce verification candidates"
+        );
+
+        // Link keyless user 43 to `prov.id` and simulate an ORPHANED live session row in `sessions`
+        // whose `session_auth_meta` row was already deleted by a pre-upgrade revocation!
+        db.run(
+            "INSERT INTO user_oidc_links(id, uid, provider_scope, issuer, subject, linked_at) \
+             VALUES('lnk-legacy-1', 43, ?, 'https://legacy.example.com', 'sub-43', ?)",
+            vec![text(&prov.id), int(now)],
+        );
+        let (_, orphaned_tok) = auth::issue(&mut db, None, 43);
+        let orphaned_key = auth::token_hash(&orphaned_tok);
+        assert!(db.ensure_session_unlock_share(&orphaned_key, now).is_some());
+        // Verify no `session_auth_meta` and no `oidc_provider_id` exist on this legacy session.
+        assert_eq!(auth::identity(&db, Some(&orphaned_key)).id, 43);
+
+        // 1. Editing display_name while still enabled MUST still fail 400 (M6)!
+        let (rename_patch, rename_jwks) =
+            parse_patch_oidc_provider_request_bytes(br#"{"display_name":"Renamed Legacy"}"#)
+                .ok()
+                .unwrap();
+        assert!(matches!(
+            patch_org_oidc_provider_db(
+                &mut db,
+                "org:default",
+                "default",
+                0,
+                "legacy-idp",
+                &rename_patch,
+                rename_jwks,
+            ),
+            Err(r) if r.status == 400
+        ));
+
+        // 2. Disable-only PATCH (`{"enabled":false}`, no `static_jwks`) MUST SUCCEED even with
+        //    malformed/standalone legacy `static_jwks_json` AND immediately revoke the orphaned
+        //    keyless OIDC session!
+        let (disable_patch, no_jwks) =
+            parse_patch_oidc_provider_request_bytes(br#"{"enabled":false}"#)
+                .ok()
+                .unwrap();
+        let (disabled, _) = patch_org_oidc_provider_db(
+            &mut db,
+            "org:default",
+            "default",
+            0,
+            "legacy-idp",
+            &disable_patch,
+            no_jwks,
+        )
+        .ok()
+        .unwrap();
+        assert!(!disabled.enabled);
+        assert!(
+            db.session(&orphaned_key).is_none(),
+            "orphaned keyless OIDC session without session_auth_meta must be revoked on disable"
+        );
+        assert!(db.session_unlock_share(&orphaned_key, now).is_none());
+        assert_eq!(auth::identity(&db, Some(&orphaned_key)).id, GUEST);
+
+        // 3. Re-enabling without fixing legacy `static_jwks_json` MUST still fail 400!
+        let (reenable_patch, no_jwks2) =
+            parse_patch_oidc_provider_request_bytes(br#"{"enabled":true}"#)
+                .ok()
+                .unwrap();
+        assert!(matches!(
+            patch_org_oidc_provider_db(
+                &mut db,
+                "org:default",
+                "default",
+                0,
+                "legacy-idp",
+                &reenable_patch,
+                no_jwks2,
+            ),
+            Err(r) if r.status == 400
+        ));
+
+        // 4. Existing-store lookup check (`db.rs::session`): even if an orphaned keyless session row
+        //    was ALREADY left behind in SQLite before upgrade (with provider disabled or deleted and
+        //    `session_auth_meta` gone), ordinary `db.session()` & `auth::identity()` MUST fail closed!
+        let (_, pre_upgrade_tok) = auth::issue(&mut db, None, 43);
+        let pre_upgrade_key = auth::token_hash(&pre_upgrade_tok);
+        assert!(
+            db.session(&pre_upgrade_key).is_none(),
+            "existing-store orphaned keyless OIDC session must fail closed on db.session()"
+        );
+        assert_eq!(auth::identity(&db, Some(&pre_upgrade_key)).id, GUEST);
+        assert_eq!(
+            crate::api::pat_list_reply(&db, None, None, Some(&pre_upgrade_key)).status,
+            401
+        );
+
+        // 5. Provider deletion ALSO deletes orphaned keyless OIDC sessions for linked users!
+        let valid_jwks = serde_json::to_string(&json!({ "keys": [kp.public_jwk] })).unwrap();
+        let (prov2, _) = upsert_org_oidc_provider_db(
+            &mut db,
+            "org:default",
+            "default",
+            0,
+            "del-idp",
+            "Delete Me",
+            "https://del.example.com",
+            "cid-del",
+            "cid-del",
+            None,
+            Some(&valid_jwks),
+            None,
+            "groups",
+            false,
+            true,
+            false,
+            true,
+        );
+        db.run(
+            "INSERT INTO user_oidc_links(id, uid, provider_scope, issuer, subject, linked_at) \
+             VALUES('lnk-del-1', 43, ?, 'https://del.example.com', 'sub-del-43', ?)",
+            vec![text(&prov2.id), int(now)],
+        );
+        let (_, del_orphan_tok) = auth::issue(&mut db, None, 43);
+        let del_orphan_key = auth::token_hash(&del_orphan_tok);
+        // Active link exists right now, so session is initially visible.
+        assert_eq!(auth::identity(&db, Some(&del_orphan_key)).id, 43);
+        // Revoke + delete provider (mirrors DELETE /oidc/providers/:slug order).
+        revoke_oidc_provider_sessions(&mut db, &prov2.id);
+        db.run(
+            "DELETE FROM user_oidc_links WHERE provider_scope = ?",
+            vec![text(&prov2.id)],
+        );
+        db.run(
+            "DELETE FROM org_oidc_providers WHERE id = ?",
+            vec![text(&prov2.id)],
+        );
+        assert!(db.session(&del_orphan_key).is_none());
+        assert_eq!(auth::identity(&db, Some(&del_orphan_key)).id, GUEST);
     }
 }

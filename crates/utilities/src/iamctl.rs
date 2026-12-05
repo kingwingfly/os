@@ -1086,6 +1086,31 @@ fn write_and_sync_sa_key_file(
 
     let mut serialized =
         serde_json::to_vec_pretty(bundle).map_err(|e| format!("serialize SA key bundle: {e}"))?;
+    if post_registration {
+        // Phase 2 atomic replacement: write & `sync_all()` into a fresh `0600` sibling file and
+        // atomically rename over `path`, so ANY write/fsync/rename failure leaves the already-
+        // fsynced Phase 1 `0600` private key file at `path` 100% intact on disk.
+        let tmp_suffix = random_jti().unwrap_or_else(|_| "tmp".into());
+        let tmp_path = format!("{path}.{tmp_suffix}.tmp");
+        let write_res = create_new_private_key_file(&tmp_path).and_then(|mut tmp_file| {
+            let io_res = tmp_file
+                .write_all(&serialized)
+                .and_then(|()| tmp_file.flush())
+                .and_then(|()| tmp_file.sync_all())
+                .map_err(|e| format!("cannot write SA key file '{path}': {e}"));
+            drop(tmp_file);
+            match io_res {
+                Ok(()) => std::fs::rename(&tmp_path, path)
+                    .map_err(|e| format!("cannot finalize SA key file '{path}': {e}")),
+                Err(e) => Err(e),
+            }
+        });
+        serialized.zeroize();
+        if write_res.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        return write_res;
+    }
     let write_res = file
         .seek(SeekFrom::Start(0))
         .and_then(|_| file.write_all(&serialized))
@@ -1469,15 +1494,53 @@ fn cmd_sa(args: &[String], as_json: bool) -> Result<(), String> {
                     "expires_at": expires_at,
                     "ttl_secs": ttl,
                 });
-                let resp = match cloud_api("POST", &api_path, Some(req_body)).and_then(check_status)
-                {
-                    Ok(r) => r,
-                    Err(e) => {
+                let resp = match cloud_api("POST", &api_path, Some(req_body)) {
+                    Ok(raw_resp) if (200..300).contains(&raw_resp.status) => raw_resp.body,
+                    Ok(raw_resp)
+                        if (400..500).contains(&raw_resp.status) && raw_resp.status != 408 =>
+                    {
+                        // Explicit 4xx HTTP rejection proves the server did NOT register the key,
+                        // so it is safe to unlink the prewritten `0600` private key file.
                         if let Some((p, f)) = out_file.take() {
                             drop(f);
                             let _ = std::fs::remove_file(&p);
                         }
-                        return Err(e);
+                        return Err(check_status(raw_resp).unwrap_err());
+                    }
+                    Ok(raw_resp) => {
+                        // Ambiguous HTTP 408/5xx failure: server may have committed the key before
+                        // returning the error. KEEP the already-fsynced `0600` private key file
+                        // intact on disk and report its path clearly on stderr!
+                        let err = check_status(raw_resp).unwrap_err();
+                        if let Some((p, f)) = out_file.take() {
+                            drop(f);
+                            eprintln!(
+                                "iamctl: ambiguous SA key registration failure ({err}); kept prewritten 0600 private key file at '{p}' for kid={}",
+                                kp.kid
+                            );
+                            return Err(format!(
+                                "{err} (registration status is ambiguous; kept private key file at '{p}' for kid={})",
+                                kp.kid
+                            ));
+                        }
+                        return Err(err);
+                    }
+                    Err(transport_err) => {
+                        // Ambiguous transport/network/timeout failure: response may have been lost
+                        // after the server registered the key. KEEP the already-fsynced `0600`
+                        // private key file intact on disk and report its path clearly on stderr!
+                        if let Some((p, f)) = out_file.take() {
+                            drop(f);
+                            eprintln!(
+                                "iamctl: ambiguous SA key registration transport failure ({transport_err}); kept prewritten 0600 private key file at '{p}' for kid={}",
+                                kp.kid
+                            );
+                            return Err(format!(
+                                "{transport_err} (registration status is ambiguous; kept private key file at '{p}' for kid={})",
+                                kp.kid
+                            ));
+                        }
+                        return Err(transport_err);
                     }
                 };
                 let bundle = json!({
@@ -1493,21 +1556,42 @@ fn cmd_sa(args: &[String], as_json: bool) -> Result<(), String> {
                 });
                 if let Some((p, mut f)) = out_file.take() {
                     if let Err(e) = write_and_sync_sa_key_file(&mut f, &p, &bundle, true) {
-                        // Compensating remote revoke so a post-registration write/flush failure
-                        // NEVER strands an active remote SA key without a local key file.
-                        let revoke_res =
-                            cloud_api("DELETE", &revoke_path, None).and_then(check_status);
+                        // Compensating remote revoke on post-registration metadata-write failure.
+                        // ONLY unlink the already-fsynced `0600` private key file if remote
+                        // revocation EXPLICITLY succeeded (`2xx` or `404`); otherwise KEEP it
+                        // intact on disk so the active remote key is NEVER stranded without its
+                        // local private key!
+                        let revoke_res = cloud_api("DELETE", &revoke_path, None);
                         drop(f);
-                        let _ = std::fs::remove_file(&p);
                         return match revoke_res {
-                            Ok(_) => Err(format!(
-                                "{e} (revoked newly registered remote SA key {})",
-                                kp.kid
-                            )),
-                            Err(revoke_err) => Err(format!(
-                                "{e} (compensating revoke of remote SA key {} failed: {revoke_err})",
-                                kp.kid
-                            )),
+                            Ok(r) if (200..300).contains(&r.status) || r.status == 404 => {
+                                let _ = std::fs::remove_file(&p);
+                                Err(format!(
+                                    "{e} (revoked newly registered remote SA key {})",
+                                    kp.kid
+                                ))
+                            }
+                            Ok(r) => {
+                                let revoke_err = check_status(r).unwrap_err();
+                                eprintln!(
+                                    "iamctl: compensating revoke of remote SA key {} failed ({revoke_err}); kept prewritten 0600 private key file intact at '{p}'",
+                                    kp.kid
+                                );
+                                Err(format!(
+                                    "{e} (compensating revoke of remote SA key {} failed: {revoke_err}; kept private key file at '{p}')",
+                                    kp.kid
+                                ))
+                            }
+                            Err(revoke_err) => {
+                                eprintln!(
+                                    "iamctl: compensating revoke of remote SA key {} failed ({revoke_err}); kept prewritten 0600 private key file intact at '{p}'",
+                                    kp.kid
+                                );
+                                Err(format!(
+                                    "{e} (compensating revoke of remote SA key {} failed: {revoke_err}; kept private key file at '{p}')",
+                                    kp.kid
+                                ))
+                            }
                         };
                     }
                     // When `--out` is passed (even with `--json`), output ONLY public metadata
@@ -2566,5 +2650,157 @@ mod tests {
             !post_fail.exists(),
             "post-write failure must clean up the local key file after compensating revoke"
         );
+    }
+
+    #[test]
+    fn sa_key_create_keeps_prewritten_private_key_on_ambiguous_post_and_failed_revoke() {
+        let base = std::env::temp_dir().join(format!(
+            "iamctl-med2-keep-test-{}",
+            std::process::id()
+        ));
+        let transport_out = base.with_extension("transport.json");
+        let server500_out = base.with_extension("http500.json");
+        let revoke_fail_out = base.with_extension("revoke-fail.json");
+        let revoke_404_out = base.with_extension("revoke-404.json");
+        for p in [&transport_out, &server500_out, &revoke_fail_out, &revoke_404_out] {
+            let _ = std::fs::remove_file(p);
+        }
+
+        // 1. Ambiguous transport error on registration POST MUST KEEP the prewritten 0600 file!
+        let transport_str = transport_out.to_string_lossy().into_owned();
+        let reqs_transport = with_mock(
+            vec![Err("connection reset while reading response".into())],
+            || {
+                let err = dispatch(
+                    &s(&["sa", "key", "create", "acme", "bot", "--out", &transport_str]),
+                    true,
+                )
+                .unwrap_err();
+                assert!(err.contains("connection reset"));
+                assert!(err.contains(&transport_str));
+            },
+        );
+        assert_eq!(reqs_transport.len(), 1);
+        assert!(
+            transport_out.exists(),
+            "prewritten 0600 private key file must be KEPT on ambiguous transport failure"
+        );
+        let posted_kid_1 = reqs_transport[0].body.as_ref().unwrap()["public_jwk"]["kid"]
+            .as_str()
+            .unwrap();
+        let (kept_priv_1, kept_email_1) = load_sa_private_jwk(&transport_str).unwrap();
+        assert_eq!(kept_priv_1.kid, posted_kid_1);
+        assert_eq!(kept_email_1.as_deref(), Some("bot@acme.sa.os"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&transport_out).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // 2. Ambiguous HTTP 503 on registration POST MUST KEEP the prewritten 0600 file!
+        let server500_str = server500_out.to_string_lossy().into_owned();
+        let reqs_500 = with_mock(
+            vec![Ok(CloudApiIoctlResp {
+                status: 503,
+                body: json!({ "error": "upstream gateway timeout" }),
+            })],
+            || {
+                let err = dispatch(
+                    &s(&["sa", "key", "create", "acme", "bot", "--out", &server500_str]),
+                    true,
+                )
+                .unwrap_err();
+                assert!(err.contains("503"));
+                assert!(err.contains(&server500_str));
+            },
+        );
+        assert_eq!(reqs_500.len(), 1);
+        assert!(
+            server500_out.exists(),
+            "prewritten 0600 private key file must be KEPT on HTTP 5xx failure"
+        );
+        let posted_kid_2 = reqs_500[0].body.as_ref().unwrap()["public_jwk"]["kid"]
+            .as_str()
+            .unwrap();
+        let (kept_priv_2, _) = load_sa_private_jwk(&server500_str).unwrap();
+        assert_eq!(kept_priv_2.kid, posted_kid_2);
+
+        // 3. Post-registration final write failure when compensating DELETE FAILS (500 or transport)
+        //    MUST KEEP the already-fsynced 0600 private key file intact on disk!
+        let revoke_fail_str = revoke_fail_out.to_string_lossy().into_owned();
+        TEST_FAIL_POST_WRITE.with(|cell| *cell.borrow_mut() = Some("simulated ENOSPC".into()));
+        let reqs_rev_fail = with_mock(
+            vec![
+                Ok(CloudApiIoctlResp {
+                    status: 201,
+                    body: json!({
+                        "sa_id": "sa:acme:bot",
+                        "sa_email": "bot@acme.sa.os",
+                        "key": { "kid": "server-echo", "algorithm": "ML-DSA-87" }
+                    }),
+                }),
+                Err("network unreachable during revoke".into()),
+            ],
+            || {
+                let err = dispatch(
+                    &s(&["sa", "key", "create", "acme", "bot", "--out", &revoke_fail_str]),
+                    true,
+                )
+                .unwrap_err();
+                assert!(err.contains("simulated ENOSPC"));
+                assert!(err.contains("network unreachable"));
+                assert!(err.contains(&revoke_fail_str));
+            },
+        );
+        assert_eq!(reqs_rev_fail.len(), 2);
+        assert_eq!(reqs_rev_fail[1].method, "DELETE");
+        assert!(
+            revoke_fail_out.exists(),
+            "prewritten 0600 private key file must be KEPT when compensating remote revoke fails"
+        );
+        let posted_kid_3 = reqs_rev_fail[0].body.as_ref().unwrap()["public_jwk"]["kid"]
+            .as_str()
+            .unwrap();
+        let (kept_priv_3, _) = load_sa_private_jwk(&revoke_fail_str).unwrap();
+        assert_eq!(kept_priv_3.kid, posted_kid_3);
+
+        // 4. Post-registration final write failure when compensating DELETE returns 404 (confirmed absent)
+        //    DOES unlink the local file cleanly.
+        let revoke_404_str = revoke_404_out.to_string_lossy().into_owned();
+        TEST_FAIL_POST_WRITE.with(|cell| *cell.borrow_mut() = Some("simulated EIO".into()));
+        let reqs_rev_404 = with_mock(
+            vec![
+                Ok(CloudApiIoctlResp {
+                    status: 201,
+                    body: json!({
+                        "sa_id": "sa:acme:bot",
+                        "sa_email": "bot@acme.sa.os",
+                        "key": { "kid": "server-echo", "algorithm": "ML-DSA-87" }
+                    }),
+                }),
+                Ok(CloudApiIoctlResp {
+                    status: 404,
+                    body: json!({ "error": "not found" }),
+                }),
+            ],
+            || {
+                let err = dispatch(
+                    &s(&["sa", "key", "create", "acme", "bot", "--out", &revoke_404_str]),
+                    true,
+                )
+                .unwrap_err();
+                assert!(err.contains("revoked newly registered remote SA key"));
+            },
+        );
+        assert_eq!(reqs_rev_404.len(), 2);
+        assert!(
+            !revoke_404_out.exists(),
+            "local file should be unlinked when compensating remote DELETE explicitly returns 404"
+        );
+
+        for p in [&transport_out, &server500_out, &revoke_fail_out, &revoke_404_out] {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }
