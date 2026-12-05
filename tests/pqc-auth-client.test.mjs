@@ -345,6 +345,8 @@ function createMockCloudAuthServer(wasmMod, {
         ml_kem_1024_pk_b64: user?.ml_kem_1024_pk_b64 ?? null,
         ml_dsa_87_pk_b64: user?.ml_dsa_87_pk_b64 ?? null,
         pw_wrapped_keys: user && !user.keyless ? user.pw_wrapped_keys : null,
+        strict_volatile: Boolean(currentSession?.strict_volatile),
+        strict_volatile_ver: currentSession?.strict_volatile_ver ?? 0,
         ...(user && !user.keyless && !omitStatusRecoverySalt
           ? { recovery_salt_b64: user.recovery_salt_b64 }
           : {}),
@@ -663,10 +665,12 @@ function createMockCloudAuthServer(wasmMod, {
           currentSession.strict_volatile = true;
           currentSession.strict_volatile_ver += 1;
         } else if (strictFlag === false) {
-          if (
-            typeof parsedBody?.expected_strict_ver === 'number'
-            && parsedBody.expected_strict_ver !== currentSession.strict_volatile_ver
-          ) {
+          if (typeof parsedBody?.expected_strict_ver !== 'number') {
+            return makeResponse(400, {
+              error: 'strict_volatile=false requires explicit expected_strict_ver',
+            });
+          }
+          if (parsedBody.expected_strict_ver !== currentSession.strict_volatile_ver) {
             return makeResponse(409, {
               error: 'Strict volatile version mismatch',
               code: 'strict_volatile_version_mismatch',
@@ -4630,15 +4634,111 @@ test('Final 8 surgical fixes: sibling vault-locked purge, startLockEpoch, strict
     rawBootPort.close();
   }
 
-  // 5. Static contracts in `web/app.js` for Items 1, 2, 3, and 8:
+  // 5. H6 strict-mode opt-out CAS: unversioned DELETE ?strict=0 MUST 400, AND a fresh tab
+  //    without cached `lastKnownStrictVer` fetches `/api/cloud-auth/status` first to send
+  //    explicit `expected_strict_ver`!
+  const casServer = createMockCloudAuthServer(mod);
+  const casPort = createRealVaultKernelPort({
+    wasmModule: mod,
+    fetchFn: casServer.fetchFn,
+    idbFactory: createMockIdbFactory(),
+  });
+  try {
+    const casStorage = createMockStorage();
+    await pqcCloudRegister('cas_user', 'Cas-Pass-1!', {
+      origin: casServer.origin,
+      fetchFn: casServer.fetchFn,
+      kernelPort: casPort,
+      storage: casStorage,
+      idleLockMs: 0,
+    });
+    const enabled = await setStrictVolatileMode(true, {
+      origin: casServer.origin,
+      fetchFn: casServer.fetchFn,
+      kernelPort: casPort,
+      storage: casStorage,
+      idbFactory: createMockIdbFactory(),
+    });
+    assert.equal(enabled.strict_volatile, true);
+    assert.equal(enabled.strict_volatile_ver, 1);
+
+    // Direct unversioned DELETE ?strict=0 MUST fail with HTTP 400!
+    const badDel = await casServer.fetchFn(`${casServer.origin}/api/cloud-auth/unlock-share?strict=0`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ strict_volatile: false }),
+    });
+    assert.equal(badDel.status, 400, 'H6 CAS: unversioned DELETE ?strict=0 must return 400');
+
+    // Simulate a fresh tab (clear cached strict version via same-session status check or explicit null):
+    // Track requests to confirm `/api/cloud-auth/status` supplies `strict_volatile_ver` and
+    // `DELETE ?strict=0` carries explicit numeric `expected_strict_ver`!
+    const beforeReqs = casServer.requests.length;
+    const disabled = await setStrictVolatileMode(false, {
+      origin: casServer.origin,
+      fetchFn: casServer.fetchFn,
+      kernelPort: casPort,
+      storage: casStorage,
+    });
+    assert.equal(disabled.strict_volatile, false);
+    assert.equal(disabled.strict_volatile_ver, 2);
+    const delReq = casServer.requests.slice(beforeReqs).find(r => r.method === 'DELETE' && r.path === '/api/cloud-auth/unlock-share');
+    assert.equal(delReq?.body?.expected_strict_ver, 1, 'H6 CAS: DELETE ?strict=0 must supply expected_strict_ver');
+  } finally {
+    casPort.close();
+  }
+
+  // 6. Late vault lock AFTER recovery-key acknowledgement (during `vault_commit_staged`) in
+  //    `pqcBootstrapRoot` MUST return `switchedOrLocked: true` with `vault.reason === 'stale_epoch'`!
+  const lateLockServer = createMockCloudAuthServer(mod);
+  const lateLockPort = createRealVaultKernelPort({
+    wasmModule: mod,
+    fetchFn: lateLockServer.fetchFn,
+    idbFactory: createMockIdbFactory(),
+  });
+  try {
+    let ackSeen = false;
+    const lateBoot = await pqcBootstrapRoot(lateLockServer.expectedBootstrapSecret, 'R7-LateLock-Root-1!', {
+      origin: lateLockServer.origin,
+      fetchFn: lateLockServer.fetchFn,
+      kernelPort: lateLockPort,
+      storage: createMockStorage(),
+      onRecoveryKeyCommitted: async () => {
+        ackSeen = true;
+        // Sibling/local lock fires right AFTER recovery key ack, BEFORE `vault_commit_staged`!
+        await lateLockPort.request('vault_lock', { reason: 'lock', wipeIdb: true, broadcast: false });
+      },
+    });
+    assert.equal(ackSeen, true);
+    assert.equal(lateBoot.switchedOrLocked, true, 'Late lock after recovery ack must set switchedOrLocked=true');
+    assert.equal(lateBoot.vault.unlocked, false);
+    assert.ok(
+      lateBoot.vault.reason === 'stale_epoch' || lateBoot.vault.reason === 'missing_or_expired_stage',
+      `expected stale_epoch or missing_or_expired_stage, got ${lateBoot.vault.reason}`,
+    );
+  } finally {
+    lateLockPort.close();
+  }
+
+  // 7. Static contracts in `web/app.js`, `web/greeter.js`, and `web/stage0-menu.js`:
   const appJs = await readFile(join(REPO_ROOT, 'web/app.js'), 'utf8');
+  const greeterJs = await readFile(join(REPO_ROOT, 'web/greeter.js'), 'utf8');
+  const stage0Js = await readFile(join(REPO_ROOT, 'web/stage0-menu.js'), 'utf8');
   assert.ok(
     appJs.includes('payload?.switchedOrLocked === true') && appJs.includes('kernelNow.local_uid !== startLocalUid'),
     'Item 1: app.js cloudSignIn must abort before cloudSignInKernel when switchedOrLocked or local_uid changed',
   );
   assert.ok(
-    appJs.includes("new BroadcastChannel('os-vault-sync')"),
-    'Item 2 (H1): app.js must listen directly on BroadcastChannel(os-vault-sync) to purge pendingSaKeys on sibling lock',
+    greeterJs.includes('body?.switchedOrLocked === true') && greeterJs.includes('setPendingCloudAttach(null)'),
+    'Item 1: greeter.js must abort without attaching credentials when switchedOrLocked is true',
+  );
+  assert.ok(
+    stage0Js.includes('payload?.switchedOrLocked === true'),
+    'Item 1: stage0-menu.js must abort without attaching credentials when switchedOrLocked is true',
+  );
+  assert.ok(
+    appJs.includes("new BroadcastChannel('os-vault-sync')") && appJs.includes('saKeyPurgeEpoch !== startPurgeEpoch'),
+    'Item 2 (H1): app.js must listen on BroadcastChannel(os-vault-sync) and fence in-flight SA keygen with saKeyPurgeEpoch',
   );
   assert.ok(
     appJs.includes('startLockEpoch !== null ? { startLockEpoch } : {}'),

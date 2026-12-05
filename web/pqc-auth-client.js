@@ -877,20 +877,37 @@ export async function setStrictVolatileMode(enabled, options = {}) {
       serverError = serverError ? `${workerServerError}; ${serverError}` : workerServerError;
     }
   } else {
-    // Explicitly opt the server session back out of `strict_volatile` bound to `lastKnownStrictVer`,
-    // so a delayed retry of an older opt-out can NEVER clear a newer strict-mode enable!
-    let clearedServerFlag = false;
+    // Explicitly opt the server session back out of `strict_volatile` bound to a live
+    // `expected_strict_ver` (CAS), fetching `/api/cloud-auth/status` first if not already cached,
+    // so a fresh tab always supplies `expected_strict_ver` and a stale opt-out can NEVER clear a
+    // newer strict-mode enable!
+    let clearedServerFlagRef = { cleared: false };
     let versionConflict = false;
-    const optOutVer = typeof options.expectedStrictVer === 'number'
+    let optOutVer = typeof options.expectedStrictVer === 'number'
       ? options.expectedStrictVer
       : lastKnownStrictVer;
-    if (options.fetchFn || options.origin || typeof location !== 'undefined') {
+    const hasNet = Boolean(options.fetchFn || options.origin || typeof location !== 'undefined');
+    if (typeof optOutVer !== 'number' && hasNet) {
+      try {
+        const st = await pqcCloudStatus({
+          origin: options.origin,
+          fetchFn: options.fetchFn,
+          headers: options.headers,
+        });
+        if (typeof st?.strict_volatile_ver === 'number') {
+          optOutVer = st.strict_volatile_ver;
+          lastKnownStrictVer = st.strict_volatile_ver;
+          strictVolatileVer = st.strict_volatile_ver;
+        }
+      } catch { /* fail closed: do not send unversioned opt-out */ }
+    }
+    if (hasNet && typeof optOutVer === 'number') {
       try {
         const { body: delBody } = await fetchJson('/api/cloud-auth/unlock-share?strict=0', {
           method: 'DELETE',
           body: {
             strict_volatile: false,
-            ...(typeof optOutVer === 'number' ? { expected_strict_ver: optOutVer } : {}),
+            expected_strict_ver: optOutVer,
           },
           origin: options.origin,
           fetchFn: options.fetchFn,
@@ -900,17 +917,17 @@ export async function setStrictVolatileMode(enabled, options = {}) {
           lastKnownStrictVer = delBody.strict_volatile_ver;
           strictVolatileVer = delBody.strict_volatile_ver;
         }
-        clearedServerFlag = true;
+        clearedServerFlagRef.cleared = true;
       } catch (err) {
         if (err?.status === 409 && typeof err?.body?.strict_volatile_ver === 'number') {
           lastKnownStrictVer = err.body.strict_volatile_ver;
           strictVolatileVer = err.body.strict_volatile_ver;
           versionConflict = true;
         }
-        clearedServerFlag = false;
+        clearedServerFlagRef.cleared = false;
       }
     }
-    pendingClearStrictVer = (!clearedServerFlag && !versionConflict && typeof optOutVer === 'number')
+    pendingClearStrictVer = (!clearedServerFlagRef.cleared && !versionConflict && typeof optOutVer === 'number')
       ? optOutVer
       : null;
   }
@@ -1071,6 +1088,9 @@ export async function pqcCloudStatus(options = {}) {
     fetchFn: options.fetchFn,
     headers: options.headers,
   });
+  if (typeof body?.strict_volatile_ver === 'number') {
+    lastKnownStrictVer = body.strict_volatile_ver;
+  }
   return body;
 }
 
@@ -1279,13 +1299,20 @@ export async function pqcBootstrapRoot(bootstrapSecret, rootPassword, options = 
     }
 
     let vault = { unlocked: false, workerAck: false, reason: 'no_kernel_port', reload_persisted: false };
+    let switchedOrLocked = false;
+    lastKnownStrictVer = null;
+    pendingClearStrictVer = null;
     if (port && stageId) {
       if (lockedDuringBootstrap || clientCustodyEpoch !== startClientEpoch) {
         await port.request('vault_discard_staged', { stageId }).catch(() => {});
+        switchedOrLocked = true;
         vault = { unlocked: false, workerAck: false, reason: 'stale_epoch', reload_persisted: false };
       } else {
         // Codex M3: Catch fallible Worker commit errors after HTTP 200 so `recovery_key_display`
         // is ALWAYS returned to the caller instead of being lost to an uncaught Worker rejection!
+        // Codex Bootstrap Switch/Lock Guard: If a late lock/switch happened after recovery-key
+        // acknowledgement (`stale_epoch` / `lock_epoch_changed` / `clientCustodyEpoch` bump),
+        // mark `switchedOrLocked: true` so Settings/Greeter/Stage0 abort kernel credential attach!
         try {
           const committed = await port.request('vault_commit_staged', {
             stageId,
@@ -1299,24 +1326,54 @@ export async function pqcBootstrapRoot(bootstrapSecret, rootPassword, options = 
             broadcastSessionReplaced: false,
           });
           const committedOk = Boolean(committed?.unlocked === true && committed?.workerAck === true);
-          if (ephemeral) {
-            vault = {
-              unlocked: false,
-              workerAck: false,
-              reason: committedOk ? 'ephemeral_vault_worker_terminated' : (committed?.reason ?? 'worker_ack_missing'),
-              reload_persisted: Boolean(committed?.reload_persisted),
-            };
+          if (clientCustodyEpoch !== startClientEpoch) {
+            if (committedOk) {
+              await port.request('vault_lock', {
+                reason: 'lock',
+                userId: ROOT_USER_ID,
+                wipeIdb: true,
+                broadcast: false,
+              }).catch(() => {});
+            }
+            switchedOrLocked = true;
+            vault = { unlocked: false, workerAck: false, reason: 'stale_epoch', reload_persisted: false };
           } else {
-            vault = {
-              unlocked: committedOk,
-              workerAck: committedOk,
-              reload_persisted: Boolean(committed?.reload_persisted),
-              kernel_status: committed,
-              ...(!committedOk && committed?.reason ? { reason: committed.reason } : {}),
-            };
-            armIdleLockIfUnlocked(vault, options, resolvedOrigin);
+            if (
+              !committedOk
+              && (
+                committed?.reason === 'stale_epoch'
+                || committed?.reason === 'lock_epoch_changed'
+                || committed?.reason === 'missing_or_expired_stage'
+              )
+            ) {
+              switchedOrLocked = true;
+            }
+            if (ephemeral) {
+              vault = {
+                unlocked: false,
+                workerAck: false,
+                reason: committedOk ? 'ephemeral_vault_worker_terminated' : (committed?.reason ?? 'worker_ack_missing'),
+                reload_persisted: Boolean(committed?.reload_persisted),
+              };
+            } else {
+              vault = {
+                unlocked: committedOk,
+                workerAck: committedOk,
+                reload_persisted: Boolean(committed?.reload_persisted),
+                kernel_status: committed,
+                ...(!committedOk && committed?.reason ? { reason: committed.reason } : {}),
+              };
+              armIdleLockIfUnlocked(vault, options, resolvedOrigin);
+            }
           }
         } catch (commitErr) {
+          if (
+            commitErr?.code === 'lock_epoch_changed'
+            || commitErr?.code === 'stale_epoch'
+            || clientCustodyEpoch !== startClientEpoch
+          ) {
+            switchedOrLocked = true;
+          }
           vault = {
             unlocked: false,
             workerAck: false,
@@ -1335,6 +1392,7 @@ export async function pqcBootstrapRoot(bootstrapSecret, rootPassword, options = 
       bootstrapped: true,
       recovery_key_display: enrolled.recovery_key_display,
       recovery_key_b64: enrolled.recovery_key_b64,
+      ...(switchedOrLocked ? { switchedOrLocked: true } : {}),
       vault,
     };
   });
@@ -1773,6 +1831,10 @@ export async function pqcCloudLogin(username, password, options = {}) {
   // `auth::renew_or_issue` preserves the cookie for same-account multi-tab sign-ins) BEFORE awaiting
   // Worker unwrap! Never overwrite `startLockEpoch`: if a real sibling/local lock bumped `lockEpoch`
   // while this login was in flight, refuse to reinstall custody (`stale_epoch`)!
+  if (body?.session_preserved !== true) {
+    lastKnownStrictVer = null;
+    pendingClearStrictVer = null;
+  }
   const authUserId = body?.user_id ?? challenge.user_id;
   const authUid = typeof body?.uid === 'number' && Number.isInteger(body.uid) && body.uid >= 0 ? body.uid : null;
   const authCloudUser = typeof (body?.cloud_user ?? body?.username ?? user) === 'string'

@@ -318,6 +318,9 @@ export function installStage0BootMenu() {
     statusNote = 'Signing in to Cloud…';
     render();
     try {
+      const port = kernelPort();
+      const vaultBefore = port ? await port.request('vault_status', {}).catch(() => null) : null;
+      const startLockEpoch = typeof vaultBefore?.lockEpoch === 'number' ? vaultBefore.lockEpoch : null;
       const status = username === 'root'
         ? await pqcCloudStatus({ origin: location.origin }).catch(() => null)
         : null;
@@ -350,7 +353,8 @@ export function installStage0BootMenu() {
         };
         payload = await pqcBootstrapRoot(creds.bootstrapSecret, creds.rootPassword, {
           origin: location.origin,
-          kernelPort: kernelPort(),
+          kernelPort: port,
+          ...(startLockEpoch !== null ? { startLockEpoch } : {}),
           onRecoveryKeyCommitted: presentRootRecoveryKey,
         });
         if (payload?.recovery_key_display && !recoveryModalShown) {
@@ -359,9 +363,16 @@ export function installStage0BootMenu() {
       } else {
         payload = await pqcCloudLogin(username, password, {
           origin: location.origin,
-          kernelPort: kernelPort(),
+          kernelPort: port,
+          ...(startLockEpoch !== null ? { startLockEpoch } : {}),
           autoBootstrapRoot: false,
         });
+      }
+      if (payload?.switchedOrLocked === true || payload?.recovery_key_suppressed === true) {
+        throw Object.assign(
+          new Error('Session changed or vault locked during Cloud sign-in; aborted credential attachment.'),
+          { errno: 'ECANCELED' },
+        );
       }
       const selectedId = combinedEntries()[selectedIdx]?.id;
       const ctx = await fetchOnlineCloudPresets();

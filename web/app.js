@@ -161,7 +161,10 @@ function zeroizeStashedSaKey(entry) {
   entry.kem_seed_b64 = '';
 }
 
+let saKeyPurgeEpoch = 0;
+
 function purgeAllPendingSaKeys({ closeDisplayedSecrets = true } = {}) {
+  saKeyPurgeEpoch += 1;
   for (const entry of pendingSaKeys.values()) {
     zeroizeStashedSaKey(entry);
   }
@@ -174,6 +177,7 @@ function purgeAllPendingSaKeys({ closeDisplayedSecrets = true } = {}) {
 }
 
 async function handleCreateSaKey(action, ctx = {}) {
+  const startPurgeEpoch = saKeyPurgeEpoch;
   const orgSlug = String(action?.org_slug || '').trim();
   const saId = String(action?.sa_id || '').trim();
   if (!orgSlug || !saId) throw new Error('Organization and service account slug are required.');
@@ -214,6 +218,13 @@ async function handleCreateSaKey(action, ctx = {}) {
       : null,
     timer: null,
   };
+  if (saKeyPurgeEpoch !== startPurgeEpoch) {
+    zeroizeStashedSaKey(entry);
+    throw Object.assign(
+      new Error('Vault locked or session changed while generating Service Account key.'),
+      { errno: 'ECANCELED' },
+    );
+  }
   entry.timer = setTimeout(() => {
     const cur = pendingSaKeys.get(keyRequestId);
     if (cur === entry) {
@@ -542,6 +553,9 @@ async function cloudSignIn(username, password, scope, extraOpts = {}) {
     cloudStatus().catch(() => null),
   ]);
   const startLockEpoch = typeof vaultBefore?.lockEpoch === 'number' ? vaultBefore.lockEpoch : null;
+  if (port && startLockEpoch === null) {
+    throw new Error('Vault status unavailable before Cloud sign-in; aborted to preserve lock-epoch fencing.');
+  }
   const startLocalUid = typeof kernelBefore?.local_uid === 'number' ? kernelBefore.local_uid : null;
 
   const statusBefore = username === 'root'

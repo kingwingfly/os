@@ -71,6 +71,9 @@ async function greeterCall(op, args, scope) {
   if (op === 'login') {
     const username = args?.username ?? 'root';
     const password = args?.password ?? '';
+    const port = kernelPort();
+    const vaultBefore = port ? await port.request('vault_status', {}).catch(() => null) : null;
+    const startLockEpoch = typeof vaultBefore?.lockEpoch === 'number' ? vaultBefore.lockEpoch : null;
     let body;
     const status = username === 'root'
       ? await pqcCloudStatus({ origin: location.origin }).catch(() => null)
@@ -105,7 +108,8 @@ async function greeterCall(op, args, scope) {
       };
       body = await pqcBootstrapRoot(bootstrapSecret, rootPassword, {
         origin: location.origin,
-        kernelPort: kernelPort(),
+        kernelPort: port,
+        ...(startLockEpoch !== null ? { startLockEpoch } : {}),
         onRecoveryKeyCommitted: presentRootRecoveryKey,
       });
       if (body?.recovery_key_display && !recoveryModalShown) {
@@ -114,9 +118,17 @@ async function greeterCall(op, args, scope) {
     } else {
       body = await pqcCloudLogin(username, password, {
         origin: location.origin,
-        kernelPort: kernelPort(),
+        kernelPort: port,
+        ...(startLockEpoch !== null ? { startLockEpoch } : {}),
         autoBootstrapRoot: false,
       });
+    }
+    if (body?.switchedOrLocked === true || body?.recovery_key_suppressed === true) {
+      setPendingCloudAttach(null);
+      throw Object.assign(
+        new Error('Local session changed or vault locked during Cloud sign-in; aborted credential attachment.'),
+        { errno: 'ECANCELED' },
+      );
     }
     if (body?.keyless === true && args?.enrollPassphrase) {
       const enrolled = await pqcEnrollVault(body.user_id, args.enrollPassphrase, {

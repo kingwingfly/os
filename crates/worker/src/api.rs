@@ -1429,6 +1429,10 @@ pub(crate) fn cloud_auth_status_db(db: &mut Db, key: Option<&str>, session_secre
     } else {
         (None, None, false, None, None, None, None)
     };
+    let (strict_volatile, strict_volatile_ver) = key
+        .filter(|_| signed_in)
+        .map(|k| db.session_strict_volatile_state(k))
+        .unwrap_or((false, 0));
     Reply::ok(json!({
         "signed_in": signed_in,
         "cloud_user": cloud_user,
@@ -1444,6 +1448,8 @@ pub(crate) fn cloud_auth_status_db(db: &mut Db, key: Option<&str>, session_secre
         "ml_dsa_87_pk_b64": ml_dsa_87_pk_b64,
         "pw_wrapped_keys": pw_wrapped_keys,
         "recovery_salt_b64": recovery_salt_b64,
+        "strict_volatile": strict_volatile,
+        "strict_volatile_ver": strict_volatile_ver,
     }))
 }
 
@@ -2380,8 +2386,15 @@ pub(crate) fn parse_unlock_share_delete_opts(
             400,
         ));
     }
+    let strict_volatile = from_body.or(from_query);
+    if strict_volatile == Some(false) && expected_strict_ver.is_none() {
+        return Err(Reply::error(
+            "strict_volatile=false requires explicit expected_strict_ver",
+            400,
+        ));
+    }
     Ok(UnlockShareDeleteOpts {
-        strict_volatile: from_body.or(from_query),
+        strict_volatile,
         expected_strict_ver,
     })
 }
@@ -2513,10 +2526,14 @@ pub(crate) fn cloud_auth_unlock_share_delete_opts_db(
             }))
         }
         Some(false) => {
+            let Some(exp) = expected_strict_ver else {
+                return Reply::error(
+                    "strict_volatile=false requires explicit expected_strict_ver",
+                    400,
+                );
+            };
             let (cur_strict, cur_ver) = db.session_strict_volatile_state(sess_key);
-            if let Some(exp) = expected_strict_ver
-                && exp != cur_ver
-            {
+            if exp != cur_ver {
                 return Reply::ok(json!({
                     "error": "Strict volatile version mismatch (a newer toggle already applied)",
                     "code": "strict_volatile_version_mismatch",
@@ -5909,6 +5926,21 @@ mod cloud_auth_pqc_tests {
             "H6: rejected sibling POST must NEVER mint a server unlock share"
         );
 
+        // Unversioned `DELETE ?strict=0` MUST be rejected with 400 (H6 strict-mode opt-out CAS)!
+        let unversioned_del_optout = cloud_auth_unlock_share_delete_opts_db(
+            &mut db,
+            Some(&rotated_pqc_key),
+            Some(false),
+            None,
+        );
+        assert_eq!(unversioned_del_optout.status, 400);
+        assert!(db.session_strict_volatile(&rotated_pqc_key));
+        // Status endpoint exposes `strict_volatile` and `strict_volatile_ver` for fresh-tab CAS.
+        let st_strict = cloud_auth_status_db(&mut db, Some(&rotated_pqc_key), SESSION_SECRET);
+        assert_eq!(st_strict.status, 200);
+        assert_eq!(st_strict.body["strict_volatile"], json!(true));
+        assert_eq!(st_strict.body["strict_volatile_ver"], json!(ver1));
+
         // Stale delayed opt-out retry (`expected_strict_ver != ver1`) MUST ALSO be rejected 409!
         let stale_clear_post = cloud_auth_unlock_share_post_opts_db(
             &mut db,
@@ -5966,6 +5998,14 @@ mod cloud_auth_pqc_tests {
                 expected_strict_ver: None,
             })
         );
+        assert!(matches!(
+            parse_unlock_share_delete_opts(Some("0"), b""),
+            Err(r) if r.status == 400
+        ));
+        assert!(matches!(
+            parse_unlock_share_delete_opts(Some("0"), br#"{"strict_volatile":false}"#),
+            Err(r) if r.status == 400
+        ));
         assert_eq!(
             parse_unlock_share_delete_opts(
                 Some("0"),
