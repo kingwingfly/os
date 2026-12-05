@@ -249,6 +249,7 @@ impl SettingsSection {
 }
 
 /// Wire message sent by the sealed Settings Document iframe to `/usr/bin/settings`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SettingsUiMsg {
@@ -389,6 +390,7 @@ pub struct SettingsControlReply {
 }
 
 /// Wire snapshot pushed from `/usr/bin/settings` to its sealed Document iframe.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum SettingsHostMsg {

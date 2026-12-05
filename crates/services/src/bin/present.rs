@@ -1096,11 +1096,9 @@ impl PresentApp {
                     self.push_snapshot();
                 }
             }
-            MediaEventPayload::Error { detail, .. } => {
-                if !detail.is_empty() {
-                    self.error = Some(detail);
-                    self.push_snapshot();
-                }
+            MediaEventPayload::Error { detail, .. } if !detail.is_empty() => {
+                self.error = Some(detail);
+                self.push_snapshot();
             }
             _ => {}
         }
@@ -1866,13 +1864,12 @@ impl PresentApp {
                 if let Some(room) = self.active.as_ref()
                     && room.is_owner
                     && let Some(ws) = self.ws.as_ref()
+                    && let Ok(norm) = normalize_access(Some(&access))
                 {
-                    if let Ok(norm) = normalize_access(Some(&access)) {
-                        let _ = ws.send_json(&json!({
-                            "op": "set_access",
-                            "access": norm,
-                        }));
-                    }
+                    let _ = ws.send_json(&json!({
+                        "op": "set_access",
+                        "access": norm,
+                    }));
                 }
             }
             PresentUiMsg::AddCohost { username } => {

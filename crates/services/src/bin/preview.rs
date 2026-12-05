@@ -1749,15 +1749,15 @@ impl PreviewApp {
                 if state == "stopped_by_user" {
                     self.listening.remove(&stream_id);
                     self.sync_followed_devices();
-                } else if state == "failed" {
-                    if let Some(s) = self.listening.get_mut(&stream_id) {
-                        if s.retry_attempt < RETRY_DELAYS_MS.len() {
-                            let delay = RETRY_DELAYS_MS[s.retry_attempt];
-                            s.retry_attempt += 1;
-                            s.retry_at = Some(Instant::now() + Duration::from_millis(delay));
-                        } else {
-                            self.stop_listening_stream(&stream_id);
-                        }
+                } else if state == "failed"
+                    && let Some(s) = self.listening.get_mut(&stream_id)
+                {
+                    if s.retry_attempt < RETRY_DELAYS_MS.len() {
+                        let delay = RETRY_DELAYS_MS[s.retry_attempt];
+                        s.retry_attempt += 1;
+                        s.retry_at = Some(Instant::now() + Duration::from_millis(delay));
+                    } else {
+                        self.stop_listening_stream(&stream_id);
                     }
                 }
             }

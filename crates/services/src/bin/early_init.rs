@@ -969,21 +969,21 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
             None => Some("release-v2".to_string()),
         },
     };
-    if let Some(usr_spec) = usr_mount_spec {
-        if let Err(err) = backend.mount(
+    if let Some(usr_spec) = usr_mount_spec
+        && let Err(err) = backend.mount(
             Some(&usr_spec),
             "/sysroot/usr",
             Some("image"),
             mount_flags::MS_RDONLY | mount_flags::MS_NODEV,
             None,
-        ) {
-            let errno = os_posix::errno_of(&err);
-            return enter_recovery_outcome(
-                backend,
-                format!("failed to mount Stage 2 /sysroot/usr ({usr_spec}): {err}"),
-                errno,
-            );
-        }
+        )
+    {
+        let errno = os_posix::errno_of(&err);
+        return enter_recovery_outcome(
+            backend,
+            format!("failed to mount Stage 2 /sysroot/usr ({usr_spec}): {err}"),
+            errno,
+        );
     }
     if let Err(err) = backend.mount(
         Some("tmpfs"),

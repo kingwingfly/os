@@ -1527,6 +1527,7 @@ fn validate_sysroot_coords(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn attach_sysroot_via_cloud_ctl(
     org_slug: &str,
     namespace_slug: &str,

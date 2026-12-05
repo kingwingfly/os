@@ -12,6 +12,7 @@ const MAX_PENDING_PER_UID: usize = 4;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_APP_ID_LEN: usize = 64;
 const MAX_SEAT_ID_LEN: usize = 64;
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum Output {
     Display(DisplayCmd),
