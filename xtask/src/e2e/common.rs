@@ -19,8 +19,12 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha384};
 use slh_dsa::signature::rand_core::{Infallible, TryCryptoRng, TryRng};
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, atomic::{AtomicU64, Ordering}};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const READY: Duration = Duration::from_secs(60);
@@ -58,13 +62,13 @@ impl SuiteContext<'_> {
     }
 
     pub fn root_password(&self) -> Result<String> {
-        root_password(self.repo_root)
+        root_password_for_url(self.repo_root, self.base_url)
     }
 
     pub fn login_root(&self, client: &mut HttpClient) -> Result<HttpResponse> {
         let bs = self.bootstrap_secret()?;
         let pw = self.root_password()?;
-        api_login_root(client, &bs, &pw)
+        api_login_root_in_dir(client, &bs, &pw, Some(self.repo_root))
     }
 
     pub fn ensure_root_bootstrapped(&self) -> Result<()> {
@@ -76,7 +80,7 @@ impl SuiteContext<'_> {
         {
             let bs = self.bootstrap_secret()?;
             let pw = self.root_password()?;
-            let boot = api_bootstrap_root(&mut client, &bs, &pw)?;
+            let boot = api_bootstrap_root_in_dir(&mut client, &bs, &pw, Some(self.repo_root))?;
             if !boot.ok() && boot.status() != 409 {
                 return Err(CdpError::Message(format!(
                     "root bootstrap failed ({}): {}",
@@ -556,10 +560,90 @@ pub fn random_user_id() -> Result<String> {
     Ok(out)
 }
 
-pub fn api_bootstrap_root(
+/// Check whether an HTTP(S) base URL targets loopback local dev (`127.0.0.1`, `localhost`, or `[::1]`).
+pub fn is_loopback_base_url(base_url: &str) -> bool {
+    let Some(rest) = base_url
+        .strip_prefix("http://")
+        .or_else(|| base_url.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    if let Some(ipv6_rest) = authority.strip_prefix('[') {
+        let Some((host, tail)) = ipv6_rest.split_once(']') else {
+            return false;
+        };
+        if !tail.is_empty() && !tail.starts_with(':') {
+            return false;
+        }
+        return host.eq_ignore_ascii_case("::1");
+    }
+    let host = authority.split(':').next().unwrap_or("");
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
+}
+
+fn write_secret_file_exclusive(path: &Path, secret: &str) -> std::io::Result<()> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    file.write_all(secret.trim().as_bytes())?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn persist_loopback_recovery_key(dir: &Path, recovery_key: &str) -> Result<PathBuf> {
+    let primary = dir.join(".local-recovery-key");
+    match write_secret_file_exclusive(&primary, recovery_key) {
+        Ok(()) => return Ok(primary),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => {
+            return Err(CdpError::Message(format!(
+                "failed to durably write root recovery key {}: {e}",
+                primary.display()
+            )));
+        }
+    }
+    let fallback = dir.join(format!(".local-recovery-key.{}", unique_suffix()));
+    write_secret_file_exclusive(&fallback, recovery_key).map_err(|e| {
+        CdpError::Message(format!(
+            "failed to durably write root recovery key {}: {e}",
+            fallback.display()
+        ))
+    })?;
+    Ok(fallback)
+}
+
+fn attach_enrollment_recovery_salt(payload: &mut Value, enrolled: &pqc_auth::EnrollmentOutput) {
+    if let Ok(enrolled_json) = serde_json::to_value(enrolled)
+        && let Some(salt) = enrolled_json
+            .get("recovery_salt_b64")
+            .and_then(Value::as_str)
+        && !salt.is_empty()
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("recovery_salt_b64".into(), Value::String(salt.to_owned()));
+    }
+}
+
+pub fn api_bootstrap_root_in_dir(
     client: &mut HttpClient,
     bootstrap_secret: &str,
     root_password: &str,
+    repo_root: Option<&Path>,
 ) -> Result<HttpResponse> {
     if bootstrap_secret.is_empty() || root_password.is_empty() {
         return Err(CdpError::Message(
@@ -572,23 +656,89 @@ pub fn api_bootstrap_root(
         ));
     }
     let origin = client.origin();
+    let loopback = is_loopback_base_url(&origin);
+    let explicit_recovery_out = std::env::var("OS_E2E_RECOVERY_OUT")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+
+    // Codex New High 2: NEVER silently discard the one-time root recovery key when bootstrapping
+    // an unbootstrapped persistent/remote store!
+    if !loopback && explicit_recovery_out.is_none() {
+        let already_bootstrapped = client
+            .get("/api/cloud-auth/status", &[])
+            .ok()
+            .filter(|r| r.ok())
+            .and_then(|r| r.json().ok())
+            .and_then(|v| v["root_bootstrapped"].as_bool());
+        if already_bootstrapped != Some(true) {
+            return Err(CdpError::Message(format!(
+                "refusing to bootstrap unbootstrapped non-loopback target '{origin}' without durable recovery key storage; bootstrap root manually or set OS_E2E_RECOVERY_OUT=<path>"
+            )));
+        }
+    }
+
     let enrolled = pqc_auth::generate_enrollment(ROOT_USER_ID, root_password)
         .map_err(|e| CdpError::Message(format!("pqc_auth root enrollment failed: {e}")))?;
-    client.post_json(
+
+    // Write & fsync the generated recovery key (`0o600 O_EXCL`) BEFORE sending POST /bootstrap-root!
+    let written_recovery_path: Option<PathBuf> = if let Some(out_path) = explicit_recovery_out {
+        let p = PathBuf::from(out_path);
+        write_secret_file_exclusive(&p, &enrolled.recovery_key_display).map_err(|e| {
+            CdpError::Message(format!(
+                "failed to durably write root recovery key to {}: {e}",
+                p.display()
+            ))
+        })?;
+        Some(p)
+    } else if loopback {
+        let dir = repo_root
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::current_dir().ok())
+            .ok_or_else(|| {
+                CdpError::Message(
+                    "could not determine directory to persist .local-recovery-key".into(),
+                )
+            })?;
+        Some(persist_loopback_recovery_key(&dir, &enrolled.recovery_key_display)?)
+    } else {
+        None
+    };
+
+    let mut payload = json!({
+        "bootstrap_secret": bootstrap_secret,
+        "user_id": ROOT_USER_ID,
+        "kdf": enrolled.kdf_params,
+        "auth_pk_b64": enrolled.auth_pk_b64,
+        "recovery_pk_b64": enrolled.recovery_pk_b64,
+        "ml_kem_1024_pk_b64": enrolled.ml_kem_1024_pk_b64,
+        "ml_dsa_87_pk_b64": enrolled.ml_dsa_87_pk_b64,
+        "pw_wrapped_keys": enrolled.pw_wrapped_keys,
+        "recovery_wrapped_keys": enrolled.recovery_wrapped_keys,
+    });
+    attach_enrollment_recovery_salt(&mut payload, &enrolled);
+
+    let resp = client.post_json(
         "/api/cloud-auth/bootstrap-root",
         &[("Origin", &origin)],
-        &json!({
-            "bootstrap_secret": bootstrap_secret,
-            "user_id": ROOT_USER_ID,
-            "kdf": enrolled.kdf_params,
-            "auth_pk_b64": enrolled.auth_pk_b64,
-            "recovery_pk_b64": enrolled.recovery_pk_b64,
-            "ml_kem_1024_pk_b64": enrolled.ml_kem_1024_pk_b64,
-            "ml_dsa_87_pk_b64": enrolled.ml_dsa_87_pk_b64,
-            "pw_wrapped_keys": enrolled.pw_wrapped_keys,
-            "recovery_wrapped_keys": enrolled.recovery_wrapped_keys,
-        }),
-    )
+        &payload,
+    )?;
+    // ONLY remove the pre-fsynced recovery key if the server explicitly returned a 4xx rejection
+    // proving root was NOT bootstrapped (e.g., 409 already bootstrapped or 401 bad secret).
+    if (400..500).contains(&resp.status())
+        && let Some(ref p) = written_recovery_path
+    {
+        let _ = fs::remove_file(p);
+    }
+    Ok(resp)
+}
+
+pub fn api_bootstrap_root(
+    client: &mut HttpClient,
+    bootstrap_secret: &str,
+    root_password: &str,
+) -> Result<HttpResponse> {
+    api_bootstrap_root_in_dir(client, bootstrap_secret, root_password, None)
 }
 
 pub fn api_register_user_with_enrollment(
@@ -601,22 +751,20 @@ pub fn api_register_user_with_enrollment(
     let user_id = random_user_id()?;
     let enrolled = pqc_auth::generate_enrollment(&user_id, password)
         .map_err(|e| CdpError::Message(format!("pqc_auth enrollment failed: {e}")))?;
-    let resp = client.post_json(
-        "/api/cloud-auth/register",
-        &[("Origin", &origin)],
-        &json!({
-            "username": username,
-            "user_id": user_id,
-            "kdf": enrolled.kdf_params,
-            "auth_pk_b64": enrolled.auth_pk_b64,
-            "recovery_pk_b64": enrolled.recovery_pk_b64,
-            "ml_kem_1024_pk_b64": enrolled.ml_kem_1024_pk_b64,
-            "ml_dsa_87_pk_b64": enrolled.ml_dsa_87_pk_b64,
-            "pw_wrapped_keys": enrolled.pw_wrapped_keys,
-            "recovery_wrapped_keys": enrolled.recovery_wrapped_keys,
-            "create_home": create_home,
-        }),
-    )?;
+    let mut payload = json!({
+        "username": username,
+        "user_id": user_id,
+        "kdf": enrolled.kdf_params,
+        "auth_pk_b64": enrolled.auth_pk_b64,
+        "recovery_pk_b64": enrolled.recovery_pk_b64,
+        "ml_kem_1024_pk_b64": enrolled.ml_kem_1024_pk_b64,
+        "ml_dsa_87_pk_b64": enrolled.ml_dsa_87_pk_b64,
+        "pw_wrapped_keys": enrolled.pw_wrapped_keys,
+        "recovery_wrapped_keys": enrolled.recovery_wrapped_keys,
+        "create_home": create_home,
+    });
+    attach_enrollment_recovery_salt(&mut payload, &enrolled);
+    let resp = client.post_json("/api/cloud-auth/register", &[("Origin", &origin)], &payload)?;
     Ok((resp, enrolled))
 }
 
@@ -720,22 +868,32 @@ pub fn api_login(
     api_login_with_opts(client, username, password, false, false)
 }
 
-pub fn api_login_root(
+pub fn api_login_root_in_dir(
     client: &mut HttpClient,
     bootstrap_secret: &str,
     root_password: &str,
+    repo_root: Option<&Path>,
 ) -> Result<HttpResponse> {
     if let Ok(status_resp) = client.get("/api/cloud-auth/status", &[])
         && status_resp.ok()
         && let Ok(status_json) = status_resp.json()
         && status_json["root_bootstrapped"].as_bool() == Some(false)
     {
-        let boot_resp = api_bootstrap_root(client, bootstrap_secret, root_password)?;
+        let boot_resp =
+            api_bootstrap_root_in_dir(client, bootstrap_secret, root_password, repo_root)?;
         if boot_resp.status() != 409 {
             return Ok(boot_resp);
         }
     }
     api_login(client, "root", root_password)
+}
+
+pub fn api_login_root(
+    client: &mut HttpClient,
+    bootstrap_secret: &str,
+    root_password: &str,
+) -> Result<HttpResponse> {
+    api_login_root_in_dir(client, bootstrap_secret, root_password, None)
 }
 
 /// Perform PQC challenge-response login inside a browser page (`/` or `/login`)
@@ -834,9 +992,9 @@ pub fn bootstrap_secret(repo_root: &Path) -> Result<String> {
     ))
 }
 
-static EPHEMERAL_E2E_ROOT_PASSWORD: OnceLock<String> = OnceLock::new();
+static LOCAL_PASSWORD_INIT_LOCK: Mutex<()> = Mutex::new(());
 
-/// Generate a cryptographically random 256-bit CSPRNG root passphrase for fresh ephemeral E2E
+/// Generate a cryptographically random 256-bit CSPRNG root passphrase for fresh local dev
 /// stores (Codex B2: NEVER deterministically derived from `bootstrap_secret`).
 pub fn generate_random_root_password() -> Result<String> {
     let mut bytes = [0u8; 32];
@@ -864,17 +1022,10 @@ pub fn generate_random_root_password() -> Result<String> {
     Ok(format!("pqc-e2e-{}", URL_SAFE_NO_PAD.encode(bytes)))
 }
 
-/// Resolve the independent root passphrase (Codex B2: ALWAYS distinct from `bootstrap_secret`,
-/// NEVER deterministically derived from `bootstrap_secret`).
-///
-/// Order:
-/// 1. Explicit env (`OS_E2E_ROOT_PASSWORD`, `OS_TEST_ROOT_PASSWORD`, `ROOT_PASSWORD`, `OS_PASSWORD`) —
-///    REJECTED if equal to `bootstrap_secret`.
-/// 2. `.local-password` in the repo/main worktree root — REJECTED if equal to `bootstrap_secret`.
-/// 3. For freshly initialized ephemeral stores with no `.local-password`, generate a process-local
-///    256-bit CSPRNG passphrase (completely independent of `bootstrap_secret`).
-pub fn root_password(repo_root: &Path) -> Result<String> {
-    let bs = bootstrap_secret(repo_root).ok();
+fn read_configured_root_password(
+    repo_root: &Path,
+    bs: Option<&str>,
+) -> Result<Option<String>> {
     for key in [
         "OS_E2E_ROOT_PASSWORD",
         "OS_TEST_ROOT_PASSWORD",
@@ -884,12 +1035,12 @@ pub fn root_password(repo_root: &Path) -> Result<String> {
         if let Ok(val) = std::env::var(key) {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
-                if bs.as_deref() == Some(trimmed) {
+                if bs == Some(trimmed) {
                     return Err(CdpError::Message(format!(
                         "Codex B2: {key} MUST differ from deployment bootstrap secret (ADMIN_PASSWORD)"
                     )));
                 }
-                return Ok(trimmed.to_owned());
+                return Ok(Some(trimmed.to_owned()));
             }
         }
     }
@@ -898,30 +1049,75 @@ pub fn root_password(repo_root: &Path) -> Result<String> {
         if let Ok(text) = fs::read_to_string(&local_pw) {
             let val = text.trim();
             if !val.is_empty() {
-                if bs.as_deref() == Some(val) {
+                if bs == Some(val) {
                     return Err(CdpError::Message(format!(
                         "Codex B2: {} MUST differ from deployment bootstrap secret (ADMIN_PASSWORD)",
                         local_pw.display()
                     )));
                 }
-                return Ok(val.to_owned());
+                return Ok(Some(val.to_owned()));
             }
         }
     }
-    // Fresh ephemeral store with no `.local-password`: use a CSPRNG random passphrase cached for
-    // this E2E process (never derived from `bootstrap_secret`).
-    let generated = if let Some(existing) = EPHEMERAL_E2E_ROOT_PASSWORD.get() {
-        existing.clone()
-    } else {
-        let fresh = generate_random_root_password()?;
-        EPHEMERAL_E2E_ROOT_PASSWORD.get_or_init(|| fresh).clone()
-    };
+    Ok(None)
+}
+
+/// Resolve the independent root passphrase for a given E2E target URL (Codex B2 + New High 2).
+///
+/// Order:
+/// 1. Explicit env (`OS_E2E_ROOT_PASSWORD`, `OS_TEST_ROOT_PASSWORD`, `ROOT_PASSWORD`, `OS_PASSWORD`) —
+///    REJECTED if equal to `bootstrap_secret`.
+/// 2. `.local-password` in the repo/main worktree root — REJECTED if equal to `bootstrap_secret`.
+/// 3. If no configured root passphrase exists:
+///    - For non-loopback / remote `--url`: FAIL LOUDLY instead of generating ephemeral credentials
+///      that would lock out a persistent store!
+///    - For loopback local dev (`127.0.0.1` / `localhost` / `[::1]`): generate a 256-bit CSPRNG
+///      root passphrase AND durably write & fsync it to `.local-password` (`0o600 O_EXCL`) BEFORE
+///      any bootstrap request is sent!
+pub fn root_password_for_url(repo_root: &Path, base_url: &str) -> Result<String> {
+    let bs = bootstrap_secret(repo_root).ok();
+    if let Some(configured) = read_configured_root_password(repo_root, bs.as_deref())? {
+        return Ok(configured);
+    }
+    if !is_loopback_base_url(base_url) {
+        return Err(CdpError::Message(format!(
+            "refusing to auto-generate a root passphrase for non-loopback target '{base_url}'; configure an independent root passphrase via OS_E2E_ROOT_PASSWORD, OS_TEST_ROOT_PASSWORD, ROOT_PASSWORD, OS_PASSWORD, or .local-password (distinct from ADMIN_PASSWORD)"
+        )));
+    }
+    let _guard = LOCAL_PASSWORD_INIT_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(configured) = read_configured_root_password(repo_root, bs.as_deref())? {
+        return Ok(configured);
+    }
+    let generated = generate_random_root_password()?;
     if bs.as_deref() == Some(generated.as_str()) {
         return Err(CdpError::Message(
             "Codex B2: generated root password collided with bootstrap_secret".into(),
         ));
     }
-    Ok(generated)
+    let local_pw_path = repo_root.join(".local-password");
+    match write_secret_file_exclusive(&local_pw_path, &generated) {
+        Ok(()) => Ok(generated),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            read_configured_root_password(repo_root, bs.as_deref())?
+                .ok_or_else(|| {
+                    CdpError::Message(format!(
+                        "{} existed but was empty",
+                        local_pw_path.display()
+                    ))
+                })
+        }
+        Err(e) => Err(CdpError::Message(format!(
+            "failed to durably write generated root passphrase to {}: {e}",
+            local_pw_path.display()
+        ))),
+    }
+}
+
+/// Resolve the independent root passphrase for local loopback E2E runs (Codex B2 + New High 2).
+pub fn root_password(repo_root: &Path) -> Result<String> {
+    root_password_for_url(repo_root, "http://127.0.0.1:8787")
 }
 
 /// Deterministic SHA-384 counter DRBG for repeatable E2E-only root SLH-DSA-SHA2-256s keygen.
@@ -1211,23 +1407,93 @@ mod tests {
                 err.contains("MUST differ from deployment bootstrap secret"),
                 "expected B2 rejection when .local-password equals ADMIN_PASSWORD, got: {err}"
             );
-            // Fresh ephemeral store with no .local-password uses a CSPRNG random passphrase
-            // completely independent of ADMIN_PASSWORD.
+            // Codex New High 2: Remote / non-loopback URL with no configured root passphrase MUST
+            // FAIL LOUDLY without generating unpersisted credentials or writing .local-password!
             fs::remove_file(tmp.join(".local-password")).unwrap();
-            let ephemeral1 = root_password(&tmp).unwrap();
-            assert!(ephemeral1.starts_with("pqc-e2e-"));
-            assert_ne!(ephemeral1, "dev-secret");
-            fs::write(tmp.join(".dev.vars"), "ADMIN_PASSWORD=another-secret\n").unwrap();
-            let ephemeral2 = root_password(&tmp).unwrap();
-            assert_eq!(
-                ephemeral1, ephemeral2,
-                "process-local ephemeral CSPRNG passphrase must not depend on ADMIN_PASSWORD"
+            let remote_err = root_password_for_url(&tmp, "https://prod.example.com")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                remote_err.contains("non-loopback"),
+                "expected loud failure for remote URL without configured root password, got: {remote_err}"
             );
+            assert!(
+                !tmp.join(".local-password").exists(),
+                "remote URL failure must not create .local-password"
+            );
+
+            // Loopback local dev with no .local-password durably writes & fsyncs .local-password
+            // (0600 O_EXCL) and reuses it across subsequent calls (never ephemeral in-memory only).
+            let persisted1 = root_password_for_url(&tmp, "http://127.0.0.1:8787").unwrap();
+            assert!(persisted1.starts_with("pqc-e2e-"));
+            assert_ne!(persisted1, "dev-secret");
+            let on_disk = fs::read_to_string(tmp.join(".local-password")).unwrap();
+            assert_eq!(on_disk.trim(), persisted1);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = fs::metadata(tmp.join(".local-password"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600, ".local-password must be 0600");
+            }
+            fs::write(tmp.join(".dev.vars"), "ADMIN_PASSWORD=another-secret\n").unwrap();
+            let persisted2 = root_password_for_url(&tmp, "http://localhost:8787").unwrap();
+            assert_eq!(
+                persisted1, persisted2,
+                "persisted .local-password must be reused and must not depend on ADMIN_PASSWORD"
+            );
+
+            // Verify loopback recovery key persistence uses 0600 O_EXCL and never overwrites.
+            let rk_path1 = persist_loopback_recovery_key(&tmp, "RK-FIRST-1111").unwrap();
+            assert_eq!(rk_path1, tmp.join(".local-recovery-key"));
+            assert_eq!(fs::read_to_string(&rk_path1).unwrap().trim(), "RK-FIRST-1111");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = fs::metadata(&rk_path1).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, ".local-recovery-key must be 0600");
+            }
+            let rk_path2 = persist_loopback_recovery_key(&tmp, "RK-SECOND-2222").unwrap();
+            assert_ne!(rk_path2, rk_path1, "must never overwrite existing .local-recovery-key");
+            assert_eq!(fs::read_to_string(&rk_path1).unwrap().trim(), "RK-FIRST-1111");
+            assert_eq!(fs::read_to_string(&rk_path2).unwrap().trim(), "RK-SECOND-2222");
+
             let r1 = generate_random_root_password().unwrap();
             let r2 = generate_random_root_password().unwrap();
             assert_ne!(r1, r2, "CSPRNG generator must produce fresh random passphrases");
             assert!(r1.starts_with("pqc-e2e-") && r1.len() >= 48);
         }
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn loopback_base_url_classification_is_strict() {
+        assert!(is_loopback_base_url("http://127.0.0.1:8787"));
+        assert!(is_loopback_base_url("http://127.0.0.1"));
+        assert!(is_loopback_base_url("https://localhost:8443/app"));
+        assert!(is_loopback_base_url("http://[::1]:8787"));
+        assert!(!is_loopback_base_url("https://prod.example.com"));
+        assert!(!is_loopback_base_url("http://127.0.0.1.evil.test:8787"));
+        assert!(!is_loopback_base_url("http://localhost.evil.test:8787"));
+        assert!(!is_loopback_base_url("http://user@127.0.0.1:8787"));
+        assert!(!is_loopback_base_url("https://10.0.0.1:8787"));
+    }
+
+    #[test]
+    fn remote_bootstrap_without_recovery_out_fails_loudly_without_bootstrapping() {
+        if std::env::var("OS_E2E_RECOVERY_OUT").is_ok() {
+            return;
+        }
+        let mut client = HttpClient::new("https://remote-unbootstrapped.invalid").unwrap();
+        let err = api_bootstrap_root_in_dir(&mut client, "bootstrap-secret-1", "root-pass-2", None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("non-loopback") && err.contains("OS_E2E_RECOVERY_OUT"),
+            "expected remote bootstrap refusal without OS_E2E_RECOVERY_OUT, got: {err}"
+        );
     }
 }

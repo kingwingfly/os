@@ -91,6 +91,7 @@ export async function seedAuthenticate({
     // after the server has already committed root enrollment!).
     let preOpenedFh = null;
     let fileCreated = false;
+    let beforeCommitCompleted = false;
     let bootstrapCommitted = false;
     if (resolvedRecoveryOut) {
       preOpenedFh = await openFile(
@@ -116,6 +117,7 @@ export async function seedAuthenticate({
               await preOpenedFh.sync();
               await preOpenedFh.close();
               preOpenedFh = null;
+              beforeCommitCompleted = true;
             }
           : undefined,
       });
@@ -125,9 +127,14 @@ export async function seedAuthenticate({
         await preOpenedFh.close().catch(() => {});
         preOpenedFh = null;
       }
-      // Remove the recovery file ONLY if the server has NOT committed root enrollment!
-      if (fileCreated && !bootstrapCommitted && err?.bootstrapHttpCommitted !== true) {
+      // Codex M3: Once the pre-fsynced recovery key is written and POST /bootstrap-root is sent,
+      // ONLY unlink the file if the server explicitly returned a 4xx HTTP rejection proving root
+      // was NOT bootstrapped! NEVER unlink on ambiguous network/timeout/5xx/response-lost failures!
+      const explicitClientRejection = typeof err?.status === 'number' && err.status >= 400 && err.status < 500;
+      if (fileCreated && !bootstrapCommitted && (!beforeCommitCompleted || explicitClientRejection)) {
         await unlinkFile(resolvedRecoveryOut).catch(() => {});
+      } else if (fileCreated && beforeCommitCompleted && !bootstrapCommitted) {
+        log(`WARNING: Root bootstrap outcome was ambiguous (${err?.message ?? err}); preserved fsynced recovery key at ${resolvedRecoveryOut}.`);
       }
       throw err;
     }

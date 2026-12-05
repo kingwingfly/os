@@ -12,7 +12,12 @@ import {
 import { imageBlobRead } from './image-pager.js';
 import { createBootProfileStore } from './boot-profile.js';
 import { createCowfsStore } from './cowfs-store.js';
-import { createVaultHost, VAULT_HOST_RPCS } from './vault-host.js';
+import {
+  createKernelRemoteSyncHandler,
+  createVaultHost,
+  executeKernelCloudSignOut,
+  VAULT_HOST_RPCS,
+} from './vault-host.js';
 import { runPreviewJob, cancelPreviewJobsForSurface, resetAllPreviewWorkers, setPreviewActivityListener } from './preview-workers.js';
 import {
   buildPid1BootOptions,
@@ -943,30 +948,32 @@ const STAGE0_RPCS = new Set([
 // IDB reload encrypt/decrypt run strictly inside this dedicated kernel Worker; plaintext seeds
 // are held ONLY as raw `Uint8Array(96)` (never base64 strings) and NEVER cross to the main page.
 const VAULT_RPCS = VAULT_HOST_RPCS;
+const handleRemoteVaultSync = createKernelRemoteSyncHandler({
+  getCloudStatus: () => (kernel ? JSON.parse(kernel.cloud_status()) : null),
+  serially,
+  driveCloudOnlineTarget,
+  cloudSignOut: () => kernel?.cloud_sign_out?.(),
+  notifyPage: value => {
+    broadcast({
+      v: VERSION,
+      type: 'event',
+      event: 'vault-session-invalidated',
+      value,
+    });
+  },
+});
+
 const vaultHost = createVaultHost({
   asset: releaseAsset,
   getKernelCloudIdentity: () => {
     try { return kernel ? JSON.parse(kernel.cloud_status()) : null; } catch { return null; }
   },
   onRemoteSync: msg => {
-    // Codex M4 + Additional High 3: When a sibling tab rotates, replaces, or logs out the browser
-    // Cloud session, immediately detach THIS tab's kernel Cloud credentials and notify the page!
-    if (
-      msg.type === 'vault-session-rotated'
-      || msg.type === 'vault-session-replaced'
-      || msg.type === 'vault-logout'
-    ) {
-      void (async () => {
-        try { await driveCloudOnlineTarget('stop'); } catch {}
-        try { await kernel?.cloud_sign_out?.(); } catch {}
-        broadcast({
-          v: VERSION,
-          type: 'event',
-          event: 'vault-session-invalidated',
-          value: { type: msg.type, user_id: msg.user_id ?? msg.userId ?? null },
-        });
-      })();
-    }
+    // Codex New High 1 + `@tester` #800 + M4 + Additional High 3:
+    // Only detach when kernel is actually cloud signed in, serialized against `cloud_sign_in`,
+    // and notify the page with `{ remote: true, suppressBroadcast: true }` so there is ZERO
+    // cross-tab logout feedback loop and ZERO `ESTALE` race against a fresh `cloud_sign_in`.
+    void handleRemoteVaultSync(msg);
   },
 });
 
@@ -4239,12 +4246,15 @@ async function dispatch(message, host, tab, internal = false) {
       return res;
     }
     case 'cloud_sign_out': {
-      // Zeroize any unlocked PQC secret bundle immediately on cloud logout and notify sibling tabs (H5).
-      zeroizeVaultCustody({ broadcastType: 'vault-logout' });
-      // Codex Finding #27: drive `cloud-online.target` teardown through PID 1, then immediately
-      // clear local kernel authority & queue/flush remote revocations.
-      await driveCloudOnlineTarget('stop');
-      return JSON.parse(await kernel.cloud_sign_out());
+      // Zeroize any unlocked PQC secret bundle immediately on cloud logout and notify sibling tabs (H5),
+      // EXCEPT when invoked for a remote BroadcastChannel invalidation (Codex New High 1: no feedback loop).
+      return await executeKernelCloudSignOut({
+        args,
+        zeroizeVaultCustody,
+        getCloudStatus: () => (kernel ? JSON.parse(kernel.cloud_status()) : null),
+        driveCloudOnlineTarget,
+        cloudSignOut: async () => JSON.parse(await kernel.cloud_sign_out()),
+      });
     }
     case 'revoke_cloud_tokens_only': {
       zeroizeVaultCustody({ broadcastType: 'vault-logout' });

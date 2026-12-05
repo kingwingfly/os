@@ -44,6 +44,83 @@
     auditEvents: [],
   };
 
+  function findDuplicateJsonObjectKey(raw) {
+    const s = String(raw);
+    const len = s.length;
+    let i = 0;
+    const skipWs = () => {
+      while (i < len && (s[i] === ' ' || s[i] === '\t' || s[i] === '\n' || s[i] === '\r')) i++;
+    };
+    const parseString = () => {
+      const start = i;
+      if (s[i] !== '"') throw new SyntaxError('Expected string');
+      i++;
+      while (i < len) {
+        const ch = s[i++];
+        if (ch === '\\') {
+          if (i >= len) throw new SyntaxError('Unterminated escape');
+          if (s[i] === 'u') i += 5;
+          else i += 1;
+        } else if (ch === '"') {
+          return JSON.parse(s.slice(start, i));
+        }
+      }
+      throw new SyntaxError('Unterminated string');
+    };
+    const scanValue = () => {
+      skipWs();
+      if (i >= len) throw new SyntaxError('Unexpected end of JSON');
+      const ch = s[i];
+      if (ch === '{') {
+        i++;
+        skipWs();
+        const keys = new Set();
+        if (s[i] === '}') { i++; return null; }
+        while (true) {
+          skipWs();
+          const key = parseString();
+          if (keys.has(key)) return key;
+          keys.add(key);
+          skipWs();
+          if (s[i] !== ':') throw new SyntaxError('Expected :');
+          i++;
+          const dup = scanValue();
+          if (dup !== null) return dup;
+          skipWs();
+          if (s[i] === ',') { i++; continue; }
+          if (s[i] === '}') { i++; return null; }
+          throw new SyntaxError('Expected , or }');
+        }
+      }
+      if (ch === '[') {
+        i++;
+        skipWs();
+        if (s[i] === ']') { i++; return null; }
+        while (true) {
+          const dup = scanValue();
+          if (dup !== null) return dup;
+          skipWs();
+          if (s[i] === ',') { i++; continue; }
+          if (s[i] === ']') { i++; return null; }
+          throw new SyntaxError('Expected , or ]');
+        }
+      }
+      if (ch === '"') {
+        parseString();
+        return null;
+      }
+      const start = i;
+      while (i < len && !' \t\n\r,}]'.includes(s[i])) i++;
+      if (i === start) throw new SyntaxError('Unexpected token');
+      return null;
+    };
+    const dup = scanValue();
+    if (dup !== null) return dup;
+    skipWs();
+    if (i !== len) throw new SyntaxError('Trailing characters');
+    return null;
+  }
+
   function showToast(kind, text) {
     const isErr = kind === 'error';
     const toast = root.querySelector(isErr ? '[data-error-toast]' : '[data-notice-toast]');
@@ -2223,6 +2300,12 @@
       let static_jwks = null;
       if (staticJwksRaw) {
         try {
+          // Codex M6: Reject duplicate JSON object keys BEFORE `JSON.parse()` can silently collapse them!
+          const dupKey = findDuplicateJsonObjectKey(staticJwksRaw);
+          if (dupKey !== null) {
+            showToast('error', `Static JWKS JSON contains duplicate object key "${dupKey}".`);
+            return;
+          }
           const parsed = JSON.parse(staticJwksRaw);
           if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Array.isArray(parsed.keys)) {
             showToast('error', 'Static JWKS JSON must be a JSON object with a "keys" array.');

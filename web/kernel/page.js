@@ -228,8 +228,8 @@ export function cloudStatus() {
 export function cloudSignInKernel(args) {
   return kernelCall('cloud_sign_in', args);
 }
-export function cloudSignOutKernel() {
-  return kernelCall('cloud_sign_out');
+export function cloudSignOutKernel(args = undefined) {
+  return kernelCall('cloud_sign_out', args);
 }
 export function revokeCloudTokensOnly() {
   return kernelCall('revoke_cloud_tokens_only');

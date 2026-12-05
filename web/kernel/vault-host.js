@@ -25,6 +25,7 @@ export const VAULT_HOST_RPCS = new Set([
   'vault_status',
   'vault_lock',
   'vault_set_strict_volatile',
+  'vault_notify_session_event',
   'vault_prepare_enrollment',
   'vault_prepare_rotation',
   'vault_prepare_password_change',
@@ -37,6 +38,94 @@ export const VAULT_HOST_RPCS = new Set([
   'vault_restore_reload',
   'vault_rebind_reload',
 ]);
+
+/**
+ * Production kernel-Worker handler for remote `BroadcastChannel('os-vault-sync')` session events
+ * (Codex New High 1 + `@tester` #800 + M4 + Additional High 3).
+ *
+ * - Checks kernel Cloud sign-in state synchronously when the remote broadcast arrives so a
+ *   signed-out kernel (e.g. a fresh `/login` Worker right before `cloud_sign_in`) NEVER calls
+ *   `driveCloudOnlineTarget('stop')` / `kernel.cloud_sign_out()` and NEVER races a fresh
+ *   `cloud_sign_in` RPC (`ESTALE`).
+ * - When signed in, serializes teardown through the kernel's `serially` queue (never racing
+ *   `cloud_sign_in`) and detaches local kernel credentials WITHOUT rebroadcasting `vault-logout`.
+ * - Notifies the page with `{ remote: true, suppressBroadcast: true, kernelDetached }` so the
+ *   page updates UI without triggering a cross-tab logout feedback loop.
+ */
+export function createKernelRemoteSyncHandler({
+  getCloudStatus,
+  serially = task => Promise.resolve().then(task),
+  driveCloudOnlineTarget = async () => {},
+  cloudSignOut = async () => {},
+  notifyPage = () => {},
+} = {}) {
+  return msg => {
+    if (
+      !msg
+      || (msg.type !== 'vault-session-rotated'
+        && msg.type !== 'vault-session-replaced'
+        && msg.type !== 'vault-logout')
+    ) {
+      return Promise.resolve({ detached: false });
+    }
+    const readSignedIn = () => {
+      try {
+        return getCloudStatus?.()?.signed_in === true;
+      } catch {
+        return false;
+      }
+    };
+    const userId = msg.user_id ?? msg.userId ?? null;
+    if (!readSignedIn()) {
+      notifyPage({
+        type: msg.type,
+        user_id: userId,
+        remote: true,
+        suppressBroadcast: true,
+        kernelDetached: false,
+      });
+      return Promise.resolve({ detached: false });
+    }
+    return serially(async () => {
+      if (!readSignedIn()) return { detached: false };
+      try { await driveCloudOnlineTarget('stop'); } catch {}
+      try { await cloudSignOut(); } catch {}
+      return { detached: true };
+    }).finally(() => {
+      notifyPage({
+        type: msg.type,
+        user_id: userId,
+        remote: true,
+        suppressBroadcast: true,
+        kernelDetached: true,
+      });
+    });
+  };
+}
+
+/**
+ * Production kernel-Worker handler for the `cloud_sign_out` RPC (Codex New High 1).
+ * Suppresses `vault-logout` BroadcastChannel emission when invoked in response to a remote
+ * invalidation (`remote: true` / `suppressBroadcast: true`), and avoids redundant teardown when
+ * a remote sign-out arrives for an already signed-out kernel.
+ */
+export async function executeKernelCloudSignOut({
+  args = {},
+  zeroizeVaultCustody,
+  getCloudStatus,
+  driveCloudOnlineTarget,
+  cloudSignOut,
+}) {
+  const isRemote = args?.remote === true || args?.suppressBroadcast === true;
+  zeroizeVaultCustody?.({ broadcastType: isRemote ? null : 'vault-logout' });
+  let curStatus = null;
+  try { curStatus = getCloudStatus?.() ?? null; } catch {}
+  if (isRemote && curStatus && curStatus.signed_in !== true) {
+    return curStatus;
+  }
+  await driveCloudOnlineTarget?.('stop');
+  return await cloudSignOut();
+}
 
 const HEX96 = /^[a-f0-9]{96}$/;
 const B64URL_RE = /^[A-Za-z0-9_-]*$/;
@@ -296,6 +385,9 @@ export function createVaultHost(options = {}) {
   // snapshots, decrypted reload arrays, and unlock shares) so `zeroizeCustody()` synchronously
   // zeroes ALL live copies BEFORE returning `workerErased: true`!
   const activeTransientBuffers = new Set();
+  // Codex H6: Record any failed compensating `DELETE /unlock-share` from a late in-flight POST
+  // so `vault_status` and `vault_set_strict_volatile` report it honestly instead of swallowing it.
+  let lastCompensatingDeleteError = null;
   let idbQueue = Promise.resolve();
   // Codex Additional High 2: Serialize mutating vault custody operations (install, commit, restore,
   // rebind) while keeping `vault_lock` and `vault_set_strict_volatile` immediately preemptive.
@@ -536,6 +628,9 @@ export function createVaultHost(options = {}) {
   installSyncChannel();
 
   function publicStatus() {
+    const compErr = lastCompensatingDeleteError
+      ? { serverCleared: false, serverError: lastCompensatingDeleteError }
+      : {};
     if (!custody) {
       return {
         unlocked: false,
@@ -548,6 +643,7 @@ export function createVaultHost(options = {}) {
         mlKem1024PkB64: null,
         mlDsa87PkB64: null,
         unlockedAt: null,
+        ...compErr,
       };
     }
     return {
@@ -561,6 +657,7 @@ export function createVaultHost(options = {}) {
       mlKem1024PkB64: custody.mlKem1024PkB64,
       mlDsa87PkB64: custody.mlDsa87PkB64,
       unlockedAt: custody.unlockedAt,
+      ...compErr,
     };
   }
 
@@ -596,12 +693,22 @@ export function createVaultHost(options = {}) {
     return parsed;
   }
 
+  function makeVaultError(code, message, extra = {}) {
+    const err = new Error(message);
+    err.code = code;
+    Object.assign(err, extra);
+    return err;
+  }
+
   function assertUnlockShareMatchesMeta(shareResp, meta) {
     if (!shareResp || typeof shareResp !== 'object') {
-      throw new Error('Malformed server unlock-share response.');
+      throw makeVaultError('share_metadata_mismatch', 'Malformed server unlock-share response.');
     }
     if (!shareResp.unlock_share_b64 || !shareResp.session_id) {
-      throw new Error('Server unlock-share response omitted unlock_share_b64 or session_id.');
+      throw makeVaultError(
+        'share_metadata_mismatch',
+        'Server unlock-share response omitted unlock_share_b64 or session_id.',
+      );
     }
     // H7: strictly reject any mismatch between the verified bundle metadata and server unlock-share response.
     if (
@@ -610,12 +717,20 @@ export function createVaultHost(options = {}) {
       || shareResp.ml_kem_1024_pk_b64 !== meta.mlKem1024PkB64
       || shareResp.ml_dsa_87_pk_b64 !== meta.mlDsa87PkB64
     ) {
-      throw new Error('Server unlock-share metadata does not match verified vault bundle (H7 binding mismatch).');
+      throw makeVaultError(
+        'share_metadata_mismatch',
+        'Server unlock-share metadata does not match verified vault bundle (H7 binding mismatch).',
+      );
     }
-    const unlockShare = trackTransientBuffer(decodeBase64Url(shareResp.unlock_share_b64));
+    let unlockShare;
+    try {
+      unlockShare = trackTransientBuffer(decodeBase64Url(shareResp.unlock_share_b64));
+    } catch (err) {
+      throw makeVaultError('share_metadata_mismatch', `Invalid server unlock_share_b64: ${err?.message ?? err}`);
+    }
     if (unlockShare.byteLength !== 32) {
       releaseTransientBuffer(unlockShare);
-      throw new Error('Server unlock_share must be exactly 32 bytes.');
+      throw makeVaultError('share_metadata_mismatch', 'Server unlock_share must be exactly 32 bytes.');
     }
     return {
       sessionId: String(shareResp.session_id),
@@ -624,103 +739,183 @@ export function createVaultHost(options = {}) {
   }
 
   async function compensatingDeleteUnlockShare({ origin, headers } = {}) {
-    await workerFetchJson('/api/cloud-auth/unlock-share', {
-      method: 'DELETE',
-      origin,
-      headers,
-    }).catch(() => {});
+    try {
+      await workerFetchJson('/api/cloud-auth/unlock-share', {
+        method: 'DELETE',
+        origin,
+        headers,
+      });
+      lastCompensatingDeleteError = null;
+      return { serverCleared: true, serverError: null };
+    } catch (err) {
+      if (err?.status === 404) {
+        lastCompensatingDeleteError = null;
+        return { serverCleared: true, serverError: null };
+      }
+      const msg = String(err?.message ?? err);
+      lastCompensatingDeleteError = msg;
+      return {
+        serverCleared: false,
+        serverError: msg,
+      };
+    }
+  }
+
+  async function wipeIdbResult() {
+    try {
+      await wipeIdbSerialized();
+      return { localCleared: true, localError: null };
+    } catch (err) {
+      return { localCleared: false, localError: String(err?.message ?? err) };
+    }
   }
 
   async function persistReloadWrap(bundleSnapshot, meta, opCustodyEpoch, opPersistEpoch, { origin, headers, callerStrict } = {}) {
-    if (strictVolatile || Boolean(callerStrict)) {
-      await wipeIdbSerialized().catch(() => {});
-      return { persisted: false, reason: 'strict_volatile' };
-    }
-    if (opCustodyEpoch !== custodyEpoch || opPersistEpoch !== persistEpoch) {
-      return { persisted: false, reason: 'stale_epoch' };
-    }
-    const idb = getIdb();
-    if (!idb) {
-      return { persisted: false, reason: 'idb_unavailable' };
-    }
+    const runOp = (async () => {
+      if (strictVolatile || Boolean(callerStrict)) {
+        const wipe = await wipeIdbResult();
+        return {
+          persisted: false,
+          reason: 'strict_volatile',
+          localCleared: wipe.localCleared,
+          ...(wipe.localError ? { localError: wipe.localError } : {}),
+        };
+      }
+      if (opCustodyEpoch !== custodyEpoch || opPersistEpoch !== persistEpoch) {
+        return { persisted: false, reason: 'stale_epoch' };
+      }
+      const idb = getIdb();
+      if (!idb) {
+        return { persisted: false, reason: 'idb_unavailable' };
+      }
 
-    // H6: Explicitly mint a session-bound unlock_share ONLY when `!strictVolatile`.
-    const shareResp = await workerFetchJson('/api/cloud-auth/unlock-share', {
-      method: 'POST',
-      body: { create: true },
-      origin,
-      headers,
-    });
-    if (opCustodyEpoch !== custodyEpoch || opPersistEpoch !== persistEpoch || strictVolatile || Boolean(callerStrict)) {
-      // H6: A newly minted server unlock share resolved AFTER strictVolatile or epoch invalidation!
-      // Issue a best-effort compensating DELETE so no stranded server share survives.
-      await compensatingDeleteUnlockShare({ origin, headers });
-      await wipeIdbSerialized().catch(() => {});
-      return {
-        persisted: false,
-        reason: (strictVolatile || Boolean(callerStrict)) ? 'strict_volatile' : 'stale_epoch',
-        compensatingDelete: true,
-      };
-    }
+      // H6 + Additional High 1: Explicitly mint a session-bound unlock_share ONLY when `!strictVolatile`.
+      // Classify authoritative HTTP 4xx rejections explicitly as `share_auth_rejected` so unlock aborts!
+      let shareResp;
+      try {
+        shareResp = await workerFetchJson('/api/cloud-auth/unlock-share', {
+          method: 'POST',
+          body: { create: true },
+          origin,
+          headers,
+        });
+      } catch (err) {
+        if (typeof err?.status === 'number' && [401, 403, 404, 409, 422].includes(err.status)) {
+          throw makeVaultError(
+            'share_auth_rejected',
+            err.message || `Server rejected unlock-share creation (HTTP ${err.status}).`,
+            { status: err.status, body: err.body },
+          );
+        }
+        throw makeVaultError(
+          'share_network_error',
+          err?.message || 'Transient error creating server unlock share.',
+          { status: err?.status, cause: err },
+        );
+      }
 
-    const { sessionId, unlockShare } = assertUnlockShareMatchesMeta(shareResp, meta);
-    const api = getCryptoApi();
-    try {
-      const localShareKey = await createNonExtractableLocalShare(api);
-      const wrapKey = await deriveReloadWrappingKey(localShareKey, unlockShare, meta.userId, sessionId, api);
       if (opCustodyEpoch !== custodyEpoch || opPersistEpoch !== persistEpoch || strictVolatile || Boolean(callerStrict)) {
-        await compensatingDeleteUnlockShare({ origin, headers });
-        await wipeIdbSerialized().catch(() => {});
+        // Codex H6: A newly minted server unlock share resolved AFTER strictVolatile or epoch invalidation!
+        // Issue a compensating DELETE and NEVER swallow deletion or IDB wipe failures.
+        const delRes = await compensatingDeleteUnlockShare({ origin, headers });
+        const wipe = await wipeIdbResult();
         return {
           persisted: false,
           reason: (strictVolatile || Boolean(callerStrict)) ? 'strict_volatile' : 'stale_epoch',
           compensatingDelete: true,
+          serverCleared: delRes.serverCleared,
+          ...(delRes.serverError ? { serverError: delRes.serverError } : {}),
+          localCleared: wipe.localCleared,
+          ...(wipe.localError ? { localError: wipe.localError } : {}),
         };
       }
-      const iv = new Uint8Array(12);
-      api.getRandomValues(iv);
-      const aad = reloadWrapAad(meta.userId, sessionId, meta.keyVersion);
-      const ctBuf = await api.subtle.encrypt(
-        { name: 'AES-GCM', iv, additionalData: aad },
-        wrapKey,
-        bundleSnapshot,
-      );
-      const record = {
-        v: 3,
-        user_id: meta.userId,
-        session_id: sessionId,
-        key_version: meta.keyVersion,
-        ml_kem_1024_pk_b64: meta.mlKem1024PkB64,
-        ml_dsa_87_pk_b64: meta.mlDsa87PkB64,
-        iv_b64: encodeBase64Url(iv),
-        ct_b64: encodeBase64Url(new Uint8Array(ctBuf)),
-        stored_at: getNow(),
-      };
 
-      // H5/H6: Serialize IDB write against strict-volatile & lock wipes and re-check epoch INSIDE queue.
-      const idbRes = await serializeIdb(async () => {
+      const { sessionId, unlockShare } = assertUnlockShareMatchesMeta(shareResp, meta);
+      const api = getCryptoApi();
+      try {
+        const localShareKey = await createNonExtractableLocalShare(api);
+        const wrapKey = await deriveReloadWrappingKey(localShareKey, unlockShare, meta.userId, sessionId, api);
         if (opCustodyEpoch !== custodyEpoch || opPersistEpoch !== persistEpoch || strictVolatile || Boolean(callerStrict)) {
-          await idbClearAll(idb).catch(() => {});
+          const delRes = await compensatingDeleteUnlockShare({ origin, headers });
+          const wipe = await wipeIdbResult();
           return {
             persisted: false,
             reason: (strictVolatile || Boolean(callerStrict)) ? 'strict_volatile' : 'stale_epoch',
-            needsCompensatingDelete: true,
+            compensatingDelete: true,
+            serverCleared: delRes.serverCleared,
+            ...(delRes.serverError ? { serverError: delRes.serverError } : {}),
+            localCleared: wipe.localCleared,
+            ...(wipe.localError ? { localError: wipe.localError } : {}),
           };
         }
-        await idbPutEntries([
-          ['local_share', localShareKey],
-          ['wrapped_bundle', record],
-        ], idb);
-        return { persisted: true, session_id: sessionId };
-      });
-      if (idbRes.needsCompensatingDelete) {
-        await compensatingDeleteUnlockShare({ origin, headers });
-        return { persisted: false, reason: idbRes.reason, compensatingDelete: true };
+        const iv = new Uint8Array(12);
+        api.getRandomValues(iv);
+        const aad = reloadWrapAad(meta.userId, sessionId, meta.keyVersion);
+        const ctBuf = await api.subtle.encrypt(
+          { name: 'AES-GCM', iv, additionalData: aad },
+          wrapKey,
+          bundleSnapshot,
+        );
+        const record = {
+          v: 3,
+          user_id: meta.userId,
+          session_id: sessionId,
+          key_version: meta.keyVersion,
+          ml_kem_1024_pk_b64: meta.mlKem1024PkB64,
+          ml_dsa_87_pk_b64: meta.mlDsa87PkB64,
+          iv_b64: encodeBase64Url(iv),
+          ct_b64: encodeBase64Url(new Uint8Array(ctBuf)),
+          stored_at: getNow(),
+        };
+
+        // H5/H6: Serialize IDB write against strict-volatile & lock wipes and re-check epoch INSIDE queue.
+        const idbRes = await serializeIdb(async () => {
+          if (opCustodyEpoch !== custodyEpoch || opPersistEpoch !== persistEpoch || strictVolatile || Boolean(callerStrict)) {
+            let localCleared = true;
+            let localError = null;
+            try {
+              await idbClearAll(idb);
+            } catch (err) {
+              localCleared = false;
+              localError = String(err?.message ?? err);
+            }
+            return {
+              persisted: false,
+              reason: (strictVolatile || Boolean(callerStrict)) ? 'strict_volatile' : 'stale_epoch',
+              needsCompensatingDelete: true,
+              localCleared,
+              ...(localError ? { localError } : {}),
+            };
+          }
+          try {
+            await idbPutEntries([
+              ['local_share', localShareKey],
+              ['wrapped_bundle', record],
+            ], idb);
+          } catch (err) {
+            throw makeVaultError('persist_local_error', err?.message || 'IDB vault write failed', { cause: err });
+          }
+          return { persisted: true, session_id: sessionId };
+        });
+        if (idbRes.needsCompensatingDelete) {
+          const delRes = await compensatingDeleteUnlockShare({ origin, headers });
+          return {
+            persisted: false,
+            reason: idbRes.reason,
+            compensatingDelete: true,
+            serverCleared: delRes.serverCleared,
+            ...(delRes.serverError ? { serverError: delRes.serverError } : {}),
+            localCleared: idbRes.localCleared,
+            ...(idbRes.localError ? { localError: idbRes.localError } : {}),
+          };
+        }
+        return idbRes;
+      } finally {
+        releaseTransientBuffer(unlockShare);
       }
-      return idbRes;
-    } finally {
-      releaseTransientBuffer(unlockShare);
-    }
+    })();
+
+    return await runOp;
   }
 
   function verifyServerEchoAgainstBundle(mod, bundleBytes, expected, serverEcho) {
@@ -818,6 +1013,26 @@ export function createVaultHost(options = {}) {
       };
     }
 
+    if (type === 'vault_notify_session_event') {
+      const eventType = args.type;
+      if (
+        eventType !== 'vault-session-rotated'
+        && eventType !== 'vault-session-replaced'
+        && eventType !== 'vault-logout'
+        && eventType !== 'vault-locked'
+      ) {
+        throw Object.assign(new Error(`Unsupported vault sync event type: ${String(eventType)}`), { errno: 'EINVAL' });
+      }
+      const uid = typeof args.userId === 'string' && args.userId
+        ? args.userId
+        : (typeof args.user_id === 'string' && args.user_id ? args.user_id : null);
+      postSync({
+        type: eventType,
+        ...(uid ? { userId: uid, user_id: uid } : {}),
+      });
+      return { broadcasted: true, workerAck: true, type: eventType };
+    }
+
     if (type === 'vault_set_strict_volatile') {
       const next = Boolean(args.enabled);
       strictVolatile = next;
@@ -844,7 +1059,11 @@ export function createVaultHost(options = {}) {
         epoch: custodyEpoch,
         persistEpoch,
         idbWiped,
-        ...(idbError ? { idbError } : {}),
+        localCleared: next ? idbWiped : true,
+        ...(idbError ? { idbError, localError: idbError } : {}),
+        ...(next && lastCompensatingDeleteError
+          ? { serverCleared: false, serverError: lastCompensatingDeleteError }
+          : {}),
       };
     }
 
@@ -1184,10 +1403,11 @@ export function createVaultHost(options = {}) {
 
         let reloadPersisted = false;
         let reloadReason = null;
+        let wrapMeta = null;
         const opPersistEpoch = persistEpoch;
         try {
           // Codex Additional High 1: Verify server unlock-share & persist BEFORE installing live
-          // custody so a binding mismatch or rejected unlock NEVER leaves the Worker unlocked!
+          // custody so a binding mismatch or authoritative HTTP 4xx rejection NEVER leaves Worker unlocked!
           if (args.persistReload !== false) {
             try {
               const wrapRes = await persistReloadWrap(owned, meta, entry.epoch, opPersistEpoch, {
@@ -1195,16 +1415,17 @@ export function createVaultHost(options = {}) {
                 headers: args.headers,
                 callerStrict: args.strictVolatile,
               });
+              wrapMeta = wrapRes;
               reloadPersisted = Boolean(wrapRes?.persisted);
               reloadReason = wrapRes?.reason ?? null;
             } catch (err) {
-              if (/binding mismatch|unlock_share|unlock-share/i.test(String(err?.message ?? ''))) {
+              if (err?.code === 'share_auth_rejected' || err?.code === 'share_metadata_mismatch') {
                 zeroizeCustody({ bumpEpoch: true, broadcastType: null });
                 await wipeIdbSerialized().catch(() => {});
                 throw err;
               }
               reloadPersisted = false;
-              reloadReason = 'persist_failed';
+              reloadReason = err?.code === 'persist_local_error' ? 'persist_local_error' : 'persist_failed';
             }
           } else if (strictVolatile || Boolean(args.strictVolatile)) {
             await wipeIdbSerialized().catch(() => {});
@@ -1229,6 +1450,8 @@ export function createVaultHost(options = {}) {
             workerAck: true,
             reload_persisted: reloadPersisted,
             ...(reloadReason ? { reload_reason: reloadReason } : {}),
+            ...(wrapMeta?.serverCleared === false ? { serverCleared: false, serverError: wrapMeta.serverError } : {}),
+            ...(wrapMeta?.localCleared === false ? { localCleared: false, localError: wrapMeta.localError } : {}),
           };
         } finally {
           // If `owned` was NOT transferred into `custody`, wipe it unconditionally!
@@ -1282,6 +1505,7 @@ export function createVaultHost(options = {}) {
 
         let reloadPersisted = false;
         let reloadReason = null;
+        let wrapMeta = null;
         const opPersistEpoch = persistEpoch;
         try {
           // H5: Discard unwrapped bundle if lock/logout/strict-toggle bumped epoch while KDF ran.
@@ -1290,7 +1514,7 @@ export function createVaultHost(options = {}) {
             return { unlocked: false, workerAck: false, reason: 'stale_epoch' };
           }
           // Codex Additional High 1: Verify server unlock-share & persist BEFORE installing live
-          // custody so a binding mismatch or rejected unlock NEVER leaves the Worker unlocked!
+          // custody so a binding mismatch or authoritative HTTP 4xx rejection NEVER leaves Worker unlocked!
           if (args.persistReload !== false) {
             try {
               const wrapRes = await persistReloadWrap(owned, meta, opEpoch, opPersistEpoch, {
@@ -1298,16 +1522,17 @@ export function createVaultHost(options = {}) {
                 headers: args.headers,
                 callerStrict: args.strictVolatile,
               });
+              wrapMeta = wrapRes;
               reloadPersisted = Boolean(wrapRes?.persisted);
               reloadReason = wrapRes?.reason ?? null;
             } catch (err) {
-              if (/binding mismatch|unlock_share|unlock-share/i.test(String(err?.message ?? ''))) {
+              if (err?.code === 'share_auth_rejected' || err?.code === 'share_metadata_mismatch') {
                 zeroizeCustody({ bumpEpoch: true, broadcastType: null });
                 await wipeIdbSerialized().catch(() => {});
                 throw err;
               }
               reloadPersisted = false;
-              reloadReason = 'persist_failed';
+              reloadReason = err?.code === 'persist_local_error' ? 'persist_local_error' : 'persist_failed';
             }
           } else if (strictVolatile || Boolean(args.strictVolatile)) {
             await wipeIdbSerialized().catch(() => {});
@@ -1330,6 +1555,8 @@ export function createVaultHost(options = {}) {
             workerAck: true,
             reload_persisted: reloadPersisted,
             ...(reloadReason ? { reload_reason: reloadReason } : {}),
+            ...(wrapMeta?.serverCleared === false ? { serverCleared: false, serverError: wrapMeta.serverError } : {}),
+            ...(wrapMeta?.localCleared === false ? { localCleared: false, localError: wrapMeta.localError } : {}),
           };
         } finally {
           if (activeTransientBuffers.has(owned)) {
@@ -1375,8 +1602,8 @@ export function createVaultHost(options = {}) {
         }
 
         // H7: Gate reload restore on an explicitly attached, matching kernel cloud identity.
-        const checkKernelIdentity = () => {
-          if (!getKernelCloudIdentity) return { ok: true };
+        const checkKernelIdentity = (requiredUser = expectedCloudUser, requiredUid = expectedUid) => {
+          if (!getKernelCloudIdentity) return { ok: true, cloudStatus: null };
           const st = getKernelCloudIdentity();
           if (!st?.signed_in) {
             return { ok: false, reason: 'kernel_not_cloud_signed_in' };
@@ -1386,15 +1613,63 @@ export function createVaultHost(options = {}) {
           if (!stUser || stUser.toLowerCase() === 'guest' || stUid === null) {
             return { ok: false, reason: 'kernel_not_cloud_signed_in' };
           }
-          if (stUser !== expectedCloudUser || stUid !== expectedUid) {
+          if (stUser !== requiredUser || stUid !== requiredUid) {
             return { ok: false, reason: 'kernel_identity_mismatch' };
           }
-          return { ok: true, cloudStatus: st };
+          return { ok: true, cloudStatus: { cloud_user: stUser, cloud_uid: stUid } };
         };
         const preCheck = checkKernelIdentity();
         if (!preCheck.ok) {
           return { unlocked: false, workerAck: false, reason: preCheck.reason };
         }
+
+        // Codex H7: Authoritatively correlate kernel `(uid, cloudUser)` with `/api/cloud-auth/status`
+        // DIRECTLY inside `vault-host.js`! Never trust a caller-supplied `expectedIdentity.userId`
+        // independently of the attached kernel `(uid, cloudUser)`.
+        let authStatus;
+        try {
+          authStatus = await workerFetchJson('/api/cloud-auth/status', {
+            method: 'GET',
+            origin: args.origin,
+            headers: args.headers,
+          });
+        } catch (err) {
+          if (err?.status === 401 || err?.status === 403 || err?.status === 404) {
+            await wipeIdbSerialized().catch(() => {});
+            return { unlocked: false, workerAck: false, reason: 'session_or_share_invalid' };
+          }
+          return { unlocked: false, workerAck: false, reason: 'network_error', error: err?.message };
+        }
+        if (opEpoch !== custodyEpoch || opPersistEpoch !== persistEpoch || strictVolatile || Boolean(args.strictVolatile)) {
+          return { unlocked: false, workerAck: false, reason: (strictVolatile || Boolean(args.strictVolatile)) ? 'strict_volatile' : 'stale_epoch' };
+        }
+        const statusUserId = typeof authStatus?.user_id === 'string' ? authStatus.user_id.trim() : '';
+        const statusUser = typeof (authStatus?.cloud_user ?? authStatus?.username) === 'string'
+          ? String(authStatus.cloud_user ?? authStatus.username).trim()
+          : '';
+        const statusUid = typeof authStatus?.uid === 'number' && Number.isInteger(authStatus.uid) && authStatus.uid >= 0
+          ? authStatus.uid
+          : null;
+        if (
+          authStatus?.signed_in !== true
+          || authStatus.keyless === true
+          || !statusUserId
+          || statusUserId.toLowerCase() === 'guest'
+          || !statusUser
+          || statusUser.toLowerCase() === 'guest'
+          || statusUid === null
+        ) {
+          return { unlocked: false, workerAck: false, reason: 'status_not_cloud_signed_in' };
+        }
+        if (preCheck.cloudStatus) {
+          if (statusUid !== preCheck.cloudStatus.cloud_uid || statusUser !== preCheck.cloudStatus.cloud_user) {
+            return { unlocked: false, workerAck: false, reason: 'kernel_status_identity_mismatch' };
+          }
+        }
+        if (statusUserId !== expectedUserId || statusUser !== expectedCloudUser || statusUid !== expectedUid) {
+          return { unlocked: false, workerAck: false, reason: 'identity_mismatch' };
+        }
+        const authoritativeUserId = statusUserId;
 
         const idb = getIdb();
         if (!idb) {
@@ -1406,7 +1681,7 @@ export function createVaultHost(options = {}) {
           idbGet('wrapped_bundle', idb),
         ]));
         if (opEpoch !== custodyEpoch || opPersistEpoch !== persistEpoch || strictVolatile || Boolean(args.strictVolatile)) {
-          return { unlocked: false, workerAck: false, reason: strictVolatile ? 'strict_volatile' : 'stale_epoch' };
+          return { unlocked: false, workerAck: false, reason: (strictVolatile || Boolean(args.strictVolatile)) ? 'strict_volatile' : 'stale_epoch' };
         }
         if (!localShareKey || !wrapped || wrapped.v !== 3) {
           return { unlocked: false, workerAck: false, reason: 'no_local_blob' };
@@ -1415,7 +1690,7 @@ export function createVaultHost(options = {}) {
           await wipeIdbSerialized().catch(() => {});
           return { unlocked: false, workerAck: false, reason: 'extractable_share_rejected' };
         }
-        if (wrapped.user_id !== expectedUserId) {
+        if (wrapped.user_id !== authoritativeUserId) {
           await wipeIdbSerialized().catch(() => {});
           return { unlocked: false, workerAck: false, reason: 'identity_mismatch' };
         }
@@ -1437,13 +1712,13 @@ export function createVaultHost(options = {}) {
         }
 
         if (opEpoch !== custodyEpoch || opPersistEpoch !== persistEpoch || strictVolatile || Boolean(args.strictVolatile)) {
-          return { unlocked: false, workerAck: false, reason: strictVolatile ? 'strict_volatile' : 'stale_epoch' };
+          return { unlocked: false, workerAck: false, reason: (strictVolatile || Boolean(args.strictVolatile)) ? 'strict_volatile' : 'stale_epoch' };
         }
 
         if (
           !shareResp?.unlock_share_b64
           || shareResp.user_id !== wrapped.user_id
-          || shareResp.user_id !== expectedUserId
+          || shareResp.user_id !== authoritativeUserId
           || String(shareResp.session_id) !== String(wrapped.session_id)
           || Number(shareResp.key_version) !== Number(wrapped.key_version)
           || shareResp.ml_kem_1024_pk_b64 !== wrapped.ml_kem_1024_pk_b64
@@ -1463,6 +1738,17 @@ export function createVaultHost(options = {}) {
         let plainBytes = null;
         let owned = null;
         try {
+          // Codex H5: Pre-load `pqc-auth` WASM FIRST — BEFORE calling `crypto.subtle.decrypt` —
+          // so decrypted plaintext is NEVER held across an async WASM load!
+          const mod = await loadPqcAuth();
+          if (opEpoch !== custodyEpoch || opPersistEpoch !== persistEpoch || strictVolatile || Boolean(args.strictVolatile)) {
+            return { unlocked: false, workerAck: false, reason: (strictVolatile || Boolean(args.strictVolatile)) ? 'strict_volatile' : 'stale_epoch' };
+          }
+          const preDecryptCheck = checkKernelIdentity(statusUser, statusUid);
+          if (!preDecryptCheck.ok) {
+            return { unlocked: false, workerAck: false, reason: preDecryptCheck.reason };
+          }
+
           const api = getCryptoApi();
           const wrapKey = await deriveReloadWrappingKey(
             localShareKey,
@@ -1471,22 +1757,35 @@ export function createVaultHost(options = {}) {
             String(wrapped.session_id),
             api,
           );
+          if (opEpoch !== custodyEpoch || opPersistEpoch !== persistEpoch || strictVolatile || Boolean(args.strictVolatile)) {
+            return { unlocked: false, workerAck: false, reason: (strictVolatile || Boolean(args.strictVolatile)) ? 'strict_volatile' : 'stale_epoch' };
+          }
           const iv = decodeBase64Url(wrapped.iv_b64);
           const ct = decodeBase64Url(wrapped.ct_b64);
           const aad = reloadWrapAad(wrapped.user_id, String(wrapped.session_id), Number(wrapped.key_version));
+
+          // Codex H5: Check custodyEpoch IMMEDIATELY before decrypt AND synchronously IMMEDIATELY
+          // after decrypt (zero awaits in between), tracking the decrypted buffer in the same tick!
+          if (opEpoch !== custodyEpoch || opPersistEpoch !== persistEpoch || strictVolatile || Boolean(args.strictVolatile)) {
+            return { unlocked: false, workerAck: false, reason: (strictVolatile || Boolean(args.strictVolatile)) ? 'strict_volatile' : 'stale_epoch' };
+          }
           const plainBuf = await api.subtle.decrypt(
             { name: 'AES-GCM', iv, additionalData: aad },
             wrapKey,
             ct,
           );
           plainBytes = trackTransientBuffer(new Uint8Array(plainBuf));
+          if (opEpoch !== custodyEpoch || opPersistEpoch !== persistEpoch || strictVolatile || Boolean(args.strictVolatile)) {
+            releaseTransientBuffer(plainBytes);
+            plainBytes = null;
+            return { unlocked: false, workerAck: false, reason: (strictVolatile || Boolean(args.strictVolatile)) ? 'strict_volatile' : 'stale_epoch' };
+          }
           if (plainBytes.byteLength !== VAULT_BUNDLE_BYTES) {
             throw new Error('Decrypted reload bundle has invalid length.');
           }
 
-          // H4 + Opus X4: Verify derived ML-KEM-1024 & ML-DSA-87 public keys using raw-byte WASM API
-          // inside the dedicated Worker — ZERO base64 seed strings ever created!
-          const mod = await loadPqcAuth();
+          // H4 + Opus X4: Verify derived ML-KEM-1024 & ML-DSA-87 public keys synchronously using
+          // pre-loaded raw-byte WASM API inside the dedicated Worker — ZERO base64 seed strings!
           const pkOk = mod.wasm_verify_bundle_bytes_against_public_keys(
             plainBytes,
             wrapped.ml_kem_1024_pk_b64,
@@ -1496,7 +1795,7 @@ export function createVaultHost(options = {}) {
             throw new Error('Restored vault keys do not match server-registered public keys.');
           }
 
-          const postCheck = checkKernelIdentity();
+          const postCheck = checkKernelIdentity(statusUser, statusUid);
           if (!postCheck.ok) {
             releaseTransientBuffer(plainBytes);
             plainBytes = null;
@@ -1505,7 +1804,7 @@ export function createVaultHost(options = {}) {
           if (opEpoch !== custodyEpoch || opPersistEpoch !== persistEpoch || strictVolatile || Boolean(args.strictVolatile)) {
             releaseTransientBuffer(plainBytes);
             plainBytes = null;
-            return { unlocked: false, workerAck: false, reason: strictVolatile ? 'strict_volatile' : 'stale_epoch' };
+            return { unlocked: false, workerAck: false, reason: (strictVolatile || Boolean(args.strictVolatile)) ? 'strict_volatile' : 'stale_epoch' };
           }
 
           owned = trackTransientBuffer(new Uint8Array(VAULT_BUNDLE_BYTES));

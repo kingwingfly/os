@@ -399,8 +399,26 @@ await build({
     ...pqcAuthDefine,
   },
 });
+await build({
+  absWorkingDir: root,
+  entryPoints: { 'vault-worker': 'web/kernel/vault-worker.js' },
+  bundle: true,
+  format: 'iife',
+  outdir: out,
+  minify: true,
+  define: {
+    'import.meta.url': 'self.location.href',
+    ...pqcAuthDefine,
+  },
+});
+const vaultWorkerV = await fileVersion('vault-worker.js');
 const clientKernelWorkerV = await fileVersion('client-kernel.js');
-const pageWorkerDefine = { __OS_CLIENT_KERNEL_WORKER_V__: JSON.stringify(clientKernelWorkerV), ...pqcVerifyDefine, ...pqcAuthDefine };
+const pageWorkerDefine = {
+  __OS_CLIENT_KERNEL_WORKER_V__: JSON.stringify(clientKernelWorkerV),
+  __OS_VAULT_WORKER_V__: JSON.stringify(vaultWorkerV),
+  ...pqcVerifyDefine,
+  ...pqcAuthDefine,
+};
 await build({ absWorkingDir: root, entryPoints: { bridge: 'web/app.js' },
   splitting: true,
   chunkNames: 'chunks/[name]-[hash]', bundle: true, format: 'esm', outdir: out, minify: true, define: pageWorkerDefine });

@@ -198,7 +198,7 @@ export function showOneTimeSecretDialog({
   }
   dismissOneTimeSecretDialogs();
 
-  return new Promise(resolve => {
+  return new Promise((resolve, reject) => {
     let secretValue = String(secretText ?? '');
     const activeBlobUrls = new Map();
     const revokeAllBlobs = () => {
@@ -307,10 +307,21 @@ export function showOneTimeSecretDialog({
       resolve();
     };
     const forceClose = () => {
-      teardownDom();
       if (!settled) {
         settled = true;
-        resolve();
+        teardownDom();
+        if (requireAck) {
+          // Codex M3: NEVER resolve a mandatory recovery-key acknowledgement promise on forced
+          // close/dismissal — reject so callers cannot proceed without explicit user acknowledgement!
+          const err = new Error('One-time secret dialog closed before explicit user acknowledgement.');
+          err.name = 'AbortError';
+          err.code = 'SECRET_ACK_ABORTED';
+          reject(err);
+        } else {
+          resolve();
+        }
+      } else {
+        teardownDom();
       }
     };
     dialogEntry = { kind, forceClose };
@@ -319,6 +330,35 @@ export function showOneTimeSecretDialog({
     overlay.addEventListener('cancel', ev => {
       if (requireAck) {
         ev.preventDefault();
+      } else {
+        finish();
+      }
+    });
+    overlay.addEventListener('close', () => {
+      if (settled) return;
+      if (requireAck) {
+        // Codex M3: If `<dialog>` is closed via double-Escape or programmatic `close()` before the
+        // user checks acknowledgement and clicks Continue, re-open modal (or reject if detached)!
+        if (!overlay.isConnected) {
+          settled = true;
+          teardownDom();
+          const err = new Error('One-time secret dialog closed before explicit user acknowledgement.');
+          err.name = 'AbortError';
+          err.code = 'SECRET_ACK_ABORTED';
+          reject(err);
+          return;
+        }
+        try {
+          if (typeof overlay.showModal === 'function') overlay.showModal();
+          else overlay.show();
+        } catch {
+          settled = true;
+          teardownDom();
+          const err = new Error('One-time secret dialog closed before explicit user acknowledgement.');
+          err.name = 'AbortError';
+          err.code = 'SECRET_ACK_ABORTED';
+          reject(err);
+        }
       } else {
         finish();
       }

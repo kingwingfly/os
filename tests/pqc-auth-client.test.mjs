@@ -29,8 +29,13 @@ import {
   restoreVaultOnReload,
   setStrictVolatileMode,
   isStrictVolatileMode,
+  handleVaultSessionInvalidatedEvent,
 } from '../web/pqc-auth-client.js';
-import { createVaultHost } from '../web/kernel/vault-host.js';
+import {
+  createVaultHost,
+  createKernelRemoteSyncHandler,
+  executeKernelCloudSignOut,
+} from '../web/kernel/vault-host.js';
 import {
   showOneTimeSecretDialog,
   dismissOneTimeSecretDialogs,
@@ -2583,4 +2588,1006 @@ test('H1 SA secret dialog dismiss/blob revoke on account change, L1 Settings int
     settingsJsSrc.includes('iamOidcStaticJwks') && settingsJsSrc.includes('!jwks_url && !staticJwksRaw'),
     'Additional Low 2: settings.js must provide Static JWKS JSON input and validate at least one JWKS source',
   );
+  assert.ok(
+    settingsJsSrc.includes('findDuplicateJsonObjectKey'),
+    'M6: settings.js must reject duplicate JSON object keys before JSON.parse on Static JWKS',
+  );
+  assert.ok(
+    bridgeSrc.includes('dismissOneTimeSecretDialogs') && appSrc.includes('res.localCleared === false'),
+    'H1 + H6: compat-bridge.js must dismiss secret dialogs on local UID switch and app.js must check localCleared',
+  );
 });
+
+// ---------------------------------------------------------------------------
+// 13. Wave C Round 3: New High 1 Two-Tab Production Handler (Zero Feedback Loop) & #800 ESTALE Race
+// ---------------------------------------------------------------------------
+test('New High 1 & #800: two-tab production handlers have zero logout feedback loop and signed-out kernel never races cloud_sign_in', async () => {
+  const mod = await loadPqcAuth();
+  const hub = createMockBroadcastHub();
+  const idb = createMockIdbFactory();
+  const storage = createMockStorage();
+  const server = createMockCloudAuthServer(mod);
+
+  const allBroadcasts = [];
+  const TrackingChannel = class extends hub.BroadcastChannel {
+    postMessage(msg) {
+      allBroadcasts.push(msg);
+      return super.postMessage(msg);
+    }
+  };
+
+  // Wire a realistic tab instance running the EXACT production handlers from vault-host.js & pqc-auth-client.js!
+  function createRealisticTab(initialCloud) {
+    let cloudState = initialCloud
+      ? { signed_in: true, ...initialCloud }
+      : { signed_in: false, cloud_user: null, cloud_uid: null };
+    let cloudSessionGen = 0;
+    let queue = Promise.resolve();
+    const serially = task => {
+      const done = queue.then(task);
+      queue = done.catch(() => {});
+      return done;
+    };
+    const log = {
+      stopCalls: 0,
+      signOutCalls: 0,
+      signInCalls: 0,
+      pageInvalidations: [],
+      purgedSa: 0,
+      dismissedDialogs: 0,
+    };
+
+    const kernelObj = {
+      cloud_status: () => JSON.stringify(cloudState),
+      async cloud_sign_in(user, uid, { delayMs = 0 } = {}) {
+        log.signInCalls += 1;
+        cloudSessionGen += 1;
+        const myGen = cloudSessionGen;
+        if (delayMs > 0) await new Promise(r => setTimeout(r, delayMs));
+        if (cloudSessionGen !== myGen) {
+          throw Object.assign(new Error('cloud session changed mid-flight'), { errno: 'ESTALE' });
+        }
+        cloudState = { signed_in: true, cloud_user: user, cloud_uid: uid };
+        return JSON.stringify(cloudState);
+      },
+      async cloud_sign_out() {
+        log.signOutCalls += 1;
+        cloudSessionGen += 1;
+        cloudState = { signed_in: false, cloud_user: null, cloud_uid: null };
+        return JSON.stringify(cloudState);
+      },
+    };
+    const driveCloudOnlineTarget = async action => {
+      if (action === 'stop') {
+        log.stopCalls += 1;
+        await new Promise(r => setTimeout(r, 10));
+      }
+    };
+
+    let host;
+    const pageOnVaultInvalidated = info => {
+      log.pageInvalidations.push(info);
+      return handleVaultSessionInvalidatedEvent(info, {
+        purgeAllPendingSaKeys: () => { log.purgedSa += 1; },
+        dismissOneTimeSecretDialogs: () => { log.dismissedDialogs += 1; },
+        setCloudSignedIn: () => {},
+        cloudStatus: async () => JSON.parse(kernelObj.cloud_status()),
+        cloudSignOutKernel: async args => serially(() => executeKernelCloudSignOut({
+          args,
+          zeroizeVaultCustody: opts => host.zeroizeCustody(opts),
+          getCloudStatus: () => JSON.parse(kernelObj.cloud_status()),
+          driveCloudOnlineTarget,
+          cloudSignOut: async () => JSON.parse(await kernelObj.cloud_sign_out()),
+        })),
+        dispatchCloudChanged: () => {},
+        onChanged: () => {},
+      });
+    };
+
+    const remoteSync = createKernelRemoteSyncHandler({
+      getCloudStatus: () => JSON.parse(kernelObj.cloud_status()),
+      serially,
+      driveCloudOnlineTarget,
+      cloudSignOut: () => kernelObj.cloud_sign_out(),
+      notifyPage: value => { void pageOnVaultInvalidated(value); },
+    });
+
+    host = createVaultHost({
+      wasmModule: mod,
+      fetchFn: server.fetchFn,
+      idbFactory: idb,
+      BroadcastChannel: TrackingChannel,
+      getKernelCloudIdentity: () => JSON.parse(kernelObj.cloud_status()),
+      onRemoteSync: msg => { void remoteSync(msg); },
+    });
+
+    return {
+      host,
+      log,
+      getCloudState: () => cloudState,
+      kernelPort: {
+        request: (type, args) => host.handleRpc(type, args),
+      },
+      cloudSignInRpc: (user, uid, opts) => serially(async () => JSON.parse(await kernelObj.cloud_sign_in(user, uid, opts))),
+      close: () => host.close(),
+    };
+  }
+
+  // Subtest A: Two open signed-in desktops — Tab A replaces session -> ZERO broadcast feedback loop!
+  const tabA = createRealisticTab({ cloud_user: 'loop_a', cloud_uid: 1000 });
+  const tabB = createRealisticTab({ cloud_user: 'loop_a', cloud_uid: 1000 });
+  try {
+    const regA = await pqcCloudRegister('loop_a', 'LoopA-Pass-1!', {
+      origin: server.origin,
+      fetchFn: server.fetchFn,
+      kernelPort: tabA.kernelPort,
+      storage,
+      idleLockMs: 0,
+    });
+    const restB = await restoreVaultOnReload({
+      origin: server.origin,
+      fetchFn: server.fetchFn,
+      kernelPort: tabB.kernelPort,
+      expectedUserId: regA.user_id,
+      expectedCloudUser: 'loop_a',
+      expectedUid: regA.uid,
+      storage,
+      idleLockMs: 0,
+    });
+    assert.equal(restB.unlocked, true);
+
+    const tmpReg = createRealVaultKernelPort({ wasmModule: mod, fetchFn: server.fetchFn, idbFactory: createMockIdbFactory() });
+    const regB = await pqcCloudRegister('loop_b', 'LoopB-Pass-1!', {
+      origin: server.origin,
+      fetchFn: server.fetchFn,
+      kernelPort: tmpReg,
+      storage,
+      idleLockMs: 0,
+    });
+    tmpReg.close();
+
+    allBroadcasts.length = 0;
+    tabB.log.purgedSa = 0;
+    tabB.log.dismissedDialogs = 0;
+    await pqcCloudLogin('loop_b', 'LoopB-Pass-1!', {
+      origin: server.origin,
+      fetchFn: server.fetchFn,
+      kernelPort: tabA.kernelPort,
+      BroadcastChannel: TrackingChannel,
+      storage,
+      idleLockMs: 0,
+    });
+    // Wait for Tab B's async teardown + page handler to settle completely.
+    await new Promise(r => setTimeout(r, 40));
+
+    assert.equal(tabB.host.publicStatus().unlocked, false, 'Tab B vault must be wiped');
+    assert.equal(tabB.getCloudState().signed_in, false, 'Tab B kernel must be detached');
+    assert.equal(tabB.log.purgedSa, 1, 'Tab B page handler must purge pending SA keys');
+    assert.equal(tabB.log.dismissedDialogs, 1, 'Tab B page handler must dismiss secret dialogs');
+    assert.equal(
+      allBroadcasts.filter(m => m.type === 'vault-logout').length,
+      0,
+      'New High 1: Tab B MUST NOT rebroadcast vault-logout back onto BroadcastChannel!',
+    );
+    assert.equal(
+      allBroadcasts.filter(m => m.type === 'vault-session-replaced').length,
+      1,
+      'New High 1: Exactly one vault-session-replaced broadcast should occur',
+    );
+    assert.equal(
+      tabA.host.publicStatus().unlocked,
+      true,
+      'New High 1: Tab A newly installed loop_b vault MUST remain intact!',
+    );
+    assert.equal(tabA.host.publicStatus().userId, regB.user_id);
+  } finally {
+    tabA.close();
+    tabB.close();
+  }
+
+  // Subtest B (@tester #800): Signed-out dedicated kernel receiving `vault-session-replaced`
+  // right before `cloud_sign_in` MUST NOT run `cloud_sign_out()` or cause `ESTALE`!
+  const loginKernelTab = createRealisticTab(null);
+  try {
+    assert.equal(loginKernelTab.getCloudState().signed_in, false);
+    allBroadcasts.length = 0;
+    // Simulate `/login` `window.osGreeter.pqcCloudLogin` broadcasting `vault-session-replaced`
+    // immediately followed by `cloud_sign_in` RPC on the dedicated kernel Worker.
+    const ch = new TrackingChannel('os-vault-sync');
+    ch.postMessage({ type: 'vault-session-replaced', user_id: 'u-root-0000000000000000000000000000', senderId: 'page' });
+    ch.close();
+
+    const signedIn = await loginKernelTab.cloudSignInRpc('root', 0, { delayMs: 25 });
+    assert.equal(signedIn.signed_in, true, '#800: immediate cloud_sign_in must succeed without ESTALE');
+    assert.equal(signedIn.cloud_user, 'root');
+    assert.equal(loginKernelTab.log.stopCalls, 0, '#800: signed-out kernel must not call driveCloudOnlineTarget("stop")');
+    assert.equal(loginKernelTab.log.signOutCalls, 0, '#800: signed-out kernel must not call kernel.cloud_sign_out()');
+  } finally {
+    loginKernelTab.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 14. Wave C Round 3: H4 Dedicated Worker Custody in Browser Mode & M8 recovery_salt_b64 Forwarding
+// ---------------------------------------------------------------------------
+test('H4 browser bootstrap/register/enroll/rotate/login use dedicated Worker (never main-thread WASM) and forward recovery_salt_b64', async () => {
+  const mod = await loadPqcAuth();
+  const storage = createMockStorage();
+  const server = createMockCloudAuthServer(mod);
+
+  // Poison WASM module: throws if any vault-secret generation/unwrap/rotation function runs on main thread!
+  const poisonMainThreadMod = new Proxy(mod, {
+    get(target, prop) {
+      if (
+        prop === 'wasm_generate_enrollment'
+        || prop === 'wasm_generate_user_enrollment_with_bundle_bytes'
+        || prop === 'wasm_unwrap_and_verify_user_bundle_bytes'
+        || prop === 'wasm_rewrap_for_password_change'
+        || prop === 'wasm_rewrap_for_password_change_with_bundle_bytes'
+        || prop === 'wasm_generate_rotated_identity'
+        || prop === 'wasm_generate_rotated_identity_with_bundle_bytes'
+      ) {
+        return () => {
+          throw new Error(`H4 VIOLATION: ${String(prop)} executed on main page thread!`);
+        };
+      }
+      return Reflect.get(target, prop);
+    },
+  });
+
+  // H4a: In browser mode without `kernelPort` AND without `Worker`, MUST fail closed (never main-thread WASM)!
+  await assert.rejects(
+    () => pqcBootstrapRoot(server.expectedBootstrapSecret, 'H4-Root-Pass-1!', {
+      origin: server.origin,
+      fetchFn: server.fetchFn,
+      wasmModule: poisonMainThreadMod,
+      forceBrowserMode: true,
+      Worker: undefined,
+      storage,
+    }),
+    /Dedicated Worker is unavailable|refusing main-thread/i,
+  );
+  await assert.rejects(
+    () => pqcCloudRegister('h4_no_worker', 'H4-Reg-Pass-1!', {
+      origin: server.origin,
+      fetchFn: server.fetchFn,
+      wasmModule: poisonMainThreadMod,
+      forceBrowserMode: true,
+      Worker: undefined,
+      storage,
+    }),
+    /Dedicated Worker is unavailable|refusing main-thread/i,
+  );
+
+  // H4b: With a dedicated ephemeral Worker factory (simulating `/vault-worker.js`), ALL vault-secret
+  // operations run strictly inside the Worker, zeroize & terminate it, and NEVER touch main-thread WASM!
+  let workerSpawns = 0;
+  let workerCloses = 0;
+  const mockRecoverySalt = encodeBase64Url(randomBytes(32));
+  const workerWasmWithRecoverySalt = new Proxy(mod, {
+    get(target, prop) {
+      if (prop === 'wasm_generate_user_enrollment_with_bundle_bytes') {
+        return (...args) => {
+          const out = target.wasm_generate_user_enrollment_with_bundle_bytes(...args);
+          const pub = JSON.parse(out.public_json);
+          pub.recovery_salt_b64 = mockRecoverySalt;
+          return { public_json: JSON.stringify(pub), bundle_bytes: out.bundle_bytes };
+        };
+      }
+      return Reflect.get(target, prop);
+    },
+  });
+  const createVaultWorker = () => {
+    workerSpawns += 1;
+    const host = createVaultHost({
+      wasmModule: workerWasmWithRecoverySalt,
+      fetchFn: server.fetchFn,
+      idbFactory: createMockIdbFactory(),
+    });
+    return {
+      request: (type, args) => host.handleRpc(type, args),
+      close: async () => {
+        host.close();
+        workerCloses += 1;
+      },
+    };
+  };
+
+  // Bootstrap root in browser mode without `kernelPort` (like `window.osGreeter.pqcBootstrapRoot`):
+  const bootRes = await pqcBootstrapRoot(server.expectedBootstrapSecret, 'H4-Browser-Root-1!', {
+    origin: server.origin,
+    fetchFn: server.fetchFn,
+    wasmModule: poisonMainThreadMod,
+    forceBrowserMode: true,
+    createVaultWorker,
+    storage,
+  });
+  assert.equal(bootRes.bootstrapped, true);
+  assert.equal(bootRes.vault.reason, 'ephemeral_vault_worker_terminated');
+  assert.equal(workerSpawns, 1);
+  assert.equal(workerCloses, 1);
+  const bootReq = server.requests.find(r => r.path === '/api/cloud-auth/bootstrap-root');
+  assert.equal(
+    bootReq?.body?.recovery_salt_b64,
+    mockRecoverySalt,
+    'M8: bootstrap-root POST MUST forward enrollment.recovery_salt_b64',
+  );
+
+  // Register user in browser mode without `kernelPort`:
+  const regRes = await pqcCloudRegister('h4_browser_user', 'H4-Browser-User-1!', {
+    origin: server.origin,
+    fetchFn: server.fetchFn,
+    wasmModule: poisonMainThreadMod,
+    forceBrowserMode: true,
+    createVaultWorker,
+    storage,
+  });
+  assert.equal(regRes.vault.reason, 'ephemeral_vault_worker_terminated');
+  assert.equal(workerSpawns, 2);
+  assert.equal(workerCloses, 2);
+  const regReq = server.requests.find(r => r.path === '/api/cloud-auth/register');
+  assert.equal(
+    regReq?.body?.recovery_salt_b64,
+    mockRecoverySalt,
+    'M8: register POST MUST forward enrollment.recovery_salt_b64',
+  );
+
+  // Enroll keyless user in browser mode without `kernelPort` (like `window.osGreeter.pqcEnrollVault`):
+  const keylessUser = server.seedKeylessUser('h4_keyless', 'u-44444444444444444444444444444444');
+  const enrollRes = await pqcEnrollVault(keylessUser.user_id, 'H4-Keyless-Pass-1!', {
+    origin: server.origin,
+    fetchFn: server.fetchFn,
+    wasmModule: poisonMainThreadMod,
+    forceBrowserMode: true,
+    createVaultWorker,
+    expectedUsername: 'h4_keyless',
+    expectedUid: keylessUser.uid,
+    storage,
+  });
+  assert.equal(enrollRes.user_id, keylessUser.user_id);
+  assert.equal(workerSpawns, 3);
+  assert.equal(workerCloses, 3);
+  const enrollReq = server.requests.find(r => r.path === '/api/cloud-auth/enroll-vault');
+  assert.equal(
+    enrollReq?.body?.recovery_salt_b64,
+    mockRecoverySalt,
+    'M8: enroll-vault POST MUST forward enrollment.recovery_salt_b64',
+  );
+
+  // Login in browser mode without `kernelPort` (like `window.osGreeter.pqcCloudLogin`):
+  const loginRes = await pqcCloudLogin('h4_browser_user', 'H4-Browser-User-1!', {
+    origin: server.origin,
+    fetchFn: server.fetchFn,
+    wasmModule: poisonMainThreadMod,
+    forceBrowserMode: true,
+    createVaultWorker,
+    storage,
+  });
+  assert.equal(loginRes.vault.reason, 'ephemeral_vault_worker_terminated');
+  assert.equal(workerSpawns, 4);
+  assert.equal(workerCloses, 4);
+});
+
+// ---------------------------------------------------------------------------
+// 15. Wave C Round 3: H5 Reload Decrypt Lock-Epoch Fencing & H7 Authoritative Kernel<->Status Correlation
+// ---------------------------------------------------------------------------
+test('H5 preloads WASM before decrypt and synchronously fences custodyEpoch; H7 rejects mixed kernel/status identity tuples', async () => {
+  const mod = await loadPqcAuth();
+  const idb = createMockIdbFactory();
+  const storage = createMockStorage();
+  const server = createMockCloudAuthServer(mod);
+
+  // Seed user alice with persisted reload wrap in IDB.
+  const seedPort = createRealVaultKernelPort({
+    wasmModule: mod,
+    fetchFn: server.fetchFn,
+    idbFactory: idb,
+  });
+  let aliceReg;
+  try {
+    aliceReg = await pqcCloudRegister('h5_alice', 'H5-Alice-Pass-1!', {
+      origin: server.origin,
+      fetchFn: server.fetchFn,
+      kernelPort: seedPort,
+      storage,
+      idleLockMs: 0,
+    });
+    assert.equal(aliceReg.vault.reload_persisted, true);
+  } finally {
+    seedPort.close();
+  }
+
+  // H5: Intercept `loadPqcAuth` and `crypto.subtle.decrypt` to verify:
+  // (a) `loadPqcAuth` runs BEFORE `crypto.subtle.decrypt`
+  // (b) locking mid-decrypt immediately zeroizes the decrypted buffer synchronously in the same tick!
+  const eventOrder = [];
+  let releaseDecrypt = null;
+  let capturedPlainView = null;
+  let markDecryptStarted = null;
+  const decryptStarted = new Promise(resolve => { markDecryptStarted = resolve; });
+  const origCrypto = globalThis.crypto;
+  const delayedCrypto = {
+    getRandomValues: arr => origCrypto.getRandomValues(arr),
+    randomUUID: () => origCrypto.randomUUID(),
+    subtle: {
+      digest: (...a) => origCrypto.subtle.digest(...a),
+      importKey: (...a) => origCrypto.subtle.importKey(...a),
+      deriveKey: (...a) => origCrypto.subtle.deriveKey(...a),
+      encrypt: (...a) => origCrypto.subtle.encrypt(...a),
+      decrypt: async (...a) => {
+        eventOrder.push('decrypt_start');
+        const buf = await origCrypto.subtle.decrypt(...a);
+        capturedPlainView = new Uint8Array(buf);
+        markDecryptStarted();
+        await new Promise(r => { releaseDecrypt = r; });
+        eventOrder.push('decrypt_resolve');
+        return buf;
+      },
+    },
+  };
+  const h5Host = createVaultHost({
+    loadPqcAuth: async () => {
+      eventOrder.push('loadPqcAuth');
+      return mod;
+    },
+    cryptoApi: delayedCrypto,
+    fetchFn: server.fetchFn,
+    idbFactory: idb,
+    getKernelCloudIdentity: () => ({ signed_in: true, cloud_user: 'h5_alice', cloud_uid: aliceReg.uid }),
+  });
+  try {
+    const restorePromise = h5Host.handleRpc('vault_restore_reload', {
+      origin: server.origin,
+      expectedUserId: aliceReg.user_id,
+      expectedCloudUser: 'h5_alice',
+      expectedUid: aliceReg.uid,
+    });
+    await decryptStarted;
+    assert.deepEqual(
+      eventOrder,
+      ['loadPqcAuth', 'decrypt_start'],
+      'H5: pqc-auth WASM MUST be pre-loaded BEFORE crypto.subtle.decrypt starts!',
+    );
+    assert.ok(capturedPlainView && capturedPlainView.some(b => b !== 0), 'Decrypted plaintext is non-zero before lock');
+
+    // Lock vault while decrypt is in flight!
+    await h5Host.handleRpc('vault_lock', { reason: 'lock', wipeIdb: false, broadcast: false });
+    releaseDecrypt();
+    const restoreRes = await restorePromise;
+    assert.equal(restoreRes.unlocked, false);
+    assert.equal(restoreRes.reason, 'stale_epoch');
+    assert.equal(h5Host.publicStatus().unlocked, false);
+    assert.equal(h5Host._debugGetBundleCopyForTests(), null);
+    assert.equal(h5Host._debugActiveTransientBufferCountForTests(), 0);
+    assert.ok(
+      capturedPlainView.every(b => b === 0),
+      'H5: decrypted plaintext buffer MUST be zeroized synchronously immediately after decrypt if custodyEpoch changed!',
+    );
+  } finally {
+    h5Host.close();
+  }
+
+  // H7: Authoritative kernel <-> /api/cloud-auth/status correlation inside vault-host.js!
+  // Register bob (uid 1001) so active cookie + IDB belong to bob, while kernel is attached to alice (uid 1000).
+  const bobIdb = createMockIdbFactory();
+  const bobPort = createRealVaultKernelPort({
+    wasmModule: mod,
+    fetchFn: server.fetchFn,
+    idbFactory: bobIdb,
+  });
+  let bobReg;
+  try {
+    bobReg = await pqcCloudRegister('h7_bob', 'H7-Bob-Pass-1!', {
+      origin: server.origin,
+      fetchFn: server.fetchFn,
+      kernelPort: bobPort,
+      storage,
+      idleLockMs: 0,
+    });
+    assert.equal(bobReg.vault.reload_persisted, true);
+  } finally {
+    bobPort.close();
+  }
+
+  // Kernel is attached to `h5_alice` (uid 1000), browser cookie & IDB are `h7_bob` (uid 1001).
+  // Caller passes a MIXED tuple `{ expectedCloudUser: 'h5_alice', expectedUid: aliceReg.uid, expectedUserId: bobReg.user_id }`!
+  const mixedHost = createVaultHost({
+    wasmModule: mod,
+    fetchFn: server.fetchFn,
+    idbFactory: bobIdb,
+    getKernelCloudIdentity: () => ({ signed_in: true, cloud_user: 'h5_alice', cloud_uid: aliceReg.uid }),
+  });
+  try {
+    const mixedRes = await mixedHost.handleRpc('vault_restore_reload', {
+      origin: server.origin,
+      expectedCloudUser: 'h5_alice',
+      expectedUid: aliceReg.uid,
+      expectedUserId: bobReg.user_id,
+    });
+    assert.equal(mixedRes.unlocked, false, 'H7: mixed (kernel uid/user, other userId) tuple MUST NEVER restore!');
+    assert.equal(mixedRes.reason, 'kernel_status_identity_mismatch');
+    assert.equal(mixedHost._debugGetBundleCopyForTests(), null);
+  } finally {
+    mixedHost.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 16. Wave C Round 3: H6 Strict Volatile Honesty & Additional High 1 Authoritative HTTP 4xx Abort
+// ---------------------------------------------------------------------------
+test('H6 reports failed compensating DELETE & failed IDB wipe honestly; Additional High 1 aborts unlock on HTTP 401/409', async () => {
+  const mod = await loadPqcAuth();
+  const storage = createMockStorage();
+  const server = createMockCloudAuthServer(mod);
+  const idb = createMockIdbFactory();
+
+  // Register user normally first.
+  const initPort = createRealVaultKernelPort({ wasmModule: mod, fetchFn: server.fetchFn, idbFactory: idb });
+  const reg = await pqcCloudRegister('h6_user', 'H6-User-Pass-1!', {
+    origin: server.origin,
+    fetchFn: server.fetchFn,
+    kernelPort: initPort,
+    storage,
+    idleLockMs: 0,
+  });
+  initPort.close();
+
+  // H6a: Late POST /unlock-share followed by failing compensating DELETE (HTTP 500) MUST report serverCleared: false!
+  let releasePost = null;
+  let markPostEntered = null;
+  const postEntered = new Promise(resolve => { markPostEntered = resolve; });
+  const delayedDeleteFailFetch = async (url, init = {}) => {
+    const method = (init.method || 'GET').toUpperCase();
+    const path = new URL(url, server.origin).pathname;
+    if (method === 'POST' && path === '/api/cloud-auth/unlock-share') {
+      markPostEntered();
+      await new Promise(r => { releasePost = r; });
+      return server.fetchFn(url, init);
+    }
+    if (method === 'DELETE' && path === '/api/cloud-auth/unlock-share') {
+      return makeResponse(500, { error: 'R2/DO transient delete failure' });
+    }
+    return server.fetchFn(url, init);
+  };
+  const h6Port = createRealVaultKernelPort({
+    wasmModule: mod,
+    fetchFn: delayedDeleteFailFetch,
+    idbFactory: createMockIdbFactory(),
+  });
+  try {
+    const unlockPromise = pqcUnlockVault('h6_user', 'H6-User-Pass-1!', {
+      origin: server.origin,
+      fetchFn: delayedDeleteFailFetch,
+      kernelPort: h6Port,
+      storage: createMockStorage(),
+      idleLockMs: 0,
+    });
+    await postEntered;
+    const strictPromise = setStrictVolatileMode(true, {
+      origin: server.origin,
+      fetchFn: delayedDeleteFailFetch,
+      kernelPort: h6Port,
+      storage: createMockStorage(),
+    });
+    releasePost();
+    const [unlockRes, strictRes] = await Promise.all([unlockPromise, strictPromise]);
+    assert.equal(strictRes.strict_volatile, true);
+    assert.equal(strictRes.serverCleared, false, 'H6: failed compensating DELETE MUST report serverCleared: false');
+    assert.ok(strictRes.serverError, 'H6: serverError must explain compensating DELETE failure');
+    assert.equal(unlockRes.kernel_status?.serverCleared, false, 'H6: late POST result must also report serverCleared: false');
+    const stAfter = await h6Port.request('vault_status', {});
+    assert.equal(stAfter.serverCleared, false, 'H6: vault_status must surface failed compensating DELETE');
+    assert.ok(stAfter.serverError);
+  } finally {
+    h6Port.close();
+  }
+
+  // H6b: Failed IndexedDB wipe MUST report localCleared: false & idbCleared: false!
+  const failingIdb = {
+    open() {
+      const req = { result: null, error: new Error('IDB quota/IO failure'), onupgradeneeded: null, onsuccess: null, onerror: null };
+      queueMicrotask(() => req.onerror?.());
+      return req;
+    },
+  };
+  const failIdbPort = createRealVaultKernelPort({
+    wasmModule: mod,
+    fetchFn: server.fetchFn,
+    idbFactory: failingIdb,
+  });
+  try {
+    const res = await setStrictVolatileMode(true, {
+      origin: server.origin,
+      fetchFn: server.fetchFn,
+      kernelPort: failIdbPort,
+      idbFactory: failingIdb,
+      storage: createMockStorage(),
+    });
+    assert.equal(res.strict_volatile, true);
+    assert.equal(res.idbCleared, false, 'H6: failed IDB wipe MUST report idbCleared: false');
+    assert.equal(res.localCleared, false, 'H6: failed IDB wipe MUST report localCleared: false');
+    assert.ok(res.localError && res.idbError);
+  } finally {
+    failIdbPort.close();
+  }
+
+  // Additional High 1: Authoritative HTTP 401 and 409 from POST /unlock-share (even with generic
+  // error messages that do NOT mention "unlock-share"!) MUST abort unlock and leave Worker LOCKED!
+  for (const [status, msg] of [[401, 'Unauthorized'], [409, 'Keyless account']]) {
+    const rejectShareFetch = async (url, init = {}) => {
+      const method = (init.method || 'GET').toUpperCase();
+      const path = new URL(url, server.origin).pathname;
+      if (method === 'POST' && path === '/api/cloud-auth/unlock-share') {
+        return makeResponse(status, { error: msg });
+      }
+      return server.fetchFn(url, init);
+    };
+    const rejectPort = createRealVaultKernelPort({
+      wasmModule: mod,
+      fetchFn: rejectShareFetch,
+      idbFactory: createMockIdbFactory(),
+    });
+    try {
+      await assert.rejects(
+        () => pqcCloudLogin('h6_user', 'H6-User-Pass-1!', {
+          origin: server.origin,
+          fetchFn: rejectShareFetch,
+          kernelPort: rejectPort,
+          storage: createMockStorage(),
+          idleLockMs: 0,
+        }),
+        err => err?.code === 'share_auth_rejected' && err?.status === status,
+      );
+      assert.equal(
+        (await rejectPort.request('vault_status', {})).unlocked,
+        false,
+        `Additional High 1: HTTP ${status} from POST /unlock-share MUST leave Worker locked!`,
+      );
+      assert.equal(rejectPort.getBundleSnapshot(), null);
+    } finally {
+      rejectPort.close();
+    }
+  }
+  void reg;
+});
+
+// ---------------------------------------------------------------------------
+// 17. Wave C Round 3: Additional High 3 & M4 Immediate Post-HTTP-200 Broadcast + Guaranteed onSessionRotated
+// ---------------------------------------------------------------------------
+test('Additional High 3 & M4: broadcast immediately after HTTP 200 and always run onSessionRotated even on Worker commit failure', async () => {
+  const mod = await loadPqcAuth();
+  const hub = createMockBroadcastHub();
+  const idb = createMockIdbFactory();
+  const storage = createMockStorage();
+  const server = createMockCloudAuthServer(mod);
+  const tabBSync = [];
+
+  const tabA = createRealVaultKernelPort({
+    wasmModule: mod,
+    fetchFn: server.fetchFn,
+    idbFactory: idb,
+    BroadcastChannel: hub.BroadcastChannel,
+  });
+  const tabB = createRealVaultKernelPort({
+    wasmModule: mod,
+    fetchFn: server.fetchFn,
+    idbFactory: idb,
+    BroadcastChannel: hub.BroadcastChannel,
+    onRemoteSync: msg => tabBSync.push(msg),
+    getKernelCloudIdentity: () => ({ signed_in: true, cloud_user: 'h3_a', cloud_uid: 1000 }),
+  });
+
+  try {
+    const regA = await pqcCloudRegister('h3_a', 'H3A-Pass-1!', {
+      origin: server.origin,
+      fetchFn: server.fetchFn,
+      kernelPort: tabA,
+      storage,
+      idleLockMs: 0,
+    });
+    await restoreVaultOnReload({
+      origin: server.origin,
+      fetchFn: server.fetchFn,
+      kernelPort: tabB,
+      expectedUserId: regA.user_id,
+      expectedCloudUser: 'h3_a',
+      expectedUid: regA.uid,
+      storage,
+      idleLockMs: 0,
+    });
+
+    const tmpPort = createRealVaultKernelPort({ wasmModule: mod, fetchFn: server.fetchFn, idbFactory: createMockIdbFactory() });
+    const regB = await pqcCloudRegister('h3_b', 'H3B-Pass-1!', {
+      origin: server.origin,
+      fetchFn: server.fetchFn,
+      kernelPort: tmpPort,
+      storage,
+      idleLockMs: 0,
+    });
+    tmpPort.close();
+
+    // Re-login tabA as h3_a so both tabs hold h3_a custody.
+    await pqcCloudLogin('h3_a', 'H3A-Pass-1!', {
+      origin: server.origin,
+      fetchFn: server.fetchFn,
+      kernelPort: tabA,
+      storage,
+      idleLockMs: 0,
+    });
+    await restoreVaultOnReload({
+      origin: server.origin,
+      fetchFn: server.fetchFn,
+      kernelPort: tabB,
+      expectedUserId: regA.user_id,
+      expectedCloudUser: 'h3_a',
+      expectedUid: regA.uid,
+      storage,
+      idleLockMs: 0,
+    });
+    assert.ok(tabA.getBundleSnapshot());
+    assert.ok(tabB.getBundleSnapshot());
+    tabBSync.length = 0;
+
+    // Additional High 3: Login as h3_b where POST /login returns 200, but Worker `vault_unwrap_and_install` THROWS!
+    const failingUnwrapPort = {
+      request: async (type, args) => {
+        if (type === 'vault_unwrap_and_install') {
+          throw new Error('simulated worker unwrap failure');
+        }
+        return tabA.request(type, args);
+      },
+    };
+    await assert.rejects(
+      () => pqcCloudLogin('h3_b', 'H3B-Pass-1!', {
+        origin: server.origin,
+        fetchFn: server.fetchFn,
+        kernelPort: failingUnwrapPort,
+        BroadcastChannel: hub.BroadcastChannel,
+        storage,
+        idleLockMs: 0,
+      }),
+      /simulated worker unwrap failure/,
+    );
+    assert.equal(tabA.getBundleSnapshot(), null, 'Additional High 3: Tab A prior h3_a custody MUST be wiped even when unwrap throws!');
+    assert.equal(tabB.getBundleSnapshot(), null, 'Additional High 3: Tab B prior h3_a custody MUST be wiped even when unwrap throws!');
+    assert.ok(
+      tabBSync.some(e => e.type === 'vault-session-replaced' && e.user_id === regB.user_id),
+      'Additional High 3: vault-session-replaced MUST be broadcast immediately after HTTP 200!',
+    );
+
+    // M4: Password change where Worker `vault_commit_staged` REJECTS -> MUST STILL broadcast
+    // `vault-session-rotated` AND invoke `onSessionRotated`!
+    const rotCallbacks = [];
+    tabBSync.length = 0;
+    const failingCommitPort = {
+      request: async (type, args) => {
+        if (type === 'vault_commit_staged') {
+          throw new Error('simulated worker commit rejection');
+        }
+        return tabA.request(type, args);
+      },
+    };
+    await assert.rejects(
+      () => pqcChangePassword('h3_b', 'H3B-Pass-1!', 'H3B-Pass-2!', {
+        origin: server.origin,
+        fetchFn: server.fetchFn,
+        kernelPort: failingCommitPort,
+        BroadcastChannel: hub.BroadcastChannel,
+        storage,
+        idleLockMs: 0,
+        onSessionRotated: ev => rotCallbacks.push(ev),
+      }),
+      /simulated worker commit rejection/,
+    );
+    assert.ok(
+      tabBSync.some(e => e.type === 'vault-session-rotated' && e.user_id === regB.user_id),
+      'M4: change_password MUST broadcast vault-session-rotated even when Worker commit rejects!',
+    );
+    assert.equal(rotCallbacks.length, 1, 'M4: onSessionRotated MUST still run when Worker commit rejects!');
+    assert.equal(rotCallbacks[0].op, 'change_password');
+
+    // M4: Identity rotation where Worker stage expired (`missing_or_expired_stage`) -> MUST STILL
+    // broadcast `vault-session-rotated` AND invoke `onSessionRotated`!
+    rotCallbacks.length = 0;
+    tabBSync.length = 0;
+    const expiredStagePort = {
+      request: async (type, args) => {
+        if (type === 'vault_commit_staged') {
+          return { unlocked: false, workerAck: false, reason: 'missing_or_expired_stage' };
+        }
+        return tabA.request(type, args);
+      },
+    };
+    const rotRes = await pqcRotateIdentity('h3_b', 'H3B-Pass-2!', regB.recovery_key_display, {
+      origin: server.origin,
+      fetchFn: server.fetchFn,
+      kernelPort: expiredStagePort,
+      BroadcastChannel: hub.BroadcastChannel,
+      storage,
+      idleLockMs: 0,
+      onSessionRotated: ev => rotCallbacks.push(ev),
+    });
+    assert.equal(rotRes.vault.unlocked, false);
+    assert.equal(rotRes.vault.reason, 'missing_or_expired_stage');
+    assert.ok(
+      tabBSync.some(e => e.type === 'vault-session-rotated' && e.user_id === regB.user_id),
+      'M4: rotate_identity MUST broadcast vault-session-rotated even on expired stage!',
+    );
+    assert.equal(rotCallbacks.length, 1, 'M4: onSessionRotated MUST run on expired stage!');
+    assert.equal(rotCallbacks[0].op, 'rotate_identity');
+  } finally {
+    tabA.close();
+    tabB.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 18. Wave C Round 3: M3-client (seed.mjs ambiguous failure + modal requireAck) & M6-client (duplicate JWKS keys)
+// ---------------------------------------------------------------------------
+test('M3-client preserves recovery key on ambiguous failure and modal rejects forced close; M6-client rejects duplicate JWKS keys', async () => {
+  const mod = await loadPqcAuth();
+  const server = createMockCloudAuthServer(mod);
+  const tmpDir = await mkdtemp(join(tmpdir(), 'os-seed-m3-'));
+  try {
+    // M3a: Ambiguous network error AFTER onBeforeCommit wrote & fsynced recovery key -> MUST NOT unlink!
+    const ambigOut = join(tmpDir, 'recovery-ambig.txt');
+    await assert.rejects(
+      () => seedAuthenticate({
+        origin: server.origin,
+        bootstrapSecret: server.expectedBootstrapSecret,
+        rootPassword: 'Seed-Ambiguous-Pass-1!',
+        recoveryOut: ambigOut,
+        fetchFn: async (url, init = {}) => {
+          const path = new URL(url, server.origin).pathname;
+          if (path === '/api/cloud-auth/bootstrap-root') {
+            throw new TypeError('network response lost after server commit');
+          }
+          return server.fetchFn(url, init);
+        },
+        log: () => {},
+      }),
+      /network response lost/,
+    );
+    const preserved = await readFile(ambigOut, 'utf8');
+    assert.ok(preserved.trim().length > 20, 'M3: recovery key file MUST be preserved on ambiguous network failure!');
+
+    // M3b: Explicit HTTP 401 rejection -> safe to unlink recovery key file!
+    const rejectOut = join(tmpDir, 'recovery-401.txt');
+    await assert.rejects(
+      () => seedAuthenticate({
+        origin: server.origin,
+        bootstrapSecret: 'wrong-bootstrap-secret',
+        rootPassword: 'Seed-Rejected-Pass-1!',
+        recoveryOut: rejectOut,
+        fetchFn: server.fetchFn,
+        log: () => {},
+      }),
+      err => err?.status === 401,
+    );
+    await assert.rejects(
+      () => stat(rejectOut),
+      { code: 'ENOENT' },
+      'M3: explicit 4xx rejection proves root was not bootstrapped so file may be unlinked',
+    );
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+
+  // M3c: `showOneTimeSecretDialog({ requireAck: true })` MUST NOT resolve on Escape, forced close(),
+  // or `dismissOneTimeSecretDialogs()`!
+  const origDocument = globalThis.document;
+  const created = [];
+  const makeEl = tag => {
+    const el = {
+      tagName: tag.toUpperCase(),
+      dataset: {},
+      style: {},
+      children: [],
+      textContent: '',
+      open: false,
+      isConnected: false,
+      checked: false,
+      disabled: false,
+      listeners: {},
+      setAttribute() {},
+      append(...kids) { this.children.push(...kids); },
+      appendChild(k) { this.children.push(k); k.isConnected = true; return k; },
+      addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); },
+      dispatchEvent(ev) {
+        for (const fn of this.listeners[ev.type] || []) fn(ev);
+        return !ev.defaultPrevented;
+      },
+      querySelectorAll(sel) {
+        const res = [];
+        const walk = n => {
+          if (sel === '[data-pqc-secret-modal]' && n.dataset?.pqcSecretModal) res.push(n);
+          if (sel === '[data-pqc-secret-value]' && n.dataset?.pqcSecretValue) res.push(n);
+          for (const c of n.children || []) walk(c);
+        };
+        walk(this);
+        return res;
+      },
+      show() { this.open = true; },
+      showModal() { this.open = true; },
+      close() {
+        this.open = false;
+        this.dispatchEvent({ type: 'close', defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } });
+      },
+      remove() {
+        this.isConnected = false;
+        const idx = body.children.indexOf(this);
+        if (idx >= 0) body.children.splice(idx, 1);
+      },
+    };
+    created.push(el);
+    return el;
+  };
+  const body = makeEl('body');
+  globalThis.document = {
+    body,
+    createElement: makeEl,
+    querySelectorAll: sel => body.querySelectorAll(sel),
+  };
+  try {
+    let settled = false;
+    const ackPromise = showOneTimeSecretDialog({
+      kind: 'root-recovery-key',
+      title: 'Root Recovery Key',
+      subtitle: 'Save it',
+      secretText: 'RK-MUST-ACK-1234',
+      filename: 'rk.txt',
+      requireAck: true,
+    });
+    ackPromise.then(() => { settled = true; }, () => { settled = true; });
+    const dialog = body.children[0];
+    // Escape (`cancel`) MUST be prevented and NOT resolve.
+    const cancelEv = { type: 'cancel', defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+    dialog.dispatchEvent(cancelEv);
+    assert.equal(cancelEv.defaultPrevented, true, 'M3: cancel/Escape must be prevented on requireAck modal');
+    // Forced `dialog.close()` while connected MUST re-open dialog and NOT settle!
+    dialog.close();
+    assert.equal(dialog.open, true, 'M3: forced close() on requireAck modal must re-open dialog');
+    await Promise.resolve();
+    assert.equal(settled, false, 'M3: forced close() must NOT resolve requireAck promise');
+    // Forced dismissal (`dismissOneTimeSecretDialogs`) MUST REJECT (NEVER resolve!).
+    dismissOneTimeSecretDialogs();
+    await assert.rejects(
+      () => ackPromise,
+      err => err?.code === 'SECRET_ACK_ABORTED',
+      'M3: forced dismissal of requireAck modal MUST reject, never resolve!',
+    );
+
+    // Explicit checkbox + Continue click DOES resolve!
+    created.length = 0;
+    const ackPromise2 = showOneTimeSecretDialog({
+      kind: 'root-recovery-key',
+      title: 'Root Recovery Key',
+      subtitle: 'Save it',
+      secretText: 'RK-MUST-ACK-5678',
+      filename: 'rk.txt',
+      requireAck: true,
+    });
+    const checkbox = created.find(e => e.dataset.pqcSecretAck === '1');
+    const closeBtn = created.find(e => e.dataset.pqcSecretClose === '1');
+    assert.equal(closeBtn.disabled, true);
+    checkbox.checked = true;
+    checkbox.dispatchEvent({ type: 'change' });
+    assert.equal(closeBtn.disabled, false);
+    closeBtn.onclick();
+    await ackPromise2;
+  } finally {
+    globalThis.document = origDocument;
+  }
+
+  // M6-client: Extract and execute `findDuplicateJsonObjectKey` from `web/gui/settings/settings.js`!
+  const settingsJsSrc = await readFile(join(REPO_ROOT, 'web/gui/settings/settings.js'), 'utf8');
+  const fnMatch = settingsJsSrc.match(/function findDuplicateJsonObjectKey\(raw\) \{[\s\S]*?\n  \}/);
+  assert.ok(fnMatch, 'settings.js must define findDuplicateJsonObjectKey');
+  const findDup = new Function(`${fnMatch[0]}\nreturn findDuplicateJsonObjectKey;`)();
+  assert.equal(findDup('{"keys":[{"kty":"AKP","alg":"ML-DSA-87","pub":"abc"}]}'), null);
+  assert.equal(findDup('{"keys":[{"kty":"AKP","alg":"ML-DSA-87","alg":"RS256"}]}'), 'alg');
+  assert.equal(findDup('{"keys":[],"keys":[]}'), 'keys');
+  assert.equal(findDup('{"keys":[{"alg":"ML-DSA-87","\\u0061lg":"RS256"}]}'), 'alg');
+});
+
+

@@ -9,6 +9,7 @@ import { inspectFaststart } from '../faststart.mjs';
 import { uploadFile, Cancelled } from '../upload.mjs';
 import { savedSourceStore } from '../kernel/source-registry.js';
 import { isStrictVolatileMode } from '../pqc-auth-client.js';
+import { dismissOneTimeSecretDialogs } from '../pqc-bootstrap-modal.js';
 
 const FILES_SAVED_KEY = 'os-files';
 const SEAT_ID = 'seat0';
@@ -58,6 +59,7 @@ export function installDesktopCompatBridge({
   onCreateSaKey,
   onFinalizeSaKey,
   onVaultAction,
+  onLoginChanged,
 } = {}) {
   let callbacks = {};
   let port = null;
@@ -1480,6 +1482,10 @@ export function installDesktopCompatBridge({
       syncSettingsPreferences(readHostPreferences());
     });
     window.addEventListener('os:login-changed', () => {
+      // Codex H1: Never allow a displayed SA private key or recovery secret dialog to survive
+      // a local UID switch (whether triggered by greeter switch, rebind, or cross-window sync).
+      dismissOneTimeSecretDialogs();
+      try { onLoginChanged?.(); } catch {}
       loginChangeEpoch++;
       savedHandles.clear();
       savedHandlesOwner = null;
@@ -1664,6 +1670,10 @@ export function installDesktopCompatBridge({
         const hadTerminal = Boolean(info?.hadTerminal);
         void (async () => {
           if (uidChanged) {
+            // Codex H1: Immediately dismiss any displayed one-time SA private key dialog and purge
+            // pending host SA keys BEFORE refreshing Settings or relaunching the new UID's apps!
+            dismissOneTimeSecretDialogs();
+            try { onLoginChanged?.(); } catch {}
             try { sessionStorage.removeItem(FILES_SAVED_KEY); } catch {}
             // `gui_greeter_switch_user` / `login_refresh` has already rotated the kernel login
             // session before emitting `gui-session-rebind`; notify page UI listeners without

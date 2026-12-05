@@ -142,7 +142,7 @@ fn admin_password(ctx: &SuiteContext<'_>) -> Result<String> {
         };
         if let Some(common_git) = resolved.parent().and_then(|p| p.parent())
             && let Some(main_root) = common_git.parent()
-            && let Ok(pw) = common::root_password(main_root)
+            && let Ok(pw) = common::root_password_for_url(main_root, ctx.base_url)
         {
             return Ok(pw);
         }

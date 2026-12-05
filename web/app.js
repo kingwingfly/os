@@ -22,6 +22,7 @@ import {
   restoreVaultOnReload,
   setStrictVolatileMode,
   isStrictVolatileMode,
+  handleVaultSessionInvalidatedEvent,
 } from './pqc-auth-client.js';
 import { promptRootBootstrapCredentials, showOneTimeSecretDialog, dismissOneTimeSecretDialogs } from './pqc-bootstrap-modal.js';
 import { installConsoleSharing } from './console-sharing.js';
@@ -44,6 +45,10 @@ const desktopBridge = installDesktopCompatBridge({
   onCreateSaKey: (action, ctx) => handleCreateSaKey(action, ctx),
   onFinalizeSaKey: (action, ctx) => handleFinalizeSaKey(action, ctx),
   onVaultAction: action => handleVaultAction(action),
+  onLoginChanged: () => {
+    purgeAllPendingSaKeys();
+    dismissOneTimeSecretDialogs();
+  },
 });
 
 const DEFAULT_CONFIG = {
@@ -372,10 +377,16 @@ async function handleVaultAction(action) {
   if (op === 'set_strict_volatile') {
     const res = await setStrictVolatileMode(Boolean(action?.enabled), { origin, kernelPort: port });
     if (res.strict_volatile) {
-      // Codex H6: Never display a success notice if server unlock-share deletion or Worker ack failed!
+      // Codex H6: Never display a success notice if server unlock-share deletion,
+      // local IndexedDB wipe, or Worker acknowledgement failed!
       if (res.serverCleared === false) {
         throw new Error(
-          `Strict volatile-only mode enabled locally and IndexedDB wiped, but deleting the server unlock share failed (${res.serverError || 'request failed'}). Retry or lock vault once online.`,
+          `Strict volatile-only mode enabled, but deleting the server unlock share failed (${res.serverError || 'request failed'}). Retry or lock vault once online.`,
+        );
+      }
+      if (res.localCleared === false || res.idbCleared === false) {
+        throw new Error(
+          `Strict volatile-only mode enabled, but wiping local IndexedDB failed (${res.localError || res.idbError || 'IndexedDB wipe failed'}). Clear site data or retry.`,
         );
       }
       if (res.workerAck === false) {
@@ -799,16 +810,23 @@ function installDesktopActionBridge() {
     dismissOneTimeSecretDialogs();
     void pqcLockVault({ origin: location.origin, kernelPort: port, clearServerShare: false }).catch(() => {});
   });
-  port.on('vault-session-invalidated', () => {
-    // Codex M4 + Additional High 3: Sibling tab rotated, replaced, or logged out the Cloud session ->
-    // close displayed secret dialogs, update page state, and guarantee sibling kernel credentials are detached.
-    purgeAllPendingSaKeys();
-    dismissOneTimeSecretDialogs();
-    cloudSignedIn = false;
-    desktopBridge.mediaBroker.setCloudSignedIn(false);
-    void cloudSignOutKernel().catch(() => ({ signed_in: false })).then(detached => {
-      window.dispatchEvent(new CustomEvent('os:cloud-changed', { detail: detached }));
-      changed();
+  port.on('vault-session-invalidated', info => {
+    // Codex New High 1 + M4 + Additional High 3: Sibling tab rotated, replaced, or logged out
+    // the Cloud session -> close displayed secret dialogs, update page state, and detach local
+    // kernel credentials WITHOUT rebroadcasting `vault-logout` back onto BroadcastChannel!
+    void handleVaultSessionInvalidatedEvent(info, {
+      purgeAllPendingSaKeys,
+      dismissOneTimeSecretDialogs,
+      setCloudSignedIn: val => {
+        cloudSignedIn = Boolean(val);
+        desktopBridge.mediaBroker.setCloudSignedIn(cloudSignedIn);
+      },
+      cloudStatus,
+      cloudSignOutKernel,
+      dispatchCloudChanged: detached => {
+        window.dispatchEvent(new CustomEvent('os:cloud-changed', { detail: detached }));
+      },
+      onChanged: () => changed(),
     });
   });
   const reply = (id, payload) => port.request('gui_desktop_action_reply', { id, reply: payload }).catch(() => {});

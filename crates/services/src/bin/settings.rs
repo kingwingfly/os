@@ -1236,7 +1236,12 @@ impl SettingsApp {
                                                         p.org_slug, p.sa_id
                                                     );
                                                     let (status, resp_body) =
-                                                        invoke_cloud_ctl("POST", &path, Some(req_body));
+                                                        invoke_cloud_ctl_with_expected_account(
+                                                            "POST",
+                                                            &path,
+                                                            Some(req_body),
+                                                            Some(&p.binding.ctl_identity),
+                                                        );
                                                     if (200..300).contains(&status) {
                                                         (true, None)
                                                     } else {
@@ -1408,8 +1413,47 @@ impl SettingsApp {
     }
 }
 
+fn build_cloud_ctl_ioctl_arg(
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    expected_account: Option<&os_services::settings::CloudCtlIdentity>,
+) -> Result<Value, String> {
+    use abi::sysroot::CloudApiIoctlReq;
+    let req = CloudApiIoctlReq {
+        method: method.to_owned(),
+        path: path.to_owned(),
+        body,
+    };
+    let mut arg = serde_json::to_value(req).map_err(|e| e.to_string())?;
+    if let Some(expected) = expected_account
+        && let Some(obj) = arg.as_object_mut()
+    {
+        // Codex H1: Pass expected initiating Cloud account snapshot via `/dev/cloud-ctl` headers
+        // so `crates/client-kernel/src/cloud_session.rs` verifies them atomically under lock
+        // before forwarding upstream (returning HTTP 409 `cloud_account_changed` on mismatch).
+        obj.insert(
+            "headers".into(),
+            json!({
+                "X-Cloud-Expected-Uid": expected.uid.to_string(),
+                "X-Cloud-Expected-User": expected.username,
+            }),
+        );
+    }
+    Ok(arg)
+}
+
 fn invoke_cloud_ctl(method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
-    use abi::sysroot::{CLOUD_CTL_DEVICE, CLOUD_CTL_IOCTL, CloudApiIoctlReq, CloudApiIoctlResp};
+    invoke_cloud_ctl_with_expected_account(method, path, body, None)
+}
+
+fn invoke_cloud_ctl_with_expected_account(
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    expected_account: Option<&os_services::settings::CloudCtlIdentity>,
+) -> (u16, Value) {
+    use abi::sysroot::{CLOUD_CTL_DEVICE, CLOUD_CTL_IOCTL, CloudApiIoctlResp};
     let open_reply = match os_posix::batch(&[abi::Call::Open {
         path: CLOUD_CTL_DEVICE.into(),
         flags: abi::O_RDWR,
@@ -1435,13 +1479,7 @@ fn invoke_cloud_ctl(method: &str, path: &str, body: Option<Value>) -> (u16, Valu
         return (500, json!({ "error": "cloud-ctl returned no fd" }));
     };
     let fd = fd as u32;
-    let req = CloudApiIoctlReq {
-        method: method.to_owned(),
-        path: path.to_owned(),
-        body,
-    };
-    let ioctl_res = serde_json::to_value(req)
-        .map_err(|e| e.to_string())
+    let ioctl_res = build_cloud_ctl_ioctl_arg(method, path, body, expected_account)
         .and_then(|arg| {
             os_posix::batch(&[abi::Call::Ioctl {
                 fd: fd.into(),
@@ -1874,5 +1912,33 @@ fn main() {
     if let Err(err) = run() {
         eprintln!("settings: {}", err.text());
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cloud_ctl_ioctl_arg_includes_expected_account_headers_for_sa_key_binding() {
+        let id = os_services::settings::CloudCtlIdentity {
+            uid: 1042,
+            username: "alice".into(),
+        };
+        let arg = build_cloud_ctl_ioctl_arg(
+            "POST",
+            "/api/cloud/orgs/acme/service-accounts/ci/keys",
+            Some(json!({ "public_jwk": { "kty": "AKP" } })),
+            Some(&id),
+        )
+        .expect("build ioctl arg");
+        assert_eq!(arg["method"], "POST");
+        assert_eq!(arg["path"], "/api/cloud/orgs/acme/service-accounts/ci/keys");
+        assert_eq!(arg["headers"]["X-Cloud-Expected-Uid"], "1042");
+        assert_eq!(arg["headers"]["X-Cloud-Expected-User"], "alice");
+
+        let plain = build_cloud_ctl_ioctl_arg("GET", "/api/cloud/context", None, None)
+            .expect("build plain ioctl arg");
+        assert!(plain.get("headers").is_none());
     }
 }
