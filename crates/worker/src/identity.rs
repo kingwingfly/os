@@ -4794,6 +4794,10 @@ mod security_tests {
             upsert_db.session(&legacy_u_key).is_none(),
             "db.rs:2425: unattributed legacy cookie MUST fail closed after oidc.provider.upsert rotation"
         );
+        assert!(
+            !crate::creds::cred_ns_alive(&upsert_db, &format!("session.{legacy_u_key}"), now),
+            "creds.rs:603: cred_ns_alive MUST fail closed on an orphaned OIDC session rejected by oidc_session_revoked"
+        );
         let (_, explicit_oidc_tok) = auth::issue(&mut upsert_db, None, 52);
         let explicit_oidc_key = auth::token_hash(&explicit_oidc_tok);
         record_session_auth_meta(
@@ -4804,9 +4808,19 @@ mod security_tests {
             Some("org:default"),
         );
         assert_eq!(auth::identity(&upsert_db, Some(&explicit_oidc_key)).id, 52);
+        assert!(crate::creds::cred_ns_alive(
+            &upsert_db,
+            &format!("session.{explicit_oidc_key}"),
+            now
+        ));
         let (_, explicit_pqc_tok) = auth::issue(&mut upsert_db, None, 52);
         let explicit_pqc_key = auth::token_hash(&explicit_pqc_tok);
         record_session_auth_meta(&mut upsert_db, &explicit_pqc_key, "pqc", None, None);
         assert_eq!(auth::identity(&upsert_db, Some(&explicit_pqc_key)).id, 52);
+        assert!(crate::creds::cred_ns_alive(
+            &upsert_db,
+            &format!("session.{explicit_pqc_key}"),
+            now
+        ));
     }
 }

@@ -593,17 +593,11 @@ impl Db {
 /// Shared liveness check for `session.*` and `node.*` credential namespaces.
 /// Explicitly rejects `bootstrap`, `guest.*`, `anonymous`, `jobs`, and malformed namespaces.
 pub(crate) fn cred_ns_alive(db: &Db, ns: &str, now: u64) -> bool {
-    #[derive(Deserialize)]
-    struct Exists {
-        #[serde(rename = "n")]
-        _n: u8,
-    }
     if let Some(sess_key) = ns.strip_prefix("session.") {
-        !db.rows::<Exists>(
-            "SELECT 1 AS n FROM sessions WHERE key = ? AND expires > ?",
-            vec![text(sess_key), int(now)],
-        )
-        .is_empty()
+        // Codex Additional High 4: Validate through `db.session(sess_key)` (which enforces
+        // `oidc_session_revoked`) instead of reading the raw `sessions` table, so process
+        // credentials derived from an orphaned/revoked OIDC session fail closed too!
+        db.session(sess_key).is_some_and(|s| s.expires > now)
     } else if let Some(enroll_id) = ns.strip_prefix("node.") {
         abi::auth_v2::valid_id(enroll_id)
     } else if let Some(sa_org) = ns.strip_prefix("sa.") {

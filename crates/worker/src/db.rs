@@ -46,7 +46,7 @@ const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS personal_access_tokens(id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, uid INTEGER NOT NULL, label TEXT NOT NULL DEFAULT '', scope_json TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER, revoked INTEGER NOT NULL DEFAULT 0)",
     "CREATE INDEX IF NOT EXISTS pat_uid ON personal_access_tokens(uid)",
     "CREATE TABLE IF NOT EXISTS unix_groups(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)",
-    "CREATE TABLE IF NOT EXISTS sessions(key TEXT PRIMARY KEY, uid INTEGER NOT NULL, expires INTEGER NOT NULL, sudo_until INTEGER NOT NULL, unlock_share TEXT, oidc_provider_id TEXT, strict_volatile INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS sessions(key TEXT PRIMARY KEY, uid INTEGER NOT NULL, expires INTEGER NOT NULL, sudo_until INTEGER NOT NULL, unlock_share TEXT, oidc_provider_id TEXT, strict_volatile INTEGER NOT NULL DEFAULT 0, strict_volatile_ver INTEGER NOT NULL DEFAULT 0)",
     // Names, and the inodes they name: hard links are names of one inode. The root's parent is
     // the empty string, so that it is nobody's child.
     "CREATE TABLE IF NOT EXISTS nodes(path TEXT PRIMARY KEY, parent TEXT NOT NULL, ino INTEGER NOT NULL)",
@@ -240,6 +240,7 @@ pub fn create(sql: &SqlStorage) -> Result<()> {
     ensure_column(sql, "sessions", "unlock_share", "TEXT")?;
     ensure_column(sql, "sessions", "oidc_provider_id", "TEXT")?;
     ensure_column(sql, "sessions", "strict_volatile", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(sql, "sessions", "strict_volatile_ver", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column(sql, "user_pqc_keys", "recovery_salt_b64", "TEXT")?;
     crate::provider_policy::create(sql)?;
     crate::cloudfs::schema(sql)?;
@@ -2497,24 +2498,32 @@ impl Db {
             .is_empty()
     }
 
-    pub fn session_strict_volatile(&self, key: &str) -> bool {
+    pub fn session_strict_volatile_state(&self, key: &str) -> (bool, u64) {
         #[derive(Deserialize)]
         struct FlagRow {
             strict_volatile: u8,
+            strict_volatile_ver: u64,
         }
         self.rows::<FlagRow>(
-            "SELECT strict_volatile FROM sessions WHERE key = ?",
+            "SELECT strict_volatile, strict_volatile_ver FROM sessions WHERE key = ?",
             vec![text(key)],
         )
         .pop()
-        .is_some_and(|r| r.strict_volatile != 0)
+        .map(|r| (r.strict_volatile != 0, r.strict_volatile_ver))
+        .unwrap_or((false, 0))
     }
 
-    pub fn set_session_strict_volatile(&mut self, key: &str, strict: bool) {
+    #[cfg(test)]
+    pub fn session_strict_volatile(&self, key: &str) -> bool {
+        self.session_strict_volatile_state(key).0
+    }
+
+    pub fn set_session_strict_volatile(&mut self, key: &str, strict: bool) -> u64 {
         self.run(
-            "UPDATE sessions SET strict_volatile = ? WHERE key = ?",
+            "UPDATE sessions SET strict_volatile = ?, strict_volatile_ver = strict_volatile_ver + 1 WHERE key = ?",
             vec![int(u8::from(strict)), text(key)],
         );
+        self.session_strict_volatile_state(key).1
     }
 
     pub fn session_unlock_share(&self, key: &str, now: u64) -> Option<String> {

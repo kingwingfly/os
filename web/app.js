@@ -337,7 +337,21 @@ async function handleFinalizeSaKey(action, ctx = {}) {
 }
 
 async function handleSessionRotated({ detachOnly = false, expectedUserId = null, response = null } = {}) {
-  const st = await cloudStatus().catch(() => null);
+  let st;
+  try {
+    st = await cloudStatus();
+  } catch (err) {
+    // Codex M4: If reading kernel cloudStatus() fails, DO NOT silently skip detach & report
+    // refreshed credentials! Detach defensively and throw!
+    purgeAllPendingSaKeys();
+    dismissOneTimeSecretDialogs();
+    cloudSignedIn = false;
+    desktopBridge.mediaBroker.setCloudSignedIn(false);
+    const detached = await cloudSignOutKernel().catch(() => ({ signed_in: false }));
+    window.dispatchEvent(new CustomEvent('os:cloud-changed', { detail: detached }));
+    changed();
+    throw err;
+  }
   if (!st?.signed_in) return;
   if (detachOnly) {
     purgeAllPendingSaKeys();
@@ -518,6 +532,18 @@ async function cloudSignIn(username, password, scope, extraOpts = {}) {
   if (pendingCloudLogout) {
     await flushPendingCloudSignOut().catch(() => {});
   }
+  const port = kernelPort();
+  // Codex H5 + Bootstrap user-switch guard: Sample BOTH Worker `lockEpoch` and attached kernel
+  // `local_uid` at the VERY START of `cloudSignIn` (BEFORE any status/bootstrap awaits), so a
+  // sibling lock or local desktop switch during `pqcCloudStatus` or `pqcBootstrapRoot` prevents
+  // stale custody install and prevents attaching cloud credentials onto the next local desktop!
+  const [vaultBefore, kernelBefore] = await Promise.all([
+    port?.request?.('vault_status', {}).catch(() => null),
+    cloudStatus().catch(() => null),
+  ]);
+  const startLockEpoch = typeof vaultBefore?.lockEpoch === 'number' ? vaultBefore.lockEpoch : null;
+  const startLocalUid = typeof kernelBefore?.local_uid === 'number' ? kernelBefore.local_uid : null;
+
   const statusBefore = username === 'root'
     ? await pqcCloudStatus({ origin: location.origin }).catch(() => null)
     : null;
@@ -557,7 +583,8 @@ async function cloudSignIn(username, password, scope, extraOpts = {}) {
     };
     payload = await pqcBootstrapRoot(bootstrapSecret, rootPassword, {
       origin: location.origin,
-      kernelPort: kernelPort(),
+      kernelPort: port,
+      ...(startLockEpoch !== null ? { startLockEpoch } : {}),
       onRecoveryKeyCommitted: presentRootRecoveryKey,
     });
     if (payload?.recovery_key_display && !recoveryModalShown) {
@@ -569,9 +596,27 @@ async function cloudSignIn(username, password, scope, extraOpts = {}) {
   } else {
     payload = await pqcCloudLogin(username, password, {
       origin: location.origin,
-      kernelPort: kernelPort(),
+      kernelPort: port,
+      ...(startLockEpoch !== null ? { startLockEpoch } : {}),
       checkBootstrap: false,
     });
+  }
+  // Codex New High (Bootstrap user-switch guard): NEVER attach cloud credentials onto the kernel
+  // if a local desktop switch or vault lock interrupted bootstrap/login!
+  if (payload?.switchedOrLocked === true || payload?.recovery_key_suppressed === true) {
+    throw Object.assign(
+      new Error('Local session changed or vault locked during Cloud sign-in; aborted kernel credential attachment.'),
+      { errno: 'ECANCELED' },
+    );
+  }
+  if (startLocalUid !== null) {
+    const kernelNow = await cloudStatus().catch(() => null);
+    if (typeof kernelNow?.local_uid !== 'number' || kernelNow.local_uid !== startLocalUid) {
+      throw Object.assign(
+        new Error('Local user changed or became unavailable during Cloud sign-in; aborted kernel credential attachment.'),
+        { errno: 'ECANCELED' },
+      );
+    }
   }
   if (typeof payload?.uid !== 'number' || !Number.isInteger(payload.uid) || payload.uid < 0) {
     throw new Error('Cloud login response omitted authenticated numeric uid.');
@@ -856,9 +901,9 @@ function installDesktopActionBridge() {
     void pqcLockVault({ origin: location.origin, kernelPort: port, clearServerShare: false }).catch(() => {});
   });
   port.on('vault-session-invalidated', info => {
-    // Codex New High 1 + M4 + Additional High 3: Sibling tab rotated, replaced, or logged out
-    // the Cloud session -> close displayed secret dialogs, update page state, and detach local
-    // kernel credentials WITHOUT rebroadcasting `vault-logout` back onto BroadcastChannel!
+    // Codex New High 1 + H1 + M4 + Additional High 3: Sibling tab locked, rotated, replaced, or
+    // logged out the Cloud session -> close displayed secret dialogs, purge pending SA keys,
+    // update page state, and detach local kernel credentials WITHOUT rebroadcasting `vault-logout`!
     void handleVaultSessionInvalidatedEvent(info, {
       purgeAllPendingSaKeys,
       dismissOneTimeSecretDialogs,
@@ -874,6 +919,26 @@ function installDesktopActionBridge() {
       onChanged: () => changed(),
     });
   });
+  // Codex H1: Also listen directly on `BroadcastChannel('os-vault-sync')` on the page thread so
+  // any sibling `vault-locked` / `vault-logout` / `vault-session-rotated` / `vault-session-replaced`
+  // synchronously purges `pendingSaKeys` and dismisses secret dialogs immediately!
+  if (typeof BroadcastChannel === 'function') {
+    try {
+      const pageVaultSync = new BroadcastChannel('os-vault-sync');
+      pageVaultSync.onmessage = event => {
+        const t = event?.data?.type;
+        if (
+          t === 'vault-locked'
+          || t === 'vault-logout'
+          || t === 'vault-session-rotated'
+          || t === 'vault-session-replaced'
+        ) {
+          purgeAllPendingSaKeys();
+          dismissOneTimeSecretDialogs();
+        }
+      };
+    } catch { /* BroadcastChannel unavailable */ }
+  }
   const reply = (id, payload) => port.request('gui_desktop_action_reply', { id, reply: payload }).catch(() => {});
   port.on('desktop-action-cancel', ({ id }) => {
     const cancel = activeDesktopCancels.get(id);

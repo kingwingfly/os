@@ -60,11 +60,24 @@ export function createKernelRemoteSyncHandler({
   notifyPage = () => {},
 } = {}) {
   return msg => {
+    if (!msg) return Promise.resolve({ detached: false });
+    if (msg.type === 'vault-locked') {
+      // Codex H1: Propagate sibling vault-lock to the page immediately so any pending SA private
+      // keys are purged and secret dialogs are dismissed without detaching `/mnt/cloud`!
+      notifyPage({
+        type: 'vault-locked',
+        user_id: msg.user_id ?? msg.userId ?? null,
+        remote: true,
+        suppressBroadcast: true,
+        kernelDetached: false,
+        vaultLockedOnly: true,
+      });
+      return Promise.resolve({ detached: false, vaultLocked: true });
+    }
     if (
-      !msg
-      || (msg.type !== 'vault-session-rotated'
-        && msg.type !== 'vault-session-replaced'
-        && msg.type !== 'vault-logout')
+      msg.type !== 'vault-session-rotated'
+      && msg.type !== 'vault-session-replaced'
+      && msg.type !== 'vault-logout'
     ) {
       return Promise.resolve({ detached: false });
     }
@@ -862,7 +875,7 @@ export function createVaultHost(options = {}) {
     }
   }
 
-  async function persistReloadWrap(bundleSnapshot, meta, opCustodyEpoch, opPersistEpoch, { origin, headers, callerStrict, clearStrictVolatile = false } = {}) {
+  async function persistReloadWrap(bundleSnapshot, meta, opCustodyEpoch, opPersistEpoch, { origin, headers, callerStrict, clearStrictVolatile = false, expectedStrictVer = undefined } = {}) {
     const runOp = (async () => {
       if (strictVolatile || Boolean(callerStrict)) {
         const wipe = await wipeIdbResult();
@@ -883,24 +896,43 @@ export function createVaultHost(options = {}) {
 
       // H6 + Additional High 1: Explicitly mint a session-bound unlock_share ONLY when `!strictVolatile`.
       // If the server enforces session-level strict volatile mode (`409` + `code: 'strict_volatile_enabled'`),
-      // sync `strictVolatile = true`, wipe IDB, and keep the volatile RAM unlock without minting a share.
+      // FIRST verify authoritative `(user_id, key_version, ml_kem_1024_pk_b64, ml_dsa_87_pk_b64)` against
+      // `meta` (rejecting mismatched cookies as `share_metadata_mismatch`!), then sync `strictVolatile = true`,
+      // wipe IDB, and keep the volatile RAM unlock without minting a share.
       // Classify all other authoritative HTTP 4xx rejections explicitly as `share_auth_rejected` so unlock aborts!
       let shareResp;
       try {
+        const postBody = clearStrictVolatile && typeof expectedStrictVer === 'number'
+          ? { create: true, clear_strict_volatile: true, expected_strict_ver: expectedStrictVer }
+          : { create: true };
         shareResp = await workerFetchJson('/api/cloud-auth/unlock-share', {
           method: 'POST',
-          body: clearStrictVolatile ? { create: true, clear_strict_volatile: true } : { create: true },
+          body: postBody,
           origin,
           headers,
         });
       } catch (err) {
         if (err?.status === 409 && err?.body?.code === 'strict_volatile_enabled') {
+          const b = err.body;
+          if (
+            b.user_id !== meta.userId
+            || Number(b.key_version) !== Number(meta.keyVersion)
+            || b.ml_kem_1024_pk_b64 !== meta.mlKem1024PkB64
+            || b.ml_dsa_87_pk_b64 !== meta.mlDsa87PkB64
+          ) {
+            throw makeVaultError(
+              'share_metadata_mismatch',
+              'Server strict-volatile 409 identity does not match vault bundle (Additional High 1).',
+              { status: err.status, body: err.body },
+            );
+          }
           strictVolatile = true;
           persistEpoch += 1;
           const wipe = await wipeIdbResult();
           return {
             persisted: false,
             reason: 'strict_volatile',
+            ...(typeof b.strict_volatile_ver === 'number' ? { strict_volatile_ver: b.strict_volatile_ver } : {}),
             localCleared: wipe.localCleared,
             ...(wipe.localError ? { localError: wipe.localError } : {}),
           };
@@ -1620,6 +1652,7 @@ export function createVaultHost(options = {}) {
                 headers: args.headers,
                 callerStrict: args.strictVolatile,
                 clearStrictVolatile: Boolean(args.clearStrictVolatile),
+                expectedStrictVer: typeof args.expectedStrictVer === 'number' ? args.expectedStrictVer : undefined,
               });
               wrapMeta = wrapRes;
               reloadPersisted = Boolean(wrapRes?.persisted);
@@ -1660,6 +1693,7 @@ export function createVaultHost(options = {}) {
             workerAck: true,
             reload_persisted: reloadPersisted,
             ...(reloadReason ? { reload_reason: reloadReason } : {}),
+            ...(typeof wrapMeta?.strict_volatile_ver === 'number' ? { strict_volatile_ver: wrapMeta.strict_volatile_ver } : {}),
             ...(wrapMeta?.serverCleared === false ? { serverCleared: false, serverError: wrapMeta.serverError } : {}),
             ...(wrapMeta?.localCleared === false ? { localCleared: false, localError: wrapMeta.localError } : {}),
           };
@@ -1744,6 +1778,7 @@ export function createVaultHost(options = {}) {
                 headers: args.headers,
                 callerStrict: args.strictVolatile,
                 clearStrictVolatile: Boolean(args.clearStrictVolatile),
+                expectedStrictVer: typeof args.expectedStrictVer === 'number' ? args.expectedStrictVer : undefined,
               });
               wrapMeta = wrapRes;
               reloadPersisted = Boolean(wrapRes?.persisted);
@@ -1778,6 +1813,7 @@ export function createVaultHost(options = {}) {
             workerAck: true,
             reload_persisted: reloadPersisted,
             ...(reloadReason ? { reload_reason: reloadReason } : {}),
+            ...(typeof wrapMeta?.strict_volatile_ver === 'number' ? { strict_volatile_ver: wrapMeta.strict_volatile_ver } : {}),
             ...(wrapMeta?.serverCleared === false ? { serverCleared: false, serverError: wrapMeta.serverError } : {}),
             ...(wrapMeta?.localCleared === false ? { localCleared: false, localError: wrapMeta.localError } : {}),
           };

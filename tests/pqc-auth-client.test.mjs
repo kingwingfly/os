@@ -316,6 +316,7 @@ function createMockCloudAuthServer(wasmMod, {
       username: user.username,
       unlock_share_b64: null,
       strict_volatile: false,
+      strict_volatile_ver: 0,
       auth_method: authMethod,
     };
     return currentSession;
@@ -614,19 +615,28 @@ function createMockCloudAuthServer(wasmMod, {
       if (parsedBody?.create !== true) {
         return makeResponse(400, { error: 'POST /unlock-share requires explicit {"create": true}' });
       }
+      const user = users.get(currentSession.username);
       if (currentSession.strict_volatile) {
-        if (parsedBody?.clear_strict_volatile === true) {
+        if (
+          parsedBody?.clear_strict_volatile === true
+          && parsedBody?.expected_strict_ver === currentSession.strict_volatile_ver
+        ) {
           currentSession.strict_volatile = false;
+          currentSession.strict_volatile_ver += 1;
         } else {
           return makeResponse(409, {
             error: 'Strict volatile-only mode is enabled for this session',
             code: 'strict_volatile_enabled',
             strict_volatile: true,
+            strict_volatile_ver: currentSession.strict_volatile_ver,
+            user_id: user.user_id,
+            key_version: user.key_version,
+            ml_kem_1024_pk_b64: user.ml_kem_1024_pk_b64,
+            ml_dsa_87_pk_b64: user.ml_dsa_87_pk_b64,
           });
         }
       }
       currentSession.unlock_share_b64 = encodeBase64Url(randomBytes(32));
-      const user = users.get(currentSession.username);
       const resp = {
         unlock_share_b64: currentSession.unlock_share_b64,
         session_id: currentSession.session_id,
@@ -634,6 +644,7 @@ function createMockCloudAuthServer(wasmMod, {
         key_version: user.key_version,
         ml_kem_1024_pk_b64: user.ml_kem_1024_pk_b64,
         ml_dsa_87_pk_b64: user.ml_dsa_87_pk_b64,
+        strict_volatile_ver: currentSession.strict_volatile_ver,
       };
       return makeResponse(200, typeof mutateUnlockShare === 'function' ? mutateUnlockShare('POST', resp) : resp);
     }
@@ -650,8 +661,21 @@ function createMockCloudAuthServer(wasmMod, {
         if (strictFlag === true) {
           currentSession.unlock_share_b64 = null;
           currentSession.strict_volatile = true;
+          currentSession.strict_volatile_ver += 1;
         } else if (strictFlag === false) {
+          if (
+            typeof parsedBody?.expected_strict_ver === 'number'
+            && parsedBody.expected_strict_ver !== currentSession.strict_volatile_ver
+          ) {
+            return makeResponse(409, {
+              error: 'Strict volatile version mismatch',
+              code: 'strict_volatile_version_mismatch',
+              strict_volatile: currentSession.strict_volatile,
+              strict_volatile_ver: currentSession.strict_volatile_ver,
+            });
+          }
           currentSession.strict_volatile = false;
+          currentSession.strict_volatile_ver += 1;
         } else {
           currentSession.unlock_share_b64 = null;
         }
@@ -660,6 +684,7 @@ function createMockCloudAuthServer(wasmMod, {
         ok: true,
         cleared: strictFlag !== false,
         strict_volatile: Boolean(currentSession?.strict_volatile),
+        strict_volatile_ver: currentSession?.strict_volatile_ver ?? 0,
       });
     }
 
@@ -4401,6 +4426,7 @@ test('Round-5 closure: no recovery key on thrown Errors, H5 lock during bootstra
     const bootRes = await bootP;
     assert.equal(recoveryCallbackInvoked, false, 'M3: local lock/switch during bootstrap MUST suppress onRecoveryKeyCommitted');
     assert.equal(bootRes.recovery_key_suppressed, true);
+    assert.equal(bootRes.switchedOrLocked, true, 'Bootstrap user-switch guard: must signal switchedOrLocked=true');
     assert.equal(bootRes.recovery_key_display, undefined, 'M3: recovery_key_display MUST be omitted when suppressed');
     assert.equal(bootRes.vault.unlocked, false);
     assert.equal(bootRes.vault.reason, 'stale_epoch');
@@ -4408,6 +4434,224 @@ test('Round-5 closure: no recovery key on thrown Errors, H5 lock during bootstra
     m3Port.close();
   }
 });
+
+// ---------------------------------------------------------------------------
+// 23. Wave C Final 8 Surgical Fixes: Sibling vault-locked purge, options.startLockEpoch, strict_volatile_ver, 409 identity check, M3 throw fail-closed, M4 app.js detach
+// ---------------------------------------------------------------------------
+test('Final 8 surgical fixes: sibling vault-locked purge, startLockEpoch, strict_volatile_ver, 409 identity check, M3 lock-throw suppression, app.js guards', async () => {
+  const mod = await loadPqcAuth();
+
+  // 1. Item 2 (H1): Sibling `vault-locked` notifies page (`vaultLockedOnly: true`) and purges pending
+  //    SA keys + dismisses dialogs WITHOUT detaching `/mnt/cloud`!
+  const pageNotifs = [];
+  let signOutCalls = 0;
+  let purged = 0;
+  let dismissed = 0;
+  const syncHandler = createKernelRemoteSyncHandler({
+    getCloudStatus: () => ({ signed_in: true, cloud_user: 'alice', cloud_uid: 1000 }),
+    cloudSignOut: async () => { signOutCalls += 1; },
+    notifyPage: info => {
+      pageNotifs.push(info);
+      void handleVaultSessionInvalidatedEvent(info, {
+        purgeAllPendingSaKeys: () => { purged += 1; },
+        dismissOneTimeSecretDialogs: () => { dismissed += 1; },
+        cloudSignOutKernel: async () => { signOutCalls += 1; },
+      });
+    },
+  });
+  const lockMsgRes = await syncHandler({ type: 'vault-locked', user_id: 'u-alice' });
+  assert.equal(lockMsgRes.vaultLocked, true);
+  assert.equal(lockMsgRes.detached, false);
+  assert.equal(pageNotifs.length, 1);
+  assert.equal(pageNotifs[0].vaultLockedOnly, true);
+  assert.equal(purged, 1, 'H1: sibling vault-locked must purge pendingSaKeys');
+  assert.equal(dismissed, 1, 'H1: sibling vault-locked must dismiss secret dialogs');
+  assert.equal(signOutCalls, 0, 'H1: sibling vault-locked must NOT detach /mnt/cloud');
+
+  // 2. Item 3 (H5): Caller-supplied `options.startLockEpoch` (sampled before desktop root status read)
+  //    prevents custody reinstall if a sibling locked before `pqcCloudLogin` started!
+  const server = createMockCloudAuthServer(mod);
+  const setupPort = createRealVaultKernelPort({ wasmModule: mod, fetchFn: server.fetchFn, idbFactory: createMockIdbFactory() });
+  const regA = await pqcCloudRegister('r6_alice', 'R6-Alice-1!', {
+    origin: server.origin,
+    fetchFn: server.fetchFn,
+    kernelPort: setupPort,
+    storage: createMockStorage(),
+    idleLockMs: 0,
+  });
+  const regB = await pqcCloudRegister('r6_bob', 'R6-Bob-1!', {
+    origin: server.origin,
+    fetchFn: server.fetchFn,
+    kernelPort: setupPort,
+    storage: createMockStorage(),
+    idleLockMs: 0,
+  });
+  setupPort.close();
+
+  const portA = createRealVaultKernelPort({ wasmModule: mod, fetchFn: server.fetchFn, idbFactory: createMockIdbFactory() });
+  try {
+    const startLockEpoch = portA.host.getLockEpoch();
+    // Sibling lock happens BEFORE `pqcCloudLogin` is even invoked (e.g. during app.js status check)!
+    await portA.request('vault_lock', { reason: 'lock', wipeIdb: true, broadcast: false });
+    const loginRes = await pqcCloudLogin('r6_alice', 'R6-Alice-1!', {
+      origin: server.origin,
+      fetchFn: server.fetchFn,
+      kernelPort: portA,
+      startLockEpoch,
+      storage: createMockStorage(),
+      idleLockMs: 0,
+    });
+    assert.equal(loginRes.vault.unlocked, false, 'H5: stale caller-supplied startLockEpoch must block reinstall');
+    assert.equal(loginRes.vault.reason, 'stale_epoch');
+    assert.equal(portA.getBundleSnapshot(), null);
+  } finally {
+    portA.close();
+  }
+
+  // 3. Item 4 & 5 (H6 monotonic `strict_volatile_ver` + Additional High 1 identity check on 409):
+  //    a) Enable strict volatile (ver=1), try stale opt-out with expected_strict_ver=0 -> 409,
+  //       server remains strict & ZERO share minted!
+  //    b) While server holds Bob's cookie (strict_volatile=true), Alice attempts `vault_unwrap_and_install`:
+  //       409 strict_volatile_enabled carries Bob's user_id != Alice's user_id -> MUST throw
+  //       `share_metadata_mismatch` and zeroize Worker custody!
+  const portH6 = createRealVaultKernelPort({ wasmModule: mod, fetchFn: server.fetchFn, idbFactory: createMockIdbFactory() });
+  try {
+    await pqcCloudLogin('r6_alice', 'R6-Alice-1!', {
+      origin: server.origin,
+      fetchFn: server.fetchFn,
+      kernelPort: portH6,
+      storage: createMockStorage(),
+      idleLockMs: 0,
+    });
+    const stAlice = await (await server.fetchFn(`${server.origin}/api/cloud-auth/status`)).json();
+    const chAlice = await (await server.fetchFn(`${server.origin}/api/cloud-auth/challenge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'r6_alice', purpose: 'login' }),
+    })).json();
+
+    const s1 = await setStrictVolatileMode(true, {
+      origin: server.origin,
+      fetchFn: server.fetchFn,
+      kernelPort: portH6,
+      storage: createMockStorage(),
+    });
+    assert.equal(s1.strict_volatile_ver, 1);
+
+    // Delayed retry of an older opt-out (`expectedStrictVer: 0`) CANNOT clear ver=1!
+    const staleOptOut = await portH6.request('vault_unwrap_and_install', {
+      password: 'R6-Alice-1!',
+      userId: stAlice.user_id,
+      kdfParamsJson: JSON.stringify(chAlice.kdf),
+      pwWrappedJson: JSON.stringify(stAlice.pw_wrapped_keys),
+      keyVersion: stAlice.key_version,
+      expectedKemPkB64: stAlice.ml_kem_1024_pk_b64,
+      expectedDsaPkB64: stAlice.ml_dsa_87_pk_b64,
+      persistReload: true,
+      strictVolatile: false,
+      clearStrictVolatile: true,
+      expectedStrictVer: 0,
+      origin: server.origin,
+    });
+    // Server rejected stale ver=0 with 409 (carrying Alice's matching identity), so strict mode stays ON!
+    assert.equal(staleOptOut.reload_persisted, false);
+    assert.equal(server.getStrictVolatile(), true, 'H6: delayed opt-out with stale strict_volatile_ver MUST NOT clear strict mode');
+    assert.equal(server.getUnlockShare(), null);
+
+    // Now switch server cookie to Bob and enable strict mode on Bob's session!
+    await pqcCloudLogin('r6_bob', 'R6-Bob-1!', {
+      origin: server.origin,
+      fetchFn: server.fetchFn,
+      storage: createMockStorage(),
+      idleLockMs: 0,
+    });
+    await setStrictVolatileMode(true, {
+      origin: server.origin,
+      fetchFn: server.fetchFn,
+      storage: createMockStorage(),
+    });
+    // Now Alice's Worker (holding Alice's custody before receiving invalidation) attempts unlock
+    // while server cookie belongs to Bob -> 409 strict_volatile_enabled carries Bob's user_id != Alice's!
+    await portH6.request('vault_set_strict_volatile', { enabled: false, broadcast: false });
+    await assert.rejects(
+      () => portH6.request('vault_unwrap_and_install', {
+        password: 'R6-Alice-1!',
+        userId: stAlice.user_id,
+        kdfParamsJson: JSON.stringify(chAlice.kdf),
+        pwWrappedJson: JSON.stringify(stAlice.pw_wrapped_keys),
+        keyVersion: stAlice.key_version,
+        expectedKemPkB64: stAlice.ml_kem_1024_pk_b64,
+        expectedDsaPkB64: stAlice.ml_dsa_87_pk_b64,
+        persistReload: true,
+        strictVolatile: false,
+        origin: server.origin,
+      }),
+      err => err?.code === 'share_metadata_mismatch',
+      'Additional High 1: 409 strict_volatile_enabled for mismatched user_id MUST reject with share_metadata_mismatch!',
+    );
+    assert.equal(portH6.host.publicStatus().unlocked, false, 'Additional High 1: custody must be erased on mismatched 409');
+    assert.equal(portH6.getBundleSnapshot(), null);
+    assert.notEqual(regA.user_id, regB.user_id);
+  } finally {
+    portH6.close();
+  }
+
+  // 4. Item 1 (M3): If post-commit `vault_lock` throws during `pqcBootstrapRoot`, fail closed on
+  //    `lockEpoch` confirmation -> suppress recovery dialog & set `switchedOrLocked: true`!
+  const throwBootServer = createMockCloudAuthServer(mod);
+  const rawBootPort = createRealVaultKernelPort({
+    wasmModule: mod,
+    fetchFn: throwBootServer.fetchFn,
+    idbFactory: createMockIdbFactory(),
+  });
+  const throwingLockPort = {
+    ...rawBootPort,
+    async request(type, args = {}) {
+      if (type === 'vault_lock' && args.reason === 'session_replaced') {
+        throw new Error('worker lock rpc failed');
+      }
+      return rawBootPort.request(type, args);
+    },
+  };
+  try {
+    let cbCalled = false;
+    const bootRes = await pqcBootstrapRoot(throwBootServer.expectedBootstrapSecret, 'R6-ThrowLock-Root-1!', {
+      origin: throwBootServer.origin,
+      fetchFn: throwBootServer.fetchFn,
+      kernelPort: throwingLockPort,
+      storage: createMockStorage(),
+      onRecoveryKeyCommitted: async () => { cbCalled = true; },
+    });
+    assert.equal(cbCalled, false, 'M3: thrown post-commit vault_lock must fail closed and suppress recovery dialog');
+    assert.equal(bootRes.switchedOrLocked, true);
+    assert.equal(bootRes.recovery_key_suppressed, true);
+    assert.equal(bootRes.recovery_key_display, undefined);
+  } finally {
+    rawBootPort.close();
+  }
+
+  // 5. Static contracts in `web/app.js` for Items 1, 2, 3, and 8:
+  const appJs = await readFile(join(REPO_ROOT, 'web/app.js'), 'utf8');
+  assert.ok(
+    appJs.includes('payload?.switchedOrLocked === true') && appJs.includes('kernelNow.local_uid !== startLocalUid'),
+    'Item 1: app.js cloudSignIn must abort before cloudSignInKernel when switchedOrLocked or local_uid changed',
+  );
+  assert.ok(
+    appJs.includes("new BroadcastChannel('os-vault-sync')"),
+    'Item 2 (H1): app.js must listen directly on BroadcastChannel(os-vault-sync) to purge pendingSaKeys on sibling lock',
+  );
+  assert.ok(
+    appJs.includes('startLockEpoch !== null ? { startLockEpoch } : {}'),
+    'Item 3 (H5): app.js cloudSignIn must sample startLockEpoch before status read and pass to pqcCloudLogin/pqcBootstrapRoot',
+  );
+  const rotStart = appJs.indexOf('async function handleSessionRotated');
+  const rotSlice = appJs.slice(rotStart, rotStart + 650);
+  assert.ok(
+    !rotSlice.includes('cloudStatus().catch(() => null)') && rotSlice.includes('cloudSignOutKernel().catch'),
+    'Item 8 (M4): handleSessionRotated must detach kernel and throw when cloudStatus() fails',
+  );
+});
+
 
 
 

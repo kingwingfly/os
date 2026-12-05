@@ -225,6 +225,12 @@ export function handleVaultSessionInvalidatedEvent(info, {
   const isRemote = info?.remote === true || info?.suppressBroadcast === true;
   purgeAllPendingSaKeys?.();
   dismissOneTimeSecretDialogs?.();
+  if (info?.type === 'vault-locked' || info?.vaultLockedOnly === true) {
+    // Codex H1: Sibling vault-lock purges pending SA keys and dismisses secret dialogs
+    // immediately without detaching `/mnt/cloud`!
+    onChanged?.();
+    return Promise.resolve({ vaultLocked: true });
+  }
   setCloudSignedIn?.(false);
   const finish = detached => {
     dispatchCloudChanged?.(detached);
@@ -783,20 +789,22 @@ export async function restoreVaultOnReload(options = {}) {
   return out;
 }
 
-let pendingClearStrictVolatile = false;
+let lastKnownStrictVer = null;
+let pendingClearStrictVer = null;
 
 /**
  * Toggle strict volatile-only mode (Codex H6).
  * Updates the authoritative in-memory flag immediately (never reverting on failed storage write),
  * notifies the dedicated Worker to serialize IDB wipe against any pending persistence, broadcasts
- * across tabs, and enforces `strict_volatile` server-side on the session so no sibling Worker
- * in-flight `POST /unlock-share` can ever mint a share after strict mode is enabled.
+ * across tabs, and enforces monotonic `strict_volatile_ver` server-side on the session so neither
+ * a sibling Worker in-flight `POST /unlock-share` nor a delayed opt-out retry can ever mint a
+ * share after strict mode is enabled.
  */
 export async function setStrictVolatileMode(enabled, options = {}) {
   const flag = persistStrictVolatileFlag(Boolean(enabled), options.storage);
   if (flag) {
     clientCustodyEpoch += 1;
-    pendingClearStrictVolatile = false;
+    pendingClearStrictVer = null;
   }
 
   const hasKernelPort = Boolean(options.kernelPort);
@@ -831,6 +839,7 @@ export async function setStrictVolatileMode(enabled, options = {}) {
 
   let serverCleared = false;
   let serverError = null;
+  let strictVolatileVer = lastKnownStrictVer;
   if (flag) {
     if (!hasKernelPort || !idbCleared) {
       try {
@@ -843,13 +852,17 @@ export async function setStrictVolatileMode(enabled, options = {}) {
       }
     }
     try {
-      await fetchJson('/api/cloud-auth/unlock-share?strict=1', {
+      const { body: delBody } = await fetchJson('/api/cloud-auth/unlock-share?strict=1', {
         method: 'DELETE',
         body: { strict_volatile: true },
         origin: options.origin,
         fetchFn: options.fetchFn,
         headers: options.headers,
       });
+      if (typeof delBody?.strict_volatile_ver === 'number') {
+        lastKnownStrictVer = delBody.strict_volatile_ver;
+        strictVolatileVer = delBody.strict_volatile_ver;
+      }
       serverCleared = true;
     } catch (err) {
       if (err?.status === 404) {
@@ -864,29 +877,47 @@ export async function setStrictVolatileMode(enabled, options = {}) {
       serverError = serverError ? `${workerServerError}; ${serverError}` : workerServerError;
     }
   } else {
-    // Explicitly opt the server session back out of `strict_volatile` so subsequent unlocks
-    // may persist reload wraps again. If offline/signed-out, remember to pass
-    // `clear_strict_volatile: true` on the next explicit unlock.
+    // Explicitly opt the server session back out of `strict_volatile` bound to `lastKnownStrictVer`,
+    // so a delayed retry of an older opt-out can NEVER clear a newer strict-mode enable!
     let clearedServerFlag = false;
+    let versionConflict = false;
+    const optOutVer = typeof options.expectedStrictVer === 'number'
+      ? options.expectedStrictVer
+      : lastKnownStrictVer;
     if (options.fetchFn || options.origin || typeof location !== 'undefined') {
       try {
-        await fetchJson('/api/cloud-auth/unlock-share?strict=0', {
+        const { body: delBody } = await fetchJson('/api/cloud-auth/unlock-share?strict=0', {
           method: 'DELETE',
-          body: { strict_volatile: false },
+          body: {
+            strict_volatile: false,
+            ...(typeof optOutVer === 'number' ? { expected_strict_ver: optOutVer } : {}),
+          },
           origin: options.origin,
           fetchFn: options.fetchFn,
           headers: options.headers,
         });
+        if (typeof delBody?.strict_volatile_ver === 'number') {
+          lastKnownStrictVer = delBody.strict_volatile_ver;
+          strictVolatileVer = delBody.strict_volatile_ver;
+        }
         clearedServerFlag = true;
-      } catch {
+      } catch (err) {
+        if (err?.status === 409 && typeof err?.body?.strict_volatile_ver === 'number') {
+          lastKnownStrictVer = err.body.strict_volatile_ver;
+          strictVolatileVer = err.body.strict_volatile_ver;
+          versionConflict = true;
+        }
         clearedServerFlag = false;
       }
     }
-    pendingClearStrictVolatile = !clearedServerFlag;
+    pendingClearStrictVer = (!clearedServerFlag && !versionConflict && typeof optOutVer === 'number')
+      ? optOutVer
+      : null;
   }
 
   return {
     strict_volatile: flag,
+    ...(typeof strictVolatileVer === 'number' ? { strict_volatile_ver: strictVolatileVer } : {}),
     workerAck: hasKernelPort ? workerAck : false,
     ...(hasKernelPort ? {} : { noWorkerPort: true }),
     ...(workerError ? { workerError } : {}),
@@ -1065,9 +1096,9 @@ export async function pqcBootstrapRoot(bootstrapSecret, rootPassword, options = 
   const resolvedOrigin = resolveOrigin(options.origin);
   const strict = isStrictVolatileMode(options.storage);
   const startClientEpoch = clientCustodyEpoch;
-  const initialKernelLockEpoch = options.kernelPort
-    ? (await queryWorkerEpochs(options.kernelPort)).lockEpoch
-    : null;
+  const initialKernelLockEpoch = typeof options.startLockEpoch === 'number'
+    ? options.startLockEpoch
+    : (options.kernelPort ? (await queryWorkerEpochs(options.kernelPort)).lockEpoch : null);
 
   return withVaultWorkerPort(options, async (port, { ephemeral }) => {
     let enrolled;
@@ -1164,22 +1195,32 @@ export async function pqcBootstrapRoot(bootstrapSecret, rootPassword, options = 
           broadcast: true,
         });
         wipedSelf = Boolean(replaceRes?.workerAck === true);
-        if (stagedLockEpoch !== null && typeof replaceRes?.lockEpoch === 'number' && replaceRes.lockEpoch !== stagedLockEpoch) {
+        if (stagedLockEpoch !== null && (typeof replaceRes?.lockEpoch !== 'number' || replaceRes.lockEpoch !== stagedLockEpoch)) {
           lockedDuringBootstrap = true;
         } else if (typeof replaceRes?.epoch === 'number') {
           stagedEpoch = replaceRes.epoch;
         }
-      } catch { /* fall back to broadcast below */ }
+      } catch {
+        // Codex M3: If the post-commit Worker lock check threw, fail closed on `lockEpoch`
+        // confirmation rather than displaying the recovery dialog without verifying lock state!
+        if (stagedLockEpoch !== null) {
+          lockedDuringBootstrap = true;
+        }
+      }
       if (!wipedSelf) {
         broadcastVaultSync({ type: 'vault-session-replaced', ...rootSyncMeta }, options);
+        if (stagedLockEpoch !== null) {
+          lockedDuringBootstrap = true;
+        }
       }
     } else {
       broadcastVaultSync({ type: 'vault-session-replaced', ...rootSyncMeta }, options);
     }
 
-    // Codex M3: Check `lockEpoch` & `clientCustodyEpoch` BEFORE invoking `onRecoveryKeyCommitted`
-    // or returning plaintext recovery keys so a local user switch / vault lock during bootstrap
-    // can NEVER display the root recovery key on the next desktop!
+    // Codex M3 + Bootstrap user-switch guard: Check `lockEpoch` & `clientCustodyEpoch` BEFORE
+    // invoking `onRecoveryKeyCommitted` or returning plaintext recovery keys so a local user switch
+    // / vault lock during bootstrap can NEVER display the root recovery key OR attach cloud-root
+    // credentials onto the next desktop!
     if (lockedDuringBootstrap || clientCustodyEpoch !== startClientEpoch) {
       if (port && stageId) {
         await port.request('vault_discard_staged', { stageId }).catch(() => {});
@@ -1190,6 +1231,7 @@ export async function pqcBootstrapRoot(bootstrapSecret, rootPassword, options = 
         user_id: ROOT_USER_ID,
         bootstrapped: true,
         recovery_key_suppressed: true,
+        switchedOrLocked: true,
         vault: { unlocked: false, workerAck: false, reason: 'stale_epoch', reload_persisted: false },
       };
     }
@@ -1525,10 +1567,12 @@ export async function pqcCloudLogin(username, password, options = {}) {
   const resolvedOrigin = resolveOrigin(options.origin);
   const strict = isStrictVolatileMode(options.storage);
   const startClientEpoch = clientCustodyEpoch;
-  // Codex H5: Sample `startLockEpoch` at the VERY START of `pqcCloudLogin` — BEFORE `loadPqcAuth`
-  // (WASM loading) or status checks — so a sibling lock arriving during WASM load prevents reinstall!
+  // Codex H5: Accept caller-sampled `options.startLockEpoch` (e.g., sampled before desktop
+  // root bootstrap-status read in `web/app.js`) or sample immediately BEFORE `loadPqcAuth`!
   const startEpochs = options.kernelPort ? await queryWorkerEpochs(options.kernelPort) : { epoch: null, lockEpoch: null };
-  const startLockEpoch = startEpochs.lockEpoch;
+  const startLockEpoch = typeof options.startLockEpoch === 'number'
+    ? options.startLockEpoch
+    : startEpochs.lockEpoch;
 
   // Codex M1: Privileged root switch (`switch: true`, `!sudo`) when the active caller is
   // ALREADY `root` (`uid === 0`) MUST NOT request or submit a `login` challenge (which the
@@ -2105,7 +2149,10 @@ export async function pqcUnlockVault(username, passphrase, options = {}) {
     return { unlocked: false, workerAck: false, reason: 'stale_epoch', reload_persisted: false };
   }
 
-  const shouldClearServerStrict = !strict && pendingClearStrictVolatile;
+  const expectedStrictVer = (!strict && typeof pendingClearStrictVer === 'number')
+    ? pendingClearStrictVer
+    : undefined;
+  const shouldClearServerStrict = typeof expectedStrictVer === 'number';
   const installed = await options.kernelPort.request('vault_unwrap_and_install', {
     password: passphrase,
     userId: status.user_id,
@@ -2119,11 +2166,15 @@ export async function pqcUnlockVault(username, passphrase, options = {}) {
     persistReload: options.persistReload !== false,
     strictVolatile: strict,
     clearStrictVolatile: shouldClearServerStrict,
+    ...(shouldClearServerStrict ? { expectedStrictVer } : {}),
     origin: resolvedOrigin,
     headers: plainHeadersObject(options.headers),
   });
-  if (shouldClearServerStrict && installed?.reload_persisted === true) {
-    pendingClearStrictVolatile = false;
+  if (typeof installed?.strict_volatile_ver === 'number') {
+    lastKnownStrictVer = installed.strict_volatile_ver;
+  }
+  if (shouldClearServerStrict && (installed?.reload_persisted === true || installed?.reload_reason === 'strict_volatile')) {
+    pendingClearStrictVer = null;
   }
 
   if (clientCustodyEpoch !== startClientEpoch) {
