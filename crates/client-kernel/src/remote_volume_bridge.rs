@@ -1071,6 +1071,7 @@ async fn wrap_dek_for_validated_recipients(
     Ok(wraps)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn wrap_dek_for_members(
     vault: &dyn VolumeVaultHost,
     volume: &str,
@@ -5611,12 +5612,12 @@ mod tests {
                 let parsed_op = serde_json::from_slice::<RpcRequest>(body)
                     .ok()
                     .map(|r| r.call);
-                let should_gate = match (self.gate_op.get(), parsed_op.as_ref()) {
-                    (Some(GateOp::GetEncryptionMeta), Some(Op::GetEncryptionMeta {})) => true,
-                    (Some(GateOp::GetDekWraps), Some(Op::GetDekWraps { .. })) => true,
-                    (Some(GateOp::RotateKeyEpoch), Some(Op::RotateKeyEpoch { .. })) => true,
-                    _ => false,
-                };
+                let should_gate = matches!(
+                    (self.gate_op.get(), parsed_op.as_ref()),
+                    (Some(GateOp::GetEncryptionMeta), Some(Op::GetEncryptionMeta {}))
+                        | (Some(GateOp::GetDekWraps), Some(Op::GetDekWraps { .. }))
+                        | (Some(GateOp::RotateKeyEpoch), Some(Op::RotateKeyEpoch { .. }))
+                );
                 let fut = self.inner.fetch(method, path, headers, body);
                 let gate = self.gate.clone();
                 Box::pin(async move {

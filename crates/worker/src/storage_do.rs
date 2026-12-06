@@ -2092,6 +2092,12 @@ fn validate_encryption_meta_u64(meta: &VolumeEncryptionMeta, min_write_epoch_u64
         if u64::from(meta.min_write_epoch) != min_write_epoch_u64 {
             return Err(Errno::EINVAL);
         }
+        if meta.mode == VolumeEncryptionMode::Encrypted
+            && meta.rekey_required
+            && min_write_epoch_u64 <= u64::from(meta.key_epoch)
+        {
+            return Err(Errno::EINVAL);
+        }
         return meta.validate();
     }
     if min_write_epoch_u64 != EPOCH_EXHAUSTED_MIN_WRITE

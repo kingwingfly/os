@@ -739,7 +739,12 @@ impl VolumeEncryptionMeta {
                     return Err(Errno::EINVAL);
                 }
                 if self.rekey_required {
-                    if self.min_write_epoch <= self.key_epoch {
+                    // When an exhausted volume at `key_epoch == u32::MAX` is revoked, the server
+                    // stores 64-bit `min_write_epoch = u32::MAX + 1` and saturates the `u32` wire
+                    // field to `u32::MAX` while keeping `rekey_required = true` (permanent RO).
+                    let epoch_exhausted =
+                        self.key_epoch == u32::MAX && self.min_write_epoch == u32::MAX;
+                    if !epoch_exhausted && self.min_write_epoch <= self.key_epoch {
                         return Err(Errno::EINVAL);
                     }
                 } else if self.min_write_epoch > self.key_epoch {
@@ -1686,6 +1691,15 @@ mod tests {
         assert!(rekey.validate().is_ok());
         assert!(!rekey.allows_write_epoch(2));
         assert!(!rekey.allows_write_epoch(3));
+
+        // Saturated epoch-exhausted wire state (`key_epoch == u32::MAX`, `min_write_epoch == u32::MAX`,
+        // `rekey_required == true`) stays readable while still blocking all writes.
+        let mut exhausted = VolumeEncryptionMeta::encrypted(lin, u32::MAX).unwrap();
+        exhausted.rekey_required = true;
+        assert!(exhausted.validate().is_ok());
+        assert!(!exhausted.allows_write_epoch(u32::MAX));
+        exhausted.min_write_epoch = u32::MAX - 1;
+        assert_eq!(exhausted.validate(), Err(Errno::EINVAL));
 
         // Duplicate or self ancestor rejected.
         let mut dup_anc = enc_meta.clone();
