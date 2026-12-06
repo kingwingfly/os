@@ -3019,11 +3019,11 @@ fn cowfs_tools_offline(ctx: &SuiteContext<'_>) -> Result<()> {
             format!("B-06 format_version refusal mismatch: {ver_boot}"),
         )?;
 
-        // Restore format_version = 1 and corrupt root B+tree node -> Stage 1 cowfsck recovery -> click rollback!
+        // Restore format_version = COWFS_FORMAT_VERSION (2) and corrupt root B+tree node -> Stage 1 cowfsck recovery -> click rollback!
         tab1.evaluate_async(&format!(
             r#"(async () => {{
                 const db = await new Promise((res, rej) => {{ const r = indexedDB.open('os-cowfs-v1'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }});
-                await new Promise((res, rej) => {{ const tx = db.transaction(['meta'], 'readwrite', {{ durability: 'strict' }}); tx.objectStore('meta').put(1, 'format_version'); tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); }});
+                await new Promise((res, rej) => {{ const tx = db.transaction(['meta'], 'readwrite', {{ durability: 'strict' }}); tx.objectStore('meta').put({fmt_ver}, 'format_version'); tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); }});
                 const head = await new Promise((res, rej) => {{ const tx = db.transaction(['heads'], 'readonly'); const req = tx.objectStore('heads').get({uuid}); req.onsuccess = () => res(req.result); req.onerror = () => rej(req.error); }});
                 const rootHex = typeof head.root === 'string' ? head.root : Array.from(head.root, b => b.toString(16).padStart(2, '0')).join('');
                 await new Promise((res, rej) => {{
@@ -3040,6 +3040,7 @@ fn cowfs_tools_offline(ctx: &SuiteContext<'_>) -> Result<()> {
                 }});
                 db.close();
             }})()"#,
+            fmt_ver = cowtree::COWFS_FORMAT_VERSION,
             uuid = json!(primary_uuid)
         ))?;
 
