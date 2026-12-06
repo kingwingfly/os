@@ -9,6 +9,13 @@ serde_json = "1"
 wasm-bindgen = "=0.2.130"
 web-sys = "=0.3.107"
 js-sys = "=0.3.107"
+# Native-only TLS 1.3 dependencies (never add to any wasm32 crate; no `tls12` feature).
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "logging"] }
+rustls-pki-types = { version = "1.16.0", default-features = false, features = ["std"] }
+rustls-webpki = { version = "0.103.17", default-features = false, features = ["aws-lc-rs", "std"] }
+webpki-roots = "1.0.12"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "logging"] }
+aws-lc-rs = "1.19.0"
 
 [profile.release]
 opt-level = "s"
@@ -64,6 +71,10 @@ opt-level = 3
 [profile.dev.package.keccak]
 opt-level = 3
 [profile.dev.package.pqc-tunnel]
+opt-level = 3
+[profile.dev.package.aws-lc-rs]
+opt-level = 3
+[profile.dev.package.aws-lc-sys]
 opt-level = 3
 
 # The Mermaid preview worker, the most Rust code the terminal loads: built for size, it takes a

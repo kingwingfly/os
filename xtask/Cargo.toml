@@ -21,3 +21,12 @@ pqc-common = { path = "../crates/pqc-common" }
 pqc-auth = { path = "../crates/pqc-auth", default-features = false }
 pqc-tunnel.workspace = true
 slh-dsa = { version = "0.2.0", features = ["zeroize"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rustls.workspace = true
+rustls-pki-types.workspace = true
+rustls-webpki.workspace = true
+webpki-roots.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+aws-lc-rs.workspace = true
