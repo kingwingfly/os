@@ -11,7 +11,7 @@ use cowfs::{
     CowFs, CowFsConfig, CowFsOpenMode, OciClient, OciHttpReply, OciPushOptions,
     OciTarExportOptions, OciTarImportOptions, OciTarLayerInput, OciTransport, SetuidPolicy,
     attach_pqc_signature, export_and_push_oci_image, export_cowfs_oci_tar_layer,
-    import_oci_tar_layers, mirror_oci_artifact, pull_cowfs_snapshot, push_cowfs_snapshot,
+    import_oci_tar_layers, mirror_oci_artifact, push_cowfs_snapshot,
     verify_pqc_referrers,
 };
 use cowtree::{VolumeId, WriterMode};
@@ -388,7 +388,11 @@ pub fn run(args: Vec<String>) -> Result<()> {
     let mut iter = rest.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--strip-setuid" | "--uncompressed" | "--referrers" | "--allow-unsigned-dev" => {
+            "--strip-setuid"
+            | "--uncompressed"
+            | "--referrers"
+            | "--allow-unsigned-dev"
+            | "--allow-public-unencrypted" => {
                 opts.entry(arg.clone()).or_default().push("true".into());
             }
             k if k.starts_with("--") => {
@@ -426,6 +430,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
                 .map(|s| s.parse::<usize>())
                 .transpose()?
                 .unwrap_or(128);
+            let allow_public_unencrypted = get("--allow-public-unencrypted").is_some();
             let client = OciClient::new(
                 registry,
                 Rc::new(NativeOciTransport::new(registry, auth_for(""))?),
@@ -440,6 +445,8 @@ pub fn run(args: Vec<String>) -> Result<()> {
                 &oci_ref.reference,
                 OciPushOptions {
                     max_layers_per_shard: shard_max,
+                    allow_public_unencrypted,
+                    strict_encryption_policy: true,
                     ..OciPushOptions::default()
                 },
             ))?;
@@ -451,6 +458,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
             let registry = req("--registry")?;
             let oci_ref = OciReference::parse(req("--ref")?).ok_or("invalid --ref")?;
             let allow_unsigned_dev = get("--allow-unsigned-dev").is_some();
+            let allow_public_unencrypted = get("--allow-public-unencrypted").is_some();
             let trust: Option<Trust> = get("--trust")
                 .map(|p| -> Result<Trust> { Ok(Trust::parse(&fs::read(p)?)?) })
                 .transpose()?;
@@ -464,7 +472,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
                 registry,
                 Rc::new(NativeOciTransport::new(registry, auth_for(""))?),
             );
-            let resp = run_sync(pull_cowfs_snapshot(
+            let resp = run_sync(cowfs::oci_snapshot::pull_cowfs_snapshot_with_options(
                 &client,
                 &oci_ref.repo,
                 &oci_ref.reference,
@@ -475,6 +483,10 @@ pub fn run(args: Vec<String>) -> Result<()> {
                 now_timespec(),
                 trust.as_ref(),
                 allow_unsigned_dev,
+                cowfs::oci_snapshot::OciPullOptions {
+                    allow_public_unencrypted,
+                    crypto: None,
+                },
             ))?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }

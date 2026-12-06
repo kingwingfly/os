@@ -23,11 +23,15 @@ use cowtree::pack::{
     verify_block_digest,
 };
 use cowtree::{
-    BlockLoc, COWFS_FORMAT_VERSION, CasDigest, CommitRequest, Digest, EXTENT_MAX_BYTES,
-    ForkRequest, GcLockGuard, GcRoot, HeadStore, KIND_EXTENT_DATA, NODE_MAX_BYTES, Node, OciSha256,
+    BlockLoc, COWFS_FORMAT_VERSION, CasDigest, CommitRequest, Digest, ENVELOPE_EDGE_LEVEL_ANY,
+    ENVELOPE_ROOT_NODE_LEVEL, EXTENT_MAX_BYTES, EnvelopeKind, ForkRequest, GcLockGuard, GcRoot,
+    HeadStore, KEY_EPOCH_INITIAL, KEY_EPOCH_UNENCRYPTED, KIND_EXTENT_DATA, KeyEpoch, LineageId,
+    NODE_MAX_BYTES, Node, OciSha256, PACK_ENC_FRAMING_BYTES, PACK_FLAG_ENC_AES256GCM,
     PACK_MAX_BYTES, PackId, PackMeta, PackStore, PackTrailer, ReceiveCommitRequest, RoPinGuard,
-    RootObject, SnapshotRecord, VolumeHead, VolumeId, WriterLease, WriterMode, digest_from_hex,
-    digest_to_hex, oci_sha256, oci_sha256_from_prefixed, sha384,
+    RootObject, SnapshotRecord, VolumeCryptoContext, VolumeEncryptionMeta, VolumeEncryptionMode,
+    VolumeHead, VolumeId, WriterLease, WriterMode, digest_from_hex, digest_to_hex,
+    inspect_outer_envelope_verified, is_encrypted_envelope, lineage_id_from_hex,
+    lineage_id_to_hex, oci_sha256, oci_sha256_from_prefixed, sha384,
 };
 use os_oci::{
     COWFS_BLOCKDIR_LAYER_MEDIA_TYPE, COWFS_NODEPACK_LAYER_MEDIA_TYPE, COWFS_PACK_LAYER_MEDIA_TYPE,
@@ -47,6 +51,19 @@ pub const BLOCKDIR_MAGIC: [u8; 8] = *b"COWBD2\0\0";
 /// Manifest descriptor annotation binding an OCI `COWP` pack layer's `OciSha256` to its
 /// CowFS SHA-384 `CasDigest` (`PackId`).
 pub const COWFS_PACK_ID_ANNOTATION: &str = "org.os.cowfs.pack_id";
+/// Authoritative OCI manifest/index annotation recording the snapshot encryption mode
+/// (`"encrypted"` or `"public_unencrypted"`).
+pub const COWFS_ENCRYPTION_MODE_ANNOTATION: &str = "org.os.cowfs.encryption_mode";
+/// Authoritative OCI manifest/index annotation recording the 32-char lowercase hex
+/// `origin_lineage_id` of an `"encrypted"` Option 2 snapshot artifact.
+pub const COWFS_ORIGIN_LINEAGE_ID_ANNOTATION: &str = "org.os.cowfs.origin_lineage_id";
+/// Authoritative OCI manifest/index annotation recording the canonical decimal `key_epoch`
+/// (`>= 1`) of an `"encrypted"` Option 2 snapshot artifact's root envelope.
+pub const COWFS_KEY_EPOCH_ANNOTATION: &str = "org.os.cowfs.key_epoch";
+/// Annotation value for encrypted Option 2 snapshots (`COWE` v2 + IND-CPA `COWP` v2).
+pub const ENCRYPTION_MODE_ENCRYPTED: &str = "encrypted";
+/// Annotation value for explicit opt-in unencrypted snapshots (`PublicUnencrypted`).
+pub const ENCRYPTION_MODE_PUBLIC_UNENCRYPTED: &str = "public_unencrypted";
 pub const SNAPSHOT_ARTIFACT_FORMAT: &str = "os.cowfs.snapshot";
 pub const SNAPSHOT_ARTIFACT_VERSION: u32 = 2;
 const NODEPACK_VERSION: u16 = 2;
@@ -63,7 +80,18 @@ pub struct OciPushOptions {
     pub force_index: bool,
     /// Optional extra annotations merged into the top-level manifest/index so staged kubelet
     /// attempts receive an attempt-unique manifest digest while `COWP` packs stay deduplicated.
+    /// Attempting to spoof `org.os.cowfs.{encryption_mode,origin_lineage_id,key_epoch}` is
+    /// rejected with `Errno::EINVAL`.
     pub extra_annotations: BTreeMap<String, String>,
+    /// Explicit opt-in required to export a `PublicUnencrypted` volume as plaintext OCI layers.
+    ///
+    /// **Locked policy**: setting `allow_public_unencrypted = true` when exporting an `Encrypted`
+    /// volume is rejected fail-closed with `Errno::EACCES` (an encrypted volume MUST stay
+    /// encrypted in OCI layers and is NEVER silently decrypted or downgraded).
+    pub allow_public_unencrypted: bool,
+    /// When `true`, even unannotated legacy local volumes (`VolumeHead.encryption == None`) are
+    /// rejected unless `allow_public_unencrypted == true`.
+    pub strict_encryption_policy: bool,
 }
 
 impl Default for OciPushOptions {
@@ -72,8 +100,175 @@ impl Default for OciPushOptions {
             max_layers_per_shard: 128,
             force_index: false,
             extra_annotations: BTreeMap::new(),
+            allow_public_unencrypted: false,
+            strict_encryption_policy: false,
         }
     }
+}
+
+impl OciPushOptions {
+    /// Strict Wave E push options requiring explicit `allow_public_unencrypted = true` even for
+    /// unannotated local plaintext volumes.
+    pub fn strict() -> Self {
+        Self {
+            strict_encryption_policy: true,
+            ..Self::default()
+        }
+    }
+}
+
+/// Wave E encryption policy options for [`pull_cowfs_snapshot_with_options`] and
+/// [`open_oci_snapshot_cowfs_with_options`].
+#[derive(Clone, Debug, Default)]
+pub struct OciPullOptions {
+    /// Explicitly allow importing or lazily mounting `public_unencrypted` (or legacy unannotated)
+    /// plaintext OCI snapshots. Defaults to `false` (fail closed with `Errno::EACCES` against
+    /// plaintext downgrade).
+    pub allow_public_unencrypted: bool,
+    /// Optional Wave E [`VolumeCryptoContext`] for authenticated verification during pull (when
+    /// `None`, encrypted snapshots undergo strict Option 2 zero-knowledge `fsck` verification) or
+    /// lazy decryption during mount.
+    pub crypto: Option<VolumeCryptoContext>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParsedSnapshotEncryption {
+    Encrypted {
+        origin_lineage_id: LineageId,
+        key_epoch: KeyEpoch,
+    },
+    PublicUnencrypted,
+    LegacyUnannotated,
+}
+
+impl ParsedSnapshotEncryption {
+    const fn is_encrypted(self) -> bool {
+        matches!(self, Self::Encrypted { .. })
+    }
+
+    fn to_meta(self) -> Result<Option<VolumeEncryptionMeta>> {
+        match self {
+            Self::Encrypted {
+                origin_lineage_id,
+                key_epoch,
+            } => Ok(Some(VolumeEncryptionMeta::encrypted(
+                origin_lineage_id,
+                key_epoch,
+            )?)),
+            Self::PublicUnencrypted => Ok(Some(VolumeEncryptionMeta::public_unencrypted())),
+            Self::LegacyUnannotated => Ok(None),
+        }
+    }
+}
+
+fn is_reserved_encryption_annotation(key: &str) -> bool {
+    matches!(
+        key,
+        COWFS_ENCRYPTION_MODE_ANNOTATION
+            | COWFS_ORIGIN_LINEAGE_ID_ANNOTATION
+            | COWFS_KEY_EPOCH_ANNOTATION
+    )
+}
+
+fn parse_encryption_annotations(
+    ann: Option<&BTreeMap<String, String>>,
+) -> Result<ParsedSnapshotEncryption> {
+    let mode = ann
+        .and_then(|a| a.get(COWFS_ENCRYPTION_MODE_ANNOTATION))
+        .map(String::as_str);
+    let lineage_raw = ann
+        .and_then(|a| a.get(COWFS_ORIGIN_LINEAGE_ID_ANNOTATION))
+        .map(String::as_str);
+    let epoch_raw = ann
+        .and_then(|a| a.get(COWFS_KEY_EPOCH_ANNOTATION))
+        .map(String::as_str);
+
+    match mode {
+        Some(ENCRYPTION_MODE_ENCRYPTED) => {
+            let lin_str = lineage_raw.ok_or(Errno::EINVAL)?;
+            let origin_lineage_id = lineage_id_from_hex(lin_str)?;
+            if origin_lineage_id.is_zero() {
+                return Err(Errno::EINVAL);
+            }
+            let ep_str = epoch_raw.ok_or(Errno::EINVAL)?;
+            let key_epoch = ep_str.parse::<KeyEpoch>().map_err(|_| Errno::EINVAL)?;
+            if key_epoch < KEY_EPOCH_INITIAL || key_epoch.to_string() != ep_str {
+                return Err(Errno::EINVAL);
+            }
+            Ok(ParsedSnapshotEncryption::Encrypted {
+                origin_lineage_id,
+                key_epoch,
+            })
+        }
+        Some(ENCRYPTION_MODE_PUBLIC_UNENCRYPTED) => {
+            if lineage_raw.is_some() || epoch_raw.is_some() {
+                return Err(Errno::EINVAL);
+            }
+            Ok(ParsedSnapshotEncryption::PublicUnencrypted)
+        }
+        Some(_) => Err(Errno::EINVAL),
+        None => {
+            if lineage_raw.is_some() || epoch_raw.is_some() {
+                return Err(Errno::EINVAL);
+            }
+            Ok(ParsedSnapshotEncryption::LegacyUnannotated)
+        }
+    }
+}
+
+fn encryption_annotations(enc: ParsedSnapshotEncryption) -> BTreeMap<String, String> {
+    let mut ann = BTreeMap::new();
+    match enc {
+        ParsedSnapshotEncryption::Encrypted {
+            origin_lineage_id,
+            key_epoch,
+        } => {
+            ann.insert(
+                COWFS_ENCRYPTION_MODE_ANNOTATION.into(),
+                ENCRYPTION_MODE_ENCRYPTED.into(),
+            );
+            ann.insert(
+                COWFS_ORIGIN_LINEAGE_ID_ANNOTATION.into(),
+                lineage_id_to_hex(&origin_lineage_id),
+            );
+            ann.insert(COWFS_KEY_EPOCH_ANNOTATION.into(), key_epoch.to_string());
+        }
+        ParsedSnapshotEncryption::PublicUnencrypted
+        | ParsedSnapshotEncryption::LegacyUnannotated => {
+            ann.insert(
+                COWFS_ENCRYPTION_MODE_ANNOTATION.into(),
+                ENCRYPTION_MODE_PUBLIC_UNENCRYPTED.into(),
+            );
+        }
+    }
+    ann
+}
+
+fn validate_pack_trailer_for_mode(trailer: &PackTrailer, is_encrypted: bool) -> Result<()> {
+    if is_encrypted {
+        if trailer.key_epoch < KEY_EPOCH_INITIAL {
+            return Err(Errno::EACCES);
+        }
+        for e in &trailer.entries {
+            if e.flags != PACK_FLAG_ENC_AES256GCM
+                || e.raw_len != 0
+                || e.len <= PACK_ENC_FRAMING_BYTES
+                || e.len > EXTENT_MAX_BYTES + PACK_ENC_FRAMING_BYTES
+            {
+                return Err(Errno::EACCES);
+            }
+        }
+    } else {
+        if trailer.key_epoch != KEY_EPOCH_UNENCRYPTED {
+            return Err(Errno::EACCES);
+        }
+        for e in &trailer.entries {
+            if e.flags != 0 || e.raw_len == 0 || e.raw_len != e.len || e.len > EXTENT_MAX_BYTES {
+                return Err(Errno::EACCES);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Encode `(digest, raw_node_bytes)` pairs into one or more deterministic `<= 4 MiB` `COWNP2\0\0`
@@ -213,8 +408,14 @@ fn encode_single_blockdir(
     Ok(out)
 }
 
-/// Decode a `COWBD2\0\0` `BlockDir` blob into `(block_digest, BlockLoc)` mappings.
+/// Decode a `COWBD2\0\0` `BlockDir` blob into plaintext `(block_digest, BlockLoc)` mappings.
 pub fn decode_blockdir(bytes: &[u8]) -> Result<Vec<(Digest, BlockLoc)>> {
+    decode_blockdir_with_mode(bytes, false)
+}
+
+/// Decode a `COWBD2\0\0` `BlockDir` blob using the manifest-authenticated encryption mode
+/// (`encrypted = true` populates `flags = PACK_FLAG_ENC_AES256GCM, raw_len = 0`).
+pub fn decode_blockdir_with_mode(bytes: &[u8], encrypted: bool) -> Result<Vec<(Digest, BlockLoc)>> {
     if bytes.len() < 18 || bytes[0..8] != BLOCKDIR_MAGIC {
         return Err(Errno::EIO);
     }
@@ -266,12 +467,22 @@ pub fn decode_blockdir(bytes: &[u8]) -> Result<Vec<(Digest, BlockLoc)>> {
         let len = u32::from_be_bytes(bytes[cursor..cursor + 4].try_into().unwrap());
         cursor += 4;
         let pack_id = pack_ids.get(pack_idx).ok_or(Errno::EIO)?.clone();
-        let loc = BlockLoc {
-            pack_id,
-            offset,
-            len,
-            raw_len: len,
-            flags: 0,
+        let loc = if encrypted {
+            BlockLoc {
+                pack_id,
+                offset,
+                len,
+                raw_len: 0,
+                flags: PACK_FLAG_ENC_AES256GCM,
+            }
+        } else {
+            BlockLoc {
+                pack_id,
+                offset,
+                len,
+                raw_len: len,
+                flags: 0,
+            }
         };
         loc.validate()?;
         out.push((bdig, loc));
@@ -334,7 +545,7 @@ pub async fn push_cowfs_snapshot_pinned<H: HeadStore, P: PackStore, T: OciTransp
     let _gc = head_store.acquire_gc_lock(false).await?;
     let (head, pin) = head_store.pin_view(volume, snapshot, exact_head).await?;
     let res = push_pinned_snapshot(
-        head_store, pack_store, volume, head.root, client, repo, reference, opts,
+        head_store, pack_store, volume, &head, client, repo, reference, opts,
     )
     .await;
     if let Some(p) = pin {
@@ -348,72 +559,188 @@ async fn push_pinned_snapshot<H: HeadStore, P: PackStore, T: OciTransport>(
     head_store: &H,
     pack_store: &P,
     volume: &VolumeId,
-    root_digest: Digest,
+    head: &VolumeHead,
     client: &OciClient<T>,
     repo: &str,
     reference: &str,
     opts: OciPushOptions,
 ) -> Result<CowfsOciPushResp> {
+    if opts
+        .extra_annotations
+        .keys()
+        .any(|k| is_reserved_encryption_annotation(k))
+    {
+        return Err(Errno::EINVAL);
+    }
+    let root_digest = head.root;
     let raw_root = head_store.get_node(&root_digest).await?;
-    let root_obj = RootObject::decode_verified(&root_digest, &raw_root)?;
+    let root_is_cowe = is_encrypted_envelope(&raw_root);
+
+    if let Some(ref meta) = head.encryption {
+        meta.validate()?;
+    }
 
     let mut visited: HashSet<Digest> = HashSet::new();
     let mut nodes: Vec<(Digest, Vec<u8>)> = Vec::new();
     let mut blocks_by_pack: BTreeMap<PackId, Vec<(Digest, BlockLoc)>> = BTreeMap::new();
     let mut seen_blocks: HashSet<Digest> = HashSet::new();
 
-    visited.insert(root_digest);
-    nodes.push((root_digest, raw_root));
+    let (export_enc, subvols_map): (ParsedSnapshotEncryption, BTreeMap<String, String>) =
+        match (head.encryption.as_ref(), root_is_cowe) {
+            (Some(meta), false) if meta.mode == VolumeEncryptionMode::Encrypted => {
+                // Plaintext root on an Encrypted volume — fail closed against downgrade.
+                return Err(Errno::EACCES);
+            }
+            (Some(meta), true) if meta.mode == VolumeEncryptionMode::PublicUnencrypted => {
+                // Contradictory metadata: encrypted envelope on PublicUnencrypted volume.
+                return Err(Errno::EINVAL);
+            }
+            (meta_opt, true) => {
+                // Locked policy: NEVER export an Encrypted volume with `public_unencrypted`.
+                if opts.allow_public_unencrypted {
+                    return Err(Errno::EACCES);
+                }
+                let root_meta = inspect_outer_envelope_verified(&root_digest, &raw_root)?;
+                if root_meta.kind != EnvelopeKind::RootObject
+                    || root_meta.node_level != ENVELOPE_ROOT_NODE_LEVEL
+                    || root_meta.origin_lineage_id.is_zero()
+                    || root_meta.key_epoch < KEY_EPOCH_INITIAL
+                    || !root_meta.outer_blocks.is_empty()
+                {
+                    return Err(Errno::EIO);
+                }
+                if let Some(meta) = meta_opt
+                    && !meta.allows_lineage(&root_meta.origin_lineage_id)
+                {
+                    return Err(Errno::EACCES);
+                }
+                visited.insert(root_digest);
+                nodes.push((root_digest, raw_root));
 
-    for sv_root in root_obj.subvols.values() {
-        let mut stack = vec![*sv_root];
-        while let Some(d) = stack.pop() {
-            if !visited.insert(d) {
-                continue;
-            }
-            let raw = head_store.get_node(&d).await?;
-            let node = Node::decode_verified(&d, &raw)?;
-            nodes.push((d, raw));
-            match node {
-                Node::Internal { entries, .. } => {
-                    for e in entries.into_iter().rev() {
-                        if !visited.contains(&e.child) {
-                            stack.push(e.child);
+                let mut verified_levels: HashMap<Digest, u8> = HashMap::new();
+                let mut stack: Vec<(Digest, Option<u8>)> = root_meta
+                    .outer_edges
+                    .iter()
+                    .rev()
+                    .map(|&(d, lvl)| (d, (lvl != ENVELOPE_EDGE_LEVEL_ANY).then_some(lvl)))
+                    .collect();
+
+                while let Some((d, expected_level)) = stack.pop() {
+                    if let Some(&cached) = verified_levels.get(&d) {
+                        if expected_level.is_some_and(|exp| exp != cached) {
+                            return Err(Errno::EIO);
+                        }
+                        continue;
+                    }
+                    let raw = head_store.get_node(&d).await?;
+                    if !is_encrypted_envelope(&raw) {
+                        return Err(Errno::EACCES);
+                    }
+                    let env_meta = inspect_outer_envelope_verified(&d, &raw)?;
+                    if env_meta.kind != EnvelopeKind::Node
+                        || env_meta.node_level == ENVELOPE_ROOT_NODE_LEVEL
+                        || env_meta.origin_lineage_id.is_zero()
+                        || env_meta.key_epoch < KEY_EPOCH_INITIAL
+                        || expected_level.is_some_and(|exp| exp != env_meta.node_level)
+                    {
+                        return Err(Errno::EIO);
+                    }
+                    if let Some(meta) = meta_opt
+                        && !meta.allows_lineage(&env_meta.origin_lineage_id)
+                    {
+                        return Err(Errno::EACCES);
+                    }
+                    verified_levels.insert(d, env_meta.node_level);
+                    visited.insert(d);
+                    nodes.push((d, raw));
+                    if env_meta.node_level > 0 {
+                        let child_level = env_meta.node_level - 1;
+                        for &(child, edge_lvl) in env_meta.outer_edges.iter().rev() {
+                            if edge_lvl != child_level {
+                                return Err(Errno::EIO);
+                            }
+                            stack.push((child, Some(child_level)));
+                        }
+                    } else {
+                        for bdig in env_meta.outer_blocks {
+                            if seen_blocks.insert(bdig) {
+                                let loc =
+                                    head_store.lookup_block(&bdig).await?.ok_or(Errno::EIO)?;
+                                loc.validate()?;
+                                if loc.flags != PACK_FLAG_ENC_AES256GCM || loc.raw_len != 0 {
+                                    return Err(Errno::EACCES);
+                                }
+                                blocks_by_pack
+                                    .entry(loc.pack_id.clone())
+                                    .or_default()
+                                    .push((bdig, loc));
+                            }
                         }
                     }
                 }
-                Node::Leaf { entries } => {
-                    for e in entries {
-                        if e.key.kind != KIND_EXTENT_DATA {
-                            continue;
-                        }
-                        if let ExtentDataValue::Extent { digest: bdig, .. } =
-                            ExtentDataValue::decode(&e.value)?
-                            && seen_blocks.insert(bdig)
-                        {
-                            let loc = head_store.lookup_block(&bdig).await?.ok_or(Errno::EIO)?;
-                            loc.validate()?;
-                            blocks_by_pack
-                                .entry(loc.pack_id.clone())
-                                .or_default()
-                                .push((bdig, loc));
-                        }
-                    }
-                }
+                // Omit subvolume names from plaintext OCI config JSON for encrypted snapshots.
+                (
+                    ParsedSnapshotEncryption::Encrypted {
+                        origin_lineage_id: root_meta.origin_lineage_id,
+                        key_epoch: root_meta.key_epoch,
+                    },
+                    BTreeMap::new(),
+                )
             }
-        }
-    }
+            (Some(meta), false) => {
+                debug_assert_eq!(meta.mode, VolumeEncryptionMode::PublicUnencrypted);
+                if !opts.allow_public_unencrypted {
+                    return Err(Errno::EACCES);
+                }
+                let root_obj = RootObject::decode_verified(&root_digest, &raw_root)?;
+                visited.insert(root_digest);
+                nodes.push((root_digest, raw_root));
+                walk_plaintext_nodes(
+                    head_store,
+                    &root_obj,
+                    &mut visited,
+                    &mut nodes,
+                    &mut seen_blocks,
+                    &mut blocks_by_pack,
+                )
+                .await?;
+                let subvols = root_obj
+                    .subvols
+                    .iter()
+                    .map(|(k, v)| (k.clone(), digest_to_hex(v)))
+                    .collect();
+                (ParsedSnapshotEncryption::PublicUnencrypted, subvols)
+            }
+            (None, false) => {
+                if opts.strict_encryption_policy && !opts.allow_public_unencrypted {
+                    return Err(Errno::EACCES);
+                }
+                let root_obj = RootObject::decode_verified(&root_digest, &raw_root)?;
+                visited.insert(root_digest);
+                nodes.push((root_digest, raw_root));
+                walk_plaintext_nodes(
+                    head_store,
+                    &root_obj,
+                    &mut visited,
+                    &mut nodes,
+                    &mut seen_blocks,
+                    &mut blocks_by_pack,
+                )
+                .await?;
+                let subvols = root_obj
+                    .subvols
+                    .iter()
+                    .map(|(k, v)| (k.clone(), digest_to_hex(v)))
+                    .collect();
+                (ParsedSnapshotEncryption::PublicUnencrypted, subvols)
+            }
+        };
 
     let node_count = nodes.len() as u64;
     let nodepack_blobs = encode_nodepacks(nodes)?;
     let all_pack_ids: Vec<PackId> = blocks_by_pack.keys().cloned().collect();
     let max_packs = opts.max_layers_per_shard.max(1);
-
-    let subvols_map: BTreeMap<String, String> = root_obj
-        .subvols
-        .iter()
-        .map(|(k, v)| (k.clone(), digest_to_hex(v)))
-        .collect();
+    let enc_ann = encryption_annotations(export_enc);
 
     // Partition packs into shards (each shard has <= `max_packs` raw COWP pack layers).
     let pack_chunks: Vec<&[PackId]> = if all_pack_ids.is_empty() {
@@ -497,7 +824,20 @@ async fn push_pinned_snapshot<H: HeadStore, P: PackStore, T: OciTransport>(
             if raw_pack.len() as u64 != pack_len || digest_to_hex(&sha384(&raw_pack)) != pid.0 {
                 return Err(Errno::EIO);
             }
-            let _ = decode_pack_trailer(&raw_pack)?;
+            let trailer = decode_pack_trailer(&raw_pack)?;
+            validate_pack_trailer_for_mode(&trailer, export_enc.is_encrypted())?;
+            if let Some(expected_blks) = blocks_by_pack.get(pid) {
+                let mut by_dig: HashMap<Digest, (u32, u32, u32, u16)> =
+                    HashMap::with_capacity(trailer.entries.len());
+                for e in &trailer.entries {
+                    by_dig.insert(e.digest, (e.offset, e.len, e.raw_len, e.flags));
+                }
+                for (bdig, loc) in expected_blks {
+                    if by_dig.get(bdig) != Some(&(loc.offset, loc.len, loc.raw_len, loc.flags)) {
+                        return Err(Errno::EIO);
+                    }
+                }
+            }
             let oci_digest = oci_sha256(&raw_pack).to_prefixed();
             let size = if let Some(remote_len) = client.head_blob(repo, &oci_digest).await? {
                 if remote_len != pack_len {
@@ -567,10 +907,14 @@ async fn push_pinned_snapshot<H: HeadStore, P: PackStore, T: OciTransport>(
             },
             layers,
             subject: None,
-            annotations: if !use_index && !opts.extra_annotations.is_empty() {
-                Some(opts.extra_annotations.clone())
-            } else {
-                None
+            annotations: {
+                let mut m_ann = enc_ann.clone();
+                if !use_index {
+                    for (k, v) in &opts.extra_annotations {
+                        m_ann.insert(k.clone(), v.clone());
+                    }
+                }
+                Some(m_ann)
             },
         };
         let manifest_bytes = serde_json::to_vec(&manifest).map_err(|_| Errno::EIO)?;
@@ -603,7 +947,7 @@ async fn push_pinned_snapshot<H: HeadStore, P: PackStore, T: OciTransport>(
     }
 
     if use_index {
-        let mut ann = BTreeMap::new();
+        let mut ann = enc_ann.clone();
         ann.insert("org.os.cowfs.root".into(), digest_to_hex(&root_digest));
         ann.insert("org.os.cowfs.volume".into(), volume.0.clone());
         for (k, v) in &opts.extra_annotations {
@@ -647,10 +991,66 @@ async fn push_pinned_snapshot<H: HeadStore, P: PackStore, T: OciTransport>(
     }
 }
 
+async fn walk_plaintext_nodes<H: HeadStore>(
+    head_store: &H,
+    root_obj: &RootObject,
+    visited: &mut HashSet<Digest>,
+    nodes: &mut Vec<(Digest, Vec<u8>)>,
+    seen_blocks: &mut HashSet<Digest>,
+    blocks_by_pack: &mut BTreeMap<PackId, Vec<(Digest, BlockLoc)>>,
+) -> Result<()> {
+    for sv_root in root_obj.subvols.values() {
+        let mut stack = vec![*sv_root];
+        while let Some(d) = stack.pop() {
+            if !visited.insert(d) {
+                continue;
+            }
+            let raw = head_store.get_node(&d).await?;
+            if is_encrypted_envelope(&raw) {
+                return Err(Errno::EACCES);
+            }
+            let node = Node::decode_verified(&d, &raw)?;
+            nodes.push((d, raw));
+            match node {
+                Node::Internal { entries, .. } => {
+                    for e in entries.into_iter().rev() {
+                        if !visited.contains(&e.child) {
+                            stack.push(e.child);
+                        }
+                    }
+                }
+                Node::Leaf { entries } => {
+                    for e in entries {
+                        if e.key.kind != KIND_EXTENT_DATA {
+                            continue;
+                        }
+                        if let ExtentDataValue::Extent { digest: bdig, .. } =
+                            ExtentDataValue::decode(&e.value)?
+                            && seen_blocks.insert(bdig)
+                        {
+                            let loc = head_store.lookup_block(&bdig).await?.ok_or(Errno::EIO)?;
+                            loc.validate()?;
+                            if loc.flags != 0 || loc.raw_len != loc.len {
+                                return Err(Errno::EACCES);
+                            }
+                            blocks_by_pack
+                                .entry(loc.pack_id.clone())
+                                .or_default()
+                                .push((bdig, loc));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 struct ResolvedSnapshot {
     manifest_digest: String,
     root_digest: Digest,
     volume_uuid: String,
+    encryption: ParsedSnapshotEncryption,
     nodes: HashMap<Digest, Vec<u8>>,
     blocks: HashMap<Digest, BlockLoc>,
     /// Explicit manifest-authenticated `(CasDigest PackId -> (OciSha256, pack_size))` mapping.
@@ -661,6 +1061,7 @@ async fn resolve_snapshot_metadata<T: OciTransport>(
     client: &OciClient<T>,
     repo: &str,
     reference: &str,
+    allow_public_unencrypted: bool,
 ) -> Result<ResolvedSnapshot> {
     let (top_digest, _top_mt, top_bytes) = client.get_manifest(repo, reference).await?;
     let val: serde_json::Value = os_image::parse(&top_bytes).map_err(|_| Errno::EIO)?;
@@ -674,6 +1075,7 @@ async fn resolve_snapshot_metadata<T: OciTransport>(
     const MAX_SNAPSHOT_PACKS: usize = 65_536;
 
     let mut shard_manifests: Vec<OciImageManifest> = Vec::new();
+    let top_encryption: ParsedSnapshotEncryption;
     if obj.contains_key("manifests") {
         let index: OciImageIndex = serde_json::from_value(val).map_err(|_| Errno::EIO)?;
         if index.artifact_type.as_deref() != Some(COWFS_SNAPSHOT_ARTIFACT_TYPE) {
@@ -685,12 +1087,17 @@ async fn resolve_snapshot_metadata<T: OciTransport>(
         if index.manifests.len() > MAX_SNAPSHOT_SHARDS {
             return Err(Errno::EFBIG);
         }
+        top_encryption = parse_encryption_annotations(index.annotations.as_ref())?;
         for desc in &index.manifests {
             if os_oci::parse_sha256_digest(&desc.digest).is_none() {
                 return Err(Errno::EIO);
             }
             let (_d, _mt, raw) = client.get_manifest(repo, &desc.digest).await?;
             let m: OciImageManifest = os_image::parse(&raw).map_err(|_| Errno::EIO)?;
+            let shard_enc = parse_encryption_annotations(m.annotations.as_ref())?;
+            if shard_enc != top_encryption {
+                return Err(Errno::EACCES);
+            }
             shard_manifests.push(m);
         }
     } else if obj.contains_key("config") && obj.contains_key("layers") {
@@ -700,10 +1107,16 @@ async fn resolve_snapshot_metadata<T: OciTransport>(
         {
             return Err(Errno::EINVAL);
         }
+        top_encryption = parse_encryption_annotations(m.annotations.as_ref())?;
         shard_manifests.push(m);
     } else {
         return Err(Errno::EINVAL);
     }
+
+    if !top_encryption.is_encrypted() && !allow_public_unencrypted {
+        return Err(Errno::EACCES);
+    }
+    let is_encrypted = top_encryption.is_encrypted();
 
     let mut root_digest: Option<Digest> = None;
     let mut volume_uuid: Option<String> = None;
@@ -755,7 +1168,7 @@ async fn resolve_snapshot_metadata<T: OciTransport>(
                 }
                 COWFS_BLOCKDIR_LAYER_MEDIA_TYPE => {
                     let raw = client.get_blob(repo, &layer.digest).await?;
-                    for (bdig, loc) in decode_blockdir(&raw)? {
+                    for (bdig, loc) in decode_blockdir_with_mode(&raw, is_encrypted)? {
                         if !blocks.contains_key(&bdig) {
                             if blocks.len() >= MAX_SNAPSHOT_BLOCKS {
                                 return Err(Errno::EFBIG);
@@ -801,7 +1214,52 @@ async fn resolve_snapshot_metadata<T: OciTransport>(
 
     let root_digest = root_digest.ok_or(Errno::EIO)?;
     let root_raw = nodes.get(&root_digest).ok_or(Errno::EIO)?;
-    let _root_obj = RootObject::decode_verified(&root_digest, root_raw)?;
+    match top_encryption {
+        ParsedSnapshotEncryption::Encrypted {
+            origin_lineage_id,
+            key_epoch,
+        } => {
+            if !is_encrypted_envelope(root_raw) {
+                return Err(Errno::EACCES);
+            }
+            let root_meta = inspect_outer_envelope_verified(&root_digest, root_raw)?;
+            if root_meta.kind != EnvelopeKind::RootObject
+                || root_meta.node_level != ENVELOPE_ROOT_NODE_LEVEL
+                || root_meta.origin_lineage_id != origin_lineage_id
+                || root_meta.key_epoch != key_epoch
+                || !root_meta.outer_blocks.is_empty()
+            {
+                return Err(Errno::EACCES);
+            }
+            for (d, raw) in &nodes {
+                if *d == root_digest {
+                    continue;
+                }
+                if !is_encrypted_envelope(raw) {
+                    return Err(Errno::EACCES);
+                }
+                let meta = inspect_outer_envelope_verified(d, raw)?;
+                if meta.kind != EnvelopeKind::Node
+                    || meta.origin_lineage_id.is_zero()
+                    || meta.key_epoch < KEY_EPOCH_INITIAL
+                {
+                    return Err(Errno::EACCES);
+                }
+            }
+        }
+        ParsedSnapshotEncryption::PublicUnencrypted
+        | ParsedSnapshotEncryption::LegacyUnannotated => {
+            if is_encrypted_envelope(root_raw) {
+                return Err(Errno::EACCES);
+            }
+            let _root_obj = RootObject::decode_verified(&root_digest, root_raw)?;
+            for (d, raw) in &nodes {
+                if *d != root_digest && is_encrypted_envelope(raw) {
+                    return Err(Errno::EACCES);
+                }
+            }
+        }
+    }
     // Verify every block location references a pack declared in the artifact.
     for loc in blocks.values() {
         let Some(&(_, psize)) = packs.get(&loc.pack_id) else {
@@ -816,6 +1274,7 @@ async fn resolve_snapshot_metadata<T: OciTransport>(
         manifest_digest: top_digest,
         root_digest,
         volume_uuid: volume_uuid.unwrap_or_else(|| format!("oci-{repo}")),
+        encryption: top_encryption,
         nodes,
         blocks,
         packs,
@@ -826,8 +1285,10 @@ async fn resolve_snapshot_metadata<T: OciTransport>(
 /// `HeadStore`/`PackStore` with zero byte-format conversion, full Merkle verification, and
 /// atomic head/snapshot publication.
 ///
-/// Requires a `trust` anchor (verifying an ML-DSA-87 `os.oci.artifact.v3` referrer signature and
-/// pinning the resolved subject digest) unless `allow_unsigned_dev` is explicitly `true`.
+/// Refuses plaintext downgrade when the destination volume is already `Encrypted`, and validates
+/// that OCI manifest encryption annotations match actual `COWE` v2 / `COWP` v2 blob formats.
+/// For explicit Wave E import policy (default `allow_public_unencrypted = false` and optional
+/// authenticated `VolumeCryptoContext` verification), call [`pull_cowfs_snapshot_with_options`].
 #[allow(clippy::too_many_arguments)]
 pub async fn pull_cowfs_snapshot<T: OciTransport, H: HeadStore, P: PackStore>(
     client: &OciClient<T>,
@@ -840,6 +1301,57 @@ pub async fn pull_cowfs_snapshot<T: OciTransport, H: HeadStore, P: PackStore>(
     now: Timespec,
     trust: Option<&os_image::Trust>,
     allow_unsigned_dev: bool,
+) -> Result<CowfsOciPullResp> {
+    let dest_is_encrypted = match dest_head_store.read_head(dest_volume).await {
+        Ok(h) => {
+            h.encryption
+                .as_ref()
+                .is_some_and(|m| m.mode.is_encrypted())
+                || dest_head_store
+                    .get_node(&h.root)
+                    .await
+                    .is_ok_and(|raw| is_encrypted_envelope(&raw))
+        }
+        Err(Errno::ENOENT) => false,
+        Err(e) => return Err(e),
+    };
+    pull_cowfs_snapshot_with_options(
+        client,
+        repo,
+        reference,
+        dest_head_store,
+        dest_pack_store,
+        dest_volume,
+        snapshot_name,
+        now,
+        trust,
+        allow_unsigned_dev,
+        OciPullOptions {
+            allow_public_unencrypted: !dest_is_encrypted,
+            crypto: None,
+        },
+    )
+    .await
+}
+
+/// Pull a `cowfs` snapshot artifact from an OCI registry with explicit Wave E [`OciPullOptions`].
+///
+/// Requires `opts.allow_public_unencrypted == true` to import plaintext snapshots (otherwise fails
+/// closed with `Errno::EACCES`). Always validates that manifest `org.os.cowfs.encryption_mode`
+/// annotations match actual `COWE` v2 node envelopes and `COWP` v2 pack entries.
+#[allow(clippy::too_many_arguments)]
+pub async fn pull_cowfs_snapshot_with_options<T: OciTransport, H: HeadStore, P: PackStore>(
+    client: &OciClient<T>,
+    repo: &str,
+    reference: &str,
+    dest_head_store: &H,
+    dest_pack_store: &P,
+    dest_volume: &VolumeId,
+    snapshot_name: Option<&str>,
+    now: Timespec,
+    trust: Option<&os_image::Trust>,
+    allow_unsigned_dev: bool,
+    opts: OciPullOptions,
 ) -> Result<CowfsOciPullResp> {
     if let Some(ver) = dest_head_store.format_version().await?
         && ver != COWFS_FORMAT_VERSION
@@ -855,12 +1367,32 @@ pub async fn pull_cowfs_snapshot<T: OciTransport, H: HeadStore, P: PackStore>(
         return Err(Errno::EACCES);
     };
 
-    let resolved = resolve_snapshot_metadata(client, repo, &pinned_ref).await?;
+    let resolved =
+        resolve_snapshot_metadata(client, repo, &pinned_ref, opts.allow_public_unencrypted).await?;
+    let snap_is_encrypted = resolved.encryption.is_encrypted();
+    if let Some(ref ctx) = opts.crypto
+        && ctx.is_encrypted() != snap_is_encrypted
+    {
+        return Err(Errno::EACCES);
+    }
     let _gc = dest_head_store.acquire_gc_lock(false).await?;
 
     let acquired_lease: Option<WriterLease>;
     let expected_lease = match dest_head_store.read_head(dest_volume).await {
-        Ok(_) => {
+        Ok(existing_head) => {
+            let existing_enc = existing_head.encryption.as_ref().map(|m| m.mode);
+            let existing_root_cowe = dest_head_store
+                .get_node(&existing_head.root)
+                .await
+                .is_ok_and(|raw| is_encrypted_envelope(&raw));
+            if (existing_enc == Some(VolumeEncryptionMode::Encrypted) || existing_root_cowe)
+                && !snap_is_encrypted
+            {
+                return Err(Errno::EACCES);
+            }
+            if existing_enc == Some(VolumeEncryptionMode::PublicUnencrypted) && snap_is_encrypted {
+                return Err(Errno::EINVAL);
+            }
             let lease = dest_head_store
                 .acquire_writer(dest_volume, WriterMode::Exclusive)
                 .await?;
@@ -894,6 +1426,7 @@ pub async fn pull_cowfs_snapshot<T: OciTransport, H: HeadStore, P: PackStore>(
                     return Err(Errno::EIO);
                 }
                 let trailer = decode_pack_trailer(&raw_pack)?;
+                validate_pack_trailer_for_mode(&trailer, snap_is_encrypted)?;
                 // Verify every block digest inside the COWP pack before writing.
                 for e in &trailer.entries {
                     let start = e.offset as usize;
@@ -948,6 +1481,7 @@ pub async fn pull_cowfs_snapshot<T: OciTransport, H: HeadStore, P: PackStore>(
                     return Err(Errno::EIO);
                 }
                 let trailer = decode_pack_trailer(&raw_pack)?;
+                validate_pack_trailer_for_mode(&trailer, snap_is_encrypted)?;
                 let locs: Vec<(Digest, BlockLoc)> = trailer
                     .entries
                     .iter()
@@ -976,12 +1510,13 @@ pub async fn pull_cowfs_snapshot<T: OciTransport, H: HeadStore, P: PackStore>(
             .await?;
 
         let verify_epoch = expected_lease.map_or(0, |(_, _, ep)| ep.saturating_add(1));
-        let report = crate::fsck::verify_root_reachable(
+        let report = crate::fsck::verify_root_reachable_with_crypto(
             dest_head_store,
             dest_pack_store,
             &dest_volume.0,
             verify_epoch,
             resolved.root_digest,
+            opts.crypto.as_ref(),
         )
         .await?;
         if !report.ok {
@@ -1049,6 +1584,7 @@ pub struct OciSnapshotHeadStore<T: OciTransport> {
     repo: String,
     manifest_digest: String,
     root_digest: Digest,
+    encryption: Option<VolumeEncryptionMeta>,
     verified_key: Option<String>,
     nodes: HashMap<Digest, Vec<u8>>,
     blocks: HashMap<Digest, BlockLoc>,
@@ -1057,10 +1593,12 @@ pub struct OciSnapshotHeadStore<T: OciTransport> {
 }
 
 /// Lazy read-only [`PackStore`] fetching `COWP` byte ranges on demand via bounded `<= 1 MiB`
-/// HTTP `Range` requests (max 4 concurrent via `[AsyncMutex; 4]`) against the configured registry.
+/// (+56B Wave E encryption framing when encrypted) HTTP `Range` requests (max 4 concurrent via
+/// `[AsyncMutex; 4]`) against the configured registry.
 pub struct OciSnapshotPackStore<T: OciTransport> {
     client: OciClient<T>,
     repo: String,
+    encrypted: bool,
     packs: HashMap<PackId, (OciSha256, u64)>,
     reads: [AsyncMutex; 4],
     next_read: Cell<usize>,
@@ -1091,7 +1629,7 @@ impl<T: OciTransport> OciSnapshotHeadStore<T> {
             ephemeral_if_unmodified: false,
             modified: false,
             updated_at: Timespec { sec: 0, nsec: 0 },
-            encryption: None,
+            encryption: self.encryption.clone(),
         }
     }
 }
@@ -1304,7 +1842,12 @@ impl<T: OciTransport> PackStore for OciSnapshotPackStore<T> {
         len: u32,
     ) -> BoxFuture<'a, Vec<u8>> {
         Box::pin(async move {
-            if len > EXTENT_MAX_BYTES {
+            let max_len = if self.encrypted {
+                EXTENT_MAX_BYTES + PACK_ENC_FRAMING_BYTES
+            } else {
+                EXTENT_MAX_BYTES
+            };
+            if len > max_len {
                 return Err(Errno::EFBIG);
             }
             let &(oci_digest, pack_size) = self.packs.get(pack_id).ok_or(Errno::ENOENT)?;
@@ -1372,10 +1915,44 @@ pub async fn open_oci_snapshot_cowfs<T: OciTransport>(
     client: OciClient<T>,
     repo: &str,
     reference: &str,
-    mut config: CowFsConfig,
+    config: CowFsConfig,
     trust: Option<&os_image::Trust>,
     allow_unsigned_dev: bool,
 ) -> Result<CowFs<OciSnapshotHeadStore<T>, OciSnapshotPackStore<T>>> {
+    let allow_public_unencrypted = !config
+        .crypto
+        .as_ref()
+        .is_some_and(VolumeCryptoContext::is_encrypted);
+    open_oci_snapshot_cowfs_with_options(
+        client,
+        repo,
+        reference,
+        config,
+        trust,
+        allow_unsigned_dev,
+        OciPullOptions {
+            allow_public_unencrypted,
+            crypto: None,
+        },
+    )
+    .await
+}
+
+/// Mount an OCI `cowfs` snapshot artifact lazily read-only with explicit Wave E [`OciPullOptions`].
+pub async fn open_oci_snapshot_cowfs_with_options<T: OciTransport>(
+    client: OciClient<T>,
+    repo: &str,
+    reference: &str,
+    mut config: CowFsConfig,
+    trust: Option<&os_image::Trust>,
+    allow_unsigned_dev: bool,
+    opts: OciPullOptions,
+) -> Result<CowFs<OciSnapshotHeadStore<T>, OciSnapshotPackStore<T>>> {
+    if config.crypto.is_none()
+        && let Some(ctx) = opts.crypto
+    {
+        config.crypto = Some(ctx);
+    }
     let (pinned_ref, verified_key) = if let Some(t) = trust {
         let (digest, key_id) = verify_pqc_referrers(&client, repo, reference, t).await?;
         (digest, Some(key_id))
@@ -1384,7 +1961,17 @@ pub async fn open_oci_snapshot_cowfs<T: OciTransport>(
     } else {
         return Err(Errno::EACCES);
     };
-    let resolved = resolve_snapshot_metadata(&client, repo, &pinned_ref).await?;
+    let resolved =
+        resolve_snapshot_metadata(&client, repo, &pinned_ref, opts.allow_public_unencrypted)
+            .await?;
+    let snap_is_encrypted = resolved.encryption.is_encrypted();
+    match config.crypto.as_ref() {
+        Some(ctx) if ctx.is_encrypted() && !snap_is_encrypted => return Err(Errno::EACCES),
+        Some(ctx) if !ctx.is_encrypted() && snap_is_encrypted => return Err(Errno::EACCES),
+        None if snap_is_encrypted => return Err(Errno::EACCES),
+        _ => {}
+    }
+    let encryption_meta = resolved.encryption.to_meta()?;
     let volume = VolumeId(resolved.volume_uuid);
     let pack_ids: HashSet<PackId> = resolved.packs.keys().cloned().collect();
 
@@ -1393,6 +1980,7 @@ pub async fn open_oci_snapshot_cowfs<T: OciTransport>(
         repo: repo.to_string(),
         manifest_digest: resolved.manifest_digest,
         root_digest: resolved.root_digest,
+        encryption: encryption_meta,
         verified_key,
         nodes: resolved.nodes,
         blocks: resolved.blocks,
@@ -1402,6 +1990,7 @@ pub async fn open_oci_snapshot_cowfs<T: OciTransport>(
     let pack_store = Rc::new(OciSnapshotPackStore {
         client,
         repo: repo.to_string(),
+        encrypted: snap_is_encrypted,
         packs: resolved.packs,
         reads: Default::default(),
         next_read: Cell::new(0),
@@ -1417,4 +2006,590 @@ pub async fn open_oci_snapshot_cowfs<T: OciTransport>(
         config,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::oci_client::OciHttpReply;
+    use abi::fs::{OpenOptions, WriteAt};
+    use cowtree::memory::{MemoryHeadStore, MemoryPackStore};
+    use cowtree::{LineageKeyring, VolumeDek, generate_lineage_id};
+    use std::cell::RefCell;
+    use std::sync::Arc;
+    use vfs::{Cred, Filesystem};
+
+    #[derive(Default)]
+    struct InMemRegistry {
+        blobs: RefCell<HashMap<String, Vec<u8>>>,
+        manifests: RefCell<HashMap<String, (String, Vec<u8>)>>,
+    }
+
+    impl InMemRegistry {
+        fn client(self: &Rc<Self>) -> OciClient<Self> {
+            OciClient::new("https://registry.test", Rc::clone(self))
+        }
+    }
+
+    impl OciTransport for InMemRegistry {
+        fn request<'a>(
+            &'a self,
+            method: &'a str,
+            url: &'a str,
+            headers: &'a [(String, String)],
+            body: &'a [u8],
+        ) -> BoxFuture<'a, OciHttpReply> {
+            let method = method.to_string();
+            let url = url.to_string();
+            let headers = headers.to_vec();
+            let body = body.to_vec();
+            Box::pin(async move {
+                let path = url.strip_prefix("https://registry.test").unwrap_or(&url);
+                let (path_only, query) = path.split_once('?').unwrap_or((path, ""));
+                if let Some(rest) = path_only.strip_prefix("/v2/") {
+                    if let Some((repo, tail)) = rest.split_once("/blobs/uploads/") {
+                        let _ = (repo, tail);
+                        if let Some(dig) = query.strip_prefix("digest=") {
+                            self.blobs.borrow_mut().insert(dig.to_string(), body);
+                            return Ok(OciHttpReply {
+                                status: 201,
+                                headers: vec![("docker-content-digest".into(), dig.to_string())],
+                                body: vec![],
+                            });
+                        }
+                        return Ok(OciHttpReply {
+                            status: 202,
+                            headers: vec![("location".into(), format!("{path_only}up1"))],
+                            body: vec![],
+                        });
+                    }
+                    if let Some((_, dig)) = rest.split_once("/blobs/") {
+                        if method == "PUT" {
+                            self.blobs.borrow_mut().insert(dig.to_string(), body);
+                            return Ok(OciHttpReply {
+                                status: 201,
+                                headers: vec![],
+                                body: vec![],
+                            });
+                        }
+                        let blobs = self.blobs.borrow();
+                        let Some(data) = blobs.get(dig) else {
+                            return Ok(OciHttpReply {
+                                status: 404,
+                                headers: vec![],
+                                body: vec![],
+                            });
+                        };
+                        if method == "HEAD" {
+                            return Ok(OciHttpReply {
+                                status: 200,
+                                headers: vec![("content-length".into(), data.len().to_string())],
+                                body: vec![],
+                            });
+                        }
+                        if let Some((_, rng)) = headers
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("range"))
+                            && let Some(spec) = rng.strip_prefix("bytes=")
+                            && let Some((s, e)) = spec.split_once('-')
+                        {
+                            let start: usize = s.parse().unwrap();
+                            let end: usize = e.parse().unwrap();
+                            let slice = data[start..=end].to_vec();
+                            return Ok(OciHttpReply {
+                                status: 206,
+                                headers: vec![(
+                                    "content-range".into(),
+                                    format!("bytes {start}-{end}/{}", data.len()),
+                                )],
+                                body: slice,
+                            });
+                        }
+                        return Ok(OciHttpReply {
+                            status: 200,
+                            headers: vec![("content-length".into(), data.len().to_string())],
+                            body: data.clone(),
+                        });
+                    }
+                    if let Some((_, reference)) = rest.split_once("/manifests/") {
+                        if method == "PUT" {
+                            let mt = headers
+                                .iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                                .map(|(_, v)| v.clone())
+                                .unwrap_or_else(|| OCI_IMAGE_MANIFEST_MEDIA_TYPE.into());
+                            let dig = oci_sha256(&body).to_prefixed();
+                            self.manifests
+                                .borrow_mut()
+                                .insert(reference.to_string(), (mt.clone(), body.clone()));
+                            self.manifests
+                                .borrow_mut()
+                                .insert(dig.clone(), (mt, body));
+                            return Ok(OciHttpReply {
+                                status: 201,
+                                headers: vec![("docker-content-digest".into(), dig)],
+                                body: vec![],
+                            });
+                        }
+                        let mans = self.manifests.borrow();
+                        let Some((mt, data)) = mans.get(reference) else {
+                            return Ok(OciHttpReply {
+                                status: 404,
+                                headers: vec![],
+                                body: vec![],
+                            });
+                        };
+                        let dig = oci_sha256(data).to_prefixed();
+                        return Ok(OciHttpReply {
+                            status: 200,
+                            headers: vec![
+                                ("content-type".into(), mt.clone()),
+                                ("docker-content-digest".into(), dig),
+                            ],
+                            body: data.clone(),
+                        });
+                    }
+                }
+                Ok(OciHttpReply {
+                    status: 404,
+                    headers: vec![],
+                    body: vec![],
+                })
+            })
+        }
+    }
+
+    fn clock() -> crate::CowFsClock {
+        Rc::new(|| Timespec {
+            sec: 1_700_000_500,
+            nsec: 0,
+        })
+    }
+
+    #[test]
+    fn encrypted_oci_export_stays_encrypted_leaks_zero_plaintext_and_roundtrips() {
+        vfs::now_or_never(async {
+            let hs = Rc::new(MemoryHeadStore::new());
+            let ps = Rc::new(MemoryPackStore::new());
+            let vol = VolumeId("priv-enc-vol".into());
+            let now = (clock())();
+            let lineage = generate_lineage_id().unwrap();
+            let dek = VolumeDek::generate().unwrap();
+            let mut kr = LineageKeyring::new();
+            kr.insert(lineage, 1, dek).unwrap();
+            let crypto = VolumeCryptoContext::encrypted_rw(lineage, 1, Arc::new(kr)).unwrap();
+
+            CowFs::format_volume_with_crypto(
+                &*hs,
+                &*ps,
+                vol.clone(),
+                0,
+                0,
+                0o755,
+                now,
+                Some("PRIVATE_LABEL_MARKER"),
+                Some(&crypto),
+            )
+            .await
+            .unwrap();
+            let fs = CowFs::open(
+                hs.clone(),
+                ps.clone(),
+                vol.clone(),
+                CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                CowFsConfig::local_native(clock()).with_crypto(crypto.clone()),
+            )
+            .await
+            .unwrap();
+            let cred = Cred::root();
+            let rh = fs.root();
+            let mut wopts = OpenOptions::new();
+            wopts.write(true).create(true);
+
+            let inline_name = "ULTRA_SECRET_INLINE_FILENAME.txt";
+            let inline_secret = b"INLINE_TOP_SECRET_UNDER_2KIB_PAYLOAD_9911";
+            let (_, fi) = fs.create(&cred, &rh, inline_name, 0o600, &wopts).await.unwrap();
+            fs.write_at(&fi, inline_secret, WriteAt::Offset(0)).await.unwrap();
+            fs.release(&fi).await.unwrap();
+
+            let outline_name = "CLASSIFIED_BIG_FILE_NAME.bin";
+            let mut outline_secret = vec![0x42u8; 96 * 1024];
+            let needle = b"OUTLINE_SECRET_MARKER_XYZZY_7744";
+            outline_secret[128..128 + needle.len()].copy_from_slice(needle);
+            let (_, fb) = fs.create(&cred, &rh, outline_name, 0o600, &wopts).await.unwrap();
+            fs.write_at(&fb, &outline_secret, WriteAt::Offset(0)).await.unwrap();
+            fs.release(&fb).await.unwrap();
+            fs.commit_tx_group().await.unwrap();
+            fs.close_clean().await.unwrap();
+
+            let reg = Rc::new(InMemRegistry::default());
+            let client = reg.client();
+
+            // Locked policy: exporting an Encrypted volume with `allow_public_unencrypted = true`
+            // MUST fail closed with EACCES!
+            assert_eq!(
+                push_cowfs_snapshot(
+                    &*hs,
+                    &*ps,
+                    &vol,
+                    None,
+                    &client,
+                    "org/priv",
+                    "bad",
+                    OciPushOptions {
+                        allow_public_unencrypted: true,
+                        ..OciPushOptions::default()
+                    },
+                )
+                .await
+                .unwrap_err(),
+                Errno::EACCES
+            );
+
+            // Spoofing encryption annotations via `extra_annotations` MUST fail with EINVAL.
+            let mut spoof = BTreeMap::new();
+            spoof.insert(
+                COWFS_ENCRYPTION_MODE_ANNOTATION.into(),
+                ENCRYPTION_MODE_PUBLIC_UNENCRYPTED.into(),
+            );
+            assert_eq!(
+                push_cowfs_snapshot(
+                    &*hs,
+                    &*ps,
+                    &vol,
+                    None,
+                    &client,
+                    "org/priv",
+                    "spoof",
+                    OciPushOptions {
+                        extra_annotations: spoof,
+                        ..OciPushOptions::default()
+                    },
+                )
+                .await
+                .unwrap_err(),
+                Errno::EINVAL
+            );
+
+            // Default encrypted push succeeds (also test sharded OCI Image Index).
+            let pushed = push_cowfs_snapshot(
+                &*hs,
+                &*ps,
+                &vol,
+                None,
+                &client,
+                "org/priv",
+                "v1",
+                OciPushOptions {
+                    force_index: true,
+                    ..OciPushOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(pushed.media_type, OCI_IMAGE_INDEX_MEDIA_TYPE);
+
+            // Verify manifest annotations on index and shard manifest.
+            let (_, _, idx_bytes) = client.get_manifest("org/priv", "v1").await.unwrap();
+            let idx: OciImageIndex = serde_json::from_slice(&idx_bytes).unwrap();
+            let ann = idx.annotations.as_ref().unwrap();
+            assert_eq!(
+                ann.get(COWFS_ENCRYPTION_MODE_ANNOTATION).map(String::as_str),
+                Some(ENCRYPTION_MODE_ENCRYPTED)
+            );
+            assert_eq!(
+                ann.get(COWFS_ORIGIN_LINEAGE_ID_ANNOTATION).map(String::as_str),
+                Some(lineage_id_to_hex(&lineage).as_str())
+            );
+            assert_eq!(
+                ann.get(COWFS_KEY_EPOCH_ANNOTATION).map(String::as_str),
+                Some("1")
+            );
+
+            // Scan EVERY uploaded OCI blob AND manifest: zero plaintext content, inline data,
+            // filenames, label, or subvolume names!
+            let secrets: &[&[u8]] = &[
+                inline_name.as_bytes(),
+                inline_secret,
+                outline_name.as_bytes(),
+                needle,
+                b"PRIVATE_LABEL_MARKER",
+            ];
+            for (dig, raw) in reg.blobs.borrow().iter() {
+                for s in secrets {
+                    assert!(
+                        !raw.windows(s.len()).any(|w| w == *s),
+                        "plaintext secret leaked into OCI blob {dig}"
+                    );
+                }
+            }
+            for (rf, (_, raw)) in reg.manifests.borrow().iter() {
+                for s in secrets {
+                    assert!(
+                        !raw.windows(s.len()).any(|w| w == *s),
+                        "plaintext secret leaked into OCI manifest {rf}"
+                    );
+                }
+            }
+
+            // Lazy RO mount without DEK fails closed with EACCES.
+            assert_eq!(
+                open_oci_snapshot_cowfs_with_options(
+                    reg.client(),
+                    "org/priv",
+                    "v1",
+                    CowFsConfig::local_native(clock()),
+                    None,
+                    true,
+                    OciPullOptions::default(),
+                )
+                .await
+                .err(),
+                Some(Errno::EACCES)
+            );
+
+            // Lazy RO mount WITH keyring succeeds and decrypts both inline & outline files!
+            let mounted = open_oci_snapshot_cowfs_with_options(
+                reg.client(),
+                "org/priv",
+                "v1",
+                CowFsConfig::local_native(clock()).with_crypto(crypto.clone()),
+                None,
+                true,
+                OciPullOptions::default(),
+            )
+            .await
+            .unwrap();
+            let mut ropts = OpenOptions::new();
+            ropts.read(true);
+            let ei = mounted.lookup(&cred, &mounted.root(), inline_name).await.unwrap();
+            let ohi = mounted.open(&cred, &ei.handle, &ropts).await.unwrap();
+            let mut bi = vec![0u8; 256];
+            let ni = mounted.read_at(&ohi, &mut bi, 0).await.unwrap();
+            assert_eq!(&bi[..ni], inline_secret);
+            mounted.release(&ohi).await.unwrap();
+
+            let eb = mounted.lookup(&cred, &mounted.root(), outline_name).await.unwrap();
+            let ohb = mounted.open(&cred, &eb.handle, &ropts).await.unwrap();
+            let mut bb = vec![0u8; outline_secret.len()];
+            let nb = mounted.read_at(&ohb, &mut bb, 0).await.unwrap();
+            assert_eq!(&bb[..nb], outline_secret.as_slice());
+            mounted.release(&ohb).await.unwrap();
+
+            // Pull into fresh store works both zero-knowledge (`crypto: None`) and authenticated!
+            let dst_hs = Rc::new(MemoryHeadStore::new());
+            let dst_ps = Rc::new(MemoryPackStore::new());
+            let dst_vol = VolumeId("pulled-enc".into());
+            pull_cowfs_snapshot_with_options(
+                &client,
+                "org/priv",
+                "v1",
+                &*dst_hs,
+                &*dst_ps,
+                &dst_vol,
+                None,
+                now,
+                None,
+                true,
+                OciPullOptions {
+                    allow_public_unencrypted: false,
+                    crypto: Some(crypto),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                crate::fsck::verify_volume_zk(&*dst_hs, &*dst_ps, &dst_vol)
+                    .await
+                    .unwrap()
+                    .ok
+            );
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn oci_rejects_plaintext_export_without_opt_in_and_rejects_downgrade_on_import() {
+        vfs::now_or_never(async {
+            let hs = Rc::new(MemoryHeadStore::new());
+            let ps = Rc::new(MemoryPackStore::new());
+            let pub_vol = VolumeId("pub-sysroot".into());
+            let now = (clock())();
+            let pub_ctx = VolumeCryptoContext::public_unencrypted();
+            CowFs::format_volume_with_crypto(
+                &*hs,
+                &*ps,
+                pub_vol.clone(),
+                0,
+                0,
+                0o755,
+                now,
+                None,
+                Some(&pub_ctx),
+            )
+            .await
+            .unwrap();
+
+            let reg = Rc::new(InMemRegistry::default());
+            let client = reg.client();
+
+            // Annotated PublicUnencrypted volume requires explicit `allow_public_unencrypted: true`!
+            assert_eq!(
+                push_cowfs_snapshot(
+                    &*hs,
+                    &*ps,
+                    &pub_vol,
+                    None,
+                    &client,
+                    "org/pub",
+                    "v1",
+                    OciPushOptions::default(),
+                )
+                .await
+                .unwrap_err(),
+                Errno::EACCES
+            );
+
+            // With explicit opt-in, push succeeds and stamps `public_unencrypted`.
+            push_cowfs_snapshot(
+                &*hs,
+                &*ps,
+                &pub_vol,
+                None,
+                &client,
+                "org/pub",
+                "v1",
+                OciPushOptions {
+                    allow_public_unencrypted: true,
+                    ..OciPushOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+
+            // Importing plaintext with default `OciPullOptions` (`allow_public_unencrypted = false`)
+            // MUST fail closed with EACCES!
+            let dst_hs = Rc::new(MemoryHeadStore::new());
+            let dst_ps = Rc::new(MemoryPackStore::new());
+            assert_eq!(
+                pull_cowfs_snapshot_with_options(
+                    &client,
+                    "org/pub",
+                    "v1",
+                    &*dst_hs,
+                    &*dst_ps,
+                    &VolumeId("dst".into()),
+                    None,
+                    now,
+                    None,
+                    true,
+                    OciPullOptions::default(),
+                )
+                .await
+                .unwrap_err(),
+                Errno::EACCES
+            );
+
+            // Downgrade attack: rewrite plaintext manifest annotations to claim `"encrypted"` ->
+            // import MUST reject because actual root blob is NOT a COWE v2 envelope!
+            let (_, mt, m_bytes) = client.get_manifest("org/pub", "v1").await.unwrap();
+            let mut forged: OciImageManifest = serde_json::from_slice(&m_bytes).unwrap();
+            let lin = generate_lineage_id().unwrap();
+            let mut fake_ann = BTreeMap::new();
+            fake_ann.insert(
+                COWFS_ENCRYPTION_MODE_ANNOTATION.into(),
+                ENCRYPTION_MODE_ENCRYPTED.into(),
+            );
+            fake_ann.insert(
+                COWFS_ORIGIN_LINEAGE_ID_ANNOTATION.into(),
+                lineage_id_to_hex(&lin),
+            );
+            fake_ann.insert(COWFS_KEY_EPOCH_ANNOTATION.into(), "1".into());
+            forged.annotations = Some(fake_ann);
+            let forged_bytes = serde_json::to_vec(&forged).unwrap();
+            client
+                .put_manifest("org/pub", "forged-enc", &mt, &forged_bytes)
+                .await
+                .unwrap();
+            assert_eq!(
+                pull_cowfs_snapshot_with_options(
+                    &client,
+                    "org/pub",
+                    "forged-enc",
+                    &*dst_hs,
+                    &*dst_ps,
+                    &VolumeId("dst".into()),
+                    None,
+                    now,
+                    None,
+                    true,
+                    OciPullOptions::default(),
+                )
+                .await
+                .unwrap_err(),
+                Errno::EACCES
+            );
+
+            // Pulling plaintext snapshot over an existing Encrypted destination volume MUST fail!
+            let dek = VolumeDek::generate().unwrap();
+            let mut kr = LineageKeyring::new();
+            kr.insert(lin, 1, dek).unwrap();
+            let enc_ctx = VolumeCryptoContext::encrypted_rw(lin, 1, Arc::new(kr)).unwrap();
+            let enc_vol = VolumeId("existing-enc".into());
+            CowFs::format_volume_with_crypto(
+                &*dst_hs,
+                &*dst_ps,
+                enc_vol.clone(),
+                0,
+                0,
+                0o755,
+                now,
+                None,
+                Some(&enc_ctx),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                pull_cowfs_snapshot_with_options(
+                    &client,
+                    "org/pub",
+                    "v1",
+                    &*dst_hs,
+                    &*dst_ps,
+                    &enc_vol,
+                    None,
+                    now,
+                    None,
+                    true,
+                    OciPullOptions {
+                        allow_public_unencrypted: true,
+                        crypto: None,
+                    },
+                )
+                .await
+                .unwrap_err(),
+                Errno::EACCES
+            );
+            // Explicit opt-in pull into a fresh destination volume succeeds.
+            pull_cowfs_snapshot_with_options(
+                &client,
+                "org/pub",
+                "v1",
+                &*dst_hs,
+                &*dst_ps,
+                &VolumeId("fresh-pub".into()),
+                None,
+                now,
+                None,
+                true,
+                OciPullOptions {
+                    allow_public_unencrypted: true,
+                    crypto: None,
+                },
+            )
+            .await
+            .unwrap();
+        })
+        .unwrap();
+    }
 }

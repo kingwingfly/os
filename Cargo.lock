@@ -3183,10 +3183,12 @@ dependencies = [
  "os-cowtree",
  "os-nbd",
  "os-vfs",
+ "pqc-auth",
  "serde",
  "serde_json",
  "sha2 0.11.1",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -3310,12 +3312,17 @@ dependencies = [
 name = "os-nbd"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "libc",
  "os-abi",
  "os-cowfs",
  "os-cowtree",
  "os-vfs",
+ "pqc-auth",
+ "serde",
+ "serde_json",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -3481,10 +3488,13 @@ dependencies = [
  "os-abi",
  "os-cloud-iam",
  "os-core",
+ "os-cowfs",
+ "os-cowtree",
  "os-luks2",
  "os-posix",
  "os-sha256",
  "os-userland",
+ "os-vfs",
  "pqc-auth",
  "serde",
  "serde_json",

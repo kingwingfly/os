@@ -974,6 +974,8 @@ async fn unpublish_validates_persisted_actor_before_touching_target_and_retains_
         fence_file: Some(fence_path.clone()),
         handoff_socket: None,
         lock_file: Some(lock_path),
+        encryption_mode: None,
+        public_unencrypted_ro: false,
     };
     let desc_path = state
         .join("published")
@@ -1512,6 +1514,200 @@ async fn release_publish_lease_returns_retryable_error_when_store_fails() {
     ctrl.controller_unpublish_volume(ControllerUnpublishVolumeRequest {
         volume_id: vol.volume_id,
         node_id: "node-1".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn wave_e_csi_encryption_policy_fail_closed_and_authorized_stage() {
+    let root = unique_test_dir("wave-e");
+    let store_dir = root.join("store");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let cluster = Arc::new(MemoryClusterStore::new("default"));
+    let grant = csi_grant("u0");
+    let ctrl = Arc::new(OsCsiController::new(
+        Arc::clone(&cluster),
+        CsiControllerConfig::new("u0", grant.clone(), store_dir.clone()),
+    ));
+    let mut node_cfg = CsiNodeConfig::new(
+        "node-e",
+        "u0",
+        grant.clone(),
+        root.join("node"),
+        store_dir.clone(),
+    );
+    node_cfg.stage_mode = StageMode::HostSubvol;
+    let crypto_map = Arc::clone(&node_cfg.volume_crypto);
+    let node = Arc::new(OsCsiNode::new(Arc::clone(&cluster), node_cfg));
+
+    // 1. Controller refuses `public_unencrypted` mount flag on a writable volume capability!
+    let bad_rw_pub = VolumeCapability {
+        access_type: AccessType::Mount {
+            fs_type: "cowfs".into(),
+            mount_flags: vec!["rootflags=public_unencrypted".into()],
+        },
+        access_mode: AccessMode::SingleNodeWriter,
+    };
+    let err = ctrl
+        .create_volume(CreateVolumeRequest {
+            name: "bad-rw-pub".into(),
+            volume_capabilities: vec![bad_rw_pub],
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, CsiStatusCode::PermissionDenied);
+
+    // 2. Provision a CowFS volume, then reformat its head as Option 2 Encrypted (`COWE` v2).
+    let fs_cap = VolumeCapability {
+        access_type: AccessType::Mount {
+            fs_type: "cowfs".into(),
+            mount_flags: vec![],
+        },
+        access_mode: AccessMode::SingleNodeWriter,
+    };
+    let vol = ctrl
+        .create_volume(CreateVolumeRequest {
+            name: "enc-vol".into(),
+            volume_capabilities: vec![fs_cap.clone()],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .volume;
+
+    let lineage = cowtree::generate_lineage_id().unwrap();
+    let dek = cowtree::VolumeDek::generate().unwrap();
+    let mut kr = cowtree::LineageKeyring::new();
+    kr.insert(lineage, 1, dek).unwrap();
+    let enc_ctx = cowtree::VolumeCryptoContext::encrypted_rw(lineage, 1, Arc::new(kr)).unwrap();
+    {
+        let hs = os_cowfs::native_sqlite::NativeSqliteHeadStore::open(&store_dir).unwrap();
+        let now = abi::fs::Timespec {
+            sec: 1_700_000_000,
+            nsec: 0,
+        };
+        let vid = cowtree::VolumeId(vol.volume_id.clone());
+        let lease = vfs::now_or_never(cowtree::HeadStore::acquire_writer(
+            &hs,
+            &vid,
+            cowtree::WriterMode::Exclusive,
+        ))
+        .unwrap()
+        .unwrap();
+        let (new_head, init_nodes) = os_cowfs::CowFs::<
+            os_cowfs::native_sqlite::NativeSqliteHeadStore,
+            os_cowfs::native_sqlite::NativePackStore,
+        >::build_initial_volume_nodes_with_crypto(
+            vid,
+            0,
+            0,
+            0o755,
+            now,
+            None,
+            Some(&enc_ctx),
+        )
+        .unwrap();
+        vfs::now_or_never(cowtree::HeadStore::reformat_volume_with_lease(
+            &hs,
+            lease,
+            &new_head,
+            &init_nodes,
+        ))
+        .unwrap()
+        .unwrap();
+    }
+
+    let pub_resp = ctrl
+        .controller_publish_volume(ControllerPublishVolumeRequest {
+            volume_id: vol.volume_id.clone(),
+            node_id: "node-e".into(),
+            volume_capability: Some(fs_cap.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 3. Staging Encrypted volume WITHOUT VolumeCryptoContext MUST fail closed (PermissionDenied)!
+    let stage_path = root.join("stage-enc");
+    let stage_err = node
+        .node_stage_volume(NodeStageVolumeRequest {
+            volume_id: vol.volume_id.clone(),
+            publish_context: pub_resp.publish_context.clone(),
+            staging_target_path: stage_path.to_str().unwrap().into(),
+            volume_capability: Some(fs_cap.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(stage_err.code, CsiStatusCode::PermissionDenied);
+
+    // 4. Staging WITH valid VolumeCryptoContext succeeds cleanly!
+    crypto_map
+        .lock()
+        .unwrap()
+        .insert(vol.volume_id.clone(), enc_ctx);
+    node.node_stage_volume(NodeStageVolumeRequest {
+        volume_id: vol.volume_id.clone(),
+        publish_context: pub_resp.publish_context.clone(),
+        staging_target_path: stage_path.to_str().unwrap().into(),
+        volume_capability: Some(fs_cap),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // Publish via private shim RPC and confirm descriptor marks `encryption_mode = Some(Encrypted)`
+    // and `!public_unencrypted_ro`.
+    let target_path = root.join("target-enc");
+    let pub_req = NodePublishVolumeRequest {
+        volume_id: vol.volume_id.clone(),
+        publish_context: pub_resp.publish_context,
+        staging_target_path: stage_path.to_str().unwrap().into(),
+        target_path: target_path.to_str().unwrap().into(),
+        volume_capability: Some(VolumeCapability {
+            access_type: AccessType::Mount {
+                fs_type: "cowfs".into(),
+                mount_flags: vec![],
+            },
+            access_mode: AccessMode::SingleNodeWriter,
+        }),
+        readonly: false,
+        ..Default::default()
+    };
+    let router = CsiServiceRouter::new(ctrl.clone(), Some(ctrl.clone()), Some(node.clone()));
+    let wire = os_csi::proto::encode_node_publish_req(&pub_req);
+    router
+        .dispatch("/os.csi.NativeNode/PublishForShim", &wire)
+        .await
+        .unwrap();
+    let desc = os_csi::node::read_published_descriptor(&root.join("node"), &target_path)
+        .unwrap()
+        .expect("published descriptor exists");
+    assert_eq!(
+        desc.encryption_mode,
+        Some(cowtree::VolumeEncryptionMode::Encrypted)
+    );
+    assert!(!desc.public_unencrypted_ro);
+
+    node.node_unpublish_volume(NodeUnpublishVolumeRequest {
+        volume_id: vol.volume_id.clone(),
+        target_path: target_path.to_str().unwrap().into(),
+    })
+    .await
+    .unwrap();
+    node.node_unstage_volume(NodeUnstageVolumeRequest {
+        volume_id: vol.volume_id.clone(),
+        staging_target_path: stage_path.to_str().unwrap().into(),
+    })
+    .await
+    .unwrap();
+    ctrl.controller_unpublish_volume(ControllerUnpublishVolumeRequest {
+        volume_id: vol.volume_id,
+        node_id: "node-e".into(),
         ..Default::default()
     })
     .await

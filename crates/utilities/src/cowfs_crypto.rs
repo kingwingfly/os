@@ -1,0 +1,1363 @@
+//! Shared Wave E client-side zero-knowledge volume encryption helpers for `cowfs re-encrypt` and
+//! `cowfsck` (`crates/utilities/src/`).
+//!
+//! Portable across native Unix hosts and `wasm32-wasip1`:
+//! - Enforces strict owner-only (`0600` / `0400`, no symlinks, regular files only) permissions on
+//!   private key files before reading secret seeds or DEKs.
+//! - Creates output key/keyring/update files atomically with `0600` permissions.
+//! - Zeroizes every `ML-KEM-1024` seed, `ML-DSA-87` seed, and 32-byte `VolumeDek` on drop.
+//! - Parses `GET /api/volumes/members-keys?volume=<id>` responses matching the canonical Wave E
+//!   contract (`members` for DEK wrapping; `granters` for verifying active and historical
+//!   pre-revocation `DekWrapV2` signatures).
+
+use abi::fs::Timespec;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use cowfs::reencrypt::reencrypt_volume_store;
+use cowtree::{
+    HeadStore, KEY_EPOCH_INITIAL, KeyEpoch, KeyEpochUpdate, LineageKeyring,
+    MAX_DEK_WRAPS_PER_UPDATE, PackStore, StoredDekWrap, VolumeCryptoContext, VolumeDek, VolumeId,
+    WriterMode, digest_to_hex, generate_lineage_id, lineage_id_from_hex, lineage_id_to_hex,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::sync::Arc;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+/// Maximum size of a private key or DEK wrap JSON file read from disk (`256 KiB`).
+const MAX_KEY_FILE_BYTES: usize = 256 * 1024;
+/// Maximum size of a recipients / `members-keys` directory JSON file (`4 MiB`).
+const MAX_DIRECTORY_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Decoded caller PQC key bundle (`ML-KEM-1024` + `ML-DSA-87`), scrubbed from memory on drop.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub(crate) struct CallerKeyBundle {
+    pub kem_seed: [u8; pqc_auth::ML_KEM_1024_SEED_LEN],
+    pub dsa_seed: [u8; pqc_auth::ML_DSA_87_SEED_LEN],
+    #[zeroize(skip)]
+    pub kem_pk: Vec<u8>,
+    #[zeroize(skip)]
+    pub dsa_pk: Vec<u8>,
+    #[zeroize(skip)]
+    pub kem_kid_hex: String,
+    #[zeroize(skip)]
+    pub dsa_kid_hex: String,
+}
+
+impl CallerKeyBundle {
+    pub(crate) fn from_seeds(
+        kem_seed: [u8; pqc_auth::ML_KEM_1024_SEED_LEN],
+        dsa_seed: [u8; pqc_auth::ML_DSA_87_SEED_LEN],
+    ) -> Self {
+        let kem_pk = pqc_auth::ml_kem_1024_public_from_seed(&kem_seed);
+        let dsa_pk = pqc_auth::ml_dsa_87_public_from_seed(&dsa_seed);
+        let kem_kid_hex = pqc_auth::volume_key_id_hex(&kem_pk);
+        let dsa_kid_hex = pqc_auth::volume_key_id_hex(&dsa_pk);
+        Self {
+            kem_seed,
+            dsa_seed,
+            kem_pk,
+            dsa_pk,
+            kem_kid_hex,
+            dsa_kid_hex,
+        }
+    }
+}
+
+/// Active member entry returned by `GET /api/volumes/members-keys?volume=<id>`.
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct MemberKeyRecord {
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub uid: Option<u64>,
+    #[serde(default)]
+    pub user_id: Option<String>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub principal_kind: Option<String>,
+    pub ml_kem_1024_pk_b64: String,
+    #[serde(default)]
+    pub kem_kid_hex: Option<String>,
+    #[serde(default)]
+    pub ml_dsa_87_pk_b64: Option<String>,
+    #[serde(default)]
+    pub dsa_kid_hex: Option<String>,
+}
+
+/// Signing-only granter entry returned by `GET /api/volumes/members-keys?volume=<id>`
+/// (includes both `active: true` and historical/revoked `active: false` granters so remaining
+/// members can verify pre-revocation `DekWrapV2` wraps before rekeying/re-encrypting).
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct GranterKeyRecord {
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub uid: Option<u64>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub user_id: Option<String>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub principal_kind: Option<String>,
+    pub ml_dsa_87_pk_b64: String,
+    #[serde(default)]
+    pub dsa_kid_hex: Option<String>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub active: Option<bool>,
+}
+
+/// Wire response schema of `GET /api/volumes/members-keys?volume=<id>`.
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct MembersKeysDirectory {
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub volume: Option<String>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub tenant: Option<String>,
+    #[serde(default)]
+    pub members: Vec<MemberKeyRecord>,
+    #[serde(default)]
+    pub granters: Vec<GranterKeyRecord>,
+}
+
+/// Verified recipient `ML-KEM-1024` encapsulation key ready for `wrap_volume_dek_v2`.
+#[derive(Clone, Debug)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) struct RecipientKemKey {
+    pub kem_pk: Vec<u8>,
+    pub kem_kid_hex: String,
+    #[allow(dead_code)]
+    pub label: Option<String>,
+}
+
+/// JSON summary printed by `cowfs re-encrypt --json` (NEVER includes raw DEKs or secret seeds).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) struct ReencryptCliReport {
+    pub volume: String,
+    pub epoch: u64,
+    pub old_root: String,
+    pub new_root: String,
+    pub new_lineage_id: String,
+    pub new_key_epoch: KeyEpoch,
+    pub nodes_rewritten: usize,
+    pub blocks_rewritten: usize,
+    pub packs_written: usize,
+    pub granter_kid_hex: String,
+    pub recipient_kids: Vec<String>,
+    pub dek_commit_b64: String,
+    pub sealed_keyring_bytes: usize,
+}
+
+#[derive(Deserialize)]
+struct RawDekFile {
+    origin_lineage_id: String,
+    key_epoch: KeyEpoch,
+    dek_b64: String,
+}
+
+fn decode_b64url_exact_len(b64: &str, expected: usize, label: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+    let raw = Zeroizing::new(
+        URL_SAFE_NO_PAD
+            .decode(b64.trim())
+            .map_err(|_| format!("invalid canonical unpadded base64url for {label}"))?,
+    );
+    if raw.len() != expected {
+        return Err(format!(
+            "invalid {label} length: expected {expected} bytes, got {}",
+            raw.len()
+        ));
+    }
+    Ok(raw)
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Strictly check owner-only permissions (`0600` or `0400`, no group/other/exec bits, regular file,
+/// no symlink) and read up to `MAX_KEY_FILE_BYTES` into a `Zeroizing<Vec<u8>>`.
+pub(crate) fn read_private_file_0600(path: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).custom_flags(libc_o_nofollow());
+        let file = opts
+            .open(path)
+            .map_err(|e| format!("cannot open private key file '{path}': {e}"))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("cannot stat private key file '{path}': {e}"))?;
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "private key file '{path}' must be a regular file (refusing special file/symlink)"
+            ));
+        }
+        let perms = meta.mode() & 0o7777;
+        if perms & 0o7177 != 0 {
+            return Err(format!(
+                "insecure permissions {:04o} on private key file '{path}' (expected 0600 or 0400)",
+                perms
+            ));
+        }
+        read_bounded_zeroizing(file, MAX_KEY_FILE_BYTES, path)
+    }
+    #[cfg(target_os = "wasi")]
+    {
+        let st = os_posix::stat(Path::new(path), false)
+            .map_err(|e| format!("cannot stat private key file '{path}': {e}"))?;
+        if (st.mode & abi::S_IFMT) != abi::S_IFREG {
+            return Err(format!(
+                "private key file '{path}' must be a regular file (refusing symlink/special file)"
+            ));
+        }
+        let perms = st.mode & 0o7777;
+        if perms & 0o7177 != 0 {
+            return Err(format!(
+                "insecure permissions {:04o} on private key file '{path}' (expected 0600 or 0400)",
+                perms
+            ));
+        }
+        let file = std::fs::File::open(path)
+            .map_err(|e| format!("cannot open private key file '{path}': {e}"))?;
+        read_bounded_zeroizing(file, MAX_KEY_FILE_BYTES, path)
+    }
+    #[cfg(not(any(unix, target_os = "wasi")))]
+    {
+        let _ = path;
+        Err("0600 private key file permission checks require Unix or WASI".into())
+    }
+}
+
+#[cfg(unix)]
+fn libc_o_nofollow() -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        0o400_000
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0x0100
+    }
+}
+
+fn read_bounded_zeroizing(
+    file: std::fs::File,
+    max_bytes: usize,
+    path: &str,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    let mut buf = Zeroizing::new(Vec::new());
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read '{path}': {e}"))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "file '{path}' exceeds maximum allowed size ({max_bytes} bytes)"
+        ));
+    }
+    Ok(buf)
+}
+
+fn read_public_file_bounded(path: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("cannot open file '{path}': {e}"))?;
+    let mut buf = Vec::new();
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read file '{path}': {e}"))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "file '{path}' exceeds maximum allowed size ({max_bytes} bytes)"
+        ));
+    }
+    Ok(buf)
+}
+
+/// Atomically create a new file with mode `0600` (`O_CREAT | O_EXCL` on Unix, restricted umask
+/// `0177` on WASI) and fsync its contents. Never clobbers an existing file unless `overwrite` is
+/// explicitly requested (in which case a `0600` sibling file is written, synced, and renamed).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn write_private_file_0600(
+    path: &str,
+    bytes: &[u8],
+    overwrite: bool,
+) -> Result<(), String> {
+    let target = Path::new(path);
+    if !overwrite {
+        let mut f = create_new_0600(target)?;
+        if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(target);
+            return Err(format!("cannot write private file '{path}': {e}"));
+        }
+        return Ok(());
+    }
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| format!("invalid output path '{path}'"))?;
+    let mut rand = [0u8; 8];
+    getrandom::fill(&mut rand).map_err(|e| format!("CSPRNG unavailable: {e}"))?;
+    let mut suffix = String::with_capacity(16);
+    for b in rand {
+        suffix.push_str(&format!("{b:02x}"));
+    }
+    let tmp = parent.join(format!(".{fname}.tmp.{suffix}"));
+    let mut f = create_new_0600(&tmp)?;
+    if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot write staging file for '{path}': {e}"));
+    }
+    drop(f);
+    if let Err(e) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot commit private file '{path}': {e}"));
+    }
+    Ok(())
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn create_new_0600(path: &Path) -> Result<std::fs::File, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| format!("cannot create 0600 file '{}': {e}", path.display()))
+    }
+    #[cfg(target_os = "wasi")]
+    {
+        let prev = os_posix::umask(0o177);
+        let res = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|e| format!("cannot create 0600 file '{}': {e}", path.display()));
+        os_posix::umask(prev);
+        res
+    }
+    #[cfg(not(any(unix, target_os = "wasi")))]
+    {
+        let _ = path;
+        Err("0600 file creation requires Unix or WASI".into())
+    }
+}
+
+/// Load a caller's `ML-KEM-1024` + `ML-DSA-87` key bundle from a `0600` JSON file.
+///
+/// Accepts:
+/// 1. `pqc_auth::SaGeneratedKeypair` JSON (directly or with extra metadata like `sa_email`).
+/// 2. Direct seed bundle `{ "ml_kem_1024_seed_b64": "...", "ml_dsa_87_seed_b64": "..." }`
+///    (optionally also asserting `ml_kem_1024_pk_b64` and `ml_dsa_87_pk_b64`).
+pub(crate) fn load_caller_key_bundle_0600(path: &str) -> Result<CallerKeyBundle, String> {
+    let raw_bytes = read_private_file_0600(path)?;
+    let raw_str = Zeroizing::new(
+        String::from_utf8(raw_bytes.to_vec())
+            .map_err(|_| format!("key bundle '{path}' is not valid UTF-8"))?,
+    );
+    let val: serde_json::Value = serde_json::from_str(&raw_str)
+        .map_err(|e| format!("invalid JSON in key bundle '{path}': {e}"))?;
+
+    let (kem_seed_b64, dsa_seed_b64, expected_kem_pk_b64, expected_dsa_pk_b64) =
+        if let Some(priv_jwk) = val.get("private_jwk") {
+            let dsa_b64 = priv_jwk
+                .get("priv")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| format!("key bundle '{path}' missing private_jwk.priv"))?;
+            let kem_b64 = val
+                .get("kem_seed_b64")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| format!("key bundle '{path}' missing kem_seed_b64"))?;
+            let exp_kem = val
+                .get("kem_public_key_b64")
+                .and_then(serde_json::Value::as_str);
+            let exp_dsa = priv_jwk.get("pub").and_then(serde_json::Value::as_str);
+            (kem_b64, dsa_b64, exp_kem, exp_dsa)
+        } else {
+            let kem_b64 = val
+                .get("ml_kem_1024_seed_b64")
+                .or_else(|| val.get("kem_seed_b64"))
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| format!("key bundle '{path}' missing ml_kem_1024_seed_b64"))?;
+            let dsa_b64 = val
+                .get("ml_dsa_87_seed_b64")
+                .or_else(|| val.get("dsa_seed_b64"))
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| format!("key bundle '{path}' missing ml_dsa_87_seed_b64"))?;
+            let exp_kem = val
+                .get("ml_kem_1024_pk_b64")
+                .or_else(|| val.get("kem_public_key_b64"))
+                .and_then(serde_json::Value::as_str);
+            let exp_dsa = val
+                .get("ml_dsa_87_pk_b64")
+                .or_else(|| val.get("dsa_public_key_b64"))
+                .and_then(serde_json::Value::as_str);
+            (kem_b64, dsa_b64, exp_kem, exp_dsa)
+        };
+
+    let kem_vec =
+        decode_b64url_exact_len(kem_seed_b64, pqc_auth::ML_KEM_1024_SEED_LEN, "ml_kem_1024_seed")?;
+    let dsa_vec =
+        decode_b64url_exact_len(dsa_seed_b64, pqc_auth::ML_DSA_87_SEED_LEN, "ml_dsa_87_seed")?;
+    let mut kem_seed = Zeroizing::new([0u8; pqc_auth::ML_KEM_1024_SEED_LEN]);
+    let mut dsa_seed = Zeroizing::new([0u8; pqc_auth::ML_DSA_87_SEED_LEN]);
+    kem_seed.copy_from_slice(&kem_vec);
+    dsa_seed.copy_from_slice(&dsa_vec);
+
+    let bundle = CallerKeyBundle::from_seeds(*kem_seed, *dsa_seed);
+    if let Some(exp_b64) = expected_kem_pk_b64 {
+        let exp = decode_b64url_exact_len(
+            exp_b64,
+            pqc_auth::ML_KEM_1024_PUBLIC_KEY_LEN,
+            "ml_kem_1024_pk",
+        )?;
+        if !ct_eq(&bundle.kem_pk, &exp) {
+            return Err(format!(
+                "key bundle '{path}': ml_kem_1024_seed does not match ml_kem_1024_pk"
+            ));
+        }
+    }
+    if let Some(exp_b64) = expected_dsa_pk_b64 {
+        let exp = decode_b64url_exact_len(
+            exp_b64,
+            pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN,
+            "ml_dsa_87_pk",
+        )?;
+        if !ct_eq(&bundle.dsa_pk, &exp) {
+            return Err(format!(
+                "key bundle '{path}': ml_dsa_87_seed does not match ml_dsa_87_pk"
+            ));
+        }
+    }
+    Ok(bundle)
+}
+
+/// Parse an explicit recipient `ML-KEM-1024` public key from a file path (raw 1568 bytes,
+/// base64url text, or JSON object with `ml_kem_1024_pk_b64` / `kem_public_key_b64`) or an inline
+/// canonical base64url string.
+pub(crate) fn parse_recipient_ek_spec(spec: &str) -> Result<RecipientKemKey, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("empty recipient ML-KEM-1024 public key".into());
+    }
+    let pk_bytes = if Path::new(trimmed).exists() {
+        let raw = read_public_file_bounded(trimmed, MAX_KEY_FILE_BYTES)?;
+        if raw.len() == pqc_auth::ML_KEM_1024_PUBLIC_KEY_LEN {
+            raw
+        } else {
+            let text = String::from_utf8(raw)
+                .map_err(|_| format!("invalid ML-KEM-1024 public key file '{trimmed}'"))?;
+            let t = text.trim();
+            if t.starts_with('{') {
+                let v: serde_json::Value = serde_json::from_str(t)
+                    .map_err(|e| format!("invalid recipient JSON '{trimmed}': {e}"))?;
+                let b64 = v
+                    .get("ml_kem_1024_pk_b64")
+                    .or_else(|| v.get("kem_public_key_b64"))
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| {
+                        format!(
+                            "recipient JSON '{trimmed}' missing ml_kem_1024_pk_b64 / kem_public_key_b64"
+                        )
+                    })?;
+                let pk = decode_b64url_exact_len(
+                    b64,
+                    pqc_auth::ML_KEM_1024_PUBLIC_KEY_LEN,
+                    "ml_kem_1024_pk",
+                )?
+                .to_vec();
+                if let Some(kid) = v.get("kem_kid_hex").and_then(serde_json::Value::as_str) {
+                    let computed = pqc_auth::volume_key_id_hex(&pk);
+                    if computed != kid {
+                        return Err(format!(
+                            "recipient '{trimmed}': kem_kid_hex mismatch (expected {computed}, got {kid})"
+                        ));
+                    }
+                }
+                pk
+            } else {
+                decode_b64url_exact_len(
+                    t,
+                    pqc_auth::ML_KEM_1024_PUBLIC_KEY_LEN,
+                    "ml_kem_1024_pk",
+                )?
+                .to_vec()
+            }
+        }
+    } else {
+        decode_b64url_exact_len(
+            trimmed,
+            pqc_auth::ML_KEM_1024_PUBLIC_KEY_LEN,
+            "ml_kem_1024_pk",
+        )?
+        .to_vec()
+    };
+    let kem_kid_hex = pqc_auth::volume_key_id_hex(&pk_bytes);
+    Ok(RecipientKemKey {
+        kem_pk: pk_bytes,
+        kem_kid_hex,
+        label: None,
+    })
+}
+
+/// Parsed `(active_recipients, all_granters_by_dsa_kid_hex)` from `GET /api/volumes/members-keys`.
+pub(crate) type ParsedMembersKeys = (Vec<RecipientKemKey>, HashMap<String, Vec<u8>>);
+
+/// Parse a `GET /api/volumes/members-keys?volume=<id>` JSON document into:
+/// - `members`: verified active `ML-KEM-1024` recipients (NEVER includes `granters`!)
+/// - `granters`: map `dsa_kid_hex -> ml_dsa_87_pk` covering both active members and historical /
+///   revoked `granters` for verifying pre-revocation `DekWrapV2` signatures.
+pub(crate) fn parse_members_keys_json(json_bytes: &[u8]) -> Result<ParsedMembersKeys, String> {
+    let dir: MembersKeysDirectory = serde_json::from_slice(json_bytes)
+        .map_err(|e| format!("invalid members-keys directory JSON: {e}"))?;
+    let mut recipients = Vec::with_capacity(dir.members.len());
+    let mut seen_kids = HashSet::with_capacity(dir.members.len());
+    let mut granters: HashMap<String, Vec<u8>> = HashMap::new();
+
+    for m in dir.members {
+        let kem_pk = decode_b64url_exact_len(
+            &m.ml_kem_1024_pk_b64,
+            pqc_auth::ML_KEM_1024_PUBLIC_KEY_LEN,
+            "member.ml_kem_1024_pk_b64",
+        )?
+        .to_vec();
+        let computed_kem_kid = pqc_auth::volume_key_id_hex(&kem_pk);
+        if let Some(ref declared) = m.kem_kid_hex
+            && declared != &computed_kem_kid
+        {
+            return Err(format!(
+                "member kem_kid_hex mismatch: declared {declared}, computed {computed_kem_kid}"
+            ));
+        }
+        if !seen_kids.insert(computed_kem_kid.clone()) {
+            return Err(format!("duplicate member kem_kid_hex {computed_kem_kid}"));
+        }
+        if let Some(ref dsa_b64) = m.ml_dsa_87_pk_b64 {
+            let dsa_pk = decode_b64url_exact_len(
+                dsa_b64,
+                pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN,
+                "member.ml_dsa_87_pk_b64",
+            )?
+            .to_vec();
+            let computed_dsa_kid = pqc_auth::volume_key_id_hex(&dsa_pk);
+            if let Some(ref declared) = m.dsa_kid_hex
+                && declared != &computed_dsa_kid
+            {
+                return Err(format!(
+                    "member dsa_kid_hex mismatch: declared {declared}, computed {computed_dsa_kid}"
+                ));
+            }
+            granters.insert(computed_dsa_kid, dsa_pk);
+        }
+        recipients.push(RecipientKemKey {
+            kem_pk,
+            kem_kid_hex: computed_kem_kid,
+            label: m.user_id,
+        });
+    }
+
+    for g in dir.granters {
+        let dsa_pk = decode_b64url_exact_len(
+            &g.ml_dsa_87_pk_b64,
+            pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN,
+            "granter.ml_dsa_87_pk_b64",
+        )?
+        .to_vec();
+        let computed_dsa_kid = pqc_auth::volume_key_id_hex(&dsa_pk);
+        if let Some(ref declared) = g.dsa_kid_hex
+            && declared != &computed_dsa_kid
+        {
+            return Err(format!(
+                "granter dsa_kid_hex mismatch: declared {declared}, computed {computed_dsa_kid}"
+            ));
+        }
+        granters.insert(computed_dsa_kid, dsa_pk);
+    }
+
+    Ok((recipients, granters))
+}
+
+pub(crate) fn load_members_keys_file(path: &str) -> Result<ParsedMembersKeys, String> {
+    let raw = read_public_file_bounded(path, MAX_DIRECTORY_FILE_BYTES)?;
+    parse_members_keys_json(&raw)
+}
+
+pub(crate) fn parse_granter_vk_spec(spec: &str) -> Result<(String, Vec<u8>), String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("empty granter ML-DSA-87 public key".into());
+    }
+    let pk = if Path::new(trimmed).exists() {
+        let raw = read_public_file_bounded(trimmed, MAX_KEY_FILE_BYTES)?;
+        if raw.len() == pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN {
+            raw
+        } else {
+            let text = String::from_utf8(raw)
+                .map_err(|_| format!("invalid ML-DSA-87 public key file '{trimmed}'"))?;
+            let t = text.trim();
+            if t.starts_with('{') {
+                let v: serde_json::Value = serde_json::from_str(t)
+                    .map_err(|e| format!("invalid granter JSON '{trimmed}': {e}"))?;
+                let b64 = v
+                    .get("ml_dsa_87_pk_b64")
+                    .or_else(|| v.get("pub"))
+                    .or_else(|| v.get("public_jwk").and_then(|j| j.get("pub")))
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| format!("granter JSON '{trimmed}' missing ML-DSA-87 public key"))?;
+                decode_b64url_exact_len(b64, pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN, "ml_dsa_87_pk")?
+                    .to_vec()
+            } else {
+                decode_b64url_exact_len(t, pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN, "ml_dsa_87_pk")?
+                    .to_vec()
+            }
+        }
+    } else {
+        decode_b64url_exact_len(trimmed, pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN, "ml_dsa_87_pk")?
+            .to_vec()
+    };
+    let kid = pqc_auth::volume_key_id_hex(&pk);
+    Ok((kid, pk))
+}
+
+/// Unwrap a `DekWrapV2` (or `StoredDekWrap` / `KeyEpochUpdate` JSON) file using the caller's
+/// `ML-KEM-1024` seed after verifying the granter's `ML-DSA-87` signature, optionally opening a
+/// `COWK` v2 sealed `LineageKeyring`, and returning a read-only `VolumeCryptoContext`.
+pub(crate) fn open_crypto_from_wrap_file(
+    wrap_path: &str,
+    caller: &CallerKeyBundle,
+    granters: &HashMap<String, Vec<u8>>,
+    keyring_path: Option<&str>,
+) -> Result<VolumeCryptoContext, String> {
+    let raw = read_public_file_bounded(wrap_path, MAX_DIRECTORY_FILE_BYTES)?;
+    let (wrap, embedded_keyring): (pqc_auth::DekWrapV2, Option<Vec<u8>>) =
+        if let Ok(w) = serde_json::from_slice::<pqc_auth::DekWrapV2>(&raw) {
+            (w, None)
+        } else if let Ok(sw) = serde_json::from_slice::<StoredDekWrap>(&raw) {
+            sw.validate()
+                .map_err(|e| format!("invalid StoredDekWrap in '{wrap_path}': {e:?}"))?;
+            let w: pqc_auth::DekWrapV2 = serde_json::from_str(&sw.wrap_json)
+                .map_err(|e| format!("invalid wrap_json in '{wrap_path}': {e}"))?;
+            if w.recipient_kid_hex != sw.recipient_kid_hex
+                || w.granter_kid_hex != sw.granter_kid_hex
+                || w.origin_lineage_id_hex != lineage_id_to_hex(&sw.origin_lineage_id)
+                || w.key_epoch != sw.key_epoch
+            {
+                return Err(format!("StoredDekWrap metadata mismatch in '{wrap_path}'"));
+            }
+            (w, None)
+        } else if let Ok(upd) = serde_json::from_slice::<KeyEpochUpdate>(&raw) {
+            upd.validate()
+                .map_err(|e| format!("invalid KeyEpochUpdate in '{wrap_path}': {e:?}"))?;
+            let sw = upd
+                .wraps
+                .iter()
+                .find(|w| w.recipient_kid_hex == caller.kem_kid_hex)
+                .ok_or_else(|| {
+                    format!(
+                        "KeyEpochUpdate '{wrap_path}' contains no wrap for caller kem_kid_hex {}",
+                        caller.kem_kid_hex
+                    )
+                })?;
+            let w: pqc_auth::DekWrapV2 = serde_json::from_str(&sw.wrap_json)
+                .map_err(|e| format!("invalid wrap_json in '{wrap_path}': {e}"))?;
+            let kr_opt = (!upd.sealed_keyring.is_empty()).then_some(upd.sealed_keyring);
+            (w, kr_opt)
+        } else {
+            return Err(format!(
+                "file '{wrap_path}' is not a valid DekWrapV2, StoredDekWrap, or KeyEpochUpdate JSON"
+            ));
+        };
+
+    let lineage = lineage_id_from_hex(&wrap.origin_lineage_id_hex)
+        .map_err(|_| "invalid origin_lineage_id_hex in DekWrapV2".to_string())?;
+    let granter_vk = granters
+        .get(&wrap.granter_kid_hex)
+        .or_else(|| (wrap.granter_kid_hex == caller.dsa_kid_hex).then_some(&caller.dsa_pk))
+        .ok_or_else(|| {
+            format!(
+                "untrusted/unknown granter_kid_hex {} (pass --granter-vk or --recipients-file with granters)",
+                wrap.granter_kid_hex
+            )
+        })?;
+    let dek_bytes = pqc_auth::unwrap_volume_dek_v2(
+        &wrap,
+        lineage.as_bytes(),
+        wrap.key_epoch,
+        &caller.kem_seed,
+        &caller.kem_pk,
+        granter_vk,
+    )?;
+    let dek = VolumeDek::from_zeroizing(dek_bytes);
+
+    let sealed_bytes = match keyring_path {
+        Some(p) => Some(read_public_file_bounded(p, MAX_KEY_FILE_BYTES)?),
+        None => embedded_keyring,
+    };
+    let mut keyring = if let Some(ref sealed) = sealed_bytes {
+        LineageKeyring::open_keyring(sealed, lineage, wrap.key_epoch, &dek)
+            .map_err(|e| format!("failed to open COWK v2 sealed LineageKeyring: {e:?}"))?
+    } else {
+        LineageKeyring::new()
+    };
+    keyring
+        .insert(lineage, wrap.key_epoch, dek)
+        .map_err(|e| format!("failed to insert DEK into LineageKeyring: {e:?}"))?;
+    VolumeCryptoContext::encrypted_ro_with_hint(lineage, wrap.key_epoch, Arc::new(keyring))
+        .map_err(|e| format!("failed to construct encrypted RO crypto context: {e:?}"))
+}
+
+/// Load a raw `0600` DEK JSON file `{ origin_lineage_id, key_epoch, dek_b64 }` (optionally opening
+/// a `COWK` v2 sealed `LineageKeyring`) into a read-only `VolumeCryptoContext`.
+pub(crate) fn open_crypto_from_dek_file_0600(
+    dek_path: &str,
+    keyring_path: Option<&str>,
+) -> Result<VolumeCryptoContext, String> {
+    let raw = read_private_file_0600(dek_path)?;
+    let parsed: RawDekFile = serde_json::from_slice(&raw)
+        .map_err(|e| format!("invalid DEK file JSON '{dek_path}': {e}"))?;
+    let lineage = lineage_id_from_hex(&parsed.origin_lineage_id)
+        .map_err(|_| format!("invalid origin_lineage_id in '{dek_path}'"))?;
+    if lineage.is_zero() || parsed.key_epoch < KEY_EPOCH_INITIAL {
+        return Err(format!("invalid lineage or key_epoch in '{dek_path}'"));
+    }
+    let dek_vec = decode_b64url_exact_len(&parsed.dek_b64, VolumeDek::LEN, "dek_b64")?;
+    let mut dek_arr = Zeroizing::new([0u8; VolumeDek::LEN]);
+    dek_arr.copy_from_slice(&dek_vec);
+    let dek = VolumeDek::from_zeroizing(dek_arr);
+
+    let mut keyring = if let Some(p) = keyring_path {
+        let sealed = read_public_file_bounded(p, MAX_KEY_FILE_BYTES)?;
+        LineageKeyring::open_keyring(&sealed, lineage, parsed.key_epoch, &dek)
+            .map_err(|e| format!("failed to open COWK v2 sealed keyring '{p}': {e:?}"))?
+    } else {
+        LineageKeyring::new()
+    };
+    keyring
+        .insert(lineage, parsed.key_epoch, dek)
+        .map_err(|e| format!("failed to insert DEK into keyring: {e:?}"))?;
+    VolumeCryptoContext::encrypted_ro_with_hint(lineage, parsed.key_epoch, Arc::new(keyring))
+        .map_err(|e| format!("failed to construct encrypted RO crypto context: {e:?}"))
+}
+
+/// Re-encrypt every reachable node and block of `volume` under a brand-new CSPRNG
+/// `(new_lineage_id, key_epoch = 1, new_dek)` for full historical erasure after revocation.
+///
+/// Wraps `new_dek` with `pqc_auth::wrap_volume_dek_v2` for every recipient in `recipients`, signed
+/// by `caller.dsa_seed`, builds a fresh sealed `COWK` v2 `LineageKeyring` containing **ONLY**
+/// `(new_lineage_id, 1) -> new_dek`, and drops/zeroizes all DEK material on return.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) async fn execute_reencrypt<H: HeadStore, P: PackStore>(
+    head_store: &H,
+    pack_store: &P,
+    volume: &VolumeId,
+    source_crypto: &VolumeCryptoContext,
+    caller: &CallerKeyBundle,
+    recipients: &[RecipientKemKey],
+    now: Timespec,
+) -> Result<(ReencryptCliReport, KeyEpochUpdate), String> {
+    if recipients.is_empty() {
+        return Err("re-encrypt requires at least one explicit ML-KEM-1024 recipient key".into());
+    }
+    if recipients.len() > MAX_DEK_WRAPS_PER_UPDATE {
+        return Err(format!(
+            "too many recipients ({}; max {MAX_DEK_WRAPS_PER_UPDATE})",
+            recipients.len()
+        ));
+    }
+    let mut seen = HashSet::with_capacity(recipients.len());
+    for r in recipients {
+        if r.kem_pk.len() != pqc_auth::ML_KEM_1024_PUBLIC_KEY_LEN {
+            return Err(format!(
+                "invalid recipient ML-KEM-1024 public key length {}",
+                r.kem_pk.len()
+            ));
+        }
+        let kid = pqc_auth::volume_key_id_hex(&r.kem_pk);
+        if kid != r.kem_kid_hex {
+            return Err(format!(
+                "recipient kem_kid_hex mismatch: expected {kid}, got {}",
+                r.kem_kid_hex
+            ));
+        }
+        if !seen.insert(kid) {
+            return Err(format!("duplicate recipient kem_kid_hex {}", r.kem_kid_hex));
+        }
+    }
+
+    let new_lineage_id =
+        generate_lineage_id().map_err(|e| format!("failed to generate lineage id: {e:?}"))?;
+    let new_dek =
+        VolumeDek::generate().map_err(|e| format!("failed to generate CSPRNG volume DEK: {e:?}"))?;
+    let new_epoch = KEY_EPOCH_INITIAL;
+
+    // Pre-wrap and validate every recipient's ML-KEM-1024 encapsulation key BEFORE rewriting or
+    // committing the volume head so a malformed FIPS 203 recipient key aborts cleanly without
+    // modifying the volume!
+    let mut wraps = Vec::with_capacity(recipients.len());
+    let mut recipient_kids = Vec::with_capacity(recipients.len());
+    let mut expected_commit: Option<String> = None;
+    for r in recipients {
+        let wrap = pqc_auth::wrap_volume_dek_v2(
+            new_lineage_id.as_bytes(),
+            new_epoch,
+            new_dek.as_bytes(),
+            &r.kem_pk,
+            &caller.dsa_seed,
+        )?;
+        match &expected_commit {
+            Some(c) if c != &wrap.dek_commit_b64 => {
+                return Err("internal error: non-uniform dek_commit_b64 across wraps".into());
+            }
+            None => expected_commit = Some(wrap.dek_commit_b64.clone()),
+            _ => {}
+        }
+        let wrap_json =
+            serde_json::to_string(&wrap).map_err(|e| format!("serialize DekWrapV2: {e}"))?;
+        recipient_kids.push(wrap.recipient_kid_hex.clone());
+        wraps.push(StoredDekWrap {
+            recipient_kid_hex: wrap.recipient_kid_hex,
+            granter_kid_hex: wrap.granter_kid_hex,
+            origin_lineage_id: new_lineage_id,
+            key_epoch: new_epoch,
+            wrap_json,
+        });
+    }
+
+    // Build a fresh LineageKeyring containing ONLY `(new_lineage_id, 1) -> new_dek` so zero
+    // historical keys are carried forward after member revocation.
+    let mut fresh_keyring = LineageKeyring::new();
+    fresh_keyring
+        .insert(new_lineage_id, new_epoch, new_dek.clone())
+        .map_err(|e| format!("insert new DEK into fresh LineageKeyring: {e:?}"))?;
+    let sealed_keyring = fresh_keyring
+        .seal_keyring(new_lineage_id, new_epoch, &new_dek)
+        .map_err(|e| format!("seal fresh COWK v2 LineageKeyring: {e:?}"))?;
+    drop(fresh_keyring);
+
+    let update = KeyEpochUpdate {
+        origin_lineage_id: new_lineage_id,
+        new_key_epoch: new_epoch,
+        wraps,
+        sealed_keyring,
+    };
+    update
+        .validate()
+        .map_err(|e| format!("KeyEpochUpdate validation failed: {e:?}"))?;
+
+    let lease = head_store
+        .acquire_writer(volume, WriterMode::Exclusive)
+        .await
+        .map_err(|e| format!("acquire exclusive writer lease on '{}': {e:?}", volume.0))?;
+    let commit_res = reencrypt_volume_store(
+        head_store,
+        pack_store,
+        &lease,
+        source_crypto,
+        new_lineage_id,
+        &new_dek,
+        now,
+    )
+    .await;
+    let _ = head_store.release_writer(lease).await;
+    // `new_dek` is automatically zeroized when dropped here!
+    drop(new_dek);
+
+    let (committed, rep) = commit_res
+        .map_err(|e| format!("reencrypt_volume_store failed for '{}': {e:?}", volume.0))?;
+
+    let report = ReencryptCliReport {
+        volume: committed.volume.0,
+        epoch: committed.epoch,
+        old_root: digest_to_hex(&rep.old_root),
+        new_root: digest_to_hex(&rep.new_root),
+        new_lineage_id: lineage_id_to_hex(&rep.new_lineage_id),
+        new_key_epoch: rep.new_key_epoch,
+        nodes_rewritten: rep.nodes_rewritten,
+        blocks_rewritten: rep.blocks_rewritten,
+        packs_written: rep.packs_written,
+        granter_kid_hex: caller.dsa_kid_hex.clone(),
+        recipient_kids,
+        dek_commit_b64: expected_commit.unwrap_or_default(),
+        sealed_keyring_bytes: update.sealed_keyring.len(),
+    };
+    Ok((report, update))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn current_timespec() -> Timespec {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| Timespec {
+            sec: d.as_secs(),
+            nsec: d.subsec_nanos(),
+        })
+        .unwrap_or(Timespec {
+            sec: 1_700_000_000,
+            nsec: 0,
+        })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn run_reencrypt_native_store(
+    store_dir: &str,
+    volume: &VolumeId,
+    source_crypto: &VolumeCryptoContext,
+    caller: &CallerKeyBundle,
+    recipients: &[RecipientKemKey],
+) -> Result<(ReencryptCliReport, KeyEpochUpdate), String> {
+    let hs = cowfs::native_sqlite::NativeSqliteHeadStore::open(Path::new(store_dir))
+        .map_err(|e| format!("open head store '{store_dir}': {e:?}"))?;
+    let ps = cowfs::native_sqlite::NativePackStore::open(Path::new(store_dir))
+        .map_err(|e| format!("open pack store '{store_dir}': {e:?}"))?;
+    futures::executor::block_on(execute_reencrypt(
+        &hs,
+        &ps,
+        volume,
+        source_crypto,
+        caller,
+        recipients,
+        current_timespec(),
+    ))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn run_fsck_native_store(
+    store_dir: &str,
+    volume: &VolumeId,
+    snapshot: Option<&str>,
+    crypto: Option<&VolumeCryptoContext>,
+    zero_knowledge: bool,
+) -> io::Result<abi::volume::CowfsFsckResp> {
+    let hs = cowfs::native_sqlite::NativeSqliteHeadStore::open(Path::new(store_dir))
+        .map_err(|e| io::Error::other(format!("open head store '{store_dir}': {e:?}")))?;
+    let ps = cowfs::native_sqlite::NativePackStore::open(Path::new(store_dir))
+        .map_err(|e| io::Error::other(format!("open pack store '{store_dir}': {e:?}")))?;
+    futures::executor::block_on(async move {
+        let (root, report) = if let Some(snap) = snapshot {
+            if zero_knowledge {
+                let (head, pin) = hs
+                    .pin_ro_root(volume, Some(snap))
+                    .await
+                    .map_err(|e| errno_to_io(e, "pin snapshot"))?;
+                let rep = cowfs::fsck::verify_root_reachable_zk(
+                    &hs,
+                    &ps,
+                    &head.volume.0,
+                    head.epoch,
+                    head.root,
+                )
+                .await;
+                let _ = hs.unpin_ro_root(pin).await;
+                (head.root, rep.map_err(|e| errno_to_io(e, "zk fsck"))?)
+            } else {
+                cowfs::fsck::verify_snapshot_with_crypto(&hs, &ps, volume, snap, crypto)
+                    .await
+                    .map_err(|e| errno_to_io(e, "snapshot fsck"))?
+            }
+        } else {
+            let head = hs
+                .read_head(volume)
+                .await
+                .map_err(|e| errno_to_io(e, "read head"))?;
+            let rep = if zero_knowledge {
+                cowfs::fsck::verify_volume_zk(&hs, &ps, volume)
+                    .await
+                    .map_err(|e| errno_to_io(e, "zk fsck"))?
+            } else {
+                cowfs::fsck::verify_volume_with_crypto(&hs, &ps, volume, crypto)
+                    .await
+                    .map_err(|e| errno_to_io(e, "fsck"))?
+            };
+            (head.root, rep)
+        };
+        Ok(abi::volume::CowfsFsckResp {
+            ok: report.ok,
+            volume: report.volume,
+            format_version: cowtree::COWFS_FORMAT_VERSION,
+            epoch: report.epoch,
+            root: digest_to_hex(&root),
+            subvols_checked: report.subvols_checked,
+            nodes_verified: report.nodes_verified,
+            extents_verified: report.extents_verified,
+            packs_verified: report.packs_verified,
+            orphan_inodes: report.orphan_inodes,
+            errors: report.errors,
+        })
+    })
+}
+
+#[allow(dead_code)]
+fn errno_to_io(errno: abi::Errno, detail: &str) -> io::Error {
+    let kind = match errno {
+        abi::Errno::EPERM | abi::Errno::EACCES => io::ErrorKind::PermissionDenied,
+        abi::Errno::ENOENT => io::ErrorKind::NotFound,
+        abi::Errno::EINVAL => io::ErrorKind::InvalidInput,
+        _ => io::ErrorKind::Other,
+    };
+    io::Error::new(
+        kind,
+        os_posix::OsCallError(abi::Error::because(errno, detail)),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use abi::fs::{OpenOptions, WriteAt};
+    use cowfs::{CowFs, CowFsConfig, CowFsOpenMode};
+    use cowtree::memory::{MemoryHeadStore, MemoryPackStore};
+    use std::rc::Rc;
+    use vfs::{Cred, Filesystem};
+
+    fn test_clock() -> cowfs::CowFsClock {
+        Rc::new(|| Timespec {
+            sec: 1_700_123_456,
+            nsec: 0,
+        })
+    }
+
+    fn fresh_bundle() -> CallerKeyBundle {
+        let mut kem = [0u8; pqc_auth::ML_KEM_1024_SEED_LEN];
+        let mut dsa = [0u8; pqc_auth::ML_DSA_87_SEED_LEN];
+        getrandom::fill(&mut kem).unwrap();
+        getrandom::fill(&mut dsa).unwrap();
+        CallerKeyBundle::from_seeds(kem, dsa)
+    }
+
+    #[test]
+    fn reencrypt_rewrites_history_wraps_for_remaining_recipients_and_seals_fresh_keyring() {
+        vfs::now_or_never(async {
+            let hs = Rc::new(MemoryHeadStore::new());
+            let ps = Rc::new(MemoryPackStore::new());
+            let vol = VolumeId("vol-reenc-cli".into());
+            let now = (test_clock())();
+
+            let lin1 = generate_lineage_id().unwrap();
+            let dek1 = VolumeDek::generate().unwrap();
+            let mut kr1 = LineageKeyring::new();
+            kr1.insert(lin1, 1, dek1.clone()).unwrap();
+            let c1 = VolumeCryptoContext::encrypted_rw(lin1, 1, Arc::new(kr1)).unwrap();
+
+            CowFs::format_volume_with_crypto(
+                &*hs,
+                &*ps,
+                vol.clone(),
+                0,
+                0,
+                0o755,
+                now,
+                None,
+                Some(&c1),
+            )
+            .await
+            .unwrap();
+            let fs = CowFs::open(
+                hs.clone(),
+                ps.clone(),
+                vol.clone(),
+                CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                CowFsConfig::local_native(test_clock()).with_crypto(c1),
+            )
+            .await
+            .unwrap();
+            let cred = Cred::root();
+            let rh = fs.root();
+            let mut wopts = OpenOptions::new();
+            wopts.write(true).create(true);
+            let (_, fh) = fs.create(&cred, &rh, "ledger.txt", 0o600, &wopts).await.unwrap();
+            fs.write_at(&fh, b"epoch-1-inline-secret", WriteAt::Offset(0))
+                .await
+                .unwrap();
+            fs.release(&fh).await.unwrap();
+            let (_, fb) = fs.create(&cred, &rh, "blob.bin", 0o600, &wopts).await.unwrap();
+            let blob_data = vec![0x9bu8; 80 * 1024];
+            fs.write_at(&fb, &blob_data, WriteAt::Offset(0)).await.unwrap();
+            fs.release(&fb).await.unwrap();
+            fs.commit_tx_group().await.unwrap();
+
+            // Rotate to epoch 2 so source tree spans multiple epochs.
+            let dek2 = VolumeDek::generate().unwrap();
+            let mut kr2 = LineageKeyring::new();
+            kr2.insert(lin1, 1, dek1).unwrap();
+            kr2.insert(lin1, 2, dek2).unwrap();
+            let c2 = VolumeCryptoContext::encrypted_rw(lin1, 2, Arc::new(kr2)).unwrap();
+            fs.set_crypto(c2.clone());
+            let (_, f2) = fs.create(&cred, &rh, "e2.txt", 0o600, &wopts).await.unwrap();
+            fs.write_at(&f2, b"epoch-2-secret", WriteAt::Offset(0)).await.unwrap();
+            fs.release(&f2).await.unwrap();
+            fs.commit_tx_group().await.unwrap();
+            fs.close_clean().await.unwrap();
+
+            let alice = fresh_bundle();
+            let bob = fresh_bundle();
+            let revoked = fresh_bundle();
+            let recipients = vec![
+                RecipientKemKey {
+                    kem_pk: alice.kem_pk.clone(),
+                    kem_kid_hex: alice.kem_kid_hex.clone(),
+                    label: Some("alice".into()),
+                },
+                RecipientKemKey {
+                    kem_pk: bob.kem_pk.clone(),
+                    kem_kid_hex: bob.kem_kid_hex.clone(),
+                    label: Some("bob".into()),
+                },
+            ];
+
+            let (report, update) =
+                execute_reencrypt(&*hs, &*ps, &vol, &c2, &alice, &recipients, now)
+                    .await
+                    .unwrap();
+            assert_eq!(report.new_key_epoch, 1);
+            assert_ne!(report.new_lineage_id, lineage_id_to_hex(&lin1));
+            assert_eq!(update.wraps.len(), 2);
+            assert!(
+                !update
+                    .wraps
+                    .iter()
+                    .any(|w| w.recipient_kid_hex == revoked.kem_kid_hex),
+                "revoked user must receive no wrap"
+            );
+
+            // Old keyring can NO LONGER open the re-encrypted volume!
+            assert_eq!(
+                CowFs::open(
+                    hs.clone(),
+                    ps.clone(),
+                    vol.clone(),
+                    CowFsOpenMode::ReadOnly,
+                    CowFsConfig::local_native(test_clock()).with_crypto(c2),
+                )
+                .await
+                .err(),
+                Some(abi::Errno::EACCES)
+            );
+
+            // Bob unwraps his signed DekWrapV2, verifies Alice's ML-DSA-87 signature, opens the
+            // fresh sealed COWK v2 LineageKeyring (confirming ZERO old epochs retained!), runs
+            // authenticated fsck, and reads all files cleanly!
+            let bob_sw = update
+                .wraps
+                .iter()
+                .find(|w| w.recipient_kid_hex == bob.kem_kid_hex)
+                .unwrap();
+            let bob_wrap: pqc_auth::DekWrapV2 = serde_json::from_str(&bob_sw.wrap_json).unwrap();
+            let bob_dek_bytes = pqc_auth::unwrap_volume_dek_v2(
+                &bob_wrap,
+                update.origin_lineage_id.as_bytes(),
+                1,
+                &bob.kem_seed,
+                &bob.kem_pk,
+                &alice.dsa_pk,
+            )
+            .unwrap();
+            let bob_dek = VolumeDek::from_zeroizing(bob_dek_bytes);
+            let opened_kr = LineageKeyring::open_keyring(
+                &update.sealed_keyring,
+                update.origin_lineage_id,
+                1,
+                &bob_dek,
+            )
+            .unwrap();
+            assert_eq!(opened_kr.len(), 1, "fresh keyring must drop all old epochs");
+            assert!(opened_kr.get(&lin1, 1).is_none());
+            assert!(opened_kr.get(&lin1, 2).is_none());
+            assert!(opened_kr.get(&update.origin_lineage_id, 1).is_some());
+
+            let bob_ctx = VolumeCryptoContext::encrypted_ro(Arc::new(opened_kr));
+            let new_root_dig = cowtree::digest_from_hex(&report.new_root).unwrap();
+            // Verify the newly committed re-encrypted root directly via authenticated fsck
+            // (`MemoryHeadStore::commit_head` preserves the pre-reencrypt `head.encryption`
+            // lineage until the server/caller installs the new `KeyEpochUpdate` metadata).
+            let fsck_auth = cowfs::fsck::verify_root_reachable_with_crypto(
+                &*hs,
+                &*ps,
+                &vol.0,
+                report.epoch,
+                new_root_dig,
+                Some(&bob_ctx),
+            )
+            .await
+            .unwrap();
+            assert!(fsck_auth.ok, "auth fsck failed: {:?}", fsck_auth.errors);
+            let fsck_zk =
+                cowfs::fsck::verify_root_reachable_zk(&*hs, &*ps, &vol.0, report.epoch, new_root_dig)
+                    .await
+                    .unwrap();
+            assert!(fsck_zk.ok, "zk fsck failed: {:?}", fsck_zk.errors);
+
+            let ro = CowFs::open(
+                hs,
+                ps,
+                vol,
+                CowFsOpenMode::ReadOnly,
+                CowFsConfig::local_native(test_clock()).with_crypto(bob_ctx),
+            )
+            .await
+            .unwrap();
+            let mut ropts = OpenOptions::new();
+            ropts.read(true);
+            let e = ro.lookup(&cred, &ro.root(), "blob.bin").await.unwrap();
+            let h = ro.open(&cred, &e.handle, &ropts).await.unwrap();
+            let mut out = vec![0u8; blob_data.len()];
+            let n = ro.read_at(&h, &mut out, 0).await.unwrap();
+            assert_eq!(&out[..n], blob_data.as_slice());
+            ro.release(&h).await.unwrap();
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn members_keys_parser_excludes_granters_from_recipients_and_verifies_kids() {
+        let active = fresh_bundle();
+        let former = fresh_bundle();
+        let doc = serde_json::json!({
+            "volume": "v1",
+            "tenant": "org-acme",
+            "members": [{
+                "uid": 1000,
+                "user_id": "alice",
+                "principal_kind": "user",
+                "key_version": 2,
+                "ml_kem_1024_pk_b64": URL_SAFE_NO_PAD.encode(&active.kem_pk),
+                "kem_kid_hex": active.kem_kid_hex,
+                "ml_dsa_87_pk_b64": URL_SAFE_NO_PAD.encode(&active.dsa_pk),
+                "dsa_kid_hex": active.dsa_kid_hex
+            }],
+            "granters": [{
+                "user_id": "former-admin",
+                "principal_kind": "user",
+                "ml_dsa_87_pk_b64": URL_SAFE_NO_PAD.encode(&former.dsa_pk),
+                "dsa_kid_hex": former.dsa_kid_hex,
+                "active": false
+            }]
+        });
+        let (recips, granters) = parse_members_keys_json(doc.to_string().as_bytes()).unwrap();
+        assert_eq!(recips.len(), 1);
+        assert_eq!(recips[0].kem_kid_hex, active.kem_kid_hex);
+        assert!(granters.contains_key(&active.dsa_kid_hex));
+        assert!(granters.contains_key(&former.dsa_kid_hex));
+
+        // Tampered kem_kid_hex is rejected.
+        let mut bad = doc;
+        bad["members"][0]["kem_kid_hex"] = serde_json::json!("0".repeat(96));
+        assert!(parse_members_keys_json(bad.to_string().as_bytes()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_key_file_enforces_0600_and_rejects_symlinks_and_native_cli_roundtrip() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut r = [0u8; 8];
+        getrandom::fill(&mut r).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "cowfs-reenc-test-{}",
+            r.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let kp = pqc_auth::generate_sa_keypair().unwrap();
+        let key_path = dir.join("caller.json");
+        let kp_bytes = serde_json::to_vec(&kp).unwrap();
+        write_private_file_0600(key_path.to_str().unwrap(), &kp_bytes, false).unwrap();
+        assert_eq!(
+            std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // Clean 0600 loads fine.
+        let loaded = load_caller_key_bundle_0600(key_path.to_str().unwrap()).unwrap();
+        assert_eq!(loaded.kem_kid_hex, pqc_auth::volume_key_id_hex(&loaded.kem_pk));
+
+        // Symlink to 0600 key is rejected.
+        let link_path = dir.join("caller-link.json");
+        std::os::unix::fs::symlink(&key_path, &link_path).unwrap();
+        assert!(load_caller_key_bundle_0600(link_path.to_str().unwrap()).is_err());
+
+        // Overly permissive 0644 / 0640 key is rejected.
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load_caller_key_bundle_0600(key_path.to_str().unwrap()).is_err());
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(load_caller_key_bundle_0600(key_path.to_str().unwrap()).is_err());
+        // Restore 0600 and test native SQLite store re-encrypt + cowfsck (ZK & authenticated).
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let store_dir = dir.join("store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let hs = cowfs::native_sqlite::NativeSqliteHeadStore::open(&store_dir).unwrap();
+        let ps = cowfs::native_sqlite::NativePackStore::open(&store_dir).unwrap();
+        let vol = VolumeId("sqlite-vol".into());
+        futures::executor::block_on(CowFs::format_volume(
+            &hs,
+            &ps,
+            vol.clone(),
+            0,
+            0,
+            0o755,
+            current_timespec(),
+        ))
+        .unwrap();
+        drop(hs);
+        drop(ps);
+
+        let out_upd = dir.join("update.json");
+        let recips = vec![RecipientKemKey {
+            kem_pk: loaded.kem_pk.clone(),
+            kem_kid_hex: loaded.kem_kid_hex.clone(),
+            label: None,
+        }];
+        let (rep, upd) = run_reencrypt_native_store(
+            store_dir.to_str().unwrap(),
+            &vol,
+            &VolumeCryptoContext::public_unencrypted(),
+            &loaded,
+            &recips,
+        )
+        .unwrap();
+        assert_eq!(rep.new_key_epoch, 1);
+        write_private_file_0600(
+            out_upd.to_str().unwrap(),
+            &serde_json::to_vec_pretty(&upd).unwrap(),
+            false,
+        )
+        .unwrap();
+
+        // Native store ZK fsck succeeds without DEK!
+        let zk = run_fsck_native_store(store_dir.to_str().unwrap(), &vol, None, None, true).unwrap();
+        assert!(zk.ok, "zk fsck failed: {:?}", zk.errors);
+
+        // Native store authenticated fsck using written KeyEpochUpdate succeeds!
+        let auth_ctx =
+            open_crypto_from_wrap_file(out_upd.to_str().unwrap(), &loaded, &HashMap::new(), None)
+                .unwrap();
+        let auth = run_fsck_native_store(
+            store_dir.to_str().unwrap(),
+            &vol,
+            None,
+            Some(&auth_ctx),
+            false,
+        )
+        .unwrap();
+        assert!(auth.ok, "auth fsck failed: {:?}", auth.errors);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

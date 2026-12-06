@@ -22,6 +22,8 @@ struct CliArgs {
     stage_mode: StageMode,
     fuse_allow_other: bool,
     allow_insecure_http: bool,
+    key_bundle_path: Option<PathBuf>,
+    strict_encryption: bool,
     cluster_endpoint: String,
     cluster: String,
     token: String,
@@ -43,6 +45,9 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut stage_mode = StageMode::Auto;
     let mut fuse_allow_other = false;
     let mut allow_insecure_http = false;
+    let mut key_bundle_path = std::env::var_os("OS_CSI_KEY_BUNDLE").map(PathBuf::from);
+    let mut strict_encryption = std::env::var("OS_CSI_STRICT_ENCRYPTION")
+        .is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "yes"));
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -74,6 +79,12 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--fuse-allow-other" => fuse_allow_other = true,
             "--allow-insecure-http" => allow_insecure_http = true,
+            "--key-bundle" => {
+                key_bundle_path = Some(PathBuf::from(
+                    args.next().ok_or("missing --key-bundle path")?,
+                ))
+            }
+            "--strict-encryption" => strict_encryption = true,
             "--help" | "-h" => {
                 println!(
                     "os-csi --endpoint unix://<path> --mode controller|node|all --node-id <id> --state <dir> --cluster-endpoint http://127.0.0.1:<port> --cluster <name> (--token <token> | --token-file <path>) --instance-id <id> [--store-dir <shared backing dir>] [--tenant u0] [--stage-mode auto|fuse|host-subvol] [--fuse-allow-other] [--allow-insecure-http]"
@@ -130,6 +141,8 @@ fn parse_args() -> Result<CliArgs, String> {
         stage_mode,
         fuse_allow_other,
         allow_insecure_http,
+        key_bundle_path,
+        strict_encryption,
     })
 }
 
@@ -201,6 +214,17 @@ fn main() {
         node_state,
         store_dir,
     );
+    if let Some(ref kp) = cli.key_bundle_path {
+        if let Err(e) = os_csi::volume_crypto::NativeVolumeKeyBundle::load_from_file_0600(kp) {
+            eprintln!(
+                "os-csi: invalid or insecure (expected 0600) --key-bundle {}: {e:?}",
+                kp.display()
+            );
+            std::process::exit(2);
+        }
+        node_cfg.key_bundle_path = Some(kp.clone());
+    }
+    node_cfg.strict_encryption_policy = cli.strict_encryption;
     node_cfg.stage_mode = cli.stage_mode;
     node_cfg.fuse_allow_other = cli.fuse_allow_other;
     let node = Arc::new(OsCsiNode::new(Arc::clone(&cluster), node_cfg));

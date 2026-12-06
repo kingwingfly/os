@@ -43,7 +43,11 @@ Commands:\n\
   import-oci [--snapshot NAME] [--volume VOL] [--strip-setuid] [-i FILE] [--json] [TARGET]\n\
                                                            Import OCI tar/tar+gzip layer into cowfs\n\
   export-oci [--snapshot SNAP] [--uncompressed] [-o FILE] [--json] [TARGET]\n\
-                                                           Export reproducible OCI tar/tar+gzip layer\n";
+                                                           Export reproducible OCI tar/tar+gzip layer\n\
+  re-encrypt --store DIR --volume VOL --key KEY_FILE [--from-public | --source-wrap FILE | --dek-file FILE]\n\
+             [--source-keyring FILE] [--granter-vk FILE|B64] (--recipient-ek FILE|B64 | --recipients-file FILE)...\n\
+             --out-update FILE [--out-keyring FILE] [--force] [--json]\n\
+                                                           Re-encrypt all reachable nodes & blocks under fresh lineage/epoch=1 DEK\n";
 
 static OUTPUT_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1682,6 +1686,287 @@ fn run_oci_export(args: &[String]) -> i32 {
     }
 }
 
+fn run_reencrypt(args: &[String]) -> i32 {
+    let mut store_dir: Option<String> = None;
+    let mut volume: Option<String> = None;
+    let mut key_path: Option<String> = None;
+    let mut from_public = false;
+    let mut source_wrap: Option<String> = None;
+    let mut source_keyring: Option<String> = None;
+    let mut dek_file: Option<String> = None;
+    let mut granter_vks: Vec<String> = Vec::new();
+    let mut recipient_specs: Vec<String> = Vec::new();
+    let mut recipients_files: Vec<String> = Vec::new();
+    let mut out_update: Option<String> = None;
+    let mut out_keyring: Option<String> = None;
+    let mut force = false;
+    let mut json_out = false;
+
+    let mut iter = args.iter();
+    while let Some(a) = iter.next() {
+        let next_val = |flag: &str, it: &mut std::slice::Iter<'_, String>| -> Result<String, i32> {
+            it.next().cloned().ok_or_else(|| {
+                eprintln!("cowfs re-encrypt: {flag} requires a value");
+                2
+            })
+        };
+        match a.as_str() {
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                return 0;
+            }
+            "--store" => match next_val("--store", &mut iter) {
+                Ok(v) => store_dir = Some(v),
+                Err(c) => return c,
+            },
+            s if s.starts_with("--store=") => store_dir = Some(s["--store=".len()..].to_string()),
+            "--volume" => match next_val("--volume", &mut iter) {
+                Ok(v) => volume = Some(v),
+                Err(c) => return c,
+            },
+            s if s.starts_with("--volume=") => volume = Some(s["--volume=".len()..].to_string()),
+            "--key" => match next_val("--key", &mut iter) {
+                Ok(v) => key_path = Some(v),
+                Err(c) => return c,
+            },
+            s if s.starts_with("--key=") => key_path = Some(s["--key=".len()..].to_string()),
+            "--from-public" => from_public = true,
+            "--source-wrap" => match next_val("--source-wrap", &mut iter) {
+                Ok(v) => source_wrap = Some(v),
+                Err(c) => return c,
+            },
+            s if s.starts_with("--source-wrap=") => {
+                source_wrap = Some(s["--source-wrap=".len()..].to_string())
+            }
+            "--source-keyring" => match next_val("--source-keyring", &mut iter) {
+                Ok(v) => source_keyring = Some(v),
+                Err(c) => return c,
+            },
+            s if s.starts_with("--source-keyring=") => {
+                source_keyring = Some(s["--source-keyring=".len()..].to_string())
+            }
+            "--dek-file" => match next_val("--dek-file", &mut iter) {
+                Ok(v) => dek_file = Some(v),
+                Err(c) => return c,
+            },
+            s if s.starts_with("--dek-file=") => {
+                dek_file = Some(s["--dek-file=".len()..].to_string())
+            }
+            "--granter-vk" => match next_val("--granter-vk", &mut iter) {
+                Ok(v) => granter_vks.push(v),
+                Err(c) => return c,
+            },
+            s if s.starts_with("--granter-vk=") => {
+                granter_vks.push(s["--granter-vk=".len()..].to_string())
+            }
+            "--recipient-ek" => match next_val("--recipient-ek", &mut iter) {
+                Ok(v) => recipient_specs.push(v),
+                Err(c) => return c,
+            },
+            s if s.starts_with("--recipient-ek=") => {
+                recipient_specs.push(s["--recipient-ek=".len()..].to_string())
+            }
+            "--recipients-file" => match next_val("--recipients-file", &mut iter) {
+                Ok(v) => recipients_files.push(v),
+                Err(c) => return c,
+            },
+            s if s.starts_with("--recipients-file=") => {
+                recipients_files.push(s["--recipients-file=".len()..].to_string())
+            }
+            "--out-update" => match next_val("--out-update", &mut iter) {
+                Ok(v) => out_update = Some(v),
+                Err(c) => return c,
+            },
+            s if s.starts_with("--out-update=") => {
+                out_update = Some(s["--out-update=".len()..].to_string())
+            }
+            "--out-keyring" => match next_val("--out-keyring", &mut iter) {
+                Ok(v) => out_keyring = Some(v),
+                Err(c) => return c,
+            },
+            s if s.starts_with("--out-keyring=") => {
+                out_keyring = Some(s["--out-keyring=".len()..].to_string())
+            }
+            "--force" => force = true,
+            "--json" => json_out = true,
+            other => {
+                eprintln!("cowfs re-encrypt: unsupported option '{other}'");
+                return 2;
+            }
+        }
+    }
+
+    let Some(store_dir) = store_dir else {
+        eprintln!("cowfs re-encrypt: --store DIR is required");
+        return 2;
+    };
+    let Some(vol_name) = volume.filter(|v| !v.is_empty() && !v.contains(['/', '\0'])) else {
+        eprintln!("cowfs re-encrypt: valid --volume VOL is required");
+        return 2;
+    };
+    let Some(key_path) = key_path else {
+        eprintln!("cowfs re-encrypt: --key KEY_FILE (0600) is required");
+        return 2;
+    };
+    let Some(out_update) = out_update else {
+        eprintln!("cowfs re-encrypt: --out-update FILE is required to persist signed DekWrapV2 wraps");
+        return 2;
+    };
+    let src_modes = usize::from(from_public)
+        + usize::from(source_wrap.is_some())
+        + usize::from(dek_file.is_some());
+    if src_modes != 1 {
+        eprintln!(
+            "cowfs re-encrypt: specify exactly one of --from-public, --source-wrap, or --dek-file"
+        );
+        return 2;
+    }
+
+    let caller = match crate::cowfs_crypto::load_caller_key_bundle_0600(&key_path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("cowfs re-encrypt: {e}");
+            return 1;
+        }
+    };
+    let mut recipients = Vec::new();
+    let mut granters = std::collections::HashMap::new();
+    for rf in &recipients_files {
+        match crate::cowfs_crypto::load_members_keys_file(rf) {
+            Ok((rs, gs)) => {
+                recipients.extend(rs);
+                granters.extend(gs);
+            }
+            Err(e) => {
+                eprintln!("cowfs re-encrypt: {e}");
+                return 1;
+            }
+        }
+    }
+    for spec in &recipient_specs {
+        match crate::cowfs_crypto::parse_recipient_ek_spec(spec) {
+            Ok(r) => recipients.push(r),
+            Err(e) => {
+                eprintln!("cowfs re-encrypt: {e}");
+                return 1;
+            }
+        }
+    }
+    if recipients.is_empty() {
+        eprintln!(
+            "cowfs re-encrypt: specify at least one --recipient-ek or --recipients-file entry"
+        );
+        return 2;
+    }
+    for gv in &granter_vks {
+        match crate::cowfs_crypto::parse_granter_vk_spec(gv) {
+            Ok((kid, pk)) => {
+                granters.insert(kid, pk);
+            }
+            Err(e) => {
+                eprintln!("cowfs re-encrypt: {e}");
+                return 1;
+            }
+        }
+    }
+
+    let source_crypto = if from_public {
+        cowtree::VolumeCryptoContext::public_unencrypted()
+    } else if let Some(ref wp) = source_wrap {
+        match crate::cowfs_crypto::open_crypto_from_wrap_file(
+            wp,
+            &caller,
+            &granters,
+            source_keyring.as_deref(),
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("cowfs re-encrypt: {e}");
+                return 1;
+            }
+        }
+    } else {
+        match crate::cowfs_crypto::open_crypto_from_dek_file_0600(
+            dek_file.as_deref().unwrap(),
+            source_keyring.as_deref(),
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("cowfs re-encrypt: {e}");
+                return 1;
+            }
+        }
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let vol_id = cowtree::VolumeId(vol_name);
+        let (report, update) = match crate::cowfs_crypto::run_reencrypt_native_store(
+            &store_dir,
+            &vol_id,
+            &source_crypto,
+            &caller,
+            &recipients,
+        ) {
+            Ok(pair) => pair,
+            Err(e) => {
+                eprintln!("cowfs re-encrypt: {e}");
+                return 1;
+            }
+        };
+        let upd_bytes = match serde_json::to_vec_pretty(&update) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("cowfs re-encrypt: serialize KeyEpochUpdate: {e}");
+                return 1;
+            }
+        };
+        if let Err(e) =
+            crate::cowfs_crypto::write_private_file_0600(&out_update, &upd_bytes, force)
+        {
+            eprintln!("cowfs re-encrypt: {e}");
+            return 1;
+        }
+        if let Some(ref kr_path) = out_keyring
+            && let Err(e) = crate::cowfs_crypto::write_private_file_0600(
+                kr_path,
+                &update.sealed_keyring,
+                force,
+            )
+        {
+            eprintln!("cowfs re-encrypt: {e}");
+            return 1;
+        }
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+            );
+        } else {
+            println!(
+                "re-encrypted volume {} -> lineage {} epoch {} (root {}, {} nodes, {} blocks, {} packs, {} recipient wrap(s))",
+                report.volume,
+                report.new_lineage_id,
+                report.new_key_epoch,
+                &report.new_root[..report.new_root.len().min(12)],
+                report.nodes_rewritten,
+                report.blocks_rewritten,
+                report.packs_written,
+                report.recipient_kids.len()
+            );
+        }
+        0
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (store_dir, vol_name, source_crypto, out_update, out_keyring, force, json_out);
+        eprintln!(
+            "cowfs re-encrypt: offline --store SQLite re-encryption requires the native binary"
+        );
+        1
+    }
+}
+
 pub fn run(args: &[String]) -> i32 {
     let Some((cmd, rest)) = args.split_first() else {
         eprint!("{USAGE}");
@@ -1703,6 +1988,7 @@ pub fn run(args: &[String]) -> i32 {
         "pull" => run_oci_pull(rest),
         "import-oci" => run_oci_import(rest),
         "export-oci" => run_oci_export(rest),
+        "re-encrypt" | "reencrypt" => run_reencrypt(rest),
         other => {
             eprintln!("cowfs: unknown command '{other}'\n{USAGE}");
             2

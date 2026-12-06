@@ -51,6 +51,9 @@ pub struct ShimConfig {
     pub containerd_address: Option<String>,
     pub publish_binary: Option<PathBuf>,
     pub event_publisher: Option<Arc<dyn EventPublisher>>,
+    /// Optional path to `0600` node/SA `ML-KEM-1024` + `ML-DSA-87` key bundle for Wave E
+    /// encrypted volume verification (default read from `OS_SHIM_KEY_BUNDLE` / `OS_CSI_KEY_BUNDLE`).
+    pub key_bundle_path: Option<PathBuf>,
 }
 
 struct ManagedExec {
@@ -332,6 +335,8 @@ impl OsShimService {
             }
 
             let opt_ro = m.options.iter().any(|o| o == "ro" || o == "readonly");
+            let opt_public_unencrypted =
+                os_csi::volume_crypto::has_public_unencrypted_flag(&m.options);
 
             let desc = match (csi_state, m.source.is_empty()) {
                 (Some(root), false) => read_published_descriptor(root, Path::new(&m.source))
@@ -350,6 +355,45 @@ impl OsShimService {
                 }
                 validate_published_descriptor(&desc)?;
                 let readonly = desc.readonly || opt_ro;
+                if (opt_public_unencrypted || desc.public_unencrypted_ro) && !readonly {
+                    return Err(RpcStatus::err(
+                        RpcCode::PermissionDenied,
+                        "public_unencrypted mount requires read-only (ro) mode (EACCES)",
+                    ));
+                }
+                match desc.encryption_mode {
+                    Some(abi::remote_volume::VolumeEncryptionMode::PublicUnencrypted) => {
+                        if !readonly || !(desc.public_unencrypted_ro || opt_public_unencrypted) {
+                            return Err(RpcStatus::err(
+                                RpcCode::PermissionDenied,
+                                "PublicUnencrypted CSI volume requires explicit public_unencrypted,ro opt-in (EACCES)",
+                            ));
+                        }
+                    }
+                    Some(abi::remote_volume::VolumeEncryptionMode::Encrypted) => {
+                        if opt_public_unencrypted || desc.public_unencrypted_ro {
+                            return Err(RpcStatus::err(
+                                RpcCode::PermissionDenied,
+                                "cannot mount Encrypted CSI volume as public_unencrypted (EACCES)",
+                            ));
+                        }
+                        if let Some(ref kp) = self.cfg.key_bundle_path {
+                            os_csi::volume_crypto::NativeVolumeKeyBundle::load_from_file_0600(kp)
+                                .map_err(|_| {
+                                    RpcStatus::err(
+                                        RpcCode::PermissionDenied,
+                                        "invalid or insecure (expected 0600) shim PQC key bundle (EACCES)",
+                                    )
+                                })?;
+                        } else if desc.stage_backend != "fuse3" {
+                            return Err(RpcStatus::err(
+                                RpcCode::PermissionDenied,
+                                "Encrypted CSI volume requires 0600 PQC key bundle or authenticated fuse3 stage (EACCES)",
+                            ));
+                        }
+                    }
+                    None => {}
+                }
                 let csi_fence = desc.fence_file.map(|fence_file| OciCsiFenceCheck {
                     fence_file,
                     expected_epoch: desc.fence_epoch,
@@ -386,6 +430,12 @@ impl OsShimService {
                 continue;
             }
 
+            if opt_public_unencrypted && !opt_ro {
+                return Err(RpcStatus::err(
+                    RpcCode::PermissionDenied,
+                    "public_unencrypted mount requires read-only (ro) mode (EACCES)",
+                ));
+            }
             // Read-only host directory bind mount (e.g. ConfigMap/Secret projection).
             if !m.source.is_empty()
                 && opt_ro
@@ -1627,6 +1677,28 @@ fn validate_published_descriptor(desc: &PublishedVolumeDescriptor) -> Result<(),
             "unsupported publication backend",
         ));
     }
+    if desc.public_unencrypted_ro && !desc.readonly {
+        return Err(RpcStatus::err(
+            RpcCode::PermissionDenied,
+            "public_unencrypted CSI publication must be read-only (EACCES)",
+        ));
+    }
+    if desc.encryption_mode == Some(abi::remote_volume::VolumeEncryptionMode::PublicUnencrypted)
+        && (!desc.readonly || !desc.public_unencrypted_ro)
+    {
+        return Err(RpcStatus::err(
+            RpcCode::PermissionDenied,
+            "PublicUnencrypted CSI publication requires explicit public_unencrypted_ro and readonly (EACCES)",
+        ));
+    }
+    if desc.encryption_mode == Some(abi::remote_volume::VolumeEncryptionMode::Encrypted)
+        && desc.public_unencrypted_ro
+    {
+        return Err(RpcStatus::err(
+            RpcCode::PermissionDenied,
+            "Encrypted CSI publication cannot declare public_unencrypted_ro (EACCES)",
+        ));
+    }
     if desc.volume_kind == CsiVolumeKind::Cowfs && !desc.readonly && desc.handoff_socket.is_none() {
         return Err(RpcStatus::err(
             RpcCode::FailedPrecondition,
@@ -1712,6 +1784,7 @@ mod tests {
                 containerd_address: None,
                 publish_binary: None,
                 event_publisher: None,
+                key_bundle_path: None,
             },
             watch::channel(false).0,
         )
@@ -1733,6 +1806,7 @@ mod tests {
                 containerd_address: None,
                 publish_binary: None,
                 event_publisher: Some(events),
+                key_bundle_path: None,
             },
             watch::channel(false).0,
         )
@@ -2112,6 +2186,80 @@ mod tests {
         );
         assert_eq!(rpriv_bind.propagation_flags, libc::MS_PRIVATE | libc::MS_REC);
         assert_eq!(bind_remount_flags(rpriv_bind.mount_flags), None);
+    }
+
+    #[test]
+    fn wave_e_shim_descriptor_and_mount_option_policy() {
+        let dir = std::env::temp_dir().join(format!("os-shim-wave-e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = dir.join("store");
+        std::fs::create_dir_all(&store).unwrap();
+
+        let base_desc = PublishedVolumeDescriptor {
+            state: PublicationState::Published,
+            mount_id: None,
+            volume_id: "v-enc".into(),
+            volume_kind: CsiVolumeKind::Cowfs,
+            store_dir: store.clone(),
+            staging_target_path: dir.join("stage"),
+            target_path: dir.join("target"),
+            readonly: true,
+            fence_epoch: 1,
+            lease_id: 1,
+            node_id: "n0".into(),
+            block_size: 4096,
+            capacity_bytes: 1024 * 1024,
+            stage_backend: "shim".into(),
+            nbd_socket: None,
+            fence_file: None,
+            handoff_socket: None,
+            lock_file: None,
+            encryption_mode: Some(abi::remote_volume::VolumeEncryptionMode::PublicUnencrypted),
+            public_unencrypted_ro: true,
+        };
+        // Explicit RO PublicUnencrypted descriptor passes validation.
+        assert!(validate_published_descriptor(&base_desc).is_ok());
+
+        // Missing public_unencrypted_ro opt-in -> PermissionDenied!
+        let mut no_opt = base_desc.clone();
+        no_opt.public_unencrypted_ro = false;
+        assert_eq!(
+            validate_published_descriptor(&no_opt).unwrap_err().code,
+            RpcCode::PermissionDenied as i32
+        );
+
+        // RW PublicUnencrypted -> PermissionDenied!
+        let mut rw_pub = base_desc.clone();
+        rw_pub.readonly = false;
+        assert_eq!(
+            validate_published_descriptor(&rw_pub).unwrap_err().code,
+            RpcCode::PermissionDenied as i32
+        );
+
+        // Encrypted with public_unencrypted_ro -> PermissionDenied!
+        let mut enc_downgrade = base_desc;
+        enc_downgrade.encryption_mode = Some(abi::remote_volume::VolumeEncryptionMode::Encrypted);
+        assert_eq!(
+            validate_published_descriptor(&enc_downgrade)
+                .unwrap_err()
+                .code,
+            RpcCode::PermissionDenied as i32
+        );
+
+        // OCI mount with rw + rootflags=public_unencrypted -> PermissionDenied!
+        let svc = service(&dir, None);
+        let spec: OciSpec = serde_json::from_value(serde_json::json!({
+            "mounts": [{
+                "destination": "/sysroot",
+                "source": store.to_str().unwrap(),
+                "options": ["rw", "rootflags=public_unencrypted"]
+            }]
+        }))
+        .unwrap();
+        let err = svc.resolve_volumes(&spec).unwrap_err();
+        assert_eq!(err.code, RpcCode::PermissionDenied as i32);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

@@ -246,6 +246,13 @@ pub struct PublishedVolumeDescriptor {
     pub handoff_socket: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock_file: Option<PathBuf>,
+    /// Authoritative Wave E volume encryption mode observed when staged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption_mode: Option<cowtree::VolumeEncryptionMode>,
+    /// `true` strictly when an immutable read-only `PublicUnencrypted` mount was explicitly
+    /// opted in (e.g. `rootflags=public_unencrypted,ro` signed sysroot).
+    #[serde(default)]
+    pub public_unencrypted_ro: bool,
 }
 
 /// Look up a CSI published volume descriptor from `$NODE_STATE/published/` by target path.
@@ -390,6 +397,15 @@ pub struct CsiNodeConfig {
     pub max_volumes_per_node: i64,
     pub clock: ClockFn,
     pub keepalive_interval_override: Option<Duration>,
+    /// Optional path to `0600` node/SA `ML-KEM-1024` + `ML-DSA-87` key bundle for Wave E
+    /// encrypted volume mounting.
+    pub key_bundle_path: Option<PathBuf>,
+    /// When `true`, reject even unannotated local volumes (`head.encryption == None`) unless
+    /// explicitly mounted read-only with `public_unencrypted`.
+    pub strict_encryption_policy: bool,
+    /// Optional per-volume pre-resolved Wave E [`cowtree::VolumeCryptoContext`] map (e.g. after
+    /// calling `os_csi::volume_crypto::resolve_remote_volume_crypto`).
+    pub volume_crypto: Arc<std::sync::Mutex<HashMap<String, cowtree::VolumeCryptoContext>>>,
 }
 
 impl CsiNodeConfig {
@@ -412,6 +428,9 @@ impl CsiNodeConfig {
             max_volumes_per_node: 64,
             clock: system_clock_secs(),
             keepalive_interval_override: None,
+            key_bundle_path: None,
+            strict_encryption_policy: false,
+            volume_crypto: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 }
@@ -530,6 +549,7 @@ impl CowFsActorHandle {
         fence_file: PathBuf,
         fence_state_base: FenceStateFile,
         handoff_socket: Option<PathBuf>,
+        encryption_policy: os_nbd::volume_crypto::VolumeMountEncryptionPolicy,
         clock: ClockFn,
     ) -> CsiResult<Self> {
         let (tx, mut rx) = mpsc::unbounded_channel::<CowFsActorCmd>();
@@ -558,9 +578,15 @@ impl CowFsActorHandle {
                         let store_dir = store_dir.clone();
                         let volume_id = volume_id.clone();
                         let clk_fn = Arc::clone(&clk_for_reopen);
+                        let enc_pol = encryption_policy.clone();
                         async move {
                             let hs = Rc::new(NativeSqliteHeadStore::open(&store_dir)?);
                             let ps = Rc::new(NativePackStore::open(&store_dir)?);
+                            let head = cowtree::HeadStore::read_head(&*hs, &volume_id).await?;
+                            let raw_root = cowtree::HeadStore::get_node(&*hs, &head.root).await?;
+                            let resolved_crypto = os_nbd::volume_crypto::enforce_local_head_policy(
+                                &head, &raw_root, readonly, &enc_pol,
+                            )?;
                             let clk: os_cowfs::CowFsClock = Rc::new(move || Timespec {
                                 sec: (clk_fn)(),
                                 nsec: 0,
@@ -570,8 +596,11 @@ impl CowFsActorHandle {
                             } else {
                                 CowFsOpenMode::ReadWrite(wm)
                             };
-                            let fs = CowFs::open(hs, ps, volume_id, mode, CowFsConfig::remote(clk))
-                                .await?;
+                            let mut cfg = CowFsConfig::remote(clk);
+                            if let Some(ctx) = resolved_crypto {
+                                cfg = cfg.with_crypto(ctx);
+                            }
+                            let fs = CowFs::open(hs, ps, volume_id, mode, cfg).await?;
                             Ok::<_, Errno>(Rc::new(fs))
                         }
                     };
@@ -815,8 +844,19 @@ impl CowFsActorHandle {
         ready_rx
             .recv()
             .map_err(|_| CsiError::internal("cowfs actor exited during open"))?
-            .map_err(|e| {
-                CsiError::failed_precondition(format!("open cowfs volume failed: {e:?}"))
+            .map_err(|e| match e {
+                Errno::EACCES | Errno::EPERM => CsiError::permission_denied(format!(
+                    "open cowfs volume encryption/access denied: {e:?}"
+                )),
+                Errno::EINVAL => {
+                    CsiError::invalid_argument(format!("open cowfs volume failed: {e:?}"))
+                }
+                Errno::ESTALE => CsiError::failed_precondition(
+                    "open cowfs volume failed: ESTALE (fenced or rekey_required)",
+                ),
+                other => {
+                    CsiError::failed_precondition(format!("open cowfs volume failed: {other:?}"))
+                }
             })?;
 
         Ok(Self {
@@ -995,6 +1035,7 @@ impl FuseDaemonHandle {
         fence_file: PathBuf,
         fence_state_base: FenceStateFile,
         handoff_socket: Option<PathBuf>,
+        encryption_policy: os_nbd::volume_crypto::VolumeMountEncryptionPolicy,
         clock: ClockFn,
     ) -> std::io::Result<Self> {
         let fd = mount_via_fusermount3_with_options(&mountpoint, &volume_id.0, readonly, allow_other)?;
@@ -1023,9 +1064,15 @@ impl FuseDaemonHandle {
                         let store_dir = store_dir.clone();
                         let volume_id = volume_id.clone();
                         let clk_fn = Arc::clone(&clock);
+                        let enc_pol = encryption_policy.clone();
                         async move {
                             let hs = NativeSqliteHeadStore::open(&store_dir)?;
                             let ps = NativePackStore::open(&store_dir)?;
+                            let head = cowtree::HeadStore::read_head(&hs, &volume_id).await?;
+                            let raw_root = cowtree::HeadStore::get_node(&hs, &head.root).await?;
+                            let resolved_crypto = os_nbd::volume_crypto::enforce_local_head_policy(
+                                &head, &raw_root, readonly, &enc_pol,
+                            )?;
                             let clk: os_cowfs::CowFsClock = Rc::new(move || Timespec {
                                 sec: (clk_fn)(),
                                 nsec: 0,
@@ -1035,14 +1082,12 @@ impl FuseDaemonHandle {
                             } else {
                                 CowFsOpenMode::ReadWrite(wm)
                             };
-                            let fs = CowFs::open(
-                                Rc::new(hs),
-                                Rc::new(ps),
-                                volume_id,
-                                mode,
-                                CowFsConfig::remote(clk),
-                            )
-                            .await?;
+                            let mut cfg = CowFsConfig::remote(clk);
+                            if let Some(ctx) = resolved_crypto {
+                                cfg = cfg.with_crypto(ctx);
+                            }
+                            let fs = CowFs::open(Rc::new(hs), Rc::new(ps), volume_id, mode, cfg)
+                                .await?;
                             Ok::<_, Errno>(Rc::new(fs))
                         }
                     };
@@ -1239,6 +1284,8 @@ struct StagedVolume {
     fence_file: PathBuf,
     handoff_socket: Option<PathBuf>,
     lock_file: PathBuf,
+    encryption_mode: Option<cowtree::VolumeEncryptionMode>,
+    public_unencrypted_ro: bool,
     keepalive_stop: watch::Sender<bool>,
     keepalive_task: Option<tokio::task::JoinHandle<()>>,
     expiry_task: Option<tokio::task::JoinHandle<()>>,
@@ -1287,8 +1334,12 @@ impl StagedVolume {
 }
 
 fn storage_error(e: Errno) -> CsiError {
-    if e == Errno::ESTALE || e == Errno::EBUSY {
+    if e == Errno::EACCES || e == Errno::EPERM {
+        CsiError::permission_denied(format!("storage encryption/access denied: {e:?}"))
+    } else if e == Errno::ESTALE || e == Errno::EBUSY {
         CsiError::failed_precondition(format!("{e:?}"))
+    } else if e == Errno::EINVAL {
+        CsiError::invalid_argument("invalid storage argument or encryption metadata")
     } else {
         CsiError::internal(format!("storage operation failed: {e:?}"))
     }
@@ -1814,6 +1865,8 @@ impl<C: ClusterStore + Send + Sync + 'static> OsCsiNode<C> {
                     fence_file: Some(sv.fence_file.clone()),
                     handoff_socket: sv.handoff_socket.clone(),
                     lock_file: Some(sv.lock_file.clone()),
+                    encryption_mode: sv.encryption_mode,
+                    public_unencrypted_ro: sv.public_unencrypted_ro,
                 },
                 sv.readonly,
             )
@@ -1917,6 +1970,68 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                 .get("os.csi/readonly")
                 .is_some_and(|s| s == "true");
             let readonly = ctx_readonly || cap.access_mode.is_read_only();
+            let flag_public_unencrypted = match &cap.access_type {
+                crate::spec::AccessType::Mount { mount_flags, .. } => {
+                    os_nbd::volume_crypto::validate_public_unencrypted_mount_flags(
+                        mount_flags,
+                        readonly,
+                    )
+                    .map_err(|_| {
+                        CsiError::permission_denied(
+                            "public_unencrypted mount flag requires read-only mount (EACCES)",
+                        )
+                    })?
+                }
+                crate::spec::AccessType::Block => false,
+            };
+            let ctx_enc_mode = req
+                .publish_context
+                .get("os.csi/encryption_mode")
+                .or_else(|| req.volume_context.get("os.csi/encryption_mode"))
+                .map(String::as_str);
+            let ctx_public_unencrypted = match ctx_enc_mode {
+                Some("public_unencrypted") => {
+                    if !readonly {
+                        return Err(CsiError::permission_denied(
+                            "os.csi/encryption_mode=public_unencrypted requires read-only mount (EACCES)",
+                        ));
+                    }
+                    true
+                }
+                Some("encrypted") | None => false,
+                Some(other) => {
+                    return Err(CsiError::invalid_argument(format!(
+                        "unsupported os.csi/encryption_mode '{other}'"
+                    )));
+                }
+            };
+            if ctx_enc_mode == Some("encrypted") && flag_public_unencrypted {
+                return Err(CsiError::permission_denied(
+                    "cannot apply public_unencrypted flag to an encrypted volume (EACCES)",
+                ));
+            }
+            let allow_public_unencrypted_ro = flag_public_unencrypted || ctx_public_unencrypted;
+            let preloaded_crypto = self
+                .cfg
+                .volume_crypto
+                .lock()
+                .unwrap()
+                .get(&req.volume_id)
+                .cloned();
+            let encryption_policy = os_nbd::volume_crypto::VolumeMountEncryptionPolicy {
+                allow_public_unencrypted_ro,
+                strict_mode: self.cfg.strict_encryption_policy,
+                preloaded_crypto,
+                key_bundle_path: self.cfg.key_bundle_path.clone(),
+                key_bundle: None,
+            };
+            if encryption_policy.key_bundle_path.is_some() {
+                encryption_policy.load_key_bundle().map_err(|_| {
+                    CsiError::permission_denied(
+                        "invalid or insecure (expected 0600) CSI node PQC key bundle (EACCES)",
+                    )
+                })?;
+            }
             let volume_kind = req
                 .publish_context
                 .get("os.csi/volume_kind")
@@ -2079,17 +2194,32 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                             Ok(())
                         }
                     });
+                    let nbd_cfg = NbdExportConfig::new(req.volume_id.clone())
+                        .with_encryption_policy(encryption_policy.clone());
                     let handle = NbdServerHandle::start_unix_native_with_fence_validator(
                         sock_path,
                         store_dir.clone(),
                         VolumeId(req.volume_id.clone()),
-                        NbdExportConfig::new(req.volume_id.clone()),
+                        nbd_cfg,
                         open_mode,
                         Some(Arc::clone(&fence_flag)),
                         Some(on_fenced),
                         Some(nbd_validator),
                     )
-                    .map_err(|e| CsiError::internal(format!("start os-nbd server: {e}")))?;
+                    .map_err(|e| match e.kind() {
+                        std::io::ErrorKind::PermissionDenied => {
+                            CsiError::permission_denied(format!("start os-nbd server: {e}"))
+                        }
+                        std::io::ErrorKind::InvalidInput => {
+                            CsiError::invalid_argument(format!("start os-nbd server: {e}"))
+                        }
+                        _ if e.to_string().contains("rekey_required")
+                            || e.to_string().contains("ESTALE") =>
+                        {
+                            CsiError::failed_precondition(format!("start os-nbd server: {e}"))
+                        }
+                        _ => CsiError::internal(format!("start os-nbd server: {e}")),
+                    })?;
                     StagedBackend::NbdBlock(handle)
                 }
                 CsiVolumeKind::Cowfs => {
@@ -2138,12 +2268,19 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                             fence_file.clone(),
                             fence_state_init.clone(),
                             handoff_socket.clone(),
+                            encryption_policy.clone(),
                             Arc::clone(&self.cfg.clock),
                         ) {
                             Ok(fuse_h) => StagedBackend::Fuse(fuse_h),
                             Err(e) if self.cfg.stage_mode == StageMode::Fuse => {
+                                let msg = e.to_string();
+                                if msg.contains("EACCES") || msg.contains("EPERM") {
+                                    return Err(CsiError::permission_denied(format!(
+                                        "FUSE3 stage mount encryption/access denied: {msg}"
+                                    )));
+                                }
                                 return Err(CsiError::failed_precondition(format!(
-                                    "FUSE3 stage mount failed: {e}"
+                                    "FUSE3 stage mount failed: {msg}"
                                 )));
                             }
                             Err(_) => {
@@ -2158,6 +2295,7 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                                     fence_file.clone(),
                                     fence_state_init.clone(),
                                     handoff_socket.clone(),
+                                    encryption_policy.clone(),
                                     Arc::clone(&self.cfg.clock),
                                 )?;
 
@@ -2179,6 +2317,7 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                             fence_file.clone(),
                             fence_state_init.clone(),
                             handoff_socket.clone(),
+                            encryption_policy.clone(),
                             Arc::clone(&self.cfg.clock),
                         )?;
 
@@ -2201,6 +2340,17 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                 fence_file.clone(),
             );
 
+            let detected_encryption_mode = if encryption_policy
+                .preloaded_crypto
+                .as_ref()
+                .is_some_and(cowtree::VolumeCryptoContext::is_encrypted)
+            {
+                Some(cowtree::VolumeEncryptionMode::Encrypted)
+            } else if allow_public_unencrypted_ro {
+                Some(cowtree::VolumeEncryptionMode::PublicUnencrypted)
+            } else {
+                None
+            };
             let sv = StagedVolume {
                 volume_id: req.volume_id.clone(),
                 volume_kind,
@@ -2216,6 +2366,8 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                 fence_file,
                 handoff_socket,
                 lock_file,
+                encryption_mode: detected_encryption_mode,
+                public_unencrypted_ro: allow_public_unencrypted_ro && readonly,
                 keepalive_stop,
                 keepalive_task: Some(keepalive_task),
                 expiry_task: Some(expiry_task),
@@ -2321,9 +2473,10 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
             }
             let source = CString::new(desc.staging_target_path.as_os_str().as_bytes()).unwrap();
             let mut fs_info = std::mem::MaybeUninit::<libc::statfs>::uninit();
-            if unsafe { libc::statfs(source.as_ptr(), fs_info.as_mut_ptr()) } != 0
-                || unsafe { fs_info.assume_init() }.f_type as i64 != libc::FUSE_SUPER_MAGIC as i64
-            {
+            #[allow(clippy::unnecessary_cast)]
+            let is_fuse_mount = unsafe { libc::statfs(source.as_ptr(), fs_info.as_mut_ptr()) } == 0
+                && unsafe { fs_info.assume_init() }.f_type as i64 == libc::FUSE_SUPER_MAGIC as i64;
+            if !is_fuse_mount {
                 return Err(CsiError::failed_precondition(
                     "live staging FUSE mount unavailable",
                 ));

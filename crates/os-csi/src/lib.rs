@@ -11,6 +11,7 @@ pub mod grpc_unix;
 pub mod node;
 pub mod proto;
 pub mod spec;
+pub use os_nbd::volume_crypto;
 
 pub const CSI_DRIVER_NAME: &str = "cowfs.csi.os.dev";
 pub const CSI_DRIVER_VERSION: &str = "0.1.0";

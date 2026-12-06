@@ -11,6 +11,8 @@ path = "src/main.rs"
 [dependencies]
 abi = { package = "os-abi", path = "../abi" }
 base64 = "0.23"
+cowfs = { package = "os-cowfs", path = "../cowfs" }
+cowtree = { package = "os-cowtree", path = "../cowtree" }
 getrandom = "0.4"
 os-cloud-iam = { path = "../cloud-iam" }
 os-luks2 = { path = "../luks2" }
@@ -22,4 +24,8 @@ pqc-auth = { path = "../pqc-auth", default-features = false }
 serde_json.workspace = true
 serde.workspace = true
 futures = { version = "0.3", features = ["executor"] }
+vfs = { package = "os-vfs", path = "../vfs" }
 zeroize = { version = "1.9", features = ["derive"] }
+
+[dev-dependencies]
+cowtree = { package = "os-cowtree", path = "../cowtree", features = ["test-store"] }

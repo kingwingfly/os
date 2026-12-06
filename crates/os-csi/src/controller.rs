@@ -327,6 +327,14 @@ impl<C: ClusterStore + Send + Sync + 'static> OsCsiController<C> {
             if cap.access_mode == AccessMode::Unknown {
                 return Err(CsiError::invalid_argument("access_mode must be specified"));
             }
+            if let AccessType::Mount { mount_flags, .. } = &cap.access_type
+                && os_nbd::volume_crypto::has_public_unencrypted_flag(mount_flags)
+                && !cap.access_mode.is_read_only()
+            {
+                return Err(CsiError::permission_denied(
+                    "public_unencrypted mount option requires a read-only access mode (EACCES)",
+                ));
+            }
             let cap_kind = match &cap.access_type {
                 AccessType::Block => CsiVolumeKind::Block,
                 AccessType::Mount { fs_type, .. } => {

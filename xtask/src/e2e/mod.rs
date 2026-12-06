@@ -317,7 +317,7 @@ mod tests {
     #[test]
     fn registered_suites_are_complete_and_uniquely_named() {
         let all = all_suites();
-        assert_eq!(all.len(), 28);
+        assert_eq!(all.len(), 29);
         let names: HashSet<&str> = all.iter().map(|s| s.name).collect();
         assert_eq!(names.len(), all.len(), "duplicate suite name registered");
     }
