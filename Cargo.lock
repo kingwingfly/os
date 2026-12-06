@@ -3158,11 +3158,16 @@ dependencies = [
 name = "os-cowtree"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
+ "getrandom",
  "os-abi",
  "os-vfs",
+ "pqc-common",
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -3852,6 +3857,7 @@ dependencies = [
  "argon2",
  "base64 0.23.1",
  "getrandom",
+ "hmac",
  "js-sys",
  "ml-dsa",
  "ml-kem",

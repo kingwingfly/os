@@ -12,7 +12,15 @@ test-store = []
 
 [dependencies]
 abi = { package = "os-abi", path = "../abi" }
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
+getrandom = "0.4"
+pqc-common = { path = "../pqc-common" }
 vfs = { package = "os-vfs", path = "../vfs" }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11"
+subtle = "2.6"
+zeroize = { version = "1.9", features = ["derive"] }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }

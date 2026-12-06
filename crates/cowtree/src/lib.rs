@@ -6,6 +6,7 @@
 pub mod archive;
 pub mod arena;
 pub mod btree;
+pub mod crypto;
 pub mod key;
 #[cfg(any(test, feature = "test-store"))]
 pub mod memory;
@@ -23,6 +24,21 @@ pub use archive::{
 };
 pub use arena::{Arena, ArenaConfig, ArenaStats};
 pub use btree::{CowTree, TreeOverlay};
+pub use crypto::{
+    ENVELOPE_EDGE_BYTES, ENVELOPE_EDGE_LEVEL_ANY, ENVELOPE_FIXED_HEADER_BYTES, ENVELOPE_KIND_NODE,
+    ENVELOPE_KIND_ROOT, ENVELOPE_MAGIC, ENVELOPE_MAX_BYTES, ENVELOPE_MAX_NODE_BLOCKS,
+    ENVELOPE_MAX_NODE_EDGES, ENVELOPE_MAX_ROOT_EDGES, ENVELOPE_NONCE_BYTES,
+    ENVELOPE_ROOT_NODE_LEVEL, ENVELOPE_TAG_BYTES, ENVELOPE_VERSION, EncryptedNodeEnvelope,
+    EncryptedRootEnvelope, EnvelopeKind, KEYRING_AAD_DOMAIN, KEYRING_ENTRY_BYTES,
+    KEYRING_FIXED_HEADER_BYTES, KEYRING_HKDF_INFO, KEYRING_HKDF_SALT, KEYRING_MAGIC,
+    KEYRING_MAX_BYTES, KEYRING_MAX_ENTRIES, KEYRING_VERSION, LineageKeyring, NODE_AAD_DOMAIN,
+    NODE_HKDF_INFO, NODE_HKDF_SALT, OuterEnvelopeMeta, PACK_BLOCK_AAD_DOMAIN, PACK_HKDF_INFO,
+    PACK_HKDF_SALT, PackEncryptionCtx, VolumeDek, derive_keyring_key, derive_node_key,
+    derive_pack_key, envelope_aad, generate_lineage_id, generate_pack_salt, inspect_outer_envelope,
+    inspect_outer_envelope_verified, is_encrypted_envelope, keyring_aad, open_encrypted_pack_block,
+    open_encrypted_pack_block_verified, pack_block_aad, pack_block_nonce,
+    seal_encrypted_pack_block,
+};
 pub use key::{
     KIND_DIR_INDEX, KIND_DIR_ITEM, KIND_EXTENT_DATA, KIND_INODE_ITEM, KIND_INODE_REF,
     KIND_ORPHAN_ITEM, KIND_RAW_BLOCK_META, KIND_XATTR_ITEM, RAW_BLOCK_INO, TreeKey,
@@ -34,16 +50,18 @@ pub use node::{
     RootObject,
 };
 pub use pack::{
-    BuiltPack, PackBuilder, decode_pack_trailer, encode_pack, validate_v2_pack_entry,
-    verify_block_digest,
+    BuiltPack, PackBuilder, PackReader, PackWriter, decode_pack_trailer, encode_encrypted_pack,
+    encode_pack, validate_v2_pack_entry, verify_block_digest,
 };
 pub use store::{
     BlockLoc, CasDigest, CommitRequest, Digest, ForkRequest, GcLockGuard, GcRoot, HeadStore,
-    OciSha256, PACK_ENC_OVERHEAD_BYTES, PACK_FLAG_COMPRESSED, PACK_FLAG_ENC_AES256GCM,
+    KEY_EPOCH_INITIAL, KEY_EPOCH_UNENCRYPTED, KeyEpoch, LineageId, OciSha256,
+    PACK_ENC_FRAMING_BYTES, PACK_ENC_HEADER_BYTES, PACK_ENC_ORDINAL_BYTES, PACK_ENC_OVERHEAD_BYTES,
+    PACK_ENC_SALT_BYTES, PACK_ENC_TAG_BYTES, PACK_FLAG_COMPRESSED, PACK_FLAG_ENC_AES256GCM,
     PACK_KNOWN_FLAGS, PackId, PackIndexEntry, PackMeta, PackStore, PackTrailer,
-    ReceiveCommitRequest, RoPinGuard, SnapshotRecord, VolumeHead, VolumeId, WriterLease,
-    WriterLockGuard, WriterMode, digest_from_hex, digest_to_hex, oci_sha256_from_hex,
-    oci_sha256_from_prefixed, oci_sha256_to_hex,
+    ReceiveCommitRequest, RoPinGuard, SnapshotRecord, VolumeEncryptionMode, VolumeHead, VolumeId,
+    WriterLease, WriterLockGuard, WriterMode, digest_from_hex, digest_to_hex, lineage_id_from_hex,
+    lineage_id_to_hex, oci_sha256_from_hex, oci_sha256_from_prefixed, oci_sha256_to_hex,
 };
 pub use stream::{
     FRAME_BLOCK, FRAME_END, FRAME_NODE, STREAM_CHUNK_BYTES, STREAM_FLAG_INCREMENTAL, STREAM_MAGIC,

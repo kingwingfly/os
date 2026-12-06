@@ -32,6 +32,18 @@ use subtle::ConstantTimeEq;
 use wasm_bindgen::prelude::*;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+pub mod dek_wrap;
+pub use dek_wrap::{
+    CTX_VOL_DEK_WRAP_V2, DEK_WRAP_V2_VERSION, DOMAIN_VOL_DEK_COMMIT_V2, DekWrapV2,
+    HKDF_SALT_VOL_DEK_V2, VOLUME_DEK_LEN, VOLUME_LINEAGE_ID_LEN, WRAPPED_VOLUME_DEK_LEN,
+    compute_volume_dek_commit_v2, unwrap_volume_dek_v2, verify_volume_dek_wrap_v2_signature,
+    volume_key_id, volume_key_id_hex, wrap_volume_dek_v2,
+};
+#[cfg(feature = "wasm")]
+pub use dek_wrap::{
+    wasm_unwrap_volume_dek_v2, wasm_verify_volume_dek_wrap_v2_signature, wasm_wrap_volume_dek_v2,
+};
+
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------

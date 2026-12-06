@@ -25,6 +25,54 @@ pub const PACK_FLAG_ENC_AES256GCM: u16 = 0x0002;
 pub const PACK_KNOWN_FLAGS: u16 = PACK_FLAG_COMPRESSED | PACK_FLAG_ENC_AES256GCM;
 /// Maximum ciphertext/nonce/tag framing overhead above `EXTENT_MAX_BYTES` for encrypted entries.
 pub const PACK_ENC_OVERHEAD_BYTES: u32 = 256;
+/// Length of the per-pack random salt prefix stored in every encrypted `COWP` v2 block payload.
+pub const PACK_ENC_SALT_BYTES: u32 = 32;
+/// Length of the big-endian `u64` block ordinal prefix stored in every encrypted `COWP` v2 block.
+pub const PACK_ENC_ORDINAL_BYTES: u32 = 8;
+/// Length of the unencrypted header prefix (`pack_salt[32] || block_ordinal[8]`) per encrypted block.
+pub const PACK_ENC_HEADER_BYTES: u32 = PACK_ENC_SALT_BYTES + PACK_ENC_ORDINAL_BYTES;
+/// Length of the AES-256-GCM authentication tag per encrypted `COWP` v2 block.
+pub const PACK_ENC_TAG_BYTES: u32 = 16;
+/// Exact framing overhead (`pack_salt[32] + block_ordinal[8] + gcm_tag[16] = 56B`) added to each
+/// encrypted `COWP` v2 block payload.
+pub const PACK_ENC_FRAMING_BYTES: u32 = PACK_ENC_HEADER_BYTES + PACK_ENC_TAG_BYTES;
+
+const _: () = assert!(PACK_ENC_FRAMING_BYTES <= PACK_ENC_OVERHEAD_BYTES);
+
+/// Key rotation epoch for a CowFS volume lineage (`0` is reserved strictly for
+/// [`VolumeEncryptionMode::PublicUnencrypted`]; encrypted volumes start at `1`).
+pub type KeyEpoch = u32;
+/// Reserved `KeyEpoch` value for [`VolumeEncryptionMode::PublicUnencrypted`] objects and packs.
+pub const KEY_EPOCH_UNENCRYPTED: KeyEpoch = 0;
+/// Initial `KeyEpoch` value for newly created [`VolumeEncryptionMode::Encrypted`] volume lineages.
+pub const KEY_EPOCH_INITIAL: KeyEpoch = 1;
+
+/// Explicit per-volume encryption policy (Wave E locked policy).
+///
+/// Private tenant and user volumes default to mandatory client-side zero-knowledge
+/// [`Self::Encrypted`] (Option 2 authoritative outer graph + IND-CPA `COWP` v2 packs).
+/// [`Self::PublicUnencrypted`] is strictly opt-in for immutable signed `cowfs:sr` sysroots and
+/// explicit public OCI exports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumeEncryptionMode {
+    #[default]
+    Encrypted,
+    PublicUnencrypted,
+}
+
+impl VolumeEncryptionMode {
+    pub const fn is_encrypted(self) -> bool {
+        matches!(self, Self::Encrypted)
+    }
+
+    pub const fn allows_key_epoch(self, epoch: KeyEpoch) -> bool {
+        match self {
+            Self::Encrypted => epoch >= KEY_EPOCH_INITIAL,
+            Self::PublicUnencrypted => epoch == KEY_EPOCH_UNENCRYPTED,
+        }
+    }
+}
 
 fn encode_hex_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -408,6 +456,181 @@ pub fn oci_sha256_from_prefixed(digest: &str) -> Result<OciSha256, Errno> {
     OciSha256::from_prefixed(digest)
 }
 
+/// 16-byte immutable origin lineage identifier created per root CowFS volume lineage and
+/// preserved across cheap O(1) `Op::Fork` operations so historical roots and packs remain
+/// decryptable via lineage keyring grants.
+///
+/// Serializes as 32 lowercase hex characters in human-readable formats (JSON) and as 16 raw bytes
+/// in binary formats.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LineageId(pub [u8; 16]);
+
+impl LineageId {
+    pub const LEN: usize = 16;
+    pub const HEX_LEN: usize = 32;
+    pub const ZERO: Self = Self([0u8; 16]);
+
+    pub const fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+
+    pub const fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub const fn is_zero(&self) -> bool {
+        u128::from_be_bytes(self.0) == 0
+    }
+
+    pub fn to_hex(&self) -> String {
+        encode_hex_lower(&self.0)
+    }
+
+    pub fn from_hex(hex: &str) -> Result<Self, Errno> {
+        decode_hex_lower::<16>(hex).map(Self)
+    }
+
+    pub fn from_slice(bytes: &[u8]) -> Result<Self, Errno> {
+        let arr: [u8; 16] = bytes.try_into().map_err(|_| Errno::EINVAL)?;
+        Ok(Self(arr))
+    }
+}
+
+impl Default for LineageId {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+impl fmt::Debug for LineageId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "LineageId({})", self.to_hex())
+    }
+}
+
+impl fmt::Display for LineageId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+impl FromStr for LineageId {
+    type Err = Errno;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_hex(s)
+    }
+}
+
+impl AsRef<[u8]> for LineageId {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl AsRef<[u8; 16]> for LineageId {
+    fn as_ref(&self) -> &[u8; 16] {
+        &self.0
+    }
+}
+
+impl Deref for LineageId {
+    type Target = [u8; 16];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl From<[u8; 16]> for LineageId {
+    fn from(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl From<LineageId> for [u8; 16] {
+    fn from(id: LineageId) -> Self {
+        id.0
+    }
+}
+
+impl TryFrom<&[u8]> for LineageId {
+    type Error = Errno;
+
+    fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
+        Self::from_slice(bytes)
+    }
+}
+
+impl Serialize for LineageId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            serializer.serialize_str(&self.to_hex())
+        } else {
+            serializer.serialize_bytes(&self.0)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for LineageId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if deserializer.is_human_readable() {
+            struct HexVisitor;
+            impl de::Visitor<'_> for HexVisitor {
+                type Value = LineageId;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a 32-character lowercase hex lineage ID")
+                }
+
+                fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    LineageId::from_hex(v)
+                        .map_err(|_| E::custom("invalid 32-char lowercase hex lineage ID"))
+                }
+            }
+            deserializer.deserialize_str(HexVisitor)
+        } else {
+            struct BytesVisitor;
+            impl<'de> de::Visitor<'de> for BytesVisitor {
+                type Value = LineageId;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("16 raw lineage ID bytes")
+                }
+
+                fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                    LineageId::from_slice(v)
+                        .map_err(|_| E::invalid_length(v.len(), &"16 lineage ID bytes"))
+                }
+
+                fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    let mut out = [0u8; 16];
+                    for (idx, slot) in out.iter_mut().enumerate() {
+                        *slot = seq
+                            .next_element()?
+                            .ok_or_else(|| de::Error::invalid_length(idx, &"16 lineage ID bytes"))?;
+                    }
+                    if seq.next_element::<u8>()?.is_some() {
+                        return Err(de::Error::invalid_length(17, &"16 lineage ID bytes"));
+                    }
+                    Ok(LineageId(out))
+                }
+            }
+            deserializer.deserialize_bytes(BytesVisitor)
+        }
+    }
+}
+
+/// Format a 16-byte `LineageId` as 32 lowercase hex characters.
+pub fn lineage_id_to_hex(id: &LineageId) -> String {
+    id.to_hex()
+}
+
+/// Parse a strict 32-character lowercase hex string into a `LineageId`.
+pub fn lineage_id_from_hex(hex: &str) -> Result<LineageId, Errno> {
+    LineageId::from_hex(hex)
+}
+
 /// 48-byte SHA-384 content address for CoW B+tree nodes and 64 KiB data blocks/extents.
 pub type Digest = CasDigest;
 
@@ -532,17 +755,20 @@ impl BlockLoc {
         if self.flags & !PACK_KNOWN_FLAGS != 0
             || self.flags & PACK_FLAG_COMPRESSED != 0
             || self.len == 0
-            || self.raw_len == 0
-            || self.raw_len > EXTENT_MAX_BYTES
             || u64::from(self.offset) + u64::from(self.len) > PACK_MAX_BYTES as u64
         {
             return Err(Errno::EIO);
         }
         if self.flags & PACK_FLAG_ENC_AES256GCM != 0 {
-            if self.len < self.raw_len || self.len > EXTENT_MAX_BYTES + PACK_ENC_OVERHEAD_BYTES {
+            // Encrypted entries MUST keep `raw_len == 0` in the clear (no plaintext length leak)
+            // and store `[pack_salt: 32B][block_ordinal: 8B][ciphertext(1..=1MiB) || tag: 16B]`.
+            if self.raw_len != 0
+                || self.len <= PACK_ENC_FRAMING_BYTES
+                || self.len > EXTENT_MAX_BYTES + PACK_ENC_FRAMING_BYTES
+            {
                 return Err(Errno::EIO);
             }
-        } else if self.raw_len != self.len || self.len > EXTENT_MAX_BYTES {
+        } else if self.raw_len == 0 || self.raw_len != self.len || self.len > EXTENT_MAX_BYTES {
             return Err(Errno::EIO);
         }
         Ok(())
@@ -1012,24 +1238,36 @@ mod tests {
         let enc_max = BlockLoc {
             pack_id: pack_id.clone(),
             offset: 0,
-            len: EXTENT_MAX_BYTES + PACK_ENC_OVERHEAD_BYTES,
-            raw_len: EXTENT_MAX_BYTES,
+            len: EXTENT_MAX_BYTES + PACK_ENC_FRAMING_BYTES,
+            raw_len: 0,
             flags: PACK_FLAG_ENC_AES256GCM,
         };
         assert!(enc_max.validate().is_ok());
 
+        let enc_min = BlockLoc {
+            len: PACK_ENC_FRAMING_BYTES + 1,
+            ..enc_max.clone()
+        };
+        assert!(enc_min.validate().is_ok());
+
+        let enc_empty_pt = BlockLoc {
+            len: PACK_ENC_FRAMING_BYTES,
+            ..enc_max.clone()
+        };
+        assert_eq!(enc_empty_pt.validate(), Err(Errno::EIO));
+
         let enc_too_big = BlockLoc {
-            len: EXTENT_MAX_BYTES + PACK_ENC_OVERHEAD_BYTES + 1,
+            len: EXTENT_MAX_BYTES + PACK_ENC_FRAMING_BYTES + 1,
             ..enc_max.clone()
         };
         assert_eq!(enc_too_big.validate(), Err(Errno::EIO));
 
-        let enc_shorter_than_raw = BlockLoc {
-            len: 100,
-            raw_len: 200,
+        let enc_nonzero_raw_len = BlockLoc {
+            len: 4096 + PACK_ENC_FRAMING_BYTES,
+            raw_len: 4096,
             ..enc_max.clone()
         };
-        assert_eq!(enc_shorter_than_raw.validate(), Err(Errno::EIO));
+        assert_eq!(enc_nonzero_raw_len.validate(), Err(Errno::EIO));
 
         let reserved_compressed = BlockLoc {
             flags: PACK_FLAG_COMPRESSED,
@@ -1042,6 +1280,52 @@ mod tests {
             ..plain
         };
         assert_eq!(unknown_flag.validate(), Err(Errno::EIO));
+    }
+
+    #[test]
+    fn volume_encryption_mode_and_lineage_id_roundtrip() {
+        assert_eq!(
+            VolumeEncryptionMode::default(),
+            VolumeEncryptionMode::Encrypted
+        );
+        assert!(VolumeEncryptionMode::Encrypted.is_encrypted());
+        assert!(!VolumeEncryptionMode::PublicUnencrypted.is_encrypted());
+        assert!(!VolumeEncryptionMode::Encrypted.allows_key_epoch(0));
+        assert!(VolumeEncryptionMode::Encrypted.allows_key_epoch(1));
+        assert!(VolumeEncryptionMode::PublicUnencrypted.allows_key_epoch(0));
+        assert!(!VolumeEncryptionMode::PublicUnencrypted.allows_key_epoch(1));
+
+        let enc_json = serde_json::to_string(&VolumeEncryptionMode::Encrypted).unwrap();
+        assert_eq!(enc_json, "\"encrypted\"");
+        let pub_json = serde_json::to_string(&VolumeEncryptionMode::PublicUnencrypted).unwrap();
+        assert_eq!(pub_json, "\"public_unencrypted\"");
+        assert_eq!(
+            serde_json::from_str::<VolumeEncryptionMode>(&enc_json).unwrap(),
+            VolumeEncryptionMode::Encrypted
+        );
+        assert_eq!(
+            serde_json::from_str::<VolumeEncryptionMode>(&pub_json).unwrap(),
+            VolumeEncryptionMode::PublicUnencrypted
+        );
+
+        let id = LineageId([
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
+            0x32, 0x10,
+        ]);
+        assert!(!id.is_zero());
+        assert!(LineageId::ZERO.is_zero());
+        let hex = lineage_id_to_hex(&id);
+        assert_eq!(hex, "0123456789abcdeffedcba9876543210");
+        assert_eq!(lineage_id_from_hex(&hex).unwrap(), id);
+        // Reject uppercase hex and wrong lengths.
+        assert_eq!(
+            lineage_id_from_hex(&hex.to_ascii_uppercase()),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(lineage_id_from_hex("0123"), Err(Errno::EINVAL));
+        let json = serde_json::to_string(&id).unwrap();
+        assert_eq!(json, format!("\"{hex}\""));
+        assert_eq!(serde_json::from_str::<LineageId>(&json).unwrap(), id);
     }
 
     #[test]
